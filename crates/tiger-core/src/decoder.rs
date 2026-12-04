@@ -1863,13 +1863,21 @@ fn populate_dual_edges(
             let min_en_auto_len = if has_fivegram { 3 } else { 2 };
             if slen >= min_en_auto_len {
                 if let Some(en_entry) = lexicon.exact(slice) {
-                    let (lm_base, cs_base, char_equiv) = compute_en_auto_terms(
+                    let (mut lm_base, cs_base, char_equiv) = compute_en_auto_terms(
                         en_entry.log_prob,
                         slen,
                         en_entry.is_tech,
                         has_fivegram,
                         config,
                     );
+                    // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`) typed in
+                    // lowercase when they collide with a 3-code Tiger char (e.g. `rds` = `别`).
+                    if slen == 3
+                        && !slot_candidates.is_empty()
+                        && en_entry.surface.chars().all(|c| c.is_ascii_uppercase())
+                    {
+                        lm_base -= 3.5;
+                    }
                     let cf_habit = if config.enable_user_learning {
                         config.user_learning_scale
                             * store.query_span_delta_at(None, slice, &en_entry.surface, now_secs)
