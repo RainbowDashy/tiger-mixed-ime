@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod ipc_server;
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -11,10 +13,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiger_core::{Engine, Session};
+use tiger_core::{Engine, Session, SessionPool};
 use tiger_types::{
     CharCodeInfo, DecodeConfig, EngineStats, KeyAction, SessionSnapshot, UpsertPhraseRequest,
-    UserStoreSummary,
+    UserStoreSummary, UserSyncSnapshot,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../static/index.html");
@@ -25,8 +27,9 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct AppState {
-    engine: Engine,
+    engine: Arc<Engine>,
     session: Mutex<Session>,
+    pool: Arc<Mutex<SessionPool>>,
     data_dir: PathBuf,
     static_index_candidates: Vec<PathBuf>,
 }
@@ -84,6 +87,17 @@ struct ClearHabitsRequest {
     clear_phrases: bool,
     #[serde(default)]
     clear_notebook: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveContextRequest {
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LiveContextResponse {
+    count: usize,
+    total: usize,
 }
 
 #[derive(Debug)]
@@ -152,21 +166,25 @@ struct CliArgs {
     host: String,
     port: u16,
     data_dir: Option<PathBuf>,
+    ipc_endpoint: Option<String>,
+    no_ipc: bool,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
     let mut host = env::var("HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
-    let mut port = match env::var("PORT") {
+    let mut port = match env::var("TIGER_PORT").or_else(|_| env::var("PORT")) {
         Ok(val) if !val.trim().is_empty() => val
             .trim()
             .parse::<u16>()
-            .map_err(|_| format!("Invalid PORT env var: {val}"))?,
+            .map_err(|_| format!("Invalid PORT/TIGER_PORT env var: {val}"))?,
         _ => DEFAULT_PORT,
     };
     let mut data_dir = env::var("TIGER_DATA_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let mut ipc_endpoint: Option<String> = None;
+    let mut no_ipc = false;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -200,9 +218,19 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             data_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
             data_dir = Some(PathBuf::from(val));
+        } else if arg == "--ipc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "Missing value after --ipc".to_string())?;
+            ipc_endpoint = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--ipc=") {
+            ipc_endpoint = Some(val.to_string());
+        } else if arg == "--no-ipc" {
+            no_ipc = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: tiger-server [--host 127.0.0.1] [--port 4399] [--data-dir ./data]"
+                "Usage: tiger-server [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--ipc <endpoint>] [--no-ipc]"
             );
             std::process::exit(0);
         }
@@ -213,6 +241,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         host,
         port,
         data_dir,
+        ipc_endpoint,
+        no_ipc,
     })
 }
 
@@ -695,6 +725,57 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
             let payload = LookupResponse { chars, hint };
             HttpResponse::json(200, "OK", &payload)
         }
+        ("GET", "/api/sync/export") => {
+            let snapshot = state.engine.export_sync_snapshot();
+            HttpResponse::json(200, "OK", &snapshot)
+        }
+        ("POST", "/api/sync/import") => {
+            let snapshot: UserSyncSnapshot = match serde_json::from_slice(&req.body) {
+                Ok(s) => s,
+                Err(err) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Invalid UserSyncSnapshot JSON: {err}"),
+                    )
+                }
+            };
+            match state.engine.import_sync_snapshot(&snapshot) {
+                Ok(report) => HttpResponse::json(200, "OK", &report),
+                Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
+            }
+        }
+        ("POST", "/api/live_context") => {
+            let live_req: LiveContextRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Invalid live_context JSON: {err}"),
+                    )
+                }
+            };
+            let (count, total) = match state.pool.lock() {
+                Ok(mut guard) => {
+                    let c = guard.ingest_live_context_text(&live_req.text);
+                    (c, guard.live_entity_count())
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    let c = guard.ingest_live_context_text(&live_req.text);
+                    (c, guard.live_entity_count())
+                }
+            };
+            HttpResponse::json(200, "OK", &LiveContextResponse { count, total })
+        }
+        ("DELETE", "/api/live_context") => {
+            match state.pool.lock() {
+                Ok(mut guard) => guard.clear_live_context(),
+                Err(poisoned) => poisoned.into_inner().clear_live_context(),
+            }
+            HttpResponse::json(200, "OK", &json!({ "ok": true }))
+        }
         _ => HttpResponse::error(
             404,
             "Not Found",
@@ -714,7 +795,7 @@ fn write_http_response<W: Write>(
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
          Cache-Control: no-store\r\n\
          Connection: {}\r\n\r\n",
@@ -821,9 +902,38 @@ fn main() {
         }
     };
 
+    let engine = Arc::new(engine);
+    let pool = Arc::new(Mutex::new(SessionPool::new()));
+
+    let _ipc_handle = if cli.no_ipc {
+        println!("[tiger-server] IPC listener disabled (--no-ipc)");
+        None
+    } else {
+        let ipc_endpoint = cli
+            .ipc_endpoint
+            .unwrap_or_else(tiger_ipc::default_ipc_endpoint);
+        match ipc_server::spawn_ipc_listener(
+            ipc_endpoint.clone(),
+            Arc::clone(&engine),
+            Arc::clone(&pool),
+        ) {
+            Ok(handle) => {
+                println!("[tiger-server] IPC daemon listening on {ipc_endpoint}");
+                Some(handle)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[tiger-server] Warning: failed to bind IPC listener on {ipc_endpoint}: {err} (continuing with HTTP sandbox only)"
+                );
+                None
+            }
+        }
+    };
+
     let state = Arc::new(AppState {
         engine,
         session: Mutex::new(Session::new(DecodeConfig::default())),
+        pool,
         data_dir,
         static_index_candidates: build_static_index_candidates(),
     });
@@ -955,8 +1065,9 @@ columns:
         let mini_lm = "U\t我\t-4.7\nU\t虎\t-6.5\nU\t码\t-7.0\nB\t虎码\t-0.9\nW\t虎码\t2.0\n";
         let engine = Engine::from_parts(mini_yaml, mini_en, mini_lm).expect("in-memory engine");
         AppState {
-            engine,
+            engine: Arc::new(engine),
             session: Mutex::new(Session::new(DecodeConfig::default())),
+            pool: Arc::new(Mutex::new(SessionPool::new())),
             data_dir: locate_data_dir(None),
             static_index_candidates: build_static_index_candidates(),
         }
@@ -1197,5 +1308,104 @@ columns:
             },
         );
         assert_eq!(r_clr_empty.status, 200);
+    }
+
+    #[test]
+    fn routes_sync_and_live_context_endpoints() {
+        let state = build_in_memory_test_state();
+
+        // 1. GET /api/sync/export
+        let r_export = route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/sync/export".into(),
+                body: Vec::new(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_export.status, 200);
+        let mut exported: UserSyncSnapshot = serde_json::from_slice(&r_export.body).unwrap();
+        assert_eq!(exported.version, 1);
+
+        // Add a synthetic habit to verify POST /api/sync/import merges it cleanly
+        exported.habits.push(tiger_types::UserSyncHabit {
+            raw_code: "zh".to_string(),
+            context_prev: String::new(),
+            surface: "虎".to_string(),
+            pos_hits: 3,
+            locked_hits: 1,
+            neg_hits: 0,
+            updated_at: exported.exported_at_secs.max(1000),
+        });
+
+        // 2. POST /api/sync/import — malformed JSON -> 400
+        let r_import_bad = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/sync/import".into(),
+                body: b"{bad".to_vec(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_import_bad.status, 400);
+
+        // 3. POST /api/sync/import — valid snapshot -> 200 UserSyncImportReport
+        let r_import_ok = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/sync/import".into(),
+                body: serde_json::to_vec(&exported).unwrap(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_import_ok.status, 200);
+        let report_val: Value = serde_json::from_slice(&r_import_ok.body).unwrap();
+        assert_eq!(report_val["habits_merged"].as_u64(), Some(1));
+        assert!(report_val["total_habits"].as_u64().unwrap() >= 1);
+
+        // 4. POST /api/live_context — malformed JSON -> 400
+        let r_live_bad = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/live_context".into(),
+                body: b"{}".to_vec(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_live_bad.status, 400);
+
+        // 5. POST /api/live_context — valid text -> 200 { count, total }
+        let r_live_ok = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/live_context".into(),
+                body: r#"{"text":"虎码输入法 TigerEngine"}"#.as_bytes().to_vec(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_live_ok.status, 200);
+        let live_val: Value = serde_json::from_slice(&r_live_ok.body).unwrap();
+        assert!(live_val["count"].as_u64().unwrap() >= 2);
+        assert!(live_val["total"].as_u64().unwrap() >= 2);
+
+        // 6. DELETE /api/live_context -> 200 { ok: true } and clears pool
+        let r_live_del = route_request(
+            &state,
+            &HttpRequest {
+                method: "DELETE".into(),
+                path: "/api/live_context".into(),
+                body: Vec::new(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_live_del.status, 200);
+        let del_val: Value = serde_json::from_slice(&r_live_del.body).unwrap();
+        assert_eq!(del_val["ok"], Value::Bool(true));
+        assert_eq!(state.pool.lock().unwrap().live_entity_count(), 0);
     }
 }

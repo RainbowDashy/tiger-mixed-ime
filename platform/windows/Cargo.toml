@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "tiger-candwin",
+    "tiger-tsf",
+]
+exclude = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tiger-types = { path = "../../crates/tiger-types" }
+tiger-ipc = { path = "../../crates/tiger-ipc" }
+tiger-candwin = { path = "tiger-candwin" }
+windows-core = "0.58"

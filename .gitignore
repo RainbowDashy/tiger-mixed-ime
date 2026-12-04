@@ -9,3 +9,5 @@
 
 /data/*.bin
 /data/*.gguf
+/data/*.tigerdict
+/platform/windows/target/
