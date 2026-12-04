@@ -255,7 +255,6 @@ impl ZhLm {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn step_ln_prob_cached(
         &self,
         h_cps: &[u32],
@@ -270,7 +269,6 @@ impl ZhLm {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn score_zh_5g_cached(
         &self,
         ch: char,
@@ -293,7 +291,6 @@ impl ZhLm {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn eos_ln_prob_5g_cached(&self, h_cps: &[u32], cache: &mut FivegramProbCache) -> f64 {
         if let Some(fg) = &self.fivegram {
             fg.step_ln_prob_cached(h_cps, EOS_CP, cache)

@@ -5,7 +5,7 @@ use tiger_types::{
 };
 
 use crate::dict::TigerDict;
-use crate::fivegram::BOS_CP;
+use crate::fivegram::{FivegramProbCache, BOS_CP};
 use crate::lexicon::{resolve_cap_surface, EnglishLexicon};
 use crate::lm::{is_cjk_char, seed_context_from_history, ContextToken, ZhLm};
 
@@ -281,6 +281,7 @@ pub struct IncrementalDecodeCache {
     last_full_key: Option<FullCacheKey>,
     last_output: Option<DecodeOutput>,
     prefix_state: Option<PrefixBeamState>,
+    prob_cache: Option<FivegramProbCache>,
     #[cfg(test)]
     last_prefix_reused_keys: usize,
 }
@@ -294,6 +295,9 @@ impl IncrementalDecodeCache {
         self.last_full_key = None;
         self.last_output = None;
         self.prefix_state = None;
+        if let Some(pc) = &mut self.prob_cache {
+            pc.clear();
+        }
         #[cfg(test)]
         {
             self.last_prefix_reused_keys = 0;
@@ -719,6 +723,19 @@ pub fn decode_lattice_with_extras(
 
     let allow_single1 = total_keys == 1 && non_empty_seg_count == 1 && !has_quotes_or_locks;
     let max_tiger_per_slot = 20usize;
+    let now_secs = tiger_store::now_unix_secs();
+
+    // Reuse the per-session 5-gram probability cache buffer (taking it out before borrowing `prefix_state`).
+    let mut prob_cache_opt: Option<FivegramProbCache> = if lm.has_fivegram() {
+        let mut pc = cache
+            .as_deref_mut()
+            .and_then(|c| c.prob_cache.take())
+            .unwrap_or_else(FivegramProbCache::new);
+        pc.clear();
+        Some(pc)
+    } else {
+        None
+    };
 
     // Validate which `prev_frozen` constraints still hold on `0..horizon` (and respect no lock conflict).
     let active_frozen: Vec<FrozenConstraint> = prev_frozen
@@ -1018,6 +1035,7 @@ pub fn decode_lattice_with_extras(
                             false,
                             max_tiger_per_slot,
                             lm.has_fivegram(),
+                            now_secs,
                             config,
                             dict,
                             lexicon,
@@ -1063,6 +1081,7 @@ pub fn decode_lattice_with_extras(
                     allow_single1,
                     max_tiger_per_slot,
                     lm.has_fivegram(),
+                    now_secs,
                     config,
                     dict,
                     lexicon,
@@ -1194,6 +1213,7 @@ pub fn decode_lattice_with_extras(
         total_keys,
         committed_history,
         &active_frozen,
+        now_secs,
         config,
         dict,
         lm,
@@ -1204,6 +1224,7 @@ pub fn decode_lattice_with_extras(
         reused_prefix,
         can_cache_prefix,
         max_returned_cands,
+        prob_cache_opt.as_mut(),
     );
 
     // Safety fallback: if a stale frozen constraint became unreachable due to mid-sentence edits, retry unconstrained.
@@ -1212,6 +1233,7 @@ pub fn decode_lattice_with_extras(
             total_keys,
             committed_history,
             &[],
+            now_secs,
             config,
             dict,
             lm,
@@ -1222,6 +1244,7 @@ pub fn decode_lattice_with_extras(
             None,
             can_cache_prefix,
             max_returned_cands,
+            prob_cache_opt.as_mut(),
         );
         unique_hyps = hyps2;
         dp_snapshot = snap2;
@@ -1487,6 +1510,9 @@ pub fn decode_lattice_with_extras(
     };
 
     if let Some(c) = cache {
+        if let Some(pc) = prob_cache_opt {
+            c.prob_cache = Some(pc);
+        }
         #[cfg(test)]
         {
             c.last_prefix_reused_keys = reused_edge_keys;
@@ -1632,6 +1658,7 @@ fn populate_dual_edges(
     allow_single1: bool,
     max_tiger_per_slot: usize,
     has_fivegram: bool,
+    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
@@ -1683,7 +1710,8 @@ fn populate_dual_edges(
                     let char_equiv = (slen as f64 / 2.0) * char_rew_unit;
                     let lm_base = 6.5 - 0.20 * (p_idx as f64);
                     let cf_habit = if config.enable_user_learning {
-                        config.user_learning_scale * store.query_span_delta(None, slice, &surface)
+                        config.user_learning_scale
+                            * store.query_span_delta_at(None, slice, &surface, now_secs)
                     } else {
                         0.0
                     };
@@ -1791,7 +1819,7 @@ fn populate_dual_edges(
                     let surface = entry.ch.to_string();
                     let cf_habit = if config.enable_user_learning {
                         let d = config.user_learning_scale
-                            * store.query_span_delta(None, slice, &surface);
+                            * store.query_span_delta_at(None, slice, &surface, now_secs);
                         if d.abs() > 1e-9 {
                             any_tiger_habit = true;
                         }
@@ -1844,7 +1872,7 @@ fn populate_dual_edges(
                     );
                     let cf_habit = if config.enable_user_learning {
                         config.user_learning_scale
-                            * store.query_span_delta(None, slice, &en_entry.surface)
+                            * store.query_span_delta_at(None, slice, &en_entry.surface, now_secs)
                     } else {
                         0.0
                     };
@@ -1889,7 +1917,12 @@ fn populate_dual_edges(
                         let lm_base = lm_raw - typo_kind.penalty() - extra_typo_pen;
                         let cf_habit = if config.enable_user_learning {
                             config.user_learning_scale
-                                * store.query_span_delta(None, slice, &en_entry.surface)
+                                * store.query_span_delta_at(
+                                    None,
+                                    slice,
+                                    &en_entry.surface,
+                                    now_secs,
+                                )
                         } else {
                             0.0
                         };
@@ -2095,6 +2128,7 @@ fn run_beam_dp(
     total_keys: usize,
     committed_history: &str,
     frozen: &[FrozenConstraint],
+    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
@@ -2105,6 +2139,7 @@ fn run_beam_dp(
     reused_prefix: Option<PrefixReuse<'_>>,
     capture_prefix_snapshot: bool,
     max_returned_cands: usize,
+    mut prob_cache: Option<&mut FivegramProbCache>,
 ) -> (Vec<BeamHyp>, Option<(Vec<ArenaNode>, Vec<(u32, u32)>)>) {
     let has_fg = lm.has_fivegram();
     let beam_width = if has_fg {
@@ -2220,11 +2255,13 @@ fn run_beam_dp(
                         false,
                         edge,
                         history_last_cjk,
+                        now_secs,
                         config,
                         dict,
                         lm,
                         store,
                         extras,
+                        prob_cache.as_deref_mut(),
                     );
                     dst.push(next_node);
                 }
@@ -2266,11 +2303,13 @@ fn run_beam_dp(
                         false,
                         edge,
                         history_last_cjk,
+                        now_secs,
                         config,
                         dict,
                         lm,
                         store,
                         extras,
+                        prob_cache.as_deref_mut(),
                     );
                     dst.push(next_node);
                 }
@@ -2332,11 +2371,13 @@ fn run_beam_dp(
                     true,
                     tail_edge,
                     history_last_cjk,
+                    now_secs,
                     config,
                     dict,
                     lm,
                     store,
                     extras,
+                    prob_cache.as_deref_mut(),
                 );
                 final_bucket.push(next_node);
             }
@@ -2365,8 +2406,13 @@ fn run_beam_dp(
                 edge.kind != SpanKind::IncompleteTail
             }) && matches!(node.tokens[1], ContextToken::Zh(_));
             if ends_complete_zh && node.fg_hist_len > 0 {
-                adj_score +=
-                    0.65 * lm.eos_ln_prob_5g(&node.fg_hist[..node.fg_hist_len as usize]);
+                let h_slice = &node.fg_hist[..node.fg_hist_len as usize];
+                let eos_lp = if let Some(pc) = prob_cache.as_deref_mut() {
+                    lm.eos_ln_prob_5g_cached(h_slice, pc)
+                } else {
+                    lm.eos_ln_prob_5g(h_slice)
+                };
+                adj_score += 0.65 * eos_lp;
             }
             if chain_buf.len() >= 2 {
                 for i in 0..chain_buf.len() {
@@ -2526,11 +2572,13 @@ fn extend_node(
     is_tail: bool,
     edge: &CandidateEdge,
     history_last_cjk: Option<char>,
+    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
     extras: &ExtraScoringContext<'_>,
+    prob_cache: Option<&mut FivegramProbCache>,
 ) -> ArenaNode {
     let prev2 = hyp.tokens[0];
     let prev1 = hyp.tokens[1];
@@ -2552,12 +2600,12 @@ fn extend_node(
             rank_penalty,
         } => {
             let lm_score = if has_fg {
-                lm.score_zh_5g(
-                    *ch,
-                    &hyp.fg_hist[..hyp.fg_hist_len as usize],
-                    &hyp.zh_tail,
-                    hyp.zh_tail_len,
-                )
+                let h_slice = &hyp.fg_hist[..hyp.fg_hist_len as usize];
+                if let Some(pc) = prob_cache {
+                    lm.score_zh_5g_cached(*ch, h_slice, &hyp.zh_tail, hyp.zh_tail_len, pc)
+                } else {
+                    lm.score_zh_5g(*ch, h_slice, &hyp.zh_tail, hyp.zh_tail_len)
+                }
             } else {
                 lm.score_zh_char(
                     *ch,
@@ -2572,7 +2620,7 @@ fn extend_node(
             let char_rew = if has_fg { 2.05 } else { config.char_reward };
             let mut user_delta = if config.enable_user_learning {
                 let mut d = config.user_learning_scale
-                    * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface);
+                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs);
                 if let Some(pc) = prev_cjk {
                     d += config.user_learning_scale * store.query_bigram_bonus(pc, *ch);
                 }
@@ -2639,7 +2687,7 @@ fn extend_node(
             let cs_delta = *cs_base + x_left;
             let mut user_delta = if config.enable_user_learning {
                 config.user_learning_scale
-                    * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface)
+                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs)
             } else {
                 0.0
             };
@@ -2689,7 +2737,7 @@ fn extend_node(
             };
             let mut user_delta = if config.enable_user_learning {
                 let mut d = config.user_learning_scale
-                    * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface);
+                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs);
                 if edge.surface.chars().count() == 1 {
                     if let (Some(pc), Some(c)) = (prev_cjk, first_ch) {
                         if is_cjk_char(c) {

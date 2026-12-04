@@ -304,7 +304,7 @@ fn compute_paired_correction_delta(pref_count: u32, rej_count: u32) -> f64 {
     (pos + neg).clamp(-3.5, 3.0)
 }
 
-fn now_unix_secs() -> u64 {
+pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -678,10 +678,28 @@ impl UserStoreInner {
         raw_code: &str,
         surface: &str,
     ) -> f64 {
-        self.query_span_delta_with_half_life(
+        self.query_span_delta_at_with_half_life(
             prev_char,
             raw_code,
             surface,
+            now_unix_secs(),
+            DEFAULT_HABIT_HALF_LIFE_DAYS,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn query_span_delta_at(
+        &self,
+        prev_char: Option<char>,
+        raw_code: &str,
+        surface: &str,
+        now_secs: u64,
+    ) -> f64 {
+        self.query_span_delta_at_with_half_life(
+            prev_char,
+            raw_code,
+            surface,
+            now_secs,
             DEFAULT_HABIT_HALF_LIFE_DAYS,
         )
     }
@@ -694,6 +712,24 @@ impl UserStoreInner {
         surface: &str,
         half_life_days: f64,
     ) -> f64 {
+        self.query_span_delta_at_with_half_life(
+            prev_char,
+            raw_code,
+            surface,
+            now_unix_secs(),
+            half_life_days,
+        )
+    }
+
+    #[inline]
+    fn query_span_delta_at_with_half_life(
+        &self,
+        prev_char: Option<char>,
+        raw_code: &str,
+        surface: &str,
+        now: u64,
+        half_life_days: f64,
+    ) -> f64 {
         if raw_code.is_empty() || surface.is_empty() {
             return 0.0;
         }
@@ -701,8 +737,6 @@ impl UserStoreInner {
         if cache.global_habits.is_empty() && cache.ctx_habits.is_empty() {
             return 0.0;
         }
-
-        let now = now_unix_secs();
 
         let global_delta = cache
             .global_habits

@@ -18,7 +18,7 @@ const EMPTY_HIST_LEN: u8 = 0xFF;
 pub const BOS_CP: u32 = 0x02;
 pub const EOS_CP: u32 = 0x03;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct ProbCacheEntry {
     hist: [u32; 4],
     next_cp: u32,
@@ -37,6 +37,7 @@ impl ProbCacheEntry {
 
 /// Zero-dependency, fixed-size direct-mapped per-decode probability cache keyed by `([u32; 4], u32)`
 /// (with effective history length `0..=4`) using multiply-shift FxHash.
+#[derive(Debug, Clone)]
 pub struct FivegramProbCache {
     entries: Vec<ProbCacheEntry>,
     mask: usize,

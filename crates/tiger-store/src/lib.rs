@@ -14,7 +14,7 @@ use tiger_types::{
 };
 
 use companion::{expand_macros_now, CompanionInner};
-pub use store::compute_decayed_delta;
+pub use store::{compute_decayed_delta, now_unix_secs};
 use store::UserStoreInner;
 
 #[derive(Debug, Clone)]
@@ -131,6 +131,17 @@ impl UserStore {
 
     pub fn query_span_delta(&self, prev_char: Option<char>, raw_code: &str, surface: &str) -> f64 {
         self.inner.query_span_delta(prev_char, raw_code, surface)
+    }
+
+    pub fn query_span_delta_at(
+        &self,
+        prev_char: Option<char>,
+        raw_code: &str,
+        surface: &str,
+        now_secs: u64,
+    ) -> f64 {
+        self.inner
+            .query_span_delta_at(prev_char, raw_code, surface, now_secs)
     }
 
     pub fn span_delta_with_half_life(
