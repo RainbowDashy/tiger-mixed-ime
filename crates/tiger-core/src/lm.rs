@@ -13,6 +13,80 @@ pub enum ContextToken {
     En,
 }
 
+/// Curated high-value modern systems/AI/IME Chinese 2-3 char compounds with strong
+/// cohesion weights so technical prose does not degrade to archaic/generic homocode phrases
+/// (e.g. `词库→话音`, `回滚→回通`, `开销→开锁`, `短词→短讯`, `零遥测→除遥测`).
+const CURATED_TECH_COMPOUNDS: &[(&str, f64)] = &[
+    ("词表", 2.12),
+    ("词库", 2.12),
+    ("裁剪", 2.12),
+    ("仿射", 2.12),
+    ("量化", 2.12),
+    ("首帧", 2.12),
+    ("回滚", 2.12),
+    ("内核态", 2.18),
+    ("用户态", 2.18),
+    ("零拷贝", 2.18),
+    ("遥测", 2.12),
+    ("短词", 2.12),
+    ("开销", 2.12),
+    ("重排", 2.12),
+    ("微调", 2.12),
+    ("蒸馏", 2.12),
+    ("剪枝", 2.12),
+    ("算子", 2.12),
+    ("张量", 2.12),
+    ("显存", 2.12),
+    ("吞吐", 2.12),
+    ("延迟", 2.12),
+    ("缓存", 2.12),
+    ("索引", 2.12),
+    ("并发", 2.12),
+    ("协程", 2.12),
+    ("异步", 2.12),
+    ("锁竞争", 2.18),
+    ("冷启动", 2.18),
+    ("热更新", 2.18),
+    ("高可用", 2.18),
+    ("微服务", 2.18),
+    ("容器化", 2.18),
+    ("向量化", 2.18),
+    ("分词器", 2.18),
+    ("注意力", 2.18),
+    ("上下文", 2.18),
+    ("提示词", 2.18),
+    ("智能体", 2.18),
+    ("安装包", 2.18),
+    ("候选栏", 2.18),
+    ("预编辑", 2.18),
+    ("快捷键", 2.18),
+    ("码表", 2.12),
+    ("简码", 2.12),
+    ("全码", 2.12),
+    ("选重", 2.12),
+    ("顶屏", 2.12),
+    ("反查", 2.12),
+];
+
+fn inject_curated_tech_compounds(words_short: &mut HashMap<[char; 5], f64>) {
+    for &(word, weight) in CURATED_TECH_COMPOUNDS {
+        let mut key = ['\0'; 5];
+        let mut len = 0usize;
+        for c in word.chars() {
+            if len < 5 {
+                key[len] = c;
+                len += 1;
+            }
+        }
+        if (2..=5).contains(&len) {
+            let entry = words_short.entry(key).or_insert(weight);
+            if weight > *entry {
+                *entry = weight;
+            }
+        }
+    }
+}
+
 pub struct ZhLm {
     unigrams: HashMap<char, f64>,
     bigrams: HashMap<(char, char), f64>,
@@ -114,6 +188,8 @@ impl ZhLm {
             }
         }
 
+        inject_curated_tech_compounds(&mut words_short);
+
         let bigram_count = bigrams.len();
         let trigram_count = trigrams.len();
         let phrase_count = words_short.len() + long_word_count;
@@ -167,11 +243,12 @@ impl ZhLm {
         unigrams: HashMap<char, f64>,
         bigrams: HashMap<(char, char), f64>,
         trigrams: HashMap<(char, char, char), f64>,
-        words_short: HashMap<[char; 5], f64>,
+        mut words_short: HashMap<[char; 5], f64>,
         x_left: HashMap<char, f64>,
         x_right: HashMap<char, f64>,
         phrase_count: usize,
     ) -> Self {
+        inject_curated_tech_compounds(&mut words_short);
         let bigram_count = bigrams.len();
         let trigram_count = trigrams.len();
         let phrase_count = phrase_count.max(words_short.len());
@@ -233,6 +310,9 @@ impl ZhLm {
                 return base + 4.6 + 0.5 * (best_w - 1.2);
             } else if best_w >= 2.08 {
                 return base.max(-3.0) + 1.2;
+            } else if best_w >= 1.60 {
+                let boost = ((best_w - 1.50) * 1.1).clamp(0.0, 0.55);
+                return base + boost;
             }
         }
         base
@@ -495,13 +575,13 @@ X\tR\t写\t0.9
                         let b = ln_b.exp();
                         (0.75 * b + 0.25 * u).ln()
                     } else {
-                        ln_u - 0.45
+                        ln_u - 1.35
                     }
                 } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                     let b = ln_b.exp();
                     (0.75 * b + 0.25 * u).ln()
                 } else {
-                    ln_u - 0.45
+                    ln_u - 1.35
                 }
             }
             ContextToken::En => {
@@ -620,4 +700,57 @@ pub fn is_cjk_char(c: char) -> bool {
             | '\u{20000}'..='\u{323AF}'
             | '\u{F900}'..='\u{FAFF}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_curated_tech_compounds_injected_and_oov_rescue_tiers() {
+        let lm = ZhLm::from_tsv("W\t高内聚\t1.90\n");
+
+        // Curated 2-char & 3-char compounds are present with strong cohesion weights.
+        let key_ciku = ['词', '库', '\0', '\0', '\0'];
+        let key_huigun = ['回', '滚', '\0', '\0', '\0'];
+        let key_neih = ['内', '核', '态', '\0', '\0'];
+        assert!(lm.words_short.get(&key_ciku).copied().unwrap_or(0.0) >= 2.08);
+        assert!(lm.words_short.get(&key_huigun).copied().unwrap_or(0.0) >= 2.08);
+        assert!(lm.words_short.get(&key_neih).copied().unwrap_or(0.0) >= 2.08);
+
+        // Full OOV rescue when fivegram is absent (observed == false):
+        let oov_boosted = lm.apply_oov_compound_rescue(-6.0, '库', &['词', '\0', '\0', '\0'], 1);
+        assert!(oov_boosted > -1.0, "expected full OOV rescue, got {oov_boosted}");
+
+        // Without a matching compound, score is unchanged:
+        let unchanged = lm.apply_oov_compound_rescue(-6.0, '木', &['词', '\0', '\0', '\0'], 1);
+        assert!((unchanged - (-6.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_unobserved_bigram_backoff_penalty() {
+        let lm = ZhLm::from_tsv("U\t测\t-5.0\n");
+        let dict = TigerDict::from_yaml("...\n测\tce\t100\n木\tmu\t100\n").expect("dict");
+        let bos_score = lm.score_zh_char(
+            '测',
+            ContextToken::Bos,
+            ContextToken::Bos,
+            &['\0'; 4],
+            0,
+            &dict,
+        );
+        let unobs_score = lm.score_zh_char(
+            '测',
+            ContextToken::Bos,
+            ContextToken::Zh('木'),
+            &['木', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        assert!(
+            ((bos_score - unobs_score) - 1.35).abs() < 1e-9,
+            "expected 1.35 unobserved-bigram backoff, got diff {}",
+            bos_score - unobs_score
+        );
+    }
 }

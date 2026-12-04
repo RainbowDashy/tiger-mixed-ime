@@ -722,7 +722,7 @@ pub fn decode_lattice_with_extras(
     }
 
     let allow_single1 = total_keys == 1 && non_empty_seg_count == 1 && !has_quotes_or_locks;
-    let max_tiger_per_slot = 20usize;
+    let max_tiger_per_slot = 36usize;
     let now_secs = tiger_store::now_unix_secs();
 
     // Reuse the per-session 5-gram probability cache buffer (taking it out before borrowing `prefix_state`).
@@ -969,10 +969,10 @@ pub fn decode_lattice_with_extras(
                             .any(|c| c.is_ascii_lowercase());
                         let is_at_seg_end = cap_len == len && cursor + len == total_keys;
 
-                        let lm_base = if lex_full.is_some() || lex_sub.is_some() {
-                            2.2
+                        let (lm_base, reward_len) = if lex_full.is_some() || lex_sub.is_some() {
+                            (2.2, cap_len)
                         } else if tail_ext == 0 {
-                            if !has_prior_lower {
+                            let base = if !has_prior_lower {
                                 if cap_len >= 2 || is_at_seg_end {
                                     1.8
                                 } else {
@@ -982,28 +982,34 @@ pub fn decode_lattice_with_extras(
                                 1.2
                             } else {
                                 -4.0
-                            }
+                            };
+                            (base, cap_len)
                         } else {
                             let is_prefix = lexicon.has_prefix(&lower_full)
                                 || (sub_lower.len() >= 2 && lexicon.has_prefix(&sub_lower));
                             if is_at_seg_end && is_prefix {
-                                1.6
+                                (1.6, cap_len)
                             } else if is_at_seg_end
                                 && has_prior_lower
                                 && matched_lex_at.is_none()
                                 && tail_ext <= 4
                             {
                                 // Custom unknown CamelCase identifier at buffer end (e.g. `MyFoo`).
-                                -1.5
+                                (-1.5, cap_len)
                             } else {
                                 let overshoot = matched_lex_at
                                     .map(|m| cap_len.saturating_sub(m))
-                                    .unwrap_or(tail_ext);
-                                -2.8 * (overshoot.max(1) as f64)
+                                    .unwrap_or(tail_ext)
+                                    .max(1);
+                                let pen_per_key = if lm.has_fivegram() { 5.5 } else { 4.2 };
+                                (
+                                    -pen_per_key * (overshoot as f64),
+                                    cap_len.saturating_sub(overshoot),
+                                )
                             }
                         };
 
-                        let char_equiv = (cap_len as f64 / 2.6) * config.char_reward;
+                        let char_equiv = (reward_len as f64 / 2.6) * config.char_reward;
                         edges_by_start[cursor].push(CandidateEdge {
                             raw_start: cursor,
                             raw_end: cursor + cap_len,
@@ -1255,9 +1261,10 @@ pub fn decode_lattice_with_extras(
 
     // Update Chime-style Freeze Horizon:
     // Any prefix span on `unique_hyps[0]` ending at `<= total_keys.saturating_sub(config.freeze_horizon_keys)`
-    // that is either already in `used_frozen`, deterministic (`EngVerbatim`/`EngCap`/locked), or agreed upon
-    // by all beam candidates within 2.0 nats of `#1` becomes frozen — guarded by `freeze_min_score_gap`
-    // so ambiguous prefixes are never locked prematurely.
+    // that is either already in `used_frozen` or agreed upon at the exact same prefix position
+    // `(raw_start, raw_end, surface, kind)` by all beam candidates within 3.0 nats of `#1` becomes frozen —
+    // guarded by `freeze_min_score_gap` so ambiguous prefixes are never locked prematurely.
+    // Never freeze `EngAuto` or `EngTypo` spans so backward disambiguation can always fix English/Tiger boundaries.
     let horizon = total_keys.saturating_sub(config.freeze_horizon_keys);
     let mut updated_frozen: Vec<FrozenConstraint> = Vec::new();
     let score_gap_ok = if config.freeze_min_score_gap > 0.0 && unique_hyps.len() >= 2 {
@@ -1268,31 +1275,34 @@ pub fn decode_lattice_with_extras(
 
     if let Some(best) = unique_hyps.first() {
         let best_score = best.score;
-        for sp in &best.spans {
-            if sp.raw_end > horizon || sp.debug.kind == SpanKind::IncompleteTail {
+        for (idx, sp) in best.spans.iter().enumerate() {
+            if sp.raw_end > horizon
+                || matches!(
+                    sp.debug.kind,
+                    SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
+                )
+            {
                 break;
             }
             let already = used_frozen.iter().any(|fc| {
                 fc.raw_start == sp.raw_start
                     && fc.raw_end == sp.raw_end
                     && fc.surface == sp.debug.surface
+                    && fc.kind == sp.debug.kind
             });
-            let deterministic = matches!(
-                sp.debug.kind,
-                SpanKind::EngVerbatim | SpanKind::EngCap | SpanKind::CustomPhrase
-            ) || sp.debug.locked_rank.is_some();
             let agreed = unique_hyps
                 .iter()
-                .filter(|h| best_score - h.score <= 2.0)
+                .filter(|h| best_score - h.score <= 3.0)
                 .all(|h| {
-                    h.spans.iter().any(|other| {
+                    h.spans.get(idx).is_some_and(|other| {
                         other.raw_start == sp.raw_start
                             && other.raw_end == sp.raw_end
                             && other.debug.surface == sp.debug.surface
+                            && other.debug.kind == sp.debug.kind
                     })
                 });
 
-            if already || (score_gap_ok && (deterministic || agreed)) {
+            if already || (score_gap_ok && agreed) {
                 updated_frozen.push(FrozenConstraint {
                     raw_start: sp.raw_start,
                     raw_end: sp.raw_end,
@@ -1738,8 +1748,8 @@ fn populate_dual_edges(
             }
 
             // 1. Tiger dictionary spans (`len == 1` only if `allow_single1`, else `2..=4`).
-            // Keep up to 20 candidates per 2-letter bucket and 12 per 3-letter bucket so derived
-            // 2/3-code prefixes (like `虎` at rank #6 on `zh`) compete freely via LM & Word Cohesion!
+            // Keep up to 36 candidates per 2-letter bucket and 12 per 3-letter bucket so derived
+            // 2/3-code prefixes (like `虎` at rank #6 on `zh`, `苦` at rank #26) compete freely via LM!
             if (slen == 1 && allow_single1) || (2..=4).contains(&slen) {
                 let slot_cap = match slen {
                     2 => max_tiger_per_slot,
@@ -1767,23 +1777,19 @@ fn populate_dual_edges(
                         match entry.kind {
                             SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
+                            SpanKind::Primary4 => config.rare4_protection_bonus,
                             SpanKind::Primary3 => {
                                 if entry.is_explicit_short {
-                                    0.45
+                                    0.25
                                 } else {
-                                    -0.75
+                                    0.0
                                 }
                             }
                             SpanKind::Primary2 => {
                                 if entry.is_explicit_short {
-                                    if dict_rank == 1 {
-                                        0.35
-                                    } else {
-                                        0.20
-                                    }
+                                    0.12
                                 } else {
-                                    -0.80
+                                    0.0
                                 }
                             }
                             SpanKind::Stem2 => 0.25,
@@ -1793,11 +1799,11 @@ fn populate_dual_edges(
                         match entry.kind {
                             SpanKind::Redundant3 => -0.25 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.25 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
+                            SpanKind::Primary4 => config.rare4_protection_bonus,
                             SpanKind::Primary3 => 0.45,
                             SpanKind::Primary2 => {
-                                if entry.is_explicit_short && dict_rank == 1 {
-                                    0.35
+                                if entry.is_explicit_short {
+                                    0.12
                                 } else {
                                     0.0
                                 }
@@ -1859,8 +1865,8 @@ fn populate_dual_edges(
                 slot_candidates.extend(tiger_cands);
             }
 
-            // 2. Modeless lowercase `EngAuto` (when 5-gram is active, require `slen >= 3` so 2-code Tiger chars like `呢=cv` and `里=dl` are never hijacked by `CV`/`DL`; user types `CV` or `'cv'` for 2-letter acronyms!).
-            let min_en_auto_len = if has_fivegram { 3 } else { 2 };
+            // 2. Modeless lowercase `EngAuto` (require `slen >= 3` across both 5-gram and trigram modes so 2-code Tiger chars like `呢=cv`, `里=dl`, `饿=qt` are never hijacked by 2-letter acronyms; user types `CV`/`Qt` or `'cv'`!).
+            let min_en_auto_len = 3usize;
             if slen >= min_en_auto_len {
                 if let Some(en_entry) = lexicon.exact(slice) {
                     let (mut lm_base, cs_base, char_equiv) = compute_en_auto_terms(
@@ -1870,12 +1876,9 @@ fn populate_dual_edges(
                         has_fivegram,
                         config,
                     );
-                    // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`) typed in
-                    // lowercase when they collide with a 3-code Tiger char (e.g. `rds` = `别`).
-                    if slen == 3
-                        && !slot_candidates.is_empty()
-                        && en_entry.surface.chars().all(|c| c.is_ascii_uppercase())
-                    {
+                    // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`, `AOT`) typed in
+                    // lowercase unconditionally (even across 2-code Tiger boundaries like `cb|ao|tx -> AOT`).
+                    if slen == 3 && en_entry.surface.chars().all(|c| c.is_ascii_uppercase()) {
                         lm_base -= 3.5;
                     }
                     let cf_habit = if config.enable_user_learning {
@@ -1911,7 +1914,7 @@ fn populate_dual_edges(
                     slot_candidates.insert(insert_pos, en_edge);
                 } else if slen >= 5 && config.english_typo_correct {
                     // 3. Edit-distance-1 `EngTypo` recovery (`reivew -> review`).
-                    let extra_typo_pen = if has_fivegram { 3.2 } else { 0.0 };
+                    let extra_typo_pen = if has_fivegram { 3.2 } else { 1.8 };
                     for (t_idx, (en_entry, typo_kind)) in
                         lexicon.typo_candidates(slice, 2).into_iter().enumerate()
                     {
@@ -2094,7 +2097,16 @@ fn compute_en_auto_terms(
     } else {
         0.0
     };
-    let lm_base = -6.8 + 0.38 * (raw_log_prob + 5.0) - extra_len_cost;
+    let non_tech_guard = if is_tech {
+        0.0
+    } else if slen <= 4 {
+        -2.2
+    } else {
+        -1.2
+    };
+    let short3_guard = if slen == 3 { -1.2 } else { 0.0 };
+    let lm_base =
+        -6.8 + 0.38 * (raw_log_prob + 5.0) - extra_len_cost + non_tech_guard + short3_guard;
     let char_equiv = (slen as f64 / 2.6) * config.char_reward;
     (lm_base, cs_base, char_equiv)
 }
@@ -3191,5 +3203,33 @@ W\t调用\t2.0\n\
             None,
         );
         assert!(open_verb.candidates.iter().all(|c| c.consumed_keys == 6));
+    }
+
+    #[test]
+    fn test_cap_overshoot_and_freeze_horizon_guards() {
+        let mut fx = TestFixture::new();
+
+        // 1. Cap overshoot: `GitHubwf` (`GitHub` + `写`) must split cleanly instead of swallowing `wf`.
+        let cap_out = fx.decode(
+            &[LatticeSegment::Cap {
+                raw: "GitHubwf".to_string(),
+                explicit_close: false,
+            }],
+            None,
+        );
+        assert_eq!(cap_out.candidates[0].text, "GitHub 写");
+        assert_eq!(cap_out.candidates[0].spans.len(), 2);
+        assert_eq!(cap_out.candidates[0].spans[0].kind, SpanKind::EngCap);
+        assert_eq!(cap_out.candidates[0].spans[0].surface, "GitHub");
+
+        // 2. Freeze horizon must never freeze an `EngAuto` span even when well behind `freeze_horizon_keys`.
+        fx.config.freeze_horizon_keys = 4;
+        let en_lead = fx.decode(&[dual("githubwfjgvzhs")], None);
+        assert_eq!(en_lead.candidates[0].spans[0].kind, SpanKind::EngAuto);
+        assert!(
+            en_lead.updated_frozen.is_empty(),
+            "EngAuto span must never be frozen, got {:?}",
+            en_lead.updated_frozen
+        );
     }
 }

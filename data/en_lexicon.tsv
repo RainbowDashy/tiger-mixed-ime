@@ -1,6 +1,6 @@
 # Tiger Mixed IME - English & Developer Lexicon
 # Format: lower_key	surface	log_prob	is_tech
-# Total entries: 18197 (curated tech: 1017)
+# Total entries: 18210 (curated tech: 1030)
 the	the	-4.5000	0
 of	of	-4.9722	0
 and	and	-4.9821	0
@@ -118,6 +118,7 @@ gemini	Gemini	-5.3500	1
 golang	Golang	-5.3500	1
 graph	graph	-5.3500	1
 inference	inference	-5.3500	1
+iphone	iPhone	-5.3500	1
 kernel	kernel	-5.3500	1
 latency	latency	-5.3500	1
 layout	layout	-5.3500	1
@@ -253,6 +254,7 @@ future	Future	-5.5500	1
 generic	generic	-5.5500	1
 ide	IDE	-5.5500	1
 integer	integer	-5.5500	1
+ipad	iPad	-5.5500	1
 kafka	Kafka	-5.5500	1
 kotlin	Kotlin	-5.5500	1
 mac	Mac	-5.5500	1
@@ -346,6 +348,7 @@ pytest	pytest	-5.6500	1
 ram	RAM	-5.6500	1
 rest	REST	-5.6500	1
 rollback	rollback	-5.6500	1
+saas	SaaS	-5.6500	1
 slack	Slack	-5.6500	1
 staging	staging	-5.6500	1
 stdout	stdout	-5.6500	1
@@ -396,10 +399,12 @@ finetune	fine-tune	-5.7500	1
 formatter	formatter	-5.7500	1
 fullstack	full-stack	-5.7500	1
 gui	GUI	-5.7500	1
+homebrew	Homebrew	-5.7500	1
 hostname	hostname	-5.7500	1
 hotfix	hotfix	-5.7500	1
 ip	IP	-5.7500	1
 ipc	IPC	-5.7500	1
+jsonl	JSONL	-5.7500	1
 latex	LaTeX	-5.7500	1
 lexicon	lexicon	-5.7500	1
 license	LICENSE	-5.7500	1
@@ -491,6 +496,7 @@ arm	ARM	-5.8500	1
 cd	CD	-5.8500	1
 changelog	changelog	-5.8500	1
 clickhouse	ClickHouse	-5.8500	1
+colab	Colab	-5.8500	1
 coroutine	coroutine	-5.8500	1
 cve	CVE	-5.8500	1
 dart	Dart	-5.8500	1
@@ -588,6 +594,7 @@ vulkan	Vulkan	-5.9000	1
 webgl	WebGL	-5.9000	1
 webp	WebP	-5.9000	1
 wireguard	WireGuard	-5.9000	1
+airdrop	AirDrop	-5.9500	1
 alpine	Alpine	-5.9500	1
 ansible	Ansible	-5.9500	1
 arch	Arch	-5.9500	1
@@ -771,6 +778,7 @@ mainline	mainline	-6.0500	1
 mariadb	MariaDB	-6.0500	1
 moe	MoE	-6.0500	1
 musl	musl	-6.0500	1
+nextcloud	Nextcloud	-6.0500	1
 nix	Nix	-6.0500	1
 nixos	NixOS	-6.0500	1
 opentelemetry	OpenTelemetry	-6.0500	1
@@ -792,8 +800,10 @@ triton	Triton	-6.0500	1
 trpc	tRPC	-6.0500	1
 uri	URI	-6.0500	1
 uvicorn	Uvicorn	-6.0500	1
+vad	VAD	-6.0500	1
 wandb	W&B	-6.0500	1
 wasm-bindgen	wasm-bindgen	-6.0500	1
+webdav	WebDAV	-6.0500	1
 wubi	Wubi	-6.0500	1
 zustand	Zustand	-6.0500	1
 abi	ABI	-6.1000	1
@@ -810,6 +820,7 @@ codespaces	Codespaces	-6.1000	1
 codeswitch	code-switch	-6.1000	1
 deque	deque	-6.1000	1
 dioxus	Dioxus	-6.1000	1
+directml	DirectML	-6.1000	1
 ed25519	Ed25519	-6.1000	1
 gecko	Gecko	-6.1000	1
 hevc	HEVC	-6.1000	1
@@ -830,7 +841,9 @@ passkey	Passkey	-6.1000	1
 pid	PID	-6.1000	1
 pkg	pkg	-6.1000	1
 podman	Podman	-6.1000	1
+pulumi	Pulumi	-6.1000	1
 qdrant	Qdrant	-6.1000	1
+safetensors	Safetensors	-6.1000	1
 semver	SemVer	-6.1000	1
 tantivy	Tantivy	-6.1000	1
 tmp	tmp	-6.1000	1
