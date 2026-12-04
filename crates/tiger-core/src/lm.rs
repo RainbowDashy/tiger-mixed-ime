@@ -1,0 +1,518 @@
+use std::collections::HashMap;
+use crate::dict::TigerDict;
+use crate::fivegram::{FivegramLm, EOS_CP};
+
+/// Hybrid context token: a single Chinese char is `Zh(c)`, and an ENTIRE English span
+/// (`EngAuto`, `EngCap`, `EngVerbatim`, `EngTypo`) collapses to a single `En` token so
+/// multi-letter English words never flush Chinese left-context!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextToken {
+    Bos,
+    Zh(char),
+    En,
+}
+
+pub struct ZhLm {
+    unigrams: HashMap<char, f64>,
+    bigrams: HashMap<(char, char), f64>,
+    trigrams: HashMap<(char, char, char), f64>,
+    words_short: HashMap<[char; 5], f64>,
+    x_left: HashMap<char, f64>,
+    x_right: HashMap<char, f64>,
+    pub fivegram: Option<FivegramLm>,
+    pub bigram_count: usize,
+    pub trigram_count: usize,
+    pub phrase_count: usize,
+}
+
+impl ZhLm {
+    pub fn from_tsv(content: &str) -> Self {
+        let mut unigrams = HashMap::new();
+        let mut bigrams = HashMap::new();
+        let mut trigrams = HashMap::new();
+        let mut words_short = HashMap::new();
+        let mut long_word_count = 0usize;
+        let mut x_left = HashMap::new();
+        let mut x_right = HashMap::new();
+
+        for raw_line in content.lines() {
+            let line = raw_line.trim_end_matches('\r').trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            match parts[0].trim() {
+                "U" => {
+                    let mut chars = parts[1].chars();
+                    if let (Some(c), None) = (chars.next(), chars.next()) {
+                        if let Ok(val) = parts[2].trim().parse::<f64>() {
+                            unigrams.insert(c, val);
+                        }
+                    }
+                }
+                "B" => {
+                    let mut chars = parts[1].chars();
+                    if let (Some(c1), Some(c2), None) = (chars.next(), chars.next(), chars.next())
+                    {
+                        if let Ok(val) = parts[2].trim().parse::<f64>() {
+                            bigrams.insert((c1, c2), val);
+                        }
+                    }
+                }
+                "T" => {
+                    let mut chars = parts[1].chars();
+                    if let (Some(c1), Some(c2), Some(c3), None) =
+                        (chars.next(), chars.next(), chars.next(), chars.next())
+                    {
+                        if let Ok(val) = parts[2].trim().parse::<f64>() {
+                            trigrams.insert((c1, c2, c3), val);
+                        }
+                    }
+                }
+                "W" => {
+                    let word = parts[1].trim();
+                    if let Ok(val) = parts[2].trim().parse::<f64>() {
+                        let chars: Vec<char> = word.chars().collect();
+                        if (2..=5).contains(&chars.len()) {
+                            let mut key = ['\0'; 5];
+                            for (i, &c) in chars.iter().enumerate() {
+                                key[i] = c;
+                            }
+                            let cur = words_short.entry(key).or_insert(val);
+                            if val > *cur {
+                                *cur = val;
+                            }
+                        } else if chars.len() > 5 {
+                            long_word_count += 1;
+                        }
+                    }
+                }
+                "X" => {
+                    if parts.len() >= 4 {
+                        let side = parts[1].trim();
+                        let mut chars = parts[2].chars();
+                        if let (Some(c), None) = (chars.next(), chars.next()) {
+                            if let Ok(val) = parts[3].trim().parse::<f64>() {
+                                match side {
+                                    "L" => {
+                                        x_left.insert(c, val);
+                                    }
+                                    "R" => {
+                                        x_right.insert(c, val);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let bigram_count = bigrams.len();
+        let trigram_count = trigrams.len();
+        let phrase_count = words_short.len() + long_word_count;
+
+        Self {
+            unigrams,
+            bigrams,
+            trigrams,
+            words_short,
+            x_left,
+            x_right,
+            fivegram: None,
+            bigram_count,
+            trigram_count,
+            phrase_count,
+        }
+    }
+
+    pub fn set_fivegram(&mut self, fg: FivegramLm) {
+        self.fivegram = Some(fg);
+    }
+
+    #[inline]
+    pub fn has_fivegram(&self) -> bool {
+        self.fivegram.is_some()
+    }
+
+    #[inline]
+    pub fn score_zh_5g(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+    ) -> f64 {
+        let base = if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob(h_cps, ch as u32)
+        } else {
+            -8.0
+        };
+        // OOV compound rescue: when the 5-gram has NO observed bigram for `(prev_c, ch)`
+        // (e.g. modern IME/tech terms like `虎码`), check our 130k `words_short` lexicon!
+        let tlen = (zh_tail_len as usize).min(4);
+        if tlen >= 1 {
+            let prev_c = zh_tail[tlen - 1];
+            let observed = self
+                .fivegram
+                .as_ref()
+                .is_some_and(|fg| fg.has_bigram(prev_c as u32, ch as u32));
+            let mut best_w = 0.0_f64;
+            for prefix_take in 1..=tlen {
+                let start = tlen - prefix_take;
+                let mut key = ['\0'; 5];
+                for j in 0..prefix_take {
+                    key[j] = zh_tail[start + j];
+                }
+                key[prefix_take] = ch;
+                if let Some(&b) = self.words_short.get(&key) {
+                    if b > best_w {
+                        best_w = b;
+                    }
+                }
+            }
+            if !observed && best_w >= 1.2 {
+                return base + 4.6 + 0.5 * (best_w - 1.2);
+            } else if best_w >= 2.08 {
+                return base.max(-3.0) + 1.2;
+            }
+        }
+        base
+    }
+
+    #[inline]
+    pub fn eos_ln_prob_5g(&self, h_cps: &[u32]) -> f64 {
+        if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob(h_cps, EOS_CP)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn char_isolation_penalty_5g(
+        &self,
+        ch: char,
+        left_zh: Option<char>,
+        right_zh: Option<char>,
+    ) -> f64 {
+        let Some(fg) = &self.fivegram else {
+            return 0.0;
+        };
+        let cp = ch as u32;
+        let rank = fg.freq_rank(cp);
+        if rank <= 3200 && cp <= 0x9FFF {
+            return 0.0;
+        }
+        let left_hit = left_zh.is_some_and(|l| fg.has_bigram(l as u32, cp));
+        let right_hit = right_zh.is_some_and(|r| fg.has_bigram(cp, r as u32));
+        if left_hit || right_hit {
+            0.0
+        } else if cp > 0x9FFF || rank > 9000 {
+            5.5
+        } else {
+            2.2
+        }
+    }
+
+    pub fn minimal_fallback() -> Self {
+        const FALLBACK_LM: &str = "\
+B\t写个\t-2.4
+B\t我用\t-1.8
+B\t虎码\t-0.7
+B\t整句\t-1.1
+B\t输入\t-0.9
+B\t句输\t-2.8
+B\t入效\t-3.2
+B\t效率\t-0.8
+B\t率很\t-2.2
+B\t很高\t-1.0
+B\t代码\t-1.1
+B\t仓库\t-1.0
+B\t服务\t-1.2
+B\t调用\t-1.3
+B\t接口\t-1.1
+B\t提交\t-1.2
+B\t上的\t-1.4
+B\t项目\t-1.2
+B\t测试\t-1.2
+B\t问题\t-1.1
+B\t我们\t-1.1
+B\t这个\t-1.3
+B\t可以\t-1.1
+B\t需要\t-1.3
+W\t虎码\t2.6
+W\t整句\t2.2
+W\t输入\t2.4
+W\t效率\t2.5
+W\t很高\t2.3
+W\t代码\t1.8
+W\t仓库\t2.0
+W\t服务\t1.8
+W\t调用\t1.8
+W\t接口\t1.9
+W\t提交\t1.8
+W\t上的\t1.2
+W\t项目\t1.8
+W\t测试\t1.8
+W\t问题\t1.8
+W\t我们\t1.5
+W\t这个\t1.4
+W\t可以\t1.5
+X\tL\t用\t1.1
+X\tL\t写\t0.9
+X\tL\t个\t0.9
+X\tL\t在\t1.0
+X\tL\t把\t0.9
+X\tL\t调\t0.8
+X\tL\t交\t0.9
+X\tL\t看\t0.7
+X\tR\t的\t1.0
+X\tR\t上\t1.0
+X\tR\t中\t0.9
+X\tR\t了\t0.8
+X\tR\t里\t0.9
+X\tR\t仓\t1.1
+X\tR\t服\t0.9
+X\tR\t接\t0.9
+X\tR\t代\t0.9
+X\tR\t项\t0.8
+X\tR\t写\t0.9
+";
+        Self::from_tsv(FALLBACK_LM)
+    }
+
+    /// Supplement Chinese phrase cohesion (`W`) and conditional bigrams (`B`) from `tigress_ci.dict.yaml`
+    /// when present in `data_dir` (never overwriting explicit entries already loaded from `zh_lm.tsv`).
+    pub fn ingest_rime_phrase_dict(&mut self, content: &str) {
+        let mut in_body = false;
+        let mut c1_totals: HashMap<char, u64> = HashMap::new();
+        let mut pair_weights: HashMap<(char, char), u64> = HashMap::new();
+        let mut added_long = 0usize;
+
+        for raw_line in content.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if !in_body {
+                if line.trim() == "..." {
+                    in_body = true;
+                }
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut split = line.split('\t');
+            let Some(word) = split.next().map(str::trim) else {
+                continue;
+            };
+            let weight: u64 = split
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if weight == 0 {
+                continue;
+            }
+
+            let chars: Vec<char> = word.chars().collect();
+            if chars.len() < 2 || !chars.iter().all(|&c| is_cjk_char(c)) {
+                continue;
+            }
+
+            for win in chars.windows(2) {
+                let c1 = win[0];
+                let c2 = win[1];
+                *c1_totals.entry(c1).or_insert(0) += weight;
+                *pair_weights.entry((c1, c2)).or_insert(0) += weight;
+            }
+
+            let bonus =
+                (1.35 + 0.25 * ((weight as f64 + 1.0).ln() - 3.0)).clamp(1.15, 3.20);
+            if chars.len() <= 5 {
+                let mut key = ['\0'; 5];
+                for (i, &c) in chars.iter().enumerate() {
+                    key[i] = c;
+                }
+                self.words_short.entry(key).or_insert(bonus);
+            } else {
+                added_long += 1;
+            }
+        }
+
+        for ((c1, c2), pw) in pair_weights {
+            if !self.bigrams.contains_key(&(c1, c2)) {
+                let denom = (c1_totals.get(&c1).copied().unwrap_or(pw) as f64) + 1800.0;
+                let ln_cond = ((pw as f64) / denom).ln().clamp(-6.5, -0.35);
+                self.bigrams.insert((c1, c2), ln_cond);
+            }
+        }
+
+        self.bigram_count = self.bigrams.len();
+        self.phrase_count = self.words_short.len() + added_long;
+    }
+
+    pub fn unigram_ln_prob(&self, ch: char, dict: &TigerDict) -> f64 {
+        self.unigrams
+            .get(&ch)
+            .copied()
+            .unwrap_or_else(|| dict.fallback_unigram_ln_prob(ch))
+    }
+
+    /// Interpolated trigram/bigram/unigram log-probability + 2..=5 char word cohesion bonus (`W`).
+    pub fn score_zh_char(
+        &self,
+        ch: char,
+        prev2: ContextToken,
+        prev1: ContextToken,
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        dict: &TigerDict,
+    ) -> f64 {
+        let ln_u = self.unigram_ln_prob(ch, dict);
+        let u = ln_u.exp();
+
+        let base_ln = match prev1 {
+            ContextToken::Zh(c1) => {
+                if let ContextToken::Zh(c0) = prev2 {
+                    if let Some(&ln_t) = self.trigrams.get(&(c0, c1, ch)) {
+                        let t = ln_t.exp();
+                        let b = self
+                            .bigrams
+                            .get(&(c1, ch))
+                            .map(|&v| v.exp())
+                            .unwrap_or(u);
+                        (0.65 * t + 0.25 * b + 0.10 * u).ln()
+                    } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
+                        let b = ln_b.exp();
+                        (0.75 * b + 0.25 * u).ln()
+                    } else {
+                        ln_u - 0.45
+                    }
+                } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
+                    let b = ln_b.exp();
+                    (0.75 * b + 0.25 * u).ln()
+                } else {
+                    ln_u - 0.45
+                }
+            }
+            ContextToken::En => {
+                // Hybrid skip-bigram across an English span: `[Zh(c0), En] -> Zh(ch)`!
+                if let ContextToken::Zh(c0) = prev2 {
+                    if let Some(&ln_b) = self.bigrams.get(&(c0, ch)) {
+                        let b = ln_b.exp();
+                        (0.30 * b + 0.70 * u).ln()
+                    } else {
+                        ln_u
+                    }
+                } else {
+                    ln_u
+                }
+            }
+            ContextToken::Bos => ln_u,
+        };
+
+        // Check 2..=5 char contiguous Chinese word suffixes ending at `ch`.
+        let tlen = (zh_tail_len as usize).min(4);
+        let mut best_word_bonus = 0.0_f64;
+        for prefix_take in 1..=tlen {
+            let start = tlen - prefix_take;
+            let mut key = ['\0'; 5];
+            for j in 0..prefix_take {
+                key[j] = zh_tail[start + j];
+            }
+            key[prefix_take] = ch;
+            if let Some(&bonus) = self.words_short.get(&key) {
+                if bonus > best_word_bonus {
+                    best_word_bonus = bonus;
+                }
+            }
+        }
+
+        base_ln + best_word_bonus
+    }
+
+    pub fn cross_left_bonus(&self, prev1: ContextToken) -> f64 {
+        if let ContextToken::Zh(c) = prev1 {
+            self.x_left.get(&c).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn cross_right_bonus(&self, prev1: ContextToken, next_zh: char) -> f64 {
+        if prev1 == ContextToken::En {
+            self.x_right.get(&next_zh).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Seed `[prev2, prev1]` and `zh_tail` from `committed_history` so left-context carries across commits!
+pub fn seed_context_from_history(history: &str) -> ([ContextToken; 2], [char; 4], u8) {
+    let trimmed = history.trim_end_matches(' ');
+    if trimmed.is_empty() {
+        return ([ContextToken::Bos, ContextToken::Bos], ['\0'; 4], 0);
+    }
+
+    // Inspect at most the last 64 characters of `committed_history` for O(1) left-context LM scoring.
+    let char_count = trimmed.chars().count();
+    let skip = char_count.saturating_sub(64);
+    let window: String = trimmed.chars().skip(skip).collect();
+
+    // Tokenize tail of committed_history into collapsed ContextTokens + trailing contiguous CJK chars.
+    let mut tokens: Vec<ContextToken> = Vec::new();
+    let mut zh_run: Vec<char> = Vec::new();
+    let mut in_en = false;
+
+    for ch in window.chars() {
+        if is_cjk_char(ch) {
+            in_en = false;
+            tokens.push(ContextToken::Zh(ch));
+            zh_run.push(ch);
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/') {
+            zh_run.clear();
+            if !in_en {
+                tokens.push(ContextToken::En);
+                in_en = true;
+            }
+        } else if ch == ' ' {
+            in_en = false;
+            zh_run.clear();
+        } else {
+            // Punctuation resets sentence boundary to Bos
+            tokens.clear();
+            zh_run.clear();
+            in_en = false;
+        }
+    }
+
+    let prev1 = tokens.last().copied().unwrap_or(ContextToken::Bos);
+    let prev2 = if tokens.len() >= 2 {
+        tokens[tokens.len() - 2]
+    } else {
+        ContextToken::Bos
+    };
+
+    let take = zh_run.len().min(4);
+    let mut tail = ['\0'; 4];
+    for (i, &c) in zh_run[zh_run.len() - take..].iter().enumerate() {
+        tail[i] = c;
+    }
+
+    ([prev2, prev1], tail, take as u8)
+}
+
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{20000}'..='\u{323AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}

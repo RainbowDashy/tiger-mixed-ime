@@ -1,0 +1,4176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>虎码二三四码 + 英文混输 · 整句手感验证沙盒</title>
+  <style>
+    :root {
+      /* Chime Aesthetic: 宣纸暖白 (Warm Xuan Paper) + 雾蓝晴空 (Mist Slate Sky) */
+      --bg-canvas: #f5f2eb;
+      --bg-canvas-top: #f8f6f1;
+      --bg-panel: #fdfcfa;
+      --bg-card: #ffffff;
+      --bg-subtle: #f3f0e8;
+      --bg-mist: #eef4f8;
+      --bg-mist-strong: #dfeaf2;
+
+      --border-soft: #e5e0d5;
+      --border-mid: #d3cdc0;
+      --border-mist: #bfd2e0;
+      --border-focus: #3b7696;
+
+      --text-ink: #1e293b;
+      --text-secondary: #475569;
+      --text-muted: #78716c;
+      --text-faint: #94a3b8;
+
+      --accent-primary: #275d7b;
+      --accent-primary-hover: #1e4b64;
+      --accent-primary-bg: #eaf3f8;
+
+      /* SpanKind Semantic Palette */
+      --emerald-fg: #047857;
+      --emerald-bg: #ecfdf5;
+      --emerald-bd: #a7f3d0;
+
+      --teal-fg: #0f766e;
+      --teal-bg: #f0fdfa;
+      --teal-bd: #99f6e4;
+
+      --slate-fg: #334155;
+      --slate-bg: #f1f5f9;
+      --slate-bd: #cbd5e1;
+
+      --amber-fg: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-bd: #fde68a;
+
+      --cyan-fg: #0e7490;
+      --cyan-bg: #ecfeff;
+      --cyan-bd: #a5f3fc;
+
+      --violet-fg: #6d28d9;
+      --violet-bg: #f5f3ff;
+      --violet-bd: #ddd6fe;
+
+      --indigo-fg: #4338ca;
+      --indigo-bg: #eef2ff;
+      --indigo-bd: #c7d2fe;
+
+      --blue-fg: #1d4ed8;
+      --blue-bg: #eff6ff;
+      --blue-bd: #bfdbfe;
+
+      --rose-fg: #be123c;
+      --rose-bg: #fff1f2;
+      --rose-bd: #fecdd3;
+
+      --shadow-sm: 0 1px 2px rgba(30, 41, 59, 0.04), 0 1px 1px rgba(30, 41, 59, 0.02);
+      --shadow-md: 0 6px 18px -4px rgba(30, 41, 59, 0.07), 0 2px 6px -1px rgba(30, 41, 59, 0.04);
+      --shadow-ime: 0 10px 28px -6px rgba(28, 56, 78, 0.12), 0 2px 8px -2px rgba(28, 56, 78, 0.06);
+
+      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 6px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      min-height: 100%;
+      background: linear-gradient(180deg, var(--bg-canvas-top) 0%, var(--bg-canvas) 100%);
+      color: var(--text-ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ==================== 1. TOP HEADER BAR ==================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(253, 252, 250, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border-soft);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-seal {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #275d7b 0%, #3a7ca0 100%);
+      color: #fff;
+      font-weight: 700;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 6px rgba(39, 93, 123, 0.25);
+      letter-spacing: 0.5px;
+      flex-shrink: 0;
+    }
+
+    .brand-titles h1 {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-ink);
+      letter-spacing: 0.2px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .telemetry-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .tele-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-soft);
+      box-shadow: var(--shadow-sm);
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .tele-pill .label {
+      color: var(--text-muted);
+      font-size: 11.5px;
+    }
+
+    .tele-pill .val {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: var(--text-ink);
+    }
+
+    .tele-pill.latency .val {
+      color: var(--teal-fg);
+    }
+
+    .tele-pill.tele-fivegram {
+      background: var(--emerald-bg);
+      border-color: var(--emerald-bd);
+      color: var(--emerald-fg);
+      font-weight: 700;
+    }
+
+    .tele-pill.tele-sqlite {
+      background: var(--bg-mist);
+      border-color: var(--border-mist);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .tele-pill.tele-sqlite:hover {
+      border-color: var(--border-focus);
+      background: var(--bg-mist-strong);
+    }
+
+    .tele-pill.tele-sqlite .val {
+      color: var(--accent-primary);
+    }
+
+    .fsm-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: all 0.14s ease;
+    }
+
+    .fsm-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .fsm-idle {
+      background: var(--slate-bg);
+      color: var(--slate-fg);
+      border-color: var(--slate-bd);
+    }
+
+    .fsm-dual_track {
+      background: var(--bg-mist);
+      color: var(--accent-primary);
+      border-color: var(--border-mist);
+    }
+
+    .fsm-cap_span {
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+      border-color: var(--blue-bd);
+    }
+
+    .fsm-verbatim_span {
+      background: var(--indigo-bg);
+      color: var(--indigo-fg);
+      border-color: var(--indigo-bd);
+    }
+
+    .fsm-reverse_lookup {
+      background: linear-gradient(135deg, #fffbeb 0%, #f5f3ff 100%);
+      color: #7c2d12;
+      border-color: #f59e0b;
+    }
+
+    .fsm-quick_symbol {
+      background: var(--cyan-bg);
+      color: var(--cyan-fg);
+      border-color: var(--cyan-bd);
+    }
+
+    /* ==================== MAIN WORKSPACE GRID ==================== */
+    .workspace {
+      max-width: 1640px;
+      margin: 0 auto;
+      padding: 16px 20px 28px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.26fr) minmax(420px, 0.94fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1180px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .col-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 11px 16px;
+      background: linear-gradient(180deg, #ffffff 0%, #faf8f4 100%);
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text-ink);
+    }
+
+    .panel-title .step-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--accent-primary-bg);
+      color: var(--accent-primary);
+      border: 1px solid var(--border-mist);
+    }
+
+    .panel-body {
+      padding: 14px 16px;
+    }
+
+    /* ==================== 2. LIVE TYPING CANVAS & IME BAR ==================== */
+    .focus-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-soft);
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+      transition: all 0.15s ease;
+    }
+
+    .focus-indicator.active {
+      background: var(--emerald-bg);
+      border-color: var(--emerald-bd);
+      color: var(--emerald-fg);
+      font-weight: 600;
+    }
+
+    .typing-sheet {
+      position: relative;
+      min-height: 142px;
+      max-height: 260px;
+      overflow-y: auto;
+      padding: 16px 18px;
+      background: #ffffff;
+      border: 2px solid var(--border-mid);
+      border-radius: var(--radius-md);
+      cursor: text;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      font-size: 18px;
+      line-height: 1.85;
+      letter-spacing: 0.2px;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .typing-sheet:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px rgba(59, 118, 150, 0.14);
+    }
+
+    .committed-text {
+      color: var(--text-ink);
+    }
+
+    .canvas-placeholder {
+      color: var(--text-faint);
+      font-size: 14.5px;
+      user-select: none;
+      pointer-events: none;
+    }
+
+    /* Inline Chime-Style Preedit Strip */
+    .preedit-strip {
+      display: inline;
+      padding: 1px 2px;
+      border-radius: 4px;
+    }
+
+    .preedit-seg {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 3px;
+      padding: 0 3px 1px;
+      margin: 0 1px;
+      border-radius: 4px;
+      position: relative;
+      transition: background 0.12s ease;
+    }
+
+    /* Frozen Prefix: 8-key horizon stability */
+    .preedit-seg.seg-frozen {
+      background: rgba(39, 93, 123, 0.085);
+      border-bottom: 2.5px solid #245973;
+      color: #153e54;
+      font-weight: 500;
+    }
+
+    .lock-icon {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      color: #245973;
+      opacity: 0.88;
+      transform: translateY(-1px);
+    }
+
+    /* Active Tail */
+    .preedit-seg.seg-active {
+      background: rgba(15, 118, 110, 0.06);
+      border-bottom: 2px dashed #0d9488;
+      color: var(--text-ink);
+    }
+
+    /* Auto English in preedit */
+    .preedit-seg.seg-en-auto {
+      background: var(--violet-bg);
+      border-bottom: 2px dashed #7c3aed;
+      color: var(--violet-fg);
+      font-family: var(--font-mono);
+      font-size: 0.94em;
+    }
+
+    /* Uppercase English Span */
+    .preedit-seg.seg-en-cap {
+      background: var(--blue-bg);
+      border-bottom: 2px dashed #2563eb;
+      color: var(--blue-fg);
+      font-family: var(--font-mono);
+      font-size: 0.94em;
+    }
+
+    /* 'verbatim' English Capsule */
+    .preedit-seg.seg-en-verbatim {
+      background: var(--indigo-bg);
+      border: 1px solid var(--indigo-bd);
+      color: var(--indigo-fg);
+      border-radius: 6px;
+      padding: 0 7px;
+      margin: 0 2px;
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(67, 56, 202, 0.08);
+    }
+
+    /* Unfinished Raw Tail */
+    .preedit-seg.seg-tail-raw {
+      background: var(--slate-bg);
+      border-bottom: 2px dotted #64748b;
+      color: var(--slate-fg);
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+    }
+
+    /* ` Pinyin Reverse Lookup Span */
+    .preedit-seg.seg-py-lookup {
+      background: linear-gradient(135deg, #fffbeb 0%, #f5f3ff 100%);
+      border: 1px solid #f59e0b;
+      color: #7c2d12;
+      border-radius: 6px;
+      padding: 0 7px;
+      margin: 0 2px;
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(180, 83, 9, 0.1);
+    }
+
+    /* ;x / /xx Quick Symbol Span */
+    .preedit-seg.seg-quick-sym {
+      background: var(--cyan-bg);
+      border: 1px solid var(--cyan-bd);
+      color: var(--cyan-fg);
+      border-radius: 6px;
+      padding: 0 7px;
+      margin: 0 2px;
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(14, 116, 144, 0.1);
+    }
+
+    .seg-mode-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 0 4px;
+      border-radius: 4px;
+      line-height: 1.35;
+      transform: translateY(-1px);
+    }
+
+    .seg-tag-py {
+      background: #fef3c7;
+      color: #9a3412;
+      border: 1px solid #fcd34d;
+    }
+
+    .seg-tag-sym {
+      background: #cffafe;
+      color: #0e7490;
+      border: 1px solid #67e8f9;
+    }
+
+    /* ; Rank-Locked Amber Tag */
+    .rank-lock-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: #fef3c7;
+      border: 1px solid #f59e0b;
+      color: #b45309;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.35;
+      transform: translateY(-2px);
+    }
+
+    .blinking-caret {
+      display: inline-block;
+      width: 2px;
+      height: 1.18em;
+      background: var(--accent-primary);
+      vertical-align: text-bottom;
+      margin-left: 1px;
+      border-radius: 1px;
+      animation: caretPulse 1.05s steps(2, start) infinite;
+    }
+
+    .typing-sheet:not(:focus) .blinking-caret {
+      opacity: 0.35;
+      animation: none;
+    }
+
+    @keyframes caretPulse {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    /* Preedit Legend + Event Trace Bar */
+    .preedit-meta-row {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .preedit-legend {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .legend-swatch-frozen {
+      display: inline-block;
+      width: 14px;
+      height: 8px;
+      background: rgba(39, 93, 123, 0.14);
+      border-bottom: 2.5px solid #245973;
+    }
+
+    .legend-swatch-active {
+      display: inline-block;
+      width: 14px;
+      height: 8px;
+      background: rgba(15, 118, 110, 0.1);
+      border-bottom: 2px dashed #0d9488;
+    }
+
+    .event-note-pill {
+      font-family: var(--font-sans);
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+      border: 1px solid var(--border-mist);
+      padding: 2px 9px;
+      border-radius: 999px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Floating Candidate Bar */
+    .ime-floating-bar {
+      margin-top: 12px;
+      background: linear-gradient(180deg, #ffffff 0%, #f9f8f5 100%);
+      border: 1px solid var(--border-mist);
+      border-radius: 12px;
+      box-shadow: var(--shadow-ime);
+      padding: 10px 12px;
+    }
+
+    .ime-raw-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed var(--border-soft);
+      margin-bottom: 9px;
+      flex-wrap: wrap;
+    }
+
+    .raw-ribbon {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 24px;
+      flex-wrap: wrap;
+    }
+
+    .raw-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: var(--text-muted);
+      background: var(--bg-subtle);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+
+    .raw-code-stream {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--accent-primary);
+      letter-spacing: 0.5px;
+      word-break: break-all;
+    }
+
+    .raw-code-stream .ctrl-quote {
+      color: var(--indigo-fg);
+      background: var(--indigo-bg);
+      padding: 0 3px;
+      border-radius: 3px;
+    }
+
+    .raw-code-stream .ctrl-semi {
+      color: var(--amber-fg);
+      background: var(--amber-bg);
+      padding: 0 3px;
+      border-radius: 3px;
+    }
+
+    .raw-code-stream .ctrl-backtick {
+      color: #9a3412;
+      background: #fef3c7;
+      border: 1px solid #fde68a;
+      padding: 0 4px;
+      border-radius: 3px;
+    }
+
+    .raw-code-stream .ctrl-slash {
+      color: var(--cyan-fg);
+      background: var(--cyan-bg);
+      border: 1px solid var(--cyan-bd);
+      padding: 0 4px;
+      border-radius: 3px;
+    }
+
+    .raw-meta-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    /* Candidate Strip */
+    .candidate-strip {
+      display: flex;
+      align-items: stretch;
+      gap: 7px;
+      flex-wrap: wrap;
+      min-height: 44px;
+    }
+
+    .cand-empty {
+      display: flex;
+      align-items: center;
+      color: var(--text-faint);
+      font-size: 12.5px;
+      padding: 6px 4px;
+    }
+
+    .cand-item {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-soft);
+      cursor: pointer;
+      transition: all 0.12s ease;
+      min-width: 78px;
+      user-select: none;
+    }
+
+    .cand-item:hover {
+      border-color: var(--border-focus);
+      background: var(--bg-mist);
+      transform: translateY(-1px);
+    }
+
+    .cand-item.cand-primary {
+      background: linear-gradient(135deg, #eaf3f9 0%, #f3f8fc 100%);
+      border-color: #7fb0cc;
+      box-shadow: 0 2px 6px rgba(39, 93, 123, 0.1);
+    }
+
+    .cand-top {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+
+    .cand-idx {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+
+    .cand-item.cand-primary .cand-idx {
+      background: var(--accent-primary);
+      color: #ffffff;
+    }
+
+    .cand-text {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-ink);
+    }
+
+    .cand-comment-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 1px;
+    }
+
+    .cand-comment-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 5px;
+      line-height: 1.35;
+      max-width: 260px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cand-comment-pill.comment-lookup {
+      background: linear-gradient(135deg, #fffbeb 0%, #f5f3ff 100%);
+      border: 1px solid #fcd34d;
+      color: #7c2d12;
+      font-family: var(--font-sans);
+    }
+
+    .cand-comment-pill.comment-habit {
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-bd);
+      color: var(--emerald-fg);
+      font-family: var(--font-mono);
+    }
+
+    .cand-comment-pill.comment-neg {
+      background: var(--rose-bg);
+      border: 1px solid var(--rose-bd);
+      color: var(--rose-fg);
+      font-family: var(--font-mono);
+    }
+
+    .cand-comment-pill.comment-sym {
+      background: var(--cyan-bg);
+      border: 1px solid var(--cyan-bd);
+      color: var(--cyan-fg);
+    }
+
+    .cand-conf-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .cand-conf-track {
+      flex: 1;
+      height: 4px;
+      background: rgba(148, 163, 184, 0.22);
+      border-radius: 999px;
+      overflow: hidden;
+      min-width: 36px;
+    }
+
+    .cand-conf-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #3a7ca0, #0d9488);
+      border-radius: 999px;
+      transition: width 0.16s ease;
+    }
+
+    .cand-conf-pct {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    /* Shortcut Hints + Virtual Quick-Poke Keys */
+    .ime-footer-row {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .shortcut-hint-line {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .shortcut-hint-line kbd {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-mid);
+      color: var(--text-secondary);
+    }
+
+    .poke-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .poke-keys {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .poke-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      color: var(--text-ink);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 1px 0 var(--border-mid);
+      transition: all 0.1s ease;
+    }
+
+    .poke-btn:hover {
+      background: var(--bg-mist);
+      border-color: var(--border-focus);
+      color: var(--accent-primary);
+    }
+
+    .poke-btn:active {
+      transform: translateY(1px);
+      box-shadow: none;
+    }
+
+    .poke-btn .keycap {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      color: var(--accent-primary);
+    }
+
+    .poke-btn.danger:hover {
+      background: var(--rose-bg);
+      border-color: var(--rose-bd);
+      color: var(--rose-fg);
+    }
+
+    /* ==================== REVERSE LOOKUP CHEAT-SHEET ==================== */
+    .lookup-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-md);
+    }
+
+    .lookup-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .lookup-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-ink);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .lookup-presets {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .preset-chip {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .preset-chip:hover {
+      border-color: var(--border-focus);
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+    }
+
+    .lookup-input-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    .lookup-input {
+      flex: 1;
+      min-width: 220px;
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      color: var(--text-ink);
+      outline: none;
+    }
+
+    .lookup-input:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(59, 118, 150, 0.14);
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 7px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--accent-primary);
+      background: var(--accent-primary);
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-primary-hover);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      color: var(--text-ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-mist);
+      border-color: var(--border-focus);
+      color: var(--accent-primary);
+    }
+
+    .lookup-hint-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 11px;
+      background: #ffffff;
+      border: 1px solid var(--border-mist);
+      border-radius: 8px;
+      margin-bottom: 9px;
+      flex-wrap: wrap;
+    }
+
+    .hint-code-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .hint-code-str {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+      padding: 2px 8px;
+      border-radius: 5px;
+      word-break: break-all;
+    }
+
+    .char-cards-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .char-code-card {
+      display: inline-flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+    }
+
+    .char-glyph-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 26px;
+      gap: 1px;
+    }
+
+    .char-glyph {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-ink);
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .char-pinyin {
+      font-size: 10.5px;
+      font-family: var(--font-sans);
+      color: var(--accent-primary);
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+
+    .char-meta-col {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .char-badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .char-root-split {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      background: var(--bg-subtle);
+      padding: 1px 6px;
+      border-radius: 4px;
+      line-height: 1.35;
+    }
+
+    /* ==================== 3. GUIDED WALKTHROUGH SCENARIOS ==================== */
+    .scenario-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .scen-tab {
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-soft);
+      background: #ffffff;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .scen-tab:hover {
+      border-color: var(--border-mist);
+      background: var(--bg-mist);
+    }
+
+    .scen-tab.active {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+      color: #ffffff;
+    }
+
+    .scenario-detail-card {
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-md);
+      padding: 13px 14px;
+    }
+
+    .scen-top-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .scen-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-ink);
+    }
+
+    .scen-desc {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-bottom: 10px;
+      line-height: 1.55;
+    }
+
+    .scen-expect-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: var(--bg-subtle);
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+
+    .scen-expect-text {
+      font-weight: 700;
+      color: var(--text-ink);
+    }
+
+    .match-pill {
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--emerald-bg);
+      color: var(--emerald-fg);
+      border: 1px solid var(--emerald-bd);
+    }
+
+    .keystroke-timeline {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      padding: 9px 10px;
+      background: #faf9f6;
+      border: 1px dashed var(--border-mid);
+      border-radius: 8px;
+      margin-bottom: 12px;
+    }
+
+    .ks-chip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      min-width: 22px;
+      height: 24px;
+      padding: 0 6px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: #ffffff;
+      border: 1px solid var(--border-mid);
+      color: var(--text-ink);
+      transition: all 0.12s ease;
+    }
+
+    .ks-chip.ks-done {
+      background: var(--emerald-bg);
+      border-color: var(--emerald-bd);
+      color: var(--emerald-fg);
+    }
+
+    .ks-chip.ks-next {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+      color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(39, 93, 123, 0.22);
+      transform: scale(1.06);
+    }
+
+    .ks-chip.ks-quote {
+      border-color: var(--indigo-bd);
+      color: var(--indigo-fg);
+    }
+
+    .ks-chip.ks-semi {
+      border-color: var(--amber-bd);
+      color: var(--amber-fg);
+    }
+
+    .scen-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .scen-btn-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .scen-progress-label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* ==================== 4. RIGHT COLUMN: LATTICE X-RAY & TUNING ==================== */
+    /* Color-coded SpanKind badges */
+    .kind-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .kind-primary2, .kind-single1 {
+      background: var(--emerald-bg);
+      color: var(--emerald-fg);
+      border-color: var(--emerald-bd);
+    }
+    .kind-primary3 {
+      background: var(--teal-bg);
+      color: var(--teal-fg);
+      border-color: var(--teal-bd);
+    }
+    .kind-primary4 {
+      background: var(--slate-bg);
+      color: var(--slate-fg);
+      border-color: var(--slate-bd);
+    }
+    .kind-redundant3, .kind-redundant4 {
+      background: var(--amber-bg);
+      color: var(--amber-fg);
+      border-color: var(--amber-bd);
+    }
+    .kind-stem2 {
+      background: var(--cyan-bg);
+      color: var(--cyan-fg);
+      border-color: var(--cyan-bd);
+    }
+    .kind-eng_auto {
+      background: var(--violet-bg);
+      color: var(--violet-fg);
+      border-color: var(--violet-bd);
+    }
+    .kind-eng_verbatim {
+      background: var(--indigo-bg);
+      color: var(--indigo-fg);
+      border-color: var(--indigo-bd);
+    }
+    .kind-eng_cap {
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+      border-color: var(--blue-bd);
+    }
+    .kind-eng_typo {
+      background: var(--rose-bg);
+      color: var(--rose-fg);
+      border-color: var(--rose-bd);
+    }
+    .kind-incomplete_tail {
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+      border-color: var(--border-mid);
+    }
+    .kind-pinyin_lookup {
+      background: linear-gradient(135deg, #fffbeb 0%, #f5f3ff 100%);
+      color: #9a3412;
+      border-color: #fcd34d;
+    }
+    .kind-quick_symbol {
+      background: var(--cyan-bg);
+      color: var(--cyan-fg);
+      border-color: var(--cyan-bd);
+    }
+    .kind-custom_phrase {
+      background: #ecfdf5;
+      color: #065f46;
+      border-color: #6ee7b7;
+    }
+
+    .xray-palette-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .xray-cand-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 490px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .xray-empty {
+      padding: 26px 14px;
+      text-align: center;
+      color: var(--text-muted);
+      background: #ffffff;
+      border: 1px dashed var(--border-mid);
+      border-radius: var(--radius-md);
+      font-size: 13px;
+    }
+
+    .xray-card {
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+    }
+
+    .xray-card.rank-1 {
+      border-color: #8cb6cf;
+      background: linear-gradient(180deg, #f7fbfe 0%, #ffffff 42%);
+    }
+
+    .xray-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .xray-head-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .xray-rank-pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+
+    .xray-card.rank-1 .xray-rank-pill {
+      background: var(--accent-primary);
+      color: #ffffff;
+    }
+
+    .xray-surface-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text-ink);
+    }
+
+    .xray-head-metrics {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .spans-chain {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .span-arrow {
+      display: flex;
+      align-items: center;
+      color: var(--text-faint);
+      font-size: 12px;
+      user-select: none;
+    }
+
+    .span-block {
+      background: #fcfbf9;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 5px 7px;
+      min-width: 96px;
+      max-width: 148px;
+      flex: 0 1 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .span-block:hover {
+      border-color: var(--border-focus);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .span-block.is-frozen {
+      border-left: 3px solid #245973;
+    }
+
+    .span-top-line {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .span-surf {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-ink);
+    }
+
+    .span-raw {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+      padding: 0 4px;
+      border-radius: 3px;
+    }
+
+    .span-mid-line {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .span-scores-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 7px;
+      padding-top: 3px;
+      border-top: 1px dashed var(--border-soft);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .sc-pos { color: var(--emerald-fg); font-weight: 600; }
+    .sc-neg { color: var(--amber-fg); font-weight: 600; }
+    .sc-neg-rose { color: var(--rose-fg); font-weight: 700; }
+    .sc-tot { color: var(--text-ink); font-weight: 700; }
+
+    .span-annotation {
+      font-size: 10.5px;
+      color: #7c2d12;
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-radius: 4px;
+      padding: 1px 5px;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    /* ==================== COMPANION & SQLITE SELF-LEARNING CARD ==================== */
+    .comp-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border-soft);
+      padding-bottom: 10px;
+    }
+
+    .comp-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-soft);
+      background: #ffffff;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .comp-tab:hover {
+      border-color: var(--border-mist);
+      background: var(--bg-mist);
+      color: var(--accent-primary);
+    }
+
+    .comp-tab.active,
+    .comp-tab.active:hover {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+      color: #ffffff;
+      box-shadow: 0 2px 6px rgba(39, 93, 123, 0.18);
+    }
+
+    .comp-tab-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+
+    .comp-tab.active .comp-tab-count {
+      background: rgba(255, 255, 255, 0.22);
+      color: #ffffff;
+    }
+
+    .comp-pane {
+      display: none;
+    }
+
+    .comp-pane.active {
+      display: block;
+    }
+
+    .wal-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 9px 12px;
+      background: #ffffff;
+      border: 1px solid var(--border-mist);
+      border-radius: 9px;
+      margin-bottom: 10px;
+    }
+
+    .wal-badges {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+
+    .wal-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-bd);
+      color: var(--emerald-fg);
+      font-weight: 700;
+      font-size: 11.5px;
+    }
+
+    .wal-stat-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--bg-subtle);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    .demo-status-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 11px;
+      margin-bottom: 10px;
+      border-radius: 8px;
+      background: var(--bg-mist);
+      border: 1px solid var(--border-mist);
+      color: var(--accent-primary);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .comp-table-wrap {
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      overflow-x: auto;
+      max-height: 250px;
+      overflow-y: auto;
+    }
+
+    .comp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      text-align: left;
+    }
+
+    .comp-table th {
+      position: sticky;
+      top: 0;
+      background: #faf8f4;
+      color: var(--text-muted);
+      font-weight: 700;
+      font-size: 11.5px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border-soft);
+      white-space: nowrap;
+      z-index: 1;
+    }
+
+    .comp-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid #f1eee7;
+      color: var(--text-ink);
+      vertical-align: middle;
+    }
+
+    .comp-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .comp-table tbody tr:hover {
+      background: var(--bg-mist);
+    }
+
+    .comp-empty-row {
+      padding: 18px 12px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12.5px;
+    }
+
+    .quick-sym-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      margin-bottom: 10px;
+    }
+
+    .sym-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-mid);
+      background: #fdfcfa;
+      color: var(--text-ink);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .sym-chip:hover {
+      background: var(--cyan-bg);
+      border-color: var(--cyan-bd);
+      color: var(--cyan-fg);
+    }
+
+    .sym-chip code {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--accent-primary);
+    }
+
+    .phrase-form-row {
+      display: grid;
+      grid-template-columns: minmax(105px, 0.8fr) minmax(160px, 1.5fr) minmax(110px, 1fr) auto;
+      gap: 7px;
+      margin-bottom: 8px;
+      align-items: center;
+    }
+
+    @media (max-width: 720px) {
+      .phrase-form-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .phrase-input {
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      font-size: 12.5px;
+      color: var(--text-ink);
+      outline: none;
+      width: 100%;
+    }
+
+    .phrase-input:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(59, 118, 150, 0.14);
+    }
+
+    .phrase-msg {
+      font-size: 11.5px;
+      margin-bottom: 8px;
+      min-height: 16px;
+    }
+
+    .phrase-msg.err {
+      color: var(--rose-fg);
+      font-weight: 600;
+    }
+
+    .phrase-msg.ok {
+      color: var(--emerald-fg);
+      font-weight: 600;
+    }
+
+    .notebook-tip-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #fffbeb 0%, #f8f6f1 100%);
+      border: 1px solid #fcd34d;
+      color: #7c2d12;
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+
+    .notebook-tip-box code {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      background: rgba(255, 255, 255, 0.8);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid #fde68a;
+    }
+
+    .mini-act-btn {
+      padding: 2px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-mid);
+      background: #ffffff;
+      color: var(--text-secondary);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .mini-act-btn:hover {
+      border-color: var(--border-focus);
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+    }
+
+    .mini-act-btn.danger:hover {
+      border-color: var(--rose-bd);
+      color: var(--rose-fg);
+      background: var(--rose-bg);
+    }
+
+    /* Live Parameter Tuning Panel */
+    .tuning-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .tune-group {
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+
+    .tune-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .tune-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-ink);
+    }
+
+    .tune-val-readout {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent-primary);
+      background: var(--bg-mist);
+      padding: 1px 7px;
+      border-radius: 5px;
+    }
+
+    .seg-control {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      background: var(--bg-subtle);
+      padding: 3px;
+      border-radius: 8px;
+    }
+
+    .seg-opt {
+      padding: 6px 8px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+      text-align: center;
+    }
+
+    .seg-opt.active {
+      background: #ffffff;
+      color: var(--accent-primary);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .toggle-two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    @media (max-width: 560px) {
+      .toggle-two-col, .seg-control {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .switch-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 11px;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .switch-card input {
+      accent-color: var(--accent-primary);
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+    }
+
+    .slider-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .slider-item {
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 9px;
+      padding: 8px 12px;
+    }
+
+    .slider-item input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent-primary);
+      cursor: pointer;
+      height: 5px;
+    }
+
+    .slider-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <!-- ==================== ZONE 1: TOP HEADER BAR ==================== -->
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-seal">虎</div>
+      <div class="brand-titles">
+        <h1>虎码二三四码 + 英文混输 · 整句手感验证沙盒</h1>
+        <div class="brand-sub">Chime 视野冻结 · 双轨 Lattice 动态规划 · 零切换中英整句引擎</div>
+      </div>
+    </div>
+
+    <div class="telemetry-bar">
+      <div class="tele-pill" title="已加载虎码单字与编码条目数">
+        <span class="label">虎码字表</span>
+        <span class="val" id="statTigerChars">--</span>
+      </div>
+      <div class="tele-pill" title="双轨英文词频词典规模">
+        <span class="label">英文词库</span>
+        <span class="val" id="statEnWords">--</span>
+      </div>
+      <div class="tele-pill" id="statNgramPill" title="中文 Bigram + Trigram + 词组凝聚度条目">
+        <span class="label">N-gram 规模</span>
+        <span class="val" id="statNgrams">--</span>
+      </div>
+      <div class="tele-pill tele-fivegram" id="statFivegramPill" style="display:none;" title="已激活 TCSKNM03 5-gram 整句语言模型">
+        <span>✨ 5-gram 已激活</span>
+      </div>
+      <div class="tele-pill tele-sqlite" id="statSqlitePill" title="SQLite WAL 个人习惯库（点击跳转至管理面板）">
+        <span class="val" id="statSqliteText">SQLite WAL · 0 习惯</span>
+      </div>
+      <div class="tele-pill latency" title="最近一次按键 Lattice 解码耗时">
+        <span class="label">解码延迟</span>
+        <span class="val" id="statLatency">0.00 ms</span>
+      </div>
+      <div class="fsm-badge fsm-idle" id="fsmBadge">
+        <span class="fsm-dot"></span>
+        <span id="fsmText">IDLE · 空闲</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN WORKSPACE ==================== -->
+  <main class="workspace">
+    <!-- ==================== LEFT PRIMARY COLUMN ==================== -->
+    <div class="col-stack">
+      <!-- ZONE 2: LIVE TYPING CANVAS + FLOATING IME BAR + LOOKUP -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>宣纸实时整句输入画布</span>
+            <span class="step-chip">Chime Inline Preedit</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--text-secondary); cursor:pointer;" title="双轨候选激活时，按数字键 1-8 直接选重上屏；关闭则作为数字字符输入">
+              <input type="checkbox" id="digitSelectToggle" checked style="accent-color:var(--accent-primary);" />
+              <span>候选态 1-8 选重</span>
+            </label>
+            <div class="focus-indicator" id="focusIndicator">点击下方画布激活键盘捕获</div>
+          </div>
+        </div>
+
+        <div class="panel-body">
+          <!-- Focusable Chime-style Typing Sheet -->
+          <div class="typing-sheet" id="typingCanvas" tabindex="0" role="textbox" aria-label="虎码中英混输画布"></div>
+
+          <!-- Visual Key Legend + Last FSM Transition Note -->
+          <div class="preedit-meta-row">
+            <div class="preedit-legend">
+              <span class="legend-item"><span class="legend-swatch-frozen"></span> 🔒 视野已冻结前缀</span>
+              <span class="legend-item"><span class="legend-swatch-active"></span> 活跃重排尾窗</span>
+              <span class="legend-item"><span class="kind-badge kind-eng_verbatim" style="font-size:10px;padding:0 4px;">[EN: go]</span> 包裹胶囊</span>
+              <span class="legend-item"><span class="rank-lock-tag" style="transform:none;">#2</span> 分号次选锁</span>
+              <span class="legend-item"><span class="seg-mode-tag seg-tag-py" style="transform:none;">🔍 拼</span> 反引号反查</span>
+              <span class="legend-item"><span class="seg-mode-tag seg-tag-sym" style="transform:none;">⚡ 符</span> 快符短语</span>
+            </div>
+            <div class="event-note-pill" id="lastEventNote">就绪：点击画布直接打字，或使用下方反查器 / 引导用例</div>
+          </div>
+
+          <!-- Floating Candidate Bar -->
+          <div class="ime-floating-bar">
+            <div class="ime-raw-row">
+              <div class="raw-ribbon">
+                <span class="raw-label">RAW 键流</span>
+                <span class="raw-code-stream" id="rawDisplayStream"><span style="color:var(--text-faint);font-weight:400;">(空缓冲)</span></span>
+              </div>
+              <div class="raw-meta-right">
+                <span id="activeKeyCountLabel">0 键</span>
+                <span>·</span>
+                <span id="freezeHorizonBadge">冻结窗: 8 键</span>
+              </div>
+            </div>
+
+            <div class="candidate-strip" id="candidateStrip">
+              <div class="cand-empty">敲击字母进入双轨整句解码，1..8 候选将在此实时展开…</div>
+            </div>
+
+            <div class="ime-footer-row">
+              <div class="shortcut-hint-line">
+                <kbd>空格</kbd> 整句上屏 ·
+                <kbd>'</kbd> 英文包裹 ·
+                <kbd>;</kbd> 句中锁词 / 空态快符 ·
+                <kbd>`</kbd> 拼音反查拆法 ·
+                <kbd>/xx</kbd> 日期短语 ·
+                <kbd>"</kbd> 智能配对标点 ·
+                <kbd>1-8</kbd> 选重 ·
+                <kbd>Enter</kbd> 原样英文 ·
+                <kbd>Esc</kbd> 清屏
+              </div>
+
+              <div class="poke-toolbar">
+                <div class="poke-keys">
+                  <button type="button" class="poke-btn" data-poke="quote" title="插入单引号：开启/闭合原样英文胶囊，或收尾大写英文">
+                    <span class="keycap">'</span> 包裹键
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="semi" title="插入分号：句中将末尾字词锁定为次选 #2，空态引导 ;a-;z 快符">
+                    <span class="keycap">;</span> 选重锁
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="backtick" title="敲入反引号 `：开启独立或句中拼音反查，候选栏即时提示虎码编码与字根拆解">
+                    <span class="keycap">`</span> 拼音反查
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="quick_sym_q" title="演示空态分号快符 ;w（全角问号 ？）">
+                    <span class="keycap">;w</span> 快符？
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="slash_date" title="输入 /rq 触发动态当前日期候选">
+                    <span class="keycap">/rq</span> 日期
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="paired_quote" title="敲入双引号：自动配对中文前/后弯引号 “ ”">
+                    <span class="keycap">""</span> 配对引号
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="space" title="空格键：首选整句上屏">
+                    <span class="keycap">Space</span> 上屏
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="enter" title="回车键：原样 ASCII 串上屏">
+                    <span class="keycap">↵</span> 原样上屏
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="backspace" title="退格删除末键（刚上屏后退格自动记入 SQLite 负反馈降权）">
+                    <span class="keycap">⌫</span> 退格
+                  </button>
+                  <button type="button" class="poke-btn" data-poke="escape" title="清空当前未上屏编码缓冲">
+                    <span class="keycap">Esc</span> 清缓冲
+                  </button>
+                </div>
+                <button type="button" class="poke-btn danger" id="btnClearAll" title="清空已上屏正文与当前缓冲">
+                  清空全文
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 目标句虎码编码小抄 / 反查器 -->
+          <div class="lookup-box">
+            <div class="lookup-header">
+              <div class="lookup-title">
+                <span>🔍 目标句虎码编码小抄 / 反查器</span>
+                <span style="font-weight:400; font-size:11.5px; color:var(--text-muted);">不会虎码也能粘贴任意句子即刻回放验证</span>
+              </div>
+              <div class="lookup-presets">
+                <button type="button" class="preset-chip" data-preset="我今天用Rust写了个跨平台输入法">Rust跨平台输入法</button>
+                <button type="button" class="preset-chip" data-preset="先git pull再review代码">git pull + review</button>
+                <button type="button" class="preset-chip" data-preset="用'go'写高并发服务">包裹 'go' 胶囊</button>
+                <button type="button" class="preset-chip" data-preset="请把PR合并到main分支">大写 PR + main</button>
+                <button type="button" class="preset-chip" data-preset="饕餮与虎码拆根">饕餮生字拆根</button>
+              </div>
+            </div>
+
+            <div class="lookup-input-row">
+              <input
+                type="text"
+                class="lookup-input"
+                id="lookupInput"
+                value="我今天用Rust写了个跨平台输入法"
+                placeholder="输入或粘贴任意中英混输目标句，即时生成推荐击键序列与二三四码拆解…"
+              />
+              <button type="button" class="btn-secondary" id="btnLookupRun">查询编码</button>
+            </div>
+
+            <div class="lookup-hint-banner" id="lookupHintBanner">
+              <div class="hint-code-wrap">
+                <span style="font-size:12px; color:var(--text-muted); font-weight:600;">推荐整句击键串:</span>
+                <code class="hint-code-str" id="lookupHintCode">--</code>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn-primary" id="btnReplayHint" title="重置当前预编辑并以 120ms/键 在画布中逐键自动敲入该序列">
+                  ▶ 一键逐键回放
+                </button>
+                <button type="button" class="btn-secondary" id="btnFillHint" title="瞬间填入预编辑区，立即在右侧观察完整 Lattice 透视">
+                  ⚡ 填入预编辑透视
+                </button>
+              </div>
+            </div>
+
+            <div class="char-cards-grid" id="lookupCharsGrid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ZONE 2B: PERSONAL HABIT SELF-LEARNING (SQLITE WAL) & COMPANION TOOLBOX -->
+      <section class="panel" id="companionPanel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>个人习惯自学习 (SQLite WAL) &amp; 配套工具箱</span>
+            <span class="step-chip" id="compSummaryChip">WAL 实时同步</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn-secondary" id="btnRefreshUserStore" style="padding:4px 10px; font-size:11.5px;">
+              ↻ 刷新状态
+            </button>
+          </div>
+        </div>
+
+        <div class="panel-body">
+          <div class="comp-tabs" id="companionTabs">
+            <button type="button" class="comp-tab active" data-comp-tab="habits">
+              <span>🧠 个人词频与负反馈 (SQLite WAL)</span>
+              <span class="comp-tab-count" id="tabCountHabits">0</span>
+            </button>
+            <button type="button" class="comp-tab" data-comp-tab="phrases">
+              <span>⚡ 自定义短语与快符</span>
+              <span class="comp-tab-count" id="tabCountPhrases">0</span>
+            </button>
+            <button type="button" class="comp-tab" data-comp-tab="notebook">
+              <span>📓 反查生字拆法本 (` 引导)</span>
+              <span class="comp-tab-count" id="tabCountNotebook">0</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: SQLite WAL Personal Habits & Negative Feedback -->
+          <div class="comp-pane active" id="compPaneHabits">
+            <div class="wal-toolbar">
+              <div class="wal-badges">
+                <span class="wal-mode-pill" id="walModeBadge">● WAL 持久化已开启</span>
+                <span class="wal-stat-chip" id="walHabitCountBadge">0 编码习惯</span>
+                <span class="wal-stat-chip" id="walBigramCountBadge">0 二元连贯</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+                <button type="button" class="btn-primary" id="btnDemoHabitLearning" style="padding:5px 11px; font-size:12px;">
+                  ▶ 演示 ;锁词自学习 &amp; ⌫退格负反馈
+                </button>
+                <button type="button" class="poke-btn danger" id="btnClearHabits" style="padding:5px 10px; font-size:12px;" title="清空 SQLite 已学习的词频与退格负反馈（保留自定义短语与生字本）">
+                  清空学习记忆
+                </button>
+              </div>
+            </div>
+
+            <div class="demo-status-banner" id="habitDemoBanner">
+              <span id="habitDemoBannerText">准备演示自学习闭环…</span>
+            </div>
+
+            <div class="comp-table-wrap">
+              <table class="comp-table">
+                <thead>
+                  <tr>
+                    <th>上文</th>
+                    <th>编码 → 词条</th>
+                    <th>正选</th>
+                    <th>;锁</th>
+                    <th>⌫负反馈</th>
+                    <th>净加分 (nats)</th>
+                  </tr>
+                </thead>
+                <tbody id="topHabitsTbody">
+                  <tr>
+                    <td colspan="6" class="comp-empty-row">尚无个人词频记录。打字上屏、用 <code>;</code> 句中锁词，或点击上方「▶ 演示 ;锁词自学习 &amp; ⌫退格负反馈」即刻体验！</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 2: Custom Phrases & Quick Symbols -->
+          <div class="comp-pane" id="compPanePhrases">
+            <div class="quick-sym-strip">
+              <span style="font-size:11.5px; font-weight:700; color:var(--text-muted);">内置快符即点即试：</span>
+              <button type="button" class="sym-chip" data-sym-seq="/rq" title="点击在画布输入 /rq 查看动态日期"><code>/rq</code> 日期</button>
+              <button type="button" class="sym-chip" data-sym-seq="/sj" title="点击在画布输入 /sj 查看动态时间"><code>/sj</code> 时间</button>
+              <button type="button" class="sym-chip" data-sym-seq="/xq" title="点击在画布输入 /xq 查看星期"><code>/xq</code> 星期</button>
+              <button type="button" class="sym-chip" data-sym-seq="/dui" title="点击在画布输入 /dui 输出 ✅"><code>/dui</code> ✅</button>
+              <button type="button" class="sym-chip" data-sym-seq=";a" title="空态分号快符 ;a → ！"><code>;a</code> ！</button>
+              <button type="button" class="sym-chip" data-sym-seq=";w" title="空态分号快符 ;w → ？"><code>;w</code> ？</button>
+              <button type="button" class="sym-chip" data-sym-seq=";v" title="空态分号快符 ;v → 《"><code>;v</code> 《</button>
+              <button type="button" class="sym-chip" data-sym-seq=";b" title="空态分号快符 ;b → 》"><code>;b</code> 》</button>
+              <button type="button" class="sym-chip" data-sym-seq=";;" title="双分号快符 ;; → ："><code>;;</code> ：</button>
+            </div>
+
+            <div class="phrase-form-row">
+              <input type="text" class="phrase-input" id="phraseCodeInput" placeholder="触发码 (如 /mail 或 mygh)" />
+              <input type="text" class="phrase-input" id="phraseContentInput" placeholder="短语内容 (支持 {DATE_ISO} / {TIME_HM})" />
+              <input type="text" class="phrase-input" id="phraseCommentInput" placeholder="备注 (如 工作邮箱)" />
+              <button type="button" class="btn-primary" id="btnPhraseSave" style="padding:6px 12px;">保存新增</button>
+            </div>
+            <div class="phrase-msg" id="phraseFormMsg"></div>
+
+            <div class="comp-table-wrap">
+              <table class="comp-table">
+                <thead>
+                  <tr>
+                    <th>启用</th>
+                    <th>触发码</th>
+                    <th>短语内容 / 动态宏</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="customPhrasesTbody">
+                  <tr>
+                    <td colspan="5" class="comp-empty-row">暂无自定义短语，可在上方输入如 <code>/mail</code> → <code>hi@tiger.dev</code> 保存后直接在画布敲击触发。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: Reverse-Lookup Forgotten Character Split Notebook -->
+          <div class="comp-pane" id="compPaneNotebook">
+            <div class="notebook-tip-box">
+              <div>
+                💡 空态或整句途中随时敲反引号 <code>`</code> 输入拼音（如 <code>`taotie</code> 或句中 <code>tuty`taotie'</code>），候选栏即时提示虎码拆法并自动记入生字本
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="mini-act-btn" data-try-seq="`taotie">▶ 试敲 `taotie</button>
+                <button type="button" class="mini-act-btn" data-try-seq="tuty`taotie'">▶ 句中反查 tuty`taotie'</button>
+              </div>
+            </div>
+
+            <div class="comp-table-wrap">
+              <table class="comp-table">
+                <thead>
+                  <tr>
+                    <th>生字</th>
+                    <th>拼音</th>
+                    <th>简 / 全码</th>
+                    <th>虎码字根拆解</th>
+                    <th>反查次数</th>
+                    <th>演练 / 复制</th>
+                  </tr>
+                </thead>
+                <tbody id="notebookTbody">
+                  <tr>
+                    <td colspan="6" class="comp-empty-row">生字本为空。在画布敲 <code>`taotie</code> 并空格/数字选重上屏，即可自动记录虎码字根拆解供日后温习！</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ZONE 3: BOTTOM-LEFT GUIDED WALKTHROUGH SCENARIOS -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>引导式边界用例慢放台</span>
+            <span class="step-chip" id="scenarioCountChip">Walkthrough</span>
+          </div>
+          <button type="button" class="btn-secondary" id="btnReloadScenarios" style="padding:4px 10px; font-size:11.5px;">
+            ↻ 重新加载用例
+          </button>
+        </div>
+
+        <div class="panel-body">
+          <div class="scenario-tabs" id="scenarioTabs"></div>
+
+          <div class="scenario-detail-card" id="scenarioDetailCard">
+            <div class="scen-top-row">
+              <div class="scen-title" id="scenTitle">正在加载验证用例…</div>
+              <span class="kind-badge kind-primary3" id="scenCategoryBadge">核心验证</span>
+            </div>
+            <div class="scen-desc" id="scenDesc"></div>
+
+            <div class="scen-expect-row">
+              <div>
+                <span style="color:var(--text-muted);">预期输出：</span>
+                <span class="scen-expect-text" id="scenExpected">--</span>
+              </div>
+              <span class="match-pill" id="scenMatchBadge" style="display:none;">✓ 已命中预期结果</span>
+            </div>
+
+            <div class="keystroke-timeline" id="scenKeystrokes"></div>
+
+            <div class="scen-actions">
+              <div class="scen-btn-group">
+                <button type="button" class="btn-primary" id="btnScenAutoPlay">▶ 自动逐键演示 (140ms/键)</button>
+                <button type="button" class="btn-secondary" id="btnScenStep">⏭ 单步敲下一键</button>
+                <button type="button" class="btn-secondary" id="btnScenReset">↺ 重置本用例</button>
+              </div>
+              <div class="scen-progress-label" id="scenProgressLabel">进度: 0 / 0 键</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== RIGHT COLUMN: X-RAY & LIVE TUNING ==================== -->
+    <div class="col-stack">
+      <!-- ZONE 4A: TOP CANDIDATES SPAN X-RAY INSPECTOR -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>双轨 Lattice 路径 X-Ray 透视仪</span>
+            <span class="step-chip">Top 5 Paths</span>
+          </div>
+          <span style="font-size:11.5px; color:var(--text-muted);">悬停切片查看完整得分拆解 (nats)</span>
+        </div>
+
+        <div class="panel-body">
+          <div class="xray-palette-bar">
+            <span class="kind-badge kind-primary2">2码主</span>
+            <span class="kind-badge kind-primary3">3码主</span>
+            <span class="kind-badge kind-primary4">4码全</span>
+            <span class="kind-badge kind-redundant3">冗余兼容码</span>
+            <span class="kind-badge kind-stem2">Stem二码</span>
+            <span class="kind-badge kind-eng_auto">免切英文</span>
+            <span class="kind-badge kind-eng_verbatim">'包裹英文'</span>
+            <span class="kind-badge kind-eng_cap">大写英文</span>
+            <span class="kind-badge kind-eng_typo">拼写纠错</span>
+            <span class="kind-badge kind-pinyin_lookup">🔍 拼音反查</span>
+            <span class="kind-badge kind-quick_symbol">⚡ 快符/宏</span>
+            <span class="kind-badge kind-custom_phrase">📌 自定义短语</span>
+          </div>
+
+          <div class="xray-cand-list" id="xrayCandList">
+            <div class="xray-empty">当前缓冲为空。在左侧敲击编码或点击「一键逐键回放」，即可实时透视每条路径的二三四码切分与 LM / Tier / CS 得分竞争。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ZONE 4B: REAL-TIME FEEL TUNING PANEL -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>实时手感参数调校台</span>
+            <span class="step-chip">即时重解码</span>
+          </div>
+          <button type="button" class="btn-secondary" id="btnResetConfig" style="padding:4px 10px; font-size:11.5px;">
+            恢复默认参数
+          </button>
+        </div>
+
+        <div class="panel-body">
+          <div class="tuning-grid">
+            <!-- Host App Profile -->
+            <div class="tune-group">
+              <div class="tune-label-row">
+                <span class="tune-label">宿主场景先验 (App Profile)</span>
+              </div>
+              <div class="seg-control" id="profileSeg">
+                <button type="button" class="seg-opt active" data-profile="developer">IDE / 终端开发者模式</button>
+                <button type="button" class="seg-opt" data-profile="general">日常聊天 / 写作模式</button>
+              </div>
+            </div>
+
+            <!-- 1-jian Stem Strategy -->
+            <div class="tune-group">
+              <div class="tune-label-row">
+                <span class="tune-label">一简字整句策略 (26个高频一简字)</span>
+              </div>
+              <div class="seg-control" id="stem2Seg">
+                <button type="button" class="seg-opt active" data-stem2="false">官方原表 ≥2码 (我=tupg, 的=uni)</button>
+                <button type="button" class="seg-opt" data-stem2="true">开启一简 2码 Stem 并轨 (我=tu, 的=un)</button>
+              </div>
+            </div>
+
+            <!-- Switches: Pangu + Typo + Smart Punctuation + User Learning + Quick Symbol -->
+            <div class="toggle-two-col">
+              <label class="switch-card">
+                <div>
+                  <div class="tune-label">盘古中英自动空格</div>
+                  <div class="slider-sub">中英 / 数字边界自动插入半角空格</div>
+                </div>
+                <input type="checkbox" id="chkPangu" checked />
+              </label>
+
+              <label class="switch-card">
+                <div>
+                  <div class="tune-label">英文 5+ 字母拼写纠错</div>
+                  <div class="slider-sub">编辑距离 1 纠错 (reivew → review)</div>
+                </div>
+                <input type="checkbox" id="chkTypo" checked />
+              </label>
+
+              <label class="switch-card">
+                <div>
+                  <div class="tune-label">中文智能标点配对</div>
+                  <div class="slider-sub">“” ‘’ 自动成对，3.14 / 12:30 自动豁免</div>
+                </div>
+                <input type="checkbox" id="chkSmartPunct" checked />
+              </label>
+
+              <label class="switch-card">
+                <div>
+                  <div class="tune-label">SQLite 个人习惯自学习</div>
+                  <div class="slider-sub">词频记忆、;锁词加权与 ⌫ 退格负反馈</div>
+                </div>
+                <input type="checkbox" id="chkUserLearning" checked />
+              </label>
+
+              <label class="switch-card" style="grid-column: 1 / -1;">
+                <div>
+                  <div class="tune-label">空态 ;a-;z 快符唯一直出</div>
+                  <div class="slider-sub">空闲态输入唯一快符（如 ;w → ？）时无需空格直接上屏</div>
+                </div>
+                <input type="checkbox" id="chkQuickSymAuto" checked />
+              </label>
+            </div>
+
+            <!-- Sliders -->
+            <div class="slider-list">
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">个人习惯权重倍率 (user_learning_scale)</span>
+                  <span class="tune-val-readout" id="valLearnScale">1.00×</span>
+                </div>
+                <input type="range" id="rngLearnScale" min="0.0" max="2.5" step="0.05" value="1.0" />
+                <div class="slider-sub">缩放 SQLite 个人习惯与退格负反馈对 Lattice 路径得分的影响倍率 (0.0 .. 2.5)</div>
+              </div>
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">3码冗余降权 (λ_red3)</span>
+                  <span class="tune-val-readout" id="valRed3">1.80</span>
+                </div>
+                <input type="range" id="rngRed3" min="0.0" max="5.0" step="0.05" value="1.8" />
+                <div class="slider-sub">已有 2码简码字再打第 3 码时的软惩罚 (nats)，防吞后字又允许忘简打全</div>
+              </div>
+
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">4码冗余降权 (λ_red4)</span>
+                  <span class="tune-val-readout" id="valRed4">2.40</span>
+                </div>
+                <input type="range" id="rngRed4" min="0.0" max="5.0" step="0.05" value="2.4" />
+                <div class="slider-sub">已有 2/3 码简码字打满 4 码全码时的软惩罚 (nats)</div>
+              </div>
+
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">3字母全小写英文门槛</span>
+                  <span class="tune-val-readout" id="valCs3">1.25</span>
+                </div>
+                <input type="range" id="rngCs3" min="0.0" max="4.0" step="0.05" value="1.25" />
+                <div class="slider-sub">控制 git / api / sql 等 3 字母全小写英文与虎码 3 码字的竞争门槛</div>
+              </div>
+
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">4字母全小写英文门槛</span>
+                  <span class="tune-val-readout" id="valCs4">0.75</span>
+                </div>
+                <input type="range" id="rngCs4" min="0.0" max="4.0" step="0.05" value="0.75" />
+                <div class="slider-sub">控制 rust / main / code 等 4 字母全小写英文切入惩罚门槛</div>
+              </div>
+
+              <div class="slider-item">
+                <div class="tune-label-row">
+                  <span class="tune-label">Chime 视野冻结窗 (键数)</span>
+                  <span class="tune-val-readout" id="valFreeze">8 键</span>
+                </div>
+                <input type="range" id="rngFreeze" min="4" max="16" step="1" value="8" />
+                <div class="slider-sub">距离光标超过 N 键的前缀自动锁定不再跳变，消除长句眼花抖动</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const ALLOWED_PRINTABLE_RE = /^[a-zA-Z0-9';`.,?!:"()\[\]<>\\^_$~\/\-]$/;
+
+      const DEFAULT_CONFIG = {
+        redundant3_penalty: 1.8,
+        redundant4_penalty: 2.4,
+        rare4_protection_bonus: 0.6,
+        rank_penalty_beta: 0.85,
+        cs_gate_2letter: 3.2,
+        cs_gate_3letter: 1.25,
+        cs_gate_4letter: 0.75,
+        cs_bonus_5plus: 0.6,
+        char_reward: 1.6,
+        freeze_horizon_keys: 8,
+        beam_width: 48,
+        enable_1jian_stem2: false,
+        pangu_spacing: true,
+        english_typo_correct: true,
+        app_profile: "developer",
+        smart_punctuation: true,
+        enable_user_learning: true,
+        user_learning_scale: 1.0,
+        quick_symbol_auto_commit: true
+      };
+
+      const FALLBACK_SCENARIOS = [
+        {
+          id: "fallback-1",
+          category: "双轨免切混输",
+          title: "1. 虎码 + 英文免切整句流",
+          description: "验证零切换同时输入虎码二三四码与 Rust 等英文词汇，大写字母自动进入 CapSpan 并在边界平滑回归双轨，自动盘古空格。",
+          expected: "我今天用 Rust 写了个跨平台输入法",
+          keys: "tupgwogdpkRustxblvwhkdpkfmsurfa",
+          auto_lookup_keys: true
+        },
+        {
+          id: "fallback-2",
+          category: "包裹英文胶囊",
+          title: "2. 单引号 'go' 原样包裹防重码冲突",
+          description: "极短 2 字母英文（如 go / id / pr）易与虎码二简字重码，用单引号 'go' 开启 VerbatimSpan 胶囊即可 100% 隔离保护。",
+          expected: "用 go 写高并发服务",
+          keys: "pk'go'xbgobffwu",
+          auto_lookup_keys: true
+        },
+        {
+          id: "fallback-3",
+          category: "句中分号锁",
+          title: "3. 分号 ; 句中次选锁定不打断整句流",
+          description: "无需退格拆句，在句中同码字后紧跟按 ; 即可将该片段精准锚定为 #2 候选并继续向后整句输入。",
+          expected: "句中次选锁定",
+          keys: "rk;rk"
+        }
+      ];
+
+      const state = {
+        stats: null,
+        userStore: {
+          db_path: "",
+          wal_enabled: true,
+          habit_count: 0,
+          bigram_count: 0,
+          custom_phrase_count: 0,
+          notebook_count: 0,
+          top_habits: [],
+          custom_phrases: [],
+          recent_lookups: []
+        },
+        activeCompTab: "habits",
+        habitDemoRunning: false,
+        snapshot: {
+          committed: null,
+          committed_history: "",
+          raw_display: "",
+          active_key_count: 0,
+          mode: "idle",
+          preedit_segments: [],
+          candidates: [],
+          decode_us: 0,
+          last_event_note: "",
+          config: { ...DEFAULT_CONFIG }
+        },
+        scenarios: [],
+        usingFallbackScenarios: false,
+        activeScenarioIdx: 0,
+        scenStepIdx: 0,
+        autoPlayTimer: null,
+        replayTimer: null,
+        lastLookupHint: ""
+      };
+
+      // Serial promise queue so rapid keystrokes never race out-of-order
+      let requestChain = Promise.resolve();
+      function enqueueApi(path, method = "GET", bodyObj = undefined) {
+        const run = async () => {
+          const opts = {
+            method,
+            headers: bodyObj !== undefined ? { "Content-Type": "application/json" } : {}
+          };
+          if (bodyObj !== undefined) {
+            opts.body = JSON.stringify(bodyObj);
+          }
+          const resp = await fetch(path, opts);
+          if (!resp.ok) {
+            let errMsg = `HTTP ${resp.status}`;
+            try {
+              const errJson = await resp.json();
+              if (errJson && errJson.error) errMsg = errJson.error;
+            } catch (_) {
+              const errText = await resp.text().catch(() => "");
+              if (errText) errMsg = `${errMsg}: ${errText}`;
+            }
+            throw new Error(errMsg);
+          }
+          return resp.json();
+        };
+        const next = requestChain.then(run, run);
+        requestChain = next.catch(() => {});
+        return next;
+      }
+
+      function escapeHtml(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function fmtSigned(num) {
+        const v = Number(num || 0);
+        if (Math.abs(v) < 0.0005) return "0.00";
+        return (v > 0 ? "+" : "") + v.toFixed(2);
+      }
+
+      function normalizeKindKey(kind) {
+        return String(kind || "primary4").toLowerCase().replace(/primary_(\d)/, "primary$1").replace(/redundant_(\d)/, "redundant$1").replace(/stem_2/, "stem2").replace(/single_1/, "single1");
+      }
+
+      function spanKindMeta(kind, forLookupBadge = false) {
+        const k = normalizeKindKey(kind);
+        switch (k) {
+          case "single1":
+            return { cls: "kind-single1", label: forLookupBadge ? "1码简" : "1码一简" };
+          case "primary2":
+            return { cls: "kind-primary2", label: forLookupBadge ? "2码简" : "2码主" };
+          case "primary3":
+            return { cls: "kind-primary3", label: forLookupBadge ? "3码简" : "3码主" };
+          case "primary4":
+            return { cls: "kind-primary4", label: "4码全" };
+          case "redundant3":
+            return { cls: "kind-redundant3", label: forLookupBadge ? "3码容错" : "冗余兼容码(3)" };
+          case "redundant4":
+            return { cls: "kind-redundant4", label: forLookupBadge ? "4码全/冗" : "冗余兼容码(4)" };
+          case "stem2":
+            return { cls: "kind-stem2", label: forLookupBadge ? "Stem2" : "Stem二码" };
+          case "eng_auto":
+            return { cls: "kind-eng_auto", label: "免切英文" };
+          case "eng_verbatim":
+            return { cls: "kind-eng_verbatim", label: "'包裹英文'" };
+          case "eng_cap":
+            return { cls: "kind-eng_cap", label: "大写英文" };
+          case "eng_typo":
+            return { cls: "kind-eng_typo", label: "拼写纠错" };
+          case "pinyin_lookup":
+            return { cls: "kind-pinyin_lookup", label: "🔍 拼音反查" };
+          case "quick_symbol":
+            return { cls: "kind-quick_symbol", label: "⚡ 快符/宏" };
+          case "custom_phrase":
+            return { cls: "kind-custom_phrase", label: "📌 自定义短语" };
+          case "incomplete_tail":
+            return { cls: "kind-incomplete_tail", label: "未完尾码" };
+          default:
+            return { cls: "kind-primary4", label: escapeHtml(k) };
+        }
+      }
+
+      function normalizeScenarios(raw) {
+        let arr = [];
+        if (Array.isArray(raw)) {
+          arr = raw;
+        } else if (raw && Array.isArray(raw.scenarios)) {
+          arr = raw.scenarios;
+        } else if (raw && Array.isArray(raw.demos)) {
+          arr = raw.demos;
+        } else if (raw && Array.isArray(raw.sentences)) {
+          arr = raw.sentences;
+        } else if (raw && Array.isArray(raw.examples)) {
+          arr = raw.examples;
+        } else if (raw && Array.isArray(raw.items)) {
+          arr = raw.items;
+        } else if (raw && Array.isArray(raw.cases)) {
+          arr = raw.cases;
+        }
+
+        if (arr.length === 0) {
+          state.usingFallbackScenarios = true;
+          return FALLBACK_SCENARIOS.map((s, idx) => ({ ...s, idx }));
+        }
+
+        state.usingFallbackScenarios = false;
+        return arr.map((item, idx) => {
+          const rawKeys =
+            item.keys ??
+            item.keystrokes ??
+            item.sequence ??
+            item.key_sequence ??
+            item.raw_keys ??
+            item.raw_input ??
+            item.input ??
+            item.code ??
+            "";
+          const keysStr = Array.isArray(rawKeys) ? rawKeys.join("") : String(rawKeys);
+
+          let configOverride = null;
+          if (item.config && typeof item.config === "object") {
+            configOverride = { ...item.config };
+          } else if (item.config_override && typeof item.config_override === "object") {
+            configOverride = { ...item.config_override };
+          }
+          if (item.enable_1jian_stem2 !== undefined) {
+            configOverride = { ...(configOverride || {}), enable_1jian_stem2: Boolean(item.enable_1jian_stem2) };
+          } else if (item.enable_stem2 !== undefined) {
+            configOverride = { ...(configOverride || {}), enable_1jian_stem2: Boolean(item.enable_stem2) };
+          }
+          if (item.app_profile !== undefined) {
+            configOverride = { ...(configOverride || {}), app_profile: item.app_profile };
+          }
+
+          return {
+            id: item.id ?? `scen-${idx + 1}`,
+            idx,
+            category: item.category ?? item.tag ?? item.badge ?? item.group ?? item.focus ?? `场景 #${idx + 1}`,
+            title: item.title ?? item.name ?? item.label ?? `边界验证 #${idx + 1}`,
+            description:
+              item.description ??
+              item.desc ??
+              item.explanation ??
+              item.why ??
+              item.note ??
+              item.notes ??
+              item.summary ??
+              "",
+            expected:
+              item.expected ??
+              item.expected_output ??
+              item.expected_text ??
+              item.target ??
+              item.sentence ??
+              item.output ??
+              item.text ??
+              "",
+            keys: keysStr,
+            configOverride
+          };
+        });
+      }
+
+      // ==================== RENDER TELEMETRY & HEADER ====================
+      function renderHeader() {
+        const st = state.stats;
+        if (st) {
+          document.getElementById("statTigerChars").textContent =
+            `${Number(st.tiger_char_count || 0).toLocaleString()} 字 (${Number(st.tiger_code_entries || 0).toLocaleString()} 码)`;
+          document.getElementById("statEnWords").textContent =
+            `${Number(st.en_word_count || 0).toLocaleString()} 词`;
+          const totalNg = Number(st.zh_bigram_count || 0) + Number(st.zh_trigram_count || 0) + Number(st.zh_phrase_count || 0);
+          document.getElementById("statNgrams").textContent = totalNg.toLocaleString();
+          document.getElementById("statNgramPill").title =
+            `Bigram: ${Number(st.zh_bigram_count || 0).toLocaleString()} | Trigram: ${Number(st.zh_trigram_count || 0).toLocaleString()} | 词组: ${Number(st.zh_phrase_count || 0).toLocaleString()} | 拼音反查: ${Number(st.pinyin_entry_count || 0).toLocaleString()} | 快符: ${Number(st.quick_symbol_count || 0).toLocaleString()}`;
+
+          const fgPill = document.getElementById("statFivegramPill");
+          fgPill.style.display = st.has_fivegram ? "inline-flex" : "none";
+        }
+
+        const us = state.userStore || {};
+        const sqliteTextEl = document.getElementById("statSqliteText");
+        const sqlitePillEl = document.getElementById("statSqlitePill");
+        const walTag = us.wal_enabled !== false ? "SQLite WAL" : "SQLite Mem";
+        sqliteTextEl.textContent = `${walTag} · ${Number(us.habit_count || 0)} 习惯`;
+        sqlitePillEl.title =
+          `库路径: ${us.db_path || "--"} | 习惯: ${us.habit_count || 0} | 二元连贯: ${us.bigram_count || 0} | 自定义短语: ${us.custom_phrase_count || 0} | 反查生字本: ${us.notebook_count || 0}`;
+
+        const snap = state.snapshot;
+        const ms = (Number(snap.decode_us || 0) / 1000).toFixed(2);
+        const latEl = document.getElementById("statLatency");
+        latEl.textContent = `${ms} ms`;
+        latEl.parentElement.title = `最近一次按键解码耗时: ${snap.decode_us || 0} µs (${ms} ms)`;
+
+        const fsmBadge = document.getElementById("fsmBadge");
+        const fsmText = document.getElementById("fsmText");
+        const mode = String(snap.mode || "idle").toLowerCase();
+        fsmBadge.className = `fsm-badge fsm-${mode}`;
+        if (mode === "dual_track") {
+          fsmText.textContent = "双轨混输 DualTrack";
+        } else if (mode === "cap_span") {
+          fsmText.textContent = "大写英文 CapSpan";
+        } else if (mode === "verbatim_span") {
+          fsmText.textContent = "'包裹英文' VerbatimSpan";
+        } else if (mode === "reverse_lookup") {
+          fsmText.textContent = "🔍 拼音反查 ReverseLookup";
+        } else if (mode === "quick_symbol") {
+          fsmText.textContent = "⚡ 快符短语 QuickSymbol";
+        } else {
+          fsmText.textContent = "IDLE · 空闲";
+        }
+      }
+
+      // ==================== RENDER TYPING CANVAS & INLINE PREEDIT ====================
+      function renderTypingCanvas() {
+        const canvas = document.getElementById("typingCanvas");
+        const snap = state.snapshot;
+        const history = snap.committed_history || "";
+        const segs = Array.isArray(snap.preedit_segments) ? snap.preedit_segments : [];
+        const hasPreedit = segs.length > 0 || (snap.raw_display && snap.raw_display.length > 0);
+
+        let html = "";
+        if (!history && !hasPreedit) {
+          html += `<span class="blinking-caret"></span><span class="canvas-placeholder"> 直接敲击虎码、英文、\`taotie 拼音反查、;w 快符、/rq 日期或 "" 配对引号，或点击下方「一键逐键回放」…</span>`;
+        } else {
+          if (history) {
+            html += `<span class="committed-text">${escapeHtml(history)}</span>`;
+          }
+          if (segs.length > 0) {
+            html += `<span class="preedit-strip">`;
+            for (const seg of segs) {
+              const style = String(seg.style || "");
+              const isFrozen = Boolean(seg.frozen) || style === "frozen_zh";
+              const badge = seg.badge ? String(seg.badge) : "";
+
+              if (style === "en_verbatim" || badge === "EN") {
+                const disp = String(seg.display || "");
+                const clean = disp.startsWith("[EN:") ? disp : `[EN: ${disp}]`;
+                html += `<span class="preedit-seg seg-en-verbatim" title="原样包裹英文胶囊 (原料: ${escapeHtml(seg.raw)})">${escapeHtml(clean)}</span>`;
+              } else if (style === "py_lookup") {
+                const tagLabel = badge ? escapeHtml(badge) : "拼";
+                html += `<span class="preedit-seg seg-py-lookup" title="反引号拼音反查 (原料: ${escapeHtml(seg.raw)})"><span class="seg-mode-tag seg-tag-py">🔍 ${tagLabel}</span><span>${escapeHtml(seg.display)}</span></span>`;
+              } else if (style === "quick_sym") {
+                const tagLabel = badge ? escapeHtml(badge) : "符";
+                html += `<span class="preedit-seg seg-quick-sym" title="快符与动态短语 (原料: ${escapeHtml(seg.raw)})"><span class="seg-mode-tag seg-tag-sym">⚡ ${tagLabel}</span><span>${escapeHtml(seg.display)}</span></span>`;
+              } else {
+                let cls = "seg-active";
+                if (isFrozen) cls = "seg-frozen";
+                else if (style === "en_auto") cls = "seg-en-auto";
+                else if (style === "en_cap") cls = "seg-en-cap";
+                else if (style === "tail_raw") cls = "seg-tail-raw";
+
+                const lockSvg = isFrozen ? `<span class="lock-icon" title="已进入 Chime 视野冻结窗，前缀稳定不跳变">🔒</span>` : "";
+                const rankBadge = badge && badge !== "EN"
+                  ? `<span class="rank-lock-tag" title="分号选重锁定 ${escapeHtml(badge)}">${escapeHtml(badge)}</span>`
+                  : "";
+                html += `<span class="preedit-seg ${cls}" title="原料键: ${escapeHtml(seg.raw)}${isFrozen ? " (已冻结)" : ""}">${lockSvg}<span>${escapeHtml(seg.display)}</span>${rankBadge}</span>`;
+              }
+            }
+            html += `</span>`;
+          } else if (snap.raw_display) {
+            html += `<span class="preedit-seg seg-tail-raw">${escapeHtml(snap.raw_display)}</span>`;
+          }
+          html += `<span class="blinking-caret"></span>`;
+        }
+
+        canvas.innerHTML = html;
+        canvas.scrollTop = canvas.scrollHeight;
+
+        const noteEl = document.getElementById("lastEventNote");
+        if (snap.last_event_note) {
+          noteEl.textContent = snap.last_event_note;
+          noteEl.title = snap.last_event_note;
+        } else if (snap.committed) {
+          noteEl.textContent = `已上屏：「${snap.committed}」`;
+        }
+      }
+
+      // ==================== RENDER FLOATING CANDIDATE BAR ====================
+      function formatRawRibbon(raw) {
+        if (!raw) return `<span style="color:var(--text-faint);font-weight:400;">(空缓冲)</span>`;
+        let out = "";
+        for (const ch of raw) {
+          if (ch === "'") {
+            out += `<span class="ctrl-quote">'</span>`;
+          } else if (ch === ";") {
+            out += `<span class="ctrl-semi">;</span>`;
+          } else if (ch === "`") {
+            out += `<span class="ctrl-backtick">\`</span>`;
+          } else if (ch === "/") {
+            out += `<span class="ctrl-slash">/</span>`;
+          } else {
+            out += escapeHtml(ch);
+          }
+        }
+        return out;
+      }
+
+      function buildCandCommentHtml(cand, mode) {
+        const pills = [];
+        const rawComment = cand.comment ? String(cand.comment).trim() : "";
+        const spans = Array.isArray(cand.spans) ? cand.spans : [];
+        const totalUserDelta = spans.reduce((acc, s) => acc + Number(s.user_delta || 0), 0);
+
+        if (rawComment) {
+          if (rawComment.includes("习惯") || rawComment.startsWith("⚡")) {
+            const label = rawComment.startsWith("⚡") ? rawComment : `⚡${rawComment}`;
+            pills.push(`<span class="cand-comment-pill comment-habit" title="${escapeHtml(rawComment)}">${escapeHtml(label)}</span>`);
+          } else if (rawComment.includes("负反馈") || rawComment.includes("降权")) {
+            pills.push(`<span class="cand-comment-pill comment-neg" title="${escapeHtml(rawComment)}">${escapeHtml(rawComment)}</span>`);
+          } else if (
+            mode === "reverse_lookup" ||
+            spans.some((s) => normalizeKindKey(s.kind) === "pinyin_lookup") ||
+            rawComment.includes("[") ||
+            rawComment.includes("·") ||
+            rawComment.includes("🔍")
+          ) {
+            const label = rawComment.includes("🔍") ? rawComment : `🔍 ${rawComment}`;
+            pills.push(`<span class="cand-comment-pill comment-lookup" title="${escapeHtml(rawComment)}">${escapeHtml(label)}</span>`);
+          } else {
+            pills.push(`<span class="cand-comment-pill comment-sym" title="${escapeHtml(rawComment)}">${escapeHtml(rawComment)}</span>`);
+          }
+        }
+
+        const alreadyHasHabitTag = rawComment.includes("习惯") || rawComment.includes("负反馈");
+        if (!alreadyHasHabitTag && Math.abs(totalUserDelta) >= 0.04) {
+          if (totalUserDelta > 0) {
+            const txt = `⚡习惯 +${totalUserDelta.toFixed(1)}`;
+            pills.push(`<span class="cand-comment-pill comment-habit" title="SQLite 个人习惯净加权 ${fmtSigned(totalUserDelta)} nats">${escapeHtml(txt)}</span>`);
+          } else {
+            const txt = `⌫负反馈 ${totalUserDelta.toFixed(1)}`;
+            pills.push(`<span class="cand-comment-pill comment-neg" title="SQLite 退格负反馈降权 ${fmtSigned(totalUserDelta)} nats">${escapeHtml(txt)}</span>`);
+          }
+        }
+
+        if (pills.length === 0) return "";
+        return `<div class="cand-comment-row">${pills.join("")}</div>`;
+      }
+
+      function renderCandidateBar() {
+        const snap = state.snapshot;
+        const mode = String(snap.mode || "idle").toLowerCase();
+        document.getElementById("rawDisplayStream").innerHTML = formatRawRibbon(snap.raw_display);
+        document.getElementById("activeKeyCountLabel").textContent = `${snap.active_key_count || 0} 键`;
+        const freezeN = snap.config ? snap.config.freeze_horizon_keys : 8;
+        document.getElementById("freezeHorizonBadge").textContent = `冻结窗: ${freezeN} 键`;
+
+        const strip = document.getElementById("candidateStrip");
+        const cands = Array.isArray(snap.candidates) ? snap.candidates.slice(0, 8) : [];
+        if (cands.length === 0) {
+          strip.innerHTML = `<div class="cand-empty">敲击字母进入双轨整句解码，或敲 \` 拼音反查 / ;w 快符 / /rq 日期，候选将在此实时展开…</div>`;
+          return;
+        }
+
+        strip.innerHTML = cands
+          .map((cand, i) => {
+            const rank = i + 1;
+            const pct = Math.max(0, Math.min(100, Math.round((cand.confidence || 0) * 100)));
+            const commentRow = buildCandCommentHtml(cand, mode);
+            return `
+              <div class="cand-item ${rank === 1 ? "cand-primary" : ""}" data-cand-index="${rank}" title="点击或按数字键 ${rank} 选择该候选上屏 (总分 ${Number(cand.score || 0).toFixed(2)} nats${cand.comment ? ` | ${cand.comment}` : ""})">
+                <div class="cand-top">
+                  <span class="cand-idx">${rank}</span>
+                  <span class="cand-text">${escapeHtml(cand.text)}</span>
+                </div>
+                ${commentRow}
+                <div class="cand-conf-row">
+                  <div class="cand-conf-track">
+                    <div class="cand-conf-fill" style="width:${pct}%"></div>
+                  </div>
+                  <span class="cand-conf-pct">${pct}%</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      // ==================== RENDER LATTICE X-RAY INSPECTOR ====================
+      function renderXRayInspector() {
+        const listEl = document.getElementById("xrayCandList");
+        const mode = String(state.snapshot.mode || "idle").toLowerCase();
+        const cands = Array.isArray(state.snapshot.candidates)
+          ? state.snapshot.candidates.slice(0, 5)
+          : [];
+
+        if (cands.length === 0) {
+          listEl.innerHTML = `<div class="xray-empty">当前缓冲为空。在左侧敲击编码或点击「一键逐键回放」，即可实时透视每条路径的二三四码切分与 LM / Tier / CS / Hab 得分竞争。</div>`;
+          return;
+        }
+
+        listEl.innerHTML = cands
+          .map((cand, idx) => {
+            const rank = idx + 1;
+            const confPct = ((cand.confidence || 0) * 100).toFixed(1);
+            const spans = Array.isArray(cand.spans) ? cand.spans : [];
+            const headComment = buildCandCommentHtml(cand, mode);
+
+            const spansHtml = spans
+              .map((sp, sIdx) => {
+                const meta = spanKindMeta(sp.kind, false);
+                const lockHtml = sp.is_frozen
+                  ? `<span title="位于 Chime 冻结视野内" style="font-size:11px;">🔒</span>`
+                  : "";
+                const pinnedHtml = sp.locked_rank != null
+                  ? `<span class="rank-lock-tag" style="transform:none;">;#${sp.locked_rank}</span>`
+                  : sp.dict_rank > 1
+                  ? `<span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">#${sp.dict_rank}</span>`
+                  : "";
+
+                const userDelta = Number(sp.user_delta || 0);
+                const hasUserDelta = Math.abs(userDelta) > 0.0005;
+                const annText = sp.annotation ? String(sp.annotation).trim() : "";
+
+                const tooltipLines = [
+                  `词面: ${sp.surface}  [${sp.raw_code}]`,
+                  `类型: ${meta.label} (词典顺位 #${sp.dict_rank}${sp.locked_rank ? `, 分号锁定 #${sp.locked_rank}` : ""})`,
+                  `LM 语言模型分: ${fmtSigned(sp.lm_score)}`,
+                  `Tier 简全码奖惩: ${fmtSigned(sp.tier_delta)}`,
+                  `Rank 重码顺位罚分: ${fmtSigned(sp.rank_penalty)}`,
+                  `CS 中英切换门控: ${fmtSigned(sp.cs_delta)}`
+                ];
+                if (hasUserDelta) {
+                  tooltipLines.push(`Hab 个人习惯奖惩: ${fmtSigned(userDelta)}`);
+                }
+                if (annText) {
+                  tooltipLines.push(`拆法/注解: ${annText}`);
+                }
+                tooltipLines.push(`Total 切片总贡献: ${fmtSigned(sp.total_span_score)}`);
+                const tooltip = tooltipLines.join("\n");
+
+                const tierCls = sp.tier_delta < -0.001 ? "sc-neg" : sp.tier_delta > 0.001 ? "sc-pos" : "";
+                const rankCls = sp.rank_penalty < -0.001 ? "sc-neg" : "";
+                const csCls = sp.cs_delta < -0.001 ? "sc-neg" : sp.cs_delta > 0.001 ? "sc-pos" : "";
+                const habHtml = hasUserDelta
+                  ? `<span class="${userDelta > 0 ? "sc-pos" : "sc-neg-rose"}">Hab:${fmtSigned(userDelta)}</span>`
+                  : "";
+                const annHtml = annText
+                  ? `<div class="span-annotation">${escapeHtml(annText)}</div>`
+                  : "";
+
+                const arrow = sIdx > 0 ? `<span class="span-arrow">→</span>` : "";
+                return `
+                  ${arrow}
+                  <div class="span-block ${sp.is_frozen ? "is-frozen" : ""}" title="${escapeHtml(tooltip)}">
+                    <div class="span-top-line">
+                      <span class="span-surf">${lockHtml}${escapeHtml(sp.surface)}</span>
+                      <span class="span-raw">[${escapeHtml(sp.raw_code)}]</span>
+                    </div>
+                    <div class="span-mid-line">
+                      <span class="kind-badge ${meta.cls}">${meta.label}</span>
+                      ${pinnedHtml}
+                    </div>
+                    ${annHtml}
+                    <div class="span-scores-grid">
+                      <span>LM:${fmtSigned(sp.lm_score)}</span>
+                      <span class="${tierCls}">Tier:${fmtSigned(sp.tier_delta)}</span>
+                      <span class="${rankCls}">Rank:${fmtSigned(sp.rank_penalty)}</span>
+                      <span class="${csCls}">CS:${fmtSigned(sp.cs_delta)}</span>
+                      ${habHtml}
+                      <span class="sc-tot">Σ:${fmtSigned(sp.total_span_score)}</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("");
+
+            return `
+              <div class="xray-card ${rank === 1 ? "rank-1" : ""}">
+                <div class="xray-card-head">
+                  <div class="xray-head-left" style="flex-wrap:wrap;">
+                    <span class="xray-rank-pill">#${rank}</span>
+                    <span class="xray-surface-title">${escapeHtml(cand.text)}</span>
+                    ${headComment}
+                  </div>
+                  <div class="xray-head-metrics">
+                    <span>Σ ${Number(cand.score || 0).toFixed(2)} nats</span>
+                    <span>·</span>
+                    <span>置信 ${confPct}%</span>
+                    <button type="button" class="preset-chip" data-cand-index="${rank}" title="选择第 ${rank} 项上屏">上屏</button>
+                  </div>
+                </div>
+                <div class="spans-chain">${spansHtml || `<span style="font-size:12px;color:var(--text-faint);">(无切片明细)</span>`}</div>
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      // ==================== SYNC TUNING CONTROLS FROM SNAPSHOT ====================
+      function syncConfigControls() {
+        const cfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
+
+        document.querySelectorAll("#profileSeg .seg-opt").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.profile === cfg.app_profile);
+        });
+
+        document.querySelectorAll("#stem2Seg .seg-opt").forEach((btn) => {
+          btn.classList.toggle("active", String(cfg.enable_1jian_stem2) === btn.dataset.stem2);
+        });
+
+        document.getElementById("chkPangu").checked = Boolean(cfg.pangu_spacing);
+        document.getElementById("chkTypo").checked = Boolean(cfg.english_typo_correct);
+        document.getElementById("chkSmartPunct").checked = Boolean(cfg.smart_punctuation);
+        document.getElementById("chkUserLearning").checked = Boolean(cfg.enable_user_learning);
+        document.getElementById("chkQuickSymAuto").checked = Boolean(cfg.quick_symbol_auto_commit);
+
+        const learnScale = Number(cfg.user_learning_scale ?? 1.0);
+        document.getElementById("rngLearnScale").value = learnScale;
+        document.getElementById("valLearnScale").textContent = `${learnScale.toFixed(2)}×`;
+
+        document.getElementById("rngRed3").value = cfg.redundant3_penalty;
+        document.getElementById("valRed3").textContent = Number(cfg.redundant3_penalty).toFixed(2);
+
+        document.getElementById("rngRed4").value = cfg.redundant4_penalty;
+        document.getElementById("valRed4").textContent = Number(cfg.redundant4_penalty).toFixed(2);
+
+        document.getElementById("rngCs3").value = cfg.cs_gate_3letter;
+        document.getElementById("valCs3").textContent = Number(cfg.cs_gate_3letter).toFixed(2);
+
+        document.getElementById("rngCs4").value = cfg.cs_gate_4letter;
+        document.getElementById("valCs4").textContent = Number(cfg.cs_gate_4letter).toFixed(2);
+
+        document.getElementById("rngFreeze").value = cfg.freeze_horizon_keys;
+        document.getElementById("valFreeze").textContent = `${cfg.freeze_horizon_keys} 键`;
+      }
+
+      // ==================== RENDER COMPANION & SQLITE STORE ====================
+      function renderCompanionPanel() {
+        const us = state.userStore || {};
+        const habits = Array.isArray(us.top_habits) ? us.top_habits : [];
+        const phrases = Array.isArray(us.custom_phrases) ? us.custom_phrases : [];
+        const lookups = Array.isArray(us.recent_lookups) ? us.recent_lookups : [];
+
+        const habitCnt = Number(us.habit_count ?? habits.length);
+        const bigramCnt = Number(us.bigram_count ?? 0);
+        const phraseCnt = Number(us.custom_phrase_count ?? phrases.length);
+        const noteCnt = Number(us.notebook_count ?? lookups.length);
+
+        document.getElementById("tabCountHabits").textContent = String(habitCnt);
+        document.getElementById("tabCountPhrases").textContent = String(phraseCnt);
+        document.getElementById("tabCountNotebook").textContent = String(noteCnt);
+        document.getElementById("compSummaryChip").textContent =
+          us.wal_enabled !== false ? "WAL 实时持久化" : "内存会话库";
+
+        document.querySelectorAll("#companionTabs .comp-tab").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.compTab === state.activeCompTab);
+        });
+        document.getElementById("compPaneHabits").classList.toggle("active", state.activeCompTab === "habits");
+        document.getElementById("compPanePhrases").classList.toggle("active", state.activeCompTab === "phrases");
+        document.getElementById("compPaneNotebook").classList.toggle("active", state.activeCompTab === "notebook");
+
+        const walModeBadge = document.getElementById("walModeBadge");
+        walModeBadge.textContent = us.wal_enabled !== false ? "● WAL 持久化已开启" : "● 内存模式";
+        walModeBadge.title = `SQLite 路径: ${us.db_path || "(memory)"}`;
+        document.getElementById("walHabitCountBadge").textContent = `${habitCnt} 编码习惯`;
+        document.getElementById("walBigramCountBadge").textContent = `${bigramCnt} 二元连贯`;
+
+        // Tab 1: top_habits table
+        const habitsTbody = document.getElementById("topHabitsTbody");
+        if (habits.length === 0) {
+          habitsTbody.innerHTML = `<tr><td colspan="6" class="comp-empty-row">尚无个人词频记录。打字上屏、用 <code>;</code> 句中锁词，或点击上方「▶ 演示 ;锁词自学习 &amp; ⌫退格负反馈」即刻体验！</td></tr>`;
+        } else {
+          habitsTbody.innerHTML = habits
+            .map((h) => {
+              const ctx = h.context_prev
+                ? `<span style="font-weight:600;">${escapeHtml(h.context_prev)}</span>`
+                : `<span style="color:var(--text-faint);">(通配)</span>`;
+              const net = Number(h.net_delta || 0);
+              const netCls = net > 0.005 ? "sc-pos" : net < -0.005 ? "sc-neg-rose" : "";
+              const lockBadge = h.locked_hits > 0
+                ? `<span class="rank-lock-tag" style="transform:none;">${h.locked_hits}</span>`
+                : `<span style="color:var(--text-faint);">0</span>`;
+              const negBadge = h.neg_hits > 0
+                ? `<span style="color:var(--rose-fg);font-weight:700;font-family:var(--font-mono);">${h.neg_hits}</span>`
+                : `<span style="color:var(--text-faint);">0</span>`;
+              return `
+                <tr data-replay-raw="${escapeHtml(h.raw_code)}" style="cursor:pointer;" title="点击将该编码填入画布透视 X-Ray 加分">
+                  <td>${ctx}</td>
+                  <td><code style="font-family:var(--font-mono);color:var(--accent-primary);font-weight:700;">${escapeHtml(h.raw_code)}</code> → <strong>${escapeHtml(h.surface)}</strong></td>
+                  <td style="font-family:var(--font-mono);">${Number(h.pos_hits || 0)}</td>
+                  <td>${lockBadge}</td>
+                  <td>${negBadge}</td>
+                  <td style="font-family:var(--font-mono);" class="${netCls}">${fmtSigned(net)}</td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+
+        // Tab 2: custom_phrases table
+        const phrasesTbody = document.getElementById("customPhrasesTbody");
+        if (phrases.length === 0) {
+          phrasesTbody.innerHTML = `<tr><td colspan="5" class="comp-empty-row">暂无自定义短语，可在上方输入如 <code>/mail</code> → <code>hi@tiger.dev</code> 保存后直接在画布敲击触发。</td></tr>`;
+        } else {
+          phrasesTbody.innerHTML = phrases
+            .map((p) => {
+              return `
+                <tr>
+                  <td>
+                    <input type="checkbox" data-phrase-toggle-id="${p.id}" ${p.enabled ? "checked" : ""} style="accent-color:var(--accent-primary);cursor:pointer;" title="切换启用/停用该短语" />
+                  </td>
+                  <td>
+                    <button type="button" class="sym-chip" data-sym-seq="${escapeHtml(p.code)}" title="点击在画布输入触发码测试"><code>${escapeHtml(p.code)}</code></button>
+                  </td>
+                  <td style="font-family:var(--font-mono);font-size:12px;word-break:break-all;">${escapeHtml(p.content)}</td>
+                  <td style="color:var(--text-secondary);">${escapeHtml(p.comment || "--")}</td>
+                  <td>
+                    <button type="button" class="mini-act-btn danger" data-phrase-del-id="${p.id}">删除</button>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+
+        // Tab 3: recent_lookups notebook table
+        const nbTbody = document.getElementById("notebookTbody");
+        if (lookups.length === 0) {
+          nbTbody.innerHTML = `<tr><td colspan="6" class="comp-empty-row">生字本为空。在画布敲 <code>\`taotie</code> 并空格/数字选重上屏，即可自动记录虎码字根拆解供日后温习！</td></tr>`;
+        } else {
+          nbTbody.innerHTML = lookups
+            .map((entry) => {
+              const codePair = entry.short_code && entry.short_code !== entry.full_code
+                ? `${entry.short_code} / ${entry.full_code}`
+                : entry.full_code || entry.short_code || "--";
+              const practiceCode = entry.short_code || entry.full_code || "";
+              const copyPayload = `${entry.ch} (${entry.pinyin || ""}) [${codePair}] ${entry.root_split || ""}`.trim();
+              return `
+                <tr>
+                  <td style="font-size:16px;font-weight:700;">${escapeHtml(entry.ch)}</td>
+                  <td style="color:var(--accent-primary);font-weight:600;">${escapeHtml(entry.pinyin || "--")}</td>
+                  <td><code style="font-family:var(--font-mono);font-weight:700;background:var(--bg-mist);color:var(--accent-primary);padding:1px 6px;border-radius:4px;">${escapeHtml(codePair)}</code></td>
+                  <td style="color:#7c2d12;font-size:12px;">${escapeHtml(entry.root_split || "--")}</td>
+                  <td style="font-family:var(--font-mono);">${Number(entry.lookup_count || 1)} 次</td>
+                  <td>
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                      ${practiceCode ? `<button type="button" class="mini-act-btn" data-replay-raw="${escapeHtml(practiceCode)}" title="将该生字虎码填入画布演练">▶ 演练</button>` : ""}
+                      <button type="button" class="mini-act-btn" data-copy-split="${escapeHtml(copyPayload)}" title="复制字根拆解与编码">📋 复制</button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+      }
+
+      async function refreshUserStore() {
+        try {
+          const resp = await fetch("/api/user_store");
+          if (!resp.ok) return;
+          const summary = await resp.json();
+          state.userStore = summary;
+          renderHeader();
+          renderCompanionPanel();
+        } catch (err) {
+          console.error("Failed refreshing /api/user_store:", err);
+        }
+      }
+
+      // ==================== RENDER WALKTHROUGH SCENARIOS ====================
+      function renderScenarios() {
+        const scenarios = state.scenarios;
+        const chipEl = document.getElementById("scenarioCountChip");
+        chipEl.textContent = state.usingFallbackScenarios
+          ? `${scenarios.length} 内置示例`
+          : `${scenarios.length} 组验证用例`;
+
+        const tabsEl = document.getElementById("scenarioTabs");
+        tabsEl.innerHTML = scenarios
+          .map((sc, idx) => {
+            const shortLabel = sc.title.length > 18 ? sc.title.slice(0, 18) + "…" : sc.title;
+            return `<button type="button" class="scen-tab ${idx === state.activeScenarioIdx ? "active" : ""}" data-scen-idx="${idx}">${escapeHtml(shortLabel)}</button>`;
+          })
+          .join("");
+
+        const cur = scenarios[state.activeScenarioIdx];
+        if (!cur) return;
+
+        document.getElementById("scenTitle").textContent = cur.title;
+        document.getElementById("scenCategoryBadge").textContent = cur.category || "核心验证";
+        document.getElementById("scenDesc").textContent = cur.description || "逐步观察双轨混输与视野冻结状态转移。";
+        document.getElementById("scenExpected").textContent = cur.expected || "(观察候选与上屏结果)";
+
+        const chars = Array.from(cur.keys || "");
+        const step = state.scenStepIdx;
+
+        // Check if expected matches current committed history or #1 candidate
+        const topCand = state.snapshot.candidates && state.snapshot.candidates[0]
+          ? state.snapshot.candidates[0].text
+          : "";
+        const hist = (state.snapshot.committed_history || "").trim();
+        const expTrim = (cur.expected || "").trim();
+        const matched = expTrim.length > 0 && (hist === expTrim || hist.endsWith(expTrim) || topCand.trim() === expTrim);
+        document.getElementById("scenMatchBadge").style.display = matched ? "inline-flex" : "none";
+
+        const ksHtml = chars
+          .map((ch, idx) => {
+            let stateCls = "";
+            if (idx < step) stateCls = "ks-done";
+            else if (idx === step) stateCls = "ks-next";
+
+            let extraCls = "";
+            let disp = ch;
+            if (ch === " ") disp = "␣";
+            else if (ch === "\n") disp = "↵";
+            else if (ch === "'") extraCls = "ks-quote";
+            else if (ch === ";") extraCls = "ks-semi";
+
+            return `<span class="ks-chip ${stateCls} ${extraCls}" title="第 ${idx + 1} 键: ${ch === " " ? "Space" : escapeHtml(ch)}">${escapeHtml(disp)}</span>`;
+          })
+          .join("");
+
+        document.getElementById("scenKeystrokes").innerHTML =
+          ksHtml || `<span style="font-size:12px;color:var(--text-faint);">(无预设键序列)</span>`;
+
+        document.getElementById("scenProgressLabel").textContent = `进度: ${step} / ${chars.length} 键`;
+        const autoBtn = document.getElementById("btnScenAutoPlay");
+        autoBtn.textContent = state.autoPlayTimer
+          ? "⏸ 暂停自动演示"
+          : "▶ 自动逐键演示 (140ms/键)";
+      }
+
+      function applySnapshot(snap, skipStoreAutoRefresh = false) {
+        if (!snap) return;
+        const prevHist = state.snapshot ? (state.snapshot.committed_history || "") : "";
+        state.snapshot = snap;
+        renderHeader();
+        renderTypingCanvas();
+        renderCandidateBar();
+        renderXRayInspector();
+        syncConfigControls();
+        renderScenarios();
+
+        if (!skipStoreAutoRefresh) {
+          const histChanged = (snap.committed_history || "") !== prevHist;
+          const note = String(snap.last_event_note || "");
+          const noteLearned = /负反馈|negative|habit|习惯|反查|lookup|生字/i.test(note);
+          if (Boolean(snap.committed) || histChanged || noteLearned) {
+            refreshUserStore();
+          }
+        }
+      }
+
+      // ==================== KEYSTROKE DISPATCH HELPERS ====================
+      function charToKeyAction(ch) {
+        if (ch === " ") return { type: "space" };
+        if (ch === "⌫" || ch === "\b") return { type: "backspace" };
+        if (ch === "\n") return { type: "enter" };
+        if (ch === "\x1b") return { type: "escape" };
+        return { type: "char", ch };
+      }
+
+      async function sendKeyAction(action) {
+        try {
+          const snap = await enqueueApi("/api/key", "POST", action);
+          applySnapshot(snap);
+        } catch (err) {
+          console.error("Key dispatch failed:", err);
+        }
+      }
+
+      async function sendSequenceToCanvas(seq, clearHistoryFirst = false) {
+        if (!seq) return;
+        stopAllTimers();
+        try {
+          if (clearHistoryFirst) {
+            const rst = await enqueueApi("/api/reset", "POST", { clear_history: true });
+            applySnapshot(rst, true);
+          } else if (state.snapshot.raw_display) {
+            const rst = await enqueueApi("/api/reset", "POST", { clear_history: false });
+            applySnapshot(rst, true);
+          }
+          const res = await enqueueApi("/api/batch_keys", "POST", {
+            sequence: seq,
+            reset_first: false,
+            commit_at_end: false
+          });
+          applySnapshot(res.final_snapshot);
+          await refreshUserStore();
+          document.getElementById("typingCanvas").focus({ preventScroll: true });
+        } catch (err) {
+          console.error("Sequence dispatch failed:", err);
+        }
+      }
+
+      function stopAllTimers() {
+        if (state.autoPlayTimer) {
+          clearInterval(state.autoPlayTimer);
+          state.autoPlayTimer = null;
+        }
+        if (state.replayTimer) {
+          clearInterval(state.replayTimer);
+          state.replayTimer = null;
+          document.getElementById("btnReplayHint").textContent = "▶ 一键逐键回放";
+        }
+        renderScenarios();
+      }
+
+      function sleepMs(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+      }
+
+      // ==================== INTERACTIVE HABIT & NEGATIVE FEEDBACK DEMO ====================
+      async function runHabitLearningDemo() {
+        if (state.habitDemoRunning) return;
+        stopAllTimers();
+        state.habitDemoRunning = true;
+        state.activeCompTab = "habits";
+        renderCompanionPanel();
+
+        const btn = document.getElementById("btnDemoHabitLearning");
+        const banner = document.getElementById("habitDemoBanner");
+        const bannerTxt = document.getElementById("habitDemoBannerText");
+        btn.disabled = true;
+        btn.textContent = "⏳ 正在演示自学习闭环…";
+        banner.style.display = "flex";
+
+        try {
+          const curCfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
+          if (!curCfg.enable_user_learning || Number(curCfg.user_learning_scale) <= 0) {
+            const enabledCfg = { ...curCfg, enable_user_learning: true, user_learning_scale: Math.max(1.0, Number(curCfg.user_learning_scale || 1.0)) };
+            const sCfg = await enqueueApi("/api/config", "POST", enabledCfg);
+            applySnapshot(sCfg, true);
+          }
+
+          await enqueueApi("/api/reset", "POST", { clear_history: true });
+
+          bannerTxt.textContent = "① 演示 ;锁词正向学习：输入 jr; 锁定次选「仅」并空格上屏（连续 2 次写入 SQLite WAL）…";
+          const resLock = await enqueueApi("/api/batch_keys", "POST", {
+            sequence: "jr; jr; ",
+            reset_first: true,
+            commit_at_end: false
+          });
+          applySnapshot(resLock.final_snapshot, true);
+          await refreshUserStore();
+          await sleepMs(650);
+
+          bannerTxt.textContent = "② 演示 ⌫退格负反馈：输入 md; 空格上屏后立即按 ⌫ 退格撤销，SQLite 自动记录负反馈降权…";
+          const resNeg = await enqueueApi("/api/batch_keys", "POST", {
+            sequence: "md; ⌫",
+            reset_first: false,
+            commit_at_end: false
+          });
+          applySnapshot(resNeg.final_snapshot, true);
+          await refreshUserStore();
+          await sleepMs(650);
+
+          bannerTxt.textContent = "✓ 演示完成：现在仅敲 jr（不按分号），候选栏与右侧 X-Ray 已自动注入 SQLite 习惯加分！";
+          const resVerify = await enqueueApi("/api/batch_keys", "POST", {
+            sequence: "jr",
+            reset_first: false,
+            commit_at_end: false
+          });
+          applySnapshot(resVerify.final_snapshot, true);
+          await refreshUserStore();
+          document.getElementById("typingCanvas").focus({ preventScroll: true });
+        } catch (err) {
+          console.error("Habit demo failed:", err);
+          bannerTxt.textContent = `演示出错: ${err.message || err}`;
+        } finally {
+          state.habitDemoRunning = false;
+          btn.disabled = false;
+          btn.textContent = "▶ 演示 ;锁词自学习 & ⌫退格负反馈";
+        }
+      }
+
+      // ==================== LOOKUP / REVERSE CHEAT-SHEET ====================
+      async function runLookup() {
+        const text = document.getElementById("lookupInput").value || "";
+        const hintEl = document.getElementById("lookupHintCode");
+        const gridEl = document.getElementById("lookupCharsGrid");
+        if (!text.trim()) {
+          state.lastLookupHint = "";
+          hintEl.textContent = "--";
+          gridEl.innerHTML = "";
+          return;
+        }
+        try {
+          const res = await fetch("/api/lookup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text })
+          }).then((r) => r.json());
+
+          state.lastLookupHint = res.hint || "";
+          hintEl.textContent = res.hint || "(引擎词表未收录或尚在初始化)";
+
+          const chars = Array.isArray(res.chars) ? res.chars : [];
+          gridEl.innerHTML = chars
+            .map((item) => {
+              const badges = Array.isArray(item.codes) ? item.codes : [];
+              const badgesHtml = badges.length
+                ? badges
+                    .map((b) => {
+                      const meta = spanKindMeta(b.tier, true);
+                      const rk = b.rank > 1 ? `#${b.rank}` : "";
+                      return `<span class="kind-badge ${meta.cls}" title="${meta.label} ${ b.rank ? `(顺位 #${b.rank})` : "" }"><span style="font-family:var(--font-mono);">${escapeHtml(b.code)}</span> <span>${meta.label}${rk}</span></span>`;
+                    })
+                    .join("")
+                : `<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">ASCII直输</span>`;
+              const pinyinHtml = item.pinyin
+                ? `<span class="char-pinyin">${escapeHtml(item.pinyin)}</span>`
+                : "";
+              const splitHtml = item.root_split
+                ? `<div class="char-root-split" title="虎码字根拆解">${escapeHtml(item.root_split)}</div>`
+                : "";
+              return `
+                <div class="char-code-card">
+                  <div class="char-glyph-col">
+                    <span class="char-glyph">${escapeHtml(item.ch)}</span>
+                    ${pinyinHtml}
+                  </div>
+                  <div class="char-meta-col">
+                    <div class="char-badges">${badgesHtml}</div>
+                    ${splitHtml}
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+        } catch (err) {
+          console.error("Lookup error:", err);
+        }
+      }
+
+      // ==================== SCENARIO PLAYBACK ====================
+      async function resetCurrentScenario() {
+        stopAllTimers();
+        state.scenStepIdx = 0;
+        const snap = await enqueueApi("/api/reset", "POST", { clear_history: true });
+        applySnapshot(snap);
+      }
+
+      async function stepCurrentScenario() {
+        const cur = state.scenarios[state.activeScenarioIdx];
+        if (!cur) return false;
+        const chars = Array.from(cur.keys || "");
+        if (state.scenStepIdx >= chars.length) {
+          stopAllTimers();
+          return false;
+        }
+        if (state.scenStepIdx === 0) {
+          if (cur.configOverride) {
+            const merged = { ...(state.snapshot.config || DEFAULT_CONFIG), ...cur.configOverride };
+            await enqueueApi("/api/config", "POST", merged);
+          }
+          if (state.snapshot.raw_display || state.snapshot.committed_history) {
+            await enqueueApi("/api/reset", "POST", { clear_history: true });
+          }
+        }
+        const ch = chars[state.scenStepIdx];
+        state.scenStepIdx += 1;
+        const snap = await enqueueApi("/api/key", "POST", charToKeyAction(ch));
+        applySnapshot(snap);
+        if (state.scenStepIdx >= chars.length) {
+          stopAllTimers();
+          return false;
+        }
+        return true;
+      }
+
+      function toggleScenarioAutoPlay() {
+        if (state.autoPlayTimer) {
+          stopAllTimers();
+          return;
+        }
+        const cur = state.scenarios[state.activeScenarioIdx];
+        if (!cur) return;
+        const chars = Array.from(cur.keys || "");
+        if (chars.length === 0) return;
+
+        const startRun = async () => {
+          if (state.scenStepIdx >= chars.length) {
+            state.scenStepIdx = 0;
+            const snap = await enqueueApi("/api/reset", "POST", { clear_history: true });
+            applySnapshot(snap);
+          }
+          state.autoPlayTimer = setInterval(async () => {
+            if (!state.autoPlayTimer) return;
+            const more = await stepCurrentScenario();
+            if (!more) stopAllTimers();
+          }, 140);
+          renderScenarios();
+        };
+        startRun();
+      }
+
+      // ==================== CONFIG PUSH ====================
+      let configTimer = null;
+      function pushConfigUpdate(partial, refreshLookup = false) {
+        const nextCfg = {
+          ...DEFAULT_CONFIG,
+          ...(state.snapshot.config || {}),
+          ...partial
+        };
+        state.snapshot.config = nextCfg;
+        syncConfigControls();
+
+        if (configTimer) clearTimeout(configTimer);
+        configTimer = setTimeout(async () => {
+          try {
+            const snap = await enqueueApi("/api/config", "POST", nextCfg);
+            applySnapshot(snap);
+            if (refreshLookup) {
+              runLookup();
+            }
+          } catch (err) {
+            console.error("Config update error:", err);
+          }
+        }, 25);
+      }
+
+      // ==================== CUSTOM PHRASE CRUD HELPERS ====================
+      function showPhraseFormMsg(text, isErr = false) {
+        const el = document.getElementById("phraseFormMsg");
+        el.textContent = text || "";
+        el.className = text ? `phrase-msg ${isErr ? "err" : "ok"}` : "phrase-msg";
+      }
+
+      async function handleSaveCustomPhrase() {
+        const codeEl = document.getElementById("phraseCodeInput");
+        const contentEl = document.getElementById("phraseContentInput");
+        const commentEl = document.getElementById("phraseCommentInput");
+
+        const code = (codeEl.value || "").trim();
+        const content = contentEl.value || "";
+        const comment = (commentEl.value || "").trim();
+
+        if (!code || !content.trim()) {
+          showPhraseFormMsg("请填写非空的触发码（如 /mail 或 mygh）与短语内容", true);
+          return;
+        }
+
+        try {
+          const summary = await enqueueApi("/api/phrases/upsert", "POST", {
+            code,
+            content,
+            comment,
+            sort_order: 1,
+            enabled: true
+          });
+          state.userStore = summary;
+          renderHeader();
+          renderCompanionPanel();
+          codeEl.value = "";
+          contentEl.value = "";
+          commentEl.value = "";
+          showPhraseFormMsg(`✓ 已保存短语「${code}」，点击下方触发码即可在画布立即测试！`, false);
+          if (state.snapshot.raw_display) {
+            const snap = await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) });
+            applySnapshot(snap, true);
+          }
+        } catch (err) {
+          showPhraseFormMsg(`保存失败: ${err.message || err}`, true);
+        }
+      }
+
+      // ==================== EVENT BINDINGS ====================
+      function bindEvents() {
+        const canvas = document.getElementById("typingCanvas");
+        const focusInd = document.getElementById("focusIndicator");
+
+        const updateFocusBadge = () => {
+          const focused = document.activeElement === canvas;
+          focusInd.classList.toggle("active", focused);
+          focusInd.textContent = focused
+            ? "● 键盘捕获已激活 · 直接敲击字母 / ` / ; / / / 标点"
+            : "点击下方画布激活键盘捕获";
+        };
+        canvas.addEventListener("focus", updateFocusBadge);
+        canvas.addEventListener("blur", updateFocusBadge);
+        canvas.addEventListener("click", () => canvas.focus({ preventScroll: true }));
+
+        document.getElementById("statSqlitePill").addEventListener("click", () => {
+          const panel = document.getElementById("companionPanel");
+          if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+
+        // Direct keyboard capture when typing canvas is focused (or when no other text input/slider is focused)
+        window.addEventListener("keydown", (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          const active = document.activeElement;
+          const inOtherControl =
+            active &&
+            active !== canvas &&
+            (active.tagName === "INPUT" ||
+              active.tagName === "TEXTAREA" ||
+              active.tagName === "SELECT" ||
+              active.isContentEditable);
+          if (inOtherControl) return;
+
+          if (
+            active !== canvas &&
+            (e.key === " " || e.code === "Space" || (e.key.length === 1 && ALLOWED_PRINTABLE_RE.test(e.key)))
+          ) {
+            canvas.focus({ preventScroll: true });
+          } else if (active !== canvas) {
+            return;
+          }
+
+          if (e.key === " " || e.code === "Space") {
+            e.preventDefault();
+            stopAllTimers();
+            sendKeyAction({ type: "space" });
+            return;
+          }
+          if (e.key === "Backspace") {
+            e.preventDefault();
+            stopAllTimers();
+            sendKeyAction({ type: "backspace" });
+            return;
+          }
+          if (e.key === "Enter") {
+            e.preventDefault();
+            stopAllTimers();
+            sendKeyAction({ type: "enter" });
+            return;
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            stopAllTimers();
+            sendKeyAction({ type: "escape" });
+            return;
+          }
+
+          // Printable single characters: a-zA-Z0-9';`.,?!:"()[]<>\\^_$~/-
+          if (e.key.length === 1) {
+            const ch = e.key;
+            if (!ALLOWED_PRINTABLE_RE.test(ch)) return;
+
+            // Prevent Firefox/Chrome quick-find on ' or / and prevent page jump
+            e.preventDefault();
+            stopAllTimers();
+
+            const digitSelectOn = document.getElementById("digitSelectToggle").checked;
+            const mode = String(state.snapshot.mode || "idle").toLowerCase();
+            const cands = Array.isArray(state.snapshot.candidates) ? state.snapshot.candidates : [];
+            const candLen = cands.length;
+
+            let topEndsWithEn = false;
+            if (mode === "dual_track" && cands[0] && Array.isArray(cands[0].spans) && cands[0].spans.length > 0) {
+              const lastKind = normalizeKindKey(cands[0].spans[cands[0].spans.length - 1].kind);
+              topEndsWithEn =
+                lastKind === "eng_auto" ||
+                lastKind === "eng_typo" ||
+                lastKind === "eng_cap" ||
+                lastKind === "eng_verbatim";
+            }
+
+            const canSelectWithDigit =
+              digitSelectOn &&
+              ch >= "1" &&
+              ch <= "8" &&
+              Number(ch) <= candLen &&
+              (mode === "reverse_lookup" || mode === "quick_symbol" || (mode === "dual_track" && !topEndsWithEn));
+
+            if (canSelectWithDigit) {
+              sendKeyAction({ type: "select_candidate", index: Number(ch) });
+            } else {
+              sendKeyAction({ type: "char", ch });
+            }
+          }
+        });
+
+        // Delegated clicks: candidate selection + companion actions
+        document.addEventListener("click", async (e) => {
+          const candEl = e.target.closest("[data-cand-index]");
+          if (candEl) {
+            const idx = Number(candEl.dataset.candIndex);
+            if (idx >= 1 && idx <= 9) {
+              stopAllTimers();
+              sendKeyAction({ type: "select_candidate", index: idx });
+              canvas.focus({ preventScroll: true });
+            }
+            return;
+          }
+
+          const symChip = e.target.closest("[data-sym-seq]");
+          if (symChip) {
+            const seq = symChip.dataset.symSeq;
+            if (seq) await sendSequenceToCanvas(seq, false);
+            return;
+          }
+
+          const tryBtn = e.target.closest("[data-try-seq]");
+          if (tryBtn) {
+            const seq = tryBtn.dataset.trySeq;
+            if (seq) await sendSequenceToCanvas(seq, false);
+            return;
+          }
+
+          const replayRawEl = e.target.closest("[data-replay-raw]");
+          if (replayRawEl) {
+            const rawCode = replayRawEl.dataset.replayRaw;
+            if (rawCode) await sendSequenceToCanvas(rawCode, false);
+            return;
+          }
+
+          const copySplitBtn = e.target.closest("[data-copy-split]");
+          if (copySplitBtn) {
+            const textToCopy = copySplitBtn.dataset.copySplit || "";
+            if (textToCopy && navigator.clipboard && navigator.clipboard.writeText) {
+              try {
+                await navigator.clipboard.writeText(textToCopy);
+                const prev = copySplitBtn.textContent;
+                copySplitBtn.textContent = "✓ 已复制";
+                setTimeout(() => {
+                  copySplitBtn.textContent = prev;
+                }, 1200);
+              } catch (_) {}
+            }
+            return;
+          }
+
+          const delPhraseBtn = e.target.closest("[data-phrase-del-id]");
+          if (delPhraseBtn) {
+            const id = Number(delPhraseBtn.dataset.phraseDelId);
+            if (!Number.isNaN(id)) {
+              try {
+                const summary = await enqueueApi("/api/phrases/delete", "POST", { id });
+                state.userStore = summary;
+                renderHeader();
+                renderCompanionPanel();
+                showPhraseFormMsg("已删除该自定义短语", false);
+              } catch (err) {
+                showPhraseFormMsg(`删除失败: ${err.message || err}`, true);
+              }
+            }
+          }
+        });
+
+        // Toggle custom phrase enabled checkbox
+        document.addEventListener("change", async (e) => {
+          const toggleEl = e.target.closest("[data-phrase-toggle-id]");
+          if (!toggleEl) return;
+          const id = Number(toggleEl.dataset.phraseToggleId);
+          const phrases = (state.userStore && Array.isArray(state.userStore.custom_phrases))
+            ? state.userStore.custom_phrases
+            : [];
+          const target = phrases.find((p) => p.id === id);
+          if (!target) return;
+          try {
+            const summary = await enqueueApi("/api/phrases/upsert", "POST", {
+              id: target.id,
+              code: target.code,
+              content: target.content,
+              comment: target.comment,
+              sort_order: target.sort_order,
+              enabled: Boolean(toggleEl.checked)
+            });
+            state.userStore = summary;
+            renderHeader();
+            renderCompanionPanel();
+          } catch (err) {
+            showPhraseFormMsg(`更新启用状态失败: ${err.message || err}`, true);
+            renderCompanionPanel();
+          }
+        });
+
+        // Virtual quick-poke buttons
+        document.querySelectorAll("[data-poke]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            stopAllTimers();
+            const kind = btn.dataset.poke;
+            if (kind === "quote") sendKeyAction({ type: "char", ch: "'" });
+            else if (kind === "semi") sendKeyAction({ type: "char", ch: ";" });
+            else if (kind === "backtick") sendKeyAction({ type: "char", ch: "`" });
+            else if (kind === "quick_sym_q") await sendSequenceToCanvas(";w", false);
+            else if (kind === "slash_date") await sendSequenceToCanvas("/rq", false);
+            else if (kind === "paired_quote") sendKeyAction({ type: "char", ch: "\"" });
+            else if (kind === "space") sendKeyAction({ type: "space" });
+            else if (kind === "enter") sendKeyAction({ type: "enter" });
+            else if (kind === "backspace") sendKeyAction({ type: "backspace" });
+            else if (kind === "escape") sendKeyAction({ type: "escape" });
+            canvas.focus({ preventScroll: true });
+          });
+        });
+
+        document.getElementById("btnClearAll").addEventListener("click", async () => {
+          stopAllTimers();
+          state.scenStepIdx = 0;
+          const snap = await enqueueApi("/api/reset", "POST", { clear_history: true });
+          applySnapshot(snap, true);
+          canvas.focus({ preventScroll: true });
+        });
+
+        // Companion Panel Tabs & Actions
+        document.getElementById("companionTabs").addEventListener("click", (e) => {
+          const tab = e.target.closest("[data-comp-tab]");
+          if (!tab) return;
+          state.activeCompTab = tab.dataset.compTab;
+          renderCompanionPanel();
+        });
+
+        document.getElementById("btnRefreshUserStore").addEventListener("click", refreshUserStore);
+        document.getElementById("btnDemoHabitLearning").addEventListener("click", runHabitLearningDemo);
+
+        document.getElementById("btnClearHabits").addEventListener("click", async () => {
+          stopAllTimers();
+          try {
+            const summary = await enqueueApi("/api/habits/clear", "POST", {
+              clear_phrases: false,
+              clear_notebook: false
+            });
+            state.userStore = summary;
+            document.getElementById("habitDemoBanner").style.display = "none";
+            renderHeader();
+            renderCompanionPanel();
+            // Trigger re-decode on current preedit so any Hab:+x.xx in X-Ray clears immediately
+            const snap = await enqueueApi("/api/config", "POST", {
+              ...DEFAULT_CONFIG,
+              ...(state.snapshot.config || {})
+            });
+            applySnapshot(snap, true);
+            canvas.focus({ preventScroll: true });
+          } catch (err) {
+            console.error("Clear habits failed:", err);
+          }
+        });
+
+        document.getElementById("btnPhraseSave").addEventListener("click", handleSaveCustomPhrase);
+        ["phraseCodeInput", "phraseContentInput", "phraseCommentInput"].forEach((id) => {
+          document.getElementById(id).addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              handleSaveCustomPhrase();
+            }
+          });
+        });
+
+        // Lookup presets & input
+        let lookupDebounce = null;
+        const lookupInput = document.getElementById("lookupInput");
+        lookupInput.addEventListener("input", () => {
+          if (lookupDebounce) clearTimeout(lookupDebounce);
+          lookupDebounce = setTimeout(runLookup, 140);
+        });
+        lookupInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            runLookup();
+          }
+        });
+        document.getElementById("btnLookupRun").addEventListener("click", runLookup);
+
+        document.querySelectorAll("[data-preset]").forEach((chip) => {
+          chip.addEventListener("click", () => {
+            lookupInput.value = chip.dataset.preset;
+            runLookup();
+          });
+        });
+
+        // Replay Hint Key-by-Key
+        document.getElementById("btnReplayHint").addEventListener("click", async () => {
+          if (state.replayTimer) {
+            stopAllTimers();
+            return;
+          }
+          stopAllTimers();
+          if (!state.lastLookupHint) await runLookup();
+          const seq = state.lastLookupHint;
+          if (!seq) return;
+
+          const chars = Array.from(seq);
+          let pos = 0;
+          document.getElementById("btnReplayHint").textContent = "⏸ 停止回放";
+          const snap0 = await enqueueApi("/api/reset", "POST", { clear_history: false });
+          applySnapshot(snap0, true);
+          canvas.focus({ preventScroll: true });
+
+          state.replayTimer = setInterval(async () => {
+            if (!state.replayTimer || pos >= chars.length) {
+              stopAllTimers();
+              return;
+            }
+            const ch = chars[pos++];
+            const s = await enqueueApi("/api/key", "POST", charToKeyAction(ch));
+            applySnapshot(s);
+            if (pos >= chars.length) {
+              stopAllTimers();
+            }
+          }, 120);
+        });
+
+        // Instant Fill Hint via /api/batch_keys
+        document.getElementById("btnFillHint").addEventListener("click", async () => {
+          stopAllTimers();
+          if (!state.lastLookupHint) await runLookup();
+          const seq = state.lastLookupHint.replace(/\s+$/, "");
+          if (!seq) return;
+          const res = await enqueueApi("/api/batch_keys", "POST", {
+            sequence: seq,
+            reset_first: true,
+            commit_at_end: false
+          });
+          applySnapshot(res.final_snapshot, true);
+          canvas.focus({ preventScroll: true });
+        });
+
+        // Walkthrough Scenario Tabs & Controls
+        document.getElementById("scenarioTabs").addEventListener("click", async (e) => {
+          const tab = e.target.closest("[data-scen-idx]");
+          if (!tab) return;
+          stopAllTimers();
+          state.activeScenarioIdx = Number(tab.dataset.scenIdx);
+          state.scenStepIdx = 0;
+          const snap = await enqueueApi("/api/reset", "POST", { clear_history: true });
+          applySnapshot(snap, true);
+        });
+
+        document.getElementById("btnScenAutoPlay").addEventListener("click", toggleScenarioAutoPlay);
+        document.getElementById("btnScenStep").addEventListener("click", () => {
+          if (state.autoPlayTimer) stopAllTimers();
+          stepCurrentScenario();
+        });
+        document.getElementById("btnScenReset").addEventListener("click", resetCurrentScenario);
+        document.getElementById("btnReloadScenarios").addEventListener("click", loadInitState);
+
+        // Live Parameter Tuning Controls
+        document.getElementById("profileSeg").addEventListener("click", (e) => {
+          const btn = e.target.closest("[data-profile]");
+          if (!btn) return;
+          pushConfigUpdate({ app_profile: btn.dataset.profile });
+        });
+
+        document.getElementById("stem2Seg").addEventListener("click", (e) => {
+          const btn = e.target.closest("[data-stem2]");
+          if (!btn) return;
+          pushConfigUpdate({ enable_1jian_stem2: btn.dataset.stem2 === "true" }, true);
+        });
+
+        document.getElementById("chkPangu").addEventListener("change", (e) => {
+          pushConfigUpdate({ pangu_spacing: e.target.checked });
+        });
+
+        document.getElementById("chkTypo").addEventListener("change", (e) => {
+          pushConfigUpdate({ english_typo_correct: e.target.checked });
+        });
+
+        document.getElementById("chkSmartPunct").addEventListener("change", (e) => {
+          pushConfigUpdate({ smart_punctuation: e.target.checked });
+        });
+
+        document.getElementById("chkUserLearning").addEventListener("change", (e) => {
+          pushConfigUpdate({ enable_user_learning: e.target.checked });
+        });
+
+        document.getElementById("chkQuickSymAuto").addEventListener("change", (e) => {
+          pushConfigUpdate({ quick_symbol_auto_commit: e.target.checked });
+        });
+
+        document.getElementById("rngLearnScale").addEventListener("input", (e) => {
+          pushConfigUpdate({ user_learning_scale: parseFloat(e.target.value) });
+        });
+
+        document.getElementById("rngRed3").addEventListener("input", (e) => {
+          pushConfigUpdate({ redundant3_penalty: parseFloat(e.target.value) });
+        });
+
+        document.getElementById("rngRed4").addEventListener("input", (e) => {
+          pushConfigUpdate({ redundant4_penalty: parseFloat(e.target.value) });
+        });
+
+        document.getElementById("rngCs3").addEventListener("input", (e) => {
+          pushConfigUpdate({ cs_gate_3letter: parseFloat(e.target.value) });
+        });
+
+        document.getElementById("rngCs4").addEventListener("input", (e) => {
+          pushConfigUpdate({ cs_gate_4letter: parseFloat(e.target.value) });
+        });
+
+        document.getElementById("rngFreeze").addEventListener("input", (e) => {
+          pushConfigUpdate({ freeze_horizon_keys: parseInt(e.target.value, 10) });
+        });
+
+        document.getElementById("btnResetConfig").addEventListener("click", () => {
+          pushConfigUpdate({ ...DEFAULT_CONFIG }, true);
+        });
+      }
+
+      // ==================== INITIALIZATION ====================
+      async function loadInitState() {
+        try {
+          const init = await enqueueApi("/api/init", "GET");
+          state.stats = init.stats || null;
+          if (init.user_store) {
+            state.userStore = init.user_store;
+          } else {
+            await refreshUserStore();
+          }
+          state.scenarios = normalizeScenarios(init.scenarios);
+          if (state.activeScenarioIdx >= state.scenarios.length) {
+            state.activeScenarioIdx = 0;
+          }
+          state.scenStepIdx = 0;
+          renderCompanionPanel();
+          applySnapshot(init.snapshot, true);
+          await runLookup();
+        } catch (err) {
+          console.error("Failed to initialize from /api/init:", err);
+          state.scenarios = normalizeScenarios([]);
+          renderHeader();
+          renderTypingCanvas();
+          renderCandidateBar();
+          renderXRayInspector();
+          renderCompanionPanel();
+          renderScenarios();
+        }
+      }
+
+      bindEvents();
+      loadInitState().then(() => {
+        document.getElementById("typingCanvas").focus({ preventScroll: true });
+      });
+    })();
+  </script>
+</body>
+</html>

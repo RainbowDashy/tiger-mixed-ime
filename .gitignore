@@ -1,0 +1,11 @@
+/target/
+/target-core/
+/target-server/
+/target-store/
+/data/*.bin
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+
+/data/*.bin
+/data/*.gguf

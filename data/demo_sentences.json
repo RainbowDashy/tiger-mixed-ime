@@ -1,0 +1,1852 @@
+[
+  {
+    "id": "scenario_1_tiered_codes",
+    "index": 1,
+    "title": "二三四码单字混打 + 全二码整句 + 柔性降权兜底",
+    "category": "二三四码自由混打",
+    "target_text": "我用虎码整句输入效率很高",
+    "expected_output": "我用虎码整句输入效率很高",
+    "expected_output_no_pangu": "我用虎码整句输入效率很高",
+    "keystrokes": "tutyzhmnxhgjyjjuabziwigg",
+    "keystrokes_2code": "tutyzhmnxhgjyjjuabziwigg",
+    "keystrokes_mixed_234": "tupgtyzhhmnxhfgjyjvjuabhziwigg",
+    "keystrokes_stem2": "tutyzhhmnxhfgjyjvjuabhziwigg",
+    "commit_key": "Space",
+    "description": "支持全二码前缀极速整句（24键 tutyzhmnxhgjyjjuabziwigg：我=tu、虎=zh、整=xh、输=yj、效=ab 全部两键直打），同时无缝兼容二三四码混打（我=tupg、虎=zhh、整=xhf、输=yjv、效=abh）与偶忘二简改打四码全码（如「率=zi」打全码「ziwn」或「法=kg」打「kgks」）柔性降权兜底。",
+    "token_breakdown": [
+      {
+        "token": "我",
+        "code": "tu",
+        "primary_code": "tupg",
+        "code_stem2": "tu",
+        "tier": "prefix2",
+        "rank": 0
+      },
+      {
+        "token": "用",
+        "code": "ty",
+        "primary_code": "ty",
+        "code_stem2": "ty",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "虎",
+        "code": "zh",
+        "primary_code": "zhh",
+        "code_stem2": "zh",
+        "tier": "prefix2",
+        "rank": 3
+      },
+      {
+        "token": "码",
+        "code": "mn",
+        "primary_code": "mn",
+        "code_stem2": "mn",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "整",
+        "code": "xh",
+        "primary_code": "xhf",
+        "code_stem2": "xh",
+        "tier": "prefix2",
+        "rank": 0
+      },
+      {
+        "token": "句",
+        "code": "gj",
+        "primary_code": "gj",
+        "code_stem2": "gj",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "输",
+        "code": "yj",
+        "primary_code": "yjv",
+        "code_stem2": "yj",
+        "tier": "prefix2",
+        "rank": 0
+      },
+      {
+        "token": "入",
+        "code": "ju",
+        "primary_code": "ju",
+        "code_stem2": "ju",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "效",
+        "code": "ab",
+        "primary_code": "abh",
+        "code_stem2": "ab",
+        "tier": "prefix2",
+        "rank": 0
+      },
+      {
+        "token": "率",
+        "code": "zi",
+        "primary_code": "zi",
+        "code_stem2": "zi",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "很",
+        "code": "wi",
+        "primary_code": "wi",
+        "code_stem2": "wi",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "高",
+        "code": "gg",
+        "primary_code": "gg",
+        "code_stem2": "gg",
+        "tier": "primary2",
+        "rank": 1
+      }
+    ],
+    "variants": [
+      {
+        "label": "全二码前缀极速整句 (24键: tutyzhmnxhgjyjjuabziwigg)",
+        "expected_output": "我用虎码整句输入效率很高",
+        "keystrokes": "tutyzhmnxhgjyjjuabziwigg",
+        "keystrokes_stem2": "tutyzhmnxhgjyjjuabziwigg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tu",
+            "primary_code": "tupg",
+            "code_stem2": "tu",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "primary_code": "ty",
+            "code_stem2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zh",
+            "primary_code": "zhh",
+            "code_stem2": "zh",
+            "tier": "prefix2",
+            "rank": 3
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "primary_code": "mn",
+            "code_stem2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xh",
+            "primary_code": "xhf",
+            "code_stem2": "xh",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "primary_code": "gj",
+            "code_stem2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yj",
+            "primary_code": "yjv",
+            "code_stem2": "yj",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "primary_code": "ju",
+            "code_stem2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "效",
+            "code": "ab",
+            "primary_code": "abh",
+            "code_stem2": "ab",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "率",
+            "code": "zi",
+            "primary_code": "zi",
+            "code_stem2": "zi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "很",
+            "code": "wi",
+            "primary_code": "wi",
+            "code_stem2": "wi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "高",
+            "code": "gg",
+            "primary_code": "gg",
+            "code_stem2": "gg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "二三四码标准混打 (我=tupg, 虎=zhh, 整=xhf, 输=yjv, 效=abh)",
+        "expected_output": "我用虎码整句输入效率很高",
+        "keystrokes": "tupgtyzhhmnxhfgjyjvjuabhziwigg",
+        "keystrokes_stem2": "tutyzhhmnxhfgjyjvjuabhziwigg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tupg",
+            "code_stem2": "tu",
+            "code_prefix2": "tu",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "code_stem2": "ty",
+            "code_prefix2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zhh",
+            "code_stem2": "zhh",
+            "code_prefix2": "zh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "code_stem2": "mn",
+            "code_prefix2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xhf",
+            "code_stem2": "xhf",
+            "code_prefix2": "xh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "code_stem2": "gj",
+            "code_prefix2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yjv",
+            "code_stem2": "yjv",
+            "code_prefix2": "yj",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "code_stem2": "ju",
+            "code_prefix2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "效",
+            "code": "abh",
+            "code_stem2": "abh",
+            "code_prefix2": "ab",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "率",
+            "code": "zi",
+            "code_stem2": "zi",
+            "code_prefix2": "zi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "很",
+            "code": "wi",
+            "code_stem2": "wi",
+            "code_prefix2": "wi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "高",
+            "code": "gg",
+            "code_stem2": "gg",
+            "code_prefix2": "gg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "偶忘二简改打四码全码兜底 (率: zi -> ziwn)",
+        "expected_output": "我用虎码整句输入效率很高",
+        "keystrokes": "tutyzhmnxhgjyjjuabziwnwigg",
+        "keystrokes_stem2": "tutyzhmnxhgjyjjuabziwnwigg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tu",
+            "primary_code": "tupg",
+            "code_stem2": "tu",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "primary_code": "ty",
+            "code_stem2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zh",
+            "primary_code": "zhh",
+            "code_stem2": "zh",
+            "tier": "prefix2",
+            "rank": 3
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "primary_code": "mn",
+            "code_stem2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xh",
+            "primary_code": "xhf",
+            "code_stem2": "xh",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "primary_code": "gj",
+            "code_stem2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yj",
+            "primary_code": "yjv",
+            "code_stem2": "yj",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "primary_code": "ju",
+            "code_stem2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "效",
+            "code": "ab",
+            "primary_code": "abh",
+            "code_stem2": "ab",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "率",
+            "code": "ziwn",
+            "optimal_code": "zi",
+            "code_stem2": "ziwn",
+            "tier": "redundant4",
+            "rank": 1
+          },
+          {
+            "token": "很",
+            "code": "wi",
+            "primary_code": "wi",
+            "code_stem2": "wi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "高",
+            "code": "gg",
+            "primary_code": "gg",
+            "code_stem2": "gg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "含原生四码字「型(flpg)」+「法(kg->kgks)」全码兜底",
+        "expected_output": "我用虎码输入法测试整句模型",
+        "keystrokes": "tupgtyzhhmnyjvjukgkskospxhfgjeloflpg",
+        "optimal_keystrokes": "tupgtyzhhmnyjvjukgkospxhfgjeloflpg",
+        "keystrokes_stem2": "tupgtyzhhmnyjvjukgkskospxhfgjeloflpg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tupg",
+            "code_stem2": "tu",
+            "code_prefix2": "tu",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "code_stem2": "ty",
+            "code_prefix2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zhh",
+            "code_stem2": "zhh",
+            "code_prefix2": "zh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "code_stem2": "mn",
+            "code_prefix2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yjv",
+            "code_stem2": "yjv",
+            "code_prefix2": "yj",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "code_stem2": "ju",
+            "code_prefix2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "法",
+            "code": "kgks",
+            "optimal_code": "kg",
+            "code_stem2": "kgks",
+            "tier": "redundant4",
+            "rank": 1
+          },
+          {
+            "token": "测",
+            "code": "ko",
+            "code_stem2": "ko",
+            "code_prefix2": "ko",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "试",
+            "code": "sp",
+            "code_stem2": "sp",
+            "code_prefix2": "sp",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xhf",
+            "code_stem2": "xhf",
+            "code_prefix2": "xh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "code_stem2": "gj",
+            "code_prefix2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "模",
+            "code": "elo",
+            "code_stem2": "elo",
+            "code_prefix2": "el",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "型",
+            "code": "flpg",
+            "code_stem2": "flpg",
+            "code_prefix2": "fl",
+            "tier": "primary4",
+            "rank": 1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "scenario_2_modeless_english",
+    "index": 2,
+    "title": "全小写英文免切换 + 后文救前文",
+    "category": "免切换中英混输",
+    "target_text": "帮我review这个github仓库",
+    "expected_output": "帮我 review 这个 GitHub 仓库",
+    "expected_output_no_pangu": "帮我review这个GitHub仓库",
+    "keystrokes": "attupgreviewvujggithubjzjxyc",
+    "keystrokes_2code": "attureviewvujggithubjzxy",
+    "keystrokes_stem2": "attureviewvujggithubjzjxyc",
+    "commit_key": "Space",
+    "description": "全程无需按 Shift 或切换输入法模式，全小写直打 review、github、rust；输入前缀时虎码单字路径与英文路径并行竞争，随着完整词命中与跨语言锚点生效，后文自动救回前文并还原规范大小写（GitHub / Rust）与盘古间距。",
+    "token_breakdown": [
+      {
+        "token": "帮",
+        "code": "at",
+        "code_stem2": "at",
+        "code_prefix2": "at",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "我",
+        "code": "tupg",
+        "code_stem2": "tu",
+        "code_prefix2": "tu",
+        "tier": "primary4",
+        "rank": 1
+      },
+      {
+        "token": "review",
+        "code": "review",
+        "code_stem2": "review",
+        "tier": "en_auto",
+        "rank": 1
+      },
+      {
+        "token": "这",
+        "code": "vu",
+        "code_stem2": "vu",
+        "code_prefix2": "vu",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "个",
+        "code": "jg",
+        "code_stem2": "jg",
+        "code_prefix2": "jg",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "GitHub",
+        "code": "github",
+        "code_stem2": "github",
+        "tier": "en_auto",
+        "rank": 1
+      },
+      {
+        "token": "仓",
+        "code": "jzj",
+        "code_stem2": "jzj",
+        "code_prefix2": "jz",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "库",
+        "code": "xyc",
+        "code_stem2": "xyc",
+        "code_prefix2": "xy",
+        "tier": "primary3",
+        "rank": 1
+      }
+    ],
+    "variants": [
+      {
+        "label": "示例 A：帮我 review 这个 GitHub 仓库",
+        "expected_output": "帮我 review 这个 GitHub 仓库",
+        "keystrokes": "attupgreviewvujggithubjzjxyc",
+        "keystrokes_2code": "attureviewvujggithubjzxy",
+        "keystrokes_stem2": "attureviewvujggithubjzjxyc",
+        "token_breakdown": [
+          {
+            "token": "帮",
+            "code": "at",
+            "code_stem2": "at",
+            "code_prefix2": "at",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "我",
+            "code": "tupg",
+            "code_stem2": "tu",
+            "code_prefix2": "tu",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "review",
+            "code": "review",
+            "code_stem2": "review",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "这",
+            "code": "vu",
+            "code_stem2": "vu",
+            "code_prefix2": "vu",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "个",
+            "code": "jg",
+            "code_stem2": "jg",
+            "code_prefix2": "jg",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "GitHub",
+            "code": "github",
+            "code_stem2": "github",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "仓",
+            "code": "jzj",
+            "code_stem2": "jzj",
+            "code_prefix2": "jz",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "库",
+            "code": "xyc",
+            "code_stem2": "xyc",
+            "code_prefix2": "xy",
+            "tier": "primary3",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "示例 B：二码整句 + 全小写英文 (我用虎码整句和 Rust 写代码)",
+        "expected_output": "我用虎码整句和 Rust 写代码",
+        "keystrokes": "tutyzhmnxhgjxdrustwfjpmn",
+        "keystrokes_mixed_234": "tupgtyzhhmnxhfgjxdkrustwfjpmn",
+        "keystrokes_stem2": "tutyzhmnxhgjxdrustwfjpmn",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tu",
+            "primary_code": "tupg",
+            "code_stem2": "tu",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "primary_code": "ty",
+            "code_stem2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zh",
+            "primary_code": "zhh",
+            "code_stem2": "zh",
+            "tier": "prefix2",
+            "rank": 3
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "primary_code": "mn",
+            "code_stem2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xh",
+            "primary_code": "xhf",
+            "code_stem2": "xh",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "primary_code": "gj",
+            "code_stem2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "和",
+            "code": "xd",
+            "primary_code": "xdk",
+            "code_stem2": "xd",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "Rust",
+            "code": "rust",
+            "code_stem2": "rust",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "写",
+            "code": "wf",
+            "primary_code": "wf",
+            "code_stem2": "wf",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "代",
+            "code": "jp",
+            "primary_code": "jp",
+            "code_stem2": "jp",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "primary_code": "mn",
+            "code_stem2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "示例 C：我用 Rust 写了个输入法",
+        "expected_output": "我用 Rust 写了个输入法",
+        "keystrokes": "tupgtyrustwfrljgyjvjukg",
+        "keystrokes_stem2": "tutyrustwfrljgyjvjukg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tupg",
+            "code_stem2": "tu",
+            "code_prefix2": "tu",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "code_stem2": "ty",
+            "code_prefix2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "Rust",
+            "code": "rust",
+            "code_stem2": "rust",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "写",
+            "code": "wf",
+            "code_stem2": "wf",
+            "code_prefix2": "wf",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "了",
+            "code": "rl",
+            "code_stem2": "rl",
+            "code_prefix2": "rl",
+            "tier": "primary2",
+            "rank": 2
+          },
+          {
+            "token": "个",
+            "code": "jg",
+            "code_stem2": "jg",
+            "code_prefix2": "jg",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yjv",
+            "code_stem2": "yjv",
+            "code_prefix2": "yj",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "code_stem2": "ju",
+            "code_prefix2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "法",
+            "code": "kg",
+            "code_stem2": "kg",
+            "code_prefix2": "kg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "scenario_3_quote_capsules",
+    "index": 3,
+    "title": "单引号 ' 轻量包裹短词与大写收尾",
+    "category": "单引号胶囊与大写锚点",
+    "target_text": "写一个go微服务调用MyRpc接口再提交pr",
+    "expected_output": "写一个 go 微服务调用 MyRpc 接口再提交 pr",
+    "expected_output_no_pangu": "写一个go微服务调用MyRpc接口再提交pr",
+    "keystrokes": "wffijg'go'wvfvzhssmgtyMyRpc'uibdkfmguoab'pr",
+    "keystrokes_2code": "wffijg'go'wvvzhssmtyMyRpc'uidkfmuoab'pr",
+    "keystrokes_stem2": "wffijg'go'wvfvzhssmgtyMyRpc'uibdkfmguoab'pr",
+    "commit_key": "Space",
+    "description": "展示三种零打断内联英文边界控制：(1) 用 'go' 轻量包裹 2 字母短词屏蔽虎码竞争；(2) 大写字母触发 MyRpc 后用单引号 MyRpc' 显式收尾，无缝切回小写虎码「接口(uibdk)」；(3) 句尾输入 'pr 后直接按空格自动闭合胶囊并整句上屏。",
+    "token_breakdown": [
+      {
+        "token": "写",
+        "code": "wf",
+        "code_stem2": "wf",
+        "code_prefix2": "wf",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "一",
+        "code": "fi",
+        "code_stem2": "fi",
+        "code_prefix2": "fi",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "个",
+        "code": "jg",
+        "code_stem2": "jg",
+        "code_prefix2": "jg",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "go",
+        "code": "'go'",
+        "code_stem2": "'go'",
+        "tier": "en_verbatim",
+        "rank": 1
+      },
+      {
+        "token": "微",
+        "code": "wvf",
+        "code_stem2": "wvf",
+        "code_prefix2": "wv",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "服",
+        "code": "vz",
+        "code_stem2": "vz",
+        "code_prefix2": "vz",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "务",
+        "code": "hs",
+        "code_stem2": "hs",
+        "code_prefix2": "hs",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "调",
+        "code": "smg",
+        "code_stem2": "smg",
+        "code_prefix2": "sm",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "用",
+        "code": "ty",
+        "code_stem2": "ty",
+        "code_prefix2": "ty",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "MyRpc",
+        "code": "MyRpc'",
+        "code_stem2": "MyRpc'",
+        "tier": "en_cap",
+        "rank": 1
+      },
+      {
+        "token": "接",
+        "code": "uib",
+        "code_stem2": "uib",
+        "code_prefix2": "ui",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "口",
+        "code": "dk",
+        "code_stem2": "dk",
+        "code_prefix2": "dk",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "再",
+        "code": "fmg",
+        "code_stem2": "fmg",
+        "code_prefix2": "fm",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "提",
+        "code": "uo",
+        "code_stem2": "uo",
+        "code_prefix2": "uo",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "交",
+        "code": "ab",
+        "code_stem2": "ab",
+        "code_prefix2": "ab",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "pr",
+        "code": "'pr",
+        "code_stem2": "'pr",
+        "tier": "en_verbatim",
+        "rank": 1
+      }
+    ],
+    "variants": [
+      {
+        "label": "完整混合胶囊链路 ('go' + MyRpc' + 句尾 'pr 空格自动闭合)",
+        "expected_output": "写一个 go 微服务调用 MyRpc 接口再提交 pr",
+        "keystrokes": "wffijg'go'wvfvzhssmgtyMyRpc'uibdkfmguoab'pr",
+        "keystrokes_2code": "wffijg'go'wvvzhssmtyMyRpc'uidkfmuoab'pr",
+        "keystrokes_stem2": "wffijg'go'wvfvzhssmgtyMyRpc'uibdkfmguoab'pr",
+        "token_breakdown": [
+          {
+            "token": "写",
+            "code": "wf",
+            "code_stem2": "wf",
+            "code_prefix2": "wf",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "一",
+            "code": "fi",
+            "code_stem2": "fi",
+            "code_prefix2": "fi",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "个",
+            "code": "jg",
+            "code_stem2": "jg",
+            "code_prefix2": "jg",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "go",
+            "code": "'go'",
+            "code_stem2": "'go'",
+            "tier": "en_verbatim",
+            "rank": 1
+          },
+          {
+            "token": "微",
+            "code": "wvf",
+            "code_stem2": "wvf",
+            "code_prefix2": "wv",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "服",
+            "code": "vz",
+            "code_stem2": "vz",
+            "code_prefix2": "vz",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "务",
+            "code": "hs",
+            "code_stem2": "hs",
+            "code_prefix2": "hs",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "调",
+            "code": "smg",
+            "code_stem2": "smg",
+            "code_prefix2": "sm",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "code_stem2": "ty",
+            "code_prefix2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "MyRpc",
+            "code": "MyRpc'",
+            "code_stem2": "MyRpc'",
+            "tier": "en_cap",
+            "rank": 1
+          },
+          {
+            "token": "接",
+            "code": "uib",
+            "code_stem2": "uib",
+            "code_prefix2": "ui",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "口",
+            "code": "dk",
+            "code_stem2": "dk",
+            "code_prefix2": "dk",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "再",
+            "code": "fmg",
+            "code_stem2": "fmg",
+            "code_prefix2": "fm",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "提",
+            "code": "uo",
+            "code_stem2": "uo",
+            "code_prefix2": "uo",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "交",
+            "code": "ab",
+            "code_stem2": "ab",
+            "code_prefix2": "ab",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "pr",
+            "code": "'pr",
+            "code_stem2": "'pr",
+            "tier": "en_verbatim",
+            "rank": 1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "scenario_4_semicolon_rank_lock",
+    "index": 4,
+    "title": "句中分号 ; 选重锁不断流",
+    "category": "句中选重锁",
+    "target_text": "检测水样中的汞含量是否超标",
+    "expected_output": "检测水样中的汞含量是否超标",
+    "expected_output_no_pangu": "检测水样中的汞含量是否超标",
+    "keystrokes": "ejkkoksegydgsuniuks;jadofdotscdppdefs",
+    "keystrokes_stem2": "ejkkoksegydgunuks;jadofdotcdppdefs",
+    "commit_key": "Space",
+    "description": "虎码编码 uks 下首选 #1 为高频字「泉(权重13734)」，次选 #2 为「汞(权重1053)」。在句中输完 uks 后紧按分号 uks; 即可原地钉死 #2「汞」而不提前上屏断流，随后继续顺畅输入「含量是否超标」整句解码。",
+    "token_breakdown": [
+      {
+        "token": "检",
+        "code": "ejk",
+        "code_stem2": "ejk",
+        "code_prefix2": "ej",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "测",
+        "code": "ko",
+        "code_stem2": "ko",
+        "code_prefix2": "ko",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "水",
+        "code": "ks",
+        "code_stem2": "ks",
+        "code_prefix2": "ks",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "样",
+        "code": "egy",
+        "code_stem2": "egy",
+        "code_prefix2": "eg",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "中",
+        "code": "dgs",
+        "code_stem2": "dg",
+        "code_prefix2": "dg",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "的",
+        "code": "uni",
+        "code_stem2": "un",
+        "code_prefix2": "un",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "汞",
+        "code": "uks;",
+        "code_stem2": "uks;",
+        "tier": "primary3_locked_rank2",
+        "rank": 2,
+        "competing_rank1": "泉"
+      },
+      {
+        "token": "含",
+        "code": "jad",
+        "code_stem2": "jad",
+        "code_prefix2": "ja",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "量",
+        "code": "ofd",
+        "code_stem2": "ofd",
+        "code_prefix2": "of",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "是",
+        "code": "ots",
+        "code_stem2": "ot",
+        "code_prefix2": "ot",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "否",
+        "code": "cd",
+        "code_stem2": "cd",
+        "code_prefix2": "cd",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "超",
+        "code": "ppd",
+        "code_stem2": "ppd",
+        "code_prefix2": "pp",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "标",
+        "code": "efs",
+        "code_stem2": "efs",
+        "code_prefix2": "ef",
+        "tier": "primary3",
+        "rank": 1
+      }
+    ],
+    "variants": [
+      {
+        "label": "句中 uks; 锁定 #2「汞」(不断流整句)",
+        "expected_output": "检测水样中的汞含量是否超标",
+        "keystrokes": "ejkkoksegydgsuniuks;jadofdotscdppdefs",
+        "keystrokes_stem2": "ejkkoksegydgunuks;jadofdotcdppdefs",
+        "token_breakdown": [
+          {
+            "token": "检",
+            "code": "ejk",
+            "code_stem2": "ejk",
+            "code_prefix2": "ej",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "测",
+            "code": "ko",
+            "code_stem2": "ko",
+            "code_prefix2": "ko",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "水",
+            "code": "ks",
+            "code_stem2": "ks",
+            "code_prefix2": "ks",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "样",
+            "code": "egy",
+            "code_stem2": "egy",
+            "code_prefix2": "eg",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "中",
+            "code": "dgs",
+            "code_stem2": "dg",
+            "code_prefix2": "dg",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "的",
+            "code": "uni",
+            "code_stem2": "un",
+            "code_prefix2": "un",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "汞",
+            "code": "uks;",
+            "code_stem2": "uks;",
+            "tier": "primary3_locked_rank2",
+            "rank": 2,
+            "competing_rank1": "泉"
+          },
+          {
+            "token": "含",
+            "code": "jad",
+            "code_stem2": "jad",
+            "code_prefix2": "ja",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "量",
+            "code": "ofd",
+            "code_stem2": "ofd",
+            "code_prefix2": "of",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "是",
+            "code": "ots",
+            "code_stem2": "ot",
+            "code_prefix2": "ot",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "否",
+            "code": "cd",
+            "code_stem2": "cd",
+            "code_prefix2": "cd",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "超",
+            "code": "ppd",
+            "code_stem2": "ppd",
+            "code_prefix2": "pp",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "标",
+            "code": "efs",
+            "code_stem2": "efs",
+            "code_prefix2": "ef",
+            "tier": "primary3",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "对比：不按分号直打 uks (#1 泉 与 #2 汞 自由竞争)",
+        "expected_output": "检测水样中的汞含量是否超标",
+        "keystrokes": "ejkkoksegydgsuniuksjadofdotscdppdefs",
+        "keystrokes_stem2": "ejkkoksegydgunuksjadofdotcdppdefs"
+      },
+      {
+        "label": "示例 B：拉开帷(rui;)幕开启整句混输演示 (rui: #1 难 / #2 帷)",
+        "expected_output": "拉开帷幕开启整句混输演示",
+        "keystrokes": "uiflrui;lomrflmdxhfgjkovyjvkwfhfs",
+        "keystrokes_stem2": "uiflrui;lomrflmdxhfgjkovyjvkwfhfs",
+        "token_breakdown": [
+          {
+            "token": "拉",
+            "code": "ui",
+            "code_stem2": "ui",
+            "code_prefix2": "ui",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "开",
+            "code": "fl",
+            "code_stem2": "fl",
+            "code_prefix2": "fl",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "帷",
+            "code": "rui;",
+            "code_stem2": "rui;",
+            "tier": "primary3_locked_rank2",
+            "rank": 2,
+            "competing_rank1": "难"
+          },
+          {
+            "token": "幕",
+            "code": "lomr",
+            "code_stem2": "lomr",
+            "code_prefix2": "lo",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "开",
+            "code": "fl",
+            "code_stem2": "fl",
+            "code_prefix2": "fl",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "启",
+            "code": "md",
+            "code_stem2": "md",
+            "code_prefix2": "md",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "整",
+            "code": "xhf",
+            "code_stem2": "xhf",
+            "code_prefix2": "xh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "句",
+            "code": "gj",
+            "code_stem2": "gj",
+            "code_prefix2": "gj",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "混",
+            "code": "kov",
+            "code_stem2": "kov",
+            "code_prefix2": "ko",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yjv",
+            "code_stem2": "yjv",
+            "code_prefix2": "yj",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "演",
+            "code": "kwfh",
+            "code_stem2": "kwfh",
+            "code_prefix2": "kw",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "示",
+            "code": "fs",
+            "code_stem2": "fs",
+            "code_prefix2": "fs",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "scenario_5_chime_freeze_horizon",
+    "index": 5,
+    "title": "Chime 式 8 键冻结窗长句稳定性",
+    "category": "8键前缀冻结窗",
+    "target_text": "我们在macOS上用Rust开发虎码输入法",
+    "expected_output": "我们在 macOS 上用 Rust 开发虎码输入法",
+    "expected_output_no_pangu": "我们在macOS上用Rust开发虎码输入法",
+    "keystrokes": "tupgjanggtmacosyftyrustflsrzhhmnyjvjukg",
+    "keystrokes_2code": "tujangmacosyftyrustflsrzhmnyjjukg",
+    "keystrokes_stem2": "tujangmacosyftyrustflsrzhhmnyjvjukg",
+    "commit_key": "Space",
+    "description": "14 个中英语义单元的长句连续混输（标准码 39 键 / 全二码前缀 33 键）：光标后方超过 8 键的历史前缀依次进入 Chime 式冻结区（我们在 -> macOS -> 上用 -> Rust），消除长句尾部输入引起的前文闪烁跳变，同时尾部活跃窗口保持毫秒级束搜索解码。",
+    "token_breakdown": [
+      {
+        "token": "我",
+        "code": "tupg",
+        "code_stem2": "tu",
+        "code_prefix2": "tu",
+        "tier": "primary4",
+        "rank": 1
+      },
+      {
+        "token": "们",
+        "code": "ja",
+        "code_stem2": "ja",
+        "code_prefix2": "ja",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "在",
+        "code": "nggt",
+        "code_stem2": "ng",
+        "code_prefix2": "ng",
+        "tier": "primary4",
+        "rank": 2
+      },
+      {
+        "token": "macOS",
+        "code": "macos",
+        "code_stem2": "macos",
+        "tier": "en_auto",
+        "rank": 1
+      },
+      {
+        "token": "上",
+        "code": "yf",
+        "code_stem2": "yf",
+        "code_prefix2": "yf",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "用",
+        "code": "ty",
+        "code_stem2": "ty",
+        "code_prefix2": "ty",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "Rust",
+        "code": "rust",
+        "code_stem2": "rust",
+        "tier": "en_auto",
+        "rank": 1
+      },
+      {
+        "token": "开",
+        "code": "fl",
+        "code_stem2": "fl",
+        "code_prefix2": "fl",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "发",
+        "code": "sr",
+        "code_stem2": "sr",
+        "code_prefix2": "sr",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "虎",
+        "code": "zhh",
+        "code_stem2": "zhh",
+        "code_prefix2": "zh",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "码",
+        "code": "mn",
+        "code_stem2": "mn",
+        "code_prefix2": "mn",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "输",
+        "code": "yjv",
+        "code_stem2": "yjv",
+        "code_prefix2": "yj",
+        "tier": "primary3",
+        "rank": 1
+      },
+      {
+        "token": "入",
+        "code": "ju",
+        "code_stem2": "ju",
+        "code_prefix2": "ju",
+        "tier": "primary2",
+        "rank": 1
+      },
+      {
+        "token": "法",
+        "code": "kg",
+        "code_stem2": "kg",
+        "code_prefix2": "kg",
+        "tier": "primary2",
+        "rank": 1
+      }
+    ],
+    "variants": [
+      {
+        "label": "二三四码长句混输 (39 键)",
+        "expected_output": "我们在 macOS 上用 Rust 开发虎码输入法",
+        "keystrokes": "tupgjanggtmacosyftyrustflsrzhhmnyjvjukg",
+        "keystrokes_stem2": "tujangmacosyftyrustflsrzhhmnyjvjukg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tupg",
+            "code_stem2": "tu",
+            "code_prefix2": "tu",
+            "tier": "primary4",
+            "rank": 1
+          },
+          {
+            "token": "们",
+            "code": "ja",
+            "code_stem2": "ja",
+            "code_prefix2": "ja",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "在",
+            "code": "nggt",
+            "code_stem2": "ng",
+            "code_prefix2": "ng",
+            "tier": "primary4",
+            "rank": 2
+          },
+          {
+            "token": "macOS",
+            "code": "macos",
+            "code_stem2": "macos",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "上",
+            "code": "yf",
+            "code_stem2": "yf",
+            "code_prefix2": "yf",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "code_stem2": "ty",
+            "code_prefix2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "Rust",
+            "code": "rust",
+            "code_stem2": "rust",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "开",
+            "code": "fl",
+            "code_stem2": "fl",
+            "code_prefix2": "fl",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "发",
+            "code": "sr",
+            "code_stem2": "sr",
+            "code_prefix2": "sr",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zhh",
+            "code_stem2": "zhh",
+            "code_prefix2": "zh",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "code_stem2": "mn",
+            "code_prefix2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yjv",
+            "code_stem2": "yjv",
+            "code_prefix2": "yj",
+            "tier": "primary3",
+            "rank": 1
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "code_stem2": "ju",
+            "code_prefix2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "法",
+            "code": "kg",
+            "code_stem2": "kg",
+            "code_prefix2": "kg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      },
+      {
+        "label": "全二码前缀长句混输 (33 键)",
+        "expected_output": "我们在 macOS 上用 Rust 开发虎码输入法",
+        "keystrokes": "tujangmacosyftyrustflsrzhmnyjjukg",
+        "keystrokes_stem2": "tujangmacosyftyrustflsrzhmnyjjukg",
+        "token_breakdown": [
+          {
+            "token": "我",
+            "code": "tu",
+            "primary_code": "tupg",
+            "code_stem2": "tu",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "们",
+            "code": "ja",
+            "primary_code": "ja",
+            "code_stem2": "ja",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "在",
+            "code": "ng",
+            "primary_code": "nggt",
+            "code_stem2": "ng",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "macOS",
+            "code": "macos",
+            "code_stem2": "macos",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "上",
+            "code": "yf",
+            "primary_code": "yf",
+            "code_stem2": "yf",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "用",
+            "code": "ty",
+            "primary_code": "ty",
+            "code_stem2": "ty",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "Rust",
+            "code": "rust",
+            "code_stem2": "rust",
+            "tier": "en_auto",
+            "rank": 1
+          },
+          {
+            "token": "开",
+            "code": "fl",
+            "primary_code": "fl",
+            "code_stem2": "fl",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "发",
+            "code": "sr",
+            "primary_code": "sr",
+            "code_stem2": "sr",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "虎",
+            "code": "zh",
+            "primary_code": "zhh",
+            "code_stem2": "zh",
+            "tier": "prefix2",
+            "rank": 3
+          },
+          {
+            "token": "码",
+            "code": "mn",
+            "primary_code": "mn",
+            "code_stem2": "mn",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "输",
+            "code": "yj",
+            "primary_code": "yjv",
+            "code_stem2": "yj",
+            "tier": "prefix2",
+            "rank": 0
+          },
+          {
+            "token": "入",
+            "code": "ju",
+            "primary_code": "ju",
+            "code_stem2": "ju",
+            "tier": "primary2",
+            "rank": 1
+          },
+          {
+            "token": "法",
+            "code": "kg",
+            "primary_code": "kg",
+            "code_stem2": "kg",
+            "tier": "primary2",
+            "rank": 1
+          }
+        ]
+      }
+    ]
+  }
+]

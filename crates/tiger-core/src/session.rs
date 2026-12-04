@@ -1,0 +1,1568 @@
+use std::time::Instant;
+use tiger_store::{CommitSpanRecord, SmartPunctuator};
+use tiger_types::{
+    CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind,
+};
+
+use crate::decoder::{
+    append_with_pangu, decode_lattice, DecodeOutput, FrozenConstraint, LatticeSegment,
+};
+use crate::dict::TigerDict;
+use crate::lexicon::EnglishLexicon;
+use crate::lm::is_cjk_char;
+use crate::Engine;
+
+/// Self-describing reversible atomic input event stored in the uncommitted preedit buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputAtom {
+    /// Starts a new uppercase `Cap` segment (`A-Z`).
+    CapStart(char),
+    /// Appends a character onto the current `Cap` segment (including dual-track lowercase tail).
+    CapAppend(char),
+    /// Explicit `'` closing an active `CapSpan`.
+    CloseCapQuote,
+    /// Explicit `'` opening a new `VerbatimSpan` capsule.
+    OpenVerbatimQuote,
+    /// Explicit `'` closing a non-empty `VerbatimSpan` capsule.
+    CloseVerbatimQuote,
+    /// Literal character inside an open `VerbatimSpan` capsule.
+    VerbatimChar(char),
+    /// Lowercase `a-z` character in `DualTrack`.
+    DualChar(char),
+    /// Mid-sentence `;` rank lock step (`None -> 2 -> 3 -> 4`).
+    Semicolon { split_cap_at: Option<usize> },
+    /// Upgrades the trailing `tail_len` keys into an `Ident` token and appends `ch`.
+    TailIdent { tail_len: usize, ch: char },
+    /// Appends `ch` onto an existing trailing `Ident` segment.
+    IdentChar(char),
+    /// Opens a backtick `` ` `` Pinyin reverse-lookup span (standalone or mid-sentence).
+    OpenPinyinBacktick,
+    /// Appends `a-z` inside an open `ReverseLookup` Pinyin span.
+    PinyinChar(char),
+    /// Cycles `locked_rank` (`None -> 2 -> 3 -> 4 -> None`) inside `ReverseLookup`.
+    PinyinSemicolon,
+    /// Explicitly closes `ReverseLookup` back to `DualTrack` via `'` or `` ` ``.
+    ClosePinyinLookup { delimiter: char },
+    /// Enters `QuickSymbol` from `Idle` via `;` or `/`.
+    QuickSymStart(char),
+    /// Appends trigger char inside `QuickSymbol`.
+    QuickSymChar(char),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBuffer {
+    segments: Vec<LatticeSegment>,
+    raw_display: String,
+    literal_ascii: String,
+    structural_mode: InputMode,
+}
+
+#[derive(Debug, Clone)]
+struct LastCommitInfo {
+    history_len_before: usize,
+    committed_chunk: String,
+    span_tuples_for_neg_feedback: Vec<(Option<char>, String, String)>,
+}
+
+pub struct Session {
+    config: DecodeConfig,
+    atoms: Vec<InputAtom>,
+    committed_history: String,
+    frozen_prefix: Vec<FrozenConstraint>,
+    last_committed: Option<String>,
+    last_event_note: String,
+    last_decode_us: u64,
+    cached_mode: InputMode,
+    cached_cand_count: usize,
+    cached_top_last_span: Option<(SpanKind, usize)>,
+    cached_last_eng_cap_len: Option<usize>,
+    punct: SmartPunctuator,
+    last_commit_info: Option<LastCommitInfo>,
+    neg_feedback_applied: bool,
+}
+
+impl Session {
+    pub fn new(config: DecodeConfig) -> Self {
+        Self {
+            config,
+            atoms: Vec::new(),
+            committed_history: String::new(),
+            frozen_prefix: Vec::new(),
+            last_committed: None,
+            last_event_note: "Session initialized (Idle)".to_string(),
+            last_decode_us: 0,
+            cached_mode: InputMode::Idle,
+            cached_cand_count: 0,
+            cached_top_last_span: None,
+            cached_last_eng_cap_len: None,
+            punct: SmartPunctuator::new(),
+            last_commit_info: None,
+            neg_feedback_applied: false,
+        }
+    }
+
+    pub fn config(&self) -> &DecodeConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, engine: &Engine, config: DecodeConfig) -> SessionSnapshot {
+        self.config = config;
+        self.frozen_prefix.clear();
+        self.last_committed = None;
+        self.last_event_note = "Updated decoder configuration".to_string();
+        self.recompute_and_snapshot(engine)
+    }
+
+    pub fn reset(&mut self, clear_history: bool, engine: &Engine) -> SessionSnapshot {
+        self.atoms.clear();
+        self.frozen_prefix.clear();
+        self.last_committed = None;
+        if clear_history {
+            self.committed_history.clear();
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+            self.last_event_note = "Reset session and cleared history".to_string();
+        } else {
+            self.last_event_note = "Cleared preedit buffer".to_string();
+        }
+        self.punct.sync_from_history(&self.committed_history);
+        self.recompute_and_snapshot(engine)
+    }
+
+    /// Fast batch evaluation of a complete keystroke sequence (skips redundant intermediate prefix DP
+    /// passes when the sequence contains only standard letters, quotes, and semicolons).
+    pub fn handle_sequence_fast(&mut self, engine: &Engine, seq: &str) -> SessionSnapshot {
+        let mode_blocking_fast = !self.atoms.is_empty()
+            && matches!(
+                self.cached_mode,
+                InputMode::QuickSymbol | InputMode::ReverseLookup
+            );
+        let starts_idle_semi = self.atoms.is_empty() && seq.starts_with(';');
+        let simple = !seq.is_empty()
+            && !mode_blocking_fast
+            && !starts_idle_semi
+            && !seq.contains("''")
+            && seq
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '\'' || c == ';');
+        if !simple {
+            let mut snap = self.snapshot(engine);
+            for ch in seq.chars() {
+                let act = if ch == ' ' {
+                    KeyAction::Space
+                } else {
+                    KeyAction::Char { ch }
+                };
+                snap = self.handle_key(engine, act);
+            }
+            return snap;
+        }
+
+        let mut in_verbatim = false;
+        let mut in_cap = false;
+        for ch in seq.chars() {
+            if in_verbatim {
+                if ch == '\'' {
+                    if matches!(self.atoms.last(), Some(InputAtom::OpenVerbatimQuote)) {
+                        self.atoms.pop();
+                    } else {
+                        self.atoms.push(InputAtom::CloseVerbatimQuote);
+                    }
+                    in_verbatim = false;
+                } else {
+                    self.atoms.push(InputAtom::VerbatimChar(ch));
+                }
+                continue;
+            }
+            if ch == '\'' {
+                if in_cap {
+                    self.atoms.push(InputAtom::CloseCapQuote);
+                    in_cap = false;
+                } else {
+                    self.atoms.push(InputAtom::OpenVerbatimQuote);
+                    in_verbatim = true;
+                }
+                continue;
+            }
+            if ch == ';' {
+                in_cap = false;
+                let parsed = parse_atoms(&self.atoms);
+                if let Some(LatticeSegment::Dual { keys, locks }) = parsed.segments.last() {
+                    if !keys.is_empty() {
+                        let cur_lock = locks.last().copied().flatten();
+                        if cur_lock == Some(4) {
+                            for _ in 0..3 {
+                                if matches!(self.atoms.last(), Some(InputAtom::Semicolon { .. })) {
+                                    self.atoms.pop();
+                                }
+                            }
+                        } else {
+                            self.atoms.push(InputAtom::Semicolon { split_cap_at: None });
+                        }
+                    }
+                }
+                continue;
+            }
+            if ch.is_ascii_uppercase() {
+                if in_cap {
+                    self.atoms.push(InputAtom::CapAppend(ch));
+                } else {
+                    self.atoms.push(InputAtom::CapStart(ch));
+                    in_cap = true;
+                }
+            } else if ch.is_ascii_lowercase() {
+                if in_cap {
+                    self.atoms.push(InputAtom::CapAppend(ch));
+                } else {
+                    self.atoms.push(InputAtom::DualChar(ch));
+                }
+            }
+        }
+        self.recompute_and_snapshot(engine)
+    }
+
+    pub fn handle_key(&mut self, engine: &Engine, action: KeyAction) -> SessionSnapshot {
+        self.last_committed = None;
+
+        match action {
+            KeyAction::Escape => {
+                self.atoms.clear();
+                self.frozen_prefix.clear();
+                self.last_event_note = "Escape: cleared preedit buffer".to_string();
+                self.recompute_and_snapshot(engine)
+            }
+            KeyAction::Backspace => self.handle_backspace(engine),
+            KeyAction::Space => self.handle_space(engine),
+            KeyAction::Enter => self.handle_enter(engine),
+            KeyAction::SelectCandidate { index } => self.handle_select_candidate(engine, index),
+            KeyAction::Char { ch } => match ch {
+                ' ' => self.handle_space(engine),
+                '\u{0008}' | '⌫' => self.handle_backspace(engine),
+                '\n' => self.handle_enter(engine),
+                '\u{001b}' => {
+                    self.atoms.clear();
+                    self.frozen_prefix.clear();
+                    self.last_event_note = "Escape: cleared preedit buffer".to_string();
+                    self.recompute_and_snapshot(engine)
+                }
+                c => self.handle_printable_char(engine, c),
+            },
+        }
+    }
+
+    pub fn snapshot(&self, engine: &Engine) -> SessionSnapshot {
+        let t0 = Instant::now();
+        let parsed = parse_atoms(&self.atoms);
+        let decoded = self.decode_segments(engine, &parsed.segments);
+        let decode_us = if self.last_decode_us > 0 {
+            self.last_decode_us
+        } else {
+            t0.elapsed().as_micros() as u64
+        };
+        let mode = resolve_effective_mode(&parsed, &decoded);
+
+        SessionSnapshot {
+            committed: self.last_committed.clone(),
+            committed_history: self.committed_history.clone(),
+            raw_display: parsed.raw_display,
+            active_key_count: decoded.active_key_count,
+            mode,
+            preedit_segments: decoded.preedit_segments,
+            candidates: decoded.candidates,
+            decode_us,
+            last_event_note: self.last_event_note.clone(),
+            config: self.config.clone(),
+        }
+    }
+
+    fn decode_segments(&self, engine: &Engine, segments: &[LatticeSegment]) -> DecodeOutput {
+        decode_lattice(
+            segments,
+            &self.committed_history,
+            &self.frozen_prefix,
+            &self.config,
+            &engine.dict,
+            &engine.lexicon,
+            &engine.lm,
+            &engine.companion,
+            &engine.store,
+        )
+    }
+
+    fn recompute_and_snapshot(&mut self, engine: &Engine) -> SessionSnapshot {
+        let t0 = Instant::now();
+        let parsed = parse_atoms(&self.atoms);
+        let decoded = self.decode_segments(engine, &parsed.segments);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.last_decode_us = elapsed_us;
+        self.frozen_prefix = decoded.updated_frozen.clone();
+        let mode = resolve_effective_mode(&parsed, &decoded);
+
+        self.cached_mode = mode;
+        self.cached_cand_count = decoded.candidates.len();
+        self.cached_top_last_span = decoded
+            .candidates
+            .first()
+            .and_then(|c| c.spans.last())
+            .map(|sp| (sp.kind, sp.raw_code.chars().count()));
+        self.cached_last_eng_cap_len = decoded.candidates.first().and_then(|c| {
+            c.spans
+                .iter()
+                .rev()
+                .find(|sp| sp.kind == SpanKind::EngCap)
+                .map(|sp| sp.raw_code.chars().count())
+        });
+
+        SessionSnapshot {
+            committed: self.last_committed.clone(),
+            committed_history: self.committed_history.clone(),
+            raw_display: parsed.raw_display,
+            active_key_count: decoded.active_key_count,
+            mode,
+            preedit_segments: decoded.preedit_segments,
+            candidates: decoded.candidates,
+            decode_us: elapsed_us,
+            last_event_note: self.last_event_note.clone(),
+            config: self.config.clone(),
+        }
+    }
+
+    fn handle_backspace(&mut self, engine: &Engine) -> SessionSnapshot {
+        if self.atoms.pop().is_some() {
+            let parsed = parse_atoms(&self.atoms);
+            let new_total = count_active_keys(&parsed.segments);
+            let new_horizon = new_total.saturating_sub(self.config.freeze_horizon_keys);
+            self.frozen_prefix.retain(|fc| fc.raw_end <= new_horizon);
+            self.last_event_note = "Backspace: reverted last input event".to_string();
+        } else if let Some(popped) = self.committed_history.pop() {
+            self.punct.sync_from_history(&self.committed_history);
+            let mut recorded_neg = false;
+            if self.config.enable_user_learning && !self.neg_feedback_applied {
+                if let Some(info) = &self.last_commit_info {
+                    if !info.span_tuples_for_neg_feedback.is_empty() {
+                        engine
+                            .store
+                            .record_negative_feedback(&info.span_tuples_for_neg_feedback);
+                        self.neg_feedback_applied = true;
+                        recorded_neg = true;
+                    }
+                }
+            }
+            if let Some(info) = &self.last_commit_info {
+                if self.committed_history.len() <= info.history_len_before
+                    || info.committed_chunk.is_empty()
+                {
+                    self.last_commit_info = None;
+                }
+            }
+            if recorded_neg {
+                self.last_event_note = "Backspace: deleted committed char & recorded SQLite negative feedback (re-typing will demote prior choice)".to_string();
+            } else {
+                self.last_event_note = format!("Backspace: deleted committed char '{popped}'");
+            }
+        } else {
+            self.last_event_note = "Backspace: buffer already idle".to_string();
+        }
+        self.recompute_and_snapshot(engine)
+    }
+
+    fn handle_space(&mut self, engine: &Engine) -> SessionSnapshot {
+        if self.atoms.is_empty() {
+            self.committed_history.push(' ');
+            self.last_committed = Some(" ".to_string());
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+            self.last_event_note = "Space (Idle): committed literal space".to_string();
+            return self.recompute_and_snapshot(engine);
+        }
+
+        let parsed = parse_atoms(&self.atoms);
+
+        // Special handling for bare `;` in QuickSymbol mode when `CompanionAssets` has no `;` entry:
+        if let [LatticeSegment::Symbol { trigger }] = parsed.segments.as_slice() {
+            if trigger == ";" {
+                let custom = engine.store.list_custom_phrases();
+                let syms = engine.companion.lookup_symbols(";", &custom, 9);
+                self.atoms.clear();
+                self.frozen_prefix.clear();
+                let out = if let Some(first) = syms.first() {
+                    first.surface.clone()
+                } else {
+                    self.map_semicolon_punct()
+                };
+                let committed_chunk = self.append_to_history(&out);
+                self.punct.sync_from_history(&self.committed_history);
+                self.last_committed = Some(committed_chunk.clone());
+                self.last_commit_info = None;
+                self.neg_feedback_applied = false;
+                self.last_event_note = format!("Space: committed symbol \"{committed_chunk}\"");
+                return self.recompute_and_snapshot(engine);
+            }
+        }
+
+        let decoded = self.decode_segments(engine, &parsed.segments);
+        self.atoms.clear();
+        self.frozen_prefix.clear();
+
+        if !decoded.candidates.is_empty() {
+            let committed_chunk = self.record_and_commit_candidate(engine, &decoded.candidates, 0);
+            if committed_chunk.is_empty() {
+                self.last_committed = None;
+                self.last_event_note = "Space: cancelled empty span".to_string();
+            } else {
+                self.last_committed = Some(committed_chunk.clone());
+                self.last_event_note =
+                    format!("Space: committed #1 candidate \"{committed_chunk}\"");
+            }
+        } else if parsed.literal_ascii.is_empty() {
+            self.last_committed = None;
+            self.last_event_note = "Space: cancelled empty capsule".to_string();
+        } else {
+            let committed_chunk = self.append_to_history(&parsed.literal_ascii);
+            self.last_committed = Some(committed_chunk.clone());
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+            self.last_event_note = format!("Space: committed \"{committed_chunk}\"");
+        }
+        self.recompute_and_snapshot(engine)
+    }
+
+    fn handle_enter(&mut self, engine: &Engine) -> SessionSnapshot {
+        if self.atoms.is_empty() {
+            self.last_event_note = "Enter (Idle): no raw preedit to commit".to_string();
+            return self.recompute_and_snapshot(engine);
+        }
+
+        let parsed = parse_atoms(&self.atoms);
+        let raw_text = parsed.literal_ascii;
+        self.atoms.clear();
+        self.frozen_prefix.clear();
+        self.last_commit_info = None;
+        self.neg_feedback_applied = false;
+
+        if !raw_text.is_empty() {
+            let committed_chunk = self.append_to_history(&raw_text);
+            self.last_committed = Some(committed_chunk.clone());
+            self.last_event_note = format!("Enter: committed raw ASCII \"{committed_chunk}\"");
+        } else {
+            self.last_event_note = "Enter: cleared empty control marker".to_string();
+        }
+        self.recompute_and_snapshot(engine)
+    }
+
+    fn handle_select_candidate(&mut self, engine: &Engine, index: usize) -> SessionSnapshot {
+        if index == 0 || self.atoms.is_empty() {
+            self.last_event_note = format!("SelectCandidate({index}): ignored");
+            return self.recompute_and_snapshot(engine);
+        }
+
+        let parsed = parse_atoms(&self.atoms);
+        let decoded = self.decode_segments(engine, &parsed.segments);
+
+        if index - 1 < decoded.candidates.len() {
+            self.atoms.clear();
+            self.frozen_prefix.clear();
+            let committed_chunk =
+                self.record_and_commit_candidate(engine, &decoded.candidates, index - 1);
+            self.last_committed = Some(committed_chunk.clone());
+            self.last_event_note =
+                format!("Selected candidate #{index}: committed \"{committed_chunk}\"");
+        } else {
+            self.last_event_note = format!(
+                "Candidate #{index} out of range (have {})",
+                decoded.candidates.len()
+            );
+        }
+        self.recompute_and_snapshot(engine)
+    }
+
+    fn handle_printable_char(&mut self, engine: &Engine, ch: char) -> SessionSnapshot {
+        let parsed = parse_atoms(&self.atoms);
+        let cur_mode = if self.atoms.is_empty() {
+            InputMode::Idle
+        } else {
+            self.cached_mode
+        };
+
+        // 1. Inside `VerbatimSpan`: single quote `'` closes (or commits paired single quote if empty `''` and smart_punctuation); all other printable chars append!
+        if cur_mode == InputMode::VerbatimSpan {
+            if ch == '\'' {
+                if matches!(self.atoms.last(), Some(InputAtom::OpenVerbatimQuote)) {
+                    self.atoms.pop();
+                    if self.config.smart_punctuation {
+                        let mut combined = String::new();
+                        if !self.atoms.is_empty() {
+                            let rem_parsed = parse_atoms(&self.atoms);
+                            let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+                            combined.push_str(&self.flush_preedit_for_punct(
+                                engine,
+                                &rem_decoded,
+                                &rem_parsed,
+                            ));
+                        } else {
+                            self.last_commit_info = None;
+                            self.neg_feedback_applied = false;
+                        }
+                        let sq = self.punct.next_paired_single_quote();
+                        combined.push_str(&self.append_to_history(sq));
+                        self.last_committed = Some(combined.clone());
+                        self.last_event_note =
+                            format!("Empty '' shortcut: committed paired quote \"{combined}\"");
+                    } else {
+                        self.last_event_note = "Cancelled empty '' verbatim capsule".to_string();
+                    }
+                } else {
+                    self.atoms.push(InputAtom::CloseVerbatimQuote);
+                    self.last_event_note =
+                        "Closed '...' verbatim English capsule -> DualTrack".to_string();
+                }
+            } else {
+                self.atoms.push(InputAtom::VerbatimChar(ch));
+                self.last_event_note = format!("VerbatimSpan: appended literal '{ch}'");
+            }
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 2. Inside `ReverseLookup` (`` `... `` Pinyin reverse lookup, standalone or mid-sentence):
+        if cur_mode == InputMode::ReverseLookup {
+            let (py_raw_empty, py_lock) = match parsed.segments.last() {
+                Some(LatticeSegment::Pinyin {
+                    raw, locked_rank, ..
+                }) => (raw.is_empty(), *locked_rank),
+                _ => (true, None),
+            };
+
+            if ch == '`' {
+                if py_raw_empty {
+                    self.atoms.pop();
+                    let mut combined = String::new();
+                    if !self.atoms.is_empty() {
+                        let rem_parsed = parse_atoms(&self.atoms);
+                        let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+                        combined.push_str(&self.flush_preedit_for_punct(
+                            engine,
+                            &rem_decoded,
+                            &rem_parsed,
+                        ));
+                    } else {
+                        self.last_commit_info = None;
+                        self.neg_feedback_applied = false;
+                    }
+                    combined.push_str(&self.append_to_history("`"));
+                    self.last_committed = Some(combined);
+                    self.last_event_note = "Double backtick ``: committed literal '`'".to_string();
+                } else {
+                    self.atoms
+                        .push(InputAtom::ClosePinyinLookup { delimiter: '`' });
+                    self.last_event_note =
+                        "Closed `...` Pinyin reverse lookup -> DualTrack".to_string();
+                }
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if ch == '\'' {
+                if py_raw_empty {
+                    self.atoms.pop();
+                    self.last_event_note = "Cancelled empty ` reverse lookup".to_string();
+                } else {
+                    self.atoms
+                        .push(InputAtom::ClosePinyinLookup { delimiter: '\'' });
+                    self.last_event_note =
+                        "Closed `...' Pinyin reverse lookup -> DualTrack".to_string();
+                }
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if ch == ';' {
+                if !py_raw_empty {
+                    if py_lock == Some(4) {
+                        for _ in 0..3 {
+                            if matches!(self.atoms.last(), Some(InputAtom::PinyinSemicolon)) {
+                                self.atoms.pop();
+                            }
+                        }
+                        self.last_event_note =
+                            "ReverseLookup ';': cycled rank lock back to unlocked".to_string();
+                    } else {
+                        self.atoms.push(InputAtom::PinyinSemicolon);
+                        let next_r = match py_lock {
+                            None => 2,
+                            Some(2) => 3,
+                            _ => 4,
+                        };
+                        self.last_event_note =
+                            format!("ReverseLookup ';': pinned homophone rank lock to #{next_r}");
+                    }
+                } else {
+                    self.last_event_note =
+                        "ReverseLookup: type pinyin letters before ';'".to_string();
+                }
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if ch.is_ascii_lowercase() {
+                self.atoms.push(InputAtom::PinyinChar(ch));
+                self.last_event_note = format!("ReverseLookup: appended '{ch}'");
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if ch.is_ascii_uppercase() {
+                if py_raw_empty {
+                    self.atoms.pop();
+                } else {
+                    self.atoms
+                        .push(InputAtom::ClosePinyinLookup { delimiter: '\'' });
+                }
+                self.atoms.push(InputAtom::CapStart(ch));
+                self.last_event_note = format!("Closed ReverseLookup -> CapSpan '{ch}'");
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if ch.is_ascii_digit() {
+                let digit_val = (ch as u8 - b'0') as usize;
+                if !py_raw_empty
+                    && (1..=9).contains(&digit_val)
+                    && (parsed.segments.len() == 1 || digit_val <= self.cached_cand_count)
+                {
+                    return self.handle_select_candidate(engine, digit_val);
+                }
+                if py_raw_empty {
+                    self.atoms.pop();
+                }
+                let rem_parsed = parse_atoms(&self.atoms);
+                let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+                return self.commit_current_and_punct(engine, &rem_decoded, &rem_parsed, ch);
+            }
+
+            if py_raw_empty {
+                self.atoms.pop();
+            }
+            let rem_parsed = parse_atoms(&self.atoms);
+            let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+            return self.commit_current_and_punct(engine, &rem_decoded, &rem_parsed, ch);
+        }
+
+        // 3. Inside `QuickSymbol` (`;x` or `/xx` started from `Idle`):
+        if cur_mode == InputMode::QuickSymbol {
+            let trigger = match parsed.segments.last() {
+                Some(LatticeSegment::Symbol { trigger }) => trigger.clone(),
+                _ => String::new(),
+            };
+
+            if trigger.starts_with(';') {
+                if trigger == ";" && (ch.is_ascii_lowercase() || ch == ';') {
+                    self.atoms.push(InputAtom::QuickSymChar(ch));
+                    let new_trigger = format!(";{ch}");
+                    let custom = engine.store.list_custom_phrases();
+                    let syms = engine.companion.lookup_symbols(&new_trigger, &custom, 9);
+                    if self.config.quick_symbol_auto_commit
+                        && !syms.is_empty()
+                        && syms[0].trigger == new_trigger
+                    {
+                        self.atoms.clear();
+                        self.frozen_prefix.clear();
+                        let committed_chunk = self.append_to_history(&syms[0].surface);
+                        self.punct.sync_from_history(&self.committed_history);
+                        self.last_committed = Some(committed_chunk.clone());
+                        self.last_commit_info = None;
+                        self.neg_feedback_applied = false;
+                        self.last_event_note = format!(
+                            "QuickSymbol \"{new_trigger}\": auto-committed \"{committed_chunk}\""
+                        );
+                    } else {
+                        self.last_event_note = format!("QuickSymbol: trigger \"{new_trigger}\"");
+                    }
+                    return self.recompute_and_snapshot(engine);
+                }
+
+                if trigger.len() >= 2 && ch.is_ascii_digit() {
+                    let digit_val = (ch as u8 - b'0') as usize;
+                    if (1..=9).contains(&digit_val) && digit_val <= self.cached_cand_count {
+                        return self.handle_select_candidate(engine, digit_val);
+                    }
+                }
+
+                // Commit `;` (via SmartPunctuator when `trigger == ";"`, or #1 symbol when `trigger.len() >= 2`) and process `ch`!
+                let prefix_commit = if trigger == ";" {
+                    self.atoms.clear();
+                    self.frozen_prefix.clear();
+                    let semi_out = self.map_semicolon_punct();
+                    let c = self.append_to_history(&semi_out);
+                    self.punct.sync_from_history(&self.committed_history);
+                    self.last_commit_info = None;
+                    self.neg_feedback_applied = false;
+                    c
+                } else {
+                    let decoded = self.decode_segments(engine, &parsed.segments);
+                    self.flush_preedit_for_punct(engine, &decoded, &parsed)
+                };
+
+                let mut snap = self.handle_printable_char(engine, ch);
+                let mut combined = prefix_commit;
+                if let Some(c2) = &snap.committed {
+                    combined.push_str(c2);
+                }
+                self.last_committed = Some(combined.clone());
+                snap.committed = Some(combined);
+                return snap;
+            }
+
+            if trigger.starts_with('/') {
+                if ch.is_ascii_digit() {
+                    let digit_val = (ch as u8 - b'0') as usize;
+                    let custom = engine.store.list_custom_phrases();
+                    let extended = format!("{trigger}{ch}");
+                    let continues_trigger = custom
+                        .iter()
+                        .any(|p| p.enabled && p.code.starts_with(&extended))
+                        || !engine.companion.lookup_symbols(&extended, &custom, 1).is_empty();
+                    let cur_syms = engine.companion.lookup_symbols(&trigger, &custom, 9);
+                    if !continues_trigger
+                        && (1..=9).contains(&digit_val)
+                        && digit_val <= cur_syms.len()
+                    {
+                        return self.handle_select_candidate(engine, digit_val);
+                    }
+                    self.atoms.push(InputAtom::QuickSymChar(ch));
+                    self.last_event_note = format!("Slash symbol: appended '{ch}'");
+                    return self.recompute_and_snapshot(engine);
+                }
+
+                if ch.is_ascii_lowercase() || matches!(ch, '_' | '-' | '.') {
+                    self.atoms.push(InputAtom::QuickSymChar(ch));
+                    self.last_event_note = format!("Slash symbol: appended '{ch}'");
+                    return self.recompute_and_snapshot(engine);
+                }
+
+                let decoded = self.decode_segments(engine, &parsed.segments);
+                return self.commit_current_and_punct(engine, &decoded, &parsed, ch);
+            }
+        }
+
+        // 4. Backtick `` ` `` in `Idle`, `DualTrack`, or `CapSpan` opens `ReverseLookup`!
+        if ch == '`' {
+            self.atoms.push(InputAtom::OpenPinyinBacktick);
+            self.last_event_note =
+                "Opened ` Pinyin reverse lookup (shows Tiger code + root split)".to_string();
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 5. Single quote `'` in `CapSpan` (or unclosed unknown `Cap` word) vs `Idle`/`DualTrack`:
+        if ch == '\'' {
+            let unknown_unclosed_cap = matches!(
+                parsed.segments.last(),
+                Some(LatticeSegment::Cap {
+                    explicit_close: false,
+                    ..
+                })
+            ) && self.cached_last_eng_cap_len.unwrap_or(1) <= 1;
+            if cur_mode == InputMode::CapSpan || unknown_unclosed_cap {
+                self.atoms.push(InputAtom::CloseCapQuote);
+                self.last_event_note =
+                    "Quote in CapSpan: explicitly locked EngCap token -> DualTrack".to_string();
+            } else {
+                self.atoms.push(InputAtom::OpenVerbatimQuote);
+                self.last_event_note =
+                    "Opened '...' VerbatimSpan capsule (shielded from Tiger Code)".to_string();
+            }
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 6. `;` from `Idle` enters `QuickSymbol`; `;` in `DualTrack` cycles mid-sentence rank lock!
+        if ch == ';' {
+            if self.atoms.is_empty() {
+                self.atoms.push(InputAtom::QuickSymStart(';'));
+                self.last_event_note = "Entered ';' QuickSymbol mode".to_string();
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if let Some(LatticeSegment::Dual { keys, locks }) = parsed.segments.last() {
+                if !keys.is_empty() {
+                    let cur_lock = locks.last().copied().flatten();
+                    if cur_lock == Some(4) {
+                        for _ in 0..3 {
+                            if matches!(self.atoms.last(), Some(InputAtom::Semicolon { .. })) {
+                                self.atoms.pop();
+                            }
+                        }
+                        self.last_event_note =
+                            "Semicolon: cycled rank lock back to unlocked".to_string();
+                    } else {
+                        self.atoms.push(InputAtom::Semicolon { split_cap_at: None });
+                        let next_r = match cur_lock {
+                            None => 2,
+                            Some(2) => 3,
+                            _ => 4,
+                        };
+                        self.last_event_note =
+                            format!("Semicolon: pinned mid-sentence rank lock to #{next_r}");
+                    }
+                    return self.recompute_and_snapshot(engine);
+                }
+            }
+
+            if let Some(LatticeSegment::Cap {
+                raw,
+                explicit_close: false,
+            }) = parsed.segments.last()
+            {
+                if cur_mode == InputMode::DualTrack {
+                    let cap_chars_len = raw.chars().count();
+                    let cap_span_len = self.cached_last_eng_cap_len.unwrap_or(1);
+                    if cap_span_len < cap_chars_len {
+                        self.atoms.push(InputAtom::Semicolon {
+                            split_cap_at: Some(cap_span_len),
+                        });
+                        self.last_event_note =
+                            "Semicolon: pinned mid-sentence rank lock to #2".to_string();
+                        return self.recompute_and_snapshot(engine);
+                    }
+                }
+            }
+
+            self.last_event_note = "Semicolon: no active Tiger span boundary to lock".to_string();
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 7. `/` from `Idle` enters `QuickSymbol` (`/rq`, `/sj`, `/gh`, etc.)!
+        if self.atoms.is_empty() && ch == '/' {
+            self.atoms.push(InputAtom::QuickSymStart('/'));
+            self.last_event_note = "Entered '/' slash symbol/phrase mode".to_string();
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 8. Inside `CapSpan`: `A-Z`, `a-z`, `0-9`, `_`, `-`, `.` stay in `Cap`!
+        if cur_mode == InputMode::CapSpan {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                self.atoms.push(InputAtom::CapAppend(ch));
+                self.last_event_note = format!("CapSpan: appended '{ch}'");
+                return self.recompute_and_snapshot(engine);
+            }
+            let decoded = self.decode_segments(engine, &parsed.segments);
+            return self.commit_current_and_punct(engine, &decoded, &parsed, ch);
+        }
+
+        // 9. In `Idle` or `DualTrack`:
+        if ch.is_ascii_uppercase() {
+            self.atoms.push(InputAtom::CapStart(ch));
+            self.last_event_note = format!("Uppercase '{ch}': entered CapSpan");
+            return self.recompute_and_snapshot(engine);
+        }
+
+        if ch.is_ascii_lowercase() {
+            if matches!(
+                parsed.segments.last(),
+                Some(LatticeSegment::Cap {
+                    explicit_close: false,
+                    ..
+                })
+            ) {
+                self.atoms.push(InputAtom::CapAppend(ch));
+            } else {
+                self.atoms.push(InputAtom::DualChar(ch));
+            }
+            self.last_event_note = format!("DualTrack: appended '{ch}'");
+            return self.recompute_and_snapshot(engine);
+        }
+
+        // 10. Digits `0..=9` in `Idle` or `DualTrack`:
+        if ch.is_ascii_digit() {
+            if self.atoms.is_empty() {
+                let s = ch.to_string();
+                let committed_chunk = self.append_to_history(&s);
+                self.last_committed = Some(committed_chunk);
+                self.last_commit_info = None;
+                self.neg_feedback_applied = false;
+                self.last_event_note = format!("Digit '{ch}' (Idle): committed");
+                return self.recompute_and_snapshot(engine);
+            }
+
+            if matches!(parsed.segments.last(), Some(LatticeSegment::Ident { .. })) {
+                self.atoms.push(InputAtom::IdentChar(ch));
+                self.last_event_note = format!("Ident token: appended digit '{ch}'");
+                return self.recompute_and_snapshot(engine);
+            }
+
+            let top_ends_with_en = self
+                .cached_top_last_span
+                .map(|(kind, _)| {
+                    matches!(
+                        kind,
+                        SpanKind::EngAuto
+                            | SpanKind::EngTypo
+                            | SpanKind::EngCap
+                            | SpanKind::EngVerbatim
+                    )
+                })
+                .unwrap_or(false);
+
+            let digit_val = (ch as u8 - b'0') as usize;
+            if top_ends_with_en || digit_val == 0 || digit_val > self.cached_cand_count {
+                let tail_len = self
+                    .cached_top_last_span
+                    .map(|(_, len)| len)
+                    .unwrap_or(1);
+                self.atoms.push(InputAtom::TailIdent { tail_len, ch });
+                self.last_event_note =
+                    format!("Appended digit '{ch}' to trailing identifier token");
+                return self.recompute_and_snapshot(engine);
+            }
+
+            return self.handle_select_candidate(engine, digit_val);
+        }
+
+        // 11. Identifier connectors `.`, `-`, `_`, `/`, `:` right after an Ident or English token:
+        if matches!(ch, '.' | '-' | '_' | '/' | ':') {
+            if matches!(parsed.segments.last(), Some(LatticeSegment::Ident { .. })) {
+                self.atoms.push(InputAtom::IdentChar(ch));
+                self.last_event_note = format!("Ident token: appended '{ch}'");
+                return self.recompute_and_snapshot(engine);
+            }
+            if let Some((kind, tail_len)) = self.cached_top_last_span {
+                if matches!(kind, SpanKind::EngAuto | SpanKind::EngTypo) {
+                    self.atoms.push(InputAtom::TailIdent { tail_len, ch });
+                    self.last_event_note = format!("Extended English token with '{ch}'");
+                    return self.recompute_and_snapshot(engine);
+                }
+            }
+        }
+
+        // 12. Standalone / auto-commit smart punctuation:
+        let decoded = self.decode_segments(engine, &parsed.segments);
+        self.commit_current_and_punct(engine, &decoded, &parsed, ch)
+    }
+
+    fn flush_preedit_for_punct(
+        &mut self,
+        engine: &Engine,
+        decoded: &DecodeOutput,
+        parsed: &ParsedBuffer,
+    ) -> String {
+        let mut chunk = String::new();
+        if !self.atoms.is_empty() {
+            if !decoded.candidates.is_empty() {
+                chunk = self.record_and_commit_candidate(engine, &decoded.candidates, 0);
+            } else if !parsed.literal_ascii.is_empty() {
+                chunk = self.append_to_history(&parsed.literal_ascii);
+                self.last_commit_info = None;
+                self.neg_feedback_applied = false;
+            }
+            self.atoms.clear();
+            self.frozen_prefix.clear();
+        }
+        chunk
+    }
+
+    fn commit_current_and_punct(
+        &mut self,
+        engine: &Engine,
+        decoded: &DecodeOutput,
+        parsed: &ParsedBuffer,
+        punct: char,
+    ) -> SessionSnapshot {
+        let had_preedit = !self.atoms.is_empty();
+        let mut combined = self.flush_preedit_for_punct(engine, decoded, parsed);
+        if !had_preedit {
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+        }
+        let mapped = self.map_smart_punct(punct);
+        combined.push_str(&self.append_to_history(&mapped));
+        self.last_committed = Some(combined.clone());
+        self.last_event_note = format!("Committed \"{combined}\"");
+        self.recompute_and_snapshot(engine)
+    }
+
+    fn map_smart_punct(&mut self, punct: char) -> String {
+        if !self.config.smart_punctuation {
+            return punct.to_string();
+        }
+        self.punct
+            .map_punct(punct, &self.committed_history, true)
+            .unwrap_or_else(|| punct.to_string())
+    }
+
+    fn map_semicolon_punct(&mut self) -> String {
+        if !self.config.smart_punctuation {
+            return ";".to_string();
+        }
+        self.punct
+            .map_punct(';', &self.committed_history, true)
+            .unwrap_or_else(|| "；".to_string())
+    }
+
+    fn record_and_commit_candidate(
+        &mut self,
+        engine: &Engine,
+        candidates: &[CandidateView],
+        cand_idx: usize,
+    ) -> String {
+        let Some(chosen) = candidates.get(cand_idx) else {
+            return String::new();
+        };
+        if chosen.text.is_empty() {
+            return String::new();
+        }
+
+        let top1_spans: &[SpanDebug] = candidates.first().map(|c| c.spans.as_slice()).unwrap_or(&[]);
+        let mut top1_offsets: Vec<(usize, &SpanDebug)> = Vec::with_capacity(top1_spans.len());
+        let mut t_off = 0usize;
+        for tsp in top1_spans {
+            top1_offsets.push((t_off, tsp));
+            t_off += tsp.raw_code.chars().count();
+        }
+
+        let mut records: Vec<CommitSpanRecord> = Vec::with_capacity(chosen.spans.len());
+        let mut span_tuples: Vec<(Option<char>, String, String)> =
+            Vec::with_capacity(chosen.spans.len());
+        let mut running_prev_cjk = self.committed_history.chars().rev().find(|&c| is_cjk_char(c));
+        let mut raw_offset = 0usize;
+
+        for sp in &chosen.spans {
+            let sp_raw_len = sp.raw_code.chars().count();
+            if sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
+                engine
+                    .store
+                    .record_reverse_lookup(&sp.surface, &engine.companion);
+            }
+            if !sp.raw_code.is_empty() && sp.kind != SpanKind::QuickSymbol {
+                let beaten_top1_surface = if cand_idx > 0 {
+                    top1_offsets
+                        .iter()
+                        .find(|(off, tsp)| {
+                            *off == raw_offset
+                                && tsp.raw_code == sp.raw_code
+                                && tsp.surface != sp.surface
+                        })
+                        .map(|(_, tsp)| tsp.surface.clone())
+                        .or_else(|| {
+                            top1_spans
+                                .iter()
+                                .find(|tsp| tsp.raw_code == sp.raw_code && tsp.surface != sp.surface)
+                                .map(|tsp| tsp.surface.clone())
+                        })
+                } else {
+                    None
+                };
+
+                records.push(CommitSpanRecord {
+                    prev_char: running_prev_cjk,
+                    raw_code: sp.raw_code.clone(),
+                    surface: sp.surface.clone(),
+                    was_semicolon_locked: sp.locked_rank.is_some(),
+                    beaten_top1_surface,
+                });
+                span_tuples.push((
+                    running_prev_cjk,
+                    sp.raw_code.clone(),
+                    sp.surface.clone(),
+                ));
+            }
+            running_prev_cjk = sp.surface.chars().last().filter(|&c| is_cjk_char(c));
+            raw_offset += sp_raw_len;
+        }
+
+        if self.config.enable_user_learning && !records.is_empty() {
+            engine.store.record_commit(&records, &chosen.text);
+        }
+
+        let history_len_before = self.committed_history.len();
+        let committed_chunk = self.append_to_history(&chosen.text);
+        if chosen
+            .text
+            .chars()
+            .any(|c| matches!(c, '“' | '”' | '‘' | '’'))
+        {
+            self.punct.sync_from_history(&self.committed_history);
+        }
+
+        if !span_tuples.is_empty() {
+            self.last_commit_info = Some(LastCommitInfo {
+                history_len_before,
+                committed_chunk: committed_chunk.clone(),
+                span_tuples_for_neg_feedback: span_tuples,
+            });
+            self.neg_feedback_applied = false;
+        } else {
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+        }
+
+        committed_chunk
+    }
+
+    fn append_to_history(&mut self, addition: &str) -> String {
+        if addition.is_empty() {
+            return String::new();
+        }
+        let prev_len = self.committed_history.len();
+        append_with_pangu(&mut self.committed_history, addition, self.config.pangu_spacing);
+        self.committed_history[prev_len..].to_string()
+    }
+}
+
+/// Deterministically fold self-describing `InputAtom`s into structured lattice segments.
+fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
+    let mut segments: Vec<LatticeSegment> = Vec::new();
+    let mut pinyin_close_delims: Vec<char> = Vec::new();
+    let mut mode = InputMode::Idle;
+
+    for &atom in atoms {
+        match atom {
+            InputAtom::CapStart(c) => {
+                segments.push(LatticeSegment::Cap {
+                    raw: c.to_string(),
+                    explicit_close: false,
+                });
+                pinyin_close_delims.push('\'');
+                mode = InputMode::CapSpan;
+            }
+            InputAtom::CapAppend(c) => {
+                if let Some(LatticeSegment::Cap { raw, .. }) = segments.last_mut() {
+                    raw.push(c);
+                } else {
+                    segments.push(LatticeSegment::Cap {
+                        raw: c.to_string(),
+                        explicit_close: false,
+                    });
+                    pinyin_close_delims.push('\'');
+                }
+                mode = InputMode::CapSpan;
+            }
+            InputAtom::CloseCapQuote => {
+                if let Some(LatticeSegment::Cap { explicit_close, .. }) = segments.last_mut() {
+                    *explicit_close = true;
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::OpenVerbatimQuote => {
+                segments.push(LatticeSegment::Verbatim {
+                    raw: String::new(),
+                    is_open: true,
+                });
+                pinyin_close_delims.push('\'');
+                mode = InputMode::VerbatimSpan;
+            }
+            InputAtom::CloseVerbatimQuote => {
+                if let Some(LatticeSegment::Verbatim { is_open, .. }) = segments.last_mut() {
+                    *is_open = false;
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::VerbatimChar(c) => {
+                if let Some(LatticeSegment::Verbatim { raw, .. }) = segments.last_mut() {
+                    raw.push(c);
+                }
+                mode = InputMode::VerbatimSpan;
+            }
+            InputAtom::DualChar(c) => {
+                if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() {
+                    keys.push(c);
+                    locks.push(None);
+                } else {
+                    segments.push(LatticeSegment::Dual {
+                        keys: c.to_string(),
+                        locks: vec![None, None],
+                    });
+                    pinyin_close_delims.push('\'');
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::Semicolon { split_cap_at } => {
+                if let Some(split_idx) = split_cap_at {
+                    if let Some(LatticeSegment::Cap {
+                        raw,
+                        explicit_close,
+                    }) = segments.last_mut()
+                    {
+                        let chars: Vec<char> = raw.chars().collect();
+                        if split_idx < chars.len() {
+                            let cap_part: String = chars[..split_idx].iter().collect();
+                            let dual_part: String = chars[split_idx..].iter().collect();
+                            *raw = cap_part;
+                            *explicit_close = true;
+                            let mut locks = vec![None; dual_part.len() + 1];
+                            locks[dual_part.len()] = Some(2);
+                            segments.push(LatticeSegment::Dual {
+                                keys: dual_part,
+                                locks,
+                            });
+                            pinyin_close_delims.push('\'');
+                        }
+                    }
+                } else if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() {
+                    if !keys.is_empty() {
+                        let pos = keys.len();
+                        locks[pos] = match locks[pos] {
+                            None => Some(2),
+                            Some(2) => Some(3),
+                            Some(3) => Some(4),
+                            _ => None,
+                        };
+                    }
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::TailIdent { tail_len, ch } => {
+                match segments.last_mut() {
+                    Some(LatticeSegment::Dual { keys, locks }) => {
+                        let take = tail_len.min(keys.len());
+                        let split_at = keys.len() - take;
+                        let ident_prefix = keys[split_at..].to_string();
+                        keys.truncate(split_at);
+                        locks.truncate(split_at + 1);
+                        if keys.is_empty() {
+                            segments.pop();
+                            pinyin_close_delims.pop();
+                        }
+                        let mut ident = ident_prefix;
+                        ident.push(ch);
+                        segments.push(LatticeSegment::Ident { raw: ident });
+                        pinyin_close_delims.push('\'');
+                    }
+                    Some(LatticeSegment::Cap {
+                        raw,
+                        explicit_close,
+                    }) => {
+                        let chars: Vec<char> = raw.chars().collect();
+                        let take = tail_len.min(chars.len().saturating_sub(1));
+                        let split_at = chars.len() - take;
+                        let cap_part: String = chars[..split_at].iter().collect();
+                        let mut ident: String = chars[split_at..].iter().collect();
+                        *raw = cap_part;
+                        *explicit_close = true;
+                        ident.push(ch);
+                        segments.push(LatticeSegment::Ident { raw: ident });
+                        pinyin_close_delims.push('\'');
+                    }
+                    Some(LatticeSegment::Ident { raw }) => {
+                        raw.push(ch);
+                    }
+                    _ => {
+                        segments.push(LatticeSegment::Ident {
+                            raw: ch.to_string(),
+                        });
+                        pinyin_close_delims.push('\'');
+                    }
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::IdentChar(c) => {
+                if let Some(LatticeSegment::Ident { raw }) = segments.last_mut() {
+                    raw.push(c);
+                } else {
+                    segments.push(LatticeSegment::Ident {
+                        raw: c.to_string(),
+                    });
+                    pinyin_close_delims.push('\'');
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::OpenPinyinBacktick => {
+                segments.push(LatticeSegment::Pinyin {
+                    raw: String::new(),
+                    is_open: true,
+                    locked_rank: None,
+                });
+                pinyin_close_delims.push('\'');
+                mode = InputMode::ReverseLookup;
+            }
+            InputAtom::PinyinChar(c) => {
+                if let Some(LatticeSegment::Pinyin {
+                    raw, locked_rank, ..
+                }) = segments.last_mut()
+                {
+                    raw.push(c);
+                    *locked_rank = None;
+                } else {
+                    segments.push(LatticeSegment::Pinyin {
+                        raw: c.to_string(),
+                        is_open: true,
+                        locked_rank: None,
+                    });
+                    pinyin_close_delims.push('\'');
+                }
+                mode = InputMode::ReverseLookup;
+            }
+            InputAtom::PinyinSemicolon => {
+                if let Some(LatticeSegment::Pinyin {
+                    raw, locked_rank, ..
+                }) = segments.last_mut()
+                {
+                    if !raw.is_empty() {
+                        *locked_rank = match *locked_rank {
+                            None => Some(2),
+                            Some(2) => Some(3),
+                            Some(3) => Some(4),
+                            _ => None,
+                        };
+                    }
+                }
+                mode = InputMode::ReverseLookup;
+            }
+            InputAtom::ClosePinyinLookup { delimiter } => {
+                if let Some(LatticeSegment::Pinyin { is_open, .. }) = segments.last_mut() {
+                    *is_open = false;
+                    if let Some(d) = pinyin_close_delims.last_mut() {
+                        *d = delimiter;
+                    }
+                }
+                mode = InputMode::DualTrack;
+            }
+            InputAtom::QuickSymStart(c) => {
+                segments.push(LatticeSegment::Symbol {
+                    trigger: c.to_string(),
+                });
+                pinyin_close_delims.push('\'');
+                mode = InputMode::QuickSymbol;
+            }
+            InputAtom::QuickSymChar(c) => {
+                if let Some(LatticeSegment::Symbol { trigger }) = segments.last_mut() {
+                    trigger.push(c);
+                } else {
+                    segments.push(LatticeSegment::Symbol {
+                        trigger: c.to_string(),
+                    });
+                    pinyin_close_delims.push('\'');
+                }
+                mode = InputMode::QuickSymbol;
+            }
+        }
+    }
+
+    let mut raw_display = String::new();
+    let mut literal_ascii = String::new();
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        match seg {
+            LatticeSegment::Verbatim { raw, is_open } => {
+                raw_display.push('\'');
+                raw_display.push_str(raw);
+                if !*is_open {
+                    raw_display.push('\'');
+                }
+                literal_ascii.push_str(raw);
+            }
+            LatticeSegment::Ident { raw } => {
+                raw_display.push_str(raw);
+                literal_ascii.push_str(raw);
+            }
+            LatticeSegment::Cap {
+                raw,
+                explicit_close,
+            } => {
+                raw_display.push_str(raw);
+                if *explicit_close {
+                    raw_display.push('\'');
+                }
+                literal_ascii.push_str(raw);
+            }
+            LatticeSegment::Dual { keys, locks } => {
+                for (i, ch) in keys.chars().enumerate() {
+                    raw_display.push(ch);
+                    literal_ascii.push(ch);
+                    if let Some(Some(r)) = locks.get(i + 1) {
+                        raw_display.push(';');
+                        raw_display.push_str(&r.to_string());
+                    }
+                }
+            }
+            LatticeSegment::Pinyin {
+                raw,
+                is_open,
+                locked_rank,
+            } => {
+                raw_display.push('`');
+                raw_display.push_str(raw);
+                if let Some(r) = locked_rank {
+                    raw_display.push(';');
+                    raw_display.push_str(&r.to_string());
+                }
+                if !*is_open {
+                    let delim = pinyin_close_delims.get(seg_idx).copied().unwrap_or('\'');
+                    raw_display.push(delim);
+                }
+                literal_ascii.push_str(raw);
+            }
+            LatticeSegment::Symbol { trigger } => {
+                raw_display.push_str(trigger);
+                literal_ascii.push_str(trigger);
+            }
+        }
+    }
+
+    ParsedBuffer {
+        segments,
+        raw_display,
+        literal_ascii,
+        structural_mode: mode,
+    }
+}
+
+fn resolve_effective_mode(parsed: &ParsedBuffer, decoded: &DecodeOutput) -> InputMode {
+    match parsed.structural_mode {
+        InputMode::Idle => InputMode::Idle,
+        InputMode::VerbatimSpan => InputMode::VerbatimSpan,
+        InputMode::ReverseLookup => InputMode::ReverseLookup,
+        InputMode::QuickSymbol => InputMode::QuickSymbol,
+        InputMode::DualTrack => InputMode::DualTrack,
+        InputMode::CapSpan => {
+            if decoded.trailing_cap_active {
+                InputMode::CapSpan
+            } else {
+                InputMode::DualTrack
+            }
+        }
+    }
+}
+
+fn count_active_keys(segments: &[LatticeSegment]) -> usize {
+    segments
+        .iter()
+        .map(|s| match s {
+            LatticeSegment::Verbatim { raw, .. }
+            | LatticeSegment::Ident { raw }
+            | LatticeSegment::Cap { raw, .. }
+            | LatticeSegment::Pinyin { raw, .. } => raw.chars().count(),
+            LatticeSegment::Symbol { trigger } => trigger.chars().count(),
+            LatticeSegment::Dual { keys, .. } => keys.len(),
+        })
+        .sum()
+}
+
+/// Convert any mixed Chinese/English sentence into recommended Scheme A keystrokes!
+pub fn encode_sentence_hint_impl(
+    sentence: &str,
+    enable_stem2: bool,
+    dict: &TigerDict,
+    lexicon: &EnglishLexicon,
+) -> String {
+    #[derive(Debug)]
+    enum HintPiece {
+        Zh(char),
+        Ascii(String),
+        Space,
+        Other(char),
+    }
+
+    let mut pieces: Vec<HintPiece> = Vec::new();
+    let mut chars = sentence.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if is_cjk_char(ch) || dict.contains_char(ch) {
+            pieces.push(HintPiece::Zh(ch));
+        } else if is_ascii_token_char(ch) {
+            let mut tok = String::from(ch);
+            while let Some(&next_c) = chars.peek() {
+                if is_ascii_token_char(next_c) {
+                    tok.push(next_c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            pieces.push(HintPiece::Ascii(tok));
+        } else if ch == ' ' {
+            pieces.push(HintPiece::Space);
+        } else {
+            pieces.push(HintPiece::Other(ch));
+        }
+    }
+
+    // Filter out Pangu spaces that sit between `Zh <-> Ascii` (since Pangu spacing inserts them automatically!).
+    let mut filtered: Vec<HintPiece> = Vec::with_capacity(pieces.len());
+    for i in 0..pieces.len() {
+        if matches!(pieces[i], HintPiece::Space) {
+            let left_zh = i > 0 && matches!(filtered.last(), Some(HintPiece::Zh(_)));
+            let left_en = i > 0 && matches!(filtered.last(), Some(HintPiece::Ascii(_)));
+            let right_zh = pieces.get(i + 1).is_some_and(|p| matches!(p, HintPiece::Zh(_)));
+            let right_en = pieces
+                .get(i + 1)
+                .is_some_and(|p| matches!(p, HintPiece::Ascii(_)));
+            if (left_zh && right_en) || (left_en && right_zh) {
+                continue;
+            }
+        }
+        filtered.push(match &pieces[i] {
+            HintPiece::Zh(c) => HintPiece::Zh(*c),
+            HintPiece::Ascii(s) => HintPiece::Ascii(s.clone()),
+            HintPiece::Space => HintPiece::Space,
+            HintPiece::Other(c) => HintPiece::Other(*c),
+        });
+    }
+
+    let mut out = String::new();
+    for (i, piece) in filtered.iter().enumerate() {
+        let next_is_zh_or_lower = filtered.get(i + 1).is_some_and(|next| match next {
+            HintPiece::Zh(_) => true,
+            HintPiece::Ascii(s) => s.chars().next().is_some_and(|c| c.is_ascii_lowercase()),
+            _ => false,
+        });
+
+        match piece {
+            HintPiece::Zh(ch) => {
+                if filtered.len() == 1 {
+                    if let Some(meta) = dict.char_meta(*ch) {
+                        if let Some(c1) = &meta.one_jian_code {
+                            out.push_str(c1);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(code) = dict.optimal_sentence_code(*ch, enable_stem2) {
+                    out.push_str(&code);
+                } else {
+                    out.push(*ch);
+                }
+            }
+            HintPiece::Ascii(tok) => {
+                let first = tok.chars().next().unwrap_or(' ');
+                let all_lower = tok.bytes().all(|b| b.is_ascii_lowercase());
+                let valid_cap_chars = tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+
+                if first.is_ascii_uppercase() && valid_cap_chars {
+                    out.push_str(tok);
+                    if next_is_zh_or_lower {
+                        out.push('\'');
+                    }
+                } else if all_lower {
+                    if tok.len() <= 2 {
+                        out.push('\'');
+                        out.push_str(tok);
+                        out.push('\'');
+                    } else if tok.len() >= 5 && lexicon.exact(tok).is_some() {
+                        out.push_str(tok);
+                    } else if let Some(entry) = lexicon.exact(tok) {
+                        if entry.surface == *tok && (entry.is_tech || tok.len() == 4) {
+                            out.push_str(tok);
+                        } else if entry.surface.eq_ignore_ascii_case(tok) && entry.surface != *tok {
+                            out.push_str(tok);
+                        } else {
+                            out.push('\'');
+                            out.push_str(tok);
+                            out.push('\'');
+                        }
+                    } else {
+                        out.push('\'');
+                        out.push_str(tok);
+                        out.push('\'');
+                    }
+                } else {
+                    out.push('\'');
+                    out.push_str(tok);
+                    out.push('\'');
+                }
+            }
+            HintPiece::Space => out.push(' '),
+            HintPiece::Other(c) => out.push(*c),
+        }
+    }
+
+    out
+}
+
+fn is_ascii_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':')
+}

@@ -1,0 +1,49 @@
+# Tiger Mixed IME (`tiger-mixed-ime`)
+
+跨平台「虎码二三四码 + 英文混输」整句输入方案核心引擎与可视化调参沙盒（Windows First，纯安全 Rust `#![forbid(unsafe_code)]` 核心）。
+
+参考并融合了 [LeafHW/hufu-ime-rust](https://github.com/LeafHW/hufu-ime-rust) 与 [tyrchen/chime](https://github.com/tyrchen/chime) 的核心思路，完整架构见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 核心特性
+
+1. **全码 2 / 3 / 4 前缀自由变长派生 + 柔性降权兜底**：
+   - 默认启用 26 个一简字 2 码 `stem`（`我=tu`、`的=un`、`是=ot` 等）及常用字前 2 码 / 前 3 码 / 4 码全码三级入口。
+   - 支持全程 2 码极速盲打（如 `tutyzhmnxhgjyjjuabziwigg` → `我用虎码整句输入效率很高`），也可在句中任意位置补第 3/4 码精准消歧，或忘记简码时直接打 4 码全码柔性兜底。
+2. **双轨英文混输 + 方案 A 轻量边界键（`'` 与 `;`）**：
+   - **免切换同轨识别**：3+ 字母常用/技术英文（`rust` → `Rust`、`github` → `GitHub`、`macos` → `macOS`、`review`）自动与虎码同轨竞争，支持后文反向消歧与 5+ 字母拼写微纠错。
+   - **单引号 `'` 刚性包裹与显式收尾**：纯小写短词包裹（`写个'go'服务`）、大写生造标识符显式收尾（`调用MyRpc'接口`）、句末免闭合（`提交'pr` + 空格）。
+   - **分号 `;` 句中选重锁**：段末敲 `;` 钉住 `#2`（连敲轮换 `#3 -> #4 -> #1`），不中断整句连打。
+3. **Chime 式整句预编辑冻结窗 + 盘古空格 + 可选 `TCSKNM03` 五阶语言模型**：
+   - 整句留在预编辑区按空格一次性上屏，默认 8 键视野冻结窗锁定已稳定前文防跳动，自动插入中英边界半角空格。
+   - 若 `data/sentence-fivegram-mobile.bin`（或环境变量 `TIGER_FIVEGRAM_BIN`）存在，自动激活 `TCSKNM03` 五阶模型（盲测 `test_holdout_10k` 零选重首选率 **97.03%**，中英混输 **94.95%**）。
+4. **本地 `SQLite (WAL)` 个人习惯自学习与常用配套工具链（`crates/tiger-store`）**：
+   - **自学习与退格负反馈**：内存 `RwLock` 热缓存（`< 100 ns` 零查询开销）+ `SQLite WAL` 持久化，记住 `;` 锁词、候选选重与中英同码偏好；上屏后立刻按 `⌫` 退格自动记录负反馈降权。
+   - **`` ` `` 引导拼音反查 + 带键位字根拆解**：支持空态（`` `taotie ``）与句中内联不断流反查（`` tuty`tao' ``），实时提示读音、简全码与按键标注的虎码拆解（如 `我 → wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]`），并自动收入生字拆法本。
+   - **中文智能标点配对与数字豁免**：自动配对 `“”`（空双击 `''` 配对 `‘’`），中文句末标点顶屏，自动豁免 `3.14`、`12:30`、`snake_case` 与 URL。
+   - **快符与自定义短语**：空态 `;a`–`;z` 快符直出，`/rq`、`/sj`、`/xq` 动态日期时间宏，支持在线管理自定义短语。
+
+## 仓库目录结构
+
+```text
+tiger-mixed-ime/
+├── crates/
+│   ├── tiger-types/    # 跨模块共享数据结构与配置契约
+│   ├── tiger-store/    # SQLite (WAL) 自学习库、拼音拆根反查、智能标点、快符短语引擎
+│   ├── tiger-core/     # 虎码分层字典、TCSKNM03 五阶/混合双语 LM、双轨束搜索与会话状态机
+│   └── tiger-server/   # 本地零外部框架 HTTP 服务与单文件可视化实打调参沙盒 UI
+├── data/               # 虎码官方词表、英文技术词库、三阶/词凝聚度基线、拆根与反查表
+├── docs/DESIGN.md      # 完整设计规范与基准报告
+└── tools/              # 数据构建脚本
+```
+
+## 快速运行
+
+```powershell
+# 运行全工作区单元测试
+cargo test --release
+
+# 启动本地可视化实打与调参沙盒 (默认监听 http://127.0.0.1:4399)
+cargo run --release -p tiger-server
+```
+
+> **可选五阶大模型挂载**：由于 `sentence-fivegram-mobile.bin`（约 387 MB）超出 Git 单文件体积限制，已被 `.gitignore` 忽略。将其放入 `data/sentence-fivegram-mobile.bin` 或设置环境变量 `TIGER_FIVEGRAM_BIN=/path/to/sentence-fivegram-mobile.bin` 即可自动加载启用。
