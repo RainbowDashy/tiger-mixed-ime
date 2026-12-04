@@ -101,8 +101,30 @@ fn inject_curated_tech_compounds(words_short: &mut HashMap<[char; 5], f64>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharLmMeta {
+    pub ln_true_u: f64,
+    pub ln_kn_u: f64,
+    pub ln_bow1: f64,
+    pub ln_bos_bi: f64,
+    pub ln_eos: f64,
+}
+
+impl CharLmMeta {
+    pub const fn from_legacy_unigram(ln_true_u: f64) -> Self {
+        Self {
+            ln_true_u,
+            ln_kn_u: ln_true_u,
+            ln_bow1: -1.35,
+            ln_bos_bi: ln_true_u,
+            ln_eos: 0.0,
+        }
+    }
+}
+
 pub struct ZhLm {
-    unigrams: HashMap<char, f64>,
+    char_meta: HashMap<char, CharLmMeta>,
+    has_kn_meta: bool,
     bigrams: HashMap<(char, char), f64>,
     trigrams: HashMap<(char, char, char), f64>,
     words_short: HashMap<[char; 5], f64>,
@@ -116,7 +138,8 @@ pub struct ZhLm {
 
 impl ZhLm {
     pub fn from_tsv(content: &str) -> Self {
-        let mut unigrams = HashMap::new();
+        let mut char_meta = HashMap::new();
+        let mut has_kn_meta = false;
         let mut bigrams = HashMap::new();
         let mut trigrams = HashMap::new();
         let mut words_short = HashMap::new();
@@ -137,8 +160,46 @@ impl ZhLm {
                 "U" => {
                     let mut chars = parts[1].chars();
                     if let (Some(c), None) = (chars.next(), chars.next()) {
-                        if let Ok(val) = parts[2].trim().parse::<f64>() {
-                            unigrams.insert(c, val);
+                        let parsed_kn = if parts.len() >= 7 {
+                            match (
+                                parts[2].trim().parse::<f64>(),
+                                parts[3].trim().parse::<f64>(),
+                                parts[4].trim().parse::<f64>(),
+                                parts[5].trim().parse::<f64>(),
+                                parts[6].trim().parse::<f64>(),
+                            ) {
+                                (
+                                    Ok(ln_true_u),
+                                    Ok(ln_kn_u),
+                                    Ok(ln_bow1),
+                                    Ok(ln_bos_bi),
+                                    Ok(ln_eos),
+                                ) if ln_true_u.is_finite()
+                                    && ln_kn_u.is_finite()
+                                    && ln_bow1.is_finite()
+                                    && ln_bos_bi.is_finite()
+                                    && ln_eos.is_finite() =>
+                                {
+                                    Some(CharLmMeta {
+                                        ln_true_u,
+                                        ln_kn_u,
+                                        ln_bow1,
+                                        ln_bos_bi,
+                                        ln_eos,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(meta) = parsed_kn {
+                            char_meta.insert(c, meta);
+                            has_kn_meta = true;
+                        } else if let Ok(val) = parts[2].trim().parse::<f64>() {
+                            if val.is_finite() {
+                                char_meta.insert(c, CharLmMeta::from_legacy_unigram(val));
+                            }
                         }
                     }
                 }
@@ -209,7 +270,8 @@ impl ZhLm {
         let phrase_count = words_short.len() + long_word_count;
 
         Self {
-            unigrams,
+            char_meta,
+            has_kn_meta,
             bigrams,
             trigrams,
             words_short,
@@ -223,8 +285,13 @@ impl ZhLm {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn unigrams(&self) -> &HashMap<char, f64> {
-        &self.unigrams
+    pub(crate) fn char_meta_map(&self) -> &HashMap<char, CharLmMeta> {
+        &self.char_meta
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_kn_meta(&self) -> bool {
+        self.has_kn_meta
     }
 
     #[allow(dead_code)]
@@ -253,8 +320,10 @@ impl ZhLm {
     }
 
     #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_compiled_parts(
-        unigrams: HashMap<char, f64>,
+        char_meta: HashMap<char, CharLmMeta>,
+        has_kn_meta: bool,
         bigrams: HashMap<(char, char), f64>,
         trigrams: HashMap<(char, char, char), f64>,
         mut words_short: HashMap<[char; 5], f64>,
@@ -267,7 +336,8 @@ impl ZhLm {
         let trigram_count = trigrams.len();
         let phrase_count = phrase_count.max(words_short.len());
         Self {
-            unigrams,
+            char_meta,
+            has_kn_meta,
             bigrams,
             trigrams,
             words_short,
@@ -522,16 +592,18 @@ X\tR\t写\t0.9
                 continue;
             }
 
-            for win in chars.windows(2) {
-                let c1 = win[0];
-                let c2 = win[1];
-                *c1_totals.entry(c1).or_insert(0) += weight;
-                *pair_weights.entry((c1, c2)).or_insert(0) += weight;
+            if !self.has_kn_meta {
+                for win in chars.windows(2) {
+                    let c1 = win[0];
+                    let c2 = win[1];
+                    *c1_totals.entry(c1).or_insert(0) += weight;
+                    *pair_weights.entry((c1, c2)).or_insert(0) += weight;
+                }
             }
 
             let bonus = (0.155 * (weight as f64 + 1.0).ln() - 0.20
                 + 0.22 * (chars.len() as f64 - 2.0))
-                .clamp(0.05, 1.85);
+                .clamp(0.05, 1.92);
             if chars.len() <= 5 {
                 let mut key = ['\0'; 5];
                 for (i, &c) in chars.iter().enumerate() {
@@ -543,11 +615,13 @@ X\tR\t写\t0.9
             }
         }
 
-        for ((c1, c2), pw) in pair_weights {
-            if pw >= 25 && !self.bigrams.contains_key(&(c1, c2)) {
-                let denom = (c1_totals.get(&c1).copied().unwrap_or(pw) as f64) + 2500.0;
-                let ln_cond = ((pw as f64) / denom).ln().clamp(-8.50, -1.20);
-                self.bigrams.insert((c1, c2), ln_cond);
+        if !self.has_kn_meta {
+            for ((c1, c2), pw) in pair_weights {
+                if pw >= 25 && !self.bigrams.contains_key(&(c1, c2)) {
+                    let denom = (c1_totals.get(&c1).copied().unwrap_or(pw) as f64) + 2500.0;
+                    let ln_cond = ((pw as f64) / denom).ln().clamp(-8.50, -1.20);
+                    self.bigrams.insert((c1, c2), ln_cond);
+                }
             }
         }
 
@@ -555,11 +629,36 @@ X\tR\t写\t0.9
         self.phrase_count = self.words_short.len() + added_long;
     }
 
+    #[inline]
+    pub(crate) fn char_lm_meta(&self, ch: char, dict: &TigerDict) -> CharLmMeta {
+        if let Some(&meta) = self.char_meta.get(&ch) {
+            return meta;
+        }
+        let fb = dict.fallback_unigram_ln_prob(ch);
+        if self.has_kn_meta {
+            CharLmMeta {
+                ln_true_u: fb,
+                ln_kn_u: (0.30 * fb - 6.40).clamp(-10.8, -8.8),
+                ln_bow1: 0.0,
+                ln_bos_bi: (0.45 * fb - 5.20).clamp(-14.5, -7.5),
+                ln_eos: -4.5,
+            }
+        } else {
+            CharLmMeta::from_legacy_unigram(fb)
+        }
+    }
+
     pub fn unigram_ln_prob(&self, ch: char, dict: &TigerDict) -> f64 {
-        self.unigrams
-            .get(&ch)
-            .copied()
-            .unwrap_or_else(|| dict.fallback_unigram_ln_prob(ch))
+        self.char_lm_meta(ch, dict).ln_true_u
+    }
+
+    #[inline]
+    pub(crate) fn eos_ln_prob_3g(&self, ch: char, dict: &TigerDict) -> f64 {
+        if self.has_kn_meta {
+            self.char_lm_meta(ch, dict).ln_eos
+        } else {
+            0.0
+        }
     }
 
     /// Interpolated trigram/bigram/unigram log-probability + 2..=5 char word cohesion bonus (`W`).
@@ -572,47 +671,63 @@ X\tR\t写\t0.9
         zh_tail_len: u8,
         dict: &TigerDict,
     ) -> f64 {
-        let ln_u = self.unigram_ln_prob(ch, dict);
-        let u = ln_u.exp();
+        let m_ch = self.char_lm_meta(ch, dict);
+        let u_kn = m_ch.ln_kn_u.exp();
 
         let (base_ln, matched_ngram) = match prev1 {
             ContextToken::Zh(c1) => {
+                let m_c1 = self.char_lm_meta(c1, dict);
+                let bo_u = if self.has_kn_meta {
+                    0.60 * m_ch.ln_kn_u + 0.40 * m_ch.ln_true_u
+                } else {
+                    m_ch.ln_kn_u
+                };
+                let bo_ln = m_c1.ln_bow1 + bo_u;
                 if let ContextToken::Zh(c0) = prev2 {
                     if let Some(&ln_t) = self.trigrams.get(&(c0, c1, ch)) {
-                        let t = ln_t.exp();
-                        let b = self
-                            .bigrams
-                            .get(&(c1, ch))
-                            .map(|&v| v.exp())
-                            .unwrap_or(u);
-                        ((0.80 * t + 0.18 * b + 0.02 * u).ln(), true)
+                        if self.has_kn_meta {
+                            let b = self.bigrams.get(&(c1, ch)).copied().unwrap_or(bo_ln).exp();
+                            ((0.88 * ln_t.exp() + 0.11 * b + 0.01 * u_kn).ln(), true)
+                        } else {
+                            let b = self
+                                .bigrams
+                                .get(&(c1, ch))
+                                .map(|&v| v.exp())
+                                .unwrap_or(u_kn);
+                            ((0.80 * ln_t.exp() + 0.18 * b + 0.02 * u_kn).ln(), true)
+                        }
                     } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
-                        let b = ln_b.exp();
-                        ((0.94 * b + 0.06 * u).ln(), true)
+                        if self.has_kn_meta {
+                            ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), true)
+                        } else {
+                            ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), true)
+                        }
                     } else {
-                        (ln_u - 1.35, false)
+                        (bo_ln, false)
                     }
                 } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
-                    let b = ln_b.exp();
-                    ((0.94 * b + 0.06 * u).ln(), true)
+                    if self.has_kn_meta {
+                        ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), true)
+                    } else {
+                        ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), true)
+                    }
                 } else {
-                    (ln_u - 1.35, false)
+                    (bo_ln, false)
                 }
             }
             ContextToken::En => {
                 // Hybrid skip-bigram across an English span: `[Zh(c0), En] -> Zh(ch)`!
                 if let ContextToken::Zh(c0) = prev2 {
                     if let Some(&ln_b) = self.bigrams.get(&(c0, ch)) {
-                        let b = ln_b.exp();
-                        ((0.30 * b + 0.70 * u).ln(), false)
+                        ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), false)
                     } else {
-                        (ln_u, false)
+                        (m_ch.ln_kn_u, false)
                     }
                 } else {
-                    (ln_u, false)
+                    (m_ch.ln_kn_u, false)
                 }
             }
-            ContextToken::Bos => (ln_u, false),
+            ContextToken::Bos => (m_ch.ln_bos_bi, false),
         };
 
         // Check 2..=5 char contiguous Chinese word suffixes ending at `ch`.
@@ -909,5 +1024,142 @@ W\t写个\t1.20
         );
         let exp_low_w = (0.94 * (-2.0_f64).exp() + 0.06 * (-5.0_f64).exp()).ln() + 1.20 * 0.75;
         assert!((s_low_w - exp_low_w).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_7col_kn_meta_parsing_backoff_bos_eos() {
+        let lm = ZhLm::from_tsv(
+            "\
+U\t写\t-6.5\t-7.2\t-0.90\t-5.1\t-3.4
+U\t文\t-6.0\t-6.8\t-1.10\t-5.8\t-3.9
+U\t件\t-7.4\t-8.2\t-0.75\t-7.9\t-2.2
+B\t文件\t-1.4
+T\t写文件\t-0.6
+T\t写木件\t-1.1
+",
+        );
+        let dict = TigerDict::from_yaml(
+            "...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n木\tmu\t100\n",
+        )
+        .expect("dict");
+
+        assert!(lm.has_kn_meta());
+        let meta_jian = lm.char_lm_meta('件', &dict);
+        assert!((meta_jian.ln_true_u - (-7.4)).abs() < 1e-12);
+        assert!((meta_jian.ln_kn_u - (-8.2)).abs() < 1e-12);
+        assert!((meta_jian.ln_bow1 - (-0.75)).abs() < 1e-12);
+        assert!((meta_jian.ln_bos_bi - (-7.9)).abs() < 1e-12);
+        assert!((meta_jian.ln_eos - (-2.2)).abs() < 1e-12);
+        assert!((lm.unigram_ln_prob('件', &dict) - (-7.4)).abs() < 1e-12);
+
+        // BOS uses ln_bos_bi
+        let bos_score = lm.score_zh_char(
+            '写',
+            ContextToken::Bos,
+            ContextToken::Bos,
+            &['\0'; 4],
+            0,
+            &dict,
+        );
+        assert!((bos_score - (-5.1)).abs() < 1e-12);
+
+        // Unobserved bigram backoff uses m_c1.ln_bow1 + (0.60 * ln_kn_u + 0.40 * ln_true_u)
+        let bo_score = lm.score_zh_char(
+            '文',
+            ContextToken::Bos,
+            ContextToken::Zh('写'),
+            &['写', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        let expected_bo = -0.90 + (0.60 * -6.8 + 0.40 * -6.0);
+        assert!((bo_score - expected_bo).abs() < 1e-12);
+
+        // Observed bigram under KN uses 0.98 * b + 0.02 * u_kn
+        let bi_score = lm.score_zh_char(
+            '件',
+            ContextToken::Bos,
+            ContextToken::Zh('文'),
+            &['文', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        let exp_bi = (0.98 * (-1.4_f64).exp() + 0.02 * (-8.2_f64).exp()).ln();
+        assert!((bi_score - exp_bi).abs() < 1e-12);
+
+        // Observed trigram with observed bigram under KN uses 0.88 * t + 0.11 * b + 0.01 * u_kn
+        let tri_score = lm.score_zh_char(
+            '件',
+            ContextToken::Zh('写'),
+            ContextToken::Zh('文'),
+            &['写', '文', '\0', '\0'],
+            2,
+            &dict,
+        );
+        let exp_tri =
+            (0.88 * (-0.6_f64).exp() + 0.11 * (-1.4_f64).exp() + 0.01 * (-8.2_f64).exp()).ln();
+        assert!((tri_score - exp_tri).abs() < 1e-12);
+
+        // Observed trigram with UNOBSERVED bigram falls back to bo_ln = m_c1.ln_bow1 + m_ch.ln_kn_u
+        let m_mu = lm.char_lm_meta('木', &dict);
+        assert!((m_mu.ln_bow1 - 0.0).abs() < 1e-12);
+        let tri_unobs_bi = lm.score_zh_char(
+            '件',
+            ContextToken::Zh('写'),
+            ContextToken::Zh('木'),
+            &['写', '木', '\0', '\0'],
+            2,
+            &dict,
+        );
+        let bo_ln_mu_jian = m_mu.ln_bow1 + (0.60 * -8.2 + 0.40 * -7.4);
+        let exp_tri_unobs_bi =
+            (0.88 * (-1.1_f64).exp() + 0.11 * bo_ln_mu_jian.exp() + 0.01 * (-8.2_f64).exp()).ln();
+        assert!((tri_unobs_bi - exp_tri_unobs_bi).abs() < 1e-12);
+
+        // eos_ln_prob_3g returns ln_eos for in-vocab and -4.5 for OOV when has_kn_meta == true
+        assert!((lm.eos_ln_prob_3g('件', &dict) - (-2.2)).abs() < 1e-12);
+        assert!((lm.eos_ln_prob_3g('木', &dict) - (-4.5)).abs() < 1e-12);
+
+        // Legacy 3-col LM returns 0.0 for eos_ln_prob_3g
+        let legacy = ZhLm::from_tsv("U\t件\t-7.4\n");
+        assert!(!legacy.has_kn_meta());
+        assert!((legacy.eos_ln_prob_3g('件', &dict) - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_ingest_rime_phrase_dict_guards_bigrams_under_kn_meta() {
+        let rime_dict = "\
+---
+name: tigress_ci
+...
+测试词组\t500000
+";
+
+        // Under 7-col KN metadata: W is ingested (with upper clamp 1.92), synthetic bigrams are NOT.
+        let mut lm_kn = ZhLm::from_tsv("U\t测\t-6.0\t-7.0\t-1.0\t-6.0\t-3.0\n");
+        assert!(lm_kn.has_kn_meta());
+        lm_kn.ingest_rime_phrase_dict(rime_dict);
+        let key = ['测', '试', '词', '组', '\0'];
+        let w_kn = lm_kn.words_short.get(&key).copied().expect("W should be ingested");
+        assert!((w_kn - 1.92).abs() < 1e-12, "expected 1.92 clamp, got {w_kn}");
+        assert!(
+            !lm_kn.bigrams.contains_key(&('测', '试')),
+            "synthetic bigram must not be inserted when has_kn_meta is true"
+        );
+
+        // Under legacy 3-col metadata: both W and synthetic bigrams are ingested.
+        let mut lm_legacy = ZhLm::from_tsv("U\t测\t-6.0\n");
+        assert!(!lm_legacy.has_kn_meta());
+        lm_legacy.ingest_rime_phrase_dict(rime_dict);
+        let w_leg = lm_legacy
+            .words_short
+            .get(&key)
+            .copied()
+            .expect("W should be ingested");
+        assert!((w_leg - 1.92).abs() < 1e-12);
+        assert!(
+            lm_legacy.bigrams.contains_key(&('测', '试')),
+            "synthetic bigram should be inserted when has_kn_meta is false"
+        );
     }
 }

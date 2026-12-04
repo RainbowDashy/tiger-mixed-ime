@@ -2544,6 +2544,15 @@ fn run_beam_dp(
                 }
             }
         } else if chain_buf.len() >= 2 {
+            let ends_unlocked_complete_zh = chain_buf.last().is_some_and(|n| {
+                let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
+                edge.kind != SpanKind::IncompleteTail && edge.locked_rank.is_none()
+            });
+            if ends_unlocked_complete_zh {
+                if let ContextToken::Zh(last_ch) = node.tokens[1] {
+                    adj_score += 0.45 * lm.eos_ln_prob_3g(last_ch, dict);
+                }
+            }
             let mut zh_run: Vec<char> = Vec::with_capacity(chain_buf.len());
             for i in 0..chain_buf.len() {
                 let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);

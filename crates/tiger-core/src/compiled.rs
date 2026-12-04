@@ -4,15 +4,16 @@
 //! Format layout (little-endian):
 //! - Header (28 bytes):
 //!   - `[0..8]`   Magic: `b"TGRDCT01"`
-//!   - `[8..12]`  Version: `u32` (`1`)
+//!   - `[8..12]`  Version: `u32` (`2`)
 //!   - `[12..20]` Payload length in bytes: `u64`
 //!   - `[20..28]` FNV-1a 64-bit checksum of payload: `u64`
 //! - Payload:
 //!   1. `TigerDict` tables (`total_char_weight`, `char_count`, `code_entries`, `char_meta`,
 //!      `by_code`, `prefix_map`; `by_char` is reconstructed on load)
 //!   2. `EnglishLexicon` entries (trie + length buckets are rebuilt on load)
-//!   3. `ZhLm` tables (`phrase_count`, `unigrams`, `bigrams`, `trigrams`, `words_short`,
-//!      `x_left`, `x_right`; optional `FivegramLm` lives in its own `TCSKNM03` mmap file)
+//!   3. `ZhLm` tables (`phrase_count`, `has_kn_meta`, `char_meta`, `bigrams`, `trigrams`,
+//!      `words_short`, `x_left`, `x_right`; optional `FivegramLm` lives in its own `TCSKNM03`
+//!      mmap file)
 
 use std::collections::HashMap;
 use std::fs;
@@ -23,10 +24,10 @@ use tiger_types::SpanKind;
 
 use crate::dict::{CharMeta, DictEntry, PrefixCompletion, TigerDict};
 use crate::lexicon::{EnEntry, EnglishLexicon};
-use crate::lm::ZhLm;
+use crate::lm::{CharLmMeta, ZhLm};
 
 pub const MAGIC: &[u8; 8] = b"TGRDCT01";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const HEADER_SIZE: usize = 28;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -566,8 +567,20 @@ fn decode_char_f64_map(r: &mut BinReader<'_>) -> Result<HashMap<char, f64>, Stri
 
 fn encode_lm(buf: &mut Vec<u8>, lm: &ZhLm) -> Result<(), String> {
     write_u64(buf, lm.phrase_count as u64);
+    write_bool(buf, lm.has_kn_meta());
 
-    encode_char_f64_map(buf, lm.unigrams(), "zh_unigrams count")?;
+    let mut char_meta: Vec<(char, CharLmMeta)> =
+        lm.char_meta_map().iter().map(|(&c, &m)| (c, m)).collect();
+    char_meta.sort_unstable_by_key(|(c, _)| *c);
+    write_len_u32(buf, char_meta.len(), "zh_char_meta count")?;
+    for (c, m) in char_meta {
+        write_char(buf, c);
+        write_f64(buf, m.ln_true_u);
+        write_f64(buf, m.ln_kn_u);
+        write_f64(buf, m.ln_bow1);
+        write_f64(buf, m.ln_bos_bi);
+        write_f64(buf, m.ln_eos);
+    }
 
     let mut bigrams: Vec<((char, char), f64)> =
         lm.bigrams().iter().map(|(&k, &v)| (k, v)).collect();
@@ -612,8 +625,28 @@ fn encode_lm(buf: &mut Vec<u8>, lm: &ZhLm) -> Result<(), String> {
 fn decode_lm(r: &mut BinReader<'_>) -> Result<ZhLm, String> {
     let phrase_count = usize::try_from(r.read_u64()?)
         .map_err(|_| "phrase_count exceeds usize::MAX".to_string())?;
+    let has_kn_meta = r.read_bool()?;
 
-    let unigrams = decode_char_f64_map(r)?;
+    let char_meta_len = r.read_u32()? as usize;
+    let mut char_meta = HashMap::with_capacity(char_meta_len);
+    for _ in 0..char_meta_len {
+        let c = r.read_char()?;
+        let ln_true_u = r.read_f64()?;
+        let ln_kn_u = r.read_f64()?;
+        let ln_bow1 = r.read_f64()?;
+        let ln_bos_bi = r.read_f64()?;
+        let ln_eos = r.read_f64()?;
+        char_meta.insert(
+            c,
+            CharLmMeta {
+                ln_true_u,
+                ln_kn_u,
+                ln_bow1,
+                ln_bos_bi,
+                ln_eos,
+            },
+        );
+    }
 
     let bigram_len = r.read_u32()? as usize;
     let mut bigrams = HashMap::with_capacity(bigram_len);
@@ -653,7 +686,8 @@ fn decode_lm(r: &mut BinReader<'_>) -> Result<ZhLm, String> {
     let x_right = decode_char_f64_map(r)?;
 
     Ok(ZhLm::from_compiled_parts(
-        unigrams,
+        char_meta,
+        has_kn_meta,
         bigrams,
         trigrams,
         words_short,
@@ -702,6 +736,19 @@ U\t的\t-3.2
 U\t写\t-7.3
 U\t代\t-6.8
 U\t码\t-7.8
+B\t代码\t-0.9
+T\t写代码\t-1.4
+W\t代码\t2.0
+W\t超级长词测试六字\t1.5
+X\tL\t写\t0.9
+X\tR\t的\t1.0
+";
+
+    const SAMPLE_LM_KN_TSV: &str = "\
+U\t的\t-3.2\t-4.1\t-0.85\t-5.5\t-2.1
+U\t写\t-7.3\t-8.0\t-1.15\t-6.2\t-3.8
+U\t代\t-6.8\t-7.6\t-0.95\t-6.9\t-4.2
+U\t码\t-7.8\t-8.4\t-1.25\t-8.1\t-2.9
 B\t代码\t-0.9
 T\t写代码\t-1.4
 W\t代码\t2.0
@@ -764,7 +811,9 @@ X\tR\t的\t1.0
         let typos = l2.typo_candidates("reivew", 3);
         assert_eq!(typos.first().map(|(e, _)| e.lower.as_str()), Some("review"));
 
-        // Verify ZhLm equivalence
+        // Verify ZhLm equivalence (3-col legacy)
+        assert!(!lm.has_kn_meta());
+        assert!(!lm2.has_kn_meta());
         assert_eq!(lm2.bigram_count, lm.bigram_count);
         assert_eq!(lm2.trigram_count, lm.trigram_count);
         assert_eq!(lm2.phrase_count, lm.phrase_count);
@@ -786,6 +835,7 @@ X\tR\t的\t1.0
             &d2,
         );
         assert!((s1 - s2).abs() < 1e-12);
+        assert!((lm.eos_ln_prob_3g('码', &dict) - lm2.eos_ln_prob_3g('码', &d2)).abs() < 1e-12);
         assert!(
             (lm2.cross_left_bonus(ContextToken::Zh('写'))
                 - lm.cross_left_bonus(ContextToken::Zh('写')))
@@ -798,6 +848,61 @@ X\tR\t的\t1.0
             .abs()
                 < 1e-12
         );
+
+        // Verify 7-col KN ZhLm round-trip parity (< 1e-12)
+        let lm_kn = ZhLm::from_tsv(SAMPLE_LM_KN_TSV);
+        assert!(lm_kn.has_kn_meta());
+        let kn_path = temp_path("roundtrip_kn");
+        write_compiled(&kn_path, &dict, &lexicon, &lm_kn).expect("write_compiled kn");
+        let (d_kn, _, lm_kn2) = load_compiled(&kn_path).expect("load_compiled kn");
+        let _ = fs::remove_file(&kn_path);
+
+        assert!(lm_kn2.has_kn_meta());
+        assert_eq!(lm_kn2.bigram_count, lm_kn.bigram_count);
+        assert_eq!(lm_kn2.trigram_count, lm_kn.trigram_count);
+        assert_eq!(lm_kn2.phrase_count, lm_kn.phrase_count);
+        for ch in ['的', '写', '代', '码', '不'] {
+            let m1 = lm_kn.char_lm_meta(ch, &dict);
+            let m2 = lm_kn2.char_lm_meta(ch, &d_kn);
+            assert!((m1.ln_true_u - m2.ln_true_u).abs() < 1e-12);
+            assert!((m1.ln_kn_u - m2.ln_kn_u).abs() < 1e-12);
+            assert!((m1.ln_bow1 - m2.ln_bow1).abs() < 1e-12);
+            assert!((m1.ln_bos_bi - m2.ln_bos_bi).abs() < 1e-12);
+            assert!((m1.ln_eos - m2.ln_eos).abs() < 1e-12);
+            assert!(
+                (lm_kn.eos_ln_prob_3g(ch, &dict) - lm_kn2.eos_ln_prob_3g(ch, &d_kn)).abs() < 1e-12
+            );
+        }
+        // BOS, observed trigram, observed bigram, and unobserved backoff parity
+        let cases = [
+            ('写', ContextToken::Bos, ContextToken::Bos, ['\0'; 4], 0u8),
+            (
+                '码',
+                ContextToken::Zh('写'),
+                ContextToken::Zh('代'),
+                ['写', '代', '\0', '\0'],
+                2u8,
+            ),
+            (
+                '码',
+                ContextToken::Bos,
+                ContextToken::Zh('代'),
+                ['代', '\0', '\0', '\0'],
+                1u8,
+            ),
+            (
+                '的',
+                ContextToken::Bos,
+                ContextToken::Zh('写'),
+                ['写', '\0', '\0', '\0'],
+                1u8,
+            ),
+        ];
+        for (ch, prev2, prev1, tail, tlen) in cases {
+            let a = lm_kn.score_zh_char(ch, prev2, prev1, &tail, tlen, &dict);
+            let b = lm_kn2.score_zh_char(ch, prev2, prev1, &tail, tlen, &d_kn);
+            assert!((a - b).abs() < 1e-12, "KN score mismatch for {ch}: {a} vs {b}");
+        }
 
         // Verify `cruise_only_prefix` bitflag round-trips through TGRDCT01 mmap
         let mut cruise_yaml = String::from("...\n");
