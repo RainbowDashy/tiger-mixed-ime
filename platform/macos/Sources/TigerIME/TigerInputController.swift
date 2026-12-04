@@ -123,7 +123,7 @@ final class TigerInputController: IMKInputController {
                 }
                 return false
             }
-            if keyCode == kVK_Space || keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter || keyCode == kVK_Escape {
+            if keyCode == kVK_Space || keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter || keyCode == kVK_Escape || keyCode == kVK_PageDown || keyCode == kVK_PageUp {
                 return false
             }
         }
@@ -170,12 +170,31 @@ final class TigerInputController: IMKInputController {
             return .backspace
         case kVK_Escape:
             return .escape
+        case kVK_PageDown:
+            return hasActivePreedit ? .pageNext : nil
+        case kVK_PageUp:
+            return hasActivePreedit ? .pagePrev : nil
         default:
             break
         }
 
         guard let chars = event.characters, chars.count == 1, let ch = chars.first else {
             return nil
+        }
+
+        // Candidate paging via `=` / `-` while composing (except inside verbatim/cap English spans).
+        if hasActivePreedit,
+           let mode = lastSnapshot?.mode,
+           mode != .verbatimSpan,
+           mode != .capSpan,
+           !event.modifierFlags.contains(.shift)
+        {
+            if ch == "=" {
+                return .pageNext
+            }
+            if ch == "-" {
+                return .pagePrev
+            }
         }
 
         // Select candidate #1..#8 when in active composition (except inside verbatim/cap English spans where digits are literal).

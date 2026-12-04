@@ -34,6 +34,18 @@ fn default_config_version() -> u32 {
     1
 }
 
+fn default_page_size() -> usize {
+    8
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
+fn default_habit_half_life_days() -> f64 {
+    45.0
+}
+
 /// Real-time tunable parameters exposed in the browser sandbox UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodeConfig {
@@ -91,6 +103,12 @@ pub struct DecodeConfig {
     /// Schema version for backward-compatible config migration.
     #[serde(default = "default_config_version")]
     pub config_version: u32,
+    /// Number of candidates displayed per page (default 8).
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    /// Exponential half-life in days for personal habit decay (0.0 disables decay, default 45.0).
+    #[serde(default = "default_habit_half_life_days")]
+    pub habit_half_life_days: f64,
 }
 
 impl Default for DecodeConfig {
@@ -119,6 +137,8 @@ impl Default for DecodeConfig {
             enable_post_filters: true,
             traditional_output: false,
             config_version: 1,
+            page_size: 8,
+            habit_half_life_days: 45.0,
         }
     }
 }
@@ -206,6 +226,9 @@ pub struct CandidateView {
     pub comment: Option<String>,
     /// Ordered spans composing this candidate.
     pub spans: Vec<SpanDebug>,
+    /// Number of raw active keys consumed by this candidate (for partial-prefix selection).
+    #[serde(default)]
+    pub consumed_keys: usize,
 }
 
 /// Current inline FSM input mode of the session.
@@ -255,8 +278,12 @@ pub enum KeyAction {
     Enter,
     /// Escape key (clears preedit buffer).
     Escape,
-    /// Select 1-based candidate index (`1..=9`) from candidate bar.
+    /// Select 1-based candidate index (`1..=9`) from current candidate page.
     SelectCandidate { index: usize },
+    /// Advance candidate bar to next page (`=` / `PageDown`).
+    PageNext,
+    /// Move candidate bar to previous page (`-` / `PageUp`).
+    PagePrev,
 }
 
 /// Outcome of processing a single `KeyAction` on a `Session`.
@@ -282,6 +309,12 @@ pub struct SessionSnapshot {
     pub last_event_note: String,
     /// Active configuration snapshot.
     pub config: DecodeConfig,
+    /// Current 0-based candidate page index.
+    #[serde(default)]
+    pub page_index: usize,
+    /// Total number of candidate pages available (`>= 1`).
+    #[serde(default = "default_one_usize")]
+    pub total_pages: usize,
 }
 
 /// Reverse lookup entry for a single Chinese character so users can check Tiger codes & root split in the UI.

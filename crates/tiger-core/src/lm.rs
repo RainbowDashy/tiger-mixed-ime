@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use crate::dict::TigerDict;
+pub use crate::fivegram::FivegramProbCache;
 use crate::fivegram::{FivegramLm, EOS_CP};
 
 /// Hybrid context token: a single Chinese char is `Zh(c)`, and an ENTIRE English span
@@ -198,18 +199,13 @@ impl ZhLm {
     }
 
     #[inline]
-    pub fn score_zh_5g(
+    fn apply_oov_compound_rescue(
         &self,
+        base: f64,
         ch: char,
-        h_cps: &[u32],
         zh_tail: &[char; 4],
         zh_tail_len: u8,
     ) -> f64 {
-        let base = if let Some(fg) = &self.fivegram {
-            fg.step_ln_prob(h_cps, ch as u32)
-        } else {
-            -8.0
-        };
         // OOV compound rescue: when the 5-gram has NO observed bigram for `(prev_c, ch)`
         // (e.g. modern IME/tech terms like `虎码`), check our 130k `words_short` lexicon!
         let tlen = (zh_tail_len as usize).min(4);
@@ -243,9 +239,64 @@ impl ZhLm {
     }
 
     #[inline]
+    pub fn score_zh_5g(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+    ) -> f64 {
+        let base = if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob(h_cps, ch as u32)
+        } else {
+            -8.0
+        };
+        self.apply_oov_compound_rescue(base, ch, zh_tail, zh_tail_len)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn step_ln_prob_cached(
+        &self,
+        h_cps: &[u32],
+        next_cp: u32,
+        cache: &mut FivegramProbCache,
+    ) -> f64 {
+        if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob_cached(h_cps, next_cp, cache)
+        } else {
+            -8.0
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn score_zh_5g_cached(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        cache: &mut FivegramProbCache,
+    ) -> f64 {
+        let base = self.step_ln_prob_cached(h_cps, ch as u32, cache);
+        self.apply_oov_compound_rescue(base, ch, zh_tail, zh_tail_len)
+    }
+
+    #[inline]
     pub fn eos_ln_prob_5g(&self, h_cps: &[u32]) -> f64 {
         if let Some(fg) = &self.fivegram {
             fg.step_ln_prob(h_cps, EOS_CP)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn eos_ln_prob_5g_cached(&self, h_cps: &[u32], cache: &mut FivegramProbCache) -> f64 {
+        if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob_cached(h_cps, EOS_CP, cache)
         } else {
             0.0
         }

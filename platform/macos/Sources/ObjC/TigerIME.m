@@ -210,6 +210,16 @@ static NSString *jsonEscape(NSString *str) {
         }
     }
 
+    NSInteger pageIndex = [snapshot[@"page_index"] integerValue];
+    NSInteger totalPages = [snapshot[@"total_pages"] integerValue];
+    if (totalPages > 1) {
+        NSString *pageStr = [NSString stringWithFormat:@"   %ld/%ld", (long)(pageIndex + 1), (long)totalPages];
+        [candsAttr appendAttributedString:[[NSAttributedString alloc] initWithString:pageStr attributes:@{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor tertiaryLabelColor],
+        }]];
+    }
+
     self.preeditLabel.attributedStringValue = preeditAttr;
     self.candidatesLabel.attributedStringValue = candsAttr;
 
@@ -247,6 +257,7 @@ static NSString *jsonEscape(NSString *str) {
 @interface TigerInputController : IMKInputController
 @property (nonatomic, assign) uint64_t sessionId;
 @property (nonatomic, assign) BOOL isComposing;
+@property (nonatomic, copy) NSString *currentMode;
 @end
 
 @implementation TigerInputController
@@ -263,6 +274,7 @@ static NSString *jsonEscape(NSString *str) {
             self.sessionId = tiger_session_create(eng, bundleId ? [bundleId UTF8String] : NULL);
         }
         self.isComposing = NO;
+        self.currentMode = @"idle";
     }
     return self;
 }
@@ -300,6 +312,7 @@ static NSString *jsonEscape(NSString *str) {
         }
     }
     self.isComposing = NO;
+    self.currentMode = @"idle";
     [[TigerCandidatePanel sharedPanel] hidePanel];
 }
 
@@ -320,6 +333,10 @@ static NSString *jsonEscape(NSString *str) {
             return self.isComposing ? @"{\"type\":\"backspace\"}" : nil;
         case 53: // Escape
             return self.isComposing ? @"{\"type\":\"escape\"}" : nil;
+        case 121: // PageDown
+            return self.isComposing ? @"{\"type\":\"page_next\"}" : nil;
+        case 116: // PageUp
+            return self.isComposing ? @"{\"type\":\"page_prev\"}" : nil;
         default:
             break;
     }
@@ -329,6 +346,17 @@ static NSString *jsonEscape(NSString *str) {
         return nil;
     }
     unichar ch = [chars characterAtIndex:0];
+
+    BOOL inVerbatimOrCap = [self.currentMode isEqualToString:@"verbatim_span"] ||
+                           [self.currentMode isEqualToString:@"cap_span"];
+    if (self.isComposing && !inVerbatimOrCap && !(mods & NSEventModifierFlagShift)) {
+        if (ch == '=') {
+            return @"{\"type\":\"page_next\"}";
+        }
+        if (ch == '-') {
+            return @"{\"type\":\"page_prev\"}";
+        }
+    }
 
     if (self.isComposing && ch >= '1' && ch <= '8') {
         return [NSString stringWithFormat:@"{\"type\":\"select_candidate\",\"index\":%d}", (int)(ch - '0')];
@@ -391,8 +419,10 @@ static NSString *jsonEscape(NSString *str) {
 
     NSArray *segments = snap[@"preedit_segments"];
     NSString *rawDisplay = snap[@"raw_display"] ?: @"";
+    NSString *mode = ([snap[@"mode"] isKindOfClass:[NSString class]]) ? snap[@"mode"] : @"idle";
     if (segments.count > 0 || rawDisplay.length > 0) {
         self.isComposing = YES;
+        self.currentMode = mode;
         NSMutableAttributedString *marked = [[NSMutableAttributedString alloc] init];
         if (segments.count > 0) {
             for (NSDictionary *seg in segments) {

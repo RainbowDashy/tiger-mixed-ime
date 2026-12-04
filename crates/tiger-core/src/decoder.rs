@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
     AppProfile, CandidateView, DecodeConfig, PreeditSegment, SpanDebug, SpanKind,
@@ -85,18 +85,25 @@ struct BeamHyp {
     spans: Vec<SpanRangeDebug>,
 }
 
-#[derive(Debug, Clone)]
-struct BeamNode {
+#[derive(Debug, Clone, Copy)]
+struct ArenaNode {
     score: f64,
+    path_hash: u64,
+    lm_score: f64,
+    cs_delta: f64,
+    user_delta: f64,
+    total_span_score: f64,
     tokens: [ContextToken; 2],
     zh_tail: [char; 4],
-    zh_tail_len: u8,
     fg_hist: [u32; 4],
+    prev_node: u32,
+    edge_pos: u32,
+    edge_idx: u32,
+    span_count: u16,
+    zh_tail_len: u8,
     fg_hist_len: u8,
-    prev_pos: usize,
-    prev_idx: usize,
-    last_span: Option<SpanRangeDebug>,
-    path_hash: u64,
+    is_tail: bool,
+    is_py_or_custom: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -206,15 +213,66 @@ struct FullCacheKey {
     extras_fp: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedSeg {
+    Verbatim {
+        raw: String,
+        len: usize,
+    },
+    Ident {
+        raw: String,
+        len: usize,
+    },
+    Cap {
+        raw: String,
+        explicit_close: bool,
+        len: usize,
+    },
+    Dual {
+        keys: String,
+        locks: Vec<Option<usize>>,
+    },
+    Pinyin {
+        raw: String,
+        locked_rank: Option<usize>,
+        len: usize,
+    },
+    Symbol {
+        trigger: String,
+        len: usize,
+    },
+}
+
+impl CachedSeg {
+    fn key_len(&self) -> usize {
+        match self {
+            CachedSeg::Verbatim { len, .. }
+            | CachedSeg::Ident { len, .. }
+            | CachedSeg::Cap { len, .. }
+            | CachedSeg::Pinyin { len, .. }
+            | CachedSeg::Symbol { len, .. } => *len,
+            CachedSeg::Dual { keys, .. } => keys.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PrefixBeamState {
-    raw_keys: String,
-    locks: Vec<Option<usize>>,
+    segments: Vec<CachedSeg>,
+    total_keys: usize,
     config_fp: u64,
     history_tail: String,
     frozen: Vec<FrozenConstraint>,
     extras_fp: u64,
-    dp_prefix: Vec<Vec<BeamNode>>,
+    edges_by_start: Vec<Vec<CandidateEdge>>,
+    arena: Vec<ArenaNode>,
+    dp_ranges: Vec<(u32, u32)>,
+}
+
+struct PrefixReuse<'a> {
+    arena: &'a [ArenaNode],
+    dp_ranges: &'a [(u32, u32)],
+    common_keys: usize,
 }
 
 /// Incremental prefix & exact-match decode cache for `Session`.
@@ -223,6 +281,8 @@ pub struct IncrementalDecodeCache {
     last_full_key: Option<FullCacheKey>,
     last_output: Option<DecodeOutput>,
     prefix_state: Option<PrefixBeamState>,
+    #[cfg(test)]
+    last_prefix_reused_keys: usize,
 }
 
 impl IncrementalDecodeCache {
@@ -234,6 +294,10 @@ impl IncrementalDecodeCache {
         self.last_full_key = None;
         self.last_output = None;
         self.prefix_state = None;
+        #[cfg(test)]
+        {
+            self.last_prefix_reused_keys = 0;
+        }
     }
 
     #[allow(dead_code)]
@@ -245,9 +309,138 @@ impl IncrementalDecodeCache {
     pub fn last_cached_key_len(&self) -> usize {
         self.prefix_state
             .as_ref()
-            .map(|p| p.raw_keys.len())
+            .map(|p| p.total_keys)
             .unwrap_or(0)
     }
+
+    #[cfg(test)]
+    fn last_prefix_reused_keys(&self) -> usize {
+        self.last_prefix_reused_keys
+    }
+}
+
+fn normalize_non_empty_segments(segments: &[LatticeSegment]) -> Vec<CachedSeg> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            LatticeSegment::Verbatim { raw, .. } => {
+                let len = raw.chars().count();
+                if len > 0 {
+                    out.push(CachedSeg::Verbatim {
+                        raw: raw.clone(),
+                        len,
+                    });
+                }
+            }
+            LatticeSegment::Ident { raw } => {
+                let len = raw.chars().count();
+                if len > 0 {
+                    out.push(CachedSeg::Ident {
+                        raw: raw.clone(),
+                        len,
+                    });
+                }
+            }
+            LatticeSegment::Cap {
+                raw,
+                explicit_close,
+            } => {
+                let len = raw.chars().count();
+                if len > 0 {
+                    out.push(CachedSeg::Cap {
+                        raw: raw.clone(),
+                        explicit_close: *explicit_close,
+                        len,
+                    });
+                }
+            }
+            LatticeSegment::Dual { keys, locks } => {
+                if !keys.is_empty() {
+                    out.push(CachedSeg::Dual {
+                        keys: keys.clone(),
+                        locks: locks.clone(),
+                    });
+                }
+            }
+            LatticeSegment::Pinyin {
+                raw, locked_rank, ..
+            } => {
+                let len = raw.chars().count();
+                if len > 0 {
+                    out.push(CachedSeg::Pinyin {
+                        raw: raw.clone(),
+                        locked_rank: *locked_rank,
+                        len,
+                    });
+                }
+            }
+            LatticeSegment::Symbol { trigger } => {
+                let len = trigger.chars().count();
+                if len > 0 {
+                    out.push(CachedSeg::Symbol {
+                        trigger: trigger.clone(),
+                        len,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_common_prefix_keys(
+    prev: &[CachedSeg],
+    prev_total: usize,
+    cur: &[CachedSeg],
+    cur_total: usize,
+) -> usize {
+    let mut offset = 0usize;
+    for (p, c) in prev.iter().zip(cur.iter()) {
+        if p == c {
+            let len = p.key_len();
+            if let CachedSeg::Cap {
+                explicit_close: false,
+                ..
+            } = p
+            {
+                let prev_at_end = offset + len == prev_total;
+                let cur_at_end = offset + len == cur_total;
+                if prev_at_end != cur_at_end {
+                    break;
+                }
+            }
+            offset += len;
+        } else if let (
+            CachedSeg::Dual {
+                keys: pk,
+                locks: pl,
+            },
+            CachedSeg::Dual {
+                keys: ck,
+                locks: cl,
+            },
+        ) = (p, c)
+        {
+            let max_k = pk.len().min(ck.len());
+            let mut common = 0usize;
+            if pl.first() == cl.first() {
+                for i in 0..max_k {
+                    if pk.as_bytes()[i] != ck.as_bytes()[i] {
+                        break;
+                    }
+                    if pl.get(i + 1) != cl.get(i + 1) {
+                        break;
+                    }
+                    common = i + 1;
+                }
+            }
+            offset += common;
+            break;
+        } else {
+            break;
+        }
+    }
+    offset
 }
 
 fn fnv_u64(mut h: u64, v: u64) -> u64 {
@@ -527,8 +720,77 @@ pub fn decode_lattice_with_extras(
     let allow_single1 = total_keys == 1 && non_empty_seg_count == 1 && !has_quotes_or_locks;
     let max_tiger_per_slot = 20usize;
 
-    // Build outgoing edge list indexed by global start position `0..total_keys`.
-    let mut edges_by_start: Vec<Vec<CandidateEdge>> = vec![Vec::new(); total_keys];
+    // Validate which `prev_frozen` constraints still hold on `0..horizon` (and respect no lock conflict).
+    let active_frozen: Vec<FrozenConstraint> = prev_frozen
+        .iter()
+        .take_while(|fc| fc.raw_end <= total_keys)
+        .cloned()
+        .collect();
+
+    let can_cache_prefix = total_keys >= 2 && cache.is_some() && extras_fp_opt.is_some();
+    let cur_cached_segs = if can_cache_prefix {
+        normalize_non_empty_segments(segments)
+    } else {
+        Vec::new()
+    };
+
+    // Check if we can reuse cached edges & beam DP prefix states (append, backspace, or multi-segment).
+    let reused_prefix: Option<PrefixReuse<'_>> =
+        match (cache.as_deref(), extras_fp_opt) {
+            (Some(c), Some(extras_fp)) if total_keys >= 2 => {
+                c.prefix_state.as_ref().and_then(|ps| {
+                    if ps.total_keys >= 2
+                        && ps.config_fp == config_fp
+                        && ps.history_tail == history_tail
+                        && ps.extras_fp == extras_fp
+                        && ps.frozen == active_frozen
+                    {
+                        let common_keys = compute_common_prefix_keys(
+                            &ps.segments,
+                            ps.total_keys,
+                            &cur_cached_segs,
+                            total_keys,
+                        );
+                        if common_keys > 0 && common_keys < ps.dp_ranges.len() {
+                            Some(PrefixReuse {
+                                arena: &ps.arena,
+                                dp_ranges: &ps.dp_ranges,
+                                common_keys,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+    let reused_edge_keys = reused_prefix.as_ref().map(|r| r.common_keys).unwrap_or(0);
+
+    // Build outgoing edge list indexed by global start position `0..total_keys`,
+    // reusing cached edges for untouched prefix positions `0..reused_edge_keys`.
+    let mut edges_by_start: Vec<Vec<CandidateEdge>> = if reused_edge_keys > 0 {
+        let cached_edges = &cache
+            .as_deref()
+            .and_then(|c| c.prefix_state.as_ref())
+            .expect("reused_prefix guarantees prefix_state")
+            .edges_by_start;
+        let mut ebs: Vec<Vec<CandidateEdge>> = Vec::with_capacity(total_keys);
+        for pos in 0..reused_edge_keys {
+            let src = &cached_edges[pos];
+            let keep = src
+                .iter()
+                .take_while(|e| e.raw_end <= reused_edge_keys)
+                .count();
+            ebs.push(src[..keep].to_vec());
+        }
+        ebs.resize_with(total_keys, Vec::new);
+        ebs
+    } else {
+        vec![Vec::new(); total_keys]
+    };
     let mut tail_edges_by_start: Vec<Vec<CandidateEdge>> = vec![Vec::new(); total_keys];
     let mut cursor = 0usize;
 
@@ -537,6 +799,10 @@ pub fn decode_lattice_with_extras(
             LatticeSegment::Verbatim { raw, .. } => {
                 let len = raw.chars().count();
                 if len == 0 {
+                    continue;
+                }
+                if cursor + len <= reused_edge_keys {
+                    cursor += len;
                     continue;
                 }
                 let char_equiv = (len as f64 / 2.6) * config.char_reward;
@@ -561,6 +827,10 @@ pub fn decode_lattice_with_extras(
             LatticeSegment::Ident { raw } => {
                 let len = raw.chars().count();
                 if len == 0 {
+                    continue;
+                }
+                if cursor + len <= reused_edge_keys {
+                    cursor += len;
                     continue;
                 }
                 let char_equiv = (len as f64 / 2.6) * config.char_reward;
@@ -589,6 +859,32 @@ pub fn decode_lattice_with_extras(
                 let chars: Vec<char> = raw.chars().collect();
                 let len = chars.len();
                 if len == 0 {
+                    continue;
+                }
+                if cursor + len <= reused_edge_keys {
+                    // Non-explicit Cap at buffer end never matches across different end states;
+                    // if it matched at buffer end on exact length, populate tail edges if needed.
+                    if !*explicit_close && cursor + len == total_keys {
+                        let mut hard_len = 1usize;
+                        for (i, &c) in chars.iter().enumerate() {
+                            if !c.is_ascii_lowercase() {
+                                hard_len = i + 1;
+                            }
+                        }
+                        if hard_len < len {
+                            let tail_str: String = chars[hard_len..len].iter().collect();
+                            let empty_locks = vec![None; tail_str.len() + 1];
+                            populate_dual_tail_edges(
+                                &tail_str,
+                                &empty_locks,
+                                cursor + hard_len,
+                                total_keys,
+                                dict,
+                                &mut tail_edges_by_start,
+                            );
+                        }
+                    }
+                    cursor += len;
                     continue;
                 }
                 if *explicit_close {
@@ -718,6 +1014,7 @@ pub fn decode_lattice_with_extras(
                             &empty_locks,
                             cursor + hard_len,
                             total_keys,
+                            1,
                             false,
                             max_tiger_per_slot,
                             lm.has_fivegram(),
@@ -738,11 +1035,31 @@ pub fn decode_lattice_with_extras(
                 if len == 0 {
                     continue;
                 }
+                if cursor + len <= reused_edge_keys {
+                    if cursor + len == total_keys {
+                        populate_dual_tail_edges(
+                            keys,
+                            locks,
+                            cursor,
+                            total_keys,
+                            dict,
+                            &mut tail_edges_by_start,
+                        );
+                    }
+                    cursor += len;
+                    continue;
+                }
+                let min_end = if cursor < reused_edge_keys {
+                    (reused_edge_keys - cursor) + 1
+                } else {
+                    1
+                };
                 populate_dual_edges(
                     keys,
                     locks,
                     cursor,
                     total_keys,
+                    min_end,
                     allow_single1,
                     max_tiger_per_slot,
                     lm.has_fivegram(),
@@ -761,6 +1078,10 @@ pub fn decode_lattice_with_extras(
             } => {
                 let len = raw.chars().count();
                 if len == 0 {
+                    continue;
+                }
+                if cursor + len <= reused_edge_keys {
+                    cursor += len;
                     continue;
                 }
                 let char_equiv = (len as f64 / 2.6) * config.char_reward;
@@ -837,6 +1158,10 @@ pub fn decode_lattice_with_extras(
                 if len == 0 {
                     continue;
                 }
+                if cursor + len <= reused_edge_keys {
+                    cursor += len;
+                    continue;
+                }
                 let char_equiv = (len as f64 / 2.6) * config.char_reward;
                 edges_by_start[cursor].push(CandidateEdge {
                     raw_start: cursor,
@@ -858,40 +1183,14 @@ pub fn decode_lattice_with_extras(
         }
     }
 
-    // Validate which `prev_frozen` constraints still hold on `0..horizon` (and respect no lock conflict).
-    let active_frozen: Vec<FrozenConstraint> = prev_frozen
-        .iter()
-        .take_while(|fc| fc.raw_end <= total_keys)
-        .cloned()
-        .collect();
+    let max_returned_cands =
+        if segments.len() == 1 && matches!(segments[0], LatticeSegment::Pinyin { .. }) {
+            9
+        } else {
+            8
+        };
 
-    // Check if we can reuse cached beam DP prefix states for an incremental single-Dual append.
-    let single_dual_info = match segments {
-        [LatticeSegment::Dual { keys, locks }] if keys.len() >= 2 => Some((keys.as_str(), locks.as_slice())),
-        _ => None,
-    };
-    let reused_prefix: Option<&[Vec<BeamNode>]> = match (cache.as_deref(), single_dual_info, extras_fp_opt) {
-        (Some(c), Some((keys, locks)), Some(extras_fp)) => c.prefix_state.as_ref().and_then(|ps| {
-            let prev_len = ps.raw_keys.len();
-            if prev_len >= 2
-                && keys.len() > prev_len
-                && keys.starts_with(&ps.raw_keys)
-                && locks.len() > prev_len
-                && locks[..=prev_len] == ps.locks[..=prev_len]
-                && ps.config_fp == config_fp
-                && ps.history_tail == history_tail
-                && ps.extras_fp == extras_fp
-                && ps.frozen == active_frozen
-            {
-                Some(ps.dp_prefix.as_slice())
-            } else {
-                None
-            }
-        }),
-        _ => None,
-    };
-
-    let (mut result_hyps, mut dp_snapshot) = run_beam_dp(
+    let (mut unique_hyps, mut dp_snapshot) = run_beam_dp(
         total_keys,
         committed_history,
         &active_frozen,
@@ -903,11 +1202,12 @@ pub fn decode_lattice_with_extras(
         &edges_by_start,
         &tail_edges_by_start,
         reused_prefix,
-        single_dual_info.is_some() && cache.is_some() && extras_fp_opt.is_some(),
+        can_cache_prefix,
+        max_returned_cands,
     );
 
     // Safety fallback: if a stale frozen constraint became unreachable due to mid-sentence edits, retry unconstrained.
-    let used_frozen = if result_hyps.is_empty() && !active_frozen.is_empty() {
+    let used_frozen = if unique_hyps.is_empty() && !active_frozen.is_empty() {
         let (hyps2, snap2) = run_beam_dp(
             total_keys,
             committed_history,
@@ -920,36 +1220,15 @@ pub fn decode_lattice_with_extras(
             &edges_by_start,
             &tail_edges_by_start,
             None,
-            single_dual_info.is_some() && cache.is_some() && extras_fp_opt.is_some(),
+            can_cache_prefix,
+            max_returned_cands,
         );
-        result_hyps = hyps2;
+        unique_hyps = hyps2;
         dp_snapshot = snap2;
         Vec::new()
     } else {
         active_frozen
     };
-
-    let max_returned_cands =
-        if segments.len() == 1 && matches!(segments[0], LatticeSegment::Pinyin { .. }) {
-            9
-        } else {
-            8
-        };
-
-    // Deduplicate identical final surface strings while preserving highest-scoring path.
-    let mut unique_hyps: Vec<BeamHyp> = Vec::new();
-    for hyp in result_hyps {
-        let rendered = render_spans_text(&hyp.spans, config.pangu_spacing);
-        if !unique_hyps
-            .iter()
-            .any(|h| render_spans_text(&h.spans, config.pangu_spacing) == rendered)
-        {
-            unique_hyps.push(hyp);
-            if unique_hyps.len() >= max_returned_cands {
-                break;
-            }
-        }
-    }
 
     // Update Chime-style Freeze Horizon:
     // Any prefix span on `unique_hyps[0]` ending at `<= total_keys.saturating_sub(config.freeze_horizon_keys)`
@@ -1097,7 +1376,65 @@ pub fn decode_lattice_with_extras(
         });
     }
 
-    let candidates: Vec<CandidateView> = unique_hyps
+    let has_open_special_mode = trailing_empty_verbatim
+        || trailing_empty_pinyin
+        || segments.iter().any(|seg| {
+            matches!(
+                seg,
+                LatticeSegment::Verbatim { is_open: true, .. }
+                    | LatticeSegment::Pinyin { is_open: true, .. }
+                    | LatticeSegment::Symbol { .. }
+            )
+        });
+
+    let mut partial_candidates: Vec<CandidateView> = Vec::new();
+    if total_keys >= 4 && !has_open_special_mode {
+        if let Some(best) = unique_hyps.first() {
+            if best.spans.len() >= 2 {
+                let min_full_score = unique_hyps
+                    .last()
+                    .map(|h| h.score)
+                    .unwrap_or(best.score);
+                let mut seen_texts: HashSet<String> = unique_hyps
+                    .iter()
+                    .map(|h| render_spans_text(&h.spans, config.pangu_spacing))
+                    .collect();
+                for prefix_span_count in 1..best.spans.len() {
+                    if partial_candidates.len() >= 3 {
+                        break;
+                    }
+                    let prefix_slice = &best.spans[..prefix_span_count];
+                    if prefix_slice
+                        .last()
+                        .is_some_and(|sp| sp.debug.kind == SpanKind::IncompleteTail)
+                    {
+                        continue;
+                    }
+                    let consumed_keys = prefix_slice.last().map(|sp| sp.raw_end).unwrap_or(0);
+                    if consumed_keys == 0 || consumed_keys >= total_keys {
+                        continue;
+                    }
+                    let text = render_spans_text(prefix_slice, config.pangu_spacing);
+                    if text.is_empty() || !seen_texts.insert(text.clone()) {
+                        continue;
+                    }
+                    let spans: Vec<SpanDebug> =
+                        prefix_slice.iter().map(|s| s.debug.clone()).collect();
+                    let score = min_full_score - 1.0 - (partial_candidates.len() as f64) * 0.1;
+                    partial_candidates.push(CandidateView {
+                        text,
+                        score,
+                        confidence: 0.0,
+                        comment: Some("前段上屏".to_string()),
+                        spans,
+                        consumed_keys,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<CandidateView> = unique_hyps
         .into_iter()
         .map(|h| {
             let text = render_spans_text(&h.spans, config.pangu_spacing);
@@ -1133,9 +1470,11 @@ pub fn decode_lattice_with_extras(
                 confidence,
                 comment,
                 spans,
+                consumed_keys: total_keys,
             }
         })
         .collect();
+    candidates.extend(partial_candidates);
 
     let candidates = crate::filter::apply_post_filters(candidates, config);
 
@@ -1148,18 +1487,24 @@ pub fn decode_lattice_with_extras(
     };
 
     if let Some(c) = cache {
+        #[cfg(test)]
+        {
+            c.last_prefix_reused_keys = reused_edge_keys;
+        }
         if let (Some(full_key), Some(extras_fp)) = (full_key_opt, extras_fp_opt) {
             c.last_full_key = Some(full_key);
             c.last_output = Some(output.clone());
-            if let (Some((keys, locks)), Some(dp_prefix)) = (single_dual_info, dp_snapshot) {
+            if let Some((arena, dp_ranges)) = dp_snapshot {
                 c.prefix_state = Some(PrefixBeamState {
-                    raw_keys: keys.to_string(),
-                    locks: locks.to_vec(),
+                    segments: cur_cached_segs,
+                    total_keys,
                     config_fp,
                     history_tail,
                     frozen: used_frozen,
                     extras_fp,
-                    dp_prefix,
+                    edges_by_start,
+                    arena,
+                    dp_ranges,
                 });
             } else {
                 c.prefix_state = None;
@@ -1215,6 +1560,7 @@ fn decode_symbol_trigger(
                 annotation: None,
                 total_span_score: 0.0,
             }],
+            consumed_keys: active_key_count,
         }]
     } else {
         let sum_exp: f64 = (0..syms.len())
@@ -1261,6 +1607,7 @@ fn decode_symbol_trigger(
                         annotation: Some(label),
                         total_span_score: score,
                     }],
+                    consumed_keys: active_key_count,
                 }
             })
             .collect()
@@ -1281,6 +1628,7 @@ fn populate_dual_edges(
     locks: &[Option<usize>],
     base_offset: usize,
     total_keys: usize,
+    min_end: usize,
     allow_single1: bool,
     max_tiger_per_slot: usize,
     has_fivegram: bool,
@@ -1299,7 +1647,11 @@ fn populate_dual_edges(
 
     for start in 0..n {
         let max_end = (start + 24).min(n);
-        for end in (start + 1)..=max_end {
+        let end_lo = (start + 1).max(min_end);
+        if end_lo > max_end {
+            continue;
+        }
+        for end in end_lo..=max_end {
             // Forbidden to jump across an interior `;` rank-lock boundary!
             if ((start + 1)..end).any(|mid| locks.get(mid).and_then(|x| *x).is_some()) {
                 break;
@@ -1598,44 +1950,63 @@ fn populate_dual_edges(
     // Populate `IncompleteTail` edges ONLY at the very end of the entire buffer (`base_offset + n == total_keys`)
     // for trailing `1..=3` unfinished keys (provided no interior lock is crossed).
     if base_offset + n == total_keys {
-        for tail_len in 1..=3usize.min(n) {
-            let start = n - tail_len;
-            if ((start + 1)..n).any(|mid| locks.get(mid).and_then(|x| *x).is_some()) {
-                continue;
-            }
-            let slice = &keys[start..n];
-            let g_start = base_offset + start;
+        populate_dual_tail_edges(
+            keys,
+            locks,
+            base_offset,
+            total_keys,
+            dict,
+            tail_edges_by_start,
+        );
+    }
+}
 
-            // Prefix-predicted completion if a >=2 Tiger code starts with `slice`, plus raw tail fallback.
-            if let Some(pref) = dict.best_prefix_completion(slice) {
-                let score = -9.5 * (tail_len as f64);
-                tail_edges_by_start[g_start].push(CandidateEdge {
-                    raw_start: g_start,
-                    raw_end: total_keys,
-                    raw_code: slice.to_string(),
-                    surface: pref.ch.to_string(),
-                    kind: SpanKind::IncompleteTail,
-                    dict_rank: 1,
-                    locked_rank: None,
-                    intrinsic_score: score,
-                    annotation: None,
-                    payload: EdgePayload::Tail { score },
-                });
-            }
-            let raw_score = -10.2 * (tail_len as f64);
+fn populate_dual_tail_edges(
+    keys: &str,
+    locks: &[Option<usize>],
+    base_offset: usize,
+    total_keys: usize,
+    dict: &TigerDict,
+    tail_edges_by_start: &mut [Vec<CandidateEdge>],
+) {
+    let n = keys.len();
+    for tail_len in 1..=3usize.min(n) {
+        let start = n - tail_len;
+        if ((start + 1)..n).any(|mid| locks.get(mid).and_then(|x| *x).is_some()) {
+            continue;
+        }
+        let slice = &keys[start..n];
+        let g_start = base_offset + start;
+
+        // Prefix-predicted completion if a >=2 Tiger code starts with `slice`, plus raw tail fallback.
+        if let Some(pref) = dict.best_prefix_completion(slice) {
+            let score = -9.5 * (tail_len as f64);
             tail_edges_by_start[g_start].push(CandidateEdge {
                 raw_start: g_start,
                 raw_end: total_keys,
                 raw_code: slice.to_string(),
-                surface: slice.to_string(),
+                surface: pref.ch.to_string(),
                 kind: SpanKind::IncompleteTail,
                 dict_rank: 1,
                 locked_rank: None,
-                intrinsic_score: raw_score,
+                intrinsic_score: score,
                 annotation: None,
-                payload: EdgePayload::Tail { score: raw_score },
+                payload: EdgePayload::Tail { score },
             });
         }
+        let raw_score = -10.2 * (tail_len as f64);
+        tail_edges_by_start[g_start].push(CandidateEdge {
+            raw_start: g_start,
+            raw_end: total_keys,
+            raw_code: slice.to_string(),
+            surface: slice.to_string(),
+            kind: SpanKind::IncompleteTail,
+            dict_rank: 1,
+            locked_rank: None,
+            intrinsic_score: raw_score,
+            annotation: None,
+            payload: EdgePayload::Tail { score: raw_score },
+        });
     }
 }
 
@@ -1687,6 +2058,38 @@ fn compute_en_auto_terms(
     (lm_base, cs_base, char_equiv)
 }
 
+#[inline]
+fn edge_for_node<'a>(
+    node: &ArenaNode,
+    edges_by_start: &'a [Vec<CandidateEdge>],
+    tail_edges_by_start: &'a [Vec<CandidateEdge>],
+) -> &'a CandidateEdge {
+    if node.is_tail {
+        &tail_edges_by_start[node.edge_pos as usize][node.edge_idx as usize]
+    } else {
+        &edges_by_start[node.edge_pos as usize][node.edge_idx as usize]
+    }
+}
+
+#[inline]
+fn bridge_fivegram_hist(fg_hist: &[u32; 4], fg_hist_len: u8) -> ([u32; 4], u8) {
+    let mut non_bos = [0u32; 4];
+    let mut non_bos_len = 0usize;
+    for &cp in &fg_hist[..fg_hist_len as usize] {
+        if cp != BOS_CP {
+            non_bos[non_bos_len] = cp;
+            non_bos_len += 1;
+        }
+    }
+    let mut bridged = [0u32; 4];
+    let take = non_bos_len.min(2);
+    let start = non_bos_len - take;
+    for i in 0..take {
+        bridged[i] = non_bos[start + i];
+    }
+    (bridged, take as u8)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_beam_dp(
     total_keys: usize,
@@ -1699,15 +2102,17 @@ fn run_beam_dp(
     extras: &ExtraScoringContext<'_>,
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
-    reused_prefix: Option<&[Vec<BeamNode>]>,
+    reused_prefix: Option<PrefixReuse<'_>>,
     capture_prefix_snapshot: bool,
-) -> (Vec<BeamHyp>, Option<Vec<Vec<BeamNode>>>) {
+    max_returned_cands: usize,
+) -> (Vec<BeamHyp>, Option<(Vec<ArenaNode>, Vec<(u32, u32)>)>) {
     let has_fg = lm.has_fivegram();
     let beam_width = if has_fg {
         config.beam_width.max(64)
     } else {
         config.beam_width.max(12)
     };
+    let final_beam_width = beam_width.max(24);
     let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
     let history_last_cjk = committed_history.chars().rev().find(|&c| is_cjk_char(c));
 
@@ -1731,120 +2136,200 @@ fn run_beam_dp(
         }
     };
 
-    let mut dp: Vec<Vec<BeamNode>> = vec![Vec::new(); total_keys + 1];
-    let reused_len = if let Some(prefix_dp) = reused_prefix {
-        let plen = prefix_dp.len().saturating_sub(1);
-        if plen > 0 && plen < total_keys {
-            for i in 0..=plen {
-                dp[i] = prefix_dp[i].clone();
-            }
-            plen
+    let mut arena: Vec<ArenaNode>;
+    let mut dp_ranges: Vec<(u32, u32)> = vec![(0, 0); total_keys + 1];
+    let reused_len = if let Some(prefix) = reused_prefix {
+        // On pure backspace (`common_keys == total_keys`), reuse `0..=total_keys` directly
+        // when `beam_width >= final_beam_width`; otherwise re-expand only the final position.
+        let effective_reuse = if prefix.common_keys == total_keys && beam_width < final_beam_width {
+            total_keys.saturating_sub(1)
         } else {
+            prefix.common_keys.min(total_keys)
+        };
+        if effective_reuse > 0 && effective_reuse < prefix.dp_ranges.len() {
+            let arena_end = prefix.dp_ranges[..=effective_reuse]
+                .iter()
+                .map(|&(_, end)| end as usize)
+                .max()
+                .unwrap_or(0);
+            arena = Vec::with_capacity(
+                arena_end + (total_keys.saturating_sub(effective_reuse) + 1) * beam_width,
+            );
+            arena.extend_from_slice(&prefix.arena[..arena_end]);
+            dp_ranges[..=effective_reuse].copy_from_slice(&prefix.dp_ranges[..=effective_reuse]);
+            effective_reuse
+        } else {
+            arena = Vec::with_capacity((total_keys + 1) * beam_width.min(64));
             0
         }
     } else {
+        arena = Vec::with_capacity((total_keys + 1) * beam_width.min(64));
         0
     };
 
     if reused_len == 0 {
-        dp[0].push(BeamNode {
+        arena.push(ArenaNode {
             score: 0.0,
+            path_hash: 0xcbf29ce484222325,
+            lm_score: 0.0,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            total_span_score: 0.0,
             tokens: seed_tokens,
             zh_tail: seed_tail,
-            zh_tail_len: seed_tail_len,
             fg_hist: init_fg,
+            prev_node: u32::MAX,
+            edge_pos: u32::MAX,
+            edge_idx: 0,
+            span_count: 0,
+            zh_tail_len: seed_tail_len,
             fg_hist_len: init_fg_len,
-            prev_pos: 0,
-            prev_idx: usize::MAX,
-            last_span: None,
-            path_hash: 0xcbf29ce484222325,
+            is_tail: false,
+            is_py_or_custom: false,
         });
+        dp_ranges[0] = (0, 1);
     }
 
     let frozen_end = frozen.last().map(|fc| fc.raw_end).unwrap_or(0);
+    let mut buckets: Vec<Vec<ArenaNode>> = vec![Vec::new(); total_keys + 1];
+    let mut state_counts: HashMap<([ContextToken; 2], u32), u8> = HashMap::with_capacity(beam_width * 2);
+    let mut seen_hashes: HashSet<u64> = HashSet::with_capacity(beam_width * 2);
 
-    // For reused prefix positions `0..reused_len`, `dp[pos]` is already pruned and all edges with
-    // `raw_end <= reused_len` are already expanded. Only expand newly reachable edges crossing `reused_len`.
-    for pos in 0..reused_len {
-        if dp[pos].is_empty() {
-            continue;
+    if reused_len < total_keys {
+        // For reused prefix positions `0..reused_len`, `dp_ranges[pos]` is already pruned and all edges
+        // with `raw_end <= reused_len` are already expanded. Only expand newly reachable edges crossing `reused_len`.
+        for pos in 0..reused_len {
+            let (r_start, r_end) = dp_ranges[pos];
+            if r_start == r_end {
+                continue;
+            }
+            for (edge_idx, edge) in edges_by_start[pos].iter().enumerate() {
+                if edge.raw_end <= reused_len {
+                    continue;
+                }
+                if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
+                    continue;
+                }
+                let dst = &mut buckets[edge.raw_end];
+                for node_idx in r_start..r_end {
+                    let next_node = extend_node(
+                        &arena[node_idx as usize],
+                        pos,
+                        node_idx,
+                        edge_idx as u32,
+                        false,
+                        edge,
+                        history_last_cjk,
+                        config,
+                        dict,
+                        lm,
+                        store,
+                        extras,
+                    );
+                    dst.push(next_node);
+                }
+            }
         }
-        let cur_len = dp[pos].len();
-        for edge in &edges_by_start[pos] {
-            if edge.raw_end <= reused_len {
-                continue;
-            }
-            if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
-                continue;
-            }
-            for hyp_idx in 0..cur_len {
-                let next_node = extend_node(
-                    &dp[pos][hyp_idx],
-                    pos,
-                    hyp_idx,
-                    edge,
-                    history_last_cjk,
-                    config,
-                    dict,
-                    lm,
-                    store,
-                    extras,
+
+        for pos in reused_len..total_keys {
+            if pos > reused_len {
+                if buckets[pos].is_empty() {
+                    continue;
+                }
+                let range = prune_nodes_into(
+                    &mut buckets[pos],
+                    beam_width,
+                    has_fg,
+                    &mut state_counts,
+                    &mut seen_hashes,
+                    &mut arena,
                 );
-                dp[edge.raw_end].push(next_node);
+                dp_ranges[pos] = range;
+                buckets[pos].clear();
             }
-        }
-    }
-
-    for pos in reused_len..total_keys {
-        if dp[pos].is_empty() {
-            continue;
-        }
-        if pos > 0 {
-            let pruned = prune_nodes(std::mem::take(&mut dp[pos]), beam_width, has_fg);
-            dp[pos] = pruned;
-        }
-        let cur_len = dp[pos].len();
-
-        for edge in &edges_by_start[pos] {
-            if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
+            let (r_start, r_end) = dp_ranges[pos];
+            if r_start == r_end {
                 continue;
             }
 
-            for hyp_idx in 0..cur_len {
-                let next_node = extend_node(
-                    &dp[pos][hyp_idx],
-                    pos,
-                    hyp_idx,
-                    edge,
-                    history_last_cjk,
-                    config,
-                    dict,
-                    lm,
-                    store,
-                    extras,
-                );
-                dp[edge.raw_end].push(next_node);
+            for (edge_idx, edge) in edges_by_start[pos].iter().enumerate() {
+                if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
+                    continue;
+                }
+                let dst = &mut buckets[edge.raw_end];
+                for node_idx in r_start..r_end {
+                    let next_node = extend_node(
+                        &arena[node_idx as usize],
+                        pos,
+                        node_idx,
+                        edge_idx as u32,
+                        false,
+                        edge,
+                        history_last_cjk,
+                        config,
+                        dict,
+                        lm,
+                        store,
+                        extras,
+                    );
+                    dst.push(next_node);
+                }
             }
         }
-    }
 
-    let dp_snapshot = if capture_prefix_snapshot {
-        Some(dp.clone())
+        if capture_prefix_snapshot {
+            if beam_width >= final_beam_width {
+                let range = prune_nodes_into(
+                    &mut buckets[total_keys],
+                    beam_width,
+                    has_fg,
+                    &mut state_counts,
+                    &mut seen_hashes,
+                    &mut arena,
+                );
+                dp_ranges[total_keys] = range;
+                buckets[total_keys].clear();
+                buckets[total_keys]
+                    .extend_from_slice(&arena[range.0 as usize..range.1 as usize]);
+            } else {
+                let mut snap_bucket = buckets[total_keys].clone();
+                let range = prune_nodes_into(
+                    &mut snap_bucket,
+                    beam_width,
+                    has_fg,
+                    &mut state_counts,
+                    &mut seen_hashes,
+                    &mut arena,
+                );
+                dp_ranges[total_keys] = range;
+            }
+        }
     } else {
-        None
-    };
+        // Pure backspace cache hit: `arena` and `dp_ranges[0..=total_keys]` are already complete!
+        let (r_start, r_end) = dp_ranges[total_keys];
+        buckets[total_keys].extend_from_slice(&arena[r_start as usize..r_end as usize]);
+    }
 
+    // Expand trailing `IncompleteTail` edges at buffer end into `buckets[total_keys]` (not cached in `arena`).
+    let final_bucket = &mut buckets[total_keys];
     for pos in 0..total_keys {
-        if dp[pos].is_empty() || tail_edges_by_start[pos].is_empty() || pos < frozen_end {
+        if tail_edges_by_start[pos].is_empty() || pos < frozen_end {
             continue;
         }
-        let take_n = dp[pos].len().min(8);
-        for tail_edge in &tail_edges_by_start[pos] {
-            for hyp_idx in 0..take_n {
+        let (r_start, r_end) = dp_ranges[pos];
+        if r_start == r_end {
+            continue;
+        }
+        let take_n = (r_end - r_start).min(8);
+        for (edge_idx, tail_edge) in tail_edges_by_start[pos].iter().enumerate() {
+            for offset in 0..take_n {
+                let node_idx = r_start + offset;
                 let next_node = extend_node(
-                    &dp[pos][hyp_idx],
+                    &arena[node_idx as usize],
                     pos,
-                    hyp_idx,
+                    node_idx,
+                    edge_idx as u32,
+                    true,
                     tail_edge,
                     history_last_cjk,
                     config,
@@ -1853,89 +2338,161 @@ fn run_beam_dp(
                     store,
                     extras,
                 );
-                dp[total_keys].push(next_node);
+                final_bucket.push(next_node);
             }
         }
     }
 
-    let final_nodes = prune_nodes(std::mem::take(&mut dp[total_keys]), beam_width.max(24), has_fg);
-    let mut hyps: Vec<BeamHyp> = final_nodes
-        .iter()
-        .map(|node| {
-            let spans = reconstruct_spans(node, &dp);
-            let mut adj_score = node.score;
-            if has_fg {
-                let ends_complete_zh = spans
-                    .last()
-                    .is_some_and(|sp| sp.debug.kind != SpanKind::IncompleteTail)
-                    && matches!(node.tokens[1], ContextToken::Zh(_));
-                if ends_complete_zh && node.fg_hist_len > 0 {
-                    adj_score +=
-                        0.65 * lm.eos_ln_prob_5g(&node.fg_hist[..node.fg_hist_len as usize]);
-                }
-                if spans.len() >= 2 {
-                    for i in 0..spans.len() {
-                        let sp = &spans[i];
-                        if sp.debug.locked_rank.is_some() {
-                            continue;
-                        }
-                        if matches!(
-                            sp.debug.kind,
-                            SpanKind::Primary2
-                                | SpanKind::Stem2
-                                | SpanKind::Primary3
-                                | SpanKind::Primary4
-                                | SpanKind::Redundant3
-                                | SpanKind::Redundant4
-                        ) {
-                            let ch = sp.debug.surface.chars().next().unwrap_or('\0');
-                            let left_zh = if i > 0 {
-                                spans[i - 1]
-                                    .debug
-                                    .surface
-                                    .chars()
-                                    .last()
-                                    .filter(|&c| is_cjk_char(c))
-                            } else {
-                                None
-                            };
-                            let right_zh = spans.get(i + 1).and_then(|rsp| {
-                                rsp.debug
-                                    .surface
-                                    .chars()
-                                    .next()
-                                    .filter(|&c| is_cjk_char(c))
-                            });
-                            adj_score -= lm.char_isolation_penalty_5g(ch, left_zh, right_zh);
-                        }
+    let mut final_nodes: Vec<ArenaNode> = Vec::with_capacity(final_beam_width);
+    prune_nodes_into(
+        final_bucket,
+        final_beam_width,
+        has_fg,
+        &mut state_counts,
+        &mut seen_hashes,
+        &mut final_nodes,
+    );
+
+    // Rescore final nodes (5-gram EOS + char isolation penalty) WITHOUT allocating `SpanDebug` strings.
+    let mut chain_buf: Vec<ArenaNode> = Vec::with_capacity(16);
+    let mut scored_finals: Vec<(f64, usize)> = Vec::with_capacity(final_nodes.len());
+    for (idx, node) in final_nodes.iter().enumerate() {
+        let mut adj_score = node.score;
+        if has_fg {
+            collect_node_chain(node, &arena, &mut chain_buf);
+            let ends_complete_zh = chain_buf.last().is_some_and(|n| {
+                let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
+                edge.kind != SpanKind::IncompleteTail
+            }) && matches!(node.tokens[1], ContextToken::Zh(_));
+            if ends_complete_zh && node.fg_hist_len > 0 {
+                adj_score +=
+                    0.65 * lm.eos_ln_prob_5g(&node.fg_hist[..node.fg_hist_len as usize]);
+            }
+            if chain_buf.len() >= 2 {
+                for i in 0..chain_buf.len() {
+                    let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);
+                    if edge.locked_rank.is_some() {
+                        continue;
+                    }
+                    if matches!(
+                        edge.kind,
+                        SpanKind::Primary2
+                            | SpanKind::Stem2
+                            | SpanKind::Primary3
+                            | SpanKind::Primary4
+                            | SpanKind::Redundant3
+                            | SpanKind::Redundant4
+                    ) {
+                        let ch = edge.surface.chars().next().unwrap_or('\0');
+                        let left_zh = if i > 0 {
+                            edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
+                                .surface
+                                .chars()
+                                .last()
+                                .filter(|&c| is_cjk_char(c))
+                        } else {
+                            None
+                        };
+                        let right_zh = chain_buf.get(i + 1).and_then(|rn| {
+                            edge_for_node(rn, edges_by_start, tail_edges_by_start)
+                                .surface
+                                .chars()
+                                .next()
+                                .filter(|&c| is_cjk_char(c))
+                        });
+                        adj_score -= lm.char_isolation_penalty_5g(ch, left_zh, right_zh);
                     }
                 }
             }
-            BeamHyp {
-                score: adj_score,
-                spans,
-            }
-        })
-        .collect();
+        }
+        scored_finals.push((adj_score, idx));
+    }
 
     if has_fg {
-        hyps.sort_by(|a, b| b.score.total_cmp(&a.score));
+        scored_finals.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
-    (hyps, dp_snapshot)
+
+    // Materialize `SpanRangeDebug` (String allocations) ONLY for the final deduplicated top-K candidates!
+    let mut seen_rendered: HashSet<String> = HashSet::with_capacity(max_returned_cands * 2);
+    let mut unique_hyps: Vec<BeamHyp> = Vec::with_capacity(max_returned_cands);
+    for (adj_score, idx) in scored_finals {
+        collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
+        let mut rendered = String::new();
+        for n in &chain_buf {
+            let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
+            append_with_pangu(&mut rendered, &edge.surface, config.pangu_spacing);
+        }
+        if seen_rendered.insert(rendered) {
+            let spans = materialize_spans(&chain_buf, edges_by_start, tail_edges_by_start);
+            unique_hyps.push(BeamHyp {
+                score: adj_score,
+                spans,
+            });
+            if unique_hyps.len() >= max_returned_cands {
+                break;
+            }
+        }
+    }
+
+    let dp_snapshot = if capture_prefix_snapshot {
+        Some((arena, dp_ranges))
+    } else {
+        None
+    };
+
+    (unique_hyps, dp_snapshot)
 }
 
-fn reconstruct_spans(end_node: &BeamNode, dp: &[Vec<BeamNode>]) -> Vec<SpanRangeDebug> {
-    let mut rev_spans: Vec<SpanRangeDebug> = Vec::new();
-    let mut cur = end_node;
-    while let Some(sp) = &cur.last_span {
-        rev_spans.push(sp.clone());
-        if cur.prev_idx == usize::MAX {
+fn collect_node_chain(end_node: &ArenaNode, arena: &[ArenaNode], out: &mut Vec<ArenaNode>) {
+    out.clear();
+    let mut cur = *end_node;
+    while cur.edge_pos != u32::MAX {
+        out.push(cur);
+        if cur.prev_node == u32::MAX {
             break;
         }
-        cur = &dp[cur.prev_pos][cur.prev_idx];
+        cur = arena[cur.prev_node as usize];
     }
-    rev_spans.reverse();
-    rev_spans
+    out.reverse();
+}
+
+fn materialize_spans(
+    chain: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
+) -> Vec<SpanRangeDebug> {
+    let mut spans = Vec::with_capacity(chain.len());
+    for node in chain {
+        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        let (tier_delta, rank_penalty) = match &edge.payload {
+            EdgePayload::Zh {
+                tier_delta,
+                rank_penalty,
+                ..
+            } => (*tier_delta, *rank_penalty),
+            _ => (0.0, 0.0),
+        };
+        spans.push(SpanRangeDebug {
+            raw_start: edge.raw_start,
+            raw_end: edge.raw_end,
+            debug: SpanDebug {
+                raw_code: edge.raw_code.clone(),
+                surface: edge.surface.clone(),
+                kind: edge.kind,
+                dict_rank: edge.dict_rank,
+                locked_rank: edge.locked_rank,
+                is_frozen: false,
+                lm_score: node.lm_score,
+                tier_delta,
+                rank_penalty,
+                cs_delta: node.cs_delta,
+                user_delta: node.user_delta,
+                annotation: edge.annotation.clone(),
+                total_span_score: node.total_span_score,
+            },
+        });
+    }
+    spans
 }
 
 fn matches_frozen(edge: &CandidateEdge, frozen: &[FrozenConstraint], frozen_end: usize) -> bool {
@@ -1962,9 +2519,11 @@ fn hash_span_step(mut h: u64, surface: &str, kind: SpanKind) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 fn extend_node(
-    hyp: &BeamNode,
+    hyp: &ArenaNode,
     pos: usize,
-    hyp_idx: usize,
+    prev_node: u32,
+    edge_idx: u32,
+    is_tail: bool,
     edge: &CandidateEdge,
     history_last_cjk: Option<char>,
     config: &DecodeConfig,
@@ -1972,11 +2531,13 @@ fn extend_node(
     lm: &ZhLm,
     store: &UserStore,
     extras: &ExtraScoringContext<'_>,
-) -> BeamNode {
+) -> ArenaNode {
     let prev2 = hyp.tokens[0];
     let prev1 = hyp.tokens[1];
     let next_hash = hash_span_step(hyp.path_hash, &edge.surface, edge.kind);
     let has_fg = lm.has_fivegram();
+    let is_py_or_custom = matches!(edge.kind, SpanKind::PinyinLookup | SpanKind::CustomPhrase);
+    let span_count = hyp.span_count.saturating_add(1);
 
     let prev_cjk = match prev1 {
         ContextToken::Zh(c) => Some(c),
@@ -2048,35 +2609,24 @@ fn extend_node(
                 4
             };
 
-            BeamNode {
+            ArenaNode {
                 score: hyp.score + total_span_score,
+                path_hash: next_hash,
+                lm_score,
+                cs_delta,
+                user_delta,
+                total_span_score,
                 tokens: [prev1, ContextToken::Zh(*ch)],
                 zh_tail: next_tail,
-                zh_tail_len: next_tail_len,
                 fg_hist: next_fg,
+                prev_node,
+                edge_pos: pos as u32,
+                edge_idx,
+                span_count,
+                zh_tail_len: next_tail_len,
                 fg_hist_len: next_fg_len,
-                prev_pos: pos,
-                prev_idx: hyp_idx,
-                last_span: Some(SpanRangeDebug {
-                    raw_start: edge.raw_start,
-                    raw_end: edge.raw_end,
-                    debug: SpanDebug {
-                        raw_code: edge.raw_code.clone(),
-                        surface: edge.surface.clone(),
-                        kind: edge.kind,
-                        dict_rank: edge.dict_rank,
-                        locked_rank: edge.locked_rank,
-                        is_frozen: false,
-                        lm_score,
-                        tier_delta: *tier_delta,
-                        rank_penalty: *rank_penalty,
-                        cs_delta,
-                        user_delta,
-                        annotation: edge.annotation.clone(),
-                        total_span_score,
-                    },
-                }),
-                path_hash: next_hash,
+                is_tail,
+                is_py_or_custom,
             }
         }
         EdgePayload::En {
@@ -2105,45 +2655,26 @@ fn extend_node(
 
             // Bridge Chinese 5-gram history across English span (strip BOS if no Chinese emitted yet,
             // keep last 1..2 Chinese chars so `用 [Rust] 写` / `在 [Docker] 里` stays connected!).
-            let mut bridged_fg = [0u32; 4];
-            let mut bridged_len = 0u8;
-            let cur_fg = &hyp.fg_hist[..hyp.fg_hist_len as usize];
-            let non_bos: Vec<u32> = cur_fg.iter().copied().filter(|&x| x != BOS_CP).collect();
-            let take = non_bos.len().min(2);
-            for (i, &cp) in non_bos[non_bos.len() - take..].iter().enumerate() {
-                bridged_fg[i] = cp;
-                bridged_len += 1;
-            }
+            let (bridged_fg, bridged_len) = bridge_fivegram_hist(&hyp.fg_hist, hyp.fg_hist_len);
 
-            BeamNode {
+            ArenaNode {
                 score: hyp.score + total_span_score,
+                path_hash: next_hash,
+                lm_score,
+                cs_delta,
+                user_delta,
+                total_span_score,
                 tokens: next_tokens,
                 zh_tail: ['\0'; 4],
-                zh_tail_len: 0,
                 fg_hist: bridged_fg,
+                prev_node,
+                edge_pos: pos as u32,
+                edge_idx,
+                span_count,
+                zh_tail_len: 0,
                 fg_hist_len: bridged_len,
-                prev_pos: pos,
-                prev_idx: hyp_idx,
-                last_span: Some(SpanRangeDebug {
-                    raw_start: edge.raw_start,
-                    raw_end: edge.raw_end,
-                    debug: SpanDebug {
-                        raw_code: edge.raw_code.clone(),
-                        surface: edge.surface.clone(),
-                        kind: edge.kind,
-                        dict_rank: edge.dict_rank,
-                        locked_rank: edge.locked_rank,
-                        is_frozen: false,
-                        lm_score,
-                        tier_delta: 0.0,
-                        rank_penalty: 0.0,
-                        cs_delta,
-                        user_delta,
-                        annotation: edge.annotation.clone(),
-                        total_span_score,
-                    },
-                }),
-                path_hash: next_hash,
+                is_tail,
+                is_py_or_custom,
             }
         }
         EdgePayload::Phrase {
@@ -2180,30 +2711,30 @@ fn extend_node(
             let mut next_fg = hyp.fg_hist;
             let mut next_fg_len = hyp.fg_hist_len;
 
-            let cjk_chars: Vec<char> = edge.surface.chars().filter(|&c| is_cjk_char(c)).collect();
-            if !cjk_chars.is_empty() {
-                for ch in cjk_chars {
-                    next_tokens = [next_tokens[1], ContextToken::Zh(ch)];
-                    if (next_tail_len as usize) < 4 {
-                        next_tail[next_tail_len as usize] = ch;
-                        next_tail_len += 1;
-                    } else {
-                        next_tail[0] = next_tail[1];
-                        next_tail[1] = next_tail[2];
-                        next_tail[2] = next_tail[3];
-                        next_tail[3] = ch;
-                    }
-                    if (next_fg_len as usize) < 4 {
-                        next_fg[next_fg_len as usize] = ch as u32;
-                        next_fg_len += 1;
-                    } else {
-                        next_fg[0] = next_fg[1];
-                        next_fg[1] = next_fg[2];
-                        next_fg[2] = next_fg[3];
-                        next_fg[3] = ch as u32;
-                    }
+            let mut any_cjk = false;
+            for ch in edge.surface.chars().filter(|&c| is_cjk_char(c)) {
+                any_cjk = true;
+                next_tokens = [next_tokens[1], ContextToken::Zh(ch)];
+                if (next_tail_len as usize) < 4 {
+                    next_tail[next_tail_len as usize] = ch;
+                    next_tail_len += 1;
+                } else {
+                    next_tail[0] = next_tail[1];
+                    next_tail[1] = next_tail[2];
+                    next_tail[2] = next_tail[3];
+                    next_tail[3] = ch;
                 }
-            } else if edge.surface.chars().any(|c| c.is_ascii_alphanumeric()) {
+                if (next_fg_len as usize) < 4 {
+                    next_fg[next_fg_len as usize] = ch as u32;
+                    next_fg_len += 1;
+                } else {
+                    next_fg[0] = next_fg[1];
+                    next_fg[1] = next_fg[2];
+                    next_fg[2] = next_fg[3];
+                    next_fg[3] = ch as u32;
+                }
+            }
+            if !any_cjk && edge.surface.chars().any(|c| c.is_ascii_alphanumeric()) {
                 next_tokens = if prev1 == ContextToken::En {
                     [prev2, ContextToken::En]
                 } else {
@@ -2211,117 +2742,92 @@ fn extend_node(
                 };
                 next_tail = ['\0'; 4];
                 next_tail_len = 0;
-                let mut bridged_fg = [0u32; 4];
-                let mut bridged_len = 0u8;
-                let cur_fg = &hyp.fg_hist[..hyp.fg_hist_len as usize];
-                let non_bos: Vec<u32> = cur_fg.iter().copied().filter(|&x| x != BOS_CP).collect();
-                let take = non_bos.len().min(2);
-                for (i, &cp) in non_bos[non_bos.len() - take..].iter().enumerate() {
-                    bridged_fg[i] = cp;
-                    bridged_len += 1;
-                }
+                let (bridged_fg, bridged_len) =
+                    bridge_fivegram_hist(&hyp.fg_hist, hyp.fg_hist_len);
                 next_fg = bridged_fg;
                 next_fg_len = bridged_len;
             }
 
-            BeamNode {
+            ArenaNode {
                 score: hyp.score + total_span_score,
+                path_hash: next_hash,
+                lm_score,
+                cs_delta,
+                user_delta,
+                total_span_score,
                 tokens: next_tokens,
                 zh_tail: next_tail,
-                zh_tail_len: next_tail_len,
                 fg_hist: next_fg,
+                prev_node,
+                edge_pos: pos as u32,
+                edge_idx,
+                span_count,
+                zh_tail_len: next_tail_len,
                 fg_hist_len: next_fg_len,
-                prev_pos: pos,
-                prev_idx: hyp_idx,
-                last_span: Some(SpanRangeDebug {
-                    raw_start: edge.raw_start,
-                    raw_end: edge.raw_end,
-                    debug: SpanDebug {
-                        raw_code: edge.raw_code.clone(),
-                        surface: edge.surface.clone(),
-                        kind: edge.kind,
-                        dict_rank: edge.dict_rank,
-                        locked_rank: edge.locked_rank,
-                        is_frozen: false,
-                        lm_score,
-                        tier_delta: 0.0,
-                        rank_penalty: 0.0,
-                        cs_delta,
-                        user_delta,
-                        annotation: edge.annotation.clone(),
-                        total_span_score,
-                    },
-                }),
-                path_hash: next_hash,
+                is_tail,
+                is_py_or_custom,
             }
         }
-        EdgePayload::Tail { score } => BeamNode {
+        EdgePayload::Tail { score } => ArenaNode {
             score: hyp.score + *score,
+            path_hash: next_hash,
+            lm_score: *score,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            total_span_score: *score,
             tokens: hyp.tokens,
             zh_tail: hyp.zh_tail,
-            zh_tail_len: hyp.zh_tail_len,
             fg_hist: hyp.fg_hist,
+            prev_node,
+            edge_pos: pos as u32,
+            edge_idx,
+            span_count,
+            zh_tail_len: hyp.zh_tail_len,
             fg_hist_len: hyp.fg_hist_len,
-            prev_pos: pos,
-            prev_idx: hyp_idx,
-            last_span: Some(SpanRangeDebug {
-                raw_start: edge.raw_start,
-                raw_end: edge.raw_end,
-                debug: SpanDebug {
-                    raw_code: edge.raw_code.clone(),
-                    surface: edge.surface.clone(),
-                    kind: SpanKind::IncompleteTail,
-                    dict_rank: 1,
-                    locked_rank: None,
-                    is_frozen: false,
-                    lm_score: *score,
-                    tier_delta: 0.0,
-                    rank_penalty: 0.0,
-                    cs_delta: 0.0,
-                    user_delta: 0.0,
-                    annotation: None,
-                    total_span_score: *score,
-                },
-            }),
-            path_hash: next_hash,
+            is_tail,
+            is_py_or_custom: false,
         },
     }
 }
 
-fn prune_nodes(mut nodes: Vec<BeamNode>, beam_width: usize, has_fg: bool) -> Vec<BeamNode> {
+fn prune_nodes_into(
+    nodes: &mut [ArenaNode],
+    beam_width: usize,
+    has_fg: bool,
+    state_counts: &mut HashMap<([ContextToken; 2], u32), u8>,
+    seen_hashes: &mut HashSet<u64>,
+    dst: &mut Vec<ArenaNode>,
+) -> (u32, u32) {
     nodes.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut state_counts: HashMap<([ContextToken; 2], u32), u8> = HashMap::new();
-    let mut kept: Vec<BeamNode> = Vec::with_capacity(beam_width.min(nodes.len()));
+    state_counts.clear();
+    seen_hashes.clear();
+    let start = dst.len() as u32;
     let max_per_state = if has_fg { 4 } else { 3 };
+    let mut kept_count = 0usize;
 
-    for node in nodes {
-        let is_py_or_custom = node.last_span.as_ref().is_some_and(|sp| {
-            matches!(
-                sp.debug.kind,
-                SpanKind::PinyinLookup | SpanKind::CustomPhrase
-            )
-        });
+    for node in nodes.iter().copied() {
         let extra = if has_fg && node.fg_hist_len >= 3 {
             node.fg_hist[(node.fg_hist_len - 3) as usize]
         } else {
             0
         };
         let count = state_counts.entry((node.tokens, extra)).or_insert(0);
-        if !is_py_or_custom && *count >= max_per_state {
+        if !node.is_py_or_custom && *count >= max_per_state {
             continue;
         }
-        if kept.iter().any(|k| k.path_hash == node.path_hash) {
+        if !seen_hashes.insert(node.path_hash) {
             continue;
         }
-        if !is_py_or_custom {
+        if !node.is_py_or_custom {
             *count += 1;
         }
-        kept.push(node);
-        if kept.len() >= beam_width {
+        dst.push(node);
+        kept_count += 1;
+        if kept_count >= beam_width {
             break;
         }
     }
-    kept
+    (start, dst.len() as u32)
 }
 
 /// Render candidate surface text applying Pangu spacing at `Zh <-> En/Num` boundaries when enabled.
@@ -2350,4 +2856,284 @@ pub fn append_with_pangu(target: &mut String, addition: &str, pangu_spacing: boo
 pub fn needs_pangu_space(left: char, right: char) -> bool {
     (is_cjk_char(left) && right.is_ascii_alphanumeric())
         || (left.is_ascii_alphanumeric() && is_cjk_char(right))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_YAML: &str = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+个\t1485568\tjg\n\
+服\t127960\tvz\n\
+务\t178334\ths\n\
+调\t121390\tsmg\n\
+用\t607554\tty\n\
+";
+
+    const TEST_EN: &str = "\
+rust\trust\t-7.6\t1\n\
+code\tcode\t-6.6\t1\n\
+github\tGitHub\t-7.0\t1\n\
+";
+
+    const TEST_LM: &str = "\
+U\t人\t-4.7\n\
+U\t仅\t-6.0\n\
+U\t写\t-7.3\n\
+U\t个\t-5.1\n\
+U\t服\t-7.1\n\
+U\t务\t-6.9\n\
+U\t调\t-7.2\n\
+U\t用\t-5.9\n\
+B\t写个\t-2.2\n\
+B\t服务\t-1.0\n\
+B\t调用\t-1.1\n\
+W\t服务\t2.0\n\
+W\t调用\t2.0\n\
+";
+
+    struct TestFixture {
+        dict: TigerDict,
+        lexicon: EnglishLexicon,
+        lm: ZhLm,
+        companion: CompanionAssets,
+        store: UserStore,
+        config: DecodeConfig,
+    }
+
+    impl TestFixture {
+        fn new() -> Self {
+            Self {
+                dict: TigerDict::from_yaml(TEST_YAML).expect("dict"),
+                lexicon: EnglishLexicon::from_tsv(TEST_EN),
+                lm: ZhLm::from_tsv(TEST_LM),
+                companion: CompanionAssets::empty(),
+                store: UserStore::open_in_memory().expect("store"),
+                config: DecodeConfig::default(),
+            }
+        }
+
+        fn decode(
+            &self,
+            segments: &[LatticeSegment],
+            cache: Option<&mut IncrementalDecodeCache>,
+        ) -> DecodeOutput {
+            let extras = ExtraScoringContext::default();
+            decode_lattice_with_extras(
+                segments,
+                "",
+                &[],
+                &self.config,
+                &self.dict,
+                &self.lexicon,
+                &self.lm,
+                &self.companion,
+                &self.store,
+                &extras,
+                cache,
+            )
+        }
+    }
+
+    fn dual(keys: &str) -> LatticeSegment {
+        LatticeSegment::Dual {
+            keys: keys.to_string(),
+            locks: vec![None; keys.len() + 1],
+        }
+    }
+
+    fn assert_candidates_eq(a: &[CandidateView], b: &[CandidateView]) {
+        assert_eq!(a.len(), b.len(), "candidate count mismatch");
+        for (idx, (ca, cb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(ca.text, cb.text, "candidate #{idx} text mismatch");
+            assert_eq!(
+                ca.consumed_keys, cb.consumed_keys,
+                "candidate #{idx} consumed_keys mismatch"
+            );
+            assert!(
+                (ca.score - cb.score).abs() < 1e-9,
+                "candidate #{idx} score mismatch: {} vs {}",
+                ca.score,
+                cb.score
+            );
+            assert_eq!(ca.comment, cb.comment, "candidate #{idx} comment mismatch");
+        }
+    }
+
+    #[test]
+    fn test_incremental_cache_hits_on_append_and_backspace() {
+        let fx = TestFixture::new();
+        let mut cache = IncrementalDecodeCache::new();
+
+        // Append sequence: "wf" -> "wfj" -> "wfjg" -> "wfjgvz" -> "wfjgvzhs"
+        let append_steps = ["wf", "wfj", "wfjg", "wfjgvz", "wfjgvzhs"];
+        let mut prev_len = 0usize;
+        for keys in append_steps {
+            let segs = [dual(keys)];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+            if prev_len >= 2 {
+                assert_eq!(
+                    cache.last_prefix_reused_keys(),
+                    prev_len,
+                    "expected append cache hit reusing {prev_len} keys for {keys}"
+                );
+            }
+            assert!(cache.has_cached_prefix());
+            assert_eq!(cache.last_cached_key_len(), keys.len());
+            prev_len = keys.len();
+        }
+
+        // Backspace sequence: "wfjgvzh" -> "wfjgvz" -> "wfjg" -> "wfj" -> "wf"
+        for keys in ["wfjgvzh", "wfjgvz", "wfjg", "wfj", "wf"] {
+            let segs = [dual(keys)];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+            assert_eq!(
+                cache.last_prefix_reused_keys(),
+                keys.len(),
+                "expected backspace cache hit reusing {} keys for {keys}",
+                keys.len()
+            );
+            assert_eq!(cache.last_cached_key_len(), keys.len());
+        }
+    }
+
+    #[test]
+    fn test_incremental_cache_hits_on_small_beam_backspace() {
+        let mut fx = TestFixture::new();
+        fx.config.beam_width = 12;
+        let mut cache = IncrementalDecodeCache::new();
+
+        let segs_full = [dual("wfjgvzhs")];
+        let _ = fx.decode(&segs_full, Some(&mut cache));
+
+        let segs_back = [dual("wfjgvz")];
+        let cached = fx.decode(&segs_back, Some(&mut cache));
+        let uncached = fx.decode(&segs_back, None);
+        assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        assert_eq!(cache.last_prefix_reused_keys(), 6);
+    }
+
+    #[test]
+    fn test_incremental_cache_hits_on_multi_segment_buffers() {
+        let fx = TestFixture::new();
+        let mut cache = IncrementalDecodeCache::new();
+
+        // 1. Verbatim `'go'` + Dual append & backspace
+        let s1 = [
+            LatticeSegment::Verbatim {
+                raw: "go".to_string(),
+                is_open: false,
+            },
+            dual("wf"),
+        ];
+        let out1 = fx.decode(&s1, Some(&mut cache));
+        assert_candidates_eq(&out1.candidates, &fx.decode(&s1, None).candidates);
+        assert_eq!(cache.last_cached_key_len(), 4);
+
+        let s2 = [
+            LatticeSegment::Verbatim {
+                raw: "go".to_string(),
+                is_open: false,
+            },
+            dual("wfjg"),
+        ];
+        let out2 = fx.decode(&s2, Some(&mut cache));
+        assert_candidates_eq(&out2.candidates, &fx.decode(&s2, None).candidates);
+        assert_eq!(cache.last_prefix_reused_keys(), 4);
+
+        // Backspace within Dual after `'go'`
+        let s3 = [
+            LatticeSegment::Verbatim {
+                raw: "go".to_string(),
+                is_open: false,
+            },
+            dual("wfj"),
+        ];
+        let out3 = fx.decode(&s3, Some(&mut cache));
+        assert_candidates_eq(&out3.candidates, &fx.decode(&s3, None).candidates);
+        assert_eq!(cache.last_prefix_reused_keys(), 5);
+
+        // 2. CapSpan + Dual append
+        let c1 = [
+            LatticeSegment::Cap {
+                raw: "GitHub".to_string(),
+                explicit_close: true,
+            },
+            dual("wf"),
+        ];
+        let cout1 = fx.decode(&c1, Some(&mut cache));
+        assert_candidates_eq(&cout1.candidates, &fx.decode(&c1, None).candidates);
+
+        let c2 = [
+            LatticeSegment::Cap {
+                raw: "GitHub".to_string(),
+                explicit_close: true,
+            },
+            dual("wfjg"),
+        ];
+        let cout2 = fx.decode(&c2, Some(&mut cache));
+        assert_candidates_eq(&cout2.candidates, &fx.decode(&c2, None).candidates);
+        assert_eq!(cache.last_prefix_reused_keys(), 8);
+    }
+
+    #[test]
+    fn test_partial_prefix_candidates_and_consumed_keys() {
+        let fx = TestFixture::new();
+
+        // 8 keys -> 4 spans ("写个服务"): should emit up to 3 partial-prefix candidates after full-sentence ones.
+        let segs = [dual("wfjgvzhs")];
+        let out = fx.decode(&segs, None);
+        assert!(!out.candidates.is_empty());
+        assert_eq!(out.candidates[0].text, "写个服务");
+        assert_eq!(out.candidates[0].consumed_keys, 8);
+
+        let first_partial_idx = out
+            .candidates
+            .iter()
+            .position(|c| c.consumed_keys < 8)
+            .expect("expected partial-prefix candidates for 8-key multi-span sentence");
+
+        // All full-sentence candidates must appear strictly before any partial-prefix candidate.
+        for c in &out.candidates[..first_partial_idx] {
+            assert_eq!(c.consumed_keys, 8);
+        }
+
+        let partials = &out.candidates[first_partial_idx..];
+        assert!(!partials.is_empty() && partials.len() <= 3);
+        for p in partials {
+            assert!(p.consumed_keys > 0 && p.consumed_keys < 8);
+            assert_eq!(p.comment.as_deref(), Some("前段上屏"));
+        }
+        assert_eq!(partials[0].text, "写");
+        assert_eq!(partials[0].consumed_keys, 2);
+        assert_eq!(partials[1].text, "写个");
+        assert_eq!(partials[1].consumed_keys, 4);
+        assert_eq!(partials[2].text, "写个服");
+        assert_eq!(partials[2].consumed_keys, 6);
+
+        // Short buffer (< 4 keys): no partial-prefix candidates.
+        let short_out = fx.decode(&[dual("wf")], None);
+        assert!(short_out.candidates.iter().all(|c| c.consumed_keys == 2));
+
+        // Open verbatim mode: no partial-prefix candidates.
+        let open_verb = fx.decode(
+            &[
+                dual("wfjg"),
+                LatticeSegment::Verbatim {
+                    raw: "go".to_string(),
+                    is_open: true,
+                },
+            ],
+            None,
+        );
+        assert!(open_verb.candidates.iter().all(|c| c.consumed_keys == 6));
+    }
 }

@@ -14,6 +14,7 @@ use tiger_types::{
 };
 
 use companion::{expand_macros_now, CompanionInner};
+pub use store::compute_decayed_delta;
 use store::UserStoreInner;
 
 #[derive(Debug, Clone)]
@@ -130,6 +131,17 @@ impl UserStore {
 
     pub fn query_span_delta(&self, prev_char: Option<char>, raw_code: &str, surface: &str) -> f64 {
         self.inner.query_span_delta(prev_char, raw_code, surface)
+    }
+
+    pub fn span_delta_with_half_life(
+        &self,
+        raw_code: &str,
+        context_prev: Option<char>,
+        surface: &str,
+        half_life_days: f64,
+    ) -> f64 {
+        self.inner
+            .query_span_delta_with_half_life(context_prev, raw_code, surface, half_life_days)
     }
 
     pub fn query_bigram_bonus(&self, left_char: char, right_char: char) -> f64 {
@@ -1037,5 +1049,79 @@ mod tests {
         }
 
         cleanup_temp_db(&db_path);
+    }
+
+    #[test]
+    fn exponential_time_decay_on_learned_habits() {
+        let base = compute_entry_delta(3, 2, 0);
+        assert!(base > 2.0, "expected positive base delta, got {base}");
+
+        let now = 1_750_000_000_u64;
+        let day = 86_400_u64;
+
+        // Fresh habit (age = 0) keeps full delta.
+        let fresh = compute_decayed_delta(3, 2, 0, now, now, 45.0);
+        assert!((fresh - base).abs() < 1e-9, "fresh={fresh}, base={base}");
+
+        // 45-day-old habit decays to ~50%.
+        let old_45 = compute_decayed_delta(3, 2, 0, now - 45 * day, now, 45.0);
+        assert!(
+            (old_45 - base * 0.5).abs() < 1e-9,
+            "old_45={old_45}, expected={}",
+            base * 0.5
+        );
+
+        // 90-day-old habit decays to ~25%.
+        let old_90 = compute_decayed_delta(3, 2, 0, now - 90 * day, now, 45.0);
+        assert!(
+            (old_90 - base * 0.25).abs() < 1e-9,
+            "old_90={old_90}, expected={}",
+            base * 0.25
+        );
+
+        // half_life_days = 0.0 disables decay.
+        let disabled = compute_decayed_delta(3, 2, 0, now - 90 * day, now, 0.0);
+        assert!(
+            (disabled - base).abs() < 1e-9,
+            "disabled={disabled}, base={base}"
+        );
+
+        // Verify store integration via imported aged habit.
+        use tiger_types::UserSyncHabit;
+        let store = UserStore::open_in_memory().expect("in-memory store");
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(now);
+        let snap = UserSyncSnapshot {
+            version: 1,
+            exported_at_secs: real_now,
+            cleared_before_epoch: 0,
+            habits: vec![UserSyncHabit {
+                raw_code: "uks".to_string(),
+                context_prev: String::new(),
+                surface: "汞".to_string(),
+                pos_hits: 3,
+                locked_hits: 2,
+                neg_hits: 0,
+                updated_at: real_now.saturating_sub(45 * day),
+            }],
+            bigrams: Vec::new(),
+            app_affinity: Vec::new(),
+            negative_feedback: Vec::new(),
+        };
+        store.import_sync_snapshot(&snap).expect("import aged habit");
+
+        let decayed_45 = store.span_delta_with_half_life("uks", None, "汞", 45.0);
+        let undecayed = store.span_delta_with_half_life("uks", None, "汞", 0.0);
+        assert!(
+            (undecayed - base).abs() < 1e-6,
+            "undecayed={undecayed}, base={base}"
+        );
+        assert!(
+            (decayed_45 - base * 0.5).abs() < 0.01,
+            "decayed_45={decayed_45}, expected={}",
+            base * 0.5
+        );
     }
 }

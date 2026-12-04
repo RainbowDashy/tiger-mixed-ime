@@ -429,6 +429,54 @@ void TigerEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
         return;
     }
 
+    // Candidate paging (`PageDown`/`=` -> page_next, `PageUp`/`-` -> page_prev) while composing.
+    if (state->hasPreedit()) {
+        const fcitx::KeySym sym = keyEvent.key().sym();
+        const bool verbatim_or_cap =
+            (state->mode() == "verbatim_span" || state->mode() == "cap_span");
+        const char* page_action_type = nullptr;
+        if (sym == FcitxKey_Page_Down || (!verbatim_or_cap && sym == FcitxKey_equal)) {
+            page_action_type = "page_next";
+        } else if (sym == FcitxKey_Page_Up || (!verbatim_or_cap && sym == FcitxKey_minus)) {
+            page_action_type = "page_prev";
+        }
+        if (page_action_type != nullptr) {
+            if (!ensureSession(ic, state)) {
+                return;
+            }
+            auto send_page = [&](ParsedSnapshot& out_snap, std::string& out_err) -> bool {
+                const std::string req =
+                    std::string(R"({"op":"process_key","session_id":)") +
+                    std::to_string(state->sessionId()) +
+                    R"(,"action":{"type":")" + page_action_type +
+                    R"("},"secure_input":false})";
+                std::string resp;
+                if (!ipc_.send_request(req, resp, &out_err)) {
+                    return false;
+                }
+                return parse_snapshot_response(resp, out_snap, &out_err);
+            };
+
+            ParsedSnapshot snapshot;
+            std::string err;
+            bool ok = send_page(snapshot, err);
+            if (!ok) {
+                state->setSessionId(0);
+                if (ensureSession(ic, state)) {
+                    std::string retry_err;
+                    ok = send_page(snapshot, retry_err);
+                }
+            }
+            if (!ok) {
+                clearInputPanel(ic, state);
+                return;
+            }
+            keyEvent.filterAndAccept();
+            applySnapshot(ic, state, snapshot);
+            return;
+        }
+    }
+
     const std::optional<KeyAction> action = map_key_event(keyEvent, state);
     if (!action.has_value()) {
         return;

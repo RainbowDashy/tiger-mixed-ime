@@ -146,6 +146,7 @@ mod tests {
                 annotation: None,
                 total_span_score: score,
             }],
+            consumed_keys: 2,
         }
     }
 

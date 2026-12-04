@@ -138,6 +138,42 @@ public struct CandidateView: Codable, Sendable, Equatable {
     public let confidence: Double
     public let comment: String?
     public let spans: [SpanDebug]
+    public let consumedKeys: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case text
+        case score
+        case confidence
+        case comment
+        case spans
+        case consumedKeys = "consumed_keys"
+    }
+
+    public init(
+        text: String,
+        score: Double,
+        confidence: Double,
+        comment: String?,
+        spans: [SpanDebug],
+        consumedKeys: Int = 0
+    ) {
+        self.text = text
+        self.score = score
+        self.confidence = confidence
+        self.comment = comment
+        self.spans = spans
+        self.consumedKeys = consumedKeys
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.score = try container.decode(Double.self, forKey: .score)
+        self.confidence = try container.decode(Double.self, forKey: .confidence)
+        self.comment = try container.decodeIfPresent(String.self, forKey: .comment)
+        self.spans = try container.decode([SpanDebug].self, forKey: .spans)
+        self.consumedKeys = try container.decodeIfPresent(Int.self, forKey: .consumedKeys) ?? 0
+    }
 }
 
 public enum InputMode: String, Codable, Sendable {
@@ -164,6 +200,8 @@ public enum KeyAction: Codable, Sendable, Equatable {
     case enter
     case escape
     case selectCandidate(index: Int)
+    case pageNext
+    case pagePrev
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -188,6 +226,10 @@ public enum KeyAction: Codable, Sendable, Equatable {
         case let .selectCandidate(index):
             try container.encode("select_candidate", forKey: .type)
             try container.encode(index, forKey: .index)
+        case .pageNext:
+            try container.encode("page_next", forKey: .type)
+        case .pagePrev:
+            try container.encode("page_prev", forKey: .type)
         }
     }
 
@@ -216,6 +258,10 @@ public enum KeyAction: Codable, Sendable, Equatable {
         case "select_candidate":
             let index = try container.decode(Int.self, forKey: .index)
             self = .selectCandidate(index: index)
+        case "page_next":
+            self = .pageNext
+        case "page_prev":
+            self = .pagePrev
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -237,6 +283,8 @@ public struct SessionSnapshot: Codable, Sendable, Equatable {
     public let decodeUs: UInt64
     public let lastEventNote: String
     public let config: DecodeConfig
+    public let pageIndex: Int
+    public let totalPages: Int
 
     private enum CodingKeys: String, CodingKey {
         case committed
@@ -249,6 +297,24 @@ public struct SessionSnapshot: Codable, Sendable, Equatable {
         case decodeUs = "decode_us"
         case lastEventNote = "last_event_note"
         case config
+        case pageIndex = "page_index"
+        case totalPages = "total_pages"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.committed = try container.decodeIfPresent(String.self, forKey: .committed)
+        self.committedHistory = try container.decode(String.self, forKey: .committedHistory)
+        self.rawDisplay = try container.decode(String.self, forKey: .rawDisplay)
+        self.activeKeyCount = try container.decode(Int.self, forKey: .activeKeyCount)
+        self.mode = try container.decode(InputMode.self, forKey: .mode)
+        self.preeditSegments = try container.decode([PreeditSegment].self, forKey: .preeditSegments)
+        self.candidates = try container.decode([CandidateView].self, forKey: .candidates)
+        self.decodeUs = try container.decode(UInt64.self, forKey: .decodeUs)
+        self.lastEventNote = try container.decode(String.self, forKey: .lastEventNote)
+        self.config = try container.decode(DecodeConfig.self, forKey: .config)
+        self.pageIndex = try container.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+        self.totalPages = try container.decodeIfPresent(Int.self, forKey: .totalPages) ?? 1
     }
 }
 

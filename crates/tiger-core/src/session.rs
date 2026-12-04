@@ -80,6 +80,7 @@ pub struct Session {
     cached_cand_count: usize,
     cached_top_last_span: Option<(SpanKind, usize)>,
     cached_last_eng_cap_len: Option<usize>,
+    page_index: usize,
     punct: SmartPunctuator,
     last_commit_info: Option<LastCommitInfo>,
     neg_feedback_applied: bool,
@@ -105,6 +106,7 @@ impl Session {
             cached_cand_count: 0,
             cached_top_last_span: None,
             cached_last_eng_cap_len: None,
+            page_index: 0,
             punct: SmartPunctuator::new(),
             last_commit_info: None,
             neg_feedback_applied: false,
@@ -145,6 +147,7 @@ impl Session {
         self.config = config;
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.page_index = 0;
         self.last_committed = None;
         self.last_event_note = "Updated decoder configuration".to_string();
         self.recompute_and_snapshot(engine)
@@ -154,6 +157,7 @@ impl Session {
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.page_index = 0;
         self.last_committed = None;
         if clear_history {
             self.committed_history.clear();
@@ -256,6 +260,7 @@ impl Session {
                 }
             }
         }
+        self.page_index = 0;
         self.recompute_and_snapshot(engine)
     }
 
@@ -296,6 +301,8 @@ impl Session {
                 last_event_note: "Secure input active: passthrough (no state mutated or recorded)"
                     .to_string(),
                 config: self.config.clone(),
+                page_index: 0,
+                total_pages: 1,
             };
         }
 
@@ -306,6 +313,7 @@ impl Session {
                 self.atoms.clear();
                 self.frozen_prefix.clear();
                 self.decode_cache.clear();
+                self.page_index = 0;
                 self.last_event_note = "Escape: cleared preedit buffer".to_string();
                 self.recompute_and_snapshot_with_live(engine, live_entities)
             }
@@ -315,6 +323,8 @@ impl Session {
             KeyAction::SelectCandidate { index } => {
                 self.handle_select_candidate(engine, index, live_entities)
             }
+            KeyAction::PageNext => self.handle_page_next(engine, live_entities),
+            KeyAction::PagePrev => self.handle_page_prev(engine, live_entities),
             KeyAction::Char { ch } => match ch {
                 ' ' => self.handle_space(engine, live_entities),
                 '\u{0008}' | '⌫' => self.handle_backspace(engine, live_entities),
@@ -323,6 +333,7 @@ impl Session {
                     self.atoms.clear();
                     self.frozen_prefix.clear();
                     self.decode_cache.clear();
+                    self.page_index = 0;
                     self.last_event_note = "Escape: cleared preedit buffer".to_string();
                     self.recompute_and_snapshot_with_live(engine, live_entities)
                 }
@@ -341,6 +352,17 @@ impl Session {
             t0.elapsed().as_micros() as u64
         };
         let mode = resolve_effective_mode(&parsed, &decoded);
+        let page_size = self.config.page_size.max(1);
+        let total_cands = decoded.candidates.len();
+        let total_pages = ((total_cands + page_size - 1) / page_size).max(1);
+        let page_index = self.page_index.min(total_pages - 1);
+        let start = page_index * page_size;
+        let end = (start + page_size).min(total_cands);
+        let page_candidates = if start < total_cands {
+            decoded.candidates[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
 
         SessionSnapshot {
             committed: self.last_committed.clone(),
@@ -349,10 +371,12 @@ impl Session {
             active_key_count: decoded.active_key_count,
             mode,
             preedit_segments: decoded.preedit_segments,
-            candidates: decoded.candidates,
+            candidates: page_candidates,
             decode_us,
             last_event_note: self.last_event_note.clone(),
             config: self.config.clone(),
+            page_index,
+            total_pages,
         }
     }
 
@@ -451,8 +475,20 @@ impl Session {
         self.frozen_prefix = decoded.updated_frozen.clone();
         let mode = resolve_effective_mode(&parsed, &decoded);
 
+        let page_size = self.config.page_size.max(1);
+        let total_cands = decoded.candidates.len();
+        let total_pages = ((total_cands + page_size - 1) / page_size).max(1);
+        self.page_index = self.page_index.min(total_pages - 1);
+        let start = self.page_index * page_size;
+        let end = (start + page_size).min(total_cands);
+        let page_candidates = if start < total_cands {
+            decoded.candidates[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+
         self.cached_mode = mode;
-        self.cached_cand_count = decoded.candidates.len();
+        self.cached_cand_count = page_candidates.len();
         self.cached_top_last_span = decoded
             .candidates
             .first()
@@ -473,11 +509,43 @@ impl Session {
             active_key_count: decoded.active_key_count,
             mode,
             preedit_segments: decoded.preedit_segments,
-            candidates: decoded.candidates,
+            candidates: page_candidates,
             decode_us: elapsed_us,
             last_event_note: self.last_event_note.clone(),
             config: self.config.clone(),
+            page_index: self.page_index,
+            total_pages,
         }
+    }
+
+    fn handle_page_next(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
+        if self.atoms.is_empty() {
+            self.page_index = 0;
+            self.last_event_note = "PageNext: buffer idle".to_string();
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
+        }
+        self.page_index = self.page_index.saturating_add(1);
+        self.last_event_note = "PageNext: advanced candidate page".to_string();
+        self.recompute_and_snapshot_with_live(engine, live_entities)
+    }
+
+    fn handle_page_prev(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
+        if self.atoms.is_empty() {
+            self.page_index = 0;
+            self.last_event_note = "PagePrev: buffer idle".to_string();
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
+        }
+        self.page_index = self.page_index.saturating_sub(1);
+        self.last_event_note = "PagePrev: moved to previous candidate page".to_string();
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
     fn handle_backspace(
@@ -485,6 +553,7 @@ impl Session {
         engine: &Engine,
         live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
+        self.page_index = 0;
         if self.atoms.pop().is_some() {
             let parsed = parse_atoms(&self.atoms);
             let new_total = count_active_keys(&parsed.segments);
@@ -529,6 +598,7 @@ impl Session {
         engine: &Engine,
         live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
+        self.page_index = 0;
         if self.atoms.is_empty() {
             self.committed_history.push(' ');
             self.decode_cache.clear();
@@ -597,6 +667,7 @@ impl Session {
         engine: &Engine,
         live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
+        self.page_index = 0;
         if self.atoms.is_empty() {
             self.last_event_note = "Enter (Idle): no raw preedit to commit".to_string();
             return self.recompute_and_snapshot_with_live(engine, live_entities);
@@ -633,23 +704,50 @@ impl Session {
 
         let parsed = parse_atoms(&self.atoms);
         let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
+        self.commit_candidate_from_decoded(engine, &decoded, index);
+        self.recompute_and_snapshot_with_live(engine, live_entities)
+    }
 
-        if index - 1 < decoded.candidates.len() {
-            self.atoms.clear();
+    fn commit_candidate_from_decoded(
+        &mut self,
+        engine: &Engine,
+        decoded: &DecodeOutput,
+        index: usize,
+    ) {
+        let page_size = self.config.page_size.max(1);
+        let total_cands = decoded.candidates.len();
+        let total_pages = ((total_cands + page_size - 1) / page_size).max(1);
+        let clamped_page = self.page_index.min(total_pages - 1);
+        let global_idx = clamped_page * page_size + (index - 1);
+
+        if global_idx < total_cands {
+            let consumed_keys = decoded.candidates[global_idx].consumed_keys;
+            let is_partial = consumed_keys > 0 && consumed_keys < decoded.active_key_count;
+            let committed_chunk =
+                self.record_and_commit_candidate(engine, &decoded.candidates, global_idx);
+            if is_partial {
+                drop_leading_key_atoms(&mut self.atoms, consumed_keys);
+            } else {
+                self.atoms.clear();
+            }
             self.frozen_prefix.clear();
             self.decode_cache.clear();
-            let committed_chunk =
-                self.record_and_commit_candidate(engine, &decoded.candidates, index - 1);
+            self.page_index = 0;
             self.last_committed = Some(committed_chunk.clone());
-            self.last_event_note =
-                format!("Selected candidate #{index}: committed \"{committed_chunk}\"");
+            if is_partial {
+                self.last_event_note = format!(
+                    "Selected partial candidate #{index} (consumed {consumed_keys} keys): committed \"{committed_chunk}\""
+                );
+            } else {
+                self.last_event_note =
+                    format!("Selected candidate #{index}: committed \"{committed_chunk}\"");
+            }
         } else {
             self.last_event_note = format!(
                 "Candidate #{index} out of range (have {})",
-                decoded.candidates.len()
+                total_cands
             );
         }
-        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
     fn handle_printable_char(
@@ -658,6 +756,9 @@ impl Session {
         ch: char,
         live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
+        if !ch.is_ascii_digit() {
+            self.page_index = 0;
+        }
         let parsed = parse_atoms(&self.atoms);
         let cur_mode = if self.atoms.is_empty() {
             InputMode::Idle
@@ -667,6 +768,7 @@ impl Session {
 
         // 1. Inside `VerbatimSpan`: single quote `'` closes (or commits paired single quote if empty `''` and smart_punctuation); all other printable chars append!
         if cur_mode == InputMode::VerbatimSpan {
+            self.page_index = 0;
             if ch == '\'' {
                 if matches!(self.atoms.last(), Some(InputAtom::OpenVerbatimQuote)) {
                     self.atoms.pop();
@@ -930,12 +1032,14 @@ impl Session {
                         return self.handle_select_candidate(engine, digit_val, live_entities);
                     }
                     self.atoms.push(InputAtom::QuickSymChar(ch));
+                    self.page_index = 0;
                     self.last_event_note = format!("Slash symbol: appended '{ch}'");
                     return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
 
                 if ch.is_ascii_lowercase() || matches!(ch, '_' | '-' | '.') {
                     self.atoms.push(InputAtom::QuickSymChar(ch));
+                    self.page_index = 0;
                     self.last_event_note = format!("Slash symbol: appended '{ch}'");
                     return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
@@ -1039,6 +1143,7 @@ impl Session {
 
         // 8. Inside `CapSpan`: `A-Z`, `a-z`, `0-9`, `_`, `-`, `.` stay in `Cap`!
         if cur_mode == InputMode::CapSpan {
+            self.page_index = 0;
             if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
                 self.atoms.push(InputAtom::CapAppend(ch));
                 self.last_event_note = format!("CapSpan: appended '{ch}'");
@@ -1074,6 +1179,7 @@ impl Session {
         // 10. Digits `0..=9` in `Idle` or `DualTrack`:
         if ch.is_ascii_digit() {
             if self.atoms.is_empty() {
+                self.page_index = 0;
                 let s = ch.to_string();
                 let committed_chunk = self.append_to_history(&s);
                 self.last_committed = Some(committed_chunk);
@@ -1085,6 +1191,7 @@ impl Session {
 
             if matches!(parsed.segments.last(), Some(LatticeSegment::Ident { .. })) {
                 self.atoms.push(InputAtom::IdentChar(ch));
+                self.page_index = 0;
                 self.last_event_note = format!("Ident token: appended digit '{ch}'");
                 return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
@@ -1109,6 +1216,7 @@ impl Session {
                     .map(|(_, len)| len)
                     .unwrap_or(1);
                 self.atoms.push(InputAtom::TailIdent { tail_len, ch });
+                self.page_index = 0;
                 self.last_event_note =
                     format!("Appended digit '{ch}' to trailing identifier token");
                 return self.recompute_and_snapshot_with_live(engine, live_entities);
@@ -1168,6 +1276,7 @@ impl Session {
         punct: char,
         live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
+        self.page_index = 0;
         let had_preedit = !self.atoms.is_empty();
         let mut combined = self.flush_preedit_for_punct(engine, decoded, parsed);
         if !had_preedit {
@@ -1659,6 +1768,54 @@ fn count_active_keys(segments: &[LatticeSegment]) -> usize {
         .sum()
 }
 
+fn atom_key_count(atom: InputAtom) -> usize {
+    match atom {
+        InputAtom::CapStart(_)
+        | InputAtom::CapAppend(_)
+        | InputAtom::VerbatimChar(_)
+        | InputAtom::DualChar(_)
+        | InputAtom::TailIdent { .. }
+        | InputAtom::IdentChar(_)
+        | InputAtom::PinyinChar(_)
+        | InputAtom::QuickSymStart(_)
+        | InputAtom::QuickSymChar(_) => 1,
+        InputAtom::CloseCapQuote
+        | InputAtom::OpenVerbatimQuote
+        | InputAtom::CloseVerbatimQuote
+        | InputAtom::Semicolon { .. }
+        | InputAtom::OpenPinyinBacktick
+        | InputAtom::PinyinSemicolon
+        | InputAtom::ClosePinyinLookup { .. } => 0,
+    }
+}
+
+fn is_closing_or_lock_atom(atom: InputAtom) -> bool {
+    matches!(
+        atom,
+        InputAtom::CloseCapQuote
+            | InputAtom::CloseVerbatimQuote
+            | InputAtom::Semicolon { .. }
+            | InputAtom::PinyinSemicolon
+            | InputAtom::ClosePinyinLookup { .. }
+    )
+}
+
+fn drop_leading_key_atoms(atoms: &mut Vec<InputAtom>, keys_to_drop: usize) {
+    if keys_to_drop == 0 {
+        return;
+    }
+    let mut dropped_keys = 0usize;
+    let mut cut = 0usize;
+    while cut < atoms.len() && dropped_keys < keys_to_drop {
+        dropped_keys += atom_key_count(atoms[cut]);
+        cut += 1;
+    }
+    while cut < atoms.len() && is_closing_or_lock_atom(atoms[cut]) {
+        cut += 1;
+    }
+    atoms.drain(0..cut);
+}
+
 /// Convert any mixed Chinese/English sentence into recommended Scheme A keystrokes!
 pub fn encode_sentence_hint_impl(
     sentence: &str,
@@ -1937,5 +2094,111 @@ W\t调用\t2.0\n\
         let fresh_snap = fresh_session.handle_sequence_fast(&engine, "wfjgvzhssmgty");
         assert_eq!(snap.candidates[0].text, fresh_snap.candidates[0].text);
         assert!((snap.candidates[0].score - fresh_snap.candidates[0].score).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_candidate_paging_next_prev_bounds_and_selection() {
+        let engine = mini_engine();
+        let mut cfg = DecodeConfig::default();
+        cfg.page_size = 1; // `jr` has 2 candidates ("人", "仅") -> 2 pages!
+        let mut session = Session::new(cfg);
+
+        session.process_key(&engine, KeyAction::Char { ch: 'j' });
+        let p0 = session.process_key(&engine, KeyAction::Char { ch: 'r' });
+        assert_eq!(p0.page_index, 0);
+        assert!(p0.total_pages >= 2);
+        let total_pages = p0.total_pages;
+        assert_eq!(p0.candidates.len(), 1);
+        assert_eq!(p0.candidates[0].text, "人");
+
+        // PagePrev at page 0 clamps to 0.
+        let still_p0 = session.process_key(&engine, KeyAction::PagePrev);
+        assert_eq!(still_p0.page_index, 0);
+        assert_eq!(still_p0.candidates[0].text, "人");
+
+        // PageNext advances to page 1 ("仅").
+        let p1 = session.process_key(&engine, KeyAction::PageNext);
+        assert_eq!(p1.page_index, 1);
+        assert_eq!(p1.total_pages, total_pages);
+        assert_eq!(p1.candidates.len(), 1);
+        assert_eq!(p1.candidates[0].text, "仅");
+
+        // Advance to the last page and verify clamping at total_pages - 1.
+        let mut last = p1;
+        while last.page_index + 1 < total_pages {
+            last = session.process_key(&engine, KeyAction::PageNext);
+        }
+        let clamped = session.process_key(&engine, KeyAction::PageNext);
+        assert_eq!(clamped.page_index, total_pages - 1);
+
+        // Step back to page 1 ("仅") and select candidate 1 to verify page-relative selection.
+        let mut back = clamped;
+        while back.page_index > 1 {
+            back = session.process_key(&engine, KeyAction::PagePrev);
+        }
+        assert_eq!(back.page_index, 1);
+        assert_eq!(back.candidates[0].text, "仅");
+
+        // SelectCandidate(1) on page 1 commits the 2nd global candidate ("仅") and resets page_index.
+        let committed = session.process_key(&engine, KeyAction::SelectCandidate { index: 1 });
+        assert_eq!(committed.committed.as_deref(), Some("仅"));
+        assert_eq!(committed.page_index, 0);
+        assert_eq!(committed.total_pages, 1);
+        assert!(committed.raw_display.is_empty());
+    }
+
+    #[test]
+    fn test_partial_prefix_commit_preserves_trailing_raw_keys() {
+        let engine = mini_engine();
+        let mut session = Session::new(DecodeConfig::default());
+
+        // Type `wfjg` ("写个", 4 active keys).
+        for ch in "wfjg".chars() {
+            session.process_key(&engine, KeyAction::Char { ch });
+        }
+        let before = session.snapshot(&engine);
+        assert_eq!(before.raw_display, "wfjg");
+        assert_eq!(before.active_key_count, 4);
+
+        // Construct a DecodeOutput where candidate #2 is a partial-prefix candidate consuming only `wf` (2 keys).
+        let partial_cand = CandidateView {
+            text: "写".to_string(),
+            score: -1.0,
+            confidence: 0.3,
+            comment: None,
+            spans: vec![SpanDebug {
+                raw_code: "wf".to_string(),
+                surface: "写".to_string(),
+                kind: SpanKind::Primary2,
+                dict_rank: 1,
+                locked_rank: None,
+                is_frozen: false,
+                lm_score: -1.0,
+                tier_delta: 0.0,
+                rank_penalty: 0.0,
+                cs_delta: 0.0,
+                user_delta: 0.0,
+                annotation: None,
+                total_span_score: -1.0,
+            }],
+            consumed_keys: 2,
+        };
+        let decoded = DecodeOutput {
+            candidates: vec![before.candidates[0].clone(), partial_cand],
+            preedit_segments: before.preedit_segments.clone(),
+            updated_frozen: Vec::new(),
+            active_key_count: 4,
+            trailing_cap_active: false,
+        };
+
+        // Select candidate #2 (partial prefix): commits "写", drops `wf`, leaves `jg` ("个") in preedit!
+        session.commit_candidate_from_decoded(&engine, &decoded, 2);
+        let after = session.recompute_and_snapshot(&engine);
+        assert_eq!(after.committed.as_deref(), Some("写"));
+        assert_eq!(after.committed_history, "写");
+        assert_eq!(after.raw_display, "jg");
+        assert_eq!(after.active_key_count, 2);
+        assert_eq!(after.page_index, 0);
+        assert_eq!(after.candidates[0].text, "个");
     }
 }

@@ -441,6 +441,7 @@ fn gate_post_decode_traditional_filter_and_dedup() {
             annotation: None,
             total_span_score: score,
         }],
+        consumed_keys: 2,
     };
     let deduped = apply_post_filters(
         vec![

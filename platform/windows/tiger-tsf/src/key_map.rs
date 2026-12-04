@@ -9,6 +9,8 @@ pub const VK_BACK: u16 = 0x08;
 pub const VK_RETURN: u16 = 0x0D;
 pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
+pub const VK_PRIOR: u16 = 0x21; // PageUp
+pub const VK_NEXT: u16 = 0x22; // PageDown
 pub const VK_0: u16 = 0x30;
 pub const VK_1: u16 = 0x31;
 pub const VK_9: u16 = 0x39;
@@ -73,6 +75,8 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
         VK_RETURN => is_composing.then_some(KeyAction::Enter),
         VK_BACK => is_composing.then_some(KeyAction::Backspace),
         VK_ESCAPE => is_composing.then_some(KeyAction::Escape),
+        VK_PRIOR => is_composing.then_some(KeyAction::PagePrev),
+        VK_NEXT => is_composing.then_some(KeyAction::PageNext),
 
         // Letters a-z / A-Z
         VK_A..=VK_Z => {
@@ -121,15 +125,27 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
         VK_OEM_1 => Some(KeyAction::Char {
             ch: if mods.shift { ':' } else { ';' },
         }),
-        VK_OEM_PLUS => Some(KeyAction::Char {
-            ch: if mods.shift { '+' } else { '=' },
-        }),
+        VK_OEM_PLUS => {
+            if mods.shift {
+                Some(KeyAction::Char { ch: '+' })
+            } else if is_composing {
+                Some(KeyAction::PageNext)
+            } else {
+                Some(KeyAction::Char { ch: '=' })
+            }
+        }
         VK_OEM_COMMA => Some(KeyAction::Char {
             ch: if mods.shift { '<' } else { ',' },
         }),
-        VK_OEM_MINUS => Some(KeyAction::Char {
-            ch: if mods.shift { '_' } else { '-' },
-        }),
+        VK_OEM_MINUS => {
+            if mods.shift {
+                Some(KeyAction::Char { ch: '_' })
+            } else if is_composing {
+                Some(KeyAction::PagePrev)
+            } else {
+                Some(KeyAction::Char { ch: '-' })
+            }
+        }
         VK_OEM_PERIOD => Some(KeyAction::Char {
             ch: if mods.shift { '>' } else { '.' },
         }),
@@ -260,6 +276,53 @@ mod tests {
         assert!(matches!(
             map_virtual_key(VK_OEM_2 as usize, none, true),
             Some(KeyAction::Char { ch: '/' })
+        ));
+    }
+
+    #[test]
+    fn paging_keys_map_only_while_composing() {
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // PageDown / PageUp pass through when idle, page while composing.
+        assert!(map_virtual_key(VK_NEXT as usize, none, false).is_none());
+        assert!(map_virtual_key(VK_PRIOR as usize, none, false).is_none());
+        assert!(matches!(
+            map_virtual_key(VK_NEXT as usize, none, true),
+            Some(KeyAction::PageNext)
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_PRIOR as usize, none, true),
+            Some(KeyAction::PagePrev)
+        ));
+
+        // Unshifted `=` / `-` page while composing, type literals when idle or shifted (`+`/`_`).
+        assert!(matches!(
+            map_virtual_key(VK_OEM_PLUS as usize, none, true),
+            Some(KeyAction::PageNext)
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_MINUS as usize, none, true),
+            Some(KeyAction::PagePrev)
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_PLUS as usize, none, false),
+            Some(KeyAction::Char { ch: '=' })
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_MINUS as usize, none, false),
+            Some(KeyAction::Char { ch: '-' })
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_PLUS as usize, shift, true),
+            Some(KeyAction::Char { ch: '+' })
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_MINUS as usize, shift, true),
+            Some(KeyAction::Char { ch: '_' })
         ));
     }
 }

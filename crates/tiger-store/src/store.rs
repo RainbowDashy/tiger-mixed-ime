@@ -226,6 +226,8 @@ pub(crate) struct UserStoreInner {
     cache: RwLock<HotCache>,
 }
 
+pub const DEFAULT_HABIT_HALF_LIFE_DAYS: f64 = 45.0;
+
 /// Calibrated habit delta in nats:
 /// - `;` lock boost: `1.55 * ln(1 + locked_hits)`
 /// - Positive boost: `0.55 * ln(1 + pos_hits)` if `locked_hits > 0 || neg_hits > 0`,
@@ -250,6 +252,26 @@ pub(crate) fn compute_entry_delta(pos_hits: u32, locked_hits: u32, neg_hits: u32
         0.0
     };
     lock_boost + pos_boost + neg_penalty
+}
+
+/// Apply exponential time decay with `half_life_days` to a learned habit entry.
+///
+/// If `half_life_days <= 0.0`, `updated_at == 0`, or `now_secs <= updated_at`,
+/// the undecayed base delta is returned unchanged.
+pub fn compute_decayed_delta(
+    pos_hits: u32,
+    locked_hits: u32,
+    neg_hits: u32,
+    updated_at: u64,
+    now_secs: u64,
+    half_life_days: f64,
+) -> f64 {
+    let base = compute_entry_delta(pos_hits, locked_hits, neg_hits);
+    if half_life_days <= 0.0 || updated_at == 0 || now_secs <= updated_at {
+        return base;
+    }
+    let age_days = (now_secs - updated_at) as f64 / 86_400.0;
+    base * 0.5_f64.powf(age_days / half_life_days)
 }
 
 fn compute_bigram_bonus(hits: u32) -> f64 {
@@ -656,6 +678,22 @@ impl UserStoreInner {
         raw_code: &str,
         surface: &str,
     ) -> f64 {
+        self.query_span_delta_with_half_life(
+            prev_char,
+            raw_code,
+            surface,
+            DEFAULT_HABIT_HALF_LIFE_DAYS,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn query_span_delta_with_half_life(
+        &self,
+        prev_char: Option<char>,
+        raw_code: &str,
+        surface: &str,
+        half_life_days: f64,
+    ) -> f64 {
         if raw_code.is_empty() || surface.is_empty() {
             return 0.0;
         }
@@ -664,11 +702,22 @@ impl UserStoreInner {
             return 0.0;
         }
 
+        let now = now_unix_secs();
+
         let global_delta = cache
             .global_habits
             .get(raw_code)
             .and_then(|m| m.get(surface))
-            .map_or(0.0, |s| s.net_delta);
+            .map_or(0.0, |s| {
+                compute_decayed_delta(
+                    s.pos_hits,
+                    s.locked_hits,
+                    s.neg_hits,
+                    s.updated_at,
+                    now,
+                    half_life_days,
+                )
+            });
 
         let ctx_delta = match prev_char {
             Some(ch) => cache
@@ -676,7 +725,16 @@ impl UserStoreInner {
                 .get(&ch)
                 .and_then(|m| m.get(raw_code))
                 .and_then(|m| m.get(surface))
-                .map_or(0.0, |s| s.net_delta),
+                .map_or(0.0, |s| {
+                    compute_decayed_delta(
+                        s.pos_hits,
+                        s.locked_hits,
+                        s.neg_hits,
+                        s.updated_at,
+                        now,
+                        half_life_days,
+                    )
+                }),
             None => 0.0,
         };
 

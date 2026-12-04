@@ -79,6 +79,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
                     annotation: None,
                     total_span_score: -0.1,
                 }],
+                consumed_keys: 14,
             },
             CandidateView {
                 text: "我用虎码写 rust 代码".to_string(),
@@ -86,6 +87,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
                 confidence: 0.14,
                 comment: Some("en_auto".to_string()),
                 spans: vec![],
+                consumed_keys: 14,
             },
             CandidateView {
                 text: "我用虎码写 Rust 代吗".to_string(),
@@ -93,6 +95,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
                 confidence: 0.04,
                 comment: Some("dfmq #2".to_string()),
                 spans: vec![],
+                consumed_keys: 14,
             },
             CandidateView {
                 text: "我用护码写 Rust 代码".to_string(),
@@ -100,6 +103,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
                 confidence: 0.02,
                 comment: Some("hm #3".to_string()),
                 spans: vec![],
+                consumed_keys: 14,
             },
             CandidateView {
                 text: "tuyghmxeRustdfmq".to_string(),
@@ -107,10 +111,13 @@ pub fn sample_snapshot() -> SessionSnapshot {
                 confidence: 0.01,
                 comment: Some("原始编码 (Enter)".to_string()),
                 spans: vec![],
+                consumed_keys: 14,
             },
         ],
         decode_us: 42,
         last_event_note: "Dual-track mixed Chinese + English preview".to_string(),
         config: DecodeConfig::default(),
+        page_index: 0,
+        total_pages: 1,
     }
 }
