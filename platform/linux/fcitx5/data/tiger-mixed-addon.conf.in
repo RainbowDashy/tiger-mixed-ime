@@ -1,0 +1,10 @@
+[Addon]
+Name=Tiger Mixed
+Name[zh_CN]=虎码混输
+Comment=Tiger Mixed (虎码混输) dual-track Chinese/English IME backed by tiger-daemon
+Category=InputMethod
+Library=tiger-mixed
+Type=SharedLibrary
+Version=@PROJECT_VERSION@
+OnDemand=True
+Configurable=False

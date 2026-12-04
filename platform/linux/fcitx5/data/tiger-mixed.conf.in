@@ -1,0 +1,7 @@
+[InputMethod]
+Name=Tiger Mixed (虎码混输)
+Icon=fcitx-tiger-mixed
+Label=虎
+LangCode=zh_CN
+Addon=tiger-mixed
+Configurable=False

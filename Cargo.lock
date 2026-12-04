@@ -265,6 +265,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiger-ffi"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tiger-core",
+ "tiger-types",
+]
+
+[[package]]
 name = "tiger-ipc"
 version = "0.1.0"
 dependencies = [

@@ -6,6 +6,7 @@ members = [
     "crates/tiger-ipc",
     "crates/tiger-store",
     "crates/tiger-core",
+    "crates/tiger-ffi",
     "crates/tiger-server",
     "crates/tiger-cli",
 ]
