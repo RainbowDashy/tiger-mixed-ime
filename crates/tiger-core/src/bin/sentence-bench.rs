@@ -209,7 +209,7 @@ OPTIONS:
 #[derive(Debug, Clone)]
 struct SentenceCase {
     category: String,
-    sentence: String,
+    alternatives: Vec<String>,
 }
 
 /// Deterministic xorshift64* PRNG for reproducible corpus sampling without external crates.
@@ -234,6 +234,15 @@ impl Rng64 {
     }
 }
 
+fn parse_pipe_alternatives(expected_col: &str) -> Vec<String> {
+    expected_col
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceCase>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed reading corpus {}: {e}", path.display()))?;
@@ -245,18 +254,19 @@ fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceC
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        let (category, sentence) = if cols.len() >= 6 {
-            // Chime TSV: category, scheme, app, left_ctx, keys, expected
-            (cols[0].trim().to_string(), cols[5].trim().to_string())
+        let (category, expected_raw) = if cols.len() >= 6 {
+            // Chime TSV: category, scheme, app, left_ctx, keys, expected (supports `alt1|alt2`)
+            (cols[0].trim().to_string(), cols[5].trim())
         } else if cols.len() >= 2 {
-            // Standard 2-col TSV: category, sentence
-            (cols[0].trim().to_string(), cols[1].trim().to_string())
+            // Standard 2-col TSV: category, sentence (also supports `alt1|alt2`)
+            (cols[0].trim().to_string(), cols[1].trim())
         } else {
             // Plain text (Hufu format): one sentence per line
-            ("general".to_string(), trimmed.to_string())
+            ("general".to_string(), trimmed)
         };
 
-        if sentence.is_empty() {
+        let alternatives = parse_pipe_alternatives(expected_raw);
+        if alternatives.is_empty() {
             continue;
         }
         if let Some(filter) = only_category {
@@ -264,7 +274,10 @@ fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceC
                 continue;
             }
         }
-        cases.push(SentenceCase { category, sentence });
+        cases.push(SentenceCase {
+            category,
+            alternatives,
+        });
     }
     Ok(cases)
 }
@@ -524,6 +537,44 @@ fn strip_spaces(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn evaluate_against_alternatives(
+    alt_cmps: &[String],
+    prefix: &str,
+    cand_texts_full: &[String],
+    top1_cmp: &str,
+) -> (Option<usize>, bool, bool, bool, usize) {
+    let hit_rank = if cand_texts_full.is_empty() {
+        let prefix_cmp = strip_spaces(prefix);
+        if alt_cmps.iter().any(|alt| *alt == prefix_cmp) {
+            Some(1)
+        } else {
+            None
+        }
+    } else {
+        cand_texts_full
+            .iter()
+            .take(5)
+            .position(|c| {
+                let cand_cmp = strip_spaces(c);
+                alt_cmps.iter().any(|alt| *alt == cand_cmp)
+            })
+            .map(|idx| idx + 1)
+    };
+
+    let is_top1 = hit_rank == Some(1);
+    let is_top1_ci = alt_cmps
+        .iter()
+        .any(|alt| top1_cmp.eq_ignore_ascii_case(alt));
+    let is_top5 = hit_rank.is_some();
+    let edit_dist = alt_cmps
+        .iter()
+        .map(|alt| levenshtein_chars(alt, top1_cmp))
+        .min()
+        .unwrap_or(0);
+
+    (hit_rank, is_top1, is_top1_ci, is_top5, edit_dist)
+}
+
 fn print_human(r: &SentenceBenchReport, show_errors: usize) {
     println!("=== Tiger Mixed IME Sentence-Level Benchmark ===");
     println!(
@@ -693,12 +744,17 @@ fn main() {
     let mut errors: Vec<ErrorCase> = Vec::new();
 
     for case in &cases {
-        let target = normalize_target_sentence(&case.sentence);
-        if target.is_empty() {
+        let norm_alts: Vec<String> = case
+            .alternatives
+            .iter()
+            .map(|alt| normalize_target_sentence(alt))
+            .filter(|alt| !alt.is_empty())
+            .collect();
+        let Some(target) = norm_alts.first() else {
             skipped_oov += 1;
             continue;
-        }
-        let Some(keystrokes) = encode_sentence(&engine, &target, args.code_mode, args.stem2) else {
+        };
+        let Some(keystrokes) = encode_sentence(&engine, target, args.code_mode, args.stem2) else {
             skipped_oov += 1;
             continue;
         };
@@ -714,7 +770,8 @@ fn main() {
         }
         sent_latencies_ns.push(t_sent.elapsed().as_nanos());
 
-        let target_cmp = strip_spaces(&target);
+        let alt_cmps: Vec<String> = norm_alts.iter().map(|alt| strip_spaces(alt)).collect();
+        let target_cmp = &alt_cmps[0];
         let prefix = snap.committed_history.as_str();
         let full_cand_text = |c_text: &str| -> String {
             if prefix.is_empty() {
@@ -723,33 +780,26 @@ fn main() {
                 format!("{prefix}{c_text}")
             }
         };
-        let top1_raw = snap
+        let top5_full: Vec<String> = snap
             .candidates
-            .first()
+            .iter()
+            .take(5)
             .map(|c| full_cand_text(&c.text))
+            .collect();
+        let top1_raw = top5_full
+            .first()
+            .cloned()
             .unwrap_or_else(|| prefix.to_string());
         let top1_cmp = strip_spaces(&top1_raw);
 
-        let hit_rank = if snap.candidates.is_empty() {
-            if strip_spaces(prefix) == target_cmp {
-                Some(1)
-            } else {
-                None
-            }
-        } else {
-            snap.candidates
-                .iter()
-                .take(5)
-                .position(|c| strip_spaces(&full_cand_text(&c.text)) == target_cmp)
-                .map(|idx| idx + 1)
-        };
-
-        let is_top1 = hit_rank == Some(1);
-        let is_top1_ci = top1_cmp.eq_ignore_ascii_case(&target_cmp);
-        let is_top5 = hit_rank.is_some();
+        let (hit_rank, is_top1, is_top1_ci, is_top5, edit_dist) = evaluate_against_alternatives(
+            &alt_cmps,
+            prefix,
+            &top5_full,
+            &top1_cmp,
+        );
 
         let char_len = target_cmp.chars().count();
-        let edit_dist = levenshtein_chars(&target_cmp, &top1_cmp);
         let key_len = keystrokes.chars().count();
 
         if is_top1 {
@@ -757,8 +807,8 @@ fn main() {
         } else {
             errors.push(ErrorCase {
                 category: case.category.clone(),
-                expected: target.clone(),
-                actual_top1: top1_raw.to_string(),
+                expected: norm_alts.join("|"),
+                actual_top1: top1_raw,
                 hit_rank,
                 keystrokes: keystrokes.clone(),
             });
@@ -874,5 +924,54 @@ fn main() {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         print_human(&report, args.show_errors);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pipe_alternatives_parsing_and_evaluation() {
+        let alts = parse_pipe_alternatives(" |配置 Nginx 做反向代理 | 配置 nginx 做反向代理| ");
+        assert_eq!(
+            alts,
+            vec!["配置 Nginx 做反向代理", "配置 nginx 做反向代理"]
+        );
+
+        let alt_cmps: Vec<String> = alts.iter().map(|a| strip_spaces(a)).collect();
+
+        // Second alternative matches Top-1 -> Top-1 hit, Top-1 (no-case) hit, Hit@5 rank 1, edit_dist 0
+        let cands_alt2 = vec!["配置 nginx 做反向代理".to_string()];
+        let top1_cmp = strip_spaces(&cands_alt2[0]);
+        let (rank, is_top1, is_top1_ci, is_top5, dist) =
+            evaluate_against_alternatives(&alt_cmps, "", &cands_alt2, &top1_cmp);
+        assert_eq!(rank, Some(1));
+        assert!(is_top1);
+        assert!(is_top1_ci);
+        assert!(is_top5);
+        assert_eq!(dist, 0);
+
+        // Case-only difference on Top-1 (`NGINX`), exact match on #3 -> Hit@5 rank 3, Top-1 (no-case) hit
+        let cands_rank3 = vec![
+            "配置 NGINX 做反向代理".to_string(),
+            "配置其他代理".to_string(),
+            "配置 nginx 做反向代理".to_string(),
+        ];
+        let top1_upper = strip_spaces(&cands_rank3[0]);
+        let (rank2, is_top1_2, is_top1_ci_2, is_top5_2, dist2) =
+            evaluate_against_alternatives(&alt_cmps, "", &cands_rank3, &top1_upper);
+        assert_eq!(rank2, Some(3));
+        assert!(!is_top1_2);
+        assert!(is_top1_ci_2);
+        assert!(is_top5_2);
+        assert_eq!(dist2, 4); // "NGINX" vs "Nginx" = 4 uppercase chars differ
+
+        // Min edit distance picks closer alternative (`制定` vs `制订` against `制度`: both dist 1; against `制定方案` = dist 2 vs 3)
+        let pair_cmps = vec!["制订".to_string(), "制定".to_string()];
+        let cands_miss = vec!["制定了".to_string()];
+        let (_, _, _, _, min_d) =
+            evaluate_against_alternatives(&pair_cmps, "", &cands_miss, "制定了");
+        assert_eq!(min_d, 1);
     }
 }

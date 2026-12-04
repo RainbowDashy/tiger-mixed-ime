@@ -2,8 +2,13 @@ use std::collections::{HashMap, HashSet};
 use tiger_types::{CharCodeInfo, CodeBadge, SpanKind};
 
 /// Top-N frequent characters eligible for automatic 2-letter and 3-letter prefix derivation
-/// in Tiger 2/3/4-code whole-sentence mode ("虎码二三四码整句").
+/// in standard Tiger 2/3/4-code whole-sentence mode ("虎码二三四码整句").
 const DERIVED_PREFIX_TOP_CHARS: usize = 3500;
+
+/// Extended Top-N frequent characters eligible for automatic prefix derivation
+/// in 2-code cruise mode (`enable_1jian_stem2 = true`; ranks `3501..=7500` carry
+/// `cruise_only_prefix = true`).
+const DERIVED_PREFIX_CRUISE_TOP_CHARS: usize = 7500;
 
 #[derive(Debug, Clone)]
 pub struct DictEntry {
@@ -12,6 +17,9 @@ pub struct DictEntry {
     /// True if this entry was an explicit primary short/full code in `tigress.dict.yaml`
     /// (as opposed to a derived 2/3-letter prefix of a longer code).
     pub is_explicit_short: bool,
+    /// True if this entry is a derived prefix of a character ranked `3501..=7500`,
+    /// intended only for 2-code cruise mode (`enable_1jian_stem2 = true`).
+    pub cruise_only_prefix: bool,
     pub weight: u64,
     pub file_order: usize,
 }
@@ -44,6 +52,7 @@ struct CharCodeItem {
     code: String,
     kind: SpanKind,
     is_explicit_short: bool,
+    cruise_only_prefix: bool,
 }
 
 pub struct TigerDict {
@@ -265,7 +274,8 @@ impl TigerDict {
             }
         }
 
-        // Determine Top ~7,000 common characters eligible for automatic 2/3-prefix derivation!
+        // Determine Top 3,500 standard chars and ranks 3,501..=7,500 cruise-only chars
+        // eligible for automatic 2/3-prefix derivation.
         let mut ranked_chars: Vec<(char, u64, usize)> = char_max_weight
             .iter()
             .filter(|(_, &w)| w > 0)
@@ -274,13 +284,20 @@ impl TigerDict {
         ranked_chars.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
         let mut prefix_eligible: HashSet<char> = ranked_chars
-            .into_iter()
+            .iter()
             .take(DERIVED_PREFIX_TOP_CHARS)
-            .map(|(ch, _, _)| ch)
+            .map(|&(ch, _, _)| ch)
             .collect();
         for &ch in one_jian_map.keys() {
             prefix_eligible.insert(ch);
         }
+        let cruise_prefix_eligible: HashSet<char> = ranked_chars
+            .iter()
+            .skip(DERIVED_PREFIX_TOP_CHARS)
+            .take(DERIVED_PREFIX_CRUISE_TOP_CHARS.saturating_sub(DERIVED_PREFIX_TOP_CHARS))
+            .map(|&(ch, _, _)| ch)
+            .filter(|ch| !prefix_eligible.contains(ch))
+            .collect();
 
         let mut by_code: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut by_char: HashMap<char, Vec<CharCodeItem>> =
@@ -368,6 +385,7 @@ impl TigerDict {
                     ch,
                     kind,
                     is_explicit_short,
+                    cruise_only_prefix: false,
                     weight: effective_weight,
                     file_order: *order,
                 });
@@ -375,6 +393,7 @@ impl TigerDict {
                     code: code.clone(),
                     kind,
                     is_explicit_short,
+                    cruise_only_prefix: false,
                 });
                 code_entries += 1;
             }
@@ -390,6 +409,7 @@ impl TigerDict {
                             ch,
                             kind: SpanKind::Stem2,
                             is_explicit_short: false,
+                            cruise_only_prefix: false,
                             weight: meta.max_weight,
                             file_order: min_order,
                         });
@@ -397,13 +417,18 @@ impl TigerDict {
                             code: stem.clone(),
                             kind: SpanKind::Stem2,
                             is_explicit_short: false,
+                            cruise_only_prefix: false,
                         });
                     }
                 }
             }
 
-            // 2. True Tiger 2/3/4-code prefix derivation (`full[0..2]` and `full[0..3]`) for Top ~7,000 common chars!
-            if prefix_eligible.contains(&ch) {
+            // 2. Mode-aware Tiger 2/3/4-code prefix derivation (`full[0..2]` and `full[0..3]`):
+            //    ranks 1..=3500 (`cruise_only_prefix = false`) + ranks 3501..=7500 (`cruise_only_prefix = true`).
+            let is_std_prefix = prefix_eligible.contains(&ch);
+            let is_cruise_prefix = !is_std_prefix && cruise_prefix_eligible.contains(&ch);
+            if is_std_prefix || is_cruise_prefix {
+                let cruise_only_prefix = is_cruise_prefix;
                 if let Some((longest_code, _, _)) = codes
                     .iter()
                     .filter(|(c, _, _)| c.len() >= 3)
@@ -419,6 +444,7 @@ impl TigerDict {
                             ch,
                             kind: SpanKind::Primary2,
                             is_explicit_short: false,
+                            cruise_only_prefix,
                             weight: meta.max_weight,
                             file_order: min_order,
                         });
@@ -426,6 +452,7 @@ impl TigerDict {
                             code: p2.to_string(),
                             kind: SpanKind::Primary2,
                             is_explicit_short: false,
+                            cruise_only_prefix,
                         });
                     }
 
@@ -448,6 +475,7 @@ impl TigerDict {
                                 ch,
                                 kind: p3_kind,
                                 is_explicit_short: false,
+                                cruise_only_prefix,
                                 weight: p3_weight,
                                 file_order: min_order,
                             });
@@ -455,6 +483,7 @@ impl TigerDict {
                                 code: p3.to_string(),
                                 kind: p3_kind,
                                 is_explicit_short: false,
+                                cruise_only_prefix,
                             });
                         }
                     }
@@ -464,15 +493,19 @@ impl TigerDict {
 
         // Sort each code bucket:
         // 1. Non-redundant tiers ahead of redundant tiers.
-        // 2. Official explicit codes (and 1-jian Stem2) ahead of derived 2/3-prefixes so explicit
-        //    Rime dictionary ranks (`uks;` -> #2 `汞`, `rui;` -> #2 `帷`) are 100% preserved!
+        // 2. Official explicit codes (and 1-jian Stem2) ahead of standard derived 2/3-prefixes,
+        //    which in turn rank ahead of cruise-only (`3501..=7500`) derived prefixes so explicit
+        //    Rime dictionary ranks (`uks;` -> #2 `汞`, `rui;` -> #2 `帷`) and standard prefix ranks
+        //    are 100% preserved!
         // 3. True character weight DESC, then file_order ASC.
         for list in by_code.values_mut() {
             list.sort_by(|a, b| {
                 let subtier = |e: &DictEntry| -> u8 {
                     if e.is_explicit_short && e.weight > 0 {
-                        3
+                        4
                     } else if e.kind == SpanKind::Stem2 {
+                        3
+                    } else if !e.cruise_only_prefix && e.weight > 0 {
                         2
                     } else if e.weight > 0 {
                         1
@@ -557,6 +590,7 @@ impl TigerDict {
                     code: code.clone(),
                     kind: entry.kind,
                     is_explicit_short: entry.is_explicit_short,
+                    cruise_only_prefix: entry.cruise_only_prefix,
                 });
             }
         }
@@ -624,7 +658,8 @@ impl TigerDict {
     }
 
     /// Reverse lookup for UI inspector (`lookup_chars`).
-    /// Shows explicit codes + optional `Stem2` (when `enable_stem2` is true) + derived 2-prefix if no explicit 2-code exists.
+    /// Shows explicit codes + optional `Stem2` and derived prefixes (including `cruise_only_prefix`
+    /// for ranks `3501..=7500`) when `enable_stem2` is true.
     pub fn lookup_char_info(&self, ch: char, enable_stem2: bool) -> Option<CharCodeInfo> {
         let items = self.by_char.get(&ch)?;
         let mut badges: Vec<CodeBadge> = items
@@ -633,13 +668,11 @@ impl TigerDict {
                 SpanKind::Single1 => false,
                 SpanKind::Stem2 => enable_stem2,
                 SpanKind::Primary2 | SpanKind::Primary3 => {
-                    // Show official explicit codes always, and show derived prefixes when `enable_stem2` is true
-                    // (or if desired; keeping official codes clean when `enable_stem2 == false` preserves exact tier inspection!).
-                    item.is_explicit_short
-                        || matches!(item.kind, SpanKind::Redundant3 | SpanKind::Redundant4)
-                        || enable_stem2
+                    // Show official explicit codes always; show derived prefixes (including
+                    // `cruise_only_prefix` ranks 3501..=7500) when `enable_stem2` is true.
+                    item.is_explicit_short || enable_stem2
                 }
-                _ => true,
+                _ => !item.cruise_only_prefix || enable_stem2,
             })
             .map(|item| CodeBadge {
                 code: item.code.clone(),
@@ -665,15 +698,14 @@ impl TigerDict {
     }
 
     /// Optimal whole-sentence Tiger code for `encode_sentence_hint` (prefers unambiguous official primary codes,
-    /// plus `Stem2` when `enable_stem2 == true`).
+    /// plus `Stem2` and derived 2-prefixes — including `cruise_only_prefix` ranks `3501..=7500` — when `enable_stem2 == true`).
     pub fn optimal_sentence_code(&self, ch: char, enable_stem2: bool) -> Option<String> {
         let items = self.by_char.get(&ch)?;
         items
             .iter()
             .filter(|item| match item.kind {
-                SpanKind::Primary2 | SpanKind::Primary3 | SpanKind::Primary4 => {
-                    item.is_explicit_short
-                }
+                SpanKind::Primary2 => item.is_explicit_short || enable_stem2,
+                SpanKind::Primary3 | SpanKind::Primary4 => item.is_explicit_short,
                 SpanKind::Stem2 => enable_stem2,
                 _ => false,
             })
@@ -736,5 +768,50 @@ fn update_prefix_best(
         }
     } else {
         map.insert(prefix.to_string(), PrefixCompletion { ch, weight });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mode_aware_derived_prefixes_3500_vs_7500() {
+        let mut yaml = String::from("...\n");
+        for rank in 1..=7600usize {
+            let ch = char::from_u32(0x4E00 + rank as u32).unwrap();
+            let weight = 100_000usize.saturating_sub(rank);
+            yaml.push_str(&format!("{ch}\t{weight}\tabcd\n"));
+        }
+        let dict = TigerDict::from_yaml(&yaml).expect("parse synthetic dict");
+
+        let ch_3500 = char::from_u32(0x4E00 + 3500).unwrap();
+        let ch_3501 = char::from_u32(0x4E00 + 3501).unwrap();
+        let ch_7500 = char::from_u32(0x4E00 + 7500).unwrap();
+        let ch_7501 = char::from_u32(0x4E00 + 7501).unwrap();
+
+        let ab_entries = dict.by_code().get("ab").expect("ab bucket");
+        let e_3500 = ab_entries.iter().find(|e| e.ch == ch_3500).expect("3500 in ab");
+        assert!(!e_3500.cruise_only_prefix);
+
+        let e_3501 = ab_entries.iter().find(|e| e.ch == ch_3501).expect("3501 in ab");
+        assert!(e_3501.cruise_only_prefix);
+
+        let e_7500 = ab_entries.iter().find(|e| e.ch == ch_7500).expect("7500 in ab");
+        assert!(e_7500.cruise_only_prefix);
+
+        assert!(ab_entries.iter().all(|e| e.ch != ch_7501));
+
+        // lookup_char_info & optimal_sentence_code honor enable_stem2
+        let info_std = dict.lookup_char_info(ch_3501, false).unwrap();
+        assert_eq!(info_std.codes.len(), 1);
+        assert_eq!(info_std.codes[0].code, "abcd");
+        assert_eq!(dict.optimal_sentence_code(ch_3501, false).as_deref(), Some("abcd"));
+
+        let info_cruise = dict.lookup_char_info(ch_3501, true).unwrap();
+        assert!(info_cruise.codes.iter().any(|b| b.code == "ab" && b.tier == SpanKind::Primary2));
+        assert_eq!(dict.optimal_sentence_code(ch_3501, true).as_deref(), Some("ab"));
+        assert_eq!(dict.optimal_sentence_code(ch_7500, true).as_deref(), Some("ab"));
+        assert_eq!(dict.optimal_sentence_code(ch_7501, true).as_deref(), Some("abcd"));
     }
 }

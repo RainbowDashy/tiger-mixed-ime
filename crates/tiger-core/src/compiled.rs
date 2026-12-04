@@ -361,6 +361,10 @@ fn decode_span_kind(tag: u8) -> Result<SpanKind, String> {
     }
 }
 
+const ENTRY_FLAG_EXPLICIT_SHORT: u8 = 0x01;
+const ENTRY_FLAG_CRUISE_ONLY_PREFIX: u8 = 0x02;
+const ENTRY_KNOWN_FLAGS: u8 = ENTRY_FLAG_EXPLICIT_SHORT | ENTRY_FLAG_CRUISE_ONLY_PREFIX;
+
 // ---------------------------------------------------------------------------
 // Section 1: TigerDict
 // ---------------------------------------------------------------------------
@@ -391,9 +395,18 @@ fn encode_dict(buf: &mut Vec<u8>, dict: &TigerDict) -> Result<(), String> {
         write_str(buf, code)?;
         write_len_u32(buf, entries.len(), "code bucket entry count")?;
         for entry in entries {
+            let flags = (if entry.is_explicit_short {
+                ENTRY_FLAG_EXPLICIT_SHORT
+            } else {
+                0
+            }) | (if entry.cruise_only_prefix {
+                ENTRY_FLAG_CRUISE_ONLY_PREFIX
+            } else {
+                0
+            });
             write_char(buf, entry.ch);
             write_u8(buf, encode_span_kind(entry.kind));
-            write_bool(buf, entry.is_explicit_short);
+            write_u8(buf, flags);
             write_u64(buf, entry.weight);
             write_u64(buf, entry.file_order as u64);
         }
@@ -447,7 +460,12 @@ fn decode_dict(r: &mut BinReader<'_>) -> Result<TigerDict, String> {
         for _ in 0..entry_len {
             let ch = r.read_char()?;
             let kind = decode_span_kind(r.read_u8()?)?;
-            let is_explicit_short = r.read_bool()?;
+            let flags = r.read_u8()?;
+            if (flags & !ENTRY_KNOWN_FLAGS) != 0 {
+                return Err(format!("Invalid DictEntry flags in TGRDCT01: 0x{flags:02x}"));
+            }
+            let is_explicit_short = (flags & ENTRY_FLAG_EXPLICIT_SHORT) != 0;
+            let cruise_only_prefix = (flags & ENTRY_FLAG_CRUISE_ONLY_PREFIX) != 0;
             let weight = r.read_u64()?;
             let file_order = usize::try_from(r.read_u64()?)
                 .map_err(|_| "file_order exceeds usize::MAX".to_string())?;
@@ -455,6 +473,7 @@ fn decode_dict(r: &mut BinReader<'_>) -> Result<TigerDict, String> {
                 ch,
                 kind,
                 is_explicit_short,
+                cruise_only_prefix,
                 weight,
                 file_order,
             });
@@ -779,6 +798,44 @@ X\tR\t的\t1.0
             .abs()
                 < 1e-12
         );
+
+        // Verify `cruise_only_prefix` bitflag round-trips through TGRDCT01 mmap
+        let mut cruise_yaml = String::from("...\n");
+        for rank in 1..=3505usize {
+            let ch = char::from_u32(0x4E00 + rank as u32).unwrap();
+            let w = 50_000usize - rank;
+            cruise_yaml.push_str(&format!("{ch}\t{w}\txyzw\n"));
+        }
+        let cruise_dict = TigerDict::from_yaml(&cruise_yaml).expect("cruise dict");
+        let cruise_path = temp_path("cruise_flag");
+        write_compiled(&cruise_path, &cruise_dict, &lexicon, &lm).expect("write cruise dict");
+        let (cd2, _, _) = load_compiled(&cruise_path).expect("load cruise dict");
+        let _ = fs::remove_file(&cruise_path);
+
+        let ch_3500 = char::from_u32(0x4E00 + 3500).unwrap();
+        let ch_3501 = char::from_u32(0x4E00 + 3501).unwrap();
+        let xy_entries = cd2.by_code().get("xy").expect("xy bucket");
+        assert!(
+            !xy_entries
+                .iter()
+                .find(|e| e.ch == ch_3500)
+                .unwrap()
+                .cruise_only_prefix
+        );
+        assert!(
+            xy_entries
+                .iter()
+                .find(|e| e.ch == ch_3501)
+                .unwrap()
+                .cruise_only_prefix
+        );
+        assert_eq!(cd2.lookup_char_info(ch_3501, false).unwrap().codes.len(), 1);
+        assert!(cd2
+            .lookup_char_info(ch_3501, true)
+            .unwrap()
+            .codes
+            .iter()
+            .any(|b| b.code == "xy"));
     }
 
     #[test]

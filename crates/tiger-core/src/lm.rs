@@ -66,6 +66,20 @@ const CURATED_TECH_COMPOUNDS: &[(&str, f64)] = &[
     ("选重", 2.12),
     ("顶屏", 2.12),
     ("反查", 2.12),
+    ("文档", 2.12),
+    ("分层", 2.12),
+    ("深层", 2.12),
+    ("底层", 2.12),
+    ("嵌入层", 2.18),
+    ("抽象层", 2.18),
+    ("层级", 2.12),
+    ("内存", 2.12),
+    ("内存池", 2.18),
+    ("连接池", 2.18),
+    ("数据集", 2.18),
+    ("预取", 2.12),
+    ("背压", 2.12),
+    ("定位", 2.12),
 ];
 
 fn inject_curated_tech_compounds(words_short: &mut HashMap<[char; 5], f64>) {
@@ -571,16 +585,16 @@ X\tR\t写\t0.9
                             .get(&(c1, ch))
                             .map(|&v| v.exp())
                             .unwrap_or(u);
-                        ((0.65 * t + 0.25 * b + 0.10 * u).ln(), true)
+                        ((0.80 * t + 0.18 * b + 0.02 * u).ln(), true)
                     } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                         let b = ln_b.exp();
-                        ((0.75 * b + 0.25 * u).ln(), true)
+                        ((0.94 * b + 0.06 * u).ln(), true)
                     } else {
                         (ln_u - 1.35, false)
                     }
                 } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                     let b = ln_b.exp();
-                    ((0.75 * b + 0.25 * u).ln(), true)
+                    ((0.94 * b + 0.06 * u).ln(), true)
                 } else {
                     (ln_u - 1.35, false)
                 }
@@ -613,7 +627,11 @@ X\tR\t写\t0.9
             key[prefix_take] = ch;
             if let Some(&raw_bonus) = self.words_short.get(&key) {
                 let bonus = if prefix_take == 1 && matched_ngram {
-                    raw_bonus * 0.55
+                    if raw_bonus >= 1.6 {
+                        raw_bonus
+                    } else {
+                        raw_bonus * 0.75
+                    }
                 } else {
                     raw_bonus
                 };
@@ -794,9 +812,13 @@ mod tests {
         let key_ciku = ['词', '库', '\0', '\0', '\0'];
         let key_huigun = ['回', '滚', '\0', '\0', '\0'];
         let key_neih = ['内', '核', '态', '\0', '\0'];
+        let key_wendang = ['文', '档', '\0', '\0', '\0'];
+        let key_neicunchi = ['内', '存', '池', '\0', '\0'];
         assert!(lm.words_short.get(&key_ciku).copied().unwrap_or(0.0) >= 2.08);
         assert!(lm.words_short.get(&key_huigun).copied().unwrap_or(0.0) >= 2.08);
         assert!(lm.words_short.get(&key_neih).copied().unwrap_or(0.0) >= 2.08);
+        assert!(lm.words_short.get(&key_wendang).copied().unwrap_or(0.0) >= 2.08);
+        assert!(lm.words_short.get(&key_neicunchi).copied().unwrap_or(0.0) >= 2.08);
 
         // Full OOV rescue when fivegram is absent (observed == false):
         let oov_boosted = lm.apply_oov_compound_rescue(-6.0, '库', &['词', '\0', '\0', '\0'], 1);
@@ -832,5 +854,60 @@ mod tests {
             "expected 1.35 unobserved-bigram backoff, got diff {}",
             bos_score - unobs_score
         );
+    }
+
+    #[test]
+    fn test_kn_interpolation_and_2char_w_multiplier() {
+        let lm = ZhLm::from_tsv(
+            "\
+U\t件\t-8.0
+B\t文件\t-1.5
+T\t写文件\t-0.7
+W\t文件\t1.80
+U\t个\t-5.0
+B\t写个\t-2.0
+W\t写个\t1.20
+",
+        );
+        let dict = TigerDict::from_yaml("...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n个\tjg\t100\n")
+            .expect("dict");
+
+        // Observed bigram + W >= 1.6 keeps full raw_bonus (1.80) and uses 0.94*b + 0.06*u.
+        let s_bi = lm.score_zh_char(
+            '件',
+            ContextToken::Bos,
+            ContextToken::Zh('文'),
+            &['文', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        let exp_bi = (0.94 * (-1.5_f64).exp() + 0.06 * (-8.0_f64).exp()).ln() + 1.80;
+        assert!((s_bi - exp_bi).abs() < 1e-12);
+
+        // Observed trigram + W >= 1.6 uses 0.80*t + 0.18*b + 0.02*u + full raw_bonus (1.80).
+        let s_tri = lm.score_zh_char(
+            '件',
+            ContextToken::Zh('写'),
+            ContextToken::Zh('文'),
+            &['写', '文', '\0', '\0'],
+            2,
+            &dict,
+        );
+        let exp_tri = (0.80 * (-0.7_f64).exp() + 0.18 * (-1.5_f64).exp() + 0.02 * (-8.0_f64).exp())
+            .ln()
+            + 1.80;
+        assert!((s_tri - exp_tri).abs() < 1e-12);
+
+        // Observed bigram + W < 1.6 (`写个` W=1.20) scales by 0.75.
+        let s_low_w = lm.score_zh_char(
+            '个',
+            ContextToken::Bos,
+            ContextToken::Zh('写'),
+            &['写', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        let exp_low_w = (0.94 * (-2.0_f64).exp() + 0.06 * (-5.0_f64).exp()).ln() + 1.20 * 0.75;
+        assert!((s_low_w - exp_low_w).abs() < 1e-12);
     }
 }

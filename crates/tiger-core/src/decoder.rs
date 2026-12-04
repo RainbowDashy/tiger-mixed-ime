@@ -1773,28 +1773,37 @@ fn populate_dual_edges(
                 for (dict_rank, entry) in
                     dict.active_entries(slice, allow_single1).take(scan_limit)
                 {
+                    if entry.cruise_only_prefix && !config.enable_1jian_stem2 {
+                        continue;
+                    }
                     let tier_delta = if has_fivegram {
                         match entry.kind {
                             SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus,
+                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
                             SpanKind::Primary3 => {
                                 if entry.is_explicit_short {
-                                    0.25
+                                    0.45
                                 } else {
-                                    0.0
+                                    -0.75
                                 }
                             }
                             SpanKind::Primary2 => {
-                                if entry.is_explicit_short {
-                                    0.12
-                                } else {
+                                if config.enable_1jian_stem2 {
                                     0.0
+                                } else if entry.is_explicit_short {
+                                    if dict_rank == 1 {
+                                        0.35
+                                    } else {
+                                        0.20
+                                    }
+                                } else {
+                                    -0.80
                                 }
                             }
                             SpanKind::Stem2 => {
                                 if config.enable_1jian_stem2 {
-                                    0.25
+                                    0.0
                                 } else {
                                     -0.45
                                 }
@@ -1814,14 +1823,14 @@ fn populate_dual_edges(
                                 }
                             }
                             SpanKind::Primary2 => {
-                                if entry.is_explicit_short {
+                                if config.enable_1jian_stem2 {
+                                    0.0
+                                } else if entry.is_explicit_short {
                                     if dict_rank == 1 {
                                         0.45
                                     } else {
                                         0.20
                                     }
-                                } else if config.enable_1jian_stem2 {
-                                    -0.35
                                 } else {
                                     -0.60
                                 }
@@ -1839,7 +1848,9 @@ fn populate_dual_edges(
                     let rank_scale = if has_fivegram {
                         0.05
                     } else if slen == 2 {
-                        if entry.is_explicit_short {
+                        if config.enable_1jian_stem2 {
+                            0.06
+                        } else if entry.is_explicit_short {
                             0.26
                         } else {
                             0.30
@@ -2481,8 +2492,8 @@ fn run_beam_dp(
     let mut scored_finals: Vec<(f64, usize)> = Vec::with_capacity(final_nodes.len());
     for (idx, node) in final_nodes.iter().enumerate() {
         let mut adj_score = node.score;
+        collect_node_chain(node, &arena, &mut chain_buf);
         if has_fg {
-            collect_node_chain(node, &arena, &mut chain_buf);
             let ends_complete_zh = chain_buf.last().is_some_and(|n| {
                 let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
                 edge.kind != SpanKind::IncompleteTail
