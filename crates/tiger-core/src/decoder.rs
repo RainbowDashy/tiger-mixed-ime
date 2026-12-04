@@ -1792,20 +1792,45 @@ fn populate_dual_edges(
                                     0.0
                                 }
                             }
-                            SpanKind::Stem2 => 0.25,
+                            SpanKind::Stem2 => {
+                                if config.enable_1jian_stem2 {
+                                    0.25
+                                } else {
+                                    -0.45
+                                }
+                            }
                             _ => 0.0,
                         }
                     } else {
                         match entry.kind {
                             SpanKind::Redundant3 => -0.25 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.25 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus,
-                            SpanKind::Primary3 => 0.45,
+                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
+                            SpanKind::Primary3 => {
+                                if entry.is_explicit_short {
+                                    0.50
+                                } else {
+                                    -0.40
+                                }
+                            }
                             SpanKind::Primary2 => {
                                 if entry.is_explicit_short {
-                                    0.12
+                                    if dict_rank == 1 {
+                                        0.45
+                                    } else {
+                                        0.20
+                                    }
+                                } else if config.enable_1jian_stem2 {
+                                    -0.35
                                 } else {
+                                    -0.60
+                                }
+                            }
+                            SpanKind::Stem2 => {
+                                if config.enable_1jian_stem2 {
                                     0.0
+                                } else {
+                                    -0.85
                                 }
                             }
                             _ => 0.0,
@@ -1814,7 +1839,11 @@ fn populate_dual_edges(
                     let rank_scale = if has_fivegram {
                         0.05
                     } else if slen == 2 {
-                        0.12
+                        if entry.is_explicit_short {
+                            0.26
+                        } else {
+                            0.30
+                        }
                     } else {
                         0.45
                     };
@@ -1868,53 +1897,71 @@ fn populate_dual_edges(
             // 2. Modeless lowercase `EngAuto` (require `slen >= 3` across both 5-gram and trigram modes so 2-code Tiger chars like `呢=cv`, `里=dl`, `饿=qt` are never hijacked by 2-letter acronyms; user types `CV`/`Qt` or `'cv'`!).
             let min_en_auto_len = 3usize;
             if slen >= min_en_auto_len {
-                if let Some(en_entry) = lexicon.exact(slice) {
-                    let (mut lm_base, cs_base, char_equiv) = compute_en_auto_terms(
-                        en_entry.log_prob,
-                        slen,
-                        en_entry.is_tech,
-                        has_fivegram,
-                        config,
-                    );
-                    // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`, `AOT`) typed in
-                    // lowercase unconditionally (even across 2-code Tiger boundaries like `cb|ao|tx -> AOT`).
-                    if slen == 3 && en_entry.surface.chars().all(|c| c.is_ascii_uppercase()) {
-                        lm_base -= 3.5;
-                    }
-                    let cf_habit = if config.enable_user_learning {
-                        config.user_learning_scale
-                            * store.query_span_delta_at(None, slice, &en_entry.surface, now_secs)
-                    } else {
-                        0.0
-                    };
-                    let extra_bonus = extras.span_bonus(slice, &en_entry.surface);
-                    let intrinsic = lm_base + cs_base + char_equiv + cf_habit + extra_bonus;
-                    let en_edge = CandidateEdge {
-                        raw_start: base_offset + start,
-                        raw_end: base_offset + end,
-                        raw_code: slice.to_string(),
-                        surface: en_entry.surface.clone(),
-                        kind: SpanKind::EngAuto,
-                        dict_rank: 1,
-                        locked_rank: lock_at_end,
-                        intrinsic_score: intrinsic,
-                        annotation: None,
-                        payload: EdgePayload::En {
-                            lm_base,
-                            cs_base,
-                            char_reward_equiv: char_equiv,
-                        },
-                    };
+                let g_start = base_offset + start;
+                let g_end = base_offset + end;
+                let is_standalone = g_start == 0 && g_end == total_keys;
 
-                    // Insert `EngAuto` at its natural position relative to Tiger candidates while keeping Tiger `dict_rank` order intact!
-                    let insert_pos = slot_candidates
-                        .iter()
-                        .position(|c| intrinsic > c.intrinsic_score)
-                        .unwrap_or(slot_candidates.len());
-                    slot_candidates.insert(insert_pos, en_edge);
-                } else if slen >= 5 && config.english_typo_correct {
+                if let Some(en_entry) = lexicon.exact(slice) {
+                    let allow_en_auto = !(slen == 3
+                        && config.app_profile == AppProfile::General
+                        && (!en_entry.is_tech || en_entry.surface != slice));
+                    if allow_en_auto {
+                        let (mut lm_base, cs_base, char_equiv) = compute_en_auto_terms(
+                            en_entry.log_prob,
+                            slen,
+                            en_entry.is_tech,
+                            has_fivegram,
+                            config,
+                        );
+                        // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`, `AOT`) typed in
+                        // lowercase unconditionally (even across 2-code Tiger boundaries like `cb|ao|tx -> AOT`).
+                        if slen == 3 && en_entry.surface.chars().all(|c| c.is_ascii_uppercase()) {
+                            lm_base -= 3.5;
+                        }
+                        let cf_habit = if config.enable_user_learning {
+                            config.user_learning_scale
+                                * store.query_span_delta_at(None, slice, &en_entry.surface, now_secs)
+                        } else {
+                            0.0
+                        };
+                        let extra_bonus = extras.span_bonus(slice, &en_entry.surface);
+                        let intrinsic = lm_base + cs_base + char_equiv + cf_habit + extra_bonus;
+                        let en_edge = CandidateEdge {
+                            raw_start: base_offset + start,
+                            raw_end: base_offset + end,
+                            raw_code: slice.to_string(),
+                            surface: en_entry.surface.clone(),
+                            kind: SpanKind::EngAuto,
+                            dict_rank: 1,
+                            locked_rank: lock_at_end,
+                            intrinsic_score: intrinsic,
+                            annotation: None,
+                            payload: EdgePayload::En {
+                                lm_base,
+                                cs_base,
+                                char_reward_equiv: char_equiv,
+                            },
+                        };
+
+                        // Insert `EngAuto` at its natural position relative to Tiger candidates while keeping Tiger `dict_rank` order intact!
+                        let insert_pos = slot_candidates
+                            .iter()
+                            .position(|c| intrinsic > c.intrinsic_score)
+                            .unwrap_or(slot_candidates.len());
+                        slot_candidates.insert(insert_pos, en_edge);
+                    }
+                } else if slen >= 5
+                    && config.english_typo_correct
+                    && (config.app_profile != AppProfile::General || is_standalone)
+                {
                     // 3. Edit-distance-1 `EngTypo` recovery (`reivew -> review`).
-                    let extra_typo_pen = if has_fivegram { 3.2 } else { 1.8 };
+                    let extra_typo_pen = if has_fivegram {
+                        3.2
+                    } else if is_standalone {
+                        0.0
+                    } else {
+                        2.4
+                    };
                     for (t_idx, (en_entry, typo_kind)) in
                         lexicon.typo_candidates(slice, 2).into_iter().enumerate()
                     {
@@ -2085,10 +2132,25 @@ fn compute_en_auto_terms(
 
     if has_fivegram {
         let char_equiv = (slen as f64 / 2.55) * 2.05;
-        let non_tech_guard = if is_tech { 0.0 } else { -2.8 };
+        let non_tech_guard = if dev_tech { 0.0 } else { -2.8 };
         let short3_guard = if slen == 3 { -1.55 } else { 0.0 };
         let lm_base =
             -2.05 * (slen as f64) + 0.40 * (raw_log_prob + 5.2) + non_tech_guard + short3_guard;
+        return (lm_base, cs_base, char_equiv);
+    }
+
+    if config.app_profile == AppProfile::General {
+        let non_tech_guard = if is_tech { 0.0 } else { -2.4 };
+        let short_guard = if slen == 3 {
+            -2.0
+        } else if slen == 4 && !is_tech {
+            -1.8
+        } else {
+            0.0
+        };
+        let lm_base =
+            -1.95 * (slen as f64) + 0.42 * (raw_log_prob + 5.0) + non_tech_guard + short_guard;
+        let char_equiv = (slen as f64 / 2.6) * config.char_reward;
         return (lm_base, cs_base, char_equiv);
     }
 
@@ -2470,13 +2532,56 @@ fn run_beam_dp(
                     }
                 }
             }
+        } else if chain_buf.len() >= 2 {
+            let mut zh_run: Vec<char> = Vec::with_capacity(chain_buf.len());
+            for i in 0..chain_buf.len() {
+                let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);
+                let is_zh_span = matches!(
+                    edge.kind,
+                    SpanKind::Primary2
+                        | SpanKind::Stem2
+                        | SpanKind::Primary3
+                        | SpanKind::Primary4
+                        | SpanKind::Redundant3
+                        | SpanKind::Redundant4
+                );
+                if is_zh_span && edge.locked_rank.is_none() {
+                    let ch = edge.surface.chars().next().unwrap_or('\0');
+                    if is_cjk_char(ch) {
+                        zh_run.push(ch);
+                        let left_zh = if i > 0 {
+                            edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
+                                .surface
+                                .chars()
+                                .last()
+                                .filter(|&c| is_cjk_char(c))
+                        } else {
+                            None
+                        };
+                        let right_zh = chain_buf.get(i + 1).and_then(|rn| {
+                            edge_for_node(rn, edges_by_start, tail_edges_by_start)
+                                .surface
+                                .chars()
+                                .next()
+                                .filter(|&c| is_cjk_char(c))
+                        });
+                        adj_score -= lm.char_isolation_penalty_3g(left_zh, ch, right_zh, dict);
+                    }
+                } else {
+                    if zh_run.len() >= 3 {
+                        adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+                    }
+                    zh_run.clear();
+                }
+            }
+            if zh_run.len() >= 3 {
+                adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+            }
         }
         scored_finals.push((adj_score, idx));
     }
 
-    if has_fg {
-        scored_finals.sort_by(|a, b| b.0.total_cmp(&a.0));
-    }
+    scored_finals.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     // Materialize `SpanRangeDebug` (String allocations) ONLY for the final deduplicated top-K candidates!
     let mut seen_rendered: HashSet<String> = HashSet::with_capacity(max_returned_cands * 2);

@@ -3,7 +3,7 @@ use tiger_types::{CharCodeInfo, CodeBadge, SpanKind};
 
 /// Top-N frequent characters eligible for automatic 2-letter and 3-letter prefix derivation
 /// in Tiger 2/3/4-code whole-sentence mode ("虎码二三四码整句").
-const DERIVED_PREFIX_TOP_CHARS: usize = 7000;
+const DERIVED_PREFIX_TOP_CHARS: usize = 3500;
 
 #[derive(Debug, Clone)]
 pub struct DictEntry {
@@ -469,11 +469,20 @@ impl TigerDict {
         // 3. True character weight DESC, then file_order ASC.
         for list in by_code.values_mut() {
             list.sort_by(|a, b| {
-                let a_official = a.is_explicit_short || a.kind == SpanKind::Stem2;
-                let b_official = b.is_explicit_short || b.kind == SpanKind::Stem2;
+                let subtier = |e: &DictEntry| -> u8 {
+                    if e.is_explicit_short && e.weight > 0 {
+                        3
+                    } else if e.kind == SpanKind::Stem2 {
+                        2
+                    } else if e.weight > 0 {
+                        1
+                    } else {
+                        0
+                    }
+                };
                 is_primary_tier(b.kind)
                     .cmp(&is_primary_tier(a.kind))
-                    .then_with(|| b_official.cmp(&a_official))
+                    .then_with(|| subtier(b).cmp(&subtier(a)))
                     .then_with(|| b.weight.cmp(&a.weight))
                     .then_with(|| a.file_order.cmp(&b.file_order))
             });

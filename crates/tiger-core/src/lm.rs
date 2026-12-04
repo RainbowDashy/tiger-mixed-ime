@@ -515,8 +515,9 @@ X\tR\t写\t0.9
                 *pair_weights.entry((c1, c2)).or_insert(0) += weight;
             }
 
-            let bonus =
-                (1.35 + 0.25 * ((weight as f64 + 1.0).ln() - 3.0)).clamp(1.15, 3.20);
+            let bonus = (0.155 * (weight as f64 + 1.0).ln() - 0.20
+                + 0.22 * (chars.len() as f64 - 2.0))
+                .clamp(0.05, 1.85);
             if chars.len() <= 5 {
                 let mut key = ['\0'; 5];
                 for (i, &c) in chars.iter().enumerate() {
@@ -529,9 +530,9 @@ X\tR\t写\t0.9
         }
 
         for ((c1, c2), pw) in pair_weights {
-            if !self.bigrams.contains_key(&(c1, c2)) {
-                let denom = (c1_totals.get(&c1).copied().unwrap_or(pw) as f64) + 1800.0;
-                let ln_cond = ((pw as f64) / denom).ln().clamp(-6.5, -0.35);
+            if pw >= 25 && !self.bigrams.contains_key(&(c1, c2)) {
+                let denom = (c1_totals.get(&c1).copied().unwrap_or(pw) as f64) + 2500.0;
+                let ln_cond = ((pw as f64) / denom).ln().clamp(-8.50, -1.20);
                 self.bigrams.insert((c1, c2), ln_cond);
             }
         }
@@ -560,7 +561,7 @@ X\tR\t写\t0.9
         let ln_u = self.unigram_ln_prob(ch, dict);
         let u = ln_u.exp();
 
-        let base_ln = match prev1 {
+        let (base_ln, matched_ngram) = match prev1 {
             ContextToken::Zh(c1) => {
                 if let ContextToken::Zh(c0) = prev2 {
                     if let Some(&ln_t) = self.trigrams.get(&(c0, c1, ch)) {
@@ -570,18 +571,18 @@ X\tR\t写\t0.9
                             .get(&(c1, ch))
                             .map(|&v| v.exp())
                             .unwrap_or(u);
-                        (0.65 * t + 0.25 * b + 0.10 * u).ln()
+                        ((0.65 * t + 0.25 * b + 0.10 * u).ln(), true)
                     } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                         let b = ln_b.exp();
-                        (0.75 * b + 0.25 * u).ln()
+                        ((0.75 * b + 0.25 * u).ln(), true)
                     } else {
-                        ln_u - 1.35
+                        (ln_u - 1.35, false)
                     }
                 } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                     let b = ln_b.exp();
-                    (0.75 * b + 0.25 * u).ln()
+                    ((0.75 * b + 0.25 * u).ln(), true)
                 } else {
-                    ln_u - 1.35
+                    (ln_u - 1.35, false)
                 }
             }
             ContextToken::En => {
@@ -589,15 +590,15 @@ X\tR\t写\t0.9
                 if let ContextToken::Zh(c0) = prev2 {
                     if let Some(&ln_b) = self.bigrams.get(&(c0, ch)) {
                         let b = ln_b.exp();
-                        (0.30 * b + 0.70 * u).ln()
+                        ((0.30 * b + 0.70 * u).ln(), false)
                     } else {
-                        ln_u
+                        (ln_u, false)
                     }
                 } else {
-                    ln_u
+                    (ln_u, false)
                 }
             }
-            ContextToken::Bos => ln_u,
+            ContextToken::Bos => (ln_u, false),
         };
 
         // Check 2..=5 char contiguous Chinese word suffixes ending at `ch`.
@@ -610,7 +611,12 @@ X\tR\t写\t0.9
                 key[j] = zh_tail[start + j];
             }
             key[prefix_take] = ch;
-            if let Some(&bonus) = self.words_short.get(&key) {
+            if let Some(&raw_bonus) = self.words_short.get(&key) {
+                let bonus = if prefix_take == 1 && matched_ngram {
+                    raw_bonus * 0.55
+                } else {
+                    raw_bonus
+                };
                 if bonus > best_word_bonus {
                     best_word_bonus = bonus;
                 }
@@ -618,6 +624,80 @@ X\tR\t写\t0.9
         }
 
         base_ln + best_word_bonus
+    }
+
+    /// 3-gram rare-character isolation penalty (mirrors `char_isolation_penalty_5g`).
+    pub(crate) fn char_isolation_penalty_3g(
+        &self,
+        left: Option<char>,
+        ch: char,
+        right: Option<char>,
+        dict: &TigerDict,
+    ) -> f64 {
+        let ln_u = self.unigram_ln_prob(ch, dict);
+        let non_bmp = (ch as u32) > 0xFFFF;
+        if !non_bmp && ln_u >= -11.2 {
+            return 0.0;
+        }
+        if let Some(l) = left {
+            if self.bigrams.contains_key(&(l, ch)) {
+                return 0.0;
+            }
+        }
+        if let Some(r) = right {
+            if self.bigrams.contains_key(&(ch, r)) {
+                return 0.0;
+            }
+        }
+        if non_bmp || ln_u < -13.0 {
+            4.5
+        } else {
+            2.5
+        }
+    }
+
+    /// Non-overlapping optimal word-partition adjustment (`dp_best - overlapping_sum <= 0.0`)
+    /// to penalize overlapping `W` double-counts in 3-gram N-best reranking.
+    pub(crate) fn nbest_partition_adjustment(&self, zh_run: &[char]) -> f64 {
+        let n = zh_run.len();
+        if n < 3 {
+            return 0.0;
+        }
+        let mut dp = [0.0_f64; 65];
+        let mut heap_dp = Vec::new();
+        let dp_slice: &mut [f64] = if n <= 64 {
+            &mut dp[..=n]
+        } else {
+            heap_dp.resize(n + 1, 0.0_f64);
+            &mut heap_dp[..]
+        };
+
+        let mut overlapping_sum = 0.0_f64;
+        for end in 1..=n {
+            let mut best = dp_slice[end - 1];
+            let mut max_ending_here = 0.0_f64;
+            let max_len = end.min(5);
+            for wlen in 2..=max_len {
+                let start = end - wlen;
+                let mut key = ['\0'; 5];
+                for j in 0..wlen {
+                    key[j] = zh_run[start + j];
+                }
+                if let Some(&w) = self.words_short.get(&key) {
+                    if w > max_ending_here {
+                        max_ending_here = w;
+                    }
+                    let cand = dp_slice[start] + w;
+                    if cand > best {
+                        best = cand;
+                    }
+                }
+            }
+            dp_slice[end] = best;
+            overlapping_sum += max_ending_here;
+        }
+
+        (dp_slice[n] - overlapping_sum).min(0.0)
     }
 
     pub fn cross_left_bonus(&self, prev1: ContextToken) -> f64 {
