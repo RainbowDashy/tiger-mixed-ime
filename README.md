@@ -46,4 +46,37 @@ cargo test --release
 cargo run --release -p tiger-server
 ```
 
-> **可选五阶大模型挂载**：由于 `sentence-fivegram-mobile.bin`（约 387 MB）超出 Git 单文件体积限制，已被 `.gitignore` 忽略。将其放入 `data/sentence-fivegram-mobile.bin` 或设置环境变量 `TIGER_FIVEGRAM_BIN=/path/to/sentence-fivegram-mobile.bin` 即可自动加载启用。
+## 基准评测（Benchmarking）
+
+仓库内置两套评测 CLI（均默认 `NOLEARN`，不污染用户自学习库）：
+
+- `sentence-bench`（[crates/tiger-core/src/bin/sentence-bench.rs](crates/tiger-core/src/bin/sentence-bench.rs)）：整句首选率（Top-1 / Wilson 95% CI）、Hit@5、字准确率（CER）、平均码长与逐键延迟（p50 / p99），支持内置 [benchmarks/sentences_suite.tsv](benchmarks/sentences_suite.tsv) 及外部语料。
+- `ime-bench`（[crates/tiger-core/src/bin/ime-bench.rs](crates/tiger-core/src/bin/ime-bench.rs)）：冷启动耗时、RSS 内存占用、逐键/上屏微基准与退格编辑流吞吐。
+
+```bash
+# 拉取外部开源语料（Chime holdout、万象、虎符 100/50k）到 benchmarks/external/（已 gitignore）
+python3 tools/fetch_external_benchmarks.py
+
+# 强制 3-gram 内置模型评测（即使 data/sentence-fivegram-mobile.bin 存在）
+TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
+  --app-profile general --corpus benchmarks/external/chime_holdout.tsv
+
+# 5-gram 模式评测（自动挂载 data/sentence-fivegram-mobile.bin），并记录到 JSONL 历史
+cargo run --release --bin sentence-bench -- \
+  --app-profile general --corpus benchmarks/external/hufu_100.txt \
+  --record benchmarks/history.jsonl --tag main-5g
+
+# 运行微基准（冷启动 / RSS / 延迟分布）
+cargo run --release --bin ime-bench
+```
+
+### 当前基准结果（`AppProfile::General`，`code_mode=standard`，`NOLEARN`）
+
+| 评测集 | 3-gram 首选率 (`Hit@5`) | 3-gram 字准确率 | 5-gram 首选率 (`Hit@5`) | 5-gram 字准确率 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Chime Holdout** (`1,010`) | `96.44%` (`98.91%`) | `99.46%` | **`99.41%`** (`100.00%`) | `99.94%` |
+| **万象语料** (`399`) | `95.74%` (`99.25%`) | `99.46%` | **`98.25%`** (`100.00%`) | `99.86%` |
+| **虎符 100** (`99`) | `91.92%` (`97.98%`) | `99.12%` | **`97.98%`** (`100.00%`) | `99.83%` |
+| **内置混合套件** (`91`) | `94.51%` (`96.70%`) | `99.30%` | **`97.80%`** (`98.90%`) | `99.89%` |
+
+> **可选五阶大模型挂载**：由于 `sentence-fivegram-mobile.bin`（`TCSKNM03`，约 387 MB）超出 Git 单文件体积限制，已被 `.gitignore` 忽略。可从 `viui798/viui-tiger-sentense` 的 `v0.3.28` Release 下载并解压其中的 `sentence-fivegram-mobile.bin`（压缩包内带一层目录前缀）放到 `data/sentence-fivegram-mobile.bin`，或通过环境变量 `TIGER_FIVEGRAM_BIN=/path/to/sentence-fivegram-mobile.bin` 指定路径即可自动启用。
