@@ -8,7 +8,10 @@ mod punct;
 mod store;
 
 use std::path::Path;
-use tiger_types::{CustomPhraseEntry, UpsertPhraseRequest, UserStoreSummary};
+use tiger_types::{
+    CustomPhraseEntry, UpsertPhraseRequest, UserStoreSummary, UserSyncImportReport,
+    UserSyncSnapshot,
+};
 
 use companion::{expand_macros_now, CompanionInner};
 use store::UserStoreInner;
@@ -133,6 +136,28 @@ impl UserStore {
         self.inner.query_bigram_bonus(left_char, right_char)
     }
 
+    pub fn record_app_commit(&self, app_id: &str, surfaces: &[String]) {
+        self.inner.record_app_commit(app_id, surfaces);
+    }
+
+    pub fn app_affinity_bonus(&self, app_id: &str, surface: &str) -> f64 {
+        self.inner.app_affinity_bonus(app_id, surface)
+    }
+
+    pub fn record_paired_correction(
+        &self,
+        raw_code: &str,
+        rejected_surface: &str,
+        preferred_surface: &str,
+    ) {
+        self.inner
+            .record_paired_correction(raw_code, rejected_surface, preferred_surface);
+    }
+
+    pub fn paired_correction_delta(&self, raw_code: &str, surface: &str) -> f64 {
+        self.inner.paired_correction_delta(raw_code, surface)
+    }
+
     pub fn match_inline_phrases(&self, raw_slice: &str) -> Vec<CustomPhraseEntry> {
         self.inner.match_inline_phrases(raw_slice)
     }
@@ -163,6 +188,17 @@ impl UserStore {
 
     pub fn clear_habits(&self, clear_phrases: bool, clear_notebook: bool) -> Result<(), String> {
         self.inner.clear_habits(clear_phrases, clear_notebook)
+    }
+
+    pub fn export_sync_snapshot(&self) -> UserSyncSnapshot {
+        self.inner.export_sync_snapshot()
+    }
+
+    pub fn import_sync_snapshot(
+        &self,
+        snapshot: &UserSyncSnapshot,
+    ) -> Result<UserSyncImportReport, String> {
+        self.inner.import_sync_snapshot(snapshot)
     }
 
     pub fn summary(&self) -> UserStoreSummary {
@@ -712,5 +748,294 @@ mod tests {
         assert_eq!(tao_entry.full_code, "dfaq");
         assert_eq!(tao_entry.short_code, "df");
         assert!(!tao_entry.root_split.is_empty());
+    }
+
+    #[test]
+    fn paired_negative_feedback_boosts_preferred_penalizes_rejected_and_persists() {
+        let db_path = unique_temp_db_path("paired_feedback");
+        {
+            let store = UserStore::open(&db_path).expect("open db");
+
+            // Unseen and degenerate inputs return 0.0 / no-op.
+            assert_eq!(store.paired_correction_delta("rui", "维"), 0.0);
+            store.record_paired_correction("rui", "维", "维");
+            store.record_paired_correction("", "维", "帷");
+            assert_eq!(store.paired_correction_delta("rui", "维"), 0.0);
+
+            // Recording a paired correction boosts preferred and penalizes rejected.
+            store.record_paired_correction("rui", "维", "帷");
+            let pref_1 = store.paired_correction_delta("rui", "帷");
+            let rej_1 = store.paired_correction_delta("rui", "维");
+            assert!(
+                pref_1 > 0.7 && pref_1 < 1.0,
+                "expected ~+0.80 nats for 1st preferred, got {pref_1}"
+            );
+            assert!(
+                rej_1 < -0.8 && rej_1 > -1.1,
+                "expected ~-0.94 nats for 1st rejected, got {rej_1}"
+            );
+            assert_eq!(store.paired_correction_delta("rui", "唯"), 0.0);
+
+            // Repeated corrections grow smoothly and clamp cleanly.
+            for _ in 0..80 {
+                store.record_paired_correction("rui", "维", "帷");
+            }
+            assert_eq!(store.paired_correction_delta("rui", "帷"), 3.0);
+            assert_eq!(store.paired_correction_delta("rui", "维"), -3.5);
+        }
+
+        // Persists across DB reopen via SQLite WAL.
+        {
+            let reopened = UserStore::open(&db_path).expect("reopen db");
+            assert_eq!(reopened.paired_correction_delta("rui", "帷"), 3.0);
+            assert_eq!(reopened.paired_correction_delta("rui", "维"), -3.5);
+
+            // clear_habits clears paired negative feedback as well.
+            reopened.clear_habits(false, false).expect("clear habits");
+            assert_eq!(reopened.paired_correction_delta("rui", "帷"), 0.0);
+            assert_eq!(reopened.paired_correction_delta("rui", "维"), 0.0);
+        }
+
+        cleanup_temp_db(&db_path);
+    }
+
+    #[test]
+    fn app_affinity_is_per_app_bounded_and_persists() {
+        let db_path = unique_temp_db_path("app_affinity");
+        {
+            let store = UserStore::open(&db_path).expect("open db");
+
+            // Unseen returns 0.0; empty inputs are ignored.
+            assert_eq!(store.app_affinity_bonus("com.microsoft.VSCode", "Rust"), 0.0);
+            store.record_app_commit("", &["Rust".to_string()]);
+            store.record_app_commit("com.microsoft.VSCode", &["".to_string()]);
+            assert_eq!(store.app_affinity_bonus("com.microsoft.VSCode", "Rust"), 0.0);
+
+            // Record commits in VSCode vs WeChat.
+            store.record_app_commit(
+                "com.microsoft.VSCode",
+                &["Rust".to_string(), "async".to_string()],
+            );
+            let b1 = store.app_affinity_bonus("com.microsoft.VSCode", "Rust");
+            assert!(
+                b1 > 0.15 && b1 < 0.25,
+                "expected ~0.17 nats on 1st app hit, got {b1}"
+            );
+            // Isolated per app_id.
+            assert_eq!(store.app_affinity_bonus("com.tencent.xinWeChat", "Rust"), 0.0);
+
+            // Repeated hits saturate cleanly at 0.85 nats.
+            for _ in 0..50 {
+                store.record_app_commit("com.microsoft.VSCode", &["Rust".to_string()]);
+            }
+            let b_sat = store.app_affinity_bonus("com.microsoft.VSCode", "Rust");
+            assert!(
+                (b_sat - 0.85).abs() < 1e-9,
+                "expected app affinity bonus capped at 0.85, got {b_sat}"
+            );
+        }
+
+        // Reopen verifies persistence and clear_habits wipes it.
+        {
+            let reopened = UserStore::open(&db_path).expect("reopen db");
+            assert!(
+                (reopened.app_affinity_bonus("com.microsoft.VSCode", "Rust") - 0.85).abs() < 1e-9
+            );
+            assert!(reopened.app_affinity_bonus("com.microsoft.VSCode", "async") > 0.15);
+
+            reopened.clear_habits(false, false).expect("clear habits");
+            assert_eq!(reopened.app_affinity_bonus("com.microsoft.VSCode", "Rust"), 0.0);
+            assert_eq!(
+                reopened.app_affinity_bonus("com.microsoft.VSCode", "async"),
+                0.0
+            );
+        }
+
+        cleanup_temp_db(&db_path);
+    }
+
+    #[test]
+    fn tigersync_roundtrip_and_idempotent_merge() {
+        let store_a = UserStore::open_in_memory().expect("store A");
+        store_a.record_commit(
+            &[CommitSpanRecord {
+                prev_char: Some('水'),
+                raw_code: "uks".to_string(),
+                surface: "汞".to_string(),
+                was_semicolon_locked: true,
+                beaten_top1_surface: None,
+            }],
+            "水汞",
+        );
+        store_a.record_app_commit("com.apple.Terminal", &["cargo".to_string()]);
+        store_a.record_paired_correction("rui", "维", "帷");
+
+        let snap_a = store_a.export_sync_snapshot();
+        assert_eq!(snap_a.version, 1);
+        assert!(snap_a.exported_at_secs > 0);
+        assert_eq!(snap_a.habits.len(), 2);
+        assert_eq!(snap_a.bigrams.len(), 1);
+        assert_eq!(snap_a.app_affinity.len(), 1);
+        assert_eq!(snap_a.negative_feedback.len(), 1);
+
+        // JSON round-trip (`.tigersync` wire format).
+        let json = serde_json::to_string(&snap_a).expect("serialize snapshot");
+        let decoded: UserSyncSnapshot =
+            serde_json::from_str(&json).expect("deserialize snapshot");
+        assert_eq!(decoded, snap_a);
+
+        // Import into store B twice -> strictly idempotent (max on counts, never double-counted).
+        let store_b = UserStore::open_in_memory().expect("store B");
+        let report1 = store_b
+            .import_sync_snapshot(&decoded)
+            .expect("first import");
+        assert_eq!(report1.habits_merged, 2);
+        assert_eq!(report1.bigrams_merged, 1);
+        assert_eq!(report1.app_affinity_merged, 1);
+        assert_eq!(report1.negative_feedback_merged, 1);
+        assert_eq!(report1.total_habits, 2);
+
+        let delta_after_1 = store_b.query_span_delta(Some('水'), "uks", "汞");
+        let app_after_1 = store_b.app_affinity_bonus("com.apple.Terminal", "cargo");
+        let paired_after_1 = store_b.paired_correction_delta("rui", "帷");
+        let snap_b1 = store_b.export_sync_snapshot();
+
+        let report2 = store_b
+            .import_sync_snapshot(&decoded)
+            .expect("second import");
+        assert_eq!(report2.total_habits, 2);
+        assert_eq!(
+            store_b.query_span_delta(Some('水'), "uks", "汞"),
+            delta_after_1
+        );
+        assert_eq!(
+            store_b.app_affinity_bonus("com.apple.Terminal", "cargo"),
+            app_after_1
+        );
+        assert_eq!(store_b.paired_correction_delta("rui", "帷"), paired_after_1);
+
+        let snap_b2 = store_b.export_sync_snapshot();
+        assert_eq!(snap_b2.habits, snap_b1.habits);
+        assert_eq!(snap_b2.bigrams, snap_b1.bigrams);
+        assert_eq!(snap_b2.app_affinity, snap_b1.app_affinity);
+        assert_eq!(snap_b2.negative_feedback, snap_b1.negative_feedback);
+
+        // Reject unsupported snapshot versions.
+        let mut bad_snap = decoded;
+        bad_snap.version = 99;
+        assert!(store_b.import_sync_snapshot(&bad_snap).is_err());
+    }
+
+    #[test]
+    fn tigersync_tombstone_prevents_resurrection_and_purges_stale_local_rows() {
+        use tiger_types::{
+            UserSyncAppAffinity, UserSyncBigram, UserSyncHabit, UserSyncNegativeFeedback,
+        };
+
+        // 1. Local clear_habits records cleared_before_epoch; importing older items must NOT resurrect them.
+        let db_path = unique_temp_db_path("tombstone");
+        {
+            let store = UserStore::open(&db_path).expect("open db");
+            store.clear_habits(false, false).expect("clear habits");
+            let cleared_ts = store.export_sync_snapshot().cleared_before_epoch;
+            assert!(cleared_ts > 0, "clear_habits must record tombstone epoch");
+
+            let stale_ts = cleared_ts.saturating_sub(120);
+            let fresh_ts = cleared_ts.saturating_add(10);
+
+            let incoming = UserSyncSnapshot {
+                version: 1,
+                exported_at_secs: fresh_ts,
+                cleared_before_epoch: 0,
+                habits: vec![
+                    UserSyncHabit {
+                        raw_code: "old".to_string(),
+                        context_prev: String::new(),
+                        surface: "旧".to_string(),
+                        pos_hits: 5,
+                        locked_hits: 2,
+                        neg_hits: 0,
+                        updated_at: stale_ts,
+                    },
+                    UserSyncHabit {
+                        raw_code: "new".to_string(),
+                        context_prev: String::new(),
+                        surface: "新".to_string(),
+                        pos_hits: 3,
+                        locked_hits: 1,
+                        neg_hits: 0,
+                        updated_at: fresh_ts,
+                    },
+                ],
+                bigrams: vec![UserSyncBigram {
+                    left_char: "旧".to_string(),
+                    right_char: "词".to_string(),
+                    hits: 4,
+                    updated_at: stale_ts,
+                }],
+                app_affinity: vec![UserSyncAppAffinity {
+                    app_id: "com.apple.Terminal".to_string(),
+                    surface: "stale_cmd".to_string(),
+                    hits: 10,
+                    updated_at: stale_ts,
+                }],
+                negative_feedback: vec![UserSyncNegativeFeedback {
+                    raw_code: "old".to_string(),
+                    rejected_surface: "甲".to_string(),
+                    preferred_surface: "乙".to_string(),
+                    count: 3,
+                    updated_at: stale_ts,
+                }],
+            };
+
+            let report = store
+                .import_sync_snapshot(&incoming)
+                .expect("import with local tombstone");
+            assert_eq!(report.habits_merged, 1);
+            assert_eq!(report.bigrams_merged, 0);
+            assert_eq!(report.app_affinity_merged, 0);
+            assert_eq!(report.negative_feedback_merged, 0);
+            assert_eq!(report.total_habits, 1);
+
+            assert_eq!(store.query_span_delta(None, "old", "旧"), 0.0);
+            assert!(store.query_span_delta(None, "new", "新") > 1.0);
+            assert_eq!(store.query_bigram_bonus('旧', '词'), 0.0);
+            assert_eq!(
+                store.app_affinity_bonus("com.apple.Terminal", "stale_cmd"),
+                0.0
+            );
+            assert_eq!(store.paired_correction_delta("old", "乙"), 0.0);
+        }
+
+        // 2. Reopen preserves tombstone in store_meta, and an incoming newer tombstone purges stale local rows.
+        {
+            let reopened = UserStore::open(&db_path).expect("reopen db");
+            let before = reopened.export_sync_snapshot();
+            assert!(before.cleared_before_epoch > 0);
+            assert_eq!(before.habits.len(), 1);
+
+            let newer_tombstone = before.cleared_before_epoch + 1000;
+            let purge_snap = UserSyncSnapshot {
+                version: 1,
+                exported_at_secs: newer_tombstone,
+                cleared_before_epoch: newer_tombstone,
+                habits: Vec::new(),
+                bigrams: Vec::new(),
+                app_affinity: Vec::new(),
+                negative_feedback: Vec::new(),
+            };
+
+            let report = reopened
+                .import_sync_snapshot(&purge_snap)
+                .expect("import newer tombstone");
+            assert_eq!(report.total_habits, 0);
+            assert_eq!(reopened.query_span_delta(None, "new", "新"), 0.0);
+            assert_eq!(
+                reopened.export_sync_snapshot().cleared_before_epoch,
+                newer_tombstone
+            );
+        }
+
+        cleanup_temp_db(&db_path);
     }
 }

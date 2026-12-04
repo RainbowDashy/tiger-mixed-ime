@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use tiger_types::{
     CustomPhraseEntry, LookupNotebookEntry, UpsertPhraseRequest, UserHabitEntry, UserStoreSummary,
+    UserSyncAppAffinity, UserSyncBigram, UserSyncHabit, UserSyncImportReport,
+    UserSyncNegativeFeedback, UserSyncSnapshot,
 };
 
 use crate::companion::{expand_macros_now, is_cjk_char};
@@ -37,15 +39,40 @@ impl HabitSlot {
 struct BigramSlot {
     hits: u32,
     bonus: f64,
+    updated_at: u64,
 }
 
 impl BigramSlot {
-    fn new(hits: u32) -> Self {
+    fn new(hits: u32, updated_at: u64) -> Self {
         Self {
             hits,
             bonus: compute_bigram_bonus(hits),
+            updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AppAffinitySlot {
+    hits: u32,
+    bonus: f64,
+    updated_at: u64,
+}
+
+impl AppAffinitySlot {
+    fn new(hits: u32, updated_at: u64) -> Self {
+        Self {
+            hits,
+            bonus: compute_app_affinity_bonus(hits),
+            updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NegFeedbackSlot {
+    count: u32,
+    updated_at: u64,
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +85,14 @@ struct HotCache {
     extra_ctx_habits: HashMap<(String, String, String), HabitSlot>,
     /// Personal adjacent CJK bigrams `(left_char, right_char)`.
     bigrams: HashMap<(char, char), BigramSlot>,
+    /// Per-app surface affinity `app_id -> surface -> slot`.
+    app_affinity: HashMap<String, HashMap<String, AppAffinitySlot>>,
+    /// Paired negative feedback `raw_code -> (rejected_surface, preferred_surface) -> slot`.
+    negative_feedback: HashMap<String, HashMap<(String, String), NegFeedbackSlot>>,
+    /// Precomputed O(1) paired correction deltas `raw_code -> surface -> delta`.
+    paired_deltas: HashMap<String, HashMap<String, f64>>,
+    /// Tombstone watermark persisted in `store_meta.cleared_before_epoch`.
+    cleared_before_epoch: u64,
     /// All custom phrases sorted by `(sort_order ASC, id ASC)`.
     phrases: Vec<CustomPhraseEntry>,
     /// Enabled inline custom phrases (excluding `/` and `;` triggers) indexed by `code`.
@@ -135,6 +170,53 @@ impl HotCache {
             }
         }
     }
+
+    fn rebuild_paired_deltas_for(&mut self, raw_code: &str) {
+        let Some(pairs) = self.negative_feedback.get(raw_code) else {
+            self.paired_deltas.remove(raw_code);
+            return;
+        };
+        if pairs.is_empty() {
+            self.paired_deltas.remove(raw_code);
+            return;
+        }
+
+        let mut counts: HashMap<&str, (u32, u32)> = HashMap::new();
+        for ((rejected, preferred), slot) in pairs {
+            if slot.count == 0 {
+                continue;
+            }
+            let rej_entry = counts.entry(rejected.as_str()).or_insert((0, 0));
+            rej_entry.0 = rej_entry.0.saturating_add(slot.count);
+            let pref_entry = counts.entry(preferred.as_str()).or_insert((0, 0));
+            pref_entry.1 = pref_entry.1.saturating_add(slot.count);
+        }
+
+        let mut deltas: HashMap<String, f64> = HashMap::with_capacity(counts.len());
+        for (surface, (rej_count, pref_count)) in counts {
+            let delta = compute_paired_correction_delta(pref_count, rej_count);
+            if delta != 0.0 {
+                deltas.insert(surface.to_string(), delta);
+            }
+        }
+
+        if deltas.is_empty() {
+            self.paired_deltas.remove(raw_code);
+        } else {
+            self.paired_deltas.insert(raw_code.to_string(), deltas);
+        }
+    }
+
+    fn total_habit_count(&self) -> usize {
+        let global: usize = self.global_habits.values().map(HashMap::len).sum();
+        let ctx: usize = self
+            .ctx_habits
+            .values()
+            .flat_map(|by_code| by_code.values())
+            .map(HashMap::len)
+            .sum();
+        global + ctx + self.extra_ctx_habits.len()
+    }
 }
 
 pub(crate) struct UserStoreInner {
@@ -176,6 +258,28 @@ fn compute_bigram_bonus(hits: u32) -> f64 {
     } else {
         (0.35 * ((1.0 + hits as f64).ln())).min(1.4)
     }
+}
+
+fn compute_app_affinity_bonus(hits: u32) -> f64 {
+    if hits == 0 {
+        0.0
+    } else {
+        (0.25 * ((1.0 + hits as f64).ln())).min(0.85)
+    }
+}
+
+fn compute_paired_correction_delta(pref_count: u32, rej_count: u32) -> f64 {
+    let pos = if pref_count > 0 {
+        1.15 * ((1.0 + pref_count as f64).ln())
+    } else {
+        0.0
+    };
+    let neg = if rej_count > 0 {
+        -1.35 * ((1.0 + rej_count as f64).ln())
+    } else {
+        0.0
+    };
+    (pos + neg).clamp(-3.5, 3.0)
 }
 
 fn now_unix_secs() -> u64 {
@@ -257,6 +361,25 @@ impl UserStoreInner {
                 root_split TEXT NOT NULL,
                 lookup_count INTEGER NOT NULL DEFAULT 1,
                 updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS store_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_affinity (
+                app_id TEXT NOT NULL,
+                surface TEXT NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (app_id, surface)
+            );
+            CREATE TABLE IF NOT EXISTS negative_feedback (
+                raw_code TEXT NOT NULL,
+                rejected_surface TEXT NOT NULL,
+                preferred_surface TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (raw_code, rejected_surface, preferred_surface)
             );",
         )
         .map_err(|e| format!("Failed initializing UserStore schema: {e}"))?;
@@ -366,14 +489,14 @@ impl UserStoreInner {
                 .map_err(|e| format!("Failed reading user_bigrams: {e}"))?;
 
             for row in rows {
-                let (l_str, r_str, hits, _ts) =
+                let (l_str, r_str, hits, ts) =
                     row.map_err(|e| format!("Row error in user_bigrams: {e}"))?;
                 let mut lc = l_str.chars();
                 let mut rc = r_str.chars();
                 if let (Some(c1), None, Some(c2), None) =
                     (lc.next(), lc.next(), rc.next(), rc.next())
                 {
-                    cache.bigrams.insert((c1, c2), BigramSlot::new(hits));
+                    cache.bigrams.insert((c1, c2), BigramSlot::new(hits, ts));
                 }
             }
         }
@@ -434,6 +557,95 @@ impl UserStoreInner {
             }
         }
 
+        if let Some(raw_val) = conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'cleared_before_epoch'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed querying store_meta: {e}"))?
+        {
+            if let Ok(parsed) = raw_val.trim().parse::<u64>() {
+                cache.cleared_before_epoch = parsed;
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT app_id, surface, hits, updated_at FROM app_affinity")
+                .map_err(|e| format!("Failed preparing app_affinity query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u32,
+                        row.get::<_, i64>(3)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| format!("Failed reading app_affinity: {e}"))?;
+
+            for row in rows {
+                let (app_id, surface, hits, ts) =
+                    row.map_err(|e| format!("Row error in app_affinity: {e}"))?;
+                if !app_id.is_empty() && !surface.is_empty() {
+                    cache
+                        .app_affinity
+                        .entry(app_id)
+                        .or_default()
+                        .insert(surface, AppAffinitySlot::new(hits, ts));
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT raw_code, rejected_surface, preferred_surface, count, updated_at
+                     FROM negative_feedback",
+                )
+                .map_err(|e| format!("Failed preparing negative_feedback query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?.max(0) as u32,
+                        row.get::<_, i64>(4)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| format!("Failed reading negative_feedback: {e}"))?;
+
+            for row in rows {
+                let (raw_code, rejected, preferred, count, ts) =
+                    row.map_err(|e| format!("Row error in negative_feedback: {e}"))?;
+                if !raw_code.is_empty()
+                    && !rejected.is_empty()
+                    && !preferred.is_empty()
+                    && rejected != preferred
+                {
+                    cache
+                        .negative_feedback
+                        .entry(raw_code)
+                        .or_default()
+                        .insert(
+                            (rejected, preferred),
+                            NegFeedbackSlot {
+                                count,
+                                updated_at: ts,
+                            },
+                        );
+                }
+            }
+
+            let codes: Vec<String> = cache.negative_feedback.keys().cloned().collect();
+            for code in codes {
+                cache.rebuild_paired_deltas_for(&code);
+            }
+        }
+
         Ok(cache)
     }
 
@@ -486,6 +698,39 @@ impl UserStoreInner {
             .bigrams
             .get(&(left_char, right_char))
             .map_or(0.0, |b| b.bonus)
+    }
+
+    #[inline]
+    pub(crate) fn app_affinity_bonus(&self, app_id: &str, surface: &str) -> f64 {
+        if app_id.is_empty() || surface.is_empty() {
+            return 0.0;
+        }
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        if cache.app_affinity.is_empty() {
+            return 0.0;
+        }
+        cache
+            .app_affinity
+            .get(app_id)
+            .and_then(|m| m.get(surface))
+            .map_or(0.0, |s| s.bonus)
+    }
+
+    #[inline]
+    pub(crate) fn paired_correction_delta(&self, raw_code: &str, surface: &str) -> f64 {
+        if raw_code.is_empty() || surface.is_empty() {
+            return 0.0;
+        }
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        if cache.paired_deltas.is_empty() {
+            return 0.0;
+        }
+        cache
+            .paired_deltas
+            .get(raw_code)
+            .and_then(|m| m.get(surface))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     #[inline]
@@ -700,7 +945,7 @@ impl UserStoreInner {
                     .bigrams
                     .get(&(c1, c2))
                     .map_or(1, |b| b.hits.saturating_add(1));
-                cache.bigrams.insert((c1, c2), BigramSlot::new(new_hits));
+                cache.bigrams.insert((c1, c2), BigramSlot::new(new_hits, ts));
             }
         }
     }
@@ -943,6 +1188,94 @@ impl UserStoreInner {
         Ok(())
     }
 
+    pub(crate) fn record_app_commit(&self, app_id: &str, surfaces: &[String]) {
+        if app_id.is_empty() || surfaces.is_empty() {
+            return;
+        }
+        let non_empty: Vec<&str> = surfaces
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return;
+        }
+
+        let ts = now_unix_secs();
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+
+        for surface in &non_empty {
+            let _ = tx.execute(
+                "INSERT INTO app_affinity (app_id, surface, hits, updated_at)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT(app_id, surface) DO UPDATE SET
+                     hits = app_affinity.hits + 1,
+                     updated_at = excluded.updated_at",
+                params![app_id, surface, ts as i64],
+            );
+        }
+
+        if tx.commit().is_ok() {
+            let by_surface = cache.app_affinity.entry(app_id.to_string()).or_default();
+            for surface in non_empty {
+                let new_hits = by_surface
+                    .get(surface)
+                    .map_or(1, |s| s.hits.saturating_add(1));
+                by_surface.insert(surface.to_string(), AppAffinitySlot::new(new_hits, ts));
+            }
+        }
+    }
+
+    pub(crate) fn record_paired_correction(
+        &self,
+        raw_code: &str,
+        rejected_surface: &str,
+        preferred_surface: &str,
+    ) {
+        if raw_code.is_empty()
+            || rejected_surface.is_empty()
+            || preferred_surface.is_empty()
+            || rejected_surface == preferred_surface
+        {
+            return;
+        }
+
+        let ts = now_unix_secs();
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+
+        let res = conn.execute(
+            "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT(raw_code, rejected_surface, preferred_surface) DO UPDATE SET
+                 count = negative_feedback.count + 1,
+                 updated_at = excluded.updated_at",
+            params![raw_code, rejected_surface, preferred_surface, ts as i64],
+        );
+
+        if res.is_ok() {
+            let by_pair = cache
+                .negative_feedback
+                .entry(raw_code.to_string())
+                .or_default();
+            let key = (rejected_surface.to_string(), preferred_surface.to_string());
+            let new_count = by_pair.get(&key).map_or(1, |s| s.count.saturating_add(1));
+            by_pair.insert(
+                key,
+                NegFeedbackSlot {
+                    count: new_count,
+                    updated_at: ts,
+                },
+            );
+            cache.rebuild_paired_deltas_for(raw_code);
+        }
+    }
+
     pub(crate) fn clear_habits(
         &self,
         clear_phrases: bool,
@@ -951,12 +1284,26 @@ impl UserStoreInner {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
 
+        let cleared_at = now_unix_secs().max(cache.cleared_before_epoch);
+
         let tx = conn
             .transaction()
             .map_err(|e| format!("Failed starting clear_habits transaction: {e}"))?;
 
-        tx.execute_batch("DELETE FROM code_habits; DELETE FROM user_bigrams;")
-            .map_err(|e| format!("Failed clearing code_habits/user_bigrams: {e}"))?;
+        tx.execute_batch(
+            "DELETE FROM code_habits;
+             DELETE FROM user_bigrams;
+             DELETE FROM app_affinity;
+             DELETE FROM negative_feedback;",
+        )
+        .map_err(|e| format!("Failed clearing habit tables: {e}"))?;
+
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cleared_at.to_string()],
+        )
+        .map_err(|e| format!("Failed recording cleared_before_epoch tombstone: {e}"))?;
 
         if clear_phrases {
             tx.execute_batch("DELETE FROM custom_phrases;")
@@ -974,6 +1321,10 @@ impl UserStoreInner {
         cache.ctx_habits.clear();
         cache.extra_ctx_habits.clear();
         cache.bigrams.clear();
+        cache.app_affinity.clear();
+        cache.negative_feedback.clear();
+        cache.paired_deltas.clear();
+        cache.cleared_before_epoch = cleared_at;
         if clear_phrases {
             cache.phrases.clear();
             cache.inline_by_code.clear();
@@ -983,6 +1334,277 @@ impl UserStoreInner {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn export_sync_snapshot(&self) -> UserSyncSnapshot {
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+
+        let mut habits: Vec<UserSyncHabit> = Vec::with_capacity(cache.total_habit_count());
+        for (raw_code, by_surf) in &cache.global_habits {
+            for (surface, slot) in by_surf {
+                habits.push(UserSyncHabit {
+                    raw_code: raw_code.clone(),
+                    context_prev: String::new(),
+                    surface: surface.clone(),
+                    pos_hits: slot.pos_hits,
+                    locked_hits: slot.locked_hits,
+                    neg_hits: slot.neg_hits,
+                    updated_at: slot.updated_at,
+                });
+            }
+        }
+        for (ctx_ch, by_code) in &cache.ctx_habits {
+            let ctx_str = ctx_ch.to_string();
+            for (raw_code, by_surf) in by_code {
+                for (surface, slot) in by_surf {
+                    habits.push(UserSyncHabit {
+                        raw_code: raw_code.clone(),
+                        context_prev: ctx_str.clone(),
+                        surface: surface.clone(),
+                        pos_hits: slot.pos_hits,
+                        locked_hits: slot.locked_hits,
+                        neg_hits: slot.neg_hits,
+                        updated_at: slot.updated_at,
+                    });
+                }
+            }
+        }
+        for ((raw_code, ctx_str, surface), slot) in &cache.extra_ctx_habits {
+            habits.push(UserSyncHabit {
+                raw_code: raw_code.clone(),
+                context_prev: ctx_str.clone(),
+                surface: surface.clone(),
+                pos_hits: slot.pos_hits,
+                locked_hits: slot.locked_hits,
+                neg_hits: slot.neg_hits,
+                updated_at: slot.updated_at,
+            });
+        }
+        habits.sort_by(|a, b| {
+            a.raw_code
+                .cmp(&b.raw_code)
+                .then_with(|| a.context_prev.cmp(&b.context_prev))
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+
+        let mut bigrams: Vec<UserSyncBigram> = cache
+            .bigrams
+            .iter()
+            .map(|((l, r), slot)| UserSyncBigram {
+                left_char: l.to_string(),
+                right_char: r.to_string(),
+                hits: slot.hits,
+                updated_at: slot.updated_at,
+            })
+            .collect();
+        bigrams.sort_by(|a, b| {
+            a.left_char
+                .cmp(&b.left_char)
+                .then_with(|| a.right_char.cmp(&b.right_char))
+        });
+
+        let mut app_affinity: Vec<UserSyncAppAffinity> = Vec::new();
+        for (app_id, by_surf) in &cache.app_affinity {
+            for (surface, slot) in by_surf {
+                app_affinity.push(UserSyncAppAffinity {
+                    app_id: app_id.clone(),
+                    surface: surface.clone(),
+                    hits: slot.hits,
+                    updated_at: slot.updated_at,
+                });
+            }
+        }
+        app_affinity.sort_by(|a, b| {
+            a.app_id
+                .cmp(&b.app_id)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+
+        let mut negative_feedback: Vec<UserSyncNegativeFeedback> = Vec::new();
+        for (raw_code, by_pair) in &cache.negative_feedback {
+            for ((rejected_surface, preferred_surface), slot) in by_pair {
+                negative_feedback.push(UserSyncNegativeFeedback {
+                    raw_code: raw_code.clone(),
+                    rejected_surface: rejected_surface.clone(),
+                    preferred_surface: preferred_surface.clone(),
+                    count: slot.count,
+                    updated_at: slot.updated_at,
+                });
+            }
+        }
+        negative_feedback.sort_by(|a, b| {
+            a.raw_code
+                .cmp(&b.raw_code)
+                .then_with(|| a.rejected_surface.cmp(&b.rejected_surface))
+                .then_with(|| a.preferred_surface.cmp(&b.preferred_surface))
+        });
+
+        UserSyncSnapshot {
+            version: 1,
+            exported_at_secs: now_unix_secs(),
+            cleared_before_epoch: cache.cleared_before_epoch,
+            habits,
+            bigrams,
+            app_affinity,
+            negative_feedback,
+        }
+    }
+
+    pub(crate) fn import_sync_snapshot(
+        &self,
+        snapshot: &UserSyncSnapshot,
+    ) -> Result<UserSyncImportReport, String> {
+        if snapshot.version == 0 || snapshot.version > 1 {
+            return Err(format!(
+                "Unsupported sync snapshot version: {}",
+                snapshot.version
+            ));
+        }
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+
+        let effective_cleared = cache
+            .cleared_before_epoch
+            .max(snapshot.cleared_before_epoch);
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting import_sync_snapshot transaction: {e}"))?;
+
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![effective_cleared.to_string()],
+        )
+        .map_err(|e| format!("Failed updating cleared_before_epoch tombstone: {e}"))?;
+
+        if effective_cleared > 0 {
+            let cutoff = effective_cleared as i64;
+            tx.execute("DELETE FROM code_habits WHERE updated_at < ?1", params![cutoff])
+                .map_err(|e| format!("Failed purging stale code_habits: {e}"))?;
+            tx.execute(
+                "DELETE FROM user_bigrams WHERE updated_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("Failed purging stale user_bigrams: {e}"))?;
+            tx.execute(
+                "DELETE FROM app_affinity WHERE updated_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("Failed purging stale app_affinity: {e}"))?;
+            tx.execute(
+                "DELETE FROM negative_feedback WHERE updated_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("Failed purging stale negative_feedback: {e}"))?;
+        }
+
+        let mut habits_merged = 0usize;
+        for h in &snapshot.habits {
+            if h.raw_code.is_empty() || h.surface.is_empty() || h.updated_at < effective_cleared {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(raw_code, context_prev, surface) DO UPDATE SET
+                     pos_hits = MAX(code_habits.pos_hits, excluded.pos_hits),
+                     locked_hits = MAX(code_habits.locked_hits, excluded.locked_hits),
+                     neg_hits = MAX(code_habits.neg_hits, excluded.neg_hits),
+                     updated_at = MAX(code_habits.updated_at, excluded.updated_at)",
+                params![
+                    &h.raw_code,
+                    &h.context_prev,
+                    &h.surface,
+                    h.pos_hits as i64,
+                    h.locked_hits as i64,
+                    h.neg_hits as i64,
+                    h.updated_at as i64,
+                ],
+            )
+            .map_err(|e| format!("Failed merging sync habit: {e}"))?;
+            habits_merged += 1;
+        }
+
+        let mut bigrams_merged = 0usize;
+        for b in &snapshot.bigrams {
+            if b.left_char.chars().count() != 1
+                || b.right_char.chars().count() != 1
+                || b.updated_at < effective_cleared
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO user_bigrams (left_char, right_char, hits, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(left_char, right_char) DO UPDATE SET
+                     hits = MAX(user_bigrams.hits, excluded.hits),
+                     updated_at = MAX(user_bigrams.updated_at, excluded.updated_at)",
+                params![&b.left_char, &b.right_char, b.hits as i64, b.updated_at as i64],
+            )
+            .map_err(|e| format!("Failed merging sync bigram: {e}"))?;
+            bigrams_merged += 1;
+        }
+
+        let mut app_affinity_merged = 0usize;
+        for a in &snapshot.app_affinity {
+            if a.app_id.is_empty() || a.surface.is_empty() || a.updated_at < effective_cleared {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO app_affinity (app_id, surface, hits, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(app_id, surface) DO UPDATE SET
+                     hits = MAX(app_affinity.hits, excluded.hits),
+                     updated_at = MAX(app_affinity.updated_at, excluded.updated_at)",
+                params![&a.app_id, &a.surface, a.hits as i64, a.updated_at as i64],
+            )
+            .map_err(|e| format!("Failed merging sync app_affinity: {e}"))?;
+            app_affinity_merged += 1;
+        }
+
+        let mut negative_feedback_merged = 0usize;
+        for n in &snapshot.negative_feedback {
+            if n.raw_code.is_empty()
+                || n.rejected_surface.is_empty()
+                || n.preferred_surface.is_empty()
+                || n.rejected_surface == n.preferred_surface
+                || n.updated_at < effective_cleared
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(raw_code, rejected_surface, preferred_surface) DO UPDATE SET
+                     count = MAX(negative_feedback.count, excluded.count),
+                     updated_at = MAX(negative_feedback.updated_at, excluded.updated_at)",
+                params![
+                    &n.raw_code,
+                    &n.rejected_surface,
+                    &n.preferred_surface,
+                    n.count as i64,
+                    n.updated_at as i64,
+                ],
+            )
+            .map_err(|e| format!("Failed merging sync negative_feedback: {e}"))?;
+            negative_feedback_merged += 1;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed committing import_sync_snapshot: {e}"))?;
+
+        *cache = Self::load_cache_from_db(&conn)?;
+        let total_habits = cache.total_habit_count();
+
+        Ok(UserSyncImportReport {
+            habits_merged,
+            bigrams_merged,
+            app_affinity_merged,
+            negative_feedback_merged,
+            total_habits,
+        })
     }
 
     pub(crate) fn summary(&self) -> UserStoreSummary {

@@ -6,5 +6,6 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+tiger-mmap = { workspace = true }
 tiger-types = { workspace = true }
 tiger-store = { workspace = true }

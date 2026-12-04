@@ -2,26 +2,32 @@
 
 //! Core cross-platform engine for Tiger 2/3/4-code + English Mixed Sentence IME.
 
+pub mod compiled;
 mod decoder;
 mod dict;
+pub mod filter;
 pub mod fivegram;
 mod lexicon;
 mod lm;
+pub mod pool;
 mod session;
 
 use std::fs;
 use std::path::Path;
 
+pub use compiled::CompiledStats;
 use dict::TigerDict;
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
 use lm::ZhLm;
+pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
 use session::encode_sentence_hint_impl;
 use std::sync::Arc;
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
     CharCodeInfo, CodeBadge, EngineStats, SpanKind, UpsertPhraseRequest, UserStoreSummary,
+    UserSyncImportReport, UserSyncSnapshot,
 };
 
 pub struct Engine {
@@ -34,9 +40,45 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Load Tiger dictionary (`tigress.dict.yaml` or fallback `tiger.dict.yaml`),
-    /// English lexicon (`en_lexicon.tsv`), and Chinese hybrid LM (`zh_lm.tsv`) from `data_dir`.
+    /// Load Tiger dictionary (`core.tigerdict` mmap cache if present, else `tigress.dict.yaml` /
+    /// `tiger.dict.yaml`), English lexicon (`en_lexicon.tsv`), and Chinese hybrid LM (`zh_lm.tsv`)
+    /// from `data_dir`.
     pub fn load_from_dir(data_dir: &Path) -> Result<Self, String> {
+        let compiled_path = data_dir.join("core.tigerdict");
+        let (dict, lexicon, mut lm) = if compiled_path.is_file() {
+            match compiled::load_compiled(&compiled_path) {
+                Ok(parts) => parts,
+                Err(_) => Self::load_text_assets(data_dir)?,
+            }
+        } else {
+            Self::load_text_assets(data_dir)?
+        };
+
+        if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
+            let fg_path = Path::new(fg_env.trim());
+            if fg_path.is_file() {
+                let fg = FivegramLm::load(fg_path)?;
+                lm.set_fivegram(fg);
+            }
+        } else {
+            let default_fg = data_dir.join("sentence-fivegram-mobile.bin");
+            if default_fg.is_file() {
+                let fg = FivegramLm::load(&default_fg)?;
+                lm.set_fivegram(fg);
+            }
+        }
+
+        let companion = Arc::new(CompanionAssets::load_from_dir(data_dir));
+        let db_path = data_dir.join("user_habits.db");
+        let store = Arc::new(
+            UserStore::open(&db_path)
+                .or_else(|_| UserStore::open_in_memory())?,
+        );
+
+        Ok(Self::assemble(dict, lexicon, lm, companion, store))
+    }
+
+    fn load_text_assets(data_dir: &Path) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
         let tigress_path = data_dir.join("tigress.dict.yaml");
         let tiger_path = data_dir.join("tiger.dict.yaml");
 
@@ -80,28 +122,13 @@ impl Engine {
             }
         }
 
-        if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
-            let fg_path = Path::new(fg_env.trim());
-            if fg_path.is_file() {
-                let fg = FivegramLm::load(fg_path)?;
-                lm.set_fivegram(fg);
-            }
-        } else {
-            let default_fg = data_dir.join("sentence-fivegram-mobile.bin");
-            if default_fg.is_file() {
-                let fg = FivegramLm::load(&default_fg)?;
-                lm.set_fivegram(fg);
-            }
-        }
+        Ok((dict, lexicon, lm))
+    }
 
-        let companion = Arc::new(CompanionAssets::load_from_dir(data_dir));
-        let db_path = data_dir.join("user_habits.db");
-        let store = Arc::new(
-            UserStore::open(&db_path)
-                .or_else(|_| UserStore::open_in_memory())?,
-        );
-
-        Ok(Self::assemble(dict, lexicon, lm, companion, store))
+    /// Compile the loaded dictionary, English lexicon, and Chinese base LM into a zero-copy
+    /// `TGRDCT01` binary file for fast `mmap` startup.
+    pub fn compile_to_file(&self, out_path: &Path) -> Result<CompiledStats, String> {
+        compiled::write_compiled(out_path, &self.dict, &self.lexicon, &self.lm)
     }
 
     pub fn load_with_fivegram(data_dir: &Path, fivegram_path: &Path) -> Result<Self, String> {
@@ -183,6 +210,17 @@ impl Engine {
     ) -> Result<UserStoreSummary, String> {
         self.store.clear_habits(clear_phrases, clear_notebook)?;
         Ok(self.store.summary())
+    }
+
+    pub fn export_sync_snapshot(&self) -> UserSyncSnapshot {
+        self.store.export_sync_snapshot()
+    }
+
+    pub fn import_sync_snapshot(
+        &self,
+        snapshot: &UserSyncSnapshot,
+    ) -> Result<UserSyncImportReport, String> {
+        self.store.import_sync_snapshot(snapshot)
     }
 
     pub fn lookup_chars(&self, text: &str, enable_stem2: bool) -> Vec<CharCodeInfo> {

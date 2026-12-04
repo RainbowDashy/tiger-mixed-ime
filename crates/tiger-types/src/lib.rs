@@ -26,6 +26,14 @@ fn default_one() -> f64 {
     1.0
 }
 
+fn default_freeze_min_score_gap() -> f64 {
+    1.2
+}
+
+fn default_config_version() -> u32 {
+    1
+}
+
 /// Real-time tunable parameters exposed in the browser sandbox UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodeConfig {
@@ -71,6 +79,18 @@ pub struct DecodeConfig {
     /// Immediately commit unique `;a`..`;z` quick symbols when typed from Idle state.
     #[serde(default = "default_true")]
     pub quick_symbol_auto_commit: bool,
+    /// Minimum score gap (nats) between #1 and #2 before freezing a prefix behind the freeze horizon.
+    #[serde(default = "default_freeze_min_score_gap")]
+    pub freeze_min_score_gap: f64,
+    /// Enable composable post-decode filter chain (traditional conversion, annotations, dedup).
+    #[serde(default = "default_true")]
+    pub enable_post_filters: bool,
+    /// Convert output Chinese text to Traditional Chinese in the post-decode filter chain.
+    #[serde(default)]
+    pub traditional_output: bool,
+    /// Schema version for backward-compatible config migration.
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
 }
 
 impl Default for DecodeConfig {
@@ -95,6 +115,10 @@ impl Default for DecodeConfig {
             enable_user_learning: true,
             user_learning_scale: 1.0,
             quick_symbol_auto_commit: true,
+            freeze_min_score_gap: 1.2,
+            enable_post_filters: true,
+            traditional_output: false,
+            config_version: 1,
         }
     }
 }
@@ -365,4 +389,86 @@ pub struct UserStoreSummary {
     pub top_habits: Vec<UserHabitEntry>,
     pub custom_phrases: Vec<CustomPhraseEntry>,
     pub recent_lookups: Vec<LookupNotebookEntry>,
+}
+
+/// Portable, privacy-safe `.tigersync` snapshot of personal language habits.
+/// Strictly excludes raw keystroke logs; includes a tombstone watermark so cleared
+/// habits do not resurrect on merge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncSnapshot {
+    pub version: u32,
+    pub exported_at_secs: u64,
+    #[serde(default)]
+    pub cleared_before_epoch: u64,
+    #[serde(default)]
+    pub habits: Vec<UserSyncHabit>,
+    #[serde(default)]
+    pub bigrams: Vec<UserSyncBigram>,
+    #[serde(default)]
+    pub app_affinity: Vec<UserSyncAppAffinity>,
+    #[serde(default)]
+    pub negative_feedback: Vec<UserSyncNegativeFeedback>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncHabit {
+    pub raw_code: String,
+    pub context_prev: String,
+    pub surface: String,
+    pub pos_hits: u32,
+    pub locked_hits: u32,
+    pub neg_hits: u32,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncBigram {
+    pub left_char: String,
+    pub right_char: String,
+    pub hits: u32,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncAppAffinity {
+    pub app_id: String,
+    pub surface: String,
+    pub hits: u32,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncNegativeFeedback {
+    pub raw_code: String,
+    pub rejected_surface: String,
+    pub preferred_surface: String,
+    pub count: u32,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncImportReport {
+    pub habits_merged: usize,
+    pub bigrams_merged: usize,
+    pub app_affinity_merged: usize,
+    pub negative_feedback_merged: usize,
+    pub total_habits: usize,
+}
+
+/// One row appended to `benchmarks/history.jsonl` by `tiger-cli bench`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkRecord {
+    pub timestamp_secs: u64,
+    pub suite: String,
+    pub total_cases: usize,
+    pub top1_exact: usize,
+    pub top1_rate: f64,
+    pub top5_hits: usize,
+    pub top5_rate: f64,
+    pub char_accuracy: f64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub has_fivegram: bool,
+    pub cold_load_ms: u64,
 }

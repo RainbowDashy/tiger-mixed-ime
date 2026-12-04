@@ -131,6 +131,63 @@ impl ZhLm {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn unigrams(&self) -> &HashMap<char, f64> {
+        &self.unigrams
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bigrams(&self) -> &HashMap<(char, char), f64> {
+        &self.bigrams
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn trigrams(&self) -> &HashMap<(char, char, char), f64> {
+        &self.trigrams
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn words_short(&self) -> &HashMap<[char; 5], f64> {
+        &self.words_short
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn x_left(&self) -> &HashMap<char, f64> {
+        &self.x_left
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn x_right(&self) -> &HashMap<char, f64> {
+        &self.x_right
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_compiled_parts(
+        unigrams: HashMap<char, f64>,
+        bigrams: HashMap<(char, char), f64>,
+        trigrams: HashMap<(char, char, char), f64>,
+        words_short: HashMap<[char; 5], f64>,
+        x_left: HashMap<char, f64>,
+        x_right: HashMap<char, f64>,
+        phrase_count: usize,
+    ) -> Self {
+        let bigram_count = bigrams.len();
+        let trigram_count = trigrams.len();
+        let phrase_count = phrase_count.max(words_short.len());
+        Self {
+            unigrams,
+            bigrams,
+            trigrams,
+            words_short,
+            x_left,
+            x_right,
+            fivegram: None,
+            bigram_count,
+            trigram_count,
+            phrase_count,
+        }
+    }
+
     pub fn set_fivegram(&mut self, fg: FivegramLm) {
         self.fivegram = Some(fg);
     }

@@ -106,6 +106,7 @@ struct SpanRangeDebug {
     debug: SpanDebug,
 }
 
+#[derive(Debug, Clone)]
 pub struct DecodeOutput {
     pub candidates: Vec<CandidateView>,
     pub preedit_segments: Vec<PreeditSegment>,
@@ -115,7 +116,252 @@ pub struct DecodeOutput {
     pub trailing_cap_active: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Optional extra scoring hooks for live-context entities, app affinity, and paired corrections.
+#[derive(Default)]
+pub struct ExtraScoringContext<'a> {
+    pub live_entities: Option<&'a HashMap<String, f64>>,
+    pub app_id: Option<&'a str>,
+    /// Optional callback `(raw_code, surface, app_id) -> f64` for coordinator integration
+    /// (e.g. `store.app_affinity_bonus` + `store.paired_correction_delta`).
+    pub extra_span_scorer: Option<&'a dyn Fn(&str, &str, Option<&str>) -> f64>,
+}
+
+impl<'a> ExtraScoringContext<'a> {
+    pub fn span_bonus(&self, raw_code: &str, surface: &str) -> f64 {
+        let mut bonus = 0.0;
+        if let Some(entities) = self.live_entities {
+            if let Some(&b) = entities.get(surface) {
+                bonus += b;
+            } else {
+                let lower = surface.to_ascii_lowercase();
+                if lower != surface {
+                    if let Some(&b) = entities.get(&lower) {
+                        bonus += b;
+                    }
+                }
+            }
+        }
+        if let Some(scorer) = self.extra_span_scorer {
+            bonus += scorer(raw_code, surface, self.app_id);
+        }
+        bonus
+    }
+
+    pub fn zh_tail_entity_bonus(&self, tail: &[char; 4], tail_len: u8, ch: char) -> f64 {
+        let Some(entities) = self.live_entities else {
+            return 0.0;
+        };
+        if entities.is_empty() {
+            return 0.0;
+        }
+        let mut buf = ['\0'; 5];
+        let tlen = (tail_len as usize).min(4);
+        buf[..tlen].copy_from_slice(&tail[..tlen]);
+        buf[tlen] = ch;
+        let total = tlen + 1;
+        let mut best = 0.0f64;
+        for len in 2..=total {
+            let s: String = buf[total - len..total].iter().collect();
+            if let Some(&b) = entities.get(&s) {
+                if b > best {
+                    best = b;
+                }
+            }
+        }
+        best
+    }
+
+    fn cacheable_fingerprint(&self) -> Option<u64> {
+        if self.extra_span_scorer.is_some() {
+            return None;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        if let Some(app) = self.app_id {
+            h = fnv_str(h, app);
+        }
+        h = fnv_u64(h, 0xa5a5_5a5a);
+        if let Some(entities) = self.live_entities {
+            h = fnv_u64(h, entities.len() as u64);
+            // Order-independent combine over HashMap entries.
+            let mut xor_acc = 0u64;
+            let mut sum_acc = 0u64;
+            for (k, v) in entities {
+                let eh = fnv_u64(fnv_str(0xcbf29ce484222325, k), v.to_bits());
+                xor_acc ^= eh;
+                sum_acc = sum_acc.wrapping_add(eh);
+            }
+            h = fnv_u64(h, xor_acc);
+            h = fnv_u64(h, sum_acc);
+        }
+        Some(h)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullCacheKey {
+    segments_fp: u64,
+    config_fp: u64,
+    history_tail: String,
+    frozen_fp: u64,
+    extras_fp: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PrefixBeamState {
+    raw_keys: String,
+    locks: Vec<Option<usize>>,
+    config_fp: u64,
+    history_tail: String,
+    frozen: Vec<FrozenConstraint>,
+    extras_fp: u64,
+    dp_prefix: Vec<Vec<BeamNode>>,
+}
+
+/// Incremental prefix & exact-match decode cache for `Session`.
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalDecodeCache {
+    last_full_key: Option<FullCacheKey>,
+    last_output: Option<DecodeOutput>,
+    prefix_state: Option<PrefixBeamState>,
+}
+
+impl IncrementalDecodeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.last_full_key = None;
+        self.last_output = None;
+        self.prefix_state = None;
+    }
+
+    #[allow(dead_code)]
+    pub fn has_cached_prefix(&self) -> bool {
+        self.prefix_state.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn last_cached_key_len(&self) -> usize {
+        self.prefix_state
+            .as_ref()
+            .map(|p| p.raw_keys.len())
+            .unwrap_or(0)
+    }
+}
+
+fn fnv_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv_str(mut h: u64, s: &str) -> u64 {
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h.wrapping_mul(0x100000001b3)
+}
+
+fn config_fingerprint(config: &DecodeConfig) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_u64(h, config.redundant3_penalty.to_bits());
+    h = fnv_u64(h, config.redundant4_penalty.to_bits());
+    h = fnv_u64(h, config.rare4_protection_bonus.to_bits());
+    h = fnv_u64(h, config.rank_penalty_beta.to_bits());
+    h = fnv_u64(h, config.cs_gate_2letter.to_bits());
+    h = fnv_u64(h, config.cs_gate_3letter.to_bits());
+    h = fnv_u64(h, config.cs_gate_4letter.to_bits());
+    h = fnv_u64(h, config.cs_bonus_5plus.to_bits());
+    h = fnv_u64(h, config.char_reward.to_bits());
+    h = fnv_u64(h, config.freeze_horizon_keys as u64);
+    h = fnv_u64(h, config.beam_width as u64);
+    h = fnv_u64(h, config.enable_1jian_stem2 as u64);
+    h = fnv_u64(h, config.pangu_spacing as u64);
+    h = fnv_u64(h, config.english_typo_correct as u64);
+    h = fnv_u64(h, config.app_profile as u64);
+    h = fnv_u64(h, config.smart_punctuation as u64);
+    h = fnv_u64(h, config.enable_user_learning as u64);
+    h = fnv_u64(h, config.user_learning_scale.to_bits());
+    h = fnv_u64(h, config.quick_symbol_auto_commit as u64);
+    h = fnv_u64(h, config.freeze_min_score_gap.to_bits());
+    h = fnv_u64(h, config.enable_post_filters as u64);
+    h = fnv_u64(h, config.traditional_output as u64);
+    h = fnv_u64(h, config.config_version as u64);
+    h
+}
+
+fn segments_fingerprint(segments: &[LatticeSegment]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_u64(h, segments.len() as u64);
+    for seg in segments {
+        match seg {
+            LatticeSegment::Verbatim { raw, is_open } => {
+                h = fnv_u64(h, 1);
+                h = fnv_str(h, raw);
+                h = fnv_u64(h, *is_open as u64);
+            }
+            LatticeSegment::Ident { raw } => {
+                h = fnv_u64(h, 2);
+                h = fnv_str(h, raw);
+            }
+            LatticeSegment::Cap {
+                raw,
+                explicit_close,
+            } => {
+                h = fnv_u64(h, 3);
+                h = fnv_str(h, raw);
+                h = fnv_u64(h, *explicit_close as u64);
+            }
+            LatticeSegment::Dual { keys, locks } => {
+                h = fnv_u64(h, 4);
+                h = fnv_str(h, keys);
+                for l in locks {
+                    h = fnv_u64(h, l.map(|v| v as u64 + 1).unwrap_or(0));
+                }
+            }
+            LatticeSegment::Pinyin {
+                raw,
+                is_open,
+                locked_rank,
+            } => {
+                h = fnv_u64(h, 5);
+                h = fnv_str(h, raw);
+                h = fnv_u64(h, *is_open as u64);
+                h = fnv_u64(h, locked_rank.map(|v| v as u64 + 1).unwrap_or(0));
+            }
+            LatticeSegment::Symbol { trigger } => {
+                h = fnv_u64(h, 6);
+                h = fnv_str(h, trigger);
+            }
+        }
+    }
+    h
+}
+
+fn frozen_fingerprint(frozen: &[FrozenConstraint]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_u64(h, frozen.len() as u64);
+    for fc in frozen {
+        h = fnv_u64(h, fc.raw_start as u64);
+        h = fnv_u64(h, fc.raw_end as u64);
+        h = fnv_str(h, &fc.surface);
+        h = fnv_u64(h, fc.kind as u64);
+    }
+    h
+}
+
+fn history_tail_key(committed_history: &str) -> String {
+    let chars: Vec<char> = committed_history.chars().collect();
+    let start = chars.len().saturating_sub(8);
+    chars[start..].iter().collect()
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn decode_lattice(
     segments: &[LatticeSegment],
     committed_history: &str,
@@ -127,8 +373,60 @@ pub fn decode_lattice(
     companion: &CompanionAssets,
     store: &UserStore,
 ) -> DecodeOutput {
+    let extras = ExtraScoringContext::default();
+    decode_lattice_with_extras(
+        segments,
+        committed_history,
+        prev_frozen,
+        config,
+        dict,
+        lexicon,
+        lm,
+        companion,
+        store,
+        &extras,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_lattice_with_extras(
+    segments: &[LatticeSegment],
+    committed_history: &str,
+    prev_frozen: &[FrozenConstraint],
+    config: &DecodeConfig,
+    dict: &TigerDict,
+    lexicon: &EnglishLexicon,
+    lm: &ZhLm,
+    companion: &CompanionAssets,
+    store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
+    mut cache: Option<&mut IncrementalDecodeCache>,
+) -> DecodeOutput {
     if let [LatticeSegment::Symbol { trigger }] = segments {
+        if let Some(c) = cache.as_deref_mut() {
+            c.clear();
+        }
         return decode_symbol_trigger(trigger, companion, store);
+    }
+
+    let config_fp = config_fingerprint(config);
+    let history_tail = history_tail_key(committed_history);
+    let extras_fp_opt = extras.cacheable_fingerprint();
+    let full_key_opt = extras_fp_opt.map(|extras_fp| FullCacheKey {
+        segments_fp: segments_fingerprint(segments),
+        config_fp,
+        history_tail: history_tail.clone(),
+        frozen_fp: frozen_fingerprint(prev_frozen),
+        extras_fp,
+    });
+
+    if let (Some(c), Some(ref full_key)) = (cache.as_deref(), &full_key_opt) {
+        if c.last_full_key.as_ref() == Some(full_key) {
+            if let Some(ref cached_out) = c.last_output {
+                return cached_out.clone();
+            }
+        }
     }
 
     // Count total active raw keys across non-empty segments.
@@ -427,6 +725,7 @@ pub fn decode_lattice(
                             dict,
                             lexicon,
                             store,
+                            extras,
                             &mut edges_by_start,
                             &mut tail_edges_by_start,
                         );
@@ -451,6 +750,7 @@ pub fn decode_lattice(
                     dict,
                     lexicon,
                     store,
+                    extras,
                     &mut edges_by_start,
                     &mut tail_edges_by_start,
                 );
@@ -565,7 +865,33 @@ pub fn decode_lattice(
         .cloned()
         .collect();
 
-    let mut result_hyps = run_beam_dp(
+    // Check if we can reuse cached beam DP prefix states for an incremental single-Dual append.
+    let single_dual_info = match segments {
+        [LatticeSegment::Dual { keys, locks }] if keys.len() >= 2 => Some((keys.as_str(), locks.as_slice())),
+        _ => None,
+    };
+    let reused_prefix: Option<&[Vec<BeamNode>]> = match (cache.as_deref(), single_dual_info, extras_fp_opt) {
+        (Some(c), Some((keys, locks)), Some(extras_fp)) => c.prefix_state.as_ref().and_then(|ps| {
+            let prev_len = ps.raw_keys.len();
+            if prev_len >= 2
+                && keys.len() > prev_len
+                && keys.starts_with(&ps.raw_keys)
+                && locks.len() > prev_len
+                && locks[..=prev_len] == ps.locks[..=prev_len]
+                && ps.config_fp == config_fp
+                && ps.history_tail == history_tail
+                && ps.extras_fp == extras_fp
+                && ps.frozen == active_frozen
+            {
+                Some(ps.dp_prefix.as_slice())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+
+    let (mut result_hyps, mut dp_snapshot) = run_beam_dp(
         total_keys,
         committed_history,
         &active_frozen,
@@ -573,13 +899,16 @@ pub fn decode_lattice(
         dict,
         lm,
         store,
+        extras,
         &edges_by_start,
         &tail_edges_by_start,
+        reused_prefix,
+        single_dual_info.is_some() && cache.is_some() && extras_fp_opt.is_some(),
     );
 
     // Safety fallback: if a stale frozen constraint became unreachable due to mid-sentence edits, retry unconstrained.
     let used_frozen = if result_hyps.is_empty() && !active_frozen.is_empty() {
-        result_hyps = run_beam_dp(
+        let (hyps2, snap2) = run_beam_dp(
             total_keys,
             committed_history,
             &[],
@@ -587,9 +916,14 @@ pub fn decode_lattice(
             dict,
             lm,
             store,
+            extras,
             &edges_by_start,
             &tail_edges_by_start,
+            None,
+            single_dual_info.is_some() && cache.is_some() && extras_fp_opt.is_some(),
         );
+        result_hyps = hyps2;
+        dp_snapshot = snap2;
         Vec::new()
     } else {
         active_frozen
@@ -620,9 +954,15 @@ pub fn decode_lattice(
     // Update Chime-style Freeze Horizon:
     // Any prefix span on `unique_hyps[0]` ending at `<= total_keys.saturating_sub(config.freeze_horizon_keys)`
     // that is either already in `used_frozen`, deterministic (`EngVerbatim`/`EngCap`/locked), or agreed upon
-    // by all beam candidates within 2.0 nats of `#1` becomes frozen!
+    // by all beam candidates within 2.0 nats of `#1` becomes frozen — guarded by `freeze_min_score_gap`
+    // so ambiguous prefixes are never locked prematurely.
     let horizon = total_keys.saturating_sub(config.freeze_horizon_keys);
     let mut updated_frozen: Vec<FrozenConstraint> = Vec::new();
+    let score_gap_ok = if config.freeze_min_score_gap > 0.0 && unique_hyps.len() >= 2 {
+        (unique_hyps[0].score - unique_hyps[1].score) >= config.freeze_min_score_gap
+    } else {
+        true
+    };
 
     if let Some(best) = unique_hyps.first() {
         let best_score = best.score;
@@ -650,7 +990,7 @@ pub fn decode_lattice(
                     })
                 });
 
-            if already || deterministic || agreed {
+            if already || (score_gap_ok && (deterministic || agreed)) {
                 updated_frozen.push(FrozenConstraint {
                     raw_start: sp.raw_start,
                     raw_end: sp.raw_end,
@@ -797,13 +1137,39 @@ pub fn decode_lattice(
         })
         .collect();
 
-    DecodeOutput {
+    let candidates = crate::filter::apply_post_filters(candidates, config);
+
+    let output = DecodeOutput {
         candidates,
         preedit_segments,
         updated_frozen,
         active_key_count: total_keys,
         trailing_cap_active,
+    };
+
+    if let Some(c) = cache {
+        if let (Some(full_key), Some(extras_fp)) = (full_key_opt, extras_fp_opt) {
+            c.last_full_key = Some(full_key);
+            c.last_output = Some(output.clone());
+            if let (Some((keys, locks)), Some(dp_prefix)) = (single_dual_info, dp_snapshot) {
+                c.prefix_state = Some(PrefixBeamState {
+                    raw_keys: keys.to_string(),
+                    locks: locks.to_vec(),
+                    config_fp,
+                    history_tail,
+                    frozen: used_frozen,
+                    extras_fp,
+                    dp_prefix,
+                });
+            } else {
+                c.prefix_state = None;
+            }
+        } else {
+            c.clear();
+        }
     }
+
+    output
 }
 
 fn decode_symbol_trigger(
@@ -922,6 +1288,7 @@ fn populate_dual_edges(
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
     store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
     edges_by_start: &mut [Vec<CandidateEdge>],
     tail_edges_by_start: &mut [Vec<CandidateEdge>],
 ) {
@@ -968,7 +1335,9 @@ fn populate_dual_edges(
                     } else {
                         0.0
                     };
-                    let intrinsic = 12.0 + char_equiv - 0.20 * (p_idx as f64) + cf_habit;
+                    let extra_bonus = extras.span_bonus(slice, &surface);
+                    let intrinsic =
+                        12.0 + char_equiv - 0.20 * (p_idx as f64) + cf_habit + extra_bonus;
 
                     slot_candidates.push(CandidateEdge {
                         raw_start: base_offset + start,
@@ -1078,7 +1447,12 @@ fn populate_dual_edges(
                     } else {
                         0.0
                     };
-                    let intrinsic = unigram_est + tier_delta + rank_penalty + char_rew + cf_habit;
+                    let extra_bonus = extras.span_bonus(slice, &surface);
+                    if extra_bonus.abs() > 1e-9 {
+                        any_tiger_habit = true;
+                    }
+                    let intrinsic =
+                        unigram_est + tier_delta + rank_penalty + char_rew + cf_habit + extra_bonus;
 
                     tiger_cands.push(CandidateEdge {
                         raw_start: base_offset + start,
@@ -1122,7 +1496,8 @@ fn populate_dual_edges(
                     } else {
                         0.0
                     };
-                    let intrinsic = lm_base + cs_base + char_equiv + cf_habit;
+                    let extra_bonus = extras.span_bonus(slice, &en_entry.surface);
+                    let intrinsic = lm_base + cs_base + char_equiv + cf_habit + extra_bonus;
                     let en_edge = CandidateEdge {
                         raw_start: base_offset + start,
                         raw_end: base_offset + end,
@@ -1166,7 +1541,8 @@ fn populate_dual_edges(
                         } else {
                             0.0
                         };
-                        let intrinsic = lm_base + cs_base + char_equiv + cf_habit;
+                        let extra_bonus = extras.span_bonus(slice, &en_entry.surface);
+                        let intrinsic = lm_base + cs_base + char_equiv + cf_habit + extra_bonus;
                         slot_candidates.push(CandidateEdge {
                             raw_start: base_offset + start,
                             raw_end: base_offset + end,
@@ -1320,9 +1696,12 @@ fn run_beam_dp(
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
-) -> Vec<BeamHyp> {
+    reused_prefix: Option<&[Vec<BeamNode>]>,
+    capture_prefix_snapshot: bool,
+) -> (Vec<BeamHyp>, Option<Vec<Vec<BeamNode>>>) {
     let has_fg = lm.has_fivegram();
     let beam_width = if has_fg {
         config.beam_width.max(64)
@@ -1353,22 +1732,70 @@ fn run_beam_dp(
     };
 
     let mut dp: Vec<Vec<BeamNode>> = vec![Vec::new(); total_keys + 1];
-    dp[0].push(BeamNode {
-        score: 0.0,
-        tokens: seed_tokens,
-        zh_tail: seed_tail,
-        zh_tail_len: seed_tail_len,
-        fg_hist: init_fg,
-        fg_hist_len: init_fg_len,
-        prev_pos: 0,
-        prev_idx: usize::MAX,
-        last_span: None,
-        path_hash: 0xcbf29ce484222325,
-    });
+    let reused_len = if let Some(prefix_dp) = reused_prefix {
+        let plen = prefix_dp.len().saturating_sub(1);
+        if plen > 0 && plen < total_keys {
+            for i in 0..=plen {
+                dp[i] = prefix_dp[i].clone();
+            }
+            plen
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if reused_len == 0 {
+        dp[0].push(BeamNode {
+            score: 0.0,
+            tokens: seed_tokens,
+            zh_tail: seed_tail,
+            zh_tail_len: seed_tail_len,
+            fg_hist: init_fg,
+            fg_hist_len: init_fg_len,
+            prev_pos: 0,
+            prev_idx: usize::MAX,
+            last_span: None,
+            path_hash: 0xcbf29ce484222325,
+        });
+    }
 
     let frozen_end = frozen.last().map(|fc| fc.raw_end).unwrap_or(0);
 
-    for pos in 0..total_keys {
+    // For reused prefix positions `0..reused_len`, `dp[pos]` is already pruned and all edges with
+    // `raw_end <= reused_len` are already expanded. Only expand newly reachable edges crossing `reused_len`.
+    for pos in 0..reused_len {
+        if dp[pos].is_empty() {
+            continue;
+        }
+        let cur_len = dp[pos].len();
+        for edge in &edges_by_start[pos] {
+            if edge.raw_end <= reused_len {
+                continue;
+            }
+            if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
+                continue;
+            }
+            for hyp_idx in 0..cur_len {
+                let next_node = extend_node(
+                    &dp[pos][hyp_idx],
+                    pos,
+                    hyp_idx,
+                    edge,
+                    history_last_cjk,
+                    config,
+                    dict,
+                    lm,
+                    store,
+                    extras,
+                );
+                dp[edge.raw_end].push(next_node);
+            }
+        }
+    }
+
+    for pos in reused_len..total_keys {
         if dp[pos].is_empty() {
             continue;
         }
@@ -1394,11 +1821,18 @@ fn run_beam_dp(
                     dict,
                     lm,
                     store,
+                    extras,
                 );
                 dp[edge.raw_end].push(next_node);
             }
         }
     }
+
+    let dp_snapshot = if capture_prefix_snapshot {
+        Some(dp.clone())
+    } else {
+        None
+    };
 
     for pos in 0..total_keys {
         if dp[pos].is_empty() || tail_edges_by_start[pos].is_empty() || pos < frozen_end {
@@ -1417,6 +1851,7 @@ fn run_beam_dp(
                     dict,
                     lm,
                     store,
+                    extras,
                 );
                 dp[total_keys].push(next_node);
             }
@@ -1486,7 +1921,7 @@ fn run_beam_dp(
     if has_fg {
         hyps.sort_by(|a, b| b.score.total_cmp(&a.score));
     }
-    hyps
+    (hyps, dp_snapshot)
 }
 
 fn reconstruct_spans(end_node: &BeamNode, dp: &[Vec<BeamNode>]) -> Vec<SpanRangeDebug> {
@@ -1536,6 +1971,7 @@ fn extend_node(
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
 ) -> BeamNode {
     let prev2 = hyp.tokens[0];
     let prev1 = hyp.tokens[1];
@@ -1573,7 +2009,7 @@ fn extend_node(
             };
             let cs_delta = lm.cross_right_bonus(prev1, *ch);
             let char_rew = if has_fg { 2.05 } else { config.char_reward };
-            let user_delta = if config.enable_user_learning {
+            let mut user_delta = if config.enable_user_learning {
                 let mut d = config.user_learning_scale
                     * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface);
                 if let Some(pc) = prev_cjk {
@@ -1583,6 +2019,8 @@ fn extend_node(
             } else {
                 0.0
             };
+            user_delta += extras.span_bonus(&edge.raw_code, &edge.surface)
+                + extras.zh_tail_entity_bonus(&hyp.zh_tail, hyp.zh_tail_len, *ch);
             let total_span_score =
                 lm_score + *tier_delta + *rank_penalty + cs_delta + char_rew + user_delta;
 
@@ -1649,12 +2087,13 @@ fn extend_node(
             let x_left = lm.cross_left_bonus(prev1);
             let lm_score = *lm_base;
             let cs_delta = *cs_base + x_left;
-            let user_delta = if config.enable_user_learning {
+            let mut user_delta = if config.enable_user_learning {
                 config.user_learning_scale
                     * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface)
             } else {
                 0.0
             };
+            user_delta += extras.span_bonus(&edge.raw_code, &edge.surface);
             let total_span_score = lm_score + cs_delta + *char_reward_equiv + user_delta;
 
             // Entire English span collapses to a SINGLE `ContextToken::En`!
@@ -1717,7 +2156,7 @@ fn extend_node(
                 Some(c) if c.is_ascii_alphanumeric() => lm.cross_left_bonus(prev1),
                 _ => 0.0,
             };
-            let user_delta = if config.enable_user_learning {
+            let mut user_delta = if config.enable_user_learning {
                 let mut d = config.user_learning_scale
                     * store.query_span_delta(prev_cjk, &edge.raw_code, &edge.surface);
                 if edge.surface.chars().count() == 1 {
@@ -1731,6 +2170,7 @@ fn extend_node(
             } else {
                 0.0
             };
+            user_delta += extras.span_bonus(&edge.raw_code, &edge.surface);
             let lm_score = *lm_base;
             let total_span_score = lm_score + cs_delta + *char_reward_equiv + user_delta;
 

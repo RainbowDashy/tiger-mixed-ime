@@ -1,0 +1,11 @@
+[package]
+name = "tiger-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiger-types = { workspace = true }
+tiger-core = { workspace = true }
+tiger-store = { workspace = true }

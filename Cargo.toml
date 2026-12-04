@@ -2,15 +2,19 @@
 resolver = "2"
 members = [
     "crates/tiger-types",
+    "crates/tiger-mmap",
     "crates/tiger-store",
     "crates/tiger-core",
     "crates/tiger-server",
+    "crates/tiger-cli",
 ]
 
 [workspace.dependencies]
+memmap2 = "0.9"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tiger-types = { path = "crates/tiger-types" }
+tiger-mmap = { path = "crates/tiger-mmap" }
 tiger-store = { path = "crates/tiger-store" }
 tiger-core = { path = "crates/tiger-core" }

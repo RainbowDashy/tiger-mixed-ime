@@ -511,6 +511,57 @@ impl TigerDict {
         })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn by_code(&self) -> &HashMap<String, Vec<DictEntry>> {
+        &self.by_code
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn char_meta_map(&self) -> &HashMap<char, CharMeta> {
+        &self.char_meta
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn prefix_map(&self) -> &HashMap<String, PrefixCompletion> {
+        &self.prefix_map
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn total_char_weight(&self) -> f64 {
+        self.total_char_weight
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_compiled_parts(
+        by_code: HashMap<String, Vec<DictEntry>>,
+        char_meta: HashMap<char, CharMeta>,
+        prefix_map: HashMap<String, PrefixCompletion>,
+        total_char_weight: f64,
+        char_count: usize,
+        code_entries: usize,
+    ) -> Self {
+        let mut by_char: HashMap<char, Vec<CharCodeItem>> =
+            HashMap::with_capacity(char_meta.len());
+        for (code, entries) in &by_code {
+            for entry in entries {
+                by_char.entry(entry.ch).or_default().push(CharCodeItem {
+                    code: code.clone(),
+                    kind: entry.kind,
+                    is_explicit_short: entry.is_explicit_short,
+                });
+            }
+        }
+        Self {
+            by_code,
+            by_char,
+            char_meta,
+            prefix_map,
+            total_char_weight,
+            char_count,
+            code_entries,
+        }
+    }
+
     pub fn char_meta(&self, ch: char) -> Option<&CharMeta> {
         self.char_meta.get(&ch)
     }

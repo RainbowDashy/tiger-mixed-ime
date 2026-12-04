@@ -1,8 +1,10 @@
-//! Safe, zero-dependency `TCSKNM03` 5-gram binary reader (`#![forbid(unsafe_code)]`).
+//! Safe, zero-copy `mmap`-backed `TCSKNM03` 5-gram binary reader (`#![forbid(unsafe_code)]`).
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+
+use tiger_mmap::MmapBytes;
 
 const MAGIC: &[u8; 8] = b"TCSKNM03";
 const HEADER_SIZE: usize = 256;
@@ -28,7 +30,7 @@ struct Bucket {
 }
 
 pub struct FivegramLm {
-    data: Vec<u8>,
+    data: MmapBytes,
     pub vocab_count: usize,
     unknown_id: u16,
     bos_id: u16,
@@ -90,12 +92,30 @@ fn decode_backoff(qv: u32, q: Quant) -> f64 {
 
 impl FivegramLm {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path)
-            .map_err(|e| format!("Failed reading 5-gram file {}: {e}", path.display()))?;
-        Self::from_bytes(data)
+        let data = match MmapBytes::open_mmap(path) {
+            Ok(mapped) => mapped,
+            Err(mmap_err) => {
+                let bytes = fs::read(path).map_err(|read_err| {
+                    format!(
+                        "Failed reading 5-gram file {} (mmap: {mmap_err}; read: {read_err})",
+                        path.display()
+                    )
+                })?;
+                MmapBytes::from_vec(bytes)
+            }
+        };
+        Self::from_mmap_bytes(data)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        Self::from_mmap_bytes(MmapBytes::from_vec(data))
+    }
+
+    pub fn is_mmap(&self) -> bool {
+        self.data.is_mapped()
+    }
+
+    fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
         let d = data.as_slice();
         if d.len() < HEADER_SIZE || &d[0..8] != MAGIC {
             return Err("Invalid TCSKNM03 magic header".to_string());

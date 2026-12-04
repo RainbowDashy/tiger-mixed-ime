@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 use tiger_store::{CommitSpanRecord, SmartPunctuator};
 use tiger_types::{
@@ -5,7 +6,8 @@ use tiger_types::{
 };
 
 use crate::decoder::{
-    append_with_pangu, decode_lattice, DecodeOutput, FrozenConstraint, LatticeSegment,
+    append_with_pangu, decode_lattice_with_extras, DecodeOutput, ExtraScoringContext,
+    FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
@@ -66,9 +68,11 @@ struct LastCommitInfo {
 
 pub struct Session {
     config: DecodeConfig,
+    app_id: Option<String>,
     atoms: Vec<InputAtom>,
     committed_history: String,
     frozen_prefix: Vec<FrozenConstraint>,
+    decode_cache: IncrementalDecodeCache,
     last_committed: Option<String>,
     last_event_note: String,
     last_decode_us: u64,
@@ -83,11 +87,17 @@ pub struct Session {
 
 impl Session {
     pub fn new(config: DecodeConfig) -> Self {
+        Self::with_app_id(config, None)
+    }
+
+    pub fn with_app_id(config: DecodeConfig, app_id: Option<String>) -> Self {
         Self {
             config,
+            app_id,
             atoms: Vec::new(),
             committed_history: String::new(),
             frozen_prefix: Vec::new(),
+            decode_cache: IncrementalDecodeCache::new(),
             last_committed: None,
             last_event_note: "Session initialized (Idle)".to_string(),
             last_decode_us: 0,
@@ -101,6 +111,32 @@ impl Session {
         }
     }
 
+    pub fn app_id(&self) -> Option<&str> {
+        self.app_id.as_deref()
+    }
+
+    pub fn set_app_id(&mut self, app_id: Option<String>) {
+        if self.app_id != app_id {
+            self.app_id = app_id;
+            self.decode_cache.clear();
+        }
+    }
+
+    /// Synchronize surrounding left context from the host editor (tail-capped to 64 chars)
+    /// without altering the uncommitted preedit buffer.
+    pub fn sync_context(&mut self, surrounding_left: &str) {
+        let chars: Vec<char> = surrounding_left.chars().collect();
+        let start = chars.len().saturating_sub(64);
+        let tail: String = chars[start..].iter().collect();
+        if self.committed_history != tail {
+            self.committed_history = tail;
+            self.punct.sync_from_history(&self.committed_history);
+            self.last_commit_info = None;
+            self.neg_feedback_applied = false;
+            self.decode_cache.clear();
+        }
+    }
+
     pub fn config(&self) -> &DecodeConfig {
         &self.config
     }
@@ -108,6 +144,7 @@ impl Session {
     pub fn set_config(&mut self, engine: &Engine, config: DecodeConfig) -> SessionSnapshot {
         self.config = config;
         self.frozen_prefix.clear();
+        self.decode_cache.clear();
         self.last_committed = None;
         self.last_event_note = "Updated decoder configuration".to_string();
         self.recompute_and_snapshot(engine)
@@ -116,6 +153,7 @@ impl Session {
     pub fn reset(&mut self, clear_history: bool, engine: &Engine) -> SessionSnapshot {
         self.atoms.clear();
         self.frozen_prefix.clear();
+        self.decode_cache.clear();
         self.last_committed = None;
         if clear_history {
             self.committed_history.clear();
@@ -222,30 +260,73 @@ impl Session {
     }
 
     pub fn handle_key(&mut self, engine: &Engine, action: KeyAction) -> SessionSnapshot {
+        self.process_key_with_live_context(engine, action, false, None)
+    }
+
+    pub fn process_key(&mut self, engine: &Engine, action: KeyAction) -> SessionSnapshot {
+        self.process_key_with_live_context(engine, action, false, None)
+    }
+
+    pub fn process_key_with_flags(
+        &mut self,
+        engine: &Engine,
+        action: KeyAction,
+        secure_input: bool,
+    ) -> SessionSnapshot {
+        self.process_key_with_live_context(engine, action, secure_input, None)
+    }
+
+    pub fn process_key_with_live_context(
+        &mut self,
+        engine: &Engine,
+        action: KeyAction,
+        secure_input: bool,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
+        if secure_input {
+            return SessionSnapshot {
+                committed: None,
+                committed_history: String::new(),
+                raw_display: String::new(),
+                active_key_count: 0,
+                mode: InputMode::Idle,
+                preedit_segments: Vec::new(),
+                candidates: Vec::new(),
+                decode_us: 0,
+                last_event_note: "Secure input active: passthrough (no state mutated or recorded)"
+                    .to_string(),
+                config: self.config.clone(),
+            };
+        }
+
         self.last_committed = None;
 
         match action {
             KeyAction::Escape => {
                 self.atoms.clear();
                 self.frozen_prefix.clear();
+                self.decode_cache.clear();
                 self.last_event_note = "Escape: cleared preedit buffer".to_string();
-                self.recompute_and_snapshot(engine)
+                self.recompute_and_snapshot_with_live(engine, live_entities)
             }
-            KeyAction::Backspace => self.handle_backspace(engine),
-            KeyAction::Space => self.handle_space(engine),
-            KeyAction::Enter => self.handle_enter(engine),
-            KeyAction::SelectCandidate { index } => self.handle_select_candidate(engine, index),
+            KeyAction::Backspace => self.handle_backspace(engine, live_entities),
+            KeyAction::Space => self.handle_space(engine, live_entities),
+            KeyAction::Enter => self.handle_enter(engine, live_entities),
+            KeyAction::SelectCandidate { index } => {
+                self.handle_select_candidate(engine, index, live_entities)
+            }
             KeyAction::Char { ch } => match ch {
-                ' ' => self.handle_space(engine),
-                '\u{0008}' | '⌫' => self.handle_backspace(engine),
-                '\n' => self.handle_enter(engine),
+                ' ' => self.handle_space(engine, live_entities),
+                '\u{0008}' | '⌫' => self.handle_backspace(engine, live_entities),
+                '\n' => self.handle_enter(engine, live_entities),
                 '\u{001b}' => {
                     self.atoms.clear();
                     self.frozen_prefix.clear();
+                    self.decode_cache.clear();
                     self.last_event_note = "Escape: cleared preedit buffer".to_string();
-                    self.recompute_and_snapshot(engine)
+                    self.recompute_and_snapshot_with_live(engine, live_entities)
                 }
-                c => self.handle_printable_char(engine, c),
+                c => self.handle_printable_char(engine, c, live_entities),
             },
         }
     }
@@ -253,7 +334,7 @@ impl Session {
     pub fn snapshot(&self, engine: &Engine) -> SessionSnapshot {
         let t0 = Instant::now();
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments);
+        let decoded = self.decode_segments_readonly(engine, &parsed.segments, None);
         let decode_us = if self.last_decode_us > 0 {
             self.last_decode_us
         } else {
@@ -275,8 +356,31 @@ impl Session {
         }
     }
 
-    fn decode_segments(&self, engine: &Engine, segments: &[LatticeSegment]) -> DecodeOutput {
-        decode_lattice(
+    fn decode_segments_readonly(
+        &self,
+        engine: &Engine,
+        segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> DecodeOutput {
+        let store = &engine.store;
+        let enable_learning = self.config.enable_user_learning;
+        let scale = self.config.user_learning_scale;
+        let scorer = |raw_code: &str, surface: &str, app_id: Option<&str>| -> f64 {
+            if !enable_learning {
+                return 0.0;
+            }
+            let mut delta = store.paired_correction_delta(raw_code, surface);
+            if let Some(app) = app_id {
+                delta += store.app_affinity_bonus(app, surface);
+            }
+            delta * scale
+        };
+        let extras = ExtraScoringContext {
+            live_entities,
+            app_id: self.app_id.as_deref(),
+            extra_span_scorer: Some(&scorer),
+        };
+        decode_lattice_with_extras(
             segments,
             &self.committed_history,
             &self.frozen_prefix,
@@ -286,13 +390,62 @@ impl Session {
             &engine.lm,
             &engine.companion,
             &engine.store,
+            &extras,
+            None,
+        )
+    }
+
+    fn decode_segments_cached(
+        &mut self,
+        engine: &Engine,
+        segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> DecodeOutput {
+        let store = &engine.store;
+        let enable_learning = self.config.enable_user_learning;
+        let scale = self.config.user_learning_scale;
+        let scorer = |raw_code: &str, surface: &str, app_id: Option<&str>| -> f64 {
+            if !enable_learning {
+                return 0.0;
+            }
+            let mut delta = store.paired_correction_delta(raw_code, surface);
+            if let Some(app) = app_id {
+                delta += store.app_affinity_bonus(app, surface);
+            }
+            delta * scale
+        };
+        let extras = ExtraScoringContext {
+            live_entities,
+            app_id: self.app_id.as_deref(),
+            extra_span_scorer: Some(&scorer),
+        };
+        decode_lattice_with_extras(
+            segments,
+            &self.committed_history,
+            &self.frozen_prefix,
+            &self.config,
+            &engine.dict,
+            &engine.lexicon,
+            &engine.lm,
+            &engine.companion,
+            &engine.store,
+            &extras,
+            Some(&mut self.decode_cache),
         )
     }
 
     fn recompute_and_snapshot(&mut self, engine: &Engine) -> SessionSnapshot {
+        self.recompute_and_snapshot_with_live(engine, None)
+    }
+
+    fn recompute_and_snapshot_with_live(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         let t0 = Instant::now();
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments);
+        let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.last_decode_us = elapsed_us;
         self.frozen_prefix = decoded.updated_frozen.clone();
@@ -327,7 +480,11 @@ impl Session {
         }
     }
 
-    fn handle_backspace(&mut self, engine: &Engine) -> SessionSnapshot {
+    fn handle_backspace(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         if self.atoms.pop().is_some() {
             let parsed = parse_atoms(&self.atoms);
             let new_total = count_active_keys(&parsed.segments);
@@ -335,6 +492,7 @@ impl Session {
             self.frozen_prefix.retain(|fc| fc.raw_end <= new_horizon);
             self.last_event_note = "Backspace: reverted last input event".to_string();
         } else if let Some(popped) = self.committed_history.pop() {
+            self.decode_cache.clear();
             self.punct.sync_from_history(&self.committed_history);
             let mut recorded_neg = false;
             if self.config.enable_user_learning && !self.neg_feedback_applied {
@@ -363,17 +521,22 @@ impl Session {
         } else {
             self.last_event_note = "Backspace: buffer already idle".to_string();
         }
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
-    fn handle_space(&mut self, engine: &Engine) -> SessionSnapshot {
+    fn handle_space(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         if self.atoms.is_empty() {
             self.committed_history.push(' ');
+            self.decode_cache.clear();
             self.last_committed = Some(" ".to_string());
             self.last_commit_info = None;
             self.neg_feedback_applied = false;
             self.last_event_note = "Space (Idle): committed literal space".to_string();
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         let parsed = parse_atoms(&self.atoms);
@@ -385,6 +548,7 @@ impl Session {
                 let syms = engine.companion.lookup_symbols(";", &custom, 9);
                 self.atoms.clear();
                 self.frozen_prefix.clear();
+                self.decode_cache.clear();
                 let out = if let Some(first) = syms.first() {
                     first.surface.clone()
                 } else {
@@ -396,13 +560,14 @@ impl Session {
                 self.last_commit_info = None;
                 self.neg_feedback_applied = false;
                 self.last_event_note = format!("Space: committed symbol \"{committed_chunk}\"");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
         }
 
-        let decoded = self.decode_segments(engine, &parsed.segments);
+        let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
         self.atoms.clear();
         self.frozen_prefix.clear();
+        self.decode_cache.clear();
 
         if !decoded.candidates.is_empty() {
             let committed_chunk = self.record_and_commit_candidate(engine, &decoded.candidates, 0);
@@ -424,19 +589,24 @@ impl Session {
             self.neg_feedback_applied = false;
             self.last_event_note = format!("Space: committed \"{committed_chunk}\"");
         }
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
-    fn handle_enter(&mut self, engine: &Engine) -> SessionSnapshot {
+    fn handle_enter(
+        &mut self,
+        engine: &Engine,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         if self.atoms.is_empty() {
             self.last_event_note = "Enter (Idle): no raw preedit to commit".to_string();
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         let parsed = parse_atoms(&self.atoms);
         let raw_text = parsed.literal_ascii;
         self.atoms.clear();
         self.frozen_prefix.clear();
+        self.decode_cache.clear();
         self.last_commit_info = None;
         self.neg_feedback_applied = false;
 
@@ -447,21 +617,27 @@ impl Session {
         } else {
             self.last_event_note = "Enter: cleared empty control marker".to_string();
         }
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
-    fn handle_select_candidate(&mut self, engine: &Engine, index: usize) -> SessionSnapshot {
+    fn handle_select_candidate(
+        &mut self,
+        engine: &Engine,
+        index: usize,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         if index == 0 || self.atoms.is_empty() {
             self.last_event_note = format!("SelectCandidate({index}): ignored");
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments);
+        let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
 
         if index - 1 < decoded.candidates.len() {
             self.atoms.clear();
             self.frozen_prefix.clear();
+            self.decode_cache.clear();
             let committed_chunk =
                 self.record_and_commit_candidate(engine, &decoded.candidates, index - 1);
             self.last_committed = Some(committed_chunk.clone());
@@ -473,10 +649,15 @@ impl Session {
                 decoded.candidates.len()
             );
         }
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
-    fn handle_printable_char(&mut self, engine: &Engine, ch: char) -> SessionSnapshot {
+    fn handle_printable_char(
+        &mut self,
+        engine: &Engine,
+        ch: char,
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> SessionSnapshot {
         let parsed = parse_atoms(&self.atoms);
         let cur_mode = if self.atoms.is_empty() {
             InputMode::Idle
@@ -493,7 +674,11 @@ impl Session {
                         let mut combined = String::new();
                         if !self.atoms.is_empty() {
                             let rem_parsed = parse_atoms(&self.atoms);
-                            let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+                            let rem_decoded = self.decode_segments_cached(
+                                engine,
+                                &rem_parsed.segments,
+                                live_entities,
+                            );
                             combined.push_str(&self.flush_preedit_for_punct(
                                 engine,
                                 &rem_decoded,
@@ -520,7 +705,7 @@ impl Session {
                 self.atoms.push(InputAtom::VerbatimChar(ch));
                 self.last_event_note = format!("VerbatimSpan: appended literal '{ch}'");
             }
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 2. Inside `ReverseLookup` (`` `... `` Pinyin reverse lookup, standalone or mid-sentence):
@@ -538,7 +723,11 @@ impl Session {
                     let mut combined = String::new();
                     if !self.atoms.is_empty() {
                         let rem_parsed = parse_atoms(&self.atoms);
-                        let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
+                        let rem_decoded = self.decode_segments_cached(
+                            engine,
+                            &rem_parsed.segments,
+                            live_entities,
+                        );
                         combined.push_str(&self.flush_preedit_for_punct(
                             engine,
                             &rem_decoded,
@@ -557,7 +746,7 @@ impl Session {
                     self.last_event_note =
                         "Closed `...` Pinyin reverse lookup -> DualTrack".to_string();
                 }
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if ch == '\'' {
@@ -570,7 +759,7 @@ impl Session {
                     self.last_event_note =
                         "Closed `...' Pinyin reverse lookup -> DualTrack".to_string();
                 }
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if ch == ';' {
@@ -597,13 +786,13 @@ impl Session {
                     self.last_event_note =
                         "ReverseLookup: type pinyin letters before ';'".to_string();
                 }
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if ch.is_ascii_lowercase() {
                 self.atoms.push(InputAtom::PinyinChar(ch));
                 self.last_event_note = format!("ReverseLookup: appended '{ch}'");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if ch.is_ascii_uppercase() {
@@ -615,7 +804,7 @@ impl Session {
                 }
                 self.atoms.push(InputAtom::CapStart(ch));
                 self.last_event_note = format!("Closed ReverseLookup -> CapSpan '{ch}'");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if ch.is_ascii_digit() {
@@ -624,22 +813,36 @@ impl Session {
                     && (1..=9).contains(&digit_val)
                     && (parsed.segments.len() == 1 || digit_val <= self.cached_cand_count)
                 {
-                    return self.handle_select_candidate(engine, digit_val);
+                    return self.handle_select_candidate(engine, digit_val, live_entities);
                 }
                 if py_raw_empty {
                     self.atoms.pop();
                 }
                 let rem_parsed = parse_atoms(&self.atoms);
-                let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
-                return self.commit_current_and_punct(engine, &rem_decoded, &rem_parsed, ch);
+                let rem_decoded =
+                    self.decode_segments_cached(engine, &rem_parsed.segments, live_entities);
+                return self.commit_current_and_punct(
+                    engine,
+                    &rem_decoded,
+                    &rem_parsed,
+                    ch,
+                    live_entities,
+                );
             }
 
             if py_raw_empty {
                 self.atoms.pop();
             }
             let rem_parsed = parse_atoms(&self.atoms);
-            let rem_decoded = self.decode_segments(engine, &rem_parsed.segments);
-            return self.commit_current_and_punct(engine, &rem_decoded, &rem_parsed, ch);
+            let rem_decoded =
+                self.decode_segments_cached(engine, &rem_parsed.segments, live_entities);
+            return self.commit_current_and_punct(
+                engine,
+                &rem_decoded,
+                &rem_parsed,
+                ch,
+                live_entities,
+            );
         }
 
         // 3. Inside `QuickSymbol` (`;x` or `/xx` started from `Idle`):
@@ -661,6 +864,7 @@ impl Session {
                     {
                         self.atoms.clear();
                         self.frozen_prefix.clear();
+                        self.decode_cache.clear();
                         let committed_chunk = self.append_to_history(&syms[0].surface);
                         self.punct.sync_from_history(&self.committed_history);
                         self.last_committed = Some(committed_chunk.clone());
@@ -672,13 +876,13 @@ impl Session {
                     } else {
                         self.last_event_note = format!("QuickSymbol: trigger \"{new_trigger}\"");
                     }
-                    return self.recompute_and_snapshot(engine);
+                    return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
 
                 if trigger.len() >= 2 && ch.is_ascii_digit() {
                     let digit_val = (ch as u8 - b'0') as usize;
                     if (1..=9).contains(&digit_val) && digit_val <= self.cached_cand_count {
-                        return self.handle_select_candidate(engine, digit_val);
+                        return self.handle_select_candidate(engine, digit_val, live_entities);
                     }
                 }
 
@@ -686,6 +890,7 @@ impl Session {
                 let prefix_commit = if trigger == ";" {
                     self.atoms.clear();
                     self.frozen_prefix.clear();
+                    self.decode_cache.clear();
                     let semi_out = self.map_semicolon_punct();
                     let c = self.append_to_history(&semi_out);
                     self.punct.sync_from_history(&self.committed_history);
@@ -693,11 +898,12 @@ impl Session {
                     self.neg_feedback_applied = false;
                     c
                 } else {
-                    let decoded = self.decode_segments(engine, &parsed.segments);
+                    let decoded =
+                        self.decode_segments_cached(engine, &parsed.segments, live_entities);
                     self.flush_preedit_for_punct(engine, &decoded, &parsed)
                 };
 
-                let mut snap = self.handle_printable_char(engine, ch);
+                let mut snap = self.handle_printable_char(engine, ch, live_entities);
                 let mut combined = prefix_commit;
                 if let Some(c2) = &snap.committed {
                     combined.push_str(c2);
@@ -721,21 +927,21 @@ impl Session {
                         && (1..=9).contains(&digit_val)
                         && digit_val <= cur_syms.len()
                     {
-                        return self.handle_select_candidate(engine, digit_val);
+                        return self.handle_select_candidate(engine, digit_val, live_entities);
                     }
                     self.atoms.push(InputAtom::QuickSymChar(ch));
                     self.last_event_note = format!("Slash symbol: appended '{ch}'");
-                    return self.recompute_and_snapshot(engine);
+                    return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
 
                 if ch.is_ascii_lowercase() || matches!(ch, '_' | '-' | '.') {
                     self.atoms.push(InputAtom::QuickSymChar(ch));
                     self.last_event_note = format!("Slash symbol: appended '{ch}'");
-                    return self.recompute_and_snapshot(engine);
+                    return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
 
-                let decoded = self.decode_segments(engine, &parsed.segments);
-                return self.commit_current_and_punct(engine, &decoded, &parsed, ch);
+                let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
+                return self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities);
             }
         }
 
@@ -744,7 +950,7 @@ impl Session {
             self.atoms.push(InputAtom::OpenPinyinBacktick);
             self.last_event_note =
                 "Opened ` Pinyin reverse lookup (shows Tiger code + root split)".to_string();
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 5. Single quote `'` in `CapSpan` (or unclosed unknown `Cap` word) vs `Idle`/`DualTrack`:
@@ -765,7 +971,7 @@ impl Session {
                 self.last_event_note =
                     "Opened '...' VerbatimSpan capsule (shielded from Tiger Code)".to_string();
             }
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 6. `;` from `Idle` enters `QuickSymbol`; `;` in `DualTrack` cycles mid-sentence rank lock!
@@ -773,7 +979,7 @@ impl Session {
             if self.atoms.is_empty() {
                 self.atoms.push(InputAtom::QuickSymStart(';'));
                 self.last_event_note = "Entered ';' QuickSymbol mode".to_string();
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if let Some(LatticeSegment::Dual { keys, locks }) = parsed.segments.last() {
@@ -797,7 +1003,7 @@ impl Session {
                         self.last_event_note =
                             format!("Semicolon: pinned mid-sentence rank lock to #{next_r}");
                     }
-                    return self.recompute_and_snapshot(engine);
+                    return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
             }
 
@@ -815,20 +1021,20 @@ impl Session {
                         });
                         self.last_event_note =
                             "Semicolon: pinned mid-sentence rank lock to #2".to_string();
-                        return self.recompute_and_snapshot(engine);
+                        return self.recompute_and_snapshot_with_live(engine, live_entities);
                     }
                 }
             }
 
             self.last_event_note = "Semicolon: no active Tiger span boundary to lock".to_string();
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 7. `/` from `Idle` enters `QuickSymbol` (`/rq`, `/sj`, `/gh`, etc.)!
         if self.atoms.is_empty() && ch == '/' {
             self.atoms.push(InputAtom::QuickSymStart('/'));
             self.last_event_note = "Entered '/' slash symbol/phrase mode".to_string();
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 8. Inside `CapSpan`: `A-Z`, `a-z`, `0-9`, `_`, `-`, `.` stay in `Cap`!
@@ -836,17 +1042,17 @@ impl Session {
             if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
                 self.atoms.push(InputAtom::CapAppend(ch));
                 self.last_event_note = format!("CapSpan: appended '{ch}'");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
-            let decoded = self.decode_segments(engine, &parsed.segments);
-            return self.commit_current_and_punct(engine, &decoded, &parsed, ch);
+            let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
+            return self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities);
         }
 
         // 9. In `Idle` or `DualTrack`:
         if ch.is_ascii_uppercase() {
             self.atoms.push(InputAtom::CapStart(ch));
             self.last_event_note = format!("Uppercase '{ch}': entered CapSpan");
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         if ch.is_ascii_lowercase() {
@@ -862,7 +1068,7 @@ impl Session {
                 self.atoms.push(InputAtom::DualChar(ch));
             }
             self.last_event_note = format!("DualTrack: appended '{ch}'");
-            return self.recompute_and_snapshot(engine);
+            return self.recompute_and_snapshot_with_live(engine, live_entities);
         }
 
         // 10. Digits `0..=9` in `Idle` or `DualTrack`:
@@ -874,13 +1080,13 @@ impl Session {
                 self.last_commit_info = None;
                 self.neg_feedback_applied = false;
                 self.last_event_note = format!("Digit '{ch}' (Idle): committed");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             if matches!(parsed.segments.last(), Some(LatticeSegment::Ident { .. })) {
                 self.atoms.push(InputAtom::IdentChar(ch));
                 self.last_event_note = format!("Ident token: appended digit '{ch}'");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
             let top_ends_with_en = self
@@ -905,10 +1111,10 @@ impl Session {
                 self.atoms.push(InputAtom::TailIdent { tail_len, ch });
                 self.last_event_note =
                     format!("Appended digit '{ch}' to trailing identifier token");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
 
-            return self.handle_select_candidate(engine, digit_val);
+            return self.handle_select_candidate(engine, digit_val, live_entities);
         }
 
         // 11. Identifier connectors `.`, `-`, `_`, `/`, `:` right after an Ident or English token:
@@ -916,20 +1122,20 @@ impl Session {
             if matches!(parsed.segments.last(), Some(LatticeSegment::Ident { .. })) {
                 self.atoms.push(InputAtom::IdentChar(ch));
                 self.last_event_note = format!("Ident token: appended '{ch}'");
-                return self.recompute_and_snapshot(engine);
+                return self.recompute_and_snapshot_with_live(engine, live_entities);
             }
             if let Some((kind, tail_len)) = self.cached_top_last_span {
                 if matches!(kind, SpanKind::EngAuto | SpanKind::EngTypo) {
                     self.atoms.push(InputAtom::TailIdent { tail_len, ch });
                     self.last_event_note = format!("Extended English token with '{ch}'");
-                    return self.recompute_and_snapshot(engine);
+                    return self.recompute_and_snapshot_with_live(engine, live_entities);
                 }
             }
         }
 
         // 12. Standalone / auto-commit smart punctuation:
-        let decoded = self.decode_segments(engine, &parsed.segments);
-        self.commit_current_and_punct(engine, &decoded, &parsed, ch)
+        let decoded = self.decode_segments_cached(engine, &parsed.segments, live_entities);
+        self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities)
     }
 
     fn flush_preedit_for_punct(
@@ -949,6 +1155,7 @@ impl Session {
             }
             self.atoms.clear();
             self.frozen_prefix.clear();
+            self.decode_cache.clear();
         }
         chunk
     }
@@ -959,6 +1166,7 @@ impl Session {
         decoded: &DecodeOutput,
         parsed: &ParsedBuffer,
         punct: char,
+        live_entities: Option<&HashMap<String, f64>>,
     ) -> SessionSnapshot {
         let had_preedit = !self.atoms.is_empty();
         let mut combined = self.flush_preedit_for_punct(engine, decoded, parsed);
@@ -968,9 +1176,10 @@ impl Session {
         }
         let mapped = self.map_smart_punct(punct);
         combined.push_str(&self.append_to_history(&mapped));
+        self.decode_cache.clear();
         self.last_committed = Some(combined.clone());
         self.last_event_note = format!("Committed \"{combined}\"");
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_live(engine, live_entities)
     }
 
     fn map_smart_punct(&mut self, punct: char) -> String {
@@ -1064,6 +1273,26 @@ impl Session {
 
         if self.config.enable_user_learning && !records.is_empty() {
             engine.store.record_commit(&records, &chosen.text);
+            if let Some(app_id) = self.app_id.as_deref() {
+                let surfaces: Vec<String> = records.iter().map(|r| r.surface.clone()).collect();
+                engine.store.record_app_commit(app_id, &surfaces);
+            }
+            if self.neg_feedback_applied {
+                if let Some(prev_info) = &self.last_commit_info {
+                    for (_, rej_code, rej_surface) in &prev_info.span_tuples_for_neg_feedback {
+                        if let Some(rec) = records
+                            .iter()
+                            .find(|r| &r.raw_code == rej_code && &r.surface != rej_surface)
+                        {
+                            engine.store.record_paired_correction(
+                                rej_code,
+                                rej_surface,
+                                &rec.surface,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let history_len_before = self.committed_history.len();
@@ -1565,4 +1794,148 @@ pub fn encode_sentence_hint_impl(
 
 fn is_ascii_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINI_YAML: &str = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+个\t1485568\tjg\n\
+服\t127960\tvz\n\
+务\t178334\ths\n\
+调\t121390\tsmg\n\
+用\t607554\tty\n\
+";
+
+    const MINI_EN: &str = "\
+rust\trust\t-7.6\t1\n\
+code\tcode\t-6.6\t1\n\
+";
+
+    const MINI_LM: &str = "\
+U\t人\t-4.7\n\
+U\t仅\t-6.0\n\
+U\t写\t-7.3\n\
+U\t个\t-5.1\n\
+U\t服\t-7.1\n\
+U\t务\t-6.9\n\
+U\t调\t-7.2\n\
+U\t用\t-5.9\n\
+B\t写个\t-2.2\n\
+B\t服务\t-1.0\n\
+B\t调用\t-1.1\n\
+W\t服务\t2.0\n\
+W\t调用\t2.0\n\
+";
+
+    fn mini_engine() -> Engine {
+        Engine::from_parts(MINI_YAML, MINI_EN, MINI_LM).expect("mini engine")
+    }
+
+    #[test]
+    fn test_app_id_and_sync_context_preserves_preedit() {
+        let engine = mini_engine();
+        let mut session = Session::with_app_id(
+            DecodeConfig::default(),
+            Some("com.microsoft.VSCode".to_string()),
+        );
+        assert_eq!(session.app_id(), Some("com.microsoft.VSCode"));
+
+        // Start typing preedit `wf` ("写")
+        session.process_key(&engine, KeyAction::Char { ch: 'w' });
+        session.process_key(&engine, KeyAction::Char { ch: 'f' });
+
+        // Sync long surrounding left context (> 64 chars)
+        let long_ctx: String = "测".repeat(80);
+        session.sync_context(&long_ctx);
+        let snap = session.snapshot(&engine);
+        assert_eq!(snap.committed_history.chars().count(), 64);
+        assert_eq!(snap.raw_display, "wf");
+        assert_eq!(snap.candidates[0].text, "写");
+
+        session.set_app_id(Some("com.apple.Terminal".to_string()));
+        assert_eq!(session.app_id(), Some("com.apple.Terminal"));
+    }
+
+    #[test]
+    fn test_secure_input_passthrough_no_mutation() {
+        let engine = mini_engine();
+        let mut session = Session::new(DecodeConfig::default());
+        session.process_key(&engine, KeyAction::Char { ch: 'w' });
+        session.process_key(&engine, KeyAction::Char { ch: 'f' });
+
+        let sec_snap =
+            session.process_key_with_flags(&engine, KeyAction::Char { ch: 'j' }, true);
+        assert_eq!(sec_snap.mode, InputMode::Idle);
+        assert!(sec_snap.candidates.is_empty());
+        assert!(sec_snap.committed.is_none());
+
+        // Original preedit is completely untouched
+        let after = session.snapshot(&engine);
+        assert_eq!(after.raw_display, "wf");
+        assert!(after.committed_history.is_empty());
+        assert_eq!(engine.user_store_summary().habit_count, 0);
+    }
+
+    #[test]
+    fn test_live_context_entity_boost() {
+        let engine = mini_engine();
+        let mut session = Session::new(DecodeConfig::default());
+
+        // Without live context, `jr` prefers `人` over `仅`
+        session.process_key(&engine, KeyAction::Char { ch: 'j' });
+        let base = session.process_key(&engine, KeyAction::Char { ch: 'r' });
+        assert_eq!(base.candidates[0].text, "人");
+
+        // With strong live-context boost on `仅`, `仅` overtakes `人`
+        session.reset(true, &engine);
+        let mut live = HashMap::new();
+        live.insert("仅".to_string(), 4.5);
+        session.process_key_with_live_context(
+            &engine,
+            KeyAction::Char { ch: 'j' },
+            false,
+            Some(&live),
+        );
+        let boosted = session.process_key_with_live_context(
+            &engine,
+            KeyAction::Char { ch: 'r' },
+            false,
+            Some(&live),
+        );
+        assert_eq!(boosted.candidates[0].text, "仅");
+    }
+
+    #[test]
+    fn test_freeze_min_score_gap_guard_and_incremental_cache_parity() {
+        let engine = mini_engine();
+        let mut cfg = DecodeConfig::default();
+        cfg.freeze_horizon_keys = 4;
+        // Unrealistically high gap prevents freezing when multiple candidates exist
+        cfg.freeze_min_score_gap = 1000.0;
+
+        let mut cached_session = Session::new(cfg.clone());
+        let mut snap = cached_session.snapshot(&engine);
+        for ch in "wfjgvzhssmgty".chars() {
+            snap = cached_session.process_key(&engine, KeyAction::Char { ch });
+        }
+        assert_eq!(snap.candidates[0].text, "写个服务调用");
+        if snap.candidates.len() >= 2 {
+            assert!(
+                snap.candidates[0].spans.iter().all(|s| !s.is_frozen),
+                "high freeze_min_score_gap must prevent premature freezing"
+            );
+        }
+
+        // Verify incremental cache output matches uncached batch decode identically
+        let mut fresh_session = Session::new(cfg);
+        let fresh_snap = fresh_session.handle_sequence_fast(&engine, "wfjgvzhssmgty");
+        assert_eq!(snap.candidates[0].text, fresh_snap.candidates[0].text);
+        assert!((snap.candidates[0].score - fresh_snap.candidates[0].score).abs() < 1e-9);
+    }
 }

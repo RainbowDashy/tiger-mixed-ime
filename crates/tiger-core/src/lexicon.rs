@@ -251,6 +251,20 @@ kubernetes\tKubernetes\t-7.9\t1
         self.entries.len()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn entries(&self) -> &[EnEntry] {
+        &self.entries
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_entries(entries: Vec<EnEntry>) -> Self {
+        let mut exact_map = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            exact_map.insert(entry.lower.clone(), idx as u32);
+        }
+        Self::build_indices(entries, exact_map)
+    }
+
     pub fn exact(&self, lower: &str) -> Option<&EnEntry> {
         self.exact_map
             .get(lower)
