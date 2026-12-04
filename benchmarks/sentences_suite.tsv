@@ -1,0 +1,98 @@
+# category	sentence
+daily_chat	今天天气真不错我们出去走走吧
+daily_chat	你晚上想吃什么我顺路买回去
+daily_chat	明天早上八点我们在地铁口见面
+daily_chat	最近工作太忙了周末想好好休息一下
+daily_chat	外面好像开始下雨了记得带把伞
+daily_chat	这家店的牛肉面味道非常不错
+daily_chat	我刚才给你发了微信你看到了吗
+daily_chat	等会儿开完会我再给你回电话
+daily_chat	手机快没电了先不聊了回头再说
+daily_chat	这个周末打算去哪里玩有没有推荐的地方
+daily_chat	昨晚睡得太晚今天早上差点迟到
+daily_chat	帮我把桌子上的那个文件拿过来一下
+daily_chat	冰箱里还有牛奶和鸡蛋明天可以做早餐
+daily_chat	你新买的这双鞋看起来很舒服
+daily_chat	电影还有十分钟就开始了我们快点进去吧
+
+news_formal	人工智能技术正在深刻改变各行各业的生产方式
+news_formal	今年前三季度国民经济运行总体平稳稳中有进
+news_formal	国家持续加大对基础科学研究和原始创新的投入力度
+news_formal	新能源汽车产销量连续多年位居全球前列
+news_formal	绿色低碳转型已经成为推动高质量发展的重要引擎
+news_formal	随着数字化基础设施不断完善远程办公效率大幅提升
+news_formal	科研团队在量子计算领域取得了重要阶段性突破
+news_formal	各地积极推进城市更新和老旧小区改造工程
+news_formal	相关部门发布通知进一步规范网络平台数据安全管理
+news_formal	本次国际博览会吸引了来自世界各地的参展企业
+news_formal	气象部门提醒广大市民注意防范强对流天气带来的影响
+news_formal	我国空间站建设全面完成并转入应用与发展阶段
+news_formal	医疗保障体系改革有效减轻了群众看病就医负担
+news_formal	文化旅游市场持续升温消费潜力不断释放
+news_formal	高校毕业生就业创业服务工作正在有序推进
+
+tech_mixed	帮我 review 这个 GitHub 仓库的 PR
+tech_mixed	我用 Rust 写了一个跨平台输入法引擎
+tech_mixed	我们在 macOS 上用 Rust 开发虎码输入法
+tech_mixed	写一个 go 微服务调用 MyRpc 接口再提交 pr
+tech_mixed	请检查一下 Docker 容器的内存占用情况
+tech_mixed	这个 API 接口在高并发场景下出现超时问题
+tech_mixed	建议把 SQLite 切换到 WAL 模式提升并发写入性能
+tech_mixed	我们先在本地跑一遍 cargo test 确保没有回归
+tech_mixed	前端页面加载太慢需要排查网络请求和缓存策略
+tech_mixed	模型量化到 int8 之后推理延迟明显下降
+tech_mixed	把错误日志同步到监控系统方便线上排查问题
+tech_mixed	代码合并之前记得运行格式化和静态检查工具
+tech_mixed	这个分支的提交记录太乱了建议先做一次变基整理
+tech_mixed	我们需要为解码器补充端到端的性能基准测试
+tech_mixed	使用缓存可以显著降低热点数据的查询延迟
+
+workplace	这份需求评审文档我已经发到群里请大家查阅
+workplace	下周一上午十点准时召开项目进度同步会议
+workplace	请各位在今天下班前更新各自负责的任务状态
+workplace	这个方案的整体思路清晰但落地细节还需要再讨论
+workplace	客户对第一版原型比较满意希望尽快推进开发
+workplace	目前测试环境已经部署完成可以开始联调验证
+workplace	关于预算调整的申请需要财务部门审批通过后执行
+workplace	麻烦把上周的线上故障复盘报告整理一下发我
+workplace	新入职的同事明天报到请帮忙提前准备好开发账号
+workplace	为了保证按时上线本周需要优先解决高优先级缺陷
+workplace	这两个模块之间存在循环依赖需要重新划分边界
+workplace	跨部门协作时务必明确接口规范和交付时间节点
+
+ambiguous_2code	我用虎码整句输入效率很高
+ambiguous_2code	我用虎码输入法测试整句模型
+ambiguous_2code	他的想法和我的完全不一样
+ambiguous_2code	在实践中不断总结经验才能取得更大进步
+ambiguous_2code	检测水样中的汞含量是否超标
+ambiguous_2code	拉开帷幕开启整句混输演示
+ambiguous_2code	不是因为看到了希望才坚持而是坚持了才看到希望
+ambiguous_2code	把简单的问题复杂化很容易把复杂的问题简单化很难
+ambiguous_2code	时间过得真快转眼间又到了年底总结的时候
+ambiguous_2code	我们要兼顾开发效率与系统长期运行稳定性
+ambiguous_2code	一个人走得很快但一群人可以走得更远
+ambiguous_2code	事实胜于雄辩任何方案都要经过真实数据的检验
+
+idioms_literature	千里之行始于足下积跬步以至千里
+idioms_literature	学而不思则罔思而不学则殆
+idioms_literature	海内存知己天涯若比邻
+idioms_literature	落霞与孤鹜齐飞秋水共长天一色
+idioms_literature	山重水复疑无路柳暗花明又一村
+idioms_literature	纸上得来终觉浅绝知此事要躬行
+idioms_literature	工欲善其事必先利其器
+idioms_literature	路漫漫其修远兮吾将上下而求索
+idioms_literature	春风得意马蹄疾一日看尽长安花
+idioms_literature	会当凌绝顶一览众山小
+idioms_literature	不积小流无以成江海
+idioms_literature	知己知彼百战不殆
+
+long_sentences	在实际使用输入法的过程中用户最在意的是候选词的首选准确率和按键响应的流畅度
+long_sentences	通过引入前缀冻结窗口机制可以在保证后文消歧能力的同时有效控制长句解码的计算开销
+long_sentences	建立完善的离线评测语料和自动化回归测试体系能够让每一次算法迭代都有客观的数据支撑
+long_sentences	如果仅仅依赖小规模人工构造的用例进行调参很容易在真实日常输入场景下出现过拟合现象
+long_sentences	将纯汉字通用新闻语料与日常口语评论及中英技术混输语料结合起来才能全面评估输入法表现
+long_sentences	当用户在中英文混合写作时免切换自动识别加上轻量级边界控制可以显著减少模式切换的心智负担
+long_sentences	虽然更大的神经网络语言模型能够进一步提升整句转换准确率但在端侧部署时必须权衡内存占用和延迟
+long_sentences	相比于单纯追求极限平均码长保持稳定的击键节奏和极低的选重频率往往更能提升长时间打字的舒适度
+long_sentences	每次修改词典权重或语言模型参数后都应该在独立的盲测集上验证防止出现顾此失彼的精度退化
+long_sentences	对于形码整句输入法而言如何在二码极速盲打与三四码精准消歧之间取得平衡是核心工程难题
