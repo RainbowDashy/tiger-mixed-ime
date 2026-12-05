@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use tiger_core::{Engine, SessionPool};
+use tiger_core::{AsyncEngineHost, Engine, SessionPool};
 use tiger_ipc::{IpcRequest, IpcResponse, IpcServer, PROTOCOL_VERSION};
 
+#[allow(dead_code)]
 fn lock_pool(pool: &Mutex<SessionPool>) -> std::sync::MutexGuard<'_, SessionPool> {
     match pool.lock() {
         Ok(guard) => guard,
@@ -12,6 +13,7 @@ fn lock_pool(pool: &Mutex<SessionPool>) -> std::sync::MutexGuard<'_, SessionPool
 }
 
 /// Dispatch a single IPC request against the shared `Engine` and `SessionPool`.
+#[allow(dead_code)]
 pub fn dispatch_ipc_request(
     engine: &Engine,
     pool: &Mutex<SessionPool>,
@@ -43,12 +45,26 @@ pub fn dispatch_ipc_request(
             session_id,
             action,
             secure_input,
+        }
+        | IpcRequest::ProcessKeyFast {
+            session_id,
+            action,
+            secure_input,
         } => match lock_pool(pool).process_key(engine, session_id, action, secure_input) {
             Some(snapshot) => IpcResponse::Snapshot { snapshot },
             None => IpcResponse::Error {
                 message: format!("Unknown session_id: {session_id}"),
             },
         },
+        IpcRequest::PollRefined { session_id, .. } => {
+            if lock_pool(pool).get_session(session_id).is_some() {
+                IpcResponse::RefinedSnapshot { snapshot: None }
+            } else {
+                IpcResponse::Error {
+                    message: format!("Unknown session_id: {session_id}"),
+                }
+            }
+        }
         IpcRequest::SyncContext {
             session_id,
             surrounding_left,
@@ -101,19 +117,117 @@ pub fn dispatch_ipc_request(
     }
 }
 
+/// Dispatch a single IPC request against the shared preemptible two-phase `AsyncEngineHost`.
+pub fn dispatch_async_ipc_request(host: &AsyncEngineHost, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong {
+            protocol_version: PROTOCOL_VERSION,
+            has_fivegram: host.engine().has_fivegram(),
+            active_sessions: host.active_session_count(),
+        },
+        IpcRequest::CreateSession { app_id, config } => {
+            let session_id = host.create_session(app_id, config.unwrap_or_default());
+            IpcResponse::SessionCreated { session_id }
+        }
+        IpcRequest::DestroySession { session_id } => {
+            if host.destroy_session(session_id) {
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error {
+                    message: format!("Unknown session_id: {session_id}"),
+                }
+            }
+        }
+        IpcRequest::ProcessKey {
+            session_id,
+            action,
+            secure_input,
+        } => match host.process_key(session_id, action, secure_input) {
+            Some(snapshot) => IpcResponse::Snapshot { snapshot },
+            None => IpcResponse::Error {
+                message: format!("Unknown session_id: {session_id}"),
+            },
+        },
+        IpcRequest::ProcessKeyFast {
+            session_id,
+            action,
+            secure_input,
+        } => match host.process_key_fast(session_id, action, secure_input) {
+            Some(snapshot) => IpcResponse::Snapshot { snapshot },
+            None => IpcResponse::Error {
+                message: format!("Unknown session_id: {session_id}"),
+            },
+        },
+        IpcRequest::PollRefined {
+            session_id,
+            after_revision,
+        } => {
+            if let Some(snapshot) = host.poll_refined(session_id, after_revision) {
+                IpcResponse::RefinedSnapshot {
+                    snapshot: Some(snapshot),
+                }
+            } else if host.has_session(session_id) {
+                IpcResponse::RefinedSnapshot { snapshot: None }
+            } else {
+                IpcResponse::Error {
+                    message: format!("Unknown session_id: {session_id}"),
+                }
+            }
+        }
+        IpcRequest::SyncContext {
+            session_id,
+            surrounding_left,
+        } => {
+            if host.sync_context(session_id, &surrounding_left) {
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error {
+                    message: format!("Unknown session_id: {session_id}"),
+                }
+            }
+        }
+        IpcRequest::IngestLiveContext { text } => {
+            let count = host.ingest_live_context_text(&text);
+            IpcResponse::LiveContextIngested { count }
+        }
+        IpcRequest::ClearLiveContext => {
+            host.clear_live_context();
+            IpcResponse::Ok
+        }
+        IpcRequest::GetConfig { session_id } => match host.get_config(session_id) {
+            Some(config) => IpcResponse::Config { config },
+            None => IpcResponse::Error {
+                message: format!("Unknown session_id: {session_id}"),
+            },
+        },
+        IpcRequest::SetConfig { session_id, config } => match host.set_config(session_id, config) {
+            Some(snapshot) => IpcResponse::Snapshot { snapshot },
+            None => IpcResponse::Error {
+                message: format!("Unknown session_id: {session_id}"),
+            },
+        },
+        IpcRequest::ExportSync => IpcResponse::SyncSnapshot {
+            snapshot: host.engine().export_sync_snapshot(),
+        },
+        IpcRequest::ImportSync { snapshot } => match host.engine().import_sync_snapshot(&snapshot) {
+            Ok(report) => IpcResponse::SyncImported { report },
+            Err(message) => IpcResponse::Error { message },
+        },
+    }
+}
+
 /// Bind an `IpcServer` on `endpoint` and spawn a background listener thread that serves
-/// requests until the process exits or the listener encounters a fatal error.
+/// requests against `AsyncEngineHost` until the process exits or the listener encounters a fatal error.
 pub fn spawn_ipc_listener(
     endpoint: String,
-    engine: Arc<Engine>,
-    pool: Arc<Mutex<SessionPool>>,
+    host: Arc<AsyncEngineHost>,
 ) -> Result<JoinHandle<()>, String> {
     let server = IpcServer::bind(&endpoint)?;
     thread::Builder::new()
         .name("tiger-ipc-listener".to_string())
         .spawn(move || {
             if let Err(err) =
-                server.serve_forever(move |req| dispatch_ipc_request(&engine, &pool, req))
+                server.serve_forever(move |req| dispatch_async_ipc_request(&host, req))
             {
                 eprintln!("[tiger-server] IPC listener on {endpoint} stopped: {err}");
             }
@@ -122,9 +236,117 @@ pub fn spawn_ipc_listener(
 }
 
 #[cfg(test)]
+pub(crate) fn build_test_tgrnn01_bytes(
+    extra_chars: &[char],
+    lm_bias_overrides: &[(usize, f32)],
+) -> Vec<u8> {
+    const HEADER_SIZE: usize = 256;
+    const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
+    let d_model = 16usize;
+    let n_layers = 1usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let d_ff = 24usize;
+    let max_seq_len = 32usize;
+    let top_k_rerank = 8usize;
+    let head_dim = d_model / n_heads;
+    let kv_dim = n_kv_heads * head_dim;
+    let vocab_size = SPECIALS.len() + extra_chars.len();
+
+    let push_align4 = |buf: &mut Vec<u8>| {
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    };
+    let push_f32_vec = |buf: &mut Vec<u8>, vals: &[f32]| {
+        push_align4(buf);
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let push_zero_qlinear = |buf: &mut Vec<u8>, rows: usize, cols: usize| {
+        push_f32_vec(buf, &vec![0.0f32; rows]);
+        buf.extend(std::iter::repeat_n(0u8, rows * cols));
+    };
+
+    let mut buf = vec![0u8; HEADER_SIZE];
+    let vocab_offset = buf.len() as u64;
+    for &tok in &SPECIALS {
+        let b = tok.as_bytes();
+        buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(b);
+    }
+    for &ch in extra_chars {
+        let mut tmp = [0u8; 4];
+        let b = ch.encode_utf8(&mut tmp).as_bytes();
+        buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(b);
+    }
+    let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+    push_align4(&mut buf);
+    let weights_offset = buf.len() as u64;
+    push_zero_qlinear(&mut buf, vocab_size, d_model);
+    for _ in 0..n_layers {
+        push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+        push_zero_qlinear(&mut buf, d_model, d_model);
+        push_zero_qlinear(&mut buf, kv_dim, d_model);
+        push_zero_qlinear(&mut buf, kv_dim, d_model);
+        push_zero_qlinear(&mut buf, d_model, d_model);
+        push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+        push_zero_qlinear(&mut buf, d_ff, d_model);
+        push_zero_qlinear(&mut buf, d_ff, d_model);
+        push_zero_qlinear(&mut buf, d_model, d_ff);
+    }
+    push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+    push_zero_qlinear(&mut buf, vocab_size, d_model);
+
+    let mut lm_bias = vec![-2.0f32; vocab_size];
+    for &(id, val) in lm_bias_overrides {
+        if id < vocab_size {
+            lm_bias[id] = val;
+        }
+    }
+    push_f32_vec(&mut buf, &lm_bias);
+    push_f32_vec(&mut buf, &vec![0.0f32; d_model]);
+    push_f32_vec(&mut buf, &[0.25f32]);
+
+    let weights_bytes = (buf.len() as u64) - weights_offset;
+    let total_file_bytes = buf.len() as u64;
+
+    buf[0..8].copy_from_slice(b"TGRNN01\0");
+    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+    buf[16..24].copy_from_slice(&total_file_bytes.to_le_bytes());
+    buf[24..28].copy_from_slice(&(vocab_size as u32).to_le_bytes());
+    buf[28..32].copy_from_slice(&(d_model as u32).to_le_bytes());
+    buf[32..36].copy_from_slice(&(n_layers as u32).to_le_bytes());
+    buf[36..40].copy_from_slice(&(n_heads as u32).to_le_bytes());
+    buf[40..44].copy_from_slice(&(n_kv_heads as u32).to_le_bytes());
+    buf[44..48].copy_from_slice(&(d_ff as u32).to_le_bytes());
+    buf[48..52].copy_from_slice(&(max_seq_len as u32).to_le_bytes());
+    buf[52..56].copy_from_slice(&10_000.0f32.to_le_bytes());
+    buf[56..60].copy_from_slice(&1e-5f32.to_le_bytes());
+    buf[60..64].copy_from_slice(&(top_k_rerank as u32).to_le_bytes());
+    buf[64..68].copy_from_slice(&1.0f32.to_le_bytes()); // alpha_3g
+    buf[68..72].copy_from_slice(&0.0f32.to_le_bytes()); // eos_w_3g
+    buf[72..76].copy_from_slice(&20.0f32.to_le_bytes()); // gate_tau_3g
+    buf[76..80].copy_from_slice(&0.25f32.to_le_bytes());
+    buf[80..84].copy_from_slice(&0.10f32.to_le_bytes());
+    buf[84..88].copy_from_slice(&2.0f32.to_le_bytes());
+    buf[88..96].copy_from_slice(&vocab_offset.to_le_bytes());
+    buf[96..104].copy_from_slice(&vocab_bytes.to_le_bytes());
+    buf[104..112].copy_from_slice(&weights_offset.to_le_bytes());
+    buf[112..120].copy_from_slice(&weights_bytes.to_le_bytes());
+    buf
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tiger_types::{DecodeConfig, KeyAction};
+    use std::time::{Duration, Instant};
+    use tiger_core::neural::TinyTransformerLm;
+    use tiger_types::{AppProfile, DecodeConfig, KeyAction};
 
     fn build_test_engine() -> Engine {
         let mini_yaml = "\
@@ -361,5 +583,138 @@ columns:
             ),
             IpcResponse::Error { .. }
         ));
+    }
+
+    #[test]
+    fn dispatch_async_ipc_two_phase_burst_poll_and_space_commit() {
+        let mini_yaml = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+";
+        let mini_en = "rust\tRust\t-7.6\t1\n";
+        let mini_lm = "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-7.3\nB\t写人\t-2.0\nB\t写仅\t-2.4\n";
+        let mut engine = Engine::from_parts(mini_yaml, mini_en, mini_lm).expect("mini engine");
+        let nn_bytes = build_test_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).expect("synthetic nn"));
+
+        let host = AsyncEngineHost::new(Arc::new(engine));
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+
+        let session_id = match dispatch_async_ipc_request(
+            &host,
+            IpcRequest::CreateSession {
+                app_id: Some("com.test.ipc".to_string()),
+                config: Some(cfg),
+            },
+        ) {
+            IpcResponse::SessionCreated { session_id } => session_id,
+            other => panic!("Expected SessionCreated, got {other:?}"),
+        };
+
+        // 1. Rapid burst via ProcessKeyFast (`wfjr`) returns immediate Stage-1 (`写人`, neural_pending=true).
+        let mut last_snap = None;
+        for ch in ['w', 'f', 'j', 'r'] {
+            match dispatch_async_ipc_request(
+                &host,
+                IpcRequest::ProcessKeyFast {
+                    session_id,
+                    action: KeyAction::Char { ch },
+                    secure_input: false,
+                },
+            ) {
+                IpcResponse::Snapshot { snapshot } => {
+                    assert!(snapshot.neural_pending);
+                    last_snap = Some(snapshot);
+                }
+                other => panic!("Expected Snapshot from ProcessKeyFast, got {other:?}"),
+            }
+        }
+        let fast = last_snap.unwrap();
+        assert_eq!(fast.candidates[0].text, "写人");
+
+        // 2. PollRefined delivers the Stage-2-reranked snapshot (`写仅`, neural_pending=false).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let refined = loop {
+            match dispatch_async_ipc_request(
+                &host,
+                IpcRequest::PollRefined {
+                    session_id,
+                    after_revision: fast.revision,
+                },
+            ) {
+                IpcResponse::RefinedSnapshot { snapshot: Some(s) } => break s,
+                IpcResponse::RefinedSnapshot { snapshot: None } => {
+                    assert!(Instant::now() < deadline, "timed out waiting for PollRefined");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("Expected RefinedSnapshot, got {other:?}"),
+            }
+        };
+        assert_eq!(refined.revision, fast.revision);
+        assert!(!refined.neural_pending);
+        assert_eq!(refined.candidates[0].text, "写仅");
+
+        // 3. Space commit immediately after ProcessKeyFast (`jr`) commits Stage-2 ("仅")!
+        let _ = dispatch_async_ipc_request(
+            &host,
+            IpcRequest::ProcessKeyFast {
+                session_id,
+                action: KeyAction::Escape,
+                secure_input: false,
+            },
+        );
+        for ch in ['j', 'r'] {
+            let _ = dispatch_async_ipc_request(
+                &host,
+                IpcRequest::ProcessKeyFast {
+                    session_id,
+                    action: KeyAction::Char { ch },
+                    secure_input: false,
+                },
+            );
+        }
+        match dispatch_async_ipc_request(
+            &host,
+            IpcRequest::ProcessKeyFast {
+                session_id,
+                action: KeyAction::Space,
+                secure_input: false,
+            },
+        ) {
+            IpcResponse::Snapshot { snapshot } => {
+                assert!(!snapshot.neural_pending);
+                assert_eq!(snapshot.committed.as_deref(), Some("仅"));
+            }
+            other => panic!("Expected Snapshot on Space commit, got {other:?}"),
+        }
+
+        // 4. Unknown session returns Error for ProcessKeyFast and PollRefined.
+        assert!(matches!(
+            dispatch_async_ipc_request(
+                &host,
+                IpcRequest::ProcessKeyFast {
+                    session_id: 999_999,
+                    action: KeyAction::Space,
+                    secure_input: false,
+                },
+            ),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch_async_ipc_request(
+                &host,
+                IpcRequest::PollRefined {
+                    session_id: 999_999,
+                    after_revision: 0,
+                },
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        drop(host);
     }
 }

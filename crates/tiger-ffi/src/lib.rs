@@ -1,4 +1,4 @@
-//! Stateless narrow C ABI wrapper around `tiger-core` (`Engine` + `SessionPool`).
+//! Stateless narrow C ABI wrapper around `tiger-core` (`AsyncEngineHost`).
 //!
 //! Every exported `extern "C"` function matches `crates/tiger-ffi/include/tiger_ffi.h`,
 //! catches panics across the FFI boundary, and handles NULL pointers and invalid UTF-8 cleanly.
@@ -7,16 +7,21 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use serde::Serialize;
-use tiger_core::{Engine, SessionPool};
-use tiger_types::{DecodeConfig, KeyAction, UserSyncSnapshot};
+use tiger_core::{AsyncEngineHost, Engine};
+use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot, UserSyncSnapshot};
 
-/// Opaque handle owning a loaded `Engine` and a mutex-guarded LRU `SessionPool`.
+/// Opaque handle owning a preemptible two-phase `AsyncEngineHost`.
 pub struct TigerEngineHandle {
-    engine: Engine,
-    pool: Mutex<SessionPool>,
+    host: AsyncEngineHost,
+}
+
+#[derive(Serialize)]
+struct PollRefinedJson {
+    ready: bool,
+    snapshot: Option<SessionSnapshot>,
 }
 
 #[inline]
@@ -62,8 +67,7 @@ pub unsafe extern "C" fn tiger_engine_new(data_dir: *const c_char) -> *mut Tiger
         }
         match Engine::load_from_dir(Path::new(dir_str)) {
             Ok(engine) => Box::into_raw(Box::new(TigerEngineHandle {
-                engine,
-                pool: Mutex::new(SessionPool::new()),
+                host: AsyncEngineHost::new(Arc::new(engine)),
             })),
             Err(_) => ptr::null_mut(),
         }
@@ -110,10 +114,7 @@ pub unsafe extern "C" fn tiger_session_create(
                 Some(s.to_owned())
             }
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return 0;
-        };
-        pool.create_session(app_opt, DecodeConfig::default())
+        handle.host.create_session(app_opt, DecodeConfig::default())
     })
 }
 
@@ -130,14 +131,11 @@ pub unsafe extern "C" fn tiger_session_destroy(
         let Some(handle) = engine.as_ref() else {
             return false;
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return false;
-        };
-        pool.destroy_session(session_id)
+        handle.host.destroy_session(session_id)
     })
 }
 
-/// Process a `KeyAction` encoded as UTF-8 JSON.
+/// Process a `KeyAction` encoded as UTF-8 JSON with cross-keystroke `NeuralCancelToken` preemption.
 /// When `secure_input` is true, returns a passthrough snapshot without mutating state or habits.
 /// Caller must free the returned string with `tiger_string_free`. Returns NULL on error.
 ///
@@ -161,13 +159,71 @@ pub unsafe extern "C" fn tiger_process_key_json(
         let Ok(action) = serde_json::from_str::<KeyAction>(json_str) else {
             return ptr::null_mut();
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return ptr::null_mut();
-        };
-        match pool.process_key(&handle.engine, session_id, action, secure_input) {
+        match handle.host.process_key(session_id, action, secure_input) {
             Some(snapshot) => to_c_string_ptr(&snapshot),
             None => ptr::null_mut(),
         }
+    })
+}
+
+/// Two-phase fast keystroke processing: returns immediate Stage-1 candidates
+/// (`neural_pending: true`) on non-committing preedit edits while scheduling background Stage-2
+/// neural refinement, and always runs full Stage-2 on commit actions (`Space`, candidate
+/// selection, punctuation commits).
+/// Caller must free the returned string with `tiger_string_free`. Returns NULL on error.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `action_json`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_process_key_fast_json(
+    engine: *mut TigerEngineHandle,
+    session_id: u64,
+    action_json: *const c_char,
+    secure_input: bool,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(json_str) = c_str_to_str(action_json) else {
+            return ptr::null_mut();
+        };
+        let Ok(action) = serde_json::from_str::<KeyAction>(json_str) else {
+            return ptr::null_mut();
+        };
+        match handle
+            .host
+            .process_key_fast(session_id, action, secure_input)
+        {
+            Some(snapshot) => to_c_string_ptr(&snapshot),
+            None => ptr::null_mut(),
+        }
+    })
+}
+
+/// Non-blocking poll for a completed background Stage-2 neural refinement for `session_id` at
+/// `revision >= after_revision` (`after_revision == 0` accepts any ready snapshot for the current
+/// generation). Returns JSON `{"ready":false,"snapshot":null}` or `{"ready":true,"snapshot":{...}}`.
+/// Caller must free the returned string with `tiger_string_free`. Returns NULL if `engine` is NULL.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_poll_refined_json(
+    engine: *mut TigerEngineHandle,
+    session_id: u64,
+    after_revision: u64,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let snapshot = handle.host.poll_refined(session_id, after_revision);
+        to_c_string_ptr(&PollRefinedJson {
+            ready: snapshot.is_some(),
+            snapshot,
+        })
     })
 }
 
@@ -189,10 +245,7 @@ pub unsafe extern "C" fn tiger_sync_context(
         let Some(left_str) = c_str_to_str(surrounding_left) else {
             return false;
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return false;
-        };
-        pool.sync_context(session_id, left_str)
+        handle.host.sync_context(session_id, left_str)
     })
 }
 
@@ -213,10 +266,7 @@ pub unsafe extern "C" fn tiger_ingest_live_context(
         let Some(text_str) = c_str_to_str(text) else {
             return 0;
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return 0;
-        };
-        pool.ingest_live_context_text(text_str)
+        handle.host.ingest_live_context_text(text_str)
     })
 }
 
@@ -230,9 +280,7 @@ pub unsafe extern "C" fn tiger_clear_live_context(engine: *mut TigerEngineHandle
         let Some(handle) = engine.as_ref() else {
             return;
         };
-        if let Ok(mut pool) = handle.pool.lock() {
-            pool.clear_live_context();
-        }
+        handle.host.clear_live_context();
     });
 }
 
@@ -249,11 +297,8 @@ pub unsafe extern "C" fn tiger_get_config_json(
         let Some(handle) = engine.as_ref() else {
             return ptr::null_mut();
         };
-        let Ok(pool) = handle.pool.lock() else {
-            return ptr::null_mut();
-        };
-        match pool.get_session(session_id) {
-            Some(session) => to_c_string_ptr(session.config()),
+        match handle.host.get_config(session_id) {
+            Some(config) => to_c_string_ptr(&config),
             None => ptr::null_mut(),
         }
     })
@@ -281,14 +326,8 @@ pub unsafe extern "C" fn tiger_set_config_json(
         let Ok(config) = serde_json::from_str::<DecodeConfig>(json_str) else {
             return ptr::null_mut();
         };
-        let Ok(mut pool) = handle.pool.lock() else {
-            return ptr::null_mut();
-        };
-        match pool.get_session_mut(session_id) {
-            Some(session) => {
-                let snapshot = session.set_config(&handle.engine, config);
-                to_c_string_ptr(&snapshot)
-            }
+        match handle.host.set_config(session_id, config) {
+            Some(snapshot) => to_c_string_ptr(&snapshot),
             None => ptr::null_mut(),
         }
     })
@@ -304,7 +343,7 @@ pub unsafe extern "C" fn tiger_export_sync_json(engine: *mut TigerEngineHandle) 
         let Some(handle) = engine.as_ref() else {
             return ptr::null_mut();
         };
-        let snapshot = handle.engine.export_sync_snapshot();
+        let snapshot = handle.host.engine().export_sync_snapshot();
         to_c_string_ptr(&snapshot)
     })
 }
@@ -330,7 +369,7 @@ pub unsafe extern "C" fn tiger_import_sync_json(
         let Ok(snapshot) = serde_json::from_str::<UserSyncSnapshot>(json_str) else {
             return ptr::null_mut();
         };
-        match handle.engine.import_sync_snapshot(&snapshot) {
+        match handle.host.engine().import_sync_snapshot(&snapshot) {
             Ok(report) => to_c_string_ptr(&report),
             Err(_) => ptr::null_mut(),
         }
@@ -347,7 +386,7 @@ pub unsafe extern "C" fn tiger_get_stats_json(engine: *mut TigerEngineHandle) ->
         let Some(handle) = engine.as_ref() else {
             return ptr::null_mut();
         };
-        let stats = handle.engine.stats();
+        let stats = handle.host.engine().stats();
         to_c_string_ptr(&stats)
     })
 }
@@ -408,6 +447,8 @@ mod tests {
             assert_eq!(tiger_session_create(ptr::null_mut(), ptr::null()), 0);
             assert!(!tiger_session_destroy(ptr::null_mut(), 1));
             assert!(tiger_process_key_json(ptr::null_mut(), 1, ptr::null(), false).is_null());
+            assert!(tiger_process_key_fast_json(ptr::null_mut(), 1, ptr::null(), false).is_null());
+            assert!(tiger_poll_refined_json(ptr::null_mut(), 1, 0).is_null());
             assert!(!tiger_sync_context(ptr::null_mut(), 1, ptr::null()));
             assert_eq!(tiger_ingest_live_context(ptr::null_mut(), ptr::null()), 0);
             assert!(tiger_get_config_json(ptr::null_mut(), 1).is_null());
@@ -548,5 +589,244 @@ mod tests {
             assert!(tiger_session_destroy(engine, sid2));
             tiger_engine_free(engine);
         }
+    }
+
+    fn build_synthetic_tgrnn01_bytes(
+        extra_chars: &[char],
+        lm_bias_overrides: &[(usize, f32)],
+    ) -> Vec<u8> {
+        const HEADER_SIZE: usize = 256;
+        const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
+        let d_model = 16usize;
+        let n_layers = 1usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let d_ff = 24usize;
+        let max_seq_len = 32usize;
+        let top_k_rerank = 8usize;
+        let head_dim = d_model / n_heads;
+        let kv_dim = n_kv_heads * head_dim;
+        let vocab_size = SPECIALS.len() + extra_chars.len();
+
+        let push_align4 = |buf: &mut Vec<u8>| {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        };
+        let push_f32_vec = |buf: &mut Vec<u8>, vals: &[f32]| {
+            push_align4(buf);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let push_zero_qlinear = |buf: &mut Vec<u8>, rows: usize, cols: usize| {
+            push_f32_vec(buf, &vec![0.0f32; rows]);
+            buf.extend(std::iter::repeat_n(0u8, rows * cols));
+        };
+
+        let mut buf = vec![0u8; HEADER_SIZE];
+        let vocab_offset = buf.len() as u64;
+        for &tok in &SPECIALS {
+            let b = tok.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        for &ch in extra_chars {
+            let mut tmp = [0u8; 4];
+            let b = ch.encode_utf8(&mut tmp).as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+        push_align4(&mut buf);
+        let weights_offset = buf.len() as u64;
+        push_zero_qlinear(&mut buf, vocab_size, d_model);
+        for _ in 0..n_layers {
+            push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+            push_zero_qlinear(&mut buf, d_model, d_model);
+            push_zero_qlinear(&mut buf, kv_dim, d_model);
+            push_zero_qlinear(&mut buf, kv_dim, d_model);
+            push_zero_qlinear(&mut buf, d_model, d_model);
+            push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+            push_zero_qlinear(&mut buf, d_ff, d_model);
+            push_zero_qlinear(&mut buf, d_ff, d_model);
+            push_zero_qlinear(&mut buf, d_model, d_ff);
+        }
+        push_f32_vec(&mut buf, &vec![1.0f32; d_model]);
+        push_zero_qlinear(&mut buf, vocab_size, d_model);
+
+        let mut lm_bias = vec![-2.0f32; vocab_size];
+        for &(id, val) in lm_bias_overrides {
+            if id < vocab_size {
+                lm_bias[id] = val;
+            }
+        }
+        push_f32_vec(&mut buf, &lm_bias);
+        push_f32_vec(&mut buf, &vec![0.0f32; d_model]);
+        push_f32_vec(&mut buf, &[0.25f32]);
+
+        let weights_bytes = (buf.len() as u64) - weights_offset;
+        let total_file_bytes = buf.len() as u64;
+
+        buf[0..8].copy_from_slice(b"TGRNN01\0");
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&total_file_bytes.to_le_bytes());
+        buf[24..28].copy_from_slice(&(vocab_size as u32).to_le_bytes());
+        buf[28..32].copy_from_slice(&(d_model as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&(n_layers as u32).to_le_bytes());
+        buf[36..40].copy_from_slice(&(n_heads as u32).to_le_bytes());
+        buf[40..44].copy_from_slice(&(n_kv_heads as u32).to_le_bytes());
+        buf[44..48].copy_from_slice(&(d_ff as u32).to_le_bytes());
+        buf[48..52].copy_from_slice(&(max_seq_len as u32).to_le_bytes());
+        buf[52..56].copy_from_slice(&10_000.0f32.to_le_bytes());
+        buf[56..60].copy_from_slice(&1e-5f32.to_le_bytes());
+        buf[60..64].copy_from_slice(&(top_k_rerank as u32).to_le_bytes());
+        buf[64..68].copy_from_slice(&1.0f32.to_le_bytes());
+        buf[68..72].copy_from_slice(&0.0f32.to_le_bytes());
+        buf[72..76].copy_from_slice(&20.0f32.to_le_bytes());
+        buf[76..80].copy_from_slice(&0.25f32.to_le_bytes());
+        buf[80..84].copy_from_slice(&0.10f32.to_le_bytes());
+        buf[84..88].copy_from_slice(&2.0f32.to_le_bytes());
+        buf[88..96].copy_from_slice(&vocab_offset.to_le_bytes());
+        buf[96..104].copy_from_slice(&vocab_bytes.to_le_bytes());
+        buf[104..112].copy_from_slice(&weights_offset.to_le_bytes());
+        buf[112..120].copy_from_slice(&weights_bytes.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_ffi_two_phase_fast_poll_refined_space_commit_and_clean_free() {
+        use std::fs;
+        use std::thread;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use tiger_types::AppProfile;
+
+        #[derive(serde::Deserialize)]
+        struct PollResp {
+            ready: bool,
+            snapshot: Option<SessionSnapshot>,
+        }
+
+        let unique = format!(
+            "tiger_ffi_async_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&temp_dir).expect("create temp test dir");
+        fs::write(
+            temp_dir.join("tigress.dict.yaml"),
+            "...\n人\t2289348\tjr\n仅\t92355\tjr\n写\t109315\twf\n",
+        )
+        .unwrap();
+        fs::write(temp_dir.join("en_lexicon.tsv"), "rust\trust\t-7.6\t1\n").unwrap();
+        fs::write(
+            temp_dir.join("zh_lm.tsv"),
+            "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-7.3\nB\t写人\t-2.0\nB\t写仅\t-2.4\n",
+        )
+        .unwrap();
+        let nn_bytes = build_synthetic_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
+        fs::write(temp_dir.join("tiger-micro-4l.tgrnn"), nn_bytes).unwrap();
+
+        let dir_c = CString::new(temp_dir.to_str().unwrap()).unwrap();
+        unsafe {
+            let engine = tiger_engine_new(dir_c.as_ptr());
+            assert!(!engine.is_null(), "tiger_engine_new should load temp dir");
+
+            let stats_json = take_json_string(tiger_get_stats_json(engine));
+            let stats: EngineStats = serde_json::from_str(&stats_json).unwrap();
+            assert!(
+                stats.has_neural,
+                "synthetic tiger-micro-4l.tgrnn must be auto-mounted"
+            );
+
+            let sid = tiger_session_create(engine, ptr::null());
+            assert_ne!(sid, 0);
+
+            let mut cfg = DecodeConfig::default();
+            cfg.app_profile = AppProfile::General;
+            cfg.enable_user_learning = false;
+            let cfg_c = CString::new(serde_json::to_string(&cfg).unwrap()).unwrap();
+            let _ = take_json_string(tiger_set_config_json(engine, sid, cfg_c.as_ptr()));
+
+            // 1. Rapid burst via tiger_process_key_fast_json (`wfjr`):
+            // returns immediate Stage-1 (`写人`, neural_pending=true).
+            let mut last_snap: Option<SessionSnapshot> = None;
+            for ch in ['w', 'f', 'j', 'r'] {
+                let act_c =
+                    CString::new(serde_json::to_string(&KeyAction::Char { ch }).unwrap()).unwrap();
+                let resp = take_json_string(tiger_process_key_fast_json(
+                    engine,
+                    sid,
+                    act_c.as_ptr(),
+                    false,
+                ));
+                let snap: SessionSnapshot = serde_json::from_str(&resp).unwrap();
+                assert!(snap.neural_pending);
+                last_snap = Some(snap);
+            }
+            let fast = last_snap.unwrap();
+            assert_eq!(fast.candidates[0].text, "写人");
+
+            // 2. Poll via tiger_poll_refined_json delivers Stage-2 (`写仅`, ready=true).
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let refined = loop {
+                let poll_json = take_json_string(tiger_poll_refined_json(engine, sid, fast.revision));
+                let parsed: PollResp = serde_json::from_str(&poll_json).unwrap();
+                if parsed.ready {
+                    break parsed.snapshot.expect("ready=true must carry snapshot");
+                }
+                assert!(parsed.snapshot.is_none());
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for tiger_poll_refined_json"
+                );
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(refined.revision, fast.revision);
+            assert!(!refined.neural_pending);
+            assert_eq!(refined.candidates[0].text, "写仅");
+
+            // Second poll returns {"ready":false,"snapshot":null}
+            let poll_again: PollResp =
+                serde_json::from_str(&take_json_string(tiger_poll_refined_json(engine, sid, 0)))
+                    .unwrap();
+            assert!(!poll_again.ready);
+            assert!(poll_again.snapshot.is_none());
+
+            // 3. Space commit immediately after fast preedit (`jr`) commits Stage-2 ("仅")!
+            let esc_c = CString::new(serde_json::to_string(&KeyAction::Escape).unwrap()).unwrap();
+            let _ = take_json_string(tiger_process_key_fast_json(engine, sid, esc_c.as_ptr(), false));
+            for ch in ['j', 'r'] {
+                let act_c =
+                    CString::new(serde_json::to_string(&KeyAction::Char { ch }).unwrap()).unwrap();
+                let _ = take_json_string(tiger_process_key_fast_json(
+                    engine,
+                    sid,
+                    act_c.as_ptr(),
+                    false,
+                ));
+            }
+            let space_c = CString::new(serde_json::to_string(&KeyAction::Space).unwrap()).unwrap();
+            let commit_snap: SessionSnapshot = serde_json::from_str(&take_json_string(
+                tiger_process_key_fast_json(engine, sid, space_c.as_ptr(), false),
+            ))
+            .unwrap();
+            assert!(!commit_snap.neural_pending);
+            assert_eq!(commit_snap.committed.as_deref(), Some("仅"));
+
+            // 4. Queue one more fast preedit and immediately free handle: worker joins cleanly!
+            let j_c =
+                CString::new(serde_json::to_string(&KeyAction::Char { ch: 'j' }).unwrap()).unwrap();
+            let _ = take_json_string(tiger_process_key_fast_json(engine, sid, j_c.as_ptr(), false));
+            tiger_engine_free(engine);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

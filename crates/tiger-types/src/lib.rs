@@ -315,6 +315,13 @@ pub struct SessionSnapshot {
     /// Total number of candidate pages available (`>= 1`).
     #[serde(default = "default_one_usize")]
     pub total_pages: usize,
+    /// Monotonic per-session state revision (`0` initially).
+    #[serde(default)]
+    pub revision: u64,
+    /// `true` when this snapshot returned fast Stage-1 candidates and a background Stage-2 neural
+    /// pass is scheduled for `revision`.
+    #[serde(default)]
+    pub neural_pending: bool,
 }
 
 /// Reverse lookup entry for a single Chinese character so users can check Tiger codes & root split in the UI.
