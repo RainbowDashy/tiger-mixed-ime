@@ -1,4 +1,5 @@
-//! Safe, zero-copy `mmap`-backed `TCSKNM03` 5-gram binary reader (`#![forbid(unsafe_code)]`).
+//! Safe, zero-copy `mmap`-backed 5-gram binary reader (`#![forbid(unsafe_code)]`)
+//! supporting both `TCSKNM03` (v1/v2) and `TGRLM04` Reverse-History Context Trie formats.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,6 +9,9 @@ use tiger_mmap::MmapBytes;
 
 const MAGIC: &[u8; 8] = b"TCSKNM03";
 const HEADER_SIZE: usize = 256;
+const MAGIC_TGRLM04: &[u8; 8] = b"TGRLM04\0";
+const HEADER_SIZE_TGRLM04: usize = 384;
+const UNK_LOG10_FLOOR: f64 = -9.8;
 const BUCKET_META: usize = 40;
 const INDEX_ENTRY: usize = 16;
 const BMP_TABLE_LEN: usize = 65_536;
@@ -118,14 +122,117 @@ struct Bucket {
     block_count: u32,
 }
 
+#[derive(Clone, Copy)]
+struct TrieLevel {
+    ctx_count: usize,
+    succ_count: usize,
+    ext_tok_off: usize,
+    bow_off: usize,
+    succ_starts_off: usize,
+    child_starts_off: usize,
+    succ_data_off: usize,
+}
+
+enum FivegramBackend {
+    Tcsknm03 {
+        qbytes: usize,
+        dirs: [Vec<Bucket>; 4],
+    },
+    Tgrlm04 {
+        levels: [TrieLevel; 4],
+    },
+}
+
+struct ParsedVocab {
+    bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>,
+    ext_cp2id: HashMap<u32, u16>,
+    freq_rank: HashMap<u32, usize>,
+    unigram_log10: Vec<f64>,
+}
+
+fn parse_vocab_section(
+    vb: &[u8],
+    vocab_count: usize,
+    qbytes: usize,
+    unknown_id: u16,
+    quant0: Quant,
+    label: &str,
+) -> Result<ParsedVocab, String> {
+    let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> = vec![unknown_id; BMP_TABLE_LEN]
+        .into_boxed_slice()
+        .try_into()
+        .expect("65536-element BMP lookup table");
+    let mut ext_cp2id = HashMap::new();
+    let mut id2cp: Vec<Option<u32>> = Vec::with_capacity(vocab_count);
+    let mut unigram_log10 = Vec::with_capacity(vocab_count);
+    let mut pos = 0usize;
+
+    for _id in 0..vocab_count {
+        let id = id2cp.len();
+        let len_end = pos
+            .checked_add(2)
+            .ok_or_else(|| format!("Truncated {label} vocab"))?;
+        if len_end > vb.len() {
+            return Err(format!("Truncated {label} vocab"));
+        }
+        let len = rd_u16(vb, pos) as usize;
+        pos = len_end;
+        let token_end = pos
+            .checked_add(len)
+            .ok_or_else(|| format!("Truncated {label} vocab entry"))?;
+        let entry_end = token_end
+            .checked_add(qbytes * 2)
+            .ok_or_else(|| format!("Truncated {label} vocab entry"))?;
+        if entry_end > vb.len() {
+            return Err(format!("Truncated {label} vocab entry"));
+        }
+        let token = &vb[pos..token_end];
+        pos = token_end;
+        let p = decode_prob(vb, pos, qbytes, quant0);
+        pos = entry_end;
+        unigram_log10.push(p);
+
+        let mut one = None;
+        if let Ok(s) = std::str::from_utf8(token) {
+            let mut it = s.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                one = Some(c as u32);
+            }
+        }
+        if let Some(cp) = one {
+            if cp < BMP_TABLE_LEN as u32 {
+                bmp_cp2id[cp as usize] = id as u16;
+            } else {
+                ext_cp2id.insert(cp, id as u16);
+            }
+        }
+        id2cp.push(one);
+    }
+
+    let mut order: Vec<usize> = (0..vocab_count).collect();
+    order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
+    let mut freq_rank = HashMap::with_capacity(vocab_count);
+    for (rank, &id) in order.iter().enumerate() {
+        if let Some(cp) = id2cp[id] {
+            freq_rank.insert(cp, rank + 1);
+        }
+    }
+
+    Ok(ParsedVocab {
+        bmp_cp2id,
+        ext_cp2id,
+        freq_rank,
+        unigram_log10,
+    })
+}
+
 pub struct FivegramLm {
     data: MmapBytes,
     pub vocab_count: usize,
     unknown_id: u16,
     bos_id: u16,
     eos_id: u16,
-    qbytes: usize,
-    dirs: [Vec<Bucket>; 4],
+    backend: FivegramBackend,
     quant: [Quant; 5],
     bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>,
     ext_cp2id: HashMap<u32, u16>,
@@ -206,6 +313,20 @@ impl FivegramLm {
     }
 
     fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
+        let d = data.as_slice();
+        if d.len() < 8 {
+            return Err("Invalid 5-gram file: truncated magic header".to_string());
+        }
+        if &d[0..8] == MAGIC {
+            Self::from_tcsknm03(data)
+        } else if &d[0..8] == MAGIC_TGRLM04 {
+            Self::from_tgrlm04(data)
+        } else {
+            Err("Invalid 5-gram magic header (expected TCSKNM03 or TGRLM04)".to_string())
+        }
+    }
+
+    fn from_tcsknm03(data: MmapBytes) -> Result<Self, String> {
         let d = data.as_slice();
         if d.len() < HEADER_SIZE || &d[0..8] != MAGIC {
             return Err("Invalid TCSKNM03 magic header".to_string());
@@ -317,65 +438,14 @@ impl FivegramLm {
             };
         }
 
-        let vb = &d[vocab_offset..vocab_end];
-        let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> = vec![unknown_id; BMP_TABLE_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("65536-element BMP lookup table");
-        let mut ext_cp2id = HashMap::new();
-        let mut id2cp: Vec<Option<u32>> = Vec::with_capacity(vocab_count);
-        let mut unigram_log10 = Vec::with_capacity(vocab_count);
-        let mut pos = 0usize;
-
-        for id in 0..vocab_count {
-            let len_end = pos
-                .checked_add(2)
-                .ok_or_else(|| "Truncated TCSKNM03 vocab".to_string())?;
-            if len_end > vb.len() {
-                return Err("Truncated TCSKNM03 vocab".to_string());
-            }
-            let len = rd_u16(vb, pos) as usize;
-            pos = len_end;
-            let token_end = pos
-                .checked_add(len)
-                .ok_or_else(|| "Truncated TCSKNM03 vocab entry".to_string())?;
-            let entry_end = token_end
-                .checked_add(qbytes * 2)
-                .ok_or_else(|| "Truncated TCSKNM03 vocab entry".to_string())?;
-            if entry_end > vb.len() {
-                return Err("Truncated TCSKNM03 vocab entry".to_string());
-            }
-            let token = &vb[pos..token_end];
-            pos = token_end;
-            let p = decode_prob(vb, pos, qbytes, quant[0]);
-            pos = entry_end;
-            unigram_log10.push(p);
-
-            let mut one = None;
-            if let Ok(s) = std::str::from_utf8(token) {
-                let mut it = s.chars();
-                if let (Some(c), None) = (it.next(), it.next()) {
-                    one = Some(c as u32);
-                }
-            }
-            if let Some(cp) = one {
-                if cp < BMP_TABLE_LEN as u32 {
-                    bmp_cp2id[cp as usize] = id as u16;
-                } else {
-                    ext_cp2id.insert(cp, id as u16);
-                }
-            }
-            id2cp.push(one);
-        }
-
-        let mut order: Vec<usize> = (0..vocab_count).collect();
-        order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
-        let mut freq_rank = HashMap::with_capacity(vocab_count);
-        for (rank, &id) in order.iter().enumerate() {
-            if let Some(cp) = id2cp[id] {
-                freq_rank.insert(cp, rank + 1);
-            }
-        }
+        let vocab = parse_vocab_section(
+            &d[vocab_offset..vocab_end],
+            vocab_count,
+            qbytes,
+            unknown_id,
+            quant[0],
+            "TCSKNM03",
+        )?;
 
         Ok(Self {
             data,
@@ -383,13 +453,242 @@ impl FivegramLm {
             unknown_id,
             bos_id,
             eos_id,
-            qbytes,
-            dirs,
+            backend: FivegramBackend::Tcsknm03 { qbytes, dirs },
             quant,
-            bmp_cp2id,
-            ext_cp2id,
-            freq_rank,
-            unigram_log10,
+            bmp_cp2id: vocab.bmp_cp2id,
+            ext_cp2id: vocab.ext_cp2id,
+            freq_rank: vocab.freq_rank,
+            unigram_log10: vocab.unigram_log10,
+        })
+    }
+
+    fn from_tgrlm04(data: MmapBytes) -> Result<Self, String> {
+        let d = data.as_slice();
+        if d.len() < HEADER_SIZE_TGRLM04 || &d[0..8] != MAGIC_TGRLM04 {
+            return Err("Invalid TGRLM04 magic header".to_string());
+        }
+        let version = rd_u32(d, 8);
+        if version != 1 {
+            return Err(format!("Unsupported TGRLM04 version: {version}"));
+        }
+        let header_size = rd_u32(d, 12) as usize;
+        let declared_file_len = usize::try_from(rd_u64(d, 16))
+            .map_err(|_| "Invalid TGRLM04 file size".to_string())?;
+        let max_order = rd_u32(d, 24);
+        if header_size != HEADER_SIZE_TGRLM04 || declared_file_len != d.len() || max_order != 5 {
+            return Err("Invalid TGRLM04 header layout".to_string());
+        }
+
+        let vocab_count = rd_u32(d, 28) as usize;
+        if !(3..=65_535).contains(&vocab_count) {
+            return Err(format!("Invalid TGRLM04 vocab count: {vocab_count}"));
+        }
+        let unknown_id = rd_u16(d, 32);
+        let bos_id = rd_u16(d, 34);
+        let eos_id = rd_u16(d, 36);
+        let flags = rd_u16(d, 38);
+        if usize::from(unknown_id) >= vocab_count
+            || usize::from(bos_id) >= vocab_count
+            || usize::from(eos_id) >= vocab_count
+        {
+            return Err("Invalid TGRLM04 special token IDs".to_string());
+        }
+        if flags != 0 {
+            return Err(format!("Unsupported TGRLM04 flags: {flags}"));
+        }
+
+        let vocab_offset = usize::try_from(rd_u64(d, 40))
+            .map_err(|_| "Invalid TGRLM04 vocab offset".to_string())?;
+        let vocab_bytes = usize::try_from(rd_u64(d, 48))
+            .map_err(|_| "Invalid TGRLM04 vocab size".to_string())?;
+        let vocab_end = vocab_offset
+            .checked_add(vocab_bytes)
+            .ok_or_else(|| "Invalid TGRLM04 vocab bounds overflow".to_string())?;
+        if vocab_offset < HEADER_SIZE_TGRLM04 || vocab_end > d.len() {
+            return Err("Invalid TGRLM04 vocab bounds".to_string());
+        }
+        if vocab_count > vocab_bytes / 4 {
+            return Err("Invalid TGRLM04 vocab count vs vocab_bytes".to_string());
+        }
+
+        let mut ctx_counts = [0usize; 4];
+        let mut succ_counts = [0usize; 4];
+        for i in 0..4 {
+            ctx_counts[i] = rd_u32(d, 56 + i * 4) as usize;
+            succ_counts[i] = rd_u32(d, 72 + i * 4) as usize;
+        }
+        if ctx_counts[0] != vocab_count {
+            return Err(format!(
+                "Invalid TGRLM04 ctx_counts[0] ({}) != vocab_count ({vocab_count})",
+                ctx_counts[0]
+            ));
+        }
+
+        let mut quant = [Quant {
+            pmin: 0.0,
+            pstep: 0.0,
+            bmin: 0.0,
+            bstep: 0.0,
+        }; 5];
+        for (i, q_slot) in quant.iter_mut().enumerate() {
+            let p = 88 + i * 16;
+            *q_slot = Quant {
+                pmin: f64::from(rd_u32(d, p) as i32) / 1e7,
+                pstep: f64::from(rd_u32(d, p + 4)) / 1e9,
+                bmin: f64::from(rd_u32(d, p + 8) as i32) / 1e7,
+                bstep: f64::from(rd_u32(d, p + 12)) / 1e9,
+            };
+        }
+
+        let mut levels = [TrieLevel {
+            ctx_count: 0,
+            succ_count: 0,
+            ext_tok_off: 0,
+            bow_off: 0,
+            succ_starts_off: 0,
+            child_starts_off: 0,
+            succ_data_off: 0,
+        }; 4];
+
+        for lvl in 0..4 {
+            let base = 168 + lvl * 40;
+            let ctx_c = ctx_counts[lvl];
+            let succ_c = succ_counts[lvl];
+
+            let ext_tok_off = usize::try_from(rd_u64(d, base))
+                .map_err(|_| format!("Invalid TGRLM04 level {lvl} ext_tok_offset"))?;
+            let bow_off = usize::try_from(rd_u64(d, base + 8))
+                .map_err(|_| format!("Invalid TGRLM04 level {lvl} bow_offset"))?;
+            let succ_starts_off = usize::try_from(rd_u64(d, base + 16))
+                .map_err(|_| format!("Invalid TGRLM04 level {lvl} succ_starts_offset"))?;
+            let child_starts_off = usize::try_from(rd_u64(d, base + 24))
+                .map_err(|_| format!("Invalid TGRLM04 level {lvl} child_starts_offset"))?;
+            let succ_data_off = usize::try_from(rd_u64(d, base + 32))
+                .map_err(|_| format!("Invalid TGRLM04 level {lvl} succ_data_offset"))?;
+
+            // ext_tok bounds: 0 when lvl == 0, else ctx_c * 2 bytes.
+            if lvl == 0 {
+                if ext_tok_off != 0 {
+                    return Err("Invalid TGRLM04 level 0 ext_tok_offset (must be 0)".to_string());
+                }
+            } else if ctx_c > 0 {
+                let ext_bytes = ctx_c
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} ext_tok size overflow"))?;
+                let ext_end = ext_tok_off
+                    .checked_add(ext_bytes)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} ext_tok offset overflow"))?;
+                if ext_tok_off < HEADER_SIZE_TGRLM04 || ext_end > d.len() {
+                    return Err(format!("Invalid TGRLM04 level {lvl} ext_tok bounds"));
+                }
+            }
+
+            // bow bounds: ctx_c bytes.
+            if ctx_c > 0 {
+                let bow_end = bow_off
+                    .checked_add(ctx_c)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} bow offset overflow"))?;
+                if bow_off < HEADER_SIZE_TGRLM04 || bow_end > d.len() {
+                    return Err(format!("Invalid TGRLM04 level {lvl} bow bounds"));
+                }
+            }
+
+            // succ_starts bounds: (ctx_c + 1) * 4 bytes, last entry <= succ_c.
+            if ctx_c > 0 || succ_starts_off != 0 {
+                let ss_entries = ctx_c
+                    .checked_add(1)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} succ_starts count overflow"))?;
+                let ss_bytes = ss_entries
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} succ_starts size overflow"))?;
+                let ss_end = succ_starts_off
+                    .checked_add(ss_bytes)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} succ_starts offset overflow"))?;
+                if succ_starts_off < HEADER_SIZE_TGRLM04 || ss_end > d.len() {
+                    return Err(format!("Invalid TGRLM04 level {lvl} succ_starts bounds"));
+                }
+                let last_s = rd_u32(d, succ_starts_off + ctx_c * 4) as usize;
+                if last_s > succ_c {
+                    return Err(format!(
+                        "Invalid TGRLM04 level {lvl} succ_starts sentinel ({last_s} > {succ_c})"
+                    ));
+                }
+            }
+
+            // child_starts bounds: 0 when lvl == 3, else (ctx_c + 1) * 4 bytes ending <= ctx_counts[lvl + 1].
+            if lvl == 3 {
+                if child_starts_off != 0 {
+                    return Err(
+                        "Invalid TGRLM04 level 3 child_starts_offset (must be 0)".to_string()
+                    );
+                }
+            } else if ctx_c > 0 || child_starts_off != 0 {
+                let cs_entries = ctx_c
+                    .checked_add(1)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} child_starts count overflow"))?;
+                let cs_bytes = cs_entries
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} child_starts size overflow"))?;
+                let cs_end = child_starts_off
+                    .checked_add(cs_bytes)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} child_starts offset overflow"))?;
+                if child_starts_off < HEADER_SIZE_TGRLM04 || cs_end > d.len() {
+                    return Err(format!("Invalid TGRLM04 level {lvl} child_starts bounds"));
+                }
+                let last_c = rd_u32(d, child_starts_off + ctx_c * 4) as usize;
+                if last_c > ctx_counts[lvl + 1] {
+                    return Err(format!(
+                        "Invalid TGRLM04 level {lvl} child_starts sentinel ({last_c} > {})",
+                        ctx_counts[lvl + 1]
+                    ));
+                }
+            }
+
+            // succ_data bounds: succ_c * 3 bytes.
+            if succ_c > 0 {
+                let sd_bytes = succ_c
+                    .checked_mul(3)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} succ_data size overflow"))?;
+                let sd_end = succ_data_off
+                    .checked_add(sd_bytes)
+                    .ok_or_else(|| format!("TGRLM04 level {lvl} succ_data offset overflow"))?;
+                if succ_data_off < HEADER_SIZE_TGRLM04 || sd_end > d.len() {
+                    return Err(format!("Invalid TGRLM04 level {lvl} succ_data bounds"));
+                }
+            }
+
+            levels[lvl] = TrieLevel {
+                ctx_count: ctx_c,
+                succ_count: succ_c,
+                ext_tok_off,
+                bow_off,
+                succ_starts_off,
+                child_starts_off,
+                succ_data_off,
+            };
+        }
+
+        let vocab = parse_vocab_section(
+            &d[vocab_offset..vocab_end],
+            vocab_count,
+            1,
+            unknown_id,
+            quant[0],
+            "TGRLM04",
+        )?;
+
+        Ok(Self {
+            data,
+            vocab_count,
+            unknown_id,
+            bos_id,
+            eos_id,
+            backend: FivegramBackend::Tgrlm04 { levels },
+            quant,
+            bmp_cp2id: vocab.bmp_cp2id,
+            ext_cp2id: vocab.ext_cp2id,
+            freq_rank: vocab.freq_rank,
+            unigram_log10: vocab.unigram_log10,
         })
     }
 
@@ -408,11 +707,30 @@ impl FivegramLm {
     }
 
     #[inline]
+    pub fn is_known_cp(&self, cp: u32) -> bool {
+        self.cp_to_id(cp) != self.unknown_id
+    }
+
+    #[inline]
     pub fn id_of(&self, cp: u32) -> u16 {
         match cp {
             BOS_CP => self.bos_id,
             EOS_CP => self.eos_id,
             _ => self.cp_to_id(cp),
+        }
+    }
+
+    #[inline]
+    fn unigram_log10_for(&self, target: u16) -> f64 {
+        let raw_uni = self
+            .unigram_log10
+            .get(target as usize)
+            .copied()
+            .unwrap_or(-8.0);
+        if target == self.unknown_id {
+            raw_uni.min(UNK_LOG10_FLOOR)
+        } else {
+            raw_uni
         }
     }
 
@@ -427,22 +745,57 @@ impl FivegramLm {
             ids_full[i] = self.id_of(h[base + i]);
         }
 
-        let mut total_log10 = 0.0_f64;
-        for ctx_len in (1..=n).rev() {
-            let slice = &ids_full[(n - ctx_len)..n];
-            if let Some((p, bow, observed)) = self.lookup(ctx_len + 1, slice, target) {
-                if observed {
-                    return (total_log10 + p) * std::f64::consts::LN_10;
+        match &self.backend {
+            FivegramBackend::Tcsknm03 { qbytes, dirs } => {
+                let mut total_log10 = 0.0_f64;
+                for ctx_len in (1..=n).rev() {
+                    let slice = &ids_full[(n - ctx_len)..n];
+                    if let Some((p, bow, observed)) =
+                        self.lookup_tcsknm03(*qbytes, dirs, ctx_len + 1, slice, target)
+                    {
+                        if observed {
+                            return (total_log10 + p) * std::f64::consts::LN_10;
+                        }
+                        total_log10 += bow;
+                    }
                 }
-                total_log10 += bow;
+                let uni = self.unigram_log10_for(target);
+                (total_log10 + uni) * std::f64::consts::LN_10
+            }
+            FivegramBackend::Tgrlm04 { levels } => {
+                let mut best_log10 = self.unigram_log10_for(target);
+                if n == 0 {
+                    return best_log10 * std::f64::consts::LN_10;
+                }
+                let d = self.data.as_slice();
+                let mut node_idx = ids_full[n - 1] as usize;
+                for lvl in 0..n {
+                    let lvl_meta = &levels[lvl];
+                    if node_idx >= lvl_meta.ctx_count {
+                        break;
+                    }
+                    if let Some(prob_q) = self.tgrlm04_find_succ(lvl_meta, node_idx, target) {
+                        let q = self.quant[lvl + 1];
+                        best_log10 = q.pmin + f64::from(prob_q) * q.pstep;
+                    } else {
+                        let bow_q = u32::from(d[lvl_meta.bow_off + node_idx]);
+                        best_log10 += decode_backoff(bow_q, self.quant[lvl]);
+                    }
+                    if lvl + 1 == n || lvl == 3 {
+                        break;
+                    }
+                    let prev_id = ids_full[n - 2 - lvl];
+                    if let Some(child_idx) =
+                        self.tgrlm04_find_child(lvl_meta, &levels[lvl + 1], node_idx, prev_id)
+                    {
+                        node_idx = child_idx;
+                    } else {
+                        break;
+                    }
+                }
+                best_log10 * std::f64::consts::LN_10
             }
         }
-        let uni = self
-            .unigram_log10
-            .get(target as usize)
-            .copied()
-            .unwrap_or(-8.0);
-        (total_log10 + uni) * std::f64::consts::LN_10
     }
 
     /// Cached natural-log conditional probability `ln P(next_cp | history)` using a per-decode
@@ -477,13 +830,96 @@ impl FivegramLm {
         if l == self.unknown_id || r == self.unknown_id {
             return false;
         }
-        matches!(self.lookup(2, &[l], r), Some((_, _, true)))
+        match &self.backend {
+            FivegramBackend::Tcsknm03 { qbytes, dirs } => {
+                matches!(
+                    self.lookup_tcsknm03(*qbytes, dirs, 2, &[l], r),
+                    Some((_, _, true))
+                )
+            }
+            FivegramBackend::Tgrlm04 { levels } => {
+                self.tgrlm04_find_succ(&levels[0], l as usize, r).is_some()
+            }
+        }
     }
 
-    fn lookup(&self, order: usize, ids: &[u16], target: u16) -> Option<(f64, f64, bool)> {
+    #[inline]
+    fn tgrlm04_find_succ(&self, lvl: &TrieLevel, node_idx: usize, target: u16) -> Option<u8> {
+        if node_idx >= lvl.ctx_count {
+            return None;
+        }
+        let d = self.data.as_slice();
+        let s_lo = rd_u32(d, lvl.succ_starts_off + node_idx * 4) as usize;
+        let s_hi = rd_u32(d, lvl.succ_starts_off + (node_idx + 1) * 4) as usize;
+        if s_lo >= s_hi || s_hi > lvl.succ_count {
+            return None;
+        }
+        let base = lvl.succ_data_off;
+        let mut lo = s_lo;
+        let mut hi = s_hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let v = rd_u16(d, base + mid * 3);
+            if v < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < s_hi && rd_u16(d, base + lo * 3) == target {
+            Some(d[base + lo * 3 + 2])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn tgrlm04_find_child(
+        &self,
+        lvl: &TrieLevel,
+        next_lvl: &TrieLevel,
+        node_idx: usize,
+        prev_id: u16,
+    ) -> Option<usize> {
+        if node_idx >= lvl.ctx_count || next_lvl.ctx_count == 0 {
+            return None;
+        }
+        let d = self.data.as_slice();
+        let c_lo = rd_u32(d, lvl.child_starts_off + node_idx * 4) as usize;
+        let c_hi = rd_u32(d, lvl.child_starts_off + (node_idx + 1) * 4) as usize;
+        if c_lo >= c_hi || c_hi > next_lvl.ctx_count {
+            return None;
+        }
+        let base = next_lvl.ext_tok_off;
+        let mut lo = c_lo;
+        let mut hi = c_hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let v = rd_u16(d, base + mid * 2);
+            if v < prev_id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < c_hi && rd_u16(d, base + lo * 2) == prev_id {
+            Some(lo)
+        } else {
+            None
+        }
+    }
+
+    fn lookup_tcsknm03(
+        &self,
+        qbytes: usize,
+        dirs: &[Vec<Bucket>; 4],
+        order: usize,
+        ids: &[u16],
+        target: u16,
+    ) -> Option<(f64, f64, bool)> {
         let o = order - 2;
         let first = ids[0] as usize;
-        let meta = &self.dirs[o][first % 256];
+        let meta = &dirs[o][first % 256];
         if meta.block_count == 0 || meta.index_count == 0 {
             return None;
         }
@@ -528,7 +964,6 @@ impl FivegramLm {
             return None;
         }
 
-        let qbytes = self.qbytes;
         let succ_bytes = 2 + qbytes;
         let mut pos = offset;
         let block_hdr = ctx_len * 2 + qbytes + 2;
@@ -847,5 +1282,429 @@ mod tests {
         let voff = rd_u64(&trunc_vocab, 40) as usize;
         trunc_vocab[voff..voff + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(FivegramLm::from_bytes(trunc_vocab).is_err());
+    }
+
+    /// Build a matched pair of `(TCSKNM03 v2, TGRLM04)` binaries containing identical
+    /// 1/2/3/4/5-grams, per-order quant scales, and suffix-closed contexts.
+    fn build_matched_tcsknm03_and_tgrlm04() -> (Vec<u8>, Vec<u8>) {
+        // Vocab:
+        // 0: <unk> (q=10 -> raw -5.80, triggers <= -9.8 clamp)
+        // 1: <s>   (q=20)
+        // 2: </s>  (q=20)
+        // 3: 我    (q=200)
+        // 4: 们    (q=180)
+        // 5: 𠀀    (U+20000, q=120)
+        // 6: 的    (q=240)
+        // 7: 家    (q=160)
+        let vocab_entries: &[(&str, u8)] = &[
+            ("<unk>", 10),
+            ("<s>", 20),
+            ("</s>", 20),
+            ("我", 200),
+            ("们", 180),
+            ("\u{20000}", 120),
+            ("的", 240),
+            ("家", 160),
+        ];
+        // Distinct quant params per order 0..5 to catch any quant-index mismatch.
+        let quant_raw: [(i32, u32, i32, u32); 5] = [
+            (-60_000_000, 20_000_000, -20_000_000, 10_000_000),
+            (-55_000_000, 19_000_000, -18_000_000, 9_000_000),
+            (-50_000_000, 18_000_000, -16_000_000, 8_000_000),
+            (-45_000_000, 17_000_000, -14_000_000, 7_000_000),
+            (-40_000_000, 16_000_000, -12_000_000, 6_000_000),
+        ];
+
+        // Suffix-closed contexts & successors per order (ctx in forward order [oldest..newest]):
+        // Order 2 (len 1):
+        let o2: &[(&[u16], u8, &[(u16, u8)])] = &[
+            (&[1], 15, &[(3, 215)]),
+            (&[3], 50, &[(4, 220), (5, 150)]),
+            (&[4], 35, &[(6, 210)]),
+            (&[6], 60, &[(7, 230)]),
+            (&[7], 25, &[(2, 200)]),
+        ];
+        // Order 3 (len 2):
+        let o3: &[(&[u16], u8, &[(u16, u8)])] = &[
+            (&[1, 3], 40, &[(4, 240)]),
+            (&[3, 4], 45, &[(6, 225)]),
+            (&[4, 6], 55, &[(7, 235)]),
+            (&[6, 7], 30, &[(2, 210)]),
+        ];
+        // Order 4 (len 3):
+        let o4: &[(&[u16], u8, &[(u16, u8)])] = &[
+            (&[1, 3, 4], 70, &[(6, 238)]),
+            (&[3, 4, 6], 65, &[(7, 242)]),
+        ];
+        // Order 5 (len 4):
+        let o5: &[(&[u16], u8, &[(u16, u8)])] = &[(&[1, 3, 4, 6], 80, &[(7, 250)])];
+
+        // --- 1. Build TCSKNM03 v2 ---
+        let mut tcs = vec![0u8; HEADER_SIZE];
+        let tcs_vocab_off = tcs.len() as u64;
+        for &(tok, q_prob) in vocab_entries {
+            let bytes = tok.as_bytes();
+            tcs.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            tcs.extend_from_slice(bytes);
+            tcs.push(q_prob);
+            tcs.push(0);
+        }
+        let tcs_vocab_bytes = (tcs.len() as u64) - tcs_vocab_off;
+
+        let all_orders = [o2, o3, o4, o5];
+        let mut bucket_entries: Vec<Vec<(usize, u64, u32, u32)>> = vec![Vec::new(); 4];
+        for (o, blocks) in all_orders.iter().enumerate() {
+            let mut by_bucket: HashMap<usize, Vec<(&[u16], u8, &[(u16, u8)])>> = HashMap::new();
+            for &blk in *blocks {
+                let b = (blk.0[0] as usize) % 256;
+                by_bucket.entry(b).or_default().push(blk);
+            }
+            for (b, mut blks) in by_bucket {
+                blks.sort_by(|a, c| a.0.cmp(c.0));
+                let mut idx_entries: Vec<(&[u16], u64)> = Vec::new();
+                for &(ctx, bow_q, succs) in &blks {
+                    let block_off = tcs.len() as u64;
+                    idx_entries.push((ctx, block_off));
+                    for &id in ctx {
+                        tcs.extend_from_slice(&id.to_le_bytes());
+                    }
+                    tcs.push(bow_q);
+                    tcs.extend_from_slice(&(succs.len() as u16).to_le_bytes());
+                    for &(tid, pq) in succs {
+                        tcs.extend_from_slice(&tid.to_le_bytes());
+                        tcs.push(pq);
+                    }
+                }
+                let idx_off = tcs.len() as u64;
+                for (ctx, off) in &idx_entries {
+                    for &id in *ctx {
+                        tcs.extend_from_slice(&id.to_le_bytes());
+                    }
+                    let pad = 8 - ctx.len() * 2;
+                    tcs.resize(tcs.len() + pad, 0);
+                    tcs.extend_from_slice(&off.to_le_bytes());
+                }
+                bucket_entries[o].push((b, idx_off, idx_entries.len() as u32, blks.len() as u32));
+            }
+        }
+
+        let mut dir_offsets = [0u64; 4];
+        for o in 0..4 {
+            dir_offsets[o] = tcs.len() as u64;
+            let start = tcs.len();
+            tcs.resize(start + 256 * BUCKET_META, 0);
+            for &(b, idx_off, idx_cnt, blk_cnt) in &bucket_entries[o] {
+                let p = start + b * BUCKET_META;
+                tcs[p + 16..p + 24].copy_from_slice(&idx_off.to_le_bytes());
+                tcs[p + 24..p + 28].copy_from_slice(&idx_cnt.to_le_bytes());
+                tcs[p + 28..p + 32].copy_from_slice(&blk_cnt.to_le_bytes());
+            }
+        }
+        let tcs_total = tcs.len() as u64;
+        tcs[0..8].copy_from_slice(MAGIC);
+        tcs[8..12].copy_from_slice(&2u32.to_le_bytes());
+        tcs[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        tcs[16..24].copy_from_slice(&tcs_total.to_le_bytes());
+        tcs[24..28].copy_from_slice(&5u32.to_le_bytes());
+        tcs[28..32].copy_from_slice(&(vocab_entries.len() as u32).to_le_bytes());
+        tcs[32..36].copy_from_slice(&256u32.to_le_bytes());
+        tcs[36..40].copy_from_slice(&16u32.to_le_bytes());
+        tcs[40..48].copy_from_slice(&tcs_vocab_off.to_le_bytes());
+        tcs[48..56].copy_from_slice(&tcs_vocab_bytes.to_le_bytes());
+        tcs[56..58].copy_from_slice(&0u16.to_le_bytes());
+        tcs[58..60].copy_from_slice(&1u16.to_le_bytes());
+        tcs[60..62].copy_from_slice(&2u16.to_le_bytes());
+        for o in 0..4 {
+            let p = 64 + o * 24;
+            tcs[p..p + 8].copy_from_slice(&dir_offsets[o].to_le_bytes());
+        }
+        for (i, &(pmin, pstep, bmin, bstep)) in quant_raw.iter().enumerate() {
+            let p = 160 + i * 16;
+            tcs[p..p + 4].copy_from_slice(&(pmin as u32).to_le_bytes());
+            tcs[p + 4..p + 8].copy_from_slice(&pstep.to_le_bytes());
+            tcs[p + 8..p + 12].copy_from_slice(&(bmin as u32).to_le_bytes());
+            tcs[p + 12..p + 16].copy_from_slice(&bstep.to_le_bytes());
+        }
+
+        // --- 2. Build equivalent TGRLM04 Reverse-History Context Trie ---
+        let vocab_count = vocab_entries.len();
+        // Build reverse-history trie nodes per level:
+        // lvl 0: direct-indexed 0..vocab_count (ctx = [id])
+        // lvl 1..3: ordered by (parent_node_idx, ext_tok)
+        struct NodeSpec {
+            ctx: Vec<u16>,
+            ext_tok: u16,
+            bow_q: u8,
+            succs: Vec<(u16, u8)>,
+        }
+        let mut level_nodes: [Vec<NodeSpec>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut o2_map: HashMap<u16, (u8, Vec<(u16, u8)>)> = HashMap::new();
+        for &(ctx, bow_q, succs) in o2 {
+            o2_map.insert(ctx[0], (bow_q, succs.to_vec()));
+        }
+        for id in 0..vocab_count {
+            let (bow_q, succs) = o2_map.remove(&(id as u16)).unwrap_or((0, Vec::new()));
+            level_nodes[0].push(NodeSpec {
+                ctx: vec![id as u16],
+                ext_tok: 0,
+                bow_q,
+                succs,
+            });
+        }
+
+        let mut child_starts: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for lvl in 1..4 {
+            let raw_blocks = all_orders[lvl];
+            let mut by_parent: HashMap<usize, Vec<(u16, Vec<u16>, u8, Vec<(u16, u8)>)>> =
+                HashMap::new();
+            for &(ctx, bow_q, succs) in raw_blocks {
+                let parent_suffix = &ctx[1..];
+                let parent_idx = level_nodes[lvl - 1]
+                    .iter()
+                    .position(|n| n.ctx.as_slice() == parent_suffix)
+                    .expect("suffix-closed parent must exist");
+                by_parent
+                    .entry(parent_idx)
+                    .or_default()
+                    .push((ctx[0], ctx.to_vec(), bow_q, succs.to_vec()));
+            }
+            let parent_cnt = level_nodes[lvl - 1].len();
+            child_starts[lvl - 1].push(0);
+            for p_idx in 0..parent_cnt {
+                if let Some(mut children) = by_parent.remove(&p_idx) {
+                    children.sort_by_key(|c| c.0);
+                    for (ext_tok, ctx, bow_q, succs) in children {
+                        level_nodes[lvl].push(NodeSpec {
+                            ctx,
+                            ext_tok,
+                            bow_q,
+                            succs,
+                        });
+                    }
+                }
+                child_starts[lvl - 1].push(level_nodes[lvl].len() as u32);
+            }
+        }
+
+        let mut tgr = vec![0u8; HEADER_SIZE_TGRLM04];
+        let tgr_vocab_off = tgr.len() as u64;
+        for &(tok, q_prob) in vocab_entries {
+            let bytes = tok.as_bytes();
+            tgr.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            tgr.extend_from_slice(bytes);
+            tgr.push(q_prob);
+            tgr.push(0);
+        }
+        let tgr_vocab_bytes = (tgr.len() as u64) - tgr_vocab_off;
+
+        let mut ctx_counts = [0u32; 4];
+        let mut succ_counts = [0u32; 4];
+        let mut lvl_hdrs = [(0u64, 0u64, 0u64, 0u64, 0u64); 4];
+
+        for lvl in 0..4 {
+            ctx_counts[lvl] = level_nodes[lvl].len() as u32;
+            let ext_off = if lvl == 0 {
+                0u64
+            } else {
+                let off = tgr.len() as u64;
+                for n in &level_nodes[lvl] {
+                    tgr.extend_from_slice(&n.ext_tok.to_le_bytes());
+                }
+                off
+            };
+            let bow_off = tgr.len() as u64;
+            for n in &level_nodes[lvl] {
+                tgr.push(n.bow_q);
+            }
+            let succ_starts_off = tgr.len() as u64;
+            let mut cursor = 0u32;
+            tgr.extend_from_slice(&cursor.to_le_bytes());
+            for n in &level_nodes[lvl] {
+                cursor += n.succs.len() as u32;
+                tgr.extend_from_slice(&cursor.to_le_bytes());
+            }
+            succ_counts[lvl] = cursor;
+
+            let child_starts_off = if lvl == 3 {
+                0u64
+            } else {
+                let off = tgr.len() as u64;
+                for &v in &child_starts[lvl] {
+                    tgr.extend_from_slice(&v.to_le_bytes());
+                }
+                off
+            };
+
+            let succ_data_off = tgr.len() as u64;
+            for n in &level_nodes[lvl] {
+                for &(tid, pq) in &n.succs {
+                    tgr.extend_from_slice(&tid.to_le_bytes());
+                    tgr.push(pq);
+                }
+            }
+            lvl_hdrs[lvl] = (
+                ext_off,
+                bow_off,
+                succ_starts_off,
+                child_starts_off,
+                succ_data_off,
+            );
+        }
+
+        let tgr_total = tgr.len() as u64;
+        tgr[0..8].copy_from_slice(MAGIC_TGRLM04);
+        tgr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        tgr[12..16].copy_from_slice(&(HEADER_SIZE_TGRLM04 as u32).to_le_bytes());
+        tgr[16..24].copy_from_slice(&tgr_total.to_le_bytes());
+        tgr[24..28].copy_from_slice(&5u32.to_le_bytes());
+        tgr[28..32].copy_from_slice(&(vocab_count as u32).to_le_bytes());
+        tgr[32..34].copy_from_slice(&0u16.to_le_bytes()); // unknown_id
+        tgr[34..36].copy_from_slice(&1u16.to_le_bytes()); // bos_id
+        tgr[36..38].copy_from_slice(&2u16.to_le_bytes()); // eos_id
+        tgr[38..40].copy_from_slice(&0u16.to_le_bytes()); // flags
+        tgr[40..48].copy_from_slice(&tgr_vocab_off.to_le_bytes());
+        tgr[48..56].copy_from_slice(&tgr_vocab_bytes.to_le_bytes());
+        for i in 0..4 {
+            tgr[56 + i * 4..60 + i * 4].copy_from_slice(&ctx_counts[i].to_le_bytes());
+            tgr[72 + i * 4..76 + i * 4].copy_from_slice(&succ_counts[i].to_le_bytes());
+        }
+        for (i, &(pmin, pstep, bmin, bstep)) in quant_raw.iter().enumerate() {
+            let p = 88 + i * 16;
+            tgr[p..p + 4].copy_from_slice(&(pmin as u32).to_le_bytes());
+            tgr[p + 4..p + 8].copy_from_slice(&pstep.to_le_bytes());
+            tgr[p + 8..p + 12].copy_from_slice(&(bmin as u32).to_le_bytes());
+            tgr[p + 12..p + 16].copy_from_slice(&bstep.to_le_bytes());
+        }
+        for (lvl, &(ext_off, bow_off, ss_off, cs_off, sd_off)) in lvl_hdrs.iter().enumerate() {
+            let base = 168 + lvl * 40;
+            tgr[base..base + 8].copy_from_slice(&ext_off.to_le_bytes());
+            tgr[base + 8..base + 16].copy_from_slice(&bow_off.to_le_bytes());
+            tgr[base + 16..base + 24].copy_from_slice(&ss_off.to_le_bytes());
+            tgr[base + 24..base + 32].copy_from_slice(&cs_off.to_le_bytes());
+            tgr[base + 32..base + 40].copy_from_slice(&sd_off.to_le_bytes());
+        }
+
+        (tcs, tgr)
+    }
+
+    #[test]
+    fn test_tgrlm04_parity_with_tcsknm03_and_unk_floor() {
+        let (tcs_bytes, tgr_bytes) = build_matched_tcsknm03_and_tgrlm04();
+        let lm_tcs = FivegramLm::from_bytes(tcs_bytes).expect("TCSKNM03 should load");
+        let lm_tgr = FivegramLm::from_bytes(tgr_bytes.clone()).expect("TGRLM04 should load");
+
+        let wo = '我' as u32;
+        let men = '们' as u32;
+        let ext = 0x20000u32;
+        let de = '的' as u32;
+        let jia = '家' as u32;
+        let unk_bmp = '好' as u32;
+        let unk_ext = 0x20B76u32;
+
+        // 1. `is_known_cp` & `freq_rank` parity
+        for &cp in &[wo, men, ext, de, jia, unk_bmp, unk_ext] {
+            assert_eq!(lm_tgr.is_known_cp(cp), lm_tcs.is_known_cp(cp));
+            assert_eq!(lm_tgr.freq_rank(cp), lm_tcs.freq_rank(cp));
+        }
+        assert!(lm_tgr.is_known_cp(wo));
+        assert!(lm_tgr.is_known_cp(ext));
+        assert!(!lm_tgr.is_known_cp(unk_bmp));
+        assert!(!lm_tgr.is_known_cp(unk_ext));
+
+        // 2. `<unk>` unigram floor <= -9.8 log10 (raw was -5.80) on BOTH TCSKNM03 and TGRLM04
+        let expected_unk_ln = -9.8 * std::f64::consts::LN_10;
+        assert!((lm_tcs.step_ln_prob(&[], unk_bmp) - expected_unk_ln).abs() < 1e-12);
+        assert!((lm_tgr.step_ln_prob(&[], unk_bmp) - expected_unk_ln).abs() < 1e-12);
+        assert!((lm_tcs.step_ln_prob(&[], unk_ext) - expected_unk_ln).abs() < 1e-12);
+        assert!((lm_tgr.step_ln_prob(&[], unk_ext) - expected_unk_ln).abs() < 1e-12);
+
+        // 3. `has_bigram` parity across all pairs
+        let all_cps = [BOS_CP, EOS_CP, wo, men, ext, de, jia, unk_bmp, unk_ext];
+        for &l in &all_cps {
+            for &r in &all_cps {
+                assert_eq!(
+                    lm_tgr.has_bigram(l, r),
+                    lm_tcs.has_bigram(l, r),
+                    "has_bigram mismatch for ({l:#x}, {r:#x})"
+                );
+            }
+        }
+        assert!(lm_tgr.has_bigram(wo, men));
+        assert!(lm_tgr.has_bigram(wo, ext));
+        assert!(!lm_tgr.has_bigram(wo, de));
+        assert!(!lm_tgr.has_bigram(wo, unk_ext));
+
+        // 4. Observed 1/2/3/4/5-grams, multi-step backoffs, suffix-closure early exits, and >4 hist
+        let queries: &[(&[u32], u32)] = &[
+            // 1-gram
+            (&[], wo),
+            (&[], ext),
+            (&[], unk_ext),
+            // 2-gram observed & backoff
+            (&[wo], men),
+            (&[wo], ext),
+            (&[wo], de),
+            (&[wo], unk_ext),
+            (&[ext], wo), // lvl-0 node with 0 succs and bow_q=0
+            // 3-gram observed, partial backoff to 2-gram, full backoff to 1-gram, early exit
+            (&[BOS_CP, wo], men),
+            (&[BOS_CP, wo], ext), // misses 3g, hits 2g [wo -> ext] + bow(1,3)
+            (&[BOS_CP, wo], de),  // misses 3g + 2g -> bow(1,3) + bow(3) + uni(de)
+            (&[BOS_CP, wo], unk_bmp),
+            (&[jia, wo], men), // suffix-closure early exit: [jia, wo] missing, hits 2g [wo -> men]
+            (&[jia, wo], de),  // suffix-closure early exit: misses 2g -> bow(3) + uni(de)
+            // 4-gram observed & multi-step backoffs
+            (&[BOS_CP, wo, men], de),
+            (&[wo, men, de], jia),
+            (&[BOS_CP, wo, men], jia), // misses 4g, misses 3g [wo,men], misses 2g [men]
+            (&[jia, wo, men], de),     // early exit at lvl 1 -> hits 3g [wo, men -> de]
+            // 5-gram observed, multi-step backoffs, and >4-token history truncation
+            (&[BOS_CP, wo, men, de], jia),
+            (&[BOS_CP, wo, men, de], EOS_CP),
+            (&[BOS_CP, wo, men, de], unk_ext),
+            (&[jia, BOS_CP, wo, men, de], jia),
+            (&[ext, jia, wo, men, de], jia), // hits 4g [wo, men, de -> jia] after early exit
+            (&[men, de, jia], EOS_CP),       // hits 3g [de, jia -> EOS]
+        ];
+
+        let mut cache = FivegramProbCache::with_capacity(16);
+        for &(hist, target) in queries {
+            let p_tcs = lm_tcs.step_ln_prob(hist, target);
+            let p_tgr = lm_tgr.step_ln_prob(hist, target);
+            assert!(
+                (p_tgr - p_tcs).abs() < 1e-6,
+                "TGRLM04 vs TCSKNM03 mismatch for hist={hist:?}, target={target:#x}: tgr={p_tgr}, tcs={p_tcs}"
+            );
+            let p_cached = lm_tgr.step_ln_prob_cached(hist, target, &mut cache);
+            assert_eq!(p_cached.to_bits(), p_tgr.to_bits());
+        }
+        // Second pass exercises cache hits & evictions
+        for &(hist, target) in queries {
+            let p_tgr = lm_tgr.step_ln_prob(hist, target);
+            let p_cached = lm_tgr.step_ln_prob_cached(hist, target, &mut cache);
+            assert_eq!(p_cached.to_bits(), p_tgr.to_bits());
+        }
+
+        // 5. Corrupt TGRLM04 rejection without panic or OOM
+        assert!(FivegramLm::from_bytes(b"TGRLM04\0".to_vec()).is_err());
+
+        let mut bad_ver = tgr_bytes.clone();
+        bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(FivegramLm::from_bytes(bad_ver).is_err());
+
+        let mut bad_ctx0 = tgr_bytes.clone();
+        bad_ctx0[56..60].copy_from_slice(&99u32.to_le_bytes());
+        assert!(FivegramLm::from_bytes(bad_ctx0).is_err());
+
+        let mut bad_off = tgr_bytes.clone();
+        bad_off[168 + 8..168 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(FivegramLm::from_bytes(bad_off).is_err());
+
+        let mut bad_sentinel = tgr_bytes;
+        let ss0 = rd_u64(&bad_sentinel, 168 + 16) as usize;
+        let vocab_c = rd_u32(&bad_sentinel, 28) as usize;
+        bad_sentinel[ss0 + vocab_c * 4..ss0 + vocab_c * 4 + 4]
+            .copy_from_slice(&9999u32.to_le_bytes());
+        assert!(FivegramLm::from_bytes(bad_sentinel).is_err());
     }
 }

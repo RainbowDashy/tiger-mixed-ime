@@ -9,10 +9,12 @@
 
 /data/*.bin
 /data/*.gguf
+/data/*.tgrnn
 /data/*.tigerdict
 /platform/windows/target/
 /platform/macos/.build/
 /platform/macos/dist/
 /platform/linux/fcitx5/build/
 /benchmarks/external/
+/benchmarks/nbest/
 /benchmarks/history.jsonl

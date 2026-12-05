@@ -9,6 +9,7 @@ pub mod filter;
 pub mod fivegram;
 mod lexicon;
 mod lm;
+pub mod neural;
 pub mod pool;
 mod session;
 
@@ -20,6 +21,7 @@ use dict::TigerDict;
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
 use lm::ZhLm;
+use neural::TinyTransformerLm;
 pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
 use session::encode_sentence_hint_impl;
@@ -66,6 +68,43 @@ impl Engine {
                 let fg = FivegramLm::load(&default_fg)?;
                 lm.set_fivegram(fg);
             }
+        }
+
+        let loaded_neural = if let Ok(nn_env) = std::env::var("TIGER_NEURAL_BIN") {
+            let trimmed = nn_env.trim();
+            if !trimmed.is_empty() {
+                let nn_path = Path::new(trimmed);
+                if nn_path.is_file() {
+                    Some(TinyTransformerLm::load(nn_path)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let default_nn = data_dir.join("tiger-micro-4l.tgrnn");
+            if default_nn.is_file() {
+                Some(TinyTransformerLm::load(&default_nn)?)
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut nn) = loaded_neural {
+            let env_f32 = |key: &str| -> Option<f32> {
+                std::env::var(key)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+            };
+            nn.override_params(
+                env_f32("TIGER_NEURAL_ALPHA"),
+                env_f32("TIGER_NEURAL_EOS_W"),
+                env_f32("TIGER_NEURAL_GATE"),
+            );
+            lm.set_neural(nn);
         }
 
         let companion = Arc::new(CompanionAssets::load_from_dir(data_dir));
@@ -170,6 +209,7 @@ impl Engine {
             pinyin_entry_count: companion.pinyin_entry_count(),
             quick_symbol_count: companion.quick_symbol_count(),
             has_fivegram: lm.has_fivegram(),
+            has_neural: lm.has_neural(),
         };
         Self {
             dict,
@@ -187,6 +227,26 @@ impl Engine {
 
     pub fn has_fivegram(&self) -> bool {
         self.lm.has_fivegram()
+    }
+
+    pub fn has_neural(&self) -> bool {
+        self.lm.has_neural()
+    }
+
+    pub fn set_neural(&mut self, nn: TinyTransformerLm) {
+        self.lm.set_neural(nn);
+        self.stats.has_neural = true;
+    }
+
+    pub fn override_neural_params(
+        &mut self,
+        alpha: Option<f32>,
+        eos_w: Option<f32>,
+        gate_tau: Option<f32>,
+    ) {
+        if let Some(nn) = self.lm.neural.as_mut() {
+            nn.override_params(alpha, eos_w, gate_tau);
+        }
     }
 
     pub fn user_store_summary(&self) -> UserStoreSummary {

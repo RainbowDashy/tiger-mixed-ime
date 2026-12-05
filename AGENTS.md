@@ -1,6 +1,6 @@
 # AGENTS.md — `tiger-mixed-ime`
 
-Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings.
+Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings, [docs/TRAINING.md](docs/TRAINING.md) for 5-gram (`TGRLM04` / `TCSKNM03`) and `Tiger-Micro-6L` / `Tiger-Micro-4L` (`TGRNN01`) LM training/distillation/verification runbooks, and [docs/COLAB.md](docs/COLAB.md) for Google Colab GPU/TPU machine selection, XLA static-shape rules, OOM prevention, and execution hygiene.
 
 ## Build & Verification
 
@@ -16,32 +16,44 @@ Every crate in `crates/` (except platform FFI shells where needed) enforces `#![
 
 ## Benchmarking Discipline
 
-`Engine::load` automatically mounts `data/sentence-fivegram-mobile.bin` if it exists on disk (or via `TIGER_FIVEGRAM_BIN`). Because 3-gram (`zh_lm.tsv`) and 5-gram (`TCSKNM03`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked in both regimes** under `--app-profile general` (`NOLEARN` baseline):
+`Engine::load_from_dir` automatically mounts `data/sentence-fivegram-mobile.bin` (or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-micro-4l.tgrnn` (or `TIGER_NEURAL_BIN`, e.g. `data/tiger-micro-6l.tgrnn`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under `--app-profile general` (`NOLEARN` baseline; pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
 
 ```bash
 # Fetch external corpora into gitignored benchmarks/external/
 python3 tools/fetch_external_benchmarks.py
 
-# 1. Force 3-gram mode (ignore data/sentence-fivegram-mobile.bin)
+# 1. Force pure 3-gram Stage-1 (ignore 5-gram & neural binaries)
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --app-profile general --corpus benchmarks/external/chime_holdout.tsv
+  --no-neural --app-profile general --corpus benchmarks/external/chime_holdout.tsv
 
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --app-profile general --corpus benchmarks/external/hufu_100.txt
+  --no-neural --app-profile general --corpus benchmarks/external/hufu_100.txt
 
-# 2. 5-gram mode (requires data/sentence-fivegram-mobile.bin)
-cargo run --release --bin sentence-bench -- \
-  --app-profile general --corpus benchmarks/external/chime_holdout.tsv
+# 2. 3-gram + Tiger-Micro-6L Stage-2 reranker (7.94 MB TGRNN01; or data/tiger-micro-4l.tgrnn at 3.83 MB)
+TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
+  --neural data/tiger-micro-6l.tgrnn --app-profile general \
+  --corpus benchmarks/external/chime_holdout.tsv
 
-# 3. Latency / cold-start / edit-trace micro-benchmark
+# 3. TGRLM04 Trie 5-gram (37.79 MB) + Tiger-Micro-6L (45.73 MB combined; or omit TIGER_FIVEGRAM_BIN for legacy 387 MB)
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
+  --neural data/tiger-micro-6l.tgrnn --app-profile general \
+  --corpus benchmarks/external/chime_holdout.tsv
+
+# 4. Latency / cold-start / edit-trace micro-benchmark
 cargo run --release --bin ime-bench
 ```
 
-* Use `--record benchmarks/history.jsonl --tag <label>` to log comparable runs (`sentence-bench` supports `alt1|alt2` pipe alternatives in expected columns).
-* `data/sentence-fivegram-mobile.bin` (~387 MB, gitignored, format `TCSKNM03`) is sourced from `viui798/viui-tiger-sentense` release `v0.3.28` (note: the release zip contains a nested directory prefix).
-* Current `AppProfile::General` (`NOLEARN`, `standard`) baseline (`2bb4e06`):
-  * **3-gram:** Chime `96.44%` (`98.91%` Hit@5), Wanxiang `95.74%` (`99.25%`), Hufu 100 `91.92%` (`97.98%`), Built-in `94.51%` (`96.70%`); latency `~0.3–0.4 ms` p50 (`2–3.5 ms` p99).
-  * **5-gram:** Chime `99.41%` (`100.00%` Hit@5), Wanxiang `98.25%` (`100.00%`), Hufu 100 `97.98%` (`100.00%`), Built-in `97.80%` (`98.90%`); latency `~2.2–2.9 ms` p50 (`7.5–20 ms` p99).
+* Use `--record benchmarks/history.jsonl --tag <label>` to log comparable runs (`sentence-bench` supports `alt1|alt2` pipe alternatives in expected columns, plus `--dump-nbest`, `--neural-alpha`, and `--neural-gate`).
+* Model artifacts (gitignored; see [docs/TRAINING.md](docs/TRAINING.md) to reproduce from scratch):
+  * `data/tiger-fivegram-trie35m.bin` (`37.79 MB`, `TGRLM04` Reverse-History Context Trie, `16,500` vocab, `2.25M` 4+5-grams, `2.5×` faster `p50` lookup than `TCSKNM03` v2) and `data/tiger-micro-6l.tgrnn` (`7.94 MB`, `TGRNN01` `int8` `6L` `d=256` GQA + SNLM with bytes `120..132` `5g_2code` calibration slot).
+  * `data/tiger-fivegram-prune25m.bin` (`26.53 MB`, `TCSKNM03` v2 `qbytes=1`) and `data/tiger-micro-4l.tgrnn` (`3.83 MB`, `TGRNN01` `int8` `4L` `d=160` GQA + SNLM).
+  * `data/sentence-fivegram-mobile.bin` (`~387 MB`, `TCSKNM03` v1) from `viui798/viui-tiger-sentense` release `v0.3.28` (nested directory prefix inside release zip).
+* Current `AppProfile::General` (`NOLEARN`) reference baselines (full matrix in [docs/TRAINING.md](docs/TRAINING.md)):
+  * **Built-in 3-gram (`11 MB`):** Chime `96.44%` (`71.09%` `2code`), Wanxiang `95.74%`, Hufu 100 `91.92%`, Built-in `94.51%`; `p50 ~0.30–0.38 ms`.
+  * **3-gram + `Tiger-Micro-4L` (`+3.83 MB`):** Chime `97.62%` (`74.65%` `2code`), Wanxiang `96.99%` (`100%` Hit@5), Hufu 100 `94.95%` (`100%` Hit@5), Built-in `95.60%`; `p50 ~0.34–0.39 ms`.
+  * **3-gram + `Tiger-Micro-6L` (`+7.94 MB`):** Chime **`98.22%`** (`79.21%` `2code`), Wanxiang **`98.75%`** (`100%` Hit@5 — beats `387 MB` 5-gram), Hufu 100 **`96.97%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.37–0.49 ms`.
+  * **`TGRLM04` Trie 5-gram (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`98.42%`** (`100%` mixed/dialogue/prose/idioms), Chime `2code` **`89.50%`** (`96.83%` Hit@5, `98.55%` char acc; `+18.91pp` over 3-gram baseline), Wanxiang **`97.74%`**, Hufu 100 **`94.95%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.46–0.58 ms` (`0.84–1.39 ms` on `2code`, `2.5×` faster than `TCSKNM03`).
+  * **Legacy `387 MB` 5-gram + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`99.41%`** (`100%` Hit@5, `99.94%` char acc), Chime `2code` **`95.35%`** (up from `93.47%` un-reranked; un-reranked `387 MB` 5-gram: Wanxiang `98.25%`, Hufu 100 `97.98%`, Built-in `97.80%`; `p50 ~2.2–2.9 ms`).
 
 ### Do Not Tune Against the Bayes Error Floor
 
@@ -49,6 +61,12 @@ cargo run --release --bin ime-bench
 
 * **Never** hand-tune unigram or tier weights to force Top-1 on contextless proper-noun or politeness ties — doing so regresses the mirror case.
 * If the expected sentence is already at `#2` (**Hit@5 = 99%–100%**), letting the user disambiguate with `;` or a 3rd/4th code (or session `committed_history` across sentences) is the intended behavior.
+
+### Colab GPU, TPU & High-RAM Runs
+
+* Read [docs/COLAB.md](docs/COLAB.md) before starting any Colab workload: pick `G4 > A100 > H100 > L4` for GPU jobs (`T4` FP16-only last resort), `TPU v6e-1` with pure-JAX static shapes (`(B, T)` buckets, `128`/`256` MXU alignment, direct `.safetensors` loading) for XLA runs, and `CPU` + `High-RAM` (`50+ GB`) for CPU-bound KenLM/corpus builds.
+* Guard against the `12.7 GB` `Standard` host-RAM OOM (`low_cpu_mem_usage=True`, explicit `dtype`) and `[B, T, V]` logit explosions (row-chunked `logsumexp`), and run the 64-sample pre-flight probe before long jobs.
+* Process datasets in `~90–120s` checkpointed chunks with a resident model, and shut down/delete self-created runtimes immediately after downloading outputs.
 
 ## Core Engine Invariants
 
@@ -68,6 +86,6 @@ cargo run --release --bin ime-bench
 ## Multi-Agent Changes
 
 When splitting accuracy work across parallel agents, keep file ownership non-overlapping by stage:
-* **LM / word cohesion / N-best scoring:** `crates/tiger-core/src/lm.rs`
+* **LM / word cohesion / 5-gram / neural reranker:** `crates/tiger-core/src/lm.rs`, `crates/tiger-core/src/fivegram.rs`, `crates/tiger-core/src/neural.rs`
 * **Dictionary tiers & session FSM:** `crates/tiger-core/src/dict.rs`, `crates/tiger-core/src/session.rs`
 * **Lattice, EN/ZH gates, beam search & freeze window:** `crates/tiger-core/src/decoder.rs`

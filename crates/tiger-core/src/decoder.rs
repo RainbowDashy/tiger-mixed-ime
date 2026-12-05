@@ -8,6 +8,7 @@ use crate::dict::TigerDict;
 use crate::fivegram::{FivegramProbCache, BOS_CP};
 use crate::lexicon::{resolve_cap_surface, EnglishLexicon};
 use crate::lm::{is_cjk_char, seed_context_from_history, ContextToken, ZhLm};
+use crate::neural::NeuralScratch;
 
 /// Frozen prefix constraint preserved across keystroke appends so preedit never jitters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +283,7 @@ pub struct IncrementalDecodeCache {
     last_output: Option<DecodeOutput>,
     prefix_state: Option<PrefixBeamState>,
     prob_cache: Option<FivegramProbCache>,
+    neural_scratch: Option<NeuralScratch>,
     #[cfg(test)]
     last_prefix_reused_keys: usize,
 }
@@ -489,6 +491,7 @@ fn config_fingerprint(config: &DecodeConfig) -> u64 {
     h = fnv_u64(h, config.enable_post_filters as u64);
     h = fnv_u64(h, config.traditional_output as u64);
     h = fnv_u64(h, config.config_version as u64);
+    h = fnv_u64(h, config.page_size as u64);
     h
 }
 
@@ -554,7 +557,7 @@ fn frozen_fingerprint(frozen: &[FrozenConstraint]) -> u64 {
 
 fn history_tail_key(committed_history: &str) -> String {
     let chars: Vec<char> = committed_history.chars().collect();
-    let start = chars.len().saturating_sub(8);
+    let start = chars.len().saturating_sub(32);
     chars[start..].iter().collect()
 }
 
@@ -736,6 +739,10 @@ pub fn decode_lattice_with_extras(
     } else {
         None
     };
+
+    let mut neural_scratch_opt: Option<NeuralScratch> = cache
+        .as_deref_mut()
+        .and_then(|c| c.neural_scratch.take());
 
     // Validate which `prev_frozen` constraints still hold on `0..horizon` (and respect no lock conflict).
     let active_frozen: Vec<FrozenConstraint> = prev_frozen
@@ -1040,7 +1047,7 @@ pub fn decode_lattice_with_extras(
                             1,
                             false,
                             max_tiger_per_slot,
-                            lm.has_fivegram(),
+                            lm,
                             now_secs,
                             config,
                             dict,
@@ -1086,7 +1093,7 @@ pub fn decode_lattice_with_extras(
                     min_end,
                     allow_single1,
                     max_tiger_per_slot,
-                    lm.has_fivegram(),
+                    lm,
                     now_secs,
                     config,
                     dict,
@@ -1210,9 +1217,9 @@ pub fn decode_lattice_with_extras(
 
     let max_returned_cands =
         if segments.len() == 1 && matches!(segments[0], LatticeSegment::Pinyin { .. }) {
-            9
+            config.page_size.max(9)
         } else {
-            8
+            config.page_size.max(8)
         };
 
     let (mut unique_hyps, mut dp_snapshot) = run_beam_dp(
@@ -1259,13 +1266,28 @@ pub fn decode_lattice_with_extras(
         active_frozen
     };
 
+    // Margin-gated Stage-2 neural reranking (before Chime freeze horizon & softmax confidence).
+    maybe_rerank_with_neural(
+        committed_history,
+        config,
+        lm,
+        segments,
+        &mut unique_hyps,
+        &mut neural_scratch_opt,
+    );
+
     // Update Chime-style Freeze Horizon:
     // Any prefix span on `unique_hyps[0]` ending at `<= total_keys.saturating_sub(config.freeze_horizon_keys)`
     // that is either already in `used_frozen` or agreed upon at the exact same prefix position
     // `(raw_start, raw_end, surface, kind)` by all beam candidates within 3.0 nats of `#1` becomes frozen —
     // guarded by `freeze_min_score_gap` so ambiguous prefixes are never locked prematurely.
     // Never freeze `EngAuto` or `EngTypo` spans so backward disambiguation can always fix English/Tiger boundaries.
-    let horizon = total_keys.saturating_sub(config.freeze_horizon_keys);
+    let effective_freeze_keys = if config.enable_1jian_stem2 && config.freeze_horizon_keys == 8 {
+        12
+    } else {
+        config.freeze_horizon_keys
+    };
+    let horizon = total_keys.saturating_sub(effective_freeze_keys);
     let mut updated_frozen: Vec<FrozenConstraint> = Vec::new();
     let score_gap_ok = if config.freeze_min_score_gap > 0.0 && unique_hyps.len() >= 2 {
         (unique_hyps[0].score - unique_hyps[1].score) >= config.freeze_min_score_gap
@@ -1523,6 +1545,9 @@ pub fn decode_lattice_with_extras(
         if let Some(pc) = prob_cache_opt {
             c.prob_cache = Some(pc);
         }
+        if let Some(ns) = neural_scratch_opt {
+            c.neural_scratch = Some(ns);
+        }
         #[cfg(test)]
         {
             c.last_prefix_reused_keys = reused_edge_keys;
@@ -1667,7 +1692,7 @@ fn populate_dual_edges(
     min_end: usize,
     allow_single1: bool,
     max_tiger_per_slot: usize,
-    has_fivegram: bool,
+    lm: &ZhLm,
     now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
@@ -1677,6 +1702,7 @@ fn populate_dual_edges(
     edges_by_start: &mut [Vec<CandidateEdge>],
     tail_edges_by_start: &mut [Vec<CandidateEdge>],
 ) {
+    let has_fivegram = lm.has_fivegram();
     let n = keys.len();
 
     // First collect all candidate edges grouped by `local_end` so lock clamping works cleanly if needed.
@@ -1776,11 +1802,18 @@ fn populate_dual_edges(
                     if entry.cruise_only_prefix && !config.enable_1jian_stem2 {
                         continue;
                     }
+                    let rare4_bonus = if config.enable_1jian_stem2
+                        && (lm.is_oov_or_ext_5g(entry.ch) || !lm.is_common_char_for_2code(entry.ch))
+                    {
+                        0.0
+                    } else {
+                        config.rare4_protection_bonus
+                    };
                     let tier_delta = if has_fivegram {
                         match entry.kind {
                             SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
+                            SpanKind::Primary4 => rare4_bonus + 0.55,
                             SpanKind::Primary3 => {
                                 if entry.is_explicit_short {
                                     0.45
@@ -1814,7 +1847,7 @@ fn populate_dual_edges(
                         match entry.kind {
                             SpanKind::Redundant3 => -0.25 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.25 * config.redundant4_penalty,
-                            SpanKind::Primary4 => config.rare4_protection_bonus + 0.55,
+                            SpanKind::Primary4 => rare4_bonus + 0.55,
                             SpanKind::Primary3 => {
                                 if entry.is_explicit_short {
                                     0.50
@@ -2240,7 +2273,7 @@ fn run_beam_dp(
     } else {
         config.beam_width.max(12)
     };
-    let final_beam_width = beam_width.max(24);
+    let final_beam_width = beam_width.max(24).max(max_returned_cands);
     let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
     let history_last_cjk = committed_history.chars().rev().find(|&c| is_cjk_char(c));
 
@@ -2746,10 +2779,24 @@ fn extend_node(
         } => {
             let lm_score = if has_fg {
                 let h_slice = &hyp.fg_hist[..hyp.fg_hist_len as usize];
+                let apply_oov_guard = edge.locked_rank.is_none();
                 if let Some(pc) = prob_cache {
-                    lm.score_zh_5g_cached(*ch, h_slice, &hyp.zh_tail, hyp.zh_tail_len, pc)
+                    lm.score_zh_5g_cached_with_guard(
+                        *ch,
+                        h_slice,
+                        &hyp.zh_tail,
+                        hyp.zh_tail_len,
+                        apply_oov_guard,
+                        pc,
+                    )
                 } else {
-                    lm.score_zh_5g(*ch, h_slice, &hyp.zh_tail, hyp.zh_tail_len)
+                    lm.score_zh_5g_with_guard(
+                        *ch,
+                        h_slice,
+                        &hyp.zh_tail,
+                        hyp.zh_tail_len,
+                        apply_oov_guard,
+                    )
                 }
             } else {
                 lm.score_zh_char(
@@ -3030,6 +3077,142 @@ fn render_spans_text(spans: &[SpanRangeDebug], pangu_spacing: bool) -> String {
         append_with_pangu(&mut out, &sp.debug.surface, pangu_spacing);
     }
     out
+}
+
+fn en_auto_signature(hyp: &BeamHyp) -> Vec<(usize, usize)> {
+    hyp.spans
+        .iter()
+        .filter(|sp| matches!(sp.debug.kind, SpanKind::EngAuto | SpanKind::EngTypo))
+        .map(|sp| (sp.raw_start, sp.raw_end))
+        .collect()
+}
+
+/// Margin-gated Stage-2 Tiny-Transformer reranker with `0 µs` early-exit guards,
+/// Core Invariant #1 English-hijack protection in `AppProfile::General`, and
+/// constant-offset score calibration preserving pairwise deltas and downstream freeze/softmax scale.
+fn maybe_rerank_with_neural(
+    committed_history: &str,
+    config: &DecodeConfig,
+    lm: &ZhLm,
+    segments: &[LatticeSegment],
+    unique_hyps: &mut [BeamHyp],
+    neural_scratch: &mut Option<NeuralScratch>,
+) {
+    let Some(nn) = &lm.neural else {
+        return;
+    };
+    if unique_hyps.len() < 2 {
+        return;
+    }
+    if segments.len() == 1
+        && matches!(
+            segments[0],
+            LatticeSegment::Pinyin { .. } | LatticeSegment::Symbol { .. }
+        )
+    {
+        return;
+    }
+    if unique_hyps[0]
+        .spans
+        .last()
+        .is_some_and(|s| s.debug.kind == SpanKind::IncompleteTail)
+    {
+        return;
+    }
+
+    let (alpha, eos_w, gate_tau) = nn.active_params(lm.has_fivegram(), config.enable_1jian_stem2);
+    if alpha == 0.0 {
+        return;
+    }
+    if gate_tau > 0.0 && (unique_hyps[0].score - unique_hyps[1].score) >= f64::from(gate_tau) {
+        return;
+    }
+
+    let k = unique_hyps.len().min(nn.top_k_rerank());
+    if k < 2 {
+        return;
+    }
+
+    let top0_en_sig = if config.app_profile == AppProfile::General {
+        Some(en_auto_signature(&unique_hyps[0]))
+    } else {
+        None
+    };
+
+    let mut eligible_indices: Vec<usize> = Vec::with_capacity(k);
+    eligible_indices.push(0);
+    for (i, hyp) in unique_hyps.iter().enumerate().take(k).skip(1) {
+        if hyp
+            .spans
+            .last()
+            .is_some_and(|s| s.debug.kind == SpanKind::IncompleteTail)
+        {
+            continue;
+        }
+        if let Some(ref sig0) = top0_en_sig {
+            if en_auto_signature(hyp) != *sig0 {
+                continue;
+            }
+        }
+        eligible_indices.push(i);
+    }
+
+    if eligible_indices.len() < 2 {
+        return;
+    }
+
+    let cand_texts: Vec<String> = eligible_indices
+        .iter()
+        .map(|&idx| render_spans_text(&unique_hyps[idx].spans, config.pangu_spacing))
+        .collect();
+
+    let scratch = neural_scratch.get_or_insert_with(NeuralScratch::new);
+    let nn_scores =
+        nn.score_candidates_shared_prefix_with_scratch(committed_history, &cand_texts, true, scratch);
+
+    let alpha_f64 = f64::from(alpha);
+    let eos_w_f64 = f64::from(eos_w);
+    let stage1_max = unique_hyps[eligible_indices[0]].score;
+
+    let mut fused_scores: Vec<f64> = Vec::with_capacity(eligible_indices.len());
+    let mut fused_max = f64::NEG_INFINITY;
+    for (&idx, &(cand_ll, eos_lp)) in eligible_indices.iter().zip(nn_scores.iter()) {
+        let f = unique_hyps[idx].score + alpha_f64 * cand_ll + eos_w_f64 * eos_lp;
+        if !f.is_finite() {
+            return;
+        }
+        if f > fused_max {
+            fused_max = f;
+        }
+        fused_scores.push(f);
+    }
+
+    let delta_shift = stage1_max - fused_max;
+    let mut order: Vec<(usize, f64)> = fused_scores
+        .iter()
+        .enumerate()
+        .map(|(pos, &f)| (pos, f + delta_shift))
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut taken: Vec<Option<BeamHyp>> = eligible_indices
+        .iter()
+        .map(|&idx| {
+            Some(std::mem::replace(
+                &mut unique_hyps[idx],
+                BeamHyp {
+                    score: 0.0,
+                    spans: Vec::new(),
+                },
+            ))
+        })
+        .collect();
+
+    for (&dst_slot, (src_pos, shifted_score)) in eligible_indices.iter().zip(order.into_iter()) {
+        let mut hyp = taken[src_pos].take().expect("unique eligible slot");
+        hyp.score = shifted_score;
+        unique_hyps[dst_slot] = hyp;
+    }
 }
 
 pub fn append_with_pangu(target: &mut String, addition: &str, pangu_spacing: bool) {
@@ -3355,6 +3538,266 @@ W\t调用\t2.0\n\
             en_lead.updated_frozen.is_empty(),
             "EngAuto span must never be frozen, got {:?}",
             en_lead.updated_frozen
+        );
+    }
+
+    #[test]
+    fn test_page_size_expands_returned_full_candidates_and_score_decomposition() {
+        let yaml = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+仁\t51200\tjr\n\
+仇\t31000\tjr\n\
+";
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).expect("ambiguous dict");
+
+        let segs = [dual("jrjrjr")];
+        let mut cache = IncrementalDecodeCache::new();
+
+        // Default page_size == 8 returns 8 full-sentence candidates (+ partial-prefix candidates).
+        assert_eq!(fx.config.page_size, 8);
+        let out8 = fx.decode(&segs, Some(&mut cache));
+        let full8: Vec<&CandidateView> = out8
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_keys == out8.active_key_count)
+            .collect();
+        assert_eq!(full8.len(), 8);
+
+        // Increasing page_size to 16 invalidates cache and returns 16 unique full-sentence candidates.
+        fx.config.page_size = 16;
+        let out16 = fx.decode(&segs, Some(&mut cache));
+        let full16: Vec<&CandidateView> = out16
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_keys == out16.active_key_count)
+            .collect();
+        assert_eq!(full16.len(), 16);
+        for (a, b) in full8.iter().zip(full16.iter().take(8)) {
+            assert_eq!(a.text, b.text);
+            assert!((a.score - b.score).abs() < 1e-12);
+        }
+
+        // Verify exact additive score decomposition (`lm_score + channel_score == total_score`).
+        for cand in &full16 {
+            let total_score = cand.score;
+            let channel_score: f64 = cand
+                .spans
+                .iter()
+                .map(|sp| sp.total_span_score - sp.lm_score)
+                .sum();
+            let lm_score = total_score - channel_score;
+            assert!(
+                ((lm_score + channel_score) - total_score).abs() < 1e-12,
+                "score decomposition mismatch for {}: lm={} + chan={} != total={}",
+                cand.text,
+                lm_score,
+                channel_score,
+                total_score
+            );
+        }
+    }
+
+    #[test]
+    fn test_neural_rerank_margin_gate_flip_and_general_en_hijack_guard() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::{TinyTransformerLm, EN_ID};
+
+        // 1. Margin-gate skip vs close-margin `#2 -> #1` flip:
+        // On `"jr"`, Stage-1 puts `人` at #1 and `仅` at #2.
+        let mut fx = TestFixture::new();
+        fx.config.app_profile = AppProfile::General;
+        let segs_jr = [dual("jr")];
+        let base_out = fx.decode(&segs_jr, None);
+        assert_eq!(base_out.candidates[0].text, "人");
+        assert_eq!(base_out.candidates[1].text, "仅");
+        let stage1_max = base_out.candidates[0].score;
+        let stage1_gap = base_out.candidates[0].score - base_out.candidates[1].score;
+        assert!(stage1_gap > 0.1, "expected positive stage-1 gap, got {stage1_gap}");
+
+        // Build zero-body synthetic TGRNN01 where `仅` (id=7) has much higher lm_bias than `人` (id=6).
+        // First set `gate_tau_3g < stage1_gap` -> Margin-Gate MUST skip (`人` stays #1, identical scores).
+        let cfg_gated = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: (stage1_gap * 0.5) as f32,
+            ..SyntheticConfig::default()
+        };
+        let bytes_gated =
+            build_synthetic_tgrnn01(&cfg_gated, &['人', '仅'], &[(6, -8.0), (7, 8.0)], true);
+        fx.lm
+            .set_neural(TinyTransformerLm::from_bytes(bytes_gated).expect("load gated nn"));
+        let gated_out = fx.decode(&segs_jr, None);
+        assert_eq!(
+            gated_out.candidates[0].text, "人",
+            "margin gate must skip rerank when stage1_gap >= gate_tau"
+        );
+        assert!((gated_out.candidates[0].score - stage1_max).abs() < 1e-12);
+
+        // Now raise `gate_tau_3g > stage1_gap` -> reranker MUST fire and flip `仅` to #1,
+        // while preserving `candidates[0].score == stage1_max` via constant-offset shift!
+        let mut cache = IncrementalDecodeCache::new();
+        fx.lm
+            .neural
+            .as_mut()
+            .unwrap()
+            .override_params(Some(1.0), Some(0.0), Some((stage1_gap + 5.0) as f32));
+        let flipped_out = fx.decode(&segs_jr, Some(&mut cache));
+        assert_eq!(
+            flipped_out.candidates[0].text, "仅",
+            "neural reranker must flip close #2 candidate to #1 when gap < gate_tau"
+        );
+        assert_eq!(flipped_out.candidates[1].text, "人");
+        assert!(
+            (flipped_out.candidates[0].score - stage1_max).abs() < 1e-9,
+            "score shift invariant violated: got {}, expected {}",
+            flipped_out.candidates[0].score,
+            stage1_max
+        );
+        // Verify scratch buffer was lazily populated and persisted in IncrementalDecodeCache.
+        assert!(cache.neural_scratch.is_some());
+
+        // 2. Core Invariant #1: `AppProfile::General` English Hijack Guard.
+        // Construct a 4-key input `"abef"` where pure-ZH `"甲乙"` is Stage-1 #1 and `EngAuto` `"abef"`
+        // is Stage-1 #2 within `gate_tau`. Even if the neural model gives `<en>` (EN_ID=4) a huge +20.0
+        // lm_bias over `'甲'`/`'乙'`, `AppProfile::General` MUST exclude the differing-EngAuto candidate
+        // so pure-ZH `"甲乙"` is NEVER hijacked by `"abef"`!
+        let hijack_yaml = "\
+...\n\
+甲\t2000000\tab\n\
+乙\t2000000\tef\n\
+";
+        let hijack_en = "abef\tabef\t-5.5\t1\n";
+        let hijack_lm = "\
+U\t甲\t-4.5\n\
+U\t乙\t-4.5\n\
+B\t甲乙\t-1.2\n\
+W\t甲乙\t1.4\n\
+";
+        let mut hfx = TestFixture::new();
+        hfx.dict = TigerDict::from_yaml(hijack_yaml).expect("hijack dict");
+        hfx.lexicon = EnglishLexicon::from_tsv(hijack_en);
+        hfx.lm = ZhLm::from_tsv(hijack_lm);
+        hfx.config.app_profile = AppProfile::General;
+
+        let segs_hijack = [dual("abef")];
+        let pre_nn = hfx.decode(&segs_hijack, None);
+        assert_eq!(pre_nn.candidates[0].text, "甲乙");
+        assert!(
+            pre_nn
+                .candidates
+                .iter()
+                .any(|c| c.text == "abef" && c.spans.iter().any(|s| s.kind == SpanKind::EngAuto)),
+            "expected competing EngAuto candidate 'abef' in Stage-1 top-K, got {:?}",
+            pre_nn
+                .candidates
+                .iter()
+                .map(|c| (&c.text, c.score))
+                .collect::<Vec<_>>()
+        );
+
+        let cfg_hijack = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 50.0, // wide open gate
+            ..SyntheticConfig::default()
+        };
+        let bytes_hijack = build_synthetic_tgrnn01(
+            &cfg_hijack,
+            &['甲', '乙'],
+            &[(EN_ID as usize, 25.0), (6, -10.0), (7, -10.0)],
+            true,
+        );
+        hfx.lm
+            .set_neural(TinyTransformerLm::from_bytes(bytes_hijack).expect("load hijack nn"));
+
+        let guarded_out = hfx.decode(&segs_hijack, None);
+        assert_eq!(
+            guarded_out.candidates[0].text, "甲乙",
+            "AppProfile::General guard must prevent <en> from hijacking pure-ZH #1"
+        );
+
+        // In `AppProfile::Developer`, the same model IS allowed to rerank across ZH/EN boundaries.
+        hfx.config.app_profile = AppProfile::Developer;
+        let dev_out = hfx.decode(&segs_hijack, None);
+        assert_eq!(
+            dev_out.candidates[0].text, "abef",
+            "AppProfile::Developer should permit neural reranking across ZH/EN candidates"
+        );
+    }
+
+    #[test]
+    fn test_2code_cruise_freeze_horizon_and_rare4_suppression() {
+        // 1. Default freeze_horizon_keys == 8 widens to 12 in 2code cruise, stays 8 in standard.
+        // 10 keys = 5 unambiguous 2-code chars ("wfjgvzhsty"):
+        // - Standard (horizon = 10 - 8 = 2): first span [0..2] ("写") freezes!
+        // - 2code cruise (effective horizon = 12, 10.saturating_sub(12) = 0): nothing freezes yet!
+        // - 2code cruise with explicit override freeze_horizon_keys = 4 (horizon = 6): freezes up to 6!
+        let mut fx = TestFixture::new();
+        fx.config.freeze_horizon_keys = 8;
+        fx.config.freeze_min_score_gap = 0.0;
+        let segs10 = [dual("wfjgvzhsty")];
+
+        fx.config.enable_1jian_stem2 = false;
+        let std_out = fx.decode(&segs10, None);
+        assert_eq!(std_out.updated_frozen.len(), 1);
+        assert_eq!(std_out.updated_frozen[0].raw_end, 2);
+
+        fx.config.enable_1jian_stem2 = true;
+        let cruise_out = fx.decode(&segs10, None);
+        assert!(
+            cruise_out.updated_frozen.is_empty(),
+            "expected widened 12-key freeze horizon in 2code cruise, got {:?}",
+            cruise_out.updated_frozen
+        );
+
+        fx.config.freeze_horizon_keys = 4;
+        let override_out = fx.decode(&segs10, None);
+        assert!(!override_out.updated_frozen.is_empty());
+
+        // 2. Rare Primary4 char loses rare4_protection_bonus (+0.6) in 2code cruise but keeps it in standard.
+        let yaml = "\
+...\n\
+𠭶\t50\tabcd\n\
+我\t2000000\tabcd\n\
+";
+        let mut rfx = TestFixture::new();
+        rfx.dict = TigerDict::from_yaml(yaml).expect("rare4 dict");
+        rfx.lm = ZhLm::from_tsv("U\t我\t-4.5\n");
+        rfx.config.rare4_protection_bonus = 0.6;
+
+        rfx.config.enable_1jian_stem2 = false;
+        let out_std = rfx.decode(&[dual("abcd")], None);
+        let rare_std = out_std
+            .candidates
+            .iter()
+            .find(|c| c.text == "𠭶")
+            .expect("rare char present in standard");
+        assert!((rare_std.spans[0].tier_delta - 1.15).abs() < 1e-9);
+
+        rfx.config.enable_1jian_stem2 = true;
+        let out_2c = rfx.decode(&[dual("abcd")], None);
+        let rare_2c = out_2c
+            .candidates
+            .iter()
+            .find(|c| c.text == "𠭶")
+            .expect("rare char present in 2code");
+        let common_2c = out_2c
+            .candidates
+            .iter()
+            .find(|c| c.text == "我")
+            .expect("common char present in 2code");
+        assert!(
+            (rare_2c.spans[0].tier_delta - 0.55).abs() < 1e-9,
+            "rare4_protection_bonus should be suppressed for rare char in 2code, got {}",
+            rare_2c.spans[0].tier_delta
+        );
+        assert!(
+            (common_2c.spans[0].tier_delta - 1.15).abs() < 1e-9,
+            "common char should keep rare4_protection_bonus in 2code, got {}",
+            common_2c.spans[0].tier_delta
         );
     }
 }

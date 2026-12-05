@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use crate::dict::TigerDict;
 pub use crate::fivegram::FivegramProbCache;
 use crate::fivegram::{FivegramLm, EOS_CP};
+use crate::neural::TinyTransformerLm;
 
 /// Hybrid context token: a single Chinese char is `Zh(c)`, and an ENTIRE English span
 /// (`EngAuto`, `EngCap`, `EngVerbatim`, `EngTypo`) collapses to a single `En` token so
@@ -60,6 +61,7 @@ const CURATED_TECH_COMPOUNDS: &[(&str, f64)] = &[
     ("候选栏", 2.18),
     ("预编辑", 2.18),
     ("快捷键", 2.18),
+    ("虎码", 2.18),
     ("码表", 2.12),
     ("简码", 2.12),
     ("全码", 2.12),
@@ -131,6 +133,7 @@ pub struct ZhLm {
     x_left: HashMap<char, f64>,
     x_right: HashMap<char, f64>,
     pub fivegram: Option<FivegramLm>,
+    pub neural: Option<TinyTransformerLm>,
     pub bigram_count: usize,
     pub trigram_count: usize,
     pub phrase_count: usize,
@@ -278,6 +281,7 @@ impl ZhLm {
             x_left,
             x_right,
             fivegram: None,
+            neural: None,
             bigram_count,
             trigram_count,
             phrase_count,
@@ -344,6 +348,7 @@ impl ZhLm {
             x_left,
             x_right,
             fivegram: None,
+            neural: None,
             bigram_count,
             trigram_count,
             phrase_count,
@@ -359,24 +364,55 @@ impl ZhLm {
         self.fivegram.is_some()
     }
 
+    pub fn set_neural(&mut self, nn: TinyTransformerLm) {
+        self.neural = Some(nn);
+    }
+
     #[inline]
-    fn apply_oov_compound_rescue(
+    pub fn has_neural(&self) -> bool {
+        self.neural.is_some()
+    }
+
+    #[inline]
+    pub fn is_oov_or_ext_5g(&self, ch: char) -> bool {
+        self.fivegram
+            .as_ref()
+            .is_some_and(|fg| (ch as u32) > 0x9FFF || !fg.is_known_cp(ch as u32))
+    }
+
+    #[inline]
+    pub fn is_common_char_for_2code(&self, ch: char) -> bool {
+        if (ch as u32) > 0x9FFF {
+            return false;
+        }
+        if let Some(fg) = &self.fivegram {
+            if fg.freq_rank(ch as u32) <= 4500 {
+                return true;
+            }
+        }
+        self.char_meta
+            .get(&ch)
+            .is_some_and(|m| m.ln_true_u > -8.8)
+    }
+
+    #[inline]
+    fn apply_oov_compound_rescue_with_match(
         &self,
         base: f64,
         ch: char,
         zh_tail: &[char; 4],
         zh_tail_len: u8,
-    ) -> f64 {
+    ) -> (f64, f64) {
         // OOV compound rescue: when the 5-gram has NO observed bigram for `(prev_c, ch)`
         // (e.g. modern IME/tech terms like `虎码`), check our 130k `words_short` lexicon!
         let tlen = (zh_tail_len as usize).min(4);
+        let mut best_w = 0.0_f64;
         if tlen >= 1 {
             let prev_c = zh_tail[tlen - 1];
             let observed = self
                 .fivegram
                 .as_ref()
                 .is_some_and(|fg| fg.has_bigram(prev_c as u32, ch as u32));
-            let mut best_w = 0.0_f64;
             for prefix_take in 1..=tlen {
                 let start = tlen - prefix_take;
                 let mut key = ['\0'; 5];
@@ -391,15 +427,48 @@ impl ZhLm {
                 }
             }
             if !observed && best_w >= 1.2 {
-                return base + 4.6 + 0.5 * (best_w - 1.2);
+                return (base + 4.6 + 0.5 * (best_w - 1.2), best_w);
+            } else if !observed && best_w >= 0.72 {
+                return (base + 3.2 + 1.5 * (best_w - 0.72), best_w);
             } else if best_w >= 2.08 {
-                return base.max(-3.0) + 1.2;
-            } else if best_w >= 1.60 {
-                let boost = ((best_w - 1.50) * 1.1).clamp(0.0, 0.55);
-                return base + boost;
+                return (base.max(-3.0) + 1.2, best_w);
+            } else if best_w >= 0.68 {
+                let boost = ((best_w - 0.62) * 0.58).clamp(0.0, 0.60);
+                return (base + boost, best_w);
             }
         }
-        base
+        (base, best_w)
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn apply_oov_compound_rescue(
+        &self,
+        base: f64,
+        ch: char,
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+    ) -> f64 {
+        self.apply_oov_compound_rescue_with_match(base, ch, zh_tail, zh_tail_len)
+            .0
+    }
+
+    #[inline]
+    fn finish_score_zh_5g(
+        &self,
+        base: f64,
+        ch: char,
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+    ) -> f64 {
+        let (rescued, best_w) =
+            self.apply_oov_compound_rescue_with_match(base, ch, zh_tail, zh_tail_len);
+        if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
+            rescued - 4.5
+        } else {
+            rescued
+        }
     }
 
     #[inline]
@@ -410,12 +479,24 @@ impl ZhLm {
         zh_tail: &[char; 4],
         zh_tail_len: u8,
     ) -> f64 {
+        self.score_zh_5g_with_guard(ch, h_cps, zh_tail, zh_tail_len, true)
+    }
+
+    #[inline]
+    pub(crate) fn score_zh_5g_with_guard(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+    ) -> f64 {
         let base = if let Some(fg) = &self.fivegram {
             fg.step_ln_prob(h_cps, ch as u32)
         } else {
             -8.0
         };
-        self.apply_oov_compound_rescue(base, ch, zh_tail, zh_tail_len)
+        self.finish_score_zh_5g(base, ch, zh_tail, zh_tail_len, apply_oov_guard)
     }
 
     #[inline]
@@ -441,8 +522,21 @@ impl ZhLm {
         zh_tail_len: u8,
         cache: &mut FivegramProbCache,
     ) -> f64 {
+        self.score_zh_5g_cached_with_guard(ch, h_cps, zh_tail, zh_tail_len, true, cache)
+    }
+
+    #[inline]
+    pub(crate) fn score_zh_5g_cached_with_guard(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+        cache: &mut FivegramProbCache,
+    ) -> f64 {
         let base = self.step_ln_prob_cached(h_cps, ch as u32, cache);
-        self.apply_oov_compound_rescue(base, ch, zh_tail, zh_tail_len)
+        self.finish_score_zh_5g(base, ch, zh_tail, zh_tail_len, apply_oov_guard)
     }
 
     #[inline]
@@ -482,6 +576,8 @@ impl ZhLm {
         let right_hit = right_zh.is_some_and(|r| fg.has_bigram(cp, r as u32));
         if left_hit || right_hit {
             0.0
+        } else if self.is_oov_or_ext_5g(ch) {
+            1.0
         } else if cp > 0x9FFF || rank > 9000 {
             5.5
         } else {

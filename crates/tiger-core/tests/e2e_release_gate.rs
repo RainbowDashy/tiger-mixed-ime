@@ -191,7 +191,23 @@ fn gate_compiled_tigerdict_mmap_roundtrip() {
         data_dir.display()
     );
 
-    let text_engine = Engine::load_from_dir(&data_dir).expect("load real data/");
+    let src_dir = TempDirGuard::new("tiger_gate_text_src");
+    for name in [
+        "tigress.dict.yaml",
+        "tigress_ci.dict.yaml",
+        "en_lexicon.tsv",
+        "zh_lm.tsv",
+        "pinyin_lookup.tsv",
+        "quick_symbols.tsv",
+        "tiger_roots.tsv",
+    ] {
+        let src = data_dir.join(name);
+        if src.is_file() {
+            fs::copy(&src, src_dir.path.join(name)).expect("copy text asset for roundtrip gate");
+        }
+    }
+
+    let text_engine = Engine::load_from_dir(&src_dir.path).expect("load isolated text data/");
     let text_stats = text_engine.stats();
 
     let temp_dir = TempDirGuard::new("tiger_gate_mmap");

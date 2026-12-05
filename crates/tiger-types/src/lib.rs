@@ -350,6 +350,8 @@ pub struct EngineStats {
     pub quick_symbol_count: usize,
     #[serde(default)]
     pub has_fivegram: bool,
+    #[serde(default)]
+    pub has_neural: bool,
 }
 
 /// Persistent user-defined custom phrase stored in SQLite (`custom_phrases` table).

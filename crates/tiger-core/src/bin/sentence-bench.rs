@@ -16,14 +16,14 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tiger_core::{Engine, Session};
-use tiger_types::{AppProfile, DecodeConfig, KeyAction, SpanKind};
+use tiger_types::{AppProfile, CandidateView, DecodeConfig, KeyAction, SpanKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeMode {
@@ -63,6 +63,10 @@ struct Args {
     code_mode: CodeMode,
     app_profile: AppProfile,
     stem2: bool,
+    beam_width: Option<usize>,
+    freeze_horizon: Option<usize>,
+    top_k: usize,
+    dump_nbest: Option<PathBuf>,
     limit: Option<usize>,
     seed: u64,
     show_errors: usize,
@@ -70,15 +74,30 @@ struct Args {
     tag: Option<String>,
     json_output: bool,
     only_category: Option<String>,
+    neural_path: Option<PathBuf>,
+    no_neural: bool,
+    neural_alpha: Option<f32>,
+    neural_gate: Option<f32>,
 }
 
 impl Args {
     fn parse() -> Result<Self, String> {
+        Self::parse_from(env::args().skip(1))
+    }
+
+    fn parse_from<I>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let mut data_dir = PathBuf::from("data");
         let mut corpus_path = PathBuf::from("benchmarks/sentences_suite.tsv");
         let mut code_mode = CodeMode::Standard;
         let mut app_profile = AppProfile::Developer;
         let mut stem2 = false;
+        let mut beam_width = None;
+        let mut freeze_horizon = None;
+        let mut top_k_opt = None;
+        let mut dump_nbest = None;
         let mut limit = None;
         let mut seed = 20261204u64;
         let mut show_errors = 15usize;
@@ -86,8 +105,12 @@ impl Args {
         let mut tag = None;
         let mut json_output = false;
         let mut only_category = None;
+        let mut neural_path = None;
+        let mut no_neural = false;
+        let mut neural_alpha = None;
+        let mut neural_gate = None;
 
-        let argv: Vec<String> = env::args().skip(1).collect();
+        let argv: Vec<String> = iter.into_iter().collect();
         let mut i = 0;
         while i < argv.len() {
             match argv[i].as_str() {
@@ -123,6 +146,44 @@ impl Args {
                     };
                 }
                 "--stem2" => stem2 = true,
+                "--beam-width" => {
+                    i += 1;
+                    let v = argv
+                        .get(i)
+                        .ok_or("--beam-width requires a positive integer")?;
+                    let bw: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid --beam-width: {v}"))?;
+                    if bw == 0 {
+                        return Err("--beam-width must be >= 1".to_string());
+                    }
+                    beam_width = Some(bw);
+                }
+                "--freeze-horizon" => {
+                    i += 1;
+                    let v = argv
+                        .get(i)
+                        .ok_or("--freeze-horizon requires a non-negative integer")?;
+                    let fh: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid --freeze-horizon: {v}"))?;
+                    freeze_horizon = Some(fh);
+                }
+                "--top-k" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--top-k requires a positive integer")?;
+                    let k: usize = v.parse().map_err(|_| format!("invalid --top-k: {v}"))?;
+                    if k == 0 {
+                        return Err("--top-k must be >= 1".to_string());
+                    }
+                    top_k_opt = Some(k);
+                }
+                "--dump-nbest" => {
+                    i += 1;
+                    dump_nbest = Some(PathBuf::from(
+                        argv.get(i).ok_or("--dump-nbest requires a path")?,
+                    ));
+                }
                 "--limit" => {
                     i += 1;
                     let v = argv.get(i).ok_or("--limit requires a number")?;
@@ -153,6 +214,39 @@ impl Args {
                     only_category = Some(argv.get(i).ok_or("--category requires a name")?.clone());
                 }
                 "--json" => json_output = true,
+                "--neural" => {
+                    i += 1;
+                    neural_path = Some(PathBuf::from(
+                        argv.get(i).ok_or("--neural requires a path")?,
+                    ));
+                    no_neural = false;
+                }
+                "--no-neural" => {
+                    no_neural = true;
+                    neural_path = None;
+                }
+                "--neural-alpha" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-alpha requires a float")?;
+                    let a: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-alpha: {v}"))?;
+                    if !a.is_finite() {
+                        return Err("--neural-alpha must be finite".to_string());
+                    }
+                    neural_alpha = Some(a);
+                }
+                "--neural-gate" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-gate requires a float")?;
+                    let g: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-gate: {v}"))?;
+                    if !g.is_finite() {
+                        return Err("--neural-gate must be finite".to_string());
+                    }
+                    neural_gate = Some(g);
+                }
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -163,12 +257,22 @@ impl Args {
             stem2 = true;
         }
 
+        let top_k = match top_k_opt {
+            Some(k) => k,
+            None if dump_nbest.is_some() => 16,
+            None => 5,
+        };
+
         Ok(Self {
             data_dir,
             corpus_path,
             code_mode,
             app_profile,
             stem2,
+            beam_width,
+            freeze_horizon,
+            top_k,
+            dump_nbest,
             limit,
             seed,
             show_errors,
@@ -176,6 +280,10 @@ impl Args {
             tag,
             json_output,
             only_category,
+            neural_path,
+            no_neural,
+            neural_alpha,
+            neural_gate,
         })
     }
 }
@@ -195,12 +303,21 @@ OPTIONS:
   --code-mode <mode>    Tiger encoding mode: standard | 2code | full (default: standard)
   --app-profile <p>     Host app profile: general | developer (default: developer)
   --stem2               Enable 1-jian 2-code stem (auto-enabled for --code-mode 2code)
+  --beam-width <N>      Override decoder beam width (default: 48)
+  --freeze-horizon <N>  Override Chime-style freeze horizon keys (default: 8)
+  --top-k <K>           Candidate pool depth K >= 1 for Hit@K & N-best export
+                        (default: 5, or 16 when --dump-nbest is set)
+  --dump-nbest <path>   Export per-sentence N-best candidates in tiger_nbest_v1 JSONL format
   --limit <N>           Randomly sample N sentences (deterministic via --seed)
   --seed <S>            PRNG seed for --limit sampling (default: 20261204)
   --category <name>     Only evaluate sentences matching this category
   --show-errors <N>     Number of error cases to print (default: 15, 0 to hide)
   --record <path>       Append summary JSON line to a history.jsonl ledger
   --tag <label>         Optional label stored in --record output
+  --neural <path>       Load a TGRNN01 neural reranker binary (sets TIGER_NEURAL_BIN)
+  --no-neural           Disable neural reranker (sets TIGER_NEURAL_BIN=/nonexistent)
+  --neural-alpha <f32>  Override neural reranker candidate log-prob weight
+  --neural-gate <f32>   Override neural reranker Stage-1 margin gate threshold
   --json                Print full report as JSON
   -h, --help            Show this help message"
     );
@@ -486,6 +603,38 @@ struct ErrorCase {
     keystrokes: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct NbestCandidate {
+    rank: usize,
+    text: String,
+    total_score: f64,
+    lm_score: f64,
+    channel_score: f64,
+    has_incomplete_tail: bool,
+    span_kinds: Vec<SpanKind>,
+}
+
+#[derive(Debug, Serialize)]
+struct NbestRecord<'a> {
+    schema: &'static str,
+    index: usize,
+    category: &'a str,
+    expected: &'a [String],
+    keystrokes: &'a str,
+    code_mode: &'static str,
+    app_profile: &'static str,
+    stem2: bool,
+    has_fivegram: bool,
+    #[serde(default)]
+    has_neural: bool,
+    beam_width: usize,
+    freeze_horizon_keys: usize,
+    top_k: usize,
+    committed_prefix: &'a str,
+    hit_rank: Option<usize>,
+    candidates: Vec<NbestCandidate>,
+}
+
 #[derive(Debug, Serialize)]
 struct SentenceBenchReport {
     timestamp_unix: u64,
@@ -495,6 +644,12 @@ struct SentenceBenchReport {
     app_profile: String,
     stem2: bool,
     has_fivegram: bool,
+    #[serde(default)]
+    has_neural: bool,
+    #[serde(default)]
+    beam_width: usize,
+    #[serde(default)]
+    freeze_horizon_keys: usize,
     total_loaded: usize,
     evaluated: usize,
     skipped_oov: usize,
@@ -505,6 +660,12 @@ struct SentenceBenchReport {
     top1_case_insensitive_rate: f64,
     top5_hits: usize,
     top5_rate: f64,
+    #[serde(default)]
+    topk_k: usize,
+    #[serde(default)]
+    topk_hits: usize,
+    #[serde(default)]
+    topk_rate: f64,
     total_chars: usize,
     total_edit_distance: usize,
     cer: f64,
@@ -537,15 +698,66 @@ fn strip_spaces(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn evaluate_against_alternatives(
+fn filter_full_candidates(
+    candidates: &[CandidateView],
+    active_key_count: usize,
+) -> Vec<&CandidateView> {
+    candidates
+        .iter()
+        .filter(|c| active_key_count == 0 || c.consumed_keys == active_key_count)
+        .collect()
+}
+
+fn build_nbest_candidates(
+    full_cands: &[&CandidateView],
+    prefix: &str,
+    top_k: usize,
+) -> Vec<NbestCandidate> {
+    full_cands
+        .iter()
+        .take(top_k)
+        .enumerate()
+        .map(|(idx, c)| {
+            let text = if prefix.is_empty() {
+                c.text.clone()
+            } else {
+                format!("{prefix}{}", c.text)
+            };
+            let total_score = c.score;
+            let channel_score: f64 = c
+                .spans
+                .iter()
+                .map(|sp| sp.total_span_score - sp.lm_score)
+                .sum();
+            let lm_score = total_score - channel_score;
+            let has_incomplete_tail = c
+                .spans
+                .last()
+                .is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
+            let span_kinds = c.spans.iter().map(|sp| sp.kind).collect();
+            NbestCandidate {
+                rank: idx + 1,
+                text,
+                total_score,
+                lm_score,
+                channel_score,
+                has_incomplete_tail,
+                span_kinds,
+            }
+        })
+        .collect()
+}
+
+fn evaluate_against_alternatives_pool(
     alt_cmps: &[String],
     prefix: &str,
     cand_texts_full: &[String],
     top1_cmp: &str,
-) -> (Option<usize>, bool, bool, bool, usize) {
+    top_k: usize,
+) -> (Option<usize>, bool, bool, bool, bool, usize) {
     let hit_rank = if cand_texts_full.is_empty() {
         let prefix_cmp = strip_spaces(prefix);
-        if alt_cmps.iter().any(|alt| *alt == prefix_cmp) {
+        if alt_cmps.contains(&prefix_cmp) {
             Some(1)
         } else {
             None
@@ -553,10 +765,10 @@ fn evaluate_against_alternatives(
     } else {
         cand_texts_full
             .iter()
-            .take(5)
+            .take(top_k.max(5))
             .position(|c| {
                 let cand_cmp = strip_spaces(c);
-                alt_cmps.iter().any(|alt| *alt == cand_cmp)
+                alt_cmps.contains(&cand_cmp)
             })
             .map(|idx| idx + 1)
     };
@@ -565,13 +777,26 @@ fn evaluate_against_alternatives(
     let is_top1_ci = alt_cmps
         .iter()
         .any(|alt| top1_cmp.eq_ignore_ascii_case(alt));
-    let is_top5 = hit_rank.is_some();
+    let is_top5 = hit_rank.is_some_and(|r| r <= 5);
+    let is_topk = hit_rank.is_some_and(|r| r <= top_k);
     let edit_dist = alt_cmps
         .iter()
         .map(|alt| levenshtein_chars(alt, top1_cmp))
         .min()
         .unwrap_or(0);
 
+    (hit_rank, is_top1, is_top1_ci, is_top5, is_topk, edit_dist)
+}
+
+#[cfg(test)]
+fn evaluate_against_alternatives(
+    alt_cmps: &[String],
+    prefix: &str,
+    cand_texts_full: &[String],
+    top1_cmp: &str,
+) -> (Option<usize>, bool, bool, bool, usize) {
+    let (hit_rank, is_top1, is_top1_ci, is_top5, _, edit_dist) =
+        evaluate_against_alternatives_pool(alt_cmps, prefix, cand_texts_full, top1_cmp, 5);
     (hit_rank, is_top1, is_top1_ci, is_top5, edit_dist)
 }
 
@@ -582,11 +807,14 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
         r.corpus, r.evaluated, r.total_loaded, r.skipped_oov
     );
     println!(
-        "Config       : code_mode={}, profile={}, stem2={}, fivegram={}, learning=OFF (NOLEARN)",
+        "Config       : code_mode={}, profile={}, stem2={}, fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
         r.code_mode,
         r.app_profile,
         r.stem2,
-        if r.has_fivegram { "ON" } else { "OFF" }
+        if r.has_fivegram { "ON" } else { "OFF" },
+        if r.has_neural { "ON" } else { "OFF" },
+        r.beam_width,
+        r.freeze_horizon_keys,
     );
 
     println!("\n--- Overall Sentence Metrics ---");
@@ -608,6 +836,16 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
         r.evaluated,
         r.top5_rate * 100.0
     );
+    if r.topk_k != 5 {
+        println!(
+            "Top-{} (Hit@{}): {}/{} ({:.2}%)",
+            r.topk_k,
+            r.topk_k,
+            r.topk_hits,
+            r.evaluated,
+            r.topk_rate * 100.0
+        );
+    }
     println!(
         "Char Acc/CER : {:.2}% accuracy (CER {:.2}%, edit_dist={}/{})",
         r.char_accuracy * 100.0,
@@ -693,13 +931,24 @@ fn main() {
         }
     };
 
-    let engine = match Engine::load_from_dir(&args.data_dir) {
+    if args.no_neural {
+        env::set_var("TIGER_NEURAL_BIN", "/nonexistent");
+    } else if let Some(ref nn_path) = args.neural_path {
+        if !nn_path.is_file() {
+            eprintln!("error: --neural file not found: {}", nn_path.display());
+            std::process::exit(1);
+        }
+        env::set_var("TIGER_NEURAL_BIN", nn_path);
+    }
+
+    let mut engine = match Engine::load_from_dir(&args.data_dir) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("failed to load engine from {}: {e}", args.data_dir.display());
             std::process::exit(1);
         }
     };
+    engine.override_neural_params(args.neural_alpha, None, args.neural_gate);
 
     let mut cases = match load_corpus(&args.corpus_path, args.only_category.as_deref()) {
         Ok(c) if !c.is_empty() => c,
@@ -722,17 +971,58 @@ fn main() {
         }
     }
 
-    let mut cfg = DecodeConfig::default();
-    cfg.app_profile = args.app_profile;
-    cfg.enable_1jian_stem2 = args.stem2;
     // Objective baseline: disable SQLite user learning (like Hufu's NOLEARN=1)
-    cfg.enable_user_learning = false;
+    let mut cfg = DecodeConfig {
+        app_profile: args.app_profile,
+        enable_1jian_stem2: args.stem2,
+        enable_user_learning: false,
+        page_size: args.top_k.max(8),
+        ..DecodeConfig::default()
+    };
+    if let Some(bw) = args.beam_width {
+        cfg.beam_width = bw;
+    }
+    if let Some(fh) = args.freeze_horizon {
+        cfg.freeze_horizon_keys = fh;
+    }
+
+    let app_profile_str = match args.app_profile {
+        AppProfile::General => "general",
+        AppProfile::Developer => "developer",
+    };
+    let has_fivegram = engine.has_fivegram();
+    let has_neural = engine.has_neural();
+
+    let mut nbest_writer: Option<BufWriter<File>> = match &args.dump_nbest {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!(
+                            "failed creating parent directory for {}: {e}",
+                            path.display()
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            match File::create(path) {
+                Ok(f) => Some(BufWriter::new(f)),
+                Err(e) => {
+                    eprintln!("failed creating --dump-nbest {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => None,
+    };
 
     let mut evaluated = 0usize;
     let mut skipped_oov = 0usize;
     let mut top1_hits = 0usize;
     let mut top1_ci_case = 0usize;
     let mut top5_hits = 0usize;
+    let mut topk_hits = 0usize;
     let mut total_chars = 0usize;
     let mut total_edit_distance = 0usize;
     let mut total_keystrokes = 0usize;
@@ -759,6 +1049,7 @@ fn main() {
             continue;
         };
 
+        let eval_idx = evaluated;
         evaluated += 1;
         let mut session = Session::new(cfg.clone());
         let mut snap = session.snapshot(&engine);
@@ -780,24 +1071,61 @@ fn main() {
                 format!("{prefix}{c_text}")
             }
         };
-        let top5_full: Vec<String> = snap
-            .candidates
+        let full_cands = filter_full_candidates(&snap.candidates, snap.active_key_count);
+        let pool_depth = args.top_k.max(5);
+        let eval_pool_full: Vec<String> = full_cands
             .iter()
-            .take(5)
+            .take(pool_depth)
             .map(|c| full_cand_text(&c.text))
             .collect();
-        let top1_raw = top5_full
+        let top1_raw = eval_pool_full
             .first()
             .cloned()
             .unwrap_or_else(|| prefix.to_string());
         let top1_cmp = strip_spaces(&top1_raw);
 
-        let (hit_rank, is_top1, is_top1_ci, is_top5, edit_dist) = evaluate_against_alternatives(
-            &alt_cmps,
-            prefix,
-            &top5_full,
-            &top1_cmp,
-        );
+        let (hit_rank, is_top1, is_top1_ci, is_top5, is_topk, edit_dist) =
+            evaluate_against_alternatives_pool(
+                &alt_cmps,
+                prefix,
+                &eval_pool_full,
+                &top1_cmp,
+                args.top_k,
+            );
+
+        if let Some(writer) = nbest_writer.as_mut() {
+            let nbest_cands = build_nbest_candidates(&full_cands, prefix, args.top_k);
+            let nbest_hit_rank = nbest_cands
+                .iter()
+                .position(|cand| {
+                    let cand_cmp = strip_spaces(&cand.text);
+                    alt_cmps.contains(&cand_cmp)
+                })
+                .map(|idx| idx + 1);
+            let rec = NbestRecord {
+                schema: "tiger_nbest_v1",
+                index: eval_idx,
+                category: &case.category,
+                expected: &norm_alts,
+                keystrokes: &keystrokes,
+                code_mode: args.code_mode.as_str(),
+                app_profile: app_profile_str,
+                stem2: args.stem2,
+                has_fivegram,
+                has_neural,
+                beam_width: cfg.beam_width,
+                freeze_horizon_keys: cfg.freeze_horizon_keys,
+                top_k: args.top_k,
+                committed_prefix: prefix,
+                hit_rank: nbest_hit_rank,
+                candidates: nbest_cands,
+            };
+            let json_line = serde_json::to_string(&rec).expect("serialize NbestRecord");
+            if let Err(e) = writeln!(writer, "{json_line}") {
+                eprintln!("failed writing --dump-nbest line: {e}");
+                std::process::exit(1);
+            }
+        }
 
         let char_len = target_cmp.chars().count();
         let key_len = keystrokes.chars().count();
@@ -818,6 +1146,9 @@ fn main() {
         }
         if is_top5 {
             top5_hits += 1;
+        }
+        if is_topk {
+            topk_hits += 1;
         }
 
         total_chars += char_len;
@@ -846,6 +1177,13 @@ fn main() {
         }
     }
 
+    if let Some(mut writer) = nbest_writer {
+        if let Err(e) = writer.flush() {
+            eprintln!("failed flushing --dump-nbest output: {e}");
+            std::process::exit(1);
+        }
+    }
+
     key_latencies_ns.sort_unstable();
     sent_latencies_ns.sort_unstable();
 
@@ -863,13 +1201,12 @@ fn main() {
         tag: args.tag.clone(),
         corpus: args.corpus_path.display().to_string(),
         code_mode: args.code_mode.as_str().to_string(),
-        app_profile: match args.app_profile {
-            AppProfile::General => "general",
-            AppProfile::Developer => "developer",
-        }
-        .to_string(),
+        app_profile: app_profile_str.to_string(),
         stem2: args.stem2,
-        has_fivegram: engine.has_fivegram(),
+        has_fivegram,
+        has_neural,
+        beam_width: cfg.beam_width,
+        freeze_horizon_keys: cfg.freeze_horizon_keys,
         total_loaded,
         evaluated,
         skipped_oov,
@@ -880,6 +1217,9 @@ fn main() {
         top1_case_insensitive_rate: top1_ci_case as f64 / n,
         top5_hits,
         top5_rate: top5_hits as f64 / n,
+        topk_k: args.top_k,
+        topk_hits,
+        topk_rate: topk_hits as f64 / n,
         total_chars,
         total_edit_distance,
         cer,
@@ -973,5 +1313,115 @@ mod tests {
         let (_, _, _, _, min_d) =
             evaluate_against_alternatives(&pair_cmps, "", &cands_miss, "制定了");
         assert_eq!(min_d, 1);
+    }
+
+    #[test]
+    fn test_cli_flags_and_nbest_decomposition() {
+        use tiger_types::SpanDebug;
+
+        // Default top_k is 5 without --dump-nbest, and 16 with --dump-nbest when --top-k omitted.
+        let a_default = Args::parse_from(Vec::<String>::new()).expect("default args");
+        assert_eq!(a_default.top_k, 5);
+        assert_eq!(a_default.beam_width, None);
+        assert_eq!(a_default.freeze_horizon, None);
+
+        let a_dump = Args::parse_from(vec![
+            "--dump-nbest".to_string(),
+            "/tmp/out.jsonl".to_string(),
+            "--beam-width".to_string(),
+            "128".to_string(),
+            "--freeze-horizon".to_string(),
+            "999".to_string(),
+        ])
+        .expect("dump args");
+        assert_eq!(a_dump.top_k, 16);
+        assert_eq!(a_dump.beam_width, Some(128));
+        assert_eq!(a_dump.freeze_horizon, Some(999));
+
+        let a_override = Args::parse_from(vec![
+            "--dump-nbest".to_string(),
+            "/tmp/out.jsonl".to_string(),
+            "--top-k".to_string(),
+            "8".to_string(),
+            "--neural".to_string(),
+            "/tmp/model.tgrnn".to_string(),
+            "--neural-alpha".to_string(),
+            "0.42".to_string(),
+            "--neural-gate".to_string(),
+            "2.5".to_string(),
+        ])
+        .expect("override top-k and neural flags");
+        assert_eq!(a_override.top_k, 8);
+        assert_eq!(a_override.neural_path, Some(PathBuf::from("/tmp/model.tgrnn")));
+        assert!(!a_override.no_neural);
+        assert_eq!(a_override.neural_alpha, Some(0.42));
+        assert_eq!(a_override.neural_gate, Some(2.5));
+
+        let a_no_neural = Args::parse_from(vec!["--no-neural".to_string()]).expect("no-neural");
+        assert!(a_no_neural.no_neural);
+        assert_eq!(a_no_neural.neural_path, None);
+
+        // Partial candidates (`consumed_keys < active_key_count`) are excluded; score decomposition sums to total_score.
+        let full_cand = CandidateView {
+            text: "测试".to_string(),
+            score: -8.35,
+            confidence: 0.8,
+            comment: None,
+            spans: vec![
+                SpanDebug {
+                    raw_code: "ko".to_string(),
+                    surface: "测".to_string(),
+                    kind: SpanKind::Primary2,
+                    dict_rank: 1,
+                    locked_rank: None,
+                    is_frozen: false,
+                    lm_score: -6.4,
+                    tier_delta: 0.0,
+                    rank_penalty: 0.0,
+                    cs_delta: 0.0,
+                    user_delta: 0.0,
+                    annotation: None,
+                    total_span_score: -4.8,
+                },
+                SpanDebug {
+                    raw_code: "sp".to_string(),
+                    surface: "试".to_string(),
+                    kind: SpanKind::IncompleteTail,
+                    dict_rank: 1,
+                    locked_rank: None,
+                    is_frozen: false,
+                    lm_score: -5.2,
+                    tier_delta: 0.0,
+                    rank_penalty: 0.0,
+                    cs_delta: 0.0,
+                    user_delta: 0.0,
+                    annotation: None,
+                    total_span_score: -3.6,
+                },
+            ],
+            consumed_keys: 4,
+        };
+        let partial_cand = CandidateView {
+            text: "测".to_string(),
+            score: -9.35,
+            confidence: 0.0,
+            comment: Some("前段上屏".to_string()),
+            spans: vec![full_cand.spans[0].clone()],
+            consumed_keys: 2,
+        };
+        let raw_cands = vec![full_cand, partial_cand];
+        let filtered = filter_full_candidates(&raw_cands, 4);
+        assert_eq!(filtered.len(), 1);
+
+        let nbest = build_nbest_candidates(&filtered, "已", 16);
+        assert_eq!(nbest.len(), 1);
+        assert_eq!(nbest[0].rank, 1);
+        assert_eq!(nbest[0].text, "已测试");
+        assert!(nbest[0].has_incomplete_tail);
+        assert_eq!(
+            nbest[0].span_kinds,
+            vec![SpanKind::Primary2, SpanKind::IncompleteTail]
+        );
+        assert!(((nbest[0].lm_score + nbest[0].channel_score) - nbest[0].total_score).abs() < 1e-12);
     }
 }
