@@ -653,6 +653,31 @@ impl TigerDict {
         1
     }
 
+    /// Collect active 2-letter cruise codes `(code_bytes, dict_rank, kind)` per character
+    /// up to `max_rank` for 2code 4-key compound lattice bridge indexing.
+    pub(crate) fn collect_char_2codes(
+        &self,
+        max_rank: usize,
+    ) -> HashMap<char, Vec<([u8; 2], u16, SpanKind)>> {
+        let mut out: HashMap<char, Vec<([u8; 2], u16, SpanKind)>> = HashMap::new();
+        for code in self.by_code.keys() {
+            if code.len() != 2 {
+                continue;
+            }
+            let b = code.as_bytes();
+            let code2 = [b[0], b[1]];
+            for (dict_rank, entry) in self.active_entries(code, false).take(max_rank) {
+                if dict_rank > u16::MAX as usize {
+                    break;
+                }
+                out.entry(entry.ch)
+                    .or_default()
+                    .push((code2, dict_rank as u16, entry.kind));
+            }
+        }
+        out
+    }
+
     pub fn best_prefix_completion(&self, prefix: &str) -> Option<PrefixCompletion> {
         self.prefix_map.get(prefix).copied()
     }

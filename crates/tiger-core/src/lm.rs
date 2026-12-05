@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use tiger_types::SpanKind;
 use crate::dict::TigerDict;
 pub use crate::fivegram::FivegramProbCache;
 use crate::fivegram::{FivegramLm, EOS_CP};
@@ -141,6 +142,20 @@ pub(crate) struct ZhStepBreakdown {
     pub hist_depth: u8,
 }
 
+const COMPOUND2_MIN_W: f64 = 1.05;
+const COMPOUND2_MAX_PER_KEY: usize = 6;
+const COMPOUND2_MAX_SLOT_RANK: usize = 36;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Compound2Entry {
+    pub c1: char,
+    pub c2: char,
+    pub kind1: SpanKind,
+    pub dict_rank1: u16,
+    pub kind2: SpanKind,
+    pub dict_rank2: u16,
+}
+
 pub struct ZhLm {
     char_meta: HashMap<char, CharLmMeta>,
     has_kn_meta: bool,
@@ -149,6 +164,7 @@ pub struct ZhLm {
     words_short: HashMap<[char; 5], f64>,
     pair_cohesion: HashMap<(char, char), f32>,
     max_pair_cohesion_first: HashMap<char, f32>,
+    compound2_index: HashMap<[u8; 4], Box<[Compound2Entry]>>,
     x_left: HashMap<char, f64>,
     x_right: HashMap<char, f64>,
     pub fivegram: Option<FivegramLm>,
@@ -299,6 +315,7 @@ impl ZhLm {
             words_short,
             pair_cohesion: HashMap::new(),
             max_pair_cohesion_first: HashMap::new(),
+            compound2_index: HashMap::new(),
             x_left,
             x_right,
             fivegram: None,
@@ -370,6 +387,7 @@ impl ZhLm {
             words_short,
             pair_cohesion: HashMap::new(),
             max_pair_cohesion_first: HashMap::new(),
+            compound2_index: HashMap::new(),
             x_left,
             x_right,
             fivegram: None,
@@ -446,6 +464,88 @@ impl ZhLm {
     #[allow(dead_code)]
     pub(crate) fn pair_cohesion(&self, c1: char, c2: char) -> f32 {
         self.pair_cohesion.get(&(c1, c2)).copied().unwrap_or(0.0)
+    }
+
+    /// Build 4-key (`2+2`) compound lattice bridge index for `2code` cruise mode.
+    /// Indexes 2-char CJK words (`W >= 1.05`) where at least one char has 2-code `dict_rank >= 3`,
+    /// retaining up to top 6 compounds per 4-byte ASCII key sorted descending by `w + 0.25 * (u(c1) + u(c2))`.
+    pub(crate) fn build_compound2_index(&mut self, dict: &TigerDict) {
+        self.compound2_index.clear();
+        let char_2codes = dict.collect_char_2codes(COMPOUND2_MAX_SLOT_RANK);
+        if char_2codes.is_empty() {
+            return;
+        }
+
+        let mut buckets: HashMap<[u8; 4], Vec<(f64, Compound2Entry)>> = HashMap::new();
+        for (&key, &w) in &self.words_short {
+            if w < COMPOUND2_MIN_W || key[0] == '\0' || key[1] == '\0' || key[2] != '\0' {
+                continue;
+            }
+            let c1 = key[0];
+            let c2 = key[1];
+            if !is_cjk_char(c1) || !is_cjk_char(c2) {
+                continue;
+            }
+            let (Some(codes1), Some(codes2)) = (char_2codes.get(&c1), char_2codes.get(&c2)) else {
+                continue;
+            };
+            let u1 = self.unigram_ln_prob(c1, dict);
+            let u2 = self.unigram_ln_prob(c2, dict);
+            let priority = w + 0.25 * (u1 + u2);
+
+            for &(code1, rank1, kind1) in codes1 {
+                for &(code2, rank2, kind2) in codes2 {
+                    if rank1 <= 2 && rank2 <= 2 {
+                        continue;
+                    }
+                    let key4 = [code1[0], code1[1], code2[0], code2[1]];
+                    buckets.entry(key4).or_default().push((
+                        priority,
+                        Compound2Entry {
+                            c1,
+                            c2,
+                            kind1,
+                            dict_rank1: rank1,
+                            kind2,
+                            dict_rank2: rank2,
+                        },
+                    ));
+                }
+            }
+        }
+
+        self.compound2_index.reserve(buckets.len());
+        for (key4, mut list) in buckets {
+            list.sort_by(|(pa, a), (pb, b)| {
+                pb.total_cmp(pa)
+                    .then_with(|| a.c1.cmp(&b.c1))
+                    .then_with(|| a.c2.cmp(&b.c2))
+                    .then_with(|| a.dict_rank1.cmp(&b.dict_rank1))
+                    .then_with(|| a.dict_rank2.cmp(&b.dict_rank2))
+            });
+            let mut kept: Vec<Compound2Entry> =
+                Vec::with_capacity(list.len().min(COMPOUND2_MAX_PER_KEY));
+            for (_, entry) in list {
+                if kept.iter().any(|e| e.c1 == entry.c1 && e.c2 == entry.c2) {
+                    continue;
+                }
+                kept.push(entry);
+                if kept.len() >= COMPOUND2_MAX_PER_KEY {
+                    break;
+                }
+            }
+            if !kept.is_empty() {
+                self.compound2_index.insert(key4, kept.into_boxed_slice());
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lookup_compound2(&self, key4: [u8; 4]) -> &[Compound2Entry] {
+        self.compound2_index
+            .get(&key4)
+            .map(|b| &**b)
+            .unwrap_or(&[])
     }
 
     pub fn set_fivegram(&mut self, fg: FivegramLm) {
@@ -1680,5 +1780,59 @@ W\t微弱词\t1.20
         assert!((lm.pair_cohesion('微', '弱') - (0.78 * 1.20) as f32).abs() < 1e-5);
         assert_eq!(lm.pair_cohesion('弱', '词'), 0.0);
         assert_eq!(lm.max_pair_cohesion('弱'), 0.0);
+    }
+
+    #[test]
+    fn test_compound2_index_thresholds_rank_filter_and_top6_cap() {
+        // Bucket `aa`: 10 chars at ranks #1..#10; bucket `bb`: 2 chars at ranks #1..#2.
+        let mut yaml = String::from("...\n");
+        let mut lm_tsv = String::new();
+        let a_chars: Vec<char> = (0..10u32)
+            .map(|i| char::from_u32(0x5400 + i).expect("valid cjk"))
+            .collect();
+        let b_chars: Vec<char> = (0..2u32)
+            .map(|i| char::from_u32(0x5500 + i).expect("valid cjk"))
+            .collect();
+        for (i, &c) in a_chars.iter().enumerate() {
+            let w = 1_000_000u64 - (i as u64) * 50_000;
+            yaml.push_str(&format!("{c}\t{w}\taa\n"));
+            lm_tsv.push_str(&format!("U\t{c}\t-5.0\n"));
+        }
+        for (i, &c) in b_chars.iter().enumerate() {
+            let w = 1_000_000u64 - (i as u64) * 50_000;
+            yaml.push_str(&format!("{c}\t{w}\tbb\n"));
+            lm_tsv.push_str(&format!("U\t{c}\t-5.0\n"));
+        }
+        // Rank #1 + #1 (both <= 2): MUST be skipped even with high W.
+        lm_tsv.push_str(&format!("W\t{}{}\t2.50\n", a_chars[0], b_chars[0]));
+        // Rank #3 + #1 with W = 1.00 (< 1.05): MUST be skipped.
+        lm_tsv.push_str(&format!("W\t{}{}\t1.00\n", a_chars[2], b_chars[0]));
+        // 8 valid compounds (ranks #3..#10 paired with b_chars[0]) with ascending W in 1.10..=1.80:
+        // top 6 (indices 4..10 -> a_chars[9] down to a_chars[4]) must be retained in descending order.
+        for i in 2..10usize {
+            let w = 1.10 + ((i - 2) as f64) * 0.10;
+            if i == 2 {
+                // Skip overwrite of a_chars[2]+b_chars[0] (stays 1.00); pair with b_chars[1] instead.
+                lm_tsv.push_str(&format!("W\t{}{}\t{w:.2}\n", a_chars[i], b_chars[1]));
+            } else {
+                lm_tsv.push_str(&format!("W\t{}{}\t{w:.2}\n", a_chars[i], b_chars[0]));
+            }
+        }
+
+        let dict = TigerDict::from_yaml(&yaml).expect("dict");
+        let mut lm = ZhLm::from_tsv(&lm_tsv);
+        lm.build_compound2_index(&dict);
+
+        let entries = lm.lookup_compound2(*b"aabb");
+        assert_eq!(entries.len(), 6, "expected top-6 cap per 4-key bucket");
+        // Highest priority is a_chars[9] (W=1.80, rank=10), down to a_chars[4] (W=1.30, rank=5).
+        assert_eq!(entries[0].c1, a_chars[9]);
+        assert_eq!(entries[0].c2, b_chars[0]);
+        assert_eq!(entries[0].dict_rank1, 10);
+        assert_eq!(entries[0].dict_rank2, 1);
+        assert_eq!(entries[5].c1, a_chars[4]);
+        assert_eq!(entries[5].dict_rank1, 5);
+        // Confirm rank<=2 pair (a_chars[0], b_chars[0]) and low-W pair (a_chars[2], b_chars[0]) excluded.
+        assert!(entries.iter().all(|e| e.c1 != a_chars[0] && e.c1 != a_chars[2]));
     }
 }

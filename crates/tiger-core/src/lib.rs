@@ -212,10 +212,11 @@ impl Engine {
     fn assemble(
         dict: TigerDict,
         lexicon: EnglishLexicon,
-        lm: ZhLm,
+        mut lm: ZhLm,
         companion: Arc<CompanionAssets>,
         store: Arc<UserStore>,
     ) -> Self {
+        lm.build_compound2_index(&dict);
         let stats = EngineStats {
             tiger_char_count: dict.char_count,
             tiger_code_entries: dict.code_entries,

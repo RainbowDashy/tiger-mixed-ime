@@ -66,6 +66,18 @@ enum EdgePayload {
         tier_delta: f64,
         rank_penalty: f64,
     },
+    ZhCompound2 {
+        c1: char,
+        kind1: SpanKind,
+        rank1: usize,
+        tier_delta1: f64,
+        rank_pen1: f64,
+        c2: char,
+        kind2: SpanKind,
+        rank2: usize,
+        tier_delta2: f64,
+        rank_pen2: f64,
+    },
     En {
         lm_base: f64,
         cs_base: f64,
@@ -2201,6 +2213,64 @@ fn populate_dual_edges(
                 }
             }
 
+            // 4. Zero-distortion 4-key (`2+2`) compound lattice bridges in `2code` mode:
+            // rescues mid-sentence 2-char compounds whose first char ranks #3..#36 from `pos+2`
+            // beam pruning with bit-identical scores and `path_hash` to stepping `c1` then `c2`.
+            if config.enable_1jian_stem2 && slen == 4 && lock_at_end.is_none() {
+                let bytes = slice.as_bytes();
+                let key4 = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                let compounds = lm.lookup_compound2(key4);
+                if !compounds.is_empty() {
+                    let rank_scale = if has_fivegram { 0.05 } else { 0.06 };
+                    let nin_pen = if has_fivegram { -3.60 } else { -2.40 };
+                    let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
+                    for comp in compounds {
+                        let r1 = comp.dict_rank1 as usize;
+                        let r2 = comp.dict_rank2 as usize;
+                        if r1 > slot_caps.0 || r2 > slot_caps.0 {
+                            continue;
+                        }
+                        let tier_delta1 = if comp.c1 == '您' { nin_pen } else { 0.0 };
+                        let tier_delta2 = if comp.c2 == '您' { nin_pen } else { 0.0 };
+                        let rank_pen1 = -rank_scale * config.rank_penalty_beta * (r1 as f64).ln();
+                        let rank_pen2 = -rank_scale * config.rank_penalty_beta * (r2 as f64).ln();
+                        let mut surface = String::with_capacity(8);
+                        surface.push(comp.c1);
+                        surface.push(comp.c2);
+                        let intrinsic = dict.fallback_unigram_ln_prob(comp.c1)
+                            + dict.fallback_unigram_ln_prob(comp.c2)
+                            + tier_delta1
+                            + tier_delta2
+                            + rank_pen1
+                            + rank_pen2
+                            + 2.0 * char_rew;
+                        slot_candidates.push(CandidateEdge {
+                            raw_start: base_offset + start,
+                            raw_end: base_offset + end,
+                            raw_code: slice.to_string(),
+                            surface,
+                            kind: comp.kind1,
+                            dict_rank: r1,
+                            locked_rank: None,
+                            intrinsic_score: intrinsic,
+                            annotation: None,
+                            payload: EdgePayload::ZhCompound2 {
+                                c1: comp.c1,
+                                kind1: comp.kind1,
+                                rank1: r1,
+                                tier_delta1,
+                                rank_pen1,
+                                c2: comp.c2,
+                                kind2: comp.kind2,
+                                rank2: r2,
+                                tier_delta2,
+                                rank_pen2,
+                            },
+                        });
+                    }
+                }
+            }
+
             if !slot_candidates.is_empty() {
                 by_end[end].push((start, slot_candidates));
             }
@@ -2777,13 +2847,32 @@ fn run_beam_dp(
                 eos_pure_lm = 0.65 * eos_lp;
                 adj_score += eos_pure_lm;
             }
-            if chain_buf.len() >= 2 {
+            if node.span_count >= 2 {
                 for i in 0..chain_buf.len() {
                     let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);
                     if edge.locked_rank.is_some() {
                         continue;
                     }
-                    if matches!(
+                    let left_zh = if i > 0 {
+                        edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
+                            .surface
+                            .chars()
+                            .last()
+                            .filter(|&c| is_cjk_char(c))
+                    } else {
+                        None
+                    };
+                    let right_zh = chain_buf.get(i + 1).and_then(|rn| {
+                        edge_for_node(rn, edges_by_start, tail_edges_by_start)
+                            .surface
+                            .chars()
+                            .next()
+                            .filter(|&c| is_cjk_char(c))
+                    });
+                    if let EdgePayload::ZhCompound2 { c1, c2, .. } = &edge.payload {
+                        adj_score -= lm.char_isolation_penalty_5g(*c1, left_zh, Some(*c2));
+                        adj_score -= lm.char_isolation_penalty_5g(*c2, Some(*c1), right_zh);
+                    } else if matches!(
                         edge.kind,
                         SpanKind::Primary2
                             | SpanKind::Stem2
@@ -2793,27 +2882,11 @@ fn run_beam_dp(
                             | SpanKind::Redundant4
                     ) {
                         let ch = edge.surface.chars().next().unwrap_or('\0');
-                        let left_zh = if i > 0 {
-                            edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
-                                .surface
-                                .chars()
-                                .last()
-                                .filter(|&c| is_cjk_char(c))
-                        } else {
-                            None
-                        };
-                        let right_zh = chain_buf.get(i + 1).and_then(|rn| {
-                            edge_for_node(rn, edges_by_start, tail_edges_by_start)
-                                .surface
-                                .chars()
-                                .next()
-                                .filter(|&c| is_cjk_char(c))
-                        });
                         adj_score -= lm.char_isolation_penalty_5g(ch, left_zh, right_zh);
                     }
                 }
             }
-        } else if chain_buf.len() >= 2 {
+        } else if node.span_count >= 2 {
             let ends_unlocked_complete_zh = chain_buf.last().is_some_and(|n| {
                 let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
                 edge.kind != SpanKind::IncompleteTail && edge.locked_rank.is_none()
@@ -2824,45 +2897,52 @@ fn run_beam_dp(
                     adj_score += eos_pure_lm;
                 }
             }
-            let mut zh_run: Vec<char> = Vec::with_capacity(chain_buf.len());
+            let mut zh_run: Vec<char> = Vec::with_capacity(node.span_count as usize);
             for i in 0..chain_buf.len() {
                 let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);
-                let is_zh_span = matches!(
-                    edge.kind,
-                    SpanKind::Primary2
-                        | SpanKind::Stem2
-                        | SpanKind::Primary3
-                        | SpanKind::Primary4
-                        | SpanKind::Redundant3
-                        | SpanKind::Redundant4
-                );
-                if is_zh_span && edge.locked_rank.is_none() {
-                    let ch = edge.surface.chars().next().unwrap_or('\0');
-                    if is_cjk_char(ch) {
-                        zh_run.push(ch);
-                        let left_zh = if i > 0 {
-                            edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
-                                .surface
-                                .chars()
-                                .last()
-                                .filter(|&c| is_cjk_char(c))
-                        } else {
-                            None
-                        };
-                        let right_zh = chain_buf.get(i + 1).and_then(|rn| {
-                            edge_for_node(rn, edges_by_start, tail_edges_by_start)
-                                .surface
-                                .chars()
-                                .next()
-                                .filter(|&c| is_cjk_char(c))
-                        });
-                        adj_score -= lm.char_isolation_penalty_3g(left_zh, ch, right_zh, dict);
-                    }
+                let left_zh = if i > 0 {
+                    edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start)
+                        .surface
+                        .chars()
+                        .last()
+                        .filter(|&c| is_cjk_char(c))
                 } else {
-                    if zh_run.len() >= 3 {
-                        adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+                    None
+                };
+                let right_zh = chain_buf.get(i + 1).and_then(|rn| {
+                    edge_for_node(rn, edges_by_start, tail_edges_by_start)
+                        .surface
+                        .chars()
+                        .next()
+                        .filter(|&c| is_cjk_char(c))
+                });
+                if let EdgePayload::ZhCompound2 { c1, c2, .. } = &edge.payload {
+                    zh_run.push(*c1);
+                    zh_run.push(*c2);
+                    adj_score -= lm.char_isolation_penalty_3g(left_zh, *c1, Some(*c2), dict);
+                    adj_score -= lm.char_isolation_penalty_3g(Some(*c1), *c2, right_zh, dict);
+                } else {
+                    let is_zh_span = matches!(
+                        edge.kind,
+                        SpanKind::Primary2
+                            | SpanKind::Stem2
+                            | SpanKind::Primary3
+                            | SpanKind::Primary4
+                            | SpanKind::Redundant3
+                            | SpanKind::Redundant4
+                    );
+                    if is_zh_span && edge.locked_rank.is_none() {
+                        let ch = edge.surface.chars().next().unwrap_or('\0');
+                        if is_cjk_char(ch) {
+                            zh_run.push(ch);
+                            adj_score -= lm.char_isolation_penalty_3g(left_zh, ch, right_zh, dict);
+                        }
+                    } else {
+                        if zh_run.len() >= 3 {
+                            adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+                        }
+                        zh_run.clear();
                     }
-                    zh_run.clear();
                 }
             }
             if zh_run.len() >= 3 {
@@ -2928,13 +3008,14 @@ fn run_beam_dp(
         let best_score = scored_finals[0].0;
         let mut best_chain: Vec<ArenaNode> = Vec::with_capacity(16);
         collect_node_chain(&final_nodes[scored_finals[0].3], &arena, &mut best_chain);
+        let mut best_spans: Vec<LogicalSpan<'_>> = Vec::with_capacity(best_chain.len() * 2);
+        expand_chain_logical_spans(&best_chain, edges_by_start, tail_edges_by_start, &mut best_spans);
 
         let mut limit_spans = 0usize;
-        for best_node in &best_chain {
-            let best_edge = edge_for_node(best_node, edges_by_start, tail_edges_by_start);
-            if best_edge.raw_end > horizon
+        for best_sp in &best_spans {
+            if best_sp.raw_end > horizon
                 || matches!(
-                    best_edge.kind,
+                    best_sp.kind,
                     SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
                 )
             {
@@ -2947,13 +3028,12 @@ fn run_beam_dp(
             Vec::new()
         } else {
             let mut min_frozen_spans = 0usize;
-            for best_node in &best_chain[..limit_spans] {
-                let best_edge = edge_for_node(best_node, edges_by_start, tail_edges_by_start);
+            for best_sp in &best_spans[..limit_spans] {
                 let already = frozen.iter().any(|fc| {
-                    fc.raw_start == best_edge.raw_start
-                        && fc.raw_end == best_edge.raw_end
-                        && fc.surface == best_edge.surface
-                        && fc.kind == best_edge.kind
+                    fc.raw_start == best_sp.raw_start
+                        && fc.raw_end == best_sp.raw_end
+                        && best_sp.surface.eq_str(&fc.surface)
+                        && fc.kind == best_sp.kind
                 });
                 if already {
                     min_frozen_spans += 1;
@@ -2995,6 +3075,7 @@ fn run_beam_dp(
             };
             if agreed_len > min_frozen_spans {
                 let base_freeze_gap = if has_fg || lm.has_neural() { 4.5 } else { 3.0 };
+                let mut cand_spans: Vec<LogicalSpan<'_>> = Vec::with_capacity(agreed_len + 4);
                 for (rank_idx, &(cand_score, _, _, idx)) in scored_finals.iter().enumerate().skip(1)
                 {
                     let gap = best_score - cand_score;
@@ -3007,17 +3088,20 @@ fn run_beam_dp(
                         continue;
                     }
                     collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
+                    expand_chain_logical_spans(
+                        &chain_buf,
+                        edges_by_start,
+                        tail_edges_by_start,
+                        &mut cand_spans,
+                    );
                     let mut prefix_eq = min_frozen_spans;
                     for span_idx in min_frozen_spans..agreed_len {
-                        let best_edge =
-                            edge_for_node(&best_chain[span_idx], edges_by_start, tail_edges_by_start);
-                        let same = chain_buf.get(span_idx).is_some_and(|other_node| {
-                            let other_edge =
-                                edge_for_node(other_node, edges_by_start, tail_edges_by_start);
-                            other_edge.raw_start == best_edge.raw_start
-                                && other_edge.raw_end == best_edge.raw_end
-                                && other_edge.surface == best_edge.surface
-                                && other_edge.kind == best_edge.kind
+                        let best_sp = &best_spans[span_idx];
+                        let same = cand_spans.get(span_idx).is_some_and(|other_sp| {
+                            other_sp.raw_start == best_sp.raw_start
+                                && other_sp.raw_end == best_sp.raw_end
+                                && other_sp.surface.eq_other(&best_sp.surface)
+                                && other_sp.kind == best_sp.kind
                         });
                         if same {
                             prefix_eq = span_idx + 1;
@@ -3033,13 +3117,12 @@ fn run_beam_dp(
             }
 
             let mut out = Vec::with_capacity(agreed_len);
-            for best_node in &best_chain[..agreed_len] {
-                let best_edge = edge_for_node(best_node, edges_by_start, tail_edges_by_start);
+            for best_sp in &best_spans[..agreed_len] {
                 out.push(FrozenConstraint {
-                    raw_start: best_edge.raw_start,
-                    raw_end: best_edge.raw_end,
-                    surface: best_edge.surface.clone(),
-                    kind: best_edge.kind,
+                    raw_start: best_sp.raw_start,
+                    raw_end: best_sp.raw_end,
+                    surface: best_sp.surface.into_string(),
+                    kind: best_sp.kind,
                 });
             }
             out
@@ -3066,7 +3149,20 @@ fn run_beam_dp(
                 chain_buf.iter().map(|n| n.step_pure_lm).sum::<f64>() + eos_pure_lm;
             let user_score: f64 =
                 chain_buf.iter().map(|n| n.user_delta).sum::<f64>() + cache_bonus;
-            let spans = materialize_spans(&chain_buf, edges_by_start, tail_edges_by_start);
+            let spans = materialize_spans(
+                &chain_buf,
+                &arena,
+                edges_by_start,
+                tail_edges_by_start,
+                history_last_cjk,
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                prob_cache.as_deref_mut(),
+            );
             unique_hyps.push(BeamHyp {
                 score: adj_score,
                 pure_lm1_score,
@@ -3101,14 +3197,225 @@ fn collect_node_chain(end_node: &ArenaNode, arena: &[ArenaNode], out: &mut Vec<A
     out.reverse();
 }
 
+#[derive(Clone, Copy)]
+enum LogicalSurface<'a> {
+    Char(char),
+    Str(&'a str),
+}
+
+impl<'a> LogicalSurface<'a> {
+    #[inline]
+    fn eq_str(&self, s: &str) -> bool {
+        match *self {
+            Self::Char(c) => {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf) == s
+            }
+            Self::Str(st) => st == s,
+        }
+    }
+
+    #[inline]
+    fn eq_other(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Char(a), Self::Char(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Char(c), Self::Str(s)) | (Self::Str(s), Self::Char(c)) => {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf) == s
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Char(c) => c.to_string(),
+            Self::Str(s) => s.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LogicalSpan<'a> {
+    raw_start: usize,
+    raw_end: usize,
+    surface: LogicalSurface<'a>,
+    kind: SpanKind,
+}
+
+fn expand_chain_logical_spans<'a>(
+    chain: &[ArenaNode],
+    edges_by_start: &'a [Vec<CandidateEdge>],
+    tail_edges_by_start: &'a [Vec<CandidateEdge>],
+    out: &mut Vec<LogicalSpan<'a>>,
+) {
+    out.clear();
+    for node in chain {
+        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        if let EdgePayload::ZhCompound2 {
+            c1,
+            kind1,
+            c2,
+            kind2,
+            ..
+        } = &edge.payload
+        {
+            out.push(LogicalSpan {
+                raw_start: edge.raw_start,
+                raw_end: edge.raw_start + 2,
+                surface: LogicalSurface::Char(*c1),
+                kind: *kind1,
+            });
+            out.push(LogicalSpan {
+                raw_start: edge.raw_start + 2,
+                raw_end: edge.raw_end,
+                surface: LogicalSurface::Char(*c2),
+                kind: *kind2,
+            });
+        } else {
+            out.push(LogicalSpan {
+                raw_start: edge.raw_start,
+                raw_end: edge.raw_end,
+                surface: LogicalSurface::Str(&edge.surface),
+                kind: edge.kind,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn materialize_spans(
     chain: &[ArenaNode],
+    arena: &[ArenaNode],
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
+    history_last_cjk: Option<char>,
+    now_secs: u64,
+    config: &DecodeConfig,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
+    mut prob_cache: Option<&mut FivegramProbCache>,
 ) -> Vec<SpanRangeDebug> {
     let mut spans = Vec::with_capacity(chain.len());
     for node in chain {
         let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        if let EdgePayload::ZhCompound2 {
+            c1,
+            kind1,
+            rank1,
+            tier_delta1,
+            rank_pen1,
+            c2,
+            kind2,
+            rank2,
+            tier_delta2,
+            rank_pen2,
+        } = &edge.payload
+        {
+            let prev_hyp = &arena[node.prev_node as usize];
+            let prev_cjk = match prev_hyp.tokens[1] {
+                ContextToken::Zh(c) => Some(c),
+                _ if node.edge_pos == 0 => history_last_cjk,
+                _ => None,
+            };
+            let mut s1_buf = [0u8; 4];
+            let s1 = c1.encode_utf8(&mut s1_buf);
+            let mut s2_buf = [0u8; 4];
+            let s2 = c2.encode_utf8(&mut s2_buf);
+            let code1 = &edge.raw_code[0..2];
+            let code2 = &edge.raw_code[2..4];
+
+            let step1 = eval_zh_step(
+                *c1,
+                code1,
+                s1,
+                *tier_delta1,
+                *rank_pen1,
+                true,
+                prev_hyp.tokens,
+                &prev_hyp.zh_tail,
+                prev_hyp.zh_tail_len,
+                &prev_hyp.fg_hist,
+                prev_hyp.fg_hist_len,
+                prev_cjk,
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                prob_cache.as_deref_mut(),
+            );
+            let step2 = eval_zh_step(
+                *c2,
+                code2,
+                s2,
+                *tier_delta2,
+                *rank_pen2,
+                true,
+                step1.next_tokens,
+                &step1.next_tail,
+                step1.next_tail_len,
+                &step1.next_fg,
+                step1.next_fg_len,
+                Some(*c1),
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                prob_cache.as_deref_mut(),
+            );
+
+            spans.push(SpanRangeDebug {
+                raw_start: edge.raw_start,
+                raw_end: edge.raw_start + 2,
+                matched_order: step1.matched_order,
+                hist_depth: step1.hist_depth,
+                matched_word_w: step1.matched_word_w,
+                debug: SpanDebug {
+                    raw_code: code1.to_string(),
+                    surface: s1.to_string(),
+                    kind: *kind1,
+                    dict_rank: *rank1,
+                    locked_rank: None,
+                    is_frozen: false,
+                    lm_score: step1.lm_score,
+                    tier_delta: *tier_delta1,
+                    rank_penalty: *rank_pen1,
+                    cs_delta: step1.cs_delta,
+                    user_delta: step1.user_delta,
+                    annotation: None,
+                    total_span_score: step1.total_span_score,
+                },
+            });
+            spans.push(SpanRangeDebug {
+                raw_start: edge.raw_start + 2,
+                raw_end: edge.raw_end,
+                matched_order: step2.matched_order,
+                hist_depth: step2.hist_depth,
+                matched_word_w: step2.matched_word_w,
+                debug: SpanDebug {
+                    raw_code: code2.to_string(),
+                    surface: s2.to_string(),
+                    kind: *kind2,
+                    dict_rank: *rank2,
+                    locked_rank: None,
+                    is_frozen: false,
+                    lm_score: step2.lm_score,
+                    tier_delta: *tier_delta2,
+                    rank_penalty: *rank_pen2,
+                    cs_delta: step2.cs_delta,
+                    user_delta: step2.user_delta,
+                    annotation: None,
+                    total_span_score: step2.total_span_score,
+                },
+            });
+            continue;
+        }
         let (tier_delta, rank_penalty) = match &edge.payload {
             EdgePayload::Zh {
                 tier_delta,
@@ -3144,6 +3451,32 @@ fn materialize_spans(
 }
 
 fn matches_frozen(edge: &CandidateEdge, frozen: &[FrozenConstraint], frozen_end: usize) -> bool {
+    if let EdgePayload::ZhCompound2 { c1, c2, .. } = &edge.payload {
+        let pos = edge.raw_start;
+        let mid = pos + 2;
+        if mid > frozen_end {
+            return false;
+        }
+        let mut s1_buf = [0u8; 4];
+        let s1: &str = c1.encode_utf8(&mut s1_buf);
+        let first_ok = frozen
+            .iter()
+            .any(|fc| fc.raw_start == pos && fc.raw_end == mid && fc.surface == s1);
+        if !first_ok {
+            return false;
+        }
+        if mid < frozen_end {
+            if edge.raw_end > frozen_end {
+                return false;
+            }
+            let mut s2_buf = [0u8; 4];
+            let s2: &str = c2.encode_utf8(&mut s2_buf);
+            return frozen
+                .iter()
+                .any(|fc| fc.raw_start == mid && fc.raw_end == edge.raw_end && fc.surface == s2);
+        }
+        return true;
+    }
     if edge.raw_end > frozen_end {
         return false;
     }
@@ -3165,6 +3498,123 @@ fn hash_span_step(mut h: u64, surface: &str, kind: SpanKind) -> u64 {
     h.wrapping_mul(0x100000001b3)
 }
 
+struct ZhStepEval {
+    lm_score: f64,
+    pure_lm: f64,
+    cs_delta: f64,
+    user_delta: f64,
+    total_span_score: f64,
+    matched_word_w: f32,
+    matched_order: u8,
+    hist_depth: u8,
+    next_tokens: [ContextToken; 2],
+    next_tail: [char; 4],
+    next_tail_len: u8,
+    next_fg: [u32; 4],
+    next_fg_len: u8,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_zh_step(
+    ch: char,
+    raw_code: &str,
+    surface: &str,
+    tier_delta: f64,
+    rank_penalty: f64,
+    apply_oov_guard: bool,
+    tokens: [ContextToken; 2],
+    zh_tail: &[char; 4],
+    zh_tail_len: u8,
+    fg_hist: &[u32; 4],
+    fg_hist_len: u8,
+    prev_cjk: Option<char>,
+    now_secs: u64,
+    config: &DecodeConfig,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    extras: &ExtraScoringContext<'_>,
+    prob_cache: Option<&mut FivegramProbCache>,
+) -> ZhStepEval {
+    let prev2 = tokens[0];
+    let prev1 = tokens[1];
+    let has_fg = lm.has_fivegram();
+    let bd = if has_fg {
+        let h_slice = &fg_hist[..fg_hist_len as usize];
+        if let Some(pc) = prob_cache {
+            lm.score_zh_5g_cached_detailed(
+                ch,
+                h_slice,
+                zh_tail,
+                zh_tail_len,
+                apply_oov_guard,
+                pc,
+            )
+        } else {
+            lm.score_zh_5g_detailed(ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard)
+        }
+    } else {
+        lm.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict)
+    };
+    let lm_score = bd.total;
+    let cs_delta = lm.cross_right_bonus(prev1, ch);
+    let char_rew = if has_fg { 2.05 } else { config.char_reward };
+    let mut user_delta = if config.enable_user_learning {
+        let mut d = config.user_learning_scale
+            * store.query_span_delta_at(prev_cjk, raw_code, surface, now_secs);
+        if let Some(pc) = prev_cjk {
+            d += config.user_learning_scale * store.query_bigram_bonus(pc, ch);
+        }
+        d
+    } else {
+        0.0
+    };
+    user_delta += extras.span_bonus(raw_code, surface)
+        + extras.zh_tail_entity_bonus(zh_tail, zh_tail_len, ch);
+    let total_span_score = lm_score + tier_delta + rank_penalty + cs_delta + char_rew + user_delta;
+
+    let mut next_tail = *zh_tail;
+    let next_tail_len = if (zh_tail_len as usize) < 4 {
+        next_tail[zh_tail_len as usize] = ch;
+        zh_tail_len + 1
+    } else {
+        next_tail[0] = next_tail[1];
+        next_tail[1] = next_tail[2];
+        next_tail[2] = next_tail[3];
+        next_tail[3] = ch;
+        4
+    };
+
+    let mut next_fg = *fg_hist;
+    let next_fg_len = if (fg_hist_len as usize) < 4 {
+        next_fg[fg_hist_len as usize] = ch as u32;
+        fg_hist_len + 1
+    } else {
+        next_fg[0] = next_fg[1];
+        next_fg[1] = next_fg[2];
+        next_fg[2] = next_fg[3];
+        next_fg[3] = ch as u32;
+        4
+    };
+
+    ZhStepEval {
+        lm_score,
+        pure_lm: bd.ngram_ln_prob,
+        cs_delta,
+        user_delta,
+        total_span_score,
+        matched_word_w: bd.matched_word_w as f32,
+        matched_order: bd.matched_order,
+        hist_depth: bd.hist_depth,
+        next_tokens: [prev1, ContextToken::Zh(ch)],
+        next_tail,
+        next_tail_len,
+        next_fg,
+        next_fg_len,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extend_node(
     hyp: &ArenaNode,
@@ -3184,8 +3634,6 @@ fn extend_node(
 ) -> ArenaNode {
     let prev2 = hyp.tokens[0];
     let prev1 = hyp.tokens[1];
-    let next_hash = hash_span_step(hyp.path_hash, &edge.surface, edge.kind);
-    let has_fg = lm.has_fivegram();
     let is_py_or_custom = matches!(edge.kind, SpanKind::PinyinLookup | SpanKind::CustomPhrase);
     let span_count = hyp.span_count.saturating_add(1);
 
@@ -3201,101 +3649,141 @@ fn extend_node(
             tier_delta,
             rank_penalty,
         } => {
-            let bd = if has_fg {
-                let h_slice = &hyp.fg_hist[..hyp.fg_hist_len as usize];
-                let apply_oov_guard = edge.locked_rank.is_none();
-                if let Some(pc) = prob_cache {
-                    lm.score_zh_5g_cached_detailed(
-                        *ch,
-                        h_slice,
-                        &hyp.zh_tail,
-                        hyp.zh_tail_len,
-                        apply_oov_guard,
-                        pc,
-                    )
-                } else {
-                    lm.score_zh_5g_detailed(
-                        *ch,
-                        h_slice,
-                        &hyp.zh_tail,
-                        hyp.zh_tail_len,
-                        apply_oov_guard,
-                    )
-                }
-            } else {
-                lm.score_zh_char_detailed(
-                    *ch,
-                    prev2,
-                    prev1,
-                    &hyp.zh_tail,
-                    hyp.zh_tail_len,
-                    dict,
-                )
-            };
-            let lm_score = bd.total;
-            let cs_delta = lm.cross_right_bonus(prev1, *ch);
-            let char_rew = if has_fg { 2.05 } else { config.char_reward };
-            let mut user_delta = if config.enable_user_learning {
-                let mut d = config.user_learning_scale
-                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs);
-                if let Some(pc) = prev_cjk {
-                    d += config.user_learning_scale * store.query_bigram_bonus(pc, *ch);
-                }
-                d
-            } else {
-                0.0
-            };
-            user_delta += extras.span_bonus(&edge.raw_code, &edge.surface)
-                + extras.zh_tail_entity_bonus(&hyp.zh_tail, hyp.zh_tail_len, *ch);
-            let total_span_score =
-                lm_score + *tier_delta + *rank_penalty + cs_delta + char_rew + user_delta;
-
-            let mut next_tail = hyp.zh_tail;
-            let next_tail_len = if (hyp.zh_tail_len as usize) < 4 {
-                next_tail[hyp.zh_tail_len as usize] = *ch;
-                hyp.zh_tail_len + 1
-            } else {
-                next_tail[0] = next_tail[1];
-                next_tail[1] = next_tail[2];
-                next_tail[2] = next_tail[3];
-                next_tail[3] = *ch;
-                4
-            };
-
-            let mut next_fg = hyp.fg_hist;
-            let next_fg_len = if (hyp.fg_hist_len as usize) < 4 {
-                next_fg[hyp.fg_hist_len as usize] = *ch as u32;
-                hyp.fg_hist_len + 1
-            } else {
-                next_fg[0] = next_fg[1];
-                next_fg[1] = next_fg[2];
-                next_fg[2] = next_fg[3];
-                next_fg[3] = *ch as u32;
-                4
-            };
+            let next_hash = hash_span_step(hyp.path_hash, &edge.surface, edge.kind);
+            let step = eval_zh_step(
+                *ch,
+                &edge.raw_code,
+                &edge.surface,
+                *tier_delta,
+                *rank_penalty,
+                edge.locked_rank.is_none(),
+                hyp.tokens,
+                &hyp.zh_tail,
+                hyp.zh_tail_len,
+                &hyp.fg_hist,
+                hyp.fg_hist_len,
+                prev_cjk,
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                prob_cache,
+            );
 
             ArenaNode {
-                score: hyp.score + total_span_score,
+                score: hyp.score + step.total_span_score,
                 path_hash: next_hash,
-                lm_score,
-                step_pure_lm: bd.ngram_ln_prob,
-                cs_delta,
-                user_delta,
-                total_span_score,
-                tokens: [prev1, ContextToken::Zh(*ch)],
-                zh_tail: next_tail,
-                fg_hist: next_fg,
+                lm_score: step.lm_score,
+                step_pure_lm: step.pure_lm,
+                cs_delta: step.cs_delta,
+                user_delta: step.user_delta,
+                total_span_score: step.total_span_score,
+                tokens: step.next_tokens,
+                zh_tail: step.next_tail,
+                fg_hist: step.next_fg,
                 prev_node,
                 edge_pos: pos as u32,
                 edge_idx,
-                step_word_w: bd.matched_word_w as f32,
+                step_word_w: step.matched_word_w,
                 span_count,
-                zh_tail_len: next_tail_len,
-                fg_hist_len: next_fg_len,
-                matched_order: bd.matched_order,
-                hist_depth: bd.hist_depth,
+                zh_tail_len: step.next_tail_len,
+                fg_hist_len: step.next_fg_len,
+                matched_order: step.matched_order,
+                hist_depth: step.hist_depth,
                 is_tail,
                 is_py_or_custom,
+            }
+        }
+        EdgePayload::ZhCompound2 {
+            c1,
+            kind1,
+            tier_delta1,
+            rank_pen1,
+            c2,
+            kind2,
+            tier_delta2,
+            rank_pen2,
+            ..
+        } => {
+            let mut s1_buf = [0u8; 4];
+            let s1 = c1.encode_utf8(&mut s1_buf);
+            let mut s2_buf = [0u8; 4];
+            let s2 = c2.encode_utf8(&mut s2_buf);
+            let code1 = &edge.raw_code[0..2];
+            let code2 = &edge.raw_code[2..4];
+
+            let mut pc = prob_cache;
+            let step1 = eval_zh_step(
+                *c1,
+                code1,
+                s1,
+                *tier_delta1,
+                *rank_pen1,
+                true,
+                hyp.tokens,
+                &hyp.zh_tail,
+                hyp.zh_tail_len,
+                &hyp.fg_hist,
+                hyp.fg_hist_len,
+                prev_cjk,
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                pc.as_deref_mut(),
+            );
+            let step2 = eval_zh_step(
+                *c2,
+                code2,
+                s2,
+                *tier_delta2,
+                *rank_pen2,
+                true,
+                step1.next_tokens,
+                &step1.next_tail,
+                step1.next_tail_len,
+                &step1.next_fg,
+                step1.next_fg_len,
+                Some(*c1),
+                now_secs,
+                config,
+                dict,
+                lm,
+                store,
+                extras,
+                pc,
+            );
+
+            let h1 = hash_span_step(hyp.path_hash, s1, *kind1);
+            let next_hash = hash_span_step(h1, s2, *kind2);
+            let mid_score = hyp.score + step1.total_span_score;
+
+            ArenaNode {
+                score: mid_score + step2.total_span_score,
+                path_hash: next_hash,
+                lm_score: step1.lm_score + step2.lm_score,
+                step_pure_lm: step1.pure_lm + step2.pure_lm,
+                cs_delta: step1.cs_delta + step2.cs_delta,
+                user_delta: step1.user_delta + step2.user_delta,
+                total_span_score: step1.total_span_score + step2.total_span_score,
+                tokens: step2.next_tokens,
+                zh_tail: step2.next_tail,
+                fg_hist: step2.next_fg,
+                prev_node,
+                edge_pos: pos as u32,
+                edge_idx,
+                step_word_w: step2.matched_word_w,
+                span_count: hyp.span_count.saturating_add(2),
+                zh_tail_len: step2.next_tail_len,
+                fg_hist_len: step2.next_fg_len,
+                matched_order: step2.matched_order,
+                hist_depth: step2.hist_depth,
+                is_tail,
+                is_py_or_custom: false,
             }
         }
         EdgePayload::En {
@@ -3303,6 +3791,7 @@ fn extend_node(
             cs_base,
             char_reward_equiv,
         } => {
+            let next_hash = hash_span_step(hyp.path_hash, &edge.surface, edge.kind);
             let x_left = lm.cross_left_bonus(prev1);
             let lm_score = *lm_base;
             let cs_delta = *cs_base + x_left;
@@ -3354,6 +3843,7 @@ fn extend_node(
             lm_base,
             char_reward_equiv,
         } => {
+            let next_hash = hash_span_step(hyp.path_hash, &edge.surface, edge.kind);
             let first_ch = edge.surface.chars().next();
             let cs_delta = match first_ch {
                 Some(c) if is_cjk_char(c) => lm.cross_right_bonus(prev1, c),
@@ -3447,7 +3937,7 @@ fn extend_node(
         }
         EdgePayload::Tail { score } => ArenaNode {
             score: hyp.score + *score,
-            path_hash: next_hash,
+            path_hash: hash_span_step(hyp.path_hash, &edge.surface, edge.kind),
             lm_score: *score,
             step_pure_lm: 0.0,
             cs_delta: 0.0,
@@ -6322,5 +6812,259 @@ B\t我的\t-1.0\n\
         );
         assert!(!out_cancelled_2.telemetry.neural_escalated);
         assert_candidates_eq(&out_cancelled_2.candidates, &stage1_out.candidates);
+    }
+
+    #[test]
+    fn test_zh_compound2_zero_distortion_rescue_freeze_cache_parity_and_std_untouched() {
+        // Construct a 20-key 2code lattice (`aabbccddeeffgghhiijj`):
+        // - `pos = 0..8` (`aabbccdd`): 4×4 = 16 prefix paths with close scores (`aa` ×1, `bb` ×1, `cc` ×4, `dd` ×4).
+        // - `pos = 8..12` (`eeff`, past the pos<=8 early funnel so beam_width=64):
+        //     `ee` has 15 chars (`#1..#14` high unigram `-4.50..-4.76`; `#15` `仿` low unigram `-10.20`),
+        //     `ff` has `射` (`#1`, unigram `-10.00`) with strong `B(仿,射) = -0.10`, `W(仿,射) = 2.50`.
+        //   At `pos = 10` without `ZhCompound2`, 16×14 = 224 decoy paths fill all 64 beam slots and prune `仿`
+        //   (even after lookahead!). With `ZhCompound2`, `仿射` bridges `8..12` directly and wins `#1`
+        //   with bit-identical score (`< 1e-12`) to an unpruned (`beam_width = 512`) decode!
+        // - `pos = 12..16` (`gghh`): a second compound `低秩` (`低` at `#4`, `秩` at `#1`, `W = 2.10`).
+        // - `pos = 16..20` (`iijj`): unambiguous 2-code tail (`微`, `调`).
+        let mut yaml = String::from("...\n甲\t2000000\taa\n乙\t2000000\tbb\n");
+        let mut lm_tsv = String::from("U\t甲\t-4.50\nU\t乙\t-4.50\n");
+
+        let c_chars: Vec<char> = (0..4u32)
+            .map(|i| char::from_u32(0x5600 + i).expect("cjk"))
+            .collect();
+        let d_chars: Vec<char> = (0..4u32)
+            .map(|i| char::from_u32(0x5610 + i).expect("cjk"))
+            .collect();
+        for (i, &ch) in c_chars.iter().enumerate() {
+            yaml.push_str(&format!("{ch}\t{}\tcc\n", 2_000_000 - i * 20_000));
+            lm_tsv.push_str(&format!("U\t{ch}\t{:.2}\n", -4.50 - (i as f64) * 0.02));
+        }
+        for (i, &ch) in d_chars.iter().enumerate() {
+            yaml.push_str(&format!("{ch}\t{}\tdd\n", 2_000_000 - i * 20_000));
+            lm_tsv.push_str(&format!("U\t{ch}\t{:.2}\n", -4.50 - (i as f64) * 0.02));
+        }
+
+        // `ee`: 14 common decoys (#1..#14) + `仿` at exact rank #15.
+        for i in 0..14u32 {
+            let ch = char::from_u32(0x5620 + i).expect("cjk");
+            yaml.push_str(&format!("{ch}\t{}\tee\n", 2_000_000 - (i as usize) * 30_000));
+            lm_tsv.push_str(&format!("U\t{ch}\t{:.2}\n", -4.50 - (i as f64) * 0.02));
+        }
+        yaml.push_str("仿\t50000\tee\n");
+        lm_tsv.push_str("U\t仿\t-10.20\n");
+
+        // `ff`: `射` at rank #1.
+        yaml.push_str("射\t1500000\tff\n");
+        lm_tsv.push_str("U\t射\t-10.00\nB\t仿射\t-0.10\nW\t仿射\t2.50\n");
+
+        // `gg`: 3 decoys (#1..#3) + `低` at rank #4; `hh`: `秩` at rank #1.
+        for i in 0..3u32 {
+            let ch = char::from_u32(0x5640 + i).expect("cjk");
+            yaml.push_str(&format!("{ch}\t{}\tgg\n", 2_000_000 - (i as usize) * 30_000));
+            lm_tsv.push_str(&format!("U\t{ch}\t{:.2}\n", -4.60 - (i as f64) * 0.03));
+        }
+        yaml.push_str("低\t120000\tgg\n秩\t1200000\thh\n");
+        lm_tsv.push_str("U\t低\t-7.80\nU\t秩\t-8.50\nB\t低秩\t-0.30\nW\t低秩\t2.10\n");
+
+        // `ii`, `jj`: unambiguous tail `微调`.
+        yaml.push_str("微\t1500000\tii\n调\t1500000\tjj\n");
+        lm_tsv.push_str("U\t微\t-5.00\nU\t调\t-5.00\nB\t微调\t-0.80\nW\t微调\t2.12\n");
+
+        let dict = TigerDict::from_yaml(&yaml).expect("compound2 dict");
+        let lm_no_bridge = ZhLm::from_tsv(&lm_tsv);
+        let mut lm_with_bridge = ZhLm::from_tsv(&lm_tsv);
+        lm_with_bridge.build_compound2_index(&dict);
+
+        // Confirm `仿` is rank #15 on `ee` and `仿射` is indexed in `compound2_index`.
+        assert_eq!(dict.active_rank_of("ee", '仿', SpanKind::Primary2), 15);
+        assert!(
+            lm_with_bridge
+                .lookup_compound2(*b"eeff")
+                .iter()
+                .any(|e| e.c1 == '仿' && e.c2 == '射' && e.dict_rank1 == 15 && e.dict_rank2 == 1),
+            "expected 仿射 in compound2_index"
+        );
+
+        let expected12 = format!("甲乙{}{}仿射", c_chars[0], d_chars[0]);
+        let segs12 = [dual("aabbccddeeff")];
+
+        // 1. Without `ZhCompound2` under narrow beam (`beam_width = 4`, clamped to 64 in 2code):
+        //    `仿` is pruned at `pos = 10` (`BeamPruneMiss`!).
+        let mut fx_no_bridge = TestFixture::new();
+        fx_no_bridge.dict = TigerDict::from_yaml(&yaml).expect("dict");
+        fx_no_bridge.lm = lm_no_bridge;
+        fx_no_bridge.config.enable_1jian_stem2 = true;
+        fx_no_bridge.config.beam_width = 4;
+        let pruned_out = fx_no_bridge.decode(&segs12, None);
+        assert!(
+            !pruned_out.candidates.iter().any(|c| c.text == expected12),
+            "expected 仿射 to be beam-pruned without ZhCompound2, got {:?}",
+            pruned_out.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 2. Unpruned oracle without `ZhCompound2` (`beam_width = 512` > 240 paths): `仿射` wins `#1`.
+        fx_no_bridge.config.beam_width = 512;
+        let oracle_out = fx_no_bridge.decode(&segs12, None);
+        assert_eq!(oracle_out.candidates[0].text, expected12);
+
+        // 3. With `ZhCompound2` under narrow beam (`beam_width = 4`):
+        //    `仿射` is rescued to `#1` with EXACT (`< 1e-12`) score parity and two clean 2-key spans!
+        let mut fx_bridge = TestFixture::new();
+        fx_bridge.dict = TigerDict::from_yaml(&yaml).expect("dict");
+        fx_bridge.lm = lm_with_bridge;
+        fx_bridge.config.enable_1jian_stem2 = true;
+        fx_bridge.config.beam_width = 4;
+        let rescued_out = fx_bridge.decode(&segs12, None);
+        assert_eq!(rescued_out.candidates[0].text, expected12);
+        assert!(
+            (rescued_out.candidates[0].score - oracle_out.candidates[0].score).abs() < 1e-12,
+            "score parity violated: rescued={} vs oracle={}",
+            rescued_out.candidates[0].score,
+            oracle_out.candidates[0].score
+        );
+        assert_eq!(
+            rescued_out.candidates[0].spans.len(),
+            6,
+            "ZhCompound2 must reconstruct two clean 2-key spans"
+        );
+        for (idx, (sp_r, sp_o)) in rescued_out.candidates[0]
+            .spans
+            .iter()
+            .zip(oracle_out.candidates[0].spans.iter())
+            .enumerate()
+        {
+            assert_eq!(sp_r.raw_code, sp_o.raw_code, "span #{idx} raw_code");
+            assert_eq!(sp_r.surface, sp_o.surface, "span #{idx} surface");
+            assert_eq!(sp_r.kind, sp_o.kind, "span #{idx} kind");
+            assert_eq!(sp_r.dict_rank, sp_o.dict_rank, "span #{idx} dict_rank");
+            assert!((sp_r.lm_score - sp_o.lm_score).abs() < 1e-12, "span #{idx} lm_score");
+            assert!((sp_r.tier_delta - sp_o.tier_delta).abs() < 1e-12, "span #{idx} tier_delta");
+            assert!(
+                (sp_r.rank_penalty - sp_o.rank_penalty).abs() < 1e-12,
+                "span #{idx} rank_penalty"
+            );
+            assert!(
+                (sp_r.total_span_score - sp_o.total_span_score).abs() < 1e-12,
+                "span #{idx} total_span_score"
+            );
+        }
+        assert_eq!(rescued_out.candidates[0].spans[4].raw_code, "ee");
+        assert_eq!(rescued_out.candidates[0].spans[4].surface, "仿");
+        assert_eq!(rescued_out.candidates[0].spans[4].dict_rank, 15);
+        assert_eq!(rescued_out.candidates[0].spans[5].raw_code, "ff");
+        assert_eq!(rescued_out.candidates[0].spans[5].surface, "射");
+        assert_eq!(rescued_out.candidates[0].spans[5].dict_rank, 1);
+
+        // 4. Freeze-horizon transparency across a `ZhCompound2` bridge (both half-frozen at pos=10 and full-frozen at pos=12):
+        let extras = ExtraScoringContext::default();
+        let half_frozen = vec![
+            FrozenConstraint { raw_start: 0, raw_end: 2, surface: "甲".into(), kind: SpanKind::Primary2 },
+            FrozenConstraint { raw_start: 2, raw_end: 4, surface: "乙".into(), kind: SpanKind::Primary2 },
+            FrozenConstraint { raw_start: 4, raw_end: 6, surface: c_chars[0].to_string(), kind: SpanKind::Primary2 },
+            FrozenConstraint { raw_start: 6, raw_end: 8, surface: d_chars[0].to_string(), kind: SpanKind::Primary2 },
+            FrozenConstraint { raw_start: 8, raw_end: 10, surface: "仿".into(), kind: SpanKind::Primary2 },
+        ];
+        let out_half_frozen = decode_lattice_with_extras(
+            &segs12,
+            "",
+            &half_frozen,
+            &fx_bridge.config,
+            &fx_bridge.dict,
+            &fx_bridge.lexicon,
+            &fx_bridge.lm,
+            &fx_bridge.companion,
+            &fx_bridge.store,
+            &extras,
+            None,
+        );
+        assert_eq!(out_half_frozen.candidates[0].text, expected12);
+        assert!((out_half_frozen.candidates[0].score - oracle_out.candidates[0].score).abs() < 1e-12);
+
+        let mut full_frozen = half_frozen;
+        full_frozen.push(FrozenConstraint {
+            raw_start: 10,
+            raw_end: 12,
+            surface: "射".into(),
+            kind: SpanKind::Primary2,
+        });
+        let out_full_frozen = decode_lattice_with_extras(
+            &[dual("aabbccddeeffgghh")],
+            "",
+            &full_frozen,
+            &fx_bridge.config,
+            &fx_bridge.dict,
+            &fx_bridge.lexicon,
+            &fx_bridge.lm,
+            &fx_bridge.companion,
+            &fx_bridge.store,
+            &extras,
+            None,
+        );
+        assert_eq!(
+            out_full_frozen.candidates[0].text,
+            format!("{expected12}低秩")
+        );
+
+        // 5. `IncrementalDecodeCache` bit-identical parity across prefix lengths `1..=20` (append + backspace):
+        let full_keys = "aabbccddeeffgghhiijj";
+        let mut cache = IncrementalDecodeCache::new();
+        for len in 1..=20usize {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx_bridge.decode(&segs, Some(&mut cache));
+            let uncached = fx_bridge.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+        for len in (1..=19usize).rev() {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx_bridge.decode(&segs, Some(&mut cache));
+            let uncached = fx_bridge.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+        for len in [4usize, 8, 12, 16, 20, 14, 10, 6] {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx_bridge.decode(&segs, Some(&mut cache));
+            let uncached = fx_bridge.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+
+        // 6. `standard` mode (`!config.enable_1jian_stem2`) is 100% untouched:
+        //    no `ZhCompound2` edges are emitted, and outputs with vs without `compound2_index` are bit-identical!
+        fx_no_bridge.config.enable_1jian_stem2 = false;
+        fx_no_bridge.config.beam_width = 48;
+        fx_bridge.config.enable_1jian_stem2 = false;
+        fx_bridge.config.beam_width = 48;
+
+        let std_no_bridge = fx_no_bridge.decode(&[dual(full_keys)], None);
+        let std_with_bridge = fx_bridge.decode(&[dual(full_keys)], None);
+        assert_candidates_eq(&std_no_bridge.candidates, &std_with_bridge.candidates);
+        assert_eq!(std_no_bridge.updated_frozen, std_with_bridge.updated_frozen);
+
+        // Directly verify `populate_lattice_edges` emits zero `ZhCompound2` edges in standard mode.
+        let mut std_edges = vec![Vec::new(); full_keys.len()];
+        let mut std_tails = vec![Vec::new(); full_keys.len()];
+        populate_lattice_edges(
+            &[dual(full_keys)],
+            full_keys.len(),
+            0,
+            false,
+            DEFAULT_SLOT_CAPS,
+            &fx_bridge.lm,
+            0,
+            &fx_bridge.config,
+            &fx_bridge.dict,
+            &fx_bridge.lexicon,
+            &fx_bridge.companion,
+            &fx_bridge.store,
+            &extras,
+            &mut std_edges,
+            &mut std_tails,
+        );
+        assert!(
+            std_edges
+                .iter()
+                .flatten()
+                .all(|e| !matches!(e.payload, EdgePayload::ZhCompound2 { .. })),
+            "standard mode must never emit ZhCompound2 lattice edges"
+        );
     }
 }
