@@ -658,8 +658,8 @@ impl TigerDict {
     pub(crate) fn collect_char_2codes(
         &self,
         max_rank: usize,
-    ) -> HashMap<char, Vec<([u8; 2], u16, SpanKind)>> {
-        let mut out: HashMap<char, Vec<([u8; 2], u16, SpanKind)>> = HashMap::new();
+    ) -> HashMap<char, Vec<([u8; 2], u16, SpanKind, bool)>> {
+        let mut out: HashMap<char, Vec<([u8; 2], u16, SpanKind, bool)>> = HashMap::new();
         for code in self.by_code.keys() {
             if code.len() != 2 {
                 continue;
@@ -670,9 +670,12 @@ impl TigerDict {
                 if dict_rank > u16::MAX as usize {
                     break;
                 }
-                out.entry(entry.ch)
-                    .or_default()
-                    .push((code2, dict_rank as u16, entry.kind));
+                out.entry(entry.ch).or_default().push((
+                    code2,
+                    dict_rank as u16,
+                    entry.kind,
+                    entry.cruise_only_prefix,
+                ));
             }
         }
         out

@@ -83,6 +83,8 @@ struct Args {
     neural_gamma: Option<f32>,
     neural_bo_gate: Option<f32>,
     waterfall: bool,
+    respect_left_ctx: bool,
+    fast_seq: bool,
 }
 
 impl Args {
@@ -119,6 +121,8 @@ impl Args {
         let mut neural_gamma = None;
         let mut neural_bo_gate = None;
         let mut waterfall = false;
+        let mut respect_left_ctx = false;
+        let mut fast_seq = false;
 
         let argv: Vec<String> = iter.into_iter().collect();
         let mut i = 0;
@@ -302,6 +306,8 @@ impl Args {
                     neural_bo_gate = Some(b);
                 }
                 "--waterfall" => waterfall = true,
+                "--respect-left-ctx" => respect_left_ctx = true,
+                "--fast-seq" => fast_seq = true,
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -344,6 +350,8 @@ impl Args {
             neural_gamma,
             neural_bo_gate,
             waterfall,
+            respect_left_ctx,
+            fast_seq,
         })
     }
 }
@@ -383,6 +391,8 @@ OPTIONS:
   --neural-gamma <f32>  Override per-CJK-char SNLM length compensation weight
   --neural-bo-gate <f32> Override 5-gram backoff margin gate boost (nats)
   --waterfall           Enable stage-by-stage counterfactual waterfall error attribution
+  --respect-left-ctx    Sync Chime TSV cols[3] left_ctx into session history before decoding
+  --fast-seq            Use Session::handle_sequence_fast instead of key-by-key handle_key
   --json                Print full report as JSON
   -h, --help            Show this help message"
     );
@@ -391,6 +401,7 @@ OPTIONS:
 #[derive(Debug, Clone)]
 struct SentenceCase {
     category: String,
+    left_ctx: String,
     alternatives: Vec<String>,
 }
 
@@ -436,15 +447,19 @@ fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceC
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        let (category, expected_raw) = if cols.len() >= 6 {
+        let (category, left_ctx, expected_raw) = if cols.len() >= 6 {
             // Chime TSV: category, scheme, app, left_ctx, keys, expected (supports `alt1|alt2`)
-            (cols[0].trim().to_string(), cols[5].trim())
+            (
+                cols[0].trim().to_string(),
+                cols[3].trim().to_string(),
+                cols[5].trim(),
+            )
         } else if cols.len() >= 2 {
             // Standard 2-col TSV: category, sentence (also supports `alt1|alt2`)
-            (cols[0].trim().to_string(), cols[1].trim())
+            (cols[0].trim().to_string(), String::new(), cols[1].trim())
         } else {
             // Plain text (Hufu format): one sentence per line
-            ("general".to_string(), trimmed)
+            ("general".to_string(), String::new(), trimmed)
         };
 
         let alternatives = parse_pipe_alternatives(expected_raw);
@@ -458,6 +473,7 @@ fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceC
         }
         cases.push(SentenceCase {
             category,
+            left_ctx,
             alternatives,
         });
     }
@@ -752,8 +768,12 @@ fn build_waterfall_summary(
 struct NbestCandidate {
     rank: usize,
     text: String,
+    cand_suffix: String,
     total_score: f64,
     lm_score: f64,
+    pure_lm1_score: f64,
+    s_chan_and_seg: f64,
+    user_score: f64,
     channel_score: f64,
     has_incomplete_tail: bool,
     span_kinds: Vec<SpanKind>,
@@ -775,6 +795,7 @@ struct NbestRecord<'a> {
     beam_width: usize,
     freeze_horizon_keys: usize,
     top_k: usize,
+    left_context: &'a str,
     committed_prefix: &'a str,
     hit_rank: Option<usize>,
     candidates: Vec<NbestCandidate>,
@@ -857,6 +878,7 @@ fn filter_full_candidates(
 
 fn build_nbest_candidates(
     full_cands: &[&CandidateView],
+    ortho_scores: &[(f64, f64)],
     prefix: &str,
     top_k: usize,
 ) -> Vec<NbestCandidate> {
@@ -865,10 +887,11 @@ fn build_nbest_candidates(
         .take(top_k)
         .enumerate()
         .map(|(idx, c)| {
+            let cand_suffix = c.text.clone();
             let text = if prefix.is_empty() {
-                c.text.clone()
+                cand_suffix.clone()
             } else {
-                format!("{prefix}{}", c.text)
+                format!("{prefix}{cand_suffix}")
             };
             let total_score = c.score;
             let channel_score: f64 = c
@@ -877,6 +900,11 @@ fn build_nbest_candidates(
                 .map(|sp| sp.total_span_score - sp.lm_score)
                 .sum();
             let lm_score = total_score - channel_score;
+            let (pure_lm1_score, user_score) = ortho_scores
+                .get(idx)
+                .copied()
+                .unwrap_or((lm_score, 0.0));
+            let s_chan_and_seg = (total_score - user_score) - pure_lm1_score;
             let has_incomplete_tail = c
                 .spans
                 .last()
@@ -885,8 +913,12 @@ fn build_nbest_candidates(
             NbestCandidate {
                 rank: idx + 1,
                 text,
+                cand_suffix,
                 total_score,
                 lm_score,
+                pure_lm1_score,
+                s_chan_and_seg,
+                user_score,
                 channel_score,
                 has_incomplete_tail,
                 span_kinds,
@@ -1265,18 +1297,39 @@ fn main() {
         let eval_idx = evaluated;
         evaluated += 1;
         let mut session = Session::new(cfg.clone());
-        let mut snap = session.snapshot(&engine);
+        let initial_hist = if args.respect_left_ctx && !case.left_ctx.is_empty() {
+            session.sync_context(&case.left_ctx);
+            session.snapshot(&engine).committed_history
+        } else {
+            String::new()
+        };
         let t_sent = Instant::now();
-        for ch in keystrokes.chars() {
+        let snap = if args.fast_seq {
             let t_key = Instant::now();
-            snap = session.handle_key(&engine, char_to_action(ch));
+            let s = session.handle_sequence_fast(&engine, &keystrokes);
             key_latencies_ns.push(t_key.elapsed().as_nanos());
-        }
+            s
+        } else {
+            let mut s = session.snapshot(&engine);
+            for ch in keystrokes.chars() {
+                let t_key = Instant::now();
+                s = session.handle_key(&engine, char_to_action(ch));
+                key_latencies_ns.push(t_key.elapsed().as_nanos());
+            }
+            s
+        };
         sent_latencies_ns.push(t_sent.elapsed().as_nanos());
 
         let alt_cmps: Vec<String> = norm_alts.iter().map(|alt| strip_spaces(alt)).collect();
         let target_cmp = &alt_cmps[0];
-        let prefix = snap.committed_history.as_str();
+        let prefix = if initial_hist.is_empty() {
+            snap.committed_history.as_str()
+        } else {
+            snap.committed_history
+                .strip_prefix(initial_hist.as_str())
+                .unwrap_or("")
+                .trim_start()
+        };
         let full_cand_text = |c_text: &str| -> String {
             if prefix.is_empty() {
                 c_text.to_string()
@@ -1307,7 +1360,8 @@ fn main() {
             );
 
         if let Some(writer) = nbest_writer.as_mut() {
-            let nbest_cands = build_nbest_candidates(&full_cands, prefix, args.top_k);
+            let ortho_scores = session.last_candidate_orthogonal_scores();
+            let nbest_cands = build_nbest_candidates(&full_cands, ortho_scores, prefix, args.top_k);
             let nbest_hit_rank = nbest_cands
                 .iter()
                 .position(|cand| {
@@ -1329,6 +1383,7 @@ fn main() {
                 beam_width: cfg.beam_width,
                 freeze_horizon_keys: cfg.freeze_horizon_keys,
                 top_k: args.top_k,
+                left_context: initial_hist.as_str(),
                 committed_prefix: prefix,
                 hit_rank: nbest_hit_rank,
                 candidates: nbest_cands,
@@ -1367,8 +1422,14 @@ fn main() {
             top1_hits += 1;
         } else {
             let (stage, stage1_rank, score_deficit) = if args.waterfall {
+                let wf_alts: Vec<String> = if initial_hist.is_empty() {
+                    alt_cmps.clone()
+                } else {
+                    let init_cmp = strip_spaces(&initial_hist);
+                    alt_cmps.iter().map(|a| format!("{init_cmp}{a}")).collect()
+                };
                 let diag =
-                    engine.diagnose_waterfall(&keystrokes, &alt_cmps, &cfg, Some(&session));
+                    engine.diagnose_waterfall(&keystrokes, &wf_alts, &cfg, Some(&session));
                 *stage_counts.entry(diag.stage).or_insert(0) += 1;
                 (
                     Some(diag.stage.as_str().to_string()),
@@ -1687,10 +1748,20 @@ mod tests {
         let filtered = filter_full_candidates(&raw_cands, 4);
         assert_eq!(filtered.len(), 1);
 
-        let nbest = build_nbest_candidates(&filtered, "已", 16);
+        let ortho = vec![(-10.1, 0.25)];
+        let nbest = build_nbest_candidates(&filtered, &ortho, "已", 16);
         assert_eq!(nbest.len(), 1);
         assert_eq!(nbest[0].rank, 1);
         assert_eq!(nbest[0].text, "已测试");
+        assert_eq!(nbest[0].cand_suffix, "测试");
+        assert!((nbest[0].pure_lm1_score - (-10.1)).abs() < 1e-12);
+        assert!((nbest[0].user_score - 0.25).abs() < 1e-12);
+        assert!(
+            ((nbest[0].pure_lm1_score + nbest[0].s_chan_and_seg + nbest[0].user_score)
+                - nbest[0].total_score)
+                .abs()
+                < 1e-12
+        );
         assert!(nbest[0].has_incomplete_tail);
         assert_eq!(
             nbest[0].span_kinds,
@@ -1722,5 +1793,38 @@ mod tests {
 
         let total_share: f64 = wf.buckets.iter().map(|b| b.share_of_errors_pct).sum();
         assert!((total_share - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_respect_left_ctx_and_fast_seq_cli_flags_and_chime_tsv_left_ctx_parse() {
+        let a_default = Args::parse_from(Vec::<String>::new()).expect("default args");
+        assert!(!a_default.respect_left_ctx);
+        assert!(!a_default.fast_seq);
+
+        let a_flags = Args::parse_from(vec![
+            "--respect-left-ctx".to_string(),
+            "--fast-seq".to_string(),
+        ])
+        .expect("left-ctx and fast-seq flags");
+        assert!(a_flags.respect_left_ctx);
+        assert!(a_flags.fast_seq);
+
+        let tmp_path = std::env::temp_dir().join("tiger_sentence_bench_left_ctx_test.tsv");
+        let sample = "\
+# comment line
+context_homophones\tpinyin\tchat\t依法保障公民的合法\tquanli\t权利
+general\t今天天气真好
+";
+        fs::write(&tmp_path, sample).expect("write temp corpus");
+        let cases = load_corpus(&tmp_path, None).expect("load temp corpus");
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].category, "context_homophones");
+        assert_eq!(cases[0].left_ctx, "依法保障公民的合法");
+        assert_eq!(cases[0].alternatives, vec!["权利"]);
+        assert_eq!(cases[1].category, "general");
+        assert_eq!(cases[1].left_ctx, "");
+        assert_eq!(cases[1].alternatives, vec!["今天天气真好"]);
     }
 }

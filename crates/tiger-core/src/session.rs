@@ -152,6 +152,12 @@ impl Session {
         )
     }
 
+    /// Exact orthogonal score terms `(pure_lm1_score, user_score)` for full candidates from the
+    /// most recent decode step (aligned 1:1 with full candidates where `consumed_keys == active_key_count`).
+    pub fn last_candidate_orthogonal_scores(&self) -> &[(f64, f64)] {
+        &self.last_step_telemetry.candidate_orthogonal_scores
+    }
+
     pub(crate) fn parsed_segments(&self) -> Vec<LatticeSegment> {
         parse_atoms(&self.atoms).segments
     }

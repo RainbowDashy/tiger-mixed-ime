@@ -163,8 +163,10 @@ pub(crate) struct Compound2Entry {
     pub c1: char,
     pub c2: char,
     pub kind1: SpanKind,
+    pub cruise_only1: bool,
     pub dict_rank1: u16,
     pub kind2: SpanKind,
+    pub cruise_only2: bool,
     pub dict_rank2: u16,
 }
 
@@ -505,8 +507,8 @@ impl ZhLm {
             let u2 = self.unigram_ln_prob(c2, dict);
             let priority = w + 0.25 * (u1 + u2);
 
-            for &(code1, rank1, kind1) in codes1 {
-                for &(code2, rank2, kind2) in codes2 {
+            for &(code1, rank1, kind1, cruise_only1) in codes1 {
+                for &(code2, rank2, kind2, cruise_only2) in codes2 {
                     if rank1 <= 2 && rank2 <= 2 {
                         continue;
                     }
@@ -517,8 +519,10 @@ impl ZhLm {
                             c1,
                             c2,
                             kind1,
+                            cruise_only1,
                             dict_rank1: rank1,
                             kind2,
+                            cruise_only2,
                             dict_rank2: rank2,
                         },
                     ));

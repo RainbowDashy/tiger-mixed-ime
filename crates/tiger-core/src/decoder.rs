@@ -141,6 +141,8 @@ pub struct DecodeStepTelemetry {
     pub neural_escalated: bool,
     pub stage1_top1_text: Option<String>,
     pub stage1_top2_gap: Option<f64>,
+    /// Per-full-candidate `(pure_lm1_score, user_score)` aligned 1:1 with full candidates.
+    pub candidate_orthogonal_scores: Vec<(f64, f64)>,
 }
 
 /// Causal pipeline stage responsible for a Top-1 sentence miss.
@@ -882,6 +884,7 @@ pub fn decode_lattice_with_extras(
                         && ps.history_tail == history_tail
                         && ps.extras_fp == extras_fp
                         && ps.frozen == active_frozen
+                        && (!config.enable_1jian_stem2 || (ps.total_keys == 2) == (total_keys == 2))
                     {
                         let common_keys = compute_common_prefix_keys(
                             &ps.segments,
@@ -1039,10 +1042,15 @@ pub fn decode_lattice_with_extras(
         &mut neural_scratch_opt,
         extras.cancel_token,
     );
+    let candidate_orthogonal_scores: Vec<(f64, f64)> = unique_hyps
+        .iter()
+        .map(|h| (h.pure_lm1_score, h.user_score))
+        .collect();
     let telemetry = DecodeStepTelemetry {
         neural_escalated,
         stage1_top1_text,
         stage1_top2_gap,
+        candidate_orthogonal_scores,
     };
 
     // Update Chime-style Freeze Horizon:
@@ -1978,7 +1986,13 @@ fn populate_dual_edges(
                             }
                             SpanKind::Primary2 => {
                                 if config.enable_1jian_stem2 {
-                                    0.0
+                                    if entry.cruise_only_prefix {
+                                        -0.55
+                                    } else if entry.is_explicit_short && total_keys == 2 {
+                                        0.15
+                                    } else {
+                                        0.0
+                                    }
                                 } else if entry.is_explicit_short {
                                     if dict_rank == 1 {
                                         0.35
@@ -2012,7 +2026,13 @@ fn populate_dual_edges(
                             }
                             SpanKind::Primary2 => {
                                 if config.enable_1jian_stem2 {
-                                    0.0
+                                    if entry.cruise_only_prefix {
+                                        -0.55
+                                    } else if entry.is_explicit_short && total_keys == 2 {
+                                        0.15
+                                    } else {
+                                        0.0
+                                    }
                                 } else if entry.is_explicit_short {
                                     if dict_rank == 1 {
                                         0.45
@@ -2036,7 +2056,7 @@ fn populate_dual_edges(
                     // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
                     // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
                     let nin_demotion = if entry.ch == '您' && slen == 2 && lock_at_end.is_none() {
-                        if has_fivegram { -3.60 } else { -2.40 }
+                        if has_fivegram { -7.20 } else { -2.40 }
                     } else {
                         0.0
                     };
@@ -2222,7 +2242,7 @@ fn populate_dual_edges(
                 let compounds = lm.lookup_compound2(key4);
                 if !compounds.is_empty() {
                     let rank_scale = if has_fivegram { 0.05 } else { 0.06 };
-                    let nin_pen = if has_fivegram { -3.60 } else { -2.40 };
+                    let nin_pen = if has_fivegram { -7.20 } else { -2.40 };
                     let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
                     for comp in compounds {
                         let r1 = comp.dict_rank1 as usize;
@@ -2230,8 +2250,18 @@ fn populate_dual_edges(
                         if r1 > slot_caps.0 || r2 > slot_caps.0 {
                             continue;
                         }
-                        let tier_delta1 = if comp.c1 == '您' { nin_pen } else { 0.0 };
-                        let tier_delta2 = if comp.c2 == '您' { nin_pen } else { 0.0 };
+                        let raw_td1 = if comp.kind1 == SpanKind::Primary2 && comp.cruise_only1 {
+                            -0.55
+                        } else {
+                            0.0
+                        };
+                        let raw_td2 = if comp.kind2 == SpanKind::Primary2 && comp.cruise_only2 {
+                            -0.55
+                        } else {
+                            0.0
+                        };
+                        let tier_delta1 = raw_td1 + if comp.c1 == '您' { nin_pen } else { 0.0 };
+                        let tier_delta2 = raw_td2 + if comp.c2 == '您' { nin_pen } else { 0.0 };
                         let rank_pen1 = -rank_scale * config.rank_penalty_beta * (r1 as f64).ln();
                         let rank_pen2 = -rank_scale * config.rank_penalty_beta * (r2 as f64).ln();
                         let mut surface = String::with_capacity(8);
@@ -2472,8 +2502,13 @@ fn bridge_fivegram_hist(fg_hist: &[u32; 4], fg_hist_len: u8) -> ([u32; 4], u8) {
 
 #[inline]
 fn funnel_beam_at(pos: usize, base_beam: usize, is_2code: bool) -> usize {
-    if is_2code && pos <= 8 {
-        (base_beam * 2).min(192)
+    if !is_2code {
+        return base_beam;
+    }
+    if pos <= 10 {
+        (base_beam * 2).min(192).max(base_beam)
+    } else if pos <= 16 {
+        (base_beam * 3 / 2).min(144).max(base_beam)
     } else {
         base_beam
     }
@@ -2683,7 +2718,7 @@ fn run_beam_dp(
                     &edges_by_start[pos],
                     lm,
                     is_2code,
-                    is_2code && pos <= 8,
+                    is_2code && pos <= 10,
                     &mut state_counts,
                     &mut seen_hashes,
                     &mut order_buf,
@@ -2726,7 +2761,7 @@ fn run_beam_dp(
 
         if capture_prefix_snapshot {
             let snap_beam = funnel_beam_at(total_keys, beam_width, is_2code);
-            let snap_early = is_2code && total_keys <= 8;
+            let snap_early = is_2code && total_keys <= 10;
             if snap_beam >= final_beam_width && !snap_early {
                 let range = prune_nodes_into(
                     &mut buckets[total_keys],
@@ -4259,11 +4294,17 @@ fn maybe_rerank_with_neural_with_opts(
     let s1_model_gap = s1_model_score(&unique_hyps[0]) - s1_model_score(&unique_hyps[1]);
 
     let mut eff_gate = f64::from(fp.gate_tau);
-    if lm.has_fivegram() && fp.backoff_gate_boost > 0.0 {
+    let eff_bo_boost = if config.enable_1jian_stem2 && fp.backoff_gate_boost == 0.0 {
+        1.25_f64
+    } else {
+        f64::from(fp.backoff_gate_boost)
+    };
+    if lm.has_fivegram() && eff_bo_boost > 0.0 {
         let mut severe_bo = false;
         let mut mild_bo = false;
         for sp in &unique_hyps[0].spans {
-            if sp.hist_depth < 2 {
+            let is_bos_initial = sp.raw_start == 0 && sp.hist_depth == 1;
+            if sp.hist_depth < 2 && !is_bos_initial {
                 continue;
             }
             let shared_with_top2 = unique_hyps[1].spans.iter().any(|o| {
@@ -4272,7 +4313,7 @@ fn maybe_rerank_with_neural_with_opts(
                     && o.debug.surface == sp.debug.surface
             });
             if !shared_with_top2 && sp.matched_word_w < 1.2 {
-                if sp.matched_order <= 2 {
+                if is_bos_initial || sp.matched_order <= 2 {
                     severe_bo = true;
                     break;
                 } else if sp.hist_depth >= 3 && sp.matched_order == 3 {
@@ -4281,9 +4322,9 @@ fn maybe_rerank_with_neural_with_opts(
             }
         }
         if severe_bo {
-            eff_gate += f64::from(fp.backoff_gate_boost);
+            eff_gate += eff_bo_boost;
         } else if mild_bo {
-            eff_gate += 0.5 * f64::from(fp.backoff_gate_boost);
+            eff_gate += 0.5 * eff_bo_boost;
         }
     }
     if !opts.ignore_gate && fp.gate_tau > 0.0 && s1_model_gap >= eff_gate {
@@ -4323,15 +4364,40 @@ fn maybe_rerank_with_neural_with_opts(
     };
 
     let top0_model_score = unique_hyps[0].score - unique_hyps[0].user_score;
-    let max_cand_gap = if config.enable_1jian_stem2 { 7.5 } else { 5.5 };
+    let max_cand_gap = if config.enable_1jian_stem2 { 10.5 } else { 5.5 };
     let prune_tail_gap =
         nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards && top0_unk_cjk.is_empty();
+    let top0_isolated_2char_w: Option<f32> = if !opts.relax_guards
+        && lm.has_fivegram()
+        && committed_history.is_empty()
+        && unique_hyps[0].spans.len() == 2
+        && unique_hyps[0].spans[1].raw_end == 4
+        && unique_hyps[0]
+            .spans
+            .iter()
+            .all(|s| s.debug.locked_rank.is_none())
+    {
+        let w0 = unique_hyps[0].spans[1].matched_word_w;
+        if w0 >= 0.72 {
+            Some(w0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut eligible_indices: Vec<usize> = Vec::with_capacity(k);
     eligible_indices.push(0);
     for (i, hyp) in unique_hyps.iter().enumerate().take(k).skip(1) {
         if prune_tail_gap && (top0_model_score - (hyp.score - hyp.user_score)) > max_cand_gap {
             continue;
+        }
+        if let Some(w0) = top0_isolated_2char_w {
+            let rival_w = hyp.spans.last().map_or(0.0, |sp| sp.matched_word_w);
+            if rival_w <= w0 + 0.10 {
+                continue;
+            }
         }
         if hyp
             .spans
@@ -6360,13 +6426,17 @@ W\t甲乙\t3.0\n\
 
     #[test]
     fn test_early_sentence_2code_funnel_and_incremental_cache_parity_pos_2_to_14() {
-        // 1. Verify `funnel_beam_at` boundaries and `prune_nodes_into` `early_funnel` state cap widening.
+        // 1. Verify `funnel_beam_at` smooth taper boundaries and `prune_nodes_into` `early_funnel` state cap widening.
         assert_eq!(funnel_beam_at(1, 64, true), 128);
-        assert_eq!(funnel_beam_at(8, 64, true), 128);
-        assert_eq!(funnel_beam_at(8, 96, true), 192);
-        assert_eq!(funnel_beam_at(8, 128, true), 192);
-        assert_eq!(funnel_beam_at(9, 64, true), 64);
-        assert_eq!(funnel_beam_at(9, 96, true), 96);
+        assert_eq!(funnel_beam_at(10, 64, true), 128);
+        assert_eq!(funnel_beam_at(10, 96, true), 192);
+        assert_eq!(funnel_beam_at(10, 128, true), 192);
+        assert_eq!(funnel_beam_at(11, 64, true), 96);
+        assert_eq!(funnel_beam_at(16, 64, true), 96);
+        assert_eq!(funnel_beam_at(11, 96, true), 144);
+        assert_eq!(funnel_beam_at(16, 96, true), 144);
+        assert_eq!(funnel_beam_at(17, 64, true), 64);
+        assert_eq!(funnel_beam_at(17, 96, true), 96);
         assert_eq!(funnel_beam_at(4, 64, false), 64);
 
         let lm_empty = ZhLm::from_tsv("");
@@ -6467,9 +6537,9 @@ W\t甲乙\t3.0\n\
         );
         assert_eq!(dst_5g_ef.len(), 7);
 
-        // 2. High-ambiguity 14-key 2code sequence (7 slots × 6 homocodes each) verifying
-        // bit-for-bit `IncrementalDecodeCache` parity across pos = 2..=14 append & backspace!
-        let slot_codes = ["aa", "bb", "cc", "dd", "ee", "ff", "gg"];
+        // 2. High-ambiguity 18-key 2code sequence (9 slots × 6 homocodes each) verifying
+        // bit-for-bit `IncrementalDecodeCache` parity across pos = 2..=18 (including pos=2, 10, 16 transitions)!
+        let slot_codes = ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii"];
         let mut yaml = String::from("...\n");
         let mut lm_tsv = String::new();
         let mut slot_chars: Vec<Vec<char>> = Vec::new();
@@ -6505,25 +6575,25 @@ W\t甲乙\t3.0\n\
         fx.config.enable_1jian_stem2 = true;
         fx.config.beam_width = 64;
 
-        let full_keys = "aabbccddeeffgg";
+        let full_keys = "aabbccddeeffgghhii";
         let mut cache = IncrementalDecodeCache::new();
 
-        // Append pos = 2..=14
-        for len in 2..=14 {
+        // Append pos = 2..=18
+        for len in 2..=18 {
             let segs = [dual(&full_keys[..len])];
             let cached = fx.decode(&segs, Some(&mut cache));
             let uncached = fx.decode(&segs, None);
             assert_candidates_eq(&cached.candidates, &uncached.candidates);
         }
-        // Backspace pos = 13..=2
-        for len in (2..=13).rev() {
+        // Backspace pos = 17..=2
+        for len in (2..=17).rev() {
             let segs = [dual(&full_keys[..len])];
             let cached = fx.decode(&segs, Some(&mut cache));
             let uncached = fx.decode(&segs, None);
             assert_candidates_eq(&cached.candidates, &uncached.candidates);
         }
-        // Re-append in 2-key bursts across the pos = 8 funnel boundary
-        for len in [4usize, 6, 8, 10, 12, 14, 10, 8, 6] {
+        // Re-append in 2-key bursts across pos = 2, 10, 16 funnel boundaries
+        for len in [2usize, 4, 6, 8, 10, 12, 14, 16, 18, 12, 10, 6, 2] {
             let segs = [dual(&full_keys[..len])];
             let cached = fx.decode(&segs, Some(&mut cache));
             let uncached = fx.decode(&segs, None);
@@ -7065,6 +7135,200 @@ B\t我的\t-1.0\n\
                 .flatten()
                 .all(|e| !matches!(e.payload, EdgePayload::ZhCompound2 { .. })),
             "standard mode must never emit ZhCompound2 lattice edges"
+        );
+    }
+
+    #[test]
+    fn test_bos_initial_backoff_gate_and_isolated_2char_anti_flip_guard() {
+        use crate::fivegram::FivegramLm;
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+
+        // Build a minimal valid TCSKNM03 v2 5-gram with BOS bigram `(<s>, 甲)` vs `(<s>, 乙)`
+        // and strong compound `东欧` vs `东区`.
+        fn build_bos_5g() -> Vec<u8> {
+            const HDR: usize = 256;
+            const BMETA: usize = 40;
+            let mut buf = vec![0u8; HDR];
+
+            // Vocab: 0:<unk>, 1:<s>, 2:</s>, 3:甲, 4:乙, 5:丙, 6:丁, 7:东, 8:欧, 9:区
+            let vocab: &[(&str, u8)] = &[
+                ("<unk>", 10),
+                ("<s>", 20),
+                ("</s>", 20),
+                ("甲", 190),
+                ("乙", 180),
+                ("丙", 200),
+                ("丁", 200),
+                ("东", 200),
+                ("欧", 190),
+                ("区", 188),
+            ];
+            let vocab_off = buf.len() as u64;
+            for &(tok, qp) in vocab {
+                let b = tok.as_bytes();
+                buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                buf.extend_from_slice(b);
+                buf.push(qp);
+                buf.push(0);
+            }
+            let vocab_bytes = (buf.len() as u64) - vocab_off;
+
+            // Order 2: [1 (`<s>`)] -> (3 `甲`, q=225), (4 `乙`, q=195) -> gap ~1.38 nats
+            let bi_bos_off = buf.len() as u64;
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.push(0u8);
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&3u16.to_le_bytes());
+            buf.push(225u8);
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.push(195u8);
+
+            // Order 2: [7 (`东`)] -> (8 `欧`, q=220), (9 `区`, q=210) -> gap ~0.46 nats
+            let bi_dong_off = buf.len() as u64;
+            buf.extend_from_slice(&7u16.to_le_bytes());
+            buf.push(0u8);
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            buf.push(220u8);
+            buf.extend_from_slice(&9u16.to_le_bytes());
+            buf.push(210u8);
+
+            let bi_bos_idx = buf.len() as u64;
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 6]);
+            buf.extend_from_slice(&bi_bos_off.to_le_bytes());
+
+            let bi_dong_idx = buf.len() as u64;
+            buf.extend_from_slice(&7u16.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 6]);
+            buf.extend_from_slice(&bi_dong_off.to_le_bytes());
+
+            let mut dir_offsets = [0u64; 4];
+            for o in 0..4 {
+                dir_offsets[o] = buf.len() as u64;
+                let start = buf.len();
+                buf.resize(start + 256 * BMETA, 0);
+                if o == 0 {
+                    let p1 = start + 1 * BMETA;
+                    buf[p1 + 16..p1 + 24].copy_from_slice(&bi_bos_idx.to_le_bytes());
+                    buf[p1 + 24..p1 + 28].copy_from_slice(&1u32.to_le_bytes());
+                    buf[p1 + 28..p1 + 32].copy_from_slice(&1u32.to_le_bytes());
+
+                    let p7 = start + 7 * BMETA;
+                    buf[p7 + 16..p7 + 24].copy_from_slice(&bi_dong_idx.to_le_bytes());
+                    buf[p7 + 24..p7 + 28].copy_from_slice(&1u32.to_le_bytes());
+                    buf[p7 + 28..p7 + 32].copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+
+            let total_len = buf.len() as u64;
+            buf[0..8].copy_from_slice(b"TCSKNM03");
+            buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&(HDR as u32).to_le_bytes());
+            buf[16..24].copy_from_slice(&total_len.to_le_bytes());
+            buf[24..28].copy_from_slice(&5u32.to_le_bytes());
+            buf[28..32].copy_from_slice(&(vocab.len() as u32).to_le_bytes());
+            buf[32..36].copy_from_slice(&256u32.to_le_bytes());
+            buf[36..40].copy_from_slice(&16u32.to_le_bytes());
+            buf[40..48].copy_from_slice(&vocab_off.to_le_bytes());
+            buf[48..56].copy_from_slice(&vocab_bytes.to_le_bytes());
+            buf[56..58].copy_from_slice(&0u16.to_le_bytes());
+            buf[58..60].copy_from_slice(&1u16.to_le_bytes());
+            buf[60..62].copy_from_slice(&2u16.to_le_bytes());
+            for o in 0..4 {
+                let p = 64 + o * 24;
+                buf[p..p + 8].copy_from_slice(&dir_offsets[o].to_le_bytes());
+            }
+            for i in 0..5 {
+                let p = 160 + i * 16;
+                let pmin: i32 = -60_000_000;
+                let pstep: u32 = 20_000_000;
+                let bmin: i32 = -20_000_000;
+                let bstep: u32 = 10_000_000;
+                buf[p..p + 4].copy_from_slice(&(pmin as u32).to_le_bytes());
+                buf[p + 4..p + 8].copy_from_slice(&pstep.to_le_bytes());
+                buf[p + 8..p + 12].copy_from_slice(&(bmin as u32).to_le_bytes());
+                buf[p + 12..p + 16].copy_from_slice(&bstep.to_le_bytes());
+            }
+            buf
+        }
+
+        let yaml = "\
+...\n\
+甲\t2000000\taa\n\
+乙\t1000000\taa\n\
+丙\t2000000\tbb\n\
+丁\t2000000\tcc\n\
+东\t2000000\try\n\
+欧\t2000000\tnb\n\
+区\t1500000\tnb\n\
+";
+        let lm_tsv = "W\t东欧\t0.76\nW\t东区\t0.75\n";
+
+        // 1. Sentence-initial (`pos == 0`, `hist_depth == 1`) backoff gate widening in 2code mode
+        // even when header `backoff_gate_boost == 0.0` (fallback 1.25 widens `gate_tau = 1.0` to `2.25`).
+        let cfg_nn = SyntheticConfig {
+            alpha_5g: 1.0,
+            eos_w_5g: 0.0,
+            gate_tau_5g: 1.0,
+            ..SyntheticConfig::default()
+        };
+        // Strongly prefer `乙` (id=7) over `甲` (id=6), and `区` (id=12) over `欧` (id=11).
+        let nn_bytes = build_synthetic_tgrnn01(
+            &cfg_nn,
+            &['甲', '乙', '丙', '丁', '东', '欧', '区'],
+            &[(6, -8.0), (7, 8.0), (11, -8.0), (12, 8.0)],
+            true,
+        );
+
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).expect("bos dict");
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        fx.lm
+            .set_fivegram(FivegramLm::from_bytes(build_bos_5g()).expect("bos 5g"));
+        let mut nn = TinyTransformerLm::from_bytes(nn_bytes).expect("bos nn");
+        nn.override_fusion_params(Some(0.0), Some(0.0), Some(0.0));
+        fx.lm.set_neural(nn);
+        fx.config.enable_1jian_stem2 = true;
+
+        // `aabbcc`: `#1` (`甲丙丁`) vs `#2` (`乙丙丁`) diverge ONLY at `raw_start == 0` (`hist_depth == 1`).
+        // Gap is ~1.4 nats (> gate_tau 1.0, < 1.0 + 1.25 = 2.25) -> MUST escalate and rescue `乙丙丁`!
+        let out_bos = fx.decode(&[dual("aabbcc")], None);
+        assert!(
+            out_bos.telemetry.neural_escalated,
+            "BOS-initial unshared span must widen eff_gate in 2code mode"
+        );
+        assert_eq!(out_bos.candidates[0].text, "乙丙丁");
+        // Verify orthogonal score telemetry is aligned with returned full candidates.
+        assert!(!out_bos.telemetry.candidate_orthogonal_scores.is_empty());
+
+        // 2. Isolated 4-key 2-char known word (`rynb`: `东欧` W=0.76 vs `东区` W=0.75) with empty
+        // `committed_history` MUST NOT flip to `东区` despite neural preference!
+        let out_iso = fx.decode(&[dual("rynb")], None);
+        assert_eq!(
+            out_iso.candidates[0].text, "东欧",
+            "isolated 4-key 2-char compound must be protected against Stage-2 flip"
+        );
+
+        // 3. With non-empty `committed_history` (`left_ctx`), the isolated guard turns OFF so Stage-2 can flip!
+        let extras = ExtraScoringContext::default();
+        let out_ctx = decode_lattice_with_extras(
+            &[dual("rynb")],
+            "欢迎来到",
+            &[],
+            &fx.config,
+            &fx.dict,
+            &fx.lexicon,
+            &fx.lm,
+            &fx.companion,
+            &fx.store,
+            &extras,
+            None,
+        );
+        assert_eq!(
+            out_ctx.candidates[0].text, "东区",
+            "non-empty committed_history must allow Stage-2 reranking on 2-char words"
         );
     }
 }
