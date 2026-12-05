@@ -104,6 +104,10 @@ impl Engine {
                 env_f32("TIGER_NEURAL_EOS_W"),
                 env_f32("TIGER_NEURAL_GATE"),
             );
+            if let Ok(ez) = std::env::var("TIGER_NEURAL_EXACT_Z") {
+                let v = ez.trim();
+                nn.set_exact_log_z(matches!(v, "1" | "true" | "TRUE" | "on" | "ON"));
+            }
             lm.set_neural(nn);
         }
 

@@ -1215,11 +1215,16 @@ pub fn decode_lattice_with_extras(
         }
     }
 
+    let rerank_pool = if lm.has_neural() && config.enable_1jian_stem2 {
+        16usize
+    } else {
+        8usize
+    };
     let max_returned_cands =
         if segments.len() == 1 && matches!(segments[0], LatticeSegment::Pinyin { .. }) {
             config.page_size.max(9)
         } else {
-            config.page_size.max(8)
+            config.page_size.max(rerank_pool)
         };
 
     let (mut unique_hyps, mut dp_snapshot) = run_beam_dp(
@@ -1266,6 +1271,23 @@ pub fn decode_lattice_with_extras(
         active_frozen
     };
 
+    let effective_freeze_keys = if config.enable_1jian_stem2 && config.freeze_horizon_keys == 8 {
+        12
+    } else {
+        config.freeze_horizon_keys
+    };
+    let horizon = total_keys.saturating_sub(effective_freeze_keys);
+    let stage1_frozen = if lm.has_neural() {
+        Some(collect_unanimous_frozen(
+            &unique_hyps,
+            &used_frozen,
+            horizon,
+            config.freeze_min_score_gap,
+        ))
+    } else {
+        None
+    };
+
     // Margin-gated Stage-2 neural reranking (before Chime freeze horizon & softmax confidence).
     maybe_rerank_with_neural(
         committed_history,
@@ -1277,65 +1299,29 @@ pub fn decode_lattice_with_extras(
     );
 
     // Update Chime-style Freeze Horizon:
-    // Any prefix span on `unique_hyps[0]` ending at `<= total_keys.saturating_sub(config.freeze_horizon_keys)`
-    // that is either already in `used_frozen` or agreed upon at the exact same prefix position
-    // `(raw_start, raw_end, surface, kind)` by all beam candidates within 3.0 nats of `#1` becomes frozen —
-    // guarded by `freeze_min_score_gap` so ambiguous prefixes are never locked prematurely.
-    // Never freeze `EngAuto` or `EngTypo` spans so backward disambiguation can always fix English/Tiger boundaries.
-    let effective_freeze_keys = if config.enable_1jian_stem2 && config.freeze_horizon_keys == 8 {
-        12
-    } else {
-        config.freeze_horizon_keys
-    };
-    let horizon = total_keys.saturating_sub(effective_freeze_keys);
-    let mut updated_frozen: Vec<FrozenConstraint> = Vec::new();
-    let score_gap_ok = if config.freeze_min_score_gap > 0.0 && unique_hyps.len() >= 2 {
-        (unique_hyps[0].score - unique_hyps[1].score) >= config.freeze_min_score_gap
-    } else {
-        true
-    };
-
-    if let Some(best) = unique_hyps.first() {
-        let best_score = best.score;
-        for (idx, sp) in best.spans.iter().enumerate() {
-            if sp.raw_end > horizon
-                || matches!(
-                    sp.debug.kind,
-                    SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
-                )
-            {
-                break;
-            }
-            let already = used_frozen.iter().any(|fc| {
-                fc.raw_start == sp.raw_start
-                    && fc.raw_end == sp.raw_end
-                    && fc.surface == sp.debug.surface
-                    && fc.kind == sp.debug.kind
-            });
-            let agreed = unique_hyps
-                .iter()
-                .filter(|h| best_score - h.score <= 3.0)
-                .all(|h| {
-                    h.spans.get(idx).is_some_and(|other| {
-                        other.raw_start == sp.raw_start
-                            && other.raw_end == sp.raw_end
-                            && other.debug.surface == sp.debug.surface
-                            && other.debug.kind == sp.debug.kind
-                    })
-                });
-
-            if already || (score_gap_ok && agreed) {
-                updated_frozen.push(FrozenConstraint {
-                    raw_start: sp.raw_start,
-                    raw_end: sp.raw_end,
-                    surface: sp.debug.surface.clone(),
-                    kind: sp.debug.kind,
-                });
+    // Require prefix unanimity across Stage-2 `unique_hyps` AND (when neural is mounted) Stage-1
+    // `unique_hyps`, so mid-sentence `<eos>` reranking never prematurely freezes an active prefix.
+    let post_frozen = collect_unanimous_frozen(
+        &unique_hyps,
+        &used_frozen,
+        horizon,
+        config.freeze_min_score_gap,
+    );
+    let updated_frozen: Vec<FrozenConstraint> = if let Some(ref s1_f) = stage1_frozen {
+        let mut merged = Vec::with_capacity(post_frozen.len());
+        for fc in post_frozen {
+            let in_used = used_frozen.contains(&fc);
+            let in_s1 = s1_f.contains(&fc);
+            if in_used || in_s1 {
+                merged.push(fc);
             } else {
                 break;
             }
         }
-    }
+        merged
+    } else {
+        post_frozen
+    };
 
     // Mark `is_frozen` on spans matching `updated_frozen`.
     for hyp in &mut unique_hyps {
@@ -1809,7 +1795,7 @@ fn populate_dual_edges(
                     } else {
                         config.rare4_protection_bonus
                     };
-                    let tier_delta = if has_fivegram {
+                    let raw_tier_delta = if has_fivegram {
                         match entry.kind {
                             SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
                             SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
@@ -1878,6 +1864,14 @@ fn populate_dual_edges(
                             _ => 0.0,
                         }
                     };
+                    // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
+                    // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
+                    let nin_demotion = if entry.ch == '您' && slen == 2 && lock_at_end.is_none() {
+                        -2.40
+                    } else {
+                        0.0
+                    };
+                    let tier_delta = raw_tier_delta + nin_demotion;
                     let rank_scale = if has_fivegram {
                         0.05
                     } else if slen == 2 {
@@ -2269,11 +2263,17 @@ fn run_beam_dp(
 ) -> (Vec<BeamHyp>, Option<(Vec<ArenaNode>, Vec<(u32, u32)>)>) {
     let has_fg = lm.has_fivegram();
     let beam_width = if has_fg {
+        if config.enable_1jian_stem2 {
+            config.beam_width.max(96)
+        } else {
+            config.beam_width.max(64)
+        }
+    } else if config.enable_1jian_stem2 {
         config.beam_width.max(64)
     } else {
         config.beam_width.max(12)
     };
-    let final_beam_width = beam_width.max(24).max(max_returned_cands);
+    let final_beam_width = beam_width.max(32).max(max_returned_cands);
     let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
     let history_last_cjk = committed_history.chars().rev().find(|&c| is_cjk_char(c));
 
@@ -2353,7 +2353,8 @@ fn run_beam_dp(
 
     let frozen_end = frozen.last().map(|fc| fc.raw_end).unwrap_or(0);
     let mut buckets: Vec<Vec<ArenaNode>> = vec![Vec::new(); total_keys + 1];
-    let mut state_counts: HashMap<([ContextToken; 2], u32), u8> = HashMap::with_capacity(beam_width * 2);
+    let mut state_counts: HashMap<([ContextToken; 2], u64), u8> =
+        HashMap::with_capacity(beam_width * 2);
     let mut seen_hashes: HashSet<u64> = HashSet::with_capacity(beam_width * 2);
 
     if reused_len < total_keys {
@@ -3034,7 +3035,7 @@ fn prune_nodes_into(
     nodes: &mut [ArenaNode],
     beam_width: usize,
     has_fg: bool,
-    state_counts: &mut HashMap<([ContextToken; 2], u32), u8>,
+    state_counts: &mut HashMap<([ContextToken; 2], u64), u8>,
     seen_hashes: &mut HashSet<u64>,
     dst: &mut Vec<ArenaNode>,
 ) -> (u32, u32) {
@@ -3042,12 +3043,22 @@ fn prune_nodes_into(
     state_counts.clear();
     seen_hashes.clear();
     let start = dst.len() as u32;
-    let max_per_state = if has_fg { 4 } else { 3 };
+    let max_per_state = if has_fg { 5 } else { 3 };
     let mut kept_count = 0usize;
 
     for node in nodes.iter().copied() {
-        let extra = if has_fg && node.fg_hist_len >= 3 {
-            node.fg_hist[(node.fg_hist_len - 3) as usize]
+        let extra: u64 = if has_fg {
+            let c3 = if node.fg_hist_len >= 3 {
+                u64::from(node.fg_hist[(node.fg_hist_len - 3) as usize])
+            } else {
+                0
+            };
+            let c4 = if node.fg_hist_len >= 4 {
+                u64::from(node.fg_hist[(node.fg_hist_len - 4) as usize])
+            } else {
+                0
+            };
+            (c3 << 32) | c4
         } else {
             0
         };
@@ -3079,12 +3090,92 @@ fn render_spans_text(spans: &[SpanRangeDebug], pangu_spacing: bool) -> String {
     out
 }
 
+fn collect_unanimous_frozen(
+    unique_hyps: &[BeamHyp],
+    used_frozen: &[FrozenConstraint],
+    horizon: usize,
+    freeze_min_score_gap: f64,
+) -> Vec<FrozenConstraint> {
+    let mut out: Vec<FrozenConstraint> = Vec::new();
+    let score_gap_ok = if freeze_min_score_gap > 0.0 && unique_hyps.len() >= 2 {
+        (unique_hyps[0].score - unique_hyps[1].score) >= freeze_min_score_gap
+    } else {
+        true
+    };
+    let Some(best) = unique_hyps.first() else {
+        return out;
+    };
+    let best_score = best.score;
+    for (idx, sp) in best.spans.iter().enumerate() {
+        if sp.raw_end > horizon
+            || matches!(
+                sp.debug.kind,
+                SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
+            )
+        {
+            break;
+        }
+        let already = used_frozen.iter().any(|fc| {
+            fc.raw_start == sp.raw_start
+                && fc.raw_end == sp.raw_end
+                && fc.surface == sp.debug.surface
+                && fc.kind == sp.debug.kind
+        });
+        let agreed = unique_hyps
+            .iter()
+            .filter(|h| best_score - h.score <= 3.0)
+            .all(|h| {
+                h.spans.get(idx).is_some_and(|other| {
+                    other.raw_start == sp.raw_start
+                        && other.raw_end == sp.raw_end
+                        && other.debug.surface == sp.debug.surface
+                        && other.debug.kind == sp.debug.kind
+                })
+            });
+        if already || (score_gap_ok && agreed) {
+            out.push(FrozenConstraint {
+                raw_start: sp.raw_start,
+                raw_end: sp.raw_end,
+                surface: sp.debug.surface.clone(),
+                kind: sp.debug.kind,
+            });
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn en_auto_signature(hyp: &BeamHyp) -> Vec<(usize, usize)> {
     hyp.spans
         .iter()
         .filter(|sp| matches!(sp.debug.kind, SpanKind::EngAuto | SpanKind::EngTypo))
         .map(|sp| (sp.raw_start, sp.raw_end))
         .collect()
+}
+
+fn unlocked_jx_ni_spans(hyp: &BeamHyp) -> Vec<(usize, usize)> {
+    hyp.spans
+        .iter()
+        .filter(|sp| {
+            sp.debug.raw_code == "jx"
+                && sp.debug.locked_rank.is_none()
+                && sp.debug.surface == "你"
+        })
+        .map(|sp| (sp.raw_start, sp.raw_end))
+        .collect()
+}
+
+fn flips_unlocked_ni_to_nin(hyp: &BeamHyp, ni_spans: &[(usize, usize)]) -> bool {
+    if ni_spans.is_empty() {
+        return false;
+    }
+    hyp.spans.iter().any(|sp| {
+        sp.debug.raw_code == "jx"
+            && sp.debug.locked_rank.is_none()
+            && sp.debug.surface == "您"
+            && ni_spans.contains(&(sp.raw_start, sp.raw_end))
+    })
 }
 
 /// Margin-gated Stage-2 Tiny-Transformer reranker with `0 µs` early-exit guards,
@@ -3128,7 +3219,12 @@ fn maybe_rerank_with_neural(
         return;
     }
 
-    let k = unique_hyps.len().min(nn.top_k_rerank());
+    let k_cap = if config.enable_1jian_stem2 {
+        nn.top_k_rerank().max(16)
+    } else {
+        nn.top_k_rerank()
+    };
+    let k = unique_hyps.len().min(k_cap);
     if k < 2 {
         return;
     }
@@ -3138,6 +3234,7 @@ fn maybe_rerank_with_neural(
     } else {
         None
     };
+    let top0_ni_spans = unlocked_jx_ni_spans(&unique_hyps[0]);
 
     let mut eligible_indices: Vec<usize> = Vec::with_capacity(k);
     eligible_indices.push(0);
@@ -3153,6 +3250,9 @@ fn maybe_rerank_with_neural(
             if en_auto_signature(hyp) != *sig0 {
                 continue;
             }
+        }
+        if flips_unlocked_ni_to_nin(hyp, &top0_ni_spans) {
+            continue;
         }
         eligible_indices.push(i);
     }
@@ -3799,5 +3899,75 @@ W\t甲乙\t1.4\n\
             "common char should keep rare4_protection_bonus in 2code, got {}",
             common_2c.spans[0].tier_delta
         );
+    }
+
+    #[test]
+    fn test_ni_outranks_nin_on_unlocked_jx_preserving_jxy_and_rank_lock() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::TinyTransformerLm;
+        let yaml = "\
+...\n\
+谢\t500000\tsz\n\
+你\t1150732\tjx\n\
+你\t256\tjxyx\n\
+您\t70259\tjxy\n\
+您\t397\tjxyh\n\
+";
+        let lm_tsv = "\
+U\t谢\t-5.0\n\
+U\t你\t-4.5\n\
+U\t您\t-4.6\n\
+B\t谢谢\t-0.8\n\
+B\t谢你\t-2.4\n\
+B\t谢您\t-1.2\n\
+W\t谢谢\t1.8\n\
+";
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).expect("ni/nin dict");
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        fx.config.app_profile = AppProfile::General;
+
+        // Mount a synthetic neural reranker strongly biased toward `您` (token 8) over `你` (token 7).
+        let cfg_nn = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 50.0,
+            ..SyntheticConfig::default()
+        };
+        let bytes_nn = build_synthetic_tgrnn01(
+            &cfg_nn,
+            &['谢', '你', '您'],
+            &[(7, -8.0), (8, 20.0)],
+            true,
+        );
+        fx.lm
+            .set_neural(TinyTransformerLm::from_bytes(bytes_nn).expect("load ni/nin nn"));
+
+        // 1. Unlocked `szszjx` ranks `谢谢你` #1 in both standard and 2code modes.
+        for stem2 in [false, true] {
+            fx.config.enable_1jian_stem2 = stem2;
+            let out = fx.decode(&[dual("szszjx")], None);
+            assert_eq!(
+                out.candidates[0].text, "谢谢你",
+                "unlocked jx must rank 你 above 您 (stem2={stem2})"
+            );
+            assert!(
+                out.candidates.iter().any(|c| c.text == "谢谢您"),
+                "谢谢您 should remain available in candidate list (stem2={stem2})"
+            );
+        }
+
+        // 2. Explicit 3-code `szszjxy` ranks `谢谢您` #1.
+        fx.config.enable_1jian_stem2 = false;
+        let out_jxy = fx.decode(&[dual("szszjxy")], None);
+        assert_eq!(out_jxy.candidates[0].text, "谢谢您");
+
+        // 3. `;` rank-2 lock on `jx` (`locks[2] = Some(2)`) selects `您`.
+        let locked_jx = LatticeSegment::Dual {
+            keys: "jx".to_string(),
+            locks: vec![None, None, Some(2)],
+        };
+        let out_locked = fx.decode(&[locked_jx], None);
+        assert_eq!(out_locked.candidates[0].text, "您");
     }
 }

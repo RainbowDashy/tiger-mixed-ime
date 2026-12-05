@@ -70,13 +70,14 @@ cargo run --release --bin sentence-bench -- \
 cargo run --release --bin ime-bench
 ```
 
-### 当前基准结果（`AppProfile::General`，`code_mode=standard`，`NOLEARN`）
+### 当前基准结果（`AppProfile::General`，`NOLEARN`）
 
-| 评测集 | 3-gram 首选率 (`Hit@5`) | 3-gram 字准确率 | 5-gram 首选率 (`Hit@5`) | 5-gram 字准确率 |
+| 评测集 | 3-gram (`11 MB`) | 3-gram + `Tiger-Micro-6L` (`+7.94 MB`) | `TGRLM04` (`37.8 MB`) + `Tiger-Micro-6L` | `387 MB` 5-gram + `Tiger-Micro-6L` |
 | :--- | :---: | :---: | :---: | :---: |
-| **Chime Holdout** (`1,010`) | `96.44%` (`98.91%`) | `99.46%` | **`99.41%`** (`100.00%`) | `99.94%` |
-| **万象语料** (`399`) | `95.74%` (`99.25%`) | `99.46%` | **`98.25%`** (`100.00%`) | `99.86%` |
-| **虎符 100** (`99`) | `91.92%` (`97.98%`) | `99.12%` | **`97.98%`** (`100.00%`) | `99.83%` |
-| **内置混合套件** (`91`) | `94.51%` (`96.70%`) | `99.30%` | **`97.80%`** (`98.90%`) | `99.89%` |
+| **Chime Holdout `std`** (`1,010`) | `96.53%` (`99.60%`) | `98.32%` (`99.60%`) | **`98.61%`** (`99.80%`) | **`99.70%`** (`100.00%`) |
+| **Chime Holdout `2code`** (`1,010`) | `71.29%` (`88.91%`) | `79.60%` (`90.00%`) | **`90.79%`** (`97.72%`) | **`95.64%`** (`99.60%`) |
+| **万象语料 `std`** (`399`) | `95.99%` (`100.00%`) | **`98.75%`** (`100.00%`) | `97.99%` (`99.75%`) | `98.25%` (`100.00%`, Stage-1) |
+| **虎符 100 `std`** (`99`) | `91.92%` (`100.00%`) | **`96.97%`** (`100.00%`) | `95.96%` (`100.00%`) | `97.98%` (`100.00%`, Stage-1) |
+| **内置混合套件 `std`** (`91`) | `94.51%` no-case (`98.90%`) | **`97.80%`** (`98.90%` no-case) | **`97.80%`** (`98.90%` no-case) | **`97.80%`** (`98.90%`) |
 
-> **可选五阶大模型挂载**：由于 `sentence-fivegram-mobile.bin`（`TCSKNM03`，约 387 MB）超出 Git 单文件体积限制，已被 `.gitignore` 忽略。可从 `viui798/viui-tiger-sentense` 的 `v0.3.28` Release 下载并解压其中的 `sentence-fivegram-mobile.bin`（压缩包内带一层目录前缀）放到 `data/sentence-fivegram-mobile.bin`，或通过环境变量 `TIGER_FIVEGRAM_BIN=/path/to/sentence-fivegram-mobile.bin` 指定路径即可自动启用。
+> **可选五阶与神经重排模型挂载**：大体积二进制模型均被 `.gitignore` 忽略。完整从零构建、裁剪、量化蒸馏与评测复现流程见 [docs/TRAINING.md](docs/TRAINING.md) 与 [docs/COLAB.md](docs/COLAB.md)（支持 `TIGER_FIVEGRAM_BIN` 挂载 `TGRLM04` `37.8 MB` 或 `TCSKNM03` `387 MB` 五阶模型，及 `TIGER_NEURAL_BIN` 挂载 `TGRNN01` `int8` `Tiger-Micro-4L/6L` 二阶段重排模型）。

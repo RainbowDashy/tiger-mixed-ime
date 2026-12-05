@@ -152,6 +152,7 @@ pub struct NeuralScratch {
     k_cache: Vec<f32>,
     v_cache: Vec<f32>,
     h_final_cache: Vec<f32>,
+    log_z_cache: Vec<f32>,
     step_lp_cache: Vec<f64>,
     computed_tokens: Vec<u16>,
     scored_next: Vec<u32>,
@@ -203,6 +204,9 @@ impl NeuralScratch {
         if self.h_final_cache.len() < hf_total {
             self.h_final_cache.resize(hf_total, 0.0);
         }
+        if self.log_z_cache.len() < max_seq {
+            self.log_z_cache.resize(max_seq, f32::NAN);
+        }
         if self.step_lp_cache.len() < max_seq {
             self.step_lp_cache.resize(max_seq, 0.0);
         }
@@ -242,6 +246,7 @@ pub struct TinyTransformerLm {
     lm_bias: Vec<f32>,
     snlm_w_z: Vec<f32>,
     snlm_b_z: f32,
+    exact_log_z: bool,
 }
 
 #[inline]
@@ -400,6 +405,15 @@ impl TinyTransformerLm {
         } else {
             (self.alpha_3g, self.eos_w_3g, self.gate_tau_3g)
         }
+    }
+
+    pub fn set_exact_log_z(&mut self, exact: bool) {
+        self.exact_log_z = exact;
+    }
+
+    #[inline]
+    pub fn exact_log_z(&self) -> bool {
+        self.exact_log_z
     }
 
     pub fn override_params(
@@ -747,6 +761,7 @@ impl TinyTransformerLm {
             lm_bias,
             snlm_w_z,
             snlm_b_z,
+            exact_log_z: false,
         })
     }
 
@@ -887,13 +902,61 @@ impl TinyTransformerLm {
     }
 
     #[inline]
-    fn snlm_step_ln_prob(&self, h_final: &[f32], next_token_id: u16) -> f64 {
+    fn raw_token_logit(&self, h_final: &[f32], next_token_id: u16) -> f32 {
         let id = (next_token_id as usize).min(self.vocab_size - 1);
         let d = self.data.as_slice();
         let row = &d[self.lm_head.w_off + id * self.d_model
             ..self.lm_head.w_off + (id + 1) * self.d_model];
-        let raw_logit = dot_i8_f32(row, h_final) * self.lm_head.scales[id] + self.lm_bias[id];
-        let log_z = dot_f32(&self.snlm_w_z, h_final) + self.snlm_b_z;
+        dot_i8_f32(row, h_final) * self.lm_head.scales[id] + self.lm_bias[id]
+    }
+
+    fn compute_exact_log_z(&self, h_final: &[f32]) -> f32 {
+        let d = self.data.as_slice();
+        let w_all = &d[self.lm_head.w_off..self.lm_head.w_off + self.lm_head.w_len];
+        let cols = self.d_model;
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut sum_exp = 0.0f64;
+        for (r, (&scale, &bias)) in self
+            .lm_head
+            .scales
+            .iter()
+            .zip(self.lm_bias.iter())
+            .enumerate()
+        {
+            let row = &w_all[r * cols..(r + 1) * cols];
+            let z = dot_i8_f32(row, h_final) * scale + bias;
+            if z > max_logit {
+                if max_logit.is_finite() {
+                    sum_exp *= f64::from(max_logit - z).exp();
+                }
+                max_logit = z;
+                sum_exp += 1.0;
+            } else {
+                sum_exp += f64::from(z - max_logit).exp();
+            }
+        }
+        max_logit + (sum_exp.ln() as f32)
+    }
+
+    #[inline]
+    fn step_ln_prob_with_cached_z(
+        &self,
+        h_final: &[f32],
+        next_token_id: u16,
+        cached_log_z: &mut f32,
+    ) -> f64 {
+        let raw_logit = self.raw_token_logit(h_final, next_token_id);
+        let log_z = if cached_log_z.is_finite() {
+            *cached_log_z
+        } else {
+            let z = if self.exact_log_z {
+                self.compute_exact_log_z(h_final)
+            } else {
+                dot_f32(&self.snlm_w_z, h_final) + self.snlm_b_z
+            };
+            *cached_log_z = z;
+            z
+        };
         f64::from(raw_logit - log_z)
     }
 
@@ -1034,8 +1097,9 @@ impl TinyTransformerLm {
         for p in 0..needed_states {
             self.forward_step(prep.tokens[p], p, scratch);
             if p + 1 >= prep.ctx_len {
+                let mut z_slot = f32::NAN;
                 let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                let lp = self.snlm_step_ln_prob(h_final, prep.tokens[p + 1]);
+                let lp = self.step_ln_prob_with_cached_z(h_final, prep.tokens[p + 1], &mut z_slot);
                 cand_ll += lp;
                 if include_eos && p + 1 == needed_states {
                     eos_lp = lp;
@@ -1125,13 +1189,15 @@ impl TinyTransformerLm {
             scratch.computed_tokens.truncate(lcp);
             scratch.scored_next.truncate(lcp);
 
-            // Reuse cached Transformer hidden states for `0..lcp`; only re-evaluate SNLM head
-            // at positions `>= score_start` whose predicted next token changed (or wasn't scored).
+            // Reuse cached Transformer hidden states & log_z for `0..lcp`; only re-evaluate target
+            // logit at positions `>= score_start` whose predicted next token changed (or wasn't scored).
             for p in score_start..lcp {
                 let next_tok = seq[p + 1];
                 if scratch.scored_next[p] != u32::from(next_tok) {
                     let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                    scratch.step_lp_cache[p] = self.snlm_step_ln_prob(h_final, next_tok);
+                    let z_slot = &mut scratch.log_z_cache[p];
+                    scratch.step_lp_cache[p] =
+                        self.step_ln_prob_with_cached_z(h_final, next_tok, z_slot);
                     scratch.scored_next[p] = u32::from(next_tok);
                 }
             }
@@ -1140,10 +1206,13 @@ impl TinyTransformerLm {
             for p in lcp..needed_states {
                 self.forward_step(seq[p], p, scratch);
                 scratch.computed_tokens.push(seq[p]);
+                scratch.log_z_cache[p] = f32::NAN;
                 if p >= score_start {
                     let next_tok = seq[p + 1];
                     let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                    scratch.step_lp_cache[p] = self.snlm_step_ln_prob(h_final, next_tok);
+                    let z_slot = &mut scratch.log_z_cache[p];
+                    scratch.step_lp_cache[p] =
+                        self.step_ln_prob_with_cached_z(h_final, next_tok, z_slot);
                     scratch.scored_next.push(u32::from(next_tok));
                 } else {
                     scratch.scored_next.push(UNSCORED_NEXT);
@@ -1817,5 +1886,44 @@ mod tests {
         let mut bad_nan = build_synthetic_tgrnn01(&cfg_2code, &['我', '们'], &[], true);
         bad_nan[120..124].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(TinyTransformerLm::from_bytes(bad_nan).is_err());
+    }
+
+    #[test]
+    fn test_exact_log_z_normalized_probs_and_lcp_parity() {
+        let cfg = SyntheticConfig {
+            d_model: 16,
+            n_layers: 2,
+            ..SyntheticConfig::default()
+        };
+        let chars = ['我', '们', '今', '天'];
+        let bytes = build_synthetic_tgrnn01(&cfg, &chars, &[(6, 3.0), (7, 1.5)], false);
+        let mut nn = TinyTransformerLm::from_bytes(bytes).expect("load");
+        nn.set_exact_log_z(true);
+        assert!(nn.exact_log_z());
+
+        // Single-token probability distribution over the entire vocab sums to 1.0.
+        let mut scratch = NeuralScratch::new();
+        scratch.ensure_capacity(&nn);
+        nn.forward_step(BOS_ID, 0, &mut scratch);
+        let mut z_slot = f32::NAN;
+        let h0 = &scratch.h_final_cache[..nn.d_model];
+        let mut prob_sum = 0.0f64;
+        for tok in 0..(nn.vocab_size as u16) {
+            let lp = nn.step_ln_prob_with_cached_z(h0, tok, &mut z_slot);
+            prob_sum += lp.exp();
+        }
+        assert!(
+            (prob_sum - 1.0).abs() < 1e-5,
+            "exact_log_z probabilities must sum to 1.0, got {prob_sum}"
+        );
+
+        // LCP shared-prefix batch scoring matches standalone scoring bit-for-bit under exact_log_z.
+        let cands = ["我们今天", "我们今", "我今", "今天"];
+        let batch = nn.score_candidates_shared_prefix("我", &cands, true);
+        for (i, &c) in cands.iter().enumerate() {
+            let solo = nn.score_candidate("我", c, true);
+            assert_eq!(batch[i].0.to_bits(), solo.0.to_bits());
+            assert_eq!(batch[i].1.to_bits(), solo.1.to_bits());
+        }
     }
 }

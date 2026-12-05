@@ -27,6 +27,7 @@ struct ProbCacheEntry {
     hist: [u32; 4],
     next_cp: u32,
     hist_len: u8, // 0..=4 for valid entries; EMPTY_HIST_LEN (0xFF) for empty slot
+    matched_order: u8,
     val: f64,
 }
 
@@ -35,6 +36,7 @@ impl ProbCacheEntry {
         hist: [0; 4],
         next_cp: 0,
         hist_len: EMPTY_HIST_LEN,
+        matched_order: 0,
         val: 0.0,
     };
 }
@@ -737,7 +739,15 @@ impl FivegramLm {
     /// Zero-allocation natural-log conditional probability `ln P(cp | h)`!
     #[inline]
     pub fn step_ln_prob(&self, h: &[u32], cp: u32) -> f64 {
+        self.step_ln_prob_with_order(h, cp).0
+    }
+
+    /// Zero-allocation natural-log conditional probability `ln P(cp | h)` paired with
+    /// the highest observed n-gram order (`2..=5`, `1` for in-vocab unigram, `0` for `<unk>`).
+    #[inline]
+    pub fn step_ln_prob_with_order(&self, h: &[u32], cp: u32) -> (f64, u8) {
         let target = self.id_of(cp);
+        let uni_order: u8 = if target == self.unknown_id { 0 } else { 1 };
         let n = h.len().min(4);
         let mut ids_full = [0u16; 4];
         let base = h.len() - n;
@@ -754,18 +764,22 @@ impl FivegramLm {
                         self.lookup_tcsknm03(*qbytes, dirs, ctx_len + 1, slice, target)
                     {
                         if observed {
-                            return (total_log10 + p) * std::f64::consts::LN_10;
+                            return (
+                                (total_log10 + p) * std::f64::consts::LN_10,
+                                (ctx_len + 1) as u8,
+                            );
                         }
                         total_log10 += bow;
                     }
                 }
                 let uni = self.unigram_log10_for(target);
-                (total_log10 + uni) * std::f64::consts::LN_10
+                ((total_log10 + uni) * std::f64::consts::LN_10, uni_order)
             }
             FivegramBackend::Tgrlm04 { levels } => {
                 let mut best_log10 = self.unigram_log10_for(target);
+                let mut matched_order = uni_order;
                 if n == 0 {
-                    return best_log10 * std::f64::consts::LN_10;
+                    return (best_log10 * std::f64::consts::LN_10, matched_order);
                 }
                 let d = self.data.as_slice();
                 let mut node_idx = ids_full[n - 1] as usize;
@@ -777,6 +791,7 @@ impl FivegramLm {
                     if let Some(prob_q) = self.tgrlm04_find_succ(lvl_meta, node_idx, target) {
                         let q = self.quant[lvl + 1];
                         best_log10 = q.pmin + f64::from(prob_q) * q.pstep;
+                        matched_order = (lvl + 2) as u8;
                     } else {
                         let bow_q = u32::from(d[lvl_meta.bow_off + node_idx]);
                         best_log10 += decode_backoff(bow_q, self.quant[lvl]);
@@ -793,7 +808,7 @@ impl FivegramLm {
                         break;
                     }
                 }
-                best_log10 * std::f64::consts::LN_10
+                (best_log10 * std::f64::consts::LN_10, matched_order)
             }
         }
     }
@@ -807,20 +822,32 @@ impl FivegramLm {
         next_cp: u32,
         cache: &mut FivegramProbCache,
     ) -> f64 {
+        self.step_ln_prob_cached_with_order(history, next_cp, cache).0
+    }
+
+    /// Cached `(ln_prob, matched_order)` pair using `FivegramProbCache`.
+    #[inline]
+    pub fn step_ln_prob_cached_with_order(
+        &self,
+        history: &[u32],
+        next_cp: u32,
+        cache: &mut FivegramProbCache,
+    ) -> (f64, u8) {
         let (hist, hist_len) = pack_history(history);
         let idx = cache.slot_index(hist, hist_len, next_cp);
         let entry = &cache.entries[idx];
         if entry.hist_len == hist_len && entry.hist == hist && entry.next_cp == next_cp {
-            return entry.val;
+            return (entry.val, entry.matched_order);
         }
-        let val = self.step_ln_prob(history, next_cp);
+        let (val, matched_order) = self.step_ln_prob_with_order(history, next_cp);
         cache.entries[idx] = ProbCacheEntry {
             hist,
             next_cp,
             hist_len,
+            matched_order,
             val,
         };
-        val
+        (val, matched_order)
     }
 
     #[inline]
@@ -1669,20 +1696,28 @@ mod tests {
 
         let mut cache = FivegramProbCache::with_capacity(16);
         for &(hist, target) in queries {
-            let p_tcs = lm_tcs.step_ln_prob(hist, target);
-            let p_tgr = lm_tgr.step_ln_prob(hist, target);
+            let (p_tcs, ord_tcs) = lm_tcs.step_ln_prob_with_order(hist, target);
+            let (p_tgr, ord_tgr) = lm_tgr.step_ln_prob_with_order(hist, target);
+            assert_eq!(
+                ord_tgr, ord_tcs,
+                "matched_order mismatch for hist={hist:?}, target={target:#x}"
+            );
             assert!(
                 (p_tgr - p_tcs).abs() < 1e-6,
                 "TGRLM04 vs TCSKNM03 mismatch for hist={hist:?}, target={target:#x}: tgr={p_tgr}, tcs={p_tcs}"
             );
-            let p_cached = lm_tgr.step_ln_prob_cached(hist, target, &mut cache);
+            let (p_cached, ord_cached) =
+                lm_tgr.step_ln_prob_cached_with_order(hist, target, &mut cache);
             assert_eq!(p_cached.to_bits(), p_tgr.to_bits());
+            assert_eq!(ord_cached, ord_tgr);
         }
         // Second pass exercises cache hits & evictions
         for &(hist, target) in queries {
-            let p_tgr = lm_tgr.step_ln_prob(hist, target);
-            let p_cached = lm_tgr.step_ln_prob_cached(hist, target, &mut cache);
+            let (p_tgr, ord_tgr) = lm_tgr.step_ln_prob_with_order(hist, target);
+            let (p_cached, ord_cached) =
+                lm_tgr.step_ln_prob_cached_with_order(hist, target, &mut cache);
             assert_eq!(p_cached.to_bits(), p_tgr.to_bits());
+            assert_eq!(ord_cached, ord_tgr);
         }
 
         // 5. Corrupt TGRLM04 rejection without panic or OOM

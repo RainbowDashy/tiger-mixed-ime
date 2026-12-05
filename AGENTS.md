@@ -16,7 +16,7 @@ Every crate in `crates/` (except platform FFI shells where needed) enforces `#![
 
 ## Benchmarking Discipline
 
-`Engine::load_from_dir` automatically mounts `data/sentence-fivegram-mobile.bin` (or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-micro-4l.tgrnn` (or `TIGER_NEURAL_BIN`, e.g. `data/tiger-micro-6l.tgrnn`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under `--app-profile general` (`NOLEARN` baseline; pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
+`Engine::load_from_dir` automatically mounts `data/sentence-fivegram-mobile.bin` (or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-micro-4l.tgrnn` (or `TIGER_NEURAL_BIN`, e.g. `data/tiger-micro-6l.tgrnn`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`, `TIGER_NEURAL_EXACT_Z`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under `--app-profile general` (`NOLEARN` baseline; pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
 
 ```bash
 # Fetch external corpora into gitignored benchmarks/external/
@@ -49,17 +49,17 @@ cargo run --release --bin ime-bench
   * `data/tiger-fivegram-prune25m.bin` (`26.53 MB`, `TCSKNM03` v2 `qbytes=1`) and `data/tiger-micro-4l.tgrnn` (`3.83 MB`, `TGRNN01` `int8` `4L` `d=160` GQA + SNLM).
   * `data/sentence-fivegram-mobile.bin` (`~387 MB`, `TCSKNM03` v1) from `viui798/viui-tiger-sentense` release `v0.3.28` (nested directory prefix inside release zip).
 * Current `AppProfile::General` (`NOLEARN`) reference baselines (full matrix in [docs/TRAINING.md](docs/TRAINING.md)):
-  * **Built-in 3-gram (`11 MB`):** Chime `96.44%` (`71.09%` `2code`), Wanxiang `95.74%`, Hufu 100 `91.92%`, Built-in `94.51%`; `p50 ~0.30–0.38 ms`.
-  * **3-gram + `Tiger-Micro-4L` (`+3.83 MB`):** Chime `97.62%` (`74.65%` `2code`), Wanxiang `96.99%` (`100%` Hit@5), Hufu 100 `94.95%` (`100%` Hit@5), Built-in `95.60%`; `p50 ~0.34–0.39 ms`.
-  * **3-gram + `Tiger-Micro-6L` (`+7.94 MB`):** Chime **`98.22%`** (`79.21%` `2code`), Wanxiang **`98.75%`** (`100%` Hit@5 — beats `387 MB` 5-gram), Hufu 100 **`96.97%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.37–0.49 ms`.
-  * **`TGRLM04` Trie 5-gram (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`98.42%`** (`100%` mixed/dialogue/prose/idioms), Chime `2code` **`89.50%`** (`96.83%` Hit@5, `98.55%` char acc; `+18.91pp` over 3-gram baseline), Wanxiang **`97.74%`**, Hufu 100 **`94.95%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.46–0.58 ms` (`0.84–1.39 ms` on `2code`, `2.5×` faster than `TCSKNM03`).
-  * **Legacy `387 MB` 5-gram + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`99.41%`** (`100%` Hit@5, `99.94%` char acc), Chime `2code` **`95.35%`** (up from `93.47%` un-reranked; un-reranked `387 MB` 5-gram: Wanxiang `98.25%`, Hufu 100 `97.98%`, Built-in `97.80%`; `p50 ~2.2–2.9 ms`).
+  * **Built-in 3-gram (`11 MB`):** Chime `96.53%` (`71.29%` `2code`), Wanxiang `95.99%` (`100%` Hit@5), Hufu 100 `91.92%` (`100%` Hit@5), Built-in `94.51%` no-case; `p50 ~0.29–0.39 ms`.
+  * **3-gram + `Tiger-Micro-4L` (`+3.83 MB`):** Chime `97.72%` (`75.15%` `2code`), Wanxiang `96.99%` (`100%` Hit@5), Hufu 100 `94.95%` (`100%` Hit@5), Built-in `95.60%`; `p50 ~0.34–0.39 ms`.
+  * **3-gram + `Tiger-Micro-6L` (`+7.94 MB`):** Chime **`98.32%`** (`79.60%` `2code`), Wanxiang **`98.75%`** (`100%` Hit@5 — beats `387 MB` 5-gram), Hufu 100 **`96.97%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.39–0.56 ms`.
+  * **`TGRLM04` Trie 5-gram (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`98.61%`** (`99.80%` Hit@5), Chime `2code` **`90.79%`** (`97.72%` Hit@5, `98.02%` Hit@16, `98.79%` char acc; `+19.50pp` over 3-gram baseline), Wanxiang **`97.99%`** (`99.75%` Hit@5), Hufu 100 **`95.96%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.47–0.60 ms` (`~1.4–2.0 ms` on `2code`).
+  * **Legacy `387 MB` 5-gram + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`99.70%`** (`1007/1010`, `100%` Hit@5, `99.96%` char acc), Chime `2code` **`95.64%`** (`99.60%` Hit@5; un-reranked `387 MB` 5-gram: Wanxiang `98.25%`, Hufu 100 `97.98%`, Built-in `97.80%`; `p50 ~1.6–2.9 ms`).
 
 ### Do Not Tune Against the Bayes Error Floor
 
-`sentence-bench` resets `Session::new` for every line. Isolated sentences inevitably contain context-free same-code ties where both readings are valid (e.g. `武先生` vs `万先生`, `给你回电话` vs `给您回电话`, `开发账号` vs `开设账号`).
+`sentence-bench` resets `Session::new` for every line. Isolated sentences inevitably contain context-free same-code ties where both readings are valid (e.g. `武先生` vs `万先生`, `开发账号` vs `开设账号`, `找出来` vs `挑出来`).
 
-* **Never** hand-tune unigram or tier weights to force Top-1 on contextless proper-noun or politeness ties — doing so regresses the mirror case.
+* **Never** hand-tune unigram or tier weights to force Top-1 on contextless proper-noun or near-synonym ties — doing so regresses the mirror case. *(Exception: explicit dictionary priority `你 > 您` on unlocked 2-key `jx` — `你` is explicit 2-code `jx` while `您` is `jxy`/`jxyh`.)*
 * If the expected sentence is already at `#2` (**Hit@5 = 99%–100%**), letting the user disambiguate with `;` or a 3rd/4th code (or session `committed_history` across sentences) is the intended behavior.
 
 ### Colab GPU, TPU & High-RAM Runs
@@ -74,13 +74,14 @@ cargo run --release --bin ime-bench
    * Modeless ZH/EN mixing is a core differentiator over pure-ZH Tiger engines. Do not strip it out, and do not re-enable mid-sentence `EngTypo` in `AppProfile::General` (it causes the bulk of pure-ZH hijacks and English latency overhead for zero accuracy gain on clean mixed text).
    * Keep `min_en_auto_len = 3` and the 3/4-letter non-tech English guards active when `!has_fivegram` in `AppProfile::General`.
 2. **Monotonic word cohesion (`W`) across dictionary sources ([lm.rs](crates/tiger-core/src/lm.rs)):**
-   * Any secondary phrase table merged at load time (e.g. `tigress_ci`) must map onto the **same monotonic `W` curve** as `zh_lm.tsv`. Never assign higher `W` to low-weight tail phrases than to high-frequency `zh_lm.tsv` words — inverted `W` breaks both 3-gram segmentation and 5-gram OOV rescue.
+   * Any secondary phrase table merged at load time (e.g. `tigress_ci`) must map onto the **same monotonic `W` curve** as `zh_lm.tsv`. Never assign higher `W` to low-weight tail phrases than to high-frequency `zh_lm.tsv` words — inverted `W` breaks both 3-gram segmentation and 5-gram OOV/backoff rescue (`step_ln_prob_with_order` keeps `W <= 0.60` when `matched_order >= 4` and restores monotonic `W` only on pruned backoffs).
 3. **Strict dictionary subtier ordering ([dict.rs](crates/tiger-core/src/dict.rs), [decoder.rs](crates/tiger-core/src/decoder.rs)):**
-   * Within a code bucket, explicit short codes (`is_explicit_short && weight > 0`) must strictly outrank `Stem2` and derived 2/3-code prefixes.
+   * Within a code bucket, explicit short codes (`is_explicit_short && weight > 0`) must strictly outrank `Stem2` and derived 2/3-code prefixes. On unlocked 2-key `jx`, `你` (`jx`) strictly outranks derived 2-prefix `您` (`jxy`/`jxyh`), and Stage-2 neural reranking must never flip unlocked `jx:你 -> 您`.
    * When `!config.enable_1jian_stem2`, `SpanKind::Stem2` entries must carry a soft penalty rather than competing at parity.
    * Any `tier_delta` edit on derived prefixes must be verified on **both** 3-gram and 5-gram suites, as 5-gram log-prob scales are sensitive to tier offsets.
-4. **Freeze-horizon safety ([decoder.rs](crates/tiger-core/src/decoder.rs)):**
-   * Check prefix unanimity across full `final_nodes` before Top-N truncation.
+4. **Beam Markov state & freeze-horizon safety ([decoder.rs](crates/tiger-core/src/decoder.rs)):**
+   * `prune_nodes_into` must key 5-gram state diversity on all 4 `fg_hist` codepoints so 4-character bridges (`V + 了 + 一 + 个`) do not merge distinct prefixes prematurely.
+   * Require prefix unanimity across **both** Stage-1 and Stage-2 candidate sets when neural reranking is mounted, so mid-sentence `<eos>` reranking never prematurely freezes prefixes.
    * Never freeze `EngAuto`, `EngTypo`, or a hypothesis ending in `SpanKind::IncompleteTail`, so backward disambiguation can still repair ZH/EN and partial-code boundaries.
 
 ## Multi-Agent Changes

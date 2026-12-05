@@ -399,14 +399,22 @@ impl ZhLm {
     fn apply_oov_compound_rescue_with_match(
         &self,
         base: f64,
+        matched_order: u8,
+        hist_depth: u8,
         ch: char,
         zh_tail: &[char; 4],
         zh_tail_len: u8,
     ) -> (f64, f64) {
-        // OOV compound rescue: when the 5-gram has NO observed bigram for `(prev_c, ch)`
-        // (e.g. modern IME/tech terms like `虎码`), check our 130k `words_short` lexicon!
+        // OOV & pruned-backoff compound rescue:
+        // - When the 5-gram has NO observed bigram (`!observed`), apply full OOV rescue.
+        // - When the 5-gram hits a full 4/5-gram (`matched_order >= 4`), cap lexical boost at `<= 0.60`
+        //   so unpruned 5-grams never double-count.
+        // - When a compact/pruned 5-gram backs off (`matched_order <= 2` despite `hist_depth >= 2`,
+        //   or `matched_order < best_w_len` inside a `>= 3`-char word), apply a monotonic `W` boost
+        //   proportional to backoff severity.
         let tlen = (zh_tail_len as usize).min(4);
         let mut best_w = 0.0_f64;
+        let mut best_w_len = 0_u8;
         if tlen >= 1 {
             let prev_c = zh_tail[tlen - 1];
             let observed = self
@@ -421,20 +429,52 @@ impl ZhLm {
                 }
                 key[prefix_take] = ch;
                 if let Some(&b) = self.words_short.get(&key) {
-                    if b > best_w {
+                    let wlen = prefix_take as u8 + 1;
+                    if b > best_w || (b == best_w && wlen > best_w_len) {
                         best_w = b;
+                        best_w_len = wlen;
                     }
                 }
             }
-            if !observed && best_w >= 1.2 {
-                return (base + 4.6 + 0.5 * (best_w - 1.2), best_w);
-            } else if !observed && best_w >= 0.72 {
-                return (base + 3.2 + 1.5 * (best_w - 0.72), best_w);
+            if !observed {
+                if best_w >= 1.2 {
+                    return (base + 4.6 + 0.5 * (best_w - 1.2), best_w);
+                } else if best_w >= 0.72 {
+                    return (base + 3.2 + 1.5 * (best_w - 0.72), best_w);
+                } else if best_w >= 0.45 {
+                    return (base + 1.6 + 3.2 * (best_w - 0.45), best_w);
+                }
             } else if best_w >= 2.08 {
-                return (base.max(-3.0) + 1.2, best_w);
-            } else if best_w >= 0.68 {
-                let boost = ((best_w - 0.62) * 0.58).clamp(0.0, 0.60);
-                return (base + boost, best_w);
+                let extra = if matched_order <= 2 && hist_depth >= 2 {
+                    2.05
+                } else {
+                    1.20
+                };
+                return (base.max(-3.0) + extra, best_w);
+            } else {
+                let gentle = if best_w >= 0.68 {
+                    ((best_w - 0.62) * 0.58).clamp(0.0, 0.60)
+                } else {
+                    0.0
+                };
+                let backoff_word_boost = if best_w >= 0.52 && matched_order < 4 {
+                    let inside_long_word = best_w_len >= 3 && matched_order < best_w_len;
+                    if inside_long_word {
+                        ((best_w - 0.45) * 1.45 + 0.45).clamp(0.0, 1.75)
+                    } else if matched_order <= 2 && hist_depth >= 2 && base < -3.0 {
+                        let sev = ((-3.0 - base) * 0.25).clamp(0.0, 1.0);
+                        let w_term = ((best_w - 0.50) * 1.35).clamp(0.0, 1.35);
+                        0.30 * w_term + 0.70 * w_term * sev
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let boost = gentle.max(backoff_word_boost);
+                if boost > 0.0 {
+                    return (base + boost, best_w);
+                }
             }
         }
         (base, best_w)
@@ -449,7 +489,7 @@ impl ZhLm {
         zh_tail: &[char; 4],
         zh_tail_len: u8,
     ) -> f64 {
-        self.apply_oov_compound_rescue_with_match(base, ch, zh_tail, zh_tail_len)
+        self.apply_oov_compound_rescue_with_match(base, 1, 1, ch, zh_tail, zh_tail_len)
             .0
     }
 
@@ -457,13 +497,21 @@ impl ZhLm {
     fn finish_score_zh_5g(
         &self,
         base: f64,
+        matched_order: u8,
+        hist_depth: u8,
         ch: char,
         zh_tail: &[char; 4],
         zh_tail_len: u8,
         apply_oov_guard: bool,
     ) -> f64 {
-        let (rescued, best_w) =
-            self.apply_oov_compound_rescue_with_match(base, ch, zh_tail, zh_tail_len);
+        let (rescued, best_w) = self.apply_oov_compound_rescue_with_match(
+            base,
+            matched_order,
+            hist_depth,
+            ch,
+            zh_tail,
+            zh_tail_len,
+        );
         if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
             rescued - 4.5
         } else {
@@ -491,12 +539,21 @@ impl ZhLm {
         zh_tail_len: u8,
         apply_oov_guard: bool,
     ) -> f64 {
-        let base = if let Some(fg) = &self.fivegram {
-            fg.step_ln_prob(h_cps, ch as u32)
+        let (base, matched_order) = if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob_with_order(h_cps, ch as u32)
         } else {
-            -8.0
+            (-8.0, 1)
         };
-        self.finish_score_zh_5g(base, ch, zh_tail, zh_tail_len, apply_oov_guard)
+        let hist_depth = h_cps.len().min(4) as u8;
+        self.finish_score_zh_5g(
+            base,
+            matched_order,
+            hist_depth,
+            ch,
+            zh_tail,
+            zh_tail_len,
+            apply_oov_guard,
+        )
     }
 
     #[inline]
@@ -510,6 +567,20 @@ impl ZhLm {
             fg.step_ln_prob_cached(h_cps, next_cp, cache)
         } else {
             -8.0
+        }
+    }
+
+    #[inline]
+    pub fn step_ln_prob_cached_with_order(
+        &self,
+        h_cps: &[u32],
+        next_cp: u32,
+        cache: &mut FivegramProbCache,
+    ) -> (f64, u8) {
+        if let Some(fg) = &self.fivegram {
+            fg.step_ln_prob_cached_with_order(h_cps, next_cp, cache)
+        } else {
+            (-8.0, 1)
         }
     }
 
@@ -535,8 +606,18 @@ impl ZhLm {
         apply_oov_guard: bool,
         cache: &mut FivegramProbCache,
     ) -> f64 {
-        let base = self.step_ln_prob_cached(h_cps, ch as u32, cache);
-        self.finish_score_zh_5g(base, ch, zh_tail, zh_tail_len, apply_oov_guard)
+        let (base, matched_order) =
+            self.step_ln_prob_cached_with_order(h_cps, ch as u32, cache);
+        let hist_depth = h_cps.len().min(4) as u8;
+        self.finish_score_zh_5g(
+            base,
+            matched_order,
+            hist_depth,
+            ch,
+            zh_tail,
+            zh_tail_len,
+            apply_oov_guard,
+        )
     }
 
     #[inline]

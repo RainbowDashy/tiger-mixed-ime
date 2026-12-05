@@ -17,18 +17,18 @@ Whole-sentence decoding splits work across two complementary stages with distinc
 | Tier | Asset & Format | Footprint | Where It Runs | Primary Responsibility |
 | :--- | :--- | :---: | :--- | :--- |
 | **Stage-1 Base** | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`), short character 3-grams, and ZH/EN boundary bonuses (`X`). |
-| **Stage-1 5-Gram** *(optional)* | `data/tiger-fivegram-trie35m.bin` (`TGRLM04`) · `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2) · `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search | **Beam recall**, especially under high-collision `2code` cruise (`88.22% -> 96.83%+` Hit@5 on `chime_holdout`). |
-| **Stage-2 Reranker** *(optional)* | `data/tiger-micro-6l.tgrnn` (`7.94 MB`) or `data/tiger-micro-4l.tgrnn` (`3.83 MB`) (`TGRNN01` v1) | `7.94 MB` / `3.83 MB` | Post-beam on Top-8 complete hypotheses | **Long-range semantic & cross-clause disambiguation** up to `64` tokens (`committed_history` + candidate) at sub-`100 µs` overhead when invoked. |
+| **Stage-1 5-Gram** *(optional)* | `data/tiger-fivegram-trie35m.bin` (`TGRLM04`) · `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2) · `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | **Beam recall & backoff-aware `W` cohesion**, especially under high-collision `2code` cruise (`88.91% -> 97.72%+` Hit@5, `98.02%` Hit@16 on `chime_holdout`). |
+| **Stage-2 Reranker** *(optional)* | `data/tiger-micro-6l.tgrnn` (`7.94 MB`) or `data/tiger-micro-4l.tgrnn` (`3.83 MB`) (`TGRNN01` v1) | `7.94 MB` / `3.83 MB` | Post-beam on Top-8 (`standard`) / Top-16 (`2code` cruise) complete hypotheses | **Long-range semantic & cross-clause disambiguation** up to `64` tokens (`committed_history` + candidate) at sub-`100 µs` overhead when invoked. |
 
 ### Why Stage-2 Adds `< 25 µs` Amortized Key Latency
 
 `maybe_rerank_with_neural` in [decoder.rs](../crates/tiger-core/src/decoder.rs) keeps steady-state typing fast and safe through five mechanisms:
 
 1. **Regime-Aware Stage-1 Margin Gate (`0 µs` fast path):** `TinyTransformerLm::active_params(has_fivegram, is_2code_cruise)` selects calibrated `(alpha, eos_w, gate_tau)` for 3-gram (`64..76`), 5-gram standard (`76..88`), or 5-gram `2code` cruise (`120..132`). Reranking is skipped immediately whenever `s1[0] - s1[1] >= gate_tau`, when `#1` ends in `SpanKind::IncompleteTail`, or on single-segment Pinyin/Symbol lookups—skipping `~84%` of `chime_holdout` 3-gram `standard` sentences and `~96%` of 5-gram `standard` dev sentences at `0 µs` cost.
-2. **Lexicographic LCP KV-Cache Reuse:** Eligible Top-8 candidates are sorted lexicographically by token IDs in `score_candidates_shared_prefix_with_scratch` ([neural.rs](../crates/tiger-core/src/neural.rs)). Shared prefixes (`<bos> + committed_history + common candidate prefix`) execute Transformer layers once in a reusable `NeuralScratch` workspace; only diverging suffixes run forward steps.
-3. **`O(d_model)` Self-Normalized Output Head (`SNLM`):** Instead of evaluating an `8,192`-token softmax at each position, each scored step computes one `int8` dot product for the target token row plus a `d_model` (`256` on `6L`, `160` on `4L`) linear log-partition estimate (`pred_log_z = w_z · h + b_z`), yielding `ln P(y_t | h_t) ≈ z_{y_t} - pred_log_z(h_t)`.
-4. **`AppProfile::General` `EngAuto` Hijack Guard:** Under `AppProfile::General`, candidates whose `(raw_start, raw_end)` spans of `EngAuto | EngTypo` differ from Stage-1 `#1` (`en_auto_signature`) are excluded from the reranking pool, guaranteeing neural `<en>` priors never flip pure-ZH winners into modeless English words.
-5. **Constant-Offset Additive Fusion:** Eligible candidates fuse via `f_i = s1_i + alpha * cand_ll_i + eos_w * eos_lp_i` and shift by `stage1_max - fused_max`, preserving pairwise score differences and downstream freeze-horizon / confidence scales.
+2. **Lexicographic LCP KV-Cache Reuse:** Eligible Top-8 (`standard`) / Top-16 (`2code` cruise) candidates are sorted lexicographically by token IDs in `score_candidates_shared_prefix_with_scratch` ([neural.rs](../crates/tiger-core/src/neural.rs)). Shared prefixes (`<bos> + committed_history + common candidate prefix`) execute Transformer layers once in a reusable `NeuralScratch` workspace; only diverging suffixes run forward steps.
+3. **`O(d_model)` Self-Normalized Output Head (`SNLM`):** Instead of evaluating an `8,192`-token softmax at each position, each scored step computes one `int8` dot product for the target token row plus a `d_model` (`256` on `6L`, `160` on `4L`) linear log-partition estimate (`pred_log_z = w_z · h + b_z`), yielding `ln P(y_t | h_t) ≈ z_{y_t} - pred_log_z(h_t)` (with optional LCP-cached exact `int8` vocab `logsumexp` via `TIGER_NEURAL_EXACT_Z=1`).
+4. **`AppProfile::General` `EngAuto` & `jx` `你 > 您` Guards:** Under `AppProfile::General`, candidates whose `(raw_start, raw_end)` spans of `EngAuto | EngTypo` differ from Stage-1 `#1` (`en_auto_signature`) are excluded from the reranking pool, and unlocked 2-key `jx` spans keep explicit 2-code `你` ahead of derived `您` (`jxy` / `jx;` unaffected), guaranteeing neural `<en>` or assistant-honorific priors never flip Stage-1 winners.
+5. **Constant-Offset Additive Fusion & Stage-1∧Stage-2 Freeze Unanimity:** Eligible candidates fuse via `f_i = s1_i + alpha * cand_ll_i + eos_w * eos_lp_i` and shift by `stage1_max - fused_max`, while `collect_unanimous_frozen` requires both Stage-1 and post-neural prefix unanimity so mid-sentence `<eos>` reranking never prematurely freezes active prefixes.
 
 ---
 
@@ -303,7 +303,7 @@ All integers are little-endian (`qbytes = 1`, `4 B` section alignment):
 
 > [!IMPORTANT]
 > **Single-Pass Walk & Dual Closure Invariants in [fivegram.rs](../crates/tiger-core/src/fivegram.rs):**
-> `FivegramLm::step_ln_prob` initializes `best_log10 = unigram(target)` and walks downward once (`c_1 -> c_2 -> c_3 -> c_4`): at each reachable `lvl`, if `target` is found in `succ_data`, `best_log10` is **overwritten** with `p(target | ctx)`; otherwise `best_log10 += bow(ctx)` is accumulated before descending to `prev_id = history[n - 2 - lvl]`. Exact equivalence (`< 1e-6`) with standard Kneser-Ney backoff requires two builder invariants:
+> `FivegramLm::step_ln_prob_with_order` initializes `(best_log10, matched_order) = (unigram(target), 1)` (`0` for `<unk>`) and walks downward once (`c_1 -> c_2 -> c_3 -> c_4`): at each reachable `lvl`, if `target` is found in `succ_data`, `best_log10` is **overwritten** with `p(target | ctx)` and `matched_order` is set to `lvl + 2`; otherwise `best_log10 += bow(ctx)` is accumulated before descending to `prev_id = history[n - 2 - lvl]`. `ZhLm::finish_score_zh_5g` uses `matched_order` to cap `W` cohesion at `<= 0.60` when `matched_order >= 4` while restoring monotonic `W` rescue on pruned backoffs. Exact equivalence (`< 1e-6`) with standard Kneser-Ney backoff requires two builder invariants:
 > 1. **Topological prefix closure ($5 \to 4 \to 3 \to 2$):** Retaining $(w_1, \dots, w_{k-1}, w_k)$ retains its chronological prefix $(w_1, \dots, w_{k-1})$ so lower-order probabilities and Stolcke backoff weights remain consistent.
 > 2. **Mandatory suffix closure ($d = 4 \to 3 \to 2 \to 1$):** Every reverse context node $(c_1, \dots, c_d)$ at `lvl` has its suffix $(c_1, \dots, c_{d-1})$ materialized as a parent node at `lvl - 1` (with `bow_q = 0` and an empty `succ_starts` slice if unobserved directly), guaranteeing the downward walk from `c_1` reaches every surviving 4-gram and 5-gram context in **`2.5×` lower `p50` latency** than 4-order `TCSKNM03` bucket lookups.
 
@@ -406,6 +406,7 @@ Exact contract shared by `write_tgrnn01_from_arrays` and [neural.rs](../crates/t
 | `TIGER_FIVEGRAM_BIN=<path>` | Load an alternate `TGRLM04` or `TCSKNM03` v1/v2 binary (set `/nonexistent` to force pure 3-gram mode). |
 | `TIGER_NEURAL_BIN=<path>` | Load an alternate `TGRNN01` binary such as `data/tiger-micro-6l.tgrnn` (set `/nonexistent` or `""` to disable Stage-2 neural reranking). |
 | `TIGER_NEURAL_ALPHA` / `TIGER_NEURAL_EOS_W` / `TIGER_NEURAL_GATE` | Override all three regime slots (`3g`, `5g`, `5g_2code`) of `alpha`, `eos_w`, or `gate_tau` (`f32`) at load time. |
+| `TIGER_NEURAL_EXACT_Z=1` | Evaluate exact `int8` `lm_head` `logsumexp` (cached per LCP hidden state) instead of linear `SNLM` `pred_log_z`. |
 | `--neural <path>` / `--no-neural` | `sentence-bench` shortcuts for setting or disabling `TIGER_NEURAL_BIN`. |
 | `--neural-alpha <f32>` / `--neural-gate <f32>` | `sentence-bench` overrides for `alpha` and `gate_tau` (pass `--neural-gate 0` to force ungated reranking). |
 
@@ -447,13 +448,13 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin TIGER_NEURAL_BIN=data/tiger-m
 
 ### Verified `AppProfile::General` (`NOLEARN`) Empirical Reference Table
 
-| Regime | Disk Size | Chime `std` Top-1 | Chime `2code` Top-1 | Wanxiang `std` | Hufu 100 `std` | Built-in `std` | Sent `p50` Latency |
+| Regime | Disk Size | Chime `std` Top-1 | Chime `2code` Top-1 | Wanxiang `std` | Hufu 100 `std` | Built-in `std` | Key `p50` Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`3-gram` (`zh_lm.tsv`)** | `11.00 MB` | `96.44%` | `71.09%` | `95.74%` | `91.92%` | `94.51%` | `~0.30–0.38 ms` |
-| **`3-gram + Tiger-Micro-4L`** | `11 MB + 3.83 MB` | `97.62%` | `74.65%` | `96.99%` (`100%` Hit@5) | `94.95%` (`100%` Hit@5) | `95.60%` | `~0.34–0.39 ms` |
-| **`3-gram + Tiger-Micro-6L`** | `11 MB + 7.94 MB` | **`98.22%`** | **`79.21%`** | **`98.75%`** (`100%` Hit@5) | **`96.97%`** (`100%` Hit@5) | **`97.80%`** (`98.90%` no-case) | `~0.37–0.49 ms` |
+| **`3-gram` (`zh_lm.tsv`)** | `11.00 MB` | `96.53%` | `71.29%` | `95.99%` (`100%` Hit@5) | `91.92%` (`100%` Hit@5) | `93.41%` (`94.51%` no-case) | `~0.29–0.39 ms` |
+| **`3-gram + Tiger-Micro-4L`** | `11 MB + 3.83 MB` | `97.72%` | `75.15%` | `96.99%` (`100%` Hit@5) | `94.95%` (`100%` Hit@5) | `95.60%` | `~0.34–0.39 ms` |
+| **`3-gram + Tiger-Micro-6L`** | `11 MB + 7.94 MB` | **`98.32%`** | **`79.60%`** | **`98.75%`** (`100%` Hit@5) | **`96.97%`** (`100%` Hit@5) | **`97.80%`** (`98.90%` no-case) | `~0.39–0.56 ms` |
 | **`TCSKNM03` v2 (`26.53 MB`) + `Tiger-Micro-4L` (`3.83 MB`)** | `30.36 MB` (+ `11 MB`) | `98.32%` | `88.12%` | `96.24%` | `94.95%` | `96.70%` (`97.80%` no-case) | `~1.15–1.45 ms` |
-| **`TGRLM04` Trie (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`)** | **`45.73 MB`** (+ `11 MB`) | **`98.42%`** (`100%` mixed/dialogue/prose/idioms) | **`89.50%`** (`96.83%` Hit@5, `98.55%` char acc; `+18.91pp` vs `3g`) | **`97.74%`** | **`94.95%`** (`100%` Hit@5) | **`97.80%`** (`98.90%` no-case) | **`~0.46–0.58 ms`** (`0.84–1.39 ms` `2code`, `2.5×` faster than `TCSKNM03`) |
-| **`Legacy 387 MB 5-Gram` (`sentence-fivegram-mobile.bin`)** | `387 MB` (+ `11 MB`) | `99.41%` | `93.47%` | `98.25%` | `97.98%` | `97.80%` | `~2.20–2.90 ms` |
-| **`Legacy 387 MB 5-Gram + Tiger-Micro-6L` (`7.94 MB`)** | `395 MB` (+ `11 MB`) | **`99.41%`** (`100%` Hit@5, `99.94%` char acc) | **`95.35%`** | — | — | — | `~2.30–3.00 ms` |
+| **`TGRLM04` Trie (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`)** | **`45.73 MB`** (+ `11 MB`) | **`98.61%`** (`99.80%` Hit@5) | **`90.79%`** (`97.72%` Hit@5, `98.02%` Hit@16, `98.79%` char acc) | **`97.99%`** (`99.75%` Hit@5) | **`95.96%`** (`100%` Hit@5) | **`97.80%`** (`98.90%` no-case) | **`~0.47–0.60 ms`** (`~1.4–2.0 ms` `2code`) |
+| **`Legacy 387 MB 5-Gram` (`sentence-fivegram-mobile.bin`)** | `387 MB` (+ `11 MB`) | `99.41%` | `93.47%` | `98.25%` | `97.98%` | `97.80%` | `~1.60–2.20 ms` |
+| **`Legacy 387 MB 5-Gram + Tiger-Micro-6L` (`7.94 MB`)** | `395 MB` (+ `11 MB`) | **`99.70%`** (`100%` Hit@5, `99.96%` char acc) | **`95.64%`** (`99.60%` Hit@5) | — | — | — | `~1.61–2.90 ms` |
 | *Teacher Ensemble Ceiling (`Qwen3.5-9B + Qwen3-14B` on `3g` Top-8)* | *GPU offline* | *`99.50%`* | *`87.23%`* | *`100.00%`* | *`98.99%`* | — | — |
