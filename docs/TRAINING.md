@@ -3,7 +3,7 @@
 This runbook covers reproducing, pruning, distilling, calibrating, and verifying `tiger-mixed-ime`'s language models:
 
 - **Stage-1 compact 5-gram (`TGRLM04` and `TCSKNM03` v2):** `37.79 MB` Reverse-History Context Trie (`data/tiger-fivegram-trie35m.bin`, `16,500` vocab, `2.25M` 4+5-grams, `2.5×` faster `p50` lookup than `TCSKNM03` v2) and `26.53 MB` bucketed 5-gram (`data/tiger-fivegram-prune25m.bin`), loaded via zero-copy `mmap` in [fivegram.rs](../crates/tiger-core/src/fivegram.rs).
-- **Stage-2 BPE neural rerankers (`TGRNN02` v2):** `28.77 MB` `Tiger-Qwen-BPE-8L` (`data/tiger-qwen-bpe-8l.tgrnn`, default Pareto model) and `77.43 MB` `Tiger-Qwen-BPE-12L-768` (`data/tiger-qwen-bpe-12l.tgrnn`, high-capacity `3g` / async reference), using tied `int8` embeddings, `Group-64 4-bit affine` (`e8_l4`) layers, and byte-level BPE in [neural.rs](../crates/tiger-core/src/neural.rs).
+- **Stage-2 BPE neural rerankers (`TGRNN02` v2):** `28.77 MB` `Tiger-Qwen-BPE-8L` (`data/tiger-qwen-bpe-8l.tgrnn`, default Pareto model) and `77.43 MB` `Tiger-Qwen-BPE-12L-768` (`data/tiger-qwen-bpe-12l.tgrnn`, high-capacity reference), using tied `int8` embeddings, `Group-64 4-bit affine` (`e8_l4`) layers, and byte-level BPE in [neural.rs](../crates/tiger-core/src/neural.rs).
 - **Stage-2 compact character rerankers (`TGRNN01` v1):** `7.94 MB` `Tiger-Micro-6L` (`data/tiger-micro-6l.tgrnn`) and `3.83 MB` `Tiger-Micro-4L` (`data/tiger-micro-4l.tgrnn`), per-row `int8` character Transformers for memory-constrained deployments.
 - **Teacher ceiling evaluator:** 9B-14B causal-LM upper-bound scorer and error decomposition ([tools/colab_eval_teacher_ceiling.py](../tools/colab_eval_teacher_ceiling.py)).
 
@@ -17,20 +17,21 @@ Whole-sentence decoding splits work across two stages with distinct accuracy and
 
 | Tier | Asset and format | Footprint | Execution point | Primary responsibility |
 | :--- | :--- | :---: | :--- | :--- |
-| **Stage-1 base** | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`), internal pair cohesion, character 3-grams, and ZH/EN boundary bonuses (`X`). |
-| **Stage-1 5-gram** *(optional)* | `data/tiger-fivegram-trie35m.bin` (`TGRLM04`), `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2), or `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | Beam recall and backoff-aware `W` cohesion, especially under high-collision `2code` cruise (`88.91% -> 97.13%` Hit@5 on `chime_holdout`). |
+| **Stage-1 base** | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`, including `CURATED_TECH_COMPOUNDS`), internal pair cohesion, `2code` 4-key `ZhCompound2` bridges, character 3-grams, and ZH/EN boundary bonuses (`X`). |
+| **Stage-1 5-gram** *(optional)* | `data/tiger-fivegram-trie35m.bin` (`TGRLM04`), `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2), or `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | Beam recall and backoff-aware `W` cohesion, especially under high-collision `2code` cruise (`89.01% -> 97.13%` Hit@5 on `chime_holdout`). |
 | **Stage-2 BPE reranker** *(default optional)* | `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB`) or `data/tiger-qwen-bpe-12l.tgrnn` (`77.43 MB`) (`TGRNN02` v2 `e8_l4`) | `28.77 MB` / `77.43 MB` | Post-beam on Top-8 (`standard`) / Top-24 (`2code` cruise) complete hypotheses | Long-range semantic, cross-clause, and mixed ZH/EN subword disambiguation up to `64` tokens (`committed_history` + candidate). |
 | **Stage-2 compact char reranker** *(optional)* | `data/tiger-micro-6l.tgrnn` (`7.94 MB`) or `data/tiger-micro-4l.tgrnn` (`3.83 MB`) (`TGRNN01` v1 `int8`) | `7.94 MB` / `3.83 MB` | Post-beam on Top-8 (`standard`) / Top-24 (`2code` cruise) complete hypotheses | Lightweight semantic reranking when disk or RAM footprint must stay under `10 MB`. |
 
 ### How Stage-2 keeps typing latency low
 
-`maybe_rerank_with_neural` in [decoder.rs](../crates/tiger-core/src/decoder.rs) and `TinyTransformerLm` in [neural.rs](../crates/tiger-core/src/neural.rs) keep steady-state typing fast and safe through five mechanisms:
+`maybe_rerank_with_neural` in [decoder.rs](../crates/tiger-core/src/decoder.rs), `TinyTransformerLm` in [neural.rs](../crates/tiger-core/src/neural.rs), and `AsyncEngineHost` in [pool.rs](../crates/tiger-core/src/pool.rs) keep steady-state typing fast and safe through six mechanisms:
 
-1. **Regime-aware Stage-1 margin gate (`0 µs` fast path).** `active_fusion_params(has_fivegram, is_2code_cruise)` selects calibrated parameters for 3-gram (`64..76` and `132..144`), 5-gram standard (`76..88` and `144..156`), or 5-gram `2code` cruise (`120..132` and `156..168`). On 5-gram diverging spans that backed off (`matched_order <= 2` or `matched_order == 3 && hist_depth >= 3`) without lexical `W >= 1.2` anchoring, `eff_gate` widens by `backoff_gate_boost`. Reranking skips at `0 µs` whenever `s1_model_gap >= eff_gate`, when `#1` ends in `SpanKind::IncompleteTail`, or on single-segment Pinyin/Symbol lookups. This skips `~84.5%` of `TGRLM04 + 8L` `chime_holdout` `standard` sentences.
+1. **Regime-aware Stage-1 margin gate (`0 µs` fast path).** `active_fusion_params(has_fivegram, is_2code_cruise)` selects calibrated parameters for 3-gram (`64..76` and `132..144`), 5-gram standard (`76..88` and `144..156`), or 5-gram `2code` cruise (`120..132` and `156..168`). On 5-gram diverging spans that backed off (`matched_order <= 2` or `matched_order == 3 && hist_depth >= 3`) without lexical `W >= 1.2` anchoring, `eff_gate` widens by `backoff_gate_boost`. Reranking skips at `0 µs` whenever `s1_model_gap >= eff_gate`, when `#1` ends in `SpanKind::IncompleteTail`, or on single-segment Pinyin/Symbol lookups. This skips `86.2%` of `TGRLM04 + 8L` `chime_holdout` `standard` sentences.
 2. **Prefix-tree batched `15-bit i16 -> i32` SIMD GEMM.** `forward_prefix_tree` deduplicates all eligible candidate token sequences into a single prefix tree, executing shared `<bos> + committed_history + common prefix` nodes once and streaming each layer's `Group-64 4-bit` (`e8_l4`) weight matrix once across all active tree nodes via `dot4_i16_simd` (`~7.3×` lower `p95` latency than per-candidate matvec). A lock-free `NeuralCancelToken` checks for preemption between layers so a new keystroke aborts stale reranking immediately.
 3. **`O(d_model)` Self-Normalized Output Head (`SNLM`).** Instead of evaluating a full `24,576`- or `8,192`-token softmax at each step, the head computes one target-token dot product plus a `d_model` linear log-partition estimate (`pred_log_z = w_z · h + b_z`), yielding `ln P(y_t | h_t) ≈ z_{y_t} - pred_log_z(h_t)`. Set `TIGER_NEURAL_EXACT_Z=1` to evaluate exact `logsumexp` over the vocabulary instead.
 4. **`AppProfile::General` guards.** Unlocked 2-key `jx` spans keep explicit 2-code `你` ahead of derived `您` (`jxy` / `jx;` unaffected), and symmetric `<unk>` CJK guards block flips involving unknown characters. Under `TGRNN01` (`!nn.is_bpe()`), candidates whose `(raw_start, raw_end)` spans of `EngAuto | EngTypo` differ from Stage-1 `#1` (`en_auto_signature`) are excluded because `TGRNN01` collapses all ASCII to `<en>`. Under `TGRNN02` (`nn.is_bpe()`), `en_auto_signature` is unlocked so the BPE subword model can disambiguate mixed ZH/EN spans directly.
 5. **Orthogonal convex fusion and freeze unanimity.** Eligible candidates fuse via `S_chan + S_seg + (1 - lambda) * S_lm1 + alpha * cand_ll + gamma * len_units + eos_w * eos_lp + S_user` (where `len_units` is BPE token count for `TGRNN02` and CJK char count for `TGRNN01`), shifted by `stage1_max - fused_max`. `run_beam_dp` intersects `untruncated_stage1_frozen` with post-Stage-2 `collect_unanimous_frozen` so mid-sentence `<eos>` reranking never prematurely freezes prefixes.
+6. **Preemptible two-phase async refinement (`AsyncEngineHost`).** `SessionSnapshot` tracks `revision: u64` and `neural_pending: bool`. `AsyncEngineHost::process_key_fast` (`IpcRequest::ProcessKeyFast`, HTTP `POST /api/key_fast`, C FFI `tiger_process_key_fast_json`) bumps the per-session lock-free `Arc<AtomicU64>` generation before locking `Session`, returns Stage-1 candidates immediately on non-committing preedit edits (`neural_pending = true`), and enqueues latest-wins Stage-2 refinement onto a single background worker (`poll_refined` / `IpcRequest::PollRefined` / `POST /api/poll_refined` / `tiger_poll_refined_json`). Commit actions (`Space`, candidate selection, punctuation commit) always run full Stage-2 synchronously for `100%` commit parity, cutting interactive `p99` `94×` in `std` (`36.90 ms -> 0.39 ms`) and `31×` in `2code` (`90.31 ms -> 2.91 ms`).
 
 ---
 
@@ -173,7 +174,7 @@ for pair in \
   gzip -f "benchmarks/nbest/${name}.jsonl"
 done
 
-# 3. Decontaminated hufu_50k distillation splits (5k std / 20k 5g_2code)
+# 3. Decontaminated hufu_50k and multi-domain distillation splits (58,328 Top-16 lattices total)
 for mode in std 2code; do
   cm=$([ "$mode" = "std" ] && echo "standard" || echo "2code")
   TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
@@ -184,16 +185,23 @@ for mode in std 2code; do
 done
 
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --code-mode standard --limit 5000 --seed 20261204 \
-  --corpus benchmarks/external/hufu_50k_decontam.txt \
-  --dump-nbest benchmarks/nbest/distill_hufu_5g_std.jsonl
-gzip -f benchmarks/nbest/distill_hufu_5g_std.jsonl
-
-TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
   --no-neural --app-profile general --code-mode 2code --limit 20000 --seed 20261204 \
   --corpus benchmarks/external/hufu_50k_decontam.txt \
   --dump-nbest benchmarks/nbest/distill_hufu_5g_2code_20k.jsonl
 gzip -f benchmarks/nbest/distill_hufu_5g_2code_20k.jsonl
+
+# Multi-domain 2code splits (tech_engineering + mixed ZH/EN, de_di_de_grammar, prose_essay_idioms, everyday_chat)
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
+  --no-neural --app-profile general --code-mode 2code --limit 24000 --seed 20261205 \
+  --corpus benchmarks/external/multidomain_24k_decontam.txt \
+  --dump-nbest benchmarks/nbest/distill_multidomain_5g_2code_24k.jsonl
+gzip -f benchmarks/nbest/distill_multidomain_5g_2code_24k.jsonl
+
+TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
+  --no-neural --app-profile general --code-mode 2code --limit 8000 --seed 20261205 \
+  --corpus benchmarks/external/multidomain_24k_decontam.txt \
+  --dump-nbest benchmarks/nbest/distill_multidomain_3g_2code_8k.jsonl
+gzip -f benchmarks/nbest/distill_multidomain_3g_2code_8k.jsonl
 ```
 
 ### Measuring teacher ceilings on Colab GPU
@@ -302,12 +310,12 @@ Legacy v1 (`qbytes = 2`, `step_div = 1e12`, `387 MB`) and compact v2 (`qbytes = 
 
 Two `TGRNN02` `e8_l4` trainers target the BPE reader and prefix-tree GEMM engine in [neural.rs](../crates/tiger-core/src/neural.rs):
 
-- **`Tiger-Qwen-BPE-8L` (`28.77 MB` / `28,769,972 B`, `data/tiger-qwen-bpe-8l.tgrnn`, default Pareto model):** `8L`, `d_model = 512`, `8Q / 4KV` GQA (`head_dim = 64`), SwiGLU `d_ff = 1536`, `vocab = 24,576` merge-closed Qwen3 byte-level BPE (`8,154` single CJK chars), per-head `QK-Norm`, tied `int8` embeddings, `Group-64 4-bit affine` (`e8_l4`) layers, and `O(d_model)` `SNLM` head. Trained via [tools/colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py) on **Colab `A100` / `G4`**.
-- **`Tiger-Qwen-BPE-12L-768` (`77.43 MB` / `77,429,660 B`, `data/tiger-qwen-bpe-12l.tgrnn`, high-capacity `3g` / async reference):** `12L`, `d_model = 768`, `12Q / 4KV` GQA (`head_dim = 64`), SwiGLU `d_ff = 2304`, `vocab = 32,768` merge-closed Qwen3 BPE (`~112M` params). Trained via [tools/colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py) on **Colab `A100-40GB/80GB`**, reusing the `8L` `Qwen3-14B` lattice score cache. On blind holdouts it reaches `84.95%` (`858/1010`) on `3g` Chime `2code` and `99.00%` (`395/399`) on `3g` Wanxiang, while `8L` dominates on disk size (`2.7×` smaller), CPU latency, and `5g` Chime `2code` generalization (`92.48%` vs `91.98%`).
+- **`Tiger-Qwen-BPE-8L` (`28.77 MB` / `28,769,972 B`, `data/tiger-qwen-bpe-8l.tgrnn`, `SHA-256: 77b17cf0c60735664d5b315bb368b32b067c533294f3eb40d3b7a7d559b35f9c`, default Pareto model):** `8L`, `d_model = 512`, `8Q / 4KV` GQA (`head_dim = 64`), SwiGLU `d_ff = 1536`, `vocab = 24,576` merge-closed Qwen3 byte-level BPE (`8,154` single CJK chars), per-head `QK-Norm`, tied `int8` embeddings, `Group-64 4-bit affine` (`e8_l4`) layers, and `O(d_model)` `SNLM` head. Trained via [tools/colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py) on **Colab `A100` / `G4`**.
+- **`Tiger-Qwen-BPE-12L-768` (`77.43 MB` / `77,429,660 B`, `data/tiger-qwen-bpe-12l.tgrnn`, high-capacity reference):** `12L`, `d_model = 768`, `12Q / 4KV` GQA (`head_dim = 64`), SwiGLU `d_ff = 2304`, `vocab = 32,768` merge-closed Qwen3 BPE (`~112M` params). Trained via [tools/colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py) on **Colab `A100-40GB/80GB`**, reusing the `Qwen3-14B` lattice score cache. On blind holdouts it reaches `84.95%` (`858/1010`) on `3g` Chime `2code`, `99.00%` (`395/399`) on `3g` Wanxiang, and `91.98%` on `5g` Chime `2code`, while multi-domain `Tiger-Qwen-BPE-8L` beats it across all three (`85.74%`, `99.50%`, and `92.87%`) at `2.7×` smaller disk size and lower CPU latency.
 
 ### `Tiger-Qwen-BPE-8L` four-phase GPU pipeline
 
-Upload `tools/colab_train_tgrnn02_qwen_bpe.py`, `data/zh_lm.tsv`, `data/tigress.dict.yaml`, `data/en_lexicon.tsv`, `benchmarks/nbest/eval_decontam_blocklist.json.gz`, `benchmarks/nbest/distill_hufu_{3g_std,5g_std,5g_2code_20k}.jsonl.gz`, and `benchmarks/nbest/chime_dev_{3g_std,trie35m_std,trie35m_2code}.jsonl.gz` to `/content/`:
+Upload `tools/colab_train_tgrnn02_qwen_bpe.py`, `data/zh_lm.tsv`, `data/tigress.dict.yaml`, `data/en_lexicon.tsv`, `benchmarks/nbest/eval_decontam_blocklist.json.gz`, `benchmarks/external/hufu_50k_decontam.txt`, `benchmarks/external/multidomain_24k_decontam.txt`, `benchmarks/nbest/distill_multidomain_{5g_2code_24k,3g_2code_8k}.jsonl.gz`, `benchmarks/nbest/distill_hufu_{5g_2code_20k,5g_2code,3g_2code,3g_std}.jsonl.gz`, and `benchmarks/nbest/chime_dev_{3g_std,trie35m_std,trie35m_2code}.jsonl.gz` to `/content/`:
 
 ```bash
 # Local zero-GPU verification (< 2s; verifies TGRNN02 layout, BPE merges, and pure-NumPy parity)
@@ -320,7 +328,7 @@ pip install -q -U transformers accelerate huggingface_hub safetensors datasets
 python3 /content/colab_train_tgrnn02_qwen_bpe.py \
   --phase vocab_init --work-dir /content --base-model Qwen/Qwen3-0.6B-Base
 
-# Phase 2: Score Top-16 distillation lattices with Qwen3-14B-Base in BF16 (row-chunked logsumexp + 90s checkpoints)
+# Phase 2: Score 58,328 Top-16 distillation lattices (736,727 unique candidates) with Qwen3-14B-Base in BF16
 python3 /content/colab_train_tgrnn02_qwen_bpe.py \
   --phase score_teacher --work-dir /content --teacher Qwen/Qwen3-14B-Base
 
@@ -329,20 +337,20 @@ python3 /content/colab_train_tgrnn02_qwen_bpe.py \
   --phase distill_pretrain --work-dir /content \
   --online-teacher Qwen/Qwen3-8B-Base --pretrain-rows 2000000 --pretrain-steps 6000
 
-# Phase 4: Two-parent e8_l4 STE QAT, chime_dev soup selection & 3-slot calibration, NumPy parity check & export
+# Phase 4: Multi-domain e8_l4 STE QAT (2,200 steps + 100k confusion pairs), chime_dev calibration & export
 python3 /content/colab_train_tgrnn02_qwen_bpe.py \
-  --phase qat_soup_export --work-dir /content --qat-steps 2000
+  --phase qat_soup_export --work-dir /content --qat-steps 2200
 ```
 
 #### Four-phase `Tiger-Qwen-BPE-8L` mechanics
 
 1. **`vocab_init` (merge-closed BPE compaction and SVD projection).** Compacts `Qwen3-0.6B-Base`'s `151,936` BPE vocabulary down to `24,576` merge-closed tokens covering all `256` single bytes, `8,154` single CJK characters from `tigress.dict.yaml` and `zh_lm.tsv`, high-frequency Chinese compounds, and mixed English subwords. Initializes the 8-layer `d=512` student via frequency-weighted SVD subspace projection (`1024 -> 512`) over 8 stratified `Qwen3-0.6B-Base` layers `[0, 3, 7, 11, 15, 19, 23, 27]`.
-2. **`score_teacher` (`Qwen3-14B-Base` lattice scoring).** Scores unique `Top-16` `(context_prefix, candidate_text, need_closure)` sequences across `distill_hufu_{3g_std,5g_std,5g_2code_20k}` using `Qwen/Qwen3-14B-Base` with a 64-sample pre-flight probe, row-chunked `logsumexp`, and 90-second checkpointing into `/content/ckpt_tgrnn02/teacher_scores_14b.json.gz`.
+2. **`score_teacher` (`Qwen3-14B-Base` multi-domain lattice scoring).** Scores `58,328` `Top-16` Stage-1 lattices (`24k` `5g_2code` and `8k` `3g_2code` multi-domain sentences spanning `tech_engineering` + mixed ZH/EN, `de_di_de_grammar`, `prose_essay_idioms`, and `everyday_chat`, plus `hufu` `5g_2code`, `3g_2code`, and `3g_std`; `736,727` unique `(context_prefix, candidate_text, need_closure)` candidates) using `Qwen/Qwen3-14B-Base` with a 64-sample pre-flight probe, row-chunked `logsumexp`, and 90-second checkpointing into `/content/ckpt_tgrnn02/teacher_scores_14b.json.gz`.
 3. **`distill_pretrain` (online `Qwen3-8B-Base` KL + CE + SNLM).** Streams `2,000,000` decontaminated Chinese and mixed ZH/EN sentences (filtering assistant honorific boilerplate such as `您的/为您` and enforcing `eval_decontam_blocklist.json.gz`) and runs `6,000` steps of online token-level KL distillation from `Qwen/Qwen3-8B-Base` over the `24,576`-token vocabulary alongside CE and constant-anchor `SNLM` loss.
-4. **`qat_soup_export` (two-parent `e8_l4` STE QAT, calibration, and export).** Runs two same-basin `e8_l4` STE QAT branches (`Parent-A` SNLM-calibrated and `Parent-B` `14B` `2code` ListNet/margin), selects the `chime_dev` winner (`Parent-A`), verifies PyTorch-vs-NumPy `TGRNN02` parity (`max_abs_diff = 7.86e-6 < 1e-4`), and joint-calibrates all three regime slots with `bos_first_tok_scale = 0.80` on `chime_dev`:
-   - `3g_std` (`1251/1258`): `alpha = 0.22, lambda = 0.15, eos_w = 0.18, gamma = -0.06, gate_tau = 2.40`
-   - `5g_std` (`1252/1258`): `alpha = 0.28, lambda = 0.22, eos_w = 0.18, gamma = -0.20, gate_tau = 2.40`
-   - `5g_2code` (`1220/1258`): `alpha = 0.46, lambda = 0.12, eos_w = 0.25, gamma = -0.20, gate_tau = 2.20`
+4. **`qat_soup_export` (multi-domain `e8_l4` STE QAT, calibration, and export).** Runs `2,200`-step two-parent `e8_l4` STE QAT (`Parent-A` SNLM-calibrated and `Parent-B` `14B` `2code` ListNet/margin) over the `58,328` teacher-scored lattices plus `100,000` synthesized multi-domain 2-code confusion pairs, verifies PyTorch-vs-NumPy `TGRNN02` parity (`< 1e-4`), and joint-calibrates all three regime slots on `chime_dev` (`N = 1,258`, `bos_first_tok_scale = 0.35`, `top_k_rerank = 24`):
+   - `3g_std` (`1251/1258` = `99.44%`): `alpha = 0.38, eos_w = -0.08, gate_tau = 3.0, lambda_s1 = 0.15, char_gamma = 0.03, bo_gate = 0.0`
+   - `5g_std` (`1252/1258` = `99.52%`): `alpha = 0.45, eos_w = 0.28, gate_tau = 2.2, lambda_s1 = 0.22, char_gamma = -0.26, bo_gate = 1.1`
+   - `5g_2code` (`1225/1258` = `97.38%` live with freeze, `100.00%` Hit@5): `alpha = 0.56, eos_w = 0.20, gate_tau = 2.3, lambda_s1 = 0.18, char_gamma = -0.20, bo_gate = 0.0`
 
 ### `Tiger-Qwen-BPE-12L-768` high-capacity reference pipeline (`77.43 MB`)
 
@@ -495,18 +503,18 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin TIGER_NEURAL_BIN=data/tiger-q
 
 ### Verified `AppProfile::General` (`NOLEARN`) empirical reference table
 
-Key `p50` latencies below are single-core uncontended measurements. Cold start for `TGRLM04 + Tiger-Qwen-BPE-8L` is `~270 ms` with `~188 MB` RSS.
+Key `p50` latencies below are single-core uncontended synchronous measurements. Cold start for `TGRLM04 + Tiger-Qwen-BPE-8L` is `~223-230 ms` with `~162-181 MB` RSS. Under `AsyncEngineHost::process_key_fast` (`ime-bench`, `13/13` = `100.00%` `Space`-commit parity), interactive keystroke latency drops to `p50 = 0.14 ms` / `p99 = 0.39 ms` (`1,576 keys/sec`) in standard mode (`94×` lower `p99`) and `p50 = 1.47 ms` / `p99 = 2.91 ms` (`457 keys/sec`) in `2code` mode (`31×` lower `p99`).
 
 | Regime | Optional model size | Chime `std` Top-1 | Chime `2code` Top-1 | Wanxiang `std` | Hufu 100 `std` | Built-in `std` | Key `p50` latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`3-gram` (`zh_lm.tsv`)** | `0 MB` (`11 MB` base) | `96.53%` (`99.60%` Hit@5) | `71.29%` (`88.91%` Hit@5) | `95.99%` (`100%` Hit@5) | `91.92%` (`100%` Hit@5) | `93.41%` (`94.51%` no-case) | `~0.32-0.42 ms` (`1.41 ms` `2code`) |
+| **`3-gram` (`zh_lm.tsv`)** | `0 MB` (`11 MB` base) | `96.53%` (`99.60%` Hit@5) | `71.29%` (`89.01%` Hit@5) | `95.99%` (`100%` Hit@5) | `91.92%` (`100%` Hit@5) | `93.41%` (`94.51%` no-case) | `~0.12-0.16 ms` (`0.92 ms` `2code`) |
 | **`3-gram + Tiger-Micro-4L`** | `3.83 MB` | `98.42%` (`99.70%` Hit@5) | `76.63%` | `97.49%` (`100%` Hit@5) | `97.98%` (`100%` Hit@5) | `96.70%` | `~0.43-0.83 ms` |
 | **`3-gram + Tiger-Micro-6L`** | `7.94 MB` | `98.51%` (`99.70%` Hit@5) | `80.40%` (`90.10%` Hit@5) | `98.75%` (`100%` Hit@5) | `96.97%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.44-0.95 ms` |
-| **`3-gram + Tiger-Qwen-BPE-8L`** | `28.77 MB` | `98.51%` (`99.70%` Hit@5, `99.83%` char) | **`84.16%`** (`90.10%` Hit@5, `97.59%` char) | `98.75%` (`100%` Hit@5) | `96.97%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.48-1.34 ms` (`2.95 ms` `2code`) |
-| **`3-gram + Tiger-Qwen-BPE-12L-768`** | `77.43 MB` | n/a | **`84.95%`** (`858/1010`) | **`99.00%`** (`395/399`) | n/a | n/a | *High-capacity `3g` / async ref* |
-| **`TGRLM04` Trie 5-gram only** | `37.79 MB` | `98.51%` (`100.00%` Hit@5) | `86.24%` (`97.13%` Hit@5) | `95.74%` (`99.25%` Hit@5) | n/a | n/a | `~0.47 ms` (`2.28 ms` `2code`) |
+| **`3-gram + Tiger-Qwen-BPE-8L`** | `28.77 MB` | `98.81%` (`99.70%` Hit@5, `99.86%` char) | **`85.74%`** (`90.30%` Hit@5, `97.85%` char) | **`99.50%`** (`100%` Hit@5, `99.92%` char) | `96.97%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.33-0.58 ms` (`10.23 ms` `2code` sync; `< 2.9 ms` async) |
+| **`3-gram + Tiger-Qwen-BPE-12L-768`** | `77.43 MB` | n/a | `84.95%` (`858/1010`) | `99.00%` (`395/399`) | n/a | n/a | *High-capacity reference* |
+| **`TGRLM04` Trie 5-gram only** | `37.79 MB` | `98.51%` (`100.00%` Hit@5) | `86.24%` (`97.13%` Hit@5) | `95.74%` (`99.25%` Hit@5) | `93.94%` (`98.99%` Hit@5) | `95.60%` (`96.70%` no-case) | `~0.17-0.20 ms` (`1.67 ms` `2code`) |
 | **`TGRLM04 + Tiger-Micro-6L`** | `45.73 MB` | `98.81%` (`100.00%` Hit@5) | `90.79%` (`97.82%` Hit@5, `98.79%` char) | `98.25%` (`99.75%` Hit@5) | `95.96%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.55-0.74 ms` (`2.37-3.08 ms` `2code`) |
-| **`TGRLM04 + Tiger-Qwen-BPE-8L`** *(default)* | **`66.56 MB`** | **`99.11%`** (`100.00%` Hit@5, `99.89%` char, `+6/-0`) | **`92.48%`** (`97.92%` Hit@5, `99.03%` char) | **`98.25%`** (`99.75%` Hit@5, `+10/-0`) | **`95.96%`** (`100%` Hit@5, `+2/-0`) | **`97.80%`** (`98.90%` no-case, `+2/-0`) | **`~0.58-1.43 ms`** (`2.99 ms` `2code`) |
-| **`TGRLM04 + Tiger-Qwen-BPE-12L-768`** | `115.22 MB` | n/a | `91.98%` | n/a | n/a | n/a | *Dominated by `8L` on `5g`* |
+| **`TGRLM04 + Tiger-Qwen-BPE-8L`** *(default)* | **`66.56 MB`** | **`99.21%`** (`100.00%` Hit@5, `99.91%` char, `+7/-0`) | **`92.87%`** (`97.92%` Hit@5, `99.05%` char) | **`98.50%`** (`99.75%` Hit@5, `+11/-0`) | **`97.98%`** (`100%` Hit@5, `+4/-0`) | **`97.80%`** (`98.90%` no-case, `+2/-0`) | **`~0.23-0.31 ms`** (`1.96 ms` `2code`; async `p99` `0.39` / `2.91 ms`) |
+| **`TGRLM04 + Tiger-Qwen-BPE-12L-768`** | `115.22 MB` | n/a | `91.98%` | n/a | n/a | n/a | *Outperformed by `8L`* |
 | **`Legacy 387 MB 5-gram + Tiger-Micro-6L`** | `395 MB` | **`99.70%`** (`100%` Hit@5, `99.96%` char) | **`95.64%`** (`99.60%` Hit@5) | `98.75%` (`100%` Hit@5) | `97.98%` (`100%` Hit@5) | `97.80%` | `~1.78-2.49 ms` (`6.88 ms` `2code`) |
 | *Teacher ensemble ceiling (`3g` Top-8)* | *GPU offline* | *`99.50%`* | *`87.23%`* | *`100.00%`* | *`98.99%`* | n/a | n/a |
