@@ -24,7 +24,7 @@ use lexicon::EnglishLexicon;
 use lm::ZhLm;
 pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
-pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
+pub use pool::{AsyncEngineHost, SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
 use session::encode_sentence_hint_impl;
 use std::sync::Arc;

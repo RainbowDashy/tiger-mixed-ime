@@ -7,13 +7,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiger_core::{Engine, Session, SessionPool};
+use tiger_core::{AsyncEngineHost, Engine};
 use tiger_types::{
     CharCodeInfo, DecodeConfig, EngineStats, KeyAction, SessionSnapshot, UpsertPhraseRequest,
     UserStoreSummary, UserSyncSnapshot,
@@ -27,9 +27,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct AppState {
-    engine: Arc<Engine>,
-    session: Mutex<Session>,
-    pool: Arc<Mutex<SessionPool>>,
+    host: Arc<AsyncEngineHost>,
+    sandbox_session_id: u64,
     data_dir: PathBuf,
     static_index_candidates: Vec<PathBuf>,
 }
@@ -98,6 +97,18 @@ struct LiveContextRequest {
 struct LiveContextResponse {
     count: usize,
     total: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PollRefinedRequest {
+    #[serde(default)]
+    after_revision: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct PollRefinedResponse {
+    ready: bool,
+    snapshot: Option<SessionSnapshot>,
 }
 
 #[derive(Debug)]
@@ -530,20 +541,19 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
         }
         ("GET", "/api/init") => {
             let scenarios = load_demo_scenarios(&state.data_dir);
-            let snapshot = match state.session.lock() {
-                Ok(guard) => guard.snapshot(&state.engine),
-                Err(poisoned) => poisoned.into_inner().snapshot(&state.engine),
+            let Some(snapshot) = state.host.snapshot(state.sandbox_session_id) else {
+                return HttpResponse::error(500, "Internal Server Error", "Sandbox session missing");
             };
             let payload = InitResponse {
-                stats: state.engine.stats(),
+                stats: state.host.engine().stats(),
                 snapshot,
                 scenarios,
-                user_store: state.engine.user_store_summary(),
+                user_store: state.host.engine().user_store_summary(),
             };
             HttpResponse::json(200, "OK", &payload)
         }
         ("GET", "/api/user_store") => {
-            let summary = state.engine.user_store_summary();
+            let summary = state.host.engine().user_store_summary();
             HttpResponse::json(200, "OK", &summary)
         }
         ("POST", "/api/phrases/upsert") => {
@@ -557,7 +567,7 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            match state.engine.upsert_custom_phrase(upsert_req) {
+            match state.host.engine().upsert_custom_phrase(upsert_req) {
                 Ok(summary) => HttpResponse::json(200, "OK", &summary),
                 Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
             }
@@ -573,7 +583,7 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            match state.engine.delete_custom_phrase(del_req.id) {
+            match state.host.engine().delete_custom_phrase(del_req.id) {
                 Ok(summary) => HttpResponse::json(200, "OK", &summary),
                 Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
             }
@@ -597,7 +607,8 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                 }
             };
             match state
-                .engine
+                .host
+                .engine()
                 .clear_user_habits(clear_req.clear_phrases, clear_req.clear_notebook)
             {
                 Ok(summary) => HttpResponse::json(200, "OK", &summary),
@@ -615,11 +626,56 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            let snapshot = match state.session.lock() {
-                Ok(mut guard) => guard.handle_key(&state.engine, action),
-                Err(poisoned) => poisoned.into_inner().handle_key(&state.engine, action),
+            match state.host.process_key(state.sandbox_session_id, action, false) {
+                Some(snapshot) => HttpResponse::json(200, "OK", &snapshot),
+                None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
+            }
+        }
+        ("POST", "/api/key_fast") => {
+            let action: KeyAction = match serde_json::from_slice(&req.body) {
+                Ok(a) => a,
+                Err(err) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Invalid KeyAction JSON: {err}"),
+                    )
+                }
             };
-            HttpResponse::json(200, "OK", &snapshot)
+            match state
+                .host
+                .process_key_fast(state.sandbox_session_id, action, false)
+            {
+                Some(snapshot) => HttpResponse::json(200, "OK", &snapshot),
+                None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
+            }
+        }
+        ("POST", "/api/poll_refined") => {
+            let poll_req: PollRefinedRequest = if req.body.is_empty() {
+                PollRefinedRequest::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            &format!("Invalid poll_refined JSON: {err}"),
+                        )
+                    }
+                }
+            };
+            let snapshot = state
+                .host
+                .poll_refined(state.sandbox_session_id, poll_req.after_revision);
+            HttpResponse::json(
+                200,
+                "OK",
+                &PollRefinedResponse {
+                    ready: snapshot.is_some(),
+                    snapshot,
+                },
+            )
         }
         ("POST", "/api/batch_keys") => {
             let batch: BatchKeysRequest = match serde_json::from_slice(&req.body) {
@@ -632,26 +688,41 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            let mut session = match state.session.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
             if batch.reset_first {
-                let _ = session.reset(false, &state.engine);
+                let _ = state.host.reset_session(state.sandbox_session_id, false);
             }
             let mut steps = Vec::new();
             for ch in batch.sequence.chars() {
                 if let Some(action) = map_sequence_char(ch) {
-                    steps.push(session.handle_key(&state.engine, action));
+                    if let Some(snap) =
+                        state.host.process_key(state.sandbox_session_id, action, false)
+                    {
+                        steps.push(snap);
+                    }
                 }
             }
             if batch.commit_at_end {
-                steps.push(session.handle_key(&state.engine, KeyAction::Space));
+                if let Some(snap) = state.host.process_key(
+                    state.sandbox_session_id,
+                    KeyAction::Space,
+                    false,
+                ) {
+                    steps.push(snap);
+                }
             }
-            let final_snapshot = steps
-                .last()
-                .cloned()
-                .unwrap_or_else(|| session.snapshot(&state.engine));
+            let final_snapshot = match steps.last().cloned() {
+                Some(snap) => snap,
+                None => match state.host.snapshot(state.sandbox_session_id) {
+                    Some(snap) => snap,
+                    None => {
+                        return HttpResponse::error(
+                            500,
+                            "Internal Server Error",
+                            "Sandbox session missing",
+                        )
+                    }
+                },
+            };
             let payload = BatchKeysResponse {
                 steps,
                 final_snapshot,
@@ -669,11 +740,10 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            let snapshot = match state.session.lock() {
-                Ok(mut guard) => guard.set_config(&state.engine, config),
-                Err(poisoned) => poisoned.into_inner().set_config(&state.engine, config),
-            };
-            HttpResponse::json(200, "OK", &snapshot)
+            match state.host.set_config(state.sandbox_session_id, config) {
+                Some(snapshot) => HttpResponse::json(200, "OK", &snapshot),
+                None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
+            }
         }
         ("POST", "/api/reset") => {
             let reset_req: ResetRequest = if req.body.is_empty() {
@@ -692,13 +762,13 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     }
                 }
             };
-            let snapshot = match state.session.lock() {
-                Ok(mut guard) => guard.reset(reset_req.clear_history, &state.engine),
-                Err(poisoned) => poisoned
-                    .into_inner()
-                    .reset(reset_req.clear_history, &state.engine),
-            };
-            HttpResponse::json(200, "OK", &snapshot)
+            match state
+                .host
+                .reset_session(state.sandbox_session_id, reset_req.clear_history)
+            {
+                Some(snapshot) => HttpResponse::json(200, "OK", &snapshot),
+                None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
+            }
         }
         ("POST", "/api/lookup") => {
             let lookup_req: LookupRequest = match serde_json::from_slice(&req.body) {
@@ -713,20 +783,25 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
             };
             let enable_stem2 = match lookup_req.enable_stem2 {
                 Some(flag) => flag,
-                None => match state.session.lock() {
-                    Ok(guard) => guard.config().enable_1jian_stem2,
-                    Err(poisoned) => poisoned.into_inner().config().enable_1jian_stem2,
-                },
+                None => state
+                    .host
+                    .get_config(state.sandbox_session_id)
+                    .map(|c| c.enable_1jian_stem2)
+                    .unwrap_or(false),
             };
-            let chars = state.engine.lookup_chars(&lookup_req.text, enable_stem2);
+            let chars = state
+                .host
+                .engine()
+                .lookup_chars(&lookup_req.text, enable_stem2);
             let hint = state
-                .engine
+                .host
+                .engine()
                 .encode_sentence_hint(&lookup_req.text, enable_stem2);
             let payload = LookupResponse { chars, hint };
             HttpResponse::json(200, "OK", &payload)
         }
         ("GET", "/api/sync/export") => {
-            let snapshot = state.engine.export_sync_snapshot();
+            let snapshot = state.host.engine().export_sync_snapshot();
             HttpResponse::json(200, "OK", &snapshot)
         }
         ("POST", "/api/sync/import") => {
@@ -740,7 +815,7 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            match state.engine.import_sync_snapshot(&snapshot) {
+            match state.host.engine().import_sync_snapshot(&snapshot) {
                 Ok(report) => HttpResponse::json(200, "OK", &report),
                 Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
             }
@@ -756,24 +831,12 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            let (count, total) = match state.pool.lock() {
-                Ok(mut guard) => {
-                    let c = guard.ingest_live_context_text(&live_req.text);
-                    (c, guard.live_entity_count())
-                }
-                Err(poisoned) => {
-                    let mut guard = poisoned.into_inner();
-                    let c = guard.ingest_live_context_text(&live_req.text);
-                    (c, guard.live_entity_count())
-                }
-            };
+            let count = state.host.ingest_live_context_text(&live_req.text);
+            let total = state.host.live_entity_count();
             HttpResponse::json(200, "OK", &LiveContextResponse { count, total })
         }
         ("DELETE", "/api/live_context") => {
-            match state.pool.lock() {
-                Ok(mut guard) => guard.clear_live_context(),
-                Err(poisoned) => poisoned.into_inner().clear_live_context(),
-            }
+            state.host.clear_live_context();
             HttpResponse::json(200, "OK", &json!({ "ok": true }))
         }
         _ => HttpResponse::error(
@@ -902,8 +965,8 @@ fn main() {
         }
     };
 
-    let engine = Arc::new(engine);
-    let pool = Arc::new(Mutex::new(SessionPool::new()));
+    let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
+    let sandbox_session_id = host.create_session(None, DecodeConfig::default());
 
     let _ipc_handle = if cli.no_ipc {
         println!("[tiger-server] IPC listener disabled (--no-ipc)");
@@ -912,11 +975,7 @@ fn main() {
         let ipc_endpoint = cli
             .ipc_endpoint
             .unwrap_or_else(tiger_ipc::default_ipc_endpoint);
-        match ipc_server::spawn_ipc_listener(
-            ipc_endpoint.clone(),
-            Arc::clone(&engine),
-            Arc::clone(&pool),
-        ) {
+        match ipc_server::spawn_ipc_listener(ipc_endpoint.clone(), Arc::clone(&host)) {
             Ok(handle) => {
                 println!("[tiger-server] IPC daemon listening on {ipc_endpoint}");
                 Some(handle)
@@ -931,9 +990,8 @@ fn main() {
     };
 
     let state = Arc::new(AppState {
-        engine,
-        session: Mutex::new(Session::new(DecodeConfig::default())),
-        pool,
+        host,
+        sandbox_session_id,
         data_dir,
         static_index_candidates: build_static_index_candidates(),
     });
@@ -1064,10 +1122,11 @@ columns:
         let mini_en = "rust\tRust\t-7.6\t1\ngo\tgo\t-5.8\t1\n";
         let mini_lm = "U\t我\t-4.7\nU\t虎\t-6.5\nU\t码\t-7.0\nB\t虎码\t-0.9\nW\t虎码\t2.0\n";
         let engine = Engine::from_parts(mini_yaml, mini_en, mini_lm).expect("in-memory engine");
+        let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
+        let sandbox_session_id = host.create_session(None, DecodeConfig::default());
         AppState {
-            engine: Arc::new(engine),
-            session: Mutex::new(Session::new(DecodeConfig::default())),
-            pool: Arc::new(Mutex::new(SessionPool::new())),
+            host,
+            sandbox_session_id,
             data_dir: locate_data_dir(None),
             static_index_candidates: build_static_index_candidates(),
         }
@@ -1406,6 +1465,156 @@ columns:
         assert_eq!(r_live_del.status, 200);
         let del_val: Value = serde_json::from_slice(&r_live_del.body).unwrap();
         assert_eq!(del_val["ok"], Value::Bool(true));
-        assert_eq!(state.pool.lock().unwrap().live_entity_count(), 0);
+        assert_eq!(state.host.live_entity_count(), 0);
+    }
+
+    #[test]
+    fn routes_async_key_fast_and_poll_refined_endpoints() {
+        use std::time::Instant;
+        use tiger_core::neural::TinyTransformerLm;
+        use tiger_types::AppProfile;
+
+        let mini_yaml = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+";
+        let mini_en = "rust\tRust\t-7.6\t1\n";
+        let mini_lm = "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-7.3\nB\t写人\t-2.0\nB\t写仅\t-2.4\n";
+        let mut engine = Engine::from_parts(mini_yaml, mini_en, mini_lm).expect("in-memory engine");
+        let nn_bytes =
+            ipc_server::build_test_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).expect("synthetic nn"));
+
+        let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+        let sandbox_session_id = host.create_session(None, cfg);
+        let state = AppState {
+            host,
+            sandbox_session_id,
+            data_dir: locate_data_dir(None),
+            static_index_candidates: build_static_index_candidates(),
+        };
+
+        // 1. Malformed JSON returns 400 on both endpoints
+        let r_bad_fast = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/key_fast".into(),
+                body: b"{bad".to_vec(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_bad_fast.status, 400);
+
+        let r_bad_poll = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/poll_refined".into(),
+                body: b"{bad".to_vec(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_bad_poll.status, 400);
+
+        // 2. Empty poll before typing returns 200 { ready: false, snapshot: null }
+        let r_empty_poll = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/poll_refined".into(),
+                body: Vec::new(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_empty_poll.status, 200);
+        let empty_val: Value = serde_json::from_slice(&r_empty_poll.body).unwrap();
+        assert_eq!(empty_val["ready"], Value::Bool(false));
+        assert!(empty_val["snapshot"].is_null());
+
+        // 3. Rapid burst via POST /api/key_fast (`jr`) -> Stage-1 "人", neural_pending=true
+        let mut last_snap: Option<SessionSnapshot> = None;
+        for ch in ['j', 'r'] {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/key_fast".into(),
+                    body: serde_json::to_vec(&KeyAction::Char { ch }).unwrap(),
+                    close_after: false,
+                },
+            );
+            assert_eq!(r.status, 200);
+            let snap: SessionSnapshot = serde_json::from_slice(&r.body).unwrap();
+            assert!(snap.neural_pending);
+            last_snap = Some(snap);
+        }
+        let fast = last_snap.unwrap();
+        assert_eq!(fast.candidates[0].text, "人");
+
+        // 4. POST /api/poll_refined delivers Stage-2 "仅"
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let refined = loop {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/poll_refined".into(),
+                    body: serde_json::to_vec(&json!({ "after_revision": fast.revision })).unwrap(),
+                    close_after: false,
+                },
+            );
+            assert_eq!(r.status, 200);
+            let v: Value = serde_json::from_slice(&r.body).unwrap();
+            if v["ready"] == Value::Bool(true) {
+                let s: SessionSnapshot = serde_json::from_value(v["snapshot"].clone()).unwrap();
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out polling /api/poll_refined");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(refined.revision, fast.revision);
+        assert!(!refined.neural_pending);
+        assert_eq!(refined.candidates[0].text, "仅");
+
+        // 5. Space commit immediately after fast preedit commits Stage-2 "仅"
+        let _ = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                body: br#"{"clear_history":true}"#.to_vec(),
+                close_after: false,
+            },
+        );
+        for ch in ['j', 'r'] {
+            let _ = route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/key_fast".into(),
+                    body: serde_json::to_vec(&KeyAction::Char { ch }).unwrap(),
+                    close_after: false,
+                },
+            );
+        }
+        let r_commit = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/key_fast".into(),
+                body: serde_json::to_vec(&KeyAction::Space).unwrap(),
+                close_after: false,
+            },
+        );
+        assert_eq!(r_commit.status, 200);
+        let commit_snap: SessionSnapshot = serde_json::from_slice(&r_commit.body).unwrap();
+        assert!(!commit_snap.neural_pending);
+        assert_eq!(commit_snap.committed.as_deref(), Some("仅"));
     }
 }

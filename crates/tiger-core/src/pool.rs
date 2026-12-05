@@ -1,17 +1,156 @@
-//! Production multi-session LRU pool with bounded live-context entity ingestion.
+//! Production multi-session LRU pool, bounded live-context entity ingestion,
+//! and preemptible two-phase asynchronous Stage-2 neural reranking (`AsyncEngineHost`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
 use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
 
 use crate::lm::is_cjk_char;
+use crate::neural::NeuralCancelToken;
 use crate::session::Session;
 use crate::Engine;
 
-/// Maximum number of concurrently active input sessions retained in `SessionPool`.
+/// Maximum number of concurrently active input sessions retained in `SessionPool` / `AsyncEngineHost`.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
 
-/// Maximum number of ephemeral live-context entities retained in `SessionPool`.
+/// Maximum number of ephemeral live-context entities retained in `SessionPool` / `AsyncEngineHost`.
 pub const MAX_LIVE_ENTITIES: usize = 256;
+
+#[inline]
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Bounded LRU buffer of ephemeral live-context entity boosts shared by `SessionPool` and `AsyncEngineHost`.
+struct LiveContextBuffer {
+    tick: u64,
+    entities: HashMap<String, f64>,
+    entity_ticks: HashMap<String, u64>,
+    snapshot: Option<Arc<HashMap<String, f64>>>,
+}
+
+impl LiveContextBuffer {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entities: HashMap::new(),
+            entity_ticks: HashMap::new(),
+            snapshot: None,
+        }
+    }
+
+    fn bump_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn ingest_text(&mut self, text: &str) -> usize {
+        let chars: Vec<char> = text.chars().collect();
+        let mut idx = 0usize;
+        let mut ingested = 0usize;
+
+        while idx < chars.len() {
+            if is_cjk_char(chars[idx]) {
+                let start = idx;
+                while idx < chars.len() && is_cjk_char(chars[idx]) {
+                    idx += 1;
+                }
+                let run_len = idx - start;
+                if (2..=6).contains(&run_len) {
+                    let entity: String = chars[start..idx].iter().collect();
+                    self.upsert(entity, 1.15);
+                    ingested += 1;
+                } else if run_len > 6 {
+                    // For longer CJK runs, capture sliding 2..=4 char windows (capped per run).
+                    let mut run_added = 0usize;
+                    'outer: for wlen in [4usize, 3, 2] {
+                        for pos in start..=(idx - wlen) {
+                            let entity: String = chars[pos..pos + wlen].iter().collect();
+                            self.upsert(entity, 0.95);
+                            ingested += 1;
+                            run_added += 1;
+                            if run_added >= 16 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            } else if is_ascii_ident_char(chars[idx]) {
+                let start = idx;
+                while idx < chars.len() && is_ascii_ident_char(chars[idx]) {
+                    idx += 1;
+                }
+                let run_len = idx - start;
+                if (3..=24).contains(&run_len)
+                    && chars[start..idx].iter().any(|c| c.is_ascii_alphabetic())
+                {
+                    let entity: String = chars[start..idx].iter().collect();
+                    self.upsert(entity, 1.25);
+                    ingested += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        if ingested > 0 {
+            self.snapshot = Some(Arc::new(self.entities.clone()));
+        }
+        ingested
+    }
+
+    fn upsert(&mut self, entity: String, base_bonus: f64) {
+        let now = self.bump_tick();
+        if let Some(existing) = self.entities.get_mut(&entity) {
+            *existing = (*existing + 0.15).min(2.2);
+            self.entity_ticks.insert(entity, now);
+            return;
+        }
+
+        if self.entities.len() >= MAX_LIVE_ENTITIES {
+            if let Some(oldest_key) = self
+                .entity_ticks
+                .iter()
+                .min_by_key(|(_, &t)| t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entities.remove(&oldest_key);
+                self.entity_ticks.remove(&oldest_key);
+            }
+        }
+
+        self.entities.insert(entity.clone(), base_bonus);
+        self.entity_ticks.insert(entity, now);
+    }
+
+    fn clear(&mut self) {
+        self.entities.clear();
+        self.entity_ticks.clear();
+        self.snapshot = None;
+    }
+
+    fn len(&self) -> usize {
+        self.entities.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entities.is_empty()
+    }
+
+    fn entities(&self) -> &HashMap<String, f64> {
+        &self.entities
+    }
+
+    fn snapshot_arc(&self) -> Option<Arc<HashMap<String, f64>>> {
+        self.snapshot.as_ref().map(Arc::clone)
+    }
+}
 
 struct SessionSlot {
     session: Session,
@@ -23,8 +162,7 @@ pub struct SessionPool {
     next_session_id: u64,
     tick: u64,
     sessions: HashMap<u64, SessionSlot>,
-    live_entities: HashMap<String, f64>,
-    live_entity_ticks: HashMap<String, u64>,
+    live_context: LiveContextBuffer,
 }
 
 impl Default for SessionPool {
@@ -39,8 +177,7 @@ impl SessionPool {
             next_session_id: 1,
             tick: 0,
             sessions: HashMap::new(),
-            live_entities: HashMap::new(),
-            live_entity_ticks: HashMap::new(),
+            live_context: LiveContextBuffer::new(),
         }
     }
 
@@ -123,10 +260,10 @@ impl SessionPool {
         let now = self.bump_tick();
         let slot = self.sessions.get_mut(&session_id)?;
         slot.last_used_tick = now;
-        let live_ref = if secure_input || self.live_entities.is_empty() {
+        let live_ref = if secure_input || self.live_context.is_empty() {
             None
         } else {
-            Some(&self.live_entities)
+            Some(self.live_context.entities())
         };
         Some(
             slot.session
@@ -138,94 +275,661 @@ impl SessionPool {
     /// into the bounded ephemeral live-context boost map (max `MAX_LIVE_ENTITIES` = 256 entries).
     /// Returns the number of entity sightings ingested from `text`.
     pub fn ingest_live_context_text(&mut self, text: &str) -> usize {
-        let chars: Vec<char> = text.chars().collect();
-        let mut idx = 0usize;
-        let mut ingested = 0usize;
-
-        while idx < chars.len() {
-            if is_cjk_char(chars[idx]) {
-                let start = idx;
-                while idx < chars.len() && is_cjk_char(chars[idx]) {
-                    idx += 1;
-                }
-                let run_len = idx - start;
-                if (2..=6).contains(&run_len) {
-                    let entity: String = chars[start..idx].iter().collect();
-                    self.upsert_live_entity(entity, 1.15);
-                    ingested += 1;
-                } else if run_len > 6 {
-                    // For longer CJK runs, capture sliding 2..=4 char windows (capped per run).
-                    let mut run_added = 0usize;
-                    'outer: for wlen in [4usize, 3, 2] {
-                        for pos in start..=(idx - wlen) {
-                            let entity: String = chars[pos..pos + wlen].iter().collect();
-                            self.upsert_live_entity(entity, 0.95);
-                            ingested += 1;
-                            run_added += 1;
-                            if run_added >= 16 {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            } else if is_ascii_ident_char(chars[idx]) {
-                let start = idx;
-                while idx < chars.len() && is_ascii_ident_char(chars[idx]) {
-                    idx += 1;
-                }
-                let run_len = idx - start;
-                if (3..=24).contains(&run_len)
-                    && chars[start..idx].iter().any(|c| c.is_ascii_alphabetic())
-                {
-                    let entity: String = chars[start..idx].iter().collect();
-                    self.upsert_live_entity(entity, 1.25);
-                    ingested += 1;
-                }
-            } else {
-                idx += 1;
-            }
-        }
-
-        ingested
-    }
-
-    fn upsert_live_entity(&mut self, entity: String, base_bonus: f64) {
-        let now = self.bump_tick();
-        if let Some(existing) = self.live_entities.get_mut(&entity) {
-            *existing = (*existing + 0.15).min(2.2);
-            self.live_entity_ticks.insert(entity, now);
-            return;
-        }
-
-        if self.live_entities.len() >= MAX_LIVE_ENTITIES {
-            if let Some(oldest_key) = self
-                .live_entity_ticks
-                .iter()
-                .min_by_key(|(_, &t)| t)
-                .map(|(k, _)| k.clone())
-            {
-                self.live_entities.remove(&oldest_key);
-                self.live_entity_ticks.remove(&oldest_key);
-            }
-        }
-
-        self.live_entities.insert(entity.clone(), base_bonus);
-        self.live_entity_ticks.insert(entity, now);
+        self.live_context.ingest_text(text)
     }
 
     /// Clear all ephemeral live-context entities.
     pub fn clear_live_context(&mut self) {
-        self.live_entities.clear();
-        self.live_entity_ticks.clear();
+        self.live_context.clear();
     }
 
     /// Current number of ephemeral live-context entities stored in the pool.
     pub fn live_entity_count(&self) -> usize {
-        self.live_entities.len()
+        self.live_context.len()
+    }
+}
+
+struct SessionEntry {
+    session: Mutex<Session>,
+    gen_seq: Arc<AtomicU64>,
+    last_used_tick: AtomicU64,
+}
+
+struct SessionDirectory {
+    next_session_id: u64,
+    tick: u64,
+    entries: HashMap<u64, Arc<SessionEntry>>,
+}
+
+impl SessionDirectory {
+    fn new() -> Self {
+        Self {
+            next_session_id: 1,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn bump_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn create(
+        &mut self,
+        app_id: Option<String>,
+        config: DecodeConfig,
+    ) -> (u64, Option<(u64, Arc<SessionEntry>)>) {
+        let mut evicted = None;
+        if self.entries.len() >= MAX_ACTIVE_SESSIONS {
+            if let Some(lru_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick.load(Ordering::Relaxed))
+                .map(|(&id, _)| id)
+            {
+                if let Some(entry) = self.entries.remove(&lru_id) {
+                    evicted = Some((lru_id, entry));
+                }
+            }
+        }
+
+        let id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        let now = self.bump_tick();
+        self.entries.insert(
+            id,
+            Arc::new(SessionEntry {
+                session: Mutex::new(Session::with_app_id(config, app_id)),
+                gen_seq: Arc::new(AtomicU64::new(0)),
+                last_used_tick: AtomicU64::new(now),
+            }),
+        );
+        (id, evicted)
+    }
+
+    fn remove(&mut self, session_id: u64) -> Option<Arc<SessionEntry>> {
+        self.entries.remove(&session_id)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_and_touch(&mut self, session_id: u64) -> Option<Arc<SessionEntry>> {
+        let now = self.bump_tick();
+        let entry = self.entries.get(&session_id)?;
+        entry.last_used_tick.store(now, Ordering::Relaxed);
+        Some(Arc::clone(entry))
+    }
+
+    fn get(&self, session_id: u64) -> Option<Arc<SessionEntry>> {
+        self.entries.get(&session_id).map(Arc::clone)
+    }
+
+    fn contains_same_entry(&self, session_id: u64, target: &Arc<SessionEntry>) -> bool {
+        self.entries
+            .get(&session_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, target))
+    }
+
+    fn all_gen_seqs(&self) -> Vec<Arc<AtomicU64>> {
+        self.entries
+            .values()
+            .map(|entry| Arc::clone(&entry.gen_seq))
+            .collect()
+    }
+}
+
+struct WorkerQueue {
+    shutdown: bool,
+    /// Latest-wins pending `(session_id -> expected_gen)` map (bounded by `MAX_ACTIVE_SESSIONS`).
+    pending: HashMap<u64, u64>,
+}
+
+struct AsyncWorkerShared {
+    engine: Arc<Engine>,
+    sessions: Mutex<SessionDirectory>,
+    live_context: Mutex<LiveContextBuffer>,
+    /// Completed background Stage-2 snapshots keyed by `session_id`, tagged with `expected_gen`.
+    refined_ready: Mutex<HashMap<u64, (u64, SessionSnapshot)>>,
+    queue: (Mutex<WorkerQueue>, Condvar),
+}
+
+/// Deep-module multi-session host with per-session lock-free `NeuralCancelToken` preemption and
+/// a single bounded background worker thread for two-phase asynchronous Stage-2 neural reranking.
+///
+/// Lock hierarchy invariant: all metadata locks (`sessions`, `live_context`, `refined_ready`,
+/// `queue`) are leaf locks and are NEVER nested with each other or held while decoding inside
+/// `entry.session`, making deadlocks structurally impossible and ensuring cross-session isolation.
+pub struct AsyncEngineHost {
+    shared: Arc<AsyncWorkerShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncEngineHost {
+    /// Create a new `AsyncEngineHost` sharing `engine` and spawn its single background worker thread.
+    pub fn new(engine: Arc<Engine>) -> Self {
+        let shared = Arc::new(AsyncWorkerShared {
+            engine,
+            sessions: Mutex::new(SessionDirectory::new()),
+            live_context: Mutex::new(LiveContextBuffer::new()),
+            refined_ready: Mutex::new(HashMap::new()),
+            queue: (
+                Mutex::new(WorkerQueue {
+                    shutdown: false,
+                    pending: HashMap::new(),
+                }),
+                Condvar::new(),
+            ),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("tiger-neural-worker".to_string())
+            .spawn(move || worker_loop(worker_shared))
+            .ok();
+
+        Self { shared, worker }
+    }
+
+    /// Borrow the underlying shared `Engine`.
+    pub fn engine(&self) -> &Engine {
+        &self.shared.engine
+    }
+
+    /// Create a new LRU-managed session bound to `app_id`, preempting any evicted session.
+    pub fn create_session(&self, app_id: Option<String>, config: DecodeConfig) -> u64 {
+        let (id, evicted) = lock_unpoison(&self.shared.sessions).create(app_id, config);
+        if let Some((evicted_id, evicted_entry)) = evicted {
+            evicted_entry.gen_seq.fetch_add(1, Ordering::AcqRel);
+            self.purge_session_async_state(evicted_id);
+        }
+        id
+    }
+
+    /// Destroy a session by ID, preempting any in-flight neural work on that session.
+    pub fn destroy_session(&self, session_id: u64) -> bool {
+        let removed = lock_unpoison(&self.shared.sessions).remove(session_id);
+        if let Some(entry) = removed {
+            entry.gen_seq.fetch_add(1, Ordering::AcqRel);
+            self.purge_session_async_state(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of currently active sessions in this host.
+    pub fn active_session_count(&self) -> usize {
+        lock_unpoison(&self.shared.sessions).len()
+    }
+
+    /// Check whether `session_id` currently exists.
+    pub fn has_session(&self, session_id: u64) -> bool {
+        lock_unpoison(&self.shared.sessions)
+            .get(session_id)
+            .is_some()
+    }
+
+    /// Synchronize surrounding left context for a session without altering its uncommitted preedit.
+    pub fn sync_context(&self, session_id: u64, surrounding_left: &str) -> bool {
+        let Some(entry) = lock_unpoison(&self.shared.sessions).get_and_touch(session_id) else {
+            return false;
+        };
+        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_stale_async_state(session_id, my_gen);
+        let mut session = lock_unpoison(&entry.session);
+        session.sync_context(surrounding_left);
+        true
+    }
+
+    /// Extract ephemeral live-context entities from `text` into the bounded shared boost map.
+    pub fn ingest_live_context_text(&self, text: &str) -> usize {
+        lock_unpoison(&self.shared.live_context).ingest_text(text)
+    }
+
+    /// Clear all ephemeral live-context entities.
+    pub fn clear_live_context(&self) {
+        lock_unpoison(&self.shared.live_context).clear();
+    }
+
+    /// Current number of ephemeral live-context entities stored in this host.
+    pub fn live_entity_count(&self) -> usize {
+        lock_unpoison(&self.shared.live_context).len()
+    }
+
+    /// Read the active `DecodeConfig` for `session_id`.
+    pub fn get_config(&self, session_id: u64) -> Option<DecodeConfig> {
+        let entry = lock_unpoison(&self.shared.sessions).get(session_id)?;
+        let session = lock_unpoison(&entry.session);
+        Some(session.config().clone())
+    }
+
+    /// Update `DecodeConfig` for `session_id` (preempting any stale refinement) and return a snapshot.
+    pub fn set_config(&self, session_id: u64, config: DecodeConfig) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_stale_async_state(session_id, my_gen);
+        let mut session = lock_unpoison(&entry.session);
+        Some(session.set_config(&self.shared.engine, config))
+    }
+
+    /// Reset a session's preedit buffer (and optionally committed history), returning a snapshot.
+    pub fn reset_session(&self, session_id: u64, clear_history: bool) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_stale_async_state(session_id, my_gen);
+        let mut session = lock_unpoison(&entry.session);
+        Some(session.reset(clear_history, &self.shared.engine))
+    }
+
+    /// Take a read-only snapshot of `session_id`.
+    pub fn snapshot(&self, session_id: u64) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get(session_id)?;
+        let session = lock_unpoison(&entry.session);
+        Some(session.snapshot(&self.shared.engine))
+    }
+
+    /// Process a keystroke synchronously with full Stage-1 + Stage-2 decoding and cross-keystroke
+    /// `NeuralCancelToken` preemption (instantly cancelling any in-flight decode on `session_id`).
+    pub fn process_key(
+        &self,
+        session_id: u64,
+        action: KeyAction,
+        secure_input: bool,
+    ) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        if secure_input {
+            let mut session = lock_unpoison(&entry.session);
+            return Some(session.process_key_with_options(
+                &self.shared.engine,
+                action,
+                true,
+                None,
+                None,
+                false,
+            ));
+        }
+
+        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_stale_async_state(session_id, my_gen);
+        let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
+        let cancel_token = Some(NeuralCancelToken::new(&entry.gen_seq, my_gen));
+        let mut session = lock_unpoison(&entry.session);
+        Some(session.process_key_with_options(
+            &self.shared.engine,
+            action,
+            false,
+            live_arc.as_deref(),
+            cancel_token,
+            false,
+        ))
+    }
+
+    /// Two-phase fast keystroke dispatch:
+    /// - Atomically preempts any in-flight background or foreground neural decode on `session_id`.
+    /// - On non-committing preedit edits when a neural model is mounted, skips Stage-2 in `0 ns`,
+    ///   returns Stage-1 candidates immediately (`neural_pending == true`), and schedules a
+    ///   latest-wins background Stage-2 refinement job for `(session_id, my_gen)`.
+    /// - On commit actions (`Space`, candidate selection, punctuation commit), always runs full
+    ///   Stage-2 synchronously so committed text preserves full neural accuracy (`neural_pending == false`).
+    pub fn process_key_fast(
+        &self,
+        session_id: u64,
+        action: KeyAction,
+        secure_input: bool,
+    ) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        if secure_input {
+            let mut session = lock_unpoison(&entry.session);
+            return Some(session.process_key_with_options(
+                &self.shared.engine,
+                action,
+                true,
+                None,
+                None,
+                false,
+            ));
+        }
+
+        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_stale_async_state(session_id, my_gen);
+        let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
+        let cancel_token = Some(NeuralCancelToken::new(&entry.gen_seq, my_gen));
+        let snapshot = {
+            let mut session = lock_unpoison(&entry.session);
+            session.process_key_with_options(
+                &self.shared.engine,
+                action,
+                false,
+                live_arc.as_deref(),
+                cancel_token,
+                true,
+            )
+        };
+
+        if snapshot.neural_pending && entry.gen_seq.load(Ordering::Acquire) == my_gen {
+            let (lock, cvar) = &self.shared.queue;
+            let mut q = lock_unpoison(lock);
+            if !q.shutdown
+                && entry.gen_seq.load(Ordering::Acquire) == my_gen
+                && q.pending.get(&session_id).copied().unwrap_or(0) < my_gen
+            {
+                q.pending.insert(session_id, my_gen);
+                cvar.notify_one();
+            }
+        }
+
+        Some(snapshot)
+    }
+
+    /// Non-blocking (`< 1 µs`) poll for a completed background Stage-2 refinement on `session_id`.
+    ///
+    /// Returns `Some(snapshot)` (consuming the ready entry) when the background worker has finished
+    /// Stage-2 for the current session generation and `snapshot.revision >= after_revision`
+    /// (`after_revision == 0` accepts any ready snapshot for the current generation).
+    pub fn poll_refined(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
+        let entry = lock_unpoison(&self.shared.sessions).get(session_id)?;
+        let cur_gen = entry.gen_seq.load(Ordering::Acquire);
+        let mut ready = lock_unpoison(&self.shared.refined_ready);
+        let (snap_gen, snap_rev) = match ready.get(&session_id) {
+            Some((g, s)) => (*g, s.revision),
+            None => return None,
+        };
+        if snap_gen != cur_gen {
+            ready.remove(&session_id);
+            return None;
+        }
+        if after_revision == 0 || snap_rev >= after_revision {
+            ready.remove(&session_id).map(|(_, snap)| snap)
+        } else {
+            None
+        }
+    }
+
+    fn purge_session_async_state(&self, session_id: u64) {
+        lock_unpoison(&self.shared.refined_ready).remove(&session_id);
+        lock_unpoison(&self.shared.queue.0)
+            .pending
+            .remove(&session_id);
+    }
+
+    fn clear_stale_async_state(&self, session_id: u64, min_gen: u64) {
+        {
+            let mut ready = lock_unpoison(&self.shared.refined_ready);
+            if ready
+                .get(&session_id)
+                .is_some_and(|(g, _)| *g < min_gen)
+            {
+                ready.remove(&session_id);
+            }
+        }
+        {
+            let mut q = lock_unpoison(&self.shared.queue.0);
+            if q.pending.get(&session_id).is_some_and(|&g| g < min_gen) {
+                q.pending.remove(&session_id);
+            }
+        }
+    }
+}
+
+impl Drop for AsyncEngineHost {
+    fn drop(&mut self) {
+        // Preempt every active session so any in-flight Stage-2 neural pass aborts promptly.
+        let gen_seqs = lock_unpoison(&self.shared.sessions).all_gen_seqs();
+        for g in gen_seqs {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+
+        {
+            let (lock, cvar) = &self.shared.queue;
+            let mut q = lock_unpoison(lock);
+            q.shutdown = true;
+            q.pending.clear();
+            cvar.notify_all();
+        }
+
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<AsyncWorkerShared>) {
+    loop {
+        let (session_id, expected_gen) = {
+            let (lock, cvar) = &shared.queue;
+            let mut q = lock_unpoison(lock);
+            while !q.shutdown && q.pending.is_empty() {
+                q = match cvar.wait(q) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            if q.shutdown {
+                return;
+            }
+            let Some((&sid, &gen_val)) = q.pending.iter().next() else {
+                continue;
+            };
+            q.pending.remove(&sid);
+            (sid, gen_val)
+        };
+
+        let Some(entry) = lock_unpoison(&shared.sessions).get(session_id) else {
+            continue;
+        };
+
+        if entry.gen_seq.load(Ordering::Acquire) != expected_gen {
+            continue;
+        }
+
+        let live_arc = lock_unpoison(&shared.live_context).snapshot_arc();
+        let cancel_token = NeuralCancelToken::new(&entry.gen_seq, expected_gen);
+        let refined = {
+            let mut session = lock_unpoison(&entry.session);
+            if cancel_token.is_cancelled() {
+                None
+            } else {
+                session.refine_pending_neural(
+                    &shared.engine,
+                    live_arc.as_deref(),
+                    Some(cancel_token),
+                )
+            }
+        };
+
+        if let Some(snapshot) = refined {
+            if entry.gen_seq.load(Ordering::Acquire) != expected_gen {
+                continue;
+            }
+            let still_alive =
+                lock_unpoison(&shared.sessions).contains_same_entry(session_id, &entry);
+            if !still_alive {
+                continue;
+            }
+            let mut ready = lock_unpoison(&shared.refined_ready);
+            if entry.gen_seq.load(Ordering::Acquire) == expected_gen {
+                ready.insert(session_id, (expected_gen, snapshot));
+            }
+        }
     }
 }
 
 #[inline]
 fn is_ascii_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tiger_types::AppProfile;
+
+    use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+    use crate::neural::TinyTransformerLm;
+
+    const ASYNC_TEST_YAML: &str = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+个\t1485568\tjg\n\
+";
+
+    const ASYNC_TEST_EN: &str = "rust\trust\t-7.6\t1\n";
+
+    const ASYNC_TEST_LM: &str = "\
+U\t人\t-4.7\n\
+U\t仅\t-6.0\n\
+U\t写\t-7.3\n\
+U\t个\t-5.1\n\
+B\t写人\t-2.0\n\
+B\t写仅\t-2.4\n\
+";
+
+    fn neural_flip_engine() -> Arc<Engine> {
+        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM)
+            .expect("test engine");
+        let nn_cfg = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 20.0,
+            ..SyntheticConfig::default()
+        };
+        // Vocab: 0..6 specials, 6='写', 7='人', 8='仅'. Strongly prefer '仅' over '人'.
+        let bytes =
+            build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).expect("synthetic nn"));
+        Arc::new(engine)
+    }
+
+    fn wait_for_refined(
+        host: &AsyncEngineHost,
+        session_id: u64,
+        after_revision: u64,
+    ) -> SessionSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(snap) = host.poll_refined(session_id, after_revision) {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for poll_refined(session={session_id}, after_rev={after_revision})"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn test_async_engine_host_burst_preemption_and_poll_refined() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+        let sid = host.create_session(Some("com.test.async".to_string()), cfg);
+
+        // Rapid burst of fast preedit edits (`wfjr`): every step returns Stage-1 immediately
+        // with `neural_pending == true`, preempting stale intermediate background jobs.
+        let mut prev_rev = 0u64;
+        let mut last_fast = None;
+        for ch in ['w', 'f', 'j', 'r'] {
+            let snap = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .expect("session must exist");
+            assert!(snap.revision > prev_rev);
+            assert!(snap.neural_pending);
+            assert!(snap.committed.is_none());
+            prev_rev = snap.revision;
+            last_fast = Some(snap);
+        }
+        let fast = last_fast.unwrap();
+        assert_eq!(fast.raw_display, "wfjr");
+        assert_eq!(fast.candidates[0].text, "写人");
+
+        // Poll delivers the exact Stage-2-reranked snapshot for the latest revision (`写仅`).
+        let refined = wait_for_refined(&host, sid, fast.revision);
+        assert_eq!(refined.revision, fast.revision);
+        assert!(!refined.neural_pending);
+        assert!(refined.committed.is_none());
+        assert_eq!(refined.raw_display, "wfjr");
+        assert_eq!(refined.candidates[0].text, "写仅");
+
+        // Consumed once: immediate subsequent poll returns None.
+        assert!(host.poll_refined(sid, 0).is_none());
+
+        // Second burst after reset verifies `after_revision == 0` returns latest refined snapshot.
+        let _ = host.reset_session(sid, true).unwrap();
+        let _ = host
+            .process_key_fast(sid, KeyAction::Char { ch: 'j' }, false)
+            .unwrap();
+        let fast_jr = host
+            .process_key_fast(sid, KeyAction::Char { ch: 'r' }, false)
+            .unwrap();
+        assert!(fast_jr.neural_pending);
+        assert_eq!(fast_jr.candidates[0].text, "人");
+
+        let refined_jr = wait_for_refined(&host, sid, 0);
+        assert_eq!(refined_jr.revision, fast_jr.revision);
+        assert!(!refined_jr.neural_pending);
+        assert_eq!(refined_jr.candidates[0].text, "仅");
+    }
+
+    #[test]
+    fn test_async_engine_host_space_commit_immediately_after_fast_preedit() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+        let sid = host.create_session(None, cfg);
+
+        // Rapid fast typing (`jr`) -> Stage-1 shows "人" (`neural_pending == true`).
+        let _ = host
+            .process_key_fast(sid, KeyAction::Char { ch: 'j' }, false)
+            .unwrap();
+        let fast = host
+            .process_key_fast(sid, KeyAction::Char { ch: 'r' }, false)
+            .unwrap();
+        assert!(fast.neural_pending);
+        assert_eq!(fast.candidates[0].text, "人");
+
+        // Immediately press Space BEFORE waiting for background refinement:
+        // must commit Stage-2-reranked top-1 ("仅") with `neural_pending == false`!
+        let committed = host
+            .process_key_fast(sid, KeyAction::Space, false)
+            .unwrap();
+        assert!(!committed.neural_pending);
+        assert_eq!(committed.committed.as_deref(), Some("仅"));
+        assert_eq!(committed.committed_history, "仅");
+
+        // Pre-commit background job must have been preempted and never leak into `poll_refined`.
+        thread::sleep(Duration::from_millis(15));
+        assert!(host.poll_refined(sid, 0).is_none());
+    }
+
+    #[test]
+    fn test_async_engine_host_clean_drop_with_pending_work() {
+        let engine = neural_flip_engine();
+        let start = Instant::now();
+        for _ in 0..5 {
+            let host = AsyncEngineHost::new(Arc::clone(&engine));
+            let mut cfg = DecodeConfig::default();
+            cfg.app_profile = AppProfile::General;
+            cfg.enable_user_learning = false;
+            for _ in 0..4 {
+                let sid = host.create_session(None, cfg.clone());
+                for ch in ['w', 'f', 'j', 'r'] {
+                    let _ = host.process_key_fast(sid, KeyAction::Char { ch }, false);
+                }
+            }
+            drop(host);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "dropping AsyncEngineHost must join worker thread promptly without deadlock"
+        );
+    }
 }
