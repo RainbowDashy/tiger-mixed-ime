@@ -25,10 +25,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use tiger_core::{Engine, Session};
+use tiger_core::{AsyncEngineHost, Engine, Session};
 use tiger_types::{DecodeConfig, KeyAction};
 
 #[derive(Debug, Clone)]
@@ -200,10 +201,20 @@ struct StressReport {
 }
 
 #[derive(Debug, Serialize)]
+struct AsyncHostReport {
+    commit_top1_hits: usize,
+    commit_top1_rate: f64,
+    fast_keystroke_latency: LatencySummary,
+    commit_latency: LatencySummary,
+    fast_keystroke_throughput_kps: f64,
+}
+
+#[derive(Debug, Serialize)]
 struct BenchReport {
     cold_start_ms: f64,
     rss_after_load_kb: Option<u64>,
     has_fivegram: bool,
+    has_neural_lm: bool,
     tiger_char_count: usize,
     tiger_code_entries: usize,
     en_word_count: usize,
@@ -218,6 +229,7 @@ struct BenchReport {
     commit_latency: LatencySummary,
     keystroke_throughput_kps: f64,
     latency_by_buffer_len: Vec<BucketLatency>,
+    async_host: AsyncHostReport,
     stress: StressReport,
 }
 
@@ -508,6 +520,64 @@ fn run_latency(
     )
 }
 
+fn run_async_host_latency(
+    engine: Arc<Engine>,
+    cases: &[EvalCase],
+    cfg: &DecodeConfig,
+    warmup: usize,
+    iters: usize,
+) -> AsyncHostReport {
+    let host = AsyncEngineHost::new(engine);
+    let sid = host.create_session(None, cfg.clone());
+
+    for _ in 0..warmup {
+        for case in cases {
+            let _ = host.reset_session(sid, true);
+            for ch in case.keystrokes.chars() {
+                let _ = host.process_key_fast(sid, char_to_action(ch), false);
+            }
+            let _ = host.process_key_fast(sid, KeyAction::Space, false);
+        }
+    }
+
+    let mut fast_key_ns = Vec::new();
+    let mut commit_ns = Vec::new();
+    let mut commit_top1_hits = 0usize;
+
+    let total_start = Instant::now();
+    for iter_idx in 0..iters {
+        for case in cases {
+            let _ = host.reset_session(sid, true);
+            for ch in case.keystrokes.chars() {
+                let t0 = Instant::now();
+                let _ = host.process_key_fast(sid, char_to_action(ch), false);
+                fast_key_ns.push(t0.elapsed().as_nanos());
+            }
+            let t0 = Instant::now();
+            let snap = host.process_key_fast(sid, KeyAction::Space, false);
+            commit_ns.push(t0.elapsed().as_nanos());
+            if iter_idx == 0 {
+                if let Some(s) = snap {
+                    if s.committed.as_deref() == Some(case.expected.as_str()) {
+                        commit_top1_hits += 1;
+                    }
+                }
+            }
+        }
+    }
+    let total_secs = total_start.elapsed().as_secs_f64().max(1e-9);
+    let fast_kps = fast_key_ns.len() as f64 / total_secs;
+    let n_cases = cases.len().max(1) as f64;
+
+    AsyncHostReport {
+        commit_top1_hits,
+        commit_top1_rate: commit_top1_hits as f64 / n_cases,
+        fast_keystroke_latency: summarize_ns(&fast_key_ns),
+        commit_latency: summarize_ns(&commit_ns),
+        fast_keystroke_throughput_kps: fast_kps,
+    }
+}
+
 fn run_stress(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, iters: usize) -> StressReport {
     let rss_before_kb = current_rss_kb();
     let mut session = Session::new(cfg.clone());
@@ -555,9 +625,10 @@ fn run_stress(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, iters: us
 fn print_human_report(r: &BenchReport) {
     println!("=== Tiger Mixed IME Benchmark ===");
     println!(
-        "Cold start   : {:.2} ms  | Fivegram: {}  | RSS: {}",
+        "Cold start   : {:.2} ms  | Fivegram: {}  | Neural: {}  | RSS: {}",
         r.cold_start_ms,
         if r.has_fivegram { "ON" } else { "OFF" },
+        if r.has_neural_lm { "ON" } else { "OFF" },
         r.rss_after_load_kb
             .map(|kb| format!("{:.1} MB", kb as f64 / 1024.0))
             .unwrap_or_else(|| "n/a".to_string())
@@ -630,6 +701,26 @@ fn print_human_report(r: &BenchReport) {
         cm.p50_us, cm.p95_us, cm.p99_us, cm.max_us, cm.mean_us, cm.samples
     );
     println!("Throughput   : {:.0} keys/sec", r.keystroke_throughput_kps);
+
+    let ah = &r.async_host;
+    let fks = &ah.fast_keystroke_latency;
+    let acm = &ah.commit_latency;
+    println!("\n--- 2b. Two-Phase AsyncEngineHost (Preemptible Stage-2) ---");
+    println!(
+        "Fast Key     : p50={:.1} µs | p95={:.1} µs | p99={:.1} µs | max={:.1} µs | mean={:.1} µs (n={})",
+        fks.p50_us, fks.p95_us, fks.p99_us, fks.max_us, fks.mean_us, fks.samples
+    );
+    println!(
+        "Async Commit : p50={:.1} µs | p95={:.1} µs | p99={:.1} µs | max={:.1} µs | mean={:.1} µs (n={})",
+        acm.p50_us, acm.p95_us, acm.p99_us, acm.max_us, acm.mean_us, acm.samples
+    );
+    println!(
+        "Commit Top-1 : {}/{} ({:.2}%)  | Fast Throughput: {:.0} keys/sec",
+        ah.commit_top1_hits,
+        r.accuracy.cases,
+        ah.commit_top1_rate * 100.0,
+        ah.fast_keystroke_throughput_kps
+    );
 
     println!("\nLatency by Preedit Buffer Length:");
     for b in &r.latency_by_buffer_len {
@@ -705,15 +796,19 @@ fn main() {
     cfg.enable_1jian_stem2 = args.stem2;
     cfg.enable_user_learning = args.with_learning;
 
+    let engine = Arc::new(engine);
     let accuracy = run_accuracy(&engine, &cases, &cfg);
     let (keystroke_latency, commit_latency, keystroke_throughput_kps, latency_by_buffer_len) =
         run_latency(&engine, &cases, &cfg, args.warmup, args.iters);
+    let async_host =
+        run_async_host_latency(Arc::clone(&engine), &cases, &cfg, args.warmup, args.iters);
     let stress = run_stress(&engine, &cases, &cfg, args.iters);
 
     let report = BenchReport {
         cold_start_ms,
         rss_after_load_kb,
         has_fivegram: stats.has_fivegram,
+        has_neural_lm: stats.has_neural,
         tiger_char_count: stats.tiger_char_count,
         tiger_code_entries: stats.tiger_code_entries,
         en_word_count: stats.en_word_count,
@@ -728,6 +823,7 @@ fn main() {
         commit_latency,
         keystroke_throughput_kps,
         latency_by_buffer_len,
+        async_host,
         stress,
     };
 
