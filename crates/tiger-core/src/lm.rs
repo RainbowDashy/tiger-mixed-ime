@@ -398,13 +398,39 @@ impl ZhLm {
                 (0.78 * w) as f32
             };
             if eff >= 0.80 {
-                let pair_entry = self.pair_cohesion.entry((c0, c1)).or_insert(eff);
-                if eff > *pair_entry {
-                    *pair_entry = eff;
+                self.pair_cohesion
+                    .entry((c0, c1))
+                    .and_modify(|v| *v = v.max(eff))
+                    .or_insert(eff);
+                self.max_pair_cohesion_first
+                    .entry(c0)
+                    .and_modify(|v| *v = v.max(eff))
+                    .or_insert(eff);
+            }
+            if wlen >= 3 && key[2] != '\0' {
+                let eff2 = (0.70 * w) as f32;
+                if eff2 >= 0.85 {
+                    self.pair_cohesion
+                        .entry((c1, key[2]))
+                        .and_modify(|v| *v = v.max(eff2))
+                        .or_insert(eff2);
+                    self.max_pair_cohesion_first
+                        .entry(c1)
+                        .and_modify(|v| *v = v.max(eff2))
+                        .or_insert(eff2);
                 }
-                let first_entry = self.max_pair_cohesion_first.entry(c0).or_insert(eff);
-                if eff > *first_entry {
-                    *first_entry = eff;
+            }
+            if wlen == 4 && key[3] != '\0' {
+                let eff3 = (0.70 * w) as f32;
+                if eff3 >= 0.85 {
+                    self.pair_cohesion
+                        .entry((key[2], key[3]))
+                        .and_modify(|v| *v = v.max(eff3))
+                        .or_insert(eff3);
+                    self.max_pair_cohesion_first
+                        .entry(key[2])
+                        .and_modify(|v| *v = v.max(eff3))
+                        .or_insert(eff3);
                 }
             }
         }
@@ -1625,5 +1651,34 @@ W\t高内聚\t1.90
         let expected_eff = (0.78 * 1.92) as f32;
         assert!((lm.pair_cohesion('测', '算') - expected_eff).abs() < 1e-4);
         assert!((lm.max_pair_cohesion('测') - expected_eff).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_internal_pair_cohesion_indexing_for_3_and_4_char_compounds() {
+        // 3-char word `红领巾` (w=1.80 -> eff0=1.404, eff2=1.26 >= 0.85),
+        // 4-char word `半角空格` (w=1.60 -> eff0=1.248, eff2=1.12, eff3=1.12 >= 0.85),
+        // 3-char below-threshold internal pair `微弱词` (w=1.20 -> eff0=0.936 >= 0.80, eff2=0.84 < 0.85).
+        let lm = ZhLm::from_tsv(
+            "\
+W\t红领巾\t1.80
+W\t半角空格\t1.60
+W\t微弱词\t1.20
+",
+        );
+
+        assert!((lm.pair_cohesion('红', '领') - (0.78 * 1.80) as f32).abs() < 1e-5);
+        assert!((lm.pair_cohesion('领', '巾') - (0.70 * 1.80) as f32).abs() < 1e-5);
+        assert!(lm.max_pair_cohesion('领') >= (0.70 * 1.80) as f32 - 1e-5);
+
+        assert!((lm.pair_cohesion('半', '角') - (0.78 * 1.60) as f32).abs() < 1e-5);
+        assert!((lm.pair_cohesion('角', '空') - (0.70 * 1.60) as f32).abs() < 1e-5);
+        assert!((lm.pair_cohesion('空', '格') - (0.70 * 1.60) as f32).abs() < 1e-5);
+        assert!(lm.max_pair_cohesion('角') >= (0.70 * 1.60) as f32 - 1e-5);
+        assert!(lm.max_pair_cohesion('空') >= (0.70 * 1.60) as f32 - 1e-5);
+
+        // Leading pair (0.78 * 1.20 = 0.936 >= 0.80) is indexed, internal pair (0.70 * 1.20 = 0.84 < 0.85) is excluded.
+        assert!((lm.pair_cohesion('微', '弱') - (0.78 * 1.20) as f32).abs() < 1e-5);
+        assert_eq!(lm.pair_cohesion('弱', '词'), 0.0);
+        assert_eq!(lm.max_pair_cohesion('弱'), 0.0);
     }
 }

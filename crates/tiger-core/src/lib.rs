@@ -22,6 +22,7 @@ use dict::TigerDict;
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
 use lm::ZhLm;
+pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
 pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
@@ -84,9 +85,12 @@ impl Engine {
                 None
             }
         } else {
-            let default_nn = data_dir.join("tiger-micro-4l.tgrnn");
-            if default_nn.is_file() {
-                Some(TinyTransformerLm::load(&default_nn)?)
+            let qwen_nn = data_dir.join("tiger-qwen-bpe-8l.tgrnn");
+            let micro_nn = data_dir.join("tiger-micro-4l.tgrnn");
+            if qwen_nn.is_file() {
+                Some(TinyTransformerLm::load(&qwen_nn)?)
+            } else if micro_nn.is_file() {
+                Some(TinyTransformerLm::load(&micro_nn)?)
             } else {
                 None
             }
@@ -110,6 +114,9 @@ impl Engine {
                 env_f32("TIGER_NEURAL_GAMMA"),
                 env_f32("TIGER_NEURAL_BO_GATE"),
             );
+            if let Some(bos_scale) = env_f32("TIGER_NEURAL_BOS_SCALE") {
+                nn.set_bos_first_tok_scale(bos_scale);
+            }
             if let Ok(ez) = std::env::var("TIGER_NEURAL_EXACT_Z") {
                 let v = ez.trim();
                 nn.set_exact_log_z(matches!(v, "1" | "true" | "TRUE" | "on" | "ON"));

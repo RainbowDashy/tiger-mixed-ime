@@ -1,24 +1,28 @@
 //! Pure safe Rust (`#![forbid(unsafe_code)]`), zero-external-dependency, `mmap`-backed
-//! `TGRNN01` `int8` Causal Tiny-Transformer Reranker (`TinyTransformerLm`).
+//! `TGRNN01` (`int8`) and `TGRNN02` (BPE + optional `QK-Norm`, tied `int8` embeddings,
+//! `Group-64 4-bit affine` `e8_l4` layers) Causal Transformer Reranker (`TinyTransformerLm`).
 //!
-//! Designed for `< 80 µs` sub-millisecond Top-K reranking with:
-//! - Zero-copy `mmap`-backed per-row `int8` weight matrices (`QLinear`)
+//! Designed for sub-millisecond Top-K reranking with:
+//! - Zero-copy `mmap`-backed per-row `int8` and `Group-64 4-bit affine` weight matrices (`QLinear`)
 //! - O(d_model) Self-Normalized Output Head (`SNLM`) avoiding O(vocab_size) softmax
 //! - Single-buffer lexicographic Longest-Common-Prefix (LCP) KV cache reuse across Top-K candidates
+//! - Lock-free cooperative preemption via `NeuralCancelToken`
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tiger_mmap::MmapBytes;
 
 const MAGIC: &[u8; 8] = b"TGRNN01\0";
+const MAGIC_V2: &[u8; 8] = b"TGRNN02\0";
 const VERSION: u32 = 1;
+const VERSION_V2: u32 = 2;
 const HEADER_SIZE: usize = 256;
 const BMP_TABLE_LEN: usize = 65_536;
 const MAX_HIST_TOKENS: usize = 16;
 const MAX_WEIGHTS_TRAILING_PAD: usize = 64;
-const UNSCORED_NEXT: u32 = u32::MAX;
 
 pub const PAD_ID: u16 = 0;
 pub const UNK_ID: u16 = 1;
@@ -27,7 +31,61 @@ pub const EOS_ID: u16 = 3;
 pub const EN_ID: u16 = 4;
 pub const NUM_ID: u16 = 5;
 
+pub const FLAG_BPE_TOKENIZER: u32 = 1 << 0;
+pub const FLAG_TIED_LM_HEAD: u32 = 1 << 1;
+pub const FLAG_QK_NORM: u32 = 1 << 2;
+pub const FLAG_LAYER_INT4_G64: u32 = 1 << 3;
+pub const FLAG_NO_LM_BIAS: u32 = 1 << 4;
+const KNOWN_ARCH_FLAGS_MASK: u32 =
+    FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS;
+
 const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
+
+/// Lock-free cooperative cancellation token checked between candidates during neural reranking.
+#[derive(Debug, Clone, Copy)]
+pub struct NeuralCancelToken<'a> {
+    latest_seq: &'a AtomicU64,
+    expected_seq: u64,
+}
+
+impl<'a> NeuralCancelToken<'a> {
+    pub const fn new(latest_seq: &'a AtomicU64, expected_seq: u64) -> Self {
+        Self {
+            latest_seq,
+            expected_seq,
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(self) -> bool {
+        self.latest_seq.load(Ordering::Relaxed) != self.expected_seq
+    }
+}
+
+/// Canonical whitespace normalization for byte-level BPE inputs:
+/// strips leading/trailing whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\u{3000}'`) and collapses
+/// interior runs into a single `' '` ONLY when both adjacent kept characters are ASCII.
+pub fn normalize_bpe_text(s: &str, buf: &mut String) {
+    buf.clear();
+    let mut last_kept: Option<char> = None;
+    let mut pending_ws = false;
+    for ch in s.chars() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n' | '\u{3000}') {
+            if last_kept.is_some() {
+                pending_ws = true;
+            }
+        } else {
+            if pending_ws {
+                if last_kept.is_some_and(|prev| prev.is_ascii()) && ch.is_ascii() {
+                    buf.push(' ');
+                }
+                pending_ws = false;
+            }
+            buf.push(ch);
+            last_kept = Some(ch);
+        }
+    }
+}
 
 #[inline]
 fn rd_u16(d: &[u8], off: usize) -> u16 {
@@ -89,7 +147,7 @@ fn read_f32_vec(d: &[u8], pos: &mut usize, limit: usize, n: usize, label: &str) 
 }
 
 #[derive(Debug, Clone)]
-struct QLinear {
+struct QLinearInt8 {
     rows: usize,
     cols: usize,
     scales: Vec<f32>,
@@ -97,27 +155,44 @@ struct QLinear {
     w_len: usize,
 }
 
-fn read_qlinear(
+#[derive(Debug, Clone)]
+struct QLinearInt4G64 {
+    rows: usize,
+    cols: usize,
+    n_groups: usize,
+    scales: Vec<f32>,
+    mins: Vec<f32>,
+    w_off: usize,
+    w_len: usize,
+}
+
+#[derive(Debug, Clone)]
+enum QLinear {
+    Int8(QLinearInt8),
+    Int4G64(QLinearInt4G64),
+}
+
+fn read_qlinear_int8(
     d: &[u8],
     pos: &mut usize,
     limit: usize,
     rows: usize,
     cols: usize,
     label: &str,
-) -> Result<QLinear, String> {
+) -> Result<QLinearInt8, String> {
     let scales = read_f32_vec(d, pos, limit, rows, label)?;
     let w_off = *pos;
     let w_len = rows
         .checked_mul(cols)
-        .ok_or_else(|| format!("TGRNN01 {label} int8 matrix size overflow"))?;
+        .ok_or_else(|| format!("TGRNN {label} int8 matrix size overflow"))?;
     let w_end = w_off
         .checked_add(w_len)
-        .ok_or_else(|| format!("TGRNN01 {label} int8 matrix offset overflow"))?;
+        .ok_or_else(|| format!("TGRNN {label} int8 matrix offset overflow"))?;
     if w_end > limit {
-        return Err(format!("TGRNN01 truncated while reading {label} int8 weights"));
+        return Err(format!("TGRNN truncated while reading {label} int8 weights"));
     }
     *pos = w_end;
-    Ok(QLinear {
+    Ok(QLinearInt8 {
         rows,
         cols,
         scales,
@@ -126,12 +201,74 @@ fn read_qlinear(
     })
 }
 
+fn read_qlinear_int4_g64(
+    d: &[u8],
+    pos: &mut usize,
+    limit: usize,
+    rows: usize,
+    cols: usize,
+    label: &str,
+) -> Result<QLinearInt4G64, String> {
+    if cols < 64 || cols % 64 != 0 {
+        return Err(format!(
+            "TGRNN02 {label} int4_g64 requires cols >= 64 and cols % 64 == 0, got {cols}"
+        ));
+    }
+    let n_groups = cols / 64;
+    let total_groups = rows
+        .checked_mul(n_groups)
+        .ok_or_else(|| format!("TGRNN02 {label} int4_g64 group count overflow"))?;
+    let scales = read_f32_vec(d, pos, limit, total_groups, &format!("{label}.scales"))?;
+    let mins = read_f32_vec(d, pos, limit, total_groups, &format!("{label}.mins"))?;
+    let w_off = *pos;
+    let row_bytes = cols / 2;
+    let w_len = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| format!("TGRNN02 {label} int4_g64 matrix size overflow"))?;
+    let w_end = w_off
+        .checked_add(w_len)
+        .ok_or_else(|| format!("TGRNN02 {label} int4_g64 matrix offset overflow"))?;
+    if w_end > limit {
+        return Err(format!(
+            "TGRNN02 truncated while reading {label} int4_g64 weights"
+        ));
+    }
+    *pos = w_end;
+    Ok(QLinearInt4G64 {
+        rows,
+        cols,
+        n_groups,
+        scales,
+        mins,
+        w_off,
+        w_len,
+    })
+}
+
+fn read_layer_qlinear(
+    d: &[u8],
+    pos: &mut usize,
+    limit: usize,
+    rows: usize,
+    cols: usize,
+    use_int4_g64: bool,
+    label: &str,
+) -> Result<QLinear, String> {
+    if use_int4_g64 {
+        read_qlinear_int4_g64(d, pos, limit, rows, cols, label).map(QLinear::Int4G64)
+    } else {
+        read_qlinear_int8(d, pos, limit, rows, cols, label).map(QLinear::Int8)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TransformerLayer {
     attn_norm_w: Vec<f32>,
     w_q: QLinear,
     w_k: QLinear,
     w_v: QLinear,
+    q_norm_w: Option<Vec<f32>>,
+    k_norm_w: Option<Vec<f32>>,
     w_o: QLinear,
     ffn_norm_w: Vec<f32>,
     w_gate: QLinear,
@@ -149,16 +286,36 @@ pub struct NeuralScratch {
     scores: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
+    x_gsum: Vec<f32>,
     k_cache: Vec<f32>,
     v_cache: Vec<f32>,
     h_final_cache: Vec<f32>,
     log_z_cache: Vec<f32>,
     step_lp_cache: Vec<f64>,
-    computed_tokens: Vec<u16>,
-    scored_next: Vec<u32>,
     hist_tokens: Vec<u16>,
     base_ctx: Vec<u16>,
     cand_tokens_tmp: Vec<u16>,
+    norm_buf: String,
+    tree_tokens: Vec<u16>,
+    tree_pos: Vec<usize>,
+    tree_parent: Vec<usize>,
+    seq_node_offsets: Vec<(usize, usize)>,
+    seq_node_ids: Vec<usize>,
+    tree_x: Vec<f32>,
+    tree_h: Vec<f32>,
+    tree_q: Vec<f32>,
+    tree_k: Vec<f32>,
+    tree_v: Vec<f32>,
+    tree_attn: Vec<f32>,
+    tree_gate: Vec<f32>,
+    tree_up: Vec<f32>,
+    tree_hf: Vec<f32>,
+    tree_log_z: Vec<f32>,
+    xe_i16_buf: Vec<i16>,
+    xo_i16_buf: Vec<i16>,
+    xscale_buf: Vec<f32>,
+    gsum_buf: Vec<f32>,
+    row_acc_buf: Vec<f32>,
 }
 
 impl NeuralScratch {
@@ -170,9 +327,11 @@ impl NeuralScratch {
         let d_model = nn.d_model;
         let d_ff = nn.d_ff;
         let max_seq = nn.max_seq_len;
+        let q_dim = nn.n_heads * nn.head_dim;
         let kv_dim = nn.n_kv_heads * nn.head_dim;
         let kv_total = nn.n_layers * max_seq * kv_dim;
         let hf_total = max_seq * d_model;
+        let max_groups = d_model.max(q_dim).max(d_ff).div_ceil(64);
 
         if self.x.len() < d_model {
             self.x.resize(d_model, 0.0);
@@ -180,11 +339,11 @@ impl NeuralScratch {
         if self.h_norm.len() < d_model {
             self.h_norm.resize(d_model, 0.0);
         }
-        if self.q.len() < d_model {
-            self.q.resize(d_model, 0.0);
+        if self.q.len() < q_dim {
+            self.q.resize(q_dim, 0.0);
         }
-        if self.attn_out.len() < d_model {
-            self.attn_out.resize(d_model, 0.0);
+        if self.attn_out.len() < q_dim {
+            self.attn_out.resize(q_dim, 0.0);
         }
         if self.scores.len() < max_seq {
             self.scores.resize(max_seq, 0.0);
@@ -194,6 +353,9 @@ impl NeuralScratch {
         }
         if self.up.len() < d_ff {
             self.up.resize(d_ff, 0.0);
+        }
+        if self.x_gsum.len() < max_groups {
+            self.x_gsum.resize(max_groups, 0.0);
         }
         if self.k_cache.len() < kv_total {
             self.k_cache.resize(kv_total, 0.0);
@@ -209,6 +371,65 @@ impl NeuralScratch {
         }
         if self.step_lp_cache.len() < max_seq {
             self.step_lp_cache.resize(max_seq, 0.0);
+        }
+    }
+
+    fn ensure_tree_capacity(&mut self, nn: &TinyTransformerLm, m_nodes: usize) {
+        let d_model = nn.d_model;
+        let d_ff = nn.d_ff;
+        let q_dim = nn.n_heads * nn.head_dim;
+        let kv_dim = nn.n_kv_heads * nn.head_dim;
+        let max_cols = d_model.max(q_dim).max(d_ff);
+        let max_groups = max_cols.div_ceil(64);
+
+        if self.scores.len() < nn.max_seq_len {
+            self.scores.resize(nn.max_seq_len, 0.0);
+        }
+        if self.tree_x.len() < m_nodes * d_model {
+            self.tree_x.resize(m_nodes * d_model, 0.0);
+        }
+        if self.tree_h.len() < m_nodes * d_model {
+            self.tree_h.resize(m_nodes * d_model, 0.0);
+        }
+        if self.tree_q.len() < m_nodes * q_dim {
+            self.tree_q.resize(m_nodes * q_dim, 0.0);
+        }
+        if self.tree_k.len() < m_nodes * kv_dim {
+            self.tree_k.resize(m_nodes * kv_dim, 0.0);
+        }
+        if self.tree_v.len() < m_nodes * kv_dim {
+            self.tree_v.resize(m_nodes * kv_dim, 0.0);
+        }
+        if self.tree_attn.len() < m_nodes * q_dim {
+            self.tree_attn.resize(m_nodes * q_dim, 0.0);
+        }
+        if self.tree_gate.len() < m_nodes * d_ff {
+            self.tree_gate.resize(m_nodes * d_ff, 0.0);
+        }
+        if self.tree_up.len() < m_nodes * d_ff {
+            self.tree_up.resize(m_nodes * d_ff, 0.0);
+        }
+        if self.tree_hf.len() < m_nodes * d_model {
+            self.tree_hf.resize(m_nodes * d_model, 0.0);
+        }
+        if self.tree_log_z.len() < m_nodes {
+            self.tree_log_z.resize(m_nodes, f32::NAN);
+        }
+        let half_pack = max_groups * m_nodes * 32;
+        if self.xe_i16_buf.len() < half_pack {
+            self.xe_i16_buf.resize(half_pack, 0);
+        }
+        if self.xo_i16_buf.len() < half_pack {
+            self.xo_i16_buf.resize(half_pack, 0);
+        }
+        if self.xscale_buf.len() < max_groups * m_nodes {
+            self.xscale_buf.resize(max_groups * m_nodes, 0.0);
+        }
+        if self.gsum_buf.len() < max_groups * m_nodes {
+            self.gsum_buf.resize(max_groups * m_nodes, 0.0);
+        }
+        if self.row_acc_buf.len() < m_nodes {
+            self.row_acc_buf.resize(m_nodes, 0.0);
         }
     }
 }
@@ -260,14 +481,20 @@ pub struct TinyTransformerLm {
     lambda_5g_2code: f32,
     gamma_5g_2code: f32,
     bo_gate_5g_2code: f32,
+    arch_flags: u32,
+    bos_id: u16,
+    eos_id: u16,
+    bos_first_tok_scale: f32,
+    byte_to_id: [u16; 256],
+    bpe_merges: HashMap<u32, (u32, u16)>,
     bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>,
     ext_cp2id: HashMap<u32, u16>,
     cos_table: Vec<f32>,
     sin_table: Vec<f32>,
-    tok_emb: QLinear,
+    tok_emb: QLinearInt8,
     layers: Vec<TransformerLayer>,
     final_norm_w: Vec<f32>,
-    lm_head: QLinear,
+    lm_head: Option<QLinearInt8>,
     lm_bias: Vec<f32>,
     snlm_w_z: Vec<f32>,
     snlm_b_z: f32,
@@ -344,27 +571,382 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-#[inline]
-fn qlinear_matvec(data: &[u8], q: &QLinear, x: &[f32], out: &mut [f32]) {
-    debug_assert_eq!(x.len(), q.cols);
-    debug_assert_eq!(out.len(), q.rows);
-    let w_all = &data[q.w_off..q.w_off + q.w_len];
-    let cols = q.cols;
-    for (r, (dst, &scale)) in out.iter_mut().zip(q.scales.iter()).enumerate() {
-        let row = &w_all[r * cols..(r + 1) * cols];
-        *dst = dot_i8_f32(row, x) * scale;
+#[inline(always)]
+fn dot1_i16_simd(w32: &[u8; 32], xe: &[i16], xo: &[i16]) -> i32 {
+    let xe: &[i16; 32] = xe.try_into().expect("xe 32");
+    let xo: &[i16; 32] = xo.try_into().expect("xo 32");
+    let mut s = 0i32;
+    for i in 0..32 {
+        let b = w32[i];
+        let lo = (b & 0x0F) as i32;
+        let hi = (b >> 4) as i32;
+        s += lo * (xe[i] as i32) + hi * (xo[i] as i32);
+    }
+    s
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dot4_i16_simd(
+    w32: &[u8; 32],
+    xe0: &[i16],
+    xo0: &[i16],
+    xe1: &[i16],
+    xo1: &[i16],
+    xe2: &[i16],
+    xo2: &[i16],
+    xe3: &[i16],
+    xo3: &[i16],
+) -> (i32, i32, i32, i32) {
+    let xe0: &[i16; 32] = xe0.try_into().expect("xe0 32");
+    let xo0: &[i16; 32] = xo0.try_into().expect("xo0 32");
+    let xe1: &[i16; 32] = xe1.try_into().expect("xe1 32");
+    let xo1: &[i16; 32] = xo1.try_into().expect("xo1 32");
+    let xe2: &[i16; 32] = xe2.try_into().expect("xe2 32");
+    let xo2: &[i16; 32] = xo2.try_into().expect("xo2 32");
+    let xe3: &[i16; 32] = xe3.try_into().expect("xe3 32");
+    let xo3: &[i16; 32] = xo3.try_into().expect("xo3 32");
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    for i in 0..32 {
+        let b = w32[i];
+        let lo = (b & 0x0F) as i32;
+        let hi = (b >> 4) as i32;
+        s0 += lo * (xe0[i] as i32) + hi * (xo0[i] as i32);
+        s1 += lo * (xe1[i] as i32) + hi * (xo1[i] as i32);
+        s2 += lo * (xe2[i] as i32) + hi * (xo2[i] as i32);
+        s3 += lo * (xe3[i] as i32) + hi * (xo3[i] as i32);
+    }
+    (s0, s1, s2, s3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qlinear_matmul_batch(
+    data: &[u8],
+    q: &QLinear,
+    x_batch: &[f32],
+    m_nodes: usize,
+    out_batch: &mut [f32],
+    accumulate: bool,
+    xe_i16_buf: &mut [i16],
+    xo_i16_buf: &mut [i16],
+    xscale_buf: &mut [f32],
+    gsum_buf: &mut [f32],
+    row_acc_buf: &mut [f32],
+) {
+    if m_nodes == 0 {
+        return;
+    }
+    match q {
+        QLinear::Int8(q8) => {
+            let cols = q8.cols;
+            let rows = q8.rows;
+            debug_assert!(x_batch.len() >= m_nodes * cols);
+            debug_assert!(out_batch.len() >= m_nodes * rows);
+            let w_all = &data[q8.w_off..q8.w_off + q8.w_len];
+            let acc_row = &mut row_acc_buf[..m_nodes];
+            let mut w_f32 = [0.0f32; 64];
+            for (r, &scale) in q8.scales.iter().enumerate() {
+                let row_w = &w_all[r * cols..(r + 1) * cols];
+                acc_row.fill(0.0);
+                let mut c0 = 0usize;
+                while c0 + 64 <= cols {
+                    let rw = &row_w[c0..c0 + 64];
+                    for k in 0..64 {
+                        w_f32[k] = rw[k] as i8 as f32;
+                    }
+                    let mut m = 0usize;
+                    while m + 4 <= m_nodes {
+                        let x0: &[f32; 64] = x_batch[m * cols + c0..m * cols + c0 + 64].try_into().unwrap();
+                        let x1: &[f32; 64] = x_batch[(m + 1) * cols + c0..(m + 1) * cols + c0 + 64].try_into().unwrap();
+                        let x2: &[f32; 64] = x_batch[(m + 2) * cols + c0..(m + 2) * cols + c0 + 64].try_into().unwrap();
+                        let x3: &[f32; 64] = x_batch[(m + 3) * cols + c0..(m + 3) * cols + c0 + 64].try_into().unwrap();
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for k in 0..64 {
+                            let wv = w_f32[k];
+                            s0 += wv * x0[k];
+                            s1 += wv * x1[k];
+                            s2 += wv * x2[k];
+                            s3 += wv * x3[k];
+                        }
+                        acc_row[m] += s0;
+                        acc_row[m + 1] += s1;
+                        acc_row[m + 2] += s2;
+                        acc_row[m + 3] += s3;
+                        m += 4;
+                    }
+                    while m < m_nodes {
+                        let xm: &[f32; 64] = x_batch[m * cols + c0..m * cols + c0 + 64].try_into().unwrap();
+                        let mut s = 0.0f32;
+                        for k in 0..64 {
+                            s += w_f32[k] * xm[k];
+                        }
+                        acc_row[m] += s;
+                        m += 1;
+                    }
+                    c0 += 64;
+                }
+                if c0 < cols {
+                    let rem = cols - c0;
+                    for k in 0..rem {
+                        w_f32[k] = row_w[c0 + k] as i8 as f32;
+                    }
+                    for (m, dst_acc) in acc_row.iter_mut().enumerate() {
+                        *dst_acc += dot_f32(&w_f32[..rem], &x_batch[m * cols + c0..(m + 1) * cols]);
+                    }
+                }
+                if accumulate {
+                    for (m, &v) in acc_row.iter().enumerate() {
+                        out_batch[m * rows + r] += v * scale;
+                    }
+                } else {
+                    for (m, &v) in acc_row.iter().enumerate() {
+                        out_batch[m * rows + r] = v * scale;
+                    }
+                }
+            }
+        }
+        QLinear::Int4G64(q4) => {
+            let cols = q4.cols;
+            let rows = q4.rows;
+            let n_groups = q4.n_groups;
+            debug_assert!(x_batch.len() >= m_nodes * cols);
+            debug_assert!(out_batch.len() >= m_nodes * rows);
+
+            // Pre-quantize de-interleaved `xe`/`xo` to 15-bit `i16` (`[-16384, +16384]`) once
+            // per `(g, m)` so LLVM autovectorizes the associative `i32` inner loop on NEON/AVX2.
+            for g in 0..n_groups {
+                let g_base = g * m_nodes;
+                for m in 0..m_nodes {
+                    let xg = &x_batch[m * cols + g * 64..m * cols + (g + 1) * 64];
+                    let xe = &mut xe_i16_buf[(g_base + m) * 32..(g_base + m + 1) * 32];
+                    let xo = &mut xo_i16_buf[(g_base + m) * 32..(g_base + m + 1) * 32];
+                    let mut se = 0.0f32;
+                    let mut so = 0.0f32;
+                    let mut max_abs = 0.0f32;
+                    for i in 0..32 {
+                        let ve = xg[2 * i];
+                        let vo = xg[2 * i + 1];
+                        se += ve;
+                        so += vo;
+                        let ae = ve.abs();
+                        let ao = vo.abs();
+                        if ae > max_abs {
+                            max_abs = ae;
+                        }
+                        if ao > max_abs {
+                            max_abs = ao;
+                        }
+                    }
+                    gsum_buf[g_base + m] = se + so;
+                    if max_abs > 0.0 {
+                        let inv = 16384.0f32 / max_abs;
+                        xscale_buf[g_base + m] = max_abs * (1.0f32 / 16384.0f32);
+                        for i in 0..32 {
+                            xe[i] = (xg[2 * i] * inv).round() as i16;
+                            xo[i] = (xg[2 * i + 1] * inv).round() as i16;
+                        }
+                    } else {
+                        xscale_buf[g_base + m] = 0.0;
+                        xe.fill(0);
+                        xo.fill(0);
+                    }
+                }
+            }
+
+            let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
+            let row_bytes = cols / 2;
+            let acc_row = &mut row_acc_buf[..m_nodes];
+
+            for r in 0..rows {
+                let row_w = &w_all[r * row_bytes..(r + 1) * row_bytes];
+                let s_row = &q4.scales[r * n_groups..(r + 1) * n_groups];
+                let m_row = &q4.mins[r * n_groups..(r + 1) * n_groups];
+                acc_row.fill(0.0);
+
+                for g in 0..n_groups {
+                    let w32: &[u8; 32] = row_w[g * 32..(g + 1) * 32].try_into().expect("w32");
+                    let sc = s_row[g];
+                    let mn = m_row[g];
+                    let g_base = g * m_nodes;
+                    let gs_slice = &gsum_buf[g_base..g_base + m_nodes];
+                    let xs_slice = &xscale_buf[g_base..g_base + m_nodes];
+
+                    let mut m = 0usize;
+                    while m + 4 <= m_nodes {
+                        let off0 = (g_base + m) * 32;
+                        let (d0, d1, d2, d3) = dot4_i16_simd(
+                            w32,
+                            &xe_i16_buf[off0..off0 + 32],
+                            &xo_i16_buf[off0..off0 + 32],
+                            &xe_i16_buf[off0 + 32..off0 + 64],
+                            &xo_i16_buf[off0 + 32..off0 + 64],
+                            &xe_i16_buf[off0 + 64..off0 + 96],
+                            &xo_i16_buf[off0 + 64..off0 + 96],
+                            &xe_i16_buf[off0 + 96..off0 + 128],
+                            &xo_i16_buf[off0 + 96..off0 + 128],
+                        );
+                        acc_row[m] += mn * gs_slice[m] + (sc * xs_slice[m]) * (d0 as f32);
+                        acc_row[m + 1] +=
+                            mn * gs_slice[m + 1] + (sc * xs_slice[m + 1]) * (d1 as f32);
+                        acc_row[m + 2] +=
+                            mn * gs_slice[m + 2] + (sc * xs_slice[m + 2]) * (d2 as f32);
+                        acc_row[m + 3] +=
+                            mn * gs_slice[m + 3] + (sc * xs_slice[m + 3]) * (d3 as f32);
+                        m += 4;
+                    }
+                    while m < m_nodes {
+                        let off = (g_base + m) * 32;
+                        let d = dot1_i16_simd(
+                            w32,
+                            &xe_i16_buf[off..off + 32],
+                            &xo_i16_buf[off..off + 32],
+                        );
+                        acc_row[m] += mn * gs_slice[m] + (sc * xs_slice[m]) * (d as f32);
+                        m += 1;
+                    }
+                }
+
+                if accumulate {
+                    for (m, &v) in acc_row.iter().enumerate() {
+                        out_batch[m * rows + r] += v;
+                    }
+                } else {
+                    for (m, &v) in acc_row.iter().enumerate() {
+                        out_batch[m * rows + r] = v;
+                    }
+                }
+            }
+        }
     }
 }
 
+#[cfg(test)]
 #[inline]
-fn qlinear_matvec_add(data: &[u8], q: &QLinear, x: &[f32], acc: &mut [f32]) {
-    debug_assert_eq!(x.len(), q.cols);
-    debug_assert_eq!(acc.len(), q.rows);
-    let w_all = &data[q.w_off..q.w_off + q.w_len];
-    let cols = q.cols;
-    for (r, (dst, &scale)) in acc.iter_mut().zip(q.scales.iter()).enumerate() {
-        let row = &w_all[r * cols..(r + 1) * cols];
-        *dst += dot_i8_f32(row, x) * scale;
+fn dot_u4_group64(w32: &[u8], x64: &[f32]) -> f32 {
+    debug_assert_eq!(w32.len(), 32);
+    debug_assert_eq!(x64.len(), 64);
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+    for (bc, xc) in w32.chunks_exact(4).zip(x64.chunks_exact(8)) {
+        let b0 = bc[0];
+        let b1 = bc[1];
+        let b2 = bc[2];
+        let b3 = bc[3];
+        a0 += ((b0 & 0x0F) as f32) * xc[0];
+        a1 += ((b0 >> 4) as f32) * xc[1];
+        a2 += ((b1 & 0x0F) as f32) * xc[2];
+        a3 += ((b1 >> 4) as f32) * xc[3];
+        a4 += ((b2 & 0x0F) as f32) * xc[4];
+        a5 += ((b2 >> 4) as f32) * xc[5];
+        a6 += ((b3 & 0x0F) as f32) * xc[6];
+        a7 += ((b3 >> 4) as f32) * xc[7];
+    }
+    ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+}
+
+#[cfg(test)]
+#[inline]
+fn compute_x_group_sums(x: &[f32], n_groups: usize, x_gsum: &mut [f32]) {
+    debug_assert_eq!(x.len(), n_groups * 64);
+    let gsums = &mut x_gsum[..n_groups];
+    for (g, dst) in gsums.iter_mut().enumerate() {
+        let xg = &x[g * 64..(g + 1) * 64];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        for c in xg.chunks_exact(4) {
+            s0 += c[0];
+            s1 += c[1];
+            s2 += c[2];
+            s3 += c[3];
+        }
+        *dst = (s0 + s1) + (s2 + s3);
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn qlinear_matvec(data: &[u8], q: &QLinear, x: &[f32], out: &mut [f32], x_gsum: &mut [f32]) {
+    match q {
+        QLinear::Int8(q8) => {
+            debug_assert_eq!(x.len(), q8.cols);
+            debug_assert_eq!(out.len(), q8.rows);
+            let w_all = &data[q8.w_off..q8.w_off + q8.w_len];
+            let cols = q8.cols;
+            for (r, (dst, &scale)) in out.iter_mut().zip(q8.scales.iter()).enumerate() {
+                let row = &w_all[r * cols..(r + 1) * cols];
+                *dst = dot_i8_f32(row, x) * scale;
+            }
+        }
+        QLinear::Int4G64(q4) => {
+            debug_assert_eq!(x.len(), q4.cols);
+            debug_assert_eq!(out.len(), q4.rows);
+            let n_groups = q4.n_groups;
+            compute_x_group_sums(x, n_groups, x_gsum);
+            let gsums = &x_gsum[..n_groups];
+            let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
+            let row_bytes = q4.cols / 2;
+            for (r, dst) in out.iter_mut().enumerate() {
+                let row_w = &w_all[r * row_bytes..(r + 1) * row_bytes];
+                let s_row = &q4.scales[r * n_groups..(r + 1) * n_groups];
+                let m_row = &q4.mins[r * n_groups..(r + 1) * n_groups];
+                let mut acc_r = 0.0f32;
+                for g in 0..n_groups {
+                    let g_dot =
+                        dot_u4_group64(&row_w[g * 32..(g + 1) * 32], &x[g * 64..(g + 1) * 64]);
+                    acc_r += m_row[g] * gsums[g] + s_row[g] * g_dot;
+                }
+                *dst = acc_r;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn qlinear_matvec_add(data: &[u8], q: &QLinear, x: &[f32], acc: &mut [f32], x_gsum: &mut [f32]) {
+    match q {
+        QLinear::Int8(q8) => {
+            debug_assert_eq!(x.len(), q8.cols);
+            debug_assert_eq!(acc.len(), q8.rows);
+            let w_all = &data[q8.w_off..q8.w_off + q8.w_len];
+            let cols = q8.cols;
+            for (r, (dst, &scale)) in acc.iter_mut().zip(q8.scales.iter()).enumerate() {
+                let row = &w_all[r * cols..(r + 1) * cols];
+                *dst += dot_i8_f32(row, x) * scale;
+            }
+        }
+        QLinear::Int4G64(q4) => {
+            debug_assert_eq!(x.len(), q4.cols);
+            debug_assert_eq!(acc.len(), q4.rows);
+            let n_groups = q4.n_groups;
+            compute_x_group_sums(x, n_groups, x_gsum);
+            let gsums = &x_gsum[..n_groups];
+            let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
+            let row_bytes = q4.cols / 2;
+            for (r, dst) in acc.iter_mut().enumerate() {
+                let row_w = &w_all[r * row_bytes..(r + 1) * row_bytes];
+                let s_row = &q4.scales[r * n_groups..(r + 1) * n_groups];
+                let m_row = &q4.mins[r * n_groups..(r + 1) * n_groups];
+                let mut acc_r = 0.0f32;
+                for g in 0..n_groups {
+                    let g_dot =
+                        dot_u4_group64(&row_w[g * 32..(g + 1) * 32], &x[g * 64..(g + 1) * 64]);
+                    acc_r += m_row[g] * gsums[g] + s_row[g] * g_dot;
+                }
+                *dst += acc_r;
+            }
+        }
     }
 }
 
@@ -376,6 +958,16 @@ fn rms_norm(x: &[f32], norm_w: &[f32], rms_eps: f32, out: &mut [f32]) {
     let inv_rms = 1.0f32 / ((sq / (x.len() as f32)) + rms_eps).sqrt();
     for ((dst, &v), &w) in out.iter_mut().zip(x.iter()).zip(norm_w.iter()) {
         *dst = v * inv_rms * w;
+    }
+}
+
+#[inline]
+fn rms_norm_in_place(x: &mut [f32], norm_w: &[f32], rms_eps: f32) {
+    debug_assert_eq!(x.len(), norm_w.len());
+    let sq = dot_f32(x, x);
+    let inv_rms = 1.0f32 / ((sq / (x.len() as f32)) + rms_eps).sqrt();
+    for (v, &w) in x.iter_mut().zip(norm_w.iter()) {
+        *v = *v * inv_rms * w;
     }
 }
 
@@ -485,6 +1077,40 @@ impl TinyTransformerLm {
         self.exact_log_z
     }
 
+    #[inline]
+    pub fn is_bpe(&self) -> bool {
+        (self.arch_flags & FLAG_BPE_TOKENIZER) != 0
+    }
+
+    /// Count candidate subword/character tokens produced by this model's tokenizer.
+    pub fn count_candidate_tokens(&self, candidate: &str) -> usize {
+        let mut norm_buf = String::new();
+        let mut toks = Vec::new();
+        self.tokenize_text_with_buf(candidate, &mut norm_buf, &mut toks);
+        toks.len()
+    }
+
+    #[inline]
+    pub fn bos_id(&self) -> u16 {
+        self.bos_id
+    }
+
+    #[inline]
+    pub fn eos_id(&self) -> u16 {
+        self.eos_id
+    }
+
+    #[inline]
+    pub fn bos_first_tok_scale(&self) -> f32 {
+        self.bos_first_tok_scale
+    }
+
+    pub fn set_bos_first_tok_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.bos_first_tok_scale = scale.clamp(0.0, 2.0);
+        }
+    }
+
     pub fn override_params(
         &mut self,
         alpha: Option<f32>,
@@ -534,22 +1160,29 @@ impl TinyTransformerLm {
 
     fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
         let d = data.as_slice();
-        if d.len() < HEADER_SIZE || &d[0..8] != MAGIC {
-            return Err("Invalid TGRNN01 magic header".to_string());
+        if d.len() < HEADER_SIZE {
+            return Err("Invalid TGRNN magic header (file smaller than 256B header)".to_string());
         }
         let version = rd_u32(d, 8);
-        if version != VERSION {
-            return Err(format!("Unsupported TGRNN01 version: {version}"));
-        }
+        let is_v2 = match (&d[0..8], version) {
+            (m, v) if m == MAGIC && v == VERSION => false,
+            (m, v) if m == MAGIC_V2 && v == VERSION_V2 => true,
+            _ => {
+                return Err(format!(
+                    "Invalid TGRNN magic/version: magic={:?}, version={version}",
+                    &d[0..8]
+                ));
+            }
+        };
         let header_size = rd_u32(d, 12) as usize;
         if header_size != HEADER_SIZE {
-            return Err(format!("Invalid TGRNN01 header_size: {header_size}"));
+            return Err(format!("Invalid TGRNN header_size: {header_size}"));
         }
         let total_file_bytes = usize::try_from(rd_u64(d, 16))
-            .map_err(|_| "Invalid TGRNN01 total_file_bytes".to_string())?;
+            .map_err(|_| "Invalid TGRNN total_file_bytes".to_string())?;
         if total_file_bytes != d.len() {
             return Err(format!(
-                "TGRNN01 file size mismatch: header={total_file_bytes}, actual={}",
+                "TGRNN file size mismatch: header={total_file_bytes}, actual={}",
                 d.len()
             ));
         }
@@ -571,13 +1204,13 @@ impl TinyTransformerLm {
         let eos_w_5g = rd_f32(d, 80);
         let gate_tau_5g = rd_f32(d, 84);
         let vocab_offset = usize::try_from(rd_u64(d, 88))
-            .map_err(|_| "Invalid TGRNN01 vocab_offset".to_string())?;
+            .map_err(|_| "Invalid TGRNN vocab_offset".to_string())?;
         let vocab_bytes = usize::try_from(rd_u64(d, 96))
-            .map_err(|_| "Invalid TGRNN01 vocab_bytes".to_string())?;
+            .map_err(|_| "Invalid TGRNN vocab_bytes".to_string())?;
         let weights_offset = usize::try_from(rd_u64(d, 104))
-            .map_err(|_| "Invalid TGRNN01 weights_offset".to_string())?;
+            .map_err(|_| "Invalid TGRNN weights_offset".to_string())?;
         let weights_bytes = usize::try_from(rd_u64(d, 112))
-            .map_err(|_| "Invalid TGRNN01 weights_bytes".to_string())?;
+            .map_err(|_| "Invalid TGRNN weights_bytes".to_string())?;
         let raw_alpha_5g_2code = rd_f32(d, 120);
         let raw_eos_w_5g_2code = rd_f32(d, 124);
         let raw_gate_tau_5g_2code = rd_f32(d, 128);
@@ -591,40 +1224,104 @@ impl TinyTransformerLm {
         let h_gam_5g2 = rd_f32(d, 160);
         let h_bo_5g2 = rd_f32(d, 164);
 
-        if !(6..=65_536).contains(&vocab_size) {
+        if is_v2 {
+            if !(6..=65_535).contains(&vocab_size) {
+                return Err(format!("Invalid TGRNN02 vocab_size: {vocab_size}"));
+            }
+        } else if !(6..=65_536).contains(&vocab_size) {
             return Err(format!("Invalid TGRNN01 vocab_size: {vocab_size}"));
         }
-        if !(1..=16).contains(&n_layers) {
-            return Err(format!("Invalid TGRNN01 n_layers: {n_layers}"));
+        if !(1..=32).contains(&n_layers) {
+            return Err(format!("Invalid TGRNN n_layers: {n_layers}"));
         }
         if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
             return Err(format!(
-                "Invalid TGRNN01 head configuration: n_heads={n_heads}, n_kv_heads={n_kv_heads}"
+                "Invalid TGRNN head configuration: n_heads={n_heads}, n_kv_heads={n_kv_heads}"
             ));
         }
-        if d_model == 0 || d_model % n_heads != 0 {
-            return Err(format!(
-                "Invalid TGRNN01 d_model={d_model} for n_heads={n_heads}"
-            ));
+        if d_model == 0 {
+            return Err("Invalid TGRNN d_model: 0".to_string());
         }
-        let head_dim = d_model / n_heads;
-        if head_dim == 0 || head_dim % 2 != 0 || head_dim > 128 {
-            return Err(format!("Invalid TGRNN01 head_dim: {head_dim}"));
-        }
+
+        let (
+            head_dim,
+            arch_flags,
+            merges_offset,
+            merges_bytes,
+            merges_count,
+            bos_id,
+            eos_id,
+            bos_first_tok_scale,
+        ) = if is_v2 {
+            let explicit_head_dim = rd_u32(d, 168) as usize;
+            let hd = if explicit_head_dim > 0 {
+                explicit_head_dim
+            } else {
+                if d_model % n_heads != 0 {
+                    return Err(format!(
+                        "Invalid TGRNN02 d_model={d_model} for n_heads={n_heads} with explicit_head_dim=0"
+                    ));
+                }
+                d_model / n_heads
+            };
+            if hd % 2 != 0 || !(2..=256).contains(&hd) {
+                return Err(format!("Invalid TGRNN02 head_dim: {hd}"));
+            }
+            let flags = rd_u32(d, 172);
+            if (flags & !KNOWN_ARCH_FLAGS_MASK) != 0 {
+                return Err(format!("Unknown TGRNN02 arch_flags bits: 0x{flags:08X}"));
+            }
+            let m_off = usize::try_from(rd_u64(d, 176))
+                .map_err(|_| "Invalid TGRNN02 merges_offset".to_string())?;
+            let m_bytes = usize::try_from(rd_u64(d, 184))
+                .map_err(|_| "Invalid TGRNN02 merges_bytes".to_string())?;
+            let m_count = rd_u32(d, 192) as usize;
+            let b_id = rd_u16(d, 196);
+            let e_id = rd_u16(d, 198);
+            if usize::from(b_id) >= vocab_size || usize::from(e_id) >= vocab_size {
+                return Err(format!(
+                    "Invalid TGRNN02 bos_id={b_id}/eos_id={e_id} for vocab_size={vocab_size}"
+                ));
+            }
+            let raw_bos_scale = rd_f32(d, 200);
+            if !raw_bos_scale.is_finite() {
+                return Err(format!(
+                    "Invalid TGRNN02 non-finite bos_first_tok_scale: {raw_bos_scale}"
+                ));
+            }
+            let bos_scale = if raw_bos_scale == 0.0 {
+                1.0
+            } else {
+                raw_bos_scale.clamp(0.0, 2.0)
+            };
+            (hd, flags, m_off, m_bytes, m_count, b_id, e_id, bos_scale)
+        } else {
+            if d_model % n_heads != 0 {
+                return Err(format!(
+                    "Invalid TGRNN01 d_model={d_model} for n_heads={n_heads}"
+                ));
+            }
+            let hd = d_model / n_heads;
+            if hd == 0 || hd % 2 != 0 || hd > 128 {
+                return Err(format!("Invalid TGRNN01 head_dim: {hd}"));
+            }
+            (hd, 0u32, 0usize, 0usize, 0usize, BOS_ID, EOS_ID, 1.0f32)
+        };
+
         if d_ff == 0 {
-            return Err("Invalid TGRNN01 d_ff: 0".to_string());
+            return Err("Invalid TGRNN d_ff: 0".to_string());
         }
         if !(8..=512).contains(&max_seq_len) {
-            return Err(format!("Invalid TGRNN01 max_seq_len: {max_seq_len}"));
+            return Err(format!("Invalid TGRNN max_seq_len: {max_seq_len}"));
         }
         if !rope_theta.is_finite() || rope_theta <= 0.0 {
-            return Err(format!("Invalid TGRNN01 rope_theta: {rope_theta}"));
+            return Err(format!("Invalid TGRNN rope_theta: {rope_theta}"));
         }
         if !rms_eps.is_finite() || rms_eps <= 0.0 {
-            return Err(format!("Invalid TGRNN01 rms_eps: {rms_eps}"));
+            return Err(format!("Invalid TGRNN rms_eps: {rms_eps}"));
         }
         if top_k_rerank < 2 {
-            return Err(format!("Invalid TGRNN01 top_k_rerank: {top_k_rerank}"));
+            return Err(format!("Invalid TGRNN top_k_rerank: {top_k_rerank}"));
         }
         for (name, val) in [
             ("alpha_3g", alpha_3g),
@@ -647,7 +1344,7 @@ impl TinyTransformerLm {
             ("bo_gate_5g_2code", h_bo_5g2),
         ] {
             if !val.is_finite() {
-                return Err(format!("Invalid TGRNN01 non-finite {name}: {val}"));
+                return Err(format!("Invalid TGRNN non-finite {name}: {val}"));
             }
         }
         let (alpha_5g_2code, eos_w_5g_2code, gate_tau_5g_2code) =
@@ -694,61 +1391,159 @@ impl TinyTransformerLm {
 
         let vocab_end = vocab_offset
             .checked_add(vocab_bytes)
-            .ok_or_else(|| "TGRNN01 vocab bounds overflow".to_string())?;
+            .ok_or_else(|| "TGRNN vocab bounds overflow".to_string())?;
         if vocab_offset < HEADER_SIZE || vocab_end > d.len() {
-            return Err("Invalid TGRNN01 vocab bounds".to_string());
+            return Err("Invalid TGRNN vocab bounds".to_string());
         }
 
         let weights_end = weights_offset
             .checked_add(weights_bytes)
-            .ok_or_else(|| "TGRNN01 weights bounds overflow".to_string())?;
+            .ok_or_else(|| "TGRNN weights bounds overflow".to_string())?;
         if weights_offset < HEADER_SIZE || weights_end > d.len() {
-            return Err("Invalid TGRNN01 weights bounds".to_string());
+            return Err("Invalid TGRNN weights bounds".to_string());
         }
 
-        // Parse vocab section.
+        let use_bpe = (arch_flags & FLAG_BPE_TOKENIZER) != 0;
+        let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
+        let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
+        let use_int4_g64 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
+        let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
+
+        // Parse vocab section (and optional BPE merges table).
         let vb = &d[vocab_offset..vocab_end];
-        let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> = vec![UNK_ID; BMP_TABLE_LEN]
+        let bmp_init = if use_bpe { u16::MAX } else { UNK_ID };
+        let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> = vec![bmp_init; BMP_TABLE_LEN]
             .into_boxed_slice()
             .try_into()
             .expect("65536-element BMP lookup table");
         let mut ext_cp2id = HashMap::new();
+        let mut byte_to_id = [u16::MAX; 256];
+        let mut bpe_merges = HashMap::new();
         let mut vpos = 0usize;
 
-        for id in 0..vocab_size {
-            let len_end = vpos
-                .checked_add(2)
-                .ok_or_else(|| "Truncated TGRNN01 vocab length".to_string())?;
-            if len_end > vb.len() {
-                return Err(format!("Truncated TGRNN01 vocab at entry {id}"));
-            }
-            let len = rd_u16(vb, vpos) as usize;
-            vpos = len_end;
-            let tok_end = vpos
-                .checked_add(len)
-                .ok_or_else(|| "TGRNN01 vocab entry overflow".to_string())?;
-            if tok_end > vb.len() {
-                return Err(format!("Truncated TGRNN01 vocab token bytes at entry {id}"));
-            }
-            let tok_str = std::str::from_utf8(&vb[vpos..tok_end])
-                .map_err(|_| format!("Invalid UTF-8 in TGRNN01 vocab entry {id}"))?;
-            vpos = tok_end;
+        if use_bpe {
+            for id in 0..vocab_size {
+                let len_end = vpos
+                    .checked_add(2)
+                    .ok_or_else(|| "Truncated TGRNN02 vocab length".to_string())?;
+                if len_end > vb.len() {
+                    return Err(format!("Truncated TGRNN02 vocab at entry {id}"));
+                }
+                let len = rd_u16(vb, vpos) as usize;
+                vpos = len_end;
+                let tok_end = vpos
+                    .checked_add(len)
+                    .ok_or_else(|| "TGRNN02 vocab entry overflow".to_string())?;
+                if tok_end > vb.len() {
+                    return Err(format!("Truncated TGRNN02 vocab token bytes at entry {id}"));
+                }
+                let raw_bytes = &vb[vpos..tok_end];
+                vpos = tok_end;
 
-            if id < SPECIAL_TOKENS.len() {
-                if tok_str != SPECIAL_TOKENS[id] {
+                let tid = id as u16;
+                if len == 1 && tid != bos_id && tid != eos_id {
+                    let b = raw_bytes[0] as usize;
+                    if byte_to_id[b] == u16::MAX {
+                        byte_to_id[b] = tid;
+                    }
+                }
+                if tid != bos_id && tid != eos_id {
+                    if let Ok(tok_str) = std::str::from_utf8(raw_bytes) {
+                        let mut chars = tok_str.chars();
+                        if let (Some(c), None) = (chars.next(), chars.next()) {
+                            let cp = c as u32;
+                            if cp < BMP_TABLE_LEN as u32 {
+                                if bmp_cp2id[cp as usize] == u16::MAX {
+                                    bmp_cp2id[cp as usize] = tid;
+                                }
+                            } else {
+                                ext_cp2id.entry(cp).or_insert(tid);
+                            }
+                        }
+                    }
+                }
+            }
+            for (b, &tid) in byte_to_id.iter().enumerate() {
+                if usize::from(tid) >= vocab_size {
                     return Err(format!(
-                        "TGRNN01 special token mismatch at id {id}: expected '{}', got '{tok_str}'",
-                        SPECIAL_TOKENS[id]
+                        "TGRNN02 BPE vocab missing single-byte token for 0x{b:02X}"
                     ));
                 }
-            } else {
-                let mut chars = tok_str.chars();
-                if let (Some(c), None) = (chars.next(), chars.next()) {
-                    let cp = c as u32;
-                    if cp < BMP_TABLE_LEN as u32 {
-                        bmp_cp2id[cp as usize] = id as u16;
-                    } else {
-                        ext_cp2id.insert(cp, id as u16);
+            }
+
+            if merges_count > 0 {
+                let expected_bytes = merges_count
+                    .checked_mul(6)
+                    .ok_or_else(|| "TGRNN02 merges_bytes overflow".to_string())?;
+                if merges_bytes != expected_bytes {
+                    return Err(format!(
+                        "TGRNN02 merges_bytes mismatch: header={merges_bytes}, expected={expected_bytes}"
+                    ));
+                }
+                let merges_end = merges_offset
+                    .checked_add(merges_bytes)
+                    .ok_or_else(|| "TGRNN02 merges bounds overflow".to_string())?;
+                if merges_offset < HEADER_SIZE || merges_end > d.len() {
+                    return Err("Invalid TGRNN02 merges bounds".to_string());
+                }
+                bpe_merges.reserve(merges_count);
+                for rank in 0..merges_count {
+                    let off = merges_offset + rank * 6;
+                    let left = rd_u16(d, off);
+                    let right = rd_u16(d, off + 2);
+                    let merged = rd_u16(d, off + 4);
+                    if usize::from(left) >= vocab_size
+                        || usize::from(right) >= vocab_size
+                        || usize::from(merged) >= vocab_size
+                    {
+                        return Err(format!(
+                            "TGRNN02 merge entry {rank} token ID out of range: ({left}, {right}) -> {merged}"
+                        ));
+                    }
+                    let key = (u32::from(left) << 16) | u32::from(right);
+                    bpe_merges.entry(key).or_insert((rank as u32, merged));
+                }
+            } else if merges_bytes != 0 {
+                return Err(format!(
+                    "TGRNN02 merges_bytes={merges_bytes} must be 0 when merges_count=0"
+                ));
+            }
+        } else {
+            for id in 0..vocab_size {
+                let len_end = vpos
+                    .checked_add(2)
+                    .ok_or_else(|| "Truncated TGRNN01 vocab length".to_string())?;
+                if len_end > vb.len() {
+                    return Err(format!("Truncated TGRNN01 vocab at entry {id}"));
+                }
+                let len = rd_u16(vb, vpos) as usize;
+                vpos = len_end;
+                let tok_end = vpos
+                    .checked_add(len)
+                    .ok_or_else(|| "TGRNN01 vocab entry overflow".to_string())?;
+                if tok_end > vb.len() {
+                    return Err(format!("Truncated TGRNN01 vocab token bytes at entry {id}"));
+                }
+                let tok_str = std::str::from_utf8(&vb[vpos..tok_end])
+                    .map_err(|_| format!("Invalid UTF-8 in TGRNN01 vocab entry {id}"))?;
+                vpos = tok_end;
+
+                if id < SPECIAL_TOKENS.len() {
+                    if tok_str != SPECIAL_TOKENS[id] {
+                        return Err(format!(
+                            "TGRNN01 special token mismatch at id {id}: expected '{}', got '{tok_str}'",
+                            SPECIAL_TOKENS[id]
+                        ));
+                    }
+                } else {
+                    let mut chars = tok_str.chars();
+                    if let (Some(c), None) = (chars.next(), chars.next()) {
+                        let cp = c as u32;
+                        if cp < BMP_TABLE_LEN as u32 {
+                            bmp_cp2id[cp as usize] = id as u16;
+                        } else {
+                            ext_cp2id.insert(cp, id as u16);
+                        }
                     }
                 }
             }
@@ -756,11 +1551,15 @@ impl TinyTransformerLm {
 
         // Parse weights section sequentially with align4 cursor.
         let mut wpos = weights_offset;
+        let q_dim = n_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| "TGRNN q_dim overflow".to_string())?;
         let kv_dim = n_kv_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| "TGRNN01 kv_dim overflow".to_string())?;
+            .ok_or_else(|| "TGRNN kv_dim overflow".to_string())?;
 
-        let tok_emb = read_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, "tok_emb")?;
+        let tok_emb =
+            read_qlinear_int8(d, &mut wpos, weights_end, vocab_size, d_model, "tok_emb")?;
 
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
@@ -771,36 +1570,59 @@ impl TinyTransformerLm {
                 d_model,
                 &format!("layer[{l}].attn_norm_w"),
             )?;
-            let w_q = read_qlinear(
+            let w_q = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
+                q_dim,
                 d_model,
-                d_model,
+                use_int4_g64,
                 &format!("layer[{l}].w_q"),
             )?;
-            let w_k = read_qlinear(
+            let w_k = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 kv_dim,
                 d_model,
+                use_int4_g64,
                 &format!("layer[{l}].w_k"),
             )?;
-            let w_v = read_qlinear(
+            let w_v = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 kv_dim,
                 d_model,
+                use_int4_g64,
                 &format!("layer[{l}].w_v"),
             )?;
-            let w_o = read_qlinear(
+            let (q_norm_w, k_norm_w) = if has_qk_norm {
+                let qnw = read_f32_vec(
+                    d,
+                    &mut wpos,
+                    weights_end,
+                    head_dim,
+                    &format!("layer[{l}].q_norm_w"),
+                )?;
+                let knw = read_f32_vec(
+                    d,
+                    &mut wpos,
+                    weights_end,
+                    head_dim,
+                    &format!("layer[{l}].k_norm_w"),
+                )?;
+                (Some(qnw), Some(knw))
+            } else {
+                (None, None)
+            };
+            let w_o = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 d_model,
-                d_model,
+                q_dim,
+                use_int4_g64,
                 &format!("layer[{l}].w_o"),
             )?;
             let ffn_norm_w = read_f32_vec(
@@ -810,28 +1632,31 @@ impl TinyTransformerLm {
                 d_model,
                 &format!("layer[{l}].ffn_norm_w"),
             )?;
-            let w_gate = read_qlinear(
+            let w_gate = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 d_ff,
                 d_model,
+                use_int4_g64,
                 &format!("layer[{l}].w_gate"),
             )?;
-            let w_up = read_qlinear(
+            let w_up = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 d_ff,
                 d_model,
+                use_int4_g64,
                 &format!("layer[{l}].w_up"),
             )?;
-            let w_down = read_qlinear(
+            let w_down = read_layer_qlinear(
                 d,
                 &mut wpos,
                 weights_end,
                 d_model,
                 d_ff,
+                use_int4_g64,
                 &format!("layer[{l}].w_down"),
             )?;
             layers.push(TransformerLayer {
@@ -839,6 +1664,8 @@ impl TinyTransformerLm {
                 w_q,
                 w_k,
                 w_v,
+                q_norm_w,
+                k_norm_w,
                 w_o,
                 ffn_norm_w,
                 w_gate,
@@ -848,15 +1675,30 @@ impl TinyTransformerLm {
         }
 
         let final_norm_w = read_f32_vec(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
-        let lm_head = read_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, "lm_head")?;
-        let lm_bias = read_f32_vec(d, &mut wpos, weights_end, vocab_size, "lm_bias")?;
+        let lm_head = if tied_lm_head {
+            None
+        } else {
+            Some(read_qlinear_int8(
+                d,
+                &mut wpos,
+                weights_end,
+                vocab_size,
+                d_model,
+                "lm_head",
+            )?)
+        };
+        let lm_bias = if no_lm_bias {
+            Vec::new()
+        } else {
+            read_f32_vec(d, &mut wpos, weights_end, vocab_size, "lm_bias")?
+        };
         let snlm_w_z = read_f32_vec(d, &mut wpos, weights_end, d_model, "snlm_w_z")?;
         let snlm_b_z_vec = read_f32_vec(d, &mut wpos, weights_end, 1, "snlm_b_z")?;
         let snlm_b_z = snlm_b_z_vec[0];
 
         if wpos > weights_end || weights_end - wpos > MAX_WEIGHTS_TRAILING_PAD {
             return Err(format!(
-                "TGRNN01 weights size mismatch: parsed={}, weights_bytes={weights_bytes}",
+                "TGRNN weights size mismatch: parsed={}, weights_bytes={weights_bytes}",
                 wpos - weights_offset
             ));
         }
@@ -905,6 +1747,12 @@ impl TinyTransformerLm {
             lambda_5g_2code,
             gamma_5g_2code,
             bo_gate_5g_2code,
+            arch_flags,
+            bos_id,
+            eos_id,
+            bos_first_tok_scale,
+            byte_to_id,
+            bpe_merges,
             bmp_cp2id,
             ext_cp2id,
             cos_table,
@@ -922,21 +1770,23 @@ impl TinyTransformerLm {
 
     #[inline]
     pub fn cp_to_id(&self, cp: u32) -> u16 {
+        let unmapped = if self.is_bpe() { u16::MAX } else { UNK_ID };
         if cp < BMP_TABLE_LEN as u32 {
             self.bmp_cp2id[cp as usize]
         } else {
-            self.ext_cp2id.get(&cp).copied().unwrap_or(UNK_ID)
+            self.ext_cp2id.get(&cp).copied().unwrap_or(unmapped)
         }
     }
 
     #[inline]
     pub fn contains_unk_cjk(&self, text: &str) -> bool {
+        let unmapped = if self.is_bpe() { u16::MAX } else { UNK_ID };
         for ch in text.chars() {
             let cp = ch as u32;
             if matches!(
                 cp,
                 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF
-            ) && self.cp_to_id(cp) == UNK_ID
+            ) && self.cp_to_id(cp) == unmapped
             {
                 return true;
             }
@@ -944,12 +1794,62 @@ impl TinyTransformerLm {
         false
     }
 
-    /// Tokenize text according to the frozen TGRNN01 tokenization contract:
-    /// 1. Skip ASCII whitespace (` `, `\t`, `\r`, `\n`) and `\u{3000}`.
-    /// 2. ASCII alphabetic starts `[A-Za-z0-9_.-]*` -> single `EN_ID (4)`.
-    /// 3. ASCII digit starts `[0-9]+(\.[0-9]+)?` -> single `NUM_ID (5)`.
-    /// 4. Otherwise single char lookup (`cp_to_id`, fallback `UNK_ID (1)`).
+    /// Tokenize text according to the active model's tokenization contract:
+    /// - `TGRNN02` with `FLAG_BPE_TOKENIZER`: canonical whitespace normalization (`normalize_bpe_text`),
+    ///   UTF-8 byte mapping via `byte_to_id`, and greedy priority BPE merging.
+    /// - `TGRNN01` (or char-level `TGRNN02`):
+    ///   1. Skip ASCII whitespace (` `, `\t`, `\r`, `\n`) and `\u{3000}`.
+    ///   2. ASCII alphabetic starts `[A-Za-z0-9_.-]*` -> single `EN_ID (4)`.
+    ///   3. ASCII digit starts `[0-9]+(\.[0-9]+)?` -> single `NUM_ID (5)`.
+    ///   4. Otherwise single char lookup (`cp_to_id`, fallback `UNK_ID (1)`).
     pub fn tokenize_text(&self, s: &str, out: &mut Vec<u16>) {
+        if self.is_bpe() {
+            let mut norm_buf = String::with_capacity(s.len());
+            self.tokenize_text_with_buf(s, &mut norm_buf, out);
+        } else {
+            self.tokenize_char_v1(s, out);
+        }
+    }
+
+    fn tokenize_text_with_buf(&self, s: &str, norm_buf: &mut String, out: &mut Vec<u16>) {
+        if !self.is_bpe() {
+            self.tokenize_char_v1(s, out);
+            return;
+        }
+        normalize_bpe_text(s, norm_buf);
+        if norm_buf.is_empty() {
+            return;
+        }
+        let start_idx = out.len();
+        for &b in norm_buf.as_bytes() {
+            out.push(self.byte_to_id[b as usize]);
+        }
+        if !self.bpe_merges.is_empty() {
+            while out.len() - start_idx >= 2 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = usize::MAX;
+                let mut best_merged = 0u16;
+                let end = out.len() - 1;
+                for i in start_idx..end {
+                    let key = (u32::from(out[i]) << 16) | u32::from(out[i + 1]);
+                    if let Some(&(rank, merged)) = self.bpe_merges.get(&key) {
+                        if best_idx == usize::MAX || rank < best_rank {
+                            best_rank = rank;
+                            best_idx = i;
+                            best_merged = merged;
+                        }
+                    }
+                }
+                if best_idx == usize::MAX {
+                    break;
+                }
+                out[best_idx] = best_merged;
+                out.remove(best_idx + 1);
+            }
+        }
+    }
+
+    fn tokenize_char_v1(&self, s: &str, out: &mut Vec<u16>) {
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
             if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{3000}') {
@@ -995,10 +1895,14 @@ impl TinyTransformerLm {
 
     fn build_base_context(&self, committed_history: &str, scratch: &mut NeuralScratch) {
         scratch.hist_tokens.clear();
-        self.tokenize_text(committed_history, &mut scratch.hist_tokens);
+        self.tokenize_text_with_buf(
+            committed_history,
+            &mut scratch.norm_buf,
+            &mut scratch.hist_tokens,
+        );
         scratch.base_ctx.clear();
         if scratch.hist_tokens.len() < MAX_HIST_TOKENS {
-            scratch.base_ctx.push(BOS_ID);
+            scratch.base_ctx.push(self.bos_id);
             scratch.base_ctx.extend_from_slice(&scratch.hist_tokens);
         } else {
             let start = scratch.hist_tokens.len() - MAX_HIST_TOKENS;
@@ -1034,7 +1938,7 @@ impl TinyTransformerLm {
             ctx_slice.len().max(1) + target_len.saturating_sub(drop_target_left),
         );
         if ctx_slice.is_empty() {
-            tokens.push(BOS_ID);
+            tokens.push(self.bos_id);
         } else {
             tokens.extend_from_slice(ctx_slice);
         }
@@ -1043,10 +1947,10 @@ impl TinyTransformerLm {
         if drop_target_left < cand_tokens.len() {
             tokens.extend_from_slice(&cand_tokens[drop_target_left..]);
             if include_eos {
-                tokens.push(EOS_ID);
+                tokens.push(self.eos_id);
             }
         } else if include_eos {
-            tokens.push(EOS_ID);
+            tokens.push(self.eos_id);
         }
 
         PreparedSeq { tokens, ctx_len }
@@ -1072,28 +1976,35 @@ impl TinyTransformerLm {
     }
 
     #[inline]
+    fn lm_head_ref(&self) -> &QLinearInt8 {
+        self.lm_head.as_ref().unwrap_or(&self.tok_emb)
+    }
+
+    #[inline]
     fn raw_token_logit(&self, h_final: &[f32], next_token_id: u16) -> f32 {
         let id = (next_token_id as usize).min(self.vocab_size - 1);
         let d = self.data.as_slice();
-        let row = &d[self.lm_head.w_off + id * self.d_model
-            ..self.lm_head.w_off + (id + 1) * self.d_model];
-        dot_i8_f32(row, h_final) * self.lm_head.scales[id] + self.lm_bias[id]
+        let head = self.lm_head_ref();
+        let row = &d[head.w_off + id * self.d_model..head.w_off + (id + 1) * self.d_model];
+        let bias = if self.lm_bias.is_empty() {
+            0.0
+        } else {
+            self.lm_bias[id]
+        };
+        dot_i8_f32(row, h_final) * head.scales[id] + bias
     }
 
     fn compute_exact_log_z(&self, h_final: &[f32]) -> f32 {
         let d = self.data.as_slice();
-        let w_all = &d[self.lm_head.w_off..self.lm_head.w_off + self.lm_head.w_len];
+        let head = self.lm_head_ref();
+        let w_all = &d[head.w_off..head.w_off + head.w_len];
         let cols = self.d_model;
+        let has_bias = !self.lm_bias.is_empty();
         let mut max_logit = f32::NEG_INFINITY;
         let mut sum_exp = 0.0f64;
-        for (r, (&scale, &bias)) in self
-            .lm_head
-            .scales
-            .iter()
-            .zip(self.lm_bias.iter())
-            .enumerate()
-        {
+        for (r, &scale) in head.scales.iter().enumerate() {
             let row = &w_all[r * cols..(r + 1) * cols];
+            let bias = if has_bias { self.lm_bias[r] } else { 0.0 };
             let z = dot_i8_f32(row, h_final) * scale + bias;
             if z > max_logit {
                 if max_logit.is_finite() {
@@ -1131,6 +2042,7 @@ impl TinyTransformerLm {
         f64::from(raw_logit - log_z)
     }
 
+    #[cfg(test)]
     fn forward_step(&self, token_id: u16, pos: usize, scratch: &mut NeuralScratch) {
         let d = self.data.as_slice();
         let d_model = self.d_model;
@@ -1138,6 +2050,7 @@ impl TinyTransformerLm {
         let head_dim = self.head_dim;
         let n_heads = self.n_heads;
         let n_kv_heads = self.n_kv_heads;
+        let q_dim = n_heads * head_dim;
         let kv_dim = n_kv_heads * head_dim;
         let kv_group = n_heads / n_kv_heads;
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
@@ -1159,23 +2072,41 @@ impl TinyTransformerLm {
             let h_norm = &mut scratch.h_norm[..d_model];
             rms_norm(x, &layer.attn_norm_w, self.rms_eps, h_norm);
 
-            let q = &mut scratch.q[..d_model];
-            qlinear_matvec(d, &layer.w_q, h_norm, q);
+            let q = &mut scratch.q[..q_dim];
+            qlinear_matvec(d, &layer.w_q, h_norm, q, &mut scratch.x_gsum);
+            if let Some(q_norm_w) = layer.q_norm_w.as_deref() {
+                for h in 0..n_heads {
+                    rms_norm_in_place(
+                        &mut q[h * head_dim..(h + 1) * head_dim],
+                        q_norm_w,
+                        self.rms_eps,
+                    );
+                }
+            }
             self.apply_rope(q, n_heads, pos);
 
             let layer_base = l * max_seq * kv_dim;
             let cur_kv_off = layer_base + pos * kv_dim;
             {
                 let k_cur = &mut scratch.k_cache[cur_kv_off..cur_kv_off + kv_dim];
-                qlinear_matvec(d, &layer.w_k, h_norm, k_cur);
+                qlinear_matvec(d, &layer.w_k, h_norm, k_cur, &mut scratch.x_gsum);
+                if let Some(k_norm_w) = layer.k_norm_w.as_deref() {
+                    for h in 0..n_kv_heads {
+                        rms_norm_in_place(
+                            &mut k_cur[h * head_dim..(h + 1) * head_dim],
+                            k_norm_w,
+                            self.rms_eps,
+                        );
+                    }
+                }
                 self.apply_rope(k_cur, n_kv_heads, pos);
             }
             {
                 let v_cur = &mut scratch.v_cache[cur_kv_off..cur_kv_off + kv_dim];
-                qlinear_matvec(d, &layer.w_v, h_norm, v_cur);
+                qlinear_matvec(d, &layer.w_v, h_norm, v_cur, &mut scratch.x_gsum);
             }
 
-            let attn_out = &mut scratch.attn_out[..d_model];
+            let attn_out = &mut scratch.attn_out[..q_dim];
             let scores = &mut scratch.scores[..=pos];
             let k_layer = &scratch.k_cache[layer_base..layer_base + (pos + 1) * kv_dim];
             let v_layer = &scratch.v_cache[layer_base..layer_base + (pos + 1) * kv_dim];
@@ -1214,24 +2145,280 @@ impl TinyTransformerLm {
                 }
             }
 
-            qlinear_matvec_add(d, &layer.w_o, attn_out, x);
+            qlinear_matvec_add(d, &layer.w_o, attn_out, x, &mut scratch.x_gsum);
 
             // SwiGLU MLP.
             rms_norm(x, &layer.ffn_norm_w, self.rms_eps, h_norm);
             let gate = &mut scratch.gate[..d_ff];
             let up = &mut scratch.up[..d_ff];
-            qlinear_matvec(d, &layer.w_gate, h_norm, gate);
-            qlinear_matvec(d, &layer.w_up, h_norm, up);
+            qlinear_matvec(d, &layer.w_gate, h_norm, gate, &mut scratch.x_gsum);
+            qlinear_matvec(d, &layer.w_up, h_norm, up, &mut scratch.x_gsum);
             for (g, &u) in gate.iter_mut().zip(up.iter()) {
                 let gv = *g;
                 *g = (gv / (1.0f32 + (-gv).exp())) * u;
             }
-            qlinear_matvec_add(d, &layer.w_down, gate, x);
+            qlinear_matvec_add(d, &layer.w_down, gate, x, &mut scratch.x_gsum);
         }
 
         // 3. Final RMSNorm cached at `h_final_cache[pos]`.
         let hf_dst = &mut scratch.h_final_cache[pos * d_model..(pos + 1) * d_model];
         rms_norm(&scratch.x[..d_model], &self.final_norm_w, self.rms_eps, hf_dst);
+    }
+
+    /// Evaluate all `m_nodes` of a candidate prefix tree simultaneously, reading each layer's
+    /// quantized weight matrix only once across the entire candidate pool.
+    fn forward_prefix_tree(
+        &self,
+        m_nodes: usize,
+        scratch: &mut NeuralScratch,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        if m_nodes == 0 {
+            return Some(());
+        }
+        scratch.ensure_tree_capacity(self, m_nodes);
+
+        let d = self.data.as_slice();
+        let d_model = self.d_model;
+        let d_ff = self.d_ff;
+        let head_dim = self.head_dim;
+        let n_heads = self.n_heads;
+        let n_kv_heads = self.n_kv_heads;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let kv_group = n_heads / n_kv_heads;
+        let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // 1. Dequantize token embeddings for all `m_nodes`.
+        for m in 0..m_nodes {
+            let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
+            let emb_row =
+                &d[self.tok_emb.w_off + tid * d_model..self.tok_emb.w_off + (tid + 1) * d_model];
+            let emb_scale = self.tok_emb.scales[tid];
+            let dst_x = &mut scratch.tree_x[m * d_model..(m + 1) * d_model];
+            for (dst, &wb) in dst_x.iter_mut().zip(emb_row.iter()) {
+                *dst = emb_scale * (wb as i8 as f32);
+            }
+        }
+
+        let mut anc_buf = [0usize; 512];
+
+        // 2. Batched Transformer layers across all `m_nodes`.
+        for layer in &self.layers {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return None;
+            }
+
+            for m in 0..m_nodes {
+                rms_norm(
+                    &scratch.tree_x[m * d_model..(m + 1) * d_model],
+                    &layer.attn_norm_w,
+                    self.rms_eps,
+                    &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                );
+            }
+
+            qlinear_matmul_batch(
+                d,
+                &layer.w_q,
+                &scratch.tree_h[..m_nodes * d_model],
+                m_nodes,
+                &mut scratch.tree_q[..m_nodes * q_dim],
+                false,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+            qlinear_matmul_batch(
+                d,
+                &layer.w_k,
+                &scratch.tree_h[..m_nodes * d_model],
+                m_nodes,
+                &mut scratch.tree_k[..m_nodes * kv_dim],
+                false,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+            qlinear_matmul_batch(
+                d,
+                &layer.w_v,
+                &scratch.tree_h[..m_nodes * d_model],
+                m_nodes,
+                &mut scratch.tree_v[..m_nodes * kv_dim],
+                false,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+
+            for m in 0..m_nodes {
+                let pos = scratch.tree_pos[m];
+                let q_m = &mut scratch.tree_q[m * q_dim..(m + 1) * q_dim];
+                if let Some(q_norm_w) = layer.q_norm_w.as_deref() {
+                    for h in 0..n_heads {
+                        rms_norm_in_place(
+                            &mut q_m[h * head_dim..(h + 1) * head_dim],
+                            q_norm_w,
+                            self.rms_eps,
+                        );
+                    }
+                }
+                self.apply_rope(q_m, n_heads, pos);
+
+                let k_m = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
+                if let Some(k_norm_w) = layer.k_norm_w.as_deref() {
+                    for h in 0..n_kv_heads {
+                        rms_norm_in_place(
+                            &mut k_m[h * head_dim..(h + 1) * head_dim],
+                            k_norm_w,
+                            self.rms_eps,
+                        );
+                    }
+                }
+                self.apply_rope(k_m, n_kv_heads, pos);
+            }
+
+            // Tree causal GQA attention along each node's exact ancestor path `0..=pos`.
+            for m in 0..m_nodes {
+                let pos = scratch.tree_pos[m];
+                let mut cur = m;
+                for t in (0..=pos).rev() {
+                    anc_buf[t] = cur;
+                    cur = scratch.tree_parent[cur];
+                }
+                let ancs = &anc_buf[..=pos];
+                let q_m = &scratch.tree_q[m * q_dim..(m + 1) * q_dim];
+                let attn_m = &mut scratch.tree_attn[m * q_dim..(m + 1) * q_dim];
+                let scores = &mut scratch.scores[..=pos];
+
+                for qh in 0..n_heads {
+                    let kvh = qh / kv_group;
+                    let q_head = &q_m[qh * head_dim..(qh + 1) * head_dim];
+                    let kvh_off = kvh * head_dim;
+
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (s_slot, &anc_id) in scores.iter_mut().zip(ancs.iter()) {
+                        let k_base = anc_id * kv_dim + kvh_off;
+                        let k_head = &scratch.tree_k[k_base..k_base + head_dim];
+                        let s = dot_f32(q_head, k_head) * attn_scale;
+                        *s_slot = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+
+                    let mut sum_exp = 0.0f32;
+                    for s_slot in scores.iter_mut() {
+                        let e = (*s_slot - max_s).exp();
+                        *s_slot = e;
+                        sum_exp += e;
+                    }
+                    let inv_sum = 1.0f32 / sum_exp;
+
+                    let out_head = &mut attn_m[qh * head_dim..(qh + 1) * head_dim];
+                    out_head.fill(0.0);
+                    for (&e, &anc_id) in scores.iter().zip(ancs.iter()) {
+                        let w = e * inv_sum;
+                        let v_base = anc_id * kv_dim + kvh_off;
+                        let v_head = &scratch.tree_v[v_base..v_base + head_dim];
+                        for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
+                            *dst += w * vv;
+                        }
+                    }
+                }
+            }
+
+            qlinear_matmul_batch(
+                d,
+                &layer.w_o,
+                &scratch.tree_attn[..m_nodes * q_dim],
+                m_nodes,
+                &mut scratch.tree_x[..m_nodes * d_model],
+                true,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+
+            for m in 0..m_nodes {
+                rms_norm(
+                    &scratch.tree_x[m * d_model..(m + 1) * d_model],
+                    &layer.ffn_norm_w,
+                    self.rms_eps,
+                    &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                );
+            }
+
+            qlinear_matmul_batch(
+                d,
+                &layer.w_gate,
+                &scratch.tree_h[..m_nodes * d_model],
+                m_nodes,
+                &mut scratch.tree_gate[..m_nodes * d_ff],
+                false,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+            qlinear_matmul_batch(
+                d,
+                &layer.w_up,
+                &scratch.tree_h[..m_nodes * d_model],
+                m_nodes,
+                &mut scratch.tree_up[..m_nodes * d_ff],
+                false,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+
+            for (g, &u) in scratch.tree_gate[..m_nodes * d_ff]
+                .iter_mut()
+                .zip(scratch.tree_up[..m_nodes * d_ff].iter())
+            {
+                let gv = *g;
+                *g = (gv / (1.0f32 + (-gv).exp())) * u;
+            }
+
+            qlinear_matmul_batch(
+                d,
+                &layer.w_down,
+                &scratch.tree_gate[..m_nodes * d_ff],
+                m_nodes,
+                &mut scratch.tree_x[..m_nodes * d_model],
+                true,
+                &mut scratch.xe_i16_buf,
+                &mut scratch.xo_i16_buf,
+                &mut scratch.xscale_buf,
+                &mut scratch.gsum_buf,
+                &mut scratch.row_acc_buf,
+            );
+        }
+
+        // 3. Final RMSNorm & reset per-node `log_z` cache.
+        for m in 0..m_nodes {
+            rms_norm(
+                &scratch.tree_x[m * d_model..(m + 1) * d_model],
+                &self.final_norm_w,
+                self.rms_eps,
+                &mut scratch.tree_hf[m * d_model..(m + 1) * d_model],
+            );
+            scratch.tree_log_z[m] = f32::NAN;
+        }
+        Some(())
     }
 
     /// Score a single candidate standalone. Returns `(cand_ll, eos_lp)`.
@@ -1253,36 +2440,12 @@ impl TinyTransformerLm {
         include_eos: bool,
         scratch: &mut NeuralScratch,
     ) -> (f64, f64) {
-        scratch.ensure_capacity(self);
-        self.build_base_context(committed_history, scratch);
-        scratch.cand_tokens_tmp.clear();
-        self.tokenize_text(candidate_text, &mut scratch.cand_tokens_tmp);
-        if scratch.cand_tokens_tmp.is_empty() {
-            return (0.0, 0.0);
-        }
-        let prep = self.prepare_sequence(&scratch.base_ctx, &scratch.cand_tokens_tmp, include_eos);
-        let needed_states = prep.tokens.len() - 1;
-        let d_model = self.d_model;
-        let mut cand_ll = 0.0f64;
-        let mut eos_lp = 0.0f64;
-        for p in 0..needed_states {
-            self.forward_step(prep.tokens[p], p, scratch);
-            if p + 1 >= prep.ctx_len {
-                let mut z_slot = f32::NAN;
-                let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                let lp = self.step_ln_prob_with_cached_z(
-                    h_final,
-                    prep.tokens[p + 1],
-                    &mut z_slot,
-                    self.exact_log_z,
-                );
-                cand_ll += lp;
-                if include_eos && p + 1 == needed_states {
-                    eos_lp = lp;
-                }
-            }
-        }
-        (cand_ll, eos_lp)
+        self.score_candidates_shared_prefix_with_scratch(
+            committed_history,
+            &[candidate_text],
+            include_eos,
+            scratch,
+        )[0]
     }
 
     /// Score a batch of candidates sharing `committed_history` using lexicographic token-prefix
@@ -1322,6 +2485,33 @@ impl TinyTransformerLm {
             include_eos,
             mode,
             scratch,
+            None,
+        )
+        .expect("uncancellable neural scoring cannot abort")
+    }
+
+    /// Score a batch of candidates with optional lock-free cooperative preemption between candidates.
+    /// Returns `None` immediately when `cancel` observes an updated sequence number.
+    pub fn score_candidates_shared_prefix_cancellable<S: AsRef<str>>(
+        &self,
+        committed_history: &str,
+        candidates: &[S],
+        include_eos: bool,
+        scratch: &mut NeuralScratch,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<Vec<(f64, f64)>> {
+        let mode = if self.exact_log_z {
+            ExactZMode::AllPositions
+        } else {
+            ExactZMode::Disabled
+        };
+        self.score_candidates_shared_prefix_with_mode(
+            committed_history,
+            candidates,
+            include_eos,
+            mode,
+            scratch,
+            cancel,
         )
     }
 
@@ -1339,7 +2529,9 @@ impl TinyTransformerLm {
             include_eos,
             ExactZMode::AllPositions,
             scratch,
+            None,
         )
+        .expect("uncancellable neural scoring cannot abort")
     }
 
     fn score_candidates_shared_prefix_with_mode<S: AsRef<str>>(
@@ -1349,11 +2541,15 @@ impl TinyTransformerLm {
         include_eos: bool,
         exact_mode: ExactZMode,
         scratch: &mut NeuralScratch,
-    ) -> Vec<(f64, f64)> {
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<Vec<(f64, f64)>> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return None;
+        }
         let n = candidates.len();
         let mut results = vec![(0.0f64, 0.0f64); n];
         if n == 0 {
-            return results;
+            return Some(results);
         }
 
         scratch.ensure_capacity(self);
@@ -1364,7 +2560,11 @@ impl TinyTransformerLm {
 
         for (i, cand) in candidates.iter().enumerate() {
             scratch.cand_tokens_tmp.clear();
-            self.tokenize_text(cand.as_ref(), &mut scratch.cand_tokens_tmp);
+            self.tokenize_text_with_buf(
+                cand.as_ref(),
+                &mut scratch.norm_buf,
+                &mut scratch.cand_tokens_tmp,
+            );
             if scratch.cand_tokens_tmp.is_empty() {
                 prepared.push(None);
             } else {
@@ -1379,7 +2579,7 @@ impl TinyTransformerLm {
         }
 
         if order.is_empty() {
-            return results;
+            return Some(results);
         }
 
         // Lexicographically sort non-empty sequences to maximize adjacent LCP KV reuse.
@@ -1394,72 +2594,85 @@ impl TinyTransformerLm {
             ExactZMode::AllPositions => 0,
         };
 
-        scratch.computed_tokens.clear();
-        scratch.scored_next.clear();
-        let d_model = self.d_model;
+        let scale_bos_first = scratch.hist_tokens.is_empty()
+            && (self.bos_first_tok_scale - 1.0).abs() > 1e-6;
+        let bos_scale = f64::from(self.bos_first_tok_scale);
 
-        for idx in order {
+        // Build deduplicated prefix tree over lexicographically sorted candidate sequences.
+        scratch.tree_tokens.clear();
+        scratch.tree_pos.clear();
+        scratch.tree_parent.clear();
+        scratch.seq_node_ids.clear();
+        scratch.seq_node_offsets.clear();
+        scratch.seq_node_offsets.resize(n, (0, 0));
+
+        let mut active_tokens = [0u16; 512];
+        let mut active_nodes = [0usize; 512];
+        let mut active_len = 0usize;
+
+        for &idx in &order {
             let prep = prepared[idx].as_ref().unwrap();
             let seq = &prep.tokens;
-            let ctx_len = prep.ctx_len;
             let needed_states = seq.len() - 1;
-            let score_start = ctx_len - 1;
-
-            let lcp = common_prefix_len(&scratch.computed_tokens, &seq[..needed_states]);
-            scratch.computed_tokens.truncate(lcp);
-            scratch.scored_next.truncate(lcp);
-
-            // Reuse cached Transformer hidden states & log_z for `0..lcp`; only re-evaluate target
-            // logit at positions `>= score_start` whose predicted next token changed (or wasn't scored).
-            for p in score_start..lcp {
-                let next_tok = seq[p + 1];
-                if scratch.scored_next[p] != u32::from(next_tok) {
-                    let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                    let z_slot = &mut scratch.log_z_cache[p];
-                    scratch.step_lp_cache[p] = self.step_ln_prob_with_cached_z(
-                        h_final,
-                        next_tok,
-                        z_slot,
-                        p >= exact_from_pos,
-                    );
-                    scratch.scored_next[p] = u32::from(next_tok);
-                }
-            }
-
-            // Run Transformer forward ONLY for newly diverging suffix `lcp..needed_states`.
+            let lcp = common_prefix_len(&active_tokens[..active_len], &seq[..needed_states]);
             for p in lcp..needed_states {
-                self.forward_step(seq[p], p, scratch);
-                scratch.computed_tokens.push(seq[p]);
-                scratch.log_z_cache[p] = f32::NAN;
-                if p >= score_start {
-                    let next_tok = seq[p + 1];
-                    let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                    let z_slot = &mut scratch.log_z_cache[p];
-                    scratch.step_lp_cache[p] = self.step_ln_prob_with_cached_z(
-                        h_final,
-                        next_tok,
-                        z_slot,
-                        p >= exact_from_pos,
-                    );
-                    scratch.scored_next.push(u32::from(next_tok));
-                } else {
-                    scratch.scored_next.push(UNSCORED_NEXT);
-                }
+                let nid = scratch.tree_tokens.len();
+                scratch.tree_tokens.push(seq[p]);
+                scratch.tree_pos.push(p);
+                scratch
+                    .tree_parent
+                    .push(if p == 0 { usize::MAX } else { active_nodes[p - 1] });
+                active_tokens[p] = seq[p];
+                active_nodes[p] = nid;
             }
+            active_len = needed_states;
+            let off = scratch.seq_node_ids.len();
+            scratch
+                .seq_node_ids
+                .extend_from_slice(&active_nodes[..needed_states]);
+            scratch.seq_node_offsets[idx] = (off, needed_states);
+        }
+
+        let m_nodes = scratch.tree_tokens.len();
+        self.forward_prefix_tree(m_nodes, scratch, cancel)?;
+
+        let d_model = self.d_model;
+        for idx in order {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return None;
+            }
+            let prep = prepared[idx].as_ref().unwrap();
+            let seq = &prep.tokens;
+            let score_start = prep.ctx_len - 1;
+            let (node_off, needed_states) = scratch.seq_node_offsets[idx];
 
             let mut cand_ll = 0.0f64;
-            for &lp in &scratch.step_lp_cache[score_start..needed_states] {
-                cand_ll += lp;
+            let mut eos_lp = 0.0f64;
+            for p in score_start..needed_states {
+                let nid = scratch.seq_node_ids[node_off + p];
+                let next_tok = seq[p + 1];
+                let h_final = &scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
+                let z_slot = &mut scratch.tree_log_z[nid];
+                let lp = self.step_ln_prob_with_cached_z(
+                    h_final,
+                    next_tok,
+                    z_slot,
+                    p >= exact_from_pos,
+                );
+                let is_eos_step = include_eos && p + 1 == needed_states;
+                if scale_bos_first && p == score_start && !is_eos_step {
+                    cand_ll += lp * bos_scale;
+                } else {
+                    cand_ll += lp;
+                }
+                if is_eos_step {
+                    eos_lp = lp;
+                }
             }
-            let eos_lp = if include_eos {
-                scratch.step_lp_cache[needed_states - 1]
-            } else {
-                0.0
-            };
             results[idx] = (cand_ll, eos_lp);
         }
 
-        results
+        Some(results)
     }
 }
 
@@ -2289,5 +3502,517 @@ mod tests {
         assert!(nn_tiny.contains_unk_cjk("我们好"));
         assert!(nn_tiny.contains_unk_cjk("\u{20001}"));
         assert!(!nn_tiny.contains_unk_cjk("hello-world_123"));
+    }
+
+    fn build_synthetic_tgrnn02(
+        d_model: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        explicit_head_dim: usize,
+        d_ff: usize,
+        arch_flags: u32,
+        bos_first_tok_scale: f32,
+        extra_tokens: &[&[u8]],
+        merges: &[(u16, u16, u16)],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_SIZE];
+
+        // Vocab layout for BPE tests:
+        // 0..256: all 256 raw single-byte tokens (0x00..=0xFF)
+        // 256: <bos>, 257: <eos>
+        // 258..: extra_tokens (merged multi-byte CJK / ASCII / subword tokens)
+        let bos_id = 256u16;
+        let eos_id = 257u16;
+        let vocab_size = 258 + extra_tokens.len();
+
+        let vocab_offset = buf.len() as u64;
+        for b in 0u16..256u16 {
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.push(b as u8);
+        }
+        for spec in [b"<|im_start|>".as_slice(), b"<|im_end|>".as_slice()] {
+            buf.extend_from_slice(&(spec.len() as u16).to_le_bytes());
+            buf.extend_from_slice(spec);
+        }
+        for tok in extra_tokens {
+            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tok);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+        // Merges section
+        let (merges_offset, merges_bytes, merges_count) = if !merges.is_empty() {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let m_off = buf.len() as u64;
+            for &(l, r, m) in merges {
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&m.to_le_bytes());
+            }
+            let m_bytes = (buf.len() as u64) - m_off;
+            (m_off, m_bytes, merges.len() as u32)
+        } else {
+            (0u64, 0u64, 0u32)
+        };
+
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let weights_offset = buf.len() as u64;
+
+        let head_dim = if explicit_head_dim > 0 {
+            explicit_head_dim
+        } else {
+            d_model / n_heads
+        };
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let use_int4 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
+        let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
+        let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
+        let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let push_f32_slice = |out: &mut Vec<u8>, vals: &[f32]| {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let push_i8_mat = |out: &mut Vec<u8>, s: &mut u64, rows: usize, cols: usize, mag: f32| {
+            let mut scales = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let frac = ((next_u64(s) >> 40) as f32) / ((1u64 << 24) as f32);
+                scales.push((0.5 + frac) * mag);
+            }
+            push_f32_slice(out, &scales);
+            for _ in 0..(rows * cols) {
+                let v = ((next_u64(s) >> 56) as i8).clamp(-60, 60);
+                out.push(v as u8);
+            }
+        };
+        let push_i4_mat = |out: &mut Vec<u8>, s: &mut u64, rows: usize, cols: usize, mag: f32| {
+            let n_groups = cols / 64;
+            let mut scales = Vec::with_capacity(rows * n_groups);
+            let mut mins = Vec::with_capacity(rows * n_groups);
+            for _ in 0..(rows * n_groups) {
+                let f1 = ((next_u64(s) >> 40) as f32) / ((1u64 << 24) as f32);
+                let f2 = ((next_u64(s) >> 40) as f32) / ((1u64 << 24) as f32);
+                scales.push((0.4 + f1) * mag);
+                mins.push(-((0.3 + f2) * 7.5 * mag));
+            }
+            push_f32_slice(out, &scales);
+            push_f32_slice(out, &mins);
+            for _ in 0..(rows * (cols / 2)) {
+                let b = (next_u64(s) >> 56) as u8;
+                out.push(b);
+            }
+        };
+        let push_layer_mat =
+            |out: &mut Vec<u8>, s: &mut u64, rows: usize, cols: usize, mag: f32| {
+                if use_int4 {
+                    push_i4_mat(out, s, rows, cols, mag);
+                } else {
+                    push_i8_mat(out, s, rows, cols, mag);
+                }
+            };
+
+        // tok_emb (int8)
+        push_i8_mat(&mut buf, &mut seed, vocab_size, d_model, 0.02);
+
+        // Layers
+        for _ in 0..n_layers {
+            push_f32_slice(&mut buf, &vec![1.0f32; d_model]); // attn_norm_w
+            push_layer_mat(&mut buf, &mut seed, q_dim, d_model, 0.015); // w_q
+            push_layer_mat(&mut buf, &mut seed, kv_dim, d_model, 0.015); // w_k
+            push_layer_mat(&mut buf, &mut seed, kv_dim, d_model, 0.015); // w_v
+            if has_qk_norm {
+                let mut qnw = Vec::with_capacity(head_dim);
+                let mut knw = Vec::with_capacity(head_dim);
+                for i in 0..head_dim {
+                    qnw.push(0.8 + 0.01 * (i as f32));
+                    knw.push(1.1 - 0.005 * (i as f32));
+                }
+                push_f32_slice(&mut buf, &qnw);
+                push_f32_slice(&mut buf, &knw);
+            }
+            push_layer_mat(&mut buf, &mut seed, d_model, q_dim, 0.015); // w_o
+            push_f32_slice(&mut buf, &vec![1.0f32; d_model]); // ffn_norm_w
+            push_layer_mat(&mut buf, &mut seed, d_ff, d_model, 0.015); // w_gate
+            push_layer_mat(&mut buf, &mut seed, d_ff, d_model, 0.015); // w_up
+            push_layer_mat(&mut buf, &mut seed, d_model, d_ff, 0.015); // w_down
+        }
+
+        // final_norm_w
+        push_f32_slice(&mut buf, &vec![1.0f32; d_model]);
+        // lm_head (if untied)
+        if !tied_lm_head {
+            push_i8_mat(&mut buf, &mut seed, vocab_size, d_model, 0.02);
+        }
+        // lm_bias (if present)
+        if !no_lm_bias {
+            push_f32_slice(&mut buf, &vec![-0.5f32; vocab_size]);
+        }
+        // snlm_w_z & snlm_b_z
+        let mut snlm_w_z = Vec::with_capacity(d_model);
+        for _ in 0..d_model {
+            let f = ((next_u64(&mut seed) >> 40) as f32) / ((1u64 << 24) as f32);
+            snlm_w_z.push((f - 0.5) * 0.1);
+        }
+        push_f32_slice(&mut buf, &snlm_w_z);
+        push_f32_slice(&mut buf, &[0.3f32]);
+
+        let weights_bytes = (buf.len() as u64) - weights_offset;
+        let total_file_bytes = buf.len() as u64;
+
+        buf[0..8].copy_from_slice(MAGIC_V2);
+        buf[8..12].copy_from_slice(&VERSION_V2.to_le_bytes());
+        buf[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&total_file_bytes.to_le_bytes());
+        buf[24..28].copy_from_slice(&(vocab_size as u32).to_le_bytes());
+        buf[28..32].copy_from_slice(&(d_model as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&(n_layers as u32).to_le_bytes());
+        buf[36..40].copy_from_slice(&(n_heads as u32).to_le_bytes());
+        buf[40..44].copy_from_slice(&(n_kv_heads as u32).to_le_bytes());
+        buf[44..48].copy_from_slice(&(d_ff as u32).to_le_bytes());
+        buf[48..52].copy_from_slice(&64u32.to_le_bytes()); // max_seq_len
+        buf[52..56].copy_from_slice(&1_000_000.0f32.to_le_bytes()); // Qwen3 rope_theta
+        buf[56..60].copy_from_slice(&1e-6f32.to_le_bytes()); // rms_eps
+        buf[60..64].copy_from_slice(&8u32.to_le_bytes()); // top_k_rerank
+        buf[64..68].copy_from_slice(&0.35f32.to_le_bytes());
+        buf[68..72].copy_from_slice(&0.15f32.to_le_bytes());
+        buf[72..76].copy_from_slice(&3.0f32.to_le_bytes());
+        buf[76..80].copy_from_slice(&0.25f32.to_le_bytes());
+        buf[80..84].copy_from_slice(&0.10f32.to_le_bytes());
+        buf[84..88].copy_from_slice(&2.0f32.to_le_bytes());
+        buf[88..96].copy_from_slice(&vocab_offset.to_le_bytes());
+        buf[96..104].copy_from_slice(&vocab_bytes.to_le_bytes());
+        buf[104..112].copy_from_slice(&weights_offset.to_le_bytes());
+        buf[112..120].copy_from_slice(&weights_bytes.to_le_bytes());
+        // TGRNN02 extensions (168..204)
+        buf[168..172].copy_from_slice(&(explicit_head_dim as u32).to_le_bytes());
+        buf[172..176].copy_from_slice(&arch_flags.to_le_bytes());
+        buf[176..184].copy_from_slice(&merges_offset.to_le_bytes());
+        buf[184..192].copy_from_slice(&merges_bytes.to_le_bytes());
+        buf[192..196].copy_from_slice(&merges_count.to_le_bytes());
+        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
+        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
+        buf[200..204].copy_from_slice(&bos_first_tok_scale.to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn test_tgrnn02_normalize_bpe_text_and_bpe_tokenization() {
+        let mut norm = String::new();
+        normalize_bpe_text("我们在 macOS 上", &mut norm);
+        assert_eq!(norm, "我们在macOS上");
+
+        let mut norm2 = String::new();
+        normalize_bpe_text("我们在macOS上", &mut norm2);
+        assert_eq!(norm, norm2);
+
+        normalize_bpe_text("  git   \t\u{3000} commit  ", &mut norm);
+        assert_eq!(norm, "git commit");
+
+        normalize_bpe_text("   \t\r\n\u{3000}  ", &mut norm);
+        assert_eq!(norm, "");
+
+        normalize_bpe_text("中 文  foo 123  bar， baz", &mut norm);
+        assert_eq!(norm, "中文foo 123 bar，baz");
+
+        // Build BPE merges for '我' (UTF-8: E6 88 91) and '们' (UTF-8: E4 BB AC), and "我们", and "git":
+        // Single-byte tokens have ID == byte value (0..256), BOS=256, EOS=257.
+        // 258: [0xE6, 0x88] (non-UTF-8 intermediate!)
+        // 259: "我" ([0xE6, 0x88, 0x91])
+        // 260: [0xE4, 0xBB] (non-UTF-8 intermediate!)
+        // 261: "们" ([0xE4, 0xBB, 0xAC])
+        // 262: "我们" (259 + 261)
+        // 263: "gi" ('g' + 'i')
+        // 264: "git" (263 + 't')
+        let extra_tokens: [&[u8]; 7] = [
+            &[0xE6, 0x88],
+            "我".as_bytes(),
+            &[0xE4, 0xBB],
+            "们".as_bytes(),
+            "我们".as_bytes(),
+            b"gi",
+            b"git",
+        ];
+        let merges: [(u16, u16, u16); 7] = [
+            (0xE6, 0x88, 258),
+            (258, 0x91, 259),
+            (0xE4, 0xBB, 260),
+            (260, 0xAC, 261),
+            (259, 261, 262),
+            (b'g' as u16, b'i' as u16, 263),
+            (263, b't' as u16, 264),
+        ];
+
+        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS;
+        let bytes = build_synthetic_tgrnn02(
+            64,
+            1,
+            2,
+            1,
+            32,
+            64,
+            flags,
+            0.0,
+            &extra_tokens,
+            &merges,
+        );
+        let nn = TinyTransformerLm::from_bytes(bytes).expect("TGRNN02 BPE model should load");
+        assert!(nn.is_bpe());
+        assert_eq!(nn.bos_id(), 256);
+        assert_eq!(nn.eos_id(), 257);
+        assert_eq!(nn.bos_first_tok_scale(), 1.0);
+
+        // Multi-byte CJK merges & whitespace equivalence:
+        let mut t1 = Vec::new();
+        let mut t2 = Vec::new();
+        nn.tokenize_text("我们 git commit", &mut t1);
+        nn.tokenize_text("我 们   git\tcommit", &mut t2);
+        assert_eq!(t1, t2);
+        // Expected: "我们"(262), "git"(264), ' '(32), 'c','o','m','m','i','t'
+        let mut expected = vec![262u16, 264u16, b' ' as u16];
+        expected.extend("commit".bytes().map(u16::from));
+        assert_eq!(t1, expected);
+
+        // contains_unk_cjk: false for merged single-char CJK ('我', '们') and ASCII;
+        // true for byte-fallback CJK ('上', '的') not present as a single-char token in vocab.
+        assert!(!nn.contains_unk_cjk("我们 git commit"));
+        assert!(nn.contains_unk_cjk("我们在"));
+        assert!(nn.contains_unk_cjk("上"));
+    }
+
+    #[test]
+    fn test_tgrnn02_full_flags_explicit_head_dim_int4_g64_and_lcp_parity() {
+        // Full Qwen3-style TGRNN02 configuration:
+        // d_model = 64, n_heads = 2, n_kv_heads = 1, explicit_head_dim = 64 -> q_dim = 128 (!= d_model),
+        // d_ff = 128, all 5 flags enabled: BPE + Tied LM head + QK-Norm + Int4G64 + No LM bias.
+        let extra_tokens: [&[u8]; 6] = [
+            &[0xE6, 0x88],
+            "我".as_bytes(),
+            &[0xE4, 0xBB],
+            "们".as_bytes(),
+            "我们".as_bytes(),
+            b"macOS",
+        ];
+        let merges: [(u16, u16, u16); 5] = [
+            (0xE6, 0x88, 258),
+            (258, 0x91, 259),
+            (0xE4, 0xBB, 260),
+            (260, 0xAC, 261),
+            (259, 261, 262),
+        ];
+        let all_flags = FLAG_BPE_TOKENIZER
+            | FLAG_TIED_LM_HEAD
+            | FLAG_QK_NORM
+            | FLAG_LAYER_INT4_G64
+            | FLAG_NO_LM_BIAS;
+        let bytes = build_synthetic_tgrnn02(
+            64,
+            2,
+            2,
+            1,
+            64, // explicit_head_dim = 64 => q_dim = 128 != d_model (64)
+            128,
+            all_flags,
+            0.0,
+            &extra_tokens,
+            &merges,
+        );
+        let mut nn = TinyTransformerLm::from_bytes(bytes.clone()).expect("full TGRNN02 should load");
+        assert_eq!(nn.d_model, 64);
+        assert_eq!(nn.n_heads, 2);
+        assert_eq!(nn.n_kv_heads, 1);
+        assert_eq!(nn.head_dim, 64);
+        assert!(nn.is_bpe());
+
+        // Reject unknown arch_flags bit cleanly.
+        let mut bad_flags = bytes.clone();
+        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 5)).to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(bad_flags).is_err());
+
+        // Verify QLinearInt4G64 algebraic group dot product matches naive float dequantization.
+        if let QLinear::Int4G64(ref q4) = nn.layers[0].w_q {
+            let x: Vec<f32> = (0..q4.cols).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let mut fast_out = vec![0.0f32; q4.rows];
+            let mut x_gsum = vec![0.0f32; q4.n_groups];
+            qlinear_matvec(nn.data.as_slice(), &nn.layers[0].w_q, &x, &mut fast_out, &mut x_gsum);
+            let w_all = &nn.data.as_slice()[q4.w_off..q4.w_off + q4.w_len];
+            let row_bytes = q4.cols / 2;
+            for r in 0..q4.rows {
+                let mut ref_dot = 0.0f32;
+                for g in 0..q4.n_groups {
+                    let s = q4.scales[r * q4.n_groups + g];
+                    let m = q4.mins[r * q4.n_groups + g];
+                    for j in 0..32 {
+                        let b = w_all[r * row_bytes + g * 32 + j];
+                        let w_even = m + s * ((b & 0x0F) as f32);
+                        let w_odd = m + s * ((b >> 4) as f32);
+                        ref_dot += w_even * x[g * 64 + 2 * j] + w_odd * x[g * 64 + 2 * j + 1];
+                    }
+                }
+                assert!(
+                    (fast_out[r] - ref_dot).abs() < 1e-4,
+                    "int4_g64 matvec mismatch at row {r}: fast={} ref={ref_dot}",
+                    fast_out[r]
+                );
+            }
+        } else {
+            panic!("expected QLinear::Int4G64 for layer[0].w_q");
+        }
+
+        // Verify standalone score_candidate == score_candidates_shared_prefix LCP KV reuse (< 1e-6).
+        let cands = [
+            "我们在 macOS 上写代码",
+            "我们在macOS上写测试",
+            "我们 git commit",
+            "我们在 macOS 上",
+            "git commit",
+        ];
+        for history in ["", "我们", "git commit"] {
+            for include_eos in [true, false] {
+                let batch = nn.score_candidates_shared_prefix(history, &cands, include_eos);
+                for (i, &cand) in cands.iter().enumerate() {
+                    let solo = nn.score_candidate(history, cand, include_eos);
+                    assert!(solo.0.is_finite() && solo.1.is_finite());
+                    assert!(
+                        (batch[i].0 - solo.0).abs() < 1e-6,
+                        "TGRNN02 cand_ll mismatch for '{cand}' hist='{history}' eos={include_eos}: batch={} solo={}",
+                        batch[i].0,
+                        solo.0
+                    );
+                    assert!(
+                        (batch[i].1 - solo.1).abs() < 1e-6,
+                        "TGRNN02 eos_lp mismatch for '{cand}' hist='{history}' eos={include_eos}: batch={} solo={}",
+                        batch[i].1,
+                        solo.1
+                    );
+                }
+            }
+        }
+
+        // Verify exact_log_z with FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS sums to 1.0 over entire vocab.
+        nn.set_exact_log_z(true);
+        let mut scratch = NeuralScratch::new();
+        scratch.ensure_capacity(&nn);
+        nn.forward_step(nn.bos_id(), 0, &mut scratch);
+        let mut z_slot = f32::NAN;
+        let h0 = &scratch.h_final_cache[..nn.d_model];
+        let mut prob_sum = 0.0f64;
+        for tok in 0..(nn.vocab_size as u16) {
+            prob_sum += nn
+                .step_ln_prob_with_cached_z(h0, tok, &mut z_slot, true)
+                .exp();
+        }
+        assert!(
+            (prob_sum - 1.0).abs() < 1e-4,
+            "TGRNN02 tied-head exact_log_z probs must sum to 1.0, got {prob_sum}"
+        );
+    }
+
+    #[test]
+    fn test_tgrnn02_bos_first_tok_scale_and_neural_cancel_token() {
+        let extra_tokens: [&[u8]; 4] = [
+            &[0xE6, 0x88],
+            "我".as_bytes(),
+            &[0xE4, 0xBB],
+            "们".as_bytes(),
+        ];
+        let merges: [(u16, u16, u16); 4] = [
+            (0xE6, 0x88, 258),
+            (258, 0x91, 259),
+            (0xE4, 0xBB, 260),
+            (260, 0xAC, 261),
+        ];
+        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS;
+        let bytes_unscaled =
+            build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, flags, 0.0, &extra_tokens, &merges);
+        let bytes_scaled =
+            build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, flags, 0.35, &extra_tokens, &merges);
+
+        let nn_1 = TinyTransformerLm::from_bytes(bytes_unscaled).expect("load unscaled");
+        let nn_s = TinyTransformerLm::from_bytes(bytes_scaled).expect("load scaled");
+        assert_eq!(nn_1.bos_first_tok_scale(), 1.0);
+        assert!((nn_s.bos_first_tok_scale() - 0.35).abs() < 1e-6);
+
+        // 1. With empty committed_history: first token lp is scaled by 0.35, rest & eos_lp unchanged.
+        // Single-token candidate "我" (id 259): without eos, cand_ll_s == 0.35 * cand_ll_1.
+        let (ll1_tok0, _) = nn_1.score_candidate("", "我", false);
+        let (lls_tok0, _) = nn_s.score_candidate("", "我", false);
+        assert!(
+            (lls_tok0 - 0.35 * ll1_tok0).abs() < 1e-6,
+            "bos_first_tok_scale should scale tok_0 by 0.35: got {lls_tok0}, expected {}",
+            0.35 * ll1_tok0
+        );
+
+        // Two-token candidate "我们" with EOS: delta = (0.35 - 1.0) * ll1_tok0, eos_lp untouched.
+        let (ll1_full, eos1_full) = nn_1.score_candidate("", "我们", true);
+        let (lls_full, eoss_full) = nn_s.score_candidate("", "我们", true);
+        assert_eq!(eos1_full.to_bits(), eoss_full.to_bits());
+        assert!(
+            ((lls_full - ll1_full) - (0.35 - 1.0) * ll1_tok0).abs() < 1e-6,
+            "only tok_0 should be scaled on empty history: diff={}, expected={}",
+            lls_full - ll1_full,
+            (0.35 - 1.0) * ll1_tok0
+        );
+
+        // Shared-prefix batch scoring matches standalone scoring bit-for-bit with bos_first_tok_scale=0.35.
+        let cands = ["我", "我们", "我们git"];
+        let batch_s = nn_s.score_candidates_shared_prefix("", &cands, true);
+        for (i, &c) in cands.iter().enumerate() {
+            let solo = nn_s.score_candidate("", c, true);
+            assert_eq!(batch_s[i].0.to_bits(), solo.0.to_bits());
+            assert_eq!(batch_s[i].1.to_bits(), solo.1.to_bits());
+        }
+
+        // 2. With non-empty committed_history: bos_first_tok_scale does NOT scale anything.
+        let (h1_ll, h1_eos) = nn_1.score_candidate("我", "们", true);
+        let (hs_ll, hs_eos) = nn_s.score_candidate("我", "们", true);
+        assert_eq!(h1_ll.to_bits(), hs_ll.to_bits());
+        assert_eq!(h1_eos.to_bits(), hs_eos.to_bits());
+
+        let batch_h1 = nn_1.score_candidates_shared_prefix("我", &cands, true);
+        let batch_hs = nn_s.score_candidates_shared_prefix("我", &cands, true);
+        assert_eq!(batch_h1, batch_hs);
+
+        // 3. NeuralCancelToken: matching seq completes with Some; advancing AtomicU64 aborts with None.
+        let seq = AtomicU64::new(7);
+        let mut scratch = NeuralScratch::new();
+        let ok_tok = NeuralCancelToken::new(&seq, 7);
+        assert!(!ok_tok.is_cancelled());
+        let completed = nn_s.score_candidates_shared_prefix_cancellable(
+            "",
+            &cands,
+            true,
+            &mut scratch,
+            Some(ok_tok),
+        );
+        assert_eq!(completed.as_deref(), Some(batch_s.as_slice()));
+
+        seq.store(8, Ordering::Relaxed);
+        assert!(ok_tok.is_cancelled());
+        let aborted = nn_s.score_candidates_shared_prefix_cancellable(
+            "",
+            &cands,
+            true,
+            &mut scratch,
+            Some(ok_tok),
+        );
+        assert!(aborted.is_none());
     }
 }

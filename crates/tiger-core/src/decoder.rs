@@ -232,6 +232,8 @@ pub struct ExtraScoringContext<'a> {
     /// Optional callback `(raw_code, surface, app_id) -> f64` for coordinator integration
     /// (e.g. `store.app_affinity_bonus` + `store.paired_correction_delta`).
     pub extra_span_scorer: Option<&'a dyn Fn(&str, &str, Option<&str>) -> f64>,
+    /// Optional lock-free cooperative preemption token checked between candidates during neural reranking.
+    pub cancel_token: Option<crate::neural::NeuralCancelToken<'a>>,
 }
 
 impl<'a> ExtraScoringContext<'a> {
@@ -656,9 +658,9 @@ fn frozen_fingerprint(frozen: &[FrozenConstraint]) -> u64 {
 }
 
 fn history_tail_key(committed_history: &str) -> String {
-    let chars: Vec<char> = committed_history.chars().collect();
-    let start = chars.len().saturating_sub(32);
-    chars[start..].iter().collect()
+    let mut chars: Vec<char> = committed_history.chars().rev().take(96).collect();
+    chars.reverse();
+    chars.into_iter().collect()
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -1023,6 +1025,7 @@ pub fn decode_lattice_with_extras(
         segments,
         &mut unique_hyps,
         &mut neural_scratch_opt,
+        extras.cancel_token,
     );
     let telemetry = DecodeStepTelemetry {
         neural_escalated,
@@ -1269,8 +1272,13 @@ pub fn decode_lattice_with_extras(
             c.last_prefix_reused_keys = reused_edge_keys;
         }
         if let (Some(full_key), Some(extras_fp)) = (full_key_opt, extras_fp_opt) {
-            c.last_full_key = Some(full_key);
-            c.last_output = Some(output.clone());
+            if extras.cancel_token.is_some_and(|t| t.is_cancelled()) {
+                c.last_full_key = None;
+                c.last_output = None;
+            } else {
+                c.last_full_key = Some(full_key);
+                c.last_output = Some(output.clone());
+            }
             if let Some((arena, dp_ranges)) = dp_snapshot {
                 c.prefix_state = Some(PrefixBeamState {
                     segments: cur_cached_segs,
@@ -2016,7 +2024,7 @@ fn populate_dual_edges(
                     // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
                     // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
                     let nin_demotion = if entry.ch == '您' && slen == 2 && lock_at_end.is_none() {
-                        -2.40
+                        if has_fivegram { -3.60 } else { -2.40 }
                     } else {
                         0.0
                     };
@@ -2392,6 +2400,40 @@ fn bridge_fivegram_hist(fg_hist: &[u32; 4], fg_hist_len: u8) -> ([u32; 4], u8) {
     (bridged, take as u8)
 }
 
+#[inline]
+fn funnel_beam_at(pos: usize, base_beam: usize, is_2code: bool) -> usize {
+    if is_2code && pos <= 8 {
+        (base_beam * 2).min(192)
+    } else {
+        base_beam
+    }
+}
+
+const CACHE_LM_FUNCTION_CHARS: &str =
+    "的了是在有我和不这为上个到说们要就会可也你您他她它对那得地着过把被让给从向往于与及或很都还又没";
+
+#[inline]
+fn is_cache_lm_function_char(c: char) -> bool {
+    CACHE_LM_FUNCTION_CHARS.contains(c)
+}
+
+fn extract_context_cache_bigrams(committed_history: &str) -> HashSet<(char, char)> {
+    let mut tail_chars: Vec<char> = committed_history.chars().rev().take(96).collect();
+    tail_chars.reverse();
+    let mut out = HashSet::new();
+    for w in tail_chars.windows(2) {
+        let (c1, c2) = (w[0], w[1]);
+        if is_cjk_char(c1)
+            && is_cjk_char(c2)
+            && !is_cache_lm_function_char(c1)
+            && !is_cache_lm_function_char(c2)
+        {
+            out.insert((c1, c2));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_beam_dp(
     total_keys: usize,
@@ -2566,11 +2608,12 @@ fn run_beam_dp(
                 }
                 let range = prune_nodes_into(
                     &mut buckets[pos],
-                    beam_width,
+                    funnel_beam_at(pos, beam_width, is_2code),
                     has_fg,
                     &edges_by_start[pos],
                     lm,
                     is_2code,
+                    is_2code && pos <= 8,
                     &mut state_counts,
                     &mut seen_hashes,
                     &mut order_buf,
@@ -2612,14 +2655,17 @@ fn run_beam_dp(
         }
 
         if capture_prefix_snapshot {
-            if beam_width >= final_beam_width {
+            let snap_beam = funnel_beam_at(total_keys, beam_width, is_2code);
+            let snap_early = is_2code && total_keys <= 8;
+            if snap_beam >= final_beam_width && !snap_early {
                 let range = prune_nodes_into(
                     &mut buckets[total_keys],
-                    beam_width,
+                    snap_beam,
                     has_fg,
                     &[],
                     lm,
                     is_2code,
+                    snap_early,
                     &mut state_counts,
                     &mut seen_hashes,
                     &mut order_buf,
@@ -2633,11 +2679,12 @@ fn run_beam_dp(
                 let mut snap_bucket = buckets[total_keys].clone();
                 let range = prune_nodes_into(
                     &mut snap_bucket,
-                    beam_width,
+                    snap_beam,
                     has_fg,
                     &[],
                     lm,
                     is_2code,
+                    snap_early,
                     &mut state_counts,
                     &mut seen_hashes,
                     &mut order_buf,
@@ -2695,15 +2742,22 @@ fn run_beam_dp(
         &[],
         lm,
         is_2code,
+        false,
         &mut state_counts,
         &mut seen_hashes,
         &mut order_buf,
         &mut final_nodes,
     );
 
-    // Rescore final nodes (5-gram EOS + char isolation penalty) WITHOUT allocating `SpanDebug` strings.
+    let ctx_cache_bigrams: HashSet<(char, char)> = if committed_history.is_empty() {
+        HashSet::new()
+    } else {
+        extract_context_cache_bigrams(committed_history)
+    };
+
+    // Rescore final nodes (5-gram EOS + char isolation penalty + cache-LM prior) WITHOUT allocating `SpanDebug` strings.
     let mut chain_buf: Vec<ArenaNode> = Vec::with_capacity(16);
-    let mut scored_finals: Vec<(f64, f64, usize)> = Vec::with_capacity(final_nodes.len());
+    let mut scored_finals: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(final_nodes.len());
     for (idx, node) in final_nodes.iter().enumerate() {
         let mut adj_score = node.score;
         let mut eos_pure_lm = 0.0_f64;
@@ -2815,7 +2869,47 @@ fn run_beam_dp(
                 adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
             }
         }
-        scored_finals.push((adj_score, eos_pure_lm, idx));
+        let mut cache_bonus = 0.0_f64;
+        if !ctx_cache_bigrams.is_empty() {
+            let mut prev_cjk: Option<char> = None;
+            let mut first_hit: Option<(char, char)> = None;
+            let mut hits = 0usize;
+            'cache_scan: for n in &chain_buf {
+                let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
+                if edge.kind == SpanKind::IncompleteTail {
+                    prev_cjk = None;
+                    continue;
+                }
+                for ch in edge.surface.chars() {
+                    if is_cjk_char(ch) {
+                        if let Some(p) = prev_cjk {
+                            let pair = (p, ch);
+                            if ctx_cache_bigrams.contains(&pair) {
+                                match first_hit {
+                                    None => {
+                                        first_hit = Some(pair);
+                                        hits = 1;
+                                    }
+                                    Some(prev_hit) if prev_hit != pair => {
+                                        hits = 2;
+                                        break 'cache_scan;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        prev_cjk = Some(ch);
+                    } else {
+                        prev_cjk = None;
+                    }
+                }
+            }
+            if hits > 0 {
+                cache_bonus = (1.05 * hits as f64).min(2.00);
+                adj_score += cache_bonus;
+            }
+        }
+        scored_finals.push((adj_score, eos_pure_lm, cache_bonus, idx));
     }
 
     scored_finals.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -2833,7 +2927,7 @@ fn run_beam_dp(
     } else {
         let best_score = scored_finals[0].0;
         let mut best_chain: Vec<ArenaNode> = Vec::with_capacity(16);
-        collect_node_chain(&final_nodes[scored_finals[0].2], &arena, &mut best_chain);
+        collect_node_chain(&final_nodes[scored_finals[0].3], &arena, &mut best_chain);
 
         let mut limit_spans = 0usize;
         for best_node in &best_chain {
@@ -2876,7 +2970,7 @@ fn run_beam_dp(
                     append_with_pangu(&mut best_rendered, &edge.surface, config.pangu_spacing);
                 }
                 let mut second_distinct_score: Option<f64> = None;
-                for &(cand_score, _, idx) in scored_finals.iter().skip(1) {
+                for &(cand_score, _, _, idx) in scored_finals.iter().skip(1) {
                     collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
                     let mut cand_rendered = String::new();
                     for n in &chain_buf {
@@ -2901,7 +2995,8 @@ fn run_beam_dp(
             };
             if agreed_len > min_frozen_spans {
                 let base_freeze_gap = if has_fg || lm.has_neural() { 4.5 } else { 3.0 };
-                for (rank_idx, &(cand_score, _, idx)) in scored_finals.iter().enumerate().skip(1) {
+                for (rank_idx, &(cand_score, _, _, idx)) in scored_finals.iter().enumerate().skip(1)
+                {
                     let gap = best_score - cand_score;
                     let within_window =
                         gap <= base_freeze_gap || (has_fg && rank_idx < 8 && gap <= 6.5);
@@ -2959,7 +3054,7 @@ fn run_beam_dp(
     };
     let mut seen_rendered: HashSet<String> = HashSet::with_capacity(materialize_cap * 2);
     let mut unique_hyps: Vec<BeamHyp> = Vec::with_capacity(materialize_cap);
-    for (adj_score, eos_pure_lm, idx) in scored_finals {
+    for (adj_score, eos_pure_lm, cache_bonus, idx) in scored_finals {
         collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
         let mut rendered = String::new();
         for n in &chain_buf {
@@ -2969,7 +3064,8 @@ fn run_beam_dp(
         if seen_rendered.insert(rendered) {
             let pure_lm1_score: f64 =
                 chain_buf.iter().map(|n| n.step_pure_lm).sum::<f64>() + eos_pure_lm;
-            let user_score: f64 = chain_buf.iter().map(|n| n.user_delta).sum();
+            let user_score: f64 =
+                chain_buf.iter().map(|n| n.user_delta).sum::<f64>() + cache_bonus;
             let spans = materialize_spans(&chain_buf, edges_by_start, tail_edges_by_start);
             unique_hyps.push(BeamHyp {
                 score: adj_score,
@@ -3383,6 +3479,7 @@ fn prune_nodes_into(
     next_edges: &[CandidateEdge],
     lm: &ZhLm,
     is_2code: bool,
+    early_funnel: bool,
     state_counts: &mut HashMap<([ContextToken; 2], u64), u8>,
     seen_hashes: &mut HashSet<u64>,
     order_buf: &mut Vec<(f64, usize)>,
@@ -3405,7 +3502,13 @@ fn prune_nodes_into(
     state_counts.clear();
     seen_hashes.clear();
     let start = dst.len() as u32;
-    let max_per_state = if has_fg { 5 } else { 3 };
+    let max_per_state = if has_fg {
+        if early_funnel { 7 } else { 5 }
+    } else if early_funnel {
+        5
+    } else {
+        3
+    };
     let mut kept_count = 0usize;
 
     let mut try_keep = |node: ArenaNode| -> bool {
@@ -3610,6 +3713,7 @@ fn maybe_rerank_with_neural(
     segments: &[LatticeSegment],
     unique_hyps: &mut [BeamHyp],
     neural_scratch: &mut Option<NeuralScratch>,
+    cancel_token: Option<crate::neural::NeuralCancelToken<'_>>,
 ) -> bool {
     maybe_rerank_with_neural_with_opts(
         committed_history,
@@ -3619,9 +3723,11 @@ fn maybe_rerank_with_neural(
         unique_hyps,
         neural_scratch,
         NeuralRerankOptions::default(),
+        cancel_token,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_rerank_with_neural_with_opts(
     committed_history: &str,
     config: &DecodeConfig,
@@ -3630,6 +3736,7 @@ fn maybe_rerank_with_neural_with_opts(
     unique_hyps: &mut [BeamHyp],
     neural_scratch: &mut Option<NeuralScratch>,
     opts: NeuralRerankOptions,
+    cancel_token: Option<crate::neural::NeuralCancelToken<'_>>,
 ) -> bool {
     let Some(nn) = &lm.neural else {
         return false;
@@ -3703,11 +3810,12 @@ fn maybe_rerank_with_neural_with_opts(
         return false;
     }
 
-    let top0_en_sig = if !opts.relax_guards && config.app_profile == AppProfile::General {
-        Some(en_auto_signature(&unique_hyps[0]))
-    } else {
-        None
-    };
+    let top0_en_sig =
+        if !opts.relax_guards && !nn.is_bpe() && config.app_profile == AppProfile::General {
+            Some(en_auto_signature(&unique_hyps[0]))
+        } else {
+            None
+        };
     let top0_ni_spans = if !opts.relax_guards {
         unlocked_jx_ni_spans(&unique_hyps[0])
     } else {
@@ -3724,9 +3832,17 @@ fn maybe_rerank_with_neural_with_opts(
         Vec::new()
     };
 
+    let top0_model_score = unique_hyps[0].score - unique_hyps[0].user_score;
+    let max_cand_gap = if config.enable_1jian_stem2 { 7.5 } else { 5.5 };
+    let prune_tail_gap =
+        nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards && top0_unk_cjk.is_empty();
+
     let mut eligible_indices: Vec<usize> = Vec::with_capacity(k);
     eligible_indices.push(0);
     for (i, hyp) in unique_hyps.iter().enumerate().take(k).skip(1) {
+        if prune_tail_gap && (top0_model_score - (hyp.score - hyp.user_score)) > max_cand_gap {
+            continue;
+        }
         if hyp
             .spans
             .last()
@@ -3779,6 +3895,9 @@ fn maybe_rerank_with_neural_with_opts(
     if eligible_indices.len() < 2 {
         return false;
     }
+    if !opts.force_exact_log_z && cancel_token.is_some_and(|c| c.is_cancelled()) {
+        return false;
+    }
 
     let cand_texts: Vec<String> = eligible_indices
         .iter()
@@ -3789,12 +3908,16 @@ fn maybe_rerank_with_neural_with_opts(
     let nn_scores = if opts.force_exact_log_z {
         nn.score_candidates_shared_prefix_exact_z(committed_history, &cand_texts, true, scratch)
     } else {
-        nn.score_candidates_shared_prefix_with_scratch(
+        let Some(scores) = nn.score_candidates_shared_prefix_cancellable(
             committed_history,
             &cand_texts,
             true,
             scratch,
-        )
+            cancel_token,
+        ) else {
+            return false;
+        };
+        scores
     };
 
     let alpha_f64 = f64::from(fp.alpha);
@@ -3809,11 +3932,15 @@ fn maybe_rerank_with_neural_with_opts(
         eligible_indices.iter().zip(nn_scores.iter()).enumerate()
     {
         let h = &unique_hyps[idx];
-        let cjk_len = cand_texts[pos].chars().filter(|&c| is_cjk_char(c)).count() as f64;
+        let len_units = if nn.is_bpe() {
+            nn.count_candidate_tokens(&cand_texts[pos]) as f64
+        } else {
+            cand_texts[pos].chars().filter(|&c| is_cjk_char(c)).count() as f64
+        };
         let s_chan_and_seg = (h.score - h.user_score) - h.pure_lm1_score;
         let f = s_chan_and_seg
             + one_minus_lambda * (h.pure_lm1_score + alpha_f64 * cand_ll)
-            + gamma_f64 * cjk_len
+            + gamma_f64 * len_units
             + eos_w_f64 * eos_lp
             + h.user_score;
         if !f.is_finite() {
@@ -4184,6 +4311,7 @@ pub(crate) fn diagnose_waterfall_segments(
             segments,
             &mut unfrozen_final_hyps,
             &mut nn_scratch,
+            None,
         );
     }
 
@@ -4227,6 +4355,7 @@ pub(crate) fn diagnose_waterfall_segments(
                 segments,
                 &mut l_final,
                 &mut nn_scratch,
+                None,
             );
         }
         (l_s1, l_final)
@@ -4347,6 +4476,7 @@ pub(crate) fn diagnose_waterfall_segments(
                 relax_guards: false,
                 force_exact_log_z: false,
             },
+            None,
         );
         if cf_ungated
             .first()
@@ -4373,6 +4503,7 @@ pub(crate) fn diagnose_waterfall_segments(
                 relax_guards: true,
                 force_exact_log_z: false,
             },
+            None,
         );
         if cf_unguarded
             .first()
@@ -4400,6 +4531,7 @@ pub(crate) fn diagnose_waterfall_segments(
                     relax_guards: false,
                     force_exact_log_z: true,
                 },
+                None,
             );
             if cf_exact_z
                 .first()
@@ -5334,6 +5466,7 @@ W\t甲乙\t3.0\n\
             live_entities: Some(&entities),
             app_id: None,
             extra_span_scorer: None,
+            cancel_token: None,
         };
         let out_user = decode_lattice_with_extras(
             &[dual("jr")],
@@ -5628,6 +5761,7 @@ W\t甲乙\t3.0\n\
             &[],
             &lm_direct,
             true,
+            false,
             &mut sc,
             &mut sh,
             &mut ob,
@@ -5649,6 +5783,7 @@ W\t甲乙\t3.0\n\
             std::slice::from_ref(&next_edge_ma),
             &lm_direct,
             true,
+            false,
             &mut sc,
             &mut sh,
             &mut ob,
@@ -5731,5 +5866,461 @@ W\t甲乙\t3.0\n\
             let uncached = fx.decode(&segs, None);
             assert_candidates_eq(&cached.candidates, &uncached.candidates);
         }
+    }
+
+    #[test]
+    fn test_early_sentence_2code_funnel_and_incremental_cache_parity_pos_2_to_14() {
+        // 1. Verify `funnel_beam_at` boundaries and `prune_nodes_into` `early_funnel` state cap widening.
+        assert_eq!(funnel_beam_at(1, 64, true), 128);
+        assert_eq!(funnel_beam_at(8, 64, true), 128);
+        assert_eq!(funnel_beam_at(8, 96, true), 192);
+        assert_eq!(funnel_beam_at(8, 128, true), 192);
+        assert_eq!(funnel_beam_at(9, 64, true), 64);
+        assert_eq!(funnel_beam_at(9, 96, true), 96);
+        assert_eq!(funnel_beam_at(4, 64, false), 64);
+
+        let lm_empty = ZhLm::from_tsv("");
+        let mk_same_state = |idx: u64| ArenaNode {
+            score: -(idx as f64) * 0.1,
+            path_hash: 100 + idx,
+            lm_score: 0.0,
+            step_pure_lm: 0.0,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            total_span_score: 0.0,
+            tokens: [ContextToken::Bos, ContextToken::Zh('甲')],
+            zh_tail: ['甲', '\0', '\0', '\0'],
+            fg_hist: [BOS_CP, '甲' as u32, 0, 0],
+            prev_node: 0,
+            edge_pos: 0,
+            edge_idx: 0,
+            step_word_w: 0.0,
+            span_count: 1,
+            zh_tail_len: 1,
+            fg_hist_len: 2,
+            matched_order: 1,
+            hist_depth: 0,
+            is_tail: false,
+            is_py_or_custom: false,
+        };
+        let mut sc = HashMap::new();
+        let mut sh = HashSet::new();
+        let mut ob = Vec::new();
+
+        // 3-gram: normal keeps 3 per state, early_funnel keeps 5.
+        let mut nodes_3g: Vec<ArenaNode> = (0..10).map(mk_same_state).collect();
+        let mut dst_3g_norm = Vec::new();
+        prune_nodes_into(
+            &mut nodes_3g,
+            16,
+            false,
+            &[],
+            &lm_empty,
+            true,
+            false,
+            &mut sc,
+            &mut sh,
+            &mut ob,
+            &mut dst_3g_norm,
+        );
+        assert_eq!(dst_3g_norm.len(), 3);
+
+        let mut nodes_3g_ef: Vec<ArenaNode> = (0..10).map(mk_same_state).collect();
+        let mut dst_3g_ef = Vec::new();
+        prune_nodes_into(
+            &mut nodes_3g_ef,
+            16,
+            false,
+            &[],
+            &lm_empty,
+            true,
+            true,
+            &mut sc,
+            &mut sh,
+            &mut ob,
+            &mut dst_3g_ef,
+        );
+        assert_eq!(dst_3g_ef.len(), 5);
+
+        // 5-gram: normal keeps 5 per state, early_funnel keeps 7.
+        let mut nodes_5g: Vec<ArenaNode> = (0..10).map(mk_same_state).collect();
+        let mut dst_5g_norm = Vec::new();
+        prune_nodes_into(
+            &mut nodes_5g,
+            16,
+            true,
+            &[],
+            &lm_empty,
+            true,
+            false,
+            &mut sc,
+            &mut sh,
+            &mut ob,
+            &mut dst_5g_norm,
+        );
+        assert_eq!(dst_5g_norm.len(), 5);
+
+        let mut nodes_5g_ef: Vec<ArenaNode> = (0..10).map(mk_same_state).collect();
+        let mut dst_5g_ef = Vec::new();
+        prune_nodes_into(
+            &mut nodes_5g_ef,
+            16,
+            true,
+            &[],
+            &lm_empty,
+            true,
+            true,
+            &mut sc,
+            &mut sh,
+            &mut ob,
+            &mut dst_5g_ef,
+        );
+        assert_eq!(dst_5g_ef.len(), 7);
+
+        // 2. High-ambiguity 14-key 2code sequence (7 slots × 6 homocodes each) verifying
+        // bit-for-bit `IncrementalDecodeCache` parity across pos = 2..=14 append & backspace!
+        let slot_codes = ["aa", "bb", "cc", "dd", "ee", "ff", "gg"];
+        let mut yaml = String::from("...\n");
+        let mut lm_tsv = String::new();
+        let mut slot_chars: Vec<Vec<char>> = Vec::new();
+        for (s_idx, code) in slot_codes.iter().enumerate() {
+            let mut chars = Vec::new();
+            for i in 0..6u32 {
+                let ch = char::from_u32(0x5300 + (s_idx as u32) * 16 + i).expect("valid cjk");
+                chars.push(ch);
+                let w = 2_000_000u64 - (i as u64) * 50_000;
+                yaml.push_str(&format!("{ch}\t{w}\t{code}\n"));
+                let u_lp = -4.60 - (i as f64) * 0.08;
+                lm_tsv.push_str(&format!("U\t{ch}\t{u_lp:.2}\n"));
+            }
+            slot_chars.push(chars);
+        }
+        // Add a 3-char compound spanning slots 2..5 and a 2-char compound spanning slots 5..7.
+        lm_tsv.push_str(&format!(
+            "W\t{}{}{}\t2.10\nB\t{}{}\t-0.90\nB\t{}{}\t-0.90\nW\t{}{}\t2.00\n",
+            slot_chars[2][4],
+            slot_chars[3][3],
+            slot_chars[4][2],
+            slot_chars[2][4],
+            slot_chars[3][3],
+            slot_chars[3][3],
+            slot_chars[4][2],
+            slot_chars[5][5],
+            slot_chars[6][1],
+        ));
+
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(&yaml).expect("funnel dict");
+        fx.lm = ZhLm::from_tsv(&lm_tsv);
+        fx.config.enable_1jian_stem2 = true;
+        fx.config.beam_width = 64;
+
+        let full_keys = "aabbccddeeffgg";
+        let mut cache = IncrementalDecodeCache::new();
+
+        // Append pos = 2..=14
+        for len in 2..=14 {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+        // Backspace pos = 13..=2
+        for len in (2..=13).rev() {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+        // Re-append in 2-key bursts across the pos = 8 funnel boundary
+        for len in [4usize, 6, 8, 10, 12, 14, 10, 8, 6] {
+            let segs = [dual(&full_keys[..len])];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+        }
+    }
+
+    #[test]
+    fn test_left_context_rolling_cache_lm_prior_and_function_char_exclusion() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+
+        // 4-slot 2code lattice where `甲乙丙丁` slightly outscores `量子纠缠` without left context,
+        // and `我的` is tested for function-char exclusion.
+        let yaml = "\
+...\n\
+甲\t2000000\taa\n\
+量\t1500000\taa\n\
+乙\t2000000\tbb\n\
+子\t1500000\tbb\n\
+丙\t2000000\tcc\n\
+纠\t1500000\tcc\n\
+丁\t2000000\tdd\n\
+缠\t1500000\tdd\n\
+我\t2000000\tee\n\
+的\t2000000\tff\n\
+";
+        let lm_tsv = "\
+U\t甲\t-5.0\n\
+U\t量\t-5.2\n\
+U\t乙\t-5.0\n\
+U\t子\t-5.2\n\
+U\t丙\t-5.0\n\
+U\t纠\t-5.2\n\
+U\t丁\t-5.0\n\
+U\t缠\t-5.2\n\
+U\t我\t-4.0\n\
+U\t的\t-4.0\n\
+B\t甲乙\t-1.4\n\
+B\t乙丙\t-1.4\n\
+B\t丙丁\t-1.4\n\
+B\t量子\t-1.5\n\
+B\t子纠\t-1.5\n\
+B\t纠缠\t-1.5\n\
+B\t我的\t-1.0\n\
+";
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).expect("cache-lm dict");
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        fx.config.enable_1jian_stem2 = true;
+        fx.config.app_profile = AppProfile::General;
+        let extras = ExtraScoringContext::default();
+
+        // 1. Empty history: `甲乙丙丁` wins Stage-1 with zero cache bonus.
+        let out_no_hist = decode_lattice_with_extras(
+            &[dual("aabbccdd")],
+            "",
+            &[],
+            &fx.config,
+            &fx.dict,
+            &fx.lexicon,
+            &fx.lm,
+            &fx.companion,
+            &fx.store,
+            &extras,
+            None,
+        );
+        assert_eq!(out_no_hist.candidates[0].text, "甲乙丙丁");
+        assert_eq!(out_no_hist.candidates[1].text, "量子纠缠");
+        let base_model_gap = out_no_hist.candidates[0].score - out_no_hist.candidates[1].score;
+        assert!(
+            base_model_gap > 0.5 && base_model_gap < 1.8,
+            "unexpected base_model_gap={base_model_gap}"
+        );
+
+        // 2. History containing `量子纠缠` (ending with `。` so BOS n-gram seed matches `""`)
+        // adds capped `+2.00` cache_bonus (`(1.05 * hits).min(2.00)`), flipping Stage-1 `#1` to `量子纠缠`!
+        let hist = "刚才讨论了量子纠缠现象。";
+        let out_with_hist = decode_lattice_with_extras(
+            &[dual("aabbccdd")],
+            hist,
+            &[],
+            &fx.config,
+            &fx.dict,
+            &fx.lexicon,
+            &fx.lm,
+            &fx.companion,
+            &fx.store,
+            &extras,
+            None,
+        );
+        assert_eq!(out_with_hist.candidates[0].text, "量子纠缠");
+        let lq_score_delta = out_with_hist.candidates[0].score - out_no_hist.candidates[1].score;
+        assert!(
+            (lq_score_delta - 2.00).abs() < 1e-6,
+            "expected exact +2.00 capped cache_bonus, got {lq_score_delta}"
+        );
+
+        // 3. Attach synthetic Stage-2 neural reranker with `gate_tau` tighter than total Stage-1 gap
+        // would be if cache_bonus weren't in `user_score`, verifying `cache_bonus` sits inside
+        // `BeamHyp.user_score`: it MUST NOT suppress `neural_escalated` AND survives convex fusion!
+        let cfg_nn = SyntheticConfig {
+            alpha_3g: 0.4,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 0.2,
+            ..SyntheticConfig::default()
+        };
+        // Give `甲乙丙丁` (ids 6..10) a small neural edge (+0.4 total) over `量子纠缠` (ids 10..14),
+        // NOT enough to overcome the `+2.00` cache_bonus inside `user_score`.
+        let nn_bytes = build_synthetic_tgrnn01(
+            &cfg_nn,
+            &['甲', '乙', '丙', '丁', '量', '子', '纠', '缠'],
+            &[
+                (6, 0.1),
+                (7, 0.1),
+                (8, 0.1),
+                (9, 0.1),
+                (10, 0.0),
+                (11, 0.0),
+                (12, 0.0),
+                (13, 0.0),
+            ],
+            true,
+        );
+        let mut nn = TinyTransformerLm::from_bytes(nn_bytes).expect("cache-lm nn");
+        nn.override_fusion_params(Some(0.5), Some(0.0), Some(0.0));
+        fx.lm.set_neural(nn);
+
+        // With `hist`, `#1` is `量子纠缠` (`s1_model_score` is LOWER than `#2` `甲乙丙丁`, so
+        // `s1_model_gap < 0 < gate_tau = 0.2`, whereas raw `score_gap > 0.2`) -> MUST escalate!
+        let out_nn_hist = decode_lattice_with_extras(
+            &[dual("aabbccdd")],
+            hist,
+            &[],
+            &fx.config,
+            &fx.dict,
+            &fx.lexicon,
+            &fx.lm,
+            &fx.companion,
+            &fx.store,
+            &extras,
+            None,
+        );
+        assert!(
+            out_nn_hist.telemetry.neural_escalated,
+            "cache_bonus in user_score must NOT suppress Stage-2 neural escalation"
+        );
+        assert_eq!(
+            out_nn_hist.candidates[0].text, "量子纠缠",
+            "cache_bonus in user_score must survive convex LM fusion"
+        );
+
+        // 4. Function-char pairs like `我的` in `committed_history` get strictly `0.0` bonus.
+        let mut fx_fn = TestFixture::new();
+        fx_fn.dict = TigerDict::from_yaml(yaml).expect("fn dict");
+        fx_fn.lm = ZhLm::from_tsv(lm_tsv);
+        fx_fn.config.enable_1jian_stem2 = true;
+        let out_fn_empty = decode_lattice_with_extras(
+            &[dual("eeff")],
+            "",
+            &[],
+            &fx_fn.config,
+            &fx_fn.dict,
+            &fx_fn.lexicon,
+            &fx_fn.lm,
+            &fx_fn.companion,
+            &fx_fn.store,
+            &extras,
+            None,
+        );
+        let out_fn_hist = decode_lattice_with_extras(
+            &[dual("eeff")],
+            "我的你的他的这里是的。",
+            &[],
+            &fx_fn.config,
+            &fx_fn.dict,
+            &fx_fn.lexicon,
+            &fx_fn.lm,
+            &fx_fn.companion,
+            &fx_fn.store,
+            &extras,
+            None,
+        );
+        assert_eq!(out_fn_empty.candidates[0].text, "我的");
+        assert_eq!(out_fn_hist.candidates[0].text, "我的");
+        assert!(
+            (out_fn_hist.candidates[0].score - out_fn_empty.candidates[0].score).abs() < 1e-9,
+            "function-char bigram 我的 must receive 0.0 cache_bonus"
+        );
+    }
+
+    #[test]
+    fn test_neural_cancel_token_preemption_preserves_uncorrupted_stage1_candidates() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::{NeuralCancelToken, TinyTransformerLm};
+
+        let mut fx_s1 = TestFixture::new();
+        fx_s1.config.app_profile = AppProfile::General;
+        let stage1_out = fx_s1.decode(&[dual("jr")], None);
+        assert_eq!(stage1_out.candidates[0].text, "人");
+        assert_eq!(stage1_out.candidates[1].text, "仅");
+        assert!(!stage1_out.telemetry.neural_escalated);
+
+        // Attach synthetic neural model that strongly prefers `仅` (id=7) over `人` (id=6).
+        let cfg_nn = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 20.0,
+            ..SyntheticConfig::default()
+        };
+        let bytes = build_synthetic_tgrnn01(&cfg_nn, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true);
+        let mut fx_nn = TestFixture::new();
+        fx_nn.config.app_profile = AppProfile::General;
+        fx_nn
+            .lm
+            .set_neural(TinyTransformerLm::from_bytes(bytes).expect("cancel test nn"));
+
+        let latest_seq = AtomicU64::new(42);
+        let mut cache = IncrementalDecodeCache::new();
+
+        // 1. Pre-cancelled token (`expected_seq = 41 != 42`): must abort Stage-2 cleanly,
+        // return `neural_escalated == false`, and preserve bit-identical Stage-1 candidates!
+        let cancelled_extras = ExtraScoringContext {
+            cancel_token: Some(NeuralCancelToken::new(&latest_seq, 41)),
+            ..ExtraScoringContext::default()
+        };
+        let out_cancelled = decode_lattice_with_extras(
+            &[dual("jr")],
+            "",
+            &[],
+            &fx_nn.config,
+            &fx_nn.dict,
+            &fx_nn.lexicon,
+            &fx_nn.lm,
+            &fx_nn.companion,
+            &fx_nn.store,
+            &cancelled_extras,
+            Some(&mut cache),
+        );
+        assert!(
+            !out_cancelled.telemetry.neural_escalated,
+            "cancelled neural rerank must report neural_escalated == false"
+        );
+        assert_candidates_eq(&out_cancelled.candidates, &stage1_out.candidates);
+
+        // 2. Subsequent uncancelled decode (`expected_seq = 42 == 42`) on the same cache MUST NOT
+        // return a poisoned cancelled output — it must escalate and flip `#1` to `仅`!
+        let active_extras = ExtraScoringContext {
+            cancel_token: Some(NeuralCancelToken::new(&latest_seq, 42)),
+            ..ExtraScoringContext::default()
+        };
+        let out_active = decode_lattice_with_extras(
+            &[dual("jr")],
+            "",
+            &[],
+            &fx_nn.config,
+            &fx_nn.dict,
+            &fx_nn.lexicon,
+            &fx_nn.lm,
+            &fx_nn.companion,
+            &fx_nn.store,
+            &active_extras,
+            Some(&mut cache),
+        );
+        assert!(
+            out_active.telemetry.neural_escalated,
+            "active cancel token must allow Stage-2 neural escalation"
+        );
+        assert_eq!(out_active.candidates[0].text, "仅");
+
+        // 3. Flip sequence number and verify a fresh cancelled call returns uncorrupted Stage-1 again.
+        latest_seq.store(43, Ordering::Relaxed);
+        let out_cancelled_2 = decode_lattice_with_extras(
+            &[dual("jr")],
+            "",
+            &[],
+            &fx_nn.config,
+            &fx_nn.dict,
+            &fx_nn.lexicon,
+            &fx_nn.lm,
+            &fx_nn.companion,
+            &fx_nn.store,
+            &active_extras,
+            None,
+        );
+        assert!(!out_cancelled_2.telemetry.neural_escalated);
+        assert_candidates_eq(&out_cancelled_2.candidates, &stage1_out.candidates);
     }
 }

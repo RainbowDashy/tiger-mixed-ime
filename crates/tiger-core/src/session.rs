@@ -433,6 +433,7 @@ impl Session {
             live_entities,
             app_id: self.app_id.as_deref(),
             extra_span_scorer: Some(&scorer),
+            cancel_token: None,
         };
         decode_lattice_with_extras(
             segments,
@@ -472,6 +473,7 @@ impl Session {
             live_entities,
             app_id: self.app_id.as_deref(),
             extra_span_scorer: Some(&scorer),
+            cancel_token: None,
         };
         decode_lattice_with_extras(
             segments,
