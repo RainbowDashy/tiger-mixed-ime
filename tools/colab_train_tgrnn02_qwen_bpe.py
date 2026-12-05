@@ -1248,7 +1248,7 @@ def run_phase2_score_teacher_14b(
     distill_paths: Sequence[Path],
     teacher_id: str = "Qwen/Qwen3-14B-Base",
     max_k: int = 16,
-    batch_size: int = 32,
+    batch_size: int = 0,
     left_anchor: str = "。，",
 ) -> Path:
     import torch
@@ -1307,6 +1307,10 @@ def run_phase2_score_teacher_14b(
         else:
             teacher_id = "Qwen/Qwen3-8B-Base"
         print(f"[Phase 2] Auto-selected teacher={teacher_id} for VRAM capacity", flush=True)
+
+    if batch_size <= 0:
+        total_vram = torch.cuda.mem_get_info()[1] if torch.cuda.is_available() else 0
+        batch_size = 96 if total_vram >= 35 * 1024**3 else 32
 
     assert shutil.disk_usage("/").free > 35 * 1024**3, "Low root disk (<35 GB free)"
     print(f"[Phase 2] Downloading {teacher_id} ...", flush=True)
@@ -1419,7 +1423,9 @@ def run_phase2_score_teacher_14b(
                 for (k, _, _, _), (ll, elp) in zip(sub, vals):
                     scores[k] = [ll, elp]
                     pf.write(json.dumps([k, round(ll, 5), round(elp, 5)], ensure_ascii=False) + "\n")
-                idx += step
+                idx += len(sub)
+                if step < batch_size:
+                    step = min(batch_size, step * 2)
             except torch.cuda.OutOfMemoryError:
                 sys.last_traceback = None
                 torch.cuda.empty_cache()
@@ -1977,15 +1983,15 @@ def eval_and_calibrate_on_nbest(
 
     # Grid search strictly on `chime_dev`
     alphas = [0.25, 0.36, 0.46, 0.56, 0.68] if is_2code else ([0.20, 0.28, 0.36, 0.45] if is_5g else [0.16, 0.22, 0.30, 0.38])
-    lambdas = [0.0, 0.06, 0.12] if is_2code else [0.08, 0.15, 0.22]
-    eos_ws = [-0.50, -0.35, -0.20, -0.05, 0.10, 0.25] if is_2code else [-0.35, -0.20, -0.08, 0.05, 0.18]
+    lambdas = [0.0, 0.06, 0.12, 0.18] if is_2code else [0.08, 0.15, 0.22]
+    eos_ws = [-0.45, -0.25, -0.10, 0.05, 0.20, 0.32] if is_2code else [-0.35, -0.20, -0.08, 0.05, 0.18, 0.28]
     bos_scales = (
         [float(fixed_bos_scale)]
         if fixed_bos_scale is not None
         else ([0.35, 0.55, 0.80, 1.0] if is_2code else [0.55, 1.0])
     )
-    gammas = [-0.20, -0.12, -0.06, 0.0, 0.06]
-    gates = [2.2, 2.8, 3.5] if is_2code else [1.8, 2.4]
+    gammas = [-0.26, -0.20, -0.14, -0.08, -0.03, 0.03]
+    gates = [2.0, 2.3, 2.6, 3.0, 3.6] if is_2code else [1.8, 2.2, 2.6, 3.0]
 
     best_key = (-1, -1e18)
     best_cfg: dict[str, float] = {}
@@ -2058,6 +2064,7 @@ def run_phase4_qat_soup_export(
     out_report: Path,
     cfg: Tgrnn02Config,
     steps_per_parent: int = 2000,
+    ckpt_suffix: str = "",
 ) -> Path:
     import copy
     import torch
@@ -2082,7 +2089,7 @@ def run_phase4_qat_soup_export(
     gc.collect()
     assert packed_regimes, "No N-best distillation splits packed!"
 
-    # Synthesize 100k multi-span Tiger 2-code confusion pairs
+    # Synthesize 100k multi-span Tiger 2-code confusion pairs (mixing multidomain_24k if present)
     char2code, code2chars = build_tiger_2code_confusions(tigress_dict_path, zh_lm_path)
     clean_sents = []
     with gzip.open(sents_gz, "rt", encoding="utf-8") as f:
@@ -2090,6 +2097,14 @@ def run_phase4_qat_soup_export(
             s = line.strip()
             if 6 <= len(s) <= 28:
                 clean_sents.append(s)
+    md_sents = []
+    md_gz = work_dir / "multidomain_24k_decontam.txt.gz"
+    md_txt = work_dir / "multidomain_24k_decontam.txt"
+    if md_gz.exists():
+        with gzip.open(md_gz, "rt", encoding="utf-8") as f:
+            md_sents = [ln.strip() for ln in f if 6 <= len(ln.strip()) <= 36]
+    elif md_txt.exists():
+        md_sents = [ln.strip() for ln in md_txt.read_text(encoding="utf-8").splitlines() if 6 <= len(ln.strip()) <= 36]
     rng_py = random.Random(2026)
     n_pairs = 100_000
     t_syn = 48
@@ -2099,9 +2114,12 @@ def run_phase4_qat_soup_export(
     neg_w = np.zeros((n_pairs, t_syn - 1), dtype=np.float32)
     cnt = 0
     att = 0
-    while cnt < n_pairs and att < n_pairs * 4 and clean_sents:
+    while cnt < n_pairs and att < n_pairs * 4 and (clean_sents or md_sents):
         att += 1
-        s = clean_sents[rng_py.randrange(len(clean_sents))]
+        if md_sents and (not clean_sents or rng_py.random() < 0.55):
+            s = md_sents[rng_py.randrange(len(md_sents))]
+        else:
+            s = clean_sents[rng_py.randrange(len(clean_sents))]
         chs = list(s)
         sw = [i for i, c in enumerate(chs) if c in char2code and char2code[c] in code2chars]
         if not sw:
@@ -2238,51 +2256,73 @@ def run_phase4_qat_soup_export(
 
     ckpt_dir = distilled_pt.parent
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    # Parent A: Tight SNLM calibration + balanced distillation
-    pa_pt = ckpt_dir / "phase4_parent_a.pt"
+    # Parent A: Tight SNLM calibration + balanced multi-domain distillation
+    pa_pt = ckpt_dir / f"phase4_parent_a{ckpt_suffix}.pt"
     if pa_pt.exists():
         print(f"[Phase 4] Reusing Parent-A checkpoint: {pa_pt}", flush=True)
         sd_a = torch.load(pa_pt, map_location="cpu", weights_only=False)
     else:
-        sd_a = train_qat_branch(d_ck["student"], steps_per_parent, 0.50, 0.38, 0.12, sg_snlm_listnet=False, lr_peak=2.0e-4, seed=101, tag="Parent-A")
+        sd_a = train_qat_branch(d_ck["student"], steps_per_parent, 0.45, 0.42, 0.13, sg_snlm_listnet=False, lr_peak=2.0e-4, seed=101, tag=f"Parent-A{ckpt_suffix}")
         torch.save(sd_a, pa_pt)
     # Parent B: Same-basin continuation from Parent A with heavy 2code ListNet & stop-grad SNLM
-    pb_pt = ckpt_dir / "phase4_parent_b.pt"
+    pb_pt = ckpt_dir / f"phase4_parent_b{ckpt_suffix}.pt"
     if pb_pt.exists():
         print(f"[Phase 4] Reusing Parent-B checkpoint: {pb_pt}", flush=True)
         sd_b = torch.load(pb_pt, map_location="cpu", weights_only=False)
     else:
-        sd_b = train_qat_branch(sd_a, steps_per_parent, 0.22, 0.60, 0.18, sg_snlm_listnet=True, lr_peak=1.2e-4, seed=202, tag="Parent-B")
+        sd_b = train_qat_branch(sd_a, steps_per_parent, 0.22, 0.60, 0.18, sg_snlm_listnet=True, lr_peak=1.2e-4, seed=202, tag=f"Parent-B{ckpt_suffix}")
         torch.save(sd_b, pb_pt)
 
-    # Evaluate Parent A, Parent B, and SOUP-50 strictly on chime_dev_trie35m_2code
+    # Evaluate Parent A, Parent B, and SOUP blends strictly on chime_dev_*
     candidates_sd: list[tuple[str, dict[str, torch.Tensor]]] = [
         ("Parent-A", sd_a),
         ("Parent-B", sd_b),
+        ("SOUP-35B", {k: (0.65 * sd_a[k] + 0.35 * sd_b[k]) if sd_a[k].is_floating_point() else sd_a[k] for k in sd_a}),
         ("SOUP-50", {k: (0.5 * sd_a[k] + 0.5 * sd_b[k]) if sd_a[k].is_floating_point() else sd_a[k] for k in sd_a}),
         ("SOUP-65B", {k: (0.35 * sd_a[k] + 0.65 * sd_b[k]) if sd_a[k].is_floating_point() else sd_a[k] for k in sd_a}),
     ]
 
     best_winner_name = "SOUP-50"
-    best_winner_sd = candidates_sd[2][1]
-    best_dev_score = -1
+    best_winner_sd = candidates_sd[3][1]
+    best_dev_key = (-1, -1)
     soup_table = []
 
     dev_2c = dev_paths["5g_2code"]
+    dev_5s = dev_paths["5g_std"]
+    dev_3s = dev_paths["3g_std"]
     for name, c_sd in candidates_sd:
         st_eval = build_student_module(payload, cfg).cuda().eval()
         st_eval.load_state_dict(c_sd)
         cal_2c, hits_2c, tot_2c = eval_and_calibrate_on_nbest(st_eval, bpe_tok, dev_2c, top_k=24, is_5g=True, is_2code=True)
-        print(f"[SOUP Check] {name:10s}: chime_dev_5g_2code = {hits_2c}/{tot_2c} ({hits_2c/tot_2c*100:.2f}%) params={cal_2c}", flush=True)
-        soup_table.append({"name": name, "dev_5g_2code_hits": hits_2c, "total": tot_2c, "params": cal_2c})
-        if hits_2c > best_dev_score:
-            best_dev_score = hits_2c
+        bsc = float(cal_2c["bos_scale"])
+        _, hits_5s, tot_5s = eval_and_calibrate_on_nbest(st_eval, bpe_tok, dev_5s, top_k=8, is_5g=True, is_2code=False, fixed_bos_scale=bsc)
+        _, hits_3s, tot_3s = eval_and_calibrate_on_nbest(st_eval, bpe_tok, dev_3s, top_k=8, is_5g=False, is_2code=False, fixed_bos_scale=bsc)
+        composite = 2 * hits_2c + hits_5s + hits_3s
+        print(
+            f"[SOUP Check] {name:10s}: dev_5g_2code={hits_2c}/{tot_2c} ({hits_2c/tot_2c*100:.2f}%), "
+            f"dev_5g_std={hits_5s}/{tot_5s}, dev_3g_std={hits_3s}/{tot_3s}, composite={composite} params={cal_2c}",
+            flush=True,
+        )
+        soup_table.append(
+            {
+                "name": name,
+                "dev_5g_2code_hits": hits_2c,
+                "dev_5g_std_hits": hits_5s,
+                "dev_3g_std_hits": hits_3s,
+                "composite": composite,
+                "total": tot_2c,
+                "params": cal_2c,
+            }
+        )
+        ck = (composite, hits_2c)
+        if ck > best_dev_key:
+            best_dev_key = ck
             best_winner_name = name
             best_winner_sd = c_sd
         del st_eval
         torch.cuda.empty_cache()
 
-    print(f"[SOUP Winner] Selected {best_winner_name} ({best_dev_score} hits on chime_dev_5g_2code)", flush=True)
+    print(f"[SOUP Winner] Selected {best_winner_name} (composite={best_dev_key[0]}, 5g_2code={best_dev_key[1]})", flush=True)
     st_final = build_student_module(payload, cfg).cuda().eval()
     st_final.load_state_dict(best_winner_sd)
 
@@ -2476,6 +2516,10 @@ def main() -> None:
     ap.add_argument("--pretrain-rows", type=int, default=2_400_000)
     ap.add_argument("--pretrain-steps", type=int, default=8000)
     ap.add_argument("--qat-steps", type=int, default=2000)
+    ap.add_argument("--teacher-batch-size", type=int, default=0)
+    ap.add_argument("--ckpt-suffix", default="")
+    ap.add_argument("--out-bin", type=Path, default=None)
+    ap.add_argument("--out-report", type=Path, default=None)
     args = ap.parse_args()
 
     if args.self_test:
@@ -2495,6 +2539,8 @@ def main() -> None:
         init_pt = compact_qwen3_bpe_and_svd_init(wd, cfg, tigress, zh_lm, en_lex, args.base_model)
 
     distill_files = [
+        wd / "nbest" / "distill_multidomain_5g_2code_24k.jsonl.gz",
+        wd / "nbest" / "distill_multidomain_3g_2code_8k.jsonl.gz",
         wd / "nbest" / "distill_hufu_5g_2code_20k.jsonl.gz",
         wd / "nbest" / "distill_hufu_5g_2code.jsonl.gz",
         wd / "nbest" / "distill_hufu_3g_2code.jsonl.gz",
@@ -2502,7 +2548,9 @@ def main() -> None:
     ]
     teacher_cache = wd / "ckpt_tgrnn02" / "teacher_scores_14b.json.gz"
     if args.phase in ("all", "score_teacher"):
-        teacher_cache = run_phase2_score_teacher_14b(wd, distill_files, teacher_id=args.teacher, max_k=16)
+        teacher_cache = run_phase2_score_teacher_14b(
+            wd, distill_files, teacher_id=args.teacher, max_k=16, batch_size=args.teacher_batch_size
+        )
 
     distilled_pt = wd / "ckpt_tgrnn02" / "phase3_distilled.pt"
     if args.phase in ("all", "distill_pretrain", "qat_soup_export"):
@@ -2517,11 +2565,17 @@ def main() -> None:
                 wd, init_pt, corpus_npy, cfg, base_model_id=args.online_teacher, steps=args.pretrain_steps
             )
         if args.phase in ("all", "qat_soup_export"):
+            def pick_dev(v3_name: str, v2_name: str) -> Path:
+                p3 = wd / "nbest" / v3_name
+                return p3 if p3.exists() else (wd / "nbest" / v2_name)
+
             dev_paths = {
-                "3g_std": wd / "nbest" / "chime_dev_3g_std_v2.jsonl.gz",
-                "5g_std": wd / "nbest" / "chime_dev_trie35m_std_v2.jsonl.gz",
-                "5g_2code": wd / "nbest" / "chime_dev_trie35m_2code_v2.jsonl.gz",
+                "3g_std": pick_dev("chime_dev_3g_std_v3.jsonl.gz", "chime_dev_3g_std_v2.jsonl.gz"),
+                "5g_std": pick_dev("chime_dev_trie35m_std_v3.jsonl.gz", "chime_dev_trie35m_std_v2.jsonl.gz"),
+                "5g_2code": pick_dev("chime_dev_trie35m_2code_v3.jsonl.gz", "chime_dev_trie35m_2code_v2.jsonl.gz"),
             }
+            out_bin = args.out_bin if args.out_bin is not None else (wd / "tiger-qwen-bpe-8l.tgrnn")
+            out_report = args.out_report if args.out_report is not None else (wd / "tgrnn02_qwen_bpe_report.json")
             run_phase4_qat_soup_export(
                 wd,
                 init_pt,
@@ -2530,18 +2584,21 @@ def main() -> None:
                 sents_gz,
                 teacher_cache,
                 [
-                    (wd / "nbest" / "distill_hufu_5g_2code_20k.jsonl.gz", 0.50),
-                    (wd / "nbest" / "distill_hufu_5g_2code.jsonl.gz", 0.20),
-                    (wd / "nbest" / "distill_hufu_3g_2code.jsonl.gz", 0.15),
-                    (wd / "nbest" / "distill_hufu_3g_std.jsonl.gz", 0.15),
+                    (wd / "nbest" / "distill_multidomain_5g_2code_24k.jsonl.gz", 0.42),
+                    (wd / "nbest" / "distill_multidomain_3g_2code_8k.jsonl.gz", 0.13),
+                    (wd / "nbest" / "distill_hufu_5g_2code_20k.jsonl.gz", 0.25),
+                    (wd / "nbest" / "distill_hufu_5g_2code.jsonl.gz", 0.06),
+                    (wd / "nbest" / "distill_hufu_3g_2code.jsonl.gz", 0.07),
+                    (wd / "nbest" / "distill_hufu_3g_std.jsonl.gz", 0.07),
                 ],
                 tigress,
                 zh_lm,
                 dev_paths,
-                wd / "tiger-qwen-bpe-8l.tgrnn",
-                wd / "tgrnn02_qwen_bpe_report.json",
+                out_bin,
+                out_report,
                 cfg,
                 steps_per_parent=args.qat_steps,
+                ckpt_suffix=args.ckpt_suffix,
             )
 
 
