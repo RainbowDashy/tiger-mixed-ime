@@ -1988,8 +1988,12 @@ fn populate_dual_edges(
                                 if config.enable_1jian_stem2 {
                                     if entry.cruise_only_prefix {
                                         -0.55
-                                    } else if entry.is_explicit_short && total_keys == 2 {
-                                        0.15
+                                    } else if total_keys == 2 {
+                                        if entry.is_explicit_short {
+                                            0.15
+                                        } else {
+                                            -2.20
+                                        }
                                     } else {
                                         0.0
                                     }
@@ -1999,6 +2003,8 @@ fn populate_dual_edges(
                                     } else {
                                         0.20
                                     }
+                                } else if total_keys == 2 {
+                                    -2.20
                                 } else {
                                     -0.80
                                 }
@@ -2056,7 +2062,7 @@ fn populate_dual_edges(
                     // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
                     // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
                     let nin_demotion = if entry.ch == '您' && slen == 2 && lock_at_end.is_none() {
-                        if has_fivegram { -7.20 } else { -2.40 }
+                        if has_fivegram { -9.00 } else { -2.40 }
                     } else {
                         0.0
                     };
@@ -2242,7 +2248,7 @@ fn populate_dual_edges(
                 let compounds = lm.lookup_compound2(key4);
                 if !compounds.is_empty() {
                     let rank_scale = if has_fivegram { 0.05 } else { 0.06 };
-                    let nin_pen = if has_fivegram { -7.20 } else { -2.40 };
+                    let nin_pen = if has_fivegram { -9.00 } else { -2.40 };
                     let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
                     for comp in compounds {
                         let r1 = comp.dict_rank1 as usize;
@@ -2872,7 +2878,10 @@ fn run_beam_dp(
                 let edge = edge_for_node(n, edges_by_start, tail_edges_by_start);
                 edge.kind != SpanKind::IncompleteTail
             }) && matches!(node.tokens[1], ContextToken::Zh(_));
-            if ends_complete_zh && node.fg_hist_len > 0 {
+            if ends_complete_zh
+                && node.fg_hist_len > 0
+                && (chain_buf.len() >= 2 || !committed_history.is_empty())
+            {
                 let h_slice = &node.fg_hist[..node.fg_hist_len as usize];
                 let eos_lp = if let Some(pc) = prob_cache.as_deref_mut() {
                     lm.eos_ln_prob_5g_cached(h_slice, pc)
@@ -4333,8 +4342,10 @@ fn maybe_rerank_with_neural_with_opts(
 
     let k_cap = if config.enable_1jian_stem2 {
         nn.top_k_rerank().max(24)
+    } else if lm.has_fivegram() {
+        nn.top_k_rerank().min(5)
     } else {
-        nn.top_k_rerank()
+        nn.top_k_rerank().min(8)
     };
     let k = unique_hyps.len().min(k_cap);
     if k < 2 {
@@ -4364,9 +4375,14 @@ fn maybe_rerank_with_neural_with_opts(
     };
 
     let top0_model_score = unique_hyps[0].score - unique_hyps[0].user_score;
-    let max_cand_gap = if config.enable_1jian_stem2 { 10.5 } else { 5.5 };
-    let prune_tail_gap =
-        nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards && top0_unk_cjk.is_empty();
+    let max_cand_gap = if config.enable_1jian_stem2 {
+        10.5
+    } else if lm.has_fivegram() {
+        (18.0 * f64::from(fp.alpha) * (1.0 - f64::from(fp.lambda_s1))).clamp(3.6, 5.5)
+    } else {
+        5.5
+    };
+    let prune_tail_gap = nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards;
     let top0_isolated_2char_w: Option<f32> = if !opts.relax_guards
         && lm.has_fivegram()
         && committed_history.is_empty()

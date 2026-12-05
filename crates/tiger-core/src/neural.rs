@@ -324,6 +324,12 @@ pub struct NeuralScratch {
     scored_nid_mark: Vec<u8>,
     logz_max: Vec<f32>,
     logz_sum: Vec<f32>,
+    kv_model_fp: (usize, usize, usize, usize, usize),
+    kv_root_tokens: Vec<u16>,
+    kv_root_k: Vec<f32>,
+    kv_root_v: Vec<f32>,
+    kv_root_hf: Vec<f32>,
+    kv_root_exact_z: Vec<f32>,
 }
 
 impl NeuralScratch {
@@ -380,6 +386,29 @@ impl NeuralScratch {
         if self.step_lp_cache.len() < max_seq {
             self.step_lp_cache.resize(max_seq, 0.0);
         }
+        let model_fp = (
+            nn.data.as_slice().as_ptr() as usize,
+            nn.data.as_slice().len(),
+            d_model,
+            nn.n_layers,
+            kv_dim,
+        );
+        if self.kv_model_fp != model_fp {
+            self.kv_model_fp = model_fp;
+            self.kv_root_tokens.clear();
+        }
+        if self.kv_root_k.len() < kv_total {
+            self.kv_root_k.resize(kv_total, 0.0);
+        }
+        if self.kv_root_v.len() < kv_total {
+            self.kv_root_v.resize(kv_total, 0.0);
+        }
+        if self.kv_root_hf.len() < hf_total {
+            self.kv_root_hf.resize(hf_total, 0.0);
+        }
+        if self.kv_root_exact_z.len() < max_seq {
+            self.kv_root_exact_z.resize(max_seq, f32::NAN);
+        }
     }
 
     fn ensure_tree_capacity(&mut self, nn: &TinyTransformerLm, m_nodes: usize) {
@@ -422,23 +451,20 @@ impl NeuralScratch {
         if self.tree_log_z.len() < m_nodes {
             self.tree_log_z.resize(m_nodes, f32::NAN);
         }
-        // Packed L1-resident panel buffers:
-        // GEMM M_TILE=32 uses at most 2 x 16-col panels (2 * 256 * 64 B = 32 KB);
-        // exact_log_z packs all m_nodes once into 16/8/4-col panels so tok_emb streams ONCE.
-        let n_p16_logz = (m_nodes / 16) + 1;
-        let x16_need = ((GEMM_M_TILE / 16) * GEMM_K_TILE).max(n_p16_logz * d_model);
+        // Packed L2-resident panel buffers across full `max_cols` so each weight row is
+        // dequantized ONCE across all `m_nodes` and `out_batch` is written ONCE per row.
+        let n_p16_max = (m_nodes / 16) + 1;
+        let x16_need = n_p16_max * max_cols;
         if self.x_pack_16.len() < x16_need {
             self.x_pack_16.resize(x16_need, [0.0; 16]);
         }
-        let x8_need = GEMM_K_TILE.max(d_model);
-        if self.x_pack_8.len() < x8_need {
-            self.x_pack_8.resize(x8_need, [0.0; 8]);
+        if self.x_pack_8.len() < max_cols {
+            self.x_pack_8.resize(max_cols, [0.0; 8]);
         }
-        let x4_need = GEMM_K_TILE.max(d_model);
-        if self.x_pack_4.len() < x4_need {
-            self.x_pack_4.resize(x4_need, [0.0; 4]);
+        if self.x_pack_4.len() < max_cols {
+            self.x_pack_4.resize(max_cols, [0.0; 4]);
         }
-        let w_f32_need = 4 * max_cols.max(GEMM_K_TILE);
+        let w_f32_need = 4 * max_cols;
         if self.w_f32_buf.len() < w_f32_need {
             self.w_f32_buf.resize(w_f32_need, 0.0);
         }
@@ -582,19 +608,18 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-const GEMM_M_TILE: usize = 32;
-const GEMM_G_TILE: usize = 4; // 4 groups = 256 cols; 16-col panel = 16 KB, 32-col tile = 32 KB L1d!
-const GEMM_K_TILE: usize = GEMM_G_TILE * 64;
 const LOGZ_V_CHUNK: usize = 8;
 
 /// Dequantize one Group-64 4-bit affine weight block (`32` packed bytes -> `64` `f32`s)
 /// into de-interleaved layout `[even 32 | odd 32]` for contiguous SIMD stores.
 #[inline(always)]
 fn dequant_u4_g64_deinterleaved(w32: &[u8; 32], scale: f32, min: f32, dst: &mut [f32; 64]) {
-    for i in 0..32 {
-        let b = w32[i];
-        dst[i] = ((b & 0x0F) as f32).mul_add(scale, min);
-        dst[32 + i] = ((b >> 4) as f32).mul_add(scale, min);
+    let (lo_dst, hi_dst) = dst.split_at_mut(32);
+    for (d, &b) in lo_dst.iter_mut().zip(w32.iter()) {
+        *d = (u32::from(b & 0x0F) as f32).mul_add(scale, min);
+    }
+    for (d, &b) in hi_dst.iter_mut().zip(w32.iter()) {
+        *d = (u32::from(b >> 4) as f32).mul_add(scale, min);
     }
 }
 
@@ -1089,98 +1114,72 @@ fn qlinear_matmul_batch(
             debug_assert!(out_batch.len() >= m_nodes * rows);
             let w_all = &data[q8.w_off..q8.w_off + q8.w_len];
 
-            let mut m_base = 0usize;
-            while m_base < m_nodes {
-                let m_len = (m_nodes - m_base).min(GEMM_M_TILE);
-                let mut k_base = 0usize;
-                while k_base < cols {
-                    let k_end = (k_base + GEMM_K_TILE).min(cols);
-                    let k_len = k_end - k_base;
-                    let add_to_out = accumulate || k_base > 0;
-
-                    let mut ml = 0usize;
-                    let mut p16_idx = 0usize;
-                    while ml < m_len {
-                        let rem = m_len - ml;
-                        if rem > 8 {
-                            let p_len = rem.min(16);
-                            pack_x_panel_contiguous::<16>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                p_len,
-                                k_base,
-                                k_end,
-                                &mut x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
-                            );
-                            ml += p_len;
-                            p16_idx += 1;
-                        } else if rem > 4 {
-                            pack_x_panel_contiguous::<8>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                rem,
-                                k_base,
-                                k_end,
-                                &mut x_pack_8[..k_len],
-                            );
-                            ml += rem;
-                        } else {
-                            pack_x_panel_contiguous::<4>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                rem,
-                                k_base,
-                                k_end,
-                                &mut x_pack_4[..k_len],
-                            );
-                            ml += rem;
-                        }
-                    }
-
-                    let mut r = 0usize;
-                    while r + 4 <= rows {
-                        let (w0, rest) = w_f32_buf[..4 * k_len].split_at_mut(k_len);
-                        let (w1, rest) = rest.split_at_mut(k_len);
-                        let (w2, w3) = rest.split_at_mut(k_len);
-                        dequant_i8_row_to_f32(&w_all[r * cols + k_base..r * cols + k_end], q8.scales[r], w0);
-                        dequant_i8_row_to_f32(
-                            &w_all[(r + 1) * cols + k_base..(r + 1) * cols + k_end],
-                            q8.scales[r + 1],
-                            w1,
-                        );
-                        dequant_i8_row_to_f32(
-                            &w_all[(r + 2) * cols + k_base..(r + 2) * cols + k_end],
-                            q8.scales[r + 2],
-                            w2,
-                        );
-                        dequant_i8_row_to_f32(
-                            &w_all[(r + 3) * cols + k_base..(r + 3) * cols + k_end],
-                            q8.scales[r + 3],
-                            w3,
-                        );
-
-                        run_4rows_on_panels(
-                            w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len,
-                            rows, r, out_batch, add_to_out,
-                        );
-                        r += 4;
-                    }
-                    while r < rows {
-                        let w0 = &mut w_f32_buf[..k_len];
-                        dequant_i8_row_to_f32(&w_all[r * cols + k_base..r * cols + k_end], q8.scales[r], w0);
-                        run_1row_on_panels(
-                            w0, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len, rows, r,
-                            out_batch, add_to_out,
-                        );
-                        r += 1;
-                    }
-
-                    k_base = k_end;
+            let mut ml = 0usize;
+            let mut p16_idx = 0usize;
+            while ml < m_nodes {
+                let rem = m_nodes - ml;
+                if rem > 8 {
+                    let p_len = rem.min(16);
+                    pack_x_panel_contiguous::<16>(
+                        x_batch,
+                        cols,
+                        ml,
+                        p_len,
+                        0,
+                        cols,
+                        &mut x_pack_16[p16_idx * cols..(p16_idx + 1) * cols],
+                    );
+                    ml += p_len;
+                    p16_idx += 1;
+                } else if rem > 4 {
+                    pack_x_panel_contiguous::<8>(
+                        x_batch,
+                        cols,
+                        ml,
+                        rem,
+                        0,
+                        cols,
+                        &mut x_pack_8[..cols],
+                    );
+                    ml += rem;
+                } else {
+                    pack_x_panel_contiguous::<4>(
+                        x_batch,
+                        cols,
+                        ml,
+                        rem,
+                        0,
+                        cols,
+                        &mut x_pack_4[..cols],
+                    );
+                    ml += rem;
                 }
-                m_base += m_len;
+            }
+
+            let mut r = 0usize;
+            while r + 4 <= rows {
+                let (w0, rest) = w_f32_buf[..4 * cols].split_at_mut(cols);
+                let (w1, rest) = rest.split_at_mut(cols);
+                let (w2, w3) = rest.split_at_mut(cols);
+                dequant_i8_row_to_f32(&w_all[r * cols..(r + 1) * cols], q8.scales[r], w0);
+                dequant_i8_row_to_f32(&w_all[(r + 1) * cols..(r + 2) * cols], q8.scales[r + 1], w1);
+                dequant_i8_row_to_f32(&w_all[(r + 2) * cols..(r + 3) * cols], q8.scales[r + 2], w2);
+                dequant_i8_row_to_f32(&w_all[(r + 3) * cols..(r + 4) * cols], q8.scales[r + 3], w3);
+
+                run_4rows_on_panels(
+                    w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, cols, 0, m_nodes, rows, r,
+                    out_batch, accumulate,
+                );
+                r += 4;
+            }
+            while r < rows {
+                let w0 = &mut w_f32_buf[..cols];
+                dequant_i8_row_to_f32(&w_all[r * cols..(r + 1) * cols], q8.scales[r], w0);
+                run_1row_on_panels(
+                    w0, x_pack_16, x_pack_8, x_pack_4, cols, 0, m_nodes, rows, r, out_batch,
+                    accumulate,
+                );
+                r += 1;
             }
         }
         QLinear::Int4G64(q4) => {
@@ -1193,135 +1192,117 @@ fn qlinear_matmul_batch(
             let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
             let row_bytes = cols / 2;
 
-            // L1-cache-tiled 4x16/4x8/4x4 FMA3/NEON GEMM:
-            // - M_TILE = 32, G_TILE = 4 (K_TILE = 256) => 16 KB per 16-col panel (L1d-resident).
-            // - 4 rows dequantized once into 4 x 256 f32 (4 KB, L1d-resident) and multiplied
-            //   against all 32 columns with zero bounds checks & zero register spills (~36 GMAC/s).
-            let mut m_base = 0usize;
-            while m_base < m_nodes {
-                let m_len = (m_nodes - m_base).min(GEMM_M_TILE);
-                let mut g_base = 0usize;
-                while g_base < n_groups {
-                    let g_end = (g_base + GEMM_G_TILE).min(n_groups);
-                    let n_g = g_end - g_base;
-                    let k_len = n_g * 64;
-                    let add_to_out = accumulate || g_base > 0;
-
-                    let mut ml = 0usize;
-                    let mut p16_idx = 0usize;
-                    while ml < m_len {
-                        let rem = m_len - ml;
-                        if rem > 8 {
-                            let p_len = rem.min(16);
-                            pack_x_panel_int4::<16>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                p_len,
-                                g_base,
-                                g_end,
-                                &mut x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
-                            );
-                            ml += p_len;
-                            p16_idx += 1;
-                        } else if rem > 4 {
-                            pack_x_panel_int4::<8>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                rem,
-                                g_base,
-                                g_end,
-                                &mut x_pack_8[..k_len],
-                            );
-                            ml += rem;
-                        } else {
-                            pack_x_panel_int4::<4>(
-                                x_batch,
-                                cols,
-                                m_base + ml,
-                                rem,
-                                g_base,
-                                g_end,
-                                &mut x_pack_4[..k_len],
-                            );
-                            ml += rem;
-                        }
-                    }
-
-                    let mut r = 0usize;
-                    while r + 4 <= rows {
-                        let (w0, rest) = w_f32_buf[..4 * k_len].split_at_mut(k_len);
-                        let (w1, rest) = rest.split_at_mut(k_len);
-                        let (w2, w3) = rest.split_at_mut(k_len);
-                        for gl in 0..n_g {
-                            let g = g_base + gl;
-                            let k0 = gl * 64;
-                            dequant_u4_g64_deinterleaved(
-                                w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
-                                    .try_into()
-                                    .unwrap(),
-                                q4.scales[r * n_groups + g],
-                                q4.mins[r * n_groups + g],
-                                (&mut w0[k0..k0 + 64]).try_into().unwrap(),
-                            );
-                            dequant_u4_g64_deinterleaved(
-                                w_all[(r + 1) * row_bytes + g * 32..(r + 1) * row_bytes + (g + 1) * 32]
-                                    .try_into()
-                                    .unwrap(),
-                                q4.scales[(r + 1) * n_groups + g],
-                                q4.mins[(r + 1) * n_groups + g],
-                                (&mut w1[k0..k0 + 64]).try_into().unwrap(),
-                            );
-                            dequant_u4_g64_deinterleaved(
-                                w_all[(r + 2) * row_bytes + g * 32..(r + 2) * row_bytes + (g + 1) * 32]
-                                    .try_into()
-                                    .unwrap(),
-                                q4.scales[(r + 2) * n_groups + g],
-                                q4.mins[(r + 2) * n_groups + g],
-                                (&mut w2[k0..k0 + 64]).try_into().unwrap(),
-                            );
-                            dequant_u4_g64_deinterleaved(
-                                w_all[(r + 3) * row_bytes + g * 32..(r + 3) * row_bytes + (g + 1) * 32]
-                                    .try_into()
-                                    .unwrap(),
-                                q4.scales[(r + 3) * n_groups + g],
-                                q4.mins[(r + 3) * n_groups + g],
-                                (&mut w3[k0..k0 + 64]).try_into().unwrap(),
-                            );
-                        }
-
-                        run_4rows_on_panels(
-                            w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len,
-                            rows, r, out_batch, add_to_out,
-                        );
-                        r += 4;
-                    }
-
-                    while r < rows {
-                        let w0 = &mut w_f32_buf[..k_len];
-                        for gl in 0..n_g {
-                            let g = g_base + gl;
-                            let k0 = gl * 64;
-                            dequant_u4_g64_deinterleaved(
-                                w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
-                                    .try_into()
-                                    .unwrap(),
-                                q4.scales[r * n_groups + g],
-                                q4.mins[r * n_groups + g],
-                                (&mut w0[k0..k0 + 64]).try_into().unwrap(),
-                            );
-                        }
-                        run_1row_on_panels(
-                            w0, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len, rows, r,
-                            out_batch, add_to_out,
-                        );
-                        r += 1;
-                    }
-
-                    g_base = g_end;
+            // Single-pass 4x16/4x8/4x4 FMA3/NEON GEMM:
+            // - Pack all `m_nodes` once across `0..cols` into L2-resident 16/8/4-col panels.
+            // - Dequantize each 4-row weight slab ONCE across all `m_nodes` and write `out_batch`
+            //   ONCE per row (eliminating duplicate weight reads and 2 KB L1d set-conflict stalls).
+            let mut ml = 0usize;
+            let mut p16_idx = 0usize;
+            while ml < m_nodes {
+                let rem = m_nodes - ml;
+                if rem > 8 {
+                    let p_len = rem.min(16);
+                    pack_x_panel_int4::<16>(
+                        x_batch,
+                        cols,
+                        ml,
+                        p_len,
+                        0,
+                        n_groups,
+                        &mut x_pack_16[p16_idx * cols..(p16_idx + 1) * cols],
+                    );
+                    ml += p_len;
+                    p16_idx += 1;
+                } else if rem > 4 {
+                    pack_x_panel_int4::<8>(
+                        x_batch,
+                        cols,
+                        ml,
+                        rem,
+                        0,
+                        n_groups,
+                        &mut x_pack_8[..cols],
+                    );
+                    ml += rem;
+                } else {
+                    pack_x_panel_int4::<4>(
+                        x_batch,
+                        cols,
+                        ml,
+                        rem,
+                        0,
+                        n_groups,
+                        &mut x_pack_4[..cols],
+                    );
+                    ml += rem;
                 }
-                m_base += m_len;
+            }
+
+            let mut r = 0usize;
+            while r + 4 <= rows {
+                let (w0, rest) = w_f32_buf[..4 * cols].split_at_mut(cols);
+                let (w1, rest) = rest.split_at_mut(cols);
+                let (w2, w3) = rest.split_at_mut(cols);
+                for g in 0..n_groups {
+                    let k0 = g * 64;
+                    dequant_u4_g64_deinterleaved(
+                        w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
+                            .try_into()
+                            .unwrap(),
+                        q4.scales[r * n_groups + g],
+                        q4.mins[r * n_groups + g],
+                        (&mut w0[k0..k0 + 64]).try_into().unwrap(),
+                    );
+                    dequant_u4_g64_deinterleaved(
+                        w_all[(r + 1) * row_bytes + g * 32..(r + 1) * row_bytes + (g + 1) * 32]
+                            .try_into()
+                            .unwrap(),
+                        q4.scales[(r + 1) * n_groups + g],
+                        q4.mins[(r + 1) * n_groups + g],
+                        (&mut w1[k0..k0 + 64]).try_into().unwrap(),
+                    );
+                    dequant_u4_g64_deinterleaved(
+                        w_all[(r + 2) * row_bytes + g * 32..(r + 2) * row_bytes + (g + 1) * 32]
+                            .try_into()
+                            .unwrap(),
+                        q4.scales[(r + 2) * n_groups + g],
+                        q4.mins[(r + 2) * n_groups + g],
+                        (&mut w2[k0..k0 + 64]).try_into().unwrap(),
+                    );
+                    dequant_u4_g64_deinterleaved(
+                        w_all[(r + 3) * row_bytes + g * 32..(r + 3) * row_bytes + (g + 1) * 32]
+                            .try_into()
+                            .unwrap(),
+                        q4.scales[(r + 3) * n_groups + g],
+                        q4.mins[(r + 3) * n_groups + g],
+                        (&mut w3[k0..k0 + 64]).try_into().unwrap(),
+                    );
+                }
+
+                run_4rows_on_panels(
+                    w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, cols, 0, m_nodes, rows, r,
+                    out_batch, accumulate,
+                );
+                r += 4;
+            }
+            while r < rows {
+                let w0 = &mut w_f32_buf[..cols];
+                for g in 0..n_groups {
+                    let k0 = g * 64;
+                    dequant_u4_g64_deinterleaved(
+                        w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
+                            .try_into()
+                            .unwrap(),
+                        q4.scales[r * n_groups + g],
+                        q4.mins[r * n_groups + g],
+                        (&mut w0[k0..k0 + 64]).try_into().unwrap(),
+                    );
+                }
+                run_1row_on_panels(
+                    w0, x_pack_16, x_pack_8, x_pack_4, cols, 0, m_nodes, rows, r, out_batch,
+                    accumulate,
+                );
+                r += 1;
             }
         }
     }
@@ -2207,6 +2188,16 @@ impl TinyTransformerLm {
             ));
         }
 
+        // Pre-fault 4 KB mmap PTEs for interactive-sized models (<= 64 MB) at load time
+        // so the first keystroke escalation does not pay synchronous minor page-fault latency.
+        if d.len() <= 64 * 1024 * 1024 {
+            let page_touch = d[weights_offset..weights_end]
+                .iter()
+                .step_by(4096)
+                .fold(0u8, |acc, &b| acc ^ b);
+            std::hint::black_box(page_touch);
+        }
+
         // Precompute split-half RoPE cos/sin tables: [max_seq_len][head_dim / 2].
         let half = head_dim / 2;
         let mut cos_table = Vec::with_capacity(max_seq_len * half);
@@ -2884,11 +2875,14 @@ impl TinyTransformerLm {
         rms_norm(&scratch.x[..d_model], &self.final_norm_w, self.rms_eps, hf_dst);
     }
 
-    /// Evaluate all `m_nodes` of a candidate prefix tree simultaneously, reading each layer's
-    /// quantized weight matrix only once across the entire candidate pool.
+    /// Evaluate `m_nodes` of a candidate prefix tree simultaneously, reusing cached causal KV
+    /// states for `0..reuse_nodes` along the primary root chain and reading each layer's quantized
+    /// weight matrix once across the `m_nodes - reuse_nodes` newly added suffix nodes.
     fn forward_prefix_tree(
         &self,
         m_nodes: usize,
+        reuse_nodes: usize,
+        save_len: usize,
         scratch: &mut NeuralScratch,
         cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
@@ -2907,225 +2901,258 @@ impl TinyTransformerLm {
         let kv_dim = n_kv_heads * head_dim;
         let kv_group = n_heads / n_kv_heads;
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+        let delta_m = m_nodes - reuse_nodes;
 
-        // 1. Dequantize token embeddings for all `m_nodes`.
-        for m in 0..m_nodes {
-            let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
-            let emb_row =
-                &d[self.tok_emb.w_off + tid * d_model..self.tok_emb.w_off + (tid + 1) * d_model];
-            let emb_scale = self.tok_emb.scales[tid];
-            let dst_x = &mut scratch.tree_x[m * d_model..(m + 1) * d_model];
-            for (dst, &wb) in dst_x.iter_mut().zip(emb_row.iter()) {
-                *dst = emb_scale * (wb as i8 as f32);
+        if delta_m > 0 {
+            // 1. Dequantize token embeddings only for newly added `reuse_nodes..m_nodes`.
+            for m in reuse_nodes..m_nodes {
+                let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
+                let emb_row =
+                    &d[self.tok_emb.w_off + tid * d_model..self.tok_emb.w_off + (tid + 1) * d_model];
+                let emb_scale = self.tok_emb.scales[tid];
+                let dst_x = &mut scratch.tree_x[m * d_model..(m + 1) * d_model];
+                for (dst, &wb) in dst_x.iter_mut().zip(emb_row.iter()) {
+                    *dst = emb_scale * (wb as i8 as f32);
+                }
+            }
+
+            let mut anc_buf = [0usize; 512];
+
+            // 2. Batched Transformer layers across `reuse_nodes..m_nodes`.
+            for (l, layer) in self.layers.iter().enumerate() {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return None;
+                }
+                let l_kv_base = l * self.max_seq_len * kv_dim;
+                if reuse_nodes > 0 {
+                    scratch.tree_k[..reuse_nodes * kv_dim].copy_from_slice(
+                        &scratch.kv_root_k[l_kv_base..l_kv_base + reuse_nodes * kv_dim],
+                    );
+                    scratch.tree_v[..reuse_nodes * kv_dim].copy_from_slice(
+                        &scratch.kv_root_v[l_kv_base..l_kv_base + reuse_nodes * kv_dim],
+                    );
+                }
+
+                for m in reuse_nodes..m_nodes {
+                    rms_norm(
+                        &scratch.tree_x[m * d_model..(m + 1) * d_model],
+                        &layer.attn_norm_w,
+                        self.rms_eps,
+                        &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                    );
+                }
+
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_q,
+                    &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model],
+                    delta_m,
+                    &mut scratch.tree_q[reuse_nodes * q_dim..m_nodes * q_dim],
+                    false,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_k,
+                    &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model],
+                    delta_m,
+                    &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim],
+                    false,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_v,
+                    &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model],
+                    delta_m,
+                    &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim],
+                    false,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+
+                for m in reuse_nodes..m_nodes {
+                    let pos = scratch.tree_pos[m];
+                    let q_m = &mut scratch.tree_q[m * q_dim..(m + 1) * q_dim];
+                    if let Some(q_norm_w) = layer.q_norm_w.as_deref() {
+                        for h in 0..n_heads {
+                            rms_norm_in_place(
+                                &mut q_m[h * head_dim..(h + 1) * head_dim],
+                                q_norm_w,
+                                self.rms_eps,
+                            );
+                        }
+                    }
+                    self.apply_rope(q_m, n_heads, pos);
+
+                    let k_m = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
+                    if let Some(k_norm_w) = layer.k_norm_w.as_deref() {
+                        for h in 0..n_kv_heads {
+                            rms_norm_in_place(
+                                &mut k_m[h * head_dim..(h + 1) * head_dim],
+                                k_norm_w,
+                                self.rms_eps,
+                            );
+                        }
+                    }
+                    self.apply_rope(k_m, n_kv_heads, pos);
+                }
+
+                if save_len > reuse_nodes {
+                    scratch.kv_root_k
+                        [l_kv_base + reuse_nodes * kv_dim..l_kv_base + save_len * kv_dim]
+                        .copy_from_slice(&scratch.tree_k[reuse_nodes * kv_dim..save_len * kv_dim]);
+                    scratch.kv_root_v
+                        [l_kv_base + reuse_nodes * kv_dim..l_kv_base + save_len * kv_dim]
+                        .copy_from_slice(&scratch.tree_v[reuse_nodes * kv_dim..save_len * kv_dim]);
+                }
+
+                // Tree causal GQA attention along each new node's exact ancestor path `0..=pos`.
+                for m in reuse_nodes..m_nodes {
+                    let pos = scratch.tree_pos[m];
+                    let mut cur = m;
+                    for t in (0..=pos).rev() {
+                        anc_buf[t] = cur;
+                        cur = scratch.tree_parent[cur];
+                    }
+                    let ancs = &anc_buf[..=pos];
+                    let q_m = &scratch.tree_q[m * q_dim..(m + 1) * q_dim];
+                    let attn_m = &mut scratch.tree_attn[m * q_dim..(m + 1) * q_dim];
+                    let scores = &mut scratch.scores[..=pos];
+
+                    for qh in 0..n_heads {
+                        let kvh = qh / kv_group;
+                        let q_head = &q_m[qh * head_dim..(qh + 1) * head_dim];
+                        let kvh_off = kvh * head_dim;
+
+                        let mut max_s = f32::NEG_INFINITY;
+                        for (s_slot, &anc_id) in scores.iter_mut().zip(ancs.iter()) {
+                            let k_base = anc_id * kv_dim + kvh_off;
+                            let k_head = &scratch.tree_k[k_base..k_base + head_dim];
+                            let s = dot_f32(q_head, k_head) * attn_scale;
+                            *s_slot = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+
+                        let mut sum_exp = 0.0f32;
+                        for s_slot in scores.iter_mut() {
+                            let e = fast_exp_neg_f32(*s_slot - max_s);
+                            *s_slot = e;
+                            sum_exp += e;
+                        }
+                        let inv_sum = 1.0f32 / sum_exp;
+
+                        let out_head = &mut attn_m[qh * head_dim..(qh + 1) * head_dim];
+                        out_head.fill(0.0);
+                        for (&e, &anc_id) in scores.iter().zip(ancs.iter()) {
+                            let w = e * inv_sum;
+                            let v_base = anc_id * kv_dim + kvh_off;
+                            let v_head = &scratch.tree_v[v_base..v_base + head_dim];
+                            for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
+                                *dst = w.mul_add(vv, *dst);
+                            }
+                        }
+                    }
+                }
+
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_o,
+                    &scratch.tree_attn[reuse_nodes * q_dim..m_nodes * q_dim],
+                    delta_m,
+                    &mut scratch.tree_x[reuse_nodes * d_model..m_nodes * d_model],
+                    true,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+
+                for m in reuse_nodes..m_nodes {
+                    rms_norm(
+                        &scratch.tree_x[m * d_model..(m + 1) * d_model],
+                        &layer.ffn_norm_w,
+                        self.rms_eps,
+                        &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                    );
+                }
+
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_gate,
+                    &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model],
+                    delta_m,
+                    &mut scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff],
+                    false,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_up,
+                    &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model],
+                    delta_m,
+                    &mut scratch.tree_up[reuse_nodes * d_ff..m_nodes * d_ff],
+                    false,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
+
+                swiglu_in_place(
+                    &mut scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff],
+                    &scratch.tree_up[reuse_nodes * d_ff..m_nodes * d_ff],
+                );
+
+                qlinear_matmul_batch(
+                    d,
+                    &layer.w_down,
+                    &scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff],
+                    delta_m,
+                    &mut scratch.tree_x[reuse_nodes * d_model..m_nodes * d_model],
+                    true,
+                    &mut scratch.x_pack_16,
+                    &mut scratch.x_pack_8,
+                    &mut scratch.x_pack_4,
+                    &mut scratch.w_f32_buf,
+                );
             }
         }
 
-        let mut anc_buf = [0usize; 512];
-
-        // 2. Batched Transformer layers across all `m_nodes`.
-        for layer in &self.layers {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
-                return None;
-            }
-
-            for m in 0..m_nodes {
-                rms_norm(
-                    &scratch.tree_x[m * d_model..(m + 1) * d_model],
-                    &layer.attn_norm_w,
-                    self.rms_eps,
-                    &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
-                );
-            }
-
-            qlinear_matmul_batch(
-                d,
-                &layer.w_q,
-                &scratch.tree_h[..m_nodes * d_model],
-                m_nodes,
-                &mut scratch.tree_q[..m_nodes * q_dim],
-                false,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-            qlinear_matmul_batch(
-                d,
-                &layer.w_k,
-                &scratch.tree_h[..m_nodes * d_model],
-                m_nodes,
-                &mut scratch.tree_k[..m_nodes * kv_dim],
-                false,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-            qlinear_matmul_batch(
-                d,
-                &layer.w_v,
-                &scratch.tree_h[..m_nodes * d_model],
-                m_nodes,
-                &mut scratch.tree_v[..m_nodes * kv_dim],
-                false,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-
-            for m in 0..m_nodes {
-                let pos = scratch.tree_pos[m];
-                let q_m = &mut scratch.tree_q[m * q_dim..(m + 1) * q_dim];
-                if let Some(q_norm_w) = layer.q_norm_w.as_deref() {
-                    for h in 0..n_heads {
-                        rms_norm_in_place(
-                            &mut q_m[h * head_dim..(h + 1) * head_dim],
-                            q_norm_w,
-                            self.rms_eps,
-                        );
-                    }
-                }
-                self.apply_rope(q_m, n_heads, pos);
-
-                let k_m = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
-                if let Some(k_norm_w) = layer.k_norm_w.as_deref() {
-                    for h in 0..n_kv_heads {
-                        rms_norm_in_place(
-                            &mut k_m[h * head_dim..(h + 1) * head_dim],
-                            k_norm_w,
-                            self.rms_eps,
-                        );
-                    }
-                }
-                self.apply_rope(k_m, n_kv_heads, pos);
-            }
-
-            // Tree causal GQA attention along each node's exact ancestor path `0..=pos`.
-            for m in 0..m_nodes {
-                let pos = scratch.tree_pos[m];
-                let mut cur = m;
-                for t in (0..=pos).rev() {
-                    anc_buf[t] = cur;
-                    cur = scratch.tree_parent[cur];
-                }
-                let ancs = &anc_buf[..=pos];
-                let q_m = &scratch.tree_q[m * q_dim..(m + 1) * q_dim];
-                let attn_m = &mut scratch.tree_attn[m * q_dim..(m + 1) * q_dim];
-                let scores = &mut scratch.scores[..=pos];
-
-                for qh in 0..n_heads {
-                    let kvh = qh / kv_group;
-                    let q_head = &q_m[qh * head_dim..(qh + 1) * head_dim];
-                    let kvh_off = kvh * head_dim;
-
-                    let mut max_s = f32::NEG_INFINITY;
-                    for (s_slot, &anc_id) in scores.iter_mut().zip(ancs.iter()) {
-                        let k_base = anc_id * kv_dim + kvh_off;
-                        let k_head = &scratch.tree_k[k_base..k_base + head_dim];
-                        let s = dot_f32(q_head, k_head) * attn_scale;
-                        *s_slot = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-
-                    let mut sum_exp = 0.0f32;
-                    for s_slot in scores.iter_mut() {
-                        let e = fast_exp_neg_f32(*s_slot - max_s);
-                        *s_slot = e;
-                        sum_exp += e;
-                    }
-                    let inv_sum = 1.0f32 / sum_exp;
-
-                    let out_head = &mut attn_m[qh * head_dim..(qh + 1) * head_dim];
-                    out_head.fill(0.0);
-                    for (&e, &anc_id) in scores.iter().zip(ancs.iter()) {
-                        let w = e * inv_sum;
-                        let v_base = anc_id * kv_dim + kvh_off;
-                        let v_head = &scratch.tree_v[v_base..v_base + head_dim];
-                        for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                            *dst = w.mul_add(vv, *dst);
-                        }
-                    }
-                }
-            }
-
-            qlinear_matmul_batch(
-                d,
-                &layer.w_o,
-                &scratch.tree_attn[..m_nodes * q_dim],
-                m_nodes,
-                &mut scratch.tree_x[..m_nodes * d_model],
-                true,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-
-            for m in 0..m_nodes {
-                rms_norm(
-                    &scratch.tree_x[m * d_model..(m + 1) * d_model],
-                    &layer.ffn_norm_w,
-                    self.rms_eps,
-                    &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
-                );
-            }
-
-            qlinear_matmul_batch(
-                d,
-                &layer.w_gate,
-                &scratch.tree_h[..m_nodes * d_model],
-                m_nodes,
-                &mut scratch.tree_gate[..m_nodes * d_ff],
-                false,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-            qlinear_matmul_batch(
-                d,
-                &layer.w_up,
-                &scratch.tree_h[..m_nodes * d_model],
-                m_nodes,
-                &mut scratch.tree_up[..m_nodes * d_ff],
-                false,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
-
-            swiglu_in_place(
-                &mut scratch.tree_gate[..m_nodes * d_ff],
-                &scratch.tree_up[..m_nodes * d_ff],
-            );
-
-            qlinear_matmul_batch(
-                d,
-                &layer.w_down,
-                &scratch.tree_gate[..m_nodes * d_ff],
-                m_nodes,
-                &mut scratch.tree_x[..m_nodes * d_model],
-                true,
-                &mut scratch.x_pack_16,
-                &mut scratch.x_pack_8,
-                &mut scratch.x_pack_4,
-                &mut scratch.w_f32_buf,
-            );
+        // 3. Final RMSNorm & reset per-node `log_z` cache, updating root KV cache.
+        if reuse_nodes > 0 {
+            scratch.tree_hf[..reuse_nodes * d_model]
+                .copy_from_slice(&scratch.kv_root_hf[..reuse_nodes * d_model]);
         }
-
-        // 3. Final RMSNorm & reset per-node `log_z` cache.
-        for m in 0..m_nodes {
+        for m in reuse_nodes..m_nodes {
             rms_norm(
                 &scratch.tree_x[m * d_model..(m + 1) * d_model],
                 &self.final_norm_w,
                 self.rms_eps,
                 &mut scratch.tree_hf[m * d_model..(m + 1) * d_model],
             );
-            scratch.tree_log_z[m] = f32::NAN;
+        }
+        scratch.tree_log_z[..m_nodes].fill(f32::NAN);
+        if save_len > reuse_nodes {
+            scratch.kv_root_hf[reuse_nodes * d_model..save_len * d_model]
+                .copy_from_slice(&scratch.tree_hf[reuse_nodes * d_model..save_len * d_model]);
+            scratch.kv_root_exact_z[reuse_nodes..save_len].fill(f32::NAN);
+            scratch
+                .kv_root_tokens
+                .extend_from_slice(&scratch.tree_tokens[reuse_nodes..save_len]);
         }
         Some(())
     }
@@ -3291,11 +3318,14 @@ impl TinyTransformerLm {
             return Some(results);
         }
 
-        // Lexicographically sort non-empty sequences to maximize adjacent LCP KV reuse.
+        // Sort candidates prioritizing longest LCP with cross-keystroke `kv_root_tokens`,
+        // then lexicographically to maximize intra-batch prefix-tree node sharing.
         order.sort_by(|&a, &b| {
             let ta = &prepared[a].as_ref().unwrap().tokens;
             let tb = &prepared[b].as_ref().unwrap().tokens;
-            ta.cmp(tb)
+            let la = common_prefix_len(&scratch.kv_root_tokens, &ta[..ta.len() - 1]);
+            let lb = common_prefix_len(&scratch.kv_root_tokens, &tb[..tb.len() - 1]);
+            lb.cmp(&la).then_with(|| ta.cmp(tb))
         });
 
         let exact_from_pos: usize = match exact_mode {
@@ -3343,7 +3373,10 @@ impl TinyTransformerLm {
         }
 
         let m_nodes = scratch.tree_tokens.len();
-        self.forward_prefix_tree(m_nodes, scratch, cancel)?;
+        let save_len = prepared[order[0]].as_ref().unwrap().tokens.len() - 1;
+        let reuse_nodes = common_prefix_len(&scratch.kv_root_tokens, &scratch.tree_tokens[..save_len]);
+        scratch.kv_root_tokens.truncate(reuse_nodes);
+        self.forward_prefix_tree(m_nodes, reuse_nodes, save_len, scratch, cancel)?;
 
         if exact_mode == ExactZMode::AllPositions {
             scratch.scored_nids.clear();
@@ -3357,13 +3390,21 @@ impl TinyTransformerLm {
                 let (node_off, needed_states) = scratch.seq_node_offsets[idx];
                 for p in score_start..needed_states {
                     let nid = scratch.seq_node_ids[node_off + p];
-                    if scratch.scored_nid_mark[nid] == 0 {
+                    if nid < reuse_nodes && scratch.kv_root_exact_z[nid].is_finite() {
+                        scratch.tree_log_z[nid] = scratch.kv_root_exact_z[nid];
+                        scratch.scored_nid_mark[nid] = 1;
+                    } else if scratch.scored_nid_mark[nid] == 0 {
                         scratch.scored_nid_mark[nid] = 1;
                         scratch.scored_nids.push(nid);
                     }
                 }
             }
             self.compute_batched_exact_log_z(scratch, cancel)?;
+            for &nid in &scratch.scored_nids {
+                if nid < save_len {
+                    scratch.kv_root_exact_z[nid] = scratch.tree_log_z[nid];
+                }
+            }
         }
 
         let d_model = self.d_model;
@@ -4774,9 +4815,9 @@ mod tests {
             build_synthetic_tgrnn02(130, 1, 2, 1, 64, 130, flags_i8, 0.0, &extra_tokens, &merges);
         let nn_i8 = TinyTransformerLm::from_bytes(bytes_i8).expect("load i8");
 
-        let mut x16 = vec![[0.0f32; 16]; (GEMM_M_TILE / 16) * GEMM_K_TILE];
-        let mut x8 = vec![[0.0f32; 8]; GEMM_K_TILE];
-        let mut x4 = vec![[0.0f32; 4]; GEMM_K_TILE];
+        let mut x16 = vec![[0.0f32; 16]; 8 * 512];
+        let mut x8 = vec![[0.0f32; 8]; 512];
+        let mut x4 = vec![[0.0f32; 4]; 512];
         let mut w_buf = vec![0.0f32; 4 * 512];
 
         for (label, nn, q_mat) in [
@@ -4789,7 +4830,7 @@ mod tests {
                 QLinear::Int8(q8) => (q8.rows, q8.cols, 1),
             };
             let mut x_gsum = vec![0.0f32; n_groups];
-            for &m_nodes in &[1usize, 3, 4, 5, 8, 9, 16, 17, 32, 37] {
+            for &m_nodes in &[1usize, 3, 4, 5, 8, 9, 16, 17, 32, 37, 64, 69] {
                 let x_batch: Vec<f32> = (0..m_nodes * cols)
                     .map(|i| (((i * 17 + 5) % 101) as f32 - 50.0) * 0.03)
                     .collect();
@@ -4949,6 +4990,30 @@ mod tests {
                     solo.1.to_bits(),
                     "{label} eos_lp solo vs batch mismatch for '{c}'"
                 );
+            }
+
+            // Verify cross-call incremental KV root-chain reuse across growing, backspace,
+            // and SNLM <-> Exact-Z switches matches a cold NeuralScratch bit-for-bit!
+            let mut warm = NeuralScratch::new();
+            for step_cands in [
+                &["我", "我们"][..],
+                &["我们写", "我们用", "我写"][..],
+                &["我们写Rust", "我们写代码", "我们Rust"][..],
+                &["我们写", "我Rust"][..], // backspace / shorter prefix
+                &cands[..],
+            ] {
+                let got_ez =
+                    nn.score_candidates_shared_prefix_exact_z(hist, step_cands, true, &mut warm);
+                let ref_ez = nn.score_candidates_shared_prefix_exact_z(
+                    hist,
+                    step_cands,
+                    true,
+                    &mut NeuralScratch::new(),
+                );
+                for (g, r) in got_ez.iter().zip(ref_ez.iter()) {
+                    assert_eq!(g.0.to_bits(), r.0.to_bits(), "{label} warm exact_z ll mismatch");
+                    assert_eq!(g.1.to_bits(), r.1.to_bits(), "{label} warm exact_z eos mismatch");
+                }
             }
         }
     }

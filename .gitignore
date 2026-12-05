@@ -11,6 +11,7 @@
 /data/*.gguf
 /data/*.tgrnn
 /data/*.tigerdict
+/data/*_report.json
 /platform/windows/target/
 /platform/macos/.build/
 /platform/macos/dist/
@@ -18,3 +19,4 @@
 /benchmarks/external/
 /benchmarks/nbest/
 /benchmarks/history.jsonl
+__pycache__/

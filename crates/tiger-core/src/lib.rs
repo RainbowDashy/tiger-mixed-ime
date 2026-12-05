@@ -94,9 +94,9 @@ impl Engine {
         } else {
             let mut found = None;
             for fname in [
+                "tiger-qwen-bpe-8l.tgrnn",
                 "tiger-qwen3-0.6b-16l.tgrnn",
                 "tiger-qwen3-0.6b-28l.tgrnn",
-                "tiger-qwen-bpe-8l.tgrnn",
                 "tiger-micro-4l.tgrnn",
             ] {
                 let candidate = data_dir.join(fname);
