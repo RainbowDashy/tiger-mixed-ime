@@ -17,6 +17,7 @@ use std::fs;
 use std::path::Path;
 
 pub use compiled::CompiledStats;
+pub use decoder::{WaterfallCaseDiag, WaterfallStage};
 use dict::TigerDict;
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
@@ -28,8 +29,8 @@ use session::encode_sentence_hint_impl;
 use std::sync::Arc;
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
-    CharCodeInfo, CodeBadge, EngineStats, SpanKind, UpsertPhraseRequest, UserStoreSummary,
-    UserSyncImportReport, UserSyncSnapshot,
+    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, SpanKind, UpsertPhraseRequest,
+    UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
 };
 
 pub struct Engine {
@@ -103,6 +104,11 @@ impl Engine {
                 env_f32("TIGER_NEURAL_ALPHA"),
                 env_f32("TIGER_NEURAL_EOS_W"),
                 env_f32("TIGER_NEURAL_GATE"),
+            );
+            nn.override_fusion_params(
+                env_f32("TIGER_NEURAL_LAMBDA"),
+                env_f32("TIGER_NEURAL_GAMMA"),
+                env_f32("TIGER_NEURAL_BO_GATE"),
             );
             if let Ok(ez) = std::env::var("TIGER_NEURAL_EXACT_Z") {
                 let v = ez.trim();
@@ -253,6 +259,17 @@ impl Engine {
         }
     }
 
+    pub fn override_neural_fusion_params(
+        &mut self,
+        lambda_s1: Option<f32>,
+        char_gamma: Option<f32>,
+        backoff_gate_boost: Option<f32>,
+    ) {
+        if let Some(nn) = self.lm.neural.as_mut() {
+            nn.override_fusion_params(lambda_s1, char_gamma, backoff_gate_boost);
+        }
+    }
+
     pub fn user_store_summary(&self) -> UserStoreSummary {
         self.store.summary()
     }
@@ -346,6 +363,90 @@ impl Engine {
 
     pub fn encode_sentence_hint(&self, sentence: &str, enable_stem2: bool) -> String {
         encode_sentence_hint_impl(sentence, enable_stem2, &self.dict, &self.lexicon)
+    }
+
+    /// Perform exact counterfactual stage-by-stage waterfall error attribution for a missed
+    /// sentence (`!is_top1`). Pass `live_session: Some(&session)` when a `Session` was already
+    /// driven over `keystrokes` so its exact `frozen_prefix`, parsed segments, and live pre-rerank
+    /// telemetry are reused without replaying keystrokes.
+    pub fn diagnose_waterfall(
+        &self,
+        keystrokes: &str,
+        alt_cmps: &[String],
+        config: &DecodeConfig,
+        live_session: Option<&Session>,
+    ) -> WaterfallCaseDiag {
+        let norm_alts: Vec<String> = alt_cmps.iter().map(|s| decoder::strip_spaces(s)).collect();
+        let owned_replay;
+        let sess = match live_session {
+            Some(s) => s,
+            None => {
+                owned_replay = session::replay_keystrokes_readonly(self, keystrokes, config);
+                &owned_replay
+            }
+        };
+
+        let committed_prefix = sess.committed_history_str();
+        let segments = sess.parsed_segments();
+        let live_frozen = sess.frozen_prefix_slice();
+        let live_telemetry = sess.step_telemetry_ref();
+
+        let prefix_cmp = decoder::strip_spaces(committed_prefix);
+        let suffix_alts: Vec<String> = if prefix_cmp.is_empty() {
+            norm_alts.clone()
+        } else {
+            norm_alts
+                .iter()
+                .filter_map(|alt| alt.strip_prefix(&prefix_cmp).map(str::to_string))
+                .collect()
+        };
+
+        if !prefix_cmp.is_empty() && suffix_alts.is_empty() {
+            let mut unfrozen_cfg = config.clone();
+            unfrozen_cfg.freeze_horizon_keys = usize::MAX / 2;
+            let unfrozen_sess =
+                session::replay_keystrokes_readonly(self, keystrokes, &unfrozen_cfg);
+            let unfrozen_snap = unfrozen_sess.snapshot(self);
+            let uf_top1 = unfrozen_snap
+                .candidates
+                .first()
+                .map(|c| format!("{}{}", unfrozen_snap.committed_history, c.text))
+                .unwrap_or_else(|| unfrozen_snap.committed_history.clone());
+            if norm_alts.contains(&decoder::strip_spaces(&uf_top1)) {
+                return WaterfallCaseDiag {
+                    stage: WaterfallStage::FreezeLockMiss,
+                    stage1_rank: None,
+                    score_deficit: None,
+                };
+            }
+            return WaterfallCaseDiag {
+                stage: WaterfallStage::ModelRankMiss,
+                stage1_rank: None,
+                score_deficit: None,
+            };
+        }
+
+        if segments.is_empty() {
+            return WaterfallCaseDiag {
+                stage: WaterfallStage::DictOrGateMiss,
+                stage1_rank: None,
+                score_deficit: None,
+            };
+        }
+
+        decoder::diagnose_waterfall_segments(
+            &segments,
+            committed_prefix,
+            live_frozen,
+            live_telemetry,
+            &suffix_alts,
+            config,
+            &self.dict,
+            &self.lexicon,
+            &self.lm,
+            &self.companion,
+            &self.store,
+        )
     }
 }
 
@@ -1305,5 +1406,218 @@ X\tR\t写\t0.9\n\
                 jin_cand.spans[0].user_delta
             );
         }
+    }
+
+    #[test]
+    fn test_waterfall_dict_gate_and_slot_cap_attribution() {
+        // 1a. DictOrGateMiss: 40-char bucket on `ab`, target `龙` is absent from dict,
+        // and 3-letter non-tech English word `cat` is blocked by AppProfile::General gate.
+        let mut yaml = String::from("...\n");
+        let base_cp: u32 = 0x4E00;
+        let mut chars: Vec<char> = Vec::with_capacity(40);
+        for i in 0..40u32 {
+            let ch = char::from_u32(base_cp + i).expect("valid CJK scalar");
+            chars.push(ch);
+            let weight = 1_000_000u64 - (i as u64) * 10_000;
+            yaml.push_str(&format!("{ch}\t{weight}\tab\n"));
+        }
+        yaml.push_str("甲\t500000\tca\n");
+        yaml.push_str("乙\t500000\tcat\n");
+        let en_tsv = "cat\tcat\t-5.0\t0\n";
+        let lm_tsv = "U\t甲\t-4.5\nU\t乙\t-4.5\n";
+        let engine = Engine::from_parts(&yaml, en_tsv, lm_tsv).expect("slot-cap engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+
+        let diag_oov = engine.diagnose_waterfall("ab", &["龙".to_string()], &cfg, None);
+        assert_eq!(diag_oov.stage, WaterfallStage::DictOrGateMiss);
+        assert_eq!(diag_oov.stage1_rank, None);
+
+        let diag_gate = engine.diagnose_waterfall("cat", &["cat".to_string()], &cfg, None);
+        assert_eq!(diag_gate.stage, WaterfallStage::DictOrGateMiss);
+
+        // 1b. SlotCapMiss: char #38 (index 37) exists in active dict on `ab` (unlimited lattice),
+        // but disappears under standard 2-code slot_cap = 36!
+        let target_38 = chars[37].to_string();
+        let diag_slot = engine.diagnose_waterfall("ab", &[target_38], &cfg, None);
+        assert_eq!(diag_slot.stage, WaterfallStage::SlotCapMiss);
+        assert_eq!(diag_slot.stage1_rank, None);
+    }
+
+    #[test]
+    fn test_waterfall_freeze_lock_attribution() {
+        // Construct a 6-key (`aabbcc`) sequence where `[0..2]` freezes to `甲` at key 4 (`aabb`)
+        // under `freeze_horizon_keys = 2`, while late context `cc` makes `乙丙丁` win unfrozen!
+        let yaml = "\
+...\n\
+甲\t2000000\taa\n\
+乙\t500000\taa\n\
+丙\t1000000\tbb\n\
+丁\t1000000\tcc\n\
+";
+        let lm_tsv = "\
+U\t甲\t-3.0\n\
+U\t乙\t-7.5\n\
+U\t丙\t-4.5\n\
+U\t丁\t-4.5\n\
+B\t甲丙\t-1.5\n\
+B\t丙丁\t-2.0\n\
+T\t乙丙丁\t-0.1\n\
+W\t乙丙丁\t18.0\n\
+";
+        let engine = Engine::from_parts(yaml, "", lm_tsv).expect("freeze engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+        cfg.freeze_horizon_keys = 2;
+        cfg.freeze_min_score_gap = 0.0;
+
+        let mut session = Session::new(cfg.clone());
+        let snap = type_str(&mut session, &engine, "aabbcc");
+        assert_eq!(
+            snap.candidates[0].text, "甲丙丁",
+            "expected frozen prefix 甲 to lock live decode"
+        );
+        let (_, _, _, frozen_len) = session.last_step_telemetry();
+        assert!(frozen_len > 0, "expected active frozen prefix");
+
+        let diag = engine.diagnose_waterfall(
+            "aabbcc",
+            &["乙丙丁".to_string()],
+            &cfg,
+            Some(&session),
+        );
+        assert_eq!(diag.stage, WaterfallStage::FreezeLockMiss);
+        assert_eq!(diag.stage1_rank, Some(1));
+    }
+
+    #[test]
+    fn test_waterfall_beam_prune_attribution() {
+        // `aa` has 16 chars (<= 36 so inside capped lattice), `bb` has 1 char `丁`.
+        // Under `beam_width = 1` (clamped internally to 12), char #16 (`c15`, weak unigram -15.0)
+        // is pruned at position 2 during left-to-right `run_beam_dp` before `bb` is expanded!
+        let mut yaml = String::from("...\n");
+        let mut lm_tsv = String::new();
+        let base_cp: u32 = 0x5000;
+        let mut c_chars: Vec<char> = Vec::with_capacity(16);
+        for i in 0..16u32 {
+            let ch = char::from_u32(base_cp + i).expect("valid CJK");
+            c_chars.push(ch);
+            let w = 2_000_000u64 - (i as u64) * 50_000;
+            yaml.push_str(&format!("{ch}\t{w}\taa\n"));
+            let u_lp = if i == 15 { -18.0 } else { -4.0 - (i as f64) * 0.1 };
+            lm_tsv.push_str(&format!("U\t{ch}\t{u_lp:.2}\n"));
+        }
+        yaml.push_str("丁\t1000000\tbb\n");
+        lm_tsv.push_str("U\t丁\t-4.5\n");
+
+        let engine = Engine::from_parts(&yaml, "", &lm_tsv).expect("beam engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+        cfg.beam_width = 1;
+
+        let target = format!("{}丁", c_chars[15]);
+        let diag = engine.diagnose_waterfall("aabb", &[target], &cfg, None);
+        assert_eq!(diag.stage, WaterfallStage::BeamPruneMiss);
+        assert_eq!(diag.stage1_rank, None);
+    }
+
+    #[test]
+    fn test_waterfall_neural_gate_block_flip_regression_and_guard_block() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::{TinyTransformerLm, EN_ID};
+
+        let mut engine = sample_engine();
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+
+        // Baseline Stage-1 gap on `"jr"`: `人` (#1) vs `仅` (#2).
+        let mut base_sess = Session::new(cfg.clone());
+        let base_snap = type_str(&mut base_sess, &engine, "jr");
+        assert_eq!(base_snap.candidates[0].text, "人");
+        assert_eq!(base_snap.candidates[1].text, "仅");
+        let gap = base_snap.candidates[0].score - base_snap.candidates[1].score;
+        assert!(gap > 0.1);
+
+        // 1. NeuralGateBlock: strong neural preference for `仅` blocked by tight `gate_tau`.
+        let cfg_gated = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: (gap * 0.5) as f32,
+            ..SyntheticConfig::default()
+        };
+        let bytes = build_synthetic_tgrnn01(&cfg_gated, &['人', '仅'], &[(6, -8.0), (7, 8.0)], true);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).expect("load gated nn"));
+
+        let mut sess_gated = Session::new(cfg.clone());
+        let snap_gated = type_str(&mut sess_gated, &engine, "jr");
+        assert_eq!(snap_gated.candidates[0].text, "人");
+        let (escalated, s1_top1, s1_gap, _) = sess_gated.last_step_telemetry();
+        assert!(!escalated);
+        assert_eq!(s1_top1, Some("人"));
+        assert!(s1_gap.is_some());
+
+        let diag_gate = engine.diagnose_waterfall("jr", &["仅".to_string()], &cfg, Some(&sess_gated));
+        assert_eq!(diag_gate.stage, WaterfallStage::NeuralGateBlock);
+        assert_eq!(diag_gate.stage1_rank, Some(2));
+
+        // 2. NeuralFlipRegression: widen `gate_tau` so Stage-2 fires and flips `人 -> 仅`!
+        engine.override_neural_params(Some(1.0), Some(0.0), Some((gap + 5.0) as f32));
+        let mut sess_flip = Session::new(cfg.clone());
+        let snap_flip = type_str(&mut sess_flip, &engine, "jr");
+        assert_eq!(snap_flip.candidates[0].text, "仅");
+        let (escalated2, s1_top1_2, _, _) = sess_flip.last_step_telemetry();
+        assert!(escalated2);
+        assert_eq!(s1_top1_2, Some("人"));
+
+        let diag_flip = engine.diagnose_waterfall("jr", &["人".to_string()], &cfg, Some(&sess_flip));
+        assert_eq!(diag_flip.stage, WaterfallStage::NeuralFlipRegression);
+        assert_eq!(diag_flip.stage1_rank, Some(1));
+
+        // 3. NeuralGuardBlock: `AppProfile::General` `en_auto_signature` guard blocks `abef`.
+        let hijack_yaml = "...\n甲\t2000000\tab\n乙\t2000000\tef\n";
+        let hijack_en = "abef\tabef\t-5.5\t1\n";
+        let hijack_lm = "U\t甲\t-4.5\nU\t乙\t-4.5\nB\t甲乙\t-1.2\nW\t甲乙\t1.4\n";
+        let mut g_engine = Engine::from_parts(hijack_yaml, hijack_en, hijack_lm).expect("guard eng");
+        let cfg_nn = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 50.0,
+            ..SyntheticConfig::default()
+        };
+        let g_bytes = build_synthetic_tgrnn01(
+            &cfg_nn,
+            &['甲', '乙'],
+            &[(EN_ID as usize, 25.0), (6, -10.0), (7, -10.0)],
+            true,
+        );
+        g_engine.set_neural(TinyTransformerLm::from_bytes(g_bytes).expect("load guard nn"));
+
+        let mut sess_guard = Session::new(cfg.clone());
+        let snap_guard = type_str(&mut sess_guard, &g_engine, "abef");
+        assert_eq!(snap_guard.candidates[0].text, "甲乙");
+        let diag_guard =
+            g_engine.diagnose_waterfall("abef", &["abef".to_string()], &cfg, Some(&sess_guard));
+        assert_eq!(diag_guard.stage, WaterfallStage::NeuralGuardBlock);
+    }
+
+    #[test]
+    fn test_waterfall_homocode_symmetry_tie() {
+        let yaml = "...\n他\t2260948\tje\n她\t900000\tje\n";
+        let lm_tsv = "U\t他\t-4.2\nU\t她\t-5.5\n";
+        let engine = Engine::from_parts(yaml, "", lm_tsv).expect("homocode engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+
+        let mut sess = Session::new(cfg.clone());
+        let snap = type_str(&mut sess, &engine, "je");
+        assert_eq!(snap.candidates[0].text, "他");
+        assert!(snap.candidates[0].score - snap.candidates[1].score > 0.5);
+
+        let diag = engine.diagnose_waterfall("je", &["她".to_string()], &cfg, Some(&sess));
+        assert_eq!(diag.stage, WaterfallStage::HomocodeSymmetryTie);
+        assert_eq!(diag.stage1_rank, Some(2));
+        assert!(diag.score_deficit.is_some_and(|d| d > 0.5));
     }
 }

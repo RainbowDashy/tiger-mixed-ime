@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tiger_core::{Engine, Session};
+use tiger_core::{Engine, Session, WaterfallStage};
 use tiger_types::{AppProfile, CandidateView, DecodeConfig, KeyAction, SpanKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,12 @@ struct Args {
     neural_path: Option<PathBuf>,
     no_neural: bool,
     neural_alpha: Option<f32>,
+    neural_eos_w: Option<f32>,
     neural_gate: Option<f32>,
+    neural_lambda: Option<f32>,
+    neural_gamma: Option<f32>,
+    neural_bo_gate: Option<f32>,
+    waterfall: bool,
 }
 
 impl Args {
@@ -108,7 +113,12 @@ impl Args {
         let mut neural_path = None;
         let mut no_neural = false;
         let mut neural_alpha = None;
+        let mut neural_eos_w = None;
         let mut neural_gate = None;
+        let mut neural_lambda = None;
+        let mut neural_gamma = None;
+        let mut neural_bo_gate = None;
+        let mut waterfall = false;
 
         let argv: Vec<String> = iter.into_iter().collect();
         let mut i = 0;
@@ -236,6 +246,17 @@ impl Args {
                     }
                     neural_alpha = Some(a);
                 }
+                "--neural-eos-w" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-eos-w requires a float")?;
+                    let e: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-eos-w: {v}"))?;
+                    if !e.is_finite() {
+                        return Err("--neural-eos-w must be finite".to_string());
+                    }
+                    neural_eos_w = Some(e);
+                }
                 "--neural-gate" => {
                     i += 1;
                     let v = argv.get(i).ok_or("--neural-gate requires a float")?;
@@ -247,6 +268,40 @@ impl Args {
                     }
                     neural_gate = Some(g);
                 }
+                "--neural-lambda" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-lambda requires a float")?;
+                    let l: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-lambda: {v}"))?;
+                    if !l.is_finite() {
+                        return Err("--neural-lambda must be finite".to_string());
+                    }
+                    neural_lambda = Some(l);
+                }
+                "--neural-gamma" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-gamma requires a float")?;
+                    let g: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-gamma: {v}"))?;
+                    if !g.is_finite() {
+                        return Err("--neural-gamma must be finite".to_string());
+                    }
+                    neural_gamma = Some(g);
+                }
+                "--neural-bo-gate" => {
+                    i += 1;
+                    let v = argv.get(i).ok_or("--neural-bo-gate requires a float")?;
+                    let b: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --neural-bo-gate: {v}"))?;
+                    if !b.is_finite() {
+                        return Err("--neural-bo-gate must be finite".to_string());
+                    }
+                    neural_bo_gate = Some(b);
+                }
+                "--waterfall" => waterfall = true,
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -283,7 +338,12 @@ impl Args {
             neural_path,
             no_neural,
             neural_alpha,
+            neural_eos_w,
             neural_gate,
+            neural_lambda,
+            neural_gamma,
+            neural_bo_gate,
+            waterfall,
         })
     }
 }
@@ -317,7 +377,12 @@ OPTIONS:
   --neural <path>       Load a TGRNN01 neural reranker binary (sets TIGER_NEURAL_BIN)
   --no-neural           Disable neural reranker (sets TIGER_NEURAL_BIN=/nonexistent)
   --neural-alpha <f32>  Override neural reranker candidate log-prob weight
+  --neural-eos-w <f32>  Override neural reranker <eos> log-prob weight
   --neural-gate <f32>   Override neural reranker Stage-1 margin gate threshold
+  --neural-lambda <f32> Override Stage-1 pure LM interpolation weight lambda_s1 in [0, 1]
+  --neural-gamma <f32>  Override per-CJK-char SNLM length compensation weight
+  --neural-bo-gate <f32> Override 5-gram backoff margin gate boost (nats)
+  --waterfall           Enable stage-by-stage counterfactual waterfall error attribution
   --json                Print full report as JSON
   -h, --help            Show this help message"
     );
@@ -601,6 +666,86 @@ struct ErrorCase {
     actual_top1: String,
     hit_rank: Option<usize>,
     keystrokes: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage1_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score_deficit: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct WaterfallBucketSummary {
+    stage: String,
+    count: usize,
+    share_of_errors_pct: f64,
+    error_rate_pp: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct WaterfallSummary {
+    encode_oov_skipped: usize,
+    evaluated: usize,
+    top1_hits: usize,
+    total_errors: usize,
+    freeze_active_cases: usize,
+    freeze_active_pct: f64,
+    neural_escalated_cases: usize,
+    neural_escalated_pct: f64,
+    neural_rescues: usize,
+    neural_regressions: usize,
+    neural_net_gain: isize,
+    buckets: Vec<WaterfallBucketSummary>,
+}
+
+fn build_waterfall_summary(
+    encode_oov_skipped: usize,
+    evaluated: usize,
+    top1_hits: usize,
+    freeze_active_cases: usize,
+    neural_escalated_cases: usize,
+    neural_rescues: usize,
+    neural_regressions: usize,
+    stage_counts: &BTreeMap<WaterfallStage, usize>,
+) -> WaterfallSummary {
+    let total_errors = evaluated.saturating_sub(top1_hits);
+    let eval_denom = evaluated.max(1) as f64;
+    let err_denom = total_errors.max(1) as f64;
+    let buckets: Vec<WaterfallBucketSummary> = WaterfallStage::ALL
+        .iter()
+        .map(|&stage| {
+            let count = stage_counts.get(&stage).copied().unwrap_or(0);
+            WaterfallBucketSummary {
+                stage: stage.as_str().to_string(),
+                count,
+                share_of_errors_pct: if total_errors > 0 {
+                    (count as f64) * 100.0 / err_denom
+                } else {
+                    0.0
+                },
+                error_rate_pp: (count as f64) * 100.0 / eval_denom,
+            }
+        })
+        .collect();
+    assert_eq!(
+        buckets.iter().map(|b| b.count).sum::<usize>(),
+        total_errors,
+        "waterfall bucket counts must sum to total_errors"
+    );
+    WaterfallSummary {
+        encode_oov_skipped,
+        evaluated,
+        top1_hits,
+        total_errors,
+        freeze_active_cases,
+        freeze_active_pct: (freeze_active_cases as f64) * 100.0 / eval_denom,
+        neural_escalated_cases,
+        neural_escalated_pct: (neural_escalated_cases as f64) * 100.0 / eval_denom,
+        neural_rescues,
+        neural_regressions,
+        neural_net_gain: (neural_rescues as isize) - (neural_regressions as isize),
+        buckets,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -680,6 +825,8 @@ struct SentenceBenchReport {
     sentence_p99_ms: f64,
     by_category: Vec<GroupSummary>,
     by_length: Vec<GroupSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waterfall: Option<WaterfallSummary>,
     errors: Vec<ErrorCase>,
 }
 
@@ -902,6 +1049,47 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
         );
     }
 
+    if let Some(ref wf) = r.waterfall {
+        println!("\n--- Pipeline Waterfall Attribution ---");
+        if wf.freeze_active_cases > 0 {
+            println!(
+                "Freeze Active: {}/{} ({:.2}%)",
+                wf.freeze_active_cases, wf.evaluated, wf.freeze_active_pct
+            );
+        }
+        if r.has_neural {
+            println!(
+                "Neural Stage2: escalated {}/{} ({:.2}%) | rescues={} | regressions={} | net={:+}",
+                wf.neural_escalated_cases,
+                wf.evaluated,
+                wf.neural_escalated_pct,
+                wf.neural_rescues,
+                wf.neural_regressions,
+                wf.neural_net_gain
+            );
+        }
+        println!(
+            "{:<24} {:>6} {:>12} {:>10}",
+            "Stage", "Count", "% of Errors", "Corpus pp"
+        );
+        for b in &wf.buckets {
+            if b.count > 0 {
+                println!(
+                    "{:<24} {:>6} {:>11.2}% {:>9.2}pp",
+                    b.stage, b.count, b.share_of_errors_pct, b.error_rate_pp
+                );
+            }
+        }
+        let err_pp = (wf.total_errors as f64) * 100.0 / (wf.evaluated.max(1) as f64);
+        println!(
+            "{:<24} {:>6} {:>11.2}% {:>9.2}pp",
+            "Total Errors",
+            wf.total_errors,
+            if wf.total_errors > 0 { 100.0 } else { 0.0 },
+            err_pp
+        );
+    }
+
     if show_errors > 0 && !r.errors.is_empty() {
         println!(
             "\n--- Error Analysis (showing {}/{}) ---",
@@ -913,10 +1101,25 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
                 .hit_rank
                 .map(|k| format!("#{k}"))
                 .unwrap_or_else(|| "miss".to_string());
-            println!(
-                "  [{}] (rank: {}) exp={} | got={} | keys={}",
-                e.category, rk, e.expected, e.actual_top1, e.keystrokes
-            );
+            if let Some(ref st) = e.stage {
+                let s1 = e
+                    .stage1_rank
+                    .map(|k| format!("#{k}"))
+                    .unwrap_or_else(|| "miss".to_string());
+                let deficit_str = e
+                    .score_deficit
+                    .map(|d| format!(", Δ={d:.2}"))
+                    .unwrap_or_default();
+                println!(
+                    "  [{}] (rank: {}) [stage={st}, s1={s1}{deficit_str}] exp={} | got={} | keys={}",
+                    e.category, rk, e.expected, e.actual_top1, e.keystrokes
+                );
+            } else {
+                println!(
+                    "  [{}] (rank: {}) exp={} | got={} | keys={}",
+                    e.category, rk, e.expected, e.actual_top1, e.keystrokes
+                );
+            }
         }
     }
 }
@@ -948,7 +1151,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    engine.override_neural_params(args.neural_alpha, None, args.neural_gate);
+    engine.override_neural_params(args.neural_alpha, args.neural_eos_w, args.neural_gate);
+    engine.override_neural_fusion_params(
+        args.neural_lambda,
+        args.neural_gamma,
+        args.neural_bo_gate,
+    );
 
     let mut cases = match load_corpus(&args.corpus_path, args.only_category.as_deref()) {
         Ok(c) if !c.is_empty() => c,
@@ -1032,6 +1240,11 @@ fn main() {
     let mut by_cat: BTreeMap<String, GroupAccum> = BTreeMap::new();
     let mut by_len: BTreeMap<String, GroupAccum> = BTreeMap::new();
     let mut errors: Vec<ErrorCase> = Vec::new();
+    let mut freeze_active_cases = 0usize;
+    let mut neural_escalated_cases = 0usize;
+    let mut neural_rescues = 0usize;
+    let mut neural_regressions = 0usize;
+    let mut stage_counts: BTreeMap<WaterfallStage, usize> = BTreeMap::new();
 
     for case in &cases {
         let norm_alts: Vec<String> = case
@@ -1130,15 +1343,50 @@ fn main() {
         let char_len = target_cmp.chars().count();
         let key_len = keystrokes.chars().count();
 
+        if args.waterfall {
+            let (neural_escalated, stage1_top1_opt, _stage1_gap, frozen_len) =
+                session.last_step_telemetry();
+            if frozen_len > 0 {
+                freeze_active_cases += 1;
+            }
+            if neural_escalated {
+                neural_escalated_cases += 1;
+            }
+            if let Some(s1_text) = stage1_top1_opt {
+                let s1_cmp = strip_spaces(&full_cand_text(s1_text));
+                let s1_hit = alt_cmps.contains(&s1_cmp);
+                if !s1_hit && is_top1 {
+                    neural_rescues += 1;
+                } else if s1_hit && !is_top1 {
+                    neural_regressions += 1;
+                }
+            }
+        }
+
         if is_top1 {
             top1_hits += 1;
         } else {
+            let (stage, stage1_rank, score_deficit) = if args.waterfall {
+                let diag =
+                    engine.diagnose_waterfall(&keystrokes, &alt_cmps, &cfg, Some(&session));
+                *stage_counts.entry(diag.stage).or_insert(0) += 1;
+                (
+                    Some(diag.stage.as_str().to_string()),
+                    diag.stage1_rank,
+                    diag.score_deficit,
+                )
+            } else {
+                (None, None, None)
+            };
             errors.push(ErrorCase {
                 category: case.category.clone(),
                 expected: norm_alts.join("|"),
                 actual_top1: top1_raw,
                 hit_rank,
                 keystrokes: keystrokes.clone(),
+                stage,
+                stage1_rank,
+                score_deficit,
             });
         }
         if is_top1_ci {
@@ -1240,6 +1488,20 @@ fn main() {
             .into_iter()
             .map(|(k, v)| v.finalize(k))
             .collect(),
+        waterfall: if args.waterfall {
+            Some(build_waterfall_summary(
+                skipped_oov,
+                evaluated,
+                top1_hits,
+                freeze_active_cases,
+                neural_escalated_cases,
+                neural_rescues,
+                neural_regressions,
+                &stage_counts,
+            ))
+        } else {
+            None
+        },
         errors,
     };
 
@@ -1347,15 +1609,27 @@ mod tests {
             "/tmp/model.tgrnn".to_string(),
             "--neural-alpha".to_string(),
             "0.42".to_string(),
+            "--neural-eos-w".to_string(),
+            "0.12".to_string(),
             "--neural-gate".to_string(),
             "2.5".to_string(),
+            "--neural-lambda".to_string(),
+            "0.28".to_string(),
+            "--neural-gamma".to_string(),
+            "0.08".to_string(),
+            "--neural-bo-gate".to_string(),
+            "1.6".to_string(),
         ])
         .expect("override top-k and neural flags");
         assert_eq!(a_override.top_k, 8);
         assert_eq!(a_override.neural_path, Some(PathBuf::from("/tmp/model.tgrnn")));
         assert!(!a_override.no_neural);
         assert_eq!(a_override.neural_alpha, Some(0.42));
+        assert_eq!(a_override.neural_eos_w, Some(0.12));
         assert_eq!(a_override.neural_gate, Some(2.5));
+        assert_eq!(a_override.neural_lambda, Some(0.28));
+        assert_eq!(a_override.neural_gamma, Some(0.08));
+        assert_eq!(a_override.neural_bo_gate, Some(1.6));
 
         let a_no_neural = Args::parse_from(vec!["--no-neural".to_string()]).expect("no-neural");
         assert!(a_no_neural.no_neural);
@@ -1423,5 +1697,30 @@ mod tests {
             vec![SpanKind::Primary2, SpanKind::IncompleteTail]
         );
         assert!(((nbest[0].lm_score + nbest[0].channel_score) - nbest[0].total_score).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_waterfall_flag_and_bucket_sum_invariant() {
+        let a_default = Args::parse_from(Vec::<String>::new()).expect("default args");
+        assert!(!a_default.waterfall);
+        let a_wf = Args::parse_from(vec!["--waterfall".to_string()]).expect("waterfall flag");
+        assert!(a_wf.waterfall);
+
+        let mut counts = BTreeMap::new();
+        counts.insert(WaterfallStage::DictOrGateMiss, 2);
+        counts.insert(WaterfallStage::FreezeLockMiss, 1);
+        counts.insert(WaterfallStage::HomocodeSymmetryTie, 3);
+        counts.insert(WaterfallStage::ModelRankMiss, 4);
+
+        let wf = build_waterfall_summary(1, 100, 90, 12, 25, 7, 2, &counts);
+        assert_eq!(wf.total_errors, 10);
+        assert_eq!(wf.buckets.len(), WaterfallStage::ALL.len());
+        assert_eq!(wf.buckets.iter().map(|b| b.count).sum::<usize>(), wf.total_errors);
+        assert_eq!(wf.neural_net_gain, 5);
+        assert!((wf.freeze_active_pct - 12.0).abs() < 1e-9);
+        assert!((wf.neural_escalated_pct - 25.0).abs() < 1e-9);
+
+        let total_share: f64 = wf.buckets.iter().map(|b| b.share_of_errors_pct).sum();
+        assert!((total_share - 100.0).abs() < 1e-9);
     }
 }

@@ -2,7 +2,7 @@
 
 跨平台「虎码二三四码 + 英文混输」整句输入方案核心引擎与可视化调参沙盒（Windows First，纯安全 Rust `#![forbid(unsafe_code)]` 核心）。
 
-参考并融合了 [LeafHW/hufu-ime-rust](https://github.com/LeafHW/hufu-ime-rust) 与 [tyrchen/chime](https://github.com/tyrchen/chime) 的核心思路，完整架构见 [docs/DESIGN.md](docs/DESIGN.md)。
+参考并融合了 [LeafHW/hufu-ime-rust](https://github.com/LeafHW/hufu-ime-rust) 与 [tyrchen/chime](https://github.com/tyrchen/chime) 的核心思路，完整架构见 [docs/DESIGN.md](docs/DESIGN.md)，端到端解码方法论与因果归因见 [docs/METHODOLOGY.md](docs/METHODOLOGY.md)。
 
 ## 核心特性
 
@@ -32,7 +32,7 @@ tiger-mixed-ime/
 │   ├── tiger-core/     # 虎码分层字典、TCSKNM03 五阶/混合双语 LM、双轨束搜索与会话状态机
 │   └── tiger-server/   # 本地零外部框架 HTTP 服务与单文件可视化实打调参沙盒 UI
 ├── data/               # 虎码官方词表、英文技术词库、三阶/词凝聚度基线、拆根与反查表
-├── docs/DESIGN.md      # 完整设计规范与基准报告
+├── docs/               # DESIGN.md（架构规范）、METHODOLOGY.md（解码方法论）、TRAINING.md（训练手册）
 └── tools/              # 数据构建脚本
 ```
 
@@ -50,7 +50,7 @@ cargo run --release -p tiger-server
 
 仓库内置两套评测 CLI（均默认 `NOLEARN`，不污染用户自学习库）：
 
-- `sentence-bench`（[crates/tiger-core/src/bin/sentence-bench.rs](crates/tiger-core/src/bin/sentence-bench.rs)）：整句首选率（Top-1 / Wilson 95% CI）、Hit@5、字准确率（CER）、平均码长与逐键延迟（p50 / p99），支持内置 [benchmarks/sentences_suite.tsv](benchmarks/sentences_suite.tsv) 及外部语料。
+- `sentence-bench`（[crates/tiger-core/src/bin/sentence-bench.rs](crates/tiger-core/src/bin/sentence-bench.rs)）：整句首选率（Top-1 / Wilson 95% CI）、Hit@5、字准确率（CER）、平均码长与逐键延迟（p50 / p99），支持 `--waterfall`（11 阶段因果归因，详见 [docs/METHODOLOGY.md](docs/METHODOLOGY.md)）、内置 [benchmarks/sentences_suite.tsv](benchmarks/sentences_suite.tsv) 及外部语料。
 - `ime-bench`（[crates/tiger-core/src/bin/ime-bench.rs](crates/tiger-core/src/bin/ime-bench.rs)）：冷启动耗时、RSS 内存占用、逐键/上屏微基准与退格编辑流吞吐。
 
 ```bash
@@ -70,14 +70,14 @@ cargo run --release --bin sentence-bench -- \
 cargo run --release --bin ime-bench
 ```
 
-### 当前基准结果（`AppProfile::General`，`NOLEARN`）
+### 当前基准结果（`AppProfile::General`，`NOLEARN`，整句 Top-1 / 括号内为 Hit@5）
 
 | 评测集 | 3-gram (`11 MB`) | 3-gram + `Tiger-Micro-6L` (`+7.94 MB`) | `TGRLM04` (`37.8 MB`) + `Tiger-Micro-6L` | `387 MB` 5-gram + `Tiger-Micro-6L` |
 | :--- | :---: | :---: | :---: | :---: |
-| **Chime Holdout `std`** (`1,010`) | `96.53%` (`99.60%`) | `98.32%` (`99.60%`) | **`98.61%`** (`99.80%`) | **`99.70%`** (`100.00%`) |
-| **Chime Holdout `2code`** (`1,010`) | `71.29%` (`88.91%`) | `79.60%` (`90.00%`) | **`90.79%`** (`97.72%`) | **`95.64%`** (`99.60%`) |
-| **万象语料 `std`** (`399`) | `95.99%` (`100.00%`) | **`98.75%`** (`100.00%`) | `97.99%` (`99.75%`) | `98.25%` (`100.00%`, Stage-1) |
-| **虎符 100 `std`** (`99`) | `91.92%` (`100.00%`) | **`96.97%`** (`100.00%`) | `95.96%` (`100.00%`) | `97.98%` (`100.00%`, Stage-1) |
-| **内置混合套件 `std`** (`91`) | `94.51%` no-case (`98.90%`) | **`97.80%`** (`98.90%` no-case) | **`97.80%`** (`98.90%` no-case) | **`97.80%`** (`98.90%`) |
+| **Chime Holdout `std`** (`1,010`) | `96.53%` (`99.60%`) | `98.51%` (`99.70%`) | **`98.81%`** (`100.00%`) | **`99.70%`** (`100.00%`) |
+| **Chime Holdout `2code`** (`1,010`) | `71.29%` (`88.91%`) | `80.40%` (`90.10%`) | **`90.79%`** (`97.82%`) | **`95.64%`** (`99.60%`) |
+| **万象语料 `std`** (`399`) | `95.99%` (`100.00%`) | **`98.75%`** (`100.00%`) | `98.25%` (`99.75%`) | **`98.75%`** (`100.00%`) |
+| **虎符 100 `std`** (`99`) | `91.92%` (`100.00%`) | **`96.97%`** (`100.00%`) | `95.96%` (`100.00%`) | **`97.98%`** (`100.00%`) |
+| **内置混合套件 `std`** (`91`) | `93.41%` (`98.90%` / `94.51%` no-case) | **`97.80%`** (`98.90%`) | **`97.80%`** (`98.90%`) | **`97.80%`** (`98.90%`) |
 
 > **可选五阶与神经重排模型挂载**：大体积二进制模型均被 `.gitignore` 忽略。完整从零构建、裁剪、量化蒸馏与评测复现流程见 [docs/TRAINING.md](docs/TRAINING.md) 与 [docs/COLAB.md](docs/COLAB.md)（支持 `TIGER_FIVEGRAM_BIN` 挂载 `TGRLM04` `37.8 MB` 或 `TCSKNM03` `387 MB` 五阶模型，及 `TIGER_NEURAL_BIN` 挂载 `TGRNN01` `int8` `Tiger-Micro-4L/6L` 二阶段重排模型）。

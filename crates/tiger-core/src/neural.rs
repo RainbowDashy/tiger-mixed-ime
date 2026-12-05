@@ -213,6 +213,22 @@ impl NeuralScratch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeuralFusionParams {
+    /// Neural candidate log-prob weight (`α = λ · β`).
+    pub alpha: f32,
+    /// Stage-1 pure n-gram interpolation weight `λ ∈ [0.0, 1.0]` (`(1 - λ) · S_lm1`).
+    pub lambda_s1: f32,
+    /// Per-CJK-character SNLM length bias compensation (`γ · |Y|_cjk`).
+    pub char_gamma: f32,
+    /// Neural `<eos>` log-prob weight.
+    pub eos_w: f32,
+    /// Base Stage-1 top-2 margin gate (`Δs_12 < gate_tau`) on full-order n-gram matches.
+    pub gate_tau: f32,
+    /// Additional margin gate allowance (nats) when Stage-1 5-gram backed off on diverging spans.
+    pub backoff_gate_boost: f32,
+}
+
 pub struct TinyTransformerLm {
     data: MmapBytes,
     pub vocab_size: usize,
@@ -235,6 +251,15 @@ pub struct TinyTransformerLm {
     alpha_5g_2code: f32,
     eos_w_5g_2code: f32,
     gate_tau_5g_2code: f32,
+    lambda_3g: f32,
+    gamma_3g: f32,
+    bo_gate_3g: f32,
+    lambda_5g: f32,
+    gamma_5g: f32,
+    bo_gate_5g: f32,
+    lambda_5g_2code: f32,
+    gamma_5g_2code: f32,
+    bo_gate_5g_2code: f32,
     bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>,
     ext_cp2id: HashMap<u32, u16>,
     cos_table: Vec<f32>,
@@ -359,6 +384,12 @@ fn common_prefix_len(a: &[u16], b: &[u16]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExactZMode {
+    Disabled,
+    AllPositions,
+}
+
 struct PreparedSeq {
     tokens: Vec<u16>,
     ctx_len: usize,
@@ -407,6 +438,44 @@ impl TinyTransformerLm {
         }
     }
 
+    #[inline]
+    pub fn active_fusion_params(
+        &self,
+        has_fivegram: bool,
+        is_2code_cruise: bool,
+    ) -> NeuralFusionParams {
+        if has_fivegram {
+            if is_2code_cruise {
+                NeuralFusionParams {
+                    alpha: self.alpha_5g_2code,
+                    lambda_s1: self.lambda_5g_2code,
+                    char_gamma: self.gamma_5g_2code,
+                    eos_w: self.eos_w_5g_2code,
+                    gate_tau: self.gate_tau_5g_2code,
+                    backoff_gate_boost: self.bo_gate_5g_2code,
+                }
+            } else {
+                NeuralFusionParams {
+                    alpha: self.alpha_5g,
+                    lambda_s1: self.lambda_5g,
+                    char_gamma: self.gamma_5g,
+                    eos_w: self.eos_w_5g,
+                    gate_tau: self.gate_tau_5g,
+                    backoff_gate_boost: self.bo_gate_5g,
+                }
+            }
+        } else {
+            NeuralFusionParams {
+                alpha: self.alpha_3g,
+                lambda_s1: self.lambda_3g,
+                char_gamma: self.gamma_3g,
+                eos_w: self.eos_w_3g,
+                gate_tau: self.gate_tau_3g,
+                backoff_gate_boost: self.bo_gate_3g,
+            }
+        }
+    }
+
     pub fn set_exact_log_z(&mut self, exact: bool) {
         self.exact_log_z = exact;
     }
@@ -436,6 +505,30 @@ impl TinyTransformerLm {
             self.gate_tau_3g = g;
             self.gate_tau_5g = g;
             self.gate_tau_5g_2code = g;
+        }
+    }
+
+    pub fn override_fusion_params(
+        &mut self,
+        lambda_s1: Option<f32>,
+        char_gamma: Option<f32>,
+        backoff_gate_boost: Option<f32>,
+    ) {
+        if let Some(l) = lambda_s1.filter(|v| v.is_finite()) {
+            let clamped = l.clamp(0.0, 1.0);
+            self.lambda_3g = clamped;
+            self.lambda_5g = clamped;
+            self.lambda_5g_2code = clamped;
+        }
+        if let Some(g) = char_gamma.filter(|v| v.is_finite()) {
+            self.gamma_3g = g;
+            self.gamma_5g = g;
+            self.gamma_5g_2code = g;
+        }
+        if let Some(b) = backoff_gate_boost.filter(|v| v.is_finite()) {
+            self.bo_gate_3g = b;
+            self.bo_gate_5g = b;
+            self.bo_gate_5g_2code = b;
         }
     }
 
@@ -488,6 +581,15 @@ impl TinyTransformerLm {
         let raw_alpha_5g_2code = rd_f32(d, 120);
         let raw_eos_w_5g_2code = rd_f32(d, 124);
         let raw_gate_tau_5g_2code = rd_f32(d, 128);
+        let h_lam_3g = rd_f32(d, 132);
+        let h_gam_3g = rd_f32(d, 136);
+        let h_bo_3g = rd_f32(d, 140);
+        let h_lam_5g = rd_f32(d, 144);
+        let h_gam_5g = rd_f32(d, 148);
+        let h_bo_5g = rd_f32(d, 152);
+        let h_lam_5g2 = rd_f32(d, 156);
+        let h_gam_5g2 = rd_f32(d, 160);
+        let h_bo_5g2 = rd_f32(d, 164);
 
         if !(6..=65_536).contains(&vocab_size) {
             return Err(format!("Invalid TGRNN01 vocab_size: {vocab_size}"));
@@ -534,6 +636,15 @@ impl TinyTransformerLm {
             ("alpha_5g_2code", raw_alpha_5g_2code),
             ("eos_w_5g_2code", raw_eos_w_5g_2code),
             ("gate_tau_5g_2code", raw_gate_tau_5g_2code),
+            ("lambda_3g", h_lam_3g),
+            ("gamma_3g", h_gam_3g),
+            ("bo_gate_3g", h_bo_3g),
+            ("lambda_5g", h_lam_5g),
+            ("gamma_5g", h_gam_5g),
+            ("bo_gate_5g", h_bo_5g),
+            ("lambda_5g_2code", h_lam_5g2),
+            ("gamma_5g_2code", h_gam_5g2),
+            ("bo_gate_5g_2code", h_bo_5g2),
         ] {
             if !val.is_finite() {
                 return Err(format!("Invalid TGRNN01 non-finite {name}: {val}"));
@@ -545,6 +656,41 @@ impl TinyTransformerLm {
             } else {
                 (raw_alpha_5g_2code, raw_eos_w_5g_2code, raw_gate_tau_5g_2code)
             };
+        let all_fusion_zero = h_lam_3g == 0.0
+            && h_gam_3g == 0.0
+            && h_bo_3g == 0.0
+            && h_lam_5g == 0.0
+            && h_gam_5g == 0.0
+            && h_bo_5g == 0.0
+            && h_lam_5g2 == 0.0
+            && h_gam_5g2 == 0.0
+            && h_bo_5g2 == 0.0;
+        let (
+            (lambda_3g, gamma_3g, bo_gate_3g),
+            (lambda_5g, gamma_5g, bo_gate_5g),
+            (lambda_5g_2code, gamma_5g_2code, bo_gate_5g_2code),
+        ) = if all_fusion_zero {
+            if n_layers >= 2 && d_model >= 64 {
+                (
+                    (0.20, 0.04, 0.00),
+                    (0.15, 0.04, 1.10),
+                    (0.00, 0.00, 0.00),
+                )
+            } else {
+                ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            }
+        } else {
+            let s5g2 = if h_lam_5g2 == 0.0 && h_gam_5g2 == 0.0 && h_bo_5g2 == 0.0 {
+                (h_lam_5g, h_gam_5g, h_bo_5g)
+            } else {
+                (h_lam_5g2, h_gam_5g2, h_bo_5g2)
+            };
+            (
+                (h_lam_3g, h_gam_3g, h_bo_3g),
+                (h_lam_5g, h_gam_5g, h_bo_5g),
+                s5g2,
+            )
+        };
 
         let vocab_end = vocab_offset
             .checked_add(vocab_bytes)
@@ -750,6 +896,15 @@ impl TinyTransformerLm {
             alpha_5g_2code,
             eos_w_5g_2code,
             gate_tau_5g_2code,
+            lambda_3g,
+            gamma_3g,
+            bo_gate_3g,
+            lambda_5g,
+            gamma_5g,
+            bo_gate_5g,
+            lambda_5g_2code,
+            gamma_5g_2code,
+            bo_gate_5g_2code,
             bmp_cp2id,
             ext_cp2id,
             cos_table,
@@ -772,6 +927,21 @@ impl TinyTransformerLm {
         } else {
             self.ext_cp2id.get(&cp).copied().unwrap_or(UNK_ID)
         }
+    }
+
+    #[inline]
+    pub fn contains_unk_cjk(&self, text: &str) -> bool {
+        for ch in text.chars() {
+            let cp = ch as u32;
+            if matches!(
+                cp,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF
+            ) && self.cp_to_id(cp) == UNK_ID
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Tokenize text according to the frozen TGRNN01 tokenization contract:
@@ -944,12 +1114,13 @@ impl TinyTransformerLm {
         h_final: &[f32],
         next_token_id: u16,
         cached_log_z: &mut f32,
+        use_exact_log_z: bool,
     ) -> f64 {
         let raw_logit = self.raw_token_logit(h_final, next_token_id);
         let log_z = if cached_log_z.is_finite() {
             *cached_log_z
         } else {
-            let z = if self.exact_log_z {
+            let z = if use_exact_log_z {
                 self.compute_exact_log_z(h_final)
             } else {
                 dot_f32(&self.snlm_w_z, h_final) + self.snlm_b_z
@@ -1099,7 +1270,12 @@ impl TinyTransformerLm {
             if p + 1 >= prep.ctx_len {
                 let mut z_slot = f32::NAN;
                 let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
-                let lp = self.step_ln_prob_with_cached_z(h_final, prep.tokens[p + 1], &mut z_slot);
+                let lp = self.step_ln_prob_with_cached_z(
+                    h_final,
+                    prep.tokens[p + 1],
+                    &mut z_slot,
+                    self.exact_log_z,
+                );
                 cand_ll += lp;
                 if include_eos && p + 1 == needed_states {
                     eos_lp = lp;
@@ -1133,6 +1309,45 @@ impl TinyTransformerLm {
         committed_history: &str,
         candidates: &[S],
         include_eos: bool,
+        scratch: &mut NeuralScratch,
+    ) -> Vec<(f64, f64)> {
+        let mode = if self.exact_log_z {
+            ExactZMode::AllPositions
+        } else {
+            ExactZMode::Disabled
+        };
+        self.score_candidates_shared_prefix_with_mode(
+            committed_history,
+            candidates,
+            include_eos,
+            mode,
+            scratch,
+        )
+    }
+
+    /// Score a batch of candidates using exact softmax log-Z without mutating `self`.
+    pub fn score_candidates_shared_prefix_exact_z<S: AsRef<str>>(
+        &self,
+        committed_history: &str,
+        candidates: &[S],
+        include_eos: bool,
+        scratch: &mut NeuralScratch,
+    ) -> Vec<(f64, f64)> {
+        self.score_candidates_shared_prefix_with_mode(
+            committed_history,
+            candidates,
+            include_eos,
+            ExactZMode::AllPositions,
+            scratch,
+        )
+    }
+
+    fn score_candidates_shared_prefix_with_mode<S: AsRef<str>>(
+        &self,
+        committed_history: &str,
+        candidates: &[S],
+        include_eos: bool,
+        exact_mode: ExactZMode,
         scratch: &mut NeuralScratch,
     ) -> Vec<(f64, f64)> {
         let n = candidates.len();
@@ -1174,6 +1389,11 @@ impl TinyTransformerLm {
             ta.cmp(tb)
         });
 
+        let exact_from_pos: usize = match exact_mode {
+            ExactZMode::Disabled => usize::MAX,
+            ExactZMode::AllPositions => 0,
+        };
+
         scratch.computed_tokens.clear();
         scratch.scored_next.clear();
         let d_model = self.d_model;
@@ -1196,8 +1416,12 @@ impl TinyTransformerLm {
                 if scratch.scored_next[p] != u32::from(next_tok) {
                     let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
                     let z_slot = &mut scratch.log_z_cache[p];
-                    scratch.step_lp_cache[p] =
-                        self.step_ln_prob_with_cached_z(h_final, next_tok, z_slot);
+                    scratch.step_lp_cache[p] = self.step_ln_prob_with_cached_z(
+                        h_final,
+                        next_tok,
+                        z_slot,
+                        p >= exact_from_pos,
+                    );
                     scratch.scored_next[p] = u32::from(next_tok);
                 }
             }
@@ -1211,8 +1435,12 @@ impl TinyTransformerLm {
                     let next_tok = seq[p + 1];
                     let h_final = &scratch.h_final_cache[p * d_model..(p + 1) * d_model];
                     let z_slot = &mut scratch.log_z_cache[p];
-                    scratch.step_lp_cache[p] =
-                        self.step_ln_prob_with_cached_z(h_final, next_tok, z_slot);
+                    scratch.step_lp_cache[p] = self.step_ln_prob_with_cached_z(
+                        h_final,
+                        next_tok,
+                        z_slot,
+                        p >= exact_from_pos,
+                    );
                     scratch.scored_next.push(u32::from(next_tok));
                 } else {
                     scratch.scored_next.push(UNSCORED_NEXT);
@@ -1909,7 +2137,7 @@ mod tests {
         let h0 = &scratch.h_final_cache[..nn.d_model];
         let mut prob_sum = 0.0f64;
         for tok in 0..(nn.vocab_size as u16) {
-            let lp = nn.step_ln_prob_with_cached_z(h0, tok, &mut z_slot);
+            let lp = nn.step_ln_prob_with_cached_z(h0, tok, &mut z_slot, nn.exact_log_z());
             prob_sum += lp.exp();
         }
         assert!(
@@ -1925,5 +2153,141 @@ mod tests {
             assert_eq!(batch[i].0.to_bits(), solo.0.to_bits());
             assert_eq!(batch[i].1.to_bits(), solo.1.to_bits());
         }
+    }
+
+    #[test]
+    fn test_fusion_params_defaults_header_overrides_and_contains_unk_cjk() {
+        // 1. Tiny synthetic fixture (d_model=16 < 64) defaults all extended fusion fields to 0.0.
+        let cfg_tiny = SyntheticConfig::default();
+        let mut nn_tiny = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
+            &cfg_tiny,
+            &['我', '们', '\u{20000}'],
+            &[],
+            true,
+        ))
+        .expect("tiny synthetic model should load");
+        assert_eq!(
+            nn_tiny.active_fusion_params(false, false),
+            NeuralFusionParams {
+                alpha: 0.35,
+                lambda_s1: 0.0,
+                char_gamma: 0.0,
+                eos_w: 0.15,
+                gate_tau: 3.0,
+                backoff_gate_boost: 0.0,
+            }
+        );
+        assert_eq!(
+            nn_tiny.active_fusion_params(true, false),
+            NeuralFusionParams {
+                alpha: 0.25,
+                lambda_s1: 0.0,
+                char_gamma: 0.0,
+                eos_w: 0.10,
+                gate_tau: 2.0,
+                backoff_gate_boost: 0.0,
+            }
+        );
+        assert_eq!(
+            nn_tiny.active_fusion_params(true, true),
+            NeuralFusionParams {
+                alpha: 0.25,
+                lambda_s1: 0.0,
+                char_gamma: 0.0,
+                eos_w: 0.10,
+                gate_tau: 2.0,
+                backoff_gate_boost: 0.0,
+            }
+        );
+
+        // override_fusion_params clamps lambda_s1 to [0.0, 1.0] and updates all 3 regimes.
+        nn_tiny.override_fusion_params(Some(1.4), Some(0.09), Some(1.25));
+        for (has_5g, cruise) in [(false, false), (true, false), (true, true)] {
+            let fp = nn_tiny.active_fusion_params(has_5g, cruise);
+            assert_eq!(fp.lambda_s1, 1.0);
+            assert_eq!(fp.char_gamma, 0.09);
+            assert_eq!(fp.backoff_gate_boost, 1.25);
+        }
+        nn_tiny.override_fusion_params(Some(-0.2), None, None);
+        assert_eq!(nn_tiny.active_fusion_params(true, false).lambda_s1, 0.0);
+
+        // 2. Production-sized fixture (n_layers >= 2 && d_model >= 64) with zeroed 132..168 gets calibrated defaults.
+        let cfg_prod = SyntheticConfig {
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            d_ff: 64,
+            ..SyntheticConfig::default()
+        };
+        let bytes_prod = build_synthetic_tgrnn01(&cfg_prod, &['我', '们'], &[], true);
+        let nn_prod = TinyTransformerLm::from_bytes(bytes_prod.clone()).expect("prod fixture load");
+        assert_eq!(
+            nn_prod.active_fusion_params(false, false),
+            NeuralFusionParams {
+                alpha: 0.35,
+                lambda_s1: 0.20,
+                char_gamma: 0.04,
+                eos_w: 0.15,
+                gate_tau: 3.0,
+                backoff_gate_boost: 0.00,
+            }
+        );
+        assert_eq!(
+            nn_prod.active_fusion_params(true, false),
+            NeuralFusionParams {
+                alpha: 0.25,
+                lambda_s1: 0.15,
+                char_gamma: 0.04,
+                eos_w: 0.10,
+                gate_tau: 2.0,
+                backoff_gate_boost: 1.10,
+            }
+        );
+        assert_eq!(
+            nn_prod.active_fusion_params(true, true),
+            NeuralFusionParams {
+                alpha: 0.25,
+                lambda_s1: 0.00,
+                char_gamma: 0.00,
+                eos_w: 0.10,
+                gate_tau: 2.0,
+                backoff_gate_boost: 0.00,
+            }
+        );
+
+        // 3. Explicit header bytes 132..168 override defaults; zeroed 5g_2code slot falls back to 5g slot.
+        let mut bytes_hdr = bytes_prod.clone();
+        bytes_hdr[132..136].copy_from_slice(&0.18f32.to_le_bytes());
+        bytes_hdr[136..140].copy_from_slice(&0.04f32.to_le_bytes());
+        bytes_hdr[140..144].copy_from_slice(&0.60f32.to_le_bytes());
+        bytes_hdr[144..148].copy_from_slice(&0.31f32.to_le_bytes());
+        bytes_hdr[148..152].copy_from_slice(&0.07f32.to_le_bytes());
+        bytes_hdr[152..156].copy_from_slice(&1.45f32.to_le_bytes());
+        let nn_hdr = TinyTransformerLm::from_bytes(bytes_hdr.clone()).expect("hdr load");
+        assert_eq!(nn_hdr.active_fusion_params(false, false).lambda_s1, 0.18);
+        assert_eq!(nn_hdr.active_fusion_params(true, false).lambda_s1, 0.31);
+        assert_eq!(nn_hdr.active_fusion_params(true, true).lambda_s1, 0.31);
+        assert_eq!(nn_hdr.active_fusion_params(true, true).backoff_gate_boost, 1.45);
+
+        // Populated 5g_2code slot (bytes 156..168) activates independently.
+        bytes_hdr[156..160].copy_from_slice(&0.35f32.to_le_bytes());
+        bytes_hdr[160..164].copy_from_slice(&0.11f32.to_le_bytes());
+        bytes_hdr[164..168].copy_from_slice(&1.10f32.to_le_bytes());
+        let nn_hdr2 = TinyTransformerLm::from_bytes(bytes_hdr).expect("hdr2 load");
+        assert_eq!(nn_hdr2.active_fusion_params(true, true).lambda_s1, 0.35);
+        assert_eq!(nn_hdr2.active_fusion_params(true, true).char_gamma, 0.11);
+        assert_eq!(nn_hdr2.active_fusion_params(true, true).backoff_gate_boost, 1.10);
+
+        // Non-finite float in 132..168 is rejected cleanly.
+        let mut bad_nan = bytes_prod;
+        bad_nan[144..148].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(bad_nan).is_err());
+
+        // 4. contains_unk_cjk: false for in-vocab CJK (BMP & Ext-B), ASCII, digits, punct; true for unmapped CJK.
+        assert!(!nn_tiny.contains_unk_cjk("我们 Rust 42! \u{20000}"));
+        assert!(nn_tiny.contains_unk_cjk("我们好"));
+        assert!(nn_tiny.contains_unk_cjk("\u{20001}"));
+        assert!(!nn_tiny.contains_unk_cjk("hello-world_123"));
     }
 }

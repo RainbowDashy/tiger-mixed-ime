@@ -124,12 +124,31 @@ impl CharLmMeta {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ZhStepBreakdown {
+    /// Exact total score (`ngram_ln_prob + seg_delta`), identical to `score_zh_5g*` / `score_zh_char`.
+    pub total: f64,
+    /// Pure n-gram conditional log-probability (`base` in 5g, `base_ln` in 3g) without lexical `W` or OOV guard.
+    pub ngram_ln_prob: f64,
+    /// Lexical `W` cohesion / rescue bonus minus OOV guard (`total - ngram_ln_prob`).
+    pub seg_delta: f64,
+    /// Positive lexical compound cohesion `best_w` (`0.0` if no `words_short` compound matched).
+    pub matched_word_w: f64,
+    /// Highest matched n-gram order (`0` for `<unk>`, `1..=5` in 5g; `1..=3` in 3g).
+    pub matched_order: u8,
+    /// Available CJK/BOS history depth queried (`0..=4` in 5g; `0..=2` in 3g).
+    pub hist_depth: u8,
+}
+
 pub struct ZhLm {
     char_meta: HashMap<char, CharLmMeta>,
     has_kn_meta: bool,
     bigrams: HashMap<(char, char), f64>,
     trigrams: HashMap<(char, char, char), f64>,
     words_short: HashMap<[char; 5], f64>,
+    pair_cohesion: HashMap<(char, char), f32>,
+    max_pair_cohesion_first: HashMap<char, f32>,
     x_left: HashMap<char, f64>,
     x_right: HashMap<char, f64>,
     pub fivegram: Option<FivegramLm>,
@@ -272,12 +291,14 @@ impl ZhLm {
         let trigram_count = trigrams.len();
         let phrase_count = words_short.len() + long_word_count;
 
-        Self {
+        let mut lm = Self {
             char_meta,
             has_kn_meta,
             bigrams,
             trigrams,
             words_short,
+            pair_cohesion: HashMap::new(),
+            max_pair_cohesion_first: HashMap::new(),
             x_left,
             x_right,
             fivegram: None,
@@ -285,7 +306,9 @@ impl ZhLm {
             bigram_count,
             trigram_count,
             phrase_count,
-        }
+        };
+        lm.rebuild_pair_cohesion_index();
+        lm
     }
 
     #[allow(dead_code)]
@@ -339,12 +362,14 @@ impl ZhLm {
         let bigram_count = bigrams.len();
         let trigram_count = trigrams.len();
         let phrase_count = phrase_count.max(words_short.len());
-        Self {
+        let mut lm = Self {
             char_meta,
             has_kn_meta,
             bigrams,
             trigrams,
             words_short,
+            pair_cohesion: HashMap::new(),
+            max_pair_cohesion_first: HashMap::new(),
             x_left,
             x_right,
             fivegram: None,
@@ -352,7 +377,49 @@ impl ZhLm {
             bigram_count,
             trigram_count,
             phrase_count,
+        };
+        lm.rebuild_pair_cohesion_index();
+        lm
+    }
+
+    fn rebuild_pair_cohesion_index(&mut self) {
+        self.pair_cohesion.clear();
+        self.max_pair_cohesion_first.clear();
+        for (&key, &w) in &self.words_short {
+            let c0 = key[0];
+            let c1 = key[1];
+            if c0 == '\0' || c1 == '\0' {
+                continue;
+            }
+            let wlen = key.iter().filter(|&&c| c != '\0').count();
+            let eff = if wlen == 2 {
+                w as f32
+            } else {
+                (0.78 * w) as f32
+            };
+            if eff >= 0.80 {
+                let pair_entry = self.pair_cohesion.entry((c0, c1)).or_insert(eff);
+                if eff > *pair_entry {
+                    *pair_entry = eff;
+                }
+                let first_entry = self.max_pair_cohesion_first.entry(c0).or_insert(eff);
+                if eff > *first_entry {
+                    *first_entry = eff;
+                }
+            }
         }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn max_pair_cohesion(&self, c1: char) -> f32 {
+        self.max_pair_cohesion_first.get(&c1).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn pair_cohesion(&self, c1: char, c2: char) -> f32 {
+        self.pair_cohesion.get(&(c1, c2)).copied().unwrap_or(0.0)
     }
 
     pub fn set_fivegram(&mut self, fg: FivegramLm) {
@@ -494,7 +561,7 @@ impl ZhLm {
     }
 
     #[inline]
-    fn finish_score_zh_5g(
+    fn finish_score_zh_5g_detailed(
         &self,
         base: f64,
         matched_order: u8,
@@ -503,7 +570,7 @@ impl ZhLm {
         zh_tail: &[char; 4],
         zh_tail_len: u8,
         apply_oov_guard: bool,
-    ) -> f64 {
+    ) -> ZhStepBreakdown {
         let (rescued, best_w) = self.apply_oov_compound_rescue_with_match(
             base,
             matched_order,
@@ -512,10 +579,18 @@ impl ZhLm {
             zh_tail,
             zh_tail_len,
         );
-        if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
+        let total = if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
             rescued - 4.5
         } else {
             rescued
+        };
+        ZhStepBreakdown {
+            total,
+            ngram_ln_prob: base,
+            seg_delta: total - base,
+            matched_word_w: best_w,
+            matched_order,
+            hist_depth,
         }
     }
 
@@ -531,21 +606,21 @@ impl ZhLm {
     }
 
     #[inline]
-    pub(crate) fn score_zh_5g_with_guard(
+    pub(crate) fn score_zh_5g_detailed(
         &self,
         ch: char,
         h_cps: &[u32],
         zh_tail: &[char; 4],
         zh_tail_len: u8,
         apply_oov_guard: bool,
-    ) -> f64 {
+    ) -> ZhStepBreakdown {
         let (base, matched_order) = if let Some(fg) = &self.fivegram {
             fg.step_ln_prob_with_order(h_cps, ch as u32)
         } else {
             (-8.0, 1)
         };
         let hist_depth = h_cps.len().min(4) as u8;
-        self.finish_score_zh_5g(
+        self.finish_score_zh_5g_detailed(
             base,
             matched_order,
             hist_depth,
@@ -554,6 +629,19 @@ impl ZhLm {
             zh_tail_len,
             apply_oov_guard,
         )
+    }
+
+    #[inline]
+    pub(crate) fn score_zh_5g_with_guard(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+    ) -> f64 {
+        self.score_zh_5g_detailed(ch, h_cps, zh_tail, zh_tail_len, apply_oov_guard)
+            .total
     }
 
     #[inline]
@@ -597,6 +685,30 @@ impl ZhLm {
     }
 
     #[inline]
+    pub(crate) fn score_zh_5g_cached_detailed(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+        cache: &mut FivegramProbCache,
+    ) -> ZhStepBreakdown {
+        let (base, matched_order) =
+            self.step_ln_prob_cached_with_order(h_cps, ch as u32, cache);
+        let hist_depth = h_cps.len().min(4) as u8;
+        self.finish_score_zh_5g_detailed(
+            base,
+            matched_order,
+            hist_depth,
+            ch,
+            zh_tail,
+            zh_tail_len,
+            apply_oov_guard,
+        )
+    }
+
+    #[inline]
     pub(crate) fn score_zh_5g_cached_with_guard(
         &self,
         ch: char,
@@ -606,18 +718,8 @@ impl ZhLm {
         apply_oov_guard: bool,
         cache: &mut FivegramProbCache,
     ) -> f64 {
-        let (base, matched_order) =
-            self.step_ln_prob_cached_with_order(h_cps, ch as u32, cache);
-        let hist_depth = h_cps.len().min(4) as u8;
-        self.finish_score_zh_5g(
-            base,
-            matched_order,
-            hist_depth,
-            ch,
-            zh_tail,
-            zh_tail_len,
-            apply_oov_guard,
-        )
+        self.score_zh_5g_cached_detailed(ch, h_cps, zh_tail, zh_tail_len, apply_oov_guard, cache)
+            .total
     }
 
     #[inline]
@@ -804,6 +906,7 @@ X\tR\t写\t0.9
 
         self.bigram_count = self.bigrams.len();
         self.phrase_count = self.words_short.len() + added_long;
+        self.rebuild_pair_cohesion_index();
     }
 
     #[inline]
@@ -848,10 +951,30 @@ X\tR\t写\t0.9
         zh_tail_len: u8,
         dict: &TigerDict,
     ) -> f64 {
+        self.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict)
+            .total
+    }
+
+    /// Detailed 3-gram scoring breakdown separating pure n-gram log-prob from lexical `W` bonus.
+    pub(crate) fn score_zh_char_detailed(
+        &self,
+        ch: char,
+        prev2: ContextToken,
+        prev1: ContextToken,
+        zh_tail: &[char; 4],
+        zh_tail_len: u8,
+        dict: &TigerDict,
+    ) -> ZhStepBreakdown {
         let m_ch = self.char_lm_meta(ch, dict);
         let u_kn = m_ch.ln_kn_u.exp();
 
-        let (base_ln, matched_ngram) = match prev1 {
+        let hist_depth: u8 = match (prev2, prev1) {
+            (ContextToken::Zh(_), ContextToken::Zh(_)) => 2,
+            (_, ContextToken::Zh(_)) => 1,
+            _ => 0,
+        };
+
+        let (base_ln, matched_order): (f64, u8) = match prev1 {
             ContextToken::Zh(c1) => {
                 let m_c1 = self.char_lm_meta(c1, dict);
                 let bo_u = if self.has_kn_meta {
@@ -864,52 +987,54 @@ X\tR\t写\t0.9
                     if let Some(&ln_t) = self.trigrams.get(&(c0, c1, ch)) {
                         if self.has_kn_meta {
                             let b = self.bigrams.get(&(c1, ch)).copied().unwrap_or(bo_ln).exp();
-                            ((0.88 * ln_t.exp() + 0.11 * b + 0.01 * u_kn).ln(), true)
+                            ((0.88 * ln_t.exp() + 0.11 * b + 0.01 * u_kn).ln(), 3)
                         } else {
                             let b = self
                                 .bigrams
                                 .get(&(c1, ch))
                                 .map(|&v| v.exp())
                                 .unwrap_or(u_kn);
-                            ((0.80 * ln_t.exp() + 0.18 * b + 0.02 * u_kn).ln(), true)
+                            ((0.80 * ln_t.exp() + 0.18 * b + 0.02 * u_kn).ln(), 3)
                         }
                     } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                         if self.has_kn_meta {
-                            ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), true)
+                            ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), 2)
                         } else {
-                            ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), true)
+                            ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), 2)
                         }
                     } else {
-                        (bo_ln, false)
+                        (bo_ln, 1)
                     }
                 } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
                     if self.has_kn_meta {
-                        ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), true)
+                        ((0.98 * ln_b.exp() + 0.02 * u_kn).ln(), 2)
                     } else {
-                        ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), true)
+                        ((0.94 * ln_b.exp() + 0.06 * u_kn).ln(), 2)
                     }
                 } else {
-                    (bo_ln, false)
+                    (bo_ln, 1)
                 }
             }
             ContextToken::En => {
                 // Hybrid skip-bigram across an English span: `[Zh(c0), En] -> Zh(ch)`!
                 if let ContextToken::Zh(c0) = prev2 {
                     if let Some(&ln_b) = self.bigrams.get(&(c0, ch)) {
-                        ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), false)
+                        ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), 1)
                     } else {
-                        (m_ch.ln_kn_u, false)
+                        (m_ch.ln_kn_u, 1)
                     }
                 } else {
-                    (m_ch.ln_kn_u, false)
+                    (m_ch.ln_kn_u, 1)
                 }
             }
-            ContextToken::Bos => (m_ch.ln_bos_bi, false),
+            ContextToken::Bos => (m_ch.ln_bos_bi, 1),
         };
+        let matched_ngram = matched_order >= 2;
 
         // Check 2..=5 char contiguous Chinese word suffixes ending at `ch`.
         let tlen = (zh_tail_len as usize).min(4);
         let mut best_word_bonus = 0.0_f64;
+        let mut raw_best_w_matched = 0.0_f64;
         for prefix_take in 1..=tlen {
             let start = tlen - prefix_take;
             let mut key = ['\0'; 5];
@@ -929,11 +1054,19 @@ X\tR\t写\t0.9
                 };
                 if bonus > best_word_bonus {
                     best_word_bonus = bonus;
+                    raw_best_w_matched = raw_bonus;
                 }
             }
         }
 
-        base_ln + best_word_bonus
+        ZhStepBreakdown {
+            total: base_ln + best_word_bonus,
+            ngram_ln_prob: base_ln,
+            seg_delta: best_word_bonus,
+            matched_word_w: raw_best_w_matched,
+            matched_order,
+            hist_depth,
+        }
     }
 
     /// 3-gram rare-character isolation penalty (mirrors `char_isolation_penalty_5g`).
@@ -1338,5 +1471,159 @@ name: tigress_ci
             lm_legacy.bigrams.contains_key(&('测', '试')),
             "synthetic bigram should be inserted when has_kn_meta is false"
         );
+    }
+
+    #[test]
+    fn test_detailed_step_breakdown_and_pair_cohesion_index() {
+        let mut lm = ZhLm::from_tsv(
+            "\
+U\t写\t-6.0
+U\t文\t-6.5
+U\t件\t-7.0
+U\t木\t-8.0
+B\t文件\t-1.5
+T\t写文件\t-0.7
+W\t文件\t1.80
+W\t写木\t1.20
+W\t轻词\t0.65
+W\t高内聚\t1.90
+",
+        );
+        let dict = TigerDict::from_yaml(
+            "...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n木\tmu\t100\n",
+        )
+        .expect("dict");
+
+        // 1-gram (BOS): matched_order=1, hist_depth=0, seg_delta=0
+        let b1 = lm.score_zh_char_detailed(
+            '件',
+            ContextToken::Bos,
+            ContextToken::Bos,
+            &['\0'; 4],
+            0,
+            &dict,
+        );
+        assert_eq!(b1.matched_order, 1);
+        assert_eq!(b1.hist_depth, 0);
+        assert_eq!(b1.matched_word_w, 0.0);
+        assert_eq!(b1.seg_delta, 0.0);
+        assert!((b1.ngram_ln_prob + b1.seg_delta - b1.total).abs() < 1e-12);
+        assert!(
+            (b1.total
+                - lm.score_zh_char(
+                    '件',
+                    ContextToken::Bos,
+                    ContextToken::Bos,
+                    &['\0'; 4],
+                    0,
+                    &dict,
+                ))
+            .abs()
+                < 1e-12
+        );
+
+        // 2-gram hit: matched_order=2, hist_depth=1, W=1.80
+        let b2 = lm.score_zh_char_detailed(
+            '件',
+            ContextToken::Bos,
+            ContextToken::Zh('文'),
+            &['文', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        assert_eq!(b2.matched_order, 2);
+        assert_eq!(b2.hist_depth, 1);
+        assert!((b2.matched_word_w - 1.80).abs() < 1e-12);
+        assert!((b2.seg_delta - 1.80).abs() < 1e-12);
+        assert!((b2.ngram_ln_prob + b2.seg_delta - b2.total).abs() < 1e-12);
+
+        // 3-gram hit: matched_order=3, hist_depth=2
+        let b3 = lm.score_zh_char_detailed(
+            '件',
+            ContextToken::Zh('写'),
+            ContextToken::Zh('文'),
+            &['写', '文', '\0', '\0'],
+            2,
+            &dict,
+        );
+        assert_eq!(b3.matched_order, 3);
+        assert_eq!(b3.hist_depth, 2);
+        assert!((b3.matched_word_w - 1.80).abs() < 1e-12);
+        assert!((b3.seg_delta - 1.80).abs() < 1e-12);
+        assert!((b3.ngram_ln_prob + b3.seg_delta - b3.total).abs() < 1e-12);
+
+        // Unobserved bigram with W=1.20: matched_order=1, hist_depth=1, raw W=1.20
+        let b_bo = lm.score_zh_char_detailed(
+            '木',
+            ContextToken::Bos,
+            ContextToken::Zh('写'),
+            &['写', '\0', '\0', '\0'],
+            1,
+            &dict,
+        );
+        assert_eq!(b_bo.matched_order, 1);
+        assert_eq!(b_bo.hist_depth, 1);
+        assert!((b_bo.matched_word_w - 1.20).abs() < 1e-12);
+        assert!((b_bo.seg_delta - 1.20).abs() < 1e-12);
+        assert!((b_bo.ngram_ln_prob + b_bo.seg_delta - b_bo.total).abs() < 1e-12);
+
+        // 5-gram detailed breakdown (fallback base=-8.0 + OOV compound rescue)
+        let b5 = lm.score_zh_5g_detailed(
+            '表',
+            &['词' as u32],
+            &['词', '\0', '\0', '\0'],
+            1,
+            true,
+        );
+        assert_eq!(b5.matched_order, 1);
+        assert_eq!(b5.hist_depth, 1);
+        assert!((b5.ngram_ln_prob - (-8.0)).abs() < 1e-12);
+        assert!(b5.matched_word_w >= 2.12 - 1e-12);
+        assert!(b5.seg_delta > 4.5);
+        assert!((b5.ngram_ln_prob + b5.seg_delta - b5.total).abs() < 1e-12);
+        assert!(
+            (b5.total
+                - lm.score_zh_5g_with_guard(
+                    '表',
+                    &['词' as u32],
+                    &['词', '\0', '\0', '\0'],
+                    1,
+                    true,
+                ))
+            .abs()
+                < 1e-12
+        );
+
+        let mut fg_cache = FivegramProbCache::new();
+        let b5_cached = lm.score_zh_5g_cached_detailed(
+            '表',
+            &['词' as u32],
+            &['词', '\0', '\0', '\0'],
+            1,
+            true,
+            &mut fg_cache,
+        );
+        assert_eq!(b5_cached, b5);
+
+        // Pair cohesion index: 2-char curated compound `词表` (2.12), 3-char curated `内存池` vs 2-char `内存` (2.12),
+        // 3-char `内核态` (0.78*2.18), 3-char `高内聚` (0.78*1.90) vs curated `高可用` (0.78*2.18),
+        // and below-threshold `轻词` (0.65 < 0.80 -> excluded).
+        assert!((lm.pair_cohesion('词', '表') - 2.12_f32).abs() < 1e-5);
+        assert!(lm.max_pair_cohesion('词') >= 2.12_f32 - 1e-5);
+        assert!((lm.pair_cohesion('高', '内') - (0.78 * 1.90) as f32).abs() < 1e-5);
+        assert!((lm.pair_cohesion('高', '可') - (0.78 * 2.18) as f32).abs() < 1e-5);
+        assert!((lm.max_pair_cohesion('高') - (0.78 * 2.18) as f32).abs() < 1e-5);
+        // `内存` (2.12) vs `内存池` (0.78 * 2.18 = 1.7004): max is 2.12.
+        assert!((lm.pair_cohesion('内', '存') - 2.12_f32).abs() < 1e-5);
+        // `内核态` (3-char, 2.18) -> 0.78 * 2.18 = 1.7004.
+        assert!((lm.pair_cohesion('内', '核') - (0.78 * 2.18) as f32).abs() < 1e-5);
+        assert_eq!(lm.pair_cohesion('轻', '词'), 0.0);
+        assert_eq!(lm.max_pair_cohesion('轻'), 0.0);
+
+        // Ingesting a RIME phrase dict rebuilds the pair cohesion index.
+        lm.ingest_rime_phrase_dict("---\nname: test\n...\n测算器\t500000\n");
+        let expected_eff = (0.78 * 1.92) as f32;
+        assert!((lm.pair_cohesion('测', '算') - expected_eff).abs() < 1e-4);
+        assert!((lm.max_pair_cohesion('测') - expected_eff).abs() < 1e-4);
     }
 }

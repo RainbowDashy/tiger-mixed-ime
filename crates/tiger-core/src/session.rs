@@ -6,8 +6,8 @@ use tiger_types::{
 };
 
 use crate::decoder::{
-    append_with_pangu, decode_lattice_with_extras, DecodeOutput, ExtraScoringContext,
-    FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
+    append_with_pangu, decode_lattice_with_extras, DecodeOutput, DecodeStepTelemetry,
+    ExtraScoringContext, FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
@@ -84,6 +84,7 @@ pub struct Session {
     punct: SmartPunctuator,
     last_commit_info: Option<LastCommitInfo>,
     neg_feedback_applied: bool,
+    last_step_telemetry: DecodeStepTelemetry,
 }
 
 impl Session {
@@ -110,7 +111,35 @@ impl Session {
             punct: SmartPunctuator::new(),
             last_commit_info: None,
             neg_feedback_applied: false,
+            last_step_telemetry: DecodeStepTelemetry::default(),
         }
+    }
+
+    /// Lightweight zero-overhead telemetry from the most recent decode step:
+    /// `(neural_escalated, stage1_top1_text, stage1_top2_gap, frozen_prefix_len)`.
+    pub fn last_step_telemetry(&self) -> (bool, Option<&str>, Option<f64>, usize) {
+        (
+            self.last_step_telemetry.neural_escalated,
+            self.last_step_telemetry.stage1_top1_text.as_deref(),
+            self.last_step_telemetry.stage1_top2_gap,
+            self.frozen_prefix.len(),
+        )
+    }
+
+    pub(crate) fn parsed_segments(&self) -> Vec<LatticeSegment> {
+        parse_atoms(&self.atoms).segments
+    }
+
+    pub(crate) fn committed_history_str(&self) -> &str {
+        &self.committed_history
+    }
+
+    pub(crate) fn frozen_prefix_slice(&self) -> &[FrozenConstraint] {
+        &self.frozen_prefix
+    }
+
+    pub(crate) fn step_telemetry_ref(&self) -> &DecodeStepTelemetry {
+        &self.last_step_telemetry
     }
 
     pub fn app_id(&self) -> Option<&str> {
@@ -157,6 +186,7 @@ impl Session {
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.last_step_telemetry = DecodeStepTelemetry::default();
         self.page_index = 0;
         self.last_committed = None;
         if clear_history {
@@ -473,6 +503,7 @@ impl Session {
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.last_decode_us = elapsed_us;
         self.frozen_prefix = decoded.updated_frozen.clone();
+        self.last_step_telemetry = decoded.telemetry.clone();
         let mode = resolve_effective_mode(&parsed, &decoded);
 
         let page_size = self.config.page_size.max(1);
@@ -1439,6 +1470,27 @@ impl Session {
     }
 }
 
+/// Feed a raw keystroke sequence through a fresh non-learning `Session` without mutating user store.
+pub(crate) fn replay_keystrokes_readonly(
+    engine: &Engine,
+    keystrokes: &str,
+    config: &DecodeConfig,
+) -> Session {
+    let mut cfg = config.clone();
+    cfg.enable_user_learning = false;
+    let mut session = Session::new(cfg);
+    for ch in keystrokes.chars() {
+        let action = match ch {
+            ' ' => KeyAction::Space,
+            '\n' => KeyAction::Enter,
+            '\u{0008}' | '⌫' => KeyAction::Backspace,
+            c => KeyAction::Char { ch: c },
+        };
+        let _ = session.handle_key(engine, action);
+    }
+    session
+}
+
 /// Deterministically fold self-describing `InputAtom`s into structured lattice segments.
 fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
     let mut segments: Vec<LatticeSegment> = Vec::new();
@@ -2189,6 +2241,7 @@ W\t调用\t2.0\n\
             updated_frozen: Vec::new(),
             active_key_count: 4,
             trailing_cap_active: false,
+            telemetry: DecodeStepTelemetry::default(),
         };
 
         // Select candidate #2 (partial prefix): commits "写", drops `wf`, leaves `jg` ("个") in preedit!

@@ -1,6 +1,6 @@
 # AGENTS.md — `tiger-mixed-ime`
 
-Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings, [docs/TRAINING.md](docs/TRAINING.md) for 5-gram (`TGRLM04` / `TCSKNM03`) and `Tiger-Micro-6L` / `Tiger-Micro-4L` (`TGRNN01`) LM training/distillation/verification runbooks, and [docs/COLAB.md](docs/COLAB.md) for Google Colab GPU/TPU machine selection, XLA static-shape rules, OOM prevention, and execution hygiene.
+Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings, [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for end-to-end decoding pipeline methodology and causal waterfall error attribution, [docs/TRAINING.md](docs/TRAINING.md) for 5-gram (`TGRLM04` / `TCSKNM03`) and `Tiger-Micro-6L` / `Tiger-Micro-4L` (`TGRNN01`) LM training/distillation/verification runbooks, and [docs/COLAB.md](docs/COLAB.md) for Google Colab GPU/TPU machine selection, XLA static-shape rules, OOM prevention, and execution hygiene.
 
 ## Build & Verification
 
@@ -16,7 +16,7 @@ Every crate in `crates/` (except platform FFI shells where needed) enforces `#![
 
 ## Benchmarking Discipline
 
-`Engine::load_from_dir` automatically mounts `data/sentence-fivegram-mobile.bin` (or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-micro-4l.tgrnn` (or `TIGER_NEURAL_BIN`, e.g. `data/tiger-micro-6l.tgrnn`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`, `TIGER_NEURAL_EXACT_Z`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under `--app-profile general` (`NOLEARN` baseline; pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
+`Engine::load_from_dir` automatically mounts `data/sentence-fivegram-mobile.bin` (or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-micro-4l.tgrnn` (or `TIGER_NEURAL_BIN`, e.g. `data/tiger-micro-6l.tgrnn`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`, `TIGER_NEURAL_LAMBDA`, `TIGER_NEURAL_GAMMA`, `TIGER_NEURAL_BO_GATE`, `TIGER_NEURAL_EXACT_Z`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under `--app-profile general` (`NOLEARN` baseline; pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
 
 ```bash
 # Fetch external corpora into gitignored benchmarks/external/
@@ -43,17 +43,18 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sen
 cargo run --release --bin ime-bench
 ```
 
-* Use `--record benchmarks/history.jsonl --tag <label>` to log comparable runs (`sentence-bench` supports `alt1|alt2` pipe alternatives in expected columns, plus `--dump-nbest`, `--neural-alpha`, and `--neural-gate`).
+* Use `--record benchmarks/history.jsonl --tag <label>` to log comparable runs (`sentence-bench` supports `alt1|alt2` pipe alternatives in expected columns, plus `--dump-nbest`, `--neural-alpha`, `--neural-eos-w`, `--neural-gate`, `--neural-lambda`, `--neural-gamma`, and `--neural-bo-gate`).
+* Pass `--waterfall` (optionally with `--json`) on `sentence-bench` to decompose `1 - Top1` into the 11 mutually exclusive causal pipeline stages (`Encode_OOV` through `HomocodeSymmetryTie` / `ModelRankMiss`; see [docs/METHODOLOGY.md](docs/METHODOLOGY.md)) — never tune a downstream stage to mask an upstream miss or `HomocodeSymmetryTie`.
 * Model artifacts (gitignored; see [docs/TRAINING.md](docs/TRAINING.md) to reproduce from scratch):
-  * `data/tiger-fivegram-trie35m.bin` (`37.79 MB`, `TGRLM04` Reverse-History Context Trie, `16,500` vocab, `2.25M` 4+5-grams, `2.5×` faster `p50` lookup than `TCSKNM03` v2) and `data/tiger-micro-6l.tgrnn` (`7.94 MB`, `TGRNN01` `int8` `6L` `d=256` GQA + SNLM with bytes `120..132` `5g_2code` calibration slot).
+  * `data/tiger-fivegram-trie35m.bin` (`37.79 MB`, `TGRLM04` Reverse-History Context Trie, `16,500` vocab, `2.25M` 4+5-grams, `2.5×` faster `p50` lookup than `TCSKNM03` v2) and `data/tiger-micro-6l.tgrnn` (`7.94 MB`, `TGRNN01` `int8` `6L` `d=256` GQA + SNLM with bytes `120..132` `5g_2code` slot and bytes `132..168` orthogonal fusion + backoff-gate calibration).
   * `data/tiger-fivegram-prune25m.bin` (`26.53 MB`, `TCSKNM03` v2 `qbytes=1`) and `data/tiger-micro-4l.tgrnn` (`3.83 MB`, `TGRNN01` `int8` `4L` `d=160` GQA + SNLM).
   * `data/sentence-fivegram-mobile.bin` (`~387 MB`, `TCSKNM03` v1) from `viui798/viui-tiger-sentense` release `v0.3.28` (nested directory prefix inside release zip).
 * Current `AppProfile::General` (`NOLEARN`) reference baselines (full matrix in [docs/TRAINING.md](docs/TRAINING.md)):
-  * **Built-in 3-gram (`11 MB`):** Chime `96.53%` (`71.29%` `2code`), Wanxiang `95.99%` (`100%` Hit@5), Hufu 100 `91.92%` (`100%` Hit@5), Built-in `94.51%` no-case; `p50 ~0.29–0.39 ms`.
-  * **3-gram + `Tiger-Micro-4L` (`+3.83 MB`):** Chime `97.72%` (`75.15%` `2code`), Wanxiang `96.99%` (`100%` Hit@5), Hufu 100 `94.95%` (`100%` Hit@5), Built-in `95.60%`; `p50 ~0.34–0.39 ms`.
-  * **3-gram + `Tiger-Micro-6L` (`+7.94 MB`):** Chime **`98.32%`** (`79.60%` `2code`), Wanxiang **`98.75%`** (`100%` Hit@5 — beats `387 MB` 5-gram), Hufu 100 **`96.97%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.39–0.56 ms`.
-  * **`TGRLM04` Trie 5-gram (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`98.61%`** (`99.80%` Hit@5), Chime `2code` **`90.79%`** (`97.72%` Hit@5, `98.02%` Hit@16, `98.79%` char acc; `+19.50pp` over 3-gram baseline), Wanxiang **`97.99%`** (`99.75%` Hit@5), Hufu 100 **`95.96%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.47–0.60 ms` (`~1.4–2.0 ms` on `2code`).
-  * **Legacy `387 MB` 5-gram + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`99.70%`** (`1007/1010`, `100%` Hit@5, `99.96%` char acc), Chime `2code` **`95.64%`** (`99.60%` Hit@5; un-reranked `387 MB` 5-gram: Wanxiang `98.25%`, Hufu 100 `97.98%`, Built-in `97.80%`; `p50 ~1.6–2.9 ms`).
+  * **Built-in 3-gram (`11 MB`):** Chime `96.53%` (`99.60%` Hit@5; `71.29%` `2code`), Wanxiang `95.99%` (`100%` Hit@5), Hufu 100 `91.92%` (`100%` Hit@5), Built-in `93.41%` (`94.51%` no-case); `p50 ~0.31–0.41 ms`.
+  * **3-gram + `Tiger-Micro-4L` (`+3.83 MB`):** Chime **`98.42%`** (`994/1010`, `99.70%` Hit@5; `76.63%` `2code`), Wanxiang **`97.49%`** (`100%` Hit@5), Hufu 100 **`97.98%`** (`100%` Hit@5), Built-in **`96.70%`**; `p50 ~0.43–0.83 ms`.
+  * **3-gram + `Tiger-Micro-6L` (`+7.94 MB`):** Chime **`98.51%`** (`995/1010`, `99.70%` Hit@5; **`80.40%`** `2code`), Wanxiang **`98.75%`** (`100%` Hit@5), Hufu 100 **`96.97%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.44–0.95 ms`.
+  * **`TGRLM04` Trie 5-gram (`37.79 MB`) + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`98.81%`** (`998/1010`, **`100.00%` Hit@5**), Chime `2code` **`90.79%`** (`917/1010`, **`97.82%` Hit@5**, `98.79%` char acc; `+19.50pp` over 3-gram baseline), Wanxiang **`98.25%`** (`99.75%` Hit@5), Hufu 100 **`95.96%`** (`100%` Hit@5), Built-in **`97.80%`** (`98.90%` no-case); `p50 ~0.55–0.74 ms` (`~2.37 ms` on `2code`).
+  * **Legacy `387 MB` 5-gram + `Tiger-Micro-6L` (`7.94 MB`):** Chime **`99.70%`** (`1007/1010`, `100%` Hit@5, `99.96%` char acc), Chime `2code` **`95.64%`** (`966/1010`, `99.60%` Hit@5), Wanxiang **`98.75%`** (`100%` Hit@5), Hufu 100 **`97.98%`** (`100%` Hit@5); `p50 ~1.78–2.49 ms`.
 
 ### Do Not Tune Against the Bayes Error Floor
 
@@ -81,7 +82,7 @@ cargo run --release --bin ime-bench
    * Any `tier_delta` edit on derived prefixes must be verified on **both** 3-gram and 5-gram suites, as 5-gram log-prob scales are sensitive to tier offsets.
 4. **Beam Markov state & freeze-horizon safety ([decoder.rs](crates/tiger-core/src/decoder.rs)):**
    * `prune_nodes_into` must key 5-gram state diversity on all 4 `fg_hist` codepoints so 4-character bridges (`V + 了 + 一 + 个`) do not merge distinct prefixes prematurely.
-   * Require prefix unanimity across **both** Stage-1 and Stage-2 candidate sets when neural reranking is mounted, so mid-sentence `<eos>` reranking never prematurely freezes prefixes.
+   * Require prefix unanimity across **both** `untruncated_stage1_frozen` (computed over all `scored_finals` before Top-K truncation) and post-Stage-2 `collect_unanimous_frozen` when neural reranking is mounted, so mid-sentence `<eos>` reranking or Top-K truncation never prematurely freezes prefixes.
    * Never freeze `EngAuto`, `EngTypo`, or a hypothesis ending in `SpanKind::IncompleteTail`, so backward disambiguation can still repair ZH/EN and partial-code boundaries.
 
 ## Multi-Agent Changes
