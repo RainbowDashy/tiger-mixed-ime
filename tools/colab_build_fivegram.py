@@ -1057,8 +1057,12 @@ def parse_arpa_to_numpy(
         if len(k) <= 1:
             return k, p, b
         if not bool(np.all(k[:-1] <= k[1:])):
-            idx = np.argsort(k, kind="mergesort")
-            return k[idx], p[idx], b[idx]
+            idx = np.argsort(k, kind="quicksort")
+            k = k[idx]
+            p = p[idx]
+            b = b[idx]
+            del idx
+            return k, p, b
         return k, p, b
 
     k2, p2, b2 = sort_order_234(k2, p2, b2)
@@ -1072,7 +1076,10 @@ def parse_arpa_to_numpy(
         )
         if not is_sorted:
             idx = np.lexsort((w5, h5))
-            h5, w5, p5 = h5[idx], w5[idx], p5[idx]
+            h5 = h5[idx]
+            w5 = w5[idx]
+            p5 = p5[idx]
+            del idx
 
     elapsed = time.perf_counter() - t0
     print(
@@ -1444,15 +1451,6 @@ def prune_and_renormalize(
     p1_mass = prob1.astype(np.float64).copy()
     p1_mass[BOS_ID] = max(float(prob1[EOS_ID]), -1.5)
 
-    # Order 2 joint mass & utility
-    c2_ctx = (k2 >> np.uint64(16)).astype(np.int64)
-    c2_tgt = (k2 & np.uint64(0xFFFF)).astype(np.int64)
-    joint2_log10 = p1_mass[c2_ctx] + p2.astype(np.float64)
-    disc2 = np.abs(p2.astype(np.float64) - (bow1[c2_ctx].astype(np.float64) + prob1[c2_tgt].astype(np.float64)))
-    boost2 = edge_boost(c2_ctx, c2_tgt, high_order=False).astype(np.float64)
-    # Utility = P(h, w)^alpha * |log10 P_full - log10 P_bo|^beta * boost / order_cost
-    util2 = np.power(10.0, prob_alpha * joint2_log10) * np.power(disc2, disc_beta) * boost2 / order_costs[0]
-
     # Unpruned lookup tables for fast exact backoff discrepancy on orders 3..5
     # For unpruned ARPA, bow of context h of length o-1 is stored on order-(o-1) entry h!
     def build_unpruned_tables() -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
@@ -1464,58 +1462,91 @@ def prune_and_renormalize(
         }
 
     unpruned_tables = build_unpruned_tables()
+    UTIL_CHUNK = 8_000_000
 
-    # Order 3 joint mass & utility
-    c3_ctx = k3 >> np.uint64(16)
-    c3_prev = (c3_ctx & np.uint64(0xFFFF)).astype(np.int64)
-    c3_tgt = (k3 & np.uint64(0xFFFF)).astype(np.int64)
-    c3_ctx_j2, _ = _lookup_sorted_u64(k2, joint2_log10.astype(np.float32), c3_ctx, default=-12.0)
-    joint3_log10 = c3_ctx_j2.astype(np.float64) + p3.astype(np.float64)
-    c3_ctx_bow, _ = _lookup_sorted_u64(k2, b2, c3_ctx, default=0.0)
-    c3_bo_p = eval_backoff_log10_vec(2, c3_prev.astype(np.uint64), c3_tgt.astype(np.uint64), prob1, unpruned_tables)
-    disc3 = np.abs(p3.astype(np.float64) - (c3_ctx_bow.astype(np.float64) + c3_bo_p.astype(np.float64)))
-    boost3 = edge_boost(c3_prev, c3_tgt, high_order=True).astype(np.float64)
-    util3 = np.power(10.0, prob_alpha * joint3_log10) * np.power(disc3, disc_beta) * boost3 / order_costs[1]
+    # Order 2 joint mass & utility
+    c2_ctx = (k2 >> np.uint64(16)).astype(np.int64)
+    c2_tgt = (k2 & np.uint64(0xFFFF)).astype(np.int64)
+    joint2_f64 = p1_mass[c2_ctx] + p2.astype(np.float64)
+    disc2 = np.abs(p2.astype(np.float64) - (bow1[c2_ctx].astype(np.float64) + prob1[c2_tgt].astype(np.float64)))
+    boost2 = edge_boost(c2_ctx, c2_tgt, high_order=False).astype(np.float64)
+    # Utility = P(h, w)^alpha * |log10 P_full - log10 P_bo|^beta * boost / order_cost
+    util2 = (
+        np.power(10.0, prob_alpha * joint2_f64) * np.power(disc2, disc_beta) * boost2 / order_costs[0]
+    ).astype(np.float32)
+    joint2_f32 = joint2_f64.astype(np.float32)
+    del c2_ctx, c2_tgt, joint2_f64, disc2, boost2
 
-    # Order 4 joint mass & utility
-    c4_ctx = k4 >> np.uint64(16)
-    c4_prev = (c4_ctx & np.uint64(0xFFFF)).astype(np.int64)
-    c4_tgt = (k4 & np.uint64(0xFFFF)).astype(np.int64)
-    c4_ctx_j3, _ = _lookup_sorted_u64(k3, joint3_log10.astype(np.float32), c4_ctx, default=-14.0)
-    joint4_log10 = c4_ctx_j3.astype(np.float64) + p4.astype(np.float64)
-    c4_ctx_bow, _ = _lookup_sorted_u64(k3, b3, c4_ctx, default=0.0)
-    c4_bo_ctx = c4_ctx & np.uint64(0xFFFFFFFF)
-    c4_bo_p = eval_backoff_log10_vec(3, c4_bo_ctx, c4_tgt.astype(np.uint64), prob1, unpruned_tables)
-    disc4 = np.abs(p4.astype(np.float64) - (c4_ctx_bow.astype(np.float64) + c4_bo_p.astype(np.float64)))
-    boost4 = edge_boost(c4_prev, c4_tgt, high_order=True).astype(np.float64)
-    util4 = np.power(10.0, prob_alpha * joint4_log10) * np.power(disc4, disc_beta) * boost4 / order_costs[2]
+    # Order 3 joint mass & utility (chunked to keep peak RAM low on 100M-300M ARPA models)
+    util3 = np.empty(len(k3), dtype=np.float32)
+    joint3_f32 = np.empty(len(k3), dtype=np.float32)
+    for st in range(0, len(k3), UTIL_CHUNK):
+        en = min(st + UTIL_CHUNK, len(k3))
+        sl_k = k3[st:en]
+        sl_p = p3[st:en].astype(np.float64)
+        ctx = sl_k >> np.uint64(16)
+        prev = (ctx & np.uint64(0xFFFF)).astype(np.int64)
+        tgt = (sl_k & np.uint64(0xFFFF)).astype(np.int64)
+        ctx_j, _ = _lookup_sorted_u64(k2, joint2_f32, ctx, default=-12.0)
+        j_f64 = ctx_j.astype(np.float64) + sl_p
+        joint3_f32[st:en] = j_f64.astype(np.float32)
+        ctx_bow, _ = _lookup_sorted_u64(k2, b2, ctx, default=0.0)
+        bo_p = eval_backoff_log10_vec(2, prev.astype(np.uint64), tgt.astype(np.uint64), prob1, unpruned_tables)
+        disc = np.abs(sl_p - (ctx_bow.astype(np.float64) + bo_p.astype(np.float64)))
+        boost = edge_boost(prev, tgt, high_order=True).astype(np.float64)
+        util3[st:en] = (
+            np.power(10.0, prob_alpha * j_f64) * np.power(disc, disc_beta) * boost / order_costs[1]
+        ).astype(np.float32)
+    del joint2_f32
 
-    # Order 5 joint mass & utility
-    c5_prev = (h5 & np.uint64(0xFFFF)).astype(np.int64)
-    c5_tgt = w5.astype(np.int64)
-    c5_ctx_j4, _ = _lookup_sorted_u64(k4, joint4_log10.astype(np.float32), h5, default=-16.0)
-    joint5_log10 = c5_ctx_j4.astype(np.float64) + p5.astype(np.float64)
-    c5_ctx_bow, _ = _lookup_sorted_u64(k4, b4, h5, default=0.0)
-    c5_bo_ctx = h5 & np.uint64(0xFFFFFFFFFFFF)
-    c5_bo_p = eval_backoff_log10_vec(4, c5_bo_ctx, c5_tgt.astype(np.uint64), prob1, unpruned_tables)
-    disc5 = np.abs(p5.astype(np.float64) - (c5_ctx_bow.astype(np.float64) + c5_bo_p.astype(np.float64)))
-    boost5 = edge_boost(c5_prev, c5_tgt, high_order=True).astype(np.float64)
-    util5 = np.power(10.0, prob_alpha * joint5_log10) * np.power(disc5, disc_beta) * boost5 / order_costs[3]
+    # Order 4 joint mass & utility (chunked)
+    util4 = np.empty(len(k4), dtype=np.float32)
+    joint4_f32 = np.empty(len(k4), dtype=np.float32)
+    for st in range(0, len(k4), UTIL_CHUNK):
+        en = min(st + UTIL_CHUNK, len(k4))
+        sl_k = k4[st:en]
+        sl_p = p4[st:en].astype(np.float64)
+        ctx = sl_k >> np.uint64(16)
+        prev = (ctx & np.uint64(0xFFFF)).astype(np.int64)
+        tgt = (sl_k & np.uint64(0xFFFF)).astype(np.int64)
+        ctx_j, _ = _lookup_sorted_u64(k3, joint3_f32, ctx, default=-14.0)
+        j_f64 = ctx_j.astype(np.float64) + sl_p
+        joint4_f32[st:en] = j_f64.astype(np.float32)
+        ctx_bow, _ = _lookup_sorted_u64(k3, b3, ctx, default=0.0)
+        bo_ctx = ctx & np.uint64(0xFFFFFFFF)
+        bo_p = eval_backoff_log10_vec(3, bo_ctx, tgt.astype(np.uint64), prob1, unpruned_tables)
+        disc = np.abs(sl_p - (ctx_bow.astype(np.float64) + bo_p.astype(np.float64)))
+        boost = edge_boost(prev, tgt, high_order=True).astype(np.float64)
+        util4[st:en] = (
+            np.power(10.0, prob_alpha * j_f64) * np.power(disc, disc_beta) * boost / order_costs[2]
+        ).astype(np.float32)
+    del joint3_f32
 
-    # Free temporary joint arrays before binary search
-    del joint2_log10, joint3_log10, joint4_log10, joint5_log10
-    del disc2, disc3, disc4, disc5, boost2, boost3, boost4, boost5
-    del c3_ctx_j2, c3_ctx_bow, c3_bo_p, c4_ctx_j3, c4_ctx_bow, c4_bo_p, c5_ctx_j4, c5_ctx_bow, c5_bo_p
+    # Order 5 joint mass & utility (chunked)
+    util5 = np.empty(len(h5), dtype=np.float32)
+    for st in range(0, len(h5), UTIL_CHUNK):
+        en = min(st + UTIL_CHUNK, len(h5))
+        sl_h = h5[st:en]
+        sl_w = w5[st:en]
+        sl_p = p5[st:en].astype(np.float64)
+        prev = (sl_h & np.uint64(0xFFFF)).astype(np.int64)
+        tgt = sl_w.astype(np.int64)
+        ctx_j, _ = _lookup_sorted_u64(k4, joint4_f32, sl_h, default=-16.0)
+        j_f64 = ctx_j.astype(np.float64) + sl_p
+        ctx_bow, _ = _lookup_sorted_u64(k4, b4, sl_h, default=0.0)
+        bo_ctx = sl_h & np.uint64(0xFFFFFFFFFFFF)
+        bo_p = eval_backoff_log10_vec(4, bo_ctx, tgt.astype(np.uint64), prob1, unpruned_tables)
+        disc = np.abs(sl_p - (ctx_bow.astype(np.float64) + bo_p.astype(np.float64)))
+        boost = edge_boost(prev, tgt, high_order=True).astype(np.float64)
+        util5[st:en] = (
+            np.power(10.0, prob_alpha * j_f64) * np.power(disc, disc_beta) * boost / order_costs[3]
+        ).astype(np.float32)
+    del joint4_f32
 
     if fmt == "tgrlm04" and second_entry_bonus > 1.0:
         util3 = _apply_ctx_amortization_bonus(k3 >> np.uint64(16), util3, second_entry_bonus)
         util4 = _apply_ctx_amortization_bonus(k4 >> np.uint64(16), util4, second_entry_bonus)
         util5 = _apply_ctx_amortization_bonus(h5, util5, second_entry_bonus)
-
-    c3_all = k3 >> np.uint64(16)
-    c4_all = k4 >> np.uint64(16)
-    c4_suf = c4_all & np.uint64(0xFFFFFFFF)
-    c5_suf = h5 & np.uint64(0xFFFFFFFFFFFF)
 
     def estimate_bytes(ek2: np.ndarray, ek3: np.ndarray, ek4: np.ndarray, eh5: np.ndarray) -> int:
         if fmt == "tgrlm04":
@@ -1541,16 +1572,16 @@ def prune_and_renormalize(
         # 11 bytes on empty suffix-closure nodes unless the entry exceeds `orphan_mult * theta`.
         if fmt == "tgrlm04" and orphan_mult > 1.0:
             if np.any(m4) and np.any(m3):
-                u_c3 = _unique_sorted_u64(c3_all[m3])
+                u_c3 = _unique_sorted_u64(k3[m3] >> np.uint64(16))
                 m4_idx = np.flatnonzero(m4)
-                s4 = c4_suf[m4_idx]
+                s4 = (k4[m4_idx] >> np.uint64(16)) & np.uint64(0xFFFFFFFF)
                 pos = np.searchsorted(u_c3, s4)
                 in_c3 = (pos < len(u_c3)) & (u_c3[np.minimum(pos, max(0, len(u_c3) - 1))] == s4)
                 m4[m4_idx[(~in_c3) & (util4[m4_idx] < orphan_mult * theta)]] = False
             if np.any(m5) and np.any(m4):
-                u_c4 = _unique_sorted_u64(c4_all[m4])
+                u_c4 = _unique_sorted_u64(k4[m4] >> np.uint64(16))
                 m5_idx = np.flatnonzero(m5)
-                s5 = c5_suf[m5_idx]
+                s5 = h5[m5_idx] & np.uint64(0xFFFFFFFFFFFF)
                 pos = np.searchsorted(u_c4, s5)
                 in_c4 = (pos < len(u_c4)) & (u_c4[np.minimum(pos, max(0, len(u_c4) - 1))] == s5)
                 m5[m5_idx[(~in_c4) & (util5[m5_idx] < orphan_mult * theta)]] = False
@@ -1558,9 +1589,9 @@ def prune_and_renormalize(
         if np.any(m5):
             _mark_prefix_closure(k4, m4, h5[m5])
         if np.any(m4):
-            _mark_prefix_closure(k3, m3, c4_all[m4])
+            _mark_prefix_closure(k3, m3, k4[m4] >> np.uint64(16))
         if np.any(m3):
-            _mark_prefix_closure(k2, m2, c3_all[m3])
+            _mark_prefix_closure(k2, m2, k3[m3] >> np.uint64(16))
         est_bytes = estimate_bytes(k2[m2], k3[m3], k4[m4], h5[m5])
         return m2, m3, m4, m5, est_bytes
 
@@ -3028,6 +3059,8 @@ def main() -> None:
     ap.add_argument("--max-vocab", type=int, default=18000)
     ap.add_argument("--skip-corpus", action="store_true", help="Reuse existing work-dir/corpus_chars.txt")
     ap.add_argument("--skip-lmplz", action="store_true", help="Reuse existing work-dir/model.arpa")
+    ap.add_argument("--stop-after-corpus", action="store_true", help="Exit after streaming corpus_chars.txt")
+    ap.add_argument("--stop-after-lmplz", action="store_true", help="Exit after building model.arpa")
     args = ap.parse_args()
 
     if args.self_test:
@@ -3087,6 +3120,10 @@ def main() -> None:
             corpus_mix=args.corpus_mix,
         )
 
+    if args.stop_after_corpus:
+        print(f"[done] Stopping after corpus stage ({corpus_path})", flush=True)
+        return
+
     if args.skip_lmplz and arpa_path.exists():
         print(f"[kenlm] Reusing existing {arpa_path}", flush=True)
         report["kenlm"] = {"reused": True, "arpa_bytes": arpa_path.stat().st_size}
@@ -3100,6 +3137,10 @@ def main() -> None:
             prune_spec=tuple(args.lmplz_prune),
             temp_dir=args.work_dir / "kenlm_tmp",
         )
+
+    if args.stop_after_lmplz:
+        print(f"[done] Stopping after lmplz stage ({arpa_path})", flush=True)
+        return
 
     model = parse_arpa_to_numpy(
         arpa_path,
