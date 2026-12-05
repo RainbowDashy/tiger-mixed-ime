@@ -57,6 +57,9 @@ cargo run --release -p tiger-server
 # 拉取外部开源语料（Chime holdout、万象、虎符 100/50k）到 benchmarks/external/（已 gitignore）
 python3 tools/fetch_external_benchmarks.py
 
+# 从 Hugging Face 下载预构建五阶与二阶段神经重排模型到 data/（已 gitignore）
+hf download p0ny/tiger-mixed-ime tiger-qwen-bpe-8l.tgrnn tiger-fivegram-trie35m.bin --local-dir data/
+
 # 1. 纯内置 3-gram 评测
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
   --no-neural --app-profile general --corpus benchmarks/external/chime_holdout.tsv
@@ -82,4 +85,4 @@ cargo run --release --bin ime-bench
 | **内置混合套件 `std`** (`91`) | `93.41%` (`98.90%` / `94.51%` no-case) | **`97.80%`** (`98.90%`) | **`97.80%`** (`98.90%`) | **`97.80%`** (`98.90%`) | **`97.80%`** (`98.90%`) |
 | **单核逐键延迟 `p50`** | `~0.32-0.42 ms` | `~0.48-1.34 ms` | `~0.58-1.43 ms`（`2code` `2.99 ms`） | `~0.55-0.74 ms` | `~1.78-2.49 ms` |
 
-> **可选模型挂载**：大体积二进制模型均被 `.gitignore` 忽略。从零构建、裁剪、量化蒸馏与评测复现流程见 [docs/TRAINING.md](docs/TRAINING.md) 与 [docs/COLAB.md](docs/COLAB.md)（支持 `TIGER_FIVEGRAM_BIN` 挂载 `TGRLM04` `37.8 MB` 或 `TCSKNM03` `387 MB` 五阶模型，及 `TIGER_NEURAL_BIN` 挂载 `TGRNN02` `Tiger-Qwen-BPE-8L` `28.8 MB` / `12L` `77.4 MB` 或轻量 `TGRNN01` `Tiger-Micro-4L/6L` 二阶段重排模型）。
+> **可选模型挂载**：大体积二进制模型均被 `.gitignore` 忽略，预构建权重托管于 Hugging Face [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime)。从零构建、裁剪、量化蒸馏与评测复现流程见 [docs/TRAINING.md](docs/TRAINING.md) 与 [docs/COLAB.md](docs/COLAB.md)（支持 `TIGER_FIVEGRAM_BIN` 挂载 `TGRLM04` `37.8 MB` 或 `TCSKNM03` `387 MB` 五阶模型，及 `TIGER_NEURAL_BIN` 挂载 `TGRNN02` `Tiger-Qwen-BPE-8L` `28.8 MB` / `12L` `77.4 MB` 或轻量 `TGRNN01` `Tiger-Micro-4L/6L` 二阶段重排模型）。
