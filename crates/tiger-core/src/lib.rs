@@ -65,10 +65,17 @@ impl Engine {
                 lm.set_fivegram(fg);
             }
         } else {
-            let default_fg = data_dir.join("sentence-fivegram-mobile.bin");
-            if default_fg.is_file() {
-                let fg = FivegramLm::load(&default_fg)?;
-                lm.set_fivegram(fg);
+            for fname in [
+                "tiger-fivegram-trie135m.bin",
+                "tiger-fivegram-trie35m.bin",
+                "sentence-fivegram-mobile.bin",
+            ] {
+                let candidate = data_dir.join(fname);
+                if candidate.is_file() {
+                    let fg = FivegramLm::load(&candidate)?;
+                    lm.set_fivegram(fg);
+                    break;
+                }
             }
         }
 
@@ -85,15 +92,20 @@ impl Engine {
                 None
             }
         } else {
-            let qwen_nn = data_dir.join("tiger-qwen-bpe-8l.tgrnn");
-            let micro_nn = data_dir.join("tiger-micro-4l.tgrnn");
-            if qwen_nn.is_file() {
-                Some(TinyTransformerLm::load(&qwen_nn)?)
-            } else if micro_nn.is_file() {
-                Some(TinyTransformerLm::load(&micro_nn)?)
-            } else {
-                None
+            let mut found = None;
+            for fname in [
+                "tiger-qwen3-0.6b-16l.tgrnn",
+                "tiger-qwen3-0.6b-28l.tgrnn",
+                "tiger-qwen-bpe-8l.tgrnn",
+                "tiger-micro-4l.tgrnn",
+            ] {
+                let candidate = data_dir.join(fname);
+                if candidate.is_file() {
+                    found = Some(TinyTransformerLm::load(&candidate)?);
+                    break;
+                }
             }
+            found
         };
 
         if let Some(mut nn) = loaded_neural {

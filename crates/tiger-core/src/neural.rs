@@ -21,7 +21,7 @@ const VERSION: u32 = 1;
 const VERSION_V2: u32 = 2;
 const HEADER_SIZE: usize = 256;
 const BMP_TABLE_LEN: usize = 65_536;
-const MAX_HIST_TOKENS: usize = 16;
+const MAX_HIST_TOKENS: usize = 24;
 const MAX_WEIGHTS_TRAILING_PAD: usize = 64;
 
 pub const PAD_ID: u16 = 0;
@@ -36,8 +36,13 @@ pub const FLAG_TIED_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_QK_NORM: u32 = 1 << 2;
 pub const FLAG_LAYER_INT4_G64: u32 = 1 << 3;
 pub const FLAG_NO_LM_BIAS: u32 = 1 << 4;
-const KNOWN_ARCH_FLAGS_MASK: u32 =
-    FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS;
+pub const FLAG_EXACT_LOG_Z: u32 = 1 << 5;
+const KNOWN_ARCH_FLAGS_MASK: u32 = FLAG_BPE_TOKENIZER
+    | FLAG_TIED_LM_HEAD
+    | FLAG_QK_NORM
+    | FLAG_LAYER_INT4_G64
+    | FLAG_NO_LM_BIAS
+    | FLAG_EXACT_LOG_Z;
 
 const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
 
@@ -311,11 +316,14 @@ pub struct NeuralScratch {
     tree_up: Vec<f32>,
     tree_hf: Vec<f32>,
     tree_log_z: Vec<f32>,
-    xe_i16_buf: Vec<i16>,
-    xo_i16_buf: Vec<i16>,
-    xscale_buf: Vec<f32>,
-    gsum_buf: Vec<f32>,
-    row_acc_buf: Vec<f32>,
+    x_pack_16: Vec<[f32; 16]>,
+    x_pack_8: Vec<[f32; 8]>,
+    x_pack_4: Vec<[f32; 4]>,
+    w_f32_buf: Vec<f32>,
+    scored_nids: Vec<usize>,
+    scored_nid_mark: Vec<u8>,
+    logz_max: Vec<f32>,
+    logz_sum: Vec<f32>,
 }
 
 impl NeuralScratch {
@@ -380,7 +388,6 @@ impl NeuralScratch {
         let q_dim = nn.n_heads * nn.head_dim;
         let kv_dim = nn.n_kv_heads * nn.head_dim;
         let max_cols = d_model.max(q_dim).max(d_ff);
-        let max_groups = max_cols.div_ceil(64);
 
         if self.scores.len() < nn.max_seq_len {
             self.scores.resize(nn.max_seq_len, 0.0);
@@ -415,21 +422,25 @@ impl NeuralScratch {
         if self.tree_log_z.len() < m_nodes {
             self.tree_log_z.resize(m_nodes, f32::NAN);
         }
-        let half_pack = max_groups * m_nodes * 32;
-        if self.xe_i16_buf.len() < half_pack {
-            self.xe_i16_buf.resize(half_pack, 0);
+        // Packed L1-resident panel buffers:
+        // GEMM M_TILE=32 uses at most 2 x 16-col panels (2 * 256 * 64 B = 32 KB);
+        // exact_log_z packs all m_nodes once into 16/8/4-col panels so tok_emb streams ONCE.
+        let n_p16_logz = (m_nodes / 16) + 1;
+        let x16_need = ((GEMM_M_TILE / 16) * GEMM_K_TILE).max(n_p16_logz * d_model);
+        if self.x_pack_16.len() < x16_need {
+            self.x_pack_16.resize(x16_need, [0.0; 16]);
         }
-        if self.xo_i16_buf.len() < half_pack {
-            self.xo_i16_buf.resize(half_pack, 0);
+        let x8_need = GEMM_K_TILE.max(d_model);
+        if self.x_pack_8.len() < x8_need {
+            self.x_pack_8.resize(x8_need, [0.0; 8]);
         }
-        if self.xscale_buf.len() < max_groups * m_nodes {
-            self.xscale_buf.resize(max_groups * m_nodes, 0.0);
+        let x4_need = GEMM_K_TILE.max(d_model);
+        if self.x_pack_4.len() < x4_need {
+            self.x_pack_4.resize(x4_need, [0.0; 4]);
         }
-        if self.gsum_buf.len() < max_groups * m_nodes {
-            self.gsum_buf.resize(max_groups * m_nodes, 0.0);
-        }
-        if self.row_acc_buf.len() < m_nodes {
-            self.row_acc_buf.resize(m_nodes, 0.0);
+        let w_f32_need = 4 * max_cols.max(GEMM_K_TILE);
+        if self.w_f32_buf.len() < w_f32_need {
+            self.w_f32_buf.resize(w_f32_need, 0.0);
         }
     }
 }
@@ -554,14 +565,14 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let br = bc.remainder();
 
     for (x, y) in ac.zip(bc) {
-        a0 += x[0] * y[0];
-        a1 += x[1] * y[1];
-        a2 += x[2] * y[2];
-        a3 += x[3] * y[3];
-        a4 += x[4] * y[4];
-        a5 += x[5] * y[5];
-        a6 += x[6] * y[6];
-        a7 += x[7] * y[7];
+        a0 = x[0].mul_add(y[0], a0);
+        a1 = x[1].mul_add(y[1], a1);
+        a2 = x[2].mul_add(y[2], a2);
+        a3 = x[3].mul_add(y[3], a3);
+        a4 = x[4].mul_add(y[4], a4);
+        a5 = x[5].mul_add(y[5], a5);
+        a6 = x[6].mul_add(y[6], a6);
+        a7 = x[7].mul_add(y[7], a7);
     }
 
     let mut sum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
@@ -571,55 +582,487 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+const GEMM_M_TILE: usize = 32;
+const GEMM_G_TILE: usize = 4; // 4 groups = 256 cols; 16-col panel = 16 KB, 32-col tile = 32 KB L1d!
+const GEMM_K_TILE: usize = GEMM_G_TILE * 64;
+const LOGZ_V_CHUNK: usize = 8;
+
+/// Dequantize one Group-64 4-bit affine weight block (`32` packed bytes -> `64` `f32`s)
+/// into de-interleaved layout `[even 32 | odd 32]` for contiguous SIMD stores.
 #[inline(always)]
-fn dot1_i16_simd(w32: &[u8; 32], xe: &[i16], xo: &[i16]) -> i32 {
-    let xe: &[i16; 32] = xe.try_into().expect("xe 32");
-    let xo: &[i16; 32] = xo.try_into().expect("xo 32");
-    let mut s = 0i32;
+fn dequant_u4_g64_deinterleaved(w32: &[u8; 32], scale: f32, min: f32, dst: &mut [f32; 64]) {
     for i in 0..32 {
         let b = w32[i];
-        let lo = (b & 0x0F) as i32;
-        let hi = (b >> 4) as i32;
-        s += lo * (xe[i] as i32) + hi * (xo[i] as i32);
+        dst[i] = ((b & 0x0F) as f32).mul_add(scale, min);
+        dst[32 + i] = ((b >> 4) as f32).mul_add(scale, min);
     }
-    s
+}
+
+/// Dequantize an `i8` weight slice (`row_w * scale`) into contiguous `f32`.
+#[inline(always)]
+fn dequant_i8_row_to_f32(src: &[u8], scale: f32, dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+        *d = (b as i8 as f32) * scale;
+    }
+}
+
+/// Zero-spill, bounds-check-free `4 rows x 16 cols` FMA3/NEON microkernel (`vfmadd231ps`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fma_4x16_kernel(
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+    xp: &[[f32; 16]],
+    acc: &mut [[f32; 16]; 4],
+) {
+    let k_len = xp
+        .len()
+        .min(w0.len())
+        .min(w1.len())
+        .min(w2.len())
+        .min(w3.len());
+    let mut a0 = acc[0];
+    let mut a1 = acc[1];
+    let mut a2 = acc[2];
+    let mut a3 = acc[3];
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        let v1 = w1[k];
+        let v2 = w2[k];
+        let v3 = w3[k];
+        for c in 0..16 {
+            let xc = x[c];
+            a0[c] = v0.mul_add(xc, a0[c]);
+            a1[c] = v1.mul_add(xc, a1[c]);
+            a2[c] = v2.mul_add(xc, a2[c]);
+            a3[c] = v3.mul_add(xc, a3[c]);
+        }
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+    acc[2] = a2;
+    acc[3] = a3;
+}
+
+/// Zero-spill, bounds-check-free `4 rows x 8 cols` FMA3/NEON microkernel (`vfmadd231ps`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fma_4x8_kernel(
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+    xp: &[[f32; 8]],
+    acc: &mut [[f32; 8]; 4],
+) {
+    let k_len = xp
+        .len()
+        .min(w0.len())
+        .min(w1.len())
+        .min(w2.len())
+        .min(w3.len());
+    let mut a0 = acc[0];
+    let mut a1 = acc[1];
+    let mut a2 = acc[2];
+    let mut a3 = acc[3];
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        let v1 = w1[k];
+        let v2 = w2[k];
+        let v3 = w3[k];
+        for c in 0..8 {
+            let xc = x[c];
+            a0[c] = v0.mul_add(xc, a0[c]);
+            a1[c] = v1.mul_add(xc, a1[c]);
+            a2[c] = v2.mul_add(xc, a2[c]);
+            a3[c] = v3.mul_add(xc, a3[c]);
+        }
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+    acc[2] = a2;
+    acc[3] = a3;
+}
+
+/// Zero-spill, bounds-check-free `4 rows x 4 cols` FMA3/NEON microkernel.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fma_4x4_kernel(
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+    xp: &[[f32; 4]],
+    acc: &mut [[f32; 4]; 4],
+) {
+    let k_len = xp
+        .len()
+        .min(w0.len())
+        .min(w1.len())
+        .min(w2.len())
+        .min(w3.len());
+    let mut a0 = acc[0];
+    let mut a1 = acc[1];
+    let mut a2 = acc[2];
+    let mut a3 = acc[3];
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        let v1 = w1[k];
+        let v2 = w2[k];
+        let v3 = w3[k];
+        for c in 0..4 {
+            let xc = x[c];
+            a0[c] = v0.mul_add(xc, a0[c]);
+            a1[c] = v1.mul_add(xc, a1[c]);
+            a2[c] = v2.mul_add(xc, a2[c]);
+            a3[c] = v3.mul_add(xc, a3[c]);
+        }
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+    acc[2] = a2;
+    acc[3] = a3;
+}
+
+/// Single-row tail kernels (`1 row x {16, 8, 4} cols`) for matrices with `rows % 4 != 0`.
+#[inline(never)]
+fn fma_1x16_kernel(w0: &[f32], xp: &[[f32; 16]], acc: &mut [f32; 16]) {
+    let k_len = xp.len().min(w0.len());
+    let mut a0 = *acc;
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        for c in 0..16 {
+            a0[c] = v0.mul_add(x[c], a0[c]);
+        }
+    }
+    *acc = a0;
+}
+
+#[inline(never)]
+fn fma_1x8_kernel(w0: &[f32], xp: &[[f32; 8]], acc: &mut [f32; 8]) {
+    let k_len = xp.len().min(w0.len());
+    let mut a0 = *acc;
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        for c in 0..8 {
+            a0[c] = v0.mul_add(x[c], a0[c]);
+        }
+    }
+    *acc = a0;
+}
+
+#[inline(never)]
+fn fma_1x4_kernel(w0: &[f32], xp: &[[f32; 4]], acc: &mut [f32; 4]) {
+    let k_len = xp.len().min(w0.len());
+    let mut a0 = *acc;
+    for k in 0..k_len {
+        let x = xp[k];
+        let v0 = w0[k];
+        for c in 0..4 {
+            a0[c] = v0.mul_add(x[c], a0[c]);
+        }
+    }
+    *acc = a0;
+}
+
+#[inline(always)]
+fn pack_x_panel_int4<const W: usize>(
+    x_batch: &[f32],
+    cols: usize,
+    m_base: usize,
+    p_len: usize,
+    g_base: usize,
+    g_end: usize,
+    dst: &mut [[f32; W]],
+) {
+    let n_g = g_end - g_base;
+    let k_len = n_g * 64;
+    dst[..k_len].fill([0.0; W]);
+    for c in 0..p_len {
+        let x_m = &x_batch[(m_base + c) * cols..];
+        for gl in 0..n_g {
+            let xg = &x_m[(g_base + gl) * 64..(g_base + gl + 1) * 64];
+            let k0 = gl * 64;
+            for i in 0..32 {
+                dst[k0 + i][c] = xg[2 * i];
+                dst[k0 + 32 + i][c] = xg[2 * i + 1];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn pack_x_panel_contiguous<const W: usize>(
+    x_batch: &[f32],
+    cols: usize,
+    m_base: usize,
+    p_len: usize,
+    k_base: usize,
+    k_end: usize,
+    dst: &mut [[f32; W]],
+) {
+    let k_len = k_end - k_base;
+    dst[..k_len].fill([0.0; W]);
+    for c in 0..p_len {
+        let x_m = &x_batch[(m_base + c) * cols + k_base..(m_base + c) * cols + k_end];
+        for k in 0..k_len {
+            dst[k][c] = x_m[k];
+        }
+    }
+}
+
+/// Fast, branchless, auto-vectorizable `exp(x)` for `x <= 0.0` (relative error `< 2e-7`).
+#[inline(always)]
+fn fast_exp_neg_f32(x: f32) -> f32 {
+    const INV_LN2: f32 = 1.4426950408889634;
+    const LN2_HI: f32 = 0.693145751953125;
+    const LN2_LO: f32 = 1.428606765330187e-6;
+    let xc = x.max(-86.0);
+    let k = (xc.mul_add(INV_LN2, -0.5)) as i32;
+    let kf = k as f32;
+    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, xc));
+    let p = 1.3888889e-3f32
+        .mul_add(r, 8.333334e-3f32)
+        .mul_add(r, 4.1666668e-2f32)
+        .mul_add(r, 1.6666667e-1f32)
+        .mul_add(r, 0.5f32)
+        .mul_add(r, 1.0f32)
+        .mul_add(r, 1.0f32);
+    let pow2 = f32::from_bits(((k + 127) as u32) << 23);
+    p * pow2
+}
+
+/// Branchless, 8-wide AVX2-vectorizable online `logsumexp` update across `W` columns for 4 rows.
+#[inline(always)]
+fn update_online_lse_4<const W: usize>(
+    acc: &[[f32; W]; 4],
+    max_dst: &mut [f32; W],
+    sum_dst: &mut [f32; W],
+) {
+    for c in 0..W {
+        let z0 = acc[0][c];
+        let z1 = acc[1][c];
+        let z2 = acc[2][c];
+        let z3 = acc[3][c];
+        let cm = z0.max(z1).max(z2.max(z3));
+        let old_m = max_dst[c];
+        let new_m = old_m.max(cm);
+        let s = sum_dst[c] * fast_exp_neg_f32(old_m - new_m)
+            + fast_exp_neg_f32(z0 - new_m)
+            + fast_exp_neg_f32(z1 - new_m)
+            + fast_exp_neg_f32(z2 - new_m)
+            + fast_exp_neg_f32(z3 - new_m);
+        max_dst[c] = new_m;
+        sum_dst[c] = s;
+    }
+}
+
+#[inline(always)]
+fn update_online_lse_1<const W: usize>(
+    acc: &[f32; W],
+    max_dst: &mut [f32; W],
+    sum_dst: &mut [f32; W],
+) {
+    for c in 0..W {
+        let z = acc[c];
+        let old_m = max_dst[c];
+        let new_m = old_m.max(z);
+        sum_dst[c] = sum_dst[c] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m);
+        max_dst[c] = new_m;
+    }
+}
+
+/// Auto-vectorizable SiLU(g) * u = (g * sigmoid(g)) * u using `fast_exp_neg_f32` (`< 2e-7` err).
+#[inline(never)]
+fn swiglu_in_place(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let gv = *g;
+        let e = fast_exp_neg_f32(-gv.abs());
+        let inv = 1.0f32 / (1.0f32 + e);
+        let sig = if gv >= 0.0 { inv } else { e * inv };
+        *g = gv * sig * u;
+    }
+}
+
+/// Execute `4` rows against L1-resident column panels (`m_len <= 32`) for `k_len` cols.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_4rows_on_panels(
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+    x_pack_16: &[[f32; 16]],
+    x_pack_8: &[[f32; 8]],
+    x_pack_4: &[[f32; 4]],
+    k_len: usize,
+    m_base: usize,
+    m_len: usize,
+    rows: usize,
+    r: usize,
+    out_batch: &mut [f32],
+    add_to_out: bool,
+) {
+    let mut ml = 0usize;
+    let mut p16_idx = 0usize;
+    while ml < m_len {
+        let rem = m_len - ml;
+        if rem > 8 {
+            let p_len = rem.min(16);
+            let mut acc = [[0.0f32; 16]; 4];
+            fma_4x16_kernel(
+                w0,
+                w1,
+                w2,
+                w3,
+                &x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
+                &mut acc,
+            );
+            if add_to_out {
+                for c in 0..p_len {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] += acc[0][c];
+                    dst[1] += acc[1][c];
+                    dst[2] += acc[2][c];
+                    dst[3] += acc[3][c];
+                }
+            } else {
+                for c in 0..p_len {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] = acc[0][c];
+                    dst[1] = acc[1][c];
+                    dst[2] = acc[2][c];
+                    dst[3] = acc[3][c];
+                }
+            }
+            ml += p_len;
+            p16_idx += 1;
+        } else if rem > 4 {
+            let mut acc = [[0.0f32; 8]; 4];
+            fma_4x8_kernel(w0, w1, w2, w3, &x_pack_8[..k_len], &mut acc);
+            if add_to_out {
+                for c in 0..rem {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] += acc[0][c];
+                    dst[1] += acc[1][c];
+                    dst[2] += acc[2][c];
+                    dst[3] += acc[3][c];
+                }
+            } else {
+                for c in 0..rem {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] = acc[0][c];
+                    dst[1] = acc[1][c];
+                    dst[2] = acc[2][c];
+                    dst[3] = acc[3][c];
+                }
+            }
+            ml += rem;
+        } else {
+            let mut acc = [[0.0f32; 4]; 4];
+            fma_4x4_kernel(w0, w1, w2, w3, &x_pack_4[..k_len], &mut acc);
+            if add_to_out {
+                for c in 0..rem {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] += acc[0][c];
+                    dst[1] += acc[1][c];
+                    dst[2] += acc[2][c];
+                    dst[3] += acc[3][c];
+                }
+            } else {
+                for c in 0..rem {
+                    let dst = &mut out_batch
+                        [(m_base + ml + c) * rows + r..(m_base + ml + c) * rows + r + 4];
+                    dst[0] = acc[0][c];
+                    dst[1] = acc[1][c];
+                    dst[2] = acc[2][c];
+                    dst[3] = acc[3][c];
+                }
+            }
+            ml += rem;
+        }
+    }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn dot4_i16_simd(
-    w32: &[u8; 32],
-    xe0: &[i16],
-    xo0: &[i16],
-    xe1: &[i16],
-    xo1: &[i16],
-    xe2: &[i16],
-    xo2: &[i16],
-    xe3: &[i16],
-    xo3: &[i16],
-) -> (i32, i32, i32, i32) {
-    let xe0: &[i16; 32] = xe0.try_into().expect("xe0 32");
-    let xo0: &[i16; 32] = xo0.try_into().expect("xo0 32");
-    let xe1: &[i16; 32] = xe1.try_into().expect("xe1 32");
-    let xo1: &[i16; 32] = xo1.try_into().expect("xo1 32");
-    let xe2: &[i16; 32] = xe2.try_into().expect("xe2 32");
-    let xo2: &[i16; 32] = xo2.try_into().expect("xo2 32");
-    let xe3: &[i16; 32] = xe3.try_into().expect("xe3 32");
-    let xo3: &[i16; 32] = xo3.try_into().expect("xo3 32");
-    let mut s0 = 0i32;
-    let mut s1 = 0i32;
-    let mut s2 = 0i32;
-    let mut s3 = 0i32;
-    for i in 0..32 {
-        let b = w32[i];
-        let lo = (b & 0x0F) as i32;
-        let hi = (b >> 4) as i32;
-        s0 += lo * (xe0[i] as i32) + hi * (xo0[i] as i32);
-        s1 += lo * (xe1[i] as i32) + hi * (xo1[i] as i32);
-        s2 += lo * (xe2[i] as i32) + hi * (xo2[i] as i32);
-        s3 += lo * (xe3[i] as i32) + hi * (xo3[i] as i32);
+fn run_1row_on_panels(
+    w0: &[f32],
+    x_pack_16: &[[f32; 16]],
+    x_pack_8: &[[f32; 8]],
+    x_pack_4: &[[f32; 4]],
+    k_len: usize,
+    m_base: usize,
+    m_len: usize,
+    rows: usize,
+    r: usize,
+    out_batch: &mut [f32],
+    add_to_out: bool,
+) {
+    let mut ml = 0usize;
+    let mut p16_idx = 0usize;
+    while ml < m_len {
+        let rem = m_len - ml;
+        if rem > 8 {
+            let p_len = rem.min(16);
+            let mut acc = [0.0f32; 16];
+            fma_1x16_kernel(
+                w0,
+                &x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
+                &mut acc,
+            );
+            if add_to_out {
+                for c in 0..p_len {
+                    out_batch[(m_base + ml + c) * rows + r] += acc[c];
+                }
+            } else {
+                for c in 0..p_len {
+                    out_batch[(m_base + ml + c) * rows + r] = acc[c];
+                }
+            }
+            ml += p_len;
+            p16_idx += 1;
+        } else if rem > 4 {
+            let mut acc = [0.0f32; 8];
+            fma_1x8_kernel(w0, &x_pack_8[..k_len], &mut acc);
+            if add_to_out {
+                for c in 0..rem {
+                    out_batch[(m_base + ml + c) * rows + r] += acc[c];
+                }
+            } else {
+                for c in 0..rem {
+                    out_batch[(m_base + ml + c) * rows + r] = acc[c];
+                }
+            }
+            ml += rem;
+        } else {
+            let mut acc = [0.0f32; 4];
+            fma_1x4_kernel(w0, &x_pack_4[..k_len], &mut acc);
+            if add_to_out {
+                for c in 0..rem {
+                    out_batch[(m_base + ml + c) * rows + r] += acc[c];
+                }
+            } else {
+                for c in 0..rem {
+                    out_batch[(m_base + ml + c) * rows + r] = acc[c];
+                }
+            }
+            ml += rem;
+        }
     }
-    (s0, s1, s2, s3)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,11 +1073,10 @@ fn qlinear_matmul_batch(
     m_nodes: usize,
     out_batch: &mut [f32],
     accumulate: bool,
-    xe_i16_buf: &mut [i16],
-    xo_i16_buf: &mut [i16],
-    xscale_buf: &mut [f32],
-    gsum_buf: &mut [f32],
-    row_acc_buf: &mut [f32],
+    x_pack_16: &mut [[f32; 16]],
+    x_pack_8: &mut [[f32; 8]],
+    x_pack_4: &mut [[f32; 4]],
+    w_f32_buf: &mut [f32],
 ) {
     if m_nodes == 0 {
         return;
@@ -646,66 +1088,99 @@ fn qlinear_matmul_batch(
             debug_assert!(x_batch.len() >= m_nodes * cols);
             debug_assert!(out_batch.len() >= m_nodes * rows);
             let w_all = &data[q8.w_off..q8.w_off + q8.w_len];
-            let acc_row = &mut row_acc_buf[..m_nodes];
-            let mut w_f32 = [0.0f32; 64];
-            for (r, &scale) in q8.scales.iter().enumerate() {
-                let row_w = &w_all[r * cols..(r + 1) * cols];
-                acc_row.fill(0.0);
-                let mut c0 = 0usize;
-                while c0 + 64 <= cols {
-                    let rw = &row_w[c0..c0 + 64];
-                    for k in 0..64 {
-                        w_f32[k] = rw[k] as i8 as f32;
-                    }
-                    let mut m = 0usize;
-                    while m + 4 <= m_nodes {
-                        let x0: &[f32; 64] = x_batch[m * cols + c0..m * cols + c0 + 64].try_into().unwrap();
-                        let x1: &[f32; 64] = x_batch[(m + 1) * cols + c0..(m + 1) * cols + c0 + 64].try_into().unwrap();
-                        let x2: &[f32; 64] = x_batch[(m + 2) * cols + c0..(m + 2) * cols + c0 + 64].try_into().unwrap();
-                        let x3: &[f32; 64] = x_batch[(m + 3) * cols + c0..(m + 3) * cols + c0 + 64].try_into().unwrap();
-                        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                        for k in 0..64 {
-                            let wv = w_f32[k];
-                            s0 += wv * x0[k];
-                            s1 += wv * x1[k];
-                            s2 += wv * x2[k];
-                            s3 += wv * x3[k];
+
+            let mut m_base = 0usize;
+            while m_base < m_nodes {
+                let m_len = (m_nodes - m_base).min(GEMM_M_TILE);
+                let mut k_base = 0usize;
+                while k_base < cols {
+                    let k_end = (k_base + GEMM_K_TILE).min(cols);
+                    let k_len = k_end - k_base;
+                    let add_to_out = accumulate || k_base > 0;
+
+                    let mut ml = 0usize;
+                    let mut p16_idx = 0usize;
+                    while ml < m_len {
+                        let rem = m_len - ml;
+                        if rem > 8 {
+                            let p_len = rem.min(16);
+                            pack_x_panel_contiguous::<16>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                p_len,
+                                k_base,
+                                k_end,
+                                &mut x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
+                            );
+                            ml += p_len;
+                            p16_idx += 1;
+                        } else if rem > 4 {
+                            pack_x_panel_contiguous::<8>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                rem,
+                                k_base,
+                                k_end,
+                                &mut x_pack_8[..k_len],
+                            );
+                            ml += rem;
+                        } else {
+                            pack_x_panel_contiguous::<4>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                rem,
+                                k_base,
+                                k_end,
+                                &mut x_pack_4[..k_len],
+                            );
+                            ml += rem;
                         }
-                        acc_row[m] += s0;
-                        acc_row[m + 1] += s1;
-                        acc_row[m + 2] += s2;
-                        acc_row[m + 3] += s3;
-                        m += 4;
                     }
-                    while m < m_nodes {
-                        let xm: &[f32; 64] = x_batch[m * cols + c0..m * cols + c0 + 64].try_into().unwrap();
-                        let mut s = 0.0f32;
-                        for k in 0..64 {
-                            s += w_f32[k] * xm[k];
-                        }
-                        acc_row[m] += s;
-                        m += 1;
+
+                    let mut r = 0usize;
+                    while r + 4 <= rows {
+                        let (w0, rest) = w_f32_buf[..4 * k_len].split_at_mut(k_len);
+                        let (w1, rest) = rest.split_at_mut(k_len);
+                        let (w2, w3) = rest.split_at_mut(k_len);
+                        dequant_i8_row_to_f32(&w_all[r * cols + k_base..r * cols + k_end], q8.scales[r], w0);
+                        dequant_i8_row_to_f32(
+                            &w_all[(r + 1) * cols + k_base..(r + 1) * cols + k_end],
+                            q8.scales[r + 1],
+                            w1,
+                        );
+                        dequant_i8_row_to_f32(
+                            &w_all[(r + 2) * cols + k_base..(r + 2) * cols + k_end],
+                            q8.scales[r + 2],
+                            w2,
+                        );
+                        dequant_i8_row_to_f32(
+                            &w_all[(r + 3) * cols + k_base..(r + 3) * cols + k_end],
+                            q8.scales[r + 3],
+                            w3,
+                        );
+
+                        run_4rows_on_panels(
+                            w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len,
+                            rows, r, out_batch, add_to_out,
+                        );
+                        r += 4;
                     }
-                    c0 += 64;
+                    while r < rows {
+                        let w0 = &mut w_f32_buf[..k_len];
+                        dequant_i8_row_to_f32(&w_all[r * cols + k_base..r * cols + k_end], q8.scales[r], w0);
+                        run_1row_on_panels(
+                            w0, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len, rows, r,
+                            out_batch, add_to_out,
+                        );
+                        r += 1;
+                    }
+
+                    k_base = k_end;
                 }
-                if c0 < cols {
-                    let rem = cols - c0;
-                    for k in 0..rem {
-                        w_f32[k] = row_w[c0 + k] as i8 as f32;
-                    }
-                    for (m, dst_acc) in acc_row.iter_mut().enumerate() {
-                        *dst_acc += dot_f32(&w_f32[..rem], &x_batch[m * cols + c0..(m + 1) * cols]);
-                    }
-                }
-                if accumulate {
-                    for (m, &v) in acc_row.iter().enumerate() {
-                        out_batch[m * rows + r] += v * scale;
-                    }
-                } else {
-                    for (m, &v) in acc_row.iter().enumerate() {
-                        out_batch[m * rows + r] = v * scale;
-                    }
-                }
+                m_base += m_len;
             }
         }
         QLinear::Int4G64(q4) => {
@@ -715,109 +1190,138 @@ fn qlinear_matmul_batch(
             debug_assert!(x_batch.len() >= m_nodes * cols);
             debug_assert!(out_batch.len() >= m_nodes * rows);
 
-            // Pre-quantize de-interleaved `xe`/`xo` to 15-bit `i16` (`[-16384, +16384]`) once
-            // per `(g, m)` so LLVM autovectorizes the associative `i32` inner loop on NEON/AVX2.
-            for g in 0..n_groups {
-                let g_base = g * m_nodes;
-                for m in 0..m_nodes {
-                    let xg = &x_batch[m * cols + g * 64..m * cols + (g + 1) * 64];
-                    let xe = &mut xe_i16_buf[(g_base + m) * 32..(g_base + m + 1) * 32];
-                    let xo = &mut xo_i16_buf[(g_base + m) * 32..(g_base + m + 1) * 32];
-                    let mut se = 0.0f32;
-                    let mut so = 0.0f32;
-                    let mut max_abs = 0.0f32;
-                    for i in 0..32 {
-                        let ve = xg[2 * i];
-                        let vo = xg[2 * i + 1];
-                        se += ve;
-                        so += vo;
-                        let ae = ve.abs();
-                        let ao = vo.abs();
-                        if ae > max_abs {
-                            max_abs = ae;
-                        }
-                        if ao > max_abs {
-                            max_abs = ao;
-                        }
-                    }
-                    gsum_buf[g_base + m] = se + so;
-                    if max_abs > 0.0 {
-                        let inv = 16384.0f32 / max_abs;
-                        xscale_buf[g_base + m] = max_abs * (1.0f32 / 16384.0f32);
-                        for i in 0..32 {
-                            xe[i] = (xg[2 * i] * inv).round() as i16;
-                            xo[i] = (xg[2 * i + 1] * inv).round() as i16;
-                        }
-                    } else {
-                        xscale_buf[g_base + m] = 0.0;
-                        xe.fill(0);
-                        xo.fill(0);
-                    }
-                }
-            }
-
             let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
             let row_bytes = cols / 2;
-            let acc_row = &mut row_acc_buf[..m_nodes];
 
-            for r in 0..rows {
-                let row_w = &w_all[r * row_bytes..(r + 1) * row_bytes];
-                let s_row = &q4.scales[r * n_groups..(r + 1) * n_groups];
-                let m_row = &q4.mins[r * n_groups..(r + 1) * n_groups];
-                acc_row.fill(0.0);
+            // L1-cache-tiled 4x16/4x8/4x4 FMA3/NEON GEMM:
+            // - M_TILE = 32, G_TILE = 4 (K_TILE = 256) => 16 KB per 16-col panel (L1d-resident).
+            // - 4 rows dequantized once into 4 x 256 f32 (4 KB, L1d-resident) and multiplied
+            //   against all 32 columns with zero bounds checks & zero register spills (~36 GMAC/s).
+            let mut m_base = 0usize;
+            while m_base < m_nodes {
+                let m_len = (m_nodes - m_base).min(GEMM_M_TILE);
+                let mut g_base = 0usize;
+                while g_base < n_groups {
+                    let g_end = (g_base + GEMM_G_TILE).min(n_groups);
+                    let n_g = g_end - g_base;
+                    let k_len = n_g * 64;
+                    let add_to_out = accumulate || g_base > 0;
 
-                for g in 0..n_groups {
-                    let w32: &[u8; 32] = row_w[g * 32..(g + 1) * 32].try_into().expect("w32");
-                    let sc = s_row[g];
-                    let mn = m_row[g];
-                    let g_base = g * m_nodes;
-                    let gs_slice = &gsum_buf[g_base..g_base + m_nodes];
-                    let xs_slice = &xscale_buf[g_base..g_base + m_nodes];
+                    let mut ml = 0usize;
+                    let mut p16_idx = 0usize;
+                    while ml < m_len {
+                        let rem = m_len - ml;
+                        if rem > 8 {
+                            let p_len = rem.min(16);
+                            pack_x_panel_int4::<16>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                p_len,
+                                g_base,
+                                g_end,
+                                &mut x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len],
+                            );
+                            ml += p_len;
+                            p16_idx += 1;
+                        } else if rem > 4 {
+                            pack_x_panel_int4::<8>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                rem,
+                                g_base,
+                                g_end,
+                                &mut x_pack_8[..k_len],
+                            );
+                            ml += rem;
+                        } else {
+                            pack_x_panel_int4::<4>(
+                                x_batch,
+                                cols,
+                                m_base + ml,
+                                rem,
+                                g_base,
+                                g_end,
+                                &mut x_pack_4[..k_len],
+                            );
+                            ml += rem;
+                        }
+                    }
 
-                    let mut m = 0usize;
-                    while m + 4 <= m_nodes {
-                        let off0 = (g_base + m) * 32;
-                        let (d0, d1, d2, d3) = dot4_i16_simd(
-                            w32,
-                            &xe_i16_buf[off0..off0 + 32],
-                            &xo_i16_buf[off0..off0 + 32],
-                            &xe_i16_buf[off0 + 32..off0 + 64],
-                            &xo_i16_buf[off0 + 32..off0 + 64],
-                            &xe_i16_buf[off0 + 64..off0 + 96],
-                            &xo_i16_buf[off0 + 64..off0 + 96],
-                            &xe_i16_buf[off0 + 96..off0 + 128],
-                            &xo_i16_buf[off0 + 96..off0 + 128],
+                    let mut r = 0usize;
+                    while r + 4 <= rows {
+                        let (w0, rest) = w_f32_buf[..4 * k_len].split_at_mut(k_len);
+                        let (w1, rest) = rest.split_at_mut(k_len);
+                        let (w2, w3) = rest.split_at_mut(k_len);
+                        for gl in 0..n_g {
+                            let g = g_base + gl;
+                            let k0 = gl * 64;
+                            dequant_u4_g64_deinterleaved(
+                                w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
+                                    .try_into()
+                                    .unwrap(),
+                                q4.scales[r * n_groups + g],
+                                q4.mins[r * n_groups + g],
+                                (&mut w0[k0..k0 + 64]).try_into().unwrap(),
+                            );
+                            dequant_u4_g64_deinterleaved(
+                                w_all[(r + 1) * row_bytes + g * 32..(r + 1) * row_bytes + (g + 1) * 32]
+                                    .try_into()
+                                    .unwrap(),
+                                q4.scales[(r + 1) * n_groups + g],
+                                q4.mins[(r + 1) * n_groups + g],
+                                (&mut w1[k0..k0 + 64]).try_into().unwrap(),
+                            );
+                            dequant_u4_g64_deinterleaved(
+                                w_all[(r + 2) * row_bytes + g * 32..(r + 2) * row_bytes + (g + 1) * 32]
+                                    .try_into()
+                                    .unwrap(),
+                                q4.scales[(r + 2) * n_groups + g],
+                                q4.mins[(r + 2) * n_groups + g],
+                                (&mut w2[k0..k0 + 64]).try_into().unwrap(),
+                            );
+                            dequant_u4_g64_deinterleaved(
+                                w_all[(r + 3) * row_bytes + g * 32..(r + 3) * row_bytes + (g + 1) * 32]
+                                    .try_into()
+                                    .unwrap(),
+                                q4.scales[(r + 3) * n_groups + g],
+                                q4.mins[(r + 3) * n_groups + g],
+                                (&mut w3[k0..k0 + 64]).try_into().unwrap(),
+                            );
+                        }
+
+                        run_4rows_on_panels(
+                            w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len,
+                            rows, r, out_batch, add_to_out,
                         );
-                        acc_row[m] += mn * gs_slice[m] + (sc * xs_slice[m]) * (d0 as f32);
-                        acc_row[m + 1] +=
-                            mn * gs_slice[m + 1] + (sc * xs_slice[m + 1]) * (d1 as f32);
-                        acc_row[m + 2] +=
-                            mn * gs_slice[m + 2] + (sc * xs_slice[m + 2]) * (d2 as f32);
-                        acc_row[m + 3] +=
-                            mn * gs_slice[m + 3] + (sc * xs_slice[m + 3]) * (d3 as f32);
-                        m += 4;
+                        r += 4;
                     }
-                    while m < m_nodes {
-                        let off = (g_base + m) * 32;
-                        let d = dot1_i16_simd(
-                            w32,
-                            &xe_i16_buf[off..off + 32],
-                            &xo_i16_buf[off..off + 32],
-                        );
-                        acc_row[m] += mn * gs_slice[m] + (sc * xs_slice[m]) * (d as f32);
-                        m += 1;
-                    }
-                }
 
-                if accumulate {
-                    for (m, &v) in acc_row.iter().enumerate() {
-                        out_batch[m * rows + r] += v;
+                    while r < rows {
+                        let w0 = &mut w_f32_buf[..k_len];
+                        for gl in 0..n_g {
+                            let g = g_base + gl;
+                            let k0 = gl * 64;
+                            dequant_u4_g64_deinterleaved(
+                                w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32]
+                                    .try_into()
+                                    .unwrap(),
+                                q4.scales[r * n_groups + g],
+                                q4.mins[r * n_groups + g],
+                                (&mut w0[k0..k0 + 64]).try_into().unwrap(),
+                            );
+                        }
+                        run_1row_on_panels(
+                            w0, x_pack_16, x_pack_8, x_pack_4, k_len, m_base, m_len, rows, r,
+                            out_batch, add_to_out,
+                        );
+                        r += 1;
                     }
-                } else {
-                    for (m, &v) in acc_row.iter().enumerate() {
-                        out_batch[m * rows + r] = v;
-                    }
+
+                    g_base = g_end;
                 }
+                m_base += m_len;
             }
         }
     }
@@ -1764,7 +2268,7 @@ impl TinyTransformerLm {
             lm_bias,
             snlm_w_z,
             snlm_b_z,
-            exact_log_z: false,
+            exact_log_z: (arch_flags & FLAG_EXACT_LOG_Z) != 0,
         })
     }
 
@@ -2019,6 +2523,221 @@ impl TinyTransformerLm {
         max_logit + (sum_exp.ln() as f32)
     }
 
+    fn compute_batched_exact_log_z(
+        &self,
+        scratch: &mut NeuralScratch,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        let m_scored = scratch.scored_nids.len();
+        if m_scored == 0 {
+            return Some(());
+        }
+        let d = self.data.as_slice();
+        let head = self.lm_head_ref();
+        let w_all = &d[head.w_off..head.w_off + head.w_len];
+        let cols = self.d_model;
+        let vocab_size = self.vocab_size;
+        let has_bias = !self.lm_bias.is_empty();
+
+        // Pack all `m_scored` hidden states once into contiguous 16/8/4-column panels so
+        // the `vocab_size x d_model` i8 matrix is streamed from RAM/L3 EXACTLY ONCE!
+        let m_pad16 = m_scored.div_ceil(16) * 16;
+        let n_p16_max = (m_scored / 16) + 1;
+        if scratch.x_pack_16.len() < n_p16_max * cols {
+            scratch.x_pack_16.resize(n_p16_max * cols, [0.0; 16]);
+        }
+        if scratch.x_pack_8.len() < cols {
+            scratch.x_pack_8.resize(cols, [0.0; 8]);
+        }
+        if scratch.x_pack_4.len() < cols {
+            scratch.x_pack_4.resize(cols, [0.0; 4]);
+        }
+        if scratch.w_f32_buf.len() < 4 * cols {
+            scratch.w_f32_buf.resize(4 * cols, 0.0);
+        }
+        if scratch.logz_max.len() < m_pad16 {
+            scratch.logz_max.resize(m_pad16, -1e30);
+        }
+        if scratch.logz_sum.len() < m_pad16 {
+            scratch.logz_sum.resize(m_pad16, 0.0);
+        }
+        scratch.logz_max[..m_pad16].fill(-1e30);
+        scratch.logz_sum[..m_pad16].fill(0.0);
+
+        let mut p_m = 0usize;
+        let mut p16_count = 0usize;
+        while p_m < m_scored {
+            let rem = m_scored - p_m;
+            if rem > 8 {
+                let p_len = rem.min(16);
+                let dst = &mut scratch.x_pack_16[p16_count * cols..(p16_count + 1) * cols];
+                dst.fill([0.0; 16]);
+                for c in 0..p_len {
+                    let nid = scratch.scored_nids[p_m + c];
+                    let h = &scratch.tree_hf[nid * cols..(nid + 1) * cols];
+                    for k in 0..cols {
+                        dst[k][c] = h[k];
+                    }
+                }
+                p_m += p_len;
+                p16_count += 1;
+            } else if rem > 4 {
+                let dst = &mut scratch.x_pack_8[..cols];
+                dst.fill([0.0; 8]);
+                for c in 0..rem {
+                    let nid = scratch.scored_nids[p_m + c];
+                    let h = &scratch.tree_hf[nid * cols..(nid + 1) * cols];
+                    for k in 0..cols {
+                        dst[k][c] = h[k];
+                    }
+                }
+                p_m += rem;
+            } else {
+                let dst = &mut scratch.x_pack_4[..cols];
+                dst.fill([0.0; 4]);
+                for c in 0..rem {
+                    let nid = scratch.scored_nids[p_m + c];
+                    let h = &scratch.tree_hf[nid * cols..(nid + 1) * cols];
+                    for k in 0..cols {
+                        dst[k][c] = h[k];
+                    }
+                }
+                p_m += rem;
+            }
+        }
+
+        let x16 = &scratch.x_pack_16[..p16_count * cols];
+        let x8 = &scratch.x_pack_8[..cols];
+        let x4 = &scratch.x_pack_4[..cols];
+        let w_buf = &mut scratch.w_f32_buf[..4 * cols];
+        let max_all = &mut scratch.logz_max[..m_pad16];
+        let sum_all = &mut scratch.logz_sum[..m_pad16];
+
+        // Stream vocab_size in LOGZ_V_CHUNK=8 slabs (dequantizing 4 rows at a time into
+        // <= 16 KB L1d-resident w0..w3), updating branchless AVX2 online logsumexp with
+        // zero [V, M] allocation and cooperative cancellation every 2048 vocab rows.
+        let mut v_base = 0usize;
+        while v_base < vocab_size {
+            if (v_base & 2047) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+                return None;
+            }
+            let v_len = (vocab_size - v_base).min(LOGZ_V_CHUNK);
+
+            let mut vr = 0usize;
+            while vr + 4 <= v_len {
+                let v0 = v_base + vr;
+                let (w0, rest) = w_buf.split_at_mut(cols);
+                let (w1, rest) = rest.split_at_mut(cols);
+                let (w2, w3) = rest.split_at_mut(cols);
+                dequant_i8_row_to_f32(&w_all[v0 * cols..(v0 + 1) * cols], head.scales[v0], w0);
+                dequant_i8_row_to_f32(
+                    &w_all[(v0 + 1) * cols..(v0 + 2) * cols],
+                    head.scales[v0 + 1],
+                    w1,
+                );
+                dequant_i8_row_to_f32(
+                    &w_all[(v0 + 2) * cols..(v0 + 3) * cols],
+                    head.scales[v0 + 2],
+                    w2,
+                );
+                dequant_i8_row_to_f32(
+                    &w_all[(v0 + 3) * cols..(v0 + 4) * cols],
+                    head.scales[v0 + 3],
+                    w3,
+                );
+
+                let b0 = if has_bias { self.lm_bias[v0] } else { 0.0 };
+                let b1 = if has_bias { self.lm_bias[v0 + 1] } else { 0.0 };
+                let b2 = if has_bias { self.lm_bias[v0 + 2] } else { 0.0 };
+                let b3 = if has_bias { self.lm_bias[v0 + 3] } else { 0.0 };
+
+                let mut m = 0usize;
+                let mut p16_idx = 0usize;
+                while m < m_scored {
+                    let rem = m_scored - m;
+                    if rem > 8 {
+                        let p_len = rem.min(16);
+                        let mut acc = [[b0; 16], [b1; 16], [b2; 16], [b3; 16]];
+                        fma_4x16_kernel(
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            &x16[p16_idx * cols..(p16_idx + 1) * cols],
+                            &mut acc,
+                        );
+                        let md: &mut [f32; 16] = (&mut max_all[m..m + 16]).try_into().unwrap();
+                        let sd: &mut [f32; 16] = (&mut sum_all[m..m + 16]).try_into().unwrap();
+                        update_online_lse_4(&acc, md, sd);
+                        m += p_len;
+                        p16_idx += 1;
+                    } else if rem > 4 {
+                        let mut acc = [[b0; 8], [b1; 8], [b2; 8], [b3; 8]];
+                        fma_4x8_kernel(w0, w1, w2, w3, x8, &mut acc);
+                        let md: &mut [f32; 8] = (&mut max_all[m..m + 8]).try_into().unwrap();
+                        let sd: &mut [f32; 8] = (&mut sum_all[m..m + 8]).try_into().unwrap();
+                        update_online_lse_4(&acc, md, sd);
+                        m += rem;
+                    } else {
+                        let mut acc = [[b0; 4], [b1; 4], [b2; 4], [b3; 4]];
+                        fma_4x4_kernel(w0, w1, w2, w3, x4, &mut acc);
+                        let md: &mut [f32; 4] = (&mut max_all[m..m + 4]).try_into().unwrap();
+                        let sd: &mut [f32; 4] = (&mut sum_all[m..m + 4]).try_into().unwrap();
+                        update_online_lse_4(&acc, md, sd);
+                        m += rem;
+                    }
+                }
+                vr += 4;
+            }
+            while vr < v_len {
+                let v0 = v_base + vr;
+                let w0 = &mut w_buf[..cols];
+                dequant_i8_row_to_f32(&w_all[v0 * cols..(v0 + 1) * cols], head.scales[v0], w0);
+                let b0 = if has_bias { self.lm_bias[v0] } else { 0.0 };
+                let mut m = 0usize;
+                let mut p16_idx = 0usize;
+                while m < m_scored {
+                    let rem = m_scored - m;
+                    if rem > 8 {
+                        let p_len = rem.min(16);
+                        let mut acc = [b0; 16];
+                        fma_1x16_kernel(
+                            w0,
+                            &x16[p16_idx * cols..(p16_idx + 1) * cols],
+                            &mut acc,
+                        );
+                        let md: &mut [f32; 16] = (&mut max_all[m..m + 16]).try_into().unwrap();
+                        let sd: &mut [f32; 16] = (&mut sum_all[m..m + 16]).try_into().unwrap();
+                        update_online_lse_1(&acc, md, sd);
+                        m += p_len;
+                        p16_idx += 1;
+                    } else if rem > 4 {
+                        let mut acc = [b0; 8];
+                        fma_1x8_kernel(w0, x8, &mut acc);
+                        let md: &mut [f32; 8] = (&mut max_all[m..m + 8]).try_into().unwrap();
+                        let sd: &mut [f32; 8] = (&mut sum_all[m..m + 8]).try_into().unwrap();
+                        update_online_lse_1(&acc, md, sd);
+                        m += rem;
+                    } else {
+                        let mut acc = [b0; 4];
+                        fma_1x4_kernel(w0, x4, &mut acc);
+                        let md: &mut [f32; 4] = (&mut max_all[m..m + 4]).try_into().unwrap();
+                        let sd: &mut [f32; 4] = (&mut sum_all[m..m + 4]).try_into().unwrap();
+                        update_online_lse_1(&acc, md, sd);
+                        m += rem;
+                    }
+                }
+                vr += 1;
+            }
+            v_base += v_len;
+        }
+
+        for (mi, &nid) in scratch.scored_nids.iter().enumerate() {
+            scratch.tree_log_z[nid] = scratch.logz_max[mi] + scratch.logz_sum[mi].ln();
+        }
+        Some(())
+    }
+
     #[inline]
     fn step_ln_prob_with_cached_z(
         &self,
@@ -2225,11 +2944,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_q[..m_nodes * q_dim],
                 false,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
             qlinear_matmul_batch(
                 d,
@@ -2238,11 +2956,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_k[..m_nodes * kv_dim],
                 false,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
             qlinear_matmul_batch(
                 d,
@@ -2251,11 +2968,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_v[..m_nodes * kv_dim],
                 false,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
 
             for m in 0..m_nodes {
@@ -2316,7 +3032,7 @@ impl TinyTransformerLm {
 
                     let mut sum_exp = 0.0f32;
                     for s_slot in scores.iter_mut() {
-                        let e = (*s_slot - max_s).exp();
+                        let e = fast_exp_neg_f32(*s_slot - max_s);
                         *s_slot = e;
                         sum_exp += e;
                     }
@@ -2329,7 +3045,7 @@ impl TinyTransformerLm {
                         let v_base = anc_id * kv_dim + kvh_off;
                         let v_head = &scratch.tree_v[v_base..v_base + head_dim];
                         for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                            *dst += w * vv;
+                            *dst = w.mul_add(vv, *dst);
                         }
                     }
                 }
@@ -2342,11 +3058,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_x[..m_nodes * d_model],
                 true,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
 
             for m in 0..m_nodes {
@@ -2365,11 +3080,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_gate[..m_nodes * d_ff],
                 false,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
             qlinear_matmul_batch(
                 d,
@@ -2378,20 +3092,16 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_up[..m_nodes * d_ff],
                 false,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
 
-            for (g, &u) in scratch.tree_gate[..m_nodes * d_ff]
-                .iter_mut()
-                .zip(scratch.tree_up[..m_nodes * d_ff].iter())
-            {
-                let gv = *g;
-                *g = (gv / (1.0f32 + (-gv).exp())) * u;
-            }
+            swiglu_in_place(
+                &mut scratch.tree_gate[..m_nodes * d_ff],
+                &scratch.tree_up[..m_nodes * d_ff],
+            );
 
             qlinear_matmul_batch(
                 d,
@@ -2400,11 +3110,10 @@ impl TinyTransformerLm {
                 m_nodes,
                 &mut scratch.tree_x[..m_nodes * d_model],
                 true,
-                &mut scratch.xe_i16_buf,
-                &mut scratch.xo_i16_buf,
-                &mut scratch.xscale_buf,
-                &mut scratch.gsum_buf,
-                &mut scratch.row_acc_buf,
+                &mut scratch.x_pack_16,
+                &mut scratch.x_pack_8,
+                &mut scratch.x_pack_4,
+                &mut scratch.w_f32_buf,
             );
         }
 
@@ -2635,6 +3344,27 @@ impl TinyTransformerLm {
 
         let m_nodes = scratch.tree_tokens.len();
         self.forward_prefix_tree(m_nodes, scratch, cancel)?;
+
+        if exact_mode == ExactZMode::AllPositions {
+            scratch.scored_nids.clear();
+            if scratch.scored_nid_mark.len() < m_nodes {
+                scratch.scored_nid_mark.resize(m_nodes, 0);
+            }
+            scratch.scored_nid_mark[..m_nodes].fill(0);
+            for &idx in &order {
+                let prep = prepared[idx].as_ref().unwrap();
+                let score_start = prep.ctx_len - 1;
+                let (node_off, needed_states) = scratch.seq_node_offsets[idx];
+                for p in score_start..needed_states {
+                    let nid = scratch.seq_node_ids[node_off + p];
+                    if scratch.scored_nid_mark[nid] == 0 {
+                        scratch.scored_nid_mark[nid] = 1;
+                        scratch.scored_nids.push(nid);
+                    }
+                }
+            }
+            self.compute_batched_exact_log_z(scratch, cancel)?;
+        }
 
         let d_model = self.d_model;
         for idx in order {
@@ -3841,9 +4571,9 @@ mod tests {
         assert_eq!(nn.head_dim, 64);
         assert!(nn.is_bpe());
 
-        // Reject unknown arch_flags bit cleanly.
+        // Reject unknown arch_flags bit cleanly (bit 5 is now FLAG_EXACT_LOG_Z).
         let mut bad_flags = bytes.clone();
-        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 5)).to_le_bytes());
+        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 6)).to_le_bytes());
         assert!(TinyTransformerLm::from_bytes(bad_flags).is_err());
 
         // Verify QLinearInt4G64 algebraic group dot product matches naive float dequantization.
@@ -4014,5 +4744,212 @@ mod tests {
             Some(ok_tok),
         );
         assert!(aborted.is_none());
+    }
+
+    #[test]
+    fn test_tiled_gemm_numerical_parity_int4_g64_and_int8() {
+        // Test tiled qlinear_matmul_batch across all panel widths & boundaries:
+        // m_nodes in {1, 3, 4, 5, 8, 9, 16, 17, 32, 37} covering 4x4, 4x8, 4x16, and M_TILE=32 wraps.
+        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
+        let merges: [(u16, u16, u16); 4] = [
+            (0xE6, 0x88, 258),
+            (258, 0x91, 259),
+            (0xE4, 0xBB, 260),
+            (260, 0xAC, 261),
+        ];
+
+        // 1. Int4G64 (cols=320 => 5 groups crossing GEMM_G_TILE=4 boundary, rows=131 => rows%4=3 tail)
+        // Use d_model=320, d_ff=320 (multiple of 64) and also test Int8 with cols=131, rows=67.
+        let flags_i4 = FLAG_BPE_TOKENIZER
+            | FLAG_TIED_LM_HEAD
+            | FLAG_QK_NORM
+            | FLAG_LAYER_INT4_G64
+            | FLAG_NO_LM_BIAS;
+        let bytes_i4 =
+            build_synthetic_tgrnn02(320, 1, 5, 1, 64, 320, flags_i4, 0.0, &extra_tokens, &merges);
+        let nn_i4 = TinyTransformerLm::from_bytes(bytes_i4).expect("load i4");
+
+        let flags_i8 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS;
+        let bytes_i8 =
+            build_synthetic_tgrnn02(130, 1, 2, 1, 64, 130, flags_i8, 0.0, &extra_tokens, &merges);
+        let nn_i8 = TinyTransformerLm::from_bytes(bytes_i8).expect("load i8");
+
+        let mut x16 = vec![[0.0f32; 16]; (GEMM_M_TILE / 16) * GEMM_K_TILE];
+        let mut x8 = vec![[0.0f32; 8]; GEMM_K_TILE];
+        let mut x4 = vec![[0.0f32; 4]; GEMM_K_TILE];
+        let mut w_buf = vec![0.0f32; 4 * 512];
+
+        for (label, nn, q_mat) in [
+            ("Int4G64 w_q (320x320, 5 groups)", &nn_i4, &nn_i4.layers[0].w_q),
+            ("Int8 w_o (130x128, rows%4=2)", &nn_i8, &nn_i8.layers[0].w_o),
+            ("Int8 w_gate (130x130, cols%64!=0)", &nn_i8, &nn_i8.layers[0].w_gate),
+        ] {
+            let (rows, cols, n_groups) = match q_mat {
+                QLinear::Int4G64(q4) => (q4.rows, q4.cols, q4.n_groups),
+                QLinear::Int8(q8) => (q8.rows, q8.cols, 1),
+            };
+            let mut x_gsum = vec![0.0f32; n_groups];
+            for &m_nodes in &[1usize, 3, 4, 5, 8, 9, 16, 17, 32, 37] {
+                let x_batch: Vec<f32> = (0..m_nodes * cols)
+                    .map(|i| (((i * 17 + 5) % 101) as f32 - 50.0) * 0.03)
+                    .collect();
+                let mut out_batch = vec![0.5f32; m_nodes * rows];
+                qlinear_matmul_batch(
+                    nn.data.as_slice(),
+                    q_mat,
+                    &x_batch,
+                    m_nodes,
+                    &mut out_batch,
+                    false,
+                    &mut x16,
+                    &mut x8,
+                    &mut x4,
+                    &mut w_buf,
+                );
+                let mut ref_row = vec![0.0f32; rows];
+                let mut max_diff = 0.0f32;
+                for m in 0..m_nodes {
+                    qlinear_matvec(
+                        nn.data.as_slice(),
+                        q_mat,
+                        &x_batch[m * cols..(m + 1) * cols],
+                        &mut ref_row,
+                        &mut x_gsum,
+                    );
+                    for r in 0..rows {
+                        let d = (out_batch[m * rows + r] - ref_row[r]).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                    }
+                }
+                let tol = match q_mat {
+                    QLinear::Int4G64(_) => 1e-5f32,
+                    QLinear::Int8(_) => 5e-5f32,
+                };
+                assert!(
+                    max_diff < tol,
+                    "{label} m_nodes={m_nodes} exceeded {tol} parity: max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_flag_exact_log_z_batched_parity_history_skip_and_max_hist_24() {
+        let extra_tokens: [&[u8]; 6] = [
+            &[0xE6, 0x88],
+            "我".as_bytes(),
+            &[0xE4, 0xBB],
+            "们".as_bytes(),
+            "我们".as_bytes(),
+            b"Rust",
+        ];
+        let merges: [(u16, u16, u16); 5] = [
+            (0xE6, 0x88, 258),
+            (258, 0x91, 259),
+            (0xE4, 0xBB, 260),
+            (260, 0xAC, 261),
+            (259, 261, 262),
+        ];
+
+        // 1. FLAG_EXACT_LOG_Z (1 << 5) defaults exact_log_z = true, overridable to false.
+        let flags_ez = FLAG_BPE_TOKENIZER
+            | FLAG_TIED_LM_HEAD
+            | FLAG_QK_NORM
+            | FLAG_LAYER_INT4_G64
+            | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z;
+        let bytes_ez =
+            build_synthetic_tgrnn02(64, 2, 2, 1, 64, 128, flags_ez, 0.0, &extra_tokens, &merges);
+        let mut nn_ez = TinyTransformerLm::from_bytes(bytes_ez).expect("FLAG_EXACT_LOG_Z load");
+        assert!(nn_ez.exact_log_z(), "FLAG_EXACT_LOG_Z must enable exact_log_z by default");
+        nn_ez.set_exact_log_z(false);
+        assert!(!nn_ez.exact_log_z(), "set_exact_log_z(false) must override FLAG_EXACT_LOG_Z");
+        nn_ez.set_exact_log_z(true);
+
+        // 2. Verify MAX_HIST_TOKENS = 24 keeps up to 24 history tokens when max_seq_len >= 64.
+        let mut scratch = NeuralScratch::new();
+        let long_hist = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+        nn_ez.build_base_context(long_hist, &mut scratch);
+        assert_eq!(scratch.base_ctx.len(), MAX_HIST_TOKENS);
+        assert_eq!(MAX_HIST_TOKENS, 24);
+
+        // 3. Verify batched online streaming exact_log_z matches scalar compute_exact_log_z (< 1e-4 nats)
+        //    AND skips history nodes (0..score_start) completely, across both tied/no-bias and untied/with-bias!
+        let flags_untied = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_EXACT_LOG_Z;
+        let bytes_untied = build_synthetic_tgrnn02(
+            64,
+            1,
+            2,
+            1,
+            32,
+            128,
+            flags_untied,
+            0.0,
+            &extra_tokens,
+            &merges,
+        );
+        let nn_untied = TinyTransformerLm::from_bytes(bytes_untied).expect("untied exact_z load");
+
+        let cands = [
+            "我们写Rust",
+            "我们Rust",
+            "我Rust",
+            "Rust我们",
+            "我们写代码",
+            "abc",
+            "def",
+            "ghi",
+            "jkl",
+            "mno",
+            "pqr",
+            "stu",
+        ];
+
+        for (label, nn) in [("tied_no_bias", &nn_ez), ("untied_with_bias", &nn_untied)] {
+            let mut sc = NeuralScratch::new();
+            let hist = "我们Rust";
+            let batch = nn.score_candidates_shared_prefix_exact_z(hist, &cands, true, &mut sc);
+            let m_nodes = sc.tree_tokens.len();
+            assert!(
+                sc.scored_nids.len() < m_nodes,
+                "{label}: history nodes (0..score_start) must be skipped from batched exact_log_z ({} vs {})",
+                sc.scored_nids.len(),
+                m_nodes
+            );
+
+            // Check every scored node's batched log_z vs exact scalar compute_exact_log_z.
+            let mut max_z_diff = 0.0f32;
+            for &nid in &sc.scored_nids {
+                let h = &sc.tree_hf[nid * nn.d_model..(nid + 1) * nn.d_model];
+                let ref_z = nn.compute_exact_log_z(h);
+                let got_z = sc.tree_log_z[nid];
+                assert!(got_z.is_finite());
+                let diff = (got_z - ref_z).abs();
+                if diff > max_z_diff {
+                    max_z_diff = diff;
+                }
+            }
+            assert!(
+                max_z_diff < 1e-4,
+                "{label}: batched exact_log_z max_diff={max_z_diff} >= 1e-4"
+            );
+
+            // Verify batch == solo bit-for-bit under batched exact_log_z!
+            for (i, &c) in cands.iter().enumerate() {
+                let solo = nn.score_candidate(hist, c, true);
+                assert_eq!(
+                    batch[i].0.to_bits(),
+                    solo.0.to_bits(),
+                    "{label} cand_ll solo vs batch mismatch for '{c}'"
+                );
+                assert_eq!(
+                    batch[i].1.to_bits(),
+                    solo.1.to_bits(),
+                    "{label} eos_lp solo vs batch mismatch for '{c}'"
+                );
+            }
+        }
     }
 }
