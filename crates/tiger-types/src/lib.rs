@@ -2,22 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Active host context profile for adjusting English code-switching priors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppProfile {
-    /// Daily chat / prose (conservative lowercase short English).
-    General,
-    /// IDE / Terminal / Markdown tech notes (boosts tech English lexicon).
-    Developer,
-}
-
-impl Default for AppProfile {
-    fn default() -> Self {
-        Self::Developer
-    }
-}
-
 fn default_true() -> bool {
     true
 }
@@ -42,8 +26,8 @@ fn default_one_usize() -> usize {
     1
 }
 
-fn default_habit_half_life_days() -> f64 {
-    45.0
+fn default_habit_half_life_ticks() -> u64 {
+    10_000
 }
 
 /// Real-time tunable parameters exposed in the browser sandbox UI.
@@ -75,10 +59,6 @@ pub struct DecodeConfig {
     pub enable_1jian_stem2: bool,
     /// Automatically insert half-width spaces at Chinese <-> English/Number boundaries.
     pub pangu_spacing: bool,
-    /// Enable edit-distance-1 typo recovery for 5+ letter English words (`reivew` -> `review`).
-    pub english_typo_correct: bool,
-    /// Host app profile (`general` vs `developer`).
-    pub app_profile: AppProfile,
     /// Smart Chinese punctuation pairing (`“”`, `‘’`, `，。？！【】《》`) with automatic numeric/tech exemption (`3.14`, `12:30`).
     #[serde(default = "default_true")]
     pub smart_punctuation: bool,
@@ -106,9 +86,12 @@ pub struct DecodeConfig {
     /// Number of candidates displayed per page (default 8).
     #[serde(default = "default_page_size")]
     pub page_size: usize,
-    /// Exponential half-life in days for personal habit decay (0.0 disables decay, default 45.0).
-    #[serde(default = "default_habit_half_life_days")]
-    pub habit_half_life_days: f64,
+    /// Logical exponential half-life in committed-sentence ticks for personal habit decay (`0` disables decay, default `10_000`).
+    #[serde(default = "default_habit_half_life_ticks")]
+    pub habit_half_life_ticks: u64,
+    /// Opt-in extra dictionary pack IDs (e.g. `["developer"]`; empty by default for a clean general core).
+    #[serde(default)]
+    pub enabled_packs: Vec<String>,
 }
 
 impl Default for DecodeConfig {
@@ -127,8 +110,6 @@ impl Default for DecodeConfig {
             beam_width: 48,
             enable_1jian_stem2: false,
             pangu_spacing: true,
-            english_typo_correct: true,
-            app_profile: AppProfile::Developer,
             smart_punctuation: true,
             enable_user_learning: true,
             user_learning_scale: 1.0,
@@ -138,7 +119,8 @@ impl Default for DecodeConfig {
             traditional_output: false,
             config_version: 1,
             page_size: 8,
-            habit_half_life_days: 45.0,
+            habit_half_life_ticks: 10_000,
+            enabled_packs: Vec::new(),
         }
     }
 }
@@ -163,8 +145,6 @@ pub enum SpanKind {
     Redundant4,
     /// Modeless lowercase dictionary English word (`git`, `rust`, `review`, `github` -> `GitHub`).
     EngAuto,
-    /// Typo-corrected 5+ letter English word (`reivew` -> `review`).
-    EngTypo,
     /// Uppercase-triggered English span (`GitHub`, `PR`, `MyRpc`).
     EngCap,
     /// Single-quote `'...'` explicit verbatim English / identifier span (`'go'`, `'v0.2'`).
@@ -365,6 +345,20 @@ pub struct EngineStats {
     pub neural_model: Option<String>,
 }
 
+/// Metadata for a discoverable extra dictionary pack (e.g. `developer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub version: String,
+    pub en_word_count: usize,
+    pub zh_phrase_count: usize,
+    pub enabled: bool,
+}
+
 /// Cross-platform runtime status returned by `AsyncEngineHost` for Settings UIs (Windows/Linux/macOS/Android).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeStatus {
@@ -445,16 +439,20 @@ pub struct UserStoreSummary {
     pub wal_enabled: bool,
     pub habit_count: usize,
     pub bigram_count: usize,
+    #[serde(default)]
+    pub personal_entity_count: usize,
     pub custom_phrase_count: usize,
     pub notebook_count: usize,
+    #[serde(default)]
+    pub commit_tick: u64,
     pub top_habits: Vec<UserHabitEntry>,
     pub custom_phrases: Vec<CustomPhraseEntry>,
     pub recent_lookups: Vec<LookupNotebookEntry>,
 }
 
-/// Portable, privacy-safe `.tigersync` snapshot of personal language habits.
+/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1 & v2).
 /// Strictly excludes raw keystroke logs; includes a tombstone watermark so cleared
-/// habits do not resurrect on merge.
+/// habits do not resurrect on merge, and exports pre-decayed non-negative CRDT weights in v2.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     pub version: u32,
@@ -466,9 +464,18 @@ pub struct UserSyncSnapshot {
     #[serde(default)]
     pub bigrams: Vec<UserSyncBigram>,
     #[serde(default)]
-    pub app_affinity: Vec<UserSyncAppAffinity>,
-    #[serde(default)]
     pub negative_feedback: Vec<UserSyncNegativeFeedback>,
+    #[serde(default)]
+    pub personal_entities: Vec<UserSyncPersonalEntity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncPersonalEntity {
+    pub raw_code: String,
+    pub surface: String,
+    pub effective_weight: f64,
+    pub confirmations: u32,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -480,6 +487,8 @@ pub struct UserSyncHabit {
     pub locked_hits: u32,
     pub neg_hits: u32,
     pub updated_at: u64,
+    #[serde(default)]
+    pub effective_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -488,14 +497,8 @@ pub struct UserSyncBigram {
     pub right_char: String,
     pub hits: u32,
     pub updated_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct UserSyncAppAffinity {
-    pub app_id: String,
-    pub surface: String,
-    pub hits: u32,
-    pub updated_at: u64,
+    #[serde(default)]
+    pub effective_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -505,14 +508,17 @@ pub struct UserSyncNegativeFeedback {
     pub preferred_surface: String,
     pub count: u32,
     pub updated_at: u64,
+    #[serde(default)]
+    pub effective_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserSyncImportReport {
     pub habits_merged: usize,
     pub bigrams_merged: usize,
-    pub app_affinity_merged: usize,
     pub negative_feedback_merged: usize,
+    #[serde(default)]
+    pub personal_entities_merged: usize,
     pub total_habits: usize,
 }
 

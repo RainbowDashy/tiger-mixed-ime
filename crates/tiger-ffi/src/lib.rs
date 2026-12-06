@@ -12,11 +12,35 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tiger_core::AsyncEngineHost;
 use tiger_types::{
-    DecodeConfig, KeyAction, SessionSnapshot, UpsertPhraseRequest, UserSyncSnapshot,
+    DecodeConfig, KeyAction, PackInfo, SessionSnapshot, UpsertPhraseRequest, UserStoreSummary,
+    UserSyncSnapshot,
 };
 
 #[cfg(target_os = "android")]
 mod android_jni;
+
+#[derive(Serialize)]
+struct TogglePackJson {
+    packs: Vec<PackInfo>,
+    enabled_packs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TogglePackBody {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ForgetHabitBody {
+    query: String,
+}
+
+#[derive(Serialize)]
+struct ForgetHabitJson {
+    deleted: usize,
+    summary: UserStoreSummary,
+}
 
 /// Opaque handle owning a preemptible two-phase `AsyncEngineHost`.
 pub struct TigerEngineHandle {
@@ -129,6 +153,60 @@ pub(crate) fn dispatch_bridge_request(
                 Err(err) => json_error_string(&format!("Invalid ClearHabitsRequest JSON: {err}")),
             }
         }
+        ("POST", "/api/habits/forget") => {
+            match serde_json::from_str::<ForgetHabitBody>(trimmed_body) {
+                Ok(req) => {
+                    let trimmed = req.query.trim();
+                    if trimmed.is_empty() {
+                        json_error_string("query must not be empty")
+                    } else {
+                        match host.engine().forget_user_habit(trimmed) {
+                            Ok(deleted) => {
+                                let summary = host.engine().user_store_summary();
+                                serde_json::to_string(&ForgetHabitJson { deleted, summary })
+                                    .unwrap_or_else(|e| json_error_string(&e.to_string()))
+                            }
+                            Err(msg) => json_error_string(&msg),
+                        }
+                    }
+                }
+                Err(err) => json_error_string(&format!("Invalid ForgetHabitRequest JSON: {err}")),
+            }
+        }
+        ("GET", "/api/packs") => serde_json::to_string(&host.engine().list_packs())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("POST", "/api/packs/toggle") => {
+            match serde_json::from_str::<TogglePackBody>(trimmed_body) {
+                Ok(req) => {
+                    let id = req.id.trim().to_string();
+                    let known = host.engine().list_packs();
+                    if id.is_empty() || !known.iter().any(|p| p.id == id) {
+                        json_error_string(&format!("Unknown pack id: {id}"))
+                    } else {
+                        let mut cfg = host.default_config();
+                        if req.enabled {
+                            if !cfg.enabled_packs.iter().any(|p| p == &id) {
+                                cfg.enabled_packs.push(id);
+                            }
+                        } else {
+                            cfg.enabled_packs.retain(|p| p != &id);
+                        }
+                        match host.update_default_config(cfg) {
+                            Ok(saved) => {
+                                let packs = host.engine().set_enabled_packs(&saved.enabled_packs);
+                                serde_json::to_string(&TogglePackJson {
+                                    packs,
+                                    enabled_packs: saved.enabled_packs,
+                                })
+                                .unwrap_or_else(|e| json_error_string(&e.to_string()))
+                            }
+                            Err(msg) => json_error_string(&msg),
+                        }
+                    }
+                }
+                Err(err) => json_error_string(&format!("Invalid TogglePackRequest JSON: {err}")),
+            }
+        }
         ("GET", "/api/sync/export") => serde_json::to_string(&host.engine().export_sync_snapshot())
             .unwrap_or_else(|e| json_error_string(&e.to_string())),
         ("POST", "/api/sync/import") => {
@@ -233,33 +311,17 @@ pub unsafe extern "C" fn tiger_engine_free(engine: *mut TigerEngineHandle) {
     });
 }
 
-/// Create a new LRU-managed session for `app_id` (may be NULL). Returns 0 on error.
+/// Create a new LRU-managed session. Returns 0 on error.
 ///
 /// # Safety
 /// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
-/// `app_id`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
-pub unsafe extern "C" fn tiger_session_create(
-    engine: *mut TigerEngineHandle,
-    app_id: *const c_char,
-) -> u64 {
+pub unsafe extern "C" fn tiger_session_create(engine: *mut TigerEngineHandle) -> u64 {
     catch_ffi(0, || {
         let Some(handle) = engine.as_ref() else {
             return 0;
         };
-        let app_opt = if app_id.is_null() {
-            None
-        } else {
-            let Some(s) = c_str_to_str(app_id) else {
-                return 0;
-            };
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_owned())
-            }
-        };
-        handle.host.create_session_default(app_opt)
+        handle.host.create_session_default()
     })
 }
 
@@ -782,6 +844,102 @@ pub unsafe extern "C" fn tiger_bridge_request_json(
     })
 }
 
+/// Return discovered extra dictionary packs (`Vec<PackInfo>`) as JSON.
+/// Caller must free the returned string with `tiger_string_free`. Returns NULL if `engine` is NULL.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_list_packs_json(engine: *mut TigerEngineHandle) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let packs = handle.host.engine().list_packs();
+        to_c_string_ptr(&packs)
+    })
+}
+
+/// Toggle an extra dictionary pack by ID, persisting `config.json` and updating active sessions.
+/// Returns JSON `{"packs":[...],"enabled_packs":[...]}`.
+/// Caller must free the returned string with `tiger_string_free`. Returns NULL on error or unknown pack ID.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `pack_id`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_toggle_pack_json(
+    engine: *mut TigerEngineHandle,
+    pack_id: *const c_char,
+    enabled: bool,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(raw_id) = c_str_to_str(pack_id) else {
+            return ptr::null_mut();
+        };
+        let id = raw_id.trim().to_string();
+        if id.is_empty() {
+            return ptr::null_mut();
+        }
+        let known_packs = handle.host.engine().list_packs();
+        if !known_packs.iter().any(|p| p.id == id) {
+            return ptr::null_mut();
+        }
+        let mut cfg = handle.host.default_config();
+        if enabled {
+            if !cfg.enabled_packs.iter().any(|p| p == &id) {
+                cfg.enabled_packs.push(id);
+            }
+        } else {
+            cfg.enabled_packs.retain(|p| p != &id);
+        }
+        let Ok(saved) = handle.host.update_default_config(cfg) else {
+            return ptr::null_mut();
+        };
+        let packs = handle.host.engine().set_enabled_packs(&saved.enabled_packs);
+        to_c_string_ptr(&TogglePackJson {
+            packs,
+            enabled_packs: saved.enabled_packs,
+        })
+    })
+}
+
+/// Forget learned habits and personal entities matching `query` (surface or raw code).
+/// Returns JSON `{"deleted":N,"summary":{...}}`.
+/// Caller must free the returned string with `tiger_string_free`. Returns NULL on error or empty query.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `query`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_forget_habit_json(
+    engine: *mut TigerEngineHandle,
+    query: *const c_char,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(raw_query) = c_str_to_str(query) else {
+            return ptr::null_mut();
+        };
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return ptr::null_mut();
+        }
+        match handle.host.engine().forget_user_habit(trimmed) {
+            Ok(deleted) => {
+                let summary = handle.host.engine().user_store_summary();
+                to_c_string_ptr(&ForgetHabitJson { deleted, summary })
+            }
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
 /// Free a UTF-8 C string returned by any `tiger_*` function. Safe to call with NULL.
 ///
 /// # Safety
@@ -835,7 +993,7 @@ mod tests {
             tiger_string_free(ptr::null_mut());
             tiger_clear_live_context(ptr::null_mut());
 
-            assert_eq!(tiger_session_create(ptr::null_mut(), ptr::null()), 0);
+            assert_eq!(tiger_session_create(ptr::null_mut()), 0);
             assert!(!tiger_session_destroy(ptr::null_mut(), 1));
             assert!(tiger_process_key_json(ptr::null_mut(), 1, ptr::null(), false).is_null());
             assert!(tiger_process_key_fast_json(ptr::null_mut(), 1, ptr::null(), false).is_null());
@@ -847,7 +1005,104 @@ mod tests {
             assert!(tiger_export_sync_json(ptr::null_mut()).is_null());
             assert!(tiger_import_sync_json(ptr::null_mut(), ptr::null()).is_null());
             assert!(tiger_get_stats_json(ptr::null_mut()).is_null());
+            assert!(tiger_list_packs_json(ptr::null_mut()).is_null());
+            assert!(tiger_toggle_pack_json(ptr::null_mut(), ptr::null(), true).is_null());
+            assert!(tiger_forget_habit_json(ptr::null_mut(), ptr::null()).is_null());
         }
+    }
+
+    #[test]
+    fn test_packs_and_forget_habit_ffi_exports() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("tiger-ffi-packs-forget-{pid}"));
+        let data_dir = root.join("data");
+        let user_dir = root.join("user");
+        let dev_dir = data_dir.join("packs").join("developer");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            data_dir.join("tigress.dict.yaml"),
+            "...\n我\t2302420\tt\ttu\n虎\t150000\tzh\n",
+        )
+        .unwrap();
+        std::fs::write(data_dir.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").unwrap();
+        std::fs::write(data_dir.join("zh_lm.tsv"), "U\t我\t-4.7\nU\t虎\t-6.5\n").unwrap();
+        std::fs::write(
+            dev_dir.join("manifest.json"),
+            r#"{"id":"developer","name":"Developer","version":"1.0.0","en_lexicon":"en.tsv"}"#,
+        )
+        .unwrap();
+        std::fs::write(dev_dir.join("en.tsv"), "kubectl\tkubectl\t-7.5\t1\n").unwrap();
+
+        let data_c = CString::new(data_dir.to_str().unwrap()).unwrap();
+        let user_c = CString::new(user_dir.to_str().unwrap()).unwrap();
+
+        unsafe {
+            let engine = tiger_engine_new_with_user_dir(data_c.as_ptr(), user_c.as_ptr());
+            assert!(!engine.is_null());
+
+            // 1. tiger_list_packs_json
+            let packs_json = take_json_string(tiger_list_packs_json(engine));
+            let packs: Vec<PackInfo> = serde_json::from_str(&packs_json).unwrap();
+            assert_eq!(packs.len(), 1);
+            assert_eq!(packs[0].id, "developer");
+            assert!(!packs[0].enabled);
+
+            // 2. tiger_toggle_pack_json: unknown/empty -> NULL, valid -> enabled & persisted
+            let bad_pack = CString::new("nonexistent").unwrap();
+            let empty_pack = CString::new("   ").unwrap();
+            assert!(tiger_toggle_pack_json(engine, bad_pack.as_ptr(), true).is_null());
+            assert!(tiger_toggle_pack_json(engine, empty_pack.as_ptr(), true).is_null());
+
+            let dev_c = CString::new("developer").unwrap();
+            let enable_json = take_json_string(tiger_toggle_pack_json(engine, dev_c.as_ptr(), true));
+            let enable_val: serde_json::Value = serde_json::from_str(&enable_json).unwrap();
+            assert_eq!(enable_val["enabled_packs"], serde_json::json!(["developer"]));
+            assert_eq!(enable_val["packs"][0]["enabled"], serde_json::json!(true));
+            assert_eq!(
+                tiger_core::load_persisted_config(&user_dir).enabled_packs,
+                vec!["developer".to_string()]
+            );
+
+            let disable_json =
+                take_json_string(tiger_toggle_pack_json(engine, dev_c.as_ptr(), false));
+            let disable_val: serde_json::Value = serde_json::from_str(&disable_json).unwrap();
+            assert_eq!(disable_val["enabled_packs"], serde_json::json!([]));
+            assert_eq!(disable_val["packs"][0]["enabled"], serde_json::json!(false));
+
+            // 3. tiger_forget_habit_json: empty -> NULL, seeded habit -> deleted >= 1
+            assert!(tiger_forget_habit_json(engine, empty_pack.as_ptr()).is_null());
+            let seed_snap = UserSyncSnapshot {
+                version: 2,
+                exported_at_secs: 2000,
+                cleared_before_epoch: 0,
+                habits: vec![tiger_types::UserSyncHabit {
+                    raw_code: "zh".to_string(),
+                    context_prev: String::new(),
+                    surface: "虎".to_string(),
+                    pos_hits: 2,
+                    locked_hits: 1,
+                    neg_hits: 0,
+                    updated_at: 2000,
+                    effective_weight: None,
+                }],
+                bigrams: Vec::new(),
+                negative_feedback: Vec::new(),
+                personal_entities: Vec::new(),
+            };
+            let seed_c = CString::new(serde_json::to_string(&seed_snap).unwrap()).unwrap();
+            let _ = take_json_string(tiger_import_sync_json(engine, seed_c.as_ptr()));
+
+            let query_c = CString::new("虎").unwrap();
+            let forget_json = take_json_string(tiger_forget_habit_json(engine, query_c.as_ptr()));
+            let forget_val: serde_json::Value = serde_json::from_str(&forget_json).unwrap();
+            assert!(forget_val["deleted"].as_u64().unwrap() >= 1);
+            assert_eq!(forget_val["summary"]["habit_count"], serde_json::json!(0));
+
+            tiger_engine_free(engine);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -870,16 +1125,12 @@ mod tests {
             assert!(stats.tiger_char_count > 50_000);
             assert!(stats.en_word_count > 0);
 
-            // 2. Session creation (named app_id + NULL app_id + invalid UTF-8 rejection)
-            let app_id = CString::new("com.apple.Terminal").unwrap();
-            let sid1 = tiger_session_create(engine, app_id.as_ptr());
-            let sid2 = tiger_session_create(engine, ptr::null());
+            // 2. Session creation
+            let sid1 = tiger_session_create(engine);
+            let sid2 = tiger_session_create(engine);
             assert_ne!(sid1, 0);
             assert_ne!(sid2, 0);
             assert_ne!(sid1, sid2);
-
-            let invalid_utf8: [c_char; 3] = [0xFFu8 as c_char, 0xFEu8 as c_char, 0];
-            assert_eq!(tiger_session_create(engine, invalid_utf8.as_ptr()), 0);
 
             // 3. Process keys (normal typing -> "写个")
             let mut last_snap: Option<SessionSnapshot> = None;
@@ -1092,7 +1343,6 @@ mod tests {
         use std::fs;
         use std::thread;
         use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-        use tiger_types::AppProfile;
 
         #[derive(serde::Deserialize)]
         struct PollResp {
@@ -1136,11 +1386,10 @@ mod tests {
                 "synthetic tiger-micro-4l.tgrnn must be auto-mounted"
             );
 
-            let sid = tiger_session_create(engine, ptr::null());
+            let sid = tiger_session_create(engine);
             assert_ne!(sid, 0);
 
             let mut cfg = DecodeConfig::default();
-            cfg.app_profile = AppProfile::General;
             cfg.enable_user_learning = false;
             let cfg_c = CString::new(serde_json::to_string(&cfg).unwrap()).unwrap();
             let _ = take_json_string(tiger_set_config_json(engine, sid, cfg_c.as_ptr()));

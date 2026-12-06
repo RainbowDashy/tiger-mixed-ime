@@ -4,116 +4,16 @@ use crate::dict::TigerDict;
 pub use crate::fivegram::FivegramProbCache;
 use crate::fivegram::{FivegramLm, EOS_CP};
 use crate::neural::TinyTransformerLm;
+use crate::packs::PackOverlay;
 
 /// Hybrid context token: a single Chinese char is `Zh(c)`, and an ENTIRE English span
-/// (`EngAuto`, `EngCap`, `EngVerbatim`, `EngTypo`) collapses to a single `En` token so
+/// (`EngAuto`, `EngCap`, `EngVerbatim`) collapses to a single `En` token so
 /// multi-letter English words never flush Chinese left-context!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContextToken {
     Bos,
     Zh(char),
     En,
-}
-
-/// Curated high-value modern systems/AI/IME Chinese 2-3 char compounds with strong
-/// cohesion weights so technical prose does not degrade to archaic/generic homocode phrases
-/// (e.g. `词库→话音`, `回滚→回通`, `开销→开锁`, `短词→短讯`, `零遥测→除遥测`).
-const CURATED_TECH_COMPOUNDS: &[(&str, f64)] = &[
-    ("词表", 2.12),
-    ("词库", 2.12),
-    ("裁剪", 2.12),
-    ("仿射", 2.12),
-    ("量化", 2.12),
-    ("首帧", 2.12),
-    ("回滚", 2.12),
-    ("内核态", 2.18),
-    ("用户态", 2.18),
-    ("零拷贝", 2.18),
-    ("遥测", 2.12),
-    ("短词", 2.12),
-    ("开销", 2.12),
-    ("重排", 2.12),
-    ("微调", 2.12),
-    ("蒸馏", 2.12),
-    ("剪枝", 2.12),
-    ("算子", 2.12),
-    ("张量", 2.12),
-    ("显存", 2.12),
-    ("吞吐", 2.12),
-    ("延迟", 2.12),
-    ("缓存", 2.12),
-    ("索引", 2.12),
-    ("并发", 2.12),
-    ("协程", 2.12),
-    ("异步", 2.12),
-    ("锁竞争", 2.18),
-    ("冷启动", 2.18),
-    ("热更新", 2.18),
-    ("高可用", 2.18),
-    ("微服务", 2.18),
-    ("容器化", 2.18),
-    ("向量化", 2.18),
-    ("分词器", 2.18),
-    ("注意力", 2.18),
-    ("上下文", 2.18),
-    ("提示词", 2.18),
-    ("智能体", 2.18),
-    ("安装包", 2.18),
-    ("候选栏", 2.18),
-    ("预编辑", 2.18),
-    ("快捷键", 2.18),
-    ("虎码", 2.18),
-    ("码表", 2.12),
-    ("简码", 2.12),
-    ("全码", 2.12),
-    ("选重", 2.12),
-    ("顶屏", 2.12),
-    ("反查", 2.12),
-    ("文档", 2.12),
-    ("分层", 2.12),
-    ("深层", 2.12),
-    ("底层", 2.12),
-    ("嵌入层", 2.18),
-    ("抽象层", 2.18),
-    ("层级", 2.12),
-    ("内存", 2.12),
-    ("内存池", 2.18),
-    ("连接池", 2.18),
-    ("数据集", 2.18),
-    ("预取", 2.12),
-    ("背压", 2.12),
-    ("定位", 2.12),
-    ("低秩", 2.12),
-    ("子词", 2.12),
-    ("前缀", 2.12),
-    ("访存", 2.12),
-    ("分片", 2.12),
-    ("解耦", 2.12),
-    ("幂等", 2.12),
-    ("熔断", 2.12),
-    ("对齐", 2.12),
-    ("表征", 2.12),
-    ("散度", 2.12),
-    ("收敛", 2.12),
-];
-
-fn inject_curated_tech_compounds(words_short: &mut HashMap<[char; 5], f64>) {
-    for &(word, weight) in CURATED_TECH_COMPOUNDS {
-        let mut key = ['\0'; 5];
-        let mut len = 0usize;
-        for c in word.chars() {
-            if len < 5 {
-                key[len] = c;
-                len += 1;
-            }
-        }
-        if (2..=5).contains(&len) {
-            let entry = words_short.entry(key).or_insert(weight);
-            if weight > *entry {
-                *entry = weight;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,8 +215,6 @@ impl ZhLm {
             }
         }
 
-        inject_curated_tech_compounds(&mut words_short);
-
         let bigram_count = bigrams.len();
         let trigram_count = trigrams.len();
         let phrase_count = words_short.len() + long_word_count;
@@ -384,12 +282,11 @@ impl ZhLm {
         has_kn_meta: bool,
         bigrams: HashMap<(char, char), f64>,
         trigrams: HashMap<(char, char, char), f64>,
-        mut words_short: HashMap<[char; 5], f64>,
+        words_short: HashMap<[char; 5], f64>,
         x_left: HashMap<char, f64>,
         x_right: HashMap<char, f64>,
         phrase_count: usize,
     ) -> Self {
-        inject_curated_tech_compounds(&mut words_short);
         let bigram_count = bigrams.len();
         let trigram_count = trigrams.len();
         let phrase_count = phrase_count.max(words_short.len());
@@ -605,14 +502,57 @@ impl ZhLm {
     }
 
     #[inline]
+    fn word_cohesion_with_overlay(
+        &self,
+        key: &[char; 5],
+        pack_overlay: Option<&PackOverlay>,
+    ) -> Option<f64> {
+        let base = self.words_short.get(key).copied();
+        let pack = pack_overlay.and_then(|po| {
+            let key6 = [key[0], key[1], key[2], key[3], key[4], '\0'];
+            po.zh_phrase_weight(&key6)
+        });
+        match (base, pack) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    fn word_cohesion_6_with_overlay(
+        &self,
+        key: &[char; 6],
+        pack_overlay: Option<&PackOverlay>,
+    ) -> Option<f64> {
+        let base = if key[5] == '\0' {
+            self.words_short
+                .get(&[key[0], key[1], key[2], key[3], key[4]])
+                .copied()
+        } else {
+            None
+        };
+        let pack = pack_overlay.and_then(|po| po.zh_phrase_weight(key));
+        match (base, pack) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn apply_oov_compound_rescue_with_match(
         &self,
         base: f64,
         matched_order: u8,
         hist_depth: u8,
         ch: char,
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
+        pack_overlay: Option<&PackOverlay>,
     ) -> (f64, f64) {
         // OOV & pruned-backoff compound rescue:
         // - When the 5-gram has NO observed bigram (`!observed`), apply full OOV rescue.
@@ -621,7 +561,7 @@ impl ZhLm {
         // - When a compact/pruned 5-gram backs off (`matched_order <= 2` despite `hist_depth >= 2`,
         //   or `matched_order < best_w_len` inside a `>= 3`-char word), apply a monotonic `W` boost
         //   proportional to backoff severity.
-        let tlen = (zh_tail_len as usize).min(4);
+        let tlen = (zh_tail_len as usize).min(zh_tail.len()).min(5);
         let mut best_w = 0.0_f64;
         let mut best_w_len = 0_u8;
         if tlen >= 1 {
@@ -632,12 +572,29 @@ impl ZhLm {
                 .is_some_and(|fg| fg.has_bigram(prev_c as u32, ch as u32));
             for prefix_take in 1..=tlen {
                 let start = tlen - prefix_take;
-                let mut key = ['\0'; 5];
-                for j in 0..prefix_take {
-                    key[j] = zh_tail[start + j];
-                }
-                key[prefix_take] = ch;
-                if let Some(&b) = self.words_short.get(&key) {
+                let cohesion = if prefix_take == 5 {
+                    if pack_overlay.is_none() {
+                        None
+                    } else {
+                        let key6 = [
+                            zh_tail[start],
+                            zh_tail[start + 1],
+                            zh_tail[start + 2],
+                            zh_tail[start + 3],
+                            zh_tail[start + 4],
+                            ch,
+                        ];
+                        self.word_cohesion_6_with_overlay(&key6, pack_overlay)
+                    }
+                } else {
+                    let mut key = ['\0'; 5];
+                    for j in 0..prefix_take {
+                        key[j] = zh_tail[start + j];
+                    }
+                    key[prefix_take] = ch;
+                    self.word_cohesion_with_overlay(&key, pack_overlay)
+                };
+                if let Some(b) = cohesion {
                     let wlen = prefix_take as u8 + 1;
                     if b > best_w || (b == best_w && wlen > best_w_len) {
                         best_w = b;
@@ -653,7 +610,7 @@ impl ZhLm {
                 } else if best_w >= 0.45 {
                     return (base + 1.6 + 3.2 * (best_w - 0.45), best_w);
                 }
-            } else if best_w >= 2.08 {
+            } else if best_w >= 2.08 && matched_order < 4 {
                 let extra = if matched_order <= 2 && hist_depth >= 2 {
                     2.05
                 } else {
@@ -695,23 +652,25 @@ impl ZhLm {
         &self,
         base: f64,
         ch: char,
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
     ) -> f64 {
-        self.apply_oov_compound_rescue_with_match(base, 1, 1, ch, zh_tail, zh_tail_len)
+        self.apply_oov_compound_rescue_with_match(base, 1, 1, ch, zh_tail, zh_tail_len, None)
             .0
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn finish_score_zh_5g_detailed(
         &self,
         base: f64,
         matched_order: u8,
         hist_depth: u8,
         ch: char,
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
         let (rescued, best_w) = self.apply_oov_compound_rescue_with_match(
             base,
@@ -720,6 +679,7 @@ impl ZhLm {
             ch,
             zh_tail,
             zh_tail_len,
+            pack_overlay,
         );
         let total = if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
             rescued - 4.5
@@ -741,7 +701,7 @@ impl ZhLm {
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
     ) -> f64 {
         self.score_zh_5g_with_guard(ch, h_cps, zh_tail, zh_tail_len, true)
@@ -752,9 +712,10 @@ impl ZhLm {
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
         let (base, matched_order) = if let Some(fg) = &self.fivegram {
             fg.step_ln_prob_with_order(h_cps, ch as u32)
@@ -770,6 +731,7 @@ impl ZhLm {
             zh_tail,
             zh_tail_len,
             apply_oov_guard,
+            pack_overlay,
         )
     }
 
@@ -778,11 +740,11 @@ impl ZhLm {
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
     ) -> f64 {
-        self.score_zh_5g_detailed(ch, h_cps, zh_tail, zh_tail_len, apply_oov_guard)
+        self.score_zh_5g_detailed(ch, h_cps, zh_tail, zh_tail_len, apply_oov_guard, None)
             .total
     }
 
@@ -819,7 +781,7 @@ impl ZhLm {
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         cache: &mut FivegramProbCache,
     ) -> f64 {
@@ -827,13 +789,15 @@ impl ZhLm {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_zh_5g_cached_detailed(
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
         cache: &mut FivegramProbCache,
     ) -> ZhStepBreakdown {
         let (base, matched_order) =
@@ -847,6 +811,7 @@ impl ZhLm {
             zh_tail,
             zh_tail_len,
             apply_oov_guard,
+            pack_overlay,
         )
     }
 
@@ -855,13 +820,21 @@ impl ZhLm {
         &self,
         ch: char,
         h_cps: &[u32],
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
         cache: &mut FivegramProbCache,
     ) -> f64 {
-        self.score_zh_5g_cached_detailed(ch, h_cps, zh_tail, zh_tail_len, apply_oov_guard, cache)
-            .total
+        self.score_zh_5g_cached_detailed(
+            ch,
+            h_cps,
+            zh_tail,
+            zh_tail_len,
+            apply_oov_guard,
+            None,
+            cache,
+        )
+        .total
     }
 
     #[inline]
@@ -1083,29 +1056,31 @@ X\tR\t写\t0.9
         }
     }
 
-    /// Interpolated trigram/bigram/unigram log-probability + 2..=5 char word cohesion bonus (`W`).
+    /// Interpolated trigram/bigram/unigram log-probability + 2..=6 char word cohesion bonus (`W`).
     pub fn score_zh_char(
         &self,
         ch: char,
         prev2: ContextToken,
         prev1: ContextToken,
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         dict: &TigerDict,
     ) -> f64 {
-        self.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict)
+        self.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict, None)
             .total
     }
 
     /// Detailed 3-gram scoring breakdown separating pure n-gram log-prob from lexical `W` bonus.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_zh_char_detailed(
         &self,
         ch: char,
         prev2: ContextToken,
         prev1: ContextToken,
-        zh_tail: &[char; 4],
+        zh_tail: &[char],
         zh_tail_len: u8,
         dict: &TigerDict,
+        pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
         let m_ch = self.char_lm_meta(ch, dict);
         let u_kn = m_ch.ln_kn_u.exp();
@@ -1173,18 +1148,35 @@ X\tR\t写\t0.9
         };
         let matched_ngram = matched_order >= 2;
 
-        // Check 2..=5 char contiguous Chinese word suffixes ending at `ch`.
-        let tlen = (zh_tail_len as usize).min(4);
+        // Check 2..=6 char contiguous Chinese word suffixes ending at `ch` (6-char via pack overlay).
+        let tlen = (zh_tail_len as usize).min(zh_tail.len()).min(5);
         let mut best_word_bonus = 0.0_f64;
         let mut raw_best_w_matched = 0.0_f64;
         for prefix_take in 1..=tlen {
             let start = tlen - prefix_take;
-            let mut key = ['\0'; 5];
-            for j in 0..prefix_take {
-                key[j] = zh_tail[start + j];
-            }
-            key[prefix_take] = ch;
-            if let Some(&raw_bonus) = self.words_short.get(&key) {
+            let raw_bonus_opt = if prefix_take == 5 {
+                if pack_overlay.is_none() {
+                    None
+                } else {
+                    let key6 = [
+                        zh_tail[start],
+                        zh_tail[start + 1],
+                        zh_tail[start + 2],
+                        zh_tail[start + 3],
+                        zh_tail[start + 4],
+                        ch,
+                    ];
+                    self.word_cohesion_6_with_overlay(&key6, pack_overlay)
+                }
+            } else {
+                let mut key = ['\0'; 5];
+                for j in 0..prefix_take {
+                    key[j] = zh_tail[start + j];
+                }
+                key[prefix_take] = ch;
+                self.word_cohesion_with_overlay(&key, pack_overlay)
+            };
+            if let Some(raw_bonus) = raw_bonus_opt {
                 let bonus = if prefix_take == 1 && matched_ngram {
                     if raw_bonus >= 1.6 {
                         raw_bonus
@@ -1243,7 +1235,11 @@ X\tR\t写\t0.9
 
     /// Non-overlapping optimal word-partition adjustment (`dp_best - overlapping_sum <= 0.0`)
     /// to penalize overlapping `W` double-counts in 3-gram N-best reranking.
-    pub(crate) fn nbest_partition_adjustment(&self, zh_run: &[char]) -> f64 {
+    pub(crate) fn nbest_partition_adjustment(
+        &self,
+        zh_run: &[char],
+        pack_overlay: Option<&PackOverlay>,
+    ) -> f64 {
         let n = zh_run.len();
         if n < 3 {
             return 0.0;
@@ -1261,14 +1257,14 @@ X\tR\t写\t0.9
         for end in 1..=n {
             let mut best = dp_slice[end - 1];
             let mut max_ending_here = 0.0_f64;
-            let max_len = end.min(5);
+            let max_len = end.min(6);
             for wlen in 2..=max_len {
                 let start = end - wlen;
-                let mut key = ['\0'; 5];
+                let mut key = ['\0'; 6];
                 for j in 0..wlen {
                     key[j] = zh_run[start + j];
                 }
-                if let Some(&w) = self.words_short.get(&key) {
+                if let Some(w) = self.word_cohesion_6_with_overlay(&key, pack_overlay) {
                     if w > max_ending_here {
                         max_ending_here = w;
                     }
@@ -1303,10 +1299,10 @@ X\tR\t写\t0.9
 }
 
 /// Seed `[prev2, prev1]` and `zh_tail` from `committed_history` so left-context carries across commits!
-pub fn seed_context_from_history(history: &str) -> ([ContextToken; 2], [char; 4], u8) {
+pub fn seed_context_from_history(history: &str) -> ([ContextToken; 2], [char; 5], u8) {
     let trimmed = history.trim_end_matches(' ');
     if trimmed.is_empty() {
-        return ([ContextToken::Bos, ContextToken::Bos], ['\0'; 4], 0);
+        return ([ContextToken::Bos, ContextToken::Bos], ['\0'; 5], 0);
     }
 
     // Inspect at most the last 64 characters of `committed_history` for O(1) left-context LM scoring.
@@ -1348,8 +1344,8 @@ pub fn seed_context_from_history(history: &str) -> ([ContextToken; 2], [char; 4]
         ContextToken::Bos
     };
 
-    let take = zh_run.len().min(4);
-    let mut tail = ['\0'; 4];
+    let take = zh_run.len().min(5);
+    let mut tail = ['\0'; 5];
     for (i, &c) in zh_run[zh_run.len() - take..].iter().enumerate() {
         tail[i] = c;
     }
@@ -1373,26 +1369,32 @@ mod tests {
 
     #[test]
     fn test_curated_tech_compounds_injected_and_oov_rescue_tiers() {
-        let lm = ZhLm::from_tsv("W\t高内聚\t1.90\n");
+        let mut lm = ZhLm::from_tsv(
+            "\
+W\t高内聚\t1.90
+W\t词库\t2.12
+W\t回滚\t1.00
+W\t短词\t0.55
+",
+        );
 
-        // Curated 2-char & 3-char compounds are present with strong cohesion weights.
-        let key_ciku = ['词', '库', '\0', '\0', '\0'];
-        let key_huigun = ['回', '滚', '\0', '\0', '\0'];
+        // Bare core must NOT silently inject hardcoded developer tech compounds (`内核态` absent until pack enabled).
         let key_neih = ['内', '核', '态', '\0', '\0'];
-        let key_wendang = ['文', '档', '\0', '\0', '\0'];
+        assert!(lm.words_short.get(&key_neih).is_none());
+
+        // Explicit W rows & Rime phrase dict ingestion populate monotonic W weights.
+        lm.ingest_rime_phrase_dict("---\nname: test\n...\n内存池\t500000\n");
+        let key_ciku = ['词', '库', '\0', '\0', '\0'];
         let key_neicunchi = ['内', '存', '池', '\0', '\0'];
-        assert!(lm.words_short.get(&key_ciku).copied().unwrap_or(0.0) >= 2.08);
-        assert!(lm.words_short.get(&key_huigun).copied().unwrap_or(0.0) >= 2.08);
-        assert!(lm.words_short.get(&key_neih).copied().unwrap_or(0.0) >= 2.08);
-        assert!(lm.words_short.get(&key_wendang).copied().unwrap_or(0.0) >= 2.08);
-        assert!(lm.words_short.get(&key_neicunchi).copied().unwrap_or(0.0) >= 2.08);
+        assert!((lm.words_short[&key_ciku] - 2.12).abs() < 1e-12);
+        assert!(lm.words_short[&key_neicunchi] >= 1.85);
 
-        // Full OOV rescue when fivegram is absent (observed == false):
-        let oov_boosted = lm.apply_oov_compound_rescue(-6.0, '库', &['词', '\0', '\0', '\0'], 1);
-        assert!(oov_boosted > -1.0, "expected full OOV rescue, got {oov_boosted}");
-
-        // Without a matching compound, score is unchanged:
+        // Monotonic OOV rescue tiers when fivegram is absent (observed == false):
+        let high_boost = lm.apply_oov_compound_rescue(-6.0, '库', &['词', '\0', '\0', '\0'], 1);
+        let mid_boost = lm.apply_oov_compound_rescue(-6.0, '滚', &['回', '\0', '\0', '\0'], 1);
+        let low_boost = lm.apply_oov_compound_rescue(-6.0, '词', &['短', '\0', '\0', '\0'], 1);
         let unchanged = lm.apply_oov_compound_rescue(-6.0, '木', &['词', '\0', '\0', '\0'], 1);
+        assert!(high_boost > mid_boost && mid_boost > low_boost && low_boost > unchanged);
         assert!((unchanged - (-6.0)).abs() < 1e-12);
     }
 
@@ -1629,6 +1631,11 @@ W\t文件\t1.80
 W\t写木\t1.20
 W\t轻词\t0.65
 W\t高内聚\t1.90
+W\t词表\t2.12
+W\t高可用\t2.18
+W\t内存\t2.12
+W\t内存池\t2.18
+W\t内核态\t2.18
 ",
         );
         let dict = TigerDict::from_yaml(
@@ -1644,6 +1651,7 @@ W\t高内聚\t1.90
             &['\0'; 4],
             0,
             &dict,
+            None,
         );
         assert_eq!(b1.matched_order, 1);
         assert_eq!(b1.hist_depth, 0);
@@ -1672,6 +1680,7 @@ W\t高内聚\t1.90
             &['文', '\0', '\0', '\0'],
             1,
             &dict,
+            None,
         );
         assert_eq!(b2.matched_order, 2);
         assert_eq!(b2.hist_depth, 1);
@@ -1687,6 +1696,7 @@ W\t高内聚\t1.90
             &['写', '文', '\0', '\0'],
             2,
             &dict,
+            None,
         );
         assert_eq!(b3.matched_order, 3);
         assert_eq!(b3.hist_depth, 2);
@@ -1702,6 +1712,7 @@ W\t高内聚\t1.90
             &['写', '\0', '\0', '\0'],
             1,
             &dict,
+            None,
         );
         assert_eq!(b_bo.matched_order, 1);
         assert_eq!(b_bo.hist_depth, 1);
@@ -1716,6 +1727,7 @@ W\t高内聚\t1.90
             &['词', '\0', '\0', '\0'],
             1,
             true,
+            None,
         );
         assert_eq!(b5.matched_order, 1);
         assert_eq!(b5.hist_depth, 1);
@@ -1743,6 +1755,7 @@ W\t高内聚\t1.90
             &['词', '\0', '\0', '\0'],
             1,
             true,
+            None,
             &mut fg_cache,
         );
         assert_eq!(b5_cached, b5);
@@ -1850,5 +1863,194 @@ W\t微弱词\t1.20
         assert_eq!(entries[5].dict_rank1, 5);
         // Confirm rank<=2 pair (a_chars[0], b_chars[0]) and low-W pair (a_chars[2], b_chars[0]) excluded.
         assert!(entries.iter().all(|e| e.c1 != a_chars[0] && e.c1 != a_chars[2]));
+    }
+
+    #[test]
+    fn test_p0_4_matched_order_ge4_strict_w_cap_no_base_clamp_bypass() {
+        // Build minimal TCSKNM03 v2 5-gram containing observed bigram `内 -> 存`.
+        const HDR: usize = 256;
+        const BMETA: usize = 40;
+        let vocab: &[(&str, u8)] = &[
+            ("<unk>", 10),
+            ("<s>", 20),
+            ("</s>", 20),
+            ("内", 180),
+            ("存", 180),
+        ];
+        let mut buf = vec![0u8; HDR];
+        let vocab_off = buf.len() as u64;
+        for &(tok, qp) in vocab {
+            let b = tok.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+            buf.push(qp);
+            buf.push(0u8);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_off;
+
+        // Order 2: [3 (`内`)] -> (4 `存`, q=200)
+        let bi_block_off = buf.len() as u64;
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.push(0u8);
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.push(200u8);
+
+        let bi_idx_off = buf.len() as u64;
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 6]);
+        buf.extend_from_slice(&bi_block_off.to_le_bytes());
+
+        let mut dir_offsets = [0u64; 4];
+        for o in 0..4 {
+            dir_offsets[o] = buf.len() as u64;
+            let start = buf.len();
+            buf.resize(start + 256 * BMETA, 0);
+            if o == 0 {
+                let p = start + 3 * BMETA;
+                buf[p + 16..p + 24].copy_from_slice(&bi_idx_off.to_le_bytes());
+                buf[p + 24..p + 28].copy_from_slice(&1u32.to_le_bytes());
+                buf[p + 28..p + 32].copy_from_slice(&1u32.to_le_bytes());
+            }
+        }
+
+        let total_len = buf.len() as u64;
+        buf[0..8].copy_from_slice(b"TCSKNM03");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(HDR as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&total_len.to_le_bytes());
+        buf[24..28].copy_from_slice(&5u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&(vocab.len() as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&256u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&16u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&vocab_off.to_le_bytes());
+        buf[48..56].copy_from_slice(&vocab_bytes.to_le_bytes());
+        buf[56..58].copy_from_slice(&0u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&1u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&2u16.to_le_bytes());
+        for o in 0..4 {
+            let p = 64 + o * 24;
+            buf[p..p + 8].copy_from_slice(&dir_offsets[o].to_le_bytes());
+        }
+        for i in 0..5 {
+            let p = 160 + i * 16;
+            buf[p..p + 4].copy_from_slice(&((-60_000_000i32) as u32).to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&20_000_000u32.to_le_bytes());
+            buf[p + 8..p + 12].copy_from_slice(&((-20_000_000i32) as u32).to_le_bytes());
+            buf[p + 12..p + 16].copy_from_slice(&10_000_000u32.to_le_bytes());
+        }
+
+        let mut lm = ZhLm::from_tsv("W\t内存\t2.18\n");
+        let fg = FivegramLm::from_bytes(buf).expect("synthetic 5g");
+        assert!(fg.has_bigram('内' as u32, '存' as u32));
+        lm.set_fivegram(fg);
+
+        // Observed bigram + `best_w >= 2.08` + `matched_order >= 4`:
+        // Core Invariant #2 MUST cap W boost at `<= 0.60` WITHOUT `base.max(-3.0)` clamping!
+        let (rescued_o4, best_w) = lm.apply_oov_compound_rescue_with_match(
+            -6.0,
+            4,
+            4,
+            '存',
+            &['内', '\0', '\0', '\0'],
+            1,
+            None,
+        );
+        assert!((best_w - 2.18).abs() < 1e-12);
+        assert!(
+            (rescued_o4 - (-5.40)).abs() < 1e-12,
+            "matched_order=4 must cap W boost to <= 0.60 without base.max(-3.0) bypass, got {rescued_o4}"
+        );
+
+        let (rescued_o5, _) = lm.apply_oov_compound_rescue_with_match(
+            -7.5,
+            5,
+            4,
+            '存',
+            &['内', '\0', '\0', '\0'],
+            1,
+            None,
+        );
+        assert!(
+            (rescued_o5 - (-6.90)).abs() < 1e-12,
+            "matched_order=5 must cap W boost to <= 0.60, got {rescued_o5}"
+        );
+
+        // Pruned backoff (`matched_order == 2`, `hist_depth == 2`) still receives backoff rescue.
+        let (rescued_bo, _) = lm.apply_oov_compound_rescue_with_match(
+            -6.0,
+            2,
+            2,
+            '存',
+            &['内', '\0', '\0', '\0'],
+            1,
+            None,
+        );
+        assert!(
+            rescued_bo > rescued_o4 + 2.0,
+            "pruned backoff matched_order=2 should still receive backoff rescue, got {rescued_bo}"
+        );
+    }
+
+    #[test]
+    fn test_r2_6char_pack_phrase_forward_w_3g_5g_and_nbest_partition() {
+        let dict = TigerDict::from_yaml(
+            "...\n人\t50000\taa\n工\t50000\tbb\n智\t50000\tcc\n能\t50000\tdd\n技\t50000\tee\n术\t50000\tff\n",
+        )
+        .unwrap();
+        let lm = ZhLm::from_tsv("");
+        let mut ov = PackOverlay::default();
+        ov.zh_phrases_short
+            .insert(['人', '工', '智', '能', '技', '术'], 1.85);
+
+        let tail5 = ['人', '工', '智', '能', '技'];
+        // 1. Forward 3-gram scoring with 5-char `zh_tail` fires 6-char pack `W` cohesion!
+        let bd3_no_pack = lm.score_zh_char_detailed(
+            '术',
+            ContextToken::Zh('能'),
+            ContextToken::Zh('技'),
+            &tail5,
+            5,
+            &dict,
+            None,
+        );
+        let bd3_with_pack = lm.score_zh_char_detailed(
+            '术',
+            ContextToken::Zh('能'),
+            ContextToken::Zh('技'),
+            &tail5,
+            5,
+            &dict,
+            Some(&ov),
+        );
+        assert!(
+            (bd3_with_pack.matched_word_w - 1.85).abs() < 1e-12,
+            "expected 6-char pack W=1.85 in 3-gram, got {}",
+            bd3_with_pack.matched_word_w
+        );
+        assert!(
+            (bd3_with_pack.total - bd3_no_pack.total - 1.85).abs() < 1e-12,
+            "expected +1.85 forward 3-gram cohesion boost"
+        );
+
+        // 2. Forward 5-gram OOV/backoff rescue with 5-char `zh_tail` fires 6-char pack `W`!
+        let (rescued_no_pack, w_no_pack) =
+            lm.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, None);
+        let (rescued_with_pack, w_with_pack) =
+            lm.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, Some(&ov));
+        assert_eq!(w_no_pack, 0.0);
+        assert!((w_with_pack - 1.85).abs() < 1e-12);
+        assert!(
+            rescued_with_pack > rescued_no_pack + 4.0,
+            "expected strong 6-char pack W rescue in 5-gram, got {rescued_with_pack} vs {rescued_no_pack}"
+        );
+
+        // 3. `nbest_partition_adjustment` over the 6-char phrase has zero phantom penalty!
+        let run6 = ['人', '工', '智', '能', '技', '术'];
+        let adj = lm.nbest_partition_adjustment(&run6, Some(&ov));
+        assert!(
+            adj.abs() < 1e-12,
+            "6-char pack phrase must have zero phantom penalty in nbest_partition_adjustment, got {adj}"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Pure, testable translation from Win32 `WPARAM` virtual keys + modifier state
 //! into `tiger_types::KeyAction`.
 
-use tiger_types::KeyAction;
+use tiger_types::{InputMode, KeyAction};
 
 // Standard Win32 Virtual-Key codes (defined directly so this module compiles
 // and runs unit tests on non-Windows hosts as well).
@@ -56,19 +56,25 @@ pub fn query_modifiers() -> Modifiers {
     }
 }
 
-/// Map a Win32 `WPARAM` virtual key code and modifier state to an optional
-/// `tiger_types::KeyAction`.
+/// Map a Win32 `WPARAM` virtual key code, modifier state, and current session
+/// composition state (`is_composing`, `mode`) to an optional `tiger_types::KeyAction`.
 ///
 /// Returns `None` when the keystroke should be passed straight through to the
-/// host application (for example, Ctrl/Alt shortcuts, navigation keys, or
-/// control keys like Space/Enter/Backspace/Escape while not composing).
-pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Option<KeyAction> {
+/// host application (for example, Ctrl/Alt shortcuts, navigation keys, control
+/// keys while idle, or bare digits/operators while idle).
+pub fn map_virtual_key(
+    wparam: usize,
+    mods: Modifiers,
+    is_composing: bool,
+    mode: InputMode,
+) -> Option<KeyAction> {
     // Always pass through Ctrl / Alt keyboard shortcuts to the host app.
     if mods.ctrl || mods.alt {
         return None;
     }
 
     let vk = (wparam & 0xFFFF) as u16;
+    let in_verbatim_or_cap = matches!(mode, InputMode::VerbatimSpan | InputMode::CapSpan);
 
     match vk {
         VK_SPACE => is_composing.then_some(KeyAction::Space),
@@ -88,8 +94,11 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
             })
         }
 
-        // Digits 1..=9: candidate selection while composing (unshifted),
-        // shifted symbols (`!@#$%^&*(`), or literal digits.
+        // Digits 1..=9: pass through bare digits when idle; while composing,
+        // route as `KeyAction::Char` so `Session::handle_printable_char` uniformly
+        // handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and `SelectCandidate`.
+        // Shifted symbols: `!` and `(` are ZH punctuation triggers even when idle;
+        // operators `@#$%^&*` pass through untouched when idle.
         VK_1..=VK_9 => {
             if mods.shift {
                 let shifted = match vk {
@@ -104,22 +113,29 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
                     0x39 => '(',
                     _ => return None,
                 };
+                if !is_composing && !matches!(shifted, '!' | '(') {
+                    return None;
+                }
                 Some(KeyAction::Char { ch: shifted })
             } else if is_composing {
-                Some(KeyAction::SelectCandidate {
-                    index: (vk - VK_0) as usize,
-                })
-            } else {
                 Some(KeyAction::Char {
                     ch: (b'0' + (vk - VK_0) as u8) as char,
                 })
+            } else {
+                None
             }
         }
 
-        // Digit 0 / ')'
-        VK_0 => Some(KeyAction::Char {
-            ch: if mods.shift { ')' } else { '0' },
-        }),
+        // Digit 0 (pass through when idle) / ')' (smart punct trigger)
+        VK_0 => {
+            if mods.shift {
+                Some(KeyAction::Char { ch: ')' })
+            } else if is_composing {
+                Some(KeyAction::Char { ch: '0' })
+            } else {
+                None
+            }
+        }
 
         // US-layout OEM punctuation keys (including `;`, `'`, `` ` ``, `/`)
         VK_OEM_1 => Some(KeyAction::Char {
@@ -127,8 +143,10 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
         }),
         VK_OEM_PLUS => {
             if mods.shift {
-                Some(KeyAction::Char { ch: '+' })
-            } else if is_composing {
+                is_composing.then_some(KeyAction::Char { ch: '+' })
+            } else if !is_composing {
+                None
+            } else if !in_verbatim_or_cap {
                 Some(KeyAction::PageNext)
             } else {
                 Some(KeyAction::Char { ch: '=' })
@@ -139,8 +157,10 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
         }),
         VK_OEM_MINUS => {
             if mods.shift {
-                Some(KeyAction::Char { ch: '_' })
-            } else if is_composing {
+                is_composing.then_some(KeyAction::Char { ch: '_' })
+            } else if !is_composing {
+                None
+            } else if !in_verbatim_or_cap {
                 Some(KeyAction::PagePrev)
             } else {
                 Some(KeyAction::Char { ch: '-' })
@@ -152,18 +172,30 @@ pub fn map_virtual_key(wparam: usize, mods: Modifiers, is_composing: bool) -> Op
         VK_OEM_2 => Some(KeyAction::Char {
             ch: if mods.shift { '?' } else { '/' },
         }),
-        VK_OEM_3 => Some(KeyAction::Char {
-            ch: if mods.shift { '~' } else { '`' },
-        }),
-        VK_OEM_4 => Some(KeyAction::Char {
-            ch: if mods.shift { '{' } else { '[' },
-        }),
-        VK_OEM_5 => Some(KeyAction::Char {
+        VK_OEM_3 => {
+            if mods.shift {
+                is_composing.then_some(KeyAction::Char { ch: '~' })
+            } else {
+                Some(KeyAction::Char { ch: '`' })
+            }
+        }
+        VK_OEM_4 => {
+            if mods.shift {
+                is_composing.then_some(KeyAction::Char { ch: '{' })
+            } else {
+                Some(KeyAction::Char { ch: '[' })
+            }
+        }
+        VK_OEM_5 => is_composing.then_some(KeyAction::Char {
             ch: if mods.shift { '|' } else { '\\' },
         }),
-        VK_OEM_6 => Some(KeyAction::Char {
-            ch: if mods.shift { '}' } else { ']' },
-        }),
+        VK_OEM_6 => {
+            if mods.shift {
+                is_composing.then_some(KeyAction::Char { ch: '}' })
+            } else {
+                Some(KeyAction::Char { ch: ']' })
+            }
+        }
         VK_OEM_7 => Some(KeyAction::Char {
             ch: if mods.shift { '"' } else { '\'' },
         }),
@@ -180,7 +212,7 @@ mod tests {
     fn maps_letters_with_shift_and_caps_lock() {
         let none = Modifiers::default();
         assert!(matches!(
-            map_virtual_key(VK_A as usize, none, false),
+            map_virtual_key(VK_A as usize, none, false, InputMode::Idle),
             Some(KeyAction::Char { ch: 'a' })
         ));
 
@@ -189,7 +221,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            map_virtual_key(VK_A as usize, shift, false),
+            map_virtual_key(VK_A as usize, shift, false, InputMode::Idle),
             Some(KeyAction::Char { ch: 'A' })
         ));
 
@@ -199,7 +231,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            map_virtual_key(VK_A as usize, both, false),
+            map_virtual_key(VK_A as usize, both, false, InputMode::Idle),
             Some(KeyAction::Char { ch: 'a' })
         ));
     }
@@ -214,47 +246,91 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        assert!(map_virtual_key(b'C' as usize, ctrl, true).is_none());
-        assert!(map_virtual_key(b'F' as usize, alt, true).is_none());
-        assert!(map_virtual_key(VK_SPACE as usize, ctrl, true).is_none());
+        assert!(map_virtual_key(b'C' as usize, ctrl, true, InputMode::DualTrack).is_none());
+        assert!(map_virtual_key(b'F' as usize, alt, true, InputMode::DualTrack).is_none());
+        assert!(map_virtual_key(VK_SPACE as usize, ctrl, true, InputMode::DualTrack).is_none());
     }
 
     #[test]
     fn control_keys_only_captured_while_composing() {
         let none = Modifiers::default();
-        assert!(map_virtual_key(VK_SPACE as usize, none, false).is_none());
-        assert!(map_virtual_key(VK_RETURN as usize, none, false).is_none());
-        assert!(map_virtual_key(VK_BACK as usize, none, false).is_none());
-        assert!(map_virtual_key(VK_ESCAPE as usize, none, false).is_none());
+        assert!(map_virtual_key(VK_SPACE as usize, none, false, InputMode::Idle).is_none());
+        assert!(map_virtual_key(VK_RETURN as usize, none, false, InputMode::Idle).is_none());
+        assert!(map_virtual_key(VK_BACK as usize, none, false, InputMode::Idle).is_none());
+        assert!(map_virtual_key(VK_ESCAPE as usize, none, false, InputMode::Idle).is_none());
 
         assert!(matches!(
-            map_virtual_key(VK_SPACE as usize, none, true),
+            map_virtual_key(VK_SPACE as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Space)
         ));
         assert!(matches!(
-            map_virtual_key(VK_RETURN as usize, none, true),
+            map_virtual_key(VK_RETURN as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Enter)
         ));
         assert!(matches!(
-            map_virtual_key(VK_BACK as usize, none, true),
+            map_virtual_key(VK_BACK as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Backspace)
         ));
         assert!(matches!(
-            map_virtual_key(VK_ESCAPE as usize, none, true),
+            map_virtual_key(VK_ESCAPE as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Escape)
         ));
     }
 
     #[test]
-    fn digits_select_candidates_when_composing() {
+    fn idle_digits_and_operators_pass_through_while_composing_digits_route_as_char() {
         let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Idle bare digits 0..=9 pass through untouched
+        for vk in VK_0..=VK_9 {
+            assert!(
+                map_virtual_key(vk as usize, none, false, InputMode::Idle).is_none(),
+                "expected idle digit VK 0x{vk:X} to pass through"
+            );
+        }
+
+        // Idle operators (-, =, +, _, @#$%^&*, \{}|~) pass through untouched
+        for (vk, m) in [
+            (VK_OEM_MINUS, none),
+            (VK_OEM_PLUS, none),
+            (VK_OEM_PLUS, shift),
+            (VK_OEM_MINUS, shift),
+            (0x32, shift), // @
+            (0x33, shift), // #
+            (0x34, shift), // $
+            (0x35, shift), // %
+            (0x36, shift), // ^
+            (0x37, shift), // &
+            (0x38, shift), // *
+            (VK_OEM_5, none),
+            (VK_OEM_5, shift),
+            (VK_OEM_4, shift),
+            (VK_OEM_6, shift),
+            (VK_OEM_3, shift),
+        ] {
+            assert!(
+                map_virtual_key(vk as usize, m, false, InputMode::Idle).is_none(),
+                "expected idle operator VK 0x{vk:X} (shift={}) to pass through",
+                m.shift
+            );
+        }
+
+        // Composing digits route as KeyAction::Char so Session handles mode-aware selection/verbatim
         assert!(matches!(
-            map_virtual_key(VK_1 as usize, none, true),
-            Some(KeyAction::SelectCandidate { index: 1 })
+            map_virtual_key(VK_1 as usize, none, true, InputMode::DualTrack),
+            Some(KeyAction::Char { ch: '1' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_1 as usize, none, false),
+            map_virtual_key(VK_1 as usize, none, true, InputMode::VerbatimSpan),
             Some(KeyAction::Char { ch: '1' })
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_0 as usize, none, true, InputMode::CapSpan),
+            Some(KeyAction::Char { ch: '0' })
         ));
     }
 
@@ -262,25 +338,25 @@ mod tests {
     fn maps_tiger_special_punctuation() {
         let none = Modifiers::default();
         assert!(matches!(
-            map_virtual_key(VK_OEM_1 as usize, none, true),
+            map_virtual_key(VK_OEM_1 as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: ';' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_7 as usize, none, true),
+            map_virtual_key(VK_OEM_7 as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: '\'' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_3 as usize, none, true),
+            map_virtual_key(VK_OEM_3 as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: '`' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_2 as usize, none, true),
+            map_virtual_key(VK_OEM_2 as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: '/' })
         ));
     }
 
     #[test]
-    fn paging_keys_map_only_while_composing() {
+    fn paging_keys_respect_composing_and_verbatim_or_cap_mode() {
         let none = Modifiers::default();
         let shift = Modifiers {
             shift: true,
@@ -288,40 +364,51 @@ mod tests {
         };
 
         // PageDown / PageUp pass through when idle, page while composing.
-        assert!(map_virtual_key(VK_NEXT as usize, none, false).is_none());
-        assert!(map_virtual_key(VK_PRIOR as usize, none, false).is_none());
+        assert!(map_virtual_key(VK_NEXT as usize, none, false, InputMode::Idle).is_none());
+        assert!(map_virtual_key(VK_PRIOR as usize, none, false, InputMode::Idle).is_none());
         assert!(matches!(
-            map_virtual_key(VK_NEXT as usize, none, true),
+            map_virtual_key(VK_NEXT as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::PageNext)
         ));
         assert!(matches!(
-            map_virtual_key(VK_PRIOR as usize, none, true),
+            map_virtual_key(VK_PRIOR as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::PagePrev)
         ));
 
-        // Unshifted `=` / `-` page while composing, type literals when idle or shifted (`+`/`_`).
+        // Unshifted `=` / `-` page in DualSentence, emit literal chars in VerbatimSpan / CapSpan,
+        // pass through when idle, and emit `+` / `_` when shifted while composing.
         assert!(matches!(
-            map_virtual_key(VK_OEM_PLUS as usize, none, true),
+            map_virtual_key(VK_OEM_PLUS as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::PageNext)
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_MINUS as usize, none, true),
+            map_virtual_key(VK_OEM_MINUS as usize, none, true, InputMode::DualTrack),
             Some(KeyAction::PagePrev)
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_PLUS as usize, none, false),
+            map_virtual_key(VK_OEM_PLUS as usize, none, true, InputMode::VerbatimSpan),
             Some(KeyAction::Char { ch: '=' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_MINUS as usize, none, false),
+            map_virtual_key(VK_OEM_MINUS as usize, none, true, InputMode::VerbatimSpan),
             Some(KeyAction::Char { ch: '-' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_PLUS as usize, shift, true),
+            map_virtual_key(VK_OEM_PLUS as usize, none, true, InputMode::CapSpan),
+            Some(KeyAction::Char { ch: '=' })
+        ));
+        assert!(matches!(
+            map_virtual_key(VK_OEM_MINUS as usize, none, true, InputMode::CapSpan),
+            Some(KeyAction::Char { ch: '-' })
+        ));
+        assert!(map_virtual_key(VK_OEM_PLUS as usize, none, false, InputMode::Idle).is_none());
+        assert!(map_virtual_key(VK_OEM_MINUS as usize, none, false, InputMode::Idle).is_none());
+        assert!(matches!(
+            map_virtual_key(VK_OEM_PLUS as usize, shift, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: '+' })
         ));
         assert!(matches!(
-            map_virtual_key(VK_OEM_MINUS as usize, shift, true),
+            map_virtual_key(VK_OEM_MINUS as usize, shift, true, InputMode::DualTrack),
             Some(KeyAction::Char { ch: '_' })
         ));
     }

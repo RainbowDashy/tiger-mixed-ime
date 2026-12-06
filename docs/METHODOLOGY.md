@@ -21,7 +21,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0: Input FSM and atom parser** | [session.rs](../crates/tiger-core/src/session.rs) | Raw keystrokes (`a-z`, `A-Z`, `'`, `;`, `` ` ``, `/`, punct, `⌫`) -> `LatticeSegment`s, `;` lock ranks, `committed_history` | `O(L)` keystrokes (`< 5 µs`); incremental atom stack | `Encode_OOV` (`skipped_oov`), boundary or lock mis-parse |
 | **Stage 1: Lexicon and dual-track admission** | [dict.rs](../crates/tiger-core/src/dict.rs), [lexicon.rs](../crates/tiger-core/src/lexicon.rs) | Segment key slices -> subtier-ordered Tiger `DictEntry` buckets (`DERIVED_PREFIX_TOP_CHARS = 3,500` `std` / `7,500` `2code`) + English lexicon spans (`min_en_auto_len = 3`) | `O(1)` hash lookup per span (`len <= 4` ZH, `len >= 3` EN); slot caps `(36, 12, 8)` | `DictOrGateMiss`, `SlotCapMiss` |
-| **Stage 2: Lattice construction and word cohesion** | [decoder.rs](../crates/tiger-core/src/decoder.rs), [lm.rs](../crates/tiger-core/src/lm.rs) | Admitted entries + `frozen_prefix` -> DAG `edges_by_start` / `tail_edges_by_start` with channel priors (`tier_delta`, `nin_demotion`, `rank_penalty`, `cs_delta`), monotonic `W` cohesion (including `CURATED_TECH_COMPOUNDS`), `O(1)` 2-char + internal 3/4-char `pair_cohesion` index, and `2code` 4-key (`2+2`) `EdgePayload::ZhCompound2` bridges (`build_compound2_index`) | `O(L * slot_cap)` edge emission; single-pass DAG build | `DictOrGateMiss`, `SlotCapMiss`, `FreezeLockMiss` |
+| **Stage 2: Lattice construction and word cohesion** | [decoder.rs](../crates/tiger-core/src/decoder.rs), [lm.rs](../crates/tiger-core/src/lm.rs) | Admitted entries + `frozen_prefix` -> DAG `edges_by_start` / `tail_edges_by_start` with channel priors (`tier_delta`, `nin_demotion`, `rank_penalty`, `cs_delta`), monotonic `W` cohesion (plus opt-in domain packs under `data/packs/developer/`), `O(1)` 2-char + internal 3/4-char `pair_cohesion` index, and `2code` 4-key (`2+2`) `EdgePayload::ZhCompound2` bridges (`build_compound2_index`) | `O(L * slot_cap)` edge emission; single-pass DAG build | `DictOrGateMiss`, `SlotCapMiss`, `FreezeLockMiss` |
 | **Stage 3: Beam DP, state recombination, and Stage-1.5 rescore** | [decoder.rs](../crates/tiger-core/src/decoder.rs), [fivegram.rs](../crates/tiger-core/src/fivegram.rs) | Lattice DAG + `FivegramProbCache` + `96`-char `committed_history` `Cache-LM` -> `final_nodes` (`beam = 48` `3g`, `64` `5g std`, `96` `5g 2code` with smooth `pos <= 10 => 192`, `pos <= 16 => 144` funnel + 1-step A* lookahead) -> Stage-1.5 EOS, char-isolation, and partition rescore -> `unique_hyps` | `O(L * B * slot_cap)`; uncontended `key_p50 ~0.12-0.55 ms` (`std`), `~0.92-2.28 ms` (`2code`); 4-char `fg_hist` key | `BeamPruneMiss`, `RerankPoolTruncMiss`, `ModelRankMiss` (Stage-1) |
 | **Stage 4: Margin-gated neural reranking** | [neural.rs](../crates/tiger-core/src/neural.rs), [decoder.rs](../crates/tiger-core/src/decoder.rs), [pool.rs](../crates/tiger-core/src/pool.rs) | Stage-1 `Top-5`/`Top-8` (`5g`/`3g` `std`) or `Top-24` (`2code`) + `committed_history` -> backoff-aware margin gate (`s1_model_gap < eff_gate`), guard-filtered (`ni_to_nin`, isolated 4-key 2-char compound, symmetric `<unk>` CJK, and `en_auto_signature` on `TGRNN01`), prefix-tree `4x16` FMA3/NEON GEMM + cross-keystroke KV reuse + streaming `Exact-Z` (`FLAG_EXACT_LOG_Z`) -> reranked `unique_hyps` | `0 µs` on margin skip; `< 40 ms` sync `key_p99` with `Tiger-Qwen-BPE-8L`; `AsyncEngineHost` interactive `p99 = 0.39 ms` (`std`) / `2.91 ms` (`2code`); `O(d_model)` `SNLM` or batched streaming `Exact-Z`; `NeuralCancelToken` preemption | `NeuralFlipRegression`, `NeuralGateBlock`, `NeuralGuardBlock`, `NeuralSnlmApproxMiss`, `ModelRankMiss` (Stage-2) |
 | **Stage 5: Freeze horizon and habit store** | [decoder.rs](../crates/tiger-core/src/decoder.rs), [store.rs](../crates/tiger-store/src/store.rs) | `untruncated_stage1_frozen` (all `scored_finals`) intersected with post-Stage-2 `unique_hyps` + commit/`⌫` feedback -> `updated_frozen` (`freeze_horizon_keys = 8` `std` / `12` `2code`) + `SQLite WAL` / `RwLock` habit deltas | Zero-alloc pre-truncation scan + `O(K * \|spans\|)` post-Stage-2 unanimity; `< 100 ns` hot-cache read | `FreezeLockMiss`, habit drift or over-suppression |
@@ -35,7 +35,7 @@ Every Top-1 sentence miss is attributed to one mutually exclusive causal stage b
 | # | Stage | Counterfactual criterion |
 | :---: | :--- | :--- |
 | 1 | `Encode_OOV` | Sentence cannot be encoded to Tiger keystrokes (`skipped_oov`, pre-lattice). |
-| 2 | `DictOrGateMiss` | Target cannot be rendered even in the untruncated active lattice (`slot_caps = usize::MAX`), such as `DERIVED_PREFIX_TOP_CHARS` cutoff, OOV English word, or `AppProfile::General` `EngAuto` gate. |
+| 2 | `DictOrGateMiss` | Target cannot be rendered even in the untruncated active lattice (`slot_caps = usize::MAX`), such as `DERIVED_PREFIX_TOP_CHARS` cutoff, OOV English word, or `EngAuto` gate. |
 | 3 | `SlotCapMiss` | Target exists in the untruncated lattice (`usize::MAX`) but disappears under standard `(36, 12, 8)` slot caps. |
 | 4 | `FreezeLockMiss` | Target exists in the capped lattice and either wins unfrozen (`freeze_horizon_keys = usize::MAX / 2`) or was killed by a contradictory live `frozen_prefix` while surviving unfrozen `final_nodes`. |
 | 5 | `BeamPruneMiss` | Target survives the capped lattice and live freeze, but is pruned out of Stage-1 `final_nodes` during left-to-right `run_beam_dp`. |
@@ -49,7 +49,7 @@ Every Top-1 sentence miss is attributed to one mutually exclusive causal stage b
 ```bash
 # Run causal waterfall attribution with per-error JSON diagnostics
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen-bpe-8l.tgrnn --app-profile general --code-mode 2code \
+  --neural data/tiger-qwen-bpe-8l.tgrnn --code-mode 2code \
   --corpus benchmarks/external/chime_holdout.tsv --waterfall --json
 ```
 
@@ -58,7 +58,7 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sen
 
 ### Table 2A: `chime_holdout.tsv` (`N = 1,010`) standard and `2code` waterfall
 
-Measured under `--app-profile general` (`NOLEARN`). `DictOrGateMiss` and `SlotCapMiss` are `0` across every row and omitted. `key_p50` reports single-core uncontended median keystroke latency.
+Measured under the default `NOLEARN` baseline. `DictOrGateMiss` and `SlotCapMiss` are `0` across every row and omitted. `key_p50` reports single-core uncontended median keystroke latency.
 
 | Regime (`mode`) | Top-1 (`hits/N`) | Errs | `key_p50` | `frz%` | `esc%` (`+resc/-reg`) | `Freeze` | `BeamPrune` | `PoolTrunc` | `FlipReg` | `GateBlk` | `GuardBlk` | `SnlmApp` | `HomoTie` | `ModelRank` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -113,7 +113,7 @@ The 4-way teacher ceiling combines `Qwen3-14B + Qwen3.5-9B + Gemma4-12B + MiniCP
 ### Four empirical takeaways
 
 1. **Full lattice admission recall (`DictOrGateMiss = 0`, `SlotCapMiss = 0`).** Standard `(36, 12, 8)` slot caps and `3,500 / 7,500` derived-prefix cutoffs drop zero ground-truth sentences across all holdout suites. Widening `slot_cap` adds keystroke latency for zero recall gain.
-2. **Zero `FreezeLockMiss` and zero regressions on `TGRLM04 + 8L` `chime_std`.** Intersecting `untruncated_stage1_frozen` with post-Stage-2 `collect_unanimous_frozen` keeps `FreezeLockMiss = 0` on `chime_std` across all 5-gram and neural regimes. `TGRLM04 + 8L` hits `99.21%` (`1002/1010`, `100.00%` Hit@5, `99.91%` char acc, `+7/-0`) with every upstream, guard, and tie bucket at `0` and all `8` remaining errors in `ModelRankMiss`.
+2. **Zero `FreezeLockMiss` and zero regressions on `TGRLM04 + 8L` `chime_std`.** Intersecting `untruncated_stage1_frozen` with post-Stage-2 `collect_unanimous_frozen` keeps `FreezeLockMiss = 0` on `chime_std` across all 5-gram and neural regimes. `TGRLM04 + 8L` hits `99.11%` (`1001/1010`, `100.00%` Hit@5, `99.89%` char acc, `+6/-0`) with every upstream, guard, and tie bucket at `0` and all `9` remaining errors in `ModelRankMiss`.
 3. **Compound bridges and beam recall govern `2code` headroom.** Zero-distortion 4-key (`2+2`) `ZhCompound2` bridges lift pure Stage-1 `TGRLM04` (`--no-neural`) on `chime_holdout` `2code` from `85.45%` (`863/1010`) to `86.24%` (`871/1010`, `97.13%` Hit@5, `98.16%` char acc) and eliminate `BeamPruneMiss` (`0/1258`, `100.00%` Hit@5) on `chime_dev` `2code`. Across `3g -> TGRLM04 -> 387 MB` on `chime_holdout` `2code`, `BeamPruneMiss` drops `96 -> 17 -> 3`, while `Top-24` pooling holds `RerankPoolTruncMiss` to `0-1`.
 4. **Multi-domain BPE reranking (`Tiger-Qwen-BPE-8L`) sharpens high-ambiguity `2code` and cross-domain ranking.** Compared with `Tiger-Micro-6L`, `Tiger-Qwen-BPE-8L` lifts `3-gram` `2code` by `+5.34pp` (`80.40% -> 85.74%`, `+148/-3` vs `+101/-10`) and `TGRLM04` `2code` by `+2.08pp` (`90.79% -> 92.87%`, cutting `ModelRankMiss` from `59` to `37` and `NeuralFlipRegression` from `11` to `8`). On `standard` cross-domain suites, it reaches `99.50%` (`397/399`, `+14/-0`) on `3-gram` Wanxiang and `97.98%` (`97/99`, `+4/-0`) on `TGRLM04` Hufu 100.
 
@@ -129,7 +129,7 @@ The decoder separates every hypothesis score into mutually orthogonal terms acro
 2. **Stage-1.5 rescore (`run_beam_dp`).** Adds EOS log-probability (`0.65 * eos_ln_prob_5g` in `5g`; `0.45 * eos_ln_prob_3g` in `3g`) into `pure_lm1_score`, and applies `-char_isolation_penalty` (plus `0.65 * nbest_partition_adjustment` in `3g`) into $S_{\text{seg}}(Y)$.
 3. **Stage-2 neural fusion (`maybe_rerank_with_neural_with_opts`).** Recovers $S_{\text{chan}} + S_{\text{seg}} = (\text{score} - \text{user\_score}) - \text{pure\_lm1\_score}$, scores eligible candidates via `TGRNN02` or `TGRNN01`, evaluates the orthogonal convex score, and shifts fused scores by `stage1_max - fused_max`:
 
-$$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \lambda)\,\big(S_{\text{lm1}}(Y \mid H) + \alpha\,S_{\text{lm2}}(Y \mid H)\big) + \gamma\,L_{\text{unit}}(Y) + w_{\text{eos}}\,\ln P_{\text{lm2}}(\text{eos} \mid H, Y) + S_{\text{user}}(Y, \pi \mid H, \text{app})$$
+$$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \lambda)\,\big(S_{\text{lm1}}(Y \mid H) + \alpha\,S_{\text{lm2}}(Y \mid H)\big) + \gamma\,L_{\text{unit}}(Y) + w_{\text{eos}}\,\ln P_{\text{lm2}}(\text{eos} \mid H, Y) + S_{\text{user}}(Y, \pi \mid H)$$
 
 | Term | Role | Concrete Rust source |
 | :--- | :--- | :--- |
@@ -138,7 +138,7 @@ $$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \
 | $S_{\text{lm1}}(Y \mid H)$ | Stage-1 n-gram LM + Stage-1.5 EOS | `BeamHyp.pure_lm1_score` (`score_zh_5g` / `score_zh_char` + `eos_ln_prob_{5g,3g}`) |
 | $S_{\text{lm2}}(Y \mid H)$ | Stage-2 neural conditional log-prob (with `bos_first_tok_scale` on empty `committed_history`) | `TGRNN02` / `TGRNN01` `cand_ll` (+ `eos_lp` with $w_{\text{eos}}$) |
 | $\gamma\,L_{\text{unit}}(Y)$ | SNLM length-bias compensation | `char_gamma * nn.count_candidate_tokens` (`TGRNN02` BPE) or `char_gamma * cjk_len` (`TGRNN01`) |
-| $S_{\text{user}}(Y, \pi \mid H, \text{app})$ | Online personal habits, live entities, and `Cache-LM` | `BeamHyp.user_score` (`query_span_delta_at`, `query_bigram_bonus`, `app_affinity_bonus`, `paired_correction_delta`, `live_entities`, `committed_history` `Cache-LM`) |
+| $S_{\text{user}}(Y, \pi \mid H)$ | Online personal habits, live entities, and `Cache-LM` | `BeamHyp.user_score` (`query_span_delta_at`, `query_bigram_bonus`, `paired_correction_delta`, `live_entities`, `committed_history` `Cache-LM`) |
 
 `TinyTransformerLm` parses per-regime fusion tuples `(lambda_s1, char_gamma, backoff_gate_boost)` from header bytes `132..168` (`9 × f32` for `3g`, `5g`, `5g_2code`) and `bos_first_tok_scale` from bytes `200..204` (`TGRNN02`). All parameters can be overridden via `TIGER_NEURAL_{ALPHA,EOS_W,GATE,LAMBDA,GAMMA,BO_GATE,BOS_SCALE}` or `sentence-bench --neural-{alpha,eos-w,gate,lambda,gamma,bo-gate}`.
 
@@ -156,10 +156,10 @@ $$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \
 
 ### Stages 1 and 2: Lexicon, dual-track ZH/EN, and compound lookahead
 
-- **Strict `General` English and typo gates.** Keep `min_en_auto_len = 3`, the 3-letter all-caps acronym guard, and mid-sentence `EngTypo` disabled in `AppProfile::General`.
+- **Strict English gates.** Keep `min_en_auto_len = 3` and the 3-letter all-caps acronym guard active.
 - **5-gram `jx:你 > 您` and `cruise_only_prefix` subtiers.** On unlocked 2-key `jx` under 5-gram, `decoder.rs` applies `-9.00` `nin_demotion` to derived 2-prefix `您` (`jxy`/`jxyh`), keeping explicit 2-code `你` ahead without affecting explicit 3/4-code `jxy`/`jxyh` or `;`-locked spans. In `2code` mode, `Primary2` entries outside standard `3,500` derived prefixes carry `-0.55`, and standalone `total_keys == 2` demotes non-explicit derived `Primary2` by `-2.20` (skipping 1-span `eos_ln_prob_5g` when `committed_history` is empty).
 - **2-char and internal 3/4-char pair cohesion lookahead.** `ZhLm` indexes `O(1)` 2-character compound cohesion (`pair_cohesion`, `max_pair_cohesion_first`) for `W >= 1.5` 2-char words and internal pairs `(key[1], key[2])` and `(key[2], key[3])` of 3/4-char `W` compounds at `0.70 * w >= 0.85`. During `2code` pruning, `prune_nodes_into` ranks beam nodes by `score + 0.35 * best_pair_w` without mutating `ArenaNode.score`, and incremental DP cache reuse rolls back by `effective_reuse = common_keys.saturating_sub(4)` so incremental and cold `2code` decoding stay bit-consistent.
-- **Zero-distortion 4-key (`2+2`) `2code` compound lattice bridges (`ZhCompound2`).** At load time, `ZhLm::build_compound2_index(&dict)` indexes 2-char CJK words (`W >= 1.05`, including modern ML and systems compounds injected from `CURATED_TECH_COMPOUNDS`) where at least one character has active 2-code `dict_rank >= 3`, retaining up to `6` entries per 4-byte `[u8; 4]` key sorted by `w + 0.25 * (u(c1) + u(c2))`. `decoder.rs` emits `EdgePayload::ZhCompound2` strictly when `config.enable_1jian_stem2 && slen == 4 && lock_at_end.is_none()`. During beam expansion, it steps both characters sequentially through the shared `eval_zh_step` helper (`< 1e-12` score parity with two 2-key `EdgePayload::Zh` edges), applies `hash_span_step` twice for automatic `seen_hashes` deduplication, and expands transparently into two standard 2-key spans in `materialize_spans`, `untruncated_stage1_frozen`, and `matches_frozen`.
+- **Zero-distortion 4-key (`2+2`) `2code` compound lattice bridges (`ZhCompound2`).** At load time, `ZhLm::build_compound2_index(&dict)` indexes 2-char CJK words (`W >= 1.05`; opt-in ML/systems compounds live in `data/packs/developer/`) where at least one character has active 2-code `dict_rank >= 3`, retaining up to `6` entries per 4-byte `[u8; 4]` key sorted by `w + 0.25 * (u(c1) + u(c2))`. `decoder.rs` emits `EdgePayload::ZhCompound2` strictly when `config.enable_1jian_stem2 && slen == 4 && lock_at_end.is_none()`. During beam expansion, it steps both characters sequentially through the shared `eval_zh_step` helper (`< 1e-12` score parity with two 2-key `EdgePayload::Zh` edges), applies `hash_span_step` twice for automatic `seen_hashes` deduplication, and expands transparently into two standard 2-key spans in `materialize_spans`, `untruncated_stage1_frozen`, and `matches_frozen`.
 
 ### Stages 3 and 4: Beam funnel, Cache-LM, BPE reranking, and preemptible async execution
 
@@ -171,7 +171,7 @@ $$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \
 
 ### Stage 5: Untruncated freeze horizon safety
 
-- **Pre-truncation Stage-1 and post-Stage-2 unanimity.** `run_beam_dp` computes zero-allocation `untruncated_stage1_frozen` across all `scored_finals` before Top-K truncation (`gap <= 3.0` for pure 3-gram; `gap <= 4.5` when 5-gram or neural is mounted, plus `rank_idx < 8 && gap <= 6.5` for 5-gram) and intersects it with post-Stage-2 `collect_unanimous_frozen`. Spans of kind `SpanKind::IncompleteTail`, `EngAuto`, or `EngTypo` are never frozen.
+- **Pre-truncation Stage-1 and post-Stage-2 unanimity.** `run_beam_dp` computes zero-allocation `untruncated_stage1_frozen` across all `scored_finals` before Top-K truncation (`gap <= 3.0` for pure 3-gram; `gap <= 4.5` when 5-gram or neural is mounted, plus `rank_idx < 8 && gap <= 6.5` for 5-gram) and intersects it with post-Stage-2 `collect_unanimous_frozen`. Spans of kind `SpanKind::IncompleteTail` or `EngAuto` are never frozen.
 
 ---
 
@@ -184,7 +184,7 @@ $$S(Y, \pi \mid X, H) = S_{\text{chan}}(\pi \mid X) + S_{\text{seg}}(Y) + (1 - \
 
 ### Mandatory 4-regime gate
 
-Every decoder, dictionary, or LM change must report Top-1, Hit@5, `key_p50`, and `--waterfall` bucket deltas across four regimes under `--app-profile general` (`NOLEARN`):
+Every decoder, dictionary, or LM change must report Top-1, Hit@5, `key_p50`, and `--waterfall` bucket deltas across four regimes under the default `NOLEARN` baseline:
 
 1. **`3-gram` Stage-1:** `TIGER_FIVEGRAM_BIN=/nonexistent` + `--no-neural` (`chime_holdout.tsv`, `hufu_100.txt`, `wanxiang_suite.tsv`).
 2. **`3-gram + Tiger-Qwen-BPE-8L`:** `TIGER_FIVEGRAM_BIN=/nonexistent` + `--neural data/tiger-qwen-bpe-8l.tgrnn`.

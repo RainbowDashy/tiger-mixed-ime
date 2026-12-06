@@ -1,0 +1,8 @@
+{
+  "id": "developer",
+  "name": "开发者技术词库",
+  "description": "系统编程、AI/ML、云原生与前后端开发专属中英技术词库",
+  "version": "1.1.0",
+  "en_lexicon": "en.tsv",
+  "zh_phrases": "zh_phrases.tsv"
+}

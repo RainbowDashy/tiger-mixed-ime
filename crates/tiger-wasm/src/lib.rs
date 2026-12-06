@@ -10,8 +10,8 @@ use tiger_core::fivegram::FivegramLm;
 use tiger_core::neural::TinyTransformerLm;
 use tiger_core::{Engine, SessionPool};
 use tiger_types::{
-    CharCodeInfo, DecodeConfig, EngineStats, KeyAction, SessionSnapshot, UpsertPhraseRequest,
-    UserStoreSummary, UserSyncSnapshot,
+    CharCodeInfo, DecodeConfig, EngineStats, KeyAction, PackInfo, SessionSnapshot,
+    UpsertPhraseRequest, UserStoreSummary, UserSyncSnapshot,
 };
 use wasm_bindgen::prelude::*;
 
@@ -71,6 +71,29 @@ struct ClearHabitsRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct TogglePackRequest {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TogglePackResponse {
+    packs: Vec<PackInfo>,
+    enabled_packs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgetHabitRequest {
+    query: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ForgetHabitResponse {
+    deleted: usize,
+    summary: UserStoreSummary,
+}
+
+#[derive(Debug, Deserialize)]
 struct LiveContextRequest {
     text: String,
 }
@@ -124,6 +147,7 @@ pub struct TigerWasmSandbox {
     session_id: u64,
     scenarios: Value,
     pending_refined: Option<SessionSnapshot>,
+    unrefined_stage1_displayed: bool,
 }
 
 #[wasm_bindgen]
@@ -142,7 +166,7 @@ impl TigerWasmSandbox {
         let engine = Engine::from_compiled_bytes(core_bytes, roots_tsv, quick_symbols_tsv, pinyin_tsv)
             .map_err(|e| JsValue::from_str(&e))?;
         let mut pool = SessionPool::new();
-        let session_id = pool.create_session(None, DecodeConfig::default());
+        let session_id = pool.create_session(DecodeConfig::default());
         let scenarios = serde_json::from_str::<Value>(scenarios_json).unwrap_or_else(|_| json!([]));
         Ok(Self {
             engine,
@@ -150,6 +174,7 @@ impl TigerWasmSandbox {
             session_id,
             scenarios,
             pending_refined: None,
+            unrefined_stage1_displayed: false,
         })
     }
 
@@ -159,6 +184,7 @@ impl TigerWasmSandbox {
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
         self.engine.set_fivegram_with_name(fg, name);
         self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
         if let Some(sess) = self.pool.get_session_mut(self.session_id) {
             let cfg = sess.config().clone();
             let _ = sess.set_config(&self.engine, cfg);
@@ -172,12 +198,54 @@ impl TigerWasmSandbox {
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
         self.engine.set_neural_with_name(nn, name);
         self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
         serde_json::to_string(&self.engine.stats()).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Register an extra dictionary pack in-memory from manifest JSON and optional EN/ZH TSV text.
+    /// Returns the registered `PackInfo` JSON.
+    pub fn register_pack(
+        &self,
+        manifest_json: &str,
+        en_tsv: Option<String>,
+        zh_tsv: Option<String>,
+    ) -> Result<String, JsValue> {
+        let info = self
+            .engine
+            .register_pack_from_tsv(manifest_json, en_tsv.as_deref(), zh_tsv.as_deref())
+            .map_err(|e| JsValue::from_str(&e))?;
+        serde_json::to_string(&info).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Return current `EngineStats` JSON.
     pub fn stats_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.engine.stats()).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Return discovered extra dictionary packs (`Vec<PackInfo>`) as JSON.
+    pub fn list_packs_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.engine.list_packs())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Toggle an extra dictionary pack by ID and return `{ packs, enabled_packs }` JSON.
+    pub fn toggle_pack_json(&mut self, pack_id: &str, enabled: bool) -> Result<String, JsValue> {
+        self.toggle_pack_inner(pack_id, enabled)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Replace the active enabled pack IDs (`["developer", ...]`) and return `{ packs, enabled_packs }` JSON.
+    pub fn set_enabled_packs_json(&mut self, pack_ids_json: &str) -> Result<String, JsValue> {
+        let pack_ids: Vec<String> = serde_json::from_str(pack_ids_json)
+            .map_err(|e| JsValue::from_str(&format!("Invalid pack_ids JSON: {e}")))?;
+        self.set_enabled_packs_inner(pack_ids)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Forget learned user habits / personal entities matching `query` and return `{ deleted, summary }` JSON.
+    pub fn forget_user_habit_json(&mut self, query: &str) -> Result<String, JsValue> {
+        self.forget_user_habit_inner(query)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Handle any `tiger-server`-compatible HTTP API call (`method`, `path`, `body_json`) in-process.
@@ -203,12 +271,79 @@ impl TigerWasmSandbox {
             return None;
         }
         let refined = sess.refine_pending_neural(&self.engine, live.as_ref(), None)?;
+        self.unrefined_stage1_displayed = false;
         self.pending_refined = Some(refined.clone());
         serde_json::to_string(&refined).ok()
     }
 }
 
 impl TigerWasmSandbox {
+    fn toggle_pack_inner(&mut self, pack_id: &str, enabled: bool) -> Result<String, String> {
+        let id = pack_id.trim().to_string();
+        if id.is_empty() {
+            return Err("Pack id must not be empty".to_string());
+        }
+        let known_packs = self.engine.list_packs();
+        if !known_packs.iter().any(|p| p.id == id) {
+            return Err(format!("Unknown pack id: {id}"));
+        }
+        let mut enabled_packs = self
+            .pool
+            .get_session(self.session_id)
+            .map(|s| s.config().enabled_packs.clone())
+            .unwrap_or_else(|| self.engine.enabled_packs());
+        if enabled {
+            if !enabled_packs.iter().any(|p| p == &id) {
+                enabled_packs.push(id);
+            }
+        } else {
+            enabled_packs.retain(|p| p != &id);
+        }
+        self.set_enabled_packs_inner(enabled_packs)
+    }
+
+    fn set_enabled_packs_inner(&mut self, pack_ids: Vec<String>) -> Result<String, String> {
+        let known_packs = self.engine.list_packs();
+        let mut normalized = Vec::with_capacity(pack_ids.len());
+        for raw in pack_ids {
+            let id = raw.trim().to_string();
+            if id.is_empty() {
+                return Err("Pack id must not be empty".to_string());
+            }
+            if !known_packs.iter().any(|p| p.id == id) {
+                return Err(format!("Unknown pack id: {id}"));
+            }
+            if !normalized.iter().any(|p| p == &id) {
+                normalized.push(id);
+            }
+        }
+        self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
+        let packs = self.engine.set_enabled_packs(&normalized);
+        if let Some(sess) = self.pool.get_session_mut(self.session_id) {
+            let mut cfg = sess.config().clone();
+            cfg.enabled_packs = normalized.clone();
+            let _ = sess.set_config(&self.engine, cfg);
+        }
+        serde_json::to_string(&TogglePackResponse {
+            packs,
+            enabled_packs: normalized,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn forget_user_habit_inner(&mut self, query: &str) -> Result<String, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("Forget query must not be empty".to_string());
+        }
+        self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
+        let deleted = self.engine.forget_user_habit(trimmed)?;
+        let summary = self.engine.user_store_summary();
+        serde_json::to_string(&ForgetHabitResponse { deleted, summary }).map_err(|e| e.to_string())
+    }
+
     fn dispatch_api(&mut self, method: &str, path: &str, body_json: &str) -> Result<String, String> {
         match (method, path) {
             ("GET", "/api/init") => {
@@ -254,40 +389,61 @@ impl TigerWasmSandbox {
                     .clear_user_habits(req.clear_phrases, req.clear_notebook)?;
                 serde_json::to_string(&summary).map_err(|e| e.to_string())
             }
+            ("GET", "/api/packs") => {
+                serde_json::to_string(&self.engine.list_packs()).map_err(|e| e.to_string())
+            }
+            ("POST", "/api/packs/toggle") => {
+                let req: TogglePackRequest = serde_json::from_str(body_json)
+                    .map_err(|e| format!("Invalid pack toggle JSON: {e}"))?;
+                self.toggle_pack_inner(&req.id, req.enabled)
+            }
+            ("POST", "/api/habits/forget") => {
+                let req: ForgetHabitRequest = serde_json::from_str(body_json)
+                    .map_err(|e| format!("Invalid forget habit JSON: {e}"))?;
+                self.forget_user_habit_inner(&req.query)
+            }
             ("POST", "/api/key") => {
                 let action: KeyAction = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid KeyAction JSON: {e}"))?;
+                let saw_stage1 = self.unrefined_stage1_displayed;
                 self.pending_refined = None;
                 let live = self.pool.live_entities().cloned();
                 let sess = self
                     .pool
                     .get_session_mut(self.session_id)
                     .ok_or_else(|| "Sandbox session missing".to_string())?;
-                let snap = sess.process_key_with_live_context(
+                let snap = sess.process_key_with_displayed_stage1_options(
                     &self.engine,
                     action,
                     false,
                     live.as_ref(),
+                    None,
+                    false,
+                    saw_stage1,
                 );
+                self.unrefined_stage1_displayed = snap.neural_pending;
                 serde_json::to_string(&snap).map_err(|e| e.to_string())
             }
             ("POST", "/api/key_fast") => {
                 let action: KeyAction = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid KeyAction JSON: {e}"))?;
+                let saw_stage1 = self.unrefined_stage1_displayed;
                 self.pending_refined = None;
                 let live = self.pool.live_entities().cloned();
                 let sess = self
                     .pool
                     .get_session_mut(self.session_id)
                     .ok_or_else(|| "Sandbox session missing".to_string())?;
-                let snap = sess.process_key_with_options(
+                let snap = sess.process_key_with_displayed_stage1_options(
                     &self.engine,
                     action,
                     false,
                     live.as_ref(),
                     None,
                     true,
+                    saw_stage1,
                 );
+                self.unrefined_stage1_displayed = snap.neural_pending;
                 serde_json::to_string(&snap).map_err(|e| e.to_string())
             }
             ("POST", "/api/poll_refined") => {
@@ -311,6 +467,7 @@ impl TigerWasmSandbox {
                 let batch: BatchKeysRequest = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid batch_keys JSON: {e}"))?;
                 self.pending_refined = None;
+                self.unrefined_stage1_displayed = false;
                 let live = self.pool.live_entities().cloned();
                 let sess = self
                     .pool
@@ -359,6 +516,8 @@ impl TigerWasmSandbox {
                 let cfg: DecodeConfig = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid DecodeConfig JSON: {e}"))?;
                 self.pending_refined = None;
+                self.unrefined_stage1_displayed = false;
+                self.engine.set_enabled_packs(&cfg.enabled_packs);
                 let sess = self
                     .pool
                     .get_session_mut(self.session_id)
@@ -376,6 +535,7 @@ impl TigerWasmSandbox {
                         .map_err(|e| format!("Invalid reset JSON: {e}"))?
                 };
                 self.pending_refined = None;
+                self.unrefined_stage1_displayed = false;
                 let sess = self
                     .pool
                     .get_session_mut(self.session_id)

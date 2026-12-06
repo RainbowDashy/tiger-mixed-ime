@@ -30,7 +30,7 @@ sealed interface EngineRuntimeState {
  *
  * - Boots asynchronously on `Dispatchers.IO` so `InputMethodService.onCreate()` never ANRs.
  * - Supports Direct Boot (`userDir = null` before unlock, then seamless upgrade to `filesDir/user`).
- * - Applies mobile-friendly defaults on first launch (`app_profile = general`, `enable_1jian_stem2 = true`).
+ * - Applies mobile-friendly defaults on first launch (`enable_1jian_stem2 = true`).
  * - Dispatches push Stage-2 `onRefinedReady(sessionId, revision)` notifications onto the main thread.
  */
 object TigerEngineManager {
@@ -96,15 +96,13 @@ object TigerEngineManager {
                 null
             }
 
-            // Seed mobile-friendly defaults (`general` profile + 2-code `stem2` enabled) on very first install
+            // Seed mobile-friendly defaults (2-code `stem2` enabled) on very first install
             if (userDir != null) {
                 val prefs = TigerPreferences(appCtx)
                 val configFile = File(userDir, "config.json")
                 if (!prefs.mobileDefaultsInitialized && !configFile.exists()) {
                     val mobileDefault = DecodeConfig(
-                        appProfile = "general",
                         enable1JianStem2 = true,
-                        englishTypoCorrect = false,
                         panguSpacing = true,
                         smartPunctuation = true,
                         enableUserLearning = true,
@@ -145,8 +143,8 @@ object TigerEngineManager {
 
     fun isReady(): Boolean = lock.read { handle != 0L }
 
-    fun createSession(appId: String?): Long = lock.read {
-        if (handle == 0L) 0L else TigerNative.nativeCreateSession(handle, appId)
+    fun createSession(): Long = lock.read {
+        if (handle == 0L) 0L else TigerNative.nativeCreateSession(handle)
     }
 
     fun destroySession(sessionId: Long): Boolean = lock.read {
@@ -196,7 +194,7 @@ object TigerEngineManager {
     fun bridgeRequestJson(method: String, path: String, bodyJson: String = ""): String = lock.read {
         if (handle == 0L) return """{"error":"引擎正在初始化，请稍候…"}"""
         val resp = TigerNative.nativeBridgeRequestJson(handle, method, path, bodyJson)
-        if ((path == "/api/reload" || path == "/api/config" || path == "/api/config/reset") && method.equals("POST", ignoreCase = true)) {
+        if ((path == "/api/reload" || path == "/api/config" || path == "/api/config/reset" || path == "/api/packs/toggle") && method.equals("POST", ignoreCase = true)) {
             refreshCachedStatusLocked()
         }
         resp

@@ -23,7 +23,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tiger_core::{Engine, Session, WaterfallStage};
-use tiger_types::{AppProfile, CandidateView, DecodeConfig, KeyAction, SpanKind};
+use tiger_types::{CandidateView, DecodeConfig, KeyAction, SpanKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeMode {
@@ -61,7 +61,6 @@ struct Args {
     data_dir: PathBuf,
     corpus_path: PathBuf,
     code_mode: CodeMode,
-    app_profile: AppProfile,
     stem2: bool,
     beam_width: Option<usize>,
     freeze_horizon: Option<usize>,
@@ -85,6 +84,7 @@ struct Args {
     waterfall: bool,
     respect_left_ctx: bool,
     fast_seq: bool,
+    packs: Vec<String>,
 }
 
 impl Args {
@@ -99,7 +99,6 @@ impl Args {
         let mut data_dir = PathBuf::from("data");
         let mut corpus_path = PathBuf::from("benchmarks/sentences_suite.tsv");
         let mut code_mode = CodeMode::Standard;
-        let mut app_profile = AppProfile::Developer;
         let mut stem2 = false;
         let mut beam_width = None;
         let mut freeze_horizon = None;
@@ -123,6 +122,7 @@ impl Args {
         let mut waterfall = false;
         let mut respect_left_ctx = false;
         let mut fast_seq = false;
+        let mut packs: Vec<String> = Vec::new();
 
         let argv: Vec<String> = iter.into_iter().collect();
         let mut i = 0;
@@ -143,21 +143,6 @@ impl Args {
                 "--code-mode" => {
                     i += 1;
                     code_mode = CodeMode::parse(argv.get(i).ok_or("--code-mode requires a value")?)?;
-                }
-                "--app-profile" | "--profile" => {
-                    i += 1;
-                    let v = argv
-                        .get(i)
-                        .ok_or("--app-profile requires a value (general | developer)")?;
-                    app_profile = match v.to_ascii_lowercase().as_str() {
-                        "general" | "gen" | "chat" => AppProfile::General,
-                        "developer" | "dev" => AppProfile::Developer,
-                        _ => {
-                            return Err(format!(
-                                "invalid --app-profile '{v}' (expected: general | developer)"
-                            ))
-                        }
-                    };
                 }
                 "--stem2" => stem2 = true,
                 "--beam-width" => {
@@ -308,6 +293,14 @@ impl Args {
                 "--waterfall" => waterfall = true,
                 "--respect-left-ctx" => respect_left_ctx = true,
                 "--fast-seq" => fast_seq = true,
+                "--pack" => {
+                    i += 1;
+                    let pack_id = argv.get(i).ok_or("--pack requires a pack id")?.trim();
+                    if pack_id.is_empty() {
+                        return Err("--pack requires a non-empty pack id".to_string());
+                    }
+                    packs.push(pack_id.to_string());
+                }
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -328,7 +321,6 @@ impl Args {
             data_dir,
             corpus_path,
             code_mode,
-            app_profile,
             stem2,
             beam_width,
             freeze_horizon,
@@ -352,6 +344,7 @@ impl Args {
             waterfall,
             respect_left_ctx,
             fast_seq,
+            packs,
         })
     }
 }
@@ -369,8 +362,8 @@ OPTIONS:
   --corpus <path>       Corpus file: TSV (category\\tsentence or Chime 6-col TSV) or plain .txt
                         (default: benchmarks/sentences_suite.tsv)
   --code-mode <mode>    Tiger encoding mode: standard | 2code | full (default: standard)
-  --app-profile <p>     Host app profile: general | developer (default: developer)
   --stem2               Enable 1-jian 2-code stem (auto-enabled for --code-mode 2code)
+  --pack <id>           Enable an extra dictionary pack (repeatable, e.g. --pack developer)
   --beam-width <N>      Override decoder beam width (default: 48)
   --freeze-horizon <N>  Override Chime-style freeze horizon keys (default: 8)
   --top-k <K>           Candidate pool depth K >= 1 for Hit@K & N-best export
@@ -787,7 +780,6 @@ struct NbestRecord<'a> {
     expected: &'a [String],
     keystrokes: &'a str,
     code_mode: &'static str,
-    app_profile: &'static str,
     stem2: bool,
     has_fivegram: bool,
     #[serde(default)]
@@ -807,7 +799,6 @@ struct SentenceBenchReport {
     tag: Option<String>,
     corpus: String,
     code_mode: String,
-    app_profile: String,
     stem2: bool,
     has_fivegram: bool,
     #[serde(default)]
@@ -816,6 +807,8 @@ struct SentenceBenchReport {
     beam_width: usize,
     #[serde(default)]
     freeze_horizon_keys: usize,
+    #[serde(default)]
+    enabled_packs: Vec<String>,
     total_loaded: usize,
     evaluated: usize,
     skipped_oov: usize,
@@ -985,11 +978,16 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
         "Corpus       : {} (evaluated {}/{}, skipped OOV: {})",
         r.corpus, r.evaluated, r.total_loaded, r.skipped_oov
     );
+    let packs_label = if r.enabled_packs.is_empty() {
+        "none".to_string()
+    } else {
+        r.enabled_packs.join(",")
+    };
     println!(
-        "Config       : code_mode={}, profile={}, stem2={}, fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
+        "Config       : code_mode={}, stem2={}, packs=[{}], fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
         r.code_mode,
-        r.app_profile,
         r.stem2,
+        packs_label,
         if r.has_fivegram { "ON" } else { "OFF" },
         if r.has_neural { "ON" } else { "OFF" },
         r.beam_width,
@@ -1189,6 +1187,10 @@ fn main() {
         args.neural_gamma,
         args.neural_bo_gate,
     );
+    if !args.packs.is_empty() {
+        engine.set_enabled_packs(&args.packs);
+    }
+    let enabled_packs = engine.enabled_packs();
 
     let mut cases = match load_corpus(&args.corpus_path, args.only_category.as_deref()) {
         Ok(c) if !c.is_empty() => c,
@@ -1213,10 +1215,10 @@ fn main() {
 
     // Objective baseline: disable SQLite user learning (like Hufu's NOLEARN=1)
     let mut cfg = DecodeConfig {
-        app_profile: args.app_profile,
         enable_1jian_stem2: args.stem2,
         enable_user_learning: false,
         page_size: args.top_k.max(8),
+        enabled_packs: enabled_packs.clone(),
         ..DecodeConfig::default()
     };
     if let Some(bw) = args.beam_width {
@@ -1226,10 +1228,6 @@ fn main() {
         cfg.freeze_horizon_keys = fh;
     }
 
-    let app_profile_str = match args.app_profile {
-        AppProfile::General => "general",
-        AppProfile::Developer => "developer",
-    };
     let has_fivegram = engine.has_fivegram();
     let has_neural = engine.has_neural();
 
@@ -1376,7 +1374,6 @@ fn main() {
                 expected: &norm_alts,
                 keystrokes: &keystrokes,
                 code_mode: args.code_mode.as_str(),
-                app_profile: app_profile_str,
                 stem2: args.stem2,
                 has_fivegram,
                 has_neural,
@@ -1510,12 +1507,12 @@ fn main() {
         tag: args.tag.clone(),
         corpus: args.corpus_path.display().to_string(),
         code_mode: args.code_mode.as_str().to_string(),
-        app_profile: app_profile_str.to_string(),
         stem2: args.stem2,
         has_fivegram,
         has_neural,
         beam_width: cfg.beam_width,
         freeze_horizon_keys: cfg.freeze_horizon_keys,
+        enabled_packs,
         total_loaded,
         evaluated,
         skipped_oov,
@@ -1800,14 +1797,23 @@ mod tests {
         let a_default = Args::parse_from(Vec::<String>::new()).expect("default args");
         assert!(!a_default.respect_left_ctx);
         assert!(!a_default.fast_seq);
+        assert!(a_default.packs.is_empty());
 
         let a_flags = Args::parse_from(vec![
             "--respect-left-ctx".to_string(),
             "--fast-seq".to_string(),
+            "--pack".to_string(),
+            "developer".to_string(),
+            "--pack".to_string(),
+            "medical".to_string(),
         ])
-        .expect("left-ctx and fast-seq flags");
+        .expect("left-ctx, fast-seq, and pack flags");
         assert!(a_flags.respect_left_ctx);
         assert!(a_flags.fast_seq);
+        assert_eq!(
+            a_flags.packs,
+            vec!["developer".to_string(), "medical".to_string()]
+        );
 
         let tmp_path = std::env::temp_dir().join("tiger_sentence_bench_left_ctx_test.tsv");
         let sample = "\

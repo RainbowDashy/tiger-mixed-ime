@@ -21,8 +21,8 @@ TigerEngineHandle *tiger_engine_new_with_user_dir(const char *data_dir, const ch
 /// Destroy an engine handle created by `tiger_engine_new`. Safe to call with NULL.
 void tiger_engine_free(TigerEngineHandle *engine);
 
-/// Create a new LRU-managed session for `app_id` (may be NULL). Returns 0 on error.
-uint64_t tiger_session_create(TigerEngineHandle *engine, const char *app_id);
+/// Create a new LRU-managed session. Returns 0 on error.
+uint64_t tiger_session_create(TigerEngineHandle *engine);
 
 /// Destroy a session by ID.
 bool tiger_session_destroy(TigerEngineHandle *engine, uint64_t session_id);
@@ -148,6 +148,18 @@ char *tiger_bridge_request_json(
     const char *path,
     const char *body_json
 );
+
+/// Return discovered extra dictionary packs (`PackInfo[]`) as JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_list_packs_json(TigerEngineHandle *engine);
+
+/// Toggle an extra dictionary pack by ID, persisting `config.json` and broadcasting to sessions.
+/// Returns JSON `{"packs":[...],"enabled_packs":[...]}`. Caller frees with `tiger_string_free`.
+char *tiger_toggle_pack_json(TigerEngineHandle *engine, const char *pack_id, bool enabled);
+
+/// Forget learned habits and personal entities matching `query` (surface or raw code).
+/// Returns JSON `{"deleted":N,"summary":{...}}`. Caller frees with `tiger_string_free`.
+char *tiger_forget_habit_json(TigerEngineHandle *engine, const char *query);
 
 /// Free a UTF-8 C string returned by any `tiger_*` function. Safe to call with NULL.
 void tiger_string_free(char *ptr);

@@ -2,6 +2,7 @@
 //! deduplication, and future annotation/formatting passes).
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use tiger_types::{CandidateView, DecodeConfig};
 
 /// Strictly sorted Simplified -> Traditional high-frequency Chinese character mapping table
@@ -87,10 +88,42 @@ pub fn simplified_to_traditional(text: &str) -> String {
     out
 }
 
+static T2S_TABLE: OnceLock<Vec<(char, char)>> = OnceLock::new();
+
+fn t2s_table() -> &'static [(char, char)] {
+    T2S_TABLE.get_or_init(|| {
+        let mut rev: Vec<(char, char)> = S2T_TABLE.iter().map(|&(s, t)| (t, s)).collect();
+        rev.sort_unstable_by_key(|&(t, _)| t);
+        rev.dedup_by_key(|entry| entry.0);
+        rev
+    })
+}
+
+/// Convert a single Traditional Chinese character back to its Simplified form if present in `S2T_TABLE`.
+#[inline]
+pub fn convert_char_t2s(ch: char) -> char {
+    let table = t2s_table();
+    match table.binary_search_by_key(&ch, |&(t, _)| t) {
+        Ok(idx) => table[idx].1,
+        Err(_) => ch,
+    }
+}
+
+/// Convert all mapped Traditional Chinese characters in `text` back to Simplified Chinese.
+pub fn traditional_to_simplified(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push(convert_char_t2s(ch));
+    }
+    out
+}
+
 /// Apply the composable post-decode filter chain to decoded candidates:
 /// 1. Early-return unchanged when `!config.enable_post_filters`.
-/// 2. Convert Simplified -> Traditional Chinese in `cand.text` and each `span.surface`
-///    when `config.traditional_output` is enabled.
+/// 2. Convert Simplified -> Traditional Chinese in display `cand.text` when
+///    `config.traditional_output` is enabled, while preserving internal
+///    `cand.spans[*].surface` in Simplified so `UserStore` habit writes match
+///    `decoder.rs`'s Simplified `TigerDict` lookups 100%.
 /// 3. Deduplicate candidates by `cand.text`, preserving the first (highest-scoring) entry.
 pub fn apply_post_filters(
     mut candidates: Vec<CandidateView>,
@@ -103,9 +136,6 @@ pub fn apply_post_filters(
     if config.traditional_output {
         for cand in &mut candidates {
             cand.text = simplified_to_traditional(&cand.text);
-            for span in &mut cand.spans {
-                span.surface = simplified_to_traditional(&span.surface);
-            }
         }
     }
 
@@ -186,8 +216,25 @@ mod tests {
         let out = apply_post_filters(input, &cfg);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].text, "輸入法代碼");
-        assert_eq!(out[0].spans[0].surface, "輸入法代碼");
+        assert_eq!(out[0].spans[0].surface, "输入法代码");
         assert_eq!(out[0].score, -1.0);
         assert_eq!(out[1].text, "問題測試");
+    }
+
+    #[test]
+    fn test_t2s_roundtrip_and_uniqueness() {
+        let mut seen_trad = HashSet::new();
+        for &(simp, trad) in S2T_TABLE {
+            assert!(
+                seen_trad.insert(trad),
+                "S2T_TABLE Traditional target must be unique (1-to-1): {simp} -> {trad}"
+            );
+            assert_eq!(convert_char_s2t(simp), trad);
+            assert_eq!(convert_char_t2s(trad), simp);
+        }
+        let sample = "输入法代码问题测试与逻辑";
+        let trad = simplified_to_traditional(sample);
+        assert_ne!(trad, sample);
+        assert_eq!(traditional_to_simplified(&trad), sample);
     }
 }

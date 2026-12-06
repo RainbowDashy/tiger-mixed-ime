@@ -15,7 +15,6 @@ const DEFAULT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 /// Per-TSF-instance IPC bridge holding a single `tiger-mixed-ime-daemon` session.
 pub struct DaemonBridge {
     endpoint: String,
-    app_id: Option<String>,
     client: Option<IpcClient>,
     session_id: Option<u64>,
     last_connect_fail: Option<Instant>,
@@ -24,15 +23,14 @@ pub struct DaemonBridge {
 
 impl DaemonBridge {
     /// Create a bridge targeting the default platform IPC endpoint (`\\.\pipe\tiger-mixed-ime` on Windows).
-    pub fn new(app_id: Option<String>) -> Self {
-        Self::with_endpoint(default_ipc_endpoint(), app_id)
+    pub fn new() -> Self {
+        Self::with_endpoint(default_ipc_endpoint())
     }
 
     /// Create a bridge targeting an explicit Named Pipe / socket endpoint.
-    pub fn with_endpoint(endpoint: impl Into<String>, app_id: Option<String>) -> Self {
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            app_id,
             client: None,
             session_id: None,
             last_connect_fail: None,
@@ -79,10 +77,7 @@ impl DaemonBridge {
             }
         };
 
-        let create_req = IpcRequest::CreateSession {
-            app_id: self.app_id.clone(),
-            config: None,
-        };
+        let create_req = IpcRequest::CreateSession { config: None };
         match client.call(&create_req) {
             Ok(IpcResponse::SessionCreated { session_id }) => {
                 self.client = Some(client);
@@ -223,10 +218,7 @@ mod tests {
 
     #[test]
     fn graceful_passthrough_when_daemon_offline() {
-        let mut bridge = DaemonBridge::with_endpoint(
-            r"\\.\pipe\tiger-mixed-ime-nonexistent-test",
-            Some("notepad.exe".to_string()),
-        );
+        let mut bridge = DaemonBridge::with_endpoint(r"\\.\pipe\tiger-mixed-ime-nonexistent-test");
         assert!(!bridge.is_connected());
         let res = bridge.process_key(KeyAction::Char { ch: 't' }, false);
         assert!(res.is_none());

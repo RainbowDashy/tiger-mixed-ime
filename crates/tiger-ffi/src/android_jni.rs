@@ -152,23 +152,15 @@ pub unsafe extern "system" fn Java_com_tigerime_android_bridge_TigerNative_nativ
 
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_tigerime_android_bridge_TigerNative_nativeCreateSession(
-    mut env: JNIEnv<'_>,
+    _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    app_id: JString<'_>,
 ) -> jlong {
     catch_jni(0, || {
         let Some(engine) = handle_ref(handle) else {
             return 0;
         };
-        let app_opt = get_jstring(&mut env, &app_id).and_then(|s| {
-            if s.trim().is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        });
-        engine.host.create_session_default(app_opt) as jlong
+        engine.host.create_session_default() as jlong
     })
 }
 

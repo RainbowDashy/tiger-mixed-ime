@@ -109,7 +109,7 @@ std::string json_escape(const std::string& input);
 
 /// Request JSON builders matching `tiger_ipc::IpcRequest`.
 std::string build_ping_request();
-std::string build_create_session_request(const std::string& app_id);
+std::string build_create_session_request();
 std::string build_destroy_session_request(uint64_t session_id);
 std::string build_process_key_request(uint64_t session_id,
                                       const KeyAction& action,
@@ -161,8 +161,7 @@ public:
 
     /// High-level typed RPC methods.
     bool ping(PongInfo& out, std::string* error = nullptr);
-    bool create_session(const std::string& app_id,
-                        uint64_t& session_id,
+    bool create_session(uint64_t& session_id,
                         std::string* error = nullptr);
     bool destroy_session(uint64_t session_id, std::string* error = nullptr);
     bool process_key(uint64_t session_id,

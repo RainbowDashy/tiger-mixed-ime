@@ -74,6 +74,35 @@ EXPLICIT_IME_WORDS: dict[str, float] = {
     "输入法": 2.10,
     "虎码整句": 2.05,
     "整句输入": 2.05,
+    # General workplace / IME compounds at monotonic W weights (`1.62..=1.68` so 2-char
+    # words clear `lm.rs`'s `< 1.60` `0.75x` cliff while staying strictly `< 1.90`).
+    "内存": 1.68,
+    "上下文": 1.68,
+    "文档": 1.66,
+    "缓存": 1.66,
+    "延迟": 1.65,
+    "定位": 1.65,
+    "底层": 1.65,
+    "编译": 1.65,
+    "部署": 1.65,
+    "索引": 1.64,
+    "并发": 1.64,
+    "异步": 1.64,
+    "简码": 1.64,
+    "选重": 1.64,
+    "码表": 1.64,
+    "安装包": 1.64,
+    "快捷键": 1.64,
+    "开销": 1.63,
+    "对齐": 1.63,
+    "深层": 1.63,
+    "层级": 1.63,
+    "全码": 1.63,
+    "顶屏": 1.63,
+    "分层": 1.62,
+    "反查": 1.62,
+    "候选栏": 1.62,
+    "预编辑": 1.62,
 }
 
 PARTICLE_SUFFIX_2CHAR: frozenset[str] = frozenset(
@@ -1429,6 +1458,10 @@ def main() -> int:
 
     print(f"[6/6] Writing {out_path}...")
     write_tsv(out_path, unigrams, bi_res["final_bi_list"], trigrams, words, x_rows)
+    stale_cache = out_path.parent / "core.tigerdict"
+    if stale_cache.is_file():
+        stale_cache.unlink()
+        print(f"      Removed stale compiled cache {stale_cache}")
     size_mb = out_path.stat().st_size / (1024 * 1024)
     print(f"Done in {time.time() - t0:.2f}s! Wrote {out_path} ({size_mb:.2f} MB)")
     return 0

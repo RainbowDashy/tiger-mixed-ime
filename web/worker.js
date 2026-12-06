@@ -173,6 +173,16 @@ async function bootEngine(savedSyncJson) {
     nowSecs()
   );
 
+  // Register optional built-in extra dictionary packs (e.g. developer pack) if bundled.
+  try {
+    const devManifest = await fetchTextAsset("./assets/packs/developer/manifest.json", cache);
+    const [devEn, devZh] = await Promise.all([
+      fetchTextAsset("./assets/packs/developer/en.tsv", cache).catch(() => null),
+      fetchTextAsset("./assets/packs/developer/zh_phrases.tsv", cache).catch(() => null)
+    ]);
+    sandbox.register_pack(devManifest, devEn ?? undefined, devZh ?? undefined);
+  } catch (_) {}
+
   if (savedSyncJson && typeof savedSyncJson === "string") {
     try {
       sandbox.handle_api("POST", "/api/sync/import", savedSyncJson, nowSecs());

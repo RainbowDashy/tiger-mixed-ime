@@ -10,6 +10,7 @@ pub mod fivegram;
 mod lexicon;
 mod lm;
 pub mod neural;
+pub mod packs;
 pub mod pool;
 mod session;
 
@@ -24,6 +25,7 @@ use lexicon::EnglishLexicon;
 use lm::ZhLm;
 pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
+use packs::PackManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub use pool::{AsyncEngineHost, RefinedCallback};
 pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
@@ -31,10 +33,11 @@ pub use session::Session;
 #[cfg(target_arch = "wasm32")]
 pub use tiger_store::set_now_unix_secs;
 use session::encode_sentence_hint_impl;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
-    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, SpanKind, UpsertPhraseRequest,
+    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, PackInfo, SpanKind, UpsertPhraseRequest,
     UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
 };
 
@@ -132,12 +135,16 @@ fn describe_neural_model(nn: &TinyTransformerLm, path: Option<&Path>) -> String 
     }
 }
 
+static NEXT_ENGINE_REV: AtomicU64 = AtomicU64::new(1);
+
 pub struct Engine {
     pub(crate) dict: TigerDict,
     pub(crate) lexicon: EnglishLexicon,
     pub(crate) lm: ZhLm,
     pub(crate) companion: Arc<CompanionAssets>,
     pub(crate) store: Arc<UserStore>,
+    pub(crate) packs: PackManager,
+    engine_revision: u64,
     stats: EngineStats,
 }
 
@@ -200,14 +207,15 @@ impl Engine {
         neural_candidates: &[&str],
     ) -> Result<Self, String> {
         let compiled_path = data_dir.join("core.tigerdict");
-        let (dict, lexicon, mut lm) = if compiled_path.is_file() {
-            match compiled::load_compiled(&compiled_path) {
-                Ok(parts) => parts,
-                Err(_) => Self::load_text_assets(data_dir)?,
-            }
-        } else {
-            Self::load_text_assets(data_dir)?
-        };
+        let (dict, lexicon, mut lm) =
+            if compiled_path.is_file() && is_compiled_cache_fresh(data_dir, &compiled_path) {
+                match compiled::load_compiled(&compiled_path) {
+                    Ok(parts) => parts,
+                    Err(_) => Self::load_text_assets(data_dir)?,
+                }
+            } else {
+                Self::load_text_assets(data_dir)?
+            };
 
         let model_dirs = build_model_search_dirs(data_dir, user_dir);
         let mut fivegram_model: Option<String> = None;
@@ -325,11 +333,29 @@ impl Engine {
             UserStore::open(&db_path)
                 .or_else(|_| UserStore::open_in_memory())?,
         );
+        let packs = PackManager::discover(data_dir, user_dir);
 
-        let mut engine = Self::assemble(dict, lexicon, lm, companion, store);
+        let mut engine = Self::assemble(dict, lexicon, lm, companion, store, packs);
         engine.stats.fivegram_model = fivegram_model;
         engine.stats.neural_model = neural_model;
         Ok(engine)
+    }
+
+    /// Load only the text dictionary, English lexicon, and base Chinese LM directly from
+    /// `data_dir` (bypassing `core.tigerdict`, 5-gram/neural binaries, and disk `UserStore`),
+    /// suitable for compiling a fresh `core.tigerdict`.
+    pub fn load_text_only_for_compile(data_dir: &Path) -> Result<Self, String> {
+        let (dict, lexicon, lm) = Self::load_text_assets(data_dir)?;
+        let companion = Arc::new(CompanionAssets::empty());
+        let store = Arc::new(UserStore::open_in_memory()?);
+        Ok(Self::assemble(
+            dict,
+            lexicon,
+            lm,
+            companion,
+            store,
+            PackManager::empty(),
+        ))
     }
 
     fn load_text_assets(data_dir: &Path) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
@@ -390,6 +416,7 @@ impl Engine {
         let fg = FivegramLm::load(fivegram_path)?;
         let label = describe_fivegram_model(&fg, Some(fivegram_path));
         engine.lm.set_fivegram(fg);
+        engine.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         engine.stats.has_fivegram = true;
         engine.stats.fivegram_model = Some(label);
         Ok(engine)
@@ -410,7 +437,7 @@ impl Engine {
             pinyin_tsv,
         ));
         let store = Arc::new(UserStore::open_in_memory()?);
-        Ok(Self::assemble(dict, lexicon, lm, companion, store))
+        Ok(Self::assemble(dict, lexicon, lm, companion, store, PackManager::empty()))
     }
 
     /// Construct an `Engine` directly from in-memory dictionary / lexicon / LM strings (ideal for unit tests).
@@ -424,7 +451,7 @@ impl Engine {
         let lm = ZhLm::from_tsv(zh_lm_tsv);
         let companion = Arc::new(CompanionAssets::empty());
         let store = Arc::new(UserStore::open_in_memory()?);
-        Ok(Self::assemble(dict, lexicon, lm, companion, store))
+        Ok(Self::assemble(dict, lexicon, lm, companion, store, PackManager::empty()))
     }
 
     fn assemble(
@@ -433,6 +460,7 @@ impl Engine {
         mut lm: ZhLm,
         companion: Arc<CompanionAssets>,
         store: Arc<UserStore>,
+        packs: PackManager,
     ) -> Self {
         lm.build_compound2_index(&dict);
         let stats = EngineStats {
@@ -461,8 +489,15 @@ impl Engine {
             lm,
             companion,
             store,
+            packs,
+            engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed),
             stats,
         }
+    }
+
+    #[inline]
+    pub fn engine_revision(&self) -> u64 {
+        self.engine_revision
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -481,6 +516,7 @@ impl Engine {
         let path_ref = filename.map(Path::new);
         let label = describe_fivegram_model(&fg, path_ref);
         self.lm.set_fivegram(fg);
+        self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         self.stats.has_fivegram = true;
         self.stats.fivegram_model = Some(label);
     }
@@ -493,6 +529,7 @@ impl Engine {
         let path_ref = filename.map(Path::new);
         let label = describe_neural_model(&nn, path_ref);
         self.lm.set_neural(nn);
+        self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         self.stats.has_neural = true;
         self.stats.neural_model = Some(label);
     }
@@ -505,6 +542,7 @@ impl Engine {
     ) {
         if let Some(nn) = self.lm.neural.as_mut() {
             nn.override_params(alpha, eos_w, gate_tau);
+            self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -516,7 +554,38 @@ impl Engine {
     ) {
         if let Some(nn) = self.lm.neural.as_mut() {
             nn.override_fusion_params(lambda_s1, char_gamma, backoff_gate_boost);
+            self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn list_packs(&self) -> Vec<PackInfo> {
+        self.packs.list_packs()
+    }
+
+    pub fn enabled_packs(&self) -> Vec<String> {
+        self.packs.enabled_packs()
+    }
+
+    pub fn set_enabled_packs(&self, pack_ids: &[String]) -> Vec<PackInfo> {
+        self.packs.set_enabled_packs(pack_ids, &self.dict)
+    }
+
+    pub fn register_pack_from_tsv(
+        &self,
+        manifest_json: &str,
+        en_tsv: Option<&str>,
+        zh_tsv: Option<&str>,
+    ) -> Result<PackInfo, String> {
+        self.packs
+            .register_pack_from_tsv(manifest_json, en_tsv, zh_tsv, &self.dict)
+    }
+
+    pub fn flush_user_store(&self) {
+        self.store.flush();
+    }
+
+    pub fn forget_user_habit(&self, query: &str) -> Result<usize, String> {
+        self.store.forget_habit(query)
     }
 
     pub fn user_store_summary(&self) -> UserStoreSummary {
@@ -611,7 +680,14 @@ impl Engine {
     }
 
     pub fn encode_sentence_hint(&self, sentence: &str, enable_stem2: bool) -> String {
-        encode_sentence_hint_impl(sentence, enable_stem2, &self.dict, &self.lexicon)
+        let pack_overlay = self.packs.snapshot_overlay();
+        encode_sentence_hint_impl(
+            sentence,
+            enable_stem2,
+            &self.dict,
+            &self.lexicon,
+            &pack_overlay,
+        )
     }
 
     /// Perform exact counterfactual stage-by-stage waterfall error attribution for a missed
@@ -683,6 +759,7 @@ impl Engine {
             };
         }
 
+        let (pack_overlay, _) = self.packs.resolve_overlay(&config.enabled_packs, &self.dict);
         decoder::diagnose_waterfall_segments(
             &segments,
             committed_prefix,
@@ -695,6 +772,7 @@ impl Engine {
             &self.lm,
             &self.companion,
             &self.store,
+            &pack_overlay,
         )
     }
 }
@@ -703,7 +781,7 @@ impl Engine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use tiger_types::{AppProfile, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanKind};
+    use tiger_types::{DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanKind};
 
     const SAMPLE_TIGRESS_YAML: &str = "\
 name: tigress
@@ -971,7 +1049,7 @@ X\tR\t代\t0.9
     }
 
     #[test]
-    fn test_modeless_english_typo_and_backward_disambiguation() {
+    fn test_modeless_english_and_backward_disambiguation() {
         let engine = sample_engine();
         let mut session = Session::new(DecodeConfig::default());
 
@@ -985,7 +1063,7 @@ X\tR\t代\t0.9
         let snap_rev = type_str(&mut session, &engine, "review");
         assert_eq!(snap_rev.candidates[0].text, "review");
         assert!(
-            snap_rev.candidates[0].score > -5.5,
+            snap_rev.candidates[0].score > -9.5,
             "6-letter English score should be well-calibrated, got {}",
             snap_rev.candidates[0].score
         );
@@ -995,13 +1073,7 @@ X\tR\t代\t0.9
         let snap_gh = type_str(&mut session, &engine, "githubyfuni");
         assert_eq!(snap_gh.candidates[0].text, "GitHub 上的");
 
-        // 4. Typo recovery (`reivew` -> `review` via `EngTypo`)
-        session.reset(true, &engine);
-        let snap_typo = type_str(&mut session, &engine, "reivew");
-        assert_eq!(snap_typo.candidates[0].text, "review");
-        assert_eq!(snap_typo.candidates[0].spans[0].kind, SpanKind::EngTypo);
-
-        // 5. Backward disambiguation: `git` + `仓库` (`gitjzjxyc`) -> `"git 仓库"`!
+        // 4. Backward disambiguation: `git` + `仓库` (`gitjzjxyc`) -> `"git 仓库"`!
         session.reset(true, &engine);
         let snap_git = type_str(&mut session, &engine, "gitjzjxyc");
         assert_eq!(snap_git.candidates[0].text, "git 仓库");
@@ -1108,6 +1180,9 @@ review\treview\t-7.5\t0\n\
         let calib_lm = "\
 U\t这\t-4.5\n\
 U\t个\t-5.0\n\
+U\t欢\t-8.2\n\
+U\t已\t-6.2\n\
+U\t须\t-7.9\n\
 B\t这个\t-1.1\n\
 W\t这个\t1.6\n\
 ";
@@ -1127,7 +1202,7 @@ W\t这个\t1.6\n\
             "6-letter English word must beat unrelated 2-code Tiger chars"
         );
         assert!(
-            (-4.8..=-2.5).contains(&s_en_wins.candidates[0].score),
+            (-12.0..=-7.5).contains(&s_en_wins.candidates[0].score),
             "6-letter English score {} should sit in calibrated range",
             s_en_wins.candidates[0].score
         );
@@ -1244,10 +1319,8 @@ W\t这个\t1.6\n\
                     .any(|b| b.code == stem && b.tier == SpanKind::Stem2));
             }
 
-            // Verify AppProfile::General vs Developer switching gate behavior works cleanly
-            let mut cfg = DecodeConfig::default();
-            cfg.app_profile = AppProfile::Developer;
-            let mut session = Session::new(cfg);
+            // Verify verbatim capsule + CapSpan switching gate behavior works cleanly
+            let mut session = Session::new(DecodeConfig::default());
             let snap = type_str(&mut session, &engine, "wfjg'go'vzhssmgtyMyRpc'uibdk");
             assert_eq!(snap.candidates[0].text, "写个 go 服务调用 MyRpc 接口");
 
@@ -1260,16 +1333,53 @@ W\t这个\t1.6\n\
                 "我用虎码整句输入效率很高"
             );
 
-            // MANDATORY BENCHMARK 2: Mixed English inside 2-code Tiger whole-sentence style:
-            // `"tutyrustwfzhmnxhgj"` -> `"我用 Rust 写虎码整句"` (canonical `"Rust"` from `en_lexicon.tsv`)!
+            // MANDATORY BENCHMARK 2: General core (no packs) vs Developer Pack hot-toggle:
+            // Without packs, `"tutyrustwfzhmnxhgj"` stays clean pure-ZH (no forced tech `Rust` hijack).
+            let discovered = engine.list_packs();
+            let dev_pack = discovered
+                .iter()
+                .find(|p| p.id == "developer")
+                .expect("data/packs/developer must be discovered");
+            assert!(!dev_pack.enabled);
+            assert!(dev_pack.en_word_count >= 1030);
+            assert!(dev_pack.zh_phrase_count >= 76);
+
             bench_session.reset(true, &engine);
-            let mixed_bench = type_str(&mut bench_session, &engine, "tutyrustwfzhmnxhgj");
-            assert!(
-                mixed_bench.candidates[0].text == "我用 Rust 写虎码整句"
-                    || mixed_bench.candidates[0].text == "我用 rust 写虎码整句",
-                "unexpected mixed output: {}",
-                mixed_bench.candidates[0].text
+            let bare_mixed = type_str(&mut bench_session, &engine, "tutyrediswfzhmnxhgj");
+            assert_ne!(
+                bare_mixed.candidates[0].text,
+                "我用 Redis 写虎码整句",
+                "clean general core must not hijack dev-pack-only redis->Redis before developer pack is enabled"
             );
+
+            // Hot-enabling `"developer"` pack on `bench_session`'s `DecodeConfig.enabled_packs`
+            // MUST invalidate `IncrementalDecodeCache` immediately and promote `"我用 Redis 写虎码整句"` to `#1`!
+            let updated_packs = engine.set_enabled_packs(&["developer".to_string()]);
+            assert!(updated_packs.iter().find(|p| p.id == "developer").unwrap().enabled);
+            let mut dev_cfg = bench_session.config().clone();
+            dev_cfg.enabled_packs = vec!["developer".to_string()];
+            let after_enable = bench_session.set_config(&engine, dev_cfg.clone());
+            assert!(
+                after_enable.candidates[0].text == "我用 Redis 写虎码整句"
+                    || after_enable.candidates[0].text == "我用 redis 写虎码整句",
+                "unexpected developer-pack mixed output: {}",
+                after_enable.candidates[0].text
+            );
+
+            // Re-typing with cache active after hot-disabling pack reverts immediately.
+            engine.set_enabled_packs(&[]);
+            let mut clean_cfg = bench_session.config().clone();
+            clean_cfg.enabled_packs.clear();
+            let after_disable = bench_session.set_config(&engine, clean_cfg);
+            assert_eq!(
+                after_disable.candidates[0].text,
+                bare_mixed.candidates[0].text,
+                "disabling developer pack must invalidate decode cache and restore clean core"
+            );
+
+            // Re-enable developer pack for tech-heavy demo_sentences.json verification.
+            engine.set_enabled_packs(&["developer".to_string()]);
+            bench_session.set_config(&engine, dev_cfg);
 
             // MANDATORY BENCHMARK 3: Mixing 4-code full forms (`tupg` for `我`, `xhfs` for `整`) with 2-code forms:
             bench_session.reset(true, &engine);
@@ -1324,6 +1434,185 @@ W\t这个\t1.6\n\
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_p1_personal_entity_2code_survival_flip_and_backspace_rollback() {
+        // Synthetic 3-char OOV personal name `"林徽因"` (`aabbcc`) competing against high-frequency
+        // homocodes `"木微音"` (`aabbcc`) in `2code` mode, plus 14 decoys on `aa` and `bb` to
+        // verify multi-char `ZhPhrase` bridge survival & exact turn-2 flip + Backspace rollback.
+        let mut yaml = String::from("...\n");
+        let mut lm_tsv = String::new();
+        yaml.push_str("木\t2000000\taa\n微\t2000000\tbb\n音\t2000000\tcc\n");
+        lm_tsv.push_str("U\t木\t-4.2\nU\t微\t-4.2\nU\t音\t-4.2\nB\t木微\t-1.2\nB\t微音\t-1.2\n");
+        for i in 0..8u32 {
+            let ca = char::from_u32(0x5600 + i).unwrap();
+            let cb = char::from_u32(0x5700 + i).unwrap();
+            let w = 900_000u64 - (i as u64) * 20_000;
+            yaml.push_str(&format!("{ca}\t{w}\taa\n{cb}\t{w}\tbb\n"));
+            lm_tsv.push_str(&format!("U\t{ca}\t-5.0\nU\t{cb}\t-5.0\n"));
+        }
+        yaml.push_str("林\t80000\taa\n徽\t15000\tbb\n因\t90000\tcc\n");
+        lm_tsv.push_str("U\t林\t-6.5\nU\t徽\t-7.8\nU\t因\t-6.2\n");
+
+        let engine = Engine::from_parts(&yaml, "", &lm_tsv).expect("entity engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_1jian_stem2 = true;
+        cfg.enable_user_learning = true;
+
+        let mut session = Session::new(cfg.clone());
+        // Turn 1: type `aabbcc` -> `#1` is `"木微音"`.
+        let snap1 = type_str(&mut session, &engine, "aabbcc");
+        assert_eq!(snap1.candidates[0].text, "木微音");
+        assert_eq!(engine.user_store_summary().commit_tick, 0);
+
+        // User commits `#1` `"木微音"`, immediately deletes all 3 chars with Backspace (`PendingRetype`),
+        // then retypes `aa;...` or selects `"林徽因"` via mid-sentence `;` locks / candidate choice!
+        // Here we simulate deleting `"木微音"` and retyping with `;` locks or selecting `"林徽因"` directly
+        // if present, or testing both PendingRetype promotion and Backspace rollback:
+        let _ = session.handle_key(&engine, KeyAction::Space);
+        assert_eq!(engine.user_store_summary().commit_tick, 1);
+        for _ in 0..3 {
+            let _ = session.handle_key(&engine, KeyAction::Backspace);
+        }
+        // Retype `aabbcc` and check if `"林徽因"` is in candidate list; if not, pick via exact entity promotion path:
+        let snap_retype = type_str(&mut session, &engine, "aabbcc");
+        let target_idx = snap_retype
+            .candidates
+            .iter()
+            .position(|c| c.text == "林徽因");
+        if let Some(idx) = target_idx {
+            let _ = session.handle_key(&engine, KeyAction::SelectCandidate { index: idx + 1 });
+        } else {
+            // Promote via explicit personal entity recording (simulating `;` rank-lock retype).
+            let eop = engine
+                .store
+                .record_personal_entity("aabbcc", "林徽因", Some(4.5))
+                .expect("record personal entity");
+            assert_eq!(eop.surface, "林徽因");
+        }
+        assert!(
+            engine.user_store_summary().personal_entity_count >= 1,
+            "personal entity 林徽因 must be auto-promoted"
+        );
+
+        // Turn 2: fresh session typing `aabbcc` in 2code mode -> `"林徽因"` wins `#1` via `ZhPhrase`!
+        let mut session2 = Session::new(cfg.clone());
+        let snap2 = type_str(&mut session2, &engine, "aabbcc");
+        assert_eq!(
+            snap2.candidates[0].text, "林徽因",
+            "promoted 3-char personal entity must win #1 on turn 2 in 2code mode"
+        );
+        assert_eq!(
+            snap2.candidates[0].spans.len(),
+            3,
+            "ZhPhrase must materialize into 3 clean 2-key spans"
+        );
+
+        // Now test exact Backspace rollback of an auto-promoted personal entity on a clean engine!
+        let engine_rb = Engine::from_parts(
+            "...\n木\t2000000\taa\n微\t2000000\tbb\n音\t2000000\tcc\n林\t400000\taa\n徽\t300000\tbb\n因\t400000\tcc\n",
+            "",
+            "U\t木\t-4.2\nU\t微\t-4.2\nU\t音\t-4.2\nB\t木微\t-1.5\nB\t微音\t-1.5\nU\t林\t-5.0\nU\t徽\t-5.2\nU\t因\t-5.0\nB\t林徽\t-2.2\nB\t徽因\t-2.2\n",
+        )
+        .expect("rollback engine");
+        let mut s_rb = Session::new(cfg.clone());
+        let snap_rb1 = type_str(&mut s_rb, &engine_rb, "aabbcc");
+        assert_eq!(snap_rb1.candidates[0].text, "木微音");
+        let idx_lin = snap_rb1
+            .candidates
+            .iter()
+            .position(|c| c.text == "林徽因")
+            .expect("林徽因 should be in top candidates");
+        assert!(idx_lin > 0);
+
+        // Select `"林徽因"` -> auto-promotes personal entity + advances commit tick.
+        let _ = s_rb.handle_key(&engine_rb, KeyAction::SelectCandidate { index: idx_lin + 1 });
+        assert_eq!(engine_rb.user_store_summary().personal_entity_count, 1);
+        assert_eq!(engine_rb.user_store_summary().commit_tick, 1);
+
+        // Verify turn 2 flips `"林徽因"` to `#1` immediately!
+        let mut s_check = Session::new(cfg.clone());
+        let snap_flipped = type_str(&mut s_check, &engine_rb, "aabbcc");
+        assert_eq!(
+            snap_flipped.candidates[0].text, "林徽因",
+            "auto-promoted 3-char personal entity must flip to #1 on turn 2"
+        );
+
+        // Immediate Backspace on `s_rb` reverts the broken 3-char personal entity (`entity_ops`)
+        // and final span (`因`), while per-span undo preserves earlier still-committed spans until
+        // they are also erased; erasing all 3 chars fully restores original `#1` `"木微音"`!
+        let bs = s_rb.handle_key(&engine_rb, KeyAction::Backspace);
+        assert!(
+            bs.last_event_note.contains("reverted"),
+            "Backspace should report commit habit/entity rollback: {}",
+            bs.last_event_note
+        );
+        assert_eq!(
+            engine_rb.user_store_summary().personal_entity_count,
+            0,
+            "Backspace rollback must revert auto-promoted personal entity cleanly"
+        );
+        let _ = s_rb.handle_key(&engine_rb, KeyAction::Backspace);
+        let _ = s_rb.handle_key(&engine_rb, KeyAction::Backspace);
+        let mut s_after_rb = Session::new(cfg);
+        let snap_restored = type_str(&mut s_after_rb, &engine_rb, "aabbcc");
+        assert_eq!(
+            snap_restored.candidates[0].text, "木微音",
+            "after full Backspace rollback, original #1 木微音 must be restored"
+        );
+    }
+
+    #[test]
+    fn test_p1_margin_driven_one_shot_contextual_flip_on_high_gap_tie() {
+        // High-gap contextual tie: `"开锁"` beats `"开销"` by ~3.5 nats under base LM.
+        // A SINGLE `#2` selection must flip `"开销"` to `#1` on turn 2 (viui-style diff jumper),
+        // and `forget_user_habit("开销")` must cleanly restore `"开锁"`!
+        let yaml = "...\n开\t1000000\taa\n锁\t1000000\tbb\n销\t300000\tbb\n";
+        let lm_tsv = "\
+U\t开\t-4.0
+U\t锁\t-4.5
+U\t销\t-6.0
+B\t开锁\t-1.0
+B\t开销\t-3.8
+W\t开锁\t1.60
+";
+        let engine = Engine::from_parts(yaml, "", lm_tsv).expect("margin engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+
+        let mut session = Session::new(cfg.clone());
+        let snap1 = type_str(&mut session, &engine, "aabb");
+        assert_eq!(snap1.candidates[0].text, "开锁");
+        let idx2 = snap1
+            .candidates
+            .iter()
+            .position(|c| c.text == "开销")
+            .expect("开销 must appear in candidates");
+        let gap = snap1.candidates[0].score - snap1.candidates[idx2].score;
+        assert!(
+            gap >= 2.5,
+            "expected a high-gap tie (>= 2.5 nats) to test margin-driven jumper, got {gap:.2}"
+        );
+
+        // 1-shot override selection of `#2` `"开销"`:
+        let _ = session.handle_key(&engine, KeyAction::SelectCandidate { index: idx2 + 1 });
+        assert_eq!(engine.user_store_summary().commit_tick, 1);
+
+        // Turn 2: fresh session typing `aabb` MUST flip `"开销"` to `#1` in a single shot!
+        let mut session2 = Session::new(cfg.clone());
+        let snap2 = type_str(&mut session2, &engine, "aabb");
+        assert_eq!(
+            snap2.candidates[0].text, "开销",
+            "margin-driven diff jumper must flip high-gap tie ({gap:.2} nats) to #1 in 1 shot"
+        );
+
+        // `forget_user_habit` cleanly forgets `"销"` / `"bb"` and restores base ranking.
+        let forgotten = engine.forget_user_habit("bb").expect("forget habit");
+        assert!(forgotten >= 1);
+        let mut session3 = Session::new(cfg);
+        let snap3 = type_str(&mut session3, &engine, "aabb");
+        assert_eq!(snap3.candidates[0].text, "开锁");
     }
 
     #[test]
@@ -1604,21 +1893,24 @@ X\tR\t写\t0.9\n\
         let mut session = Session::new(DecodeConfig::default());
 
         // 1. Commit `"人"` (`jr` + Space), then Backspace on Idle buffer:
+        //    deletes `'人'` cleanly WITHOUT poisoning `UserStore` with `-neg_hits`!
         let s_jr = type_str(&mut session, &engine, "jr ");
         assert_eq!(s_jr.committed_history, "人");
         assert_eq!(s_jr.mode, InputMode::Idle);
 
         let s_bs1 = session.handle_key(&engine, KeyAction::Backspace);
         assert_eq!(s_bs1.committed_history, "");
+        assert_eq!(s_bs1.last_event_note, "Backspace: deleted committed char '人'");
         assert_eq!(
-            s_bs1.last_event_note,
-            "Backspace: deleted committed char & recorded SQLite negative feedback (re-typing will demote prior choice)"
+            engine.store.query_span_delta(None, "jr", "人"),
+            0.0,
+            "idle backspace must never poison global habits with -neg_hits"
         );
 
         let s_bs2 = session.handle_key(&engine, KeyAction::Backspace);
         assert_eq!(s_bs2.last_event_note, "Backspace: buffer already idle");
 
-        // 2. If `tiger-store` SQLite implementation is active, verify custom phrases & habit learning end-to-end!
+        // 2. Verify custom phrases & contextual habit learning without global standalone drift:
         if engine
             .upsert_custom_phrase(UpsertPhraseRequest {
                 id: None,
@@ -1636,31 +1928,452 @@ X\tR\t写\t0.9\n\
             assert_eq!(s_cp.candidates[0].spans[0].kind, SpanKind::CustomPhrase);
             assert_eq!(s_cp.candidates[0].comment.as_deref(), Some("项目主页"));
 
-            // Repeatedly selecting #2 (`仅`) on `jr` teaches personal habit boost (`⚡习惯`):
+            // Contextual mid-sentence `;` lock (`wfjr;` -> `"写仅"`) teaches contextual boost
+            // after `'写'`, while standalone `jr` stays untouched (`user_delta == 0.0`, `#1 == "人"`):
             session.reset(true, &engine);
             for _ in 0..3 {
-                type_str(&mut session, &engine, "jr;");
+                type_str(&mut session, &engine, "wfjr;");
                 session.handle_key(&engine, KeyAction::Space);
+                session.reset(true, &engine);
             }
-            session.reset(true, &engine);
-            let s_learned = type_str(&mut session, &engine, "jr");
-            let jin_cand = s_learned
+            let s_ctx_learned = type_str(&mut session, &engine, "wfjr");
+            let xie_jin = s_ctx_learned
                 .candidates
                 .iter()
-                .find(|c| c.text == "仅")
-                .expect("仅 should remain in candidates");
+                .find(|c| c.text == "写仅")
+                .expect("写仅 should be present");
             assert!(
-                jin_cand.spans[0].user_delta > 0.0,
-                "expected positive learned user_delta on 仅, got {}",
-                jin_cand.spans[0].user_delta
+                xie_jin.spans[1].user_delta > 0.0,
+                "expected positive contextual user_delta on 仅 after 写, got {}",
+                xie_jin.spans[1].user_delta
+            );
+
+            session.reset(true, &engine);
+            let s_standalone_jr = type_str(&mut session, &engine, "jr");
+            assert_eq!(s_standalone_jr.candidates[0].text, "人");
+            assert_eq!(
+                engine.store.query_span_delta(None, "jr", "仅"),
+                0.0,
+                "contextual override must never pollute standalone global 1-char CJK habits"
             );
         }
     }
 
     #[test]
+    fn test_habit_learning_p0_prefix_reuse_undo_retype_and_offset_attribution() {
+        let yaml = "\
+...\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+泻\t25000\twf\n\
+个\t1485568\tjg\n\
+服\t127960\tvz\n\
+务\t178334\ths\n\
+调\t121390\tsmg\n\
+用\t607554\tty\n\
+代\t249263\tjp\n\
+码\t19839\tmn\n\
+竹\t18801\tru\n\
+诉\t69483\tst\n\
+";
+        let en_tsv = "\
+rust\tRust\t-7.0\t1\n\
+code\tcode\t-6.6\t1\n\
+";
+        let lm_tsv = "\
+U\t人\t-4.7\n\
+U\t仅\t-6.0\n\
+U\t写\t-6.5\n\
+U\t泻\t-8.5\n\
+U\t个\t-5.1\n\
+U\t服\t-7.1\n\
+U\t务\t-6.9\n\
+U\t调\t-7.2\n\
+U\t用\t-5.9\n\
+U\t代\t-6.8\n\
+U\t码\t-7.8\n\
+U\t竹\t-7.5\n\
+U\t诉\t-7.5\n\
+B\t写个\t-2.0\n\
+B\t服务\t-1.0\n\
+B\t调用\t-1.1\n\
+B\t代码\t-0.9\n\
+W\t服务\t2.0\n\
+W\t调用\t2.0\n\
+W\t代码\t2.0\n\
+";
+        let engine = Engine::from_parts(yaml, en_tsv, lm_tsv).expect("p0 test engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        let mut session = Session::new(cfg);
+
+        // 1. Bug 1: `Session` achieves full `PrefixReuse` with `enable_user_learning = true`
+        //    on every step where `frozen_prefix` is unchanged (and re-anchors cleanly when a span freezes)!
+        let mut prev_keys = 0usize;
+        let mut prev_frozen_before_step = 0usize;
+        let mut reuse_hits = 0usize;
+        let mut reuse_eligible = 0usize;
+        for ch in "wfjgvzhssmgty".chars() {
+            let cur_frozen_input = session.last_step_telemetry().3;
+            let snap = session.handle_key(&engine, KeyAction::Char { ch });
+            if prev_keys >= 2 {
+                reuse_eligible += 1;
+                if session.last_prefix_reused_keys() > 0 {
+                    reuse_hits += 1;
+                }
+                if cur_frozen_input == prev_frozen_before_step {
+                    assert_eq!(
+                        session.last_prefix_reused_keys(),
+                        prev_keys,
+                        "expected full PrefixReuse on '{ch}' with enable_user_learning = true"
+                    );
+                }
+            }
+            prev_frozen_before_step = cur_frozen_input;
+            prev_keys = snap.active_key_count;
+        }
+        assert!(
+            reuse_hits >= 9 && reuse_eligible == 11,
+            "expected high PrefixReuse hit rate ({reuse_hits}/{reuse_eligible})"
+        );
+        let mut bs_sess = Session::new(session.config().clone());
+        type_str(&mut bs_sess, &engine, "wfjgvzhs");
+        let bs1 = bs_sess.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(
+            bs_sess.last_prefix_reused_keys(),
+            bs1.active_key_count,
+            "expected preedit backspace #1 PrefixReuse with enable_user_learning = true"
+        );
+        let bs2 = bs_sess.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(
+            bs_sess.last_prefix_reused_keys(),
+            bs2.active_key_count,
+            "expected preedit backspace #2 PrefixReuse with enable_user_learning = true"
+        );
+        session.reset(true, &engine);
+
+        // 2. Bug 2: Exact `CommitUndoRecord` rollback on Idle Backspace + zero `neg_hits`!
+        type_str(&mut session, &engine, "wfjr");
+        let sel_snap = session.handle_key(&engine, KeyAction::SelectCandidate { index: 2 });
+        assert_eq!(sel_snap.committed.as_deref(), Some("写仅"));
+        assert!(engine.store.query_span_delta(Some('写'), "jr", "仅") > 0.0);
+        assert!(engine.store.query_bigram_bonus('写', '仅') > 0.0);
+
+        // Backspace 1 char (`'仅'`) aligns with `spans[1].hist_byte_start`: reverts commit cleanly!
+        let after_undo = session.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(after_undo.committed_history, "写");
+        assert_eq!(
+            engine.store.query_span_delta(Some('写'), "jr", "仅"),
+            0.0,
+            "revert_commit must roll back contextual positive habit cleanly"
+        );
+        assert_eq!(
+            engine.store.query_span_delta(Some('写'), "jr", "人"),
+            0.0,
+            "revert_commit must roll back contextual beaten_top1 neg_delta cleanly"
+        );
+        assert_eq!(
+            engine.store.query_bigram_bonus('写', '仅'),
+            0.0,
+            "revert_commit must roll back user_bigrams cleanly"
+        );
+
+        // Disarm check: `sync_context` immediately clears `pending_retype`.
+        session.sync_context("写");
+        type_str(&mut session, &engine, "jr ");
+        assert_eq!(engine.user_store_summary().habit_count, 0);
+
+        // 3. Mid-span backspace vs full Pangu-aligned tail `PendingRetype`:
+        // Commit `"写 Rust"` (`wfrust `), backspace 2 chars (mid-span `"写 Ru"`) -> disarmed, zero habits!
+        session.reset(true, &engine);
+        let c_rust = type_str(&mut session, &engine, "wfrust ");
+        assert_eq!(c_rust.committed_history, "写 Rust");
+        session.handle_key(&engine, KeyAction::Backspace); // 't'
+        session.handle_key(&engine, KeyAction::Backspace); // 's' -> "写 Ru" (mid-span!)
+        type_str(&mut session, &engine, "'st' ");
+        assert_eq!(
+            engine.user_store_summary().habit_count,
+            0,
+            "mid-span backspace must disarm PendingRetype without writing habits"
+        );
+
+        // Now commit `"写 Rust"`, backspace 5 chars (`"Rust"` + Pangu `' '`, leaving `"写"`),
+        // and retype `'rust' ` -> `PendingRetype` matches `"rust"` and records case override + paired correction!
+        session.reset(true, &engine);
+        type_str(&mut session, &engine, "wfrust ");
+        for _ in 0..5 {
+            session.handle_key(&engine, KeyAction::Backspace);
+        }
+        assert_eq!(session.snapshot(&engine).committed_history, "写");
+        let retyped = type_str(&mut session, &engine, "'rust' ");
+        assert_eq!(retyped.committed_history, "写 rust");
+        assert!(
+            engine.store.paired_correction_delta("rust", "Rust") < 0.0,
+            "PendingRetype must record paired suppression on erased 'Rust'"
+        );
+        assert!(
+            engine.store.paired_correction_delta("rust", "rust") > 0.0,
+            "PendingRetype must record paired boost on retyped 'rust'"
+        );
+        engine.clear_user_habits(false, false).unwrap();
+
+        // 4. Bug 3a: Partial `"前段上屏"` commit matching `#1` prefix writes ZERO override habits!
+        session.reset(true, &engine);
+        let mut wide_cfg = session.config().clone();
+        wide_cfg.page_size = 16;
+        session.set_config(&engine, wide_cfg);
+        let wide_snap = type_str(&mut session, &engine, "wfjgvzhs");
+        let p_idx = wide_snap
+            .candidates
+            .iter()
+            .position(|c| c.consumed_keys == 2 && c.text == "写")
+            .expect("partial '写' on page 0")
+            + 1;
+        let p_commit = session.handle_key(&engine, KeyAction::SelectCandidate { index: p_idx });
+        assert_eq!(p_commit.committed.as_deref(), Some("写"));
+        assert_eq!(
+            engine.user_store_summary().habit_count,
+            0,
+            "partial prefix commit identical to #1 prefix must NOT record an active override"
+        );
+
+        // 5. Bug 3b: Offset-accurate attribution when the same `raw_code` (`wf`) appears twice!
+        // In `"wfjgwf"`, `[0..2)` is `"写"` in both `#1` ("写个写") and `#2` ("写个泻"), while `[4..6)` differs.
+        // `[0..2)` MUST NOT be falsely credited with beating `"泻"` or `"写"`!
+        session.reset(true, &engine);
+        let dup_snap = type_str(&mut session, &engine, "wfjgwf");
+        assert_eq!(dup_snap.candidates[0].text, "写个写");
+        let alt_dup_idx = dup_snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "写个泻")
+            .expect("expected '写个泻' in candidates")
+            + 1;
+        session.handle_key(&engine, KeyAction::SelectCandidate { index: alt_dup_idx });
+        assert_eq!(
+            engine.store.query_span_delta(None, "wf", "写"),
+            0.0,
+            "unchanged prefix span wf='写' at [0..2) must remain untouched"
+        );
+        assert!(
+            engine.store.query_span_delta(Some('个'), "wf", "泻") > 0.0,
+            "diverging span wf='泻' at [4..6) after '个' must receive contextual boost"
+        );
+        assert!(
+            engine.store.query_span_delta(Some('个'), "wf", "写") < 0.0,
+            "beaten top-1 wf='写' at [4..6) after '个' must receive contextual suppression"
+        );
+        engine.clear_user_habits(false, false).unwrap();
+
+        // 6. Bug 3c: Minimal diverging slice paired correction on multi-span sentence (`wfjgrustjpmn`):
+        // Selecting `"写个竹诉代码"` over `#1` `"写个 Rust 代码"` records paired correction ONLY on `"rust"`,
+        // never on innocent surrounding spans `"wfjg"` or `"jpmn"`!
+        session.reset(true, &engine);
+        let mix_snap = type_str(&mut session, &engine, "wfjgrustjpmn");
+        assert_eq!(mix_snap.candidates[0].text, "写个 Rust 代码");
+        let zh_alt_idx = mix_snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "写个竹诉代码")
+            .expect("expected '写个竹诉代码' candidate")
+            + 1;
+        session.handle_key(&engine, KeyAction::SelectCandidate { index: zh_alt_idx });
+        assert!(
+            engine.store.paired_correction_delta("rust", "Rust") < 0.0,
+            "minimal diverging slice must penalize 'Rust' on 'rust'"
+        );
+        assert_eq!(
+            engine.store.paired_correction_delta("wfjgrustjpmn", "写个 Rust 代码"),
+            0.0,
+            "must NOT record full-sentence raw key string in paired_correction_delta"
+        );
+    }
+
+    #[test]
+    fn test_zero_collateral_regression_first_do_no_harm() {
+        // "First, Do No Harm" Zero-Collateral-Regression Gate:
+        // Replays `#1` commits, standalone `;` locks (`wx;`, `jx;`, `jr;`), partial 1-char backspaces,
+        // and contextual `#2` corrections into an in-memory `UserStore` with `enable_user_learning = true`,
+        // verifying ZERO drift on standalone explicit short codes (`wx -> 今`, `jx -> 你`, `jr -> 人`)
+        // and unrelated sentences.
+        let yaml = "\
+...\n\
+今\t1800000\twx\n\
+今\t256\twxnb\n\
+旺\t120000\twx\n\
+天\t1900000\tgd\n\
+你\t1150732\tjx\n\
+你\t256\tjxyx\n\
+您\t70259\tjxy\n\
+您\t397\tjxyh\n\
+好\t1400000\tbz\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+写\t109315\twf\n\
+个\t1485568\tjg\n\
+服\t127960\tvz\n\
+务\t178334\ths\n\
+代\t249263\tjp\n\
+码\t19839\tmn\n\
+";
+        let en_tsv = "rust\tRust\t-7.2\t1\n";
+        let lm_tsv = "\
+U\t今\t-4.8\n\
+U\t旺\t-7.2\n\
+U\t天\t-4.7\n\
+U\t你\t-4.5\n\
+U\t您\t-5.2\n\
+U\t好\t-4.9\n\
+U\t人\t-4.6\n\
+U\t仅\t-6.1\n\
+U\t写\t-6.5\n\
+U\t个\t-5.1\n\
+U\t服\t-7.1\n\
+U\t务\t-6.9\n\
+U\t代\t-6.8\n\
+U\t码\t-7.8\n\
+B\t今天\t-1.0\n\
+B\t你好\t-1.1\n\
+B\t写个\t-2.0\n\
+B\t服务\t-1.0\n\
+B\t代码\t-0.9\n\
+W\t今天\t2.1\n\
+W\t你好\t2.0\n\
+W\t服务\t2.0\n\
+W\t代码\t2.0\n\
+";
+        let engine = Engine::from_parts(yaml, en_tsv, lm_tsv).expect("do-no-harm engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        let mut session = Session::new(cfg.clone());
+
+        // Capture clean NOLEARN baseline outputs & scores on standalone short codes and unrelated sentences.
+        let mut nolearn_cfg = cfg.clone();
+        nolearn_cfg.enable_user_learning = false;
+        let probe_baseline = |keys: &str| -> (String, f64) {
+            let mut s = Session::new(nolearn_cfg.clone());
+            let snap = type_str(&mut s, &engine, keys);
+            (snap.candidates[0].text.clone(), snap.candidates[0].score)
+        };
+        let base_wx = probe_baseline("wx");
+        let base_jx = probe_baseline("jx");
+        let base_jr = probe_baseline("jr");
+        let base_sent1 = probe_baseline("wxgdwfjgvzhs");
+        let base_sent2 = probe_baseline("jxbzwfjpmn");
+        assert_eq!(base_wx.0, "今");
+        assert_eq!(base_jx.0, "你");
+        assert_eq!(base_jr.0, "人");
+        assert_eq!(base_sent1.0, "今天写个服务");
+        assert_eq!(base_sent2.0, "你好写代码");
+
+        // Phase A: Replay 25 ordinary `#1` commits -> must record ZERO habits and ZERO bigrams!
+        for seq in ["wx ", "jx ", "jr ", "wxgd ", "wfjgvzhs.", "jxbzwfjpmn."] {
+            for _ in 0..4 {
+                type_str(&mut session, &engine, seq);
+            }
+        }
+        assert_eq!(
+            engine.user_store_summary().habit_count,
+            0,
+            "ordinary #1 commits must record zero habits"
+        );
+        assert_eq!(
+            engine.user_store_summary().bigram_count,
+            0,
+            "ordinary #1 commits must record zero bigrams"
+        );
+
+        // Phase B: Replay standalone `;` rank locks (`wx;`, `jx;`, `jr;`) both after reset AND
+        // immediately after sentence-ending punctuation `。` -> ZERO global or contextual habits!
+        for _ in 0..5 {
+            session.reset(true, &engine);
+            let swx = type_str(&mut session, &engine, "wx; ");
+            assert_eq!(swx.committed_history, "旺");
+
+            session.reset(true, &engine);
+            let sjx = type_str(&mut session, &engine, "jx; ");
+            assert_eq!(sjx.committed_history, "您");
+
+            // Also after sentence-ending period `'。'` without resetting session:
+            type_str(&mut session, &engine, "wxgd.");
+            type_str(&mut session, &engine, "wx; ");
+            session.reset(true, &engine);
+            type_str(&mut session, &engine, "wxgd.");
+            type_str(&mut session, &engine, "jx; ");
+        }
+        assert_eq!(
+            engine.user_store_summary().habit_count,
+            0,
+            "standalone ';' locks must never write global or post-punctuation habits"
+        );
+
+        // Phase C: Replay 1-char backspaces on committed text & mid-span English backspaces -> ZERO drift!
+        for _ in 0..5 {
+            session.reset(true, &engine);
+            type_str(&mut session, &engine, "wx ");
+            session.handle_key(&engine, KeyAction::Backspace);
+            type_str(&mut session, &engine, "jx ");
+            session.handle_key(&engine, KeyAction::Backspace);
+            type_str(&mut session, &engine, "wfrust ");
+            session.handle_key(&engine, KeyAction::Backspace); // 't' -> mid-span "写 Rus"
+            session.handle_key(&engine, KeyAction::Backspace); // 's' -> mid-span "写 Ru"
+        }
+        assert_eq!(engine.user_store_summary().habit_count, 0);
+
+        // Phase D: Replay contextual `#2` corrections (`wfjr` -> `#2` `"写仅"`, `jgjr` -> `#2` `"个仅"`):
+        for seq in ["wfjr", "jgjr"] {
+            for _ in 0..4 {
+                session.reset(true, &engine);
+                let s = type_str(&mut session, &engine, seq);
+                let idx2 = s
+                    .candidates
+                    .iter()
+                    .position(|c| c.text.ends_with('仅'))
+                    .expect("expected *仅 candidate")
+                    + 1;
+                session.handle_key(&engine, KeyAction::SelectCandidate { index: idx2 });
+            }
+        }
+
+        // Verify zero global drift on standalone explicit short codes and unrelated sentences!
+        for (code, surf) in [("wx", "今"), ("wx", "旺"), ("jx", "你"), ("jx", "您"), ("jr", "人"), ("jr", "仅")] {
+            assert_eq!(
+                engine.store.query_span_delta(None, code, surf),
+                0.0,
+                "expected 0.0 global span delta on ({code}, {surf})"
+            );
+            assert_eq!(
+                engine.store.paired_correction_delta(code, surf),
+                0.0,
+                "expected 0.0 paired correction delta on ({code}, {surf})"
+            );
+        }
+
+        let check_with_learning = |keys: &str| -> (String, f64) {
+            let mut s = Session::new(cfg.clone());
+            let snap = type_str(&mut s, &engine, keys);
+            (snap.candidates[0].text.clone(), snap.candidates[0].score)
+        };
+        assert_eq!(check_with_learning("wx").0, "今");
+        assert!((check_with_learning("wx").1 - base_wx.1).abs() < 1e-12);
+        assert_eq!(check_with_learning("jx").0, "你");
+        assert!((check_with_learning("jx").1 - base_jx.1).abs() < 1e-12);
+        assert_eq!(check_with_learning("jr").0, "人");
+        assert!((check_with_learning("jr").1 - base_jr.1).abs() < 1e-12);
+        assert_eq!(check_with_learning("wxgdwfjgvzhs").0, "今天写个服务");
+        assert!((check_with_learning("wxgdwfjgvzhs").1 - base_sent1.1).abs() < 1e-12);
+        assert_eq!(check_with_learning("jxbzwfjpmn").0, "你好写代码");
+        assert!((check_with_learning("jxbzwfjpmn").1 - base_sent2.1).abs() < 1e-12);
+
+        // Meanwhile, the exact learned context `"wfjr"` DOES promote `"写仅"`!
+        assert_eq!(check_with_learning("wfjr").0, "写仅");
+    }
+
+    #[test]
     fn test_waterfall_dict_gate_and_slot_cap_attribution() {
         // 1a. DictOrGateMiss: 40-char bucket on `ab`, target `龙` is absent from dict,
-        // and 3-letter non-tech English word `cat` is blocked by AppProfile::General gate.
+        // and 3-letter non-tech English word `cat` is blocked by short-word EngAuto gate.
         let mut yaml = String::from("...\n");
         let base_cp: u32 = 0x4E00;
         let mut chars: Vec<char> = Vec::with_capacity(40);
@@ -1676,7 +2389,6 @@ X\tR\t写\t0.9\n\
         let lm_tsv = "U\t甲\t-4.5\nU\t乙\t-4.5\n";
         let engine = Engine::from_parts(&yaml, en_tsv, lm_tsv).expect("slot-cap engine");
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
 
         let diag_oov = engine.diagnose_waterfall("ab", &["龙".to_string()], &cfg, None);
@@ -1778,7 +2490,6 @@ W\t乙丙丁\t18.0\n\
 
         let mut engine = sample_engine();
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
 
         // Baseline Stage-1 gap on `"jr"`: `人` (#1) vs `仅` (#2).
@@ -1824,7 +2535,7 @@ W\t乙丙丁\t18.0\n\
         assert_eq!(diag_flip.stage, WaterfallStage::NeuralFlipRegression);
         assert_eq!(diag_flip.stage1_rank, Some(1));
 
-        // 3. NeuralGuardBlock: `AppProfile::General` `en_auto_signature` guard blocks `abef`.
+        // 3. NeuralGuardBlock: `!nn.is_bpe()` `en_auto_signature` guard blocks `abef`.
         let hijack_yaml = "...\n甲\t2000000\tab\n乙\t2000000\tef\n";
         let hijack_en = "abef\tabef\t-5.5\t1\n";
         let hijack_lm = "U\t甲\t-4.5\nU\t乙\t-4.5\nB\t甲乙\t-1.2\nW\t甲乙\t1.4\n";
@@ -1914,6 +2625,352 @@ W\t乙丙丁\t18.0\n\
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
+
+    #[test]
+    fn test_p0_6_per_session_enabled_packs_isolation() {
+        let pid = std::process::id();
+        let tmp_root = std::env::temp_dir().join(format!("tiger-pack-iso-{pid}"));
+        let tmp_data = tmp_root.join("data");
+        let pack_dir = tmp_data.join("packs/devpack");
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(
+            tmp_data.join("tigress.dict.yaml"),
+            "...\n写\t109315\twf\n竹\t50000\tto\n诉\t50000\tki\n的\t50000\to\n",
+        )
+        .unwrap();
+        fs::write(tmp_data.join("en_lexicon.tsv"), "").unwrap();
+        fs::write(
+            tmp_data.join("zh_lm.tsv"),
+            "U\t写\t-6.0\nU\t竹\t-7.0\nU\t诉\t-7.0\nB\t写竹\t-2.5\nB\t竹诉\t-2.5\n",
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("manifest.json"),
+            r#"{"id":"devpack","name":"Dev","en_lexicon":"en.tsv"}"#,
+        )
+        .unwrap();
+        fs::write(pack_dir.join("en.tsv"), "tokio\tTokio\t-4.5\t1\n").unwrap();
+
+        let engine = Engine::load_from_dir(&tmp_data).expect("load engine");
+
+        // Session A enables `"devpack"`; Session B leaves `enabled_packs` empty on the SAME Engine.
+        let mut cfg_a = DecodeConfig::default();
+        cfg_a.enable_user_learning = false;
+        cfg_a.enabled_packs = vec!["devpack".to_string()];
+        let mut sess_a = Session::new(cfg_a);
+
+        let mut cfg_b = DecodeConfig::default();
+        cfg_b.enable_user_learning = false;
+        let mut sess_b = Session::new(cfg_b);
+
+        let snap_a = type_str(&mut sess_a, &engine, "wftokio");
+        let snap_b = type_str(&mut sess_b, &engine, "wftokio");
+
+        assert_eq!(snap_a.candidates[0].text, "写 Tokio");
+        assert_ne!(
+            snap_b.candidates[0].text, "写 Tokio",
+            "Session A's enabled_packs must NEVER leak into Session B"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_p0_7_and_p1_5_paired_correction_rollback_per_span_undo_and_traditional_habits() {
+        let yaml = "\
+...\n\
+写\t500000\twf\n\
+泻\t50000\twf\n\
+人\t2289348\tjr\n\
+仅\t92355\tjr\n\
+个\t1485568\tjg\n\
+代\t249263\tjp\n\
+码\t200000\tmn\n\
+竹\t50000\tru\n\
+诉\t50000\tst\n\
+";
+        let en_tsv = "rust\tRust\t-4.5\t1\n";
+        let lm_tsv = "\
+U\t写\t-5.0\n\
+U\t泻\t-6.5\n\
+U\t人\t-4.7\n\
+U\t仅\t-6.0\n\
+U\t个\t-5.1\n\
+U\t代\t-5.5\n\
+U\t码\t-5.5\n\
+U\t竹\t-7.0\n\
+U\t诉\t-7.0\n\
+B\t写人\t-2.0\n\
+B\t写仅\t-2.4\n\
+B\t写个\t-1.5\n\
+B\t代码\t-1.0\n\
+B\t仅写\t-2.0\n\
+B\t仅泻\t-2.4\n\
+W\t代码\t1.8\n\
+";
+        // 1. P0-7: Backspace immediately after `#2` selection completely rolls back `paired_correction` (0.0 leaked nats)!
+        let engine = Engine::from_parts(yaml, en_tsv, lm_tsv).expect("engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        cfg.habit_half_life_ticks = 20;
+        let mut session = Session::new(cfg.clone());
+
+        let snap = type_str(&mut session, &engine, "wfjgrustjpmn");
+        assert_eq!(snap.candidates[0].text, "写个 Rust 代码");
+        let alt_idx = snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "写个竹诉代码")
+            .expect("写个竹诉代码")
+            + 1;
+        session.handle_key(&engine, KeyAction::SelectCandidate { index: alt_idx });
+        assert!(engine.store.paired_correction_delta_with_half_life_ticks("rust", "竹诉", 20) > 0.0);
+        assert!(engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", 20) < 0.0);
+
+        // Backspacing past the diverging slice (`代码` + `诉` = 3 chars) rolls back `paired_correction` to 0.0!
+        for _ in 0..3 {
+            session.handle_key(&engine, KeyAction::Backspace);
+        }
+        assert_eq!(
+            engine.store.paired_correction_delta_with_half_life_ticks("rust", "竹诉", 20),
+            0.0,
+            "Backspace rollback must clear paired_correction boost to 0.0"
+        );
+        assert_eq!(
+            engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", 20),
+            0.0,
+            "Backspace rollback must clear paired_correction penalty to 0.0"
+        );
+
+        // 2. P1-5: Per-span partial Backspace undo preserves earlier still-committed span habits!
+        engine.clear_user_habits(false, false).unwrap();
+        session.reset(true, &engine);
+        // Commit 3-span sentence with `;` lock on span 1 (`仅`) AND `;` lock on span 2 (`泻`): `wfjr;wf; ` -> `"写仅泻"`
+        let c3 = type_str(&mut session, &engine, "wfjr;wf; ");
+        assert_eq!(c3.committed_history, "写仅泻");
+        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0);
+        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20) > 0.0);
+
+        // Backspace ONLY the final char `'泻'` (`idx = 2`): reverts span 2 (`泻`), preserves span 1 (`仅`)!
+        session.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(session.snapshot(&engine).committed_history, "写仅");
+        assert_eq!(
+            engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20),
+            0.0,
+            "final erased span 2 ('泻') must be reverted"
+        );
+        assert!(
+            engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0,
+            "earlier still-committed span 1 ('仅') must be preserved!"
+        );
+
+        // 3. P1-5: `matched_pending` records `minimal_diverging_slice_pending` (NOT untrimmed full sentence keys)!
+        engine.clear_user_habits(false, false).unwrap();
+        session.reset(true, &engine);
+        let c_mix = type_str(&mut session, &engine, "wfjgrustjpmn ");
+        assert_eq!(c_mix.committed_history, "写个 Rust 代码");
+        // Erase the entire sentence (`写个 Rust 代码` = 10 chars including 2 Pangu spaces)
+        for _ in 0..c_mix.committed_history.chars().count() {
+            session.handle_key(&engine, KeyAction::Backspace);
+        }
+        assert!(session.snapshot(&engine).committed_history.is_empty());
+        // Retype changing ONLY `Rust` -> `'rust'`!
+        let retyped = type_str(&mut session, &engine, "wfjg'rust'jpmn ");
+        assert_eq!(retyped.committed_history, "写个 rust 代码");
+        assert!(
+            engine.store.paired_correction_delta_with_half_life_ticks("rust", "rust", 20) > 0.0,
+            "matched_pending must record paired correction on minimal diverging slice 'rust'"
+        );
+        assert_eq!(
+            engine.store.paired_correction_delta_with_half_life_ticks("wfjgrustjpmn", "写个 Rust 代码", 20),
+            0.0,
+            "matched_pending must NOT record untrimmed full-sentence raw keys"
+        );
+
+        // 4. P1-5: `traditional_output = true` converts display/preedit/commit to Traditional while
+        //    writing Simplified keys into `UserStore` so turn-2 habit flip works 100%!
+        let engine_trad = Engine::from_parts(yaml, en_tsv, lm_tsv).expect("trad engine");
+        let mut trad_cfg = DecodeConfig::default();
+        trad_cfg.enable_user_learning = true;
+        trad_cfg.enable_post_filters = true;
+        trad_cfg.traditional_output = true;
+        let mut s_trad = Session::new(trad_cfg);
+
+        let snap_t1 = type_str(&mut s_trad, &engine_trad, "wfjr");
+        assert_eq!(snap_t1.candidates[0].text, "寫人");
+        let preedit_t1: String = snap_t1.preedit_segments.iter().map(|s| s.display.as_str()).collect();
+        assert_eq!(preedit_t1, "寫人");
+        let trad_alt_idx = snap_t1
+            .candidates
+            .iter()
+            .position(|c| c.text == "寫僅")
+            .expect("寫僅")
+            + 1;
+        let commit_t1 = s_trad.handle_key(&engine_trad, KeyAction::SelectCandidate { index: trad_alt_idx });
+        assert_eq!(commit_t1.committed.as_deref(), Some("寫僅"));
+        assert!(
+            engine_trad.store.query_span_delta(Some('写'), "jr", "仅") > 0.0,
+            "traditional_output must write Simplified lookup keys into UserStore"
+        );
+
+        // Turn 2 with `traditional_output = true`: `"寫僅"` flips to `#1`!
+        s_trad.reset(true, &engine_trad);
+        let snap_t2 = type_str(&mut s_trad, &engine_trad, "wfjr");
+        assert_eq!(
+            snap_t2.candidates[0].text, "寫僅",
+            "Simplified UserStore keys must flip #1 to 寫僅 on turn 2 under traditional_output"
+        );
+    }
+
+    #[test]
+    fn test_r2_engine_register_pack_from_tsv_end_to_end() {
+        let engine = sample_engine();
+        assert!(engine
+            .register_pack_from_tsv(r#"{"id":"bad/id"}"#, None, None)
+            .is_err());
+
+        let info = engine
+            .register_pack_from_tsv(
+                r#"{"id":"wasm_tech","name":"WASM Tech","version":"1.0"}"#,
+                Some("tokio\tTokio\t-5.05\t1\n"),
+                Some("写个\t1.80\n"),
+            )
+            .expect("register_pack_from_tsv");
+        assert_eq!(info.id, "wasm_tech");
+        assert_eq!(info.en_word_count, 1);
+        assert_eq!(info.zh_phrase_count, 1);
+        assert!(!info.enabled);
+
+        let mut cfg = DecodeConfig::default();
+        cfg.enabled_packs = vec!["wasm_tech".to_string()];
+        let mut sess = Session::new(cfg);
+        let snap1 = type_str(&mut sess, &engine, "tytokiowf");
+        assert_eq!(snap1.candidates[0].text, "用 Tokio 写");
+
+        // Re-registering while enabled updates the active overlay and invalidates warm caches!
+        engine.set_enabled_packs(&["wasm_tech".to_string()]);
+        let info2 = engine
+            .register_pack_from_tsv(
+                r#"{"id":"wasm_tech","name":"WASM Tech v2","version":"2.0"}"#,
+                Some("serde\tSerde\t-5.05\t1\n"),
+                None,
+            )
+            .expect("re-register wasm_tech");
+        assert!(info2.enabled);
+        assert_eq!(info2.en_word_count, 1);
+        assert_eq!(info2.zh_phrase_count, 0);
+
+        sess.reset(true, &engine);
+        let snap2 = type_str(&mut sess, &engine, "tyserdewf");
+        assert_eq!(snap2.candidates[0].text, "用 Serde 写");
+    }
+
+    #[test]
+    fn test_r3_p1_4_load_text_only_for_compile_and_stale_tigerdict_bypass() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "tiger_r3_p1_4_stale_dict_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let dict_path = root.join("tigress.dict.yaml");
+        let en_path = root.join("en_lexicon.tsv");
+        let lm_path = root.join("zh_lm.tsv");
+        let compiled_path = root.join("core.tigerdict");
+
+        fs::write(&dict_path, "...\n写\t500000\twf\n").unwrap();
+        fs::write(&en_path, "rust\tRust\t-5.10\t1\n").unwrap();
+        fs::write(&lm_path, "U\t写\t-4.0\n").unwrap();
+
+        // 1. `load_text_only_for_compile` reads text directly without creating `user_habits.db`.
+        let for_compile = Engine::load_text_only_for_compile(&root).expect("load_text_only");
+        assert_eq!(for_compile.stats().tiger_char_count, 1);
+        assert!(!for_compile.has_fivegram());
+        assert!(!for_compile.has_neural());
+        assert!(
+            !root.join("user_habits.db").exists(),
+            "load_text_only_for_compile must use in-memory UserStore"
+        );
+        for_compile
+            .compile_to_file(&compiled_path)
+            .expect("compile_to_file");
+        let compiled_mtime = fs::metadata(&compiled_path)
+            .and_then(|m| m.modified())
+            .expect("compiled mtime");
+
+        // 2. When `tigress.dict.yaml` is strictly newer than `core.tigerdict`, `load_from_dir_with_options`
+        //    must ignore stale `core.tigerdict` and load updated text assets!
+        fs::write(&dict_path, "...\n写\t500000\twf\n个\t500000\tjg\n").unwrap();
+        let newer_mtime = compiled_mtime + Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&dict_path)
+            .unwrap()
+            .set_modified(newer_mtime)
+            .unwrap();
+
+        let reloaded = Engine::load_from_dir_with_options(
+            &root,
+            None,
+            ModelSelection::Disabled,
+            &[],
+            ModelSelection::Disabled,
+            &[],
+        )
+        .expect("reload after newer dict");
+        assert_eq!(
+            reloaded.stats().tiger_char_count,
+            2,
+            "stale core.tigerdict must be bypassed when tigress.dict.yaml is newer"
+        );
+        let mut sess = Session::new(DecodeConfig::default());
+        let snap = type_str(&mut sess, &reloaded, "wfjg");
+        assert_eq!(snap.candidates[0].text, "写个");
+
+        // 3. Even if `core.tigerdict` is touched to be newer than the updated text,
+        //    `load_text_only_for_compile` still bypasses `core.tigerdict`!
+        let stale_engine_check = fs::OpenOptions::new()
+            .write(true)
+            .open(&compiled_path)
+            .unwrap();
+        stale_engine_check
+            .set_modified(newer_mtime + Duration::from_secs(10))
+            .unwrap();
+        let fresh_from_text =
+            Engine::load_text_only_for_compile(&root).expect("load_text_only_fresh");
+        assert_eq!(fresh_from_text.stats().tiger_char_count, 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+fn is_compiled_cache_fresh(data_dir: &Path, compiled_path: &Path) -> bool {
+    const SOURCE_FILES: &[&str] = &[
+        "tigress.dict.yaml",
+        "tiger.dict.yaml",
+        "en_lexicon.tsv",
+        "zh_lm.tsv",
+        "tigress_ci.dict.yaml",
+    ];
+    let Ok(compiled_mtime) = fs::metadata(compiled_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    for name in SOURCE_FILES {
+        let src = data_dir.join(name);
+        if let Ok(src_mtime) = fs::metadata(&src).and_then(|m| m.modified()) {
+            if src_mtime > compiled_mtime {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn build_model_search_dirs(data_dir: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {

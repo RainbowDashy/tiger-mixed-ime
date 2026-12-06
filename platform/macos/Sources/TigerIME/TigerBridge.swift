@@ -25,11 +25,6 @@ public enum TigerBridgeError: Error, LocalizedError, Sendable {
 
 // MARK: - DTOs matching crates/tiger-types/src/lib.rs
 
-public enum AppProfile: String, Codable, Sendable {
-    case general
-    case developer
-}
-
 public struct DecodeConfig: Codable, Sendable, Equatable {
     public var redundant3Penalty: Double
     public var redundant4Penalty: Double
@@ -44,8 +39,6 @@ public struct DecodeConfig: Codable, Sendable, Equatable {
     public var beamWidth: Int
     public var enable1JianStem2: Bool
     public var panguSpacing: Bool
-    public var englishTypoCorrect: Bool
-    public var appProfile: AppProfile
     public var smartPunctuation: Bool
     public var enableUserLearning: Bool
     public var userLearningScale: Double
@@ -54,6 +47,9 @@ public struct DecodeConfig: Codable, Sendable, Equatable {
     public var enablePostFilters: Bool
     public var traditionalOutput: Bool
     public var configVersion: UInt32
+    public var pageSize: Int
+    public var habitHalfLifeTicks: UInt64
+    public var enabledPacks: [String]
 
     private enum CodingKeys: String, CodingKey {
         case redundant3Penalty = "redundant3_penalty"
@@ -69,8 +65,6 @@ public struct DecodeConfig: Codable, Sendable, Equatable {
         case beamWidth = "beam_width"
         case enable1JianStem2 = "enable_1jian_stem2"
         case panguSpacing = "pangu_spacing"
-        case englishTypoCorrect = "english_typo_correct"
-        case appProfile = "app_profile"
         case smartPunctuation = "smart_punctuation"
         case enableUserLearning = "enable_user_learning"
         case userLearningScale = "user_learning_scale"
@@ -79,6 +73,37 @@ public struct DecodeConfig: Codable, Sendable, Equatable {
         case enablePostFilters = "enable_post_filters"
         case traditionalOutput = "traditional_output"
         case configVersion = "config_version"
+        case pageSize = "page_size"
+        case habitHalfLifeTicks = "habit_half_life_ticks"
+        case enabledPacks = "enabled_packs"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.redundant3Penalty = try container.decode(Double.self, forKey: .redundant3Penalty)
+        self.redundant4Penalty = try container.decode(Double.self, forKey: .redundant4Penalty)
+        self.rare4ProtectionBonus = try container.decode(Double.self, forKey: .rare4ProtectionBonus)
+        self.rankPenaltyBeta = try container.decode(Double.self, forKey: .rankPenaltyBeta)
+        self.csGate2Letter = try container.decode(Double.self, forKey: .csGate2Letter)
+        self.csGate3Letter = try container.decode(Double.self, forKey: .csGate3Letter)
+        self.csGate4Letter = try container.decode(Double.self, forKey: .csGate4Letter)
+        self.csBonus5Plus = try container.decode(Double.self, forKey: .csBonus5Plus)
+        self.charReward = try container.decode(Double.self, forKey: .charReward)
+        self.freezeHorizonKeys = try container.decode(Int.self, forKey: .freezeHorizonKeys)
+        self.beamWidth = try container.decode(Int.self, forKey: .beamWidth)
+        self.enable1JianStem2 = try container.decode(Bool.self, forKey: .enable1JianStem2)
+        self.panguSpacing = try container.decode(Bool.self, forKey: .panguSpacing)
+        self.smartPunctuation = try container.decodeIfPresent(Bool.self, forKey: .smartPunctuation) ?? true
+        self.enableUserLearning = try container.decodeIfPresent(Bool.self, forKey: .enableUserLearning) ?? true
+        self.userLearningScale = try container.decodeIfPresent(Double.self, forKey: .userLearningScale) ?? 1.0
+        self.quickSymbolAutoCommit = try container.decodeIfPresent(Bool.self, forKey: .quickSymbolAutoCommit) ?? true
+        self.freezeMinScoreGap = try container.decodeIfPresent(Double.self, forKey: .freezeMinScoreGap) ?? 1.2
+        self.enablePostFilters = try container.decodeIfPresent(Bool.self, forKey: .enablePostFilters) ?? true
+        self.traditionalOutput = try container.decodeIfPresent(Bool.self, forKey: .traditionalOutput) ?? false
+        self.configVersion = try container.decodeIfPresent(UInt32.self, forKey: .configVersion) ?? 1
+        self.pageSize = try container.decodeIfPresent(Int.self, forKey: .pageSize) ?? 8
+        self.habitHalfLifeTicks = try container.decodeIfPresent(UInt64.self, forKey: .habitHalfLifeTicks) ?? 10_000
+        self.enabledPacks = try container.decodeIfPresent([String].self, forKey: .enabledPacks) ?? []
     }
 }
 
@@ -91,7 +116,6 @@ public enum SpanKind: String, Codable, Sendable {
     case redundant3
     case redundant4
     case engAuto = "eng_auto"
-    case engTypo = "eng_typo"
     case engCap = "eng_cap"
     case engVerbatim = "eng_verbatim"
     case pinyinLookup = "pinyin_lookup"
@@ -342,13 +366,52 @@ public struct EngineStats: Codable, Sendable, Equatable {
     }
 }
 
-public struct UserSyncHabit: Codable, Sendable, Equatable {
+public struct PackInfo: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let version: String
+    public let enWordCount: Int
+    public let zhPhraseCount: Int
+    public let enabled: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case description
+        case version
+        case enWordCount = "en_word_count"
+        case zhPhraseCount = "zh_phrase_count"
+        case enabled
+    }
+}
+
+public struct CustomPhraseEntry: Codable, Sendable, Equatable {
+    public let id: Int64
+    public let code: String
+    public let content: String
+    public let comment: String
+    public let sortOrder: Int32
+    public let enabled: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case code
+        case content
+        case comment
+        case sortOrder = "sort_order"
+        case enabled
+    }
+}
+
+public struct UserHabitEntry: Codable, Sendable, Equatable {
     public let rawCode: String
     public let contextPrev: String
     public let surface: String
     public let posHits: UInt32
     public let lockedHits: UInt32
     public let negHits: UInt32
+    public let netDelta: Double
     public let updatedAt: UInt64
 
     private enum CodingKeys: String, CodingKey {
@@ -358,7 +421,109 @@ public struct UserSyncHabit: Codable, Sendable, Equatable {
         case posHits = "pos_hits"
         case lockedHits = "locked_hits"
         case negHits = "neg_hits"
+        case netDelta = "net_delta"
         case updatedAt = "updated_at"
+    }
+}
+
+public struct LookupNotebookEntry: Codable, Sendable, Equatable {
+    public let ch: String
+    public let pinyin: String
+    public let fullCode: String
+    public let shortCode: String
+    public let rootSplit: String
+    public let lookupCount: UInt32
+    public let updatedAt: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case ch
+        case pinyin
+        case fullCode = "full_code"
+        case shortCode = "short_code"
+        case rootSplit = "root_split"
+        case lookupCount = "lookup_count"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct UserStoreSummary: Codable, Sendable, Equatable {
+    public let dbPath: String
+    public let walEnabled: Bool
+    public let habitCount: Int
+    public let bigramCount: Int
+    public let personalEntityCount: Int
+    public let customPhraseCount: Int
+    public let notebookCount: Int
+    public let commitTick: UInt64
+    public let topHabits: [UserHabitEntry]
+    public let customPhrases: [CustomPhraseEntry]
+    public let recentLookups: [LookupNotebookEntry]
+
+    private enum CodingKeys: String, CodingKey {
+        case dbPath = "db_path"
+        case walEnabled = "wal_enabled"
+        case habitCount = "habit_count"
+        case bigramCount = "bigram_count"
+        case personalEntityCount = "personal_entity_count"
+        case customPhraseCount = "custom_phrase_count"
+        case notebookCount = "notebook_count"
+        case commitTick = "commit_tick"
+        case topHabits = "top_habits"
+        case customPhrases = "custom_phrases"
+        case recentLookups = "recent_lookups"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.dbPath = try container.decode(String.self, forKey: .dbPath)
+        self.walEnabled = try container.decode(Bool.self, forKey: .walEnabled)
+        self.habitCount = try container.decode(Int.self, forKey: .habitCount)
+        self.bigramCount = try container.decode(Int.self, forKey: .bigramCount)
+        self.personalEntityCount = try container.decodeIfPresent(Int.self, forKey: .personalEntityCount) ?? 0
+        self.customPhraseCount = try container.decode(Int.self, forKey: .customPhraseCount)
+        self.notebookCount = try container.decode(Int.self, forKey: .notebookCount)
+        self.commitTick = try container.decodeIfPresent(UInt64.self, forKey: .commitTick) ?? 0
+        self.topHabits = try container.decode([UserHabitEntry].self, forKey: .topHabits)
+        self.customPhrases = try container.decode([CustomPhraseEntry].self, forKey: .customPhrases)
+        self.recentLookups = try container.decode([LookupNotebookEntry].self, forKey: .recentLookups)
+    }
+}
+
+public struct UserSyncPersonalEntity: Codable, Sendable, Equatable {
+    public let rawCode: String
+    public let surface: String
+    public let effectiveWeight: Double
+    public let confirmations: UInt32
+    public let updatedAt: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case rawCode = "raw_code"
+        case surface
+        case effectiveWeight = "effective_weight"
+        case confirmations
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct UserSyncHabit: Codable, Sendable, Equatable {
+    public let rawCode: String
+    public let contextPrev: String
+    public let surface: String
+    public let posHits: UInt32
+    public let lockedHits: UInt32
+    public let negHits: UInt32
+    public let updatedAt: UInt64
+    public let effectiveWeight: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case rawCode = "raw_code"
+        case contextPrev = "context_prev"
+        case surface
+        case posHits = "pos_hits"
+        case lockedHits = "locked_hits"
+        case negHits = "neg_hits"
+        case updatedAt = "updated_at"
+        case effectiveWeight = "effective_weight"
     }
 }
 
@@ -367,26 +532,14 @@ public struct UserSyncBigram: Codable, Sendable, Equatable {
     public let rightChar: String
     public let hits: UInt32
     public let updatedAt: UInt64
+    public let effectiveWeight: Double?
 
     private enum CodingKeys: String, CodingKey {
         case leftChar = "left_char"
         case rightChar = "right_char"
         case hits
         case updatedAt = "updated_at"
-    }
-}
-
-public struct UserSyncAppAffinity: Codable, Sendable, Equatable {
-    public let appId: String
-    public let surface: String
-    public let hits: UInt32
-    public let updatedAt: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case appId = "app_id"
-        case surface
-        case hits
-        case updatedAt = "updated_at"
+        case effectiveWeight = "effective_weight"
     }
 }
 
@@ -396,6 +549,7 @@ public struct UserSyncNegativeFeedback: Codable, Sendable, Equatable {
     public let preferredSurface: String
     public let count: UInt32
     public let updatedAt: UInt64
+    public let effectiveWeight: Double?
 
     private enum CodingKeys: String, CodingKey {
         case rawCode = "raw_code"
@@ -403,6 +557,7 @@ public struct UserSyncNegativeFeedback: Codable, Sendable, Equatable {
         case preferredSurface = "preferred_surface"
         case count
         case updatedAt = "updated_at"
+        case effectiveWeight = "effective_weight"
     }
 }
 
@@ -412,8 +567,8 @@ public struct UserSyncSnapshot: Codable, Sendable, Equatable {
     public let clearedBeforeEpoch: UInt64
     public let habits: [UserSyncHabit]
     public let bigrams: [UserSyncBigram]
-    public let appAffinity: [UserSyncAppAffinity]
     public let negativeFeedback: [UserSyncNegativeFeedback]
+    public let personalEntities: [UserSyncPersonalEntity]
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -421,24 +576,44 @@ public struct UserSyncSnapshot: Codable, Sendable, Equatable {
         case clearedBeforeEpoch = "cleared_before_epoch"
         case habits
         case bigrams
-        case appAffinity = "app_affinity"
         case negativeFeedback = "negative_feedback"
+        case personalEntities = "personal_entities"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(UInt32.self, forKey: .version)
+        self.exportedAtSecs = try container.decode(UInt64.self, forKey: .exportedAtSecs)
+        self.clearedBeforeEpoch = try container.decodeIfPresent(UInt64.self, forKey: .clearedBeforeEpoch) ?? 0
+        self.habits = try container.decodeIfPresent([UserSyncHabit].self, forKey: .habits) ?? []
+        self.bigrams = try container.decodeIfPresent([UserSyncBigram].self, forKey: .bigrams) ?? []
+        self.negativeFeedback = try container.decodeIfPresent([UserSyncNegativeFeedback].self, forKey: .negativeFeedback) ?? []
+        self.personalEntities = try container.decodeIfPresent([UserSyncPersonalEntity].self, forKey: .personalEntities) ?? []
     }
 }
 
 public struct UserSyncImportReport: Codable, Sendable, Equatable {
     public let habitsMerged: Int
     public let bigramsMerged: Int
-    public let appAffinityMerged: Int
     public let negativeFeedbackMerged: Int
+    public let personalEntitiesMerged: Int
     public let totalHabits: Int
 
     private enum CodingKeys: String, CodingKey {
         case habitsMerged = "habits_merged"
         case bigramsMerged = "bigrams_merged"
-        case appAffinityMerged = "app_affinity_merged"
         case negativeFeedbackMerged = "negative_feedback_merged"
+        case personalEntitiesMerged = "personal_entities_merged"
         case totalHabits = "total_habits"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.habitsMerged = try container.decode(Int.self, forKey: .habitsMerged)
+        self.bigramsMerged = try container.decode(Int.self, forKey: .bigramsMerged)
+        self.negativeFeedbackMerged = try container.decode(Int.self, forKey: .negativeFeedbackMerged)
+        self.personalEntitiesMerged = try container.decodeIfPresent(Int.self, forKey: .personalEntitiesMerged) ?? 0
+        self.totalHabits = try container.decode(Int.self, forKey: .totalHabits)
     }
 }
 
@@ -451,8 +626,16 @@ public final class TigerEngineBridge: @unchecked Sendable {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(dataDir: String) throws {
-        guard let rawHandle = dataDir.withCString({ tiger_engine_new($0) }) else {
+    public init(dataDir: String, userDir: String? = nil) throws {
+        let rawHandle: OpaquePointer? = dataDir.withCString { cDataDir in
+            if let userDir, !userDir.isEmpty {
+                return userDir.withCString { cUserDir in
+                    tiger_engine_new_with_user_dir(cDataDir, cUserDir)
+                }
+            }
+            return tiger_engine_new_with_user_dir(cDataDir, nil)
+        }
+        guard let rawHandle else {
             throw TigerBridgeError.engineInitFailed(dataDir: dataDir)
         }
         self.handle = rawHandle
@@ -462,11 +645,8 @@ public final class TigerEngineBridge: @unchecked Sendable {
         tiger_engine_free(handle)
     }
 
-    public func createSession(appId: String? = nil) -> UInt64 {
-        if let appId {
-            return appId.withCString { tiger_session_create(handle, $0) }
-        }
-        return tiger_session_create(handle, nil)
+    public func createSession() -> UInt64 {
+        tiger_session_create(handle)
     }
 
     @discardableResult

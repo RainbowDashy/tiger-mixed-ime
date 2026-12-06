@@ -47,7 +47,6 @@ public:
 
 private:
     TigerEngine* engine_ = nullptr;
-    fcitx::InputContext* ic_ = nullptr;
     uint64_t session_id_ = 0;
     bool has_preedit_ = false;
     std::string mode_ = "idle";

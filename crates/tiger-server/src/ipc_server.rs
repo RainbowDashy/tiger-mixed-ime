@@ -28,8 +28,8 @@ pub fn dispatch_ipc_request(
                 active_sessions,
             }
         }
-        IpcRequest::CreateSession { app_id, config } => {
-            let session_id = lock_pool(pool).create_session(app_id, config.unwrap_or_default());
+        IpcRequest::CreateSession { config } => {
+            let session_id = lock_pool(pool).create_session(config.unwrap_or_default());
             IpcResponse::SessionCreated { session_id }
         }
         IpcRequest::DestroySession { session_id } => {
@@ -125,9 +125,9 @@ pub fn dispatch_async_ipc_request(host: &AsyncEngineHost, req: IpcRequest) -> Ip
             has_fivegram: host.engine().has_fivegram(),
             active_sessions: host.active_session_count(),
         },
-        IpcRequest::CreateSession { app_id, config } => {
+        IpcRequest::CreateSession { config } => {
             let cfg = config.unwrap_or_else(|| host.default_config());
-            let session_id = host.create_session(app_id, cfg);
+            let session_id = host.create_session(cfg);
             IpcResponse::SessionCreated { session_id }
         }
         IpcRequest::DestroySession { session_id } => {
@@ -347,7 +347,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use tiger_core::neural::TinyTransformerLm;
-    use tiger_types::{AppProfile, DecodeConfig, KeyAction};
+    use tiger_types::{DecodeConfig, KeyAction};
 
     fn build_test_engine() -> Engine {
         let mini_yaml = "\
@@ -395,10 +395,7 @@ columns:
         let session_id = match dispatch_ipc_request(
             &engine,
             &pool,
-            IpcRequest::CreateSession {
-                app_id: Some("com.test.editor".to_string()),
-                config: None,
-            },
+            IpcRequest::CreateSession { config: None },
         ) {
             IpcResponse::SessionCreated { session_id } => session_id,
             other => panic!("Expected SessionCreated, got {other:?}"),
@@ -602,15 +599,11 @@ columns:
 
         let host = AsyncEngineHost::new(Arc::new(engine));
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
 
         let session_id = match dispatch_async_ipc_request(
             &host,
-            IpcRequest::CreateSession {
-                app_id: Some("com.test.ipc".to_string()),
-                config: Some(cfg),
-            },
+            IpcRequest::CreateSession { config: Some(cfg) },
         ) {
             IpcResponse::SessionCreated { session_id } => session_id,
             other => panic!("Expected SessionCreated, got {other:?}"),

@@ -23,15 +23,40 @@ static NSString *resolveDataDir(void) {
     return @"data";
 }
 
+static NSString *resolveUserDir(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    const char *envDir = getenv("TIGER_USER_DATA_DIR");
+    NSString *dir = nil;
+    if (envDir != NULL && envDir[0] != '\0') {
+        dir = [NSString stringWithUTF8String:envDir];
+    } else {
+        NSArray<NSURL *> *urls = [fm URLsForDirectory:NSApplicationSupportDirectory
+                                            inDomains:NSUserDomainMask];
+        if (urls.count > 0) {
+            dir = [[urls[0] URLByAppendingPathComponent:@"tiger-mixed-ime" isDirectory:YES] path];
+        } else {
+            dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/tiger-mixed-ime"];
+        }
+    }
+    if (dir != nil) {
+        [fm createDirectoryAtPath:dir
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:nil];
+    }
+    return dir;
+}
+
 static TigerEngineHandle *sharedEngine(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *dir = resolveDataDir();
-        gEngine = tiger_engine_new([dir UTF8String]);
+        NSString *userDir = resolveUserDir();
+        gEngine = tiger_engine_new_with_user_dir([dir UTF8String], userDir ? [userDir UTF8String] : NULL);
         if (gEngine == NULL) {
-            NSLog(@"[tiger-mixed-ime] Failed to load engine from %@", dir);
+            NSLog(@"[tiger-mixed-ime] Failed to load engine from %@ (userDir=%@)", dir, userDir);
         } else {
-            NSLog(@"[tiger-mixed-ime] Loaded engine from %@", dir);
+            NSLog(@"[tiger-mixed-ime] Loaded engine from %@ (userDir=%@)", dir, userDir);
         }
     });
     return gEngine;
@@ -267,11 +292,7 @@ static NSString *jsonEscape(NSString *str) {
     if (self != nil) {
         TigerEngineHandle *eng = sharedEngine();
         if (eng != NULL) {
-            NSString *bundleId = nil;
-            if ([inputClient respondsToSelector:@selector(bundleIdentifier)]) {
-                bundleId = [inputClient bundleIdentifier];
-            }
-            self.sessionId = tiger_session_create(eng, bundleId ? [bundleId UTF8String] : NULL);
+            self.sessionId = tiger_session_create(eng);
         }
         self.isComposing = NO;
         self.currentMode = @"idle";
@@ -358,16 +379,16 @@ static NSString *jsonEscape(NSString *str) {
         }
     }
 
-    if (self.isComposing && ch >= '1' && ch <= '8') {
-        return [NSString stringWithFormat:@"{\"type\":\"select_candidate\",\"index\":%d}", (int)(ch - '0')];
-    }
-
+    // While composing, route digits '1'..'9' as `KeyAction::Char` so `Session`
+    // uniformly handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and
+    // `SelectCandidate` (supporting `python3`/`http2`/`sha256` and `page_size = 9`).
     BOOL isLower = (ch >= 'a' && ch <= 'z');
     BOOL isUpper = (ch >= 'A' && ch <= 'Z');
     BOOL isSpecial = (ch == '\'' || ch == ';' || ch == '`' || ch == '/' ||
                       ch == ',' || ch == '.' || ch == '?' || ch == '!' ||
                       ch == '"' || ch == '-' || ch == '_' || ch == ':' ||
-                      (self.isComposing && ch >= '0' && ch <= '9'));
+                      (self.isComposing && ch >= '0' && ch <= '9') ||
+                      (self.isComposing && inVerbatimOrCap && ch >= 0x21 && ch <= 0x7E));
 
     if (!isLower && !isUpper && !isSpecial) {
         return nil;
@@ -454,6 +475,7 @@ static NSString *jsonEscape(NSString *str) {
                  replacementRange:NSMakeRange(NSNotFound, NSNotFound)];
         }
         self.isComposing = NO;
+        self.currentMode = @"idle";
         [[TigerCandidatePanel sharedPanel] hidePanel];
     }
 

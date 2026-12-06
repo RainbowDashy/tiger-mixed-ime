@@ -10,7 +10,7 @@
 //! - Payload:
 //!   1. `TigerDict` tables (`total_char_weight`, `char_count`, `code_entries`, `char_meta`,
 //!      `by_code`, `prefix_map`; `by_char` is reconstructed on load)
-//!   2. `EnglishLexicon` entries (trie + length buckets are rebuilt on load)
+//!   2. `EnglishLexicon` entries (trie is rebuilt on load)
 //!   3. `ZhLm` tables (`phrase_count`, `has_kn_meta`, `char_meta`, `bigrams`, `trigrams`,
 //!      `words_short`, `x_left`, `x_right`; optional `FivegramLm` lives in its own `TCSKNM03`
 //!      mmap file)
@@ -330,7 +330,6 @@ fn encode_span_kind(kind: SpanKind) -> u8 {
         SpanKind::Redundant3 => 5,
         SpanKind::Redundant4 => 6,
         SpanKind::EngAuto => 7,
-        SpanKind::EngTypo => 8,
         SpanKind::EngCap => 9,
         SpanKind::EngVerbatim => 10,
         SpanKind::PinyinLookup => 11,
@@ -351,7 +350,6 @@ fn decode_span_kind(tag: u8) -> Result<SpanKind, String> {
         5 => Ok(SpanKind::Redundant3),
         6 => Ok(SpanKind::Redundant4),
         7 => Ok(SpanKind::EngAuto),
-        8 => Ok(SpanKind::EngTypo),
         9 => Ok(SpanKind::EngCap),
         10 => Ok(SpanKind::EngVerbatim),
         11 => Ok(SpanKind::PinyinLookup),
@@ -804,12 +802,10 @@ X\tR\t的\t1.0
                 < 1e-12
         );
 
-        // Verify EnglishLexicon equivalence (including rebuilt trie & typo recovery)
+        // Verify EnglishLexicon equivalence (including rebuilt trie)
         assert_eq!(l2.word_count(), lexicon.word_count());
         assert_eq!(l2.exact("github").map(|e| e.surface.as_str()), Some("GitHub"));
         assert!(l2.has_prefix("gith"));
-        let typos = l2.typo_candidates("reivew", 3);
-        assert_eq!(typos.first().map(|(e, _)| e.lower.as_str()), Some("review"));
 
         // Verify ZhLm equivalence (3-col legacy)
         assert!(!lm.has_kn_meta());

@@ -3,7 +3,7 @@
 Thin C++17 Fcitx5 `InputMethodEngineV2` frontend that communicates with `tiger-mixed-ime-daemon` over a POSIX Unix domain socket using the 4-byte little-endian length-prefixed JSON protocol (`tiger-ipc`).
 
 - **Zero third-party JSON or network dependencies**: requires only standard C++17, POSIX sockets, and `Fcitx5Core` development headers.
-- **Per-InputContext sessions**: passes `ic->program()` as `app_id` for per-application English/Chinese priors and tears down sessions on context destruction.
+- **Per-InputContext sessions**: creates an isolated engine session per input context and tears down sessions on context destruction.
 - **Surrounding text sync**: sends left-of-cursor text via `sync_context` when `CapabilityFlag::SurroundingText` is available.
 - **Password / shortcut safety**: passes through `Ctrl`/`Alt`/`Super` shortcuts and `CapabilityFlag::Password` (`secure_input = true`) fields directly without buffering or learning.
 - **Chime-style preedit**: renders frozen vs. active spans using `TextFormatFlag::None` vs. `TextFormatFlag::Underline` and exposes `#1..#8` candidates with inline comments.

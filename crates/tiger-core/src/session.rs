@@ -30,19 +30,21 @@ impl StepTimer {
         0
     }
 }
-use tiger_store::{CommitSpanRecord, SmartPunctuator};
+use tiger_store::{CommitSpanRecord, CommitUndoOps, SmartPunctuator};
 use tiger_types::{
     CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind,
 };
 
 use crate::decoder::{
-    append_with_pangu, decode_lattice_with_extras, DecodeOutput, DecodeStepTelemetry,
-    ExtraScoringContext, FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
+    append_with_pangu, decode_lattice_with_extras, needs_pangu_space, trailing_clause_cjk,
+    DecodeOutput, DecodeStepTelemetry, ExtraScoringContext, FrozenConstraint,
+    IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
 use crate::lm::is_cjk_char;
 use crate::neural::NeuralCancelToken;
+use crate::packs::PackOverlay;
 use crate::Engine;
 
 static SKIP_NEURAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -103,15 +105,46 @@ struct ParsedBuffer {
 }
 
 #[derive(Debug, Clone)]
-struct LastCommitInfo {
+struct CommittedSpanSlice {
+    pre_pangu_start: usize,
+    hist_byte_start: usize,
+    #[allow(dead_code)]
+    hist_byte_end: usize,
+    raw_code: String,
+    surface: String,
+    kind: SpanKind,
+}
+
+#[derive(Debug, Clone)]
+struct CommitUndoRecord {
     history_len_before: usize,
-    committed_chunk: String,
-    span_tuples_for_neg_feedback: Vec<(Option<char>, String, String)>,
+    spans: Vec<CommittedSpanSlice>,
+    /// Per-span undo ops aligned 1:1 with `spans`.
+    per_span_undo: Vec<CommitUndoOps>,
+    /// Cross-span diverging-slice undo ops `(span_end_exclusive, ops)` for paired
+    /// corrections and personal entities; reverted once backspace reaches `idx < span_end_exclusive`.
+    scoped_slice_undo: Vec<(usize, CommitUndoOps)>,
+    /// Lowest span index already reverted (`spans.len()` initially).
+    reverted_from_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRetype {
+    tail_raw_keys: String,
+    tail_text: String,
+    tail_spans: Vec<(String, String, SpanKind)>,
+    left_cjk: Option<char>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TrailingCapSummary {
+    cap_len: usize,
+    zh_span_count: usize,
+    all_tail_complete_zh: bool,
 }
 
 pub struct Session {
     config: DecodeConfig,
-    app_id: Option<String>,
     atoms: Vec<InputAtom>,
     committed_history: String,
     frozen_prefix: Vec<FrozenConstraint>,
@@ -123,23 +156,22 @@ pub struct Session {
     cached_cand_count: usize,
     cached_top_last_span: Option<(SpanKind, usize)>,
     cached_last_eng_cap_len: Option<usize>,
+    cached_trailing_cap: Option<TrailingCapSummary>,
+    cached_stage1_cand_count: usize,
+    cached_stage1_top_last_span: Option<(SpanKind, usize)>,
     page_index: usize,
     punct: SmartPunctuator,
-    last_commit_info: Option<LastCommitInfo>,
-    neg_feedback_applied: bool,
+    last_commit: Option<CommitUndoRecord>,
+    pending_retype: Option<PendingRetype>,
+    last_stage1_candidates: Vec<CandidateView>,
     last_step_telemetry: DecodeStepTelemetry,
     revision: u64,
 }
 
 impl Session {
     pub fn new(config: DecodeConfig) -> Self {
-        Self::with_app_id(config, None)
-    }
-
-    pub fn with_app_id(config: DecodeConfig, app_id: Option<String>) -> Self {
         Self {
             config,
-            app_id,
             atoms: Vec::new(),
             committed_history: String::new(),
             frozen_prefix: Vec::new(),
@@ -151,10 +183,14 @@ impl Session {
             cached_cand_count: 0,
             cached_top_last_span: None,
             cached_last_eng_cap_len: None,
+            cached_trailing_cap: None,
+            cached_stage1_cand_count: 0,
+            cached_stage1_top_last_span: None,
             page_index: 0,
             punct: SmartPunctuator::new(),
-            last_commit_info: None,
-            neg_feedback_applied: false,
+            last_commit: None,
+            pending_retype: None,
+            last_stage1_candidates: Vec::new(),
             last_step_telemetry: DecodeStepTelemetry::default(),
             revision: 0,
         }
@@ -187,6 +223,11 @@ impl Session {
         &self.last_step_telemetry.candidate_orthogonal_scores
     }
 
+    /// Number of prefix keys reused from `IncrementalDecodeCache` on the most recent decode step.
+    pub fn last_prefix_reused_keys(&self) -> usize {
+        self.decode_cache.last_prefix_reused_keys()
+    }
+
     pub(crate) fn parsed_segments(&self) -> Vec<LatticeSegment> {
         parse_atoms(&self.atoms).segments
     }
@@ -203,28 +244,32 @@ impl Session {
         &self.last_step_telemetry
     }
 
-    pub fn app_id(&self) -> Option<&str> {
-        self.app_id.as_deref()
+    #[inline]
+    fn clear_stage1_display_cache(&mut self) {
+        self.last_stage1_candidates.clear();
+        self.cached_stage1_cand_count = 0;
+        self.cached_stage1_top_last_span = None;
     }
 
-    pub fn set_app_id(&mut self, app_id: Option<String>) {
-        if self.app_id != app_id {
-            self.app_id = app_id;
-            self.decode_cache.clear();
-        }
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_decode_cache(&mut self) {
+        self.frozen_prefix.clear();
+        self.decode_cache.clear();
+        self.clear_stage1_display_cache();
     }
 
     /// Synchronize surrounding left context from the host editor (tail-capped to 64 chars)
     /// without altering the uncommitted preedit buffer.
     pub fn sync_context(&mut self, surrounding_left: &str) {
+        self.pending_retype = None;
+        self.clear_stage1_display_cache();
         let chars: Vec<char> = surrounding_left.chars().collect();
         let start = chars.len().saturating_sub(64);
         let tail: String = chars[start..].iter().collect();
         if self.committed_history != tail {
             self.committed_history = tail;
             self.punct.sync_from_history(&self.committed_history);
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
             self.decode_cache.clear();
             self.bump_revision();
         }
@@ -239,6 +284,7 @@ impl Session {
         self.config = config;
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.clear_stage1_display_cache();
         self.page_index = 0;
         self.last_committed = None;
         self.last_event_note = "Updated decoder configuration".to_string();
@@ -250,13 +296,14 @@ impl Session {
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.pending_retype = None;
+        self.clear_stage1_display_cache();
         self.last_step_telemetry = DecodeStepTelemetry::default();
         self.page_index = 0;
         self.last_committed = None;
         if clear_history {
             self.committed_history.clear();
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
             self.last_event_note = "Reset session and cleared history".to_string();
         } else {
             self.last_event_note = "Cleared preedit buffer".to_string();
@@ -274,9 +321,27 @@ impl Session {
                 InputMode::QuickSymbol | InputMode::ReverseLookup
             );
         let starts_idle_semi = self.atoms.is_empty() && seq.starts_with(';');
+        let mut saw_upper = false;
+        let mut saw_lower_after_upper = false;
+        let mut second_upper_after_lower = false;
+        let mut has_quote_or_semi = false;
+        for ch in seq.chars() {
+            if ch == '\'' || ch == ';' {
+                has_quote_or_semi = true;
+            } else if ch.is_ascii_uppercase() {
+                if saw_lower_after_upper {
+                    second_upper_after_lower = true;
+                }
+                saw_upper = true;
+            } else if ch.is_ascii_lowercase() && saw_upper {
+                saw_lower_after_upper = true;
+            }
+        }
+        let needs_per_key_cap = saw_upper && (has_quote_or_semi || second_upper_after_lower);
         let simple = !seq.is_empty()
             && !mode_blocking_fast
             && !starts_idle_semi
+            && !needs_per_key_cap
             && !seq.contains("''")
             && seq
                 .chars()
@@ -386,6 +451,26 @@ impl Session {
         self.process_key_with_options(engine, action, secure_input, live_entities, None, false)
     }
 
+    /// Process a keystroke when the client UI may still be displaying an unrefined Stage-1
+    /// candidate list (`client_saw_stage1_only == true`), pinning `SelectCandidate` by displayed
+    /// Stage-1 surface text (WYSIWYG) while scoring against synchronous Stage-2.
+    pub fn process_key_with_displayed_stage1(
+        &mut self,
+        engine: &Engine,
+        action: KeyAction,
+        client_saw_stage1_only: bool,
+    ) -> SessionSnapshot {
+        self.process_key_with_displayed_stage1_options(
+            engine,
+            action,
+            false,
+            None,
+            None,
+            false,
+            client_saw_stage1_only,
+        )
+    }
+
     /// Process a keystroke with optional lock-free Stage-2 neural cancellation and two-phase
     /// preedit deferral (`defer_neural_on_preedit`).
     ///
@@ -402,6 +487,28 @@ impl Session {
         live_entities: Option<&HashMap<String, f64>>,
         cancel_token: Option<NeuralCancelToken<'_>>,
         defer_neural_on_preedit: bool,
+    ) -> SessionSnapshot {
+        self.process_key_with_displayed_stage1_options(
+            engine,
+            action,
+            secure_input,
+            live_entities,
+            cancel_token,
+            defer_neural_on_preedit,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_key_with_displayed_stage1_options(
+        &mut self,
+        engine: &Engine,
+        action: KeyAction,
+        secure_input: bool,
+        live_entities: Option<&HashMap<String, f64>>,
+        cancel_token: Option<NeuralCancelToken<'_>>,
+        defer_neural_on_preedit: bool,
+        client_saw_stage1_only: bool,
     ) -> SessionSnapshot {
         if secure_input {
             return SessionSnapshot {
@@ -431,6 +538,8 @@ impl Session {
                 self.atoms.clear();
                 self.frozen_prefix.clear();
                 self.decode_cache.clear();
+                self.pending_retype = None;
+                self.clear_stage1_display_cache();
                 self.page_index = 0;
                 self.last_event_note = "Escape: cleared preedit buffer".to_string();
                 self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, false)
@@ -438,11 +547,14 @@ impl Session {
             KeyAction::Backspace => {
                 self.handle_backspace(engine, live_entities, cancel_token, defer_neural_on_preedit)
             }
-            KeyAction::Space => self.handle_space(engine, live_entities, cancel_token),
-            KeyAction::Enter => self.handle_enter(engine, live_entities, cancel_token),
-            KeyAction::SelectCandidate { index } => {
-                self.handle_select_candidate(engine, index, live_entities, cancel_token)
-            }
+            KeyAction::Space => self.handle_space(engine, live_entities),
+            KeyAction::Enter => self.handle_enter(engine, live_entities),
+            KeyAction::SelectCandidate { index } => self.handle_select_candidate(
+                engine,
+                index,
+                live_entities,
+                client_saw_stage1_only,
+            ),
             KeyAction::PageNext => {
                 self.handle_page_next(engine, live_entities, cancel_token, defer_neural_on_preedit)
             }
@@ -450,18 +562,20 @@ impl Session {
                 self.handle_page_prev(engine, live_entities, cancel_token, defer_neural_on_preedit)
             }
             KeyAction::Char { ch } => match ch {
-                ' ' => self.handle_space(engine, live_entities, cancel_token),
+                ' ' => self.handle_space(engine, live_entities),
                 '\u{0008}' | '⌫' => self.handle_backspace(
                     engine,
                     live_entities,
                     cancel_token,
                     defer_neural_on_preedit,
                 ),
-                '\n' => self.handle_enter(engine, live_entities, cancel_token),
+                '\n' => self.handle_enter(engine, live_entities),
                 '\u{001b}' => {
                     self.atoms.clear();
                     self.frozen_prefix.clear();
                     self.decode_cache.clear();
+                    self.pending_retype = None;
+                    self.clear_stage1_display_cache();
                     self.page_index = 0;
                     self.last_event_note = "Escape: cleared preedit buffer".to_string();
                     self.recompute_and_snapshot_with_options(
@@ -477,6 +591,7 @@ impl Session {
                     live_entities,
                     cancel_token,
                     defer_neural_on_preedit,
+                    client_saw_stage1_only,
                 ),
             },
         }
@@ -548,6 +663,7 @@ impl Session {
                 .find(|sp| sp.kind == SpanKind::EngCap)
                 .map(|sp| sp.raw_code.chars().count())
         });
+        self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
 
         Some(SessionSnapshot {
             committed: None,
@@ -613,20 +729,12 @@ impl Session {
         segments: &[LatticeSegment],
         live_entities: Option<&HashMap<String, f64>>,
     ) -> DecodeOutput {
-        let store = &engine.store;
-        let enable_learning = self.config.enable_user_learning;
-        let scale = self.config.user_learning_scale;
-        let scorer = |raw_code: &str, surface: &str, app_id: Option<&str>| -> f64 {
-            let mut delta = store.paired_correction_delta(raw_code, surface);
-            if let Some(app) = app_id {
-                delta += store.app_affinity_bonus(app, surface);
-            }
-            delta * scale
-        };
+        let (pack_overlay, pack_revision) = engine
+            .packs
+            .resolve_overlay(&self.config.enabled_packs, &engine.dict);
         let extras = ExtraScoringContext {
             live_entities,
-            app_id: self.app_id.as_deref(),
-            extra_span_scorer: if enable_learning { Some(&scorer) } else { None },
+            extra_span_scorer: None,
             cancel_token: None,
         };
         decode_lattice_with_extras(
@@ -639,6 +747,9 @@ impl Session {
             &engine.lm,
             &engine.companion,
             &engine.store,
+            &pack_overlay,
+            pack_revision,
+            engine.engine_revision(),
             &extras,
             None,
         )
@@ -651,20 +762,12 @@ impl Session {
         live_entities: Option<&HashMap<String, f64>>,
         cancel_token: Option<NeuralCancelToken<'_>>,
     ) -> DecodeOutput {
-        let store = &engine.store;
-        let enable_learning = self.config.enable_user_learning;
-        let scale = self.config.user_learning_scale;
-        let scorer = |raw_code: &str, surface: &str, app_id: Option<&str>| -> f64 {
-            let mut delta = store.paired_correction_delta(raw_code, surface);
-            if let Some(app) = app_id {
-                delta += store.app_affinity_bonus(app, surface);
-            }
-            delta * scale
-        };
+        let (pack_overlay, pack_revision) = engine
+            .packs
+            .resolve_overlay(&self.config.enabled_packs, &engine.dict);
         let extras = ExtraScoringContext {
             live_entities,
-            app_id: self.app_id.as_deref(),
-            extra_span_scorer: if enable_learning { Some(&scorer) } else { None },
+            extra_span_scorer: None,
             cancel_token,
         };
         decode_lattice_with_extras(
@@ -677,8 +780,37 @@ impl Session {
             &engine.lm,
             &engine.companion,
             &engine.store,
+            &pack_overlay,
+            pack_revision,
+            engine.engine_revision(),
             &extras,
             Some(&mut self.decode_cache),
+        )
+    }
+
+    fn lookup_exact_cached_decode(
+        &self,
+        engine: &Engine,
+        segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>,
+    ) -> Option<DecodeOutput> {
+        let (_, pack_revision) = engine
+            .packs
+            .resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let extras = ExtraScoringContext {
+            live_entities,
+            extra_span_scorer: None,
+            cancel_token: None,
+        };
+        self.decode_cache.lookup_exact_full(
+            segments,
+            &self.committed_history,
+            &self.frozen_prefix,
+            &self.config,
+            &engine.store,
+            pack_revision,
+            engine.engine_revision(),
+            &extras,
         )
     }
 
@@ -745,6 +877,14 @@ impl Session {
                 .find(|sp| sp.kind == SpanKind::EngCap)
                 .map(|sp| sp.raw_code.chars().count())
         });
+        self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        if should_defer {
+            self.last_stage1_candidates = decoded.candidates.clone();
+            self.cached_stage1_cand_count = self.cached_cand_count;
+            self.cached_stage1_top_last_span = self.cached_top_last_span;
+        } else {
+            self.clear_stage1_display_cache();
+        }
 
         SessionSnapshot {
             committed: self.last_committed.clone(),
@@ -761,6 +901,61 @@ impl Session {
             total_pages,
             revision: self.revision,
             neural_pending: should_defer,
+        }
+    }
+
+    fn slice_cached_page_snapshot(
+        &mut self,
+        parsed: ParsedBuffer,
+        decoded: DecodeOutput,
+    ) -> SessionSnapshot {
+        self.last_step_telemetry = decoded.telemetry.clone();
+        let mode = resolve_effective_mode(&parsed, &decoded);
+
+        let page_size = self.config.page_size.max(1);
+        let total_cands = decoded.candidates.len();
+        let total_pages = ((total_cands + page_size - 1) / page_size).max(1);
+        self.page_index = self.page_index.min(total_pages - 1);
+        let start = self.page_index * page_size;
+        let end = (start + page_size).min(total_cands);
+        let page_candidates = if start < total_cands {
+            decoded.candidates[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        self.cached_mode = mode;
+        self.cached_cand_count = page_candidates.len();
+        self.cached_top_last_span = decoded
+            .candidates
+            .first()
+            .and_then(|c| c.spans.last())
+            .map(|sp| (sp.kind, sp.raw_code.chars().count()));
+        self.cached_last_eng_cap_len = decoded.candidates.first().and_then(|c| {
+            c.spans
+                .iter()
+                .rev()
+                .find(|sp| sp.kind == SpanKind::EngCap)
+                .map(|sp| sp.raw_code.chars().count())
+        });
+        self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        self.clear_stage1_display_cache();
+
+        SessionSnapshot {
+            committed: self.last_committed.clone(),
+            committed_history: self.committed_history.clone(),
+            raw_display: parsed.raw_display,
+            active_key_count: decoded.active_key_count,
+            mode,
+            preedit_segments: decoded.preedit_segments,
+            candidates: page_candidates,
+            decode_us: 0,
+            last_event_note: self.last_event_note.clone(),
+            config: self.config.clone(),
+            page_index: self.page_index,
+            total_pages,
+            revision: self.revision,
+            neural_pending: false,
         }
     }
 
@@ -783,6 +978,12 @@ impl Session {
         }
         self.page_index = self.page_index.saturating_add(1);
         self.last_event_note = "PageNext: advanced candidate page".to_string();
+        let parsed = parse_atoms(&self.atoms);
+        if let Some(decoded) =
+            self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities)
+        {
+            return self.slice_cached_page_snapshot(parsed, decoded);
+        }
         self.recompute_and_snapshot_with_options(
             engine,
             live_entities,
@@ -810,6 +1011,12 @@ impl Session {
         }
         self.page_index = self.page_index.saturating_sub(1);
         self.last_event_note = "PagePrev: moved to previous candidate page".to_string();
+        let parsed = parse_atoms(&self.atoms);
+        if let Some(decoded) =
+            self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities)
+        {
+            return self.slice_cached_page_snapshot(parsed, decoded);
+        }
         self.recompute_and_snapshot_with_options(
             engine,
             live_entities,
@@ -835,27 +1042,93 @@ impl Session {
         } else if let Some(popped) = self.committed_history.pop() {
             self.decode_cache.clear();
             self.punct.sync_from_history(&self.committed_history);
-            let mut recorded_neg = false;
-            if self.config.enable_user_learning && !self.neg_feedback_applied {
-                if let Some(info) = &self.last_commit_info {
-                    if !info.span_tuples_for_neg_feedback.is_empty() {
-                        engine
-                            .store
-                            .record_negative_feedback(&info.span_tuples_for_neg_feedback);
-                        self.neg_feedback_applied = true;
-                        recorded_neg = true;
+            let cur_len = self.committed_history.len();
+            let mut reverted_now = false;
+            if let Some(ref mut last_commit) = self.last_commit {
+                if cur_len < last_commit.history_len_before {
+                    self.last_commit = None;
+                    self.pending_retype = None;
+                } else {
+                    let exact_boundary_idx = last_commit.spans.iter().position(|s| {
+                        cur_len == s.hist_byte_start || cur_len == s.pre_pangu_start
+                    });
+                    let revert_target_idx = exact_boundary_idx.or_else(|| {
+                        last_commit
+                            .spans
+                            .iter()
+                            .position(|s| cur_len >= s.pre_pangu_start && cur_len < s.hist_byte_end)
+                    });
+                    if let Some(idx) = revert_target_idx {
+                        if idx < last_commit.reverted_from_idx {
+                            let mut to_revert = CommitUndoOps::default();
+                            for s_idx in idx..last_commit.reverted_from_idx {
+                                if let Some(ops) = last_commit.per_span_undo.get_mut(s_idx) {
+                                    to_revert.habit_ops.append(&mut ops.habit_ops);
+                                    to_revert.bigram_ops.append(&mut ops.bigram_ops);
+                                    to_revert.entity_ops.append(&mut ops.entity_ops);
+                                    to_revert.neg_feedback_ops.append(&mut ops.neg_feedback_ops);
+                                }
+                            }
+                            let mut kept_scoped =
+                                Vec::with_capacity(last_commit.scoped_slice_undo.len());
+                            for (span_hi, mut ops) in last_commit.scoped_slice_undo.drain(..) {
+                                if span_hi > idx {
+                                    to_revert.habit_ops.append(&mut ops.habit_ops);
+                                    to_revert.bigram_ops.append(&mut ops.bigram_ops);
+                                    to_revert.entity_ops.append(&mut ops.entity_ops);
+                                    to_revert.neg_feedback_ops.append(&mut ops.neg_feedback_ops);
+                                } else {
+                                    kept_scoped.push((span_hi, ops));
+                                }
+                            }
+                            last_commit.scoped_slice_undo = kept_scoped;
+                            last_commit.reverted_from_idx = idx;
+                            if !to_revert.is_empty() {
+                                engine.store.revert_commit_with_half_life_ticks(
+                                    &to_revert,
+                                    self.config.habit_half_life_ticks,
+                                );
+                                reverted_now = true;
+                            }
+                        }
+                    }
+                    if let Some(idx) = exact_boundary_idx {
+                        let tail_slice = &last_commit.spans[idx..];
+                        let mut tail_raw_keys = String::new();
+                        let mut tail_text = String::new();
+                        let mut tail_spans = Vec::with_capacity(tail_slice.len());
+                        for s in tail_slice {
+                            tail_raw_keys.push_str(&normalize_raw_keys(&s.raw_code));
+                            append_with_pangu(&mut tail_text, &s.surface, self.config.pangu_spacing);
+                            tail_spans.push((s.raw_code.clone(), s.surface.clone(), s.kind));
+                        }
+                        let left_cjk = trailing_clause_cjk(&self.committed_history).map(|c| {
+                            if self.config.traditional_output {
+                                crate::filter::convert_char_t2s(c)
+                            } else {
+                                c
+                            }
+                        });
+                        if !tail_raw_keys.is_empty() {
+                            self.pending_retype = Some(PendingRetype {
+                                tail_raw_keys,
+                                tail_text,
+                                tail_spans,
+                                left_cjk,
+                            });
+                        } else {
+                            self.pending_retype = None;
+                        }
+                    } else {
+                        self.pending_retype = None;
                     }
                 }
+            } else {
+                self.pending_retype = None;
             }
-            if let Some(info) = &self.last_commit_info {
-                if self.committed_history.len() <= info.history_len_before
-                    || info.committed_chunk.is_empty()
-                {
-                    self.last_commit_info = None;
-                }
-            }
-            if recorded_neg {
-                self.last_event_note = "Backspace: deleted committed char & recorded SQLite negative feedback (re-typing will demote prior choice)".to_string();
+            if reverted_now {
+                self.last_event_note =
+                    format!("Backspace: deleted committed char '{popped}' & reverted commit habits");
             } else {
                 self.last_event_note = format!("Backspace: deleted committed char '{popped}'");
             }
@@ -874,20 +1147,20 @@ impl Session {
         &mut self,
         engine: &Engine,
         live_entities: Option<&HashMap<String, f64>>,
-        cancel_token: Option<NeuralCancelToken<'_>>,
     ) -> SessionSnapshot {
         self.page_index = 0;
         if self.atoms.is_empty() {
             self.committed_history.push(' ');
             self.decode_cache.clear();
             self.last_committed = Some(" ".to_string());
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
+            self.pending_retype = None;
+            self.clear_stage1_display_cache();
             self.last_event_note = "Space (Idle): committed literal space".to_string();
             return self.recompute_and_snapshot_with_options(
                 engine,
                 live_entities,
-                cancel_token,
+                None,
                 false,
             );
         }
@@ -910,13 +1183,14 @@ impl Session {
                 let committed_chunk = self.append_to_history(&out);
                 self.punct.sync_from_history(&self.committed_history);
                 self.last_committed = Some(committed_chunk.clone());
-                self.last_commit_info = None;
-                self.neg_feedback_applied = false;
+                self.last_commit = None;
+                self.pending_retype = None;
+                self.clear_stage1_display_cache();
                 self.last_event_note = format!("Space: committed symbol \"{committed_chunk}\"");
                 return self.recompute_and_snapshot_with_options(
                     engine,
                     live_entities,
-                    cancel_token,
+                    None,
                     false,
                 );
             }
@@ -926,11 +1200,12 @@ impl Session {
             engine,
             &parsed.segments,
             live_entities,
-            cancel_token,
+            None,
         );
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.decode_cache.clear();
+        self.clear_stage1_display_cache();
 
         if !decoded.candidates.is_empty() {
             let committed_chunk = self.record_and_commit_candidate(engine, &decoded.candidates, 0);
@@ -943,31 +1218,33 @@ impl Session {
                     format!("Space: committed #1 candidate \"{committed_chunk}\"");
             }
         } else if parsed.literal_ascii.is_empty() {
+            self.pending_retype = None;
             self.last_committed = None;
             self.last_event_note = "Space: cancelled empty capsule".to_string();
         } else {
             let committed_chunk = self.append_to_history(&parsed.literal_ascii);
             self.last_committed = Some(committed_chunk.clone());
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
+            self.pending_retype = None;
             self.last_event_note = format!("Space: committed \"{committed_chunk}\"");
         }
-        self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, false)
+        self.recompute_and_snapshot_with_options(engine, live_entities, None, false)
     }
 
     fn handle_enter(
         &mut self,
         engine: &Engine,
         live_entities: Option<&HashMap<String, f64>>,
-        cancel_token: Option<NeuralCancelToken<'_>>,
     ) -> SessionSnapshot {
         self.page_index = 0;
+        self.pending_retype = None;
+        self.clear_stage1_display_cache();
         if self.atoms.is_empty() {
             self.last_event_note = "Enter (Idle): no raw preedit to commit".to_string();
             return self.recompute_and_snapshot_with_options(
                 engine,
                 live_entities,
-                cancel_token,
+                None,
                 false,
             );
         }
@@ -977,8 +1254,7 @@ impl Session {
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.decode_cache.clear();
-        self.last_commit_info = None;
-        self.neg_feedback_applied = false;
+        self.last_commit = None;
 
         if !raw_text.is_empty() {
             let committed_chunk = self.append_to_history(&raw_text);
@@ -987,7 +1263,7 @@ impl Session {
         } else {
             self.last_event_note = "Enter: cleared empty control marker".to_string();
         }
-        self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, false)
+        self.recompute_and_snapshot_with_options(engine, live_entities, None, false)
     }
 
     fn handle_select_candidate(
@@ -995,27 +1271,117 @@ impl Session {
         engine: &Engine,
         index: usize,
         live_entities: Option<&HashMap<String, f64>>,
-        cancel_token: Option<NeuralCancelToken<'_>>,
+        client_saw_stage1_only: bool,
     ) -> SessionSnapshot {
         if index == 0 || self.atoms.is_empty() {
             self.last_event_note = format!("SelectCandidate({index}): ignored");
             return self.recompute_and_snapshot_with_options(
                 engine,
                 live_entities,
-                cancel_token,
+                None,
                 false,
             );
         }
+
+        let pinned_s1_cand = if client_saw_stage1_only && !self.last_stage1_candidates.is_empty() {
+            let page_size = self.config.page_size.max(1);
+            let s1_total = self.last_stage1_candidates.len();
+            let s1_pages = ((s1_total + page_size - 1) / page_size).max(1);
+            let clamped_page = self.page_index.min(s1_pages - 1);
+            let s1_global_idx = clamped_page * page_size + (index - 1);
+            Some(self.last_stage1_candidates.get(s1_global_idx).cloned())
+        } else {
+            None
+        };
 
         let parsed = parse_atoms(&self.atoms);
         let decoded = self.decode_segments_cached_with_cancel(
             engine,
             &parsed.segments,
             live_entities,
-            cancel_token,
+            None,
         );
-        self.commit_candidate_from_decoded(engine, &decoded, index);
-        self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, false)
+        if let Some(s1_opt) = pinned_s1_cand {
+            let s1_len = self.last_stage1_candidates.len();
+            self.clear_stage1_display_cache();
+            if let Some(s1_cand) = s1_opt {
+                self.commit_pinned_stage1_candidate(engine, &decoded, &s1_cand, index);
+            } else {
+                self.last_event_note = format!("Candidate #{index} out of range (have {s1_len})");
+            }
+        } else {
+            self.clear_stage1_display_cache();
+            self.commit_candidate_from_decoded(engine, &decoded, index);
+        }
+        self.recompute_and_snapshot_with_options(engine, live_entities, None, false)
+    }
+
+    fn commit_pinned_stage1_candidate(
+        &mut self,
+        engine: &Engine,
+        decoded: &DecodeOutput,
+        s1_cand: &CandidateView,
+        index: usize,
+    ) {
+        let matched_s2_idx = decoded
+            .candidates
+            .iter()
+            .position(|c| c.text == s1_cand.text && c.consumed_keys == s1_cand.consumed_keys)
+            .or_else(|| decoded.candidates.iter().position(|c| c.text == s1_cand.text));
+
+        let (committed_chunk, consumed_keys) = if let Some(s2_idx) = matched_s2_idx {
+            let effective_idx = if decoded
+                .candidates
+                .first()
+                .is_some_and(|top| top.text == decoded.candidates[s2_idx].text)
+            {
+                0
+            } else {
+                s2_idx
+            };
+            let ck = decoded.candidates[s2_idx].consumed_keys;
+            let chunk = if effective_idx == s2_idx {
+                self.record_and_commit_candidate(engine, &decoded.candidates, s2_idx)
+            } else {
+                // Stage-2 already ranked the clicked surface at #1: commit without override habit!
+                let single = std::slice::from_ref(&decoded.candidates[s2_idx]);
+                self.record_and_commit_candidate(engine, single, 0)
+            };
+            (chunk, ck)
+        } else {
+            let ck = s1_cand.consumed_keys;
+            let chunk = if decoded
+                .candidates
+                .first()
+                .map_or(true, |top| top.text == s1_cand.text)
+            {
+                let single = std::slice::from_ref(s1_cand);
+                self.record_and_commit_candidate(engine, single, 0)
+            } else {
+                let pair = [decoded.candidates[0].clone(), s1_cand.clone()];
+                self.record_and_commit_candidate(engine, &pair, 1)
+            };
+            (chunk, ck)
+        };
+
+        let is_partial = consumed_keys > 0 && consumed_keys < decoded.active_key_count;
+        if is_partial {
+            drop_leading_key_atoms(&mut self.atoms, consumed_keys);
+        } else {
+            self.atoms.clear();
+        }
+        self.frozen_prefix.clear();
+        self.decode_cache.clear();
+        self.page_index = 0;
+        self.last_committed = Some(committed_chunk.clone());
+        if is_partial {
+            self.last_event_note = format!(
+                "Selected partial candidate #{index} (consumed {consumed_keys} keys): committed \"{committed_chunk}\""
+            );
+        } else {
+            self.last_event_note =
+                format!("Selected candidate #{index}: committed \"{committed_chunk}\"");
+        }
     }
 
     fn commit_candidate_from_decoded(
@@ -1067,6 +1433,7 @@ impl Session {
         live_entities: Option<&HashMap<String, f64>>,
         cancel_token: Option<NeuralCancelToken<'_>>,
         defer_neural_on_preedit: bool,
+        client_saw_stage1_only: bool,
     ) -> SessionSnapshot {
         if !ch.is_ascii_digit() {
             self.page_index = 0;
@@ -1092,7 +1459,7 @@ impl Session {
                                 engine,
                                 &rem_parsed.segments,
                                 live_entities,
-                                cancel_token,
+                                None,
                             );
                             combined.push_str(&self.flush_preedit_for_punct(
                                 engine,
@@ -1100,9 +1467,9 @@ impl Session {
                                 &rem_parsed,
                             ));
                         } else {
-                            self.last_commit_info = None;
-                            self.neg_feedback_applied = false;
+                            self.last_commit = None;
                         }
+                        self.pending_retype = None;
                         let sq = self.punct.next_paired_single_quote();
                         combined.push_str(&self.append_to_history(sq));
                         self.last_committed = Some(combined.clone());
@@ -1147,7 +1514,7 @@ impl Session {
                             engine,
                             &rem_parsed.segments,
                             live_entities,
-                            cancel_token,
+                            None,
                         );
                         combined.push_str(&self.flush_preedit_for_punct(
                             engine,
@@ -1155,9 +1522,9 @@ impl Session {
                             &rem_parsed,
                         ));
                     } else {
-                        self.last_commit_info = None;
-                        self.neg_feedback_applied = false;
+                        self.last_commit = None;
                     }
+                    self.pending_retype = None;
                     combined.push_str(&self.append_to_history("`"));
                     self.last_committed = Some(combined);
                     self.last_event_note = "Double backtick ``: committed literal '`'".to_string();
@@ -1263,7 +1630,7 @@ impl Session {
                         engine,
                         digit_val,
                         live_entities,
-                        cancel_token,
+                        client_saw_stage1_only,
                     );
                 }
                 if py_raw_empty {
@@ -1274,7 +1641,7 @@ impl Session {
                     engine,
                     &rem_parsed.segments,
                     live_entities,
-                    cancel_token,
+                    None,
                 );
                 return self.commit_current_and_punct(
                     engine,
@@ -1282,7 +1649,6 @@ impl Session {
                     &rem_parsed,
                     ch,
                     live_entities,
-                    cancel_token,
                 );
             }
 
@@ -1294,7 +1660,7 @@ impl Session {
                 engine,
                 &rem_parsed.segments,
                 live_entities,
-                cancel_token,
+                None,
             );
             return self.commit_current_and_punct(
                 engine,
@@ -1302,7 +1668,6 @@ impl Session {
                 &rem_parsed,
                 ch,
                 live_entities,
-                cancel_token,
             );
         }
 
@@ -1326,11 +1691,17 @@ impl Session {
                         self.atoms.clear();
                         self.frozen_prefix.clear();
                         self.decode_cache.clear();
-                        let committed_chunk = self.append_to_history(&syms[0].surface);
+                        let sym_out =
+                            if self.config.enable_post_filters && self.config.traditional_output {
+                                crate::filter::simplified_to_traditional(&syms[0].surface)
+                            } else {
+                                syms[0].surface.clone()
+                            };
+                        let committed_chunk = self.append_to_history(&sym_out);
                         self.punct.sync_from_history(&self.committed_history);
                         self.last_committed = Some(committed_chunk.clone());
-                        self.last_commit_info = None;
-                        self.neg_feedback_applied = false;
+                        self.last_commit = None;
+                        self.pending_retype = None;
                         self.last_event_note = format!(
                             "QuickSymbol \"{new_trigger}\": auto-committed \"{committed_chunk}\""
                         );
@@ -1352,7 +1723,7 @@ impl Session {
                             engine,
                             digit_val,
                             live_entities,
-                            cancel_token,
+                            client_saw_stage1_only,
                         );
                     }
                 }
@@ -1365,21 +1736,27 @@ impl Session {
                     let semi_out = self.map_semicolon_punct();
                     let c = self.append_to_history(&semi_out);
                     self.punct.sync_from_history(&self.committed_history);
-                    self.last_commit_info = None;
-                    self.neg_feedback_applied = false;
+                    self.last_commit = None;
+                    self.pending_retype = None;
                     c
                 } else {
                     let decoded = self.decode_segments_cached_with_cancel(
                         engine,
                         &parsed.segments,
                         live_entities,
-                        cancel_token,
+                        None,
                     );
                     self.flush_preedit_for_punct(engine, &decoded, &parsed)
                 };
 
-                let mut snap =
-                    self.handle_printable_char(engine, ch, live_entities, cancel_token, false);
+                let mut snap = self.handle_printable_char(
+                    engine,
+                    ch,
+                    live_entities,
+                    cancel_token,
+                    false,
+                    false,
+                );
                 let mut combined = prefix_commit;
                 if let Some(c2) = &snap.committed {
                     combined.push_str(c2);
@@ -1408,7 +1785,7 @@ impl Session {
                             engine,
                             digit_val,
                             live_entities,
-                            cancel_token,
+                            client_saw_stage1_only,
                         );
                     }
                     self.atoms.push(InputAtom::QuickSymChar(ch));
@@ -1438,7 +1815,7 @@ impl Session {
                     engine,
                     &parsed.segments,
                     live_entities,
-                    cancel_token,
+                    None,
                 );
                 return self.commit_current_and_punct(
                     engine,
@@ -1446,7 +1823,6 @@ impl Session {
                     &parsed,
                     ch,
                     live_entities,
-                    cancel_token,
                 );
             }
         }
@@ -1466,14 +1842,18 @@ impl Session {
 
         // 5. Single quote `'` in `CapSpan` (or unclosed unknown `Cap` word) vs `Idle`/`DualTrack`:
         if ch == '\'' {
-            let unknown_unclosed_cap = matches!(
-                parsed.segments.last(),
-                Some(LatticeSegment::Cap {
-                    explicit_close: false,
-                    ..
-                })
-            ) && self.cached_last_eng_cap_len.unwrap_or(1) <= 1;
-            if cur_mode == InputMode::CapSpan || unknown_unclosed_cap {
+            let close_unclosed_cap = if cur_mode == InputMode::CapSpan {
+                true
+            } else if let Some(LatticeSegment::Cap {
+                raw,
+                explicit_close: false,
+            }) = parsed.segments.last()
+            {
+                !self.trailing_cap_resolved_as_known_word_plus_zh(engine, raw, true)
+            } else {
+                false
+            };
+            if close_unclosed_cap {
                 self.atoms.push(InputAtom::CloseCapQuote);
                 self.last_event_note =
                     "Quote in CapSpan: explicitly locked EngCap token -> DualTrack".to_string();
@@ -1595,7 +1975,7 @@ impl Session {
                 engine,
                 &parsed.segments,
                 live_entities,
-                cancel_token,
+                None,
             );
             return self.commit_current_and_punct(
                 engine,
@@ -1603,14 +1983,25 @@ impl Session {
                 &parsed,
                 ch,
                 live_entities,
-                cancel_token,
             );
         }
 
         // 9. In `Idle` or `DualTrack`:
         if ch.is_ascii_uppercase() {
-            self.atoms.push(InputAtom::CapStart(ch));
-            self.last_event_note = format!("Uppercase '{ch}': entered CapSpan");
+            let continue_unclosed_cap = matches!(
+                parsed.segments.last(),
+                Some(LatticeSegment::Cap {
+                    raw,
+                    explicit_close: false,
+                }) if !self.trailing_cap_resolved_as_known_word_plus_zh(engine, raw, false)
+            );
+            if continue_unclosed_cap {
+                self.atoms.push(InputAtom::CapAppend(ch));
+                self.last_event_note = format!("CapSpan: appended '{ch}'");
+            } else {
+                self.atoms.push(InputAtom::CapStart(ch));
+                self.last_event_note = format!("Uppercase '{ch}': entered CapSpan");
+            }
             return self.recompute_and_snapshot_with_options(
                 engine,
                 live_entities,
@@ -1647,8 +2038,8 @@ impl Session {
                 let s = ch.to_string();
                 let committed_chunk = self.append_to_history(&s);
                 self.last_committed = Some(committed_chunk);
-                self.last_commit_info = None;
-                self.neg_feedback_applied = false;
+                self.last_commit = None;
+                self.pending_retype = None;
                 self.last_event_note = format!("Digit '{ch}' (Idle): committed");
                 return self.recompute_and_snapshot_with_options(
                     engine,
@@ -1670,25 +2061,30 @@ impl Session {
                 );
             }
 
-            let top_ends_with_en = self
-                .cached_top_last_span
-                .map(|(kind, _)| {
-                    matches!(
-                        kind,
-                        SpanKind::EngAuto
-                            | SpanKind::EngTypo
-                            | SpanKind::EngCap
-                            | SpanKind::EngVerbatim
-                    )
-                })
+            let use_stage1_display =
+                client_saw_stage1_only && !self.last_stage1_candidates.is_empty();
+            let displayed_top_last_span = if use_stage1_display {
+                self.cached_stage1_top_last_span
+            } else {
+                self.cached_top_last_span
+            };
+            let displayed_cand_count = if use_stage1_display {
+                self.cached_stage1_cand_count
+            } else {
+                self.cached_cand_count
+            };
+
+            let top_ends_with_en = displayed_top_last_span
+                .map(|(kind, _)| kind == SpanKind::EngAuto)
                 .unwrap_or(false);
 
             let digit_val = (ch as u8 - b'0') as usize;
-            if top_ends_with_en || digit_val == 0 || digit_val > self.cached_cand_count {
-                let tail_len = self
-                    .cached_top_last_span
-                    .map(|(_, len)| len)
-                    .unwrap_or(1);
+            if top_ends_with_en || digit_val == 0 || digit_val > displayed_cand_count {
+                let tail_len = if top_ends_with_en {
+                    displayed_top_last_span.map(|(_, len)| len).unwrap_or(1)
+                } else {
+                    0
+                };
                 self.atoms.push(InputAtom::TailIdent { tail_len, ch });
                 self.page_index = 0;
                 self.last_event_note =
@@ -1701,7 +2097,12 @@ impl Session {
                 );
             }
 
-            return self.handle_select_candidate(engine, digit_val, live_entities, cancel_token);
+            return self.handle_select_candidate(
+                engine,
+                digit_val,
+                live_entities,
+                client_saw_stage1_only,
+            );
         }
 
         // 11. Identifier connectors `.`, `-`, `_`, `/`, `:` right after an Ident or English token:
@@ -1716,8 +2117,15 @@ impl Session {
                     defer_neural_on_preedit,
                 );
             }
-            if let Some((kind, tail_len)) = self.cached_top_last_span {
-                if matches!(kind, SpanKind::EngAuto | SpanKind::EngTypo) {
+            let use_stage1_display =
+                client_saw_stage1_only && !self.last_stage1_candidates.is_empty();
+            let displayed_top_last_span = if use_stage1_display {
+                self.cached_stage1_top_last_span
+            } else {
+                self.cached_top_last_span
+            };
+            if let Some((kind, tail_len)) = displayed_top_last_span {
+                if kind == SpanKind::EngAuto {
                     self.atoms.push(InputAtom::TailIdent { tail_len, ch });
                     self.last_event_note = format!("Extended English token with '{ch}'");
                     return self.recompute_and_snapshot_with_options(
@@ -1735,9 +2143,9 @@ impl Session {
             engine,
             &parsed.segments,
             live_entities,
-            cancel_token,
+            None,
         );
-        self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities, cancel_token)
+        self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities)
     }
 
     fn flush_preedit_for_punct(
@@ -1752,12 +2160,15 @@ impl Session {
                 chunk = self.record_and_commit_candidate(engine, &decoded.candidates, 0);
             } else if !parsed.literal_ascii.is_empty() {
                 chunk = self.append_to_history(&parsed.literal_ascii);
-                self.last_commit_info = None;
-                self.neg_feedback_applied = false;
+                self.last_commit = None;
+                self.pending_retype = None;
+            } else {
+                self.pending_retype = None;
             }
             self.atoms.clear();
             self.frozen_prefix.clear();
             self.decode_cache.clear();
+            self.clear_stage1_display_cache();
         }
         chunk
     }
@@ -1769,21 +2180,21 @@ impl Session {
         parsed: &ParsedBuffer,
         punct: char,
         live_entities: Option<&HashMap<String, f64>>,
-        cancel_token: Option<NeuralCancelToken<'_>>,
     ) -> SessionSnapshot {
         self.page_index = 0;
         let had_preedit = !self.atoms.is_empty();
         let mut combined = self.flush_preedit_for_punct(engine, decoded, parsed);
         if !had_preedit {
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
         }
+        self.pending_retype = None;
+        self.clear_stage1_display_cache();
         let mapped = self.map_smart_punct(punct);
         combined.push_str(&self.append_to_history(&mapped));
         self.decode_cache.clear();
         self.last_committed = Some(combined.clone());
         self.last_event_note = format!("Committed \"{combined}\"");
-        self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, false)
+        self.recompute_and_snapshot_with_options(engine, live_entities, None, false)
     }
 
     fn map_smart_punct(&mut self, punct: char) -> String {
@@ -1810,6 +2221,7 @@ impl Session {
         candidates: &[CandidateView],
         cand_idx: usize,
     ) -> String {
+        let prev_pending = self.pending_retype.take();
         let Some(chosen) = candidates.get(cand_idx) else {
             return String::new();
         };
@@ -1817,90 +2229,403 @@ impl Session {
             return String::new();
         }
 
-        let top1_spans: &[SpanDebug] = candidates.first().map(|c| c.spans.as_slice()).unwrap_or(&[]);
-        let mut top1_offsets: Vec<(usize, &SpanDebug)> = Vec::with_capacity(top1_spans.len());
+        let top1_spans: &[SpanDebug] = candidates
+            .first()
+            .map(|c| c.spans.as_slice())
+            .unwrap_or(&[]);
+        let mut top1_intervals: Vec<(usize, usize, &SpanDebug)> =
+            Vec::with_capacity(top1_spans.len());
         let mut t_off = 0usize;
         for tsp in top1_spans {
-            top1_offsets.push((t_off, tsp));
-            t_off += tsp.raw_code.chars().count();
+            let t_len = tsp.raw_code.chars().count();
+            top1_intervals.push((t_off, t_off + t_len, tsp));
+            t_off += t_len;
         }
 
-        let mut records: Vec<CommitSpanRecord> = Vec::with_capacity(chosen.spans.len());
-        let mut span_tuples: Vec<(Option<char>, String, String)> =
+        let mut chosen_intervals: Vec<(usize, usize, usize, usize, &SpanDebug)> =
             Vec::with_capacity(chosen.spans.len());
-        let mut running_prev_cjk = self.committed_history.chars().rev().find(|&c| is_cjk_char(c));
-        let mut raw_offset = 0usize;
-
+        let mut c_off = 0usize;
+        let mut c_norm_off = 0usize;
+        let mut new_stripped_raw = String::new();
         for sp in &chosen.spans {
-            let sp_raw_len = sp.raw_code.chars().count();
+            let c_len = sp.raw_code.chars().count();
+            let norm = normalize_raw_keys(&sp.raw_code);
+            let n_len = norm.chars().count();
+            new_stripped_raw.push_str(&norm);
+            chosen_intervals.push((c_off, c_off + c_len, c_norm_off, c_norm_off + n_len, sp));
+            c_off += c_len;
+            c_norm_off += n_len;
+        }
+
+        let chosen_simplified_text = if chosen.spans.is_empty() {
+            chosen.text.clone()
+        } else {
+            let mut s = String::with_capacity(chosen.text.len());
+            for sp in &chosen.spans {
+                if !sp.surface.is_empty() {
+                    append_with_pangu(&mut s, &sp.surface, self.config.pangu_spacing);
+                }
+            }
+            s
+        };
+
+        let mut span_to_slice_idx: Vec<Option<usize>> = Vec::with_capacity(chosen.spans.len());
+        let mut next_slice_idx = 0usize;
+        for sp in &chosen.spans {
+            if sp.surface.is_empty() {
+                span_to_slice_idx.push(None);
+            } else {
+                span_to_slice_idx.push(Some(next_slice_idx));
+                next_slice_idx += 1;
+            }
+        }
+        let total_slices = next_slice_idx;
+
+        let initial_prev_cjk = trailing_clause_cjk(&self.committed_history).map(|c| {
+            if self.config.traditional_output {
+                crate::filter::convert_char_t2s(c)
+            } else {
+                c
+            }
+        });
+        let matched_pending = prev_pending.as_ref().filter(|p| {
+            !p.tail_raw_keys.is_empty()
+                && new_stripped_raw == p.tail_raw_keys
+                && chosen_simplified_text != p.tail_text
+                && initial_prev_cjk == p.left_cjk
+        });
+
+        let pending_intervals: Vec<(usize, usize, &str, &str, SpanKind)> =
+            if let Some(p) = matched_pending {
+                let mut v = Vec::with_capacity(p.tail_spans.len());
+                let mut p_off = 0usize;
+                for (rc, surf, k) in &p.tail_spans {
+                    let plen = normalize_raw_keys(rc).chars().count();
+                    v.push((p_off, p_off + plen, rc.as_str(), surf.as_str(), *k));
+                    p_off += plen;
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+        let top1_score_gap = if cand_idx > 0 {
+            candidates
+                .first()
+                .map(|top1| (top1.score - chosen.score).max(0.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let override_total_jump = if cand_idx > 0 {
+            (top1_score_gap + 0.65).clamp(1.0, 5.5)
+        } else if matched_pending.is_some() {
+            2.2
+        } else {
+            0.0
+        };
+
+        let mut records: Vec<(Option<usize>, CommitSpanRecord)> =
+            Vec::with_capacity(chosen.spans.len());
+        let mut record_jump_kind: Vec<u8> = Vec::with_capacity(chosen.spans.len());
+        let mut diff_span_count = 0usize;
+        let mut running_prev_cjk = initial_prev_cjk;
+
+        for (span_idx, &(raw_start, raw_end, norm_start, norm_end, sp)) in
+            chosen_intervals.iter().enumerate()
+        {
             if sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
                 engine
                     .store
                     .record_reverse_lookup(&sp.surface, &engine.companion);
             }
             if !sp.raw_code.is_empty() && sp.kind != SpanKind::QuickSymbol {
+                let exact_top1 = top1_intervals
+                    .iter()
+                    .find(|&&(ts, te, _)| ts == raw_start && te == raw_end)
+                    .map(|&(_, _, tsp)| tsp);
+                let differs_from_top1 = if cand_idx > 0 && raw_end > raw_start {
+                    match exact_top1 {
+                        Some(tsp) => tsp.surface != sp.surface,
+                        None => top1_intervals
+                            .iter()
+                            .any(|&(ts, te, _)| ts < raw_end && te > raw_start),
+                    }
+                } else {
+                    false
+                };
+
+                let exact_pending = pending_intervals
+                    .iter()
+                    .find(|&&(ps, pe, _, _, _)| ps == norm_start && pe == norm_end);
+                let differs_from_retype = if matched_pending.is_some() && norm_end > norm_start {
+                    match exact_pending {
+                        Some(&(_, _, _, psurf, _)) => psurf != sp.surface,
+                        None => pending_intervals
+                            .iter()
+                            .any(|&(ps, pe, _, _, _)| ps < norm_end && pe > norm_start),
+                    }
+                } else {
+                    false
+                };
+
                 let beaten_top1_surface = if cand_idx > 0 {
-                    top1_offsets
-                        .iter()
-                        .find(|(off, tsp)| {
-                            *off == raw_offset
-                                && tsp.raw_code == sp.raw_code
-                                && tsp.surface != sp.surface
-                        })
-                        .map(|(_, tsp)| tsp.surface.clone())
-                        .or_else(|| {
-                            top1_spans
-                                .iter()
-                                .find(|tsp| tsp.raw_code == sp.raw_code && tsp.surface != sp.surface)
-                                .map(|tsp| tsp.surface.clone())
-                        })
+                    exact_top1
+                        .filter(|tsp| tsp.raw_code == sp.raw_code && tsp.surface != sp.surface)
+                        .map(|tsp| tsp.surface.clone())
+                } else if matched_pending.is_some() {
+                    exact_pending
+                        .filter(|&&(_, _, prc, psurf, _)| prc == sp.raw_code && psurf != sp.surface)
+                        .map(|&(_, _, _, psurf, _)| psurf.to_string())
                 } else {
                     None
                 };
 
-                records.push(CommitSpanRecord {
-                    prev_char: running_prev_cjk,
-                    raw_code: sp.raw_code.clone(),
-                    surface: sp.surface.clone(),
-                    was_semicolon_locked: sp.locked_rank.is_some(),
-                    beaten_top1_surface,
-                });
-                span_tuples.push((
-                    running_prev_cjk,
-                    sp.raw_code.clone(),
-                    sp.surface.clone(),
+                let mid_sentence_semi_lock = sp.locked_rank.is_some() && running_prev_cjk.is_some();
+                let is_active_override =
+                    differs_from_top1 || mid_sentence_semi_lock || differs_from_retype;
+
+                let top1_mod_or_case = differs_from_top1
+                    && top1_intervals
+                        .iter()
+                        .filter(|&&(ts, te, _)| ts < raw_end && te > raw_start)
+                        .any(|&(_, _, tsp)| {
+                            crosses_modality_or_case(sp.kind, &sp.surface, tsp.kind, &tsp.surface)
+                        });
+                let retype_mod_or_case = differs_from_retype
+                    && pending_intervals
+                        .iter()
+                        .filter(|&&(ps, pe, _, _, _)| ps < norm_end && pe > norm_start)
+                        .any(|&(_, _, _, psurf, pkind)| {
+                            crosses_modality_or_case(sp.kind, &sp.surface, pkind, psurf)
+                        });
+                let is_modality_or_case_override = top1_mod_or_case || retype_mod_or_case;
+
+                let is_single_cjk = {
+                    let mut chars = sp.surface.chars();
+                    matches!((chars.next(), chars.next()), (Some(c), None) if is_cjk_char(c))
+                };
+                let is_standalone_single_cjk =
+                    chosen.spans.len() == 1 && running_prev_cjk.is_none() && is_single_cjk;
+
+                let jump_tag = if is_standalone_single_cjk && !is_modality_or_case_override {
+                    0u8
+                } else if differs_from_top1 {
+                    diff_span_count += 1;
+                    1u8
+                } else if differs_from_retype {
+                    diff_span_count += 1;
+                    2u8
+                } else {
+                    0u8
+                };
+
+                records.push((
+                    span_to_slice_idx[span_idx],
+                    CommitSpanRecord {
+                        prev_char: running_prev_cjk,
+                        raw_code: sp.raw_code.clone(),
+                        surface: sp.surface.clone(),
+                        was_semicolon_locked: sp.locked_rank.is_some(),
+                        beaten_top1_surface,
+                        is_active_override,
+                        is_modality_or_case_override,
+                        is_standalone_single_cjk,
+                        margin_jump_nats: None,
+                    },
                 ));
+                record_jump_kind.push(jump_tag);
             }
             running_prev_cjk = sp.surface.chars().last().filter(|&c| is_cjk_char(c));
-            raw_offset += sp_raw_len;
         }
 
-        if self.config.enable_user_learning && !records.is_empty() {
-            engine.store.record_commit(&records, &chosen.text);
-            if let Some(app_id) = self.app_id.as_deref() {
-                let surfaces: Vec<String> = records.iter().map(|r| r.surface.clone()).collect();
-                engine.store.record_app_commit(app_id, &surfaces);
+        if diff_span_count > 0 {
+            let denom = diff_span_count as f64;
+            for ((_, rec), tag) in records.iter_mut().zip(record_jump_kind.into_iter()) {
+                rec.margin_jump_nats = match tag {
+                    1 => Some((override_total_jump / denom).clamp(0.8, 5.5)),
+                    2 => Some((2.2 / denom).clamp(0.8, 5.5)),
+                    _ => None,
+                };
             }
-            if self.neg_feedback_applied {
-                if let Some(prev_info) = &self.last_commit_info {
-                    for (_, rej_code, rej_surface) in &prev_info.span_tuples_for_neg_feedback {
-                        if let Some(rec) = records
-                            .iter()
-                            .find(|r| &r.raw_code == rej_code && &r.surface != rej_surface)
-                        {
-                            engine.store.record_paired_correction(
-                                rej_code,
-                                rej_surface,
-                                &rec.surface,
-                            );
+        }
+
+        let mut per_span_undo: Vec<CommitUndoOps> = vec![CommitUndoOps::default(); total_slices];
+        let mut scoped_slice_undo: Vec<(usize, CommitUndoOps)> = Vec::new();
+        let half_life_ticks = self.config.habit_half_life_ticks;
+
+        if self.config.enable_user_learning {
+            engine.store.advance_commit_tick();
+            if !records.is_empty() {
+                for (slice_idx_opt, rec) in &records {
+                    if !rec.is_active_override {
+                        continue;
+                    }
+                    let mut span_ops = engine.store.record_commit_with_half_life_ticks(
+                        std::slice::from_ref(rec),
+                        &chosen_simplified_text,
+                        half_life_ticks,
+                    );
+                    if !span_ops.is_empty() {
+                        if let Some(s_idx) = *slice_idx_opt {
+                            let slot = &mut per_span_undo[s_idx];
+                            slot.habit_ops.append(&mut span_ops.habit_ops);
+                            slot.bigram_ops.append(&mut span_ops.bigram_ops);
+                            slot.entity_ops.append(&mut span_ops.entity_ops);
+                            slot.neg_feedback_ops.append(&mut span_ops.neg_feedback_ops);
+                        } else {
+                            scoped_slice_undo.push((total_slices, span_ops));
                         }
+                    }
+                }
+
+                let map_span_end_to_slice_end = |c_hi: usize| -> usize {
+                    span_to_slice_idx[..c_hi.min(span_to_slice_idx.len())]
+                        .iter()
+                        .rev()
+                        .find_map(|&opt| opt.map(|i| i + 1))
+                        .unwrap_or(total_slices)
+                };
+
+                let mut promoted_entity: Option<(String, String)> = None;
+                let mut recorded_paired: Option<(String, String, String)> = None;
+                if cand_idx > 0 {
+                    if let Some((div_raw, rej_text, pref_text, _c_lo, c_hi)) =
+                        minimal_diverging_slice(
+                            &chosen.spans,
+                            top1_spans,
+                            self.config.pangu_spacing,
+                        )
+                    {
+                        let mut slice_ops = CommitUndoOps::default();
+                        if let Some(nf_op) =
+                            engine.store.record_paired_correction_with_half_life_ticks(
+                                &div_raw,
+                                &rej_text,
+                                &pref_text,
+                                half_life_ticks,
+                            )
+                        {
+                            slice_ops.neg_feedback_ops.push(nf_op);
+                            recorded_paired =
+                                Some((div_raw.clone(), rej_text.clone(), pref_text.clone()));
+                        }
+                        if is_personal_entity_surface(&pref_text) {
+                            if let Some(eop) =
+                                engine.store.record_personal_entity_with_half_life_ticks(
+                                    &div_raw,
+                                    &pref_text,
+                                    Some(override_total_jump),
+                                    half_life_ticks,
+                                )
+                            {
+                                slice_ops.entity_ops.push(eop);
+                                promoted_entity = Some((div_raw, pref_text));
+                            }
+                        }
+                        if !slice_ops.is_empty() {
+                            scoped_slice_undo
+                                .push((map_span_end_to_slice_end(c_hi), slice_ops));
+                        }
+                    }
+                }
+                if let Some(pending) = matched_pending {
+                    let (div_raw, rej_text, pref_text, _c_lo, c_hi) =
+                        minimal_diverging_slice_pending(
+                            &chosen.spans,
+                            &pending.tail_spans,
+                            self.config.pangu_spacing,
+                        )
+                        .unwrap_or_else(|| {
+                            (
+                                pending.tail_raw_keys.clone(),
+                                pending.tail_text.clone(),
+                                chosen_simplified_text.clone(),
+                                0,
+                                chosen.spans.len(),
+                            )
+                        });
+                    let mut slice_ops = CommitUndoOps::default();
+                    let already_paired = recorded_paired.as_ref().is_some_and(|(r, rej, pref)| {
+                        r == &div_raw && rej == &rej_text && pref == &pref_text
+                    });
+                    if !already_paired {
+                        if let Some(nf_op) =
+                            engine.store.record_paired_correction_with_half_life_ticks(
+                                &div_raw,
+                                &rej_text,
+                                &pref_text,
+                                half_life_ticks,
+                            )
+                        {
+                            slice_ops.neg_feedback_ops.push(nf_op);
+                        }
+                    }
+                    if is_personal_entity_surface(&pref_text)
+                        && promoted_entity.as_ref() != Some(&(div_raw.clone(), pref_text.clone()))
+                    {
+                        if let Some(eop) =
+                            engine.store.record_personal_entity_with_half_life_ticks(
+                                &div_raw,
+                                &pref_text,
+                                Some(override_total_jump),
+                                half_life_ticks,
+                            )
+                        {
+                            slice_ops.entity_ops.push(eop);
+                        }
+                    }
+                    if !slice_ops.is_empty() {
+                        scoped_slice_undo.push((map_span_end_to_slice_end(c_hi), slice_ops));
                     }
                 }
             }
         }
 
+        let convert_trad = self.config.enable_post_filters && self.config.traditional_output;
         let history_len_before = self.committed_history.len();
-        let committed_chunk = self.append_to_history(&chosen.text);
+        let mut committed_slices: Vec<CommittedSpanSlice> = Vec::with_capacity(chosen.spans.len());
+        if chosen.spans.is_empty() {
+            append_with_pangu(
+                &mut self.committed_history,
+                &chosen.text,
+                self.config.pangu_spacing,
+            );
+        } else {
+            for sp in &chosen.spans {
+                if sp.surface.is_empty() {
+                    continue;
+                }
+                let display_surface = if convert_trad {
+                    crate::filter::simplified_to_traditional(&sp.surface)
+                } else {
+                    sp.surface.clone()
+                };
+                let pre_pangu_start = self.committed_history.len();
+                if self.config.pangu_spacing {
+                    if let (Some(left), Some(right)) = (
+                        self.committed_history.chars().last(),
+                        display_surface.chars().next(),
+                    ) {
+                        if needs_pangu_space(left, right) {
+                            self.committed_history.push(' ');
+                        }
+                    }
+                }
+                let hist_byte_start = self.committed_history.len();
+                self.committed_history.push_str(&display_surface);
+                let hist_byte_end = self.committed_history.len();
+                committed_slices.push(CommittedSpanSlice {
+                    pre_pangu_start,
+                    hist_byte_start,
+                    hist_byte_end,
+                    raw_code: sp.raw_code.clone(),
+                    surface: sp.surface.clone(),
+                    kind: sp.kind,
+                });
+            }
+        }
+        let committed_chunk = self.committed_history[history_len_before..].to_string();
         if chosen
             .text
             .chars()
@@ -1909,16 +2634,17 @@ impl Session {
             self.punct.sync_from_history(&self.committed_history);
         }
 
-        if !span_tuples.is_empty() {
-            self.last_commit_info = Some(LastCommitInfo {
+        if !committed_slices.is_empty() {
+            let span_count = committed_slices.len();
+            self.last_commit = Some(CommitUndoRecord {
                 history_len_before,
-                committed_chunk: committed_chunk.clone(),
-                span_tuples_for_neg_feedback: span_tuples,
+                spans: committed_slices,
+                per_span_undo,
+                scoped_slice_undo,
+                reverted_from_idx: span_count,
             });
-            self.neg_feedback_applied = false;
         } else {
-            self.last_commit_info = None;
-            self.neg_feedback_applied = false;
+            self.last_commit = None;
         }
 
         committed_chunk
@@ -1932,6 +2658,110 @@ impl Session {
         append_with_pangu(&mut self.committed_history, addition, self.config.pangu_spacing);
         self.committed_history[prev_len..].to_string()
     }
+
+    fn trailing_cap_resolved_as_known_word_plus_zh(
+        &self,
+        engine: &Engine,
+        raw: &str,
+        require_tech_for_single_zh: bool,
+    ) -> bool {
+        let Some(summary) = self.cached_trailing_cap else {
+            return false;
+        };
+        let raw_len = raw.chars().count();
+        if summary.cap_len <= 1
+            || summary.cap_len >= raw_len
+            || !summary.all_tail_complete_zh
+            || summary.zh_span_count == 0
+        {
+            return false;
+        }
+        let cap_prefix: String = raw.chars().take(summary.cap_len).collect();
+        let cap_lower = cap_prefix.to_ascii_lowercase();
+        let (pack_overlay, _) = engine
+            .packs
+            .resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let lex = pack_overlay
+            .lookup_en(&cap_lower)
+            .or_else(|| engine.lexicon.exact(&cap_lower));
+        let Some(entry) = lex else {
+            return false;
+        };
+        if entry.is_tech || entry.surface != cap_lower {
+            return true;
+        }
+        if summary.cap_len >= 5 {
+            if require_tech_for_single_zh {
+                summary.zh_span_count >= 2
+            } else {
+                summary.zh_span_count >= 1
+            }
+        } else if require_tech_for_single_zh {
+            summary.zh_span_count >= 3
+        } else {
+            summary.zh_span_count >= 1
+        }
+    }
+}
+
+fn compute_trailing_cap_summary(
+    parsed: &ParsedBuffer,
+    decoded: &DecodeOutput,
+) -> Option<TrailingCapSummary> {
+    let Some(LatticeSegment::Cap {
+        raw,
+        explicit_close: false,
+    }) = parsed.segments.last()
+    else {
+        return None;
+    };
+    let seg_len = raw.chars().count();
+    let seg_start = decoded.active_key_count.saturating_sub(seg_len);
+    let top = decoded.candidates.first()?;
+    let mut cursor = 0usize;
+    let mut cap_len: Option<usize> = None;
+    let mut zh_span_count = 0usize;
+    let mut all_tail_complete_zh = true;
+    let mut has_tail = false;
+    for sp in &top.spans {
+        let slen = sp.raw_code.chars().count();
+        let sp_start = cursor;
+        let sp_end = cursor + slen;
+        cursor = sp_end;
+        if sp_end <= seg_start {
+            continue;
+        }
+        if cap_len.is_none() {
+            if sp_start == seg_start && sp.kind == SpanKind::EngCap {
+                cap_len = Some(slen);
+                continue;
+            } else {
+                return None;
+            }
+        }
+        has_tail = true;
+        if matches!(
+            sp.kind,
+            SpanKind::Single1
+                | SpanKind::Primary2
+                | SpanKind::Stem2
+                | SpanKind::Primary3
+                | SpanKind::Primary4
+                | SpanKind::Redundant3
+                | SpanKind::Redundant4
+                | SpanKind::EngAuto
+                | SpanKind::CustomPhrase
+        ) {
+            zh_span_count += 1;
+        } else {
+            all_tail_complete_zh = false;
+        }
+    }
+    Some(TrailingCapSummary {
+        cap_len: cap_len?,
+        zh_span_count,
+        all_tail_complete_zh: has_tail && all_tail_complete_zh,
+    })
 }
 
 /// Feed a raw keystroke sequence through a fresh non-learning `Session` without mutating user store.
@@ -2059,7 +2889,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
             }
             InputAtom::TailIdent { tail_len, ch } => {
                 match segments.last_mut() {
-                    Some(LatticeSegment::Dual { keys, locks }) => {
+                    Some(LatticeSegment::Dual { keys, locks }) if tail_len > 0 => {
                         let take = tail_len.min(keys.len());
                         let split_at = keys.len() - take;
                         let ident_prefix = keys[split_at..].to_string();
@@ -2077,7 +2907,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                     Some(LatticeSegment::Cap {
                         raw,
                         explicit_close,
-                    }) => {
+                    }) if !*explicit_close && tail_len > 0 => {
                         let chars: Vec<char> = raw.chars().collect();
                         let take = tail_len.min(chars.len().saturating_sub(1));
                         let split_at = chars.len() - take;
@@ -2330,6 +3160,31 @@ fn drop_leading_key_atoms(atoms: &mut Vec<InputAtom>, keys_to_drop: usize) {
         cut += 1;
     }
     atoms.drain(0..cut);
+
+    // If draining split an unclosed `CapSpan` (e.g., `"GitHubwfjg"` or `"GitHubwf;jg"` -> select `"GitHub"`),
+    // restore leading lowercase `CapAppend` chars to `DualChar`, clear `split_cap_at` on any
+    // following `Semicolon` lock, and promote any leading uppercase `CapAppend` to `CapStart`.
+    let mut converted_cap_lower = false;
+    for atom in atoms.iter_mut() {
+        match *atom {
+            InputAtom::CapAppend(c) if c.is_ascii_lowercase() => {
+                *atom = InputAtom::DualChar(c);
+                converted_cap_lower = true;
+            }
+            InputAtom::Semicolon {
+                ref mut split_cap_at,
+            } if converted_cap_lower && split_cap_at.is_some() => {
+                *split_cap_at = None;
+                break;
+            }
+            InputAtom::CapAppend(c) if c.is_ascii_uppercase() => {
+                *atom = InputAtom::CapStart(c);
+                break;
+            }
+            InputAtom::CapAppend(_) => break,
+            _ => break,
+        }
+    }
 }
 
 /// Convert any mixed Chinese/English sentence into recommended Scheme A keystrokes!
@@ -2338,6 +3193,7 @@ pub fn encode_sentence_hint_impl(
     enable_stem2: bool,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
+    pack_overlay: &PackOverlay,
 ) -> String {
     #[derive(Debug)]
     enum HintPiece {
@@ -2434,9 +3290,14 @@ pub fn encode_sentence_hint_impl(
                         out.push('\'');
                         out.push_str(tok);
                         out.push('\'');
-                    } else if tok.len() >= 5 && lexicon.exact(tok).is_some() {
+                    } else if tok.len() >= 5
+                        && (pack_overlay.lookup_en(tok).is_some() || lexicon.exact(tok).is_some())
+                    {
                         out.push_str(tok);
-                    } else if let Some(entry) = lexicon.exact(tok) {
+                    } else if let Some(entry) = pack_overlay
+                        .lookup_en(tok)
+                        .or_else(|| lexicon.exact(tok))
+                    {
                         if entry.surface == *tok && (entry.is_tech || tok.len() == 4) {
                             out.push_str(tok);
                         } else if entry.surface.eq_ignore_ascii_case(tok) && entry.surface != *tok {
@@ -2463,6 +3324,220 @@ pub fn encode_sentence_hint_impl(
     }
 
     out
+}
+
+fn normalize_raw_keys(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+#[inline]
+fn is_en_span_kind(kind: SpanKind) -> bool {
+    matches!(
+        kind,
+        SpanKind::EngAuto | SpanKind::EngCap | SpanKind::EngVerbatim
+    )
+}
+
+#[inline]
+fn is_cjk_tiger_span_kind(kind: SpanKind) -> bool {
+    matches!(
+        kind,
+        SpanKind::Single1
+            | SpanKind::Primary2
+            | SpanKind::Stem2
+            | SpanKind::Primary3
+            | SpanKind::Primary4
+            | SpanKind::Redundant3
+            | SpanKind::Redundant4
+    )
+}
+
+#[inline]
+fn crosses_modality_or_case(
+    cur_kind: SpanKind,
+    cur_surface: &str,
+    other_kind: SpanKind,
+    other_surface: &str,
+) -> bool {
+    let crosses_zh_en = (is_en_span_kind(cur_kind) && is_cjk_tiger_span_kind(other_kind))
+        || (is_cjk_tiger_span_kind(cur_kind) && is_en_span_kind(other_kind));
+    let changes_ascii_case = cur_surface.chars().any(|c| c.is_ascii_alphabetic())
+        && other_surface.eq_ignore_ascii_case(cur_surface)
+        && other_surface != cur_surface;
+    crosses_zh_en || changes_ascii_case
+}
+
+fn minimal_diverging_slice(
+    chosen_spans: &[SpanDebug],
+    top1_spans: &[SpanDebug],
+    pangu_spacing: bool,
+) -> Option<(String, String, String, usize, usize)> {
+    let mut chosen_iv: Vec<(usize, usize, &SpanDebug)> = Vec::with_capacity(chosen_spans.len());
+    let mut c_end = 0usize;
+    for sp in chosen_spans {
+        let len = sp.raw_code.chars().count();
+        chosen_iv.push((c_end, c_end + len, sp));
+        c_end += len;
+    }
+    if c_end == 0 {
+        return None;
+    }
+
+    let mut top1_iv: Vec<(usize, usize, &SpanDebug)> = Vec::with_capacity(top1_spans.len());
+    let mut t_end = 0usize;
+    let mut t_hi_opt: Option<usize> = None;
+    for tsp in top1_spans {
+        let len = tsp.raw_code.chars().count();
+        top1_iv.push((t_end, t_end + len, tsp));
+        t_end += len;
+        if t_end == c_end {
+            t_hi_opt = Some(top1_iv.len());
+            break;
+        } else if t_end > c_end {
+            break;
+        }
+    }
+    let t_hi_init = t_hi_opt?;
+
+    let mut c_lo = 0usize;
+    let mut t_lo = 0usize;
+    let mut c_hi = chosen_iv.len();
+    let mut t_hi = t_hi_init;
+
+    while c_lo < c_hi && t_lo < t_hi {
+        let (cs, ce, csp) = chosen_iv[c_lo];
+        let (ts, te, tsp) = top1_iv[t_lo];
+        if cs == ts && ce == te && csp.surface == tsp.surface {
+            c_lo += 1;
+            t_lo += 1;
+        } else {
+            break;
+        }
+    }
+    if c_lo == c_hi && t_lo == t_hi {
+        return None;
+    }
+
+    while c_hi > c_lo && t_hi > t_lo {
+        let (cs, ce, csp) = chosen_iv[c_hi - 1];
+        let (ts, te, tsp) = top1_iv[t_hi - 1];
+        if cs == ts && ce == te && csp.surface == tsp.surface {
+            c_hi -= 1;
+            t_hi -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut div_raw = String::new();
+    let mut pref_text = String::new();
+    for &(_, _, csp) in &chosen_iv[c_lo..c_hi] {
+        div_raw.push_str(&normalize_raw_keys(&csp.raw_code));
+        append_with_pangu(&mut pref_text, &csp.surface, pangu_spacing);
+    }
+    let mut rej_text = String::new();
+    for &(_, _, tsp) in &top1_iv[t_lo..t_hi] {
+        append_with_pangu(&mut rej_text, &tsp.surface, pangu_spacing);
+    }
+
+    if !div_raw.is_empty() && !rej_text.is_empty() && !pref_text.is_empty() && rej_text != pref_text
+    {
+        Some((div_raw, rej_text, pref_text, c_lo, c_hi))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_personal_entity_surface(surface: &str) -> bool {
+    let mut count = 0usize;
+    for ch in surface.chars() {
+        if !is_cjk_char(ch) {
+            return false;
+        }
+        count += 1;
+        if count > 6 {
+            return false;
+        }
+    }
+    count >= 2
+}
+
+fn minimal_diverging_slice_pending(
+    chosen_spans: &[SpanDebug],
+    pending_spans: &[(String, String, SpanKind)],
+    pangu_spacing: bool,
+) -> Option<(String, String, String, usize, usize)> {
+    let mut chosen_iv: Vec<(usize, usize, &SpanDebug)> = Vec::with_capacity(chosen_spans.len());
+    let mut c_end = 0usize;
+    for sp in chosen_spans {
+        let len = normalize_raw_keys(&sp.raw_code).chars().count();
+        chosen_iv.push((c_end, c_end + len, sp));
+        c_end += len;
+    }
+    if c_end == 0 {
+        return None;
+    }
+
+    let mut pend_iv: Vec<(usize, usize, &str)> = Vec::with_capacity(pending_spans.len());
+    let mut p_end = 0usize;
+    for (rc, surf, _) in pending_spans {
+        let len = normalize_raw_keys(rc).chars().count();
+        pend_iv.push((p_end, p_end + len, surf.as_str()));
+        p_end += len;
+    }
+    if p_end != c_end {
+        return None;
+    }
+
+    let mut c_lo = 0usize;
+    let mut p_lo = 0usize;
+    let mut c_hi = chosen_iv.len();
+    let mut p_hi = pend_iv.len();
+
+    while c_lo < c_hi && p_lo < p_hi {
+        let (cs, ce, csp) = chosen_iv[c_lo];
+        let (ps, pe, psurf) = pend_iv[p_lo];
+        if cs == ps && ce == pe && csp.surface == psurf {
+            c_lo += 1;
+            p_lo += 1;
+        } else {
+            break;
+        }
+    }
+    if c_lo == c_hi && p_lo == p_hi {
+        return None;
+    }
+    while c_hi > c_lo && p_hi > p_lo {
+        let (cs, ce, csp) = chosen_iv[c_hi - 1];
+        let (ps, pe, psurf) = pend_iv[p_hi - 1];
+        if cs == ps && ce == pe && csp.surface == psurf {
+            c_hi -= 1;
+            p_hi -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut div_raw = String::new();
+    let mut pref_text = String::new();
+    for &(_, _, csp) in &chosen_iv[c_lo..c_hi] {
+        div_raw.push_str(&normalize_raw_keys(&csp.raw_code));
+        append_with_pangu(&mut pref_text, &csp.surface, pangu_spacing);
+    }
+    let mut rej_text = String::new();
+    for &(_, _, psurf) in &pend_iv[p_lo..p_hi] {
+        append_with_pangu(&mut rej_text, psurf, pangu_spacing);
+    }
+    if !div_raw.is_empty() && !rej_text.is_empty() && !pref_text.is_empty() && rej_text != pref_text
+    {
+        Some((div_raw, rej_text, pref_text, c_lo, c_hi))
+    } else {
+        None
+    }
 }
 
 fn is_ascii_token_char(c: char) -> bool {
@@ -2511,13 +3586,9 @@ W\t调用\t2.0\n\
     }
 
     #[test]
-    fn test_app_id_and_sync_context_preserves_preedit() {
+    fn test_sync_context_preserves_preedit() {
         let engine = mini_engine();
-        let mut session = Session::with_app_id(
-            DecodeConfig::default(),
-            Some("com.microsoft.VSCode".to_string()),
-        );
-        assert_eq!(session.app_id(), Some("com.microsoft.VSCode"));
+        let mut session = Session::new(DecodeConfig::default());
 
         // Start typing preedit `wf` ("写")
         session.process_key(&engine, KeyAction::Char { ch: 'w' });
@@ -2530,9 +3601,6 @@ W\t调用\t2.0\n\
         assert_eq!(snap.committed_history.chars().count(), 64);
         assert_eq!(snap.raw_display, "wf");
         assert_eq!(snap.candidates[0].text, "写");
-
-        session.set_app_id(Some("com.apple.Terminal".to_string()));
-        assert_eq!(session.app_id(), Some("com.apple.Terminal"));
     }
 
     #[test]
@@ -2722,7 +3790,6 @@ W\t调用\t2.0\n\
     #[test]
     fn test_session_revision_two_phase_defer_refine_and_space_commit() {
         use std::sync::atomic::AtomicU64;
-        use tiger_types::AppProfile;
         use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
         use crate::neural::TinyTransformerLm;
 
@@ -2738,7 +3805,6 @@ W\t调用\t2.0\n\
         engine.set_neural(TinyTransformerLm::from_bytes(bytes).expect("synthetic nn"));
 
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
         let mut session = Session::new(cfg.clone());
         assert_eq!(session.revision(), 0);
@@ -2834,5 +3900,571 @@ W\t调用\t2.0\n\
         assert!(!commit.neural_pending);
         assert_eq!(commit.committed.as_deref(), Some("仅"));
         assert!(commit.revision > fast_jr.revision);
+    }
+
+    #[test]
+    fn test_p0_6_commit_stage2_never_preempted_by_cancelled_token() {
+        use std::sync::atomic::AtomicU64;
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+
+        let mut engine = mini_engine();
+        let nn_cfg = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 20.0,
+            ..SyntheticConfig::default()
+        };
+        // Strongly prefer '仅' (token 7) over '人' (token 6).
+        let bytes = build_synthetic_tgrnn01(&nn_cfg, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).expect("synthetic nn"));
+
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+        let seq = AtomicU64::new(99);
+        let cancelled = || Some(NeuralCancelToken::new(&seq, 1));
+
+        // 1. Space commit under already-cancelled token MUST still run Stage-2 ("仅").
+        let mut s1 = Session::new(cfg.clone());
+        s1.process_key_with_options(&engine, KeyAction::Char { ch: 'j' }, false, None, None, true);
+        s1.process_key_with_options(&engine, KeyAction::Char { ch: 'r' }, false, None, None, true);
+        let c_space =
+            s1.process_key_with_options(&engine, KeyAction::Space, false, None, cancelled(), true);
+        assert_eq!(c_space.committed.as_deref(), Some("仅"));
+
+        // 2. Punctuation commit under already-cancelled token MUST still run Stage-2 ("仅。").
+        let mut s2 = Session::new(cfg.clone());
+        s2.process_key_with_options(&engine, KeyAction::Char { ch: 'j' }, false, None, None, true);
+        s2.process_key_with_options(&engine, KeyAction::Char { ch: 'r' }, false, None, None, true);
+        let c_punct = s2.process_key_with_options(
+            &engine,
+            KeyAction::Char { ch: '.' },
+            false,
+            None,
+            cancelled(),
+            true,
+        );
+        assert_eq!(c_punct.committed.as_deref(), Some("仅。"));
+
+        // 3. SelectCandidate #1 under already-cancelled token (when not Stage-1 pinned) MUST still run Stage-2 ("仅").
+        let mut s3 = Session::new(cfg);
+        s3.process_key_with_options(&engine, KeyAction::Char { ch: 'j' }, false, None, None, true);
+        s3.process_key_with_options(&engine, KeyAction::Char { ch: 'r' }, false, None, None, true);
+        let c_sel = s3.process_key_with_options(
+            &engine,
+            KeyAction::SelectCandidate { index: 1 },
+            false,
+            None,
+            cancelled(),
+            true,
+        );
+        assert_eq!(c_sel.committed.as_deref(), Some("仅"));
+    }
+
+    #[test]
+    fn test_p1_5_capspan_partial_prefix_drain_githubwfjg() {
+        let en = "github\tGitHub\t-5.0\t1\n";
+        let engine = Engine::from_parts(MINI_YAML, en, MINI_LM).expect("github engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.page_size = 16;
+        let mut session = Session::new(cfg);
+
+        for ch in "GitHubwfjg".chars() {
+            session.process_key(&engine, KeyAction::Char { ch });
+        }
+        let snap = session.snapshot(&engine);
+        assert_eq!(snap.candidates[0].text, "GitHub 写个");
+        let gh_idx = snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "GitHub" && c.consumed_keys == 6)
+            .expect("partial candidate 'GitHub' must exist")
+            + 1;
+
+        // Selecting partial `"GitHub"` must normalize trailing `CapAppend('w','f','j','g')`
+        // into `DualChar` so the remaining buffer decodes cleanly as `"写个"`!
+        let after = session.process_key(&engine, KeyAction::SelectCandidate { index: gh_idx });
+        assert_eq!(after.committed.as_deref(), Some("GitHub"));
+        assert_eq!(after.raw_display, "wfjg");
+        assert_eq!(after.candidates[0].text, "写个");
+        assert_eq!(after.mode, InputMode::DualTrack);
+    }
+
+    #[test]
+    fn test_r2_p0_2_capspan_explicit_quote_and_camelcase_identifiers() {
+        let yaml = "\
+...
+写\t500000\twf
+个\t500000\tjg
+用\t500000\tty
+在\t500000\tng
+记\t500000\tsv
+录\t500000\tjb
+做\t500000\tjf
+模\t500000\tlm
+型\t500000\tmq
+上\t500000\tyf
+的\t500000\tuni
+人\t500000\tjj
+甲\t500000\tgr
+乙\t500000\tbr
+丙\t500000\tew
+丁\t500000\tug
+戊\t500000\tgi
+";
+        let en = "\
+github\tGitHub\t-5.05\t1
+post\tpost\t-7.90\t0
+safe\tsafe\t-9.43\t0
+ghost\tghost\t-10.66\t0
+home\thome\t-6.92\t0
+tail\ttail\t-10.92\t0
+byte\tbyte\t-10.93\t0
+wind\twind\t-9.75\t0
+base\tbase\t-9.21\t0
+face\tface\t-9.20\t0
+sql\tSQL\t-5.35\t1
+huge\thuge\t-9.34\t0
+observed\tobserved\t-10.25\t0
+";
+        let engine = Engine::from_parts(yaml, en, "").expect("cap engine");
+
+        let type_seq = |seq: &str| {
+            let mut s = Session::new(DecodeConfig::default());
+            let mut last = s.snapshot(&engine);
+            for ch in seq.chars() {
+                last = s.handle_key(&engine, KeyAction::Char { ch });
+            }
+            (s, last)
+        };
+
+        // 1. `jftyObsidian'svjb` -> `Obsidian` closed cleanly, followed by Chinese `记录` (NOT VerbatimSpan!).
+        let (s_obs, snap_obs) = type_seq("jftyObsidian'svjb");
+        assert_eq!(snap_obs.mode, InputMode::DualTrack);
+        assert_eq!(snap_obs.candidates[0].text, "做用 Obsidian 记录");
+        assert!(matches!(
+            s_obs.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Dual { .. },
+                LatticeSegment::Cap {
+                    raw,
+                    explicit_close: true
+                },
+                LatticeSegment::Dual { .. }
+            ] if raw == "Obsidian"
+        ));
+
+        // 2. `jjHuggingFace'lmmq` -> SINGLE `Cap { raw: "HuggingFace", explicit_close: true }`!
+        let (s_hf, snap_hf) = type_seq("jjHuggingFace'lmmq");
+        assert_eq!(snap_hf.mode, InputMode::DualTrack);
+        assert_eq!(snap_hf.candidates[0].text, "人 HuggingFace 模型");
+        assert!(matches!(
+            s_hf.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Dual { .. },
+                LatticeSegment::Cap {
+                    raw,
+                    explicit_close: true
+                },
+                LatticeSegment::Dual { .. }
+            ] if raw == "HuggingFace"
+        ));
+
+        // 3. `PostgreSQL'` -> SINGLE `Cap { raw: "PostgreSQL", explicit_close: true }`!
+        let (s_pg, snap_pg) = type_seq("PostgreSQL'");
+        assert_eq!(snap_pg.mode, InputMode::DualTrack);
+        assert_eq!(snap_pg.candidates[0].text, "PostgreSQL");
+        assert!(matches!(
+            s_pg.parsed_segments().as_slice(),
+            [LatticeSegment::Cap {
+                raw,
+                explicit_close: true
+            }] if raw == "PostgreSQL"
+        ));
+
+        // 4. Other prefix-colliding unknown identifiers closed with `'` stay single `Cap` tokens!
+        for word in ["Safetensors", "Ghostty", "Homebrew", "Tailwind", "Bytebase"] {
+            let seq = format!("{word}'wfjg");
+            let (s_w, snap_w) = type_seq(&seq);
+            assert_eq!(
+                snap_w.candidates[0].text,
+                format!("{word} 写个"),
+                "failed for {seq}"
+            );
+            assert!(matches!(
+                s_w.parsed_segments().as_slice(),
+                [
+                    LatticeSegment::Cap {
+                        raw,
+                        explicit_close: true
+                    },
+                    LatticeSegment::Dual { .. }
+                ] if raw == word
+            ));
+        }
+
+        // 5. Known tech Cap + Chinese + Verbatim (`GitHubyf'go'wfjg`) & multi-Cap (`GitHubyfuniPR`) still work!
+        let (_, snap_gh_verb) = type_seq("GitHubyf'go'wfjg");
+        assert_eq!(snap_gh_verb.candidates[0].text, "GitHub 上 go 写个");
+
+        let (_, snap_gh_pr) = type_seq("GitHubyfuniPR");
+        assert_eq!(snap_gh_pr.candidates[0].text, "GitHub 上的 PR");
+    }
+
+    #[test]
+    fn test_r2_p1_2_closed_cap_verbatim_digit_select_and_githubwf_semi_lock() {
+        let yaml = "...\n写\t500000\twf\n些\t100000\twf\n个\t500000\tjg\n";
+        let en = "github\tGitHub\t-5.0\t1\n";
+        let engine = Engine::from_parts(yaml, en, "").expect("digit+semi engine");
+
+        // 1. `"wfjgGitHub'1"` selects candidate `#1` (commits `"写个 GitHub"`), does NOT append `'1'`!
+        let mut s1 = Session::new(DecodeConfig::default());
+        for ch in "wfjgGitHub'".chars() {
+            s1.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let after_digit = s1.handle_key(&engine, KeyAction::Char { ch: '1' });
+        assert_eq!(after_digit.committed.as_deref(), Some("写个 GitHub"));
+        assert!(after_digit.raw_display.is_empty());
+
+        // 2. `"wfjg'go'1"` selects candidate `#1` (commits `"写个 go"`), does NOT append `'1'`!
+        let mut s2 = Session::new(DecodeConfig::default());
+        for ch in "wfjg'go'".chars() {
+            s2.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let after_verb_digit = s2.handle_key(&engine, KeyAction::Char { ch: '1' });
+        assert_eq!(after_verb_digit.committed.as_deref(), Some("写个 go"));
+        assert!(after_verb_digit.raw_display.is_empty());
+
+        // 3. `"GitHubwf;jg"` -> selecting partial `"GitHub"` MUST keep `;` rank lock `#2` (`"些"`) on `"wf"`!
+        let mut cfg = DecodeConfig::default();
+        cfg.page_size = 16;
+        let mut s3 = Session::new(cfg);
+        for ch in "GitHubwf;jg".chars() {
+            s3.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let snap = s3.snapshot(&engine);
+        assert_eq!(snap.candidates[0].text, "GitHub 些个");
+        let gh_idx = snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "GitHub" && c.consumed_keys == 6)
+            .expect("partial 'GitHub' candidate must exist")
+            + 1;
+        let after_partial = s3.handle_key(&engine, KeyAction::SelectCandidate { index: gh_idx });
+        assert_eq!(after_partial.committed.as_deref(), Some("GitHub"));
+        assert_eq!(
+            after_partial.candidates[0].text, "些个",
+            "partial commit of 'GitHub' must preserve `;` lock on trailing `wf`"
+        );
+    }
+
+    #[test]
+    fn test_r2_p1_1_traditional_output_cross_commit_context_and_symbols() {
+        let yaml = "...\n问\t500000\tadk\n题\t500000\tot\n提\t500000\tot\n";
+        let lm = "U\t问\t-4.0\nU\t题\t-5.0\nU\t提\t-3.0\nB\t问\t题\t-0.5\nW\t问题\t1.9\n";
+        let engine = Engine::from_parts(yaml, "", lm).expect("trad engine");
+        let mut cfg = DecodeConfig::default();
+        cfg.traditional_output = true;
+        cfg.enable_post_filters = true;
+        cfg.enable_user_learning = true;
+
+        let mut sess = Session::new(cfg);
+        // Commit 1: `adk` -> `"問"` (Traditional in `committed_history`).
+        for ch in "adk".chars() {
+            sess.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let c1 = sess.handle_key(&engine, KeyAction::Space);
+        assert_eq!(c1.committed.as_deref(), Some("問"));
+        assert_eq!(c1.committed_history, "問");
+
+        // Commit 2: `ot` after Traditional `"問"` MUST normalize `"問"` -> `"问"` for LM left-context
+        // so bigram `("问", "题")` + `W("问题")` beats higher-unigram `"提"` -> `"題"`!
+        for ch in "ot".chars() {
+            sess.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let snap2 = sess.snapshot(&engine);
+        assert_eq!(
+            snap2.candidates[0].text, "題",
+            "Traditional committed_history must normalize to Simplified for cross-commit LM context"
+        );
+        assert_eq!(snap2.preedit_segments[0].display, "題");
+
+        // `/xx` custom symbol trigger converts candidate & preedit to Traditional.
+        engine
+            .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: "/wt".to_string(),
+                content: "问题测试".to_string(),
+                comment: "test".to_string(),
+                sort_order: 1,
+                enabled: true,
+            })
+            .expect("upsert /wt");
+        let mut sym_sess = Session::new(sess.config().clone());
+        for ch in "/wt".chars() {
+            sym_sess.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let sym_snap = sym_sess.snapshot(&engine);
+        assert_eq!(sym_snap.candidates[0].text, "問題測試");
+        assert_eq!(sym_snap.preedit_segments[0].display, "問題測試");
+
+        // `;x` quick-symbol auto-commit converts to Traditional.
+        engine
+            .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: ";w".to_string(),
+                content: "问题".to_string(),
+                comment: "quick".to_string(),
+                sort_order: 1,
+                enabled: true,
+            })
+            .expect("upsert ;w");
+        let mut q_sess = Session::new(sess.config().clone());
+        q_sess.handle_key(&engine, KeyAction::Char { ch: ';' });
+        let q_snap = q_sess.handle_key(&engine, KeyAction::Char { ch: 'w' });
+        assert_eq!(q_snap.committed.as_deref(), Some("問題"));
+        assert_eq!(q_snap.committed_history, "問題");
+    }
+
+    #[test]
+    fn test_r2_p2_4_no_double_paired_correction_and_mid_span_backspace_undo() {
+        let yaml = "...\n写\t500000\twf\n些\t100000\twf\n";
+        let en = "github\tGitHub\t-5.0\t1\n";
+        let engine = Engine::from_parts(yaml, en, "").expect("p2_4 engine");
+
+        // 1. Mid-span single Backspace of a multi-char span (`"代码库"`) reverts its undo ops
+        //    and disarms `PendingRetype`!
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        engine
+            .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: "wf".to_string(),
+                content: "工具箱".to_string(),
+                comment: String::new(),
+                sort_order: 1,
+                enabled: true,
+            })
+            .unwrap();
+        engine
+            .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: "wf".to_string(),
+                content: "代码库".to_string(),
+                comment: String::new(),
+                sort_order: 2,
+                enabled: true,
+            })
+            .unwrap();
+        let mut s_multi = Session::new(cfg.clone());
+        for ch in "wf".chars() {
+            s_multi.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let snap_m = s_multi.snapshot(&engine);
+        let idx_custom = snap_m
+            .candidates
+            .iter()
+            .position(|c| c.text == "代码库")
+            .expect("custom phrase candidate")
+            + 1;
+        assert!(idx_custom >= 2, "must be non-Top-1 so active override records habit undo ops");
+        s_multi.handle_key(&engine, KeyAction::SelectCandidate { index: idx_custom });
+        let delta_after_commit = engine
+            .store
+            .query_span_delta_with_half_life_ticks(None, "wf", "代码库", cfg.habit_half_life_ticks);
+        assert!(delta_after_commit > 0.0);
+
+        // Single mid-span Backspace (`"代码库"` -> `"代码"`): MUST revert habit delta AND disarm PendingRetype!
+        let bs1 = s_multi.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(bs1.committed_history, "代码");
+        let delta_after_mid_bs = engine
+            .store
+            .query_span_delta_with_half_life_ticks(None, "wf", "代码库", cfg.habit_half_life_ticks);
+        assert!(
+            delta_after_mid_bs.abs() < 1e-6,
+            "mid-span Backspace of multi-char span must revert undo ops cleanly, got {delta_after_mid_bs}"
+        );
+        assert!(
+            s_multi.pending_retype.is_none(),
+            "mid-span Backspace must disarm PendingRetype"
+        );
+
+        // 2. When BOTH `PendingRetype` and `cand_idx > 0` trigger on the same commit,
+        //    `paired_correction` MUST be recorded once (same delta as a single `cand_idx > 0` pick)!
+        let engine_single = Engine::from_parts(yaml, "", "").unwrap();
+        let engine_retype = Engine::from_parts(yaml, "", "").unwrap();
+
+        let mut s_once = Session::new(cfg.clone());
+        for ch in "wf".chars() {
+            s_once.handle_key(&engine_single, KeyAction::Char { ch });
+        }
+        s_once.handle_key(&engine_single, KeyAction::SelectCandidate { index: 2 });
+        let expected_pen = engine_single
+            .store
+            .paired_correction_delta_with_half_life_ticks("wf", "写", cfg.habit_half_life_ticks);
+
+        let mut s_ret = Session::new(cfg.clone());
+        for ch in "wf".chars() {
+            s_ret.handle_key(&engine_retype, KeyAction::Char { ch });
+        }
+        s_ret.handle_key(&engine_retype, KeyAction::Space); // commits `"写"`
+        s_ret.handle_key(&engine_retype, KeyAction::Backspace); // arms `PendingRetype` for `"wf" -> "写"`
+        for ch in "wf".chars() {
+            s_ret.handle_key(&engine_retype, KeyAction::Char { ch });
+        }
+        s_ret.handle_key(&engine_retype, KeyAction::SelectCandidate { index: 2 }); // BOTH PendingRetype AND cand_idx > 0!
+        let actual_pen = engine_retype
+            .store
+            .paired_correction_delta_with_half_life_ticks("wf", "写", cfg.habit_half_life_ticks);
+        assert!(
+            (actual_pen - expected_pen).abs() < 1e-6,
+            "must not double-record paired_correction when PendingRetype + cand_idx > 0 overlap: actual={actual_pen}, expected={expected_pen}"
+        );
+    }
+
+    #[test]
+    fn test_r3_p1_1_capspan_non_tech_resolution_eng_tail_and_fast_seq_parity() {
+        let yaml = "\
+...
+写\t500000\twf
+些\t100000\twf
+个\t500000\tjg
+用\t500000\tty
+上\t500000\tyf
+里\t500000\twb
+面\t500000\tsg
+";
+        let en = "\
+github\tGitHub\t-5.05\t1
+rust\tRust\t-5.10\t1
+obsidian\tObsidian\t-8.50\t0
+google\tgoogle\t-6.20\t0
+";
+        let engine = Engine::from_parts(yaml, en, "").expect("r3 p1_1 engine");
+
+        let type_seq = |seq: &str| {
+            let mut s = Session::new(DecodeConfig::default());
+            let mut last = s.snapshot(&engine);
+            for ch in seq.chars() {
+                last = s.handle_key(&engine, KeyAction::Char { ch });
+            }
+            (s, last)
+        };
+
+        // 1. Non-tech capitalized lexicon entry (`Obsidian`) + ZH + `'foo'` -> VerbatimSpan!
+        let (s_obs_verb, snap_obs_verb) = type_seq("Obsidianwbsg'foo'");
+        assert_eq!(snap_obs_verb.candidates[0].text, "Obsidian 里面 foo");
+        assert!(matches!(
+            s_obs_verb.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap { explicit_close: false, .. },
+                LatticeSegment::Verbatim { raw, is_open: false }
+            ] if raw == "foo"
+        ));
+
+        // 2. Non-tech lowercase >= 5-letter lexicon entry (`google`) + ZH + `'foo'` -> VerbatimSpan!
+        let (s_google_verb, snap_google_verb) = type_seq("Googlewfjgtyyf'foo'");
+        assert_eq!(snap_google_verb.candidates[0].text, "Google 写个用上 foo");
+        assert!(matches!(
+            s_google_verb.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap { explicit_close: false, .. },
+                LatticeSegment::Verbatim { raw, is_open: false }
+            ] if raw == "foo"
+        ));
+
+        // 3. Non-tech (`Obsidian`) + ZH + second CamelCase `MyClass` -> new CapStart!
+        let (s_obs_cls, snap_obs_cls) = type_seq("ObsidianwbsgMyClass");
+        assert_eq!(snap_obs_cls.candidates[0].text, "Obsidian 里面 MyClass");
+        assert!(matches!(
+            s_obs_cls.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap { raw: c1, explicit_close: false },
+                LatticeSegment::Cap { raw: c2, explicit_close: false }
+            ] if c1 == "Obsidianwbsg" && c2 == "MyClass"
+        ));
+
+        // 4. `EngAuto` inside tail (`GitHubyfrust`) counts as resolved tail for `'foo'` & `PR`!
+        let (s_gh_rust_verb, snap_gh_rust_verb) = type_seq("GitHubyfrust'foo'");
+        assert_eq!(snap_gh_rust_verb.candidates[0].text, "GitHub 上 Rustfoo");
+        assert!(matches!(
+            s_gh_rust_verb.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap { raw: c1, explicit_close: false },
+                LatticeSegment::Verbatim { raw: v, is_open: false }
+            ] if c1 == "GitHubyfrust" && v == "foo"
+        ));
+
+        let (s_gh_rust_pr, snap_gh_rust_pr) = type_seq("GitHubyfrustPR");
+        assert_eq!(snap_gh_rust_pr.candidates[0].text, "GitHub 上 RustPR");
+        assert!(matches!(
+            s_gh_rust_pr.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap { raw: c1, explicit_close: false },
+                LatticeSegment::Cap { raw: c2, explicit_close: false }
+            ] if c1 == "GitHubyfrust" && c2 == "PR"
+        ));
+
+        // 5. `handle_sequence_fast` 100% parity with per-key `handle_key`!
+        for seq in ["GitHubwbsg'foo'", "GitHubwfMyClass", "GitHubwf;jg"] {
+            let (_, snap_key) = type_seq(seq);
+            let mut s_fast = Session::new(DecodeConfig::default());
+            let snap_fast = s_fast.handle_sequence_fast(&engine, seq);
+            assert_eq!(
+                snap_fast.candidates[0].text, snap_key.candidates[0].text,
+                "handle_sequence_fast text mismatch for {seq}"
+            );
+            assert_eq!(
+                snap_fast.raw_display, snap_key.raw_display,
+                "handle_sequence_fast raw_display mismatch for {seq}"
+            );
+            assert_eq!(
+                snap_fast.mode, snap_key.mode,
+                "handle_sequence_fast mode mismatch for {seq}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r3_p1_2_tail_ident_zero_and_out_of_range_digit_guard() {
+        let yaml = "...\n第\t500000\tux\n";
+        let en = "github\tGitHub\t-5.05\t1\n";
+        let engine = Engine::from_parts(yaml, en, "").expect("r3 p1_2 engine");
+
+        // 1. `"GitHub'2"` (out-of-range digit after closed `Cap'`): must NOT shred into `"G'itHub2"`!
+        let mut s1 = Session::new(DecodeConfig::default());
+        for ch in "GitHub'2".chars() {
+            s1.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let snap1 = s1.snapshot(&engine);
+        assert_eq!(snap1.raw_display, "GitHub'2");
+        assert_eq!(snap1.candidates[0].text, "GitHub2");
+        assert!(matches!(
+            s1.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Cap {
+                    raw,
+                    explicit_close: true
+                },
+                LatticeSegment::Ident { raw: digit }
+            ] if raw == "GitHub" && digit == "2"
+        ));
+        let commit1 = s1.handle_key(&engine, KeyAction::Space);
+        assert_eq!(commit1.committed.as_deref(), Some("GitHub2"));
+
+        // 2. `"ux0"` (`'0'` after Chinese `Dual`): must keep `"第"` + `"0"`, NOT steal `"ux"` into `"ux0"`!
+        let mut s2 = Session::new(DecodeConfig::default());
+        for ch in "ux0".chars() {
+            s2.handle_key(&engine, KeyAction::Char { ch });
+        }
+        let snap2 = s2.snapshot(&engine);
+        assert_eq!(snap2.candidates[0].text, "第 0");
+        assert!(matches!(
+            s2.parsed_segments().as_slice(),
+            [
+                LatticeSegment::Dual { keys, .. },
+                LatticeSegment::Ident { raw: digit }
+            ] if keys == "ux" && digit == "0"
+        ));
     }
 }

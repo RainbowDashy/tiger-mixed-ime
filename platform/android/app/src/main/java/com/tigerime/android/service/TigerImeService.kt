@@ -777,7 +777,7 @@ class TigerImeService : InputMethodService() {
 
         var sid = packageSessions[pkg] ?: 0L
         if (sid == 0L || TigerEngineManager.getSessionConfig(sid) == null) {
-            sid = TigerEngineManager.createSession(pkg)
+            sid = TigerEngineManager.createSession()
             if (sid != 0L) {
                 packageSessions[pkg] = sid
                 if (packageSessions.size > 16) {
@@ -800,9 +800,7 @@ class TigerImeService : InputMethodService() {
             }.getOrNull() ?: TigerEngineManager.getSessionConfig(sid)
 
             if (baseCfg != null) {
-                val isDevApp = isDeveloperPackage(pkg)
                 val targetCfg = baseCfg.copy(
-                    appProfile = if (isDevApp) "developer" else baseCfg.appProfile,
                     enableUserLearning = baseCfg.enableUserLearning && !isIncognitoNoLearn,
                 )
                 lastSnapshot = TigerEngineManager.setSessionConfig(sid, targetCfg)
@@ -810,16 +808,6 @@ class TigerImeService : InputMethodService() {
             }
         }
         updateSpacebarHint()
-    }
-
-    private fun isDeveloperPackage(pkg: String): Boolean {
-        val lower = pkg.lowercase()
-        return lower.contains("termux") ||
-            lower.contains("connectbot") ||
-            lower.contains("juicessh") ||
-            lower.contains("acode") ||
-            lower.contains("spck") ||
-            lower.contains("git")
     }
 
     private fun syncHostLeftContext() {

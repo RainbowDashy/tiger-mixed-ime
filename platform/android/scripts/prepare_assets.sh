@@ -42,10 +42,14 @@ if [ ! -s "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
     dict-compile --data-dir "$DATA_DIR" --out "$ENGINE_ASSETS_DIR/core.tigerdict"
 fi
 
-# 2. Copy companion TSVs + settings.html
+# 2. Copy companion TSVs, opt-in domain packs, and settings.html
 cp "$DATA_DIR/tiger_roots.tsv" "$ENGINE_ASSETS_DIR/tiger_roots.tsv"
 cp "$DATA_DIR/quick_symbols.tsv" "$ENGINE_ASSETS_DIR/quick_symbols.tsv"
 cp "$DATA_DIR/pinyin_lookup.tsv" "$ENGINE_ASSETS_DIR/pinyin_lookup.tsv"
+rm -rf "$ENGINE_ASSETS_DIR/packs"
+if [ -d "$DATA_DIR/packs" ]; then
+  cp -R "$DATA_DIR/packs" "$ENGINE_ASSETS_DIR/packs"
+fi
 cp "$ROOT_DIR/crates/tiger-server/static/settings.html" "$ASSETS_DIR/settings.html"
 
 # 3. Resolve & bundle offline TGRLM04 + Tiger-Qwen-BPE-8L models (unless TIGER_ANDROID_LITE=1)
@@ -98,24 +102,27 @@ import hashlib, json, os, sys
 engine_dir = sys.argv[1]
 files = []
 fingerprint = hashlib.sha256()
-for name in sorted(os.listdir(engine_dir)):
-    if name == "manifest.json" or name.startswith("."):
-        continue
-    path = os.path.join(engine_dir, name)
-    if not os.path.isfile(path):
-        continue
-    size = os.path.getsize(path)
-    # Hash header + tail + size for instant deterministic stamp across 85 MB assets
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        head = f.read(65536)
-        h.update(head)
-        if size > 65536:
-            f.seek(max(0, size - 65536))
-            h.update(f.read(65536))
-    digest = h.hexdigest()[:16]
-    fingerprint.update(f"{name}:{size}:{digest}\n".encode())
-    files.append({"name": name, "size": size, "stamp": digest})
+for root, dirs, filenames in os.walk(engine_dir):
+    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+    for fname in sorted(filenames):
+        if fname.startswith("."):
+            continue
+        path = os.path.join(root, fname)
+        rel = os.path.relpath(path, engine_dir).replace(os.sep, "/")
+        if rel == "manifest.json":
+            continue
+        size = os.path.getsize(path)
+        # Hash header + tail + size for instant deterministic stamp across 85 MB assets
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            head = f.read(65536)
+            h.update(head)
+            if size > 65536:
+                f.seek(max(0, size - 65536))
+                h.update(f.read(65536))
+        digest = h.hexdigest()[:16]
+        fingerprint.update(f"{rel}:{size}:{digest}\n".encode())
+        files.append({"name": rel, "size": size, "stamp": digest})
 
 manifest = {
     "bundle_stamp": fingerprint.hexdigest()[:24],

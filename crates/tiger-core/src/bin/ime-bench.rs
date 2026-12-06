@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tiger_core::{AsyncEngineHost, Engine, Session};
-use tiger_types::{DecodeConfig, KeyAction};
+use tiger_types::{DecodeConfig, InputMode, KeyAction};
 
 #[derive(Debug, Clone)]
 struct BenchArgs {
@@ -196,6 +196,9 @@ struct StressReport {
     total_actions: usize,
     elapsed_ms: f64,
     actions_per_sec: f64,
+    prefix_reuse_eligible: usize,
+    prefix_reuse_hits: usize,
+    prefix_reuse_hit_rate: f64,
     rss_before_kb: Option<u64>,
     rss_after_kb: Option<u64>,
 }
@@ -231,6 +234,7 @@ struct BenchReport {
     latency_by_buffer_len: Vec<BucketLatency>,
     async_host: AsyncHostReport,
     stress: StressReport,
+    stress_with_learning: StressReport,
 }
 
 fn current_rss_kb() -> Option<u64> {
@@ -528,7 +532,7 @@ fn run_async_host_latency(
     iters: usize,
 ) -> AsyncHostReport {
     let host = AsyncEngineHost::new(engine);
-    let sid = host.create_session(None, cfg.clone());
+    let sid = host.create_session(cfg.clone());
 
     for _ in 0..warmup {
         for case in cases {
@@ -582,41 +586,96 @@ fn run_stress(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, iters: us
     let rss_before_kb = current_rss_kb();
     let mut session = Session::new(cfg.clone());
     let mut total_actions = 0usize;
+    let mut prefix_reuse_eligible = 0usize;
+    let mut prefix_reuse_hits = 0usize;
     let start = Instant::now();
 
+    let mut observe_step =
+        |sess: &Session, prev_mode: InputMode, prev_keys: usize, snap: &tiger_types::SessionSnapshot| {
+            let cur_keys = snap.active_key_count;
+            let stem2_boundary = cfg.enable_1jian_stem2 && ((prev_keys == 2) != (cur_keys == 2));
+            if snap.committed.is_none()
+                && prev_mode == InputMode::DualTrack
+                && snap.mode == InputMode::DualTrack
+                && prev_keys >= 2
+                && cur_keys >= 2
+                && !stem2_boundary
+            {
+                prefix_reuse_eligible += 1;
+                if sess.last_prefix_reused_keys() > 0 {
+                    prefix_reuse_hits += 1;
+                }
+            }
+        };
+
     for _ in 0..iters {
-        for case in cases {
+        for (case_idx, case) in cases.iter().enumerate() {
             let chars: Vec<char> = case.keystrokes.chars().collect();
             let mid = chars.len() / 2;
+            let mut prev_mode = InputMode::Idle;
+            let mut prev_keys = 0usize;
+
             for &ch in &chars[..mid] {
-                let _ = session.handle_key(engine, char_to_action(ch));
+                let snap = session.handle_key(engine, char_to_action(ch));
+                observe_step(&session, prev_mode, prev_keys, &snap);
+                prev_mode = snap.mode;
+                prev_keys = snap.active_key_count;
                 total_actions += 1;
             }
             // Simulate realistic mid-sentence typo + 2 backspaces + retype
-            let _ = session.handle_key(engine, KeyAction::Char { ch: 'q' });
-            let _ = session.handle_key(engine, KeyAction::Char { ch: 'z' });
-            let _ = session.handle_key(engine, KeyAction::Backspace);
-            let _ = session.handle_key(engine, KeyAction::Backspace);
-            total_actions += 4;
-
-            for &ch in &chars[mid..] {
-                let _ = session.handle_key(engine, char_to_action(ch));
+            for act in [
+                KeyAction::Char { ch: 'q' },
+                KeyAction::Char { ch: 'z' },
+                KeyAction::Backspace,
+                KeyAction::Backspace,
+            ] {
+                let snap = session.handle_key(engine, act);
+                observe_step(&session, prev_mode, prev_keys, &snap);
+                prev_mode = snap.mode;
+                prev_keys = snap.active_key_count;
                 total_actions += 1;
             }
-            let _ = session.handle_key(engine, KeyAction::Space);
+
+            for &ch in &chars[mid..] {
+                let snap = session.handle_key(engine, char_to_action(ch));
+                observe_step(&session, prev_mode, prev_keys, &snap);
+                prev_mode = snap.mode;
+                prev_keys = snap.active_key_count;
+                total_actions += 1;
+            }
+            // Exercise active #2 candidate selection periodically when learning is enabled
+            // so `store.revision()` advances on real user overrides during the edit trace.
+            let commit_act = if cfg.enable_user_learning && case_idx % 8 == 7 && prev_keys >= 4 {
+                KeyAction::SelectCandidate { index: 2 }
+            } else {
+                KeyAction::Space
+            };
+            let snap = session.handle_key(engine, commit_act);
             total_actions += 1;
+            if snap.active_key_count > 0 {
+                let _ = session.handle_key(engine, KeyAction::Space);
+                total_actions += 1;
+            }
         }
         session.reset(true, engine);
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let actions_per_sec = total_actions as f64 / (elapsed_ms / 1000.0).max(1e-9);
+    let prefix_reuse_hit_rate = if prefix_reuse_eligible > 0 {
+        prefix_reuse_hits as f64 / prefix_reuse_eligible as f64
+    } else {
+        1.0
+    };
     let rss_after_kb = current_rss_kb();
 
     StressReport {
         total_actions,
         elapsed_ms,
         actions_per_sec,
+        prefix_reuse_eligible,
+        prefix_reuse_hits,
+        prefix_reuse_hit_rate,
         rss_before_kb,
         rss_after_kb,
     }
@@ -744,6 +803,12 @@ fn print_human_report(r: &BenchReport) {
         "Actions      : {} in {:.1} ms ({:.0} actions/sec)",
         st.total_actions, st.elapsed_ms, st.actions_per_sec
     );
+    println!(
+        "PrefixReuse  : {}/{} ({:.2}%)",
+        st.prefix_reuse_hits,
+        st.prefix_reuse_eligible,
+        st.prefix_reuse_hit_rate * 100.0
+    );
     if let (Some(before), Some(after)) = (st.rss_before_kb, st.rss_after_kb) {
         let delta_kb = after as i64 - before as i64;
         println!(
@@ -753,6 +818,19 @@ fn print_human_report(r: &BenchReport) {
             delta_kb
         );
     }
+
+    println!("\n--- 3b. Edit-Trace Stress (enable_user_learning = true) ---");
+    let stl = &r.stress_with_learning;
+    println!(
+        "Actions      : {} in {:.1} ms ({:.0} actions/sec)",
+        stl.total_actions, stl.elapsed_ms, stl.actions_per_sec
+    );
+    println!(
+        "PrefixReuse  : {}/{} ({:.2}%)",
+        stl.prefix_reuse_hits,
+        stl.prefix_reuse_eligible,
+        stl.prefix_reuse_hit_rate * 100.0
+    );
 }
 
 fn main() {
@@ -765,10 +843,13 @@ fn main() {
         }
     };
 
+    let temp_user_dir = env::temp_dir().join(format!("tiger_ime_bench_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_user_dir);
     let t_load = Instant::now();
-    let engine = match Engine::load_from_dir(&args.data_dir) {
+    let engine = match Engine::load_from_dir_with_user_dir(&args.data_dir, Some(&temp_user_dir)) {
         Ok(e) => e,
         Err(e) => {
+            let _ = fs::remove_dir_all(&temp_user_dir);
             eprintln!("failed to load engine from {}: {e}", args.data_dir.display());
             std::process::exit(1);
         }
@@ -803,6 +884,17 @@ fn main() {
     let async_host =
         run_async_host_latency(Arc::clone(&engine), &cases, &cfg, args.warmup, args.iters);
     let stress = run_stress(&engine, &cases, &cfg, args.iters);
+    let stress_with_learning = if args.with_learning {
+        let _ = engine.clear_user_habits(false, false);
+        run_stress(&engine, &cases, &cfg, args.iters)
+    } else {
+        let mut learn_cfg = cfg.clone();
+        learn_cfg.enable_user_learning = true;
+        let out = run_stress(&engine, &cases, &learn_cfg, args.iters);
+        let _ = engine.clear_user_habits(false, false);
+        out
+    };
+    let _ = fs::remove_dir_all(&temp_user_dir);
 
     let report = BenchReport {
         cold_start_ms,
@@ -825,6 +917,7 @@ fn main() {
         latency_by_buffer_len,
         async_host,
         stress,
+        stress_with_learning,
     };
 
     if args.json_output {

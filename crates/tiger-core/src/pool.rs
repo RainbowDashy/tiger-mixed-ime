@@ -217,9 +217,9 @@ impl SessionPool {
         self.tick
     }
 
-    /// Create a new `Session` bound to `app_id`, evicting the least-recently-used session if
+    /// Create a new `Session`, evicting the least-recently-used session if
     /// `MAX_ACTIVE_SESSIONS` has been reached.
-    pub fn create_session(&mut self, app_id: Option<String>, config: DecodeConfig) -> u64 {
+    pub fn create_session(&mut self, config: DecodeConfig) -> u64 {
         if self.sessions.len() >= MAX_ACTIVE_SESSIONS {
             if let Some((&lru_id, _)) = self
                 .sessions
@@ -236,7 +236,7 @@ impl SessionPool {
         self.sessions.insert(
             id,
             SessionSlot {
-                session: Session::with_app_id(config, app_id),
+                session: Session::new(config),
                 last_used_tick: now,
             },
         );
@@ -339,10 +339,11 @@ mod async_host {
     use super::*;
 
     struct SessionEntry {
-    session: Mutex<Session>,
-    gen_seq: Arc<AtomicU64>,
-    last_used_tick: AtomicU64,
-}
+        session: Mutex<Session>,
+        gen_seq: Arc<AtomicU64>,
+        last_polled_gen: AtomicU64,
+        last_used_tick: AtomicU64,
+    }
 
 struct SessionDirectory {
     next_session_id: u64,
@@ -364,11 +365,7 @@ impl SessionDirectory {
         self.tick
     }
 
-    fn create(
-        &mut self,
-        app_id: Option<String>,
-        config: DecodeConfig,
-    ) -> (u64, Option<(u64, Arc<SessionEntry>)>) {
+    fn create(&mut self, config: DecodeConfig) -> (u64, Option<(u64, Arc<SessionEntry>)>) {
         let mut evicted = None;
         if self.entries.len() >= MAX_ACTIVE_SESSIONS {
             if let Some(lru_id) = self
@@ -389,8 +386,9 @@ impl SessionDirectory {
         self.entries.insert(
             id,
             Arc::new(SessionEntry {
-                session: Mutex::new(Session::with_app_id(config, app_id)),
+                session: Mutex::new(Session::new(config)),
                 gen_seq: Arc::new(AtomicU64::new(0)),
+                last_polled_gen: AtomicU64::new(0),
                 last_used_tick: AtomicU64::new(now),
             }),
         );
@@ -497,6 +495,9 @@ impl AsyncEngineHost {
         data_dir: Option<PathBuf>,
         user_dir: Option<PathBuf>,
     ) -> Self {
+        if !default_config.enabled_packs.is_empty() {
+            engine.set_enabled_packs(&default_config.enabled_packs);
+        }
         let shared = Arc::new(AsyncWorkerShared {
             engine: RwLock::new(engine),
             default_config: RwLock::new(default_config),
@@ -543,9 +544,11 @@ impl AsyncEngineHost {
         *write_unpoison(&self.shared.default_config) = config.clone();
 
         let engine = self.engine();
+        engine.set_enabled_packs(&config.enabled_packs);
         let entries = lock_unpoison(&self.shared.sessions).all_entries();
         for (session_id, entry) in entries {
             let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            entry.last_polled_gen.store(my_gen, Ordering::Release);
             self.clear_stale_async_state(session_id, my_gen);
             let mut session = lock_unpoison(&entry.session);
             let _ = session.set_config(&engine, config.clone());
@@ -556,13 +559,23 @@ impl AsyncEngineHost {
     /// Hot-reload dictionaries, 5-gram/neural models (including `<user_dir>/models/`), user store,
     /// and `<user_dir>/config.json` without dropping active sessions or blocking typing during I/O.
     pub fn reload_engine(&self) -> Result<EngineStats, String> {
+        self.engine().flush_user_store();
         let Some(data_dir) = self.shared.data_dir.as_deref() else {
             return Err("Cannot reload an in-memory Engine without a configured data_dir".to_string());
         };
         let user_dir = self.shared.user_dir.as_deref();
         let new_engine = Arc::new(Engine::load_from_dir_with_user_dir(data_dir, user_dir)?);
+        let new_config = user_dir
+            .filter(|udir| udir.join("config.json").is_file())
+            .map(load_persisted_config);
+        let active_packs = new_config
+            .as_ref()
+            .map(|c| c.enabled_packs.clone())
+            .unwrap_or_else(|| self.default_config().enabled_packs);
+        if !active_packs.is_empty() {
+            new_engine.set_enabled_packs(&active_packs);
+        }
         let new_stats = new_engine.stats();
-        let new_config = user_dir.map(load_persisted_config);
 
         *write_unpoison(&self.shared.engine) = Arc::clone(&new_engine);
         if let Some(cfg) = &new_config {
@@ -572,10 +585,13 @@ impl AsyncEngineHost {
         let entries = lock_unpoison(&self.shared.sessions).all_entries();
         for (session_id, entry) in entries {
             let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            entry.last_polled_gen.store(my_gen, Ordering::Release);
             self.clear_stale_async_state(session_id, my_gen);
+            let mut session = lock_unpoison(&entry.session);
             if let Some(cfg) = &new_config {
-                let mut session = lock_unpoison(&entry.session);
                 let _ = session.set_config(&new_engine, cfg.clone());
+            } else {
+                session.invalidate_decode_cache();
             }
         }
         Ok(new_stats)
@@ -611,14 +627,14 @@ impl AsyncEngineHost {
         }
     }
 
-    /// Create a new LRU-managed session bound to `app_id` using the current global `default_config()`.
-    pub fn create_session_default(&self, app_id: Option<String>) -> u64 {
-        self.create_session(app_id, self.default_config())
+    /// Create a new LRU-managed session using the current global `default_config()`.
+    pub fn create_session_default(&self) -> u64 {
+        self.create_session(self.default_config())
     }
 
-    /// Create a new LRU-managed session bound to `app_id`, preempting any evicted session.
-    pub fn create_session(&self, app_id: Option<String>, config: DecodeConfig) -> u64 {
-        let (id, evicted) = lock_unpoison(&self.shared.sessions).create(app_id, config);
+    /// Create a new LRU-managed session, preempting any evicted session.
+    pub fn create_session(&self, config: DecodeConfig) -> u64 {
+        let (id, evicted) = lock_unpoison(&self.shared.sessions).create(config);
         if let Some((evicted_id, evicted_entry)) = evicted {
             evicted_entry.gen_seq.fetch_add(1, Ordering::AcqRel);
             self.purge_session_async_state(evicted_id);
@@ -656,6 +672,7 @@ impl AsyncEngineHost {
             return false;
         };
         let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        entry.last_polled_gen.store(my_gen, Ordering::Release);
         self.clear_stale_async_state(session_id, my_gen);
         let mut session = lock_unpoison(&entry.session);
         session.sync_context(surrounding_left);
@@ -688,6 +705,7 @@ impl AsyncEngineHost {
     pub fn set_config(&self, session_id: u64, config: DecodeConfig) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
         let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        entry.last_polled_gen.store(my_gen, Ordering::Release);
         self.clear_stale_async_state(session_id, my_gen);
         let engine = self.engine();
         let mut session = lock_unpoison(&entry.session);
@@ -698,6 +716,7 @@ impl AsyncEngineHost {
     pub fn reset_session(&self, session_id: u64, clear_history: bool) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
         let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        entry.last_polled_gen.store(my_gen, Ordering::Release);
         self.clear_stale_async_state(session_id, my_gen);
         let engine = self.engine();
         let mut session = lock_unpoison(&entry.session);
@@ -734,19 +753,24 @@ impl AsyncEngineHost {
             ));
         }
 
-        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let prev_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel);
+        let my_gen = prev_gen + 1;
+        let client_saw_stage1_only = entry.last_polled_gen.load(Ordering::Acquire) < prev_gen;
         self.clear_stale_async_state(session_id, my_gen);
         let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
         let cancel_token = Some(NeuralCancelToken::new(&entry.gen_seq, my_gen));
         let mut session = lock_unpoison(&entry.session);
-        Some(session.process_key_with_options(
+        let snap = session.process_key_with_displayed_stage1_options(
             &engine,
             action,
             false,
             live_arc.as_deref(),
             cancel_token,
             false,
-        ))
+            client_saw_stage1_only,
+        );
+        entry.last_polled_gen.store(my_gen, Ordering::Release);
+        Some(snap)
     }
 
     /// Two-phase fast keystroke dispatch:
@@ -755,7 +779,8 @@ impl AsyncEngineHost {
     ///   returns Stage-1 candidates immediately (`neural_pending == true`), and schedules a
     ///   latest-wins background Stage-2 refinement job for `(session_id, my_gen)`.
     /// - On commit actions (`Space`, candidate selection, punctuation commit), always runs full
-    ///   Stage-2 synchronously so committed text preserves full neural accuracy (`neural_pending == false`).
+    ///   Stage-2 synchronously so committed text preserves full neural accuracy (`neural_pending == false`),
+    ///   with WYSIWYG surface pinning on `SelectCandidate` when `last_polled_gen < prev_gen`.
     pub fn process_key_fast(
         &self,
         session_id: u64,
@@ -776,32 +801,39 @@ impl AsyncEngineHost {
             ));
         }
 
-        let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let prev_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel);
+        let my_gen = prev_gen + 1;
+        let client_saw_stage1_only = entry.last_polled_gen.load(Ordering::Acquire) < prev_gen;
         self.clear_stale_async_state(session_id, my_gen);
         let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
         let cancel_token = Some(NeuralCancelToken::new(&entry.gen_seq, my_gen));
         let snapshot = {
             let mut session = lock_unpoison(&entry.session);
-            session.process_key_with_options(
+            session.process_key_with_displayed_stage1_options(
                 &engine,
                 action,
                 false,
                 live_arc.as_deref(),
                 cancel_token,
                 true,
+                client_saw_stage1_only,
             )
         };
 
-        if snapshot.neural_pending && entry.gen_seq.load(Ordering::Acquire) == my_gen {
-            let (lock, cvar) = &self.shared.queue;
-            let mut q = lock_unpoison(lock);
-            if !q.shutdown
-                && entry.gen_seq.load(Ordering::Acquire) == my_gen
-                && q.pending.get(&session_id).copied().unwrap_or(0) < my_gen
-            {
-                q.pending.insert(session_id, my_gen);
-                cvar.notify_one();
+        if snapshot.neural_pending {
+            if entry.gen_seq.load(Ordering::Acquire) == my_gen {
+                let (lock, cvar) = &self.shared.queue;
+                let mut q = lock_unpoison(lock);
+                if !q.shutdown
+                    && entry.gen_seq.load(Ordering::Acquire) == my_gen
+                    && q.pending.get(&session_id).copied().unwrap_or(0) < my_gen
+                {
+                    q.pending.insert(session_id, my_gen);
+                    cvar.notify_one();
+                }
             }
+        } else {
+            entry.last_polled_gen.store(my_gen, Ordering::Release);
         }
 
         Some(snapshot)
@@ -822,17 +854,25 @@ impl AsyncEngineHost {
     pub fn poll_refined(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get(session_id)?;
         let cur_gen = entry.gen_seq.load(Ordering::Acquire);
-        let mut ready = lock_unpoison(&self.shared.refined_ready);
-        let (snap_gen, snap_rev) = match ready.get(&session_id) {
-            Some((g, s)) => (*g, s.revision),
-            None => return None,
+        let out = {
+            let mut ready = lock_unpoison(&self.shared.refined_ready);
+            let (snap_gen, snap_rev) = match ready.get(&session_id) {
+                Some((g, s)) => (*g, s.revision),
+                None => return None,
+            };
+            if snap_gen != cur_gen {
+                ready.remove(&session_id);
+                return None;
+            }
+            if after_revision == 0 || snap_rev >= after_revision {
+                ready.remove(&session_id)
+            } else {
+                None
+            }
         };
-        if snap_gen != cur_gen {
-            ready.remove(&session_id);
-            return None;
-        }
-        if after_revision == 0 || snap_rev >= after_revision {
-            ready.remove(&session_id).map(|(_, snap)| snap)
+        if let Some((snap_gen, snap)) = out {
+            entry.last_polled_gen.store(snap_gen, Ordering::Release);
+            Some(snap)
         } else {
             None
         }
@@ -975,7 +1015,6 @@ fn is_ascii_ident_char(c: char) -> bool {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-    use tiger_types::AppProfile;
 
     use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
     use crate::neural::TinyTransformerLm;
@@ -1037,9 +1076,8 @@ B\t写仅\t-2.4\n\
     fn test_async_engine_host_burst_preemption_and_poll_refined() {
         let host = AsyncEngineHost::new(neural_flip_engine());
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
-        let sid = host.create_session(Some("com.test.async".to_string()), cfg);
+        let sid = host.create_session(cfg);
 
         // Rapid burst of fast preedit edits (`wfjr`): every step returns Stage-1 immediately
         // with `neural_pending == true`, preempting stale intermediate background jobs.
@@ -1091,9 +1129,8 @@ B\t写仅\t-2.4\n\
     fn test_async_engine_host_space_commit_immediately_after_fast_preedit() {
         let host = AsyncEngineHost::new(neural_flip_engine());
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
-        let sid = host.create_session(None, cfg);
+        let sid = host.create_session(cfg);
 
         // Rapid fast typing (`jr`) -> Stage-1 shows "人" (`neural_pending == true`).
         let _ = host
@@ -1126,10 +1163,9 @@ B\t写仅\t-2.4\n\
         for _ in 0..5 {
             let host = AsyncEngineHost::new(Arc::clone(&engine));
             let mut cfg = DecodeConfig::default();
-            cfg.app_profile = AppProfile::General;
             cfg.enable_user_learning = false;
             for _ in 0..4 {
-                let sid = host.create_session(None, cfg.clone());
+                let sid = host.create_session(cfg.clone());
                 for ch in ['w', 'f', 'j', 'r'] {
                     let _ = host.process_key_fast(sid, KeyAction::Char { ch }, false);
                 }
@@ -1158,7 +1194,7 @@ B\t写仅\t-2.4\n\
         {
             let host =
                 AsyncEngineHost::from_dirs(tmp_data.clone(), Some(tmp_user.clone())).expect("load");
-            let sid = host.create_session_default(Some("notepad.exe".to_string()));
+            let sid = host.create_session_default();
             assert!(!host.get_config(sid).unwrap().enable_1jian_stem2);
 
             let mut updated = host.default_config();
@@ -1183,7 +1219,7 @@ B\t写仅\t-2.4\n\
             AsyncEngineHost::from_dirs(tmp_data, Some(tmp_user)).expect("reload fresh host");
         assert!(host2.default_config().enable_1jian_stem2);
         assert_eq!(host2.default_config().page_size, 5);
-        let sid2 = host2.create_session_default(None);
+        let sid2 = host2.create_session_default();
         assert_eq!(host2.get_config(sid2).unwrap().page_size, 5);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -1202,9 +1238,8 @@ B\t写仅\t-2.4\n\
         })));
 
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
-        let sid = host.create_session(Some("com.tigerime.android".to_string()), cfg);
+        let sid = host.create_session(cfg);
 
         let mut last_rev = 0;
         for ch in ['w', 'f', 'j', 'r'] {
@@ -1227,5 +1262,262 @@ B\t写仅\t-2.4\n\
         assert_eq!(cb_sid, sid);
         assert_eq!(cb_rev, last_rev);
         assert_eq!(top1, "写仅");
+    }
+
+    #[test]
+    fn test_async_engine_host_select_candidate_wysiwyg_pinning_and_zero_spurious_habit() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        let sid = host.create_session(cfg);
+
+        // 1. Rapid fast preedit `wfjr`: Stage-1 shows [#1: "写人", #2: "写仅"], while Stage-2 flips
+        // to [#1: "写仅", #2: "写人"]. Without calling `poll_refined` (`last_polled_gen < prev_gen`),
+        // clicking `SelectCandidate { index: 2 }` MUST commit "写仅" (WYSIWYG!) AND write ZERO
+        // spurious override habits because Stage-2 already ranked "写仅" at #1!
+        for ch in ['w', 'f', 'j', 'r'] {
+            let _ = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap();
+        }
+        let committed_s1_2 = host
+            .process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert!(!committed_s1_2.neural_pending);
+        assert_eq!(
+            committed_s1_2.committed.as_deref(),
+            Some("写仅"),
+            "WYSIWYG pinning must commit Stage-1 #2 ('写仅') when poll_refined was not called"
+        );
+        assert_eq!(
+            host.engine().user_store_summary().habit_count,
+            0,
+            "clicking Stage-1 #2 when Stage-2 already ranked it #1 must write zero spurious override habits"
+        );
+
+        // 2. Even if the background worker already completed into `refined_ready`, as long as the
+        // client has NOT called `poll_refined`, `last_polled_gen < prev_gen` still pins Stage-1!
+        let _ = host.reset_session(sid, true).unwrap();
+        for ch in ['w', 'f', 'j', 'r'] {
+            let _ = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(25));
+        let committed_unpolled = host
+            .process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(committed_unpolled.committed.as_deref(), Some("写仅"));
+        assert_eq!(host.engine().user_store_summary().habit_count, 0);
+
+        // 3. Conversely, clicking Stage-1 #1 ("写人") without `poll_refined` commits "写人" (WYSIWYG!)
+        // AND records a contextual override because Stage-2 had "写仅" at #1!
+        let _ = host.reset_session(sid, true).unwrap();
+        for ch in ['w', 'f', 'j', 'r'] {
+            let _ = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap();
+        }
+        let committed_s1_1 = host
+            .process_key_fast(sid, KeyAction::SelectCandidate { index: 1 }, false)
+            .unwrap();
+        assert_eq!(
+            committed_s1_1.committed.as_deref(),
+            Some("写人"),
+            "WYSIWYG pinning must commit Stage-1 #1 ('写人') instead of Stage-2 #1 ('写仅')"
+        );
+        assert!(
+            host.engine().user_store_summary().habit_count > 0,
+            "explicitly picking Stage-1 #1 against Stage-2 #1 in context must record contextual habit"
+        );
+
+        // 4. When the client DOES call `poll_refined` (receiving [#1: "写仅", #2: "写人"]),
+        // `last_polled_gen` advances to `cur_gen` so `SelectCandidate { index: 2 }` selects "写人"!
+        host.engine().clear_user_habits(false, false).unwrap();
+        let _ = host.reset_session(sid, true).unwrap();
+        let mut last_rev = 0u64;
+        for ch in ['w', 'f', 'j', 'r'] {
+            last_rev = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap()
+                .revision;
+        }
+        let refined = wait_for_refined(&host, sid, last_rev);
+        assert_eq!(refined.candidates[0].text, "写仅");
+        assert_eq!(refined.candidates[1].text, "写人");
+
+        let committed_after_poll = host
+            .process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(committed_after_poll.committed.as_deref(), Some("写人"));
+    }
+
+    #[test]
+    fn test_p1_4_paging_preserves_stage2_wysiwyg_digit_routing_and_engine_rev() {
+        // 1. PageNext / PagePrev in `process_key_fast` must slice cached Stage-2 candidates
+        //    with `neural_pending == false` instead of reverting to Stage-1!
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+        cfg.page_size = 1;
+        let sid = host.create_session(cfg);
+
+        let mut last_rev = 0u64;
+        for ch in ['w', 'f', 'j', 'r'] {
+            last_rev = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap()
+                .revision;
+        }
+        let refined = wait_for_refined(&host, sid, last_rev);
+        assert_eq!(refined.candidates[0].text, "写仅");
+        assert_eq!(refined.page_index, 0);
+
+        let p1 = host
+            .process_key_fast(sid, KeyAction::PageNext, false)
+            .unwrap();
+        assert!(!p1.neural_pending, "PageNext must preserve cached Stage-2 without deferring");
+        assert_eq!(p1.page_index, 1);
+        assert_eq!(p1.candidates[0].text, "写人");
+
+        let p0 = host
+            .process_key_fast(sid, KeyAction::PagePrev, false)
+            .unwrap();
+        assert!(!p0.neural_pending, "PagePrev must preserve cached Stage-2 without deferring");
+        assert_eq!(p0.page_index, 0);
+        assert_eq!(p0.candidates[0].text, "写仅");
+
+        // 2. WYSIWYG digit routing: when Stage-1 displays ZH top-1 (`竹诉` on `rust`) and
+        //    background Stage-2 flips top-1 to EngAuto (`rust` — NOT allowed in TGRNN01, so test
+        //    directly on Session with Stage-1 ZH vs Stage-2 EngAuto/count shift):
+        //    Verify pressing `'2'` while `client_saw_stage1_only == true` still selects Stage-1 #2!
+        let host2 = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg2 = DecodeConfig::default();
+        cfg2.enable_user_learning = false;
+        cfg2.page_size = 5;
+        let sid2 = host2.create_session(cfg2);
+        for ch in ['w', 'f', 'j', 'r'] {
+            let _ = host2
+                .process_key_fast(sid2, KeyAction::Char { ch }, false)
+                .unwrap();
+        }
+        // Let background worker finish updating Stage-2 WITHOUT calling `poll_refined`!
+        thread::sleep(Duration::from_millis(25));
+        // Pressing digit `'2'` must route to WYSIWYG Stage-1 #2 ("写仅"), not append `TailIdent('2')`!
+        let digit2 = host2
+            .process_key_fast(sid2, KeyAction::Char { ch: '2' }, false)
+            .unwrap();
+        assert_eq!(
+            digit2.committed.as_deref(),
+            Some("写仅"),
+            "digit '2' under client_saw_stage1_only must select Stage-1 #2"
+        );
+        assert!(digit2.raw_display.is_empty());
+
+        // 3. `engine_revision` bumps on `set_neural` and invalidates warm Session decode cache!
+        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
+        let rev0 = engine.engine_revision();
+        let mut sess = Session::new(DecodeConfig {
+            enable_user_learning: false,
+            ..DecodeConfig::default()
+        });
+        for ch in ['w', 'f', 'j', 'r'] {
+            sess.handle_key(&engine, KeyAction::Char { ch });
+        }
+        assert_eq!(sess.snapshot(&engine).candidates[0].text, "写人");
+
+        let nn_cfg = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 20.0,
+            ..SyntheticConfig::default()
+        };
+        let bytes =
+            build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).expect("synthetic nn"));
+        assert!(engine.engine_revision() > rev0);
+        // Same warm session (without clearing cache manually) immediately sees Stage-2 ("写仅")!
+        let after_mount = sess.handle_key(&engine, KeyAction::PagePrev);
+        assert_eq!(
+            after_mount.candidates[0].text, "写仅",
+            "engine_revision bump must invalidate warm IncrementalDecodeCache immediately"
+        );
+    }
+
+    #[test]
+    fn test_r2_page_next_stage2_cache_hit_over_8_keys_and_reload_preserves_in_memory_config() {
+        // 1. Over `> 8` keys (e.g. 12 keys: `wfwfwfwfwfjr` with freeze_horizon_keys=8 so `frozen_prefix`
+        //    advances during Stage-2 refinement), `PageNext` / `PagePrev` MUST still hit cached Stage-2!
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+        cfg.page_size = 1;
+        cfg.freeze_horizon_keys = 8;
+        cfg.freeze_min_score_gap = 0.0;
+        let sid = host.create_session(cfg);
+
+        let mut last_rev = 0u64;
+        for ch in "wfwfwfwfwfjr".chars() {
+            let s = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .unwrap();
+            last_rev = s.revision;
+        }
+        let refined = wait_for_refined(&host, sid, last_rev);
+        assert!(!refined.neural_pending);
+        assert_eq!(refined.candidates[0].text, "写写写写写仅");
+        assert!(
+            refined.preedit_segments.iter().any(|seg| seg.frozen),
+            "expected frozen prefix to advance over 12 keys (horizon=8)"
+        );
+
+        let p1 = host
+            .process_key_fast(sid, KeyAction::PageNext, false)
+            .unwrap();
+        assert!(
+            !p1.neural_pending,
+            "PageNext over > 8 keys with advanced frozen_prefix must hit cached Stage-2"
+        );
+        assert_eq!(p1.page_index, 1);
+        assert_eq!(p1.candidates[0].text, "写写写写写人");
+
+        let p0 = host
+            .process_key_fast(sid, KeyAction::PagePrev, false)
+            .unwrap();
+        assert!(!p0.neural_pending);
+        assert_eq!(p0.page_index, 0);
+        assert_eq!(p0.candidates[0].text, "写写写写写仅");
+
+        // 2. `reload_engine` preserves in-memory `default_config` when `<user_dir>/config.json`
+        //    does not exist on disk yet!
+        let root = std::env::temp_dir().join(format!(
+            "tiger_r2_reload_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let user_dir = root.join("user");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(data_dir.join("tigress.dict.yaml"), ASYNC_TEST_YAML).unwrap();
+        std::fs::write(data_dir.join("en_lexicon.tsv"), ASYNC_TEST_EN).unwrap();
+        std::fs::write(data_dir.join("zh_lm.tsv"), ASYNC_TEST_LM).unwrap();
+
+        let host_reload = AsyncEngineHost::from_dirs(data_dir, Some(user_dir.clone())).unwrap();
+        let mut custom_cfg = DecodeConfig::default();
+        custom_cfg.enable_1jian_stem2 = true;
+        custom_cfg.page_size = 7;
+        host_reload.update_default_config(custom_cfg).unwrap();
+        std::fs::remove_file(user_dir.join("config.json")).unwrap();
+        assert!(!user_dir.join("config.json").exists());
+        host_reload.reload_engine().expect("reload_engine");
+        let after_cfg = host_reload.default_config();
+        assert!(after_cfg.enable_1jian_stem2);
+        assert_eq!(after_cfg.page_size, 7);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

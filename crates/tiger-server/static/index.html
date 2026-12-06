@@ -1376,11 +1376,6 @@
       color: var(--blue-fg);
       border-color: var(--blue-bd);
     }
-    .kind-eng_typo {
-      background: var(--rose-bg);
-      color: var(--rose-fg);
-      border-color: var(--rose-bd);
-    }
     .kind-incomplete_tail {
       background: var(--bg-subtle);
       color: var(--text-muted);
@@ -2430,7 +2425,6 @@
             <span class="kind-badge kind-eng_auto">免切英文</span>
             <span class="kind-badge kind-eng_verbatim">'包裹英文'</span>
             <span class="kind-badge kind-eng_cap">大写英文</span>
-            <span class="kind-badge kind-eng_typo">拼写纠错</span>
             <span class="kind-badge kind-pinyin_lookup">🔍 拼音反查</span>
             <span class="kind-badge kind-quick_symbol">⚡ 快符/宏</span>
             <span class="kind-badge kind-custom_phrase">📌 自定义短语</span>
@@ -2456,17 +2450,6 @@
 
         <div class="panel-body">
           <div class="tuning-grid">
-            <!-- Host App Profile -->
-            <div class="tune-group">
-              <div class="tune-label-row">
-                <span class="tune-label">宿主场景先验 (App Profile)</span>
-              </div>
-              <div class="seg-control" id="profileSeg">
-                <button type="button" class="seg-opt active" data-profile="developer">IDE / 终端开发者模式</button>
-                <button type="button" class="seg-opt" data-profile="general">日常聊天 / 写作模式</button>
-              </div>
-            </div>
-
             <!-- 1-jian Stem Strategy -->
             <div class="tune-group">
               <div class="tune-label-row">
@@ -2478,7 +2461,7 @@
               </div>
             </div>
 
-            <!-- Switches: Pangu + Typo + Smart Punctuation + User Learning + Quick Symbol -->
+            <!-- Switches: Pangu + Smart Punctuation + User Learning + Quick Symbol -->
             <div class="toggle-two-col">
               <label class="switch-card">
                 <div>
@@ -2486,14 +2469,6 @@
                   <div class="slider-sub">中英 / 数字边界自动插入半角空格</div>
                 </div>
                 <input type="checkbox" id="chkPangu" checked />
-              </label>
-
-              <label class="switch-card">
-                <div>
-                  <div class="tune-label">英文 5+ 字母拼写纠错</div>
-                  <div class="slider-sub">编辑距离 1 纠错 (reivew → review)</div>
-                </div>
-                <input type="checkbox" id="chkTypo" checked />
               </label>
 
               <label class="switch-card">
@@ -2512,7 +2487,7 @@
                 <input type="checkbox" id="chkUserLearning" checked />
               </label>
 
-              <label class="switch-card" style="grid-column: 1 / -1;">
+              <label class="switch-card">
                 <div>
                   <div class="tune-label">空态 ;a-;z 快符唯一直出</div>
                   <div class="slider-sub">空闲态输入唯一快符（如 ;w → ？）时无需空格直接上屏</div>
@@ -2602,12 +2577,17 @@
         beam_width: 48,
         enable_1jian_stem2: false,
         pangu_spacing: true,
-        english_typo_correct: true,
-        app_profile: "developer",
         smart_punctuation: true,
         enable_user_learning: true,
         user_learning_scale: 1.0,
-        quick_symbol_auto_commit: true
+        quick_symbol_auto_commit: true,
+        freeze_min_score_gap: 1.2,
+        enable_post_filters: true,
+        traditional_output: false,
+        config_version: 1,
+        page_size: 8,
+        habit_half_life_ticks: 10000,
+        enabled_packs: []
       };
 
       const FALLBACK_SCENARIOS = [
@@ -2849,8 +2829,6 @@
             return { cls: "kind-eng_verbatim", label: "'包裹英文'" };
           case "eng_cap":
             return { cls: "kind-eng_cap", label: "大写英文" };
-          case "eng_typo":
-            return { cls: "kind-eng_typo", label: "拼写纠错" };
           case "pinyin_lookup":
             return { cls: "kind-pinyin_lookup", label: "🔍 拼音反查" };
           case "quick_symbol":
@@ -2911,9 +2889,6 @@
             configOverride = { ...(configOverride || {}), enable_1jian_stem2: Boolean(item.enable_1jian_stem2) };
           } else if (item.enable_stem2 !== undefined) {
             configOverride = { ...(configOverride || {}), enable_1jian_stem2: Boolean(item.enable_stem2) };
-          }
-          if (item.app_profile !== undefined) {
-            configOverride = { ...(configOverride || {}), app_profile: item.app_profile };
           }
 
           return {
@@ -3170,7 +3145,7 @@
             const pct = Math.max(0, Math.min(100, Math.round((cand.confidence || 0) * 100)));
             const commentRow = buildCandCommentHtml(cand, mode);
             return `
-              <div class="cand-item ${rank === 1 ? "cand-primary" : ""}" data-cand-index="${rank}" title="点击或按数字键 ${rank} 选择该候选上屏 (总分 ${Number(cand.score || 0).toFixed(2)} nats${cand.comment ? ` | ${cand.comment}` : ""})">
+              <div class="cand-item ${rank === 1 ? "cand-primary" : ""}" data-cand-index="${rank}" title="点击或按数字键 ${rank} 选择该候选上屏 (总分 ${Number(cand.score || 0).toFixed(2)} nats${cand.comment ? ` | ${escapeHtml(cand.comment)}` : ""})">
                 <div class="cand-top">
                   <span class="cand-idx">${rank}</span>
                   <span class="cand-text">${escapeHtml(cand.text)}</span>
@@ -3303,16 +3278,11 @@
       function syncConfigControls() {
         const cfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
 
-        document.querySelectorAll("#profileSeg .seg-opt").forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.profile === cfg.app_profile);
-        });
-
         document.querySelectorAll("#stem2Seg .seg-opt").forEach((btn) => {
           btn.classList.toggle("active", String(cfg.enable_1jian_stem2) === btn.dataset.stem2);
         });
 
         document.getElementById("chkPangu").checked = Boolean(cfg.pangu_spacing);
-        document.getElementById("chkTypo").checked = Boolean(cfg.english_typo_correct);
         document.getElementById("chkSmartPunct").checked = Boolean(cfg.smart_punctuation);
         document.getElementById("chkUserLearning").checked = Boolean(cfg.enable_user_learning);
         document.getElementById("chkQuickSymAuto").checked = Boolean(cfg.quick_symbol_auto_commit);
@@ -4010,7 +3980,6 @@
               const lastKind = normalizeKindKey(cands[0].spans[cands[0].spans.length - 1].kind);
               topEndsWithEn =
                 lastKind === "eng_auto" ||
-                lastKind === "eng_typo" ||
                 lastKind === "eng_cap" ||
                 lastKind === "eng_verbatim";
             }
@@ -4287,12 +4256,6 @@
         document.getElementById("btnReloadScenarios").addEventListener("click", loadInitState);
 
         // Live Parameter Tuning Controls
-        document.getElementById("profileSeg").addEventListener("click", (e) => {
-          const btn = e.target.closest("[data-profile]");
-          if (!btn) return;
-          pushConfigUpdate({ app_profile: btn.dataset.profile });
-        });
-
         document.getElementById("stem2Seg").addEventListener("click", (e) => {
           const btn = e.target.closest("[data-stem2]");
           if (!btn) return;
@@ -4301,10 +4264,6 @@
 
         document.getElementById("chkPangu").addEventListener("change", (e) => {
           pushConfigUpdate({ pangu_spacing: e.target.checked });
-        });
-
-        document.getElementById("chkTypo").addEventListener("change", (e) => {
-          pushConfigUpdate({ english_typo_correct: e.target.checked });
         });
 
         document.getElementById("chkSmartPunct").addEventListener("change", (e) => {

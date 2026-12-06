@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use tiger_store::{CompanionAssets, UserStore};
-use tiger_types::{
-    AppProfile, CandidateView, DecodeConfig, PreeditSegment, SpanDebug, SpanKind,
-};
+use tiger_types::{CandidateView, DecodeConfig, PreeditSegment, SpanDebug, SpanKind};
 
 use crate::dict::TigerDict;
 use crate::fivegram::{FivegramProbCache, BOS_CP};
 use crate::lexicon::{resolve_cap_surface, EnglishLexicon};
 use crate::lm::{is_cjk_char, seed_context_from_history, ContextToken, ZhLm};
 use crate::neural::NeuralScratch;
+use crate::packs::PackOverlay;
 
 /// Frozen prefix constraint preserved across keystroke appends so preedit never jitters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +58,17 @@ struct CandidateEdge {
     payload: EdgePayload,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ZhPhraseStep {
+    ch: char,
+    code_start: u8,
+    code_end: u8,
+    kind: SpanKind,
+    dict_rank: u16,
+    tier_delta: f64,
+    rank_penalty: f64,
+}
+
 #[derive(Debug, Clone)]
 enum EdgePayload {
     Zh {
@@ -77,6 +87,16 @@ enum EdgePayload {
         rank2: usize,
         tier_delta2: f64,
         rank_pen2: f64,
+    },
+    /// Unified multi-char `2..=6` CJK bridge edge for active Domain Pack phrases and
+    /// P1 Personal Entities. Steps each char sequentially through `eval_zh_step`, hashes
+    /// each char identically via `hash_span_step`, and expands transparently into standard
+    /// per-char spans in `materialize_spans`, `untruncated_stage1_frozen`, and `matches_frozen`.
+    ZhPhrase {
+        steps: [ZhPhraseStep; 6],
+        len: u8,
+        entity_user_boost: f64,
+        is_personal_entity: bool,
     },
     En {
         lm_base: f64,
@@ -110,7 +130,7 @@ struct ArenaNode {
     user_delta: f64,
     total_span_score: f64,
     tokens: [ContextToken; 2],
-    zh_tail: [char; 4],
+    zh_tail: [char; 5],
     fg_hist: [u32; 4],
     prev_node: u32,
     edge_pos: u32,
@@ -149,7 +169,7 @@ pub struct DecodeStepTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum WaterfallStage {
     /// 1a. Target string cannot be formed even in the untruncated active lattice (`slot_cap = usize::MAX`),
-    /// e.g. `DERIVED_PREFIX_TOP_CHARS` cutoff, OOV English word, or `AppProfile::General` `EngAuto` gate.
+    /// e.g. `DERIVED_PREFIX_TOP_CHARS` cutoff, OOV English word, or short-word `EngAuto` gate.
     DictOrGateMiss,
     /// 1b. Target path exists in untruncated active lattice (`slot_cap = usize::MAX`),
     /// but disappears under standard slot caps (`36 / 12 / 8`).
@@ -238,14 +258,12 @@ pub struct DecodeOutput {
     pub telemetry: DecodeStepTelemetry,
 }
 
-/// Optional extra scoring hooks for live-context entities, app affinity, and paired corrections.
+/// Optional extra scoring hooks for live-context entities and paired corrections.
 #[derive(Default)]
 pub struct ExtraScoringContext<'a> {
     pub live_entities: Option<&'a HashMap<String, f64>>,
-    pub app_id: Option<&'a str>,
-    /// Optional callback `(raw_code, surface, app_id) -> f64` for coordinator integration
-    /// (e.g. `store.app_affinity_bonus` + `store.paired_correction_delta`).
-    pub extra_span_scorer: Option<&'a dyn Fn(&str, &str, Option<&str>) -> f64>,
+    /// Optional callback `(raw_code, surface) -> f64` (e.g. `store.paired_correction_delta`).
+    pub extra_span_scorer: Option<&'a dyn Fn(&str, &str) -> f64>,
     /// Optional lock-free cooperative preemption token checked between candidates during neural reranking.
     pub cancel_token: Option<crate::neural::NeuralCancelToken<'a>>,
 }
@@ -266,20 +284,20 @@ impl<'a> ExtraScoringContext<'a> {
             }
         }
         if let Some(scorer) = self.extra_span_scorer {
-            bonus += scorer(raw_code, surface, self.app_id);
+            bonus += scorer(raw_code, surface);
         }
         bonus
     }
 
-    pub fn zh_tail_entity_bonus(&self, tail: &[char; 4], tail_len: u8, ch: char) -> f64 {
+    pub fn zh_tail_entity_bonus(&self, tail: &[char], tail_len: u8, ch: char) -> f64 {
         let Some(entities) = self.live_entities else {
             return 0.0;
         };
         if entities.is_empty() {
             return 0.0;
         }
-        let mut buf = ['\0'; 5];
-        let tlen = (tail_len as usize).min(4);
+        let mut buf = ['\0'; 6];
+        let tlen = (tail_len as usize).min(tail.len()).min(5);
         buf[..tlen].copy_from_slice(&tail[..tlen]);
         buf[tlen] = ch;
         let total = tlen + 1;
@@ -300,9 +318,6 @@ impl<'a> ExtraScoringContext<'a> {
             return None;
         }
         let mut h = 0xcbf29ce484222325u64;
-        if let Some(app) = self.app_id {
-            h = fnv_str(h, app);
-        }
         h = fnv_u64(h, 0xa5a5_5a5a);
         if let Some(entities) = self.live_entities {
             h = fnv_u64(h, entities.len() as u64);
@@ -328,6 +343,23 @@ struct FullCacheKey {
     history_tail: String,
     frozen_fp: u64,
     extras_fp: u64,
+    store_revision: u64,
+    pack_revision: u64,
+    engine_revision: u64,
+}
+
+impl FullCacheKey {
+    #[inline]
+    fn matches_with_updated_frozen(&self, incoming: &Self, updated_frozen_fp: u64) -> bool {
+        self.segments_fp == incoming.segments_fp
+            && self.config_fp == incoming.config_fp
+            && self.history_tail == incoming.history_tail
+            && (self.frozen_fp == incoming.frozen_fp || incoming.frozen_fp == updated_frozen_fp)
+            && self.extras_fp == incoming.extras_fp
+            && self.store_revision == incoming.store_revision
+            && self.pack_revision == incoming.pack_revision
+            && self.engine_revision == incoming.engine_revision
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +413,9 @@ struct PrefixBeamState {
     history_tail: String,
     frozen: Vec<FrozenConstraint>,
     extras_fp: u64,
+    store_revision: u64,
+    pack_revision: u64,
+    engine_revision: u64,
     edges_by_start: Vec<Vec<CandidateEdge>>,
     arena: Vec<ArenaNode>,
     dp_ranges: Vec<(u32, u32)>,
@@ -396,11 +431,11 @@ struct PrefixReuse<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct IncrementalDecodeCache {
     last_full_key: Option<FullCacheKey>,
+    last_updated_frozen_fp: u64,
     last_output: Option<DecodeOutput>,
     prefix_state: Option<PrefixBeamState>,
     prob_cache: Option<FivegramProbCache>,
     neural_scratch: Option<NeuralScratch>,
-    #[cfg(test)]
     last_prefix_reused_keys: usize,
 }
 
@@ -411,15 +446,13 @@ impl IncrementalDecodeCache {
 
     pub fn clear(&mut self) {
         self.last_full_key = None;
+        self.last_updated_frozen_fp = 0;
         self.last_output = None;
         self.prefix_state = None;
         if let Some(pc) = &mut self.prob_cache {
             pc.clear();
         }
-        #[cfg(test)]
-        {
-            self.last_prefix_reused_keys = 0;
-        }
+        self.last_prefix_reused_keys = 0;
     }
 
     #[allow(dead_code)]
@@ -435,9 +468,43 @@ impl IncrementalDecodeCache {
             .unwrap_or(0)
     }
 
-    #[cfg(test)]
-    fn last_prefix_reused_keys(&self) -> usize {
+    pub fn last_prefix_reused_keys(&self) -> usize {
         self.last_prefix_reused_keys
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_exact_full(
+        &self,
+        segments: &[LatticeSegment],
+        committed_history: &str,
+        prev_frozen: &[FrozenConstraint],
+        config: &DecodeConfig,
+        store: &UserStore,
+        pack_revision: u64,
+        engine_revision: u64,
+        extras: &ExtraScoringContext<'_>,
+    ) -> Option<DecodeOutput> {
+        let extras_fp = extras.cacheable_fingerprint()?;
+        let store_revision = store.revision();
+        let key = FullCacheKey {
+            segments_fp: segments_fingerprint(segments),
+            config_fp: config_fingerprint(config),
+            history_tail: history_tail_key(committed_history),
+            frozen_fp: frozen_fingerprint(prev_frozen),
+            extras_fp,
+            store_revision,
+            pack_revision,
+            engine_revision,
+        };
+        if self
+            .last_full_key
+            .as_ref()
+            .is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp))
+        {
+            self.last_output.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -597,8 +664,6 @@ fn config_fingerprint(config: &DecodeConfig) -> u64 {
     h = fnv_u64(h, config.beam_width as u64);
     h = fnv_u64(h, config.enable_1jian_stem2 as u64);
     h = fnv_u64(h, config.pangu_spacing as u64);
-    h = fnv_u64(h, config.english_typo_correct as u64);
-    h = fnv_u64(h, config.app_profile as u64);
     h = fnv_u64(h, config.smart_punctuation as u64);
     h = fnv_u64(h, config.enable_user_learning as u64);
     h = fnv_u64(h, config.user_learning_scale.to_bits());
@@ -608,6 +673,11 @@ fn config_fingerprint(config: &DecodeConfig) -> u64 {
     h = fnv_u64(h, config.traditional_output as u64);
     h = fnv_u64(h, config.config_version as u64);
     h = fnv_u64(h, config.page_size as u64);
+    h = fnv_u64(h, config.habit_half_life_ticks);
+    h = fnv_u64(h, config.enabled_packs.len() as u64);
+    for pack_id in &config.enabled_packs {
+        h = fnv_str(h, pack_id);
+    }
     h
 }
 
@@ -700,6 +770,9 @@ pub fn decode_lattice(
         lm,
         companion,
         store,
+        PackOverlay::empty_ref(),
+        0,
+        0,
         &extras,
         None,
     )
@@ -716,6 +789,9 @@ pub fn decode_lattice_with_extras(
     lm: &ZhLm,
     companion: &CompanionAssets,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
+    pack_revision: u64,
+    engine_revision: u64,
     extras: &ExtraScoringContext<'_>,
     mut cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
@@ -723,11 +799,12 @@ pub fn decode_lattice_with_extras(
         if let Some(c) = cache.as_deref_mut() {
             c.clear();
         }
-        return decode_symbol_trigger(trigger, companion, store);
+        return decode_symbol_trigger(trigger, config, companion, store);
     }
 
     let config_fp = config_fingerprint(config);
     let history_tail = history_tail_key(committed_history);
+    let store_revision = store.revision();
     let extras_fp_opt = extras.cacheable_fingerprint();
     let full_key_opt = extras_fp_opt.map(|extras_fp| FullCacheKey {
         segments_fp: segments_fingerprint(segments),
@@ -735,17 +812,32 @@ pub fn decode_lattice_with_extras(
         history_tail: history_tail.clone(),
         frozen_fp: frozen_fingerprint(prev_frozen),
         extras_fp,
+        store_revision,
+        pack_revision,
+        engine_revision,
     });
 
-    if let (Some(c), Some(ref full_key)) = (cache.as_deref(), &full_key_opt) {
-        if c.last_full_key.as_ref() == Some(full_key) {
+    if let (Some(c), Some(ref full_key)) = (cache.as_deref_mut(), &full_key_opt) {
+        if c.last_full_key.as_ref().is_some_and(|cached| {
+            cached.matches_with_updated_frozen(full_key, c.last_updated_frozen_fp)
+        }) {
             if let Some(ref cached_out) = c.last_output {
-                return cached_out.clone();
+                let out = cached_out.clone();
+                c.last_prefix_reused_keys = out.active_key_count;
+                return out;
             }
         }
     }
 
     // Count total active raw keys across non-empty segments.
+    let norm_history_owned: Option<String> =
+        if config.traditional_output && !committed_history.is_empty() {
+            Some(crate::filter::traditional_to_simplified(committed_history))
+        } else {
+            None
+        };
+    let committed_history: &str = norm_history_owned.as_deref().unwrap_or(committed_history);
+
     let mut total_keys = 0usize;
     let mut has_quotes_or_locks = false;
     let mut non_empty_seg_count = 0usize;
@@ -812,6 +904,9 @@ pub fn decode_lattice_with_extras(
     }
 
     if total_keys == 0 {
+        if let Some(c) = cache.as_deref_mut() {
+            c.last_prefix_reused_keys = 0;
+        }
         let mut preedit_segments = Vec::new();
         if trailing_empty_verbatim {
             preedit_segments.push(PreeditSegment {
@@ -842,7 +937,6 @@ pub fn decode_lattice_with_extras(
     }
 
     let allow_single1 = total_keys == 1 && non_empty_seg_count == 1 && !has_quotes_or_locks;
-    let now_secs = tiger_store::now_unix_secs();
 
     // Reuse the per-session 5-gram probability cache buffer (taking it out before borrowing `prefix_state`).
     let mut prob_cache_opt: Option<FivegramProbCache> = if lm.has_fivegram() {
@@ -883,8 +977,12 @@ pub fn decode_lattice_with_extras(
                         && ps.config_fp == config_fp
                         && ps.history_tail == history_tail
                         && ps.extras_fp == extras_fp
+                        && ps.store_revision == store_revision
+                        && ps.pack_revision == pack_revision
+                        && ps.engine_revision == engine_revision
                         && ps.frozen == active_frozen
-                        && (!config.enable_1jian_stem2 || (ps.total_keys == 2) == (total_keys == 2))
+                        && (!(lm.has_fivegram() || config.enable_1jian_stem2)
+                            || (ps.total_keys == 2) == (total_keys == 2))
                     {
                         let common_keys = compute_common_prefix_keys(
                             &ps.segments,
@@ -940,12 +1038,12 @@ pub fn decode_lattice_with_extras(
         allow_single1,
         DEFAULT_SLOT_CAPS,
         lm,
-        now_secs,
         config,
         dict,
         lexicon,
         companion,
         store,
+        pack_overlay,
         extras,
         &mut edges_by_start,
         &mut tail_edges_by_start,
@@ -970,16 +1068,24 @@ pub fn decode_lattice_with_extras(
     };
     let horizon = total_keys.saturating_sub(effective_freeze_keys);
 
+    let norm_history_owned: Option<String> =
+        if config.traditional_output && !committed_history.is_empty() {
+            Some(crate::filter::traditional_to_simplified(committed_history))
+        } else {
+            None
+        };
+    let model_history: &str = norm_history_owned.as_deref().unwrap_or(committed_history);
+
     let (mut unique_hyps, mut untruncated_stage1_frozen, mut dp_snapshot) = run_beam_dp(
         total_keys,
-        committed_history,
+        model_history,
         &active_frozen,
         horizon,
-        now_secs,
         config,
         dict,
         lm,
         store,
+        pack_overlay,
         extras,
         &edges_by_start,
         &tail_edges_by_start,
@@ -994,14 +1100,14 @@ pub fn decode_lattice_with_extras(
     let used_frozen = if unique_hyps.is_empty() && !active_frozen.is_empty() {
         let (hyps2, s1_frozen2, snap2) = run_beam_dp(
             total_keys,
-            committed_history,
+            model_history,
             &[],
             horizon,
-            now_secs,
             config,
             dict,
             lm,
             store,
+            pack_overlay,
             extras,
             &edges_by_start,
             &tail_edges_by_start,
@@ -1034,7 +1140,7 @@ pub fn decode_lattice_with_extras(
 
     // Margin-gated Stage-2 neural reranking (before Chime freeze horizon & softmax confidence).
     let neural_escalated = maybe_rerank_with_neural(
-        committed_history,
+        model_history,
         config,
         lm,
         segments,
@@ -1111,7 +1217,7 @@ pub fn decode_lattice_with_extras(
             let style = match sp.debug.kind {
                 SpanKind::EngVerbatim => "en_verbatim",
                 SpanKind::EngCap => "en_cap",
-                SpanKind::EngAuto | SpanKind::EngTypo => "en_auto",
+                SpanKind::EngAuto => "en_auto",
                 SpanKind::PinyinLookup => "py_lookup",
                 SpanKind::QuickSymbol => "quick_sym",
                 SpanKind::IncompleteTail => "tail_raw",
@@ -1141,8 +1247,13 @@ pub fn decode_lattice_with_extras(
                 None
             };
 
+            let display = if config.enable_post_filters && config.traditional_output {
+                crate::filter::simplified_to_traditional(&sp.debug.surface)
+            } else {
+                sp.debug.surface.clone()
+            };
             preedit_segments.push(PreeditSegment {
-                display: sp.debug.surface.clone(),
+                display,
                 raw: sp.debug.raw_code.clone(),
                 frozen: sp.debug.is_frozen,
                 style,
@@ -1287,15 +1398,14 @@ pub fn decode_lattice_with_extras(
         if let Some(ns) = neural_scratch_opt {
             c.neural_scratch = Some(ns);
         }
-        #[cfg(test)]
-        {
-            c.last_prefix_reused_keys = reused_edge_keys;
-        }
+        c.last_prefix_reused_keys = reused_edge_keys;
         if let (Some(full_key), Some(extras_fp)) = (full_key_opt, extras_fp_opt) {
             if extras.cancel_token.is_some_and(|t| t.is_cancelled()) {
                 c.last_full_key = None;
+                c.last_updated_frozen_fp = 0;
                 c.last_output = None;
             } else {
+                c.last_updated_frozen_fp = frozen_fingerprint(&output.updated_frozen);
                 c.last_full_key = Some(full_key);
                 c.last_output = Some(output.clone());
             }
@@ -1307,6 +1417,9 @@ pub fn decode_lattice_with_extras(
                     history_tail,
                     frozen: used_frozen,
                     extras_fp,
+                    store_revision,
+                    pack_revision,
+                    engine_revision,
                     edges_by_start,
                     arena,
                     dp_ranges,
@@ -1324,6 +1437,7 @@ pub fn decode_lattice_with_extras(
 
 fn decode_symbol_trigger(
     trigger: &str,
+    config: &DecodeConfig,
     companion: &CompanionAssets,
     store: &UserStore,
 ) -> DecodeOutput {
@@ -1331,10 +1445,15 @@ fn decode_symbol_trigger(
     let custom = store.list_custom_phrases();
     let syms = companion.lookup_symbols(trigger, &custom, 9);
 
-    let display = syms
+    let raw_display = syms
         .first()
         .map(|s| s.surface.clone())
         .unwrap_or_else(|| trigger.to_string());
+    let display = if config.enable_post_filters && config.traditional_output {
+        crate::filter::simplified_to_traditional(&raw_display)
+    } else {
+        raw_display
+    };
 
     let preedit_segments = vec![PreeditSegment {
         display,
@@ -1418,6 +1537,8 @@ fn decode_symbol_trigger(
             .collect()
     };
 
+    let candidates = crate::filter::apply_post_filters(candidates, config);
+
     DecodeOutput {
         candidates,
         preedit_segments,
@@ -1436,12 +1557,12 @@ fn populate_lattice_edges(
     allow_single1: bool,
     slot_caps: (usize, usize, usize),
     lm: &ZhLm,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
     companion: &CompanionAssets,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     edges_by_start: &mut [Vec<CandidateEdge>],
     tail_edges_by_start: &mut [Vec<CandidateEdge>],
@@ -1488,11 +1609,16 @@ fn populate_lattice_edges(
                     continue;
                 }
                 let char_equiv = (len as f64 / 2.6) * config.char_reward;
+                let surface = pack_overlay
+                    .lookup_en(raw)
+                    .or_else(|| lexicon.exact(raw))
+                    .map(|e| e.surface.clone())
+                    .unwrap_or_else(|| raw.clone());
                 edges_by_start[cursor].push(CandidateEdge {
                     raw_start: cursor,
                     raw_end: cursor + len,
                     raw_code: raw.clone(),
-                    surface: raw.clone(),
+                    surface,
                     kind: SpanKind::EngVerbatim,
                     dict_rank: 1,
                     locked_rank: None,
@@ -1543,7 +1669,9 @@ fn populate_lattice_edges(
                 }
                 if *explicit_close {
                     let lower = raw.to_ascii_lowercase();
-                    let lex = lexicon.exact(&lower);
+                    let lex = pack_overlay
+                        .lookup_en(&lower)
+                        .or_else(|| lexicon.exact(&lower));
                     let surface = resolve_cap_surface(raw, lex);
                     let char_equiv = (len as f64 / 2.6) * config.char_reward;
                     edges_by_start[cursor].push(CandidateEdge {
@@ -1575,7 +1703,9 @@ fn populate_lattice_edges(
                     for cap_len in hard_len..=len {
                         let cap_str: String = chars[..cap_len].iter().collect();
                         let lower_full = cap_str.to_ascii_lowercase();
-                        let lex_full = lexicon.exact(&lower_full);
+                        let lex_full = pack_overlay
+                            .lookup_en(&lower_full)
+                            .or_else(|| lexicon.exact(&lower_full));
 
                         // Also inspect the final CamelCase subword (e.g. `Rpc` in `MyRpc`).
                         let last_upper_char = chars[..cap_len]
@@ -1585,7 +1715,9 @@ fn populate_lattice_edges(
                         let sub_str: String = chars[last_upper_char..cap_len].iter().collect();
                         let sub_lower = sub_str.to_ascii_lowercase();
                         let lex_sub = if sub_lower.len() >= 2 {
-                            lexicon.exact(&sub_lower)
+                            pack_overlay
+                                .lookup_en(&sub_lower)
+                                .or_else(|| lexicon.exact(&sub_lower))
                         } else {
                             None
                         };
@@ -1623,7 +1755,10 @@ fn populate_lattice_edges(
                             (base, cap_len)
                         } else {
                             let is_prefix = lexicon.has_prefix(&lower_full)
-                                || (sub_lower.len() >= 2 && lexicon.has_prefix(&sub_lower));
+                                || pack_overlay.has_en_prefix(&lower_full)
+                                || (sub_lower.len() >= 2
+                                    && (lexicon.has_prefix(&sub_lower)
+                                        || pack_overlay.has_en_prefix(&sub_lower)));
                             if is_at_seg_end && is_prefix {
                                 (1.6, cap_len)
                             } else if is_at_seg_end
@@ -1678,11 +1813,11 @@ fn populate_lattice_edges(
                             false,
                             slot_caps,
                             lm,
-                            now_secs,
                             config,
                             dict,
                             lexicon,
                             store,
+                            pack_overlay,
                             extras,
                             edges_by_start,
                             tail_edges_by_start,
@@ -1724,11 +1859,11 @@ fn populate_lattice_edges(
                     allow_single1,
                     slot_caps,
                     lm,
-                    now_secs,
                     config,
                     dict,
                     lexicon,
                     store,
+                    pack_overlay,
                     extras,
                     edges_by_start,
                     tail_edges_by_start,
@@ -1856,16 +1991,17 @@ fn populate_dual_edges(
     allow_single1: bool,
     slot_caps: (usize, usize, usize),
     lm: &ZhLm,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     edges_by_start: &mut [Vec<CandidateEdge>],
     tail_edges_by_start: &mut [Vec<CandidateEdge>],
 ) {
     let has_fivegram = lm.has_fivegram();
+    let half_life_ticks = config.habit_half_life_ticks;
     let n = keys.len();
 
     // First collect all candidate edges grouped by `local_end` so lock clamping works cleanly if needed.
@@ -1910,7 +2046,12 @@ fn populate_dual_edges(
                     let lm_base = 6.5 - 0.20 * (p_idx as f64);
                     let cf_habit = if config.enable_user_learning {
                         config.user_learning_scale
-                            * store.query_span_delta_at(None, slice, &surface, now_secs)
+                            * (store.query_span_delta_with_half_life_ticks(
+                                None,
+                                slice,
+                                &surface,
+                                half_life_ticks,
+                            ) + query_paired_correction(store, slice, &surface, half_life_ticks))
                     } else {
                         0.0
                     };
@@ -1965,129 +2106,30 @@ fn populate_dual_edges(
                     if entry.cruise_only_prefix && !config.enable_1jian_stem2 {
                         continue;
                     }
-                    let rare4_bonus = if config.enable_1jian_stem2
-                        && (lm.is_oov_or_ext_5g(entry.ch) || !lm.is_common_char_for_2code(entry.ch))
-                    {
-                        0.0
-                    } else {
-                        config.rare4_protection_bonus
-                    };
-                    let raw_tier_delta = if has_fivegram {
-                        match entry.kind {
-                            SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
-                            SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
-                            SpanKind::Primary4 => rare4_bonus + 0.55,
-                            SpanKind::Primary3 => {
-                                if entry.is_explicit_short {
-                                    0.45
-                                } else {
-                                    -0.75
-                                }
-                            }
-                            SpanKind::Primary2 => {
-                                if config.enable_1jian_stem2 {
-                                    if entry.cruise_only_prefix {
-                                        -0.55
-                                    } else if total_keys == 2 {
-                                        if entry.is_explicit_short {
-                                            0.15
-                                        } else {
-                                            -2.20
-                                        }
-                                    } else {
-                                        0.0
-                                    }
-                                } else if entry.is_explicit_short {
-                                    if dict_rank == 1 {
-                                        0.35
-                                    } else {
-                                        0.20
-                                    }
-                                } else if total_keys == 2 {
-                                    -2.20
-                                } else {
-                                    -0.80
-                                }
-                            }
-                            SpanKind::Stem2 => {
-                                if config.enable_1jian_stem2 {
-                                    0.0
-                                } else {
-                                    -0.45
-                                }
-                            }
-                            _ => 0.0,
-                        }
-                    } else {
-                        match entry.kind {
-                            SpanKind::Redundant3 => -0.25 * config.redundant3_penalty,
-                            SpanKind::Redundant4 => -0.25 * config.redundant4_penalty,
-                            SpanKind::Primary4 => rare4_bonus + 0.55,
-                            SpanKind::Primary3 => {
-                                if entry.is_explicit_short {
-                                    0.50
-                                } else {
-                                    -0.40
-                                }
-                            }
-                            SpanKind::Primary2 => {
-                                if config.enable_1jian_stem2 {
-                                    if entry.cruise_only_prefix {
-                                        -0.55
-                                    } else if entry.is_explicit_short && total_keys == 2 {
-                                        0.15
-                                    } else {
-                                        0.0
-                                    }
-                                } else if entry.is_explicit_short {
-                                    if dict_rank == 1 {
-                                        0.45
-                                    } else {
-                                        0.20
-                                    }
-                                } else {
-                                    -0.60
-                                }
-                            }
-                            SpanKind::Stem2 => {
-                                if config.enable_1jian_stem2 {
-                                    0.0
-                                } else {
-                                    -0.85
-                                }
-                            }
-                            _ => 0.0,
-                        }
-                    };
-                    // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
-                    // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
-                    let nin_demotion = if entry.ch == '您' && slen == 2 && lock_at_end.is_none() {
-                        if has_fivegram { -9.00 } else { -2.40 }
-                    } else {
-                        0.0
-                    };
-                    let tier_delta = raw_tier_delta + nin_demotion;
-                    let rank_scale = if has_fivegram {
-                        0.05
-                    } else if slen == 2 {
-                        if config.enable_1jian_stem2 {
-                            0.06
-                        } else if entry.is_explicit_short {
-                            0.26
-                        } else {
-                            0.30
-                        }
-                    } else {
-                        0.45
-                    };
-                    let rank_penalty =
-                        -rank_scale * config.rank_penalty_beta * (dict_rank as f64).ln();
+                    let (tier_delta, rank_penalty) = compute_zh_char_channel(
+                        entry.ch,
+                        entry.kind,
+                        entry.is_explicit_short,
+                        entry.cruise_only_prefix,
+                        dict_rank,
+                        slen,
+                        total_keys,
+                        lock_at_end.is_some(),
+                        has_fivegram,
+                        lm,
+                        config,
+                    );
                     let unigram_est = dict.fallback_unigram_ln_prob(entry.ch);
                     let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
                     let surface = entry.ch.to_string();
                     let cf_habit = if config.enable_user_learning {
                         let d = config.user_learning_scale
-                            * store.query_span_delta_at(None, slice, &surface, now_secs);
+                            * (store.query_span_delta_with_half_life_ticks(
+                                None,
+                                slice,
+                                &surface,
+                                half_life_ticks,
+                            ) + query_paired_correction(store, slice, &surface, half_life_ticks));
                         if d.abs() > 1e-9 {
                             any_tiger_habit = true;
                         }
@@ -2099,8 +2141,16 @@ fn populate_dual_edges(
                     if extra_bonus.abs() > 1e-9 {
                         any_tiger_habit = true;
                     }
+                    let mut user_total = cf_habit + extra_bonus;
+                    if lock_at_end.is_none() && slice == "jx" {
+                        if entry.ch == '您' && user_total > 0.0 {
+                            user_total = user_total.min(nin_user_cap(has_fivegram));
+                        } else if entry.ch == '你' && user_total < 0.0 {
+                            user_total = 0.0;
+                        }
+                    }
                     let intrinsic =
-                        unigram_est + tier_delta + rank_penalty + char_rew + cf_habit + extra_bonus;
+                        unigram_est + tier_delta + rank_penalty + char_rew + user_total;
 
                     tiger_cands.push(CandidateEdge {
                         raw_start: base_offset + start,
@@ -2130,30 +2180,36 @@ fn populate_dual_edges(
             // 2. Modeless lowercase `EngAuto` (require `slen >= 3` across both 5-gram and trigram modes so 2-code Tiger chars like `呢=cv`, `里=dl`, `饿=qt` are never hijacked by 2-letter acronyms; user types `CV`/`Qt` or `'cv'`!).
             let min_en_auto_len = 3usize;
             if slen >= min_en_auto_len {
-                let g_start = base_offset + start;
-                let g_end = base_offset + end;
-                let is_standalone = g_start == 0 && g_end == total_keys;
-
-                if let Some(en_entry) = lexicon.exact(slice) {
-                    let allow_en_auto = !(slen == 3
-                        && config.app_profile == AppProfile::General
-                        && (!en_entry.is_tech || en_entry.surface != slice));
+                if let Some(en_entry) = pack_overlay
+                    .lookup_en(slice)
+                    .or_else(|| lexicon.exact(slice))
+                {
+                    let allow_en_auto = if slen == 3 {
+                        en_entry.is_tech && en_entry.surface == slice
+                    } else {
+                        en_entry.is_tech || en_entry.surface == slice
+                    };
                     if allow_en_auto {
-                        let (mut lm_base, cs_base, char_equiv) = compute_en_auto_terms(
+                        let (lm_base, cs_base, char_equiv) = compute_en_auto_terms(
                             en_entry.log_prob,
                             slen,
                             en_entry.is_tech,
                             has_fivegram,
                             config,
                         );
-                        // Guard 3-letter all-caps acronyms (e.g. `RDS`, `AWS`, `SQL`, `AOT`) typed in
-                        // lowercase unconditionally (even across 2-code Tiger boundaries like `cb|ao|tx -> AOT`).
-                        if slen == 3 && en_entry.surface.chars().all(|c| c.is_ascii_uppercase()) {
-                            lm_base -= 3.5;
-                        }
                         let cf_habit = if config.enable_user_learning {
                             config.user_learning_scale
-                                * store.query_span_delta_at(None, slice, &en_entry.surface, now_secs)
+                                * (store.query_span_delta_with_half_life_ticks(
+                                    None,
+                                    slice,
+                                    &en_entry.surface,
+                                    half_life_ticks,
+                                ) + query_paired_correction(
+                                    store,
+                                    slice,
+                                    &en_entry.surface,
+                                    half_life_ticks,
+                                ))
                         } else {
                             0.0
                         };
@@ -2183,63 +2239,10 @@ fn populate_dual_edges(
                             .unwrap_or(slot_candidates.len());
                         slot_candidates.insert(insert_pos, en_edge);
                     }
-                } else if slen >= 5
-                    && config.english_typo_correct
-                    && (config.app_profile != AppProfile::General || is_standalone)
-                {
-                    // 3. Edit-distance-1 `EngTypo` recovery (`reivew -> review`).
-                    let extra_typo_pen = if has_fivegram {
-                        3.2
-                    } else if is_standalone {
-                        0.0
-                    } else {
-                        2.4
-                    };
-                    for (t_idx, (en_entry, typo_kind)) in
-                        lexicon.typo_candidates(slice, 2).into_iter().enumerate()
-                    {
-                        let (lm_raw, cs_base, char_equiv) = compute_en_auto_terms(
-                            en_entry.log_prob,
-                            slen,
-                            en_entry.is_tech,
-                            has_fivegram,
-                            config,
-                        );
-                        let lm_base = lm_raw - typo_kind.penalty() - extra_typo_pen;
-                        let cf_habit = if config.enable_user_learning {
-                            config.user_learning_scale
-                                * store.query_span_delta_at(
-                                    None,
-                                    slice,
-                                    &en_entry.surface,
-                                    now_secs,
-                                )
-                        } else {
-                            0.0
-                        };
-                        let extra_bonus = extras.span_bonus(slice, &en_entry.surface);
-                        let intrinsic = lm_base + cs_base + char_equiv + cf_habit + extra_bonus;
-                        slot_candidates.push(CandidateEdge {
-                            raw_start: base_offset + start,
-                            raw_end: base_offset + end,
-                            raw_code: slice.to_string(),
-                            surface: en_entry.surface.clone(),
-                            kind: SpanKind::EngTypo,
-                            dict_rank: t_idx + 1,
-                            locked_rank: lock_at_end,
-                            intrinsic_score: intrinsic,
-                            annotation: None,
-                            payload: EdgePayload::En {
-                                lm_base,
-                                cs_base,
-                                char_reward_equiv: char_equiv,
-                            },
-                        });
-                    }
                 }
             }
 
-            // 4. Zero-distortion 4-key (`2+2`) compound lattice bridges in `2code` mode:
+            // 3. Zero-distortion 4-key (`2+2`) compound lattice bridges in `2code` mode:
             // rescues mid-sentence 2-char compounds whose first char ranks #3..#36 from `pos+2`
             // beam pruning with bit-identical scores and `path_hash` to stepping `c1` then `c2`.
             if config.enable_1jian_stem2 && slen == 4 && lock_at_end.is_none() {
@@ -2301,6 +2304,128 @@ fn populate_dual_edges(
                                 rank2: r2,
                                 tier_delta2,
                                 rank_pen2,
+                            },
+                        });
+                    }
+                }
+            }
+
+            // 4. Unified multi-char `2..=6` CJK bridge edges (`PhraseLatticeOverlay`):
+            // 4a. Active Domain Pack phrases (`pack_overlay.lookup_phrases`).
+            if slen >= 4 && slen <= pack_overlay.max_phrase_code_len && lock_at_end.is_none() {
+                let pack_phrases = pack_overlay.lookup_phrases(slice);
+                if !pack_phrases.is_empty() {
+                    let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
+                    for op in pack_phrases {
+                        if op.requires_stem2 && !config.enable_1jian_stem2 {
+                            continue;
+                        }
+                        let plen = op.chars.len();
+                        if !(2..=6).contains(&plen) {
+                            continue;
+                        }
+                        if plen == 2
+                            && slot_candidates.iter().any(|c| {
+                                matches!(c.payload, EdgePayload::ZhCompound2 { .. })
+                                    && c.surface == op.surface
+                            })
+                        {
+                            continue;
+                        }
+                        let mut steps = [EMPTY_ZH_PHRASE_STEP; 6];
+                        let mut intrinsic = 0.0_f64;
+                        for (i, oc) in op.chars.iter().enumerate() {
+                            let sub_len = (oc.code_end - oc.code_start) as usize;
+                            let (td, rp) = compute_phrase_char_channel(
+                                oc.ch,
+                                oc.kind,
+                                oc.is_explicit_short,
+                                oc.cruise_only,
+                                oc.dict_rank as usize,
+                                sub_len,
+                                total_keys,
+                                has_fivegram,
+                                lm,
+                                config,
+                            );
+                            steps[i] = ZhPhraseStep {
+                                ch: oc.ch,
+                                code_start: oc.code_start,
+                                code_end: oc.code_end,
+                                kind: oc.kind,
+                                dict_rank: oc.dict_rank,
+                                tier_delta: td,
+                                rank_penalty: rp,
+                            };
+                            intrinsic += dict.fallback_unigram_ln_prob(oc.ch) + td + rp + char_rew;
+                        }
+                        slot_candidates.push(CandidateEdge {
+                            raw_start: base_offset + start,
+                            raw_end: base_offset + end,
+                            raw_code: slice.to_string(),
+                            surface: op.surface.clone(),
+                            kind: steps[0].kind,
+                            dict_rank: steps[0].dict_rank as usize,
+                            locked_rank: None,
+                            intrinsic_score: intrinsic,
+                            annotation: None,
+                            payload: EdgePayload::ZhPhrase {
+                                steps,
+                                len: plen as u8,
+                                entity_user_boost: 0.0,
+                                is_personal_entity: false,
+                            },
+                        });
+                    }
+                }
+            }
+
+            // 4b. P1 Personal Entities (`2..=6` CJK chars) from SQLite `personal_entities`.
+            if config.enable_user_learning && (2..=24).contains(&slen) && lock_at_end.is_none() {
+                let entities =
+                    store.lookup_personal_entities_with_half_life_ticks(slice, half_life_ticks);
+                if !entities.is_empty() {
+                    let char_rew = if has_fivegram { 2.05 } else { config.char_reward };
+                    for (surface, decayed_weight, _confirmations) in entities {
+                        let chars: Vec<char> = surface.chars().collect();
+                        let plen = chars.len();
+                        if !(2..=6).contains(&plen) {
+                            continue;
+                        }
+                        let Some(steps) = align_personal_entity_steps(
+                            slice,
+                            &chars,
+                            dict,
+                            total_keys,
+                            has_fivegram,
+                            lm,
+                            config,
+                        ) else {
+                            continue;
+                        };
+                        let entity_user_boost = config.user_learning_scale * decayed_weight;
+                        let mut intrinsic = entity_user_boost;
+                        for step in &steps[..plen] {
+                            intrinsic += dict.fallback_unigram_ln_prob(step.ch)
+                                + step.tier_delta
+                                + step.rank_penalty
+                                + char_rew;
+                        }
+                        slot_candidates.push(CandidateEdge {
+                            raw_start: base_offset + start,
+                            raw_end: base_offset + end,
+                            raw_code: slice.to_string(),
+                            surface,
+                            kind: steps[0].kind,
+                            dict_rank: steps[0].dict_rank as usize,
+                            locked_rank: None,
+                            intrinsic_score: intrinsic,
+                            annotation: None,
+                            payload: EdgePayload::ZhPhrase {
+                                steps,
+                                len: plen as u8,
+                                entity_user_boost,
+                                is_personal_entity: true,
                             },
                         });
                     }
@@ -2409,67 +2534,33 @@ fn compute_en_auto_terms(
     has_fivegram: bool,
     config: &DecodeConfig,
 ) -> (f64, f64, f64) {
-    let dev_tech = config.app_profile == AppProfile::Developer && is_tech;
-
     let cs_base = match slen {
         0 | 1 => -20.0,
-        2 => {
-            let reduce = if dev_tech { 0.7 } else { 0.0 };
-            -(config.cs_gate_2letter - reduce).max(0.0)
-        }
-        3 => {
-            let reduce = if dev_tech { 0.65 } else { 0.0 };
-            -(config.cs_gate_3letter - reduce).max(0.0)
-        }
-        4 => {
-            let reduce = if dev_tech { 0.55 } else { 0.0 };
-            -(config.cs_gate_4letter - reduce).max(0.0)
-        }
-        _ => {
-            let tech_boost = if dev_tech { 0.5 } else { 0.0 };
-            config.cs_bonus_5plus + tech_boost
-        }
+        2 => -config.cs_gate_2letter.max(0.0),
+        3 => -config.cs_gate_3letter.max(0.0),
+        4 => -config.cs_gate_4letter.max(0.0),
+        _ => config.cs_bonus_5plus,
     };
 
     if has_fivegram {
         let char_equiv = (slen as f64 / 2.55) * 2.05;
-        let non_tech_guard = if dev_tech { 0.0 } else { -2.8 };
+        let non_tech_guard = -2.8;
         let short3_guard = if slen == 3 { -1.55 } else { 0.0 };
         let lm_base =
             -2.05 * (slen as f64) + 0.40 * (raw_log_prob + 5.2) + non_tech_guard + short3_guard;
         return (lm_base, cs_base, char_equiv);
     }
 
-    if config.app_profile == AppProfile::General {
-        let non_tech_guard = if is_tech { 0.0 } else { -2.4 };
-        let short_guard = if slen == 3 {
-            -2.0
-        } else if slen == 4 && !is_tech {
-            -1.8
-        } else {
-            0.0
-        };
-        let lm_base =
-            -1.95 * (slen as f64) + 0.42 * (raw_log_prob + 5.0) + non_tech_guard + short_guard;
-        let char_equiv = (slen as f64 / 2.6) * config.char_reward;
-        return (lm_base, cs_base, char_equiv);
-    }
-
-    let extra_len_cost = if slen > 6 {
-        0.85 * ((slen - 6) as f64)
+    let non_tech_guard = if is_tech { 0.0 } else { -2.4 };
+    let short_guard = if slen == 3 {
+        -2.0
+    } else if slen == 4 && !is_tech {
+        -1.8
     } else {
         0.0
     };
-    let non_tech_guard = if is_tech {
-        0.0
-    } else if slen <= 4 {
-        -2.2
-    } else {
-        -1.2
-    };
-    let short3_guard = if slen == 3 { -1.2 } else { 0.0 };
     let lm_base =
-        -6.8 + 0.38 * (raw_log_prob + 5.0) - extra_len_cost + non_tech_guard + short3_guard;
+        -1.95 * (slen as f64) + 0.42 * (raw_log_prob + 5.0) + non_tech_guard + short_guard;
     let char_equiv = (slen as f64 / 2.6) * config.char_reward;
     (lm_base, cs_base, char_equiv)
 }
@@ -2545,17 +2636,373 @@ fn extract_context_cache_bigrams(committed_history: &str) -> HashSet<(char, char
     out
 }
 
+/// Return the last CJK character within the current trailing clause of `history`
+/// (scanning across spaces and ASCII tokens, stopping at sentence/clause punctuation).
+pub(crate) fn trailing_clause_cjk(history: &str) -> Option<char> {
+    for ch in history.chars().rev() {
+        if is_cjk_char(ch) {
+            return Some(ch);
+        }
+        if ch == ' ' || ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/') {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+const EMPTY_ZH_PHRASE_STEP: ZhPhraseStep = ZhPhraseStep {
+    ch: '\0',
+    code_start: 0,
+    code_end: 0,
+    kind: SpanKind::Primary2,
+    dict_rank: 1,
+    tier_delta: 0.0,
+    rank_penalty: 0.0,
+};
+
+#[inline]
+fn nin_user_cap(_has_fivegram: bool) -> f64 {
+    // Never allow positive habit, bigram, or personal-entity boost on unlocked `jx -> 您`
+    // so Core Invariant #3 (`你 > 您` on unlocked 2-key `jx`) holds unconditionally.
+    0.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_zh_char_channel(
+    ch: char,
+    kind: SpanKind,
+    is_explicit_short: bool,
+    cruise_only_prefix: bool,
+    dict_rank: usize,
+    sub_len: usize,
+    total_keys: usize,
+    locked: bool,
+    has_fivegram: bool,
+    lm: &ZhLm,
+    config: &DecodeConfig,
+) -> (f64, f64) {
+    let rare4_bonus = if config.enable_1jian_stem2
+        && (lm.is_oov_or_ext_5g(ch) || !lm.is_common_char_for_2code(ch))
+    {
+        0.0
+    } else {
+        config.rare4_protection_bonus
+    };
+    let raw_tier_delta = if has_fivegram {
+        match kind {
+            SpanKind::Redundant3 => -0.35 * config.redundant3_penalty,
+            SpanKind::Redundant4 => -0.35 * config.redundant4_penalty,
+            SpanKind::Primary4 => rare4_bonus + 0.55,
+            SpanKind::Primary3 => {
+                if is_explicit_short {
+                    0.45
+                } else {
+                    -0.75
+                }
+            }
+            SpanKind::Primary2 => {
+                if config.enable_1jian_stem2 {
+                    if cruise_only_prefix {
+                        -0.55
+                    } else if total_keys == 2 {
+                        if is_explicit_short {
+                            0.15
+                        } else {
+                            -2.20
+                        }
+                    } else {
+                        0.0
+                    }
+                } else if is_explicit_short {
+                    if dict_rank == 1 {
+                        0.35
+                    } else {
+                        0.20
+                    }
+                } else if total_keys == 2 {
+                    -2.20
+                } else {
+                    -0.80
+                }
+            }
+            SpanKind::Stem2 => {
+                if config.enable_1jian_stem2 {
+                    0.0
+                } else {
+                    -0.45
+                }
+            }
+            _ => 0.0,
+        }
+    } else {
+        match kind {
+            SpanKind::Redundant3 => -0.25 * config.redundant3_penalty,
+            SpanKind::Redundant4 => -0.25 * config.redundant4_penalty,
+            SpanKind::Primary4 => rare4_bonus + 0.55,
+            SpanKind::Primary3 => {
+                if is_explicit_short {
+                    0.50
+                } else {
+                    -0.40
+                }
+            }
+            SpanKind::Primary2 => {
+                if config.enable_1jian_stem2 {
+                    if cruise_only_prefix {
+                        -0.55
+                    } else if is_explicit_short && total_keys == 2 {
+                        0.15
+                    } else {
+                        0.0
+                    }
+                } else if is_explicit_short {
+                    if dict_rank == 1 {
+                        0.45
+                    } else {
+                        0.20
+                    }
+                } else {
+                    -0.60
+                }
+            }
+            SpanKind::Stem2 => {
+                if config.enable_1jian_stem2 {
+                    0.0
+                } else {
+                    -0.85
+                }
+            }
+            _ => 0.0,
+        }
+    };
+    // Explicit dictionary rule: `你` (`jx` explicit 2-code) strictly outranks `您`
+    // (`jxy` derived 2-prefix) on unlocked 2-letter `jx` (`jxy`/`jxyh`/`jx;` unaffected).
+    let nin_demotion = if ch == '您' && sub_len == 2 && !locked {
+        if has_fivegram {
+            -9.00
+        } else {
+            -2.40
+        }
+    } else {
+        0.0
+    };
+    let tier_delta = raw_tier_delta + nin_demotion;
+    let rank_scale = if has_fivegram {
+        0.05
+    } else if sub_len == 2 {
+        if config.enable_1jian_stem2 {
+            0.06
+        } else if is_explicit_short {
+            0.26
+        } else {
+            0.30
+        }
+    } else {
+        0.45
+    };
+    let rank_penalty = -rank_scale * config.rank_penalty_beta * (dict_rank.max(1) as f64).ln();
+    (tier_delta, rank_penalty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_phrase_char_channel(
+    ch: char,
+    kind: SpanKind,
+    is_explicit_short: bool,
+    cruise_only: bool,
+    dict_rank: usize,
+    sub_len: usize,
+    total_keys: usize,
+    has_fivegram: bool,
+    lm: &ZhLm,
+    config: &DecodeConfig,
+) -> (f64, f64) {
+    compute_zh_char_channel(
+        ch,
+        kind,
+        is_explicit_short,
+        cruise_only,
+        dict_rank,
+        sub_len,
+        total_keys,
+        false,
+        has_fivegram,
+        lm,
+        config,
+    )
+}
+
+fn align_entity_rec(
+    slice: &str,
+    chars: &[char],
+    idx: usize,
+    pos: usize,
+    dict: &TigerDict,
+    enable_1jian_stem2: bool,
+    out: &mut [(u8, u8, SpanKind, bool, bool, u16)],
+) -> bool {
+    let rem_chars = chars.len() - idx;
+    let rem_keys = slice.len() - pos;
+    if rem_chars == 0 {
+        return rem_keys == 0;
+    }
+    if rem_keys < rem_chars * 2 || rem_keys > rem_chars * 4 {
+        return false;
+    }
+    let ch = chars[idx];
+    for clen in [2usize, 3, 4] {
+        if pos + clen > slice.len() {
+            continue;
+        }
+        let sub = &slice[pos..pos + clen];
+        let matched = dict
+            .active_entries(sub, false)
+            .find(|(_, e)| e.ch == ch && (!e.cruise_only_prefix || enable_1jian_stem2));
+        if let Some((rank, entry)) = matched {
+            out[idx] = (
+                pos as u8,
+                (pos + clen) as u8,
+                entry.kind,
+                entry.is_explicit_short,
+                entry.cruise_only_prefix,
+                rank.min(u16::MAX as usize) as u16,
+            );
+            if align_entity_rec(
+                slice,
+                chars,
+                idx + 1,
+                pos + clen,
+                dict,
+                enable_1jian_stem2,
+                out,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_personal_entity_steps(
+    slice: &str,
+    chars: &[char],
+    dict: &TigerDict,
+    total_keys: usize,
+    has_fivegram: bool,
+    lm: &ZhLm,
+    config: &DecodeConfig,
+) -> Option<[ZhPhraseStep; 6]> {
+    let plen = chars.len();
+    if !(2..=6).contains(&plen) || slice.len() < plen * 2 || slice.len() > u8::MAX as usize {
+        return None;
+    }
+    let mut raw_align = [(0u8, 0u8, SpanKind::Primary2, false, false, 64u16); 6];
+    let aligned = align_entity_rec(
+        slice,
+        chars,
+        0,
+        0,
+        dict,
+        config.enable_1jian_stem2,
+        &mut raw_align[..plen],
+    );
+
+    if !aligned {
+        // Fallback: split `slice` evenly across `plen` chars (e.g. rare char >7500 rank in 2code)
+        // using conservative tail rank `64` and `is_explicit_short = false` (never rank 1).
+        // In standard mode (`!enable_1jian_stem2`), only allow this fallback when every unaligned
+        // char is genuine dictionary OOV so 2code `cruise_only_prefix` entities never leak in.
+        let base_len = slice.len() / plen;
+        let rem = slice.len() % plen;
+        let mut cursor = 0usize;
+        for i in 0..plen {
+            let clen = base_len + usize::from(i < rem);
+            if !config.enable_1jian_stem2 {
+                let sub = &slice[cursor..cursor + clen];
+                let ch = chars[i];
+                let std_aligned = dict
+                    .active_entries(sub, false)
+                    .any(|(_, e)| e.ch == ch && !e.cruise_only_prefix);
+                if !std_aligned && dict.contains_char(ch) {
+                    return None;
+                }
+            }
+            let kind = match clen {
+                2 => SpanKind::Primary2,
+                3 => SpanKind::Primary3,
+                _ => SpanKind::Primary4,
+            };
+            let cruise_only = clen == 2 && config.enable_1jian_stem2;
+            raw_align[i] = (
+                cursor as u8,
+                (cursor + clen) as u8,
+                kind,
+                false,
+                cruise_only,
+                64,
+            );
+            cursor += clen;
+        }
+    }
+
+    let mut steps = [EMPTY_ZH_PHRASE_STEP; 6];
+    for i in 0..plen {
+        let (cs, ce, kind, is_explicit_short, cruise_only, rank) = raw_align[i];
+        let sub_len = (ce - cs) as usize;
+        let (td, rp) = compute_phrase_char_channel(
+            chars[i],
+            kind,
+            is_explicit_short,
+            cruise_only,
+            rank as usize,
+            sub_len,
+            total_keys,
+            has_fivegram,
+            lm,
+            config,
+        );
+        steps[i] = ZhPhraseStep {
+            ch: chars[i],
+            code_start: cs,
+            code_end: ce,
+            kind,
+            dict_rank: rank,
+            tier_delta: td,
+            rank_penalty: rp,
+        };
+    }
+    Some(steps)
+}
+
+#[inline]
+fn query_paired_correction(
+    store: &UserStore,
+    raw_code: &str,
+    surface: &str,
+    half_life_ticks: u64,
+) -> f64 {
+    let d = store.paired_correction_delta_with_half_life_ticks(raw_code, surface, half_life_ticks);
+    if d != 0.0 || !raw_code.bytes().any(|b| b.is_ascii_uppercase()) {
+        d
+    } else {
+        let lower = raw_code.to_ascii_lowercase();
+        store.paired_correction_delta_with_half_life_ticks(&lower, surface, half_life_ticks)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_beam_dp(
     total_keys: usize,
     committed_history: &str,
     frozen: &[FrozenConstraint],
     horizon: usize,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
@@ -2584,7 +3031,7 @@ fn run_beam_dp(
     };
     let final_beam_width = beam_width.max(32).max(max_returned_cands);
     let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
-    let history_last_cjk = committed_history.chars().rev().find(|&c| is_cjk_char(c));
+    let history_last_cjk = trailing_clause_cjk(committed_history);
 
     let mut init_fg = [0u32; 4];
     let init_fg_len: u8 = if seed_tail_len == 0 {
@@ -2592,17 +3039,19 @@ fn run_beam_dp(
         1
     } else {
         let st = seed_tail_len as usize;
-        if st < 4 && seed_tokens[0] == ContextToken::Bos {
+        let fg_take = st.min(4);
+        let fg_start = st - fg_take;
+        if fg_take < 4 && seed_tokens[0] == ContextToken::Bos {
             init_fg[0] = BOS_CP;
-            for i in 0..st {
-                init_fg[i + 1] = seed_tail[i] as u32;
+            for i in 0..fg_take {
+                init_fg[i + 1] = seed_tail[fg_start + i] as u32;
             }
-            (st + 1) as u8
+            (fg_take + 1) as u8
         } else {
-            for i in 0..st {
-                init_fg[i] = seed_tail[i] as u32;
+            for i in 0..fg_take {
+                init_fg[i] = seed_tail[fg_start + i] as u32;
             }
-            st as u8
+            fg_take as u8
         }
     };
 
@@ -2699,11 +3148,11 @@ fn run_beam_dp(
                         false,
                         edge,
                         history_last_cjk,
-                        now_secs,
                         config,
                         dict,
                         lm,
                         store,
+                        pack_overlay,
                         extras,
                         prob_cache.as_deref_mut(),
                     );
@@ -2723,6 +3172,7 @@ fn run_beam_dp(
                     has_fg,
                     &edges_by_start[pos],
                     lm,
+                    pack_overlay,
                     is_2code,
                     is_2code && pos <= 10,
                     &mut state_counts,
@@ -2752,11 +3202,11 @@ fn run_beam_dp(
                         false,
                         edge,
                         history_last_cjk,
-                        now_secs,
                         config,
                         dict,
                         lm,
                         store,
+                        pack_overlay,
                         extras,
                         prob_cache.as_deref_mut(),
                     );
@@ -2775,6 +3225,7 @@ fn run_beam_dp(
                     has_fg,
                     &[],
                     lm,
+                    pack_overlay,
                     is_2code,
                     snap_early,
                     &mut state_counts,
@@ -2794,6 +3245,7 @@ fn run_beam_dp(
                     has_fg,
                     &[],
                     lm,
+                    pack_overlay,
                     is_2code,
                     snap_early,
                     &mut state_counts,
@@ -2832,11 +3284,11 @@ fn run_beam_dp(
                     true,
                     tail_edge,
                     history_last_cjk,
-                    now_secs,
                     config,
                     dict,
                     lm,
                     store,
+                    pack_overlay,
                     extras,
                     prob_cache.as_deref_mut(),
                 );
@@ -2852,6 +3304,7 @@ fn run_beam_dp(
         has_fg,
         &[],
         lm,
+        pack_overlay,
         is_2code,
         false,
         &mut state_counts,
@@ -2872,6 +3325,7 @@ fn run_beam_dp(
     for (idx, node) in final_nodes.iter().enumerate() {
         let mut adj_score = node.score;
         let mut eos_pure_lm = 0.0_f64;
+        let mut entity_iso_exemption = 0.0_f64;
         collect_node_chain(node, &arena, &mut chain_buf);
         if has_fg {
             let ends_complete_zh = chain_buf.last().is_some_and(|n| {
@@ -2880,7 +3334,7 @@ fn run_beam_dp(
             }) && matches!(node.tokens[1], ContextToken::Zh(_));
             if ends_complete_zh
                 && node.fg_hist_len > 0
-                && (chain_buf.len() >= 2 || !committed_history.is_empty())
+                && (node.span_count >= 2 || !committed_history.is_empty())
             {
                 let h_slice = &node.fg_hist[..node.fg_hist_len as usize];
                 let eos_lp = if let Some(pc) = prob_cache.as_deref_mut() {
@@ -2916,6 +3370,30 @@ fn run_beam_dp(
                     if let EdgePayload::ZhCompound2 { c1, c2, .. } = &edge.payload {
                         adj_score -= lm.char_isolation_penalty_5g(*c1, left_zh, Some(*c2));
                         adj_score -= lm.char_isolation_penalty_5g(*c2, Some(*c1), right_zh);
+                    } else if let EdgePayload::ZhPhrase {
+                        steps,
+                        len,
+                        is_personal_entity,
+                        ..
+                    } = &edge.payload
+                    {
+                        let plen = *len as usize;
+                        let has_unlocked_nin = steps[..plen].iter().any(|st| {
+                            st.ch == '您'
+                                && &edge.raw_code[st.code_start as usize..st.code_end as usize]
+                                    == "jx"
+                        });
+                        let exempt_iso = *is_personal_entity && !has_unlocked_nin;
+                        for k in 0..plen {
+                            let l = if k == 0 { left_zh } else { Some(steps[k - 1].ch) };
+                            let r = if k + 1 == plen { right_zh } else { Some(steps[k + 1].ch) };
+                            let iso = lm.char_isolation_penalty_5g(steps[k].ch, l, r);
+                            if exempt_iso {
+                                entity_iso_exemption += iso;
+                            } else {
+                                adj_score -= iso;
+                            }
+                        }
                     } else if matches!(
                         edge.kind,
                         SpanKind::Primary2
@@ -2965,6 +3443,31 @@ fn run_beam_dp(
                     zh_run.push(*c2);
                     adj_score -= lm.char_isolation_penalty_3g(left_zh, *c1, Some(*c2), dict);
                     adj_score -= lm.char_isolation_penalty_3g(Some(*c1), *c2, right_zh, dict);
+                } else if let EdgePayload::ZhPhrase {
+                    steps,
+                    len,
+                    is_personal_entity,
+                    ..
+                } = &edge.payload
+                {
+                    let plen = *len as usize;
+                    let has_unlocked_nin = steps[..plen].iter().any(|st| {
+                        st.ch == '您'
+                            && &edge.raw_code[st.code_start as usize..st.code_end as usize] == "jx"
+                    });
+                    let exempt_iso = *is_personal_entity && !has_unlocked_nin;
+                    for k in 0..plen {
+                        let ch = steps[k].ch;
+                        zh_run.push(ch);
+                        let l = if k == 0 { left_zh } else { Some(steps[k - 1].ch) };
+                        let r = if k + 1 == plen { right_zh } else { Some(steps[k + 1].ch) };
+                        let iso = lm.char_isolation_penalty_3g(l, ch, r, dict);
+                        if exempt_iso {
+                            entity_iso_exemption += iso;
+                        } else {
+                            adj_score -= iso;
+                        }
+                    }
                 } else {
                     let is_zh_span = matches!(
                         edge.kind,
@@ -2983,14 +3486,14 @@ fn run_beam_dp(
                         }
                     } else {
                         if zh_run.len() >= 3 {
-                            adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+                            adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run, Some(pack_overlay));
                         }
                         zh_run.clear();
                     }
                 }
             }
             if zh_run.len() >= 3 {
-                adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run);
+                adj_score += 0.65 * lm.nbest_partition_adjustment(&zh_run, Some(pack_overlay));
             }
         }
         let mut cache_bonus = 0.0_f64;
@@ -3033,7 +3536,10 @@ fn run_beam_dp(
                 adj_score += cache_bonus;
             }
         }
-        scored_finals.push((adj_score, eos_pure_lm, cache_bonus, idx));
+        let user_score: f64 = chain_buf.iter().map(|n| n.user_delta).sum::<f64>()
+            + cache_bonus
+            + entity_iso_exemption;
+        scored_finals.push((adj_score, eos_pure_lm, user_score, idx));
     }
 
     scored_finals.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -3058,10 +3564,7 @@ fn run_beam_dp(
         let mut limit_spans = 0usize;
         for best_sp in &best_spans {
             if best_sp.raw_end > horizon
-                || matches!(
-                    best_sp.kind,
-                    SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
-                )
+                || matches!(best_sp.kind, SpanKind::IncompleteTail | SpanKind::EngAuto)
             {
                 break;
             }
@@ -3119,16 +3622,20 @@ fn run_beam_dp(
             };
             if agreed_len > min_frozen_spans {
                 let base_freeze_gap = if has_fg || lm.has_neural() { 4.5 } else { 3.0 };
+                let max_model_score = scored_finals
+                    .iter()
+                    .map(|&(s, _, u, _)| s - u)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let mut cand_spans: Vec<LogicalSpan<'_>> = Vec::with_capacity(agreed_len + 4);
-                for (rank_idx, &(cand_score, _, _, idx)) in scored_finals.iter().enumerate().skip(1)
+                for (rank_idx, &(cand_score, _, cand_user_score, idx)) in
+                    scored_finals.iter().enumerate().skip(1)
                 {
-                    let gap = best_score - cand_score;
-                    let within_window =
-                        gap <= base_freeze_gap || (has_fg && rank_idx < 8 && gap <= 6.5);
+                    let total_gap = best_score - cand_score;
+                    let model_gap = max_model_score - (cand_score - cand_user_score);
+                    let effective_gap = total_gap.min(model_gap);
+                    let within_window = effective_gap <= base_freeze_gap
+                        || (has_fg && rank_idx < 8 && effective_gap <= 6.5);
                     if !within_window {
-                        if !has_fg || rank_idx >= 8 {
-                            break;
-                        }
                         continue;
                     }
                     collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
@@ -3181,7 +3688,7 @@ fn run_beam_dp(
     };
     let mut seen_rendered: HashSet<String> = HashSet::with_capacity(materialize_cap * 2);
     let mut unique_hyps: Vec<BeamHyp> = Vec::with_capacity(materialize_cap);
-    for (adj_score, eos_pure_lm, cache_bonus, idx) in scored_finals {
+    for (adj_score, eos_pure_lm, user_score, idx) in scored_finals {
         collect_node_chain(&final_nodes[idx], &arena, &mut chain_buf);
         let mut rendered = String::new();
         for n in &chain_buf {
@@ -3191,19 +3698,17 @@ fn run_beam_dp(
         if seen_rendered.insert(rendered) {
             let pure_lm1_score: f64 =
                 chain_buf.iter().map(|n| n.step_pure_lm).sum::<f64>() + eos_pure_lm;
-            let user_score: f64 =
-                chain_buf.iter().map(|n| n.user_delta).sum::<f64>() + cache_bonus;
             let spans = materialize_spans(
                 &chain_buf,
                 &arena,
                 edges_by_start,
                 tail_edges_by_start,
                 history_last_cjk,
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 prob_cache.as_deref_mut(),
             );
@@ -3316,6 +3821,15 @@ fn expand_chain_logical_spans<'a>(
                 surface: LogicalSurface::Char(*c2),
                 kind: *kind2,
             });
+        } else if let EdgePayload::ZhPhrase { steps, len, .. } = &edge.payload {
+            for step in &steps[..(*len as usize)] {
+                out.push(LogicalSpan {
+                    raw_start: edge.raw_start + step.code_start as usize,
+                    raw_end: edge.raw_start + step.code_end as usize,
+                    surface: LogicalSurface::Char(step.ch),
+                    kind: step.kind,
+                });
+            }
         } else {
             out.push(LogicalSpan {
                 raw_start: edge.raw_start,
@@ -3334,11 +3848,11 @@ fn materialize_spans(
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
     history_last_cjk: Option<char>,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     mut prob_cache: Option<&mut FivegramProbCache>,
 ) -> Vec<SpanRangeDebug> {
@@ -3378,17 +3892,18 @@ fn materialize_spans(
                 *tier_delta1,
                 *rank_pen1,
                 true,
+                false,
                 prev_hyp.tokens,
                 &prev_hyp.zh_tail,
                 prev_hyp.zh_tail_len,
                 &prev_hyp.fg_hist,
                 prev_hyp.fg_hist_len,
                 prev_cjk,
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 prob_cache.as_deref_mut(),
             );
@@ -3399,17 +3914,18 @@ fn materialize_spans(
                 *tier_delta2,
                 *rank_pen2,
                 true,
+                false,
                 step1.next_tokens,
                 &step1.next_tail,
                 step1.next_tail_len,
                 &step1.next_fg,
                 step1.next_fg_len,
                 Some(*c1),
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 prob_cache.as_deref_mut(),
             );
@@ -3458,6 +3974,135 @@ fn materialize_spans(
                     total_span_score: step2.total_span_score,
                 },
             });
+            continue;
+        }
+        if let EdgePayload::ZhPhrase {
+            steps,
+            len,
+            entity_user_boost,
+            is_personal_entity,
+        } = &edge.payload
+        {
+            let plen = *len as usize;
+            let prev_hyp = &arena[node.prev_node as usize];
+            let mut cur_tokens = prev_hyp.tokens;
+            let mut cur_tail = prev_hyp.zh_tail;
+            let mut cur_tail_len = prev_hyp.zh_tail_len;
+            let mut cur_fg = prev_hyp.fg_hist;
+            let mut cur_fg_len = prev_hyp.fg_hist_len;
+            let mut cur_prev_cjk = match prev_hyp.tokens[1] {
+                ContextToken::Zh(c) => Some(c),
+                _ if node.edge_pos == 0 => history_last_cjk,
+                _ => None,
+            };
+            let has_unlocked_nin = steps[..plen].iter().any(|st| {
+                st.ch == '您'
+                    && &edge.raw_code[st.code_start as usize..st.code_end as usize] == "jx"
+            });
+            let mut nin_user_budget = if has_unlocked_nin {
+                nin_user_cap(lm.has_fivegram())
+            } else {
+                f64::INFINITY
+            };
+            for (idx, step) in steps[..plen].iter().enumerate() {
+                let mut s_buf = [0u8; 4];
+                let s = step.ch.encode_utf8(&mut s_buf);
+                let cs = step.code_start as usize;
+                let ce = step.code_end as usize;
+                let sub_code = &edge.raw_code[cs..ce];
+                let ev = eval_zh_step(
+                    step.ch,
+                    sub_code,
+                    s,
+                    step.tier_delta,
+                    step.rank_penalty,
+                    true,
+                    false,
+                    cur_tokens,
+                    &cur_tail,
+                    cur_tail_len,
+                    &cur_fg,
+                    cur_fg_len,
+                    cur_prev_cjk,
+                    config,
+                    dict,
+                    lm,
+                    store,
+                    pack_overlay,
+                    extras,
+                    prob_cache.as_deref_mut(),
+                );
+                let oov_exemption = if *is_personal_entity
+                    && lm.has_fivegram()
+                    && ev.matched_word_w == 0.0
+                    && lm.is_oov_or_ext_5g(step.ch)
+                {
+                    4.5
+                } else {
+                    0.0
+                };
+                let internal_oov_rescue = if *is_personal_entity
+                    && idx > 0
+                    && ev.matched_order <= 1
+                    && *entity_user_boost > 0.0
+                {
+                    let strength = (*entity_user_boost / 1.80).clamp(0.0, 1.0);
+                    (-2.0 - (ev.lm_score + oov_exemption)).clamp(0.0, 5.5) * strength
+                } else {
+                    0.0
+                };
+                let raw_extra_boost = oov_exemption
+                    + internal_oov_rescue
+                    + if idx + 1 == plen { *entity_user_boost } else { 0.0 };
+                let (capped_step_user, capped_extra_boost) = if has_unlocked_nin {
+                    let step_u = if ev.user_delta > 0.0 {
+                        let allowed = ev.user_delta.min(nin_user_budget);
+                        nin_user_budget = (nin_user_budget - allowed).max(0.0);
+                        allowed
+                    } else {
+                        ev.user_delta
+                    };
+                    let extra_u = if raw_extra_boost > 0.0 {
+                        let allowed = raw_extra_boost.min(nin_user_budget);
+                        nin_user_budget = (nin_user_budget - allowed).max(0.0);
+                        allowed
+                    } else {
+                        raw_extra_boost
+                    };
+                    (step_u, extra_u)
+                } else {
+                    (ev.user_delta, raw_extra_boost)
+                };
+                let step_user_adj = capped_step_user - ev.user_delta;
+                spans.push(SpanRangeDebug {
+                    raw_start: edge.raw_start + cs,
+                    raw_end: edge.raw_start + ce,
+                    matched_order: ev.matched_order,
+                    hist_depth: ev.hist_depth,
+                    matched_word_w: ev.matched_word_w,
+                    debug: SpanDebug {
+                        raw_code: sub_code.to_string(),
+                        surface: s.to_string(),
+                        kind: step.kind,
+                        dict_rank: step.dict_rank as usize,
+                        locked_rank: None,
+                        is_frozen: false,
+                        lm_score: ev.lm_score,
+                        tier_delta: step.tier_delta,
+                        rank_penalty: step.rank_penalty,
+                        cs_delta: ev.cs_delta,
+                        user_delta: capped_step_user + capped_extra_boost,
+                        annotation: None,
+                        total_span_score: ev.total_span_score + step_user_adj + capped_extra_boost,
+                    },
+                });
+                cur_tokens = ev.next_tokens;
+                cur_tail = ev.next_tail;
+                cur_tail_len = ev.next_tail_len;
+                cur_fg = ev.next_fg;
+                cur_fg_len = ev.next_fg_len;
+                cur_prev_cjk = Some(step.ch);
+            }
             continue;
         }
         let (tier_delta, rank_penalty) = match &edge.payload {
@@ -3521,6 +4166,27 @@ fn matches_frozen(edge: &CandidateEdge, frozen: &[FrozenConstraint], frozen_end:
         }
         return true;
     }
+    if let EdgePayload::ZhPhrase { steps, len, .. } = &edge.payload {
+        for step in &steps[..(*len as usize)] {
+            let sub_start = edge.raw_start + step.code_start as usize;
+            let sub_end = edge.raw_start + step.code_end as usize;
+            if sub_start >= frozen_end {
+                break;
+            }
+            if sub_end > frozen_end {
+                return false;
+            }
+            let mut s_buf = [0u8; 4];
+            let s: &str = step.ch.encode_utf8(&mut s_buf);
+            let ok = frozen
+                .iter()
+                .any(|fc| fc.raw_start == sub_start && fc.raw_end == sub_end && fc.surface == s);
+            if !ok {
+                return false;
+            }
+        }
+        return true;
+    }
     if edge.raw_end > frozen_end {
         return false;
     }
@@ -3552,7 +4218,7 @@ struct ZhStepEval {
     matched_order: u8,
     hist_depth: u8,
     next_tokens: [ContextToken; 2],
-    next_tail: [char; 4],
+    next_tail: [char; 5],
     next_tail_len: u8,
     next_fg: [u32; 4],
     next_fg_len: u8,
@@ -3567,23 +4233,30 @@ fn eval_zh_step(
     tier_delta: f64,
     rank_penalty: f64,
     apply_oov_guard: bool,
+    locked: bool,
     tokens: [ContextToken; 2],
-    zh_tail: &[char; 4],
+    zh_tail: &[char; 5],
     zh_tail_len: u8,
     fg_hist: &[u32; 4],
     fg_hist_len: u8,
     prev_cjk: Option<char>,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     prob_cache: Option<&mut FivegramProbCache>,
 ) -> ZhStepEval {
     let prev2 = tokens[0];
     let prev1 = tokens[1];
     let has_fg = lm.has_fivegram();
+    let half_life_ticks = config.habit_half_life_ticks;
+    let overlay_opt = if pack_overlay.zh_phrases_short.is_empty() {
+        None
+    } else {
+        Some(pack_overlay)
+    };
     let bd = if has_fg {
         let h_slice = &fg_hist[..fg_hist_len as usize];
         if let Some(pc) = prob_cache {
@@ -3593,22 +4266,36 @@ fn eval_zh_step(
                 zh_tail,
                 zh_tail_len,
                 apply_oov_guard,
+                overlay_opt,
                 pc,
             )
         } else {
-            lm.score_zh_5g_detailed(ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard)
+            lm.score_zh_5g_detailed(
+                ch,
+                h_slice,
+                zh_tail,
+                zh_tail_len,
+                apply_oov_guard,
+                overlay_opt,
+            )
         }
     } else {
-        lm.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict)
+        lm.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, dict, overlay_opt)
     };
     let lm_score = bd.total;
     let cs_delta = lm.cross_right_bonus(prev1, ch);
     let char_rew = if has_fg { 2.05 } else { config.char_reward };
     let mut user_delta = if config.enable_user_learning {
         let mut d = config.user_learning_scale
-            * store.query_span_delta_at(prev_cjk, raw_code, surface, now_secs);
+            * (store.query_span_delta_with_half_life_ticks(
+                prev_cjk,
+                raw_code,
+                surface,
+                half_life_ticks,
+            ) + query_paired_correction(store, raw_code, surface, half_life_ticks));
         if let Some(pc) = prev_cjk {
-            d += config.user_learning_scale * store.query_bigram_bonus(pc, ch);
+            d += config.user_learning_scale
+                * store.query_bigram_bonus_with_half_life_ticks(pc, ch, half_life_ticks);
         }
         d
     } else {
@@ -3616,18 +4303,26 @@ fn eval_zh_step(
     };
     user_delta += extras.span_bonus(raw_code, surface)
         + extras.zh_tail_entity_bonus(zh_tail, zh_tail_len, ch);
+    if !locked && raw_code == "jx" {
+        if ch == '您' && user_delta > 0.0 {
+            user_delta = user_delta.min(nin_user_cap(has_fg));
+        } else if ch == '你' && user_delta < 0.0 {
+            user_delta = 0.0;
+        }
+    }
     let total_span_score = lm_score + tier_delta + rank_penalty + cs_delta + char_rew + user_delta;
 
     let mut next_tail = *zh_tail;
-    let next_tail_len = if (zh_tail_len as usize) < 4 {
+    let next_tail_len = if (zh_tail_len as usize) < 5 {
         next_tail[zh_tail_len as usize] = ch;
         zh_tail_len + 1
     } else {
         next_tail[0] = next_tail[1];
         next_tail[1] = next_tail[2];
         next_tail[2] = next_tail[3];
-        next_tail[3] = ch;
-        4
+        next_tail[3] = next_tail[4];
+        next_tail[4] = ch;
+        5
     };
 
     let mut next_fg = *fg_hist;
@@ -3668,16 +4363,17 @@ fn extend_node(
     is_tail: bool,
     edge: &CandidateEdge,
     history_last_cjk: Option<char>,
-    now_secs: u64,
     config: &DecodeConfig,
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
     extras: &ExtraScoringContext<'_>,
     prob_cache: Option<&mut FivegramProbCache>,
 ) -> ArenaNode {
     let prev2 = hyp.tokens[0];
     let prev1 = hyp.tokens[1];
+    let half_life_ticks = config.habit_half_life_ticks;
     let is_py_or_custom = matches!(edge.kind, SpanKind::PinyinLookup | SpanKind::CustomPhrase);
     let span_count = hyp.span_count.saturating_add(1);
 
@@ -3701,17 +4397,18 @@ fn extend_node(
                 *tier_delta,
                 *rank_penalty,
                 edge.locked_rank.is_none(),
+                edge.locked_rank.is_some(),
                 hyp.tokens,
                 &hyp.zh_tail,
                 hyp.zh_tail_len,
                 &hyp.fg_hist,
                 hyp.fg_hist_len,
                 prev_cjk,
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 prob_cache,
             );
@@ -3766,17 +4463,18 @@ fn extend_node(
                 *tier_delta1,
                 *rank_pen1,
                 true,
+                false,
                 hyp.tokens,
                 &hyp.zh_tail,
                 hyp.zh_tail_len,
                 &hyp.fg_hist,
                 hyp.fg_hist_len,
                 prev_cjk,
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 pc.as_deref_mut(),
             );
@@ -3787,17 +4485,18 @@ fn extend_node(
                 *tier_delta2,
                 *rank_pen2,
                 true,
+                false,
                 step1.next_tokens,
                 &step1.next_tail,
                 step1.next_tail_len,
                 &step1.next_fg,
                 step1.next_fg_len,
                 Some(*c1),
-                now_secs,
                 config,
                 dict,
                 lm,
                 store,
+                pack_overlay,
                 extras,
                 pc,
             );
@@ -3830,6 +4529,152 @@ fn extend_node(
                 is_py_or_custom: false,
             }
         }
+        EdgePayload::ZhPhrase {
+            steps,
+            len,
+            entity_user_boost,
+            is_personal_entity,
+        } => {
+            let plen = *len as usize;
+            let mut pc = prob_cache;
+            let mut cur_tokens = hyp.tokens;
+            let mut cur_tail = hyp.zh_tail;
+            let mut cur_tail_len = hyp.zh_tail_len;
+            let mut cur_fg = hyp.fg_hist;
+            let mut cur_fg_len = hyp.fg_hist_len;
+            let mut cur_prev_cjk = prev_cjk;
+            let mut cur_hash = hyp.path_hash;
+            let mut cur_score = hyp.score;
+            let mut sum_lm = 0.0_f64;
+            let mut sum_pure_lm = 0.0_f64;
+            let mut sum_cs = 0.0_f64;
+            let mut sum_user = 0.0_f64;
+            let mut sum_total = 0.0_f64;
+            let mut last_word_w = 0.0_f32;
+            let mut last_matched_order = 0_u8;
+            let mut last_hist_depth = 0_u8;
+
+            let has_unlocked_nin = steps[..plen].iter().any(|st| {
+                st.ch == '您'
+                    && &edge.raw_code[st.code_start as usize..st.code_end as usize] == "jx"
+            });
+            let mut nin_user_budget = if has_unlocked_nin {
+                nin_user_cap(lm.has_fivegram())
+            } else {
+                f64::INFINITY
+            };
+
+            for (idx, step) in steps[..plen].iter().enumerate() {
+                let mut s_buf = [0u8; 4];
+                let s = step.ch.encode_utf8(&mut s_buf);
+                let sub_code = &edge.raw_code[step.code_start as usize..step.code_end as usize];
+                let ev = eval_zh_step(
+                    step.ch,
+                    sub_code,
+                    s,
+                    step.tier_delta,
+                    step.rank_penalty,
+                    true,
+                    false,
+                    cur_tokens,
+                    &cur_tail,
+                    cur_tail_len,
+                    &cur_fg,
+                    cur_fg_len,
+                    cur_prev_cjk,
+                    config,
+                    dict,
+                    lm,
+                    store,
+                    pack_overlay,
+                    extras,
+                    pc.as_deref_mut(),
+                );
+                let oov_exemption = if *is_personal_entity
+                    && lm.has_fivegram()
+                    && ev.matched_word_w == 0.0
+                    && lm.is_oov_or_ext_5g(step.ch)
+                {
+                    4.5
+                } else {
+                    0.0
+                };
+                let internal_oov_rescue = if *is_personal_entity
+                    && idx > 0
+                    && ev.matched_order <= 1
+                    && *entity_user_boost > 0.0
+                {
+                    let strength = (*entity_user_boost / 1.80).clamp(0.0, 1.0);
+                    (-2.0 - (ev.lm_score + oov_exemption)).clamp(0.0, 5.5) * strength
+                } else {
+                    0.0
+                };
+                let raw_extra_boost = oov_exemption
+                    + internal_oov_rescue
+                    + if idx + 1 == plen { *entity_user_boost } else { 0.0 };
+                let (capped_step_user, capped_extra_boost) = if has_unlocked_nin {
+                    let step_u = if ev.user_delta > 0.0 {
+                        let allowed = ev.user_delta.min(nin_user_budget);
+                        nin_user_budget = (nin_user_budget - allowed).max(0.0);
+                        allowed
+                    } else {
+                        ev.user_delta
+                    };
+                    let extra_u = if raw_extra_boost > 0.0 {
+                        let allowed = raw_extra_boost.min(nin_user_budget);
+                        nin_user_budget = (nin_user_budget - allowed).max(0.0);
+                        allowed
+                    } else {
+                        raw_extra_boost
+                    };
+                    (step_u, extra_u)
+                } else {
+                    (ev.user_delta, raw_extra_boost)
+                };
+                let step_user_adj = capped_step_user - ev.user_delta;
+                let step_total = ev.total_span_score + step_user_adj + capped_extra_boost;
+                cur_hash = hash_span_step(cur_hash, s, step.kind);
+                cur_score += step_total;
+                sum_lm += ev.lm_score;
+                sum_pure_lm += ev.pure_lm;
+                sum_cs += ev.cs_delta;
+                sum_user += capped_step_user + capped_extra_boost;
+                sum_total += step_total;
+                last_word_w = ev.matched_word_w;
+                last_matched_order = ev.matched_order;
+                last_hist_depth = ev.hist_depth;
+                cur_tokens = ev.next_tokens;
+                cur_tail = ev.next_tail;
+                cur_tail_len = ev.next_tail_len;
+                cur_fg = ev.next_fg;
+                cur_fg_len = ev.next_fg_len;
+                cur_prev_cjk = Some(step.ch);
+            }
+
+            ArenaNode {
+                score: cur_score,
+                path_hash: cur_hash,
+                lm_score: sum_lm,
+                step_pure_lm: sum_pure_lm,
+                cs_delta: sum_cs,
+                user_delta: sum_user,
+                total_span_score: sum_total,
+                tokens: cur_tokens,
+                zh_tail: cur_tail,
+                fg_hist: cur_fg,
+                prev_node,
+                edge_pos: pos as u32,
+                edge_idx,
+                step_word_w: last_word_w,
+                span_count: hyp.span_count.saturating_add(plen as u16),
+                zh_tail_len: cur_tail_len,
+                fg_hist_len: cur_fg_len,
+                matched_order: last_matched_order,
+                hist_depth: last_hist_depth,
+                is_tail,
+                is_py_or_custom: false,
+            }
+        }
         EdgePayload::En {
             lm_base,
             cs_base,
@@ -3841,7 +4686,17 @@ fn extend_node(
             let cs_delta = *cs_base + x_left;
             let mut user_delta = if config.enable_user_learning {
                 config.user_learning_scale
-                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs)
+                    * (store.query_span_delta_with_half_life_ticks(
+                        prev_cjk,
+                        &edge.raw_code,
+                        &edge.surface,
+                        half_life_ticks,
+                    ) + query_paired_correction(
+                        store,
+                        &edge.raw_code,
+                        &edge.surface,
+                        half_life_ticks,
+                    ))
             } else {
                 0.0
             };
@@ -3868,7 +4723,7 @@ fn extend_node(
                 user_delta,
                 total_span_score,
                 tokens: next_tokens,
-                zh_tail: ['\0'; 4],
+                zh_tail: ['\0'; 5],
                 fg_hist: bridged_fg,
                 prev_node,
                 edge_pos: pos as u32,
@@ -3896,11 +4751,26 @@ fn extend_node(
             };
             let mut user_delta = if config.enable_user_learning {
                 let mut d = config.user_learning_scale
-                    * store.query_span_delta_at(prev_cjk, &edge.raw_code, &edge.surface, now_secs);
+                    * (store.query_span_delta_with_half_life_ticks(
+                        prev_cjk,
+                        &edge.raw_code,
+                        &edge.surface,
+                        half_life_ticks,
+                    ) + query_paired_correction(
+                        store,
+                        &edge.raw_code,
+                        &edge.surface,
+                        half_life_ticks,
+                    ));
                 if edge.surface.chars().count() == 1 {
                     if let (Some(pc), Some(c)) = (prev_cjk, first_ch) {
                         if is_cjk_char(c) {
-                            d += config.user_learning_scale * store.query_bigram_bonus(pc, c);
+                            d += config.user_learning_scale
+                                * store.query_bigram_bonus_with_half_life_ticks(
+                                    pc,
+                                    c,
+                                    half_life_ticks,
+                                );
                         }
                     }
                 }
@@ -3922,14 +4792,15 @@ fn extend_node(
             for ch in edge.surface.chars().filter(|&c| is_cjk_char(c)) {
                 any_cjk = true;
                 next_tokens = [next_tokens[1], ContextToken::Zh(ch)];
-                if (next_tail_len as usize) < 4 {
+                if (next_tail_len as usize) < 5 {
                     next_tail[next_tail_len as usize] = ch;
                     next_tail_len += 1;
                 } else {
                     next_tail[0] = next_tail[1];
                     next_tail[1] = next_tail[2];
                     next_tail[2] = next_tail[3];
-                    next_tail[3] = ch;
+                    next_tail[3] = next_tail[4];
+                    next_tail[4] = ch;
                 }
                 if (next_fg_len as usize) < 4 {
                     next_fg[next_fg_len as usize] = ch as u32;
@@ -3947,7 +4818,7 @@ fn extend_node(
                 } else {
                     [prev1, ContextToken::En]
                 };
-                next_tail = ['\0'; 4];
+                next_tail = ['\0'; 5];
                 next_tail_len = 0;
                 let (bridged_fg, bridged_len) =
                     bridge_fivegram_hist(&hyp.fg_hist, hyp.fg_hist_len);
@@ -4012,6 +4883,7 @@ fn prune_nodes_into(
     has_fg: bool,
     next_edges: &[CandidateEdge],
     lm: &ZhLm,
+    pack_overlay: &PackOverlay,
     is_2code: bool,
     early_funnel: bool,
     state_counts: &mut HashMap<([ContextToken; 2], u64), u8>,
@@ -4093,10 +4965,10 @@ fn prune_nodes_into(
             let mut lookahead_bonus = 0.0_f64;
             if !node.is_tail {
                 if let ContextToken::Zh(c1) = node.tokens[1] {
-                    if lm.max_pair_cohesion(c1) >= 0.85 {
+                    if lm.max_pair_cohesion(c1).max(pack_overlay.max_pair_cohesion(c1)) >= 0.85 {
                         let mut best_la = 0.0_f64;
                         for &(c2, rk) in &next_zh[..next_zh_len] {
-                            let w = lm.pair_cohesion(c1, c2);
+                            let w = lm.pair_cohesion(c1, c2).max(pack_overlay.pair_cohesion(c1, c2));
                             if w >= 0.85 {
                                 let cand_la =
                                     scale * (f64::from(w) - floor_w) - 0.04 * (rk as f64).ln();
@@ -4152,13 +5024,14 @@ fn collect_unanimous_frozen(
         return out;
     };
     let best_score = best.score;
+    let max_model_score = unique_hyps
+        .iter()
+        .map(|h| h.score - h.user_score)
+        .fold(f64::NEG_INFINITY, f64::max);
     let base_freeze_gap = if has_fivegram || has_neural { 4.5 } else { 3.0 };
     for (idx, sp) in best.spans.iter().enumerate() {
         if sp.raw_end > horizon
-            || matches!(
-                sp.debug.kind,
-                SpanKind::IncompleteTail | SpanKind::EngAuto | SpanKind::EngTypo
-            )
+            || matches!(sp.debug.kind, SpanKind::IncompleteTail | SpanKind::EngAuto)
         {
             break;
         }
@@ -4172,8 +5045,11 @@ fn collect_unanimous_frozen(
             .iter()
             .enumerate()
             .filter(|&(rank_idx, h)| {
-                let gap = best_score - h.score;
-                gap <= base_freeze_gap || (has_fivegram && rank_idx < 6 && gap <= 6.5)
+                let total_gap = best_score - h.score;
+                let model_gap = max_model_score - (h.score - h.user_score);
+                let effective_gap = total_gap.min(model_gap);
+                effective_gap <= base_freeze_gap
+                    || (has_fivegram && rank_idx < 8 && effective_gap <= 6.5)
             })
             .all(|(_, h)| {
                 h.spans.get(idx).is_some_and(|other| {
@@ -4200,7 +5076,7 @@ fn collect_unanimous_frozen(
 fn en_auto_signature(hyp: &BeamHyp) -> Vec<(usize, usize)> {
     hyp.spans
         .iter()
-        .filter(|sp| matches!(sp.debug.kind, SpanKind::EngAuto | SpanKind::EngTypo))
+        .filter(|sp| sp.debug.kind == SpanKind::EngAuto)
         .map(|sp| (sp.raw_start, sp.raw_end))
         .collect()
 }
@@ -4237,7 +5113,7 @@ struct NeuralRerankOptions {
 }
 
 /// Margin-gated Stage-2 Tiny-Transformer reranker with `0 µs` early-exit guards,
-/// Core Invariant #1 English-hijack protection in `AppProfile::General`, and
+/// Core Invariant #1 English-hijack protection, and
 /// constant-offset score calibration preserving pairwise deltas and downstream freeze/softmax scale.
 /// Returns `true` iff the neural scorer was actually invoked.
 fn maybe_rerank_with_neural(
@@ -4300,7 +5176,12 @@ fn maybe_rerank_with_neural_with_opts(
     }
 
     let s1_model_score = |h: &BeamHyp| h.score - h.user_score;
-    let s1_model_gap = s1_model_score(&unique_hyps[0]) - s1_model_score(&unique_hyps[1]);
+    let max_other_model_score = unique_hyps[1..]
+        .iter()
+        .map(&s1_model_score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let s1_model_gap =
+        (s1_model_score(&unique_hyps[0]) - max_other_model_score).min(unique_hyps[0].score - unique_hyps[1].score);
 
     let mut eff_gate = f64::from(fp.gate_tau);
     let eff_bo_boost = if config.enable_1jian_stem2 && fp.backoff_gate_boost == 0.0 {
@@ -4352,12 +5233,11 @@ fn maybe_rerank_with_neural_with_opts(
         return false;
     }
 
-    let top0_en_sig =
-        if !opts.relax_guards && !nn.is_bpe() && config.app_profile == AppProfile::General {
-            Some(en_auto_signature(&unique_hyps[0]))
-        } else {
-            None
-        };
+    let top0_en_sig = if !opts.relax_guards && !nn.is_bpe() {
+        Some(en_auto_signature(&unique_hyps[0]))
+    } else {
+        None
+    };
     let top0_ni_spans = if !opts.relax_guards {
         unlocked_jx_ni_spans(&unique_hyps[0])
     } else {
@@ -4374,7 +5254,11 @@ fn maybe_rerank_with_neural_with_opts(
         Vec::new()
     };
 
-    let top0_model_score = unique_hyps[0].score - unique_hyps[0].user_score;
+    let top0_total_score = unique_hyps[0].score;
+    let top0_model_score = unique_hyps[..k]
+        .iter()
+        .map(&s1_model_score)
+        .fold(f64::NEG_INFINITY, f64::max);
     let max_cand_gap = if config.enable_1jian_stem2 {
         10.5
     } else if lm.has_fivegram() {
@@ -4406,7 +5290,10 @@ fn maybe_rerank_with_neural_with_opts(
     let mut eligible_indices: Vec<usize> = Vec::with_capacity(k);
     eligible_indices.push(0);
     for (i, hyp) in unique_hyps.iter().enumerate().take(k).skip(1) {
-        if prune_tail_gap && (top0_model_score - (hyp.score - hyp.user_score)) > max_cand_gap {
+        if prune_tail_gap
+            && (top0_model_score - s1_model_score(hyp)) > max_cand_gap
+            && (top0_total_score - hyp.score) > max_cand_gap
+        {
             continue;
         }
         if let Some(w0) = top0_isolated_2char_w {
@@ -4553,6 +5440,8 @@ fn maybe_rerank_with_neural_with_opts(
         unique_hyps[dst_slot] = hyp;
     }
 
+    unique_hyps.sort_by(|a, b| b.score.total_cmp(&a.score));
+
     true
 }
 
@@ -4687,9 +5576,10 @@ pub(crate) fn diagnose_waterfall_segments(
     lm: &ZhLm,
     companion: &CompanionAssets,
     store: &UserStore,
+    pack_overlay: &PackOverlay,
 ) -> WaterfallCaseDiag {
     if let [LatticeSegment::Symbol { trigger }] = segments {
-        let out = decode_symbol_trigger(trigger, companion, store);
+        let out = decode_symbol_trigger(trigger, config, companion, store);
         let top1_cmp = out
             .candidates
             .first()
@@ -4721,6 +5611,14 @@ pub(crate) fn diagnose_waterfall_segments(
             score_deficit: deficit,
         };
     }
+
+    let norm_history_owned: Option<String> =
+        if config.traditional_output && !committed_history.is_empty() {
+            Some(crate::filter::traditional_to_simplified(committed_history))
+        } else {
+            None
+        };
+    let committed_history: &str = norm_history_owned.as_deref().unwrap_or(committed_history);
 
     let mut total_keys = 0usize;
     let mut has_quotes_or_locks = false;
@@ -4768,7 +5666,6 @@ pub(crate) fn diagnose_waterfall_segments(
     }
 
     let allow_single1 = total_keys == 1 && non_empty_seg_count == 1 && !has_quotes_or_locks;
-    let now_secs = tiger_store::now_unix_secs();
     let extras = ExtraScoringContext::default();
 
     // Check 1a: Untruncated active lattice (`slot_cap = usize::MAX`).
@@ -4781,12 +5678,12 @@ pub(crate) fn diagnose_waterfall_segments(
         allow_single1,
         UNLIMITED_SLOT_CAPS,
         lm,
-        now_secs,
         config,
         dict,
         lexicon,
         companion,
         store,
+        pack_overlay,
         &extras,
         &mut unlim_edges,
         &mut unlim_tails,
@@ -4809,12 +5706,12 @@ pub(crate) fn diagnose_waterfall_segments(
         allow_single1,
         DEFAULT_SLOT_CAPS,
         lm,
-        now_secs,
         config,
         dict,
         lexicon,
         companion,
         store,
+        pack_overlay,
         &extras,
         &mut cap_edges,
         &mut cap_tails,
@@ -4852,11 +5749,11 @@ pub(crate) fn diagnose_waterfall_segments(
         committed_history,
         &[],
         0,
-        now_secs,
         config,
         dict,
         lm,
         store,
+        pack_overlay,
         &extras,
         &cap_edges,
         &cap_tails,
@@ -4901,11 +5798,11 @@ pub(crate) fn diagnose_waterfall_segments(
             committed_history,
             &active_live_frozen,
             0,
-            now_secs,
             config,
             dict,
             lm,
             store,
+            pack_overlay,
             &extras,
             &cap_edges,
             &cap_tails,
@@ -5234,6 +6131,9 @@ W\t调用\t2.0\n\
                 &self.lm,
                 &self.companion,
                 &self.store,
+                PackOverlay::empty_ref(),
+                0,
+                0,
                 &extras,
                 cache,
             )
@@ -5526,14 +6426,13 @@ W\t调用\t2.0\n\
     }
 
     #[test]
-    fn test_neural_rerank_margin_gate_flip_and_general_en_hijack_guard() {
+    fn test_neural_rerank_margin_gate_flip_and_en_hijack_guard() {
         use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
         use crate::neural::{TinyTransformerLm, EN_ID};
 
         // 1. Margin-gate skip vs close-margin `#2 -> #1` flip:
         // On `"jr"`, Stage-1 puts `人` at #1 and `仅` at #2.
         let mut fx = TestFixture::new();
-        fx.config.app_profile = AppProfile::General;
         let segs_jr = [dual("jr")];
         let base_out = fx.decode(&segs_jr, None);
         assert_eq!(base_out.candidates[0].text, "人");
@@ -5584,11 +6483,11 @@ W\t调用\t2.0\n\
         // Verify scratch buffer was lazily populated and persisted in IncrementalDecodeCache.
         assert!(cache.neural_scratch.is_some());
 
-        // 2. Core Invariant #1: `AppProfile::General` English Hijack Guard.
+        // 2. Core Invariant #1: `!nn.is_bpe()` (`TGRNN01`) English Hijack Guard.
         // Construct a 4-key input `"abef"` where pure-ZH `"甲乙"` is Stage-1 #1 and `EngAuto` `"abef"`
-        // is Stage-1 #2 within `gate_tau`. Even if the neural model gives `<en>` (EN_ID=4) a huge +20.0
-        // lm_bias over `'甲'`/`'乙'`, `AppProfile::General` MUST exclude the differing-EngAuto candidate
-        // so pure-ZH `"甲乙"` is NEVER hijacked by `"abef"`!
+        // is Stage-1 #2 within `gate_tau`. Even if the char-level neural model gives `<en>` (EN_ID=4)
+        // a huge +25.0 lm_bias over `'甲'`/`'乙'`, `!nn.is_bpe()` MUST lock `en_auto_signature`
+        // unconditionally so pure-ZH `"甲乙"` is NEVER hijacked by `"abef"`!
         let hijack_yaml = "\
 ...\n\
 甲\t2000000\tab\n\
@@ -5605,7 +6504,6 @@ W\t甲乙\t1.4\n\
         hfx.dict = TigerDict::from_yaml(hijack_yaml).expect("hijack dict");
         hfx.lexicon = EnglishLexicon::from_tsv(hijack_en);
         hfx.lm = ZhLm::from_tsv(hijack_lm);
-        hfx.config.app_profile = AppProfile::General;
 
         let segs_hijack = [dual("abef")];
         let pre_nn = hfx.decode(&segs_hijack, None);
@@ -5641,16 +6539,26 @@ W\t甲乙\t1.4\n\
         let guarded_out = hfx.decode(&segs_hijack, None);
         assert_eq!(
             guarded_out.candidates[0].text, "甲乙",
-            "AppProfile::General guard must prevent <en> from hijacking pure-ZH #1"
+            "!nn.is_bpe() guard must prevent <en> from hijacking pure-ZH #1"
         );
 
-        // In `AppProfile::Developer`, the same model IS allowed to rerank across ZH/EN boundaries.
-        hfx.config.app_profile = AppProfile::Developer;
-        let dev_out = hfx.decode(&segs_hijack, None);
-        assert_eq!(
-            dev_out.candidates[0].text, "abef",
-            "AppProfile::Developer should permit neural reranking across ZH/EN candidates"
+        // Counterfactual waterfall check confirms `en_auto_signature` (`!nn.is_bpe()`) was the exact guard
+        // blocking `"abef"` (relaxing guards flips `#1` to `"abef"` -> `NeuralGuardBlock`).
+        let diag = diagnose_waterfall_segments(
+            &segs_hijack,
+            "",
+            &[],
+            &guarded_out.telemetry,
+            &["abef".to_string()],
+            &hfx.config,
+            &hfx.dict,
+            &hfx.lexicon,
+            &hfx.lm,
+            &hfx.companion,
+            &hfx.store,
+            PackOverlay::empty_ref(),
         );
+        assert_eq!(diag.stage, WaterfallStage::NeuralGuardBlock);
     }
 
     #[test]
@@ -5750,7 +6658,6 @@ W\t谢谢\t1.8\n\
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml(yaml).expect("ni/nin dict");
         fx.lm = ZhLm::from_tsv(lm_tsv);
-        fx.config.app_profile = AppProfile::General;
 
         // Mount a synthetic neural reranker strongly biased toward `您` (token 8) over `你` (token 7).
         let cfg_nn = SyntheticConfig {
@@ -5888,6 +6795,9 @@ W\t乙丙庚\t14.0\n\
             &fx.lm,
             &fx.companion,
             &fx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -5962,7 +6872,6 @@ W\t甲乙\t3.0\n\
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml(yaml).expect("fusion dict");
         fx.lm = ZhLm::from_tsv(lm_tsv);
-        fx.config.app_profile = AppProfile::General;
 
         let base = fx.decode(&[dual("aabb")], None);
         assert_eq!(base.candidates[0].text, "甲乙");
@@ -6013,7 +6922,6 @@ W\t甲乙\t3.0\n\
         // 2. `user_delta` isolation: positive `user_score` on `#1` must NOT suppress neural escalation
         // when `s1_model_gap < gate_tau`, AND must remain intact post-LM.
         let mut ufx = TestFixture::new();
-        ufx.config.app_profile = AppProfile::General;
         let base_jr = ufx.decode(&[dual("jr")], None);
         assert_eq!(base_jr.candidates[0].text, "人");
         assert_eq!(base_jr.candidates[1].text, "仅");
@@ -6036,7 +6944,6 @@ W\t甲乙\t3.0\n\
         entities.insert("人".to_string(), 4.0);
         let extras = ExtraScoringContext {
             live_entities: Some(&entities),
-            app_id: None,
             extra_span_scorer: None,
             cancel_token: None,
         };
@@ -6050,6 +6957,9 @@ W\t甲乙\t3.0\n\
             &ufx.lm,
             &ufx.companion,
             &ufx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6285,7 +7195,7 @@ W\t甲乙\t3.0\n\
             user_delta: 0.0,
             total_span_score: score,
             tokens: [ContextToken::Bos, ContextToken::Zh(ch)],
-            zh_tail: [ch, '\0', '\0', '\0'],
+            zh_tail: [ch, '\0', '\0', '\0', '\0'],
             fg_hist: [BOS_CP, ch as u32, 0, 0],
             prev_node: 0,
             edge_pos: 0,
@@ -6332,6 +7242,7 @@ W\t甲乙\t3.0\n\
             false,
             &[],
             &lm_direct,
+            PackOverlay::empty_ref(),
             true,
             false,
             &mut sc,
@@ -6354,6 +7265,7 @@ W\t甲乙\t3.0\n\
             false,
             std::slice::from_ref(&next_edge_ma),
             &lm_direct,
+            PackOverlay::empty_ref(),
             true,
             false,
             &mut sc,
@@ -6465,7 +7377,7 @@ W\t甲乙\t3.0\n\
             user_delta: 0.0,
             total_span_score: 0.0,
             tokens: [ContextToken::Bos, ContextToken::Zh('甲')],
-            zh_tail: ['甲', '\0', '\0', '\0'],
+            zh_tail: ['甲', '\0', '\0', '\0', '\0'],
             fg_hist: [BOS_CP, '甲' as u32, 0, 0],
             prev_node: 0,
             edge_pos: 0,
@@ -6492,6 +7404,7 @@ W\t甲乙\t3.0\n\
             false,
             &[],
             &lm_empty,
+            PackOverlay::empty_ref(),
             true,
             false,
             &mut sc,
@@ -6509,6 +7422,7 @@ W\t甲乙\t3.0\n\
             false,
             &[],
             &lm_empty,
+            PackOverlay::empty_ref(),
             true,
             true,
             &mut sc,
@@ -6527,6 +7441,7 @@ W\t甲乙\t3.0\n\
             true,
             &[],
             &lm_empty,
+            PackOverlay::empty_ref(),
             true,
             false,
             &mut sc,
@@ -6544,6 +7459,7 @@ W\t甲乙\t3.0\n\
             true,
             &[],
             &lm_empty,
+            PackOverlay::empty_ref(),
             true,
             true,
             &mut sc,
@@ -6660,7 +7576,6 @@ B\t我的\t-1.0\n\
         fx.dict = TigerDict::from_yaml(yaml).expect("cache-lm dict");
         fx.lm = ZhLm::from_tsv(lm_tsv);
         fx.config.enable_1jian_stem2 = true;
-        fx.config.app_profile = AppProfile::General;
         let extras = ExtraScoringContext::default();
 
         // 1. Empty history: `甲乙丙丁` wins Stage-1 with zero cache bonus.
@@ -6674,6 +7589,9 @@ B\t我的\t-1.0\n\
             &fx.lm,
             &fx.companion,
             &fx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6698,6 +7616,9 @@ B\t我的\t-1.0\n\
             &fx.lm,
             &fx.companion,
             &fx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6750,6 +7671,9 @@ B\t我的\t-1.0\n\
             &fx.lm,
             &fx.companion,
             &fx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6777,6 +7701,9 @@ B\t我的\t-1.0\n\
             &fx_fn.lm,
             &fx_fn.companion,
             &fx_fn.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6790,6 +7717,9 @@ B\t我的\t-1.0\n\
             &fx_fn.lm,
             &fx_fn.companion,
             &fx_fn.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -6807,8 +7737,7 @@ B\t我的\t-1.0\n\
         use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
         use crate::neural::{NeuralCancelToken, TinyTransformerLm};
 
-        let mut fx_s1 = TestFixture::new();
-        fx_s1.config.app_profile = AppProfile::General;
+        let fx_s1 = TestFixture::new();
         let stage1_out = fx_s1.decode(&[dual("jr")], None);
         assert_eq!(stage1_out.candidates[0].text, "人");
         assert_eq!(stage1_out.candidates[1].text, "仅");
@@ -6823,7 +7752,6 @@ B\t我的\t-1.0\n\
         };
         let bytes = build_synthetic_tgrnn01(&cfg_nn, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true);
         let mut fx_nn = TestFixture::new();
-        fx_nn.config.app_profile = AppProfile::General;
         fx_nn
             .lm
             .set_neural(TinyTransformerLm::from_bytes(bytes).expect("cancel test nn"));
@@ -6847,6 +7775,9 @@ B\t我的\t-1.0\n\
             &fx_nn.lm,
             &fx_nn.companion,
             &fx_nn.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &cancelled_extras,
             Some(&mut cache),
         );
@@ -6872,6 +7803,9 @@ B\t我的\t-1.0\n\
             &fx_nn.lm,
             &fx_nn.companion,
             &fx_nn.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &active_extras,
             Some(&mut cache),
         );
@@ -6893,6 +7827,9 @@ B\t我的\t-1.0\n\
             &fx_nn.lm,
             &fx_nn.companion,
             &fx_nn.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &active_extras,
             None,
         );
@@ -7060,6 +7997,9 @@ B\t我的\t-1.0\n\
             &fx_bridge.lm,
             &fx_bridge.companion,
             &fx_bridge.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -7083,6 +8023,9 @@ B\t我的\t-1.0\n\
             &fx_bridge.lm,
             &fx_bridge.companion,
             &fx_bridge.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -7135,12 +8078,12 @@ B\t我的\t-1.0\n\
             false,
             DEFAULT_SLOT_CAPS,
             &fx_bridge.lm,
-            0,
             &fx_bridge.config,
             &fx_bridge.dict,
             &fx_bridge.lexicon,
             &fx_bridge.companion,
             &fx_bridge.store,
+            PackOverlay::empty_ref(),
             &extras,
             &mut std_edges,
             &mut std_tails,
@@ -7339,6 +8282,9 @@ B\t我的\t-1.0\n\
             &fx.lm,
             &fx.companion,
             &fx.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
             &extras,
             None,
         );
@@ -7346,5 +8292,824 @@ B\t我的\t-1.0\n\
             out_ctx.candidates[0].text, "东区",
             "non-empty committed_history must allow Stage-2 reranking on 2-char words"
         );
+    }
+
+    #[test]
+    fn test_store_revision_cache_invalidation_and_paired_correction_parity() {
+        let mut fx = TestFixture::new();
+        fx.config.enable_user_learning = true;
+        let mut cache = IncrementalDecodeCache::new();
+
+        // 1. With `enable_user_learning = true` and no `extra_span_scorer` closure,
+        // `IncrementalDecodeCache` achieves full `PrefixReuse` across append and backspace.
+        for (step_idx, keys) in ["wf", "wfj", "wfjg", "wfjgvz", "wfjgvzhs", "wfjgvz", "wfjg"]
+            .into_iter()
+            .enumerate()
+        {
+            let segs = [dual(keys)];
+            let cached = fx.decode(&segs, Some(&mut cache));
+            let uncached = fx.decode(&segs, None);
+            assert_candidates_eq(&cached.candidates, &uncached.candidates);
+            if step_idx >= 1 {
+                assert!(
+                    cache.last_prefix_reused_keys() >= 2,
+                    "expected PrefixReuse hit on step #{step_idx} ({keys}), got {}",
+                    cache.last_prefix_reused_keys()
+                );
+            }
+        }
+
+        // 2. Mutating `UserStore` via `record_paired_correction` bumps `store.revision()`,
+        // invalidating stale cached prefix states and applying `paired_correction_delta` directly.
+        let rev_before = fx.store.revision();
+        let pre_en = fx.decode(&[dual("wfrust")], Some(&mut cache));
+        let pre_rust_score = pre_en
+            .candidates
+            .iter()
+            .find(|c| c.text == "写 rust")
+            .expect("expected '写 rust' candidate")
+            .score;
+
+        fx.store
+            .record_paired_correction("rust", "rust", "竹诉");
+        assert!(
+            fx.store.revision() > rev_before,
+            "record_paired_correction must bump UserStore::revision()"
+        );
+
+        let post_cached = fx.decode(&[dual("wfrust")], Some(&mut cache));
+        let post_uncached = fx.decode(&[dual("wfrust")], None);
+        assert_candidates_eq(&post_cached.candidates, &post_uncached.candidates);
+        assert_eq!(
+            cache.last_prefix_reused_keys(),
+            0,
+            "store_revision bump must invalidate stale PrefixBeamState"
+        );
+        if let Some(post_rust) = post_cached.candidates.iter().find(|c| c.text == "写 rust") {
+            assert!(
+                post_rust.score < pre_rust_score - 0.5,
+                "expected direct paired_correction_delta penalty on rejected 'rust' ({} vs {})",
+                post_rust.score,
+                pre_rust_score
+            );
+        }
+
+        // Next append at the new `store_revision` resumes `PrefixReuse` immediately!
+        let ext_cached = fx.decode(&[dual("wfrustjg")], Some(&mut cache));
+        let ext_uncached = fx.decode(&[dual("wfrustjg")], None);
+        assert_candidates_eq(&ext_cached.candidates, &ext_uncached.candidates);
+        assert_eq!(cache.last_prefix_reused_keys(), 6);
+    }
+
+    #[test]
+    fn test_stage2_eligible_resort_user_promoted_pool_and_bidirectional_freeze_decoupling() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+        use tiger_store::CommitSpanRecord;
+
+        // 1. Monotonic `unique_hyps` re-sort when an ineligible candidate sits between eligible ones:
+        // On `"abef"`, `!nn.is_bpe()` skips `EngAuto` `"abef"` (at Stage-1 rank #2) while scoring
+        // `"甲乙"` (#1) and `"丙丁"` (#3). Giving `"丙丁"` a steep neural penalty must re-sort
+        // `candidates` monotonically descending by `score` below `"abef"` and `"甲丁"`.
+        let yaml = "\
+...\n\
+甲\t2000000\tab\n\
+丙\t1500000\tab\n\
+乙\t2000000\tef\n\
+丁\t1500000\tef\n\
+";
+        let en_tsv = "abef\tabef\t-4.2\t1\n";
+        let lm_tsv = "\
+U\t甲\t-4.5\n\
+U\t乙\t-4.5\n\
+U\t丙\t-4.8\n\
+U\t丁\t-4.8\n\
+B\t甲乙\t-1.0\n\
+B\t丙丁\t-1.8\n\
+B\t甲丁\t-2.4\n\
+W\t甲乙\t1.8\n\
+";
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).expect("resort dict");
+        fx.lexicon = EnglishLexicon::from_tsv(en_tsv);
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        let cfg_nn = SyntheticConfig {
+            alpha_3g: 1.0,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 50.0,
+            ..SyntheticConfig::default()
+        };
+        // Vocab: 6='甲', 7='乙', 8='丙', 9='丁'. Heavily penalize '丙' & '丁'.
+        let bytes = build_synthetic_tgrnn01(
+            &cfg_nn,
+            &['甲', '乙', '丙', '丁'],
+            &[(6, 2.0), (7, 2.0), (8, -12.0), (9, -12.0)],
+            true,
+        );
+        fx.lm
+            .set_neural(TinyTransformerLm::from_bytes(bytes).expect("resort nn"));
+
+        let out_resort = fx.decode(&[dual("abef")], None);
+        assert!(out_resort.telemetry.neural_escalated);
+        let full_cands: Vec<&CandidateView> = out_resort
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_keys == 4)
+            .collect();
+        for pair in full_cands.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score - 1e-12,
+                "Stage-2 full candidates must be strictly monotonic descending: {} ({}) < {} ({})",
+                pair[0].text,
+                pair[0].score,
+                pair[1].text,
+                pair[1].score
+            );
+        }
+
+        // 2. `s1_model_gap` with user-promoted #2:
+        // `#1` ("甲乙") and `#3` ("甲丁") are close in model score, while `#2` ("丙丁") has low model
+        // score + high live user boost. Stage-2 must still escalate!
+        let yaml2 = "...\n甲\t2000000\taa\n丙\t500000\taa\n乙\t2000000\tbb\n丁\t1800000\tbb\n";
+        let lm2 = "U\t甲\t-4.5\nU\t乙\t-4.5\nU\t丁\t-4.7\nU\t丙\t-9.5\nB\t甲乙\t-1.2\nB\t甲丁\t-1.5\nB\t丙丁\t-4.5\n";
+        let mut fx2 = TestFixture::new();
+        fx2.dict = TigerDict::from_yaml(yaml2).expect("gap dict");
+        fx2.lm = ZhLm::from_tsv(lm2);
+        let cfg_tight = SyntheticConfig {
+            alpha_3g: 0.5,
+            eos_w_3g: 0.0,
+            gate_tau_3g: 1.2,
+            ..SyntheticConfig::default()
+        };
+        let nn2 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
+            &cfg_tight,
+            &['甲', '乙', '丙', '丁'],
+            &[(6, 0.0), (7, 0.0), (8, 0.0), (9, 2.0)],
+            true,
+        ))
+        .expect("gap nn");
+        fx2.lm.set_neural(nn2);
+
+        let mut entities = HashMap::new();
+        entities.insert("丙丁".to_string(), 8.8);
+        let extras_u = ExtraScoringContext {
+            live_entities: Some(&entities),
+            extra_span_scorer: None,
+            cancel_token: None,
+        };
+        let out_u2 = decode_lattice_with_extras(
+            &[dual("aabb")],
+            "",
+            &[],
+            &fx2.config,
+            &fx2.dict,
+            &fx2.lexicon,
+            &fx2.lm,
+            &fx2.companion,
+            &fx2.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
+            &extras_u,
+            None,
+        );
+        assert!(
+            out_u2.telemetry.neural_escalated,
+            "user-promoted #2 with low model score must not mask close #1 vs #3 model gap"
+        );
+
+        // 3. Bidirectional freeze-horizon decoupling (`effective_gap = min(total_gap, model_gap)`):
+        // Case A: Strong user boost on `#1` ("甲丙") must NOT prematurely freeze `甲` when model
+        // rival "乙丙" is within `base_freeze_gap` (3.0 nats) in model score.
+        let yaml_fz = "...\n甲\t2000000\taa\n乙\t1200000\taa\n丙\t2000000\tbb\n丁\t2000000\tcc\n";
+        let lm_fz = "U\t甲\t-4.5\nU\t乙\t-5.6\nU\t丙\t-4.5\nU\t丁\t-4.5\nB\t甲丙\t-1.4\nB\t乙丙\t-1.8\n";
+        let mut fz = TestFixture::new();
+        fz.dict = TigerDict::from_yaml(yaml_fz).expect("fz dict");
+        fz.lm = ZhLm::from_tsv(lm_fz);
+        fz.config.freeze_horizon_keys = 2;
+        fz.config.freeze_min_score_gap = 0.0;
+
+        let mut boost_top1 = HashMap::new();
+        boost_top1.insert("甲丙".to_string(), 5.0);
+        let ex_top1 = ExtraScoringContext {
+            live_entities: Some(&boost_top1),
+            extra_span_scorer: None,
+            cancel_token: None,
+        };
+        let out_fz_a = decode_lattice_with_extras(
+            &[dual("aabb")],
+            "",
+            &[],
+            &fz.config,
+            &fz.dict,
+            &fz.lexicon,
+            &fz.lm,
+            &fz.companion,
+            &fz.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
+            &ex_top1,
+            None,
+        );
+        assert_eq!(out_fz_a.candidates[0].text, "甲丙");
+        assert!(
+            out_fz_a.candidates[0].score - out_fz_a.candidates[1].score > 5.0,
+            "total score gap exceeds 3.0 nats due to user_score"
+        );
+        assert!(
+            out_fz_a.updated_frozen.is_empty(),
+            "user boost on #1 must NOT prematurely freeze 甲 when model gap <= 3.0, got {:?}",
+            out_fz_a.updated_frozen
+        );
+
+        // Case B: Rival "乙丙" is > 3.0 nats behind in model score, but a learned user habit
+        // brings "乙丙" within `total_gap <= 3.0` nats -> MUST ALSO block freezing `甲`!
+        let lm_fz_b = "U\t甲\t-4.0\nU\t乙\t-8.5\nU\t丙\t-4.5\nB\t甲丙\t-1.2\nB\t乙丙\t-2.5\n";
+        let mut fz_b = TestFixture::new();
+        fz_b.dict = TigerDict::from_yaml(yaml_fz).expect("fz_b dict");
+        fz_b.lm = ZhLm::from_tsv(lm_fz_b);
+        fz_b.config.enable_user_learning = true;
+        fz_b.config.freeze_horizon_keys = 2;
+        fz_b.config.freeze_min_score_gap = 0.0;
+
+        // Without user habit, "乙丙" is > 5 nats behind, so `甲` freezes at `aabb`.
+        let out_fz_b_no_user = fz_b.decode(&[dual("aabb")], None);
+        assert_eq!(out_fz_b_no_user.updated_frozen.len(), 1);
+
+        // Record a contextual/phrase user boost bringing "乙丙" within 3.0 nats in total score:
+        let _ = fz_b.store.record_commit(
+            &[CommitSpanRecord {
+                prev_char: None,
+                raw_code: "aabb".to_string(),
+                surface: "乙丙".to_string(),
+                was_semicolon_locked: false,
+                beaten_top1_surface: None,
+                is_active_override: true,
+                is_modality_or_case_override: false,
+                is_standalone_single_cjk: false,
+                margin_jump_nats: None,
+            }],
+            "乙丙",
+        );
+        let mut boost_rival = HashMap::new();
+        boost_rival.insert("乙丙".to_string(), 4.5);
+        let ex_rival = ExtraScoringContext {
+            live_entities: Some(&boost_rival),
+            extra_span_scorer: None,
+            cancel_token: None,
+        };
+        let out_fz_b_user = decode_lattice_with_extras(
+            &[dual("aabb")],
+            "",
+            &[],
+            &fz_b.config,
+            &fz_b.dict,
+            &fz_b.lexicon,
+            &fz_b.lm,
+            &fz_b.companion,
+            &fz_b.store,
+            PackOverlay::empty_ref(),
+            0,
+            0,
+            &ex_rival,
+            None,
+        );
+        assert_eq!(out_fz_b_user.candidates[0].text, "甲丙");
+        assert!(
+            out_fz_b_user.updated_frozen.is_empty(),
+            "user-promoted rival within total_gap <= 3.0 must block premature freezing of 甲, got {:?}",
+            out_fz_b_user.updated_frozen
+        );
+    }
+
+    #[test]
+    fn test_p0_3_zh_phrase_channel_parity_and_no_2code_leak_in_std() {
+        // `词` = explicit 2-code `sz`; `库` = 3-code `xyc` (derived 2-prefix `xy` is NOT explicit short).
+        let yaml = "...\n词\t50000\tsz\n库\t50000\txyc\n";
+        let lm_tsv = "U\t词\t-5.0\nU\t库\t-5.2\nB\t词库\t-1.8\n";
+        let dict = TigerDict::from_yaml(yaml).unwrap();
+        let lm = ZhLm::from_tsv(lm_tsv);
+        let lexicon = EnglishLexicon::minimal_fallback();
+        let companion = CompanionAssets::empty();
+        let store = UserStore::open_in_memory().unwrap();
+        let extras = ExtraScoringContext::default();
+
+        // Build a pack overlay containing `词库` (`szxy` 2code shortcut + `szxyc` std key).
+        let dir = std::env::temp_dir().join(format!(
+            "tiger_dec_p03_{}",
+            std::process::id()
+        ));
+        let pdir = dir.join("packs/p03");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("manifest.json"),
+            r#"{"id":"p03","zh_phrases":"zh.tsv"}"#,
+        )
+        .unwrap();
+        std::fs::write(pdir.join("zh.tsv"), "词库\t1.80\n").unwrap();
+        let mgr = crate::packs::PackManager::discover(&dir, None);
+        let (ov, ov_rev) = mgr.resolve_overlay(&["p03".to_string()], &dict);
+
+        // 1. Standard mode (`enable_1jian_stem2 = false`): `szxy` 2code phrase MUST NOT emit ZhPhrase edge!
+        let std_cfg = DecodeConfig::default();
+        let mut std_edges = vec![Vec::new(); 4];
+        let mut std_tails = vec![Vec::new(); 4];
+        populate_lattice_edges(
+            &[dual("szxy")],
+            4,
+            0,
+            false,
+            DEFAULT_SLOT_CAPS,
+            &lm,
+            &std_cfg,
+            &dict,
+            &lexicon,
+            &companion,
+            &store,
+            &ov,
+            &extras,
+            &mut std_edges,
+            &mut std_tails,
+        );
+        assert!(
+            !std_edges[0]
+                .iter()
+                .any(|e| matches!(e.payload, EdgePayload::ZhPhrase { .. })),
+            "2code overlay phrase szxy must NEVER fire in standard mode"
+        );
+
+        // 2. Standard mode on `szxyc`: ZhPhrase score must match stepping `Zh` char-by-char to < 1e-12!
+        let out_with_overlay = decode_lattice_with_extras(
+            &[dual("szxyc")],
+            "",
+            &[],
+            &std_cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            &ov,
+            ov_rev,
+            0,
+            &extras,
+            None,
+        );
+        // Compare against an overlay with the same `zh_phrases_short` weight but empty `phrase_by_code`
+        // (i.e., pure char-by-char `EdgePayload::Zh` stepping with identical LM W cohesion):
+        let mut lm_only_ov = PackOverlay::default();
+        lm_only_ov.zh_phrases_short = ov.zh_phrases_short.clone();
+        let out_char_by_char = decode_lattice_with_extras(
+            &[dual("szxyc")],
+            "",
+            &[],
+            &std_cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            &lm_only_ov,
+            ov_rev + 1,
+            0,
+            &extras,
+            None,
+        );
+        assert_eq!(out_with_overlay.candidates[0].text, "词库");
+        assert_eq!(out_char_by_char.candidates[0].text, "词库");
+        assert!(
+            (out_with_overlay.candidates[0].score - out_char_by_char.candidates[0].score).abs()
+                < 1e-12,
+            "ZhPhrase channel score must have < 1e-12 parity with char-by-char Zh edges: {} vs {}",
+            out_with_overlay.candidates[0].score,
+            out_char_by_char.candidates[0].score
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_p0_5_standard_5gram_total_keys_2_incremental_cache_parity() {
+        // Minimal 5-gram LM with `甲` derived 2-prefix of `aaac`, `乙` explicit 2-code `aa`, `丙` explicit `bb`.
+        const HDR: usize = 256;
+        const BMETA: usize = 40;
+        let vocab: &[(&str, u8)] = &[
+            ("<unk>", 10),
+            ("<s>", 20),
+            ("</s>", 20),
+            ("甲", 200),
+            ("乙", 180),
+            ("丙", 190),
+        ];
+        let mut buf = vec![0u8; HDR];
+        let vocab_off = buf.len() as u64;
+        for &(tok, qp) in vocab {
+            let b = tok.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+            buf.push(qp);
+            buf.push(0u8);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_off;
+        let mut dir_offsets = [0u64; 4];
+        for o in 0..4 {
+            dir_offsets[o] = buf.len() as u64;
+            buf.resize(buf.len() + 256 * BMETA, 0);
+        }
+        let total_len = buf.len() as u64;
+        buf[0..8].copy_from_slice(b"TCSKNM03");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(HDR as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&total_len.to_le_bytes());
+        buf[24..28].copy_from_slice(&5u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&(vocab.len() as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&256u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&16u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&vocab_off.to_le_bytes());
+        buf[48..56].copy_from_slice(&vocab_bytes.to_le_bytes());
+        buf[56..58].copy_from_slice(&0u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&1u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&2u16.to_le_bytes());
+        for o in 0..4 {
+            let p = 64 + o * 24;
+            buf[p..p + 8].copy_from_slice(&dir_offsets[o].to_le_bytes());
+        }
+        for i in 0..5 {
+            let p = 160 + i * 16;
+            buf[p..p + 4].copy_from_slice(&((-60_000_000i32) as u32).to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&20_000_000u32.to_le_bytes());
+            buf[p + 8..p + 12].copy_from_slice(&((-20_000_000i32) as u32).to_le_bytes());
+            buf[p + 12..p + 16].copy_from_slice(&10_000_000u32.to_le_bytes());
+        }
+
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(
+            "...\n甲\t2000000\taaac\n乙\t500000\taa\n丙\t1000000\tbb\n",
+        )
+        .unwrap();
+        fx.lm = ZhLm::from_tsv("U\t甲\t-4.0\nU\t乙\t-5.5\nU\t丙\t-4.5\n");
+        fx.lm
+            .set_fivegram(crate::fivegram::FivegramLm::from_bytes(buf).expect("5g"));
+        fx.config.enable_1jian_stem2 = false; // standard 5-gram mode!
+
+        let mut cache = IncrementalDecodeCache::new();
+        // Step 1: `aa` (`total_keys == 2`): derived `甲` receives `-2.20`.
+        let _ = fx.decode(&[dual("aa")], Some(&mut cache));
+        // Step 2: `aabb` (`total_keys == 4`): derived `甲` must receive `-0.80` (NOT stale cached `-2.20`!).
+        let cached_4 = fx.decode(&[dual("aabb")], Some(&mut cache));
+        let fresh_4 = fx.decode(&[dual("aabb")], None);
+
+        assert_eq!(cached_4.candidates.len(), fresh_4.candidates.len());
+        for (a, b) in cached_4.candidates.iter().zip(fresh_4.candidates.iter()) {
+            assert_eq!(a.text, b.text);
+            assert!(
+                (a.score - b.score).abs() < 1e-12,
+                "standard 5-gram cache parity failed for {}: cached={} fresh={}",
+                a.text,
+                a.score,
+                b.score
+            );
+        }
+    }
+
+    #[test]
+    fn test_p1_3_personal_entity_nin_demotion_user_score_isolation_and_align_guards() {
+        // 1. Personal entity containing unlocked `jx: 您` MUST NOT bypass `nin_demotion` or invert `你 > 您`!
+        let yaml = "\
+...\n\
+你\t1500000\tjx\n\
+您\t70259\tjxy\n\
+好\t1500000\tdd\n\
+";
+        let lm_tsv = "\
+U\t你\t-4.5\n\
+U\t您\t-4.8\n\
+U\t好\t-4.5\n\
+B\t你好\t-1.2\n\
+B\t您好\t-1.2\n\
+";
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).unwrap();
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        fx.config.enable_user_learning = true;
+        fx.store
+            .record_personal_entity("jxdd", "您好", Some(5.0));
+
+        let out = fx.decode(&[dual("jxdd")], None);
+        assert_eq!(
+            out.candidates[0].text, "你好",
+            "unlocked jx: 你 must still strictly outrank personal-entity 您好"
+        );
+
+        // 2. Personal entity with rare isolated char (`𠀀`, non-BMP -> char_isolation_penalty_3g = 4.5):
+        // verify `s1_model_score = total_score - user_score` is uncontaminated (matches unlearned model score)!
+        let rare_yaml = "...\n甲\t2000000\taa\n𠀀\t500\tbb\n乙\t2000000\tbb\n";
+        let rare_lm = "U\t甲\t-4.5\nU\t乙\t-4.5\nB\t甲乙\t-1.5\n";
+        let mut fx_base = TestFixture::new();
+        fx_base.dict = TigerDict::from_yaml(rare_yaml).unwrap();
+        fx_base.lm = ZhLm::from_tsv(rare_lm);
+        fx_base.config.enable_user_learning = false;
+        let out_base = fx_base.decode(&[dual("aabb")], None);
+        let base_rare = out_base
+            .candidates
+            .iter()
+            .find(|c| c.text == "甲𠀀")
+            .expect("base 甲𠀀");
+
+        let mut fx_ent = TestFixture::new();
+        fx_ent.dict = TigerDict::from_yaml(rare_yaml).unwrap();
+        fx_ent.lm = ZhLm::from_tsv(rare_lm);
+        fx_ent.config.enable_user_learning = true;
+        fx_ent.store.record_personal_entity("aabb", "甲𠀀", Some(3.0));
+        let out_ent = fx_ent.decode(&[dual("aabb")], None);
+        let ent_idx = out_ent
+            .candidates
+            .iter()
+            .position(|c| c.text == "甲𠀀")
+            .expect("entity 甲𠀀");
+        let ent_cand = &out_ent.candidates[ent_idx];
+        let (_, ent_user_score) = out_ent.telemetry.candidate_orthogonal_scores[ent_idx];
+        let ent_model_score = ent_cand.score - ent_user_score;
+        assert!(
+            (ent_model_score - base_rare.score).abs() < 1e-9,
+            "personal entity isolation exemption must live inside user_score so s1_model_score stays uncontaminated: ent_model={ent_model_score}, base={}",
+            base_rare.score
+        );
+
+        // 3. `align_personal_entity_steps` rejects 1-key alignment (`slice.len() < plen * 2`)
+        //    and assigns conservative tail rank 64 (never 1) on unaligned fallback.
+        let std_cfg = DecodeConfig::default();
+        assert!(
+            align_personal_entity_steps("ab", &['你', '好'], &fx.dict, 2, false, &fx.lm, &std_cfg)
+                .is_none(),
+            "must reject 1-key-per-char Single1 alignment"
+        );
+        let fb = align_personal_entity_steps(
+            "qqww",
+            &['龍', '鳳'],
+            &fx.dict,
+            4,
+            false,
+            &fx.lm,
+            &std_cfg,
+        )
+        .expect("fallback 4-key alignment");
+        assert_eq!(fb[0].dict_rank, 64);
+        assert_eq!(fb[1].dict_rank, 64);
+    }
+
+    #[test]
+    fn test_p2_2_ident_segment_resolves_pack_surface_while_verbatim_stays_literal() {
+        let dict = TigerDict::from_yaml("...\n写\t100000\twf\n").unwrap();
+        let lm = ZhLm::from_tsv("U\t写\t-5.0\n");
+        let lexicon = EnglishLexicon::minimal_fallback();
+        let companion = CompanionAssets::empty();
+        let store = UserStore::open_in_memory().unwrap();
+        let extras = ExtraScoringContext::default();
+        let cfg = DecodeConfig::default();
+
+        let mut ov = PackOverlay::default();
+        ov.max_en_len = 16;
+        ov.en_exact.insert(
+            "qwen3".to_string(),
+            crate::lexicon::EnEntry {
+                lower: "qwen3".to_string(),
+                surface: "Qwen3".to_string(),
+                log_prob: -5.0,
+                is_tech: true,
+            },
+        );
+        ov.en_exact.insert(
+            "next.js".to_string(),
+            crate::lexicon::EnEntry {
+                lower: "next.js".to_string(),
+                surface: "Next.js".to_string(),
+                log_prob: -5.0,
+                is_tech: true,
+            },
+        );
+
+        let out_qwen = decode_lattice_with_extras(
+            &[LatticeSegment::Ident {
+                raw: "qwen3".to_string(),
+            }],
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            &ov,
+            2,
+            0,
+            &extras,
+            None,
+        );
+        assert_eq!(out_qwen.candidates[0].text, "Qwen3");
+
+        let out_next = decode_lattice_with_extras(
+            &[LatticeSegment::Ident {
+                raw: "next.js".to_string(),
+            }],
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            &ov,
+            2,
+            0,
+            &extras,
+            None,
+        );
+        assert_eq!(out_next.candidates[0].text, "Next.js");
+
+        // Verbatim capsule must NOT be rewritten by pack_overlay!
+        let out_verb = decode_lattice_with_extras(
+            &[LatticeSegment::Verbatim {
+                raw: "qwen3".to_string(),
+                is_open: false,
+            }],
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            &ov,
+            2,
+            0,
+            &extras,
+            None,
+        );
+        assert_eq!(out_verb.candidates[0].text, "qwen3");
+    }
+
+    #[test]
+    fn test_r2_unlocked_jx_ni_beats_nin_under_personal_entity_neg_feedback_and_no_2code_leak() {
+        // `你` explicit 2-code `jx`, `您` derived 2-prefix from `jxy`; `好` explicit 2-code `aa`.
+        // Also `僻` has 4-code `bbcc` so `bb` is `cruise_only_prefix` (only active in `2code`).
+        let mut yaml = String::from(
+            "...\n你\t500000\tjx\n您\t100000\tjxy\n好\t500000\taa\n甲\t500000\tbb\n",
+        );
+        // Add >3500 filler chars before `僻` so `僻`'s derived 2-code `bb` is `cruise_only_prefix`.
+        for i in 0..3505u32 {
+            let ch = char::from_u32(0x4E00 + i).unwrap();
+            if matches!(ch, '你' | '您' | '好' | '甲' | '僻') {
+                continue;
+            }
+            let c1 = (b'g' + ((i / 196) % 14) as u8) as char;
+            let c2 = (b'g' + ((i / 14) % 14) as u8) as char;
+            let c3 = (b'g' + (i % 14) as u8) as char;
+            yaml.push_str(&format!("{ch}\t{}\t{c1}{c2}{c3}\n", 400_000 - i));
+        }
+        yaml.push_str("僻\t100\tbbcc\n");
+
+        let dict = TigerDict::from_yaml(&yaml).unwrap();
+        let lexicon = EnglishLexicon::from_tsv("");
+        let lm = ZhLm::from_tsv("U\t你\t-3.5\nU\t您\t-3.5\nU\t好\t-3.5\nB\t你\t好\t-1.5\nB\t您\t好\t-1.5\n");
+        let companion = CompanionAssets::empty();
+        let store = UserStore::open_in_memory().unwrap();
+        let extras = ExtraScoringContext::default();
+
+        // Heavily boost personal entity `"您好"` under `"jxaa"` AND record negative feedback on `("jx", "你")`.
+        for _ in 0..5 {
+            store.record_personal_entity_with_half_life_ticks("jxaa", "您好", Some(5.0), 10_000);
+            store.record_paired_correction_with_half_life_ticks("jx", "你", "您", 10_000);
+        }
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = true;
+        let segs = [LatticeSegment::Dual {
+            keys: "jxaa".to_string(),
+            locks: vec![None; 5],
+        }];
+        let out = decode_lattice_with_extras(
+            &segs,
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            PackOverlay::empty_ref(),
+            1,
+            0,
+            &extras,
+            None,
+        );
+        assert_eq!(
+            out.candidates[0].text, "你好",
+            "unlocked `jx` must keep `你 > 您` even under personal entity + negative feedback"
+        );
+
+        // Record a 2code personal entity `"僻好"` under `"bbaa"` (where `僻` on `bb` is `cruise_only_prefix`).
+        store.record_personal_entity_with_half_life_ticks("bbaa", "僻好", Some(4.0), 10_000);
+        let chars_pi_hao = ['僻', '好'];
+        // In standard mode (`!enable_1jian_stem2`), `align_personal_entity_steps` MUST return `None`!
+        let mut std_cfg = DecodeConfig::default();
+        std_cfg.enable_1jian_stem2 = false;
+        assert!(
+            align_personal_entity_steps("bbaa", &chars_pi_hao, &dict, 4, false, &lm, &std_cfg)
+                .is_none(),
+            "2code cruise_only_prefix personal entity must never leak into standard mode"
+        );
+        // In 2code mode (`enable_1jian_stem2 == true`), it aligns cleanly.
+        let mut c2_cfg = DecodeConfig::default();
+        c2_cfg.enable_1jian_stem2 = true;
+        assert!(
+            align_personal_entity_steps("bbaa", &chars_pi_hao, &dict, 4, false, &lm, &c2_cfg)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_r2_custom_phrase_invalidates_cache_when_learning_disabled() {
+        let dict = TigerDict::from_yaml("...\n写\t50000\twf\n个\t50000\tjg\n").unwrap();
+        let lexicon = EnglishLexicon::from_tsv("");
+        let lm = ZhLm::from_tsv("");
+        let companion = CompanionAssets::empty();
+        let store = UserStore::open_in_memory().unwrap();
+        let extras = ExtraScoringContext::default();
+        let mut cache = IncrementalDecodeCache::new();
+        let mut cfg = DecodeConfig::default();
+        cfg.enable_user_learning = false;
+
+        let segs = [LatticeSegment::Dual {
+            keys: "wfjg".to_string(),
+            locks: vec![None; 5],
+        }];
+        let out1 = decode_lattice_with_extras(
+            &segs,
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            PackOverlay::empty_ref(),
+            1,
+            0,
+            &extras,
+            Some(&mut cache),
+        );
+        assert_eq!(out1.candidates[0].text, "写个");
+
+        // Adding a custom phrase bumps `store.revision()` and MUST invalidate `IncrementalDecodeCache`
+        // even when `enable_user_learning == false`!
+        store
+            .upsert_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: "wfjg".to_string(),
+                content: "自定义输出".to_string(),
+                comment: String::new(),
+                sort_order: 1,
+                enabled: true,
+            })
+            .expect("upsert custom phrase");
+        assert!(
+            cache
+                .lookup_exact_full(
+                    &segs,
+                    "",
+                    &[],
+                    &cfg,
+                    &store,
+                    1,
+                    0,
+                    &extras
+                )
+                .is_none(),
+            "custom phrase upsert must invalidate exact cache even when enable_user_learning=false"
+        );
+        let out2 = decode_lattice_with_extras(
+            &segs,
+            "",
+            &[],
+            &cfg,
+            &dict,
+            &lexicon,
+            &lm,
+            &companion,
+            &store,
+            PackOverlay::empty_ref(),
+            1,
+            0,
+            &extras,
+            Some(&mut cache),
+        );
+        assert_eq!(out2.candidates[0].text, "自定义输出");
     }
 }

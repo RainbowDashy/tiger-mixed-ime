@@ -524,11 +524,8 @@ std::string build_ping_request() {
     return R"({"op":"ping"})";
 }
 
-std::string build_create_session_request(const std::string& app_id) {
-    if (app_id.empty()) {
-        return R"({"op":"create_session","app_id":null})";
-    }
-    return R"({"op":"create_session","app_id":")" + json_escape(app_id) + R"("})";
+std::string build_create_session_request() {
+    return R"({"op":"create_session"})";
 }
 
 std::string build_destroy_session_request(uint64_t session_id) {
@@ -873,11 +870,10 @@ bool IpcClient::ping(PongInfo& out, std::string* error) {
     return parse_pong_response(resp, out, error);
 }
 
-bool IpcClient::create_session(const std::string& app_id,
-                               uint64_t& session_id,
+bool IpcClient::create_session(uint64_t& session_id,
                                std::string* error) {
     std::string resp;
-    if (!send_request(build_create_session_request(app_id), resp, error)) {
+    if (!send_request(build_create_session_request(), resp, error)) {
         return false;
     }
     return parse_session_created_response(resp, session_id, error);

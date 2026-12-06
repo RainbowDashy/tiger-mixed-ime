@@ -55,7 +55,7 @@ Source: "..\target\{#TargetSubdir}\tiger_tsf.dll"; DestDir: "{app}"; Flags: igno
 Source: "..\target\{#TargetSubdir}\render-helper.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 ; Dictionary & language model assets
-Source: "..\..\..\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\..\data\*"; DestDir: "{app}\data"; Excludes: "user_habits.db*,config.json,*.bin,*.tgrnn,.tiger-*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Portable helper scripts
 Source: "install.bat"; DestDir: "{app}"; Flags: ignoreversion

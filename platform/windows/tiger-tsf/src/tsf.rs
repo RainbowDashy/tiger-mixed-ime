@@ -12,7 +12,6 @@ use tiger_types::{InputMode, KeyAction, SessionSnapshot};
 use windows::core::{implement, IUnknown, IUnknownImpl, Interface, Result, GUID};
 use windows::Win32::Foundation::{BOOL, FALSE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
@@ -47,6 +46,7 @@ struct ServiceState {
     bridge: DaemonBridge,
     candwin: Option<CandidatePopup>,
     is_composing: bool,
+    mode: InputMode,
     latest_revision: u64,
     pending_neural_revision: Option<u64>,
     pending_poll_ticks: u16,
@@ -67,14 +67,14 @@ struct ServiceState {
 
 impl ServiceState {
     fn new() -> Self {
-        let app_id = current_host_exe_name();
         Self {
             thread_mgr: None,
             client_id: 0,
             composition: None,
-            bridge: DaemonBridge::new(app_id),
+            bridge: DaemonBridge::new(),
             candwin: None,
             is_composing: false,
+            mode: InputMode::Idle,
             latest_revision: 0,
             pending_neural_revision: None,
             pending_poll_ticks: 0,
@@ -378,6 +378,8 @@ fn on_refined_poll_tick(weak_state: &Weak<RefCell<ServiceState>>) {
         if refined.revision != st.latest_revision {
             return;
         }
+        st.is_composing = !refined.raw_display.is_empty();
+        st.mode = refined.mode;
         st.last_snapshot = Some(refined.clone());
 
         let anchor = st.last_anchor_rect;
@@ -469,6 +471,7 @@ impl ITfTextInputProcessor_Impl for TigerTextService_Impl {
         }
         st.composition = None;
         st.is_composing = false;
+        st.mode = InputMode::Idle;
         st.last_context = None;
         st.last_comp_sink = None;
         st.last_snapshot = None;
@@ -494,6 +497,7 @@ impl ITfTextInputProcessorEx_Impl for TigerTextService_Impl {
             st.client_id = tid;
             st.composition = None;
             st.is_composing = false;
+            st.mode = InputMode::Idle;
         }
 
         if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
@@ -525,7 +529,7 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
             return Ok(FALSE);
         }
         let mods = query_modifiers();
-        let wants = map_virtual_key(wparam.0, mods, st.is_composing).is_some();
+        let wants = map_virtual_key(wparam.0, mods, st.is_composing, st.mode).is_some();
         Ok(if wants { TRUE } else { FALSE })
     }
 
@@ -542,7 +546,7 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
         let mods = query_modifiers();
         let (action, client_id) = {
             let st = self.state.borrow();
-            let Some(action) = map_virtual_key(wparam.0, mods, st.is_composing) else {
+            let Some(action) = map_virtual_key(wparam.0, mods, st.is_composing, st.mode) else {
                 return Ok(FALSE);
             };
             (action, st.client_id)
@@ -555,6 +559,8 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
             st.ensure_layout_sink(context, &layout_sink_unk);
             let snap = st.bridge.process_key_fast(action, false);
             if let Some(ref s) = snap {
+                st.is_composing = !s.raw_display.is_empty();
+                st.mode = s.mode;
                 st.latest_revision = s.revision;
                 st.last_context = Some(context.clone());
                 st.last_comp_sink = Some(comp_sink.clone());
@@ -623,8 +629,13 @@ impl ITfCompositionSink_Impl for TigerTextService_Impl {
         _pcomposition: Option<&ITfComposition>,
     ) -> Result<()> {
         if let Ok(mut st) = self.state.try_borrow_mut() {
+            let was_composing = st.is_composing || st.composition.is_some();
             st.composition = None;
             st.is_composing = false;
+            st.mode = InputMode::Idle;
+            if was_composing {
+                let _ = st.bridge.process_key(KeyAction::Escape, false);
+            }
         }
         hide_all_ui(&self.state);
         Ok(())
@@ -740,130 +751,170 @@ enum PostEditUiAction {
 
 impl ITfEditSession_Impl for CompositionEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let post_action = {
-            let mut st = self.state.borrow_mut();
-
+        {
+            let Ok(st) = self.state.try_borrow() else {
+                return Ok(());
+            };
             if self.is_refinement
                 && (!st.is_composing || st.latest_revision != self.snapshot.revision)
             {
                 return Ok(());
             }
+        }
 
-            let preedit_text = compose_preedit_text(&self.snapshot);
-            let committed_text = if self.is_refinement {
-                None
-            } else {
-                self.snapshot.committed.as_deref()
-            };
-            let has_preedit = !preedit_text.is_empty() && self.snapshot.mode != InputMode::Idle;
+        let preedit_text = compose_preedit_text(&self.snapshot);
+        let committed_text = if self.is_refinement {
+            None
+        } else {
+            self.snapshot.committed.as_deref()
+        };
+        let has_preedit = !preedit_text.is_empty() && self.snapshot.mode != InputMode::Idle;
 
-            // 1. Handle committed text (Space / Enter / digit selection / smart punctuation).
-            if let Some(committed) = committed_text {
-                if !committed.is_empty() {
-                    if let Some(comp) = st.composition.take() {
-                        if let Ok(range) = unsafe { comp.GetRange() } {
-                            let utf16: Vec<u16> = committed.encode_utf16().collect();
-                            unsafe {
-                                let _ = range.SetText(ec, 0, &utf16);
-                            }
-                        }
-                        unsafe {
-                            let _ = comp.EndComposition(ec);
-                        }
-                    } else if let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() {
+        // 1. Handle committed text (Space / Enter / digit selection / smart punctuation).
+        if let Some(committed) = committed_text {
+            if !committed.is_empty() {
+                let existing_comp = {
+                    let Ok(mut st) = self.state.try_borrow_mut() else {
+                        return Ok(());
+                    };
+                    let comp = st.composition.take();
+                    if comp.is_some() {
+                        st.is_composing = false;
+                    }
+                    comp
+                };
+                if let Some(comp) = existing_comp {
+                    if let Ok(range) = unsafe { comp.GetRange() } {
                         let utf16: Vec<u16> = committed.encode_utf16().collect();
                         unsafe {
-                            let _ = insert.InsertTextAtSelection(
-                                ec,
-                                INSERT_TEXT_AT_SELECTION_FLAGS(0),
-                                &utf16,
-                            );
+                            let _ = range.SetText(ec, 0, &utf16);
                         }
+                    }
+                    // `self.state` borrow is dropped before `EndComposition` to prevent COM reentrancy panics.
+                    unsafe {
+                        let _ = comp.EndComposition(ec);
+                    }
+                } else if let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() {
+                    let utf16: Vec<u16> = committed.encode_utf16().collect();
+                    unsafe {
+                        let _ = insert.InsertTextAtSelection(
+                            ec,
+                            INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                            &utf16,
+                        );
                     }
                 }
             }
+        }
 
-            // 2. Update or end active composition range for preedit display.
-            if has_preedit {
-                let was_composing = st.is_composing;
-                if st.composition.is_none() {
-                    if let (Ok(insert), Ok(ctx_comp)) = (
-                        self.context.cast::<ITfInsertAtSelection>(),
-                        self.context.cast::<ITfContextComposition>(),
-                    ) {
-                        if let Ok(range) =
-                            unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) }
-                        {
-                            if let Ok(comp) = unsafe {
-                                ctx_comp.StartComposition(ec, &range, &self.comp_sink)
-                            } {
+        // 2. Update or end active composition range for preedit display.
+        let post_action = if has_preedit {
+            let (was_composing, needs_comp) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return Ok(());
+                };
+                (st.is_composing, st.composition.is_none())
+            };
+            if needs_comp {
+                if let (Ok(insert), Ok(ctx_comp)) = (
+                    self.context.cast::<ITfInsertAtSelection>(),
+                    self.context.cast::<ITfContextComposition>(),
+                ) {
+                    if let Ok(range) =
+                        unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) }
+                    {
+                        // `self.state` borrow is dropped before `StartComposition` to prevent COM reentrancy panics.
+                        if let Ok(comp) = unsafe {
+                            ctx_comp.StartComposition(ec, &range, &self.comp_sink)
+                        } {
+                            if let Ok(mut st) = self.state.try_borrow_mut() {
                                 st.composition = Some(comp);
                             }
                         }
                     }
                 }
+            }
 
-                let mut active_range = None;
-                if let Some(comp) = &st.composition {
-                    if let Ok(range) = unsafe { comp.GetRange() } {
-                        let utf16: Vec<u16> = preedit_text.encode_utf16().collect();
-                        unsafe {
-                            let _ = range.SetText(ec, 0, &utf16);
-                        }
-                        active_range = Some(range);
+            let active_comp = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return Ok(());
+                };
+                st.composition.clone()
+            };
+
+            let mut active_range = None;
+            if let Some(comp) = active_comp {
+                if let Ok(range) = unsafe { comp.GetRange() } {
+                    let utf16: Vec<u16> = preedit_text.encode_utf16().collect();
+                    unsafe {
+                        let _ = range.SetText(ec, 0, &utf16);
                     }
+                    active_range = Some(range);
                 }
+            }
 
-                let view = unsafe { self.context.GetActiveView() }.ok();
-                let owner = resolve_same_process_owner(view.as_ref()).or(st.last_owner_hwnd);
-                let prev_anchor = was_composing.then_some(st.last_anchor_rect);
-                let anchor = resolve_anchor_rect(
-                    ec,
-                    view.as_ref(),
-                    active_range.as_ref(),
+            let view = unsafe { self.context.GetActiveView() }.ok();
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return Ok(());
+            };
+            let owner = resolve_same_process_owner(view.as_ref()).or(st.last_owner_hwnd);
+            let prev_anchor = was_composing.then_some(st.last_anchor_rect);
+            let anchor = resolve_anchor_rect(
+                ec,
+                view.as_ref(),
+                active_range.as_ref(),
+                owner,
+                prev_anchor,
+            );
+
+            st.is_composing = true;
+            st.mode = self.snapshot.mode;
+            st.last_anchor_rect = anchor;
+            if owner.is_some() {
+                st.last_owner_hwnd = owner;
+            }
+            st.last_snapshot = Some(self.snapshot.clone());
+
+            let start_poll = self.snapshot.neural_pending
+                && st.pending_neural_revision == Some(self.snapshot.revision);
+            if !start_poll {
+                st.stop_poll_timer();
+            }
+
+            if CandWinLayout::should_show(&self.snapshot) {
+                PostEditUiAction::Show {
+                    anchor,
                     owner,
-                    prev_anchor,
-                );
-
-                st.is_composing = true;
-                st.last_anchor_rect = anchor;
-                if owner.is_some() {
-                    st.last_owner_hwnd = owner;
-                }
-                st.last_snapshot = Some(self.snapshot.clone());
-
-                let start_poll = self.snapshot.neural_pending
-                    && st.pending_neural_revision == Some(self.snapshot.revision);
-                if !start_poll {
-                    st.stop_poll_timer();
-                }
-
-                if CandWinLayout::should_show(&self.snapshot) {
-                    PostEditUiAction::Show {
-                        anchor,
-                        owner,
-                        start_poll,
-                    }
-                } else {
-                    PostEditUiAction::Hide
+                    start_poll,
                 }
             } else {
-                if let Some(comp) = st.composition.take() {
-                    if committed_text.is_none() {
-                        if let Ok(range) = unsafe { comp.GetRange() } {
-                            unsafe {
-                                let _ = range.SetText(ec, 0, &[]);
-                            }
-                        }
-                    }
-                    unsafe {
-                        let _ = comp.EndComposition(ec);
-                    }
-                }
-                st.is_composing = false;
-                st.last_snapshot = None;
                 PostEditUiAction::Hide
             }
+        } else {
+            let existing_comp = {
+                let Ok(mut st) = self.state.try_borrow_mut() else {
+                    return Ok(());
+                };
+                let comp = st.composition.take();
+                st.is_composing = false;
+                st.mode = InputMode::Idle;
+                st.last_snapshot = None;
+                comp
+            };
+            if let Some(comp) = existing_comp {
+                if committed_text.is_none() {
+                    if let Ok(range) = unsafe { comp.GetRange() } {
+                        unsafe {
+                            let _ = range.SetText(ec, 0, &[]);
+                        }
+                    }
+                }
+                // `self.state` borrow is dropped before `EndComposition` to prevent COM reentrancy panics.
+                unsafe {
+                    let _ = comp.EndComposition(ec);
+                }
+            }
+            PostEditUiAction::Hide
         };
 
         // 3. Sync UIElement & native popup strictly outside `self.state`'s mutable borrow.
@@ -1058,16 +1109,4 @@ fn compose_preedit_text(snapshot: &SessionSnapshot) -> String {
     } else {
         snapshot.raw_display.clone()
     }
-}
-
-/// Detect the current host executable basename (e.g. `Code.exe`, `WindowsTerminal.exe`)
-/// so `tiger-mixed-ime-daemon` can apply per-app language profiles.
-fn current_host_exe_name() -> Option<String> {
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
-    if len == 0 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&buf[..len]);
-    path.rsplit(['\\', '/']).next().map(|s| s.to_string())
 }

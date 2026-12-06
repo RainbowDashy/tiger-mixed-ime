@@ -22,8 +22,6 @@ pub enum IpcRequest {
     Ping,
     CreateSession {
         #[serde(default)]
-        app_id: Option<String>,
-        #[serde(default)]
         config: Option<DecodeConfig>,
     },
     DestroySession {

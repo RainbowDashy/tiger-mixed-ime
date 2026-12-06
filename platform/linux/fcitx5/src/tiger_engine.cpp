@@ -162,19 +162,12 @@ std::optional<KeyAction> map_key_event(const fcitx::KeyEvent& keyEvent,
         return std::nullopt;
     }
 
-    // Digit keys: select candidate #1..#8 while composing in Chinese/mixed/reverse-lookup modes;
-    // type literal digits inside verbatim/cap spans; pass through when idle.
+    // Digit keys: pass through when idle; while composing, route as `KeyAction::Char`
+    // so `Session` uniformly handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and
+    // `SelectCandidate` (supporting `python3`/`http2`/`sha256` and `page_size = 9`).
     if (cp >= '0' && cp <= '9') {
         if (!composing) {
             return std::nullopt;
-        }
-        const bool verbatim_or_cap =
-            (state->mode() == "verbatim_span" || state->mode() == "cap_span");
-        if (!verbatim_or_cap && cp >= '1' && cp <= '8') {
-            const std::size_t idx = static_cast<std::size_t>(cp - '0');
-            if (idx <= state->candidateCount()) {
-                return KeyAction::make_select_candidate(idx);
-            }
         }
         return KeyAction::make_char(codepoint_to_utf8(cp));
     }
@@ -188,8 +181,8 @@ std::optional<KeyAction> map_key_event(const fcitx::KeyEvent& keyEvent,
 
 }  // namespace
 
-TigerContextState::TigerContextState(TigerEngine* engine, fcitx::InputContext* ic)
-    : engine_(engine), ic_(ic) {}
+TigerContextState::TigerContextState(TigerEngine* engine, fcitx::InputContext* /*ic*/)
+    : engine_(engine) {}
 
 TigerContextState::~TigerContextState() {
     if (engine_ != nullptr && session_id_ != 0) {
@@ -218,12 +211,13 @@ TigerEngine::TigerEngine(fcitx::Instance* instance)
 }
 
 bool TigerEngine::ensureSession(fcitx::InputContext* ic, TigerContextState* state) {
+    (void)ic;
     if (state->sessionId() != 0) {
         return true;
     }
     uint64_t sid = 0;
     std::string err;
-    if (!ipc_.create_session(ic->program(), sid, &err)) {
+    if (!ipc_.create_session(sid, &err)) {
         FCITX_WARN() << "tiger-mixed-ime: create_session failed: " << err;
         return false;
     }

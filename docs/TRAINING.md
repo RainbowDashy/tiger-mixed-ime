@@ -17,7 +17,7 @@ Whole-sentence decoding splits work across two stages with distinct accuracy and
 
 | Tier | Asset and format | Footprint | Execution point | Primary responsibility |
 | :--- | :--- | :---: | :--- | :--- |
-| **Stage-1 base** | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`, including `CURATED_TECH_COMPOUNDS`), internal pair cohesion, `2code` 4-key `ZhCompound2` bridges, character 3-grams, and ZH/EN boundary bonuses (`X`). |
+| **Stage-1 base** | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`; opt-in tech compounds in `data/packs/developer/`), internal pair cohesion, `2code` 4-key `ZhCompound2` bridges, character 3-grams, and ZH/EN boundary bonuses (`X`). |
 | **Stage-1 5-gram** *(optional)* | `data/tiger-fivegram-trie35m.bin` (`TGRLM04`), `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2), or `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | Beam recall and backoff-aware `W` cohesion, especially under high-collision `2code` cruise (`89.01% -> 97.13%` Hit@5 on `chime_holdout`). |
 | **Stage-2 BPE reranker** *(default optional)* | `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB`) or `data/tiger-qwen-bpe-12l.tgrnn` (`77.43 MB`) (`TGRNN02` v2 `e8_l4`) | `28.77 MB` / `77.43 MB` | Post-beam on Top-8 (`standard`) / Top-24 (`2code` cruise) complete hypotheses | Long-range semantic, cross-clause, and mixed ZH/EN subword disambiguation up to `64` tokens (`committed_history` + candidate). |
 | **Stage-2 compact char reranker** *(optional)* | `data/tiger-micro-6l.tgrnn` (`7.94 MB`) or `data/tiger-micro-4l.tgrnn` (`3.83 MB`) (`TGRNN01` v1 `int8`) | `7.94 MB` / `3.83 MB` | Post-beam on Top-8 (`standard`) / Top-24 (`2code` cruise) complete hypotheses | Lightweight semantic reranking when disk or RAM footprint must stay under `10 MB`. |
@@ -29,7 +29,7 @@ Whole-sentence decoding splits work across two stages with distinct accuracy and
 1. **Regime-aware Stage-1 margin gate (`0 µs` fast path).** `active_fusion_params(has_fivegram, is_2code_cruise)` selects calibrated parameters for 3-gram (`64..76` and `132..144`), 5-gram standard (`76..88` and `144..156`), or 5-gram `2code` cruise (`120..132` and `156..168`). On 5-gram diverging spans that backed off (`matched_order <= 2` or `matched_order == 3 && hist_depth >= 3`) without lexical `W >= 1.2` anchoring, `eff_gate` widens by `backoff_gate_boost`. Reranking skips at `0 µs` whenever `s1_model_gap >= eff_gate`, when `#1` ends in `SpanKind::IncompleteTail`, or on single-segment Pinyin/Symbol lookups. This skips `86.2%` of `TGRLM04 + 8L` `chime_holdout` `standard` sentences.
 2. **Prefix-tree batched `15-bit i16 -> i32` SIMD GEMM.** `forward_prefix_tree` deduplicates all eligible candidate token sequences into a single prefix tree, executing shared `<bos> + committed_history + common prefix` nodes once and streaming each layer's `Group-64 4-bit` (`e8_l4`) weight matrix once across all active tree nodes via `dot4_i16_simd` (`~7.3×` lower `p95` latency than per-candidate matvec). A lock-free `NeuralCancelToken` checks for preemption between layers so a new keystroke aborts stale reranking immediately.
 3. **`O(d_model)` Self-Normalized Output Head (`SNLM`).** Instead of evaluating a full `24,576`- or `8,192`-token softmax at each step, the head computes one target-token dot product plus a `d_model` linear log-partition estimate (`pred_log_z = w_z · h + b_z`), yielding `ln P(y_t | h_t) ≈ z_{y_t} - pred_log_z(h_t)`. Set `TIGER_NEURAL_EXACT_Z=1` to evaluate exact `logsumexp` over the vocabulary instead.
-4. **`AppProfile::General` guards.** Unlocked 2-key `jx` spans keep explicit 2-code `你` ahead of derived `您` (`jxy` / `jx;` unaffected), and symmetric `<unk>` CJK guards block flips involving unknown characters. Under `TGRNN01` (`!nn.is_bpe()`), candidates whose `(raw_start, raw_end)` spans of `EngAuto | EngTypo` differ from Stage-1 `#1` (`en_auto_signature`) are excluded because `TGRNN01` collapses all ASCII to `<en>`. Under `TGRNN02` (`nn.is_bpe()`), `en_auto_signature` is unlocked so the BPE subword model can disambiguate mixed ZH/EN spans directly.
+4. **Stage-2 rerank guards.** Unlocked 2-key `jx` spans keep explicit 2-code `你` ahead of derived `您` (`jxy` / `jx;` unaffected), and symmetric `<unk>` CJK guards block flips involving unknown characters. Under `TGRNN01` (`!nn.is_bpe()`), candidates whose `(raw_start, raw_end)` spans of `EngAuto` differ from Stage-1 `#1` (`en_auto_signature`) are excluded because `TGRNN01` collapses all ASCII to `<en>`. Under `TGRNN02` (`nn.is_bpe()`), `en_auto_signature` is unlocked so the BPE subword model can disambiguate mixed ZH/EN spans directly.
 5. **Orthogonal convex fusion and freeze unanimity.** Eligible candidates fuse via `S_chan + S_seg + (1 - lambda) * S_lm1 + alpha * cand_ll + gamma * len_units + eos_w * eos_lp + S_user` (where `len_units` is BPE token count for `TGRNN02` and CJK char count for `TGRNN01`), shifted by `stage1_max - fused_max`. `run_beam_dp` intersects `untruncated_stage1_frozen` with post-Stage-2 `collect_unanimous_frozen` so mid-sentence `<eos>` reranking never prematurely freezes prefixes.
 6. **Preemptible two-phase async refinement (`AsyncEngineHost`).** `SessionSnapshot` tracks `revision: u64` and `neural_pending: bool`. `AsyncEngineHost::process_key_fast` (`IpcRequest::ProcessKeyFast`, HTTP `POST /api/key_fast`, C FFI `tiger_process_key_fast_json`) bumps the per-session lock-free `Arc<AtomicU64>` generation before locking `Session`, returns Stage-1 candidates immediately on non-committing preedit edits (`neural_pending = true`), and enqueues latest-wins Stage-2 refinement onto a single background worker (`poll_refined` / `IpcRequest::PollRefined` / `POST /api/poll_refined` / `tiger_poll_refined_json`). Commit actions (`Space`, candidate selection, punctuation commit) always run full Stage-2 synchronously for `100%` commit parity, cutting interactive `p99` `94×` in `std` (`36.90 ms -> 0.39 ms`) and `31×` in `2code` (`90.31 ms -> 2.91 ms`).
 
@@ -156,7 +156,7 @@ for pair in \
   "hufu_100.txt:hufu100_3g_std:standard"; do
   IFS=: read -r src name mode <<< "$pair"
   TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-    --no-neural --app-profile general --code-mode "$mode" \
+    --no-neural --code-mode "$mode" \
     --corpus "benchmarks/external/$src" \
     --dump-nbest "benchmarks/nbest/${name}.jsonl"
   gzip -f "benchmarks/nbest/${name}.jsonl"
@@ -168,7 +168,7 @@ for pair in \
   "chime_dev.tsv:chime_dev_trie35m_2code:2code"; do
   IFS=: read -r src name mode <<< "$pair"
   TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-    --no-neural --app-profile general --code-mode "$mode" \
+    --no-neural --code-mode "$mode" \
     --corpus "benchmarks/external/$src" \
     --dump-nbest "benchmarks/nbest/${name}.jsonl"
   gzip -f "benchmarks/nbest/${name}.jsonl"
@@ -178,27 +178,27 @@ done
 for mode in std 2code; do
   cm=$([ "$mode" = "std" ] && echo "standard" || echo "2code")
   TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-    --no-neural --app-profile general --code-mode "$cm" --limit 5000 --seed 20261204 \
+    --no-neural --code-mode "$cm" --limit 5000 --seed 20261204 \
     --corpus benchmarks/external/hufu_50k_decontam.txt \
     --dump-nbest "benchmarks/nbest/distill_hufu_3g_${mode}.jsonl"
   gzip -f "benchmarks/nbest/distill_hufu_3g_${mode}.jsonl"
 done
 
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --code-mode 2code --limit 20000 --seed 20261204 \
+  --no-neural --code-mode 2code --limit 20000 --seed 20261204 \
   --corpus benchmarks/external/hufu_50k_decontam.txt \
   --dump-nbest benchmarks/nbest/distill_hufu_5g_2code_20k.jsonl
 gzip -f benchmarks/nbest/distill_hufu_5g_2code_20k.jsonl
 
 # Multi-domain 2code splits (tech_engineering + mixed ZH/EN, de_di_de_grammar, prose_essay_idioms, everyday_chat)
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --code-mode 2code --limit 24000 --seed 20261205 \
+  --no-neural --code-mode 2code --limit 24000 --seed 20261205 \
   --corpus benchmarks/external/multidomain_24k_decontam.txt \
   --dump-nbest benchmarks/nbest/distill_multidomain_5g_2code_24k.jsonl
 gzip -f benchmarks/nbest/distill_multidomain_5g_2code_24k.jsonl
 
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --code-mode 2code --limit 8000 --seed 20261205 \
+  --no-neural --code-mode 2code --limit 8000 --seed 20261205 \
   --corpus benchmarks/external/multidomain_24k_decontam.txt \
   --dump-nbest benchmarks/nbest/distill_multidomain_3g_2code_8k.jsonl
 gzip -f benchmarks/nbest/distill_multidomain_3g_2code_8k.jsonl
@@ -489,7 +489,7 @@ python3 /content/colab_train_tiger_micro.py --phase all --work-dir /content \
 
 ### Runtime environment variables and CLI overrides
 
-`Engine::load_from_dir` ([lib.rs](../crates/tiger-core/src/lib.rs)) auto-mounts `data/sentence-fivegram-mobile.bin` for Stage-1 5-gram and prefers `data/tiger-qwen-bpe-8l.tgrnn` (falling back to `data/tiger-micro-4l.tgrnn`) for Stage-2 when present on disk:
+`Engine::load_from_dir` ([lib.rs](../crates/tiger-core/src/lib.rs)) auto-mounts Stage-1 5-gram in priority order `data/tiger-fivegram-trie135m.bin` -> `data/tiger-fivegram-trie35m.bin` -> `data/sentence-fivegram-mobile.bin`, and Stage-2 neural in priority order `data/tiger-qwen-bpe-8l.tgrnn` -> `data/tiger-qwen3-0.6b-16l.tgrnn` -> `data/tiger-qwen3-0.6b-28l.tgrnn` -> `data/tiger-micro-6l.tgrnn` -> `data/tiger-micro-4l.tgrnn` when present on disk:
 
 | Control | Effect |
 | :--- | :--- |
@@ -510,26 +510,26 @@ cargo test --release
 
 # 1. Pure 3-gram (11 MB)
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --corpus benchmarks/external/chime_holdout.tsv
+  --no-neural --corpus benchmarks/external/chime_holdout.tsv
 
 # 2. 3-gram + Tiger-Qwen-BPE-8L (11 MB + 28.77 MB)
 for suite in chime_holdout.tsv wanxiang_suite.tsv hufu_100.txt; do
   TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-    --neural data/tiger-qwen-bpe-8l.tgrnn --app-profile general \
+    --neural data/tiger-qwen-bpe-8l.tgrnn \
     --corpus "benchmarks/external/$suite"
 done
 
 # 3. TGRLM04 Trie 5-gram (37.79 MB) + Tiger-Qwen-BPE-8L (28.77 MB = 66.56 MB combined), std & 2code
 for mode in standard 2code; do
   TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-    --neural data/tiger-qwen-bpe-8l.tgrnn --app-profile general --code-mode "$mode" \
+    --neural data/tiger-qwen-bpe-8l.tgrnn --code-mode "$mode" \
     --corpus benchmarks/external/chime_holdout.tsv
 done
 
 # 4. Compact TGRLM04 (37.79 MB) + Tiger-Micro-6L (7.94 MB = 45.73 MB combined), std & 2code
 for mode in standard 2code; do
   TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-    --neural data/tiger-micro-6l.tgrnn --app-profile general --code-mode "$mode" \
+    --neural data/tiger-micro-6l.tgrnn --code-mode "$mode" \
     --corpus benchmarks/external/chime_holdout.tsv
 done
 
@@ -538,7 +538,7 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin TIGER_NEURAL_BIN=data/tiger-q
   cargo run --release --bin ime-bench
 ```
 
-### Verified `AppProfile::General` (`NOLEARN`) empirical reference table
+### Verified `NOLEARN` empirical reference table
 
 Key `p50` latencies below are single-core uncontended synchronous measurements. Cold start for `TGRLM04 + Tiger-Qwen-BPE-8L` is `~223-230 ms` with `~162-181 MB` RSS. Under `AsyncEngineHost::process_key_fast` (`ime-bench`, `13/13` = `100.00%` `Space`-commit parity), interactive keystroke latency drops to `p50 = 0.14 ms` / `p99 = 0.39 ms` (`1,576 keys/sec`) in standard mode (`94×` lower `p99`) and `p50 = 1.47 ms` / `p99 = 2.91 ms` (`457 keys/sec`) in `2code` mode (`31×` lower `p99`).
 

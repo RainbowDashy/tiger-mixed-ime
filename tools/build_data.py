@@ -8,13 +8,15 @@ Reads official Tiger Code dictionaries in `data/`:
   - `data/tigress_ci.dict.yaml`
 
 Generates:
-  1. `data/en_lexicon.tsv`      (~18k clean English words + 680+ curated tech terms)
-  2. `data/zh_lm.tsv`           (U unigrams, B bigrams, T trigrams, W word cohesion, X cross-lingual anchors)
-  3. `data/demo_sentences.json` (5 authentic Tiger Code mixed-input scenarios with exact keystrokes)
+  1. `data/en_lexicon.tsv`                (~17.5k clean general English + ~130 mainstream OS/consumer/computing terms + conservative `is_tech=0` tail proper nouns for `CapSpan`)
+  2. `data/packs/developer/{manifest.json,en.tsv,zh_phrases.tsv}` (opt-in specialist developer pack)
+  3. `data/demo_sentences.json`           (5 authentic Tiger Code mixed-input scenarios with exact keystrokes)
+  4. Optional `zh_lm_bootstrap` (`--only zh_lm_bootstrap`, excluded from `--only all`; production 7-column KN `data/zh_lm.tsv` is distilled by `tools/distill_builtin_lm.py`)
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -63,12 +65,189 @@ BLOCKED_NONTECH_SHORT: Set[str] = {
     "fuck", "shit", "porn", "slut", "dick", "cock", "cunt", "piss", "bitch",
 }
 
+# Purely specialist developer / Unix / systems jargon that happens to appear in Norvig's
+# web-crawl frequency list; excluded from core `data/en_lexicon.tsv` so it lives ONLY in
+# the opt-in `data/packs/developer/en.tsv` pack. (Everyday dual-meaning words like `cargo`,
+# `arrow`, `spark`, `vault`, `ninja`, `yarn`, `poetry`, `fish`, `cookie`, `metal`, `future`,
+# `double`, `code`, `review`, `model`, `service`, `memory`, `status` stay in core as
+# lowercase `is_tech = 0`.)
+SPECIALIST_DEV_EXCLUDE_FROM_CORE: Set[str] = {
+    "chromium", "debian", "directx", "dom", "emacs", "freebsd", "glibc",
+    "iptables", "jenkins", "latex", "localhost", "makefile", "matlab",
+    "mysql", "nat", "opengl", "perl", "posix", "postgresql", "pty",
+    "stderr", "stdin", "stdout", "uri",
+}
 
-def build_curated_tech_lexicon() -> List[Tuple[str, str, float]]:
+
+def build_core_mainstream_lexicon() -> List[Tuple[str, str, float]]:
     """
-    Returns curated `(lower_key, canonical_surface, log_prob)` entries (`is_tech = 1`).
-    Log probabilities lie in `[-5.0, -8.45]` to reflect developer/IME frequency priors.
-    Later entries with the same `lower_key` override earlier ones.
+    Returns unambiguous mainstream consumer / OS / brand / everyday computing terms overlaid
+    onto core `data/en_lexicon.tsv` with `is_tech = 1`.
+
+    Strict rule: NEVER include everyday English words (like `fish`, `cookie`, `metal`,
+    `double`, `future`, `memory`, `status`, `review`, `model`, `service`, `code`, `server`,
+    `client`, `build`, `cargo`, `arrow`, `spark`, `vault`, `poetry`) or specialist developer
+    jargon (`kubectl`, `tokio`, `serde`, `vllm`, `qlora`, `terraform`, etc.) here.
+    """
+    return [
+        # --- Consumer devices, OS & browsers ---
+        ("iphone", "iPhone", -5.35),
+        ("ipad", "iPad", -5.55),
+        ("macbook", "MacBook", -5.60),
+        ("airpods", "AirPods", -5.75),
+        ("airdrop", "AirDrop", -5.85),
+        ("macos", "macOS", -5.20),
+        ("ios", "iOS", -5.45),
+        ("mac", "Mac", -5.55),
+        ("windows", "Windows", -5.15),
+        ("linux", "Linux", -5.15),
+        ("android", "Android", -5.30),
+        ("ubuntu", "Ubuntu", -5.55),
+        ("chrome", "Chrome", -5.35),
+        ("safari", "Safari", -5.55),
+        ("firefox", "Firefox", -5.55),
+
+        # --- Mainstream consumer apps, platforms & AI services ---
+        ("wechat", "WeChat", -5.25),
+        ("alipay", "Alipay", -5.50),
+        ("youtube", "YouTube", -5.45),
+        ("twitter", "Twitter", -5.55),
+        ("tiktok", "TikTok", -5.55),
+        ("instagram", "Instagram", -5.65),
+        ("whatsapp", "WhatsApp", -5.65),
+        ("telegram", "Telegram", -5.65),
+        ("discord", "Discord", -5.60),
+        ("spotify", "Spotify", -5.70),
+        ("netflix", "Netflix", -5.70),
+        ("figma", "Figma", -5.55),
+        ("github", "GitHub", -5.05),
+        ("vscode", "VSCode", -5.30),
+        ("chatgpt", "ChatGPT", -5.35),
+        ("openai", "OpenAI", -5.25),
+        ("claude", "Claude", -5.30),
+        ("gemini", "Gemini", -5.35),
+        ("deepseek", "DeepSeek", -5.40),
+        ("qwen", "Qwen", -5.35),
+        ("copilot", "Copilot", -5.55),
+
+        # --- Everyday computing, hardware, office, networking & business acronyms ---
+        ("wifi", "WiFi", -5.20),
+        ("vpn", "VPN", -5.50),
+        ("usb", "USB", -5.45),
+        ("gps", "GPS", -5.65),
+        ("nfc", "NFC", -5.85),
+        ("oled", "OLED", -5.85),
+        ("lcd", "LCD", -5.95),
+        ("hdr", "HDR", -5.90),
+        ("hdmi", "HDMI", -5.85),
+        ("sim", "SIM", -5.90),
+        ("esim", "eSIM", -6.00),
+        ("sms", "SMS", -5.80),
+        ("qr", "QR", -5.85),
+        ("id", "ID", -5.50),
+        ("ip", "IP", -5.65),
+        ("url", "URL", -5.30),
+        ("http", "HTTP", -5.20),
+        ("https", "HTTPS", -5.25),
+        ("html", "HTML", -5.25),
+        ("css", "CSS", -5.35),
+        ("xml", "XML", -5.65),
+        ("json", "JSON", -5.15),
+        ("csv", "CSV", -5.75),
+        ("sql", "SQL", -5.35),
+        ("pdf", "PDF", -5.35),
+        ("ppt", "PPT", -5.40),
+        ("pptx", "PPTX", -5.80),
+        ("docx", "DOCX", -5.80),
+        ("xlsx", "XLSX", -5.80),
+        ("png", "PNG", -5.65),
+        ("jpg", "JPG", -5.75),
+        ("jpeg", "JPEG", -5.80),
+        ("gif", "GIF", -5.95),
+        ("svg", "SVG", -5.75),
+        ("mp3", "MP3", -5.95),
+        ("mp4", "MP4", -5.90),
+        ("webp", "WebP", -5.90),
+        ("utf8", "UTF-8", -5.55),
+        ("utf-8", "UTF-8", -5.45),
+        ("ascii", "ASCII", -5.65),
+        ("unicode", "Unicode", -5.55),
+        ("dns", "DNS", -5.65),
+        ("tcp", "TCP", -5.55),
+        ("udp", "UDP", -5.75),
+        ("ssl", "SSL", -5.80),
+        ("tls", "TLS", -5.70),
+        ("cdn", "CDN", -5.75),
+        ("lan", "LAN", -6.15),
+        ("wan", "WAN", -6.35),
+        ("cpu", "CPU", -5.30),
+        ("gpu", "GPU", -5.30),
+        ("ram", "RAM", -5.65),
+        ("rom", "ROM", -6.40),
+        ("ssd", "SSD", -5.80),
+        ("hdd", "HDD", -6.40),
+        ("os", "OS", -5.45),
+        ("ui", "UI", -5.35),
+        ("ux", "UX", -5.95),
+        ("ai", "AI", -5.20),
+        ("llm", "LLM", -5.15),
+        ("vr", "VR", -6.10),
+        ("ar", "AR", -6.20),
+        ("ocr", "OCR", -5.95),
+        ("ime", "IME", -5.50),
+        ("api", "API", -5.05),
+        ("sdk", "SDK", -5.45),
+        ("cli", "CLI", -5.45),
+        ("gui", "GUI", -5.75),
+        ("ide", "IDE", -5.55),
+        ("app", "App", -5.20),
+        ("web", "Web", -5.20),
+        ("pr", "PR", -5.45),
+        ("ci", "CI", -5.65),
+        ("cd", "CD", -5.85),
+        ("db", "DB", -5.55),
+        ("qa", "QA", -6.05),
+        ("saas", "SaaS", -5.65),
+        ("kpi", "KPI", -5.60),
+        ("okr", "OKR", -5.75),
+        ("roi", "ROI", -5.85),
+        ("faq", "FAQ", -5.75),
+        ("vip", "VIP", -5.60),
+        ("atm", "ATM", -5.95),
+        ("diy", "DIY", -5.85),
+        ("gdp", "GDP", -5.70),
+        ("cpi", "CPI", -5.95),
+        ("ipo", "IPO", -5.85),
+        ("ceo", "CEO", -5.55),
+        ("cto", "CTO", -5.75),
+        ("cfo", "CFO", -5.95),
+        ("hr", "HR", -5.70),
+        ("b2b", "B2B", -5.95),
+        ("b2c", "B2C", -5.95),
+        ("o2o", "O2O", -6.10),
+
+        # --- Mainstream programming languages & universal tools ---
+        ("git", "git", -5.10),
+        ("docker", "Docker", -5.20),
+        ("python", "Python", -5.10),
+        ("rust", "Rust", -5.05),
+        ("java", "Java", -5.30),
+        ("go", "Go", -5.45),
+        ("golang", "Golang", -5.35),
+        ("javascript", "JavaScript", -5.15),
+        ("typescript", "TypeScript", -5.15),
+        ("cpp", "C++", -5.70),
+        ("csharp", "C#", -5.95),
+        ("markdown", "Markdown", -5.30),
+        ("bug", "bug", -5.30),
+    ]
+
+
+def build_developer_pack_en_lexicon() -> List[Tuple[str, str, float]]:
+    """
+    Returns specialist developer / systems / ML / DevOps lexicon entries + developer-tuned
+    boost overrides for `data/packs/developer/en.tsv`.
+    Log probabilities lie in `[-5.0, -8.45]`. Later entries with the same `lower_key` override earlier ones.
     """
     entries: List[Tuple[str, str, float]] = [
         # --- Core 2-letter acronyms & short tech terms ---
@@ -481,6 +660,7 @@ def build_curated_tech_lexicon() -> List[Tuple[str, str, float]]:
         ("mongodb", "MongoDB", -5.65),
         ("duckdb", "DuckDB", -5.80),
         ("clickhouse", "ClickHouse", -5.85),
+        ("bytebase", "Bytebase", -5.85),
         ("snowflake", "Snowflake", -6.05),
         ("databricks", "Databricks", -6.05),
         ("elasticsearch", "Elasticsearch", -5.85),
@@ -1117,8 +1297,186 @@ def build_curated_tech_lexicon() -> List[Tuple[str, str, float]]:
         ("beam-search", "beam-search", -5.95),
         ("code-switch", "code-switch", -6.05),
         ("codeswitch", "code-switch", -6.10),
+
+        # --- Additional specialist Systems / DevOps / Data / ML / Security / Python / Rust / JS terms ---
+        ("colab", "Colab", -5.85),
+        ("directml", "DirectML", -6.10),
+        ("homebrew", "Homebrew", -5.75),
+        ("jsonl", "JSONL", -5.75),
+        ("nextcloud", "Nextcloud", -6.05),
+        ("pulumi", "Pulumi", -6.10),
+        ("saas", "SaaS", -5.65),
+        ("safetensors", "Safetensors", -6.10),
+        ("vad", "VAD", -6.05),
+        ("webdav", "WebDAV", -6.05),
+        ("flink", "Flink", -5.95),
+        ("spark", "Spark", -5.85),
+        ("hadoop", "Hadoop", -6.00),
+        ("tidb", "TiDB", -5.95),
+        ("oceanbase", "OceanBase", -6.10),
+        ("memcached", "Memcached", -6.05),
+        ("etcd", "etcd", -5.95),
+        ("consul", "Consul", -6.10),
+        ("vault", "Vault", -6.00),
+        ("tonic", "tonic", -6.05),
+        ("miri", "Miri", -6.15),
+        ("wasi", "WASI", -5.95),
+        ("iptables", "iptables", -6.05),
+        ("nftables", "nftables", -6.20),
+        ("netns", "netns", -6.20),
+        ("ptrace", "ptrace", -6.15),
+        ("io_uring", "io_uring", -6.10),
+        ("malloc", "malloc", -5.85),
+        ("jemalloc", "jemalloc", -6.10),
+        ("mimalloc", "mimalloc", -6.15),
+        ("dtrace", "DTrace", -6.20),
+        ("mlir", "MLIR", -6.05),
+        ("swc", "SWC", -6.00),
+        ("tsconfig", "tsconfig", -5.95),
+        ("capnproto", "Cap'n Proto", -6.30),
+        ("thrift", "Thrift", -6.15),
+        ("openapi", "OpenAPI", -5.85),
+        ("swagger", "Swagger", -5.90),
+        ("mtls", "mTLS", -6.05),
+        ("pkce", "PKCE", -6.20),
+        ("sqli", "SQLi", -6.20),
+        ("ssrf", "SSRF", -6.20),
+        ("slsa", "SLSA", -6.35),
+        ("optax", "Optax", -6.25),
+        ("nccl", "NCCL", -6.05),
+        ("cublas", "cuBLAS", -6.15),
+        ("cudnn", "cuDNN", -6.10),
+        ("cutlass", "CUTLASS", -6.20),
+        ("grpo", "GRPO", -6.10),
+        ("llamaindex", "LlamaIndex", -6.05),
+        ("diffusers", "Diffusers", -6.05),
+        ("peft", "PEFT", -6.10),
+        ("bitsandbytes", "bitsandbytes", -6.20),
+        ("deepspeed", "DeepSpeed", -6.00),
+        ("megatron", "Megatron", -6.10),
+        ("fsdp", "FSDP", -6.10),
+        ("uv", "uv", -5.85),
+        ("gunicorn", "Gunicorn", -6.05),
+        ("celery", "Celery", -6.00),
+        ("sqlalchemy", "SQLAlchemy", -5.95),
+        ("alembic", "Alembic", -6.15),
     ]
     return entries
+
+
+def build_developer_pack_zh_phrases() -> List[Tuple[str, float]]:
+    """
+    Returns curated specialist systems / AI / CS Chinese compounds for
+    `data/packs/developer/zh_phrases.tsv`.
+
+    All weights sit strictly on `zh_lm.tsv`'s monotonic `W` curve (`1.35..=1.85`, NEVER `>= 2.08`),
+    so 5-gram backoff caps are respected and everyday words are never hijacked.
+    General workplace / IME words (`文档`, `延迟`, `缓存`, `定位`, `开销`, `底层`, `对齐`,
+    `分层`, `深层`, `层级`, `内存`, `索引`, `并发`, `异步`, `上下文`, `安装包`, `候选栏`,
+    `预编辑`, `快捷键`, `虎码`, `码表`, `简码`, `全码`, `选重`, `顶屏`, `反查`) live in
+    core `data/zh_lm.tsv` rather than here.
+    """
+    return [
+        # Specialist 2-char systems / AI / CS compounds (1.50..=1.68)
+        ("词表", 1.62),
+        ("词库", 1.62),
+        ("裁剪", 1.54),
+        ("仿射", 1.56),
+        ("量化", 1.60),
+        ("首帧", 1.58),
+        ("回滚", 1.62),
+        ("遥测", 1.58),
+        ("短词", 1.56),
+        ("重排", 1.62),
+        ("微调", 1.64),
+        ("蒸馏", 1.60),
+        ("剪枝", 1.60),
+        ("算子", 1.64),
+        ("张量", 1.64),
+        ("显存", 1.65),
+        ("吞吐", 1.62),
+        ("协程", 1.64),
+        ("预取", 1.58),
+        ("背压", 1.60),
+        ("低秩", 1.60),
+        ("子词", 1.62),
+        ("前缀", 1.56),
+        ("访存", 1.62),
+        ("分片", 1.60),
+        ("解耦", 1.62),
+        ("幂等", 1.62),
+        ("熔断", 1.60),
+        ("表征", 1.56),
+        ("散度", 1.58),
+        ("收敛", 1.58),
+        ("死锁", 1.62),
+        ("堆栈", 1.58),
+        ("掩码", 1.60),
+        ("幻觉", 1.52),
+        # Specialist 3-char systems / AI / CS compounds (1.68..=1.80)
+        ("内核态", 1.76),
+        ("用户态", 1.76),
+        ("零拷贝", 1.78),
+        ("锁竞争", 1.76),
+        ("冷启动", 1.76),
+        ("热更新", 1.76),
+        ("高可用", 1.76),
+        ("微服务", 1.76),
+        ("容器化", 1.74),
+        ("向量化", 1.74),
+        ("分词器", 1.78),
+        ("注意力", 1.74),
+        ("提示词", 1.76),
+        ("智能体", 1.76),
+        ("嵌入层", 1.76),
+        ("抽象层", 1.74),
+        ("内存池", 1.76),
+        ("连接池", 1.76),
+        ("数据集", 1.74),
+        ("序列化", 1.74),
+        ("分布式", 1.74),
+        ("状态机", 1.74),
+        ("语法树", 1.74),
+        ("字节码", 1.74),
+        ("编译器", 1.74),
+        ("解释器", 1.72),
+        ("链接器", 1.72),
+        ("调试器", 1.74),
+        ("哈希表", 1.76),
+        ("红黑树", 1.76),
+        ("前缀树", 1.76),
+        ("读写锁", 1.76),
+        ("自旋锁", 1.76),
+        ("信号量", 1.72),
+        ("寄存器", 1.74),
+        ("流水线", 1.72),
+        ("向量库", 1.76),
+        ("多模态", 1.76),
+        ("思维链", 1.76),
+        ("束搜索", 1.78),
+        ("交叉熵", 1.76),
+        ("学习率", 1.74),
+        ("归一化", 1.74),
+        ("词向量", 1.74),
+        ("召回率", 1.72),
+        ("困惑度", 1.76),
+        # Specialist 4-char systems / AI / CS compounds (1.78..=1.85)
+        ("反序列化", 1.82),
+        ("负载均衡", 1.82),
+        ("服务网格", 1.80),
+        ("倒排索引", 1.82),
+        ("竞态条件", 1.80),
+        ("知识图谱", 1.80),
+        ("上下文窗", 1.82),
+        ("混合专家", 1.80),
+        ("投机解码", 1.82),
+        ("梯度裁剪", 1.82),
+        ("反向传播", 1.82),
+        ("余弦退火", 1.80),
+        ("残差连接", 1.82),
+        ("位置编码", 1.82),
+        ("对齐微调", 1.82),
+    ]
 
 
 def fetch_url_text(url: str, timeout: int = 20) -> str | None:
@@ -1133,12 +1491,23 @@ def fetch_url_text(url: str, timeout: int = 20) -> str | None:
         return None
 
 
-def build_en_lexicon(out_path: Path) -> Tuple[int, int]:
+def build_en_lexicon(out_path: Path) -> Tuple[int, int, int]:
     """
-    Generates `data/en_lexicon.tsv` (`lower_key\\tsurface\\tlog_prob\\tis_tech`).
-    Returns `(total_count, tech_count)`.
+    Generates core `data/en_lexicon.tsv` (`lower_key\\tsurface\\tlog_prob\\tis_tech`):
+      - ~17,500 clean general English words from Norvig + Google-10k (`is_tech = 0`),
+        preserving everyday words (`code`, `review`, `model`, `service`, `memory`, `status`,
+        `request`, `response`, `double`, `future`, `cookie`, `fish`, `metal`, etc.) as
+        lowercase non-tech entries while excluding purely specialist web-crawl jargon.
+      - ~130 unambiguous mainstream consumer / OS / brand / everyday computing terms
+        (`is_tech = 1`, e.g. `iPhone`, `macOS`, `Windows`, `Linux`, `GitHub`, `Docker`,
+        `Python`, `Rust`, `API`, `git`, `WiFi`, `PDF`, `SQL`, `CPU`, `GPU`, `AI`, `LLM`).
+      - Conservative `is_tech = 0` tail entries (`log_prob = -11.0000`, canonical `surface`
+        casing) for every developer-pack proper noun / specialist term (`len >= 4` or
+        capitalized proper noun) not already present in core, so Shift-capitalized `CapSpan`
+        recognizes them out of the box without hijacking lowercase pure-ZH `DualTrack`.
+    Returns `(total_count, mainstream_tech_count, cap_tail_count)`.
     """
-    print("[1/3] Building English + Tech lexicon ->", out_path)
+    print("[1/3] Building core English lexicon ->", out_path)
     g10k_text = fetch_url_text(GOOGLE_10K_NO_SWEARS_URL)
     norvig_text = fetch_url_text(NORVIG_URL)
 
@@ -1186,7 +1555,7 @@ def build_en_lexicon(out_path: Path) -> Tuple[int, int]:
             continue
         if not PURE_ALPHA_RE.match(w):
             continue
-        if w in BLOCKED_NONTECH_SHORT:
+        if w in BLOCKED_NONTECH_SHORT or w in SPECIALIST_DEV_EXCLUDE_FROM_CORE:
             continue
         if TRIPLE_REPEAT_RE.search(w):
             continue
@@ -1219,14 +1588,35 @@ def build_en_lexicon(out_path: Path) -> Tuple[int, int]:
         log_prob = max(-12.50, min(-4.50, log_prob))
         lexicon[w] = (w, round(log_prob, 4), 0)
 
-    # Overlay curated tech terms (`is_tech = 1`, overrides raw wordlist entries)
-    curated_tech = build_curated_tech_lexicon()
-    for lower_key, surface, log_prob in curated_tech:
+    # Overlay ONLY unambiguous mainstream consumer/OS/brand/computing terms (`is_tech = 1`).
+    # Everyday English words stay lowercase `is_tech = 0`; specialist dev jargon lives in
+    # `data/packs/developer/en.tsv`.
+    core_mainstream = build_core_mainstream_lexicon()
+    for lower_key, surface, log_prob in core_mainstream:
         k = lower_key.strip().lower()
-        assert len(k) >= 2 and LOWER_KEY_RE.match(k), f"Invalid tech lower_key: {k!r}"
+        assert len(k) >= 2 and LOWER_KEY_RE.match(k), f"Invalid core mainstream lower_key: {k!r}"
         lexicon[k] = (surface, round(log_prob, 4), 1)
 
-    # Sort deterministically: tech/high-prob first by log_prob DESC, then lower_key ASC
+    # Emit conservative tail entries (`is_tech = 0`, `log_prob = -11.0000`, canonical `surface`
+    # casing) ONLY for capitalized developer-pack proper nouns (`any(ch.isupper() for ch in
+    # surface)`) when not already present in core. This enables clean Shift-capitalized `CapSpan`
+    # resolution in bare core while keeping all-lowercase specialist dev words strictly opt-in
+    # via `--pack developer`.
+    dev_dedup: Dict[str, str] = {}
+    for lower_key, surface, _dev_lp in build_developer_pack_en_lexicon():
+        k = lower_key.strip().lower()
+        assert len(k) >= 2 and LOWER_KEY_RE.match(k), f"Invalid developer pack lower_key: {k!r}"
+        dev_dedup[k] = surface
+
+    cap_tail_count = 0
+    for k, surface in dev_dedup.items():
+        if k in lexicon:
+            continue
+        if any(ch.isupper() for ch in surface):
+            lexicon[k] = (surface, -11.0, 0)
+            cap_tail_count += 1
+
+    # Sort deterministically: high-prob first by log_prob DESC, then lower_key ASC
     sorted_rows = sorted(
         lexicon.items(),
         key=lambda item: (-item[1][1], item[0]),
@@ -1234,16 +1624,80 @@ def build_en_lexicon(out_path: Path) -> Tuple[int, int]:
 
     tech_count = sum(1 for _, (_, _, is_tech) in sorted_rows if is_tech == 1)
     lines = [
-        "# Tiger Mixed IME - English & Developer Lexicon",
+        "# Tiger Mixed IME - Core English & Mainstream Computing Lexicon",
         "# Format: lower_key\tsurface\tlog_prob\tis_tech",
-        f"# Total entries: {len(sorted_rows)} (curated tech: {tech_count})",
+        f"# Total entries: {len(sorted_rows)} (mainstream tech/OS/brand: {tech_count}, cap-tail proper nouns: {cap_tail_count})",
     ]
     for lower_key, (surface, log_prob, is_tech) in sorted_rows:
         assert len(lower_key) >= 2 and LOWER_KEY_RE.match(lower_key)
         lines.append(f"{lower_key}\t{surface}\t{log_prob:.4f}\t{is_tech}")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    return len(sorted_rows), tech_count
+    return len(sorted_rows), tech_count, cap_tail_count
+
+
+def build_developer_pack(pack_dir: Path) -> Tuple[int, int]:
+    """
+    Generates the opt-in Developer domain pack under `data/packs/developer/`:
+      - `manifest.json`
+      - `en.tsv` (`lower_key\\tsurface\\tlog_prob`)
+      - `zh_phrases.tsv` (`phrase\\tweight`, strictly in `1.35..=1.85`)
+    Returns `(en_count, zh_phrase_count)`.
+    """
+    print("[2/3] Building opt-in Developer pack ->", pack_dir)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. `manifest.json`
+    manifest = {
+        "id": "developer",
+        "name": "开发者技术词库",
+        "description": "系统编程、AI/ML、云原生与前后端开发专属中英技术词库",
+        "version": "1.1.0",
+        "en_lexicon": "en.tsv",
+        "zh_phrases": "zh_phrases.tsv",
+    }
+    (pack_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 2. `en.tsv` (deduplicated; later entries override earlier ones)
+    en_map: Dict[str, Tuple[str, float]] = {}
+    for lower_key, surface, log_prob in build_developer_pack_en_lexicon():
+        k = lower_key.strip().lower()
+        assert len(k) >= 2 and LOWER_KEY_RE.match(k), f"Invalid developer pack lower_key: {k!r}"
+        en_map[k] = (surface, round(log_prob, 4))
+
+    sorted_en = sorted(en_map.items(), key=lambda item: (-item[1][1], item[0]))
+    en_lines = [
+        "# Developer Domain Pack - Specialist Technical English & Boosted Dev Vocabulary",
+        "# Format: lower_key\tsurface\tlog_prob",
+        f"# Total entries: {len(sorted_en)}",
+    ]
+    for lower_key, (surface, log_prob) in sorted_en:
+        en_lines.append(f"{lower_key}\t{surface}\t{log_prob:.4f}")
+    (pack_dir / "en.tsv").write_text("\n".join(en_lines) + "\n", encoding="utf-8", newline="\n")
+
+    # 3. `zh_phrases.tsv` (strictly monotonic W in 1.35..=1.85; NEVER >= 2.08)
+    zh_map: Dict[str, float] = {}
+    for phrase, weight in build_developer_pack_zh_phrases():
+        p = phrase.strip()
+        assert 2 <= len(p) <= 6 and is_cjk_word(p), f"Invalid developer zh phrase: {p!r}"
+        assert 1.35 <= weight <= 1.85, f"Weight out of monotonic 1.35..=1.85 range for {p!r}: {weight}"
+        zh_map[p] = round(weight, 2)
+
+    sorted_zh = sorted(zh_map.items(), key=lambda item: (-item[1], item[0]))
+    zh_lines = [
+        "# Developer Domain Pack - Specialist Systems/AI/CS Chinese Compounds",
+        "# Format: phrase\tweight (monotonic W curve in 1.35..=1.85; never >= 2.08)",
+        f"# Total entries: {len(sorted_zh)}",
+    ]
+    for phrase, weight in sorted_zh:
+        zh_lines.append(f"{phrase}\t{weight:.2f}")
+    (pack_dir / "zh_phrases.tsv").write_text("\n".join(zh_lines) + "\n", encoding="utf-8", newline="\n")
+
+    return len(sorted_en), len(sorted_zh)
 
 
 def parse_rime_dict(path: Path) -> List[List[str]]:
@@ -2225,33 +2679,111 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
     return scenarios
 
 
+def is_kn_seven_col_zh_lm(path: Path) -> bool:
+    """Return True if `path` exists and contains 7-column KN `U` rows distilled by `distill_builtin_lm.py`."""
+    if not path.is_file():
+        return False
+    checked_u = 0
+    with path.open("r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n").strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if parts[0] == "U":
+                if len(parts) >= 7:
+                    return True
+                checked_u += 1
+                if checked_u >= 16:
+                    return False
+    return False
+
+
+def remove_stale_compiled_cache(data_dir: Path) -> bool:
+    """Remove stale `data/core.tigerdict` cache if present after rebuilding data assets."""
+    cache_path = data_dir / "core.tigerdict"
+    if cache_path.exists():
+        cache_path.unlink()
+        print(f"[INFO] Removed stale compiled cache -> {cache_path}")
+        return True
+    return False
+
+
 def main() -> None:
-    tigress_path = DATA_DIR / "tigress.dict.yaml"
-    tigress_ci_path = DATA_DIR / "tigress_ci.dict.yaml"
-    tiger_path = DATA_DIR / "tiger.dict.yaml"
-
-    for p in (tiger_path, tigress_path, tigress_ci_path):
-        if not p.exists():
-            raise FileNotFoundError(f"Missing required official Tiger dictionary: {p}")
-
-    tigress_rows = parse_rime_dict(tigress_path)
-    tigress_ci_rows = parse_rime_dict(tigress_ci_path)
-    print(
-        f"Loaded official Tiger tables: tigress={len(tigress_rows)} entries, "
-        f"tigress_ci={len(tigress_ci_rows)} phrases"
+    parser = argparse.ArgumentParser(description="Build Tiger Mixed IME core and pack datasets.")
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        choices=["all", "en", "packs", "zh_lm_bootstrap", "demos"],
+        default=["all"],
+        help=(
+            "Subset of targets to build (default: all = en + packs + demos; "
+            "zh_lm_bootstrap is excluded from all to protect the 7-column KN data/zh_lm.tsv)."
+        ),
     )
+    parser.add_argument(
+        "--force-bootstrap-zh-lm",
+        action="store_true",
+        help="Allow --only zh_lm_bootstrap to overwrite an existing 7-column KN data/zh_lm.tsv.",
+    )
+    args = parser.parse_args()
+    targets = set(args.only)
+    build_all = "all" in targets
+    run_zh_lm_bootstrap = "zh_lm_bootstrap" in targets
 
-    en_total, en_tech = build_en_lexicon(DATA_DIR / "en_lexicon.tsv")
-    zh_stats = build_zh_lm(tigress_rows, tigress_ci_rows, DATA_DIR / "zh_lm.tsv")
-    scenarios = build_demo_sentences(tigress_rows, DATA_DIR / "demo_sentences.json")
+    zh_lm_path = DATA_DIR / "zh_lm.tsv"
+    if run_zh_lm_bootstrap and is_kn_seven_col_zh_lm(zh_lm_path) and not args.force_bootstrap_zh_lm:
+        raise SystemExit(
+            f"[ERROR] Refusing to overwrite existing 7-column KN {zh_lm_path} with bootstrap 3-col zh_lm.\n"
+            "Use `python3 tools/distill_builtin_lm.py` to regenerate the production 7-column KN LM, "
+            "or pass `--force-bootstrap-zh-lm` if you really intend to overwrite it."
+        )
+
+    tigress_rows: List[List[str]] = []
+    tigress_ci_rows: List[List[str]] = []
+    if build_all or run_zh_lm_bootstrap or "demos" in targets:
+        tigress_path = DATA_DIR / "tigress.dict.yaml"
+        tigress_ci_path = DATA_DIR / "tigress_ci.dict.yaml"
+        tiger_path = DATA_DIR / "tiger.dict.yaml"
+        for p in (tiger_path, tigress_path, tigress_ci_path):
+            if not p.exists():
+                raise FileNotFoundError(f"Missing required official Tiger dictionary: {p}")
+        tigress_rows = parse_rime_dict(tigress_path)
+        if run_zh_lm_bootstrap:
+            tigress_ci_rows = parse_rime_dict(tigress_ci_path)
+        print(
+            f"Loaded official Tiger tables: tigress={len(tigress_rows)} entries"
+            + (f", tigress_ci={len(tigress_ci_rows)} phrases" if run_zh_lm_bootstrap else "")
+        )
+
+    summary_lines: List[str] = []
+    if build_all or "en" in targets:
+        en_total, en_tech, en_cap_tail = build_en_lexicon(DATA_DIR / "en_lexicon.tsv")
+        summary_lines.append(
+            f"  data/en_lexicon.tsv          : {en_total} words "
+            f"({en_tech} mainstream tech/OS/brand, {en_cap_tail} cap-tail proper nouns)"
+        )
+    if build_all or "packs" in targets:
+        dev_en, dev_zh = build_developer_pack(DATA_DIR / "packs" / "developer")
+        summary_lines.append(
+            f"  data/packs/developer/*       : {dev_en} EN words, {dev_zh} ZH phrases (W in 1.35..=1.85)"
+        )
+    if run_zh_lm_bootstrap:
+        zh_stats = build_zh_lm(tigress_rows, tigress_ci_rows, zh_lm_path)
+        summary_lines.append(
+            f"  data/zh_lm.tsv (bootstrap)   : {zh_stats['total_lines']} lines "
+            f"(U={zh_stats['U']}, B={zh_stats['B']}, T={zh_stats['T']}, W={zh_stats['W']}, X={zh_stats['X']})"
+        )
+    if build_all or "demos" in targets:
+        scenarios = build_demo_sentences(tigress_rows, DATA_DIR / "demo_sentences.json")
+        summary_lines.append(f"  data/demo_sentences.json     : {len(scenarios)} scenarios")
+
+    if remove_stale_compiled_cache(DATA_DIR):
+        summary_lines.append("  data/core.tigerdict          : removed stale compiled cache")
 
     print("\n=== Build Complete ===")
-    print(f"  data/en_lexicon.tsv      : {en_total} words ({en_tech} curated tech)")
-    print(
-        f"  data/zh_lm.tsv           : {zh_stats['total_lines']} lines "
-        f"(U={zh_stats['U']}, B={zh_stats['B']}, T={zh_stats['T']}, W={zh_stats['W']}, X={zh_stats['X']})"
-    )
-    print(f"  data/demo_sentences.json : {len(scenarios)} scenarios")
+    for line in summary_lines:
+        print(line)
 
 
 if __name__ == "__main__":

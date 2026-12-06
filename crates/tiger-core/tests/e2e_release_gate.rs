@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tiger_core::filter::{apply_post_filters, simplified_to_traditional};
 use tiger_core::{Engine, Session, SessionPool, MAX_ACTIVE_SESSIONS};
 use tiger_types::{
-    AppProfile, CandidateView, DecodeConfig, KeyAction, SpanDebug, SpanKind, UserSyncSnapshot,
+    CandidateView, DecodeConfig, KeyAction, SpanDebug, SpanKind, UserSyncSnapshot,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -161,8 +161,6 @@ fn gate_config_backward_compat_migration() {
     assert_eq!(migrated.beam_width, 64);
     assert!(migrated.enable_1jian_stem2);
     assert!(!migrated.pangu_spacing);
-    assert!(!migrated.english_typo_correct);
-    assert_eq!(migrated.app_profile, AppProfile::General);
 
     // Newly added M1/M2 fields populate cleanly with defaults.
     assert!((migrated.freeze_min_score_gap - defaults.freeze_min_score_gap).abs() < 1e-9);
@@ -277,8 +275,8 @@ fn gate_session_pool_lru_secure_input_and_sync_context() {
 
     // 1. Create MAX_ACTIVE_SESSIONS + 5 sessions and verify LRU bound.
     let mut created_ids = Vec::new();
-    for i in 0..(MAX_ACTIVE_SESSIONS + 5) {
-        let id = pool.create_session(Some(format!("app.{i}")), cfg.clone());
+    for _ in 0..(MAX_ACTIVE_SESSIONS + 5) {
+        let id = pool.create_session(cfg.clone());
         created_ids.push(id);
     }
     assert_eq!(pool.active_session_count(), MAX_ACTIVE_SESSIONS);
@@ -342,7 +340,7 @@ fn gate_session_pool_lru_secure_input_and_sync_context() {
     assert_eq!(after_sync.raw_display, "wfm");
 
     // 4. ingest_live_context_text boosts ephemeral entities.
-    let live_sid = pool.create_session(Some("app.live".to_string()), cfg);
+    let live_sid = pool.create_session(cfg);
     pool.process_key(&engine, live_sid, KeyAction::Char { ch: 'j' }, false)
         .unwrap();
     let baseline = pool
@@ -417,10 +415,21 @@ fn gate_post_decode_traditional_filter_and_dedup() {
         simplified_to_traditional(simp_top1)
     );
 
-    // Verify spans were also converted, ordering is preserved, and zero duplicates remain.
-    for span in &snap_trad.candidates[0].spans {
-        assert_eq!(span.surface, simplified_to_traditional(&span.surface));
-    }
+    // Verify preedit display was converted to Traditional, internal spans remain Simplified
+    // for UserStore habit lookup parity, ordering is preserved, and zero duplicates remain.
+    let preedit_joined: String = snap_trad
+        .preedit_segments
+        .iter()
+        .map(|seg| seg.display.as_str())
+        .collect();
+    assert_eq!(preedit_joined, "寫碼測試");
+    let simp_joined: String = snap_trad
+        .candidates[0]
+        .spans
+        .iter()
+        .map(|s| s.surface.as_str())
+        .collect();
+    assert_eq!(simp_joined, "写码测试");
     let mut seen = HashSet::new();
     for pair in snap_trad.candidates.windows(2) {
         assert!(
@@ -474,11 +483,11 @@ fn gate_post_decode_traditional_filter_and_dedup() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 5: Paired negative feedback, per-app affinity isolation & .tigersync tombstone
+// Gate 5: Paired negative feedback & .tigersync tombstone
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
+fn gate_paired_negative_feedback_and_tigersync() {
     let engine_a =
         Engine::from_parts(GATE_TIGRESS_YAML, GATE_EN_TSV, GATE_ZH_LM_TSV).expect("engine_a");
     let cfg = DecodeConfig {
@@ -486,89 +495,38 @@ fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
         ..DecodeConfig::default()
     };
 
-    // Part A: End-to-end backspace -> re-select paired correction (`jr`: 人 -> 仅).
-    // Commit a 2-char sequence `wfjr` ("写人"), backspace once to delete "人" (leaving "写" and
-    // keeping `last_commit_info` active with negative feedback applied), then re-type `jr` and
-    // select "仅".
-    let mut sess = Session::with_app_id(cfg.clone(), Some("com.apple.Terminal".to_string()));
-    for ch in "wfjr".chars() {
+    // Part A: End-to-end backspace -> retype minimal-diverging paired correction (`wfgithub`:
+    // "写 GitHub" -> "写 github") records `negative_feedback` on the minimal diverging slice
+    // `("github", "GitHub", "github")` (never untrimmed `"wfgithub"`!) + contextual habits.
+    let mut sess = Session::new(cfg);
+    for ch in "wfgithub".chars() {
         sess.handle_key(&engine_a, KeyAction::Char { ch });
     }
     let committed_first = sess.handle_key(&engine_a, KeyAction::Space);
-    assert_eq!(committed_first.committed.as_deref(), Some("写人"));
-    let after_bs = sess.handle_key(&engine_a, KeyAction::Backspace);
-    assert_eq!(after_bs.committed_history, "写");
-
-    sess.handle_key(&engine_a, KeyAction::Char { ch: 'j' });
-    let snap_retype = sess.handle_key(&engine_a, KeyAction::Char { ch: 'r' });
-    let alt_idx = snap_retype
-        .candidates
-        .iter()
-        .position(|c| c.text == "仅")
-        .expect("re-typed `jr` must offer '仅'")
-        + 1;
-    let reselected = sess.handle_key(&engine_a, KeyAction::SelectCandidate { index: alt_idx });
-    assert_eq!(reselected.committed.as_deref(), Some("仅"));
-
-    // Part B: Per-app affinity isolation across two distinct `app_id`s.
-    let mut term_sess = Session::with_app_id(cfg.clone(), Some("com.apple.Terminal".to_string()));
-    for _ in 0..3 {
-        term_sess.handle_key(&engine_a, KeyAction::Char { ch: 'w' });
-        term_sess.handle_key(&engine_a, KeyAction::Char { ch: 'f' });
-        term_sess.handle_key(&engine_a, KeyAction::Space);
+    assert_eq!(committed_first.committed.as_deref(), Some("写 GitHub"));
+    for _ in 0..committed_first.committed_history.chars().count() {
+        let _ = sess.handle_key(&engine_a, KeyAction::Backspace);
     }
+    assert_eq!(sess.snapshot(&engine_a).committed_history, "");
 
-    let mut chat_sess =
-        Session::with_app_id(cfg.clone(), Some("com.tencent.xinWeChat".to_string()));
-    for _ in 0..3 {
-        chat_sess.handle_key(&engine_a, KeyAction::Char { ch: 'k' });
-        chat_sess.handle_key(&engine_a, KeyAction::Char { ch: 'o' });
-        chat_sess.handle_key(&engine_a, KeyAction::Space);
+    for ch in "wf'github'".chars() {
+        let _ = sess.handle_key(&engine_a, KeyAction::Char { ch });
     }
+    let reselected = sess.handle_key(&engine_a, KeyAction::Space);
+    assert_eq!(reselected.committed.as_deref(), Some("写 github"));
 
     let snapshot_a = engine_a.export_sync_snapshot();
     assert!(
         snapshot_a.negative_feedback.iter().any(|nf| {
-            nf.raw_code == "jr"
-                && nf.rejected_surface == "人"
-                && nf.preferred_surface == "仅"
+            nf.raw_code == "github"
+                && nf.rejected_surface == "GitHub"
+                && nf.preferred_surface == "github"
                 && nf.count >= 1
         }),
-        "paired negative feedback (jr: 人 -> 仅) must be exported in .tigersync snapshot"
+        "minimal diverging paired negative feedback (github: GitHub -> github) must be exported in .tigersync snapshot"
     );
 
-    assert!(snapshot_a
-        .app_affinity
-        .iter()
-        .any(|a| a.app_id == "com.apple.Terminal" && a.surface == "写"));
-    assert!(!snapshot_a
-        .app_affinity
-        .iter()
-        .any(|a| a.app_id == "com.apple.Terminal" && a.surface == "测"));
-    assert!(snapshot_a
-        .app_affinity
-        .iter()
-        .any(|a| a.app_id == "com.tencent.xinWeChat" && a.surface == "测"));
-    assert!(!snapshot_a
-        .app_affinity
-        .iter()
-        .any(|a| a.app_id == "com.tencent.xinWeChat" && a.surface == "写"));
-
-    // Verify per-app user_delta isolation when decoding `wf` in Terminal vs WeChat.
-    term_sess.reset(true, &engine_a);
-    term_sess.handle_key(&engine_a, KeyAction::Char { ch: 'w' });
-    let term_wf = term_sess.handle_key(&engine_a, KeyAction::Char { ch: 'f' });
-    chat_sess.reset(true, &engine_a);
-    chat_sess.handle_key(&engine_a, KeyAction::Char { ch: 'w' });
-    let chat_wf = chat_sess.handle_key(&engine_a, KeyAction::Char { ch: 'f' });
-    let term_delta = term_wf.candidates[0].spans[0].user_delta;
-    let chat_delta = chat_wf.candidates[0].spans[0].user_delta;
-    assert!(
-        term_delta > chat_delta,
-        "Terminal session should get higher app affinity boost for '写' than WeChat ({term_delta} vs {chat_delta})"
-    );
-
-    // Part C: `.tigersync` JSON roundtrip import + tombstone non-resurrection.
+    // Part B: `.tigersync` JSON roundtrip import + tombstone non-resurrection.
     let json = serde_json::to_string(&snapshot_a).expect("serialize UserSyncSnapshot");
     let decoded_snapshot: UserSyncSnapshot =
         serde_json::from_str(&json).expect("deserialize UserSyncSnapshot");
@@ -580,7 +538,6 @@ fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
         .import_sync_snapshot(&decoded_snapshot)
         .expect("import_sync_snapshot must succeed");
     assert!(report.habits_merged > 0);
-    assert!(report.app_affinity_merged > 0);
     assert!(report.negative_feedback_merged > 0);
 
     // Clear habits on engine_b -> sets `cleared_before_epoch` tombstone.
@@ -601,9 +558,6 @@ fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
     for b in &mut stale_snapshot.bigrams {
         b.updated_at = stale_ts;
     }
-    for a in &mut stale_snapshot.app_affinity {
-        a.updated_at = stale_ts;
-    }
     for nf in &mut stale_snapshot.negative_feedback {
         nf.updated_at = stale_ts;
     }
@@ -612,7 +566,6 @@ fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
         .import_sync_snapshot(&stale_snapshot)
         .expect("stale import should succeed cleanly as no-op");
     assert_eq!(stale_report.habits_merged, 0);
-    assert_eq!(stale_report.app_affinity_merged, 0);
     assert_eq!(stale_report.negative_feedback_merged, 0);
 
     let after_stale = engine_b.export_sync_snapshot();
@@ -623,10 +576,6 @@ fn gate_paired_negative_feedback_app_affinity_and_tigersync() {
     assert!(
         after_stale.negative_feedback.is_empty(),
         "tombstone must prevent resurrection of cleared negative feedback"
-    );
-    assert!(
-        after_stale.app_affinity.is_empty(),
-        "tombstone must prevent resurrection of cleared app affinity"
     );
 }
 
@@ -678,5 +627,55 @@ fn gate_keystroke_latency_budget() {
         p99 < 50_000,
         "p99 per-keystroke decode latency {} us exceeded 50_000 us CI budget",
         p99
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gate 7: Extra Dictionary Pack hot-toggle & AsyncEngineHost config sync
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate_developer_pack_discovery_hot_toggle_and_async_host_sync() {
+    use tiger_core::AsyncEngineHost;
+
+    let data_dir = repo_data_dir();
+    let user_dir = TempDirGuard::new("tiger_gate_packs_user");
+    let host = AsyncEngineHost::from_dirs(data_dir, Some(user_dir.path.clone()))
+        .expect("AsyncEngineHost::from_dirs");
+
+    let packs = host.engine().list_packs();
+    let dev = packs
+        .iter()
+        .find(|p| p.id == "developer")
+        .expect("developer pack must be discovered in data/packs/");
+    assert!(!dev.enabled);
+    assert!(dev.en_word_count >= 1030);
+    assert!(dev.zh_phrase_count >= 76);
+
+    // Enable `"developer"` via `update_default_config` and verify Engine sync + persistence.
+    let mut cfg = host.default_config();
+    cfg.enabled_packs = vec!["developer".to_string()];
+    host.update_default_config(cfg).expect("update config");
+    assert_eq!(host.engine().enabled_packs(), vec!["developer".to_string()]);
+
+    let sid = host.create_session_default();
+    let mut snap = None;
+    for ch in "tutyrustwfzhmnxhgj".chars() {
+        snap = host.process_key(sid, KeyAction::Char { ch }, false);
+    }
+    let snap = snap.expect("snapshot");
+    assert!(
+        snap.candidates[0].text == "我用 Rust 写虎码整句"
+            || snap.candidates[0].text == "我用 rust 写虎码整句",
+        "developer pack enabled via AsyncEngineHost must decode Rust, got {}",
+        snap.candidates[0].text
+    );
+
+    // Reloading the host from user_dir restores `enabled_packs: ["developer"]` automatically.
+    let reloaded_host = AsyncEngineHost::from_dirs(repo_data_dir(), Some(user_dir.path.clone()))
+        .expect("reloaded host");
+    assert_eq!(
+        reloaded_host.engine().enabled_packs(),
+        vec!["developer".to_string()]
     );
 }

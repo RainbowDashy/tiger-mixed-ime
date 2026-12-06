@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tiger_core::{AsyncEngineHost, Engine, ModelSelection};
 use tiger_types::{
-    CharCodeInfo, DecodeConfig, EngineStats, KeyAction, SessionSnapshot, UpsertPhraseRequest,
-    UserStoreSummary, UserSyncSnapshot,
+    CharCodeInfo, DecodeConfig, EngineStats, KeyAction, PackInfo, SessionSnapshot,
+    UpsertPhraseRequest, UserStoreSummary, UserSyncSnapshot,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../static/index.html");
@@ -44,6 +44,8 @@ struct AppState {
     host: Arc<AsyncEngineHost>,
     sandbox_session_id: u64,
     data_dir: PathBuf,
+    user_dir: Option<PathBuf>,
+    security: SecurityPolicy,
     static_index_candidates: Vec<PathBuf>,
 }
 
@@ -103,6 +105,29 @@ struct ClearHabitsRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct TogglePackRequest {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TogglePackResponse {
+    packs: Vec<PackInfo>,
+    enabled_packs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgetHabitRequest {
+    query: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ForgetHabitResponse {
+    deleted: usize,
+    summary: UserStoreSummary,
+}
+
+#[derive(Debug, Deserialize)]
 struct LiveContextRequest {
     text: String,
 }
@@ -125,10 +150,14 @@ struct PollRefinedResponse {
     snapshot: Option<SessionSnapshot>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct HttpRequest {
     method: String,
     path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    content_type: Option<String>,
     body: Vec<u8>,
     close_after: bool,
 }
@@ -198,6 +227,7 @@ struct CliArgs {
     no_neural: bool,
     ipc_endpoint: Option<String>,
     no_ipc: bool,
+    allowed_origins: Vec<String>,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
@@ -227,6 +257,16 @@ fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
     let mut no_neural = false;
     let mut ipc_endpoint: Option<String> = None;
     let mut no_ipc = false;
+    let mut allowed_origins: Vec<String> = env::var("TIGER_ALLOWED_ORIGINS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut i = 0;
     while i < args.len() {
@@ -303,9 +343,21 @@ fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
             ipc_endpoint = Some(val.to_string());
         } else if arg == "--no-ipc" {
             no_ipc = true;
+        } else if arg == "--allow-origin" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "Missing value after --allow-origin".to_string())?;
+            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                allowed_origins.push(item.to_string());
+            }
+        } else if let Some(val) = arg.strip_prefix("--allow-origin=") {
+            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                allowed_origins.push(item.to_string());
+            }
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--ipc <endpoint>] [--no-ipc]"
+                "Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--ipc <endpoint>] [--no-ipc] [--allow-origin <origin>]"
             );
             std::process::exit(0);
         }
@@ -323,6 +375,7 @@ fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
         no_neural,
         ipc_endpoint,
         no_ipc,
+        allowed_origins,
     })
 }
 
@@ -339,12 +392,14 @@ fn locate_user_data_dir(explicit: Option<PathBuf>, data_dir: &Path) -> Option<Pa
 
     #[cfg(windows)]
     {
-        let _ = data_dir;
         if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
             let trimmed = local_app_data.trim();
             if !trimmed.is_empty() {
                 return Some(PathBuf::from(trimmed).join("tiger-mixed-ime"));
             }
+        }
+        if is_dir_writable(data_dir) {
+            return Some(data_dir.to_path_buf());
         }
         None
     }
@@ -352,7 +407,7 @@ fn locate_user_data_dir(explicit: Option<PathBuf>, data_dir: &Path) -> Option<Pa
     #[cfg(not(windows))]
     {
         if is_dir_writable(data_dir) {
-            return None;
+            return Some(data_dir.to_path_buf());
         }
         if let Ok(xdg) = env::var("XDG_DATA_HOME") {
             let trimmed = xdg.trim();
@@ -375,7 +430,6 @@ fn locate_user_data_dir(explicit: Option<PathBuf>, data_dir: &Path) -> Option<Pa
     }
 }
 
-#[cfg(not(windows))]
 fn is_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".tiger-write-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
@@ -577,6 +631,10 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> ParseOutcome {
     let mut content_length: usize = 0;
     let mut is_chunked = false;
     let mut connection_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut content_type: Option<String> = None;
     let mut line = String::new();
 
     for _ in 0..MAX_HEADER_LINES {
@@ -621,6 +679,35 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> ParseOutcome {
                         "connection" => {
                             connection_header = Some(val.to_ascii_lowercase());
                         }
+                        "host" => {
+                            if host_header.is_some() {
+                                return ParseOutcome::BadRequest(
+                                    400,
+                                    "Bad Request",
+                                    "Duplicate Host header".to_string(),
+                                );
+                            }
+                            host_header = Some(val.to_string());
+                        }
+                        "origin" => {
+                            if origin_header.is_some() {
+                                return ParseOutcome::BadRequest(
+                                    400,
+                                    "Bad Request",
+                                    "Duplicate Origin header".to_string(),
+                                );
+                            }
+                            origin_header = Some(val.to_string());
+                        }
+                        "sec-fetch-site" => {
+                            let lowered = val.to_ascii_lowercase();
+                            if sec_fetch_site.as_deref() != Some("cross-site") {
+                                sec_fetch_site = Some(lowered);
+                            }
+                        }
+                        "content-type" => {
+                            content_type = Some(val.to_string());
+                        }
                         _ => {}
                     }
                 }
@@ -658,12 +745,254 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> ParseOutcome {
     ParseOutcome::Request(HttpRequest {
         method,
         path,
+        host: host_header,
+        origin: origin_header,
+        sec_fetch_site,
+        content_type,
         body,
         close_after,
     })
 }
 
+#[derive(Debug, Clone, Default)]
+struct SecurityPolicy {
+    bind_hosts: Vec<String>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+}
+
+impl SecurityPolicy {
+    fn from_config(bind_host: &str, extra_origins: &[String]) -> Self {
+        let mut policy = Self::default();
+        let trimmed_bind = bind_host.trim();
+        let is_wildcard_or_loopback = trimmed_bind.is_empty()
+            || trimmed_bind == "0.0.0.0"
+            || trimmed_bind == "::"
+            || trimmed_bind == "[::]"
+            || trimmed_bind == "::1"
+            || is_loopback_host(trimmed_bind);
+        if !is_wildcard_or_loopback {
+            let normalized_bind = if trimmed_bind.contains(':') && !trimmed_bind.starts_with('[') {
+                format!("[{trimmed_bind}]")
+            } else {
+                trimmed_bind.to_ascii_lowercase()
+            };
+            policy.bind_hosts.push(normalized_bind.clone());
+            policy.allowed_hosts.push(normalized_bind);
+        }
+
+        for raw in extra_origins {
+            if let Some(norm) = normalize_origin(raw) {
+                if let Some(rest) = norm
+                    .strip_prefix("http://")
+                    .or_else(|| norm.strip_prefix("https://"))
+                {
+                    if let Some((host_name, _)) = split_host_and_port(rest) {
+                        let host_lower = host_name.to_ascii_lowercase();
+                        if !policy.allowed_hosts.iter().any(|h| h == &host_lower) {
+                            policy.allowed_hosts.push(host_lower);
+                        }
+                    }
+                }
+                if !policy.allowed_origins.iter().any(|o| o == &norm) {
+                    policy.allowed_origins.push(norm);
+                }
+            }
+        }
+        policy
+    }
+
+    fn is_allowed_host(&self, host: &str) -> bool {
+        if is_loopback_host(host) {
+            return true;
+        }
+        let Some((name, _port)) = split_host_and_port(host) else {
+            return false;
+        };
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    }
+
+    fn is_allowed_origin(&self, origin: &str) -> bool {
+        if is_loopback_origin(origin) {
+            return true;
+        }
+        let Some(norm) = normalize_origin(origin) else {
+            return false;
+        };
+        if self.allowed_origins.iter().any(|allowed| allowed == &norm) {
+            return true;
+        }
+        if let Some(rest) = norm.strip_prefix("http://") {
+            if let Some((name, _port)) = split_host_and_port(rest) {
+                if self
+                    .bind_hosts
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(name))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn split_host_and_port(host: &str) -> Option<(&str, Option<&str>)> {
+    let host = host.trim();
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
+        return None;
+    }
+    if host.starts_with('[') {
+        let end = host.find(']')?;
+        let name = &host[..=end];
+        let rest = &host[end + 1..];
+        if rest.is_empty() {
+            return Some((name, None));
+        }
+        let port = rest.strip_prefix(':')?;
+        if !is_valid_port(port) {
+            return None;
+        }
+        return Some((name, Some(port)));
+    }
+    match host.rsplit_once(':') {
+        Some((n, p)) if !n.contains(':') => {
+            if n.is_empty() || !is_valid_port(p) {
+                return None;
+            }
+            Some((n, Some(p)))
+        }
+        Some(_) => None,
+        None => Some((host, None)),
+    }
+}
+
+fn normalize_origin(origin: &str) -> Option<String> {
+    let origin = origin.trim().trim_end_matches('/');
+    let (scheme, rest) = if origin
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        ("http://", &origin[7..])
+    } else if origin
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        ("https://", &origin[8..])
+    } else {
+        return None;
+    };
+    let (name, port) = split_host_and_port(rest)?;
+    let lower_name = name.to_ascii_lowercase();
+    match port {
+        Some(p) => Some(format!("{scheme}{lower_name}:{p}")),
+        None => Some(format!("{scheme}{lower_name}")),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let Some((name, _port)) = split_host_and_port(host) else {
+        return false;
+    };
+    name == "[::1]" || name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    if !origin
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        return false;
+    }
+    is_loopback_host(&origin[7..])
+}
+
+fn is_disallowed_csrf_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+    )
+}
+
+fn cors_origin_for_request<'a>(req: &'a HttpRequest, policy: &SecurityPolicy) -> Option<&'a str> {
+    req.origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| policy.is_allowed_origin(o))
+}
+
+fn validate_request_security(req: &HttpRequest, policy: &SecurityPolicy) -> Option<HttpResponse> {
+    if let Some(host) = req.host.as_deref() {
+        if !policy.is_allowed_host(host) {
+            return Some(HttpResponse::error(
+                403,
+                "Forbidden",
+                "Forbidden non-loopback Host header",
+            ));
+        }
+    }
+    let is_state_mutating = matches!(req.method.as_str(), "POST" | "DELETE" | "PUT");
+    let is_sensitive_read = matches!(
+        req.path.as_str(),
+        "/api/sync/export" | "/api/user_store" | "/api/init" | "/api/status"
+    );
+    if (is_state_mutating || is_sensitive_read)
+        && req
+            .sec_fetch_site
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return Some(HttpResponse::error(
+            403,
+            "Forbidden",
+            "Forbidden cross-site request",
+        ));
+    }
+    if is_state_mutating || req.method == "OPTIONS" || is_sensitive_read {
+        if let Some(origin) = req.origin.as_deref() {
+            if !policy.is_allowed_origin(origin) {
+                return Some(HttpResponse::error(
+                    403,
+                    "Forbidden",
+                    "Forbidden cross-origin request",
+                ));
+            }
+        }
+    }
+    if req.method == "POST" {
+        if let Some(ct) = req.content_type.as_deref() {
+            if is_disallowed_csrf_content_type(ct) {
+                return Some(HttpResponse::error(
+                    415,
+                    "Unsupported Media Type",
+                    "Unsupported Content-Type for POST endpoint; expected application/json",
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    if let Some(denied) = validate_request_security(req, &state.security) {
+        return denied;
+    }
     if req.method == "OPTIONS" {
         return HttpResponse::no_content();
     }
@@ -746,6 +1075,83 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                 .clear_user_habits(clear_req.clear_phrases, clear_req.clear_notebook)
             {
                 Ok(summary) => HttpResponse::json(200, "OK", &summary),
+                Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
+            }
+        }
+        ("GET", "/api/packs") => {
+            let packs = state.host.engine().list_packs();
+            HttpResponse::json(200, "OK", &packs)
+        }
+        ("POST", "/api/packs/toggle") => {
+            let toggle_req: TogglePackRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Invalid pack toggle JSON: {err}"),
+                    )
+                }
+            };
+            let id = toggle_req.id.trim().to_string();
+            if id.is_empty() {
+                return HttpResponse::error(400, "Bad Request", "Pack id must not be empty");
+            }
+            let known_packs = state.host.engine().list_packs();
+            if !known_packs.iter().any(|p| p.id == id) {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("Unknown pack id: {id}"),
+                );
+            }
+            let mut cfg = state.host.default_config();
+            if toggle_req.enabled {
+                if !cfg.enabled_packs.iter().any(|p| p == &id) {
+                    cfg.enabled_packs.push(id);
+                }
+            } else {
+                cfg.enabled_packs.retain(|p| p != &id);
+            }
+            let saved = match state.host.update_default_config(cfg) {
+                Ok(c) => c,
+                Err(msg) => return HttpResponse::error(500, "Internal Server Error", &msg),
+            };
+            if let Some(ref udir) = state.user_dir {
+                if let Err(msg) = tiger_core::save_persisted_config(udir, &saved) {
+                    return HttpResponse::error(500, "Internal Server Error", &msg);
+                }
+            }
+            let packs = state.host.engine().set_enabled_packs(&saved.enabled_packs);
+            HttpResponse::json(
+                200,
+                "OK",
+                &TogglePackResponse {
+                    packs,
+                    enabled_packs: saved.enabled_packs,
+                },
+            )
+        }
+        ("POST", "/api/habits/forget") => {
+            let forget_req: ForgetHabitRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Invalid forget habit JSON: {err}"),
+                    )
+                }
+            };
+            let query = forget_req.query.trim();
+            if query.is_empty() {
+                return HttpResponse::error(400, "Bad Request", "Forget query must not be empty");
+            }
+            match state.host.engine().forget_user_habit(query) {
+                Ok(deleted) => {
+                    let summary = state.host.engine().user_store_summary();
+                    HttpResponse::json(200, "OK", &ForgetHabitResponse { deleted, summary })
+                }
                 Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
             }
         }
@@ -874,7 +1280,16 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                     )
                 }
             };
-            match state.host.set_config(state.sandbox_session_id, config) {
+            let saved = match state.host.update_default_config(config) {
+                Ok(c) => c,
+                Err(msg) => return HttpResponse::error(500, "Internal Server Error", &msg),
+            };
+            if let Some(ref udir) = state.user_dir {
+                if let Err(msg) = tiger_core::save_persisted_config(udir, &saved) {
+                    return HttpResponse::error(500, "Internal Server Error", &msg);
+                }
+            }
+            match state.host.snapshot(state.sandbox_session_id) {
                 Some(snapshot) => HttpResponse::json(200, "OK", &snapshot),
                 None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
             }
@@ -984,22 +1399,31 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
 fn write_http_response<W: Write>(
     writer: &mut W,
     resp: &HttpResponse,
+    allowed_origin: Option<&str>,
     close_after: bool,
 ) -> std::io::Result<()> {
     let conn_val = if close_after { "close" } else { "keep-alive" };
+    let cors_headers = match allowed_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type\r\n\
+             Vary: Origin\r\n"
+        ),
+        None => "Vary: Origin\r\n".to_string(),
+    };
     let header = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n\
+         {}\
          Cache-Control: no-store\r\n\
          Connection: {}\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len(),
+        cors_headers,
         conn_val
     );
     writer.write_all(header.as_bytes())?;
@@ -1025,13 +1449,19 @@ fn handle_client(stream: TcpStream, state: Arc<AppState>) {
             ParseOutcome::Closed => break,
             ParseOutcome::BadRequest(status, reason, msg) => {
                 let resp = HttpResponse::error(status, reason, &msg);
-                let _ = write_http_response(&mut writer, &resp, true);
+                let _ = write_http_response(&mut writer, &resp, None, true);
                 break;
             }
             ParseOutcome::Request(req) => {
                 let close = req.close_after;
                 let resp = route_request(&state, &req);
-                if write_http_response(&mut writer, &resp, close).is_err() || close {
+                let allowed_origin = if resp.status != 403 && resp.status != 415 {
+                    cors_origin_for_request(&req, &state.security)
+                } else {
+                    None
+                };
+                if write_http_response(&mut writer, &resp, allowed_origin, close).is_err() || close
+                {
                     break;
                 }
             }
@@ -1039,11 +1469,20 @@ fn handle_client(stream: TcpStream, state: Arc<AppState>) {
     }
 }
 
+fn format_bind_addr(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn main() {
     let cli = match parse_cli_args() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("[tiger-mixed-ime-daemon] Argument error: {err}");
+            eprintln!("[tiger-sandbox] Argument error: {err}");
             std::process::exit(2);
         }
     };
@@ -1051,7 +1490,7 @@ fn main() {
     let data_dir = locate_data_dir(cli.data_dir);
     let user_data_dir = locate_user_data_dir(cli.user_dir, &data_dir);
     println!(
-        "[tiger-mixed-ime-daemon] Loading tiger-mixed-ime engine from data dir: {} (user dir: {})",
+        "[tiger-sandbox] Loading tiger-mixed-ime engine from data dir: {} (user dir: {})",
         data_dir.display(),
         user_data_dir
             .as_deref()
@@ -1133,20 +1572,29 @@ fn main() {
         );
     }
 
-    let bind_addr = format!("{}:{}", cli.host, cli.port);
+    let bind_addr = format_bind_addr(&cli.host, cli.port);
     let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("[tiger-mixed-ime-daemon] Failed to bind http://{bind_addr}: {err}");
+            eprintln!("[tiger-sandbox] Failed to bind http://{bind_addr}: {err}");
             std::process::exit(1);
         }
     };
 
+    let persisted_cfg = user_data_dir
+        .as_deref()
+        .map(tiger_core::load_persisted_config)
+        .unwrap_or_default();
+    if !persisted_cfg.enabled_packs.is_empty() {
+        engine.set_enabled_packs(&persisted_cfg.enabled_packs);
+    }
+
     let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
-    let sandbox_session_id = host.create_session(None, DecodeConfig::default());
+    let _ = host.update_default_config(persisted_cfg.clone());
+    let sandbox_session_id = host.create_session(persisted_cfg);
 
     let _ipc_handle = if cli.no_ipc {
-        println!("[tiger-mixed-ime-daemon] IPC listener disabled (--no-ipc)");
+        println!("[tiger-sandbox] IPC listener disabled (--no-ipc)");
         None
     } else {
         let ipc_endpoint = cli
@@ -1154,26 +1602,29 @@ fn main() {
             .unwrap_or_else(tiger_ipc::default_ipc_endpoint);
         match ipc_server::spawn_ipc_listener(ipc_endpoint.clone(), Arc::clone(&host)) {
             Ok(handle) => {
-                println!("[tiger-mixed-ime-daemon] IPC daemon listening on {ipc_endpoint}");
+                println!("[tiger-sandbox] IPC daemon listening on {ipc_endpoint}");
                 Some(handle)
             }
             Err(err) => {
                 eprintln!(
-                    "[tiger-mixed-ime-daemon] Warning: failed to bind IPC listener on {ipc_endpoint}: {err} (continuing with HTTP sandbox only)"
+                    "[tiger-sandbox] Warning: failed to bind IPC listener on {ipc_endpoint}: {err} (continuing with HTTP sandbox only)"
                 );
                 None
             }
         }
     };
 
+    let security = SecurityPolicy::from_config(&cli.host, &cli.allowed_origins);
     let state = Arc::new(AppState {
         host,
         sandbox_session_id,
         data_dir,
+        user_dir: user_data_dir,
+        security,
         static_index_candidates: build_static_index_candidates(),
     });
 
-    println!("[tiger-mixed-ime-daemon] Listening on http://{bind_addr}");
+    println!("[tiger-sandbox] Listening on http://{bind_addr}");
 
     for incoming in listener.incoming() {
         match incoming {
@@ -1182,7 +1633,7 @@ fn main() {
                 thread::spawn(move || handle_client(stream, state_clone));
             }
             Err(err) => {
-                eprintln!("[tiger-mixed-ime-daemon] Connection accept error: {err}");
+                eprintln!("[tiger-sandbox] Connection accept error: {err}");
             }
         }
     }
@@ -1300,11 +1751,13 @@ columns:
         let mini_lm = "U\t我\t-4.7\nU\t虎\t-6.5\nU\t码\t-7.0\nB\t虎码\t-0.9\nW\t虎码\t2.0\n";
         let engine = Engine::from_parts(mini_yaml, mini_en, mini_lm).expect("in-memory engine");
         let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
-        let sandbox_session_id = host.create_session(None, DecodeConfig::default());
+        let sandbox_session_id = host.create_session(DecodeConfig::default());
         AppState {
             host,
             sandbox_session_id,
             data_dir: locate_data_dir(None),
+            user_dir: None,
+            security: SecurityPolicy::default(),
             static_index_candidates: build_static_index_candidates(),
         }
     }
@@ -1320,7 +1773,11 @@ columns:
                 method: "GET".into(),
                 path: "/".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_root.status, 200);
@@ -1334,7 +1791,11 @@ columns:
                 method: "GET".into(),
                 path: "/api/init".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_init.status, 200);
@@ -1352,7 +1813,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/key".into(),
                 body: br#"{"type":"char","ch":"t"}"#.to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_key.status, 200);
@@ -1366,7 +1831,11 @@ columns:
                 body: r#"{"sequence":"tu'go';⌫\n","reset_first":true,"commit_at_end":true}"#
                     .as_bytes()
                     .to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_batch.status, 200);
@@ -1382,7 +1851,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/config".into(),
                 body: cfg_bytes,
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_cfg.status, 200);
@@ -1394,7 +1867,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/reset".into(),
                 body: br#"{"clear_history":true}"#.to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_rst.status, 200);
@@ -1406,7 +1883,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/lookup".into(),
                 body: r#"{"text":"虎码Rust"}"#.as_bytes().to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_lkp.status, 200);
@@ -1426,7 +1907,11 @@ columns:
                 method: "GET".into(),
                 path: "/api/user_store".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_store.status, 200);
@@ -1440,7 +1925,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/phrases/upsert".into(),
                 body: b"{not_json}".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_upsert_bad_json.status, 400);
@@ -1454,7 +1943,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/phrases/upsert".into(),
                 body: br#"{"code":"","content":"","comment":"invalid"}"#.to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_upsert_invalid.status, 400);
@@ -1470,7 +1963,11 @@ columns:
                 body: r#"{"code":"/mail","content":"dev@tiger.io","comment":"邮箱","sort_order":1,"enabled":true}"#
                     .as_bytes()
                     .to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_upsert_ok.status, 200);
@@ -1491,7 +1988,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/phrases/delete".into(),
                 body: b"{}".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_del_bad.status, 400);
@@ -1502,7 +2003,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/phrases/delete".into(),
                 body: serde_json::to_vec(&json!({ "id": created_id })).unwrap(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_del_ok.status, 200);
@@ -1516,7 +2021,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/habits/clear".into(),
                 body: b"invalid".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_clr_bad.status, 400);
@@ -1527,7 +2036,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/habits/clear".into(),
                 body: br#"{"clear_phrases":true,"clear_notebook":true}"#.to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_clr_ok.status, 200);
@@ -1540,7 +2053,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/habits/clear".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_clr_empty.status, 200);
@@ -1557,12 +2074,16 @@ columns:
                 method: "GET".into(),
                 path: "/api/sync/export".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_export.status, 200);
         let mut exported: UserSyncSnapshot = serde_json::from_slice(&r_export.body).unwrap();
-        assert_eq!(exported.version, 1);
+        assert_eq!(exported.version, 2);
 
         // Add a synthetic habit to verify POST /api/sync/import merges it cleanly
         exported.habits.push(tiger_types::UserSyncHabit {
@@ -1573,6 +2094,7 @@ columns:
             locked_hits: 1,
             neg_hits: 0,
             updated_at: exported.exported_at_secs.max(1000),
+            effective_weight: None,
         });
 
         // 2. POST /api/sync/import — malformed JSON -> 400
@@ -1582,7 +2104,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/sync/import".into(),
                 body: b"{bad".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_import_bad.status, 400);
@@ -1594,7 +2120,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/sync/import".into(),
                 body: serde_json::to_vec(&exported).unwrap(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_import_ok.status, 200);
@@ -1609,7 +2139,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/live_context".into(),
                 body: b"{}".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_live_bad.status, 400);
@@ -1621,7 +2155,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/live_context".into(),
                 body: r#"{"text":"虎码输入法 TigerEngine"}"#.as_bytes().to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_live_ok.status, 200);
@@ -1636,7 +2174,11 @@ columns:
                 method: "DELETE".into(),
                 path: "/api/live_context".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_live_del.status, 200);
@@ -1649,7 +2191,6 @@ columns:
     fn routes_async_key_fast_and_poll_refined_endpoints() {
         use std::time::Instant;
         use tiger_core::neural::TinyTransformerLm;
-        use tiger_types::AppProfile;
 
         let mini_yaml = "\
 ...\n\
@@ -1666,13 +2207,14 @@ columns:
 
         let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
         let mut cfg = DecodeConfig::default();
-        cfg.app_profile = AppProfile::General;
         cfg.enable_user_learning = false;
-        let sandbox_session_id = host.create_session(None, cfg);
+        let sandbox_session_id = host.create_session(cfg);
         let state = AppState {
             host,
             sandbox_session_id,
             data_dir: locate_data_dir(None),
+            user_dir: None,
+            security: SecurityPolicy::default(),
             static_index_candidates: build_static_index_candidates(),
         };
 
@@ -1683,7 +2225,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/key_fast".into(),
                 body: b"{bad".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_bad_fast.status, 400);
@@ -1694,7 +2240,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/poll_refined".into(),
                 body: b"{bad".to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_bad_poll.status, 400);
@@ -1706,7 +2256,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/poll_refined".into(),
                 body: Vec::new(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_empty_poll.status, 200);
@@ -1723,7 +2277,11 @@ columns:
                     method: "POST".into(),
                     path: "/api/key_fast".into(),
                     body: serde_json::to_vec(&KeyAction::Char { ch }).unwrap(),
-                    close_after: false,
+                    host: None,
+                    origin: None,
+                    sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
                 },
             );
             assert_eq!(r.status, 200);
@@ -1743,7 +2301,11 @@ columns:
                     method: "POST".into(),
                     path: "/api/poll_refined".into(),
                     body: serde_json::to_vec(&json!({ "after_revision": fast.revision })).unwrap(),
-                    close_after: false,
+                    host: None,
+                    origin: None,
+                    sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
                 },
             );
             assert_eq!(r.status, 200);
@@ -1766,7 +2328,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/reset".into(),
                 body: br#"{"clear_history":true}"#.to_vec(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         for ch in ['j', 'r'] {
@@ -1776,7 +2342,11 @@ columns:
                     method: "POST".into(),
                     path: "/api/key_fast".into(),
                     body: serde_json::to_vec(&KeyAction::Char { ch }).unwrap(),
-                    close_after: false,
+                    host: None,
+                    origin: None,
+                    sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
                 },
             );
         }
@@ -1786,7 +2356,11 @@ columns:
                 method: "POST".into(),
                 path: "/api/key_fast".into(),
                 body: serde_json::to_vec(&KeyAction::Space).unwrap(),
-                close_after: false,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
             },
         );
         assert_eq!(r_commit.status, 200);
@@ -1823,5 +2397,539 @@ columns:
         assert!(disabled.fivegram_path.is_none());
         assert!(disabled.no_neural);
         assert!(disabled.neural_path.is_none());
+    }
+
+    #[test]
+    fn routes_packs_and_habit_forget_endpoints() {
+        let state = build_in_memory_test_state();
+
+        // 1. GET /api/packs returns JSON array of PackInfo
+        let r_packs = route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/packs".into(),
+                body: Vec::new(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_packs.status, 200);
+        let packs: Vec<PackInfo> = serde_json::from_slice(&r_packs.body).unwrap();
+        assert!(packs.iter().all(|p| !p.id.is_empty()));
+
+        // 2. POST /api/packs/toggle — malformed JSON and empty id -> 400
+        let r_toggle_bad = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/packs/toggle".into(),
+                body: b"{bad".to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_toggle_bad.status, 400);
+
+        let r_toggle_empty = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/packs/toggle".into(),
+                body: br#"{"id":"  ","enabled":true}"#.to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_toggle_empty.status, 400);
+
+        // 3. POST /api/packs/toggle — unknown pack id -> 400
+        let r_toggle_unknown = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/packs/toggle".into(),
+                body: br#"{"id":"nonexistent_pack","enabled":true}"#.to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_toggle_unknown.status, 400);
+        let unknown_val: Value = serde_json::from_slice(&r_toggle_unknown.body).unwrap();
+        assert!(unknown_val["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("Unknown pack id")));
+
+        // 3b. POST /api/packs/toggle — enable then disable a real discovered pack ("developer")
+        let pid = std::process::id();
+        let pack_root = std::env::temp_dir().join(format!("tiger-server-pack-test-{pid}"));
+        let pack_data_dir = pack_root.join("data");
+        let pack_dev_dir = pack_data_dir.join("packs").join("developer");
+        let _ = fs::remove_dir_all(&pack_root);
+        fs::create_dir_all(&pack_dev_dir).expect("create pack dir");
+        fs::write(pack_data_dir.join("tigress.dict.yaml"), "...\n我\t2302420\tt\ttu\n")
+            .expect("write dict");
+        fs::write(pack_data_dir.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n")
+            .expect("write en");
+        fs::write(pack_data_dir.join("zh_lm.tsv"), "U\t我\t-4.7\n").expect("write lm");
+        fs::write(
+            pack_dev_dir.join("manifest.json"),
+            r#"{"id":"developer","name":"Developer","version":"1.0.0","description":"Dev terms","en_lexicon":"en_words.tsv"}"#,
+        )
+        .expect("write manifest.json");
+        fs::write(pack_dev_dir.join("en_words.tsv"), "kubectl\tkubectl\t-7.5\t1\n")
+            .expect("write pack en");
+
+        let pack_user_dir = locate_user_data_dir(None, &pack_data_dir);
+        assert!(
+            pack_user_dir.is_some(),
+            "writable data_dir should resolve to Some(user_dir) for config persistence"
+        );
+        let pack_engine = Engine::load_from_dir_with_options(
+            &pack_data_dir,
+            pack_user_dir.as_deref(),
+            ModelSelection::Disabled,
+            &[],
+            ModelSelection::Disabled,
+            &[],
+        )
+        .expect("load pack engine");
+        let pack_host = Arc::new(AsyncEngineHost::new(Arc::new(pack_engine)));
+        let pack_sid = pack_host.create_session(DecodeConfig::default());
+        let pack_state = AppState {
+            host: pack_host,
+            sandbox_session_id: pack_sid,
+            data_dir: pack_data_dir.clone(),
+            user_dir: pack_user_dir.clone(),
+            security: SecurityPolicy::default(),
+            static_index_candidates: build_static_index_candidates(),
+        };
+
+        // Updating session config via POST /api/config must persist & not be clobbered by /api/packs/toggle
+        let mut custom_cfg = DecodeConfig::default();
+        custom_cfg.page_size = 6;
+        let r_custom_cfg = route_request(
+            &pack_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/config".into(),
+                body: serde_json::to_vec(&custom_cfg).unwrap(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_custom_cfg.status, 200);
+        assert_eq!(
+            pack_state
+                .host
+                .get_config(pack_sid)
+                .unwrap()
+                .page_size,
+            6
+        );
+
+        let r_enable = route_request(
+            &pack_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/packs/toggle".into(),
+                body: br#"{"id":"developer","enabled":true}"#.to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_enable.status, 200);
+        let enable_val: Value = serde_json::from_slice(&r_enable.body).unwrap();
+        assert!(enable_val["packs"].is_array());
+        assert_eq!(enable_val["enabled_packs"], json!(["developer"]));
+        let persisted = tiger_core::load_persisted_config(pack_user_dir.as_deref().unwrap());
+        assert_eq!(persisted.enabled_packs, vec!["developer".to_string()]);
+        assert_eq!(
+            persisted.page_size, 6,
+            "POST /api/packs/toggle must preserve page_size set via POST /api/config"
+        );
+        assert_eq!(
+            pack_state
+                .host
+                .get_config(pack_sid)
+                .unwrap()
+                .page_size,
+            6
+        );
+
+        let r_disable = route_request(
+            &pack_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/packs/toggle".into(),
+                body: br#"{"id":"developer","enabled":false}"#.to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_disable.status, 200);
+        let disable_val: Value = serde_json::from_slice(&r_disable.body).unwrap();
+        assert!(disable_val["packs"].is_array());
+        assert_eq!(disable_val["enabled_packs"], json!([]));
+        let _ = fs::remove_dir_all(&pack_root);
+
+        // 4. POST /api/habits/forget — malformed JSON and empty query -> 400
+        let r_forget_bad = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/habits/forget".into(),
+                body: b"{bad".to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_forget_bad.status, 400);
+
+        let r_forget_empty = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/habits/forget".into(),
+                body: br#"{"query":"   "}"#.to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_forget_empty.status, 400);
+
+        // 5. Seed a habit via sync/import then forget it via POST /api/habits/forget
+        let seed_snap = UserSyncSnapshot {
+            version: 2,
+            exported_at_secs: 2000,
+            cleared_before_epoch: 0,
+            habits: vec![tiger_types::UserSyncHabit {
+                raw_code: "zh".to_string(),
+                context_prev: String::new(),
+                surface: "虎".to_string(),
+                pos_hits: 2,
+                locked_hits: 1,
+                neg_hits: 0,
+                updated_at: 2000,
+                effective_weight: None,
+            }],
+            bigrams: Vec::new(),
+            negative_feedback: Vec::new(),
+            personal_entities: Vec::new(),
+        };
+        let r_seed = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/sync/import".into(),
+                body: serde_json::to_vec(&seed_snap).unwrap(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_seed.status, 200);
+
+        let r_forget_ok = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/habits/forget".into(),
+                body: r#"{"query":"虎"}"#.as_bytes().to_vec(),
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+            },
+        );
+        assert_eq!(r_forget_ok.status, 200);
+        let forget_val: Value = serde_json::from_slice(&r_forget_ok.body).unwrap();
+        assert!(forget_val["deleted"].as_u64().unwrap() >= 1);
+        let summary: UserStoreSummary =
+            serde_json::from_value(forget_val["summary"].clone()).unwrap();
+        assert_eq!(summary.habit_count, 0);
+    }
+
+    #[test]
+    fn enforces_loopback_host_csrf_origin_and_no_wildcard_cors() {
+        let state = build_in_memory_test_state();
+
+        // Non-loopback Host (DNS rebinding) -> 403
+        for bad_host in ["evil.com", "localhost.evil.com:4399", "127.0.0.1.evil.com"] {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/api/init".into(),
+                    host: Some(bad_host.into()),
+                    origin: None,
+                    body: Vec::new(),
+                    sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+                },
+            );
+            assert_eq!(r.status, 403, "expected 403 for Host: {bad_host}");
+        }
+
+        // Loopback Host -> 200
+        for ok_host in ["localhost", "127.0.0.1:4399", "[::1]:4399"] {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/api/init".into(),
+                    host: Some(ok_host.into()),
+                    origin: None,
+                    body: Vec::new(),
+                    sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+                },
+            );
+            assert_eq!(r.status, 200, "expected 200 for Host: {ok_host}");
+        }
+
+        // Cross-origin Origin on POST and sensitive GET reads -> 403
+        for (method, path) in [
+            ("POST", "/api/reset"),
+            ("DELETE", "/api/live_context"),
+            ("GET", "/api/sync/export"),
+            ("GET", "/api/user_store"),
+            ("GET", "/api/init"),
+            ("GET", "/api/status"),
+        ] {
+            for bad_origin in ["https://evil.com", "http://evil.com:4399", "null"] {
+                let r = route_request(
+                    &state,
+                    &HttpRequest {
+                        method: method.into(),
+                        path: path.into(),
+                        host: Some("127.0.0.1:4399".into()),
+                        origin: Some(bad_origin.into()),
+                        body: Vec::new(),
+                        sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+                    },
+                );
+                assert_eq!(
+                    r.status, 403,
+                    "expected 403 for {method} {path} with Origin: {bad_origin}"
+                );
+            }
+        }
+
+        // Loopback Origin -> 200 and echoed verbatim (never `*`)
+        let loopback_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/reset".into(),
+            host: Some("127.0.0.1:4399".into()),
+            origin: Some("http://localhost:4399".into()),
+            body: br#"{"clear_history":false}"#.to_vec(),
+            sec_fetch_site: None,
+            content_type: None,
+            close_after: false,
+        };
+        let resp = route_request(&state, &loopback_req);
+        assert_eq!(resp.status, 200);
+        let mut wire = Vec::new();
+        write_http_response(
+            &mut wire,
+            &resp,
+            cors_origin_for_request(&loopback_req, &state.security),
+            true,
+        )
+        .unwrap();
+        let wire_str = String::from_utf8(wire).unwrap();
+        assert!(!wire_str.contains("Access-Control-Allow-Origin: *"));
+        assert!(wire_str.contains("Access-Control-Allow-Origin: http://localhost:4399\r\n"));
+
+        // Same-origin / no Origin header -> no Access-Control-Allow-Origin header at all
+        let mut wire_no_origin = Vec::new();
+        write_http_response(&mut wire_no_origin, &resp, None, true).unwrap();
+        let wire_no_origin_str = String::from_utf8(wire_no_origin).unwrap();
+        assert!(!wire_no_origin_str.contains("Access-Control-Allow-Origin:"));
+
+        // P0-1: Non-ASCII Origin (e.g. "虎虎虎") must never panic on UTF-8 boundary slicing -> 403
+        assert!(!is_loopback_origin("虎虎虎"));
+        assert!(!is_loopback_origin("http://虎虎虎"));
+        let r_utf8_origin = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                host: Some("127.0.0.1:4399".into()),
+                origin: Some("虎虎虎".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_utf8_origin.status, 403);
+
+        // P1-5: Duplicate Origin header -> 400 Bad Request from HTTP parser
+        let dup_origin_raw = concat!(
+            "POST /api/reset HTTP/1.1\r\n",
+            "Host: 127.0.0.1:4399\r\n",
+            "Origin: http://127.0.0.1:4399\r\n",
+            "Origin: https://evil.com\r\n",
+            "Content-Length: 2\r\n\r\n{}"
+        );
+        let mut dup_reader = BufReader::new(Cursor::new(dup_origin_raw.as_bytes()));
+        match parse_http_request(&mut dup_reader) {
+            ParseOutcome::BadRequest(400, _, msg) => {
+                assert!(msg.contains("Duplicate Origin"));
+            }
+            _ => panic!("expected 400 Bad Request on duplicate Origin header"),
+        }
+
+        // P1-5: Sec-Fetch-Site: cross-site -> 403 on state-mutating and sensitive read endpoints
+        for (method, path) in [
+            ("POST", "/api/reset"),
+            ("DELETE", "/api/live_context"),
+            ("PUT", "/api/config"),
+            ("GET", "/api/sync/export"),
+            ("GET", "/api/user_store"),
+            ("GET", "/api/init"),
+            ("GET", "/api/status"),
+        ] {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: method.into(),
+                    path: path.into(),
+                    host: Some("127.0.0.1:4399".into()),
+                    sec_fetch_site: Some("cross-site".into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                r.status, 403,
+                "expected 403 for {method} {path} with Sec-Fetch-Site: cross-site"
+            );
+        }
+
+        // P1-5: Browser form CSRF Content-Types on POST -> 415 Unsupported Media Type
+        for bad_ct in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=----abc",
+        ] {
+            let r = route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/reset".into(),
+                    host: Some("127.0.0.1:4399".into()),
+                    content_type: Some(bad_ct.into()),
+                    body: br#"{"clear_history":false}"#.to_vec(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                r.status, 415,
+                "expected 415 for POST with Content-Type: {bad_ct}"
+            );
+        }
+
+        // application/json POST succeeds
+        let r_json_post = route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                host: Some("127.0.0.1:4399".into()),
+                content_type: Some("application/json; charset=utf-8".into()),
+                body: br#"{"clear_history":false}"#.to_vec(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_json_post.status, 200);
+
+        // P1-5: Explicit non-loopback --host & --allow-origin allow configured hosts/origins
+        let mut lan_state = build_in_memory_test_state();
+        lan_state.security = SecurityPolicy::from_config(
+            "192.168.1.50",
+            &["https://p0ny.getbb.app".to_string()],
+        );
+        let r_lan = route_request(
+            &lan_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                host: Some("192.168.1.50:4399".into()),
+                origin: Some("http://192.168.1.50:4399".into()),
+                content_type: Some("application/json".into()),
+                body: br#"{"clear_history":false}"#.to_vec(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_lan.status, 200);
+
+        let r_proxy = route_request(
+            &lan_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                host: Some("p0ny.getbb.app".into()),
+                origin: Some("https://p0ny.getbb.app".into()),
+                content_type: Some("application/json".into()),
+                body: br#"{"clear_history":false}"#.to_vec(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_proxy.status, 200);
+        assert_eq!(
+            cors_origin_for_request(
+                &HttpRequest {
+                    origin: Some("https://p0ny.getbb.app".into()),
+                    ..Default::default()
+                },
+                &lan_state.security
+            ),
+            Some("https://p0ny.getbb.app")
+        );
+
+        let r_unlisted = route_request(
+            &lan_state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reset".into(),
+                host: Some("192.168.1.50:4399".into()),
+                origin: Some("https://evil.com".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(format_bind_addr("::1", 4399), "[::1]:4399");
+        assert_eq!(format_bind_addr("[::1]", 4399), "[::1]:4399");
+        assert_eq!(format_bind_addr("127.0.0.1", 4399), "127.0.0.1:4399");
+
+        assert_eq!(r_unlisted.status, 403);
     }
 }

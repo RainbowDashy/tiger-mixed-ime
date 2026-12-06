@@ -114,6 +114,12 @@ cp "$DATA_DIR/tiger_roots.tsv" "$OUT_DIR/assets/"
 cp "$DATA_DIR/quick_symbols.tsv" "$OUT_DIR/assets/"
 cp "$DATA_DIR/pinyin_lookup.tsv" "$OUT_DIR/assets/"
 cp "$DATA_DIR/demo_sentences.json" "$OUT_DIR/assets/"
+if [ -d "$DATA_DIR/packs/developer" ]; then
+  mkdir -p "$OUT_DIR/assets/packs/developer"
+  cp "$DATA_DIR/packs/developer/manifest.json" "$OUT_DIR/assets/packs/developer/"
+  [ -f "$DATA_DIR/packs/developer/en.tsv" ] && cp "$DATA_DIR/packs/developer/en.tsv" "$OUT_DIR/assets/packs/developer/"
+  [ -f "$DATA_DIR/packs/developer/zh_phrases.tsv" ] && cp "$DATA_DIR/packs/developer/zh_phrases.tsv" "$OUT_DIR/assets/packs/developer/"
+fi
 cp "$ROOT_DIR/web/worker.js" "$OUT_DIR/worker.js"
 cp "$ROOT_DIR/web/_headers" "$OUT_DIR/_headers"
 

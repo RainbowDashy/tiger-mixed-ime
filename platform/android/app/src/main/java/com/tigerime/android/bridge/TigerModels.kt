@@ -25,8 +25,6 @@ data class DecodeConfig(
     @SerialName("beam_width") val beamWidth: Int = 48,
     @SerialName("enable_1jian_stem2") val enable1JianStem2: Boolean = true,
     @SerialName("pangu_spacing") val panguSpacing: Boolean = true,
-    @SerialName("english_typo_correct") val englishTypoCorrect: Boolean = false,
-    @SerialName("app_profile") val appProfile: String = "general",
     @SerialName("smart_punctuation") val smartPunctuation: Boolean = true,
     @SerialName("enable_user_learning") val enableUserLearning: Boolean = true,
     @SerialName("user_learning_scale") val userLearningScale: Double = 1.0,
@@ -36,7 +34,8 @@ data class DecodeConfig(
     @SerialName("traditional_output") val traditionalOutput: Boolean = false,
     @SerialName("config_version") val configVersion: Int = 1,
     @SerialName("page_size") val pageSize: Int = 8,
-    @SerialName("habit_half_life_days") val habitHalfLifeDays: Double = 45.0,
+    @SerialName("habit_half_life_ticks") val habitHalfLifeTicks: Double = 10000.0,
+    @SerialName("enabled_packs") val enabledPacks: List<String> = emptyList(),
 )
 
 @Serializable

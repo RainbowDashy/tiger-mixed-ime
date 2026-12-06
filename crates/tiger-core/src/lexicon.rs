@@ -8,23 +8,6 @@ pub struct EnEntry {
     pub is_tech: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypoKind {
-    AdjacentSwap,
-    QwertySubstitution,
-    OtherSubstitution,
-}
-
-impl TypoKind {
-    pub fn penalty(self) -> f64 {
-        match self {
-            Self::AdjacentSwap => 1.15,
-            Self::QwertySubstitution => 1.65,
-            Self::OtherSubstitution => 2.25,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct TrieNode {
     children: [u32; 26],
@@ -46,7 +29,6 @@ pub struct EnglishLexicon {
     entries: Vec<EnEntry>,
     exact_map: HashMap<String, u32>,
     trie: Vec<TrieNode>,
-    by_len: HashMap<usize, Vec<u32>>,
 }
 
 impl EnglishLexicon {
@@ -205,7 +187,6 @@ kubernetes\tKubernetes\t-7.9\t1
 
     fn build_indices(entries: Vec<EnEntry>, exact_map: HashMap<String, u32>) -> Self {
         let mut trie = vec![TrieNode::default()];
-        let mut by_len: HashMap<usize, Vec<u32>> = HashMap::new();
 
         for (idx, entry) in entries.iter().enumerate() {
             let idx_u32 = idx as u32;
@@ -224,26 +205,13 @@ kubernetes\tKubernetes\t-7.9\t1
                     trie[node].subtree_words += 1;
                 }
                 trie[node].entry_idx = Some(idx_u32);
-
-                if entry.lower.len() >= 5 {
-                    by_len.entry(entry.lower.len()).or_default().push(idx_u32);
-                }
             }
-        }
-
-        for bucket in by_len.values_mut() {
-            bucket.sort_by(|&a, &b| {
-                entries[b as usize]
-                    .log_prob
-                    .total_cmp(&entries[a as usize].log_prob)
-            });
         }
 
         Self {
             entries,
             exact_map,
             trie,
-            by_len,
         }
     }
 
@@ -292,105 +260,6 @@ kubernetes\tKubernetes\t-7.9\t1
         }
         Some(node)
     }
-
-    fn walk_trie_from(&self, mut node: usize, bytes: &[u8]) -> Option<u32> {
-        for &b in bytes {
-            let next = self.trie[node].children[(b - b'a') as usize] as usize;
-            if next == 0 {
-                return None;
-            }
-            node = next;
-        }
-        self.trie[node].entry_idx
-    }
-
-    /// Fast edit-distance-1 recovery (adjacent swap + single substitution) for `len >= 5` lowercase strings.
-    pub fn typo_candidates(&self, lower: &str, max_results: usize) -> Vec<(&EnEntry, TypoKind)> {
-        let len = lower.len();
-        if len < 5
-            || !lower.bytes().all(|b| b.is_ascii_lowercase())
-            || !self.by_len.contains_key(&len)
-        {
-            return Vec::new();
-        }
-
-        let bytes = lower.as_bytes();
-        let mut found: Vec<(u32, TypoKind)> = Vec::new();
-
-        // 1. Adjacent transpositions (e.g. `reivew` -> `review`, `githbu` -> `github`)
-        let mut prefix_node = 0usize;
-        for i in 0..(len - 1) {
-            if bytes[i] != bytes[i + 1] {
-                let c1 = (bytes[i + 1] - b'a') as usize;
-                let c2 = (bytes[i] - b'a') as usize;
-                let n1 = self.trie[prefix_node].children[c1] as usize;
-                if n1 != 0 {
-                    let n2 = self.trie[n1].children[c2] as usize;
-                    if n2 != 0 {
-                        if let Some(entry_idx) = self.walk_trie_from(n2, &bytes[(i + 2)..]) {
-                            record_typo(&mut found, entry_idx, TypoKind::AdjacentSwap);
-                        }
-                    }
-                }
-            }
-            let next = self.trie[prefix_node].children[(bytes[i] - b'a') as usize] as usize;
-            if next == 0 {
-                break;
-            }
-            prefix_node = next;
-        }
-
-        // 2. Single substitutions via Trie walk
-        let mut cur_node = 0usize;
-        for i in 0..len {
-            let orig_b = bytes[i];
-            let orig_idx = (orig_b - b'a') as usize;
-            for alt_idx in 0..26usize {
-                if alt_idx == orig_idx {
-                    continue;
-                }
-                let alt_node = self.trie[cur_node].children[alt_idx] as usize;
-                if alt_node != 0 {
-                    if let Some(entry_idx) = self.walk_trie_from(alt_node, &bytes[(i + 1)..]) {
-                        let alt_b = b'a' + alt_idx as u8;
-                        let kind = if is_qwerty_adjacent(orig_b, alt_b) {
-                            TypoKind::QwertySubstitution
-                        } else {
-                            TypoKind::OtherSubstitution
-                        };
-                        record_typo(&mut found, entry_idx, kind);
-                    }
-                }
-            }
-            let next = self.trie[cur_node].children[orig_idx] as usize;
-            if next == 0 {
-                break;
-            }
-            cur_node = next;
-        }
-
-        found.sort_by(|&(idx_a, kind_a), &(idx_b, kind_b)| {
-            let sa = self.entries[idx_a as usize].log_prob - kind_a.penalty();
-            let sb = self.entries[idx_b as usize].log_prob - kind_b.penalty();
-            sb.total_cmp(&sa)
-        });
-        found.truncate(max_results);
-
-        found
-            .into_iter()
-            .map(|(idx, kind)| (&self.entries[idx as usize], kind))
-            .collect()
-    }
-}
-
-fn record_typo(found: &mut Vec<(u32, TypoKind)>, entry_idx: u32, kind: TypoKind) {
-    if let Some(existing) = found.iter_mut().find(|(id, _)| *id == entry_idx) {
-        if kind.penalty() < existing.1.penalty() {
-            existing.1 = kind;
-        }
-    } else {
-        found.push((entry_idx, kind));
-    }
 }
 
 /// Resolve canonical display casing for an uppercase-started `CapSpan` token.
@@ -408,37 +277,4 @@ pub fn resolve_cap_surface(typed: &str, lex_entry: Option<&EnEntry>) -> String {
         }
     }
     typed.to_string()
-}
-
-fn is_qwerty_adjacent(a: u8, b: u8) -> bool {
-    let neighbors: &[u8] = match a {
-        b'q' => b"wa",
-        b'w' => b"qeasd",
-        b'e' => b"wrsdf",
-        b'r' => b"etdfg",
-        b't' => b"ryfgh",
-        b'y' => b"tughj",
-        b'u' => b"yihjk",
-        b'i' => b"uojkl",
-        b'o' => b"ipkl",
-        b'p' => b"ol",
-        b'a' => b"qwsxz",
-        b's' => b"qweadzx",
-        b'd' => b"wersfxc",
-        b'f' => b"ertdgcv",
-        b'g' => b"rtyfhvb",
-        b'h' => b"tyugjbn",
-        b'j' => b"yuihknm",
-        b'k' => b"uiojlm",
-        b'l' => b"iopk",
-        b'z' => b"asx",
-        b'x' => b"zsdc",
-        b'c' => b"xdfv",
-        b'v' => b"cfgb",
-        b'b' => b"vghn",
-        b'n' => b"bhjm",
-        b'm' => b"njk",
-        _ => b"",
-    };
-    neighbors.contains(&b)
 }

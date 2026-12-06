@@ -67,10 +67,8 @@ void test_json_escape() {
 
 void test_request_builders() {
     CHECK(tiger::build_ping_request() == R"({"op":"ping"})");
-    CHECK(tiger::build_create_session_request("") ==
-          R"({"op":"create_session","app_id":null})");
-    CHECK(tiger::build_create_session_request("code") ==
-          R"({"op":"create_session","app_id":"code"})");
+    CHECK(tiger::build_create_session_request() ==
+          R"({"op":"create_session"})");
     CHECK(tiger::build_destroy_session_request(42) ==
           R"({"op":"destroy_session","session_id":42})");
     CHECK(tiger::build_process_key_request(7, tiger::KeyAction::make_char("a"), false) ==
@@ -291,7 +289,7 @@ void test_live_unix_socket_roundtrip_and_reconnect() {
 
     // 2. CreateSession (connection 1, req 2 -> server closes right after)
     uint64_t sid = 0;
-    CHECK(client.create_session("firefox", sid, &err));
+    CHECK(client.create_session(sid, &err));
     CHECK(sid == 77);
 
     // 3. SyncContext -> detects closed socket, transparently reconnects on connection 2!

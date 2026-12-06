@@ -386,17 +386,6 @@
         <div class="card-body">
           <div class="row">
             <div class="row-info">
-              <label class="row-label" for="cfgAppProfile">默认中英倾向</label>
-              <div class="row-desc">开发模式对技术英文更积极；日常模式优先中文整句，减少英文误触发。</div>
-            </div>
-            <select id="cfgAppProfile">
-              <option value="developer">开发混输 (Developer)</option>
-              <option value="general">日常通用 (General)</option>
-            </select>
-          </div>
-
-          <div class="row">
-            <div class="row-info">
               <label class="row-label" for="cfgStem2">一简字 2 码全句 (2code)</label>
               <div class="row-desc">允许 26 个一简字在句中直接用 2 码输入（如 我=tu、的=un、是=ot）。</div>
             </div>
@@ -429,14 +418,6 @@
 
           <div class="row">
             <div class="row-info">
-              <label class="row-label" for="cfgTypo">英文拼写纠错</label>
-              <div class="row-desc">在开发模式下对 5 字母以上英文尝试编辑距离 1 纠错。</div>
-            </div>
-            <input type="checkbox" id="cfgTypo" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
               <label class="row-label" for="cfgTraditional">繁体中文输出</label>
               <div class="row-desc">在后处理阶段将输出中文转换为繁体。</div>
             </div>
@@ -458,6 +439,16 @@
             </div>
             <input type="number" id="cfgFreeze" min="4" max="16" step="1" style="width:84px" />
           </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">扩展词库 (Domain Packs)</h2>
+          <span class="badge" id="packsCountBadge">0 个可用</span>
+        </div>
+        <div class="card-body" id="packsList">
+          <div class="empty">加载中…</div>
         </div>
       </div>
     </section>
@@ -561,6 +552,26 @@
           </div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">已学习编码习惯</h2>
+          <span class="badge" id="habitsCountBadge">0 条</span>
+        </div>
+        <div class="card-body" id="habitsList">
+          <div class="empty">加载中…</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">生字拆法本</h2>
+          <span class="badge" id="lookupCountBadge">0 字</span>
+        </div>
+        <div class="card-body" id="lookupList">
+          <div class="empty">加载中…</div>
+        </div>
+      </div>
     </section>
   </div>
 
@@ -618,12 +629,10 @@
 
     function renderConfig(cfg) {
       currentConfig = cfg;
-      document.getElementById("cfgAppProfile").value = cfg.app_profile || "developer";
       document.getElementById("cfgStem2").checked = Boolean(cfg.enable_1jian_stem2);
       document.getElementById("cfgPangu").checked = Boolean(cfg.pangu_spacing);
       document.getElementById("cfgPunct").checked = Boolean(cfg.smart_punctuation);
       document.getElementById("cfgLearning").checked = Boolean(cfg.enable_user_learning);
-      document.getElementById("cfgTypo").checked = Boolean(cfg.english_typo_correct);
       document.getElementById("cfgTraditional").checked = Boolean(cfg.traditional_output);
       document.getElementById("cfgPageSize").value = cfg.page_size ?? 8;
       document.getElementById("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
@@ -659,52 +668,167 @@
       if (status.default_config) renderConfig(status.default_config);
     }
 
+    function renderPacks(packs) {
+      const list = Array.isArray(packs) ? packs : [];
+      const enabledCount = list.filter(p => p.enabled).length;
+      const badge = document.getElementById("packsCountBadge");
+      badge.textContent = list.length ? `已启用 ${enabledCount} / ${list.length}` : "无扩展词库";
+      badge.className = enabledCount > 0 ? "badge ok" : "badge";
+
+      const container = document.getElementById("packsList");
+      if (!list.length) {
+        container.innerHTML = '<div class="empty">未发现扩展词库。将词库包放入 <code>data/packs/</code> 后点击「热重载」即可启用。</div>';
+        return;
+      }
+
+      container.innerHTML = list.map(pack => {
+        const inputId = escapeHtml(`pack-toggle-${encodeURIComponent(pack.id)}`);
+        const counts = `英文 ${Number(pack.en_word_count || 0).toLocaleString()} 词 · 中文词组 ${Number(pack.zh_phrase_count || 0).toLocaleString()} 条`;
+        const ver = pack.version ? ` <span class="badge">v${escapeHtml(pack.version)}</span>` : "";
+        const desc = pack.description ? `${escapeHtml(pack.description)} · ${counts}` : counts;
+        return `
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="${inputId}">${escapeHtml(pack.name || pack.id)}${ver}</label>
+              <div class="row-desc">${desc}</div>
+            </div>
+            <input type="checkbox" id="${inputId}" data-pack-id="${escapeHtml(pack.id)}" ${pack.enabled ? "checked" : ""} />
+          </div>`;
+      }).join("");
+
+      container.querySelectorAll("[data-pack-id]").forEach(chk => {
+        chk.addEventListener("change", async () => {
+          const id = chk.dataset.packId;
+          const enabled = chk.checked;
+          chk.disabled = true;
+          try {
+            const res = await apiCall("POST", "/api/packs/toggle", { id, enabled });
+            if (currentConfig && Array.isArray(res.enabled_packs)) {
+              currentConfig = { ...currentConfig, enabled_packs: res.enabled_packs };
+            }
+            renderPacks(res.packs || []);
+            showToast(enabled ? `已启用词库「${id}」` : `已关闭词库「${id}」`);
+          } catch (err) {
+            chk.checked = !enabled;
+            chk.disabled = false;
+            showToast(`切换词库失败: ${err.message}`);
+          }
+        });
+      });
+    }
+
     function renderUserStore(store) {
       const phrases = store.custom_phrases || [];
-      const habits = store.recent_habits || [];
-      const notebook = store.lookup_notebook || [];
+      const habits = store.top_habits || [];
+      const notebook = store.recent_lookups || [];
+      const habitTotal = store.habit_count ?? habits.length;
+      const notebookTotal = store.notebook_count ?? notebook.length;
       document.getElementById("habitsSummary").textContent =
-        `自定义短语 ${phrases.length} 条 · 自学习习惯 ${store.habit_count ?? habits.length} 条 · 生字拆法本 ${store.notebook_count ?? notebook.length} 字`;
+        `自定义短语 ${phrases.length} 条 · 自学习习惯 ${habitTotal} 条 · 生字拆法本 ${notebookTotal} 字`;
+      document.getElementById("habitsCountBadge").textContent = `${habitTotal} 条`;
+      document.getElementById("lookupCountBadge").textContent = `${notebookTotal} 字`;
 
       const container = document.getElementById("phraseList");
       if (!phrases.length) {
         container.innerHTML = '<div class="empty">暂无自定义短语。可以在上方添加如 <code>/mail</code> 或 <code>/addr</code>。</div>';
-        return;
-      }
-      container.innerHTML = `<table>
-        <thead><tr><th>编码</th><th>内容</th><th>备注</th><th style="width:68px"></th></tr></thead>
-        <tbody>${phrases.map(p => `
-          <tr>
-            <td><code>${escapeHtml(p.code)}</code></td>
-            <td>${escapeHtml(p.content)}</td>
-            <td>${escapeHtml(p.comment || "")}</td>
-            <td><button class="btn btn-danger" type="button" data-del-id="${p.id}" style="padding:4px 10px;min-height:30px;font-size:12px">删除</button></td>
-          </tr>`).join("")}
-        </tbody></table>`;
+      } else {
+        container.innerHTML = `<table>
+          <thead><tr><th>编码</th><th>内容</th><th>备注</th><th style="width:68px"></th></tr></thead>
+          <tbody>${phrases.map(p => `
+            <tr>
+              <td><code>${escapeHtml(p.code)}</code></td>
+              <td>${escapeHtml(p.content)}</td>
+              <td>${escapeHtml(p.comment || "")}</td>
+              <td><button class="btn btn-danger" type="button" data-del-id="${escapeHtml(p.id)}" style="padding:4px 10px;min-height:30px;font-size:12px">删除</button></td>
+            </tr>`).join("")}
+          </tbody></table>`;
 
-      container.querySelectorAll("[data-del-id]").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          try {
-            const updated = await apiCall("POST", "/api/phrases/delete", { id: Number(btn.dataset.delId) });
-            renderUserStore(updated);
-            showToast("已删除短语");
-          } catch (err) {
-            showToast(`删除失败: ${err.message}`);
-          }
+        container.querySelectorAll("[data-del-id]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            try {
+              const updated = await apiCall("POST", "/api/phrases/delete", { id: Number(btn.dataset.delId) });
+              renderUserStore(updated);
+              showToast("已删除短语");
+            } catch (err) {
+              showToast(`删除失败: ${err.message}`);
+            }
+          });
         });
-      });
+      }
+
+      const habitsEl = document.getElementById("habitsList");
+      if (!habits.length) {
+        habitsEl.innerHTML = '<div class="empty">暂无已学习的编码习惯。选重、分号锁词或退格纠偏后会自动记录。</div>';
+      } else {
+        habitsEl.innerHTML = `<table>
+          <thead><tr><th>编码</th><th>词面</th><th>上文</th><th>净加权</th><th style="width:72px"></th></tr></thead>
+          <tbody>${habits.map(h => {
+            const delta = Number(h.net_delta || 0);
+            const deltaText = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}`;
+            return `
+              <tr>
+                <td><code>${escapeHtml(h.raw_code)}</code></td>
+                <td>${escapeHtml(h.surface)}</td>
+                <td>${escapeHtml(h.context_prev || "—")}</td>
+                <td><code>${escapeHtml(deltaText)}</code></td>
+                <td><button class="btn btn-danger" type="button" data-forget-surface="${escapeHtml(h.surface)}" style="padding:4px 10px;min-height:30px;font-size:12px">忘却</button></td>
+              </tr>`;
+          }).join("")}
+          </tbody></table>`;
+
+        habitsEl.querySelectorAll("[data-forget-surface]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            const surface = btn.dataset.forgetSurface;
+            if (!surface) return;
+            btn.disabled = true;
+            try {
+              const res = await apiCall("POST", "/api/habits/forget", { query: surface });
+              if (res && res.summary) {
+                renderUserStore(res.summary);
+              } else {
+                const refreshed = await apiCall("GET", "/api/user_store");
+                renderUserStore(refreshed);
+              }
+              showToast(`已忘却「${surface}」`);
+            } catch (err) {
+              btn.disabled = false;
+              showToast(`忘却失败: ${err.message}`);
+            }
+          });
+        });
+      }
+
+      const lookupEl = document.getElementById("lookupList");
+      if (!notebook.length) {
+        lookupEl.innerHTML = '<div class="empty">生字拆法本为空。输入 <code>\`</code> 拼音反查选字上屏后会自动收录。</div>';
+      } else {
+        lookupEl.innerHTML = `<table>
+          <thead><tr><th>汉字</th><th>拼音</th><th>虎码</th><th>字根拆解</th><th>次数</th></tr></thead>
+          <tbody>${notebook.map(entry => {
+            const codePair = entry.short_code && entry.short_code !== entry.full_code
+              ? `${entry.short_code} / ${entry.full_code}`
+              : (entry.full_code || entry.short_code || "—");
+            return `
+              <tr>
+                <td><strong>${escapeHtml(entry.ch)}</strong></td>
+                <td>${escapeHtml(entry.pinyin || "—")}</td>
+                <td><code>${escapeHtml(codePair)}</code></td>
+                <td>${escapeHtml(entry.root_split || "—")}</td>
+                <td>${Number(entry.lookup_count || 1)}</td>
+              </tr>`;
+          }).join("")}
+          </tbody></table>`;
+      }
     }
 
     async function saveConfigFromForm() {
       if (!currentConfig) return;
       const next = {
         ...currentConfig,
-        app_profile: document.getElementById("cfgAppProfile").value,
         enable_1jian_stem2: document.getElementById("cfgStem2").checked,
         pangu_spacing: document.getElementById("cfgPangu").checked,
         smart_punctuation: document.getElementById("cfgPunct").checked,
         enable_user_learning: document.getElementById("cfgLearning").checked,
-        english_typo_correct: document.getElementById("cfgTypo").checked,
         traditional_output: document.getElementById("cfgTraditional").checked,
         page_size: Math.min(9, Math.max(5, Number(document.getElementById("cfgPageSize").value) || 8)),
         freeze_horizon_keys: Math.min(16, Math.max(4, Number(document.getElementById("cfgFreeze").value) || 8)),
@@ -718,13 +842,15 @@
       }
     }
 
-    ["cfgAppProfile", "cfgStem2", "cfgPangu", "cfgPunct", "cfgLearning", "cfgTypo", "cfgTraditional", "cfgPageSize", "cfgFreeze"]
+    ["cfgStem2", "cfgPangu", "cfgPunct", "cfgLearning", "cfgTraditional", "cfgPageSize", "cfgFreeze"]
       .forEach(id => document.getElementById(id).addEventListener("change", saveConfigFromForm));
 
     document.getElementById("btnResetConfig").addEventListener("click", async () => {
       try {
         const saved = await apiCall("POST", "/api/config/reset", {});
         renderConfig(saved);
+        const packs = await apiCall("GET", "/api/packs").catch(() => null);
+        if (packs) renderPacks(packs);
         showToast("已恢复默认设置");
       } catch (err) {
         showToast(`重置失败: ${err.message}`);
@@ -738,8 +864,12 @@
       try {
         const status = await apiCall("POST", "/api/reload", {});
         renderStatus(status);
-        const store = await apiCall("GET", "/api/user_store");
+        const [store, packs] = await Promise.all([
+          apiCall("GET", "/api/user_store"),
+          apiCall("GET", "/api/packs").catch(() => []),
+        ]);
         renderUserStore(store);
+        renderPacks(packs);
         showToast("引擎与模型已热重载");
       } catch (err) {
         showToast(`重载失败: ${err.message}`);
@@ -822,12 +952,14 @@
 
     async function boot() {
       try {
-        const [status, store] = await Promise.all([
+        const [status, store, packs] = await Promise.all([
           apiCall("GET", "/api/status"),
           apiCall("GET", "/api/user_store"),
+          apiCall("GET", "/api/packs").catch(() => []),
         ]);
         renderStatus(status);
         renderUserStore(store);
+        renderPacks(packs);
       } catch (err) {
         const pill = document.getElementById("connPill");
         pill.textContent = "未连接";

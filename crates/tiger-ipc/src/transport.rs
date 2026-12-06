@@ -495,10 +495,7 @@ mod tests {
         }
 
         let created_id = match client
-            .call(&IpcRequest::CreateSession {
-                app_id: Some("test-app".to_string()),
-                config: None,
-            })
+            .call(&IpcRequest::CreateSession { config: None })
             .expect("create session")
         {
             IpcResponse::SessionCreated { session_id } => session_id,
@@ -508,17 +505,14 @@ mod tests {
 
         // Concurrent clients calling Ping + CreateSession in parallel.
         let mut handles = Vec::new();
-        for i in 0..6 {
+        for _ in 0..6 {
             let ep = endpoint.clone();
             handles.push(std::thread::spawn(move || {
                 let mut c = IpcClient::connect(&ep).expect("concurrent connect");
                 let pong = c.call(&IpcRequest::Ping).expect("concurrent ping");
                 assert!(matches!(pong, IpcResponse::Pong { .. }));
                 let created = c
-                    .call(&IpcRequest::CreateSession {
-                        app_id: Some(format!("worker-{i}")),
-                        config: None,
-                    })
+                    .call(&IpcRequest::CreateSession { config: None })
                     .expect("concurrent create");
                 match created {
                     IpcResponse::SessionCreated { session_id } => session_id,

@@ -57,7 +57,11 @@ cp "${MACOS_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 
 if [[ -d "${REPO_ROOT}/data" ]]; then
     rsync -a \
-        --exclude 'user_habits.db*' \
+        --exclude='user_habits.db*' \
+        --exclude='config.json' \
+        --exclude='*.bin' \
+        --exclude='*.tgrnn' \
+        --exclude='.tiger-*' \
         "${REPO_ROOT}/data/" "${RESOURCES_DIR}/data/"
     echo "==> [4/5] Pre-compiling zero-copy core.tigerdict into bundle..."
     "${REPO_ROOT}/target/release/tiger-cli" dict-compile \

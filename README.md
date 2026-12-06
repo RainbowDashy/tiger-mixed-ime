@@ -7,8 +7,8 @@
 ## 核心特性
 
 1. **全码 2 / 3 / 4 前缀变长派生、4 键复合桥接与柔性兜底**：
-   - 默认启用 26 个一简字 2 码 `stem`（`我=tu`、`的=un`、`是=ot` 等）及常用字前 2 码 / 前 3 码 / 4 码全码三级入口。
-   - 支持全程 2 码盲打（如 `tutyzhmnxhgjyjjuabziwigg` -> `我用虎码整句输入效率很高`），在 2 码模式下通过零失真 4 键（`2+2`）复合词格网桥接（`ZhCompound2`）与现代技术词表（`CURATED_TECH_COMPOUNDS`）保住句中冷门字词，也可在句中任意位置补第 3/4 码消歧，或忘记简码时直接打 4 码全码兜底。
+   - 提供常用字前 2 码 / 前 3 码 / 4 码全码三级入口；26 个一简字的 2 码 `stem`（`我=tu`、`的=un`、`是=ot` 等，`enable_1jian_stem2`）在 `standard` 模式下默认关闭（`false`），在 `2code` 模式下启用。
+   - 支持全程 2 码盲打（如 `tutyzhmnxhgjyjjuabziwigg` -> `我用虎码整句输入效率很高`），在 2 码模式下通过零失真 4 键（`2+2`）复合词格网桥接（`ZhCompound2`）与可选开发者扩展词库（`data/packs/developer/`）保住句中冷门字词，也可在句中任意位置补第 3/4 码消歧，或忘记简码时直接打 4 码全码兜底。
 2. **双轨英文混输与方案 A 边界键（`'` 与 `;`）**：
    - **免切换同轨识别**：3+ 字母常用与技术英文（`rust` -> `Rust`、`github` -> `GitHub`、`macos` -> `macOS`、`review`）自动与虎码同轨竞争，支持后文反向消歧。
    - **单引号 `'` 刚性包裹与显式收尾**：纯小写短词包裹（`写个'go'服务`）、大写生造标识符显式收尾（`调用MyRpc'接口`）、句末免闭合（`提交'pr` + 空格）。
@@ -17,8 +17,9 @@
    - 整句留在预编辑区按空格一次性上屏，默认 8 键冻结窗（2 码模式 12 键）锁定已稳定前文防跳动，自动插入中英边界半角空格，并内置 96 字滚动上下文缓存提升跨句专名连贯性。
    - 支持 `TGRLM04` 倒序上下文前缀树五阶模型（`37.8 MB` 紧凑版 / `138.0 MB` `TGRLM04-Max` 高容量版）与 `TGRNN02` 多领域 BPE 二阶段神经重排模型（同步交互默认挂载 `Tiger-Qwen-BPE-8L` `28.8 MB`，以及无损全宽 `Tiger-Qwen3-0.6B-16L` `191.6 MB` / `28L` `309.6 MB` Exact-Z 大容量模型；`Group-64 4-bit` 量化 + 前缀树 `4x16` FMA3/NEON 批量推理 + 跨键位因果 KV 缓存复用，中英子词直接消歧）。当模型文件存在于 `data/` 时自动挂载，也可用 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` 切换。
    - 内置 `AsyncEngineHost` 两阶段可抢占异步运行时（Rust `process_key_fast`/`poll_refined`、IPC `ProcessKeyFast`/`PollRefined`、HTTP `/api/key_fast` & `/api/poll_refined`、C FFI `tiger_process_key_fast_json`/`tiger_poll_refined_json`）：预编辑击键立即返回一阶段候选并在后台最新覆盖精排，空格与选词上屏同步执行完整二阶段重排（`100%` 上屏精度一致），将交互击键 `p99` 降至 **`0.39 ms`**（`std`）/ **`2.91 ms`**（`2code`）。
-4. **本地 `SQLite (WAL)` 个人习惯自学习与配套工具链（`crates/tiger-store`）**：
-   - **自学习与退格负反馈**：内存 `RwLock` 热缓存（`< 100 ns`）+ `SQLite WAL` 持久化，记住 `;` 锁词、候选选重与中英同码偏好；上屏后立刻按 `⌫` 自动降权纠偏。
+4. **本地 `SQLite (WAL)` 个人习惯自学习、扩展领域词库与配套工具链（`crates/tiger-store`）**：
+   - **自学习、逻辑衰减与可控遗忘**：内存 `RwLock` 热缓存（`< 100 ns`）+ `SQLite WAL` 持久化，按上屏句数逻辑时钟（`commit_tick` EMA，`habit_half_life_ticks` 默认 `10_000`）衰减、零被动强化（仅记录显式选重、`;` 锁词与纠偏）、保护单字肌肉记忆，并支持上屏后立刻按 `⌫` 降权纠偏、按词遗忘（`POST /api/habits/forget` / `tiger-cli habits forget <query>`）以及 `.tigersync` v2 跨设备同步。
+   - **可选扩展词库（`data/packs/`）**：核心词库保持通用洁净，领域词汇（如 `data/packs/developer/` 技术中英词表）默认按需开启，支持在设置页「扩展词库 (Domain Packs)」、`GET /api/packs` & `POST /api/packs/toggle`、`tiger-cli packs` 以及 `sentence-bench --pack developer` 中热切换与评测。
    - **`` ` `` 引导拼音反查与键位拆根**：支持空态（`` `taotie ``）与句中内联反查（`` tuty`tao' ``），提示读音、简全码与按键标注的虎码拆解（如 `我 -> wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]`），并自动收入生字拆法本。
    - **中文智能标点与数字豁免**：自动配对 `“”`（空态双击 `''` 配对 `‘’`），中文句末标点顶屏，自动豁免 `3.14`、`12:30`、`snake_case` 与 URL。
    - **快符与自定义短语**：空态 `;a`-`;z` 快符直出，`/rq`、`/sj`、`/xq` 动态日期时间宏，支持在线管理自定义短语。
@@ -92,24 +93,24 @@ hf download p0ny/tiger-mixed-ime \
 
 # 1. 纯内置 3-gram 评测
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --no-neural --app-profile general --corpus benchmarks/external/chime_holdout.tsv
+  --no-neural --corpus benchmarks/external/chime_holdout.tsv
 
 # 2. TGRLM04 (37.8 MB) + Tiger-Qwen-BPE-8L (28.8 MB) 评测，并记录到 JSONL 历史
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen-bpe-8l.tgrnn --app-profile general \
+  --neural data/tiger-qwen-bpe-8l.tgrnn \
   --corpus benchmarks/external/chime_holdout.tsv \
   --record benchmarks/history.jsonl --tag tgrlm04-qwen-8l
 
 # 3. 高容量 TGRLM04-Max (138.0 MB) + Tiger-Qwen3-0.6B-28L (309.6 MB, Exact-Z) 全二码评测
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie135m.bin cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen3-0.6b-28l.tgrnn --app-profile general --code-mode 2code \
+  --neural data/tiger-qwen3-0.6b-28l.tgrnn --code-mode 2code \
   --fast-seq --corpus benchmarks/external/chime_holdout.tsv
 
 # 4. 运行微基准（冷启动 / RSS / 延迟分布）
 cargo run --release --bin ime-bench
 ```
 
-### 当前基准结果（`AppProfile::General`，`NOLEARN`，整句 Top-1 / 括号内为 Hit@5）
+### 当前基准结果（`NOLEARN`，整句 Top-1 / 括号内为 Hit@5）
 
 | 评测集 | 3-gram (`11 MB`) | 3-gram + `Qwen-8L` (`+28.8 MB`) | `TGRLM04` (`37.8 MB`) + `Qwen-8L` | `TGRLM04-Max` (`138 MB`) + `Qwen-8L` *(交互默认)* | `TGRLM04-Max` + `Qwen3-0.6B-16L` (`+191.6 MB`) | `TGRLM04-Max` + `Qwen3-0.6B-28L` (`+309.6 MB`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |

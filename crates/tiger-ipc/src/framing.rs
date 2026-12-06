@@ -53,10 +53,7 @@ mod tests {
     fn frame_round_trip_multiple_messages() {
         let mut buf = Vec::new();
         let req1 = IpcRequest::Ping;
-        let req2 = IpcRequest::CreateSession {
-            app_id: Some("com.example.editor".to_string()),
-            config: None,
-        };
+        let req2 = IpcRequest::CreateSession { config: None };
         let resp = IpcResponse::Pong {
             protocol_version: PROTOCOL_VERSION,
             has_fivegram: true,
@@ -74,8 +71,7 @@ mod tests {
 
         let decoded2: Option<IpcRequest> = read_frame(&mut cursor).expect("read req2");
         match decoded2 {
-            Some(IpcRequest::CreateSession { app_id, config }) => {
-                assert_eq!(app_id.as_deref(), Some("com.example.editor"));
+            Some(IpcRequest::CreateSession { config }) => {
                 assert!(config.is_none());
             }
             other => panic!("unexpected req2: {other:?}"),

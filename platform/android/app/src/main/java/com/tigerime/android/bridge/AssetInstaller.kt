@@ -66,8 +66,12 @@ object AssetInstaller {
 
         // Remove stale files no longer listed in the bundle manifest
         val expectedNames = expected.files.map { it.name }.toSet() + MANIFEST_NAME
-        targetDir.listFiles()?.forEach { existing ->
-            if (existing.name !in expectedNames) {
+        targetDir.walkBottomUp().forEach { existing ->
+            if (existing == targetDir) return@forEach
+            val rel = existing.relativeTo(targetDir).invariantSeparatorsPath
+            if (existing.isFile && rel !in expectedNames) {
+                existing.delete()
+            } else if (existing.isDirectory && existing.list().isNullOrEmpty()) {
                 existing.delete()
             }
         }
@@ -78,7 +82,8 @@ object AssetInstaller {
             if (dest.isFile && dest.length() == entry.size) {
                 continue
             }
-            val tmp = File(targetDir, "${entry.name}.tmp")
+            dest.parentFile?.mkdirs()
+            val tmp = File(dest.parentFile ?: targetDir, "${dest.name}.tmp")
             assetManager.open("$ASSET_PREFIX/${entry.name}").use { input ->
                 tmp.outputStream().use { output ->
                     while (true) {

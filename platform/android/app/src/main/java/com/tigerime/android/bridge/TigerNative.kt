@@ -19,7 +19,7 @@ object TigerNative {
     external fun nativeSetRefinedListener(handle: Long, listener: RefinedListener?)
 
     @JvmStatic
-    external fun nativeCreateSession(handle: Long, appId: String?): Long
+    external fun nativeCreateSession(handle: Long): Long
 
     @JvmStatic
     external fun nativeDestroySession(handle: Long, sessionId: Long): Boolean

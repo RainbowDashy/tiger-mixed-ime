@@ -42,7 +42,7 @@ final class TigerInputController: IMKInputController {
     nonisolated override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         MainActor.assumeIsolated {
-            self.ensureSession(for: inputClient)
+            self.ensureSession()
         }
     }
 
@@ -50,7 +50,7 @@ final class TigerInputController: IMKInputController {
         super.activateServer(sender)
         MainActor.assumeIsolated {
             self.lastClientObj = sender as AnyObject?
-            self.ensureSession(for: sender)
+            self.ensureSession()
             self.syncSurroundingContext(from: sender)
             self.candidatePanel.onSelectCandidate = { [weak self] index in
                 self?.handleCandidateClick(index: index)
@@ -107,7 +107,7 @@ final class TigerInputController: IMKInputController {
         }
         lastClientObj = sender as AnyObject?
 
-        ensureSession(for: sender)
+        ensureSession()
         guard let token = sessionToken, let engine = TigerEngineRuntime.shared.engine else {
             return false
         }
@@ -182,11 +182,11 @@ final class TigerInputController: IMKInputController {
             return nil
         }
 
+        let inVerbatimOrCap = lastSnapshot?.mode == .verbatimSpan || lastSnapshot?.mode == .capSpan
+
         // Candidate paging via `=` / `-` while composing (except inside verbatim/cap English spans).
         if hasActivePreedit,
-           let mode = lastSnapshot?.mode,
-           mode != .verbatimSpan,
-           mode != .capSpan,
+           !inVerbatimOrCap,
            !event.modifierFlags.contains(.shift)
         {
             if ch == "=" {
@@ -197,24 +197,50 @@ final class TigerInputController: IMKInputController {
             }
         }
 
-        // Select candidate #1..#8 when in active composition (except inside verbatim/cap English spans where digits are literal).
-        if hasActivePreedit,
-           let mode = lastSnapshot?.mode,
-           mode != .verbatimSpan,
-           mode != .capSpan,
-           !event.modifierFlags.contains(.shift),
-           let digit = ch.wholeNumberValue,
-           (1 ... 8).contains(digit)
-        {
-            return .selectCandidate(index: digit)
+        guard ch.unicodeScalars.count == 1,
+              let scalar = ch.unicodeScalars.first,
+              scalar.isASCII,
+              scalar.value >= 0x21,
+              scalar.value <= 0x7E
+        else {
+            return nil
         }
 
-        // Accept printable ASCII characters (a-z, A-Z, 0-9, ', ;, `, /, and standard punctuation).
-        if let scalar = ch.unicodeScalars.first, scalar.isASCII, scalar.value >= 0x21, scalar.value <= 0x7E {
+        // While composing, route all printable ASCII (including digits '1'..'9') as `.char(ch)`
+        // so `Session` uniformly handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and
+        // `SelectCandidate` (supporting `python3`/`http2`/`sha256` and `page_size = 9`).
+        if hasActivePreedit {
+            return .char(ch)
+        }
+
+        // When idle, only consume Tiger/English triggers and Chinese smart punctuation;
+        // pass bare digits (`0`..`9`) and ASCII operators/symbols through natively.
+        if Self.isIdleTriggerChar(ch) {
             return .char(ch)
         }
 
         return nil
+    }
+
+    private static func isIdleTriggerChar(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1,
+              let scalar = ch.unicodeScalars.first,
+              scalar.isASCII
+        else {
+            return false
+        }
+        switch scalar.value {
+        case 0x61...0x7A, 0x41...0x5A: // 'a'...'z', 'A'...'Z'
+            return true
+        default:
+            break
+        }
+        switch ch {
+        case "'", ";", "`", "/", ",", ".", "?", "!", ":", "\"", "(", ")", "[", "]", "<", ">":
+            return true
+        default:
+            return false
+        }
     }
 
     // MARK: - Snapshot Application
@@ -353,12 +379,11 @@ final class TigerInputController: IMKInputController {
 
     // MARK: - Session & Context Helpers
 
-    private func ensureSession(for sender: Any?) {
+    private func ensureSession() {
         guard sessionToken == nil, let engine = TigerEngineRuntime.shared.engine else {
             return
         }
-        let appId = (sender as? IMKTextInput)?.bundleIdentifier()
-        let sid = engine.createSession(appId: appId)
+        let sid = engine.createSession()
         if sid != 0 {
             sessionToken = SessionToken(engine: engine, id: sid)
         }
