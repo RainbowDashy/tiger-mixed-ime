@@ -9,6 +9,7 @@ members = [
     "crates/tiger-ffi",
     "crates/tiger-server",
     "crates/tiger-cli",
+    "crates/tiger-wasm",
 ]
 
 [workspace.dependencies]

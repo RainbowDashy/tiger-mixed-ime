@@ -1,0 +1,18 @@
+/pkg/*
+  Cache-Control: public, max-age=0, must-revalidate
+
+/assets/models/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/models/manifest.json
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
+
+/assets/core.tigerdict
+  Cache-Control: public, max-age=604800
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/worker.js
+  Cache-Control: public, max-age=0, must-revalidate

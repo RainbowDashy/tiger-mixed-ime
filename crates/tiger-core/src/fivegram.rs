@@ -314,6 +314,13 @@ impl FivegramLm {
         self.data.is_mapped()
     }
 
+    pub fn format_tag(&self) -> &'static str {
+        match self.backend {
+            FivegramBackend::Tgrlm04 { .. } => "TGRLM04",
+            FivegramBackend::Tcsknm03 { .. } => "TCSKNM03",
+        }
+    }
+
     fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
         let d = data.as_slice();
         if d.len() < 8 {

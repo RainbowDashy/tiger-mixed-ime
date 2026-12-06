@@ -573,6 +573,21 @@ fn dot_i8_f32(w: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Hardware FMA on native targets (`vfmadd231ps` / `fmla`), or `a * b + c` on `wasm32` so
+/// LLVM emits native `f32x4.mul` + `f32x4.add` SIMD128 instructions instead of scalar software
+/// `libm::fmaf` calls.
+#[inline(always)]
+fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        a * b + c
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        a.mul_add(b, c)
+    }
+}
+
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -591,14 +606,14 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let br = bc.remainder();
 
     for (x, y) in ac.zip(bc) {
-        a0 = x[0].mul_add(y[0], a0);
-        a1 = x[1].mul_add(y[1], a1);
-        a2 = x[2].mul_add(y[2], a2);
-        a3 = x[3].mul_add(y[3], a3);
-        a4 = x[4].mul_add(y[4], a4);
-        a5 = x[5].mul_add(y[5], a5);
-        a6 = x[6].mul_add(y[6], a6);
-        a7 = x[7].mul_add(y[7], a7);
+        a0 = fma_f32(x[0], y[0], a0);
+        a1 = fma_f32(x[1], y[1], a1);
+        a2 = fma_f32(x[2], y[2], a2);
+        a3 = fma_f32(x[3], y[3], a3);
+        a4 = fma_f32(x[4], y[4], a4);
+        a5 = fma_f32(x[5], y[5], a5);
+        a6 = fma_f32(x[6], y[6], a6);
+        a7 = fma_f32(x[7], y[7], a7);
     }
 
     let mut sum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
@@ -616,10 +631,10 @@ const LOGZ_V_CHUNK: usize = 8;
 fn dequant_u4_g64_deinterleaved(w32: &[u8; 32], scale: f32, min: f32, dst: &mut [f32; 64]) {
     let (lo_dst, hi_dst) = dst.split_at_mut(32);
     for (d, &b) in lo_dst.iter_mut().zip(w32.iter()) {
-        *d = (u32::from(b & 0x0F) as f32).mul_add(scale, min);
+        *d = fma_f32(u32::from(b & 0x0F) as f32, scale, min);
     }
     for (d, &b) in hi_dst.iter_mut().zip(w32.iter()) {
-        *d = (u32::from(b >> 4) as f32).mul_add(scale, min);
+        *d = fma_f32(u32::from(b >> 4) as f32, scale, min);
     }
 }
 
@@ -661,10 +676,10 @@ fn fma_4x16_kernel(
         let v3 = w3[k];
         for c in 0..16 {
             let xc = x[c];
-            a0[c] = v0.mul_add(xc, a0[c]);
-            a1[c] = v1.mul_add(xc, a1[c]);
-            a2[c] = v2.mul_add(xc, a2[c]);
-            a3[c] = v3.mul_add(xc, a3[c]);
+            a0[c] = fma_f32(v0, xc, a0[c]);
+            a1[c] = fma_f32(v1, xc, a1[c]);
+            a2[c] = fma_f32(v2, xc, a2[c]);
+            a3[c] = fma_f32(v3, xc, a3[c]);
         }
     }
     acc[0] = a0;
@@ -702,10 +717,10 @@ fn fma_4x8_kernel(
         let v3 = w3[k];
         for c in 0..8 {
             let xc = x[c];
-            a0[c] = v0.mul_add(xc, a0[c]);
-            a1[c] = v1.mul_add(xc, a1[c]);
-            a2[c] = v2.mul_add(xc, a2[c]);
-            a3[c] = v3.mul_add(xc, a3[c]);
+            a0[c] = fma_f32(v0, xc, a0[c]);
+            a1[c] = fma_f32(v1, xc, a1[c]);
+            a2[c] = fma_f32(v2, xc, a2[c]);
+            a3[c] = fma_f32(v3, xc, a3[c]);
         }
     }
     acc[0] = a0;
@@ -743,10 +758,10 @@ fn fma_4x4_kernel(
         let v3 = w3[k];
         for c in 0..4 {
             let xc = x[c];
-            a0[c] = v0.mul_add(xc, a0[c]);
-            a1[c] = v1.mul_add(xc, a1[c]);
-            a2[c] = v2.mul_add(xc, a2[c]);
-            a3[c] = v3.mul_add(xc, a3[c]);
+            a0[c] = fma_f32(v0, xc, a0[c]);
+            a1[c] = fma_f32(v1, xc, a1[c]);
+            a2[c] = fma_f32(v2, xc, a2[c]);
+            a3[c] = fma_f32(v3, xc, a3[c]);
         }
     }
     acc[0] = a0;
@@ -764,7 +779,7 @@ fn fma_1x16_kernel(w0: &[f32], xp: &[[f32; 16]], acc: &mut [f32; 16]) {
         let x = xp[k];
         let v0 = w0[k];
         for c in 0..16 {
-            a0[c] = v0.mul_add(x[c], a0[c]);
+            a0[c] = fma_f32(v0, x[c], a0[c]);
         }
     }
     *acc = a0;
@@ -778,7 +793,7 @@ fn fma_1x8_kernel(w0: &[f32], xp: &[[f32; 8]], acc: &mut [f32; 8]) {
         let x = xp[k];
         let v0 = w0[k];
         for c in 0..8 {
-            a0[c] = v0.mul_add(x[c], a0[c]);
+            a0[c] = fma_f32(v0, x[c], a0[c]);
         }
     }
     *acc = a0;
@@ -792,7 +807,7 @@ fn fma_1x4_kernel(w0: &[f32], xp: &[[f32; 4]], acc: &mut [f32; 4]) {
         let x = xp[k];
         let v0 = w0[k];
         for c in 0..4 {
-            a0[c] = v0.mul_add(x[c], a0[c]);
+            a0[c] = fma_f32(v0, x[c], a0[c]);
         }
     }
     *acc = a0;
@@ -851,16 +866,15 @@ fn fast_exp_neg_f32(x: f32) -> f32 {
     const LN2_HI: f32 = 0.693145751953125;
     const LN2_LO: f32 = 1.428606765330187e-6;
     let xc = x.max(-86.0);
-    let k = (xc.mul_add(INV_LN2, -0.5)) as i32;
+    let k = fma_f32(xc, INV_LN2, -0.5) as i32;
     let kf = k as f32;
-    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, xc));
-    let p = 1.3888889e-3f32
-        .mul_add(r, 8.333334e-3f32)
-        .mul_add(r, 4.1666668e-2f32)
-        .mul_add(r, 1.6666667e-1f32)
-        .mul_add(r, 0.5f32)
-        .mul_add(r, 1.0f32)
-        .mul_add(r, 1.0f32);
+    let r = fma_f32(-kf, LN2_LO, fma_f32(-kf, LN2_HI, xc));
+    let mut p = fma_f32(1.3888889e-3f32, r, 8.333334e-3f32);
+    p = fma_f32(p, r, 4.1666668e-2f32);
+    p = fma_f32(p, r, 1.6666667e-1f32);
+    p = fma_f32(p, r, 0.5f32);
+    p = fma_f32(p, r, 1.0f32);
+    p = fma_f32(p, r, 1.0f32);
     let pow2 = f32::from_bits(((k + 127) as u32) << 23);
     p * pow2
 }
@@ -1495,6 +1509,15 @@ impl TinyTransformerLm {
 
     pub fn is_mmap(&self) -> bool {
         self.data.is_mapped()
+    }
+
+    #[inline]
+    pub fn format_tag(&self) -> &'static str {
+        if self.is_bpe() {
+            "TGRNN02"
+        } else {
+            "TGRNN01"
+        }
     }
 
     #[inline]
@@ -3059,7 +3082,7 @@ impl TinyTransformerLm {
                             let v_base = anc_id * kv_dim + kvh_off;
                             let v_head = &scratch.tree_v[v_base..v_base + head_dim];
                             for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                                *dst = w.mul_add(vv, *dst);
+                                *dst = fma_f32(w, vv, *dst);
                             }
                         }
                     }

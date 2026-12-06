@@ -24,8 +24,12 @@ use lexicon::EnglishLexicon;
 use lm::ZhLm;
 pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
-pub use pool::{AsyncEngineHost, SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
+#[cfg(not(target_arch = "wasm32"))]
+pub use pool::AsyncEngineHost;
+pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
+#[cfg(target_arch = "wasm32")]
+pub use tiger_store::set_now_unix_secs;
 use session::encode_sentence_hint_impl;
 use std::sync::Arc;
 use tiger_store::{CompanionAssets, UserStore};
@@ -51,6 +55,81 @@ pub fn save_persisted_config(user_dir: &Path, config: &DecodeConfig) -> Result<(
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config.json: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+pub const DEFAULT_FIVEGRAM_CANDIDATES: &[&str] = &[
+    "tiger-fivegram-trie135m.bin",
+    "tiger-fivegram-trie35m.bin",
+    "sentence-fivegram-mobile.bin",
+];
+
+pub const DEFAULT_NEURAL_CANDIDATES: &[&str] = &[
+    "tiger-qwen-bpe-8l.tgrnn",
+    "tiger-qwen3-0.6b-16l.tgrnn",
+    "tiger-qwen3-0.6b-28l.tgrnn",
+    "tiger-micro-6l.tgrnn",
+    "tiger-micro-4l.tgrnn",
+];
+
+/// Controls how `Engine::load_from_dir_with_preferences` resolves an optional model tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSelection<'a> {
+    /// Check env var (`TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN`), then probe candidate filenames.
+    Auto,
+    /// Explicitly load the model at this path (returns an error if missing or invalid).
+    Path(&'a Path),
+    /// Disable mounting this model tier.
+    Disabled,
+}
+
+fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
+    let fname = path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if fname == "tiger-fivegram-trie135m.bin" {
+        return format!("TGRLM04-Max ({fname})");
+    }
+    if fname == "tiger-fivegram-trie35m.bin" {
+        return format!("TGRLM04 ({fname})");
+    }
+    if !fname.is_empty() {
+        format!("{} ({fname})", fg.format_tag())
+    } else {
+        fg.format_tag().to_string()
+    }
+}
+
+fn describe_neural_model(nn: &TinyTransformerLm, path: Option<&Path>) -> String {
+    let fname = path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let friendly = match fname {
+        "tiger-qwen-bpe-8l.tgrnn" => Some("Tiger-Qwen-BPE-8L"),
+        "tiger-qwen-bpe-12l.tgrnn" => Some("Tiger-Qwen-BPE-12L-768"),
+        "tiger-qwen3-0.6b-16l.tgrnn" => Some("Tiger-Qwen3-0.6B-16L"),
+        "tiger-qwen3-0.6b-28l.tgrnn" => Some("Tiger-Qwen3-0.6B-28L"),
+        "tiger-micro-6l.tgrnn" => Some("Tiger-Micro-6L"),
+        "tiger-micro-4l.tgrnn" => Some("Tiger-Micro-4L"),
+        _ => None,
+    };
+    if let Some(name) = friendly {
+        if nn.exact_log_z() {
+            format!("{name} ({}, Exact-Z)", nn.format_tag())
+        } else {
+            format!("{name} ({})", nn.format_tag())
+        }
+    } else if !fname.is_empty() {
+        format!(
+            "{} ({fname}, {}L d={})",
+            nn.format_tag(),
+            nn.n_layers,
+            nn.d_model
+        )
+    } else {
+        format!("{} ({}L d={})", nn.format_tag(), nn.n_layers, nn.d_model)
+    }
 }
 
 pub struct Engine {
@@ -81,6 +160,45 @@ impl Engine {
         data_dir: &Path,
         user_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::load_from_dir_with_options(
+            data_dir,
+            user_dir,
+            ModelSelection::Auto,
+            DEFAULT_FIVEGRAM_CANDIDATES,
+            ModelSelection::Auto,
+            DEFAULT_NEURAL_CANDIDATES,
+        )
+    }
+
+    /// Load an engine from `data_dir` with caller-controlled 5-gram and Stage-2 neural selection
+    /// and fallback candidate priority.
+    pub fn load_from_dir_with_preferences(
+        data_dir: &Path,
+        fivegram_selection: ModelSelection<'_>,
+        fivegram_candidates: &[&str],
+        neural_selection: ModelSelection<'_>,
+        neural_candidates: &[&str],
+    ) -> Result<Self, String> {
+        Self::load_from_dir_with_options(
+            data_dir,
+            None,
+            fivegram_selection,
+            fivegram_candidates,
+            neural_selection,
+            neural_candidates,
+        )
+    }
+
+    /// Full loader combining read-only `data_dir`, optional writable `user_dir`, and explicit
+    /// 5-gram / neural model preferences.
+    pub fn load_from_dir_with_options(
+        data_dir: &Path,
+        user_dir: Option<&Path>,
+        fivegram_selection: ModelSelection<'_>,
+        fivegram_candidates: &[&str],
+        neural_selection: ModelSelection<'_>,
+        neural_candidates: &[&str],
+    ) -> Result<Self, String> {
         let compiled_path = data_dir.join("core.tigerdict");
         let (dict, lexicon, mut lm) = if compiled_path.is_file() {
             match compiled::load_compiled(&compiled_path) {
@@ -94,72 +212,78 @@ impl Engine {
         let model_dirs = build_model_search_dirs(data_dir, user_dir);
         let mut fivegram_model: Option<String> = None;
 
-        if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
-            let fg_path = Path::new(fg_env.trim());
-            if fg_path.is_file() {
+        match fivegram_selection {
+            ModelSelection::Disabled => {}
+            ModelSelection::Path(fg_path) => {
                 let fg = FivegramLm::load(fg_path)?;
-                fivegram_model = fg_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string());
+                fivegram_model = Some(describe_fivegram_model(&fg, Some(fg_path)));
                 lm.set_fivegram(fg);
             }
-        } else {
-            'fg_search: for dir in &model_dirs {
-                for fname in [
-                    "tiger-fivegram-trie135m.bin",
-                    "tiger-fivegram-trie35m.bin",
-                    "sentence-fivegram-mobile.bin",
-                ] {
-                    let candidate = dir.join(fname);
-                    if candidate.is_file() {
-                        let fg = FivegramLm::load(&candidate)?;
-                        fivegram_model = Some(fname.to_string());
+            ModelSelection::Auto => {
+                if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
+                    let fg_path = Path::new(fg_env.trim());
+                    if fg_path.is_file() {
+                        let fg = FivegramLm::load(fg_path)?;
+                        fivegram_model = Some(describe_fivegram_model(&fg, Some(fg_path)));
                         lm.set_fivegram(fg);
-                        break 'fg_search;
+                    }
+                } else {
+                    'fg_search: for dir in &model_dirs {
+                        for fname in fivegram_candidates {
+                            let candidate = dir.join(fname);
+                            if candidate.is_file() {
+                                let fg = FivegramLm::load(&candidate)?;
+                                fivegram_model =
+                                    Some(describe_fivegram_model(&fg, Some(&candidate)));
+                                lm.set_fivegram(fg);
+                                break 'fg_search;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        let mut neural_model: Option<String> = None;
-        let loaded_neural = if let Ok(nn_env) = std::env::var("TIGER_NEURAL_BIN") {
-            let trimmed = nn_env.trim();
-            if !trimmed.is_empty() {
-                let nn_path = Path::new(trimmed);
-                if nn_path.is_file() {
-                    neural_model = nn_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|s| s.to_string());
-                    Some(TinyTransformerLm::load(nn_path)?)
-                } else {
-                    None
-                }
-            } else {
-                None
+        let mut neural_path_loaded: Option<PathBuf> = None;
+        let loaded_neural = match neural_selection {
+            ModelSelection::Disabled => None,
+            ModelSelection::Path(nn_path) => {
+                let nn = TinyTransformerLm::load(nn_path)?;
+                neural_path_loaded = Some(nn_path.to_path_buf());
+                Some(nn)
             }
-        } else {
-            let mut found = None;
-            'nn_search: for dir in &model_dirs {
-                for fname in [
-                    "tiger-qwen-bpe-8l.tgrnn",
-                    "tiger-qwen3-0.6b-16l.tgrnn",
-                    "tiger-qwen3-0.6b-28l.tgrnn",
-                    "tiger-micro-6l.tgrnn",
-                    "tiger-micro-4l.tgrnn",
-                ] {
-                    let candidate = dir.join(fname);
-                    if candidate.is_file() {
-                        neural_model = Some(fname.to_string());
-                        found = Some(TinyTransformerLm::load(&candidate)?);
-                        break 'nn_search;
+            ModelSelection::Auto => {
+                if let Ok(nn_env) = std::env::var("TIGER_NEURAL_BIN") {
+                    let trimmed = nn_env.trim();
+                    if !trimmed.is_empty() {
+                        let nn_path = Path::new(trimmed);
+                        if nn_path.is_file() {
+                            neural_path_loaded = Some(nn_path.to_path_buf());
+                            Some(TinyTransformerLm::load(nn_path)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    let mut found = None;
+                    'nn_search: for dir in &model_dirs {
+                        for fname in neural_candidates {
+                            let candidate = dir.join(fname);
+                            if candidate.is_file() {
+                                neural_path_loaded = Some(candidate.clone());
+                                found = Some(TinyTransformerLm::load(&candidate)?);
+                                break 'nn_search;
+                            }
+                        }
+                    }
+                    found
                 }
             }
-            found
         };
 
+        let mut neural_model: Option<String> = None;
         if let Some(mut nn) = loaded_neural {
             let env_f32 = |key: &str| -> Option<f32> {
                 std::env::var(key)
@@ -185,6 +309,7 @@ impl Engine {
                 let v = ez.trim();
                 nn.set_exact_log_z(matches!(v, "1" | "true" | "TRUE" | "on" | "ON"));
             }
+            neural_model = Some(describe_neural_model(&nn, neural_path_loaded.as_deref()));
             lm.set_neural(nn);
         }
 
@@ -263,9 +388,29 @@ impl Engine {
     pub fn load_with_fivegram(data_dir: &Path, fivegram_path: &Path) -> Result<Self, String> {
         let mut engine = Self::load_from_dir(data_dir)?;
         let fg = FivegramLm::load(fivegram_path)?;
+        let label = describe_fivegram_model(&fg, Some(fivegram_path));
         engine.lm.set_fivegram(fg);
         engine.stats.has_fivegram = true;
+        engine.stats.fivegram_model = Some(label);
         Ok(engine)
+    }
+
+    /// Construct an `Engine` directly from compiled `TGRDCT01` bytes and optional companion TSVs
+    /// (ideal for browser/WASM static deployments where assets are fetched over HTTP).
+    pub fn from_compiled_bytes(
+        core_bytes: &[u8],
+        roots_tsv: &str,
+        quick_symbols_tsv: &str,
+        pinyin_tsv: &str,
+    ) -> Result<Self, String> {
+        let (dict, lexicon, lm) = compiled::load_compiled_from_bytes(core_bytes)?;
+        let companion = Arc::new(CompanionAssets::from_strs(
+            roots_tsv,
+            quick_symbols_tsv,
+            pinyin_tsv,
+        ));
+        let store = Arc::new(UserStore::open_in_memory()?);
+        Ok(Self::assemble(dict, lexicon, lm, companion, store))
     }
 
     /// Construct an `Engine` directly from in-memory dictionary / lexicon / LM strings (ideal for unit tests).
@@ -301,8 +446,14 @@ impl Engine {
             quick_symbol_count: companion.quick_symbol_count(),
             has_fivegram: lm.has_fivegram(),
             has_neural: lm.has_neural(),
-            fivegram_model: None,
-            neural_model: None,
+            fivegram_model: lm
+                .fivegram
+                .as_ref()
+                .map(|fg| describe_fivegram_model(fg, None)),
+            neural_model: lm
+                .neural
+                .as_ref()
+                .map(|nn| describe_neural_model(nn, None)),
         };
         Self {
             dict,
@@ -326,9 +477,24 @@ impl Engine {
         self.lm.has_neural()
     }
 
+    pub fn set_fivegram_with_name(&mut self, fg: FivegramLm, filename: Option<&str>) {
+        let path_ref = filename.map(Path::new);
+        let label = describe_fivegram_model(&fg, path_ref);
+        self.lm.set_fivegram(fg);
+        self.stats.has_fivegram = true;
+        self.stats.fivegram_model = Some(label);
+    }
+
     pub fn set_neural(&mut self, nn: TinyTransformerLm) {
+        self.set_neural_with_name(nn, None);
+    }
+
+    pub fn set_neural_with_name(&mut self, nn: TinyTransformerLm, filename: Option<&str>) {
+        let path_ref = filename.map(Path::new);
+        let label = describe_neural_model(&nn, path_ref);
         self.lm.set_neural(nn);
         self.stats.has_neural = true;
+        self.stats.neural_model = Some(label);
     }
 
     pub fn override_neural_params(

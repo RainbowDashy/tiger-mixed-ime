@@ -2,17 +2,27 @@
 //! and preemptible two-phase asynchronous Stage-2 neural reranking (`AsyncEngineHost`).
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
-use tiger_types::{DecodeConfig, EngineStats, KeyAction, RuntimeStatus, SessionSnapshot};
+use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
+#[cfg(not(target_arch = "wasm32"))]
+use tiger_types::{EngineStats, RuntimeStatus};
 
 use crate::lm::is_cjk_char;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::neural::NeuralCancelToken;
 use crate::session::Session;
-use crate::{load_persisted_config, save_persisted_config, Engine};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{load_persisted_config, save_persisted_config};
+use crate::Engine;
 
 /// Maximum number of concurrently active input sessions retained in `SessionPool` / `AsyncEngineHost`.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -20,6 +30,7 @@ pub const MAX_ACTIVE_SESSIONS: usize = 32;
 /// Maximum number of ephemeral live-context entities retained in `SessionPool` / `AsyncEngineHost`.
 pub const MAX_LIVE_ENTITIES: usize = 256;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -28,6 +39,7 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     match rw.read() {
@@ -36,6 +48,7 @@ fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     match rw.write() {
@@ -164,6 +177,7 @@ impl LiveContextBuffer {
         &self.entities
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn snapshot_arc(&self) -> Option<Arc<HashMap<String, f64>>> {
         self.snapshot.as_ref().map(Arc::clone)
     }
@@ -304,9 +318,22 @@ impl SessionPool {
     pub fn live_entity_count(&self) -> usize {
         self.live_context.len()
     }
+
+    /// Borrow current ephemeral live-context entities if non-empty.
+    pub fn live_entities(&self) -> Option<&HashMap<String, f64>> {
+        if self.live_context.is_empty() {
+            None
+        } else {
+            Some(self.live_context.entities())
+        }
+    }
 }
 
-struct SessionEntry {
+#[cfg(not(target_arch = "wasm32"))]
+mod async_host {
+    use super::*;
+
+    struct SessionEntry {
     session: Mutex<Session>,
     gen_seq: Arc<AtomicU64>,
     last_used_tick: AtomicU64,
@@ -905,13 +932,17 @@ fn worker_loop(shared: Arc<AsyncWorkerShared>) {
         }
     }
 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use async_host::AsyncEngineHost;
 
 #[inline]
 fn is_ascii_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};

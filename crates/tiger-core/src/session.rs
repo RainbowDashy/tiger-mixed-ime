@@ -1,6 +1,35 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StepTimer(Instant);
+#[cfg(not(target_arch = "wasm32"))]
+impl StepTimer {
+    #[inline]
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        self.0.elapsed().as_micros() as u64
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct StepTimer;
+#[cfg(target_arch = "wasm32")]
+impl StepTimer {
+    #[inline]
+    fn start() -> Self {
+        Self
+    }
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        0
+    }
+}
 use tiger_store::{CommitSpanRecord, SmartPunctuator};
 use tiger_types::{
     CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind,
@@ -476,7 +505,7 @@ impl Session {
             return None;
         }
 
-        let t0 = Instant::now();
+        let t0 = StepTimer::start();
         let decoded = self.decode_segments_cached_with_cancel(
             engine,
             &parsed.segments,
@@ -487,7 +516,7 @@ impl Session {
             return None;
         }
 
-        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         self.frozen_prefix = decoded.updated_frozen.clone();
         self.last_step_telemetry = decoded.telemetry.clone();
@@ -539,13 +568,13 @@ impl Session {
     }
 
     pub fn snapshot(&self, engine: &Engine) -> SessionSnapshot {
-        let t0 = Instant::now();
+        let t0 = StepTimer::start();
         let parsed = parse_atoms(&self.atoms);
         let decoded = self.decode_segments_readonly(engine, &parsed.segments, None);
         let decode_us = if self.last_decode_us > 0 {
             self.last_decode_us
         } else {
-            t0.elapsed().as_micros() as u64
+            t0.elapsed_us()
         };
         let mode = resolve_effective_mode(&parsed, &decoded);
         let page_size = self.config.page_size.max(1);
@@ -664,7 +693,7 @@ impl Session {
         cancel_token: Option<NeuralCancelToken<'_>>,
         defer_neural_on_preedit: bool,
     ) -> SessionSnapshot {
-        let t0 = Instant::now();
+        let t0 = StepTimer::start();
         let parsed = parse_atoms(&self.atoms);
         let should_defer = defer_neural_on_preedit
             && engine.has_neural()
@@ -682,7 +711,7 @@ impl Session {
             live_entities,
             effective_cancel,
         );
-        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         if !should_defer && !effective_cancel.is_some_and(|c| c.is_cancelled()) {
             self.frozen_prefix = decoded.updated_frozen.clone();

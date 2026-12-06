@@ -1,21 +1,25 @@
 //! Minimal, isolated read-only `mmap` backing buffer so all core logic crates
 //! can remain `#![forbid(unsafe_code)]`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 
 /// Immutable byte buffer backed either by an OS read-only memory map or an owned `Vec<u8>`.
 #[derive(Debug)]
 pub enum MmapBytes {
+    #[cfg(not(target_arch = "wasm32"))]
     Mapped(Mmap),
     Owned(Vec<u8>),
 }
 
 impl MmapBytes {
     /// Opens an immutable file read-only and maps it into virtual memory.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_mmap(path: &Path) -> Result<Self, String> {
         let file = File::open(path)
             .map_err(|e| format!("Failed opening {} for mmap: {e}", path.display()))?;
@@ -26,6 +30,14 @@ impl MmapBytes {
         Ok(Self::Mapped(mmap))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_mmap(path: &Path) -> Result<Self, String> {
+        Err(format!(
+            "OS mmap is unavailable on wasm32 (attempted {})",
+            path.display()
+        ))
+    }
+
     /// Wraps an in-memory owned byte vector.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self::Owned(bytes)
@@ -33,11 +45,19 @@ impl MmapBytes {
 
     /// Returns true if backed by an OS memory map rather than a heap `Vec<u8>`.
     pub fn is_mapped(&self) -> bool {
-        matches!(self, Self::Mapped(_))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Mapped(_))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mapped(m) => m.as_ref(),
             Self::Owned(v) => v.as_slice(),
         }

@@ -5,6 +5,10 @@
 
 mod companion;
 mod punct;
+#[cfg(not(target_arch = "wasm32"))]
+mod store;
+#[cfg(target_arch = "wasm32")]
+#[path = "store_wasm.rs"]
 mod store;
 
 use std::path::Path;
@@ -15,6 +19,8 @@ use tiger_types::{
 
 use companion::{expand_macros_now, CompanionInner};
 pub use store::{compute_decayed_delta, now_unix_secs};
+#[cfg(target_arch = "wasm32")]
+pub use store::set_now_unix_secs;
 use store::UserStoreInner;
 
 #[derive(Debug, Clone)]
@@ -63,6 +69,12 @@ impl CompanionAssets {
     pub fn load_from_dir(data_dir: &Path) -> Self {
         Self {
             inner: CompanionInner::load_from_dir(data_dir),
+        }
+    }
+
+    pub fn from_strs(roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Self {
+        Self {
+            inner: CompanionInner::from_strs(roots_tsv, quick_symbols_tsv, pinyin_tsv),
         }
     }
 

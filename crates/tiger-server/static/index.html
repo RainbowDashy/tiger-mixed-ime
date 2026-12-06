@@ -190,6 +190,26 @@
       font-weight: 700;
     }
 
+    .tele-pill.tele-neural {
+      background: var(--cyan-bg);
+      border-color: var(--cyan-bd);
+      color: var(--cyan-fg);
+      font-weight: 700;
+    }
+
+    .tele-pill.tele-neural.is-pending {
+      background: var(--amber-bg);
+      border-color: var(--amber-bd);
+      color: var(--amber-fg);
+    }
+
+    .tele-pill.tele-progress {
+      background: var(--amber-bg);
+      border-color: var(--amber-bd);
+      color: var(--amber-fg);
+      font-weight: 600;
+    }
+
     .tele-pill.tele-sqlite {
       background: var(--bg-mist);
       border-color: var(--border-mist);
@@ -1997,7 +2017,7 @@
       <div class="brand-seal">虎</div>
       <div class="brand-titles">
         <h1>虎码二三四码 + 英文混输 · 整句手感验证沙盒</h1>
-        <div class="brand-sub">Chime 视野冻结 · 双轨 Lattice 动态规划 · 零切换中英整句引擎</div>
+        <div class="brand-sub" id="brandSub">TGRLM04 五阶 + Tiger-Qwen-BPE-8L 神经重排 · Chime 视野冻结 · 零切换中英整句引擎</div>
       </div>
     </div>
 
@@ -2014,8 +2034,14 @@
         <span class="label">N-gram 规模</span>
         <span class="val" id="statNgrams">--</span>
       </div>
-      <div class="tele-pill tele-fivegram" id="statFivegramPill" style="display:none;" title="已激活 TCSKNM03 5-gram 整句语言模型">
-        <span>✨ 5-gram 已激活</span>
+      <div class="tele-pill tele-fivegram" id="statFivegramPill" style="display:none;" title="已激活 Stage-1 五阶语言模型">
+        <span id="statFivegramText">TGRLM04 5-gram</span>
+      </div>
+      <div class="tele-pill tele-neural" id="statNeuralPill" style="display:none;" title="已激活 Stage-2 神经重排模型（两阶段异步精排）">
+        <span id="statNeuralText">Tiger-Qwen-BPE-8L</span>
+      </div>
+      <div class="tele-pill tele-progress" id="statModelProgressPill" style="display:none;" title="正在后台下载并缓存语言模型（首次加载后自动持久化到浏览器缓存）">
+        <span id="statModelProgressText">正在加载模型…</span>
       </div>
       <div class="tele-pill tele-sqlite" id="statSqlitePill" title="SQLite WAL 个人习惯库（点击跳转至管理面板）">
         <span class="val" id="statSqliteText">SQLite WAL · 0 习惯</span>
@@ -2637,6 +2663,8 @@
           preedit_segments: [],
           candidates: [],
           decode_us: 0,
+          revision: 0,
+          neural_pending: false,
           last_event_note: "",
           config: { ...DEFAULT_CONFIG }
         },
@@ -2646,34 +2674,134 @@
         scenStepIdx: 0,
         autoPlayTimer: null,
         replayTimer: null,
+        neuralPollTimer: null,
+        neuralPollToken: 0,
         lastLookupHint: ""
       };
+
+      const IS_WASM_RUNTIME = Boolean(
+        document.querySelector('meta[name="tiger-runtime"][content="wasm"]')
+      );
+      const WASM_SYNC_STORAGE_KEY = "tiger_mixed_ime_sync_v1";
+
+      let wasmWorker = null;
+      let wasmReadyPromise = null;
+      let wasmReqSeq = 1;
+      const wasmPendingReqs = new Map();
+
+      function setModelProgressBanner(text, visible = true) {
+        const pill = document.getElementById("statModelProgressPill");
+        const label = document.getElementById("statModelProgressText");
+        if (!pill || !label) return;
+        pill.style.display = visible ? "inline-flex" : "none";
+        if (text) label.textContent = text;
+      }
+
+      function initWasmWorker() {
+        if (wasmReadyPromise) return wasmReadyPromise;
+        setModelProgressBanner("正在初始化 WASM 引擎…", true);
+        wasmReadyPromise = new Promise((resolve, reject) => {
+          const worker = new Worker("./worker.js", { type: "module" });
+          wasmWorker = worker;
+
+          worker.onmessage = (event) => {
+            const msg = event.data || {};
+            if (msg.type === "progress") {
+              setModelProgressBanner(msg.label || "正在加载模型…", true);
+              return;
+            }
+            if (msg.type === "ready") {
+              if (msg.stats) {
+                state.stats = msg.stats;
+                renderHeader();
+              }
+              resolve();
+              return;
+            }
+            if (msg.type === "boot_error") {
+              setModelProgressBanner(`WASM 加载失败: ${msg.error || "未知错误"}`, true);
+              reject(new Error(msg.error || "WASM boot failed"));
+              return;
+            }
+            if (msg.type === "model_mounted") {
+              if (msg.stats) {
+                state.stats = msg.stats;
+                renderHeader();
+              }
+              return;
+            }
+            if (msg.type === "model_error") {
+              console.warn("Background model mount failed:", msg.tier, msg.error);
+              return;
+            }
+            if (msg.type === "models_complete") {
+              setModelProgressBanner("", false);
+              return;
+            }
+            if (msg.type === "refined" && msg.snapshot) {
+              const curRev = Number((state.snapshot && state.snapshot.revision) || 0);
+              if (Number(msg.snapshot.revision || 0) >= curRev) {
+                applySnapshot(msg.snapshot, true);
+              }
+              return;
+            }
+            if (msg.id !== undefined && wasmPendingReqs.has(msg.id)) {
+              const pending = wasmPendingReqs.get(msg.id);
+              wasmPendingReqs.delete(msg.id);
+              if (msg.ok) pending.resolve(msg.data);
+              else pending.reject(new Error(msg.error || "WASM request failed"));
+            }
+          };
+
+          worker.onerror = (err) => {
+            setModelProgressBanner(`Worker 错误: ${err.message || err}`, true);
+            reject(err);
+          };
+
+          let savedSyncJson = null;
+          try {
+            savedSyncJson = localStorage.getItem(WASM_SYNC_STORAGE_KEY);
+          } catch (_) {}
+          worker.postMessage({ type: "boot", savedSyncJson });
+        });
+        return wasmReadyPromise;
+      }
+
+      async function transportRequest(path, method = "GET", bodyObj = undefined) {
+        if (IS_WASM_RUNTIME) {
+          await initWasmWorker();
+          return new Promise((resolve, reject) => {
+            const id = wasmReqSeq++;
+            wasmPendingReqs.set(id, { resolve, reject });
+            wasmWorker.postMessage({ type: "api", id, method, path, body: bodyObj });
+          });
+        }
+        const opts = {
+          method,
+          headers: bodyObj !== undefined ? { "Content-Type": "application/json" } : {}
+        };
+        if (bodyObj !== undefined) {
+          opts.body = JSON.stringify(bodyObj);
+        }
+        const resp = await fetch(path, opts);
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.error) errMsg = errJson.error;
+          } catch (_) {
+            const errText = await resp.text().catch(() => "");
+            if (errText) errMsg = `${errMsg}: ${errText}`;
+          }
+          throw new Error(errMsg);
+        }
+        return resp.json();
+      }
 
       // Serial promise queue so rapid keystrokes never race out-of-order
       let requestChain = Promise.resolve();
       function enqueueApi(path, method = "GET", bodyObj = undefined) {
-        const run = async () => {
-          const opts = {
-            method,
-            headers: bodyObj !== undefined ? { "Content-Type": "application/json" } : {}
-          };
-          if (bodyObj !== undefined) {
-            opts.body = JSON.stringify(bodyObj);
-          }
-          const resp = await fetch(path, opts);
-          if (!resp.ok) {
-            let errMsg = `HTTP ${resp.status}`;
-            try {
-              const errJson = await resp.json();
-              if (errJson && errJson.error) errMsg = errJson.error;
-            } catch (_) {
-              const errText = await resp.text().catch(() => "");
-              if (errText) errMsg = `${errMsg}: ${errText}`;
-            }
-            throw new Error(errMsg);
-          }
-          return resp.json();
-        };
+        const run = () => transportRequest(path, method, bodyObj);
         const next = requestChain.then(run, run);
         requestChain = next.catch(() => {});
         return next;
@@ -2831,13 +2959,41 @@
             `Bigram: ${Number(st.zh_bigram_count || 0).toLocaleString()} | Trigram: ${Number(st.zh_trigram_count || 0).toLocaleString()} | 词组: ${Number(st.zh_phrase_count || 0).toLocaleString()} | 拼音反查: ${Number(st.pinyin_entry_count || 0).toLocaleString()} | 快符: ${Number(st.quick_symbol_count || 0).toLocaleString()}`;
 
           const fgPill = document.getElementById("statFivegramPill");
+          const fgText = document.getElementById("statFivegramText");
           fgPill.style.display = st.has_fivegram ? "inline-flex" : "none";
+          if (st.has_fivegram) {
+            const fullFg = st.fivegram_model || "5-gram";
+            const shortFg = fullFg.split(" ")[0];
+            fgText.textContent = shortFg;
+            fgPill.title = `Stage-1 五阶语言模型已激活: ${fullFg}`;
+          }
+
+          const nnPill = document.getElementById("statNeuralPill");
+          const nnText = document.getElementById("statNeuralText");
+          nnPill.style.display = st.has_neural ? "inline-flex" : "none";
+          if (st.has_neural) {
+            const fullNn = st.neural_model || "Stage-2 Neural";
+            const shortNn = fullNn.split(" (")[0];
+            const isPending = Boolean(state.snapshot && state.snapshot.neural_pending);
+            nnPill.classList.toggle("is-pending", isPending);
+            nnText.textContent = isPending ? `${shortNn} · 精排中` : shortNn;
+            nnPill.title = `Stage-2 神经重排已激活: ${fullNn}（通过 /api/key_fast + /api/poll_refined 两阶段异步精排）`;
+          }
+
+          const brandSub = document.getElementById("brandSub");
+          if (brandSub) {
+            const fgTag = st.has_fivegram ? (st.fivegram_model || "5-gram").split(" ")[0] : "3-gram";
+            const nnTag = st.has_neural ? ` + ${(st.neural_model || "Stage-2 Neural").split(" (")[0]}` : "";
+            brandSub.textContent = `${fgTag}${nnTag} · Chime 视野冻结 · 双轨 Lattice 动态规划 · 零切换中英整句引擎`;
+          }
         }
 
         const us = state.userStore || {};
         const sqliteTextEl = document.getElementById("statSqliteText");
         const sqlitePillEl = document.getElementById("statSqlitePill");
-        const walTag = us.wal_enabled !== false ? "SQLite WAL" : "SQLite Mem";
+        const walTag = IS_WASM_RUNTIME
+          ? "浏览器本地"
+          : (us.wal_enabled !== false ? "SQLite WAL" : "SQLite Mem");
         sqliteTextEl.textContent = `${walTag} · ${Number(us.habit_count || 0)} 习惯`;
         sqlitePillEl.title =
           `库路径: ${us.db_path || "--"} | 习惯: ${us.habit_count || 0} | 二元连贯: ${us.bigram_count || 0} | 自定义短语: ${us.custom_phrase_count || 0} | 反查生字本: ${us.notebook_count || 0}`;
@@ -3304,12 +3460,16 @@
 
       async function refreshUserStore() {
         try {
-          const resp = await fetch("/api/user_store");
-          if (!resp.ok) return;
-          const summary = await resp.json();
+          const summary = await transportRequest("/api/user_store", "GET");
           state.userStore = summary;
           renderHeader();
           renderCompanionPanel();
+          if (IS_WASM_RUNTIME) {
+            try {
+              const syncSnap = await transportRequest("/api/sync/export", "GET");
+              localStorage.setItem(WASM_SYNC_STORAGE_KEY, JSON.stringify(syncSnap));
+            } catch (_) {}
+          }
         } catch (err) {
           console.error("Failed refreshing /api/user_store:", err);
         }
@@ -3408,10 +3568,61 @@
         return { type: "char", ch };
       }
 
+      function cancelNeuralPoll() {
+        state.neuralPollToken += 1;
+        if (state.neuralPollTimer) {
+          clearTimeout(state.neuralPollTimer);
+          state.neuralPollTimer = null;
+        }
+      }
+
+      function scheduleNeuralPoll(targetRevision) {
+        cancelNeuralPoll();
+        if (!targetRevision) return;
+        const token = state.neuralPollToken;
+        let attempts = 0;
+
+        const pollOnce = async () => {
+          if (token !== state.neuralPollToken) return;
+          attempts += 1;
+          try {
+            const resp = await fetch("/api/poll_refined", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ after_revision: targetRevision })
+            });
+            if (token !== state.neuralPollToken) return;
+            if (resp.ok) {
+              const data = await resp.json();
+              if (token !== state.neuralPollToken) return;
+              if (data && data.ready && data.snapshot) {
+                const curRev = Number((state.snapshot && state.snapshot.revision) || 0);
+                if (Number(data.snapshot.revision || 0) >= curRev) {
+                  applySnapshot(data.snapshot, true);
+                }
+                return;
+              }
+            }
+          } catch (_) {
+            if (token !== state.neuralPollToken) return;
+          }
+          if (attempts < 60 && token === state.neuralPollToken) {
+            state.neuralPollTimer = setTimeout(pollOnce, attempts < 10 ? 15 : 30);
+          }
+        };
+
+        state.neuralPollTimer = setTimeout(pollOnce, 12);
+      }
+
       async function sendKeyAction(action) {
+        cancelNeuralPoll();
         try {
-          const snap = await enqueueApi("/api/key", "POST", action);
+          const useFast = Boolean(state.stats && state.stats.has_neural);
+          const snap = await enqueueApi(useFast ? "/api/key_fast" : "/api/key", "POST", action);
           applySnapshot(snap);
+          if (useFast && !IS_WASM_RUNTIME && snap && snap.neural_pending) {
+            scheduleNeuralPoll(snap.revision);
+          }
         } catch (err) {
           console.error("Key dispatch failed:", err);
         }
@@ -3442,6 +3653,7 @@
       }
 
       function stopAllTimers() {
+        cancelNeuralPoll();
         if (state.autoPlayTimer) {
           clearInterval(state.autoPlayTimer);
           state.autoPlayTimer = null;
@@ -3534,11 +3746,7 @@
           return;
         }
         try {
-          const res = await fetch("/api/lookup", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text })
-          }).then((r) => r.json());
+          const res = await transportRequest("/api/lookup", "POST", { text });
 
           state.lastLookupHint = res.hint || "";
           hintEl.textContent = res.hint || "(引擎词表未收录或尚在初始化)";
@@ -3608,9 +3816,11 @@
         }
         const ch = chars[state.scenStepIdx];
         state.scenStepIdx += 1;
-        const snap = await enqueueApi("/api/key", "POST", charToKeyAction(ch));
+        const isLastStep = state.scenStepIdx >= chars.length;
+        const stepEndpoint = IS_WASM_RUNTIME && !isLastStep ? "/api/key_fast" : "/api/key";
+        const snap = await enqueueApi(stepEndpoint, "POST", charToKeyAction(ch));
         applySnapshot(snap);
-        if (state.scenStepIdx >= chars.length) {
+        if (isLastStep) {
           stopAllTimers();
           return false;
         }
@@ -4032,9 +4242,11 @@
               return;
             }
             const ch = chars[pos++];
-            const s = await enqueueApi("/api/key", "POST", charToKeyAction(ch));
+            const isLast = pos >= chars.length;
+            const replayEndpoint = IS_WASM_RUNTIME && !isLast ? "/api/key_fast" : "/api/key";
+            const s = await enqueueApi(replayEndpoint, "POST", charToKeyAction(ch));
             applySnapshot(s);
-            if (pos >= chars.length) {
+            if (isLast) {
               stopAllTimers();
             }
           }, 120);

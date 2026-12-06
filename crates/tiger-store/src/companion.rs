@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tiger_types::CustomPhraseEntry;
 
@@ -50,38 +49,51 @@ impl CompanionInner {
 
     pub(crate) fn load_from_dir(data_dir: &Path) -> Self {
         let roots_path = data_dir.join("tiger_roots.tsv");
-        let roots = if roots_path.is_file() {
-            fs::read_to_string(&roots_path)
-                .map(|raw| parse_tiger_roots(&raw))
-                .unwrap_or_default()
+        let roots_raw = if roots_path.is_file() {
+            fs::read_to_string(&roots_path).unwrap_or_default()
         } else {
-            HashMap::new()
+            String::new()
         };
 
         let sym_path = data_dir.join("quick_symbols.tsv");
-        let quick_symbols = if sym_path.is_file() {
-            match fs::read_to_string(&sym_path) {
-                Ok(raw) => {
-                    let parsed = parse_quick_symbols(&raw);
-                    if parsed.is_empty() {
-                        default_quick_symbols()
-                    } else {
-                        parsed
-                    }
-                }
-                Err(_) => default_quick_symbols(),
-            }
+        let sym_raw = if sym_path.is_file() {
+            fs::read_to_string(&sym_path).unwrap_or_default()
         } else {
-            default_quick_symbols()
+            String::new()
         };
 
         let py_path = data_dir.join("pinyin_lookup.tsv");
-        let mut pinyin_entries = if py_path.is_file() {
-            fs::read_to_string(&py_path)
-                .map(|raw| parse_pinyin_lookup(&raw))
-                .unwrap_or_default()
+        let py_raw = if py_path.is_file() {
+            fs::read_to_string(&py_path).unwrap_or_default()
         } else {
+            String::new()
+        };
+
+        Self::from_strs(&roots_raw, &sym_raw, &py_raw)
+    }
+
+    pub(crate) fn from_strs(roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Self {
+        let roots = if roots_tsv.is_empty() {
+            HashMap::new()
+        } else {
+            parse_tiger_roots(roots_tsv)
+        };
+
+        let parsed_syms = if quick_symbols_tsv.is_empty() {
             Vec::new()
+        } else {
+            parse_quick_symbols(quick_symbols_tsv)
+        };
+        let quick_symbols = if parsed_syms.is_empty() {
+            default_quick_symbols()
+        } else {
+            parsed_syms
+        };
+
+        let mut pinyin_entries = if pinyin_tsv.is_empty() {
+            Vec::new()
+        } else {
+            parse_pinyin_lookup(pinyin_tsv)
         };
 
         // Ensure sorted by (pinyin ASC, weight DESC) for binary-search exact & prefix scans.
@@ -849,10 +861,7 @@ pub(crate) fn expand_macros_now(template: &str) -> String {
     if !template.contains('{') {
         return template.to_string();
     }
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let unix_secs = crate::now_unix_secs() as i64;
     expand_macros_at(template, unix_secs)
 }
 

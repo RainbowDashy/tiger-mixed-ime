@@ -41,13 +41,38 @@ tiger-mixed-ime/
 
 ## 快速运行
 
-```powershell
+```bash
 # 运行全工作区单元测试
 cargo test --release
 
-# 启动本地可视化实打与调参沙盒 (默认监听 http://127.0.0.1:4399)
+# 下载 demo site 默认模型组合：TGRLM04 (37.8 MB) + Tiger-Qwen-BPE-8L (28.8 MB)
+hf download p0ny/tiger-mixed-ime \
+  tiger-fivegram-trie35m.bin tiger-qwen-bpe-8l.tgrnn \
+  --local-dir data/
+
+# 启动本地可视化实打与调参沙盒 (默认监听 http://127.0.0.1:4399，自动优先挂载 TGRLM04 + Tiger-Qwen-BPE-8L)
 cargo run --release --bin tiger-sandbox
 ```
+
+> `tiger-sandbox` 也支持通过 `--fivegram <path>` / `--no-fivegram`、`--neural <path>` / `--no-neural`（或 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN`）覆盖默认模型。
+
+### Cloudflare Pages (`*.pages.dev`) 纯静态 WASM 部署
+
+Demo site 支持编译为纯静态 WebAssembly（Web Worker + SIMD128），零后端服务器直接部署到 Cloudflare Pages：
+
+```bash
+# 一键构建静态产物到 pages-dist/（自动拉取 TGRLM04 + Tiger-Qwen-BPE-8L 并切片至 < 25 MiB）
+bash tools/build_pages_site.sh
+
+# 通过 Wrangler 直接部署到 *.pages.dev
+npx wrangler pages deploy pages-dist --project-name tiger-mixed-ime
+```
+
+也可以在 Cloudflare Pages 控制台关联本 Git 仓库：
+- **Build command**: `bash tools/build_pages_site.sh`
+- **Build output directory**: `pages-dist`
+
+浏览器首次打开时会先用 `core.tigerdict` 秒开基础引擎，后台自动拉取并缓存 `TGRLM04`（`37.8 MB`）与 `Tiger-Qwen-BPE-8L`（`28.8 MB`）分片后热挂载；二次访问直接命中浏览器 Cache Storage。
 
 ## 基准评测
 

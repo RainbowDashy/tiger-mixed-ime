@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiger_core::{AsyncEngineHost, Engine};
+use tiger_core::{AsyncEngineHost, Engine, ModelSelection};
 use tiger_types::{
     CharCodeInfo, DecodeConfig, EngineStats, KeyAction, SessionSnapshot, UpsertPhraseRequest,
     UserStoreSummary, UserSyncSnapshot,
@@ -25,6 +25,20 @@ const DEFAULT_PORT: u16 = 4399;
 const MAX_HEADER_LINES: usize = 128;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Demo site default model priority: compact `TGRLM04` (37.79 MB) + `Tiger-Qwen-BPE-8L` (28.77 MB).
+const DEMO_FIVEGRAM_CANDIDATES: &[&str] = &[
+    "tiger-fivegram-trie35m.bin",
+    "tiger-fivegram-trie135m.bin",
+    "sentence-fivegram-mobile.bin",
+];
+const DEMO_NEURAL_CANDIDATES: &[&str] = &[
+    "tiger-qwen-bpe-8l.tgrnn",
+    "tiger-qwen3-0.6b-16l.tgrnn",
+    "tiger-qwen3-0.6b-28l.tgrnn",
+    "tiger-micro-6l.tgrnn",
+    "tiger-micro-4l.tgrnn",
+];
 
 struct AppState {
     host: Arc<AsyncEngineHost>,
@@ -178,11 +192,19 @@ struct CliArgs {
     port: u16,
     data_dir: Option<PathBuf>,
     user_dir: Option<PathBuf>,
+    fivegram_path: Option<PathBuf>,
+    no_fivegram: bool,
+    neural_path: Option<PathBuf>,
+    no_neural: bool,
     ipc_endpoint: Option<String>,
     no_ipc: bool,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
+    parse_cli_args_from(env::args().skip(1).collect())
+}
+
+fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
     let mut host = env::var("HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
     let mut port = match env::var("TIGER_PORT").or_else(|_| env::var("PORT")) {
         Ok(val) if !val.trim().is_empty() => val
@@ -199,10 +221,13 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let mut fivegram_path: Option<PathBuf> = None;
+    let mut no_fivegram = false;
+    let mut neural_path: Option<PathBuf> = None;
+    let mut no_neural = false;
     let mut ipc_endpoint: Option<String> = None;
     let mut no_ipc = false;
 
-    let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -242,6 +267,32 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             user_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--user-dir=") {
             user_dir = Some(PathBuf::from(val));
+        } else if arg == "--fivegram" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "Missing value after --fivegram".to_string())?;
+            fivegram_path = Some(PathBuf::from(val));
+            no_fivegram = false;
+        } else if let Some(val) = arg.strip_prefix("--fivegram=") {
+            fivegram_path = Some(PathBuf::from(val));
+            no_fivegram = false;
+        } else if arg == "--no-fivegram" {
+            no_fivegram = true;
+            fivegram_path = None;
+        } else if arg == "--neural" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "Missing value after --neural".to_string())?;
+            neural_path = Some(PathBuf::from(val));
+            no_neural = false;
+        } else if let Some(val) = arg.strip_prefix("--neural=") {
+            neural_path = Some(PathBuf::from(val));
+            no_neural = false;
+        } else if arg == "--no-neural" {
+            no_neural = true;
+            neural_path = None;
         } else if arg == "--ipc" {
             i += 1;
             let val = args
@@ -254,7 +305,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             no_ipc = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: tiger-mixed-ime-daemon [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--ipc <endpoint>] [--no-ipc]"
+                "Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--ipc <endpoint>] [--no-ipc]"
             );
             std::process::exit(0);
         }
@@ -266,6 +317,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         port,
         data_dir,
         user_dir,
+        fivegram_path,
+        no_fivegram,
+        neural_path,
+        no_neural,
         ipc_endpoint,
         no_ipc,
     })
@@ -1004,11 +1059,33 @@ fn main() {
             .display()
     );
 
-    let engine = match Engine::load_from_dir_with_user_dir(&data_dir, user_data_dir.as_deref()) {
+    let fg_selection = if cli.no_fivegram {
+        ModelSelection::Disabled
+    } else if let Some(ref p) = cli.fivegram_path {
+        ModelSelection::Path(p.as_path())
+    } else {
+        ModelSelection::Auto
+    };
+    let nn_selection = if cli.no_neural {
+        ModelSelection::Disabled
+    } else if let Some(ref p) = cli.neural_path {
+        ModelSelection::Path(p.as_path())
+    } else {
+        ModelSelection::Auto
+    };
+
+    let engine = match Engine::load_from_dir_with_options(
+        &data_dir,
+        user_data_dir.as_deref(),
+        fg_selection,
+        DEMO_FIVEGRAM_CANDIDATES,
+        nn_selection,
+        DEMO_NEURAL_CANDIDATES,
+    ) {
         Ok(eng) => eng,
         Err(err) => {
             eprintln!(
-                "[tiger-mixed-ime-daemon] Failed to load engine from {}: {err}",
+                "[tiger-sandbox] Failed to load engine from {}: {err}",
                 data_dir.display()
             );
             std::process::exit(1);
@@ -1028,9 +1105,19 @@ fn main() {
         })
         .unwrap_or(0);
 
+    let fg_label = stats
+        .fivegram_model
+        .as_deref()
+        .unwrap_or(if stats.has_fivegram { "ACTIVE" } else { "off (3-gram)" });
+    let nn_label = stats
+        .neural_model
+        .as_deref()
+        .unwrap_or(if stats.has_neural { "ACTIVE" } else { "off" });
+
     println!(
-        "[tiger-mixed-ime-daemon] Engine ready (5-gram: {}): {} Tiger chars ({} code entries), {} EN words, {} bigrams, {} trigrams, {} phrases ({} demo scenarios)",
-        if engine.has_fivegram() { "ACTIVE" } else { "off" },
+        "[tiger-sandbox] Engine ready (5-gram: {} | Stage-2 neural: {}): {} Tiger chars ({} code entries), {} EN words, {} bigrams, {} trigrams, {} phrases ({} demo scenarios)",
+        fg_label,
+        nn_label,
         stats.tiger_char_count,
         stats.tiger_code_entries,
         stats.en_word_count,
@@ -1039,6 +1126,12 @@ fn main() {
         stats.zh_phrase_count,
         scenario_count,
     );
+    if (!stats.has_fivegram && !cli.no_fivegram) || (!stats.has_neural && !cli.no_neural) {
+        println!(
+            "[tiger-sandbox] Tip: download demo default models (TGRLM04 + Tiger-Qwen-BPE-8L):\n  hf download p0ny/tiger-mixed-ime tiger-fivegram-trie35m.bin tiger-qwen-bpe-8l.tgrnn --local-dir {}",
+            data_dir.display()
+        );
+    }
 
     let bind_addr = format!("{}:{}", cli.host, cli.port);
     let listener = match TcpListener::bind(&bind_addr) {
@@ -1700,5 +1793,35 @@ columns:
         let commit_snap: SessionSnapshot = serde_json::from_slice(&r_commit.body).unwrap();
         assert!(!commit_snap.neural_pending);
         assert_eq!(commit_snap.committed.as_deref(), Some("仅"));
+    }
+
+    #[test]
+    fn demo_defaults_prefer_tgrlm04_and_qwen_bpe_8l_and_cli_overrides_parse() {
+        assert_eq!(DEMO_FIVEGRAM_CANDIDATES[0], "tiger-fivegram-trie35m.bin");
+        assert_eq!(DEMO_NEURAL_CANDIDATES[0], "tiger-qwen-bpe-8l.tgrnn");
+
+        let parsed = parse_cli_args_from(vec![
+            "--fivegram".into(),
+            "data/tiger-fivegram-trie35m.bin".into(),
+            "--neural=data/tiger-qwen-bpe-8l.tgrnn".into(),
+        ])
+        .expect("cli args should parse");
+        assert_eq!(
+            parsed.fivegram_path.as_deref(),
+            Some(Path::new("data/tiger-fivegram-trie35m.bin"))
+        );
+        assert!(!parsed.no_fivegram);
+        assert_eq!(
+            parsed.neural_path.as_deref(),
+            Some(Path::new("data/tiger-qwen-bpe-8l.tgrnn"))
+        );
+        assert!(!parsed.no_neural);
+
+        let disabled = parse_cli_args_from(vec!["--no-fivegram".into(), "--no-neural".into()])
+            .expect("disable flags should parse");
+        assert!(disabled.no_fivegram);
+        assert!(disabled.fivegram_path.is_none());
+        assert!(disabled.no_neural);
+        assert!(disabled.neural_path.is_none());
     }
 }
