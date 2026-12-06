@@ -359,7 +359,7 @@ impl Args {
 fn print_usage() {
     eprintln!(
         "\
-sentence-bench — Sentence-Level Benchmark for Tiger Mixed IME
+sentence-bench — Sentence-Level Benchmark for tiger-mixed-ime
 
 USAGE:
   cargo run --release --bin sentence-bench -- [OPTIONS]
@@ -980,7 +980,7 @@ fn evaluate_against_alternatives(
 }
 
 fn print_human(r: &SentenceBenchReport, show_errors: usize) {
-    println!("=== Tiger Mixed IME Sentence-Level Benchmark ===");
+    println!("=== tiger-mixed-ime Sentence-Level Benchmark ===");
     println!(
         "Corpus       : {} (evaluated {}/{}, skipped OOV: {})",
         r.corpus, r.evaluated, r.total_loaded, r.skipped_oov

@@ -38,7 +38,7 @@ struct ParsedSnapshot {
     std::vector<CandidateItem> candidates;
 };
 
-/// Parsed `Pong` response from `tiger-daemon`.
+/// Parsed `Pong` response from `tiger-mixed-ime-daemon`.
 struct PongInfo {
     uint32_t protocol_version = 0;
     bool has_fivegram = false;
@@ -101,7 +101,7 @@ struct KeyAction {
 };
 
 /// Resolves the default Unix domain socket path:
-/// `$XDG_RUNTIME_DIR/tiger-ime.sock` (fallback `/tmp/tiger-ime.sock`).
+/// `$XDG_RUNTIME_DIR/tiger-mixed-ime.sock` (fallback `/tmp/tiger-mixed-ime.sock`).
 std::string default_socket_path();
 
 /// Escapes a UTF-8 string for inclusion inside JSON double quotes (without surrounding quotes).
@@ -134,7 +134,7 @@ bool parse_snapshot_response(const std::string& json_str,
 bool write_frame_fd(int fd, const std::string& payload, std::string* error = nullptr);
 bool read_frame_fd(int fd, std::string& out_payload, std::string* error = nullptr);
 
-/// Synchronous POSIX Unix domain socket IPC client for `tiger-daemon`.
+/// Synchronous POSIX Unix domain socket IPC client for `tiger-mixed-ime-daemon`.
 /// Zero external dependencies beyond POSIX sockets and C++17 stdlib.
 class IpcClient {
 public:

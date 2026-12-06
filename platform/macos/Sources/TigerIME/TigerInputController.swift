@@ -17,7 +17,7 @@ private final class SessionToken: @unchecked Sendable {
     }
 }
 
-/// Native macOS `IMKInputController` for Tiger Mixed IME.
+/// Native macOS `IMKInputController` for `tiger-mixed-ime`.
 @MainActor
 @objc(TigerInputController)
 final class TigerInputController: IMKInputController {

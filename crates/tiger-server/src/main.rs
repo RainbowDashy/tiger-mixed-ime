@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ipc_server;
 
@@ -177,6 +178,7 @@ struct CliArgs {
     host: String,
     port: u16,
     data_dir: Option<PathBuf>,
+    user_dir: Option<PathBuf>,
     ipc_endpoint: Option<String>,
     no_ipc: bool,
 }
@@ -191,6 +193,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         _ => DEFAULT_PORT,
     };
     let mut data_dir = env::var("TIGER_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut user_dir = env::var("TIGER_USER_DATA_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
@@ -229,6 +235,14 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             data_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
             data_dir = Some(PathBuf::from(val));
+        } else if arg == "--user-dir" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "Missing value after --user-dir".to_string())?;
+            user_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--user-dir=") {
+            user_dir = Some(PathBuf::from(val));
         } else if arg == "--ipc" {
             i += 1;
             let val = args
@@ -241,7 +255,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             no_ipc = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: tiger-server [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--ipc <endpoint>] [--no-ipc]"
+                "Usage: tiger-mixed-ime-daemon [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--ipc <endpoint>] [--no-ipc]"
             );
             std::process::exit(0);
         }
@@ -252,9 +266,75 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         host,
         port,
         data_dir,
+        user_dir,
         ipc_endpoint,
         no_ipc,
     })
+}
+
+/// Resolve the writable per-user data directory (`user_habits.db`, optional `models/`).
+///
+/// On Windows, defaults to `%LOCALAPPDATA%\tiger-mixed-ime` so `Program Files\tiger-mixed-ime\data`
+/// can remain read-only. On Unix, uses `--user-dir` / `TIGER_USER_DATA_DIR` when provided, and
+/// falls back to `$XDG_DATA_HOME/tiger-mixed-ime` (`~/.local/share/tiger-mixed-ime`) if `data_dir`
+/// is not writable (e.g. system-wide `/usr/share/tiger-mixed-ime`).
+fn locate_user_data_dir(explicit: Option<PathBuf>, data_dir: &Path) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir);
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("tiger-mixed-ime"));
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        if is_dir_writable(data_dir) {
+            return None;
+        }
+        if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("tiger-mixed-ime"));
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".local")
+                        .join("share")
+                        .join("tiger-mixed-ime"),
+                );
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".tiger-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn locate_data_dir(explicit: Option<PathBuf>) -> PathBuf {
@@ -909,22 +989,27 @@ fn main() {
     let cli = match parse_cli_args() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("[tiger-server] Argument error: {err}");
+            eprintln!("[tiger-mixed-ime-daemon] Argument error: {err}");
             std::process::exit(2);
         }
     };
 
     let data_dir = locate_data_dir(cli.data_dir);
+    let user_data_dir = locate_user_data_dir(cli.user_dir, &data_dir);
     println!(
-        "[tiger-server] Loading Tiger + English mixed engine from data dir: {}",
-        data_dir.display()
+        "[tiger-mixed-ime-daemon] Loading tiger-mixed-ime engine from data dir: {} (user dir: {})",
+        data_dir.display(),
+        user_data_dir
+            .as_deref()
+            .unwrap_or(&data_dir)
+            .display()
     );
 
-    let engine = match Engine::load_from_dir(&data_dir) {
+    let engine = match Engine::load_from_dir_with_user_dir(&data_dir, user_data_dir.as_deref()) {
         Ok(eng) => eng,
         Err(err) => {
             eprintln!(
-                "[tiger-server] Failed to load engine from {}: {err}",
+                "[tiger-mixed-ime-daemon] Failed to load engine from {}: {err}",
                 data_dir.display()
             );
             std::process::exit(1);
@@ -945,7 +1030,7 @@ fn main() {
         .unwrap_or(0);
 
     println!(
-        "[tiger-server] Engine ready (TCSKNM03 5-gram: {}): {} Tiger chars ({} code entries), {} EN words, {} bigrams, {} trigrams, {} phrases ({} demo scenarios)",
+        "[tiger-mixed-ime-daemon] Engine ready (5-gram: {}): {} Tiger chars ({} code entries), {} EN words, {} bigrams, {} trigrams, {} phrases ({} demo scenarios)",
         if engine.has_fivegram() { "ACTIVE" } else { "off" },
         stats.tiger_char_count,
         stats.tiger_code_entries,
@@ -960,7 +1045,7 @@ fn main() {
     let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("[tiger-server] Failed to bind http://{bind_addr}: {err}");
+            eprintln!("[tiger-mixed-ime-daemon] Failed to bind http://{bind_addr}: {err}");
             std::process::exit(1);
         }
     };
@@ -969,7 +1054,7 @@ fn main() {
     let sandbox_session_id = host.create_session(None, DecodeConfig::default());
 
     let _ipc_handle = if cli.no_ipc {
-        println!("[tiger-server] IPC listener disabled (--no-ipc)");
+        println!("[tiger-mixed-ime-daemon] IPC listener disabled (--no-ipc)");
         None
     } else {
         let ipc_endpoint = cli
@@ -977,12 +1062,12 @@ fn main() {
             .unwrap_or_else(tiger_ipc::default_ipc_endpoint);
         match ipc_server::spawn_ipc_listener(ipc_endpoint.clone(), Arc::clone(&host)) {
             Ok(handle) => {
-                println!("[tiger-server] IPC daemon listening on {ipc_endpoint}");
+                println!("[tiger-mixed-ime-daemon] IPC daemon listening on {ipc_endpoint}");
                 Some(handle)
             }
             Err(err) => {
                 eprintln!(
-                    "[tiger-server] Warning: failed to bind IPC listener on {ipc_endpoint}: {err} (continuing with HTTP sandbox only)"
+                    "[tiger-mixed-ime-daemon] Warning: failed to bind IPC listener on {ipc_endpoint}: {err} (continuing with HTTP sandbox only)"
                 );
                 None
             }
@@ -996,7 +1081,7 @@ fn main() {
         static_index_candidates: build_static_index_candidates(),
     });
 
-    println!("[tiger-server] Listening on http://{bind_addr}");
+    println!("[tiger-mixed-ime-daemon] Listening on http://{bind_addr}");
 
     for incoming in listener.incoming() {
         match incoming {
@@ -1005,7 +1090,7 @@ fn main() {
                 thread::spawn(move || handle_client(stream, state_clone));
             }
             Err(err) => {
-                eprintln!("[tiger-server] Connection accept error: {err}");
+                eprintln!("[tiger-mixed-ime-daemon] Connection accept error: {err}");
             }
         }
     }

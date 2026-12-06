@@ -229,7 +229,7 @@ pub fn spawn_ipc_listener(
             if let Err(err) =
                 server.serve_forever(move |req| dispatch_async_ipc_request(&host, req))
             {
-                eprintln!("[tiger-server] IPC listener on {endpoint} stopped: {err}");
+                eprintln!("[tiger-mixed-ime-daemon] IPC listener on {endpoint} stopped: {err}");
             }
         })
         .map_err(|e| format!("Failed to spawn IPC listener thread: {e}"))

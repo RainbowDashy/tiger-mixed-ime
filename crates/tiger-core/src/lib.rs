@@ -14,7 +14,7 @@ pub mod pool;
 mod session;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use compiled::CompiledStats;
 pub use decoder::{WaterfallCaseDiag, WaterfallStage};
@@ -48,6 +48,20 @@ impl Engine {
     /// `tiger.dict.yaml`), English lexicon (`en_lexicon.tsv`), and Chinese hybrid LM (`zh_lm.tsv`)
     /// from `data_dir`.
     pub fn load_from_dir(data_dir: &Path) -> Result<Self, String> {
+        Self::load_from_dir_with_user_dir(data_dir, None)
+    }
+
+    /// Load read-only dictionary/LM assets from `data_dir` while storing writable per-user data
+    /// (`user_habits.db`) and checking optional user-installed models in `user_dir` (when provided).
+    ///
+    /// Model auto-discovery (when `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` are unset) searches
+    /// `<user_dir>/models/`, `<user_dir>/`, and finally `<data_dir>/`, allowing users to drop
+    /// optional `.bin` / `.tgrnn` models into `%LOCALAPPDATA%\tiger-mixed-ime\models\` without
+    /// writing into `Program Files`.
+    pub fn load_from_dir_with_user_dir(
+        data_dir: &Path,
+        user_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let compiled_path = data_dir.join("core.tigerdict");
         let (dict, lexicon, mut lm) = if compiled_path.is_file() {
             match compiled::load_compiled(&compiled_path) {
@@ -58,6 +72,8 @@ impl Engine {
             Self::load_text_assets(data_dir)?
         };
 
+        let model_dirs = build_model_search_dirs(data_dir, user_dir);
+
         if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
             let fg_path = Path::new(fg_env.trim());
             if fg_path.is_file() {
@@ -65,16 +81,18 @@ impl Engine {
                 lm.set_fivegram(fg);
             }
         } else {
-            for fname in [
-                "tiger-fivegram-trie135m.bin",
-                "tiger-fivegram-trie35m.bin",
-                "sentence-fivegram-mobile.bin",
-            ] {
-                let candidate = data_dir.join(fname);
-                if candidate.is_file() {
-                    let fg = FivegramLm::load(&candidate)?;
-                    lm.set_fivegram(fg);
-                    break;
+            'fg_search: for dir in &model_dirs {
+                for fname in [
+                    "tiger-fivegram-trie135m.bin",
+                    "tiger-fivegram-trie35m.bin",
+                    "sentence-fivegram-mobile.bin",
+                ] {
+                    let candidate = dir.join(fname);
+                    if candidate.is_file() {
+                        let fg = FivegramLm::load(&candidate)?;
+                        lm.set_fivegram(fg);
+                        break 'fg_search;
+                    }
                 }
             }
         }
@@ -93,16 +111,19 @@ impl Engine {
             }
         } else {
             let mut found = None;
-            for fname in [
-                "tiger-qwen-bpe-8l.tgrnn",
-                "tiger-qwen3-0.6b-16l.tgrnn",
-                "tiger-qwen3-0.6b-28l.tgrnn",
-                "tiger-micro-4l.tgrnn",
-            ] {
-                let candidate = data_dir.join(fname);
-                if candidate.is_file() {
-                    found = Some(TinyTransformerLm::load(&candidate)?);
-                    break;
+            'nn_search: for dir in &model_dirs {
+                for fname in [
+                    "tiger-qwen-bpe-8l.tgrnn",
+                    "tiger-qwen3-0.6b-16l.tgrnn",
+                    "tiger-qwen3-0.6b-28l.tgrnn",
+                    "tiger-micro-6l.tgrnn",
+                    "tiger-micro-4l.tgrnn",
+                ] {
+                    let candidate = dir.join(fname);
+                    if candidate.is_file() {
+                        found = Some(TinyTransformerLm::load(&candidate)?);
+                        break 'nn_search;
+                    }
                 }
             }
             found
@@ -137,7 +158,13 @@ impl Engine {
         }
 
         let companion = Arc::new(CompanionAssets::load_from_dir(data_dir));
-        let db_path = data_dir.join("user_habits.db");
+        let db_path = match user_dir {
+            Some(udir) => {
+                let _ = fs::create_dir_all(udir);
+                udir.join("user_habits.db")
+            }
+            None => data_dir.join("user_habits.db"),
+        };
         let store = Arc::new(
             UserStore::open(&db_path)
                 .or_else(|_| UserStore::open_in_memory())?,
@@ -1640,4 +1667,61 @@ W\t乙丙丁\t18.0\n\
         assert_eq!(diag.stage1_rank, Some(2));
         assert!(diag.score_deficit.is_some_and(|d| d > 0.5));
     }
+
+    #[test]
+    fn test_model_search_dirs_and_user_dir_habits_isolation() {
+        let data_dir = Path::new("/opt/tiger-mixed-ime/data");
+        let user_dir = Path::new("/home/alice/.local/share/tiger-mixed-ime");
+        assert_eq!(
+            build_model_search_dirs(data_dir, Some(user_dir)),
+            vec![
+                user_dir.join("models"),
+                user_dir.to_path_buf(),
+                data_dir.to_path_buf(),
+            ]
+        );
+        assert_eq!(
+            build_model_search_dirs(data_dir, None),
+            vec![data_dir.to_path_buf()]
+        );
+
+        let pid = std::process::id();
+        let tmp_root = std::env::temp_dir().join(format!("tiger-user-dir-test-{pid}"));
+        let tmp_data = tmp_root.join("data");
+        let tmp_user = tmp_root.join("user");
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&tmp_data).expect("create tmp_data");
+        fs::write(
+            tmp_data.join("tigress.dict.yaml"),
+            "...\n我\t2302420\tt\ttu\n",
+        )
+        .expect("write dict");
+        fs::write(tmp_data.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").expect("write en");
+        fs::write(tmp_data.join("zh_lm.tsv"), "U\t我\t-4.7\n").expect("write lm");
+
+        let _engine =
+            Engine::load_from_dir_with_user_dir(&tmp_data, Some(&tmp_user)).expect("load engine");
+        assert!(
+            tmp_user.join("user_habits.db").is_file(),
+            "user_habits.db should be created in user_dir"
+        );
+        assert!(
+            !tmp_data.join("user_habits.db").exists(),
+            "read-only data_dir must not receive user_habits.db when user_dir is set"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+}
+
+fn build_model_search_dirs(data_dir: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    if let Some(udir) = user_dir {
+        dirs.push(udir.join("models"));
+        if udir != data_dir {
+            dirs.push(udir.to_path_buf());
+        }
+    }
+    dirs.push(data_dir.to_path_buf());
+    dirs
 }

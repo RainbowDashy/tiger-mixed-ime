@@ -49,18 +49,18 @@ private func bootTigerIME() {
         TigerEngineRuntime.shared.engine = engine
         if let stats = try? engine.getStats() {
             fputs(
-                "[TigerIME] Loaded engine from \(dataDir) (chars=\(stats.tigerCharCount), en=\(stats.enWordCount), phrases=\(stats.zhPhraseCount))\n",
+                "[tiger-mixed-ime] Loaded engine from \(dataDir) (chars=\(stats.tigerCharCount), en=\(stats.enWordCount), phrases=\(stats.zhPhraseCount))\n",
                 stderr
             )
         }
     } catch {
-        fputs("[TigerIME] Engine init error: \(error.localizedDescription)\n", stderr)
+        fputs("[tiger-mixed-ime] Engine init error: \(error.localizedDescription)\n", stderr)
     }
 
     let connectionName = (Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String)
-        ?? "TigerIME_Connection"
+        ?? "tiger-mixed-ime_Connection"
     let bundleId = Bundle.main.bundleIdentifier
-        ?? "com.tigerime.inputmethod.TigerIME"
+        ?? "io.github.tiger-mixed-ime.inputmethod"
 
     // Keep IMKServer alive for the lifetime of the input method process.
     let server = IMKServer(name: connectionName, bundleIdentifier: bundleId)

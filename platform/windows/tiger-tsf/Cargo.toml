@@ -3,7 +3,7 @@ name = "tiger-tsf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust Windows Text Services Framework (TSF) COM DLL for Tiger Mixed IME"
+description = "Pure-Rust Windows Text Services Framework (TSF) COM DLL for tiger-mixed-ime"
 
 [lib]
 name = "tiger_tsf"

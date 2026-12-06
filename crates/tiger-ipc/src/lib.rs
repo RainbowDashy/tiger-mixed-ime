@@ -1,5 +1,5 @@
 //! Cross-platform 4-byte length-prefixed JSON IPC protocol and transport
-//! between thin OS IME shells (Windows TSF / Linux fcitx5 / macOS IMK) and `tiger-daemon`.
+//! between thin OS IME shells (Windows TSF / Linux fcitx5 / macOS IMK) and `tiger-mixed-ime-daemon`.
 
 pub mod framing;
 pub mod transport;
@@ -15,7 +15,7 @@ pub use transport::{default_ipc_endpoint, IpcClient, IpcServer};
 /// Protocol version spoken by `tiger-ipc`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Request sent from an OS IME shell to `tiger-daemon`.
+/// Request sent from an OS IME shell to `tiger-mixed-ime-daemon`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -67,7 +67,7 @@ pub enum IpcRequest {
     },
 }
 
-/// Response returned from `tiger-daemon` to an OS IME shell.
+/// Response returned from `tiger-mixed-ime-daemon` to an OS IME shell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {

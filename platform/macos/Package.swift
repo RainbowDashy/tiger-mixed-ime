@@ -7,13 +7,13 @@ let repoRoot = "/" + packageDir.dropLast(2).joined(separator: "/")
 let rustReleaseDir = "\(repoRoot)/target/release"
 
 let package = Package(
-    name: "TigerIME",
+    name: "tiger-mixed-ime",
     platforms: [
         .macOS(.v14),
     ],
     products: [
         .executable(
-            name: "TigerIME",
+            name: "tiger-mixed-ime",
             targets: ["TigerIME"]
         ),
     ],

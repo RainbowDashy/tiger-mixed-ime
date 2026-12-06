@@ -3,7 +3,7 @@ name = "tiger-candwin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Non-activating Win32/Direct2D candidate popup and standalone preview helper for Tiger Mixed IME"
+description = "Non-activating Win32/Direct2D candidate popup and standalone preview helper for tiger-mixed-ime"
 
 [lib]
 name = "tiger_candwin"

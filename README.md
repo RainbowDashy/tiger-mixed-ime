@@ -1,4 +1,4 @@
-# Tiger Mixed IME (`tiger-mixed-ime`)
+# `tiger-mixed-ime`
 
 跨平台「虎码二三四码 + 英文混输」整句输入引擎与可视化调参沙盒（Windows First，纯安全 Rust `#![forbid(unsafe_code)]` 核心）。
 
@@ -33,7 +33,7 @@ tiger-mixed-ime/
 │   ├── tiger-core/     # 虎码分层字典、TGRLM04/TCSKNM03 五阶与 TGRNN02/TGRNN01 神经重排、束搜索、状态机与 AsyncEngineHost
 │   ├── tiger-ipc/      # 面向跨平台输入法外壳的 JSON IPC 协议与传输层（含 ProcessKeyFast / PollRefined）
 │   ├── tiger-ffi/      # 面向 Windows TSF / macOS IMK / fcitx5 的 C ABI 封装（include/tiger_ffi.h）
-│   └── tiger-server/   # 本地零外部框架 HTTP 服务与单文件可视化实打调参沙盒 UI
+│   └── tiger-server/   # 后台守护进程（`tiger-mixed-ime-daemon`）：本地零外部框架 HTTP 沙盒与 IPC 服务
 ├── data/               # 虎码词表、英文技术词库、三阶/词凝聚度基线、拆根与反查表
 ├── docs/               # DESIGN.md（架构规范）、METHODOLOGY.md（解码方法论）、TRAINING.md（训练手册）、COLAB.md
 └── tools/              # 语料构建、评测拉取与 Colab 训练脚本

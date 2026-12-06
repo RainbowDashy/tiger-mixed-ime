@@ -1,4 +1,4 @@
-//! Visual theme definitions for the Tiger Mixed IME candidate window.
+//! Visual theme definitions for the `tiger-mixed-ime` candidate window.
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;

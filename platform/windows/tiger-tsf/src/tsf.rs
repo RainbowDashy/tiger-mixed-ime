@@ -179,7 +179,7 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
             st.bridge.process_key(action, false)
         };
 
-        // Graceful passthrough if tiger-daemon is not running.
+        // Graceful passthrough if tiger-mixed-ime-daemon is not running.
         let Some(snapshot) = snapshot else {
             return Ok(FALSE);
         };
@@ -358,7 +358,7 @@ fn compose_preedit_text(snapshot: &SessionSnapshot) -> String {
 }
 
 /// Detect the current host executable basename (e.g. `Code.exe`, `WindowsTerminal.exe`)
-/// so `tiger-daemon` can apply per-app language profiles.
+/// so `tiger-mixed-ime-daemon` can apply per-app language profiles.
 fn current_host_exe_name() -> Option<String> {
     let mut buf = [0u16; 260];
     let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;

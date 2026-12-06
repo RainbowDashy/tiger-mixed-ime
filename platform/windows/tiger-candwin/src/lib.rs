@@ -1,4 +1,4 @@
-//! Non-activating Win32/Direct2D candidate popup for Tiger Mixed IME.
+//! Non-activating Win32/Direct2D candidate popup for `tiger-mixed-ime`.
 
 pub mod layout;
 pub mod popup;
@@ -119,5 +119,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
         config: DecodeConfig::default(),
         page_index: 0,
         total_pages: 1,
+        revision: 0,
+        neural_pending: false,
     }
 }

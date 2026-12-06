@@ -29,9 +29,9 @@ static TigerEngineHandle *sharedEngine(void) {
         NSString *dir = resolveDataDir();
         gEngine = tiger_engine_new([dir UTF8String]);
         if (gEngine == NULL) {
-            NSLog(@"[TigerIME] Failed to load engine from %@", dir);
+            NSLog(@"[tiger-mixed-ime] Failed to load engine from %@", dir);
         } else {
-            NSLog(@"[TigerIME] Loaded engine from %@", dir);
+            NSLog(@"[tiger-mixed-ime] Loaded engine from %@", dir);
         }
     });
     return gEngine;
@@ -464,13 +464,13 @@ static NSString *jsonEscape(NSString *str) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"io.github.tigermixed.inputmethod.TigerIME";
+        NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"io.github.tiger-mixed-ime.inputmethod";
         NSString *connName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"InputMethodConnectionName"]
-                             ?: @"TigerIME_Connection";
+                             ?: @"tiger-mixed-ime_Connection";
         (void)sharedEngine();
         IMKServer *server = [[IMKServer alloc] initWithName:connName bundleIdentifier:bundleId];
         if (server == nil) {
-            NSLog(@"[TigerIME] Failed to create IMKServer (%@ / %@)", connName, bundleId);
+            NSLog(@"[tiger-mixed-ime] Failed to create IMKServer (%@ / %@)", connName, bundleId);
             return 1;
         }
         [[NSApplication sharedApplication] run];

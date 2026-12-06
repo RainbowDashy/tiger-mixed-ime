@@ -11,7 +11,7 @@ Usage: ./uninstall.sh [--user | --system] [--remove-service]
 Options:
   --user            Uninstall from ~/.local (default)
   --system          Uninstall from /usr (uses sudo if not root)
-  --remove-service  Also stop, disable, and remove ~/.config/systemd/user/tiger-daemon.service
+  --remove-service  Also stop, disable, and remove ~/.config/systemd/user/tiger-mixed-ime-daemon.service
   -h, --help        Show this help message
 EOF
 }
@@ -56,7 +56,7 @@ fi
 
 echo "==> Removing Fcitx5 addon files from ${PREFIX}"
 for libdir in lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu; do
-    SO_PATH="${PREFIX}/${libdir}/fcitx5/tiger-mixed.so"
+    SO_PATH="${PREFIX}/${libdir}/fcitx5/tiger-mixed-ime.so"
     if [[ -e "${SO_PATH}" ]]; then
         echo "  removing ${SO_PATH}"
         "${RM_CMD[@]}" "${SO_PATH}"
@@ -64,8 +64,8 @@ for libdir in lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu; do
 done
 
 for conf in \
-    "${PREFIX}/share/fcitx5/addon/tiger-mixed-addon.conf" \
-    "${PREFIX}/share/fcitx5/inputmethod/tiger-mixed.conf"; do
+    "${PREFIX}/share/fcitx5/addon/tiger-mixed-ime-addon.conf" \
+    "${PREFIX}/share/fcitx5/inputmethod/tiger-mixed-ime.conf"; do
     if [[ -e "${conf}" ]]; then
         echo "  removing ${conf}"
         "${RM_CMD[@]}" "${conf}"
@@ -73,9 +73,9 @@ for conf in \
 done
 
 if [[ "${REMOVE_SERVICE}" -eq 1 ]]; then
-    UNIT_PATH="${HOME}/.config/systemd/user/tiger-daemon.service"
+    UNIT_PATH="${HOME}/.config/systemd/user/tiger-mixed-ime-daemon.service"
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user disable --now tiger-daemon.service 2>/dev/null || true
+        systemctl --user disable --now tiger-mixed-ime-daemon.service 2>/dev/null || true
     fi
     if [[ -e "${UNIT_PATH}" ]]; then
         echo "  removing ${UNIT_PATH}"

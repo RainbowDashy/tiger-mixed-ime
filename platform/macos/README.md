@@ -1,4 +1,4 @@
-# Tiger Mixed IME — macOS Native InputMethodKit Shell
+# tiger-mixed-ime — macOS Native InputMethodKit Shell
 
 Native Swift 6 `InputMethodKit` input method bundle for macOS 14+ powered by the Rust `tiger-ffi` static engine (`libtiger_ffi.a`).
 
@@ -29,24 +29,24 @@ swift build --package-path platform/macos
 1. Copy the built bundle to your user Input Methods folder:
    ```bash
    mkdir -p "$HOME/Library/Input Methods"
-   rm -rf "$HOME/Library/Input Methods/TigerIME.app"
-   cp -R platform/macos/dist/TigerIME.app "$HOME/Library/Input Methods/TigerIME.app"
+   rm -rf "$HOME/Library/Input Methods/tiger-mixed-ime.app"
+   cp -R platform/macos/dist/tiger-mixed-ime.app "$HOME/Library/Input Methods/tiger-mixed-ime.app"
    ```
 2. Log out and log back in once so macOS registers the new `InputMethodKit` bundle.
 3. Open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit...**.
-4. Click **+**, choose **Chinese, Simplified**, and add **Tiger Mixed IME**.
+4. Click **+**, choose **Chinese, Simplified**, and add **tiger-mixed-ime**.
 
 ## Debugging
 
 - **Reload after rebuilding**:
   ```bash
-  cp -R platform/macos/dist/TigerIME.app "$HOME/Library/Input Methods/TigerIME.app"
-  killall TigerIME 2>/dev/null || true
+  cp -R platform/macos/dist/tiger-mixed-ime.app "$HOME/Library/Input Methods/tiger-mixed-ime.app"
+  killall tiger-mixed-ime 2>/dev/null || true
   ```
-  macOS automatically relaunches `TigerIME` the next time you switch to it.
+  macOS automatically relaunches `tiger-mixed-ime` the next time you switch to it.
 - **Override data directory**:
   Set `TIGER_DATA_DIR=/path/to/data` when running the binary directly for local testing.
 - **Inspect logs**:
   ```bash
-  log stream --predicate 'process == "TigerIME"' --level debug
+  log stream --predicate 'process == "tiger-mixed-ime"' --level debug
   ```

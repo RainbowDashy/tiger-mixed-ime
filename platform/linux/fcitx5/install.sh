@@ -13,7 +13,7 @@ Usage: ./install.sh [--user | --system] [--no-service]
 Options:
   --user         Install Fcitx5 addon to ~/.local (default, no root required)
   --system       Install Fcitx5 addon to /usr (uses sudo if not root)
-  --no-service   Skip installing ~/.config/systemd/user/tiger-daemon.service
+  --no-service   Skip installing ~/.config/systemd/user/tiger-mixed-ime-daemon.service
   -h, --help     Show this help message
 EOF
 }
@@ -50,16 +50,16 @@ else
     PREFIX="${HOME}/.local"
 fi
 
-echo "==> Configuring fcitx5-tiger-mixed (prefix=${PREFIX})"
+echo "==> Configuring fcitx5-tiger-mixed-ime (prefix=${PREFIX})"
 cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
     -DBUILD_TESTING=OFF
 
-echo "==> Building fcitx5-tiger-mixed"
+echo "==> Building fcitx5-tiger-mixed-ime"
 cmake --build "${BUILD_DIR}" --parallel
 
-echo "==> Installing fcitx5-tiger-mixed to ${PREFIX}"
+echo "==> Installing fcitx5-tiger-mixed-ime to ${PREFIX}"
 if [[ "${MODE}" == "system" && "${EUID}" -ne 0 ]]; then
     sudo cmake --install "${BUILD_DIR}"
 else
@@ -69,12 +69,12 @@ fi
 if [[ "${INSTALL_SERVICE}" -eq 1 ]]; then
     UNIT_DIR="${HOME}/.config/systemd/user"
     mkdir -p "${UNIT_DIR}"
-    cp "${SCRIPT_DIR}/systemd/tiger-daemon.service" "${UNIT_DIR}/tiger-daemon.service"
-    echo "==> Installed systemd user unit: ${UNIT_DIR}/tiger-daemon.service"
+    cp "${SCRIPT_DIR}/systemd/tiger-mixed-ime-daemon.service" "${UNIT_DIR}/tiger-mixed-ime-daemon.service"
+    echo "==> Installed systemd user unit: ${UNIT_DIR}/tiger-mixed-ime-daemon.service"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user daemon-reload || true
         echo "    Enable & start daemon with:"
-        echo "      systemctl --user enable --now tiger-daemon.service"
+        echo "      systemctl --user enable --now tiger-mixed-ime-daemon.service"
     fi
 fi
 
@@ -82,11 +82,11 @@ cat <<EOF
 
 Installation complete!
 Next steps:
-  1. Ensure 'tiger-daemon' is built and installed (e.g. ~/.local/bin/tiger-daemon):
-       cargo build --release -p tiger-daemon
-       install -Dm755 target/release/tiger-daemon ~/.local/bin/tiger-daemon
+  1. Ensure 'tiger-mixed-ime-daemon' is built and installed (e.g. ~/.local/bin/tiger-mixed-ime-daemon):
+       cargo build --release --bin tiger-mixed-ime-daemon
+       install -Dm755 target/release/tiger-mixed-ime-daemon ~/.local/bin/tiger-mixed-ime-daemon
   2. Start the daemon:
-       systemctl --user enable --now tiger-daemon.service
-  3. Restart Fcitx5 and add "Tiger Mixed (虎码混输)" in fcitx5-configtool:
+       systemctl --user enable --now tiger-mixed-ime-daemon.service
+  3. Restart Fcitx5 and add "tiger-mixed-ime" in fcitx5-configtool:
        fcitx5 -r -d
 EOF

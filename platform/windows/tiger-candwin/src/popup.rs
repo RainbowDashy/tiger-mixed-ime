@@ -541,7 +541,7 @@ mod imp {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                     CLASS_NAME,
-                    w!("Tiger Mixed IME"),
+                    w!("tiger-mixed-ime"),
                     WS_POPUP,
                     0,
                     0,

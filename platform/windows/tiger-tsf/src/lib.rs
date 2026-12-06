@@ -1,4 +1,4 @@
-//! Pure-Rust Windows Text Services Framework (TSF) COM DLL for Tiger Mixed IME.
+//! Pure-Rust Windows Text Services Framework (TSF) COM DLL for `tiger-mixed-ime`.
 
 pub mod client;
 pub mod guid;
@@ -12,16 +12,16 @@ mod com_dll {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
-    use windows::core::{implement, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
+    use windows::core::{implement, s, w, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, HMODULE,
-        S_FALSE, S_OK, TRUE,
+        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, FreeLibrary,
+        HMODULE, S_FALSE, S_OK, TRUE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, IClassFactory_Impl,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -35,8 +35,8 @@ mod com_dll {
     };
 
     use crate::guid::{
-        CLSID_TIGER_TEXT_SERVICE, CLSID_TIGER_TEXT_SERVICE_STR, GUID_PROFILE_TIGER_ZH_CN,
-        LANGID_ZH_CN, SERVICE_DISPLAY_NAME,
+        layout_or_tip_descriptor, CLSID_TIGER_TEXT_SERVICE, CLSID_TIGER_TEXT_SERVICE_STR,
+        GUID_PROFILE_TIGER_ZH_CN, LANGID_ZH_CN, SERVICE_DISPLAY_NAME,
     };
     use crate::tsf::TigerTextService;
 
@@ -281,10 +281,17 @@ mod com_dll {
                 &CLSID_TIGER_TEXT_SERVICE,
             )?;
         }
+
+        // Best-effort enablement in the active user's language bar so `Win + Space`
+        // immediately lists `tiger-mixed-ime` without manual Windows Settings steps.
+        let _ = call_install_layout_or_tip(0);
         Ok(())
     }
 
     unsafe fn unregister_tsf_profile_and_categories() -> Result<()> {
+        const ILOT_UNINSTALL: u32 = 0x0000_0001;
+        let _ = call_install_layout_or_tip(ILOT_UNINSTALL);
+
         if let Ok(cat_mgr) =
             CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
         {
@@ -310,5 +317,24 @@ mod com_dll {
             );
         }
         Ok(())
+    }
+
+    /// Dynamically invoke `input.dll!InstallLayoutOrTip` to add or remove the
+    /// `tiger-mixed-ime` TSF profile from the current user's enabled input methods.
+    unsafe fn call_install_layout_or_tip(flags: u32) -> bool {
+        type InstallLayoutOrTipFn = unsafe extern "system" fn(PCWSTR, u32) -> BOOL;
+
+        let Ok(input_dll) = LoadLibraryW(w!("input.dll")) else {
+            return false;
+        };
+        let ok = if let Some(proc_addr) = GetProcAddress(input_dll, s!("InstallLayoutOrTip")) {
+            let func: InstallLayoutOrTipFn = std::mem::transmute(proc_addr);
+            let tip_w = to_wide_nul(&layout_or_tip_descriptor());
+            func(PCWSTR(tip_w.as_ptr()), flags).as_bool()
+        } else {
+            false
+        };
+        let _ = FreeLibrary(input_dll);
+        ok
     }
 }

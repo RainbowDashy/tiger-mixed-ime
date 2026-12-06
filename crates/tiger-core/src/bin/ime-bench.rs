@@ -108,7 +108,7 @@ impl BenchArgs {
 fn print_usage() {
     eprintln!(
         "\
-ime-bench — Tiger Mixed IME Benchmark Harness
+ime-bench — tiger-mixed-ime Benchmark Harness
 
 USAGE:
   cargo run --release --bin ime-bench -- [OPTIONS]
@@ -623,7 +623,7 @@ fn run_stress(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, iters: us
 }
 
 fn print_human_report(r: &BenchReport) {
-    println!("=== Tiger Mixed IME Benchmark ===");
+    println!("=== tiger-mixed-ime Benchmark ===");
     println!(
         "Cold start   : {:.2} ms  | Fivegram: {}  | Neural: {}  | RSS: {}",
         r.cold_start_ms,

@@ -1,7 +1,7 @@
-//! Lazy-reconnecting Named Pipe client bridge to `tiger-daemon`.
+//! Lazy-reconnecting Named Pipe client bridge to `tiger-mixed-ime-daemon`.
 //!
 //! Designed to never panic, block indefinitely, or crash the host application:
-//! if `tiger-daemon` is not running, calls fail fast with a short reconnect
+//! if `tiger-mixed-ime-daemon` is not running, calls fail fast with a short reconnect
 //! cooldown and return `None` so TSF gracefully passes keystrokes through.
 
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use tiger_types::{KeyAction, SessionSnapshot};
 /// Default cooldown before attempting to reconnect after a failed pipe open.
 const DEFAULT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
-/// Per-TSF-instance IPC bridge holding a single `tiger-daemon` session.
+/// Per-TSF-instance IPC bridge holding a single `tiger-mixed-ime-daemon` session.
 pub struct DaemonBridge {
     endpoint: String,
     app_id: Option<String>,
@@ -23,7 +23,7 @@ pub struct DaemonBridge {
 }
 
 impl DaemonBridge {
-    /// Create a bridge targeting the default platform IPC endpoint (`\\.\pipe\tiger-ime` on Windows).
+    /// Create a bridge targeting the default platform IPC endpoint (`\\.\pipe\tiger-mixed-ime` on Windows).
     pub fn new(app_id: Option<String>) -> Self {
         Self::with_endpoint(default_ipc_endpoint(), app_id)
     }
@@ -40,7 +40,7 @@ impl DaemonBridge {
         }
     }
 
-    /// Return the active `tiger-daemon` session id, if connected.
+    /// Return the active `tiger-mixed-ime-daemon` session id, if connected.
     pub fn session_id(&self) -> Option<u64> {
         self.session_id
     }
@@ -103,7 +103,7 @@ impl DaemonBridge {
         self.session_id = None;
     }
 
-    /// Send a `KeyAction` to `tiger-daemon`. Returns `None` if the daemon is
+    /// Send a `KeyAction` to `tiger-mixed-ime-daemon`. Returns `None` if the daemon is
     /// unreachable so the TSF shell can pass the keystroke through untouched.
     pub fn process_key(
         &mut self,
@@ -139,7 +139,7 @@ impl DaemonBridge {
         None
     }
 
-    /// Push surrounding left-context text from the host editor into `tiger-daemon`.
+    /// Push surrounding left-context text from the host editor into `tiger-mixed-ime-daemon`.
     pub fn sync_context(&mut self, surrounding_left: String) -> bool {
         let Some(sid) = self.ensure_session() else {
             return false;
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn graceful_passthrough_when_daemon_offline() {
         let mut bridge = DaemonBridge::with_endpoint(
-            r"\\.\pipe\tiger-ime-nonexistent-test",
+            r"\\.\pipe\tiger-mixed-ime-nonexistent-test",
             Some("notepad.exe".to_string()),
         );
         assert!(!bridge.is_connected());

@@ -46,7 +46,7 @@ fn run() -> Result<(), String> {
 fn print_usage() {
     println!(
         "\
-tiger-cli — Tiger Mixed IME dictionary compiler, benchmark runner & decoder
+tiger-cli — tiger-mixed-ime dictionary compiler, benchmark runner & decoder
 
 USAGE:
     tiger-cli <SUBCOMMAND> [OPTIONS]

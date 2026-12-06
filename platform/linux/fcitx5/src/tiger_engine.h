@@ -18,7 +18,7 @@ namespace tiger {
 
 class TigerEngine;
 
-/// Per-InputContext state storing the `tiger-daemon` session handle and composition metadata.
+/// Per-InputContext state storing the `tiger-mixed-ime-daemon` session handle and composition metadata.
 class TigerContextState : public fcitx::InputContextProperty {
 public:
     TigerContextState(TigerEngine* engine, fcitx::InputContext* ic);
@@ -55,7 +55,7 @@ private:
     std::string last_surrounding_left_;
 };
 
-/// Fcitx5 InputMethodEngineV2 frontend for Tiger Mixed (虎码混输) backed by `tiger-daemon`.
+/// Fcitx5 InputMethodEngineV2 frontend for `tiger-mixed-ime` backed by `tiger-mixed-ime-daemon`.
 class TigerEngine : public fcitx::InputMethodEngineV2 {
 public:
     explicit TigerEngine(fcitx::Instance* instance);

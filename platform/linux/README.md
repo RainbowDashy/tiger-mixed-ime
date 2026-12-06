@@ -1,6 +1,6 @@
-# Tiger Mixed IME (虎码混输) — Linux Fcitx5 Addon
+# tiger-mixed-ime — Linux Fcitx5 Addon
 
-Thin C++17 Fcitx5 `InputMethodEngineV2` frontend that communicates with `tiger-daemon` over a POSIX Unix domain socket using the 4-byte little-endian length-prefixed JSON protocol (`tiger-ipc`).
+Thin C++17 Fcitx5 `InputMethodEngineV2` frontend that communicates with `tiger-mixed-ime-daemon` over a POSIX Unix domain socket using the 4-byte little-endian length-prefixed JSON protocol (`tiger-ipc`).
 
 - **Zero third-party JSON or network dependencies**: requires only standard C++17, POSIX sockets, and `Fcitx5Core` development headers.
 - **Per-InputContext sessions**: passes `ic->program()` as `app_id` for per-application English/Chinese priors and tears down sessions on context destruction.
@@ -29,16 +29,16 @@ sudo dnf install cmake gcc-c++ fcitx5 fcitx5-devel fcitx5-configtool
 
 ---
 
-## 2. Build & Install `tiger-daemon`
+## 2. Build & Install `tiger-mixed-ime-daemon`
 
 From the repository root:
 
 ```bash
-cargo build --release -p tiger-daemon
-install -Dm755 target/release/tiger-daemon ~/.local/bin/tiger-daemon
+cargo build --release --bin tiger-mixed-ime-daemon
+install -Dm755 target/release/tiger-mixed-ime-daemon ~/.local/bin/tiger-mixed-ime-daemon
 ```
 
-By default, `tiger-daemon` listens on `$XDG_RUNTIME_DIR/tiger-ime.sock` (or `/tmp/tiger-ime.sock` if `XDG_RUNTIME_DIR` is unset) with `0600` permissions.
+By default, `tiger-mixed-ime-daemon` listens on `$XDG_RUNTIME_DIR/tiger-mixed-ime.sock` (or `/tmp/tiger-mixed-ime.sock` if `XDG_RUNTIME_DIR` is unset) with `0600` permissions.
 
 ---
 
@@ -67,29 +67,29 @@ cd platform/linux/fcitx5
 
 ## 4. Systemd User Service Setup
 
-`install.sh` copies `systemd/tiger-daemon.service` to `~/.config/systemd/user/tiger-daemon.service`.
+`install.sh` copies `systemd/tiger-mixed-ime-daemon.service` to `~/.config/systemd/user/tiger-mixed-ime-daemon.service`.
 
 Enable and start the daemon:
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now tiger-daemon.service
-systemctl --user status tiger-daemon.service
+systemctl --user enable --now tiger-mixed-ime-daemon.service
+systemctl --user status tiger-mixed-ime-daemon.service
 ```
 
 Inspect logs if needed:
 ```bash
-journalctl --user -u tiger-daemon.service -f
+journalctl --user -u tiger-mixed-ime-daemon.service -f
 ```
 
 ---
 
 ## 5. Configure Fcitx5
 
-1. Restart Fcitx5 so it discovers `tiger-mixed.so` and `tiger-mixed.conf`:
+1. Restart Fcitx5 so it discovers `tiger-mixed-ime.so` and `tiger-mixed-ime.conf`:
    ```bash
    fcitx5 -r -d
    ```
-2. Open **Fcitx5 Configuration** (`fcitx5-configtool`), search for **Tiger Mixed (虎码混输)** under Chinese (`zh_CN`), and add it to your active input method group.
+2. Open **Fcitx5 Configuration** (`fcitx5-configtool`), search for **tiger-mixed-ime** under Chinese (`zh_CN`), and add it to your active input method group.
 3. Ensure your desktop session exports the standard Fcitx5 environment variables (if not already managed by your compositor/Wayland IME protocol):
    ```bash
    export GTK_IM_MODULE=fcitx
@@ -97,7 +97,7 @@ journalctl --user -u tiger-daemon.service -f
    export XMODIFIERS=@im=fcitx
    ```
 
-> **Graceful fallback**: If `tiger-daemon` is stopped or restarting, the addon passes keystrokes through cleanly and automatically reconnects & recreates sessions as soon as the daemon comes back online.
+> **Graceful fallback**: If `tiger-mixed-ime-daemon` is stopped or restarting, the addon passes keystrokes through cleanly and automatically reconnects & recreates sessions as soon as the daemon comes back online.
 
 ---
 

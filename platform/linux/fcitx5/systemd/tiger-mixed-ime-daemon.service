@@ -1,13 +1,13 @@
 [Unit]
-Description=Tiger Mixed IME (虎码混输) Core Daemon
+Description=tiger-mixed-ime Core Daemon
 Documentation=https://github.com/tiger-mixed-ime/tiger-mixed-ime
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
-# Adjust ExecStart if tiger-daemon is installed elsewhere (e.g. /usr/local/bin/tiger-daemon).
-ExecStart=%h/.local/bin/tiger-daemon
+# Adjust ExecStart if tiger-mixed-ime-daemon is installed elsewhere (e.g. /usr/local/bin/tiger-mixed-ime-daemon).
+ExecStart=%h/.local/bin/tiger-mixed-ime-daemon
 Environment=XDG_RUNTIME_DIR=%t
 Restart=on-failure
 RestartSec=2

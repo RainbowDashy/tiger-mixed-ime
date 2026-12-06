@@ -11,7 +11,7 @@ if [[ "${1:-}" == "--install" ]]; then
 fi
 
 DIST_DIR="${MACOS_DIR}/dist"
-APP_BUNDLE="${DIST_DIR}/TigerIME.app"
+APP_BUNDLE="${DIST_DIR}/tiger-mixed-ime.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_BIN_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -19,20 +19,20 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 echo "==> [1/5] Building Rust static library (tiger-ffi) and CLI (tiger-cli)..."
 cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p tiger-ffi -p tiger-cli --release
 
-echo "==> [2/5] Building InputMethodKit executable (TigerIME)..."
+echo "==> [2/5] Building InputMethodKit executable (tiger-mixed-ime)..."
 mkdir -p "${DIST_DIR}"
 BUILT_BIN=""
 
 if swift build --package-path "${MACOS_DIR}" -c release 2>/dev/null; then
-    SWIFT_BIN="${MACOS_DIR}/.build/release/TigerIME"
+    SWIFT_BIN="${MACOS_DIR}/.build/release/tiger-mixed-ime"
     if [[ ! -f "${SWIFT_BIN}" ]]; then
-        SWIFT_BIN="$(swift build --package-path "${MACOS_DIR}" -c release --show-bin-path)/TigerIME"
+        SWIFT_BIN="$(swift build --package-path "${MACOS_DIR}" -c release --show-bin-path)/tiger-mixed-ime"
     fi
     BUILT_BIN="${SWIFT_BIN}"
     echo "    Built via Swift 6 toolchain."
 else
     echo "    Swift toolchain unavailable on host; falling back to native Objective-C (clang) shell..."
-    OBJC_BIN="${DIST_DIR}/TigerIME-objc"
+    OBJC_BIN="${DIST_DIR}/tiger-mixed-ime-objc"
     clang -fobjc-arc -O2 \
         -I "${REPO_ROOT}/crates/tiger-ffi/include" \
         "${MACOS_DIR}/Sources/ObjC/TigerIME.m" \
@@ -50,9 +50,9 @@ echo "==> [3/5] Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_BIN_DIR}" "${RESOURCES_DIR}/data"
 
-cp "${BUILT_BIN}" "${MACOS_BIN_DIR}/TigerIME"
-chmod +x "${MACOS_BIN_DIR}/TigerIME"
-rm -f "${DIST_DIR}/TigerIME-objc"
+cp "${BUILT_BIN}" "${MACOS_BIN_DIR}/tiger-mixed-ime"
+chmod +x "${MACOS_BIN_DIR}/tiger-mixed-ime"
+rm -f "${DIST_DIR}/tiger-mixed-ime-objc"
 cp "${MACOS_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 
 if [[ -d "${REPO_ROOT}/data" ]]; then
@@ -72,10 +72,10 @@ codesign --force --deep --sign - "${APP_BUNDLE}"
 
 if [[ "${INSTALL}" -eq 1 ]]; then
     TARGET_DIR="${HOME}/Library/Input Methods"
-    TARGET_APP="${TARGET_DIR}/TigerIME.app"
+    TARGET_APP="${TARGET_DIR}/tiger-mixed-ime.app"
     echo "==> Installing to ${TARGET_APP}..."
     mkdir -p "${TARGET_DIR}"
-    killall TigerIME 2>/dev/null || true
+    killall tiger-mixed-ime 2>/dev/null || true
     rm -rf "${TARGET_APP}"
     cp -R "${APP_BUNDLE}" "${TARGET_APP}"
 

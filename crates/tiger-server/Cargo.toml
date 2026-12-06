@@ -3,6 +3,10 @@ name = "tiger-server"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "tiger-mixed-ime-daemon"
+path = "src/main.rs"
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

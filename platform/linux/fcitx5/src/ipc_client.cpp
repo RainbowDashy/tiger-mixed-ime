@@ -488,10 +488,10 @@ std::string default_socket_path() {
             dir.pop_back();
         }
         if (!dir.empty()) {
-            return dir + "/tiger-ime.sock";
+            return dir + "/tiger-mixed-ime.sock";
         }
     }
-    return "/tmp/tiger-ime.sock";
+    return "/tmp/tiger-mixed-ime.sock";
 }
 
 std::string json_escape(const std::string& input) {

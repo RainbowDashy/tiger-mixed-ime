@@ -224,7 +224,7 @@ bool TigerEngine::ensureSession(fcitx::InputContext* ic, TigerContextState* stat
     uint64_t sid = 0;
     std::string err;
     if (!ipc_.create_session(ic->program(), sid, &err)) {
-        FCITX_WARN() << "tiger-mixed: create_session failed: " << err;
+        FCITX_WARN() << "tiger-mixed-ime: create_session failed: " << err;
         return false;
     }
     state->setSessionId(sid);
@@ -237,7 +237,7 @@ void TigerEngine::destroySession(uint64_t session_id) {
     }
     std::string err;
     if (!ipc_.destroy_session(session_id, &err)) {
-        FCITX_DEBUG() << "tiger-mixed: destroy_session(" << session_id
+        FCITX_DEBUG() << "tiger-mixed-ime: destroy_session(" << session_id
                       << ") ignored error: " << err;
     }
 }
@@ -262,7 +262,7 @@ void TigerEngine::syncSurroundingContext(fcitx::InputContext* ic, TigerContextSt
     if (ipc_.sync_context(state->sessionId(), left, &err)) {
         state->setLastSurroundingLeft(left);
     } else {
-        FCITX_DEBUG() << "tiger-mixed: sync_context failed: " << err;
+        FCITX_DEBUG() << "tiger-mixed-ime: sync_context failed: " << err;
     }
 }
 
@@ -280,17 +280,17 @@ bool TigerEngine::dispatchKeyAction(fcitx::InputContext* ic,
         return true;
     }
 
-    // If `tiger-daemon` restarted, our cached session_id may have expired.
+    // If `tiger-mixed-ime-daemon` restarted, our cached session_id may have expired.
     // Re-create the session once and retry the key action.
     state->setSessionId(0);
     if (!ensureSession(ic, state)) {
-        FCITX_WARN() << "tiger-mixed: process_key failed and session recovery failed: " << err;
+        FCITX_WARN() << "tiger-mixed-ime: process_key failed and session recovery failed: " << err;
         return false;
     }
 
     std::string retry_err;
     if (!ipc_.process_key(state->sessionId(), action, secure_input, out_snapshot, &retry_err)) {
-        FCITX_WARN() << "tiger-mixed: process_key retry failed: " << retry_err;
+        FCITX_WARN() << "tiger-mixed-ime: process_key retry failed: " << retry_err;
         return false;
     }
     return true;
@@ -486,7 +486,7 @@ void TigerEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
 
     ParsedSnapshot snapshot;
     if (!dispatchKeyAction(ic, state, *action, secure_input, snapshot)) {
-        // Graceful fallback when `tiger-daemon` is unavailable: clear UI and pass key through.
+        // Graceful fallback when `tiger-mixed-ime-daemon` is unavailable: clear UI and pass key through.
         if (state->hasPreedit()) {
             clearInputPanel(ic, state);
         }

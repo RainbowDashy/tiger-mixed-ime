@@ -23,7 +23,7 @@ fn main() {
     let snapshot = sample_snapshot();
     let layout = CandWinLayout::from_snapshot(&snapshot, &theme);
     println!(
-        "Tiger Mixed IME render-helper ({} theme) — {:.0}x{:.0} DIPs",
+        "tiger-mixed-ime render-helper ({} theme) — {:.0}x{:.0} DIPs",
         if use_light { "light" } else { "dark" },
         layout.width,
         layout.height

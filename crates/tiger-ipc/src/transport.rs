@@ -9,16 +9,16 @@ use crate::{IpcRequest, IpcResponse};
 pub fn default_ipc_endpoint() -> String {
     #[cfg(windows)]
     {
-        r"\\.\pipe\tiger-ime".to_string()
+        r"\\.\pipe\tiger-mixed-ime".to_string()
     }
     #[cfg(not(windows))]
     {
         if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
             if !dir.trim().is_empty() {
-                return format!("{}/tiger-ime.sock", dir.trim_end_matches('/'));
+                return format!("{}/tiger-mixed-ime.sock", dir.trim_end_matches('/'));
             }
         }
-        "/tmp/tiger-ime.sock".to_string()
+        "/tmp/tiger-mixed-ime.sock".to_string()
     }
 }
 
@@ -161,8 +161,13 @@ mod imp {
     use std::sync::{Arc, Mutex};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -188,7 +193,62 @@ mod imp {
     // ownership is uniquely held by this wrapper.
     unsafe impl Send for SendHandle {}
 
+    /// SDDL granting Named Pipe access to SYSTEM, Administrators, Interactive Users,
+    /// ALL APPLICATION PACKAGES (`S-1-15-2-1`, UWP / Win11 Notepad / Windows Search),
+    /// and ALL RESTRICTED APPLICATION PACKAGES (`S-1-15-2-2`, LPAC browsers), plus a
+    /// Low Mandatory Integrity Label (`LW`) so AppContainer clients are not blocked by MIC.
+    const PIPE_SDDL_FULL: &str =
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;S-1-15-2-1)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)";
+
+    /// Fallback SDDL for older Windows builds without `S-1-15-2-2`.
+    const PIPE_SDDL_FALLBACK: &str =
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;S-1-15-2-1)S:(ML;;NW;;;LW)";
+
+    struct PipeSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl PipeSecurityDescriptor {
+        fn build_for_appcontainer() -> Option<Self> {
+            for sddl in [PIPE_SDDL_FULL, PIPE_SDDL_FALLBACK] {
+                let wide = to_wide_null(sddl);
+                let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                let ok = unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        wide.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != FALSE && !sd.is_null() {
+                    return Some(Self(sd));
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for PipeSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
     fn create_pipe_instance(wide_name: &[u16]) -> Result<SendHandle, String> {
+        let sd_guard = PipeSecurityDescriptor::build_for_appcontainer();
+        let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: FALSE,
+        });
+        let sa_ptr = sa
+            .as_ref()
+            .map(|attrs| attrs as *const SECURITY_ATTRIBUTES)
+            .unwrap_or(std::ptr::null());
+
         let handle = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
@@ -198,7 +258,7 @@ mod imp {
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
                 0,
-                std::ptr::null(),
+                sa_ptr,
             )
         };
         if handle == INVALID_HANDLE_VALUE {

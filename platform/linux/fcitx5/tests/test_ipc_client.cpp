@@ -38,16 +38,16 @@ void test_default_socket_path() {
     const bool had_orig = (orig != nullptr);
 
     ::setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
-    CHECK(tiger::default_socket_path() == "/run/user/1000/tiger-ime.sock");
+    CHECK(tiger::default_socket_path() == "/run/user/1000/tiger-mixed-ime.sock");
 
     ::setenv("XDG_RUNTIME_DIR", "/run/user/1000///", 1);
-    CHECK(tiger::default_socket_path() == "/run/user/1000/tiger-ime.sock");
+    CHECK(tiger::default_socket_path() == "/run/user/1000/tiger-mixed-ime.sock");
 
     ::setenv("XDG_RUNTIME_DIR", "   ", 1);
-    CHECK(tiger::default_socket_path() == "/tmp/tiger-ime.sock");
+    CHECK(tiger::default_socket_path() == "/tmp/tiger-mixed-ime.sock");
 
     ::unsetenv("XDG_RUNTIME_DIR");
-    CHECK(tiger::default_socket_path() == "/tmp/tiger-ime.sock");
+    CHECK(tiger::default_socket_path() == "/tmp/tiger-mixed-ime.sock");
 
     if (had_orig) {
         ::setenv("XDG_RUNTIME_DIR", saved.c_str(), 1);
