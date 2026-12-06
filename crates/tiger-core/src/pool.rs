@@ -329,6 +329,11 @@ impl SessionPool {
     }
 }
 
+/// Callback invoked on the background worker thread after a Stage-2 neural refinement snapshot
+/// has been published to `refined_ready` for `(session_id, revision)` (with zero locks held).
+#[cfg(not(target_arch = "wasm32"))]
+pub type RefinedCallback = Arc<dyn Fn(u64, u64) + Send + Sync + 'static>;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod async_host {
     use super::*;
@@ -447,6 +452,8 @@ struct AsyncWorkerShared {
     live_context: Mutex<LiveContextBuffer>,
     /// Completed background Stage-2 snapshots keyed by `session_id`, tagged with `expected_gen`.
     refined_ready: Mutex<HashMap<u64, (u64, SessionSnapshot)>>,
+    /// Optional push notification callback `(session_id, revision)` invoked outside all locks.
+    on_refined: RwLock<Option<RefinedCallback>>,
     queue: (Mutex<WorkerQueue>, Condvar),
 }
 
@@ -454,9 +461,9 @@ struct AsyncWorkerShared {
 /// a single bounded background worker thread for two-phase asynchronous Stage-2 neural reranking.
 ///
 /// Lock hierarchy invariant: all metadata locks (`engine`, `default_config`, `sessions`,
-/// `live_context`, `refined_ready`, `queue`) are leaf locks and are NEVER nested with each other
-/// or held while decoding inside `entry.session`, making deadlocks structurally impossible and
-/// ensuring cross-session isolation.
+/// `live_context`, `refined_ready`, `on_refined`, `queue`) are leaf locks and are NEVER nested
+/// with each other or held while decoding inside `entry.session`, making deadlocks structurally
+/// impossible and ensuring cross-session isolation.
 pub struct AsyncEngineHost {
     shared: Arc<AsyncWorkerShared>,
     worker: Option<JoinHandle<()>>,
@@ -498,6 +505,7 @@ impl AsyncEngineHost {
             sessions: Mutex::new(SessionDirectory::new()),
             live_context: Mutex::new(LiveContextBuffer::new()),
             refined_ready: Mutex::new(HashMap::new()),
+            on_refined: RwLock::new(None),
             queue: (
                 Mutex::new(WorkerQueue {
                     shutdown: false,
@@ -799,6 +807,13 @@ impl AsyncEngineHost {
         Some(snapshot)
     }
 
+    /// Register or clear an optional push notification callback invoked on the background worker
+    /// thread (with zero locks held) whenever a Stage-2 neural refinement finishes for
+    /// `(session_id, revision)`.
+    pub fn set_refined_callback(&self, callback: Option<RefinedCallback>) {
+        *write_unpoison(&self.shared.on_refined) = callback;
+    }
+
     /// Non-blocking (`< 1 µs`) poll for a completed background Stage-2 refinement on `session_id`.
     ///
     /// Returns `Some(snapshot)` (consuming the ready entry) when the background worker has finished
@@ -851,6 +866,9 @@ impl AsyncEngineHost {
 
 impl Drop for AsyncEngineHost {
     fn drop(&mut self) {
+        // Clear any external push callback first so teardown never invokes foreign FFI/JNI hooks.
+        *write_unpoison(&self.shared.on_refined) = None;
+
         // Preempt every active session so any in-flight Stage-2 neural pass aborts promptly.
         let gen_seqs = lock_unpoison(&self.shared.sessions).all_gen_seqs();
         for g in gen_seqs {
@@ -925,9 +943,20 @@ fn worker_loop(shared: Arc<AsyncWorkerShared>) {
             if !still_alive {
                 continue;
             }
-            let mut ready = lock_unpoison(&shared.refined_ready);
-            if entry.gen_seq.load(Ordering::Acquire) == expected_gen {
-                ready.insert(session_id, (expected_gen, snapshot));
+            let rev = snapshot.revision;
+            let mut published = false;
+            {
+                let mut ready = lock_unpoison(&shared.refined_ready);
+                if entry.gen_seq.load(Ordering::Acquire) == expected_gen {
+                    ready.insert(session_id, (expected_gen, snapshot));
+                    published = true;
+                }
+            }
+            if published {
+                let cb = read_unpoison(&shared.on_refined).clone();
+                if let Some(notify) = cb {
+                    notify(session_id, rev);
+                }
             }
         }
     }
@@ -1158,5 +1187,38 @@ B\t写仅\t-2.4\n\
         assert_eq!(host2.get_config(sid2).unwrap().page_size, 5);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_async_engine_host_refined_push_callback() {
+        let host = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, String)>();
+        let host_for_cb = Arc::clone(&host);
+        host.set_refined_callback(Some(Arc::new(move |sid, rev| {
+            // Polling directly inside the callback must not deadlock (`on_refined` & `refined_ready` are unlocked).
+            if let Some(snap) = host_for_cb.poll_refined(sid, rev) {
+                let _ = tx.send((sid, rev, snap.candidates[0].text.clone()));
+            }
+        })));
+
+        let mut cfg = DecodeConfig::default();
+        cfg.app_profile = AppProfile::General;
+        cfg.enable_user_learning = false;
+        let sid = host.create_session(Some("com.tigerime.android".to_string()), cfg);
+
+        let mut last_rev = 0;
+        for ch in ['w', 'f', 'j', 'r'] {
+            let snap = host
+                .process_key_fast(sid, KeyAction::Char { ch }, false)
+                .expect("fast key");
+            last_rev = snap.revision;
+        }
+
+        let (cb_sid, cb_rev, top1) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("push callback should fire when Stage-2 finishes");
+        assert_eq!(cb_sid, sid);
+        assert_eq!(cb_rev, last_rev);
+        assert_eq!(top1, "写仅");
     }
 }

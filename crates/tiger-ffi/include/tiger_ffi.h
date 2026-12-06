@@ -126,6 +126,29 @@ char *tiger_clear_habits_json(
     bool clear_notebook
 );
 
+/// Optional push notification callback invoked on the background neural worker thread when a
+/// Stage-2 refinement finishes for `(session_id, revision)`.
+typedef void (*TigerRefinedCallback)(uint64_t session_id, uint64_t revision, void *user_data);
+
+/// Register or clear (`callback == NULL`) a push notification callback for completed Stage-2
+/// neural refinements.
+void tiger_set_refined_callback(
+    TigerEngineHandle *engine,
+    TigerRefinedCallback callback,
+    void *user_data
+);
+
+/// Execute an in-process Settings/Bridge API request (`method`, `path`, `body_json`) matching
+/// `settings.html`'s `window.TigerBridge.request(method, path, bodyJson)` contract.
+/// Always returns a heap-allocated UTF-8 JSON object (`{"error":"..."}` on failure, or NULL if
+/// `engine` is NULL). Caller frees with `tiger_string_free`.
+char *tiger_bridge_request_json(
+    TigerEngineHandle *engine,
+    const char *method,
+    const char *path,
+    const char *body_json
+);
+
 /// Free a UTF-8 C string returned by any `tiger_*` function. Safe to call with NULL.
 void tiger_string_free(char *ptr);
 

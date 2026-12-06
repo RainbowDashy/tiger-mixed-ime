@@ -1,0 +1,155 @@
+name: Release Android
+
+on:
+  push:
+    branches:
+      - main
+      - "bb/**"
+    paths:
+      - "platform/android/**"
+      - "crates/**"
+      - "data/**"
+      - ".cargo/config.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/release-android.yml"
+    tags:
+      - "v*"
+      - "nightly*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for APK filename (e.g. 0.1.0); defaults to tag or 0.1.0-dev"
+        required: false
+        default: ""
+      abis:
+        description: "Comma-separated Android ABIs to package (e.g. arm64-v8a or arm64-v8a,x86_64)"
+        required: false
+        default: "arm64-v8a"
+      lite:
+        description: "Build lightweight 3-gram-only APK (~22 MB, omitting bundled 5-gram & neural binaries)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-android:
+    name: Build Android Signed APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK Platform 35, Build-Tools 35.0.0 & NDK r27
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release version
+        run: |
+          ver="${{ inputs.version }}"
+          ver="$(echo "$ver" | xargs)"
+          short_sha="${GITHUB_SHA:0:7}"
+          if [ -z "$ver" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              ver="${GITHUB_REF_NAME#v}"
+            elif [[ "$GITHUB_REF" == refs/tags/nightly* ]]; then
+              ver="nightly-${short_sha}"
+            else
+              ver="0.1.0-dev.${short_sha}"
+            fi
+          fi
+          echo "APP_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "Resolved APP_VERSION=$ver"
+
+      - name: Run Rust FFI & async callback tests
+        run: cargo test --release -p tiger-core -p tiger-ffi
+
+      - name: Build Android Release APK & verify 16 KB page alignment
+        env:
+          TIGER_ANDROID_ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+          TIGER_ANDROID_LITE: ${{ inputs.lite && '1' || '0' }}
+        run: |
+          ./platform/android/scripts/build_apk.sh release
+
+          APK_SRC="platform/android/dist/tiger-mixed-ime-android-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_SRC" | grep -E "libtiger_ffi|engine/|Verification"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_SRC"
+
+          mkdir -p dist/android
+          SUFFIX="${{ inputs.lite && 'android-arm64-lite' || 'android-arm64' }}"
+          APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${SUFFIX}.apk"
+          cp "$APK_SRC" "$APK_DEST"
+          (cd dist/android && sha256sum *.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiger-mixed-ime-android-${{ env.APP_VERSION }}
+          path: dist/android/*
+
+      - name: Prune stale Android nightly release assets
+        if: startsWith(github.ref, 'refs/tags/nightly')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          repo="${GITHUB_REPOSITORY}"
+          existing="$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if [ -z "$existing" ]; then
+            exit 0
+          fi
+          while IFS= read -r name; do
+            if [[ "$name" == tiger-mixed-ime-nightly-*-android-*.apk ]] || [[ "$name" == "SHA256SUMS-android.txt" ]]; then
+              echo "Deleting stale Android asset: $name"
+              gh release delete-asset "$tag" "$name" --repo "$repo" --yes || true
+            fi
+          done <<< "$existing"
+
+      - name: Publish APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/nightly')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "tiger-mixed-ime ${{ env.APP_VERSION }}"
+          prerelease: ${{ contains(github.ref_name, 'nightly') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          files: dist/android/*

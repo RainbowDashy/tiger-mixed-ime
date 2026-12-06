@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">虎码混输整句</string>
+    <string name="ime_name">虎码混输 (Tiger Mixed IME)</string>
+    <string name="subtype_tiger_mixed">虎码二三四码 + 英文混输</string>
+    <string name="engine_settings_title">解码引擎、短语与词库备份</string>
+</resources>

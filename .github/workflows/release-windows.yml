@@ -150,7 +150,7 @@ jobs:
             exit 0
           }
           foreach ($name in $existing) {
-            if (-not [string]::IsNullOrWhiteSpace($name) -and $name -like "tiger-mixed-ime-nightly-*") {
+            if (-not [string]::IsNullOrWhiteSpace($name) -and $name -like "tiger-mixed-ime-nightly-*-x64-*") {
               Write-Host "Deleting stale asset: $name"
               gh release delete-asset $tag $name --repo $repo --yes
             }

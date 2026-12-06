@@ -3,26 +3,146 @@
 //! Every exported `extern "C"` function matches `crates/tiger-ffi/include/tiger_ffi.h`,
 //! catches panics across the FFI boundary, and handles NULL pointers and invalid UTF-8 cleanly.
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tiger_core::AsyncEngineHost;
 use tiger_types::{
     DecodeConfig, KeyAction, SessionSnapshot, UpsertPhraseRequest, UserSyncSnapshot,
 };
 
+#[cfg(target_os = "android")]
+mod android_jni;
+
 /// Opaque handle owning a preemptible two-phase `AsyncEngineHost`.
 pub struct TigerEngineHandle {
-    host: AsyncEngineHost,
+    pub(crate) host: AsyncEngineHost,
 }
 
 #[derive(Serialize)]
-struct PollRefinedJson {
-    ready: bool,
-    snapshot: Option<SessionSnapshot>,
+pub(crate) struct PollRefinedJson {
+    pub(crate) ready: bool,
+    pub(crate) snapshot: Option<SessionSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct DeletePhraseBody {
+    id: i64,
+}
+
+#[derive(Deserialize, Default)]
+struct ClearHabitsBody {
+    #[serde(default)]
+    clear_phrases: bool,
+    #[serde(default)]
+    clear_notebook: bool,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    error: &'a str,
+}
+
+fn json_error_string(msg: &str) -> String {
+    serde_json::to_string(&ErrorBody { error: msg })
+        .unwrap_or_else(|_| "{\"error\":\"internal serialization error\"}".to_string())
+}
+
+/// Dispatch an in-process `/api/*` JSON request against `AsyncEngineHost`, matching the exact
+/// `settings.html` `window.TigerBridge.request(method, path, bodyJson)` contract.
+pub(crate) fn dispatch_bridge_request(
+    host: &AsyncEngineHost,
+    method: &str,
+    path: &str,
+    body_json: &str,
+) -> String {
+    let clean_method = method.trim().to_ascii_uppercase();
+    let clean_path = path.trim().split('?').next().unwrap_or("");
+    let trimmed_body = body_json.trim();
+
+    match (clean_method.as_str(), clean_path) {
+        ("GET", "/api/status") => serde_json::to_string(&host.runtime_status())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("GET", "/api/stats") => serde_json::to_string(&host.engine().stats())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("GET", "/api/config") => serde_json::to_string(&host.default_config())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("POST", "/api/config") => match serde_json::from_str::<DecodeConfig>(trimmed_body) {
+            Ok(cfg) => match host.update_default_config(cfg) {
+                Ok(saved) => serde_json::to_string(&saved)
+                    .unwrap_or_else(|e| json_error_string(&e.to_string())),
+                Err(msg) => json_error_string(&msg),
+            },
+            Err(err) => json_error_string(&format!("Invalid DecodeConfig JSON: {err}")),
+        },
+        ("POST", "/api/config/reset") => match host.update_default_config(DecodeConfig::default()) {
+            Ok(saved) => serde_json::to_string(&saved)
+                .unwrap_or_else(|e| json_error_string(&e.to_string())),
+            Err(msg) => json_error_string(&msg),
+        },
+        ("POST", "/api/reload") => match host.reload_engine() {
+            Ok(_) => serde_json::to_string(&host.runtime_status())
+                .unwrap_or_else(|e| json_error_string(&e.to_string())),
+            Err(msg) => json_error_string(&msg),
+        },
+        ("GET", "/api/user_store") => serde_json::to_string(&host.engine().user_store_summary())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("POST", "/api/phrases/upsert") => {
+            match serde_json::from_str::<UpsertPhraseRequest>(trimmed_body) {
+                Ok(req) => match host.engine().upsert_custom_phrase(req) {
+                    Ok(summary) => serde_json::to_string(&summary)
+                        .unwrap_or_else(|e| json_error_string(&e.to_string())),
+                    Err(msg) => json_error_string(&msg),
+                },
+                Err(err) => json_error_string(&format!("Invalid UpsertPhraseRequest JSON: {err}")),
+            }
+        }
+        ("POST", "/api/phrases/delete") => {
+            match serde_json::from_str::<DeletePhraseBody>(trimmed_body) {
+                Ok(req) => match host.engine().delete_custom_phrase(req.id) {
+                    Ok(summary) => serde_json::to_string(&summary)
+                        .unwrap_or_else(|e| json_error_string(&e.to_string())),
+                    Err(msg) => json_error_string(&msg),
+                },
+                Err(err) => json_error_string(&format!("Invalid DeletePhraseRequest JSON: {err}")),
+            }
+        }
+        ("POST", "/api/habits/clear") => {
+            let clear_req = if trimmed_body.is_empty() {
+                Ok(ClearHabitsBody::default())
+            } else {
+                serde_json::from_str::<ClearHabitsBody>(trimmed_body)
+            };
+            match clear_req {
+                Ok(req) => match host
+                    .engine()
+                    .clear_user_habits(req.clear_phrases, req.clear_notebook)
+                {
+                    Ok(summary) => serde_json::to_string(&summary)
+                        .unwrap_or_else(|e| json_error_string(&e.to_string())),
+                    Err(msg) => json_error_string(&msg),
+                },
+                Err(err) => json_error_string(&format!("Invalid ClearHabitsRequest JSON: {err}")),
+            }
+        }
+        ("GET", "/api/sync/export") => serde_json::to_string(&host.engine().export_sync_snapshot())
+            .unwrap_or_else(|e| json_error_string(&e.to_string())),
+        ("POST", "/api/sync/import") => {
+            match serde_json::from_str::<UserSyncSnapshot>(trimmed_body) {
+                Ok(snap) => match host.engine().import_sync_snapshot(&snap) {
+                    Ok(report) => serde_json::to_string(&report)
+                        .unwrap_or_else(|e| json_error_string(&e.to_string())),
+                    Err(msg) => json_error_string(&msg),
+                },
+                Err(err) => json_error_string(&format!("Invalid UserSyncSnapshot JSON: {err}")),
+            }
+        }
+        _ => json_error_string(&format!("Unsupported bridge route: {clean_method} {clean_path}")),
+    }
 }
 
 #[inline]
@@ -584,6 +704,84 @@ pub unsafe extern "C" fn tiger_clear_habits_json(
     })
 }
 
+/// C ABI push callback signature invoked on completed Stage-2 neural refinements.
+pub type TigerRefinedCallback =
+    Option<unsafe extern "C" fn(session_id: u64, revision: u64, user_data: *mut c_void)>;
+
+struct RawCallbackCtx(usize);
+// SAFETY: Caller of `tiger_set_refined_callback` guarantees `user_data` remains valid and
+// thread-safe while registered until cleared or `tiger_engine_free`.
+unsafe impl Send for RawCallbackCtx {}
+unsafe impl Sync for RawCallbackCtx {}
+
+/// Register or clear (`callback == None`) a C push notification callback for completed Stage-2
+/// neural refinements.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// If `callback` is non-NULL, `user_data` must remain valid for concurrent invocations from the
+/// background worker thread until cleared or `tiger_engine_free(engine)`.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_set_refined_callback(
+    engine: *mut TigerEngineHandle,
+    callback: TigerRefinedCallback,
+    user_data: *mut c_void,
+) {
+    catch_ffi((), || {
+        let Some(handle) = engine.as_ref() else {
+            return;
+        };
+        match callback {
+            Some(cb_fn) => {
+                let raw_ctx = RawCallbackCtx(user_data as usize);
+                handle.host.set_refined_callback(Some(Arc::new(move |sid, rev| {
+                    let ptr = raw_ctx.0 as *mut c_void;
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                        cb_fn(sid, rev, ptr);
+                    }));
+                })));
+            }
+            None => handle.host.set_refined_callback(None),
+        }
+    });
+}
+
+/// Execute an in-process Settings/Bridge API request (`method`, `path`, `body_json`) matching
+/// `settings.html`'s `window.TigerBridge.request(method, path, bodyJson)` contract.
+/// Caller frees with `tiger_string_free`. Returns NULL if `engine`, `method`, or `path` is NULL.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `method`, `path`, and `body_json` (if non-NULL) must point to valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_bridge_request_json(
+    engine: *mut TigerEngineHandle,
+    method: *const c_char,
+    path: *const c_char,
+    body_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(method_str) = c_str_to_str(method) else {
+            return ptr::null_mut();
+        };
+        let Some(path_str) = c_str_to_str(path) else {
+            return ptr::null_mut();
+        };
+        let body_str = if body_json.is_null() {
+            ""
+        } else {
+            c_str_to_str(body_json).unwrap_or("")
+        };
+        let resp = dispatch_bridge_request(&handle.host, method_str, path_str, body_str);
+        CString::new(resp)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
 /// Free a UTF-8 C string returned by any `tiger_*` function. Safe to call with NULL.
 ///
 /// # Safety
@@ -1021,5 +1219,92 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bridge_request_json_settings_contract() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "tiger_ffi_bridge_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let data_dir = temp_root.join("data");
+        let user_dir = temp_root.join("user");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("tigress.dict.yaml"), "...\n我\t2302420\tt\ttu\n").unwrap();
+        std::fs::write(data_dir.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").unwrap();
+        std::fs::write(data_dir.join("zh_lm.tsv"), "U\t我\t-4.7\n").unwrap();
+
+        unsafe {
+            let d_c = CString::new(data_dir.to_str().unwrap()).unwrap();
+            let u_c = CString::new(user_dir.to_str().unwrap()).unwrap();
+            let engine = tiger_engine_new_with_user_dir(d_c.as_ptr(), u_c.as_ptr());
+            assert!(!engine.is_null());
+
+            let get_c = CString::new("GET").unwrap();
+            let post_c = CString::new("POST").unwrap();
+            let status_p = CString::new("/api/status").unwrap();
+            let cfg_p = CString::new("/api/config").unwrap();
+            let store_p = CString::new("/api/user_store").unwrap();
+            let upsert_p = CString::new("/api/phrases/upsert").unwrap();
+
+            let status_raw = take_json_string(tiger_bridge_request_json(
+                engine,
+                get_c.as_ptr(),
+                status_p.as_ptr(),
+                ptr::null(),
+            ));
+            let status_val: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+            assert!(status_val["stats"]["tiger_char_count"].as_u64().unwrap() >= 1);
+
+            let mut cfg: DecodeConfig =
+                serde_json::from_value(status_val["default_config"].clone()).unwrap();
+            cfg.enable_1jian_stem2 = true;
+            let cfg_body = CString::new(serde_json::to_string(&cfg).unwrap()).unwrap();
+            let saved_raw = take_json_string(tiger_bridge_request_json(
+                engine,
+                post_c.as_ptr(),
+                cfg_p.as_ptr(),
+                cfg_body.as_ptr(),
+            ));
+            let saved_cfg: DecodeConfig = serde_json::from_str(&saved_raw).unwrap();
+            assert!(saved_cfg.enable_1jian_stem2);
+
+            let store0_raw = take_json_string(tiger_bridge_request_json(
+                engine,
+                get_c.as_ptr(),
+                store_p.as_ptr(),
+                ptr::null(),
+            ));
+            let store0_val: serde_json::Value = serde_json::from_str(&store0_raw).unwrap();
+            let base_phrases = store0_val["custom_phrase_count"].as_u64().unwrap();
+
+            let phrase_body =
+                CString::new(r#"{"code":"/hi","content":"你好","comment":"greet"}"#).unwrap();
+            let store_raw = take_json_string(tiger_bridge_request_json(
+                engine,
+                post_c.as_ptr(),
+                upsert_p.as_ptr(),
+                phrase_body.as_ptr(),
+            ));
+            let store_val: serde_json::Value = serde_json::from_str(&store_raw).unwrap();
+            assert_eq!(store_val["custom_phrase_count"].as_u64(), Some(base_phrases + 1));
+
+            let store2_raw = take_json_string(tiger_bridge_request_json(
+                engine,
+                get_c.as_ptr(),
+                store_p.as_ptr(),
+                ptr::null(),
+            ));
+            let store2_val: serde_json::Value = serde_json::from_str(&store2_raw).unwrap();
+            assert_eq!(store2_val["custom_phrase_count"].as_u64(), Some(base_phrases + 1));
+
+            tiger_engine_free(engine);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

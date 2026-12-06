@@ -25,7 +25,7 @@ use lm::ZhLm;
 pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
 #[cfg(not(target_arch = "wasm32"))]
-pub use pool::AsyncEngineHost;
+pub use pool::{AsyncEngineHost, RefinedCallback};
 pub use pool::{SessionPool, MAX_ACTIVE_SESSIONS, MAX_LIVE_ENTITIES};
 pub use session::Session;
 #[cfg(target_arch = "wasm32")]

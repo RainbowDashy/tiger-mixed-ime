@@ -16,6 +16,14 @@
 /platform/macos/.build/
 /platform/macos/dist/
 /platform/linux/fcitx5/build/
+/platform/android/.gradle/
+/platform/android/build/
+/platform/android/local.properties
+/platform/android/dist/
+/platform/android/app/build/
+/platform/android/app/src/main/jniLibs/
+/platform/android/app/src/main/assets/engine/
+/platform/android/app/src/main/assets/settings.html
 /benchmarks/external/
 /benchmarks/nbest/
 /benchmarks/history.jsonl
