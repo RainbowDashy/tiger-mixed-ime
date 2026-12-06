@@ -22,8 +22,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Statically link MSVC CRT so users do not need VC++ Redistributable installed.
-  RUSTFLAGS: "-C target-feature=+crt-static"
+  # Statically link MSVC CRT so users do not need VC++ Redistributable installed,
+  # and enable AVX2 + FMA3 (standard on all x86-64 CPUs since 2013 & all Win11 CPUs)
+  # so Stage-2 neural GEMM emits 256-bit vfmadd231ps instead of scalar/SSE2 loops.
+  RUSTFLAGS: "-C target-feature=+crt-static,+avx2,+fma"
 
 jobs:
   build-windows:

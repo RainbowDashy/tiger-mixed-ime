@@ -103,19 +103,47 @@ impl DaemonBridge {
         self.session_id = None;
     }
 
-    /// Send a `KeyAction` to `tiger-mixed-ime-daemon`. Returns `None` if the daemon is
+    /// Send a synchronous `KeyAction` to `tiger-mixed-ime-daemon`. Returns `None` if the daemon is
     /// unreachable so the TSF shell can pass the keystroke through untouched.
     pub fn process_key(
         &mut self,
         action: KeyAction,
         secure_input: bool,
     ) -> Option<SessionSnapshot> {
+        self.send_key(action, secure_input, false)
+    }
+
+    /// Two-phase fast keystroke dispatch (`IpcRequest::ProcessKeyFast`): returns Stage-1 results
+    /// immediately on typing keys (`neural_pending == true`) and preempts any stale background
+    /// Stage-2 work, while still running full Stage-2 synchronously on commit keys.
+    pub fn process_key_fast(
+        &mut self,
+        action: KeyAction,
+        secure_input: bool,
+    ) -> Option<SessionSnapshot> {
+        self.send_key(action, secure_input, true)
+    }
+
+    fn send_key(
+        &mut self,
+        action: KeyAction,
+        secure_input: bool,
+        fast: bool,
+    ) -> Option<SessionSnapshot> {
         for attempt in 0..2 {
             let sid = self.ensure_session()?;
-            let req = IpcRequest::ProcessKey {
-                session_id: sid,
-                action: action.clone(),
-                secure_input,
+            let req = if fast {
+                IpcRequest::ProcessKeyFast {
+                    session_id: sid,
+                    action: action.clone(),
+                    secure_input,
+                }
+            } else {
+                IpcRequest::ProcessKey {
+                    session_id: sid,
+                    action: action.clone(),
+                    secure_input,
+                }
             };
             let result = self.client.as_mut().and_then(|c| c.call(&req).ok());
             match result {
@@ -137,6 +165,24 @@ impl DaemonBridge {
             }
         }
         None
+    }
+
+    /// Non-blocking poll for a completed background Stage-2 refinement on the active session.
+    /// Never attempts to reconnect if offline.
+    pub fn poll_refined(&mut self, after_revision: u64) -> Option<SessionSnapshot> {
+        let sid = self.session_id?;
+        let req = IpcRequest::PollRefined {
+            session_id: sid,
+            after_revision,
+        };
+        match self.client.as_mut().map(|c| c.call(&req)) {
+            Some(Ok(IpcResponse::RefinedSnapshot { snapshot })) => snapshot,
+            Some(Ok(IpcResponse::Error { .. })) | Some(Err(_)) => {
+                self.reset_connection();
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Push surrounding left-context text from the host editor into `tiger-mixed-ime-daemon`.

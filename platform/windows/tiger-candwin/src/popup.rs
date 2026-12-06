@@ -12,9 +12,10 @@ mod imp {
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_DRAW_TEXT_OPTIONS_NONE,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-        D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+        D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+        D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -24,14 +25,17 @@ mod imp {
         DWRITE_WORD_WRAPPING_NO_WRAP,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-        RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-        GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-        WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
+        RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
+        CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+        WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
     use crate::layout::{estimate_text_width, CandWinLayout};
@@ -39,6 +43,7 @@ mod imp {
 
     const CLASS_NAME: PCWSTR = w!("TigerMixedImeCandidateWindow");
     const MA_NOACTIVATE: isize = 3;
+    const POLL_TIMER_ID: usize = 1;
 
     static REGISTER_CLASS: Once = Once::new();
 
@@ -46,6 +51,8 @@ mod imp {
         d2d_factory: ID2D1Factory,
         dwrite_factory: IDWriteFactory,
         render_target: Option<ID2D1HwndRenderTarget>,
+        brush: Option<ID2D1SolidColorBrush>,
+        target_size: (u32, u32),
         fmt_preedit: IDWriteTextFormat,
         fmt_candidate: IDWriteTextFormat,
         fmt_candidate_bold: IDWriteTextFormat,
@@ -84,6 +91,8 @@ mod imp {
                 d2d_factory,
                 dwrite_factory,
                 render_target: None,
+                brush: None,
+                target_size: (0, 0),
                 fmt_preedit,
                 fmt_candidate,
                 fmt_candidate_bold,
@@ -97,7 +106,10 @@ mod imp {
             hwnd: HWND,
             width: u32,
             height: u32,
-        ) -> Result<ID2D1HwndRenderTarget, String> {
+            initial_color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+        ) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush), String> {
+            let w = width.max(1);
+            let h = height.max(1);
             if self.render_target.is_none() {
                 let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -109,31 +121,53 @@ mod imp {
                 let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd,
                     pixelSize: D2D_SIZE_U {
-                        width: width.max(1),
-                        height: height.max(1),
+                        width: w,
+                        height: h,
                     },
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                    // Never block the host application's UI thread waiting for DWM VSync.
+                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
                 };
                 let rt = unsafe {
                     self.d2d_factory
                         .CreateHwndRenderTarget(&rt_props, &hwnd_props)
                         .map_err(|e| format!("CreateHwndRenderTarget failed: {e}"))?
                 };
+                let brush = unsafe {
+                    rt.CreateSolidColorBrush(initial_color, None)
+                        .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?
+                };
                 self.render_target = Some(rt);
+                self.brush = Some(brush);
+                self.target_size = (w, h);
             }
             let rt = self
                 .render_target
                 .as_ref()
                 .expect("render_target just initialized")
                 .clone();
-            let size = D2D_SIZE_U {
-                width: width.max(1),
-                height: height.max(1),
-            };
-            unsafe {
-                let _ = rt.Resize(&size);
+            if self.brush.is_none() {
+                let brush = unsafe {
+                    rt.CreateSolidColorBrush(initial_color, None)
+                        .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?
+                };
+                self.brush = Some(brush);
             }
-            Ok(rt)
+            let brush = self
+                .brush
+                .as_ref()
+                .expect("brush just initialized")
+                .clone();
+            if self.target_size != (w, h) {
+                let size = D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                };
+                unsafe {
+                    let _ = rt.Resize(&size);
+                }
+                self.target_size = (w, h);
+            }
+            Ok((rt, brush))
         }
 
         fn rebuild_formats(&mut self, theme: &CandWinTheme) {
@@ -192,6 +226,11 @@ mod imp {
         d2d: D2DResources,
     }
 
+    struct WindowContext {
+        state: RefCell<PopupState>,
+        on_timer: RefCell<Option<Box<dyn FnMut()>>>,
+    }
+
     impl PopupState {
         fn paint(&mut self, hwnd: HWND) {
             let Some(layout) = self.layout.clone() else {
@@ -199,34 +238,32 @@ mod imp {
             };
             let w = layout.width.ceil() as u32;
             let h = layout.height.ceil() as u32;
+            let bg_d2d = self.theme.background.to_d2d();
 
-            let Ok(rt) = self.d2d.ensure_target(hwnd, w, h) else {
+            let Ok((rt, brush)) = self.d2d.ensure_target(hwnd, w, h, &bg_d2d) else {
                 return;
             };
 
             let theme = &self.theme;
             unsafe {
                 rt.BeginDraw();
-                rt.Clear(Some(&theme.background.to_d2d()));
+                rt.Clear(Some(&bg_d2d));
 
                 // Rounded outer frame
-                if let (Ok(bg_brush), Ok(border_brush)) = (
-                    rt.CreateSolidColorBrush(&theme.background.to_d2d(), None),
-                    rt.CreateSolidColorBrush(&theme.border.to_d2d(), None),
-                ) {
-                    let outer = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: 0.5,
-                            top: 0.5,
-                            right: layout.width - 0.5,
-                            bottom: layout.height - 0.5,
-                        },
-                        radiusX: theme.corner_radius,
-                        radiusY: theme.corner_radius,
-                    };
-                    rt.FillRoundedRectangle(&outer, &bg_brush);
-                    rt.DrawRoundedRectangle(&outer, &border_brush, 1.0, None);
-                }
+                let outer = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: layout.width - 0.5,
+                        bottom: layout.height - 0.5,
+                    },
+                    radiusX: theme.corner_radius,
+                    radiusY: theme.corner_radius,
+                };
+                brush.SetColor(&bg_d2d);
+                rt.FillRoundedRectangle(&outer, &brush);
+                brush.SetColor(&theme.border.to_d2d());
+                rt.DrawRoundedRectangle(&outer, &brush, 1.0, None);
 
                 // Preedit line
                 let mut cursor_x = theme.padding_x;
@@ -236,39 +273,38 @@ mod imp {
                 for run in &layout.preedit_runs {
                     let color = theme.color_for_style(&run.style, run.frozen);
                     let run_w = estimate_text_width(&run.display, theme.preedit_font_size) + 4.0;
-                    if let Ok(brush) = rt.CreateSolidColorBrush(&color.to_d2d(), None) {
-                        let text_u16: Vec<u16> = run.display.encode_utf16().collect();
-                        let rect = D2D_RECT_F {
-                            left: cursor_x,
-                            top: preedit_top,
-                            right: (cursor_x + run_w + 16.0).min(layout.width - theme.padding_x),
-                            bottom: preedit_bottom,
-                        };
-                        rt.DrawText(
-                            &text_u16,
-                            &self.d2d.fmt_preedit,
-                            &rect,
-                            &brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                            Default::default(),
-                        );
+                    brush.SetColor(&color.to_d2d());
+                    let text_u16: Vec<u16> = run.display.encode_utf16().collect();
+                    let rect = D2D_RECT_F {
+                        left: cursor_x,
+                        top: preedit_top,
+                        right: (cursor_x + run_w + 16.0).min(layout.width - theme.padding_x),
+                        bottom: preedit_bottom,
+                    };
+                    rt.DrawText(
+                        &text_u16,
+                        &self.d2d.fmt_preedit,
+                        &rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        Default::default(),
+                    );
 
-                        // Subtle underline for active (non-frozen) spans
-                        if !run.frozen {
-                            rt.DrawLine(
-                                D2D_POINT_2F {
-                                    x: cursor_x,
-                                    y: preedit_bottom - 2.0,
-                                },
-                                D2D_POINT_2F {
-                                    x: (cursor_x + run_w - 2.0).min(layout.width - theme.padding_x),
-                                    y: preedit_bottom - 2.0,
-                                },
-                                &brush,
-                                1.25,
-                                None,
-                            );
-                        }
+                    // Subtle underline for active (non-frozen) spans
+                    if !run.frozen {
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: cursor_x,
+                                y: preedit_bottom - 2.0,
+                            },
+                            D2D_POINT_2F {
+                                x: (cursor_x + run_w - 2.0).min(layout.width - theme.padding_x),
+                                y: preedit_bottom - 2.0,
+                            },
+                            &brush,
+                            1.25,
+                            None,
+                        );
                     }
                     cursor_x += run_w;
 
@@ -286,21 +322,18 @@ mod imp {
                             radiusY: 4.0,
                         };
                         let bg_col = theme.badge_bg_for(badge);
-                        if let (Ok(pill_brush), Ok(fg_brush)) = (
-                            rt.CreateSolidColorBrush(&bg_col.to_d2d(), None),
-                            rt.CreateSolidColorBrush(&theme.badge_fg.to_d2d(), None),
-                        ) {
-                            rt.FillRoundedRectangle(&pill_rect, &pill_brush);
-                            let badge_u16: Vec<u16> = badge.encode_utf16().collect();
-                            rt.DrawText(
-                                &badge_u16,
-                                &self.d2d.fmt_badge,
-                                &pill_rect.rect,
-                                &fg_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                Default::default(),
-                            );
-                        }
+                        brush.SetColor(&bg_col.to_d2d());
+                        rt.FillRoundedRectangle(&pill_rect, &brush);
+                        brush.SetColor(&theme.badge_fg.to_d2d());
+                        let badge_u16: Vec<u16> = badge.encode_utf16().collect();
+                        rt.DrawText(
+                            &badge_u16,
+                            &self.d2d.fmt_badge,
+                            &pill_rect.rect,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            Default::default(),
+                        );
                         cursor_x += badge_w + 4.0;
                     }
                 }
@@ -320,41 +353,37 @@ mod imp {
                             radiusX: 4.0,
                             radiusY: 4.0,
                         };
-                        if let (Ok(bg_brush), Ok(fg_brush)) = (
-                            rt.CreateSolidColorBrush(&theme.badge_bg.to_d2d(), None),
-                            rt.CreateSolidColorBrush(&theme.text_muted.to_d2d(), None),
-                        ) {
-                            rt.FillRoundedRectangle(&pill_rect, &bg_brush);
-                            let mode_u16: Vec<u16> = layout.mode_label.encode_utf16().collect();
-                            rt.DrawText(
-                                &mode_u16,
-                                &self.d2d.fmt_badge,
-                                &pill_rect.rect,
-                                &fg_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                Default::default(),
-                            );
-                        }
+                        brush.SetColor(&theme.badge_bg.to_d2d());
+                        rt.FillRoundedRectangle(&pill_rect, &brush);
+                        brush.SetColor(&theme.text_muted.to_d2d());
+                        let mode_u16: Vec<u16> = layout.mode_label.encode_utf16().collect();
+                        rt.DrawText(
+                            &mode_u16,
+                            &self.d2d.fmt_badge,
+                            &pill_rect.rect,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            Default::default(),
+                        );
                     }
                 }
 
                 // Divider between preedit and candidates
                 if !layout.candidates.is_empty() {
-                    if let Ok(div_brush) = rt.CreateSolidColorBrush(&theme.divider.to_d2d(), None) {
-                        rt.DrawLine(
-                            D2D_POINT_2F {
-                                x: theme.padding_x,
-                                y: layout.divider_y,
-                            },
-                            D2D_POINT_2F {
-                                x: layout.width - theme.padding_x,
-                                y: layout.divider_y,
-                            },
-                            &div_brush,
-                            1.0,
-                            None,
-                        );
-                    }
+                    brush.SetColor(&theme.divider.to_d2d());
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: theme.padding_x,
+                            y: layout.divider_y,
+                        },
+                        D2D_POINT_2F {
+                            x: layout.width - theme.padding_x,
+                            y: layout.divider_y,
+                        },
+                        &brush,
+                        1.0,
+                        None,
+                    );
                 }
 
                 // Candidate rows #1..#8
@@ -374,13 +403,10 @@ mod imp {
                             radiusX: 5.0,
                             radiusY: 5.0,
                         };
-                        if let (Ok(hl_bg), Ok(hl_border)) = (
-                            rt.CreateSolidColorBrush(&theme.highlight_bg.to_d2d(), None),
-                            rt.CreateSolidColorBrush(&theme.highlight_border.to_d2d(), None),
-                        ) {
-                            rt.FillRoundedRectangle(&pill, &hl_bg);
-                            rt.DrawRoundedRectangle(&pill, &hl_border, 1.0, None);
-                        }
+                        brush.SetColor(&theme.highlight_bg.to_d2d());
+                        rt.FillRoundedRectangle(&pill, &brush);
+                        brush.SetColor(&theme.highlight_border.to_d2d());
+                        rt.DrawRoundedRectangle(&pill, &brush, 1.0, None);
                     }
 
                     // Candidate index (`1.`..`8.`)
@@ -389,24 +415,23 @@ mod imp {
                     } else {
                         theme.index_color
                     };
-                    if let Ok(idx_brush) = rt.CreateSolidColorBrush(&idx_color.to_d2d(), None) {
-                        let idx_str = format!("{}.", row.index);
-                        let idx_u16: Vec<u16> = idx_str.encode_utf16().collect();
-                        let idx_rect = D2D_RECT_F {
-                            left: theme.padding_x + 2.0,
-                            top: row.y_top,
-                            right: theme.padding_x + 24.0,
-                            bottom: row.y_top + row.height,
-                        };
-                        rt.DrawText(
-                            &idx_u16,
-                            &self.d2d.fmt_candidate_bold,
-                            &idx_rect,
-                            &idx_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                            Default::default(),
-                        );
-                    }
+                    brush.SetColor(&idx_color.to_d2d());
+                    let idx_str = format!("{}.", row.index);
+                    let idx_u16: Vec<u16> = idx_str.encode_utf16().collect();
+                    let idx_rect = D2D_RECT_F {
+                        left: theme.padding_x + 2.0,
+                        top: row.y_top,
+                        right: theme.padding_x + 24.0,
+                        bottom: row.y_top + row.height,
+                    };
+                    rt.DrawText(
+                        &idx_u16,
+                        &self.d2d.fmt_candidate_bold,
+                        &idx_rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        Default::default(),
+                    );
 
                     // Candidate text
                     let text_color = if row.is_selected {
@@ -420,59 +445,57 @@ mod imp {
                     } else {
                         &self.d2d.fmt_candidate
                     };
-                    if let Ok(text_brush) = rt.CreateSolidColorBrush(&text_color.to_d2d(), None) {
-                        let text_u16: Vec<u16> = row.text.encode_utf16().collect();
-                        let text_rect = D2D_RECT_F {
-                            left: text_left,
+                    brush.SetColor(&text_color.to_d2d());
+                    let text_u16: Vec<u16> = row.text.encode_utf16().collect();
+                    let text_rect = D2D_RECT_F {
+                        left: text_left,
+                        top: row.y_top,
+                        right: layout.width - theme.padding_x - 4.0,
+                        bottom: row.y_top + row.height,
+                    };
+                    rt.DrawText(
+                        &text_u16,
+                        text_fmt,
+                        &text_rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        Default::default(),
+                    );
+
+                    // Optional right-aligned comment/annotation
+                    if let Some(comment) = &row.comment {
+                        brush.SetColor(&theme.text_muted.to_d2d());
+                        let _ = self
+                            .d2d
+                            .fmt_comment
+                            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        let comment_u16: Vec<u16> = comment.encode_utf16().collect();
+                        let comment_rect = D2D_RECT_F {
+                            left: text_left + 40.0,
                             top: row.y_top,
                             right: layout.width - theme.padding_x - 4.0,
                             bottom: row.y_top + row.height,
                         };
                         rt.DrawText(
-                            &text_u16,
-                            text_fmt,
-                            &text_rect,
-                            &text_brush,
+                            &comment_u16,
+                            &self.d2d.fmt_comment,
+                            &comment_rect,
+                            &brush,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                             Default::default(),
                         );
-                    }
-
-                    // Optional right-aligned comment/annotation
-                    if let Some(comment) = &row.comment {
-                        if let Ok(comment_brush) =
-                            rt.CreateSolidColorBrush(&theme.text_muted.to_d2d(), None)
-                        {
-                            let _ = self
-                                .d2d
-                                .fmt_comment
-                                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                            let comment_u16: Vec<u16> = comment.encode_utf16().collect();
-                            let comment_rect = D2D_RECT_F {
-                                left: text_left + 40.0,
-                                top: row.y_top,
-                                right: layout.width - theme.padding_x - 4.0,
-                                bottom: row.y_top + row.height,
-                            };
-                            rt.DrawText(
-                                &comment_u16,
-                                &self.d2d.fmt_comment,
-                                &comment_rect,
-                                &comment_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                Default::default(),
-                            );
-                            let _ = self
-                                .d2d
-                                .fmt_comment
-                                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                        }
+                        let _ = self
+                            .d2d
+                            .fmt_comment
+                            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
                 }
 
                 if rt.EndDraw(None, None).is_err() {
-                    // Discard device-dependent render target on D2DERR_RECREATE_TARGET
+                    // Discard device-dependent resources on D2DERR_RECREATE_TARGET
                     self.d2d.render_target = None;
+                    self.d2d.brush = None;
+                    self.d2d.target_size = (0, 0);
                 }
             }
         }
@@ -490,13 +513,24 @@ mod imp {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<PopupState>;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext;
                 if !ptr.is_null() {
-                    if let Ok(mut state) = (*ptr).try_borrow_mut() {
+                    if let Ok(mut state) = (*ptr).state.try_borrow_mut() {
                         state.paint(hwnd);
                     }
                 }
                 let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == POLL_TIMER_ID => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext;
+                if !ptr.is_null() {
+                    if let Ok(mut cb_opt) = (*ptr).on_timer.try_borrow_mut() {
+                        if let Some(cb) = cb_opt.as_mut() {
+                            cb();
+                        }
+                    }
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -522,7 +556,10 @@ mod imp {
     /// Win32 non-activating Direct2D candidate popup handle.
     pub struct CandidatePopup {
         hwnd: HWND,
-        state: Box<RefCell<PopupState>>,
+        ctx: Box<WindowContext>,
+        visible: bool,
+        last_rect: (i32, i32, i32, i32),
+        timer_active: bool,
     }
 
     impl CandidatePopup {
@@ -530,11 +567,14 @@ mod imp {
         pub fn new(theme: CandWinTheme) -> Result<Self, String> {
             ensure_window_class();
             let d2d = D2DResources::new(&theme)?;
-            let state = Box::new(RefCell::new(PopupState {
-                theme,
-                layout: None,
-                d2d,
-            }));
+            let ctx = Box::new(WindowContext {
+                state: RefCell::new(PopupState {
+                    theme,
+                    layout: None,
+                    d2d,
+                }),
+                on_timer: RefCell::new(None),
+            });
 
             let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
             let hwnd = unsafe {
@@ -555,12 +595,18 @@ mod imp {
                 .map_err(|e| format!("CreateWindowExW failed: {e}"))?
             };
 
-            let raw_ptr = &*state as *const RefCell<PopupState> as isize;
+            let raw_ptr = &*ctx as *const WindowContext as isize;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
             }
 
-            Ok(Self { hwnd, state })
+            Ok(Self {
+                hwnd,
+                ctx,
+                visible: false,
+                last_rect: (0, 0, 320, 200),
+                timer_active: false,
+            })
         }
 
         /// Update contents from `snapshot` and position the popup near screen coordinates `(x, y)`.
@@ -570,37 +616,88 @@ mod imp {
                 return;
             }
             let (w, h) = {
-                let mut st = self.state.borrow_mut();
+                let mut st = self.ctx.state.borrow_mut();
                 let layout = CandWinLayout::from_snapshot(snapshot, &st.theme);
                 let dims = (layout.width.ceil() as i32, layout.height.ceil() as i32);
                 st.layout = Some(layout);
                 dims
             };
 
+            let next_rect = (x, y, w, h);
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                if !self.visible {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    self.visible = true;
+                    self.last_rect = next_rect;
+                } else if self.last_rect != next_rect {
+                    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+                    if self.last_rect.0 == x && self.last_rect.1 == y {
+                        flags |= SWP_NOMOVE;
+                    }
+                    if self.last_rect.2 == w && self.last_rect.3 == h {
+                        flags |= SWP_NOSIZE;
+                    }
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, flags);
+                    self.last_rect = next_rect;
+                }
                 let _ = InvalidateRect(self.hwnd, None::<*const RECT>, false);
+                // Present immediately on the current turn (D2D1_PRESENT_OPTIONS_IMMEDIATELY makes
+                // paint sub-millisecond) so heavy host apps do not delay candidate redraws.
+                let _ = UpdateWindow(self.hwnd);
             }
         }
 
         /// Hide the candidate popup without disturbing host application focus.
         pub fn hide(&mut self) {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.stop_poll_timer();
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+        }
+
+        /// Register an STA-thread callback invoked when the Win32 refinement poll timer fires.
+        pub fn set_poll_timer_callback<F>(&mut self, cb: F)
+        where
+            F: FnMut() + 'static,
+        {
+            *self.ctx.on_timer.borrow_mut() = Some(Box::new(cb));
+        }
+
+        /// Start (or keep running) the lightweight Win32 poll timer on this popup's `HWND`.
+        pub fn start_poll_timer(&mut self, interval_ms: u32) {
+            if !self.timer_active {
+                unsafe {
+                    if SetTimer(self.hwnd, POLL_TIMER_ID, interval_ms.max(1), None) != 0 {
+                        self.timer_active = true;
+                    }
+                }
+            }
+        }
+
+        /// Stop the refinement poll timer if running.
+        pub fn stop_poll_timer(&mut self) {
+            if self.timer_active {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, POLL_TIMER_ID);
+                }
+                self.timer_active = false;
             }
         }
 
         /// Replace the active visual theme and trigger a repaint on next update.
         pub fn set_theme(&mut self, theme: CandWinTheme) {
-            let mut st = self.state.borrow_mut();
+            let mut st = self.ctx.state.borrow_mut();
             st.d2d.rebuild_formats(&theme);
             st.theme = theme;
         }
@@ -613,6 +710,7 @@ mod imp {
 
     impl Drop for CandidatePopup {
         fn drop(&mut self) {
+            self.stop_poll_timer();
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
@@ -660,6 +758,16 @@ mod imp {
         pub fn set_theme(&mut self, theme: CandWinTheme) {
             self.theme = theme;
         }
+
+        pub fn set_poll_timer_callback<F>(&mut self, _cb: F)
+        where
+            F: FnMut() + 'static,
+        {
+        }
+
+        pub fn start_poll_timer(&mut self, _interval_ms: u32) {}
+
+        pub fn stop_poll_timer(&mut self) {}
     }
 }
 

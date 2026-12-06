@@ -4,7 +4,7 @@
 #![cfg(windows)]
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use tiger_candwin::{CandWinLayout, CandWinTheme, CandidatePopup};
 use tiger_types::{InputMode, SessionSnapshot};
@@ -22,6 +22,11 @@ use windows::Win32::UI::TextServices::{
 use crate::client::DaemonBridge;
 use crate::key_map::{map_virtual_key, query_modifiers};
 
+/// Polling interval (ms) for fetching completed background Stage-2 neural refinements.
+const REFINED_POLL_INTERVAL_MS: u32 = 12;
+/// Safety cap on consecutive empty poll ticks (~1.5s) before stopping the timer.
+const MAX_REFINED_POLL_TICKS: u16 = 125;
+
 /// Shared mutable state for a single STA-thread `TigerTextService` instance.
 struct ServiceState {
     thread_mgr: Option<ITfThreadMgr>,
@@ -30,6 +35,12 @@ struct ServiceState {
     bridge: DaemonBridge,
     candwin: Option<CandidatePopup>,
     is_composing: bool,
+    latest_revision: u64,
+    pending_neural_revision: Option<u64>,
+    pending_poll_ticks: u16,
+    last_context: Option<ITfContext>,
+    last_comp_sink: Option<ITfCompositionSink>,
+    last_popup_pos: (i32, i32),
 }
 
 impl ServiceState {
@@ -42,25 +53,126 @@ impl ServiceState {
             bridge: DaemonBridge::new(app_id),
             candwin: None,
             is_composing: false,
+            latest_revision: 0,
+            pending_neural_revision: None,
+            pending_poll_ticks: 0,
+            last_context: None,
+            last_comp_sink: None,
+            last_popup_pos: (160, 160),
         }
     }
 
+    fn stop_poll_timer(&mut self) {
+        if let Some(popup) = self.candwin.as_mut() {
+            popup.stop_poll_timer();
+        }
+    }
+
+    fn start_poll_timer(&mut self) {
+        if let Some(popup) = self.candwin.as_mut() {
+            popup.start_poll_timer(REFINED_POLL_INTERVAL_MS);
+        }
+    }
+
+    fn clear_pending_refinement(&mut self) {
+        self.pending_neural_revision = None;
+        self.pending_poll_ticks = 0;
+        self.stop_poll_timer();
+    }
+
     fn hide_popup(&mut self) {
+        self.clear_pending_refinement();
         if let Some(popup) = self.candwin.as_mut() {
             popup.hide();
         }
     }
 
-    fn update_popup(&mut self, x: i32, y: i32, snapshot: &SessionSnapshot) {
+    fn update_popup(
+        &mut self,
+        x: i32,
+        y: i32,
+        snapshot: &SessionSnapshot,
+        state_rc: &Rc<RefCell<ServiceState>>,
+    ) {
+        self.last_popup_pos = (x, y);
         if !CandWinLayout::should_show(snapshot) {
             self.hide_popup();
             return;
         }
         if self.candwin.is_none() {
-            self.candwin = CandidatePopup::new(CandWinTheme::dark_default()).ok();
+            if let Ok(mut popup) = CandidatePopup::new(CandWinTheme::dark_default()) {
+                let weak = Rc::downgrade(state_rc);
+                popup.set_poll_timer_callback(move || {
+                    on_refined_poll_tick(&weak);
+                });
+                self.candwin = Some(popup);
+            }
         }
         if let Some(popup) = self.candwin.as_mut() {
             popup.update_and_show(x, y, snapshot);
+        }
+    }
+}
+
+/// STA-thread timer callback polling `tiger-mixed-ime-daemon` for completed Stage-2 refinement.
+fn on_refined_poll_tick(weak_state: &Weak<RefCell<ServiceState>>) {
+    let Some(state_rc) = weak_state.upgrade() else {
+        return;
+    };
+
+    let edit_request = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let Some(rev) = st.pending_neural_revision else {
+            st.stop_poll_timer();
+            return;
+        };
+        if !st.is_composing || st.latest_revision != rev {
+            st.clear_pending_refinement();
+            return;
+        }
+        st.pending_poll_ticks = st.pending_poll_ticks.saturating_add(1);
+        if st.pending_poll_ticks > MAX_REFINED_POLL_TICKS {
+            st.clear_pending_refinement();
+            return;
+        }
+
+        let Some(refined) = st.bridge.poll_refined(rev) else {
+            return;
+        };
+
+        st.clear_pending_refinement();
+        if refined.revision != st.latest_revision {
+            return;
+        }
+
+        let (x, y) = st.last_popup_pos;
+        st.update_popup(x, y, &refined, &state_rc);
+
+        match (st.last_context.clone(), st.last_comp_sink.clone()) {
+            (Some(context), Some(comp_sink)) => Some((st.client_id, context, comp_sink, refined)),
+            _ => None,
+        }
+    };
+
+    // Request the inline preedit update strictly after dropping `state_rc`'s mutable borrow.
+    if let Some((client_id, context, comp_sink, snapshot)) = edit_request {
+        let session: ITfEditSession = CompositionEditSession {
+            state: Rc::clone(&state_rc),
+            context: context.clone(),
+            comp_sink,
+            snapshot,
+            is_refinement: true,
+        }
+        .into();
+
+        unsafe {
+            let _ = context.RequestEditSession(
+                client_id,
+                &session,
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+            );
         }
     }
 }
@@ -101,6 +213,8 @@ impl ITfTextInputProcessor_Impl for TigerTextService_Impl {
         }
         st.composition = None;
         st.is_composing = false;
+        st.last_context = None;
+        st.last_comp_sink = None;
         st.hide_popup();
         st.candwin = None;
         st.bridge.destroy_session();
@@ -174,9 +288,22 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
             (action, st.client_id)
         };
 
+        let comp_sink: ITfCompositionSink = self.to_interface();
         let snapshot = {
             let mut st = self.state.borrow_mut();
-            st.bridge.process_key(action, false)
+            let snap = st.bridge.process_key_fast(action, false);
+            if let Some(ref s) = snap {
+                st.latest_revision = s.revision;
+                st.last_context = Some(context.clone());
+                st.last_comp_sink = Some(comp_sink.clone());
+                if s.neural_pending {
+                    st.pending_neural_revision = Some(s.revision);
+                    st.pending_poll_ticks = 0;
+                } else {
+                    st.clear_pending_refinement();
+                }
+            }
+            snap
         };
 
         // Graceful passthrough if tiger-mixed-ime-daemon is not running.
@@ -184,12 +311,12 @@ impl ITfKeyEventSink_Impl for TigerTextService_Impl {
             return Ok(FALSE);
         };
 
-        let comp_sink: ITfCompositionSink = self.to_interface();
         let session: ITfEditSession = CompositionEditSession {
             state: Rc::clone(&self.state),
             context: context.clone(),
             comp_sink,
             snapshot,
+            is_refinement: false,
         }
         .into();
 
@@ -249,14 +376,25 @@ struct CompositionEditSession {
     context: ITfContext,
     comp_sink: ITfCompositionSink,
     snapshot: SessionSnapshot,
+    is_refinement: bool,
 }
 
 impl ITfEditSession_Impl for CompositionEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         let mut st = self.state.borrow_mut();
 
+        if self.is_refinement
+            && (!st.is_composing || st.latest_revision != self.snapshot.revision)
+        {
+            return Ok(());
+        }
+
         let preedit_text = compose_preedit_text(&self.snapshot);
-        let committed_text = self.snapshot.committed.as_deref();
+        let committed_text = if self.is_refinement {
+            None
+        } else {
+            self.snapshot.committed.as_deref()
+        };
         let has_preedit = !preedit_text.is_empty() && self.snapshot.mode != InputMode::Idle;
 
         // 1. Handle committed text (Space / Enter / digit selection / smart punctuation).
@@ -322,7 +460,14 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
             }
 
             st.is_composing = true;
-            st.update_popup(popup_pos.0, popup_pos.1, &self.snapshot);
+            st.update_popup(popup_pos.0, popup_pos.1, &self.snapshot, &self.state);
+            if self.snapshot.neural_pending
+                && st.pending_neural_revision == Some(self.snapshot.revision)
+            {
+                st.start_poll_timer();
+            } else {
+                st.stop_poll_timer();
+            }
         } else {
             if let Some(comp) = st.composition.take() {
                 if committed_text.is_none() {

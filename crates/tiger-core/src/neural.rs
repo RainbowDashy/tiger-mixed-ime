@@ -573,18 +573,19 @@ fn dot_i8_f32(w: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
-/// Hardware FMA on native targets (`vfmadd231ps` / `fmla`), or `a * b + c` on `wasm32` so
-/// LLVM emits native `f32x4.mul` + `f32x4.add` SIMD128 instructions instead of scalar software
-/// `libm::fmaf` calls.
+/// Hardware FMA when enabled on the compile target (`+fma` on x86_64 -> `vfmadd231ps`, or
+/// `aarch64` NEON -> `fmla`), falling back to `a * b + c` on targets without hardware FMA
+/// (such as baseline `x86_64` SSE2 or `wasm32`) so LLVM auto-vectorizes instead of emitting
+/// scalar software `libm::fmaf` calls.
 #[inline(always)]
 fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        a * b + c
-    }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
+    {
+        a * b + c
     }
 }
 
