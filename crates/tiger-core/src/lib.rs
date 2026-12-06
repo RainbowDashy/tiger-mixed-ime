@@ -34,6 +34,25 @@ use tiger_types::{
     UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
 };
 
+/// Load persisted global `DecodeConfig` from `<user_dir>/config.json`, falling back to defaults.
+pub fn load_persisted_config(user_dir: &Path) -> DecodeConfig {
+    let path = user_dir.join("config.json");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DecodeConfig>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist global `DecodeConfig` to `<user_dir>/config.json`.
+pub fn save_persisted_config(user_dir: &Path, config: &DecodeConfig) -> Result<(), String> {
+    fs::create_dir_all(user_dir)
+        .map_err(|e| format!("Failed to create user_dir {}: {e}", user_dir.display()))?;
+    let path = user_dir.join("config.json");
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize config.json: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
 pub struct Engine {
     pub(crate) dict: TigerDict,
     pub(crate) lexicon: EnglishLexicon,
@@ -73,11 +92,16 @@ impl Engine {
         };
 
         let model_dirs = build_model_search_dirs(data_dir, user_dir);
+        let mut fivegram_model: Option<String> = None;
 
         if let Ok(fg_env) = std::env::var("TIGER_FIVEGRAM_BIN") {
             let fg_path = Path::new(fg_env.trim());
             if fg_path.is_file() {
                 let fg = FivegramLm::load(fg_path)?;
+                fivegram_model = fg_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string());
                 lm.set_fivegram(fg);
             }
         } else {
@@ -90,6 +114,7 @@ impl Engine {
                     let candidate = dir.join(fname);
                     if candidate.is_file() {
                         let fg = FivegramLm::load(&candidate)?;
+                        fivegram_model = Some(fname.to_string());
                         lm.set_fivegram(fg);
                         break 'fg_search;
                     }
@@ -97,11 +122,16 @@ impl Engine {
             }
         }
 
+        let mut neural_model: Option<String> = None;
         let loaded_neural = if let Ok(nn_env) = std::env::var("TIGER_NEURAL_BIN") {
             let trimmed = nn_env.trim();
             if !trimmed.is_empty() {
                 let nn_path = Path::new(trimmed);
                 if nn_path.is_file() {
+                    neural_model = nn_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string());
                     Some(TinyTransformerLm::load(nn_path)?)
                 } else {
                     None
@@ -121,6 +151,7 @@ impl Engine {
                 ] {
                     let candidate = dir.join(fname);
                     if candidate.is_file() {
+                        neural_model = Some(fname.to_string());
                         found = Some(TinyTransformerLm::load(&candidate)?);
                         break 'nn_search;
                     }
@@ -170,7 +201,10 @@ impl Engine {
                 .or_else(|_| UserStore::open_in_memory())?,
         );
 
-        Ok(Self::assemble(dict, lexicon, lm, companion, store))
+        let mut engine = Self::assemble(dict, lexicon, lm, companion, store);
+        engine.stats.fivegram_model = fivegram_model;
+        engine.stats.neural_model = neural_model;
+        Ok(engine)
     }
 
     fn load_text_assets(data_dir: &Path) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
@@ -267,6 +301,8 @@ impl Engine {
             quick_symbol_count: companion.quick_symbol_count(),
             has_fivegram: lm.has_fivegram(),
             has_neural: lm.has_neural(),
+            fivegram_model: None,
+            neural_model: None,
         };
         Self {
             dict,

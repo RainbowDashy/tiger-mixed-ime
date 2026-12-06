@@ -66,7 +66,7 @@ By default, the engine runs with the built-in 3-gram model in `data\`. To enable
 %LOCALAPPDATA%\tiger-mixed-ime\models\
 ```
 
-Then restart `tiger-mixed-ime-daemon.exe`. Release builds of `tiger-mixed-ime-daemon.exe` run silently without a console window, and the Named Pipe `\\.\pipe\tiger-mixed-ime` grants AppContainer (`S-1-15-2-1` / `S-1-15-2-2`) Low-Integrity access so Win11 Notepad, Windows Search, and sandboxed apps work out of the box.
+Then click **Reload Engine & Models (热重载引擎与模型)** from the system tray icon (or in Settings at `http://127.0.0.1:4399`) to load them live without restarting `tiger-mixed-ime-daemon.exe`. Release builds of `tiger-mixed-ime-daemon.exe` run silently in the system tray (no console window), persist global settings in `%LOCALAPPDATA%\tiger-mixed-ime\config.json` across all active TSF windows, and grant AppContainer (`S-1-15-2-1` / `S-1-15-2-2`) Low-Integrity access on `\\.\pipe\tiger-mixed-ime` so Win11 Notepad, Windows Search, and sandboxed apps work out of the box.
 
 ---
 

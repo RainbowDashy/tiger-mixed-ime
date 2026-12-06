@@ -33,7 +33,7 @@ tiger-mixed-ime/
 │   ├── tiger-core/     # 虎码分层字典、TGRLM04/TCSKNM03 五阶与 TGRNN02/TGRNN01 神经重排、束搜索、状态机与 AsyncEngineHost
 │   ├── tiger-ipc/      # 面向跨平台输入法外壳的 JSON IPC 协议与传输层（含 ProcessKeyFast / PollRefined）
 │   ├── tiger-ffi/      # 面向 Windows TSF / macOS IMK / fcitx5 的 C ABI 封装（include/tiger_ffi.h）
-│   └── tiger-server/   # 后台守护进程（`tiger-mixed-ime-daemon`）：本地零外部框架 HTTP 沙盒与 IPC 服务
+│   └── tiger-server/   # 后台守护进程（`tiger-mixed-ime-daemon`：IPC + 精简设置页 + 托盘）与开发调参沙盒（`tiger-sandbox`）
 ├── data/               # 虎码词表、英文技术词库、三阶/词凝聚度基线、拆根与反查表
 ├── docs/               # DESIGN.md（架构规范）、METHODOLOGY.md（解码方法论）、TRAINING.md（训练手册）、COLAB.md
 └── tools/              # 语料构建、评测拉取与 Colab 训练脚本
@@ -46,7 +46,7 @@ tiger-mixed-ime/
 cargo test --release
 
 # 启动本地可视化实打与调参沙盒 (默认监听 http://127.0.0.1:4399)
-cargo run --release -p tiger-server
+cargo run --release --bin tiger-sandbox
 ```
 
 ## 基准评测

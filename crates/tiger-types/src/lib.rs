@@ -359,6 +359,25 @@ pub struct EngineStats {
     pub has_fivegram: bool,
     #[serde(default)]
     pub has_neural: bool,
+    #[serde(default)]
+    pub fivegram_model: Option<String>,
+    #[serde(default)]
+    pub neural_model: Option<String>,
+}
+
+/// Cross-platform runtime status returned by `AsyncEngineHost` for Settings UIs (Windows/Linux/macOS/Android).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub stats: EngineStats,
+    pub default_config: DecodeConfig,
+    pub active_sessions: usize,
+    pub live_entities: usize,
+    #[serde(default)]
+    pub data_dir: Option<String>,
+    #[serde(default)]
+    pub user_dir: Option<String>,
+    #[serde(default)]
+    pub models_dir: Option<String>,
 }
 
 /// Persistent user-defined custom phrase stored in SQLite (`custom_phrases` table).

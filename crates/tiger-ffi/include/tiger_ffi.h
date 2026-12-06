@@ -14,6 +14,10 @@ typedef struct TigerEngineHandle TigerEngineHandle;
 /// Load engine from `data_dir` (UTF-8 path). Returns NULL on failure.
 TigerEngineHandle *tiger_engine_new(const char *data_dir);
 
+/// Load read-only assets from `data_dir` and store writable `config.json`, `user_habits.db`, and
+/// optional user models (`models/`) inside `user_dir` (may be NULL to fall back to `data_dir`).
+TigerEngineHandle *tiger_engine_new_with_user_dir(const char *data_dir, const char *user_dir);
+
 /// Destroy an engine handle created by `tiger_engine_new`. Safe to call with NULL.
 void tiger_engine_free(TigerEngineHandle *engine);
 
@@ -87,6 +91,40 @@ char *tiger_import_sync_json(TigerEngineHandle *engine, const char *sync_json);
 
 /// Return `EngineStats` as JSON. Caller frees with `tiger_string_free`.
 char *tiger_get_stats_json(TigerEngineHandle *engine);
+
+/// Return `RuntimeStatus` (stats, persisted default config, sessions, dirs) as JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_get_status_json(TigerEngineHandle *engine);
+
+/// Return the persisted global default `DecodeConfig` as JSON. Caller frees with `tiger_string_free`.
+char *tiger_get_default_config_json(TigerEngineHandle *engine);
+
+/// Update & persist the global default `DecodeConfig` and broadcast to all active sessions.
+/// Returns updated `DecodeConfig` JSON. Caller frees with `tiger_string_free`.
+char *tiger_set_default_config_json(TigerEngineHandle *engine, const char *config_json);
+
+/// Hot-reload dictionaries, models, user store, and `config.json`, returning `RuntimeStatus` JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_reload_engine_json(TigerEngineHandle *engine);
+
+/// Return `UserStoreSummary` (custom phrases, habits, lookup notebook) as JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_get_user_store_json(TigerEngineHandle *engine);
+
+/// Upsert a custom phrase from `UpsertPhraseRequest` JSON, returning `UserStoreSummary` JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_upsert_phrase_json(TigerEngineHandle *engine, const char *req_json);
+
+/// Delete a custom phrase by ID, returning `UserStoreSummary` JSON. Caller frees with `tiger_string_free`.
+char *tiger_delete_phrase_json(TigerEngineHandle *engine, int64_t phrase_id);
+
+/// Clear learned habits (and optionally phrases/notebook), returning `UserStoreSummary` JSON.
+/// Caller frees with `tiger_string_free`.
+char *tiger_clear_habits_json(
+    TigerEngineHandle *engine,
+    bool clear_phrases,
+    bool clear_notebook
+);
 
 /// Free a UTF-8 C string returned by any `tiger_*` function. Safe to call with NULL.
 void tiger_string_free(char *ptr);

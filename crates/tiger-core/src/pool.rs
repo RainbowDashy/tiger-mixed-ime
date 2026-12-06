@@ -2,16 +2,17 @@
 //! and preemptible two-phase asynchronous Stage-2 neural reranking (`AsyncEngineHost`).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 
-use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
+use tiger_types::{DecodeConfig, EngineStats, KeyAction, RuntimeStatus, SessionSnapshot};
 
 use crate::lm::is_cjk_char;
 use crate::neural::NeuralCancelToken;
 use crate::session::Session;
-use crate::Engine;
+use crate::{load_persisted_config, save_persisted_config, Engine};
 
 /// Maximum number of concurrently active input sessions retained in `SessionPool` / `AsyncEngineHost`.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -22,6 +23,22 @@ pub const MAX_LIVE_ENTITIES: usize = 256;
 #[inline]
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[inline]
+fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match rw.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[inline]
+fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match rw.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -379,6 +396,13 @@ impl SessionDirectory {
             .map(|entry| Arc::clone(&entry.gen_seq))
             .collect()
     }
+
+    fn all_entries(&self) -> Vec<(u64, Arc<SessionEntry>)> {
+        self.entries
+            .iter()
+            .map(|(&id, entry)| (id, Arc::clone(entry)))
+            .collect()
+    }
 }
 
 struct WorkerQueue {
@@ -388,7 +412,10 @@ struct WorkerQueue {
 }
 
 struct AsyncWorkerShared {
-    engine: Arc<Engine>,
+    engine: RwLock<Arc<Engine>>,
+    default_config: RwLock<DecodeConfig>,
+    data_dir: Option<PathBuf>,
+    user_dir: Option<PathBuf>,
     sessions: Mutex<SessionDirectory>,
     live_context: Mutex<LiveContextBuffer>,
     /// Completed background Stage-2 snapshots keyed by `session_id`, tagged with `expected_gen`.
@@ -399,9 +426,10 @@ struct AsyncWorkerShared {
 /// Deep-module multi-session host with per-session lock-free `NeuralCancelToken` preemption and
 /// a single bounded background worker thread for two-phase asynchronous Stage-2 neural reranking.
 ///
-/// Lock hierarchy invariant: all metadata locks (`sessions`, `live_context`, `refined_ready`,
-/// `queue`) are leaf locks and are NEVER nested with each other or held while decoding inside
-/// `entry.session`, making deadlocks structurally impossible and ensuring cross-session isolation.
+/// Lock hierarchy invariant: all metadata locks (`engine`, `default_config`, `sessions`,
+/// `live_context`, `refined_ready`, `queue`) are leaf locks and are NEVER nested with each other
+/// or held while decoding inside `entry.session`, making deadlocks structurally impossible and
+/// ensuring cross-session isolation.
 pub struct AsyncEngineHost {
     shared: Arc<AsyncWorkerShared>,
     worker: Option<JoinHandle<()>>,
@@ -410,8 +438,36 @@ pub struct AsyncEngineHost {
 impl AsyncEngineHost {
     /// Create a new `AsyncEngineHost` sharing `engine` and spawn its single background worker thread.
     pub fn new(engine: Arc<Engine>) -> Self {
+        Self::new_with_metadata(engine, DecodeConfig::default(), None, None)
+    }
+
+    /// Load `Engine` from `data_dir` with writable per-user data/config/models in `user_dir`,
+    /// restoring persisted `<user_dir>/config.json` (if present) as the global default config.
+    pub fn from_dirs(data_dir: PathBuf, user_dir: Option<PathBuf>) -> Result<Self, String> {
+        let engine = Engine::load_from_dir_with_user_dir(&data_dir, user_dir.as_deref())?;
+        let default_config = user_dir
+            .as_deref()
+            .map(load_persisted_config)
+            .unwrap_or_default();
+        Ok(Self::new_with_metadata(
+            Arc::new(engine),
+            default_config,
+            Some(data_dir),
+            user_dir,
+        ))
+    }
+
+    fn new_with_metadata(
+        engine: Arc<Engine>,
+        default_config: DecodeConfig,
+        data_dir: Option<PathBuf>,
+        user_dir: Option<PathBuf>,
+    ) -> Self {
         let shared = Arc::new(AsyncWorkerShared {
-            engine,
+            engine: RwLock::new(engine),
+            default_config: RwLock::new(default_config),
+            data_dir,
+            user_dir,
             sessions: Mutex::new(SessionDirectory::new()),
             live_context: Mutex::new(LiveContextBuffer::new()),
             refined_ready: Mutex::new(HashMap::new()),
@@ -433,9 +489,96 @@ impl AsyncEngineHost {
         Self { shared, worker }
     }
 
-    /// Borrow the underlying shared `Engine`.
-    pub fn engine(&self) -> &Engine {
-        &self.shared.engine
+    /// Clone a handle to the currently active shared `Engine` (leaf read lock, hot-reload safe).
+    pub fn engine(&self) -> Arc<Engine> {
+        Arc::clone(&read_unpoison(&self.shared.engine))
+    }
+
+    /// Read the persisted global default `DecodeConfig`.
+    pub fn default_config(&self) -> DecodeConfig {
+        read_unpoison(&self.shared.default_config).clone()
+    }
+
+    /// Update and persist the global default `DecodeConfig` (to `<user_dir>/config.json` when
+    /// configured) and immediately broadcast it to all currently active sessions.
+    pub fn update_default_config(&self, config: DecodeConfig) -> Result<DecodeConfig, String> {
+        if let Some(udir) = self.shared.user_dir.as_deref() {
+            save_persisted_config(udir, &config)?;
+        }
+        *write_unpoison(&self.shared.default_config) = config.clone();
+
+        let engine = self.engine();
+        let entries = lock_unpoison(&self.shared.sessions).all_entries();
+        for (session_id, entry) in entries {
+            let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.clear_stale_async_state(session_id, my_gen);
+            let mut session = lock_unpoison(&entry.session);
+            let _ = session.set_config(&engine, config.clone());
+        }
+        Ok(config)
+    }
+
+    /// Hot-reload dictionaries, 5-gram/neural models (including `<user_dir>/models/`), user store,
+    /// and `<user_dir>/config.json` without dropping active sessions or blocking typing during I/O.
+    pub fn reload_engine(&self) -> Result<EngineStats, String> {
+        let Some(data_dir) = self.shared.data_dir.as_deref() else {
+            return Err("Cannot reload an in-memory Engine without a configured data_dir".to_string());
+        };
+        let user_dir = self.shared.user_dir.as_deref();
+        let new_engine = Arc::new(Engine::load_from_dir_with_user_dir(data_dir, user_dir)?);
+        let new_stats = new_engine.stats();
+        let new_config = user_dir.map(load_persisted_config);
+
+        *write_unpoison(&self.shared.engine) = Arc::clone(&new_engine);
+        if let Some(cfg) = &new_config {
+            *write_unpoison(&self.shared.default_config) = cfg.clone();
+        }
+
+        let entries = lock_unpoison(&self.shared.sessions).all_entries();
+        for (session_id, entry) in entries {
+            let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.clear_stale_async_state(session_id, my_gen);
+            if let Some(cfg) = &new_config {
+                let mut session = lock_unpoison(&entry.session);
+                let _ = session.set_config(&new_engine, cfg.clone());
+            }
+        }
+        Ok(new_stats)
+    }
+
+    /// Return structured cross-platform runtime status for Settings UIs (Windows/Linux/macOS/Android).
+    pub fn runtime_status(&self) -> RuntimeStatus {
+        let engine = self.engine();
+        let data_dir = self
+            .shared
+            .data_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let user_dir = self
+            .shared
+            .user_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let models_dir = self
+            .shared
+            .user_dir
+            .as_ref()
+            .map(|p| p.join("models").to_string_lossy().into_owned())
+            .or_else(|| data_dir.clone());
+        RuntimeStatus {
+            stats: engine.stats(),
+            default_config: self.default_config(),
+            active_sessions: self.active_session_count(),
+            live_entities: self.live_entity_count(),
+            data_dir,
+            user_dir,
+            models_dir,
+        }
+    }
+
+    /// Create a new LRU-managed session bound to `app_id` using the current global `default_config()`.
+    pub fn create_session_default(&self, app_id: Option<String>) -> u64 {
+        self.create_session(app_id, self.default_config())
     }
 
     /// Create a new LRU-managed session bound to `app_id`, preempting any evicted session.
@@ -511,8 +654,9 @@ impl AsyncEngineHost {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
         let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.clear_stale_async_state(session_id, my_gen);
+        let engine = self.engine();
         let mut session = lock_unpoison(&entry.session);
-        Some(session.set_config(&self.shared.engine, config))
+        Some(session.set_config(&engine, config))
     }
 
     /// Reset a session's preedit buffer (and optionally committed history), returning a snapshot.
@@ -520,15 +664,17 @@ impl AsyncEngineHost {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
         let my_gen = entry.gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.clear_stale_async_state(session_id, my_gen);
+        let engine = self.engine();
         let mut session = lock_unpoison(&entry.session);
-        Some(session.reset(clear_history, &self.shared.engine))
+        Some(session.reset(clear_history, &engine))
     }
 
     /// Take a read-only snapshot of `session_id`.
     pub fn snapshot(&self, session_id: u64) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get(session_id)?;
+        let engine = self.engine();
         let session = lock_unpoison(&entry.session);
-        Some(session.snapshot(&self.shared.engine))
+        Some(session.snapshot(&engine))
     }
 
     /// Process a keystroke synchronously with full Stage-1 + Stage-2 decoding and cross-keystroke
@@ -540,10 +686,11 @@ impl AsyncEngineHost {
         secure_input: bool,
     ) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        let engine = self.engine();
         if secure_input {
             let mut session = lock_unpoison(&entry.session);
             return Some(session.process_key_with_options(
-                &self.shared.engine,
+                &engine,
                 action,
                 true,
                 None,
@@ -558,7 +705,7 @@ impl AsyncEngineHost {
         let cancel_token = Some(NeuralCancelToken::new(&entry.gen_seq, my_gen));
         let mut session = lock_unpoison(&entry.session);
         Some(session.process_key_with_options(
-            &self.shared.engine,
+            &engine,
             action,
             false,
             live_arc.as_deref(),
@@ -581,10 +728,11 @@ impl AsyncEngineHost {
         secure_input: bool,
     ) -> Option<SessionSnapshot> {
         let entry = lock_unpoison(&self.shared.sessions).get_and_touch(session_id)?;
+        let engine = self.engine();
         if secure_input {
             let mut session = lock_unpoison(&entry.session);
             return Some(session.process_key_with_options(
-                &self.shared.engine,
+                &engine,
                 action,
                 true,
                 None,
@@ -600,7 +748,7 @@ impl AsyncEngineHost {
         let snapshot = {
             let mut session = lock_unpoison(&entry.session);
             session.process_key_with_options(
-                &self.shared.engine,
+                &engine,
                 action,
                 false,
                 live_arc.as_deref(),
@@ -725,6 +873,7 @@ fn worker_loop(shared: Arc<AsyncWorkerShared>) {
             continue;
         }
 
+        let engine = Arc::clone(&read_unpoison(&shared.engine));
         let live_arc = lock_unpoison(&shared.live_context).snapshot_arc();
         let cancel_token = NeuralCancelToken::new(&entry.gen_seq, expected_gen);
         let refined = {
@@ -733,7 +882,7 @@ fn worker_loop(shared: Arc<AsyncWorkerShared>) {
                 None
             } else {
                 session.refine_pending_neural(
-                    &shared.engine,
+                    &engine,
                     live_arc.as_deref(),
                     Some(cancel_token),
                 )
@@ -931,5 +1080,52 @@ B\t写仅\t-2.4\n\
             start.elapsed() < Duration::from_secs(3),
             "dropping AsyncEngineHost must join worker thread promptly without deadlock"
         );
+    }
+
+    #[test]
+    fn test_async_engine_host_config_persistence_broadcast_and_reload() {
+        let pid = std::process::id();
+        let tmp_root = std::env::temp_dir().join(format!("tiger-host-reload-test-{pid}"));
+        let tmp_data = tmp_root.join("data");
+        let tmp_user = tmp_root.join("user");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_data).expect("create tmp_data");
+        std::fs::write(tmp_data.join("tigress.dict.yaml"), "...\n我\t2302420\tt\ttu\n")
+            .expect("write dict");
+        std::fs::write(tmp_data.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").expect("write en");
+        std::fs::write(tmp_data.join("zh_lm.tsv"), "U\t我\t-4.7\n").expect("write lm");
+
+        {
+            let host =
+                AsyncEngineHost::from_dirs(tmp_data.clone(), Some(tmp_user.clone())).expect("load");
+            let sid = host.create_session_default(Some("notepad.exe".to_string()));
+            assert!(!host.get_config(sid).unwrap().enable_1jian_stem2);
+
+            let mut updated = host.default_config();
+            updated.enable_1jian_stem2 = true;
+            updated.page_size = 5;
+            host.update_default_config(updated).expect("persist config");
+
+            // Active session received the broadcast immediately
+            let sess_cfg = host.get_config(sid).unwrap();
+            assert!(sess_cfg.enable_1jian_stem2);
+            assert_eq!(sess_cfg.page_size, 5);
+            assert!(tmp_user.join("config.json").is_file());
+
+            // Hot reload succeeds and preserves config
+            let stats = host.reload_engine().expect("reload engine");
+            assert!(stats.tiger_char_count >= 1);
+            assert!(host.get_config(sid).unwrap().enable_1jian_stem2);
+        }
+
+        // Fresh host restores persisted config.json automatically
+        let host2 =
+            AsyncEngineHost::from_dirs(tmp_data, Some(tmp_user)).expect("reload fresh host");
+        assert!(host2.default_config().enable_1jian_stem2);
+        assert_eq!(host2.default_config().page_size, 5);
+        let sid2 = host2.create_session_default(None);
+        assert_eq!(host2.get_config(sid2).unwrap().page_size, 5);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

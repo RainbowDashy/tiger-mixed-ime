@@ -5,13 +5,14 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::PathBuf;
 use std::ptr;
-use std::sync::Arc;
 
 use serde::Serialize;
-use tiger_core::{AsyncEngineHost, Engine};
-use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot, UserSyncSnapshot};
+use tiger_core::AsyncEngineHost;
+use tiger_types::{
+    DecodeConfig, KeyAction, SessionSnapshot, UpsertPhraseRequest, UserSyncSnapshot,
+};
 
 /// Opaque handle owning a preemptible two-phase `AsyncEngineHost`.
 pub struct TigerEngineHandle {
@@ -58,6 +59,20 @@ fn to_c_string_ptr<T: Serialize>(value: &T) -> *mut c_char {
 /// `data_dir`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn tiger_engine_new(data_dir: *const c_char) -> *mut TigerEngineHandle {
+    tiger_engine_new_with_user_dir(data_dir, ptr::null())
+}
+
+/// Load read-only assets from `data_dir` and store writable `config.json`, `user_habits.db`, and
+/// optional user models (`models/`) inside `user_dir` (may be NULL to fall back to `data_dir`).
+/// Ideal for Android (`context.filesDir`), macOS (`Application Support`), and Windows (`LOCALAPPDATA`).
+///
+/// # Safety
+/// `data_dir` and `user_dir`, if non-NULL, must point to valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_engine_new_with_user_dir(
+    data_dir: *const c_char,
+    user_dir: *const c_char,
+) -> *mut TigerEngineHandle {
     catch_ffi(ptr::null_mut(), || {
         let Some(dir_str) = c_str_to_str(data_dir) else {
             return ptr::null_mut();
@@ -65,10 +80,20 @@ pub unsafe extern "C" fn tiger_engine_new(data_dir: *const c_char) -> *mut Tiger
         if dir_str.is_empty() {
             return ptr::null_mut();
         }
-        match Engine::load_from_dir(Path::new(dir_str)) {
-            Ok(engine) => Box::into_raw(Box::new(TigerEngineHandle {
-                host: AsyncEngineHost::new(Arc::new(engine)),
-            })),
+        let user_opt = if user_dir.is_null() {
+            None
+        } else {
+            let Some(u) = c_str_to_str(user_dir) else {
+                return ptr::null_mut();
+            };
+            if u.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(u))
+            }
+        };
+        match AsyncEngineHost::from_dirs(PathBuf::from(dir_str), user_opt) {
+            Ok(host) => Box::into_raw(Box::new(TigerEngineHandle { host })),
             Err(_) => ptr::null_mut(),
         }
     })
@@ -114,7 +139,7 @@ pub unsafe extern "C" fn tiger_session_create(
                 Some(s.to_owned())
             }
         };
-        handle.host.create_session(app_opt, DecodeConfig::default())
+        handle.host.create_session_default(app_opt)
     })
 }
 
@@ -388,6 +413,174 @@ pub unsafe extern "C" fn tiger_get_stats_json(engine: *mut TigerEngineHandle) ->
         };
         let stats = handle.host.engine().stats();
         to_c_string_ptr(&stats)
+    })
+}
+
+/// Return `RuntimeStatus` (stats, persisted default config, active sessions, directories) as JSON.
+/// Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_get_status_json(engine: *mut TigerEngineHandle) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        to_c_string_ptr(&handle.host.runtime_status())
+    })
+}
+
+/// Return the persisted global default `DecodeConfig` as JSON. Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_get_default_config_json(
+    engine: *mut TigerEngineHandle,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        to_c_string_ptr(&handle.host.default_config())
+    })
+}
+
+/// Update & persist the global default `DecodeConfig` (to `<user_dir>/config.json`) and broadcast
+/// it to all active sessions. Returns updated `DecodeConfig` JSON. Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `config_json`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_set_default_config_json(
+    engine: *mut TigerEngineHandle,
+    config_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(json_str) = c_str_to_str(config_json) else {
+            return ptr::null_mut();
+        };
+        let Ok(config) = serde_json::from_str::<DecodeConfig>(json_str) else {
+            return ptr::null_mut();
+        };
+        match handle.host.update_default_config(config) {
+            Ok(saved) => to_c_string_ptr(&saved),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// Hot-reload dictionaries, 5-gram/neural models, user store, and `config.json`, returning updated
+/// `RuntimeStatus` JSON. Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_reload_engine_json(engine: *mut TigerEngineHandle) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        match handle.host.reload_engine() {
+            Ok(_) => to_c_string_ptr(&handle.host.runtime_status()),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// Return `UserStoreSummary` (custom phrases, habits, lookup notebook) as JSON.
+/// Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_get_user_store_json(engine: *mut TigerEngineHandle) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let summary = handle.host.engine().user_store_summary();
+        to_c_string_ptr(&summary)
+    })
+}
+
+/// Create or update a custom phrase from `UpsertPhraseRequest` JSON, returning updated
+/// `UserStoreSummary` JSON. Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+/// `req_json`, if non-NULL, must point to a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn tiger_upsert_phrase_json(
+    engine: *mut TigerEngineHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(json_str) = c_str_to_str(req_json) else {
+            return ptr::null_mut();
+        };
+        let Ok(req) = serde_json::from_str::<UpsertPhraseRequest>(json_str) else {
+            return ptr::null_mut();
+        };
+        match handle.host.engine().upsert_custom_phrase(req) {
+            Ok(summary) => to_c_string_ptr(&summary),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// Delete a custom phrase by ID, returning updated `UserStoreSummary` JSON.
+/// Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_delete_phrase_json(
+    engine: *mut TigerEngineHandle,
+    phrase_id: i64,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        match handle.host.engine().delete_custom_phrase(phrase_id) {
+            Ok(summary) => to_c_string_ptr(&summary),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// Clear learned habits (and optionally custom phrases / lookup notebook), returning updated
+/// `UserStoreSummary` JSON. Caller frees with `tiger_string_free`.
+///
+/// # Safety
+/// `engine` must be a valid pointer from `tiger_engine_new` (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn tiger_clear_habits_json(
+    engine: *mut TigerEngineHandle,
+    clear_phrases: bool,
+    clear_notebook: bool,
+) -> *mut c_char {
+    catch_ffi(ptr::null_mut(), || {
+        let Some(handle) = engine.as_ref() else {
+            return ptr::null_mut();
+        };
+        match handle
+            .host
+            .engine()
+            .clear_user_habits(clear_phrases, clear_notebook)
+        {
+            Ok(summary) => to_c_string_ptr(&summary),
+            Err(_) => ptr::null_mut(),
+        }
     })
 }
 

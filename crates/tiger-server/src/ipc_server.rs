@@ -126,7 +126,8 @@ pub fn dispatch_async_ipc_request(host: &AsyncEngineHost, req: IpcRequest) -> Ip
             active_sessions: host.active_session_count(),
         },
         IpcRequest::CreateSession { app_id, config } => {
-            let session_id = host.create_session(app_id, config.unwrap_or_default());
+            let cfg = config.unwrap_or_else(|| host.default_config());
+            let session_id = host.create_session(app_id, cfg);
             IpcResponse::SessionCreated { session_id }
         }
         IpcRequest::DestroySession { session_id } => {

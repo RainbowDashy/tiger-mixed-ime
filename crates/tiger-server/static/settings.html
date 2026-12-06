@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>tiger-mixed-ime 设置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f1f3f5;
+      --border: #e2e6ea;
+      --text: #181c20;
+      --text-muted: #5c6570;
+      --accent: #1d5b86;
+      --accent-hover: #16486b;
+      --accent-soft: #e9f2f8;
+      --ok-fg: #0f6b48;
+      --ok-bg: #e7f6ef;
+      --warn-fg: #9a5b08;
+      --warn-bg: #fdf4e3;
+      --danger: #b42318;
+      --danger-soft: #fef3f2;
+      --radius: 10px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111317;
+        --surface: #181b20;
+        --surface-subtle: #20242b;
+        --border: #2a3038;
+        --text: #edf0f3;
+        --text-muted: #98a2ae;
+        --accent: #5ba4d6;
+        --accent-hover: #76b6e2;
+        --accent-soft: #1b2a36;
+        --ok-fg: #4ad09b;
+        --ok-bg: #142c23;
+        --warn-fg: #f0b254;
+        --warn-bg: #2c2414;
+        --danger: #f97066;
+        --danger-soft: #2e1817;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: max(16px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
+    }
+
+    .shell {
+      max-width: 760px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 700;
+      font-size: 16px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .subtitle {
+      margin: 1px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .status-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+      overflow-x: auto;
+    }
+
+    .tab {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-weight: 500;
+      padding: 10px 14px;
+      min-height: 44px;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+    }
+
+    .tab[aria-selected="true"] {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    .panel {
+      display: none;
+    }
+
+    .panel.active {
+      display: block;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 14px;
+      overflow: hidden;
+    }
+
+    .card-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .card-body {
+      padding: 4px 16px 8px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .row:last-child {
+      border-bottom: 0;
+    }
+
+    .row-info {
+      min-width: 0;
+    }
+
+    .row-label {
+      font-weight: 500;
+      display: block;
+    }
+
+    .row-desc {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    select, input[type="text"], input[type="number"] {
+      font: inherit;
+      font-size: 16px;
+      color: var(--text);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      min-height: 38px;
+    }
+
+    input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      appearance: none;
+      font: inherit;
+      font-weight: 500;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 8px 14px;
+      min-height: 38px;
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      background: var(--surface-subtle);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-danger {
+      color: var(--danger);
+      border-color: var(--danger);
+      background: transparent;
+    }
+
+    .btn-danger:hover {
+      background: var(--danger-soft);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 12px 0;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--text);
+    }
+
+    .badge.ok {
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }
+
+    .badge.warn {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+    }
+
+    .path-code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12.5px;
+      background: var(--surface-subtle);
+      padding: 6px 10px;
+      border-radius: 6px;
+      display: block;
+      margin-top: 6px;
+      word-break: break-all;
+    }
+
+    .phrase-form {
+      display: grid;
+      grid-template-columns: 110px 1fr 120px auto;
+      gap: 8px;
+      padding: 12px 0;
+    }
+
+    @media (max-width: 640px) {
+      .phrase-form {
+        grid-template-columns: 1fr;
+      }
+      header {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      color: var(--text-muted);
+      font-weight: 500;
+      font-size: 12.5px;
+    }
+
+    .empty {
+      color: var(--text-muted);
+      padding: 14px 0;
+      font-size: 13px;
+    }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      background: var(--text);
+      color: var(--bg);
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
+      max-width: 320px;
+    }
+
+    .toast.show {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <div class="brand-mark">虎</div>
+        <div>
+          <h1>tiger-mixed-ime</h1>
+          <p class="subtitle">虎码整句 + 英文混输 · 实时生效于全部输入窗口</p>
+        </div>
+      </div>
+      <span class="status-pill" id="connPill">已连接</span>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" aria-selected="true" data-tab="prefs">偏好设置</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="models">模型与状态</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="userdata">短语与习惯</button>
+    </nav>
+
+    <!-- Tab 1: Preferences -->
+    <section class="panel active" id="tab-prefs">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">输入行为</h2>
+          <button class="btn" id="btnResetConfig" type="button">恢复默认</button>
+        </div>
+        <div class="card-body">
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgAppProfile">默认中英倾向</label>
+              <div class="row-desc">开发模式对技术英文更积极；日常模式优先中文整句，减少英文误触发。</div>
+            </div>
+            <select id="cfgAppProfile">
+              <option value="developer">开发混输 (Developer)</option>
+              <option value="general">日常通用 (General)</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgStem2">一简字 2 码全句 (2code)</label>
+              <div class="row-desc">允许 26 个一简字在句中直接用 2 码输入（如 我=tu、的=un、是=ot）。</div>
+            </div>
+            <input type="checkbox" id="cfgStem2" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgPangu">中英文自动空格</label>
+              <div class="row-desc">在中文与英文、数字之间自动插入半角空格。</div>
+            </div>
+            <input type="checkbox" id="cfgPangu" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgPunct">智能中文标点</label>
+              <div class="row-desc">自动配对引号，并豁免小数点（3.14）、时间（12:30）与 URL。</div>
+            </div>
+            <input type="checkbox" id="cfgPunct" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgLearning">个人习惯自学习</label>
+              <div class="row-desc">记住选重、分号锁词与退格纠偏，存入本地 SQLite WAL 数据库。</div>
+            </div>
+            <input type="checkbox" id="cfgLearning" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgTypo">英文拼写纠错</label>
+              <div class="row-desc">在开发模式下对 5 字母以上英文尝试编辑距离 1 纠错。</div>
+            </div>
+            <input type="checkbox" id="cfgTypo" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgTraditional">繁体中文输出</label>
+              <div class="row-desc">在后处理阶段将输出中文转换为繁体。</div>
+            </div>
+            <input type="checkbox" id="cfgTraditional" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgPageSize">每页候选数量</label>
+              <div class="row-desc">候选窗每页展示的候选项个数（5 - 9）。</div>
+            </div>
+            <input type="number" id="cfgPageSize" min="5" max="9" step="1" style="width:84px" />
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <label class="row-label" for="cfgFreeze">冻结窗口键数</label>
+              <div class="row-desc">光标前多少键的稳定结果自动锁定防跳动（4 - 16，推荐 8）。</div>
+            </div>
+            <input type="number" id="cfgFreeze" min="4" max="16" step="1" style="width:84px" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Models & Engine Status -->
+    <section class="panel" id="tab-models">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">已加载引擎与模型</h2>
+          <button class="btn btn-primary" id="btnReloadEngine" type="button">热重载引擎与模型</button>
+        </div>
+        <div class="card-body">
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">基础词库与 3-gram</span>
+              <div class="row-desc" id="statBaseDesc">加载中…</div>
+            </div>
+            <span class="badge ok">已内置</span>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">五阶整句语言模型 (TGRLM04 / TCSKNM03)</span>
+              <div class="row-desc">推荐 <code>tiger-fivegram-trie35m.bin</code> (37.8 MB) 或 <code>tiger-fivegram-trie135m.bin</code> (138 MB)。</div>
+            </div>
+            <span class="badge" id="statFivegramBadge">--</span>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">二阶段神经重排模型 (TGRNN02 / TGRNN01)</span>
+              <div class="row-desc">推荐 <code>tiger-qwen-bpe-8l.tgrnn</code> (28.8 MB) 或移动端 <code>tiger-micro-6l.tgrnn</code> (7.9 MB)。</div>
+            </div>
+            <span class="badge" id="statNeuralBadge">--</span>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">活跃输入会话</span>
+              <div class="row-desc">当前连接到引擎的窗口会话数。</div>
+            </div>
+            <span class="badge" id="statSessions">0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">数据与模型目录</h2>
+        </div>
+        <div class="card-body">
+          <div class="row" style="display:block">
+            <span class="row-label">可选模型目录（把从 Hugging Face <code>p0ny/tiger-mixed-ime</code> 下载的 <code>.bin</code> / <code>.tgrnn</code> 放进这里，再点上方「热重载」）</span>
+            <code class="path-code" id="pathModels">--</code>
+          </div>
+          <div class="row" style="display:block">
+            <span class="row-label">用户配置与自学习目录（<code>config.json</code>、<code>user_habits.db</code>）</span>
+            <code class="path-code" id="pathUser">--</code>
+          </div>
+          <div class="row" style="display:block">
+            <span class="row-label">程序只读词库目录</span>
+            <code class="path-code" id="pathData">--</code>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Custom Phrases & User Habits -->
+    <section class="panel" id="tab-userdata">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">自定义短语</h2>
+        </div>
+        <div class="card-body">
+          <form class="phrase-form" id="phraseForm">
+            <input type="text" id="phraseCode" placeholder="编码 如 /mail" required />
+            <input type="text" id="phraseContent" placeholder="上屏内容（支持 {DATE_ISO} 等宏）" required />
+            <input type="text" id="phraseComment" placeholder="备注（可选）" />
+            <button class="btn btn-primary" type="submit">添加</button>
+          </form>
+          <div id="phraseList"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">个人习惯备份与清理</h2>
+        </div>
+        <div class="card-body">
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">本地 SQLite WAL 记录</span>
+              <div class="row-desc" id="habitsSummary">加载中…</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn" id="btnExportSync" type="button">导出 .tigersync 备份</button>
+            <button class="btn" id="btnImportSync" type="button">导入 .tigersync 恢复</button>
+            <input type="file" id="importFileInput" accept=".json,.tigersync" hidden />
+            <button class="btn btn-danger" id="btnClearHabits" type="button">清空自学习习惯</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    // Cross-platform transport adapter:
+    // - Android WebView / macOS WKWebView can inject `window.TigerBridge.request(method, path, bodyJson)`
+    //   so this exact Settings UI runs in-process with zero open TCP ports.
+    // - Windows / Linux daemon serves this page over 127.0.0.1 and uses standard fetch().
+    async function apiCall(method, path, payload) {
+      const bodyStr = payload !== undefined ? JSON.stringify(payload) : "";
+      if (window.TigerBridge && typeof window.TigerBridge.request === "function") {
+        const raw = await window.TigerBridge.request(method, path, bodyStr);
+        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (parsed && parsed.error) throw new Error(parsed.error);
+        return parsed;
+      }
+      const opts = { method, headers: {} };
+      if (payload !== undefined) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = bodyStr;
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    let currentConfig = null;
+    let toastTimer = null;
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    // Tab switching
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b === btn)));
+        document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === `tab-${target}`));
+      });
+    });
+
+    function renderConfig(cfg) {
+      currentConfig = cfg;
+      document.getElementById("cfgAppProfile").value = cfg.app_profile || "developer";
+      document.getElementById("cfgStem2").checked = Boolean(cfg.enable_1jian_stem2);
+      document.getElementById("cfgPangu").checked = Boolean(cfg.pangu_spacing);
+      document.getElementById("cfgPunct").checked = Boolean(cfg.smart_punctuation);
+      document.getElementById("cfgLearning").checked = Boolean(cfg.enable_user_learning);
+      document.getElementById("cfgTypo").checked = Boolean(cfg.english_typo_correct);
+      document.getElementById("cfgTraditional").checked = Boolean(cfg.traditional_output);
+      document.getElementById("cfgPageSize").value = cfg.page_size ?? 8;
+      document.getElementById("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
+    }
+
+    function renderStatus(status) {
+      const s = status.stats;
+      document.getElementById("statBaseDesc").textContent =
+        `虎码 ${s.tiger_char_count.toLocaleString()} 字 (${s.tiger_code_entries.toLocaleString()} 码) · 英文 ${s.en_word_count.toLocaleString()} 词 · 词组 ${s.zh_phrase_count.toLocaleString()}`;
+
+      const fgBadge = document.getElementById("statFivegramBadge");
+      if (s.has_fivegram) {
+        fgBadge.textContent = s.fivegram_model || "已激活";
+        fgBadge.className = "badge ok";
+      } else {
+        fgBadge.textContent = "未挂载 (3-gram)";
+        fgBadge.className = "badge warn";
+      }
+
+      const nnBadge = document.getElementById("statNeuralBadge");
+      if (s.has_neural) {
+        nnBadge.textContent = s.neural_model || "已激活";
+        nnBadge.className = "badge ok";
+      } else {
+        nnBadge.textContent = "未挂载";
+        nnBadge.className = "badge warn";
+      }
+
+      document.getElementById("statSessions").textContent = String(status.active_sessions ?? 0);
+      document.getElementById("pathModels").textContent = status.models_dir || "--";
+      document.getElementById("pathUser").textContent = status.user_dir || status.data_dir || "--";
+      document.getElementById("pathData").textContent = status.data_dir || "--";
+      if (status.default_config) renderConfig(status.default_config);
+    }
+
+    function renderUserStore(store) {
+      const phrases = store.custom_phrases || [];
+      const habits = store.recent_habits || [];
+      const notebook = store.lookup_notebook || [];
+      document.getElementById("habitsSummary").textContent =
+        `自定义短语 ${phrases.length} 条 · 自学习习惯 ${store.habit_count ?? habits.length} 条 · 生字拆法本 ${store.notebook_count ?? notebook.length} 字`;
+
+      const container = document.getElementById("phraseList");
+      if (!phrases.length) {
+        container.innerHTML = '<div class="empty">暂无自定义短语。可以在上方添加如 <code>/mail</code> 或 <code>/addr</code>。</div>';
+        return;
+      }
+      container.innerHTML = `<table>
+        <thead><tr><th>编码</th><th>内容</th><th>备注</th><th style="width:68px"></th></tr></thead>
+        <tbody>${phrases.map(p => `
+          <tr>
+            <td><code>${escapeHtml(p.code)}</code></td>
+            <td>${escapeHtml(p.content)}</td>
+            <td>${escapeHtml(p.comment || "")}</td>
+            <td><button class="btn btn-danger" type="button" data-del-id="${p.id}" style="padding:4px 10px;min-height:30px;font-size:12px">删除</button></td>
+          </tr>`).join("")}
+        </tbody></table>`;
+
+      container.querySelectorAll("[data-del-id]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          try {
+            const updated = await apiCall("POST", "/api/phrases/delete", { id: Number(btn.dataset.delId) });
+            renderUserStore(updated);
+            showToast("已删除短语");
+          } catch (err) {
+            showToast(`删除失败: ${err.message}`);
+          }
+        });
+      });
+    }
+
+    async function saveConfigFromForm() {
+      if (!currentConfig) return;
+      const next = {
+        ...currentConfig,
+        app_profile: document.getElementById("cfgAppProfile").value,
+        enable_1jian_stem2: document.getElementById("cfgStem2").checked,
+        pangu_spacing: document.getElementById("cfgPangu").checked,
+        smart_punctuation: document.getElementById("cfgPunct").checked,
+        enable_user_learning: document.getElementById("cfgLearning").checked,
+        english_typo_correct: document.getElementById("cfgTypo").checked,
+        traditional_output: document.getElementById("cfgTraditional").checked,
+        page_size: Math.min(9, Math.max(5, Number(document.getElementById("cfgPageSize").value) || 8)),
+        freeze_horizon_keys: Math.min(16, Math.max(4, Number(document.getElementById("cfgFreeze").value) || 8)),
+      };
+      try {
+        const saved = await apiCall("POST", "/api/config", next);
+        renderConfig(saved);
+        showToast("已保存并实时应用到全部窗口");
+      } catch (err) {
+        showToast(`保存失败: ${err.message}`);
+      }
+    }
+
+    ["cfgAppProfile", "cfgStem2", "cfgPangu", "cfgPunct", "cfgLearning", "cfgTypo", "cfgTraditional", "cfgPageSize", "cfgFreeze"]
+      .forEach(id => document.getElementById(id).addEventListener("change", saveConfigFromForm));
+
+    document.getElementById("btnResetConfig").addEventListener("click", async () => {
+      try {
+        const saved = await apiCall("POST", "/api/config/reset", {});
+        renderConfig(saved);
+        showToast("已恢复默认设置");
+      } catch (err) {
+        showToast(`重置失败: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btnReloadEngine").addEventListener("click", async () => {
+      const btn = document.getElementById("btnReloadEngine");
+      btn.disabled = true;
+      btn.textContent = "正在重载…";
+      try {
+        const status = await apiCall("POST", "/api/reload", {});
+        renderStatus(status);
+        const store = await apiCall("GET", "/api/user_store");
+        renderUserStore(store);
+        showToast("引擎与模型已热重载");
+      } catch (err) {
+        showToast(`重载失败: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "热重载引擎与模型";
+      }
+    });
+
+    document.getElementById("phraseForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = document.getElementById("phraseCode").value.trim();
+      const content = document.getElementById("phraseContent").value.trim();
+      const comment = document.getElementById("phraseComment").value.trim();
+      if (!code || !content) return;
+      try {
+        const updated = await apiCall("POST", "/api/phrases/upsert", {
+          code, content, comment, sort_order: 1, enabled: true
+        });
+        renderUserStore(updated);
+        document.getElementById("phraseCode").value = "";
+        document.getElementById("phraseContent").value = "";
+        document.getElementById("phraseComment").value = "";
+        showToast("已添加短语");
+      } catch (err) {
+        showToast(`添加失败: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btnExportSync").addEventListener("click", async () => {
+      try {
+        const snap = await apiCall("GET", "/api/sync/export");
+        const blob = new Blob([JSON.stringify(snap, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `tiger-mixed-ime-backup-${new Date().toISOString().slice(0, 10)}.tigersync.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast("已导出备份文件");
+      } catch (err) {
+        showToast(`导出失败: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btnImportSync").addEventListener("click", () => {
+      document.getElementById("importFileInput").click();
+    });
+
+    document.getElementById("importFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const payload = JSON.parse(text);
+        await apiCall("POST", "/api/sync/import", payload);
+        const store = await apiCall("GET", "/api/user_store");
+        renderUserStore(store);
+        showToast("备份已导入");
+      } catch (err) {
+        showToast(`导入失败: ${err.message}`);
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    document.getElementById("btnClearHabits").addEventListener("click", async () => {
+      if (!confirm("确定清空所有自学习习惯记录吗？（自定义短语将保留）")) return;
+      try {
+        const updated = await apiCall("POST", "/api/habits/clear", {
+          clear_phrases: false,
+          clear_notebook: false,
+        });
+        renderUserStore(updated);
+        showToast("已清空自学习习惯");
+      } catch (err) {
+        showToast(`清空失败: ${err.message}`);
+      }
+    });
+
+    async function boot() {
+      try {
+        const [status, store] = await Promise.all([
+          apiCall("GET", "/api/status"),
+          apiCall("GET", "/api/user_store"),
+        ]);
+        renderStatus(status);
+        renderUserStore(store);
+      } catch (err) {
+        const pill = document.getElementById("connPill");
+        pill.textContent = "未连接";
+        pill.style.background = "var(--danger-soft)";
+        pill.style.color = "var(--danger)";
+        showToast(`连接守护进程失败: ${err.message}`);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

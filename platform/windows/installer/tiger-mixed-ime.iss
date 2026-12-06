@@ -60,7 +60,7 @@ Source: "install.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.bat"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\tiger-mixed-ime Settings"; Filename: "{#AppURL}"; Comment: "Open tiger-mixed-ime Settings & Sandbox UI (http://127.0.0.1:4399)"
+Name: "{group}\tiger-mixed-ime Settings"; Filename: "{#AppURL}"; Comment: "Open tiger-mixed-ime Settings (http://127.0.0.1:4399)"
 Name: "{group}\Start tiger-mixed-ime Daemon"; Filename: "{app}\tiger-mixed-ime-daemon.exe"; WorkingDir: "{app}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 

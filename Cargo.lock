@@ -300,6 +300,7 @@ dependencies = [
  "tiger-core",
  "tiger-ipc",
  "tiger-types",
+ "windows-sys",
 ]
 
 [[package]]
