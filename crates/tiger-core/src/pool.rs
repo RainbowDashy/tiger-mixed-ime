@@ -1214,9 +1214,16 @@ B\t写仅\t-2.4\n\
             last_rev = snap.revision;
         }
 
-        let (cb_sid, cb_rev, top1) = rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("push callback should fire when Stage-2 finishes");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (cb_sid, cb_rev, top1) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (s, r, text) = rx
+                .recv_timeout(remaining)
+                .expect("push callback should fire for final revision when Stage-2 finishes");
+            if r >= last_rev {
+                break (s, r, text);
+            }
+        };
         assert_eq!(cb_sid, sid);
         assert_eq!(cb_rev, last_rev);
         assert_eq!(top1, "写仅");
