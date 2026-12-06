@@ -4,6 +4,95 @@ use tiger_types::{InputMode, PreeditSegment, SessionSnapshot};
 
 use crate::theme::CandWinTheme;
 
+/// Screen-coordinate rectangle (in the active window's pixel coordinate space).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ScreenRect {
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn from_point(x: i32, y: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
+    }
+
+    pub const fn width(&self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub const fn height(&self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+/// Compute an on-screen `(x, y)` popup origin given an anchor rectangle (typically the
+/// caret/composition bounding box), popup pixel dimensions `(popup_w, popup_h)`, the target
+/// monitor work area `work_area`, and desired vertical `gap`.
+///
+/// Placement policy:
+/// - Horizontally aligns to `anchor.left`, clamped strictly inside `[work_area.left, work_area.right - popup_w]`.
+/// - Vertically prefers below `anchor.bottom + gap`; if that overflows `work_area.bottom`, flips
+///   above `anchor.top - gap - popup_h`; if neither fits cleanly, clamps inside `work_area` on the
+///   side with more available vertical room.
+pub fn compute_popup_position(
+    anchor: ScreenRect,
+    popup_w: i32,
+    popup_h: i32,
+    work_area: ScreenRect,
+    gap: i32,
+) -> (i32, i32) {
+    let w = popup_w.max(1);
+    let h = popup_h.max(1);
+    let gap = gap.max(0);
+
+    let a_left = anchor.left.min(anchor.right);
+    let a_top = anchor.top.min(anchor.bottom);
+    let a_bottom = anchor.top.max(anchor.bottom);
+
+    let max_x = work_area.right.saturating_sub(w).max(work_area.left);
+    let x = a_left.clamp(work_area.left, max_x);
+
+    let max_y = work_area.bottom.saturating_sub(h).max(work_area.top);
+    let below_y = a_bottom.saturating_add(gap);
+    let above_y = a_top.saturating_sub(gap).saturating_sub(h);
+
+    let y = if below_y.saturating_add(h) <= work_area.bottom {
+        below_y.clamp(work_area.top, max_y)
+    } else if above_y >= work_area.top {
+        above_y.clamp(work_area.top, max_y)
+    } else {
+        let space_above = a_top.saturating_sub(work_area.top);
+        let space_below = work_area.bottom.saturating_sub(a_bottom);
+        if space_above > space_below {
+            work_area.top
+        } else {
+            max_y
+        }
+    };
+
+    (x, y)
+}
+
 /// One visual run in the preedit header line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreeditRun {
@@ -200,5 +289,72 @@ mod tests {
         snap.raw_display.clear();
         snap.candidates.clear();
         assert!(!CandWinLayout::should_show(&snap));
+    }
+
+    #[test]
+    fn popup_places_below_caret_when_room_available() {
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        let anchor = ScreenRect::new(400, 200, 460, 224);
+        assert_eq!(compute_popup_position(anchor, 320, 280, work, 4), (400, 228));
+    }
+
+    #[test]
+    fn popup_flips_above_caret_near_bottom_edge() {
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        let anchor = ScreenRect::new(500, 980, 560, 1008);
+        // Below would be 1012 + 280 = 1292 > 1032, so flip above: 980 - 4 - 280 = 696.
+        assert_eq!(compute_popup_position(anchor, 320, 280, work, 4), (500, 696));
+    }
+
+    #[test]
+    fn popup_clamps_right_and_left_edges() {
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        let near_right = ScreenRect::new(1780, 300, 1820, 324);
+        assert_eq!(
+            compute_popup_position(near_right, 320, 280, work, 4),
+            (1600, 328)
+        );
+
+        let off_left = ScreenRect::new(-40, 300, 10, 324);
+        assert_eq!(
+            compute_popup_position(off_left, 320, 280, work, 4),
+            (0, 328)
+        );
+    }
+
+    #[test]
+    fn popup_handles_taskbar_anchor_and_negative_secondary_monitor() {
+        // Anchor inside taskbar below work_area.bottom: flips above and clamps into work area.
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        let taskbar_anchor = ScreenRect::new(700, 1044, 780, 1068);
+        let (x, y) = compute_popup_position(taskbar_anchor, 320, 280, work, 4);
+        assert_eq!(x, 700);
+        assert!(y >= work.top && y + 280 <= work.bottom);
+
+        // Secondary monitor to the left of primary (negative coordinates).
+        let left_mon = ScreenRect::new(-1920, 0, 0, 1032);
+        let anchor = ScreenRect::new(-120, 960, -80, 990);
+        assert_eq!(
+            compute_popup_position(anchor, 320, 280, left_mon, 4),
+            (-320, 676)
+        );
+    }
+
+    #[test]
+    fn popup_clamps_when_taller_than_both_sides() {
+        let short_work = ScreenRect::new(0, 0, 1280, 400);
+        let middle_anchor = ScreenRect::new(200, 220, 260, 240);
+        // Space above = 220, space below = 160; popup height = 300 -> clamps to top (0).
+        assert_eq!(
+            compute_popup_position(middle_anchor, 320, 300, short_work, 4),
+            (200, 0)
+        );
+
+        let upper_anchor = ScreenRect::new(200, 120, 260, 140);
+        // Space above = 120, space below = 260; popup height = 300 -> clamps to bottom (400 - 300 = 100).
+        assert_eq!(
+            compute_popup_position(upper_anchor, 320, 300, short_work, 4),
+            (200, 100)
+        );
     }
 }

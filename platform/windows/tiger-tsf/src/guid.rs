@@ -64,3 +64,8 @@ pub const GUID_DISPLAY_ATTR_ENGLISH: GUID =
 #[cfg(windows)]
 pub const GUID_DISPLAY_ATTR_LOOKUP: GUID =
     GUID::from_u128(0xA7C4E910_5B32_4D8A_9F11_7E2C604B3A14);
+
+/// TSF UIElement GUID for `TigerCandidateListUIElement` (`ITfUIElement::GetGUID`).
+#[cfg(windows)]
+pub const GUID_UIELEMENT_CANDIDATE_LIST: GUID =
+    GUID::from_u128(0xA7C4E910_5B32_4D8A_9F11_7E2C604B3A21);

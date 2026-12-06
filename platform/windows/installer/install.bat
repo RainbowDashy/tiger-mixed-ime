@@ -24,6 +24,8 @@ echo [1/3] Stopping any existing tiger-mixed-ime-daemon.exe...
 taskkill /F /IM tiger-mixed-ime-daemon.exe >nul 2>&1
 
 echo [2/3] Registering tiger-mixed-ime TSF DLL...
+:: Grant AppContainer / UWP / Start Menu (StartMenuExperienceHost & SearchHost) RX access on portable installs
+icacls "%DLL_PATH%" /grant "*S-1-15-2-1:(RX)" /grant "*S-1-15-2-2:(RX)" >nul 2>&1
 regsvr32 /s "%DLL_PATH%"
 if errorlevel 1 (
     echo [ERROR] regsvr32 failed. Try running install.bat as Administrator.

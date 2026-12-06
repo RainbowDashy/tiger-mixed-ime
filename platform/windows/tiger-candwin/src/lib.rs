@@ -4,7 +4,7 @@ pub mod layout;
 pub mod popup;
 pub mod theme;
 
-pub use layout::{CandWinLayout, CandidateRow, PreeditRun};
+pub use layout::{compute_popup_position, CandWinLayout, CandidateRow, PreeditRun, ScreenRect};
 pub use popup::CandidatePopup;
 pub use theme::{CandWinTheme, ColorRgba};
 

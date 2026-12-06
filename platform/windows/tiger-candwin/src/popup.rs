@@ -6,7 +6,7 @@ mod imp {
     use std::sync::Once;
 
     use tiger_types::SessionSnapshot;
-    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::core::{s, w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -26,19 +26,20 @@ mod imp {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT,
+        BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect, UpdateWindow,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
-        RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-        CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-        WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
+        IsWindow, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+        SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    use crate::layout::{estimate_text_width, CandWinLayout};
+    use crate::layout::{compute_popup_position, estimate_text_width, CandWinLayout, ScreenRect};
     use crate::theme::CandWinTheme;
 
     const CLASS_NAME: PCWSTR = w!("TigerMixedImeCandidateWindow");
@@ -53,6 +54,7 @@ mod imp {
         render_target: Option<ID2D1HwndRenderTarget>,
         brush: Option<ID2D1SolidColorBrush>,
         target_size: (u32, u32),
+        target_dpi: f32,
         fmt_preedit: IDWriteTextFormat,
         fmt_candidate: IDWriteTextFormat,
         fmt_candidate_bold: IDWriteTextFormat,
@@ -93,6 +95,7 @@ mod imp {
                 render_target: None,
                 brush: None,
                 target_size: (0, 0),
+                target_dpi: 96.0,
                 fmt_preedit,
                 fmt_candidate,
                 fmt_candidate_bold,
@@ -101,21 +104,36 @@ mod imp {
             })
         }
 
+        fn discard_target(&mut self) {
+            self.render_target = None;
+            self.brush = None;
+            self.target_size = (0, 0);
+            self.target_dpi = 96.0;
+        }
+
         fn ensure_target(
             &mut self,
             hwnd: HWND,
             width: u32,
             height: u32,
+            dpi: f32,
             initial_color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
         ) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush), String> {
             let w = width.max(1);
             let h = height.max(1);
+            let dpi = if dpi.is_finite() && dpi >= 48.0 {
+                dpi
+            } else {
+                96.0
+            };
             if self.render_target.is_none() {
                 let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
+                    dpiX: dpi,
+                    dpiY: dpi,
                     ..Default::default()
                 };
                 let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -139,6 +157,7 @@ mod imp {
                 self.render_target = Some(rt);
                 self.brush = Some(brush);
                 self.target_size = (w, h);
+                self.target_dpi = dpi;
             }
             let rt = self
                 .render_target
@@ -157,6 +176,12 @@ mod imp {
                 .as_ref()
                 .expect("brush just initialized")
                 .clone();
+            if (self.target_dpi - dpi).abs() > 0.5 {
+                unsafe {
+                    rt.SetDpi(dpi, dpi);
+                }
+                self.target_dpi = dpi;
+            }
             if self.target_size != (w, h) {
                 let size = D2D_SIZE_U {
                     width: w,
@@ -223,6 +248,8 @@ mod imp {
     struct PopupState {
         theme: CandWinTheme,
         layout: Option<CandWinLayout>,
+        dpi: f32,
+        pixel_size: (u32, u32),
         d2d: D2DResources,
     }
 
@@ -236,11 +263,23 @@ mod imp {
             let Some(layout) = self.layout.clone() else {
                 return;
             };
-            let w = layout.width.ceil() as u32;
-            let h = layout.height.ceil() as u32;
+            let dpi = if self.dpi.is_finite() && self.dpi >= 48.0 {
+                self.dpi
+            } else {
+                96.0
+            };
+            let (w, h) = if self.pixel_size.0 > 0 && self.pixel_size.1 > 0 {
+                self.pixel_size
+            } else {
+                let scale = dpi / 96.0;
+                (
+                    (layout.width * scale).ceil().max(1.0) as u32,
+                    (layout.height * scale).ceil().max(1.0) as u32,
+                )
+            };
             let bg_d2d = self.theme.background.to_d2d();
 
-            let Ok((rt, brush)) = self.d2d.ensure_target(hwnd, w, h, &bg_d2d) else {
+            let Ok((rt, brush)) = self.d2d.ensure_target(hwnd, w, h, dpi, &bg_d2d) else {
                 return;
             };
 
@@ -553,31 +592,106 @@ mod imp {
         });
     }
 
-    /// Win32 non-activating Direct2D candidate popup handle.
-    pub struct CandidatePopup {
-        hwnd: HWND,
-        ctx: Box<WindowContext>,
-        visible: bool,
-        last_rect: (i32, i32, i32, i32),
-        timer_active: bool,
+    /// Query the DPI for `hwnd` in the thread's active DPI awareness coordinate system.
+    /// Resolved dynamically from `user32.dll` so older Windows builds fall back cleanly to 96 DPI.
+    fn window_dpi(hwnd: HWND) -> f32 {
+        type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+        unsafe {
+            if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+                if let Some(proc) = GetProcAddress(user32, s!("GetDpiForWindow")) {
+                    let func: GetDpiForWindowFn = std::mem::transmute(proc);
+                    let dpi = func(hwnd);
+                    if dpi >= 48 {
+                        return dpi as f32;
+                    }
+                }
+            }
+        }
+        96.0
     }
 
-    impl CandidatePopup {
-        /// Create a hidden, non-activating, topmost Direct2D candidate popup window.
-        pub fn new(theme: CandWinTheme) -> Result<Self, String> {
-            ensure_window_class();
-            let d2d = D2DResources::new(&theme)?;
-            let ctx = Box::new(WindowContext {
-                state: RefCell::new(PopupState {
-                    theme,
-                    layout: None,
-                    d2d,
-                }),
-                on_timer: RefCell::new(None),
-            });
+    /// Query the usable work area (`MONITORINFO.rcWork`, excluding taskbar) for the monitor
+    /// nearest `anchor`. Falls back to the primary screen dimensions if unavailable.
+    fn work_area_for_anchor(anchor: ScreenRect) -> ScreenRect {
+        let query_rect = RECT {
+            left: anchor.left.min(anchor.right),
+            top: anchor.top.min(anchor.bottom),
+            right: anchor.left.max(anchor.right).max(anchor.left.min(anchor.right).saturating_add(1)),
+            bottom: anchor.top.max(anchor.bottom).max(anchor.top.min(anchor.bottom).saturating_add(1)),
+        };
+        unsafe {
+            let hmon = MonitorFromRect(&query_rect, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_invalid() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    return ScreenRect::new(
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        mi.rcWork.right,
+                        mi.rcWork.bottom,
+                    );
+                }
+            }
+            let w = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+            ScreenRect::new(0, 0, w, h)
+        }
+    }
 
-            let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-            let hwnd = unsafe {
+    fn normalize_owner(owner: Option<HWND>) -> Option<HWND> {
+        owner.filter(|h| !h.is_invalid() && unsafe { IsWindow(*h).as_bool() })
+    }
+
+    fn create_popup_hwnd(owner: Option<HWND>, raw_ptr: isize) -> Result<(HWND, Option<HWND>), String> {
+        let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let valid_owner = normalize_owner(owner);
+        // Pass the host app's same-process top-level window as `hWndParent` (owner of a WS_POPUP)
+        // so Win32 places our candidate window in the owner's Z-order band (e.g. Start Menu /
+        // SearchHost immersive bands) and keeps it above the host window.
+        let (hwnd, effective_owner) = if let Some(owner_hwnd) = valid_owner {
+            match unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    CLASS_NAME,
+                    w!("tiger-mixed-ime"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    200,
+                    owner_hwnd,
+                    None,
+                    hinstance,
+                    None,
+                )
+            } {
+                Ok(h) => (h, Some(owner_hwnd)),
+                Err(_) => {
+                    let h = unsafe {
+                        CreateWindowExW(
+                            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                            CLASS_NAME,
+                            w!("tiger-mixed-ime"),
+                            WS_POPUP,
+                            0,
+                            0,
+                            320,
+                            200,
+                            None,
+                            None,
+                            hinstance,
+                            None,
+                        )
+                        .map_err(|e| format!("CreateWindowExW failed: {e}"))?
+                    };
+                    (h, None)
+                }
+            }
+        } else {
+            let h = unsafe {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                     CLASS_NAME,
@@ -594,60 +708,207 @@ mod imp {
                 )
                 .map_err(|e| format!("CreateWindowExW failed: {e}"))?
             };
+            (h, None)
+        };
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+        }
+        Ok((hwnd, effective_owner))
+    }
+
+    /// Win32 non-activating Direct2D candidate popup handle.
+    pub struct CandidatePopup {
+        hwnd: HWND,
+        owner: Option<HWND>,
+        ctx: Box<WindowContext>,
+        visible: bool,
+        last_rect: (i32, i32, i32, i32),
+        timer_interval_ms: Option<u32>,
+    }
+
+    impl CandidatePopup {
+        /// Create a hidden, non-activating, topmost Direct2D candidate popup window.
+        pub fn new(theme: CandWinTheme) -> Result<Self, String> {
+            Self::new_with_owner(theme, None)
+        }
+
+        /// Create a hidden, non-activating, topmost Direct2D candidate popup owned by `owner`.
+        pub fn new_with_owner(theme: CandWinTheme, owner: Option<HWND>) -> Result<Self, String> {
+            ensure_window_class();
+            let d2d = D2DResources::new(&theme)?;
+            let ctx = Box::new(WindowContext {
+                state: RefCell::new(PopupState {
+                    theme,
+                    layout: None,
+                    dpi: 96.0,
+                    pixel_size: (320, 200),
+                    d2d,
+                }),
+                on_timer: RefCell::new(None),
+            });
 
             let raw_ptr = &*ctx as *const WindowContext as isize;
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
-            }
+            let (hwnd, effective_owner) = create_popup_hwnd(owner, raw_ptr)?;
 
             Ok(Self {
                 hwnd,
+                owner: effective_owner,
                 ctx,
                 visible: false,
                 last_rect: (0, 0, 320, 200),
-                timer_active: false,
+                timer_interval_ms: None,
             })
         }
 
-        /// Update contents from `snapshot` and position the popup near screen coordinates `(x, y)`.
+        fn ensure_window_for_owner(&mut self, desired_owner: Option<HWND>) -> bool {
+            let valid_desired = normalize_owner(desired_owner);
+            let hwnd_alive = !self.hwnd.is_invalid() && unsafe { IsWindow(self.hwnd).as_bool() };
+            let owner_changed = valid_desired.is_some() && self.owner != valid_desired;
+            if hwnd_alive && !owner_changed {
+                return true;
+            }
+
+            let saved_timer = self.timer_interval_ms;
+            if hwnd_alive {
+                if saved_timer.is_some() {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, POLL_TIMER_ID);
+                    }
+                }
+                unsafe {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+
+            {
+                let mut st = self.ctx.state.borrow_mut();
+                st.d2d.discard_target();
+            }
+
+            let raw_ptr = &*self.ctx as *const WindowContext as isize;
+            let target_owner = valid_desired.or_else(|| normalize_owner(self.owner));
+            let Ok((new_hwnd, effective_owner)) = create_popup_hwnd(target_owner, raw_ptr) else {
+                self.hwnd = HWND::default();
+                self.owner = None;
+                self.visible = false;
+                self.timer_interval_ms = None;
+                return false;
+            };
+
+            self.hwnd = new_hwnd;
+            self.owner = effective_owner;
+            self.visible = false;
+            self.last_rect = (0, 0, 0, 0);
+            self.timer_interval_ms = None;
+
+            if let Some(interval_ms) = saved_timer {
+                self.start_poll_timer(interval_ms);
+            }
+            true
+        }
+
+        /// Update contents from `snapshot` and position the popup near screen coordinates `(x, y)`,
+        /// clamping to the active monitor work area.
         pub fn update_and_show(&mut self, x: i32, y: i32, snapshot: &SessionSnapshot) {
+            self.update_and_show_for_anchor(ScreenRect::from_point(x, y), None, snapshot);
+        }
+
+        /// Update contents from `snapshot`, bind to same-process `owner` if provided, scale to the
+        /// window's DPI, and position relative to `anchor` with automatic flip-above-caret and
+        /// monitor work-area clamping.
+        pub fn update_and_show_for_anchor(
+            &mut self,
+            anchor: ScreenRect,
+            owner: Option<HWND>,
+            snapshot: &SessionSnapshot,
+        ) {
             if !CandWinLayout::should_show(snapshot) {
                 self.hide();
                 return;
             }
-            let (w, h) = {
+            if !self.ensure_window_for_owner(owner) {
+                return;
+            }
+
+            let (dip_w, dip_h) = {
                 let mut st = self.ctx.state.borrow_mut();
                 let layout = CandWinLayout::from_snapshot(snapshot, &st.theme);
-                let dims = (layout.width.ceil() as i32, layout.height.ceil() as i32);
+                let dims = (layout.width, layout.height);
                 st.layout = Some(layout);
                 dims
             };
 
-            let next_rect = (x, y, w, h);
+            let work_area = work_area_for_anchor(anchor);
+            let mut dpi = window_dpi(self.hwnd);
+            let compute_rect = |dpi_val: f32| -> (i32, i32, i32, i32) {
+                let scale = dpi_val / 96.0;
+                let w = (dip_w * scale).ceil().max(1.0) as i32;
+                let h = (dip_h * scale).ceil().max(1.0) as i32;
+                let gap = (4.0 * scale).round().max(2.0) as i32;
+                let (x, y) = compute_popup_position(anchor, w, h, work_area, gap);
+                (x, y, w, h)
+            };
+
+            let mut next_rect = compute_rect(dpi);
+            {
+                let mut st = self.ctx.state.borrow_mut();
+                st.dpi = dpi;
+                st.pixel_size = (next_rect.2 as u32, next_rect.3 as u32);
+            }
+
             unsafe {
-                if !self.visible {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    self.visible = true;
-                    self.last_rect = next_rect;
-                } else if self.last_rect != next_rect {
-                    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
-                    if self.last_rect.0 == x && self.last_rect.1 == y {
-                        flags |= SWP_NOMOVE;
+                let apply_pos = |hwnd: HWND, visible: bool, prev: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)| {
+                    if !visible {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            rect.0,
+                            rect.1,
+                            rect.2,
+                            rect.3,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    } else {
+                        let mut flags = SWP_NOACTIVATE;
+                        if prev.0 == rect.0 && prev.1 == rect.1 {
+                            flags |= SWP_NOMOVE;
+                        }
+                        if prev.2 == rect.2 && prev.3 == rect.3 {
+                            flags |= SWP_NOSIZE;
+                        }
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            rect.0,
+                            rect.1,
+                            rect.2,
+                            rect.3,
+                            flags,
+                        );
                     }
-                    if self.last_rect.2 == w && self.last_rect.3 == h {
-                        flags |= SWP_NOSIZE;
+                };
+
+                apply_pos(self.hwnd, self.visible, self.last_rect, next_rect);
+                self.visible = true;
+                self.last_rect = next_rect;
+
+                // If moving onto a monitor with a different DPI changed the window's effective DPI,
+                // recompute pixel size and clamped coordinates once for crisp rendering.
+                let new_dpi = window_dpi(self.hwnd);
+                if (new_dpi - dpi).abs() > 0.5 {
+                    dpi = new_dpi;
+                    next_rect = compute_rect(dpi);
+                    {
+                        let mut st = self.ctx.state.borrow_mut();
+                        st.dpi = dpi;
+                        st.pixel_size = (next_rect.2 as u32, next_rect.3 as u32);
                     }
-                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, flags);
+                    apply_pos(self.hwnd, true, self.last_rect, next_rect);
                     self.last_rect = next_rect;
                 }
+
                 let _ = InvalidateRect(self.hwnd, None::<*const RECT>, false);
                 // Present immediately on the current turn (D2D1_PRESENT_OPTIONS_IMMEDIATELY makes
                 // paint sub-millisecond) so heavy host apps do not delay candidate redraws.
@@ -659,8 +920,10 @@ mod imp {
         pub fn hide(&mut self) {
             self.stop_poll_timer();
             if self.visible {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                if !self.hwnd.is_invalid() && unsafe { IsWindow(self.hwnd).as_bool() } {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
                 }
                 self.visible = false;
             }
@@ -676,10 +939,14 @@ mod imp {
 
         /// Start (or keep running) the lightweight Win32 poll timer on this popup's `HWND`.
         pub fn start_poll_timer(&mut self, interval_ms: u32) {
-            if !self.timer_active {
+            let interval = interval_ms.max(1);
+            if self.timer_interval_ms.is_none()
+                && !self.hwnd.is_invalid()
+                && unsafe { IsWindow(self.hwnd).as_bool() }
+            {
                 unsafe {
-                    if SetTimer(self.hwnd, POLL_TIMER_ID, interval_ms.max(1), None) != 0 {
-                        self.timer_active = true;
+                    if SetTimer(self.hwnd, POLL_TIMER_ID, interval, None) != 0 {
+                        self.timer_interval_ms = Some(interval);
                     }
                 }
             }
@@ -687,11 +954,13 @@ mod imp {
 
         /// Stop the refinement poll timer if running.
         pub fn stop_poll_timer(&mut self) {
-            if self.timer_active {
+            if self.timer_interval_ms.take().is_some()
+                && !self.hwnd.is_invalid()
+                && unsafe { IsWindow(self.hwnd).as_bool() }
+            {
                 unsafe {
                     let _ = KillTimer(self.hwnd, POLL_TIMER_ID);
                 }
-                self.timer_active = false;
             }
         }
 
@@ -711,9 +980,11 @@ mod imp {
     impl Drop for CandidatePopup {
         fn drop(&mut self) {
             self.stop_poll_timer();
-            unsafe {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
+            if !self.hwnd.is_invalid() && unsafe { IsWindow(self.hwnd).as_bool() } {
+                unsafe {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.hwnd);
+                }
             }
         }
     }
@@ -723,7 +994,7 @@ mod imp {
 mod imp {
     use tiger_types::SessionSnapshot;
 
-    use crate::layout::CandWinLayout;
+    use crate::layout::{CandWinLayout, ScreenRect};
     use crate::theme::CandWinTheme;
 
     /// Non-Windows stub so `tiger-candwin` compiles and passes unit tests on macOS/Linux.
@@ -742,7 +1013,16 @@ mod imp {
             })
         }
 
-        pub fn update_and_show(&mut self, _x: i32, _y: i32, snapshot: &SessionSnapshot) {
+        pub fn update_and_show(&mut self, x: i32, y: i32, snapshot: &SessionSnapshot) {
+            self.update_and_show_for_anchor(ScreenRect::from_point(x, y), (), snapshot);
+        }
+
+        pub fn update_and_show_for_anchor(
+            &mut self,
+            _anchor: ScreenRect,
+            _owner: (),
+            snapshot: &SessionSnapshot,
+        ) {
             if !CandWinLayout::should_show(snapshot) {
                 self.hide();
                 return;

@@ -6,6 +6,8 @@ pub mod key_map;
 
 #[cfg(windows)]
 pub mod tsf;
+#[cfg(windows)]
+pub mod ui_element;
 
 #[cfg(windows)]
 mod com_dll {

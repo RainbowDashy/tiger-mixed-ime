@@ -161,7 +161,7 @@ mod imp {
     use std::sync::{Arc, Mutex};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
@@ -170,8 +170,8 @@ mod imp {
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
+        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     use super::{default_ipc_endpoint, serve_connection};
@@ -275,11 +275,34 @@ mod imp {
 
     impl IpcClient {
         pub fn connect(endpoint: &str) -> Result<Self, String> {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(endpoint)
-                .map_err(|e| format!("Failed to connect to named pipe {endpoint}: {e}"))?;
+            let wide_name = to_wide_null(endpoint);
+            let mut last_err = None;
+            let mut opened = None;
+            for attempt in 0..4 {
+                match OpenOptions::new().read(true).write(true).open(endpoint) {
+                    Ok(file) => {
+                        opened = Some(file);
+                        break;
+                    }
+                    Err(e) => {
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempt < 3 {
+                            unsafe {
+                                let _ = WaitNamedPipeW(wide_name.as_ptr(), 50);
+                            }
+                            continue;
+                        }
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let file = match opened {
+                Some(f) => f,
+                None => {
+                    let e = last_err.expect("open error recorded");
+                    return Err(format!("Failed to connect to named pipe {endpoint}: {e}"));
+                }
+            };
             let write_file = file
                 .try_clone()
                 .map_err(|e| format!("Failed to clone named pipe handle: {e}"))?;
