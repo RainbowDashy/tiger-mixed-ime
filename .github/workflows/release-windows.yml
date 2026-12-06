@@ -134,6 +134,26 @@ jobs:
           name: tiger-mixed-ime-windows-x64-${{ env.APP_VERSION }}
           path: dist/windows/*
 
+      - name: Prune stale nightly release assets
+        if: startsWith(github.ref, 'refs/tags/nightly')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $repo = "${{ github.repository }}"
+          $existing = gh release view $tag --repo $repo --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No existing release for tag $tag; skipping asset cleanup."
+            exit 0
+          }
+          foreach ($name in $existing) {
+            if (-not [string]::IsNullOrWhiteSpace($name) -and $name -like "tiger-mixed-ime-nightly-*") {
+              Write-Host "Deleting stale asset: $name"
+              gh release delete-asset $tag $name --repo $repo --yes
+            }
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/nightly')
         uses: softprops/action-gh-release@v2
