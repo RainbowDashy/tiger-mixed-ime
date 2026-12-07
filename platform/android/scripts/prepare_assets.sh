@@ -48,7 +48,8 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 bundle_model() {
-  local fname="$1" dest="$ENGINE_ASSETS_DIR/$fname"
+  local fname="$1"
+  local dest="$ENGINE_ASSETS_DIR/$fname"
   [ -s "$dest" ] && return 0
   if [ -s "$DATA_DIR/$fname" ]; then
     cp "$DATA_DIR/$fname" "$dest"; return 0
