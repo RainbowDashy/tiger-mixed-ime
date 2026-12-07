@@ -910,7 +910,7 @@ pub fn decode_lattice_with_extras(
         let mut preedit_segments = Vec::new();
         if trailing_empty_verbatim {
             preedit_segments.push(PreeditSegment {
-                display: String::new(),
+                display: "'".to_string(),
                 raw: "'".to_string(),
                 frozen: false,
                 style: "en_verbatim".to_string(),
@@ -1210,7 +1210,7 @@ pub fn decode_lattice_with_extras(
         .map(|sp| sp.debug.kind == SpanKind::EngCap && sp.raw_end == total_keys)
         .unwrap_or(false);
 
-    // Build PreeditSegments from `#1` candidate (+ optional trailing empty `'` or `` ` ``).
+    // Build PreeditSegments from `#1` candidate's segmented raw codes (+ optional trailing empty `'` or `` ` ``).
     let mut preedit_segments: Vec<PreeditSegment> = Vec::new();
     if let Some(best) = unique_hyps.first() {
         for sp in &best.spans {
@@ -1247,10 +1247,9 @@ pub fn decode_lattice_with_extras(
                 None
             };
 
-            let display = if config.enable_post_filters && config.traditional_output {
-                crate::filter::simplified_to_traditional(&sp.debug.surface)
-            } else {
-                sp.debug.surface.clone()
+            let display = match sp.debug.kind {
+                SpanKind::PinyinLookup => format!("`{}", sp.debug.raw_code),
+                _ => sp.debug.raw_code.clone(),
             };
             preedit_segments.push(PreeditSegment {
                 display,
@@ -1263,7 +1262,7 @@ pub fn decode_lattice_with_extras(
     }
     if trailing_empty_verbatim {
         preedit_segments.push(PreeditSegment {
-            display: String::new(),
+            display: "'".to_string(),
             raw: "'".to_string(),
             frozen: false,
             style: "en_verbatim".to_string(),
@@ -1445,18 +1444,8 @@ fn decode_symbol_trigger(
     let custom = store.list_custom_phrases();
     let syms = companion.lookup_symbols(trigger, &custom, 9);
 
-    let raw_display = syms
-        .first()
-        .map(|s| s.surface.clone())
-        .unwrap_or_else(|| trigger.to_string());
-    let display = if config.enable_post_filters && config.traditional_output {
-        crate::filter::simplified_to_traditional(&raw_display)
-    } else {
-        raw_display
-    };
-
     let preedit_segments = vec![PreeditSegment {
-        display,
+        display: trigger.to_string(),
         raw: trigger.to_string(),
         frozen: false,
         style: "quick_sym".to_string(),

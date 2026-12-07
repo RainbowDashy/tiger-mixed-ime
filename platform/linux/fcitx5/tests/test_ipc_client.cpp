@@ -124,7 +124,7 @@ void test_response_parsers() {
             "active_key_count": 10,
             "mode": "dual_track",
             "preedit_segments": [
-                {"display": "我的", "raw": "tuun", "frozen": true, "style": "frozen_zh", "badge": null},
+                {"display": "tuun", "raw": "tuun", "frozen": true, "style": "frozen_zh", "badge": null},
                 {"display": "review", "raw": "review", "frozen": false, "style": "en_auto", "badge": "EN"}
             ],
             "candidates": [
@@ -155,7 +155,7 @@ void test_response_parsers() {
     CHECK(snap.raw_display == "tuunreview");
     CHECK(snap.mode == "dual_track");
     CHECK(snap.preedit_segments.size() == 2);
-    CHECK(snap.preedit_segments[0].display == "我的");
+    CHECK(snap.preedit_segments[0].display == "tuun");
     CHECK(snap.preedit_segments[0].frozen == true);
     CHECK(!snap.preedit_segments[0].badge.has_value());
     CHECK(snap.preedit_segments[1].display == "review");
@@ -257,7 +257,7 @@ void test_live_unix_socket_roundtrip_and_reconnect() {
                 } else if (req.find(R"("type":"space")") != std::string::npos) {
                     resp = R"({"status":"snapshot","snapshot":{"committed":"虎码","committed_history":"虎码","raw_display":"","active_key_count":0,"mode":"idle","preedit_segments":[],"candidates":[],"decode_us":50,"last_event_note":"commit","config":{}}})";
                 } else if (req.find(R"("op":"process_key")") != std::string::npos) {
-                    resp = R"({"status":"snapshot","snapshot":{"committed":null,"committed_history":"","raw_display":"tu","active_key_count":2,"mode":"dual_track","preedit_segments":[{"display":"虎码","raw":"tu","frozen":false,"style":"active_zh","badge":null}],"candidates":[{"text":"虎码","score":-1.0,"confidence":0.95,"comment":"tu","spans":[]}],"decode_us":40,"last_event_note":"decode","config":{}}})";
+                    resp = R"({"status":"snapshot","snapshot":{"committed":null,"committed_history":"","raw_display":"tu","active_key_count":2,"mode":"dual_track","preedit_segments":[{"display":"tu","raw":"tu","frozen":false,"style":"active_zh","badge":null}],"candidates":[{"text":"虎码","score":-1.0,"confidence":0.95,"comment":"tu","spans":[]}],"decode_us":40,"last_event_note":"decode","config":{}}})";
                 } else if (req.find(R"("op":"destroy_session")") != std::string::npos) {
                     resp = R"({"status":"ok"})";
                 } else {
@@ -302,7 +302,7 @@ void test_live_unix_socket_roundtrip_and_reconnect() {
     CHECK(snap.raw_display == "tu");
     CHECK(snap.mode == "dual_track");
     CHECK(snap.preedit_segments.size() == 1);
-    CHECK(snap.preedit_segments[0].display == "虎码");
+    CHECK(snap.preedit_segments[0].display == "tu");
     CHECK(snap.candidates.size() == 1);
     CHECK(snap.candidates[0].text == "虎码");
     CHECK(snap.candidates[0].comment.has_value());

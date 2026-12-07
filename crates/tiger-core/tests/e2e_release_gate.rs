@@ -415,14 +415,14 @@ fn gate_post_decode_traditional_filter_and_dedup() {
         simplified_to_traditional(simp_top1)
     );
 
-    // Verify preedit display was converted to Traditional, internal spans remain Simplified
+    // Verify preedit segments carry segmented raw codes, internal spans remain Simplified
     // for UserStore habit lookup parity, ordering is preserved, and zero duplicates remain.
-    let preedit_joined: String = snap_trad
+    let preedit_joined: Vec<&str> = snap_trad
         .preedit_segments
         .iter()
         .map(|seg| seg.display.as_str())
         .collect();
-    assert_eq!(preedit_joined, "寫碼測試");
+    assert_eq!(preedit_joined, vec!["wf", "mn", "ko", "sp"]);
     let simp_joined: String = snap_trad
         .candidates[0]
         .spans

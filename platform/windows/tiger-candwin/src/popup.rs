@@ -407,8 +407,8 @@ mod imp {
                     }
                 }
 
-                // Divider between preedit and candidates
-                if !layout.candidates.is_empty() {
+                // Divider between preedit and candidates (only if optional preedit runs are present)
+                if !layout.preedit_runs.is_empty() && !layout.candidates.is_empty() {
                     brush.SetColor(&theme.divider.to_d2d());
                     rt.DrawLine(
                         D2D_POINT_2F {

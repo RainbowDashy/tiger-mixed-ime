@@ -1793,6 +1793,7 @@ X\tR\t写\t0.9\n\
         let s_py = type_str(&mut session, &engine, "`taotie");
         assert_eq!(s_py.mode, InputMode::ReverseLookup);
         assert_eq!(s_py.candidates[0].spans[0].kind, SpanKind::PinyinLookup);
+        assert_eq!(s_py.preedit_segments[0].display, "`taotie");
         assert_eq!(s_py.preedit_segments[0].style, "py_lookup");
         assert_eq!(s_py.preedit_segments[0].badge.as_deref(), Some("拼"));
 
@@ -2788,8 +2789,8 @@ W\t代码\t1.8\n\
             "matched_pending must NOT record untrimmed full-sentence raw keys"
         );
 
-        // 4. P1-5: `traditional_output = true` converts display/preedit/commit to Traditional while
-        //    writing Simplified keys into `UserStore` so turn-2 habit flip works 100%!
+        // 4. P1-5: `traditional_output = true` converts candidate/commit to Traditional while
+        //    preedit shows segmented raw codes and `UserStore` stores Simplified keys!
         let engine_trad = Engine::from_parts(yaml, en_tsv, lm_tsv).expect("trad engine");
         let mut trad_cfg = DecodeConfig::default();
         trad_cfg.enable_user_learning = true;
@@ -2799,8 +2800,8 @@ W\t代码\t1.8\n\
 
         let snap_t1 = type_str(&mut s_trad, &engine_trad, "wfjr");
         assert_eq!(snap_t1.candidates[0].text, "寫人");
-        let preedit_t1: String = snap_t1.preedit_segments.iter().map(|s| s.display.as_str()).collect();
-        assert_eq!(preedit_t1, "寫人");
+        let preedit_t1: Vec<&str> = snap_t1.preedit_segments.iter().map(|s| s.display.as_str()).collect();
+        assert_eq!(preedit_t1, vec!["wf", "jr"]);
         let trad_alt_idx = snap_t1
             .candidates
             .iter()

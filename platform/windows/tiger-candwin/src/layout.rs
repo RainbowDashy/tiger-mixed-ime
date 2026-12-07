@@ -139,44 +139,21 @@ pub struct CandWinLayout {
 
 impl CandWinLayout {
     /// Whether the candidate popup should be visible for this snapshot.
+    ///
+    /// Raw codes are rendered inline inside the host editor composition, so the popup
+    /// displays strictly when candidates `1..8` are available.
     pub fn should_show(snapshot: &SessionSnapshot) -> bool {
-        snapshot.mode != InputMode::Idle
-            && (!snapshot.preedit_segments.is_empty()
-                || !snapshot.raw_display.is_empty()
-                || !snapshot.candidates.is_empty())
+        snapshot.mode != InputMode::Idle && !snapshot.candidates.is_empty()
     }
 
-    /// Build a complete popup layout from `snapshot` and `theme`.
+    /// Build a clean candidate-only popup layout from `snapshot` and `theme`.
     pub fn from_snapshot(snapshot: &SessionSnapshot, theme: &CandWinTheme) -> Self {
-        let mode_label = match snapshot.mode {
-            InputMode::Idle => "",
-            InputMode::DualTrack => "虎码混输",
-            InputMode::CapSpan => "EN 大写",
-            InputMode::VerbatimSpan => "EN 锁定",
-            InputMode::ReverseLookup => "拼音反查",
-            InputMode::QuickSymbol => "快捷符号",
-        }
-        .to_string();
+        let mode_label = String::new();
+        let preedit_runs: Vec<PreeditRun> = Vec::new();
 
-        let preedit_runs: Vec<PreeditRun> = if snapshot.preedit_segments.is_empty() {
-            if snapshot.raw_display.is_empty() {
-                Vec::new()
-            } else {
-                vec![PreeditRun {
-                    display: snapshot.raw_display.clone(),
-                    style: "tail_raw".to_string(),
-                    frozen: false,
-                    badge: None,
-                }]
-            }
-        } else {
-            snapshot.preedit_segments.iter().map(PreeditRun::from).collect()
-        };
-
-        let mut max_content_width = estimate_preedit_width(&preedit_runs, &mode_label, theme);
-
-        let divider_y = theme.padding_y + theme.preedit_height + 4.0;
-        let list_top = divider_y + 6.0;
+        let mut max_content_width = 0.0f32;
+        let divider_y = 0.0f32;
+        let list_top = theme.padding_y;
 
         let mut candidates = Vec::new();
         for (idx, cand) in snapshot
@@ -203,7 +180,7 @@ impl CandWinLayout {
             .clamp(theme.min_width, theme.max_width);
 
         let height = if candidates.is_empty() {
-            theme.padding_y * 2.0 + theme.preedit_height
+            theme.padding_y * 2.0 + theme.row_height
         } else {
             list_top + (candidates.len() as f32) * theme.row_height + theme.padding_y
         };
@@ -233,20 +210,6 @@ pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
         .sum()
 }
 
-fn estimate_preedit_width(runs: &[PreeditRun], mode_label: &str, theme: &CandWinTheme) -> f32 {
-    let mut w = 0.0f32;
-    for run in runs {
-        w += estimate_text_width(&run.display, theme.preedit_font_size) + 4.0;
-        if let Some(badge) = &run.badge {
-            w += estimate_text_width(badge, theme.badge_font_size) + 12.0;
-        }
-    }
-    if !mode_label.is_empty() {
-        w += 18.0 + estimate_text_width(mode_label, theme.badge_font_size) + 12.0;
-    }
-    w
-}
-
 fn estimate_candidate_row_width(
     text: &str,
     comment: Option<&str>,
@@ -273,12 +236,19 @@ mod tests {
 
         let layout = CandWinLayout::from_snapshot(&snap, &theme);
         assert!(layout.width >= theme.min_width && layout.width <= theme.max_width);
-        assert!(layout.height > theme.preedit_height);
+        assert!(layout.height > theme.row_height);
         assert_eq!(layout.candidates.len(), 5);
         assert!(layout.candidates[0].is_selected);
         assert!(!layout.candidates[1].is_selected);
-        assert!(layout.preedit_runs.iter().any(|r| r.frozen));
-        assert!(layout.preedit_runs.iter().any(|r| !r.frozen));
+        assert!(layout.preedit_runs.is_empty());
+        assert_eq!(layout.candidates[0].y_top, theme.padding_y);
+    }
+
+    #[test]
+    fn empty_candidates_hides_popup() {
+        let mut snap = sample_snapshot();
+        snap.candidates.clear();
+        assert!(!CandWinLayout::should_show(&snap));
     }
 
     #[test]

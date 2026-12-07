@@ -723,6 +723,7 @@ class PreeditCandidateBar(
         } else if (snapshot.rawDisplay.isNotEmpty()) {
             val rawTv = TextView(context).apply {
                 text = snapshot.rawDisplay
+                typeface = Typeface.MONOSPACE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTextColor(palette.textPrimary)
             }
@@ -820,7 +821,7 @@ class PreeditCandidateBar(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(3f)
+                marginEnd = dp(5f)
             }
         }
 
@@ -848,9 +849,7 @@ class PreeditCandidateBar(
                     else -> palette.textPrimary
                 }
             )
-            if (!seg.frozen && seg.style == "active_zh") {
-                typeface = mediumTypeface
-            }
+            typeface = Typeface.MONOSPACE
         }
         wrap.addView(textTv)
 

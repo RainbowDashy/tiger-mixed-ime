@@ -23,21 +23,28 @@ pub fn sample_snapshot() -> SessionSnapshot {
         mode: InputMode::DualTrack,
         preedit_segments: vec![
             PreeditSegment {
-                display: "我用".to_string(),
-                raw: "tuyg".to_string(),
+                display: "tu".to_string(),
+                raw: "tu".to_string(),
                 frozen: true,
                 style: "frozen_zh".to_string(),
                 badge: None,
             },
             PreeditSegment {
-                display: "虎码".to_string(),
+                display: "yg".to_string(),
+                raw: "yg".to_string(),
+                frozen: true,
+                style: "frozen_zh".to_string(),
+                badge: None,
+            },
+            PreeditSegment {
+                display: "hm".to_string(),
                 raw: "hm".to_string(),
                 frozen: true,
                 style: "frozen_zh".to_string(),
                 badge: Some("#2".to_string()),
             },
             PreeditSegment {
-                display: "写 ".to_string(),
+                display: "xe".to_string(),
                 raw: "xe".to_string(),
                 frozen: false,
                 style: "active_zh".to_string(),
@@ -51,7 +58,7 @@ pub fn sample_snapshot() -> SessionSnapshot {
                 badge: Some("EN".to_string()),
             },
             PreeditSegment {
-                display: " 代码".to_string(),
+                display: "dfmq".to_string(),
                 raw: "dfmq".to_string(),
                 frozen: false,
                 style: "active_zh".to_string(),

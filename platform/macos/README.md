@@ -6,7 +6,7 @@ Native Swift 6 `InputMethodKit` input method bundle for macOS 14+ powered by the
 
 - **Zero-latency in-process FFI**: Links `libtiger_ffi.a` statically via SwiftPM C target `CTigerFFI`.
 - **Hardware Secure-Input Bypass**: Checks `Carbon.IsSecureEventInputEnabled()` on every keystroke and immediately returns `false` without buffering or recording habits in password fields / sudo prompts.
-- **Chime-style Inline Preedit & Floating Panel**: Non-activating `NSPanel` with `NSVisualEffectView` (`.popover` material) displaying frozen vs. active segments (`frozen_zh`, `active_zh`, `en_auto`, `en_cap`, `en_verbatim`, `py_lookup`), inline badges (`#2`, `EN`, `拼`), and clickable candidates `#1..#8`.
+- **Inline Raw-Code Preedit & Clean Candidate Panel**: Renders underlined space-separated raw-code spans inline via `IMKTextInput.setMarkedText` and displays a compact non-activating `NSPanel` (`NSVisualEffectView` `.popover` material) with clickable candidates `#1..#8`.
 - **Per-Client Sessions & Context Continuity**: Allocates an isolated LRU session per `TigerInputController` instance and syncs surrounding left context via `IMKTextInput` for LM continuity.
 
 ## Build

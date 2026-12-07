@@ -27,6 +27,9 @@ let package = Package(
             name: "TigerIME",
             dependencies: ["CTigerFFI"],
             path: "Sources/TigerIME",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ],
             linkerSettings: [
                 .unsafeFlags(["\(rustReleaseDir)/libtiger_ffi.a"]),
                 .linkedLibrary("sqlite3"),

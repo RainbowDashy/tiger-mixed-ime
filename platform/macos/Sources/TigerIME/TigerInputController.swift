@@ -293,6 +293,18 @@ final class TigerInputController: IMKInputController {
 
         let result = NSMutableAttributedString()
         for segment in snapshot.preeditSegments {
+            if segment.display.isEmpty {
+                continue
+            }
+            if result.length > 0 {
+                result.append(NSAttributedString(
+                    string: " ",
+                    attributes: [
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        .underlineColor: NSColor.tertiaryLabelColor,
+                    ]
+                ))
+            }
             let attrs = attributes(for: segment)
             result.append(NSAttributedString(string: segment.display, attributes: attrs))
         }

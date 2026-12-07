@@ -229,10 +229,10 @@ pub enum InputMode {
     QuickSymbol,
 }
 
-/// Visual segment of the inline Preedit line shown inside the typing box.
+/// Visual segment of the segmented raw-code Preedit line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreeditSegment {
-    /// Displayed text in the preedit bar.
+    /// Segmented raw code displayed for this span (e.g. `"tu"`, `"Rust"`, `` "`taotie" ``, `"/rq"`).
     pub display: String,
     /// Underlying raw input keys for this segment.
     pub raw: String,
@@ -279,7 +279,7 @@ pub struct SessionSnapshot {
     pub active_key_count: usize,
     /// Current FSM state (`idle | dual_track | cap_span | verbatim_span | reverse_lookup | quick_symbol`).
     pub mode: InputMode,
-    /// Structured preedit segments for Chime-style inline rendering.
+    /// Segmented raw-code preedit spans aligned to `#1`'s segmentation.
     pub preedit_segments: Vec<PreeditSegment>,
     /// Top full-sentence or reverse-lookup candidates (`#1..#8`) with Lattice X-Ray breakdown & comments.
     pub candidates: Vec<CandidateView>,

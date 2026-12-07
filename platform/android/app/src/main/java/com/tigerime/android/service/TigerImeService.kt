@@ -759,7 +759,10 @@ class TigerImeService : InputMethodService() {
                 hasRecentEngineCommit = true
             } else if (prefs.inlineComposingText) {
                 if (snapshot.hasActivePreedit) {
-                    val inlineText = snapshot.candidates.firstOrNull()?.text ?: snapshot.rawDisplay
+                    val inlineText = snapshot.preeditSegments
+                        .mapNotNull { it.display.takeIf(String::isNotEmpty) }
+                        .joinToString(" ")
+                        .ifEmpty { snapshot.rawDisplay }
                     ic.setComposingText(inlineText, 1)
                 } else if (!fromBackgroundRefinement) {
                     ic.finishComposingText()

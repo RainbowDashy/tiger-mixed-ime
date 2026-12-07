@@ -73,7 +73,6 @@ static NSString *jsonEscape(NSString *str) {
 }
 
 @interface TigerCandidatePanel : NSPanel
-@property (nonatomic, strong) NSTextField *preeditLabel;
 @property (nonatomic, strong) NSTextField *candidatesLabel;
 + (instancetype)sharedPanel;
 - (void)updateWithSnapshot:(NSDictionary *)snapshot nearRect:(NSRect)cursorRect;
@@ -86,7 +85,7 @@ static NSString *jsonEscape(NSString *str) {
     static TigerCandidatePanel *panel = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSRect frame = NSMakeRect(0, 0, 360, 76);
+        NSRect frame = NSMakeRect(0, 0, 360, 40);
         panel = [[TigerCandidatePanel alloc]
             initWithContentRect:frame
                       styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -112,32 +111,21 @@ static NSString *jsonEscape(NSString *str) {
         bg.layer.borderWidth = 0.5;
         bg.layer.borderColor = [[NSColor separatorColor] CGColor];
 
-        NSTextField *preedit = [NSTextField labelWithString:@""];
-        preedit.translatesAutoresizingMaskIntoConstraints = NO;
-        preedit.lineBreakMode = NSLineBreakByTruncatingHead;
-        preedit.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightMedium];
-
         NSTextField *cands = [NSTextField labelWithString:@""];
         cands.translatesAutoresizingMaskIntoConstraints = NO;
         cands.lineBreakMode = NSLineBreakByTruncatingTail;
         cands.font = [NSFont systemFontOfSize:15.0 weight:NSFontWeightRegular];
 
-        [bg addSubview:preedit];
         [bg addSubview:cands];
 
         [NSLayoutConstraint activateConstraints:@[
-            [preedit.topAnchor constraintEqualToAnchor:bg.topAnchor constant:8.0],
-            [preedit.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor constant:12.0],
-            [preedit.trailingAnchor constraintLessThanOrEqualToAnchor:bg.trailingAnchor constant:-12.0],
-
-            [cands.topAnchor constraintEqualToAnchor:preedit.bottomAnchor constant:6.0],
+            [cands.topAnchor constraintEqualToAnchor:bg.topAnchor constant:8.0],
             [cands.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor constant:12.0],
             [cands.trailingAnchor constraintLessThanOrEqualToAnchor:bg.trailingAnchor constant:-12.0],
             [cands.bottomAnchor constraintEqualToAnchor:bg.bottomAnchor constant:-8.0],
         ]];
 
         panel.contentView = bg;
-        panel.preeditLabel = preedit;
         panel.candidatesLabel = cands;
     });
     return panel;
@@ -148,60 +136,11 @@ static NSString *jsonEscape(NSString *str) {
 }
 
 - (void)updateWithSnapshot:(NSDictionary *)snapshot nearRect:(NSRect)cursorRect {
-    NSArray *segments = snapshot[@"preedit_segments"];
     NSArray *candidates = snapshot[@"candidates"];
-    NSString *rawDisplay = snapshot[@"raw_display"];
 
-    if ((segments == nil || segments.count == 0) &&
-        (candidates == nil || candidates.count == 0) &&
-        (rawDisplay == nil || rawDisplay.length == 0)) {
+    if (candidates == nil || candidates.count == 0) {
         [self hidePanel];
         return;
-    }
-
-    NSMutableAttributedString *preeditAttr = [[NSMutableAttributedString alloc] init];
-    if (segments != nil && segments.count > 0) {
-        for (NSDictionary *seg in segments) {
-            NSString *disp = seg[@"display"] ?: @"";
-            BOOL frozen = [seg[@"frozen"] boolValue];
-            NSString *style = seg[@"style"] ?: @"";
-            NSString *badge = ([seg[@"badge"] isKindOfClass:[NSString class]]) ? seg[@"badge"] : nil;
-
-            NSColor *color = [NSColor labelColor];
-            if (frozen) {
-                color = [NSColor secondaryLabelColor];
-            } else if ([style isEqualToString:@"en_auto"] || [style isEqualToString:@"en_cap"] ||
-                       [style isEqualToString:@"en_verbatim"]) {
-                color = [NSColor systemBlueColor];
-            } else if ([style isEqualToString:@"py_lookup"]) {
-                color = [NSColor systemPurpleColor];
-            }
-
-            NSMutableDictionary *attrs = [@{
-                NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:frozen ? NSFontWeightRegular : NSFontWeightMedium],
-                NSForegroundColorAttributeName: color,
-            } mutableCopy];
-            if (!frozen) {
-                attrs[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
-            }
-            [preeditAttr appendAttributedString:[[NSAttributedString alloc] initWithString:disp attributes:attrs]];
-
-            if (badge != nil && badge.length > 0) {
-                NSDictionary *badgeAttrs = @{
-                    NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName: [NSColor systemOrangeColor],
-                };
-                NSString *bStr = [NSString stringWithFormat:@"[%@]", badge];
-                [preeditAttr appendAttributedString:[[NSAttributedString alloc] initWithString:bStr attributes:badgeAttrs]];
-            }
-        }
-    } else if (rawDisplay.length > 0) {
-        [preeditAttr appendAttributedString:[[NSAttributedString alloc]
-            initWithString:rawDisplay
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:14.0],
-                    NSForegroundColorAttributeName: [NSColor labelColor],
-                }]];
     }
 
     NSMutableAttributedString *candsAttr = [[NSMutableAttributedString alloc] init];
@@ -245,13 +184,11 @@ static NSString *jsonEscape(NSString *str) {
         }]];
     }
 
-    self.preeditLabel.attributedStringValue = preeditAttr;
     self.candidatesLabel.attributedStringValue = candsAttr;
 
-    NSSize pSize = [preeditAttr size];
     NSSize cSize = [candsAttr size];
-    CGFloat width = MIN(MAX(MAX(pSize.width, cSize.width) + 28.0, 180.0), 760.0);
-    CGFloat height = ceil(pSize.height + cSize.height + 24.0);
+    CGFloat width = MIN(MAX(cSize.width + 28.0, 160.0), 760.0);
+    CGFloat height = ceil(cSize.height + 16.0);
 
     NSRect screenFrame = [[NSScreen mainScreen] visibleFrame];
     for (NSScreen *s in [NSScreen screens]) {
@@ -448,9 +385,16 @@ static NSString *jsonEscape(NSString *str) {
         if (segments.count > 0) {
             for (NSDictionary *seg in segments) {
                 NSString *disp = seg[@"display"] ?: @"";
-                BOOL frozen = [seg[@"frozen"] boolValue];
+                if (disp.length == 0) {
+                    continue;
+                }
+                if (marked.length > 0) {
+                    [marked appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:@" "
+                            attributes:@{NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle)}]];
+                }
                 NSDictionary *attrs = @{
-                    NSUnderlineStyleAttributeName: @(frozen ? NSUnderlineStyleNone : NSUnderlineStyleSingle),
+                    NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
                 };
                 [marked appendAttributedString:[[NSAttributedString alloc] initWithString:disp attributes:attrs]];
             }

@@ -299,9 +299,13 @@ void TigerEngine::applySnapshot(fcitx::InputContext* ic,
 
     fcitx::Text preedit;
     for (const PreeditSegment& seg : snapshot.preedit_segments) {
-        const fcitx::TextFormatFlags flags =
-            seg.frozen ? fcitx::TextFormatFlag::None : fcitx::TextFormatFlag::Underline;
-        preedit.append(seg.display, flags);
+        if (seg.display.empty()) {
+            continue;
+        }
+        if (!preedit.empty()) {
+            preedit.append(" ", fcitx::TextFormatFlag::Underline);
+        }
+        preedit.append(seg.display, fcitx::TextFormatFlag::Underline);
     }
     if (preedit.empty() && !snapshot.raw_display.empty()) {
         preedit.append(snapshot.raw_display, fcitx::TextFormatFlag::Underline);

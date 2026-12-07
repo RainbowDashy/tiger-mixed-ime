@@ -4187,9 +4187,9 @@ observed\tobserved\t-10.25\t0
             snap2.candidates[0].text, "題",
             "Traditional committed_history must normalize to Simplified for cross-commit LM context"
         );
-        assert_eq!(snap2.preedit_segments[0].display, "題");
+        assert_eq!(snap2.preedit_segments[0].display, "ot");
 
-        // `/xx` custom symbol trigger converts candidate & preedit to Traditional.
+        // `/xx` custom symbol trigger converts candidate to Traditional while preedit shows raw trigger.
         engine
             .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
                 id: None,
@@ -4206,7 +4206,7 @@ observed\tobserved\t-10.25\t0
         }
         let sym_snap = sym_sess.snapshot(&engine);
         assert_eq!(sym_snap.candidates[0].text, "問題測試");
-        assert_eq!(sym_snap.preedit_segments[0].display, "問題測試");
+        assert_eq!(sym_snap.preedit_segments[0].display, "/wt");
 
         // `;x` quick-symbol auto-commit converts to Traditional.
         engine

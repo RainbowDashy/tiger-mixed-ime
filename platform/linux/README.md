@@ -6,7 +6,7 @@ Thin C++17 Fcitx5 `InputMethodEngineV2` frontend that communicates with `tiger-m
 - **Per-InputContext sessions**: creates an isolated engine session per input context and tears down sessions on context destruction.
 - **Surrounding text sync**: sends left-of-cursor text via `sync_context` when `CapabilityFlag::SurroundingText` is available.
 - **Password / shortcut safety**: passes through `Ctrl`/`Alt`/`Super` shortcuts and `CapabilityFlag::Password` (`secure_input = true`) fields directly without buffering or learning.
-- **Chime-style preedit**: renders frozen vs. active spans using `TextFormatFlag::None` vs. `TextFormatFlag::Underline` and exposes `#1..#8` candidates with inline comments.
+- **Inline raw-code preedit**: renders space-separated raw-code spans inline via `setClientPreedit` (`TextFormatFlag::Underline`, with popup fallback when `CapabilityFlag::Preedit` is absent) and exposes `#1..#8` candidates with inline comments.
 
 ---
 

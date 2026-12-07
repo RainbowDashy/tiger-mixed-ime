@@ -1098,11 +1098,17 @@ fn resolve_anchor_rect(
     ScreenRect::from_point(160, 160)
 }
 
-/// Concatenate structured preedit segments into an inline composition string.
+/// Concatenate segmented raw-code preedit spans into a space-separated inline composition string.
 fn compose_preedit_text(snapshot: &SessionSnapshot) -> String {
     if !snapshot.preedit_segments.is_empty() {
         let mut out = String::new();
         for seg in &snapshot.preedit_segments {
+            if seg.display.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
             out.push_str(&seg.display);
         }
         out
