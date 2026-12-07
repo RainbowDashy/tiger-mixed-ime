@@ -1,14 +1,18 @@
 package com.tigerime.android.service
 
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.Color
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
@@ -29,8 +33,10 @@ import com.tigerime.android.bridge.TigerEngineManager
 import com.tigerime.android.bridge.TigerJson
 import com.tigerime.android.bridge.TigerPreferences
 import com.tigerime.android.ui.bar.PreeditCandidateBar
+import com.tigerime.android.ui.keyboard.EnterIconKind
 import com.tigerime.android.ui.keyboard.KeyboardLayer
 import com.tigerime.android.ui.keyboard.KeyboardView
+import com.tigerime.android.ui.panel.TextEditPanel
 import com.tigerime.android.ui.settings.MainActivity
 import com.tigerime.android.ui.theme.KeyboardPalette
 import com.tigerime.android.ui.theme.KeyboardTheme
@@ -51,6 +57,8 @@ class TigerImeService : InputMethodService() {
     private var rootContainer: LinearLayout? = null
     private var preeditBar: PreeditCandidateBar? = null
     private var keyboardView: KeyboardView? = null
+    private var textEditPanel: TextEditPanel? = null
+    private var isTextEditPanelOpen: Boolean = false
 
     private val packageSessions = LinkedHashMap<String, Long>(16, 0.75f, true)
     private var activePackage: String = "default"
@@ -62,6 +70,12 @@ class TigerImeService : InputMethodService() {
     private var isIncognitoNoLearn: Boolean = false
     private var currentImeAction: Int = EditorInfo.IME_ACTION_UNSPECIFIED
     private var hasRecentEngineCommit: Boolean = false
+
+    // Android 12+ privacy-friendly clipboard suggestion cache (checks ClipDescription.timestamp
+    // before reading primaryClip so re-focusing text fields never spams system clipboard toasts!)
+    private var cachedClipTimestamp: Long = -1L
+    private var cachedClipText: String? = null
+    private var dismissedClipTimestamp: Long = -1L
 
     // Suppress echo loops when our own commitText / setComposingText triggers onUpdateSelection
     private var suppressSelectionSyncDepth: Int = 0
@@ -83,7 +97,6 @@ class TigerImeService : InputMethodService() {
     private val userUnlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             if (intent?.action == Intent.ACTION_USER_UNLOCKED) {
-                // Upgrade from Direct Boot DE storage to full CE user storage (`user_habits.db`, `config.json`)
                 packageSessions.clear()
                 activeSessionId = 0L
                 TigerEngineManager.ensureLoadedAsync(applicationContext)
@@ -121,10 +134,10 @@ class TigerImeService : InputMethodService() {
                         updateSpacebarHint()
                     }
                     is EngineRuntimeState.Loading, EngineRuntimeState.Uninitialized -> {
-                        keyboardView?.modeHintLabel = "正在加载词库…"
+                        keyboardView?.modeHintLabel = "加载中…"
                     }
                     is EngineRuntimeState.Failed -> {
-                        keyboardView?.modeHintLabel = "直通模式 (引擎异常)"
+                        keyboardView?.modeHintLabel = "英文"
                     }
                 }
             }
@@ -144,15 +157,15 @@ class TigerImeService : InputMethodService() {
         rootContainer?.setBackgroundColor(palette.keyboardBg)
         preeditBar?.updatePalette(palette)
         keyboardView?.updatePalette(palette)
+        textEditPanel?.updatePalette(palette)
+        syncImeNavigationBarAppearance()
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            TigerEngineManager.isReady().let { ready ->
-                if (ready) {
-                    TigerEngineManager.bridgeRequestJson("GET", "/api/stats")
-                }
+            if (TigerEngineManager.isReady()) {
+                TigerEngineManager.bridgeRequestJson("GET", "/api/stats")
             }
         }
     }
@@ -161,11 +174,6 @@ class TigerImeService : InputMethodService() {
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onCreateInputView(): View {
-        // Opt into edge-to-edge window insets so navigation gesture bar never overlaps bottom row
-        window?.window?.let { imeWin ->
-            WindowCompat.setDecorFitsSystemWindows(imeWin, false)
-        }
-
         palette = KeyboardTheme.resolve(this, prefs.themeMode)
 
         val root = LinearLayout(this).apply {
@@ -180,6 +188,8 @@ class TigerImeService : InputMethodService() {
         }
 
         val bar = PreeditCandidateBar(this, palette).apply {
+            hapticEnabled = prefs.hapticEnabled
+            bottomOffsetDp = prefs.bottomOffsetDp
             listener = barListener
         }
 
@@ -193,15 +203,26 @@ class TigerImeService : InputMethodService() {
         }
 
         val kb = KeyboardView(this, palette).apply {
-            hapticEnabled = prefs.hapticEnabled
+            hapticStrength = prefs.hapticStrength
             soundEnabled = prefs.soundOnKeypress
             popupEnabled = prefs.keyPopupEnabled
+            showNumberRow = prefs.showNumberRow
             keyboardHeightDp = prefs.keyboardHeightDp
+            bottomOffsetDp = prefs.bottomOffsetDp
+            longPressDelayMs = prefs.longPressDelayMs.toLong()
+            oneHandedMode = prefs.oneHandedMode
             listener = keyboardListener
         }
 
+        val editPad = TextEditPanel(this, palette).apply {
+            hapticEnabled = prefs.hapticEnabled
+            bottomOffsetDp = prefs.bottomOffsetDp
+            listener = textEditListener
+        }
+
         bodyFrame.addView(kb)
-        // Mount expandable candidate grid over the exact same FrameLayout height as KeyboardView
+        // Mount TextEditPanel & Expandable Candidate Grid over the exact same FrameLayout height as KeyboardView
+        bodyFrame.addView(editPad)
         bodyFrame.addView(bar.expandedPanel)
 
         root.addView(bar)
@@ -218,9 +239,25 @@ class TigerImeService : InputMethodService() {
         rootContainer = root
         preeditBar = bar
         keyboardView = kb
+        textEditPanel = editPad
+        isTextEditPanelOpen = false
+
+        syncImeNavigationBarAppearance()
         updateSpacebarHint()
         refreshToolbarQuickStates()
         return root
+    }
+
+    private fun syncImeNavigationBarAppearance() {
+        val imeWin = window?.window ?: return
+        WindowCompat.setDecorFitsSystemWindows(imeWin, false)
+        @Suppress("DEPRECATION")
+        imeWin.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            imeWin.isNavigationBarContrastEnforced = false
+        }
+        val root = rootContainer ?: imeWin.decorView
+        WindowCompat.getInsetsController(imeWin, root).isAppearanceLightNavigationBars = !palette.isDark
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -236,16 +273,33 @@ class TigerImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // Reload user UI preferences in case the user just returned from Settings
+        // Reload user UI preferences cleanly
         palette = KeyboardTheme.resolve(this, prefs.themeMode)
         rootContainer?.setBackgroundColor(palette.keyboardBg)
-        preeditBar?.updatePalette(palette)
+        syncImeNavigationBarAppearance()
+
+        setTextEditPanelVisible(false)
+
+        preeditBar?.apply {
+            hapticEnabled = prefs.hapticEnabled
+            bottomOffsetDp = prefs.bottomOffsetDp
+            updatePalette(palette)
+        }
         keyboardView?.apply {
             updatePalette(palette)
-            hapticEnabled = prefs.hapticEnabled
+            hapticStrength = prefs.hapticStrength
             soundEnabled = prefs.soundOnKeypress
             popupEnabled = prefs.keyPopupEnabled
+            showNumberRow = prefs.showNumberRow
             keyboardHeightDp = prefs.keyboardHeightDp
+            bottomOffsetDp = prefs.bottomOffsetDp
+            longPressDelayMs = prefs.longPressDelayMs.toLong()
+            oneHandedMode = prefs.oneHandedMode
+        }
+        textEditPanel?.apply {
+            hapticEnabled = prefs.hapticEnabled
+            bottomOffsetDp = prefs.bottomOffsetDp
+            updatePalette(palette)
         }
 
         inspectEditorInfo(info)
@@ -263,6 +317,7 @@ class TigerImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         clearPendingPreeditOnExit()
+        setTextEditPanelVisible(false)
         super.onFinishInputView(finishingInput)
     }
 
@@ -287,7 +342,6 @@ class TigerImeService : InputMethodService() {
             return
         }
 
-        // User tapped elsewhere in the text field or selected a range: clear stale preedit & re-sync context
         if (lastSnapshot?.hasActivePreedit == true &&
             (!prefs.inlineComposingText || candidatesStart == -1)
         ) {
@@ -378,7 +432,7 @@ class TigerImeService : InputMethodService() {
     }
 
     // -------------------------------------------------------------------------
-    // Touch Keyboard & Toolbar Listeners
+    // Touch Keyboard, Toolbar, & TextEditPanel Listeners
     // -------------------------------------------------------------------------
 
     private val keyboardListener = object : KeyboardView.Listener {
@@ -394,11 +448,81 @@ class TigerImeService : InputMethodService() {
         override fun onSpace() = handleSpacePress()
         override fun onEnter() = handleEnterPress()
         override fun onMoveCursor(deltaChars: Int) = moveCursorRelative(deltaChars)
+        override fun onSwitchInputMethod() {
+            getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
+        }
+        override fun onOneHandedModeChanged(newMode: String) {
+            prefs.oneHandedMode = newMode
+            refreshToolbarQuickStates()
+        }
+    }
+
+    private val textEditListener = object : TextEditPanel.Listener {
+        override fun onCursorMove(dpadKeyCode: Int, selecting: Boolean) {
+            sendMetaKeyEvent(dpadKeyCode, shiftHeld = selecting)
+            syncHostLeftContext()
+        }
+
+        override fun onMoveLineBoundary(toEnd: Boolean, selecting: Boolean) {
+            val keyCode = if (toEnd) KeyEvent.KEYCODE_MOVE_END else KeyEvent.KEYCODE_MOVE_HOME
+            sendMetaKeyEvent(keyCode, shiftHeld = selecting)
+            syncHostLeftContext()
+        }
+
+        override fun onSelectAll() {
+            currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+        }
+
+        override fun onCut() {
+            currentInputConnection?.performContextMenuAction(android.R.id.cut)
+            syncHostLeftContext()
+        }
+
+        override fun onCopy() {
+            currentInputConnection?.performContextMenuAction(android.R.id.copy)
+        }
+
+        override fun onPaste() {
+            currentInputConnection?.performContextMenuAction(android.R.id.paste)
+            syncHostLeftContext()
+        }
+
+        override fun onBackspace() {
+            handleBackspacePress()
+        }
+
+        override fun onClosePanel() {
+            setTextEditPanelVisible(false)
+        }
     }
 
     private val barListener = object : PreeditCandidateBar.Listener {
         override fun onSelectCandidate(oneBasedIndex: Int) {
             dispatchEngineAction(KeyActionJson.selectCandidate(oneBasedIndex))
+        }
+
+        override fun onForgetCandidateHabit(surfaceText: String) {
+            val escaped = surfaceText.replace("\\", "\\\\").replace("\"", "\\\"")
+            TigerEngineManager.bridgeRequestJson("POST", "/api/habits/forget", """{"query":"$escaped"}""")
+            // Refresh live preedit lattice so invalidated store_revision takes immediate effect!
+            if (activeSessionId != 0L) {
+                val cfg = TigerEngineManager.getSessionConfig(activeSessionId)
+                if (cfg != null) {
+                    val refreshed = TigerEngineManager.setSessionConfig(activeSessionId, cfg)
+                    if (refreshed != null) {
+                        applySnapshot(refreshed, fromBackgroundRefinement = false)
+                    }
+                }
+            }
+            val short = if (surfaceText.length > 6) surfaceText.take(6) + "…" else surfaceText
+            preeditBar?.showStatusNotice("已忘却「$short」")
+        }
+
+        override fun onCopyCandidateText(surfaceText: String) {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("tiger-candidate", surfaceText))
+            dismissedClipTimestamp = cm?.primaryClipDescription?.timestamp ?: System.currentTimeMillis()
+            preeditBar?.showStatusNotice("已复制")
         }
 
         override fun onPagePrev() {
@@ -409,15 +533,16 @@ class TigerImeService : InputMethodService() {
             dispatchEngineAction(KeyActionJson.PAGE_NEXT)
         }
 
+        override fun onBackspace() {
+            handleBackspacePress()
+        }
+
         override fun onClearPreedit() {
             resetEnginePreeditOnly()
         }
 
-        override fun onQuickText(text: String) {
-            handleTextInput(text)
-        }
-
         override fun onTriggerReverseLookup() {
+            setTextEditPanelVisible(false)
             keyboardView?.setKeyboardLayer(KeyboardLayer.QWERTY)
             handleTextInput("`")
         }
@@ -430,8 +555,31 @@ class TigerImeService : InputMethodService() {
             toggleEngineBooleanConfig { cfg -> cfg.copy(traditionalOutput = !cfg.traditionalOutput) }
         }
 
+        override fun onToggleTextEditPanel() {
+            setTextEditPanelVisible(!isTextEditPanelOpen)
+        }
+
+        override fun onCycleOneHandedMode() {
+            val next = when (prefs.oneHandedMode) {
+                "off" -> "right"
+                "right" -> "left"
+                else -> "off"
+            }
+            prefs.oneHandedMode = next
+            keyboardView?.oneHandedMode = next
+            refreshToolbarQuickStates()
+        }
+
         override fun onPasteClipboard(text: String) {
+            dismissedClipTimestamp = cachedClipTimestamp
             commitDirectToHost(text)
+            syncHostLeftContext()
+            refreshToolbarQuickStates()
+        }
+
+        override fun onDismissClipboard() {
+            dismissedClipTimestamp = cachedClipTimestamp
+            refreshToolbarQuickStates()
         }
 
         override fun onSwitchNextIme() {
@@ -451,9 +599,29 @@ class TigerImeService : InputMethodService() {
             startActivity(intent)
         }
 
-        override fun onExpandedChanged(expanded: Boolean) {
-            keyboardView?.visibility = if (expanded) View.INVISIBLE else View.VISIBLE
+        override fun onHideKeyboard() {
+            requestHideSelf(0)
         }
+
+        override fun onExpandedChanged(expanded: Boolean) {
+            syncBodyVisibility()
+        }
+    }
+
+    private fun setTextEditPanelVisible(visible: Boolean) {
+        if (isTextEditPanelOpen == visible) return
+        isTextEditPanelOpen = visible
+        if (!visible) {
+            textEditPanel?.resetSelectionAnchor()
+        }
+        syncBodyVisibility()
+        refreshToolbarQuickStates()
+    }
+
+    private fun syncBodyVisibility() {
+        val gridExpanded = preeditBar?.isExpanded == true
+        textEditPanel?.visibility = if (!gridExpanded && isTextEditPanelOpen) View.VISIBLE else View.GONE
+        keyboardView?.visibility = if (gridExpanded || isTextEditPanelOpen) View.INVISIBLE else View.VISIBLE
     }
 
     // -------------------------------------------------------------------------
@@ -462,8 +630,8 @@ class TigerImeService : InputMethodService() {
 
     private fun handleTextInput(text: String) {
         if (text.isEmpty()) return
+        if (isTextEditPanelOpen) setTextEditPanelVisible(false)
 
-        // Direct passthrough in password fields, raw terminals, numpad layer, or while engine boots
         if (isPasswordOrRawField ||
             keyboardView?.layer == KeyboardLayer.NUMPAD ||
             !TigerEngineManager.isReady() ||
@@ -475,7 +643,6 @@ class TigerImeService : InputMethodService() {
 
         val composing = lastSnapshot?.hasActivePreedit == true
 
-        // Multi-char symbol (e.g., full-width symbol from SYMBOLS_2): commit pending preedit first, then insert
         if (text.length > 1) {
             if (composing) {
                 dispatchEngineAction(KeyActionJson.SPACE)
@@ -485,7 +652,6 @@ class TigerImeService : InputMethodService() {
         }
 
         val ch = text[0]
-        // Non-ASCII symbols (`，。？！【】¥…`) bypass ASCII lattice after committing any active preedit
         if (ch.code > 127) {
             if (composing) {
                 dispatchEngineAction(KeyActionJson.SPACE)
@@ -494,14 +660,12 @@ class TigerImeService : InputMethodService() {
             return
         }
 
-        // Digits on QWERTY flick or SYMBOLS_1: when Idle, insert literal digit directly (preserves `3.14` context!)
         if (ch.isDigit() && !composing) {
             commitDirectToHost(text)
             syncHostLeftContext()
             return
         }
 
-        // If composing in non-literal mode and user flicks a digit `1..9`, commit #1 first then insert the digit
         val mode = lastSnapshot?.mode ?: "idle"
         if (ch.isDigit() && composing && mode != "verbatim_span" && mode != "cap_span") {
             dispatchEngineAction(KeyActionJson.SPACE)
@@ -522,7 +686,6 @@ class TigerImeService : InputMethodService() {
 
         applySnapshot(snap, fromBackgroundRefinement = false)
 
-        // If Idle and engine neither opened preedit nor committed smart punctuation, insert literal char
         if (snap.committed == null && !snap.hasActivePreedit) {
             commitDirectToHost(text)
             syncHostLeftContext()
@@ -561,7 +724,6 @@ class TigerImeService : InputMethodService() {
             return
         }
 
-        // Idle Backspace: trigger SQLite negative-feedback correction if user immediately deletes a committed phrase
         if (!isPasswordOrRawField && !isIncognitoNoLearn && hasRecentEngineCommit && activeSessionId != 0L) {
             TigerEngineManager.processKeyFast(activeSessionId, KeyActionJson.BACKSPACE, false)
             hasRecentEngineCommit = false
@@ -578,6 +740,10 @@ class TigerImeService : InputMethodService() {
 
     private fun applySnapshot(snapshot: SessionSnapshot, fromBackgroundRefinement: Boolean) {
         lastSnapshot = snapshot
+        keyboardView?.isComposing = snapshot.hasActivePreedit
+        if (snapshot.hasActivePreedit && isTextEditPanelOpen) {
+            setTextEditPanelVisible(false)
+        }
         preeditBar?.renderSnapshot(snapshot)
         updateSpacebarHint()
 
@@ -606,9 +772,11 @@ class TigerImeService : InputMethodService() {
         if (activeSessionId != 0L) {
             val snap = TigerEngineManager.processKeyFast(activeSessionId, KeyActionJson.ESCAPE, false)
             lastSnapshot = snap
+            keyboardView?.isComposing = snap?.hasActivePreedit == true
             preeditBar?.renderSnapshot(snap)
         } else {
             lastSnapshot = null
+            keyboardView?.isComposing = false
             preeditBar?.renderSnapshot(null)
         }
         if (prefs.inlineComposingText) {
@@ -657,7 +825,6 @@ class TigerImeService : InputMethodService() {
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 return@withSuppressedSelectionSync
             }
-            // Surrogate-pair aware UTF-16 deletion so emojis delete cleanly in a single tap
             val deleteCount = if (before.length == 2 &&
                 Character.isHighSurrogate(before[0]) &&
                 Character.isLowSurrogate(before[1])
@@ -693,6 +860,18 @@ class TigerImeService : InputMethodService() {
         }
     }
 
+    private fun sendMetaKeyEvent(keyCode: Int, shiftHeld: Boolean) {
+        val ic = currentInputConnection ?: return
+        if (!shiftHeld) {
+            sendDownUpKeyEvents(keyCode)
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        val meta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        ic.sendKeyEvent(KeyEvent(now, now + 4L, KeyEvent.ACTION_UP, keyCode, 0, meta))
+    }
+
     private fun performHostEnterOrAction() {
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo
@@ -724,7 +903,7 @@ class TigerImeService : InputMethodService() {
     }
 
     // -------------------------------------------------------------------------
-    // Session, Context, & EditorInfo Helpers
+    // Session, Context, Clipboard, & EditorInfo Helpers
     // -------------------------------------------------------------------------
 
     private fun inspectEditorInfo(info: EditorInfo?) {
@@ -733,7 +912,8 @@ class TigerImeService : InputMethodService() {
             isRawNullType = false
             isIncognitoNoLearn = false
             currentImeAction = EditorInfo.IME_ACTION_UNSPECIFIED
-            keyboardView?.enterLabel = "⏎"
+            keyboardView?.enterIconKind = EnterIconKind.RETURN
+            keyboardView?.enterLabel = ""
             return
         }
 
@@ -760,14 +940,17 @@ class TigerImeService : InputMethodService() {
         } else {
             info.imeOptions and EditorInfo.IME_MASK_ACTION
         }
-        keyboardView?.enterLabel = when (currentImeAction) {
-            EditorInfo.IME_ACTION_SEARCH -> "搜索"
-            EditorInfo.IME_ACTION_SEND -> "发送"
-            EditorInfo.IME_ACTION_GO -> "前往"
-            EditorInfo.IME_ACTION_NEXT -> "下一项"
-            EditorInfo.IME_ACTION_DONE -> "完成"
-            else -> "⏎"
+
+        keyboardView?.enterIconKind = when (currentImeAction) {
+            EditorInfo.IME_ACTION_SEARCH -> EnterIconKind.SEARCH
+            EditorInfo.IME_ACTION_SEND -> EnterIconKind.SEND
+            EditorInfo.IME_ACTION_GO -> EnterIconKind.GO
+            EditorInfo.IME_ACTION_NEXT -> EnterIconKind.NEXT
+            EditorInfo.IME_ACTION_DONE -> EnterIconKind.DONE
+            else -> EnterIconKind.RETURN
         }
+        val customActionLabel = info.actionLabel?.toString()?.trim()?.takeIf { it.length in 1..4 }
+        keyboardView?.enterLabel = customActionLabel ?: ""
     }
 
     private fun ensureSessionForEditor(info: EditorInfo?) {
@@ -804,6 +987,7 @@ class TigerImeService : InputMethodService() {
                     enableUserLearning = baseCfg.enableUserLearning && !isIncognitoNoLearn,
                 )
                 lastSnapshot = TigerEngineManager.setSessionConfig(sid, targetCfg)
+                keyboardView?.isComposing = lastSnapshot?.hasActivePreedit == true
                 preeditBar?.renderSnapshot(lastSnapshot)
             }
         }
@@ -826,7 +1010,6 @@ class TigerImeService : InputMethodService() {
         val body = TigerJson.encodeToString(DecodeConfig.serializer(), updated)
         TigerEngineManager.bridgeRequestJson("POST", "/api/config", body)
 
-        // Ensure current session preserves incognito guard if active
         if (activeSessionId != 0L && isIncognitoNoLearn) {
             TigerEngineManager.setSessionConfig(
                 activeSessionId,
@@ -843,49 +1026,71 @@ class TigerImeService : InputMethodService() {
         } else {
             null
         }
-        val clipText = if (!isPasswordOrRawField) readShortClipboardText() else null
+        val clipText = if (!isPasswordOrRawField) readFreshClipboardSuggestion() else null
         preeditBar?.updateQuickStates(
             twoCode = cfg?.enable1JianStem2 ?: true,
             traditional = cfg?.traditionalOutput ?: false,
             clipboardText = clipText,
+            textEditPanelOpen = isTextEditPanelOpen,
+            oneHandMode = prefs.oneHandedMode,
+            passwordOrRaw = isPasswordOrRawField,
+            incognito = isIncognitoNoLearn,
         )
     }
 
-    private fun readShortClipboardText(): String? {
+    /**
+     * Checks `ClipDescription.timestamp` BEFORE touching `primaryClip` so re-focusing inputs never
+     * triggers Android 12+ clipboard access notifications unless the user just copied fresh text
+     * within the last 3 minutes!
+     */
+    private fun readFreshClipboardSuggestion(): String? {
         return runCatching {
             val cm = getSystemService(ClipboardManager::class.java) ?: return null
             if (!cm.hasPrimaryClip()) return null
-            val item = cm.primaryClip?.getItemAt(0) ?: return null
-            val text = item.text?.toString()?.trim() ?: return null
-            if (text.isNotEmpty() && text.length <= 120) text else null
+            val desc = cm.primaryClipDescription ?: return null
+            val isText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+                desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+            if (!isText) return null
+
+            // Suppress sensitive clips flagged as passwords/OTPs on Android 13+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val isSensitive = desc.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+                if (isSensitive) return null
+            }
+
+            val ts = desc.timestamp
+            if (ts <= 0L) return null
+            if (ts == dismissedClipTimestamp) return null
+
+            val ageMs = System.currentTimeMillis() - ts
+            if (ageMs < -5_000L || ageMs > 180_000L) return null
+
+            if (ts == cachedClipTimestamp) {
+                return cachedClipText
+            }
+
+            val text = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+            cachedClipTimestamp = ts
+            cachedClipText = if (!text.isNullOrEmpty() && text.length <= 120) text else null
+            cachedClipText
         }.getOrNull()
     }
 
     private fun updateSpacebarHint() {
         val kb = keyboardView ?: return
         if (isPasswordOrRawField) {
-            kb.modeHintLabel = "安全直通"
+            kb.modeHintLabel = ""
             return
         }
         val state = TigerEngineManager.state.value
         if (state !is EngineRuntimeState.Ready) {
-            kb.modeHintLabel = if (state is EngineRuntimeState.Failed) "直通模式" else "词库加载中…"
+            kb.modeHintLabel = if (state is EngineRuntimeState.Failed) "英文" else "加载中…"
             return
         }
-        val mode = lastSnapshot?.mode ?: "idle"
-        kb.modeHintLabel = when (mode) {
-            "verbatim_span" -> "英文胶囊 · 空格上屏"
-            "cap_span" -> "大写英文 · ' 闭合"
-            "reverse_lookup" -> "拼音拆根 · 空格上屏"
-            "quick_symbol" -> "快符短语 · 空格上屏"
-            "dual_track" -> "空格上屏首选"
-            else -> {
-                val twoCode = lastSnapshot?.config?.enable1JianStem2
-                    ?: state.status.defaultConfig.enable1JianStem2
-                val prefix = if (twoCode) "虎码2码" else "虎码混输"
-                val nnTag = if (state.status.stats.hasNeural) " · 神经精排" else ""
-                "$prefix$nnTag"
-            }
+        kb.modeHintLabel = when (lastSnapshot?.mode) {
+            "verbatim_span", "cap_span" -> "EN"
+            "reverse_lookup" -> "拼音反查"
+            else -> "虎码"
         }
     }
 }

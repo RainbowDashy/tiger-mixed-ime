@@ -15,12 +15,22 @@ enum class ShiftState {
     CAPS_LOCK,
 }
 
+enum class EnterIconKind {
+    RETURN,
+    SEARCH,
+    SEND,
+    GO,
+    NEXT,
+    DONE,
+}
+
 sealed interface KeyRole {
     data class Text(
         val primary: String,
         val flickUp: String? = null,
         val subHint: String? = null,
         val isFunctionTone: Boolean = false,
+        val longPressOptions: List<String> = emptyList(),
     ) : KeyRole
 
     data object Shift : KeyRole
@@ -43,8 +53,8 @@ data class ComputedKey(
 
 object KeyboardLayouts {
 
-    fun rowsFor(layer: KeyboardLayer): List<List<KeySpec>> = when (layer) {
-        KeyboardLayer.QWERTY -> QWERTY_ROWS
+    fun rowsFor(layer: KeyboardLayer, showNumberRow: Boolean = false): List<List<KeySpec>> = when (layer) {
+        KeyboardLayer.QWERTY -> if (showNumberRow) QWERTY_5_ROWS else QWERTY_4_ROWS
         KeyboardLayer.SYMBOLS_1 -> SYMBOLS_1_ROWS
         KeyboardLayer.SYMBOLS_2 -> SYMBOLS_2_ROWS
         KeyboardLayer.NUMPAD -> NUMPAD_ROWS
@@ -53,13 +63,103 @@ object KeyboardLayouts {
     private fun alpha(ch: Char, flick: String? = null): KeySpec =
         KeySpec(KeyRole.Text(primary = ch.toString(), flickUp = flick, subHint = flick), weight = 1.0f)
 
-    private fun sym(primary: String, flick: String? = null, weight: Float = 1.0f, funcTone: Boolean = false): KeySpec =
-        KeySpec(
-            KeyRole.Text(primary = primary, flickUp = flick, subHint = flick, isFunctionTone = funcTone),
-            weight = weight,
-        )
+    private fun sym(
+        primary: String,
+        flick: String? = null,
+        weight: Float = 1.0f,
+        funcTone: Boolean = false,
+        longPressOptions: List<String> = emptyList(),
+    ): KeySpec = KeySpec(
+        KeyRole.Text(
+            primary = primary,
+            flickUp = flick,
+            subHint = flick,
+            isFunctionTone = funcTone,
+            longPressOptions = longPressOptions,
+        ),
+        weight = weight,
+    )
 
-    private val QWERTY_ROWS: List<List<KeySpec>> = listOf(
+    private val NUMBER_TOP_ROW: List<KeySpec> = listOf(
+        sym("1", "!"),
+        sym("2", "@"),
+        sym("3", "#"),
+        sym("4", "$"),
+        sym("5", "%"),
+        sym("6", "^"),
+        sym("7", "&"),
+        sym("8", "*"),
+        sym("9", "("),
+        sym("0", ")"),
+    )
+
+    private val QWERTY_HOME_ROW: List<KeySpec> = listOf(
+        alpha('a', "`"),
+        alpha('s', "~"),
+        alpha('d', "-"),
+        alpha('f', "_"),
+        alpha('g', ":"),
+        alpha('h', "\""),
+        alpha('j', "("),
+        alpha('k', ")"),
+        alpha('l', "/"),
+    )
+
+    private val QWERTY_THIRD_ROW: List<KeySpec> = listOf(
+        KeySpec(KeyRole.Shift, weight = 1.45f),
+        alpha('z', "@"),
+        alpha('x', "#"),
+        alpha('c', "¥"),
+        alpha('v', "="),
+        alpha('b', "+"),
+        alpha('n', "？"),
+        alpha('m', "！"),
+        KeySpec(KeyRole.Backspace, weight = 1.45f),
+    )
+
+    // Dedicated Scheme-A thumb keys flanking Space: `;` (选重锁/快符) and `'` (英文胶囊/闭合)
+    // Plus rich Gboard-style long-press punctuation rails on `,`, `;`, `'`, and `.`
+    private val QWERTY_BOTTOM_ROW: List<KeySpec> = listOf(
+        KeySpec(KeyRole.SwitchLayer(KeyboardLayer.SYMBOLS_1, "?123"), weight = 1.28f),
+        sym(
+            primary = ",",
+            flick = "？",
+            weight = 0.88f,
+            funcTone = true,
+            longPressOptions = listOf("，", ",", "？", "、", "；", "…"),
+        ),
+        KeySpec(
+            KeyRole.Text(
+                primary = ";",
+                flickUp = "`",
+                subHint = "`",
+                isFunctionTone = true,
+                longPressOptions = listOf("`", "；", ";", "："),
+            ),
+            weight = 1.00f,
+        ),
+        KeySpec(KeyRole.Space, weight = 3.36f),
+        KeySpec(
+            KeyRole.Text(
+                primary = "'",
+                flickUp = "\"",
+                subHint = "\"",
+                isFunctionTone = true,
+                longPressOptions = listOf("\"", "“”", "‘’", "'"),
+            ),
+            weight = 1.00f,
+        ),
+        sym(
+            primary = ".",
+            flick = "！",
+            weight = 0.88f,
+            funcTone = true,
+            longPressOptions = listOf("。", ".", "！", "：", "/", "@"),
+        ),
+        KeySpec(KeyRole.Enter, weight = 1.60f),
+    )
+
+    private val QWERTY_4_ROWS: List<List<KeySpec>> = listOf(
         listOf(
             alpha('q', "1"),
             alpha('w', "2"),
@@ -72,44 +172,28 @@ object KeyboardLayouts {
             alpha('o', "9"),
             alpha('p', "0"),
         ),
+        QWERTY_HOME_ROW,
+        QWERTY_THIRD_ROW,
+        QWERTY_BOTTOM_ROW,
+    )
+
+    private val QWERTY_5_ROWS: List<List<KeySpec>> = listOf(
+        NUMBER_TOP_ROW,
         listOf(
-            alpha('a', "`"),
-            alpha('s', "~"),
-            alpha('d', "-"),
-            alpha('f', "_"),
-            alpha('g', ":"),
-            alpha('h', "\""),
-            alpha('j', "("),
-            alpha('k', ")"),
-            alpha('l', "/"),
+            alpha('q'),
+            alpha('w'),
+            alpha('e'),
+            alpha('r'),
+            alpha('t'),
+            alpha('y'),
+            alpha('u'),
+            alpha('i'),
+            alpha('o'),
+            alpha('p'),
         ),
-        listOf(
-            KeySpec(KeyRole.Shift, weight = 1.45f),
-            alpha('z', "@"),
-            alpha('x', "#"),
-            alpha('c', "¥"),
-            alpha('v', "="),
-            alpha('b', "+"),
-            alpha('n', "？"),
-            alpha('m', "！"),
-            KeySpec(KeyRole.Backspace, weight = 1.45f),
-        ),
-        // Dedicated Scheme-A thumb keys flanking Space: `;` (选重锁/快符) and `'` (英文胶囊/闭合)
-        listOf(
-            KeySpec(KeyRole.SwitchLayer(KeyboardLayer.SYMBOLS_1, "123"), weight = 1.25f),
-            sym(",", "？", weight = 0.88f, funcTone = true),
-            KeySpec(
-                KeyRole.Text(primary = ";", flickUp = "`", subHint = "锁/`", isFunctionTone = true),
-                weight = 1.02f,
-            ),
-            KeySpec(KeyRole.Space, weight = 3.40f),
-            KeySpec(
-                KeyRole.Text(primary = "'", flickUp = "\"", subHint = "英/\"", isFunctionTone = true),
-                weight = 1.02f,
-            ),
-            sym(".", "！", weight = 0.88f, funcTone = true),
-            KeySpec(KeyRole.Enter, weight = 1.55f),
-        ),
+        QWERTY_HOME_ROW,
+        QWERTY_THIRD_ROW,
+        QWERTY_BOTTOM_ROW,
     )
 
     private val SYMBOLS_1_ROWS: List<List<KeySpec>> = listOf(
@@ -129,7 +213,7 @@ object KeyboardLayouts {
         listOf(
             KeySpec(KeyRole.SwitchLayer(KeyboardLayer.QWERTY, "ABC"), weight = 1.35f),
             sym(",", weight = 0.95f, funcTone = true),
-            sym("`", "拼", weight = 0.95f, funcTone = true),
+            sym("`", weight = 0.95f, funcTone = true),
             KeySpec(KeyRole.Space, weight = 3.35f),
             sym("/", weight = 0.95f, funcTone = true),
             sym(".", weight = 0.95f, funcTone = true),
