@@ -1,0 +1,511 @@
+name: Release
+
+on:
+  schedule:
+    # Run daily at 18:00 UTC (02:00 UTC+8); skips automatically if main has no new commits since `nightly`.
+    - cron: "0 18 * * *"
+  push:
+    tags:
+      - "v*"
+      - "nightly*"
+  workflow_dispatch:
+    inputs:
+      release_mode:
+        description: "Release mode: tag & publish rolling nightly release, or build CI artifacts only"
+        type: choice
+        options:
+          - nightly
+          - artifacts-only
+        default: nightly
+      force:
+        description: "Rebuild and publish nightly even when there are no new commits since the nightly tag"
+        type: boolean
+        required: false
+        default: false
+      version:
+        description: "Optional version override (e.g. 0.1.0); defaults to tag or nightly-<sha>"
+        type: string
+        required: false
+        default: ""
+      windows_include_models:
+        description: "Bundle compact 5-gram (trie35m) + neural (qwen-bpe-8l) models (~67 MB) in Windows portable zip"
+        type: boolean
+        required: false
+        default: false
+      android_abis:
+        description: "Comma-separated Android ABIs to package (e.g. arm64-v8a or arm64-v8a,x86_64)"
+        type: string
+        required: false
+        default: "arm64-v8a"
+      android_lite:
+        description: "Build lightweight 3-gram-only Android APK (~22 MB, omitting bundled 5-gram & neural binaries)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'artifacts-only') && format('artifacts-{0}', github.ref_name) || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'nightly' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Check Commits & Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      update_nightly_tag: ${{ steps.meta.outputs.update_nightly_tag }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      prev_nightly_sha: ${{ steps.meta.outputs.prev_nightly_sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Determine release plan
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          commit_sha="$(git rev-parse HEAD)"
+          short_sha="${commit_sha:0:7}"
+          default_branch="${GITHUB_DEFAULT_BRANCH:-main}"
+          prev_nightly_sha="$(git ls-remote origin refs/tags/nightly "refs/tags/nightly^{}" | tail -n 1 | awk '{print $1}')"
+
+          input_version="$(printf '%s' "${INPUT_VERSION:-}" | xargs)"
+          release_mode="${INPUT_RELEASE_MODE:-nightly}"
+          force_build="${INPUT_FORCE:-false}"
+
+          should_build="true"
+          publish_release="true"
+          update_nightly_tag="false"
+          tag_name=""
+          app_version=""
+          is_prerelease="false"
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_name="$GITHUB_REF_NAME"
+            app_version="${input_version:-${tag_name#v}}"
+            if [[ "$tag_name" == *-* ]]; then
+              is_prerelease="true"
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/nightly* ]]; then
+            tag_name="$GITHUB_REF_NAME"
+            app_version="${input_version:-nightly-${short_sha}}"
+            is_prerelease="true"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$release_mode" = "artifacts-only" ]; then
+            publish_release="false"
+            app_version="${input_version:-0.1.0-dev.${short_sha}}"
+            is_prerelease="true"
+          else
+            if [ "$GITHUB_REF" != "refs/heads/${default_branch}" ]; then
+              echo "::error::Nightly releases must run from refs/heads/${default_branch} (got ${GITHUB_REF}). Use release_mode=artifacts-only for branch builds."
+              exit 1
+            fi
+
+            tag_name="nightly"
+            app_version="${input_version:-nightly-${short_sha}}"
+            is_prerelease="true"
+            update_nightly_tag="true"
+
+            release_exists="false"
+            if gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              release_exists="true"
+            fi
+
+            if [ "$force_build" != "true" ] && [ -n "$prev_nightly_sha" ] && [ "$prev_nightly_sha" = "$commit_sha" ] && [ "$release_exists" = "true" ]; then
+              should_build="false"
+              publish_release="false"
+              update_nightly_tag="false"
+              echo "No new commits on ${default_branch} since nightly (${short_sha}); skipping nightly build."
+              {
+                echo "### Nightly Release Skipped"
+                echo "- **Branch:** \`${default_branch}\` (\`${commit_sha}\`)"
+                echo "- **Current \`nightly\` tag:** \`${prev_nightly_sha}\`"
+                echo "- **Reason:** No new commits since the last nightly release (re-run with \`force=true\` to rebuild anyway)."
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Proceeding with nightly ${app_version} (HEAD=${commit_sha}, prev_nightly=${prev_nightly_sha:-none}, force=${force_build})."
+            fi
+          fi
+
+          {
+            echo "should_build=${should_build}"
+            echo "publish_release=${publish_release}"
+            echo "update_nightly_tag=${update_nightly_tag}"
+            echo "tag_name=${tag_name}"
+            echo "app_version=${app_version}"
+            echo "commit_sha=${commit_sha}"
+            echo "prev_nightly_sha=${prev_nightly_sha}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows x64 Installer & Portable Zip
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: windows-latest
+    env:
+      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      # Statically link MSVC CRT so users do not need VC++ Redistributable installed,
+      # and enable AVX2 + FMA3 (standard on all x86-64 CPUs since 2013 & all Win11 CPUs)
+      # so Stage-2 neural GEMM emits 256-bit vfmadd231ps instead of scalar/SSE2 loops.
+      RUSTFLAGS: "-C target-feature=+crt-static,+avx2,+fma"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            platform/windows -> platform/windows/target
+
+      - name: Build and test tiger-mixed-ime-daemon
+        shell: pwsh
+        run: |
+          cargo test --release -p tiger-ipc -p tiger-server
+          cargo build --release --bin tiger-mixed-ime-daemon
+
+      - name: Build and test Windows TSF DLL & candidate window
+        shell: pwsh
+        run: |
+          cargo test --manifest-path platform/windows/Cargo.toml --release
+          cargo build --manifest-path platform/windows/Cargo.toml --release
+
+      - name: Download optional compact models from Hugging Face
+        if: ${{ inputs.windows_include_models == true }}
+        shell: pwsh
+        run: |
+          $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
+          foreach ($f in @("tiger-fivegram-trie35m.bin", "tiger-qwen-bpe-8l.tgrnn")) {
+            Write-Host "Downloading $f ..."
+            curl.exe -fsSL --retry 3 --retry-delay 2 "$baseUrl/$f" -o "data/$f"
+          }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            throw "Inno Setup (ISCC.exe) not found on runner."
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "platform\windows\installer\tiger-mixed-ime.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble portable zip archive
+        shell: pwsh
+        run: |
+          $stage = "dist\windows\portable-stage"
+          $zipPath = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-portable.zip"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path "$stage\data" -Force | Out-Null
+
+          Copy-Item "target\release\tiger-mixed-ime-daemon.exe" "$stage\"
+          Copy-Item "platform\windows\target\release\tiger_tsf.dll" "$stage\"
+          Copy-Item "platform\windows\target\release\render-helper.exe" "$stage\"
+          Copy-Item "platform\windows\installer\install.bat" "$stage\"
+          Copy-Item "platform\windows\installer\uninstall.bat" "$stage\"
+          Copy-Item "data\*" "$stage\data\" -Recurse -Exclude "user_habits.db*","config.json",".tiger-*"
+
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stage
+
+      - name: Generate Windows SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem "dist\windows" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path "dist\windows\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\windows\SHA256SUMS.txt"
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: tiger-mixed-ime-windows-x64-${{ needs.prepare.outputs.app_version }}
+          path: dist/windows/*
+
+  build-android:
+    name: Build Android Signed APK
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK Platform 35, Build-Tools 35.0.0 & NDK r27
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Run Rust FFI & async callback tests
+        run: cargo test --release -p tiger-core -p tiger-ffi
+
+      - name: Build Android Release APK & verify 16 KB page alignment
+        env:
+          INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
+          INPUT_ANDROID_LITE: ${{ inputs.android_lite }}
+        run: |
+          set -euo pipefail
+
+          abis="$(printf '%s' "${INPUT_ANDROID_ABIS:-arm64-v8a}" | xargs)"
+          if [ -z "$abis" ]; then
+            abis="arm64-v8a"
+          fi
+          lite_flag="0"
+          if [ "${INPUT_ANDROID_LITE:-false}" = "true" ]; then
+            lite_flag="1"
+          fi
+
+          export TIGER_ANDROID_ABIS="$abis"
+          export TIGER_ANDROID_LITE="$lite_flag"
+          ./platform/android/scripts/build_apk.sh release
+
+          APK_SRC="platform/android/dist/tiger-mixed-ime-android-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_SRC" | grep -E "libtiger_ffi|engine/|Verification"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_SRC"
+
+          case "$abis" in
+            arm64-v8a) abi_tag="android-arm64" ;;
+            x86_64)    abi_tag="android-x86_64" ;;
+            *)         abi_tag="android-universal" ;;
+          esac
+          if [ "$lite_flag" = "1" ]; then
+            suffix="${abi_tag}-lite"
+          else
+            suffix="${abi_tag}"
+          fi
+
+          mkdir -p dist/android
+          APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${suffix}.apk"
+          cp "$APK_SRC" "$APK_DEST"
+          (cd dist/android && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
+          path: dist/android/*
+
+  publish:
+    name: Tag & Publish GitHub Release
+    needs:
+      - prepare
+      - build-windows
+      - build-android
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      PREV_NIGHTLY_SHA: ${{ needs.prepare.outputs.prev_nightly_sha }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+      UPDATE_NIGHTLY_TAG: ${{ needs.prepare.outputs.update_nightly_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: tiger-mixed-ime-windows-x64-${{ needs.prepare.outputs.app_version }}
+          path: dist/release
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
+          path: dist/release
+
+      - name: Verify deliverables & generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          rm -f dist/release/SHA256SUMS*.txt
+
+          compgen -G "dist/release/*-x64-setup.exe" >/dev/null
+          compgen -G "dist/release/*-x64-portable.zip" >/dev/null
+          compgen -G "dist/release/*-android-*.apk" >/dev/null
+
+          (
+            cd dist/release
+            LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Update nightly Git tag
+        if: env.UPDATE_NIGHTLY_TAG == 'true'
+        run: |
+          set -euo pipefail
+          git tag -f "$TAG_NAME" "$COMMIT_SHA"
+          git push --force origin "refs/tags/$TAG_NAME"
+          echo "Updated tag ${TAG_NAME} -> ${COMMIT_SHA}"
+
+      - name: Generate unified release notes
+        run: |
+          set -euo pipefail
+
+          short_sha="${COMMIT_SHA:0:7}"
+          build_date="$(date -u +%Y-%m-%d)"
+          setup_file="$(basename "$(ls dist/release/*-x64-setup.exe | head -n 1)")"
+          zip_file="$(basename "$(ls dist/release/*-x64-portable.zip | head -n 1)")"
+          apk_file="$(basename "$(ls dist/release/*-android-*.apk | head -n 1)")"
+
+          changelog=""
+          changelog_header=""
+          if [[ "$TAG_NAME" == nightly* ]] && [ -n "$PREV_NIGHTLY_SHA" ] && [ "$PREV_NIGHTLY_SHA" != "$COMMIT_SHA" ]; then
+            if git cat-file -e "${PREV_NIGHTLY_SHA}^{commit}" 2>/dev/null && \
+               git merge-base --is-ancestor "$PREV_NIGHTLY_SHA" "$COMMIT_SHA" 2>/dev/null; then
+              changelog_header="### Changes since previous nightly (\`${PREV_NIGHTLY_SHA:0:7}..${short_sha}\`)"
+              changelog="$(git log --no-merges --max-count=50 --pretty=format:'- `%h` %s' "${PREV_NIGHTLY_SHA}..${COMMIT_SHA}")"
+            fi
+          elif [[ "$TAG_NAME" == v* ]]; then
+            git fetch --tags --force --quiet origin || true
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${COMMIT_SHA}^" 2>/dev/null || true)"
+            if [ -n "$prev_tag" ]; then
+              changelog_header="### Changes since \`${prev_tag}\`"
+              changelog="$(git log --no-merges --max-count=50 --pretty=format:'- `%h` %s' "${prev_tag}..${COMMIT_SHA}")"
+            fi
+          fi
+
+          {
+            echo "## tiger-mixed-ime ${APP_VERSION}"
+            echo ""
+            echo "Built from commit \`${COMMIT_SHA}\` (${build_date} UTC)."
+            echo ""
+            if [ -n "$changelog" ]; then
+              echo "$changelog_header"
+              echo "$changelog"
+              echo ""
+            fi
+            cat <<EOF
+          ### Windows (x64)
+          1. Download and run \`${setup_file}\` (or extract \`${zip_file}\` and run \`install.bat\` as Administrator).
+          2. Press \`Win + Space\` and select **tiger-mixed-ime**.
+          3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits.
+          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-trie35m.bin\` and \`tiger-qwen-bpe-8l.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
+
+          ### Android (Android 8.0+)
+          1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).
+          2. Open **虎码混输整句** to activate and select the input method.
+
+          ### Checksums
+          Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+          } > dist/RELEASE_NOTES.md
+
+          cat dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release & prune stale nightly assets
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/release/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "tiger-mixed-ime ${APP_VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --prerelease="$IS_PRERELEASE" \
+              --draft=false
+          else
+            create_flags=(--verify-tag)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_flags+=(--prerelease)
+            else
+              create_flags+=(--latest)
+            fi
+            gh release create "$TAG_NAME" dist/release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "tiger-mixed-ime ${APP_VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              "${create_flags[@]}"
+          fi
+
+          if [[ "$TAG_NAME" == nightly* ]]; then
+            existing="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            while IFS= read -r name; do
+              if [ -n "$name" ] && [ ! -f "dist/release/$name" ]; then
+                echo "Deleting stale nightly asset: $name"
+                gh release delete-asset "$TAG_NAME" "$name" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done <<< "$existing"
+          fi
