@@ -63,7 +63,7 @@ private func bootTigerIME() {
 
     let connectionName = (Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String)
         ?? "tiger-mixed-ime_Connection"
-    let bundleId = Bundle.main.bundleIdentifier ?? "io.github.tiger-mixed-ime.inputmethod"
+    let bundleId = Bundle.main.bundleIdentifier ?? "io.github.tiger-mixed-ime.inputmethod.tiger-mixed-ime"
 
     // Keep IMKServer alive for the lifetime of the input method process.
     let server = IMKServer(name: connectionName, bundleIdentifier: bundleId)

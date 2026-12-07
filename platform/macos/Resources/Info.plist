@@ -9,7 +9,7 @@
     <key>CFBundleExecutable</key>
     <string>tiger-mixed-ime</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.tiger-mixed-ime.inputmethod</string>
+    <string>io.github.tiger-mixed-ime.inputmethod.tiger-mixed-ime</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -29,7 +29,7 @@
     <key>InputMethodServerControllerClass</key>
     <string>TigerInputController</string>
     <key>TISInputSourceID</key>
-    <string>io.github.tiger-mixed-ime.inputmethod</string>
+    <string>io.github.tiger-mixed-ime.inputmethod.tiger-mixed-ime</string>
     <key>TISIntendedLanguage</key>
     <string>zh-Hans</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
