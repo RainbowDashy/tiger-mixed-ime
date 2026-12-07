@@ -21,30 +21,8 @@ cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p tiger-ffi -p tiger-cli 
 
 echo "==> [2/5] Building InputMethodKit executable (tiger-mixed-ime)..."
 mkdir -p "${DIST_DIR}"
-BUILT_BIN=""
-
-if swift build --package-path "${MACOS_DIR}" -c release 2>/dev/null; then
-    SWIFT_BIN="${MACOS_DIR}/.build/release/tiger-mixed-ime"
-    if [[ ! -f "${SWIFT_BIN}" ]]; then
-        SWIFT_BIN="$(swift build --package-path "${MACOS_DIR}" -c release --show-bin-path)/tiger-mixed-ime"
-    fi
-    BUILT_BIN="${SWIFT_BIN}"
-    echo "    Built via Swift 6 toolchain."
-else
-    echo "    Swift toolchain unavailable on host; falling back to native Objective-C (clang) shell..."
-    OBJC_BIN="${DIST_DIR}/tiger-mixed-ime-objc"
-    clang -fobjc-arc -O2 \
-        -I "${REPO_ROOT}/crates/tiger-ffi/include" \
-        "${MACOS_DIR}/Sources/ObjC/TigerIME.m" \
-        "${REPO_ROOT}/target/release/libtiger_ffi.a" \
-        -lsqlite3 \
-        -framework Cocoa \
-        -framework InputMethodKit \
-        -framework Carbon \
-        -o "${OBJC_BIN}"
-    BUILT_BIN="${OBJC_BIN}"
-    echo "    Built via Objective-C (clang) fallback."
-fi
+swift build --package-path "${MACOS_DIR}" -c release
+BUILT_BIN="$(swift build --package-path "${MACOS_DIR}" -c release --show-bin-path)/tiger-mixed-ime"
 
 echo "==> [3/5] Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
@@ -52,7 +30,6 @@ mkdir -p "${MACOS_BIN_DIR}" "${RESOURCES_DIR}/data"
 
 cp "${BUILT_BIN}" "${MACOS_BIN_DIR}/tiger-mixed-ime"
 chmod +x "${MACOS_BIN_DIR}/tiger-mixed-ime"
-rm -f "${DIST_DIR}/tiger-mixed-ime-objc"
 cp "${MACOS_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 
 if [[ -d "${REPO_ROOT}/data" ]]; then
@@ -83,7 +60,6 @@ if [[ "${INSTALL}" -eq 1 ]]; then
     rm -rf "${TARGET_APP}"
     cp -R "${APP_BUNDLE}" "${TARGET_APP}"
 
-    # Register input source with macOS Text Input Services (Carbon TIS)
     REGISTER_BIN="/tmp/tiger_register_ime_$$"
     clang -x objective-c -fobjc-arc -framework Foundation -framework Carbon -o "${REGISTER_BIN}" - <<'OBJC_EOF'
 #import <Foundation/Foundation.h>

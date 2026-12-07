@@ -1,7 +1,3 @@
-//! TSF UIElement implementation (`ITfUIElement` / `ITfCandidateListUIElement` /
-//! `ITfCandidateListUIElementBehavior`) for UI-less and Immersive/UWP hosts
-//! (such as the Windows Start Menu, Windows Search, UWP XAML apps, and fullscreen games).
-
 #![cfg(windows)]
 
 use std::cell::RefCell;
@@ -18,21 +14,17 @@ use windows::Win32::UI::TextServices::{
 };
 
 use crate::guid::GUID_UIELEMENT_CANDIDATE_LIST;
+use crate::ComObjectGuard;
 
-const MAX_UI_CANDIDATES: usize = 8;
+const MAX_UI_CANDIDATES: usize = 9;
 
-/// User interaction callback dispatched from a host-rendered candidate UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateUiAction {
-    /// Host finalized a 1-based candidate index (`1..=8`).
     Select(usize),
-    /// Host dismissed/aborted the candidate UI.
     Abort,
 }
 
-/// Shared mutable data read by TSF UIElement sinks (independent of `ServiceState`'s
-/// `RefCell` so synchronous host callbacks inside `BeginUIElement`/`UpdateUIElement`
-/// never conflict with `ServiceState` borrows).
+/// Separate from `ServiceState` so synchronous host callbacks in `BeginUIElement` cannot re-borrow it.
 #[derive(Default)]
 pub struct CandidateUiData {
     pub doc_mgr: Option<ITfDocumentMgr>,
@@ -43,18 +35,9 @@ pub struct CandidateUiData {
 }
 
 impl CandidateUiData {
-    pub fn update_from_snapshot(
-        &mut self,
-        doc_mgr: Option<ITfDocumentMgr>,
-        snapshot: &SessionSnapshot,
-    ) {
+    pub fn update_from_snapshot(&mut self, doc_mgr: Option<ITfDocumentMgr>, snapshot: &SessionSnapshot) {
         self.doc_mgr = doc_mgr;
-        self.candidates = snapshot
-            .candidates
-            .iter()
-            .take(MAX_UI_CANDIDATES)
-            .map(|c| c.text.clone())
-            .collect();
+        self.candidates = snapshot.candidates.iter().take(MAX_UI_CANDIDATES).map(|c| c.text.clone()).collect();
         self.selection = 0;
         self.updated_flags = TF_CLUIE_DOCUMENTMGR
             | TF_CLUIE_COUNT
@@ -72,165 +55,100 @@ impl CandidateUiData {
     }
 }
 
-/// COM object implementing `ITfUIElement`, `ITfCandidateListUIElement`, and
-/// `ITfCandidateListUIElementBehavior`.
+pub type UiActionCallback = Rc<RefCell<Option<Box<dyn FnMut(CandidateUiAction)>>>>;
+
 #[implement(ITfCandidateListUIElementBehavior)]
 pub struct TigerCandidateListUIElement {
+    _guard: ComObjectGuard,
     data: Rc<RefCell<CandidateUiData>>,
-    on_action: Rc<RefCell<Option<Box<dyn FnMut(CandidateUiAction)>>>>,
+    on_action: UiActionCallback,
 }
 
 impl TigerCandidateListUIElement {
     pub fn new(
         data: Rc<RefCell<CandidateUiData>>,
-        on_action: Rc<RefCell<Option<Box<dyn FnMut(CandidateUiAction)>>>>,
+        on_action: UiActionCallback,
     ) -> Self {
-        Self { data, on_action }
+        Self {
+            _guard: ComObjectGuard::new(),
+            data,
+            on_action,
+        }
     }
 }
 
 impl ITfUIElement_Impl for TigerCandidateListUIElement_Impl {
-    fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from("tiger-mixed-ime candidate list"))
-    }
-
-    fn GetGUID(&self) -> Result<GUID> {
-        Ok(GUID_UIELEMENT_CANDIDATE_LIST)
-    }
-
+    fn GetDescription(&self) -> Result<BSTR> { Ok(BSTR::from("tiger-mixed-ime candidate list")) }
+    fn GetGUID(&self) -> Result<GUID> { Ok(GUID_UIELEMENT_CANDIDATE_LIST) }
     fn Show(&self, bshow: BOOL) -> Result<()> {
-        if let Ok(mut d) = self.data.try_borrow_mut() {
-            d.shown = bshow.as_bool();
-        }
+        if let Ok(mut d) = self.data.try_borrow_mut() { d.shown = bshow.as_bool(); }
         Ok(())
     }
-
     fn IsShown(&self) -> Result<BOOL> {
-        let shown = self
-            .data
-            .try_borrow()
-            .map(|d| d.shown)
-            .unwrap_or(false);
-        Ok(BOOL::from(shown))
+        Ok(BOOL::from(self.data.try_borrow().is_ok_and(|d| d.shown)))
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 impl ITfCandidateListUIElement_Impl for TigerCandidateListUIElement_Impl {
     fn GetUpdatedFlags(&self) -> Result<u32> {
-        let flags = self
-            .data
-            .try_borrow()
-            .map(|d| d.updated_flags)
-            .unwrap_or(0);
-        Ok(flags)
+        Ok(self.data.try_borrow().map_or(0, |d| d.updated_flags))
     }
 
     fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
-        let doc = self
-            .data
-            .try_borrow()
-            .ok()
-            .and_then(|d| d.doc_mgr.clone());
-        doc.ok_or_else(|| E_FAIL.into())
+        self.data.try_borrow().ok().and_then(|d| d.doc_mgr.clone()).ok_or_else(|| E_FAIL.into())
     }
 
     fn GetCount(&self) -> Result<u32> {
-        let count = self
-            .data
-            .try_borrow()
-            .map(|d| d.candidates.len() as u32)
-            .unwrap_or(0);
-        Ok(count)
+        Ok(self.data.try_borrow().map_or(0, |d| d.candidates.len() as u32))
     }
 
     fn GetSelection(&self) -> Result<u32> {
-        let sel = self
-            .data
-            .try_borrow()
-            .map(|d| {
-                if d.candidates.is_empty() {
-                    0
-                } else {
-                    d.selection.min((d.candidates.len() - 1) as u32)
-                }
-            })
-            .unwrap_or(0);
-        Ok(sel)
+        Ok(self.data.try_borrow().map_or(0, |d| {
+            if d.candidates.is_empty() { 0 } else { d.selection.min((d.candidates.len() - 1) as u32) }
+        }))
     }
 
     fn GetString(&self, uindex: u32) -> Result<BSTR> {
-        let s = self
-            .data
+        self.data
             .try_borrow()
             .ok()
-            .and_then(|d| d.candidates.get(uindex as usize).cloned());
-        match s {
-            Some(text) => Ok(BSTR::from(text)),
-            None => Err(E_INVALIDARG.into()),
-        }
+            .and_then(|d| d.candidates.get(uindex as usize).cloned())
+            .map(BSTR::from)
+            .ok_or_else(|| E_INVALIDARG.into())
     }
 
     fn GetPageIndex(&self, pindex: *mut u32, usize: u32, pupagecnt: *mut u32) -> Result<()> {
-        if pupagecnt.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let page_cnt = self
-            .data
-            .try_borrow()
-            .map(|d| if d.candidates.is_empty() { 0u32 } else { 1u32 })
-            .unwrap_or(0);
-        unsafe {
-            *pupagecnt = page_cnt;
-        }
+        if pupagecnt.is_null() { return Err(E_INVALIDARG.into()); }
+        let page_cnt = self.data.try_borrow().map_or(0, |d| u32::from(!d.candidates.is_empty()));
+        unsafe { *pupagecnt = page_cnt };
         if !pindex.is_null() {
-            if usize < page_cnt {
-                return Err(E_INVALIDARG.into());
-            }
-            if page_cnt == 1 {
-                unsafe {
-                    *pindex = 0;
-                }
-            }
+            if usize < page_cnt { return Err(E_INVALIDARG.into()); }
+            if page_cnt == 1 { unsafe { *pindex = 0 }; }
         }
         Ok(())
     }
 
-    fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> Result<()> {
-        Ok(())
-    }
-
-    fn GetCurrentPage(&self) -> Result<u32> {
-        Ok(0)
-    }
+    fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> Result<()> { Ok(()) }
+    fn GetCurrentPage(&self) -> Result<u32> { Ok(0) }
 }
 
 impl ITfCandidateListUIElementBehavior_Impl for TigerCandidateListUIElement_Impl {
     fn SetSelection(&self, nindex: u32) -> Result<()> {
         if let Ok(mut d) = self.data.try_borrow_mut() {
-            if (nindex as usize) < d.candidates.len() {
-                d.selection = nindex;
-            }
+            if (nindex as usize) < d.candidates.len() { d.selection = nindex; }
         }
         Ok(())
     }
 
     fn Finalize(&self) -> Result<()> {
-        let selected_1based = self
-            .data
-            .try_borrow()
-            .ok()
-            .and_then(|d| {
-                if d.candidates.is_empty() {
-                    None
-                } else {
-                    Some((d.selection.min((d.candidates.len() - 1) as u32) as usize) + 1)
-                }
-            });
-        if let Some(idx) = selected_1based {
+        let selected = self.data.try_borrow().ok().and_then(|d| {
+            (!d.candidates.is_empty())
+                .then(|| (d.selection.min((d.candidates.len() - 1) as u32) as usize) + 1)
+        });
+        if let Some(idx) = selected {
             if let Ok(mut cb_opt) = self.on_action.try_borrow_mut() {
-                if let Some(cb) = cb_opt.as_mut() {
-                    cb(CandidateUiAction::Select(idx));
-                }
+                if let Some(cb) = cb_opt.as_mut() { cb(CandidateUiAction::Select(idx)); }
             }
         }
         Ok(())
@@ -238,9 +156,7 @@ impl ITfCandidateListUIElementBehavior_Impl for TigerCandidateListUIElement_Impl
 
     fn Abort(&self) -> Result<()> {
         if let Ok(mut cb_opt) = self.on_action.try_borrow_mut() {
-            if let Some(cb) = cb_opt.as_mut() {
-                cb(CandidateUiAction::Abort);
-            }
+            if let Some(cb) = cb_opt.as_mut() { cb(CandidateUiAction::Abort); }
         }
         Ok(())
     }

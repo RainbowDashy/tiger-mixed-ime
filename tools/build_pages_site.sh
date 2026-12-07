@@ -123,7 +123,7 @@ fi
 cp "$ROOT_DIR/web/worker.js" "$OUT_DIR/worker.js"
 cp "$ROOT_DIR/web/_headers" "$OUT_DIR/_headers"
 
-python3 - "$ROOT_DIR/crates/tiger-server/static/index.html" "$OUT_DIR/index.html" "$OUT_DIR/worker.js" "$OUT_DIR/pkg/tiger_wasm_bg.wasm" "$DATA_DIR" "$OUT_DIR/assets/models" <<'PY'
+python3 - "$ROOT_DIR/crates/tiger-server/static/index.html" "$OUT_DIR" "$DATA_DIR" <<'PY'
 import hashlib
 import json
 import math
@@ -131,53 +131,126 @@ import pathlib
 import sys
 
 src_html = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-dst_html = pathlib.Path(sys.argv[2])
-dst_worker = pathlib.Path(sys.argv[3])
-wasm_bin = pathlib.Path(sys.argv[4])
-data_dir = pathlib.Path(sys.argv[5])
-models_dir = pathlib.Path(sys.argv[6])
+out_dir = pathlib.Path(sys.argv[2])
+data_dir = pathlib.Path(sys.argv[3])
 
-wasm_rev = hashlib.sha256(wasm_bin.read_bytes()).hexdigest()[:10]
-worker_src = dst_worker.read_text(encoding="utf-8")
-worker_src = worker_src.replace('./pkg/tiger_wasm.js', f'./pkg/tiger_wasm.js?v={wasm_rev}', 1)
-worker_src = worker_src.replace('await initWasm();', f'await initWasm({{ module_or_path: "./pkg/tiger_wasm_bg.wasm?v={wasm_rev}" }});', 1)
-dst_worker.write_text(worker_src, encoding="utf-8")
+dst_html = out_dir / "index.html"
+dst_worker = out_dir / "worker.js"
+pkg_dir = out_dir / "pkg"
+assets_dir = out_dir / "assets"
+models_dir = assets_dir / "models"
 
-meta_tag = '  <meta name="tiger-runtime" content="wasm" />\n'
-if '<meta name="tiger-runtime"' not in src_html:
-    src_html = src_html.replace("<title>", meta_tag + "  <title>", 1)
-src_html = src_html.replace('new Worker("./worker.js"', f'new Worker("./worker.js?v={wasm_rev}"', 1)
-dst_html.write_text(src_html, encoding="utf-8")
+def sha10(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:10]
 
+# 1. Content-version WASM JS + BG binaries so immutable caching is safe
+wasm_bin = pkg_dir / "tiger_wasm_bg.wasm"
+wasm_js = pkg_dir / "tiger_wasm.js"
+wasm_rev = sha10(wasm_bin.read_bytes() + wasm_js.read_bytes())
+versioned_wasm_name = f"tiger_wasm_bg.{wasm_rev}.wasm"
+versioned_js_name = f"tiger_wasm.{wasm_rev}.js"
+wasm_bin.rename(pkg_dir / versioned_wasm_name)
+js_src = wasm_js.read_text(encoding="utf-8").replace("tiger_wasm_bg.wasm", versioned_wasm_name)
+(pkg_dir / versioned_js_name).write_text(js_src, encoding="utf-8")
+wasm_js.unlink()
+
+# 2. Content-version core.tigerdict
+core_dict = assets_dir / "core.tigerdict"
+core_rev = sha10(core_dict.read_bytes())
+versioned_core_name = f"core.{core_rev}.tigerdict"
+core_dict.rename(assets_dir / versioned_core_name)
+
+# 3. Split TGRLM04 + Tiger-Qwen-BPE-8L into content-addressed <25 MiB chunks
 CHUNK_BYTES = 19 * 1024 * 1024  # Strictly under Cloudflare Pages 25 MiB limit
 
 def split_model(filename: str, label: str):
     src = data_dir / filename
     raw = src.read_bytes()
+    model_sha = sha10(raw)
     total = len(raw)
     n_parts = max(1, math.ceil(total / CHUNK_BYTES))
     parts = []
     for idx in range(n_parts):
-        part_name = f"{filename}.part{idx}"
+        part_name = f"{filename}.{model_sha}.part{idx}"
         chunk = raw[idx * CHUNK_BYTES : (idx + 1) * CHUNK_BYTES]
         (models_dir / part_name).write_bytes(chunk)
         parts.append(part_name)
     return {
         "filename": filename,
         "label": label,
+        "sha256_10": model_sha,
         "total_bytes": total,
         "parts": parts,
     }
 
+fg_manifest = split_model("tiger-fivegram-trie35m.bin", "TGRLM04")
+nn_manifest = split_model("tiger-qwen-bpe-8l.tgrnn", "Tiger-Qwen-BPE-8L")
+
+# 4. Compute per-asset SHAs and overall bundle revision across all WASM + dict + TSV + pack + model assets
+asset_rel_paths = [
+    "tiger_roots.tsv",
+    "quick_symbols.tsv",
+    "pinyin_lookup.tsv",
+    "demo_sentences.json",
+    "packs/developer/manifest.json",
+    "packs/developer/en.tsv",
+    "packs/developer/zh_phrases.tsv",
+]
+asset_shas = {}
+bundle_hasher = hashlib.sha256()
+bundle_hasher.update(wasm_rev.encode("utf-8"))
+bundle_hasher.update(core_rev.encode("utf-8"))
+bundle_hasher.update(fg_manifest["sha256_10"].encode("utf-8"))
+bundle_hasher.update(nn_manifest["sha256_10"].encode("utf-8"))
+for rel in asset_rel_paths:
+    p = assets_dir / rel
+    if p.is_file():
+        s = sha10(p.read_bytes())
+        asset_shas[rel] = s
+        bundle_hasher.update(f"{rel}:{s}".encode("utf-8"))
+
+bundle_rev = bundle_hasher.hexdigest()[:10]
+
 manifest = {
-    "version": 1,
-    "fivegram": split_model("tiger-fivegram-trie35m.bin", "TGRLM04"),
-    "neural": split_model("tiger-qwen-bpe-8l.tgrnn", "Tiger-Qwen-BPE-8L"),
+    "version": 2,
+    "bundle_rev": bundle_rev,
+    "fivegram": fg_manifest,
+    "neural": nn_manifest,
 }
 (models_dir / "manifest.json").write_text(
     json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
     encoding="utf-8",
 )
+
+# 5. Stamp CACHE_NAME and versioned asset URLs into worker.js and index.html
+worker_src = dst_worker.read_text(encoding="utf-8")
+worker_src = worker_src.replace(
+    'const CACHE_NAME = "tiger-mixed-ime-pages-v1";',
+    f'const CACHE_NAME = "tiger-mixed-ime-pages-{bundle_rev}";',
+    1,
+)
+worker_src = worker_src.replace("./pkg/tiger_wasm.js", f"./pkg/{versioned_js_name}", 1)
+worker_src = worker_src.replace(
+    "await initWasm();",
+    f'await initWasm({{ module_or_path: "./pkg/{versioned_wasm_name}" }});',
+    1,
+)
+worker_src = worker_src.replace("./assets/core.tigerdict", f"./assets/{versioned_core_name}", 1)
+worker_src = worker_src.replace(
+    "./assets/models/manifest.json",
+    f"./assets/models/manifest.json?v={bundle_rev}",
+    1,
+)
+for rel, s in asset_shas.items():
+    worker_src = worker_src.replace(f"./assets/{rel}", f"./assets/{rel}?v={s}", 1)
+dst_worker.write_text(worker_src, encoding="utf-8")
+
+worker_rev = sha10(worker_src.encode("utf-8"))
+meta_tag = '  <meta name="tiger-runtime" content="wasm" />\n'
+if '<meta name="tiger-runtime"' not in src_html:
+    src_html = src_html.replace("<title>", meta_tag + "  <title>", 1)
+src_html = src_html.replace('new Worker("./worker.js"', f'new Worker("./worker.js?v={worker_rev}"', 1)
+dst_html.write_text(src_html, encoding="utf-8")
 PY
 
 # 8. Enforce Cloudflare Pages 25 MiB per-file limit

@@ -2,7 +2,6 @@ import AppKit
 import Carbon
 import InputMethodKit
 
-/// RAII token that destroys its Rust session ID when released.
 private final class SessionToken: @unchecked Sendable {
     let id: UInt64
     private let engine: TigerEngineBridge
@@ -12,12 +11,9 @@ private final class SessionToken: @unchecked Sendable {
         self.id = id
     }
 
-    deinit {
-        engine.destroySession(id)
-    }
+    deinit { engine.destroySession(id) }
 }
 
-/// Native macOS `IMKInputController` for `tiger-mixed-ime`.
 @MainActor
 @objc(TigerInputController)
 final class TigerInputController: IMKInputController {
@@ -26,35 +22,27 @@ final class TigerInputController: IMKInputController {
     private var hasRecentCommit = false
     private weak var lastClientObj: AnyObject?
 
-    private static var sharedPanel: CandidatePanel?
-
-    private var candidatePanel: CandidatePanel {
-        if let existing = Self.sharedPanel {
-            return existing
+    private static weak var activeController: TigerInputController?
+    private static var sharedPanel: CandidatePanel {
+        let panel = CandidatePanel.shared
+        if panel.onSelectCandidate == nil {
+            panel.onSelectCandidate = { activeController?.handleCandidateClick(index: $0) }
         }
-        let panel = CandidatePanel()
-        Self.sharedPanel = panel
         return panel
     }
 
-    // MARK: - Lifecycle
-
     nonisolated override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-        MainActor.assumeIsolated {
-            self.ensureSession()
-        }
+        MainActor.assumeIsolated { self.ensureSession() }
     }
 
     nonisolated override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         MainActor.assumeIsolated {
+            Self.activeController = self
             self.lastClientObj = sender as AnyObject?
             self.ensureSession()
             self.syncSurroundingContext(from: sender)
-            self.candidatePanel.onSelectCandidate = { [weak self] index in
-                self?.handleCandidateClick(index: index)
-            }
         }
     }
 
@@ -63,9 +51,16 @@ final class TigerInputController: IMKInputController {
             if let textClient = sender as? IMKTextInput, self.hasActivePreedit {
                 self.commitPendingComposition(to: textClient)
             }
-            self.candidatePanel.hide()
+            CandidatePanel.shared.hide()
         }
         super.deactivateServer(sender)
+    }
+
+    nonisolated override func hidePalettes() {
+        MainActor.assumeIsolated {
+            CandidatePanel.shared.hide()
+        }
+        super.hidePalettes()
     }
 
     nonisolated override func commitComposition(_ sender: Any!) {
@@ -73,49 +68,32 @@ final class TigerInputController: IMKInputController {
             if let textClient = sender as? IMKTextInput {
                 self.commitPendingComposition(to: textClient)
             }
-            self.candidatePanel.hide()
+            CandidatePanel.shared.hide()
         }
     }
 
-    // MARK: - Key Event Handling
-
     nonisolated override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        MainActor.assumeIsolated {
-            self.handleOnMainActor(event, client: sender)
-        }
+        MainActor.assumeIsolated { self.handleOnMainActor(event, client: sender) }
     }
 
     private func handleOnMainActor(_ event: NSEvent?, client sender: Any?) -> Bool {
-        // Hardware secure-input bypass: immediately pass through without buffering or recording habits.
         if IsSecureEventInputEnabled() {
-            candidatePanel.hide()
+            CandidatePanel.shared.hide()
             return false
         }
+        guard let event, event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let textClient = sender as? IMKTextInput
+        else { return false }
 
-        guard let event, event.type == .keyDown else {
-            return false
-        }
-
-        // Pass through Command / Control / Option shortcuts untouched.
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        if !event.modifierFlags.intersection(blockedModifiers).isEmpty {
-            return false
-        }
-
-        guard let textClient = sender as? IMKTextInput else {
-            return false
-        }
+        Self.activeController = self
         lastClientObj = sender as AnyObject?
-
         ensureSession()
-        guard let token = sessionToken, let engine = TigerEngineRuntime.shared.engine else {
-            return false
-        }
+        guard let token = sessionToken, let engine = TigerEngineRuntime.shared.engine else { return false }
 
+        let hadPreedit = hasActivePreedit
         let keyCode = Int(event.keyCode)
-
-        // When idle, let navigation/whitespace/return pass through natively; notify engine on Backspace for negative feedback.
-        if !hasActivePreedit {
+        if !hadPreedit {
             if keyCode == kVK_Delete {
                 if hasRecentCommit {
                     _ = try? engine.processKey(sessionId: token.id, action: .backspace, secureInput: false)
@@ -123,36 +101,27 @@ final class TigerInputController: IMKInputController {
                 }
                 return false
             }
-            if keyCode == kVK_Space || keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter || keyCode == kVK_Escape || keyCode == kVK_PageDown || keyCode == kVK_PageUp {
+            switch keyCode {
+            case kVK_Space, kVK_Return, kVK_ANSI_KeypadEnter, kVK_Escape, kVK_PageDown, kVK_PageUp:
                 return false
+            default:
+                break
             }
         }
 
-        guard let action = mapKeyEvent(event) else {
-            return false
+        guard let action = mapKeyEvent(event) else { return false }
+        if !hadPreedit {
+            syncSurroundingContext(from: textClient)
         }
-
         do {
-            let snapshot = try engine.processKey(
-                sessionId: token.id,
-                action: action,
-                secureInput: false
-            )
+            let snapshot = try engine.processKey(sessionId: token.id, action: action, secureInput: false)
             apply(snapshot: snapshot, to: textClient)
-
-            // If idle and engine neither committed nor opened preedit, let host app handle the key.
-            let producedOutput = snapshot.committed != nil || !snapshot.preeditSegments.isEmpty || !snapshot.rawDisplay.isEmpty
-            if !producedOutput && !hasActivePreedit {
-                return false
-            }
-            return true
+            return hadPreedit || snapshot.committed != nil || hasActivePreedit
         } catch {
-            candidatePanel.hide()
+            CandidatePanel.shared.hide()
             return false
         }
     }
-
-    // MARK: - Key Mapping
 
     private var hasActivePreedit: Bool {
         guard let snapshot = lastSnapshot else { return false }
@@ -160,124 +129,67 @@ final class TigerInputController: IMKInputController {
     }
 
     private func mapKeyEvent(_ event: NSEvent) -> KeyAction? {
-        let keyCode = Int(event.keyCode)
-        switch keyCode {
-        case kVK_Space:
-            return .space
-        case kVK_Return, kVK_ANSI_KeypadEnter:
-            return .enter
-        case kVK_Delete:
-            return .backspace
-        case kVK_Escape:
-            return .escape
-        case kVK_PageDown:
-            return hasActivePreedit ? .pageNext : nil
-        case kVK_PageUp:
-            return hasActivePreedit ? .pagePrev : nil
-        default:
-            break
+        switch Int(event.keyCode) {
+        case kVK_Space: return .space
+        case kVK_Return, kVK_ANSI_KeypadEnter: return .enter
+        case kVK_Delete: return .backspace
+        case kVK_Escape: return .escape
+        case kVK_PageDown: return hasActivePreedit ? .pageNext : nil
+        case kVK_PageUp: return hasActivePreedit ? .pagePrev : nil
+        default: break
         }
 
-        guard let chars = event.characters, chars.count == 1, let ch = chars.first else {
-            return nil
-        }
+        guard let chars = event.characters, chars.count == 1, let ch = chars.first,
+              ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first,
+              scalar.value >= 0x21, scalar.value <= 0x7E
+        else { return nil }
 
         let inVerbatimOrCap = lastSnapshot?.mode == .verbatimSpan || lastSnapshot?.mode == .capSpan
-
-        // Candidate paging via `=` / `-` while composing (except inside verbatim/cap English spans).
-        if hasActivePreedit,
-           !inVerbatimOrCap,
-           !event.modifierFlags.contains(.shift)
-        {
-            if ch == "=" {
-                return .pageNext
-            }
-            if ch == "-" {
-                return .pagePrev
-            }
+        if hasActivePreedit, !inVerbatimOrCap, !event.modifierFlags.contains(.shift) {
+            if ch == "=" { return .pageNext }
+            if ch == "-" { return .pagePrev }
         }
-
-        guard ch.unicodeScalars.count == 1,
-              let scalar = ch.unicodeScalars.first,
-              scalar.isASCII,
-              scalar.value >= 0x21,
-              scalar.value <= 0x7E
-        else {
-            return nil
-        }
-
-        // While composing, route all printable ASCII (including digits '1'..'9') as `.char(ch)`
-        // so `Session` uniformly handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and
-        // `SelectCandidate` (supporting `python3`/`http2`/`sha256` and `page_size = 9`).
-        if hasActivePreedit {
-            return .char(ch)
-        }
-
-        // When idle, only consume Tiger/English triggers and Chinese smart punctuation;
-        // pass bare digits (`0`..`9`) and ASCII operators/symbols through natively.
-        if Self.isIdleTriggerChar(ch) {
-            return .char(ch)
-        }
-
-        return nil
+        return (hasActivePreedit || Self.isIdleTriggerScalar(scalar.value)) ? .char(ch) : nil
     }
 
-    private static func isIdleTriggerChar(_ ch: Character) -> Bool {
-        guard ch.unicodeScalars.count == 1,
-              let scalar = ch.unicodeScalars.first,
-              scalar.isASCII
-        else {
-            return false
-        }
-        switch scalar.value {
-        case 0x61...0x7A, 0x41...0x5A: // 'a'...'z', 'A'...'Z'
-            return true
-        default:
-            break
-        }
-        switch ch {
-        case "'", ";", "`", "/", ",", ".", "?", "!", ":", "\"", "(", ")", "[", "]", "<", ">":
+    private static func isIdleTriggerScalar(_ v: UInt32) -> Bool {
+        switch v {
+        case 0x61...0x7A, 0x41...0x5A,
+             0x27, 0x3B, 0x60, 0x2F, 0x2C, 0x2E, 0x3F, 0x21, 0x3A, 0x22,
+             0x28, 0x29, 0x5B, 0x5D, 0x3C, 0x3E:
             return true
         default:
             return false
         }
     }
-
-    // MARK: - Snapshot Application
 
     private func apply(snapshot: SessionSnapshot, to client: IMKTextInput) {
-        if let committed = snapshot.committed, !committed.isEmpty {
-            client.insertText(
-                committed,
-                replacementRange: NSRange(location: NSNotFound, length: 0)
-            )
+        let hadPreedit = hasActivePreedit
+        let committedText = snapshot.committed ?? ""
+        let didInsert = !committedText.isEmpty
+        if didInsert {
+            client.insertText(committedText, replacementRange: NSRange(location: NSNotFound, length: 0))
             hasRecentCommit = true
         }
-
-        let hasPreedit = !snapshot.preeditSegments.isEmpty || !snapshot.rawDisplay.isEmpty
-        if hasPreedit {
+        lastSnapshot = snapshot
+        if hasActivePreedit {
             let marked = buildMarkedText(snapshot: snapshot)
-            let length = marked.length
             client.setMarkedText(
                 marked,
-                selectionRange: NSRange(location: length, length: 0),
+                selectionRange: NSRange(location: marked.length, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
-            let cursorRect = queryCursorRect(from: client)
-            candidatePanel.onSelectCandidate = { [weak self] index in
-                self?.handleCandidateClick(index: index)
-            }
-            candidatePanel.update(snapshot: snapshot, cursorRect: cursorRect)
+            Self.sharedPanel.update(snapshot: snapshot, cursorRect: queryCursorRect(from: client))
         } else {
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
-            )
-            candidatePanel.hide()
+            if hadPreedit && !didInsert && !hasActivePreedit {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: NSNotFound, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            CandidatePanel.shared.hide()
         }
-
-        lastSnapshot = snapshot
     }
 
     private func buildMarkedText(snapshot: SessionSnapshot) -> NSAttributedString {
@@ -290,115 +202,62 @@ final class TigerInputController: IMKInputController {
                 ]
             )
         }
-
         let result = NSMutableAttributedString()
-        for segment in snapshot.preeditSegments {
-            if segment.display.isEmpty {
-                continue
-            }
+        let sepAttrs: [NSAttributedString.Key: Any] = [
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .underlineColor: NSColor.tertiaryLabelColor,
+        ]
+        for segment in snapshot.preeditSegments where !segment.display.isEmpty {
             if result.length > 0 {
-                result.append(NSAttributedString(
-                    string: " ",
-                    attributes: [
-                        .underlineStyle: NSUnderlineStyle.single.rawValue,
-                        .underlineColor: NSColor.tertiaryLabelColor,
-                    ]
-                ))
+                result.append(NSAttributedString(string: " ", attributes: sepAttrs))
             }
-            let attrs = attributes(for: segment)
-            result.append(NSAttributedString(string: segment.display, attributes: attrs))
+            result.append(NSAttributedString(string: segment.display, attributes: attributes(for: segment)))
         }
         return result
     }
 
     private func attributes(for segment: PreeditSegment) -> [NSAttributedString.Key: Any] {
+        func style(_ u: NSUnderlineStyle, _ uColor: NSColor?, _ fg: NSColor) -> [NSAttributedString.Key: Any] {
+            var dict: [NSAttributedString.Key: Any] = [.underlineStyle: u.rawValue, .foregroundColor: fg]
+            if let uColor { dict[.underlineColor] = uColor }
+            return dict
+        }
         switch segment.style {
-        case "frozen_zh":
-            return [
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .underlineColor: NSColor.tertiaryLabelColor,
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-        case "active_zh":
-            return [
-                .underlineStyle: NSUnderlineStyle.thick.rawValue,
-                .underlineColor: NSColor.controlAccentColor,
-                .foregroundColor: NSColor.labelColor,
-            ]
-        case "en_auto":
-            return [
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .underlineColor: NSColor.systemBlue,
-                .foregroundColor: NSColor.systemBlue,
-            ]
-        case "en_cap":
-            return [
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .underlineColor: NSColor.systemIndigo,
-                .foregroundColor: NSColor.systemIndigo,
-            ]
-        case "en_verbatim":
-            return [
-                .underlineStyle: NSUnderlineStyle.patternDot.union(.single).rawValue,
-                .underlineColor: NSColor.systemTeal,
-                .foregroundColor: NSColor.systemTeal,
-            ]
-        case "py_lookup":
-            return [
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .underlineColor: NSColor.systemPurple,
-                .foregroundColor: NSColor.systemPurple,
-            ]
+        case "frozen_zh": return style(.single, .tertiaryLabelColor, .secondaryLabelColor)
+        case "active_zh": return style(.thick, .controlAccentColor, .labelColor)
+        case "en_auto": return style(.single, .systemBlue, .systemBlue)
+        case "en_cap": return style(.single, .systemOrange, .systemOrange)
+        case "en_verbatim": return style(.patternDot.union(.single), .systemTeal, .systemTeal)
+        case "py_lookup": return style(.single, .systemBrown, .systemBrown)
         default:
-            return [
-                .underlineStyle: (segment.frozen ? NSUnderlineStyle.single : NSUnderlineStyle.thick).rawValue,
-                .foregroundColor: segment.frozen ? NSColor.secondaryLabelColor : NSColor.labelColor,
-            ]
+            return style(segment.frozen ? .single : .thick, nil, segment.frozen ? .secondaryLabelColor : .labelColor)
         }
     }
 
     private func handleCandidateClick(index: Int) {
-        guard !IsSecureEventInputEnabled() else {
-            candidatePanel.hide()
-            return
-        }
+        guard !IsSecureEventInputEnabled() else { Self.sharedPanel.hide(); return }
         guard let token = sessionToken,
               let engine = TigerEngineRuntime.shared.engine,
               let textClient = lastClientObj as? IMKTextInput
-        else {
-            return
-        }
-
-        if let snapshot = try? engine.processKey(
-            sessionId: token.id,
-            action: .selectCandidate(index: index),
-            secureInput: false
-        ) {
+        else { return }
+        if let snapshot = try? engine.processKey(sessionId: token.id, action: .selectCandidate(index: index)) {
             apply(snapshot: snapshot, to: textClient)
         }
     }
 
     private func commitPendingComposition(to client: IMKTextInput) {
-        guard let token = sessionToken, let engine = TigerEngineRuntime.shared.engine else {
-            return
-        }
-        guard hasActivePreedit else { return }
-
-        if let snapshot = try? engine.processKey(sessionId: token.id, action: .space, secureInput: false) {
-            apply(snapshot: snapshot, to: client)
-        }
+        guard hasActivePreedit,
+              let token = sessionToken,
+              let engine = TigerEngineRuntime.shared.engine,
+              let snapshot = try? engine.processKey(sessionId: token.id, action: .space)
+        else { return }
+        apply(snapshot: snapshot, to: client)
     }
 
-    // MARK: - Session & Context Helpers
-
     private func ensureSession() {
-        guard sessionToken == nil, let engine = TigerEngineRuntime.shared.engine else {
-            return
-        }
+        guard sessionToken == nil, let engine = TigerEngineRuntime.shared.engine else { return }
         let sid = engine.createSession()
-        if sid != 0 {
-            sessionToken = SessionToken(engine: engine, id: sid)
-        }
+        if sid != 0 { sessionToken = SessionToken(engine: engine, id: sid) }
     }
 
     private func syncSurroundingContext(from sender: Any?) {
@@ -406,20 +265,13 @@ final class TigerInputController: IMKInputController {
               let token = sessionToken,
               let engine = TigerEngineRuntime.shared.engine,
               let textClient = sender as? IMKTextInput
-        else {
-            return
-        }
-
+        else { return }
         let sel = textClient.selectedRange()
         guard sel.location != NSNotFound, sel.location > 0 else { return }
-
         let lookback = min(sel.location, 32)
         let queryRange = NSRange(location: sel.location - lookback, length: lookback)
-        if let attr = textClient.attributedSubstring(from: queryRange) {
-            let leftText = attr.string
-            if !leftText.isEmpty {
-                engine.syncContext(sessionId: token.id, surroundingLeft: leftText)
-            }
+        if let leftText = textClient.attributedSubstring(from: queryRange)?.string, !leftText.isEmpty {
+            engine.syncContext(sessionId: token.id, surroundingLeft: leftText)
         }
     }
 

@@ -5,28 +5,17 @@ import InputMethodKit
 @MainActor
 private func resolveDataDirectory() -> String {
     let fm = FileManager.default
-
-    // 1. Explicit environment variable override
     if let envDir = ProcessInfo.processInfo.environment["TIGER_DATA_DIR"],
-       !envDir.isEmpty,
-       fm.fileExists(atPath: envDir)
+       !envDir.isEmpty, fm.fileExists(atPath: envDir)
     {
         return envDir
     }
-
-    // 2. App bundle Resources/data
     if let resourcePath = Bundle.main.resourcePath {
         let bundled = (resourcePath as NSString).appendingPathComponent("data")
-        if fm.fileExists(atPath: bundled) {
-            return bundled
-        }
+        if fm.fileExists(atPath: bundled) { return bundled }
     }
-
-    // 3. Repo fallback relative to current directory or executable
     let cwdData = (fm.currentDirectoryPath as NSString).appendingPathComponent("data")
-    if fm.fileExists(atPath: cwdData) {
-        return cwdData
-    }
+    if fm.fileExists(atPath: cwdData) { return cwdData }
 
     let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let candidates = [
@@ -34,19 +23,13 @@ private func resolveDataDirectory() -> String {
         execDir.deletingLastPathComponent().appendingPathComponent("Resources/data").path,
         execDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("data").path,
     ]
-    for path in candidates where fm.fileExists(atPath: path) {
-        return path
-    }
-
-    return cwdData
+    return candidates.first { fm.fileExists(atPath: $0) } ?? cwdData
 }
 
 @MainActor
 private func resolveUserDirectory() -> String {
     let fm = FileManager.default
-    if let envDir = ProcessInfo.processInfo.environment["TIGER_USER_DATA_DIR"],
-       !envDir.isEmpty
-    {
+    if let envDir = ProcessInfo.processInfo.environment["TIGER_USER_DATA_DIR"], !envDir.isEmpty {
         try? fm.createDirectory(atPath: envDir, withIntermediateDirectories: true)
         return envDir
     }
@@ -80,8 +63,7 @@ private func bootTigerIME() {
 
     let connectionName = (Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String)
         ?? "tiger-mixed-ime_Connection"
-    let bundleId = Bundle.main.bundleIdentifier
-        ?? "io.github.tiger-mixed-ime.inputmethod"
+    let bundleId = Bundle.main.bundleIdentifier ?? "io.github.tiger-mixed-ime.inputmethod"
 
     // Keep IMKServer alive for the lifetime of the input method process.
     let server = IMKServer(name: connectionName, bundleIdentifier: bundleId)
@@ -90,6 +72,4 @@ private func bootTigerIME() {
     }
 }
 
-MainActor.assumeIsolated {
-    bootTigerIME()
-}
+MainActor.assumeIsolated { bootTigerIME() }

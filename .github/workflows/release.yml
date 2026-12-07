@@ -156,6 +156,16 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Verify Linux Fcitx5 IPC client (CMake + CTest)
+        if: steps.meta.outputs.should_build == 'true'
+        run: |
+          cmake -S platform/linux/fcitx5 -B platform/linux/fcitx5/build-ci \
+            -DBUILD_FCITX5_ADDON=OFF \
+            -DBUILD_TESTING=ON
+          cmake --build platform/linux/fcitx5/build-ci --parallel
+          ctest --test-dir platform/linux/fcitx5/build-ci --output-on-failure -V
+          rm -rf platform/linux/fcitx5/build-ci
+
   build-windows:
     name: Build Windows x64 Installer & Portable Zip
     needs: prepare
@@ -358,12 +368,37 @@ jobs:
           name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
           path: dist/android/*
 
+  verify-macos:
+    name: Verify macOS InputMethodKit Build
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Build static libtiger_ffi.a & verify macOS Swift package
+        run: |
+          cargo build --release -p tiger-ffi
+          swift build --package-path platform/macos -c release
+
   publish:
     name: Tag & Publish GitHub Release
     needs:
       - prepare
       - build-windows
       - build-android
+      - verify-macos
     if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -464,7 +499,7 @@ jobs:
 
           ### Android (Android 8.0+)
           1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).
-          2. Open **虎码混输整句** to activate and select the input method.
+          2. Open **虎码混输** to activate and select the input method.
 
           ### Checksums
           Verify downloads against \`SHA256SUMS.txt\`.

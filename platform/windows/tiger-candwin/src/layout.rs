@@ -1,10 +1,9 @@
-//! Pure-Rust layout calculation converting `SessionSnapshot` into renderable geometry.
-
-use tiger_types::{InputMode, PreeditSegment, SessionSnapshot};
+use tiger_types::{InputMode, SessionSnapshot};
 
 use crate::theme::CandWinTheme;
 
-/// Screen-coordinate rectangle (in the active window's pixel coordinate space).
+pub const PAGE_FOOTER_HEIGHT: f32 = 18.0;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScreenRect {
     pub left: i32,
@@ -15,21 +14,11 @@ pub struct ScreenRect {
 
 impl ScreenRect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self {
-            left,
-            top,
-            right,
-            bottom,
-        }
+        Self { left, top, right, bottom }
     }
 
     pub const fn from_point(x: i32, y: i32) -> Self {
-        Self {
-            left: x,
-            top: y,
-            right: x,
-            bottom: y,
-        }
+        Self { left: x, top: y, right: x, bottom: y }
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -45,15 +34,8 @@ impl ScreenRect {
     }
 }
 
-/// Compute an on-screen `(x, y)` popup origin given an anchor rectangle (typically the
-/// caret/composition bounding box), popup pixel dimensions `(popup_w, popup_h)`, the target
-/// monitor work area `work_area`, and desired vertical `gap`.
-///
-/// Placement policy:
-/// - Horizontally aligns to `anchor.left`, clamped strictly inside `[work_area.left, work_area.right - popup_w]`.
-/// - Vertically prefers below `anchor.bottom + gap`; if that overflows `work_area.bottom`, flips
-///   above `anchor.top - gap - popup_h`; if neither fits cleanly, clamps inside `work_area` on the
-///   side with more available vertical room.
+/// Place popup below `anchor.bottom + gap`, flipping above `anchor.top - gap - popup_h` when
+/// overflowing `work_area.bottom`, and clamping strictly inside `work_area`.
 pub fn compute_popup_position(
     anchor: ScreenRect,
     popup_w: i32,
@@ -80,43 +62,17 @@ pub fn compute_popup_position(
         below_y.clamp(work_area.top, max_y)
     } else if above_y >= work_area.top {
         above_y.clamp(work_area.top, max_y)
+    } else if a_top.saturating_sub(work_area.top) > work_area.bottom.saturating_sub(a_bottom) {
+        work_area.top
     } else {
-        let space_above = a_top.saturating_sub(work_area.top);
-        let space_below = work_area.bottom.saturating_sub(a_bottom);
-        if space_above > space_below {
-            work_area.top
-        } else {
-            max_y
-        }
+        max_y
     };
 
     (x, y)
 }
 
-/// One visual run in the preedit header line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreeditRun {
-    pub display: String,
-    pub style: String,
-    pub frozen: bool,
-    pub badge: Option<String>,
-}
-
-impl From<&PreeditSegment> for PreeditRun {
-    fn from(seg: &PreeditSegment) -> Self {
-        Self {
-            display: seg.display.clone(),
-            style: seg.style.clone(),
-            frozen: seg.frozen,
-            badge: seg.badge.clone(),
-        }
-    }
-}
-
-/// One positioned candidate row (`#1..#8`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateRow {
-    /// 1-based candidate index (`1..=8`).
     pub index: usize,
     pub text: String,
     pub comment: Option<String>,
@@ -125,102 +81,71 @@ pub struct CandidateRow {
     pub height: f32,
 }
 
-/// Computed layout for a `SessionSnapshot`.
 #[derive(Debug, Clone)]
 pub struct CandWinLayout {
     pub width: f32,
     pub height: f32,
-    pub divider_y: f32,
-    pub mode_label: String,
-    pub raw_display: String,
-    pub preedit_runs: Vec<PreeditRun>,
     pub candidates: Vec<CandidateRow>,
+    pub page_indicator: Option<String>,
 }
 
 impl CandWinLayout {
-    /// Whether the candidate popup should be visible for this snapshot.
-    ///
-    /// Raw codes are rendered inline inside the host editor composition, so the popup
-    /// displays strictly when candidates `1..8` are available.
     pub fn should_show(snapshot: &SessionSnapshot) -> bool {
         snapshot.mode != InputMode::Idle && !snapshot.candidates.is_empty()
     }
 
-    /// Build a clean candidate-only popup layout from `snapshot` and `theme`.
     pub fn from_snapshot(snapshot: &SessionSnapshot, theme: &CandWinTheme) -> Self {
-        let mode_label = String::new();
-        let preedit_runs: Vec<PreeditRun> = Vec::new();
-
-        let mut max_content_width = 0.0f32;
-        let divider_y = 0.0f32;
         let list_top = theme.padding_y;
-
+        let mut max_content_width = 0.0f32;
         let mut candidates = Vec::new();
-        for (idx, cand) in snapshot
-            .candidates
-            .iter()
-            .take(theme.max_candidates)
-            .enumerate()
-        {
-            let row_w = estimate_candidate_row_width(&cand.text, cand.comment.as_deref(), theme);
-            if row_w > max_content_width {
-                max_content_width = row_w;
-            }
+
+        for (idx, cand) in snapshot.candidates.iter().take(theme.max_candidates).enumerate() {
+            let comment = cand
+                .comment
+                .as_deref()
+                .map(|c| c.replace('⚡', "").trim().to_string())
+                .filter(|c| !c.is_empty());
+            let row_w = estimate_candidate_row_width(&cand.text, comment.as_deref(), theme);
+            max_content_width = max_content_width.max(row_w);
             candidates.push(CandidateRow {
                 index: idx + 1,
                 text: cand.text.clone(),
-                comment: cand.comment.clone(),
+                comment,
                 is_selected: idx == 0,
                 y_top: list_top + (idx as f32) * theme.row_height,
                 height: theme.row_height,
             });
         }
 
-        let width = (max_content_width + theme.padding_x * 2.0)
-            .clamp(theme.min_width, theme.max_width);
+        let page_indicator = (snapshot.total_pages > 1)
+            .then(|| format!("{}/{}", snapshot.page_index + 1, snapshot.total_pages));
+        let footer_h = if page_indicator.is_some() { PAGE_FOOTER_HEIGHT } else { 0.0 };
 
-        let height = if candidates.is_empty() {
-            theme.padding_y * 2.0 + theme.row_height
-        } else {
-            list_top + (candidates.len() as f32) * theme.row_height + theme.padding_y
-        };
+        let width = (max_content_width + theme.padding_x * 2.0).clamp(theme.min_width, theme.max_width);
+        let rows_h = (candidates.len().max(1) as f32) * theme.row_height;
+        let height = list_top + rows_h + footer_h + theme.padding_y;
 
         Self {
             width,
             height,
-            divider_y,
-            mode_label,
-            raw_display: snapshot.raw_display.clone(),
-            preedit_runs,
             candidates,
+            page_indicator,
         }
     }
 }
 
-/// Rough DIP width estimate for a string containing mixed CJK and ASCII characters.
 pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
     text.chars()
-        .map(|ch| {
-            if ch.is_ascii() {
-                font_size * 0.58
-            } else {
-                font_size * 1.02
-            }
-        })
+        .map(|ch| if ch.is_ascii() { font_size * 0.58 } else { font_size * 1.02 })
         .sum()
 }
 
-fn estimate_candidate_row_width(
-    text: &str,
-    comment: Option<&str>,
-    theme: &CandWinTheme,
-) -> f32 {
-    let index_gutter = 26.0;
+fn estimate_candidate_row_width(text: &str, comment: Option<&str>, theme: &CandWinTheme) -> f32 {
     let text_w = estimate_text_width(text, theme.candidate_font_size);
     let comment_w = comment
         .map(|c| 14.0 + estimate_text_width(c, theme.comment_font_size))
         .unwrap_or(0.0);
-    index_gutter + text_w + comment_w + 16.0
+    26.0 + text_w + comment_w + 16.0
 }
 
 #[cfg(test)]
@@ -229,101 +154,74 @@ mod tests {
     use crate::sample_snapshot;
 
     #[test]
-    fn layout_builds_from_sample_snapshot() {
-        let snap = sample_snapshot();
+    fn layout_builds_and_tracks_paging() {
+        let mut snap = sample_snapshot();
         let theme = CandWinTheme::dark_default();
         assert!(CandWinLayout::should_show(&snap));
 
-        let layout = CandWinLayout::from_snapshot(&snap, &theme);
-        assert!(layout.width >= theme.min_width && layout.width <= theme.max_width);
-        assert!(layout.height > theme.row_height);
-        assert_eq!(layout.candidates.len(), 5);
-        assert!(layout.candidates[0].is_selected);
-        assert!(!layout.candidates[1].is_selected);
-        assert!(layout.preedit_runs.is_empty());
-        assert_eq!(layout.candidates[0].y_top, theme.padding_y);
+        let single_page = CandWinLayout::from_snapshot(&snap, &theme);
+        assert!(single_page.width >= theme.min_width && single_page.width <= theme.max_width);
+        assert_eq!(single_page.candidates.len(), 5);
+        assert!(single_page.candidates[0].is_selected);
+        assert!(!single_page.candidates[1].is_selected);
+        assert_eq!(single_page.candidates[0].y_top, theme.padding_y);
+        assert_eq!(single_page.page_indicator, None);
+
+        snap.page_index = 1;
+        snap.total_pages = 3;
+        let multi_page = CandWinLayout::from_snapshot(&snap, &theme);
+        assert_eq!(multi_page.page_indicator.as_deref(), Some("2/3"));
+        assert!((multi_page.height - single_page.height - PAGE_FOOTER_HEIGHT).abs() < 0.01);
     }
 
     #[test]
-    fn empty_candidates_hides_popup() {
+    fn empty_or_idle_snapshot_hides_popup() {
         let mut snap = sample_snapshot();
         snap.candidates.clear();
         assert!(!CandWinLayout::should_show(&snap));
+
+        let mut idle = sample_snapshot();
+        idle.mode = InputMode::Idle;
+        assert!(!CandWinLayout::should_show(&idle));
     }
 
     #[test]
-    fn idle_snapshot_hides_popup() {
-        let mut snap = sample_snapshot();
-        snap.mode = InputMode::Idle;
-        snap.preedit_segments.clear();
-        snap.raw_display.clear();
-        snap.candidates.clear();
-        assert!(!CandWinLayout::should_show(&snap));
-    }
-
-    #[test]
-    fn popup_places_below_caret_when_room_available() {
+    fn popup_positioning_clamps_and_flips() {
         let work = ScreenRect::new(0, 0, 1920, 1032);
-        let anchor = ScreenRect::new(400, 200, 460, 224);
-        assert_eq!(compute_popup_position(anchor, 320, 280, work, 4), (400, 228));
-    }
-
-    #[test]
-    fn popup_flips_above_caret_near_bottom_edge() {
-        let work = ScreenRect::new(0, 0, 1920, 1032);
-        let anchor = ScreenRect::new(500, 980, 560, 1008);
-        // Below would be 1012 + 280 = 1292 > 1032, so flip above: 980 - 4 - 280 = 696.
-        assert_eq!(compute_popup_position(anchor, 320, 280, work, 4), (500, 696));
-    }
-
-    #[test]
-    fn popup_clamps_right_and_left_edges() {
-        let work = ScreenRect::new(0, 0, 1920, 1032);
-        let near_right = ScreenRect::new(1780, 300, 1820, 324);
         assert_eq!(
-            compute_popup_position(near_right, 320, 280, work, 4),
+            compute_popup_position(ScreenRect::new(400, 200, 460, 224), 320, 280, work, 4),
+            (400, 228)
+        );
+        assert_eq!(
+            compute_popup_position(ScreenRect::new(500, 980, 560, 1008), 320, 280, work, 4),
+            (500, 696)
+        );
+        assert_eq!(
+            compute_popup_position(ScreenRect::new(1780, 300, 1820, 324), 320, 280, work, 4),
             (1600, 328)
         );
-
-        let off_left = ScreenRect::new(-40, 300, 10, 324);
         assert_eq!(
-            compute_popup_position(off_left, 320, 280, work, 4),
+            compute_popup_position(ScreenRect::new(-40, 300, 10, 324), 320, 280, work, 4),
             (0, 328)
         );
-    }
 
-    #[test]
-    fn popup_handles_taskbar_anchor_and_negative_secondary_monitor() {
-        // Anchor inside taskbar below work_area.bottom: flips above and clamps into work area.
-        let work = ScreenRect::new(0, 0, 1920, 1032);
-        let taskbar_anchor = ScreenRect::new(700, 1044, 780, 1068);
-        let (x, y) = compute_popup_position(taskbar_anchor, 320, 280, work, 4);
+        let (x, y) = compute_popup_position(ScreenRect::new(700, 1044, 780, 1068), 320, 280, work, 4);
         assert_eq!(x, 700);
         assert!(y >= work.top && y + 280 <= work.bottom);
 
-        // Secondary monitor to the left of primary (negative coordinates).
         let left_mon = ScreenRect::new(-1920, 0, 0, 1032);
-        let anchor = ScreenRect::new(-120, 960, -80, 990);
         assert_eq!(
-            compute_popup_position(anchor, 320, 280, left_mon, 4),
+            compute_popup_position(ScreenRect::new(-120, 960, -80, 990), 320, 280, left_mon, 4),
             (-320, 676)
         );
-    }
 
-    #[test]
-    fn popup_clamps_when_taller_than_both_sides() {
         let short_work = ScreenRect::new(0, 0, 1280, 400);
-        let middle_anchor = ScreenRect::new(200, 220, 260, 240);
-        // Space above = 220, space below = 160; popup height = 300 -> clamps to top (0).
         assert_eq!(
-            compute_popup_position(middle_anchor, 320, 300, short_work, 4),
+            compute_popup_position(ScreenRect::new(200, 220, 260, 240), 320, 300, short_work, 4),
             (200, 0)
         );
-
-        let upper_anchor = ScreenRect::new(200, 120, 260, 140);
-        // Space above = 120, space below = 260; popup height = 300 -> clamps to bottom (400 - 300 = 100).
         assert_eq!(
-            compute_popup_position(upper_anchor, 320, 300, short_work, 4),
+            compute_popup_position(ScreenRect::new(200, 120, 260, 140), 320, 300, short_work, 4),
             (200, 100)
         );
     }

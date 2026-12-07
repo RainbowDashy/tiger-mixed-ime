@@ -1,10 +1,14 @@
-//! Standalone candidate window preview helper (`render-helper`).
-//!
-//! Launches a live Direct2D candidate popup populated with a realistic Tiger +
-//! English mixed `SessionSnapshot` (`我用虎码写 Rust 代码`) so developers can
-//! iterate on candidate window styling without registering the TSF DLL.
-
 use tiger_candwin::{sample_snapshot, CandWinLayout, CandWinTheme};
+
+fn select_theme() -> CandWinTheme {
+    if std::env::args().any(|a| a == "--light") {
+        CandWinTheme::light_default()
+    } else if std::env::args().any(|a| a == "--dark") {
+        CandWinTheme::dark_default()
+    } else {
+        CandWinTheme::system_default()
+    }
+}
 
 #[cfg(windows)]
 fn main() {
@@ -13,32 +17,18 @@ fn main() {
         DispatchMessageW, GetMessageW, TranslateMessage, MSG,
     };
 
-    let use_light = std::env::args().any(|arg| arg == "--light");
-    let theme = if use_light {
-        CandWinTheme::light_default()
-    } else {
-        CandWinTheme::dark_default()
-    };
-
+    let theme = select_theme();
     let snapshot = sample_snapshot();
     let layout = CandWinLayout::from_snapshot(&snapshot, &theme);
     println!(
-        "tiger-mixed-ime render-helper ({} theme) — {:.0}x{:.0} DIPs",
-        if use_light { "light" } else { "dark" },
-        layout.width,
-        layout.height
+        "tiger-mixed-ime render-helper ({:.0}x{:.0} DIPs): {}",
+        layout.width, layout.height, snapshot.candidates[0].text
     );
-    println!("Preview text: {}", snapshot.candidates[0].text);
-    println!("Press Ctrl+C in this console to close the preview window.");
 
-    let mut popup = match CandidatePopup::new(theme) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Failed to create candidate popup: {err}");
-            std::process::exit(1);
-        }
-    };
-
+    let mut popup = CandidatePopup::new(theme).unwrap_or_else(|err| {
+        eprintln!("Failed to create candidate popup: {err}");
+        std::process::exit(1);
+    });
     popup.update_and_show(240, 200, &snapshot);
 
     unsafe {
@@ -52,24 +42,11 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    let use_light = std::env::args().any(|arg| arg == "--light");
-    let theme = if use_light {
-        CandWinTheme::light_default()
-    } else {
-        CandWinTheme::dark_default()
-    };
+    let theme = select_theme();
     let snapshot = sample_snapshot();
     let layout = CandWinLayout::from_snapshot(&snapshot, &theme);
-    println!(
-        "render-helper layout preview ({:.0}x{:.0} DIPs, mode={})",
-        layout.width, layout.height, layout.mode_label
-    );
+    println!("render-helper ({:.0}x{:.0} DIPs)", layout.width, layout.height);
     for row in &layout.candidates {
-        println!(
-            "  {}. {} {}",
-            row.index,
-            row.text,
-            row.comment.as_deref().unwrap_or("")
-        );
+        println!("  {}. {} {}", row.index, row.text, row.comment.as_deref().unwrap_or(""));
     }
 }

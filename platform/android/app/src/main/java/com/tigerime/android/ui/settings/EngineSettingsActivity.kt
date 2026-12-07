@@ -2,9 +2,7 @@ package com.tigerime.android.ui.settings
 
 import android.annotation.SuppressLint
 import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -24,202 +22,170 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.core.graphics.ColorUtils
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.webkit.WebViewAssetLoader
+import com.tigerime.android.bridge.EngineRuntimeState
 import com.tigerime.android.bridge.TigerEngineManager
 import com.tigerime.android.bridge.TigerPreferences
+import com.tigerime.android.ui.applySystemAndImeInsets
+import com.tigerime.android.ui.configureEdgeToEdgeBars
+import com.tigerime.android.ui.dp
+import com.tigerime.android.ui.hairlinePx
 import com.tigerime.android.ui.icons.TigerIcon
 import com.tigerime.android.ui.icons.TigerIcons
+import com.tigerime.android.ui.mediumSans
+import com.tigerime.android.ui.pressableBox
 import com.tigerime.android.ui.theme.KeyboardPalette
 import com.tigerime.android.ui.theme.KeyboardTheme
-import kotlin.math.max
-import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.util.Locale
 
 class EngineSettingsActivity : AppCompatActivity() {
+
+    private companion object {
+        const val ASSET_SCHEME = "https"
+        const val ASSET_HOST = "appassets.androidplatform.net"
+        const val SETTINGS_URL = "https://appassets.androidplatform.net/assets/settings.html"
+    }
 
     private lateinit var webView: WebView
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingExportJson: String? = null
+    private var pageFinished = false
+    private var bootedWithReadyEngine = false
 
-    private val openSyncFileLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
+    private val openSyncFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val cb = pendingFileCallback
         pendingFileCallback = null
-        if (uri != null) {
-            cb?.onReceiveValue(arrayOf(uri))
-        } else {
-            cb?.onReceiveValue(null)
-        }
+        cb?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
     }
 
-    private val saveSyncFileLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri: Uri? ->
-        val payload = pendingExportJson
+    private val saveSyncFileLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val cachedPayload = pendingExportJson
         pendingExportJson = null
-        if (uri != null && payload != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(payload) }
-            }.onSuccess {
-                Toast.makeText(this, "已导出 .tigersync 备份", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(this, "导出失败：${err.message}", Toast.LENGTH_LONG).show()
+        if (uri == null) return@registerForActivityResult
+
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val payload = if (!cachedPayload.isNullOrBlank() && !TigerEngineManager.isErrorJson(cachedPayload)) {
+                        cachedPayload
+                    } else {
+                        TigerEngineManager.ensureLoadedSuspend(applicationContext)
+                        val exported = TigerEngineManager.bridgeRequestJson("GET", "/api/sync/export")
+                        check(exported.isNotBlank() && !TigerEngineManager.isErrorJson(exported)) {
+                            "引擎导出返回错误：$exported"
+                        }
+                        exported
+                    }
+                    val stream = contentResolver.openOutputStream(uri) ?: error("无法写入所选文件")
+                    stream.bufferedWriter(Charsets.UTF_8).use { it.write(payload) }
+                }
             }
+            result
+                .onSuccess { Toast.makeText(this@EngineSettingsActivity, "已导出 .tigersync 备份", Toast.LENGTH_SHORT).show() }
+                .onFailure { Toast.makeText(this@EngineSettingsActivity, "导出失败：${it.message}", Toast.LENGTH_LONG).show() }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-
-        val prefs = TigerPreferences(this)
-        val palette = KeyboardTheme.resolve(this, prefs.themeMode)
-        val density = resources.displayMetrics.density
-        val dp = { v: Float -> (v * density + 0.5f).toInt() }
-        val hairlinePx = max(1, (0.5f * density).roundToInt())
-
-        @Suppress("DEPRECATION")
-        window.statusBarColor = Color.TRANSPARENT
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            window.isNavigationBarContrastEnforced = false
-        }
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !palette.isDark
-            isAppearanceLightNavigationBars = !palette.isDark
-        }
-
+        val palette = KeyboardTheme.resolve(this, TigerPreferences(this).themeMode)
+        configureEdgeToEdgeBars(palette.isDark)
         TigerEngineManager.ensureLoadedAsync(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(palette.barBg)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            applySystemAndImeInsets()
         }
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(palette.barBg)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(52f),
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52f))
             setPadding(dp(4f), 0, dp(16f), 0)
-        }
-
-        val backBtn = FrameLayout(this).apply {
-            contentDescription = "返回"
-            minimumWidth = dp(48f)
-            minimumHeight = dp(48f)
-            layoutParams = LinearLayout.LayoutParams(dp(48f), dp(48f))
-            val icon = ImageView(this@EngineSettingsActivity).apply {
-                setImageDrawable(
-                    TigerIcons.drawable(
-                        this@EngineSettingsActivity,
-                        TigerIcon.BACK_ARROW,
-                        palette.textPrimary,
-                        sizeDp = 21f,
-                    )
-                )
-                layoutParams = FrameLayout.LayoutParams(dp(21f), dp(21f), Gravity.CENTER)
-            }
-            addView(icon)
-            setOnClickListener { finish() }
-        }
-
-        val titleTv = TextView(this).apply {
-            text = "输入与词库"
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTextColor(palette.textPrimary)
-            setPadding(dp(4f), 0, 0, 0)
-        }
-        topBar.addView(backBtn)
-        topBar.addView(titleTv)
-
-        val topDivider = View(this).apply {
-            setBackgroundColor(palette.barDivider)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, hairlinePx)
+            addView(FrameLayout(this@EngineSettingsActivity).apply {
+                contentDescription = "返回"
+                minimumWidth = dp(48f); minimumHeight = dp(48f)
+                layoutParams = LinearLayout.LayoutParams(dp(48f), dp(48f))
+                background = pressableBox(Color.TRANSPARENT, palette.candidatePressedBg, dp(24f), overlayPressed = true)
+                addView(ImageView(this@EngineSettingsActivity).apply {
+                    setImageDrawable(TigerIcons.drawable(this@EngineSettingsActivity, TigerIcon.BACK_ARROW, palette.textPrimary, sizeDp = 21f))
+                    layoutParams = FrameLayout.LayoutParams(dp(21f), dp(21f), Gravity.CENTER)
+                })
+                setOnClickListener { finish() }
+            })
+            addView(TextView(this@EngineSettingsActivity).apply {
+                text = "输入与词库"
+                typeface = mediumSans
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextColor(palette.textPrimary)
+                setPadding(dp(4f), 0, 0, 0)
+            })
         }
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
-
-        val injectedThemeCss = buildBridgeThemeCss(palette)
+        val themeCss = buildBridgeThemeCss(palette)
 
         webView = WebView(this).apply {
             setBackgroundColor(palette.keyboardBg)
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = false
-            settings.allowFileAccess = false
-            settings.allowContentAccess = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                blockNetworkLoads = true
+            }
             addJavascriptInterface(InProcessTigerBridge(), "TigerBridge")
-
             webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    !isAllowedAssetUri(request.url)
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                    !isAllowedAssetUri(runCatching { Uri.parse(url) }.getOrNull())
+
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                    val url = request.url
+                    if (!isAllowedAssetUri(url)) return forbiddenResponse()
+                    val assetResp = assetLoader.shouldInterceptRequest(url) ?: return forbiddenResponse()
+                    if (url.path == "/assets/settings.html") {
+                        return injectThemeStyleIntoHtml(assetResp, themeCss)
+                    }
+                    return assetResp
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
-                    val escapedCss = injectedThemeCss
-                        .replace("\\", "\\\\")
-                        .replace("'", "\\'")
-                        .replace("\n", " ")
+                    pageFinished = true
                     view.evaluateJavascript(
-                        """
-                        (function() {
-                          var styleEl = document.getElementById('tiger-android-theme');
-                          if (!styleEl) {
-                            styleEl = document.createElement('style');
-                            styleEl.id = 'tiger-android-theme';
-                            document.head.appendChild(styleEl);
-                          }
-                          styleEl.textContent = '$escapedCss';
-                          var pill = document.getElementById('connPill');
-                          if (pill) pill.textContent = '本地 JNI 已连接';
-                          var exportBtn = document.getElementById('btnExportSync');
-                          if (exportBtn && window.TigerBridge && window.TigerBridge.saveSyncJson && !exportBtn.dataset.safHooked) {
-                            exportBtn.dataset.safHooked = '1';
-                            exportBtn.addEventListener('click', function(ev) {
-                              ev.stopImmediatePropagation();
-                              ev.preventDefault();
-                              var raw = window.TigerBridge.request('GET', '/api/sync/export', '');
-                              var name = 'tiger-mixed-ime-backup-' + new Date().toISOString().slice(0, 10) + '.tigersync.json';
-                              window.TigerBridge.saveSyncJson(name, raw);
-                            }, true);
-                          }
-                        })();
-                        """.trimIndent(),
+                        """(function(){var p=document.getElementById('connPill');if(p)p.textContent='本地 JNI 已连接';})();""",
                         null,
                     )
+                    if (!bootedWithReadyEngine && TigerEngineManager.state.value is EngineRuntimeState.Ready) {
+                        bootedWithReadyEngine = true
+                        view.evaluateJavascript("window.__tigerBootSettings && window.__tigerBootSettings();", null)
+                    }
                 }
             }
-
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
-                    webView: WebView?,
-                    filePathCallback: ValueCallback<Array<Uri>>?,
-                    fileChooserParams: FileChooserParams?,
+                    webView: WebView?, filePathCallback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?,
                 ): Boolean {
                     pendingFileCallback?.onReceiveValue(null)
                     pendingFileCallback = filePathCallback
@@ -230,82 +196,112 @@ class EngineSettingsActivity : AppCompatActivity() {
         }
 
         root.addView(topBar)
-        root.addView(topDivider)
+        root.addView(View(this).apply {
+            setBackgroundColor(palette.barDivider)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, hairlinePx())
+        })
         root.addView(webView)
-
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
-
         setContentView(root)
-        webView.loadUrl("https://appassets.androidplatform.net/assets/settings.html")
+
+        bootedWithReadyEngine = TigerEngineManager.state.value is EngineRuntimeState.Ready
+        webView.loadUrl(SETTINGS_URL)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                TigerEngineManager.state.collectLatest { state ->
+                    if (state is EngineRuntimeState.Ready && pageFinished) {
+                        bootedWithReadyEngine = true
+                        webView.evaluateJavascript("window.__tigerBootSettings && window.__tigerBootSettings();", null)
+                    }
+                }
+            }
+        }
     }
 
-    private fun cssRgba(c: Int): String {
-        val a = Color.alpha(c)
-        val r = Color.red(c)
-        val g = Color.green(c)
-        val b = Color.blue(c)
-        return if (a == 255) {
-            String.format("#%02X%02X%02X", r, g, b)
+    private fun isAllowedAssetUri(uri: Uri?): Boolean =
+        uri != null &&
+            uri.scheme.equals(ASSET_SCHEME, ignoreCase = true) &&
+            uri.host.equals(ASSET_HOST, ignoreCase = true)
+
+    private fun forbiddenResponse(): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
+    private fun injectThemeStyleIntoHtml(base: WebResourceResponse, themeCss: String): WebResourceResponse {
+        val rawHtml = runCatching {
+            base.data?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        }.getOrNull() ?: return forbiddenResponse()
+
+        val styleTag = """<style id="tiger-bridge-theme">$themeCss</style>"""
+        val patched = if (rawHtml.contains("</head>", ignoreCase = true)) {
+            rawHtml.replaceFirst(Regex("</head>", RegexOption.IGNORE_CASE), "$styleTag</head>")
         } else {
-            val alphaFloat = String.format(java.util.Locale.US, "%.3f", a / 255f)
-            "rgba($r, $g, $b, $alphaFloat)"
+            "$styleTag$rawHtml"
         }
+        return WebResourceResponse(
+            "text/html",
+            "utf-8",
+            200,
+            "OK",
+            base.responseHeaders ?: emptyMap(),
+            ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)),
+        )
+    }
+
+    private fun ensureContrast(fg: Int, bg: Int, fallbackBase: Int, minRatio: Double = 4.5): Int {
+        val opaqueBg = if (Color.alpha(bg) == 255) bg else ColorUtils.compositeColors(bg, fallbackBase)
+        val opaqueFg = if (Color.alpha(fg) == 255) fg else ColorUtils.compositeColors(fg, opaqueBg)
+        if (ColorUtils.calculateContrast(opaqueFg, opaqueBg) >= minRatio) return opaqueFg
+
+        val towardWhite = ColorUtils.calculateContrast(Color.WHITE, opaqueBg)
+        val towardBlack = ColorUtils.calculateContrast(Color.BLACK, opaqueBg)
+        val target = if (towardWhite >= towardBlack) Color.WHITE else Color.BLACK
+        for (step in 1..20) {
+            val candidate = ColorUtils.blendARGB(opaqueFg, target, step / 20f)
+            if (ColorUtils.calculateContrast(candidate, opaqueBg) >= minRatio) return candidate
+        }
+        return target
+    }
+
+    private fun cssColor(c: Int): String = if (Color.alpha(c) == 255) {
+        String.format(Locale.US, "#%02X%02X%02X", Color.red(c), Color.green(c), Color.blue(c))
+    } else {
+        "rgba(${Color.red(c)},${Color.green(c)},${Color.blue(c)},${String.format(Locale.US, "%.3f", Color.alpha(c) / 255f)})"
     }
 
     private fun buildBridgeThemeCss(p: KeyboardPalette): String {
         val scheme = if (p.isDark) "dark" else "light"
-        return """
-            :root {
-              color-scheme: $scheme !important;
-              --bg: ${cssRgba(p.keyboardBg)} !important;
-              --surface: ${cssRgba(p.barBg)} !important;
-              --surface-subtle: ${cssRgba(p.keyFuncBg)} !important;
-              --border: ${cssRgba(p.barDivider)} !important;
-              --text: ${cssRgba(p.textPrimary)} !important;
-              --text-muted: ${cssRgba(p.textSecondary)} !important;
-              --accent: ${cssRgba(p.accentPrimary)} !important;
-              --accent-hover: ${cssRgba(p.keyAccentPressedBg)} !important;
-              --accent-soft: ${cssRgba(p.accentSoft)} !important;
-              --ok-fg: ${cssRgba(p.statusOkFg)} !important;
-              --ok-bg: ${cssRgba(p.statusOkBg)} !important;
-              --radius: 12px !important;
-            }
-            html {
-              -webkit-tap-highlight-color: transparent;
-              overscroll-behavior-y: contain;
-            }
-            body {
-              padding-top: 12px !important;
-            }
-            .shell > header,
-            #desktopPathsCard,
-            #activeSessionsRow {
-              display: none !important;
-            }
-            button, a, input, select, textarea, .tab {
-              touch-action: manipulation;
-            }
-            button, .tab {
-              user-select: none;
-              -webkit-user-select: none;
-            }
-            input:not([type="range"]):not([type="checkbox"]), select, textarea {
-              font-size: 16px !important;
-            }
-            input[type="number"], .num, td {
-              font-variant-numeric: tabular-nums;
-            }
-            @media (prefers-reduced-motion: reduce) {
-              *, *::before, *::after {
-                animation: none !important;
-                transition: none !important;
-              }
-            }
-        """.trimIndent()
+        val surface = p.barBg
+        val accent = ensureContrast(p.accentPrimary, surface, surface)
+        val accentHover = ensureContrast(p.keyAccentPressedBg, surface, surface)
+        val onAccent = ensureContrast(p.keyAccentText, accent, surface)
+        val okFg = ensureContrast(p.statusOkFg, p.statusOkBg, surface)
+        val warnBg = Color.parseColor(if (p.isDark) "#2B2213" else "#FBF1DF")
+        val warnFg = ensureContrast(Color.parseColor(if (p.isDark) "#F5BA63" else "#7A4304"), warnBg, surface)
+        val dangerSoft = Color.parseColor(if (p.isDark) "#2D1817" else "#FEF2F1")
+        val danger = ensureContrast(Color.parseColor(if (p.isDark) "#F97066" else "#B42318"), surface, surface)
+
+        return ":root{" +
+            "color-scheme:$scheme !important;" +
+            "--bg:${cssColor(p.keyboardBg)} !important;" +
+            "--surface:${cssColor(surface)} !important;" +
+            "--surface-subtle:${cssColor(p.keyFuncBg)} !important;" +
+            "--border:${cssColor(p.barDivider)} !important;" +
+            "--text:${cssColor(ensureContrast(p.textPrimary, surface, surface))} !important;" +
+            "--text-muted:${cssColor(ensureContrast(p.textSecondary, surface, surface))} !important;" +
+            "--accent:${cssColor(accent)} !important;" +
+            "--accent-hover:${cssColor(accentHover)} !important;" +
+            "--accent-soft:${cssColor(p.accentSoft)} !important;" +
+            "--on-accent:${cssColor(onAccent)} !important;" +
+            "--ok-fg:${cssColor(okFg)} !important;" +
+            "--ok-bg:${cssColor(p.statusOkBg)} !important;" +
+            "--warn-fg:${cssColor(warnFg)} !important;" +
+            "--warn-bg:${cssColor(warnBg)} !important;" +
+            "--danger:${cssColor(danger)} !important;" +
+            "--danger-soft:${cssColor(dangerSoft)} !important;" +
+            "--radius:12px !important" +
+            "}" +
+            "body{padding-top:12px !important}" +
+            ".shell>header,#desktopPathsCard,#activeSessionsRow{display:none !important}"
     }
 
     override fun onDestroy() {
@@ -318,16 +314,13 @@ class EngineSettingsActivity : AppCompatActivity() {
 
     private inner class InProcessTigerBridge {
         @JavascriptInterface
-        fun request(method: String, path: String, bodyJson: String): String {
-            return TigerEngineManager.bridgeRequestJson(method, path, bodyJson)
-        }
+        fun request(method: String, path: String, bodyJson: String): String =
+            TigerEngineManager.bridgeRequestJson(method, path, bodyJson)
 
         @JavascriptInterface
-        fun saveSyncJson(filename: String, jsonPayload: String) {
-            runOnUiThread {
-                pendingExportJson = jsonPayload
-                saveSyncFileLauncher.launch(filename)
-            }
+        fun saveSyncJson(filename: String, jsonPayload: String) = runOnUiThread {
+            pendingExportJson = jsonPayload
+            saveSyncFileLauncher.launch(filename)
         }
     }
 }

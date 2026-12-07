@@ -1,9 +1,12 @@
 #include "tiger_engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/keysym.h>
@@ -18,10 +21,26 @@ namespace tiger {
 
 namespace {
 
-constexpr std::size_t kMaxCandidates = 8;
+constexpr std::size_t kMaxCandidates = 9;
 constexpr std::size_t kMaxSurroundingCodepoints = 64;
 
-/// Candidate word wired back to `TigerEngine::selectCandidate`.
+std::string clean_comment(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        if (i + 3 <= raw.size() && static_cast<unsigned char>(raw[i]) == 0xE2 &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x9A &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xA1) {
+            i += 3;
+            continue;
+        }
+        out.push_back(raw[i++]);
+    }
+    while (!out.empty() && std::isspace(static_cast<unsigned char>(out.front()))) out.erase(out.begin());
+    while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) out.pop_back();
+    return out;
+}
+
 class TigerCandidateWord : public fcitx::CandidateWord {
 public:
     TigerCandidateWord(TigerEngine* engine,
@@ -30,8 +49,9 @@ public:
                        const std::optional<std::string>& comment)
         : engine_(engine), index_(one_based_index) {
         setText(fcitx::Text(text));
-        if (comment.has_value() && !comment->empty()) {
-            setComment(fcitx::Text(*comment));
+        if (comment.has_value()) {
+            const std::string cleaned = clean_comment(*comment);
+            if (!cleaned.empty()) setComment(fcitx::Text(cleaned));
         }
     }
 
@@ -46,143 +66,153 @@ private:
     std::size_t index_ = 0;
 };
 
-/// Encodes a single Unicode codepoint into a UTF-8 string.
-std::string codepoint_to_utf8(uint32_t cp) {
-    std::string out;
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+class TigerCandidateList : public fcitx::CandidateList, public fcitx::PageableCandidateList {
+public:
+    TigerCandidateList(TigerEngine* engine,
+                       fcitx::InputContext* ic,
+                       const ParsedSnapshot& snapshot,
+                       std::size_t count)
+        : engine_(engine),
+          ic_(ic),
+          page_index_(snapshot.page_index),
+          total_pages_(std::max<std::size_t>(1, snapshot.total_pages)) {
+        setPageable(this);
+        labels_.reserve(count);
+        words_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            labels_.emplace_back(std::to_string(i + 1) + ". ");
+            words_.push_back(std::make_unique<TigerCandidateWord>(
+                engine, i + 1, snapshot.candidates[i].text, snapshot.candidates[i].comment));
+        }
     }
-    return out;
-}
 
-/// Extracts up to `kMaxSurroundingCodepoints` UTF-8 codepoints immediately left of `cursor`.
-std::string extract_left_surrounding(const std::string& utf8_text, unsigned int cursor) {
-    if (utf8_text.empty() || cursor == 0) {
-        return {};
+    const fcitx::Text& label(int idx) const override {
+        if (idx < 0 || static_cast<std::size_t>(idx) >= labels_.size()) {
+            throw std::invalid_argument("Invalid candidate label index");
+        }
+        return labels_[static_cast<std::size_t>(idx)];
     }
+
+    const fcitx::CandidateWord& candidate(int idx) const override {
+        if (idx < 0 || static_cast<std::size_t>(idx) >= words_.size()) {
+            throw std::invalid_argument("Invalid candidate index");
+        }
+        return *words_[static_cast<std::size_t>(idx)];
+    }
+
+    int size() const override { return static_cast<int>(words_.size()); }
+    int cursorIndex() const override { return words_.empty() ? -1 : 0; }
+    fcitx::CandidateLayoutHint layoutHint() const override {
+        return fcitx::CandidateLayoutHint::Horizontal;
+    }
+
+    bool hasPrev() const override { return page_index_ > 0; }
+    bool hasNext() const override { return page_index_ + 1 < total_pages_; }
+
+    void prev() override {
+        if (hasPrev() && engine_ != nullptr && ic_ != nullptr) {
+            engine_->pageCandidates(ic_, false);
+        }
+    }
+
+    void next() override {
+        if (hasNext() && engine_ != nullptr && ic_ != nullptr) {
+            engine_->pageCandidates(ic_, true);
+        }
+    }
+
+    bool usedNextBefore() const override { return page_index_ > 0; }
+    int totalPages() const override { return static_cast<int>(total_pages_); }
+    int currentPage() const override { return static_cast<int>(page_index_); }
+
+private:
+    TigerEngine* engine_ = nullptr;
+    fcitx::InputContext* ic_ = nullptr;
+    std::size_t page_index_ = 0;
+    std::size_t total_pages_ = 1;
+    std::vector<fcitx::Text> labels_;
+    std::vector<std::unique_ptr<fcitx::CandidateWord>> words_;
+};
+
+std::string extract_left_surrounding(const std::string& utf8_text, unsigned int cursor) {
+    if (utf8_text.empty() || cursor == 0) return {};
 
     std::vector<std::size_t> char_offsets;
     char_offsets.reserve(std::min<std::size_t>(utf8_text.size(), cursor) + 1);
-
     std::size_t byte_pos = 0;
-    unsigned int cp_count = 0;
-    while (byte_pos < utf8_text.size() && cp_count < cursor) {
+    for (unsigned int cp_count = 0; byte_pos < utf8_text.size() && cp_count < cursor; ++cp_count) {
         char_offsets.push_back(byte_pos);
         const unsigned char b = static_cast<unsigned char>(utf8_text[byte_pos]);
         std::size_t step = 1;
-        if ((b & 0x80u) == 0) {
-            step = 1;
-        } else if ((b & 0xE0u) == 0xC0u) {
-            step = 2;
-        } else if ((b & 0xF0u) == 0xE0u) {
-            step = 3;
-        } else if ((b & 0xF8u) == 0xF0u) {
-            step = 4;
-        }
+        if ((b & 0xE0u) == 0xC0u) step = 2;
+        else if ((b & 0xF0u) == 0xE0u) step = 3;
+        else if ((b & 0xF8u) == 0xF0u) step = 4;
         byte_pos = std::min(utf8_text.size(), byte_pos + step);
-        ++cp_count;
     }
 
-    if (char_offsets.empty()) {
-        return {};
-    }
-    const std::size_t start_idx =
-        char_offsets.size() > kMaxSurroundingCodepoints
-            ? char_offsets.size() - kMaxSurroundingCodepoints
-            : 0;
-    const std::size_t start_byte = char_offsets[start_idx];
-    return utf8_text.substr(start_byte, byte_pos - start_byte);
+    if (char_offsets.empty()) return {};
+    const std::size_t start_idx = char_offsets.size() > kMaxSurroundingCodepoints
+                                      ? char_offsets.size() - kMaxSurroundingCodepoints
+                                      : 0;
+    return utf8_text.substr(char_offsets[start_idx], byte_pos - char_offsets[start_idx]);
 }
 
 bool is_idle_trigger_char(uint32_t cp) {
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
-        return true;
-    }
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return true;
     switch (cp) {
-        case '\'':
-        case ';':
-        case '`':
-        case '/':
-        case ',':
-        case '.':
-        case '?':
-        case '!':
-        case ':':
-        case '"':
-        case '(':
-        case ')':
-        case '[':
-        case ']':
-        case '<':
-        case '>':
+        case '\'': case ';': case '`': case '/': case ',': case '.': case '?': case '!':
+        case ':': case '"': case '(': case ')': case '[': case ']': case '<': case '>':
             return true;
         default:
             return false;
     }
 }
 
-/// Maps an Fcitx5 KeyEvent to a `tiger::KeyAction`, or `std::nullopt` to pass through.
-std::optional<KeyAction> map_key_event(const fcitx::KeyEvent& keyEvent,
-                                       const TigerContextState* state) {
-    const fcitx::KeySym sym = keyEvent.key().sym();
+std::optional<KeyAction> map_key_event(const fcitx::KeyEvent& keyEvent, const TigerContextState* state) {
+    const fcitx::Key& key = keyEvent.key();
+    const fcitx::KeySym sym = key.sym();
+    const bool has_shift = key.states().test(fcitx::KeyState::Shift);
     const bool composing = state->hasPreedit();
+    const bool verbatim_or_cap = (state->mode() == "verbatim_span" || state->mode() == "cap_span");
 
-    switch (sym) {
-        case FcitxKey_BackSpace:
-            return composing ? std::optional<KeyAction>(KeyAction::make_backspace())
-                             : std::nullopt;
-        case FcitxKey_space:
-            return composing ? std::optional<KeyAction>(KeyAction::make_space())
-                             : std::nullopt;
-        case FcitxKey_Return:
-        case FcitxKey_KP_Enter:
-            return composing ? std::optional<KeyAction>(KeyAction::make_enter())
-                             : std::nullopt;
-        case FcitxKey_Escape:
-            return composing ? std::optional<KeyAction>(KeyAction::make_escape())
-                             : std::nullopt;
-        default:
-            break;
+    if (composing) {
+        switch (sym) {
+            case FcitxKey_BackSpace: return KeyAction::make_backspace();
+            case FcitxKey_space: return KeyAction::make_space();
+            case FcitxKey_Return:
+            case FcitxKey_KP_Enter: return KeyAction::make_enter();
+            case FcitxKey_Escape: return KeyAction::make_escape();
+            case FcitxKey_Page_Down: return KeyAction::make_page_next();
+            case FcitxKey_Page_Up: return KeyAction::make_page_prev();
+            case FcitxKey_equal:
+                if (!verbatim_or_cap && !has_shift) return KeyAction::make_page_next();
+                break;
+            case FcitxKey_minus:
+                if (!verbatim_or_cap && !has_shift) return KeyAction::make_page_prev();
+                break;
+            default: break;
+        }
+    } else {
+        switch (sym) {
+            case FcitxKey_BackSpace: case FcitxKey_space: case FcitxKey_Return:
+            case FcitxKey_KP_Enter: case FcitxKey_Escape: case FcitxKey_Page_Down:
+            case FcitxKey_Page_Up:
+                return std::nullopt;
+            default: break;
+        }
     }
 
     const uint32_t cp = fcitx::Key::keySymToUnicode(sym);
-    if (cp < 0x21u || cp > 0x7Eu) {
-        return std::nullopt;
+    if (cp < 0x21u || cp > 0x7Eu) return std::nullopt;
+    if (composing || (cp < '0' || cp > '9')) {
+        if (composing || is_idle_trigger_char(cp)) return KeyAction::make_char(codepoint_to_utf8(cp));
     }
-
-    // Digit keys: pass through when idle; while composing, route as `KeyAction::Char`
-    // so `Session` uniformly handles `VerbatimSpan`, `CapSpan`, `Ident`, `EngAuto`, and
-    // `SelectCandidate` (supporting `python3`/`http2`/`sha256` and `page_size = 9`).
-    if (cp >= '0' && cp <= '9') {
-        if (!composing) {
-            return std::nullopt;
-        }
-        return KeyAction::make_char(codepoint_to_utf8(cp));
-    }
-
-    if (composing || is_idle_trigger_char(cp)) {
-        return KeyAction::make_char(codepoint_to_utf8(cp));
-    }
-
     return std::nullopt;
 }
 
 }  // namespace
 
-TigerContextState::TigerContextState(TigerEngine* engine, fcitx::InputContext* /*ic*/)
-    : engine_(engine) {}
+TigerContextState::TigerContextState(TigerEngine* engine, fcitx::InputContext*) : engine_(engine) {}
 
 TigerContextState::~TigerContextState() {
     if (engine_ != nullptr && session_id_ != 0) {
@@ -194,27 +224,13 @@ TigerContextState::~TigerContextState() {
 TigerEngine::TigerEngine(fcitx::Instance* instance)
     : instance_(instance),
       ipc_(default_socket_path()),
-      selection_keys_{
-          fcitx::Key(FcitxKey_1),
-          fcitx::Key(FcitxKey_2),
-          fcitx::Key(FcitxKey_3),
-          fcitx::Key(FcitxKey_4),
-          fcitx::Key(FcitxKey_5),
-          fcitx::Key(FcitxKey_6),
-          fcitx::Key(FcitxKey_7),
-          fcitx::Key(FcitxKey_8),
-      },
-      factory_([this](fcitx::InputContext& ic) {
-          return new TigerContextState(this, &ic);
-      }) {
+      factory_([this](fcitx::InputContext& ic) { return new TigerContextState(this, &ic); }) {
     instance_->inputContextManager().registerProperty("tigerState", &factory_);
 }
 
-bool TigerEngine::ensureSession(fcitx::InputContext* ic, TigerContextState* state) {
-    (void)ic;
-    if (state->sessionId() != 0) {
-        return true;
-    }
+bool TigerEngine::ensureSession(fcitx::InputContext*, TigerContextState* state) {
+    if (state->sessionId() != 0) return true;
+    if (!ipc_.can_attempt_connect()) return false;
     uint64_t sid = 0;
     std::string err;
     if (!ipc_.create_session(sid, &err)) {
@@ -226,37 +242,20 @@ bool TigerEngine::ensureSession(fcitx::InputContext* ic, TigerContextState* stat
 }
 
 void TigerEngine::destroySession(uint64_t session_id) {
-    if (session_id == 0) {
-        return;
-    }
-    std::string err;
-    if (!ipc_.destroy_session(session_id, &err)) {
-        FCITX_DEBUG() << "tiger-mixed-ime: destroy_session(" << session_id
-                      << ") ignored error: " << err;
+    if (session_id != 0 && ipc_.can_attempt_connect()) {
+        (void)ipc_.destroy_session(session_id, nullptr);
     }
 }
 
 void TigerEngine::syncSurroundingContext(fcitx::InputContext* ic, TigerContextState* state) {
-    if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
-        return;
-    }
+    if (state->hasPreedit() || !ipc_.can_attempt_connect()) return;
+    if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) return;
     const auto& surrounding = ic->surroundingText();
-    if (!surrounding.isValid()) {
-        return;
-    }
-    const std::string left =
-        extract_left_surrounding(surrounding.text(), surrounding.cursor());
-    if (left == state->lastSurroundingLeft()) {
-        return;
-    }
-    if (!ensureSession(ic, state)) {
-        return;
-    }
-    std::string err;
-    if (ipc_.sync_context(state->sessionId(), left, &err)) {
+    if (!surrounding.isValid()) return;
+    const std::string left = extract_left_surrounding(surrounding.text(), surrounding.cursor());
+    if (left == state->lastSurroundingLeft() || !ensureSession(ic, state)) return;
+    if (ipc_.sync_context(state->sessionId(), left, nullptr)) {
         state->setLastSurroundingLeft(left);
-    } else {
-        FCITX_DEBUG() << "tiger-mixed-ime: sync_context failed: " << err;
     }
 }
 
@@ -265,23 +264,15 @@ bool TigerEngine::dispatchKeyAction(fcitx::InputContext* ic,
                                     const KeyAction& action,
                                     bool secure_input,
                                     ParsedSnapshot& out_snapshot) {
-    if (!ensureSession(ic, state)) {
-        return false;
-    }
-
+    if (!ensureSession(ic, state)) return false;
     std::string err;
-    if (ipc_.process_key(state->sessionId(), action, secure_input, out_snapshot, &err)) {
-        return true;
-    }
+    if (ipc_.process_key(state->sessionId(), action, secure_input, out_snapshot, &err)) return true;
 
-    // If `tiger-mixed-ime-daemon` restarted, our cached session_id may have expired.
-    // Re-create the session once and retry the key action.
     state->setSessionId(0);
     if (!ensureSession(ic, state)) {
-        FCITX_WARN() << "tiger-mixed-ime: process_key failed and session recovery failed: " << err;
+        FCITX_WARN() << "tiger-mixed-ime: session recovery failed: " << err;
         return false;
     }
-
     std::string retry_err;
     if (!ipc_.process_key(state->sessionId(), action, secure_input, out_snapshot, &retry_err)) {
         FCITX_WARN() << "tiger-mixed-ime: process_key retry failed: " << retry_err;
@@ -295,16 +286,13 @@ void TigerEngine::applySnapshot(fcitx::InputContext* ic,
                                 const ParsedSnapshot& snapshot) {
     if (snapshot.committed.has_value() && !snapshot.committed->empty()) {
         ic->commitString(*snapshot.committed);
+        state->setLastSurroundingLeft({});
     }
 
     fcitx::Text preedit;
     for (const PreeditSegment& seg : snapshot.preedit_segments) {
-        if (seg.display.empty()) {
-            continue;
-        }
-        if (!preedit.empty()) {
-            preedit.append(" ", fcitx::TextFormatFlag::Underline);
-        }
+        if (seg.display.empty()) continue;
+        if (!preedit.empty()) preedit.append(" ", fcitx::TextFormatFlag::Underline);
         preedit.append(seg.display, fcitx::TextFormatFlag::Underline);
     }
     if (preedit.empty() && !snapshot.raw_display.empty()) {
@@ -314,33 +302,16 @@ void TigerEngine::applySnapshot(fcitx::InputContext* ic,
 
     auto& panel = ic->inputPanel();
     panel.reset();
-    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
-        panel.setClientPreedit(preedit);
-    } else {
-        panel.setPreedit(preedit);
-    }
+    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) panel.setClientPreedit(preedit);
+    else panel.setPreedit(preedit);
 
     const std::size_t count = std::min(snapshot.candidates.size(), kMaxCandidates);
     if (count > 0) {
-        auto candidate_list = std::make_unique<fcitx::CommonCandidateList>();
-        candidate_list->setSelectionKey(selection_keys_);
-        candidate_list->setPageSize(static_cast<int>(kMaxCandidates));
-        candidate_list->setLayoutHint(fcitx::CandidateLayoutHint::Horizontal);
-        for (std::size_t i = 0; i < count; ++i) {
-            const CandidateItem& cand = snapshot.candidates[i];
-            candidate_list->append<TigerCandidateWord>(
-                this, i + 1, cand.text, cand.comment);
-        }
-        candidate_list->setGlobalCursorIndex(0);
-        panel.setCandidateList(std::move(candidate_list));
+        panel.setCandidateList(std::make_unique<TigerCandidateList>(this, ic, snapshot, count));
     }
 
-    const bool has_preedit =
-        !snapshot.preedit_segments.empty() || !snapshot.raw_display.empty();
-    state->setHasPreedit(has_preedit);
+    state->setHasPreedit(!snapshot.preedit_segments.empty() || !snapshot.raw_display.empty());
     state->setMode(snapshot.mode.empty() ? "idle" : snapshot.mode);
-    state->setCandidateCount(count);
-
     ic->updatePreedit();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
@@ -352,73 +323,63 @@ void TigerEngine::clearInputPanel(fcitx::InputContext* ic, TigerContextState* st
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
 
-void TigerEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
-                           fcitx::InputContextEvent& event) {
+void TigerEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     auto* ic = event.inputContext();
     auto* state = ic->propertyFor(&factory_);
     if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::Password)) {
-        ensureSession(ic, state);
-        syncSurroundingContext(ic, state);
+        if (ensureSession(ic, state) && !state->hasPreedit()) {
+            syncSurroundingContext(ic, state);
+        }
     }
 }
 
-void TigerEngine::deactivate(const fcitx::InputMethodEntry& entry,
-                             fcitx::InputContextEvent& event) {
+void TigerEngine::deactivate(const fcitx::InputMethodEntry& entry, fcitx::InputContextEvent& event) {
     reset(entry, event);
 }
 
-void TigerEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
-                        fcitx::InputContextEvent& event) {
+void TigerEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     auto* ic = event.inputContext();
     auto* state = ic->propertyFor(&factory_);
     if (state->hasPreedit() && state->sessionId() != 0) {
         ParsedSnapshot ignored;
-        const bool secure_input =
-            ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
-        (void)dispatchKeyAction(ic, state, KeyAction::make_escape(), secure_input, ignored);
+        const bool secure = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
+        (void)dispatchKeyAction(ic, state, KeyAction::make_escape(), secure, ignored);
     }
     clearInputPanel(ic, state);
 }
 
 void TigerEngine::selectCandidate(fcitx::InputContext* ic, std::size_t one_based_index) {
     auto* state = ic->propertyFor(&factory_);
-    const bool secure_input =
-        ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
+    const bool secure = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
     ParsedSnapshot snapshot;
-    if (dispatchKeyAction(ic,
-                          state,
-                          KeyAction::make_select_candidate(one_based_index),
-                          secure_input,
-                          snapshot)) {
+    if (dispatchKeyAction(ic, state, KeyAction::make_select_candidate(one_based_index), secure, snapshot)) {
         applySnapshot(ic, state, snapshot);
     } else {
         clearInputPanel(ic, state);
     }
 }
 
-void TigerEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
-                           fcitx::KeyEvent& keyEvent) {
-    if (keyEvent.isRelease()) {
-        return;
+void TigerEngine::pageCandidates(fcitx::InputContext* ic, bool next) {
+    auto* state = ic->propertyFor(&factory_);
+    const bool secure = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
+    const KeyAction action = next ? KeyAction::make_page_next() : KeyAction::make_page_prev();
+    ParsedSnapshot snapshot;
+    if (dispatchKeyAction(ic, state, action, secure, snapshot)) {
+        applySnapshot(ic, state, snapshot);
+    } else {
+        clearInputPanel(ic, state);
     }
+}
 
+void TigerEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& keyEvent) {
+    if (keyEvent.isRelease()) return;
     auto* ic = keyEvent.inputContext();
     auto* state = ic->propertyFor(&factory_);
 
-    // Always pass through Ctrl / Alt / Super shortcuts unmodified.
-    const fcitx::KeyStates passthrough_mods{
-        fcitx::KeyState::Ctrl,
-        fcitx::KeyState::Alt,
-        fcitx::KeyState::Super,
-    };
-    if (keyEvent.rawKey().states().testAny(passthrough_mods)) {
-        return;
-    }
+    const fcitx::KeyStates mods{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Super};
+    if (keyEvent.rawKey().states().testAny(mods)) return;
 
-    // Pass through password / secure-input fields without buffering or learning keystrokes.
-    const bool secure_input =
-        ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
-    if (secure_input) {
+    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Password)) {
         if (state->hasPreedit()) {
             ParsedSnapshot ignored;
             (void)dispatchKeyAction(ic, state, KeyAction::make_escape(), true, ignored);
@@ -427,70 +388,23 @@ void TigerEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
         return;
     }
 
-    // Candidate paging (`PageDown`/`=` -> page_next, `PageUp`/`-` -> page_prev) while composing.
-    if (state->hasPreedit()) {
-        const fcitx::KeySym sym = keyEvent.key().sym();
-        const bool verbatim_or_cap =
-            (state->mode() == "verbatim_span" || state->mode() == "cap_span");
-        const char* page_action_type = nullptr;
-        if (sym == FcitxKey_Page_Down || (!verbatim_or_cap && sym == FcitxKey_equal)) {
-            page_action_type = "page_next";
-        } else if (sym == FcitxKey_Page_Up || (!verbatim_or_cap && sym == FcitxKey_minus)) {
-            page_action_type = "page_prev";
-        }
-        if (page_action_type != nullptr) {
-            if (!ensureSession(ic, state)) {
-                return;
-            }
-            auto send_page = [&](ParsedSnapshot& out_snap, std::string& out_err) -> bool {
-                const std::string req =
-                    std::string(R"({"op":"process_key","session_id":)") +
-                    std::to_string(state->sessionId()) +
-                    R"(,"action":{"type":")" + page_action_type +
-                    R"("},"secure_input":false})";
-                std::string resp;
-                if (!ipc_.send_request(req, resp, &out_err)) {
-                    return false;
-                }
-                return parse_snapshot_response(resp, out_snap, &out_err);
-            };
-
-            ParsedSnapshot snapshot;
-            std::string err;
-            bool ok = send_page(snapshot, err);
-            if (!ok) {
-                state->setSessionId(0);
-                if (ensureSession(ic, state)) {
-                    std::string retry_err;
-                    ok = send_page(snapshot, retry_err);
-                }
-            }
-            if (!ok) {
-                clearInputPanel(ic, state);
-                return;
-            }
-            keyEvent.filterAndAccept();
-            applySnapshot(ic, state, snapshot);
-            return;
-        }
+    if (!ipc_.can_attempt_connect()) {
+        if (state->hasPreedit()) clearInputPanel(ic, state);
+        return;
     }
 
+    const bool was_composing = state->hasPreedit();
     const std::optional<KeyAction> action = map_key_event(keyEvent, state);
-    if (!action.has_value()) {
-        return;
+    if (!action.has_value()) return;
+
+    if (!was_composing) {
+        syncSurroundingContext(ic, state);
     }
-
-    syncSurroundingContext(ic, state);
-
     ParsedSnapshot snapshot;
-    if (!dispatchKeyAction(ic, state, *action, secure_input, snapshot)) {
-        // Graceful fallback when `tiger-mixed-ime-daemon` is unavailable: clear UI and pass key through.
-        if (state->hasPreedit()) {
-            clearInputPanel(ic, state);
-        }
+    if (!dispatchKeyAction(ic, state, *action, false, snapshot)) {
+        if (state->hasPreedit()) clearInputPanel(ic, state);
         return;
     }
-
     keyEvent.filterAndAccept();
     applySnapshot(ic, state, snapshot);
 }

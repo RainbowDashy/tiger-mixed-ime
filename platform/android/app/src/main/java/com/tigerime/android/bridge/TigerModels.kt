@@ -34,35 +34,16 @@ data class DecodeConfig(
     @SerialName("traditional_output") val traditionalOutput: Boolean = false,
     @SerialName("config_version") val configVersion: Int = 1,
     @SerialName("page_size") val pageSize: Int = 8,
-    @SerialName("habit_half_life_ticks") val habitHalfLifeTicks: Double = 10000.0,
+    @SerialName("habit_half_life_ticks") val habitHalfLifeTicks: Long = 10000L,
     @SerialName("enabled_packs") val enabledPacks: List<String> = emptyList(),
 )
 
 @Serializable
-data class SpanDebug(
-    @SerialName("raw_code") val rawCode: String = "",
-    val surface: String = "",
-    val kind: String = "",
-    @SerialName("dict_rank") val dictRank: Int = 1,
-    @SerialName("locked_rank") val lockedRank: Int? = null,
-    @SerialName("is_frozen") val isFrozen: Boolean = false,
-    val annotation: String? = null,
-)
-
-@Serializable
-data class CandidateView(
-    val text: String,
-    val score: Double = 0.0,
-    val confidence: Double = 0.0,
-    val comment: String? = null,
-    val spans: List<SpanDebug> = emptyList(),
-    @SerialName("consumed_keys") val consumedKeys: Int = 0,
-)
+data class CandidateView(val text: String, val comment: String? = null)
 
 @Serializable
 data class PreeditSegment(
     val display: String,
-    val raw: String = "",
     val frozen: Boolean = false,
     val style: String = "active_zh",
     val badge: String? = null,
@@ -71,34 +52,24 @@ data class PreeditSegment(
 @Serializable
 data class SessionSnapshot(
     val committed: String? = null,
-    @SerialName("committed_history") val committedHistory: String = "",
     @SerialName("raw_display") val rawDisplay: String = "",
-    @SerialName("active_key_count") val activeKeyCount: Int = 0,
     val mode: String = "idle",
     @SerialName("preedit_segments") val preeditSegments: List<PreeditSegment> = emptyList(),
     val candidates: List<CandidateView> = emptyList(),
-    @SerialName("decode_us") val decodeUs: Long = 0L,
-    @SerialName("last_event_note") val lastEventNote: String = "",
-    val config: DecodeConfig = DecodeConfig(),
     @SerialName("page_index") val pageIndex: Int = 0,
     @SerialName("total_pages") val totalPages: Int = 1,
     val revision: Long = 0L,
-    @SerialName("neural_pending") val neuralPending: Boolean = false,
 ) {
     val hasActivePreedit: Boolean
         get() = mode != "idle" || preeditSegments.isNotEmpty() || rawDisplay.isNotEmpty()
 }
 
 @Serializable
-data class PollRefinedResponse(
-    val ready: Boolean = false,
-    val snapshot: SessionSnapshot? = null,
-)
+data class PollRefinedResponse(val ready: Boolean = false, val snapshot: SessionSnapshot? = null)
 
 @Serializable
 data class EngineStats(
     @SerialName("tiger_char_count") val tigerCharCount: Int = 0,
-    @SerialName("tiger_code_entries") val tigerCodeEntries: Int = 0,
     @SerialName("en_word_count") val enWordCount: Int = 0,
     @SerialName("zh_phrase_count") val zhPhraseCount: Int = 0,
     @SerialName("has_fivegram") val hasFivegram: Boolean = false,
@@ -108,17 +79,8 @@ data class EngineStats(
 )
 
 @Serializable
-data class RuntimeStatus(
-    val stats: EngineStats = EngineStats(),
-    @SerialName("default_config") val defaultConfig: DecodeConfig = DecodeConfig(),
-    @SerialName("active_sessions") val activeSessions: Int = 0,
-    @SerialName("live_entities") val liveEntities: Int = 0,
-    @SerialName("data_dir") val dataDir: String? = null,
-    @SerialName("user_dir") val userDir: String? = null,
-    @SerialName("models_dir") val modelsDir: String? = null,
-)
+data class RuntimeStatus(val stats: EngineStats = EngineStats())
 
-/** Ultra-fast allocation-minimal JSON encoders for hot-path keystrokes. */
 object KeyActionJson {
     const val BACKSPACE = """{"type":"backspace"}"""
     const val SPACE = """{"type":"space"}"""
@@ -128,17 +90,19 @@ object KeyActionJson {
     const val PAGE_PREV = """{"type":"page_prev"}"""
 
     fun charOf(ch: Char): String {
-        val escaped = when (ch) {
-            '\\' -> "\\\\"
-            '"' -> "\\\""
-            '\n' -> "\\n"
-            '\r' -> "\\r"
-            '\t' -> "\\t"
+        val esc = when {
+            ch == '\\' -> "\\\\"
+            ch == '"' -> "\\\""
+            ch == '\b' -> "\\b"
+            ch == '\u000C' -> "\\f"
+            ch == '\n' -> "\\n"
+            ch == '\r' -> "\\r"
+            ch == '\t' -> "\\t"
+            ch.code < 0x20 -> String.format(java.util.Locale.US, "\\u%04x", ch.code)
             else -> ch.toString()
         }
-        return """{"type":"char","ch":"$escaped"}"""
+        return """{"type":"char","ch":"$esc"}"""
     }
 
-    fun selectCandidate(oneBasedIndex: Int): String =
-        """{"type":"select_candidate","index":$oneBasedIndex}"""
+    fun selectCandidate(oneBasedIndex: Int): String = """{"type":"select_candidate","index":$oneBasedIndex}"""
 }

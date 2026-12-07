@@ -1,10 +1,10 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
 
-let packageFile = #filePath
-let packageDir = packageFile.split(separator: "/", omittingEmptySubsequences: false).dropLast()
-let repoRoot = "/" + packageDir.dropLast(2).joined(separator: "/")
-let rustReleaseDir = "\(repoRoot)/target/release"
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let repoRoot = packageDir.deletingLastPathComponent().deletingLastPathComponent()
+let rustReleaseDir = repoRoot.appendingPathComponent("target/release").path
 
 let package = Package(
     name: "tiger-mixed-ime",

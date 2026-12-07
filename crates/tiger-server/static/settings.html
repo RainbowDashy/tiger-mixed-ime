@@ -3,567 +3,178 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';" />
   <title>tiger-mixed-ime 设置</title>
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f6f7f9;
-      --surface: #ffffff;
-      --surface-subtle: #f1f3f5;
-      --border: #e2e6ea;
-      --text: #181c20;
-      --text-muted: #5c6570;
-      --accent: #1d5b86;
-      --accent-hover: #16486b;
-      --accent-soft: #e9f2f8;
-      --ok-fg: #0f6b48;
-      --ok-bg: #e7f6ef;
-      --warn-fg: #9a5b08;
-      --warn-bg: #fdf4e3;
-      --danger: #b42318;
-      --danger-soft: #fef3f2;
-      --radius: 10px;
+      --bg: #f6f4ef; --surface: #ffffff; --surface-subtle: #efece4; --border: #dfdbd0; --border-strong: #c9c3b4;
+      --text: #18181b; --text-muted: #5f5c54; --accent: #1d5b86; --accent-hover: #164769; --accent-soft: #e8f0f6; --on-accent: #ffffff;
+      --seal: #b43b2a; --on-seal: #ffffff;
+      --ok-fg: #0e6946; --ok-bg: #e5f4ed; --warn-fg: #8f5206; --warn-bg: #fbf1df;
+      --danger: #b42318; --danger-soft: #fef2f1; --radius-lg: 14px; --radius: 10px; --radius-sm: 6px;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
     }
-
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #111317;
-        --surface: #181b20;
-        --surface-subtle: #20242b;
-        --border: #2a3038;
-        --text: #edf0f3;
-        --text-muted: #98a2ae;
-        --accent: #5ba4d6;
-        --accent-hover: #76b6e2;
-        --accent-soft: #1b2a36;
-        --ok-fg: #4ad09b;
-        --ok-bg: #142c23;
-        --warn-fg: #f0b254;
-        --warn-bg: #2c2414;
-        --danger: #f97066;
-        --danger-soft: #2e1817;
+        --bg: #111317; --surface: #181b20; --surface-subtle: #20242c; --border: #262a33; --border-strong: #363c48;
+        --text: #eceef2; --text-muted: #969da8; --accent: #63a7d8; --accent-hover: #7eb8e2; --accent-soft: #1a2835; --on-accent: #0b1219;
+        --seal: #e57361; --on-seal: #1a0906;
+        --ok-fg: #4cd09b; --ok-bg: #132b22; --warn-fg: #efb357; --warn-bg: #2b2314;
+        --danger: #f97066; --danger-soft: #2d1817;
       }
     }
-
     * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      -webkit-font-smoothing: antialiased;
-      padding: max(16px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
+    html { font-synthesis: none; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 var(--sans); font-synthesis: none; -webkit-font-smoothing: antialiased; padding: max(16px, env(safe-area-inset-top)) 16px max(36px, env(safe-area-inset-bottom)); }
+    .shell { max-width: 760px; margin: 0 auto; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    .brand { display: flex; align-items: center; gap: 11px; }
+    .brand-mark { width: 34px; height: 34px; border-radius: 7px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 16px; display: grid; place-items: center; flex-shrink: 0; }
+    h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+    .subtitle { margin: 1px 0 0; font-size: 12.5px; color: var(--text-muted); }
+    .status-pill { font-size: 12px; font-weight: 500; white-space: nowrap; padding: 4px 10px; border-radius: 999px; background: var(--ok-bg); color: var(--ok-fg); }
+    .status-pill.err { background: var(--danger-soft); color: var(--danger); }
+    .tabs { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
+    .tab { appearance: none; border: 0; background: transparent; color: var(--text-muted); font: inherit; font-weight: 500; padding: 10px 14px; min-height: 44px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+    .tab:focus-visible { outline-offset: -2px; }
+    .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 500; outline-offset: -2px; }
+    .panel[hidden] { display: none; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); margin-bottom: 14px; overflow: hidden; }
+    .card-head { padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .card-title { margin: 0; font-size: 14px; font-weight: 600; }
+    .card-body { padding: 2px 16px 6px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+    label.row { cursor: pointer; }
+    .row:last-child { border-bottom: 0; }
+    .row-stack { display: block; padding: 10px 0; }
+    .row-info { min-width: 0; }
+    .row-label { font-weight: 500; display: block; }
+    .row-desc { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; display: block; word-break: break-word; }
+    select, input[type="text"], input[type="number"] { font: inherit; font-size: 16px; color: var(--text); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; min-height: 44px; font-variant-numeric: tabular-nums; }
+    input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; margin: 0; }
+    .btn { appearance: none; font: inherit; font-weight: 500; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 8px 14px; min-height: 44px; min-width: 44px; cursor: pointer; transition: background-color 0.14s ease, border-color 0.14s ease; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .btn-danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+    .btn-danger.armed { background: var(--danger-soft); }
+    @media (hover: hover) and (pointer: fine) {
+      .btn:hover:not(:disabled) { background: var(--surface-subtle); border-color: var(--border-strong); }
+      .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+      .btn-danger:hover:not(:disabled) { background: var(--danger-soft); }
     }
-
-    .shell {
-      max-width: 760px;
-      margin: 0 auto;
-    }
-
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 18px;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .brand-mark {
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      background: var(--accent);
-      color: #fff;
-      font-weight: 700;
-      font-size: 16px;
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
-    }
-
-    h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-
-    .subtitle {
-      margin: 1px 0 0;
-      font-size: 12.5px;
-      color: var(--text-muted);
-    }
-
-    .status-pill {
-      font-size: 12px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--ok-bg);
-      color: var(--ok-fg);
-      font-weight: 500;
-      white-space: nowrap;
-    }
-
-    .tabs {
-      display: flex;
-      gap: 6px;
-      border-bottom: 1px solid var(--border);
-      margin-bottom: 18px;
-      overflow-x: auto;
-    }
-
-    .tab {
-      appearance: none;
-      border: 0;
-      background: transparent;
-      color: var(--text-muted);
-      font: inherit;
-      font-weight: 500;
-      padding: 10px 14px;
-      min-height: 44px;
-      cursor: pointer;
-      border-bottom: 2px solid transparent;
-      white-space: nowrap;
-    }
-
-    .tab[aria-selected="true"] {
-      color: var(--accent);
-      border-bottom-color: var(--accent);
-    }
-
-    .panel {
-      display: none;
-    }
-
-    .panel.active {
-      display: block;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      margin-bottom: 14px;
-      overflow: hidden;
-    }
-
-    .card-head {
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .card-title {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 600;
-    }
-
-    .card-body {
-      padding: 4px 16px 8px;
-    }
-
-    .row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 12px 0;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .row:last-child {
-      border-bottom: 0;
-    }
-
-    .row-info {
-      min-width: 0;
-    }
-
-    .row-label {
-      font-weight: 500;
-      display: block;
-    }
-
-    .row-desc {
-      font-size: 12.5px;
-      color: var(--text-muted);
-      margin-top: 2px;
-      word-break: break-word;
-    }
-
-    select, input[type="text"], input[type="number"] {
-      font: inherit;
-      font-size: 16px;
-      color: var(--text);
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 7px 10px;
-      min-height: 38px;
-    }
-
-    input[type="checkbox"] {
-      width: 20px;
-      height: 20px;
-      accent-color: var(--accent);
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-
-    .btn {
-      appearance: none;
-      font: inherit;
-      font-weight: 500;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      padding: 8px 14px;
-      min-height: 38px;
-      cursor: pointer;
-    }
-
-    .btn:hover {
-      background: var(--surface-subtle);
-    }
-
-    .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-
-    .btn-primary:hover {
-      background: var(--accent-hover);
-    }
-
-    .btn-danger {
-      color: var(--danger);
-      border-color: var(--danger);
-      background: transparent;
-    }
-
-    .btn-danger:hover {
-      background: var(--danger-soft);
-    }
-
-    .btn-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      padding: 12px 0;
-    }
-
-    .badge {
-      display: inline-block;
-      font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      padding: 2px 8px;
-      border-radius: 6px;
-      background: var(--surface-subtle);
-      color: var(--text);
-    }
-
-    .badge.ok {
-      background: var(--ok-bg);
-      color: var(--ok-fg);
-    }
-
-    .badge.warn {
-      background: var(--warn-bg);
-      color: var(--warn-fg);
-    }
-
-    .path-code {
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 12.5px;
-      background: var(--surface-subtle);
-      padding: 6px 10px;
-      border-radius: 6px;
-      display: block;
-      margin-top: 6px;
-      word-break: break-all;
-    }
-
-    .phrase-form {
-      display: grid;
-      grid-template-columns: 110px 1fr 120px auto;
-      gap: 8px;
-      padding: 12px 0;
-    }
-
-    @media (max-width: 640px) {
-      .phrase-form {
-        grid-template-columns: 1fr;
-      }
-      header {
-        flex-direction: column;
-        align-items: flex-start;
-      }
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 13.5px;
-    }
-
-    th, td {
-      text-align: left;
-      padding: 9px 6px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    th {
-      color: var(--text-muted);
-      font-weight: 500;
-      font-size: 12.5px;
-    }
-
-    .empty {
-      color: var(--text-muted);
-      padding: 14px 0;
-      font-size: 13px;
-    }
-
-    .toast {
-      position: fixed;
-      right: 18px;
-      bottom: max(18px, env(safe-area-inset-bottom));
-      background: var(--text);
-      color: var(--bg);
-      padding: 9px 14px;
-      border-radius: 8px;
-      font-size: 13px;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.16s ease;
-      max-width: 320px;
-    }
-
-    .toast.show {
-      opacity: 1;
-    }
+    .btn-sm { padding: 6px 12px; font-size: 13px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .badge, code, td, .num, .row-desc, .subtitle, .status-pill, #habitsSummary { font-variant-numeric: tabular-nums; }
+    .badge { display: inline-block; font: 12px/1.4 var(--mono); padding: 2px 8px; border-radius: 6px; background: var(--surface-subtle); color: var(--text); }
+    .badge.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .path-code { font: 12.5px/1.45 var(--mono); background: var(--surface-subtle); padding: 6px 10px; border-radius: 6px; display: block; margin-top: 6px; word-break: break-all; }
+    .phrase-form { display: grid; grid-template-columns: 116px 1fr 124px auto; gap: 8px; padding: 10px 0; }
+    @media (max-width: 640px) { .phrase-form { grid-template-columns: 1fr; } header { flex-direction: column; align-items: flex-start; } }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    tr:last-child td { border-bottom: 0; }
+    th { color: var(--text-muted); font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+    code { font-family: var(--mono); font-size: 12.5px; }
+    .empty { color: var(--text-muted); padding: 14px 0; font-size: 13px; }
+    .toast { position: fixed; right: 18px; bottom: max(18px, env(safe-area-inset-bottom)); background: var(--text); color: var(--bg); padding: 9px 14px; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.16s cubic-bezier(0.22, 1, 0.36, 1); max-width: 320px; }
+    .toast.show { opacity: 1; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
   </style>
 </head>
 <body>
   <div class="shell">
     <header>
       <div class="brand">
-        <div class="brand-mark">虎</div>
-        <div>
-          <h1>tiger-mixed-ime</h1>
-          <p class="subtitle">虎码整句 + 英文混输 · 实时生效于全部输入窗口</p>
-        </div>
+        <div class="brand-mark" aria-hidden="true">虎</div>
+        <div><h1>tiger-mixed-ime</h1><p class="subtitle">虎码二三四码整句 + 英文免切混输 · 全局引擎设置</p></div>
       </div>
       <span class="status-pill" id="connPill">已连接</span>
     </header>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab" role="tab" aria-selected="true" data-tab="prefs">偏好设置</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="models">模型与状态</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="userdata">短语与习惯</button>
-    </nav>
+    <div class="tabs" role="tablist" aria-label="引擎设置分区">
+      <button class="tab" role="tab" id="tabbtn-input" aria-selected="true" aria-controls="panel-input" tabindex="0" type="button">输入与模型</button>
+      <button class="tab" role="tab" id="tabbtn-lexicon" aria-selected="false" aria-controls="panel-lexicon" tabindex="-1" type="button">词库与自定义短语</button>
+      <button class="tab" role="tab" id="tabbtn-habits" aria-selected="false" aria-controls="panel-habits" tabindex="-1" type="button">习惯记忆与同步</button>
+    </div>
 
-    <!-- Tab 1: Preferences -->
-    <section class="panel active" id="tab-prefs">
+    <section class="panel" role="tabpanel" id="panel-input" aria-labelledby="tabbtn-input">
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">输入行为</h2>
-          <button class="btn" id="btnResetConfig" type="button">恢复默认</button>
-        </div>
+        <div class="card-head"><h2 class="card-title">输入行为</h2><button class="btn btn-sm" id="btnResetConfig" type="button">恢复默认</button></div>
         <div class="card-body">
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgStem2">二码整句</label>
-              <div class="row-desc">句中一简字可用二码输入（我=tu、的=un）。</div>
-            </div>
-            <input type="checkbox" id="cfgStem2" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgPangu">中英文自动空格</label>
-            </div>
-            <input type="checkbox" id="cfgPangu" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgPunct">智能中文标点</label>
-              <div class="row-desc">自动配对引号，豁免小数点（3.14）、时间（12:30）与网址。</div>
-            </div>
-            <input type="checkbox" id="cfgPunct" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgLearning">词频与习惯学习</label>
-              <div class="row-desc">记录选重、分号锁词与退格纠偏。</div>
-            </div>
-            <input type="checkbox" id="cfgLearning" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgTraditional">繁体输出</label>
-            </div>
-            <input type="checkbox" id="cfgTraditional" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgPageSize">每页候选数</label>
-            </div>
-            <input type="number" id="cfgPageSize" min="5" max="9" step="1" style="width:84px" />
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="cfgFreeze">长句锁字键数</label>
-              <div class="row-desc">光标前超过该键数的前缀不再跳变。</div>
-            </div>
-            <input type="number" id="cfgFreeze" min="4" max="16" step="1" style="width:84px" />
-          </div>
+          <label class="row" for="cfgStem2"><span class="row-info"><span class="row-label">二码整句 (Stem2)</span><span class="row-desc">句中一简字可用二码输入（我=tu、的=un、是=ot）。</span></span><input type="checkbox" id="cfgStem2" /></label>
+          <label class="row" for="cfgPangu"><span class="row-info"><span class="row-label">中英文自动空格</span></span><input type="checkbox" id="cfgPangu" /></label>
+          <label class="row" for="cfgPunct"><span class="row-info"><span class="row-label">智能中文标点</span><span class="row-desc">自动配对弯引号，豁免小数点（3.14）、时间（12:30）与网址。</span></span><input type="checkbox" id="cfgPunct" /></label>
+          <label class="row" for="cfgLearning"><span class="row-info"><span class="row-label">词频与习惯学习</span><span class="row-desc">仅在显式选重、分号锁词或退格纠偏时更新权重。</span></span><input type="checkbox" id="cfgLearning" /></label>
+          <label class="row" for="cfgTraditional"><span class="row-info"><span class="row-label">繁体输出</span></span><input type="checkbox" id="cfgTraditional" /></label>
+          <label class="row" for="cfgPageSize"><span class="row-info"><span class="row-label">每页候选数 (5–9)</span></span><input type="number" id="cfgPageSize" min="5" max="9" step="1" style="width:88px" /></label>
+          <label class="row" for="cfgFreeze"><span class="row-info"><span class="row-label">长句冻结窗键数 (4–16)</span><span class="row-desc">光标前超过该键数的一致前缀固定不跳变。</span></span><input type="number" id="cfgFreeze" min="4" max="16" step="1" style="width:88px" /></label>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">扩展词库</h2>
-          <span class="badge" id="packsCountBadge">0</span>
-        </div>
-        <div class="card-body" id="packsList">
-          <div class="empty">加载中…</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Tab 2: Models & Engine Status -->
-    <section class="panel" id="tab-models">
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">词库与模型</h2>
-          <button class="btn btn-primary" id="btnReloadEngine" type="button">重新加载</button>
-        </div>
+        <div class="card-head"><h2 class="card-title">语言模型与运行状态</h2><button class="btn btn-primary btn-sm" id="btnReloadEngine" type="button">重新加载</button></div>
         <div class="card-body">
-          <div class="row">
-            <div class="row-info">
-              <span class="row-label">基础词库</span>
-              <div class="row-desc" id="statBaseDesc">加载中…</div>
-            </div>
-            <span class="badge ok">内置</span>
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <span class="row-label">五阶语言模型</span>
-            </div>
-            <span class="badge" id="statFivegramBadge">--</span>
-          </div>
-
-          <div class="row">
-            <div class="row-info">
-              <span class="row-label">神经重排模型</span>
-            </div>
-            <span class="badge" id="statNeuralBadge">--</span>
-          </div>
-
-          <div class="row" id="activeSessionsRow">
-            <div class="row-info">
-              <span class="row-label">活跃会话</span>
-            </div>
-            <span class="badge" id="statSessions">0</span>
-          </div>
+          <div class="row"><div class="row-info"><span class="row-label">核心词典</span><span class="row-desc" id="statBaseDesc">加载中…</span></div><span class="badge ok">内置</span></div>
+          <div class="row"><span class="row-label">五阶语言模型</span><span class="badge" id="statFivegramBadge">--</span></div>
+          <div class="row"><span class="row-label">神经重排模型</span><span class="badge" id="statNeuralBadge">--</span></div>
+          <div class="row" id="activeSessionsRow"><span class="row-label">活跃会话</span><span class="badge" id="statSessions">0</span></div>
         </div>
       </div>
 
       <div class="card" id="desktopPathsCard">
-        <div class="card-head">
-          <h2 class="card-title">本地目录</h2>
-        </div>
+        <div class="card-head"><h2 class="card-title">本地目录</h2></div>
         <div class="card-body">
-          <div class="row" style="display:block">
-            <span class="row-label">模型目录（<code>.bin</code> / <code>.tgrnn</code>）</span>
-            <code class="path-code" id="pathModels">--</code>
-          </div>
-          <div class="row" style="display:block">
-            <span class="row-label">用户数据目录</span>
-            <code class="path-code" id="pathUser">--</code>
-          </div>
-          <div class="row" style="display:block">
-            <span class="row-label">只读词库目录</span>
-            <code class="path-code" id="pathData">--</code>
-          </div>
+          <div class="row row-stack"><span class="row-label">模型目录（<code>.bin</code> / <code>.tgrnn</code>）</span><code class="path-code" id="pathModels">--</code></div>
+          <div class="row row-stack"><span class="row-label">用户数据目录</span><code class="path-code" id="pathUser">--</code></div>
+          <div class="row row-stack"><span class="row-label">只读词库目录</span><code class="path-code" id="pathData">--</code></div>
         </div>
       </div>
     </section>
 
-    <!-- Tab 3: Custom Phrases & User Habits -->
-    <section class="panel" id="tab-userdata">
+    <section class="panel" role="tabpanel" id="panel-lexicon" aria-labelledby="tabbtn-lexicon" hidden>
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">自定义短语</h2>
-        </div>
+        <div class="card-head"><h2 class="card-title">扩展词库</h2><span class="badge" id="packsCountBadge">0</span></div>
+        <div class="card-body" id="packsList"><div class="empty">加载中…</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">自定义短语</h2></div>
         <div class="card-body">
           <form class="phrase-form" id="phraseForm">
-            <input type="text" id="phraseCode" placeholder="编码 如 /mail" required />
-            <input type="text" id="phraseContent" placeholder="上屏内容（支持 {DATE_ISO} 等宏）" required />
-            <input type="text" id="phraseComment" placeholder="备注（可选）" />
+            <input type="text" id="phraseCode" placeholder="编码 如 /mail" aria-label="短语触发编码" required />
+            <input type="text" id="phraseContent" placeholder="内容（支持 {DATE_ISO} 宏）" aria-label="短语上屏内容" required />
+            <input type="text" id="phraseComment" placeholder="备注（可选）" aria-label="短语备注" />
             <button class="btn btn-primary" type="submit">添加</button>
           </form>
-          <div id="phraseList"></div>
+          <div class="table-wrap" id="phraseList"></div>
         </div>
       </div>
+    </section>
 
+    <section class="panel" role="tabpanel" id="panel-habits" aria-labelledby="tabbtn-habits" hidden>
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">备份与清理</h2>
-        </div>
+        <div class="card-head"><h2 class="card-title">同步备份与清理</h2></div>
         <div class="card-body">
-          <div class="row">
-            <div class="row-info">
-              <div class="row-desc" id="habitsSummary">加载中…</div>
-            </div>
-          </div>
+          <div class="row"><span class="row-desc" id="habitsSummary">加载中…</span></div>
           <div class="btn-row">
-            <button class="btn" id="btnExportSync" type="button">导出备份</button>
+            <button class="btn" id="btnExportSync" type="button">导出 .tigersync</button>
             <button class="btn" id="btnImportSync" type="button">导入备份</button>
             <input type="file" id="importFileInput" accept=".json,.tigersync" hidden />
-            <button class="btn btn-danger" id="btnClearHabits" type="button">清空习惯</button>
+            <button class="btn btn-danger" id="btnClearHabits" type="button">清空全部习惯</button>
           </div>
         </div>
       </div>
-
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">已学习编码习惯</h2>
-          <span class="badge" id="habitsCountBadge">0 条</span>
-        </div>
-        <div class="card-body" id="habitsList">
-          <div class="empty">加载中…</div>
-        </div>
+        <div class="card-head"><h2 class="card-title">已学习编码习惯</h2><span class="badge" id="habitsCountBadge">0 条</span></div>
+        <div class="card-body"><div class="table-wrap" id="habitsList"><div class="empty">加载中…</div></div></div>
       </div>
-
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">生字拆法本</h2>
-          <span class="badge" id="lookupCountBadge">0 字</span>
-        </div>
-        <div class="card-body" id="lookupList">
-          <div class="empty">加载中…</div>
-        </div>
+        <div class="card-head"><h2 class="card-title">生字拆法本</h2><span class="badge" id="lookupCountBadge">0 字</span></div>
+        <div class="card-body"><div class="table-wrap" id="lookupList"><div class="empty">加载中…</div></div></div>
       </div>
     </section>
   </div>
@@ -571,10 +182,16 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
-    // Cross-platform transport adapter:
-    // - Android WebView / macOS WKWebView can inject `window.TigerBridge.request(method, path, bodyJson)`
-    //   so this exact Settings UI runs in-process with zero open TCP ports.
-    // - Windows / Linux daemon serves this page over 127.0.0.1 and uses standard fetch().
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const BOOL_CFGS = [
+      ["cfgStem2", "enable_1jian_stem2"],
+      ["cfgPangu", "pangu_spacing"],
+      ["cfgPunct", "smart_punctuation"],
+      ["cfgLearning", "enable_user_learning"],
+      ["cfgTraditional", "traditional_output"],
+    ];
+
     async function apiCall(method, path, payload) {
       const bodyStr = payload !== undefined ? JSON.stringify(payload) : "";
       if (window.TigerBridge && typeof window.TigerBridge.request === "function") {
@@ -583,385 +200,250 @@
         if (parsed && parsed.error) throw new Error(parsed.error);
         return parsed;
       }
-      const opts = { method, headers: {} };
-      if (payload !== undefined) {
-        opts.headers["Content-Type"] = "application/json";
-        opts.body = bodyStr;
-      }
+      const opts = { method, headers: payload !== undefined ? { "Content-Type": "application/json" } : {} };
+      if (payload !== undefined) opts.body = bodyStr;
       const res = await fetch(path, opts);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
 
-    let currentConfig = null;
-    let toastTimer = null;
-
+    let currentConfig = null, toastTimer = null, clearArmedTimer = null;
     function showToast(msg) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.classList.add("show");
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+      const el = $("toast");
+      el.textContent = msg; el.classList.add("show");
+      clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
     }
 
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[c]));
+    const tabBtns = Array.from(document.querySelectorAll('[role="tab"]'));
+    function activateTab(nextBtn, moveFocus = false) {
+      for (const btn of tabBtns) {
+        const active = btn === nextBtn;
+        btn.setAttribute("aria-selected", String(active));
+        btn.tabIndex = active ? 0 : -1;
+        $(btn.getAttribute("aria-controls")).hidden = !active;
+      }
+      if (moveFocus) nextBtn.focus();
     }
-
-    // Tab switching
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const target = btn.dataset.tab;
-        document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b === btn)));
-        document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === `tab-${target}`));
+    tabBtns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => activateTab(btn));
+      btn.addEventListener("keydown", (e) => {
+        const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+        if (step) { e.preventDefault(); activateTab(tabBtns[(idx + step + tabBtns.length) % tabBtns.length], true); }
+        else if (e.key === "Home" || e.key === "End") { e.preventDefault(); activateTab(tabBtns[e.key === "Home" ? 0 : tabBtns.length - 1], true); }
       });
     });
 
+    const renderTable = (el, emptyText, headers, rows) => {
+      el.innerHTML = rows.length
+        ? `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`
+        : `<div class="empty">${emptyText}</div>`;
+    };
+
     function renderConfig(cfg) {
       currentConfig = cfg;
-      document.getElementById("cfgStem2").checked = Boolean(cfg.enable_1jian_stem2);
-      document.getElementById("cfgPangu").checked = Boolean(cfg.pangu_spacing);
-      document.getElementById("cfgPunct").checked = Boolean(cfg.smart_punctuation);
-      document.getElementById("cfgLearning").checked = Boolean(cfg.enable_user_learning);
-      document.getElementById("cfgTraditional").checked = Boolean(cfg.traditional_output);
-      document.getElementById("cfgPageSize").value = cfg.page_size ?? 8;
-      document.getElementById("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
+      for (const [id, key] of BOOL_CFGS) $(id).checked = Boolean(cfg[key]);
+      $("cfgPageSize").value = cfg.page_size ?? 8;
+      $("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
     }
 
     function renderStatus(status) {
       const s = status.stats;
-      document.getElementById("statBaseDesc").textContent =
+      $("statBaseDesc").textContent =
         `虎码 ${s.tiger_char_count.toLocaleString()} 字 (${s.tiger_code_entries.toLocaleString()} 码) · 英文 ${s.en_word_count.toLocaleString()} 词 · 词组 ${s.zh_phrase_count.toLocaleString()}`;
-
-      const fgBadge = document.getElementById("statFivegramBadge");
-      if (s.has_fivegram) {
-        fgBadge.textContent = s.fivegram_model || "已激活";
-        fgBadge.className = "badge ok";
-      } else {
-        fgBadge.textContent = "未挂载 (3-gram)";
-        fgBadge.className = "badge warn";
+      for (const [id, on, name, off] of [
+        ["statFivegramBadge", s.has_fivegram, s.fivegram_model, "未挂载 (3-gram)"],
+        ["statNeuralBadge", s.has_neural, s.neural_model, "未挂载"],
+      ]) {
+        const el = $(id); el.textContent = on ? (name || "已激活") : off; el.className = on ? "badge ok" : "badge warn";
       }
-
-      const nnBadge = document.getElementById("statNeuralBadge");
-      if (s.has_neural) {
-        nnBadge.textContent = s.neural_model || "已激活";
-        nnBadge.className = "badge ok";
-      } else {
-        nnBadge.textContent = "未挂载";
-        nnBadge.className = "badge warn";
-      }
-
-      document.getElementById("statSessions").textContent = String(status.active_sessions ?? 0);
-      document.getElementById("pathModels").textContent = status.models_dir || "--";
-      document.getElementById("pathUser").textContent = status.user_dir || status.data_dir || "--";
-      document.getElementById("pathData").textContent = status.data_dir || "--";
+      $("statSessions").textContent = String(status.active_sessions ?? 0);
+      $("pathModels").textContent = status.models_dir || "--";
+      $("pathUser").textContent = status.user_dir || status.data_dir || "--";
+      $("pathData").textContent = status.data_dir || "--";
       if (status.default_config) renderConfig(status.default_config);
     }
 
     function renderPacks(packs) {
       const list = Array.isArray(packs) ? packs : [];
-      const enabledCount = list.filter(p => p.enabled).length;
-      const badge = document.getElementById("packsCountBadge");
+      const enabledCount = list.filter((p) => p.enabled).length;
+      const badge = $("packsCountBadge");
       badge.textContent = list.length ? `已启用 ${enabledCount} / ${list.length}` : "无扩展词库";
       badge.className = enabledCount > 0 ? "badge ok" : "badge";
-
-      const container = document.getElementById("packsList");
-      if (!list.length) {
-        container.innerHTML = '<div class="empty">暂无扩展词库</div>';
-        return;
-      }
-
-      container.innerHTML = list.map(pack => {
-        const inputId = escapeHtml(`pack-toggle-${encodeURIComponent(pack.id)}`);
-        const counts = `英文 ${Number(pack.en_word_count || 0).toLocaleString()} 词 · 中文词组 ${Number(pack.zh_phrase_count || 0).toLocaleString()} 条`;
-        const ver = pack.version ? ` <span class="badge">v${escapeHtml(pack.version)}</span>` : "";
-        const desc = pack.description ? `${escapeHtml(pack.description)} · ${counts}` : counts;
-        return `
-          <div class="row">
-            <div class="row-info">
-              <label class="row-label" for="${inputId}">${escapeHtml(pack.name || pack.id)}${ver}</label>
-              <div class="row-desc">${desc}</div>
-            </div>
-            <input type="checkbox" id="${inputId}" data-pack-id="${escapeHtml(pack.id)}" ${pack.enabled ? "checked" : ""} />
-          </div>`;
+      const box = $("packsList");
+      if (!list.length) { box.innerHTML = '<div class="empty">暂无扩展词库</div>'; return; }
+      box.innerHTML = list.map((p) => {
+        const inputId = esc(`pack-${encodeURIComponent(p.id)}`);
+        const counts = `英文 ${Number(p.en_word_count || 0).toLocaleString()} 词 · 词组 ${Number(p.zh_phrase_count || 0).toLocaleString()} 条`;
+        const ver = p.version ? ` <span class="badge">v${esc(p.version)}</span>` : "";
+        return `<label class="row" for="${inputId}"><span class="row-info"><span class="row-label">${esc(p.name || p.id)}${ver}</span><span class="row-desc">${p.description ? `${esc(p.description)} · ${counts}` : counts}</span></span><input type="checkbox" id="${inputId}" data-pack-id="${esc(p.id)}" ${p.enabled ? "checked" : ""} /></label>`;
       }).join("");
-
-      container.querySelectorAll("[data-pack-id]").forEach(chk => {
-        chk.addEventListener("change", async () => {
-          const id = chk.dataset.packId;
-          const enabled = chk.checked;
-          chk.disabled = true;
-          try {
-            const res = await apiCall("POST", "/api/packs/toggle", { id, enabled });
-            if (currentConfig && Array.isArray(res.enabled_packs)) {
-              currentConfig = { ...currentConfig, enabled_packs: res.enabled_packs };
-            }
-            renderPacks(res.packs || []);
-            showToast(enabled ? `已启用词库「${id}」` : `已关闭词库「${id}」`);
-          } catch (err) {
-            chk.checked = !enabled;
-            chk.disabled = false;
-            showToast(`切换词库失败: ${err.message}`);
-          }
-        });
-      });
     }
 
     function renderUserStore(store) {
-      const phrases = store.custom_phrases || [];
-      const habits = store.top_habits || [];
-      const notebook = store.recent_lookups || [];
-      const habitTotal = store.habit_count ?? habits.length;
-      const notebookTotal = store.notebook_count ?? notebook.length;
-      document.getElementById("habitsSummary").textContent =
-        `自定义短语 ${phrases.length} 条 · 自学习习惯 ${habitTotal} 条 · 生字拆法本 ${notebookTotal} 字`;
-      document.getElementById("habitsCountBadge").textContent = `${habitTotal} 条`;
-      document.getElementById("lookupCountBadge").textContent = `${notebookTotal} 字`;
-
-      const container = document.getElementById("phraseList");
-      if (!phrases.length) {
-        container.innerHTML = '<div class="empty">暂无自定义短语</div>';
-      } else {
-        container.innerHTML = `<table>
-          <thead><tr><th>编码</th><th>内容</th><th>备注</th><th style="width:68px"></th></tr></thead>
-          <tbody>${phrases.map(p => `
-            <tr>
-              <td><code>${escapeHtml(p.code)}</code></td>
-              <td>${escapeHtml(p.content)}</td>
-              <td>${escapeHtml(p.comment || "")}</td>
-              <td><button class="btn btn-danger" type="button" data-del-id="${escapeHtml(p.id)}" style="padding:4px 10px;min-height:30px;font-size:12px">删除</button></td>
-            </tr>`).join("")}
-          </tbody></table>`;
-
-        container.querySelectorAll("[data-del-id]").forEach(btn => {
-          btn.addEventListener("click", async () => {
-            try {
-              const updated = await apiCall("POST", "/api/phrases/delete", { id: Number(btn.dataset.delId) });
-              renderUserStore(updated);
-              showToast("已删除短语");
-            } catch (err) {
-              showToast(`删除失败: ${err.message}`);
-            }
-          });
-        });
-      }
-
-      const habitsEl = document.getElementById("habitsList");
-      if (!habits.length) {
-        habitsEl.innerHTML = '<div class="empty">暂无习惯记录</div>';
-      } else {
-        habitsEl.innerHTML = `<table>
-          <thead><tr><th>编码</th><th>词面</th><th>上文</th><th>净加权</th><th style="width:72px"></th></tr></thead>
-          <tbody>${habits.map(h => {
-            const delta = Number(h.net_delta || 0);
-            const deltaText = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}`;
-            return `
-              <tr>
-                <td><code>${escapeHtml(h.raw_code)}</code></td>
-                <td>${escapeHtml(h.surface)}</td>
-                <td>${escapeHtml(h.context_prev || "—")}</td>
-                <td><code>${escapeHtml(deltaText)}</code></td>
-                <td><button class="btn btn-danger" type="button" data-forget-surface="${escapeHtml(h.surface)}" style="padding:4px 10px;min-height:30px;font-size:12px">忘却</button></td>
-              </tr>`;
-          }).join("")}
-          </tbody></table>`;
-
-        habitsEl.querySelectorAll("[data-forget-surface]").forEach(btn => {
-          btn.addEventListener("click", async () => {
-            const surface = btn.dataset.forgetSurface;
-            if (!surface) return;
-            btn.disabled = true;
-            try {
-              const res = await apiCall("POST", "/api/habits/forget", { query: surface });
-              if (res && res.summary) {
-                renderUserStore(res.summary);
-              } else {
-                const refreshed = await apiCall("GET", "/api/user_store");
-                renderUserStore(refreshed);
-              }
-              showToast(`已忘却「${surface}」`);
-            } catch (err) {
-              btn.disabled = false;
-              showToast(`忘却失败: ${err.message}`);
-            }
-          });
-        });
-      }
-
-      const lookupEl = document.getElementById("lookupList");
-      if (!notebook.length) {
-        lookupEl.innerHTML = '<div class="empty">暂无反查生字记录</div>';
-      } else {
-        lookupEl.innerHTML = `<table>
-          <thead><tr><th>汉字</th><th>拼音</th><th>虎码</th><th>字根拆解</th><th>次数</th></tr></thead>
-          <tbody>${notebook.map(entry => {
-            const codePair = entry.short_code && entry.short_code !== entry.full_code
-              ? `${entry.short_code} / ${entry.full_code}`
-              : (entry.full_code || entry.short_code || "—");
-            return `
-              <tr>
-                <td><strong>${escapeHtml(entry.ch)}</strong></td>
-                <td>${escapeHtml(entry.pinyin || "—")}</td>
-                <td><code>${escapeHtml(codePair)}</code></td>
-                <td>${escapeHtml(entry.root_split || "—")}</td>
-                <td>${Number(entry.lookup_count || 1)}</td>
-              </tr>`;
-          }).join("")}
-          </tbody></table>`;
-      }
+      const phrases = store.custom_phrases || [], habits = store.top_habits || [], notebook = store.recent_lookups || [];
+      const habitTotal = store.habit_count ?? habits.length, notebookTotal = store.notebook_count ?? notebook.length;
+      $("habitsSummary").textContent = `自定义短语 ${phrases.length} 条 · 已学习编码习惯 ${habitTotal} 条 · 生字拆法本 ${notebookTotal} 字`;
+      $("habitsCountBadge").textContent = `${habitTotal} 条`;
+      $("lookupCountBadge").textContent = `${notebookTotal} 字`;
+      renderTable($("phraseList"), "暂无自定义短语", ["编码", "内容", "备注", "操作"], phrases.map((p) =>
+        `<tr><td><code>${esc(p.code)}</code></td><td>${esc(p.content)}</td><td>${esc(p.comment || "—")}</td><td><button class="btn btn-danger btn-sm" type="button" data-del-id="${esc(p.id)}" aria-label="删除短语 ${esc(p.code)}">删除</button></td></tr>`
+      ));
+      renderTable($("habitsList"), "暂无习惯记录", ["编码", "词面", "上文", "净加权", "操作"], habits.map((h) => {
+        const d = Number(h.net_delta || 0);
+        return `<tr><td><code>${esc(h.raw_code)}</code></td><td>${esc(h.surface)}</td><td>${esc(h.context_prev || "—")}</td><td><code>${d >= 0 ? "+" : ""}${d.toFixed(2)}</code></td><td><button class="btn btn-danger btn-sm" type="button" data-forget-surface="${esc(h.surface)}" aria-label="忘却习惯 ${esc(h.surface)}">忘却</button></td></tr>`;
+      }));
+      renderTable($("lookupList"), "暂无反查生字记录", ["汉字", "拼音", "虎码", "字根拆解", "次数"], notebook.map((e) => {
+        const pair = e.short_code && e.short_code !== e.full_code ? `${e.short_code} / ${e.full_code}` : (e.full_code || e.short_code || "—");
+        return `<tr><td><strong>${esc(e.ch)}</strong></td><td>${esc(e.pinyin || "—")}</td><td><code>${esc(pair)}</code></td><td>${esc(e.root_split || "—")}</td><td class="num">${Number(e.lookup_count || 1)}</td></tr>`;
+      }));
     }
 
     async function saveConfigFromForm() {
       if (!currentConfig) return;
       const next = {
         ...currentConfig,
-        enable_1jian_stem2: document.getElementById("cfgStem2").checked,
-        pangu_spacing: document.getElementById("cfgPangu").checked,
-        smart_punctuation: document.getElementById("cfgPunct").checked,
-        enable_user_learning: document.getElementById("cfgLearning").checked,
-        traditional_output: document.getElementById("cfgTraditional").checked,
-        page_size: Math.min(9, Math.max(5, Number(document.getElementById("cfgPageSize").value) || 8)),
-        freeze_horizon_keys: Math.min(16, Math.max(4, Number(document.getElementById("cfgFreeze").value) || 8)),
+        page_size: Math.min(9, Math.max(5, Number($("cfgPageSize").value) || 8)),
+        freeze_horizon_keys: Math.min(16, Math.max(4, Number($("cfgFreeze").value) || 8)),
       };
-      try {
-        const saved = await apiCall("POST", "/api/config", next);
-        renderConfig(saved);
-        showToast("已保存");
-      } catch (err) {
-        showToast(`保存失败: ${err.message}`);
-      }
+      for (const [id, key] of BOOL_CFGS) next[key] = $(id).checked;
+      try { renderConfig(await apiCall("POST", "/api/config", next)); showToast("已保存"); }
+      catch (err) { showToast(`保存失败: ${err.message}`); }
     }
+    [...BOOL_CFGS.map(([id]) => id), "cfgPageSize", "cfgFreeze"].forEach((id) => $(id).addEventListener("change", saveConfigFromForm));
 
-    ["cfgStem2", "cfgPangu", "cfgPunct", "cfgLearning", "cfgTraditional", "cfgPageSize", "cfgFreeze"]
-      .forEach(id => document.getElementById(id).addEventListener("change", saveConfigFromForm));
-
-    document.getElementById("btnResetConfig").addEventListener("click", async () => {
+    $("packsList").addEventListener("change", async (e) => {
+      const chk = e.target.closest("[data-pack-id]");
+      if (!chk) return;
+      const id = chk.dataset.packId, enabled = chk.checked;
+      chk.disabled = true;
       try {
-        const saved = await apiCall("POST", "/api/config/reset", {});
-        renderConfig(saved);
+        const res = await apiCall("POST", "/api/packs/toggle", { id, enabled });
+        if (currentConfig && Array.isArray(res.enabled_packs)) currentConfig = { ...currentConfig, enabled_packs: res.enabled_packs };
+        renderPacks(res.packs || []);
+        showToast(enabled ? `已启用词库「${id}」` : `已关闭词库「${id}」`);
+      } catch (err) { chk.checked = !enabled; chk.disabled = false; showToast(`切换词库失败: ${err.message}`); }
+    });
+
+    document.addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("[data-del-id]");
+      if (delBtn) {
+        delBtn.disabled = true;
+        try { renderUserStore(await apiCall("POST", "/api/phrases/delete", { id: Number(delBtn.dataset.delId) })); showToast("已删除短语"); }
+        catch (err) { delBtn.disabled = false; showToast(`删除失败: ${err.message}`); }
+        return;
+      }
+      const forgetBtn = e.target.closest("[data-forget-surface]");
+      if (forgetBtn) {
+        const surface = forgetBtn.dataset.forgetSurface;
+        forgetBtn.disabled = true;
+        try {
+          const res = await apiCall("POST", "/api/habits/forget", { query: surface });
+          renderUserStore(res && res.summary ? res.summary : await apiCall("GET", "/api/user_store"));
+          showToast(`已忘却「${surface}」`);
+        } catch (err) { forgetBtn.disabled = false; showToast(`忘却失败: ${err.message}`); }
+      }
+    });
+
+    $("btnResetConfig").addEventListener("click", async () => {
+      try {
+        renderConfig(await apiCall("POST", "/api/config/reset", {}));
         const packs = await apiCall("GET", "/api/packs").catch(() => null);
         if (packs) renderPacks(packs);
         showToast("已恢复默认设置");
-      } catch (err) {
-        showToast(`重置失败: ${err.message}`);
-      }
+      } catch (err) { showToast(`重置失败: ${err.message}`); }
     });
 
-    document.getElementById("btnReloadEngine").addEventListener("click", async () => {
-      const btn = document.getElementById("btnReloadEngine");
-      btn.disabled = true;
-      btn.textContent = "正在重载…";
+    $("btnReloadEngine").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true; btn.textContent = "正在重载…";
       try {
-        const status = await apiCall("POST", "/api/reload", {});
-        renderStatus(status);
-        const [store, packs] = await Promise.all([
-          apiCall("GET", "/api/user_store"),
-          apiCall("GET", "/api/packs").catch(() => []),
-        ]);
-        renderUserStore(store);
-        renderPacks(packs);
-        showToast("已重新加载");
-      } catch (err) {
-        showToast(`加载失败: ${err.message}`);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "重新加载";
-      }
+        const [status, store, packs] = await Promise.all([apiCall("POST", "/api/reload", {}), apiCall("GET", "/api/user_store"), apiCall("GET", "/api/packs").catch(() => [])]);
+        renderStatus(status); renderUserStore(store); renderPacks(packs); showToast("已重新加载");
+      } catch (err) { showToast(`加载失败: ${err.message}`); }
+      finally { btn.disabled = false; btn.textContent = "重新加载"; }
     });
 
-    document.getElementById("phraseForm").addEventListener("submit", async (e) => {
+    $("phraseForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const code = document.getElementById("phraseCode").value.trim();
-      const content = document.getElementById("phraseContent").value.trim();
-      const comment = document.getElementById("phraseComment").value.trim();
+      const code = $("phraseCode").value.trim(), content = $("phraseContent").value.trim(), comment = $("phraseComment").value.trim();
       if (!code || !content) return;
       try {
-        const updated = await apiCall("POST", "/api/phrases/upsert", {
-          code, content, comment, sort_order: 1, enabled: true
-        });
-        renderUserStore(updated);
-        document.getElementById("phraseCode").value = "";
-        document.getElementById("phraseContent").value = "";
-        document.getElementById("phraseComment").value = "";
-        showToast("已添加短语");
-      } catch (err) {
-        showToast(`添加失败: ${err.message}`);
-      }
+        renderUserStore(await apiCall("POST", "/api/phrases/upsert", { code, content, comment, sort_order: 1, enabled: true }));
+        e.target.reset(); showToast("已添加短语");
+      } catch (err) { showToast(`添加失败: ${err.message}`); }
     });
 
-    document.getElementById("btnExportSync").addEventListener("click", async () => {
+    $("btnExportSync").addEventListener("click", async () => {
       try {
-        const snap = await apiCall("GET", "/api/sync/export");
-        const blob = new Blob([JSON.stringify(snap, null, 2)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `tiger-mixed-ime-backup-${new Date().toISOString().slice(0, 10)}.tigersync.json`;
-        a.click();
+        const json = JSON.stringify(await apiCall("GET", "/api/sync/export"), null, 2);
+        const filename = `tiger-mixed-ime-backup-${new Date().toISOString().slice(0, 10)}.tigersync.json`;
+        if (window.TigerBridge && typeof window.TigerBridge.saveSyncJson === "function") {
+          window.TigerBridge.saveSyncJson(filename, json);
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+        Object.assign(document.createElement("a"), { href: url, download: filename }).click();
         URL.revokeObjectURL(url);
         showToast("已导出备份文件");
-      } catch (err) {
-        showToast(`导出失败: ${err.message}`);
-      }
+      } catch (err) { showToast(`导出失败: ${err.message}`); }
     });
 
-    document.getElementById("btnImportSync").addEventListener("click", () => {
-      document.getElementById("importFileInput").click();
-    });
-
-    document.getElementById("importFileInput").addEventListener("change", async (e) => {
+    $("btnImportSync").addEventListener("click", () => $("importFileInput").click());
+    $("importFileInput").addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
       try {
-        const text = await file.text();
-        const payload = JSON.parse(text);
-        await apiCall("POST", "/api/sync/import", payload);
-        const store = await apiCall("GET", "/api/user_store");
-        renderUserStore(store);
-        showToast("备份已导入");
-      } catch (err) {
-        showToast(`导入失败: ${err.message}`);
-      } finally {
-        e.target.value = "";
-      }
+        await apiCall("POST", "/api/sync/import", JSON.parse(await file.text()));
+        renderUserStore(await apiCall("GET", "/api/user_store")); showToast("备份已导入");
+      } catch (err) { showToast(`导入失败: ${err.message}`); }
+      finally { e.target.value = ""; }
     });
 
-    document.getElementById("btnClearHabits").addEventListener("click", async () => {
-      if (!confirm("确定清空所有自学习习惯记录吗？（自定义短语将保留）")) return;
-      try {
-        const updated = await apiCall("POST", "/api/habits/clear", {
-          clear_phrases: false,
-          clear_notebook: false,
-        });
-        renderUserStore(updated);
-        showToast("已清空自学习习惯");
-      } catch (err) {
-        showToast(`清空失败: ${err.message}`);
-      }
-    });
-
-    async function boot() {
-      try {
-        const [status, store, packs] = await Promise.all([
-          apiCall("GET", "/api/status"),
-          apiCall("GET", "/api/user_store"),
-          apiCall("GET", "/api/packs").catch(() => []),
-        ]);
-        renderStatus(status);
-        renderUserStore(store);
-        renderPacks(packs);
-      } catch (err) {
-        const pill = document.getElementById("connPill");
-        pill.textContent = "未连接";
-        pill.style.background = "var(--danger-soft)";
-        pill.style.color = "var(--danger)";
-        showToast(`连接守护进程失败: ${err.message}`);
-      }
+    function resetClearArm() {
+      const btn = $("btnClearHabits");
+      delete btn.dataset.armed; btn.classList.remove("armed"); btn.textContent = "清空全部习惯";
     }
+    $("btnClearHabits").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      if (!btn.dataset.armed) {
+        btn.dataset.armed = "1"; btn.classList.add("armed"); btn.textContent = "确认清空？";
+        clearTimeout(clearArmedTimer); clearArmedTimer = setTimeout(resetClearArm, 3500);
+        return;
+      }
+      clearTimeout(clearArmedTimer); resetClearArm();
+      try { renderUserStore(await apiCall("POST", "/api/habits/clear", { clear_phrases: false, clear_notebook: false })); showToast("已清空全部习惯"); }
+      catch (err) { showToast(`清空失败: ${err.message}`); }
+    });
 
+    let bootInFlight = null;
+    async function boot() {
+      if (bootInFlight) return bootInFlight;
+      bootInFlight = (async () => {
+        try {
+          const [status, store, packs] = await Promise.all([
+            apiCall("GET", "/api/status"),
+            apiCall("GET", "/api/user_store"),
+            apiCall("GET", "/api/packs").catch(() => []),
+          ]);
+          const pill = $("connPill");
+          pill.textContent = "已连接";
+          pill.className = "status-pill";
+          renderStatus(status);
+          renderUserStore(store);
+          renderPacks(packs);
+        } catch (err) {
+          const pill = $("connPill");
+          pill.textContent = "未连接";
+          pill.className = "status-pill err";
+          showToast(`连接守护进程失败: ${err.message}`);
+        } finally {
+          bootInFlight = null;
+        }
+      })();
+      return bootInFlight;
+    }
+    window.__tigerBootSettings = boot;
     boot();
   </script>
 </body>

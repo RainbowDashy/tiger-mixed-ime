@@ -1,22 +1,36 @@
 import initWasm, { TigerWasmSandbox } from "./pkg/tiger_wasm.js";
 
 const CACHE_NAME = "tiger-mixed-ime-pages-v1";
+const NON_MUTATING_PATHS = new Set([
+  "/api/poll_refined",
+  "/api/lookup",
+  "/api/user_store",
+  "/api/sync/export",
+  "/api/packs",
+  "/api/stats",
+  "/api/config"
+]);
 
 let sandbox = null;
 let pendingRefineTimer = null;
 let refineSeq = 0;
 
-function nowSecs() {
-  return Math.floor(Date.now() / 1000);
-}
+const nowSecs = () => Math.floor(Date.now() / 1000);
+const errText = (err) => String(err && err.message ? err.message : err);
 
 async function openAssetCache() {
+  if (typeof caches === "undefined") return null;
   try {
-    if (typeof caches !== "undefined") {
-      return await caches.open(CACHE_NAME);
-    }
-  } catch (_) {}
-  return null;
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.startsWith("tiger-mixed-ime-pages-") && k !== CACHE_NAME)
+        .map((k) => caches.delete(k))
+    );
+    return await caches.open(CACHE_NAME);
+  } catch (_) {
+    return null;
+  }
 }
 
 async function fetchCachedResponse(url, cache) {
@@ -27,9 +41,7 @@ async function fetchCachedResponse(url, cache) {
     } catch (_) {}
   }
   const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
-  }
+  if (!resp.ok) throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
   if (cache) {
     try {
       await cache.put(url, resp.clone());
@@ -38,8 +50,11 @@ async function fetchCachedResponse(url, cache) {
   return resp;
 }
 
-async function fetchTextAsset(url, cache) {
-  const resp = await fetchCachedResponse(url, cache);
+const fetchTextAsset = async (url, cache) => (await fetchCachedResponse(url, cache)).text();
+
+async function fetchManifestText(url) {
+  const resp = await fetch(url, { cache: "no-cache" });
+  if (!resp.ok) throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
   return resp.text();
 }
 
@@ -64,9 +79,9 @@ async function fetchBytesWithProgress(url, cache, onBytes) {
   }
   const out = new Uint8Array(total);
   let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
   }
   return out;
 }
@@ -77,30 +92,29 @@ async function fetchChunkedModel(modelSpec, cache, onProgress) {
   if (parts.length === 0) {
     throw new Error(`Model ${modelSpec.filename || modelSpec.label} has no parts in manifest`);
   }
-
   let loadedBytes = 0;
-  const partBuffers = new Array(parts.length);
-  const concurrency = Math.min(2, parts.length);
   let nextIdx = 0;
-
-  async function workerLoop() {
-    while (true) {
+  const partBuffers = new Array(parts.length);
+  const pullNext = async () => {
+    while (nextIdx < parts.length) {
       const idx = nextIdx++;
-      if (idx >= parts.length) break;
-      const partUrl = `./assets/models/${parts[idx]}`;
-      partBuffers[idx] = await fetchBytesWithProgress(partUrl, cache, (delta) => {
-        loadedBytes += delta;
-        if (onProgress) {
-          onProgress(loadedBytes, totalBytes);
+      const partRef = String(parts[idx]);
+      const partUrl = partRef.startsWith("./") || partRef.startsWith("/")
+        ? partRef
+        : `./assets/models/${partRef}`;
+      partBuffers[idx] = await fetchBytesWithProgress(
+        partUrl,
+        cache,
+        (delta) => {
+          loadedBytes += delta;
+          if (onProgress) onProgress(loadedBytes, totalBytes);
         }
-      });
+      );
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(2, parts.length) }, pullNext));
 
-  await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
-
-  const finalLen = partBuffers.reduce((acc, b) => acc + b.byteLength, 0);
-  const merged = new Uint8Array(finalLen);
+  const merged = new Uint8Array(partBuffers.reduce((acc, b) => acc + b.byteLength, 0));
   let offset = 0;
   for (const buf of partBuffers) {
     merged.set(buf, offset);
@@ -120,9 +134,7 @@ function cancelScheduledRefine() {
 function scheduleBackgroundRefine(targetRevision) {
   cancelScheduledRefine();
   const token = refineSeq;
-  // Wait briefly after the last keystroke so rapid bursts stay at ~1-2 ms Stage-1 latency,
-  // then run Stage-2 Tiger-Qwen-BPE-8L (~60 ms with WASM SIMD128). Commit keys (Space/punct)
-  // still run Stage-2 synchronously inside /api/key_fast for 100% parity.
+  // Debounce 180 ms so rapid typing bursts stay at Stage-1 latency; commit actions run Stage-2 synchronously inside /api/key_fast.
   pendingRefineTimer = setTimeout(() => {
     pendingRefineTimer = null;
     if (token !== refineSeq || !sandbox) return;
@@ -130,22 +142,77 @@ function scheduleBackgroundRefine(targetRevision) {
     const refinedStr = sandbox.refine_pending(targetRevision, nowSecs());
     if (!refinedStr || token !== refineSeq) return;
     try {
-      const snap = JSON.parse(refinedStr);
-      snap.decode_us = Math.max(1, Math.round((performance.now() - t0) * 1000));
-      self.postMessage({ type: "refined", snapshot: snap, stage2Ms: snap.decode_us / 1000 });
-    } catch (_) {}
+      const snapshot = JSON.parse(refinedStr);
+      snapshot.decode_us = Math.max(1, Math.round((performance.now() - t0) * 1000));
+      self.postMessage({ type: "refined", snapshot, stage2Ms: snapshot.decode_us / 1000 });
+    } catch (err) {
+      console.warn("Failed to parse Stage-2 refined snapshot:", err);
+    }
   }, 180);
 }
 
-async function bootEngine(savedSyncJson) {
-  const cache = await openAssetCache();
-  self.postMessage({
-    type: "progress",
-    phase: "core",
-    label: "正在初始化 WASM 引擎与核心词库…",
-    percent: 10
-  });
+async function mountModelTier(tier, spec, fallbackLabel, fallbackFile, mountFn, cache) {
+  if (!spec) return;
+  const label = spec.label || fallbackLabel;
+  try {
+    self.postMessage({ type: "progress", phase: tier, label: `正在加载 ${label}…`, percent: 0 });
+    const bytes = await fetchChunkedModel(spec, cache, (loaded, total) => {
+      const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+      const mb = `${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+      self.postMessage({ type: "progress", phase: tier, label: `正在加载 ${label} (${mb})`, percent });
+    });
+    const statsJson = mountFn(bytes, spec.filename || fallbackFile);
+    self.postMessage({ type: "model_mounted", tier, label, stats: JSON.parse(statsJson) });
+  } catch (err) {
+    self.postMessage({ type: "model_error", tier, label, error: errText(err) });
+  }
+}
 
+function restorePersistedState(savedSyncJson, savedPhrasesJson, savedConfigJson) {
+  if (savedSyncJson && typeof savedSyncJson === "string") {
+    try {
+      sandbox.handle_api("POST", "/api/sync/import", savedSyncJson, nowSecs());
+    } catch (err) {
+      console.warn("Failed to restore saved .tigersync snapshot:", err);
+    }
+  }
+  if (savedPhrasesJson && typeof savedPhrasesJson === "string") {
+    try {
+      const phrases = JSON.parse(savedPhrasesJson);
+      if (Array.isArray(phrases)) {
+        for (const p of phrases) {
+          if (p && typeof p.code === "string" && typeof p.content === "string" && p.code.trim() && p.content.trim()) {
+            sandbox.handle_api(
+              "POST",
+              "/api/phrases/upsert",
+              JSON.stringify({
+                code: p.code,
+                content: p.content,
+                comment: typeof p.comment === "string" ? p.comment : "",
+                sort_order: Number.isFinite(Number(p.sort_order)) ? Number(p.sort_order) : 1,
+                enabled: p.enabled !== false
+              }),
+              nowSecs()
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to restore saved custom phrases:", err);
+    }
+  }
+  if (savedConfigJson && typeof savedConfigJson === "string") {
+    try {
+      sandbox.handle_api("POST", "/api/config", savedConfigJson, nowSecs());
+    } catch (err) {
+      console.warn("Failed to restore saved DecodeConfig:", err);
+    }
+  }
+}
+
+async function bootEngine(savedSyncJson, savedPhrasesJson, savedConfigJson) {
+  const cache = await openAssetCache();
+  self.postMessage({ type: "progress", phase: "core", label: "正在加载 WASM 核心词典…", percent: 10 });
   await initWasm();
 
   const [coreBytes, rootsTsv, quickSymTsv, pinyinTsv, scenariosJson, manifestText] = await Promise.all([
@@ -154,117 +221,52 @@ async function bootEngine(savedSyncJson) {
     fetchTextAsset("./assets/quick_symbols.tsv", cache),
     fetchTextAsset("./assets/pinyin_lookup.tsv", cache),
     fetchTextAsset("./assets/demo_sentences.json", cache).catch(() => "[]"),
-    fetchTextAsset("./assets/models/manifest.json", cache).catch(() => "{}")
+    fetchManifestText("./assets/models/manifest.json").catch(() => "{}")
   ]);
 
-  self.postMessage({
-    type: "progress",
-    phase: "core",
-    label: "正在编译内存词图索引…",
-    percent: 80
-  });
+  self.postMessage({ type: "progress", phase: "core", label: "正在构建双轨词图索引…", percent: 80 });
+  sandbox = new TigerWasmSandbox(coreBytes, rootsTsv, quickSymTsv, pinyinTsv, scenariosJson, nowSecs());
 
-  sandbox = new TigerWasmSandbox(
-    coreBytes,
-    rootsTsv,
-    quickSymTsv,
-    pinyinTsv,
-    scenariosJson,
-    nowSecs()
-  );
-
-  // Register optional built-in extra dictionary packs (e.g. developer pack) if bundled.
-  try {
-    const devManifest = await fetchTextAsset("./assets/packs/developer/manifest.json", cache);
+  const devManifest = await fetchTextAsset("./assets/packs/developer/manifest.json", cache).catch(() => null);
+  if (devManifest) {
     const [devEn, devZh] = await Promise.all([
       fetchTextAsset("./assets/packs/developer/en.tsv", cache).catch(() => null),
       fetchTextAsset("./assets/packs/developer/zh_phrases.tsv", cache).catch(() => null)
     ]);
-    sandbox.register_pack(devManifest, devEn ?? undefined, devZh ?? undefined);
-  } catch (_) {}
-
-  if (savedSyncJson && typeof savedSyncJson === "string") {
     try {
-      sandbox.handle_api("POST", "/api/sync/import", savedSyncJson, nowSecs());
-    } catch (_) {}
+      sandbox.register_pack(devManifest, devEn ?? undefined, devZh ?? undefined);
+    } catch (err) {
+      console.warn("Failed to register developer pack:", err);
+    }
   }
 
-  self.postMessage({
-    type: "ready",
-    stats: JSON.parse(sandbox.stats_json())
-  });
+  restorePersistedState(savedSyncJson, savedPhrasesJson, savedConfigJson);
 
-  // Background-mount TGRLM04 (37.8 MB) and Tiger-Qwen-BPE-8L (28.8 MB)
+  self.postMessage({ type: "ready", stats: JSON.parse(sandbox.stats_json()) });
+
   let manifest = {};
   try {
     manifest = JSON.parse(manifestText || "{}");
-  } catch (_) {}
-
-  if (manifest.fivegram) {
-    try {
-      const label = manifest.fivegram.label || "TGRLM04";
-      self.postMessage({
-        type: "progress",
-        phase: "fivegram",
-        label: `正在加载 ${label} 五阶模型…`,
-        percent: 0
-      });
-      const fgBytes = await fetchChunkedModel(manifest.fivegram, cache, (loaded, total) => {
-        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
-        self.postMessage({
-          type: "progress",
-          phase: "fivegram",
-          label: `正在加载 ${label} (${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)`,
-          percent: pct
-        });
-      });
-      const statsJson = sandbox.mount_fivegram(fgBytes, manifest.fivegram.filename || "tiger-fivegram-trie35m.bin");
-      self.postMessage({
-        type: "model_mounted",
-        tier: "fivegram",
-        stats: JSON.parse(statsJson)
-      });
-    } catch (err) {
-      self.postMessage({
-        type: "model_error",
-        tier: "fivegram",
-        error: String(err && err.message ? err.message : err)
-      });
-    }
+  } catch (err) {
+    console.warn("Failed to parse models manifest.json:", err);
   }
 
-  if (manifest.neural) {
-    try {
-      const label = manifest.neural.label || "Tiger-Qwen-BPE-8L";
-      self.postMessage({
-        type: "progress",
-        phase: "neural",
-        label: `正在加载 ${label} 神经重排…`,
-        percent: 0
-      });
-      const nnBytes = await fetchChunkedModel(manifest.neural, cache, (loaded, total) => {
-        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
-        self.postMessage({
-          type: "progress",
-          phase: "neural",
-          label: `正在加载 ${label} (${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)`,
-          percent: pct
-        });
-      });
-      const statsJson = sandbox.mount_neural(nnBytes, manifest.neural.filename || "tiger-qwen-bpe-8l.tgrnn");
-      self.postMessage({
-        type: "model_mounted",
-        tier: "neural",
-        stats: JSON.parse(statsJson)
-      });
-    } catch (err) {
-      self.postMessage({
-        type: "model_error",
-        tier: "neural",
-        error: String(err && err.message ? err.message : err)
-      });
-    }
-  }
+  await mountModelTier(
+    "fivegram",
+    manifest.fivegram,
+    "TGRLM04",
+    "tiger-fivegram-trie35m.bin",
+    (bytes, name) => sandbox.mount_fivegram(bytes, name),
+    cache
+  );
+  await mountModelTier(
+    "neural",
+    manifest.neural,
+    "Tiger-Qwen-BPE-8L",
+    "tiger-qwen-bpe-8l.tgrnn",
+    (bytes, name) => sandbox.mount_neural(bytes, name),
+    cache
+  );
 
   self.postMessage({ type: "models_complete" });
 }
@@ -273,51 +275,44 @@ self.onmessage = async (event) => {
   const msg = event.data || {};
   if (msg.type === "boot") {
     try {
-      await bootEngine(msg.savedSyncJson || null);
+      await bootEngine(
+        msg.savedSyncJson || null,
+        msg.savedPhrasesJson || null,
+        msg.savedConfigJson || null
+      );
     } catch (err) {
-      self.postMessage({
-        type: "boot_error",
-        error: String(err && err.message ? err.message : err)
-      });
+      self.postMessage({ type: "boot_error", error: errText(err) });
     }
     return;
   }
+  if (msg.type !== "api") return;
 
-  if (msg.type === "api") {
-    const { id, method, path, body } = msg;
-    if (!sandbox) {
-      self.postMessage({ id, ok: false, error: "WASM engine is still initializing" });
-      return;
+  const { id, method, path, body } = msg;
+  if (!sandbox) {
+    self.postMessage({ id, ok: false, error: "WASM engine is still initializing" });
+    return;
+  }
+  const cleanPath = String(path || "").trim().split("?")[0];
+  if (!NON_MUTATING_PATHS.has(cleanPath)) cancelScheduledRefine();
+
+  try {
+    const bodyStr = body === undefined ? "" : JSON.stringify(body);
+    const t0 = performance.now();
+    const rawJson = sandbox.handle_api(method || "GET", path, bodyStr, nowSecs());
+    const elapsedUs = Math.max(1, Math.round((performance.now() - t0) * 1000));
+    const data = JSON.parse(rawJson);
+
+    if (cleanPath === "/api/key" || cleanPath === "/api/key_fast" || cleanPath === "/api/config" || cleanPath === "/api/reset") {
+      if (data && typeof data === "object") data.decode_us = elapsedUs;
+    } else if (cleanPath === "/api/batch_keys" && data && data.final_snapshot) {
+      data.final_snapshot.decode_us = elapsedUs;
     }
-    if (path !== "/api/poll_refined" && path !== "/api/lookup" && path !== "/api/user_store" && path !== "/api/sync/export") {
-      cancelScheduledRefine();
+
+    self.postMessage({ id, ok: true, data });
+    if (cleanPath === "/api/key_fast" && data && data.neural_pending) {
+      scheduleBackgroundRefine(data.revision);
     }
-    try {
-      const bodyStr = body === undefined ? "" : JSON.stringify(body);
-      const t0 = performance.now();
-      const rawJson = sandbox.handle_api(method || "GET", path, bodyStr, nowSecs());
-      const elapsedUs = Math.max(1, Math.round((performance.now() - t0) * 1000));
-      const data = JSON.parse(rawJson);
-
-      if (path === "/api/key" || path === "/api/key_fast" || path === "/api/config" || path === "/api/reset") {
-        if (data && typeof data === "object") {
-          data.decode_us = elapsedUs;
-        }
-      } else if (path === "/api/batch_keys" && data && data.final_snapshot) {
-        data.final_snapshot.decode_us = elapsedUs;
-      }
-
-      self.postMessage({ id, ok: true, data });
-
-      if (path === "/api/key_fast" && data && data.neural_pending) {
-        scheduleBackgroundRefine(data.revision);
-      }
-    } catch (err) {
-      self.postMessage({
-        id,
-        ok: false,
-        error: String(err && err.message ? err.message : err)
-      });
-    }
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: errText(err) });
   }
 };
