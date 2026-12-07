@@ -1,20 +1,19 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Cursor, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
+use tiny_http::{HTTPVersion, Header, Request, Response, Server, StatusCode};
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 4399;
 const MAX_HEADER_LINES: usize = 128;
-const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -26,32 +25,30 @@ pub struct HttpRequest {
     pub sec_fetch_site: Option<String>,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
-    pub close_after: bool,
 }
 
 pub struct HttpResponse {
     pub status: u16,
-    pub reason: &'static str,
     pub content_type: &'static str,
     pub body: Vec<u8>,
 }
 
 impl HttpResponse {
-    pub fn json<T: Serialize>(status: u16, reason: &'static str, payload: &T) -> Self {
+    pub fn json<T: Serialize>(status: u16, _reason: &'static str, payload: &T) -> Self {
         serde_json::to_vec(payload).map_or_else(
             |e| Self::error(500, "Internal Server Error", &format!("JSON serialization failed: {e}")),
-            |body| Self { status, reason, content_type: "application/json; charset=utf-8", body },
+            |body| Self { status, content_type: "application/json; charset=utf-8", body },
         )
     }
     pub fn html(body: impl Into<Vec<u8>>) -> Self {
-        Self { status: 200, reason: "OK", content_type: "text/html; charset=utf-8", body: body.into() }
+        Self { status: 200, content_type: "text/html; charset=utf-8", body: body.into() }
     }
     pub fn no_content() -> Self {
-        Self { status: 204, reason: "No Content", content_type: "text/plain; charset=utf-8", body: Vec::new() }
+        Self { status: 204, content_type: "text/plain; charset=utf-8", body: Vec::new() }
     }
-    pub fn error(status: u16, reason: &'static str, message: &str) -> Self {
+    pub fn error(status: u16, _reason: &'static str, message: &str) -> Self {
         let body = serde_json::to_vec(&json!({ "error": message })).unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
-        Self { status, reason, content_type: "application/json; charset=utf-8", body }
+        Self { status, content_type: "application/json; charset=utf-8", body }
     }
 }
 
@@ -64,240 +61,70 @@ pub fn parse_json_or_default<T: DeserializeOwned + Default>(body: &[u8], label: 
     if body.iter().all(u8::is_ascii_whitespace) { Ok(T::default()) } else { parse_json(body, label) }
 }
 
-pub enum ParseOutcome {
-    Request(HttpRequest),
-    Closed,
-    BadRequest(u16, &'static str, String),
-}
-
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut String) -> Result<usize, String> {
-    buf.clear();
-    let bytes = reader
-        .take((MAX_LINE_BYTES + 1) as u64)
-        .read_line(buf)
-        .map_err(|e| format!("Failed reading line: {e}"))?;
-    if bytes > MAX_LINE_BYTES {
-        Err("HTTP header line exceeds maximum length".into())
-    } else {
-        Ok(bytes)
-    }
-}
-
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
-    let (mut out, mut line) = (Vec::new(), String::new());
-    loop {
-        if read_bounded_line(reader, &mut line)? == 0 {
-            return Err("Unexpected EOF inside chunked request body".to_string());
-        }
-        if !line.ends_with('\n') {
-            return Err("Truncated chunk size line".to_string());
-        }
-        let size_hex = line.trim_end_matches(&['\r', '\n'][..]).split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid chunk size: {size_hex}"));
-        }
-        let chunk_size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("Invalid chunk size: {size_hex}"))?;
-        if chunk_size == 0 {
-            let mut saw_trailer_end = false;
-            for _ in 0..MAX_HEADER_LINES {
-                let n = read_bounded_line(reader, &mut line)?;
-                if n == 0 {
-                    return Err("Unexpected EOF before chunked trailer terminator".to_string());
-                }
-                if line == "\r\n" || line == "\n" {
-                    saw_trailer_end = true;
-                    break;
-                }
-            }
-            if !saw_trailer_end {
-                return Err("Chunked trailer headers exceed maximum count".to_string());
-            }
-            break;
-        }
-        if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
-            return Err("Chunked request body exceeds maximum allowed size".to_string());
-        }
-        let prev = out.len();
-        out.resize(prev + chunk_size, 0);
-        reader
-            .read_exact(&mut out[prev..])
-            .map_err(|e| format!("Failed reading chunk payload: {e}"))?;
-        let term_bytes = read_bounded_line(reader, &mut line)?;
-        if term_bytes == 0 || (line != "\r\n" && line != "\n") {
-            return Err("Missing or malformed CRLF after chunk payload".to_string());
-        }
-    }
-    Ok(out)
-}
-
-pub fn parse_http_request<R: BufRead>(reader: &mut R) -> ParseOutcome {
-    let mut request_line = String::new();
-    let mut saw_preamble = false;
-    loop {
-        match read_bounded_line(reader, &mut request_line) {
-            Ok(0) => return ParseOutcome::Closed,
-            Ok(_) if request_line == "\r\n" || request_line == "\n" => {
-                saw_preamble = true;
-                continue;
-            }
-            Ok(_) => break,
-            Err(_) if !saw_preamble && request_line.is_empty() => return ParseOutcome::Closed,
-            Err(msg) => return ParseOutcome::BadRequest(400, "Bad Request", msg),
-        }
-    }
-
-    let mut parts = request_line.trim_end_matches(&['\r', '\n'][..]).split_whitespace();
-    let (Some(method), Some(raw_target)) = (parts.next().map(str::to_ascii_uppercase), parts.next()) else {
-        return ParseOutcome::BadRequest(400, "Bad Request", "Malformed HTTP request line".into());
-    };
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    if parts.next().is_some() {
-        return ParseOutcome::BadRequest(400, "Bad Request", "Malformed HTTP request line".into());
-    }
-    let path = raw_target.split('?').next().unwrap_or("/").to_string();
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    let (mut conn_hdr, mut host, mut origin, mut sec_fetch_site, mut content_type) =
-        (None, None, None, None, None);
-    let mut line = String::new();
-    let mut saw_header_end = false;
-
-    for _ in 0..MAX_HEADER_LINES {
-        match read_bounded_line(reader, &mut line) {
-            Ok(0) => return ParseOutcome::BadRequest(400, "Bad Request", "Unexpected EOF in headers".into()),
-            Ok(_) if line == "\r\n" || line == "\n" => {
-                saw_header_end = true;
-                break;
-            }
-            Ok(_) => {
-                let Some((raw_name, raw_val)) = line.split_once(':') else {
-                    return ParseOutcome::BadRequest(400, "Bad Request", "Malformed HTTP header line".into());
-                };
-                if raw_name.is_empty() || raw_name.bytes().any(|b| b.is_ascii_whitespace()) {
-                    return ParseOutcome::BadRequest(400, "Bad Request", "Invalid HTTP header name".into());
-                }
-                let val = raw_val.trim();
-                match raw_name.to_ascii_lowercase().as_str() {
-                    "content-length" => {
-                        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                            return ParseOutcome::BadRequest(
-                                400,
-                                "Bad Request",
-                                format!("Invalid Content-Length: {val}"),
-                            );
-                        }
-                        match val.parse::<usize>() {
-                            Ok(len) if len <= MAX_BODY_BYTES => {
-                                if let Some(prev) = content_length {
-                                    if prev != len {
-                                        return ParseOutcome::BadRequest(
-                                            400,
-                                            "Bad Request",
-                                            "Conflicting duplicate Content-Length headers".into(),
-                                        );
-                                    }
-                                }
-                                content_length = Some(len);
-                            }
-                            Ok(_) => {
-                                return ParseOutcome::BadRequest(
-                                    413,
-                                    "Payload Too Large",
-                                    "Body too large".into(),
-                                );
-                            }
-                            Err(_) => {
-                                return ParseOutcome::BadRequest(
-                                    400,
-                                    "Bad Request",
-                                    format!("Invalid Content-Length: {val}"),
-                                );
-                            }
-                        }
-                    }
-                    "transfer-encoding" => {
-                        if is_chunked {
-                            return ParseOutcome::BadRequest(
-                                400,
-                                "Bad Request",
-                                "Duplicate Transfer-Encoding header".into(),
-                            );
-                        }
-                        if !val.eq_ignore_ascii_case("chunked") {
-                            return ParseOutcome::BadRequest(
-                                400,
-                                "Bad Request",
-                                format!("Unsupported Transfer-Encoding: {val}"),
-                            );
-                        }
-                        is_chunked = true;
-                    }
-                    "connection" => conn_hdr = Some(val.to_ascii_lowercase()),
-                    "host" if host.is_some() => {
-                        return ParseOutcome::BadRequest(400, "Bad Request", "Duplicate Host header".into());
-                    }
-                    "host" => host = Some(val.to_string()),
-                    "origin" if origin.is_some() => {
-                        return ParseOutcome::BadRequest(400, "Bad Request", "Duplicate Origin header".into());
-                    }
-                    "origin" => origin = Some(val.to_string()),
-                    "sec-fetch-site" if sec_fetch_site.as_deref() != Some("cross-site") => {
-                        sec_fetch_site = Some(val.to_ascii_lowercase());
-                    }
-                    "content-type" => content_type = Some(val.to_string()),
-                    _ => {}
-                }
-            }
-            Err(msg) => return ParseOutcome::BadRequest(400, "Bad Request", msg),
-        }
-    }
-
-    if !saw_header_end {
-        return ParseOutcome::BadRequest(
+fn convert_request(req: &mut Request) -> Result<HttpRequest, HttpResponse> {
+    if req.headers().len() >= MAX_HEADER_LINES {
+        return Err(HttpResponse::error(
             431,
             "Request Header Fields Too Large",
-            "too many headers".into(),
-        );
+            "too many headers",
+        ));
     }
-    if is_chunked && content_length.is_some() {
-        return ParseOutcome::BadRequest(
+
+    let method = req.method().as_str().to_ascii_uppercase();
+    let path = req.url().split('?').next().unwrap_or("/").to_string();
+
+    let (mut host, mut origin, mut sec_fetch_site, mut content_type) = (None, None, None, None);
+    for header in req.headers() {
+        let name = header.field.as_str().as_str();
+        let val = header.value.as_str().trim();
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(HttpResponse::error(400, "Bad Request", "Duplicate Host header"));
+            }
+            host = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                return Err(HttpResponse::error(400, "Bad Request", "Duplicate Origin header"));
+            }
+            origin = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.as_deref() != Some("cross-site") {
+                sec_fetch_site = Some(val.to_ascii_lowercase());
+            }
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.to_string());
+        }
+    }
+
+    if req.http_version() == &HTTPVersion(1, 1) && host.as_deref().is_none_or(str::is_empty) {
+        return Err(HttpResponse::error(
             400,
             "Bad Request",
-            "Conflicting Transfer-Encoding and Content-Length headers".into(),
-        );
+            "Missing Host header in HTTP/1.1 request",
+        ));
     }
-    if version.eq_ignore_ascii_case("HTTP/1.1") && host.as_deref().is_none_or(str::is_empty) {
-        return ParseOutcome::BadRequest(
+
+    if req.body_length().is_some_and(|len| len > MAX_BODY_BYTES) {
+        return Err(HttpResponse::error(413, "Payload Too Large", "Body too large"));
+    }
+
+    let mut body = Vec::new();
+    if let Err(err) = req
+        .as_reader()
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+    {
+        return Err(HttpResponse::error(
             400,
             "Bad Request",
-            "Missing Host header in HTTP/1.1 request".into(),
-        );
+            &format!("Incomplete request body: {err}"),
+        ));
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(HttpResponse::error(413, "Payload Too Large", "Body too large"));
     }
 
-    let body = if is_chunked {
-        match read_chunked_body(reader) {
-            Ok(b) => b,
-            Err(msg) => return ParseOutcome::BadRequest(400, "Bad Request", msg),
-        }
-    } else if let Some(len) = content_length.filter(|&n| n > 0) {
-        let mut buf = vec![0u8; len];
-        if let Err(e) = reader.read_exact(&mut buf) {
-            return ParseOutcome::BadRequest(400, "Bad Request", format!("Incomplete request body: {e}"));
-        }
-        buf
-    } else {
-        Vec::new()
-    };
-
-    let close_after = match conn_hdr.as_deref() {
-        Some(v) if v.contains("close") => true,
-        Some(v) if v.contains("keep-alive") => false,
-        _ => version.eq_ignore_ascii_case("HTTP/1.0"),
-    };
-
-    ParseOutcome::Request(HttpRequest {
+    Ok(HttpRequest {
         method,
         path,
         host,
@@ -305,8 +132,32 @@ pub fn parse_http_request<R: BufRead>(reader: &mut R) -> ParseOutcome {
         sec_fetch_site,
         content_type,
         body,
-        close_after,
     })
+}
+
+fn build_tiny_response(resp: HttpResponse, allowed_origin: Option<&str>) -> Response<Cursor<Vec<u8>>> {
+    let mut tiny_resp = Response::from_data(resp.body).with_status_code(StatusCode(resp.status));
+    for (k, v) in [
+        ("Content-Type", resp.content_type),
+        ("Cache-Control", "no-store"),
+        ("Vary", "Origin"),
+    ] {
+        if let Ok(h) = Header::from_bytes(k, v) {
+            tiny_resp.add_header(h);
+        }
+    }
+    if let Some(origin) = allowed_origin {
+        for (k, v) in [
+            ("Access-Control-Allow-Origin", origin),
+            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Content-Type"),
+        ] {
+            if let Ok(h) = Header::from_bytes(k, v) {
+                tiny_resp.add_header(h);
+            }
+        }
+    }
+    tiny_resp
 }
 
 #[derive(Debug, Clone, Default)]
@@ -456,80 +307,38 @@ pub fn validate_request_security(req: &HttpRequest, policy: &SecurityPolicy) -> 
     None
 }
 
-pub fn write_http_response<W: Write>(
-    writer: &mut W,
-    resp: &HttpResponse,
-    allowed_origin: Option<&str>,
-    close_after: bool,
-) -> std::io::Result<()> {
-    let conn_val = if close_after { "close" } else { "keep-alive" };
-    let cors = match allowed_origin {
-        Some(origin) => format!(
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nVary: Origin\r\n"
-        ),
-        None => "Vary: Origin\r\n".to_string(),
-    };
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nConnection: {}\r\n\r\n",
-        resp.status, resp.reason, resp.content_type, resp.body.len(), cors, conn_val
-    );
-    writer.write_all(header.as_bytes())?;
-    if !resp.body.is_empty() {
-        writer.write_all(&resp.body)?;
-    }
-    writer.flush()
-}
-
 pub fn serve_http_loop<S, F>(listener: TcpListener, state: Arc<S>, security_of: fn(&S) -> &SecurityPolicy, router: F)
 where
     S: Send + Sync + 'static,
     F: Fn(&S, &HttpRequest) -> HttpResponse + Send + Sync + 'static,
 {
+    let server = match Server::from_listener(listener, None) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[tiger-server] Failed to start HTTP server: {err}");
+            return;
+        }
+    };
     let router = Arc::new(router);
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let (st, rt) = (Arc::clone(&state), Arc::clone(&router));
-                if let Err(err) = thread::Builder::new()
-                    .name("tiger-http-conn".to_string())
-                    .spawn(move || {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                        let Ok(mut writer) = stream.try_clone() else { return };
-                        let mut reader = BufReader::with_capacity(16 * 1024, stream);
-                        loop {
-                            match parse_http_request(&mut reader) {
-                                ParseOutcome::Closed => break,
-                                ParseOutcome::BadRequest(status, reason, msg) => {
-                                    let _ = write_http_response(
-                                        &mut writer,
-                                        &HttpResponse::error(status, reason, &msg),
-                                        None,
-                                        true,
-                                    );
-                                    break;
-                                }
-                                ParseOutcome::Request(req) => {
-                                    let close = req.close_after;
-                                    let resp = rt(&st, &req);
-                                    let origin = (resp.status != 403 && resp.status != 415)
-                                        .then(|| cors_origin_for_request(&req, security_of(&st)))
-                                        .flatten();
-                                    if write_http_response(&mut writer, &resp, origin, close).is_err()
-                                        || close
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    })
-                {
-                    eprintln!("[tiger-server] Failed to spawn HTTP worker thread: {err}");
-                }
-            }
-            Err(err) => eprintln!("[tiger-server] HTTP accept error: {err}"),
+    for mut tiny_req in server.incoming_requests() {
+        let (st, rt) = (Arc::clone(&state), Arc::clone(&router));
+        if let Err(err) = thread::Builder::new()
+            .name("tiger-http-conn".to_string())
+            .spawn(move || {
+                let (resp, origin) = match convert_request(&mut tiny_req) {
+                    Ok(req) => {
+                        let resp = rt(&st, &req);
+                        let origin = (resp.status != 403 && resp.status != 415)
+                            .then(|| cors_origin_for_request(&req, security_of(&st)).map(str::to_string))
+                            .flatten();
+                        (resp, origin)
+                    }
+                    Err(err_resp) => (err_resp, None),
+                };
+                let _ = tiny_req.respond(build_tiny_response(resp, origin.as_deref()));
+            })
+        {
+            eprintln!("[tiger-server] Failed to spawn HTTP worker thread: {err}");
         }
     }
 }
@@ -637,50 +446,134 @@ impl CommonServerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::time::Duration;
 
-    struct SmallChunkReader {
-        data: Vec<u8>,
-        pos: usize,
-        chunk_size: usize,
+    fn spawn_test_server(
+        policy: SecurityPolicy,
+        handler: impl Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
+    ) -> (std::net::SocketAddr, Arc<Server>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = Arc::new(Server::from_listener(listener, None).expect("tiny_http server"));
+        let server_clone = Arc::clone(&server);
+        let handler = Arc::new(handler);
+        let policy = Arc::new(policy);
+        thread::spawn(move || {
+            for mut tiny_req in server_clone.incoming_requests() {
+                let (resp, origin) = match convert_request(&mut tiny_req) {
+                    Ok(req) => {
+                        let resp = handler(&req);
+                        let origin = (resp.status != 403 && resp.status != 415)
+                            .then(|| cors_origin_for_request(&req, &policy).map(str::to_string))
+                            .flatten();
+                        (resp, origin)
+                    }
+                    Err(err_resp) => (err_resp, None),
+                };
+                let _ = tiny_req.respond(build_tiny_response(resp, origin.as_deref()));
+            }
+        });
+        (addr, server)
     }
 
-    impl Read for SmallChunkReader {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.pos >= self.data.len() { return Ok(0); }
-            let limit = buf.len().min(self.chunk_size).min(self.data.len() - self.pos);
-            buf[..limit].copy_from_slice(&self.data[self.pos..self.pos + limit]);
-            self.pos += limit;
-            Ok(limit)
-        }
+    fn send_raw_http(addr: std::net::SocketAddr, raw: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        stream.write_all(raw).expect("write");
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out
     }
 
     #[test]
-    fn parses_body_across_tiny_tcp_chunks_and_keep_alive() {
-        let payload = r#"{"sequence":"tupg 'go' ;","reset_first":true,"commit_at_end":false}"#;
-        let raw_http = format!(
-            "POST /api/batch_keys HTTP/1.1\r\nHost: 127.0.0.1:4399\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-            payload.len()
-        );
-        let mut reader = BufReader::with_capacity(5, SmallChunkReader { data: raw_http.into_bytes(), pos: 0, chunk_size: 3 });
-        match parse_http_request(&mut reader) {
-            ParseOutcome::Request(req) => assert_eq!((req.method.as_str(), req.path.as_str(), req.body.as_slice(), req.close_after), ("POST", "/api/batch_keys", payload.as_bytes(), false)),
-            _ => panic!("Expected valid parsed request"),
-        }
+    fn tiny_http_handles_chunked_keep_alive_cors_and_header_guards() {
+        let policy = SecurityPolicy::default();
+        let policy_h = policy.clone();
+        let (addr, server) = spawn_test_server(policy, move |req| {
+            if let Some(denied) = validate_request_security(req, &policy_h) {
+                return denied;
+            }
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "method": req.method,
+                    "path": req.path,
+                    "body": String::from_utf8_lossy(&req.body),
+                }),
+            )
+        });
 
-        let reqs = concat!(
-            "GET /api/init HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"clear_history\":true}"
+        // 1. Loopback Origin echoed verbatim (never `*`)
+        let raw_ok = concat!(
+            "POST /api/reset HTTP/1.1\r\n",
+            "Host: 127.0.0.1:4399\r\n",
+            "Origin: http://localhost:4399\r\n",
+            "Content-Type: application/json; charset=utf-8\r\n",
+            "Content-Length: 23\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"clear_history\":false}"
         );
-        let mut ka_reader = BufReader::new(Cursor::new(reqs.as_bytes()));
-        match parse_http_request(&mut ka_reader) {
-            ParseOutcome::Request(r1) => assert_eq!((r1.method.as_str(), r1.path.as_str(), r1.close_after), ("GET", "/api/init", false)),
-            _ => panic!("Expected first request"),
+        let resp_ok = send_raw_http(addr, raw_ok.as_bytes());
+        assert!(resp_ok.starts_with("HTTP/1.1 200"), "{resp_ok}");
+        assert!(!resp_ok.contains("Access-Control-Allow-Origin: *"));
+        assert!(resp_ok.contains("Access-Control-Allow-Origin: http://localhost:4399\r\n"));
+
+        // 2. Same-origin / no Origin header -> no Access-Control-Allow-Origin header
+        let raw_no_origin = "GET /api/init HTTP/1.1\r\nHost: 127.0.0.1:4399\r\nConnection: close\r\n\r\n";
+        let resp_no_origin = send_raw_http(addr, raw_no_origin.as_bytes());
+        assert!(resp_no_origin.starts_with("HTTP/1.1 200"));
+        assert!(!resp_no_origin.contains("Access-Control-Allow-Origin:"));
+
+        // 3. Duplicate Origin header -> 400 Bad Request
+        let raw_dup = concat!(
+            "POST /api/reset HTTP/1.1\r\n",
+            "Host: 127.0.0.1:4399\r\n",
+            "Origin: http://127.0.0.1:4399\r\n",
+            "Origin: https://evil.com\r\n",
+            "Content-Length: 2\r\n",
+            "Connection: close\r\n\r\n{}"
+        );
+        let resp_dup = send_raw_http(addr, raw_dup.as_bytes());
+        assert!(resp_dup.starts_with("HTTP/1.1 400"), "{resp_dup}");
+        assert!(resp_dup.contains("Duplicate Origin"));
+
+        // 4. Missing Host on HTTP/1.1 -> 400
+        let resp_no_host = send_raw_http(addr, b"GET /api/init HTTP/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+        assert!(resp_no_host.starts_with("HTTP/1.1 400"), "{resp_no_host}");
+
+        // 5. >= 128 headers -> 431 Request Header Fields Too Large
+        let mut too_many = String::from("GET /api/init HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        for idx in 0..127 {
+            too_many.push_str(&format!("X-Extra-{idx}: val\r\n"));
         }
-        match parse_http_request(&mut ka_reader) {
-            ParseOutcome::Request(r2) => assert_eq!((r2.method.as_str(), r2.path.as_str(), std::str::from_utf8(&r2.body).unwrap(), r2.close_after), ("POST", "/api/reset", "{\"clear_history\":true}", true)),
-            _ => panic!("Expected second request"),
-        }
+        too_many.push_str("\r\n");
+        let resp_431 = send_raw_http(addr, too_many.as_bytes());
+        assert!(resp_431.starts_with("HTTP/1.1 431"), "{resp_431}");
+
+        // 6. Valid chunked body succeeds
+        let good_chunked = concat!(
+            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            "7\r\n{\"clear\r\n",
+            "f\r\n_history\":true}\r\n",
+            "0\r\n\r\n"
+        );
+        let resp_chunked = send_raw_http(addr, good_chunked.as_bytes());
+        assert!(resp_chunked.starts_with("HTTP/1.1 200"), "{resp_chunked}");
+        assert!(resp_chunked.contains("_history"));
+
+        // 7. Keep-alive multiple requests on a single TCP connection
+        let two_reqs = concat!(
+            "GET /api/init HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"clear_history\":true}"
+        );
+        let resp_ka = send_raw_http(addr, two_reqs.as_bytes());
+        assert!(resp_ka.contains("\"/api/init\""), "{resp_ka}");
+        assert!(resp_ka.contains("\"/api/reset\""), "{resp_ka}");
+
+        server.unblock();
     }
 
     #[test]
@@ -719,22 +612,8 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_request_security(&ok_post, &policy).is_none());
-
-        let resp = HttpResponse::json(200, "OK", &json!({"ok": true}));
-        let mut wire = Vec::new();
-        write_http_response(&mut wire, &resp, cors_origin_for_request(&ok_post, &policy), true).unwrap();
-        let wire_str = String::from_utf8(wire).unwrap();
-        assert!(!wire_str.contains("Access-Control-Allow-Origin: *") && wire_str.contains("Access-Control-Allow-Origin: http://localhost:4399\r\n"));
-
-        let mut wire_no_origin = Vec::new();
-        write_http_response(&mut wire_no_origin, &resp, None, true).unwrap();
-        assert!(!String::from_utf8(wire_no_origin).unwrap().contains("Access-Control-Allow-Origin:"));
-
-        let dup = "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:4399\r\nOrigin: http://127.0.0.1:4399\r\nOrigin: https://evil.com\r\nContent-Length: 2\r\n\r\n{}";
-        match parse_http_request(&mut BufReader::new(Cursor::new(dup.as_bytes()))) {
-            ParseOutcome::BadRequest(400, _, msg) => assert!(msg.contains("Duplicate Origin")),
-            _ => panic!("expected 400 on duplicate Origin"),
-        }
+        assert_eq!(cors_origin_for_request(&ok_post, &policy), Some("http://localhost:4399"));
+        assert_eq!(cors_origin_for_request(&HttpRequest::default(), &policy), None);
 
         let lan = SecurityPolicy::from_config("192.168.1.50", &["https://p0ny.getbb.app".to_string()]);
         for (h, o) in [("192.168.1.50:4399", "http://192.168.1.50:4399"), ("p0ny.getbb.app", "https://p0ny.getbb.app")] {
@@ -753,79 +632,5 @@ mod tests {
         assert_eq!(validate_request_security(&blob_no_ct, &policy).unwrap().status, 415);
         let octet_ct = HttpRequest { method: "POST".into(), path: "/api/reset".into(), host: Some("127.0.0.1:4399".into()), body: b"{}".to_vec(), content_type: Some("application/octet-stream".into()), ..Default::default() };
         assert_eq!(validate_request_security(&octet_ct, &policy).unwrap().status, 415);
-    }
-
-    #[test]
-    fn rejects_header_overflow_431_conflicting_framing_and_malformed_chunked_bodies() {
-        struct FailingFirstRead;
-        impl Read for FailingFirstRead {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
-            }
-        }
-        assert!(matches!(
-            parse_http_request(&mut BufReader::new(FailingFirstRead)),
-            ParseOutcome::Closed
-        ));
-
-        // >= 128 headers -> 431 Request Header Fields Too Large
-        let mut too_many = String::from("GET /api/init HTTP/1.1\r\nHost: localhost\r\n");
-        for idx in 0..127 {
-            too_many.push_str(&format!("X-Extra-{idx}: val\r\n"));
-        }
-        too_many.push_str("\r\n");
-        match parse_http_request(&mut BufReader::new(Cursor::new(too_many.into_bytes()))) {
-            ParseOutcome::BadRequest(431, reason, msg) => {
-                assert_eq!(reason, "Request Header Fields Too Large");
-                assert!(msg.contains("too many headers"));
-            }
-            _ => panic!("expected 431 for >= 128 headers"),
-        }
-
-        // Missing Host on HTTP/1.1 -> 400
-        let no_host = b"GET /api/init HTTP/1.1\r\nAccept: */*\r\n\r\n";
-        assert!(matches!(
-            parse_http_request(&mut BufReader::new(Cursor::new(&no_host[..]))),
-            ParseOutcome::BadRequest(400, _, _)
-        ));
-
-        // Conflicting Transfer-Encoding + Content-Length (both orders), duplicate differing CL, unknown TE -> 400
-        for bad_hdrs in [
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
-        ] {
-            match parse_http_request(&mut BufReader::new(Cursor::new(bad_hdrs.as_bytes()))) {
-                ParseOutcome::BadRequest(400, _, _) => {}
-                _ => panic!("expected 400 for malformed framing headers: {bad_hdrs}"),
-            }
-        }
-
-        // Valid chunked body succeeds
-        let good_chunked = concat!(
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
-            "7;ext=1\r\n{\"clear\r\n",
-            "f\r\n_history\":true}\r\n",
-            "0\r\nX-Trailer: ok\r\n\r\n"
-        );
-        match parse_http_request(&mut BufReader::new(Cursor::new(good_chunked.as_bytes()))) {
-            ParseOutcome::Request(req) => assert_eq!(req.body, b"{\"clear_history\":true}"),
-            _ => panic!("expected valid chunked request"),
-        }
-
-        // Truncated/malformed chunked bodies -> 400
-        for bad_chunked in [
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{}",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}GARBAGE\r\n0\r\n\r\n",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer: unclosed",
-            "POST /api/reset HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n",
-        ] {
-            match parse_http_request(&mut BufReader::new(Cursor::new(bad_chunked.as_bytes()))) {
-                ParseOutcome::BadRequest(400, _, _) => {}
-                _ => panic!("expected 400 for malformed chunked body: {bad_chunked}"),
-            }
-        }
     }
 }

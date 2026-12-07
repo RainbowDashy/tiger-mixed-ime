@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+tiny_http = "0.12"
 tiger-types = { workspace = true }
 tiger-ipc = { workspace = true }
 tiger-core = { workspace = true }
