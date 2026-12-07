@@ -32,6 +32,11 @@ on:
         type: boolean
         required: false
         default: false
+      macos_include_models:
+        description: "Bundle compact 5-gram (trie35m) + neural (qwen-bpe-8l) models (~67 MB) in macOS app zip"
+        type: boolean
+        required: false
+        default: false
       android_abis:
         description: "Comma-separated Android ABIs to package (e.g. arm64-v8a or arm64-v8a,x86_64)"
         type: string
@@ -368,11 +373,15 @@ jobs:
           name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
           path: dist/android/*
 
-  verify-macos:
-    name: Verify macOS InputMethodKit Build
+  build-macos:
+    name: Build macOS InputMethodKit App
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: macos-latest
+    env:
+      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      APP_BUILD_NUMBER: ${{ github.run_number }}
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -387,10 +396,48 @@ jobs:
         with:
           workspaces: . -> target
 
-      - name: Build static libtiger_ffi.a & verify macOS Swift package
+      - name: Download optional compact models from Hugging Face
+        if: ${{ inputs.macos_include_models == true }}
         run: |
-          cargo build --release -p tiger-ffi
-          swift build --package-path platform/macos -c release
+          set -euo pipefail
+          base_url="https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
+          for f in tiger-fivegram-trie35m.bin tiger-qwen-bpe-8l.tgrnn; do
+            echo "Downloading $f ..."
+            curl -fsSL --retry 3 --retry-delay 2 "$base_url/$f" -o "data/$f"
+          done
+
+      - name: Build macOS .app bundle
+        env:
+          INPUT_MACOS_INCLUDE_MODELS: ${{ inputs.macos_include_models }}
+        run: |
+          set -euo pipefail
+          include_models="0"
+          if [ "${INPUT_MACOS_INCLUDE_MODELS:-false}" = "true" ]; then
+            include_models="1"
+          fi
+          TIGER_MACOS_INCLUDE_MODELS="$include_models" ./platform/macos/Scripts/build_app.sh
+
+      - name: Package macOS .app zip & generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist/macos
+          ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64.zip"
+          rm -f "$ZIP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "platform/macos/dist/tiger-mixed-ime.app" "$ZIP_PATH"
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          ditto -x -k "$ZIP_PATH" "$verify_dir"
+          codesign --verify --deep --strict "$verify_dir/tiger-mixed-ime.app"
+
+          (cd dist/macos && shasum -a 256 *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: tiger-mixed-ime-macos-arm64-${{ needs.prepare.outputs.app_version }}
+          path: dist/macos/*
 
   publish:
     name: Tag & Publish GitHub Release
@@ -398,7 +445,7 @@ jobs:
       - prepare
       - build-windows
       - build-android
-      - verify-macos
+      - build-macos
     if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -430,6 +477,12 @@ jobs:
           name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
           path: dist/release
 
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: tiger-mixed-ime-macos-arm64-${{ needs.prepare.outputs.app_version }}
+          path: dist/release
+
       - name: Verify deliverables & generate unified SHA256SUMS.txt
         run: |
           set -euo pipefail
@@ -438,6 +491,7 @@ jobs:
           compgen -G "dist/release/*-x64-setup.exe" >/dev/null
           compgen -G "dist/release/*-x64-portable.zip" >/dev/null
           compgen -G "dist/release/*-android-*.apk" >/dev/null
+          compgen -G "dist/release/*-macos-*.zip" >/dev/null
 
           (
             cd dist/release
@@ -462,6 +516,7 @@ jobs:
           setup_file="$(basename "$(ls dist/release/*-x64-setup.exe | head -n 1)")"
           zip_file="$(basename "$(ls dist/release/*-x64-portable.zip | head -n 1)")"
           apk_file="$(basename "$(ls dist/release/*-android-*.apk | head -n 1)")"
+          macos_zip="$(basename "$(ls dist/release/*-macos-*.zip | head -n 1)")"
 
           changelog=""
           changelog_header=""
@@ -500,6 +555,12 @@ jobs:
           ### Android (Android 8.0+)
           1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).
           2. Open **虎码混输** to activate and select the input method.
+
+          ### macOS (Apple Silicon, macOS 14+)
+          1. Download and extract \`${macos_zip}\`, then copy \`tiger-mixed-ime.app\` into \`~/Library/Input Methods/\`.
+          2. Remove the Gatekeeper quarantine attribute (ad-hoc signed build): \`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/tiger-mixed-ime.app\`
+          3. Log out and log back in, then open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **tiger-mixed-ime**.
+          4. *(Optional)* Drop \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/tiger-mixed-ime/models/\` and run \`killall tiger-mixed-ime\` to reload.
 
           ### Checksums
           Verify downloads against \`SHA256SUMS.txt\`.

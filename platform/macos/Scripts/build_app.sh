@@ -10,6 +10,8 @@ if [[ "${1:-}" == "--install" ]]; then
     INSTALL=1
 fi
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 DIST_DIR="${MACOS_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/tiger-mixed-ime.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -32,14 +34,26 @@ cp "${BUILT_BIN}" "${MACOS_BIN_DIR}/tiger-mixed-ime"
 chmod +x "${MACOS_BIN_DIR}/tiger-mixed-ime"
 cp "${MACOS_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 
+if [[ -n "${APP_VERSION:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "${CONTENTS_DIR}/Info.plist"
+fi
+if [[ -n "${APP_BUILD_NUMBER:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_BUILD_NUMBER}" "${CONTENTS_DIR}/Info.plist"
+fi
+
 if [[ -d "${REPO_ROOT}/data" ]]; then
-    rsync -a \
-        --exclude='user_habits.db*' \
-        --exclude='config.json' \
-        --exclude='*.bin' \
-        --exclude='*.tgrnn' \
-        --exclude='.tiger-*' \
-        "${REPO_ROOT}/data/" "${RESOURCES_DIR}/data/"
+    RSYNC_EXCLUDES=(
+        --exclude='user_habits.db*'
+        --exclude='config.json'
+        --exclude='.tiger-*'
+    )
+    if [[ "${TIGER_MACOS_INCLUDE_MODELS:-0}" != "1" ]]; then
+        RSYNC_EXCLUDES+=(
+            --exclude='*.bin'
+            --exclude='*.tgrnn'
+        )
+    fi
+    rsync -a "${RSYNC_EXCLUDES[@]}" "${REPO_ROOT}/data/" "${RESOURCES_DIR}/data/"
     echo "==> [4/5] Pre-compiling zero-copy core.tigerdict into bundle..."
     "${REPO_ROOT}/target/release/tiger-cli" dict-compile \
         --data-dir "${RESOURCES_DIR}/data" \
@@ -50,6 +64,7 @@ fi
 
 echo "==> [5/5] Ad-hoc codesigning ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
 
 if [[ "${INSTALL}" -eq 1 ]]; then
     TARGET_DIR="${HOME}/Library/Input Methods"
