@@ -22,6 +22,9 @@ use tiger_types::{
 const EMBEDDED_INDEX_HTML: &str = include_str!("../static/index.html");
 
 const DEMO_FIVEGRAM_CANDIDATES: &[&str] = &[
+    "tiger-fivegram-tgrlm06-21m.bin",
+    "tiger-fivegram-tgrlm06-25m.bin",
+    "tiger-fivegram-tgrlm06-max.bin",
     "tiger-fivegram-trie25m.bin",
     "tiger-fivegram-trie35m.bin",
     "tiger-fivegram-trie48m.bin",
@@ -30,6 +33,9 @@ const DEMO_FIVEGRAM_CANDIDATES: &[&str] = &[
     "sentence-fivegram-mobile.bin",
 ];
 const DEMO_NEURAL_CANDIDATES: &[&str] = &[
+    "tiger-qwen3-tgrnn03-10l.tgrnn",
+    "tiger-qwen3-tgrnn03-12l.tgrnn",
+    "tiger-qwen3-tgrnn03-20l.tgrnn",
     "tiger-qwen-bpe-8l-v3.tgrnn",
     "tiger-qwen-bpe-10l.tgrnn",
     "tiger-qwen-bpe-8l.tgrnn",
@@ -545,7 +551,12 @@ mod tests {
         let commit_snap: SessionSnapshot = serde_json::from_slice(&route_request(&state, &req("POST", "/api/key_fast", &serde_json::to_vec(&KeyAction::Space).unwrap())).body).unwrap();
         assert!(!commit_snap.neural_pending && commit_snap.committed.as_deref() == Some("仅"));
 
-        assert_eq!((DEMO_FIVEGRAM_CANDIDATES[0], DEMO_NEURAL_CANDIDATES[0]), ("tiger-fivegram-trie25m.bin", "tiger-qwen-bpe-8l-v3.tgrnn"));
+        assert_eq!(
+            (DEMO_FIVEGRAM_CANDIDATES[0], DEMO_NEURAL_CANDIDATES[0]),
+            ("tiger-fivegram-tgrlm06-21m.bin", "tiger-qwen3-tgrnn03-10l.tgrnn")
+        );
+        assert!(DEMO_FIVEGRAM_CANDIDATES.contains(&"tiger-fivegram-trie25m.bin"));
+        assert!(DEMO_NEURAL_CANDIDATES.contains(&"tiger-qwen-bpe-8l-v3.tgrnn"));
         let parsed = parse_cli_args_from(vec!["--fivegram".into(), "data/fg.bin".into(), "--neural=data/nn.tgrnn".into()]).unwrap();
         assert_eq!((parsed.fivegram_path.as_deref(), parsed.neural_path.as_deref(), parsed.no_fivegram, parsed.no_neural), (Some(Path::new("data/fg.bin")), Some(Path::new("data/nn.tgrnn")), false, false));
         let disabled = parse_cli_args_from(vec!["--no-fivegram".into(), "--no-neural".into()]).unwrap();

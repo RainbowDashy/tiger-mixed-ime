@@ -4,8 +4,8 @@ set -euo pipefail
 # Build a static Cloudflare Pages (`*.pages.dev`) bundle in `pages-dist/`
 # running the full Rust engine in WebAssembly (Web Worker) with:
 #   - Compiled TGRDCT01 v4 core dictionary + 3-gram (`core.tigerdict`, ~9.2 MiB)
-#   - TGRLM05 5-gram (`tiger-fivegram-trie25m.bin`, 26.5 MiB -> 2x <=19 MiB chunks)
-#   - Tiger-Qwen-BPE-8L-v3 Stage-2 reranker (`tiger-qwen-bpe-8l-v3.tgrnn`, 20.2 MiB -> 2x <=19 MiB chunks)
+#   - Compact 5-gram (`TGRLM06` `tgrlm06-21m`/`25m`/`max` -> `TGRLM05` `trie25m` -> `TGRLM04` `trie35m`, split into <=19 MiB chunks)
+#   - Compact Stage-2 reranker (`TGRNN03` `10l`/`12l` -> `TGRNN02` `8l-v3`/`10l`/`8l` -> `TGRNN01` `6l`/`4l`, split into <=19 MiB chunks)
 #
 # Every emitted file is verified to stay strictly under Cloudflare Pages' 25 MiB per-file limit.
 
@@ -67,25 +67,73 @@ ensure_wasm_bindgen() {
 }
 ensure_wasm_bindgen
 
-# 3. Ensure TGRLM05 + Tiger-Qwen-BPE-8L-v3 model binaries exist in data/
-download_model_if_missing() {
+# 3. Resolve compact 5-gram (TGRLM06 -> TGRLM05 -> TGRLM04) and neural (TGRNN03 -> TGRNN02 -> TGRNN01) models in data/
+try_download_model() {
   local fname="$1"
   local dest="$DATA_DIR/$fname"
-  if [ -f "$dest" ] && [ -s "$dest" ]; then
-    echo "[pages] Model present: $dest"
-    return 0
-  fi
-  echo "[pages] Fetching $fname from Hugging Face..."
+  echo "[pages] Trying to fetch $fname from Hugging Face..."
   if command -v hf >/dev/null 2>&1; then
-    hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$DATA_DIR"
+    if hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$DATA_DIR" >/dev/null 2>&1 && [ -s "$dest" ]; then
+      return 0
+    fi
+    rm -f "$dest"
+    return 1
   else
-    curl -fL --retry 3 --retry-delay 2 -o "${dest}.tmp" "${HF_BASE_URL}/${fname}"
-    mv "${dest}.tmp" "$dest"
+    if curl -fsSL --retry 2 --retry-delay 2 -o "${dest}.tmp" "${HF_BASE_URL}/${fname}" && [ -s "${dest}.tmp" ]; then
+      mv "${dest}.tmp" "$dest"
+      return 0
+    fi
+    rm -f "${dest}.tmp"
+    return 1
   fi
 }
 
-download_model_if_missing "tiger-fivegram-trie25m.bin"
-download_model_if_missing "tiger-qwen-bpe-8l-v3.tgrnn"
+resolve_model_tier() {
+  local tier="$1"
+  shift
+  local entry fname label dest
+  for entry in "$@"; do
+    fname="${entry%%:*}"
+    label="${entry#*:}"
+    dest="$DATA_DIR/$fname"
+    if [ -f "$dest" ] && [ -s "$dest" ]; then
+      echo "[pages] Selected ${tier} model (local): $dest ($label)" >&2
+      printf '%s:%s\n' "$fname" "$label"
+      return 0
+    fi
+  done
+  for entry in "$@"; do
+    fname="${entry%%:*}"
+    label="${entry#*:}"
+    if try_download_model "$fname" >&2; then
+      echo "[pages] Selected ${tier} model (downloaded): $DATA_DIR/$fname ($label)" >&2
+      printf '%s:%s\n' "$fname" "$label"
+      return 0
+    fi
+  done
+  echo "[pages] ERROR: Failed to resolve any ${tier} model." >&2
+  return 1
+}
+
+FG_RESOLVED="$(resolve_model_tier fivegram \
+  "tiger-fivegram-tgrlm06-21m.bin:TGRLM06" \
+  "tiger-fivegram-tgrlm06-25m.bin:TGRLM06" \
+  "tiger-fivegram-tgrlm06-max.bin:TGRLM06-Max" \
+  "tiger-fivegram-trie25m.bin:TGRLM05" \
+  "tiger-fivegram-trie35m.bin:TGRLM04")"
+FG_MODEL_FILE="${FG_RESOLVED%%:*}"
+FG_MODEL_LABEL="${FG_RESOLVED#*:}"
+
+NN_RESOLVED="$(resolve_model_tier neural \
+  "tiger-qwen3-tgrnn03-10l.tgrnn:Tiger-Qwen3-TGRNN03-10L" \
+  "tiger-qwen3-tgrnn03-12l.tgrnn:Tiger-Qwen3-TGRNN03-12L" \
+  "tiger-qwen-bpe-8l-v3.tgrnn:Tiger-Qwen-BPE-8L-v3" \
+  "tiger-qwen-bpe-10l.tgrnn:Tiger-Qwen-BPE-10L" \
+  "tiger-qwen-bpe-8l.tgrnn:Tiger-Qwen-BPE-8L" \
+  "tiger-micro-6l.tgrnn:Tiger-Micro-6L" \
+  "tiger-micro-4l.tgrnn:Tiger-Micro-4L")"
+NN_MODEL_FILE="${NN_RESOLVED%%:*}"
+NN_MODEL_LABEL="${NN_RESOLVED#*:}"
 
 # 4. Prepare clean output directory
 rm -rf "$OUT_DIR"
@@ -123,7 +171,7 @@ fi
 cp "$ROOT_DIR/web/worker.js" "$OUT_DIR/worker.js"
 cp "$ROOT_DIR/web/_headers" "$OUT_DIR/_headers"
 
-python3 - "$ROOT_DIR/crates/tiger-server/static/index.html" "$OUT_DIR" "$DATA_DIR" <<'PY'
+python3 - "$ROOT_DIR/crates/tiger-server/static/index.html" "$OUT_DIR" "$DATA_DIR" "$FG_MODEL_FILE" "$FG_MODEL_LABEL" "$NN_MODEL_FILE" "$NN_MODEL_LABEL" <<'PY'
 import hashlib
 import json
 import math
@@ -133,6 +181,8 @@ import sys
 src_html = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 out_dir = pathlib.Path(sys.argv[2])
 data_dir = pathlib.Path(sys.argv[3])
+fg_file, fg_label = sys.argv[4], sys.argv[5]
+nn_file, nn_label = sys.argv[6], sys.argv[7]
 
 dst_html = out_dir / "index.html"
 dst_worker = out_dir / "worker.js"
@@ -160,7 +210,7 @@ core_rev = sha10(core_dict.read_bytes())
 versioned_core_name = f"core.{core_rev}.tigerdict"
 core_dict.rename(assets_dir / versioned_core_name)
 
-# 3. Split TGRLM04 + Tiger-Qwen-BPE-8L into content-addressed <25 MiB chunks
+# 3. Split resolved 5-gram + Stage-2 neural models into content-addressed <25 MiB chunks
 CHUNK_BYTES = 19 * 1024 * 1024  # Strictly under Cloudflare Pages 25 MiB limit
 
 def split_model(filename: str, label: str):
@@ -183,8 +233,8 @@ def split_model(filename: str, label: str):
         "parts": parts,
     }
 
-fg_manifest = split_model("tiger-fivegram-trie25m.bin", "TGRLM05")
-nn_manifest = split_model("tiger-qwen-bpe-8l-v3.tgrnn", "Tiger-Qwen-BPE-8L-v3")
+fg_manifest = split_model(fg_file, fg_label)
+nn_manifest = split_model(nn_file, nn_label)
 
 # 4. Compute per-asset SHAs and overall bundle revision across all WASM + dict + TSV + pack + model assets
 asset_rel_paths = [

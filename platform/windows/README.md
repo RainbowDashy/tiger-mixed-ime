@@ -27,7 +27,7 @@ cargo check --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windo
 
 Switch input method with `Win + Space` and select **tiger-mixed-ime**.
 
-To enable 5-gram (`TGRLM04`) and Stage-2 neural reranking (`TGRNN02`), drop `.bin` / `.tgrnn` models from [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime) into `%LOCALAPPDATA%\tiger-mixed-ime\models\` and reload from the system tray menu or `http://127.0.0.1:4399`.
+To enable 5-gram (`TGRLM06` / `TGRLM05` / `TGRLM04`) and Stage-2 neural reranking (`TGRNN03` / `TGRNN02`), drop `.bin` / `.tgrnn` models from [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime) into `%LOCALAPPDATA%\tiger-mixed-ime\models\` and reload from the system tray menu or `http://127.0.0.1:4399`.
 
 ## Candidate Window Preview
 

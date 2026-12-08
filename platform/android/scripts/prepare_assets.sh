@@ -47,32 +47,84 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 
-bundle_model() {
+try_download_model() {
   local fname="$1"
-  local dest="$ENGINE_ASSETS_DIR/$fname"
-  [ -s "$dest" ] && return 0
-  if [ -s "$DATA_DIR/$fname" ]; then
-    cp "$DATA_DIR/$fname" "$dest"; return 0
-  fi
-  if [ -n "$SHARED_GIT_DATA" ] && [ -s "$SHARED_GIT_DATA/$fname" ]; then
-    cp "$SHARED_GIT_DATA/$fname" "$dest"; return 0
-  fi
-  echo "[android-prep] Downloading $fname..."
+  local dest="$2"
+  echo "[android-prep] Trying download $fname..."
   if command -v hf >/dev/null 2>&1; then
-    hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$ENGINE_ASSETS_DIR"
+    if hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$ENGINE_ASSETS_DIR" >/dev/null 2>&1 && [ -s "$dest" ]; then
+      return 0
+    fi
+    rm -f "$dest"
+    return 1
   else
-    curl -fL --retry 3 --retry-delay 2 -o "${dest}.tmp" "${HF_BASE_URL}/${fname}"
-    mv "${dest}.tmp" "$dest"
+    if curl -fsSL --retry 2 --retry-delay 2 -o "${dest}.tmp" "${HF_BASE_URL}/${fname}" && [ -s "${dest}.tmp" ]; then
+      mv "${dest}.tmp" "$dest"
+      return 0
+    fi
+    rm -f "${dest}.tmp"
+    return 1
   fi
 }
 
+bundle_model_tier() {
+  local ext="$1"
+  shift
+  local candidates=("$@")
+  local fname dest src
+
+  # 1. Prefer highest-priority candidate already present locally (data/, shared git data/, or staged assets/)
+  for fname in "${candidates[@]}"; do
+    dest="$ENGINE_ASSETS_DIR/$fname"
+    src=""
+    if [ -s "$DATA_DIR/$fname" ]; then
+      src="$DATA_DIR/$fname"
+    elif [ -n "$SHARED_GIT_DATA" ] && [ -s "$SHARED_GIT_DATA/$fname" ]; then
+      src="$SHARED_GIT_DATA/$fname"
+    elif [ -s "$dest" ]; then
+      src="$dest"
+    fi
+    if [ -n "$src" ]; then
+      find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" ! -name "$fname" -delete
+      if [ "$src" != "$dest" ] && { [ ! -s "$dest" ] || [ "$src" -nt "$dest" ]; }; then
+        cp "$src" "$dest"
+      fi
+      echo "[android-prep] Bundled $fname (local)"
+      return 0
+    fi
+  done
+
+  # 2. Fall back to downloading the highest-priority candidate available on Hugging Face
+  find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" -delete
+  for fname in "${candidates[@]}"; do
+    dest="$ENGINE_ASSETS_DIR/$fname"
+    if try_download_model "$fname" "$dest"; then
+      echo "[android-prep] Bundled $fname (downloaded)"
+      return 0
+    fi
+  done
+
+  echo "[android-prep] ERROR: Could not resolve any *.${ext} model from: ${candidates[*]}" >&2
+  return 1
+}
+
 if [ "${TIGER_ANDROID_LITE:-0}" = "1" ]; then
-  rm -f "$ENGINE_ASSETS_DIR/tiger-fivegram-trie25m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l-v3.tgrnn" \
-        "$ENGINE_ASSETS_DIR/tiger-fivegram-trie35m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l.tgrnn"
+  rm -f "$ENGINE_ASSETS_DIR"/*.bin "$ENGINE_ASSETS_DIR"/*.tgrnn
 else
-  rm -f "$ENGINE_ASSETS_DIR/tiger-fivegram-trie35m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l.tgrnn"
-  bundle_model "tiger-fivegram-trie25m.bin"
-  bundle_model "tiger-qwen-bpe-8l-v3.tgrnn"
+  bundle_model_tier bin \
+    "tiger-fivegram-tgrlm06-21m.bin" \
+    "tiger-fivegram-tgrlm06-25m.bin" \
+    "tiger-fivegram-tgrlm06-max.bin" \
+    "tiger-fivegram-trie25m.bin" \
+    "tiger-fivegram-trie35m.bin"
+  bundle_model_tier tgrnn \
+    "tiger-qwen3-tgrnn03-10l.tgrnn" \
+    "tiger-qwen3-tgrnn03-12l.tgrnn" \
+    "tiger-qwen-bpe-8l-v3.tgrnn" \
+    "tiger-qwen-bpe-10l.tgrnn" \
+    "tiger-qwen-bpe-8l.tgrnn" \
+    "tiger-micro-6l.tgrnn" \
+    "tiger-micro-4l.tgrnn"
 fi
 
 python3 - "$ENGINE_ASSETS_DIR" <<'PY'

@@ -46,16 +46,53 @@ if [[ -d "${REPO_ROOT}/data" ]]; then
         --exclude='user_habits.db*'
         --exclude='config.json'
         --exclude='.tiger-*'
+        --exclude='*.bin'
+        --exclude='*.tgrnn'
     )
-    if [[ "${TIGER_MACOS_INCLUDE_MODELS:-0}" != "1" ]]; then
-        RSYNC_EXCLUDES+=(
-            --exclude='*.bin'
-            --exclude='*.tgrnn'
-        )
-    fi
     rsync -a "${RSYNC_EXCLUDES[@]}" "${REPO_ROOT}/data/" "${RESOURCES_DIR}/data/"
+
+    if [[ "${TIGER_MACOS_INCLUDE_MODELS:-0}" == "1" ]]; then
+        copy_first_model() {
+            local tier="$1"
+            shift
+            local fname
+            for fname in "$@"; do
+                if [[ -s "${REPO_ROOT}/data/${fname}" ]]; then
+                    cp "${REPO_ROOT}/data/${fname}" "${RESOURCES_DIR}/data/${fname}"
+                    echo "==> Bundled ${tier} model: ${fname}"
+                    return 0
+                fi
+            done
+            echo "Warning: No ${tier} model found in ${REPO_ROOT}/data; skipping." >&2
+            return 0
+        }
+        copy_first_model fivegram \
+            "tiger-fivegram-tgrlm06-max.bin" \
+            "tiger-fivegram-tgrlm06-25m.bin" \
+            "tiger-fivegram-tgrlm06-21m.bin" \
+            "tiger-fivegram-trie98m.bin" \
+            "tiger-fivegram-trie135m.bin" \
+            "tiger-fivegram-trie48m.bin" \
+            "tiger-fivegram-trie25m.bin" \
+            "tiger-fivegram-trie35m.bin" \
+            "sentence-fivegram-mobile.bin"
+        copy_first_model neural \
+            "tiger-qwen3-tgrnn03-10l.tgrnn" \
+            "tiger-qwen3-tgrnn03-12l.tgrnn" \
+            "tiger-qwen3-tgrnn03-20l.tgrnn" \
+            "tiger-qwen-bpe-8l-v3.tgrnn" \
+            "tiger-qwen-bpe-10l.tgrnn" \
+            "tiger-qwen-bpe-8l.tgrnn" \
+            "tiger-qwen3-16l-768.tgrnn" \
+            "tiger-qwen3-0.6b-16l.tgrnn" \
+            "tiger-qwen3-0.6b-28l.tgrnn" \
+            "tiger-micro-6l.tgrnn" \
+            "tiger-micro-4l.tgrnn"
+    fi
+
     echo "==> [4/5] Pre-compiling zero-copy core.tigerdict into bundle..."
-    "${REPO_ROOT}/target/release/tiger-cli" dict-compile \
+    TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
+        "${REPO_ROOT}/target/release/tiger-cli" dict-compile \
         --data-dir "${RESOURCES_DIR}/data" \
         --out "${RESOURCES_DIR}/data/core.tigerdict"
 else
