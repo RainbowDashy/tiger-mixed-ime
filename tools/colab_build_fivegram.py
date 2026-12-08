@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build compact `TGRLM05` (Succinct Trie), `TGRLM04` (Reverse-History Context Trie), or `TCSKNM03` v2 5-gram LMs."""
+"""Build compact `TGRLM06` (G2-Rank Succinct Trie), `TGRLM05` (Succinct Trie), `TGRLM04` (Reverse-History Context Trie), or `TCSKNM03` v2 5-gram LMs."""
 
 from __future__ import annotations
 
@@ -68,6 +68,11 @@ TGRLM05_HEADER_SIZE = 1664
 TGRLM05_CODEBOOKS_OFFSET = 168
 TGRLM05_LEVEL_DESC_OFFSET = 1192
 TGRLM05_LEVEL_DESC_BYTES = 112
+
+TGRLM06_MAGIC = b"TGRLM06\x00"
+TGRLM06_VERSION = 1
+TGRLM06_HEADER_SIZE = 1664
+TGRLM06_EXT_PAL_OFFS_OFFSET = 1640
 DERIVED_PREFIX_CRUISE_TOP_CHARS = 7500
 
 EOS_TOKEN, BOS_TOKEN, UNK_TOKEN = "</s>", "<s>", "<unk>"
@@ -745,6 +750,254 @@ def compute_exact_tgrlm05_bytes(vocab_bytes: int, vocab_count: int, k2: np.ndarr
     return int(pos)
 
 
+def _root_rank_bits_scalar(deg0: int) -> int:
+    if deg0 <= 0:
+        return 0
+    if deg0 <= 256:
+        return 8
+    if deg0 <= 1024:
+        return 10
+    if deg0 <= 2048:
+        return 11
+    if deg0 <= 4096:
+        return 12
+    if deg0 <= 8192:
+        return 13
+    if deg0 <= 16384:
+        return 14
+    return 16
+
+
+def _root_rank_bits_vec(deg0: np.ndarray) -> np.ndarray:
+    bins = np.array([0, 256, 1024, 2048, 4096, 8192, 16384], dtype=np.int64)
+    widths = np.array([0, 8, 10, 11, 12, 13, 14, 16], dtype=np.uint8)
+    return widths[np.searchsorted(bins, deg0.astype(np.int64, copy=False), side="left")]
+
+
+def _plan_ext_tok(ext_vals: np.ndarray) -> tuple[np.ndarray | None, int]:
+    """Choose between direct bitpacked vocab IDs and sorted palette + bitpacked indices."""
+    c = len(ext_vals)
+    if c == 0:
+        return None, 0
+    max_id = int(ext_vals.max())
+    bits_direct = max(1, max_id.bit_length())
+    direct_bytes = (c * bits_direct + 7) // 8 + 8
+
+    u_pal = np.unique(ext_vals).astype("<u2", copy=False)
+    n_pal = len(u_pal)
+    bits_pal = max(1, (n_pal - 1).bit_length()) if n_pal > 1 else 1
+    pal_bytes = n_pal * 2 + 4 + (c * bits_pal + 7) // 8 + 8
+    if pal_bytes < direct_bytes:
+        return u_pal, bits_pal
+    return None, bits_direct
+
+
+def _pack_bits_varwidth(vals: np.ndarray, widths: np.ndarray) -> tuple[bytes, int]:
+    """Pack LSB-first variable-width integers (widths in 1..=16) with 8 zero guard bytes."""
+    n = len(vals)
+    if n == 0:
+        return b"", 0
+    w64 = widths.astype(np.int64, copy=False)
+    bit_ends = np.cumsum(w64, dtype=np.int64)
+    total_bits = int(bit_ends[-1])
+    payload_bytes = (total_bits + 7) // 8
+    n_words = (total_bits + 63) // 64 + 2
+    words = np.zeros(n_words, dtype=np.uint64)
+    chunk = 1_000_000
+    for st in range(0, n, chunk):
+        en = min(st + chunk, n)
+        be = bit_ends[st:en]
+        wi = w64[st:en]
+        bs = be - wi
+        v = vals[st:en].astype(np.uint64, copy=False)
+        widx = bs >> np.int64(6)
+        bsh = (bs & np.int64(63)).astype(np.uint64)
+        np.bitwise_or.at(words, widx, v << bsh)
+        cross = (bsh + wi.astype(np.uint64)) > np.uint64(64)
+        if np.any(cross):
+            np.bitwise_or.at(words, widx[cross] + 1, v[cross] >> (np.uint64(64) - bsh[cross]))
+    raw = words.astype("<u8", copy=False).view(np.uint8)[:payload_bytes].tobytes()
+    return raw + b"\x00" * 8, payload_bytes
+
+
+def _pack_bits_fixed(vals: np.ndarray, width: int) -> tuple[bytes, int]:
+    """Pack LSB-first fixed-width integers (width in 1..=16) with 8 zero guard bytes."""
+    n = len(vals)
+    if n == 0:
+        return b"", 0
+    assert 1 <= width <= 16
+    total_bits = n * width
+    payload_bytes = (total_bits + 7) // 8
+    n_words = (total_bits + 63) // 64 + 2
+    words = np.zeros(n_words, dtype=np.uint64)
+    w_u64 = np.uint64(width)
+    chunk = 1_000_000
+    for st in range(0, n, chunk):
+        en = min(st + chunk, n)
+        bs = np.arange(st, en, dtype=np.int64) * width
+        v = vals[st:en].astype(np.uint64, copy=False)
+        widx = bs >> np.int64(6)
+        bsh = (bs & np.int64(63)).astype(np.uint64)
+        np.bitwise_or.at(words, widx, v << bsh)
+        cross = (bsh + w_u64) > np.uint64(64)
+        if np.any(cross):
+            np.bitwise_or.at(words, widx[cross] + 1, v[cross] >> (np.uint64(64) - bsh[cross]))
+    raw = words.astype("<u8", copy=False).view(np.uint8)[:payload_bytes].tobytes()
+    return raw + b"\x00" * 8, payload_bytes
+
+
+def _collect_required_g2_keys(k3: np.ndarray, k4: np.ndarray, h5: np.ndarray, w5: np.ndarray) -> np.ndarray:
+    """Return sorted unique `(w_{-1} << 16) | w_0` bigram keys required by orders 3, 4, 5."""
+    parts: list[np.ndarray] = []
+    if len(k3) > 0:
+        parts.append(k3 & np.uint64(0xFFFFFFFF))
+    if len(k4) > 0:
+        parts.append(k4 & np.uint64(0xFFFFFFFF))
+    if len(h5) > 0:
+        parts.append(((h5 & np.uint64(0xFFFF)) << np.uint64(16)) | w5.astype(np.uint64))
+    if not parts:
+        return np.empty(0, dtype=np.uint64)
+    return np.unique(np.concatenate(parts))
+
+
+def _merge_missing_g2_bigrams(
+    k2: np.ndarray, p2: np.ndarray, b2: np.ndarray, req2: np.ndarray,
+    prob1: np.ndarray, bow1: np.ndarray,
+    source_k2: np.ndarray | None = None, source_p2: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Ensure every key in sorted `req2` exists in `(k2, p2, b2)`, sourcing from `source_k2` or backoff fallback."""
+    if len(req2) == 0:
+        return k2, p2, b2, 0
+    if len(k2) > 0:
+        pos = np.searchsorted(k2, req2)
+        in_b = pos < len(k2)
+        safe = np.where(in_b, pos, 0)
+        missing = req2[~(in_b & (k2[safe] == req2))]
+    else:
+        missing = req2
+    n_miss = len(missing)
+    if n_miss == 0:
+        return k2, p2, b2, 0
+    prev_ids = (missing >> np.uint64(16)).astype(np.int64)
+    tgt_ids = (missing & np.uint64(0xFFFF)).astype(np.int64)
+    miss_p = np.clip(prob1[tgt_ids].astype(np.float64) + bow1[prev_ids].astype(np.float64), -10.5, -1e-4).astype(np.float32)
+    if source_k2 is not None and source_p2 is not None and len(source_k2) > 0:
+        src_p, src_found = _lookup_sorted_u64(source_k2, source_p2, missing, default=0.0)
+        if np.any(src_found):
+            miss_p = np.where(src_found, src_p, miss_p).astype(np.float32, copy=False)
+    miss_b = np.zeros(n_miss, dtype=np.float32)
+    new_k2 = np.concatenate([k2, missing])
+    new_p2 = np.concatenate([p2, miss_p])
+    new_b2 = np.concatenate([b2, miss_b])
+    perm = np.argsort(new_k2, kind="quicksort")
+    return new_k2[perm], new_p2[perm], new_b2[perm], int(n_miss)
+
+
+def _renormalize_orders_stolcke(
+    v_len: int, prob1: np.ndarray,
+    sk2: np.ndarray, sp2: np.ndarray,
+    sk3: np.ndarray, sp3: np.ndarray,
+    sk4: np.ndarray, sp4: np.ndarray,
+    sh5: np.ndarray, sw5: np.ndarray, sp5: np.ndarray,
+) -> tuple[np.ndarray, dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    u_ctx2, bow_ctx2 = _compute_stolcke_bows_for_order(sk2 >> np.uint64(16), sp2, prob1[(sk2 & np.uint64(0xFFFF)).astype(np.int64)])
+    new_bow1 = np.zeros(v_len, dtype=np.float32)
+    if len(u_ctx2) > 0:
+        new_bow1[u_ctx2.astype(np.int64)] = bow_ctx2
+    pruned_tables: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {2: (sk2, sp2, u_ctx2, bow_ctx2)}
+
+    ctx3 = sk3 >> np.uint64(16)
+    u_ctx3, bow_ctx3 = _compute_stolcke_bows_for_order(ctx3, sp3, eval_backoff_log10_vec(2, ctx3 & np.uint64(0xFFFF), (sk3 & np.uint64(0xFFFF)).astype(np.uint64), prob1, pruned_tables))
+    pruned_tables[3] = (sk3, sp3, u_ctx3, bow_ctx3)
+
+    ctx4 = sk4 >> np.uint64(16)
+    u_ctx4, bow_ctx4 = _compute_stolcke_bows_for_order(ctx4, sp4, eval_backoff_log10_vec(3, ctx4 & np.uint64(0xFFFFFFFF), (sk4 & np.uint64(0xFFFF)).astype(np.uint64), prob1, pruned_tables))
+    pruned_tables[4] = (sk4, sp4, u_ctx4, bow_ctx4)
+
+    u_ctx5, bow_ctx5 = _compute_stolcke_bows_for_order(sh5, sp5, eval_backoff_log10_vec(4, sh5 & np.uint64(0xFFFFFFFFFFFF), sw5.astype(np.uint64), prob1, pruned_tables))
+
+    orders = {
+        2: (sk2 >> np.uint64(16), (sk2 & np.uint64(0xFFFF)).astype(np.uint16), sp2, u_ctx2, bow_ctx2),
+        3: (ctx3, (sk3 & np.uint64(0xFFFF)).astype(np.uint16), sp3, u_ctx3, bow_ctx3),
+        4: (ctx4, (sk4 & np.uint64(0xFFFF)).astype(np.uint16), sp4, u_ctx4, bow_ctx4),
+        5: (sh5, sw5.astype(np.uint16), sp5, u_ctx5, bow_ctx5),
+    }
+    return new_bow1, orders
+
+
+def compute_exact_tgrlm06_bytes(vocab_bytes: int, vocab_count: int, k2: np.ndarray, k3: np.ndarray, k4: np.ndarray, h5: np.ndarray) -> int:
+    u_c5 = _unique_sorted_u64(h5)
+    u_c4 = _unique_sorted_u64(k4 >> np.uint64(16))
+    u_c3 = _unique_sorted_u64(k3 >> np.uint64(16))
+    u_c2 = _unique_sorted_u64(k2 >> np.uint64(16))
+    u4_nodes = np.union1d(u_c4, u_c5 & np.uint64(0xFFFFFFFFFFFF)) if len(u_c5) > 0 else u_c4
+    u3_nodes = np.union1d(u_c3, u4_nodes & np.uint64(0xFFFFFFFF)) if len(u4_nodes) > 0 else u_c3
+    c_counts = (int(vocab_count), int(len(u3_nodes)), int(len(u4_nodes)), int(len(u_c5)))
+    obs_counts = (int(len(u_c2)), int(len(u_c3)), int(len(u_c4)), int(len(u_c5)))
+    s_counts = (len(k2), len(k3), len(k4), len(h5))
+
+    deg0 = np.bincount((k2 >> np.uint64(16)).astype(np.int64), minlength=vocab_count) if len(k2) > 0 else np.zeros(vocab_count, dtype=np.int64)
+    w_root = _root_rank_bits_vec(deg0).astype(np.int64)
+    succ_bits_123 = (
+        int(w_root[((k3 >> np.uint64(16)) & np.uint64(0xFFFF)).astype(np.int64)].sum()) if len(k3) > 0 else 0,
+        int(w_root[((k4 >> np.uint64(16)) & np.uint64(0xFFFF)).astype(np.int64)].sum()) if len(k4) > 0 else 0,
+        int(w_root[(h5 & np.uint64(0xFFFF)).astype(np.int64)].sum()) if len(h5) > 0 else 0,
+    )
+
+    ext_vals_by_lvl = (
+        None,
+        ((u3_nodes >> np.uint64(16)) & np.uint64(0xFFFF)).astype(np.uint16),
+        ((u4_nodes >> np.uint64(32)) & np.uint64(0xFFFF)).astype(np.uint16),
+        ((u_c5 >> np.uint64(48)) & np.uint64(0xFFFF)).astype(np.uint16),
+    )
+
+    succ_ovfs = (
+        _count_sorted_run_overflows(k2 >> np.uint64(16)),
+        _count_sorted_run_overflows(k3 >> np.uint64(16)),
+        _count_sorted_run_overflows(k4 >> np.uint64(16)),
+        _count_sorted_run_overflows(h5),
+    )
+    child_ovfs = (
+        _count_sorted_run_overflows(np.sort(u3_nodes & np.uint64(0xFFFF))) if len(u3_nodes) >= 255 else 0,
+        _count_sorted_run_overflows(np.sort(u4_nodes & np.uint64(0xFFFFFFFF))) if len(u4_nodes) >= 255 else 0,
+        _count_sorted_run_overflows(np.sort(u_c5 & np.uint64(0xFFFFFFFFFFFF))) if len(u_c5) >= 255 else 0,
+    )
+
+    pos = TGRLM06_HEADER_SIZE + vocab_bytes
+    for lvl in range(4):
+        c, s, obs_c = c_counts[lvl], s_counts[lvl], obs_counts[lvl]
+        n_blks = (c + 31) // 32
+        if lvl > 0 and c > 0:
+            pal, w_ext = _plan_ext_tok(ext_vals_by_lvl[lvl])  # type: ignore[arg-type]
+            if pal is not None:
+                pos = _align4(pos) + len(pal) * 2
+            pos = _align4(pos) + (c * w_ext + 7) // 8 + 8
+        if c > 0 and obs_c > 0:
+            sparse_b = n_blks * 8 + obs_c
+            if sparse_b < c:
+                pos = _align4(pos) + n_blks * 8
+                pos = _align4(pos) + obs_c
+            else:
+                pos = _align4(pos) + c
+        if c > 0:
+            pos = _align4(pos) + (n_blks + 1) * 4
+            pos = _align4(pos) + c
+            if succ_ovfs[lvl] > 0:
+                pos = _align4(pos) + succ_ovfs[lvl] * 8
+            if lvl < 3:
+                pos = _align4(pos) + (n_blks + 1) * 4
+                pos = _align4(pos) + c
+                if child_ovfs[lvl] > 0:
+                    pos = _align4(pos) + child_ovfs[lvl] * 8
+        if s > 0:
+            if lvl == 0:
+                pos = _align4(pos) + s * 2
+            else:
+                pos = _align4(pos) + (succ_bits_123[lvl - 1] + 7) // 8 + 8
+            pos = _align4(pos) + (s * 6 + 7) // 8
+    return int(pos)
+
+
 def compute_exact_bin_bytes(vocab_bytes: int, k2: np.ndarray, k3: np.ndarray, k4: np.ndarray, h5: np.ndarray) -> int:
     total = HEADER_SIZE + 4 * NUM_BUCKETS * BUCKET_META_BYTES + vocab_bytes
     for ctx_arr, n_entries, ctx_len in ((k2 >> np.uint64(16), len(k2), 1), (k3 >> np.uint64(16), len(k3), 2), (k4 >> np.uint64(16), len(k4), 3), (h5, len(h5), 4)):
@@ -879,9 +1132,9 @@ def prune_and_renormalize(
     collide_boost_high: float = 8.0, orphan_mult: float = 3.0, second_entry_bonus: float = 2.4,
 ) -> dict[str, Any]:
     del min_mb, max_mb
-    if fmt not in ("tgrlm05", "tgrlm04", "tcsknm03"):
+    if fmt not in ("tgrlm06", "tgrlm05", "tgrlm04", "tcsknm03"):
         raise ValueError(f"Unsupported format: {fmt}")
-    is_trie_fmt = fmt in ("tgrlm05", "tgrlm04")
+    is_trie_fmt = fmt in ("tgrlm06", "tgrlm05", "tgrlm04")
     if order_costs is None:
         order_costs = (0.20, 0.70, 0.34, 0.15) if is_trie_fmt else (1.0, 1.30, 1.65, 2.00)
 
@@ -896,7 +1149,12 @@ def prune_and_renormalize(
     v_len = len(vocab)
     vocab_bytes = sum(2 + len(t.encode("utf-8")) + 2 * QBYTES_V2 for t in vocab)
 
-    use_homocode_margin = fmt == "tgrlm05" and bool(tiger_meta.get("char_has_competitor"))
+    g2_injected_source = 0
+    if fmt == "tgrlm06":
+        req2_all = _collect_required_g2_keys(k3, k4, h5, w5)
+        k2, p2, b2, g2_injected_source = _merge_missing_g2_bigrams(k2, p2, b2, req2_all, prob1, bow1)
+
+    use_homocode_margin = fmt in ("tgrlm05", "tgrlm06") and bool(tiger_meta.get("char_has_competitor"))
 
     if use_homocode_margin:
         has_comp_map: dict[str, bool] = tiger_meta["char_has_competitor"]
@@ -1036,7 +1294,9 @@ def prune_and_renormalize(
         util4 = _apply_ctx_amortization_bonus(k4 >> np.uint64(16), util4, second_entry_bonus)
         util5 = _apply_ctx_amortization_bonus(h5, util5, second_entry_bonus)
 
-    if fmt == "tgrlm05":
+    if fmt == "tgrlm06":
+        estimate_bytes = lambda ek2, ek3, ek4, eh5: compute_exact_tgrlm06_bytes(vocab_bytes, v_len, ek2, ek3, ek4, eh5)
+    elif fmt == "tgrlm05":
         estimate_bytes = lambda ek2, ek3, ek4, eh5: compute_exact_tgrlm05_bytes(vocab_bytes, v_len, ek2, ek3, ek4, eh5)
     elif fmt == "tgrlm04":
         estimate_bytes = lambda ek2, ek3, ek4, eh5: compute_exact_tgrlm04_bytes(vocab_bytes, v_len, ek2, ek3, ek4, eh5)
@@ -1075,6 +1335,10 @@ def prune_and_renormalize(
             _mark_prefix_closure(k2, m2, k3[m3] >> np.uint64(16), already_sorted=True)
             if fmt == "tgrlm05":
                 _mark_prefix_closure(k2, m2, k3[m3] & np.uint64(0xFFFFFFFF), already_sorted=False)
+        if fmt == "tgrlm06":
+            req2 = _collect_required_g2_keys(k3[m3], k4[m4], h5[m5], w5[m5])
+            if len(req2) > 0:
+                _mark_prefix_closure(k2, m2, req2, already_sorted=True)
         return m2, m3, m4, m5, estimate_bytes(k2[m2], k3[m3], k4[m4], h5[m5])
 
     if unpruned_bytes <= target_bytes:
@@ -1105,38 +1369,19 @@ def prune_and_renormalize(
     sk4, sp4 = k4[m4], p4[m4]
     sh5, sw5, sp5 = h5[m5], w5[m5], p5[m5]
 
-    u_ctx2, bow_ctx2 = _compute_stolcke_bows_for_order(sk2 >> np.uint64(16), sp2, prob1[(sk2 & np.uint64(0xFFFF)).astype(np.int64)])
-    new_bow1 = np.zeros(v_len, dtype=np.float32)
-    if len(u_ctx2) > 0:
-        new_bow1[u_ctx2.astype(np.int64)] = bow_ctx2
-    pruned_tables: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {2: (sk2, sp2, u_ctx2, bow_ctx2)}
-
-    ctx3 = sk3 >> np.uint64(16)
-    u_ctx3, bow_ctx3 = _compute_stolcke_bows_for_order(ctx3, sp3, eval_backoff_log10_vec(2, ctx3 & np.uint64(0xFFFF), (sk3 & np.uint64(0xFFFF)).astype(np.uint64), prob1, pruned_tables))
-    pruned_tables[3] = (sk3, sp3, u_ctx3, bow_ctx3)
-
-    ctx4 = sk4 >> np.uint64(16)
-    u_ctx4, bow_ctx4 = _compute_stolcke_bows_for_order(ctx4, sp4, eval_backoff_log10_vec(3, ctx4 & np.uint64(0xFFFFFFFF), (sk4 & np.uint64(0xFFFF)).astype(np.uint64), prob1, pruned_tables))
-    pruned_tables[4] = (sk4, sp4, u_ctx4, bow_ctx4)
-
-    u_ctx5, bow_ctx5 = _compute_stolcke_bows_for_order(sh5, sp5, eval_backoff_log10_vec(4, sh5 & np.uint64(0xFFFFFFFFFFFF), sw5.astype(np.uint64), prob1, pruned_tables))
+    new_bow1, orders = _renormalize_orders_stolcke(v_len, prob1, sk2, sp2, sk3, sp3, sk4, sp4, sh5, sw5, sp5)
 
     return {
         "vocab": vocab, "prob1": prob1, "bow1": new_bow1,
         "unknown_id": unk_id, "bos_id": bos_id, "eos_id": eos_id,
-        "orders": {
-            2: (sk2 >> np.uint64(16), (sk2 & np.uint64(0xFFFF)).astype(np.uint16), sp2, u_ctx2, bow_ctx2),
-            3: (ctx3, (sk3 & np.uint64(0xFFFF)).astype(np.uint16), sp3, u_ctx3, bow_ctx3),
-            4: (ctx4, (sk4 & np.uint64(0xFFFF)).astype(np.uint16), sp4, u_ctx4, bow_ctx4),
-            5: (sh5, sw5.astype(np.uint16), sp5, u_ctx5, bow_ctx5),
-        },
+        "orders": orders,
         "prune_meta": {
             "format": fmt, "theta": chosen_theta, "prob_alpha": prob_alpha, "disc_beta": disc_beta,
             "order_costs": list(order_costs), "collide_boost_high": collide_boost_high,
-            "homocode_margin": use_homocode_margin,
+            "homocode_margin": use_homocode_margin, "g2_injected_source": g2_injected_source,
             "unpruned_bytes": int(unpruned_bytes), "estimated_bytes": int(est_bytes),
             "counts": {"1": v_len, "2": int(len(sk2)), "3": int(len(sk3)), "4": int(len(sk4)), "5": int(len(sh5))},
-            "blocks": {"2": int(len(u_ctx2)), "3": int(len(u_ctx3)), "4": int(len(u_ctx4)), "5": int(len(u_ctx5))},
+            "blocks": {"2": int(len(orders[2][3])), "3": int(len(orders[3][3])), "4": int(len(orders[4][3])), "5": int(len(orders[5][3]))},
             "trie_ctx_counts": list(compute_tgrlm04_trie_counts(v_len, sk3, sk4, sh5)),
         },
     }
@@ -1465,6 +1710,12 @@ def _fit_lloyd_max_64(arr: np.ndarray, n_bins: int = 4096, max_iter: int = 60) -
     w = counts[nz].astype(np.float64)
     x = centers[nz].astype(np.float64)
     if len(x) <= 64:
+        uniq = np.unique(finite)
+        if len(uniq) <= 64:
+            cb = np.empty(64, dtype=np.float32)
+            cb[: len(uniq)] = uniq
+            cb[len(uniq) :] = uniq[-1]
+            return cb
         cb = np.empty(64, dtype=np.float64)
         cb[: len(x)] = x
         cb[len(x) :] = x[-1]
@@ -1749,6 +2000,250 @@ def write_tgrlm05(pruned: dict[str, Any], out_path: Path, force_sparse_bow: bool
     }
 
 
+def write_tgrlm06(pruned: dict[str, Any], out_path: Path, force_sparse_bow: bool = False) -> dict[str, Any]:
+    """Write `TGRLM06` binary (zero-header root-width bitpacked `G_2`-rank `succ_targets` + compressed `ext_tok`)."""
+    t0 = time.perf_counter()
+    vocab, prob1, orders = pruned["vocab"], pruned["prob1"], pruned["orders"]
+    unk_id = int(pruned.get("unknown_id", UNK_ID))
+    bos_id = int(pruned.get("bos_id", BOS_ID))
+    eos_id = int(pruned.get("eos_id", EOS_ID))
+    v_len = len(vocab)
+    assert v_len <= 65535 and 0 <= unk_id < v_len and 0 <= bos_id < v_len and 0 <= eos_id < v_len
+
+    quant_specs = _fit_all_quants(pruned)
+    q_prob1 = _quantize_prob(prob1, quant_specs[0][4], quant_specs[0][5])
+    q_prob1[bos_id] = 0
+
+    rkey_lvl3 = np.sort(_rev_ctx_u64(orders[5][3], 4))
+    u_rkey2_obs = np.sort(_rev_ctx_u64(orders[4][3], 3))
+    u_rkey1_obs = np.sort(_rev_ctx_u64(orders[3][3], 2))
+    rkey_lvl2 = np.union1d(u_rkey2_obs, rkey_lvl3 >> np.uint64(16)) if len(rkey_lvl3) > 0 else u_rkey2_obs
+    rkey_lvl1 = np.union1d(u_rkey1_obs, rkey_lvl2 >> np.uint64(16)) if len(rkey_lvl2) > 0 else u_rkey1_obs
+    level_rkeys = [np.arange(v_len, dtype=np.uint64), rkey_lvl1, rkey_lvl2, rkey_lvl3]
+    ctx_counts = [len(arr) for arr in level_rkeys]
+    succ_counts = [len(orders[lvl + 2][0]) for lvl in range(4)]
+
+    # Prepare lvl 0 G_2 table and root rank bitwidths
+    lvl0_ctx, lvl0_tgt = orders[2][0], orders[2][1]
+    lvl0_keys = (lvl0_ctx.astype(np.uint64) << np.uint64(16)) | lvl0_tgt.astype(np.uint64)
+    if len(lvl0_keys) > 1:
+        assert bool(np.all(lvl0_keys[:-1] < lvl0_keys[1:])), "TGRLM06 lvl 0 keys must be strictly sorted"
+    deg0 = np.bincount(lvl0_ctx.astype(np.int64), minlength=v_len).astype(np.uint32) if len(lvl0_ctx) > 0 else np.zeros(v_len, dtype=np.uint32)
+    lvl0_succ_starts = np.empty(v_len + 1, dtype=np.uint32)
+    lvl0_succ_starts[0] = 0
+    np.cumsum(deg0, dtype=np.uint32, out=lvl0_succ_starts[1:])
+    w_bits_per_root = _root_rank_bits_vec(deg0)
+
+    # Assert 100% G_2 closure before serializing lvl 1..3
+    for ord_n in (3, 4, 5):
+        c_arr, t_arr = orders[ord_n][0], orders[ord_n][1]
+        if len(c_arr) == 0:
+            continue
+        req_g2 = ((c_arr & np.uint64(0xFFFF)) << np.uint64(16)) | t_arr.astype(np.uint64)
+        pos = np.searchsorted(lvl0_keys, req_g2)
+        ok = len(lvl0_keys) > 0 and bool(np.all((pos < len(lvl0_keys)) & (lvl0_keys[np.minimum(pos, max(0, len(lvl0_keys) - 1))] == req_g2)))
+        assert ok, f"TGRLM06 requires 100% G_2 closure; missing root bigrams for order {ord_n}"
+
+    child_degs_list: list[np.ndarray | None] = [None, None, None, None]
+    for lvl in range(3):
+        c_parent = ctx_counts[lvl]
+        child_rk = level_rkeys[lvl + 1]
+        if len(child_rk) == 0:
+            child_degs_list[lvl] = np.zeros(c_parent, dtype=np.uint32)
+        else:
+            parent_rk = child_rk >> np.uint64(16)
+            p_idx = parent_rk.astype(np.int64) if lvl == 0 else np.searchsorted(level_rkeys[lvl], parent_rk)
+            if lvl > 0:
+                assert bool(np.all((p_idx < c_parent) & (level_rkeys[lvl][p_idx] == parent_rk)))
+            child_degs_list[lvl] = np.bincount(p_idx, minlength=c_parent).astype(np.uint32)
+
+    codebooks: list[np.ndarray] = []
+    prob_rmses: list[float] = []
+    for lvl in range(4):
+        prob_arr = orders[lvl + 2][2]
+        cb = _fit_lloyd_max_64(prob_arr)
+        codebooks.append(cb)
+        if len(prob_arr) > 0:
+            q6_tmp = _quantize_lloyd_max_6b(prob_arr, cb)
+            rmse = float(np.sqrt(np.mean((prob_arr.astype(np.float64) - cb[q6_tmp].astype(np.float64)) ** 2)))
+            prob_rmses.append(round(rmse, 6))
+        else:
+            prob_rmses.append(0.0)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    level_descs: list[bytes] = []
+    ext_pal_offs = [0, 0, 0]
+    ext_meta: list[dict[str, Any]] = []
+    ovf_report: list[dict[str, int]] = []
+    bow_modes: list[str] = []
+    succ_bits_report: list[int] = []
+
+    with out_path.open("wb") as fh:
+        fh.write(b"\x00" * TGRLM06_HEADER_SIZE)
+        vocab_offset = fh.tell()
+        vbuf = bytearray()
+        for i, tok in enumerate(vocab):
+            tb = tok.encode("utf-8")
+            vbuf.extend(struct.pack("<H", len(tb)))
+            vbuf.extend(tb)
+            vbuf.append(int(q_prob1[i]))
+            vbuf.append(0)
+        fh.write(vbuf)
+        vocab_bytes = len(vbuf)
+
+        def write_aligned(payload: bytes) -> int:
+            if not payload:
+                return 0
+            pos = fh.tell()
+            pad = (-pos) & 3
+            if pad:
+                fh.write(b"\x00" * pad)
+                pos += pad
+            fh.write(payload)
+            return pos
+
+        for lvl in range(4):
+            ord_n, ctx_len = lvl + 2, lvl + 1
+            rk_nodes, n_nodes = level_rkeys[lvl], ctx_counts[lvl]
+            ctx_arr, tgt_arr, prob_arr, u_ctx, bow_ctx = orders[ord_n]
+
+            if lvl == 0 or n_nodes == 0:
+                ext_tok_off = 0
+                ext_pal_cnt = 0
+                w_ext = 0
+            else:
+                ext_vals = (rk_nodes & np.uint64(0xFFFF)).astype("<u2")
+                pal, w_ext = _plan_ext_tok(ext_vals)
+                if pal is not None:
+                    ext_pal_offs[lvl - 1] = write_aligned(pal.tobytes())
+                    ext_pal_cnt = int(len(pal))
+                    ext_enc = np.searchsorted(pal, ext_vals).astype(np.uint16)
+                else:
+                    ext_pal_offs[lvl - 1] = 0
+                    ext_pal_cnt = 0
+                    ext_enc = ext_vals
+                ext_blob, _ = _pack_bits_fixed(ext_enc, w_ext)
+                ext_tok_off = write_aligned(ext_blob)
+                ext_meta.append({"lvl": lvl, "bits": w_ext, "pal_count": ext_pal_cnt})
+
+            bow_arr = np.zeros(n_nodes, dtype=np.uint8)
+            if len(u_ctx) > 0:
+                q_bows = _quantize_bow(bow_ctx, quant_specs[lvl][6], quant_specs[lvl][7])
+                obs_rk = _rev_ctx_u64(u_ctx, ctx_len)
+                obs_idx = obs_rk.astype(np.int64) if lvl == 0 else np.searchsorted(rk_nodes, obs_rk)
+                bow_arr[obs_idx] = q_bows
+            bow_rank_b, bow_data_b, bow_cnt, bow_mode = _encode_tgrlm05_bow(bow_arr, force_sparse=force_sparse_bow)
+            bow_rank_off = write_aligned(bow_rank_b)
+            bow_data_off = write_aligned(bow_data_b)
+            bow_modes.append(bow_mode)
+
+            n_succ = len(ctx_arr)
+            if n_succ == 0:
+                succ_degs = np.zeros(n_nodes, dtype=np.uint32)
+                node_of_entry = np.empty(0, dtype=np.int64)
+                t_sorted = np.empty(0, dtype="<u2")
+                q6_sorted = np.empty(0, dtype=np.uint8)
+            else:
+                q6_probs = _quantize_lloyd_max_6b(prob_arr, codebooks[lvl])
+                if lvl == 0:
+                    node_of_entry, t_sorted, q6_sorted = ctx_arr.astype(np.int64), tgt_arr.astype("<u2", copy=False), q6_probs
+                else:
+                    is_start = np.empty(n_succ, dtype=bool)
+                    is_start[0] = True
+                    is_start[1:] = ctx_arr[1:] != ctx_arr[:-1]
+                    starts = np.flatnonzero(is_start)
+                    ends = np.empty_like(starts)
+                    ends[:-1], ends[-1] = starts[1:], n_succ
+                    node_of_entry = np.repeat(np.searchsorted(rk_nodes, _rev_ctx_u64(u_ctx, ctx_len)), ends - starts)
+                    perm = np.lexsort((tgt_arr, node_of_entry))
+                    node_of_entry = node_of_entry[perm]
+                    t_sorted = tgt_arr[perm].astype("<u2", copy=False)
+                    q6_sorted = q6_probs[perm]
+                succ_degs = np.bincount(node_of_entry, minlength=n_nodes).astype(np.uint32)
+
+            sc_b, sd_b, so_b, succ_ovf_cnt = _encode_succinct_csr(succ_degs)
+            succ_ckpt_off = write_aligned(sc_b)
+            succ_deg_off = write_aligned(sd_b)
+            succ_ovf_off = write_aligned(so_b)
+
+            if lvl < 3:
+                cc_b, cd_b, co_b, child_ovf_cnt = _encode_succinct_csr(child_degs_list[lvl])  # type: ignore[arg-type]
+                child_ckpt_off = write_aligned(cc_b)
+                child_deg_off = write_aligned(cd_b)
+                child_ovf_off = write_aligned(co_b)
+            else:
+                child_ckpt_off = child_deg_off = child_ovf_off = child_ovf_cnt = 0
+
+            if n_succ == 0:
+                succ_targets_off = 0
+                succ_probs_off = 0
+                st_payload_bytes = 0
+                succ_bits_report.append(0)
+            elif lvl == 0:
+                succ_targets_off = write_aligned(t_sorted.tobytes())
+                succ_probs_off = write_aligned(_pack_6bit(q6_sorted))
+                st_payload_bytes = n_succ * 2
+                succ_bits_report.append(n_succ * 16)
+            else:
+                root_of_node = (rk_nodes >> np.uint64(lvl * 16)).astype(np.int64)
+                root_of_entry = root_of_node[node_of_entry]
+                g2_q = (root_of_entry.astype(np.uint64) << np.uint64(16)) | t_sorted.astype(np.uint64)
+                pos = np.searchsorted(lvl0_keys, g2_q)
+                assert bool(np.all((pos < len(lvl0_keys)) & (lvl0_keys[pos] == g2_q))), f"G_2 lookup failed at lvl {lvl}"
+                r0 = (pos - lvl0_succ_starts[root_of_entry]).astype(np.uint16)
+                widths = w_bits_per_root[root_of_entry]
+                assert bool(np.all(widths > 0)) and bool(np.all(r0 < deg0[root_of_entry]))
+                st_blob, st_payload_bytes = _pack_bits_varwidth(r0, widths)
+                succ_targets_off = write_aligned(st_blob)
+                succ_probs_off = write_aligned(_pack_6bit(q6_sorted))
+                succ_bits_report.append(int(widths.astype(np.int64).sum()))
+
+            desc = struct.pack(
+                "<11Q4IHHI",
+                ext_tok_off, bow_rank_off, bow_data_off,
+                succ_ckpt_off, succ_deg_off, succ_ovf_off,
+                child_ckpt_off, child_deg_off, child_ovf_off,
+                succ_targets_off, succ_probs_off,
+                bow_cnt, succ_ovf_cnt, child_ovf_cnt,
+                ext_pal_cnt, w_ext, 0, st_payload_bytes,
+            )
+            assert len(desc) == TGRLM05_LEVEL_DESC_BYTES
+            level_descs.append(desc)
+            ovf_report.append({"succ_ovf": succ_ovf_cnt, "child_ovf": child_ovf_cnt})
+
+        total_file_len = fh.tell()
+        hdr = bytearray(TGRLM06_HEADER_SIZE)
+        hdr[0:8] = TGRLM06_MAGIC
+        struct.pack_into(
+            "<IIQIIHHHHQQ", hdr, 8,
+            TGRLM06_VERSION, TGRLM06_HEADER_SIZE, total_file_len, MAX_ORDER, v_len,
+            unk_id, bos_id, eos_id, 0, vocab_offset, vocab_bytes,
+        )
+        struct.pack_into("<4I", hdr, 56, *ctx_counts)
+        struct.pack_into("<4I", hdr, 72, *succ_counts)
+        for i in range(5):
+            struct.pack_into("<iIiI", hdr, 88 + i * 16, *quant_specs[i][:4])
+        for lvl in range(4):
+            cb_bytes = codebooks[lvl].astype("<f4", copy=False).tobytes()
+            off = TGRLM05_CODEBOOKS_OFFSET + lvl * 256
+            hdr[off : off + 256] = cb_bytes
+        for lvl in range(4):
+            off = TGRLM05_LEVEL_DESC_OFFSET + lvl * TGRLM05_LEVEL_DESC_BYTES
+            hdr[off : off + TGRLM05_LEVEL_DESC_BYTES] = level_descs[lvl]
+        struct.pack_into("<3Q", hdr, TGRLM06_EXT_PAL_OFFS_OFFSET, *ext_pal_offs)
+        fh.seek(0)
+        fh.write(hdr)
+
+    return {
+        "format": "tgrlm06", "path": str(out_path), "total_bytes": int(total_file_len),
+        "total_mb": round(total_file_len / (1024 * 1024), 3), "vocab_count": v_len, "vocab_bytes": vocab_bytes,
+        "ctx_counts": ctx_counts, "succ_counts": succ_counts, "overflow_counts": ovf_report,
+        "bow_modes": bow_modes, "ext_meta": ext_meta, "succ_bits": succ_bits_report,
+        "prob_rmse_log10": prob_rmses, "elapsed_sec": round(time.perf_counter() - t0, 1),
+        "quant": _format_quant_report(quant_specs),
+    }
+
+
 def load_tgrlm04_to_numpy(tgrlm04_path: Path) -> dict[str, Any]:
     """Vectorized reader converting an existing `TGRLM04` binary into NumPy LM arrays (< 3s)."""
     t0 = time.perf_counter()
@@ -1881,6 +2376,265 @@ def load_tgrlm04_to_numpy(tgrlm04_path: Path) -> dict[str, Any]:
     }
 
 
+def _decode_succinct_csr_degs(raw: bytes, ctx_c: int, deg_off: int, ovf_off: int, ovf_cnt: int) -> np.ndarray:
+    if ctx_c == 0:
+        return np.empty(0, dtype=np.uint32)
+    degs = np.frombuffer(raw, dtype=np.uint8, count=ctx_c, offset=deg_off).astype(np.uint32)
+    if ovf_cnt > 0:
+        ovf = np.frombuffer(raw, dtype=[("n", "<u4"), ("d", "<u4")], count=ovf_cnt, offset=ovf_off)
+        degs[ovf["n"]] = ovf["d"]
+    return degs
+
+
+def _decode_tgrlm05_bows_vec(
+    raw: bytes, ctx_c: int, bow_rank_off: int, bow_data_off: int, bow_cnt: int, bmin: float, bstep: float,
+) -> np.ndarray:
+    if ctx_c == 0 or bow_data_off == 0 or bow_cnt == 0:
+        return np.zeros(ctx_c, dtype=np.float32)
+    if bow_rank_off == 0:
+        bow_q = np.frombuffer(raw, dtype=np.uint8, count=ctx_c, offset=bow_data_off)
+    else:
+        n_blks = (ctx_c + 31) // 32
+        ranks = np.frombuffer(raw, dtype=[("bm", "<u4"), ("rk", "<u4")], count=n_blks, offset=bow_rank_off)
+        bm = ranks["bm"]
+        bits = ((bm[:, None] >> np.arange(32, dtype=np.uint32)[None, :]) & np.uint32(1)).ravel()[:ctx_c] != 0
+        bow_q = np.zeros(ctx_c, dtype=np.uint8)
+        bow_q[bits] = np.frombuffer(raw, dtype=np.uint8, count=bow_cnt, offset=bow_data_off)
+    return np.where(bow_q == 0, 0.0, bmin + (bow_q.astype(np.float64) - 1.0) * bstep).astype(np.float32)
+
+
+def _unpack_6bit(raw: bytes, off: int, n: int) -> np.ndarray:
+    if n == 0:
+        return np.empty(0, dtype=np.uint8)
+    n_bytes = (n * 6 + 7) // 8
+    pad_bytes = ((n_bytes + 2) // 3) * 3
+    buf = np.zeros(pad_bytes, dtype=np.uint8)
+    buf[:n_bytes] = np.frombuffer(raw, dtype=np.uint8, count=n_bytes, offset=off)
+    g = buf.reshape(-1, 3).astype(np.uint32)
+    out = np.empty((len(g), 4), dtype=np.uint8)
+    out[:, 0] = (g[:, 0] & 0x3F).astype(np.uint8)
+    out[:, 1] = ((g[:, 0] >> 6) | ((g[:, 1] & 0x0F) << 2)).astype(np.uint8)
+    out[:, 2] = ((g[:, 1] >> 4) | ((g[:, 2] & 0x03) << 4)).astype(np.uint8)
+    out[:, 3] = (g[:, 2] >> 2).astype(np.uint8)
+    return out.ravel()[:n]
+
+
+def load_tgrlm05_to_numpy(tgrlm05_path: Path) -> dict[str, Any]:
+    """Vectorized reader converting an existing `TGRLM05` binary into NumPy LM arrays."""
+    t0 = time.perf_counter()
+    raw = tgrlm05_path.read_bytes()
+    if len(raw) < TGRLM05_HEADER_SIZE or raw[0:8] != TGRLM05_MAGIC:
+        raise ValueError(f"Invalid TGRLM05 binary: {tgrlm05_path}")
+    version, hdr_size, declared_len, max_order, v_len, unk_id, bos_id, eos_id, flags, vocab_off, vocab_bytes = struct.unpack_from("<IIQIIHHHHQQ", raw, 8)
+    if version != TGRLM05_VERSION or hdr_size != TGRLM05_HEADER_SIZE or declared_len != len(raw) or max_order != 5 or flags != 0:
+        raise ValueError(f"Invalid TGRLM05 header in {tgrlm05_path}")
+    ctx_counts = list(struct.unpack_from("<4I", raw, 56))
+    succ_counts = list(struct.unpack_from("<4I", raw, 72))
+    quant = [
+        (pmin_i / 1e7, pstep_u / 1e9, bmin_i / 1e7, bstep_u / 1e9)
+        for i in range(5)
+        for pmin_i, pstep_u, bmin_i, bstep_u in [struct.unpack_from("<iIiI", raw, 88 + i * 16)]
+    ]
+    codebooks = [
+        np.frombuffer(raw, dtype="<f4", count=64, offset=TGRLM05_CODEBOOKS_OFFSET + lvl * 256).copy()
+        for lvl in range(4)
+    ]
+
+    vocab: list[str] = []
+    prob1 = np.empty(v_len, dtype=np.float32)
+    pos = vocab_off
+    pmin0, pstep0, _, _ = quant[0]
+    for vid in range(v_len):
+        tlen = struct.unpack_from("<H", raw, pos)[0]
+        pos += 2
+        tok = raw[pos : pos + tlen].decode("utf-8", errors="replace")
+        pos += tlen
+        qp = raw[pos]
+        pos += 2
+        vocab.append(tok)
+        prob1[vid] = float(pmin0 + qp * pstep0)
+    tok2id = {t: i for i, t in enumerate(vocab)}
+
+    levels = [
+        struct.unpack_from("<11Q3I", raw, TGRLM05_LEVEL_DESC_OFFSET + lvl * TGRLM05_LEVEL_DESC_BYTES)
+        for lvl in range(4)
+    ]
+
+    fwd_ctx: list[np.ndarray] = [np.arange(v_len, dtype=np.uint64)]
+    node_bows: list[np.ndarray] = []
+    for lvl in range(4):
+        (
+            ext_off, bow_rank_off, bow_data_off,
+            _sc_off, _sd_off, _so_off,
+            _cc_off, cd_off, co_off,
+            _st_off, _sp_off,
+            bow_cnt, _so_cnt, co_cnt,
+        ) = levels[lvl]
+        c = ctx_counts[lvl]
+        _, _, bmin, bstep = quant[lvl]
+        node_bows.append(_decode_tgrlm05_bows_vec(raw, c, bow_rank_off, bow_data_off, bow_cnt, bmin, bstep))
+        if lvl < 3:
+            c_next = ctx_counts[lvl + 1]
+            if c_next == 0:
+                fwd_ctx.append(np.empty(0, dtype=np.uint64))
+            else:
+                cdegs = _decode_succinct_csr_degs(raw, c, cd_off, co_off, co_cnt)
+                parents = np.repeat(np.arange(c, dtype=np.int64), cdegs)
+                next_ext_off = levels[lvl + 1][0]
+                ext_tok = np.frombuffer(raw, dtype="<u2", count=c_next, offset=next_ext_off).astype(np.uint64)
+                shift = np.uint64((lvl + 1) * 16)
+                fwd_ctx.append((ext_tok << shift) | fwd_ctx[lvl][parents])
+
+    extracted_234: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    lossless_orders: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    h5 = np.empty(0, dtype=np.uint64)
+    w5 = np.empty(0, dtype=np.uint16)
+    p5 = np.empty(0, dtype=np.float32)
+
+    for lvl in range(4):
+        (
+            _ext_off, _bow_rank_off, _bow_data_off,
+            _sc_off, sd_off, so_off,
+            _cc_off, _cd_off, _co_off,
+            st_off, sp_off,
+            _bow_cnt, so_cnt, _co_cnt,
+        ) = levels[lvl]
+        c, s = ctx_counts[lvl], succ_counts[lvl]
+        if s == 0:
+            ctx_s = np.empty(0, dtype=np.uint64)
+            tgt_s = np.empty(0, dtype=np.uint16)
+            prob_s = np.empty(0, dtype=np.float32)
+            u_ctx = np.empty(0, dtype=np.uint64)
+            bow_ctx = np.empty(0, dtype=np.float32)
+        else:
+            sdegs = _decode_succinct_csr_degs(raw, c, sd_off, so_off, so_cnt)
+            node_of_s = np.repeat(np.arange(c, dtype=np.int64), sdegs)
+            ctx_of_s = fwd_ctx[lvl][node_of_s]
+            tgt_raw = np.frombuffer(raw, dtype="<u2", count=s, offset=st_off).astype(np.uint16)
+            q6_raw = _unpack_6bit(raw, sp_off, s)
+            prob_raw = codebooks[lvl][q6_raw].astype(np.float32, copy=False)
+            if lvl == 0:
+                ctx_s, tgt_s, prob_s = ctx_of_s, tgt_raw, prob_raw
+            else:
+                perm = np.lexsort((tgt_raw, ctx_of_s))
+                ctx_s, tgt_s, prob_s = ctx_of_s[perm], tgt_raw[perm], prob_raw[perm]
+            obs_nodes = np.flatnonzero(sdegs > 0)
+            u_ctx_raw = fwd_ctx[lvl][obs_nodes]
+            bow_raw = node_bows[lvl][obs_nodes]
+            u_perm = np.argsort(u_ctx_raw, kind="quicksort")
+            u_ctx, bow_ctx = u_ctx_raw[u_perm], bow_raw[u_perm]
+
+        lossless_orders[lvl + 2] = (ctx_s, tgt_s, prob_s, u_ctx, bow_ctx)
+        if lvl < 3:
+            k_arr = (ctx_s << np.uint64(16)) | tgt_s.astype(np.uint64)
+            if len(fwd_ctx[lvl + 1]) > 0:
+                c_next_perm = np.argsort(fwd_ctx[lvl + 1], kind="quicksort")
+                c_next_sorted = fwd_ctx[lvl + 1][c_next_perm]
+                b_next_sorted = node_bows[lvl + 1][c_next_perm]
+                b_arr, _ = _lookup_sorted_u64(c_next_sorted, b_next_sorted, k_arr, default=0.0)
+            else:
+                b_arr = np.zeros(len(k_arr), dtype=np.float32)
+            extracted_234[lvl + 2] = (k_arr, prob_s, b_arr)
+        else:
+            h5, w5, p5 = ctx_s, tgt_s, prob_s
+
+    print(
+        f"[tgrlm05->np] Loaded {tgrlm05_path.name} in {time.perf_counter() - t0:.2f}s: "
+        f"N1={v_len:,} N2={len(extracted_234[2][0]):,} N3={len(extracted_234[3][0]):,} "
+        f"N4={len(extracted_234[4][0]):,} N5={len(h5):,}",
+        flush=True,
+    )
+    return {
+        "vocab": vocab, "tok2id": tok2id, "prob1": prob1, "bow1": node_bows[0],
+        "unknown_id": unk_id, "bos_id": bos_id, "eos_id": eos_id,
+        "k2": extracted_234[2][0], "p2": extracted_234[2][1], "b2": extracted_234[2][2],
+        "k3": extracted_234[3][0], "p3": extracted_234[3][1], "b3": extracted_234[3][2],
+        "k4": extracted_234[4][0], "p4": extracted_234[4][1], "b4": extracted_234[4][2],
+        "h5": h5, "w5": w5, "p5": p5,
+        "lossless_orders": lossless_orders,
+    }
+
+
+def _build_no_prune_payload(model: dict[str, Any], out_fmt: str) -> dict[str, Any]:
+    v_len = len(model["vocab"])
+    g2_added = 0
+    if out_fmt == "tgrlm06":
+        req2 = _collect_required_g2_keys(model["k3"], model["k4"], model["h5"], model["w5"])
+        k2, p2, _b2, g2_added = _merge_missing_g2_bigrams(
+            model["k2"], model["p2"], model["b2"], req2, model["prob1"], model["bow1"],
+        )
+        if g2_added > 0 or "lossless_orders" not in model:
+            bow1, orders = _renormalize_orders_stolcke(
+                v_len, model["prob1"], k2, p2, model["k3"], model["p3"],
+                model["k4"], model["p4"], model["h5"], model["w5"], model["p5"],
+            )
+        else:
+            bow1, orders = model["bow1"], model["lossless_orders"]
+    elif "lossless_orders" in model:
+        bow1, orders = model["bow1"], model["lossless_orders"]
+    else:
+        bow1, orders = _renormalize_orders_stolcke(
+            v_len, model["prob1"], model["k2"], model["p2"], model["k3"], model["p3"],
+            model["k4"], model["p4"], model["h5"], model["w5"], model["p5"],
+        )
+    return {
+        "vocab": model["vocab"], "prob1": model["prob1"], "bow1": bow1,
+        "unknown_id": int(model.get("unknown_id", UNK_ID)),
+        "bos_id": int(model.get("bos_id", BOS_ID)),
+        "eos_id": int(model.get("eos_id", EOS_ID)),
+        "orders": orders,
+        "prune_meta": {
+            "format": out_fmt, "mode": "lossless_transcode", "g2_closure_added": g2_added,
+            "counts": {"1": v_len, "2": int(len(orders[2][0])), "3": int(len(orders[3][0])), "4": int(len(orders[4][0])), "5": int(len(orders[5][0]))},
+            "blocks": {"2": int(len(orders[2][3])), "3": int(len(orders[3][3])), "4": int(len(orders[4][3])), "5": int(len(orders[5][3]))},
+        },
+    }
+
+
+def transcode_to_succinct_trie(
+    in_path: Path, out_bin: Path, tiger_meta: dict[str, Any], out_fmt: str = "tgrlm06",
+    target_mb: float | None = None, no_prune: bool = False,
+    prob_alpha: float = 0.75, disc_beta: float = 1.10,
+    order_costs: tuple[float, float, float, float] | None = None,
+    orphan_mult: float = 3.0, second_entry_bonus: float = 2.4,
+    force_sparse_bow: bool = False,
+) -> dict[str, Any]:
+    if out_fmt not in ("tgrlm05", "tgrlm06"):
+        raise ValueError(f"Unsupported succinct output format: {out_fmt}")
+    t0 = time.perf_counter()
+    with in_path.open("rb") as fh:
+        magic = fh.read(8)
+    if magic == TGRLM04_MAGIC:
+        model = load_tgrlm04_to_numpy(in_path)
+    elif magic == TGRLM05_MAGIC:
+        model = load_tgrlm05_to_numpy(in_path)
+    else:
+        raise ValueError(f"Unsupported transcode source magic {magic!r} in {in_path}")
+    in_bytes = in_path.stat().st_size
+    if no_prune:
+        pruned = _build_no_prune_payload(model, out_fmt)
+    else:
+        assert target_mb is not None
+        pruned = prune_and_renormalize(
+            model, tiger_meta, target_mb=target_mb, prob_alpha=prob_alpha, disc_beta=disc_beta,
+            order_costs=order_costs, fmt=out_fmt, orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
+        )
+    del model
+    wmeta = (
+        write_tgrlm06(pruned, out_bin, force_sparse_bow=force_sparse_bow)
+        if out_fmt == "tgrlm06"
+        else write_tgrlm05(pruned, out_bin, force_sparse_bow=force_sparse_bow)
+    )
+    ratio = in_bytes / max(1, wmeta["total_bytes"])
+    print(
+        f"[transcode->{out_fmt}] {in_path.name} ({in_bytes / (1024*1024):.2f} MiB) -> {out_bin.name} "
+        f"({wmeta['total_mb']:.2f} MiB, {ratio:.2f}x) in {time.perf_counter() - t0:.2f}s | "
+        f"prob_rmse_log10={wmeta['prob_rmse_log10']}",
+        flush=True,
+    )
+    return {"prune_meta": pruned["prune_meta"], "binary": wmeta, "source_bytes": in_bytes, "compression_ratio": round(ratio, 4)}
+
+
 def transcode_tgrlm04_to_tgrlm05(
     in_tgrlm04: Path, out_bin: Path, tiger_meta: dict[str, Any],
     target_mb: float | None = None, no_prune: bool = False,
@@ -1889,38 +2643,12 @@ def transcode_tgrlm04_to_tgrlm05(
     orphan_mult: float = 3.0, second_entry_bonus: float = 2.4,
     force_sparse_bow: bool = False,
 ) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    model = load_tgrlm04_to_numpy(in_tgrlm04)
-    in_bytes = in_tgrlm04.stat().st_size
-    if no_prune:
-        v_len = len(model["vocab"])
-        orders = model["lossless_orders"]
-        pruned: dict[str, Any] = {
-            "vocab": model["vocab"], "prob1": model["prob1"], "bow1": model["bow1"],
-            "unknown_id": model["unknown_id"], "bos_id": model["bos_id"], "eos_id": model["eos_id"],
-            "orders": orders,
-            "prune_meta": {
-                "format": "tgrlm05", "mode": "lossless_transcode",
-                "counts": {"1": v_len, "2": int(len(orders[2][0])), "3": int(len(orders[3][0])), "4": int(len(orders[4][0])), "5": int(len(orders[5][0]))},
-                "blocks": {"2": int(len(orders[2][3])), "3": int(len(orders[3][3])), "4": int(len(orders[4][3])), "5": int(len(orders[5][3]))},
-            },
-        }
-    else:
-        assert target_mb is not None
-        pruned = prune_and_renormalize(
-            model, tiger_meta, target_mb=target_mb, prob_alpha=prob_alpha, disc_beta=disc_beta,
-            order_costs=order_costs, fmt="tgrlm05", orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
-        )
-    del model
-    wmeta = write_tgrlm05(pruned, out_bin, force_sparse_bow=force_sparse_bow)
-    ratio = in_bytes / max(1, wmeta["total_bytes"])
-    print(
-        f"[transcode] {in_tgrlm04.name} ({in_bytes / (1024*1024):.2f} MiB) -> {out_bin.name} "
-        f"({wmeta['total_mb']:.2f} MiB, {ratio:.2f}x) in {time.perf_counter() - t0:.2f}s | "
-        f"prob_rmse_log10={wmeta['prob_rmse_log10']}",
-        flush=True,
+    return transcode_to_succinct_trie(
+        in_tgrlm04, out_bin, tiger_meta, out_fmt="tgrlm05",
+        target_mb=target_mb, no_prune=no_prune, prob_alpha=prob_alpha, disc_beta=disc_beta,
+        order_costs=order_costs, orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
+        force_sparse_bow=force_sparse_bow,
     )
-    return {"prune_meta": pruned["prune_meta"], "binary": wmeta, "source_bytes": in_bytes, "compression_ratio": round(ratio, 4)}
 
 
 class _BinaryLMBase:
@@ -2410,9 +3138,330 @@ class TGRLM05Reader(_BinaryLMBase):
         return (total_log10 + uni) * LN10
 
 
-def open_lm_reader(bin_path: Path) -> TCSKNM03Reader | TGRLM04Reader | TGRLM05Reader:
+class TGRLM06Reader(_BinaryLMBase):
+    """Mmap-backed Python reader for `TGRLM06` (`G_2`-rank bitpacked succinct trie)."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        d = self._mm
+        if len(d) < TGRLM06_HEADER_SIZE or d[0:8] != TGRLM06_MAGIC:
+            raise ValueError("Invalid TGRLM06 magic header")
+        version, hdr_size, declared_len, max_order, self.vocab_count, self.unknown_id, self.bos_id, self.eos_id, self.flags, vocab_offset, vocab_bytes = struct.unpack_from("<IIQIIHHHHQQ", d, 8)
+        if version != TGRLM06_VERSION or hdr_size != TGRLM06_HEADER_SIZE or declared_len != len(d) or max_order != 5 or self.flags != 0 or vocab_offset < TGRLM06_HEADER_SIZE or vocab_offset + vocab_bytes > len(d):
+            raise ValueError("Invalid TGRLM06 header layout")
+
+        self.version = version
+        self.ctx_counts = list(struct.unpack_from("<4I", d, 56))
+        self.succ_counts = list(struct.unpack_from("<4I", d, 72))
+        if self.ctx_counts[0] != self.vocab_count:
+            raise ValueError("TGRLM06 ctx_counts[0] != vocab_count")
+        self.quant = [
+            (pmin_i / 1e7, pstep_u / 1e9, bmin_i / 1e7, bstep_u / 1e9)
+            for i in range(5)
+            for pmin_i, pstep_u, bmin_i, bstep_u in [struct.unpack_from("<iIiI", d, 88 + i * 16)]
+        ]
+        self.prob_codebooks: list[tuple[float, ...]] = []
+        for lvl in range(4):
+            cb = struct.unpack_from("<64f", d, TGRLM05_CODEBOOKS_OFFSET + lvl * 256)
+            if any(not math.isfinite(x) for x in cb):
+                raise ValueError(f"Non-finite TGRLM06 codebook on lvl {lvl}")
+            self.prob_codebooks.append(cb)
+        ext_pal_offs = struct.unpack_from("<3Q", d, TGRLM06_EXT_PAL_OFFS_OFFSET)
+
+        self.levels: list[dict[str, int]] = []
+        self.ext_to_pal: list[dict[int, int] | None] = [None, None, None]
+        for lvl in range(4):
+            vals = struct.unpack_from("<11Q4IHHI", d, TGRLM05_LEVEL_DESC_OFFSET + lvl * TGRLM05_LEVEL_DESC_BYTES)
+            (
+                ext_off, bow_rank_off, bow_data_off,
+                sc_off, sd_off, so_off,
+                cc_off, cd_off, co_off,
+                st_off, sp_off,
+                bow_cnt, so_cnt, co_cnt,
+                ext_pal_cnt, ext_bits, reserved_u16, st_bytes,
+            ) = vals
+            if reserved_u16 != 0:
+                raise ValueError(f"Non-zero reserved field on TGRLM06 lvl {lvl}")
+            c, s = self.ctx_counts[lvl], self.succ_counts[lvl]
+            n_blks = (c + 31) // 32
+            if lvl == 0:
+                if ext_off != 0 or ext_pal_cnt != 0 or ext_bits != 0:
+                    raise ValueError("TGRLM06 lvl 0 ext_tok metadata must be 0")
+            elif c > 0:
+                if not (1 <= ext_bits <= 16):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} ext_bits {ext_bits}")
+                ext_bytes = (c * ext_bits + 7) // 8 + 8
+                if ext_off < TGRLM06_HEADER_SIZE or ext_off + ext_bytes > len(d):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} ext_tok bounds")
+                pal_off = ext_pal_offs[lvl - 1]
+                if ext_pal_cnt > 0:
+                    if pal_off < TGRLM06_HEADER_SIZE or pal_off + ext_pal_cnt * 2 > len(d):
+                        raise ValueError(f"Invalid TGRLM06 lvl {lvl} ext_pal bounds")
+                    pal = struct.unpack_from(f"<{ext_pal_cnt}H", d, pal_off)
+                    self.ext_to_pal[lvl - 1] = {tok: idx for idx, tok in enumerate(pal)}
+                elif pal_off != 0:
+                    raise ValueError(f"Non-zero TGRLM06 lvl {lvl} ext_pal_off with zero count")
+            if bow_data_off != 0:
+                if bow_rank_off != 0:
+                    if bow_rank_off + n_blks * 8 > len(d) or bow_data_off + bow_cnt > len(d):
+                        raise ValueError(f"Invalid TGRLM06 lvl {lvl} sparse bow bounds")
+                elif bow_cnt != c or bow_data_off + c > len(d):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} dense bow bounds")
+            if c > 0:
+                if sc_off + (n_blks + 1) * 4 > len(d) or sd_off + c > len(d):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} succ CSR bounds")
+                if struct.unpack_from("<I", d, sc_off)[0] != 0 or struct.unpack_from("<I", d, sc_off + n_blks * 4)[0] != s:
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} succ CSR endpoints")
+                if lvl < 3:
+                    if cc_off + (n_blks + 1) * 4 > len(d) or cd_off + c > len(d):
+                        raise ValueError(f"Invalid TGRLM06 lvl {lvl} child CSR bounds")
+                    if struct.unpack_from("<I", d, cc_off)[0] != 0 or struct.unpack_from("<I", d, cc_off + n_blks * 4)[0] != self.ctx_counts[lvl + 1]:
+                        raise ValueError(f"Invalid TGRLM06 lvl {lvl} child CSR endpoints")
+            if s > 0:
+                if lvl == 0:
+                    if st_bytes != s * 2 or st_off + s * 2 > len(d):
+                        raise ValueError("Invalid TGRLM06 lvl 0 succ_targets bounds")
+                elif st_bytes == 0 or st_off + st_bytes + 8 > len(d):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} bitpacked succ_targets bounds")
+                if sp_off + (s * 6 + 7) // 8 > len(d):
+                    raise ValueError(f"Invalid TGRLM06 lvl {lvl} succ_probs bounds")
+            self.levels.append({
+                "ctx_count": c, "succ_count": s, "ext_off": ext_off, "ext_bits": ext_bits,
+                "bow_rank_off": bow_rank_off, "bow_data_off": bow_data_off, "bow_cnt": bow_cnt,
+                "sc_off": sc_off, "sd_off": sd_off, "so_off": so_off, "so_cnt": so_cnt,
+                "cc_off": cc_off, "cd_off": cd_off, "co_off": co_off, "co_cnt": co_cnt,
+                "st_off": st_off, "sp_off": sp_off, "st_bytes": st_bytes,
+            })
+
+        # Reconstruct lvl0 starts, rank bitwidths, and root_bit_delta[3][vocab_count]
+        self.lvl0_succ_starts = self._expand_csr_starts(self.levels[0]["ctx_count"], self.levels[0]["sd_off"], self.levels[0]["so_off"], self.levels[0]["so_cnt"])
+        self.lvl0_child_starts = self._expand_csr_starts(self.levels[0]["ctx_count"], self.levels[0]["cd_off"], self.levels[0]["co_off"], self.levels[0]["co_cnt"])
+        self.lvl0_rank_bits = [_root_rank_bits_scalar(self.lvl0_succ_starts[i + 1] - self.lvl0_succ_starts[i]) for i in range(self.vocab_count)]
+        self.root_bit_delta: list[list[int]] = [[0] * self.vocab_count for _ in range(3)]
+        item_lo = [0, 0, 0]
+        bit_cursor = [0, 0, 0]
+        for n0 in range(self.vocab_count):
+            w = self.lvl0_rank_bits[n0]
+            n1_hi = self.lvl0_child_starts[n0 + 1]
+            n2_hi = self._csr_prefix_sum(self.levels[1]["ctx_count"], self.ctx_counts[2], self.levels[1]["cc_off"], self.levels[1]["cd_off"], self.levels[1]["co_off"], self.levels[1]["co_cnt"], n1_hi) if self.levels[1]["ctx_count"] > 0 else 0
+            n3_hi = self._csr_prefix_sum(self.levels[2]["ctx_count"], self.ctx_counts[3], self.levels[2]["cc_off"], self.levels[2]["cd_off"], self.levels[2]["co_off"], self.levels[2]["co_cnt"], n2_hi) if self.levels[2]["ctx_count"] > 0 else 0
+            for lvl_idx, node_hi in enumerate((n1_hi, n2_hi, n3_hi)):
+                lm = self.levels[lvl_idx + 1]
+                it_hi = self._csr_prefix_sum(lm["ctx_count"], lm["succ_count"], lm["sc_off"], lm["sd_off"], lm["so_off"], lm["so_cnt"], node_hi) if lm["ctx_count"] > 0 else 0
+                cnt = it_hi - item_lo[lvl_idx]
+                if cnt > 0 and w == 0:
+                    raise ValueError(f"TGRLM06 G_2 closure violation at root {n0}")
+                self.root_bit_delta[lvl_idx][n0] = bit_cursor[lvl_idx] - item_lo[lvl_idx] * w
+                bit_cursor[lvl_idx] += cnt * w
+                item_lo[lvl_idx] = it_hi
+        for lvl_idx in range(3):
+            exp_bytes = (bit_cursor[lvl_idx] + 7) // 8
+            if exp_bytes != self.levels[lvl_idx + 1]["st_bytes"]:
+                raise ValueError(f"TGRLM06 lvl {lvl_idx + 1} bitpacked succ_targets byte mismatch: {exp_bytes} vs {self.levels[lvl_idx + 1]['st_bytes']}")
+        self._load_vocab(vocab_offset, vocab_bytes, 1)
+
+    def _expand_csr_starts(self, ctx_c: int, deg_off: int, ovf_off: int, ovf_cnt: int) -> list[int]:
+        d = self._mm
+        ovf: dict[int, int] = {}
+        for i in range(ovf_cnt):
+            n, deg = struct.unpack_from("<II", d, ovf_off + i * 8)
+            ovf[n] = deg
+        starts = [0] * (ctx_c + 1)
+        cum = 0
+        for i in range(ctx_c):
+            b = d[deg_off + i]
+            cum += b if b < 255 else ovf[i]
+            starts[i + 1] = cum
+        return starts
+
+    def _lookup_ovf(self, ovf_off: int, ovf_cnt: int, node: int) -> int:
+        d = self._mm
+        lo, hi = 0, ovf_cnt
+        while lo < hi:
+            mid = (lo + hi) // 2
+            n, deg = struct.unpack_from("<II", d, ovf_off + mid * 8)
+            if n < node:
+                lo = mid + 1
+            elif n > node:
+                hi = mid
+            else:
+                return deg
+        raise ValueError(f"Missing CSR overflow entry for node {node}")
+
+    def _csr_prefix_sum(self, ctx_c: int, total: int, ckpt_off: int, deg_off: int, ovf_off: int, ovf_cnt: int, node: int) -> int:
+        if ctx_c == 0 or total == 0:
+            return 0
+        if node == ctx_c:
+            return total
+        d = self._mm
+        blk = node >> 5
+        base = blk << 5
+        blk_start, blk_end = struct.unpack_from("<II", d, ckpt_off + blk * 4)
+        span = blk_end - blk_start
+        if span == 0 or node == base:
+            return blk_start
+        if span < 255:
+            return blk_start + sum(d[deg_off + base : deg_off + node])
+        lo = blk_start
+        for i in range(node - base):
+            b = d[deg_off + base + i]
+            lo += b if b < 255 else self._lookup_ovf(ovf_off, ovf_cnt, base + i)
+        return lo
+
+    def _csr_range(self, ctx_c: int, total: int, ckpt_off: int, deg_off: int, ovf_off: int, ovf_cnt: int, node: int) -> tuple[int, int] | None:
+        if node >= ctx_c or total == 0:
+            return None
+        d = self._mm
+        last_b = d[deg_off + node]
+        if last_b == 0:
+            return None
+        lo = self._csr_prefix_sum(ctx_c, total, ckpt_off, deg_off, ovf_off, ovf_cnt, node)
+        deg = last_b if last_b < 255 else self._lookup_ovf(ovf_off, ovf_cnt, node)
+        hi = lo + deg
+        return (lo, hi) if lo < hi <= total else None
+
+    def _read_bits_u16(self, base: int, bit_pos: int, width: int) -> int:
+        off = base + (bit_pos >> 3)
+        word = struct.unpack_from("<Q", self._mm, off)[0]
+        return (word >> (bit_pos & 7)) & ((1 << width) - 1)
+
+    def _search_bits_u16(self, base: int, bit_base: int, length: int, width: int, target: int) -> int | None:
+        if length <= 8:
+            bp = bit_base
+            for i in range(length):
+                v = self._read_bits_u16(base, bp, width)
+                if v >= target:
+                    return i if v == target else None
+                bp += width
+            return None
+        lo, hi = 0, length
+        while lo < hi:
+            mid = (lo + hi) // 2
+            v = self._read_bits_u16(base, bit_base + mid * width, width)
+            if v < target:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < length and self._read_bits_u16(base, bit_base + lo * width, width) == target:
+            return lo
+        return None
+
+    def _read_u6(self, base: int, idx: int) -> int:
+        d = self._mm
+        bit_pos = idx * 6
+        off = base + (bit_pos >> 3)
+        shift = bit_pos & 7
+        if shift <= 2:
+            return (d[off] >> shift) & 0x3F
+        return ((d[off] | (d[off + 1] << 8)) >> shift) & 0x3F
+
+    def _decode_bow(self, lvl: int, node: int) -> float:
+        lm = self.levels[lvl]
+        if lm["bow_data_off"] == 0 or lm["bow_cnt"] == 0:
+            return 0.0
+        d = self._mm
+        if lm["bow_rank_off"] == 0:
+            bow_q = d[lm["bow_data_off"] + node]
+        else:
+            blk, bit = node >> 5, node & 31
+            bm, cum = struct.unpack_from("<II", d, lm["bow_rank_off"] + blk * 8)
+            if (bm & (1 << bit)) == 0:
+                return 0.0
+            idx = cum + (bm & ((1 << bit) - 1)).bit_count()
+            bow_q = d[lm["bow_data_off"] + idx]
+        if bow_q == 0:
+            return 0.0
+        _, _, bmin, bstep = self.quant[lvl]
+        return bmin + (bow_q - 1) * bstep
+
+    def _find_child(self, parent_lvl: int, parent_node: int, ext_tok: int) -> int | None:
+        pal_map = self.ext_to_pal[parent_lvl]
+        if pal_map is not None:
+            key = pal_map.get(ext_tok)
+            if key is None:
+                return None
+        else:
+            key = ext_tok
+        if parent_lvl == 0:
+            lo, hi = self.lvl0_child_starts[parent_node], self.lvl0_child_starts[parent_node + 1]
+            if lo >= hi:
+                return None
+        else:
+            lm = self.levels[parent_lvl]
+            rng = self._csr_range(lm["ctx_count"], self.ctx_counts[parent_lvl + 1], lm["cc_off"], lm["cd_off"], lm["co_off"], lm["co_cnt"], parent_node)
+            if rng is None:
+                return None
+            lo, hi = rng
+        nl = self.levels[parent_lvl + 1]
+        w = nl["ext_bits"]
+        local = self._search_bits_u16(nl["ext_off"], lo * w, hi - lo, w, key)
+        return None if local is None else lo + local
+
+    def step_ln_prob(self, history: list[int], cp: int) -> float:
+        target = self.id_of(cp)
+        ids_full = [self.id_of(x) for x in history[-4:]]
+        n = len(ids_full)
+        nodes: list[int] = []
+        if n >= 1 and (c1 := ids_full[n - 1]) < self.ctx_counts[0]:
+            nodes.append(c1)
+            cur = c1
+            for lvl in range(1, n):
+                nxt = self._find_child(lvl - 1, cur, ids_full[n - 1 - lvl])
+                if nxt is None:
+                    break
+                nodes.append(nxt)
+                cur = nxt
+
+        if not nodes:
+            uni = self.unigram_log10[target] if target < len(self.unigram_log10) else -8.0
+            return uni * LN10
+
+        n0 = nodes[0]
+        lo0, hi0 = self.lvl0_succ_starts[n0], self.lvl0_succ_starts[n0 + 1]
+        d = self._mm
+        st0 = self.levels[0]["st_off"]
+        hit0: int | None = None
+        if lo0 < hi0:
+            lo, hi = lo0, hi0
+            while lo < hi:
+                mid = (lo + hi) // 2
+                v = struct.unpack_from("<H", d, st0 + mid * 2)[0]
+                if v < target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < hi0 and struct.unpack_from("<H", d, st0 + lo * 2)[0] == target:
+                hit0 = lo
+
+        if hit0 is None:
+            total_bow = sum(self._decode_bow(lvl, nodes[lvl]) for lvl in range(len(nodes)))
+            uni = self.unigram_log10[target] if target < len(self.unigram_log10) else -8.0
+            return (total_bow + uni) * LN10
+
+        r0 = hit0 - lo0
+        w = self.lvl0_rank_bits[n0]
+        acc_bow = 0.0
+        for lvl in range(len(nodes) - 1, 0, -1):
+            node = nodes[lvl]
+            lm = self.levels[lvl]
+            rng = self._csr_range(lm["ctx_count"], lm["succ_count"], lm["sc_off"], lm["sd_off"], lm["so_off"], lm["so_cnt"], node)
+            if rng is not None:
+                lo, hi = rng
+                bit_base = self.root_bit_delta[lvl - 1][n0] + lo * w
+                local = self._search_bits_u16(lm["st_off"], bit_base, hi - lo, w, r0)
+                if local is not None:
+                    q6 = self._read_u6(lm["sp_off"], lo + local)
+                    return (acc_bow + self.prob_codebooks[lvl][q6]) * LN10
+            acc_bow += self._decode_bow(lvl, node)
+        q6_0 = self._read_u6(self.levels[0]["sp_off"], hit0)
+        return (acc_bow + self.prob_codebooks[0][q6_0]) * LN10
+
+
+def open_lm_reader(bin_path: Path) -> TCSKNM03Reader | TGRLM04Reader | TGRLM05Reader | TGRLM06Reader:
     with bin_path.open("rb") as fh:
         magic = fh.read(8)
+    if magic == TGRLM06_MAGIC:
+        return TGRLM06Reader(bin_path)
     if magic == TGRLM05_MAGIC:
         return TGRLM05Reader(bin_path)
     if magic == TGRLM04_MAGIC:
@@ -2681,10 +3730,108 @@ def run_self_test() -> None:
         finally:
             r_hm.close()
 
+        # --- TGRLM06 end-to-end self-test ---
+        # 1. Direct ARPA build -> TGRLM06 + exact byte estimator check + exact (< 1e-12) parity vs TGRLM05 on identical G_2-closed payload
+        par_t6_arpa_p = td_p / "parity_t6_arpa.bin"
+        par_t5_g2_p = td_p / "parity_t5_g2.bin"
+        p_par6 = prune_and_renormalize(m_par, {}, target_mb=1.0, fmt="tgrlm06")
+        assert p_par6["prune_meta"]["g2_injected_source"] > 0
+        w_par6 = write_tgrlm06(p_par6, par_t6_arpa_p, force_sparse_bow=True)
+        write_tgrlm05(p_par6, par_t5_g2_p, force_sparse_bow=True)
+        assert par_t6_arpa_p.read_bytes()[:8] == TGRLM06_MAGIC
+        assert abs(p_par6["prune_meta"]["estimated_bytes"] - w_par6["total_bytes"]) <= 128
+
+        rt_t5_chk, rt_t6_chk = TGRLM05Reader(par_t5_g2_p), open_lm_reader(par_t6_arpa_p)
+        t6_max_diff = 0.0
+        try:
+            assert isinstance(rt_t6_chk, TGRLM06Reader)
+            pool_cps = [BOS_CP, EOS_CP, ord("饕")] + [ord(c) for c in chars_p]
+            s5_list = sorted(s5)
+            for qi in range(500):
+                if qi < len(s5_list):
+                    a, b, c, d, e = s5_list[qi]
+                    hist, tgt = [ord(a), ord(b), ord(c), ord(d)], ord(e)
+                elif qi < 2 * len(s5_list):
+                    a, b, c, d, _ = s5_list[qi - len(s5_list)]
+                    hist, tgt = [ord(a), ord(b), ord(c), ord(d)], rng.choice(pool_cps)
+                else:
+                    hist = [rng.choice(pool_cps) for _ in range(rng.randint(0, 5))]
+                    tgt = rng.choice(pool_cps)
+                diff = abs(rt_t5_chk.step_ln_prob(hist, tgt) - rt_t6_chk.step_ln_prob(hist, tgt))
+                t6_max_diff = max(t6_max_diff, diff)
+                assert diff < 1e-12, f"TGRLM06 vs TGRLM05 diff {diff} on query #{qi}"
+        finally:
+            rt_t5_chk.close()
+            rt_t6_chk.close()
+
+        # 2. Lossless transcode --from-tgrlm04 -> TGRLM06 (auto-repairs unclosed TGRLM04 via G_2 closure + Stolcke renorm)
+        par_t6_tc_p = td_p / "parity_t6_from_t4.bin"
+        t6_from_t4 = transcode_to_succinct_trie(par_tr_p, par_t6_tc_p, {}, out_fmt="tgrlm06", no_prune=True, force_sparse_bow=True)
+        assert t6_from_t4["binary"]["format"] == "tgrlm06"
+        assert t6_from_t4["binary"]["bow_modes"][0] == "sparse"
+        assert t6_from_t4["prune_meta"]["g2_closure_added"] > 0
+        rt_t6_tc = open_lm_reader(par_t6_tc_p)
+        try:
+            assert isinstance(rt_t6_tc, TGRLM06Reader)
+            for a, b, c, d, e in sorted(s5)[:20]:
+                assert math.isfinite(rt_t6_tc.step_ln_prob([ord(a), ord(b), ord(c), ord(d)], ord(e)))
+        finally:
+            rt_t6_tc.close()
+
+        # 3. Overflow multi-width (w_bits = 10 on deg_0 = 320, w_bits = 8 on deg_0 <= 256) TGRLM04/TGRLM05 -> TGRLM06
+        t6_ovf_p = td_p / "ovf_t6.bin"
+        t6_ovf_from_t5_p = td_p / "ovf_t6_from_t5.bin"
+        transcode_to_succinct_trie(t4_ovf_p, t6_ovf_p, {}, out_fmt="tgrlm06", no_prune=True)
+        transcode_to_succinct_trie(t5_ovf_p, t6_ovf_from_t5_p, {}, out_fmt="tgrlm06", no_prune=True)
+        ro5_ovf, ro6_ovf, ro6_from_t5 = TGRLM05Reader(t5_ovf_p), TGRLM06Reader(t6_ovf_p), TGRLM06Reader(t6_ovf_from_t5_p)
+        try:
+            for idx in (0, 1, 5, 150, 254, 255, 256, 319):
+                v5 = ro5_ovf.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
+                v6 = ro6_ovf.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
+                v6b = ro6_from_t5.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
+                assert abs(v5 - v6) < 1e-12 and abs(v5 - v6b) < 1e-12
+            for h_q, t_q in (
+                ([ord(chars_ovf[0])], ord(chars_ovf[335])),
+                ([ord(chars_ovf[1])], ord(chars_ovf[2])),
+                ([ord(chars_ovf[40])], ord(chars_ovf[41])),
+                ([BOS_CP, ord(chars_ovf[0])], ord(chars_ovf[5])),
+                ([BOS_CP, ord(chars_ovf[0])], ord(chars_ovf[335])),  # lvl 0 miss + lvl 1 bow accumulation!
+                ([ord(chars_ovf[0]), ord(chars_ovf[1])], ord(chars_ovf[2])),
+            ):
+                v5 = ro5_ovf.step_ln_prob(h_q, t_q)
+                v6 = ro6_ovf.step_ln_prob(h_q, t_q)
+                assert abs(v5 - v6) < 1e-12, f"Overflow TGRLM06 mismatch: {v5} vs {v6}"
+        finally:
+            ro5_ovf.close()
+            ro6_ovf.close()
+            ro6_from_t5.close()
+
+        # 4. Homocode-margin pruned --from-tgrlm04 -> TGRLM06 + forced missing-G_2 closure restoration
+        t6_hm_p = td_p / "parity_t6_hm_pruned.bin"
+        t6_hm_res = transcode_to_succinct_trie(par_tr_p, t6_hm_p, hm_meta, out_fmt="tgrlm06", target_mb=0.004, no_prune=False)
+        assert t6_hm_res["binary"]["total_bytes"] < t6_from_t4["binary"]["total_bytes"]
+        # Synthetic unclosed source model (drop one required root bigram from k2) -> verify 100% G_2 closure restores it
+        m_unclosed = dict(m_par)
+        drop_mask = np.ones(len(m_par["k2"]), dtype=bool)
+        if len(drop_mask) > 5:
+            drop_mask[len(drop_mask) // 2] = False
+        m_unclosed["k2"] = m_par["k2"][drop_mask]
+        m_unclosed["p2"] = m_par["p2"][drop_mask]
+        m_unclosed["b2"] = m_par["b2"][drop_mask]
+        t6_closed_p = td_p / "parity_t6_g2_restored.bin"
+        p_closed = prune_and_renormalize(m_unclosed, hm_meta, target_mb=1.0, fmt="tgrlm06")
+        w_closed = write_tgrlm06(p_closed, t6_closed_p)
+        assert w_closed["format"] == "tgrlm06"
+        r_cl = TGRLM06Reader(t6_closed_p)
+        try:
+            assert math.isfinite(r_cl.step_ln_prob([ord(chars_p[0]), ord(chars_p[1])], ord(chars_p[2])))
+        finally:
+            r_cl.close()
+
     print(
         f"[self-test] PASS in {time.perf_counter() - t0:.2f}s | tc_bytes={wmeta_tc['total_bytes']} "
         f"tr_bytes={wmeta_tr['total_bytes']} | 500q_t4_diff={max_abs_diff:.2e} | "
-        f"500q_t5_rmse={t5_rmse:.4f} ovf_rmse={ovf_rmse:.4f}",
+        f"500q_t5_rmse={t5_rmse:.4f} ovf_rmse={ovf_rmse:.4f} | 500q_t6_diff={t6_max_diff:.2e}",
         flush=True,
     )
 
@@ -2701,19 +3848,24 @@ def resolve_fivegram_cli_config(args: argparse.Namespace) -> dict[str, Any]:
         out_bin = args.out_bin if args.out_bin is not None else Path("/content/tiger-fivegram-trie135m.bin")
     else:
         target_chars = args.target_chars if args.target_chars is not None else 420_000_000
-        target_mb = args.target_mb if args.target_mb is not None else (25.0 if args.format == "tgrlm05" else 37.8)
+        target_mb = args.target_mb if args.target_mb is not None else (25.0 if args.format in ("tgrlm05", "tgrlm06") else 37.8)
         min_vocab = args.min_vocab if args.min_vocab is not None else 16500
         max_vocab = args.max_vocab if args.max_vocab is not None else 18000
         lmplz_prune = list(args.lmplz_prune) if args.lmplz_prune is not None else [0, 0, 0, 1, 1]
         default_trie_costs = (0.20, 0.70, 0.34, 0.15)
         collide_boost_high = args.collide_boost_high if args.collide_boost_high is not None else 8.0
-        default_name = "/content/tiger-fivegram-trie25m.bin" if args.format == "tgrlm05" else "/content/tiger-fivegram-trie35m.bin"
+        if args.format == "tgrlm06":
+            default_name = "/content/tiger-fivegram-tgrlm06-25m.bin"
+        elif args.format == "tgrlm05":
+            default_name = "/content/tiger-fivegram-trie25m.bin"
+        else:
+            default_name = "/content/tiger-fivegram-trie35m.bin"
         out_bin = args.out_bin if args.out_bin is not None else Path(default_name)
 
     order_costs = (
         tuple(args.order_costs)
         if args.order_costs is not None
-        else (default_trie_costs if args.format in ("tgrlm04", "tgrlm05") else (1.0, 1.30, 1.65, 2.00))
+        else (default_trie_costs if args.format in ("tgrlm04", "tgrlm05", "tgrlm06") else (1.0, 1.30, 1.65, 2.00))
     )
     return {
         "target_chars": target_chars,
@@ -2728,11 +3880,13 @@ def resolve_fivegram_cli_config(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Build compact TGRLM05, TGRLM04, or TCSKNM03 v2 5-gram LM for tiger-mixed-ime.")
+    ap = argparse.ArgumentParser(description="Build compact TGRLM06, TGRLM05, TGRLM04, or TCSKNM03 v2 5-gram LM for tiger-mixed-ime.")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--format", choices=["tgrlm05", "tgrlm04", "tcsknm03"], default="tgrlm04")
+    ap.add_argument("--format", choices=["tgrlm06", "tgrlm05", "tgrlm04", "tcsknm03"], default="tgrlm04")
+    ap.add_argument("--from-arpa", type=Path, default=None, help="Build directly from an existing ARPA file without corpus streaming or lmplz")
     ap.add_argument("--from-tgrlm04", type=Path, default=None, help="Fast transcode & prune directly from an existing TGRLM04 .bin without lmplz")
-    ap.add_argument("--no-prune", action="store_true", help="Lossless structure + 6-bit Lloyd-Max recompression when transcoding --from-tgrlm04")
+    ap.add_argument("--from-tgrlm05", type=Path, default=None, help="Fast transcode & prune directly from an existing TGRLM05 .bin without lmplz")
+    ap.add_argument("--no-prune", action="store_true", help="Lossless structure + 6-bit Lloyd-Max recompression when transcoding --from-tgrlm04/--from-tgrlm05/--from-arpa")
     ap.add_argument("--max-135m", action="store_true", help="Apply TGRLM04-Max 138 MB / 680M-char / 19,500..21,500-vocab preset")
     ap.add_argument("--corpus-mix", choices=["v2", "v1"], default="v2")
     ap.add_argument("--tigress-dict", type=Path, default=Path("/content/tigress.dict.yaml"))
@@ -2776,6 +3930,8 @@ def main() -> None:
         assert ovr_cfg["max_vocab"] == 20000 and ovr_cfg["collide_boost_high"] == 9.5 and ovr_cfg["order_costs"] == (0.3, 0.6, 0.2, 0.1)
         t5_cfg = resolve_fivegram_cli_config(ap.parse_args(["--format", "tgrlm05"]))
         assert t5_cfg["target_mb"] == 25.0 and t5_cfg["order_costs"] == (0.20, 0.70, 0.34, 0.15)
+        t6_cfg = resolve_fivegram_cli_config(ap.parse_args(["--format", "tgrlm06"]))
+        assert t6_cfg["target_mb"] == 25.0 and t6_cfg["order_costs"] == (0.20, 0.70, 0.34, 0.15)
         run_self_test()
         return
 
@@ -2783,6 +3939,8 @@ def main() -> None:
         raise RuntimeError("numpy is required to build 5-gram binaries; install numpy first.")
     if args.from_tgrlm04 is not None and args.format == "tgrlm04":
         args.format = "tgrlm05"
+    if args.from_tgrlm05 is not None and args.format == "tgrlm04":
+        args.format = "tgrlm06"
     resolved = resolve_fivegram_cli_config(args)
     target_chars = resolved["target_chars"]
     target_mb = resolved["target_mb"]
@@ -2795,16 +3953,19 @@ def main() -> None:
 
     t_all = time.perf_counter()
 
-    if args.from_tgrlm04 is not None:
+    if args.from_tgrlm04 is not None or args.from_tgrlm05 is not None:
+        src_path = args.from_tgrlm04 if args.from_tgrlm04 is not None else args.from_tgrlm05
+        assert src_path is not None
+        src_mode = "from_tgrlm04" if args.from_tgrlm04 is not None else "from_tgrlm05"
         tiger_meta = load_tiger_metadata(args.tigress_dict, args.zh_lm, max_vocab_chars=30000, top_common_n=6500)
-        res = transcode_tgrlm04_to_tgrlm05(
-            args.from_tgrlm04, out_bin, tiger_meta, target_mb=target_mb, no_prune=args.no_prune,
+        res = transcode_to_succinct_trie(
+            src_path, out_bin, tiger_meta, out_fmt=args.format, target_mb=target_mb, no_prune=args.no_prune,
             prob_alpha=args.prob_alpha, disc_beta=args.disc_beta, order_costs=order_costs,
             orphan_mult=args.orphan_mult, second_entry_bonus=args.second_entry_bonus,
         )
         diag = evaluate_diagnostic_pairs(out_bin)
         report = {
-            "mode": "from_tgrlm04", "source": str(args.from_tgrlm04), "no_prune": args.no_prune,
+            "mode": src_mode, "format": args.format, "source": str(src_path), "no_prune": args.no_prune,
             "target_mb": target_mb, "prune": res["prune_meta"], "binary": res["binary"],
             "source_bytes": res["source_bytes"], "compression_ratio": res["compression_ratio"],
             "diagnostic_pairs": diag, "total_elapsed_sec": round(time.perf_counter() - t_all, 1),
@@ -2815,6 +3976,44 @@ def main() -> None:
             print(f"[done] Report written to {args.out_report} | Diag passed {diag['passed']}/{diag['total']}", flush=True)
         else:
             print(f"[done] Wrote {out_bin} ({res['binary']['total_mb']:.2f} MiB, {res['compression_ratio']:.2f}x) | Diag passed {diag['passed']}/{diag['total']}", flush=True)
+        return
+
+    if args.from_arpa is not None:
+        tiger_meta = load_tiger_metadata(args.tigress_dict, args.zh_lm, max_vocab_chars=30000, top_common_n=6500)
+        model = parse_arpa_to_numpy(
+            args.from_arpa, allowed_chars=tiger_meta["allowed_chars"] if tiger_meta["allowed_chars"] else None,
+            max_vocab=max_vocab, backfill_ranked_chars=tiger_meta["common_ranked"],
+            min_vocab_backfill=min_vocab, zh_u_logp=tiger_meta["zh_u_logp"],
+        )
+        if args.no_prune:
+            pruned = _build_no_prune_payload(model, args.format)
+        else:
+            pruned = prune_and_renormalize(
+                model, tiger_meta, target_mb=target_mb, prob_alpha=args.prob_alpha, disc_beta=args.disc_beta,
+                order_costs=order_costs, fmt=args.format, collide_boost_high=collide_boost_high,
+                orphan_mult=args.orphan_mult, second_entry_bonus=args.second_entry_bonus,
+            )
+        del model
+        if args.format == "tgrlm06":
+            write_meta = write_tgrlm06(pruned, out_bin)
+        elif args.format == "tgrlm05":
+            write_meta = write_tgrlm05(pruned, out_bin)
+        elif args.format == "tgrlm04":
+            write_meta = write_tgrlm04(pruned, out_bin)
+        else:
+            write_meta = write_tcsknm03_v2(pruned, out_bin)
+        diag = evaluate_diagnostic_pairs(out_bin)
+        report = {
+            "mode": "from_arpa", "format": args.format, "source": str(args.from_arpa), "no_prune": args.no_prune,
+            "target_mb": target_mb, "prune": pruned["prune_meta"], "binary": write_meta,
+            "diagnostic_pairs": diag, "total_elapsed_sec": round(time.perf_counter() - t_all, 1),
+        }
+        if args.out_report is not None:
+            args.out_report.parent.mkdir(parents=True, exist_ok=True)
+            args.out_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"[done] Report written to {args.out_report} | Diag passed {diag['passed']}/{diag['total']}", flush=True)
+        else:
+            print(f"[done] Wrote {out_bin} ({write_meta['total_mb']:.2f} MiB) | Diag passed {diag['passed']}/{diag['total']}", flush=True)
         return
 
     out_report = args.out_report if args.out_report is not None else Path("/content/track1_trie_report.json")
@@ -2853,7 +4052,9 @@ def main() -> None:
     pruned = prune_and_renormalize(model, tiger_meta, target_mb=target_mb, prob_alpha=args.prob_alpha, disc_beta=args.disc_beta, order_costs=order_costs, fmt=args.format, collide_boost_high=collide_boost_high, orphan_mult=args.orphan_mult, second_entry_bonus=args.second_entry_bonus)
     del model
 
-    if args.format == "tgrlm05":
+    if args.format == "tgrlm06":
+        write_meta = write_tgrlm06(pruned, out_bin)
+    elif args.format == "tgrlm05":
         write_meta = write_tgrlm05(pruned, out_bin)
     elif args.format == "tgrlm04":
         write_meta = write_tgrlm04(pruned, out_bin)

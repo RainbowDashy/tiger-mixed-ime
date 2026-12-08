@@ -1,5 +1,5 @@
 //! Safe, zero-copy `mmap`-backed 5-gram binary reader (`#![forbid(unsafe_code)]`)
-//! supporting `TCSKNM03` (v1/v2), `TGRLM04`, and `TGRLM05` Succinct Reverse-History Context Trie formats.
+//! supporting `TCSKNM03` (v1/v2), `TGRLM04`, `TGRLM05`, and `TGRLM06` Succinct Reverse-History Context Trie formats.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -14,9 +14,12 @@ const MAGIC_TGRLM04: &[u8; 8] = b"TGRLM04\0";
 const HEADER_SIZE_TGRLM04: usize = 384;
 const MAGIC_TGRLM05: &[u8; 8] = b"TGRLM05\0";
 const HEADER_SIZE_TGRLM05: usize = 1664;
+const MAGIC_TGRLM06: &[u8; 8] = b"TGRLM06\0";
+const HEADER_SIZE_TGRLM06: usize = 1664;
 const TGRLM05_CODEBOOKS_OFF: usize = 168;
 const TGRLM05_LEVEL_DESC_OFF: usize = 1192;
 const TGRLM05_LEVEL_DESC_BYTES: usize = 112;
+const TGRLM06_EXT_PAL_OFFS_OFF: usize = 1640;
 const UNK_LOG10_FLOOR: f64 = -9.8;
 const BUCKET_META: usize = 40;
 const INDEX_ENTRY: usize = 16;
@@ -97,6 +100,29 @@ struct SuccinctTrieLevel {
     succ_targets_off: usize, succ_probs_off: usize,
 }
 
+/// Pre-resolved reverse-history context handle for amortized 5-gram scoring across
+/// sibling candidate transitions from the same beam node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolvedFgCtx {
+    bows: [f64; 4],
+    total_bow: f64,
+    succ_bit_base: [usize; 3],
+    succ_lo: [u32; 4],
+    succ_hi: [u32; 4],
+    hist: [u32; 4],
+    root_w_bits: u8,
+    depth: u8,
+    hist_len: u8,
+}
+
+impl ResolvedFgCtx {
+    /// Number of matched reverse-history trie levels (`0..=4`).
+    #[inline]
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+}
+
 enum FivegramBackend {
     Tcsknm03 { qbytes: usize, dirs: [Vec<Bucket>; 4] },
     Tgrlm04 { levels: [TrieLevel; 4] },
@@ -105,6 +131,16 @@ enum FivegramBackend {
         prob_codebooks: Box<[[f32; 64]; 4]>,
         lvl0_succ_starts: Box<[u32]>,
         lvl0_child_starts: Box<[u32]>,
+    },
+    Tgrlm06 {
+        levels: Box<[SuccinctTrieLevel; 4]>,
+        prob_codebooks: Box<[[f32; 64]; 4]>,
+        lvl0_succ_starts: Box<[u32]>,
+        lvl0_child_starts: Box<[u32]>,
+        lvl0_rank_bits: Box<[u8]>,
+        root_bit_delta: [Box<[i64]>; 3],
+        ext_bits: [u8; 3],
+        ext_to_pal: [Option<Box<[u16]>>; 3],
     },
 }
 
@@ -354,6 +390,208 @@ fn succinct_csr_range(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Option<(u
 }
 
 #[inline]
+fn root_rank_bits(deg0: usize) -> u8 {
+    match deg0 {
+        0 => 0,
+        1..=256 => 8,
+        257..=1024 => 10,
+        1025..=2048 => 11,
+        2049..=4096 => 12,
+        4097..=8192 => 13,
+        8193..=16384 => 14,
+        _ => 16,
+    }
+}
+
+#[inline]
+fn read_bits_u16(d: &[u8], base: usize, bit_pos: usize, width: u8) -> u16 {
+    let byte_off = base + (bit_pos >> 3);
+    let shift = bit_pos & 7;
+    let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+    let mask = u64::from((1u32 << width) - 1);
+    ((word >> shift) & mask) as u16
+}
+
+#[inline]
+fn search_bits_u16(d: &[u8], base: usize, bit_base: usize, len: usize, width: u8, target: u16) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let w = usize::from(width);
+    let mask = u64::from((1u32 << width) - 1);
+    if len <= 8 {
+        let mut bp = bit_base;
+        for i in 0..len {
+            let byte_off = base + (bp >> 3);
+            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let v = ((word >> (bp & 7)) & mask) as u16;
+            if v >= target {
+                return (v == target).then_some(i);
+            }
+            bp += w;
+        }
+        None
+    } else {
+        let (mut lo, mut hi) = (0usize, len);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let bp = bit_base + mid * w;
+            let byte_off = base + (bp >> 3);
+            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let v = ((word >> (bp & 7)) & mask) as u16;
+            if v < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < len {
+            let bp = bit_base + lo * w;
+            let byte_off = base + (bp >> 3);
+            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let v = ((word >> (bp & 7)) & mask) as u16;
+            (v == target).then_some(lo)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn succinct_csr_prefix_sum(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Result<usize, String> {
+    if node_idx > csr.ctx_count {
+        return Err("TGRLM06 CSR prefix-sum index out of bounds".to_string());
+    }
+    if csr.ctx_count == 0 || csr.total_items == 0 {
+        return Ok(0);
+    }
+    if node_idx == csr.ctx_count {
+        return Ok(csr.total_items);
+    }
+    let blk = node_idx >> 5;
+    let base_node = blk << 5;
+    let blk_start = rd_u32(d, csr.ckpt_off + blk * 4) as usize;
+    let blk_end = rd_u32(d, csr.ckpt_off + (blk + 1) * 4) as usize;
+    let blk_span = blk_end.checked_sub(blk_start).ok_or_else(|| "TGRLM06 non-monotonic CSR block".to_string())?;
+    if blk_span == 0 || node_idx == base_node {
+        return Ok(blk_start);
+    }
+    let mut lo = blk_start;
+    if blk_span < 255 {
+        for &b in &d[csr.deg_off + base_node..csr.deg_off + node_idx] {
+            if b == 255 {
+                return Err("TGRLM06 unexpected CSR overflow byte in small block".to_string());
+            }
+            lo += usize::from(b);
+        }
+    } else {
+        let mut ovf_cursor: Option<usize> = None;
+        for (i, &b) in d[csr.deg_off + base_node..csr.deg_off + node_idx].iter().enumerate() {
+            let step = if b < 255 {
+                usize::from(b)
+            } else {
+                let n = (base_node + i) as u32;
+                let pos = match ovf_cursor {
+                    Some(c) => c,
+                    None => lower_bound_csr_overflow(d, csr.ovf_off, csr.ovf_count, n),
+                };
+                if pos >= csr.ovf_count || rd_u32(d, csr.ovf_off + pos * 8) != n {
+                    return Err("TGRLM06 missing CSR overflow entry".to_string());
+                }
+                ovf_cursor = Some(pos + 1);
+                rd_u32(d, csr.ovf_off + pos * 8 + 4) as usize
+            };
+            lo = lo.checked_add(step).ok_or_else(|| "TGRLM06 CSR prefix-sum overflow".to_string())?;
+        }
+    }
+    if lo > blk_end || lo > csr.total_items {
+        return Err("TGRLM06 CSR prefix-sum exceeded block checkpoint".to_string());
+    }
+    Ok(lo)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn find_tgrlm06_child(
+    d: &[u8],
+    levels: &[SuccinctTrieLevel; 4],
+    lvl0_child_starts: &[u32],
+    ext_bits: &[u8; 3],
+    ext_to_pal: &[Option<Box<[u16]>>; 3],
+    parent_lvl: usize,
+    parent_node: usize,
+    ext_tok: u16,
+) -> Option<usize> {
+    let key = match &ext_to_pal[parent_lvl] {
+        Some(lut) => {
+            let p = *lut.get(ext_tok as usize)?;
+            if p == u16::MAX {
+                return None;
+            }
+            p
+        }
+        None => ext_tok,
+    };
+    let (lo, hi) = if parent_lvl == 0 {
+        let lo = lvl0_child_starts[parent_node] as usize;
+        let hi = lvl0_child_starts[parent_node + 1] as usize;
+        if lo >= hi {
+            return None;
+        }
+        (lo, hi)
+    } else {
+        succinct_csr_range(d, &levels[parent_lvl].child_csr, parent_node)?
+    };
+    let w = ext_bits[parent_lvl];
+    let nl = &levels[parent_lvl + 1];
+    let local = search_bits_u16(d, nl.ext_tok_off, lo * usize::from(w), hi - lo, w, key)?;
+    Some(lo + local)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_tgrlm_bow(
+    d: &[u8], ctx_c: usize, bow_rank_off: usize, bow_data_off: usize, bow_count: usize,
+    hdr_size: usize, fmt: &str,
+) -> Result<(), String> {
+    if bow_data_off == 0 {
+        if bow_rank_off != 0 || bow_count != 0 {
+            return Err(format!("Invalid {fmt} empty bow metadata"));
+        }
+    } else if bow_rank_off != 0 {
+        if ctx_c == 0 || bow_count == 0 || bow_count > ctx_c {
+            return Err(format!("Invalid {fmt} sparse bow count"));
+        }
+        let num_blocks = ctx_c.div_ceil(32);
+        check_bounds(bow_rank_off, num_blocks, 8, hdr_size, d.len(), &format!("Invalid {fmt} bow_rank bounds"))?;
+        check_bounds(bow_data_off, bow_count, 1, hdr_size, d.len(), &format!("Invalid {fmt} bow_data bounds"))?;
+        let mut expected_cum = 0u64;
+        for blk in 0..num_blocks {
+            let bm = rd_u32(d, bow_rank_off + blk * 8);
+            let cum = u64::from(rd_u32(d, bow_rank_off + blk * 8 + 4));
+            if cum != expected_cum {
+                return Err(format!("Invalid {fmt} bow_rank cumulative offset"));
+            }
+            if blk + 1 == num_blocks {
+                let rem = ctx_c & 31;
+                if rem != 0 && (bm & !((1u32 << rem) - 1)) != 0 {
+                    return Err(format!("Invalid {fmt} bow_rank trailing bits"));
+                }
+            }
+            expected_cum += u64::from(bm.count_ones());
+        }
+        if expected_cum != bow_count as u64 {
+            return Err(format!("Invalid {fmt} bow_rank total count mismatch"));
+        }
+    } else {
+        if ctx_c == 0 || bow_count != ctx_c {
+            return Err(format!("Invalid {fmt} dense bow count"));
+        }
+        check_bounds(bow_data_off, ctx_c, 1, hdr_size, d.len(), &format!("Invalid {fmt} dense bow bounds"))?;
+    }
+    Ok(())
+}
+
+#[inline]
 fn read_u6_packed(d: &[u8], base: usize, idx: usize) -> usize {
     let bit_pos = idx * 6;
     let off = base + (bit_pos >> 3);
@@ -472,6 +710,7 @@ impl FivegramLm {
             FivegramBackend::Tcsknm03 { .. } => "TCSKNM03",
             FivegramBackend::Tgrlm04 { .. } => "TGRLM04",
             FivegramBackend::Tgrlm05 { .. } => "TGRLM05",
+            FivegramBackend::Tgrlm06 { .. } => "TGRLM06",
         }
     }
 
@@ -483,8 +722,10 @@ impl FivegramLm {
             Self::from_tgrlm04(data)
         } else if d.len() >= 8 && &d[0..8] == MAGIC_TGRLM05 {
             Self::from_tgrlm05(data)
+        } else if d.len() >= 8 && &d[0..8] == MAGIC_TGRLM06 {
+            Self::from_tgrlm06(data)
         } else {
-            Err("Invalid 5-gram magic header (expected TCSKNM03, TGRLM04, or TGRLM05)".to_string())
+            Err("Invalid 5-gram magic header (expected TCSKNM03, TGRLM04, TGRLM05, or TGRLM06)".to_string())
         }
     }
 
@@ -668,41 +909,7 @@ impl FivegramLm {
                 return Err("Invalid TGRLM05 empty level ext_tok_offset".to_string());
             }
 
-            if bow_data_off == 0 {
-                if bow_rank_off != 0 || bow_count != 0 {
-                    return Err("Invalid TGRLM05 empty bow metadata".to_string());
-                }
-            } else if bow_rank_off != 0 {
-                if ctx_c == 0 || bow_count == 0 || bow_count > ctx_c {
-                    return Err("Invalid TGRLM05 sparse bow count".to_string());
-                }
-                let num_blocks = ctx_c.div_ceil(32);
-                check_bounds(bow_rank_off, num_blocks, 8, HEADER_SIZE_TGRLM05, d.len(), "Invalid TGRLM05 bow_rank bounds")?;
-                check_bounds(bow_data_off, bow_count, 1, HEADER_SIZE_TGRLM05, d.len(), "Invalid TGRLM05 bow_data bounds")?;
-                let mut expected_cum = 0u64;
-                for blk in 0..num_blocks {
-                    let bm = rd_u32(d, bow_rank_off + blk * 8);
-                    let cum = u64::from(rd_u32(d, bow_rank_off + blk * 8 + 4));
-                    if cum != expected_cum {
-                        return Err("Invalid TGRLM05 bow_rank cumulative offset".to_string());
-                    }
-                    if blk + 1 == num_blocks {
-                        let rem = ctx_c & 31;
-                        if rem != 0 && (bm & !((1u32 << rem) - 1)) != 0 {
-                            return Err("Invalid TGRLM05 bow_rank trailing bits".to_string());
-                        }
-                    }
-                    expected_cum += u64::from(bm.count_ones());
-                }
-                if expected_cum != bow_count as u64 {
-                    return Err("Invalid TGRLM05 bow_rank total count mismatch".to_string());
-                }
-            } else {
-                if ctx_c == 0 || bow_count != ctx_c {
-                    return Err("Invalid TGRLM05 dense bow count".to_string());
-                }
-                check_bounds(bow_data_off, ctx_c, 1, HEADER_SIZE_TGRLM05, d.len(), "Invalid TGRLM05 dense bow bounds")?;
-            }
+            validate_tgrlm_bow(d, ctx_c, bow_rank_off, bow_data_off, bow_count, HEADER_SIZE_TGRLM05, "TGRLM05")?;
 
             let succ_csr = validate_succinct_csr(d, ctx_c, succ_c, succ_ckpt_off, succ_deg_off, succ_ovf_off, succ_ovf_count, "succ")?;
             let child_csr = if lvl == 3 {
@@ -736,6 +943,287 @@ impl FivegramLm {
             data, vocab_count, unknown_id, bos_id, eos_id,
             backend: FivegramBackend::Tgrlm05 {
                 levels: Box::new(levels), prob_codebooks, lvl0_succ_starts, lvl0_child_starts,
+            },
+            quant, vocab,
+        })
+    }
+
+    fn from_tgrlm06(data: MmapBytes) -> Result<Self, String> {
+        let d = data.as_slice();
+        check_common_header(d, MAGIC_TGRLM06, HEADER_SIZE_TGRLM06, 1, "TGRLM06")?;
+        let vocab_count = rd_u32(d, 28) as usize;
+        let (unknown_id, bos_id, eos_id, flags) = (rd_u16(d, 32), rd_u16(d, 34), rd_u16(d, 36), rd_u16(d, 38));
+        if !(3..=65_535).contains(&vocab_count)
+            || [unknown_id, bos_id, eos_id].into_iter().any(|id| usize::from(id) >= vocab_count)
+            || flags != 0
+        {
+            return Err("Invalid TGRLM06 vocab/special/flags metadata".to_string());
+        }
+        let (vocab_offset, vocab_bytes) = (rd_off(d, 40, "Invalid TGRLM06 vocab offset")?, rd_off(d, 48, "Invalid TGRLM06 vocab size")?);
+        let vocab_end = check_bounds(vocab_offset, vocab_bytes, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 vocab bounds")?;
+        if vocab_count > vocab_bytes / 4 {
+            return Err("Invalid TGRLM06 vocab count vs vocab_bytes".to_string());
+        }
+
+        let ctx_counts: [usize; 4] = std::array::from_fn(|i| rd_u32(d, 56 + i * 4) as usize);
+        let succ_counts: [usize; 4] = std::array::from_fn(|i| rd_u32(d, 72 + i * 4) as usize);
+        if ctx_counts[0] != vocab_count {
+            return Err("Invalid TGRLM06 ctx_counts[0] != vocab_count".to_string());
+        }
+
+        let quant = parse_quant_table(d, 88, 1e9);
+        let mut prob_codebooks = Box::new([[0.0_f32; 64]; 4]);
+        for (lvl, cb) in prob_codebooks.iter_mut().enumerate() {
+            for (k, slot) in cb.iter_mut().enumerate() {
+                let v = rd_f32(d, TGRLM05_CODEBOOKS_OFF + (lvl * 64 + k) * 4);
+                if !v.is_finite() {
+                    return Err("Invalid TGRLM06 non-finite probability codebook entry".to_string());
+                }
+                *slot = v;
+            }
+        }
+
+        let mut levels = [SuccinctTrieLevel::default(); 4];
+        let mut ext_bits = [0u8; 3];
+        let mut ext_to_pal: [Option<Box<[u16]>>; 3] = [None, None, None];
+        let mut succ_targets_bytes = [0usize; 4];
+
+        for lvl in 0..4 {
+            let base = TGRLM05_LEVEL_DESC_OFF + lvl * TGRLM05_LEVEL_DESC_BYTES;
+            let (ctx_c, succ_c) = (ctx_counts[lvl], succ_counts[lvl]);
+            let ext_tok_off = rd_off(d, base, "Invalid TGRLM06 ext_tok_offset")?;
+            let bow_rank_off = rd_off(d, base + 8, "Invalid TGRLM06 bow_rank_offset")?;
+            let bow_data_off = rd_off(d, base + 16, "Invalid TGRLM06 bow_data_offset")?;
+            let succ_ckpt_off = rd_off(d, base + 24, "Invalid TGRLM06 succ_ckpt_offset")?;
+            let succ_deg_off = rd_off(d, base + 32, "Invalid TGRLM06 succ_deg_offset")?;
+            let succ_ovf_off = rd_off(d, base + 40, "Invalid TGRLM06 succ_ovf_offset")?;
+            let child_ckpt_off = rd_off(d, base + 48, "Invalid TGRLM06 child_ckpt_offset")?;
+            let child_deg_off = rd_off(d, base + 56, "Invalid TGRLM06 child_deg_offset")?;
+            let child_ovf_off = rd_off(d, base + 64, "Invalid TGRLM06 child_ovf_offset")?;
+            let succ_targets_off = rd_off(d, base + 72, "Invalid TGRLM06 succ_targets_offset")?;
+            let succ_probs_off = rd_off(d, base + 80, "Invalid TGRLM06 succ_probs_offset")?;
+            let bow_count = rd_u32(d, base + 88) as usize;
+            let succ_ovf_count = rd_u32(d, base + 92) as usize;
+            let child_ovf_count = rd_u32(d, base + 96) as usize;
+            let ext_pal_count = rd_u32(d, base + 100) as usize;
+            let ext_bits_raw = rd_u16(d, base + 104);
+            let reserved_u16 = rd_u16(d, base + 106);
+            let st_bytes = rd_u32(d, base + 108) as usize;
+
+            if reserved_u16 != 0 {
+                return Err("Invalid TGRLM06 non-zero level descriptor reserved field".to_string());
+            }
+
+            if lvl == 0 {
+                if ext_tok_off != 0 || ext_pal_count != 0 || ext_bits_raw != 0 {
+                    return Err("Invalid TGRLM06 level 0 ext_tok metadata".to_string());
+                }
+            } else {
+                let ext_pal_off = rd_off(d, TGRLM06_EXT_PAL_OFFS_OFF + (lvl - 1) * 8, "Invalid TGRLM06 ext_pal_offset")?;
+                if ctx_c == 0 {
+                    if ext_tok_off != 0 || ext_pal_off != 0 || ext_pal_count != 0 || ext_bits_raw != 0 {
+                        return Err("Invalid TGRLM06 empty level ext_tok metadata".to_string());
+                    }
+                } else {
+                    if !(1..=16).contains(&ext_bits_raw) {
+                        return Err(format!("Invalid TGRLM06 ext_bits {ext_bits_raw} at lvl {lvl}"));
+                    }
+                    let w_ext = ext_bits_raw as u8;
+                    let ext_payload_bytes = ctx_c
+                        .checked_mul(usize::from(w_ext))
+                        .ok_or_else(|| "TGRLM06 ext_tok bit size overflow".to_string())?
+                        .div_ceil(8);
+                    let ext_total_bytes = ext_payload_bytes
+                        .checked_add(8)
+                        .ok_or_else(|| "TGRLM06 ext_tok guard overflow".to_string())?;
+                    check_bounds(ext_tok_off, ext_total_bytes, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_tok bounds")?;
+
+                    let ext_limit = if ext_pal_count > 0 {
+                        if ext_pal_count > vocab_count || ext_pal_count > (1usize << w_ext) {
+                            return Err("Invalid TGRLM06 ext_pal_count".to_string());
+                        }
+                        check_bounds(ext_pal_off, ext_pal_count, 2, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_pal bounds")?;
+                        let mut lut = vec![u16::MAX; vocab_count].into_boxed_slice();
+                        let mut prev_tok: Option<u16> = None;
+                        for idx in 0..ext_pal_count {
+                            let tok = rd_u16(d, ext_pal_off + idx * 2);
+                            if usize::from(tok) >= vocab_count || prev_tok.is_some_and(|p| tok <= p) {
+                                return Err("Invalid TGRLM06 ext_pal ordering or token ID".to_string());
+                            }
+                            lut[usize::from(tok)] = idx as u16;
+                            prev_tok = Some(tok);
+                        }
+                        ext_to_pal[lvl - 1] = Some(lut);
+                        ext_pal_count
+                    } else {
+                        if ext_pal_off != 0 {
+                            return Err("Invalid TGRLM06 non-zero ext_pal_off with zero count".to_string());
+                        }
+                        vocab_count
+                    };
+                    if ext_limit < (1usize << w_ext) {
+                        let w_usize = usize::from(w_ext);
+                        let mut bp = 0usize;
+                        for _ in 0..ctx_c {
+                            if usize::from(read_bits_u16(d, ext_tok_off, bp, w_ext)) >= ext_limit {
+                                return Err("Invalid TGRLM06 ext_tok value out of range".to_string());
+                            }
+                            bp += w_usize;
+                        }
+                    }
+                    ext_bits[lvl - 1] = w_ext;
+                }
+            }
+
+            validate_tgrlm_bow(d, ctx_c, bow_rank_off, bow_data_off, bow_count, HEADER_SIZE_TGRLM06, "TGRLM06")?;
+
+            let succ_csr = validate_succinct_csr(d, ctx_c, succ_c, succ_ckpt_off, succ_deg_off, succ_ovf_off, succ_ovf_count, "succ")?;
+            let child_csr = if lvl == 3 {
+                if child_ckpt_off != 0 || child_deg_off != 0 || child_ovf_off != 0 || child_ovf_count != 0 {
+                    return Err("Invalid TGRLM06 level 3 child CSR metadata".to_string());
+                }
+                SuccinctCsr::default()
+            } else {
+                validate_succinct_csr(d, ctx_c, ctx_counts[lvl + 1], child_ckpt_off, child_deg_off, child_ovf_off, child_ovf_count, "child")?
+            };
+
+            if succ_c > 0 {
+                let probs_bytes = succ_c.checked_mul(6).ok_or_else(|| "TGRLM06 succ_probs size overflow".to_string())?.div_ceil(8);
+                check_bounds(succ_probs_off, probs_bytes, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 succ_probs bounds")?;
+                if lvl == 0 {
+                    let expected_st = succ_c.checked_mul(2).ok_or_else(|| "TGRLM06 lvl0 succ_targets overflow".to_string())?;
+                    if st_bytes != expected_st {
+                        return Err("Invalid TGRLM06 lvl0 succ_targets_bytes".to_string());
+                    }
+                    check_bounds(succ_targets_off, succ_c, 2, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 lvl0 succ_targets bounds")?;
+                } else {
+                    if st_bytes == 0 {
+                        return Err("Invalid TGRLM06 zero succ_targets_bytes with non-empty succs".to_string());
+                    }
+                    let st_with_guard = st_bytes.checked_add(8).ok_or_else(|| "TGRLM06 succ_targets guard overflow".to_string())?;
+                    check_bounds(succ_targets_off, st_with_guard, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 bitpacked succ_targets bounds")?;
+                }
+            } else if succ_targets_off != 0 || succ_probs_off != 0 || st_bytes != 0 {
+                return Err("Invalid TGRLM06 empty succ_targets/succ_probs metadata".to_string());
+            }
+
+            succ_targets_bytes[lvl] = st_bytes;
+            levels[lvl] = SuccinctTrieLevel {
+                ctx_count: ctx_c, ext_tok_off,
+                bow_rank_off, bow_data_off, bow_count,
+                succ_csr, child_csr, succ_targets_off, succ_probs_off,
+            };
+        }
+
+        let lvl0_succ_starts = expand_succinct_csr_starts(d, &levels[0].succ_csr)?;
+        let lvl0_child_starts = expand_succinct_csr_starts(d, &levels[0].child_csr)?;
+
+        let mut lvl0_rank_bits = vec![0u8; vocab_count].into_boxed_slice();
+        let mut root_bit_delta: [Box<[i64]>; 3] = [
+            vec![0i64; vocab_count].into_boxed_slice(),
+            vec![0i64; vocab_count].into_boxed_slice(),
+            vec![0i64; vocab_count].into_boxed_slice(),
+        ];
+
+        let mut node_lo = [0usize; 3];
+        let mut item_lo = [0usize; 3];
+        let mut bit_cursor = [0i64; 3];
+
+        for n0 in 0..vocab_count {
+            let deg0 = (lvl0_succ_starts[n0 + 1] - lvl0_succ_starts[n0]) as usize;
+            let w = root_rank_bits(deg0);
+            lvl0_rank_bits[n0] = w;
+
+            let n1_hi = lvl0_child_starts[n0 + 1] as usize;
+            if n1_hi < node_lo[0] || n1_hi > levels[1].ctx_count {
+                return Err("Invalid TGRLM06 lvl1 node range".to_string());
+            }
+            let n2_hi = if levels[1].ctx_count > 0 {
+                succinct_csr_prefix_sum(d, &levels[1].child_csr, n1_hi)?
+            } else {
+                0
+            };
+            if n2_hi < node_lo[1] || n2_hi > levels[2].ctx_count {
+                return Err("Invalid TGRLM06 lvl2 node range".to_string());
+            }
+            let n3_hi = if levels[2].ctx_count > 0 {
+                succinct_csr_prefix_sum(d, &levels[2].child_csr, n2_hi)?
+            } else {
+                0
+            };
+            if n3_hi < node_lo[2] || n3_hi > levels[3].ctx_count {
+                return Err("Invalid TGRLM06 lvl3 node range".to_string());
+            }
+            let node_hi = [n1_hi, n2_hi, n3_hi];
+
+            for lvl_idx in 0..3 {
+                let lvl = lvl_idx + 1;
+                let it_hi = if levels[lvl].ctx_count > 0 {
+                    succinct_csr_prefix_sum(d, &levels[lvl].succ_csr, node_hi[lvl_idx])?
+                } else {
+                    0
+                };
+                if it_hi < item_lo[lvl_idx] || it_hi > levels[lvl].succ_csr.total_items {
+                    return Err("Invalid TGRLM06 succ item range".to_string());
+                }
+                let cnt = it_hi - item_lo[lvl_idx];
+                if cnt > 0 && w == 0 {
+                    return Err("Invalid TGRLM06 G_2 closure violation: root with deg_0 == 0 has higher-order successors".to_string());
+                }
+                let bit_start = bit_cursor[lvl_idx];
+                root_bit_delta[lvl_idx][n0] = bit_start - (item_lo[lvl_idx] as i64) * i64::from(w);
+                let bit_span = (cnt as i64) * i64::from(w);
+                let bit_end = bit_start.checked_add(bit_span).ok_or_else(|| "TGRLM06 bit offset overflow".to_string())?;
+                if cnt > 0 {
+                    let max_bits = (succ_targets_bytes[lvl] as i64) * 8;
+                    if bit_end > max_bits {
+                        return Err("Invalid TGRLM06 bitpacked succ_targets bit-length exceeded".to_string());
+                    }
+                    if deg0 < (1usize << w) {
+                        let base = levels[lvl].succ_targets_off;
+                        let w_usize = usize::from(w);
+                        let mask = u64::from((1u32 << w) - 1);
+                        let max_r0 = deg0 as u64;
+                        let mut bp = bit_start as usize;
+                        for _ in 0..cnt {
+                            let byte_off = base + (bp >> 3);
+                            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+                            if ((word >> (bp & 7)) & mask) >= max_r0 {
+                                return Err("Invalid TGRLM06 succ_target rank >= deg_0".to_string());
+                            }
+                            bp += w_usize;
+                        }
+                    }
+                }
+                bit_cursor[lvl_idx] = bit_end;
+                item_lo[lvl_idx] = it_hi;
+            }
+            node_lo = node_hi;
+        }
+
+        for lvl_idx in 0..3 {
+            let lvl = lvl_idx + 1;
+            if node_lo[lvl_idx] != levels[lvl].ctx_count || item_lo[lvl_idx] != levels[lvl].succ_csr.total_items {
+                return Err("Invalid TGRLM06 root span total mismatch".to_string());
+            }
+            let expected_bytes = (bit_cursor[lvl_idx] as usize).div_ceil(8);
+            if expected_bytes != succ_targets_bytes[lvl] {
+                return Err("Invalid TGRLM06 bitpacked succ_targets byte length mismatch".to_string());
+            }
+        }
+
+        let vocab = parse_vocab_section(&d[vocab_offset..vocab_end], vocab_count, 1, unknown_id, quant[0], "TGRLM06")?;
+        Ok(Self {
+            data, vocab_count, unknown_id, bos_id, eos_id,
+            backend: FivegramBackend::Tgrlm06 {
+                levels: Box::new(levels),
+                prob_codebooks,
+                lvl0_succ_starts,
+                lvl0_child_starts,
+                lvl0_rank_bits,
+                root_bit_delta,
+                ext_bits,
+                ext_to_pal,
             },
             quant, vocab,
         })
@@ -874,7 +1362,341 @@ impl FivegramLm {
                 }
                 (best_log10 * std::f64::consts::LN_10, matched_order)
             }
+            FivegramBackend::Tgrlm06 {
+                levels,
+                prob_codebooks,
+                lvl0_succ_starts,
+                lvl0_child_starts,
+                lvl0_rank_bits,
+                root_bit_delta,
+                ext_bits,
+                ext_to_pal,
+            } => {
+                let mut best_log10 = self.unigram_log10_for(target);
+                let mut matched_order = uni_order;
+                if n == 0 {
+                    return (best_log10 * std::f64::consts::LN_10, matched_order);
+                }
+                let d = self.data.as_slice();
+                let n0 = ids_full[n - 1] as usize;
+                if n0 >= levels[0].ctx_count {
+                    return (best_log10 * std::f64::consts::LN_10, matched_order);
+                }
+                let lo0 = lvl0_succ_starts[n0] as usize;
+                let hi0 = lvl0_succ_starts[n0 + 1] as usize;
+                let hit0 = if lo0 < hi0 {
+                    bsearch_u16_strided(d, levels[0].succ_targets_off, lo0, hi0, 2, target)
+                } else {
+                    None
+                };
+
+                let mut node_idx = n0;
+                if let Some(h0) = hit0 {
+                    let r0 = (h0 - lo0) as u16;
+                    let w_bits = lvl0_rank_bits[n0];
+                    best_log10 = f64::from(prob_codebooks[0][read_u6_packed(d, levels[0].succ_probs_off, h0)]);
+                    matched_order = 2;
+                    for lvl in 1..n {
+                        let Some(child) = find_tgrlm06_child(
+                            d, levels, lvl0_child_starts, ext_bits, ext_to_pal,
+                            lvl - 1, node_idx, ids_full[n - 1 - lvl],
+                        ) else {
+                            break;
+                        };
+                        node_idx = child;
+                        let lm = &levels[lvl];
+                        if let Some((lo, hi)) = succinct_csr_range(d, &lm.succ_csr, node_idx) {
+                            let bit_base = (root_bit_delta[lvl - 1][n0] + (lo as i64) * i64::from(w_bits)) as usize;
+                            if let Some(local) = search_bits_u16(d, lm.succ_targets_off, bit_base, hi - lo, w_bits, r0) {
+                                let q6 = read_u6_packed(d, lm.succ_probs_off, lo + local);
+                                best_log10 = f64::from(prob_codebooks[lvl][q6]);
+                                matched_order = (lvl + 2) as u8;
+                                continue;
+                            }
+                        }
+                        best_log10 += decode_tgrlm05_bow(d, lm, node_idx, self.quant[lvl]);
+                    }
+                } else {
+                    // 100% G_2 closure: target cannot exist at lvl 1..=3; walk child chain only to sum bow.
+                    best_log10 += decode_tgrlm05_bow(d, &levels[0], n0, self.quant[0]);
+                    for lvl in 1..n {
+                        let Some(child) = find_tgrlm06_child(
+                            d, levels, lvl0_child_starts, ext_bits, ext_to_pal,
+                            lvl - 1, node_idx, ids_full[n - 1 - lvl],
+                        ) else {
+                            break;
+                        };
+                        node_idx = child;
+                        best_log10 += decode_tgrlm05_bow(d, &levels[lvl], node_idx, self.quant[lvl]);
+                    }
+                }
+                (best_log10 * std::f64::consts::LN_10, matched_order)
+            }
         }
+    }
+
+    /// Pre-resolve the active reverse-history context chain once per beam node so
+    /// sibling candidate transitions amortize `child` walks, CSR range decoding, and `bow` sums.
+    #[inline]
+    pub fn resolve_ctx(&self, history: &[u32]) -> ResolvedFgCtx {
+        let (hist, hist_len) = pack_history(history);
+        let n = hist_len as usize;
+        let mut ctx = ResolvedFgCtx { hist, hist_len, ..ResolvedFgCtx::default() };
+        if n == 0 {
+            return ctx;
+        }
+        let mut ids_full = [0u16; 4];
+        for i in 0..n {
+            ids_full[i] = self.id_of(hist[i]);
+        }
+
+        match &self.backend {
+            FivegramBackend::Tcsknm03 { .. } => ctx,
+            FivegramBackend::Tgrlm04 { levels } => {
+                let d = self.data.as_slice();
+                let mut node_idx = ids_full[n - 1] as usize;
+                for lvl in 0..n {
+                    let lm = &levels[lvl];
+                    if node_idx >= lm.ctx_count {
+                        break;
+                    }
+                    if lm.succ_count > 0 {
+                        let lo = rd_u32(d, lm.succ_starts_off + node_idx * 4);
+                        let hi = rd_u32(d, lm.succ_starts_off + (node_idx + 1) * 4);
+                        if lo < hi && (hi as usize) <= lm.succ_count {
+                            ctx.succ_lo[lvl] = lo;
+                            ctx.succ_hi[lvl] = hi;
+                        }
+                    }
+                    let bow = decode_backoff(u32::from(d[lm.bow_off + node_idx]), self.quant[lvl]);
+                    ctx.bows[lvl] = bow;
+                    ctx.total_bow += bow;
+                    ctx.depth = (lvl + 1) as u8;
+                    if lvl + 1 == n || lvl == 3 {
+                        break;
+                    }
+                    let nl = &levels[lvl + 1];
+                    let Some(child) = csr_bsearch_u16(
+                        d, lm.ctx_count, lm.child_starts_off, node_idx,
+                        nl.ext_tok_off, nl.ctx_count, 2, ids_full[n - 2 - lvl],
+                    ) else {
+                        break;
+                    };
+                    node_idx = child;
+                }
+                ctx
+            }
+            FivegramBackend::Tgrlm05 { levels, lvl0_succ_starts, lvl0_child_starts, .. } => {
+                let d = self.data.as_slice();
+                let mut node_idx = ids_full[n - 1] as usize;
+                for lvl in 0..n {
+                    let lm = &levels[lvl];
+                    if node_idx >= lm.ctx_count {
+                        break;
+                    }
+                    let succ_rng = if lvl == 0 {
+                        let lo = lvl0_succ_starts[node_idx] as usize;
+                        let hi = lvl0_succ_starts[node_idx + 1] as usize;
+                        (lo < hi).then_some((lo, hi))
+                    } else {
+                        succinct_csr_range(d, &lm.succ_csr, node_idx)
+                    };
+                    if let Some((lo, hi)) = succ_rng {
+                        ctx.succ_lo[lvl] = lo as u32;
+                        ctx.succ_hi[lvl] = hi as u32;
+                    }
+                    let bow = decode_tgrlm05_bow(d, lm, node_idx, self.quant[lvl]);
+                    ctx.bows[lvl] = bow;
+                    ctx.total_bow += bow;
+                    ctx.depth = (lvl + 1) as u8;
+                    if lvl + 1 == n || lvl == 3 {
+                        break;
+                    }
+                    let child_rng = if lvl == 0 {
+                        let lo = lvl0_child_starts[node_idx] as usize;
+                        let hi = lvl0_child_starts[node_idx + 1] as usize;
+                        (lo < hi).then_some((lo, hi))
+                    } else {
+                        succinct_csr_range(d, &lm.child_csr, node_idx)
+                    };
+                    let nl = &levels[lvl + 1];
+                    let Some(child) = child_rng
+                        .and_then(|(lo, hi)| bsearch_u16_strided(d, nl.ext_tok_off, lo, hi, 2, ids_full[n - 2 - lvl]))
+                    else {
+                        break;
+                    };
+                    node_idx = child;
+                }
+                ctx
+            }
+            FivegramBackend::Tgrlm06 {
+                levels,
+                lvl0_succ_starts,
+                lvl0_child_starts,
+                lvl0_rank_bits,
+                root_bit_delta,
+                ext_bits,
+                ext_to_pal,
+                ..
+            } => {
+                let d = self.data.as_slice();
+                let n0 = ids_full[n - 1] as usize;
+                if n0 >= levels[0].ctx_count {
+                    return ctx;
+                }
+                let w_bits = lvl0_rank_bits[n0];
+                ctx.root_w_bits = w_bits;
+                let lo0 = lvl0_succ_starts[n0];
+                let hi0 = lvl0_succ_starts[n0 + 1];
+                if lo0 < hi0 {
+                    ctx.succ_lo[0] = lo0;
+                    ctx.succ_hi[0] = hi0;
+                }
+                let bow0 = decode_tgrlm05_bow(d, &levels[0], n0, self.quant[0]);
+                ctx.bows[0] = bow0;
+                ctx.total_bow = bow0;
+                ctx.depth = 1;
+
+                let mut node_idx = n0;
+                for lvl in 1..n {
+                    let Some(child) = find_tgrlm06_child(
+                        d, levels, lvl0_child_starts, ext_bits, ext_to_pal,
+                        lvl - 1, node_idx, ids_full[n - 1 - lvl],
+                    ) else {
+                        break;
+                    };
+                    node_idx = child;
+                    let lm = &levels[lvl];
+                    if let Some((lo, hi)) = succinct_csr_range(d, &lm.succ_csr, node_idx) {
+                        ctx.succ_lo[lvl] = lo as u32;
+                        ctx.succ_hi[lvl] = hi as u32;
+                        ctx.succ_bit_base[lvl - 1] =
+                            (root_bit_delta[lvl - 1][n0] + (lo as i64) * i64::from(w_bits)) as usize;
+                    }
+                    let bow = decode_tgrlm05_bow(d, lm, node_idx, self.quant[lvl]);
+                    ctx.bows[lvl] = bow;
+                    ctx.total_bow += bow;
+                    ctx.depth = (lvl + 1) as u8;
+                }
+                ctx
+            }
+        }
+    }
+
+    /// Score `next_cp` against a pre-resolved context handle (`< 1e-12` parity with `step_ln_prob_with_order`).
+    #[inline]
+    pub fn step_ln_prob_with_resolved_ctx(&self, ctx: &ResolvedFgCtx, next_cp: u32) -> (f64, u8) {
+        match &self.backend {
+            FivegramBackend::Tcsknm03 { .. } => {
+                self.step_ln_prob_with_order(&ctx.hist[..ctx.hist_len as usize], next_cp)
+            }
+            FivegramBackend::Tgrlm04 { levels } => {
+                let target = self.id_of(next_cp);
+                let uni_order: u8 = if target == self.unknown_id { 0 } else { 1 };
+                let depth = ctx.depth as usize;
+                if depth == 0 {
+                    return (self.unigram_log10_for(target) * std::f64::consts::LN_10, uni_order);
+                }
+                let d = self.data.as_slice();
+                let mut acc_bow = 0.0_f64;
+                for lvl in (0..depth).rev() {
+                    let lo = ctx.succ_lo[lvl] as usize;
+                    let hi = ctx.succ_hi[lvl] as usize;
+                    if lo < hi {
+                        let lm = &levels[lvl];
+                        if let Some(hit) = bsearch_u16_strided(d, lm.succ_data_off, lo, hi, 3, target) {
+                            let q = self.quant[lvl + 1];
+                            let p = q.pmin + f64::from(d[lm.succ_data_off + hit * 3 + 2]) * q.pstep;
+                            return ((acc_bow + p) * std::f64::consts::LN_10, (lvl + 2) as u8);
+                        }
+                    }
+                    acc_bow += ctx.bows[lvl];
+                }
+                ((acc_bow + self.unigram_log10_for(target)) * std::f64::consts::LN_10, uni_order)
+            }
+            FivegramBackend::Tgrlm05 { levels, prob_codebooks, .. } => {
+                let target = self.id_of(next_cp);
+                let uni_order: u8 = if target == self.unknown_id { 0 } else { 1 };
+                let depth = ctx.depth as usize;
+                if depth == 0 {
+                    return (self.unigram_log10_for(target) * std::f64::consts::LN_10, uni_order);
+                }
+                let d = self.data.as_slice();
+                let mut acc_bow = 0.0_f64;
+                for lvl in (0..depth).rev() {
+                    let lo = ctx.succ_lo[lvl] as usize;
+                    let hi = ctx.succ_hi[lvl] as usize;
+                    if lo < hi {
+                        let lm = &levels[lvl];
+                        if let Some(hit) = bsearch_u16_strided(d, lm.succ_targets_off, lo, hi, 2, target) {
+                            let q6 = read_u6_packed(d, lm.succ_probs_off, hit);
+                            let p = f64::from(prob_codebooks[lvl][q6]);
+                            return ((acc_bow + p) * std::f64::consts::LN_10, (lvl + 2) as u8);
+                        }
+                    }
+                    acc_bow += ctx.bows[lvl];
+                }
+                ((acc_bow + self.unigram_log10_for(target)) * std::f64::consts::LN_10, uni_order)
+            }
+            FivegramBackend::Tgrlm06 { levels, prob_codebooks, .. } => {
+                let target = self.id_of(next_cp);
+                let uni_order: u8 = if target == self.unknown_id { 0 } else { 1 };
+                let depth = ctx.depth as usize;
+                if depth == 0 {
+                    return (self.unigram_log10_for(target) * std::f64::consts::LN_10, uni_order);
+                }
+                let d = self.data.as_slice();
+                let lo0 = ctx.succ_lo[0] as usize;
+                let hi0 = ctx.succ_hi[0] as usize;
+                let Some(hit0) = (lo0 < hi0)
+                    .then(|| bsearch_u16_strided(d, levels[0].succ_targets_off, lo0, hi0, 2, target))
+                    .flatten()
+                else {
+                    // O(1) lvl-0 bigram-miss early exit under 100% G_2 closure with exact Stolcke backoff.
+                    return ((self.unigram_log10_for(target) + ctx.total_bow) * std::f64::consts::LN_10, uni_order);
+                };
+
+                let r0 = (hit0 - lo0) as u16;
+                let w = ctx.root_w_bits;
+                let mut acc_bow = 0.0_f64;
+                for lvl in (1..depth).rev() {
+                    let lo = ctx.succ_lo[lvl] as usize;
+                    let hi = ctx.succ_hi[lvl] as usize;
+                    if lo < hi {
+                        let lm = &levels[lvl];
+                        if let Some(local) = search_bits_u16(d, lm.succ_targets_off, ctx.succ_bit_base[lvl - 1], hi - lo, w, r0) {
+                            let q6 = read_u6_packed(d, lm.succ_probs_off, lo + local);
+                            let p = f64::from(prob_codebooks[lvl][q6]);
+                            return ((acc_bow + p) * std::f64::consts::LN_10, (lvl + 2) as u8);
+                        }
+                    }
+                    acc_bow += ctx.bows[lvl];
+                }
+                let q6 = read_u6_packed(d, levels[0].succ_probs_off, hit0);
+                let p0 = f64::from(prob_codebooks[0][q6]);
+                ((acc_bow + p0) * std::f64::consts::LN_10, 2)
+            }
+        }
+    }
+
+    /// Cached scoring entry point backed by a pre-resolved `ResolvedFgCtx`.
+    #[inline]
+    pub fn step_ln_prob_cached_with_resolved_ctx(
+        &self,
+        history: &[u32],
+        ctx: &ResolvedFgCtx,
+        next_cp: u32,
+        cache: &mut FivegramProbCache,
+    ) -> (f64, u8) {
+        let (hist, hist_len) = pack_history(history);
+        let idx = cache.slot_index(hist, hist_len, next_cp);
+        let entry = &cache.entries[idx];
+        if entry.hist_len == hist_len && entry.hist == hist && entry.next_cp == next_cp {
+            return (entry.val, entry.matched_order);
+        }
+        let (val, matched_order) = self.step_ln_prob_with_resolved_ctx(ctx, next_cp);
+        cache.entries[idx] = ProbCacheEntry { hist, next_cp, hist_len, matched_order, val };
+        (val, matched_order)
     }
 
     #[inline]
@@ -909,7 +1731,8 @@ impl FivegramLm {
                 let lm = &levels[0];
                 csr_bsearch_u16(self.data.as_slice(), lm.ctx_count, lm.succ_starts_off, l as usize, lm.succ_data_off, lm.succ_count, 3, r).is_some()
             }
-            FivegramBackend::Tgrlm05 { levels, lvl0_succ_starts, .. } => {
+            FivegramBackend::Tgrlm05 { levels, lvl0_succ_starts, .. }
+            | FivegramBackend::Tgrlm06 { levels, lvl0_succ_starts, .. } => {
                 let idx = l as usize;
                 if idx >= levels[0].ctx_count {
                     return false;
@@ -1734,6 +2557,564 @@ mod tests {
             let mut corrupt = tgr5_bytes.clone();
             corrupt[off..off + patch.len()].copy_from_slice(patch);
             assert!(FivegramLm::from_bytes(corrupt).is_err(), "expected Err for corruption at offset {off}");
+        }
+    }
+
+    fn write_test_bits_lsb(vals: &[(u16, u8)]) -> (Vec<u8>, usize) {
+        let total_bits: usize = vals.iter().map(|&(_, w)| usize::from(w)).sum();
+        let payload_bytes = total_bits.div_ceil(8);
+        let mut out = vec![0u8; payload_bytes + 8];
+        let mut bp = 0usize;
+        for &(val, w) in vals {
+            let byte_off = bp >> 3;
+            let shift = bp & 7;
+            let mut cur = u64::from_le_bytes(out[byte_off..byte_off + 8].try_into().unwrap());
+            cur |= u64::from(val) << shift;
+            out[byte_off..byte_off + 8].copy_from_slice(&cur.to_le_bytes());
+            bp += usize::from(w);
+        }
+        (out, payload_bytes)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_matched_tgrlm05_and_tgrlm06() -> (Vec<u8>, Vec<u8>, Vec<String>) {
+        // Vocab of 1120 tokens to exercise w_bits = 8 (deg <= 256), w_bits = 10 (deg = 310),
+        // and w_bits = 11 (deg = 1040), plus both deg <= 8 and deg > 8 at lvl 1..3.
+        let mut vocab_strings: Vec<String> = vec![
+            "<unk>".into(), "<s>".into(), "</s>".into(), "我".into(), "们".into(),
+            "\u{20000}".into(), "的".into(), "家".into(), "国".into(),
+        ];
+        for i in 0..1111u32 {
+            vocab_strings.push(char::from_u32(0x5000 + i).unwrap().to_string());
+        }
+        let vocab_count = vocab_strings.len();
+        let vocab_entries: Vec<(&str, u8)> = vocab_strings.iter().enumerate().map(|(i, s)| {
+            let qp = match i { 0 => 10, 1 => 20, 2 => 20, 3 => 200, 4 => 180, 5 => 120, 6 => 240, 7 => 160, 8 => 190, _ => (30 + (i % 150)) as u8 };
+            (s.as_str(), qp)
+        }).collect();
+        let quant_raw: [(i32, u32, i32, u32); 5] = [
+            (-60_000_000, 20_000_000, -20_000_000, 10_000_000),
+            (-55_000_000, 19_000_000, -18_000_000, 9_000_000),
+            (-50_000_000, 18_000_000, -16_000_000, 8_000_000),
+            (-45_000_000, 17_000_000, -14_000_000, 7_000_000),
+            (-40_000_000, 16_000_000, -12_000_000, 6_000_000),
+        ];
+        let codebooks: [[f32; 64]; 4] = std::array::from_fn(|lvl| {
+            let (pmin_i, pstep_u, _, _) = quant_raw[lvl + 1];
+            let (pmin, pstep) = (f64::from(pmin_i) / 1e7, f64::from(pstep_u) / 1e9);
+            std::array::from_fn(|k| (pmin + f64::from((k * 4) as u32) * pstep) as f32)
+        });
+
+        // Root 3 ("我"): 310 bigrams (w_bits = 10, CSR overflow!)
+        let succ_wo: Vec<(u16, u8)> = (4u16..314u16).map(|tid| (tid, ((tid as usize * 7) % 64) as u8)).collect();
+        // Root 8 ("国"): 1040 bigrams (w_bits = 11, spans > 1024!)
+        let succ_guo: Vec<(u16, u8)> = (2u16..1042u16).map(|tid| (tid, ((tid as usize * 11 + 3) % 64) as u8)).collect();
+        // Root 4 ("们"): 3 bigrams (w_bits = 8)
+        let succ_men: Vec<(u16, u8)> = vec![(2, 20), (6, 52), (8, 41)];
+        // Root 6 ("的"): 2 bigrams (w_bits = 8)
+        let succ_de: Vec<(u16, u8)> = vec![(7, 56), (8, 33)];
+        // Root 7 ("家"): 2 bigrams (w_bits = 8)
+        let succ_jia: Vec<(u16, u8)> = vec![(2, 48), (8, 29)];
+        let succ_bos: Vec<(u16, u8)> = vec![(3, 40), (8, 35), (35, 30)];
+        let succ_35: Vec<(u16, u8)> = vec![(36, 44)];
+        // Root 5 ("\u{20000}") has deg_0 == 0 and bow == 0.
+
+        let o2_blocks: Vec<(Vec<u16>, u8, Vec<(u16, u8)>)> = vec![
+            (vec![1], 15, succ_bos),
+            (vec![3], 50, succ_wo),
+            (vec![4], 35, succ_men),
+            (vec![6], 60, succ_de),
+            (vec![7], 25, succ_jia),
+            (vec![8], 42, succ_guo),
+            (vec![35], 20, succ_35),
+        ];
+
+        // lvl 1 (3-grams): ALL targets exist in G_2(ctx[last]) -> 100% G_2 closure!
+        // Context [1, 3] has 12 successors (> 8 => binary search at w_bits = 10!).
+        let succ_bos_wo: Vec<(u16, u8)> = [4u16, 5, 6, 7, 8, 10, 20, 50, 100, 200, 260, 313]
+            .into_iter()
+            .enumerate()
+            .map(|(i, tid)| (tid, (20 + i * 3) as u8))
+            .collect();
+        // Context [6, 8] has 14 successors (> 8 => binary search at w_bits = 11, covering ranks 0..1039!).
+        let succ_de_guo: Vec<(u16, u8)> = [2u16, 3, 4, 7, 10, 50, 128, 257, 258, 512, 777, 1025, 1026, 1041]
+            .into_iter()
+            .enumerate()
+            .map(|(i, tid)| (tid, (15 + i * 3) as u8))
+            .collect();
+        let o3_blocks: Vec<(Vec<u16>, u8, Vec<(u16, u8)>)> = vec![
+            (vec![1, 3], 40, succ_bos_wo),
+            (vec![3, 4], 45, vec![(6, 55), (8, 42)]),
+            (vec![4, 6], 55, vec![(7, 58), (8, 37)]),
+            (vec![6, 7], 0, vec![(2, 50)]),
+            (vec![6, 8], 38, succ_de_guo),
+            (vec![7, 8], 22, vec![(2, 46), (1041, 61)]),
+        ];
+        // lvl 2 (4-grams): includes both deg <= 8 and deg > 8 (12 succs under [4, 6, 8] at w_bits = 11!)
+        let succ_4_6_8: Vec<(u16, u8)> = [2u16, 4, 7, 25, 100, 257, 300, 500, 800, 1025, 1030, 1041]
+            .into_iter()
+            .enumerate()
+            .map(|(i, tid)| (tid, (12 + i * 4) as u8))
+            .collect();
+        let o4_blocks: Vec<(Vec<u16>, u8, Vec<(u16, u8)>)> = vec![
+            (vec![1, 3, 4], 70, vec![(6, 59)]),
+            (vec![3, 4, 6], 65, vec![(7, 61), (8, 49)]),
+            (vec![4, 6, 8], 31, succ_4_6_8),
+        ];
+        // lvl 3 (5-grams)
+        let o5_blocks: Vec<(Vec<u16>, u8, Vec<(u16, u8)>)> = vec![
+            (vec![1, 3, 4, 6], 80, vec![(7, 62), (8, 53)]),
+            (vec![3, 4, 6, 8], 44, vec![(2, 57), (257, 48), (1041, 63)]),
+        ];
+        let all_orders = [&o2_blocks, &o3_blocks, &o4_blocks, &o5_blocks];
+
+        type Node = (Vec<u16>, u16, u8, Vec<(u16, u8)>);
+        let mut level_nodes: [Vec<Node>; 4] = Default::default();
+        let mut o2_map: HashMap<u16, (u8, Vec<(u16, u8)>)> =
+            o2_blocks.iter().map(|(ctx, bow, succs)| (ctx[0], (*bow, succs.clone()))).collect();
+        for id in 0..vocab_count {
+            let (bow_q, succs) = o2_map.remove(&(id as u16)).unwrap_or((0, Vec::new()));
+            level_nodes[0].push((vec![id as u16], 0, bow_q, succs));
+        }
+        let mut child_starts: [Vec<u32>; 3] = Default::default();
+        for lvl in 1..4 {
+            let mut by_parent: HashMap<usize, Vec<Node>> = HashMap::new();
+            for (ctx, bow_q, succs) in all_orders[lvl] {
+                let p_idx = level_nodes[lvl - 1].iter().position(|n| n.0.as_slice() == &ctx[1..]).unwrap();
+                by_parent.entry(p_idx).or_default().push((ctx.clone(), ctx[0], *bow_q, succs.clone()));
+            }
+            child_starts[lvl - 1].push(0);
+            for p_idx in 0..level_nodes[lvl - 1].len() {
+                if let Some(mut children) = by_parent.remove(&p_idx) {
+                    children.sort_by_key(|c| c.1);
+                    level_nodes[lvl].extend(children);
+                }
+                child_starts[lvl - 1].push(level_nodes[lvl].len() as u32);
+            }
+        }
+
+        let align4 = |buf: &mut Vec<u8>| {
+            while !buf.len().is_multiple_of(4) { buf.push(0); }
+        };
+        let write_succinct_csr = |buf: &mut Vec<u8>, degs: &[u32]| -> (u64, u64, u64, u32) {
+            if degs.is_empty() { return (0, 0, 0, 0); }
+            let n_blks = degs.len().div_ceil(32);
+            align4(buf);
+            let ckpt_off = buf.len() as u64;
+            let mut cum = 0u32;
+            buf.extend_from_slice(&cum.to_le_bytes());
+            for blk in 0..n_blks {
+                let s = blk * 32;
+                let e = (s + 32).min(degs.len());
+                for &dg in &degs[s..e] { cum += dg; }
+                buf.extend_from_slice(&cum.to_le_bytes());
+            }
+            align4(buf);
+            let deg_off = buf.len() as u64;
+            let mut ovfs: Vec<(u32, u32)> = Vec::new();
+            for (i, &dg) in degs.iter().enumerate() {
+                if dg < 255 {
+                    buf.push(dg as u8);
+                } else {
+                    buf.push(255);
+                    ovfs.push((i as u32, dg));
+                }
+            }
+            let ovf_off = if ovfs.is_empty() { 0 } else {
+                align4(buf);
+                let off = buf.len() as u64;
+                for (n, dg) in &ovfs {
+                    buf.extend_from_slice(&n.to_le_bytes());
+                    buf.extend_from_slice(&dg.to_le_bytes());
+                }
+                off
+            };
+            (ckpt_off, deg_off, ovf_off, ovfs.len() as u32)
+        };
+        let pack_q6 = |all_q6: &[u8]| -> Vec<u8> {
+            let n_bytes = (all_q6.len() * 6).div_ceil(8);
+            let mut packed = vec![0u8; n_bytes];
+            for (idx, &q6) in all_q6.iter().enumerate() {
+                let bit_pos = idx * 6;
+                let byte_off = bit_pos >> 3;
+                let shift = bit_pos & 7;
+                packed[byte_off] |= (q6 & 0x3F) << shift;
+                if shift > 2 {
+                    packed[byte_off + 1] |= (q6 & 0x3F) >> (8 - shift);
+                }
+            }
+            packed
+        };
+
+        // Precompute lvl 0 target -> local rank map per root
+        let mut lvl0_rank_maps: Vec<HashMap<u16, u16>> = Vec::with_capacity(vocab_count);
+        for n in &level_nodes[0] {
+            let mut m = HashMap::new();
+            for (r, &(tid, _)) in n.3.iter().enumerate() {
+                m.insert(tid, r as u16);
+            }
+            lvl0_rank_maps.push(m);
+        }
+
+        let ctx_counts: [u32; 4] = std::array::from_fn(|l| level_nodes[l].len() as u32);
+        let succ_counts: [u32; 4] = std::array::from_fn(|l| level_nodes[l].iter().map(|n| n.3.len() as u32).sum());
+
+        let serialize_succinct = |is_v6: bool| -> Vec<u8> {
+            let mut buf = vec![0u8; HEADER_SIZE_TGRLM06];
+            let (v_off, v_bytes) = write_test_vocab(&mut buf, &vocab_entries);
+            let mut descs = [[0u8; TGRLM05_LEVEL_DESC_BYTES]; 4];
+            let mut ext_pal_offs = [0u64; 3];
+
+            for lvl in 0..4 {
+                let ctx_c = level_nodes[lvl].len();
+                let (ext_off, ext_pal_cnt, ext_w): (u64, u32, u16) = if lvl == 0 || ctx_c == 0 {
+                    (0, 0, 0)
+                } else if !is_v6 {
+                    align4(&mut buf);
+                    let off = buf.len() as u64;
+                    for n in &level_nodes[lvl] { buf.extend_from_slice(&n.1.to_le_bytes()); }
+                    (off, 0, 0)
+                } else {
+                    // Use palette on lvl 1 and 3, direct bitpacked on lvl 2 so both paths are tested!
+                    let ext_vals: Vec<u16> = level_nodes[lvl].iter().map(|n| n.1).collect();
+                    if lvl == 1 || lvl == 3 {
+                        let mut pal = ext_vals.clone();
+                        pal.sort_unstable();
+                        pal.dedup();
+                        let w = if pal.len() <= 1 { 1u8 } else { (u16::BITS - ((pal.len() - 1) as u16).leading_zeros()) as u8 };
+                        align4(&mut buf);
+                        ext_pal_offs[lvl - 1] = buf.len() as u64;
+                        for &t in &pal { buf.extend_from_slice(&t.to_le_bytes()); }
+                        let pairs: Vec<(u16, u8)> = ext_vals.iter().map(|t| (pal.binary_search(t).unwrap() as u16, w)).collect();
+                        let (blob, _) = write_test_bits_lsb(&pairs);
+                        align4(&mut buf);
+                        let off = buf.len() as u64;
+                        buf.extend_from_slice(&blob);
+                        (off, pal.len() as u32, u16::from(w))
+                    } else {
+                        let max_v = ext_vals.iter().copied().max().unwrap_or(0);
+                        let w = (u16::BITS - max_v.leading_zeros()).max(1) as u8;
+                        let pairs: Vec<(u16, u8)> = ext_vals.iter().map(|&t| (t, w)).collect();
+                        let (blob, _) = write_test_bits_lsb(&pairs);
+                        align4(&mut buf);
+                        let off = buf.len() as u64;
+                        buf.extend_from_slice(&blob);
+                        (off, 0, u16::from(w))
+                    }
+                };
+
+                let bows: Vec<u8> = level_nodes[lvl].iter().map(|n| n.2).collect();
+                let nz_count = bows.iter().filter(|&&b| b != 0).count();
+                let (bow_rank_off, bow_data_off, bow_count) = if nz_count == 0 {
+                    (0u64, 0u64, 0u32)
+                } else if lvl <= 1 {
+                    let n_blks = ctx_c.div_ceil(32);
+                    align4(&mut buf);
+                    let r_off = buf.len() as u64;
+                    let mut cum = 0u32;
+                    let mut dense_nz = Vec::with_capacity(nz_count);
+                    for blk in 0..n_blks {
+                        let mut bm = 0u32;
+                        for bit in 0..32 {
+                            let idx = blk * 32 + bit;
+                            if idx < ctx_c && bows[idx] != 0 {
+                                bm |= 1u32 << bit;
+                                dense_nz.push(bows[idx]);
+                            }
+                        }
+                        buf.extend_from_slice(&bm.to_le_bytes());
+                        buf.extend_from_slice(&cum.to_le_bytes());
+                        cum += bm.count_ones();
+                    }
+                    align4(&mut buf);
+                    let d_off = buf.len() as u64;
+                    buf.extend_from_slice(&dense_nz);
+                    (r_off, d_off, dense_nz.len() as u32)
+                } else {
+                    align4(&mut buf);
+                    let d_off = buf.len() as u64;
+                    buf.extend_from_slice(&bows);
+                    (0u64, d_off, ctx_c as u32)
+                };
+
+                let succ_degs: Vec<u32> = level_nodes[lvl].iter().map(|n| n.3.len() as u32).collect();
+                let (sc_off, sd_off, so_off, so_cnt) = write_succinct_csr(&mut buf, &succ_degs);
+                let (cc_off, cd_off, co_off, co_cnt) = if lvl == 3 {
+                    (0, 0, 0, 0)
+                } else {
+                    let c_degs: Vec<u32> = child_starts[lvl].windows(2).map(|w| w[1] - w[0]).collect();
+                    write_succinct_csr(&mut buf, &c_degs)
+                };
+
+                let mut all_q6: Vec<u8> = Vec::new();
+                let (st_off, sp_off, st_bytes): (u64, u64, u32) = if succ_counts[lvl] == 0 {
+                    (0, 0, 0)
+                } else if !is_v6 || lvl == 0 {
+                    align4(&mut buf);
+                    let t_off = buf.len() as u64;
+                    let mut cnt = 0usize;
+                    for n in &level_nodes[lvl] {
+                        for &(tid, q6) in &n.3 {
+                            buf.extend_from_slice(&tid.to_le_bytes());
+                            all_q6.push(q6);
+                            cnt += 1;
+                        }
+                    }
+                    align4(&mut buf);
+                    let p_off = buf.len() as u64;
+                    buf.extend_from_slice(&pack_q6(&all_q6));
+                    (t_off, p_off, if is_v6 { (cnt * 2) as u32 } else { 0 })
+                } else {
+                    let mut pairs: Vec<(u16, u8)> = Vec::new();
+                    for n in &level_nodes[lvl] {
+                        let root_n0 = *n.0.last().unwrap() as usize;
+                        let deg0 = level_nodes[0][root_n0].3.len();
+                        let w = root_rank_bits(deg0);
+                        for &(tid, q6) in &n.3 {
+                            let r0 = *lvl0_rank_maps[root_n0].get(&tid).expect("test G_2 closure");
+                            pairs.push((r0, w));
+                            all_q6.push(q6);
+                        }
+                    }
+                    let (blob, payload_bytes) = write_test_bits_lsb(&pairs);
+                    align4(&mut buf);
+                    let t_off = buf.len() as u64;
+                    buf.extend_from_slice(&blob);
+                    align4(&mut buf);
+                    let p_off = buf.len() as u64;
+                    buf.extend_from_slice(&pack_q6(&all_q6));
+                    (t_off, p_off, payload_bytes as u32)
+                };
+
+                let desc = &mut descs[lvl];
+                for (k, v) in [ext_off, bow_rank_off, bow_data_off, sc_off, sd_off, so_off, cc_off, cd_off, co_off, st_off, sp_off].into_iter().enumerate() {
+                    desc[k * 8..(k + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+                for (k, v) in [bow_count, so_cnt, co_cnt].into_iter().enumerate() {
+                    desc[88 + k * 4..92 + k * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                if is_v6 {
+                    desc[100..104].copy_from_slice(&ext_pal_cnt.to_le_bytes());
+                    desc[104..106].copy_from_slice(&ext_w.to_le_bytes());
+                    desc[108..112].copy_from_slice(&st_bytes.to_le_bytes());
+                }
+            }
+
+            let total = buf.len() as u64;
+            buf[0..8].copy_from_slice(if is_v6 { MAGIC_TGRLM06 } else { MAGIC_TGRLM05 });
+            for (off, v) in [(8, 1u32), (12, HEADER_SIZE_TGRLM06 as u32), (24, 5), (28, vocab_count as u32)] {
+                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for (off, v) in [(16, total), (40, v_off), (48, v_bytes)] {
+                buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            for (off, v) in [(32, 0u16), (34, 1), (36, 2), (38, 0)] {
+                buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            for i in 0..4 {
+                buf[56 + i * 4..60 + i * 4].copy_from_slice(&ctx_counts[i].to_le_bytes());
+                buf[72 + i * 4..76 + i * 4].copy_from_slice(&succ_counts[i].to_le_bytes());
+            }
+            write_test_quant(&mut buf, 88, &quant_raw);
+            for (lvl, cb) in codebooks.iter().enumerate() {
+                for (k, &v) in cb.iter().enumerate() {
+                    let off = TGRLM05_CODEBOOKS_OFF + (lvl * 64 + k) * 4;
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            for (lvl, desc) in descs.iter().enumerate() {
+                let off = TGRLM05_LEVEL_DESC_OFF + lvl * TGRLM05_LEVEL_DESC_BYTES;
+                buf[off..off + TGRLM05_LEVEL_DESC_BYTES].copy_from_slice(desc);
+            }
+            if is_v6 {
+                for (i, &poff) in ext_pal_offs.iter().enumerate() {
+                    let off = TGRLM06_EXT_PAL_OFFS_OFF + i * 8;
+                    buf[off..off + 8].copy_from_slice(&poff.to_le_bytes());
+                }
+            }
+            buf
+        };
+
+        (serialize_succinct(false), serialize_succinct(true), vocab_strings)
+    }
+
+    #[test]
+    fn test_tgrlm06_parity_with_tgrlm05_multi_width_and_resolve_ctx() {
+        let (tgr5_bytes, tgr6_bytes, vocab_strings) = build_matched_tgrlm05_and_tgrlm06();
+        let lm5 = FivegramLm::from_bytes(tgr5_bytes).expect("TGRLM05 should load");
+        let lm6 = FivegramLm::from_bytes(tgr6_bytes).expect("TGRLM06 should load");
+        assert_eq!(lm5.format_tag(), "TGRLM05");
+        assert_eq!(lm6.format_tag(), "TGRLM06");
+
+        let (wo, men, ext, de, jia, guo) = ('我' as u32, '们' as u32, 0x20000u32, '的' as u32, '家' as u32, '国' as u32);
+        let tok = |id: usize| vocab_strings[id].chars().next().unwrap() as u32;
+        let (c35, c36, c257, c260, c313, c1025, c1041, c1100) = (tok(35), tok(36), tok(257), tok(260), tok(313), tok(1025), tok(1041), tok(1100));
+        let (unk_bmp, unk_ext) = ('好' as u32, 0x20B76u32);
+
+        let check_cps = [BOS_CP, EOS_CP, wo, men, ext, de, jia, guo, c35, c36, c257, c260, c313, c1025, c1041, c1100, unk_bmp, unk_ext];
+        for &cp in &check_cps {
+            assert_eq!(lm6.is_known_cp(cp), lm5.is_known_cp(cp));
+            assert_eq!(lm6.freq_rank(cp), lm5.freq_rank(cp));
+        }
+        for &l in &check_cps {
+            for &r in &check_cps {
+                assert_eq!(lm6.has_bigram(l, r), lm5.has_bigram(l, r), "has_bigram mismatch for ({l:#x}, {r:#x})");
+            }
+        }
+        assert!(lm6.has_bigram(guo, c1041) && !lm6.has_bigram(guo, c1100));
+        assert!(lm6.has_bigram(wo, c313) && !lm6.has_bigram(ext, wo));
+
+        let queries: &[(&[u32], u32)] = &[
+            (&[], wo), (&[], ext), (&[], unk_ext), (&[], EOS_CP),
+            // lvl 0 hits & misses across w_bits = 0, 8, 10, 11
+            (&[ext], wo), (&[wo], men), (&[wo], c260), (&[wo], c313), (&[wo], c1100),
+            (&[guo], EOS_CP), (&[guo], c257), (&[guo], c1025), (&[guo], c1041), (&[guo], c1100),
+            (&[c35], c36), (&[c35], wo),
+            // lvl 1: deg > 8 binary search at w_bits = 10 ([BOS, wo]) & w_bits = 11 ([de, guo]), plus deg <= 8 at w_bits = 8
+            (&[BOS_CP, wo], men), (&[BOS_CP, wo], ext), (&[BOS_CP, wo], c260), (&[BOS_CP, wo], c313), (&[BOS_CP, wo], c1100), (&[BOS_CP, wo], unk_ext),
+            (&[de, guo], EOS_CP), (&[de, guo], c257), (&[de, guo], c1025), (&[de, guo], c1041), (&[de, guo], c313), (&[de, guo], c1100),
+            (&[de, jia], EOS_CP), (&[de, jia], wo),
+            (&[jia, guo], EOS_CP), (&[jia, guo], c1041), (&[jia, guo], c1100),
+            // lvl 2: deg <= 8 and deg > 8 ([men, de, guo] at w_bits = 11) + lvl 0 miss backoff accumulation
+            (&[BOS_CP, wo, men], de), (&[BOS_CP, wo, men], guo), (&[BOS_CP, wo, men], c1100),
+            (&[wo, men, de], jia), (&[wo, men, de], guo), (&[wo, men, de], unk_bmp),
+            (&[men, de, guo], EOS_CP), (&[men, de, guo], c257), (&[men, de, guo], c1025), (&[men, de, guo], c1041), (&[men, de, guo], c313), (&[men, de, guo], c1100),
+            // lvl 3 (order 5) + history lengths 5 and 6
+            (&[BOS_CP, wo, men, de], jia), (&[BOS_CP, wo, men, de], guo), (&[BOS_CP, wo, men, de], EOS_CP), (&[BOS_CP, wo, men, de], unk_ext),
+            (&[wo, men, de, guo], EOS_CP), (&[wo, men, de, guo], c257), (&[wo, men, de, guo], c1041), (&[wo, men, de, guo], c1025), (&[wo, men, de, guo], c1100),
+            (&[jia, BOS_CP, wo, men, de], jia), (&[ext, jia, wo, men, de, guo], c1041), (&[unk_ext, ext, wo, men, de, guo], c1100),
+        ];
+
+        let mut cache6 = FivegramProbCache::with_capacity(32);
+        for pass in 0..3 {
+            if pass == 2 { cache6.clear(); }
+            for &(hist, target) in queries {
+                let (p5, o5) = lm5.step_ln_prob_with_order(hist, target);
+                let (p6, o6) = lm6.step_ln_prob_with_order(hist, target);
+                assert_eq!(o6, o5, "order mismatch TGRLM06 vs TGRLM05 on hist={hist:?} target={target:#x}");
+                assert!((p6 - p5).abs() < 1e-12, "score mismatch TGRLM06={p6} vs TGRLM05={p5} on hist={hist:?} target={target:#x}");
+
+                let ctx6 = lm6.resolve_ctx(hist);
+                let (pr, or) = lm6.step_ln_prob_with_resolved_ctx(&ctx6, target);
+                assert_eq!(or, o6, "resolved order mismatch on hist={hist:?} target={target:#x}");
+                assert!((pr - p6).abs() < 1e-12, "resolved score mismatch pr={pr} vs p6={p6} on hist={hist:?} target={target:#x}");
+
+                let (pc, oc) = lm6.step_ln_prob_cached_with_resolved_ctx(hist, &ctx6, target, &mut cache6);
+                assert_eq!((pc.to_bits(), oc), (pr.to_bits(), or));
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_ctx_parity_across_all_backends() {
+        let (tcs_bytes, tgr4_bytes) = build_matched_tcsknm03_and_tgrlm04();
+        let (tgr5_bytes, tgr6_bytes, _) = build_matched_tgrlm05_and_tgrlm06();
+        let backends = [
+            FivegramLm::from_bytes(tcs_bytes).unwrap(),
+            FivegramLm::from_bytes(tgr4_bytes).unwrap(),
+            FivegramLm::from_bytes(tgr5_bytes).unwrap(),
+            FivegramLm::from_bytes(tgr6_bytes).unwrap(),
+        ];
+
+        let (wo, men, ext, de, jia, unk_bmp, unk_ext) = ('我' as u32, '们' as u32, 0x20000u32, '的' as u32, '家' as u32, '好' as u32, 0x20B76u32);
+        let histories: &[&[u32]] = &[
+            &[],
+            &[BOS_CP],
+            &[wo],
+            &[ext],
+            &[unk_ext],
+            &[BOS_CP, wo],
+            &[wo, men],
+            &[de, jia],
+            &[BOS_CP, wo, men],
+            &[wo, men, de],
+            &[BOS_CP, wo, men, de],
+            &[jia, BOS_CP, wo, men, de],
+            &[unk_bmp, ext, BOS_CP, wo, men, de],
+        ];
+        let targets = [BOS_CP, EOS_CP, wo, men, ext, de, jia, unk_bmp, unk_ext];
+
+        for lm in &backends {
+            let mut cache = FivegramProbCache::with_capacity(32);
+            for &hist in histories {
+                let ctx = lm.resolve_ctx(hist);
+                for &tgt in &targets {
+                    let (p_direct, o_direct) = lm.step_ln_prob_with_order(hist, tgt);
+                    let (p_res, o_res) = lm.step_ln_prob_with_resolved_ctx(&ctx, tgt);
+                    assert_eq!(o_res, o_direct, "{} order mismatch hist={hist:?} tgt={tgt:#x}", lm.format_tag());
+                    assert!((p_res - p_direct).abs() < 1e-12, "{} score mismatch p_res={p_res} p_direct={p_direct}", lm.format_tag());
+                    let (p_cached, o_cached) = lm.step_ln_prob_cached_with_resolved_ctx(hist, &ctx, tgt, &mut cache);
+                    assert_eq!((p_cached.to_bits(), o_cached), (p_res.to_bits(), o_res));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tgrlm06_corruption_returns_err_without_panic() {
+        let (_, tgr6_bytes, vocab_strings) = build_matched_tgrlm05_and_tgrlm06();
+        assert!(FivegramLm::from_bytes(tgr6_bytes.clone()).is_ok());
+
+        // Truncated files & bad magic
+        assert!(FivegramLm::from_bytes(b"TGRLM06\0".to_vec()).is_err());
+        assert!(FivegramLm::from_bytes(vec![0u8; HEADER_SIZE_TGRLM06 - 1]).is_err());
+        assert!(FivegramLm::from_bytes(tgr6_bytes[..tgr6_bytes.len() - 1].to_vec()).is_err());
+        assert!(FivegramLm::from_bytes(tgr6_bytes[..tgr6_bytes.len() - 8].to_vec()).is_err());
+
+        let lvl0 = TGRLM05_LEVEL_DESC_OFF;
+        let lvl1 = TGRLM05_LEVEL_DESC_OFF + TGRLM05_LEVEL_DESC_BYTES;
+        let lvl3 = TGRLM05_LEVEL_DESC_OFF + 3 * TGRLM05_LEVEL_DESC_BYTES;
+        let succ_ckpt0 = rd_u64(&tgr6_bytes, lvl0 + 24) as usize;
+        let succ_ckpt1 = rd_u64(&tgr6_bytes, lvl1 + 24) as usize;
+        let ext_pal1 = rd_u64(&tgr6_bytes, TGRLM06_EXT_PAL_OFFS_OFF) as usize;
+        let st1_off = rd_u64(&tgr6_bytes, lvl1 + 72) as usize;
+        let st1_bytes = rd_u32(&tgr6_bytes, lvl1 + 108) as usize;
+        let ext1_off = rd_u64(&tgr6_bytes, lvl1) as usize;
+        let n_blks0 = vocab_strings.len().div_ceil(32);
+
+        let patches: &[(usize, &[u8])] = &[
+            (0, b"TGRLM07\0"),                                   // bad magic
+            (8, &0u32.to_le_bytes()),                            // version 0
+            (8, &2u32.to_le_bytes()),                            // version 2
+            (12, &384u32.to_le_bytes()),                         // wrong header size
+            (28, &2u32.to_le_bytes()),                           // vocab_count < 3
+            (28, &70_000u32.to_le_bytes()),                      // vocab_count > 65535
+            (38, &1u16.to_le_bytes()),                           // non-zero flags
+            (56, &99u32.to_le_bytes()),                          // ctx_counts[0] != vocab_count
+            (TGRLM05_CODEBOOKS_OFF, &f32::NAN.to_le_bytes()),    // NaN codebook
+            (lvl0 + 106, &1u16.to_le_bytes()),                   // non-zero reserved_u16
+            (lvl0 + 104, &8u16.to_le_bytes()),                   // non-zero lvl0 ext_bits
+            (lvl1 + 104, &0u16.to_le_bytes()),                   // lvl1 ext_bits == 0
+            (lvl1 + 104, &17u16.to_le_bytes()),                  // lvl1 ext_bits > 16
+            (lvl1 + 100, &9999u32.to_le_bytes()),                // ext_pal_count > vocab / 2^w
+            (TGRLM06_EXT_PAL_OFFS_OFF + 8, &1664u64.to_le_bytes()), // non-zero ext_pal_off with 0 count
+            (ext_pal1, &9999u16.to_le_bytes()),                  // unsorted / out-of-range palette entry
+            (lvl1, &((tgr6_bytes.len() - 4) as u64).to_le_bytes()), // truncated ext_tok (missing guard bytes)
+            (lvl1 + 72, &((tgr6_bytes.len() - 4) as u64).to_le_bytes()), // truncated succ_targets (missing guard)
+            (lvl1 + 108, &((st1_bytes + 1) as u32).to_le_bytes()), // mismatched succ_targets_bytes
+            (lvl0 + 108, &1u32.to_le_bytes()),                   // bad lvl0 succ_targets_bytes
+            (succ_ckpt0, &1u32.to_le_bytes()),                   // ckpt[0] != 0
+            (succ_ckpt0 + 4, &9999u32.to_le_bytes()),            // non-monotonic CSR checkpoints
+            (succ_ckpt0 + n_blks0 * 4, &9999u32.to_le_bytes()),  // ckpt sentinel mismatch
+            (succ_ckpt1, &1u32.to_le_bytes()),                   // lvl1 ckpt[0] != 0
+            (lvl3 + 48, &1664u64.to_le_bytes()),                 // lvl3 non-zero child CSR
+            (ext1_off, &[0xFF, 0xFF]),                           // out-of-range ext_tok palette index
+        ];
+        for (idx, &(off, patch)) in patches.iter().enumerate() {
+            let mut corrupt = tgr6_bytes.clone();
+            corrupt[off..off + patch.len()].copy_from_slice(patch);
+            assert!(FivegramLm::from_bytes(corrupt).is_err(), "expected Err for TGRLM06 corruption case #{idx} at offset {off}");
+        }
+
+        // Out-of-range r_0 >= deg_0 corruption test!
+        // Under root 3 ("我", deg_0 = 310, w_bits = 10), item 0 of lvl 1 starts at bit 0 of st1_off.
+        // Patching the first 10 bits to 1023 (>= 310) MUST be rejected with Err.
+        {
+            let mut corrupt = tgr6_bytes.clone();
+            let orig = u16::from_le_bytes([corrupt[st1_off], corrupt[st1_off + 1]]);
+            let patched = (orig & !0x03FF) | 0x03FF; // r_0 = 1023 >= deg_0 = 310
+            corrupt[st1_off..st1_off + 2].copy_from_slice(&patched.to_le_bytes());
+            assert!(FivegramLm::from_bytes(corrupt).is_err(), "expected Err for out-of-range r_0 >= deg_0");
         }
     }
 }
