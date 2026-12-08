@@ -5,7 +5,7 @@ use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{CandidateView, DecodeConfig, PreeditSegment, SpanDebug, SpanKind};
 
 use crate::dict::TigerDict;
-use crate::fivegram::{FivegramProbCache, BOS_CP};
+use crate::fivegram::{FivegramProbCache, ResolvedFgCtx, BOS_CP};
 use crate::lexicon::{resolve_cap_surface, EnEntry, EnglishLexicon};
 use crate::lm::{is_cjk_char, seed_context_from_history, ContextToken, ZhLm};
 use crate::neural::{NeuralCancelToken, NeuralScratch, OVERRIDE_GATE};
@@ -454,6 +454,7 @@ type BeamSeenHashes = HashSet<u64, BuildHasherDefault<BeamHasher>>;
 struct BeamScratch {
     buckets: Vec<Vec<ArenaNode>>,
     free_buckets: Vec<Vec<ArenaNode>>,
+    active_edges: Vec<(usize, u32)>,
     state_counts: BeamStateCounts,
     seen_hashes: BeamSeenHashes,
     order_buf: Vec<(f64, usize)>,
@@ -573,6 +574,8 @@ impl IncrementalDecodeCache {
             bucket.clear();
             if bucket.capacity() > 512 { *bucket = Vec::new(); }
         }
+        self.beam_scratch.active_edges.clear();
+        if self.beam_scratch.active_edges.capacity() > 128 { self.beam_scratch.active_edges.shrink_to(128); }
         self.beam_scratch.state_counts.clear();
         if self.beam_scratch.state_counts.capacity() > 256 { self.beam_scratch.state_counts = BeamStateCounts::default(); }
         self.beam_scratch.seen_hashes.clear();
@@ -2363,6 +2366,82 @@ fn edge_node_limit(
     total_nodes
 }
 
+#[inline]
+fn edge_uses_fivegram(edge: &CandidateEdge) -> bool {
+    matches!(edge.payload, EdgePayload::Zh { .. } | EdgePayload::ZhCompound2 { .. } | EdgePayload::ZhPhrase { .. })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_dp_position(
+    env: &DecodeEnv<'_>,
+    arena: &[ArenaNode],
+    pos: usize,
+    r_start: u32,
+    r_end: u32,
+    edges_at_pos: &[CandidateEdge],
+    min_raw_end: usize,
+    frozen: &[FrozenConstraint],
+    frozen_end: usize,
+    has_fg: bool,
+    is_2code: bool,
+    fast_preedit: bool,
+    return_all_finals: bool,
+    history_last_cjk: Option<char>,
+    active_edges: &mut Vec<(usize, u32)>,
+    buckets: &mut [Vec<ArenaNode>],
+    free_buckets: &mut Vec<Vec<ArenaNode>>,
+    mut prob_cache: Option<&mut FivegramProbCache>,
+) {
+    active_edges.clear();
+    let total_nodes = r_end - r_start;
+    let mut max_take = 0u32;
+    let mut any_zh_edge = false;
+    for (edge_idx, edge) in edges_at_pos.iter().enumerate() {
+        if (min_raw_end > 0 && edge.raw_end <= min_raw_end)
+            || (pos < frozen_end && !matches_frozen(edge, frozen, frozen_end))
+        {
+            continue;
+        }
+        let n_take = edge_node_limit(edge, total_nodes, is_2code, fast_preedit, return_all_finals);
+        if n_take == 0 {
+            continue;
+        }
+        max_take = max_take.max(n_take);
+        if has_fg && !any_zh_edge && edge_uses_fivegram(edge) {
+            any_zh_edge = true;
+        }
+        let dst = &mut buckets[edge.raw_end];
+        if dst.capacity() == 0 {
+            if let Some(recycled) = free_buckets.pop() {
+                *dst = recycled;
+            }
+        }
+        active_edges.push((edge_idx, n_take));
+    }
+    if active_edges.is_empty() {
+        return;
+    }
+    for offset in 0..max_take {
+        let node_idx = r_start + offset;
+        let node = &arena[node_idx as usize];
+        let node_fg_ctx = if any_zh_edge {
+            env.lm.resolve_fivegram_ctx(&node.fg_hist[..node.fg_hist_len as usize])
+        } else {
+            None
+        };
+        for &(edge_idx, n_take) in active_edges.iter() {
+            if offset >= n_take {
+                continue;
+            }
+            let edge = &edges_at_pos[edge_idx];
+            buckets[edge.raw_end].push(extend_node(
+                env, node, pos, node_idx, edge_idx as u32, false,
+                edge, history_last_cjk, node_fg_ctx.as_ref(), prob_cache.as_deref_mut(),
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_beam_dp(
     env: &DecodeEnv<'_>,
@@ -2466,7 +2545,7 @@ fn run_beam_dp(
         }
     }
     scratch.buckets.resize_with(total_keys + 1, Vec::new);
-    let BeamScratch { buckets, free_buckets, state_counts, seen_hashes, order_buf, lookahead_scores, ctx_bigrams_key, ctx_bigrams } = scratch;
+    let BeamScratch { buckets, free_buckets, active_edges, state_counts, seen_hashes, order_buf, lookahead_scores, ctx_bigrams_key, ctx_bigrams } = scratch;
 
     if reused_len < total_keys {
         for pos in 0..reused_len {
@@ -2474,25 +2553,11 @@ fn run_beam_dp(
             if r_start == r_end {
                 continue;
             }
-            for (edge_idx, edge) in edges_by_start[pos].iter().enumerate() {
-                if edge.raw_end <= reused_len || (pos < frozen_end && !matches_frozen(edge, frozen, frozen_end)) {
-                    continue;
-                }
-                let n_take = edge_node_limit(edge, r_end - r_start, is_2code, fast_preedit, return_all_finals);
-                if n_take == 0 {
-                    continue;
-                }
-                let dst = &mut buckets[edge.raw_end];
-                if dst.capacity() == 0 {
-                    if let Some(recycled) = free_buckets.pop() { *dst = recycled; }
-                }
-                for node_idx in r_start..(r_start + n_take) {
-                    dst.push(extend_node(
-                        env, &arena[node_idx as usize], pos, node_idx, edge_idx as u32, false,
-                        edge, history_last_cjk, prob_cache.as_deref_mut(),
-                    ));
-                }
-            }
+            expand_dp_position(
+                env, &arena, pos, r_start, r_end, &edges_by_start[pos], reused_len,
+                frozen, frozen_end, has_fg, is_2code, fast_preedit, return_all_finals,
+                history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
+            );
         }
 
         for pos in reused_len..total_keys {
@@ -2516,25 +2581,11 @@ fn run_beam_dp(
             if r_start == r_end {
                 continue;
             }
-            for (edge_idx, edge) in edges_by_start[pos].iter().enumerate() {
-                if pos < frozen_end && !matches_frozen(edge, frozen, frozen_end) {
-                    continue;
-                }
-                let n_take = edge_node_limit(edge, r_end - r_start, is_2code, fast_preedit, return_all_finals);
-                if n_take == 0 {
-                    continue;
-                }
-                let dst = &mut buckets[edge.raw_end];
-                if dst.capacity() == 0 {
-                    if let Some(recycled) = free_buckets.pop() { *dst = recycled; }
-                }
-                for node_idx in r_start..(r_start + n_take) {
-                    dst.push(extend_node(
-                        env, &arena[node_idx as usize], pos, node_idx, edge_idx as u32, false,
-                        edge, history_last_cjk, prob_cache.as_deref_mut(),
-                    ));
-                }
-            }
+            expand_dp_position(
+                env, &arena, pos, r_start, r_end, &edges_by_start[pos], 0,
+                frozen, frozen_end, has_fg, is_2code, fast_preedit, return_all_finals,
+                history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
+            );
         }
 
         if capture_prefix_snapshot {
@@ -2572,17 +2623,28 @@ fn run_beam_dp(
 
     let final_bucket = &mut buckets[total_keys];
     for pos in 0..total_keys {
-        if tail_edges_by_start[pos].is_empty() || pos < frozen_end {
+        let tail_edges = &tail_edges_by_start[pos];
+        if tail_edges.is_empty() || pos < frozen_end {
             continue;
         }
         let (r_start, r_end) = dp_ranges[pos];
         let take_n = (r_end - r_start).min(if fast_preedit { 2 } else { 8 });
-        for (edge_idx, tail_edge) in tail_edges_by_start[pos].iter().enumerate() {
-            for offset in 0..take_n {
-                let node_idx = r_start + offset;
+        if take_n == 0 {
+            continue;
+        }
+        let any_zh_tail = has_fg && tail_edges.iter().any(edge_uses_fivegram);
+        for offset in 0..take_n {
+            let node_idx = r_start + offset;
+            let node = &arena[node_idx as usize];
+            let node_fg_ctx = if any_zh_tail {
+                lm.resolve_fivegram_ctx(&node.fg_hist[..node.fg_hist_len as usize])
+            } else {
+                None
+            };
+            for (edge_idx, tail_edge) in tail_edges.iter().enumerate() {
                 final_bucket.push(extend_node(
-                    env, &arena[node_idx as usize], pos, node_idx, edge_idx as u32, true,
-                    tail_edge, history_last_cjk, prob_cache.as_deref_mut(),
+                    env, node, pos, node_idx, edge_idx as u32, true,
+                    tail_edge, history_last_cjk, node_fg_ctx.as_ref(), prob_cache.as_deref_mut(),
                 ));
             }
         }
@@ -3066,6 +3128,7 @@ fn eval_zh_step(
     fg_hist: &[u32; 4],
     fg_hist_len: u8,
     prev_cjk: Option<char>,
+    fg_ctx: Option<&ResolvedFgCtx>,
     prob_cache: Option<&mut FivegramProbCache>,
 ) -> ZhStepEval {
     let (prev2, prev1) = (tokens[0], tokens[1]);
@@ -3073,8 +3136,12 @@ fn eval_zh_step(
     let bd = if env.has_fg() {
         let h_slice = &fg_hist[..fg_hist_len as usize];
         match prob_cache {
-            Some(pc) => env.lm.score_zh_5g_cached_detailed(ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc),
-            None => env.lm.score_zh_5g_detailed(ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt),
+            Some(pc) => env.lm.score_zh_5g_cached_with_ctx_detailed(
+                ch, h_slice, fg_ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
+            ),
+            None => env.lm.score_zh_5g_with_ctx_detailed(
+                ch, h_slice, fg_ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
+            ),
         }
     } else {
         env.lm.score_zh_char_detailed(ch, prev2, prev1, zh_tail, zh_tail_len, env.dict, overlay_opt)
@@ -3109,6 +3176,7 @@ fn eval_compound2_steps(
     prev_hyp: &ArenaNode,
     pos: usize,
     history_last_cjk: Option<char>,
+    fg_ctx: Option<&ResolvedFgCtx>,
     mut prob_cache: Option<&mut FivegramProbCache>,
 ) -> (ZhStepEval, ZhStepEval) {
     let prev_cjk = resolve_prev_cjk(prev_hyp.tokens[1], pos, history_last_cjk);
@@ -3116,11 +3184,11 @@ fn eval_compound2_steps(
     let (s1, s2) = (c1.encode_utf8(&mut b1), c2.encode_utf8(&mut b2));
     let step1 = eval_zh_step(
         env, c1, &raw_code[0..2], s1, td1, rp1, true, false, prev_hyp.tokens,
-        &prev_hyp.zh_tail, prev_hyp.zh_tail_len, &prev_hyp.fg_hist, prev_hyp.fg_hist_len, prev_cjk, prob_cache.as_deref_mut(),
+        &prev_hyp.zh_tail, prev_hyp.zh_tail_len, &prev_hyp.fg_hist, prev_hyp.fg_hist_len, prev_cjk, fg_ctx, prob_cache.as_deref_mut(),
     );
     let step2 = eval_zh_step(
         env, c2, &raw_code[2..4], s2, td2, rp2, true, false, step1.next_tokens,
-        &step1.next_tail, step1.next_tail_len, &step1.next_fg, step1.next_fg_len, Some(c1), prob_cache,
+        &step1.next_tail, step1.next_tail_len, &step1.next_fg, step1.next_fg_len, Some(c1), None, prob_cache,
     );
     (step1, step2)
 }
@@ -3135,6 +3203,7 @@ fn eval_phrase_steps(
     prev_hyp: &ArenaNode,
     pos: usize,
     history_last_cjk: Option<char>,
+    fg_ctx: Option<&ResolvedFgCtx>,
     mut prob_cache: Option<&mut FivegramProbCache>,
     mut on_step: impl FnMut(&ZhPhraseStep, &str, &str, &ZhStepEval, f64, f64),
 ) -> ([ContextToken; 2], [char; 5], u8, [u32; 4], u8) {
@@ -3154,7 +3223,8 @@ fn eval_phrase_steps(
         let sub_code = &raw_code[step.code_start as usize..step.code_end as usize];
         let ev = eval_zh_step(
             env, step.ch, sub_code, s, step.tier_delta, step.rank_penalty, true, false,
-            cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len, cur_prev_cjk, prob_cache.as_deref_mut(),
+            cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len, cur_prev_cjk,
+            if idx == 0 { fg_ctx } else { None }, prob_cache.as_deref_mut(),
         );
         let oov_exemption = if is_personal_entity && env.has_fg() && ev.matched_word_w == 0.0 && env.lm.is_oov_or_ext_5g(step.ch) {
             4.5
@@ -3200,6 +3270,7 @@ fn extend_node(
     is_tail: bool,
     edge: &CandidateEdge,
     history_last_cjk: Option<char>,
+    fg_ctx: Option<&ResolvedFgCtx>,
     prob_cache: Option<&mut FivegramProbCache>,
 ) -> ArenaNode {
     let (prev2, prev1) = (hyp.tokens[0], hyp.tokens[1]);
@@ -3212,7 +3283,7 @@ fn extend_node(
             let step = eval_zh_step(
                 env, *ch, &edge.raw_code, &edge.surface, *tier_delta, *rank_penalty,
                 edge.locked_rank.is_none(), edge.locked_rank.is_some(),
-                hyp.tokens, &hyp.zh_tail, hyp.zh_tail_len, &hyp.fg_hist, hyp.fg_hist_len, prev_cjk, prob_cache,
+                hyp.tokens, &hyp.zh_tail, hyp.zh_tail_len, &hyp.fg_hist, hyp.fg_hist_len, prev_cjk, fg_ctx, prob_cache,
             );
             ArenaNode {
                 score: hyp.score + step.total_span_score,
@@ -3228,7 +3299,7 @@ fn extend_node(
         EdgePayload::ZhCompound2 { c1, kind1, tier_delta1, rank_pen1, c2, kind2, tier_delta2, rank_pen2, .. } => {
             let (step1, step2) = eval_compound2_steps(
                 env, &edge.raw_code, *c1, *tier_delta1, *rank_pen1, *c2, *tier_delta2, *rank_pen2,
-                hyp, pos, history_last_cjk, prob_cache,
+                hyp, pos, history_last_cjk, fg_ctx, prob_cache,
             );
             let (mut b1, mut b2) = ([0u8; 4], [0u8; 4]);
             let next_hash = hash_span_step(hash_span_step(hyp.path_hash, c1.encode_utf8(&mut b1), *kind1), c2.encode_utf8(&mut b2), *kind2);
@@ -3255,7 +3326,7 @@ fn extend_node(
             let (mut last_w, mut last_ord, mut last_depth) = (0.0f32, 0u8, 0u8);
             let (cur_tokens, cur_tail, cur_tail_len, cur_fg, cur_fg_len) = eval_phrase_steps(
                 env, &edge.raw_code, &steps[..plen], *entity_user_boost, *is_personal_entity,
-                hyp, pos, history_last_cjk, prob_cache,
+                hyp, pos, history_last_cjk, fg_ctx, prob_cache,
                 |step, _, s, ev, step_user, step_total| {
                     cur_hash = hash_span_step(cur_hash, s, step.kind);
                     cur_score += step_total;
@@ -3363,7 +3434,7 @@ fn materialize_spans(
                 let prev_hyp = &arena[node.prev_node as usize];
                 let (step1, step2) = eval_compound2_steps(
                     env, &edge.raw_code, *c1, *tier_delta1, *rank_pen1, *c2, *tier_delta2, *rank_pen2,
-                    prev_hyp, node.edge_pos as usize, history_last_cjk, prob_cache.as_deref_mut(),
+                    prev_hyp, node.edge_pos as usize, history_last_cjk, None, prob_cache.as_deref_mut(),
                 );
                 for (rs, re, code, ch, kind, rank, td, rp, st) in [
                     (edge.raw_start, edge.raw_start + 2, &edge.raw_code[0..2], *c1, *kind1, *rank1, *tier_delta1, *rank_pen1, &step1),
@@ -3391,7 +3462,7 @@ fn materialize_spans(
                 let prev_hyp = &arena[node.prev_node as usize];
                 eval_phrase_steps(
                     env, &edge.raw_code, &steps[..(*len as usize)], *entity_user_boost, *is_personal_entity,
-                    prev_hyp, node.edge_pos as usize, history_last_cjk, prob_cache.as_deref_mut(),
+                    prev_hyp, node.edge_pos as usize, history_last_cjk, None, prob_cache.as_deref_mut(),
                     |step, sub_code, s, ev, step_user, step_total| {
                         spans.push(SpanRangeDebug {
                             raw_start: edge.raw_start + step.code_start as usize,
@@ -3798,8 +3869,8 @@ fn maybe_rerank_with_neural_with_opts(
     let scratch = neural_scratch.get_or_insert_with(NeuralScratch::new);
     let use_exact_z = opts.force_exact_log_z || nn.exact_log_z();
     let effective_cancel = if opts.force_exact_log_z { None } else { cancel_token };
-    let Some(nn_scores) = nn.score_candidates_shared_prefix_mode_cancellable(
-        committed_history, &cand_texts, true, use_exact_z, scratch, effective_cancel,
+    let Some(nn_scores) = nn.score_candidates_shared_prefix_for_regime_cancellable(
+        committed_history, &cand_texts, true, use_exact_z, lm.has_fivegram(), scratch, effective_cancel,
     ) else {
         return false;
     };
@@ -3814,7 +3885,9 @@ fn maybe_rerank_with_neural_with_opts(
             return false;
         }
         let h = &unique_hyps[idx];
-        let len_units = if nn.is_bpe() {
+        let len_units = if gamma_f64 == 0.0 {
+            0.0
+        } else if nn.is_bpe() {
             nn.count_candidate_tokens(&cand_texts[pos]) as f64
         } else {
             cand_texts[pos].chars().filter(|&c| is_cjk_char(c)).count() as f64
@@ -5461,6 +5534,256 @@ mod tests {
             &fx.config, &fx.dict, &fx.lexicon, &fx.lm, &fx.companion, &fx.store, PackOverlay::empty_ref(),
         );
         assert_eq!(diag.stage, WaterfallStage::ModelRankMiss);
+    }
+
+    #[test]
+    fn test_hoisted_resolve_ctx_parity_and_compound2_across_fivegram_backends() {
+        let (tcs_b, tgr4_b, tgr5_b, tgr6_b) = crate::lm::tests::build_matched_fivegram_backends();
+        let yaml = concat!(
+            "...\n我\t2000000\tt\ttu\n们\t2000000\tjm\n的\t2000000\tu\tun\n",
+            "月\t1500000\tvv\n腰\t1400000\tvv\n肚\t1300000\tvv\n朋\t120000\tvvab\n",
+            "友\t1500000\tuu\n家\t1500000\twd\n国\t1500000\tkg\n",
+        );
+        let lm_tsv = concat!(
+            "U\t我\t-4.0\nU\t们\t-4.2\nU\t的\t-3.5\nU\t朋\t-5.2\nU\t友\t-5.0\nU\t家\t-4.8\nU\t国\t-4.8\n",
+            "W\t我们\t1.95\nW\t朋友\t2.10\nW\t国家\t1.80\n",
+        );
+
+        let mut tgr5_out_cands = None;
+        let mut tgr6_out_cands = None;
+        for (label, bytes) in [
+            ("TCSKNM03", tcs_b),
+            ("TGRLM04", tgr4_b),
+            ("TGRLM05", tgr5_b),
+            ("TGRLM06", tgr6_b),
+        ] {
+            let mut fx = TestFixture::new();
+            fx.dict = TigerDict::from_yaml(yaml).unwrap();
+            fx.lexicon = EnglishLexicon::from_tsv("");
+            fx.lm = ZhLm::from_tsv(lm_tsv);
+            fx.lm.set_fivegram(FivegramLm::from_bytes(bytes).unwrap());
+            fx.lm.build_compound2_index(&fx.dict);
+            fx.config.enable_user_learning = false;
+            assert!(!fx.lm.lookup_compound2(*b"vvuu").is_empty(), "{label}: expected ZhCompound2 bridge for vvuu");
+
+            // 1. Direct hoisted vs unhoisted `eval_compound2_steps` and two 2-key `eval_zh_step` parity (< 1e-12),
+            // both with and without `FivegramProbCache`.
+            let env = DecodeEnv {
+                config: &fx.config, dict: &fx.dict, lexicon: &fx.lexicon, lm: &fx.lm,
+                companion: &fx.companion, store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
+                extras: &ExtraScoringContext::default(), two_code_pass: true, has_custom_phrases: false,
+            };
+            let prev_node = ArenaNode {
+                score: -10.0, path_hash: 0x1234, lm_score: 0.0, step_pure_lm: 0.0,
+                cs_delta: 0.0, user_delta: 0.0, total_span_score: 0.0,
+                tokens: [ContextToken::Zh('们'), ContextToken::Zh('的')],
+                zh_tail: ['我', '们', '的', '\0', '\0'],
+                fg_hist: [BOS_CP, '我' as u32, '们' as u32, '的' as u32],
+                prev_node: u32::MAX, edge_pos: 4, edge_idx: 0, step_word_w: 0.0, span_count: 3,
+                zh_tail_len: 3, fg_hist_len: 4, matched_order: 3, hist_depth: 2,
+                is_tail: false, is_py_or_custom: false,
+            };
+            let hoisted_ctx = fx.lm.resolve_fivegram_ctx(&prev_node.fg_hist[..prev_node.fg_hist_len as usize]).unwrap();
+            let (c2_h1, c2_h2) = eval_compound2_steps(
+                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+                &prev_node, 6, None, Some(&hoisted_ctx), None,
+            );
+            let (c2_u1, c2_u2) = eval_compound2_steps(
+                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+                &prev_node, 6, None, None, None,
+            );
+            let mut pcache = FivegramProbCache::new();
+            let (c2_c1, c2_c2) = eval_compound2_steps(
+                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+                &prev_node, 6, None, Some(&hoisted_ctx), Some(&mut pcache),
+            );
+            // Two separate 2-key Zh edges (unhoisted & hoisted)
+            let zh_s1 = eval_zh_step(
+                &env, '朋', "vv", "朋", -0.55, -0.1, true, false,
+                prev_node.tokens, &prev_node.zh_tail, prev_node.zh_tail_len,
+                &prev_node.fg_hist, prev_node.fg_hist_len, Some('的'), None, None,
+            );
+            let ctx_after_c1 = fx.lm.resolve_fivegram_ctx(&zh_s1.next_fg[..zh_s1.next_fg_len as usize]).unwrap();
+            let zh_s2 = eval_zh_step(
+                &env, '友', "uu", "友", 0.0, 0.0, true, false,
+                zh_s1.next_tokens, &zh_s1.next_tail, zh_s1.next_tail_len,
+                &zh_s1.next_fg, zh_s1.next_fg_len, Some('朋'), Some(&ctx_after_c1), None,
+            );
+            for (name, a1, a2) in [("unhoisted", &c2_u1, &c2_u2), ("cached", &c2_c1, &c2_c2), ("two_zh", &zh_s1, &zh_s2)] {
+                assert!((c2_h1.total_span_score - a1.total_span_score).abs() < 1e-12, "{label} {name} step1");
+                assert!((c2_h2.total_span_score - a2.total_span_score).abs() < 1e-12, "{label} {name} step2");
+                assert_eq!((c2_h1.matched_order, c2_h2.matched_order), (a1.matched_order, a2.matched_order), "{label} {name} order");
+            }
+
+            // 2. End-to-end 2code decoding with PrefixReuse + FivegramProbCache vs fresh uncached decode.
+            let keys = "tujmunvvuu";
+            let fresh_full = fx.decode(&[dual(keys)], None);
+            assert_eq!(fresh_full.candidates[0].text, "我们的朋友", "{label} should decode compound2 target");
+            let mut inc_cache = IncrementalDecodeCache::new();
+            for len in (1..=keys.len()).chain((1..keys.len()).rev()) {
+                let inc = fx.decode(&[dual(&keys[..len])], Some(&mut inc_cache));
+                let fresh = fx.decode(&[dual(&keys[..len])], None);
+                assert_candidates_eq(&inc.candidates, &fresh.candidates);
+            }
+            if label == "TGRLM05" {
+                tgr5_out_cands = Some(fresh_full.candidates);
+            } else if label == "TGRLM06" {
+                tgr6_out_cands = Some(fresh_full.candidates);
+            }
+        }
+        assert_candidates_eq(tgr5_out_cands.as_ref().unwrap(), tgr6_out_cands.as_ref().unwrap());
+    }
+
+    #[test]
+    fn test_tgrnn03_4regime_fusion_char_gamma_fast_path_and_bos_regime_scaling() {
+        use crate::neural::NeuralFusionParams;
+
+        // Tokens: 258=甲[0..2], 259=甲, 260=乙[0..2], 261=乙, 262=丙[0..2] (=丁[0..2]),
+        //         263=丙, 264=丁, 265=甲乙 (merged 2-char single token!)
+        let b_jia = "甲".as_bytes();
+        let b_yi = "乙".as_bytes();
+        let b_bing = "丙".as_bytes();
+        let b_ding = "丁".as_bytes();
+        let b_jiayi = "甲乙".as_bytes();
+        assert_eq!(&b_bing[..2], &b_ding[..2]);
+        let extra_tokens: [&[u8]; 8] = [
+            &b_jia[..2], b_jia, &b_yi[..2], b_yi, &b_bing[..2], b_bing, b_ding, b_jiayi,
+        ];
+        let merges = [
+            (u16::from(b_jia[0]), u16::from(b_jia[1]), 258), (258, u16::from(b_jia[2]), 259),
+            (u16::from(b_yi[0]), u16::from(b_yi[1]), 260), (260, u16::from(b_yi[2]), 261),
+            (u16::from(b_bing[0]), u16::from(b_bing[1]), 262), (262, u16::from(b_bing[2]), 263),
+            (262, u16::from(b_ding[2]), 264),
+            (259, 261, 265),
+        ];
+
+        // 1. 4-regime independent selection (`3g_std`, `3g_2code`, `5g_std`, `5g_2code`) end-to-end.
+        let closed = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 0.01, backoff_gate_boost: 0.0 };
+        let open = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
+        // Boost token 261 ("乙") heavily (`logit = 128 * 0.05 = +6.4` vs `0.0` for "甲").
+        let nn_2code_open = TinyTransformerLm::from_bytes(
+            crate::lm::tests::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+        ).unwrap();
+        let nn_std_open = TinyTransformerLm::from_bytes(
+            crate::lm::tests::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+        ).unwrap();
+        assert!(nn_2code_open.is_tgrnn03() && nn_2code_open.exact_log_z());
+
+        let fg_bytes = build_test_tcsknm03(
+            &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("甲", 200), ("乙", 160), ("丙", 190), ("丁", 190)],
+            [&[], &[], &[], &[]],
+        );
+        let mk_fx = |with_fg: bool, nn: TinyTransformerLm| {
+            let mut fx = TestFixture::new();
+            fx.dict = TigerDict::from_yaml(concat!(
+                "...\n甲\t2000000\taabb\n乙\t800000\taabb\n",
+                "丙\t2000000\tcc\n丁\t2000000\tdd\n",
+            )).unwrap();
+            fx.lexicon = EnglishLexicon::from_tsv("");
+            fx.lm = ZhLm::from_tsv("U\t甲\t-4.0\nU\t乙\t-5.5\nU\t丙\t-4.2\nU\t丁\t-4.2\n");
+            if with_fg {
+                fx.lm.set_fivegram(FivegramLm::from_bytes(fg_bytes.clone()).unwrap());
+            }
+            fx.lm.set_neural(nn);
+            fx.config.enable_user_learning = false;
+            fx
+        };
+
+        // 4-code `std` input "aabb" ("甲" vs "乙") vs 3-span `2code` input "aaccdd" ("甲丙丁" vs "乙丙丁").
+        for with_fg in [false, true] {
+            let fx_2c = mk_fx(with_fg, TinyTransformerLm::from_bytes(
+                crate::lm::tests::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+            ).unwrap());
+            let out_std = fx_2c.decode(&[dual("aabb")], None);
+            assert_eq!(out_std.candidates[0].text, "甲", "with_fg={with_fg}: std regime closed must keep Stage-1 Top-1");
+            assert!(!out_std.telemetry.neural_escalated);
+            let out_2c = fx_2c.decode(&[dual("aaccdd")], None);
+            assert_eq!(out_2c.candidates[0].text, "乙丙丁", "with_fg={with_fg}: 2code regime open must flip to 乙丙丁");
+            assert!(out_2c.telemetry.neural_escalated);
+
+            let fx_std = mk_fx(with_fg, TinyTransformerLm::from_bytes(
+                crate::lm::tests::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+            ).unwrap());
+            let out_std2 = fx_std.decode(&[dual("aabb")], None);
+            assert_eq!(out_std2.candidates[0].text, "乙", "with_fg={with_fg}: std regime open must flip to 乙");
+            assert!(out_std2.telemetry.neural_escalated);
+            let out_2c2 = fx_std.decode(&[dual("aaccdd")], None);
+            assert_eq!(out_2c2.candidates[0].text, "甲丙丁", "with_fg={with_fg}: 2code regime closed must keep Stage-1 Top-1");
+            assert!(!out_2c2.telemetry.neural_escalated);
+        }
+        let _ = (nn_2code_open, nn_std_open);
+
+        // 2. `char_gamma = 0.0` fast path & `beta_seg = 1.0` exact algebra vs non-zero `char_gamma`.
+        let r_gam0 = NeuralFusionParams { alpha: 0.60, lambda_s1: 0.25, char_gamma: 0.0, eos_w: 0.15, gate_tau: 50.0, backoff_gate_boost: 0.0 };
+        let r_gam_pos = NeuralFusionParams { char_gamma: 0.50, ..r_gam0 };
+        let nn_gam0 = TinyTransformerLm::from_bytes(
+            crate::lm::tests::build_deterministic_tgrnn03([r_gam0; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+        ).unwrap();
+        let nn_gam_pos = TinyTransformerLm::from_bytes(
+            crate::lm::tests::build_deterministic_tgrnn03([r_gam_pos; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+        ).unwrap();
+        assert_eq!(nn_gam0.count_candidate_tokens("甲乙"), 1);
+        assert_eq!(nn_gam0.count_candidate_tokens("丙丁"), 2);
+
+        let raw_scores = nn_gam0
+            .score_candidates_shared_prefix_for_regime_cancellable("", &["甲乙", "丙丁"], true, true, false, &mut NeuralScratch::new(), None)
+            .unwrap();
+        let make_hyps = || vec![
+            BeamHyp { score: -5.0, pure_lm1_score: -6.0, user_score: 0.4, rendered: "甲乙".into(), spans: Vec::new() },
+            BeamHyp { score: -5.2, pure_lm1_score: -6.5, user_score: 0.1, rendered: "丙丁".into(), spans: Vec::new() },
+        ];
+        let mut lm0 = ZhLm::from_tsv("");
+        lm0.set_neural(nn_gam0);
+        let mut h0 = make_hyps();
+        assert!(maybe_rerank_with_neural_with_opts("", false, &lm0, &[dual("aabb")], &mut h0, &mut None, NeuralRerankOptions::default(), None));
+
+        let mut lm1 = ZhLm::from_tsv("");
+        lm1.set_neural(nn_gam_pos);
+        let mut h1 = make_hyps();
+        assert!(maybe_rerank_with_neural_with_opts("", false, &lm1, &[dual("aabb")], &mut h1, &mut None, NeuralRerankOptions::default(), None));
+
+        let eval_f = |h: &BeamHyp, (ll, eos): (f64, f64), gamma: f32, toks: f64| {
+            let s_chan_and_seg = (h.score - h.user_score) - h.pure_lm1_score;
+            s_chan_and_seg + (1.0 - f64::from(r_gam0.lambda_s1)) * (h.pure_lm1_score + f64::from(r_gam0.alpha) * ll)
+                + f64::from(gamma) * toks + f64::from(r_gam0.eos_w) * eos + h.user_score
+        };
+        let orig = make_hyps();
+        let exp_gap0 = eval_f(&orig[0], raw_scores[0], 0.0, 0.0) - eval_f(&orig[1], raw_scores[1], 0.0, 0.0);
+        let exp_gap1 = eval_f(&orig[0], raw_scores[0], r_gam_pos.char_gamma, 1.0) - eval_f(&orig[1], raw_scores[1], r_gam_pos.char_gamma, 2.0);
+        let got_gap = |hs: &[BeamHyp]| {
+            let s_a = hs.iter().find(|h| h.rendered == "甲乙").unwrap().score;
+            let s_b = hs.iter().find(|h| h.rendered == "丙丁").unwrap().score;
+            s_a - s_b
+        };
+        assert!((got_gap(&h0) - exp_gap0).abs() < 1e-12, "char_gamma=0 fast path mismatch");
+        assert!((got_gap(&h1) - exp_gap1).abs() < 1e-12, "char_gamma=0.5 mismatch");
+        assert!(((got_gap(&h1) - got_gap(&h0)) - (-0.50)).abs() < 1e-12, "token-count gamma delta must equal -0.50");
+
+        // 3. `bos_char_scale_3g` vs `bos_char_scale_5g` regime selection inside `maybe_rerank_with_neural_with_opts`.
+        // `lm_head[261("乙")] = 0.05` => logit delta `+6.4` nats over `259("甲")`.
+        // Under 3g (`bos_char_scale_3g = 0.25`), neural delta is `0.25 * 6.4 = +1.6` < `3.0` Stage-1 gap -> keeps "甲".
+        // Under 5g (`bos_char_scale_5g = 1.00`), neural delta is `1.00 * 6.4 = +6.4` > `3.0` Stage-1 gap -> flips to "乙"!
+        let r_bos = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
+        let nn_bos_bytes = crate::lm::tests::build_deterministic_tgrnn03([r_bos; 4], 0.25, 1.0, &extra_tokens, &merges, &[(261, 0.05)]);
+        let mk_bos_hyps = || vec![
+            BeamHyp { score: -1.0, pure_lm1_score: -1.0, user_score: 0.0, rendered: "甲".into(), spans: Vec::new() },
+            BeamHyp { score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: "乙".into(), spans: Vec::new() },
+        ];
+
+        let mut lm_3g = ZhLm::from_tsv("");
+        lm_3g.set_neural(TinyTransformerLm::from_bytes(nn_bos_bytes.clone()).unwrap());
+        let mut hyps_3g = mk_bos_hyps();
+        assert!(maybe_rerank_with_neural_with_opts("", false, &lm_3g, &[dual("aa")], &mut hyps_3g, &mut None, NeuralRerankOptions::default(), None));
+        assert_eq!(hyps_3g[0].rendered, "甲", "3g bos_char_scale=0.25 must damp +6.4 delta to +1.6 (< 3.0 gap)");
+        assert!(((hyps_3g[0].score - hyps_3g[1].score) - (3.0 - 0.25 * 6.4)).abs() < 1e-2);
+
+        let mut lm_5g = ZhLm::from_tsv("");
+        lm_5g.set_fivegram(FivegramLm::from_bytes(fg_bytes).unwrap());
+        lm_5g.set_neural(TinyTransformerLm::from_bytes(nn_bos_bytes).unwrap());
+        let mut hyps_5g = mk_bos_hyps();
+        assert!(maybe_rerank_with_neural_with_opts("", false, &lm_5g, &[dual("aa")], &mut hyps_5g, &mut None, NeuralRerankOptions::default(), None));
+        assert_eq!(hyps_5g[0].rendered, "乙", "5g bos_char_scale=1.0 must keep full +6.4 delta (> 3.0 gap)");
+        assert!(((hyps_5g[0].score - hyps_5g[1].score) - (6.4 - 3.0)).abs() < 1e-2);
     }
 
 }

@@ -8,7 +8,7 @@ use tiger_types::SpanKind;
 
 use crate::dict::TigerDict;
 pub use crate::fivegram::FivegramProbCache;
-use crate::fivegram::{FivegramLm, EOS_CP};
+use crate::fivegram::{FivegramLm, ResolvedFgCtx, EOS_CP};
 use crate::neural::TinyTransformerLm;
 use crate::packs::PackOverlay;
 
@@ -657,6 +657,12 @@ impl ZhLm {
     }
 
     #[inline]
+    pub fn resolve_fivegram_ctx(&self, h_cps: &[u32]) -> Option<ResolvedFgCtx> {
+        self.fivegram.as_ref().map(|fg| fg.resolve_ctx(h_cps))
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn score_zh_5g_detailed(
         &self,
         ch: char,
@@ -666,7 +672,26 @@ impl ZhLm {
         apply_oov_guard: bool,
         pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
-        let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_with_order(h_cps, ch as u32));
+        self.score_zh_5g_with_ctx_detailed(ch, h_cps, None, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_zh_5g_with_ctx_detailed(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        resolved_ctx: Option<&ResolvedFgCtx>,
+        zh_tail: &[char],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> ZhStepBreakdown {
+        let step = match (&self.fivegram, resolved_ctx) {
+            (Some(fg), Some(ctx)) => fg.step_ln_prob_with_resolved_ctx(ctx, ch as u32),
+            (Some(fg), None) => fg.step_ln_prob_with_order(h_cps, ch as u32),
+            (None, _) => (-8.0, 1),
+        };
         self.finish_score_zh_5g_detailed(step, h_cps.len().min(4) as u8, ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
     }
 
@@ -685,6 +710,7 @@ impl ZhLm {
         self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_order(h_cps, next_cp, cache))
     }
 
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_zh_5g_cached_detailed(
@@ -697,7 +723,27 @@ impl ZhLm {
         pack_overlay: Option<&PackOverlay>,
         cache: &mut FivegramProbCache,
     ) -> ZhStepBreakdown {
-        let step = self.step_ln_prob_cached_with_order(h_cps, ch as u32, cache);
+        self.score_zh_5g_cached_with_ctx_detailed(ch, h_cps, None, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay, cache)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_zh_5g_cached_with_ctx_detailed(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        resolved_ctx: Option<&ResolvedFgCtx>,
+        zh_tail: &[char],
+        zh_tail_len: u8,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+        cache: &mut FivegramProbCache,
+    ) -> ZhStepBreakdown {
+        let step = match (&self.fivegram, resolved_ctx) {
+            (Some(fg), Some(ctx)) => fg.step_ln_prob_cached_with_resolved_ctx(h_cps, ctx, ch as u32, cache),
+            (Some(fg), None) => fg.step_ln_prob_cached_with_order(h_cps, ch as u32, cache),
+            (None, _) => (-8.0, 1),
+        };
         self.finish_score_zh_5g_detailed(step, h_cps.len().min(4) as u8, ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
     }
 
@@ -1024,8 +1070,558 @@ pub fn is_cjk_char(c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let frac = bits & 0x007F_FFFF;
+        if exp == 0xFF {
+            return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if new_exp <= 0 {
+            if new_exp < -10 {
+                return sign;
+            }
+            let mant = (frac | 0x0080_0000) >> (1 - new_exp);
+            return sign | ((mant + 0x1000) >> 13) as u16;
+        }
+        sign | ((new_exp as u16) << 10) | (((frac + 0x1000) >> 13) as u16)
+    }
+
+    fn write_test_bits_lsb(vals: &[(u16, u8)]) -> (Vec<u8>, usize) {
+        let total_bits: usize = vals.iter().map(|&(_, w)| usize::from(w)).sum();
+        let payload_bytes = total_bits.div_ceil(8);
+        let mut out = vec![0u8; payload_bytes + 8];
+        let mut bp = 0usize;
+        for &(val, w) in vals {
+            let byte_off = bp >> 3;
+            let shift = bp & 7;
+            let mut cur = u64::from_le_bytes(out[byte_off..byte_off + 8].try_into().unwrap());
+            cur |= u64::from(val) << shift;
+            out[byte_off..byte_off + 8].copy_from_slice(&cur.to_le_bytes());
+            bp += usize::from(w);
+        }
+        (out, payload_bytes)
+    }
+
+    fn root_rank_bits(deg: usize) -> u8 {
+        match deg {
+            0..=1 => 0,
+            2..=256 => 8,
+            257..=1024 => 10,
+            1025..=2048 => 11,
+            2049..=4096 => 12,
+            _ => 13,
+        }
+    }
+
+    /// Build matched `TGRLM04`, `TGRLM05`, `TGRLM06`, and `TCSKNM03` binaries over a CJK test vocab
+    /// (`我`, `们`, `的`, `朋`, `友`, `家`, `国`) with 100% `G_2` closure and orders 1..=5.
+    pub(crate) fn build_matched_fivegram_backends() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        // Vocab: 0=<unk>, 1=<s>, 2=</s>, 3=我, 4=们, 5=的, 6=朋, 7=友, 8=家, 9=国
+        let vocab: &[(&str, u8)] = &[
+            ("<unk>", 10), ("<s>", 20), ("</s>", 20),
+            ("我", 200), ("们", 185), ("的", 230), ("朋", 150), ("友", 160), ("家", 170), ("国", 175),
+        ];
+        let quant_raw: [(i32, u32, i32, u32); 5] = [
+            (-60_000_000, 20_000_000, -20_000_000, 10_000_000),
+            (-55_000_000, 19_000_000, -18_000_000, 9_000_000),
+            (-50_000_000, 18_000_000, -16_000_000, 8_000_000),
+            (-45_000_000, 17_000_000, -14_000_000, 7_000_000),
+            (-40_000_000, 16_000_000, -12_000_000, 6_000_000),
+        ];
+        // Quantized values divisible by 4 so TGRLM04 (q8 = q6 * 4) and TGRLM05/06 (6-bit codebook[q6])
+        // represent bit-identical log10 probabilities!
+        let codebooks: [[f32; 64]; 4] = std::array::from_fn(|lvl| {
+            let (pmin_i, pstep_u, _, _) = quant_raw[lvl + 1];
+            let (pmin, pstep) = (f64::from(pmin_i) / 1e7, f64::from(pstep_u) / 1e9);
+            std::array::from_fn(|k| (pmin + f64::from((k * 4) as u32) * pstep) as f32)
+        });
+
+        type OwnedBlock = (Vec<u16>, u8, Vec<(u16, u8)>);
+        type SliceBlock<'a> = (&'a [u16], u8, &'a [(u16, u8)]);
+
+        let o2: Vec<OwnedBlock> = vec![
+            (vec![1], 20, vec![(3, 50), (8, 30), (9, 34)]),
+            (vec![3], 45, vec![(4, 54), (5, 42), (8, 28)]),
+            (vec![4], 35, vec![(2, 22), (5, 56), (6, 36)]),
+            (vec![5], 50, vec![(6, 52), (7, 30), (8, 44), (9, 40)]),
+            (vec![6], 30, vec![(7, 58), (8, 24)]),
+            (vec![7], 25, vec![(2, 48), (8, 32), (9, 38)]),
+            (vec![8], 28, vec![(2, 44), (9, 50)]),
+            (vec![9], 26, vec![(2, 46), (8, 42)]),
+        ];
+        let o3: Vec<OwnedBlock> = vec![
+            (vec![1, 3], 40, vec![(4, 58), (5, 44)]),
+            (vec![3, 4], 42, vec![(5, 60), (6, 40)]),
+            (vec![4, 5], 48, vec![(6, 56), (8, 46), (9, 42)]),
+            (vec![5, 6], 34, vec![(7, 61)]),
+            (vec![6, 7], 20, vec![(2, 52), (8, 36)]),
+            (vec![5, 8], 22, vec![(9, 54)]),
+        ];
+        let o4: Vec<OwnedBlock> = vec![
+            (vec![1, 3, 4], 55, vec![(5, 61)]),
+            (vec![3, 4, 5], 60, vec![(6, 59), (8, 48)]),
+            (vec![4, 5, 6], 40, vec![(7, 62)]),
+            (vec![5, 6, 7], 18, vec![(2, 55), (8, 40)]),
+        ];
+        let o5: Vec<OwnedBlock> = vec![
+            (vec![1, 3, 4, 5], 65, vec![(6, 62), (8, 49)]),
+            (vec![3, 4, 5, 6], 35, vec![(7, 63)]),
+            (vec![4, 5, 6, 7], 15, vec![(2, 58), (8, 44)]),
+        ];
+        let all_orders = [&o2, &o3, &o4, &o5];
+
+        // Build TCSKNM03 using q8 = q6 * 4.
+        let to_tcs_blocks = |ord: &[OwnedBlock]| -> Vec<OwnedBlock> {
+            ord.iter().map(|(c, b, s)| (c.clone(), *b, s.iter().map(|&(t, q6)| (t, q6 * 4)).collect())).collect()
+        };
+        let (t2, t3, t4, t5) = (to_tcs_blocks(&o2), to_tcs_blocks(&o3), to_tcs_blocks(&o4), to_tcs_blocks(&o5));
+        fn as_tcs_slices(v: &[OwnedBlock]) -> Vec<SliceBlock<'_>> {
+            v.iter().map(|(c, b, s)| (c.as_slice(), *b, s.as_slice())).collect()
+        }
+        let (s2, s3, s4, s5) = (as_tcs_slices(&t2), as_tcs_slices(&t3), as_tcs_slices(&t4), as_tcs_slices(&t5));
+        let tcs_bytes = crate::fivegram::build_test_tcsknm03_with_quant(
+            vocab, [&s2, &s3, &s4, &s5], &quant_raw,
+        );
+
+        // Build reverse-history trie levels for TGRLM04 / TGRLM05 / TGRLM06.
+        type Node = (Vec<u16>, u16, u8, Vec<(u16, u8)>);
+        let vocab_count = vocab.len();
+        let mut level_nodes: [Vec<Node>; 4] = Default::default();
+        let mut o2_map: HashMap<u16, (u8, Vec<(u16, u8)>)> =
+            o2.iter().map(|(c, b, s)| (c[0], (*b, s.clone()))).collect();
+        for id in 0..vocab_count {
+            let (b, s) = o2_map.remove(&(id as u16)).unwrap_or((0, Vec::new()));
+            level_nodes[0].push((vec![id as u16], 0, b, s));
+        }
+        let mut child_starts: [Vec<u32>; 3] = Default::default();
+        for lvl in 1..4 {
+            let mut by_parent: HashMap<usize, Vec<Node>> = HashMap::new();
+            for (ctx, bow, succs) in all_orders[lvl] {
+                let p_idx = level_nodes[lvl - 1].iter().position(|n| n.0.as_slice() == &ctx[1..]).unwrap();
+                by_parent.entry(p_idx).or_default().push((ctx.clone(), ctx[0], *bow, succs.clone()));
+            }
+            child_starts[lvl - 1].push(0);
+            for p_idx in 0..level_nodes[lvl - 1].len() {
+                if let Some(mut chs) = by_parent.remove(&p_idx) {
+                    chs.sort_by_key(|c| c.1);
+                    level_nodes[lvl].extend(chs);
+                }
+                child_starts[lvl - 1].push(level_nodes[lvl].len() as u32);
+            }
+        }
+        let align4 = |buf: &mut Vec<u8>| while !buf.len().is_multiple_of(4) { buf.push(0); };
+        let write_vocab = |buf: &mut Vec<u8>| -> (u64, u64) {
+            align4(buf);
+            let off = buf.len() as u64;
+            for &(s, qp) in vocab {
+                let b = s.as_bytes();
+                buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                buf.extend_from_slice(b);
+                buf.extend_from_slice(&[qp, 0]);
+            }
+            (off, (buf.len() as u64) - off)
+        };
+        let write_quant = |buf: &mut Vec<u8>, off: usize| {
+            for (i, &(pmin, pstep, bmin, bstep)) in quant_raw.iter().enumerate() {
+                let base = off + i * 16;
+                buf[base..base + 4].copy_from_slice(&pmin.to_le_bytes());
+                buf[base + 4..base + 8].copy_from_slice(&pstep.to_le_bytes());
+                buf[base + 8..base + 12].copy_from_slice(&bmin.to_le_bytes());
+                buf[base + 12..base + 16].copy_from_slice(&bstep.to_le_bytes());
+            }
+        };
+        let ctx_counts: [u32; 4] = std::array::from_fn(|l| level_nodes[l].len() as u32);
+        let succ_counts: [u32; 4] = std::array::from_fn(|l| level_nodes[l].iter().map(|n| n.3.len() as u32).sum());
+
+        // TGRLM04
+        let tgr4_bytes = {
+            let mut buf = vec![0u8; 384];
+            let (v_off, v_bytes) = write_vocab(&mut buf);
+            let mut descs = [[0u8; 40]; 4];
+            for lvl in 0..4 {
+                let ext_off = if lvl == 0 { 0 } else {
+                    align4(&mut buf);
+                    let off = buf.len() as u64;
+                    for n in &level_nodes[lvl] { buf.extend_from_slice(&n.1.to_le_bytes()); }
+                    off
+                };
+                align4(&mut buf);
+                let bow_off = buf.len() as u64;
+                for n in &level_nodes[lvl] { buf.push(n.2); }
+                align4(&mut buf);
+                let ss_off = buf.len() as u64;
+                let mut cum = 0u32;
+                buf.extend_from_slice(&cum.to_le_bytes());
+                for n in &level_nodes[lvl] {
+                    cum += n.3.len() as u32;
+                    buf.extend_from_slice(&cum.to_le_bytes());
+                }
+                let cs_off = if lvl == 3 { 0 } else {
+                    align4(&mut buf);
+                    let off = buf.len() as u64;
+                    for &v in &child_starts[lvl] { buf.extend_from_slice(&v.to_le_bytes()); }
+                    off
+                };
+                align4(&mut buf);
+                let sd_off = buf.len() as u64;
+                for n in &level_nodes[lvl] {
+                    for &(tid, q6) in &n.3 {
+                        buf.extend_from_slice(&tid.to_le_bytes());
+                        buf.push(q6 * 4);
+                    }
+                }
+                for (k, v) in [ext_off, bow_off, ss_off, cs_off, sd_off].into_iter().enumerate() {
+                    descs[lvl][k * 8..(k + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let total = buf.len() as u64;
+            buf[0..8].copy_from_slice(b"TGRLM04\0");
+            for (o, v) in [(8, 1u32), (12, 384), (24, 5), (28, vocab_count as u32)] { buf[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+            for (o, v) in [(16, total), (40, v_off), (48, v_bytes)] { buf[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+            for (o, v) in [(32, 0u16), (34, 1), (36, 2), (38, 0)] { buf[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+            for i in 0..4 {
+                buf[56 + i * 4..60 + i * 4].copy_from_slice(&ctx_counts[i].to_le_bytes());
+                buf[72 + i * 4..76 + i * 4].copy_from_slice(&succ_counts[i].to_le_bytes());
+            }
+            write_quant(&mut buf, 88);
+            for (l, d) in descs.iter().enumerate() { buf[168 + l * 40..208 + l * 40].copy_from_slice(d); }
+            buf
+        };
+
+        let write_succinct_csr = |buf: &mut Vec<u8>, degs: &[u32]| -> (u64, u64, u64, u32) {
+            if degs.is_empty() { return (0, 0, 0, 0); }
+            let n_blks = degs.len().div_ceil(32);
+            align4(buf);
+            let ckpt_off = buf.len() as u64;
+            let mut cum = 0u32;
+            buf.extend_from_slice(&cum.to_le_bytes());
+            for blk in 0..n_blks {
+                let s = blk * 32;
+                let e = (s + 32).min(degs.len());
+                for &dg in &degs[s..e] { cum += dg; }
+                buf.extend_from_slice(&cum.to_le_bytes());
+            }
+            align4(buf);
+            let deg_off = buf.len() as u64;
+            for &dg in degs { buf.push(dg as u8); }
+            (ckpt_off, deg_off, 0, 0)
+        };
+        let pack_q6 = |all_q6: &[u8]| -> Vec<u8> {
+            let mut packed = vec![0u8; (all_q6.len() * 6).div_ceil(8)];
+            for (idx, &q6) in all_q6.iter().enumerate() {
+                let bp = idx * 6;
+                packed[bp >> 3] |= (q6 & 0x3F) << (bp & 7);
+                if (bp & 7) > 2 { packed[(bp >> 3) + 1] |= (q6 & 0x3F) >> (8 - (bp & 7)); }
+            }
+            packed
+        };
+        let lvl0_rank_maps: Vec<HashMap<u16, u16>> = level_nodes[0]
+            .iter()
+            .map(|n| n.3.iter().enumerate().map(|(r, &(tid, _))| (tid, r as u16)).collect())
+            .collect();
+
+        let serialize_succinct = |is_v6: bool| -> Vec<u8> {
+            let mut buf = vec![0u8; 1664];
+            let (v_off, v_bytes) = write_vocab(&mut buf);
+            let mut descs = [[0u8; 112]; 4];
+            for lvl in 0..4 {
+                let ctx_c = level_nodes[lvl].len();
+                let (ext_off, ext_w): (u64, u16) = if lvl == 0 || ctx_c == 0 {
+                    (0, 0)
+                } else if !is_v6 {
+                    align4(&mut buf);
+                    let off = buf.len() as u64;
+                    for n in &level_nodes[lvl] { buf.extend_from_slice(&n.1.to_le_bytes()); }
+                    (off, 0)
+                } else {
+                    let pairs: Vec<(u16, u8)> = level_nodes[lvl].iter().map(|n| (n.1, 8)).collect();
+                    let (blob, _) = write_test_bits_lsb(&pairs);
+                    align4(&mut buf);
+                    let off = buf.len() as u64;
+                    buf.extend_from_slice(&blob);
+                    (off, 8)
+                };
+                align4(&mut buf);
+                let bow_data_off = buf.len() as u64;
+                for n in &level_nodes[lvl] { buf.push(n.2); }
+                let succ_degs: Vec<u32> = level_nodes[lvl].iter().map(|n| n.3.len() as u32).collect();
+                let (sc_off, sd_off, so_off, so_cnt) = write_succinct_csr(&mut buf, &succ_degs);
+                let (cc_off, cd_off, co_off, co_cnt) = if lvl == 3 {
+                    (0, 0, 0, 0)
+                } else {
+                    let c_degs: Vec<u32> = child_starts[lvl].windows(2).map(|w| w[1] - w[0]).collect();
+                    write_succinct_csr(&mut buf, &c_degs)
+                };
+                let mut all_q6 = Vec::new();
+                let (st_off, sp_off, st_bytes) = if !is_v6 || lvl == 0 {
+                    align4(&mut buf);
+                    let t_off = buf.len() as u64;
+                    let mut cnt = 0usize;
+                    for n in &level_nodes[lvl] {
+                        for &(tid, q6) in &n.3 {
+                            buf.extend_from_slice(&tid.to_le_bytes());
+                            all_q6.push(q6);
+                            cnt += 1;
+                        }
+                    }
+                    align4(&mut buf);
+                    let p_off = buf.len() as u64;
+                    buf.extend_from_slice(&pack_q6(&all_q6));
+                    (t_off, p_off, if is_v6 { (cnt * 2) as u32 } else { 0 })
+                } else {
+                    let mut pairs = Vec::new();
+                    for n in &level_nodes[lvl] {
+                        let root_n0 = *n.0.last().unwrap() as usize;
+                        let w = root_rank_bits(level_nodes[0][root_n0].3.len());
+                        for &(tid, q6) in &n.3 {
+                            pairs.push((*lvl0_rank_maps[root_n0].get(&tid).unwrap(), w));
+                            all_q6.push(q6);
+                        }
+                    }
+                    let (blob, payload_bytes) = write_test_bits_lsb(&pairs);
+                    align4(&mut buf);
+                    let t_off = buf.len() as u64;
+                    buf.extend_from_slice(&blob);
+                    align4(&mut buf);
+                    let p_off = buf.len() as u64;
+                    buf.extend_from_slice(&pack_q6(&all_q6));
+                    (t_off, p_off, payload_bytes as u32)
+                };
+                let desc = &mut descs[lvl];
+                for (k, v) in [ext_off, 0u64, bow_data_off, sc_off, sd_off, so_off, cc_off, cd_off, co_off, st_off, sp_off].into_iter().enumerate() {
+                    desc[k * 8..(k + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+                for (k, v) in [ctx_c as u32, so_cnt, co_cnt].into_iter().enumerate() {
+                    desc[88 + k * 4..92 + k * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                if is_v6 {
+                    desc[104..106].copy_from_slice(&ext_w.to_le_bytes());
+                    desc[108..112].copy_from_slice(&st_bytes.to_le_bytes());
+                }
+            }
+            let total = buf.len() as u64;
+            buf[0..8].copy_from_slice(if is_v6 { b"TGRLM06\0" } else { b"TGRLM05\0" });
+            for (o, v) in [(8, 1u32), (12, 1664), (24, 5), (28, vocab_count as u32)] { buf[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+            for (o, v) in [(16, total), (40, v_off), (48, v_bytes)] { buf[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+            for (o, v) in [(32, 0u16), (34, 1), (36, 2), (38, 0)] { buf[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+            for i in 0..4 {
+                buf[56 + i * 4..60 + i * 4].copy_from_slice(&ctx_counts[i].to_le_bytes());
+                buf[72 + i * 4..76 + i * 4].copy_from_slice(&succ_counts[i].to_le_bytes());
+            }
+            write_quant(&mut buf, 88);
+            for (lvl, cb) in codebooks.iter().enumerate() {
+                for (k, &v) in cb.iter().enumerate() {
+                    let off = 168 + (lvl * 64 + k) * 4;
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            for (lvl, d) in descs.iter().enumerate() { buf[1192 + lvl * 112..1192 + (lvl + 1) * 112].copy_from_slice(d); }
+            buf
+        };
+
+        (tcs_bytes, tgr4_bytes, serialize_succinct(false), serialize_succinct(true))
+    }
+
+    /// Build a deterministic untied `TGRNN03` (`1L`, `d=128`, `Exact-Z`, `WHT-128`) whose layer weights
+    /// are zero (so `h_final = [1.0; 128]`), giving exact controlled logits `128.0 * row_val` per token!
+    pub(crate) fn build_deterministic_tgrnn03(
+        regimes: [crate::neural::NeuralFusionParams; 4],
+        bos_char_scale_3g: f32,
+        bos_char_scale_5g: f32,
+        extra_tokens: &[&[u8]],
+        merges: &[(u16, u16, u16)],
+        lm_head_row_vals: &[(usize, f32)],
+    ) -> Vec<u8> {
+        use crate::neural::{
+            FLAG_BPE_TOKENIZER, FLAG_EXACT_LOG_Z, FLAG_NO_LM_BIAS, FLAG_QK_NORM,
+            FLAG_TILE_4X128_S4_F16, FLAG_WHT128_WDOWN,
+        };
+        let (d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff) = (128usize, 1usize, 2usize, 1usize, 64usize, 128usize);
+        let (bos_id, eos_id, vocab_size) = (256u16, 257u16, 258 + extra_tokens.len());
+        let mut buf = vec![0u8; 256];
+        let vocab_offset = buf.len() as u64;
+        for b in 0u16..256u16 {
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.push(b as u8);
+        }
+        for spec in [b"<|im_start|>".as_slice(), b"<|im_end|>".as_slice()] {
+            buf.extend_from_slice(&(spec.len() as u16).to_le_bytes());
+            buf.extend_from_slice(spec);
+        }
+        for tok in extra_tokens {
+            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tok);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+        let (merges_offset, merges_bytes, merges_count) = if merges.is_empty() {
+            (0u64, 0u64, 0u32)
+        } else {
+            while !buf.len().is_multiple_of(4) { buf.push(0); }
+            let off = buf.len() as u64;
+            for &(l, r, m) in merges {
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&m.to_le_bytes());
+            }
+            (off, (buf.len() as u64) - off, merges.len() as u32)
+        };
+
+        let push_align16 = |b: &mut Vec<u8>| while !b.len().is_multiple_of(16) { b.push(0); };
+        let push_const_rows_tile4x128 = |b: &mut Vec<u8>, rows: usize, cols: usize, row_vals: &[f32]| {
+            push_align16(b);
+            let groups = cols / 128;
+            let rblocks = rows.div_ceil(4);
+            for rb in 0..rblocks {
+                for _ in 0..groups {
+                    let mut tile = [0u8; 272];
+                    for lane in 0..4 {
+                        let r = rb * 4 + lane;
+                        let val = row_vals.get(r).copied().unwrap_or(0.0);
+                        tile[8 + lane * 2..8 + lane * 2 + 2].copy_from_slice(&f32_to_f16_bits(val).to_le_bytes());
+                    }
+                    b.extend_from_slice(&tile);
+                }
+            }
+        };
+
+        push_align16(&mut buf);
+        let weights_offset = buf.len() as u64;
+        // tok_emb: constant 0.5 per row so RMSNorm yields [1.0; 128].
+        push_const_rows_tile4x128(&mut buf, vocab_size, d_model, &vec![0.5f32; vocab_size]);
+        // Layer 0: norms = 1.0, Q/K/V/O/gate/up/down = 0.0 -> residual passes x through cleanly.
+        for _ in 0..n_layers {
+            for len in [d_model, d_model, head_dim, head_dim] {
+                for _ in 0..len { buf.extend_from_slice(&1.0f32.to_le_bytes()); }
+            }
+            let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
+            for (r, c) in [
+                (q_dim, d_model), (kv_dim, d_model), (kv_dim, d_model), (d_model, q_dim),
+                (d_ff, d_model), (d_ff, d_model), (d_model, d_ff),
+            ] {
+                push_const_rows_tile4x128(&mut buf, r, c, &[]);
+            }
+        }
+        // Final RMSNorm = 1.0
+        for _ in 0..d_model { buf.extend_from_slice(&1.0f32.to_le_bytes()); }
+        // Untied lm_head: constant per row -> logit(r) = 128.0 * row_val[r]
+        let mut head_vals = vec![0.0f32; vocab_size];
+        for &(row, val) in lm_head_row_vals {
+            if row < vocab_size { head_vals[row] = val; }
+        }
+        push_const_rows_tile4x128(&mut buf, vocab_size, d_model, &head_vals);
+        let weights_bytes = (buf.len() as u64) - weights_offset;
+
+        let total = buf.len() as u64;
+        let [r3s, r32, r5s, r52] = regimes;
+        let arch_flags = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
+        buf[0..8].copy_from_slice(b"TGRNN03\0");
+        for (o, v) in [
+            (8, 3u32), (12, 256), (24, vocab_size as u32), (28, d_model as u32), (32, n_layers as u32),
+            (36, n_heads as u32), (40, n_kv_heads as u32), (44, d_ff as u32), (48, 64), (60, 12),
+            (168, head_dim as u32), (172, arch_flags), (192, merges_count),
+        ] {
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (o, v) in [
+            (16, total), (88, vocab_offset), (96, vocab_bytes), (104, weights_offset), (112, weights_bytes),
+            (176, merges_offset), (184, merges_bytes),
+        ] {
+            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (o, v) in [
+            (52, 1_000_000.0f32), (56, 1e-6),
+            (64, r3s.alpha), (68, r3s.eos_w), (72, r3s.gate_tau),
+            (76, r5s.alpha), (80, r5s.eos_w), (84, r5s.gate_tau),
+            (120, r52.alpha), (124, r52.eos_w), (128, r52.gate_tau),
+            (132, r3s.lambda_s1), (136, r3s.char_gamma), (140, r3s.backoff_gate_boost),
+            (144, r5s.lambda_s1), (148, r5s.char_gamma), (152, r5s.backoff_gate_boost),
+            (156, r52.lambda_s1), (160, r52.char_gamma), (164, r52.backoff_gate_boost),
+            (200, bos_char_scale_3g),
+            (204, r32.alpha), (208, r32.eos_w), (212, r32.gate_tau),
+            (216, r32.lambda_s1), (220, r32.char_gamma), (224, r32.backoff_gate_boost),
+            (228, bos_char_scale_5g),
+        ] {
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
+        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_resolve_fivegram_ctx_and_score_with_ctx_parity_across_all_backends() {
+        let mut lm_none = ZhLm::from_tsv("W\t朋友\t2.10\nW\t我们\t1.95\n");
+        assert!(lm_none.resolve_fivegram_ctx(&['我' as u32]).is_none());
+        let no_fg_direct = lm_none.score_zh_5g_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None);
+        let no_fg_ctx = lm_none.score_zh_5g_with_ctx_detailed('友', &['朋' as u32], None, &['朋', '\0', '\0', '\0', '\0'], 1, true, None);
+        assert_eq!(no_fg_direct, no_fg_ctx);
+
+        let (tcs, tgr4, tgr5, tgr6) = build_matched_fivegram_backends();
+        let backends = [
+            FivegramLm::from_bytes(tcs).unwrap(),
+            FivegramLm::from_bytes(tgr4).unwrap(),
+            FivegramLm::from_bytes(tgr5).unwrap(),
+            FivegramLm::from_bytes(tgr6).unwrap(),
+        ];
+        let (bos, wo, men, de, peng, you, jia, guo, oov) = (
+            crate::fivegram::BOS_CP, '我' as u32, '们' as u32, '的' as u32,
+            '朋' as u32, '友' as u32, '家' as u32, '国' as u32, '龙' as u32,
+        );
+        let cases: &[(&[u32], [char; 5], u8)] = &[
+            (&[bos], ['\0'; 5], 0),
+            (&[bos, wo], ['我', '\0', '\0', '\0', '\0'], 1),
+            (&[bos, wo, men], ['我', '们', '\0', '\0', '\0'], 2),
+            (&[bos, wo, men, de], ['我', '们', '的', '\0', '\0'], 3),
+            (&[wo, men, de, peng], ['我', '们', '的', '朋', '\0'], 4),
+            (&[men, de, peng, you], ['们', '的', '朋', '友', '\0'], 4),
+            (&[de, jia], ['的', '家', '\0', '\0', '\0'], 2),
+            (&[jia, guo], ['家', '国', '\0', '\0', '\0'], 2),
+            (&[oov], ['龙', '\0', '\0', '\0', '\0'], 1),
+        ];
+        let targets = ['我', '们', '的', '朋', '友', '家', '国', '龙'];
+
+        let mut baseline_scores: Vec<Vec<ZhStepBreakdown>> = Vec::new();
+        for fg in backends {
+            let tag = fg.format_tag();
+            lm_none.set_fivegram(fg);
+            let mut cache = FivegramProbCache::with_capacity(64);
+            let mut per_backend = Vec::new();
+            for &(hist, tail, tlen) in cases {
+                let ctx = lm_none.resolve_fivegram_ctx(hist).expect("5g mounted");
+                for &ch in &targets {
+                    let direct = lm_none.score_zh_5g_detailed(ch, hist, &tail, tlen, true, None);
+                    let with_ctx = lm_none.score_zh_5g_with_ctx_detailed(ch, hist, Some(&ctx), &tail, tlen, true, None);
+                    let cached_ctx = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, hist, Some(&ctx), &tail, tlen, true, None, &mut cache);
+                    let cached_hit = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, hist, Some(&ctx), &tail, tlen, true, None, &mut cache);
+                    assert_eq!((with_ctx.matched_order, with_ctx.hist_depth), (direct.matched_order, direct.hist_depth), "{tag}");
+                    assert!((with_ctx.total - direct.total).abs() < 1e-12, "{tag}: {} vs {}", with_ctx.total, direct.total);
+                    assert!((with_ctx.ngram_ln_prob - direct.ngram_ln_prob).abs() < 1e-12, "{tag}");
+                    assert_eq!(cached_ctx.total.to_bits(), with_ctx.total.to_bits(), "{tag}");
+                    assert_eq!(cached_hit.total.to_bits(), with_ctx.total.to_bits(), "{tag}");
+                    per_backend.push(with_ctx);
+                }
+            }
+            baseline_scores.push(per_backend);
+        }
+        // Cross-backend parity: TGRLM04/05/06/TCSKNM03 agree to < 1e-6 (f32 codebook in 05/06 vs f64 in 04/TCS).
+        for b in 1..baseline_scores.len() {
+            for (i, (got, ref_bd)) in baseline_scores[b].iter().zip(baseline_scores[0].iter()).enumerate() {
+                assert_eq!((got.matched_order, got.hist_depth), (ref_bd.matched_order, ref_bd.hist_depth), "case {i}");
+                assert!((got.total - ref_bd.total).abs() < 1e-5, "backend {b} case {i}: {} vs {}", got.total, ref_bd.total);
+            }
+        }
+    }
 
     #[test]
     fn test_curated_tech_compounds_injected_and_oov_rescue_tiers() {
