@@ -1391,6 +1391,17 @@ def fwht128_torch(x):
     return (y * (128.0 ** -0.5)).reshape(orig_shape).to(x.dtype)
 
 
+def ste_act_i8_group128(x):
+    """Per-128-group symmetric int8 STE activation quantization matching `TGRNN03` Tile4x128 runtime."""
+    import torch
+
+    orig_shape = x.shape
+    xf = x.float().reshape(*orig_shape[:-1], orig_shape[-1] // 128, 128)
+    scale = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+    x_dq = (torch.round(xf / scale).clamp(-127.0, 127.0) * scale).reshape(orig_shape).to(x.dtype)
+    return x + (x_dq - x).detach()
+
+
 def build_student_module(init_payload: dict[str, Any], cfg: Tgrnn02Config, grad_checkpoint: bool = False):
     import torch
     import torch.nn as nn
@@ -1427,13 +1438,6 @@ def build_student_module(init_payload: dict[str, Any], cfg: Tgrnn02Config, grad_
         q = torch.round((wf - zb_f16) * inv).clamp(-8.0, 7.0)
         w_dq = (zb_f16 + q * scale_f16).reshape(orig_shape).to(w.dtype)
         return w + (w_dq - w).detach()
-
-    def ste_act_i8_group128(x: torch.Tensor) -> torch.Tensor:
-        orig_shape = x.shape
-        xf = x.float().reshape(*orig_shape[:-1], orig_shape[-1] // 128, 128)
-        scale = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
-        x_dq = (torch.round(xf / scale).clamp(-127.0, 127.0) * scale).reshape(orig_shape).to(x.dtype)
-        return x + (x_dq - x).detach()
 
     class StudentBlock(nn.Module):
         def __init__(self, ld: dict[str, torch.Tensor]) -> None:
@@ -2064,7 +2068,7 @@ def compact_qwen3_bpe_and_init(
 
         del base_model, sd
         gc.collect()
-    torch.save({
+    _atomic_torch_save({
         "cfg": cfg.__dict__, "vocab_bytes_list": vocab_bytes_list, "compact_merges": compact_merges,
         "qwen_ids_for_compact": qwen_ids_for_compact, "period_hf_id": period_hf_id, "selected_layers": src_indices,
         "tok_emb": tok_emb_init, "layers": init_layers, "final_norm_w": final_norm_w,
@@ -2134,7 +2138,8 @@ def score_nbest_with_teacher(
         teacher_id = "Qwen/Qwen3-14B-Base" if total_vram >= 35 * 1024**3 else ("Qwen/Qwen3-8B-Base" if total_vram >= 20 * 1024**3 else "Qwen/Qwen3-4B-Base")
     if batch_size <= 0:
         batch_size = 96 if total_vram >= 35 * 1024**3 else 32
-    score_queries_to_resumable_cache(queries, cache_gz, teacher_id=teacher_id, batch_size=batch_size, left_anchor=left_anchor, closure_token="。", load_in_4bit=False, cleanup_hf_glob="models--Qwen--Qwen3-14B*")
+    cleanup_glob = f"models--{teacher_id.replace('/', '--')}*"
+    score_queries_to_resumable_cache(queries, cache_gz, teacher_id=teacher_id, batch_size=batch_size, left_anchor=left_anchor, closure_token="。", load_in_4bit=False, cleanup_hf_glob=cleanup_glob)
     return cache_gz
 
 
@@ -2551,11 +2556,9 @@ def _extract_row_dynamic_gates(
     comm = row.get("committed_prefix", "") or ""
     bo_mult = 0.0
     if is_5g and len(cands) >= 2:
-        ord_val = row.get("top0_min_fg_order", cands[0].get("min_fg_order"))
-        if ord_val is not None:
-            bo_mult = float(max(0, 5 - min(int(ord_val), 5)))
-        elif row.get("bo_boost_mult") is not None:
-            bo_mult = max(0.0, float(row["bo_boost_mult"]))
+        if row.get("bo_boost_mult") is not None:
+            raw_bo = float(row["bo_boost_mult"])
+            bo_mult = 1.0 if raw_bo >= 0.75 else (0.5 if raw_bo >= 0.25 else 0.0)
         elif isinstance(cands[0].get("spans"), list) and isinstance(cands[1].get("spans"), list):
             sp0_list, sp1_list = cands[0]["spans"], cands[1]["spans"]
             severe_bo = mild_bo = False
@@ -2583,6 +2586,11 @@ def _extract_row_dynamic_gates(
             bo_mult = 1.0
         elif row.get("mild_bo"):
             bo_mult = 0.5
+        else:
+            ord_val = row.get("top0_min_fg_order", cands[0].get("min_fg_order"))
+            if ord_val is not None:
+                o_int = int(ord_val)
+                bo_mult = 1.0 if o_int <= 2 else (0.5 if o_int == 3 else 0.0)
 
     raw_inp = row.get("raw_input") if row.get("raw_input") is not None else row.get("keystrokes", "")
     raw_len = len(str(raw_inp).strip())
@@ -2614,7 +2622,8 @@ def _extract_row_dynamic_gates(
     for ci_idx in range(1, len(cands)):
         c = cands[ci_idx]
         txt = str(c.get("text", ""))
-        unk_b = bpe_tok.contains_unk_cjk(txt) if not top0_unk_chars else (not top0_unk_chars.issubset(set(txt)))
+        cand_unk_chars = {ch for ch in txt if is_cjk_cp(ord(ch)) and ord(ch) not in bpe_tok.known_single_cjk}
+        unk_b = (not cand_unk_chars.issubset(top0_unk_chars)) or (not top0_unk_chars.issubset(cand_unk_chars))
         iso2_b = False
         if w0_iso2 is not None:
             wi = c.get("last_matched_word_w", c.get("matched_word_w"))
@@ -3136,9 +3145,6 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
     }
 
 
-_cv5_grid_calibrate_regime = calibrate_tgrnn03_5fold_cv_from_arrays
-
-
 def eval_and_calibrate_tgrnn03_cv(
     student,
     bpe_tok: ByteLevelBpeTokenizer,
@@ -3229,7 +3235,7 @@ def pack_nbest_lattices(
                 eos_flags.append(need_eos)
                 t_sc.append(float(tsc[0]) + (eos_weight * float(tsc[1]) if need_eos else 0.0))
                 s1_sc.append(float(c["total_score"]))
-                lm1_sc.append(float(c.get("lm_score", 0.0)))
+                lm1_sc.append(float(c.get("pure_lm1_score", c.get("lm_score", 0.0))))
                 clean_c = strip_spaces(c["text"])
                 if gold_idx < 0 and clean_c in exp_alts:
                     gold_idx = ci
@@ -3705,6 +3711,8 @@ def run_exact_z_lattice_qat_and_export(
             hf_p, emb_p = st.forward_hidden(p_seq[:, :-1], qat=True, compute_dtype=cdtype)
             val_p = (p_seq[:, 1:] != PAD_ID).reshape(-1)
             hv_p, yv_p = hf_p.reshape(-1, cfg.d_model)[val_p], p_seq[:, 1:].reshape(-1)[val_p]
+            if is_v3:
+                hv_p = ste_act_i8_group128(hv_p)
             pzv = F.linear(hv_p.float(), st.snlm_w_z.unsqueeze(0)).squeeze(-1) + st.snlm_b_z
             ce_acc = mz_acc = torch.zeros((), device="cuda", dtype=torch.float32)
             for off_p in range(0, hv_p.shape[0], 512):

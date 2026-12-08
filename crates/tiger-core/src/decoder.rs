@@ -201,6 +201,12 @@ struct SpanRangeDebug {
     debug: SpanDebug,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CandidateGateMeta {
+    pub last_matched_word_w: f64,
+    pub min_fg_order: Option<u8>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DecodeStepTelemetry {
     pub neural_escalated: bool,
@@ -208,6 +214,12 @@ pub struct DecodeStepTelemetry {
     pub stage1_top2_gap: Option<f64>,
     /// Per-full-candidate `(pure_lm1_score, user_score)` aligned 1:1 with full candidates.
     pub candidate_orthogonal_scores: Vec<(f64, f64)>,
+    /// Exact `decoder.rs` Stage-2 backoff gate multiplier (`0.0`, `0.5`, or `1.0`) on Stage-1 Top-1.
+    pub stage2_bo_boost_mult: f64,
+    /// Exact `decoder.rs` Stage-2 isolated 2-char compound `W >= 0.72` predicate on Stage-1 Top-1.
+    pub stage2_top0_isolated_2char_w: Option<f64>,
+    /// Per-full-candidate Stage-2 gate metadata aligned 1:1 with full candidates.
+    pub candidate_gate_meta: Vec<CandidateGateMeta>,
 }
 
 /// Causal pipeline stage responsible for a Top-1 sentence miss.
@@ -1248,6 +1260,16 @@ pub fn decode_lattice_with_extras(
         .then(|| unique_hyps.first().map(|h| h.rendered.clone()))
         .flatten();
     let stage1_top2_gap = (unique_hyps.len() >= 2).then(|| unique_hyps[0].score - unique_hyps[1].score);
+    let stage2_bo_boost_mult = if extras.fast_preedit {
+        0.0
+    } else {
+        compute_stage2_bo_boost_mult(&unique_hyps, lm.has_fivegram())
+    };
+    let stage2_top0_isolated_2char_w = if extras.fast_preedit {
+        None
+    } else {
+        compute_top0_isolated_2char_w(&unique_hyps, lm.has_fivegram(), model_history).map(f64::from)
+    };
 
     let neural_escalated = if extras.fast_preedit {
         false
@@ -1265,6 +1287,21 @@ pub fn decode_lattice_with_extras(
             Vec::new()
         } else {
             unique_hyps.iter().map(|h| (h.pure_lm1_score, h.user_score)).collect()
+        },
+        stage2_bo_boost_mult,
+        stage2_top0_isolated_2char_w,
+        candidate_gate_meta: if extras.fast_preedit {
+            Vec::new()
+        } else {
+            unique_hyps
+                .iter()
+                .map(|h| CandidateGateMeta {
+                    last_matched_word_w: h.spans.last().map_or(0.0, |sp| f64::from(sp.matched_word_w)),
+                    min_fg_order: lm.has_fivegram().then(|| {
+                        h.spans.iter().filter(|sp| sp.matched_order > 0).map(|sp| sp.matched_order).min()
+                    }).flatten(),
+                })
+                .collect()
         },
     };
 
@@ -3729,6 +3766,43 @@ fn count_cjk_chars_and_ascii_words(s: &str) -> usize {
     count
 }
 
+fn compute_stage2_bo_boost_mult(unique_hyps: &[BeamHyp], has_fivegram: bool) -> f64 {
+    if !has_fivegram || unique_hyps.len() < 2 {
+        return 0.0;
+    }
+    let (mut severe_bo, mut mild_bo) = (false, false);
+    for sp in &unique_hyps[0].spans {
+        let is_bos_initial = sp.raw_start == 0 && sp.hist_depth == 1;
+        if sp.hist_depth < 2 && !is_bos_initial {
+            continue;
+        }
+        let shared_with_top2 = unique_hyps[1].spans.iter().any(|o| {
+            o.raw_start == sp.raw_start && o.raw_end == sp.raw_end && o.debug.surface == sp.debug.surface
+        });
+        if !shared_with_top2 && sp.matched_word_w < 1.2 {
+            if is_bos_initial || sp.matched_order <= 2 {
+                severe_bo = true;
+                break;
+            } else if sp.hist_depth >= 3 && sp.matched_order == 3 {
+                mild_bo = true;
+            }
+        }
+    }
+    if severe_bo { 1.0 } else if mild_bo { 0.5 } else { 0.0 }
+}
+
+fn compute_top0_isolated_2char_w(unique_hyps: &[BeamHyp], has_fivegram: bool, committed_history: &str) -> Option<f32> {
+    if !has_fivegram || !committed_history.is_empty() || unique_hyps.is_empty() {
+        return None;
+    }
+    let top0 = &unique_hyps[0];
+    (top0.spans.len() == 2
+        && top0.spans[1].raw_end == 4
+        && top0.spans.iter().all(|s| s.debug.locked_rank.is_none()))
+    .then(|| top0.spans[1].matched_word_w)
+    .filter(|&w0| w0 >= 0.72)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_rerank_with_neural_with_opts(
     committed_history: &str,
@@ -3771,25 +3845,7 @@ fn maybe_rerank_with_neural_with_opts(
         f64::from(fp.backoff_gate_boost)
     };
     if lm.has_fivegram() && eff_bo_boost > 0.0 {
-        let (mut severe_bo, mut mild_bo) = (false, false);
-        for sp in &unique_hyps[0].spans {
-            let is_bos_initial = sp.raw_start == 0 && sp.hist_depth == 1;
-            if sp.hist_depth < 2 && !is_bos_initial {
-                continue;
-            }
-            let shared_with_top2 = unique_hyps[1].spans.iter().any(|o| {
-                o.raw_start == sp.raw_start && o.raw_end == sp.raw_end && o.debug.surface == sp.debug.surface
-            });
-            if !shared_with_top2 && sp.matched_word_w < 1.2 {
-                if is_bos_initial || sp.matched_order <= 2 {
-                    severe_bo = true;
-                    break;
-                } else if sp.hist_depth >= 3 && sp.matched_order == 3 {
-                    mild_bo = true;
-                }
-            }
-        }
-        if severe_bo { eff_gate += eff_bo_boost; } else if mild_bo { eff_gate += 0.5 * eff_bo_boost; }
+        eff_gate += compute_stage2_bo_boost_mult(unique_hyps, true) * eff_bo_boost;
     }
     if !is_2code
         && nn.is_bpe()
@@ -3834,14 +3890,9 @@ fn maybe_rerank_with_neural_with_opts(
         5.5
     };
     let prune_tail_gap = nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards;
-    let top0_isolated_2char_w = (!opts.relax_guards
-        && lm.has_fivegram()
-        && committed_history.is_empty()
-        && unique_hyps[0].spans.len() == 2
-        && unique_hyps[0].spans[1].raw_end == 4
-        && unique_hyps[0].spans.iter().all(|s| s.debug.locked_rank.is_none()))
-    .then(|| unique_hyps[0].spans[1].matched_word_w)
-    .filter(|&w0| w0 >= 0.72);
+    let top0_isolated_2char_w = (!opts.relax_guards)
+        .then(|| compute_top0_isolated_2char_w(unique_hyps, lm.has_fivegram(), committed_history))
+        .flatten();
 
     let mut eligible_indices = Vec::with_capacity(k);
     eligible_indices.push(0usize);
@@ -5819,6 +5870,49 @@ mod tests {
         assert!(maybe_rerank_with_neural_with_opts("", false, &lm_5g, &[dual("aa")], &mut hyps_5g, &mut None, NeuralRerankOptions::default(), None));
         assert_eq!(hyps_5g[0].rendered, "乙", "5g bos_char_scale=1.0 must keep full +6.4 delta (> 3.0 gap)");
         assert!(((hyps_5g[0].score - hyps_5g[1].score) - (6.4 - 3.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_stage2_dynamic_gate_helpers_exact_multipliers() {
+        let mk_sp = |raw_start: usize, raw_end: usize, surface: &str, matched_order: u8, hist_depth: u8, matched_word_w: f32, locked_rank: Option<usize>| SpanRangeDebug {
+            raw_start, raw_end, matched_order, hist_depth, matched_word_w, is_explicit_short: true,
+            debug: SpanDebug {
+                raw_code: "ab".into(), surface: surface.into(), kind: SpanKind::Primary2, dict_rank: 1, locked_rank,
+                is_frozen: false, lm_score: -2.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+                annotation: None, total_span_score: -2.0,
+            },
+        };
+        let mk_hyp = |rendered: &str, spans: Vec<SpanRangeDebug>| BeamHyp {
+            score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: rendered.into(), spans,
+        };
+
+        // Severe backoff (unshared span with matched_order <= 2 & W < 1.2) -> 1.0
+        let h_sev = vec![
+            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 2, 2, 0.5, None)]),
+            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "丙", 4, 2, 0.5, None)]),
+        ];
+        assert_eq!(compute_stage2_bo_boost_mult(&h_sev, true), 1.0);
+        assert_eq!(compute_stage2_bo_boost_mult(&h_sev, false), 0.0);
+
+        // Mild backoff (hist_depth >= 3 && matched_order == 3 & W < 1.2) -> 0.5
+        let h_mild = vec![
+            mk_hyp("甲乙丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 4, 2, 0.0, None), mk_sp(4, 6, "丙", 3, 3, 0.4, None)]),
+            mk_hyp("甲乙丁", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 4, 2, 0.0, None), mk_sp(4, 6, "丁", 4, 3, 0.4, None)]),
+        ];
+        assert_eq!(compute_stage2_bo_boost_mult(&h_mild, true), 0.5);
+
+        // High-W compound (W >= 1.2) or order >= 4 -> 0.0
+        let h_none = vec![
+            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 2, 2, 1.5, None)]),
+            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "丙", 4, 2, 0.5, None)]),
+        ];
+        assert_eq!(compute_stage2_bo_boost_mult(&h_none, true), 0.0);
+
+        // Isolated 2-char compound W >= 0.72 predicate
+        assert_eq!(compute_top0_isolated_2char_w(&h_none, true, ""), Some(1.5));
+        assert_eq!(compute_top0_isolated_2char_w(&h_none, true, "前文"), None);
+        assert_eq!(compute_top0_isolated_2char_w(&h_none, false, ""), None);
+        assert_eq!(compute_top0_isolated_2char_w(&h_sev, true, ""), None);
     }
 
 }

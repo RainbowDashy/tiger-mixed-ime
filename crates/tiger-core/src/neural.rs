@@ -5696,31 +5696,6 @@ def make_weights(cfg, seed):
         w["lm_head"] = rng.normal(0.0, 0.08, (cfg.vocab_size, cfg.d_model)).astype(np.float32)
     return w
 
-def score_quant_exact_z(reader, hist, cand, include_eos, has_fivegram):
-    tokens, ctx_len, hist_empty = reader.tokenizer.frame_sequence(hist, cand, reader.max_seq_len, include_eos=include_eos)
-    hf = reader.forward_hidden(tokens[:-1], quant_mode=qmode)
-    needed = len(tokens) - 1
-    scored_hf = hf[ctx_len - 1 : needed]
-    logits_all = reader._tile_matmul(scored_hf, reader.lm_head_tile, qmode).astype(np.float64)
-    max_l = np.max(logits_all, axis=-1)
-    log_z_all = max_l + np.log(np.sum(np.exp(logits_all - max_l[:, None]), axis=-1))
-    active_bos = reader.bos_char_scale(has_fivegram)
-    scale_bos_first = hist_empty and abs(active_bos - 1.0) > 1e-6
-    cand_ll, eos_lp = 0.0, 0.0
-    for idx, p in enumerate(range(ctx_len - 1, needed)):
-        tgt = tokens[p + 1]
-        lp = float(logits_all[idx, tgt]) - float(log_z_all[idx])
-        is_eos_step = include_eos and (p + 1 == needed)
-        if scale_bos_first and p == ctx_len - 1 and not is_eos_step:
-            first_chars = float(max(1, reader.tok_char_counts[tgt]))
-            eff_scale = 1.0 - (1.0 - active_bos) / first_chars
-            cand_ll += eff_scale * lp
-        else:
-            cand_ll += lp
-        if is_eos_step:
-            eos_lp = lp
-    return [cand_ll, eos_lp]
-
 cases = [
     ("", "我", True, False),
     ("", "我们", True, False),
@@ -5745,7 +5720,7 @@ for label, out_path, flags in [
     )
     tc.write_tgrnn03_binary(out_path, cfg, vocab_bytes, merges, make_weights(cfg, seed=42))
     reader = tc.NumpyTgrnn03ExactZReader(out_path)
-    results[label] = [score_quant_exact_z(reader, h, c, eos, fg) for (h, c, eos, fg) in cases]
+    results[label] = [list(reader.score_candidate(h, c, include_eos=eos, has_fivegram=fg, quant_mode=qmode)) for (h, c, eos, fg) in cases]
 print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
 "#;
 

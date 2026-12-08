@@ -318,22 +318,26 @@ def run_step1_init_28l(
 
     existing_28 = shared_q06b_dir / "phase1_qwen06b_intact.pt"
     init_pt = ckpt_dir / "phase1_tgrnn03_28l_intact.pt"
-    if init_pt.exists():
-        print(f"[20L Step 1] Reusing intact 28L init: {init_pt}", flush=True)
-        return init_pt
-
+    init_raw_pt = ckpt_dir / "phase1_tgrnn03_28l_intact.raw.pt"
     cfg28 = make_tgrnn03_20l_1024_config(n_layers=28, d_ff=3072)
-    if existing_28.exists():
+
+    if init_pt.exists():
+        payload = torch.load(init_pt, map_location="cpu", weights_only=False)
+        if "preflight_tgrnn03_step0" in payload:
+            print(f"[20L Step 1] Reusing preflight-verified intact 28L init: {init_pt}", flush=True)
+            del payload
+            return init_pt
+        print(f"[20L Step 1] Existing {init_pt} lacks preflight_tgrnn03_step0; running Step-0 preflight...", flush=True)
+    elif existing_28.exists():
         print(f"[20L Step 1] Reusing intact 28L weights from {existing_28}", flush=True)
         payload = torch.load(existing_28, map_location="cpu", weights_only=False)
-        torch.save(payload, init_pt)
     else:
         compact_qwen3_bpe_and_init(
-            init_pt, cfg28, tigress, zh_lm, en_lexicon_path=en_lex,
+            init_raw_pt, cfg28, tigress, zh_lm, en_lexicon_path=en_lex,
             base_model_id=base_model_id, top_cjk_chars=9500, top_en_words=3500,
             cjk_merges_first=True, use_period_bos_eos=True, svd_project=False,
         )
-        payload = torch.load(init_pt, map_location="cpu", weights_only=False)
+        payload = torch.load(init_raw_pt, map_location="cpu", weights_only=False)
 
     bpe_tok = ByteLevelBpeTokenizer(payload["vocab_bytes_list"], payload["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -344,7 +348,9 @@ def run_step1_init_28l(
     )
     payload["preflight_tgrnn03_step0"] = preflight
     _atomic_torch_save(payload, init_pt)
-    del st
+    if init_raw_pt.exists():
+        init_raw_pt.unlink()
+    del st, payload
     _clear_cuda_and_ipython_refs()
     print(f"[20L Step 1] Step-0 5/5 WHT-128 Tile4x128 preflight PASSED -> {init_pt}", flush=True)
     return init_pt
@@ -842,7 +848,7 @@ def _pack_train_lattices_disjoint(
     ]
     assert packed, "No K=24 train lattices packed!"
     cache_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(packed, cache_pt)
+    _atomic_torch_save(packed, cache_pt)
     return packed
 
 
@@ -947,7 +953,7 @@ def run_20l_1024_pipeline(phase: str, wd: Path, args: argparse.Namespace) -> Non
         "teacher_cache": str(teacher_cache), "selected_20_layers": selected_20,
         "swiglu_ridge_rel_l2": pl20.get("swiglu_ridge_rel_l2"),
     })
-    out_rep.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(out_rep, json.dumps(rep, indent=2, ensure_ascii=False))
 
 
 def run_compact_24k_pipeline(tier: str, phase: str, wd: Path, args: argparse.Namespace) -> None:
@@ -1030,7 +1036,7 @@ def run_compact_24k_pipeline(tier: str, phase: str, wd: Path, args: argparse.Nam
         "base_model": args.base_model, "online_teacher": args.online_teacher,
         "compact_init": args.compact_init, "teacher_cache": str(teacher_cache),
     })
-    out_rep.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(out_rep, json.dumps(rep, indent=2, ensure_ascii=False))
 
 
 def run_self_test() -> None:
@@ -1259,18 +1265,57 @@ def run_self_test() -> None:
         assert abs(d_fused[0] - (-17.6)) < 1e-9 and abs(d_fused[1] - (-14.3)) < 1e-9
         assert abs(d_scaled[0] - (-7.6)) < 1e-9 and abs(d_scaled[1] - (-3.8)) < 1e-9
 
-        # Dynamic gate extraction check: bo_mult from top0_min_fg_order, <4-key cap, unk_cjk, top0_isolated_2char_w.
+        # Dynamic gate extraction check: bo_boost_mult ({0.0, 0.5, 1.0}), legacy top0_min_fg_order mapping,
+        # <4-key cap, unk_cjk (empty & non-empty top0), and top0_isolated_2char_w.
         dyn_row = {
-            "raw_input": "abc", "committed_prefix": "", "top0_min_fg_order": 2, "top0_isolated_2char_w": 0.90,
+            "keystrokes": "abc", "committed_prefix": "", "bo_boost_mult": 0.5, "top0_isolated_2char_w": 0.90,
             "candidates": [
-                {"text": "我们", "total_score": -10.0},
-                {"text": "我们", "total_score": -10.5, "matched_word_w": 0.85},  # blocked by iso2_w (<= 0.90 + 0.10)
-                {"text": "鹭", "total_score": -10.5, "matched_word_w": 2.0},     # blocked by unk_cjk
-                {"text": "我", "total_score": -10.5, "matched_word_w": 2.0},     # eligible
+                {"text": "我们", "total_score": -10.0, "min_fg_order": 2},
+                {"text": "我们", "total_score": -10.5, "last_matched_word_w": 0.85},  # blocked by iso2_w (<= 0.90 + 0.10)
+                {"text": "鹭", "total_score": -10.5, "last_matched_word_w": 2.0},     # blocked by unk_cjk
+                {"text": "我", "total_score": -10.5, "last_matched_word_w": 2.0},     # eligible
             ],
         }
         b_mult, s_cap, e_blk = _extract_row_dynamic_gates(dyn_row, dyn_row["candidates"], rd_wht.tokenizer, is_5g=True, is_2code=False)
-        assert b_mult == 3.0 and s_cap is True and e_blk == [False, True, True, False], (b_mult, s_cap, e_blk)
+        assert b_mult == 0.5 and s_cap is True and e_blk == [False, True, True, False], (b_mult, s_cap, e_blk)
+
+        # Legacy top0_min_fg_order fallback must map strictly to {0.0, 0.5, 1.0} (never 5 - ord = 3.0..4.0).
+        for ord_in, exp_mult in [(1, 1.0), (2, 1.0), (3, 0.5), (4, 0.0), (5, 0.0)]:
+            leg_row = {
+                "keystrokes": "abcd", "committed_prefix": "", "top0_min_fg_order": ord_in,
+                "candidates": [{"text": "我们", "total_score": -10.0}, {"text": "我", "total_score": -10.5}],
+            }
+            bm, sc, eb = _extract_row_dynamic_gates(leg_row, leg_row["candidates"], rd_wht.tokenizer, is_5g=True, is_2code=False)
+            assert bm == exp_mult and sc is False and eb == [False, False], (ord_in, bm, sc, eb)
+
+        # Non-empty top0 <unk> CJK guard: rival keeping top0's <unk> char A AND adding a NEW <unk> char B must be blocked,
+        # rival dropping A for a known char must be blocked, while rival preserving exact <unk> set {A} stays eligible.
+        unk_row = {
+            "keystrokes": "abcd", "committed_prefix": "", "bo_boost_mult": 1.0,
+            "candidates": [
+                {"text": "鹭我", "total_score": -10.0},   # top0 has <unk> A="鹭"
+                {"text": "鹭我们", "total_score": -10.2},  # keeps A only -> eligible
+                {"text": "鹭饕", "total_score": -10.3},   # keeps A AND adds new <unk> B="饕" -> blocked
+                {"text": "我们", "total_score": -10.4},   # replaces A with known chars -> blocked
+            ],
+        }
+        bm_u, _, eb_u = _extract_row_dynamic_gates(unk_row, unk_row["candidates"], rd_wht.tokenizer, is_5g=True, is_2code=False)
+        assert bm_u == 1.0 and eb_u == [False, False, True, True], (bm_u, eb_u)
+
+        # Verify pack_nbest_lattices prefers pure_lm1_score over lm_score when present.
+        pk_nb_p = Path(td) / "pack_pure_lm1_test.jsonl.gz"
+        pk_row = {
+            "expected": ["我们"], "committed_prefix": "",
+            "candidates": [
+                {"text": "我们", "total_score": -10.0, "lm_score": -9.0, "pure_lm1_score": -11.5, "has_incomplete_tail": False},
+                {"text": "我", "total_score": -10.5, "lm_score": -9.5, "pure_lm1_score": -12.0, "has_incomplete_tail": False},
+            ],
+        }
+        with gzip.open(pk_nb_p, "wt", encoding="utf-8") as f_pk:
+            f_pk.write(json.dumps(pk_row, ensure_ascii=False) + "\n")
+        t_sc_map = {"。\t我们\t1": [-4.0, -0.5], "。\t我\t1": [-5.0, -0.6]}
+        pk_out = pack_nbest_lattices(pk_nb_p, t_sc_map, rd_wht.tokenizer, max_k=4, t_nb=16, left_anchor="。", include_cer=True)
+        assert pk_out is not None and abs(float(pk_out["lm1_sc"][0, 0]) - (-11.5)) < 1e-5 and abs(float(pk_out["lm1_sc"][0, 1]) - (-12.0)) < 1e-5
 
     # 4. SwiGLU ridge refit unit test: low-rank / sparse-channel FFN should reconstruct with < 1e-3 relative L2 error!
     rng_s = np.random.default_rng(77)

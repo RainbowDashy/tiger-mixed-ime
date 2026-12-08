@@ -14,7 +14,7 @@ mod session;
 
 use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc}};
 pub use compiled::CompiledStats;
-pub use decoder::{WaterfallCaseDiag, WaterfallStage};
+pub use decoder::{CandidateGateMeta, DecodeStepTelemetry, WaterfallCaseDiag, WaterfallStage};
 use dict::TigerDict;
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
@@ -70,7 +70,7 @@ pub enum ModelSelection<'a> { Auto, Path(&'a Path), Disabled }
 
 fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
     match path.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("") {
-        f @ ("tiger-fivegram-tgrlm06-max.bin" | "tiger-fivegram-tgrlm06-25m.bin" | "tiger-fivegram-trie98m.bin" | "tiger-fivegram-trie135m.bin") => {
+        f @ ("tiger-fivegram-tgrlm06-max.bin" | "tiger-fivegram-trie98m.bin" | "tiger-fivegram-trie135m.bin") => {
             format!("{}-Max ({f})", fg.format_tag())
         }
         "" => fg.format_tag().to_string(),
@@ -374,6 +374,10 @@ impl Engine {
             &segments, committed_prefix, sess.frozen_prefix_slice(), sess.step_telemetry_ref(),
             &suffix_alts, config, &self.dict, &self.lexicon, &self.lm, &self.companion, &self.store, &pack_overlay,
         )
+    }
+
+    pub fn session_step_telemetry<'a>(&self, session: &'a Session) -> &'a DecodeStepTelemetry {
+        session.step_telemetry_ref()
     }
 }
 
@@ -1260,7 +1264,7 @@ mod tests {
         // Verify model descriptions directly for all new TGRLM06 / TGRNN03 filenames.
         let fg6 = FivegramLm::from_bytes(tgr6_bytes.clone()).unwrap();
         assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-max.bin"))), "TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)");
-        assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-25m.bin"))), "TGRLM06-Max (tiger-fivegram-tgrlm06-25m.bin)");
+        assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-25m.bin"))), "TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)");
         assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-21m.bin"))), "TGRLM06 (tiger-fivegram-tgrlm06-21m.bin)");
         let nn3 = TinyTransformerLm::from_bytes(tgrnn03_bytes.clone()).unwrap();
         assert_eq!(describe_neural_model(&nn3, Some(Path::new("tiger-qwen3-tgrnn03-10l.tgrnn"))), "Tiger-Qwen3-TGRNN03-10L (TGRNN03, Exact-Z)");
@@ -1295,7 +1299,7 @@ mod tests {
         fs::remove_file(tmp.0.join("tiger-fivegram-tgrlm06-max.bin")).unwrap();
         fs::remove_file(tmp.0.join("tiger-qwen3-tgrnn03-10l.tgrnn")).unwrap();
         let e2 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert_eq!(e2.stats().fivegram_model.as_deref(), Some("TGRLM06-Max (tiger-fivegram-tgrlm06-25m.bin)"));
+        assert_eq!(e2.stats().fivegram_model.as_deref(), Some("TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)"));
         assert_eq!(e2.stats().neural_model.as_deref(), Some("Tiger-Qwen3-TGRNN03-12L (TGRNN03, Exact-Z)"));
         drop(e2);
 

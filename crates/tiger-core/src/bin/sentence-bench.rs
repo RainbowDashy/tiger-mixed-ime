@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bench_common::{char_to_action, levenshtein_chars, percentile_us, ArgCursor};
 use serde::Serialize;
-use tiger_core::{Engine, Session, WaterfallStage};
+use tiger_core::{CandidateGateMeta, Engine, Session, WaterfallStage};
 use tiger_types::{CandidateView, DecodeConfig, SpanKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +303,9 @@ struct NbestCandidate {
     rank: usize, text: String, cand_suffix: String, total_score: f64, lm_score: f64,
     pure_lm1_score: f64, s_chan_and_seg: f64, user_score: f64, channel_score: f64,
     has_incomplete_tail: bool, span_kinds: Vec<SpanKind>,
+    last_matched_word_w: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_fg_order: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,6 +315,9 @@ struct NbestRecord<'a> {
     #[serde(default)] has_neural: bool,
     beam_width: usize, freeze_horizon_keys: usize, top_k: usize,
     left_context: &'a str, committed_prefix: &'a str, hit_rank: Option<usize>,
+    bo_boost_mult: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top0_isolated_2char_w: Option<f64>,
     candidates: Vec<NbestCandidate>,
 }
 
@@ -350,7 +356,13 @@ fn filter_full_candidates(candidates: &[CandidateView], active_key_count: usize)
     candidates.iter().filter(|c| active_key_count == 0 || c.consumed_keys == active_key_count).collect()
 }
 
-fn build_nbest_candidates(full_cands: &[&CandidateView], ortho_scores: &[(f64, f64)], prefix: &str, top_k: usize) -> Vec<NbestCandidate> {
+fn build_nbest_candidates(
+    full_cands: &[&CandidateView],
+    ortho_scores: &[(f64, f64)],
+    gate_meta: &[CandidateGateMeta],
+    prefix: &str,
+    top_k: usize,
+) -> Vec<NbestCandidate> {
     full_cands.iter().take(top_k).enumerate().map(|(idx, c)| {
         let cand_suffix = c.text.clone();
         let text = if prefix.is_empty() { cand_suffix.clone() } else { format!("{prefix}{cand_suffix}") };
@@ -358,11 +370,14 @@ fn build_nbest_candidates(full_cands: &[&CandidateView], ortho_scores: &[(f64, f
         let channel_score: f64 = c.spans.iter().map(|sp| sp.total_span_score - sp.lm_score).sum();
         let lm_score = total_score - channel_score;
         let (pure_lm1_score, user_score) = ortho_scores.get(idx).copied().unwrap_or((lm_score, 0.0));
+        let meta = gate_meta.get(idx).copied().unwrap_or_default();
         NbestCandidate {
             rank: idx + 1, text, cand_suffix, total_score, lm_score, pure_lm1_score,
             s_chan_and_seg: (total_score - user_score) - pure_lm1_score, user_score, channel_score,
             has_incomplete_tail: c.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail),
             span_kinds: c.spans.iter().map(|sp| sp.kind).collect(),
+            last_matched_word_w: meta.last_matched_word_w,
+            min_fg_order: meta.min_fg_order,
         }
     }).collect()
 }
@@ -549,14 +564,20 @@ fn main() {
             evaluate_against_alternatives_pool(&alt_cmps, prefix, &eval_pool_full, &top1_cmp, args.top_k);
 
         if let Some(writer) = nbest_writer.as_mut() {
-            let nbest_cands = build_nbest_candidates(&full_cands, session.last_candidate_orthogonal_scores(), prefix, args.top_k);
+            let telem = engine.session_step_telemetry(&session);
+            let nbest_cands = build_nbest_candidates(
+                &full_cands, &telem.candidate_orthogonal_scores, &telem.candidate_gate_meta, prefix, args.top_k,
+            );
             let nbest_hit_rank = nbest_cands.iter().position(|cand| alt_cmps.contains(&strip_spaces(&cand.text))).map(|idx| idx + 1);
             let rec = NbestRecord {
                 schema: "tiger_nbest_v1", index: eval_idx, category: &case.category, expected: &norm_alts,
                 keystrokes: &keystrokes, code_mode: args.code_mode.as_str(),
                 has_fivegram, has_neural, beam_width: cfg.beam_width, freeze_horizon_keys: cfg.freeze_horizon_keys,
                 top_k: args.top_k, left_context: initial_hist.as_str(), committed_prefix: prefix,
-                hit_rank: nbest_hit_rank, candidates: nbest_cands,
+                hit_rank: nbest_hit_rank,
+                bo_boost_mult: telem.stage2_bo_boost_mult,
+                top0_isolated_2char_w: telem.stage2_top0_isolated_2char_w,
+                candidates: nbest_cands,
             };
             if let Err(e) = writeln!(writer, "{}", serde_json::to_string(&rec).unwrap()) {
                 eprintln!("failed writing --dump-nbest line: {e}");
@@ -719,12 +740,28 @@ mod tests {
         let filtered = filter_full_candidates(&raw_cands, 4);
         assert_eq!(filtered.len(), 1);
 
-        let nbest = build_nbest_candidates(&filtered, &[(-10.1, 0.25)], "已", 16);
+        let nbest = build_nbest_candidates(
+            &filtered,
+            &[(-10.1, 0.25)],
+            &[CandidateGateMeta { last_matched_word_w: 1.35, min_fg_order: Some(3) }],
+            "已",
+            16,
+        );
         assert_eq!((nbest.len(), nbest[0].rank, nbest[0].text.as_str(), nbest[0].cand_suffix.as_str()), (1, 1, "已测试", "测试"));
         assert!((nbest[0].pure_lm1_score - (-10.1)).abs() < 1e-12 && (nbest[0].user_score - 0.25).abs() < 1e-12);
         assert!(((nbest[0].pure_lm1_score + nbest[0].s_chan_and_seg + nbest[0].user_score) - nbest[0].total_score).abs() < 1e-12);
         assert!(nbest[0].has_incomplete_tail && nbest[0].span_kinds == vec![SpanKind::Primary2, SpanKind::IncompleteTail]);
         assert!(((nbest[0].lm_score + nbest[0].channel_score) - nbest[0].total_score).abs() < 1e-12);
+        assert!((nbest[0].last_matched_word_w - 1.35).abs() < 1e-12 && nbest[0].min_fg_order == Some(3));
+        let rec = NbestRecord {
+            schema: "tiger_nbest_v1", index: 0, category: "test", expected: &["已测试".to_string()],
+            keystrokes: "kosp", code_mode: "standard", has_fivegram: true, has_neural: false,
+            beam_width: 64, freeze_horizon_keys: 24, top_k: 16, left_context: "", committed_prefix: "已",
+            hit_rank: Some(1), bo_boost_mult: 0.5, top0_isolated_2char_w: Some(0.95), candidates: nbest,
+        };
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        assert!(rec_json.contains("\"bo_boost_mult\":0.5") && rec_json.contains("\"top0_isolated_2char_w\":0.95"));
+        assert!(rec_json.contains("\"last_matched_word_w\":1.35") && rec_json.contains("\"min_fg_order\":3"));
     }
 
     #[test]
