@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod client;
 #[cfg(windows)]
+pub(crate) mod com;
+#[cfg(windows)]
 pub(crate) mod composition;
 pub mod guid;
 pub mod key_map;
@@ -11,72 +13,82 @@ pub mod tsf;
 #[cfg(windows)]
 pub mod ui_element;
 
+/// Unified pin counter covering all live COM objects, active TSF sessions, and balanced
+/// `IClassFactory::LockServer` locks so `can_unload_dll()` has no split-atomic TOCTOU window.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) static ACTIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static DLL_PIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
 
-/// RAII guard tracking live COM object instances inside `tiger_tsf.dll` so `DllCanUnloadNow`
-/// never returns `S_OK` while any `IClassFactory`, `TigerTextService`, `ITfUIElement`, or
-/// `ITfEditSession` is still referenced by TSF or the host application.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) struct ComObjectGuard(());
+pub(crate) fn acquire_dll_pin() {
+    DLL_PIN_COUNT.fetch_add(1, Ordering::AcqRel);
+}
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-impl ComObjectGuard {
+pub(crate) fn release_dll_pin() {
+    let _ = DLL_PIN_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// RAII guard tracking active TSF `Activate`/`Deactivate` sessions as a secondary defensive
+/// safeguard so `DllCanUnloadNow` never returns `S_OK` while any TSF session is still active.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct ActiveSessionGuard(());
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl ActiveSessionGuard {
     pub(crate) fn new() -> Self {
-        ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        acquire_dll_pin();
         Self(())
     }
 }
 
-impl Default for ComObjectGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for ComObjectGuard {
+impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
-        let _ = ACTIVE_OBJECTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            Some(n.saturating_sub(1))
-        });
+        release_dll_pin();
     }
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn update_server_lock(lock: bool) {
     if lock {
+        // Increment unified pin count BEFORE `SERVER_LOCKS` so concurrent `LockServer(FALSE)`
+        // never observes a lock without a corresponding pin.
+        acquire_dll_pin();
         SERVER_LOCKS.fetch_add(1, Ordering::AcqRel);
-    } else {
-        let _ = SERVER_LOCKS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            Some(n.saturating_sub(1))
-        });
+    } else if SERVER_LOCKS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        release_dll_pin();
     }
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn can_unload_dll() -> bool {
-    !(SERVER_LOCKS.load(Ordering::Acquire) > 0
-        || ACTIVE_OBJECTS.load(Ordering::Acquire) > 0
-        || tiger_candwin::has_registered_window_class())
+    DLL_PIN_COUNT.load(Ordering::Acquire) == 0 && !tiger_candwin::has_registered_window_class()
 }
 
 #[cfg(windows)]
 mod com_dll {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-    use windows::core::{implement, s, w, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
+    use windows::core::{s, w, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, FreeLibrary,
-        HMODULE, S_FALSE, S_OK, TRUE,
+        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
+        FreeLibrary, HMODULE, S_FALSE, S_OK, TRUE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, IClassFactory_Impl,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IClassFactory_Vtbl, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryW,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -93,9 +105,24 @@ mod com_dll {
         GUID_PROFILE_TIGER_ZH_CN, LANGID_ZH_CN, SERVICE_DISPLAY_NAME,
     };
     use crate::tsf::TigerTextService;
-    use crate::{can_unload_dll, update_server_lock, ComObjectGuard};
+    use crate::{can_unload_dll, update_server_lock};
 
     static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
+    static MODULE_PINNED: AtomicBool = AtomicBool::new(false);
+
+    /// Pin `tiger_tsf.dll` in host processes once instantiated via COM as defense-in-depth against
+    /// TSF (`msctf.dll`) holding cross-thread references during `CoFreeUnusedLibraries`. Upgrades
+    /// remain seamless because `tiger-mixed-ime.iss` renames locked DLLs aside (`PrepareLockedFile`).
+    fn pin_current_module_once() {
+        if !MODULE_PINNED.swap(true, Ordering::AcqRel) {
+            let mut pinned = HMODULE::default();
+            let addr = DllGetClassObject as *const () as *const u16;
+            let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
+            if unsafe { GetModuleHandleExW(flags, PCWSTR(addr), &mut pinned) }.is_err() {
+                MODULE_PINNED.store(false, Ordering::Release);
+            }
+        }
+    }
 
     const TSF_CATEGORIES: &[GUID] = &[
         GUID_TFCAT_TIP_KEYBOARD,
@@ -112,14 +139,11 @@ mod com_dll {
         TRUE
     }
 
-    #[implement(IClassFactory)]
-    struct TigerClassFactory {
-        _guard: ComObjectGuard,
-    }
+    struct TigerClassFactory;
 
-    impl TigerClassFactory {
-        fn new() -> Self {
-            Self { _guard: ComObjectGuard::new() }
+    crate::sta_com_object! {
+        struct TigerClassFactory => TigerClassFactory_Impl {
+            0: IClassFactory => IClassFactory_Vtbl, -1;
         }
     }
 
@@ -130,10 +154,13 @@ mod com_dll {
             riid: *const GUID,
             ppvobject: *mut *mut c_void,
         ) -> Result<()> {
-            if ppvobject.is_null() || riid.is_null() {
-                return Err(E_INVALIDARG.into());
+            if ppvobject.is_null() {
+                return Err(E_POINTER.into());
             }
             unsafe { *ppvobject = std::ptr::null_mut() };
+            if riid.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
             if punkouter.is_some() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
@@ -153,14 +180,18 @@ mod com_dll {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> HRESULT {
-        if rclsid.is_null() || riid.is_null() || ppv.is_null() {
-            return E_INVALIDARG;
+        if ppv.is_null() {
+            return E_POINTER;
         }
         *ppv = std::ptr::null_mut();
+        if rclsid.is_null() || riid.is_null() {
+            return E_INVALIDARG;
+        }
         if *rclsid != CLSID_TIGER_TEXT_SERVICE {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let factory: IUnknown = TigerClassFactory::new().into();
+        pin_current_module_once();
+        let factory: IUnknown = TigerClassFactory.into();
         factory.query(riid, ppv)
     }
 
@@ -294,34 +325,52 @@ mod com_dll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static UNLOAD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn com_object_guard_and_saturating_server_locks_gate_unload() {
-        ACTIVE_OBJECTS.store(0, Ordering::SeqCst);
+    fn unified_dll_pin_count_and_saturating_server_locks_gate_unload() {
+        let _lock = UNLOAD_TEST_LOCK.lock().unwrap();
+        DLL_PIN_COUNT.store(0, Ordering::SeqCst);
         SERVER_LOCKS.store(0, Ordering::SeqCst);
         assert!(can_unload_dll());
 
-        // Unbalanced LockServer(FALSE) must saturate at 0 instead of wrapping to usize::MAX.
+        // Unbalanced LockServer(FALSE) must saturate at 0 without decrementing object/session pins.
         update_server_lock(false);
         assert_eq!(SERVER_LOCKS.load(Ordering::Acquire), 0);
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 0);
+        assert!(can_unload_dll());
+
+        // Pin held by a COM object + LockServer(TRUE) -> LockServer(FALSE) x2 must keep object pin intact.
+        acquire_dll_pin();
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 1);
+        assert!(!can_unload_dll());
+
+        update_server_lock(true);
+        assert_eq!(SERVER_LOCKS.load(Ordering::Acquire), 1);
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 2);
+        // Simulate factory Release after LockServer(TRUE): unified counter transitions 2 -> 1 (never 0).
+        release_dll_pin();
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 1);
+        assert!(!can_unload_dll());
+
+        update_server_lock(false);
+        assert_eq!(SERVER_LOCKS.load(Ordering::Acquire), 0);
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 0);
         assert!(can_unload_dll());
 
         {
-            let g1 = ComObjectGuard::new();
-            let g2 = ComObjectGuard::default();
-            assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), 2);
+            let s = ActiveSessionGuard::new();
+            assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 1);
             assert!(!can_unload_dll());
-            drop(g1);
-            assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), 1);
+            // Extra LockServer(FALSE) while session active must not drop session's pin.
+            update_server_lock(false);
+            assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 1);
             assert!(!can_unload_dll());
-            drop(g2);
+            drop(s);
         }
-        assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), 0);
-        assert!(can_unload_dll());
-
-        update_server_lock(true);
-        assert!(!can_unload_dll());
-        update_server_lock(false);
+        assert_eq!(DLL_PIN_COUNT.load(Ordering::Acquire), 0);
         assert!(can_unload_dll());
     }
 }

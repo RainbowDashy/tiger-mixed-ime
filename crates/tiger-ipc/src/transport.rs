@@ -152,34 +152,40 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
-    use std::fs::{File, OpenOptions};
-    use std::io::{BufReader, BufWriter};
+    use std::fs::File;
+    use std::io::{self, BufReader, BufWriter, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::sync::{Arc, Mutex};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
         PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
     use super::{default_ipc_endpoint, serve_connection};
     use crate::framing::{read_frame, write_frame};
     use crate::{IpcRequest, IpcResponse};
 
     const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
+    /// Per-operation overlapped I/O timeout so a stalled daemon cannot freeze host UI threads.
+    const CLIENT_IO_TIMEOUT_MS: u32 = 250;
     /// Grants Named Pipe access to SYSTEM, Admins, Interactive Users, AppContainer (`S-1-15-2-1`),
     /// and LPAC (`S-1-15-2-2`) with Low Mandatory Integrity Label (`LW`).
     const PIPE_SDDL_FULL: &str =
@@ -258,39 +264,154 @@ mod imp {
         Ok(SendHandle(handle))
     }
 
+    struct OverlappedPipe {
+        handle: HANDLE,
+        event: HANDLE,
+        timeout_ms: u32,
+    }
+
+    // SAFETY: `handle` and `event` are uniquely owned by `OverlappedPipe` and only used under `&mut self`.
+    unsafe impl Send for OverlappedPipe {}
+
+    impl OverlappedPipe {
+        fn new(handle: HANDLE, timeout_ms: u32) -> Result<Self, String> {
+            let event = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+            if event.is_null() {
+                let err = unsafe { GetLastError() };
+                unsafe { let _ = CloseHandle(handle); }
+                return Err(format!("CreateEventW failed with Win32 error {err}"));
+            }
+            Ok(Self { handle, event, timeout_ms })
+        }
+
+        fn wait_overlapped(&self, ov: &mut OVERLAPPED) -> io::Result<usize> {
+            let wait = unsafe { WaitForSingleObject(self.event, self.timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                let mut transferred = 0u32;
+                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, FALSE) };
+                if ok == FALSE {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_BROKEN_PIPE {
+                        return Ok(0);
+                    }
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                return Ok(transferred as usize);
+            }
+            // Cancel and wait for the IRP to finish before stack-allocated `ov` and caller's buffer drop.
+            unsafe {
+                let _ = CancelIoEx(self.handle, ov);
+                let mut transferred = 0u32;
+                let _ = GetOverlappedResult(self.handle, ov, &mut transferred, TRUE);
+            }
+            Err(io::Error::new(io::ErrorKind::TimedOut, "Windows named pipe IPC I/O timed out"))
+        }
+    }
+
+    impl Drop for OverlappedPipe {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.event);
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    impl Read for OverlappedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            unsafe { let _ = ResetEvent(self.event); }
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event;
+            let mut transferred = 0u32;
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                ReadFile(self.handle, buf.as_mut_ptr(), to_read, &mut transferred, &mut ov)
+            };
+            if ok != FALSE {
+                return Ok(transferred as usize);
+            }
+            let err = unsafe { GetLastError() };
+            match err {
+                ERROR_IO_PENDING => self.wait_overlapped(&mut ov),
+                ERROR_BROKEN_PIPE => Ok(0),
+                _ => Err(io::Error::from_raw_os_error(err as i32)),
+            }
+        }
+    }
+
+    impl Write for OverlappedPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            unsafe { let _ = ResetEvent(self.event); }
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event;
+            let mut transferred = 0u32;
+            let to_write = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                WriteFile(self.handle, buf.as_ptr(), to_write, &mut transferred, &mut ov)
+            };
+            if ok != FALSE {
+                return Ok(transferred as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                self.wait_overlapped(&mut ov)
+            } else {
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     pub struct IpcClient {
-        reader: BufReader<File>,
-        writer: BufWriter<File>,
+        reader: BufReader<OverlappedPipe>,
     }
 
     impl IpcClient {
         pub fn connect(endpoint: &str) -> Result<Self, String> {
             let wide_name = to_wide_null(endpoint);
-            let mut last_err = None;
+            let mut last_err = 0u32;
             let mut opened = None;
             for attempt in 0..4 {
-                match OpenOptions::new().read(true).write(true).open(endpoint) {
-                    Ok(file) => {
-                        opened = Some(file);
-                        break;
-                    }
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempt < 3 => {
-                        unsafe { let _ = WaitNamedPipeW(wide_name.as_ptr(), 50); }
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        break;
-                    }
+                let handle = unsafe {
+                    CreateFileW(
+                        wide_name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    opened = Some(handle);
+                    break;
+                }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_BUSY && attempt < 3 {
+                    unsafe { let _ = WaitNamedPipeW(wide_name.as_ptr(), 50); }
+                } else {
+                    last_err = err;
+                    break;
                 }
             }
-            let file = opened.ok_or_else(|| {
-                format!("Failed to connect to named pipe {endpoint}: {}", last_err.expect("open err"))
+            let handle = opened.ok_or_else(|| {
+                format!(
+                    "Failed to connect to named pipe {endpoint}: {}",
+                    io::Error::from_raw_os_error(last_err as i32)
+                )
             })?;
-            let write_file = file.try_clone().map_err(|e| format!("Failed to clone pipe handle: {e}"))?;
-            Ok(Self {
-                reader: BufReader::new(file),
-                writer: BufWriter::new(write_file),
-            })
+            let pipe = OverlappedPipe::new(handle, CLIENT_IO_TIMEOUT_MS)?;
+            Ok(Self { reader: BufReader::new(pipe) })
         }
 
         pub fn connect_default() -> Result<Self, String> {
@@ -298,7 +419,7 @@ mod imp {
         }
 
         pub fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
-            write_frame(&mut self.writer, req)?;
+            write_frame(&mut BufWriter::new(self.reader.get_mut()), req)?;
             read_frame::<_, IpcResponse>(&mut self.reader)?
                 .ok_or_else(|| "IPC server closed pipe before sending response".to_string())
         }

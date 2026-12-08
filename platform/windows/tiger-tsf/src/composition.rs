@@ -5,15 +5,13 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use tiger_types::SessionSnapshot;
-use windows::core::{implement, Result};
+use windows::core::Result;
 use windows::Win32::Foundation::FALSE;
 use windows::Win32::UI::TextServices::{
-    ITfContext, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_SYNC, TF_SELECTION,
+    ITfContext, ITfEditSession, ITfEditSession_Impl, ITfEditSession_Vtbl, ITfRange, TF_AE_NONE,
+    TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_SYNC, TF_SELECTION,
     TF_SELECTIONSTYLE, TF_TF_MOVESTART,
 };
-
-use crate::ComObjectGuard;
 
 const MAX_SURROUNDING_UTF16: i32 = 64;
 
@@ -35,11 +33,15 @@ pub(crate) unsafe fn collapse_caret_to_end(ec: u32, context: &ITfContext, range:
     let _ = ManuallyDrop::take(&mut sel[0].range);
 }
 
-#[implement(ITfEditSession)]
 struct ReadSurroundingEditSession {
-    _guard: ComObjectGuard,
     context: ITfContext,
     out: Rc<RefCell<Option<String>>>,
+}
+
+crate::sta_com_object! {
+    struct ReadSurroundingEditSession => ReadSurroundingEditSession_Impl {
+        0: ITfEditSession => ITfEditSession_Vtbl, -1;
+    }
 }
 
 impl ITfEditSession_Impl for ReadSurroundingEditSession_Impl {
@@ -66,14 +68,18 @@ impl ITfEditSession_Impl for ReadSurroundingEditSession_Impl {
             return Ok(());
         }
         if shifted >= 0 {
-            *self.out.borrow_mut() = Some(String::new());
+            if let Ok(mut out) = self.out.try_borrow_mut() {
+                *out = Some(String::new());
+            }
             return Ok(());
         }
         let mut buf = [0u16; MAX_SURROUNDING_UTF16 as usize];
         let mut cch = 0u32;
         if unsafe { probe.GetText(ec, TF_TF_MOVESTART, &mut buf, &mut cch) }.is_ok() {
             let len = (cch as usize).min(buf.len());
-            *self.out.borrow_mut() = Some(String::from_utf16_lossy(&buf[..len]));
+            if let Ok(mut out) = self.out.try_borrow_mut() {
+                *out = Some(String::from_utf16_lossy(&buf[..len]));
+            }
         }
         Ok(())
     }
@@ -82,7 +88,6 @@ impl ITfEditSession_Impl for ReadSurroundingEditSession_Impl {
 pub(crate) fn query_surrounding_left(client_id: u32, context: &ITfContext) -> Option<String> {
     let out = Rc::new(RefCell::new(None));
     let session: ITfEditSession = ReadSurroundingEditSession {
-        _guard: ComObjectGuard::new(),
         context: context.clone(),
         out: Rc::clone(&out),
     }
@@ -91,7 +96,7 @@ pub(crate) fn query_surrounding_left(client_id: u32, context: &ITfContext) -> Op
     if hr.is_err() {
         return None;
     }
-    let result = out.borrow_mut().take();
+    let result = out.try_borrow_mut().ok().and_then(|mut o| o.take());
     result
 }
 

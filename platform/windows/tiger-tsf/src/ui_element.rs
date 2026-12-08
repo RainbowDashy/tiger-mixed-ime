@@ -4,17 +4,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use tiger_types::SessionSnapshot;
-use windows::core::{implement, Result, BSTR, GUID};
+use windows::core::{Result, BSTR, GUID};
 use windows::Win32::Foundation::{BOOL, E_FAIL, E_INVALIDARG};
 use windows::Win32::UI::TextServices::{
     ITfCandidateListUIElementBehavior, ITfCandidateListUIElementBehavior_Impl,
-    ITfCandidateListUIElement_Impl, ITfDocumentMgr, ITfUIElement_Impl, TF_CLUIE_COUNT,
-    TF_CLUIE_CURRENTPAGE, TF_CLUIE_DOCUMENTMGR, TF_CLUIE_PAGEINDEX, TF_CLUIE_SELECTION,
-    TF_CLUIE_STRING,
+    ITfCandidateListUIElementBehavior_Vtbl, ITfCandidateListUIElement_Impl, ITfDocumentMgr,
+    ITfUIElement_Impl, TF_CLUIE_COUNT, TF_CLUIE_CURRENTPAGE, TF_CLUIE_DOCUMENTMGR,
+    TF_CLUIE_PAGEINDEX, TF_CLUIE_SELECTION, TF_CLUIE_STRING,
 };
 
 use crate::guid::GUID_UIELEMENT_CANDIDATE_LIST;
-use crate::ComObjectGuard;
 
 const MAX_UI_CANDIDATES: usize = 9;
 
@@ -35,33 +34,45 @@ pub struct CandidateUiData {
 }
 
 impl CandidateUiData {
-    pub fn update_from_snapshot(&mut self, doc_mgr: Option<ITfDocumentMgr>, snapshot: &SessionSnapshot) {
-        self.doc_mgr = doc_mgr;
+    /// Update UIElement state and return any previous `ITfDocumentMgr` so the caller can drop it
+    /// outside `ServiceState` borrows.
+    pub fn update_from_snapshot(
+        &mut self,
+        doc_mgr: Option<ITfDocumentMgr>,
+        snapshot: &SessionSnapshot,
+    ) -> Option<ITfDocumentMgr> {
+        let prev_doc_mgr = std::mem::replace(&mut self.doc_mgr, doc_mgr);
         self.candidates = snapshot.candidates.iter().take(MAX_UI_CANDIDATES).map(|c| c.text.clone()).collect();
         self.selection = 0;
+        self.shown = true;
         self.updated_flags = TF_CLUIE_DOCUMENTMGR
             | TF_CLUIE_COUNT
             | TF_CLUIE_SELECTION
             | TF_CLUIE_STRING
             | TF_CLUIE_PAGEINDEX
             | TF_CLUIE_CURRENTPAGE;
+        prev_doc_mgr
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self) -> Option<ITfDocumentMgr> {
         self.candidates.clear();
         self.selection = 0;
         self.shown = false;
-        self.doc_mgr = None;
+        self.doc_mgr.take()
     }
 }
 
-pub type UiActionCallback = Rc<RefCell<Option<Box<dyn FnMut(CandidateUiAction)>>>>;
+pub type UiActionCallback = Rc<RefCell<Option<Rc<dyn Fn(CandidateUiAction)>>>>;
 
-#[implement(ITfCandidateListUIElementBehavior)]
 pub struct TigerCandidateListUIElement {
-    _guard: ComObjectGuard,
     data: Rc<RefCell<CandidateUiData>>,
     on_action: UiActionCallback,
+}
+
+crate::sta_com_object! {
+    pub struct TigerCandidateListUIElement => TigerCandidateListUIElement_Impl {
+        0: ITfCandidateListUIElementBehavior => ITfCandidateListUIElementBehavior_Vtbl, -1;
+    }
 }
 
 impl TigerCandidateListUIElement {
@@ -70,7 +81,6 @@ impl TigerCandidateListUIElement {
         on_action: UiActionCallback,
     ) -> Self {
         Self {
-            _guard: ComObjectGuard::new(),
             data,
             on_action,
         }
@@ -147,16 +157,18 @@ impl ITfCandidateListUIElementBehavior_Impl for TigerCandidateListUIElement_Impl
                 .then(|| (d.selection.min((d.candidates.len() - 1) as u32) as usize) + 1)
         });
         if let Some(idx) = selected {
-            if let Ok(mut cb_opt) = self.on_action.try_borrow_mut() {
-                if let Some(cb) = cb_opt.as_mut() { cb(CandidateUiAction::Select(idx)); }
+            let cb = self.on_action.try_borrow().ok().and_then(|opt| opt.clone());
+            if let Some(cb) = cb {
+                cb(CandidateUiAction::Select(idx));
             }
         }
         Ok(())
     }
 
     fn Abort(&self) -> Result<()> {
-        if let Ok(mut cb_opt) = self.on_action.try_borrow_mut() {
-            if let Some(cb) = cb_opt.as_mut() { cb(CandidateUiAction::Abort); }
+        let cb = self.on_action.try_borrow().ok().and_then(|opt| opt.clone());
+        if let Some(cb) = cb {
+            cb(CandidateUiAction::Abort);
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -230,7 +231,7 @@ mod imp {
 
     struct WindowContext {
         state: RefCell<PopupState>,
-        on_timer: RefCell<Option<Box<dyn FnMut()>>>,
+        on_timer: RefCell<Option<Rc<dyn Fn()>>>,
     }
 
     impl PopupState {
@@ -360,6 +361,20 @@ mod imp {
         }
     }
 
+    /// Pin `WindowContext` on the stack for the duration of a Win32 message so a reentrant
+    /// `CandidatePopup::drop` (e.g. `Deactivate` during `WM_TIMER`) cannot free it mid-callback.
+    ///
+    /// SAFETY: `GWLP_USERDATA` is always populated via `Rc::as_ptr(&ctx)` and cleared to `0`
+    /// before `CandidatePopup` drops `ctx`, and Win32 delivers messages strictly on the creator STA thread.
+    unsafe fn pin_window_context(hwnd: HWND) -> Option<Rc<WindowContext>> {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext;
+        if ptr.is_null() {
+            return None;
+        }
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
@@ -367,9 +382,8 @@ mod imp {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext;
-                if !ptr.is_null() {
-                    if let Ok(mut state) = (*ptr).state.try_borrow_mut() {
+                if let Some(ctx) = pin_window_context(hwnd) {
+                    if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         state.paint(hwnd);
                     }
                 }
@@ -377,12 +391,10 @@ mod imp {
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == POLL_TIMER_ID => {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext;
-                if !ptr.is_null() {
-                    if let Ok(mut cb_opt) = (*ptr).on_timer.try_borrow_mut() {
-                        if let Some(cb) = cb_opt.as_mut() {
-                            cb();
-                        }
+                if let Some(ctx) = pin_window_context(hwnd) {
+                    let cb = ctx.on_timer.try_borrow().ok().and_then(|opt| opt.clone());
+                    if let Some(cb) = cb {
+                        cb();
                     }
                 }
                 LRESULT(0)
@@ -514,7 +526,7 @@ mod imp {
     pub struct CandidatePopup {
         hwnd: HWND,
         owner: Option<HWND>,
-        ctx: Box<WindowContext>,
+        ctx: Rc<WindowContext>,
         visible: bool,
         last_rect: (i32, i32, i32, i32),
         timer_interval_ms: Option<u32>,
@@ -542,7 +554,7 @@ mod imp {
                     return Err(e);
                 }
             };
-            let ctx = Box::new(WindowContext {
+            let ctx = Rc::new(WindowContext {
                 state: RefCell::new(PopupState {
                     theme,
                     follow_system_theme,
@@ -553,7 +565,7 @@ mod imp {
                 }),
                 on_timer: RefCell::new(None),
             });
-            let raw_ptr = &*ctx as *const WindowContext as isize;
+            let raw_ptr = Rc::as_ptr(&ctx) as isize;
             let (hwnd, effective_owner) = match create_popup_hwnd(owner, raw_ptr) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -592,9 +604,11 @@ mod imp {
                     let _ = DestroyWindow(self.hwnd);
                 }
             }
-            self.ctx.state.borrow_mut().d2d.discard_target();
+            if let Ok(mut st) = self.ctx.state.try_borrow_mut() {
+                st.d2d.discard_target();
+            }
 
-            let raw_ptr = &*self.ctx as *const WindowContext as isize;
+            let raw_ptr = Rc::as_ptr(&self.ctx) as isize;
             let target_owner = valid_desired.or_else(|| normalize_owner(self.owner));
             let Ok((new_hwnd, effective_owner)) = create_popup_hwnd(target_owner, raw_ptr) else {
                 self.hwnd = HWND::default();
@@ -632,7 +646,7 @@ mod imp {
             }
 
             let (dip_w, dip_h) = {
-                let mut st = self.ctx.state.borrow_mut();
+                let Ok(mut st) = self.ctx.state.try_borrow_mut() else { return };
                 if st.follow_system_theme {
                     st.theme = CandWinTheme::system_default();
                 }
@@ -654,7 +668,7 @@ mod imp {
             let mut dpi = window_dpi(self.hwnd);
             let mut next_rect = compute_rect(dpi);
             {
-                let mut st = self.ctx.state.borrow_mut();
+                let Ok(mut st) = self.ctx.state.try_borrow_mut() else { return };
                 st.dpi = dpi;
                 st.pixel_size = (next_rect.2 as u32, next_rect.3 as u32);
             }
@@ -679,10 +693,10 @@ mod imp {
                 if (new_dpi - dpi).abs() > 0.5 {
                     dpi = new_dpi;
                     next_rect = compute_rect(dpi);
-                    let mut st = self.ctx.state.borrow_mut();
-                    st.dpi = dpi;
-                    st.pixel_size = (next_rect.2 as u32, next_rect.3 as u32);
-                    drop(st);
+                    if let Ok(mut st) = self.ctx.state.try_borrow_mut() {
+                        st.dpi = dpi;
+                        st.pixel_size = (next_rect.2 as u32, next_rect.3 as u32);
+                    }
                     apply_pos(self.hwnd, true, self.last_rect, next_rect);
                     self.last_rect = next_rect;
                 }
@@ -704,8 +718,10 @@ mod imp {
             }
         }
 
-        pub fn set_poll_timer_callback<F: FnMut() + 'static>(&mut self, cb: F) {
-            *self.ctx.on_timer.borrow_mut() = Some(Box::new(cb));
+        pub fn set_poll_timer_callback<F: Fn() + 'static>(&mut self, cb: F) {
+            if let Ok(mut slot) = self.ctx.on_timer.try_borrow_mut() {
+                *slot = Some(Rc::new(cb));
+            }
         }
 
         pub fn start_poll_timer(&mut self, interval_ms: u32) {
@@ -731,6 +747,9 @@ mod imp {
     impl Drop for CandidatePopup {
         fn drop(&mut self) {
             self.stop_poll_timer();
+            if let Ok(mut cb) = self.ctx.on_timer.try_borrow_mut() {
+                *cb = None;
+            }
             if self.is_hwnd_alive() {
                 unsafe {
                     SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -771,7 +790,7 @@ mod imp {
         }
 
         pub fn hide(&mut self) {}
-        pub fn set_poll_timer_callback<F: FnMut() + 'static>(&mut self, _cb: F) {}
+        pub fn set_poll_timer_callback<F: Fn() + 'static>(&mut self, _cb: F) {}
         pub fn start_poll_timer(&mut self, _interval_ms: u32) {}
         pub fn stop_poll_timer(&mut self) {}
     }
