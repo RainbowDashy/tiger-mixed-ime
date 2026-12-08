@@ -1,5 +1,6 @@
-//! Safe, `mmap`-backed `TGRNN01` (`int8`) and `TGRNN02` (BPE + optional `QK-Norm`, tied `int8`
-//! embeddings, `Group-64 4-bit affine` `e8_l4` layers) Causal Transformer Reranker.
+//! Safe, `mmap`-backed `TGRNN01` (`int8`) and `TGRNN02` (BPE + optional `QK-Norm`, `int8` or
+//! `Group-64 4-bit affine` embeddings/LM head `e8_l4`/`e4_l4`, `Group-64 4-bit affine` layers)
+//! Causal Transformer Reranker.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -34,8 +35,9 @@ pub const FLAG_QK_NORM: u32 = 1 << 2;
 pub const FLAG_LAYER_INT4_G64: u32 = 1 << 3;
 pub const FLAG_NO_LM_BIAS: u32 = 1 << 4;
 pub const FLAG_EXACT_LOG_Z: u32 = 1 << 5;
+pub const FLAG_EMB_INT4_G64: u32 = 1 << 6;
 const KNOWN_ARCH_FLAGS_MASK: u32 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD
-    | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z;
+    | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z | FLAG_EMB_INT4_G64;
 
 pub const OVERRIDE_ALPHA: u8 = 1 << 0;
 pub const OVERRIDE_EOS_W: u8 = 1 << 1;
@@ -116,6 +118,12 @@ impl FloatTable {
 
     fn iter(self, data: &[u8]) -> impl Iterator<Item = f32> + '_ {
         data[self.off..self.off + self.len * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
+    }
+
+    #[inline]
+    fn le_chunks(self, data: &[u8], start: usize, len: usize) -> &[[u8; 4]] {
+        debug_assert!(start + len <= self.len);
+        data[self.off + start * 4..self.off + (start + len) * 4].as_chunks::<4>().0
     }
 
     fn is_empty(self) -> bool { self.len == 0 }
@@ -314,7 +322,7 @@ impl NeuralKvTrie {
 
 #[derive(Debug, Clone, Default)]
 struct QuantizedActivations {
-    values: Vec<i16>, scales: Vec<f32>, sums: Vec<f32>, panels: Vec<[f32; 16]>, result: Vec<f32>,
+    values: Vec<i16>, scales: Vec<f32>, sums: Vec<f32>,
 }
 
 impl QuantizedActivations {
@@ -360,94 +368,186 @@ impl QuantizedActivations {
     }
 }
 
-/// Each 32-product half stays below 2^24, so FMA evaluates these integer
-/// products exactly. The final half-sum rounds exactly like an i32 -> f32 cast.
-/// Large batches use the wider floating-point units without changing quantization.
-#[allow(clippy::too_many_arguments)]
-fn q4_matmul_tiled(
-    data: &[u8], q: &QLinearInt4G64, x: &mut QuantizedActivations, m_nodes: usize,
-    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
-) -> Option<()> {
-    let tiles = m_nodes.div_ceil(16);
-    grow(&mut x.panels, tiles * q.cols, [0.0; 16]);
-    grow(&mut x.result, m_nodes * 4, 0.0);
-    for m in 0..m_nodes {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        for (j, &v) in x.values[m * q.cols..(m + 1) * q.cols].iter().enumerate() {
-            x.panels[(m / 16) * q.cols + j][m % 16] = f32::from(v);
-        }
-    }
-    let weights = &data[q.w_off..q.w_off + q.w_len];
-    for r in (0..q.rows).step_by(4) {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let nr = (q.rows - r).min(4);
-        x.result[..m_nodes * 4].fill(0.0);
-        for g in 0..q.n_groups {
-            let mut w = [[0.0f32; 64]; 4];
-            let scales: [f32; 4] = std::array::from_fn(|i| q.scales.get(data, (r + i.min(nr - 1)) * q.n_groups + g));
-            let mins: [f32; 4] = std::array::from_fn(|i| q.mins.get(data, (r + i.min(nr - 1)) * q.n_groups + g));
-            for (i, dst) in w.iter_mut().enumerate() {
-                let off = (r + i.min(nr - 1)) * (q.cols / 2) + g * 32;
-                for (j, &b) in weights[off..off + 32].iter().enumerate() {
-                    dst[j] = f32::from(b & 15);
-                    dst[32 + j] = f32::from(b >> 4);
-                }
-            }
-            for tile in 0..tiles {
-                let m0 = tile * 16;
-                let nc = (m_nodes - m0).min(16);
-                let off = tile * q.cols + g * 64;
-                let xp = &x.panels[off..off + 64];
-                let mut lo = [[0.0f32; 16]; 4];
-                let mut hi = [[0.0f32; 16]; 4];
-                fma_4x_kernel(&w[0][..32], &w[1][..32], &w[2][..32], &w[3][..32], &xp[..32], &mut lo);
-                fma_4x_kernel(&w[0][32..], &w[1][32..], &w[2][32..], &w[3][32..], &xp[32..], &mut hi);
-                for i in 0..nr {
-                    for c in 0..nc {
-                        let xi = (m0 + c) * q.n_groups + g;
-                        let dot = lo[i][c] + hi[i][c];
-                        x.result[(m0 + c) * 4 + i] += fma_f32(dot, scales[i] * x.scales[xi], mins[i] * x.sums[xi]);
-                    }
-                }
-            }
-        }
-        for m in 0..m_nodes {
-            let src = &x.result[m * 4..m * 4 + nr];
-            let dst = &mut out[m * q.rows + r..m * q.rows + r + nr];
-            if accumulate {
-                for (d, &value) in dst.iter_mut().zip(src) { *d += value; }
-            } else {
-                dst.copy_from_slice(src);
-            }
-        }
-    }
-    Some(())
-}
-
 // A 1024-wide block stays within i32 even for -128 weights and -16383 activations.
 #[inline]
 fn dot_i8_i16(w: &[u8], x: &[i16]) -> i32 {
-    let mut a = [0i32; 8];
-    let (wc, wr) = w.as_chunks::<8>();
-    let (xc, xr) = x.as_chunks::<8>();
-    for (w, x) in wc.iter().zip(xc) {
-        for j in 0..8 { a[j] += i32::from(w[j] as i8) * i32::from(x[j]); }
+    let n = w.len().min(x.len());
+    let mut sum = 0i32;
+    for (&wb, &xv) in w[..n].iter().zip(&x[..n]) {
+        sum += i32::from(wb as i8) * i32::from(xv);
     }
-    let mut sum: i32 = a.iter().sum();
-    for (&w, &x) in wr.iter().zip(xr) { sum += i32::from(w as i8) * i32::from(x); }
     sum
+}
+
+/// Pure-integer `4 rows x 4 nodes` (`i8 x i16 -> i32`) register-tiled microkernel.
+/// Scalar `a00..a33` reductions let LLVM vectorize along `k` (`smlal.4s` / `vpmaddwd`)
+/// with zero register spills and zero activation repacking.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dot_i8_i16_4x4(
+    w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8],
+    x0: &[i16], x1: &[i16], x2: &[i16], x3: &[i16],
+) -> [[i32; 4]; 4] {
+    let k_len = w0.len().min(w1.len()).min(w2.len()).min(w3.len())
+        .min(x0.len()).min(x1.len()).min(x2.len()).min(x3.len());
+    let (w0, w1, w2, w3) = (&w0[..k_len], &w1[..k_len], &w2[..k_len], &w3[..k_len]);
+    let (x0, x1, x2, x3) = (&x0[..k_len], &x1[..k_len], &x2[..k_len], &x3[..k_len]);
+    let (mut a00, mut a01, mut a02, mut a03) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a10, mut a11, mut a12, mut a13) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a20, mut a21, mut a22, mut a23) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a30, mut a31, mut a32, mut a33) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..k_len {
+        let (v0, v1, v2, v3) = (
+            i32::from(w0[k] as i8), i32::from(w1[k] as i8),
+            i32::from(w2[k] as i8), i32::from(w3[k] as i8),
+        );
+        let (u0, u1, u2, u3) = (
+            i32::from(x0[k]), i32::from(x1[k]), i32::from(x2[k]), i32::from(x3[k]),
+        );
+        a00 += v0 * u0; a01 += v0 * u1; a02 += v0 * u2; a03 += v0 * u3;
+        a10 += v1 * u0; a11 += v1 * u1; a12 += v1 * u2; a13 += v1 * u3;
+        a20 += v2 * u0; a21 += v2 * u1; a22 += v2 * u2; a23 += v2 * u3;
+        a30 += v3 * u0; a31 += v3 * u1; a32 += v3 * u2; a33 += v3 * u3;
+    }
+    [
+        [a00, a01, a02, a03],
+        [a10, a11, a12, a13],
+        [a20, a21, a22, a23],
+        [a30, a31, a32, a33],
+    ]
+}
+
+#[inline(never)]
+fn dot_i8_i16_4x1(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x0: &[i16]) -> [i32; 4] {
+    let k_len = w0.len().min(w1.len()).min(w2.len()).min(w3.len()).min(x0.len());
+    let (w0, w1, w2, w3, x0) = (&w0[..k_len], &w1[..k_len], &w2[..k_len], &w3[..k_len], &x0[..k_len]);
+    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..k_len {
+        let u0 = i32::from(x0[k]);
+        a0 += i32::from(w0[k] as i8) * u0;
+        a1 += i32::from(w1[k] as i8) * u0;
+        a2 += i32::from(w2[k] as i8) * u0;
+        a3 += i32::from(w3[k] as i8) * u0;
+    }
+    [a0, a1, a2, a3]
+}
+
+#[inline(never)]
+fn dot_i8_i16_1x4(w0: &[u8], x0: &[i16], x1: &[i16], x2: &[i16], x3: &[i16]) -> [i32; 4] {
+    let k_len = w0.len().min(x0.len()).min(x1.len()).min(x2.len()).min(x3.len());
+    let (w0, x0, x1, x2, x3) = (&w0[..k_len], &x0[..k_len], &x1[..k_len], &x2[..k_len], &x3[..k_len]);
+    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..k_len {
+        let v0 = i32::from(w0[k] as i8);
+        a0 += v0 * i32::from(x0[k]);
+        a1 += v0 * i32::from(x1[k]);
+        a2 += v0 * i32::from(x2[k]);
+        a3 += v0 * i32::from(x3[k]);
+    }
+    [a0, a1, a2, a3]
 }
 
 #[inline]
 fn dot_u4_i16(w: &[u8], x: &[i16]) -> i32 {
-    let mut a = [0i32; 8];
-    for (block, bytes) in w.as_chunks::<8>().0.iter().enumerate() {
-        for j in 0..8 {
-            let k = block * 8 + j;
-            a[j] += i32::from(bytes[j] & 15) * i32::from(x[k]) + i32::from(bytes[j] >> 4) * i32::from(x[32 + k]);
-        }
+    let w32: &[u8; 32] = w[..32].try_into().unwrap();
+    let x64: &[i16; 64] = x[..64].try_into().unwrap();
+    let mut sum = 0i32;
+    for k in 0..32 {
+        let b = w32[k];
+        sum += i32::from((b & 15) as i16) * i32::from(x64[k])
+            + i32::from((b >> 4) as i16) * i32::from(x64[32 + k]);
     }
-    a.iter().sum()
+    sum
+}
+
+/// Pure-integer `4 rows x 4 nodes` (`u4 x i16 -> i32`) register-tiled microkernel.
+/// Unpacks each packed byte once across 4 nodes, using `i16` nibble widening so LLVM
+/// emits `smlal.4s` / `vpmaddwd` with zero stack spills and zero float unpack buffers.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dot_u4_i16_4x4(
+    w0: &[u8; 32], w1: &[u8; 32], w2: &[u8; 32], w3: &[u8; 32],
+    x0: &[i16; 64], x1: &[i16; 64], x2: &[i16; 64], x3: &[i16; 64],
+) -> [[i32; 4]; 4] {
+    let (mut a00, mut a01, mut a02, mut a03) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a10, mut a11, mut a12, mut a13) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a20, mut a21, mut a22, mut a23) = (0i32, 0i32, 0i32, 0i32);
+    let (mut a30, mut a31, mut a32, mut a33) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..32 {
+        let (b0, b1, b2, b3) = (w0[k], w1[k], w2[k], w3[k]);
+        let (e0, e1, e2, e3) = (
+            i32::from((b0 & 15) as i16), i32::from((b1 & 15) as i16),
+            i32::from((b2 & 15) as i16), i32::from((b3 & 15) as i16),
+        );
+        let (u0, u1, u2, u3) = (
+            i32::from(x0[k]), i32::from(x1[k]), i32::from(x2[k]), i32::from(x3[k]),
+        );
+        a00 += e0 * u0; a01 += e0 * u1; a02 += e0 * u2; a03 += e0 * u3;
+        a10 += e1 * u0; a11 += e1 * u1; a12 += e1 * u2; a13 += e1 * u3;
+        a20 += e2 * u0; a21 += e2 * u1; a22 += e2 * u2; a23 += e2 * u3;
+        a30 += e3 * u0; a31 += e3 * u1; a32 += e3 * u2; a33 += e3 * u3;
+
+        let (o0, o1, o2, o3) = (
+            i32::from((b0 >> 4) as i16), i32::from((b1 >> 4) as i16),
+            i32::from((b2 >> 4) as i16), i32::from((b3 >> 4) as i16),
+        );
+        let (v0, v1, v2, v3) = (
+            i32::from(x0[32 + k]), i32::from(x1[32 + k]),
+            i32::from(x2[32 + k]), i32::from(x3[32 + k]),
+        );
+        a00 += o0 * v0; a01 += o0 * v1; a02 += o0 * v2; a03 += o0 * v3;
+        a10 += o1 * v0; a11 += o1 * v1; a12 += o1 * v2; a13 += o1 * v3;
+        a20 += o2 * v0; a21 += o2 * v1; a22 += o2 * v2; a23 += o2 * v3;
+        a30 += o3 * v0; a31 += o3 * v1; a32 += o3 * v2; a33 += o3 * v3;
+    }
+    [
+        [a00, a01, a02, a03],
+        [a10, a11, a12, a13],
+        [a20, a21, a22, a23],
+        [a30, a31, a32, a33],
+    ]
+}
+
+#[inline(always)]
+fn dot_u4_i16_4x1(
+    w0: &[u8; 32], w1: &[u8; 32], w2: &[u8; 32], w3: &[u8; 32], x0: &[i16; 64],
+) -> [i32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..32 {
+        let (b0, b1, b2, b3) = (w0[k], w1[k], w2[k], w3[k]);
+        let ue = i32::from(x0[k]);
+        a0 += i32::from((b0 & 15) as i16) * ue;
+        a1 += i32::from((b1 & 15) as i16) * ue;
+        a2 += i32::from((b2 & 15) as i16) * ue;
+        a3 += i32::from((b3 & 15) as i16) * ue;
+        let uo = i32::from(x0[32 + k]);
+        a0 += i32::from((b0 >> 4) as i16) * uo;
+        a1 += i32::from((b1 >> 4) as i16) * uo;
+        a2 += i32::from((b2 >> 4) as i16) * uo;
+        a3 += i32::from((b3 >> 4) as i16) * uo;
+    }
+    [a0, a1, a2, a3]
+}
+
+#[inline(always)]
+fn dot_u4_i16_1x4(
+    w0: &[u8; 32], x0: &[i16; 64], x1: &[i16; 64], x2: &[i16; 64], x3: &[i16; 64],
+) -> [i32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
+    for k in 0..32 {
+        let b0 = w0[k];
+        let e0 = i32::from((b0 & 15) as i16);
+        a0 += e0 * i32::from(x0[k]);
+        a1 += e0 * i32::from(x1[k]);
+        a2 += e0 * i32::from(x2[k]);
+        a3 += e0 * i32::from(x3[k]);
+        let o0 = i32::from((b0 >> 4) as i16);
+        a0 += o0 * i32::from(x0[32 + k]);
+        a1 += o0 * i32::from(x1[32 + k]);
+        a2 += o0 * i32::from(x2[32 + k]);
+        a3 += o0 * i32::from(x3[32 + k]);
+    }
+    [a0, a1, a2, a3]
 }
 
 #[inline]
@@ -460,6 +560,359 @@ fn quantized_i8_dot(data: &[u8], q: &QLinearInt8, row: usize, mi: usize, x: &Qua
         sum = fma_f32(dot_i8_i16(wg, xg) as f32, x.scales[mi * groups + g], sum);
     }
     sum * q.scales.get(data, row)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn q4_eval_4x4(
+    w4: &[[u8; 32]], ws4: &[[u8; 4]], wm4: &[[u8; 4]],
+    x4: &[[i16; 64]], xs4: &[f32], xm4: &[f32],
+    n_groups: usize, init: [f32; 4],
+) -> [[f32; 4]; 4] {
+    let ng4 = n_groups * 4;
+    if w4.len() < ng4 || ws4.len() < ng4 || wm4.len() < ng4 || x4.len() < ng4 || xs4.len() < ng4 || xm4.len() < ng4 {
+        return [[init[0]; 4], [init[1]; 4], [init[2]; 4], [init[3]; 4]];
+    }
+    let (w0, r1) = w4[..ng4].split_at(n_groups);
+    let (w1, r2) = r1.split_at(n_groups);
+    let (w2, w3) = r2.split_at(n_groups);
+    let (x0, rx1) = x4[..ng4].split_at(n_groups);
+    let (x1, rx2) = rx1.split_at(n_groups);
+    let (x2, x3) = rx2.split_at(n_groups);
+    let (ws0, rws1) = ws4[..ng4].split_at(n_groups);
+    let (ws1, rws2) = rws1.split_at(n_groups);
+    let (ws2, ws3) = rws2.split_at(n_groups);
+    let (wm0, rwm1) = wm4[..ng4].split_at(n_groups);
+    let (wm1, rwm2) = rwm1.split_at(n_groups);
+    let (wm2, wm3) = rwm2.split_at(n_groups);
+    let (xs0, rxs1) = xs4[..ng4].split_at(n_groups);
+    let (xs1, rxs2) = rxs1.split_at(n_groups);
+    let (xs2, xs3) = rxs2.split_at(n_groups);
+    let (xm0, rxm1) = xm4[..ng4].split_at(n_groups);
+    let (xm1, rxm2) = rxm1.split_at(n_groups);
+    let (xm2, xm3) = rxm2.split_at(n_groups);
+
+    let mut sums = [[init[0]; 4], [init[1]; 4], [init[2]; 4], [init[3]; 4]];
+    for g in 0..n_groups {
+        let dots = dot_u4_i16_4x4(&w0[g], &w1[g], &w2[g], &w3[g], &x0[g], &x1[g], &x2[g], &x3[g]);
+        let ws = [
+            f32::from_le_bytes(ws0[g]), f32::from_le_bytes(ws1[g]),
+            f32::from_le_bytes(ws2[g]), f32::from_le_bytes(ws3[g]),
+        ];
+        let wm = [
+            f32::from_le_bytes(wm0[g]), f32::from_le_bytes(wm1[g]),
+            f32::from_le_bytes(wm2[g]), f32::from_le_bytes(wm3[g]),
+        ];
+        let xs = [xs0[g], xs1[g], xs2[g], xs3[g]];
+        let xm = [xm0[g], xm1[g], xm2[g], xm3[g]];
+        for i in 0..4 {
+            let (s, mn) = (ws[i], wm[i]);
+            for c in 0..4 {
+                sums[i][c] += fma_f32(dots[i][c] as f32, s * xs[c], mn * xm[c]);
+            }
+        }
+    }
+    sums
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn q4_eval_4x1(
+    w4: &[[u8; 32]], ws4: &[[u8; 4]], wm4: &[[u8; 4]],
+    x0: &[[i16; 64]], xs0: &[f32], xm0: &[f32],
+    n_groups: usize, init: [f32; 4],
+) -> [f32; 4] {
+    let ng4 = n_groups * 4;
+    if w4.len() < ng4 || ws4.len() < ng4 || wm4.len() < ng4 || x0.len() < n_groups || xs0.len() < n_groups || xm0.len() < n_groups {
+        return init;
+    }
+    let (w0, r1) = w4[..ng4].split_at(n_groups);
+    let (w1, r2) = r1.split_at(n_groups);
+    let (w2, w3) = r2.split_at(n_groups);
+    let (ws0, rws1) = ws4[..ng4].split_at(n_groups);
+    let (ws1, rws2) = rws1.split_at(n_groups);
+    let (ws2, ws3) = rws2.split_at(n_groups);
+    let (wm0, rwm1) = wm4[..ng4].split_at(n_groups);
+    let (wm1, rwm2) = rwm1.split_at(n_groups);
+    let (wm2, wm3) = rwm2.split_at(n_groups);
+    let mut sums = init;
+    for g in 0..n_groups {
+        let dots = dot_u4_i16_4x1(&w0[g], &w1[g], &w2[g], &w3[g], &x0[g]);
+        let (xs, xsum) = (xs0[g], xm0[g]);
+        sums[0] += fma_f32(dots[0] as f32, f32::from_le_bytes(ws0[g]) * xs, f32::from_le_bytes(wm0[g]) * xsum);
+        sums[1] += fma_f32(dots[1] as f32, f32::from_le_bytes(ws1[g]) * xs, f32::from_le_bytes(wm1[g]) * xsum);
+        sums[2] += fma_f32(dots[2] as f32, f32::from_le_bytes(ws2[g]) * xs, f32::from_le_bytes(wm2[g]) * xsum);
+        sums[3] += fma_f32(dots[3] as f32, f32::from_le_bytes(ws3[g]) * xs, f32::from_le_bytes(wm3[g]) * xsum);
+    }
+    sums
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn q4_eval_1x4(
+    w0: &[[u8; 32]], ws0: &[[u8; 4]], wm0: &[[u8; 4]],
+    x4: &[[i16; 64]], xs4: &[f32], xm4: &[f32],
+    n_groups: usize, init: f32,
+) -> [f32; 4] {
+    let ng4 = n_groups * 4;
+    if w0.len() < n_groups || ws0.len() < n_groups || wm0.len() < n_groups || x4.len() < ng4 || xs4.len() < ng4 || xm4.len() < ng4 {
+        return [init; 4];
+    }
+    let (x0, rx1) = x4[..ng4].split_at(n_groups);
+    let (x1, rx2) = rx1.split_at(n_groups);
+    let (x2, x3) = rx2.split_at(n_groups);
+    let (xs0, rxs1) = xs4[..ng4].split_at(n_groups);
+    let (xs1, rxs2) = rxs1.split_at(n_groups);
+    let (xs2, xs3) = rxs2.split_at(n_groups);
+    let (xm0, rxm1) = xm4[..ng4].split_at(n_groups);
+    let (xm1, rxm2) = rxm1.split_at(n_groups);
+    let (xm2, xm3) = rxm2.split_at(n_groups);
+    let mut sums = [init; 4];
+    for g in 0..n_groups {
+        let dots = dot_u4_i16_1x4(&w0[g], &x0[g], &x1[g], &x2[g], &x3[g]);
+        let (ws, wm) = (f32::from_le_bytes(ws0[g]), f32::from_le_bytes(wm0[g]));
+        sums[0] += fma_f32(dots[0] as f32, ws * xs0[g], wm * xm0[g]);
+        sums[1] += fma_f32(dots[1] as f32, ws * xs1[g], wm * xm1[g]);
+        sums[2] += fma_f32(dots[2] as f32, ws * xs2[g], wm * xm2[g]);
+        sums[3] += fma_f32(dots[3] as f32, ws * xs3[g], wm * xm3[g]);
+    }
+    sums
+}
+
+#[inline]
+fn q4_eval_1x1(
+    w0: &[[u8; 32]], ws0: &[[u8; 4]], wm0: &[[u8; 4]],
+    x0: &[[i16; 64]], xs0: &[f32], xm0: &[f32],
+    init: f32,
+) -> f32 {
+    let n_groups = w0.len().min(ws0.len()).min(wm0.len())
+        .min(x0.len()).min(xs0.len()).min(xm0.len());
+    let mut sum = init;
+    for g in 0..n_groups {
+        let dot = dot_u4_i16(&w0[g], &x0[g]);
+        sum += fma_f32(dot as f32, f32::from_le_bytes(ws0[g]) * xs0[g], f32::from_le_bytes(wm0[g]) * xm0[g]);
+    }
+    sum
+}
+
+#[inline]
+fn q8_eval_4x4(
+    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
+    biases: [f32; 4],
+) -> [[f32; 4]; 4] {
+    let cols = q.cols;
+    let groups = cols.div_ceil(1024);
+    let mut sums = [[0.0f32; 4]; 4];
+    for g in 0..groups {
+        let start = g * 1024;
+        let end = (start + 1024).min(cols);
+        let dots = dot_i8_i16_4x4(
+            &w_all[r * cols + start..r * cols + end],
+            &w_all[(r + 1) * cols + start..(r + 1) * cols + end],
+            &w_all[(r + 2) * cols + start..(r + 2) * cols + end],
+            &w_all[(r + 3) * cols + start..(r + 3) * cols + end],
+            &x.values[m * cols + start..m * cols + end],
+            &x.values[(m + 1) * cols + start..(m + 1) * cols + end],
+            &x.values[(m + 2) * cols + start..(m + 2) * cols + end],
+            &x.values[(m + 3) * cols + start..(m + 3) * cols + end],
+        );
+        for c in 0..4 {
+            let xs = x.scales[(m + c) * groups + g];
+            for i in 0..4 {
+                sums[i][c] = fma_f32(dots[i][c] as f32, xs, sums[i][c]);
+            }
+        }
+    }
+    for i in 0..4 {
+        let ws = q.scales.get(data, r + i);
+        let b = biases[i];
+        for s in &mut sums[i] {
+            *s = fma_f32(*s, ws, b);
+        }
+    }
+    sums
+}
+
+#[inline]
+fn q8_eval_4x1(
+    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
+    biases: [f32; 4],
+) -> [f32; 4] {
+    let cols = q.cols;
+    let groups = cols.div_ceil(1024);
+    let mut sums = [0.0f32; 4];
+    for g in 0..groups {
+        let start = g * 1024;
+        let end = (start + 1024).min(cols);
+        let dots = dot_i8_i16_4x1(
+            &w_all[r * cols + start..r * cols + end],
+            &w_all[(r + 1) * cols + start..(r + 1) * cols + end],
+            &w_all[(r + 2) * cols + start..(r + 2) * cols + end],
+            &w_all[(r + 3) * cols + start..(r + 3) * cols + end],
+            &x.values[m * cols + start..m * cols + end],
+        );
+        let xs = x.scales[m * groups + g];
+        for i in 0..4 {
+            sums[i] = fma_f32(dots[i] as f32, xs, sums[i]);
+        }
+    }
+    for i in 0..4 {
+        sums[i] = fma_f32(sums[i], q.scales.get(data, r + i), biases[i]);
+    }
+    sums
+}
+
+#[inline]
+fn q8_eval_1x4(
+    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
+    bias: f32,
+) -> [f32; 4] {
+    let cols = q.cols;
+    let groups = cols.div_ceil(1024);
+    let mut sums = [0.0f32; 4];
+    for g in 0..groups {
+        let start = g * 1024;
+        let end = (start + 1024).min(cols);
+        let dots = dot_i8_i16_1x4(
+            &w_all[r * cols + start..r * cols + end],
+            &x.values[m * cols + start..m * cols + end],
+            &x.values[(m + 1) * cols + start..(m + 1) * cols + end],
+            &x.values[(m + 2) * cols + start..(m + 2) * cols + end],
+            &x.values[(m + 3) * cols + start..(m + 3) * cols + end],
+        );
+        for c in 0..4 {
+            sums[c] = fma_f32(dots[c] as f32, x.scales[(m + c) * groups + g], sums[c]);
+        }
+    }
+    let ws = q.scales.get(data, r);
+    for s in &mut sums {
+        *s = fma_f32(*s, ws, bias);
+    }
+    sums
+}
+
+/// Pure-integer `4 rows x 4 nodes` (`u4 x i16 -> i32`) register-tiled GEMM for `QLinearInt4G64`.
+#[allow(clippy::too_many_arguments)]
+fn q4_matmul_i32_tiled(
+    data: &[u8], q: &QLinearInt4G64, x: &QuantizedActivations, m_nodes: usize,
+    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
+) -> Option<()> {
+    let (rows, n_groups) = (q.rows, q.n_groups);
+    let ng4 = n_groups * 4;
+    let w_chunks = data[q.w_off..q.w_off + q.w_len].as_chunks::<32>().0;
+    let x_chunks = x.values[..m_nodes * q.cols].as_chunks::<64>().0;
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        let r0 = r * n_groups;
+        let w4 = &w_chunks[r0..r0 + ng4];
+        let ws4 = q.scales.le_chunks(data, r0, ng4);
+        let wm4 = q.mins.le_chunks(data, r0, ng4);
+        let mut m = 0usize;
+        while m + 4 <= m_nodes {
+            let m0 = m * n_groups;
+            let vals = q4_eval_4x4(
+                w4, ws4, wm4,
+                &x_chunks[m0..m0 + ng4], &x.scales[m0..m0 + ng4], &x.sums[m0..m0 + ng4],
+                n_groups, [0.0; 4],
+            );
+            store_4rows_slice(&vals[0], &vals[1], &vals[2], &vals[3], out, m, 4, rows, r, accumulate);
+            m += 4;
+        }
+        while m < m_nodes {
+            let m0 = m * n_groups;
+            let vals = q4_eval_4x1(
+                w4, ws4, wm4,
+                &x_chunks[m0..m0 + n_groups], &x.scales[m0..m0 + n_groups], &x.sums[m0..m0 + n_groups],
+                n_groups, [0.0; 4],
+            );
+            let dst = &mut out[m * rows + r..m * rows + r + 4];
+            if accumulate {
+                for i in 0..4 { dst[i] += vals[i]; }
+            } else {
+                dst.copy_from_slice(&vals);
+            }
+            m += 1;
+        }
+        r += 4;
+    }
+    while r < rows {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        let r0 = r * n_groups;
+        let (w0, ws0, wm0) = (
+            &w_chunks[r0..r0 + n_groups], q.scales.le_chunks(data, r0, n_groups), q.mins.le_chunks(data, r0, n_groups),
+        );
+        let mut m = 0usize;
+        while m + 4 <= m_nodes {
+            let m0 = m * n_groups;
+            let vals = q4_eval_1x4(
+                w0, ws0, wm0,
+                &x_chunks[m0..m0 + ng4], &x.scales[m0..m0 + ng4], &x.sums[m0..m0 + ng4],
+                n_groups, 0.0,
+            );
+            store_1row_slice(&vals, out, m, 4, rows, r, accumulate);
+            m += 4;
+        }
+        while m < m_nodes {
+            let m0 = m * n_groups;
+            let v = q4_eval_1x1(
+                w0, ws0, wm0, &x_chunks[m0..m0 + n_groups], &x.scales[m0..m0 + n_groups], &x.sums[m0..m0 + n_groups], 0.0,
+            );
+            let idx = m * rows + r;
+            if accumulate { out[idx] += v; } else { out[idx] = v; }
+            m += 1;
+        }
+        r += 1;
+    }
+    Some(())
+}
+
+/// Pure-integer `4 rows x 4 nodes` (`i8 x i16 -> i32`) register-tiled GEMM for `QLinearInt8` (`cols >= 512`).
+#[allow(clippy::too_many_arguments)]
+fn q8_matmul_i32_tiled(
+    data: &[u8], q: &QLinearInt8, x: &QuantizedActivations, m_nodes: usize,
+    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
+) -> Option<()> {
+    let rows = q.rows;
+    let w_all = &data[q.w_off..q.w_off + q.w_len];
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        let mut m = 0usize;
+        while m + 4 <= m_nodes {
+            let vals = q8_eval_4x4(data, q, w_all, r, m, x, [0.0; 4]);
+            store_4rows_slice(&vals[0], &vals[1], &vals[2], &vals[3], out, m, 4, rows, r, accumulate);
+            m += 4;
+        }
+        while m < m_nodes {
+            let vals = q8_eval_4x1(data, q, w_all, r, m, x, [0.0; 4]);
+            let dst = &mut out[m * rows + r..m * rows + r + 4];
+            if accumulate {
+                for i in 0..4 { dst[i] += vals[i]; }
+            } else {
+                dst.copy_from_slice(&vals);
+            }
+            m += 1;
+        }
+        r += 4;
+    }
+    while r < rows {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        let mut m = 0usize;
+        while m + 4 <= m_nodes {
+            let vals = q8_eval_1x4(data, q, w_all, r, m, x, 0.0);
+            store_1row_slice(&vals, out, m, 4, rows, r, accumulate);
+            m += 4;
+        }
+        while m < m_nodes {
+            let v = quantized_i8_dot(data, q, r, m, x);
+            let idx = m * rows + r;
+            if accumulate { out[idx] += v; } else { out[idx] = v; }
+            m += 1;
+        }
+        r += 1;
+    }
+    Some(())
 }
 
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
@@ -557,19 +1010,16 @@ impl NeuralScratch {
             grow(&mut self.tree_h, delta_cap * d_model, 0.0);
             grow(&mut self.work_a, delta_cap * work_dim, 0.0);
             grow(&mut self.work_b, delta_cap * work_dim, 0.0);
-            let use_int4 = (nn.arch_flags & FLAG_LAYER_INT4_G64) != 0;
-            if use_int4 || max_cols >= 512 {
-                let max_groups = max_cols.div_ceil(if use_int4 { 64 } else { 1024 });
+            let layers_int4 = (nn.arch_flags & FLAG_LAYER_INT4_G64) != 0;
+            let any_int4 = (nn.arch_flags & (FLAG_LAYER_INT4_G64 | FLAG_EMB_INT4_G64)) != 0;
+            if any_int4 || max_cols >= 512 {
+                let max_groups = max_cols.div_ceil(if any_int4 { 64 } else { 1024 });
                 grow(&mut self.quant.values, delta_cap * max_cols, 0);
                 grow(&mut self.quant.scales, delta_cap * max_groups, 0.0);
                 grow(&mut self.quant.sums, delta_cap * max_groups, 0.0);
-                if use_int4 {
-                    grow(&mut self.quant.panels, (delta_cap / 16) * max_cols, [0.0; 16]);
-                    grow(&mut self.quant.result, delta_cap * 4, 0.0);
-                }
             }
             // Integer-only models never materialize float weight or activation panels.
-            if !use_int4 && d_model.min(q_dim).min(d_ff) < 512 {
+            if !layers_int4 && d_model.min(q_dim).min(d_ff) < 512 {
                 grow(&mut self.x_pack_16, ((delta_cap / 16) + 1) * max_cols, [0.0; 16]);
                 grow(&mut self.x_pack_8, max_cols, [0.0; 8]);
                 grow(&mut self.x_pack_4, max_cols, [0.0; 4]);
@@ -596,12 +1046,11 @@ impl NeuralScratch {
             &mut self.work_a, &mut self.work_b,
             &mut self.tree_hf, &mut self.tree_log_z, &mut self.w_f32_buf,
             &mut self.logz_max, &mut self.logz_sum,
-            &mut self.quant.scales, &mut self.quant.sums, &mut self.quant.result,
+            &mut self.quant.scales, &mut self.quant.sums,
         ] {
             trim_vec(buf, IDLE_BUF_CAP_FLOATS);
         }
         trim_vec(&mut self.quant.values, IDLE_BUF_CAP_FLOATS * 2);
-        trim_vec(&mut self.quant.panels, IDLE_BUF_CAP_FLOATS / 16);
         trim_vec(&mut self.x_pack_16, IDLE_BUF_CAP_FLOATS / 16);
         trim_vec(&mut self.x_pack_8, IDLE_BUF_CAP_FLOATS / 8);
         trim_vec(&mut self.x_pack_4, IDLE_BUF_CAP_FLOATS / 4);
@@ -639,8 +1088,8 @@ pub struct TinyTransformerLm {
     regimes: [NeuralFusionParams; 3], arch_flags: u32, bos_id: u16, eos_id: u16,
     bos_first_tok_scale: f32, byte_to_id: [u16; 256], bpe_merges: OnceLock<Box<[u64]>>, merges_offset: usize, merges_count: usize,
     codepoint_map: OnceLock<CodepointMap>, vocab_offset: usize, vocab_end: usize,
-    cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinearInt8, layers: Vec<TransformerLayer>,
-    final_norm_w: FloatTable, lm_head: Option<QLinearInt8>, lm_bias: FloatTable,
+    cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinear, layers: Vec<TransformerLayer>,
+    final_norm_w: FloatTable, lm_head: Option<QLinear>, lm_bias: FloatTable,
     snlm_w_z: FloatTable, snlm_b_z: f32, exact_log_z: bool, override_mask: u8,
 }
 
@@ -710,6 +1159,52 @@ fn dequant_i8_row_to_f32(src: &[u8], scale: f32, dst: &mut [f32]) {
     for (d, &b) in dst.iter_mut().zip(src.iter()) {
         *d = (b as i8 as f32) * scale;
     }
+}
+
+#[inline(always)]
+fn dequant_i4_g64_row_to_f32(data: &[u8], q: &QLinearInt4G64, row: usize, dst: &mut [f32]) {
+    debug_assert_eq!(q.cols, dst.len());
+    let row_bytes = &data[q.w_off + row * (q.cols / 2)..q.w_off + (row + 1) * (q.cols / 2)];
+    for g in 0..q.n_groups {
+        let scale = q.scales.get(data, row * q.n_groups + g);
+        let min = q.mins.get(data, row * q.n_groups + g);
+        let wg: &[u8; 32] = row_bytes[g * 32..(g + 1) * 32].try_into().unwrap();
+        let dst_g: &mut [f32; 64] = (&mut dst[g * 64..(g + 1) * 64]).try_into().unwrap();
+        for j in 0..32 {
+            let b = wg[j];
+            dst_g[2 * j] = fma_f32(scale, f32::from(b & 0x0F), min);
+            dst_g[2 * j + 1] = fma_f32(scale, f32::from(b >> 4), min);
+        }
+    }
+}
+
+#[inline]
+fn dot_i4_g64_row_f32(data: &[u8], q: &QLinearInt4G64, row: usize, x: &[f32]) -> f32 {
+    debug_assert_eq!(q.cols, x.len());
+    let row_bytes = &data[q.w_off + row * (q.cols / 2)..q.w_off + (row + 1) * (q.cols / 2)];
+    let mut total = 0.0f32;
+    for g in 0..q.n_groups {
+        let scale = q.scales.get(data, row * q.n_groups + g);
+        let min = q.mins.get(data, row * q.n_groups + g);
+        let wg: &[u8; 32] = row_bytes[g * 32..(g + 1) * 32].try_into().unwrap();
+        let xg: &[f32; 64] = x[g * 64..(g + 1) * 64].try_into().unwrap();
+        let mut dot_a = [0.0f32; 4];
+        let mut sum_a = [0.0f32; 4];
+        for blk in 0..8 {
+            let b4 = blk * 4;
+            for j in 0..4 {
+                let b = wg[b4 + j];
+                let xe = xg[2 * (b4 + j)];
+                let xo = xg[2 * (b4 + j) + 1];
+                dot_a[j] = fma_f32(f32::from(b & 0x0F), xe, fma_f32(f32::from(b >> 4), xo, dot_a[j]));
+                sum_a[j] += xe + xo;
+            }
+        }
+        let dot_nib = (dot_a[0] + dot_a[1]) + (dot_a[2] + dot_a[3]);
+        let x_sum = (sum_a[0] + sum_a[1]) + (sum_a[2] + sum_a[3]);
+        total += fma_f32(dot_nib, scale, min * x_sum);
+    }
+    total
 }
 
 /// Monomorphized `4 rows x W cols` (`W in {16, 8, 4}`) FMA3/NEON microkernel.
@@ -940,32 +1435,10 @@ fn qlinear_matmul_batch_cancellable(
     if int4 || cols >= 512 {
         quant.prepare(m_nodes, cols, if int4 { 64 } else { 1024 }, if int4 { 32767.0 } else { 16383.0 }, int4,
             |m| &x_batch[m * cols..(m + 1) * cols], cancel)?;
-        if let QLinear::Int4G64(q4) = q {
-            if m_nodes >= 16 { return q4_matmul_tiled(data, q4, quant, m_nodes, out_batch, accumulate, cancel); }
-        }
-        for r in 0..rows {
-            if r % 4 == 0 && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            for m in 0..m_nodes {
-                let value = match q {
-                    QLinear::Int8(q) => quantized_i8_dot(data, q, r, m, quant),
-                    QLinear::Int4G64(q) => {
-                        let weights = &data[q.w_off..q.w_off + q.w_len];
-                        let mut sum = 0.0;
-                        for g in 0..q.n_groups {
-                            let off = r * (cols / 2) + g * 32;
-                            let xoff = m * cols + g * 64;
-                            let i = m * q.n_groups + g;
-                            let dot = dot_u4_i16(&weights[off..off + 32], &quant.values[xoff..xoff + 64]);
-                            let scale = q.scales.get(data, r * q.n_groups + g) * quant.scales[i];
-                            sum += fma_f32(dot as f32, scale, q.mins.get(data, r * q.n_groups + g) * quant.sums[i]);
-                        }
-                        sum
-                    }
-                };
-                if accumulate { out_batch[m * rows + r] += value; } else { out_batch[m * rows + r] = value; }
-            }
-        }
-        return Some(());
+        return match q {
+            QLinear::Int4G64(q4) => q4_matmul_i32_tiled(data, q4, quant, m_nodes, out_batch, accumulate, cancel),
+            QLinear::Int8(q8) => q8_matmul_i32_tiled(data, q8, quant, m_nodes, out_batch, accumulate, cancel),
+        };
     }
     let QLinear::Int8(q8) = q else { unreachable!("int4 uses integer GEMM") };
     pack_contiguous_panels(m_nodes, cols, x_pack_16, x_pack_8, x_pack_4, |m| &x_batch[m * cols..(m + 1) * cols]);
@@ -1202,6 +1675,9 @@ impl TinyTransformerLm {
                 let bos_scale = if raw_bs == 0.0 { 1.0 } else { raw_bs.clamp(0.0, 2.0) };
                 (hd, flags, m_off, m_bytes, m_count, b_id, e_id, bos_scale)
             } else {
+                if (rd_u32(d, 172) & FLAG_EMB_INT4_G64) != 0 {
+                    return Err("TGRNN01 does not support FLAG_EMB_INT4_G64".to_string());
+                }
                 if d_model % n_heads != 0 {
                     return Err("Invalid TGRNN01 d_model % n_heads != 0".to_string());
                 }
@@ -1222,6 +1698,7 @@ impl TinyTransformerLm {
         let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
         let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
         let use_int4_g64 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
+        let emb_int4_g64 = (arch_flags & FLAG_EMB_INT4_G64) != 0;
         let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
 
         let vb = &d[vocab_offset..vocab_end];
@@ -1275,7 +1752,7 @@ impl TinyTransformerLm {
         let mut wpos = weights_offset;
         let q_dim = n_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN q_dim overflow".to_string())?;
         let kv_dim = n_kv_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN kv_dim overflow".to_string())?;
-        let tok_emb = read_qlinear_int8(d, &mut wpos, weights_end, vocab_size, d_model, "tok_emb")?;
+        let tok_emb = read_layer_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, emb_int4_g64, "tok_emb")?;
 
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
@@ -1297,7 +1774,11 @@ impl TinyTransformerLm {
         }
 
         let final_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
-        let lm_head = if tied_lm_head { None } else { Some(read_qlinear_int8(d, &mut wpos, weights_end, vocab_size, d_model, "lm_head")?) };
+        let lm_head = if tied_lm_head {
+            None
+        } else {
+            Some(read_layer_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, emb_int4_g64, "lm_head")?)
+        };
         let lm_bias = if no_lm_bias { FloatTable::default() } else { read_float_table(d, &mut wpos, weights_end, vocab_size, "lm_bias")? };
         let snlm_w_z = read_float_table(d, &mut wpos, weights_end, d_model, "snlm_w_z")?;
         let snlm_b_z = read_float_table(d, &mut wpos, weights_end, 1, "snlm_b_z")?.get(d, 0);
@@ -1312,17 +1793,19 @@ impl TinyTransformerLm {
         // Owned inputs (including corruption tests) are fully validated. Mapped models
         // retain demand paging: loading validates structure without reading weight pages.
         if !data.is_mapped() {
-            let mut tables = vec![tok_emb.scales, final_norm_w, lm_bias, snlm_w_z];
-            if let Some(head) = &lm_head { tables.push(head.scales); }
+            let mut tables = vec![final_norm_w, lm_bias, snlm_w_z];
+            let push_ql_tables = |tables: &mut Vec<FloatTable>, q: &QLinear| match q {
+                QLinear::Int8(q) => tables.push(q.scales),
+                QLinear::Int4G64(q) => tables.extend([q.scales, q.mins]),
+            };
+            push_ql_tables(&mut tables, &tok_emb);
+            if let Some(head) = &lm_head { push_ql_tables(&mut tables, head); }
             for layer in &layers {
                 tables.extend([layer.attn_norm_w, layer.ffn_norm_w]);
                 tables.extend(layer.q_norm_w);
                 tables.extend(layer.k_norm_w);
                 for q in [&layer.w_q, &layer.w_k, &layer.w_v, &layer.w_o, &layer.w_gate, &layer.w_up, &layer.w_down] {
-                    match q {
-                        QLinear::Int8(q) => tables.push(q.scales),
-                        QLinear::Int4G64(q) => tables.extend([q.scales, q.mins]),
-                    }
+                    push_ql_tables(&mut tables, q);
                 }
             }
             if tables.iter().any(|t| t.iter(d).any(|v| !v.is_finite())) {
@@ -1586,25 +2069,28 @@ impl TinyTransformerLm {
     }
 
     #[inline]
-    fn lm_head_ref(&self) -> &QLinearInt8 { self.lm_head.as_ref().unwrap_or(&self.tok_emb) }
+    fn lm_head_ref(&self) -> &QLinear { self.lm_head.as_ref().unwrap_or(&self.tok_emb) }
 
     #[inline]
     fn raw_token_logit(&self, h_final: &[f32], next_token_id: u16) -> f32 {
         let id = (next_token_id as usize).min(self.vocab_size - 1);
-        let head = self.lm_head_ref();
-        let row = &self.data.as_slice()[head.w_off + id * self.d_model..head.w_off + (id + 1) * self.d_model];
-        let bias = if self.lm_bias.is_empty() { 0.0 } else { self.lm_bias.get(self.data.as_slice(), id) };
-        dot_i8_f32(row, h_final) * head.scales.get(self.data.as_slice(), id) + bias
+        let d = self.data.as_slice();
+        let bias = if self.lm_bias.is_empty() { 0.0 } else { self.lm_bias.get(d, id) };
+        let dot = match self.lm_head_ref() {
+            QLinear::Int8(head) => {
+                let row = &d[head.w_off + id * self.d_model..head.w_off + (id + 1) * self.d_model];
+                dot_i8_f32(row, h_final) * head.scales.get(d, id)
+            }
+            QLinear::Int4G64(head) => dot_i4_g64_row_f32(d, head, id, h_final),
+        };
+        dot + bias
     }
 
     fn compute_exact_log_z(&self, h_final: &[f32]) -> f32 {
-        let head = self.lm_head_ref();
-        let w_all = &self.data.as_slice()[head.w_off..head.w_off + head.w_len];
+        let d = self.data.as_slice();
         let (cols, has_bias) = (self.d_model, !self.lm_bias.is_empty());
         let (mut max_logit, mut sum_exp) = (f32::NEG_INFINITY, 0.0f64);
-        for (r, scale) in head.scales.iter(self.data.as_slice()).enumerate() {
-            let z = dot_i8_f32(&w_all[r * cols..(r + 1) * cols], h_final) * scale
-                + if has_bias { self.lm_bias.get(self.data.as_slice(), r) } else { 0.0 };
+        let mut push_logit = |z: f32| {
             if z > max_logit {
                 if max_logit.is_finite() {
                     sum_exp *= f64::from(max_logit - z).exp();
@@ -1613,6 +2099,23 @@ impl TinyTransformerLm {
                 sum_exp += 1.0;
             } else {
                 sum_exp += f64::from(z - max_logit).exp();
+            }
+        };
+        match self.lm_head_ref() {
+            QLinear::Int8(head) => {
+                let w_all = &d[head.w_off..head.w_off + head.w_len];
+                for (r, scale) in head.scales.iter(d).enumerate() {
+                    let z = dot_i8_f32(&w_all[r * cols..(r + 1) * cols], h_final) * scale
+                        + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
+                    push_logit(z);
+                }
+            }
+            QLinear::Int4G64(head) => {
+                for r in 0..head.rows {
+                    let z = dot_i4_g64_row_f32(d, head, r, h_final)
+                        + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
+                    push_logit(z);
+                }
             }
         }
         max_logit + (sum_exp.ln() as f32)
@@ -1627,39 +2130,169 @@ impl TinyTransformerLm {
         if m_scored == 0 {
             return Some(());
         }
+        let d = self.data.as_slice();
         let head = self.lm_head_ref();
-        let w_all = &self.data.as_slice()[head.w_off..head.w_off + head.w_len];
         let (cols, vocab_size, has_bias) = (self.d_model, self.vocab_size, !self.lm_bias.is_empty());
+        let is_int4 = matches!(head, QLinear::Int4G64(_));
 
-        if cols >= 512 {
-            scratch.quant.prepare(m_scored, cols, 1024, 16383.0, false, |m| {
-                let nid = scratch.scored_nids[m];
-                &scratch.tree_hf[nid * cols..(nid + 1) * cols]
-            }, cancel)?;
-            grow(&mut scratch.logz_max, m_scored, f32::NEG_INFINITY);
+        if is_int4 || cols >= 512 {
+            scratch.quant.prepare(
+                m_scored,
+                cols,
+                if is_int4 { 64 } else { 1024 },
+                if is_int4 { 32767.0 } else { 16383.0 },
+                is_int4,
+                |m| {
+                    let nid = scratch.scored_nids[m];
+                    &scratch.tree_hf[nid * cols..(nid + 1) * cols]
+                },
+                cancel,
+            )?;
+            grow(&mut scratch.logz_max, m_scored, -1e30);
             grow(&mut scratch.logz_sum, m_scored, 0.0);
-            scratch.logz_max[..m_scored].fill(f32::NEG_INFINITY);
+            scratch.logz_max[..m_scored].fill(-1e30);
             scratch.logz_sum[..m_scored].fill(0.0);
-            for r in 0..vocab_size {
-                if r % 4 == 0 && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                let bias = if has_bias { self.lm_bias.get(self.data.as_slice(), r) } else { 0.0 };
-                for m in 0..m_scored {
-                    let z = quantized_i8_dot(self.data.as_slice(), head, r, m, &scratch.quant) + bias;
-                    let max = &mut scratch.logz_max[m];
-                    let sum = &mut scratch.logz_sum[m];
-                    if z > *max {
-                        *sum = *sum * fast_exp_neg_f32(*max - z) + 1.0;
-                        *max = z;
-                    } else {
-                        *sum += fast_exp_neg_f32(z - *max);
+
+            match head {
+                QLinear::Int8(q8) => {
+                    let w_all = &d[q8.w_off..q8.w_off + q8.w_len];
+                    let mut r = 0usize;
+                    while r + 4 <= vocab_size {
+                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                        let biases: [f32; 4] = std::array::from_fn(|i| {
+                            if has_bias { self.lm_bias.get(d, r + i) } else { 0.0 }
+                        });
+                        let mut m = 0usize;
+                        while m + 4 <= m_scored {
+                            let vals = q8_eval_4x4(d, q8, w_all, r, m, &scratch.quant, biases);
+                            update_online_lse_4_slice(
+                                &vals[0], &vals[1], &vals[2], &vals[3],
+                                &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
+                            );
+                            m += 4;
+                        }
+                        while m < m_scored {
+                            let vals = q8_eval_4x1(d, q8, w_all, r, m, &scratch.quant, biases);
+                            update_online_lse_4_slice(
+                                &[vals[0]], &[vals[1]], &[vals[2]], &[vals[3]],
+                                &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
+                            );
+                            m += 1;
+                        }
+                        r += 4;
+                    }
+                    while r < vocab_size {
+                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                        let bias = if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
+                        let mut m = 0usize;
+                        while m + 4 <= m_scored {
+                            let vals = q8_eval_1x4(d, q8, w_all, r, m, &scratch.quant, bias);
+                            update_online_lse_1_slice(
+                                &vals, &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
+                            );
+                            m += 4;
+                        }
+                        while m < m_scored {
+                            let z = quantized_i8_dot(d, q8, r, m, &scratch.quant) + bias;
+                            update_online_lse_1_slice(
+                                &[z], &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
+                            );
+                            m += 1;
+                        }
+                        r += 1;
+                    }
+                }
+                QLinear::Int4G64(q4) => {
+                    let (n_groups, ng4) = (q4.n_groups, q4.n_groups * 4);
+                    let w_chunks = d[q4.w_off..q4.w_off + q4.w_len].as_chunks::<32>().0;
+                    let x_chunks = scratch.quant.values[..m_scored * cols].as_chunks::<64>().0;
+                    let mut r = 0usize;
+                    while r + 4 <= vocab_size {
+                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                        let biases: [f32; 4] = std::array::from_fn(|i| {
+                            if has_bias { self.lm_bias.get(d, r + i) } else { 0.0 }
+                        });
+                        let r0 = r * n_groups;
+                        let w4 = &w_chunks[r0..r0 + ng4];
+                        let ws4 = q4.scales.le_chunks(d, r0, ng4);
+                        let wm4 = q4.mins.le_chunks(d, r0, ng4);
+                        let mut m = 0usize;
+                        while m + 4 <= m_scored {
+                            let m0 = m * n_groups;
+                            let vals = q4_eval_4x4(
+                                w4, ws4, wm4,
+                                &x_chunks[m0..m0 + ng4],
+                                &scratch.quant.scales[m0..m0 + ng4], &scratch.quant.sums[m0..m0 + ng4],
+                                n_groups, biases,
+                            );
+                            update_online_lse_4_slice(
+                                &vals[0], &vals[1], &vals[2], &vals[3],
+                                &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
+                            );
+                            m += 4;
+                        }
+                        while m < m_scored {
+                            let m0 = m * n_groups;
+                            let vals = q4_eval_4x1(
+                                w4, ws4, wm4,
+                                &x_chunks[m0..m0 + n_groups],
+                                &scratch.quant.scales[m0..m0 + n_groups], &scratch.quant.sums[m0..m0 + n_groups],
+                                n_groups, biases,
+                            );
+                            update_online_lse_4_slice(
+                                &[vals[0]], &[vals[1]], &[vals[2]], &[vals[3]],
+                                &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
+                            );
+                            m += 1;
+                        }
+                        r += 4;
+                    }
+                    while r < vocab_size {
+                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                        let bias = if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
+                        let r0 = r * n_groups;
+                        let (w0, ws0, wm0) = (
+                            &w_chunks[r0..r0 + n_groups], q4.scales.le_chunks(d, r0, n_groups), q4.mins.le_chunks(d, r0, n_groups),
+                        );
+                        let mut m = 0usize;
+                        while m + 4 <= m_scored {
+                            let m0 = m * n_groups;
+                            let vals = q4_eval_1x4(
+                                w0, ws0, wm0,
+                                &x_chunks[m0..m0 + ng4],
+                                &scratch.quant.scales[m0..m0 + ng4], &scratch.quant.sums[m0..m0 + ng4],
+                                n_groups, bias,
+                            );
+                            update_online_lse_1_slice(
+                                &vals, &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
+                            );
+                            m += 4;
+                        }
+                        while m < m_scored {
+                            let m0 = m * n_groups;
+                            let z = q4_eval_1x1(
+                                w0, ws0, wm0, &x_chunks[m0..m0 + n_groups],
+                                &scratch.quant.scales[m0..m0 + n_groups], &scratch.quant.sums[m0..m0 + n_groups],
+                                bias,
+                            );
+                            update_online_lse_1_slice(
+                                &[z], &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
+                            );
+                            m += 1;
+                        }
+                        r += 1;
                     }
                 }
             }
+
             for (m, &nid) in scratch.scored_nids.iter().enumerate() {
                 scratch.tree_log_z[nid] = scratch.logz_max[m] + scratch.logz_sum[m].ln();
             }
             return Some(());
         }
+
+        let QLinear::Int8(head) = head else { unreachable!("Int4G64 uses integer Exact-Z") };
+        let w_all = &d[head.w_off..head.w_off + head.w_len];
 
         let m_pad16 = m_scored.div_ceil(16) * 16;
         grow(&mut scratch.x_pack_16, ((m_scored / 16) + 1) * cols, [0.0; 16]);
@@ -1761,12 +2394,14 @@ impl TinyTransformerLm {
                 if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
                 let m = reuse_nodes + dm;
                 let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
-                let emb_row = &d[self.tok_emb.w_off + tid * d_model..self.tok_emb.w_off + (tid + 1) * d_model];
-                dequant_i8_row_to_f32(
-                    emb_row,
-                    self.tok_emb.scales.get(d, tid),
-                    &mut scratch.tree_x[dm * d_model..(dm + 1) * d_model],
-                );
+                let dst = &mut scratch.tree_x[dm * d_model..(dm + 1) * d_model];
+                match &self.tok_emb {
+                    QLinear::Int8(q8) => {
+                        let emb_row = &d[q8.w_off + tid * d_model..q8.w_off + (tid + 1) * d_model];
+                        dequant_i8_row_to_f32(emb_row, q8.scales.get(d, tid), dst);
+                    }
+                    QLinear::Int4G64(q4) => dequant_i4_g64_row_to_f32(d, q4, tid, dst),
+                }
             }
 
             let mut anc_buf = [0usize; 512];
@@ -2181,11 +2816,16 @@ pub(crate) mod test_helpers {
         push_align4(buf);
         let weights_offset = buf.len() as u64;
         let use_int4 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
+        let emb_int4 = (arch_flags & FLAG_EMB_INT4_G64) != 0;
         let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
         let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
         let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
 
-        push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
+        if emb_int4 {
+            push_i4_mat(buf, &mut seed, vocab_size, d_model, 0.02);
+        } else {
+            push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
+        }
         let push_l = |out: &mut Vec<u8>, s: &mut u64, r: usize, c: usize| {
             if use_int4 { push_i4_mat(out, s, r, c, 0.015); } else { push_i8_mat(out, s, r, c, 0.015, zero_body); }
         };
@@ -2208,7 +2848,11 @@ pub(crate) mod test_helpers {
         }
         push_f32_vec(buf, &vec![1.0; d_model]);
         if !tied_lm_head {
-            push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
+            if emb_int4 {
+                push_i4_mat(buf, &mut seed, vocab_size, d_model, 0.02);
+            } else {
+                push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
+            }
         }
         if !no_lm_bias {
             let mut lm_bias = vec![lm_bias_default; vocab_size];
@@ -2701,7 +3345,7 @@ mod tests {
         assert_eq!((nn.d_model, nn.n_heads, nn.n_kv_heads, nn.head_dim, nn.is_bpe()), (64, 2, 1, 64, true));
 
         let mut bad_flags = bytes;
-        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 6)).to_le_bytes());
+        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 7)).to_le_bytes());
         assert!(TinyTransformerLm::from_bytes(bad_flags).is_err());
 
         let QLinear::Int4G64(ref q4) = nn.layers[0].w_q else { panic!("expected QLinear::Int4G64") };
@@ -3099,6 +3743,186 @@ mod tests {
         sc.clear_and_shrink();
         assert_eq!(sc.kv_trie.nodes.capacity(), 0);
         assert_eq!(sc.kv_trie.k_arena.capacity(), 0);
+    }
+
+    #[test]
+    fn test_4x4_i32_tiled_gemm_parity_non_mult4_rows_and_accumulate() {
+        let mut buf = Vec::new();
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut mats: Vec<(&str, QLinear, usize, usize)> = Vec::new();
+        for &(rows, cols) in &[(6usize, 64usize), (10, 128), (6, 512), (10, 1536)] {
+            test_helpers::push_align4(&mut buf);
+            let start = buf.len();
+            test_helpers::push_i4_mat(&mut buf, &mut seed, rows, cols, 0.015);
+            let mut pos = start;
+            let q4 = read_qlinear_int4_g64(&buf, &mut pos, buf.len(), rows, cols, "test_i4").unwrap();
+            mats.push(("Int4G64", QLinear::Int4G64(q4), rows, cols));
+        }
+        for &(rows, cols) in &[(6usize, 512usize), (10, 1024), (6, 1536)] {
+            test_helpers::push_align4(&mut buf);
+            let start = buf.len();
+            test_helpers::push_i8_mat(&mut buf, &mut seed, rows, cols, 0.001, false);
+            let mut pos = start;
+            let q8 = read_qlinear_int8(&buf, &mut pos, buf.len(), rows, cols, "test_i8").unwrap();
+            mats.push(("Int8", QLinear::Int8(q8), rows, cols));
+        }
+
+        let (mut p16, mut p8, mut p4, mut w_buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (label, q_mat, rows, cols) in &mats {
+            let (rows, cols) = (*rows, *cols);
+            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 15, 16, 19, 33] {
+                let x_batch: Vec<f32> = (0..m_nodes * cols)
+                    .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.015)
+                    .collect();
+                for accumulate in [false, true] {
+                    let init_val = if accumulate { 1.25f32 } else { -99.0f32 };
+                    let mut out_batch = vec![init_val; m_nodes * rows];
+                    qlinear_matmul_batch(
+                        &buf, q_mat, &x_batch, m_nodes, &mut out_batch, accumulate,
+                        &mut p16, &mut p8, &mut p4, &mut w_buf,
+                    );
+                    let mut max_ref_diff = 0.0f32;
+                    for m in 0..m_nodes {
+                        let x_m = &x_batch[m * cols..(m + 1) * cols];
+                        let mut single = vec![init_val; rows];
+                        qlinear_matmul_batch(
+                            &buf, q_mat, x_m, 1, &mut single, accumulate,
+                            &mut p16, &mut p8, &mut p4, &mut w_buf,
+                        );
+                        for r in 0..rows {
+                            let got = out_batch[m * rows + r];
+                            assert_eq!(
+                                got.to_bits(), single[r].to_bits(),
+                                "{label} ({rows}x{cols}) m_nodes={m_nodes} acc={accumulate} (m={m}, r={r}) batch!=single"
+                            );
+                            let expected = ref_qlinear_row_dot(&buf, q_mat, r, x_m)
+                                + if accumulate { init_val } else { 0.0 };
+                            max_ref_diff = max_ref_diff.max((got - expected).abs());
+                        }
+                    }
+                    assert!(
+                        max_ref_diff < 1e-4,
+                        "{label} ({rows}x{cols}) m_nodes={m_nodes} acc={accumulate} max_ref_diff={max_ref_diff}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flag_emb_int4_g64_roundtrip_tied_untied_exact_z_and_corruption() {
+        let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
+        // vocab_size = 258 + 5 = 263 (non-multiple-of-4 vocab rows to exercise tail loops!)
+        let base_flags = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_EMB_INT4_G64;
+        let cases = [
+            ("tied_snlm_d64", 64usize, 2, 1, 32, 128, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS),
+            ("tied_exactz_d64", 64, 2, 1, 32, 128, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z),
+            ("untied_snlm_d64", 64, 2, 1, 32, 128, base_flags),
+            ("untied_exactz_d64", 64, 2, 1, 32, 128, base_flags | FLAG_EXACT_LOG_Z),
+            ("tied_exactz_d512", 512, 8, 4, 64, 512, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z),
+        ];
+
+        let cands = ["我们", "我", "我们abc", "我abc", "abc我们", "xyz", "123", "我们123", "我123"];
+        for (label, d_model, n_heads, n_kv_heads, hd, d_ff, flags) in cases {
+            let bytes = build_synthetic_tgrnn02(d_model, 1, n_heads, n_kv_heads, hd, d_ff, flags, 0.0, &extra_tokens, &merges);
+            let nn = TinyTransformerLm::from_bytes(bytes.clone()).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(matches!(nn.tok_emb, QLinear::Int4G64(_)), "{label}: tok_emb must be Int4G64");
+            if (flags & FLAG_TIED_LM_HEAD) != 0 {
+                assert!(nn.lm_head.is_none(), "{label}: tied lm_head must be None");
+            } else {
+                assert!(matches!(nn.lm_head, Some(QLinear::Int4G64(_))), "{label}: untied lm_head must be Int4G64");
+            }
+            assert_eq!(nn.exact_log_z(), (flags & FLAG_EXACT_LOG_Z) != 0);
+
+            // Verify exact nibble dequantization convention (`min + scale * nibble`, even=lo, odd=hi) on tok_emb.
+            if let QLinear::Int4G64(ref emb) = nn.tok_emb {
+                let d = nn.data.as_slice();
+                let mut got_row = vec![0.0f32; d_model];
+                dequant_i4_g64_row_to_f32(d, emb, 262, &mut got_row);
+                let row_off = emb.w_off + 262 * (d_model / 2);
+                for g in 0..emb.n_groups {
+                    let s = emb.scales.get(d, 262 * emb.n_groups + g);
+                    let m = emb.mins.get(d, 262 * emb.n_groups + g);
+                    for j in 0..32 {
+                        let b = d[row_off + g * 32 + j];
+                        let exp_even = m + s * f32::from(b & 0x0F);
+                        let exp_odd = m + s * f32::from(b >> 4);
+                        assert!((got_row[g * 64 + 2 * j] - exp_even).abs() < 1e-6);
+                        assert!((got_row[g * 64 + 2 * j + 1] - exp_odd).abs() < 1e-6);
+                    }
+                }
+            }
+
+            // Verify raw_token_logit matches ref_qlinear_row_dot + lm_bias.
+            let h0 = single_node_h_final(&nn, nn.bos_id());
+            for tid in [0u16, 1, 65, 256, 257, 262] {
+                let got_logit = nn.raw_token_logit(&h0, tid);
+                let bias = if nn.lm_bias.is_empty() { 0.0 } else { nn.lm_bias.get(nn.data.as_slice(), usize::from(tid)) };
+                let exp_logit = ref_qlinear_row_dot(nn.data.as_slice(), nn.lm_head_ref(), usize::from(tid), &h0) + bias;
+                assert!((got_logit - exp_logit).abs() < 1e-4, "{label} tid={tid}: got={got_logit}, exp={exp_logit}");
+            }
+
+            // Verify Exact-Z probability normalization & batched Exact-Z parity against scalar compute_exact_log_z.
+            let mut z_slot = f32::NAN;
+            let prob_sum: f64 = (0..(nn.vocab_size as u16))
+                .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_slot, true).exp())
+                .sum();
+            assert!((prob_sum - 1.0).abs() < 1e-4, "{label}: prob_sum={prob_sum}");
+
+            let mut sc = NeuralScratch::new();
+            let batch = nn.score_candidates_shared_prefix_cancellable("我们", &cands, true, &mut sc, None).unwrap();
+            if nn.exact_log_z() {
+                let max_z_diff = sc.scored_nids.iter().fold(0.0f32, |acc, &nid| {
+                    let ref_z = nn.compute_exact_log_z(&sc.tree_hf[nid * d_model..(nid + 1) * d_model]);
+                    acc.max((sc.tree_log_z[nid] - ref_z).abs())
+                });
+                let z_tol = if d_model >= 512 { 5e-4 } else { 1e-4 };
+                assert!(max_z_diff < z_tol, "{label}: max_z_diff={max_z_diff} >= {z_tol}");
+            }
+            for (i, &cand) in cands.iter().enumerate() {
+                let solo = score_one(&nn, "我们", cand, true);
+                assert!(solo.0.is_finite() && solo.1.is_finite());
+                assert!((batch[i].0 - solo.0).abs() < 1e-5 && (batch[i].1 - solo.1).abs() < 1e-5, "{label} cand={cand}");
+            }
+
+            // Verify truncated file rejected.
+            let mut trunc = bytes;
+            trunc.pop();
+            assert!(TinyTransformerLm::from_bytes(trunc).is_err(), "{label}: truncated must fail");
+        }
+
+        // Corruption checks: NaN in tok_emb.scales, tok_emb.mins, and untied lm_head.scales / lm_head.mins.
+        let untied_bytes = build_synthetic_tgrnn02(64, 1, 2, 1, 32, 128, base_flags, 0.0, &extra_tokens, &merges);
+        let nn_ref = TinyTransformerLm::from_bytes(untied_bytes.clone()).unwrap();
+        let (emb_scales_off, emb_mins_off) = match &nn_ref.tok_emb {
+            QLinear::Int4G64(q) => (q.scales.off, q.mins.off),
+            _ => unreachable!(),
+        };
+        let (head_scales_off, head_mins_off) = match nn_ref.lm_head.as_ref().unwrap() {
+            QLinear::Int4G64(q) => (q.scales.off, q.mins.off),
+            _ => unreachable!(),
+        };
+        for (tag, off) in [
+            ("tok_emb.scales", emb_scales_off),
+            ("tok_emb.mins", emb_mins_off),
+            ("lm_head.scales", head_scales_off),
+            ("lm_head.mins", head_mins_off),
+        ] {
+            let mut bad = untied_bytes.clone();
+            bad[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "NaN in {tag} must be rejected");
+        }
+
+        // Non-multiple-of-64 d_model rejected under FLAG_EMB_INT4_G64.
+        let mut bad_dim = untied_bytes;
+        bad_dim[28..32].copy_from_slice(&80u32.to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(bad_dim).is_err(), "d_model=80 must fail FLAG_EMB_INT4_G64");
+
+        // TGRNN01 (v1) must reject FLAG_EMB_INT4_G64 in header offset 172.
+        let mut v1_with_flag = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我', '们'], &[], false);
+        v1_with_flag[172..176].copy_from_slice(&FLAG_EMB_INT4_G64.to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(v1_with_flag).is_err(), "v1 must reject FLAG_EMB_INT4_G64");
     }
 
     #[test]
