@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+use crate::compiled::{Fixed, Table};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -15,7 +17,18 @@ struct TrieNode {
     subtree_words: u32,
 }
 
+const LEXICON_BLOCK: usize = 8;
+type LexiconBlock = OnceLock<Vec<Option<EnEntry>>>;
+
+struct MappedLexicon {
+    entries: Table,
+    strings: Table,
+    prefix2: OnceLock<Box<[u32; 677]>>,
+    blocks: OnceLock<Box<[LexiconBlock]>>,
+}
+
 pub struct EnglishLexicon {
+    mapped: Option<MappedLexicon>,
     pub(crate) entries: Vec<EnEntry>,
     exact_map: HashMap<String, u32>,
     trie: Vec<TrieNode>,
@@ -124,13 +137,14 @@ impl EnglishLexicon {
                 trie[node].entry_idx = Some(idx as u32);
             }
         }
-        Self { entries, exact_map, trie }
+        Self { mapped: None, entries, exact_map, trie }
     }
 
     pub fn word_count(&self) -> usize {
-        self.entries.len()
+        self.mapped.as_ref().map_or(self.entries.len(), |m| m.entries.count)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_entries(entries: Vec<EnEntry>) -> Self {
         let exact_map = entries
             .iter()
@@ -140,11 +154,82 @@ impl EnglishLexicon {
         Self::build_indices(entries, exact_map)
     }
 
+    pub(crate) fn from_mapped(entries: Table, strings: Table, validate: bool) -> Result<Self, String> {
+        let mapped = MappedLexicon {
+            entries,
+            strings,
+            prefix2: OnceLock::new(),
+            blocks: OnceLock::new(),
+        };
+        if validate {
+            let mut previous = None;
+            for i in 0..mapped.entries.count {
+                let key = mapped.key(i).ok_or("Invalid compiled English key")?;
+                if previous.is_some_and(|p| p >= key) || mapped.entry(i).is_none() { return Err("Invalid compiled English entry".into()); }
+                previous = Some(key);
+            }
+        }
+        Ok(Self { mapped: Some(mapped), entries: Vec::new(), exact_map: HashMap::new(), trie: Vec::new() })
+    }
+
+    pub(crate) fn encode_tables(&self, data: &mut Vec<u8>, sections: &mut Vec<(usize,usize,usize)>) {
+        if let Some(m) = &self.mapped {
+            for t in [&m.entries, &m.strings] {
+                sections.push((data.len(), t.count, t.stride));
+                data.extend_from_slice(&t.bytes[t.offset..t.offset + t.count * t.stride]);
+            }
+            return;
+        }
+        let mut entries: Vec<_> = self.entries.iter().collect(); entries.sort_unstable_by_key(|e| &e.lower);
+        let mut strings = Vec::new();
+        sections.push((data.len(), entries.len(), 25));
+        for e in entries {
+            for value in [&e.lower, &e.surface] {
+                (strings.len() as u32).write(data); (value.len() as u32).write(data); strings.extend_from_slice(value.as_bytes());
+            }
+            e.log_prob.write(data); data.push(u8::from(e.is_tech));
+        }
+        sections.push((data.len(), strings.len(), 1)); data.extend_from_slice(&strings);
+    }
+
+    #[inline]
     pub fn exact(&self, lower: &str) -> Option<&EnEntry> {
+        if let Some(m) = &self.mapped {
+            let target = lower.as_bytes();
+            let (lo, hi) = m.search_bounds(target);
+            if lo >= hi { return None; }
+            let index = m.lower_bound_in_range(target, lo, hi);
+            if m.key_bytes(index)? != target { return None; }
+            let blocks = m.blocks.get_or_init(|| {
+                (0..m.entries.count.div_ceil(LEXICON_BLOCK))
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            let block = index / LEXICON_BLOCK;
+            return blocks[block].get_or_init(|| {
+                (block * LEXICON_BLOCK..((block + 1) * LEXICON_BLOCK).min(m.entries.count))
+                    .map(|i| m.entry(i))
+                    .collect()
+            }).get(index % LEXICON_BLOCK).and_then(Option::as_ref);
+        }
         self.exact_map.get(lower).map(|&idx| &self.entries[idx as usize])
     }
 
+    #[inline]
     pub fn has_prefix(&self, lower_prefix: &str) -> bool {
+        if let Some(m) = &self.mapped {
+            let target = lower_prefix.as_bytes();
+            if !target.iter().all(|b| b.is_ascii_lowercase()) { return false; }
+            let (lo, hi) = m.search_bounds(target);
+            if lo >= hi { return false; }
+            let mut index = m.lower_bound_in_range(target, lo, hi);
+            while let Some(key) = m.key_bytes(index).filter(|key| key.starts_with(target)) {
+                if key.iter().all(|b| b.is_ascii_lowercase()) { return true; }
+                index += 1;
+            }
+            return false;
+        }
         let mut node = 0usize;
         for b in lower_prefix.bytes() {
             if !b.is_ascii_lowercase() {
@@ -168,4 +253,63 @@ pub fn resolve_cap_surface(typed: &str, lex_entry: Option<&EnEntry>) -> String {
         }
     }
     typed.to_string()
+}
+
+impl MappedLexicon {
+    #[inline]
+    fn bytes_at(&self, row: &[u8], offset: usize) -> Option<&[u8]> {
+        let start = u32::read(row.get(offset..)?)? as usize;
+        let len = u32::read(row.get(offset + 4..)?)? as usize;
+        if start.checked_add(len)? > self.strings.count { return None; }
+        self.strings.bytes.get(self.strings.offset + start..self.strings.offset + start + len)
+    }
+    #[inline]
+    fn string(&self, row: &[u8], offset: usize) -> Option<&str> {
+        std::str::from_utf8(self.bytes_at(row, offset)?).ok()
+    }
+    #[inline]
+    fn key_bytes(&self, i: usize) -> Option<&[u8]> { self.bytes_at(self.entries.row(i)?, 0) }
+    fn key(&self, i: usize) -> Option<&str> { self.string(self.entries.row(i)?, 0) }
+    fn build_prefix2(&self) -> Box<[u32; 677]> {
+        let mut starts = Box::new([0u32; 677]);
+        let mut lo = self.lower_bound_in_range(b"aa", 0, self.entries.count);
+        for b0 in 0u8..26 {
+            for b1 in 0u8..26 {
+                let target = [b'a' + b0, b'a' + b1];
+                let mut step = 1usize;
+                let mut hi = lo;
+                while hi < self.entries.count && self.key_bytes(hi).is_some_and(|k| k < target.as_slice()) {
+                    lo = hi + 1;
+                    hi = lo.saturating_add(step).min(self.entries.count);
+                    step <<= 1;
+                }
+                lo = self.lower_bound_in_range(&target, lo, hi);
+                starts[b0 as usize * 26 + b1 as usize] = lo as u32;
+            }
+        }
+        starts[676] = self.lower_bound_in_range(b"{", lo, self.entries.count) as u32;
+        starts
+    }
+    #[inline]
+    fn search_bounds(&self, target: &[u8]) -> (usize, usize) {
+        if target.len() >= 2 && target[0].is_ascii_lowercase() && target[1].is_ascii_lowercase() {
+            let starts = self.prefix2.get_or_init(|| self.build_prefix2());
+            let idx = (target[0] - b'a') as usize * 26 + (target[1] - b'a') as usize;
+            return (starts[idx] as usize, starts[idx + 1] as usize);
+        }
+        (0, self.entries.count)
+    }
+    #[inline]
+    fn lower_bound_in_range(&self, target: &[u8], mut lo: usize, mut hi: usize) -> usize {
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key_bytes(mid).is_some_and(|key| key < target) { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+    fn entry(&self, i: usize) -> Option<EnEntry> {
+        let row = self.entries.row(i)?;
+        Some(EnEntry { lower: self.string(row, 0)?.to_string(), surface: self.string(row, 8)?.to_string(),
+            log_prob: f64::read(row.get(16..)?)?, is_tech: *row.get(24)? != 0 })
+    }
 }

@@ -86,7 +86,7 @@ enum FivegramBackend {
 
 struct ParsedVocab {
     bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>, ext_cp2id: HashMap<u32, u16>,
-    freq_rank: HashMap<u32, usize>, unigram_log10: Vec<f64>,
+    bmp_freq_rank: Box<[u16; BMP_TABLE_LEN]>, ext_freq_rank: HashMap<u32, u32>, unigram_log10: Vec<f64>,
 }
 
 #[inline]
@@ -185,8 +185,21 @@ fn parse_vocab_section(vb: &[u8], vocab_count: usize, qbytes: usize, unknown_id:
 
     let mut order: Vec<usize> = (0..vocab_count).collect();
     order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
-    let freq_rank = order.iter().enumerate().filter_map(|(r, &id)| id2cp[id].map(|cp| (cp, r + 1))).collect();
-    Ok(ParsedVocab { bmp_cp2id, ext_cp2id, freq_rank, unigram_log10 })
+    let mut bmp_freq_rank: Box<[u16; BMP_TABLE_LEN]> = vec![u16::MAX; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
+    let mut ext_freq_rank = HashMap::new();
+    for (rank, &id) in order.iter().enumerate() {
+        if let Some(cp) = id2cp[id] {
+            if cp < BMP_TABLE_LEN as u32 {
+                bmp_freq_rank[cp as usize] = u16::try_from(rank + 1).unwrap_or(u16::MAX);
+                // The largest supported vocabulary can place a BMP token at the
+                // sentinel rank (or one above it). Preserve those two ranks too.
+                if rank + 1 >= u16::MAX as usize { ext_freq_rank.insert(cp, (rank + 1) as u32); }
+            } else {
+                ext_freq_rank.insert(cp, (rank + 1) as u32);
+            }
+        }
+    }
+    Ok(ParsedVocab { bmp_cp2id, ext_cp2id, bmp_freq_rank, ext_freq_rank, unigram_log10 })
 }
 
 #[inline]
@@ -375,7 +388,10 @@ impl FivegramLm {
     }
 
     #[inline]
-    pub fn freq_rank(&self, cp: u32) -> usize { self.vocab.freq_rank.get(&cp).copied().unwrap_or(usize::MAX) }
+    pub fn freq_rank(&self, cp: u32) -> usize { if cp < BMP_TABLE_LEN as u32 {
+        let rank = self.vocab.bmp_freq_rank[cp as usize];
+        if rank == u16::MAX { self.vocab.ext_freq_rank.get(&cp).map_or(usize::MAX, |&r| r as usize) } else { rank as usize }
+    } else { self.vocab.ext_freq_rank.get(&cp).map_or(usize::MAX, |&r| r as usize) } }
 
     #[inline]
     pub fn cp_to_id(&self, cp: u32) -> u16 {
@@ -640,6 +656,22 @@ pub(crate) fn build_test_tcsknm03_with_quant(vocab_entries: &[(&str, u8)], all_o
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bmp_frequency_ranks_preserve_sentinel_boundary() {
+        let mut vocab = Vec::new();
+        for id in 0..65_536 {
+            let token = match id { 65_534 => "甲", 65_535 => "乙", _ => "xx" };
+            vocab.extend_from_slice(&(token.len() as u16).to_le_bytes());
+            vocab.extend_from_slice(token.as_bytes());
+            vocab.extend_from_slice(&[0; 4]);
+        }
+        let parsed = parse_vocab_section(&vocab, 65_536, 2, 0, Quant::default(), "test").unwrap();
+        assert_eq!(parsed.bmp_freq_rank['甲' as usize], u16::MAX);
+        assert_eq!(parsed.ext_freq_rank.get(&('甲' as u32)), Some(&65_535));
+        assert_eq!(parsed.ext_freq_rank.get(&('乙' as u32)), Some(&65_536));
+        assert!(!parsed.ext_freq_rank.contains_key(&('丙' as u32)));
+    }
+
     use super::*;
 
     fn sample_v2_bytes() -> Vec<u8> {

@@ -25,7 +25,6 @@ pub struct DecodeConfig {
     pub char_reward: f64,
     pub freeze_horizon_keys: usize,
     pub beam_width: usize,
-    pub enable_1jian_stem2: bool,
     pub pangu_spacing: bool,
     #[serde(default = "default_true")]
     pub smart_punctuation: bool,
@@ -67,7 +66,6 @@ impl Default for DecodeConfig {
             char_reward: 1.6,
             freeze_horizon_keys: 8,
             beam_width: 48,
-            enable_1jian_stem2: false,
             pangu_spacing: true,
             smart_punctuation: true,
             enable_user_learning: true,

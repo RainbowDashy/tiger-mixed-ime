@@ -358,10 +358,10 @@ mod tests {
             assert!(status.stats.tiger_char_count >= 2 && stats.tiger_char_count == status.stats.tiger_char_count);
 
             let mut cfg: DecodeConfig = serde_json::from_str(&bridge_call(engine, "GET", "/api/config", "")).unwrap();
-            cfg.enable_1jian_stem2 = true;
+            cfg.traditional_output = true;
             cfg.page_size = 7;
             let saved: DecodeConfig = serde_json::from_str(&bridge_call(engine, "POST", "/api/config", &serde_json::to_string(&cfg).unwrap())).unwrap();
-            assert!(saved.enable_1jian_stem2 && saved.page_size == 7);
+            assert!(saved.traditional_output && saved.page_size == 7);
             let reloaded: RuntimeStatus = serde_json::from_str(&bridge_call(engine, "POST", "/api/reload", "")).unwrap();
             assert_eq!(reloaded.default_config.page_size, 7);
             let reset_cfg: DecodeConfig = serde_json::from_str(&bridge_call(engine, "POST", "/api/config/reset", "")).unwrap();

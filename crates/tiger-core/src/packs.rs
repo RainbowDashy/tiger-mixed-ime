@@ -360,21 +360,21 @@ fn lookup_char_code_meta(dict: &TigerDict, ch: char, code: &str) -> (SpanKind, b
     (kind, false, code.len() == 2, FALLBACK_CHAR_RANK)
 }
 
-fn build_overlay_phrase_for_mode(surface: &str, chars: &[char], weight: f64, dict: &TigerDict, two_code_mode: bool) -> Option<(String, OverlayPhrase)> {
-    let mut full_code = String::with_capacity(chars.len() * if two_code_mode { 2 } else { 3 });
+fn build_overlay_phrase_for_pass(surface: &str, chars: &[char], weight: f64, dict: &TigerDict, two_code_pass: bool) -> Option<(String, OverlayPhrase)> {
+    let mut full_code = String::with_capacity(chars.len() * if two_code_pass { 2 } else { 3 });
     let mut steps = Vec::with_capacity(chars.len());
     let mut requires_stem2 = false;
     for &ch in chars {
-        let opt = dict.optimal_sentence_code(ch, two_code_mode)?;
-        let code = if two_code_mode && opt.len() >= 2 && opt.is_ascii() { opt[..2].to_string() }
-            else if !two_code_mode && (2..=4).contains(&opt.len()) && opt.is_ascii() { opt }
+        let opt = dict.optimal_sentence_code(ch, two_code_pass)?;
+        let code = if two_code_pass && opt.len() >= 2 && opt.is_ascii() { opt[..2].to_string() }
+            else if !two_code_pass && (2..=4).contains(&opt.len()) && opt.is_ascii() { opt }
             else { return None };
         let (kind, is_explicit_short, cruise_only, dict_rank) = lookup_char_code_meta(dict, ch, &code);
         let code_start = full_code.len();
         full_code.push_str(&code);
         let code_end = full_code.len();
         if code_end > u8::MAX as usize { return None; }
-        requires_stem2 |= cruise_only || kind == SpanKind::Stem2 || (two_code_mode && !is_explicit_short);
+        requires_stem2 |= cruise_only || kind == SpanKind::Stem2 || (two_code_pass && !is_explicit_short);
         steps.push(OverlayPhraseChar { ch, code_start: code_start as u8, code_end: code_end as u8, kind, is_explicit_short, cruise_only, dict_rank });
     }
     Some((full_code, OverlayPhrase { surface: surface.to_string(), weight, chars: steps, requires_stem2 }))
@@ -422,12 +422,12 @@ fn build_pack_overlay(packs: &[&LoadedPack], dict: &TigerDict) -> PackOverlay {
         }
 
         let mut inserted_std = None;
-        if let Some((code_std, op_std)) = build_overlay_phrase_for_mode(phrase, &chars, clamped_w, dict, false) {
+        if let Some((code_std, op_std)) = build_overlay_phrase_for_pass(phrase, &chars, clamped_w, dict, false) {
             max_phrase_code_len = max_phrase_code_len.max(code_std.len());
             inserted_std = Some(code_std.clone());
             phrase_buckets.entry(code_std).or_default().push(op_std);
         }
-        if let Some((code_2, mut op_2)) = build_overlay_phrase_for_mode(phrase, &chars, clamped_w, dict, true) {
+        if let Some((code_2, mut op_2)) = build_overlay_phrase_for_pass(phrase, &chars, clamped_w, dict, true) {
             if inserted_std.as_deref() != Some(code_2.as_str()) {
                 op_2.requires_stem2 = true;
                 max_phrase_code_len = max_phrase_code_len.max(code_2.len());

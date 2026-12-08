@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tiger_core::filter::{apply_post_filters, simplified_to_traditional};
-use tiger_core::{AsyncEngineHost, Engine, Session, SessionPool, MAX_ACTIVE_SESSIONS};
+use tiger_core::{load_persisted_config, AsyncEngineHost, Engine, Session, SessionPool, MAX_ACTIVE_SESSIONS};
 use tiger_types::{
-    CandidateView, DecodeConfig, KeyAction, SessionSnapshot, SpanDebug, SpanKind, UserSyncSnapshot,
+    CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind,
+    UserSyncSnapshot,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -93,15 +94,16 @@ fn gate_config_backward_compat_migration() {
     assert!((migrated.redundant4_penalty - 2.7).abs() < 1e-9);
     assert!((migrated.rare4_protection_bonus - 0.9).abs() < 1e-9);
     assert_eq!((migrated.freeze_horizon_keys, migrated.beam_width), (10, 64));
-    assert!(migrated.enable_1jian_stem2 && !migrated.pangu_spacing);
+    assert!(!migrated.pangu_spacing);
 
     assert!((migrated.freeze_min_score_gap - defaults.freeze_min_score_gap).abs() < 1e-9);
     assert!((migrated.user_learning_scale - defaults.user_learning_scale).abs() < 1e-9);
+    assert_eq!(migrated.config_version, 1);
+    assert_eq!(defaults.config_version, 1);
     assert_eq!(
         (
             migrated.enable_post_filters,
             migrated.traditional_output,
-            migrated.config_version,
             migrated.smart_punctuation,
             migrated.enable_user_learning,
             migrated.quick_symbol_auto_commit,
@@ -109,12 +111,62 @@ fn gate_config_backward_compat_migration() {
         (
             defaults.enable_post_filters,
             defaults.traditional_output,
-            defaults.config_version,
             defaults.smart_punctuation,
             defaults.enable_user_learning,
             defaults.quick_symbol_auto_commit,
         )
     );
+
+    let tmp_legacy = TempDirGuard::new("tiger_gate_cfg_legacy");
+    fs::write(tmp_legacy.path.join("config.json"), legacy_json).unwrap();
+    let loaded = load_persisted_config(&tmp_legacy.path);
+    assert_eq!((loaded.freeze_horizon_keys, loaded.beam_width, loaded.pangu_spacing), (10, 64, false));
+}
+
+#[test]
+fn gate_compiled_only_android_bundle_loads_without_yaml() {
+    let data_dir = repo_data_dir();
+    assert!(data_dir.join("tigress.dict.yaml").is_file());
+
+    let text_engine = Engine::load_text_only_for_compile(&data_dir).unwrap();
+    let bundle_dir = TempDirGuard::new("tiger_gate_android_bundle");
+    let compiled_path = bundle_dir.path.join("core.tigerdict");
+    text_engine.compile_to_file(&compiled_path).unwrap();
+
+    let compiled_mtime = fs::metadata(&compiled_path).and_then(|m| m.modified()).unwrap();
+    let fresh_mtime = compiled_mtime + std::time::Duration::from_secs(60);
+    for name in ["pinyin_lookup.tsv", "quick_symbols.tsv", "tiger_roots.tsv"] {
+        let src = data_dir.join(name);
+        assert!(src.is_file(), "missing companion file {name}");
+        let dst = bundle_dir.path.join(name);
+        fs::copy(&src, &dst).unwrap();
+        let _ = fs::OpenOptions::new().write(true).open(&dst).and_then(|f| f.set_modified(fresh_mtime));
+    }
+    assert!(!bundle_dir.path.join("tigress.dict.yaml").exists());
+    assert!(!bundle_dir.path.join("tiger.dict.yaml").exists());
+
+    let bundle_engine = Engine::load_from_dir(&bundle_dir.path).unwrap();
+    let bs = bundle_engine.stats();
+    assert!(bs.tiger_char_count > 50_000, "unexpected tiger_char_count={}", bs.tiger_char_count);
+    assert!(bs.pinyin_entry_count > 0, "expected non-zero pinyin_entry_count");
+
+    let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
+    let decode_snap = type_sequence(&bundle_engine, &mut Session::new(cfg.clone()), "attupgreviewvujggithubjzjxyc");
+    assert!(!decode_snap.candidates.is_empty());
+    assert!(decode_snap.candidates[0].text.contains("GitHub"));
+
+    let lookup_snap = type_sequence(&bundle_engine, &mut Session::new(cfg), "`nihao");
+    assert_eq!(lookup_snap.mode, InputMode::ReverseLookup);
+    assert!(!lookup_snap.candidates.is_empty());
+
+    let root_info = bundle_engine.lookup_chars("虎", false);
+    assert_eq!(root_info.len(), 1);
+    assert!(!root_info[0].root_split.is_empty());
+
+    // Companion count changes must still be reflected without requiring YAML sources.
+    fs::write(bundle_dir.path.join("pinyin_lookup.tsv"), "ni\t你\t100\nhao\t好\t100\n").unwrap();
+    let updated_engine = Engine::load_from_dir(&bundle_dir.path).unwrap();
+    assert_eq!(updated_engine.stats().pinyin_entry_count, 2);
 }
 
 #[test]

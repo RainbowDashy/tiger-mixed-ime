@@ -201,7 +201,7 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
         },
         ("POST", "/api/lookup") => match parse_json::<LookupRequest>(&req.body, "lookup") {
             Ok(l) => {
-                let enable_stem2 = l.enable_stem2.unwrap_or_else(|| state.host.get_config(sid).is_some_and(|c| c.enable_1jian_stem2));
+                let enable_stem2 = l.enable_stem2.unwrap_or(true);
                 let engine = state.host.engine();
                 HttpResponse::json(200, "OK", &LookupResponse {
                     chars: engine.lookup_chars(&l.text, enable_stem2),

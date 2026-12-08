@@ -35,7 +35,10 @@ use tiger_types::{
 };
 
 pub fn load_persisted_config(user_dir: &Path) -> DecodeConfig {
-    fs::read_to_string(user_dir.join("config.json")).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
+    fs::read_to_string(user_dir.join("config.json"))
+        .ok()
+        .and_then(|r| serde_json::from_str::<DecodeConfig>(&r).ok())
+        .unwrap_or_default()
 }
 
 pub fn save_persisted_config(user_dir: &Path, config: &DecodeConfig) -> Result<(), String> {
@@ -112,7 +115,7 @@ static NEXT_ENGINE_REV: AtomicU64 = AtomicU64::new(1);
 pub struct Engine {
     pub(crate) dict: TigerDict, pub(crate) lexicon: EnglishLexicon, pub(crate) lm: ZhLm,
     pub(crate) companion: Arc<CompanionAssets>, pub(crate) store: Arc<UserStore>,
-    pub(crate) packs: PackManager, engine_revision: u64, stats: EngineStats,
+    pub(crate) packs: PackManager, source_data_dir: Option<PathBuf>, engine_revision: u64, stats: EngineStats,
 }
 
 impl Engine {
@@ -131,11 +134,27 @@ impl Engine {
         data_dir: &Path, user_dir: Option<&Path>, fivegram_selection: ModelSelection<'_>, fivegram_candidates: &[&str],
         neural_selection: ModelSelection<'_>, neural_candidates: &[&str],
     ) -> Result<Self, String> {
-        let compiled_path = data_dir.join("core.tigerdict");
-        let (dict, lexicon, mut lm) = if compiled_path.is_file() && is_compiled_cache_fresh(data_dir, &compiled_path) {
-            compiled::load_compiled(&compiled_path).or_else(|_| Self::load_text_assets(data_dir))?
+        let has_yaml_sources = data_dir.join("tigress.dict.yaml").is_file() || data_dir.join("tiger.dict.yaml").is_file();
+        let cache_paths: Vec<_> = user_dir.into_iter().chain(std::iter::once(data_dir)).map(|d| d.join("core.tigerdict")).collect();
+        let cached = cache_paths.iter().find_map(|path| {
+            let counts = compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources)?;
+            compiled::load_compiled(path).ok().map(|assets| (assets, counts))
+        });
+        let ((dict, lexicon, mut lm), companion_counts) = if let Some((assets, counts)) = cached {
+            (assets, counts)
         } else {
-            Self::load_text_assets(data_dir)?
+            let (dict, lexicon, mut lm) = Self::load_text_assets(data_dir)?;
+            lm.build_compound2_index(&dict);
+            let mut rebuilt = None;
+            for path in &cache_paths {
+                if compiled::write_compiled_for_dir(path, &dict, &lexicon, &lm, data_dir).is_ok() {
+                    if let Ok(assets) = compiled::load_compiled(path) {
+                        rebuilt = Some((assets, compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources).flatten()));
+                        break;
+                    }
+                }
+            }
+            rebuilt.unwrap_or(((dict, lexicon, lm), None))
         };
 
         let model_dirs = build_model_search_dirs(data_dir, user_dir);
@@ -156,13 +175,17 @@ impl Engine {
             lm.set_neural(nn);
         }
 
-        let companion = Arc::new(CompanionAssets::load_from_dir(data_dir));
+        let companion = Arc::new(match companion_counts {
+            Some((pinyin, symbols)) => CompanionAssets::load_from_dir_with_counts(data_dir, pinyin, symbols),
+            None => CompanionAssets::load_from_dir(data_dir),
+        });
         let db_path = match user_dir {
             Some(udir) => { let _ = fs::create_dir_all(udir); udir.join("user_habits.db") }
             None => data_dir.join("user_habits.db"),
         };
         let store = Arc::new(UserStore::open(&db_path).or_else(|_| UserStore::open_in_memory())?);
         let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir));
+        engine.source_data_dir = Some(data_dir.to_path_buf());
         engine.stats.fivegram_model = fivegram_model;
         engine.stats.neural_model = neural_model;
         Ok(engine)
@@ -170,7 +193,9 @@ impl Engine {
 
     pub fn load_text_only_for_compile(data_dir: &Path) -> Result<Self, String> {
         let (dict, lexicon, lm) = Self::load_text_assets(data_dir)?;
-        Ok(Self::assemble(dict, lexicon, lm, Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty()))
+        let mut engine = Self::assemble(dict, lexicon, lm, Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty());
+        engine.source_data_dir = Some(data_dir.to_path_buf());
+        Ok(engine)
     }
 
     fn load_text_assets(data_dir: &Path) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
@@ -187,7 +212,10 @@ impl Engine {
     }
 
     pub fn compile_to_file(&self, out_path: &Path) -> Result<CompiledStats, String> {
-        compiled::write_compiled(out_path, &self.dict, &self.lexicon, &self.lm)
+        let source_dir = self.source_data_dir.as_deref()
+            .or_else(|| out_path.parent())
+            .unwrap_or_else(|| Path::new("."));
+        compiled::write_compiled_for_dir(out_path, &self.dict, &self.lexicon, &self.lm, source_dir)
     }
 
     pub fn from_compiled_bytes(core_bytes: &[u8], roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Result<Self, String> {
@@ -215,7 +243,7 @@ impl Engine {
             fivegram_model: lm.fivegram.as_ref().map(|fg| describe_fivegram_model(fg, None)),
             neural_model: lm.neural.as_ref().map(|nn| describe_neural_model(nn, None)),
         };
-        Self { dict, lexicon, lm, companion, store, packs, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats }
+        Self { dict, lexicon, lm, companion, store, packs, source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats }
     }
 
     #[inline] pub fn engine_revision(&self) -> u64 { self.engine_revision }
@@ -332,12 +360,6 @@ impl Engine {
             &suffix_alts, config, &self.dict, &self.lexicon, &self.lm, &self.companion, &self.store, &pack_overlay,
         )
     }
-}
-
-fn is_compiled_cache_fresh(data_dir: &Path, compiled_path: &Path) -> bool {
-    const SOURCES: &[&str] = &["tigress.dict.yaml", "tiger.dict.yaml", "en_lexicon.tsv", "zh_lm.tsv", "tigress_ci.dict.yaml"];
-    let Ok(compiled_mtime) = fs::metadata(compiled_path).and_then(|m| m.modified()) else { return false };
-    !SOURCES.iter().any(|n| fs::metadata(data_dir.join(n)).and_then(|m| m.modified()).is_ok_and(|t| t > compiled_mtime))
 }
 
 fn build_model_search_dirs(data_dir: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -496,7 +518,7 @@ mod tests {
     #[test]
     fn test_stem2_toggle_and_scale_calibration_vs_chinese_word() {
         let engine = sample_engine();
-        let mut session = Session::new(DecodeConfig { enable_1jian_stem2: true, ..DecodeConfig::default() });
+        let mut session = Session::new(DecodeConfig::default());
         let s_stem = type_str(&mut session, &engine, "tuun");
         assert_eq!((s_stem.candidates[0].text.as_str(), s_stem.candidates[0].spans[0].kind, s_stem.candidates[0].spans[1].kind), ("我的", SpanKind::Stem2, SpanKind::Stem2));
         assert_eq!(reset_and_type(&mut session, &engine, "adkot").candidates[0].text, "问题");
@@ -618,7 +640,7 @@ mod tests {
         lm_tsv.push_str("U\t林\t-6.5\nU\t徽\t-7.8\nU\t因\t-6.2\n");
 
         let engine = mk_engine(&yaml, "", &lm_tsv);
-        let cfg = DecodeConfig { enable_1jian_stem2: true, enable_user_learning: true, ..DecodeConfig::default() };
+        let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
         let mut session = Session::new(cfg.clone());
         assert_eq!(type_str(&mut session, &engine, "aabbcc").candidates[0].text, "木微音");
         assert_eq!(engine.user_store_summary().commit_tick, 0);
@@ -1141,5 +1163,38 @@ mod tests {
 
         fs::OpenOptions::new().write(true).open(&compiled_path).unwrap().set_modified(newer_mtime + Duration::from_secs(10)).unwrap();
         assert_eq!(Engine::load_text_only_for_compile(&tmp.0).unwrap().stats().tiger_char_count, 2);
+    }
+
+    #[test]
+    fn auto_cache_prefers_user_directory_and_fingerprints_sources() {
+        let tmp = TempDir::new("auto_cache_fingerprint");
+        let data = tmp.0.join("data");
+        let user = tmp.0.join("user");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("tigress.dict.yaml"), "...\n甲\t1000\taa\n").unwrap();
+        fs::write(data.join("pinyin_lookup.tsv"), "jia\t甲\t10\nji\t己\t5\n").unwrap();
+        let load = || Engine::load_from_dir_with_options(&data, Some(&user), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[]).unwrap();
+        let engine = load();
+        let cache = user.join("core.tigerdict");
+        assert!(cache.is_file());
+        assert!(!data.join("core.tigerdict").exists());
+        assert_eq!(engine.stats().pinyin_entry_count, 2);
+        let fingerprint = compiled::source_fingerprint(&data);
+        assert!(compiled::cache_metadata(&cache, fingerprint).is_some());
+        compiled::verify_compiled_checksum(&cache).unwrap();
+        let original_cache = fs::read(&cache).unwrap();
+        drop(engine);
+        assert_eq!(load().stats().pinyin_entry_count, 2);
+        assert_eq!(fs::read(&cache).unwrap(), original_cache);
+        // A size change with an older mtime must still invalidate the cache.
+        let source = data.join("tigress.dict.yaml");
+        let old_time = fs::metadata(&source).unwrap().modified().unwrap() - std::time::Duration::from_secs(30);
+        fs::write(&source, "...\n甲\t1000\taa\n乙\t900\tbb\n").unwrap();
+        fs::OpenOptions::new().write(true).open(&source).unwrap().set_modified(old_time).unwrap();
+        assert!(compiled::cache_metadata(&cache, compiled::source_fingerprint(&data)).is_none());
+        assert_eq!(load().stats().tiger_char_count, 2);
+        fs::write(data.join("pinyin_lookup.tsv"), "jia\t甲\t10\n").unwrap();
+        assert_eq!(load().stats().pinyin_entry_count, 1);
+        assert!(!fs::read_dir(&user).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     }
 }

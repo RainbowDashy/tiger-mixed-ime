@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::io::{BufRead, BufReader};
 
 use tiger_types::CustomPhraseEntry;
 
@@ -8,11 +10,26 @@ use crate::{PinyinCandidate, RootEntry, SymbolCandidate};
 
 #[derive(Debug, Clone)]
 struct PinyinRecord {
-    pinyin: String,
-    text: String,
+    pinyin: TextRange,
+    text: TextRange,
     weight: u64,
-    tone_pinyin: String,
+    tone_pinyin: TextRange,
     char_len: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextRange { start: u32, len: u32 }
+impl TextRange {
+    fn insert(arena: &mut String, text: &str) -> Self {
+        let range = Self { start: u32::try_from(arena.len()).expect("companion arena exceeds 4 GiB"), len: u32::try_from(text.len()).expect("companion text exceeds 4 GiB") };
+        arena.push_str(text); range
+    }
+    fn get(self, arena: &str) -> &str { &arena[self.start as usize..self.start as usize + self.len as usize] }
+}
+impl PinyinRecord {
+    fn pinyin<'a>(&self, arena: &'a str) -> &'a str { self.pinyin.get(arena) }
+    fn text<'a>(&self, arena: &'a str) -> &'a str { self.text.get(arena) }
+    fn tone_pinyin<'a>(&self, arena: &'a str) -> &'a str { self.tone_pinyin.get(arena) }
 }
 
 #[derive(Debug, Clone)]
@@ -23,8 +40,77 @@ struct QuickSymbolRecord {
     sort_order: i32,
 }
 
+/// Disk assets stay unopened until a companion feature is requested. Counts can be
+/// supplied by the core cache so engine statistics never construct the indexes.
 #[derive(Debug, Clone)]
 pub struct CompanionAssets {
+    data_dir: Option<PathBuf>,
+    parsed: OnceLock<ParsedCompanion>,
+    counts: OnceLock<(usize, usize)>,
+}
+impl CompanionAssets {
+    pub fn empty() -> Self { Self::initialized(ParsedCompanion::empty()) }
+    pub fn from_strs(roots: &str, symbols: &str, pinyin: &str) -> Self {
+        Self::initialized(ParsedCompanion::from_strs(roots, symbols, pinyin))
+    }
+    fn initialized(parsed: ParsedCompanion) -> Self {
+        let counts = (parsed.pinyin_entries.len(), parsed.quick_symbols.len());
+        Self { data_dir: None, parsed: OnceLock::from(parsed), counts: OnceLock::from(counts) }
+    }
+    pub fn load_from_dir(data_dir: &Path) -> Self {
+        Self { data_dir: Some(data_dir.to_path_buf()), parsed: OnceLock::new(), counts: OnceLock::new() }
+    }
+    pub fn load_from_dir_with_counts(data_dir: &Path, pinyin: usize, symbols: usize) -> Self {
+        if pinyin == 0 && data_dir.join("pinyin_lookup.tsv").is_file() {
+            return Self::load_from_dir(data_dir);
+        }
+        Self { data_dir: Some(data_dir.to_path_buf()), parsed: OnceLock::new(), counts: OnceLock::from((pinyin, symbols)) }
+    }
+    fn parsed(&self) -> &ParsedCompanion {
+        self.parsed.get_or_init(|| {
+            let dir = self.data_dir.as_deref().expect("uninitialized in-memory companion");
+            let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+            ParsedCompanion::from_strs(&read("tiger_roots.tsv"), &read("quick_symbols.tsv"), &read("pinyin_lookup.tsv"))
+        })
+    }
+    fn counts(&self) -> (usize, usize) {
+        *self.counts.get_or_init(|| {
+            let dir = self.data_dir.as_deref().expect("uninitialized in-memory companion");
+            let pinyin = count_records(&dir.join("pinyin_lookup.tsv"), true);
+            let symbols = count_records(&dir.join("quick_symbols.tsv"), false);
+            (pinyin, if symbols == 0 { default_quick_symbols().len() } else { symbols })
+        })
+    }
+    pub fn pinyin_entry_count(&self) -> usize { self.counts().0 }
+    pub fn quick_symbol_count(&self) -> usize { self.counts().1 }
+    pub fn root_info(&self, ch: char) -> Option<&RootEntry> { self.parsed().root_info(ch) }
+    pub fn format_tiger_annotation(&self, text: &str) -> String { self.parsed().format_tiger_annotation(text) }
+    pub fn lookup_pinyin(&self, query: &str, limit: usize) -> Vec<PinyinCandidate> { self.parsed().lookup_pinyin(query, limit) }
+    pub fn lookup_symbols(&self, trigger: &str, custom: &[CustomPhraseEntry], limit: usize) -> Vec<SymbolCandidate> { self.parsed().lookup_symbols(trigger, custom, limit) }
+    pub fn expand_macros(template: &str) -> String { expand_macros_now(template) }
+}
+fn count_records(path: &Path, pinyin: bool) -> usize {
+    let Ok(file) = fs::File::open(path) else { return 0; };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) { Ok(0) => break, Err(_) => return 0, Ok(_) => {} }
+        let row = line.trim_start_matches('\u{feff}').trim_end_matches(&['\r', '\n'][..]);
+        if row.is_empty() || row.starts_with('#') { continue; }
+        let mut parts = row.split('\t');
+        if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+            let b = if pinyin { b.trim().trim_start_matches('\u{feff}') } else { b.trim_start_matches('\u{feff}') };
+            if !a.trim().is_empty() && !b.is_empty() { count += 1; }
+        }
+    }
+    count
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCompanion {
+    arena: String,
     roots: HashMap<char, RootEntry>,
     pinyin_entries: Vec<PinyinRecord>,
     single_char_by_syl: HashMap<String, Vec<u32>>,
@@ -33,9 +119,10 @@ pub struct CompanionAssets {
     quick_symbols: Vec<QuickSymbolRecord>,
 }
 
-impl CompanionAssets {
+impl ParsedCompanion {
     pub fn empty() -> Self {
         Self {
+            arena: String::new(),
             roots: HashMap::new(),
             pinyin_entries: Vec::new(),
             single_char_by_syl: HashMap::new(),
@@ -45,34 +132,30 @@ impl CompanionAssets {
         }
     }
 
-    pub fn load_from_dir(data_dir: &Path) -> Self {
-        let read_opt = |name: &str| fs::read_to_string(data_dir.join(name)).unwrap_or_default();
-        Self::from_strs(&read_opt("tiger_roots.tsv"), &read_opt("quick_symbols.tsv"), &read_opt("pinyin_lookup.tsv"))
-    }
-
     pub fn from_strs(roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Self {
         let roots = if roots_tsv.is_empty() { HashMap::new() } else { parse_tiger_roots(roots_tsv) };
         let parsed_syms = if quick_symbols_tsv.is_empty() { Vec::new() } else { parse_quick_symbols(quick_symbols_tsv) };
         let quick_symbols = if parsed_syms.is_empty() { default_quick_symbols() } else { parsed_syms };
 
-        let mut pinyin_entries = if pinyin_tsv.is_empty() { Vec::new() } else { parse_pinyin_lookup(pinyin_tsv) };
-        pinyin_entries.sort_by(|a, b| a.pinyin.cmp(&b.pinyin).then_with(|| b.weight.cmp(&a.weight)));
+        let mut arena = String::with_capacity(pinyin_tsv.len());
+        let mut pinyin_entries = if pinyin_tsv.is_empty() { Vec::new() } else { parse_pinyin_lookup(pinyin_tsv, &mut arena) };
+        pinyin_entries.sort_by(|a, b| a.pinyin(&arena).cmp(b.pinyin(&arena)).then_with(|| b.weight.cmp(&a.weight)));
 
         let mut valid_syllables = builtin_pinyin_syllables();
         let mut single_char_by_syl: HashMap<String, Vec<u32>> = HashMap::new();
         for (idx, rec) in pinyin_entries.iter().enumerate() {
             if rec.char_len == 1 {
-                if rec.pinyin.len() >= 2 || matches!(rec.pinyin.as_str(), "a" | "e" | "o") {
-                    valid_syllables.insert(rec.pinyin.clone());
+                if rec.pinyin(&arena).len() >= 2 || matches!(rec.pinyin(&arena), "a" | "e" | "o") {
+                    valid_syllables.insert(rec.pinyin(&arena).to_string());
                 }
-                single_char_by_syl.entry(rec.pinyin.clone()).or_default().push(idx as u32);
+                single_char_by_syl.entry(rec.pinyin(&arena).to_string()).or_default().push(idx as u32);
             }
         }
 
         let mut abbr_index: HashMap<String, Vec<u32>> = HashMap::new();
         for (idx, rec) in pinyin_entries.iter().enumerate() {
             if rec.char_len >= 2 {
-                if let Some(abbr) = compute_phrase_abbreviation(rec, &valid_syllables).filter(|a| a.len() >= 2) {
+                if let Some(abbr) = compute_phrase_abbreviation(rec, &arena, &valid_syllables).filter(|a| a.len() >= 2) {
                     abbr_index.entry(abbr).or_default().push(idx as u32);
                 }
             }
@@ -81,13 +164,10 @@ impl CompanionAssets {
             indices.sort_by(|&a, &b| pinyin_entries[b as usize].weight.cmp(&pinyin_entries[a as usize].weight));
         }
 
-        Self { roots, pinyin_entries, single_char_by_syl, valid_syllables, abbr_index, quick_symbols }
+        Self { arena, roots, pinyin_entries, single_char_by_syl, valid_syllables, abbr_index, quick_symbols }
     }
 
-    pub fn pinyin_entry_count(&self) -> usize { self.pinyin_entries.len() }
-    pub fn quick_symbol_count(&self) -> usize { self.quick_symbols.len() }
     pub fn root_info(&self, ch: char) -> Option<&RootEntry> { self.roots.get(&ch) }
-    pub fn expand_macros(template: &str) -> String { expand_macros_now(template) }
 
     pub fn format_tiger_annotation(&self, text: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
@@ -145,13 +225,13 @@ impl CompanionAssets {
         let mut results: Vec<PinyinCandidate> = Vec::with_capacity(limit.min(32));
         let mut seen: HashSet<String> = HashSet::with_capacity(limit.min(32) * 2);
         let push_rec = |rec: &PinyinRecord, res: &mut Vec<PinyinCandidate>, seen: &mut HashSet<String>| {
-            if res.len() < limit && seen.insert(rec.text.clone()) {
+            if res.len() < limit && seen.insert(rec.text(&self.arena).to_string()) {
                 res.push(self.to_pinyin_candidate(rec));
             }
         };
 
-        let exact_start = self.pinyin_entries.partition_point(|e| e.pinyin.as_str() < clean.as_str());
-        let exact_end = self.pinyin_entries[exact_start..].partition_point(|e| e.pinyin.as_str() == clean.as_str()) + exact_start;
+        let exact_start = self.pinyin_entries.partition_point(|e| e.pinyin(&self.arena) < clean.as_str());
+        let exact_end = self.pinyin_entries[exact_start..].partition_point(|e| e.pinyin(&self.arena) == clean.as_str()) + exact_start;
         let exact_slice = &self.pinyin_entries[exact_start..exact_end];
 
         if !explicit_parts.is_empty() {
@@ -168,7 +248,7 @@ impl CompanionAssets {
 
         let mut prefix_indices: Vec<usize> = self.pinyin_entries[exact_end..]
             .iter()
-            .take_while(|rec| rec.pinyin.starts_with(&clean))
+            .take_while(|rec| rec.pinyin(&self.arena).starts_with(&clean))
             .enumerate()
             .map(|(off, _)| exact_end + off)
             .collect();
@@ -252,11 +332,11 @@ impl CompanionAssets {
 
     fn to_pinyin_candidate(&self, rec: &PinyinRecord) -> PinyinCandidate {
         PinyinCandidate {
-            text: rec.text.clone(),
-            pinyin: rec.pinyin.clone(),
-            tone_pinyin: rec.tone_pinyin.clone(),
+            text: rec.text(&self.arena).to_string(),
+            pinyin: rec.pinyin(&self.arena).to_string(),
+            tone_pinyin: rec.tone_pinyin(&self.arena).to_string(),
             weight: rec.weight,
-            tiger_hint: self.format_tiger_annotation(&rec.text),
+            tiger_hint: self.format_tiger_annotation(rec.text(&self.arena)),
         }
     }
 
@@ -273,15 +353,15 @@ impl CompanionAssets {
                 .copied()
                 .find(|&idx| {
                     let rec = &self.pinyin_entries[idx as usize];
-                    primary_toneless_reading(&rec.tone_pinyin).is_some_and(|p| p == syl.as_str())
-                        && !(pos > 0 && is_modal_particle(&rec.text))
+                    primary_toneless_reading(rec.tone_pinyin(&self.arena)).is_some_and(|p| p == syl.as_str())
+                        && !(pos > 0 && is_modal_particle(rec.text(&self.arena)))
                 })
-                .or_else(|| candidates.iter().copied().find(|&idx| !(pos > 0 && is_modal_particle(&self.pinyin_entries[idx as usize].text))))
+                .or_else(|| candidates.iter().copied().find(|&idx| !(pos > 0 && is_modal_particle(self.pinyin_entries[idx as usize].text(&self.arena)))))
                 .unwrap_or(candidates[0]);
 
             let rec = &self.pinyin_entries[chosen_idx as usize];
-            composed_text.push_str(&rec.text);
-            composed_tones.push(rec.tone_pinyin.split_whitespace().next().unwrap_or(&rec.pinyin).to_string());
+            composed_text.push_str(rec.text(&self.arena));
+            composed_tones.push(rec.tone_pinyin(&self.arena).split_whitespace().next().unwrap_or(rec.pinyin(&self.arena)).to_string());
             min_weight = min_weight.min(rec.weight);
         }
 
@@ -345,16 +425,16 @@ fn primary_toneless_reading(tone_pinyin: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn compute_phrase_abbreviation(rec: &PinyinRecord, valid_syllables: &HashSet<String>) -> Option<String> {
-    let tone_parts: Vec<&str> = rec.tone_pinyin.split_whitespace().collect();
+fn compute_phrase_abbreviation(rec: &PinyinRecord, arena: &str, valid_syllables: &HashSet<String>) -> Option<String> {
+    let tone_parts: Vec<&str> = rec.tone_pinyin(arena).split_whitespace().collect();
     if tone_parts.len() == rec.char_len as usize {
         if let Some(abbr) = tone_parts.iter().map(|p| p.chars().next().and_then(strip_tone_char)).collect::<Option<String>>() {
-            if rec.pinyin.starts_with(abbr.chars().next().unwrap_or('\0')) {
+            if rec.pinyin(arena).starts_with(abbr.chars().next().unwrap_or('\0')) {
                 return Some(abbr);
             }
         }
     }
-    let syls = segment_pinyin(&rec.pinyin, valid_syllables)?;
+    let syls = segment_pinyin(rec.pinyin(arena), valid_syllables)?;
     (syls.len() >= 2).then(|| syls.into_iter().map(|s| s.chars().next()).collect())?
 }
 
@@ -403,7 +483,7 @@ fn parse_tiger_roots(raw: &str) -> HashMap<char, RootEntry> {
     map
 }
 
-fn parse_pinyin_lookup(raw: &str) -> Vec<PinyinRecord> {
+fn parse_pinyin_lookup(raw: &str, arena: &mut String) -> Vec<PinyinRecord> {
     let mut entries = Vec::with_capacity(100_000);
     for line in tsv_rows(raw) {
         let mut cols = line.split('\t');
@@ -413,7 +493,8 @@ fn parse_pinyin_lookup(raw: &str) -> Vec<PinyinRecord> {
         let weight = cols.next().and_then(|w| w.trim().parse::<u64>().ok()).unwrap_or(0);
         let tone_pinyin = cols.next().unwrap_or("").trim().to_string();
         let char_len = text.chars().count().min(u16::MAX as usize) as u16;
-        entries.push(PinyinRecord { pinyin, text, weight, tone_pinyin, char_len });
+        entries.push(PinyinRecord { pinyin: TextRange::insert(arena, &pinyin), text: TextRange::insert(arena, &text), weight,
+            tone_pinyin: TextRange::insert(arena, &tone_pinyin), char_len });
     }
     entries
 }
@@ -517,4 +598,40 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     ((y + i64::from(m <= 2)) as i32, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    #[test]
+    fn startup_counts_do_not_initialize_companion_indexes() {
+        let dir = std::env::temp_dir().join(format!("tiger_lazy_companion_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pinyin = "# comment\n\u{feff}ni\t你\t100\tnǐ\r\nNIHAO\t你好\t90\tnǐ hǎo\ninvalid\nempty\t \n\n";
+        let symbols = "# comment\n/a\t甲\tlabel\t1\ninvalid\n\t乙\n";
+        fs::write(dir.join("pinyin_lookup.tsv"), pinyin).unwrap();
+        fs::write(dir.join("quick_symbols.tsv"), symbols).unwrap();
+        fs::write(dir.join("tiger_roots.tsv"), "你\tjxy\tjx\t人 尔\tnǐ\n").unwrap();
+        let lazy = CompanionAssets::load_from_dir(&dir);
+        let owned = CompanionAssets::from_strs("你\tjxy\tjx\t人 尔\tnǐ\n", symbols, pinyin);
+        assert_eq!(lazy.pinyin_entry_count(), owned.pinyin_entry_count());
+        assert_eq!(lazy.quick_symbol_count(), owned.quick_symbol_count());
+        assert!(lazy.parsed.get().is_none());
+        let a = lazy.lookup_pinyin("nihao", 5);
+        let b = owned.lookup_pinyin("nihao", 5);
+        assert_eq!(a.iter().map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
+            b.iter().map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>());
+        assert!(lazy.parsed.get().is_some());
+        assert_eq!(lazy.root_info('你').unwrap().full_code, "jxy");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_counts_do_not_open_companion_files() {
+        let lazy = CompanionAssets::load_from_dir_with_counts(Path::new("/nonexistent/tiger-companion"), 123, 456);
+        assert_eq!((lazy.pinyin_entry_count(), lazy.quick_symbol_count()), (123, 456));
+        assert!(lazy.parsed.get().is_none());
+        assert!(CompanionAssets::empty().parsed.get().is_some());
+    }
 }

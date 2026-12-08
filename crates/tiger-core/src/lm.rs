@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+use crate::compiled::{FrozenMap, Table};
 use std::collections::HashMap;
 use tiger_types::SpanKind;
 
@@ -43,6 +45,7 @@ pub(crate) struct ZhStepBreakdown {
 const COMPOUND2_MIN_W: f64 = 1.05;
 const COMPOUND2_MAX_PER_KEY: usize = 6;
 const COMPOUND2_MAX_SLOT_RANK: usize = 36;
+const COMPOUND2_BLOCK: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Compound2Entry {
@@ -57,17 +60,31 @@ pub(crate) struct Compound2Entry {
 }
 
 #[derive(Debug)]
+struct Compound2Block {
+    ranges: Vec<(usize, usize)>,
+    entries: Vec<Compound2Entry>,
+}
+
+#[derive(Debug)]
+struct MappedCompound2 {
+    dir: Table,
+    entries: Table,
+    blocks: OnceLock<Box<[OnceLock<Compound2Block>]>>,
+}
+
+#[derive(Debug)]
 pub struct ZhLm {
-    char_meta: HashMap<char, CharLmMeta>,
+    pub(crate) char_meta: FrozenMap<char, CharLmMeta>,
     has_kn_meta: bool,
-    bigrams: HashMap<(char, char), f64>,
-    trigrams: HashMap<(char, char, char), f64>,
-    words_short: HashMap<[char; 5], f64>,
-    pair_cohesion: HashMap<(char, char), f32>,
-    max_pair_cohesion_first: HashMap<char, f32>,
+    pub(crate) bigrams: FrozenMap<(char, char), f64>,
+    pub(crate) trigrams: FrozenMap<(char, char, char), f64>,
+    pub(crate) words_short: FrozenMap<[char; 5], f64>,
+    pub(crate) pair_cohesion: FrozenMap<(char, char), f32>,
+    pub(crate) max_pair_cohesion_first: FrozenMap<char, f32>,
     compound2_index: HashMap<[u8; 4], Box<[Compound2Entry]>>,
-    x_left: HashMap<char, f64>,
-    x_right: HashMap<char, f64>,
+    mapped_compound2: Option<MappedCompound2>,
+    pub(crate) x_left: FrozenMap<char, f64>,
+    pub(crate) x_right: FrozenMap<char, f64>,
     pub fivegram: Option<FivegramLm>,
     pub neural: Option<TinyTransformerLm>,
     pub bigram_count: usize,
@@ -181,12 +198,18 @@ impl ZhLm {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn char_meta_map(&self) -> &HashMap<char, CharLmMeta> { &self.char_meta }
     pub(crate) fn has_kn_meta(&self) -> bool { self.has_kn_meta }
+    #[allow(dead_code)]
     pub(crate) fn bigrams(&self) -> &HashMap<(char, char), f64> { &self.bigrams }
+    #[allow(dead_code)]
     pub(crate) fn trigrams(&self) -> &HashMap<(char, char, char), f64> { &self.trigrams }
+    #[allow(dead_code)]
     pub(crate) fn words_short(&self) -> &HashMap<[char; 5], f64> { &self.words_short }
+    #[allow(dead_code)]
     pub(crate) fn x_left(&self) -> &HashMap<char, f64> { &self.x_left }
+    #[allow(dead_code)]
     pub(crate) fn x_right(&self) -> &HashMap<char, f64> { &self.x_right }
 
     #[allow(clippy::too_many_arguments)]
@@ -203,16 +226,17 @@ impl ZhLm {
         let (bigram_count, trigram_count) = (bigrams.len(), trigrams.len());
         let phrase_count = phrase_count.max(words_short.len());
         let mut lm = Self {
-            char_meta,
+            char_meta: char_meta.into(),
             has_kn_meta,
-            bigrams,
-            trigrams,
-            words_short,
-            pair_cohesion: HashMap::new(),
-            max_pair_cohesion_first: HashMap::new(),
+            bigrams: bigrams.into(),
+            trigrams: trigrams.into(),
+            words_short: words_short.into(),
+            pair_cohesion: HashMap::new().into(),
+            max_pair_cohesion_first: HashMap::new().into(),
             compound2_index: HashMap::new(),
-            x_left,
-            x_right,
+            mapped_compound2: None,
+            x_left: x_left.into(),
+            x_right: x_right.into(),
             fivegram: None,
             neural: None,
             bigram_count,
@@ -249,21 +273,26 @@ impl ZhLm {
 
     #[inline]
     pub(crate) fn max_pair_cohesion(&self, c1: char) -> f32 {
-        self.max_pair_cohesion_first.get(&c1).copied().unwrap_or(0.0)
+        self.max_pair_cohesion_first.lookup(&c1).unwrap_or(0.0)
     }
 
     #[inline]
     pub(crate) fn pair_cohesion(&self, c1: char, c2: char) -> f32 {
-        self.pair_cohesion.get(&(c1, c2)).copied().unwrap_or(0.0)
+        self.pair_cohesion.lookup(&(c1, c2)).unwrap_or(0.0)
     }
 
     /// Build 4-key (`2+2`) compound lattice bridge index for `2code` cruise mode:
     /// 2-char CJK words (`W >= 1.05`) with at least one `dict_rank >= 3`, top 6 per key.
     pub(crate) fn build_compound2_index(&mut self, dict: &TigerDict) {
-        self.compound2_index.clear();
+        if self.mapped_compound2.is_some() { return; }
+        self.compound2_index = self.make_compound2_index(dict);
+    }
+
+    fn make_compound2_index(&self, dict: &TigerDict) -> HashMap<[u8; 4], Box<[Compound2Entry]>> {
+        let mut index = HashMap::new();
         let char_2codes = dict.collect_char_2codes(COMPOUND2_MAX_SLOT_RANK);
         if char_2codes.is_empty() {
-            return;
+            return index;
         }
 
         let mut buckets: HashMap<[u8; 4], Vec<(f64, Compound2Entry)>> = HashMap::new();
@@ -292,7 +321,7 @@ impl ZhLm {
             }
         }
 
-        self.compound2_index.reserve(buckets.len());
+        index.reserve(buckets.len());
         for (key4, mut list) in buckets {
             list.sort_by(|(pa, a), (pb, b)| {
                 pb.total_cmp(pa)
@@ -311,13 +340,88 @@ impl ZhLm {
                 }
             }
             if !kept.is_empty() {
-                self.compound2_index.insert(key4, kept.into_boxed_slice());
+                index.insert(key4, kept.into_boxed_slice());
             }
         }
+        index
+    }
+
+    pub(crate) fn compound2_tables(&self, dict: &TigerDict) -> (Vec<(u32,u32,u32)>, Vec<Compound2Entry>) {
+        if let Some(mc) = &self.mapped_compound2 {
+            return ((0..mc.dir.count).filter_map(|i| mc.dir.read(i)).collect(), (0..mc.entries.count).filter_map(|i| mc.entries.read(i)).collect());
+        }
+        let built;
+        let index = if self.compound2_index.is_empty() { built = self.make_compound2_index(dict); &built } else { &self.compound2_index };
+        let mut buckets: Vec<_> = index.iter().collect(); buckets.sort_unstable_by_key(|(key,_)| **key);
+        let (mut directory, mut entries) = (Vec::new(), Vec::new());
+        for (key, values) in buckets {
+            directory.push((u32::from_be_bytes(*key), entries.len() as u32, values.len() as u32));
+            entries.extend_from_slice(values);
+        }
+        (directory, entries)
+    }
+
+    pub(crate) fn from_mapped(tables: Vec<Table>, has_kn_meta: bool, phrase_count: usize, validate: bool) -> Result<Self, String> {
+        let mut t = tables.into_iter();
+        let char_meta = FrozenMap::mapped(t.next().unwrap());
+        let bigrams = FrozenMap::mapped(t.next().unwrap());
+        let trigrams = FrozenMap::mapped(t.next().unwrap());
+        let words_short = FrozenMap::mapped(t.next().unwrap());
+        let x_left = FrozenMap::mapped(t.next().unwrap());
+        let x_right = FrozenMap::mapped(t.next().unwrap());
+        let pair_cohesion = FrozenMap::mapped(t.next().unwrap());
+        let max_pair_cohesion_first = FrozenMap::mapped(t.next().unwrap());
+        let dir = t.next().unwrap(); let entries = t.next().unwrap();
+        if validate {
+            char_meta.validate()?; bigrams.validate()?; trigrams.validate()?; words_short.validate()?;
+            x_left.validate()?; x_right.validate()?; pair_cohesion.validate()?; max_pair_cohesion_first.validate()?;
+            for i in 0..dir.count {
+                let (_, start, len) = dir.read::<(u32,u32,u32)>(i).unwrap();
+                if (start as usize).checked_add(len as usize).is_none_or(|end| end > entries.count) {
+                    return Err("Invalid compiled compound range".into());
+                }
+            }
+            for i in 0..entries.count { entries.read::<Compound2Entry>(i).ok_or("Invalid compiled compound entry")?; }
+        }
+        Ok(Self { bigram_count: bigrams.len(), trigram_count: trigrams.len(), char_meta, has_kn_meta, bigrams, trigrams, words_short,
+            x_left, x_right, pair_cohesion, max_pair_cohesion_first, compound2_index: HashMap::new(),
+            mapped_compound2: Some(MappedCompound2 { dir, entries, blocks: OnceLock::new() }), fivegram: None, neural: None, phrase_count })
     }
 
     #[inline]
     pub(crate) fn lookup_compound2(&self, key4: [u8; 4]) -> &[Compound2Entry] {
+        if let Some(mc) = &self.mapped_compound2 {
+            let Some(dir_idx) = mc.dir.find(&u32::from_be_bytes(key4)) else { return &[]; };
+            let blocks = mc.blocks.get_or_init(|| {
+                (0..mc.dir.count.div_ceil(COMPOUND2_BLOCK))
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            let block_idx = dir_idx / COMPOUND2_BLOCK;
+            let local_idx = dir_idx % COMPOUND2_BLOCK;
+            let block = blocks[block_idx].get_or_init(|| {
+                let row_start = block_idx * COMPOUND2_BLOCK;
+                let row_end = (row_start + COMPOUND2_BLOCK).min(mc.dir.count);
+                let mut ranges = Vec::with_capacity(row_end - row_start);
+                let mut entries = Vec::new();
+                for r in row_start..row_end {
+                    let lo = entries.len();
+                    if let Some((_, start, len)) = mc.dir.read::<(u32, u32, u32)>(r) {
+                        let s = start as usize;
+                        let e = s.saturating_add(len as usize).min(mc.entries.count);
+                        for idx in s..e {
+                            if let Some(item) = mc.entries.read::<Compound2Entry>(idx) {
+                                entries.push(item);
+                            }
+                        }
+                    }
+                    ranges.push((lo, entries.len()));
+                }
+                Compound2Block { ranges, entries }
+            });
+            return block.ranges.get(local_idx).and_then(|&(lo, hi)| block.entries.get(lo..hi)).unwrap_or(&[]);
+        }
         self.compound2_index.get(&key4).map(|b| &**b).unwrap_or(&[])
     }
 
@@ -335,13 +439,13 @@ impl ZhLm {
     pub fn is_common_char_for_2code(&self, ch: char) -> bool {
         (ch as u32) <= 0x9FFF
             && (self.fivegram.as_ref().is_some_and(|fg| fg.freq_rank(ch as u32) <= 4500)
-                || self.char_meta.get(&ch).is_some_and(|m| m.ln_true_u > -8.8))
+                || self.char_meta.lookup(&ch).is_some_and(|m| m.ln_true_u > -8.8))
     }
 
     #[inline]
     fn word_cohesion_6_with_overlay(&self, key: &[char; 6], pack_overlay: Option<&PackOverlay>) -> Option<f64> {
         let base = (key[5] == '\0')
-            .then(|| self.words_short.get(&[key[0], key[1], key[2], key[3], key[4]]).copied())
+            .then(|| self.words_short.lookup(&[key[0], key[1], key[2], key[3], key[4]]))
             .flatten();
         let pack = pack_overlay.and_then(|po| po.zh_phrase_weight(key));
         match (base, pack) {
@@ -560,6 +664,8 @@ impl ZhLm {
     /// Supplement Chinese phrase cohesion (`W`) and conditional bigrams (`B`) from `tigress_ci.dict.yaml`
     /// without overwriting explicit entries already loaded from `zh_lm.tsv`.
     pub fn ingest_rime_phrase_dict(&mut self, content: &str) {
+        self.mapped_compound2 = None;
+        self.compound2_index.clear();
         let (cols, body) = crate::dict::parse_rime_yaml(content);
         let prior_long = self.phrase_count.saturating_sub(self.words_short.len());
         let mut c1_totals: HashMap<char, u64> = HashMap::new();
@@ -624,7 +730,7 @@ impl ZhLm {
 
     #[inline]
     pub(crate) fn char_lm_meta(&self, ch: char, dict: &TigerDict) -> CharLmMeta {
-        if let Some(&meta) = self.char_meta.get(&ch) {
+        if let Some(meta) = self.char_meta.lookup(&ch) {
             return meta;
         }
         let fb = dict.fallback_unigram_ln_prob(ch);
@@ -678,16 +784,16 @@ impl ZhLm {
                 let m_c1 = self.char_lm_meta(c1, dict);
                 let bo_u = if self.has_kn_meta { 0.60 * m_ch.ln_kn_u + 0.40 * m_ch.ln_true_u } else { m_ch.ln_kn_u };
                 let bo_ln = m_c1.ln_bow1 + bo_u;
-                let tri_hit = if let ContextToken::Zh(c0) = prev2 { self.trigrams.get(&(c0, c1, ch)).copied() } else { None };
+                let tri_hit = if let ContextToken::Zh(c0) = prev2 { self.trigrams.lookup(&(c0, c1, ch)) } else { None };
                 if let Some(ln_t) = tri_hit {
                     if self.has_kn_meta {
-                        let b = self.bigrams.get(&(c1, ch)).copied().unwrap_or(bo_ln).exp();
+                        let b = self.bigrams.lookup(&(c1, ch)).unwrap_or(bo_ln).exp();
                         ((0.88 * ln_t.exp() + 0.11 * b + 0.01 * u_kn).ln(), 3)
                     } else {
-                        let b = self.bigrams.get(&(c1, ch)).map_or(u_kn, |&v| v.exp());
+                        let b = self.bigrams.lookup(&(c1, ch)).map_or(u_kn, |v| v.exp());
                         ((0.80 * ln_t.exp() + 0.18 * b + 0.02 * u_kn).ln(), 3)
                     }
-                } else if let Some(&ln_b) = self.bigrams.get(&(c1, ch)) {
+                } else if let Some(ln_b) = self.bigrams.lookup(&(c1, ch)) {
                     let (w_b, w_u) = if self.has_kn_meta { (0.98, 0.02) } else { (0.94, 0.06) };
                     ((w_b * ln_b.exp() + w_u * u_kn).ln(), 2)
                 } else {
@@ -695,8 +801,8 @@ impl ZhLm {
                 }
             }
             ContextToken::En => match prev2 {
-                ContextToken::Zh(c0) => match self.bigrams.get(&(c0, ch)) {
-                    Some(&ln_b) => ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), 1),
+                ContextToken::Zh(c0) => match self.bigrams.lookup(&(c0, ch)) {
+                    Some(ln_b) => ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), 1),
                     None => (m_ch.ln_kn_u, 1),
                 },
                 _ => (m_ch.ln_kn_u, 1),
@@ -775,11 +881,11 @@ impl ZhLm {
     }
 
     pub fn cross_left_bonus(&self, prev1: ContextToken) -> f64 {
-        if let ContextToken::Zh(c) = prev1 { self.x_left.get(&c).copied().unwrap_or(0.0) } else { 0.0 }
+        if let ContextToken::Zh(c) = prev1 { self.x_left.lookup(&c).unwrap_or(0.0) } else { 0.0 }
     }
 
     pub fn cross_right_bonus(&self, prev1: ContextToken, next_zh: char) -> f64 {
-        if prev1 == ContextToken::En { self.x_right.get(&next_zh).copied().unwrap_or(0.0) } else { 0.0 }
+        if prev1 == ContextToken::En { self.x_right.lookup(&next_zh).unwrap_or(0.0) } else { 0.0 }
     }
 }
 

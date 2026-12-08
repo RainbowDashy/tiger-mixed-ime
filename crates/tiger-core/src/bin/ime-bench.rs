@@ -17,14 +17,14 @@ use tiger_types::{DecodeConfig, InputMode, KeyAction};
 #[derive(Debug, Clone)]
 struct BenchArgs {
     data_dir: PathBuf, corpus_path: Option<PathBuf>, iters: usize, warmup: usize,
-    stem2: bool, with_learning: bool, json_output: bool,
+    with_learning: bool, json_output: bool,
 }
 
 impl BenchArgs {
     fn parse() -> Result<Self, String> {
         let (mut data_dir, mut corpus_path) = (PathBuf::from("data"), None);
         let (mut iters, mut warmup) = (20usize, 3usize);
-        let (mut stem2, mut with_learning, mut json_output) = (false, false, false);
+        let (mut with_learning, mut json_output) = (false, false);
         let mut cur = ArgCursor::new(env::args().skip(1));
         while let Some(flag) = cur.next_flag() {
             match flag {
@@ -33,14 +33,13 @@ impl BenchArgs {
                 "--corpus" => corpus_path = Some(cur.path("--corpus")?),
                 "--iters" => iters = cur.parse_val("--iters")?,
                 "--warmup" => warmup = cur.parse_val("--warmup")?,
-                "--stem2" => stem2 = true,
                 "--with-learning" => with_learning = true,
                 "--json" => json_output = true,
                 other => return Err(format!("unknown argument: {other}")),
             }
         }
         if iters == 0 { return Err("--iters must be >= 1".to_string()); }
-        Ok(Self { data_dir, corpus_path, iters, warmup, stem2, with_learning, json_output })
+        Ok(Self { data_dir, corpus_path, iters, warmup, with_learning, json_output })
     }
 }
 
@@ -53,7 +52,6 @@ OPTIONS:\n\
   --corpus <path>      Custom corpus (.json demo format, .tsv expected\\tkeys, or .txt sentences)\n\
   --iters <N>          Timed iterations over corpus (default: 20)\n\
   --warmup <N>         Warmup iterations before timing (default: 3)\n\
-  --stem2              Enable 1-jian 2-code stem mode\n\
   --with-learning      Enable SQLite user learning during commit timing (default: off)\n\
   --json               Emit machine-readable JSON report\n\
   -h, --help           Show this help message"
@@ -68,7 +66,6 @@ struct DemoVariant {
     #[serde(default)] label: String,
     expected_output: String,
     keystrokes: String,
-    #[serde(default)] keystrokes_stem2: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,10 +103,12 @@ struct AsyncHostReport {
 
 #[derive(Debug, Serialize)]
 struct BenchReport {
-    cold_start_ms: f64, rss_after_load_kb: Option<u64>, has_fivegram: bool, has_neural_lm: bool,
+    cold_start_ms: f64, warm_load_ms: Option<f64>, rss_after_load_kb: Option<u64>,
+    dirty_footprint_after_load_kb: Option<u64>, dirty_footprint_after_stress_kb: Option<u64>,
+    has_fivegram: bool, has_neural_lm: bool,
     tiger_char_count: usize, tiger_code_entries: usize, en_word_count: usize,
     zh_bigram_count: usize, zh_trigram_count: usize, zh_phrase_count: usize,
-    stem2_enabled: bool, learning_enabled: bool, iters: usize,
+    learning_enabled: bool, iters: usize,
     accuracy: AccuracyReport, keystroke_latency: LatencySummary, commit_latency: LatencySummary,
     keystroke_throughput_kps: f64, latency_by_buffer_len: Vec<BucketLatency>,
     async_host: AsyncHostReport, stress: StressReport, stress_with_learning: StressReport,
@@ -120,7 +119,48 @@ fn current_rss_kb() -> Option<u64> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok()).flatten()
 }
 
-fn load_cases(corpus_path: &Path, engine: &Engine, stem2: bool) -> Result<Vec<EvalCase>, String> {
+#[cfg(target_os = "macos")]
+fn parse_memory_kb(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let split = value.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let amount: f64 = value[..split].parse().ok()?;
+    let multiplier = match value[split..].trim().to_ascii_uppercase().as_str() {
+        "K" | "KB" => 1.0,
+        "M" | "MB" => 1024.0,
+        "G" | "GB" => 1024.0 * 1024.0,
+        _ => return None,
+    };
+    (amount.is_finite() && amount >= 0.0).then_some((amount * multiplier).round() as u64)
+}
+
+fn current_dirty_footprint_kb() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("vmmap")
+            .args(["-summary", &std::process::id().to_string()])
+            .output().ok()?;
+        if !output.status.success() { return None; }
+        let summary = String::from_utf8_lossy(&output.stdout);
+        return summary.lines().find_map(|line| {
+            line.trim().strip_prefix("Physical footprint:").and_then(parse_memory_kb)
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let summary = fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+        return summary.lines().find_map(|line| {
+            line.strip_prefix("Private_Dirty:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn load_cases(corpus_path: &Path, engine: &Engine) -> Result<Vec<EvalCase>, String> {
     let raw = fs::read_to_string(corpus_path).map_err(|e| format!("failed reading corpus {}: {e}", corpus_path.display()))?;
     if corpus_path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
         let scenarios: Vec<DemoScenario> = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON corpus {}: {e}", corpus_path.display()))?;
@@ -130,7 +170,7 @@ fn load_cases(corpus_path: &Path, engine: &Engine, stem2: bool) -> Result<Vec<Ev
                 cases.push(EvalCase {
                     id: if v.label.is_empty() { format!("{}#{}", sc.id, idx + 1) } else { format!("{}: {}", sc.id, v.label) },
                     expected: v.expected_output,
-                    keystrokes: if stem2 { v.keystrokes_stem2.unwrap_or(v.keystrokes) } else { v.keystrokes },
+                    keystrokes: v.keystrokes,
                 });
             }
         }
@@ -144,7 +184,7 @@ fn load_cases(corpus_path: &Path, engine: &Engine, stem2: bool) -> Result<Vec<Ev
         if let Some((expected, keys)) = trimmed.split_once('\t') {
             cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: expected.trim().to_string(), keystrokes: keys.trim().to_string() });
         } else {
-            let encoded = engine.encode_sentence_hint(trimmed, stem2);
+            let encoded = engine.encode_sentence_hint(trimmed, false);
             if !encoded.is_empty() {
                 cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: trimmed.to_string(), keystrokes: encoded });
             }
@@ -268,8 +308,7 @@ fn run_stress(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, iters: us
     let step = |sess: &mut Session, act: KeyAction, prev_mode: &mut InputMode, prev_keys: &mut usize, counts: &mut (usize, usize, usize)| {
         let snap = sess.handle_key(engine, act);
         let cur_keys = snap.active_key_count;
-        let stem2_boundary = cfg.enable_1jian_stem2 && ((*prev_keys == 2) != (cur_keys == 2));
-        if snap.committed.is_none() && *prev_mode == InputMode::DualTrack && snap.mode == InputMode::DualTrack && *prev_keys >= 2 && cur_keys >= 2 && !stem2_boundary {
+        if snap.committed.is_none() && *prev_mode == InputMode::DualTrack && snap.mode == InputMode::DualTrack && *prev_keys >= 2 && cur_keys >= 2 {
             counts.1 += 1;
             counts.2 += usize::from(sess.last_prefix_reused_keys() > 0);
         }
@@ -323,13 +362,15 @@ fn print_stress_section(title: &str, st: &StressReport, show_rss: bool) {
 
 fn print_human_report(r: &BenchReport) {
     println!("=== tiger-mixed-ime Benchmark ===");
-    println!(
-        "Cold start   : {:.2} ms  | Fivegram: {}  | Neural: {}  | RSS: {}",
-        r.cold_start_ms, if r.has_fivegram { "ON" } else { "OFF" }, if r.has_neural_lm { "ON" } else { "OFF" },
-        r.rss_after_load_kb.map_or_else(|| "n/a".to_string(), |kb| format!("{:.1} MB", kb as f64 / 1024.0))
-    );
+    println!("Cold start   : {:.2} ms | Warm load: {} | Fivegram: {} | Neural: {} | RSS: {}",
+        r.cold_start_ms, r.warm_load_ms.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.2} ms")),
+        if r.has_fivegram { "ON" } else { "OFF" }, if r.has_neural_lm { "ON" } else { "OFF" },
+        r.rss_after_load_kb.map_or_else(|| "n/a".to_string(), |kb| format!("{:.1} MB", kb as f64 / 1024.0)));
+    println!("Dirty footprint: after load={} KB | after stress={} KB",
+        r.dirty_footprint_after_load_kb.map_or_else(|| "n/a".to_string(), |kb| kb.to_string()),
+        r.dirty_footprint_after_stress_kb.map_or_else(|| "n/a".to_string(), |kb| kb.to_string()));
     println!("Dictionary   : {} chars ({} entries), {} EN words, {} bigrams, {} trigrams, {} phrases", r.tiger_char_count, r.tiger_code_entries, r.en_word_count, r.zh_bigram_count, r.zh_trigram_count, r.zh_phrase_count);
-    println!("Config       : stem2={}, learning={}, iters={}", r.stem2_enabled, r.learning_enabled, r.iters);
+    println!("Config       : learning={}, iters={}", r.learning_enabled, r.iters);
 
     let ac = &r.accuracy;
     println!("\n--- 1. Conversion Quality ({} cases) ---", ac.cases);
@@ -378,16 +419,21 @@ fn main() {
     });
     let cold_start_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let rss_after_load_kb = current_rss_kb();
+    let dirty_footprint_after_load_kb = current_dirty_footprint_kb();
+    let warm_load_start = Instant::now();
+    let warm_engine = Engine::load_from_dir_with_user_dir(&args.data_dir, Some(&temp_user_dir)).ok();
+    let warm_load_ms = warm_engine.as_ref().map(|_| warm_load_start.elapsed().as_secs_f64() * 1000.0);
+    drop(warm_engine);
     let stats = engine.stats();
 
     let corpus_path = args.corpus_path.unwrap_or_else(|| args.data_dir.join("demo_sentences.json"));
-    let cases = match load_cases(&corpus_path, &engine, args.stem2) {
+    let cases = match load_cases(&corpus_path, &engine) {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => { eprintln!("corpus {} produced 0 evaluation cases", corpus_path.display()); std::process::exit(1); }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     };
 
-    let cfg = DecodeConfig { enable_1jian_stem2: args.stem2, enable_user_learning: args.with_learning, ..DecodeConfig::default() };
+    let cfg = DecodeConfig { enable_user_learning: args.with_learning, ..DecodeConfig::default() };
     let engine = Arc::new(engine);
     let accuracy = run_accuracy(&engine, &cases, &cfg);
     let (keystroke_latency, commit_latency, keystroke_throughput_kps, latency_by_buffer_len) =
@@ -402,14 +448,16 @@ fn main() {
         let _ = engine.clear_user_habits(false, false);
         out
     };
+    let dirty_footprint_after_stress_kb = current_dirty_footprint_kb();
     let _ = fs::remove_dir_all(&temp_user_dir);
 
     let report = BenchReport {
-        cold_start_ms, rss_after_load_kb, has_fivegram: stats.has_fivegram, has_neural_lm: stats.has_neural,
+        cold_start_ms, warm_load_ms, rss_after_load_kb, dirty_footprint_after_load_kb,
+        dirty_footprint_after_stress_kb, has_fivegram: stats.has_fivegram, has_neural_lm: stats.has_neural,
         tiger_char_count: stats.tiger_char_count, tiger_code_entries: stats.tiger_code_entries,
         en_word_count: stats.en_word_count, zh_bigram_count: stats.zh_bigram_count,
         zh_trigram_count: stats.zh_trigram_count, zh_phrase_count: stats.zh_phrase_count,
-        stem2_enabled: args.stem2, learning_enabled: args.with_learning, iters: args.iters,
+        learning_enabled: args.with_learning, iters: args.iters,
         accuracy, keystroke_latency, commit_latency, keystroke_throughput_kps, latency_by_buffer_len,
         async_host, stress, stress_with_learning,
     };

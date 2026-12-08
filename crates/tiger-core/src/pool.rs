@@ -202,6 +202,9 @@ mod async_host {
         pending: HashMap<u64, u64>,
     }
 
+    type EngineRevTriple = (u64, u64, u64);
+    type RefinedReadyEntry = (u64, EngineRevTriple, SessionSnapshot);
+
     struct AsyncWorkerShared {
         engine: RwLock<Arc<Engine>>,
         default_config: RwLock<DecodeConfig>,
@@ -209,7 +212,7 @@ mod async_host {
         user_dir: Option<PathBuf>,
         sessions: Mutex<SessionMap>,
         live_context: Mutex<LiveContextBuffer>,
-        refined_ready: Mutex<HashMap<u64, (u64, SessionSnapshot)>>,
+        refined_ready: Mutex<HashMap<u64, RefinedReadyEntry>>,
         on_refined: RwLock<Option<RefinedCallback>>,
         queue: (Mutex<WorkerQueue>, Condvar),
     }
@@ -469,16 +472,22 @@ mod async_host {
         pub fn poll_refined(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
             let entry = self.get_entry(session_id)?;
             let cur_gen = entry.gen_seq.load(Ordering::Acquire);
+            let cur_engine = self.engine();
+            let cur_revs = (
+                cur_engine.store.revision(),
+                cur_engine.packs.revision(),
+                cur_engine.engine_revision(),
+            );
             let out = {
                 let mut ready = lock_unpoison(&self.shared.refined_ready);
-                let &(snap_gen, ref snap) = ready.get(&session_id)?;
-                if snap_gen != cur_gen {
+                let &(snap_gen, snap_revs, ref snap) = ready.get(&session_id)?;
+                if snap_gen != cur_gen || snap_revs != cur_revs {
                     ready.remove(&session_id);
                     return None;
                 }
                 (after_revision == 0 || snap.revision >= after_revision).then(|| ready.remove(&session_id)).flatten()
             };
-            out.map(|(snap_gen, snap)| {
+            out.map(|(snap_gen, _, snap)| {
                 entry.last_polled_gen.store(snap_gen, Ordering::Release);
                 snap
             })
@@ -492,7 +501,7 @@ mod async_host {
         fn clear_stale_async_state(&self, session_id: u64, min_gen: u64) {
             {
                 let mut ready = lock_unpoison(&self.shared.refined_ready);
-                if ready.get(&session_id).is_some_and(|(g, _)| *g < min_gen) {
+                if ready.get(&session_id).is_some_and(|(g, _, _)| *g < min_gen) {
                     ready.remove(&session_id);
                 }
             }
@@ -530,6 +539,7 @@ mod async_host {
     }
 
     fn worker_loop(shared: Arc<AsyncWorkerShared>) {
+        let mut decode_cache = crate::decoder::IncrementalDecodeCache::new();
         loop {
             let (session_id, expected_gen) = {
                 let (lock, cvar) = &shared.queue;
@@ -553,12 +563,23 @@ mod async_host {
             let engine = Arc::clone(&read_unpoison(&shared.engine));
             let live_arc = lock_unpoison(&shared.live_context).snapshot_arc();
             let cancel_token = NeuralCancelToken::new(&entry.gen_seq, expected_gen);
-            let refined = {
+            let pending = {
                 let mut session = lock_unpoison(&entry.session);
                 (!cancel_token.is_cancelled())
-                    .then(|| session.refine_pending_neural(&engine, live_arc.as_deref(), Some(cancel_token)))
+                    .then(|| session.capture_pending_neural_input(&engine))
                     .flatten()
             };
+            let Some(pending) = pending else { continue };
+            let Some(output) = pending.decode(&engine, live_arc.as_deref(), cancel_token, &mut decode_cache) else { continue };
+            // Rejected outputs (including their large caches) are dropped after releasing the mutex.
+            let mut output = Some(output);
+            let current_engine = Arc::clone(&read_unpoison(&shared.engine));
+            let snap_revs = (
+                current_engine.store.revision(),
+                current_engine.packs.revision(),
+                current_engine.engine_revision(),
+            );
+            let refined = lock_unpoison(&entry.session).commit_refined_neural_output(&current_engine, &mut output, cancel_token);
 
             let Some(snapshot) = refined else { continue };
             if entry.gen_seq.load(Ordering::Acquire) != expected_gen {
@@ -567,11 +588,20 @@ mod async_host {
             if !lock_unpoison(&shared.sessions).get(session_id).is_some_and(|ex| Arc::ptr_eq(ex, &entry)) {
                 continue;
             }
+            let check_engine = Arc::clone(&read_unpoison(&shared.engine));
+            let post_revs = (
+                check_engine.store.revision(),
+                check_engine.packs.revision(),
+                check_engine.engine_revision(),
+            );
+            if post_revs != snap_revs {
+                continue;
+            }
             let rev = snapshot.revision;
             let published = {
                 let mut ready = lock_unpoison(&shared.refined_ready);
                 (entry.gen_seq.load(Ordering::Acquire) == expected_gen)
-                    .then(|| ready.insert(session_id, (expected_gen, snapshot)))
+                    .then(|| ready.insert(session_id, (expected_gen, snap_revs, snapshot)))
                     .is_some()
             };
             if published {
@@ -698,17 +728,17 @@ mod tests {
         {
             let host = AsyncEngineHost::from_dirs(tmp_data.clone(), Some(tmp_user.clone())).unwrap();
             let sid = host.create_session_default();
-            assert!(!host.get_config(sid).unwrap().enable_1jian_stem2);
+            assert!(!host.get_config(sid).unwrap().traditional_output);
 
-            let updated = DecodeConfig { enable_1jian_stem2: true, page_size: 5, ..host.default_config() };
+            let updated = DecodeConfig { traditional_output: true, page_size: 5, ..host.default_config() };
             host.update_default_config(updated).unwrap();
 
             let sess_cfg = host.get_config(sid).unwrap();
-            assert!(sess_cfg.enable_1jian_stem2 && sess_cfg.page_size == 5 && tmp_user.join("config.json").is_file());
-            assert!(host.reload_engine().unwrap().tiger_char_count >= 1 && host.get_config(sid).unwrap().enable_1jian_stem2);
+            assert!(sess_cfg.traditional_output && sess_cfg.page_size == 5 && tmp_user.join("config.json").is_file());
+            assert!(host.reload_engine().unwrap().tiger_char_count >= 1 && host.get_config(sid).unwrap().traditional_output);
         }
         let host2 = AsyncEngineHost::from_dirs(tmp_data, Some(tmp_user)).unwrap();
-        assert!(host2.default_config().enable_1jian_stem2 && host2.default_config().page_size == 5);
+        assert!(host2.default_config().traditional_output && host2.default_config().page_size == 5);
         assert_eq!(host2.get_config(host2.create_session_default()).unwrap().page_size, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -808,13 +838,13 @@ mod tests {
 
         let (root, data_dir, user_dir) = setup_temp_dirs("r2_cfg");
         let host_reload = AsyncEngineHost::from_dirs(data_dir, Some(user_dir.clone())).unwrap();
-        host_reload.update_default_config(DecodeConfig { enable_1jian_stem2: true, page_size: 1, ..DecodeConfig::default() }).unwrap();
+        host_reload.update_default_config(DecodeConfig { traditional_output: true, page_size: 1, ..DecodeConfig::default() }).unwrap();
         let sid_page = host_reload.create_session_default();
         fast_type(&host_reload, sid_page, "jr");
         assert_eq!(host_reload.process_key_fast(sid_page, KeyAction::PageNext, false).unwrap().page_index, 1);
         std::fs::remove_file(user_dir.join("config.json")).unwrap();
         host_reload.reload_engine().unwrap();
-        assert!(host_reload.default_config().enable_1jian_stem2 && host_reload.default_config().page_size == 1);
+        assert!(host_reload.default_config().traditional_output && host_reload.default_config().page_size == 1);
         assert_eq!(host_reload.snapshot(sid_page).unwrap().page_index, 1);
         let _ = std::fs::remove_dir_all(&root);
     }

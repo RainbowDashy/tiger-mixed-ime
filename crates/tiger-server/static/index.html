@@ -286,13 +286,8 @@
       </div>
 
       <div class="card-body tabpanel" role="tabpanel" id="panel-config" aria-labelledby="tabbtn-config" hidden>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
-          <span style="font-size:13px;font-weight:600">一简字句中二码策略</span>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-bottom:10px">
           <button type="button" class="btn" id="btnResetConfig">恢复默认</button>
-        </div>
-        <div class="seg-group" id="stem2Seg" role="group" aria-label="一简字句中二码策略">
-          <button type="button" class="btn seg-btn" data-stem2="false" aria-pressed="true">标准 ≥2码 (我=tupg)</button>
-          <button type="button" class="btn seg-btn" data-stem2="true" aria-pressed="false">二码并轨 Stem2 (我=tu)</button>
         </div>
         <div id="boolSwitchesBox"></div>
         <label class="row" for="cfgPageSize"><span class="row-label">每页候选数 (5–9)</span><input type="number" id="cfgPageSize" min="5" max="9" step="1" style="width:88px" value="8" /></label>
@@ -345,7 +340,7 @@
       const DEFAULT_CONFIG = {
         redundant3_penalty: 1.8, redundant4_penalty: 2.4, rare4_protection_bonus: 0.6, rank_penalty_beta: 0.85,
         cs_gate_2letter: 3.2, cs_gate_3letter: 1.25, cs_gate_4letter: 0.75, cs_bonus_5plus: 0.6,
-        char_reward: 1.6, freeze_horizon_keys: 8, beam_width: 48, enable_1jian_stem2: false,
+        char_reward: 1.6, freeze_horizon_keys: 8, beam_width: 48,
         pangu_spacing: true, smart_punctuation: true, enable_user_learning: true, user_learning_scale: 1.0,
         quick_symbol_auto_commit: true, freeze_min_score_gap: 1.2, enable_post_filters: true,
         traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: []
@@ -615,9 +610,6 @@
 
       function syncConfigControls() {
         const cfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
-        document.querySelectorAll("#stem2Seg [data-stem2]").forEach((btn) => {
-          btn.setAttribute("aria-pressed", String(String(Boolean(cfg.enable_1jian_stem2)) === btn.dataset.stem2));
-        });
         for (const [id, key] of BOOL_SWITCHES) $(id).checked = Boolean(cfg[key]);
         $("cfgPageSize").value = cfg.page_size ?? 8;
         for (const s of SLIDERS) { const v = cfg[s.key] ?? DEFAULT_CONFIG[s.key]; $(`rng-${s.key}`).value = v; $(`val-${s.key}`).textContent = s.fmt(v); }
@@ -767,7 +759,12 @@
       }
 
       function pushConfig(partial, refreshLkp = false) {
-        const nextCfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}), ...partial };
+        const baseCfg = state.snapshot.config || {};
+        const nextCfg = {
+          ...DEFAULT_CONFIG,
+          ...baseCfg,
+          ...partial,
+        };
         state.snapshot.config = nextCfg;
         syncConfigControls();
         clearTimeout(configTimer);
@@ -1000,10 +997,6 @@
         focusTypingSurface();
       });
 
-      $("stem2Seg").addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-stem2]");
-        if (btn) pushConfig({ enable_1jian_stem2: btn.dataset.stem2 === "true" }, true);
-      });
       for (const [id, key] of BOOL_SWITCHES) $(id).addEventListener("change", (e) => pushConfig({ [key]: e.target.checked }));
       $("cfgPageSize").addEventListener("change", (e) => pushConfig({ page_size: Math.min(9, Math.max(5, Number(e.target.value) || 8)) }));
       $("slidersBox").addEventListener("input", (e) => {

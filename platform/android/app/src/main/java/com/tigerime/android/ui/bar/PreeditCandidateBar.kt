@@ -42,7 +42,6 @@ class PreeditCandidateBar(context: Context, private var palette: KeyboardPalette
         fun onBackspace()
         fun onClearPreedit()
         fun onTriggerReverseLookup()
-        fun onToggleTwoCode()
         fun onToggleTraditional()
         fun onToggleTextEditPanel()
         fun onCycleOneHandedMode()
@@ -88,7 +87,6 @@ class PreeditCandidateBar(context: Context, private var palette: KeyboardPalette
         private set
 
     private var lastSnapshot: SessionSnapshot? = null
-    private var twoCodeEnabled = true
     private var traditionalEnabled = false
     private var textEditActive = false
     private var oneHandedMode = "off"
@@ -262,11 +260,11 @@ class PreeditCandidateBar(context: Context, private var palette: KeyboardPalette
     }
 
     fun updateQuickStates(
-        twoCode: Boolean, traditional: Boolean, clipboardText: String?,
+        traditional: Boolean, clipboardText: String?,
         textEditPanelOpen: Boolean = textEditActive, oneHandMode: String = oneHandedMode,
         passwordOrRaw: Boolean = isPasswordOrRaw, incognito: Boolean = isIncognito,
     ) {
-        twoCodeEnabled = twoCode; traditionalEnabled = traditional
+        traditionalEnabled = traditional
         clipboardSnippet = clipboardText?.trim()?.takeIf { it.isNotEmpty() }
         textEditActive = textEditPanelOpen; oneHandedMode = oneHandMode
         isPasswordOrRaw = passwordOrRaw; isIncognito = incognito
@@ -363,11 +361,6 @@ class PreeditCandidateBar(context: Context, private var palette: KeyboardPalette
 
         if (!isPasswordOrRaw) {
             clipboardSnippet?.takeIf { it.isNotEmpty() }?.let { candRow.addView(buildClipboardChip(it)) }
-            candRow.addView(buildToolbarItem(
-                if (twoCodeEnabled) "2码" else "混输",
-                if (twoCodeEnabled) "当前二码巡航已开启，点击切换标准二三四码" else "当前标准二三四码，点击开启二码巡航",
-                twoCodeEnabled, null,
-            ) { listener?.onToggleTwoCode() })
             candRow.addView(buildToolbarItem("拆根", "进入拼音拆根反查", false, TigerIcon.REVERSE_LOOKUP) { listener?.onTriggerReverseLookup() })
         }
 

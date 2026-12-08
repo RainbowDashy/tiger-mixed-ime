@@ -233,15 +233,6 @@ object TigerEngineManager {
         if (isErrorJson(resp)) {
             Log.w(TAG, "bridgeRequestJson $method $path failed: $resp")
         } else if (method.equals("POST", ignoreCase = true)) {
-            if (cleanPath == "/api/config/reset") {
-                val baseReset = decodeOrLog("resetConfig", resp, DecodeConfig.serializer()) ?: DecodeConfig()
-                val mobileReset = baseReset.copy(enable1JianStem2 = true)
-                val mobileJson = TigerJson.encodeToString(DecodeConfig.serializer(), mobileReset)
-                val patched = TigerNative.nativeBridgeRequestJson(handle, "POST", "/api/config", mobileJson)
-                if (!patched.isNullOrEmpty() && !isErrorJson(patched)) {
-                    resp = patched
-                }
-            }
             if (cleanPath in setOf("/api/reload", "/api/config", "/api/config/reset", "/api/packs/toggle")) {
                 val gen = if (cleanPath == "/api/reload") {
                     reloadGen.incrementAndGet().also { nextGen ->

@@ -186,10 +186,10 @@ mod tests {
         assert!(status.active_sessions == 1 && status.models_dir.is_some());
 
         let mut cfg = status.default_config;
-        cfg.enable_1jian_stem2 = true;
+        cfg.traditional_output = true;
         cfg.page_size = 6;
         assert_eq!(route_request(&state, &req("POST", "/api/config", &serde_json::to_vec(&cfg).unwrap())).status, 200);
-        assert_eq!((state.host.get_config(sid).unwrap().page_size, state.host.get_config(sid).unwrap().enable_1jian_stem2), (6, true));
+        assert_eq!((state.host.get_config(sid).unwrap().page_size, state.host.get_config(sid).unwrap().traditional_output), (6, true));
 
         let reloaded: RuntimeStatus = serde_json::from_slice(&route_request(&state, &req("POST", "/api/reload", b"")).body).unwrap();
         assert_eq!((reloaded.active_sessions, reloaded.default_config.page_size), (1, 6));

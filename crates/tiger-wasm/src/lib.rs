@@ -347,11 +347,7 @@ impl TigerWasmSandbox {
             ("POST", "/api/lookup") => {
                 let req: LookupRequest = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid lookup JSON: {e}"))?;
-                let enable_stem2 = req.enable_stem2.unwrap_or_else(|| {
-                    self.pool
-                        .get_session(self.session_id)
-                        .is_some_and(|s| s.config().enable_1jian_stem2)
-                });
+                let enable_stem2 = req.enable_stem2.unwrap_or(true);
                 let chars = self.engine.lookup_chars(&req.text, enable_stem2);
                 let hint = self.engine.encode_sentence_hint(&req.text, enable_stem2);
                 to_json(&LookupResponse { chars, hint })

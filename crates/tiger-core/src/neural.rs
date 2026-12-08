@@ -1,10 +1,12 @@
 //! Safe, `mmap`-backed `TGRNN01` (`int8`) and `TGRNN02` (BPE + optional `QK-Norm`, tied `int8`
 //! embeddings, `Group-64 4-bit affine` `e8_l4` layers) Causal Transformer Reranker.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use tiger_mmap::MmapBytes;
 
@@ -17,6 +19,7 @@ const BMP_TABLE_LEN: usize = 65_536;
 const MAX_HIST_TOKENS: usize = 24;
 const MAX_WEIGHTS_TRAILING_PAD: usize = 64;
 const LOGZ_V_CHUNK: usize = 8;
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PAD_ID: u16 = 0;
 pub const UNK_ID: u16 = 1;
@@ -33,6 +36,14 @@ pub const FLAG_NO_LM_BIAS: u32 = 1 << 4;
 pub const FLAG_EXACT_LOG_Z: u32 = 1 << 5;
 const KNOWN_ARCH_FLAGS_MASK: u32 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD
     | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z;
+
+pub const OVERRIDE_ALPHA: u8 = 1 << 0;
+pub const OVERRIDE_EOS_W: u8 = 1 << 1;
+pub const OVERRIDE_GATE: u8 = 1 << 2;
+pub const OVERRIDE_LAMBDA: u8 = 1 << 3;
+pub const OVERRIDE_GAMMA: u8 = 1 << 4;
+pub const OVERRIDE_BO_GATE: u8 = 1 << 5;
+pub const OVERRIDE_EXACT_Z: u8 = 1 << 6;
 
 const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
 
@@ -92,37 +103,45 @@ fn align4(pos: usize) -> Result<usize, String> {
     pos.checked_add(3).map(|v| v & !3).ok_or_else(|| "TGRNN weight cursor alignment overflow".to_string())
 }
 
-fn read_f32_vec(d: &[u8], pos: &mut usize, limit: usize, n: usize, label: &str) -> Result<Vec<f32>, String> {
+/// Bounds-checked little-endian floats retained in the model mapping.
+#[derive(Debug, Clone, Copy, Default)]
+struct FloatTable { off: usize, len: usize }
+
+impl FloatTable {
+    #[inline]
+    fn get(self, data: &[u8], index: usize) -> f32 {
+        debug_assert!(index < self.len);
+        rd_f32(data, self.off + index * 4)
+    }
+
+    fn iter(self, data: &[u8]) -> impl Iterator<Item = f32> + '_ {
+        data[self.off..self.off + self.len * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
+    }
+
+    fn is_empty(self) -> bool { self.len == 0 }
+}
+
+fn read_float_table(_d: &[u8], pos: &mut usize, limit: usize, n: usize, label: &str) -> Result<FloatTable, String> {
     let start = align4(*pos)?;
     let end = n.checked_mul(4).and_then(|b| start.checked_add(b)).ok_or_else(|| format!("TGRNN {label} overflow"))?;
-    if end > limit {
-        return Err(format!("TGRNN truncated while reading {label}"));
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let v = rd_f32(d, start + i * 4);
-        if !v.is_finite() {
-            return Err(format!("TGRNN non-finite f32 in {label} at index {i}"));
-        }
-        out.push(v);
-    }
+    if end > limit { return Err(format!("TGRNN truncated while reading {label}")); }
     *pos = end;
-    Ok(out)
+    Ok(FloatTable { off: start, len: n })
 }
 
 #[derive(Debug, Clone)]
-struct QLinearInt8 { rows: usize, cols: usize, scales: Vec<f32>, w_off: usize, w_len: usize }
+struct QLinearInt8 { rows: usize, cols: usize, scales: FloatTable, w_off: usize, w_len: usize }
 
 #[derive(Debug, Clone)]
 struct QLinearInt4G64 {
-    rows: usize, cols: usize, n_groups: usize, scales: Vec<f32>, mins: Vec<f32>, w_off: usize, w_len: usize,
+    rows: usize, cols: usize, n_groups: usize, scales: FloatTable, mins: FloatTable, w_off: usize, w_len: usize,
 }
 
 #[derive(Debug, Clone)]
 enum QLinear { Int8(QLinearInt8), Int4G64(QLinearInt4G64) }
 
 fn read_qlinear_int8(d: &[u8], pos: &mut usize, limit: usize, rows: usize, cols: usize, label: &str) -> Result<QLinearInt8, String> {
-    let scales = read_f32_vec(d, pos, limit, rows, label)?;
+    let scales = read_float_table(d, pos, limit, rows, label)?;
     let w_off = *pos;
     let w_len = rows.checked_mul(cols).ok_or_else(|| format!("TGRNN {label} int8 size overflow"))?;
     let w_end = w_off.checked_add(w_len).ok_or_else(|| format!("TGRNN {label} int8 offset overflow"))?;
@@ -139,8 +158,8 @@ fn read_qlinear_int4_g64(d: &[u8], pos: &mut usize, limit: usize, rows: usize, c
     }
     let n_groups = cols / 64;
     let total_groups = rows.checked_mul(n_groups).ok_or_else(|| format!("TGRNN02 {label} group overflow"))?;
-    let scales = read_f32_vec(d, pos, limit, total_groups, &format!("{label}.scales"))?;
-    let mins = read_f32_vec(d, pos, limit, total_groups, &format!("{label}.mins"))?;
+    let scales = read_float_table(d, pos, limit, total_groups, &format!("{label}.scales"))?;
+    let mins = read_float_table(d, pos, limit, total_groups, &format!("{label}.mins"))?;
     let w_off = *pos;
     let w_len = rows.checked_mul(cols / 2).ok_or_else(|| format!("TGRNN02 {label} int4 size overflow"))?;
     let w_end = w_off.checked_add(w_len).ok_or_else(|| format!("TGRNN02 {label} int4 offset overflow"))?;
@@ -161,9 +180,286 @@ fn read_layer_qlinear(d: &[u8], pos: &mut usize, limit: usize, rows: usize, cols
 
 #[derive(Debug, Clone)]
 struct TransformerLayer {
-    attn_norm_w: Vec<f32>, w_q: QLinear, w_k: QLinear, w_v: QLinear,
-    q_norm_w: Option<Vec<f32>>, k_norm_w: Option<Vec<f32>>, w_o: QLinear,
-    ffn_norm_w: Vec<f32>, w_gate: QLinear, w_up: QLinear, w_down: QLinear,
+    attn_norm_w: FloatTable, w_q: QLinear, w_k: QLinear, w_v: QLinear,
+    q_norm_w: Option<FloatTable>, k_norm_w: Option<FloatTable>, w_o: QLinear,
+    ffn_norm_w: FloatTable, w_gate: QLinear, w_up: QLinear, w_down: QLinear,
+}
+
+const MAX_KV_CACHE_NODES: usize = 96;
+const IDLE_BUF_CAP_FLOATS: usize = 49_152;
+
+/// IEEE 754 binary32 -> binary16 round-to-nearest-even conversion in pure safe Rust,
+/// saturating finite magnitudes above `f16::MAX` (`65504.0`) to `±65504.0` (`0x7bff`)
+/// so finite KV activations never overflow into `±Inf`.
+#[inline(always)]
+fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let abs = b & 0x7fff_ffff;
+    if abs >= 0x7f80_0000 {
+        return if abs > 0x7f80_0000 { sign | 0x7e00 } else { sign | 0x7c00 };
+    }
+    if abs >= 0x4780_0000 {
+        return sign | 0x7bff;
+    }
+    if abs < 0x3300_0000 {
+        return sign;
+    }
+    if abs < 0x3880_0000 {
+        let exp = (abs >> 23) as i32;
+        let shift = 126 - exp;
+        let mant = (abs & 0x007f_ffff) | 0x0080_0000;
+        let half = 1u32 << (shift - 1);
+        let odd = (mant >> shift) & 1;
+        return sign | (((mant + half - 1 + odd) >> shift) as u16);
+    }
+    let odd = (abs >> 13) & 1;
+    let rounded = abs + 0x0000_0fff + odd;
+    if rounded >= 0x4780_0000 {
+        return sign | 0x7bff;
+    }
+    let exp = ((rounded >> 23) - 112) << 10;
+    let mant = (rounded >> 13) & 0x03ff;
+    sign | (exp as u16) | (mant as u16)
+}
+
+/// Exact IEEE 754 binary16 -> binary32 conversion in pure safe Rust.
+#[inline(always)]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let norm_mant = (mant << shift) & 0x03ff;
+            let f32_exp = (127 - 15 + 1) - shift;
+            sign | (f32_exp << 23) | (norm_mant << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KvNode {
+    parent: Option<usize>, token: u16, children: u16, used: u64, valid: bool, exact_z: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NeuralKvTrie {
+    nodes: Vec<KvNode>,
+    k_arena: Vec<u16>,
+    v_arena: Vec<u16>,
+    hf_arena: Vec<f32>,
+    tick: u64,
+}
+
+impl NeuralKvTrie {
+    fn find(&self, parent: Option<usize>, token: u16) -> Option<usize> {
+        self.nodes.iter().position(|n| n.valid && n.parent == parent && n.token == token)
+    }
+
+    fn reserve(&mut self, parent: Option<usize>, token: u16, pinned: &[bool], nn: &TinyTransformerLm) -> Option<usize> {
+        let slot = if self.nodes.len() < MAX_KV_CACHE_NODES {
+            self.nodes.len()
+        } else {
+            (0..self.nodes.len()).filter(|&i| !pinned[i] && self.nodes[i].children == 0)
+                .min_by_key(|&i| self.nodes[i].used)?
+        };
+        if slot < self.nodes.len() {
+            if let Some(old_parent) = self.nodes[slot].parent { self.nodes[old_parent].children -= 1; }
+        }
+        if let Some(parent) = parent { self.nodes[parent].children += 1; }
+        let kv_len = nn.n_layers * nn.n_kv_heads * nn.head_dim;
+        if slot == self.nodes.len() {
+            if self.nodes.capacity() == self.nodes.len() {
+                let add = MAX_KV_CACHE_NODES.saturating_sub(self.nodes.len());
+                self.nodes.reserve_exact(add);
+                self.k_arena.reserve_exact(add * kv_len);
+                self.v_arena.reserve_exact(add * kv_len);
+                self.hf_arena.reserve_exact(add * nn.d_model);
+            }
+            self.nodes.push(KvNode {
+                parent, token, children: 0, used: self.tick, valid: false, exact_z: f32::NAN,
+            });
+            let new_count = self.nodes.len();
+            self.k_arena.resize(new_count * kv_len, 0);
+            self.v_arena.resize(new_count * kv_len, 0);
+            self.hf_arena.resize(new_count * nn.d_model, 0.0);
+        } else {
+            let node = &mut self.nodes[slot];
+            node.parent = parent;
+            node.token = token;
+            node.used = self.tick;
+            node.valid = false;
+            node.exact_z = f32::NAN;
+        }
+        Some(slot)
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.nodes = Vec::new();
+        self.k_arena = Vec::new();
+        self.v_arena = Vec::new();
+        self.hf_arena = Vec::new();
+        self.tick = 0;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct QuantizedActivations {
+    values: Vec<i16>, scales: Vec<f32>, sums: Vec<f32>, panels: Vec<[f32; 16]>, result: Vec<f32>,
+}
+
+impl QuantizedActivations {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare<'a>(&mut self, m: usize, cols: usize, group: usize, qmax: f32, deinterleave: bool, mut row: impl FnMut(usize) -> &'a [f32], cancel: Option<NeuralCancelToken<'_>>) -> Option<()> {
+        let groups = cols.div_ceil(group);
+        grow(&mut self.values, m * cols, 0);
+        grow(&mut self.scales, m * groups, 0.0);
+        grow(&mut self.sums, m * groups, 0.0);
+        for mi in 0..m {
+            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+            let x = row(mi);
+            for g in 0..groups {
+                let start = g * group;
+                let len = (cols - start).min(group);
+                let xg = &x[start..start + len];
+                let mut max = 0.0f32;
+                for &b in xg {
+                    if !b.is_finite() {
+                        return None;
+                    }
+                    max = max.max(b.abs());
+                }
+                if !max.is_finite() {
+                    return None;
+                }
+                let scale = max / qmax;
+                self.scales[mi * groups + g] = scale;
+                self.sums[mi * groups + g] = if deinterleave { xg.iter().sum() } else { 0.0 };
+                let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
+                let dst = &mut self.values[mi * cols + start..mi * cols + start + len];
+                if deinterleave {
+                    for j in 0..32 {
+                        dst[j] = (xg[j * 2] * inv).round().clamp(-qmax, qmax) as i16;
+                        dst[32 + j] = (xg[j * 2 + 1] * inv).round().clamp(-qmax, qmax) as i16;
+                    }
+                } else {
+                    for (d, &v) in dst.iter_mut().zip(xg) { *d = (v * inv).round().clamp(-qmax, qmax) as i16; }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Each 32-product half stays below 2^24, so FMA evaluates these integer
+/// products exactly. The final half-sum rounds exactly like an i32 -> f32 cast.
+/// Large batches use the wider floating-point units without changing quantization.
+#[allow(clippy::too_many_arguments)]
+fn q4_matmul_tiled(
+    data: &[u8], q: &QLinearInt4G64, x: &mut QuantizedActivations, m_nodes: usize,
+    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
+) -> Option<()> {
+    let tiles = m_nodes.div_ceil(16);
+    grow(&mut x.panels, tiles * q.cols, [0.0; 16]);
+    grow(&mut x.result, m_nodes * 4, 0.0);
+    for m in 0..m_nodes {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        for (j, &v) in x.values[m * q.cols..(m + 1) * q.cols].iter().enumerate() {
+            x.panels[(m / 16) * q.cols + j][m % 16] = f32::from(v);
+        }
+    }
+    let weights = &data[q.w_off..q.w_off + q.w_len];
+    for r in (0..q.rows).step_by(4) {
+        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+        let nr = (q.rows - r).min(4);
+        x.result[..m_nodes * 4].fill(0.0);
+        for g in 0..q.n_groups {
+            let mut w = [[0.0f32; 64]; 4];
+            let scales: [f32; 4] = std::array::from_fn(|i| q.scales.get(data, (r + i.min(nr - 1)) * q.n_groups + g));
+            let mins: [f32; 4] = std::array::from_fn(|i| q.mins.get(data, (r + i.min(nr - 1)) * q.n_groups + g));
+            for (i, dst) in w.iter_mut().enumerate() {
+                let off = (r + i.min(nr - 1)) * (q.cols / 2) + g * 32;
+                for (j, &b) in weights[off..off + 32].iter().enumerate() {
+                    dst[j] = f32::from(b & 15);
+                    dst[32 + j] = f32::from(b >> 4);
+                }
+            }
+            for tile in 0..tiles {
+                let m0 = tile * 16;
+                let nc = (m_nodes - m0).min(16);
+                let off = tile * q.cols + g * 64;
+                let xp = &x.panels[off..off + 64];
+                let mut lo = [[0.0f32; 16]; 4];
+                let mut hi = [[0.0f32; 16]; 4];
+                fma_4x_kernel(&w[0][..32], &w[1][..32], &w[2][..32], &w[3][..32], &xp[..32], &mut lo);
+                fma_4x_kernel(&w[0][32..], &w[1][32..], &w[2][32..], &w[3][32..], &xp[32..], &mut hi);
+                for i in 0..nr {
+                    for c in 0..nc {
+                        let xi = (m0 + c) * q.n_groups + g;
+                        let dot = lo[i][c] + hi[i][c];
+                        x.result[(m0 + c) * 4 + i] += fma_f32(dot, scales[i] * x.scales[xi], mins[i] * x.sums[xi]);
+                    }
+                }
+            }
+        }
+        for m in 0..m_nodes {
+            let src = &x.result[m * 4..m * 4 + nr];
+            let dst = &mut out[m * q.rows + r..m * q.rows + r + nr];
+            if accumulate {
+                for (d, &value) in dst.iter_mut().zip(src) { *d += value; }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    Some(())
+}
+
+// A 1024-wide block stays within i32 even for -128 weights and -16383 activations.
+#[inline]
+fn dot_i8_i16(w: &[u8], x: &[i16]) -> i32 {
+    let mut a = [0i32; 8];
+    let (wc, wr) = w.as_chunks::<8>();
+    let (xc, xr) = x.as_chunks::<8>();
+    for (w, x) in wc.iter().zip(xc) {
+        for j in 0..8 { a[j] += i32::from(w[j] as i8) * i32::from(x[j]); }
+    }
+    let mut sum: i32 = a.iter().sum();
+    for (&w, &x) in wr.iter().zip(xr) { sum += i32::from(w as i8) * i32::from(x); }
+    sum
+}
+
+#[inline]
+fn dot_u4_i16(w: &[u8], x: &[i16]) -> i32 {
+    let mut a = [0i32; 8];
+    for (block, bytes) in w.as_chunks::<8>().0.iter().enumerate() {
+        for j in 0..8 {
+            let k = block * 8 + j;
+            a[j] += i32::from(bytes[j] & 15) * i32::from(x[k]) + i32::from(bytes[j] >> 4) * i32::from(x[32 + k]);
+        }
+    }
+    a.iter().sum()
+}
+
+#[inline]
+fn quantized_i8_dot(data: &[u8], q: &QLinearInt8, row: usize, mi: usize, x: &QuantizedActivations) -> f32 {
+    let groups = q.cols.div_ceil(1024);
+    let w = &data[q.w_off + row * q.cols..q.w_off + (row + 1) * q.cols];
+    let xv = &x.values[mi * q.cols..(mi + 1) * q.cols];
+    let mut sum = 0.0;
+    for (g, (wg, xg)) in w.chunks(1024).zip(xv.chunks(1024)).enumerate() {
+        sum = fma_f32(dot_i8_i16(wg, xg) as f32, x.scales[mi * groups + g], sum);
+    }
+    sum * q.scales.get(data, row)
 }
 
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
@@ -172,17 +468,20 @@ pub struct NeuralScratch {
     scores: Vec<f32>, hist_tokens: Vec<u16>, base_ctx: Vec<u16>, cand_tokens_tmp: Vec<u16>,
     norm_buf: String, tree_tokens: Vec<u16>, tree_pos: Vec<usize>, tree_parent: Vec<usize>,
     seq_node_offsets: Vec<(usize, usize)>, seq_node_ids: Vec<usize>,
-    tree_x: Vec<f32>, tree_h: Vec<f32>, tree_q: Vec<f32>, tree_k: Vec<f32>, tree_v: Vec<f32>,
-    tree_attn: Vec<f32>, tree_gate: Vec<f32>, tree_up: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
+    tree_x: Vec<f32>, tree_h: Vec<f32>, tree_k: Vec<f32>, tree_v: Vec<f32>,
+    work_a: Vec<f32>, work_b: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
     x_pack_16: Vec<[f32; 16]>, x_pack_8: Vec<[f32; 8]>, x_pack_4: Vec<[f32; 4]>, w_f32_buf: Vec<f32>,
     scored_nids: Vec<usize>, scored_nid_mark: Vec<u8>, logz_max: Vec<f32>, logz_sum: Vec<f32>,
-    kv_model_fp: (usize, usize, usize, usize, usize), kv_root_tokens: Vec<u16>,
-    kv_root_k: Vec<f32>, kv_root_v: Vec<f32>, kv_root_hf: Vec<f32>, kv_root_exact_z: Vec<f32>,
+    quant: QuantizedActivations,
+    kv_model_fp: (u64, usize, usize, usize, usize), kv_trie: NeuralKvTrie, tree_slots: Vec<Option<usize>>,
 }
 
 #[inline]
 fn grow<T: Copy>(v: &mut Vec<T>, min_len: usize, fill: T) {
     if v.len() < min_len {
+        if v.capacity() < min_len {
+            v.reserve_exact(min_len - v.len());
+        }
         v.resize(min_len, fill);
     }
 }
@@ -192,38 +491,134 @@ impl NeuralScratch {
 
     fn ensure_capacity(&mut self, nn: &TinyTransformerLm) {
         let (d_model, max_seq, kv_dim) = (nn.d_model, nn.max_seq_len, nn.n_kv_heads * nn.head_dim);
-        let (kv_total, hf_total) = (nn.n_layers * max_seq * kv_dim, max_seq * d_model);
-        let model_fp = (nn.data.as_slice().as_ptr() as usize, nn.data.as_slice().len(), d_model, nn.n_layers, kv_dim);
+        let model_fp = (nn.model_id, nn.data.as_slice().len(), d_model, nn.n_layers, kv_dim);
         if self.kv_model_fp != model_fp {
             self.kv_model_fp = model_fp;
-            self.kv_root_tokens.clear();
+            self.kv_trie = NeuralKvTrie::default();
         }
         grow(&mut self.scores, max_seq, 0.0);
-        grow(&mut self.kv_root_k, kv_total, 0.0);
-        grow(&mut self.kv_root_v, kv_total, 0.0);
-        grow(&mut self.kv_root_hf, hf_total, 0.0);
-        grow(&mut self.kv_root_exact_z, max_seq, f32::NAN);
+
     }
 
-    fn ensure_tree_capacity(&mut self, nn: &TinyTransformerLm, m_nodes: usize) {
+    fn match_cached_tree(&mut self, nn: &TinyTransformerLm) -> usize {
+        let n = self.tree_tokens.len();
+        self.tree_slots.clear();
+        self.tree_slots.resize(n, None);
+        self.kv_trie.tick = self.kv_trie.tick.wrapping_add(1);
+        let mut pinned = [false; MAX_KV_CACHE_NODES];
+        for i in 0..n {
+            let p = self.tree_parent[i];
+            if p != usize::MAX && self.tree_slots[p].is_none() { continue; }
+            let parent = if p == usize::MAX { None } else { self.tree_slots[p] };
+            if let Some(slot) = self.kv_trie.find(parent, self.tree_tokens[i]) {
+                self.tree_slots[i] = Some(slot);
+                pinned[slot] = true;
+                self.kv_trie.nodes[slot].used = self.kv_trie.tick;
+            }
+        }
+        let mut order: Vec<usize> = (0..n).filter(|&i| self.tree_slots[i].is_some()).collect();
+        let reused = order.len();
+        order.extend((0..n).filter(|&i| self.tree_slots[i].is_none()));
+        let mut remap = vec![0; n];
+        for (new, &old) in order.iter().enumerate() { remap[old] = new; }
+        let tokens: Vec<_> = order.iter().map(|&i| self.tree_tokens[i]).collect();
+        let positions: Vec<_> = order.iter().map(|&i| self.tree_pos[i]).collect();
+        let parents: Vec<_> = order.iter().map(|&i| {
+            let p = self.tree_parent[i];
+            if p == usize::MAX { p } else { remap[p] }
+        }).collect();
+        let slots: Vec<_> = order.iter().map(|&i| self.tree_slots[i]).collect();
+        self.tree_tokens = tokens;
+        self.tree_pos = positions;
+        self.tree_parent = parents;
+        self.tree_slots = slots;
+        for nid in &mut self.seq_node_ids { *nid = remap[*nid]; }
+        for i in reused..n {
+            let p = self.tree_parent[i];
+            if p != usize::MAX && self.tree_slots[p].is_none() { continue; }
+            let parent = if p == usize::MAX { None } else { self.tree_slots[p] };
+            if let Some(slot) = self.kv_trie.reserve(parent, self.tree_tokens[i], &pinned, nn) {
+                self.tree_slots[i] = Some(slot);
+                pinned[slot] = true;
+            }
+        }
+        reused
+    }
+
+    fn ensure_tree_capacity(&mut self, nn: &TinyTransformerLm, m_nodes: usize, delta_m: usize) {
         let (d_model, d_ff) = (nn.d_model, nn.d_ff);
         let (q_dim, kv_dim) = (nn.n_heads * nn.head_dim, nn.n_kv_heads * nn.head_dim);
         let max_cols = d_model.max(q_dim).max(d_ff);
+        let work_dim = d_ff.max(q_dim);
         grow(&mut self.scores, nn.max_seq_len, 0.0);
-        grow(&mut self.tree_x, m_nodes * d_model, 0.0);
-        grow(&mut self.tree_h, m_nodes * d_model, 0.0);
-        grow(&mut self.tree_q, m_nodes * q_dim, 0.0);
-        grow(&mut self.tree_k, m_nodes * kv_dim, 0.0);
-        grow(&mut self.tree_v, m_nodes * kv_dim, 0.0);
-        grow(&mut self.tree_attn, m_nodes * q_dim, 0.0);
-        grow(&mut self.tree_gate, m_nodes * d_ff, 0.0);
-        grow(&mut self.tree_up, m_nodes * d_ff, 0.0);
-        grow(&mut self.tree_hf, m_nodes * d_model, 0.0);
-        grow(&mut self.tree_log_z, m_nodes, f32::NAN);
-        grow(&mut self.x_pack_16, ((m_nodes / 16) + 1) * max_cols, [0.0; 16]);
-        grow(&mut self.x_pack_8, max_cols, [0.0; 8]);
-        grow(&mut self.x_pack_4, max_cols, [0.0; 4]);
-        grow(&mut self.w_f32_buf, 4 * max_cols, 0.0);
+        if delta_m > 0 {
+            let delta_cap = delta_m.next_multiple_of(32);
+            grow(&mut self.tree_x, delta_cap * d_model, 0.0);
+            grow(&mut self.tree_h, delta_cap * d_model, 0.0);
+            grow(&mut self.work_a, delta_cap * work_dim, 0.0);
+            grow(&mut self.work_b, delta_cap * work_dim, 0.0);
+            let use_int4 = (nn.arch_flags & FLAG_LAYER_INT4_G64) != 0;
+            if use_int4 || max_cols >= 512 {
+                let max_groups = max_cols.div_ceil(if use_int4 { 64 } else { 1024 });
+                grow(&mut self.quant.values, delta_cap * max_cols, 0);
+                grow(&mut self.quant.scales, delta_cap * max_groups, 0.0);
+                grow(&mut self.quant.sums, delta_cap * max_groups, 0.0);
+                if use_int4 {
+                    grow(&mut self.quant.panels, (delta_cap / 16) * max_cols, [0.0; 16]);
+                    grow(&mut self.quant.result, delta_cap * 4, 0.0);
+                }
+            }
+            // Integer-only models never materialize float weight or activation panels.
+            if !use_int4 && d_model.min(q_dim).min(d_ff) < 512 {
+                grow(&mut self.x_pack_16, ((delta_cap / 16) + 1) * max_cols, [0.0; 16]);
+                grow(&mut self.x_pack_8, max_cols, [0.0; 8]);
+                grow(&mut self.x_pack_4, max_cols, [0.0; 4]);
+                grow(&mut self.w_f32_buf, 4 * max_cols, 0.0);
+            }
+        }
+        let m_cap = m_nodes.next_multiple_of(32);
+        grow(&mut self.tree_k, m_cap * kv_dim, 0.0);
+        grow(&mut self.tree_v, m_cap * kv_dim, 0.0);
+        grow(&mut self.tree_hf, m_cap * d_model, 0.0);
+        grow(&mut self.tree_log_z, m_cap, f32::NAN);
+    }
+
+    /// Release oversized temporary layer buffers on sentence commit while keeping `kv_trie` warm.
+    pub fn trim_transient(&mut self) {
+        fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+            v.clear();
+            if v.capacity() > max_cap {
+                *v = Vec::new();
+            }
+        }
+        for buf in [
+            &mut self.tree_x, &mut self.tree_h, &mut self.tree_k, &mut self.tree_v,
+            &mut self.work_a, &mut self.work_b,
+            &mut self.tree_hf, &mut self.tree_log_z, &mut self.w_f32_buf,
+            &mut self.logz_max, &mut self.logz_sum,
+            &mut self.quant.scales, &mut self.quant.sums, &mut self.quant.result,
+        ] {
+            trim_vec(buf, IDLE_BUF_CAP_FLOATS);
+        }
+        trim_vec(&mut self.quant.values, IDLE_BUF_CAP_FLOATS * 2);
+        trim_vec(&mut self.quant.panels, IDLE_BUF_CAP_FLOATS / 16);
+        trim_vec(&mut self.x_pack_16, IDLE_BUF_CAP_FLOATS / 16);
+        trim_vec(&mut self.x_pack_8, IDLE_BUF_CAP_FLOATS / 8);
+        trim_vec(&mut self.x_pack_4, IDLE_BUF_CAP_FLOATS / 4);
+        trim_vec(&mut self.tree_tokens, 256);
+        trim_vec(&mut self.tree_pos, 256);
+        trim_vec(&mut self.tree_parent, 256);
+        trim_vec(&mut self.seq_node_offsets, 64);
+        trim_vec(&mut self.seq_node_ids, 1024);
+        trim_vec(&mut self.tree_slots, 256);
+        trim_vec(&mut self.scored_nids, 256);
+        trim_vec(&mut self.scored_nid_mark, 256);
+    }
+
+    /// Release all scratch and KV-trie memory when a session is fully reset.
+    pub fn clear_and_shrink(&mut self) {
+        self.trim_transient();
+        self.kv_trie.clear_and_shrink();
     }
 }
 
@@ -233,16 +628,20 @@ pub struct NeuralFusionParams {
     pub eos_w: f32, pub gate_tau: f32, pub backoff_gate_boost: f32,
 }
 
+struct CodepointMap {
+    bmp: Box<[u16; BMP_TABLE_LEN]>, ext: HashMap<u32, u16>,
+}
+
 pub struct TinyTransformerLm {
-    data: MmapBytes, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
+    data: MmapBytes, model_id: u64, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
     pub n_heads: usize, pub n_kv_heads: usize, pub head_dim: usize, pub d_ff: usize,
     pub max_seq_len: usize, pub rope_theta: f32, pub rms_eps: f32, top_k_rerank: usize,
     regimes: [NeuralFusionParams; 3], arch_flags: u32, bos_id: u16, eos_id: u16,
-    bos_first_tok_scale: f32, byte_to_id: [u16; 256], bpe_merges: HashMap<u32, (u32, u16)>,
-    bmp_cp2id: Box<[u16; BMP_TABLE_LEN]>, ext_cp2id: HashMap<u32, u16>,
+    bos_first_tok_scale: f32, byte_to_id: [u16; 256], bpe_merges: OnceLock<Box<[u64]>>, merges_offset: usize, merges_count: usize,
+    codepoint_map: OnceLock<CodepointMap>, vocab_offset: usize, vocab_end: usize,
     cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinearInt8, layers: Vec<TransformerLayer>,
-    final_norm_w: Vec<f32>, lm_head: Option<QLinearInt8>, lm_bias: Vec<f32>,
-    snlm_w_z: Vec<f32>, snlm_b_z: f32, exact_log_z: bool,
+    final_norm_w: FloatTable, lm_head: Option<QLinearInt8>, lm_bias: FloatTable,
+    snlm_w_z: FloatTable, snlm_b_z: f32, exact_log_z: bool, override_mask: u8,
 }
 
 impl std::fmt::Debug for TinyTransformerLm {
@@ -297,16 +696,12 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Dequantize one Group-64 4-bit affine block (`32` bytes -> `64` `f32`s) into `[even 32 | odd 32]`.
-#[inline(always)]
-fn dequant_u4_g64_deinterleaved(w32: &[u8; 32], scale: f32, min: f32, dst: &mut [f32; 64]) {
-    let (lo_dst, hi_dst) = dst.split_at_mut(32);
-    for (d, &b) in lo_dst.iter_mut().zip(w32.iter()) {
-        *d = fma_f32(u32::from(b & 0x0F) as f32, scale, min);
+fn dot_table(table: FloatTable, data: &[u8], x: &[f32]) -> f32 {
+    let mut acc = [0.0; 8];
+    for (i, (w, &v)) in table.iter(data).zip(x).enumerate() {
+        acc[i % 8] = fma_f32(w, v, acc[i % 8]);
     }
-    for (d, &b) in hi_dst.iter_mut().zip(w32.iter()) {
-        *d = fma_f32(u32::from(b >> 4) as f32, scale, min);
-    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
 #[inline(always)]
@@ -314,20 +709,6 @@ fn dequant_i8_row_to_f32(src: &[u8], scale: f32, dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
     for (d, &b) in dst.iter_mut().zip(src.iter()) {
         *d = (b as i8 as f32) * scale;
-    }
-}
-
-#[inline(always)]
-fn dequant_q4_row_to_f32(w_all: &[u8], q4: &QLinearInt4G64, r: usize, dst: &mut [f32]) {
-    let row_bytes = q4.cols / 2;
-    for g in 0..q4.n_groups {
-        let k0 = g * 64;
-        dequant_u4_g64_deinterleaved(
-            w_all[r * row_bytes + g * 32..r * row_bytes + (g + 1) * 32].try_into().unwrap(),
-            q4.scales[r * q4.n_groups + g],
-            q4.mins[r * q4.n_groups + g],
-            (&mut dst[k0..k0 + 64]).try_into().unwrap(),
-        );
     }
 }
 
@@ -358,21 +739,6 @@ fn fma_1x_kernel<const W: usize>(w0: &[f32], xp: &[[f32; W]], acc: &mut [f32; W]
         for c in 0..W { a0[c] = fma_f32(v0, x[c], a0[c]); }
     }
     *acc = a0;
-}
-
-#[inline(always)]
-fn pack_x_panel_int4<const W: usize>(x_batch: &[f32], cols: usize, m_base: usize, p_len: usize, n_g: usize, dst: &mut [[f32; W]]) {
-    dst[..n_g * 64].fill([0.0; W]);
-    for c in 0..p_len {
-        let x_m = &x_batch[(m_base + c) * cols..];
-        for gl in 0..n_g {
-            let (xg, k0) = (&x_m[gl * 64..(gl + 1) * 64], gl * 64);
-            for i in 0..32 {
-                dst[k0 + i][c] = xg[2 * i];
-                dst[k0 + 32 + i][c] = xg[2 * i + 1];
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -547,50 +913,69 @@ fn eval_1row_on_panels(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn qlinear_matmul_batch(
     data: &[u8], q: &QLinear, x_batch: &[f32], m_nodes: usize, out_batch: &mut [f32], accumulate: bool,
     x_pack_16: &mut [[f32; 16]], x_pack_8: &mut [[f32; 8]], x_pack_4: &mut [[f32; 4]], w_f32_buf: &mut [f32],
 ) {
-    if m_nodes == 0 {
-        return;
-    }
-    let (rows, cols) = match q {
-        QLinear::Int8(q8) => {
-            pack_contiguous_panels(m_nodes, q8.cols, x_pack_16, x_pack_8, x_pack_4, |m| {
-                &x_batch[m * q8.cols..(m + 1) * q8.cols]
-            });
-            (q8.rows, q8.cols)
-        }
-        QLinear::Int4G64(q4) => {
-            let (cols, n_g) = (q4.cols, q4.n_groups);
-            let (mut ml, mut p16_idx) = (0usize, 0usize);
-            while ml < m_nodes {
-                let rem = m_nodes - ml;
-                if rem > 8 {
-                    let p_len = rem.min(16);
-                    pack_x_panel_int4(x_batch, cols, ml, p_len, n_g, &mut x_pack_16[p16_idx * cols..(p16_idx + 1) * cols]);
-                    ml += p_len;
-                    p16_idx += 1;
-                } else if rem > 4 {
-                    pack_x_panel_int4(x_batch, cols, ml, rem, n_g, &mut x_pack_8[..cols]);
-                    ml += rem;
-                } else {
-                    pack_x_panel_int4(x_batch, cols, ml, rem, n_g, &mut x_pack_4[..cols]);
-                    ml += rem;
-                }
-            }
-            (q4.rows, cols)
-        }
-    };
+    qlinear_matmul_batch_cancellable(data, q, x_batch, m_nodes, out_batch, accumulate,
+        x_pack_16, x_pack_8, x_pack_4, w_f32_buf, &mut QuantizedActivations::default(), None).unwrap();
+}
 
-    let dequant_row = |row_idx: usize, dst: &mut [f32]| match q {
-        QLinear::Int8(q8) => dequant_i8_row_to_f32(&data[q8.w_off + row_idx * cols..q8.w_off + (row_idx + 1) * cols], q8.scales[row_idx], dst),
-        QLinear::Int4G64(q4) => dequant_q4_row_to_f32(&data[q4.w_off..q4.w_off + q4.w_len], q4, row_idx, dst),
+#[allow(clippy::too_many_arguments)]
+fn qlinear_matmul_batch_cancellable(
+    data: &[u8], q: &QLinear, x_batch: &[f32], m_nodes: usize, out_batch: &mut [f32], accumulate: bool,
+    x_pack_16: &mut [[f32; 16]], x_pack_8: &mut [[f32; 8]], x_pack_4: &mut [[f32; 4]], w_f32_buf: &mut [f32], quant: &mut QuantizedActivations, cancel: Option<NeuralCancelToken<'_>>,
+) -> Option<()> {
+    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+    if m_nodes == 0 {
+        return Some(());
+    }
+    let (rows, cols, int4) = match q {
+        QLinear::Int8(q) => (q.rows, q.cols, false),
+        QLinear::Int4G64(q) => (q.rows, q.cols, true),
+    };
+    // Small int8 matrices avoid activation packing overhead.
+    if int4 || cols >= 512 {
+        quant.prepare(m_nodes, cols, if int4 { 64 } else { 1024 }, if int4 { 32767.0 } else { 16383.0 }, int4,
+            |m| &x_batch[m * cols..(m + 1) * cols], cancel)?;
+        if let QLinear::Int4G64(q4) = q {
+            if m_nodes >= 16 { return q4_matmul_tiled(data, q4, quant, m_nodes, out_batch, accumulate, cancel); }
+        }
+        for r in 0..rows {
+            if r % 4 == 0 && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+            for m in 0..m_nodes {
+                let value = match q {
+                    QLinear::Int8(q) => quantized_i8_dot(data, q, r, m, quant),
+                    QLinear::Int4G64(q) => {
+                        let weights = &data[q.w_off..q.w_off + q.w_len];
+                        let mut sum = 0.0;
+                        for g in 0..q.n_groups {
+                            let off = r * (cols / 2) + g * 32;
+                            let xoff = m * cols + g * 64;
+                            let i = m * q.n_groups + g;
+                            let dot = dot_u4_i16(&weights[off..off + 32], &quant.values[xoff..xoff + 64]);
+                            let scale = q.scales.get(data, r * q.n_groups + g) * quant.scales[i];
+                            sum += fma_f32(dot as f32, scale, q.mins.get(data, r * q.n_groups + g) * quant.sums[i]);
+                        }
+                        sum
+                    }
+                };
+                if accumulate { out_batch[m * rows + r] += value; } else { out_batch[m * rows + r] = value; }
+            }
+        }
+        return Some(());
+    }
+    let QLinear::Int8(q8) = q else { unreachable!("int4 uses integer GEMM") };
+    pack_contiguous_panels(m_nodes, cols, x_pack_16, x_pack_8, x_pack_4, |m| &x_batch[m * cols..(m + 1) * cols]);
+    let dequant_row = |row: usize, dst: &mut [f32]| {
+        dequant_i8_row_to_f32(&data[q8.w_off + row * cols..q8.w_off + (row + 1) * cols], q8.scales.get(data, row), dst);
     };
 
     let mut r = 0usize;
     while r + 4 <= rows {
+        if r.is_multiple_of(4) && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
         let (w0, rest) = w_f32_buf[..4 * cols].split_at_mut(cols);
         let (w1, rest) = rest.split_at_mut(cols);
         let (w2, w3) = rest.split_at_mut(cols);
@@ -611,20 +996,21 @@ fn qlinear_matmul_batch(
         });
         r += 1;
     }
+    Some(())
 }
 
 #[inline]
-fn rms_norm(x: &[f32], norm_w: &[f32], rms_eps: f32, out: &mut [f32]) {
+fn rms_norm(x: &[f32], norm_w: &FloatTable, data: &[u8], rms_eps: f32, out: &mut [f32]) {
     let inv_rms = 1.0f32 / ((dot_f32(x, x) / (x.len() as f32)) + rms_eps).sqrt();
-    for ((dst, &v), &w) in out.iter_mut().zip(x.iter()).zip(norm_w.iter()) {
+    for ((dst, &v), w) in out.iter_mut().zip(x.iter()).zip(norm_w.iter(data)) {
         *dst = v * inv_rms * w;
     }
 }
 
 #[inline]
-fn rms_norm_in_place(x: &mut [f32], norm_w: &[f32], rms_eps: f32) {
+fn rms_norm_in_place(x: &mut [f32], norm_w: &FloatTable, data: &[u8], rms_eps: f32) {
     let inv_rms = 1.0f32 / ((dot_f32(x, x) / (x.len() as f32)) + rms_eps).sqrt();
-    for (v, &w) in x.iter_mut().zip(norm_w.iter()) {
+    for (v, w) in x.iter_mut().zip(norm_w.iter(data)) {
         *v = *v * inv_rms * w;
     }
 }
@@ -654,8 +1040,12 @@ impl TinyTransformerLm {
     pub fn is_mmap(&self) -> bool { self.data.is_mapped() }
     pub fn format_tag(&self) -> &'static str { if self.is_bpe() { "TGRNN02" } else { "TGRNN01" } }
     pub fn top_k_rerank(&self) -> usize { self.top_k_rerank }
-    pub fn set_exact_log_z(&mut self, exact: bool) { self.exact_log_z = exact; }
+    pub fn set_exact_log_z(&mut self, exact: bool) {
+        self.exact_log_z = exact;
+        self.override_mask |= OVERRIDE_EXACT_Z;
+    }
     pub fn exact_log_z(&self) -> bool { self.exact_log_z }
+    pub fn override_mask(&self) -> u8 { self.override_mask }
     pub fn is_bpe(&self) -> bool { (self.arch_flags & FLAG_BPE_TOKENIZER) != 0 }
     pub fn bos_id(&self) -> u16 { self.bos_id }
     pub fn eos_id(&self) -> u16 { self.eos_id }
@@ -679,10 +1069,16 @@ impl TinyTransformerLm {
     }
 
     pub fn override_params(&mut self, alpha: Option<f32>, eos_w: Option<f32>, gate_tau: Option<f32>) {
+        let a = alpha.filter(|v| v.is_finite());
+        let e = eos_w.filter(|v| v.is_finite());
+        let g = gate_tau.filter(|v| v.is_finite());
+        if a.is_some() { self.override_mask |= OVERRIDE_ALPHA; }
+        if e.is_some() { self.override_mask |= OVERRIDE_EOS_W; }
+        if g.is_some() { self.override_mask |= OVERRIDE_GATE; }
         for r in &mut self.regimes {
-            if let Some(a) = alpha.filter(|v| v.is_finite()) { r.alpha = a; }
-            if let Some(e) = eos_w.filter(|v| v.is_finite()) { r.eos_w = e; }
-            if let Some(g) = gate_tau.filter(|v| v.is_finite()) { r.gate_tau = g; }
+            if let Some(a) = a { r.alpha = a; }
+            if let Some(e) = e { r.eos_w = e; }
+            if let Some(g) = g { r.gate_tau = g; }
         }
     }
 
@@ -692,10 +1088,16 @@ impl TinyTransformerLm {
         char_gamma: Option<f32>,
         backoff_gate_boost: Option<f32>,
     ) {
+        let l = lambda_s1.filter(|v| v.is_finite());
+        let g = char_gamma.filter(|v| v.is_finite());
+        let b = backoff_gate_boost.filter(|v| v.is_finite());
+        if l.is_some() { self.override_mask |= OVERRIDE_LAMBDA; }
+        if g.is_some() { self.override_mask |= OVERRIDE_GAMMA; }
+        if b.is_some() { self.override_mask |= OVERRIDE_BO_GATE; }
         for r in &mut self.regimes {
-            if let Some(l) = lambda_s1.filter(|v| v.is_finite()) { r.lambda_s1 = l.clamp(0.0, 1.0); }
-            if let Some(g) = char_gamma.filter(|v| v.is_finite()) { r.char_gamma = g; }
-            if let Some(b) = backoff_gate_boost.filter(|v| v.is_finite()) { r.backoff_gate_boost = b; }
+            if let Some(l) = l { r.lambda_s1 = l.clamp(0.0, 1.0); }
+            if let Some(g) = g { r.char_gamma = g; }
+            if let Some(b) = b { r.backoff_gate_boost = b; }
         }
     }
 
@@ -823,12 +1225,7 @@ impl TinyTransformerLm {
         let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
 
         let vb = &d[vocab_offset..vocab_end];
-        let bmp_init = if use_bpe { u16::MAX } else { UNK_ID };
-        let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> =
-            vec![bmp_init; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
-        let mut ext_cp2id = HashMap::new();
         let mut byte_to_id = [u16::MAX; 256];
-        let mut bpe_merges = HashMap::new();
         let mut vpos = 0usize;
 
         for id in 0..vocab_size {
@@ -843,30 +1240,11 @@ impl TinyTransformerLm {
                 if len == 1 && tid != bos_id && tid != eos_id && byte_to_id[raw_bytes[0] as usize] == u16::MAX {
                     byte_to_id[raw_bytes[0] as usize] = tid;
                 }
-                if tid != bos_id && tid != eos_id {
-                    if let Ok(tok_str) = std::str::from_utf8(raw_bytes) {
-                        let mut chars = tok_str.chars();
-                        if let (Some(c), None) = (chars.next(), chars.next()) {
-                            let cp = c as u32;
-                            if cp < BMP_TABLE_LEN as u32 {
-                                if bmp_cp2id[cp as usize] == u16::MAX { bmp_cp2id[cp as usize] = tid; }
-                            } else {
-                                ext_cp2id.entry(cp).or_insert(tid);
-                            }
-                        }
-                    }
-                }
             } else {
                 let tok_str = std::str::from_utf8(raw_bytes).map_err(|_| "Invalid UTF-8 in TGRNN01 vocab".to_string())?;
                 if let Some(&expected) = SPECIAL_TOKENS.get(id) {
                     if tok_str != expected {
                         return Err(format!("TGRNN01 special token mismatch at id {id}"));
-                    }
-                } else {
-                    let mut chars = tok_str.chars();
-                    if let (Some(c), None) = (chars.next(), chars.next()) {
-                        let cp = c as u32;
-                        if cp < BMP_TABLE_LEN as u32 { bmp_cp2id[cp as usize] = tid; } else { ext_cp2id.insert(cp, tid); }
                     }
                 }
             }
@@ -882,14 +1260,12 @@ impl TinyTransformerLm {
                 if merges_bytes != expected || merges_offset < HEADER_SIZE || merges_end > d.len() {
                     return Err("Invalid TGRNN02 merges table bounds".to_string());
                 }
-                bpe_merges.reserve(merges_count);
                 for rank in 0..merges_count {
                     let off = merges_offset + rank * 6;
                     let (left, right, merged) = (rd_u16(d, off), rd_u16(d, off + 2), rd_u16(d, off + 4));
                     if [left, right, merged].into_iter().any(|t| usize::from(t) >= vocab_size) {
                         return Err("TGRNN02 merge token ID out of range".to_string());
                     }
-                    bpe_merges.entry((u32::from(left) << 16) | u32::from(right)).or_insert((rank as u32, merged));
                 }
             } else if merges_bytes != 0 {
                 return Err("TGRNN02 merges_bytes must be 0 when merges_count=0".to_string());
@@ -903,63 +1279,117 @@ impl TinyTransformerLm {
 
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            let attn_norm_w = read_f32_vec(d, &mut wpos, weights_end, d_model, "attn_norm_w")?;
+            let attn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "attn_norm_w")?;
             let w_q = read_layer_qlinear(d, &mut wpos, weights_end, q_dim, d_model, use_int4_g64, "w_q")?;
             let w_k = read_layer_qlinear(d, &mut wpos, weights_end, kv_dim, d_model, use_int4_g64, "w_k")?;
             let w_v = read_layer_qlinear(d, &mut wpos, weights_end, kv_dim, d_model, use_int4_g64, "w_v")?;
             let (q_norm_w, k_norm_w) = if has_qk_norm {
-                (Some(read_f32_vec(d, &mut wpos, weights_end, head_dim, "q_norm_w")?), Some(read_f32_vec(d, &mut wpos, weights_end, head_dim, "k_norm_w")?))
+                (Some(read_float_table(d, &mut wpos, weights_end, head_dim, "q_norm_w")?), Some(read_float_table(d, &mut wpos, weights_end, head_dim, "k_norm_w")?))
             } else {
                 (None, None)
             };
             let w_o = read_layer_qlinear(d, &mut wpos, weights_end, d_model, q_dim, use_int4_g64, "w_o")?;
-            let ffn_norm_w = read_f32_vec(d, &mut wpos, weights_end, d_model, "ffn_norm_w")?;
+            let ffn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "ffn_norm_w")?;
             let w_gate = read_layer_qlinear(d, &mut wpos, weights_end, d_ff, d_model, use_int4_g64, "w_gate")?;
             let w_up = read_layer_qlinear(d, &mut wpos, weights_end, d_ff, d_model, use_int4_g64, "w_up")?;
             let w_down = read_layer_qlinear(d, &mut wpos, weights_end, d_model, d_ff, use_int4_g64, "w_down")?;
             layers.push(TransformerLayer { attn_norm_w, w_q, w_k, w_v, q_norm_w, k_norm_w, w_o, ffn_norm_w, w_gate, w_up, w_down });
         }
 
-        let final_norm_w = read_f32_vec(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
+        let final_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
         let lm_head = if tied_lm_head { None } else { Some(read_qlinear_int8(d, &mut wpos, weights_end, vocab_size, d_model, "lm_head")?) };
-        let lm_bias = if no_lm_bias { Vec::new() } else { read_f32_vec(d, &mut wpos, weights_end, vocab_size, "lm_bias")? };
-        let snlm_w_z = read_f32_vec(d, &mut wpos, weights_end, d_model, "snlm_w_z")?;
-        let snlm_b_z = read_f32_vec(d, &mut wpos, weights_end, 1, "snlm_b_z")?[0];
+        let lm_bias = if no_lm_bias { FloatTable::default() } else { read_float_table(d, &mut wpos, weights_end, vocab_size, "lm_bias")? };
+        let snlm_w_z = read_float_table(d, &mut wpos, weights_end, d_model, "snlm_w_z")?;
+        let snlm_b_z = read_float_table(d, &mut wpos, weights_end, 1, "snlm_b_z")?.get(d, 0);
+        if !snlm_b_z.is_finite() {
+            return Err("TGRNN non-finite f32 in snlm_b_z".into());
+        }
 
         if wpos > weights_end || weights_end - wpos > MAX_WEIGHTS_TRAILING_PAD {
             return Err("TGRNN weights size mismatch".to_string());
         }
 
-        // Pre-fault 4 KB mmap PTEs for interactive-sized models (<= 64 MB) at load time.
-        if d.len() <= 64 * 1024 * 1024 {
-            let touch = d[weights_offset..weights_end].iter().step_by(4096).fold(0u8, |acc, &b| acc ^ b);
-            std::hint::black_box(touch);
+        // Owned inputs (including corruption tests) are fully validated. Mapped models
+        // retain demand paging: loading validates structure without reading weight pages.
+        if !data.is_mapped() {
+            let mut tables = vec![tok_emb.scales, final_norm_w, lm_bias, snlm_w_z];
+            if let Some(head) = &lm_head { tables.push(head.scales); }
+            for layer in &layers {
+                tables.extend([layer.attn_norm_w, layer.ffn_norm_w]);
+                tables.extend(layer.q_norm_w);
+                tables.extend(layer.k_norm_w);
+                for q in [&layer.w_q, &layer.w_k, &layer.w_v, &layer.w_o, &layer.w_gate, &layer.w_up, &layer.w_down] {
+                    match q {
+                        QLinear::Int8(q) => tables.push(q.scales),
+                        QLinear::Int4G64(q) => tables.extend([q.scales, q.mins]),
+                    }
+                }
+            }
+            if tables.iter().any(|t| t.iter(d).any(|v| !v.is_finite())) {
+                return Err("TGRNN non-finite weight table".to_string());
+            }
         }
 
         let half = head_dim / 2;
         let mut cos_table = Vec::with_capacity(max_seq_len * half);
         let mut sin_table = Vec::with_capacity(max_seq_len * half);
+        let rope_denoms: Vec<_> = (0..half).map(|i| rope_theta.powf((2 * i) as f32 / head_dim as f32)).collect();
         for pos in 0..max_seq_len {
-            for i in 0..half {
-                let angle = (pos as f32) / rope_theta.powf((2 * i) as f32 / head_dim as f32);
+            for &denom in &rope_denoms {
+                let angle = (pos as f32) / denom;
                 cos_table.push(angle.cos());
                 sin_table.push(angle.sin());
             }
         }
 
         Ok(Self {
-            data, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
+            data, model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
             rope_theta, rms_eps, top_k_rerank, regimes, arch_flags, bos_id, eos_id, bos_first_tok_scale,
-            byte_to_id, bpe_merges, bmp_cp2id, ext_cp2id, cos_table, sin_table, tok_emb, layers,
+            byte_to_id, bpe_merges: OnceLock::new(), merges_offset, merges_count, codepoint_map: OnceLock::new(), vocab_offset, vocab_end, cos_table, sin_table, tok_emb, layers,
             final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z,
             exact_log_z: (arch_flags & FLAG_EXACT_LOG_Z) != 0,
+            override_mask: 0,
+        })
+    }
+
+    fn codepoint_map(&self) -> &CodepointMap {
+        self.codepoint_map.get_or_init(|| {
+            let use_bpe = self.is_bpe();
+            let unmapped = if use_bpe { u16::MAX } else { UNK_ID };
+            let mut bmp: Box<[u16; BMP_TABLE_LEN]> = vec![unmapped; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
+            let mut ext = HashMap::new();
+            let mut off = self.vocab_offset;
+            let data = &self.data.as_slice()[..self.vocab_end];
+            for tid in 0..self.vocab_size {
+                let len = rd_u16(data, off) as usize;
+                off += 2;
+                let bytes = &data[off..off + len];
+                off += len;
+                if len > 4 || (use_bpe && (tid == usize::from(self.bos_id) || tid == usize::from(self.eos_id)))
+                    || (!use_bpe && tid < SPECIAL_TOKENS.len()) { continue; }
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    let mut chars = text.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        let cp = ch as u32;
+                        if cp < BMP_TABLE_LEN as u32 {
+                            if !use_bpe || bmp[cp as usize] == unmapped { bmp[cp as usize] = tid as u16; }
+                        } else if use_bpe {
+                            ext.entry(cp).or_insert(tid as u16);
+                        } else {
+                            ext.insert(cp, tid as u16);
+                        }
+                    }
+                }
+            }
+            CodepointMap { bmp, ext }
         })
     }
 
     #[inline]
     pub fn cp_to_id(&self, cp: u32) -> u16 {
         let unmapped = if self.is_bpe() { u16::MAX } else { UNK_ID };
-        if cp < BMP_TABLE_LEN as u32 { self.bmp_cp2id[cp as usize] } else { self.ext_cp2id.get(&cp).copied().unwrap_or(unmapped) }
+        let map = self.codepoint_map();
+        if cp < BMP_TABLE_LEN as u32 { map.bmp[cp as usize] } else { map.ext.get(&cp).copied().unwrap_or(unmapped) }
     }
 
     #[inline]
@@ -992,12 +1422,16 @@ impl TinyTransformerLm {
         }
         let start_idx = out.len();
         out.extend(norm_buf.as_bytes().iter().map(|&b| self.byte_to_id[b as usize]));
-        if !self.bpe_merges.is_empty() {
+        if out.len() - start_idx >= 32 && self.merges_count != 0 {
+            self.merge_bpe_heap(out, start_idx);
+            return;
+        }
+        if self.merges_count != 0 {
             while out.len() - start_idx >= 2 {
                 let (mut best_rank, mut best_idx, mut best_merged) = (u32::MAX, usize::MAX, 0u16);
                 for i in start_idx..(out.len() - 1) {
                     let key = (u32::from(out[i]) << 16) | u32::from(out[i + 1]);
-                    if let Some(&(rank, merged)) = self.bpe_merges.get(&key) {
+                    if let Some((rank, merged)) = self.find_merge(key) {
                         if best_idx == usize::MAX || rank < best_rank {
                             (best_rank, best_idx, best_merged) = (rank, i, merged);
                         }
@@ -1010,6 +1444,59 @@ impl TinyTransformerLm {
                 out.remove(best_idx + 1);
             }
         }
+    }
+
+    fn merge_bpe_heap(&self, out: &mut Vec<u16>, start: usize) {
+        let end = out.len();
+        let mut next: Vec<usize> = (start + 1..=end).collect();
+        let mut prev: Vec<usize> = (start..end).map(|i| i.wrapping_sub(1)).collect();
+        let mut heap = BinaryHeap::new();
+        let enqueue = |i: usize, j: usize, out: &[u16], heap: &mut BinaryHeap<_>| {
+            if j < end {
+                let key = (u32::from(out[i]) << 16) | u32::from(out[j]);
+                if let Some((rank, merged)) = self.find_merge(key) {
+                    heap.push(Reverse((rank, i, j, merged, out[i], out[j])));
+                }
+            }
+        };
+        for i in start..end - 1 { enqueue(i, i + 1, out, &mut heap); }
+        while let Some(Reverse((_, i, j, merged, left, right))) = heap.pop() {
+            if next[i - start] != j || out[i] != left || out[j] != right { continue; }
+            out[i] = merged;
+            let after = next[j - start];
+            next[i - start] = after;
+            next[j - start] = end;
+            if after < end { prev[after - start] = i; }
+            let before = prev[i - start];
+            if before >= start && before < i { enqueue(before, i, out, &mut heap); }
+            enqueue(i, after, out, &mut heap);
+        }
+        let (mut read, mut write) = (start, start);
+        while read < end {
+            out[write] = out[read];
+            write += 1;
+            read = next[read - start];
+        }
+        out.truncate(write);
+    }
+
+    #[inline]
+    fn find_merge(&self, key: u32) -> Option<(u32, u16)> {
+        let merges = self.bpe_merges.get_or_init(|| {
+            let data = self.data.as_slice();
+            let mut entries = Vec::with_capacity(self.merges_count);
+            for rank in 0..self.merges_count {
+                let off = self.merges_offset + rank * 6;
+                let pair = (u32::from(rd_u16(data, off)) << 16) | u32::from(rd_u16(data, off + 2));
+                entries.push((u64::from(pair) << 32) | rank as u64);
+            }
+            entries.sort_unstable();
+            entries.dedup_by_key(|entry| *entry >> 32);
+            entries.into_boxed_slice()
+        });
+        let i = merges.binary_search_by_key(&key, |entry| (entry >> 32) as u32).ok()?;
+        let rank = merges[i] as u32;
+        Some((rank, rd_u16(self.data.as_slice(), self.merges_offset + rank as usize * 6 + 4)))
     }
 
     fn tokenize_char_v1(&self, s: &str, out: &mut Vec<u16>) {
@@ -1106,8 +1593,8 @@ impl TinyTransformerLm {
         let id = (next_token_id as usize).min(self.vocab_size - 1);
         let head = self.lm_head_ref();
         let row = &self.data.as_slice()[head.w_off + id * self.d_model..head.w_off + (id + 1) * self.d_model];
-        let bias = if self.lm_bias.is_empty() { 0.0 } else { self.lm_bias[id] };
-        dot_i8_f32(row, h_final) * head.scales[id] + bias
+        let bias = if self.lm_bias.is_empty() { 0.0 } else { self.lm_bias.get(self.data.as_slice(), id) };
+        dot_i8_f32(row, h_final) * head.scales.get(self.data.as_slice(), id) + bias
     }
 
     fn compute_exact_log_z(&self, h_final: &[f32]) -> f32 {
@@ -1115,9 +1602,9 @@ impl TinyTransformerLm {
         let w_all = &self.data.as_slice()[head.w_off..head.w_off + head.w_len];
         let (cols, has_bias) = (self.d_model, !self.lm_bias.is_empty());
         let (mut max_logit, mut sum_exp) = (f32::NEG_INFINITY, 0.0f64);
-        for (r, &scale) in head.scales.iter().enumerate() {
+        for (r, scale) in head.scales.iter(self.data.as_slice()).enumerate() {
             let z = dot_i8_f32(&w_all[r * cols..(r + 1) * cols], h_final) * scale
-                + if has_bias { self.lm_bias[r] } else { 0.0 };
+                + if has_bias { self.lm_bias.get(self.data.as_slice(), r) } else { 0.0 };
             if z > max_logit {
                 if max_logit.is_finite() {
                     sum_exp *= f64::from(max_logit - z).exp();
@@ -1144,6 +1631,36 @@ impl TinyTransformerLm {
         let w_all = &self.data.as_slice()[head.w_off..head.w_off + head.w_len];
         let (cols, vocab_size, has_bias) = (self.d_model, self.vocab_size, !self.lm_bias.is_empty());
 
+        if cols >= 512 {
+            scratch.quant.prepare(m_scored, cols, 1024, 16383.0, false, |m| {
+                let nid = scratch.scored_nids[m];
+                &scratch.tree_hf[nid * cols..(nid + 1) * cols]
+            }, cancel)?;
+            grow(&mut scratch.logz_max, m_scored, f32::NEG_INFINITY);
+            grow(&mut scratch.logz_sum, m_scored, 0.0);
+            scratch.logz_max[..m_scored].fill(f32::NEG_INFINITY);
+            scratch.logz_sum[..m_scored].fill(0.0);
+            for r in 0..vocab_size {
+                if r % 4 == 0 && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                let bias = if has_bias { self.lm_bias.get(self.data.as_slice(), r) } else { 0.0 };
+                for m in 0..m_scored {
+                    let z = quantized_i8_dot(self.data.as_slice(), head, r, m, &scratch.quant) + bias;
+                    let max = &mut scratch.logz_max[m];
+                    let sum = &mut scratch.logz_sum[m];
+                    if z > *max {
+                        *sum = *sum * fast_exp_neg_f32(*max - z) + 1.0;
+                        *max = z;
+                    } else {
+                        *sum += fast_exp_neg_f32(z - *max);
+                    }
+                }
+            }
+            for (m, &nid) in scratch.scored_nids.iter().enumerate() {
+                scratch.tree_log_z[nid] = scratch.logz_max[m] + scratch.logz_sum[m].ln();
+            }
+            return Some(());
+        }
+
         let m_pad16 = m_scored.div_ceil(16) * 16;
         grow(&mut scratch.x_pack_16, ((m_scored / 16) + 1) * cols, [0.0; 16]);
         grow(&mut scratch.x_pack_8, cols, [0.0; 8]);
@@ -1167,7 +1684,7 @@ impl TinyTransformerLm {
 
         let mut v_base = 0usize;
         while v_base < vocab_size {
-            if (v_base & 2047) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+            if (v_base & 3) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
                 return None;
             }
             let v_len = (vocab_size - v_base).min(LOGZ_V_CHUNK);
@@ -1178,12 +1695,12 @@ impl TinyTransformerLm {
                 let (w1, rest) = rest.split_at_mut(cols);
                 let (w2, w3) = rest.split_at_mut(cols);
                 for (i, w) in [w0, w1, w2, w3].into_iter().enumerate() {
-                    dequant_i8_row_to_f32(&w_all[(v0 + i) * cols..(v0 + i + 1) * cols], head.scales[v0 + i], w);
+                    dequant_i8_row_to_f32(&w_all[(v0 + i) * cols..(v0 + i + 1) * cols], head.scales.get(self.data.as_slice(), v0 + i), w);
                 }
                 let [w0, rest] = { let (a, b) = w_buf.split_at(cols); [a, b] };
                 let (w1, rest) = rest.split_at(cols);
                 let (w2, w3) = rest.split_at(cols);
-                let biases = std::array::from_fn(|i| if has_bias { self.lm_bias[v0 + i] } else { 0.0 });
+                let biases = std::array::from_fn(|i| if has_bias { self.lm_bias.get(self.data.as_slice(), v0 + i) } else { 0.0 });
                 eval_4rows_on_panels(w0, w1, w2, w3, x16, x8, x4, cols, m_scored, biases, |a0, a1, a2, a3, m, _, w| {
                     update_online_lse_4_slice(a0, a1, a2, a3, &mut max_all[m..m + w], &mut sum_all[m..m + w]);
                 });
@@ -1192,8 +1709,8 @@ impl TinyTransformerLm {
             while vr < v_len {
                 let v0 = v_base + vr;
                 let w0 = &mut w_buf[..cols];
-                dequant_i8_row_to_f32(&w_all[v0 * cols..(v0 + 1) * cols], head.scales[v0], w0);
-                let b0 = if has_bias { self.lm_bias[v0] } else { 0.0 };
+                dequant_i8_row_to_f32(&w_all[v0 * cols..(v0 + 1) * cols], head.scales.get(self.data.as_slice(), v0), w0);
+                let b0 = if has_bias { self.lm_bias.get(self.data.as_slice(), v0) } else { 0.0 };
                 eval_1row_on_panels(w0, x16, x8, x4, cols, m_scored, b0, |acc, m, _, w| {
                     update_online_lse_1_slice(acc, &mut max_all[m..m + w], &mut sum_all[m..m + w]);
                 });
@@ -1214,36 +1731,41 @@ impl TinyTransformerLm {
         let log_z = if cached_log_z.is_finite() {
             *cached_log_z
         } else {
-            let z = if use_exact_log_z { self.compute_exact_log_z(h_final) } else { dot_f32(&self.snlm_w_z, h_final) + self.snlm_b_z };
-            *cached_log_z = z;
+            let z = if use_exact_log_z { self.compute_exact_log_z(h_final) } else { dot_table(self.snlm_w_z, self.data.as_slice(), h_final) + self.snlm_b_z };
+            if z.is_finite() {
+                *cached_log_z = z;
+            }
             z
         };
         f64::from(raw_logit - log_z)
     }
 
     fn forward_prefix_tree(
-        &self, m_nodes: usize, reuse_nodes: usize, save_len: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
+        &self, m_nodes: usize, reuse_nodes: usize, _save_len: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
         if m_nodes == 0 {
             return Some(());
         }
-        scratch.ensure_tree_capacity(self, m_nodes);
+        let delta_m = m_nodes - reuse_nodes;
+        scratch.ensure_tree_capacity(self, m_nodes, delta_m);
 
         let d = self.data.as_slice();
         let (d_model, d_ff, head_dim) = (self.d_model, self.d_ff, self.head_dim);
         let (n_heads, n_kv_heads) = (self.n_heads, self.n_kv_heads);
         let (q_dim, kv_dim, kv_group) = (n_heads * head_dim, n_kv_heads * head_dim, n_heads / n_kv_heads);
+        let node_kv_stride = self.n_layers * kv_dim;
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
-        let delta_m = m_nodes - reuse_nodes;
 
         if delta_m > 0 {
-            for m in reuse_nodes..m_nodes {
+            for dm in 0..delta_m {
+                if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                let m = reuse_nodes + dm;
                 let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
                 let emb_row = &d[self.tok_emb.w_off + tid * d_model..self.tok_emb.w_off + (tid + 1) * d_model];
                 dequant_i8_row_to_f32(
                     emb_row,
-                    self.tok_emb.scales[tid],
-                    &mut scratch.tree_x[m * d_model..(m + 1) * d_model],
+                    self.tok_emb.scales.get(d, tid),
+                    &mut scratch.tree_x[dm * d_model..(dm + 1) * d_model],
                 );
             }
 
@@ -1252,55 +1774,87 @@ impl TinyTransformerLm {
                 if cancel.is_some_and(|c| c.is_cancelled()) {
                     return None;
                 }
-                let l_kv_base = l * self.max_seq_len * kv_dim;
-                if reuse_nodes > 0 {
-                    scratch.tree_k[..reuse_nodes * kv_dim]
-                        .copy_from_slice(&scratch.kv_root_k[l_kv_base..l_kv_base + reuse_nodes * kv_dim]);
-                    scratch.tree_v[..reuse_nodes * kv_dim]
-                        .copy_from_slice(&scratch.kv_root_v[l_kv_base..l_kv_base + reuse_nodes * kv_dim]);
+                let l_kv_base = l * kv_dim;
+                for m in 0..reuse_nodes {
+                    let slot = scratch.tree_slots[m].unwrap();
+                    let base = slot * node_kv_stride + l_kv_base;
+                    for (dst, &h) in scratch.tree_k[m * kv_dim..(m + 1) * kv_dim].iter_mut().zip(&scratch.kv_trie.k_arena[base..base + kv_dim]) {
+                        *dst = f16_to_f32(h);
+                    }
+                    for (dst, &h) in scratch.tree_v[m * kv_dim..(m + 1) * kv_dim].iter_mut().zip(&scratch.kv_trie.v_arena[base..base + kv_dim]) {
+                        *dst = f16_to_f32(h);
+                    }
                 }
 
-                for m in reuse_nodes..m_nodes {
+                for dm in 0..delta_m {
+                    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
                     rms_norm(
-                        &scratch.tree_x[m * d_model..(m + 1) * d_model],
-                        &layer.attn_norm_w,
+                        &scratch.tree_x[dm * d_model..(dm + 1) * d_model],
+                        &layer.attn_norm_w, d,
                         self.rms_eps,
-                        &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                        &mut scratch.tree_h[dm * d_model..(dm + 1) * d_model],
                     );
+                    if scratch.tree_h[dm * d_model..(dm + 1) * d_model].iter().any(|v| !v.is_finite()) {
+                        return None;
+                    }
                 }
 
-                let h_new = &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model];
-                qlinear_matmul_batch(d, &layer.w_q, h_new, delta_m, &mut scratch.tree_q[reuse_nodes * q_dim..m_nodes * q_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
-                qlinear_matmul_batch(d, &layer.w_k, h_new, delta_m, &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
-                qlinear_matmul_batch(d, &layer.w_v, h_new, delta_m, &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
+                let h_new = &scratch.tree_h[..delta_m * d_model];
+                qlinear_matmul_batch_cancellable(d, &layer.w_q, h_new, delta_m, &mut scratch.work_a[..delta_m * q_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                qlinear_matmul_batch_cancellable(d, &layer.w_k, h_new, delta_m, &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                qlinear_matmul_batch_cancellable(d, &layer.w_v, h_new, delta_m, &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
 
-                for m in reuse_nodes..m_nodes {
+                for dm in 0..delta_m {
+                    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                    let m = reuse_nodes + dm;
                     let pos = scratch.tree_pos[m];
-                    let q_m = &mut scratch.tree_q[m * q_dim..(m + 1) * q_dim];
-                    if let Some(qnw) = layer.q_norm_w.as_deref() {
+                    let q_m = &mut scratch.work_a[dm * q_dim..(dm + 1) * q_dim];
+                    if let Some(qnw) = layer.q_norm_w.as_ref() {
                         for h in 0..n_heads {
-                            rms_norm_in_place(&mut q_m[h * head_dim..(h + 1) * head_dim], qnw, self.rms_eps);
+                            rms_norm_in_place(&mut q_m[h * head_dim..(h + 1) * head_dim], qnw, d, self.rms_eps);
                         }
                     }
                     self.apply_rope(q_m, n_heads, pos);
 
                     let k_m = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
-                    if let Some(knw) = layer.k_norm_w.as_deref() {
+                    if let Some(knw) = layer.k_norm_w.as_ref() {
                         for h in 0..n_kv_heads {
-                            rms_norm_in_place(&mut k_m[h * head_dim..(h + 1) * head_dim], knw, self.rms_eps);
+                            rms_norm_in_place(&mut k_m[h * head_dim..(h + 1) * head_dim], knw, d, self.rms_eps);
                         }
                     }
                     self.apply_rope(k_m, n_kv_heads, pos);
                 }
 
-                if save_len > reuse_nodes {
-                    scratch.kv_root_k[l_kv_base + reuse_nodes * kv_dim..l_kv_base + save_len * kv_dim]
-                        .copy_from_slice(&scratch.tree_k[reuse_nodes * kv_dim..save_len * kv_dim]);
-                    scratch.kv_root_v[l_kv_base + reuse_nodes * kv_dim..l_kv_base + save_len * kv_dim]
-                        .copy_from_slice(&scratch.tree_v[reuse_nodes * kv_dim..save_len * kv_dim]);
+                for dm in 0..delta_m {
+                    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                    let m = reuse_nodes + dm;
+                    let slot = scratch.tree_slots.get(m).copied().flatten();
+                    let k_slice = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
+                    let v_slice = &mut scratch.tree_v[m * kv_dim..(m + 1) * kv_dim];
+                    if k_slice.iter().any(|v| !v.is_finite()) || v_slice.iter().any(|v| !v.is_finite()) {
+                        return None;
+                    }
+                    if let Some(slot) = slot {
+                        let base = slot * node_kv_stride + l_kv_base;
+                        for (dst, val) in scratch.kv_trie.k_arena[base..base + kv_dim].iter_mut().zip(k_slice.iter_mut()) {
+                            let h = f32_to_f16(*val);
+                            *dst = h;
+                            *val = f16_to_f32(h);
+                        }
+                        for (dst, val) in scratch.kv_trie.v_arena[base..base + kv_dim].iter_mut().zip(v_slice.iter_mut()) {
+                            let h = f32_to_f16(*val);
+                            *dst = h;
+                            *val = f16_to_f32(h);
+                        }
+                    } else {
+                        for val in k_slice.iter_mut() { *val = f16_to_f32(f32_to_f16(*val)); }
+                        for val in v_slice.iter_mut() { *val = f16_to_f32(f32_to_f16(*val)); }
+                    }
                 }
 
-                for m in reuse_nodes..m_nodes {
+                for dm in 0..delta_m {
+                    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                    let m = reuse_nodes + dm;
                     let pos = scratch.tree_pos[m];
                     let mut cur = m;
                     for t in (0..=pos).rev() {
@@ -1308,8 +1862,8 @@ impl TinyTransformerLm {
                         cur = scratch.tree_parent[cur];
                     }
                     let ancs = &anc_buf[..=pos];
-                    let q_m = &scratch.tree_q[m * q_dim..(m + 1) * q_dim];
-                    let attn_m = &mut scratch.tree_attn[m * q_dim..(m + 1) * q_dim];
+                    let q_m = &scratch.work_a[dm * q_dim..(dm + 1) * q_dim];
+                    let attn_m = &mut scratch.work_b[dm * q_dim..(dm + 1) * q_dim];
                     let scores = &mut scratch.scores[..=pos];
 
                     for qh in 0..n_heads {
@@ -1341,42 +1895,55 @@ impl TinyTransformerLm {
                     }
                 }
 
-                qlinear_matmul_batch(d, &layer.w_o, &scratch.tree_attn[reuse_nodes * q_dim..m_nodes * q_dim], delta_m, &mut scratch.tree_x[reuse_nodes * d_model..m_nodes * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
+                qlinear_matmul_batch_cancellable(d, &layer.w_o, &scratch.work_b[..delta_m * q_dim], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
 
-                for m in reuse_nodes..m_nodes {
+                for dm in 0..delta_m {
+                    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
                     rms_norm(
-                        &scratch.tree_x[m * d_model..(m + 1) * d_model],
-                        &layer.ffn_norm_w,
+                        &scratch.tree_x[dm * d_model..(dm + 1) * d_model],
+                        &layer.ffn_norm_w, d,
                         self.rms_eps,
-                        &mut scratch.tree_h[m * d_model..(m + 1) * d_model],
+                        &mut scratch.tree_h[dm * d_model..(dm + 1) * d_model],
                     );
+                    if scratch.tree_h[dm * d_model..(dm + 1) * d_model].iter().any(|v| !v.is_finite()) {
+                        return None;
+                    }
                 }
 
-                let h_ffn = &scratch.tree_h[reuse_nodes * d_model..m_nodes * d_model];
-                qlinear_matmul_batch(d, &layer.w_gate, h_ffn, delta_m, &mut scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
-                qlinear_matmul_batch(d, &layer.w_up, h_ffn, delta_m, &mut scratch.tree_up[reuse_nodes * d_ff..m_nodes * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
-                swiglu_in_place(&mut scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff], &scratch.tree_up[reuse_nodes * d_ff..m_nodes * d_ff]);
-                qlinear_matmul_batch(d, &layer.w_down, &scratch.tree_gate[reuse_nodes * d_ff..m_nodes * d_ff], delta_m, &mut scratch.tree_x[reuse_nodes * d_model..m_nodes * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf);
+                let h_ffn = &scratch.tree_h[..delta_m * d_model];
+                qlinear_matmul_batch_cancellable(d, &layer.w_gate, h_ffn, delta_m, &mut scratch.work_a[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                qlinear_matmul_batch_cancellable(d, &layer.w_up, h_ffn, delta_m, &mut scratch.work_b[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                swiglu_in_place(&mut scratch.work_a[..delta_m * d_ff], &scratch.work_b[..delta_m * d_ff]);
+                qlinear_matmul_batch_cancellable(d, &layer.w_down, &scratch.work_a[..delta_m * d_ff], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
             }
         }
 
-        if reuse_nodes > 0 {
-            scratch.tree_hf[..reuse_nodes * d_model].copy_from_slice(&scratch.kv_root_hf[..reuse_nodes * d_model]);
+        for m in 0..reuse_nodes {
+            let slot = scratch.tree_slots[m].unwrap();
+            scratch.tree_hf[m * d_model..(m + 1) * d_model]
+                .copy_from_slice(&scratch.kv_trie.hf_arena[slot * d_model..(slot + 1) * d_model]);
         }
-        for m in reuse_nodes..m_nodes {
+        for dm in 0..delta_m {
+            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+            let m = reuse_nodes + dm;
             rms_norm(
-                &scratch.tree_x[m * d_model..(m + 1) * d_model],
-                &self.final_norm_w,
+                &scratch.tree_x[dm * d_model..(dm + 1) * d_model],
+                &self.final_norm_w, d,
                 self.rms_eps,
                 &mut scratch.tree_hf[m * d_model..(m + 1) * d_model],
             );
+            if scratch.tree_hf[m * d_model..(m + 1) * d_model].iter().any(|v| !v.is_finite()) {
+                return None;
+            }
         }
         scratch.tree_log_z[..m_nodes].fill(f32::NAN);
-        if save_len > reuse_nodes {
-            scratch.kv_root_hf[reuse_nodes * d_model..save_len * d_model]
-                .copy_from_slice(&scratch.tree_hf[reuse_nodes * d_model..save_len * d_model]);
-            scratch.kv_root_exact_z[reuse_nodes..save_len].fill(f32::NAN);
-            scratch.kv_root_tokens.extend_from_slice(&scratch.tree_tokens[reuse_nodes..save_len]);
+        for m in reuse_nodes..m_nodes {
+            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+            if let Some(slot) = scratch.tree_slots.get(m).copied().flatten() {
+                scratch.kv_trie.hf_arena[slot * d_model..(slot + 1) * d_model]
+                    .copy_from_slice(&scratch.tree_hf[m * d_model..(m + 1) * d_model]);
+                scratch.kv_trie.nodes[slot].valid = true;
+            }
         }
         Some(())
     }
@@ -1387,11 +1954,18 @@ impl TinyTransformerLm {
         self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, self.exact_log_z, scratch, cancel)
     }
 
+    pub fn score_candidates_shared_prefix_mode_cancellable<S: AsRef<str>>(
+        &self, committed_history: &str, candidates: &[S], include_eos: bool, use_exact_z: bool,
+        scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<Vec<(f64, f64)>> {
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, use_exact_z, scratch, cancel)
+    }
+
     pub fn score_candidates_shared_prefix_exact_z<S: AsRef<str>>(
         &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch,
     ) -> Vec<(f64, f64)> {
         self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, true, scratch, None)
-            .expect("uncancellable neural scoring cannot abort")
+            .unwrap_or_else(|| vec![(f64::NAN, f64::NAN); candidates.len()])
     }
 
     fn score_candidates_shared_prefix_with_mode<S: AsRef<str>>(
@@ -1426,13 +2000,7 @@ impl TinyTransformerLm {
             return Some(results);
         }
 
-        order.sort_by(|&a, &b| {
-            let ta = &prepared[a].as_ref().unwrap().tokens;
-            let tb = &prepared[b].as_ref().unwrap().tokens;
-            let la = common_prefix_len(&scratch.kv_root_tokens, &ta[..ta.len() - 1]);
-            let lb = common_prefix_len(&scratch.kv_root_tokens, &tb[..tb.len() - 1]);
-            lb.cmp(&la).then_with(|| ta.cmp(tb))
-        });
+        order.sort_by(|&a, &b| prepared[a].as_ref().unwrap().tokens.cmp(&prepared[b].as_ref().unwrap().tokens));
 
         let scale_bos_first = scratch.hist_tokens.is_empty() && (self.bos_first_tok_scale - 1.0).abs() > 1e-6;
         let bos_scale = f64::from(self.bos_first_tok_scale);
@@ -1464,10 +2032,8 @@ impl TinyTransformerLm {
         }
 
         let m_nodes = scratch.tree_tokens.len();
-        let save_len = prepared[order[0]].as_ref().unwrap().tokens.len() - 1;
-        let reuse_nodes = common_prefix_len(&scratch.kv_root_tokens, &scratch.tree_tokens[..save_len]);
-        scratch.kv_root_tokens.truncate(reuse_nodes);
-        self.forward_prefix_tree(m_nodes, reuse_nodes, save_len, scratch, cancel)?;
+        let reuse_nodes = scratch.match_cached_tree(self);
+        self.forward_prefix_tree(m_nodes, reuse_nodes, 0, scratch, cancel)?;
 
         if use_exact_z {
             scratch.scored_nids.clear();
@@ -1478,8 +2044,9 @@ impl TinyTransformerLm {
                 let (node_off, needed_states) = scratch.seq_node_offsets[idx];
                 for p in score_start..needed_states {
                     let nid = scratch.seq_node_ids[node_off + p];
-                    if nid < reuse_nodes && scratch.kv_root_exact_z[nid].is_finite() {
-                        scratch.tree_log_z[nid] = scratch.kv_root_exact_z[nid];
+                    let cached_z = scratch.tree_slots[nid].map_or(f32::NAN, |slot| scratch.kv_trie.nodes[slot].exact_z);
+                    if cached_z.is_finite() {
+                        scratch.tree_log_z[nid] = cached_z;
                         scratch.scored_nid_mark[nid] = 1;
                     } else if scratch.scored_nid_mark[nid] == 0 {
                         scratch.scored_nid_mark[nid] = 1;
@@ -1489,8 +2056,12 @@ impl TinyTransformerLm {
             }
             self.compute_batched_exact_log_z(scratch, cancel)?;
             for &nid in &scratch.scored_nids {
-                if nid < save_len {
-                    scratch.kv_root_exact_z[nid] = scratch.tree_log_z[nid];
+                let z = scratch.tree_log_z[nid];
+                if !z.is_finite() {
+                    return None;
+                }
+                if let Some(slot) = scratch.tree_slots[nid] {
+                    scratch.kv_trie.nodes[slot].exact_z = z;
                 }
             }
         }
@@ -1513,6 +2084,9 @@ impl TinyTransformerLm {
                     &mut scratch.tree_log_z[nid],
                     use_exact_z,
                 );
+                if !lp.is_finite() {
+                    return None;
+                }
                 let is_eos_step = include_eos && p + 1 == needed_states;
                 cand_ll += if scale_bos_first && p == score_start && !is_eos_step { lp * bos_scale } else { lp };
                 if is_eos_step {
@@ -1749,14 +2323,14 @@ mod tests {
         match q {
             QLinear::Int8(q8) => {
                 let w = &data[q8.w_off + r * q8.cols..q8.w_off + (r + 1) * q8.cols];
-                w.iter().zip(x.iter()).map(|(&b, &xv)| (b as i8 as f32) * q8.scales[r] * xv).sum()
+                w.iter().zip(x.iter()).map(|(&b, &xv)| (b as i8 as f32) * q8.scales.get(data, r) * xv).sum()
             }
             QLinear::Int4G64(q4) => {
                 let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
                 let row_bytes = q4.cols / 2;
                 let mut sum = 0.0f32;
                 for g in 0..q4.n_groups {
-                    let (s, m) = (q4.scales[r * q4.n_groups + g], q4.mins[r * q4.n_groups + g]);
+                    let (s, m) = (q4.scales.get(data, r * q4.n_groups + g), q4.mins.get(data, r * q4.n_groups + g));
                     for j in 0..32 {
                         let b = w_all[r * row_bytes + g * 32 + j];
                         sum += (m + s * ((b & 0x0F) as f32)) * x[g * 64 + 2 * j]
@@ -1934,7 +2508,8 @@ mod tests {
 
         let nn = TinyTransformerLm::from_bytes(buf).expect("handcrafted model should load");
         let inv_rms0 = 1.0f32 / (0.5f32 + 1e-5f32).sqrt();
-        let x1 = [1.0 - 0.5 * inv_rms0, 0.0, -1.0 - 0.5 * inv_rms0, 0.0];
+        let v0 = f16_to_f32(f32_to_f16(-inv_rms0));
+        let x1 = [1.0 + 0.5 * v0, 0.0, -1.0 + 0.5 * v0, 0.0];
         let inv_rms_f = 1.0f32 / ((x1[0] * x1[0] + x1[2] * x1[2]) / 4.0 + 1e-5f32).sqrt();
         let hf = [x1[0] * inv_rms_f, 0.0, x1[2] * inv_rms_f, 0.0];
         let expected_lp0 = f64::from(((2.0 * hf[0] - hf[2]) * 0.5 + 0.75) - (0.25 * hf[0] + 0.25 * hf[2] + 1.5));
@@ -2299,4 +2874,255 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn test_multibranch_kv_trie_eviction_modes_and_model_identity() {
+        let cfg = SyntheticConfig { d_model: 64, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 128, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '在', '上', '写', '个'], &[], false)).unwrap();
+        let mut warm = NeuralScratch::new();
+        for exact in [true, false, true] {
+            for candidates in [vec!["我们在", "我在上", "个上"], vec!["个上写", "我们在写", "我在上写"], vec!["我在", "个上", "我们在"]] {
+                let got = nn.score_candidates_shared_prefix_with_mode("", &candidates, true, exact, &mut warm, None).unwrap();
+                let fresh = nn.score_candidates_shared_prefix_with_mode("", &candidates, true, exact, &mut NeuralScratch::new(), None).unwrap();
+                for (a, b) in got.iter().zip(fresh) {
+                    assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+                }
+                if exact {
+                    nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut warm);
+                    assert!(warm.scored_nids.is_empty(), "all branches must retain Exact-Z");
+                }
+            }
+        }
+        for i in 0..100 {
+            let history: String = (0..7).map(|bit| if i & (1 << bit) == 0 { '我' } else { '个' }).collect();
+            let candidates = ["们在上写", "个上在写"];
+            let got = nn.score_candidates_shared_prefix_exact_z(&history, &candidates, true, &mut warm);
+            let fresh = nn.score_candidates_shared_prefix_exact_z(&history, &candidates, true, &mut NeuralScratch::new());
+            for (a, b) in got.iter().zip(fresh) {
+                assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+            }
+        }
+        assert_eq!(warm.kv_trie.nodes.len(), MAX_KV_CACHE_NODES);
+        let other = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '在', '上', '写', '个'], &[(6, 1.0)], false)).unwrap();
+        let cands = ["我在上写", "个上"];
+        let got = other.score_candidates_shared_prefix_exact_z("", &cands, true, &mut warm);
+        let fresh = other.score_candidates_shared_prefix_exact_z("", &cands, true, &mut NeuralScratch::new());
+        assert_eq!(got, fresh);
+        assert_eq!(warm.kv_model_fp.0, other.model_id);
+    }
+
+    #[test]
+    fn test_integer_gemm_error_bound_and_overflow_extremes() {
+        assert_eq!(dot_i8_i16(&[128; 1024], &[-16383; 1024]), 128 * 16383 * 1024);
+        assert_eq!(dot_u4_i16(&[255; 32], &[32767; 64]), 15 * 32767 * 64);
+        let cfg = SyntheticConfig { d_model: 512, n_layers: 1, n_heads: 8, n_kv_heads: 4, d_ff: 1536, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我'], &[], false)).unwrap();
+        for matrix in [&nn.layers[0].w_q, &nn.layers[0].w_down] {
+            let QLinear::Int8(q) = matrix else { unreachable!() };
+            let x: Vec<_> = (0..q.cols).map(|i| (i as f32 * 0.31).sin()).collect();
+            let mut quant = QuantizedActivations::default();
+            quant.prepare(1, q.cols, 1024, 16383.0, false, |_| &x, None).unwrap();
+            for r in 0..q.rows {
+                let got = quantized_i8_dot(nn.data.as_slice(), q, r, 0, &quant);
+                let reference = ref_qlinear_row_dot(nn.data.as_slice(), matrix, r, &x);
+                let w = &nn.data.as_slice()[q.w_off + r * q.cols..q.w_off + (r + 1) * q.cols];
+                let bound: f32 = w.chunks(1024).enumerate().map(|(g, w)| {
+                    w.iter().map(|&w| f32::from(w as i8).abs()).sum::<f32>() * quant.scales[g] * 0.501 * q.scales.get(nn.data.as_slice(), r)
+                }).sum();
+                assert!((got - reference).abs() <= bound + 1e-5);
+            }
+        }
+        let candidates = ["我我我", "我我", "我我我我"];
+        let mut warm = NeuralScratch::new();
+        for _ in 0..3 {
+            let got = nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut warm);
+            let fresh = nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut NeuralScratch::new());
+            for (a, b) in got.iter().zip(fresh) {
+                assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn test_integer_and_integral_fma_panels_bit_exact() {
+        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS;
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 128, flags, 0.0, &[], &[])).unwrap();
+        let q = &nn.layers[0].w_down;
+        let QLinear::Int4G64(q4) = q else { unreachable!() };
+        for accumulate in [false, true] {
+            let m = 17;
+            let x: Vec<_> = (0..m * q4.cols).map(|i| ((i * 17 % 53) as f32 - 26.0) * 0.19).collect();
+            let mut batch = vec![0.5; m * q4.rows];
+            let (mut p16, mut p8, mut p4, mut w) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            qlinear_matmul_batch(nn.data.as_slice(), q, &x, m, &mut batch, accumulate, &mut p16, &mut p8, &mut p4, &mut w);
+            for mi in 0..m {
+                let mut single = vec![0.5; q4.rows];
+                qlinear_matmul_batch(nn.data.as_slice(), q, &x[mi * q4.cols..(mi + 1) * q4.cols], 1, &mut single, accumulate, &mut p16, &mut p8, &mut p4, &mut w);
+                for (a, b) in batch[mi * q4.rows..(mi + 1) * q4.rows].iter().zip(single) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bpe_heap_matches_rank_index_scan() {
+        let extras: [&[u8]; 5] = [b"aa", b"aaa", b"ab", b"aab", b"ba"];
+        let merges = [(97, 97, 258), (258, 97, 259), (97, 98, 260), (258, 98, 261), (98, 97, 262)];
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64,
+            FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extras, &merges)).unwrap();
+        for i in 0..80 {
+            let text: String = (0..32 + i).map(|j| if (j * 13 + i) % 7 < 4 { 'a' } else { 'b' }).collect();
+            let mut got = vec![7];
+            nn.tokenize_text(&text, &mut got);
+            let mut expected = vec![7];
+            expected.extend(text.bytes().map(u16::from));
+            loop {
+                let best = (1..expected.len() - 1).filter_map(|i| {
+                    nn.find_merge((u32::from(expected[i]) << 16) | u32::from(expected[i + 1])).map(|(r, m)| (r, i, m))
+                }).min();
+                let Some((_, i, m)) = best else { break };
+                expected[i] = m;
+                expected.remove(i + 1);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn test_f32_to_f16_finite_saturation_and_special_values() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f16_to_f32(f32_to_f16(-0.0)).to_bits(), (-0.0f32).to_bits());
+
+        // Subnormals and underflow boundary
+        let min_sub = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16(min_sub), 0x0001);
+        assert_eq!(f16_to_f32(0x0001), min_sub);
+        assert_eq!(f32_to_f16(-min_sub), 0x8001);
+        assert_eq!(f16_to_f32(0x8001), -min_sub);
+        assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0x0000); // half-way tie rounds to even (0)
+        let mid_sub = 2.0f32.powi(-15);
+        assert_eq!(f32_to_f16(mid_sub), 0x0200);
+        assert_eq!(f16_to_f32(0x0200), mid_sub);
+
+        // Exact f16::MAX (65504.0) and finite overflow saturation (never ±Inf!)
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f32_to_f16(-65504.0), 0xfbff);
+        assert_eq!(f16_to_f32(0xfbff), -65504.0);
+
+        for &big in &[65520.0f32, 65536.0, 1e6, f32::MAX] {
+            let pos_h = f32_to_f16(big);
+            let neg_h = f32_to_f16(-big);
+            assert_eq!(pos_h, 0x7bff, "expected +65504 saturation for {big}, got {pos_h:#06x}");
+            assert_eq!(neg_h, 0xfbff, "expected -65504 saturation for -{big}, got {neg_h:#06x}");
+            assert_eq!(f16_to_f32(pos_h), 65504.0);
+            assert_eq!(f16_to_f32(neg_h), -65504.0);
+        }
+
+        // True ±Inf and NaN preserve IEEE 754 semantics
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        let nan_h = f32_to_f16(f32::NAN);
+        assert_eq!(nan_h & 0x7fff, 0x7e00);
+        assert!(f16_to_f32(nan_h).is_nan());
+    }
+
+    #[test]
+    fn test_mapped_snlm_b_z_and_non_finite_scale_guards() {
+        let base = build_synthetic_tgrnn02(
+            512, 1, 8, 4, 64, 512,
+            FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS,
+            0.0, &["我".as_bytes()], &[],
+        );
+        let pid = std::process::id();
+        let bad_bz_path = std::env::temp_dir().join(format!("tiger_test_bad_bz_{pid}.tgrnn"));
+        let mut bad_bz = base.clone();
+        let bz_off = (rd_u64(&bad_bz, 104) + rd_u64(&bad_bz, 112) - 4) as usize;
+        bad_bz[bz_off..bz_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&bad_bz_path, &bad_bz).unwrap();
+        let res = TinyTransformerLm::load(&bad_bz_path);
+        let _ = std::fs::remove_file(&bad_bz_path);
+        assert!(res.is_err(), "mapped load must reject non-finite snlm_b_z");
+
+        let bad_scale_path = std::env::temp_dir().join(format!("tiger_test_bad_scale_{pid}.tgrnn"));
+        let mut bad_scale = base;
+        let weights_off = rd_u64(&bad_scale, 104) as usize;
+        // Corrupt all tok_emb row scales in the mapped file so demand-paged activations go non-finite.
+        let vocab_size = rd_u32(&bad_scale, 24) as usize;
+        for r in 0..vocab_size {
+            let off = weights_off + r * 4;
+            bad_scale[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+        std::fs::write(&bad_scale_path, &bad_scale).unwrap();
+        let nn = TinyTransformerLm::load(&bad_scale_path).unwrap();
+        assert!(nn.is_mmap());
+        let mut sc = NeuralScratch::new();
+        assert!(nn.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none());
+        assert!(sc.kv_trie.nodes.iter().all(|n| !n.valid));
+        drop(nn);
+        let _ = std::fs::remove_file(&bad_scale_path);
+    }
+
+    #[test]
+    fn test_owned_weight_table_nan_rejected() {
+        let mut data = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我'], &[], false);
+        let weights = rd_u64(&data, 104) as usize;
+        data[weights..weights + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(data).is_err());
+    }
+
+    #[test]
+    fn test_ieee_f16_roundtrip_and_scratch_trim() {
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 10) & 0x1f;
+            let mant = bits & 0x03ff;
+            let f = f16_to_f32(bits);
+            if exp == 31 && mant != 0 {
+                assert!(f.is_nan());
+                assert_eq!(f32_to_f16(f) & 0x7c00, 0x7c00);
+                assert_ne!(f32_to_f16(f) & 0x03ff, 0);
+            } else {
+                assert_eq!(f32_to_f16(f), bits, "failed exact f16 roundtrip for {bits:#06x} ({f})");
+            }
+        }
+        let cfg = SyntheticConfig { d_model: 64, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 128, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '今', '天'], &[], false)).unwrap();
+        let mut sc = NeuralScratch::new();
+        let _ = nn.score_candidates_shared_prefix_exact_z("", &["我们今天", "我们今"], true, &mut sc);
+        assert!(!sc.kv_trie.nodes.is_empty());
+        sc.trim_transient();
+        assert!(!sc.kv_trie.nodes.is_empty());
+        sc.clear_and_shrink();
+        assert_eq!(sc.kv_trie.nodes.capacity(), 0);
+        assert_eq!(sc.kv_trie.k_arena.capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires TIGER_TEST_NEURAL_BIN pointing to a real model"]
+    fn test_real_model_mapped_load_and_branch_cache_parity() {
+        let path = std::env::var("TIGER_TEST_NEURAL_BIN").unwrap();
+        let start = std::time::Instant::now();
+        let nn = TinyTransformerLm::load(Path::new(&path)).unwrap();
+        eprintln!("neural_load_us={:.3}", start.elapsed().as_secs_f64() * 1e6);
+        assert!(nn.is_mmap());
+        let mut warm = NeuralScratch::new();
+        for exact in [false, true, true] {
+            for cands in [
+                ["我们在开发", "我们正在开发", "我们在开设"],
+                ["我们正在开发输入法", "我们在开设账号", "我们在开发工具"],
+                ["我们在开发工具", "我们正在开发输入法", "我们在开设账号"],
+            ] {
+                let got = nn.score_candidates_shared_prefix_with_mode("", &cands, true, exact, &mut warm, None).unwrap();
+                let fresh = nn.score_candidates_shared_prefix_with_mode("", &cands, true, exact, &mut NeuralScratch::new(), None).unwrap();
+                for (a, b) in got.iter().zip(fresh) {
+                    assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "cached={a:?}, fresh={b:?}");
+                }
+            }
+        }
+    }
+
 }

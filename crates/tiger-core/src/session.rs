@@ -8,7 +8,8 @@ use tiger_types::{CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnap
 
 use crate::decoder::{
     append_with_pangu, decode_lattice_with_extras, needs_pangu_space, trailing_clause_cjk,
-    DecodeOutput, DecodeStepTelemetry, ExtraScoringContext, FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
+    DecodeOutput, DecodeStepTelemetry, ExactDecodeCache, ExtraScoringContext, FrozenConstraint,
+    IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
@@ -87,13 +88,19 @@ struct TrailingCapSummary { cap_len: usize, zh_span_count: usize, all_tail_compl
 #[derive(Clone, Copy)]
 enum Stage1CachePolicy { Preserve, StoreDeferred, Clear }
 
-fn slice_page(candidates: &[CandidateView], page_size: usize, page_index: usize) -> (usize, usize, Vec<CandidateView>) {
+fn take_page(candidates: &mut Vec<CandidateView>, page_size: usize, page_index: usize) -> (usize, usize, Vec<CandidateView>) {
     let (ps, total) = (page_size.max(1), candidates.len());
     let total_pages = total.div_ceil(ps).max(1);
     let clamped_idx = page_index.min(total_pages - 1);
     let start = clamped_idx * ps;
     let end = (start + ps).min(total);
-    (clamped_idx, total_pages, if start < total { candidates[start..end].to_vec() } else { Vec::new() })
+    let page = if start < total {
+        candidates.drain(start..end).collect()
+    } else {
+        Vec::new()
+    };
+    candidates.clear();
+    (clamped_idx, total_pages, page)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -105,10 +112,11 @@ fn run_lattice_decode(
     segments: &[LatticeSegment],
     live_entities: Option<&HashMap<String, f64>>,
     cancel_token: Option<NeuralCancelToken<'_>>,
+    fast_preedit: bool,
     cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
     let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
-    let extras = ExtraScoringContext { live_entities, cancel_token };
+    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit };
     decode_lattice_with_extras(
         segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
@@ -116,12 +124,71 @@ fn run_lattice_decode(
     )
 }
 
+pub(crate) struct PendingNeuralInput {
+    revision: u64,
+    store_revision: u64,
+    pack_revision: u64,
+    pack_overlay_revision: u64,
+    engine_revision: u64,
+    config: DecodeConfig,
+    committed_history: String,
+    frozen_prefix: Vec<FrozenConstraint>,
+    atoms: Vec<InputAtom>,
+}
+
+pub(crate) struct RefinedNeuralOutput {
+    exact_cache: ExactDecodeCache,
+    revision: u64,
+    store_revision: u64,
+    pack_revision: u64,
+    pack_overlay_revision: u64,
+    engine_revision: u64,
+    parsed: ParsedBuffer,
+    decoded: DecodeOutput,
+    elapsed_us: u64,
+}
+
+impl PendingNeuralInput {
+    pub(crate) fn decode(
+        self, engine: &Engine, live_entities: Option<&HashMap<String, f64>>,
+        cancel: NeuralCancelToken<'_>, cache: &mut IncrementalDecodeCache,
+    ) -> Option<RefinedNeuralOutput> {
+        if cancel.is_cancelled() { return None; }
+        let parsed = parse_atoms(&self.atoms);
+        if !is_composing_mode(parsed.structural_mode) { return None; }
+        let timer = StepTimer::start();
+        let decoded = run_lattice_decode(
+            engine, &self.config, &self.committed_history, &self.frozen_prefix,
+            &parsed.segments, live_entities, Some(cancel), false, Some(cache),
+        );
+        if cancel.is_cancelled() {
+            cache.trim_transient_buffers();
+            return None;
+        }
+        let exact_cache = cache.snapshot_exact();
+        cache.trim_transient_buffers();
+        Some(RefinedNeuralOutput {
+            exact_cache,
+            revision: self.revision,
+            store_revision: self.store_revision,
+            pack_revision: self.pack_revision,
+            pack_overlay_revision: self.pack_overlay_revision,
+            engine_revision: self.engine_revision,
+            parsed,
+            decoded,
+            elapsed_us: timer.elapsed_us(),
+        })
+    }
+}
+
 pub struct Session {
     config: DecodeConfig,
     atoms: Vec<InputAtom>,
     committed_history: String,
     frozen_prefix: Vec<FrozenConstraint>,
+    frozen_revisions: Option<(u64, u64, u64, u64)>,
     decode_cache: IncrementalDecodeCache,
+    refined_exact_cache: Option<ExactDecodeCache>,
     last_committed: Option<String>,
     last_event_note: String,
     last_decode_us: u64,
@@ -145,7 +212,8 @@ impl Session {
     pub fn new(config: DecodeConfig) -> Self {
         Self {
             config, atoms: Vec::new(), committed_history: String::new(), frozen_prefix: Vec::new(),
-            decode_cache: IncrementalDecodeCache::new(), last_committed: None,
+            frozen_revisions: None,
+            decode_cache: IncrementalDecodeCache::new(), refined_exact_cache: None, last_committed: None,
             last_event_note: "Session initialized (Idle)".to_string(), last_decode_us: 0,
             cached_mode: InputMode::Idle, cached_cand_count: 0, cached_top_last_span: None,
             cached_last_eng_cap_len: None, cached_trailing_cap: None, cached_stage1_cand_count: 0,
@@ -174,7 +242,10 @@ impl Session {
     pub(crate) fn frozen_prefix_slice(&self) -> &[FrozenConstraint] { &self.frozen_prefix }
     pub(crate) fn step_telemetry_ref(&self) -> &DecodeStepTelemetry { &self.last_step_telemetry }
     pub fn config(&self) -> &DecodeConfig { &self.config }
-    pub fn invalidate_decode_cache(&mut self) { self.decode_cache.clear(); }
+    pub fn invalidate_decode_cache(&mut self) {
+        self.decode_cache.clear();
+        self.refined_exact_cache = None;
+    }
 
     #[inline]
     fn clear_stage1_display_cache(&mut self) {
@@ -187,8 +258,27 @@ impl Session {
     fn clear_preedit_buffers(&mut self) {
         self.atoms.clear();
         self.frozen_prefix.clear();
-        self.decode_cache.clear();
+        self.frozen_revisions = None;
+        self.decode_cache.trim_idle(false);
+        self.refined_exact_cache = None;
         self.clear_stage1_display_cache();
+    }
+
+    #[inline]
+    fn engine_revisions(&self, engine: &Engine) -> (u64, u64, u64, u64) {
+        let (_, overlay_rev) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        (engine.store.revision(), engine.packs.revision(), overlay_rev, engine.engine_revision())
+    }
+
+    #[inline]
+    fn ensure_frozen_prefix_fresh(&mut self, engine: &Engine) -> (u64, u64, u64, u64) {
+        let revs = self.engine_revisions(engine);
+        if self.frozen_revisions.is_some_and(|prev| prev != revs) {
+            self.frozen_prefix.clear();
+            self.frozen_revisions = None;
+            self.refined_exact_cache = None;
+        }
+        revs
     }
 
     #[inline]
@@ -208,6 +298,7 @@ impl Session {
             self.punct.sync_from_history(&self.committed_history);
             self.last_commit = None;
             self.decode_cache.clear();
+            self.refined_exact_cache = None;
             self.bump_revision();
         }
     }
@@ -216,7 +307,9 @@ impl Session {
         self.bump_revision();
         self.config = config;
         self.frozen_prefix.clear();
+        self.frozen_revisions = None;
         self.decode_cache.clear();
+        self.refined_exact_cache = None;
         self.clear_stage1_display_cache();
         self.page_index = 0;
         self.last_committed = None;
@@ -233,6 +326,9 @@ impl Session {
         self.last_committed = None;
         if clear_history {
             self.committed_history.clear();
+            if self.committed_history.capacity() > 1024 {
+                self.committed_history.shrink_to_fit();
+            }
             self.last_commit = None;
             self.last_event_note = "Reset session and cleared history".to_string();
         } else {
@@ -367,22 +463,70 @@ impl Session {
         let parsed = parse_atoms(&self.atoms);
         if !is_composing_mode(parsed.structural_mode) { return None; }
 
+        let revs = self.ensure_frozen_prefix_fresh(engine);
         let t0 = StepTimer::start();
         let decoded = self.decode_segments(engine, &parsed.segments, live_entities, cancel_token);
         if cancel_token.is_some_and(|c| c.is_cancelled()) { return None; }
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         self.frozen_prefix = decoded.updated_frozen.clone();
+        self.frozen_revisions = (!self.frozen_prefix.is_empty()).then_some(revs);
         Some(self.build_paged_snapshot(parsed, decoded, elapsed_us, None, Stage1CachePolicy::Preserve, false))
+    }
+
+    pub(crate) fn capture_pending_neural_input(&mut self, engine: &Engine) -> Option<PendingNeuralInput> {
+        if !engine.has_neural() || self.atoms.is_empty() { return None; }
+        let (store_revision, pack_revision, pack_overlay_revision, engine_revision) = self.ensure_frozen_prefix_fresh(engine);
+        Some(PendingNeuralInput {
+            revision: self.revision,
+            store_revision,
+            pack_revision,
+            pack_overlay_revision,
+            engine_revision,
+            config: self.config.clone(),
+            committed_history: self.committed_history.clone(),
+            frozen_prefix: self.frozen_prefix.clone(),
+            atoms: self.atoms.clone(),
+        })
+    }
+
+    pub(crate) fn commit_refined_neural_output(
+        &mut self, engine: &Engine, pending: &mut Option<RefinedNeuralOutput>, cancel: NeuralCancelToken<'_>,
+    ) -> Option<SessionSnapshot> {
+        let out = pending.as_ref()?;
+        let revs = self.ensure_frozen_prefix_fresh(engine);
+        let (cur_store_rev, cur_pack_rev, cur_overlay_rev, cur_engine_rev) = revs;
+        if cancel.is_cancelled()
+            || self.revision != out.revision
+            || cur_store_rev != out.store_revision
+            || cur_pack_rev != out.pack_revision
+            || cur_overlay_rev != out.pack_overlay_revision
+            || cur_engine_rev != out.engine_revision
+        {
+            return None;
+        }
+        let output = pending.take()?;
+        self.refined_exact_cache = Some(output.exact_cache);
+        self.last_decode_us = output.elapsed_us;
+        self.frozen_prefix = output.decoded.updated_frozen.clone();
+        self.frozen_revisions = (!self.frozen_prefix.is_empty()).then_some(revs);
+        Some(self.build_paged_snapshot(
+            output.parsed, output.decoded, output.elapsed_us, None, Stage1CachePolicy::Preserve, false,
+        ))
     }
 
     pub fn snapshot(&self, engine: &Engine) -> SessionSnapshot {
         let t0 = StepTimer::start();
         let parsed = parse_atoms(&self.atoms);
-        let decoded = run_lattice_decode(engine, &self.config, &self.committed_history, &self.frozen_prefix, &parsed.segments, None, None, None);
+        let active_frozen: &[FrozenConstraint] = if self.frozen_revisions.is_some_and(|prev| prev != self.engine_revisions(engine)) {
+            &[]
+        } else {
+            &self.frozen_prefix
+        };
+        let mut decoded = run_lattice_decode(engine, &self.config, &self.committed_history, active_frozen, &parsed.segments, None, None, false, None);
         let decode_us = if self.last_decode_us > 0 { self.last_decode_us } else { t0.elapsed_us() };
         let mode = resolve_effective_mode(&parsed, &decoded);
-        let (page_index, total_pages, candidates) = slice_page(&decoded.candidates, self.config.page_size, self.page_index);
+        let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
         SessionSnapshot {
             committed: self.last_committed.clone(), committed_history: self.committed_history.clone(),
             raw_display: parsed.raw_display, active_key_count: decoded.active_key_count, mode,
@@ -393,29 +537,41 @@ impl Session {
     }
 
     fn build_paged_snapshot(
-        &mut self, parsed: ParsedBuffer, decoded: DecodeOutput, decode_us: u64,
+        &mut self, parsed: ParsedBuffer, mut decoded: DecodeOutput, decode_us: u64,
         committed: Option<String>, stage1_policy: Stage1CachePolicy, neural_pending: bool,
     ) -> SessionSnapshot {
-        self.last_step_telemetry = decoded.telemetry.clone();
+        self.last_step_telemetry = decoded.telemetry;
+        decoded.telemetry = DecodeStepTelemetry::default();
         let mode = resolve_effective_mode(&parsed, &decoded);
-        let (page_index, total_pages, page_candidates) = slice_page(&decoded.candidates, self.config.page_size, self.page_index);
-        self.page_index = page_index;
-        self.cached_mode = mode;
-        self.cached_cand_count = page_candidates.len();
         self.cached_top_last_span = decoded.candidates.first().and_then(|c| c.spans.last()).map(|sp| (sp.kind, sp.raw_code.chars().count()));
         self.cached_last_eng_cap_len = decoded.candidates.first().and_then(|c| {
             c.spans.iter().rev().find(|sp| sp.kind == SpanKind::EngCap).map(|sp| sp.raw_code.chars().count())
         });
         self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
 
-        match stage1_policy {
-            Stage1CachePolicy::Preserve => {}
-            Stage1CachePolicy::StoreDeferred => {
-                self.last_stage1_candidates = decoded.candidates;
-                self.cached_stage1_cand_count = self.cached_cand_count;
-                self.cached_stage1_top_last_span = self.cached_top_last_span;
+        let (page_index, total_pages, page_candidates) = match stage1_policy {
+            Stage1CachePolicy::Preserve => take_page(&mut decoded.candidates, self.config.page_size, self.page_index),
+            Stage1CachePolicy::Clear => {
+                self.clear_stage1_display_cache();
+                take_page(&mut decoded.candidates, self.config.page_size, self.page_index)
             }
-            Stage1CachePolicy::Clear => self.clear_stage1_display_cache(),
+            Stage1CachePolicy::StoreDeferred => {
+                let (ps, total) = (self.config.page_size.max(1), decoded.candidates.len());
+                let total_pages = total.div_ceil(ps).max(1);
+                let clamped_idx = self.page_index.min(total_pages - 1);
+                let start = clamped_idx * ps;
+                let end = (start + ps).min(total);
+                let page = if start < total { decoded.candidates[start..end].to_vec() } else { Vec::new() };
+                self.last_stage1_candidates = decoded.candidates;
+                (clamped_idx, total_pages, page)
+            }
+        };
+        self.page_index = page_index;
+        self.cached_mode = mode;
+        self.cached_cand_count = page_candidates.len();
+        if matches!(stage1_policy, Stage1CachePolicy::StoreDeferred) {
+            self.cached_stage1_cand_count = self.cached_cand_count;
+            self.cached_stage1_top_last_span = self.cached_top_last_span;
         }
 
         SessionSnapshot {
@@ -430,18 +586,39 @@ impl Session {
         &mut self, engine: &Engine, segments: &[LatticeSegment],
         live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
     ) -> DecodeOutput {
-        run_lattice_decode(engine, &self.config, &self.committed_history, &self.frozen_prefix, segments, live_entities, cancel_token, Some(&mut self.decode_cache))
+        self.decode_segments_with_mode(engine, segments, live_entities, cancel_token, false)
+    }
+
+    fn decode_segments_with_mode(
+        &mut self, engine: &Engine, segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
+        fast_preedit: bool,
+    ) -> DecodeOutput {
+        self.ensure_frozen_prefix_fresh(engine);
+        if !fast_preedit && self.refined_exact_cache.is_some() && !cancel_token.is_some_and(|c| c.is_cancelled()) {
+            if let Some(decoded) = self.lookup_exact_cached_decode(engine, segments, live_entities) { return decoded; }
+        }
+        run_lattice_decode(
+            engine, &self.config, &self.committed_history, &self.frozen_prefix,
+            segments, live_entities, cancel_token, fast_preedit, Some(&mut self.decode_cache),
+        )
     }
 
     fn lookup_exact_cached_decode(
         &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
     ) -> Option<DecodeOutput> {
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None };
-        self.decode_cache.lookup_exact_full(
-            segments, &self.committed_history, &self.frozen_prefix, &self.config,
-            &engine.store, pack_revision, engine.engine_revision(), &extras,
-        )
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        self.refined_exact_cache
+            .as_ref()
+            .and_then(|c| c.lookup_exact_full(
+                segments, &self.committed_history, &self.frozen_prefix, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras,
+            ))
+            .or_else(|| self.decode_cache.lookup_exact_full(
+                segments, &self.committed_history, &self.frozen_prefix, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras,
+            ))
     }
 
     fn finish_recompute(
@@ -474,11 +651,13 @@ impl Session {
         let should_defer = defer_neural_on_preedit && engine.has_neural() && self.last_committed.is_none()
             && !self.atoms.is_empty() && is_composing_mode(parsed.structural_mode);
         let effective_cancel = if should_defer { Some(skip_neural_token()) } else { cancel_token };
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, effective_cancel);
+        let decoded = self.decode_segments_with_mode(engine, &parsed.segments, live_entities, effective_cancel, should_defer);
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         if !should_defer && !effective_cancel.is_some_and(|c| c.is_cancelled()) {
             self.frozen_prefix = decoded.updated_frozen.clone();
+            let revs = self.engine_revisions(engine);
+            self.frozen_revisions = (!self.frozen_prefix.is_empty()).then_some(revs);
         }
         let policy = if should_defer { Stage1CachePolicy::StoreDeferred } else { Stage1CachePolicy::Clear };
         let committed = self.last_committed.clone();
@@ -701,7 +880,9 @@ impl Session {
                 let is_partial = consumed_keys > 0 && consumed_keys < decoded.active_key_count;
                 if is_partial { drop_leading_key_atoms(&mut self.atoms, consumed_keys); } else { self.atoms.clear(); }
                 self.frozen_prefix.clear();
-                self.decode_cache.clear();
+                self.frozen_revisions = None;
+                self.decode_cache.trim_idle(false);
+                self.refined_exact_cache = None;
                 self.page_index = 0;
                 self.last_committed = Some(chunk.clone());
                 self.last_event_note = if is_partial {
@@ -1785,6 +1966,98 @@ mod tests {
 
         let commit = session.process_key_with_options(&engine, KeyAction::Space, false, None, None, true);
         assert!(!commit.neural_pending && commit.committed.as_deref() == Some("仅") && commit.revision > fast_jr.revision);
+    }
+
+    #[test]
+    fn test_detached_refinement_rejects_stale_revision_and_cancelled_output() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+        let mut engine = mini_engine();
+        let cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
+        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true)).unwrap());
+        let mut session = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+        let generation = AtomicU64::new(1);
+        let token = NeuralCancelToken::new(&generation, 1);
+        let mut cache = IncrementalDecodeCache::new();
+        for ch in "jr".chars() { session.process_key_with_options(&engine, KeyAction::Char { ch }, false, None, None, true); }
+        let input = session.capture_pending_neural_input(&engine).unwrap();
+        // A key can be processed while a detached input is owned by the worker.
+        session.process_key_with_options(&engine, KeyAction::Char { ch: 'j' }, false, None, None, true);
+        let output = input.decode(&engine, None, token, &mut cache).unwrap();
+        assert!(session.commit_refined_neural_output(&engine, &mut Some(output), token).is_none());
+        let input = session.capture_pending_neural_input(&engine).unwrap();
+        let output = input.decode(&engine, None, token, &mut cache).unwrap();
+        generation.store(2, std::sync::atomic::Ordering::Relaxed);
+        assert!(session.commit_refined_neural_output(&engine, &mut Some(output), token).is_none());
+        let token = NeuralCancelToken::new(&generation, 2);
+        let output = session.capture_pending_neural_input(&engine).unwrap().decode(&engine, None, token, &mut cache).unwrap();
+        let refined = session.commit_refined_neural_output(&engine, &mut Some(output), token).unwrap();
+        assert_eq!(refined.revision, session.revision());
+        assert!(!refined.neural_pending);
+    }
+
+    #[test]
+    fn test_p1_3_detached_refinement_rejects_out_of_band_store_pack_and_engine_revisions() {
+        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::TinyTransformerLm;
+        use tiger_types::UpsertPhraseRequest;
+
+        let mut engine = mini_engine();
+        let nn_cfg = SyntheticConfig { alpha_3g: 0.05, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
+        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[], true)).unwrap());
+
+        let cfg = DecodeConfig {
+            enable_user_learning: true,
+            freeze_horizon_keys: 2,
+            freeze_min_score_gap: 0.0,
+            ..DecodeConfig::default()
+        };
+        let mut session = Session::new(cfg);
+        // Explicitly reinforce "写仅" on "wfjr" so "仅" dominates "jr" via user habit.
+        feed_chars(&mut session, &engine, "wfjr; ");
+        for _ in 0..3 {
+            feed_chars(&mut session, &engine, "wfjr");
+            session.handle_key(&engine, KeyAction::SelectCandidate { index: 1 });
+        }
+        session.reset(true, &engine);
+
+        let generation = AtomicU64::new(1);
+        let token = NeuralCancelToken::new(&generation, 1);
+        let mut cache = IncrementalDecodeCache::new();
+        for ch in "wfjrwf".chars() {
+            session.process_key_with_options(&engine, KeyAction::Char { ch }, false, None, None, true);
+        }
+        assert!(session.frozen_prefix_slice().is_empty(), "fast preedit must not freeze");
+
+        // 1. Capture PendingNeuralInput BEFORE forget_user_habit / custom phrase mutation, decode pre-forget, then mutate store_revision.
+        let pending_store = session.capture_pending_neural_input(&engine).unwrap();
+        let output_store = pending_store.decode(&engine, None, token, &mut cache).unwrap();
+        assert!(!output_store.decoded.updated_frozen.is_empty(), "stage-2 output would have frozen pre-forget prefix");
+        engine.forget_user_habit("仅").unwrap();
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "zz".into(), content: "测试".into(), comment: String::new(), sort_order: 1, enabled: true,
+        }).unwrap();
+        assert!(session.commit_refined_neural_output(&engine, &mut Some(output_store), token).is_none());
+        assert!(session.frozen_prefix_slice().is_empty(), "stale store_revision output must NOT populate frozen_prefix");
+
+        // 2. Capture PendingNeuralInput, register & enable a pack advancing pack_revision, verify commit rejects.
+        let pending_pack = session.capture_pending_neural_input(&engine).unwrap();
+        let output_pack = pending_pack.decode(&engine, None, token, &mut cache).unwrap();
+        engine.register_pack_from_tsv(r#"{"id":"dev","name":"Dev"}"#, Some("tokio\ttokio\t-5.0\t1\n"), None).unwrap();
+        engine.set_enabled_packs(&["dev".to_string()]);
+        assert!(session.commit_refined_neural_output(&engine, &mut Some(output_pack), token).is_none());
+        assert!(session.frozen_prefix_slice().is_empty(), "stale pack_revision output must NOT populate frozen_prefix");
+
+        // 3. Capture PendingNeuralInput, override neural params advancing engine_revision, verify commit rejects.
+        let pending_eng = session.capture_pending_neural_input(&engine).unwrap();
+        let output_eng = pending_eng.decode(&engine, None, token, &mut cache).unwrap();
+        engine.override_neural_params(Some(0.10), None, None);
+        assert!(session.commit_refined_neural_output(&engine, &mut Some(output_eng), token).is_none());
+        assert!(session.frozen_prefix_slice().is_empty(), "stale engine_revision output must NOT populate frozen_prefix");
+
+        // Subsequent Space commit must decode against current post-forget store state ("写人写"), not forgotten "仅".
+        let committed = session.handle_key(&engine, KeyAction::Space);
+        assert_eq!(committed.committed.as_deref(), Some("写人写"));
     }
 
     #[test]

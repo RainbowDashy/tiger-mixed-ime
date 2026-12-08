@@ -376,7 +376,6 @@ class TigerImeService : InputMethodService() {
         override fun onTriggerReverseLookup() {
             setTextEditPanelVisible(false); keyboardView?.setKeyboardLayer(KeyboardLayer.QWERTY); handleTextInput("`")
         }
-        override fun onToggleTwoCode() = toggleEngineBooleanConfig { it.copy(enable1JianStem2 = !it.enable1JianStem2) }
         override fun onToggleTraditional() = toggleEngineBooleanConfig { it.copy(traditionalOutput = !it.traditionalOutput) }
         override fun onToggleTextEditPanel() = setTextEditPanelVisible(!isTextEditPanelOpen)
         override fun onCycleOneHandedMode() {
@@ -657,7 +656,6 @@ class TigerImeService : InputMethodService() {
     private fun refreshToolbarQuickStates() {
         val cfg = if (activeSessionId != 0L) TigerEngineManager.getSessionConfig(activeSessionId) else null
         preeditBar?.updateQuickStates(
-            twoCode = cfg?.enable1JianStem2 ?: true,
             traditional = cfg?.traditionalOutput ?: false,
             clipboardText = if (!isPasswordOrRawField) readFreshClipboardSuggestion() else null,
             textEditPanelOpen = isTextEditPanelOpen,

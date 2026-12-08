@@ -106,7 +106,6 @@
       <div class="card">
         <div class="card-head"><h2 class="card-title">输入行为</h2><button class="btn btn-sm" id="btnResetConfig" type="button">恢复默认</button></div>
         <div class="card-body">
-          <label class="row" for="cfgStem2"><span class="row-info"><span class="row-label">二码整句 (Stem2)</span><span class="row-desc">句中一简字可用二码输入（我=tu、的=un、是=ot）。</span></span><input type="checkbox" id="cfgStem2" /></label>
           <label class="row" for="cfgPangu"><span class="row-info"><span class="row-label">中英文自动空格</span></span><input type="checkbox" id="cfgPangu" /></label>
           <label class="row" for="cfgPunct"><span class="row-info"><span class="row-label">智能中文标点</span><span class="row-desc">自动配对弯引号，豁免小数点（3.14）、时间（12:30）与网址。</span></span><input type="checkbox" id="cfgPunct" /></label>
           <label class="row" for="cfgLearning"><span class="row-info"><span class="row-label">词频与习惯学习</span><span class="row-desc">仅在显式选重、分号锁词或退格纠偏时更新权重。</span></span><input type="checkbox" id="cfgLearning" /></label>
@@ -185,7 +184,6 @@
     const $ = (id) => document.getElementById(id);
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     const BOOL_CFGS = [
-      ["cfgStem2", "enable_1jian_stem2"],
       ["cfgPangu", "pangu_spacing"],
       ["cfgPunct", "smart_punctuation"],
       ["cfgLearning", "enable_user_learning"],

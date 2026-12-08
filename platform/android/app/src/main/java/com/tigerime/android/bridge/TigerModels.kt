@@ -23,7 +23,6 @@ data class DecodeConfig(
     @SerialName("char_reward") val charReward: Double = 1.6,
     @SerialName("freeze_horizon_keys") val freezeHorizonKeys: Int = 8,
     @SerialName("beam_width") val beamWidth: Int = 48,
-    @SerialName("enable_1jian_stem2") val enable1JianStem2: Boolean = true,
     @SerialName("pangu_spacing") val panguSpacing: Boolean = true,
     @SerialName("smart_punctuation") val smartPunctuation: Boolean = true,
     @SerialName("enable_user_learning") val enableUserLearning: Boolean = true,
