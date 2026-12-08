@@ -249,8 +249,14 @@ python3 /content/colab_train_tgrnn02_qwen_bpe.py --phase qat_soup_export --work-
 # 2. Tiger-Qwen-BPE-12L-768 reference pipeline (reuses teacher_scores_14b.json.gz)
 python3 /content/colab_train_tgrnn02_12l.py --phase all --work-dir /content --init-model Qwen/Qwen3-1.7B-Base --online-teacher Qwen/Qwen3-8B-Base
 
-# 3. Intact-width Tiger-Qwen3-0.6B-28L and BI-selected 16L Exact-Z pipeline
+# 3. Intact-width Tiger-Qwen3-0.6B-28L / 16L and Minitron 16L-768 Exact-Z pipelines
 python3 /content/colab_train_tgrnn02_qwen06b.py --phase all --work-dir /content --base-model Qwen/Qwen3-0.6B-Base
+python3 /content/colab_train_tgrnn02_qwen06b.py --phase pipeline_16l_768 --work-dir /content --base-model Qwen/Qwen3-0.6B-Base
+
+# Optional fast-resume: pull cached K=24 teacher scores (561,883 queries), 16K vocab/corpus,
+# decontaminated N-best lattices, and pre-QAT / winner BF16 checkpoints directly into /content/
+hf download p0ny/tiger-mixed-ime-train --repo-type dataset --local-dir /content/
+gunzip -kf /content/ckpt_tgrnn02/corpus_16k_1200k.npy.gz
 ```
 
 ### `TGRNN02` v2 binary layout (`256 B` LE header, `4 B`-aligned arrays)
