@@ -3135,12 +3135,18 @@ fn eval_zh_step(
     let overlay_opt = (!env.pack_overlay.zh_phrases_short.is_empty()).then_some(env.pack_overlay);
     let bd = if env.has_fg() {
         let h_slice = &fg_hist[..fg_hist_len as usize];
-        match prob_cache {
-            Some(pc) => env.lm.score_zh_5g_cached_with_ctx_detailed(
-                ch, h_slice, fg_ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
+        match (fg_ctx, prob_cache) {
+            (Some(ctx), Some(pc)) => env.lm.score_zh_5g_cached_with_ctx_detailed(
+                ch, ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
             ),
-            None => env.lm.score_zh_5g_with_ctx_detailed(
-                ch, h_slice, fg_ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
+            (Some(ctx), None) => env.lm.score_zh_5g_with_ctx_detailed(
+                ch, ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
+            ),
+            (None, Some(pc)) => env.lm.score_zh_5g_cached_detailed(
+                ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
+            ),
+            (None, None) => env.lm.score_zh_5g_detailed(
+                ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
             ),
         }
     } else {
@@ -3703,6 +3709,26 @@ fn neural_rerank_k_cap(top_k: usize, total_hyps: usize, has_fg: bool, is_2code: 
     total_hyps.min(cap)
 }
 
+#[inline]
+fn count_cjk_chars_and_ascii_words(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_ascii_word = false;
+    for ch in s.chars() {
+        if is_cjk_char(ch) {
+            count += 1;
+            in_ascii_word = false;
+        } else if ch.is_ascii_alphanumeric() {
+            if !in_ascii_word {
+                count += 1;
+                in_ascii_word = true;
+            }
+        } else {
+            in_ascii_word = false;
+        }
+    }
+    count
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_rerank_with_neural_with_opts(
     committed_history: &str,
@@ -3887,6 +3913,8 @@ fn maybe_rerank_with_neural_with_opts(
         let h = &unique_hyps[idx];
         let len_units = if gamma_f64 == 0.0 {
             0.0
+        } else if nn.is_tgrnn03() {
+            count_cjk_chars_and_ascii_words(&cand_texts[pos]) as f64
         } else if nn.is_bpe() {
             nn.count_candidate_tokens(&cand_texts[pos]) as f64
         } else {
@@ -5538,7 +5566,7 @@ mod tests {
 
     #[test]
     fn test_hoisted_resolve_ctx_parity_and_compound2_across_fivegram_backends() {
-        let (tcs_b, tgr4_b, tgr5_b, tgr6_b) = crate::lm::tests::build_matched_fivegram_backends();
+        let (tcs_b, tgr4_b, tgr5_b, tgr6_b) = crate::fivegram::build_matched_fivegram_backends();
         let yaml = concat!(
             "...\n我\t2000000\tt\ttu\n们\t2000000\tjm\n的\t2000000\tu\tun\n",
             "月\t1500000\tvv\n腰\t1400000\tvv\n肚\t1300000\tvv\n朋\t120000\tvvab\n",
@@ -5662,10 +5690,10 @@ mod tests {
         let open = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
         // Boost token 261 ("乙") heavily (`logit = 128 * 0.05 = +6.4` vs `0.0` for "甲").
         let nn_2code_open = TinyTransformerLm::from_bytes(
-            crate::lm::tests::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+            crate::neural::test_helpers::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
         ).unwrap();
         let nn_std_open = TinyTransformerLm::from_bytes(
-            crate::lm::tests::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+            crate::neural::test_helpers::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
         ).unwrap();
         assert!(nn_2code_open.is_tgrnn03() && nn_2code_open.exact_log_z());
 
@@ -5692,7 +5720,7 @@ mod tests {
         // 4-code `std` input "aabb" ("甲" vs "乙") vs 3-span `2code` input "aaccdd" ("甲丙丁" vs "乙丙丁").
         for with_fg in [false, true] {
             let fx_2c = mk_fx(with_fg, TinyTransformerLm::from_bytes(
-                crate::lm::tests::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+                crate::neural::test_helpers::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
             ).unwrap());
             let out_std = fx_2c.decode(&[dual("aabb")], None);
             assert_eq!(out_std.candidates[0].text, "甲", "with_fg={with_fg}: std regime closed must keep Stage-1 Top-1");
@@ -5702,7 +5730,7 @@ mod tests {
             assert!(out_2c.telemetry.neural_escalated);
 
             let fx_std = mk_fx(with_fg, TinyTransformerLm::from_bytes(
-                crate::lm::tests::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+                crate::neural::test_helpers::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
             ).unwrap());
             let out_std2 = fx_std.decode(&[dual("aabb")], None);
             assert_eq!(out_std2.candidates[0].text, "乙", "with_fg={with_fg}: std regime open must flip to 乙");
@@ -5713,15 +5741,18 @@ mod tests {
         }
         let _ = (nn_2code_open, nn_std_open);
 
-        // 2. `char_gamma = 0.0` fast path & `beta_seg = 1.0` exact algebra vs non-zero `char_gamma`.
+        // 2. `TGRNN03` forces on-disk header `char_gamma = 0.0`; explicit runtime override
+        // (`TIGER_NEURAL_GAMMA` / `override_fusion_params`) counts CJK chars + ASCII words (not BPE tokens).
         let r_gam0 = NeuralFusionParams { alpha: 0.60, lambda_s1: 0.25, char_gamma: 0.0, eos_w: 0.15, gate_tau: 50.0, backoff_gate_boost: 0.0 };
         let r_gam_pos = NeuralFusionParams { char_gamma: 0.50, ..r_gam0 };
         let nn_gam0 = TinyTransformerLm::from_bytes(
-            crate::lm::tests::build_deterministic_tgrnn03([r_gam0; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+            crate::neural::test_helpers::build_deterministic_tgrnn03([r_gam0; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
         ).unwrap();
-        let nn_gam_pos = TinyTransformerLm::from_bytes(
-            crate::lm::tests::build_deterministic_tgrnn03([r_gam_pos; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+        let mut nn_gam_hdr = TinyTransformerLm::from_bytes(
+            crate::neural::test_helpers::build_deterministic_tgrnn03([r_gam_pos; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
         ).unwrap();
+        // Header char_gamma must be forced to 0.0 on TGRNN03.
+        assert_eq!(nn_gam_hdr.active_fusion_params(false, false).char_gamma, 0.0);
         assert_eq!(nn_gam0.count_candidate_tokens("甲乙"), 1);
         assert_eq!(nn_gam0.count_candidate_tokens("丙丁"), 2);
 
@@ -5737,34 +5768,38 @@ mod tests {
         let mut h0 = make_hyps();
         assert!(maybe_rerank_with_neural_with_opts("", false, &lm0, &[dual("aabb")], &mut h0, &mut None, NeuralRerankOptions::default(), None));
 
+        // Explicit runtime override sets char_gamma = 0.50; "甲乙" (2 CJK chars) and "丙丁" (2 CJK chars)
+        // receive identical len_units (2.0), whereas "甲乙rust" (2 CJK + 1 ASCII word = 3.0) vs "丙丁" (2.0) gets +0.50!
+        nn_gam_hdr.override_fusion_params(None, Some(0.50), None);
         let mut lm1 = ZhLm::from_tsv("");
-        lm1.set_neural(nn_gam_pos);
+        lm1.set_neural(nn_gam_hdr);
         let mut h1 = make_hyps();
         assert!(maybe_rerank_with_neural_with_opts("", false, &lm1, &[dual("aabb")], &mut h1, &mut None, NeuralRerankOptions::default(), None));
 
-        let eval_f = |h: &BeamHyp, (ll, eos): (f64, f64), gamma: f32, toks: f64| {
+        let eval_f = |h: &BeamHyp, (ll, eos): (f64, f64), gamma: f32, units: f64| {
             let s_chan_and_seg = (h.score - h.user_score) - h.pure_lm1_score;
             s_chan_and_seg + (1.0 - f64::from(r_gam0.lambda_s1)) * (h.pure_lm1_score + f64::from(r_gam0.alpha) * ll)
-                + f64::from(gamma) * toks + f64::from(r_gam0.eos_w) * eos + h.user_score
+                + f64::from(gamma) * units + f64::from(r_gam0.eos_w) * eos + h.user_score
         };
         let orig = make_hyps();
         let exp_gap0 = eval_f(&orig[0], raw_scores[0], 0.0, 0.0) - eval_f(&orig[1], raw_scores[1], 0.0, 0.0);
-        let exp_gap1 = eval_f(&orig[0], raw_scores[0], r_gam_pos.char_gamma, 1.0) - eval_f(&orig[1], raw_scores[1], r_gam_pos.char_gamma, 2.0);
+        let exp_gap1 = eval_f(&orig[0], raw_scores[0], 0.50, 2.0) - eval_f(&orig[1], raw_scores[1], 0.50, 2.0);
         let got_gap = |hs: &[BeamHyp]| {
             let s_a = hs.iter().find(|h| h.rendered == "甲乙").unwrap().score;
             let s_b = hs.iter().find(|h| h.rendered == "丙丁").unwrap().score;
             s_a - s_b
         };
         assert!((got_gap(&h0) - exp_gap0).abs() < 1e-12, "char_gamma=0 fast path mismatch");
-        assert!((got_gap(&h1) - exp_gap1).abs() < 1e-12, "char_gamma=0.5 mismatch");
-        assert!(((got_gap(&h1) - got_gap(&h0)) - (-0.50)).abs() < 1e-12, "token-count gamma delta must equal -0.50");
+        assert!((got_gap(&h1) - exp_gap1).abs() < 1e-12, "TGRNN03 char_gamma=0.5 CJK-char len_units mismatch");
+        assert!((got_gap(&h1) - got_gap(&h0)).abs() < 1e-12, "same CJK char count must have 0 gamma delta on TGRNN03");
+        assert_eq!(count_cjk_chars_and_ascii_words("甲乙rust代码42"), 6);
 
         // 3. `bos_char_scale_3g` vs `bos_char_scale_5g` regime selection inside `maybe_rerank_with_neural_with_opts`.
         // `lm_head[261("乙")] = 0.05` => logit delta `+6.4` nats over `259("甲")`.
         // Under 3g (`bos_char_scale_3g = 0.25`), neural delta is `0.25 * 6.4 = +1.6` < `3.0` Stage-1 gap -> keeps "甲".
         // Under 5g (`bos_char_scale_5g = 1.00`), neural delta is `1.00 * 6.4 = +6.4` > `3.0` Stage-1 gap -> flips to "乙"!
         let r_bos = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
-        let nn_bos_bytes = crate::lm::tests::build_deterministic_tgrnn03([r_bos; 4], 0.25, 1.0, &extra_tokens, &merges, &[(261, 0.05)]);
+        let nn_bos_bytes = crate::neural::test_helpers::build_deterministic_tgrnn03([r_bos; 4], 0.25, 1.0, &extra_tokens, &merges, &[(261, 0.05)]);
         let mk_bos_hyps = || vec![
             BeamHyp { score: -1.0, pure_lm1_score: -1.0, user_score: 0.0, rendered: "甲".into(), spans: Vec::new() },
             BeamHyp { score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: "乙".into(), spans: Vec::new() },

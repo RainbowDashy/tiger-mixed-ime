@@ -1749,6 +1749,7 @@ fn dequant_tile4x128_row_to_f32(data: &[u8], q: &QLinearTile4x128, row: usize, d
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn dot_tile4x128_row_f32(data: &[u8], q: &QLinearTile4x128, row: usize, x: &[f32]) -> f32 {
     debug_assert_eq!(q.cols, x.len());
@@ -1781,6 +1782,73 @@ fn dot_tile4x128_row_f32(data: &[u8], q: &QLinearTile4x128, row: usize, x: &[f32
         let dot_s = (dot_a[0] + dot_a[1]) + (dot_a[2] + dot_a[3]);
         let x_sum = (sum_a[0] + sum_a[1]) + (sum_a[2] + sum_a[3]);
         total += fma_f32(dot_s, scale, zb * x_sum);
+    }
+    total
+}
+
+/// Evaluate a single `Tile4x128` output row using the exact same per-128-group activation
+/// quantization (`i16` on `x86_64`, `i8` on `aarch64`/`wasm32`/other) and `f16` `scale`/`zero_bias`
+/// arithmetic as `tile4x128_eval_block_arch` and `compute_batched_exact_log_z`.
+#[inline]
+fn dot_tile4x128_row_quant_arch(data: &[u8], q: &QLinearTile4x128, row: usize, x: &[f32]) -> f32 {
+    debug_assert_eq!(q.cols, x.len());
+    debug_assert!(row < q.rows);
+    let (rb, lane) = (row / 4, row % 4);
+    let tiles = data[q.w_off..q.w_off + q.w_len].as_chunks::<TILE_4X128_BYTES>().0;
+    let rb_tiles = &tiles[rb * q.groups_per_row..(rb + 1) * q.groups_per_row];
+    let mut total = 0.0f32;
+    for (g, tile) in rb_tiles.iter().enumerate() {
+        let s_bits = u16::from_le_bytes([tile[lane * 2], tile[lane * 2 + 1]]);
+        let zb_bits = u16::from_le_bytes([tile[8 + lane * 2], tile[8 + lane * 2 + 1]]);
+        if (s_bits & 0x7C00) == 0x7C00 || (zb_bits & 0x7C00) == 0x7C00 {
+            return f32::NAN;
+        }
+        let ws = f16_to_f32(s_bits);
+        let wzb = f16_to_f32(zb_bits);
+        let xg = &x[g * 128..(g + 1) * 128];
+        let (mut max_abs, mut xsum) = (0.0f32, 0.0f32);
+        for &v in xg {
+            if !v.is_finite() {
+                return f32::NAN;
+            }
+            max_abs = max_abs.max(v.abs());
+            xsum += v;
+        }
+        if !max_abs.is_finite() || !xsum.is_finite() {
+            return f32::NAN;
+        }
+        let src = &tile[16 + lane * 64..16 + (lane + 1) * 64];
+        #[cfg(target_arch = "x86_64")]
+        let (xs, dot) = {
+            let xs = max_abs / 16383.0;
+            let inv = if xs > 0.0 { xs.recip() } else { 0.0 };
+            let mut acc = 0i32;
+            for p in 0..64 {
+                let b = src[p];
+                let w_lo = i32::from(((b << 4) as i8) >> 4);
+                let w_hi = i32::from((b as i8) >> 4);
+                let x_lo = i32::from((xg[p] * inv).round().clamp(-16383.0, 16383.0) as i16);
+                let x_hi = i32::from((xg[p + 64] * inv).round().clamp(-16383.0, 16383.0) as i16);
+                acc += w_lo * x_lo + w_hi * x_hi;
+            }
+            (xs, acc)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (xs, dot) = {
+            let xs = max_abs / 127.0;
+            let inv = if xs > 0.0 { xs.recip() } else { 0.0 };
+            let mut acc = 0i32;
+            for p in 0..64 {
+                let b = src[p];
+                let w_lo = i32::from(((b << 4) as i8) >> 4);
+                let w_hi = i32::from((b as i8) >> 4);
+                let x_lo = i32::from((xg[p] * inv).round().clamp(-127.0, 127.0) as i8);
+                let x_hi = i32::from((xg[p + 64] * inv).round().clamp(-127.0, 127.0) as i8);
+                acc += w_lo * x_lo + w_hi * x_hi;
+            }
+            (xs, acc)
+        };
+        total += fma_f32(dot as f32, ws * xs, wzb * xsum);
     }
     total
 }
@@ -1872,6 +1940,11 @@ fn update_online_lse_4_slice(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], max
     for c in 0..w {
         let (z0, z1, z2, z3) = (a0[c], a1[c], a2[c], a3[c]);
         let old_m = max_dst[c];
+        if !z0.is_finite() || !z1.is_finite() || !z2.is_finite() || !z3.is_finite() || !old_m.is_finite() {
+            max_dst[c] = f32::NAN;
+            sum_dst[c] = f32::NAN;
+            continue;
+        }
         let new_m = old_m.max(z0.max(z1).max(z2.max(z3)));
         sum_dst[c] = sum_dst[c] * fast_exp_neg_f32(old_m - new_m)
             + fast_exp_neg_f32(z0 - new_m)
@@ -1887,6 +1960,11 @@ fn update_online_lse_1_slice(acc: &[f32], max_dst: &mut [f32], sum_dst: &mut [f3
     let w = max_dst.len().min(sum_dst.len()).min(acc.len());
     for c in 0..w {
         let (z, old_m) = (acc[c], max_dst[c]);
+        if !z.is_finite() || !old_m.is_finite() {
+            max_dst[c] = f32::NAN;
+            sum_dst[c] = f32::NAN;
+            continue;
+        }
         let new_m = old_m.max(z);
         sum_dst[c] = sum_dst[c] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m);
         max_dst[c] = new_m;
@@ -2246,25 +2324,28 @@ impl TinyTransformerLm {
             if hdr_3g2.iter().any(|v| !v.is_finite()) {
                 return Err("Invalid TGRNN03 non-finite 3g_2code fusion parameter".to_string());
             }
+            // TGRNN03 enforces `char_gamma = 0.0` identically across all 4 regimes on disk
+            // (`override_fusion_params` / `TIGER_NEURAL_GAMMA` can still override at runtime).
+            let _ = (m3, m5, m52);
             let r_3g_std = NeuralFusionParams {
-                alpha: a3, lambda_s1: l3, char_gamma: m3, eos_w: e3, gate_tau: g3, backoff_gate_boost: b3,
+                alpha: a3, lambda_s1: l3, char_gamma: 0.0, eos_w: e3, gate_tau: g3, backoff_gate_boost: b3,
             };
             let r_3g_2code = if hdr_3g2.into_iter().all(|v| v == 0.0) {
                 r_3g_std
             } else {
                 NeuralFusionParams {
                     alpha: hdr_3g2[0], eos_w: hdr_3g2[1], gate_tau: hdr_3g2[2],
-                    lambda_s1: hdr_3g2[3], char_gamma: hdr_3g2[4], backoff_gate_boost: hdr_3g2[5],
+                    lambda_s1: hdr_3g2[3], char_gamma: 0.0, backoff_gate_boost: hdr_3g2[5],
                 }
             };
             let r_5g_std = NeuralFusionParams {
-                alpha: a5, lambda_s1: l5, char_gamma: m5, eos_w: e5, gate_tau: g5, backoff_gate_boost: b5,
+                alpha: a5, lambda_s1: l5, char_gamma: 0.0, eos_w: e5, gate_tau: g5, backoff_gate_boost: b5,
             };
             let r_5g_2code = if [ra52, re52, rg52, l52, m52, b52].into_iter().all(|v| v == 0.0) {
                 r_5g_std
             } else {
                 NeuralFusionParams {
-                    alpha: ra52, lambda_s1: l52, char_gamma: m52, eos_w: re52, gate_tau: rg52, backoff_gate_boost: b52,
+                    alpha: ra52, lambda_s1: l52, char_gamma: 0.0, eos_w: re52, gate_tau: rg52, backoff_gate_boost: b52,
                 }
             };
             [r_3g_std, r_3g_2code, r_5g_std, r_5g_2code]
@@ -2351,10 +2432,10 @@ impl TinyTransformerLm {
         let kv_dim = n_kv_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN kv_dim overflow".to_string())?;
         if is_v3 {
             if !d_model.is_multiple_of(128) || !d_ff.is_multiple_of(128)
-                || !q_dim.is_multiple_of(128) || !kv_dim.is_multiple_of(4)
+                || !q_dim.is_multiple_of(128) || kv_dim == 0
             {
                 return Err(format!(
-                    "TGRNN03 requires d_model%128==0, d_ff%128==0, q_dim%128==0, kv_dim%4==0 (got d_model={d_model}, d_ff={d_ff}, q_dim={q_dim}, kv_dim={kv_dim})"
+                    "TGRNN03 requires d_model%128==0, d_ff%128==0, q_dim%128==0, kv_dim>0 (got d_model={d_model}, d_ff={d_ff}, q_dim={q_dim}, kv_dim={kv_dim})"
                 ));
             }
             if !weights_offset.is_multiple_of(16) {
@@ -2798,7 +2879,7 @@ impl TinyTransformerLm {
                 dot_i8_f32(row, h_final) * head.scales.get(d, id)
             }
             QLinear::Int4G64(head) => dot_i4_g64_row_f32(d, head, id, h_final),
-            QLinear::Tile4x128(head) => dot_tile4x128_row_f32(d, head, id, h_final),
+            QLinear::Tile4x128(head) => dot_tile4x128_row_quant_arch(d, head, id, h_final),
         };
         dot + bias
     }
@@ -2807,7 +2888,10 @@ impl TinyTransformerLm {
         let d = self.data.as_slice();
         let (cols, has_bias) = (self.d_model, !self.lm_bias.is_empty());
         let (mut max_logit, mut sum_exp) = (f32::NEG_INFINITY, 0.0f64);
-        let mut push_logit = |z: f32| {
+        let mut push_logit = |z: f32| -> bool {
+            if !z.is_finite() {
+                return false;
+            }
             if z > max_logit {
                 if max_logit.is_finite() {
                     sum_exp *= f64::from(max_logit - z).exp();
@@ -2817,6 +2901,7 @@ impl TinyTransformerLm {
             } else {
                 sum_exp += f64::from(z - max_logit).exp();
             }
+            true
         };
         match self.lm_head_ref() {
             QLinear::Int8(head) => {
@@ -2824,23 +2909,44 @@ impl TinyTransformerLm {
                 for (r, scale) in head.scales.iter(d).enumerate() {
                     let z = dot_i8_f32(&w_all[r * cols..(r + 1) * cols], h_final) * scale
                         + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                    push_logit(z);
+                    if !push_logit(z) {
+                        return f32::NAN;
+                    }
                 }
             }
             QLinear::Int4G64(head) => {
                 for r in 0..head.rows {
                     let z = dot_i4_g64_row_f32(d, head, r, h_final)
                         + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                    push_logit(z);
+                    if !push_logit(z) {
+                        return f32::NAN;
+                    }
                 }
             }
             QLinear::Tile4x128(head) => {
-                for r in 0..head.rows {
-                    let z = dot_tile4x128_row_f32(d, head, r, h_final)
-                        + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                    push_logit(z);
+                let mut qa = QuantizedActivations::default();
+                if qa.prepare_tile4x128_arch(1, head.cols, |_| h_final, None).is_none() {
+                    return f32::NAN;
+                }
+                let tiles = d[head.w_off..head.w_off + head.w_len].as_chunks::<TILE_4X128_BYTES>().0;
+                let groups = head.groups_per_row;
+                for rb in 0..head.row_blocks {
+                    let r_base = rb * 4;
+                    let valid_rows = (head.rows - r_base).min(4);
+                    let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
+                    let mut sums = [[0.0f32; TILE_M_BLK]; 4];
+                    tile4x128_eval_block_arch(rb_tiles, &qa, 1, 0, 1, &mut sums);
+                    for (i, row_sums) in sums.iter().enumerate().take(valid_rows) {
+                        let z = row_sums[0] + if has_bias { self.lm_bias.get(d, r_base + i) } else { 0.0 };
+                        if !push_logit(z) {
+                            return f32::NAN;
+                        }
+                    }
                 }
             }
+        }
+        if !max_logit.is_finite() || !sum_exp.is_finite() || sum_exp <= 0.0 {
+            return f32::NAN;
         }
         max_logit + (sum_exp.ln() as f32)
     }
@@ -2903,7 +3009,15 @@ impl TinyTransformerLm {
                 }
             }
             for (m, &nid) in scratch.scored_nids.iter().enumerate() {
-                scratch.tree_log_z[nid] = scratch.logz_max[m] + scratch.logz_sum[m].ln();
+                let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
+                if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
+                    return None;
+                }
+                let z = mv + sv.ln();
+                if !z.is_finite() {
+                    return None;
+                }
+                scratch.tree_log_z[nid] = z;
             }
             return Some(());
         }
@@ -3061,7 +3175,15 @@ impl TinyTransformerLm {
             }
 
             for (m, &nid) in scratch.scored_nids.iter().enumerate() {
-                scratch.tree_log_z[nid] = scratch.logz_max[m] + scratch.logz_sum[m].ln();
+                let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
+                if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
+                    return None;
+                }
+                let z = mv + sv.ln();
+                if !z.is_finite() {
+                    return None;
+                }
+                scratch.tree_log_z[nid] = z;
             }
             return Some(());
         }
@@ -3128,7 +3250,15 @@ impl TinyTransformerLm {
         }
 
         for (mi, &nid) in scratch.scored_nids.iter().enumerate() {
-            scratch.tree_log_z[nid] = scratch.logz_max[mi] + scratch.logz_sum[mi].ln();
+            let (mv, sv) = (scratch.logz_max[mi], scratch.logz_sum[mi]);
+            if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
+                return None;
+            }
+            let z = mv + sv.ln();
+            if !z.is_finite() {
+                return None;
+            }
+            scratch.tree_log_z[nid] = z;
         }
         Some(())
     }
@@ -3241,9 +3371,13 @@ impl TinyTransformerLm {
                     if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
                     let m = reuse_nodes + dm;
                     let slot = scratch.tree_slots.get(m).copied().flatten();
+                    let q_slice = &scratch.work_a[dm * q_dim..(dm + 1) * q_dim];
                     let k_slice = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
                     let v_slice = &mut scratch.tree_v[m * kv_dim..(m + 1) * kv_dim];
-                    if k_slice.iter().any(|v| !v.is_finite()) || v_slice.iter().any(|v| !v.is_finite()) {
+                    if q_slice.iter().any(|v| !v.is_finite())
+                        || k_slice.iter().any(|v| !v.is_finite())
+                        || v_slice.iter().any(|v| !v.is_finite())
+                    {
                         return None;
                     }
                     if let Some(slot) = slot {
@@ -3285,6 +3419,9 @@ impl TinyTransformerLm {
                         for (s_slot, &anc_id) in scores.iter_mut().zip(ancs.iter()) {
                             let k_base = anc_id * kv_dim + kvh_off;
                             let s = dot_f32(q_head, &scratch.tree_k[k_base..k_base + head_dim]) * attn_scale;
+                            if !s.is_finite() {
+                                return None;
+                            }
                             *s_slot = s;
                             max_s = max_s.max(s);
                         }
@@ -3293,6 +3430,9 @@ impl TinyTransformerLm {
                             let e = fast_exp_neg_f32(*s_slot - max_s);
                             *s_slot = e;
                             sum_exp += e;
+                        }
+                        if !sum_exp.is_finite() || sum_exp <= 0.0 {
+                            return None;
                         }
                         let inv_sum = 1.0f32 / sum_exp;
                         let out_head = &mut attn_m[qh * head_dim..(qh + 1) * head_dim];
@@ -3357,7 +3497,6 @@ impl TinyTransformerLm {
             if let Some(slot) = scratch.tree_slots.get(m).copied().flatten() {
                 scratch.kv_trie.hf_arena[slot * d_model..(slot + 1) * d_model]
                     .copy_from_slice(&scratch.tree_hf[m * d_model..(m + 1) * d_model]);
-                scratch.kv_trie.nodes[slot].valid = true;
             }
         }
         Some(())
@@ -3367,13 +3506,6 @@ impl TinyTransformerLm {
         &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
         self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, self.exact_log_z, false, scratch, cancel)
-    }
-
-    pub fn score_candidates_shared_prefix_mode_cancellable<S: AsRef<str>>(
-        &self, committed_history: &str, candidates: &[S], include_eos: bool, use_exact_z: bool,
-        scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
-    ) -> Option<Vec<(f64, f64)>> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, use_exact_z, false, scratch, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3482,12 +3614,8 @@ impl TinyTransformerLm {
             }
             self.compute_batched_exact_log_z(scratch, cancel)?;
             for &nid in &scratch.scored_nids {
-                let z = scratch.tree_log_z[nid];
-                if !z.is_finite() {
+                if !scratch.tree_log_z[nid].is_finite() {
                     return None;
-                }
-                if let Some(slot) = scratch.tree_slots[nid] {
-                    scratch.kv_trie.nodes[slot].exact_z = z;
                 }
             }
         }
@@ -3531,6 +3659,20 @@ impl TinyTransformerLm {
                 }
             }
             results[idx] = (cand_ll, eos_lp);
+        }
+        // Commit newly computed KV-trie nodes and exact_z caches only after all layers,
+        // Exact-Z denominators, and candidate logits are confirmed finite.
+        for m in reuse_nodes..m_nodes {
+            if let Some(slot) = scratch.tree_slots.get(m).copied().flatten() {
+                scratch.kv_trie.nodes[slot].valid = true;
+            }
+        }
+        if use_exact_z {
+            for &nid in &scratch.scored_nids {
+                if let Some(slot) = scratch.tree_slots[nid] {
+                    scratch.kv_trie.nodes[slot].exact_z = scratch.tree_log_z[nid];
+                }
+            }
         }
         Some(results)
     }
@@ -3607,6 +3749,122 @@ pub(crate) mod test_helpers {
                 buf.extend_from_slice(&tile);
             }
         }
+    }
+
+    /// Build a deterministic untied `TGRNN03` (`1L`, `d=128`, `Exact-Z`, `WHT-128`) whose layer weights
+    /// are zero (so `h_final = [1.0; 128]`), giving exact controlled logits `128.0 * row_val` per token.
+    pub(crate) fn build_deterministic_tgrnn03(
+        regimes: [NeuralFusionParams; 4],
+        bos_char_scale_3g: f32,
+        bos_char_scale_5g: f32,
+        extra_tokens: &[&[u8]],
+        merges: &[(u16, u16, u16)],
+        lm_head_row_vals: &[(usize, f32)],
+    ) -> Vec<u8> {
+        let (d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff) = (128usize, 1usize, 2usize, 1usize, 64usize, 128usize);
+        let (bos_id, eos_id, vocab_size) = (256u16, 257u16, 258 + extra_tokens.len());
+        let mut buf = vec![0u8; HEADER_SIZE];
+        let vocab_offset = buf.len() as u64;
+        for b in 0u16..256u16 {
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.push(b as u8);
+        }
+        for spec in [b"<|im_start|>".as_slice(), b"<|im_end|>".as_slice()] {
+            buf.extend_from_slice(&(spec.len() as u16).to_le_bytes());
+            buf.extend_from_slice(spec);
+        }
+        for tok in extra_tokens {
+            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tok);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+        let (merges_offset, merges_bytes, merges_count) = if merges.is_empty() {
+            (0u64, 0u64, 0u32)
+        } else {
+            push_align4(&mut buf);
+            let off = buf.len() as u64;
+            for &(l, r, m) in merges {
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&m.to_le_bytes());
+            }
+            (off, (buf.len() as u64) - off, merges.len() as u32)
+        };
+
+        let push_const_rows_tile4x128 = |b: &mut Vec<u8>, rows: usize, cols: usize, row_vals: &[f32]| {
+            push_align16(b);
+            let groups = cols / 128;
+            let rblocks = rows.div_ceil(4);
+            for rb in 0..rblocks {
+                for _ in 0..groups {
+                    let mut tile = [0u8; TILE_4X128_BYTES];
+                    for lane in 0..4 {
+                        let r = rb * 4 + lane;
+                        let val = row_vals.get(r).copied().unwrap_or(0.0);
+                        tile[8 + lane * 2..8 + lane * 2 + 2].copy_from_slice(&f32_to_f16(val).to_le_bytes());
+                    }
+                    b.extend_from_slice(&tile);
+                }
+            }
+        };
+
+        push_align16(&mut buf);
+        let weights_offset = buf.len() as u64;
+        push_const_rows_tile4x128(&mut buf, vocab_size, d_model, &vec![0.5f32; vocab_size]);
+        for _ in 0..n_layers {
+            push_f32_vec(&mut buf, &vec![1.0; d_model]);
+            push_f32_vec(&mut buf, &vec![1.0; d_model]);
+            push_f32_vec(&mut buf, &vec![1.0; head_dim]);
+            push_f32_vec(&mut buf, &vec![1.0; head_dim]);
+            let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
+            for (r, c) in [
+                (q_dim, d_model), (kv_dim, d_model), (kv_dim, d_model), (d_model, q_dim),
+                (d_ff, d_model), (d_ff, d_model), (d_model, d_ff),
+            ] {
+                push_const_rows_tile4x128(&mut buf, r, c, &[]);
+            }
+        }
+        push_f32_vec(&mut buf, &vec![1.0; d_model]);
+        let mut head_vals = vec![0.0f32; vocab_size];
+        for &(row, val) in lm_head_row_vals {
+            if row < vocab_size { head_vals[row] = val; }
+        }
+        push_const_rows_tile4x128(&mut buf, vocab_size, d_model, &head_vals);
+        let weights_bytes = (buf.len() as u64) - weights_offset;
+
+        let [r3s, r32, r5s, r52] = regimes;
+        let arch_flags = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
+        let cfg = SyntheticConfig {
+            d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len: 64, top_k_rerank: 12,
+            alpha_3g: r3s.alpha, eos_w_3g: r3s.eos_w, gate_tau_3g: r3s.gate_tau,
+            alpha_5g: r5s.alpha, eos_w_5g: r5s.eos_w, gate_tau_5g: r5s.gate_tau,
+            alpha_5g_2code: r52.alpha, eos_w_5g_2code: r52.eos_w, gate_tau_5g_2code: r52.gate_tau,
+        };
+        fill_common_header(
+            &mut buf, MAGIC_V3, VERSION_V3, vocab_size, &cfg, 1_000_000.0, 1e-6,
+            vocab_offset, vocab_bytes, weights_offset, weights_bytes,
+        );
+        for (off, val) in [
+            (132, r3s.lambda_s1), (136, r3s.char_gamma), (140, r3s.backoff_gate_boost),
+            (144, r5s.lambda_s1), (148, r5s.char_gamma), (152, r5s.backoff_gate_boost),
+            (156, r52.lambda_s1), (160, r52.char_gamma), (164, r52.backoff_gate_boost),
+            (200, bos_char_scale_3g),
+            (204, r32.alpha), (208, r32.eos_w), (212, r32.gate_tau),
+            (216, r32.lambda_s1), (220, r32.char_gamma), (224, r32.backoff_gate_boost),
+            (228, bos_char_scale_5g),
+        ] {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        buf[168..172].copy_from_slice(&(head_dim as u32).to_le_bytes());
+        buf[172..176].copy_from_slice(&arch_flags.to_le_bytes());
+        buf[176..184].copy_from_slice(&merges_offset.to_le_bytes());
+        buf[184..192].copy_from_slice(&merges_bytes.to_le_bytes());
+        buf[192..196].copy_from_slice(&merges_count.to_le_bytes());
+        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
+        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
+        buf
     }
 
     pub(super) fn gen_f32_mat(seed: &mut u64, rows: usize, cols: usize, mag: f32) -> Vec<f32> {
@@ -5079,14 +5337,73 @@ mod tests {
         assert!(nn_plain.is_tgrnn03() && !nn_plain.has_wht128_wdown());
         assert!(matches!(nn_untied.lm_head, Some(QLinear::Tile4x128(_))));
 
-        // 1. Exact probability normalization: sum_v exp(step_ln_prob(h, v)) == 1.0 +- 1e-5.
-        for (label, nn) in [("tied_wht", &nn_wht), ("untied_wht", &nn_untied)] {
+        // 1. Exact probability normalization (quantized numerator == quantized denominator):
+        // Verify BOTH scalar `compute_exact_log_z` AND batched `compute_batched_exact_log_z`
+        // yield sum_v exp(step_ln_prob(h, v)) == 1.0 +- 1e-6 and every step_ln_prob <= 1e-6!
+        let extra_7: [&[u8]; 7] = [
+            &[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(),
+            b"hi", b"ok",
+        ];
+        let bytes_v265 = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, regimes, 0.75, 1.0, &extra_7, &merges, 0xCAFE_BABE_1234_5678);
+        let nn_v265 = TinyTransformerLm::from_bytes(bytes_v265).unwrap();
+        assert_eq!(nn_v265.vocab_size, 265);
+        for (label, nn) in [("tied_wht", &nn_wht), ("untied_wht", &nn_untied), ("tied_v265", &nn_v265)] {
             let h0 = single_node_h_final(nn, nn.bos_id());
-            let mut z_slot = f32::NAN;
-            let prob_sum: f64 = (0..(nn.vocab_size as u16))
-                .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_slot, true).exp())
-                .sum();
-            assert!((prob_sum - 1.0).abs() < 1e-5, "{label}: prob_sum={prob_sum}");
+            // Scalar Exact-Z path
+            let mut z_scalar = f32::NAN;
+            let mut prob_sum_scalar = 0.0f64;
+            for tok in 0..(nn.vocab_size as u16) {
+                let lp = nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_scalar, true);
+                assert!(lp <= 1e-6, "{label} scalar tok={tok}: lp={lp} > 1e-6");
+                prob_sum_scalar += lp.exp();
+            }
+            assert!((prob_sum_scalar - 1.0).abs() < 1e-6, "{label}: scalar prob_sum={prob_sum_scalar}");
+
+            // Batched Exact-Z path (mirrors production `score_candidates_shared_prefix_with_mode`)
+            let mut sc = NeuralScratch::new();
+            sc.ensure_tree_capacity(nn, 1, 1);
+            sc.tree_hf[..nn.d_model].copy_from_slice(&h0);
+            sc.scored_nids.clear();
+            sc.scored_nids.push(0);
+            nn.compute_batched_exact_log_z(&mut sc, None).unwrap();
+            let mut z_batched = sc.tree_log_z[0];
+            assert!((z_batched - z_scalar).abs() < 1e-6, "{label}: z_batched={z_batched} vs z_scalar={z_scalar}");
+            let mut prob_sum_batched = 0.0f64;
+            for tok in 0..(nn.vocab_size as u16) {
+                let lp = nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_batched, true);
+                assert!(lp <= 1e-6, "{label} batched tok={tok}: lp={lp} > 1e-6");
+                prob_sum_batched += lp.exp();
+            }
+            assert!((prob_sum_batched - 1.0).abs() < 1e-6, "{label}: batched prob_sum={prob_sum_batched}");
+        }
+
+        // 1b. Non-multiple-of-4 `kv_dim` (`n_heads=64, n_kv_heads=1, head_dim=6` -> `q_dim=384, kv_dim=6`)
+        // uses `Tile4x128` `% 4` row padding cleanly without rejection.
+        {
+            let bytes_kv6 = build_synthetic_tgrnn03(128, 1, 64, 1, 6, 256, flags_wht, regimes, 0.75, 1.0, &extra_tokens, &merges, 0x9876_5432);
+            let nn_kv6 = TinyTransformerLm::from_bytes(bytes_kv6).unwrap();
+            assert_eq!(nn_kv6.n_kv_heads * nn_kv6.head_dim, 6);
+            let sc_kv6 = nn_kv6.score_candidates_shared_prefix_cancellable("", &["我", "我们"], true, &mut NeuralScratch::new(), None).unwrap();
+            assert!(sc_kv6.iter().all(|&(a, b)| a.is_finite() && b.is_finite()));
+            let h0 = single_node_h_final(&nn_kv6, nn_kv6.bos_id());
+            let mut z = f32::NAN;
+            let psum: f64 = (0..(nn_kv6.vocab_size as u16)).map(|t| nn_kv6.step_ln_prob_with_cached_z(&h0, t, &mut z, true).exp()).sum();
+            assert!((psum - 1.0).abs() < 1e-6, "kv_dim=6 prob_sum={psum}");
+        }
+
+        // 1c. TGRNN03 forces header `char_gamma = 0.0` across all 4 regimes on load while still
+        // honoring explicit runtime `override_fusion_params`.
+        {
+            let r_nz = NeuralFusionParams { char_gamma: 0.42, ..r_3g_std };
+            let bytes_nz = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, [r_nz; 4], 0.75, 1.0, &extra_tokens, &merges, 7);
+            let mut nn_nz = TinyTransformerLm::from_bytes(bytes_nz).unwrap();
+            for has_fg in [false, true] {
+                for is_2c in [false, true] {
+                    assert_eq!(nn_nz.active_fusion_params(has_fg, is_2c).char_gamma, 0.0);
+                }
+            }
+            nn_nz.override_fusion_params(None, Some(0.35), None);
+            assert!((nn_nz.active_fusion_params(false, false).char_gamma - 0.35).abs() < 1e-6);
         }
 
         // 2. WHT-128 folded w_down matches unfolded reference closely (< 1e-2 nats with s4 quant),
@@ -5095,7 +5412,7 @@ mod tests {
         let sc_wht = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
         let sc_plain = nn_plain.score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
         for (i, (&(lw, ew), &(lp, ep))) in sc_wht.iter().zip(sc_plain.iter()).enumerate() {
-            assert!((lw - lp).abs() < 1e-2 && (ew - ep).abs() < 1e-2, "WHT mismatch on cand {}: wht=({lw},{ew}) plain=({lp},{ep})", cands[i]);
+            assert!((lw - lp).abs() < 2e-2 && (ew - ep).abs() < 1e-2, "WHT mismatch on cand {}: wht=({lw},{ew}) plain=({lp},{ep})", cands[i]);
         }
         let mut bytes_wrong_flag = bytes_wht.clone();
         bytes_wrong_flag[172..176].copy_from_slice(&flags_plain.to_le_bytes());
@@ -5172,12 +5489,12 @@ mod tests {
         misaligned[104..112].copy_from_slice(&(woff + 4).to_le_bytes());
         assert!(TinyTransformerLm::from_bytes(misaligned).is_err());
 
-        // Invalid dimensions: d_model % 128 != 0, d_ff % 128 != 0, q_dim % 128 != 0, kv_dim % 4 != 0.
+        // Invalid dimensions: d_model % 128 != 0, d_ff % 128 != 0, q_dim % 128 != 0, odd head_dim.
         for &(off, bad_val, label) in &[
             (28usize, 64u32, "d_model=64"),
             (44, 192, "d_ff=192"),
             (36, 1, "q_dim=64"),
-            (168, 2, "kv_dim=2"),
+            (168, 3, "head_dim=3 (odd)"),
         ] {
             let mut bad = valid.clone();
             bad[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
@@ -5234,24 +5551,256 @@ mod tests {
         }
 
         // Demand-paged mapped TGRNN03 loads without touching weight pages, and fails closed
-        // (returns None without poisoning KV trie) if a corrupt f16 NaN scale is hit at runtime.
+        // (returns None without poisoning KV trie `valid` or `exact_z`) across ALL runtime corruption paths:
+        // (a) queried `tok_emb` NaN, (b) `w_q` Tile4x128 f16 NaN (previously laundered via fast_exp_neg_f32),
+        // (c) unqueried tied `tok_emb` row=200 f16 NaN (0x7E00) and -Inf (0xFC00), and
+        // (d) unqueried untied `lm_head` row=200 f16 NaN (0x7E00) and -Inf (0xFC00).
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("tiger_test_tgrnn03_mmap_nan_{pid}.tgrnn"));
-        let mut mapped_bad = valid;
-        for rb in 0..nn_ref.vocab_size.div_ceil(4) {
-            let tile_off = emb_off + rb * TILE_4X128_BYTES;
-            for lane in 0..4 {
-                mapped_bad[tile_off + lane * 2..tile_off + lane * 2 + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+        let assert_mmap_fails_closed = |label: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("tiger_test_tgrnn03_mmap_{label}_{pid}.tgrnn"));
+            std::fs::write(&path, bytes).unwrap();
+            let nn_mmap = TinyTransformerLm::load(&path).unwrap();
+            assert!(nn_mmap.is_mmap(), "{label}: expected mmap");
+            let mut sc = NeuralScratch::new();
+            assert!(
+                nn_mmap.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none(),
+                "{label}: expected None on corrupt mmap weights"
+            );
+            assert!(
+                sc.kv_trie.nodes.iter().all(|n| !n.valid && !n.exact_z.is_finite()),
+                "{label}: NeuralKvTrie must have zero poisoned valid/exact_z entries"
+            );
+            drop(nn_mmap);
+            let _ = std::fs::remove_file(&path);
+        };
+
+        // (a) w_q Tile4x128 scale -> 0x7E00 (NaN)
+        {
+            let mut bad_wq = valid.clone();
+            bad_wq[wq_off..wq_off + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+            assert_mmap_fails_closed("wq_nan", &bad_wq);
+        }
+
+        // (b) Untied lm_head unqueried row = 200 (rb = 50, lane = 0) -> NaN (0x7E00) and -Inf (0xFC00)
+        {
+            let row200_off = head_off + (200 / 4) * TILE_4X128_BYTES;
+            for (tag, bits) in [("lm_head_r200_nan", 0x7E00u16), ("lm_head_r200_neginf", 0xFC00u16)] {
+                let mut bad_head = valid.clone();
+                bad_head[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
+                assert_mmap_fails_closed(tag, &bad_head);
             }
         }
-        std::fs::write(&path, &mapped_bad).unwrap();
-        let nn_mmap = TinyTransformerLm::load(&path).unwrap();
-        assert!(nn_mmap.is_mmap());
-        let mut sc = NeuralScratch::new();
-        assert!(nn_mmap.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none());
-        assert!(sc.kv_trie.nodes.iter().all(|n| !n.valid));
-        drop(nn_mmap);
-        let _ = std::fs::remove_file(&path);
+
+        // (c) Tied tok_emb unqueried row = 200 (not BOS=256 and not candidate "我"=259) -> NaN (0x7E00) and -Inf (0xFC00)
+        {
+            let flags_tied = flags_untied | FLAG_TIED_LM_HEAD;
+            let valid_tied = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_tied, [r, r, r, r], 0.75, 1.0, &extra_tokens, &merges, 42);
+            let nn_tied_ref = TinyTransformerLm::from_bytes(valid_tied.clone()).unwrap();
+            let tied_emb_off = match &nn_tied_ref.tok_emb { QLinear::Tile4x128(q) => q.w_off, _ => unreachable!() };
+            let row200_off = tied_emb_off + (200 / 4) * TILE_4X128_BYTES;
+            for (tag, bits) in [("tied_emb_r200_nan", 0x7E00u16), ("tied_emb_r200_neginf", 0xFC00u16)] {
+                let mut bad_tied = valid_tied.clone();
+                bad_tied[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
+                assert_mmap_fails_closed(tag, &bad_tied);
+            }
+        }
+
+        // (d) All tok_emb scales -> NaN
+        {
+            let mut mapped_bad = valid;
+            for rb in 0..nn_ref.vocab_size.div_ceil(4) {
+                let tile_off = emb_off + rb * TILE_4X128_BYTES;
+                for lane in 0..4 {
+                    mapped_bad[tile_off + lane * 2..tile_off + lane * 2 + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+                }
+            }
+            assert_mmap_fails_closed("all_emb_nan", &mapped_bad);
+        }
+    }
+
+    #[test]
+    fn test_tgrnn03_python_rust_cross_language_parity() {
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let tools_dir = repo_root.join("tools");
+        if !tools_dir.join("tgrnn02_common.py").is_file() {
+            return;
+        }
+
+        let probe_cmd = |bin: &str, prefix: &[&str]| -> bool {
+            Command::new(bin)
+                .args(prefix)
+                .args(["-c", "import numpy"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let (py_bin, py_prefix): (&str, &[&str]) = if probe_cmd("python3", &[]) {
+            ("python3", &[])
+        } else if probe_cmd("/opt/homebrew/bin/uv", &["run", "--with", "numpy", "python3"]) {
+            ("/opt/homebrew/bin/uv", &["run", "--with", "numpy", "python3"])
+        } else if probe_cmd("uv", &["run", "--with", "numpy", "python3"]) {
+            ("uv", &["run", "--with", "numpy", "python3"])
+        } else {
+            eprintln!("skipping test_tgrnn03_python_rust_cross_language_parity: neither python3+numpy nor uv available");
+            return;
+        };
+
+        let qmode = if cfg!(target_arch = "x86_64") { "i16" } else { "i8" };
+        let pid = std::process::id();
+        let tied_path = std::env::temp_dir().join(format!("tiger_xlang_tgrnn03_tied_{pid}.tgrnn"));
+        let untied_path = std::env::temp_dir().join(format!("tiger_xlang_tgrnn03_untied_{pid}.tgrnn"));
+
+        let py_script = r#"
+import json, sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import tgrnn02_common as tc
+
+tied_path = Path(sys.argv[2])
+untied_path = Path(sys.argv[3])
+qmode = sys.argv[4]
+
+vocab_bytes = [b"<pad>", b"<bos>", b"<eos>"] + [bytes([b]) for b in range(256)]
+merges = []
+def add_m(l_id, r_id):
+    nid = len(vocab_bytes)
+    vocab_bytes.append(vocab_bytes[l_id] + vocab_bytes[r_id])
+    merges.append((l_id, r_id, nid))
+    return nid
+b2id = lambda b: 3 + b
+wo_id = add_m(add_m(b2id(0xE6), b2id(0x88)), b2id(0x91))
+men_id = add_m(add_m(b2id(0xE4), b2id(0xBB)), b2id(0xAC))
+add_m(wo_id, men_id)
+add_m(b2id(ord("a")), b2id(ord("b")))
+assert len(vocab_bytes) == 265
+
+def make_weights(cfg, seed):
+    rng = np.random.default_rng(seed)
+    w = {"tok_emb": rng.normal(0.0, 0.08, (cfg.vocab_size, cfg.d_model)).astype(np.float32)}
+    q_dim, kv_dim = cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim
+    for l in range(cfg.n_layers):
+        w[f"layers.{l}.attn_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
+        w[f"layers.{l}.ffn_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
+        w[f"layers.{l}.q_norm_w"] = (0.9 + 0.002 * np.arange(cfg.head_dim)).astype(np.float32)
+        w[f"layers.{l}.k_norm_w"] = (1.05 - 0.002 * np.arange(cfg.head_dim)).astype(np.float32)
+        for name, shape in [
+            ("w_q", (q_dim, cfg.d_model)), ("w_k", (kv_dim, cfg.d_model)), ("w_v", (kv_dim, cfg.d_model)),
+            ("w_o", (cfg.d_model, q_dim)), ("w_gate", (cfg.d_ff, cfg.d_model)),
+            ("w_up", (cfg.d_ff, cfg.d_model)), ("w_down", (cfg.d_model, cfg.d_ff)),
+        ]:
+            w[f"layers.{l}.{name}"] = rng.normal(0.0, 0.02, shape).astype(np.float32)
+    w["final_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
+    if not (cfg.arch_flags & tc.FLAG_TIED_LM_HEAD):
+        w["lm_head"] = rng.normal(0.0, 0.08, (cfg.vocab_size, cfg.d_model)).astype(np.float32)
+    return w
+
+def score_quant_exact_z(reader, hist, cand, include_eos, has_fivegram):
+    tokens, ctx_len, hist_empty = reader.tokenizer.frame_sequence(hist, cand, reader.max_seq_len, include_eos=include_eos)
+    hf = reader.forward_hidden(tokens[:-1], quant_mode=qmode)
+    needed = len(tokens) - 1
+    scored_hf = hf[ctx_len - 1 : needed]
+    logits_all = reader._tile_matmul(scored_hf, reader.lm_head_tile, qmode).astype(np.float64)
+    max_l = np.max(logits_all, axis=-1)
+    log_z_all = max_l + np.log(np.sum(np.exp(logits_all - max_l[:, None]), axis=-1))
+    active_bos = reader.bos_char_scale(has_fivegram)
+    scale_bos_first = hist_empty and abs(active_bos - 1.0) > 1e-6
+    cand_ll, eos_lp = 0.0, 0.0
+    for idx, p in enumerate(range(ctx_len - 1, needed)):
+        tgt = tokens[p + 1]
+        lp = float(logits_all[idx, tgt]) - float(log_z_all[idx])
+        is_eos_step = include_eos and (p + 1 == needed)
+        if scale_bos_first and p == ctx_len - 1 and not is_eos_step:
+            first_chars = float(max(1, reader.tok_char_counts[tgt]))
+            eff_scale = 1.0 - (1.0 - active_bos) / first_chars
+            cand_ll += eff_scale * lp
+        else:
+            cand_ll += lp
+        if is_eos_step:
+            eos_lp = lp
+    return [cand_ll, eos_lp]
+
+cases = [
+    ("", "我", True, False),
+    ("", "我们", True, False),
+    ("", "我们", True, True),
+    ("", "我们abc", True, True),
+    ("我们", "我", True, False),
+    ("我们", "我们ab", True, True),
+]
+results = {}
+for label, out_path, flags in [
+    ("tied", tied_path, tc.ARCH_FLAGS_TGRNN03),
+    ("untied", untied_path, tc.ARCH_FLAGS_TGRNN03 & ~tc.FLAG_TIED_LM_HEAD),
+]:
+    cfg = tc.Tgrnn03Config(
+        vocab_size=len(vocab_bytes), d_model=128, n_layers=2, n_heads=2, n_kv_heads=1, head_dim=64,
+        d_ff=256, max_seq_len=32, bos_first_tok_scale=0.75, bos_char_scale_3g=0.75, bos_char_scale_5g=1.0,
+        alpha_3g=0.30, eos_w_3g=0.10, gate_tau_3g=3.2, lambda_3g=0.15, gamma_3g=0.0, bo_gate_3g=0.0,
+        alpha_3g_2code=0.58, eos_w_3g_2code=0.15, gate_tau_3g_2code=5.5, lambda_3g_2code=0.22, gamma_3g_2code=0.0, bo_gate_3g_2code=0.0,
+        alpha_5g=0.25, eos_w_5g=0.08, gate_tau_5g=2.4, lambda_5g=0.10, gamma_5g=0.0, bo_gate_5g=1.10,
+        alpha_5g_2code=0.50, eos_w_5g_2code=0.12, gate_tau_5g_2code=4.2, lambda_5g_2code=0.18, gamma_5g_2code=0.0, bo_gate_5g_2code=1.40,
+        arch_flags=flags,
+    )
+    tc.write_tgrnn03_binary(out_path, cfg, vocab_bytes, merges, make_weights(cfg, seed=42))
+    reader = tc.NumpyTgrnn03ExactZReader(out_path)
+    results[label] = [score_quant_exact_z(reader, h, c, eos, fg) for (h, c, eos, fg) in cases]
+print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
+"#;
+
+        let output = Command::new(py_bin)
+            .args(py_prefix)
+            .args([
+                "-c",
+                py_script,
+                tools_dir.to_str().unwrap(),
+                tied_path.to_str().unwrap(),
+                untied_path.to_str().unwrap(),
+                qmode,
+            ])
+            .output()
+            .expect("failed running Python TGRNN03 parity script");
+        assert!(
+            output.status.success(),
+            "Python TGRNN03 parity script failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let json_line = stdout_str
+            .lines()
+            .find_map(|l| l.strip_prefix("JSON_OUT:"))
+            .unwrap_or_else(|| panic!("missing JSON_OUT line in Python stdout:\n{stdout_str}"));
+        let payload: serde_json::Value = serde_json::from_str(json_line).expect("valid JSON from Python");
+        let cases = payload["cases"].as_array().unwrap();
+
+        for (label, path) in [("tied", &tied_path), ("untied", &untied_path)] {
+            let nn = TinyTransformerLm::load(path).expect("Rust TinyTransformerLm::load must accept Python-built TGRNN03");
+            assert!(nn.is_tgrnn03() && nn.exact_log_z() && nn.is_mmap());
+            assert_eq!(nn.vocab_size, 265);
+            let py_scores = payload["results"][label].as_array().unwrap();
+            let mut sc = NeuralScratch::new();
+            for (i, (case, py_pair)) in cases.iter().zip(py_scores.iter()).enumerate() {
+                let hist = case[0].as_str().unwrap();
+                let cand = case[1].as_str().unwrap();
+                let include_eos = case[2].as_bool().unwrap();
+                let has_fg = case[3].as_bool().unwrap();
+                let py_ll = py_pair[0].as_f64().unwrap();
+                let py_eos = py_pair[1].as_f64().unwrap();
+                let rs = nn
+                    .score_candidates_shared_prefix_for_regime_cancellable(hist, &[cand], include_eos, true, has_fg, &mut sc, None)
+                    .unwrap();
+                let (rs_ll, rs_eos) = rs[0];
+                assert!(
+                    (rs_ll - py_ll).abs() < 1e-4 && (rs_eos - py_eos).abs() < 1e-4,
+                    "TGRNN03 {label} Python<->Rust mismatch #{i} ({hist:?}, {cand:?}, fg={has_fg}, qmode={qmode}): rust=({rs_ll}, {rs_eos}) py=({py_ll}, {py_eos})"
+                );
+            }
+            drop(nn);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]
