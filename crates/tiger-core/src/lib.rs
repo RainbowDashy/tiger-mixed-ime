@@ -49,12 +49,13 @@ pub fn save_persisted_config(user_dir: &Path, config: &DecodeConfig) -> Result<(
 }
 
 pub const DEFAULT_FIVEGRAM_CANDIDATES: &[&str] = &[
-    "tiger-fivegram-trie135m.bin", "tiger-fivegram-trie35m.bin", "tiger-fivegram-trie25m.bin",
-    "sentence-fivegram-mobile.bin",
+    "tiger-fivegram-trie98m.bin", "tiger-fivegram-trie135m.bin", "tiger-fivegram-trie48m.bin",
+    "tiger-fivegram-trie35m.bin", "tiger-fivegram-trie25m.bin", "sentence-fivegram-mobile.bin",
 ];
 
 pub const DEFAULT_NEURAL_CANDIDATES: &[&str] = &[
-    "tiger-qwen-bpe-8l.tgrnn", "tiger-qwen3-0.6b-16l.tgrnn", "tiger-qwen3-0.6b-28l.tgrnn",
+    "tiger-qwen-bpe-8l-v3.tgrnn", "tiger-qwen-bpe-10l.tgrnn", "tiger-qwen-bpe-8l.tgrnn",
+    "tiger-qwen3-16l-768.tgrnn", "tiger-qwen3-0.6b-16l.tgrnn", "tiger-qwen3-0.6b-28l.tgrnn",
     "tiger-micro-6l.tgrnn", "tiger-micro-4l.tgrnn",
 ];
 
@@ -63,9 +64,7 @@ pub enum ModelSelection<'a> { Auto, Path(&'a Path), Disabled }
 
 fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
     match path.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("") {
-        f @ "tiger-fivegram-trie135m.bin" => format!("{}-Max ({f})", fg.format_tag()),
-        f @ "tiger-fivegram-trie35m.bin" => format!("{} ({f})", fg.format_tag()),
-        f @ "tiger-fivegram-trie25m.bin" => format!("{} ({f})", fg.format_tag()),
+        f @ ("tiger-fivegram-trie98m.bin" | "tiger-fivegram-trie135m.bin") => format!("{}-Max ({f})", fg.format_tag()),
         "" => fg.format_tag().to_string(),
         f => format!("{} ({f})", fg.format_tag()),
     }
@@ -74,7 +73,10 @@ fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
 fn describe_neural_model(nn: &TinyTransformerLm, path: Option<&Path>) -> String {
     let fname = path.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("");
     let friendly = match fname {
+        "tiger-qwen-bpe-8l-v3.tgrnn" => Some("Tiger-Qwen-BPE-8L-v3"),
+        "tiger-qwen-bpe-10l.tgrnn" => Some("Tiger-Qwen-BPE-10L"),
         "tiger-qwen-bpe-8l.tgrnn" => Some("Tiger-Qwen-BPE-8L"),
+        "tiger-qwen3-16l-768.tgrnn" => Some("Tiger-Qwen3-16L-768"),
         "tiger-qwen-bpe-12l.tgrnn" => Some("Tiger-Qwen-BPE-12L-768"),
         "tiger-qwen3-0.6b-16l.tgrnn" => Some("Tiger-Qwen3-0.6B-16L"),
         "tiger-qwen3-0.6b-28l.tgrnn" => Some("Tiger-Qwen3-0.6B-28L"),
@@ -1198,5 +1200,33 @@ mod tests {
         fs::write(data.join("pinyin_lookup.tsv"), "jia\t甲\t10\n").unwrap();
         assert_eq!(load().stats().pinyin_entry_count, 1);
         assert!(!fs::read_dir(&user).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn default_model_candidates_include_tgrlm05_and_e4_l4_models() {
+        assert_eq!(
+            DEFAULT_FIVEGRAM_CANDIDATES,
+            &[
+                "tiger-fivegram-trie98m.bin",
+                "tiger-fivegram-trie135m.bin",
+                "tiger-fivegram-trie48m.bin",
+                "tiger-fivegram-trie35m.bin",
+                "tiger-fivegram-trie25m.bin",
+                "sentence-fivegram-mobile.bin",
+            ]
+        );
+        assert_eq!(
+            DEFAULT_NEURAL_CANDIDATES,
+            &[
+                "tiger-qwen-bpe-8l-v3.tgrnn",
+                "tiger-qwen-bpe-10l.tgrnn",
+                "tiger-qwen-bpe-8l.tgrnn",
+                "tiger-qwen3-16l-768.tgrnn",
+                "tiger-qwen3-0.6b-16l.tgrnn",
+                "tiger-qwen3-0.6b-28l.tgrnn",
+                "tiger-micro-6l.tgrnn",
+                "tiger-micro-4l.tgrnn",
+            ]
+        );
     }
 }

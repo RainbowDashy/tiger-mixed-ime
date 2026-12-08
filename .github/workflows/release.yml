@@ -28,12 +28,12 @@ on:
         required: false
         default: ""
       windows_include_models:
-        description: "Bundle compact 5-gram (trie35m) + neural (qwen-bpe-8l) models (~67 MB) in Windows portable zip"
+        description: "Bundle compact 5-gram (trie25m) + neural (qwen-bpe-8l-v3) models (~49 MB) in Windows portable zip"
         type: boolean
         required: false
         default: false
       macos_include_models:
-        description: "Bundle compact 5-gram (trie35m) + neural (qwen-bpe-8l) models (~67 MB) in macOS app zip"
+        description: "Bundle compact 5-gram (trie25m) + neural (qwen-bpe-8l-v3) models (~49 MB) in macOS app zip"
         type: boolean
         required: false
         default: false
@@ -43,7 +43,7 @@ on:
         required: false
         default: "arm64-v8a"
       android_lite:
-        description: "Build lightweight 3-gram-only Android APK (~22 MB, omitting bundled 5-gram & neural binaries)"
+        description: "Build lightweight 3-gram-only Android APK (~14 MB, omitting bundled 5-gram & neural binaries)"
         type: boolean
         required: false
         default: false
@@ -217,7 +217,7 @@ jobs:
         shell: pwsh
         run: |
           $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
-          foreach ($f in @("tiger-fivegram-trie35m.bin", "tiger-qwen-bpe-8l.tgrnn")) {
+          foreach ($f in @("tiger-fivegram-trie25m.bin", "tiger-qwen-bpe-8l-v3.tgrnn")) {
             Write-Host "Downloading $f ..."
             curl.exe -fsSL --retry 3 --retry-delay 2 "$baseUrl/$f" -o "data/$f"
           }
@@ -401,7 +401,7 @@ jobs:
         run: |
           set -euo pipefail
           base_url="https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
-          for f in tiger-fivegram-trie35m.bin tiger-qwen-bpe-8l.tgrnn; do
+          for f in tiger-fivegram-trie25m.bin tiger-qwen-bpe-8l-v3.tgrnn; do
             echo "Downloading $f ..."
             curl -fsSL --retry 3 --retry-delay 2 "$base_url/$f" -o "data/$f"
           done
@@ -550,7 +550,7 @@ jobs:
           1. Download and run \`${setup_file}\` (or extract \`${zip_file}\` and run \`install.bat\` as Administrator).
           2. Press \`Win + Space\` and select **tiger-mixed-ime**.
           3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits.
-          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-trie35m.bin\` and \`tiger-qwen-bpe-8l.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
+          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-trie25m.bin\` and \`tiger-qwen-bpe-8l-v3.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
 
           ### Android (Android 8.0+)
           1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).

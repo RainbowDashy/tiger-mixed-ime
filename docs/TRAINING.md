@@ -2,8 +2,8 @@
 
 This runbook covers reproducing, pruning, distilling, calibrating, and verifying `tiger-mixed-ime`'s language models and core lexicon data:
 
-- Stage-1 Reverse-History Context Trie 5-grams (`TGRLM04` and `TCSKNM03` v2): `137.99 MB` `TGRLM04-Max` (`data/tiger-fivegram-trie135m.bin`, `19,500` vocab, `13.40M` 4+5-grams from `680M` decontaminated chars), `37.79 MB` `TGRLM04` (`data/tiger-fivegram-trie35m.bin`, `16,500` vocab, `2.25M` 4+5-grams), and `26.53 MB` bucketed 5-gram (`data/tiger-fivegram-prune25m.bin`), loaded via zero-copy `mmap` in [fivegram.rs](../crates/tiger-core/src/fivegram.rs).
-- Stage-2 BPE neural rerankers (`TGRNN02` v2): `309.64 MB` `Tiger-Qwen3-0.6B-28L` (`data/tiger-qwen3-0.6b-28l.tgrnn`, Exact-Z accuracy ceiling), `191.57 MB` `Tiger-Qwen3-0.6B-16L` (`data/tiger-qwen3-0.6b-16l.tgrnn`, BI-selected 16L Exact-Z), `28.77 MB` `Tiger-Qwen-BPE-8L` (`data/tiger-qwen-bpe-8l.tgrnn`, synchronous interactive default), and `77.43 MB` `Tiger-Qwen-BPE-12L-768` (`data/tiger-qwen-bpe-12l.tgrnn`), using tied `int8` embeddings, `Group-64 4-bit affine` (`e8_l4`) layers, and byte-level BPE in [neural.rs](../crates/tiger-core/src/neural.rs).
+- Stage-1 Reverse-History Context Trie 5-grams (`TGRLM05`, `TGRLM04`, and `TCSKNM03` v2): `96.85 MiB` `TGRLM05-Max` (`data/tiger-fivegram-trie98m.bin`, lossless succinct recompression of `137.99 MiB` `TGRLM04-Max` `tiger-fivegram-trie135m.bin`, `19,500` vocab, `13.40M` 4+5-grams from `680M` decontaminated chars), `48.11 MiB` `TGRLM05` (`data/tiger-fivegram-trie48m.bin`, `4.74M` 4+5-grams), `26.48 MiB` `TGRLM05` (`data/tiger-fivegram-trie25m.bin`, `2.17M` 4+5-grams, Tiger same-2code homocode-margin pruned), `37.79 MiB` `TGRLM04` (`data/tiger-fivegram-trie35m.bin`, `16,500` vocab, `2.25M` 4+5-grams), and `26.53 MiB` bucketed 5-gram (`data/tiger-fivegram-prune25m.bin`), loaded via zero-copy `mmap` in [fivegram.rs](../crates/tiger-core/src/fivegram.rs).
+- Stage-2 BPE neural rerankers (`TGRNN02` v2): compact `e4_l4` (`FLAG_EMB_INT4_G64 | FLAG_EXACT_LOG_Z`, `arch_flags = 127`) models `21.21 MB` `Tiger-Qwen-BPE-8L-v3` (`data/tiger-qwen-bpe-8l-v3.tgrnn`, compact default), `25.15 MB` `Tiger-Qwen-BPE-10L` (`data/tiger-qwen-bpe-10l.tgrnn`), and `76.99 MB` `Tiger-Qwen3-16L-768` (`data/tiger-qwen3-16l-768.tgrnn`); plus `e8_l4` models `309.64 MB` `Tiger-Qwen3-0.6B-28L` (`data/tiger-qwen3-0.6b-28l.tgrnn`, Exact-Z accuracy ceiling), `191.57 MB` `Tiger-Qwen3-0.6B-16L` (`data/tiger-qwen3-0.6b-16l.tgrnn`, BI-selected 16L Exact-Z), `28.77 MB` `Tiger-Qwen-BPE-8L` (`data/tiger-qwen-bpe-8l.tgrnn`, SNLM), and `77.43 MB` `Tiger-Qwen-BPE-12L-768` (`data/tiger-qwen-bpe-12l.tgrnn`), using `Group-64 4-bit` (`e4_l4`) or `int8` (`e8_l4`) embeddings, `Group-64 4-bit affine` layers, and byte-level BPE in [neural.rs](../crates/tiger-core/src/neural.rs).
 - Stage-2 compact character rerankers (`TGRNN01` v1): `7.94 MB` `Tiger-Micro-6L` (`data/tiger-micro-6l.tgrnn`) and `3.83 MB` `Tiger-Micro-4L` (`data/tiger-micro-4l.tgrnn`), per-row `int8` character Transformers for memory-constrained deployments.
 - Built-in 3-gram and lexicon builders: [tools/distill_builtin_lm.py](../tools/distill_builtin_lm.py) distills `data/zh_lm.tsv` (`U`/`B`/`T`/`W`/`X`), [tools/build_data.py](../tools/build_data.py) builds `data/en_lexicon.tsv`, `data/demo_sentences.json`, and `data/packs/developer/*`, and [tools/build_companion_data.py](../tools/build_companion_data.py) builds `data/tiger_roots.tsv`, `data/pinyin_lookup.tsv`, and `data/quick_symbols.tsv`.
 - Teacher ceiling evaluator: 8B-14B causal-LM upper-bound scorer and error decomposition ([tools/colab_eval_teacher_ceiling.py](../tools/colab_eval_teacher_ceiling.py)).
@@ -14,9 +14,9 @@ For Google Colab machine selection, XLA static-shape rules, OOM prevention, and 
 
 | Tier | Asset and format | Footprint | Execution point | Primary responsibility |
 | :--- | :--- | :---: | :--- | :--- |
-| Stage-1 base | [data/zh_lm.tsv](../data/zh_lm.tsv) (`U`/`B`/`T`/`W`/`X`) | `11 MB` | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`; opt-in tech compounds in `data/packs/developer/`), internal pair cohesion, `2code` 4-key `ZhCompound2` bridges, character 3-grams, and ZH/EN boundary bonuses (`X`). |
-| Stage-1 5-gram *(optional)* | `data/tiger-fivegram-trie135m.bin` (`TGRLM04-Max`), `data/tiger-fivegram-trie35m.bin` (`TGRLM04`), `data/tiger-fivegram-prune25m.bin` (`TCSKNM03` v2), or `data/sentence-fivegram-mobile.bin` (`TCSKNM03` v1) | `137.99 MB` / `37.79 MB` / `26.53 MB` / `387 MB` | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | Beam recall and backoff-aware `W` cohesion, lifting `chime_holdout` `2code` Hit@5 from `89.01%` (`3g`) to `97.13%` (`TGRLM04`) and `98.22%` (`TGRLM04-Max`). |
-| Stage-2 interactive BPE reranker *(default optional)* | `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB`) or `data/tiger-qwen-bpe-12l.tgrnn` (`77.43 MB`) (`TGRNN02` v2 `e8_l4` SNLM) | `28.77 MB` / `77.43 MB` | Post-beam on Top-5/Top-8 (`standard`) or Top-24 (`2code` cruise) complete hypotheses | Synchronous `< 40 ms` `p99` (`0.39 ms` / `2.91 ms` async) semantic and mixed ZH/EN subword disambiguation up to `64` tokens. |
+| Stage-1 base | [data/zh_lm.tsv](../data/zh_lm.tsv) -> `TGRDCT01` v4 `core.tigerdict` | `9.19 MiB` (`11 MB` TSV) | Every lattice edge inside beam search (`beam = 48`) | Monotonic word cohesion (`W`; opt-in tech compounds in `data/packs/developer/`), internal pair cohesion, `2code` 4-key `ZhCompound2` bridges, character 3-grams, and ZH/EN boundary bonuses (`X`). |
+| Stage-1 5-gram *(optional)* | `data/tiger-fivegram-trie{98m,48m,25m}.bin` (`TGRLM05`), `data/tiger-fivegram-trie{135m,35m}.bin` (`TGRLM04`), or `TCSKNM03` | `26.48–96.85 MiB` (`TGRLM05`) / `37.79–137.99 MiB` (`TGRLM04`) | Every CJK character transition inside beam search (`beam = 64` std / `96` `2code`, 4-char `fg_hist` Markov state) | Beam recall and backoff-aware `W` cohesion, lifting `chime_holdout` `2code` Hit@5 from `89.01%` (`3g`) to `98.51%` (`trie25m`) and `98.91%` (`trie48m`). |
+| Stage-2 compact BPE reranker *(default optional)* | `data/tiger-qwen-bpe-8l-v3.tgrnn` (`21.21 MB`), `data/tiger-qwen-bpe-10l.tgrnn` (`25.15 MB`), `data/tiger-qwen3-16l-768.tgrnn` (`76.99 MB`) (`TGRNN02` v2 `e4_l4` Exact-Z), or `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB` `e8_l4` SNLM) | `21.21–76.99 MB` | Post-beam on Top-5/Top-8 (`standard`) or Top-24 (`2code` cruise) complete hypotheses | Zero-`SNLM`-miss `Exact-Z` (`arch_flags = 127`) or `< 30 ms` sync `SNLM` subword disambiguation (`0.15–0.39 ms` `fast_p99` via `AsyncEngineHost`). |
 | Stage-2 intact-width Exact-Z SLM *(optional)* | `data/tiger-qwen3-0.6b-28l.tgrnn` (`309.64 MB`) or `data/tiger-qwen3-0.6b-16l.tgrnn` (`191.57 MB`) (`TGRNN02` v2 `e8_l4` Exact-Z) | `309.64 MB` / `191.57 MB` | Post-beam on Top-5/Top-8 (`standard`) or Top-24 (`2code` cruise) complete hypotheses | High-capacity CJK-first `32,768`-vocab BPE reranking with streaming `Exact-Z` (`arch_flags = 63`), reaching `97.13%` (`97.62%` `ctx`) on `chime_holdout` `2code`. |
 | Stage-2 compact char reranker *(optional)* | `data/tiger-micro-6l.tgrnn` (`7.94 MB`) or `data/tiger-micro-4l.tgrnn` (`3.83 MB`) (`TGRNN01` v1 `int8`) | `7.94 MB` / `3.83 MB` | Post-beam on Top-8 (`standard`) / Top-24 (`2code` cruise) complete hypotheses | Lightweight semantic reranking when disk or RAM footprint must stay under `10 MB`. |
 
@@ -194,11 +194,18 @@ python3 /content/colab_build_fivegram.py \
   --work-dir /content/fivegram_work --out-bin /content/tiger-fivegram-trie135m.bin \
   --out-report /content/track1_trie135m_report.json
 
-# 3. Optional 26.53 MB TCSKNM03 v2 from the same ARPA
+# 4. Succinct TGRLM05 transcoding & Tiger homocode-margin pruning from TGRLM04-Max
 python3 /content/colab_build_fivegram.py \
-  --format tcsknm03 --skip-corpus --skip-lmplz \
-  --work-dir /content/fivegram_work --out-bin /content/tiger-fivegram-prune25m.bin \
-  --out-report /content/track1_fivegram_report.json --target-mb 26.5
+  --format tgrlm05 --from-tgrlm04 /content/tiger-fivegram-trie135m.bin \
+  --tigress-dict /content/tigress.dict.yaml --zh-lm /content/zh_lm.tsv \
+  --target-mb 26.5 --out-bin /content/tiger-fivegram-trie25m.bin \
+  --out-report /content/report_tgrlm05_25m.json
+
+python3 /content/colab_build_fivegram.py \
+  --format tgrlm05 --from-tgrlm04 /content/tiger-fivegram-trie135m.bin \
+  --tigress-dict /content/tigress.dict.yaml --zh-lm /content/zh_lm.tsv \
+  --no-prune --out-bin /content/tiger-fivegram-trie98m.bin \
+  --out-report /content/report_tgrlm05_max.json
 ```
 
 ### Pipeline mechanics
@@ -209,20 +216,21 @@ python3 /content/colab_build_fivegram.py \
    $$U(h, w) = \frac{P(h, w)^{\alpha} \cdot \left|\log_{10} P_{\text{full}}(w \mid h) - \log_{10} P_{\text{bo}}(w \mid h)\right|^{\beta} \cdot B(w_{-1}, w)}{c_o}$$
    with $(\alpha, \beta) = (0.75, 1.10)$, `TGRLM04` order byte-cost weights $c = (0.20, 0.70, 0.34, 0.15)$ ($c = (0.42, 0.85, 0.24, 0.11)$ under `--max-135m`), `8.0x` (`12.0x` under `--max-135m`) Tiger 2-code collision boost on top-6,500 collided targets and compound edges, `2.4x` context-amortization bonus on shared contexts, `orphan_mult = 3.0`, log-space binary search on $\theta$, and bottom-up float64 Stolcke backoff renormalization.
 
-### `TGRLM04` and `TCSKNM03` binary layouts
+### `TGRLM05`, `TGRLM04`, and `TCSKNM03` binary layouts
 
 | Format | Section | Offset / size | Layout |
 | :--- | :--- | :--- | :--- |
+| `TGRLM05` | Header & succinct levels `0..=3` | `0 .. EOF` (`1664 B` header) | `b"TGRLM05\0"`, `version = 1`, `header_size = 1664`, `4 x 64 x f32` Lloyd-Max probability codebooks (`6-bit` packed `prob_q`), 32-node block-degree succinct CSR (`u32` block prefix + `u8` deltas, `O(1)` pre-expanded `lvl 0` offsets), adaptive empty / popcount-ranked `u32` bitmap / dense `bow` tables, and cache-aligned `u16` `succ_targets` binary search (`1.42x` lossless compression over `TGRLM04-Max`). |
 | `TGRLM04` | Header | `0 .. 384` (`384 B`) | `0..8`: `b"TGRLM04\0"` · `8..16`: `version = 1`, `header_size = 384` · `16..24`: `total_file_bytes: u64` · `24..32`: `max_order = 5`, `vocab_count: u32` · `32..40`: `(unknown_id, bos_id, eos_id, flags = 0): [u16; 4]` · `40..56`: `(vocab_offset = 384, vocab_bytes)` · `56..88`: `ctx_counts: [u32; 4]` (`ctx_counts[0] == vocab_count`), `succ_counts: [u32; 4]` · `88..168`: 5 `<iIiI>` quantization structs · `168..328`: 4 level descriptors (`<5Q>`: `ext_tok_off`, `bow_off`, `succ_starts_off`, `child_starts_off`, `succ_data_off`) · `328..384`: zero-padded. |
 | `TGRLM04` | Vocab and levels `0..=3` | `384 .. EOF` (`4 B`-aligned) | Vocab entries (`len: u16`, UTF-8, `prob_q: u8`, `0u8`), followed by reverse-chronological levels `(c_1, ..., c_{lvl+1})` with `ext_tok: [u16]`, `bow: [u8]`, `succ_starts: [u32]`, `child_starts: [u32]`, and `3 B` `succ_data: [(target: u16, prob_q: u8)]`. Enforces both topological prefix closure ($5 \to 4 \to 3 \to 2$) and mandatory suffix closure ($d = 4 \to 3 \to 2 \to 1$) for single-pass downward lookup (`2.5x` faster `p50` than `TCSKNM03`). |
 | `TCSKNM03` | Header and 256-bucket dirs | `0 .. EOF` (`256 B` header) | `b"TCSKNM03"`, `version` (`1` = `qbytes 2, step_div 1e12`; `2` = `qbytes 1, step_div 1e9`), `index_stride = 64`, `4 x 256 x 40 B` bucket descriptors (`<QQQIIQ>`), sorted context blocks immediately followed by sparse index entries. |
 
 ## 5. Stage-2 `TGRNN02` BPE reranker runbook (GPU)
 
-Three `TGRNN02` `e8_l4` trainers share [tools/tgrnn02_common.py](../tools/tgrnn02_common.py) and target [neural.rs](../crates/tiger-core/src/neural.rs):
+Three `TGRNN02` (`e4_l4` / `e8_l4`) trainers share [tools/tgrnn02_common.py](../tools/tgrnn02_common.py) and target [neural.rs](../crates/tiger-core/src/neural.rs):
 
-- `Tiger-Qwen-BPE-8L` (`28.77 MB`, `data/tiger-qwen-bpe-8l.tgrnn`, synchronous interactive default): `8L`, `d_model = 512`, `8Q / 4KV` (`head_dim = 64`), `d_ff = 1536`, `vocab = 24,576` merge-closed Qwen3 byte-level BPE (`8,154` single CJK chars), `QK-Norm`, tied `int8` embeddings, `Group-64 4-bit` (`e8_l4`) layers, and `SNLM` (`arch_flags = 31`). Trained via [tools/colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py).
-- `Tiger-Qwen-BPE-12L-768` (`77.43 MB`, `data/tiger-qwen-bpe-12l.tgrnn`, high-capacity SNLM reference): `12L`, `d_model = 768`, `12Q / 4KV`, `d_ff = 2304`, `vocab = 32,768` (`~112M` params), initialized via SVD (`2048 -> 768`) from `Qwen/Qwen3-1.7B-Base`. Trained via [tools/colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py).
+- `Tiger-Qwen-BPE-8L-v3` (`21.21 MB`, `data/tiger-qwen-bpe-8l-v3.tgrnn`, compact default) and `Tiger-Qwen-BPE-10L` (`25.15 MB`, `data/tiger-qwen-bpe-10l.tgrnn`): `8L` / `10L`, `d_model = 512`, `8Q / 4KV` (`head_dim = 64`), `d_ff = 1536`, `vocab = 16,384` CJK-first merge-closed Qwen3 BPE, `QK-Norm`, tied `Group-64 4-bit` embeddings (`FLAG_EMB_INT4_G64`), `Group-64 4-bit` layers, and `Exact-Z` (`arch_flags = 127`); plus `Tiger-Qwen-BPE-8L` (`28.77 MB`, `e8_l4` SNLM `arch_flags = 31`). Trained via [tools/colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py) (`10L` RoPE-aligned GQA SVD + online KL + lattice QAT -> BI-pruned `8L-v3`).
+- `Tiger-Qwen3-16L-768` (`76.99 MB`, `data/tiger-qwen3-16l-768.tgrnn`, `16L` `d_model = 768` `12Q / 4KV` `vocab = 16,384` `e4_l4` Exact-Z `arch_flags = 127`, trained via `--phase train_16l_768` in [tools/colab_train_tgrnn02_qwen06b.py](../tools/colab_train_tgrnn02_qwen06b.py)) and `Tiger-Qwen-BPE-12L-768` (`77.43 MB`, `data/tiger-qwen-bpe-12l.tgrnn`, `12L` `d_model = 768` `vocab = 32,768` `e8_l4` SNLM, trained via [tools/colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py)).
 - `Tiger-Qwen3-0.6B-28L` (`309.64 MB`, `data/tiger-qwen3-0.6b-28l.tgrnn`) and `Tiger-Qwen3-0.6B-16L` (`191.57 MB`, `data/tiger-qwen3-0.6b-16l.tgrnn`): intact-width `Qwen3-0.6B` (`d_model = 1024`, `16Q / 8KV`, `explicit_head_dim = 128`, `d_ff = 3072`), CJK-first `32,768`-vocab BPE (`9,004` single CJK chars + `~16.5K` Chinese compound merges), `"。"` BOS/EOS framing, and `arch_flags = 63` (`31 | FLAG_EXACT_LOG_Z`). Trained via [tools/colab_train_tgrnn02_qwen06b.py](../tools/colab_train_tgrnn02_qwen06b.py).
 
 ```bash
@@ -248,7 +256,7 @@ python3 /content/colab_train_tgrnn02_qwen06b.py --phase all --work-dir /content 
 ### `TGRNN02` v2 binary layout (`256 B` LE header, `4 B`-aligned arrays)
 
 - Header bytes `0..168`: `b"TGRNN02\0"`, `version = 2`, `header_size = 256`, `total_file_bytes: u64`, `(vocab_size, d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len): [u32; 7]`, `(rope_theta, rms_eps): [f32; 2]`, `top_k_rerank: u32`, `64..88`: `(alpha_3g, eos_w_3g, gate_tau_3g, alpha_5g, eos_w_5g, gate_tau_5g): [f32; 6]`, `88..120`: `(vocab_offset = 256, vocab_bytes, weights_offset, weights_bytes): [u64; 4]`, `120..132`: `(alpha_5g_2code, eos_w_5g_2code, gate_tau_5g_2code): [f32; 3]`, `132..168`: `(lambda, gamma, bo_gate)` triples (`[f32; 9]`) for `3g`, `5g`, and `5g_2code`.
-- Header bytes `168..204`: `explicit_head_dim: u32` (`64` or `128`), `arch_flags: u32` (`FLAG_BPE_TOKENIZER=1 | FLAG_TIED_LM_HEAD=2 | FLAG_QK_NORM=4 | FLAG_LAYER_INT4_G64=8 | FLAG_NO_LM_BIAS=16 | FLAG_EXACT_LOG_Z=32`), `merges_offset: u64`, `merges_bytes: u64`, `merges_count: u32`, `bos_id: u16`, `eos_id: u16`, `bos_first_tok_scale: f32` (`204..256` zero-padded).
+- Header bytes `168..204`: `explicit_head_dim: u32` (`64` or `128`), `arch_flags: u32` (`FLAG_BPE_TOKENIZER=1 | FLAG_TIED_LM_HEAD=2 | FLAG_QK_NORM=4 | FLAG_LAYER_INT4_G64=8 | FLAG_NO_LM_BIAS=16 | FLAG_EXACT_LOG_Z=32 | FLAG_EMB_INT4_G64=64`), `merges_offset: u64`, `merges_bytes: u64`, `merges_count: u32`, `bos_id: u16`, `eos_id: u16`, `bos_first_tok_scale: f32` (`204..256` zero-padded).
 - Sections: raw byte BPE vocab (`len: u16` + bytes, including all `256` single bytes), priority-ordered `6 B` merges `(left: u16, right: u16, merged: u16)` applied after `normalize_bpe_text`, and `4 B`-aligned weights (`int8` `tok_emb`, per-layer `f32` RMSNorm + `QK-Norm` + `Group-64 4-bit` `[scales, mins, packed_nibbles]` linear projections, `final_norm_w`, and `snlm_w_z` / `snlm_b_z`).
 
 ## 6. Compact `TGRNN01` character reranker runbook (TPU and GPU)
@@ -273,7 +281,7 @@ python3 /content/colab_train_tiger_micro.py --phase all --work-dir /content --te
 
 ## 7. End-to-end Rust verification matrix and reference baselines
 
-`Engine::load_from_dir` ([lib.rs](../crates/tiger-core/src/lib.rs)) auto-mounts Stage-1 5-gram in priority order `data/tiger-fivegram-trie135m.bin` -> `data/tiger-fivegram-trie35m.bin` -> `data/sentence-fivegram-mobile.bin`, and Stage-2 neural in priority order `data/tiger-qwen-bpe-8l.tgrnn` -> `data/tiger-qwen3-0.6b-16l.tgrnn` -> `data/tiger-qwen3-0.6b-28l.tgrnn` -> `data/tiger-micro-6l.tgrnn` -> `data/tiger-micro-4l.tgrnn`. Runtime overrides: `TIGER_FIVEGRAM_BIN`, `TIGER_NEURAL_BIN`, `TIGER_NEURAL_{ALPHA,EOS_W,GATE,LAMBDA,GAMMA,BO_GATE,BOS_SCALE,EXACT_Z}`, and `sentence-bench --neural` / `--no-neural` / `--neural-{alpha,eos-w,gate,lambda,gamma,bo-gate}`.
+`Engine::load_from_dir` ([lib.rs](../crates/tiger-core/src/lib.rs)) auto-mounts Stage-1 5-gram in priority order `tiger-fivegram-trie98m.bin` -> `tiger-fivegram-trie135m.bin` -> `tiger-fivegram-trie48m.bin` -> `tiger-fivegram-trie35m.bin` -> `tiger-fivegram-trie25m.bin` -> `sentence-fivegram-mobile.bin`, and Stage-2 neural in priority order `tiger-qwen-bpe-8l-v3.tgrnn` -> `tiger-qwen-bpe-10l.tgrnn` -> `tiger-qwen-bpe-8l.tgrnn` -> `tiger-qwen3-16l-768.tgrnn` -> `tiger-qwen3-0.6b-16l.tgrnn` -> `tiger-qwen3-0.6b-28l.tgrnn` -> `tiger-micro-6l.tgrnn` -> `tiger-micro-4l.tgrnn`. Runtime overrides: `TIGER_FIVEGRAM_BIN`, `TIGER_NEURAL_BIN`, `TIGER_NEURAL_{ALPHA,EOS_W,GATE,LAMBDA,GAMMA,BO_GATE,BOS_SCALE,EXACT_Z}`, and `sentence-bench --neural` / `--no-neural` / `--neural-{alpha,eos-w,gate,lambda,gamma,bo-gate}`.
 
 ```bash
 cargo test --release
@@ -307,6 +315,9 @@ Key `p50` latencies below are single-core uncontended synchronous measurements. 
 | `TGRLM04` Trie 5-gram only | `37.79 MB` | `98.51%` (`100.00%` Hit@5) | `86.24%` (`97.13%` Hit@5) | `95.74%` (`99.25%` Hit@5) | `93.94%` (`98.99%` Hit@5) | `95.60%` (`96.70%` no-case) | `~0.17-0.20 ms` (`1.67 ms` `2code`) |
 | `TGRLM04-Max` Trie 5-gram only | `137.99 MB` | `98.51%` (`100.00%` Hit@5) | `88.91%` (`98.22%` Hit@5) | `96.99%` (`99.50%` Hit@5) | `91.92%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.55 ms` |
 | `TGRLM04 + Tiger-Micro-6L` | `45.73 MB` | `98.81%` (`100.00%` Hit@5) | `90.79%` (`97.82%` Hit@5) | `98.25%` (`99.75%` Hit@5) | `95.96%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.55-0.74 ms` (`2.37-3.08 ms` `2code`) |
+| `TGRLM05 trie25m + Tiger-Qwen-BPE-8L-v3` *(compact default)* | `46.71 MiB` | `99.21%` (`100.00%` Hit@5) | `92.48%` (`98.51%` Hit@5) | `98.25%` (`99.75%` Hit@5) | `96.97%` (`100%` Hit@5) | `98.90%` (`100%` Hit@5) | `~0.18 ms` (async `fast_p99` `0.15 ms`) |
+| `TGRLM05 trie48m + Tiger-Qwen-BPE-10L` | `72.10 MiB` | `99.01%` (`99.90%` Hit@5) | `93.56%` (`98.91%` Hit@5) | `98.75%` (`99.75%` Hit@5) | `97.98%` (`100%` Hit@5) | `98.90%` (`100%` Hit@5) | `~0.28 ms` (async `fast_p99` `0.15 ms`) |
+| `TGRLM05 trie48m + Tiger-Qwen3-16L-768` | `121.53 MiB` | `99.41%` (`100.00%` Hit@5) | `93.66%` (`98.81%` Hit@5) | `98.50%` (`99.75%` Hit@5) | `96.97%` (`100%` Hit@5) | `100.00%` (`100%` Hit@5) | `~0.28 ms` (async `fast_p99` `0.15 ms`) |
 | `TGRLM04 + Tiger-Qwen-BPE-8L` | `66.56 MB` | `99.11%` (`100.00%` Hit@5) | `92.87%` (`97.92%` Hit@5) | `98.50%` (`99.75%` Hit@5) | `97.98%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `~0.23-0.31 ms` (async `p99` `0.39` / `2.91 ms`) |
 | `TGRLM04-Max + Tiger-Qwen-BPE-8L` *(sync default)* | `166.76 MB` | `99.41%` (`100.00%` Hit@5) | `94.46%` (`98.71%` Hit@5) | `97.74%` (`100%` Hit@5) | `97.98%` (`100%` Hit@5) | `97.80%` (`98.90%` no-case) | `key_p50 ~0.73 ms`, `p99 ~30.0 ms` (async `p99 ~1.02 ms`) |
 | `TGRLM04 + Tiger-Qwen3-0.6B-16L` | `229.36 MB` | `99.41%` (`100.00%` Hit@5) | `95.05%` (`98.12%` Hit@5) | n/a | n/a | n/a | Sent `p50 ~683 ms` (`2code`) |

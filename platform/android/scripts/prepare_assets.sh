@@ -67,10 +67,12 @@ bundle_model() {
 }
 
 if [ "${TIGER_ANDROID_LITE:-0}" = "1" ]; then
-  rm -f "$ENGINE_ASSETS_DIR/tiger-fivegram-trie35m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l.tgrnn"
+  rm -f "$ENGINE_ASSETS_DIR/tiger-fivegram-trie25m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l-v3.tgrnn" \
+        "$ENGINE_ASSETS_DIR/tiger-fivegram-trie35m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l.tgrnn"
 else
-  bundle_model "tiger-fivegram-trie35m.bin"
-  bundle_model "tiger-qwen-bpe-8l.tgrnn"
+  rm -f "$ENGINE_ASSETS_DIR/tiger-fivegram-trie35m.bin" "$ENGINE_ASSETS_DIR/tiger-qwen-bpe-8l.tgrnn"
+  bundle_model "tiger-fivegram-trie25m.bin"
+  bundle_model "tiger-qwen-bpe-8l-v3.tgrnn"
 fi
 
 python3 - "$ENGINE_ASSETS_DIR" <<'PY'

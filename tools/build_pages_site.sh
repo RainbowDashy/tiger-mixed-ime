@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Build a static Cloudflare Pages (`*.pages.dev`) bundle in `pages-dist/`
 # running the full Rust engine in WebAssembly (Web Worker) with:
-#   - Compiled TGRDCT01 core dictionary + 3-gram (`core.tigerdict`, ~17.6 MiB)
-#   - TGRLM04 5-gram (`tiger-fivegram-trie35m.bin`, 37.8 MiB -> 2x <=19 MiB chunks)
-#   - Tiger-Qwen-BPE-8L Stage-2 reranker (`tiger-qwen-bpe-8l.tgrnn`, 27.4 MiB -> 2x <=19 MiB chunks)
+#   - Compiled TGRDCT01 v4 core dictionary + 3-gram (`core.tigerdict`, ~9.2 MiB)
+#   - TGRLM05 5-gram (`tiger-fivegram-trie25m.bin`, 26.5 MiB -> 2x <=19 MiB chunks)
+#   - Tiger-Qwen-BPE-8L-v3 Stage-2 reranker (`tiger-qwen-bpe-8l-v3.tgrnn`, 20.2 MiB -> 2x <=19 MiB chunks)
 #
 # Every emitted file is verified to stay strictly under Cloudflare Pages' 25 MiB per-file limit.
 
@@ -67,7 +67,7 @@ ensure_wasm_bindgen() {
 }
 ensure_wasm_bindgen
 
-# 3. Ensure TGRLM04 + Tiger-Qwen-BPE-8L model binaries exist in data/
+# 3. Ensure TGRLM05 + Tiger-Qwen-BPE-8L-v3 model binaries exist in data/
 download_model_if_missing() {
   local fname="$1"
   local dest="$DATA_DIR/$fname"
@@ -84,14 +84,14 @@ download_model_if_missing() {
   fi
 }
 
-download_model_if_missing "tiger-fivegram-trie35m.bin"
-download_model_if_missing "tiger-qwen-bpe-8l.tgrnn"
+download_model_if_missing "tiger-fivegram-trie25m.bin"
+download_model_if_missing "tiger-qwen-bpe-8l-v3.tgrnn"
 
 # 4. Prepare clean output directory
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/pkg" "$OUT_DIR/assets/models"
 
-# 5. Compile TGRDCT01 core dictionary (~17.6 MiB)
+# 5. Compile TGRDCT01 v4 core dictionary (~9.2 MiB)
 echo "[pages] Compiling TGRDCT01 core dictionary..."
 TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
   cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \
@@ -183,8 +183,8 @@ def split_model(filename: str, label: str):
         "parts": parts,
     }
 
-fg_manifest = split_model("tiger-fivegram-trie35m.bin", "TGRLM04")
-nn_manifest = split_model("tiger-qwen-bpe-8l.tgrnn", "Tiger-Qwen-BPE-8L")
+fg_manifest = split_model("tiger-fivegram-trie25m.bin", "TGRLM05")
+nn_manifest = split_model("tiger-qwen-bpe-8l-v3.tgrnn", "Tiger-Qwen-BPE-8L-v3")
 
 # 4. Compute per-asset SHAs and overall bundle revision across all WASM + dict + TSV + pack + model assets
 asset_rel_paths = [

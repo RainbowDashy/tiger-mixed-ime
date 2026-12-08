@@ -1,10 +1,10 @@
 # tiger-mixed-ime Android (`platform/android`)
 
-Offline Android `InputMethodService` for Tiger 2/3/4-code and modeless English sentence input, running `libtiger_ffi.so` (`AsyncEngineHost`, `TGRLM04` 5-gram, and `Tiger-Qwen-BPE-8L` Stage-2 reranker) in-process with no network permissions.
+Offline Android `InputMethodService` for Tiger 2/3/4-code and modeless English sentence input, running `libtiger_ffi.so` (`AsyncEngineHost`, `TGRLM05` 5-gram, and `Tiger-Qwen-BPE-8L-v3` Stage-2 reranker) in-process with no network permissions.
 
 ## Architecture
 
-- Offline asset bundle. Ships `core.tigerdict` (17.6 MiB), `tiger-fivegram-trie35m.bin` (37.8 MiB), and `tiger-qwen-bpe-8l.tgrnn` (27.4 MiB) uncompressed inside the APK for direct `mmap` copy on first launch.
+- Offline asset bundle. Ships `core.tigerdict` (9.2 MiB `TGRDCT01` v4), `tiger-fivegram-trie25m.bin` (26.5 MiB `TGRLM05`), and `tiger-qwen-bpe-8l-v3.tgrnn` (20.2 MiB `TGRNN02` `e4_l4` Exact-Z) uncompressed inside the APK for direct `mmap` copy on first launch.
 - Android 15+ compatibility. Built with NDK r27+ 16 KB page alignment (`-Wl,-z,max-page-size=16384`, `useLegacyPackaging = false`), edge-to-edge navigation insets, and Direct Boot (`android:directBootAware="true"`) extracting static dictionaries to Device-Encrypted `noBackupFilesDir/engine_data` before mounting Credential-Encrypted `filesDir/user` after unlock.
 - Touch keyboard (`KeyboardView`). Custom `Canvas` view with multi-touch pointer rollover, optional 5-row number row, one-handed left/right dock, flick-up and hold secondary symbols (`q..p` to `1..0`, `a`/`;` to `` ` `` Pinyin lookup), long-press punctuation rails on `,` / `.` / `;` / `'`, spacebar cursor trackpad + long-press IME picker, and hardware keyboard support.
 - Header & panels (`PreeditCandidateBar`, `TextEditPanel`). Constant `70dp` header (`24dp` segmented preedit row + `45dp` candidate/toolbar row), timestamp-gated fresh clipboard pill, candidate long-press habit reset (`/api/habits/forget`), expandable candidate grid with inline Backspace, and a full-height cursor/selection pad.
@@ -19,7 +19,7 @@ Offline Android `InputMethodService` for Tiger 2/3/4-code and modeless English s
 # Debug APK (include x86_64 for Android Emulator)
 TIGER_ANDROID_ABIS="arm64-v8a,x86_64" ./platform/android/scripts/build_apk.sh debug
 
-# Lightweight 3-gram APK (~22 MB, omitting bundled 5-gram & neural binaries)
+# Lightweight 3-gram APK (~14 MB, omitting bundled 5-gram & neural binaries)
 TIGER_ANDROID_LITE=1 ./platform/android/scripts/build_apk.sh release
 ```
 

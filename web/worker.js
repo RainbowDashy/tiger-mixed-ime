@@ -254,16 +254,16 @@ async function bootEngine(savedSyncJson, savedPhrasesJson, savedConfigJson) {
   await mountModelTier(
     "fivegram",
     manifest.fivegram,
-    "TGRLM04",
-    "tiger-fivegram-trie35m.bin",
+    "TGRLM05",
+    "tiger-fivegram-trie25m.bin",
     (bytes, name) => sandbox.mount_fivegram(bytes, name),
     cache
   );
   await mountModelTier(
     "neural",
     manifest.neural,
-    "Tiger-Qwen-BPE-8L",
-    "tiger-qwen-bpe-8l.tgrnn",
+    "Tiger-Qwen-BPE-8L-v3",
+    "tiger-qwen-bpe-8l-v3.tgrnn",
     (bytes, name) => sandbox.mount_neural(bytes, name),
     cache
   );

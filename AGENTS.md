@@ -1,6 +1,6 @@
 # AGENTS.md (`tiger-mixed-ime`)
 
-Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings, [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for end-to-end decoding pipeline methodology and causal waterfall error attribution, [docs/TRAINING.md](docs/TRAINING.md) for 5-gram (`TGRLM04` / `TCSKNM03`) and neural reranker (`TGRNN02` `Tiger-Qwen3-0.6B-28L` / `16L`, `Tiger-Qwen-BPE-8L` / `12L-768`, and `TGRNN01` `Tiger-Micro-6L` / `4L`) training and verification runbooks, and [docs/COLAB.md](docs/COLAB.md) for Google Colab GPU/TPU machine selection, XLA static-shape rules, OOM prevention, and execution hygiene.
+Pure safe Rust (`#![forbid(unsafe_code)]`) whole-sentence Tiger 2/3/4-code + modeless English mixed IME engine. See [docs/DESIGN.md](docs/DESIGN.md) for architecture and Scheme-A keybindings, [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for end-to-end decoding pipeline methodology and causal waterfall error attribution, [docs/TRAINING.md](docs/TRAINING.md) for 5-gram (`TGRLM05` / `TGRLM04` / `TCSKNM03`) and neural reranker (`TGRNN02` `Tiger-Qwen-BPE-8L-v3` / `10L` / `16L-768` `e4_l4` Exact-Z, `Tiger-Qwen3-0.6B-28L` / `16L`, `Tiger-Qwen-BPE-8L` / `12L-768`, and `TGRNN01` `Tiger-Micro-6L` / `4L`) training and verification runbooks, and [docs/COLAB.md](docs/COLAB.md) for Google Colab GPU/TPU machine selection, XLA static-shape rules, OOM prevention, and execution hygiene.
 
 ## Build and verification
 
@@ -16,7 +16,7 @@ Every crate in `crates/` (except platform FFI shells where needed) enforces `#![
 
 ## Benchmarking discipline
 
-`Engine::load_from_dir` auto-mounts `data/tiger-fivegram-trie135m.bin` (falling back to `data/tiger-fivegram-trie35m.bin` and `data/sentence-fivegram-mobile.bin`, or `TIGER_FIVEGRAM_BIN` supporting `TGRLM04` and `TCSKNM03`) and `data/tiger-qwen-bpe-8l.tgrnn` (falling back to `data/tiger-qwen3-0.6b-16l.tgrnn`, `data/tiger-qwen3-0.6b-28l.tgrnn`, and `data/tiger-micro-4l.tgrnn`, or `TIGER_NEURAL_BIN` supporting `TGRNN02` and `TGRNN01`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`, `TIGER_NEURAL_LAMBDA`, `TIGER_NEURAL_GAMMA`, `TIGER_NEURAL_BO_GATE`, `TIGER_NEURAL_BOS_SCALE`, `TIGER_NEURAL_EXACT_Z`) when present on disk. Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN02` / `TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under the default `NOLEARN` baseline (pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
+`Engine::load_from_dir` auto-mounts `data/tiger-fivegram-trie98m.bin` (falling back through `trie135m`, `trie48m`, `trie35m`, `trie25m`, and `sentence-fivegram-mobile.bin`, or `TIGER_FIVEGRAM_BIN` supporting `TGRLM05`, `TGRLM04`, and `TCSKNM03`) and `data/tiger-qwen-bpe-8l-v3.tgrnn` (falling back through `tiger-qwen-bpe-10l.tgrnn`, `tiger-qwen-bpe-8l.tgrnn`, `tiger-qwen3-16l-768.tgrnn`, `tiger-qwen3-0.6b-16l.tgrnn`, `tiger-qwen3-0.6b-28l.tgrnn`, and `tiger-micro-{6l,4l}.tgrnn`, or `TIGER_NEURAL_BIN` supporting `TGRNN02` and `TGRNN01`; runtime overrides `TIGER_NEURAL_ALPHA`, `TIGER_NEURAL_EOS_W`, `TIGER_NEURAL_GATE`, `TIGER_NEURAL_LAMBDA`, `TIGER_NEURAL_GAMMA`, `TIGER_NEURAL_BO_GATE`, `TIGER_NEURAL_BOS_SCALE`, `TIGER_NEURAL_EXACT_Z`) when present on disk, alongside `TGRDCT01` v4 quantized zero-copy `core.tigerdict` (`9.19 MiB`). Because 3-gram (`zh_lm.tsv`), 5-gram (`TGRLM05` / `TGRLM04` / `TCSKNM03`), and Stage-2 neural reranking (`TGRNN02` / `TGRNN01`) have different score scales and latency profiles, **every decoder, dictionary, or LM change must be benchmarked across 3-gram and 5-gram regimes** under the default `NOLEARN` baseline (pass `--no-neural` to isolate Stage-1 or `--neural <path>` to enable Stage-2):
 
 ```bash
 # Fetch external corpora into gitignored benchmarks/external/
@@ -29,22 +29,22 @@ TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
   --no-neural --corpus benchmarks/external/hufu_100.txt
 
-# 2. 3-gram + Tiger-Qwen-BPE-8L Stage-2 reranker (28.77 MB TGRNN02; or data/tiger-micro-6l.tgrnn at 7.94 MB)
+# 2. 3-gram + Tiger-Qwen-BPE-8L-v3 Stage-2 reranker (21.21 MB TGRNN02 e4_l4 Exact-Z; or tiger-qwen-bpe-8l.tgrnn at 28.77 MB)
 TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen-bpe-8l.tgrnn \
+  --neural data/tiger-qwen-bpe-8l-v3.tgrnn \
   --corpus benchmarks/external/chime_holdout.tsv
 
-# 3. TGRLM04 Trie 5-gram (37.79 MB) + Tiger-Qwen-BPE-8L (28.77 MB = 66.56 MB combined; standard & 2code)
-TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen-bpe-8l.tgrnn \
+# 3. TGRLM05 Succinct 5-gram (26.48 MiB) + Tiger-Qwen-BPE-8L-v3 (20.23 MiB = 46.71 MiB combined; standard & 2code)
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie25m.bin cargo run --release --bin sentence-bench -- \
+  --neural data/tiger-qwen-bpe-8l-v3.tgrnn \
   --corpus benchmarks/external/chime_holdout.tsv
 
-TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie35m.bin cargo run --release --bin sentence-bench -- \
-  --neural data/tiger-qwen-bpe-8l.tgrnn --code-mode 2code \
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie25m.bin cargo run --release --bin sentence-bench -- \
+  --neural data/tiger-qwen-bpe-8l-v3.tgrnn --code-mode 2code \
   --corpus benchmarks/external/chime_holdout.tsv
 
-# 4. High-capacity TGRLM04-Max (137.99 MB) + Tiger-Qwen3-0.6B-28L (309.64 MB, Exact-Z)
-TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie135m.bin cargo run --release --bin sentence-bench -- \
+# 4. High-capacity TGRLM05-Max (96.85 MiB) + Tiger-Qwen3-0.6B-28L (309.64 MB, Exact-Z)
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-trie98m.bin cargo run --release --bin sentence-bench -- \
   --neural data/tiger-qwen3-0.6b-28l.tgrnn --code-mode 2code \
   --fast-seq --corpus benchmarks/external/chime_holdout.tsv
 
@@ -55,15 +55,16 @@ cargo run --release --bin ime-bench
 * Use `--record benchmarks/history.jsonl --tag <label>` to log comparable runs (`sentence-bench` supports `alt1|alt2` pipe alternatives in expected columns, plus `--pack <id>` e.g. `--pack developer`, `--dump-nbest`, `--respect-left-ctx`, `--fast-seq`, `--neural-alpha`, `--neural-eos-w`, `--neural-gate`, `--neural-lambda`, `--neural-gamma`, and `--neural-bo-gate`).
 * Pass `--waterfall` (optionally with `--json`) on `sentence-bench` to decompose `1 - Top1` into the 11 mutually exclusive causal pipeline stages (`Encode_OOV` through `HomocodeSymmetryTie` / `ModelRankMiss`; see [docs/METHODOLOGY.md](docs/METHODOLOGY.md)). Never tune a downstream stage to mask an upstream miss or `HomocodeSymmetryTie`.
 * Model artifacts (gitignored; pre-built binaries published at [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime) via `hf download p0ny/tiger-mixed-ime --local-dir data/`, or see [docs/TRAINING.md](docs/TRAINING.md) to reproduce from scratch):
-  * `data/tiger-qwen3-0.6b-28l.tgrnn` (`309.64 MB`, intact-width `Qwen3-0.6B` `28L` `d=1024` `16Q/8KV` `explicit_head_dim=128` `d_ff=3072`, `vocab=32,768` CJK-first BPE, `"。"` BOS/EOS framing, `arch_flags=63` Exact-Z; accuracy-ceiling Stage-2 SLM) and `data/tiger-qwen3-0.6b-16l.tgrnn` (`191.57 MB`, BI-selected `16L` intact-width `d=1024`).
-  * `data/tiger-fivegram-trie135m.bin` (`137.99 MB`, `TGRLM04-Max` Reverse-History Context Trie, `19,500` vocab, `13.40M` 4+5-grams from `680M` decontaminated chars) and `data/tiger-fivegram-trie35m.bin` (`37.79 MB`, `TGRLM04`, `16,500` vocab, `2.25M` 4+5-grams).
-  * `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB`, `TGRNN02` `e8_l4`, `8L` `d=512` `8h/4kv` `head_dim=64` `d_ff=1536`, `vocab=24,576` Qwen3 byte-level BPE + `QK-Norm` + prefix-tree `4x16` FMA3/NEON GEMM & cross-keystroke KV reuse; synchronous `< 50 ms` interactive default) and `data/tiger-qwen-bpe-12l.tgrnn` (`77.43 MB`, `12L` `d=768`).
+  * `data/tiger-qwen-bpe-8l-v3.tgrnn` (`21.21 MB` / `20.23 MiB`, `TGRNN02` `e4_l4` `FLAG_EMB_INT4_G64` + `Exact-Z` `arch_flags=127`, `8L` `d=512` `8h/4kv` `head_dim=64` `d_ff=1536`, `vocab=16,384` CJK-first Qwen3 BPE + `4x4` pure-`i32` / `4x16` FMA3/NEON GEMM & cross-keystroke KV reuse; compact default), `data/tiger-qwen-bpe-10l.tgrnn` (`25.15 MB`, `10L` `d=512` `e4_l4` Exact-Z), and `data/tiger-qwen3-16l-768.tgrnn` (`76.99 MB`, `16L` `d=768` `12h/4kv` `e4_l4` Exact-Z).
+  * `data/tiger-fivegram-trie98m.bin` (`96.85 MiB`, `TGRLM05-Max` succinct 32-node block-degree CSR + popcount `bow` + 6-bit Lloyd-Max recompression of `TGRLM04-Max`, `19,500` vocab, `13.40M` 4+5-grams), `data/tiger-fivegram-trie48m.bin` (`48.11 MiB`, `TGRLM05` Tiger homocode-margin pruned, `4.74M` 4+5-grams), and `data/tiger-fivegram-trie25m.bin` (`26.48 MiB`, `TGRLM05` compact default, `2.17M` 4+5-grams), plus backward-compatible `TGRLM04` `tiger-fivegram-trie135m.bin` (`137.99 MiB`) and `tiger-fivegram-trie35m.bin` (`37.79 MiB`).
+  * `data/tiger-qwen3-0.6b-28l.tgrnn` (`309.64 MB`, intact-width `Qwen3-0.6B` `28L` `d=1024` `16Q/8KV` `explicit_head_dim=128` `d_ff=3072`, `vocab=32,768` CJK-first BPE, `"。"` BOS/EOS framing, `arch_flags=63` Exact-Z; accuracy-ceiling Stage-2 SLM), `data/tiger-qwen3-0.6b-16l.tgrnn` (`191.57 MB`, BI-selected `16L` intact-width `d=1024`), `data/tiger-qwen-bpe-8l.tgrnn` (`28.77 MB`, `e8_l4` SNLM), and `data/tiger-qwen-bpe-12l.tgrnn` (`77.43 MB`, `12L` `d=768`).
   * Compact `TGRNN01` / `TCSKNM03` v2 alternatives: `data/tiger-micro-6l.tgrnn` (`7.94 MB`, `6L` `d=256` `int8`), `data/tiger-micro-4l.tgrnn` (`3.83 MB`, `4L` `d=160` `int8`), and `data/tiger-fivegram-prune25m.bin` (`26.53 MB`, `TCSKNM03` v2 `qbytes=1`).
   * `data/sentence-fivegram-mobile.bin` (`~387 MB`, `TCSKNM03` v1) from `viui798/viui-tiger-sentense` release `v0.3.28` (nested directory prefix inside release zip).
 * Current `NOLEARN` reference baselines (full matrix in [docs/TRAINING.md](docs/TRAINING.md)):
-  * **Built-in 3-gram (`11 MB`):** Chime `96.53%` (`99.60%` Hit@5; `71.29%` `2code`), Wanxiang `95.99%` (`100%` Hit@5), Hufu 100 `91.92%` (`100%` Hit@5), Built-in `93.41%` (`94.51%` no-case).
-  * **3-gram + `Tiger-Qwen-BPE-8L` (`+28.77 MB`):** Chime `98.81%` (`99.70%` Hit@5), Chime `2code` `85.74%` (`90.30%` Hit@5), Wanxiang `99.50%` (`100%` Hit@5), Hufu 100 `96.97%` (`100%` Hit@5), Built-in `97.80%` (`98.90%` no-case); **3-gram + `Tiger-Qwen3-0.6B-28L`:** Chime `99.11%` (`88.12%` `2code`), Hufu 100 `98.99%`, Built-in `98.90%`.
-  * **`TGRLM04` (`37.79 MB`) + `Tiger-Qwen-BPE-8L` (`28.77 MB`, `66.56 MB` combined):** Chime **`99.11%`** (`100.00%` Hit@5), Chime `2code` **`92.87%`** (`97.92%` Hit@5), Wanxiang `98.50%`, Hufu 100 `97.98%`, Built-in `97.80%`; `AsyncEngineHost` interactive `p99 = 0.39 ms` (`std`) / `2.91 ms` (`2code`).
+  * **Built-in 3-gram (`core.tigerdict` v4 `9.19 MiB`):** Chime `96.53%` (`99.60%` Hit@5; `71.29%` `2code`), Wanxiang `95.99%` (`100%` Hit@5), Hufu 100 `91.92%` (`100%` Hit@5), Built-in `93.41%` (`94.51%` no-case).
+  * **3-gram + `Tiger-Qwen-BPE-8L-v3` (`+20.23 MiB`, `e4_l4` Exact-Z):** Chime `98.91%` (`99.41%` Hit@5; `99.01%` with `10L`/`16L-768`), Chime `2code` `84.06%`, Wanxiang `99.25%` (`100%` Hit@5), Hufu 100 `95.96%` (`97.98%` with `10L`), Built-in **`98.90%`** (`100%` Hit@5); **3-gram + `Tiger-Qwen-BPE-8L` (`+27.44 MiB` SNLM):** Chime `98.81%`, Chime `2code` `85.74%`, Wanxiang `99.50%`; **3-gram + `Tiger-Qwen3-0.6B-28L`:** Chime `99.11%` (`88.12%` `2code`), Hufu 100 `98.99%`, Built-in `98.90%`.
+  * **`TGRLM05 trie25m` (`26.48 MiB`) + `Tiger-Qwen-BPE-8L-v3` (`20.23 MiB`, `46.71 MiB` compact default):** Chime **`99.21%`** (`100.00%` Hit@5), Chime `2code` **`92.48%`** (`98.51%` Hit@5), Wanxiang `98.25%`, Hufu 100 `96.97%` (`97.98%` with `10L`), Built-in **`98.90%`** (`100.00%` with `10L`/`16L-768`); sync `key_p50 ~0.18 ms`, `AsyncEngineHost` interactive `fast_p99 = 0.15 ms`.
+  * **`TGRLM05 trie48m` (`48.11 MiB`) + `8L-v3` / `10L` / `16L-768` (`68.3–121.5 MiB`):** Chime **`99.41%`** (`8L-v3` & `16L-768`, `100.00%` Hit@5), Chime `2code` **`93.56%`** (`10L`, `98.91%` Hit@5) / **`93.66%`** (`16L-768`), Wanxiang `98.50–98.75%`, Hufu 100 `96.97–97.98%`, Built-in `98.90–100.00%`.
   * **`TGRLM04-Max` (`137.99 MB`) + `Tiger-Qwen-BPE-8L` (`28.77 MB`, `166.76 MB` synchronous default):** Chime **`99.41%`** (`100.00%` Hit@5), Chime `2code` **`94.46%`** (`98.71%` Hit@5), Wanxiang `97.74%` (`100%` Hit@5), Hufu 100 **`97.98%`** (`100%` Hit@5), Built-in `97.80%` (`98.90%` no-case); sync `key_p50 ~0.73 ms`, `p95 ~19.4 ms`, `p99 ~30.0 ms` (`Fast Key p50 ~0.37 ms`, `p99 ~1.02 ms` via `AsyncEngineHost`).
   * **`TGRLM04` (`37.79 MB`) + `Tiger-Qwen3-0.6B-28L` (`309.64 MB`):** Chime **`99.70%`** (`1007/1010`, `100.00%` Hit@5, `99.96%` char acc, `+12/-0`), Chime `2code` **`96.34%`** (`973/1010`, `+107/-2`).
   * **`TGRLM04-Max` (`137.99 MB`) + `Tiger-Qwen3-0.6B-16L` (`191.57 MB`):** Chime **`99.41%`** (`1004/1010`, `100.00%` Hit@5), Chime `2code` **`95.45%`** (`98.71%` Hit@5; **`96.04%`** with `--respect-left-ctx`), Wanxiang `98.25%` (`90.73%` `2code`), Hufu 100 **`98.99%`** (`98/99`, `100%` Hit@5), Built-in `97.80%`.
