@@ -1,5 +1,8 @@
-use std::sync::OnceLock;
-use crate::compiled::{FrozenMap, Table};
+use std::sync::{Arc, OnceLock};
+use crate::compiled::{
+    FrozenMap, LmVocab, MappedCharMeta, MappedIdVal, MappedPairCsr, MappedTrigramCsr,
+    MappedWordsShort, QUANT_COUNT, QuantScale, Table,
+};
 use std::collections::HashMap;
 use tiger_types::SpanKind;
 
@@ -74,17 +77,17 @@ struct MappedCompound2 {
 
 #[derive(Debug)]
 pub struct ZhLm {
-    pub(crate) char_meta: FrozenMap<char, CharLmMeta>,
+    pub(crate) char_meta: FrozenMap<char, CharLmMeta, MappedCharMeta>,
     has_kn_meta: bool,
-    pub(crate) bigrams: FrozenMap<(char, char), f64>,
-    pub(crate) trigrams: FrozenMap<(char, char, char), f64>,
-    pub(crate) words_short: FrozenMap<[char; 5], f64>,
-    pub(crate) pair_cohesion: FrozenMap<(char, char), f32>,
-    pub(crate) max_pair_cohesion_first: FrozenMap<char, f32>,
+    pub(crate) bigrams: FrozenMap<(char, char), f64, MappedPairCsr<f64>>,
+    pub(crate) trigrams: FrozenMap<(char, char, char), f64, MappedTrigramCsr>,
+    pub(crate) words_short: FrozenMap<[char; 5], f64, MappedWordsShort>,
+    pub(crate) pair_cohesion: FrozenMap<(char, char), f32, MappedPairCsr<f32>>,
+    pub(crate) max_pair_cohesion_first: FrozenMap<char, f32, MappedIdVal<f32>>,
     compound2_index: HashMap<[u8; 4], Box<[Compound2Entry]>>,
     mapped_compound2: Option<MappedCompound2>,
-    pub(crate) x_left: FrozenMap<char, f64>,
-    pub(crate) x_right: FrozenMap<char, f64>,
+    pub(crate) x_left: FrozenMap<char, f64, MappedIdVal<f64>>,
+    pub(crate) x_right: FrozenMap<char, f64, MappedIdVal<f64>>,
     pub fivegram: Option<FivegramLm>,
     pub neural: Option<TinyTransformerLm>,
     pub bigram_count: usize,
@@ -361,31 +364,119 @@ impl ZhLm {
         (directory, entries)
     }
 
-    pub(crate) fn from_mapped(tables: Vec<Table>, has_kn_meta: bool, phrase_count: usize, validate: bool) -> Result<Self, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mapped(
+        tables: Vec<Table>,
+        csrs: Vec<Table>,
+        scales: [QuantScale; QUANT_COUNT],
+        char_meta_present: usize,
+        has_kn_meta: bool,
+        phrase_count: usize,
+        validate: bool,
+    ) -> Result<Self, String> {
         let mut t = tables.into_iter();
-        let char_meta = FrozenMap::mapped(t.next().unwrap());
-        let bigrams = FrozenMap::mapped(t.next().unwrap());
-        let trigrams = FrozenMap::mapped(t.next().unwrap());
-        let words_short = FrozenMap::mapped(t.next().unwrap());
-        let x_left = FrozenMap::mapped(t.next().unwrap());
-        let x_right = FrozenMap::mapped(t.next().unwrap());
-        let pair_cohesion = FrozenMap::mapped(t.next().unwrap());
-        let max_pair_cohesion_first = FrozenMap::mapped(t.next().unwrap());
-        let dir = t.next().unwrap(); let entries = t.next().unwrap();
+        let mut c = csrs.into_iter();
+        let vocab_table = t.next().unwrap();
+        if vocab_table.count > 65_534 {
+            return Err("Compiled LM vocab exceeds 65534 entries".into());
+        }
+        let vocab = Arc::new(LmVocab::new(vocab_table));
+        let char_meta_table = t.next().unwrap();
+        if char_meta_table.count != 0 && char_meta_table.count != vocab.len() {
+            return Err("Compiled char_meta length does not match LM vocab".into());
+        }
+        let char_meta = FrozenMap::mapped(MappedCharMeta::new(
+            Arc::clone(&vocab),
+            char_meta_table,
+            [scales[0], scales[1], scales[2], scales[3], scales[4]],
+            char_meta_present,
+        ));
+        let bigrams = FrozenMap::mapped(MappedPairCsr::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            c.next().unwrap(),
+            scales[5],
+        ));
+        let trigrams = FrozenMap::mapped(MappedTrigramCsr::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            c.next().unwrap(),
+            scales[6],
+        ));
+        let words2 = MappedPairCsr::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            c.next().unwrap(),
+            scales[7],
+        );
+        let words_short = FrozenMap::mapped(MappedWordsShort::new(
+            Arc::clone(&vocab),
+            words2,
+            t.next().unwrap(),
+            c.next().unwrap(),
+            scales[8],
+        ));
+        let x_left = FrozenMap::mapped(MappedIdVal::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            scales[9],
+        ));
+        let x_right = FrozenMap::mapped(MappedIdVal::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            scales[10],
+        ));
+        let pair_cohesion = FrozenMap::mapped(MappedPairCsr::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            c.next().unwrap(),
+            scales[11],
+        ));
+        let max_pair_cohesion_first = FrozenMap::mapped(MappedIdVal::new(
+            Arc::clone(&vocab),
+            t.next().unwrap(),
+            scales[12],
+        ));
+        let dir = t.next().unwrap();
+        let entries = t.next().unwrap();
         if validate {
-            char_meta.validate()?; bigrams.validate()?; trigrams.validate()?; words_short.validate()?;
-            x_left.validate()?; x_right.validate()?; pair_cohesion.validate()?; max_pair_cohesion_first.validate()?;
+            vocab.validate()?;
+            char_meta.validate()?;
+            bigrams.validate()?;
+            trigrams.validate()?;
+            words_short.validate()?;
+            x_left.validate()?;
+            x_right.validate()?;
+            pair_cohesion.validate()?;
+            max_pair_cohesion_first.validate()?;
             for i in 0..dir.count {
-                let (_, start, len) = dir.read::<(u32,u32,u32)>(i).unwrap();
+                let (_, start, len) = dir.read::<(u32, u32, u32)>(i).unwrap();
                 if (start as usize).checked_add(len as usize).is_none_or(|end| end > entries.count) {
                     return Err("Invalid compiled compound range".into());
                 }
             }
-            for i in 0..entries.count { entries.read::<Compound2Entry>(i).ok_or("Invalid compiled compound entry")?; }
+            for i in 0..entries.count {
+                entries.read::<Compound2Entry>(i).ok_or("Invalid compiled compound entry")?;
+            }
         }
-        Ok(Self { bigram_count: bigrams.len(), trigram_count: trigrams.len(), char_meta, has_kn_meta, bigrams, trigrams, words_short,
-            x_left, x_right, pair_cohesion, max_pair_cohesion_first, compound2_index: HashMap::new(),
-            mapped_compound2: Some(MappedCompound2 { dir, entries, blocks: OnceLock::new() }), fivegram: None, neural: None, phrase_count })
+        Ok(Self {
+            bigram_count: bigrams.len(),
+            trigram_count: trigrams.len(),
+            char_meta,
+            has_kn_meta,
+            bigrams,
+            trigrams,
+            words_short,
+            x_left,
+            x_right,
+            pair_cohesion,
+            max_pair_cohesion_first,
+            compound2_index: HashMap::new(),
+            mapped_compound2: Some(MappedCompound2 { dir, entries, blocks: OnceLock::new() }),
+            fivegram: None,
+            neural: None,
+            phrase_count,
+        })
     }
 
     #[inline]
