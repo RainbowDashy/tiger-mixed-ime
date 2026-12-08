@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import contextlib, copy, gc, gzip, hashlib, json, math, random, shutil, struct, sys, time
+import contextlib, copy, gc, gzip, hashlib, json, math, os, random, shutil, struct, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -139,18 +139,100 @@ def is_t4_or_low_vram() -> bool:
     return bool(torch.cuda.is_available() and torch.cuda.mem_get_info()[1] < 20 * 1024**3)
 
 
+def _host_ram_bytes() -> int:
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                return int(pages) * int(page_size)
+        except (ValueError, OSError):
+            pass
+    return 32 * 1024**3
+
+
+def select_online_teacher_id(online_teacher_id: str, total_vram_bytes: int, host_ram_bytes: int) -> str:
+    """Resolve `auto` teacher while respecting both GPU VRAM and `12.7 GB` Standard Colab host RAM."""
+    if online_teacher_id != "auto":
+        return online_teacher_id
+    if total_vram_bytes >= 30 * 1024**3 or (total_vram_bytes >= 20 * 1024**3 and host_ram_bytes >= 28 * 1024**3):
+        return "Qwen/Qwen3-8B-Base"
+    if total_vram_bytes >= 20 * 1024**3:
+        return "Qwen/Qwen3-4B-Base"
+    return "Qwen/Qwen3-0.6B-Base"
+
+
+def _clear_cuda_and_ipython_refs() -> None:
+    """Release IPython output-history and exception-traceback references before freeing CUDA VRAM."""
+    sys.last_traceback = None
+    try:
+        ip = globals().get("get_ipython", lambda: None)()
+        if ip is None:
+            import builtins
+
+            get_ip = getattr(builtins, "get_ipython", None)
+            ip = get_ip() if callable(get_ip) else None
+        if ip is not None and isinstance(getattr(ip, "user_ns", None), dict):
+            oh = ip.user_ns.get("_oh")
+            if isinstance(oh, dict):
+                oh.clear()
+            for k in ("_", "__", "___"):
+                if k in ip.user_ns:
+                    ip.user_ns[k] = None
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _atomic_torch_save(obj: Any, path: str | Path) -> None:
+    """Crash-safe checkpoint save via `.tmp` + `os.fsync` + `os.replace`."""
+    import torch
+
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    with tmp.open("wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+
+
 def resolve_chime_dev_paths(nb_dir: Path, prefer_prefix: str = "") -> dict[str, Path]:
-    def pick(stem: str) -> Path:
-        cands = ([f"{prefer_prefix}{stem}.jsonl.gz"] if prefer_prefix else []) + [
-            f"{stem}.jsonl.gz", f"qwen06b_{stem}.jsonl.gz", f"{stem}_v3.jsonl.gz", f"{stem}_v2.jsonl.gz",
-        ]
-        return next((nb_dir / n for n in cands if (nb_dir / n).exists()), nb_dir / f"{stem}.jsonl.gz")
+    def pick(stems: Sequence[str]) -> Path:
+        cands: list[str] = []
+        for stem in stems:
+            if prefer_prefix:
+                cands.append(f"{prefer_prefix}{stem}.jsonl.gz")
+            cands.extend([
+                f"{stem}.jsonl.gz", f"qwen06b_{stem}.jsonl.gz", f"{stem}_v3.jsonl.gz", f"{stem}_v2.jsonl.gz",
+            ])
+        return next((nb_dir / n for n in cands if (nb_dir / n).exists()), nb_dir / f"{stems[0]}.jsonl.gz")
 
     return {
-        "3g_std": pick("chime_dev_3g_std"),
-        "3g_2code": pick("chime_dev_3g_2code"),
-        "5g_std": pick("chime_dev_trie35m_std"),
-        "5g_2code": pick("chime_dev_trie35m_2code"),
+        "3g_std": pick(["chime_dev_3g_std"]),
+        "3g_2code": pick(["chime_dev_3g_2code"]),
+        "5g_std": pick([
+            "chime_dev_tgrlm06_std",
+            "chime_dev_5g_std",
+            "chime_dev_trie98m_std",
+            "chime_dev_trie135m_std",
+            "chime_dev_trie35m_std",
+        ]),
+        "5g_2code": pick([
+            "chime_dev_tgrlm06_2code",
+            "chime_dev_5g_2code",
+            "chime_dev_trie98m_2code",
+            "chime_dev_trie135m_2code",
+            "chime_dev_trie35m_2code",
+        ]),
     }
 
 
@@ -297,6 +379,10 @@ class ByteLevelBpeTokenizer:
                     self.known_single_cjk.add(ord(txt))
             except UnicodeDecodeError:
                 continue
+
+    def contains_unk_cjk(self, text: str) -> bool:
+        """Match `neural.rs::contains_unk_cjk`: True iff any CJK char in `text` lacks a single-char vocab token."""
+        return any(is_cjk_cp(ord(ch)) and ord(ch) not in self.known_single_cjk for ch in text)
 
     def encode(self, text: str) -> list[int]:
         norm = normalize_bpe_text(text)
@@ -483,10 +569,6 @@ def unpack_tile4x128_s4_f16(tile_bytes: bytes | memoryview, rows: int, cols: int
     return {"scales": scales, "zbs": zbs, "s4": w_s4, "f32": w_f32, "rows": rows, "cols": cols, "groups": groups}
 
 
-def dequant_tile4x128_s4_f16(tile_bytes: bytes | memoryview, rows: int, cols: int) -> Any:
-    return unpack_tile4x128_s4_f16(tile_bytes, rows, cols)["f32"]
-
-
 def quantize_int8_per_row(w: Any) -> tuple[Any, Any]:
     wf = np.asarray(w, dtype=np.float32)
     scales = (np.maximum(np.max(np.abs(wf), axis=1), 1e-8) / 127.0).astype(np.float32)
@@ -566,7 +648,7 @@ def estimate_tgrnn02_bytes(cfg: Tgrnn02Config, vocab_bytes_len: int | None = Non
 
 def estimate_tgrnn03_bytes(cfg: Tgrnn02Config, vocab_bytes_len: int | None = None, merges_count: int | None = None) -> int:
     """Compute exact (when vocab/merges sizes provided) or projected `TGRNN03` binary size in bytes."""
-    assert cfg.d_model % 128 == 0 and cfg.d_ff % 128 == 0 and cfg.q_dim % 128 == 0 and cfg.kv_dim % 4 == 0, (
+    assert cfg.d_model % 128 == 0 and cfg.d_ff % 128 == 0 and cfg.q_dim % 128 == 0 and cfg.kv_dim > 0, (
         f"TGRNN03 invalid dims: d_model={cfg.d_model}, d_ff={cfg.d_ff}, q_dim={cfg.q_dim}, kv_dim={cfg.kv_dim}"
     )
     use_qk_norm = bool(cfg.arch_flags & FLAG_QK_NORM)
@@ -624,7 +706,7 @@ def write_tgrnn03_binary(
     assert (cfg.arch_flags & required) == required and (cfg.arch_flags & forbidden) == 0, (
         f"Invalid TGRNN03 arch_flags: {cfg.arch_flags:#x}"
     )
-    assert cfg.d_model % 128 == 0 and cfg.d_ff % 128 == 0 and cfg.q_dim % 128 == 0 and cfg.kv_dim % 4 == 0, (
+    assert cfg.d_model % 128 == 0 and cfg.d_ff % 128 == 0 and cfg.q_dim % 128 == 0 and cfg.kv_dim > 0, (
         f"TGRNN03 invalid dims: d_model={cfg.d_model}, d_ff={cfg.d_ff}, q_dim={cfg.q_dim}, kv_dim={cfg.kv_dim}"
     )
 
@@ -715,29 +797,37 @@ def write_tgrnn03_binary(
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    with out_p.open("wb") as f:
+    tmp_p = out_p.with_name(out_p.name + ".tmp")
+    with tmp_p.open("wb") as f:
         f.write(hdr + vocab_blob + (b"\x00" * pad_after_vocab) + m_blob + (b"\x00" * pad_before_weights) + w_buf)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_p, out_p)
     return total_file_bytes
 
 
 def patch_tgrnn03_calibration_header(bin_path: str | Path, cfg: Tgrnn02Config) -> None:
-    """In-place patch of all 4 fusion regimes + `bos_char_scale_{3g,5g}` in a `TGRNN03` binary header."""
-    with open(bin_path, "r+b") as f:
-        assert f.read(8) == MAGIC_V3, f"Expected TGRNN03 magic in {bin_path}"
-        f.seek(60)
-        f.write(struct.pack("<Iffffff", cfg.top_k_rerank, cfg.alpha_3g, cfg.eos_w_3g, cfg.gate_tau_3g, cfg.alpha_5g, cfg.eos_w_5g, cfg.gate_tau_5g))
-        f.seek(120)
-        f.write(struct.pack(
-            "<12f", cfg.alpha_5g_2code, cfg.eos_w_5g_2code, cfg.gate_tau_5g_2code,
-            cfg.lambda_3g, cfg.gamma_3g, cfg.bo_gate_3g, cfg.lambda_5g, cfg.gamma_5g, cfg.bo_gate_5g,
-            cfg.lambda_5g_2code, cfg.gamma_5g_2code, cfg.bo_gate_5g_2code,
-        ))
-        f.seek(200)
-        f.write(struct.pack(
-            "<8f", cfg.effective_bos_char_scale_3g,
-            cfg.alpha_3g_2code, cfg.eos_w_3g_2code, cfg.gate_tau_3g_2code,
-            cfg.lambda_3g_2code, cfg.gamma_3g_2code, cfg.bo_gate_3g_2code, float(cfg.bos_char_scale_5g),
-        ))
+    """Atomic patch of all 4 fusion regimes + `bos_char_scale_{3g,5g}` in a `TGRNN03` binary header."""
+    dst = Path(bin_path)
+    buf = bytearray(dst.read_bytes())
+    assert bytes(buf[:8]) == MAGIC_V3, f"Expected TGRNN03 magic in {dst}"
+    struct.pack_into("<Iffffff", buf, 60, cfg.top_k_rerank, cfg.alpha_3g, cfg.eos_w_3g, cfg.gate_tau_3g, cfg.alpha_5g, cfg.eos_w_5g, cfg.gate_tau_5g)
+    struct.pack_into(
+        "<12f", buf, 120, cfg.alpha_5g_2code, cfg.eos_w_5g_2code, cfg.gate_tau_5g_2code,
+        cfg.lambda_3g, cfg.gamma_3g, cfg.bo_gate_3g, cfg.lambda_5g, cfg.gamma_5g, cfg.bo_gate_5g,
+        cfg.lambda_5g_2code, cfg.gamma_5g_2code, cfg.bo_gate_5g_2code,
+    )
+    struct.pack_into(
+        "<8f", buf, 200, cfg.effective_bos_char_scale_3g,
+        cfg.alpha_3g_2code, cfg.eos_w_3g_2code, cfg.gate_tau_3g_2code,
+        cfg.lambda_3g_2code, cfg.gamma_3g_2code, cfg.bo_gate_3g_2code, float(cfg.bos_char_scale_5g),
+    )
+    tmp = dst.with_name(dst.name + ".tmp")
+    with tmp.open("wb") as f:
+        f.write(buf)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
 
 
 def make_synthetic_tgrnn03_weights(cfg: Tgrnn02Config, seed: int = 7) -> dict[str, Any]:
@@ -906,15 +996,7 @@ def make_synthetic_tgrnn02_weights(cfg: Tgrnn02Config, seed: int = 7) -> dict[st
 
 
 class NumpyTgrnn02Reader:
-    """Bit-exact pure-NumPy reference reader for `TGRNN02` (both SNLM and Exact-Z), auto-dispatching `TGRNN03`."""
-
-    def __new__(cls, path: str | Path):
-        if cls is NumpyTgrnn02Reader:
-            with Path(path).open("rb") as f:
-                magic = f.read(8)
-            if magic == MAGIC_V3:
-                return NumpyTgrnn03ExactZReader(path)
-        return super().__new__(cls)
+    """Bit-exact pure-NumPy reference reader for `TGRNN02` (both SNLM and Exact-Z)."""
 
     def __init__(self, path: str | Path) -> None:
         raw = Path(path).read_bytes()
@@ -1177,6 +1259,8 @@ class NumpyTgrnn03ExactZReader:
 
     @staticmethod
     def _tile_matmul(x: Any, tile: dict[str, Any], quant_mode: str = "i8") -> Any:
+        if quant_mode not in ("i8", "i16", "f32"):
+            raise ValueError(f"Unsupported TGRNN03 quant_mode: {quant_mode!r}")
         xf = np.asarray(x, dtype=np.float32)
         if quant_mode == "f32":
             return (xf @ tile["f32"].T).astype(np.float32)
@@ -1196,6 +1280,18 @@ class NumpyTgrnn03ExactZReader:
             dots = (x_q[:, g, :] @ w_s4[:, g, :].T).astype(np.float32)
             out += dots * (x_scale[:, g : g + 1] * w_scales[:, g][None, :]) + x_sum[:, g : g + 1] * w_zbs[:, g][None, :]
         return out
+
+    def exact_z_step_log_probs(self, h_final: Any, quant_mode: str = "i8") -> Any:
+        """Compute locally normalized Exact-Z log-probs `log P(v | h)` using identical `quant_mode` for numerator & `log_z`."""
+        hf_2d = np.asarray(h_final, dtype=np.float32)
+        squeeze = hf_2d.ndim == 1
+        if squeeze:
+            hf_2d = hf_2d[None, :]
+        logits = self._tile_matmul(hf_2d, self.lm_head_tile, quant_mode).astype(np.float64)
+        max_l = np.max(logits, axis=-1, keepdims=True)
+        log_z = max_l + np.log(np.sum(np.exp(logits - max_l), axis=-1, keepdims=True))
+        lps = logits - log_z
+        return lps[0] if squeeze else lps
 
     def forward_hidden(self, tokens: Sequence[int], quant_mode: str = "i8") -> Any:
         inp = np.array(tokens, dtype=np.int64)
@@ -1252,16 +1348,13 @@ class NumpyTgrnn03ExactZReader:
         scale_bos_first = hist_empty and abs(active_bos - 1.0) > 1e-6
 
         scored_hf = hf[ctx_len - 1 : needed]
-        logits_all = self._tile_matmul(scored_hf, self.lm_head_tile, quant_mode).astype(np.float64)
-        max_l = np.max(logits_all, axis=-1)
-        log_z_all = max_l + np.log(np.sum(np.exp(logits_all - max_l[:, None]), axis=-1))
+        step_log_probs = self.exact_z_step_log_probs(scored_hf, quant_mode=quant_mode)
 
         cand_ll, eos_lp = 0.0, 0.0
         for idx, p in enumerate(range(ctx_len - 1, needed)):
             tgt = tokens[p + 1]
-            # Match neural.rs::raw_token_logit (dot_tile4x128_row_f32) - batched Tile4x128 log_z
-            raw_logit = float(np.dot(self.lm_head[tgt].astype(np.float64), hf[p].astype(np.float64)))
-            lp = raw_logit - float(log_z_all[idx])
+            # Exact-Z numerator and denominator share the identical per-128-group quantized `h_final` + f16 (scale, zb*x_sum).
+            lp = float(step_log_probs[idx, tgt])
             is_eos_step = include_eos and (p + 1 == needed)
             if scale_bos_first and p == ctx_len - 1 and not is_eos_step:
                 first_chars = float(max(1, self.tok_char_counts[tgt]))
@@ -1898,7 +1991,11 @@ def compact_qwen3_bpe_and_init(
         final_norm_w = torch.ones(cfg.d_model, dtype=torch.float32)
         src_indices = list(range(cfg.n_layers))
     else:
-        dtype = torch.bfloat16 if (not svd_project or (torch.cuda.is_available() and torch.cuda.is_bf16_supported())) else torch.float32
+        dtype = (
+            torch.bfloat16
+            if (torch.cuda.is_available() and torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability()[0] >= 8)
+            else torch.float16
+        )
         base_model = AutoModelForCausalLM.from_pretrained(base_model_id, dtype=dtype, low_cpu_mem_usage=True, device_map="cpu").eval()
         sd, idx_tensor = base_model.state_dict(), torch.tensor(qwen_ids_for_compact, dtype=torch.long)
         n_src_layers = int(base_model.config.num_hidden_layers)
@@ -2272,11 +2369,11 @@ def run_online_kl_distill(
 
     cdtype, low_vram = get_compute_dtype(), is_t4_or_low_vram()
     total_vram = torch.cuda.mem_get_info()[1] if torch.cuda.is_available() else 0
-    if online_teacher_id == "auto":
-        # With CPU-side lm_head stripping (~14.28 GiB VRAM) + micro-batching, native BF16 Qwen3-8B-Base fits 22 GiB L4.
-        online_teacher_id = "Qwen/Qwen3-8B-Base" if total_vram >= 20 * 1024**3 else "Qwen/Qwen3-0.6B-Base"
+    host_ram_bytes = _host_ram_bytes()
+    online_teacher_id = select_online_teacher_id(online_teacher_id, total_vram, host_ram_bytes)
 
     is_l4_8b = ("8B" in online_teacher_id) and (20 * 1024**3 <= total_vram < 32 * 1024**3)
+    is_l4_4b = ("4B" in online_teacher_id) and (20 * 1024**3 <= total_vram < 32 * 1024**3)
     if is_l4_8b:
         if cfg.d_model >= 1024:
             micro_bs = min(batch_size, 16)
@@ -2287,6 +2384,11 @@ def run_online_kl_distill(
         else:
             micro_bs = min(batch_size, 32)
             use_grad_ckpt = False
+        grad_accum = max(1, (batch_size + micro_bs - 1) // micro_bs)
+        batch_size = micro_bs
+    elif is_l4_4b:
+        micro_bs = min(batch_size, 32 if cfg.d_model >= 1024 else 64)
+        use_grad_ckpt = cfg.d_model >= 1024
         grad_accum = max(1, (batch_size + micro_bs - 1) // micro_bs)
         batch_size = micro_bs
     elif low_vram:
@@ -2301,23 +2403,34 @@ def run_online_kl_distill(
 
     print(
         f"[{tag}] teacher={online_teacher_id} dtype={cdtype} vram={total_vram / 1024**3:.1f}GiB "
-        f"micro_bs={batch_size} grad_accum={grad_accum} grad_ckpt={use_grad_ckpt}",
+        f"host_ram={host_ram_bytes / 1024**3:.1f}GiB micro_bs={batch_size} grad_accum={grad_accum} grad_ckpt={use_grad_ckpt}",
         flush=True,
     )
+    free_disk = shutil.disk_usage("/").free
+    assert free_disk > 20 * 1024**3, f"[{tag}] Low root disk ({free_disk / 1024**3:.1f} GiB free < 20 GiB) before downloading {online_teacher_id}"
     snapshot_download(repo_id=online_teacher_id, ignore_patterns=["*.msgpack", "*.h5", "original/*"])
     student = build_student_module(student_payload, cfg, grad_checkpoint=use_grad_ckpt).cuda()
     qwen_map_cpu = torch.tensor(qwen_ids_for_compact, dtype=torch.long)
     qwen_map = qwen_map_cpu.cuda()
 
-    # Load teacher on CPU first, slice compact lm_head (~0.2 GiB) and drop full 151K lm_head before moving backbone to CUDA.
-    teacher = AutoModelForCausalLM.from_pretrained(online_teacher_id, dtype=cdtype, low_cpu_mem_usage=True, device_map="cpu").eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
-    t_lm_sub = teacher.lm_head.weight.detach()[qwen_map_cpu].to(cdtype).contiguous().cuda()
-    if not getattr(teacher.config, "tie_word_embeddings", False):
-        teacher.lm_head = torch.nn.Identity()
-        gc.collect()
-    teacher.model.to("cuda")
+    if host_ram_bytes >= 28 * 1024**3:
+        # High-RAM host: stage on CPU first, slice compact lm_head (~0.2 GiB) and drop full 151K lm_head before moving backbone to CUDA.
+        teacher = AutoModelForCausalLM.from_pretrained(online_teacher_id, dtype=cdtype, low_cpu_mem_usage=True, device_map="cpu").eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        t_lm_sub = teacher.lm_head.weight.detach()[qwen_map_cpu].to(cdtype).contiguous().cuda()
+        if not getattr(teacher.config, "tie_word_embeddings", False):
+            teacher.lm_head = torch.nn.Identity()
+            gc.collect()
+        teacher.model.to("cuda")
+    else:
+        # Standard 12.7 GB host RAM: stream shards directly onto CUDA to avoid Linux host-RAM OOM-killer.
+        teacher = AutoModelForCausalLM.from_pretrained(online_teacher_id, dtype=cdtype, low_cpu_mem_usage=True, device_map="cuda").eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        t_lm_sub = teacher.lm_head.weight.detach()[qwen_map].to(cdtype).contiguous()
+        if not getattr(teacher.config, "tie_word_embeddings", False):
+            teacher.lm_head = torch.nn.Identity()
     torch.cuda.empty_cache()
 
     data = np.load(corpus_npy, mmap_mode="r")
@@ -2402,16 +2515,267 @@ def run_online_kl_distill(
             print(f"[{tag}] step {step:5d}/{steps} | ce={ce_disp:.3f} kl={kl_disp:.3f} z_mse={zm_disp:.4f} lr={lr:.2e} | {(now - t0) / 60:.1f}m", flush=True)
         if now - last_save >= save_every_sec:
             sd_save = {k: (v.detach().cpu().to(torch.bfloat16) if (save_bf16 and v.is_floating_point() and v.ndim >= 2) else v.detach().cpu()) for k, v in student.state_dict().items()}
-            torch.save({"student": sd_save, "step": step, "c_z_anchor": c_z_anchor, **({} if save_bf16 else {"opt": optimizer.state_dict()})}, resume_pt)
+            _atomic_torch_save({"student": sd_save, "step": step, "c_z_anchor": c_z_anchor, **({} if save_bf16 else {"opt": optimizer.state_dict()})}, resume_pt)
             last_save = now
 
     sd_out = {k: (v.detach().cpu().to(torch.bfloat16) if (save_bf16 and v.is_floating_point() and v.ndim >= 2) else v.detach().cpu()) for k, v in student.state_dict().items()}
-    torch.save({"student": sd_out, "c_z_anchor": c_z_anchor}, out_pt)
+    _atomic_torch_save({"student": sd_out, "c_z_anchor": c_z_anchor}, out_pt)
     resume_pt.unlink(missing_ok=True)
     del teacher, t_lm_sub, student, optimizer
-    gc.collect()
-    torch.cuda.empty_cache()
+    _clear_cuda_and_ipython_refs()
+    if shutil.disk_usage("/").free < 40 * 1024**3:
+        hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+        teacher_cache_dir = hf_hub / f"models--{online_teacher_id.replace('/', '--')}"
+        if teacher_cache_dir.exists():
+            shutil.rmtree(teacher_cache_dir, ignore_errors=True)
     return out_pt
+
+
+def neural_rerank_k_cap(top_k: int, is_5g: bool, is_2code: bool) -> int:
+    """Match `crates/tiger-core/src/decoder.rs::neural_rerank_k_cap`."""
+    if is_2code:
+        return int(top_k)
+    if is_5g:
+        return min(int(top_k), 5)
+    return min(int(top_k), 8)
+
+
+def _extract_row_dynamic_gates(
+    row: dict[str, Any],
+    cands: Sequence[dict[str, Any]],
+    bpe_tok: ByteLevelBpeTokenizer,
+    is_5g: bool,
+    is_2code: bool,
+) -> tuple[float, bool, list[bool]]:
+    """Mirror `decoder.rs` Stage-2 dynamic gates (`bo_gate`, `<4`-key cap, `unk_cjk`, `top0_isolated_2char_w`)."""
+    comm = row.get("committed_prefix", "") or ""
+    bo_mult = 0.0
+    if is_5g and len(cands) >= 2:
+        ord_val = row.get("top0_min_fg_order", cands[0].get("min_fg_order"))
+        if ord_val is not None:
+            bo_mult = float(max(0, 5 - min(int(ord_val), 5)))
+        elif row.get("bo_boost_mult") is not None:
+            bo_mult = max(0.0, float(row["bo_boost_mult"]))
+        elif isinstance(cands[0].get("spans"), list) and isinstance(cands[1].get("spans"), list):
+            sp0_list, sp1_list = cands[0]["spans"], cands[1]["spans"]
+            severe_bo = mild_bo = False
+            for sp in sp0_list:
+                h_depth = int(sp.get("hist_depth", 0))
+                r_start = int(sp.get("raw_start", 0))
+                is_bos_initial = (r_start == 0 and h_depth == 1)
+                if h_depth < 2 and not is_bos_initial:
+                    continue
+                shared = any(
+                    o.get("raw_start") == sp.get("raw_start")
+                    and o.get("raw_end") == sp.get("raw_end")
+                    and o.get("surface") == sp.get("surface")
+                    for o in sp1_list
+                )
+                if not shared and float(sp.get("matched_word_w", 0.0)) < 1.2:
+                    m_ord = int(sp.get("matched_order", 0))
+                    if is_bos_initial or m_ord <= 2:
+                        severe_bo = True
+                        break
+                    if h_depth >= 3 and m_ord == 3:
+                        mild_bo = True
+            bo_mult = 1.0 if severe_bo else (0.5 if mild_bo else 0.0)
+        elif row.get("severe_bo"):
+            bo_mult = 1.0
+        elif row.get("mild_bo"):
+            bo_mult = 0.5
+
+    raw_inp = row.get("raw_input") if row.get("raw_input") is not None else row.get("keystrokes", "")
+    raw_len = len(str(raw_inp).strip())
+    if isinstance(cands[0].get("spans"), list):
+        sp0 = cands[0]["spans"]
+        is_single_short = len(sp0) == 1 and int(sp0[0].get("raw_end", 99)) < 4
+    elif isinstance(cands[0].get("span_kinds"), list):
+        is_single_short = len(cands[0]["span_kinds"]) == 1 and (0 < raw_len < 4)
+    else:
+        is_single_short = 0 < raw_len < 4
+    short_key_cap = (not is_2code) and is_5g and (not comm) and is_single_short
+
+    w0_iso2: float | None = None
+    if is_5g and not comm:
+        if row.get("top0_isolated_2char_w") is not None:
+            w0_cand = float(row["top0_isolated_2char_w"])
+            if w0_cand >= 0.72:
+                w0_iso2 = w0_cand
+        elif isinstance(cands[0].get("spans"), list):
+            sp0 = cands[0]["spans"]
+            if len(sp0) == 2 and int(sp0[1].get("raw_end", 0)) == 4 and all(s.get("locked_rank") is None for s in sp0):
+                w0_cand = float(sp0[1].get("matched_word_w", 0.0))
+                if w0_cand >= 0.72:
+                    w0_iso2 = w0_cand
+
+    top0_text = str(cands[0].get("text", ""))
+    top0_unk_chars = {ch for ch in top0_text if is_cjk_cp(ord(ch)) and ord(ch) not in bpe_tok.known_single_cjk}
+    extra_blocked = [False] * len(cands)
+    for ci_idx in range(1, len(cands)):
+        c = cands[ci_idx]
+        txt = str(c.get("text", ""))
+        unk_b = bpe_tok.contains_unk_cjk(txt) if not top0_unk_chars else (not top0_unk_chars.issubset(set(txt)))
+        iso2_b = False
+        if w0_iso2 is not None:
+            wi = c.get("last_matched_word_w", c.get("matched_word_w"))
+            if wi is None and isinstance(c.get("spans"), list) and c["spans"]:
+                wi = c["spans"][-1].get("matched_word_w", 0.0)
+            iso2_b = float(wi if wi is not None else 0.0) <= (w0_iso2 + 0.10)
+        extra_blocked[ci_idx] = unk_b or iso2_b
+
+    return bo_mult, short_key_cap, extra_blocked
+
+
+def _score_nbest_rows_to_arrays(
+    student,
+    bpe_tok: ByteLevelBpeTokenizer,
+    raw_rows: Sequence[tuple[int, dict[str, Any]]],
+    top_k: int,
+    max_gate_needed: float,
+    pre_max_cand_gap: float,
+    is_5g: bool,
+    is_2code: bool,
+    use_exact_z: bool,
+    qat: bool,
+    use_qat_snapshot: bool = False,
+    resolved_bo: float = 0.0,
+    prefer_pure_lm1: bool = False,
+) -> dict[str, Any]:
+    """Shared length-sorted, OOM-safe batched N-best scorer for both `TGRNN02` and `TGRNN03` calibration."""
+    import torch
+
+    tok_cjk_counts = [count_cjk_chars_in_token(b) for b in bpe_tok.vocab_bytes]
+    eff_bo_gate = (1.25 if (is_2code and resolved_bo == 0.0) else resolved_bo) if is_5g else 0.0
+    rows, domain_ids, bo_mults, short_caps, uniq_map, uniq_list = [], [], [], [], {}, []
+    for dom_id, r in raw_rows:
+        cands = r.get("candidates", [])[:top_k]
+        if not cands:
+            continue
+        comm = r.get("committed_prefix", "") or ""
+        exp_alts = parse_expected_alts(r.get("expected", []))
+        top0_s1 = float(cands[0]["total_score"])
+        bo_mult, short_cap, extra_blk = _extract_row_dynamic_gates(r, cands, bpe_tok, is_5g=is_5g, is_2code=is_2code)
+        row_gate_ceil = max_gate_needed + eff_bo_gate * bo_mult
+        if short_cap:
+            row_gate_ceil = min(row_gate_ceil, 1.2)
+        need_score_row = (
+            len(cands) >= 2
+            and not bool(cands[0].get("has_incomplete_tail", False))
+            and (top0_s1 - float(cands[1]["total_score"])) < row_gate_ceil
+        )
+        c_items = []
+        for ci_idx, c in enumerate(cands):
+            txt, ne, s1_val = c["text"], not bool(c.get("has_incomplete_tail", False)), float(c["total_score"])
+            if need_score_row and (ci_idx == 0 or (ne and not extra_blk[ci_idx] and (top0_s1 - s1_val) <= pre_max_cand_gap)):
+                fseq, clen, hempty = bpe_tok.frame_sequence(comm, txt, max_seq_len=64, include_eos=ne)
+                uk = (comm, normalize_bpe_text(txt), ne, len(fseq))
+                has_eos = ne and len(fseq) >= 2 and fseq[-1] == bpe_tok.eos_id
+                if uk not in uniq_map:
+                    uniq_map[uk] = len(uniq_list)
+                    uniq_list.append((fseq, clen, has_eos))
+                uid = uniq_map[uk]
+                bpe_len = max(0, len(fseq) - clen - int(has_eos))
+                first_cjk = tok_cjk_counts[fseq[clen]] if (clen < len(fseq)) else 1
+            else:
+                uid, hempty, bpe_len, first_cjk = -1, not bool(comm), 0, 1
+            lm1_val = float(c.get("pure_lm1_score", c.get("lm_score", 0.0))) if prefer_pure_lm1 else float(c.get("lm_score", 0.0))
+            c_items.append({
+                "uid": uid, "hist_empty": hempty, "s1_total": s1_val, "lm1": lm1_val,
+                "len_units": float(bpe_len), "first_cjk": float(first_cjk),
+                "is_gold": strip_spaces(txt) in exp_alts,
+                "has_incomplete_tail": bool(c.get("has_incomplete_tail", False)),
+                "jx_locked": ci_idx >= 1 and is_unlocked_jx_ni_nin_flip(cands[0], c),
+                "extra_blocked": extra_blk[ci_idx],
+            })
+        rows.append(c_items)
+        domain_ids.append(dom_id)
+        bo_mults.append(bo_mult)
+        short_caps.append(short_cap)
+
+    m_uniq = len(uniq_list)
+    first_lp = np.zeros(m_uniq, dtype=np.float64)
+    rest_ll = np.zeros(m_uniq, dtype=np.float64)
+    eos_lp = np.zeros(m_uniq, dtype=np.float64)
+    order = sorted(range(m_uniq), key=lambda idx: len(uniq_list[idx][0]))
+    device = next(student.parameters()).device
+    if device.type == "cuda":
+        bs = ((64 if is_t4_or_low_vram() else 128) if use_exact_z else 256)
+        cdtype = get_compute_dtype() if use_exact_z else torch.float32
+    else:
+        bs, cdtype = 32, torch.float32
+
+    ctx_mgr = student.eval_quantized_snapshot() if (qat and use_qat_snapshot) else contextlib.nullcontext()
+    forward_qat = qat and (not use_qat_snapshot)
+    with ctx_mgr, torch.inference_mode():
+        pos = 0
+        step = bs
+        while pos < m_uniq:
+            sub_idx = order[pos : pos + step]
+            try:
+                max_l = max(2, max((len(uniq_list[i][0]) for i in sub_idx), default=2))
+                ids_t = torch.full((len(sub_idx), max_l), PAD_ID, dtype=torch.long, device=device)
+                amask = torch.zeros((len(sub_idx), max_l - 1), dtype=torch.bool, device=device)
+                for bi, u_i in enumerate(sub_idx):
+                    sq, clen, _ = uniq_list[u_i]
+                    if len(sq) >= 2 and clen > 0:
+                        ids_t[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
+                        amask[bi, clen - 1 : len(sq) - 1] = True
+                step_lps = (
+                    student.exact_z_active_logprobs(ids_t[:, :-1], ids_t[:, 1:], amask, qat=forward_qat, compute_dtype=cdtype, row_chunk=512)
+                    if use_exact_z else student.snlm_step_logprobs(ids_t[:, :-1], ids_t[:, 1:], qat=forward_qat, compute_dtype=torch.float32)
+                ).cpu().numpy()
+                for bi, u_i in enumerate(sub_idx):
+                    sq, clen, has_eos = uniq_list[u_i]
+                    if len(sq) >= 2 and clen > 0:
+                        lps = step_lps[bi, clen - 1 : len(sq) - 1]
+                        core = lps[:-1] if (has_eos and len(lps) >= 1) else lps
+                        if has_eos and len(lps) >= 1:
+                            eos_lp[u_i] = float(lps[-1])
+                        if len(core) >= 1:
+                            first_lp[u_i], rest_ll[u_i] = float(core[0]), float(np.sum(core[1:]))
+                pos += len(sub_idx)
+            except torch.cuda.OutOfMemoryError:
+                sys.last_traceback = None
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if step == 1:
+                    raise
+                step = max(1, step // 2)
+
+    n_rows, max_c = len(rows), max((len(r) for r in rows), default=1)
+    s1_tot = np.full((n_rows, max_c), -1e9, dtype=np.float64)
+    lm1_arr = np.zeros((n_rows, max_c), dtype=np.float64)
+    len_arr = np.zeros((n_rows, max_c), dtype=np.float64)
+    f_lp_arr = np.zeros((n_rows, max_c), dtype=np.float64)
+    r_ll_arr = np.zeros((n_rows, max_c), dtype=np.float64)
+    e_lp_arr = np.zeros((n_rows, max_c), dtype=np.float64)
+    fcjk_arr = np.ones((n_rows, max_c), dtype=np.float64)
+    hempty_arr, gold_arr, valid_arr, tail_arr, jx_arr, extra_blk_arr = (
+        np.zeros((n_rows, max_c), dtype=np.bool_) for _ in range(6)
+    )
+
+    for ri, c_items in enumerate(rows):
+        for ci_idx, ci in enumerate(c_items):
+            uid = ci["uid"]
+            s1_tot[ri, ci_idx], lm1_arr[ri, ci_idx] = ci["s1_total"], ci["lm1"]
+            len_arr[ri, ci_idx], fcjk_arr[ri, ci_idx] = ci["len_units"], ci["first_cjk"]
+            if uid >= 0:
+                f_lp_arr[ri, ci_idx], r_ll_arr[ri, ci_idx], e_lp_arr[ri, ci_idx] = first_lp[uid], rest_ll[uid], eos_lp[uid]
+            hempty_arr[ri, ci_idx], gold_arr[ri, ci_idx], valid_arr[ri, ci_idx] = ci["hist_empty"], ci["is_gold"], True
+            tail_arr[ri, ci_idx], jx_arr[ri, ci_idx], extra_blk_arr[ri, ci_idx] = (
+                ci["has_incomplete_tail"], ci["jx_locked"], ci["extra_blocked"],
+            )
+
+    return {
+        "s1_tot": s1_tot, "lm1_arr": lm1_arr, "len_arr": len_arr,
+        "f_lp_arr": f_lp_arr, "r_ll_arr": r_ll_arr, "e_lp_arr": e_lp_arr,
+        "fcjk_arr": fcjk_arr, "hempty_arr": hempty_arr, "gold_arr": gold_arr,
+        "valid_arr": valid_arr, "tail_arr": tail_arr, "jx_arr": jx_arr,
+        "extra_blocked": extra_blk_arr,
+        "bo_mult": np.array(bo_mults, dtype=np.float64),
+        "short_key_cap": np.array(short_caps, dtype=np.bool_),
+        "domain_ids": np.array(domain_ids, dtype=np.int32),
+    }
 
 
 def eval_and_calibrate_tgrnn02(
@@ -2419,84 +2783,25 @@ def eval_and_calibrate_tgrnn02(
     is_5g: bool = True, is_2code: bool = False, fixed_bos_scale: float | None = None,
     use_exact_z: bool = False, qat: bool = True, bo_gate: float | None = None,
 ) -> tuple[dict[str, float], int, int, int, int]:
-    import torch
-
     max_gate_needed = (7.0 if is_2code else 4.5) if use_exact_z else (3.8 if is_2code else 3.2)
     pre_max_cand_gap = 10.5 if is_2code else 5.5
-    rows, uniq_map, uniq_list = [], {}, []
+    raw_rows: list[tuple[int, dict[str, Any]]] = []
     with open_maybe_gz(nbest_path) as f:
         for line in f:
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            cands = r.get("candidates", [])[:top_k]
-            if not cands:
-                continue
-            comm, exp_alts, top0_s1 = (r.get("committed_prefix", "") or ""), parse_expected_alts(r.get("expected", [])), float(cands[0]["total_score"])
-            need_score_row = len(cands) >= 2 and not bool(cands[0].get("has_incomplete_tail", False)) and (top0_s1 - float(cands[1]["total_score"])) < max_gate_needed
-            c_items = []
-            for ci_idx, c in enumerate(cands):
-                txt, ne, s1_val = c["text"], not bool(c.get("has_incomplete_tail", False)), float(c["total_score"])
-                if need_score_row and (ci_idx == 0 or (ne and (top0_s1 - s1_val) <= pre_max_cand_gap)):
-                    fseq, clen, hempty = bpe_tok.frame_sequence(comm, txt, max_seq_len=64, include_eos=ne)
-                    uk, has_eos = (comm, normalize_bpe_text(txt), ne, len(fseq)), (ne and len(fseq) >= 2 and fseq[-1] == EOS_ID)
-                    if uk not in uniq_map:
-                        uniq_map[uk] = len(uniq_list)
-                        uniq_list.append((fseq, clen, has_eos))
-                    uid, bpe_len = uniq_map[uk], max(0, len(fseq) - clen - int(has_eos))
-                else:
-                    uid, hempty, bpe_len = -1, not bool(comm), 0
-                c_items.append({
-                    "uid": uid, "hist_empty": hempty, "s1_total": s1_val, "lm1": float(c.get("lm_score", 0.0)),
-                    "len_units": float(bpe_len), "is_gold": strip_spaces(txt) in exp_alts,
-                    "has_incomplete_tail": bool(c.get("has_incomplete_tail", False)),
-                    "jx_locked": ci_idx >= 1 and is_unlocked_jx_ni_nin_flip(cands[0], c),
-                })
-            rows.append(c_items)
-
-    m_uniq = len(uniq_list)
-    first_lp, rest_ll, eos_lp = np.zeros(m_uniq, dtype=np.float64), np.zeros(m_uniq, dtype=np.float64), np.zeros(m_uniq, dtype=np.float64)
-    order = sorted(range(m_uniq), key=lambda idx: len(uniq_list[idx][0]))
-    bs, cdtype = ((64 if is_t4_or_low_vram() else 128) if use_exact_z else 256), (get_compute_dtype() if use_exact_z else torch.float32)
-
-    with (student.eval_quantized_snapshot() if qat else contextlib.nullcontext()), torch.inference_mode():
-        for off in range(0, m_uniq, bs):
-            sub_idx = order[off : off + bs]
-            max_l = max(2, max((len(uniq_list[i][0]) for i in sub_idx), default=2))
-            ids_t = torch.full((len(sub_idx), max_l), PAD_ID, dtype=torch.long, device="cuda")
-            amask = torch.zeros((len(sub_idx), max_l - 1), dtype=torch.bool, device="cuda")
-            for bi, u_i in enumerate(sub_idx):
-                sq, clen, _ = uniq_list[u_i]
-                if len(sq) >= 2 and clen > 0:
-                    ids_t[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
-                    amask[bi, clen - 1 : len(sq) - 1] = True
-            step_lps = (
-                student.exact_z_active_logprobs(ids_t[:, :-1], ids_t[:, 1:], amask, qat=False, compute_dtype=cdtype, row_chunk=512)
-                if use_exact_z else student.snlm_step_logprobs(ids_t[:, :-1], ids_t[:, 1:], qat=False, compute_dtype=torch.float32)
-            ).cpu().numpy()
-            for bi, u_i in enumerate(sub_idx):
-                sq, clen, has_eos = uniq_list[u_i]
-                if len(sq) >= 2 and clen > 0:
-                    lps = step_lps[bi, clen - 1 : len(sq) - 1]
-                    core = lps[:-1] if (has_eos and len(lps) >= 1) else lps
-                    if has_eos and len(lps) >= 1:
-                        eos_lp[u_i] = float(lps[-1])
-                    if len(core) >= 1:
-                        first_lp[u_i], rest_ll[u_i] = float(core[0]), float(np.sum(core[1:]))
-
-    n_rows, max_c = len(rows), max((len(r) for r in rows), default=1)
-    s1_tot = np.full((n_rows, max_c), -1e9, dtype=np.float64)
-    lm1_arr, len_arr = np.zeros((n_rows, max_c), dtype=np.float64), np.zeros((n_rows, max_c), dtype=np.float64)
-    f_lp_arr, r_ll_arr, e_lp_arr = np.zeros((n_rows, max_c), dtype=np.float64), np.zeros((n_rows, max_c), dtype=np.float64), np.zeros((n_rows, max_c), dtype=np.float64)
-    hempty_arr, gold_arr, valid_arr, tail_arr, jx_arr = (np.zeros((n_rows, max_c), dtype=np.bool_) for _ in range(5))
-
-    for ri, c_items in enumerate(rows):
-        for ci_idx, ci in enumerate(c_items):
-            uid = ci["uid"]
-            s1_tot[ri, ci_idx], lm1_arr[ri, ci_idx], len_arr[ri, ci_idx] = ci["s1_total"], ci["lm1"], ci["len_units"]
-            if uid >= 0:
-                f_lp_arr[ri, ci_idx], r_ll_arr[ri, ci_idx], e_lp_arr[ri, ci_idx] = first_lp[uid], rest_ll[uid], eos_lp[uid]
-            hempty_arr[ri, ci_idx], gold_arr[ri, ci_idx], valid_arr[ri, ci_idx], tail_arr[ri, ci_idx], jx_arr[ri, ci_idx] = ci["hist_empty"], ci["is_gold"], True, ci["has_incomplete_tail"], ci["jx_locked"]
+            if line.strip():
+                raw_rows.append((0, json.loads(line)))
+    resolved_bo = float(bo_gate if bo_gate is not None else (1.40 if (use_exact_z and is_2code) else (1.10 if is_5g else 0.0)))
+    arrs = _score_nbest_rows_to_arrays(
+        student, bpe_tok, raw_rows, top_k=top_k, max_gate_needed=max_gate_needed, pre_max_cand_gap=pre_max_cand_gap,
+        is_5g=is_5g, is_2code=is_2code, use_exact_z=use_exact_z, qat=qat, use_qat_snapshot=True,
+        resolved_bo=resolved_bo, prefer_pure_lm1=False,
+    )
+    s1_tot, lm1_arr, len_arr = arrs["s1_tot"], arrs["lm1_arr"], arrs["len_arr"]
+    f_lp_arr, r_ll_arr, e_lp_arr = arrs["f_lp_arr"], arrs["r_ll_arr"], arrs["e_lp_arr"]
+    hempty_arr, gold_arr, valid_arr, tail_arr, jx_arr = (
+        arrs["hempty_arr"], arrs["gold_arr"], arrs["valid_arr"], arrs["tail_arr"], arrs["jx_arr"],
+    )
+    n_rows, max_c = s1_tot.shape
 
     s1_chan_seg = s1_tot - lm1_arr
     s1_drop = s1_tot[:, :1] - s1_tot
@@ -2521,7 +2826,6 @@ def eval_and_calibrate_tgrnn02(
 
     best_key, best_cfg, best_rescues, best_regs = (-1, -1e18), {}, 0, 0
     row_idx_arr, gate_masks = np.arange(n_rows), [(gt, can_rerank & (s1_gap < gt)) for gt in gates]
-    resolved_bo = float(bo_gate if bo_gate is not None else (1.40 if (use_exact_z and is_2code) else (1.10 if is_5g else 0.0)))
 
     for bsc in bos_scales:
         cll = np.where(hempty_arr, bsc, 1.0) * f_lp_arr + r_ll_arr + e_lp_arr
@@ -2621,18 +2925,44 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
     bo_gate: float | None = None,
     n_folds: int = 5,
     seed: int = 2026,
+    bo_mult: Any | None = None,
+    short_key_cap: Any | None = None,
+    extra_blocked: Any | None = None,
+    top_k_rerank: int | None = None,
 ) -> dict[str, Any]:
-    """Stratified 5-fold CV calibrator for `TGRNN03` (`beta_seg=1.0`, `char_gamma=0.0`, `alpha in [0.15..0.96]`)."""
-    n_rows, max_c = s1_tot.shape
+    """Stratified 5-fold CV calibrator for `TGRNN03` (`beta_seg=1.0`, `char_gamma=0.0`, exact `decoder.rs` gating & OOF export)."""
+    n_rows, raw_max_c = s1_tot.shape
     assert n_rows >= 1
+    k_cap = neural_rerank_k_cap(raw_max_c if top_k_rerank is None else min(raw_max_c, int(top_k_rerank)), is_5g=is_5g, is_2code=is_2code)
+    k_cap = max(1, min(raw_max_c, k_cap))
+
+    s1_tot = np.asarray(s1_tot[:, :k_cap], dtype=np.float64)
+    lm1_arr = np.asarray(lm1_arr[:, :k_cap], dtype=np.float64)
+    f_lp_arr = np.asarray(f_lp_arr[:, :k_cap], dtype=np.float64)
+    r_ll_arr = np.asarray(r_ll_arr[:, :k_cap], dtype=np.float64)
+    e_lp_arr = np.asarray(e_lp_arr[:, :k_cap], dtype=np.float64)
+    first_cjk_chars_arr = np.asarray(first_cjk_chars_arr[:, :k_cap], dtype=np.float64)
+    hempty_arr = np.asarray(hempty_arr[:, :k_cap], dtype=np.bool_)
+    gold_arr = np.asarray(gold_arr[:, :k_cap], dtype=np.bool_)
+    valid_arr = np.asarray(valid_arr[:, :k_cap], dtype=np.bool_)
+    tail_arr = np.asarray(tail_arr[:, :k_cap], dtype=np.bool_)
+    jx_arr = np.asarray(jx_arr[:, :k_cap], dtype=np.bool_)
+    extra_blk = (
+        np.zeros((n_rows, k_cap), dtype=np.bool_)
+        if extra_blocked is None
+        else np.asarray(extra_blocked[:, :k_cap], dtype=np.bool_)
+    )
+    bo_mult_arr = np.zeros(n_rows, dtype=np.float64) if bo_mult is None else np.maximum(0.0, np.asarray(bo_mult, dtype=np.float64))
+    short_cap_arr = np.zeros(n_rows, dtype=np.bool_) if short_key_cap is None else np.asarray(short_key_cap, dtype=np.bool_)
     dom = np.zeros(n_rows, dtype=np.int32) if domain_ids is None else np.asarray(domain_ids, dtype=np.int32)
+
     s1_chan_seg = s1_tot - lm1_arr
     s1_drop = s1_tot[:, :1] - s1_tot
-    base_elig = valid_arr & (~tail_arr) & (~jx_arr)
-    s1_gap = np.where(valid_arr[:, 1], s1_tot[:, 0] - s1_tot[:, 1], 1e9) if max_c >= 2 else np.full(n_rows, 1e9)
+    base_elig = valid_arr & (~tail_arr) & (~jx_arr) & (~extra_blk)
+    s1_gap = np.where(valid_arr[:, 1], s1_tot[:, 0] - s1_tot[:, 1], 1e9) if k_cap >= 2 else np.full(n_rows, 1e9)
     can_rerank = (valid_arr.sum(axis=1) >= 2) & (~tail_arr[:, 0])
     s1_gold = gold_arr[:, 0]
-    has_c1 = valid_arr[:, 1] if max_c >= 2 else np.zeros(n_rows, dtype=np.bool_)
+    has_c1 = valid_arr[:, 1] if k_cap >= 2 else np.zeros(n_rows, dtype=np.bool_)
     s1_margin_loss = np.where(
         s1_gold,
         np.where(has_c1, np.log1p(np.exp(np.clip(-s1_gap, -20.0, 20.0))), 0.0),
@@ -2655,6 +2985,8 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
     for fi in range(k_folds):
         fold_masks_f[fi, fold_ids == fi] = 1.0
     fold_masks_t = fold_masks_f.T  # (N, F)
+    fold_sizes = np.maximum(1.0, fold_masks_f.sum(axis=1))
+    tr_sizes = np.maximum(1.0, float(n_rows) - fold_sizes)
 
     alphas = [0.15, 0.20, 0.25, 0.30, 0.36, 0.42, 0.50, 0.58, 0.66, 0.75, 0.84, 0.96]
     lambdas = [0.0, 0.08, 0.15, 0.22, 0.30, 0.40]
@@ -2668,15 +3000,23 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
         bos_scales = [0.75, 0.85, 1.0]
 
     resolved_bo = float(bo_gate if bo_gate is not None else (1.40 if (is_5g and is_2code) else (1.10 if is_5g else 0.0)))
-    gate_masks_arr = np.stack([can_rerank & (s1_gap < gt) for gt in gates], axis=0)  # (G, N)
-    row_idx_arr = np.arange(n_rows)
-    safe_chars = np.maximum(1.0, first_cjk_chars_arr.astype(np.float64))
+    eff_bo_gate = (1.25 if (is_2code and resolved_bo == 0.0) else resolved_bo) if is_5g else 0.0
+    row_bo_boost = eff_bo_gate * bo_mult_arr
+    eff_gate_list = []
+    for gt in gates:
+        eg = gt + row_bo_boost
+        if np.any(short_cap_arr):
+            eg = np.where(short_cap_arr, np.minimum(eg, 1.2), eg)
+        eff_gate_list.append(can_rerank & (s1_gap < eg))
+    gate_masks_arr = np.stack(eff_gate_list, axis=0)  # (G, N)
 
-    fold_best_key: list[tuple[float, float]] = [(-1.0, -1e18)] * k_folds
-    fold_best_val: list[tuple[int, int, int, dict[str, float]]] = [(0, 0, 0, {})] * k_folds
-    best_full_key: tuple[int, float] = (-1, -1e18)
-    best_cfg: dict[str, float] = {}
-    best_full_res, best_full_regs = 0, 0
+    row_idx_arr = np.arange(n_rows)
+    safe_chars = np.maximum(1.0, first_cjk_chars_arr)
+    alpha_prior = 0.45 if is_2code else 0.30
+    lambda_prior = 0.15
+
+    fold_best_key: list[tuple[int, int, float, float, float]] = [(-1, -10**9, -1e18, -1e18, -1e18)] * k_folds
+    fold_best: list[dict[str, Any]] = [{} for _ in range(k_folds)]
 
     for bsc in bos_scales:
         eff_bsc = np.where(hempty_arr, 1.0 - (1.0 - bsc) / safe_chars, 1.0)
@@ -2684,6 +3024,7 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
         for lam in lambdas:
             oml = 1.0 - lam
             base_lm = s1_chan_seg + oml * lm1_arr
+            lam_pen = ((lam - lambda_prior) / 0.25) ** 2
             for alp in alphas:
                 cand_gap = stage2_max_cand_gap(is_5g, is_2code, alp, lam)
                 elig = base_elig & (s1_drop <= cand_gap)
@@ -2691,7 +3032,10 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
                 has_rival = elig.sum(axis=1) >= 2
                 active_g = gate_masks_arr & has_rival[None, :]  # (G, N)
                 oml_alp_cll = base_lm + (oml * alp) * cll
+                alp_pen = ((alp - alpha_prior) / 0.50) ** 2
                 for ew in eos_ws:
+                    reg_prior = alp_pen + lam_pen + 0.25 * (ew ** 2)
+                    reg_prior_r = round(reg_prior, 6)
                     f_mat = np.where(elig, oml_alp_cll + ew * e_lp_arr, -1e18)
                     rr_gold = gold_arr[row_idx_arr, np.argmax(f_mat, axis=1)]
                     gold_f = np.max(np.where(elig & gold_arr, f_mat, -1e18), axis=1)
@@ -2717,52 +3061,82 @@ def calibrate_tgrnn03_5fold_cv_from_arrays(
                     tot_reg_g = reg_gf.sum(axis=1)
                     tot_loss_g = loss_gf.sum(axis=1)
 
+                    # Vectorized leave-one-fold-out training-fold std across the remaining (k_folds - 1) folds.
+                    sum_h2_g = (hits_gf ** 2).sum(axis=1, keepdims=True)
+                    tr_h_gf = tot_hits_g[:, None] - hits_gf
+                    tr_mean_gf = tr_h_gf / float(k_folds - 1)
+                    tr_std_gf = np.sqrt(np.maximum(0.0, (sum_h2_g - hits_gf ** 2) / float(k_folds - 1) - tr_mean_gf ** 2))
+                    val_std_g = np.std(hits_gf, axis=1)
+
                     for gi, gt in enumerate(gates):
-                        th = int(round(tot_hits_g[gi]))
-                        treg = int(round(tot_reg_g[gi]))
-                        tres = int(round(tot_res_g[gi]))
-                        tloss = float(tot_loss_g[gi])
-                        fold_std = float(np.std(hits_gf[gi]))
-                        full_key = (th, -0.25 * treg - tloss - 0.15 * fold_std)
-                        if full_key > best_full_key:
-                            best_full_key = full_key
-                            best_full_res, best_full_regs = tres, treg
-                            best_cfg = {
-                                "alpha": alp, "lambda_s1": lam, "eos_w": ew, "char_gamma": 0.0,
-                                "gate_tau": gt, "bos_scale": bsc, "bo_gate": resolved_bo,
-                            }
                         for fi in range(k_folds):
-                            tr_h = float(tot_hits_g[gi] - hits_gf[gi, fi])
-                            tr_reg = float(tot_reg_g[gi] - reg_gf[gi, fi])
-                            tr_loss = float(tot_loss_g[gi] - loss_gf[gi, fi])
-                            tr_key = (tr_h, -0.25 * tr_reg - tr_loss)
+                            tr_h = int(round(tr_h_gf[gi, fi]))
+                            tr_reg = int(round(tot_reg_g[gi] - reg_gf[gi, fi]))
+                            tr_mean_loss = float(tot_loss_g[gi] - loss_gf[gi, fi]) / float(tr_sizes[fi])
+                            tr_key = (tr_h, -tr_reg, -round(float(tr_std_gf[gi, fi]), 6), -reg_prior_r, -tr_mean_loss)
                             if tr_key > fold_best_key[fi]:
                                 fold_best_key[fi] = tr_key
-                                fold_best_val[fi] = (
-                                    int(round(hits_gf[gi, fi])),
-                                    int(round(res_gf[gi, fi])),
-                                    int(round(reg_gf[gi, fi])),
-                                    {
+                                fold_best[fi] = {
+                                    "oof_hits": int(round(hits_gf[gi, fi])),
+                                    "oof_rescues": int(round(res_gf[gi, fi])),
+                                    "oof_regs": int(round(reg_gf[gi, fi])),
+                                    "val_hits_sum": int(round(tot_hits_g[gi])),
+                                    "val_rescues_sum": int(round(tot_res_g[gi])),
+                                    "val_regs_sum": int(round(tot_reg_g[gi])),
+                                    "fold_std": float(val_std_g[gi]),
+                                    "reg_prior": float(reg_prior),
+                                    "mean_margin_loss": float(tot_loss_g[gi]) / float(n_rows),
+                                    "params": {
                                         "alpha": alp, "lambda_s1": lam, "eos_w": ew, "char_gamma": 0.0,
                                         "gate_tau": gt, "bos_scale": bsc, "bo_gate": resolved_bo,
                                     },
-                                )
+                                }
 
-    oof_hits = sum(x[0] for x in fold_best_val)
-    oof_rescues = sum(x[1] for x in fold_best_val)
-    oof_regs = sum(x[2] for x in fold_best_val)
+    # Export strictly from CV fold-winning candidates (never an in-sample argmax that did not win OOF validation),
+    # maximizing exact 5-fold validation hits sum_{f=0}^{k-1} hits(val_fold_f, theta) with strict tie-breaking.
+    uniq_cv_cands: dict[tuple[float, ...], dict[str, Any]] = {}
+    fold_win_counts: dict[tuple[float, ...], int] = {}
+    for fb in fold_best:
+        p = fb["params"]
+        pkey = (p["alpha"], p["lambda_s1"], p["eos_w"], p["gate_tau"], p["bos_scale"], p["bo_gate"])
+        fold_win_counts[pkey] = fold_win_counts.get(pkey, 0) + 1
+        uniq_cv_cands.setdefault(pkey, fb)
+
+    best_pkey, best_entry = max(
+        uniq_cv_cands.items(),
+        key=lambda kv: (
+            kv[1]["val_hits_sum"],
+            -kv[1]["val_regs_sum"],
+            -round(kv[1]["fold_std"], 6),
+            -round(kv[1]["reg_prior"], 6),
+            -kv[1]["mean_margin_loss"],
+        ),
+    )
+
+    oof_hits = sum(x["oof_hits"] for x in fold_best)
+    oof_rescues = sum(x["oof_rescues"] for x in fold_best)
+    oof_regs = sum(x["oof_regs"] for x in fold_best)
     return {
-        "params": best_cfg,
+        "params": best_entry["params"],
         "cv_oof_hits": oof_hits,
         "cv_oof_rescues": oof_rescues,
         "cv_oof_regs": oof_regs,
-        "full_hits": best_full_key[0],
-        "full_rescues": best_full_res,
-        "full_regs": best_full_regs,
+        "selected_cv_hits": best_entry["val_hits_sum"],
+        "selected_cv_rescues": best_entry["val_rescues_sum"],
+        "selected_cv_regs": best_entry["val_regs_sum"],
+        "selected_cv_fold_std": round(best_entry["fold_std"], 6),
+        "selected_fold_wins": fold_win_counts[best_pkey],
+        "full_hits": best_entry["val_hits_sum"],
+        "full_rescues": best_entry["val_rescues_sum"],
+        "full_regs": best_entry["val_regs_sum"],
         "total": n_rows,
         "n_folds": k_folds,
-        "fold_params": [x[3] for x in fold_best_val],
+        "top_k_cap": k_cap,
+        "fold_params": [x["params"] for x in fold_best],
     }
+
+
+_cv5_grid_calibrate_regime = calibrate_tgrnn03_5fold_cv_from_arrays
 
 
 def eval_and_calibrate_tgrnn03_cv(
@@ -2780,11 +3154,11 @@ def eval_and_calibrate_tgrnn03_cv(
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Score `chime_dev` + held-out multi-domain validation lattices and run 5-fold CV calibration for `TGRNN03`."""
-    import torch
-
+    eff_top_k = neural_rerank_k_cap(top_k, is_5g=is_5g, is_2code=is_2code)
     max_gate_needed = 7.0 if is_2code else 4.5
     pre_max_cand_gap = 10.5 if is_2code else 5.5
-    tok_cjk_counts = [count_cjk_chars_in_token(b) for b in bpe_tok.vocab_bytes]
+    resolved_bo = float(bo_gate if bo_gate is not None else (1.40 if (is_5g and is_2code) else (1.10 if is_5g else 0.0)))
+
     raw_rows: list[tuple[int, dict[str, Any]]] = []
     for p in nbest_paths:
         if not p.exists():
@@ -2798,96 +3172,19 @@ def eval_and_calibrate_tgrnn03_cv(
             raw_rows.append((1, r))
     assert raw_rows, f"No calibration rows found in {nbest_paths}"
 
-    rows, domain_ids, uniq_map, uniq_list = [], [], {}, []
-    for dom_id, r in raw_rows:
-        cands = r.get("candidates", [])[:top_k]
-        if not cands:
-            continue
-        comm = r.get("committed_prefix", "") or ""
-        exp_alts = parse_expected_alts(r.get("expected", []))
-        top0_s1 = float(cands[0]["total_score"])
-        need_score_row = len(cands) >= 2 and not bool(cands[0].get("has_incomplete_tail", False)) and (top0_s1 - float(cands[1]["total_score"])) < max_gate_needed
-        c_items = []
-        for ci_idx, c in enumerate(cands):
-            txt, ne, s1_val = c["text"], not bool(c.get("has_incomplete_tail", False)), float(c["total_score"])
-            if need_score_row and (ci_idx == 0 or (ne and (top0_s1 - s1_val) <= pre_max_cand_gap)):
-                fseq, clen, hempty = bpe_tok.frame_sequence(comm, txt, max_seq_len=64, include_eos=ne)
-                uk = (comm, normalize_bpe_text(txt), ne, len(fseq))
-                has_eos = ne and len(fseq) >= 2 and fseq[-1] == bpe_tok.eos_id
-                if uk not in uniq_map:
-                    uniq_map[uk] = len(uniq_list)
-                    uniq_list.append((fseq, clen, has_eos))
-                uid = uniq_map[uk]
-                first_cjk = tok_cjk_counts[fseq[clen]] if (clen < len(fseq)) else 1
-            else:
-                uid, hempty, first_cjk = -1, not bool(comm), 1
-            c_items.append({
-                "uid": uid, "hist_empty": hempty, "s1_total": s1_val, "lm1": float(c.get("lm_score", 0.0)),
-                "first_cjk": float(first_cjk), "is_gold": strip_spaces(txt) in exp_alts,
-                "has_incomplete_tail": bool(c.get("has_incomplete_tail", False)),
-                "jx_locked": ci_idx >= 1 and is_unlocked_jx_ni_nin_flip(cands[0], c),
-            })
-        rows.append(c_items)
-        domain_ids.append(dom_id)
-
-    m_uniq = len(uniq_list)
-    first_lp = np.zeros(m_uniq, dtype=np.float64)
-    rest_ll = np.zeros(m_uniq, dtype=np.float64)
-    eos_lp = np.zeros(m_uniq, dtype=np.float64)
-    order = sorted(range(m_uniq), key=lambda idx: len(uniq_list[idx][0]))
-    device = next(student.parameters()).device
-    bs = (64 if is_t4_or_low_vram() else 128) if device.type == "cuda" else 32
-    cdtype = get_compute_dtype() if device.type == "cuda" else torch.float32
-
-    with torch.inference_mode():
-        for off in range(0, m_uniq, bs):
-            sub_idx = order[off : off + bs]
-            max_l = max(2, max((len(uniq_list[i][0]) for i in sub_idx), default=2))
-            ids_t = torch.full((len(sub_idx), max_l), PAD_ID, dtype=torch.long, device=device)
-            amask = torch.zeros((len(sub_idx), max_l - 1), dtype=torch.bool, device=device)
-            for bi, u_i in enumerate(sub_idx):
-                sq, clen, _ = uniq_list[u_i]
-                if len(sq) >= 2 and clen > 0:
-                    ids_t[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
-                    amask[bi, clen - 1 : len(sq) - 1] = True
-            step_lps = student.exact_z_active_logprobs(
-                ids_t[:, :-1], ids_t[:, 1:], amask, qat=qat, compute_dtype=cdtype, row_chunk=512,
-            ).cpu().numpy()
-            for bi, u_i in enumerate(sub_idx):
-                sq, clen, has_eos = uniq_list[u_i]
-                if len(sq) >= 2 and clen > 0:
-                    lps = step_lps[bi, clen - 1 : len(sq) - 1]
-                    core = lps[:-1] if (has_eos and len(lps) >= 1) else lps
-                    if has_eos and len(lps) >= 1:
-                        eos_lp[u_i] = float(lps[-1])
-                    if len(core) >= 1:
-                        first_lp[u_i], rest_ll[u_i] = float(core[0]), float(np.sum(core[1:]))
-
-    n_rows, max_c = len(rows), max((len(r) for r in rows), default=1)
-    s1_tot = np.full((n_rows, max_c), -1e9, dtype=np.float64)
-    lm1_arr = np.zeros((n_rows, max_c), dtype=np.float64)
-    f_lp_arr = np.zeros((n_rows, max_c), dtype=np.float64)
-    r_ll_arr = np.zeros((n_rows, max_c), dtype=np.float64)
-    e_lp_arr = np.zeros((n_rows, max_c), dtype=np.float64)
-    fcjk_arr = np.ones((n_rows, max_c), dtype=np.float64)
-    hempty_arr, gold_arr, valid_arr, tail_arr, jx_arr = (np.zeros((n_rows, max_c), dtype=np.bool_) for _ in range(5))
-
-    for ri, c_items in enumerate(rows):
-        for ci_idx, ci in enumerate(c_items):
-            uid = ci["uid"]
-            s1_tot[ri, ci_idx], lm1_arr[ri, ci_idx], fcjk_arr[ri, ci_idx] = ci["s1_total"], ci["lm1"], ci["first_cjk"]
-            if uid >= 0:
-                f_lp_arr[ri, ci_idx], r_ll_arr[ri, ci_idx], e_lp_arr[ri, ci_idx] = first_lp[uid], rest_ll[uid], eos_lp[uid]
-            hempty_arr[ri, ci_idx], gold_arr[ri, ci_idx], valid_arr[ri, ci_idx], tail_arr[ri, ci_idx], jx_arr[ri, ci_idx] = (
-                ci["hist_empty"], ci["is_gold"], True, ci["has_incomplete_tail"], ci["jx_locked"],
-            )
-
+    arrs = _score_nbest_rows_to_arrays(
+        student, bpe_tok, raw_rows, top_k=eff_top_k, max_gate_needed=max_gate_needed, pre_max_cand_gap=pre_max_cand_gap,
+        is_5g=is_5g, is_2code=is_2code, use_exact_z=True, qat=qat, use_qat_snapshot=False,
+        resolved_bo=resolved_bo, prefer_pure_lm1=True,
+    )
     return calibrate_tgrnn03_5fold_cv_from_arrays(
-        s1_tot, lm1_arr, f_lp_arr, r_ll_arr, e_lp_arr, fcjk_arr,
-        hempty_arr, gold_arr, valid_arr, tail_arr, jx_arr,
-        domain_ids=np.array(domain_ids, dtype=np.int32),
+        arrs["s1_tot"], arrs["lm1_arr"], arrs["f_lp_arr"], arrs["r_ll_arr"], arrs["e_lp_arr"], arrs["fcjk_arr"],
+        arrs["hempty_arr"], arrs["gold_arr"], arrs["valid_arr"], arrs["tail_arr"], arrs["jx_arr"],
+        domain_ids=arrs["domain_ids"],
         is_5g=is_5g, is_2code=is_2code, fixed_bos_scale=fixed_bos_scale,
-        bo_gate=bo_gate, n_folds=n_folds, seed=seed,
+        bo_gate=resolved_bo, n_folds=n_folds, seed=seed,
+        bo_mult=arrs["bo_mult"], short_key_cap=arrs["short_key_cap"], extra_blocked=arrs["extra_blocked"],
+        top_k_rerank=eff_top_k,
     )
 
 
@@ -3268,9 +3565,7 @@ def blend_tgrnn_specialist_teacher_scores(
     tmp_gz.replace(blended_gz)
 
     del st
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    _clear_cuda_and_ipython_refs()
     print(f"[Teacher Blend] Blended {blended_cnt:,}/{len(spec_scores):,} specialist scores (w={w_specialist:.2f}) -> {blended_gz} in {time.perf_counter() - t0:.1f}s", flush=True)
     return blended_gz
 
@@ -3321,10 +3616,9 @@ def run_exact_z_lattice_qat_and_export(
     step0_pt, mid_pt, final_pt, resume_pt, winner_pt = (ckpt_dir / f"{tag}_{s}.pt" for s in ("step0", "qat_mid", "qat_final", "qat_resume", "winner"))
     if not step0_pt.exists():
         st_ptq = build_student_module(pl_model, cfg).cuda().eval()
-        torch.save(bf16_cpu(st_ptq.state_dict()), step0_pt)
+        _atomic_torch_save(bf16_cpu(st_ptq.state_dict()), step0_pt)
         del st_ptq
-        gc.collect()
-        torch.cuda.empty_cache()
+        _clear_cuda_and_ipython_refs()
 
     cdtype = get_compute_dtype()
     if is_t4_or_low_vram():
@@ -3432,16 +3726,15 @@ def run_exact_z_lattice_qat_and_export(
             if step == 1 or step % 50 == 0 or step == steps:
                 print(f"[{tag} QAT] step {step:4d}/{steps} | ln={acc_ln:.3f} mbr={acc_mbr:.4f} hinge={acc_hinge:.3f} pre={float(loss_pre.item()):.3f} lr={lr:.2e} | {(now - t0) / 60:.1f}m", flush=True)
             if step == steps // 2:
-                torch.save(bf16_cpu(st.state_dict()), mid_pt)
+                _atomic_torch_save(bf16_cpu(st.state_dict()), mid_pt)
             if now - last_save >= save_every_sec:
-                torch.save({"student": bf16_cpu(st.state_dict()), "step": step}, resume_pt)
+                _atomic_torch_save({"student": bf16_cpu(st.state_dict()), "step": step}, resume_pt)
                 last_save = now
 
-        torch.save(bf16_cpu(st.state_dict()), final_pt)
+        _atomic_torch_save(bf16_cpu(st.state_dict()), final_pt)
         resume_pt.unlink(missing_ok=True)
         del st, opt
-        gc.collect()
-        torch.cuda.empty_cache()
+        _clear_cuda_and_ipython_refs()
 
     load_sd_f32 = lambda p: {k: (v.float() if v.is_floating_point() else v) for k, v in torch.load(p, map_location="cpu", weights_only=False).items()}
 
@@ -3468,22 +3761,26 @@ def run_exact_z_lattice_qat_and_export(
     if is_v3:
         extra_val = extra_val_rows_by_regime or {}
         best_name, best_spec, best_tuple, soup_table = "Step0-PTQ", cand_specs[0][1], (-1, -1, -1), []
+        k_5g_2c = neural_rerank_k_cap(cfg.top_k_rerank, is_5g=True, is_2code=True)
+        k_5g_std = neural_rerank_k_cap(cfg.top_k_rerank, is_5g=True, is_2code=False)
+        k_3g_2c = neural_rerank_k_cap(cfg.top_k_rerank, is_5g=False, is_2code=True)
+        k_3g_std = neural_rerank_k_cap(cfg.top_k_rerank, is_5g=False, is_2code=False)
         for cname, spec in cand_specs:
             st_ev = build_student_module(pl_model, cfg).cuda().eval()
             st_ev.load_state_dict(build_soup_sd(spec))
             r_5g2 = eval_and_calibrate_tgrnn03_cv(
                 st_ev, bpe_tok, [dev_paths["5g_2code"]], extra_val_rows=extra_val.get("5g_2code"),
-                top_k=24, is_5g=True, is_2code=True, fixed_bos_scale=1.0, qat=True, bo_gate=resolved_bo_5g2,
+                top_k=k_5g_2c, is_5g=True, is_2code=True, fixed_bos_scale=1.0, qat=True, bo_gate=resolved_bo_5g2,
             )
             r_5gs = eval_and_calibrate_tgrnn03_cv(
                 st_ev, bpe_tok, [dev_paths["5g_std"]], extra_val_rows=extra_val.get("5g_std"),
-                top_k=24, is_5g=True, is_2code=False, fixed_bos_scale=1.0, qat=True, bo_gate=resolved_bo_5g,
+                top_k=k_5g_std, is_5g=True, is_2code=False, fixed_bos_scale=1.0, qat=True, bo_gate=resolved_bo_5g,
             )
             p_3g2 = [dev_paths["3g_2code"]] if ("3g_2code" in dev_paths and dev_paths["3g_2code"].exists()) else []
             if p_3g2 or extra_val.get("3g_2code"):
                 r_3g2 = eval_and_calibrate_tgrnn03_cv(
                     st_ev, bpe_tok, p_3g2, extra_val_rows=extra_val.get("3g_2code"),
-                    top_k=24, is_5g=False, is_2code=True, fixed_bos_scale=None, qat=True, bo_gate=0.0,
+                    top_k=k_3g_2c, is_5g=False, is_2code=True, fixed_bos_scale=None, qat=True, bo_gate=0.0,
                 )
             else:
                 r_3g2 = copy.deepcopy(r_5g2)
@@ -3491,7 +3788,7 @@ def run_exact_z_lattice_qat_and_export(
                 r_3g2["params"]["bo_gate"] = 0.0
             r_3gs = eval_and_calibrate_tgrnn03_cv(
                 st_ev, bpe_tok, [dev_paths["3g_std"]], extra_val_rows=extra_val.get("3g_std"),
-                top_k=24, is_5g=False, is_2code=False, fixed_bos_scale=r_3g2["params"]["bos_scale"], qat=True, bo_gate=0.0,
+                top_k=k_3g_std, is_5g=False, is_2code=False, fixed_bos_scale=r_3g2["params"]["bos_scale"], qat=True, bo_gate=0.0,
             )
             oof_sum = r_5g2["cv_oof_hits"] + r_5gs["cv_oof_hits"] + r_3g2["cv_oof_hits"] + r_3gs["cv_oof_hits"]
             sc_t = (oof_sum, r_5g2["cv_oof_hits"], -(r_5g2["cv_oof_regs"] + r_5gs["cv_oof_regs"]))
@@ -3501,8 +3798,7 @@ def run_exact_z_lattice_qat_and_export(
             if sc_t > best_tuple:
                 best_tuple, best_name, best_spec = sc_t, cname, spec
             del st_ev
-            gc.collect()
-            torch.cuda.empty_cache()
+            _clear_cuda_and_ipython_refs()
 
         win_entry = next(x for x in soup_table if x["name"] == best_name)
         apply_calibrated_tgrnn03_params(
@@ -3517,7 +3813,7 @@ def run_exact_z_lattice_qat_and_export(
 
         st_final = build_student_module(pl_model, cfg).cuda().eval()
         st_final.load_state_dict(build_soup_sd(best_spec))
-        torch.save(bf16_cpu(st_final.state_dict()), winner_pt)
+        _atomic_torch_save(bf16_cpu(st_final.state_dict()), winner_pt)
         total_bytes = write_tgrnn03_binary(
             out_bin, cfg, base_payload["vocab_bytes_list"], base_payload["compact_merges"], st_final.export_numpy_weights(),
         )
@@ -3549,8 +3845,7 @@ def run_exact_z_lattice_qat_and_export(
                 max_diff_i8 = max(max_diff_i8, abs(np_ll_i8 - np_ll_f32), abs(np_eos_i8 - np_eos_f32))
         assert max_diff_f32 < 2e-3, f"TGRNN03 f32 Exact-Z parity drift too large: {max_diff_f32}"
         del st_dq, st_final, reader
-        gc.collect()
-        torch.cuda.empty_cache()
+        _clear_cuda_and_ipython_refs()
 
         return {
             "model": tag, "format": "TGRNN03", "arch_flags": cfg.arch_flags, "explicit_head_dim": cfg.head_dim,

@@ -19,16 +19,14 @@ if str(TOOLS_DIR) not in sys.path:
 
 from colab_common import char_edit_distance, is_contaminated, load_decontam_blocklist, load_hf_token_silently  # noqa: E402
 from tgrnn02_common import (  # noqa: E402
-    ARCH_FLAGS_E4_EXACT_Z, ARCH_FLAGS_EXACT_Z, ARCH_FLAGS_TGRNN03, BOS_ID, EOS_ID, FLAG_EMB_INT4_G64,
-    FLAG_EXACT_LOG_Z, FLAG_TILE_4X128_S4_F16, FLAG_WHT128_WDOWN, HEADER_SIZE, PAD_ID,
-    ByteLevelBpeTokenizer, NumpyTgrnn02ExactZReader, NumpyTgrnn03ExactZReader, Tgrnn02Config, Tgrnn03Config,
+    ARCH_FLAGS_E4_EXACT_Z, ARCH_FLAGS_EXACT_Z, BOS_ID, EOS_ID, FLAG_EMB_INT4_G64, FLAG_EXACT_LOG_Z,
+    HEADER_SIZE, PAD_ID, ByteLevelBpeTokenizer, NumpyTgrnn02ExactZReader, Tgrnn02Config,
     blend_tgrnn_specialist_teacher_scores, build_or_load_bpe_corpus, build_student_module,
-    collect_tgrnn02_distill_queries, compact_qwen3_bpe_and_init, estimate_tgrnn02_bytes, estimate_tgrnn03_bytes,
+    collect_tgrnn02_distill_queries, compact_qwen3_bpe_and_init, estimate_tgrnn02_bytes,
     find_existing_bpe_corpus, get_compute_dtype, is_t4_or_low_vram, make_synthetic_tgrnn02_weights,
-    make_synthetic_tgrnn03_weights, normalize_bpe_text, np, pack_nbest_lattices, resolve_chime_dev_paths,
-    resolve_k24_distill_specs, run_exact_z_lattice_qat_and_export, run_online_kl_distill,
-    score_hf_model_block_influence, score_nbest_with_teacher, select_bi_layers, write_tgrnn02_binary,
-    write_tgrnn03_binary,
+    normalize_bpe_text, np, pack_nbest_lattices, resolve_chime_dev_paths, resolve_k24_distill_specs,
+    run_exact_z_lattice_qat_and_export, run_online_kl_distill, score_hf_model_block_influence,
+    score_nbest_with_teacher, select_bi_layers, write_tgrnn02_binary,
 )
 
 PREFLIGHT_SANITY_PAIRS: list[tuple[str, str]] = [
@@ -395,9 +393,6 @@ def run_self_test() -> None:
 
     est_768 = estimate_tgrnn02_bytes(cfg768)
     assert 76_500_000 <= est_768 <= 77_500_000, f"Unexpected 16L-768 projected size: {est_768}"
-    cfg20_v3 = Tgrnn03Config(vocab_size=32768, d_model=1024, n_layers=20, n_heads=16, n_kv_heads=8, head_dim=128, d_ff=2048)
-    est_20_v3 = estimate_tgrnn03_bytes(cfg20_v3)
-    assert 144.0 <= est_20_v3 / (1024**2) <= 148.0, f"Unexpected TGRNN03 20L-1024 projected MiB: {est_20_v3 / (1024**2):.2f}"
     assert char_edit_distance("盛了一碗米饭", "成了一碗米饭") == 1 and char_edit_distance("一行白鹭上青天", "一行扫路上青天") == 2
 
     with tempfile.TemporaryDirectory() as td_pref:
@@ -438,16 +433,7 @@ def run_self_test() -> None:
         assert rd7.use_exact_log_z and rd7.use_emb_int4 and rd7.head_dim == 64 and rd7.arch_flags == 127
         ll7, eos7 = rd7.score_candidate("上文", "虎码 Rust", include_eos=True)
         assert math.isfinite(ll7) and math.isfinite(eos7) and ll7 < 0.0 and eos7 < 0.0
-
-        mini_v3 = Tgrnn03Config(vocab_size=len(vocab_bytes), d_model=128, n_layers=2, n_heads=2, n_kv_heads=1, head_dim=64, d_ff=256, max_seq_len=32, arch_flags=ARCH_FLAGS_TGRNN03)
-        bin_v3 = Path(td) / "test_qwen06b_tgrnn03.tgrnn"
-        n_v3 = write_tgrnn03_binary(bin_v3, mini_v3, vocab_bytes, [], make_synthetic_tgrnn03_weights(mini_v3, seed=439))
-        assert n_v3 == bin_v3.stat().st_size == estimate_tgrnn03_bytes(mini_v3, v_blob_len, 0)
-        rd_v3 = NumpyTgrnn03ExactZReader(bin_v3)
-        assert rd_v3.arch_flags == 439 and rd_v3.has_wht128_wdown
-        ll3, eos3 = rd_v3.score_candidate("上文", "虎码 Rust", include_eos=True, has_fivegram=True, quant_mode="i8")
-        assert math.isfinite(ll3) and math.isfinite(eos3) and ll3 < 0.0 and eos3 < 0.0
-    print(f"[self-test qwen06b] PASS (NumPy Exact-Z hd=128/64 + e4_l4=127 + TGRNN03=439; 16L-768={est_768/1e6:.2f}MB, 20L-v3={est_20_v3/(1024**2):.2f}MiB) in {(time.perf_counter() - t0)*1000:.1f} ms")
+    print(f"[self-test qwen06b] PASS (NumPy Exact-Z hd=128/64 + e4_l4 flags=127; 16L-768={est_768/1e6:.2f}MB) in {(time.perf_counter() - t0)*1000:.1f} ms")
 
 
 def main() -> None:
@@ -514,11 +500,7 @@ def main() -> None:
         import torch
 
         pl = torch.load(init_pt, map_location="cpu", weights_only=False)
-        corpus_npy, _ = build_or_load_bpe_corpus(
-            ckpt_dir, pl["vocab_bytes_list"], pl["compact_merges"], blocklist, hufu_opt,
-            target_rows=args.corpus_rows, seed=2026, corpus_prefix="corpus_32k", save_sents_sample=False,
-            extra_search_dirs=[wd / "ckpt_tgrnn02", ckpt_dir],
-        )
+        corpus_npy, _ = build_or_load_bpe_corpus(ckpt_dir, pl["vocab_bytes_list"], pl["compact_merges"], blocklist, hufu_opt, target_rows=args.corpus_rows, seed=2026, corpus_prefix="corpus_32k", save_sents_sample=False)
 
         report_path = wd / "tgrnn02_qwen06b_report.json"
         full_report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}

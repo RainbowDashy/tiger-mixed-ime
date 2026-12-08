@@ -2376,185 +2376,6 @@ def load_tgrlm04_to_numpy(tgrlm04_path: Path) -> dict[str, Any]:
     }
 
 
-def _decode_succinct_csr_degs(raw: bytes, ctx_c: int, deg_off: int, ovf_off: int, ovf_cnt: int) -> np.ndarray:
-    if ctx_c == 0:
-        return np.empty(0, dtype=np.uint32)
-    degs = np.frombuffer(raw, dtype=np.uint8, count=ctx_c, offset=deg_off).astype(np.uint32)
-    if ovf_cnt > 0:
-        ovf = np.frombuffer(raw, dtype=[("n", "<u4"), ("d", "<u4")], count=ovf_cnt, offset=ovf_off)
-        degs[ovf["n"]] = ovf["d"]
-    return degs
-
-
-def _decode_tgrlm05_bows_vec(
-    raw: bytes, ctx_c: int, bow_rank_off: int, bow_data_off: int, bow_cnt: int, bmin: float, bstep: float,
-) -> np.ndarray:
-    if ctx_c == 0 or bow_data_off == 0 or bow_cnt == 0:
-        return np.zeros(ctx_c, dtype=np.float32)
-    if bow_rank_off == 0:
-        bow_q = np.frombuffer(raw, dtype=np.uint8, count=ctx_c, offset=bow_data_off)
-    else:
-        n_blks = (ctx_c + 31) // 32
-        ranks = np.frombuffer(raw, dtype=[("bm", "<u4"), ("rk", "<u4")], count=n_blks, offset=bow_rank_off)
-        bm = ranks["bm"]
-        bits = ((bm[:, None] >> np.arange(32, dtype=np.uint32)[None, :]) & np.uint32(1)).ravel()[:ctx_c] != 0
-        bow_q = np.zeros(ctx_c, dtype=np.uint8)
-        bow_q[bits] = np.frombuffer(raw, dtype=np.uint8, count=bow_cnt, offset=bow_data_off)
-    return np.where(bow_q == 0, 0.0, bmin + (bow_q.astype(np.float64) - 1.0) * bstep).astype(np.float32)
-
-
-def _unpack_6bit(raw: bytes, off: int, n: int) -> np.ndarray:
-    if n == 0:
-        return np.empty(0, dtype=np.uint8)
-    n_bytes = (n * 6 + 7) // 8
-    pad_bytes = ((n_bytes + 2) // 3) * 3
-    buf = np.zeros(pad_bytes, dtype=np.uint8)
-    buf[:n_bytes] = np.frombuffer(raw, dtype=np.uint8, count=n_bytes, offset=off)
-    g = buf.reshape(-1, 3).astype(np.uint32)
-    out = np.empty((len(g), 4), dtype=np.uint8)
-    out[:, 0] = (g[:, 0] & 0x3F).astype(np.uint8)
-    out[:, 1] = ((g[:, 0] >> 6) | ((g[:, 1] & 0x0F) << 2)).astype(np.uint8)
-    out[:, 2] = ((g[:, 1] >> 4) | ((g[:, 2] & 0x03) << 4)).astype(np.uint8)
-    out[:, 3] = (g[:, 2] >> 2).astype(np.uint8)
-    return out.ravel()[:n]
-
-
-def load_tgrlm05_to_numpy(tgrlm05_path: Path) -> dict[str, Any]:
-    """Vectorized reader converting an existing `TGRLM05` binary into NumPy LM arrays."""
-    t0 = time.perf_counter()
-    raw = tgrlm05_path.read_bytes()
-    if len(raw) < TGRLM05_HEADER_SIZE or raw[0:8] != TGRLM05_MAGIC:
-        raise ValueError(f"Invalid TGRLM05 binary: {tgrlm05_path}")
-    version, hdr_size, declared_len, max_order, v_len, unk_id, bos_id, eos_id, flags, vocab_off, vocab_bytes = struct.unpack_from("<IIQIIHHHHQQ", raw, 8)
-    if version != TGRLM05_VERSION or hdr_size != TGRLM05_HEADER_SIZE or declared_len != len(raw) or max_order != 5 or flags != 0:
-        raise ValueError(f"Invalid TGRLM05 header in {tgrlm05_path}")
-    ctx_counts = list(struct.unpack_from("<4I", raw, 56))
-    succ_counts = list(struct.unpack_from("<4I", raw, 72))
-    quant = [
-        (pmin_i / 1e7, pstep_u / 1e9, bmin_i / 1e7, bstep_u / 1e9)
-        for i in range(5)
-        for pmin_i, pstep_u, bmin_i, bstep_u in [struct.unpack_from("<iIiI", raw, 88 + i * 16)]
-    ]
-    codebooks = [
-        np.frombuffer(raw, dtype="<f4", count=64, offset=TGRLM05_CODEBOOKS_OFFSET + lvl * 256).copy()
-        for lvl in range(4)
-    ]
-
-    vocab: list[str] = []
-    prob1 = np.empty(v_len, dtype=np.float32)
-    pos = vocab_off
-    pmin0, pstep0, _, _ = quant[0]
-    for vid in range(v_len):
-        tlen = struct.unpack_from("<H", raw, pos)[0]
-        pos += 2
-        tok = raw[pos : pos + tlen].decode("utf-8", errors="replace")
-        pos += tlen
-        qp = raw[pos]
-        pos += 2
-        vocab.append(tok)
-        prob1[vid] = float(pmin0 + qp * pstep0)
-    tok2id = {t: i for i, t in enumerate(vocab)}
-
-    levels = [
-        struct.unpack_from("<11Q3I", raw, TGRLM05_LEVEL_DESC_OFFSET + lvl * TGRLM05_LEVEL_DESC_BYTES)
-        for lvl in range(4)
-    ]
-
-    fwd_ctx: list[np.ndarray] = [np.arange(v_len, dtype=np.uint64)]
-    node_bows: list[np.ndarray] = []
-    for lvl in range(4):
-        (
-            ext_off, bow_rank_off, bow_data_off,
-            _sc_off, _sd_off, _so_off,
-            _cc_off, cd_off, co_off,
-            _st_off, _sp_off,
-            bow_cnt, _so_cnt, co_cnt,
-        ) = levels[lvl]
-        c = ctx_counts[lvl]
-        _, _, bmin, bstep = quant[lvl]
-        node_bows.append(_decode_tgrlm05_bows_vec(raw, c, bow_rank_off, bow_data_off, bow_cnt, bmin, bstep))
-        if lvl < 3:
-            c_next = ctx_counts[lvl + 1]
-            if c_next == 0:
-                fwd_ctx.append(np.empty(0, dtype=np.uint64))
-            else:
-                cdegs = _decode_succinct_csr_degs(raw, c, cd_off, co_off, co_cnt)
-                parents = np.repeat(np.arange(c, dtype=np.int64), cdegs)
-                next_ext_off = levels[lvl + 1][0]
-                ext_tok = np.frombuffer(raw, dtype="<u2", count=c_next, offset=next_ext_off).astype(np.uint64)
-                shift = np.uint64((lvl + 1) * 16)
-                fwd_ctx.append((ext_tok << shift) | fwd_ctx[lvl][parents])
-
-    extracted_234: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    lossless_orders: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    h5 = np.empty(0, dtype=np.uint64)
-    w5 = np.empty(0, dtype=np.uint16)
-    p5 = np.empty(0, dtype=np.float32)
-
-    for lvl in range(4):
-        (
-            _ext_off, _bow_rank_off, _bow_data_off,
-            _sc_off, sd_off, so_off,
-            _cc_off, _cd_off, _co_off,
-            st_off, sp_off,
-            _bow_cnt, so_cnt, _co_cnt,
-        ) = levels[lvl]
-        c, s = ctx_counts[lvl], succ_counts[lvl]
-        if s == 0:
-            ctx_s = np.empty(0, dtype=np.uint64)
-            tgt_s = np.empty(0, dtype=np.uint16)
-            prob_s = np.empty(0, dtype=np.float32)
-            u_ctx = np.empty(0, dtype=np.uint64)
-            bow_ctx = np.empty(0, dtype=np.float32)
-        else:
-            sdegs = _decode_succinct_csr_degs(raw, c, sd_off, so_off, so_cnt)
-            node_of_s = np.repeat(np.arange(c, dtype=np.int64), sdegs)
-            ctx_of_s = fwd_ctx[lvl][node_of_s]
-            tgt_raw = np.frombuffer(raw, dtype="<u2", count=s, offset=st_off).astype(np.uint16)
-            q6_raw = _unpack_6bit(raw, sp_off, s)
-            prob_raw = codebooks[lvl][q6_raw].astype(np.float32, copy=False)
-            if lvl == 0:
-                ctx_s, tgt_s, prob_s = ctx_of_s, tgt_raw, prob_raw
-            else:
-                perm = np.lexsort((tgt_raw, ctx_of_s))
-                ctx_s, tgt_s, prob_s = ctx_of_s[perm], tgt_raw[perm], prob_raw[perm]
-            obs_nodes = np.flatnonzero(sdegs > 0)
-            u_ctx_raw = fwd_ctx[lvl][obs_nodes]
-            bow_raw = node_bows[lvl][obs_nodes]
-            u_perm = np.argsort(u_ctx_raw, kind="quicksort")
-            u_ctx, bow_ctx = u_ctx_raw[u_perm], bow_raw[u_perm]
-
-        lossless_orders[lvl + 2] = (ctx_s, tgt_s, prob_s, u_ctx, bow_ctx)
-        if lvl < 3:
-            k_arr = (ctx_s << np.uint64(16)) | tgt_s.astype(np.uint64)
-            if len(fwd_ctx[lvl + 1]) > 0:
-                c_next_perm = np.argsort(fwd_ctx[lvl + 1], kind="quicksort")
-                c_next_sorted = fwd_ctx[lvl + 1][c_next_perm]
-                b_next_sorted = node_bows[lvl + 1][c_next_perm]
-                b_arr, _ = _lookup_sorted_u64(c_next_sorted, b_next_sorted, k_arr, default=0.0)
-            else:
-                b_arr = np.zeros(len(k_arr), dtype=np.float32)
-            extracted_234[lvl + 2] = (k_arr, prob_s, b_arr)
-        else:
-            h5, w5, p5 = ctx_s, tgt_s, prob_s
-
-    print(
-        f"[tgrlm05->np] Loaded {tgrlm05_path.name} in {time.perf_counter() - t0:.2f}s: "
-        f"N1={v_len:,} N2={len(extracted_234[2][0]):,} N3={len(extracted_234[3][0]):,} "
-        f"N4={len(extracted_234[4][0]):,} N5={len(h5):,}",
-        flush=True,
-    )
-    return {
-        "vocab": vocab, "tok2id": tok2id, "prob1": prob1, "bow1": node_bows[0],
-        "unknown_id": unk_id, "bos_id": bos_id, "eos_id": eos_id,
-        "k2": extracted_234[2][0], "p2": extracted_234[2][1], "b2": extracted_234[2][2],
-        "k3": extracted_234[3][0], "p3": extracted_234[3][1], "b3": extracted_234[3][2],
-        "k4": extracted_234[4][0], "p4": extracted_234[4][1], "b4": extracted_234[4][2],
-        "h5": h5, "w5": w5, "p5": p5,
-        "lossless_orders": lossless_orders,
-    }
-
-
 def _build_no_prune_payload(model: dict[str, Any], out_fmt: str) -> dict[str, Any]:
     v_len = len(model["vocab"])
     g2_added = 0
@@ -2596,6 +2417,7 @@ def transcode_to_succinct_trie(
     target_mb: float | None = None, no_prune: bool = False,
     prob_alpha: float = 0.75, disc_beta: float = 1.10,
     order_costs: tuple[float, float, float, float] | None = None,
+    collide_boost_high: float = 8.0,
     orphan_mult: float = 3.0, second_entry_bonus: float = 2.4,
     force_sparse_bow: bool = False,
 ) -> dict[str, Any]:
@@ -2606,10 +2428,8 @@ def transcode_to_succinct_trie(
         magic = fh.read(8)
     if magic == TGRLM04_MAGIC:
         model = load_tgrlm04_to_numpy(in_path)
-    elif magic == TGRLM05_MAGIC:
-        model = load_tgrlm05_to_numpy(in_path)
     else:
-        raise ValueError(f"Unsupported transcode source magic {magic!r} in {in_path}")
+        raise ValueError(f"Unsupported transcode source magic {magic!r} in {in_path} (expected TGRLM04)")
     in_bytes = in_path.stat().st_size
     if no_prune:
         pruned = _build_no_prune_payload(model, out_fmt)
@@ -2617,7 +2437,8 @@ def transcode_to_succinct_trie(
         assert target_mb is not None
         pruned = prune_and_renormalize(
             model, tiger_meta, target_mb=target_mb, prob_alpha=prob_alpha, disc_beta=disc_beta,
-            order_costs=order_costs, fmt=out_fmt, orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
+            order_costs=order_costs, fmt=out_fmt, collide_boost_high=collide_boost_high,
+            orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
         )
     del model
     wmeta = (
@@ -2640,13 +2461,15 @@ def transcode_tgrlm04_to_tgrlm05(
     target_mb: float | None = None, no_prune: bool = False,
     prob_alpha: float = 0.75, disc_beta: float = 1.10,
     order_costs: tuple[float, float, float, float] | None = None,
+    collide_boost_high: float = 8.0,
     orphan_mult: float = 3.0, second_entry_bonus: float = 2.4,
     force_sparse_bow: bool = False,
 ) -> dict[str, Any]:
     return transcode_to_succinct_trie(
         in_tgrlm04, out_bin, tiger_meta, out_fmt="tgrlm05",
         target_mb=target_mb, no_prune=no_prune, prob_alpha=prob_alpha, disc_beta=disc_beta,
-        order_costs=order_costs, orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
+        order_costs=order_costs, collide_boost_high=collide_boost_high,
+        orphan_mult=orphan_mult, second_entry_bonus=second_entry_bonus,
         force_sparse_bow=force_sparse_bow,
     )
 
@@ -3778,18 +3601,21 @@ def run_self_test() -> None:
         finally:
             rt_t6_tc.close()
 
-        # 3. Overflow multi-width (w_bits = 10 on deg_0 = 320, w_bits = 8 on deg_0 <= 256) TGRLM04/TGRLM05 -> TGRLM06
+        # 3. Overflow multi-width (w_bits = 10 on deg_0 = 320, w_bits = 8 on deg_0 <= 256) TGRLM04 -> TGRLM06
         t6_ovf_p = td_p / "ovf_t6.bin"
-        t6_ovf_from_t5_p = td_p / "ovf_t6_from_t5.bin"
         transcode_to_succinct_trie(t4_ovf_p, t6_ovf_p, {}, out_fmt="tgrlm06", no_prune=True)
-        transcode_to_succinct_trie(t5_ovf_p, t6_ovf_from_t5_p, {}, out_fmt="tgrlm06", no_prune=True)
-        ro5_ovf, ro6_ovf, ro6_from_t5 = TGRLM05Reader(t5_ovf_p), TGRLM06Reader(t6_ovf_p), TGRLM06Reader(t6_ovf_from_t5_p)
+        # Reject lossy TGRLM05 -> TGRLM06 double-quantization transcode
+        try:
+            transcode_to_succinct_trie(t5_ovf_p, td_p / "ovf_bad.bin", {}, out_fmt="tgrlm06", no_prune=True)
+            raise AssertionError("TGRLM05 input must be rejected to prevent lossy double-quantization")
+        except ValueError as exc:
+            assert "expected TGRLM04" in str(exc)
+        ro5_ovf, ro6_ovf = TGRLM05Reader(t5_ovf_p), TGRLM06Reader(t6_ovf_p)
         try:
             for idx in (0, 1, 5, 150, 254, 255, 256, 319):
                 v5 = ro5_ovf.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
                 v6 = ro6_ovf.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
-                v6b = ro6_from_t5.step_ln_prob([ord(chars_ovf[0])], ord(chars_ovf[idx + 1]))
-                assert abs(v5 - v6) < 1e-12 and abs(v5 - v6b) < 1e-12
+                assert abs(v5 - v6) < 1e-12
             for h_q, t_q in (
                 ([ord(chars_ovf[0])], ord(chars_ovf[335])),
                 ([ord(chars_ovf[1])], ord(chars_ovf[2])),
@@ -3804,12 +3630,14 @@ def run_self_test() -> None:
         finally:
             ro5_ovf.close()
             ro6_ovf.close()
-            ro6_from_t5.close()
 
-        # 4. Homocode-margin pruned --from-tgrlm04 -> TGRLM06 + forced missing-G_2 closure restoration
+        # 4. Homocode-margin pruned --from-tgrlm04 -> TGRLM06 (forwarding collide_boost_high) + forced missing-G_2 closure restoration
         t6_hm_p = td_p / "parity_t6_hm_pruned.bin"
-        t6_hm_res = transcode_to_succinct_trie(par_tr_p, t6_hm_p, hm_meta, out_fmt="tgrlm06", target_mb=0.004, no_prune=False)
+        t6_hm_res = transcode_to_succinct_trie(
+            par_tr_p, t6_hm_p, hm_meta, out_fmt="tgrlm06", target_mb=0.004, no_prune=False, collide_boost_high=11.5,
+        )
         assert t6_hm_res["binary"]["total_bytes"] < t6_from_t4["binary"]["total_bytes"]
+        assert abs(float(t6_hm_res["prune_meta"]["collide_boost_high"]) - 11.5) < 1e-6
         # Synthetic unclosed source model (drop one required root bigram from k2) -> verify 100% G_2 closure restores it
         m_unclosed = dict(m_par)
         drop_mask = np.ones(len(m_par["k2"]), dtype=bool)
@@ -3845,7 +3673,12 @@ def resolve_fivegram_cli_config(args: argparse.Namespace) -> dict[str, Any]:
         lmplz_prune = list(args.lmplz_prune) if args.lmplz_prune is not None else [0, 0, 0, 0, 1]
         default_trie_costs = (0.42, 0.85, 0.24, 0.11)
         collide_boost_high = args.collide_boost_high if args.collide_boost_high is not None else 12.0
-        out_bin = args.out_bin if args.out_bin is not None else Path("/content/tiger-fivegram-trie135m.bin")
+        default_max_name = (
+            "/content/tiger-fivegram-tgrlm06-max.bin"
+            if args.format == "tgrlm06"
+            else "/content/tiger-fivegram-trie135m.bin"
+        )
+        out_bin = args.out_bin if args.out_bin is not None else Path(default_max_name)
     else:
         target_chars = args.target_chars if args.target_chars is not None else 420_000_000
         target_mb = args.target_mb if args.target_mb is not None else (25.0 if args.format in ("tgrlm05", "tgrlm06") else 37.8)
@@ -3855,7 +3688,7 @@ def resolve_fivegram_cli_config(args: argparse.Namespace) -> dict[str, Any]:
         default_trie_costs = (0.20, 0.70, 0.34, 0.15)
         collide_boost_high = args.collide_boost_high if args.collide_boost_high is not None else 8.0
         if args.format == "tgrlm06":
-            default_name = "/content/tiger-fivegram-tgrlm06-25m.bin"
+            default_name = "/content/tiger-fivegram-tgrlm06-max.bin" if args.no_prune else "/content/tiger-fivegram-tgrlm06-25m.bin"
         elif args.format == "tgrlm05":
             default_name = "/content/tiger-fivegram-trie25m.bin"
         else:
@@ -3885,8 +3718,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--format", choices=["tgrlm06", "tgrlm05", "tgrlm04", "tcsknm03"], default="tgrlm04")
     ap.add_argument("--from-arpa", type=Path, default=None, help="Build directly from an existing ARPA file without corpus streaming or lmplz")
     ap.add_argument("--from-tgrlm04", type=Path, default=None, help="Fast transcode & prune directly from an existing TGRLM04 .bin without lmplz")
-    ap.add_argument("--from-tgrlm05", type=Path, default=None, help="Fast transcode & prune directly from an existing TGRLM05 .bin without lmplz")
-    ap.add_argument("--no-prune", action="store_true", help="Lossless structure + 6-bit Lloyd-Max recompression when transcoding --from-tgrlm04/--from-tgrlm05/--from-arpa")
+    ap.add_argument("--no-prune", action="store_true", help="Lossless structure + 6-bit Lloyd-Max recompression when transcoding --from-tgrlm04/--from-arpa")
     ap.add_argument("--max-135m", action="store_true", help="Apply TGRLM04-Max 138 MB / 680M-char / 19,500..21,500-vocab preset")
     ap.add_argument("--corpus-mix", choices=["v2", "v1"], default="v2")
     ap.add_argument("--tigress-dict", type=Path, default=Path("/content/tigress.dict.yaml"))
@@ -3932,6 +3764,11 @@ def main() -> None:
         assert t5_cfg["target_mb"] == 25.0 and t5_cfg["order_costs"] == (0.20, 0.70, 0.34, 0.15)
         t6_cfg = resolve_fivegram_cli_config(ap.parse_args(["--format", "tgrlm06"]))
         assert t6_cfg["target_mb"] == 25.0 and t6_cfg["order_costs"] == (0.20, 0.70, 0.34, 0.15)
+        assert t6_cfg["out_bin"].name == "tiger-fivegram-tgrlm06-25m.bin"
+        t6_max_cfg = resolve_fivegram_cli_config(ap.parse_args(["--format", "tgrlm06", "--max-135m"]))
+        assert t6_max_cfg["out_bin"].name == "tiger-fivegram-tgrlm06-max.bin"
+        t6_np_cfg = resolve_fivegram_cli_config(ap.parse_args(["--format", "tgrlm06", "--no-prune"]))
+        assert t6_np_cfg["out_bin"].name == "tiger-fivegram-tgrlm06-max.bin"
         run_self_test()
         return
 
@@ -3939,8 +3776,6 @@ def main() -> None:
         raise RuntimeError("numpy is required to build 5-gram binaries; install numpy first.")
     if args.from_tgrlm04 is not None and args.format == "tgrlm04":
         args.format = "tgrlm05"
-    if args.from_tgrlm05 is not None and args.format == "tgrlm04":
-        args.format = "tgrlm06"
     resolved = resolve_fivegram_cli_config(args)
     target_chars = resolved["target_chars"]
     target_mb = resolved["target_mb"]
@@ -3953,19 +3788,18 @@ def main() -> None:
 
     t_all = time.perf_counter()
 
-    if args.from_tgrlm04 is not None or args.from_tgrlm05 is not None:
-        src_path = args.from_tgrlm04 if args.from_tgrlm04 is not None else args.from_tgrlm05
-        assert src_path is not None
-        src_mode = "from_tgrlm04" if args.from_tgrlm04 is not None else "from_tgrlm05"
+    if args.from_tgrlm04 is not None:
+        src_path = args.from_tgrlm04
         tiger_meta = load_tiger_metadata(args.tigress_dict, args.zh_lm, max_vocab_chars=30000, top_common_n=6500)
         res = transcode_to_succinct_trie(
             src_path, out_bin, tiger_meta, out_fmt=args.format, target_mb=target_mb, no_prune=args.no_prune,
             prob_alpha=args.prob_alpha, disc_beta=args.disc_beta, order_costs=order_costs,
+            collide_boost_high=collide_boost_high,
             orphan_mult=args.orphan_mult, second_entry_bonus=args.second_entry_bonus,
         )
         diag = evaluate_diagnostic_pairs(out_bin)
         report = {
-            "mode": src_mode, "format": args.format, "source": str(src_path), "no_prune": args.no_prune,
+            "mode": "from_tgrlm04", "format": args.format, "source": str(src_path), "no_prune": args.no_prune,
             "target_mb": target_mb, "prune": res["prune_meta"], "binary": res["binary"],
             "source_bytes": res["source_bytes"], "compression_ratio": res["compression_ratio"],
             "diagnostic_pairs": diag, "total_elapsed_sec": round(time.perf_counter() - t_all, 1),

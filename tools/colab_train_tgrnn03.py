@@ -20,7 +20,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-import argparse, gc, gzip, itertools, json, math, struct, sys, tempfile, time
+import argparse, contextlib, gc, gzip, io, itertools, json, math, shutil, struct, sys, tempfile, time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -42,8 +42,12 @@ from tgrnn02_common import (  # noqa: E402
     PAD_ID,
     VERSION_V3,
     ByteLevelBpeTokenizer,
+    NumpyTgrnn02Reader,
     NumpyTgrnn03ExactZReader,
     Tgrnn03Config,
+    _atomic_torch_save,
+    _clear_cuda_and_ipython_refs,
+    _extract_row_dynamic_gates,
     apply_calibrated_tgrnn03_params,
     blend_tgrnn_specialist_teacher_scores,
     build_or_load_bpe_corpus,
@@ -60,6 +64,7 @@ from tgrnn02_common import (  # noqa: E402
     is_t4_or_low_vram,
     is_val_lattice_row,
     make_synthetic_tgrnn03_weights,
+    neural_rerank_k_cap,
     normalize_bpe_text,
     np,
     open_numpy_tgrnn_reader,
@@ -71,6 +76,7 @@ from tgrnn02_common import (  # noqa: E402
     run_exact_z_lattice_qat_and_export,
     run_online_kl_distill,
     score_nbest_with_teacher,
+    select_online_teacher_id,
     write_tgrnn03_binary,
 )
 
@@ -185,6 +191,92 @@ def prune_swiglu_layer_ridge_numpy(
     return prune_swiglu_layer_ridge_from_gram(w_gate, w_up, w_down, gram_zz, target_dff, ridge_lambda_rel=ridge_lambda_rel)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def run_hardware_and_throughput_preflight(
+    student,
+    bpe_tok: ByteLevelBpeTokenizer,
+    sample_texts: Sequence[str],
+    device: str,
+    cdtype,
+    total_dataset_items: int = 0,
+    batch_size: int = 32,
+    check_sanity_pairs: bool = False,
+) -> dict[str, Any]:
+    """5-second Colab pre-flight probe (`docs/COLAB.md` §3.3): `4096x4096` matmul TFLOPS + 64-sample throughput."""
+    import torch
+
+    report: dict[str, Any] = {"device": device, "dtype": str(cdtype)}
+    free_disk = shutil.disk_usage("/").free
+    report["free_disk_gb"] = round(free_disk / 1e9, 2)
+
+    if device == "cuda" and torch.cuda.is_available():
+        free_vram, total_vram = torch.cuda.mem_get_info()
+        cap = torch.cuda.get_device_capability()
+        a = torch.randn((4096, 4096), device="cuda", dtype=cdtype)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(10):
+            _ = a @ a
+        torch.cuda.synchronize()
+        tflops = (10 * 2 * 4096**3) / max(1e-9, time.perf_counter() - t0) / 1e12
+        del a
+        print(
+            f"[Preflight] GPU={torch.cuda.get_device_name(0)} sm_{cap[0]}{cap[1]} dtype={cdtype} "
+            f"matmul={tflops:.1f} TFLOPS | VRAM free={free_vram / 1e9:.1f}/{total_vram / 1e9:.1f} GB | Disk free={free_disk / 1e9:.1f} GB",
+            flush=True,
+        )
+        assert tflops > 8.0, f"Low matmul throughput ({tflops:.1f} TFLOPS); check dtype vs GPU arch"
+        report.update({"tflops": round(tflops, 2), "sm": f"sm_{cap[0]}{cap[1]}", "free_vram_gb": round(free_vram / 1e9, 2)})
+
+    pool = [t for t in sample_texts if t]
+    if len(pool) < 64:
+        pool = (pool + list(_FALLBACK_CALIB_CLAUSES) * 8)[:64]
+    by_len = sorted(pool, key=len)
+    sample_64 = by_len[:: max(1, len(by_len) // 64)][:64]
+    framed = [bpe_tok.frame_sequence("", t, max_seq_len=64, include_eos=True) for t in sample_64]
+    framed = [(sq, cl) for sq, cl, _ in framed if len(sq) >= 2 and cl > 0]
+
+    @torch.inference_mode()
+    def _run_batch(sub: list[tuple[list[int], int]]) -> torch.Tensor:
+        max_l = max(2, max(len(sq) for sq, _ in sub))
+        ids = torch.full((len(sub), max_l), PAD_ID, dtype=torch.long, device=device)
+        amask = torch.zeros((len(sub), max_l - 1), dtype=torch.bool, device=device)
+        for bi, (sq, cl) in enumerate(sub):
+            ids[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
+            amask[bi, cl - 1 : len(sq) - 1] = True
+        return student.exact_z_active_logprobs(ids[:, :-1], ids[:, 1:], amask, qat=True, compute_dtype=cdtype, row_chunk=512)
+
+    if framed:
+        _ = _run_batch(framed[: min(4, len(framed))])
+        if device == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        outs = []
+        for i in range(0, len(framed), max(1, batch_size)):
+            outs.append(_run_batch(framed[i : i + batch_size]))
+        if device == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        assert all(torch.isfinite(o).all().item() for o in outs), "NaN/Inf detected in 64-sample pre-flight probe"
+        n_proj = total_dataset_items if total_dataset_items > 0 else len(pool)
+        proj_min = (elapsed / max(1, len(framed))) * n_proj / 60.0
+        print(f"[Preflight] {len(framed)} samples in {elapsed:.2f}s -> projected ({n_proj:,} items): {proj_min:.1f} min", flush=True)
+        report.update({"probe_samples": len(framed), "probe_sec": round(elapsed, 3), "projected_min": round(proj_min, 2)})
+
+    if check_sanity_pairs:
+        report["sanity_pairs"] = _score_preflight_sanity(student, bpe_tok, device, cdtype)
+    return report
+
+
 def _score_preflight_sanity(student, bpe_tok: ByteLevelBpeTokenizer, device: str, cdtype) -> dict[str, list[dict[str, Any]]]:
     import torch
 
@@ -247,21 +339,40 @@ def run_step1_init_28l(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     cdtype = get_compute_dtype() if device == "cuda" else torch.float32
     st = build_student_module(payload, cfg28).to(device).eval()
-    preflight = _score_preflight_sanity(st, bpe_tok, device, cdtype)
+    preflight = run_hardware_and_throughput_preflight(
+        st, bpe_tok, list(_FALLBACK_CALIB_CLAUSES) * 8, device, cdtype, total_dataset_items=384, check_sanity_pairs=True,
+    )
     payload["preflight_tgrnn03_step0"] = preflight
-    torch.save(payload, init_pt)
+    _atomic_torch_save(payload, init_pt)
     del st
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    _clear_cuda_and_ipython_refs()
     print(f"[20L Step 1] Step-0 5/5 WHT-128 Tile4x128 preflight PASSED -> {init_pt}", flush=True)
     return init_pt
 
 
+def compute_kl_prune_dist_logits(
+    raw_ll: Any,
+    s1_scores: Sequence[float | None] | None = None,
+    alpha_scale: float = 0.38,
+) -> Any:
+    """Compute calibrated candidate logits for Lattice-KL pruning (`s1 + 0.38*raw_ll`, or `0.38*raw_ll`)."""
+    raw_arr = np.asarray(raw_ll, dtype=np.float64)
+    if s1_scores is not None and len(s1_scores) == len(raw_arr) and all(v is not None for v in s1_scores):
+        return np.asarray(s1_scores, dtype=np.float64) + float(alpha_scale) * raw_arr
+    return float(alpha_scale) * raw_arr
+
+
 def _load_kl_prune_lattices(
-    nbest_paths: Sequence[Path], bpe_tok: ByteLevelBpeTokenizer, n_lattices: int = 384, max_k: int = 24, max_len: int = 44,
-) -> list[list[tuple[list[int], int]]]:
-    lattices: list[list[tuple[list[int], int]]] = []
+    nbest_paths: Sequence[Path],
+    bpe_tok: ByteLevelBpeTokenizer,
+    n_lattices: int = 384,
+    max_k: int = 24,
+    max_len: int = 44,
+    val_mod: int = 20,
+    val_salt: str = "tgrnn03_val_v1",
+) -> list[list[tuple[list[int], int, float | None]]]:
+    """Load strictly training-split N-best lattices (excluding 5% `is_val_lattice_row` rows) with Stage-1 scores."""
+    lattices: list[list[tuple[list[int], int, float | None]]] = []
     for p in nbest_paths:
         if not p.exists():
             continue
@@ -270,16 +381,19 @@ def _load_kl_prune_lattices(
                 if not line.strip():
                     continue
                 row = json.loads(line)
+                if is_val_lattice_row(row, val_mod=val_mod, salt=val_salt):
+                    continue
                 cands = filter_eligible_candidates(row, max_k=max_k)
                 if len(cands) < 2:
                     continue
                 comm = row.get("committed_prefix", "") or ""
-                items: list[tuple[list[int], int]] = []
+                items: list[tuple[list[int], int, float | None]] = []
                 for c in cands:
                     ne = not bool(c.get("has_incomplete_tail", False))
                     sq, clen, _ = bpe_tok.frame_sequence(comm, c["text"], max_seq_len=max_len, include_eos=ne)
                     if len(sq) >= 2 and clen > 0:
-                        items.append((sq, clen))
+                        s1_val = float(c["total_score"]) if ("total_score" in c and c["total_score"] is not None) else None
+                        items.append((sq, clen, s1_val))
                 if len(items) >= 2:
                     lattices.append(items)
                 if len(lattices) >= n_lattices:
@@ -297,8 +411,10 @@ def prune_layers_iterative_lattice_kl(
     pin_last: int = 2,
     n_lattices: int = 384,
     pair_pool_size: int = 6,
+    val_mod: int = 20,
+    alpha_scale: float = 0.38,
 ) -> list[int]:
-    """Iterative 2-layer-at-a-time Lattice-KL pruning (`28L -> 26L -> 24L -> 22L -> 20L`)."""
+    """Iterative 2-layer-at-a-time Lattice-KL pruning (`28L -> 26L -> 24L -> 22L -> 20L`), strictly train-split only."""
     import torch
     import torch.nn.functional as F
 
@@ -319,7 +435,7 @@ def prune_layers_iterative_lattice_kl(
     if not active_layers:
         active_layers = list(range(n_src))
     bpe_tok = ByteLevelBpeTokenizer(pl["vocab_bytes_list"], pl["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
-    lattices = _load_kl_prune_lattices(nbest_paths, bpe_tok, n_lattices=n_lattices, max_k=24, max_len=44)
+    lattices = _load_kl_prune_lattices(nbest_paths, bpe_tok, n_lattices=n_lattices, max_k=24, max_len=44, val_mod=val_mod)
     assert lattices, f"No calibration lattices found in {nbest_paths} for KL layer pruning"
 
     cfg28 = make_tgrnn03_20l_1024_config(n_layers=n_src, d_ff=int(pl["layers"][0]["w_gate"].shape[0]))
@@ -327,13 +443,13 @@ def prune_layers_iterative_lattice_kl(
     cdtype = get_compute_dtype() if device == "cuda" else torch.float32
     student = build_student_module(pl, cfg28).to(device).eval()
 
-    # Flatten unique sequences for fast batched inference across all candidate layer subsets.
+    # Flatten unique sequences for fast length-sorted batched inference across all candidate layer subsets.
     flat_seqs: list[tuple[list[int], int]] = []
-    lat_spans: list[tuple[int, int]] = []
+    lat_spans: list[tuple[int, int, list[float | None]]] = []
     for items in lattices:
         s0 = len(flat_seqs)
-        flat_seqs.extend(items)
-        lat_spans.append((s0, len(flat_seqs)))
+        flat_seqs.extend((sq, clen) for sq, clen, _ in items)
+        lat_spans.append((s0, len(flat_seqs), [s1 for _, _, s1 in items]))
     seq_order = sorted(range(len(flat_seqs)), key=lambda i: len(flat_seqs[i][0]))
     bs = (96 if is_t4_or_low_vram() else 192) if device == "cuda" else 32
 
@@ -341,39 +457,53 @@ def prune_layers_iterative_lattice_kl(
     def eval_layer_subset_logprobs(layer_indices: Sequence[int]) -> list[torch.Tensor]:
         all_layers = student.layers
         scores = np.zeros(len(flat_seqs), dtype=np.float64)
-        for off in range(0, len(seq_order), bs):
-            sub_idx = seq_order[off : off + bs]
-            max_l = max(2, max(len(flat_seqs[i][0]) for i in sub_idx))
-            ids_t = torch.full((len(sub_idx), max_l), PAD_ID, dtype=torch.long, device=device)
-            amask = torch.zeros((len(sub_idx), max_l - 1), dtype=torch.bool, device=device)
-            for bi, si in enumerate(sub_idx):
-                sq, clen = flat_seqs[si]
-                ids_t[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
-                amask[bi, clen - 1 : len(sq) - 1] = True
-            inp, tgt = ids_t[:, :-1], ids_t[:, 1:]
-            x = F.embedding(inp, student.tok_emb.to(cdtype))
-            t_len, half = x.shape[1], cfg28.head_dim // 2
-            cos = student.cos_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
-            sin = student.sin_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
-            for li in layer_indices:
-                x = student._run_block(all_layers[li], x, cos, sin, False)
-            hf = student._rms(x, student.final_norm_w)
-            active_idx = amask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
-            out_flat = torch.zeros(inp.numel(), dtype=torch.float32, device=device)
-            if active_idx.numel() > 0:
-                hf_act = hf.reshape(-1, cfg28.d_model).index_select(0, active_idx)
-                tgt_act = tgt.reshape(-1).index_select(0, active_idx)
-                emb_c = student.tok_emb.to(hf_act.dtype)
-                lp_chunks = []
-                for ro in range(0, hf_act.shape[0], 512):
-                    lg = F.linear(hf_act[ro : ro + 512], emb_c).float()
-                    lp_chunks.append(lg.gather(1, tgt_act[ro : ro + 512].unsqueeze(1)).squeeze(1) - torch.logsumexp(lg, dim=-1))
-                out_flat = out_flat.scatter(0, active_idx, torch.cat(lp_chunks, dim=0))
-            step_lps = out_flat.view(len(sub_idx), max_l - 1).cpu().numpy()
-            for bi, si in enumerate(sub_idx):
-                sq, clen = flat_seqs[si]
-                scores[si] = float(np.sum(step_lps[bi, clen - 1 : len(sq) - 1]))
-        return [torch.tensor(scores[s0:s1], dtype=torch.float64) for s0, s1 in lat_spans]
+        pos = 0
+        step = bs
+        while pos < len(seq_order):
+            sub_idx = seq_order[pos : pos + step]
+            try:
+                max_l = max(2, max(len(flat_seqs[i][0]) for i in sub_idx))
+                ids_t = torch.full((len(sub_idx), max_l), PAD_ID, dtype=torch.long, device=device)
+                amask = torch.zeros((len(sub_idx), max_l - 1), dtype=torch.bool, device=device)
+                for bi, si in enumerate(sub_idx):
+                    sq, clen = flat_seqs[si]
+                    ids_t[bi, : len(sq)] = torch.tensor(sq, dtype=torch.long)
+                    amask[bi, clen - 1 : len(sq) - 1] = True
+                inp, tgt = ids_t[:, :-1], ids_t[:, 1:]
+                x = F.embedding(inp, student.tok_emb.to(cdtype))
+                t_len, half = x.shape[1], cfg28.head_dim // 2
+                cos = student.cos_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
+                sin = student.sin_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
+                for li in layer_indices:
+                    x = student._run_block(all_layers[li], x, cos, sin, False)
+                hf = student._rms(x, student.final_norm_w)
+                active_idx = amask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+                out_flat = torch.zeros(inp.numel(), dtype=torch.float32, device=device)
+                if active_idx.numel() > 0:
+                    hf_act = hf.reshape(-1, cfg28.d_model).index_select(0, active_idx)
+                    tgt_act = tgt.reshape(-1).index_select(0, active_idx)
+                    emb_c = student.tok_emb.to(hf_act.dtype)
+                    lp_chunks = []
+                    for ro in range(0, hf_act.shape[0], 512):
+                        lg = F.linear(hf_act[ro : ro + 512], emb_c).float()
+                        lp_chunks.append(lg.gather(1, tgt_act[ro : ro + 512].unsqueeze(1)).squeeze(1) - torch.logsumexp(lg, dim=-1))
+                    out_flat = out_flat.scatter(0, active_idx, torch.cat(lp_chunks, dim=0))
+                step_lps = out_flat.view(len(sub_idx), max_l - 1).cpu().numpy()
+                for bi, si in enumerate(sub_idx):
+                    sq, clen = flat_seqs[si]
+                    scores[si] = float(np.sum(step_lps[bi, clen - 1 : len(sq) - 1]))
+                pos += len(sub_idx)
+            except torch.cuda.OutOfMemoryError:
+                sys.last_traceback = None
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+                if step == 1:
+                    raise
+                step = max(1, step // 2)
+        return [
+            torch.tensor(compute_kl_prune_dist_logits(scores[s0:s1], s1_sc, alpha_scale=alpha_scale), dtype=torch.float64)
+            for s0, s1, s1_sc in lat_spans
+        ]
 
     parent_scores = eval_layer_subset_logprobs(list(range(n_src)))
     parent_probs = [F.softmax(sc, dim=0) for sc in parent_scores]
@@ -417,11 +547,14 @@ def prune_layers_iterative_lattice_kl(
             "mean_lattice_kl": round(best_kl, 6),
             "single_top6": [(li, round(kl_v, 6)) for kl_v, li in single_kls[:6]],
         })
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(json.dumps({
-            "target_layers": target_layers, "n_lattices": len(lattices),
-            "active_layers": active_layers, "rounds": rounds_log,
-        }, indent=2), encoding="utf-8")
+        _atomic_write_text(
+            out_json,
+            json.dumps({
+                "target_layers": target_layers, "n_lattices": len(lattices),
+                "val_mod": val_mod, "alpha_scale": alpha_scale,
+                "active_layers": active_layers, "rounds": rounds_log,
+            }, indent=2),
+        )
         print(
             f"[20L Step 2] Pruned {dropped} -> {len(active_layers)}L | mean_KL={best_kl:.5f} | "
             f"elapsed={(time.perf_counter() - t0) / 60:.1f}m",
@@ -429,9 +562,7 @@ def prune_layers_iterative_lattice_kl(
         )
 
     del student
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    _clear_cuda_and_ipython_refs()
     return active_layers
 
 
@@ -489,7 +620,7 @@ def prune_swiglu_channels_ridge(
     student = build_student_module(pl20, cfg_src).to(device).eval()
 
     seqs = [bpe_tok.frame_sequence("", s, max_seq_len=64, include_eos=True)[0] for s in clauses]
-    seqs = [sq for sq in seqs if len(sq) >= 3]
+    seqs = sorted((sq for sq in seqs if len(sq) >= 3), key=len)
     bs = 32 if device == "cuda" else 16
     batches: list[tuple[torch.Tensor, torch.Tensor]] = []
     for off in range(0, len(seqs), bs):
@@ -519,29 +650,42 @@ def prune_swiglu_channels_ridge(
             post_attn_batches: list[torch.Tensor] = []
             tok_count = 0
 
-            for (inp_cpu, valid_cpu), x_cpu in zip(batches, hidden_batches):
-                x = x_cpu.to(device, dtype=cdtype)
-                valid = valid_cpu.to(device)
-                b_sz, t_len, _ = x.shape
-                cos = student.cos_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
-                sin = student.sin_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
-                h = student._rms(x, blk.attn_norm_w)
-                q = student._rms(F.linear(h, blk.w_q.to(cdtype)).view(b_sz, t_len, cfg_src.n_heads, cfg_src.head_dim), blk.q_norm_w).transpose(1, 2)
-                k = student._rms(F.linear(h, blk.w_k.to(cdtype)).view(b_sz, t_len, cfg_src.n_kv_heads, cfg_src.head_dim), blk.k_norm_w).transpose(1, 2)
-                v = F.linear(h, blk.w_v.to(cdtype)).view(b_sz, t_len, cfg_src.n_kv_heads, cfg_src.head_dim).transpose(1, 2)
-                q = torch.cat([q[..., :half] * cos - q[..., half:] * sin, q[..., half:] * cos + q[..., :half] * sin], dim=-1)
-                k = torch.cat([k[..., :half] * cos - k[..., half:] * sin, k[..., half:] * cos + k[..., :half] * sin], dim=-1)
-                if kv_rep > 1:
-                    k, v = k.repeat_interleave(kv_rep, dim=1), v.repeat_interleave(kv_rep, dim=1)
-                ao = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).contiguous().view(b_sz, t_len, cfg_src.q_dim)
-                x_pa = x + F.linear(ao, blk.w_o.to(cdtype))
-                post_attn_batches.append(x_pa.cpu())
-
-                h2 = student._rms(x_pa, blk.ffn_norm_w)
-                z = (F.silu(F.linear(h2, blk.w_gate.to(cdtype)).float()) * F.linear(h2, blk.w_up.to(cdtype)).float())
-                z_v = z[valid].to(torch.float64)  # (N_batch, src_dff)
-                gram_zz.add_(z_v.T @ z_v)
-                tok_count += int(z_v.shape[0])
+            for (_, valid_cpu), x_cpu in zip(batches, hidden_batches):
+                b_total = x_cpu.shape[0]
+                pa_chunks: list[torch.Tensor] = []
+                pos, step = 0, b_total
+                while pos < b_total:
+                    try:
+                        x = x_cpu[pos : pos + step].to(device, dtype=cdtype)
+                        valid = valid_cpu[pos : pos + step].to(device)
+                        b_sz, t_len, _ = x.shape
+                        cos = student.cos_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
+                        sin = student.sin_buf[:t_len].view(1, 1, t_len, half).to(cdtype)
+                        h = student._rms(x, blk.attn_norm_w)
+                        q = student._rms(F.linear(h, blk.w_q.to(cdtype)).view(b_sz, t_len, cfg_src.n_heads, cfg_src.head_dim), blk.q_norm_w).transpose(1, 2)
+                        k = student._rms(F.linear(h, blk.w_k.to(cdtype)).view(b_sz, t_len, cfg_src.n_kv_heads, cfg_src.head_dim), blk.k_norm_w).transpose(1, 2)
+                        v = F.linear(h, blk.w_v.to(cdtype)).view(b_sz, t_len, cfg_src.n_kv_heads, cfg_src.head_dim).transpose(1, 2)
+                        q = torch.cat([q[..., :half] * cos - q[..., half:] * sin, q[..., half:] * cos + q[..., :half] * sin], dim=-1)
+                        k = torch.cat([k[..., :half] * cos - k[..., half:] * sin, k[..., half:] * cos + k[..., :half] * sin], dim=-1)
+                        if kv_rep > 1:
+                            k, v = k.repeat_interleave(kv_rep, dim=1), v.repeat_interleave(kv_rep, dim=1)
+                        ao = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).contiguous().view(b_sz, t_len, cfg_src.q_dim)
+                        x_pa = x + F.linear(ao, blk.w_o.to(cdtype))
+                        h2 = student._rms(x_pa, blk.ffn_norm_w)
+                        z = F.silu(F.linear(h2, blk.w_gate.to(cdtype)).float()) * F.linear(h2, blk.w_up.to(cdtype)).float()
+                        z_v = z[valid].to(torch.float64)
+                        gram_zz.add_(z_v.T @ z_v)
+                        tok_count += int(z_v.shape[0])
+                        pa_chunks.append(x_pa.cpu())
+                        pos += b_sz
+                    except torch.cuda.OutOfMemoryError:
+                        sys.last_traceback = None
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
+                        if step == 1:
+                            raise
+                        step = max(1, step // 2)
+                post_attn_batches.append(torch.cat(pa_chunks, dim=0) if len(pa_chunks) > 1 else pa_chunks[0])
 
             wg_new, wu_new, wd_new, _, rel_err = prune_swiglu_layer_ridge_from_gram(
                 blk.w_gate.detach().cpu().float().numpy(),
@@ -558,10 +702,24 @@ def prune_swiglu_channels_ridge(
             wd_t = torch.from_numpy(wd_new).to(device, dtype=cdtype)
             next_hidden: list[torch.Tensor] = []
             for x_pa_cpu in post_attn_batches:
-                x_pa = x_pa_cpu.to(device, dtype=cdtype)
-                h2 = student._rms(x_pa, blk.ffn_norm_w)
-                z_new = (F.silu(F.linear(h2, wg_t).float()) * F.linear(h2, wu_t).float()).to(cdtype)
-                next_hidden.append((x_pa + F.linear(z_new, wd_t)).cpu())
+                b_total = x_pa_cpu.shape[0]
+                nh_chunks: list[torch.Tensor] = []
+                pos, step = 0, b_total
+                while pos < b_total:
+                    try:
+                        x_pa = x_pa_cpu[pos : pos + step].to(device, dtype=cdtype)
+                        h2 = student._rms(x_pa, blk.ffn_norm_w)
+                        z_new = (F.silu(F.linear(h2, wg_t).float()) * F.linear(h2, wu_t).float()).to(cdtype)
+                        nh_chunks.append((x_pa + F.linear(z_new, wd_t)).cpu())
+                        pos += x_pa.shape[0]
+                    except torch.cuda.OutOfMemoryError:
+                        sys.last_traceback = None
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
+                        if step == 1:
+                            raise
+                        step = max(1, step // 2)
+                next_hidden.append(torch.cat(nh_chunks, dim=0) if len(nh_chunks) > 1 else nh_chunks[0])
             hidden_batches = next_hidden
 
             pruned_layers.append({
@@ -584,8 +742,7 @@ def prune_swiglu_channels_ridge(
             )
 
     cfg20 = make_tgrnn03_20l_1024_config(n_layers=n_layers, d_ff=target_dff)
-    out_pruned_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
+    _atomic_torch_save({
         "cfg": cfg20.__dict__,
         "vocab_bytes_list": pl28["vocab_bytes_list"],
         "compact_merges": pl28["compact_merges"],
@@ -600,9 +757,7 @@ def prune_swiglu_channels_ridge(
         "snlm_b_z": float(math.log(cfg20.vocab_size)),
     }, out_pruned_pt)
     del student
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    _clear_cuda_and_ipython_refs()
     print(
         f"[20L Step 3] Saved SwiGLU-pruned 20L (mean rel_L2={sum(layer_errs)/len(layer_errs):.4f}) -> "
         f"{out_pruned_pt} in {time.perf_counter() - t0:.1f}s",
@@ -731,10 +886,11 @@ def run_20l_1024_pipeline(phase: str, wd: Path, args: argparse.Namespace) -> Non
     if phase == "init_28l":
         return
 
-    kl_sources = [p for p in distill_paths if "5g_2code" in p.name] + [dev_paths["5g_2code"]]
+    kl_sources = [p for p in distill_paths if "5g_2code" in p.name] or list(distill_paths)
     if phase in ("pipeline_20l", "kl_prune_20l"):
         selected_20 = prune_layers_iterative_lattice_kl(
-            init_28_pt, kl_sources, kl_json, target_layers=20, step_drop=2, pin_first=2, pin_last=2, n_lattices=args.kl_lattices,
+            init_28_pt, kl_sources, kl_json, target_layers=20, step_drop=2, pin_first=2, pin_last=2,
+            n_lattices=args.kl_lattices, val_mod=args.val_mod,
         )
     else:
         selected_20 = [int(x) for x in json.loads(kl_json.read_text(encoding="utf-8"))["active_layers"]]
@@ -819,13 +975,13 @@ def run_compact_24k_pipeline(tier: str, phase: str, wd: Path, args: argparse.Nam
 
     if phase in (f"pipeline_{tier}", f"init_{tier}"):
         reuse_v = vocab_24k_pt if (vocab_24k_pt != init_pt and vocab_24k_pt.exists()) else None
-        # Step-0 initialization BEFORE online-KL distillation (never apply post-pretrain SVD or wipe trained RMSNorms).
+        # Step-0 clean fresh initialization BEFORE full-vocab online-KL distillation (svd_project=False per spec).
         compact_qwen3_bpe_and_init(
             init_pt, cfg, tigress, zh_lm, en_lexicon_path=en_lex,
             base_model_id=args.base_model, top_cjk_chars=9200, top_en_words=2800,
             cjk_merges_first=True, use_period_bos_eos=True,
-            svd_project=(args.compact_init == "svd"), gqa_group_align=(args.compact_init == "svd"),
-            reuse_vocab_from=reuse_v, fresh_init=(args.compact_init == "fresh"),
+            svd_project=False, gqa_group_align=False,
+            reuse_vocab_from=reuse_v, fresh_init=True,
             init_seed=(10512 if tier == "10l" else 12640),
         )
     if phase == f"init_{tier}":
@@ -835,6 +991,16 @@ def run_compact_24k_pipeline(tier: str, phase: str, wd: Path, args: argparse.Nam
     corpus_npy = _prepare_corpus_fast(wd, ckpt_dir, pl, "corpus_24k", args.corpus_rows_compact, blocklist, hufu_opt)
 
     if phase in (f"pipeline_{tier}", f"distill_{tier}"):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        cdtype = get_compute_dtype() if device == "cuda" else torch.float32
+        bpe_pf = ByteLevelBpeTokenizer(pl["vocab_bytes_list"], pl["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
+        st_pf = build_student_module(pl, cfg).to(device).eval()
+        run_hardware_and_throughput_preflight(
+            st_pf, bpe_pf, _collect_calib_clauses(blocklist, hufu_opt, n_clauses=128),
+            device, cdtype, total_dataset_items=args.distill_steps_compact * 128, check_sanity_pairs=False,
+        )
+        del st_pf
+        _clear_cuda_and_ipython_refs()
         distilled_pt = run_online_kl_distill(
             distilled_pt, ckpt_dir / f"phase3_tgrnn03_24k_{tag_short}_resume.pt",
             pl, pl["qwen_ids_for_compact"], corpus_npy, cfg,
@@ -897,6 +1063,37 @@ def run_self_test() -> None:
     # Verify deterministic val split predicate across stdlib path.
     val_hits = sum(1 for i in range(1000) if is_val_lattice_row({"expected": [f"测试句子{i}"]}, val_mod=20))
     assert 30 <= val_hits <= 75, f"Unexpected 5% val split count: {val_hits}/1000"
+
+    # Verify resolve_chime_dev_paths TGRLM06 discovery order and host-RAM teacher selection guard (stdlib path).
+    with tempfile.TemporaryDirectory() as td_dev:
+        nb_d = Path(td_dev)
+        (nb_d / "chime_dev_trie35m_2code.jsonl.gz").write_bytes(b"")
+        (nb_d / "chime_dev_trie35m_std.jsonl.gz").write_bytes(b"")
+        assert resolve_chime_dev_paths(nb_d)["5g_2code"].name == "chime_dev_trie35m_2code.jsonl.gz"
+        (nb_d / "chime_dev_trie98m_2code.jsonl.gz").write_bytes(b"")
+        assert resolve_chime_dev_paths(nb_d)["5g_2code"].name == "chime_dev_trie98m_2code.jsonl.gz"
+        (nb_d / "chime_dev_tgrlm06_2code.jsonl.gz").write_bytes(b"")
+        (nb_d / "chime_dev_tgrlm06_std.jsonl.gz").write_bytes(b"")
+        assert resolve_chime_dev_paths(nb_d)["5g_2code"].name == "chime_dev_tgrlm06_2code.jsonl.gz"
+        assert resolve_chime_dev_paths(nb_d)["5g_std"].name == "chime_dev_tgrlm06_std.jsonl.gz"
+        assert resolve_chime_dev_paths(nb_d, prefer_prefix="qwen06b_")["5g_2code"].name == "chime_dev_tgrlm06_2code.jsonl.gz"
+
+    assert select_online_teacher_id("auto", 22 * 1024**3, 12 * 1024**3) == "Qwen/Qwen3-4B-Base"
+    assert select_online_teacher_id("auto", 22 * 1024**3, 52 * 1024**3) == "Qwen/Qwen3-8B-Base"
+    assert select_online_teacher_id("auto", 40 * 1024**3, 12 * 1024**3) == "Qwen/Qwen3-8B-Base"
+    assert select_online_teacher_id("auto", 15 * 1024**3, 52 * 1024**3) == "Qwen/Qwen3-0.6B-Base"
+    assert neural_rerank_k_cap(24, True, False) == 5
+    assert neural_rerank_k_cap(24, False, False) == 8
+    assert neural_rerank_k_cap(24, True, True) == 24 and neural_rerank_k_cap(24, False, True) == 24
+
+    # Verify --compact-init rejects falsified "svd".
+    ap_check = build_arg_parser()
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            ap_check.parse_args(["--compact-init", "svd"])
+        raise AssertionError("--compact-init svd must be rejected")
+    except SystemExit:
+        pass
 
     if np is None:
         hdr = bytearray(HEADER_SIZE)
@@ -979,12 +1176,22 @@ def run_self_test() -> None:
         assert rd_wht.active_fusion_params(True, True)["alpha"] == np.float32(0.50)
         assert abs(rd_wht.bos_char_scale(False) - 0.75) < 1e-6 and abs(rd_wht.bos_char_scale(True) - 1.0) < 1e-6
 
-        # Exact-Z sum_v P(v|h) == 1.0 +- 1e-5
-        hf0 = rd_wht.forward_hidden([BOS_ID], quant_mode="f32")[0]
-        logits0 = (rd_wht.lm_head @ hf0).astype(np.float64)
-        lse0 = float(np.max(logits0)) + math.log(float(np.sum(np.exp(logits0 - np.max(logits0)))))
-        prob_sum = float(np.sum(np.exp(logits0 - lse0)))
-        assert abs(prob_sum - 1.0) < 1e-5, f"Exact-Z sum drift: {prob_sum}"
+        # Pure NumpyTgrnn02Reader rejects TGRNN03 (no magic __new__ class switch); open_numpy_tgrnn_reader dispatches.
+        try:
+            NumpyTgrnn02Reader(p_wht)
+            raise AssertionError("NumpyTgrnn02Reader must reject TGRNN03 magic")
+        except AssertionError as exc:
+            assert "Expected TGRNN02 magic" in str(exc)
+
+        # Exact-Z sum_v exp(step_ln_prob(h, v)) == 1.0 (< 1e-6) identically under i8, i16, AND f32!
+        for qm in ("i8", "i16", "f32"):
+            hf_qm = rd_wht.forward_hidden([BOS_ID], quant_mode=qm)[0]
+            lps_qm = rd_wht.exact_z_step_log_probs(hf_qm, quant_mode=qm)
+            prob_sum_qm = float(np.sum(np.exp(lps_qm)))
+            assert abs(prob_sum_qm - 1.0) < 1e-6, f"Exact-Z sum drift under quant_mode={qm}: {prob_sum_qm}"
+            assert float(np.max(lps_qm)) <= 1e-12, f"Exact-Z positive log-prob under quant_mode={qm}: {np.max(lps_qm)}"
+            ll_single, _ = rd_wht.score_candidate("", "我", include_eos=False, has_fivegram=True, quant_mode=qm)
+            assert abs(ll_single - float(lps_qm[wo_id])) < 1e-12, f"score_candidate numerator mismatch under {qm}"
 
         # WHT-128 folded vs plain unfolded close agreement (< 2e-2 nats under s4 quant)
         rd_plain = NumpyTgrnn03ExactZReader(p_plain)
@@ -1026,6 +1233,44 @@ def run_self_test() -> None:
         # "我" and "我们" each merge to 1 token (filtered by len >= 2), leaving "我们abc" and "abc我们" (16 rows).
         assert dst_arr.shape[0] == 16, f"Expected 16 retokenized rows, got {dst_arr.shape}"
         assert int(dst_arr[0, 0]) == BOS_ID and int(dst_arr[0, 1]) == women_id and int(dst_arr[0, 2]) == _ab_id
+
+        # 3b. Lattice-KL loader strictly excludes 5% val split & scales logits by (s1 + 0.38*raw_ll) / (0.38*raw_ll).
+        kl_nb_p = Path(td) / "kl_prune_test.jsonl.gz"
+        raw_kl_rows = []
+        for idx_k in range(80):
+            raw_kl_rows.append({
+                "expected": [f"训练验证样本{idx_k}"],
+                "committed_prefix": "",
+                "candidates": [
+                    {"text": "我们", "total_score": -10.0, "has_incomplete_tail": False},
+                    {"text": "我", "total_score": -10.5, "has_incomplete_tail": False},
+                ],
+            })
+        with gzip.open(kl_nb_p, "wt", encoding="utf-8") as f_kl:
+            for r_kl in raw_kl_rows:
+                f_kl.write(json.dumps(r_kl, ensure_ascii=False) + "\n")
+        n_val_kl = sum(1 for r_kl in raw_kl_rows if is_val_lattice_row(r_kl, val_mod=20))
+        assert n_val_kl > 0
+        loaded_kl = _load_kl_prune_lattices([kl_nb_p], rd_wht.tokenizer, n_lattices=100, val_mod=20)
+        assert len(loaded_kl) == len(raw_kl_rows) - n_val_kl, f"Val rows leaked into KL pruner: {len(loaded_kl)} vs {len(raw_kl_rows) - n_val_kl}"
+        assert loaded_kl[0][0][2] == -10.0 and loaded_kl[0][1][2] == -10.5
+        d_fused = compute_kl_prune_dist_logits([-20.0, -10.0], [-10.0, -10.5], alpha_scale=0.38)
+        d_scaled = compute_kl_prune_dist_logits([-20.0, -10.0], None, alpha_scale=0.38)
+        assert abs(d_fused[0] - (-17.6)) < 1e-9 and abs(d_fused[1] - (-14.3)) < 1e-9
+        assert abs(d_scaled[0] - (-7.6)) < 1e-9 and abs(d_scaled[1] - (-3.8)) < 1e-9
+
+        # Dynamic gate extraction check: bo_mult from top0_min_fg_order, <4-key cap, unk_cjk, top0_isolated_2char_w.
+        dyn_row = {
+            "raw_input": "abc", "committed_prefix": "", "top0_min_fg_order": 2, "top0_isolated_2char_w": 0.90,
+            "candidates": [
+                {"text": "我们", "total_score": -10.0},
+                {"text": "我们", "total_score": -10.5, "matched_word_w": 0.85},  # blocked by iso2_w (<= 0.90 + 0.10)
+                {"text": "鹭", "total_score": -10.5, "matched_word_w": 2.0},     # blocked by unk_cjk
+                {"text": "我", "total_score": -10.5, "matched_word_w": 2.0},     # eligible
+            ],
+        }
+        b_mult, s_cap, e_blk = _extract_row_dynamic_gates(dyn_row, dyn_row["candidates"], rd_wht.tokenizer, is_5g=True, is_2code=False)
+        assert b_mult == 3.0 and s_cap is True and e_blk == [False, True, True, False], (b_mult, s_cap, e_blk)
 
     # 4. SwiGLU ridge refit unit test: low-rank / sparse-channel FFN should reconstruct with < 1e-3 relative L2 error!
     rng_s = np.random.default_rng(77)
@@ -1078,7 +1323,52 @@ def run_self_test() -> None:
     )
     assert cv_res["params"]["char_gamma"] == 0.0 and cv_res["params"]["bos_scale"] == 1.0
     assert 0.15 <= cv_res["params"]["alpha"] <= 0.96
+    assert cv_res["params"] in cv_res["fold_params"], "Exported params must come from CV fold-validated winners"
     assert cv_res["cv_oof_hits"] >= 90, f"Unexpected low CV hits on synthetic data: {cv_res}"
+
+    # 5b. Verify exact decoder.rs top_k cap (5g_std=5, 3g_std=8) & bo_gate / <4-key dynamic gates in CV calibrator.
+    n_cap, k_full = 20, 10
+    s1_c = np.tile(np.array([-10.0, -10.3, -10.4, -10.5, -10.6, -10.7, -10.8, -10.9, -11.0, -11.1]), (n_cap, 1))
+    lm1_c = s1_c + 1.0
+    f_c = np.full((n_cap, k_full), -2.0)
+    r_c = np.full((n_cap, k_full), -5.0)
+    e_c = np.full((n_cap, k_full), -1.0)
+    r_c[:, 5] = 15.0  # gold at rank #6 (index 5): outside 5g_std top_k=5, inside 3g_std top_k=8!
+    gold_c = np.zeros((n_cap, k_full), dtype=np.bool_)
+    gold_c[:, 5] = True
+    valid_c = np.ones((n_cap, k_full), dtype=np.bool_)
+    z_bool = np.zeros((n_cap, k_full), dtype=np.bool_)
+    res_5s = calibrate_tgrnn03_5fold_cv_from_arrays(
+        s1_c, lm1_c, f_c, r_c, e_c, np.ones((n_cap, k_full)), valid_c, gold_c, valid_c, z_bool, z_bool,
+        is_5g=True, is_2code=False, fixed_bos_scale=1.0, n_folds=5,
+    )
+    res_3s = calibrate_tgrnn03_5fold_cv_from_arrays(
+        s1_c, lm1_c, f_c, r_c, e_c, np.ones((n_cap, k_full)), valid_c, gold_c, valid_c, z_bool, z_bool,
+        is_5g=False, is_2code=False, fixed_bos_scale=1.0, n_folds=5,
+    )
+    assert res_5s["top_k_cap"] == 5 and res_5s["selected_cv_hits"] == 0, f"5g_std leaked rank #6: {res_5s}"
+    assert res_3s["top_k_cap"] == 8 and res_3s["selected_cv_hits"] == n_cap, f"3g_std missed rank #6: {res_3s}"
+
+    # Verify bo_gate opens gate above max(gates)=4.5 in 5g_std, and short_key_cap enforces min(eff_gate, 1.2).
+    s1_bo = np.tile(np.array([-10.0, -15.0]), (n_cap, 1))  # gap = 5.0 > 4.5
+    lm1_bo = s1_bo + 1.0
+    r_bo = np.tile(np.array([-5.0, 20.0]), (n_cap, 1))
+    gold_bo = np.tile(np.array([False, True]), (n_cap, 1))
+    val_bo = np.ones((n_cap, 2), dtype=np.bool_)
+    z_bo = np.zeros((n_cap, 2), dtype=np.bool_)
+    res_no_bo = calibrate_tgrnn03_5fold_cv_from_arrays(
+        s1_bo, lm1_bo, np.zeros((n_cap, 2)), r_bo, np.zeros((n_cap, 2)), np.ones((n_cap, 2)), val_bo, gold_bo, val_bo, z_bo, z_bo,
+        is_5g=True, is_2code=False, fixed_bos_scale=1.0, bo_gate=1.10, bo_mult=np.zeros(n_cap), n_folds=5,
+    )
+    res_with_bo = calibrate_tgrnn03_5fold_cv_from_arrays(
+        s1_bo, lm1_bo, np.zeros((n_cap, 2)), r_bo, np.zeros((n_cap, 2)), np.ones((n_cap, 2)), val_bo, gold_bo, val_bo, z_bo, z_bo,
+        is_5g=True, is_2code=False, fixed_bos_scale=1.0, bo_gate=1.10, bo_mult=np.ones(n_cap), n_folds=5,
+    )
+    res_short_cap = calibrate_tgrnn03_5fold_cv_from_arrays(
+        s1_bo, lm1_bo, np.zeros((n_cap, 2)), r_bo, np.zeros((n_cap, 2)), np.ones((n_cap, 2)), val_bo, gold_bo, val_bo, z_bo, z_bo,
+        is_5g=True, is_2code=False, fixed_bos_scale=1.0, bo_gate=1.10, bo_mult=np.ones(n_cap), short_key_cap=np.ones(n_cap, dtype=np.bool_), n_folds=5,
+    )
+    assert res_no_bo["selected_cv_hits"] == 0 and res_with_bo["selected_cv_hits"] == n_cap and res_short_cap["selected_cv_hits"] == 0
 
     print(
         f"[self-test tgrnn03] PASS in {(time.perf_counter() - t0)*1000:.1f} ms "
@@ -1087,7 +1377,7 @@ def run_self_test() -> None:
     )
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Train & export TGRNN03 Tile4x128 WHT-128 SLMs (20L-1024 ceiling & 24K 10L-512 / 12L-640 compact).")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument(
@@ -1106,7 +1396,7 @@ def main() -> None:
     ap.add_argument("--specialist-tgrnn", type=Path, default=None)
     ap.add_argument("--specialist-weight", type=float, default=0.35)
     ap.add_argument("--teacher-bs", type=int, default=64)
-    ap.add_argument("--compact-init", choices=["fresh", "svd"], default="fresh")
+    ap.add_argument("--compact-init", choices=["fresh"], default="fresh")
     ap.add_argument("--kl-lattices", type=int, default=384)
     ap.add_argument("--swiglu-clauses", type=int, default=512)
     ap.add_argument("--corpus-rows-20l", type=int, default=600_000)
@@ -1120,6 +1410,11 @@ def main() -> None:
     ap.add_argument("--save-every-sec", type=float, default=105.0)
     ap.add_argument("--out-bin", type=Path, default=None)
     ap.add_argument("--out-report", type=Path, default=None)
+    return ap
+
+
+def main() -> None:
+    ap = build_arg_parser()
     args = ap.parse_args()
     if args.self_test:
         run_self_test()

@@ -34,7 +34,6 @@ from tgrnn02_common import (  # noqa: E402
     ARCH_FLAGS_E4_EXACT_Z,
     ARCH_FLAGS_E4_SNLM,
     ARCH_FLAGS_EXACT_Z,
-    ARCH_FLAGS_TGRNN03,
     BOS_ID,
     EOS_ID,
     FLAG_BPE_TOKENIZER,
@@ -44,8 +43,6 @@ from tgrnn02_common import (  # noqa: E402
     FLAG_NO_LM_BIAS,
     FLAG_QK_NORM,
     FLAG_TIED_LM_HEAD,
-    FLAG_TILE_4X128_S4_F16,
-    FLAG_WHT128_WDOWN,
     GPT2_B2U,
     HEADER_SIZE,
     MAX_HIST_TOKENS,
@@ -53,21 +50,16 @@ from tgrnn02_common import (  # noqa: E402
     ByteLevelBpeTokenizer,
     NumpyTgrnn02ExactZReader,
     NumpyTgrnn02Reader,
-    NumpyTgrnn03ExactZReader,
     Tgrnn02Config,
-    Tgrnn03Config,
     blend_tgrnn_specialist_teacher_scores,
     build_or_load_bpe_corpus,
     build_student_module,
     compact_qwen3_bpe_and_init,
     estimate_tgrnn02_bytes,
-    estimate_tgrnn03_bytes,
     find_existing_bpe_corpus,
     make_synthetic_tgrnn02_weights,
-    make_synthetic_tgrnn03_weights,
     normalize_bpe_text,
     np,
-    open_numpy_tgrnn_reader,
     pack_nbest_lattices,
     qwen_piece_to_bytes,
     resolve_chime_dev_paths,
@@ -81,7 +73,6 @@ from tgrnn02_common import (  # noqa: E402
     select_bi_layers,
     stage2_max_cand_gap,
     write_tgrnn02_binary,
-    write_tgrnn03_binary,
 )
 
 
@@ -286,10 +277,6 @@ def run_self_test() -> None:
     est_10l = estimate_tgrnn02_bytes(cfg10)
     assert 20_800_000 <= est_8l <= 21_600_000, f"Unexpected 8L-v3 projected size: {est_8l}"
     assert 24_800_000 <= est_10l <= 25_600_000, f"Unexpected 10L-v3 projected size: {est_10l}"
-    est_v3_10l = estimate_tgrnn03_bytes(Tgrnn03Config(vocab_size=24576, d_model=512, n_layers=10, n_heads=8, n_kv_heads=4, head_dim=64, d_ff=1536))
-    est_v3_12l = estimate_tgrnn03_bytes(Tgrnn03Config(vocab_size=24576, d_model=640, n_layers=12, n_heads=10, n_kv_heads=2, head_dim=64, d_ff=1792))
-    assert 21.0 <= est_v3_10l / (1024**2) <= 24.0, f"Unexpected TGRNN03 10L-512 projected MiB: {est_v3_10l / (1024**2):.2f}"
-    assert 33.0 <= est_v3_12l / (1024**2) <= 37.0, f"Unexpected TGRNN03 12L-640 projected MiB: {est_v3_12l / (1024**2):.2f}"
 
     # Verify BI layer selection invariants: [0] + top_k_interior + [last].
     sel_10 = select_bi_layers([0.1 + 0.01 * ((i * 7) % 13) for i in range(28)], target_layers=10, pin_first=1, pin_last=1)
@@ -392,18 +379,9 @@ def run_self_test() -> None:
         assert rd_e4u.use_emb_int4 and rd_e4u.lm_head is not rd_e4u.tok_emb
         assert math.isfinite(rd_e4u.score_candidate("", "虎码 Rust", include_eos=True)[0])
 
-        cfg_v3 = Tgrnn03Config(vocab_size=len(vocab_bytes), d_model=128, n_layers=2, n_heads=2, n_kv_heads=1, head_dim=64, d_ff=256, max_seq_len=32, arch_flags=ARCH_FLAGS_TGRNN03)
-        bin_v3 = Path(td) / "test_v3_tile.tgrnn"
-        n_v3 = write_tgrnn03_binary(bin_v3, cfg_v3, vocab_bytes, merges, make_synthetic_tgrnn03_weights(cfg_v3, seed=439))
-        assert n_v3 == bin_v3.stat().st_size == estimate_tgrnn03_bytes(cfg_v3, v_blob_len, len(merges))
-        rd_v3 = NumpyTgrnn02ExactZReader(bin_v3)
-        assert isinstance(rd_v3, NumpyTgrnn03ExactZReader) and rd_v3.has_wht128_wdown
-        assert math.isfinite(rd_v3.score_candidate("上文", "虎码 Rust", include_eos=True, has_fivegram=True)[0])
-
     print(
         f"[self-test] PASS in {(time.perf_counter() - t0)*1000:.1f} ms "
-        f"(TGRNN02 + TGRNN03 Tile4x128 WHT-128 verified; 8L={est_8l/1e6:.2f}MB, 10L={est_10l/1e6:.2f}MB, "
-        f"v3-10L={est_v3_10l/(1024**2):.2f}MiB, v3-12L={est_v3_12l/(1024**2):.2f}MiB)"
+        f"(TGRNN02 BPE + e4_l4 Exact-Z verified; 8L={est_8l/1e6:.2f}MB, 10L={est_10l/1e6:.2f}MB)"
     )
 
 
@@ -545,7 +523,6 @@ __all__ = [
     "ARCH_FLAGS_E4_EXACT_Z",
     "ARCH_FLAGS_E4_SNLM",
     "ARCH_FLAGS_EXACT_Z",
-    "ARCH_FLAGS_TGRNN03",
     "ASSISTANT_HONORIFIC_RE",
     "BOS_ID",
     "ByteLevelBpeTokenizer",
@@ -558,24 +535,19 @@ __all__ = [
     "FLAG_NO_LM_BIAS",
     "FLAG_QK_NORM",
     "FLAG_TIED_LM_HEAD",
-    "FLAG_TILE_4X128_S4_F16",
-    "FLAG_WHT128_WDOWN",
     "GPT2_B2U",
     "HEADER_SIZE",
     "MAX_HIST_TOKENS",
     "NumpyTgrnn02ExactZReader",
     "NumpyTgrnn02Reader",
-    "NumpyTgrnn03ExactZReader",
     "PAD_ID",
     "SENT_SPLIT_RE",
     "Tgrnn02Config",
-    "Tgrnn03Config",
     "URL_RE",
     "build_or_load_pretrain_corpus",
     "build_student_module",
     "compact_qwen3_bpe_and_svd_init",
     "estimate_tgrnn02_bytes",
-    "estimate_tgrnn03_bytes",
     "is_cjk_cp",
     "is_contaminated",
     "load_decontam_blocklist",
@@ -583,7 +555,6 @@ __all__ = [
     "make_v3_512_config",
     "normalize_bpe_text",
     "open_maybe_gz",
-    "open_numpy_tgrnn_reader",
     "parse_expected_alts",
     "qwen_piece_to_bytes",
     "resolve_chime_dev_paths",
@@ -594,7 +565,6 @@ __all__ = [
     "run_self_test",
     "stage2_max_cand_gap",
     "write_tgrnn02_binary",
-    "write_tgrnn03_binary",
 ]
 
 
