@@ -49,7 +49,8 @@ pub fn save_persisted_config(user_dir: &Path, config: &DecodeConfig) -> Result<(
 }
 
 pub const DEFAULT_FIVEGRAM_CANDIDATES: &[&str] = &[
-    "tiger-fivegram-trie135m.bin", "tiger-fivegram-trie35m.bin", "sentence-fivegram-mobile.bin",
+    "tiger-fivegram-trie135m.bin", "tiger-fivegram-trie35m.bin", "tiger-fivegram-trie25m.bin",
+    "sentence-fivegram-mobile.bin",
 ];
 
 pub const DEFAULT_NEURAL_CANDIDATES: &[&str] = &[
@@ -62,8 +63,9 @@ pub enum ModelSelection<'a> { Auto, Path(&'a Path), Disabled }
 
 fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
     match path.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("") {
-        f @ "tiger-fivegram-trie135m.bin" => format!("TGRLM04-Max ({f})"),
-        f @ "tiger-fivegram-trie35m.bin" => format!("TGRLM04 ({f})"),
+        f @ "tiger-fivegram-trie135m.bin" => format!("{}-Max ({f})", fg.format_tag()),
+        f @ "tiger-fivegram-trie35m.bin" => format!("{} ({f})", fg.format_tag()),
+        f @ "tiger-fivegram-trie25m.bin" => format!("{} ({f})", fg.format_tag()),
         "" => fg.format_tag().to_string(),
         f => format!("{} ({f})", fg.format_tag()),
     }
