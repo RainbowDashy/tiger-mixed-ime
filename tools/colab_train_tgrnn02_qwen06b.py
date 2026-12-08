@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab GPU trainer for intact-width `Qwen3-0.6B` Stage-2 SLMs (`TGRNN02` + `FLAG_EXACT_LOG_Z`)."""
+"""Colab GPU trainer for `Qwen3-0.6B` Stage-2 SLMs: intact `28L`/`16L` (`e8_l4`) and Minitron `16L-768` (~77.0 MB `e4_l4` `16K` `Exact-Z`)."""
 
 from __future__ import annotations
 
@@ -19,13 +19,14 @@ if str(TOOLS_DIR) not in sys.path:
 
 from colab_common import char_edit_distance, is_contaminated, load_decontam_blocklist, load_hf_token_silently  # noqa: E402
 from tgrnn02_common import (  # noqa: E402
-    ARCH_FLAGS_EXACT_Z, BOS_ID, EOS_ID, FLAG_EXACT_LOG_Z, HEADER_SIZE, PAD_ID,
-    ByteLevelBpeTokenizer, NumpyTgrnn02ExactZReader, Tgrnn02Config,
-    apply_calibrated_tgrnn02_params, build_or_load_bpe_corpus, build_student_module,
-    collect_tgrnn02_distill_queries, compact_qwen3_bpe_and_init, eval_and_calibrate_tgrnn02,
-    get_compute_dtype, is_t4_or_low_vram, make_synthetic_tgrnn02_weights, normalize_bpe_text,
-    np, pack_nbest_lattices, resolve_chime_dev_paths, run_online_kl_distill,
-    score_nbest_with_teacher, write_tgrnn02_binary,
+    ARCH_FLAGS_E4_EXACT_Z, ARCH_FLAGS_EXACT_Z, BOS_ID, EOS_ID, FLAG_EMB_INT4_G64, FLAG_EXACT_LOG_Z,
+    HEADER_SIZE, PAD_ID, ByteLevelBpeTokenizer, NumpyTgrnn02ExactZReader, Tgrnn02Config,
+    blend_tgrnn_specialist_teacher_scores, build_or_load_bpe_corpus, build_student_module,
+    collect_tgrnn02_distill_queries, compact_qwen3_bpe_and_init, estimate_tgrnn02_bytes,
+    find_existing_bpe_corpus, get_compute_dtype, is_t4_or_low_vram, make_synthetic_tgrnn02_weights,
+    normalize_bpe_text, np, pack_nbest_lattices, resolve_chime_dev_paths, resolve_k24_distill_specs,
+    run_exact_z_lattice_qat_and_export, run_online_kl_distill, score_hf_model_block_influence,
+    score_nbest_with_teacher, select_bi_layers, write_tgrnn02_binary,
 )
 
 PREFLIGHT_SANITY_PAIRS: list[tuple[str, str]] = [
@@ -41,6 +42,16 @@ def make_qwen06b_config(n_layers: int = 28) -> Tgrnn02Config:
         vocab_size=32768, d_model=1024, n_layers=n_layers, n_heads=16, n_kv_heads=8, head_dim=128,
         d_ff=3072, max_seq_len=64, rope_theta=1000000.0, rms_eps=1e-6, top_k_rerank=24,
         bos_id=BOS_ID, eos_id=EOS_ID, bos_first_tok_scale=1.0, arch_flags=ARCH_FLAGS_EXACT_Z,
+        bo_gate_3g=0.0, bo_gate_5g=1.10, bo_gate_5g_2code=1.40,
+    )
+
+
+def make_qwen06b_768_config(n_layers: int = 16) -> Tgrnn02Config:
+    assert 1 <= n_layers <= 28
+    return Tgrnn02Config(
+        vocab_size=16384, d_model=768, n_layers=n_layers, n_heads=12, n_kv_heads=4, head_dim=64,
+        d_ff=2304, max_seq_len=64, rope_theta=1000000.0, rms_eps=1e-6, top_k_rerank=24,
+        bos_id=BOS_ID, eos_id=EOS_ID, bos_first_tok_scale=1.0, arch_flags=ARCH_FLAGS_E4_EXACT_Z,
         bo_gate_3g=0.0, bo_gate_5g=1.10, bo_gate_5g_2code=1.40,
     )
 
@@ -119,7 +130,7 @@ def run_phase1_init_and_bi(
                 snlm_z_list.append(torch.logsumexp(torch.nn.functional.linear(hf_v, emb_f), dim=-1).cpu())
 
     bi_scores = (bi_sum / max(1.0, bi_cnt)).cpu().tolist()
-    selected_16_layers = sorted([0, 1] + sorted(range(2, 26), key=lambda li: -bi_scores[li])[:12] + [26, 27])
+    selected_16_layers = select_bi_layers(bi_scores, target_layers=16, pin_first=2, pin_last=2)
     h_cat, z_cat = torch.cat(snlm_h_list, dim=0), torch.cat(snlm_z_list, dim=0)
     h_aug = torch.cat([h_cat, torch.ones((h_cat.shape[0], 1), dtype=torch.float32)], dim=1)
     sol = torch.linalg.solve(h_aug.T @ h_aug + 1e-2 * torch.eye(h_aug.shape[1], dtype=torch.float32), h_aug.T @ z_cat)
@@ -212,220 +223,176 @@ def build_teacher_scores(
     return ens_gz
 
 
-def run_exact_z_lattice_qat_and_export(
-    tag: str, n_layers: int, init_state_dict: dict[str, Any], base_payload: dict[str, Any],
-    packed_regimes: list[tuple[dict[str, Any], float]], corpus_npy: Path, dev_paths: dict[str, Path],
-    ckpt_dir: Path, out_bin: Path, steps: int = 1800, lr_peak: float = 2.5e-5, lr_min: float = 3.0e-6,
-    micro_nb_bs: int = 4, grad_accum: int = 4, grad_checkpoint: bool = True, seed: int = 2026,
-) -> dict[str, Any]:
+def _resolve_16l_768_bi_layers(wd: Path, ckpt_dir: Path, base_model: str, blocklist: Path, hufu_opt: Path | None) -> tuple[list[float], list[int]]:
     import torch
-    import torch.nn.functional as F
 
-    cfg = make_qwen06b_config(n_layers=n_layers)
-    bpe_tok = ByteLevelBpeTokenizer(base_payload["vocab_bytes_list"], base_payload["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
-    layer_keys = ("attn_norm_w", "w_q", "w_k", "w_v", "q_norm_w", "k_norm_w", "w_o", "ffn_norm_w", "w_gate", "w_up", "w_down")
-    pl_model = {
-        "tok_emb": init_state_dict["tok_emb"], "final_norm_w": init_state_dict["final_norm_w"], "snlm_w_z": init_state_dict["snlm_w_z"],
-        "layers": [{k: init_state_dict[f"layers.{i}.{k}"] for k in layer_keys} for i in range(n_layers)],
-        "snlm_b_z": float(init_state_dict["snlm_b_z"].item()) if hasattr(init_state_dict["snlm_b_z"], "item") else float(init_state_dict["snlm_b_z"]),
-    }
-    bf16_cpu = lambda sd: {k: (v.detach().cpu().to(torch.bfloat16) if v.is_floating_point() and v.ndim >= 2 else v.detach().cpu()) for k, v in sd.items()}
+    shared_bi_json = wd / "ckpt_tgrnn02" / "qwen06b_bi_scores.json"
+    intact_pt = ckpt_dir / "phase1_qwen06b_intact.pt"
+    if shared_bi_json.exists():
+        rec = json.loads(shared_bi_json.read_text(encoding="utf-8"))
+        if rec.get("base_model_id") == base_model and isinstance(rec.get("bi_scores"), list):
+            bi_scores = [float(x) for x in rec["bi_scores"]]
+            return bi_scores, select_bi_layers(bi_scores, target_layers=16, pin_first=2, pin_last=2)
+    if intact_pt.exists():
+        pl_int = torch.load(intact_pt, map_location="cpu", weights_only=False)
+        if "bi_scores" in pl_int:
+            bi_scores = [float(x) for x in pl_int["bi_scores"]]
+            sel = [int(x) for x in pl_int.get("selected_16_layers", select_bi_layers(bi_scores, target_layers=16, pin_first=2, pin_last=2))]
+            del pl_int
+            return bi_scores, sel
+        del pl_int
+    bi_scores = score_hf_model_block_influence(base_model, blocklist, hufu_opt, n_sents=512, cache_json=shared_bi_json)
+    return bi_scores, select_bi_layers(bi_scores, target_layers=16, pin_first=2, pin_last=2)
 
-    step0_pt, mid_pt, final_pt, resume_pt = (ckpt_dir / f"{tag}_{s}.pt" for s in ("step0", "qat_mid", "qat_final", "qat_resume"))
-    st_ptq = build_student_module(pl_model, cfg).cuda().eval()
-    torch.save(bf16_cpu(st_ptq.state_dict()), step0_pt)
-    del st_ptq
-    gc.collect()
-    torch.cuda.empty_cache()
 
-    cdtype = get_compute_dtype()
-    if is_t4_or_low_vram():
-        micro_nb_bs = min(micro_nb_bs, 2)
-    scaler = torch.amp.GradScaler("cuda", enabled=(cdtype == torch.float16))
+def run_16l_768_phases(
+    phase: str,
+    wd: Path,
+    ckpt_dir: Path,
+    nb_dir: Path,
+    tigress: Path,
+    zh_lm: Path,
+    en_lex: Path,
+    blocklist: Path,
+    hufu_opt: Path | None,
+    args: argparse.Namespace,
+) -> None:
+    import torch
 
-    if not final_pt.exists():
-        st = build_student_module(pl_model, cfg, grad_checkpoint=grad_checkpoint).cuda()
-        st.train()
-        opt = torch.optim.AdamW(st.parameters(), lr=lr_peak, betas=(0.9, 0.95), weight_decay=0.01)
-        start_step = 0
-        if resume_pt.exists():
-            r_ck = torch.load(resume_pt, map_location="cpu", weights_only=False)
-            st.load_state_dict({k: (v.float() if v.is_floating_point() else v) for k, v in r_ck["student"].items()})
-            start_step = int(r_ck["step"])
-            del r_ck
-            gc.collect()
+    cfg768 = make_qwen06b_768_config(n_layers=16)
+    shared_ckpt = wd / "ckpt_tgrnn02"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    init_768_pt = ckpt_dir / "phase1_16l_768_svd_init.pt"
+    healed_768_pt = ckpt_dir / "phase3_16l_768_healed.pt"
+    report_path = wd / "tgrnn02_16l_768_report.json"
 
-        pre_data = np.load(corpus_npy, mmap_mode="r")
-        n_pre, rng, warmup = pre_data.shape[0], np.random.default_rng(seed + start_step), min(120, max(20, steps // 15))
-        regime_probs = np.array([w for _, w in packed_regimes], dtype=np.float64)
-        regime_probs /= regime_probs.sum()
-        t0 = last_save = time.perf_counter()
+    bi_scores: list[float] | None = None
+    selected_16: list[int] | None = None
+    reuse_vocab_cand = shared_ckpt / "phase1_v3_16k_10l_init.pt"
+    reuse_vocab_from = reuse_vocab_cand if reuse_vocab_cand.exists() else None
 
-        for step in range(start_step + 1, steps + 1):
-            lr = lr_peak * (step / float(warmup)) if step <= warmup else (lr_min + 0.5 * (lr_peak - lr_min) * (1.0 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup))))
-            for pg in opt.param_groups:
-                pg["lr"] = lr
+    if phase in ("pipeline_16l_768", "init_16l_768"):
+        bi_scores, selected_16 = _resolve_16l_768_bi_layers(wd, ckpt_dir, args.base_model, blocklist, hufu_opt)
+        print(f"[16L-768 Init] BI-selected 16 layers: {selected_16}", flush=True)
+        init_768_pt = compact_qwen3_bpe_and_init(
+            init_768_pt, cfg768, tigress, zh_lm, en_lexicon_path=en_lex,
+            base_model_id=args.base_model, top_cjk_chars=8800, top_en_words=2200,
+            cjk_merges_first=True, use_period_bos_eos=True, svd_project=True, gqa_group_align=True,
+            selected_layers=selected_16, reuse_vocab_from=reuse_vocab_from,
+        )
 
-            opt.zero_grad(set_to_none=True)
-            acc_ln = acc_mbr = acc_hinge = 0.0
-            for _ in range(grad_accum):
-                pk = packed_regimes[int(rng.choice(len(packed_regimes), p=regime_probs))][0]
-                alpha_f, ri = float(pk["alpha_fuse"]), rng.integers(0, len(pk["ids"]), size=micro_nb_bs)
-                nb_ids, nb_sw = torch.from_numpy(pk["ids"][ri].astype(np.int64)).cuda(), torch.from_numpy(pk["step_w"][ri].astype(np.float32)).cuda()
-                nb_t, nb_s1, nb_cer = torch.from_numpy(pk["t_sc"][ri]).cuda(), torch.from_numpy(pk["s1_sc"][ri]).cuda(), torch.from_numpy(pk["cer"][ri].astype(np.float32)).cuda()
-                nb_msk, nb_g, nb_qw = torch.from_numpy(pk["mask"][ri]).cuda(), torch.from_numpy(pk["gold"][ri].astype(np.int64)).cuda(), torch.from_numpy(pk["q_w"][ri]).cuda()
+    if phase == "init_16l_768":
+        return
 
-                bq, k_dim, _ = nb_ids.shape
-                eff_t = max(3, int((nb_ids != PAD_ID).any(dim=0).any(dim=0).nonzero(as_tuple=False)[-1].item()) + 1)
-                flat_ids, flat_sw = nb_ids[:, :, :eff_t].contiguous().view(bq * k_dim, eff_t), nb_sw[:, :, : eff_t - 1].contiguous().view(bq * k_dim, eff_t - 1)
-                s_sc = (st.exact_z_active_logprobs(flat_ids[:, :-1], flat_ids[:, 1:], flat_sw > 0.0, qat=True, compute_dtype=cdtype, row_chunk=512) * flat_sw).sum(dim=-1).view(bq, k_dim)
+    pl768 = torch.load(init_768_pt, map_location="cpu", weights_only=False)
+    corpus_npy = find_existing_bpe_corpus([shared_ckpt, ckpt_dir], corpus_prefix="corpus_16k")
+    if corpus_npy is not None:
+        print(f"[16L-768 Corpus] Reusing shared 16K BPE corpus: {corpus_npy}", flush=True)
+    else:
+        corpus_npy, _ = build_or_load_bpe_corpus(
+            shared_ckpt if shared_ckpt.exists() else ckpt_dir,
+            pl768["vocab_bytes_list"], pl768["compact_merges"], blocklist, hufu_opt,
+            target_rows=args.corpus_rows_768, seed=2026, corpus_prefix="corpus_16k", save_sents_sample=False,
+        )
 
-                neg_inf = torch.tensor(-1e9, device="cuda", dtype=torch.float32)
-                t_m, s_m = torch.where(nb_msk, nb_t, neg_inf), torch.where(nb_msk, s_sc, neg_inf)
-                pt_p, lps_p = F.softmax(t_m / 1.8, dim=-1), F.log_softmax(s_m / 1.8, dim=-1)
-                kl_p = torch.where(nb_msk, pt_p * (torch.log(pt_p.clamp_min(1e-12)) - lps_p), torch.zeros_like(pt_p)).sum(dim=-1)
+    if phase in ("pipeline_16l_768", "heal_16l_768"):
+        healed_768_pt = run_online_kl_distill(
+            healed_768_pt, ckpt_dir / "phase3_16l_768_heal_resume.pt",
+            pl768, pl768["qwen_ids_for_compact"], corpus_npy, cfg768,
+            online_teacher_id=args.online_teacher, steps=args.heal_steps_768, batch_size=96,
+            lr_max=4.0e-4, lr_min=3.0e-5, kd_temp=1.5, emb_lr_mult=0.5, grad_clip=1.0,
+            save_bf16=True, tag="16L-768 Heal",
+        )
 
-                ft_m, fs_m = torch.where(nb_msk, nb_s1 + alpha_f * nb_t, neg_inf), torch.where(nb_msk, nb_s1 + alpha_f * s_sc, neg_inf)
-                pt_f, lps_f = F.softmax(ft_m / 1.8, dim=-1), F.log_softmax(fs_m / 1.8, dim=-1)
-                kl_f = torch.where(nb_msk, pt_f * (torch.log(pt_f.clamp_min(1e-12)) - lps_f), torch.zeros_like(pt_f)).sum(dim=-1)
-                loss_ln = ((0.75 * kl_f + 0.25 * kl_p) * nb_qw).mean()
+    if phase not in ("pipeline_16l_768", "train_16l_768"):
+        return
 
-                p_mbr = F.softmax(fs_m, dim=-1)
-                loss_mbr = (torch.where(nb_msk, p_mbr * nb_cer, torch.zeros_like(p_mbr)).sum(dim=-1) * nb_qw).mean()
+    distill_specs = resolve_k24_distill_specs(nb_dir)
+    distill_paths = [p for p, _, _ in distill_specs]
+    dev_paths = resolve_chime_dev_paths(nb_dir, prefer_prefix="qwen06b_")
+    specialist_bin = args.specialist_tgrnn if args.specialist_tgrnn is not None else (wd / "tiger-qwen3-0.6b-28l.tgrnn")
+    pct = int(round(args.specialist_weight * 100))
 
-                has_g, safe_g = (nb_g >= 0).float(), nb_g.clamp_min(0)
-                g_fused = fs_m.gather(1, safe_g.unsqueeze(1)).squeeze(1)
-                rival_fused = torch.where(nb_msk & (~F.one_hot(safe_g, num_classes=k_dim).bool()), fs_m, neg_inf).max(dim=-1).values
-                is_s1_top = torch.zeros((bq, k_dim), dtype=torch.bool, device="cuda")
-                is_s1_top[:, 0] = True
-                t_margin_s1 = nb_t[:, 0] - torch.where(nb_msk & (~is_s1_top), nb_t, neg_inf).max(dim=-1).values
-                anti_flip_w = torch.where((nb_g == 0) & (t_margin_s1 < 1.5), 3.0, torch.where(nb_g == 0, 1.5, 1.0))
-                loss_hinge = (F.relu(0.8 - (g_fused - rival_fused)) * anti_flip_w * has_g * nb_qw).sum() / has_g.sum().clamp_min(1.0)
+    # Reuse shared K=24 teacher cache (raw or blended) from ckpt_tgrnn02 or ckpt_qwen06b before scoring.
+    teacher_cache: Path | None = None
+    blend_cands = [shared_ckpt / f"teacher_scores_14b_k24_blend{pct}.json.gz", ckpt_dir / f"teacher_scores_14b_k24_blend{pct}.json.gz"]
+    raw_cands = [shared_ckpt / "teacher_scores_14b_k24.json.gz", ckpt_dir / "teacher_scores_14b_k24.json.gz"]
+    if args.specialist_weight > 0.0 and specialist_bin.exists():
+        teacher_cache = next((p for p in blend_cands if p.exists()), None)
+    if teacher_cache is None:
+        raw_tc = next((p for p in raw_cands if p.exists()), None)
+        if raw_tc is None:
+            raw_tc = build_teacher_scores(ckpt_dir, distill_paths, primary_teacher=args.teacher, ensemble_teacher=args.ensemble_teacher, max_k=24, batch_size=args.teacher_bs)
+        if args.specialist_weight > 0.0 and specialist_bin.exists():
+            teacher_cache = blend_tgrnn_specialist_teacher_scores(
+                specialist_bin, distill_paths, raw_tc, w_specialist=args.specialist_weight,
+                max_k=24, left_anchor="。", out_cache_gz=ckpt_dir / f"teacher_scores_14b_k24_blend{pct}.json.gz",
+            )
+        else:
+            teacher_cache = raw_tc
+    else:
+        print(f"[16L-768 Teacher] Reusing cached specialist blend: {teacher_cache}", flush=True)
 
-                scaler.scale((0.50 * loss_ln + 2.0 * loss_mbr + 0.15 * loss_hinge) / float(grad_accum)).backward()
-                acc_ln += float(loss_ln.item()) / grad_accum
-                acc_mbr += float(loss_mbr.item()) / grad_accum
-                acc_hinge += float(loss_hinge.item()) / grad_accum
+    tc_tag = teacher_cache.name.replace(".json.gz", "")
+    shared_packed_pt = shared_ckpt / f"packed_k24_16k_{tc_tag}.pt"
+    local_packed_pt = ckpt_dir / f"packed_k24_16k_768_{tc_tag}.pt"
+    if reuse_vocab_from is not None and shared_packed_pt.exists() and teacher_cache.parent == shared_ckpt:
+        print(f"[16L-768 Pack] Reusing shared packed K=24 16K lattices: {shared_packed_pt}", flush=True)
+        packed = torch.load(shared_packed_pt, map_location="cpu", weights_only=False)
+    elif local_packed_pt.exists():
+        packed = torch.load(local_packed_pt, map_location="cpu", weights_only=False)
+    else:
+        bpe_tok = ByteLevelBpeTokenizer(pl768["vocab_bytes_list"], pl768["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
+        with gzip.open(teacher_cache, "rt", encoding="utf-8") as f:
+            t_scores = json.load(f)
+        packed = [
+            (pk, w) for p, w, af in distill_specs
+            if (pk := pack_nbest_lattices(p, t_scores, bpe_tok, max_k=24, t_nb=44, left_anchor="。", filter_ambiguous=True, include_cer=True, eos_weight=0.25, alpha_fuse=af)) is not None
+        ]
+        assert packed, "No K=24 distillation lattices packed for 16L-768!"
+        torch.save(packed, local_packed_pt)
 
-            p_seq = torch.from_numpy(np.asarray(pre_data[rng.integers(0, n_pre, size=8 if is_t4_or_low_vram() else 16)], dtype=np.int64)).cuda()
-            hf_p, emb_p = st.forward_hidden(p_seq[:, :-1], qat=True, compute_dtype=cdtype)
-            val_p = (p_seq[:, 1:] != PAD_ID).reshape(-1)
-            hv_p, yv_p = hf_p.reshape(-1, cfg.d_model)[val_p], p_seq[:, 1:].reshape(-1)[val_p]
-            pzv = F.linear(hv_p.float(), st.snlm_w_z.unsqueeze(0)).squeeze(-1) + st.snlm_b_z
-            ce_acc = mz_acc = torch.zeros((), device="cuda", dtype=torch.float32)
-            for off_p in range(0, hv_p.shape[0], 512):
-                sl_l = F.linear(hv_p[off_p : off_p + 512], emb_p.to(hv_p.dtype)).float()
-                lz = torch.logsumexp(sl_l, dim=-1)
-                ce_acc = ce_acc + (lz - sl_l.gather(1, yv_p[off_p : off_p + 512].unsqueeze(1)).squeeze(1)).sum()
-                mz_acc = mz_acc + (pzv[off_p : off_p + 512] - lz.detach()).pow(2).sum()
-            denom_p = float(max(1, hv_p.shape[0]))
-            loss_pre = (ce_acc / denom_p) + 0.35 * (mz_acc / denom_p)
-            scaler.scale(0.10 * loss_pre).backward()
+    if healed_768_pt.exists():
+        init_sd = torch.load(healed_768_pt, map_location="cpu", weights_only=False)["student"]
+    else:
+        init_sd = {
+            "tok_emb": pl768["tok_emb"], "final_norm_w": pl768["final_norm_w"],
+            "snlm_w_z": pl768["snlm_w_z"], "snlm_b_z": torch.tensor(float(pl768["snlm_b_z"]), dtype=torch.float32),
+            **{f"layers.{i}.{k}": v for i, ld in enumerate(pl768["layers"]) for k, v in ld.items()},
+        }
 
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(st.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
-
-            now = time.perf_counter()
-            if step == 1 or step % 50 == 0 or step == steps:
-                print(f"[{tag} QAT] step {step:4d}/{steps} | ln={acc_ln:.3f} mbr={acc_mbr:.4f} hinge={acc_hinge:.3f} pre={float(loss_pre.item()):.3f} lr={lr:.2e} | {(now - t0) / 60:.1f}m", flush=True)
-            if step == steps // 2:
-                torch.save(bf16_cpu(st.state_dict()), mid_pt)
-            if now - last_save >= 180.0:
-                torch.save({"student": bf16_cpu(st.state_dict()), "step": step}, resume_pt)
-                last_save = now
-
-        torch.save(bf16_cpu(st.state_dict()), final_pt)
-        resume_pt.unlink(missing_ok=True)
-        del st, opt
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    load_sd_f32 = lambda p: {k: (v.float() if v.is_floating_point() else v) for k, v in torch.load(p, map_location="cpu", weights_only=False).items()}
-
-    def build_soup_sd(spec: list[tuple[Path, float]]) -> dict[str, torch.Tensor]:
-        acc = load_sd_f32(spec[0][0])
-        if len(spec) == 1:
-            return acc
-        for k in acc:
-            if acc[k].is_floating_point():
-                acc[k].mul_(spec[0][1])
-        for p_n, w_n in spec[1:]:
-            for k, v_n in load_sd_f32(p_n).items():
-                if acc[k].is_floating_point():
-                    acc[k].add_(v_n, alpha=w_n)
-        return acc
-
-    cand_specs: list[tuple[str, list[tuple[Path, float]]]] = [
-        ("Step0-PTQ", [(step0_pt, 1.0)]), ("QAT-Final", [(final_pt, 1.0)]),
-        ("SOUP-50", [(step0_pt, 0.5), (final_pt, 0.5)]), ("SOUP-70QAT", [(step0_pt, 0.3), (final_pt, 0.7)]),
-    ]
-    if mid_pt.exists():
-        cand_specs.extend([("QAT-Mid", [(mid_pt, 1.0)]), ("SOUP-MidFinal", [(mid_pt, 0.5), (final_pt, 0.5)])])
-
-    best_name, best_spec, best_tuple, soup_table = "Step0-PTQ", cand_specs[0][1], (-1, -1, -1), []
-    for cname, spec in cand_specs:
-        st_ev = build_student_module(pl_model, cfg).cuda().eval()
-        st_ev.load_state_dict(build_soup_sd(spec))
-        c_2c, h_2c, n_2c, r_2c, reg_2c = eval_and_calibrate_tgrnn02(st_ev, bpe_tok, dev_paths["5g_2code"], top_k=24, is_5g=True, is_2code=True, use_exact_z=True, qat=True, bo_gate=1.40)
-        c_5g, h_5g, n_5g, r_5g, reg_5g = eval_and_calibrate_tgrnn02(st_ev, bpe_tok, dev_paths["5g_std"], top_k=24, is_5g=True, is_2code=False, fixed_bos_scale=c_2c["bos_scale"], use_exact_z=True, qat=True, bo_gate=1.10)
-        c_3g, h_3g, n_3g, r_3g, reg_3g = eval_and_calibrate_tgrnn02(st_ev, bpe_tok, dev_paths["3g_std"], top_k=24, is_5g=False, is_2code=False, fixed_bos_scale=c_2c["bos_scale"], use_exact_z=True, qat=True, bo_gate=0.0)
-        sc_t = (h_2c + h_5g + h_3g, h_2c, -reg_2c - reg_5g)
-        soup_table.append({
-            "name": cname,
-            "dev_5g_2code": {"hits": h_2c, "total": n_2c, "rescues": r_2c, "regs": reg_2c, "params": c_2c},
-            "dev_5g_std": {"hits": h_5g, "total": n_5g, "rescues": r_5g, "regs": reg_5g, "params": c_5g},
-            "dev_3g_std": {"hits": h_3g, "total": n_3g, "rescues": r_3g, "regs": reg_3g, "params": c_3g},
-        })
-        if sc_t > best_tuple:
-            best_tuple, best_name, best_spec = sc_t, cname, spec
-        del st_ev
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    win_entry = next(x for x in soup_table if x["name"] == best_name)
-    apply_calibrated_tgrnn02_params(cfg, win_entry["dev_3g_std"]["params"], win_entry["dev_5g_std"]["params"], win_entry["dev_5g_2code"]["params"], bo_5g2=1.40)
-    cfg.arch_flags = ARCH_FLAGS_EXACT_Z
-
-    st_final = build_student_module(pl_model, cfg).cuda().eval()
-    st_final.load_state_dict(build_soup_sd(best_spec))
-    total_bytes = write_tgrnn02_binary(out_bin, cfg, base_payload["vocab_bytes_list"], base_payload["compact_merges"], st_final.export_numpy_weights())
-
-    reader = NumpyTgrnn02ExactZReader(out_bin)
-    assert reader.use_exact_log_z and reader.head_dim == 128 and reader.arch_flags == 63
-    pl_dq = {"tok_emb": torch.from_numpy(reader.tok_emb.copy()), "layers": [{k: torch.from_numpy(v.copy()) for k, v in l.items()} for l in reader.layers], "final_norm_w": torch.from_numpy(reader.final_norm_w.copy()), "snlm_w_z": torch.from_numpy(reader.snlm_w_z.copy()), "snlm_b_z": float(reader.snlm_b_z)}
-    st_dq, max_diff = build_student_module(pl_dq, cfg).cuda().eval(), 0.0
-    with torch.inference_mode():
-        for hist, cand in [("", "盛了一碗米饭"), ("", "成了一碗米饭"), ("", "我们在 macOS 上用 Rust 开发虎码输入法"), ("上次聊过，", "锁粒度过粗")]:
-            np_ll, np_eos = reader.score_candidate(hist, cand, include_eos=True)
-            fseq, clen, hempty = bpe_tok.frame_sequence(hist, cand, max_seq_len=64, include_eos=True)
-            ids_t, amask = torch.tensor([fseq], dtype=torch.long, device="cuda"), torch.zeros((1, len(fseq) - 1), dtype=torch.bool, device="cuda")
-            amask[0, clen - 1 :] = True
-            rel = st_dq.exact_z_active_logprobs(ids_t[:, :-1], ids_t[:, 1:], amask, qat=False, compute_dtype=torch.float32)[0, clen - 1 :].cpu().numpy()
-            pt_eos, core = float(rel[-1]), rel[:-1]
-            pt_ll = float((cfg.bos_first_tok_scale if hempty else 1.0) * core[0] + np.sum(core[1:]) + pt_eos) if len(core) >= 1 else pt_eos
-            max_diff = max(max_diff, abs(np_ll - pt_ll), abs(np_eos - pt_eos))
-    assert max_diff < 1e-3, f"Exact-Z parity drift too large: {max_diff}"
-    del st_dq, st_final, reader
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    return {
-        "model": tag, "format": "TGRNN02", "arch_flags": cfg.arch_flags, "explicit_head_dim": cfg.head_dim,
-        "tgrnn_bytes": total_bytes, "winner": best_name, "soup_candidates": soup_table,
-        "numpy_pytorch_exact_z_max_abs_diff": max_diff, "dev_3g_std": win_entry["dev_3g_std"],
-        "dev_5g_std": win_entry["dev_5g_std"], "dev_5g_2code": win_entry["dev_5g_2code"], "config": cfg.__dict__,
-    }
+    rep = run_exact_z_lattice_qat_and_export(
+        "Tiger-Qwen3-16L-768", cfg768, init_sd, pl768, packed, corpus_npy, dev_paths,
+        ckpt_dir, wd / "tiger-qwen3-16l-768.tgrnn", steps=args.qat_steps_768,
+        lr_peak=4.0e-5, lr_min=4.0e-6, micro_nb_bs=2, grad_accum=args.grad_accum_qat,
+        grad_checkpoint=True, seed=16768,
+    )
+    rep.update({
+        "base_model": args.base_model, "online_teacher": args.online_teacher,
+        "teacher_cache": str(teacher_cache),
+        "specialist_tgrnn": str(specialist_bin) if specialist_bin.exists() else None,
+        "selected_16_layers": pl768.get("selected_layers", selected_16),
+        "bi_scores_28l": bi_scores, "reused_vocab_from": str(reuse_vocab_from) if reuse_vocab_from else None,
+    })
+    report_path.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def run_self_test() -> None:
     t0 = time.perf_counter()
-    cfg28, cfg16 = make_qwen06b_config(28), make_qwen06b_config(16)
+    cfg28, cfg16, cfg768 = make_qwen06b_config(28), make_qwen06b_config(16), make_qwen06b_768_config(16)
     assert cfg28.vocab_size == 32768 and cfg28.d_model == 1024 and cfg28.n_layers == 28 and cfg16.n_layers == 16
     assert cfg28.n_heads == 16 and cfg28.n_kv_heads == 8 and cfg28.head_dim == 128
     assert cfg28.q_dim == 2048 and cfg28.kv_dim == 1024 and cfg28.d_ff == 3072
     assert cfg28.arch_flags == 63 and (cfg28.arch_flags & FLAG_EXACT_LOG_Z) == 32 and cfg28.bo_gate_5g_2code == 1.40
+
+    assert cfg768.vocab_size == 16384 and cfg768.d_model == 768 and cfg768.n_layers == 16
+    assert cfg768.n_heads == 12 and cfg768.n_kv_heads == 4 and cfg768.head_dim == 64
+    assert cfg768.q_dim == 768 and cfg768.kv_dim == 256 and cfg768.d_ff == 2304
+    assert cfg768.arch_flags == ARCH_FLAGS_E4_EXACT_Z == 127 and (cfg768.arch_flags & FLAG_EMB_INT4_G64) == 64
+    assert cfg768.bo_gate_5g == 1.10 and cfg768.bo_gate_5g_2code == 1.40
+
+    est_768 = estimate_tgrnn02_bytes(cfg768)
+    assert 76_500_000 <= est_768 <= 77_500_000, f"Unexpected 16L-768 projected size: {est_768}"
     assert char_edit_distance("盛了一碗米饭", "成了一碗米饭") == 1 and char_edit_distance("一行白鹭上青天", "一行扫路上青天") == 2
 
     with tempfile.TemporaryDirectory() as td_pref:
@@ -438,38 +405,64 @@ def run_self_test() -> None:
         hdr = bytearray(HEADER_SIZE)
         struct.pack_into("<IIQQIHHf", hdr, 168, cfg28.head_dim, cfg28.arch_flags, 0, 0, 0, cfg28.bos_id, cfg28.eos_id, cfg28.bos_first_tok_scale)
         assert struct.unpack_from("<II", hdr, 168) == (128, 63)
-        print(f"[self-test qwen06b] PASS (config + header offsets verified in {(time.perf_counter() - t0)*1000:.1f} ms)")
+        struct.pack_into("<IIQQIHHf", hdr, 168, cfg768.head_dim, cfg768.arch_flags, 0, 0, 0, cfg768.bos_id, cfg768.eos_id, cfg768.bos_first_tok_scale)
+        assert struct.unpack_from("<II", hdr, 168) == (64, 127)
+        print(f"[self-test qwen06b] PASS (config + header offsets + 16L-768={est_768/1e6:.2f}MB in {(time.perf_counter() - t0)*1000:.1f} ms)")
         return
 
     vocab_bytes = [b"<pad>", b"<bos>", b"<eos>"] + [bytes([b]) for b in range(256)]
+    v_blob_len = sum(2 + len(b) for b in vocab_bytes)
     mini = Tgrnn02Config(vocab_size=len(vocab_bytes), d_model=128, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=128, d_ff=256, max_seq_len=32, bos_first_tok_scale=1.0, arch_flags=ARCH_FLAGS_EXACT_Z, bo_gate_5g_2code=1.40)
+    mini_768 = Tgrnn02Config(vocab_size=len(vocab_bytes), d_model=192, n_layers=2, n_heads=6, n_kv_heads=2, head_dim=64, d_ff=384, max_seq_len=32, bos_first_tok_scale=1.0, arch_flags=ARCH_FLAGS_E4_EXACT_Z, bo_gate_5g_2code=1.40)
     with tempfile.TemporaryDirectory() as td:
         bin_p = Path(td) / "test_qwen06b_exactz.tgrnn"
-        assert write_tgrnn02_binary(bin_p, mini, vocab_bytes, [], make_synthetic_tgrnn02_weights(mini, seed=63)) == bin_p.stat().st_size
+        n_b = write_tgrnn02_binary(bin_p, mini, vocab_bytes, [], make_synthetic_tgrnn02_weights(mini, seed=63))
+        assert n_b == bin_p.stat().st_size == estimate_tgrnn02_bytes(mini, v_blob_len, 0)
         assert struct.unpack_from("<II", bin_p.read_bytes(), 168) == (128, 63)
         rd = NumpyTgrnn02ExactZReader(bin_p)
-        assert rd.use_exact_log_z and rd.head_dim == 128
+        assert rd.use_exact_log_z and not rd.use_emb_int4 and rd.head_dim == 128
         ll_ez, eos_ez = rd.score_candidate("上文", "虎码 Rust", include_eos=True, force_exact_z=True)
         ll_sn, _ = rd.score_candidate("上文", "虎码 Rust", include_eos=True, force_exact_z=False)
         assert math.isfinite(ll_ez) and math.isfinite(eos_ez) and ll_ez < 0.0 and eos_ez < 0.0 and abs(ll_ez - ll_sn) > 1e-4
-    print(f"[self-test qwen06b] PASS (NumPy Exact-Z + hd=128 + flags=63) in {(time.perf_counter() - t0)*1000:.1f} ms")
+
+        bin_768 = Path(td) / "test_16l_768_e4.tgrnn"
+        n_768 = write_tgrnn02_binary(bin_768, mini_768, vocab_bytes, [], make_synthetic_tgrnn02_weights(mini_768, seed=127))
+        assert n_768 == bin_768.stat().st_size == estimate_tgrnn02_bytes(mini_768, v_blob_len, 0)
+        assert struct.unpack_from("<II", bin_768.read_bytes(), 168) == (64, 127)
+        rd7 = NumpyTgrnn02ExactZReader(bin_768)
+        assert rd7.use_exact_log_z and rd7.use_emb_int4 and rd7.head_dim == 64 and rd7.arch_flags == 127
+        ll7, eos7 = rd7.score_candidate("上文", "虎码 Rust", include_eos=True)
+        assert math.isfinite(ll7) and math.isfinite(eos7) and ll7 < 0.0 and eos7 < 0.0
+    print(f"[self-test qwen06b] PASS (NumPy Exact-Z hd=128/64 + e4_l4 flags=127; 16L-768={est_768/1e6:.2f}MB) in {(time.perf_counter() - t0)*1000:.1f} ms")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train & export Intact-Width Qwen3-0.6B 28L & 16L TGRNN02 Exact-Z SLMs.")
+    ap = argparse.ArgumentParser(description="Train & export Qwen3-0.6B intact 28L/16L and Minitron 16L-768 (e4_l4 16K Exact-Z) SLMs.")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--phase", choices=["all", "init_bi", "score_teacher", "hybrid_teacher", "corpus", "train_28l", "heal_16l", "train_16l"], default="all")
+    ap.add_argument(
+        "--phase",
+        choices=[
+            "all", "init_bi", "score_teacher", "hybrid_teacher", "corpus", "train_28l", "heal_16l", "train_16l",
+            "init_16l_768", "heal_16l_768", "train_16l_768", "pipeline_16l_768",
+        ],
+        default="all",
+    )
     ap.add_argument("--work-dir", type=Path, default=Path("/content"))
     ap.add_argument("--base-model", default="Qwen/Qwen3-0.6B-Base")
     ap.add_argument("--teacher", default="auto")
     ap.add_argument("--ensemble-teacher", default="")
     ap.add_argument("--online-teacher", default="auto")
+    ap.add_argument("--specialist-tgrnn", type=Path, default=None, help="Optional specialist .tgrnn to blend for 16L-768 (default: <work-dir>/tiger-qwen3-0.6b-28l.tgrnn if present)")
+    ap.add_argument("--specialist-weight", type=float, default=0.35)
     ap.add_argument("--teacher-bs", type=int, default=64)
     ap.add_argument("--max-rows-scale", type=float, default=1.0)
     ap.add_argument("--corpus-rows", type=int, default=600_000)
+    ap.add_argument("--corpus-rows-768", type=int, default=1_200_000)
     ap.add_argument("--qat-steps-28l", type=int, default=1200)
     ap.add_argument("--heal-steps-16l", type=int, default=3500)
     ap.add_argument("--qat-steps-16l", type=int, default=1500)
+    ap.add_argument("--heal-steps-768", type=int, default=3500)
+    ap.add_argument("--qat-steps-768", type=int, default=1500)
     ap.add_argument("--grad-accum-qat", type=int, default=6)
     args = ap.parse_args()
     if args.self_test:
@@ -481,21 +474,21 @@ def main() -> None:
     ckpt_dir, nb_dir = wd / "ckpt_qwen06b", wd / "nbest"
     tigress, zh_lm, en_lex = wd / "tigress.dict.yaml", wd / "zh_lm.tsv", wd / "en_lexicon.tsv"
     blocklist, hufu_txt = wd / "eval_decontam_blocklist.json.gz", wd / "hufu_50k_decontam.txt"
+    hufu_opt = hufu_txt if hufu_txt.exists() else None
+
+    if args.phase in ("init_16l_768", "heal_16l_768", "train_16l_768", "pipeline_16l_768"):
+        run_16l_768_phases(args.phase, wd, ckpt_dir, nb_dir, tigress, zh_lm, en_lex, blocklist, hufu_opt, args)
+        return
+
     dev_paths = resolve_chime_dev_paths(nb_dir, prefer_prefix="qwen06b_")
-    distill_specs = [
-        (nb_dir / "qwen06b_distill_hufu_5g_2code_25k.jsonl.gz", 0.35, 0.45),
-        (nb_dir / "qwen06b_distill_multidomain_5g_2code_25k.jsonl.gz", 0.35, 0.45),
-        (nb_dir / "qwen06b_distill_hufu_5g_std_6k.jsonl.gz", 0.10, 0.30),
-        (nb_dir / "qwen06b_distill_hufu_3g_2code_8k.jsonl.gz", 0.12, 0.45),
-        (nb_dir / "qwen06b_distill_hufu_3g_std_5k.jsonl.gz", 0.08, 0.30),
-    ]
+    distill_specs = resolve_k24_distill_specs(nb_dir)
     distill_paths = [p for p, _, _ in distill_specs]
 
     init_pt = ckpt_dir / "phase1_qwen06b_intact.pt"
     if args.phase in ("all", "init_bi"):
-        init_pt = run_phase1_init_and_bi(ckpt_dir, tigress, zh_lm, en_lex, blocklist, hufu_txt if hufu_txt.exists() else None, args.base_model)
+        init_pt = run_phase1_init_and_bi(ckpt_dir, tigress, zh_lm, en_lex, blocklist, hufu_opt, args.base_model)
 
-    row_caps = [max(500, int(round(c * args.max_rows_scale))) for c in (25000, 25000, 6000, 8000, 5000)]
+    row_caps = [max(500, int(round(c * args.max_rows_scale))) for c in (25000, 25000, 6000, 8000, 5000)[: len(distill_paths)]]
     hybrid_cache = ckpt_dir / "teacher_scores_hybrid_k24.json.gz"
     teacher_cache = hybrid_cache if hybrid_cache.exists() else (ckpt_dir / ("teacher_scores_ens_k24.json.gz" if args.ensemble_teacher else "teacher_scores_14b_k24.json.gz"))
     if args.phase == "hybrid_teacher":
@@ -507,7 +500,7 @@ def main() -> None:
         import torch
 
         pl = torch.load(init_pt, map_location="cpu", weights_only=False)
-        corpus_npy, _ = build_or_load_bpe_corpus(ckpt_dir, pl["vocab_bytes_list"], pl["compact_merges"], blocklist, hufu_txt if hufu_txt.exists() else None, target_rows=args.corpus_rows, seed=2026, corpus_prefix="corpus_32k", save_sents_sample=False)
+        corpus_npy, _ = build_or_load_bpe_corpus(ckpt_dir, pl["vocab_bytes_list"], pl["compact_merges"], blocklist, hufu_opt, target_rows=args.corpus_rows, seed=2026, corpus_prefix="corpus_32k", save_sents_sample=False)
 
         report_path = wd / "tgrnn02_qwen06b_report.json"
         full_report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
@@ -532,7 +525,7 @@ def main() -> None:
 
         if args.phase in ("all", "train_28l"):
             sd_28 = {"tok_emb": pl["tok_emb"], "final_norm_w": pl["final_norm_w"], "snlm_w_z": pl["snlm_w_z"], "snlm_b_z": torch.tensor(float(pl["snlm_b_z"]), dtype=torch.float32), **{f"layers.{i}.{k}": v for i, ld in enumerate(pl["layers"]) for k, v in ld.items()}}
-            full_report["model_28l"] = run_exact_z_lattice_qat_and_export("Tiger-Qwen3-0.6B-28L", 28, sd_28, pl, get_packed(), corpus_npy, dev_paths, ckpt_dir, wd / "tiger-qwen3-0.6b-28l.tgrnn", steps=args.qat_steps_28l, lr_peak=2.0e-5, lr_min=3.0e-6, micro_nb_bs=2, grad_accum=args.grad_accum_qat, seed=2828)
+            full_report["model_28l"] = run_exact_z_lattice_qat_and_export("Tiger-Qwen3-0.6B-28L", make_qwen06b_config(28), sd_28, pl, get_packed(), corpus_npy, dev_paths, ckpt_dir, wd / "tiger-qwen3-0.6b-28l.tgrnn", steps=args.qat_steps_28l, lr_peak=2.0e-5, lr_min=3.0e-6, micro_nb_bs=2, grad_accum=args.grad_accum_qat, seed=2828)
             report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
         healed_16_pt = ckpt_dir / "phase3b_16l_healed.pt"
@@ -542,7 +535,7 @@ def main() -> None:
 
         if args.phase in ("all", "train_16l"):
             h16 = torch.load(healed_16_pt, map_location="cpu", weights_only=False)
-            full_report["model_16l"] = run_exact_z_lattice_qat_and_export("Tiger-Qwen3-0.6B-16L", 16, h16["student"], pl, get_packed(), corpus_npy, dev_paths, ckpt_dir, wd / "tiger-qwen3-0.6b-16l.tgrnn", steps=args.qat_steps_16l, lr_peak=3.0e-5, lr_min=4.0e-6, micro_nb_bs=2, grad_accum=args.grad_accum_qat, seed=1616)
+            full_report["model_16l"] = run_exact_z_lattice_qat_and_export("Tiger-Qwen3-0.6B-16L", make_qwen06b_config(16), h16["student"], pl, get_packed(), corpus_npy, dev_paths, ckpt_dir, wd / "tiger-qwen3-0.6b-16l.tgrnn", steps=args.qat_steps_16l, lr_peak=3.0e-5, lr_min=4.0e-6, micro_nb_bs=2, grad_accum=args.grad_accum_qat, seed=1616)
             report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
