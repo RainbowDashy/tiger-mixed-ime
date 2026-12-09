@@ -9,6 +9,10 @@ ENGINE_ASSETS_DIR="$ASSETS_DIR/engine"
 JNI_LIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
 HF_BASE_URL="${TIGER_HF_BASE_URL:-https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main}"
 ABIS="${TIGER_ANDROID_ABIS:-arm64-v8a}"
+MODEL_TIER="${TIGER_ANDROID_MODEL_TIER:-10l}"
+[ "${TIGER_ANDROID_LITE:-0}" = "1" ] && MODEL_TIER="lite"
+MODEL_CACHE_DIR="${TIGER_MODEL_CACHE_DIR:-}"
+[ -n "$MODEL_CACHE_DIR" ] && mkdir -p "$MODEL_CACHE_DIR"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -47,22 +51,62 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 
+validate_model_file() {
+  local ext="$1"
+  local path="$2"
+  [ -f "$path" ] || return 1
+  local size magic
+  size="$(wc -c < "$path" | tr -d ' ')"
+  [ "${size:-0}" -gt 1048576 ] || return 1
+  magic="$(head -c 8 "$path" 2>/dev/null | tr -d '\0')"
+  case "$ext" in
+    bin)
+      case "$magic" in
+        TGRLM06|TGRLM05|TGRLM04|TCSKNM03) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    tgrnn)
+      case "$magic" in
+        TGRNN03|TGRNN02|TGRNN01) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 try_download_model() {
-  local fname="$1"
-  local dest="$2"
+  local ext="$1"
+  local fname="$2"
+  local dest="$3"
+  local dl_dir="$ENGINE_ASSETS_DIR"
+  local dl_path="$dest"
+  if [ -n "$MODEL_CACHE_DIR" ]; then
+    dl_dir="$MODEL_CACHE_DIR"
+    dl_path="$MODEL_CACHE_DIR/$fname"
+  fi
   echo "[android-prep] Trying download $fname..."
-  if command -v hf >/dev/null 2>&1; then
-    if hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$ENGINE_ASSETS_DIR" >/dev/null 2>&1 && [ -s "$dest" ]; then
+  if [ -z "${TIGER_HF_BASE_URL:-}" ] && command -v hf >/dev/null 2>&1; then
+    if hf download p0ny/tiger-mixed-ime "$fname" --local-dir "$dl_dir" >/dev/null 2>&1 && validate_model_file "$ext" "$dl_path"; then
+      if [ "$dl_path" != "$dest" ]; then
+        cp "$dl_path" "$dest"
+      fi
       return 0
     fi
-    rm -f "$dest"
+    rm -f "$dl_path"
     return 1
   else
-    if curl -fsSL --retry 2 --retry-delay 2 -o "${dest}.tmp" "${HF_BASE_URL}/${fname}" && [ -s "${dest}.tmp" ]; then
-      mv "${dest}.tmp" "$dest"
+    if curl -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 -o "${dl_path}.tmp" "${HF_BASE_URL}/${fname}" && validate_model_file "$ext" "${dl_path}.tmp"; then
+      mv "${dl_path}.tmp" "$dl_path"
+      if [ "$dl_path" != "$dest" ]; then
+        cp "$dl_path" "$dest"
+      fi
       return 0
     fi
-    rm -f "${dest}.tmp"
+    rm -f "${dl_path}.tmp"
     return 1
   fi
 }
@@ -73,32 +117,32 @@ bundle_model_tier() {
   local candidates=("$@")
   local fname dest src
 
-  # 1. Prefer highest-priority candidate already present locally (data/, shared git data/, or staged assets/)
+  # Check each candidate in strict priority order (local cache/data first, then download)
+  # so a lower-priority file staged from a previous pass can never shadow a higher-priority tier.
   for fname in "${candidates[@]}"; do
     dest="$ENGINE_ASSETS_DIR/$fname"
     src=""
-    if [ -s "$DATA_DIR/$fname" ]; then
+    if [ -s "$DATA_DIR/$fname" ] && validate_model_file "$ext" "$DATA_DIR/$fname"; then
       src="$DATA_DIR/$fname"
-    elif [ -n "$SHARED_GIT_DATA" ] && [ -s "$SHARED_GIT_DATA/$fname" ]; then
+    elif [ -n "$MODEL_CACHE_DIR" ] && [ -s "$MODEL_CACHE_DIR/$fname" ] && validate_model_file "$ext" "$MODEL_CACHE_DIR/$fname"; then
+      src="$MODEL_CACHE_DIR/$fname"
+    elif [ -n "$SHARED_GIT_DATA" ] && [ -s "$SHARED_GIT_DATA/$fname" ] && validate_model_file "$ext" "$SHARED_GIT_DATA/$fname"; then
       src="$SHARED_GIT_DATA/$fname"
-    elif [ -s "$dest" ]; then
+    elif [ -s "$dest" ] && validate_model_file "$ext" "$dest"; then
       src="$dest"
     fi
+
     if [ -n "$src" ]; then
-      find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" ! -name "$fname" -delete
-      if [ "$src" != "$dest" ] && { [ ! -s "$dest" ] || [ "$src" -nt "$dest" ]; }; then
+      if [ "$src" != "$dest" ] && { [ ! -s "$dest" ] || [ "$src" -nt "$dest" ] || ! validate_model_file "$ext" "$dest"; }; then
         cp "$src" "$dest"
       fi
+      find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" ! -name "$fname" -delete
       echo "[android-prep] Bundled $fname (local)"
       return 0
     fi
-  done
 
-  # 2. Fall back to downloading the highest-priority candidate available on Hugging Face
-  find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" -delete
-  for fname in "${candidates[@]}"; do
-    dest="$ENGINE_ASSETS_DIR/$fname"
-    if try_download_model "$fname" "$dest"; then
+    if try_download_model "$ext" "$fname" "$dest"; then
+      find "$ENGINE_ASSETS_DIR" -maxdepth 1 -type f -name "*.${ext}" ! -name "$fname" -delete
       echo "[android-prep] Bundled $fname (downloaded)"
       return 0
     fi
@@ -108,24 +152,45 @@ bundle_model_tier() {
   return 1
 }
 
-if [ "${TIGER_ANDROID_LITE:-0}" = "1" ]; then
-  rm -f "$ENGINE_ASSETS_DIR"/*.bin "$ENGINE_ASSETS_DIR"/*.tgrnn
-else
-  bundle_model_tier bin \
-    "tiger-fivegram-tgrlm06-21m.bin" \
-    "tiger-fivegram-tgrlm06-25m.bin" \
-    "tiger-fivegram-tgrlm06-max.bin" \
-    "tiger-fivegram-trie25m.bin" \
-    "tiger-fivegram-trie35m.bin"
-  bundle_model_tier tgrnn \
-    "tiger-qwen3-tgrnn03-10l.tgrnn" \
-    "tiger-qwen3-tgrnn03-12l.tgrnn" \
-    "tiger-qwen-bpe-8l-v3.tgrnn" \
-    "tiger-qwen-bpe-10l.tgrnn" \
-    "tiger-qwen-bpe-8l.tgrnn" \
-    "tiger-micro-6l.tgrnn" \
-    "tiger-micro-4l.tgrnn"
-fi
+case "$MODEL_TIER" in
+  lite)
+    rm -f "$ENGINE_ASSETS_DIR"/*.bin "$ENGINE_ASSETS_DIR"/*.tgrnn
+    ;;
+  20l)
+    bundle_model_tier bin \
+      "tiger-fivegram-tgrlm06-max.bin" \
+      "tiger-fivegram-tgrlm06-25m.bin" \
+      "tiger-fivegram-tgrlm06-21m.bin" \
+      "tiger-fivegram-trie98m.bin" \
+      "tiger-fivegram-trie48m.bin"
+    bundle_model_tier tgrnn \
+      "tiger-qwen3-tgrnn03-20l.tgrnn" \
+      "tiger-qwen3-16l-768.tgrnn" \
+      "tiger-qwen3-0.6b-16l.tgrnn" \
+      "tiger-qwen3-tgrnn03-12l.tgrnn" \
+      "tiger-qwen3-tgrnn03-10l.tgrnn"
+    ;;
+  10l)
+    bundle_model_tier bin \
+      "tiger-fivegram-tgrlm06-21m.bin" \
+      "tiger-fivegram-tgrlm06-25m.bin" \
+      "tiger-fivegram-tgrlm06-max.bin" \
+      "tiger-fivegram-trie25m.bin" \
+      "tiger-fivegram-trie35m.bin"
+    bundle_model_tier tgrnn \
+      "tiger-qwen3-tgrnn03-10l.tgrnn" \
+      "tiger-qwen3-tgrnn03-12l.tgrnn" \
+      "tiger-qwen-bpe-8l-v3.tgrnn" \
+      "tiger-qwen-bpe-10l.tgrnn" \
+      "tiger-qwen-bpe-8l.tgrnn" \
+      "tiger-micro-6l.tgrnn" \
+      "tiger-micro-4l.tgrnn"
+    ;;
+  *)
+    echo "[android-prep] ERROR: Invalid TIGER_ANDROID_MODEL_TIER='${MODEL_TIER}' (expected: 10l, 20l, or lite)" >&2
+    exit 1
+    ;;
+esac
 
 python3 - "$ENGINE_ASSETS_DIR" <<'PY'
 import hashlib, json, os, sys
@@ -155,12 +220,22 @@ print(f"[android-prep] Wrote manifest.json ({len(files)} files, stamp={manifest[
 PY
 
 NDK_ARGS=()
+ALL_LIBS_PRESENT=1
 IFS=',' read -ra ABI_LIST <<< "$ABIS"
 for abi in "${ABI_LIST[@]}"; do
   trimmed="$(echo "$abi" | xargs)"
-  [ -n "$trimmed" ] && NDK_ARGS+=("-t" "$trimmed")
+  if [ -n "$trimmed" ]; then
+    NDK_ARGS+=("-t" "$trimmed")
+    if [ ! -s "$JNI_LIBS_DIR/$trimmed/libtiger_ffi.so" ]; then
+      ALL_LIBS_PRESENT=0
+    fi
+  fi
 done
 
-echo "[android-prep] Building libtiger_ffi.so via cargo-ndk (${ABIS})..."
-cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
-  build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-ffi
+if [ "${TIGER_ANDROID_SKIP_NDK:-0}" = "1" ] && [ "${#NDK_ARGS[@]}" -gt 0 ] && [ "$ALL_LIBS_PRESENT" = "1" ]; then
+  echo "[android-prep] Reusing pre-built libtiger_ffi.so (${ABIS}); skipping cargo-ndk."
+else
+  echo "[android-prep] Building libtiger_ffi.so via cargo-ndk (${ABIS})..."
+  cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
+    build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-ffi
+fi

@@ -23,7 +23,7 @@ cargo check --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windo
 ## Install & Run
 
 - **Portable**: Copy `tiger_tsf.dll`, `tiger-mixed-ime-daemon.exe`, `data\`, `install.bat`, and `uninstall.bat` into a directory and run `install.bat` from an elevated Command Prompt.
-- **Inno Setup**: Build with `iscc /DAppVersion=0.1.0 platform\windows\installer\tiger-mixed-ime.iss`. Upgrades stop any running daemon cleanly and preserve `%LOCALAPPDATA%\tiger-mixed-ime\`.
+- **Inno Setup**: Build with `iscc /DAppVersion=0.1.0 platform\windows\installer\tiger-mixed-ime.iss`, or bundle a specific model tier with `/DVariantSuffix=-20l /DModelSourceDir=<dir-with-1-bin-and-1-tgrnn>` (which also clears previous bundled `{app}\data\*.bin` / `*.tgrnn` via `[InstallDelete]` on tier upgrades). Upgrades stop any running daemon cleanly and preserve `%LOCALAPPDATA%\tiger-mixed-ime\`.
 
 Switch input method with `Win + Space` and select **tiger-mixed-ime**.
 

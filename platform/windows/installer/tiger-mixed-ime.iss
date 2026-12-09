@@ -6,6 +6,12 @@
 #ifndef TargetSubdir
   #define TargetSubdir "release"
 #endif
+#ifndef VariantSuffix
+  #define VariantSuffix ""
+#endif
+#ifndef ModelSourceDir
+  #define ModelSourceDir ""
+#endif
 
 #define AppName "tiger-mixed-ime"
 #define AppPublisher "tiger-mixed-ime Contributors"
@@ -25,8 +31,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\..\..\dist\windows
-OutputBaseFilename=tiger-mixed-ime-{#AppVersion}-x64-setup
-Compression=lzma2/ultra64
+OutputBaseFilename=tiger-mixed-ime-{#AppVersion}-x64{#VariantSuffix}-setup
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
@@ -47,8 +53,18 @@ Source: "..\..\..\target\{#TargetSubdir}\tiger-mixed-ime-daemon.exe"; DestDir: "
 Source: "..\target\{#TargetSubdir}\tiger_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; BeforeInstall: PrepareLockedFile
 Source: "..\target\{#TargetSubdir}\render-helper.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\..\data\*"; DestDir: "{app}\data"; Excludes: "user_habits.db*,config.json,*.bin,*.tgrnn,.tiger-*"; Flags: ignoreversion recursesubdirs createallsubdirs
+#if ModelSourceDir != ""
+Source: "{#ModelSourceDir}\*.bin"; DestDir: "{app}\data"; Flags: ignoreversion
+Source: "{#ModelSourceDir}\*.tgrnn"; DestDir: "{app}\data"; Flags: ignoreversion
+#endif
 Source: "install.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.bat"; DestDir: "{app}"; Flags: ignoreversion
+
+#if ModelSourceDir != ""
+[InstallDelete]
+Type: files; Name: "{app}\data\*.bin"
+Type: files; Name: "{app}\data\*.tgrnn"
+#endif
 
 [Icons]
 Name: "{group}\tiger-mixed-ime Settings"; Filename: "{#AppURL}"; Comment: "Open tiger-mixed-ime Settings (http://127.0.0.1:4399)"

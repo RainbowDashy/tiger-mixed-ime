@@ -27,23 +27,21 @@ on:
         type: string
         required: false
         default: ""
-      windows_include_models:
-        description: "Bundle compact 5-gram (tgrlm06-max/tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in Windows portable zip"
-        type: boolean
-        required: false
-        default: false
-      macos_include_models:
-        description: "Bundle compact 5-gram (tgrlm06-max/tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in macOS app zip"
-        type: boolean
-        required: false
-        default: false
+      model_tiers:
+        description: "Bundled LM combos to build: both (20L Max + 10L Compact), 20l (tgrlm06-max + tgrnn03-20l), or 10l (tgrlm06-max/21m + tgrnn03-10l)"
+        type: choice
+        options:
+          - both
+          - 20l
+          - 10l
+        default: both
       android_abis:
         description: "Comma-separated Android ABIs to package (e.g. arm64-v8a or arm64-v8a,x86_64)"
         type: string
         required: false
         default: "arm64-v8a"
       android_lite:
-        description: "Build lightweight 3-gram-only Android APK (~14 MB, omitting bundled 5-gram & neural binaries)"
+        description: "Also build lightweight 3-gram-only Android APK (~14 MB, omitting bundled 5-gram & neural binaries)"
         type: boolean
         required: false
         default: false
@@ -71,6 +69,8 @@ jobs:
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       prev_nightly_sha: ${{ steps.meta.outputs.prev_nightly_sha }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      model_tiers: ${{ steps.meta.outputs.model_tiers }}
+      android_lite: ${{ steps.meta.outputs.android_lite }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -85,6 +85,8 @@ jobs:
           INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_MODEL_TIERS: ${{ inputs.model_tiers }}
+          INPUT_ANDROID_LITE: ${{ inputs.android_lite }}
         run: |
           set -euo pipefail
 
@@ -96,6 +98,21 @@ jobs:
           input_version="$(printf '%s' "${INPUT_VERSION:-}" | xargs)"
           release_mode="${INPUT_RELEASE_MODE:-nightly}"
           force_build="${INPUT_FORCE:-false}"
+          model_tiers="$(printf '%s' "${INPUT_MODEL_TIERS:-both}" | xargs)"
+          if [ -z "$model_tiers" ]; then
+            model_tiers="both"
+          fi
+          case "$model_tiers" in
+            both|20l|10l) ;;
+            *)
+              echo "::error::Invalid model_tiers='${model_tiers}' (expected both, 20l, or 10l)."
+              exit 1
+              ;;
+          esac
+          android_lite="false"
+          if [ "${INPUT_ANDROID_LITE:-false}" = "true" ]; then
+            android_lite="true"
+          fi
 
           should_build="true"
           publish_release="true"
@@ -159,6 +176,8 @@ jobs:
             echo "commit_sha=${commit_sha}"
             echo "prev_nightly_sha=${prev_nightly_sha}"
             echo "is_prerelease=${is_prerelease}"
+            echo "model_tiers=${model_tiers}"
+            echo "android_lite=${android_lite}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Verify Linux Fcitx5 IPC client (CMake + CTest)
@@ -212,49 +231,13 @@ jobs:
           cargo test --manifest-path platform/windows/Cargo.toml --release
           cargo build --manifest-path platform/windows/Cargo.toml --release
 
-      - name: Download optional compact models from Hugging Face
-        if: ${{ inputs.windows_include_models == true }}
+      - name: Download models & package Windows x64 installers and portable zips
+        env:
+          MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
         shell: pwsh
         run: |
-          $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
-          function Download-FirstAvailable([string]$tier, [string[]]$candidates) {
-            $PSNativeCommandUseErrorActionPreference = $false
-            foreach ($f in $candidates) {
-              $dest = "data/$f"
-              $tmp = "$dest.tmp"
-              Write-Host "Trying $tier model: $f ..."
-              curl.exe -fsSL --retry 2 --retry-delay 2 "$baseUrl/$f" -o $tmp
-              if ($LASTEXITCODE -eq 0 -and (Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 0)) {
-                Move-Item -Force $tmp $dest
-                Write-Host "Downloaded $tier model: $f"
-                return
-              }
-              Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-            }
-            throw "Failed to download any $tier model from Hugging Face: $($candidates -join ', ')"
-          }
-          Download-FirstAvailable "fivegram" @(
-            "tiger-fivegram-tgrlm06-max.bin",
-            "tiger-fivegram-tgrlm06-25m.bin",
-            "tiger-fivegram-tgrlm06-21m.bin",
-            "tiger-fivegram-trie25m.bin",
-            "tiger-fivegram-trie48m.bin",
-            "tiger-fivegram-trie35m.bin",
-            "tiger-fivegram-trie98m.bin"
-          )
-          Download-FirstAvailable "neural" @(
-            "tiger-qwen3-tgrnn03-10l.tgrnn",
-            "tiger-qwen3-tgrnn03-12l.tgrnn",
-            "tiger-qwen-bpe-8l-v3.tgrnn",
-            "tiger-qwen-bpe-10l.tgrnn",
-            "tiger-qwen-bpe-8l.tgrnn",
-            "tiger-micro-6l.tgrnn",
-            "tiger-micro-4l.tgrnn"
-          )
+          $ErrorActionPreference = "Stop"
 
-      - name: Build Inno Setup installer
-        shell: pwsh
-        run: |
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -263,31 +246,153 @@ jobs:
           if (-not $iscc) {
             throw "Inno Setup (ISCC.exe) not found on runner."
           }
-          & $iscc "/DAppVersion=$env:APP_VERSION" "platform\windows\installer\tiger-mixed-ime.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Assemble portable zip archive
-        shell: pwsh
-        run: |
-          $stage = "dist\windows\portable-stage"
-          $zipPath = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-portable.zip"
-          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path "$stage\data" -Force | Out-Null
+          $tiers = switch ($env:MODEL_TIERS) {
+            "20l" { @("20l") }
+            "10l" { @("10l") }
+            default { @("20l", "10l") }
+          }
 
-          Copy-Item "target\release\tiger-mixed-ime-daemon.exe" "$stage\"
-          Copy-Item "platform\windows\target\release\tiger_tsf.dll" "$stage\"
-          Copy-Item "platform\windows\target\release\render-helper.exe" "$stage\"
-          Copy-Item "platform\windows\installer\install.bat" "$stage\"
-          Copy-Item "platform\windows\installer\uninstall.bat" "$stage\"
-          Copy-Item "data\*" "$stage\data\" -Recurse -Exclude "user_habits.db*","config.json",".tiger-*"
+          $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
+          $cacheDir = Join-Path $PWD "dist\model-cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist\windows" -Force | Out-Null
 
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
-          Remove-Item -Recurse -Force $stage
+          function Test-ValidModel([string]$kind, [string]$path) {
+            if (-not (Test-Path $path -PathType Leaf)) { return $false }
+            if ((Get-Item $path).Length -le 1048576) { return $false }
+            $buf = New-Object byte[] 8
+            $fs = [System.IO.File]::OpenRead($path)
+            try {
+              $n = $fs.Read($buf, 0, 8)
+            } finally {
+              $fs.Dispose()
+            }
+            if ($n -lt 8) { return $false }
+            $magic = [System.Text.Encoding]::ASCII.GetString($buf).TrimEnd([char]0)
+            if ($kind -eq "fivegram") {
+              return ($magic -in @("TGRLM06", "TGRLM05", "TGRLM04", "TCSKNM03"))
+            }
+            if ($kind -eq "neural") {
+              return ($magic -in @("TGRNN03", "TGRNN02", "TGRNN01"))
+            }
+            return $false
+          }
 
-      - name: Generate Windows SHA256SUMS.txt
-        shell: pwsh
-        run: |
+          function Resolve-CachedModel([string]$kind, [string[]]$candidates) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            foreach ($f in $candidates) {
+              $dest = Join-Path $cacheDir $f
+              if (Test-ValidModel $kind $dest) {
+                Write-Host "Reusing cached $kind model: $f"
+                return $dest
+              }
+              $tmp = "$dest.tmp"
+              Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+              Write-Host "Trying $kind model: $f ..."
+              curl.exe -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 "$baseUrl/$f" -o $tmp | Out-Null
+              if ($LASTEXITCODE -eq 0 -and (Test-ValidModel $kind $tmp)) {
+                Move-Item -Force $tmp $dest
+                Write-Host "Downloaded $kind model: $f"
+                return $dest
+              }
+              Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+            }
+            throw "Failed to download any valid $kind model from Hugging Face: $($candidates -join ', ')"
+          }
+
+          foreach ($tier in $tiers) {
+            Write-Host "==> Packaging Windows x64 tier=$tier ..."
+            if ($tier -eq "20l") {
+              $fgPath = Resolve-CachedModel "fivegram" @(
+                "tiger-fivegram-tgrlm06-max.bin",
+                "tiger-fivegram-trie98m.bin",
+                "tiger-fivegram-trie48m.bin"
+              )
+              $nnPath = Resolve-CachedModel "neural" @(
+                "tiger-qwen3-tgrnn03-20l.tgrnn",
+                "tiger-qwen3-16l-768.tgrnn",
+                "tiger-qwen3-0.6b-16l.tgrnn"
+              )
+            } else {
+              $fgPath = Resolve-CachedModel "fivegram" @(
+                "tiger-fivegram-tgrlm06-max.bin",
+                "tiger-fivegram-tgrlm06-25m.bin",
+                "tiger-fivegram-tgrlm06-21m.bin",
+                "tiger-fivegram-trie25m.bin",
+                "tiger-fivegram-trie48m.bin",
+                "tiger-fivegram-trie35m.bin"
+              )
+              $nnPath = Resolve-CachedModel "neural" @(
+                "tiger-qwen3-tgrnn03-10l.tgrnn",
+                "tiger-qwen3-tgrnn03-12l.tgrnn",
+                "tiger-qwen-bpe-8l-v3.tgrnn",
+                "tiger-qwen-bpe-10l.tgrnn",
+                "tiger-qwen-bpe-8l.tgrnn",
+                "tiger-micro-6l.tgrnn",
+                "tiger-micro-4l.tgrnn"
+              )
+            }
+
+            $modelStage = Join-Path $PWD "dist\model-stage-$tier"
+            Remove-Item -Recurse -Force $modelStage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $modelStage -Force | Out-Null
+            Copy-Item $fgPath "$modelStage\"
+            Copy-Item $nnPath "$modelStage\"
+
+            $stagedBins = @(Get-ChildItem $modelStage -Filter "*.bin" -File)
+            $stagedNns = @(Get-ChildItem $modelStage -Filter "*.tgrnn" -File)
+            if ($stagedBins.Count -ne 1 -or $stagedNns.Count -ne 1) {
+              throw "Expected strictly 1 .bin and 1 .tgrnn in $modelStage, got $($stagedBins.Count) .bin and $($stagedNns.Count) .tgrnn"
+            }
+            if ($tier -eq "20l" -and $stagedNns[0].Name -match "10l|12l") {
+              throw "20l tier must never bundle 10l/12l neural model: $($stagedNns[0].Name)"
+            }
+            if ($tier -eq "10l" -and $stagedNns[0].Name -match "20l") {
+              throw "10l tier must never bundle 20l neural model: $($stagedNns[0].Name)"
+            }
+
+            & $iscc "/DAppVersion=$env:APP_VERSION" "/DVariantSuffix=-$tier" "/DModelSourceDir=$modelStage" "platform\windows\installer\tiger-mixed-ime.iss"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $setupExe = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-$tier-setup.exe"
+            if (-not (Test-Path $setupExe -PathType Leaf) -or (Get-Item $setupExe).Length -le 0) {
+              throw "Expected non-empty installer at $setupExe"
+            }
+
+            $stage = "dist\windows\portable-stage-$tier"
+            $zipPath = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-$tier-portable.zip"
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path "$stage\data" -Force | Out-Null
+
+            Copy-Item "target\release\tiger-mixed-ime-daemon.exe" "$stage\"
+            Copy-Item "platform\windows\target\release\tiger_tsf.dll" "$stage\"
+            Copy-Item "platform\windows\target\release\render-helper.exe" "$stage\"
+            Copy-Item "platform\windows\installer\install.bat" "$stage\"
+            Copy-Item "platform\windows\installer\uninstall.bat" "$stage\"
+            Copy-Item "data\*" "$stage\data\" -Recurse -Exclude "user_habits.db*","config.json","*.bin","*.tgrnn",".tiger-*"
+            Remove-Item "$stage\data\*.bin","$stage\data\*.tgrnn" -Force -ErrorAction SilentlyContinue
+            Copy-Item "$modelStage\*" "$stage\data\"
+
+            $zipBins = @(Get-ChildItem "$stage\data" -Filter "*.bin" -File)
+            $zipNns = @(Get-ChildItem "$stage\data" -Filter "*.tgrnn" -File)
+            if ($zipBins.Count -ne 1 -or $zipNns.Count -ne 1) {
+              throw "Expected strictly 1 .bin and 1 .tgrnn in $stage\data, got $($zipBins.Count) .bin and $($zipNns.Count) .tgrnn"
+            }
+            if ($tier -eq "20l" -and $zipNns[0].Name -match "10l|12l") {
+              throw "20l portable zip must never bundle 10l/12l neural model: $($zipNns[0].Name)"
+            }
+            if ($tier -eq "10l" -and $zipNns[0].Name -match "20l") {
+              throw "10l portable zip must never bundle 20l neural model: $($zipNns[0].Name)"
+            }
+
+            if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+            Remove-Item -Recurse -Force $stage
+            Remove-Item -Recurse -Force $modelStage
+          }
+
+          Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
+
           $files = Get-ChildItem "dist\windows" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -357,10 +462,11 @@ jobs:
       - name: Run Rust FFI & async callback tests
         run: cargo test --release -p tiger-core -p tiger-ffi
 
-      - name: Build Android Release APK & verify 16 KB page alignment
+      - name: Build Android Release APKs & verify 16 KB page alignment
         env:
           INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
-          INPUT_ANDROID_LITE: ${{ inputs.android_lite }}
+          MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
+          ANDROID_LITE: ${{ needs.prepare.outputs.android_lite }}
         run: |
           set -euo pipefail
 
@@ -368,33 +474,70 @@ jobs:
           if [ -z "$abis" ]; then
             abis="arm64-v8a"
           fi
-          lite_flag="0"
-          if [ "${INPUT_ANDROID_LITE:-false}" = "true" ]; then
-            lite_flag="1"
-          fi
-
-          export TIGER_ANDROID_ABIS="$abis"
-          export TIGER_ANDROID_LITE="$lite_flag"
-          ./platform/android/scripts/build_apk.sh release
-
-          APK_SRC="platform/android/dist/tiger-mixed-ime-android-release.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_SRC" | grep -E "libtiger_ffi|engine/|Verification"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_SRC"
-
           case "$abis" in
             arm64-v8a) abi_tag="android-arm64" ;;
             x86_64)    abi_tag="android-x86_64" ;;
             *)         abi_tag="android-universal" ;;
           esac
-          if [ "$lite_flag" = "1" ]; then
-            suffix="${abi_tag}-lite"
-          else
-            suffix="${abi_tag}"
+
+          case "${MODEL_TIERS:-both}" in
+            20l) apk_tiers=(20l) ;;
+            10l) apk_tiers=(10l) ;;
+            *)   apk_tiers=(20l 10l) ;;
+          esac
+          if [ "${ANDROID_LITE:-false}" = "true" ]; then
+            apk_tiers+=(lite)
           fi
 
-          mkdir -p dist/android
-          APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${suffix}.apk"
-          cp "$APK_SRC" "$APK_DEST"
+          export TIGER_MODEL_CACHE_DIR="${RUNNER_TEMP:-/tmp}/tiger-android-models"
+          mkdir -p dist/android "$TIGER_MODEL_CACHE_DIR"
+
+          pass=0
+          for tier in "${apk_tiers[@]}"; do
+            pass=$((pass + 1))
+            skip_ndk="1"
+            if [ "$pass" -eq 1 ]; then
+              skip_ndk="0"
+            fi
+
+            echo "==> Building Android APK tier=${tier} (abis=${abis}, skip_ndk=${skip_ndk})..."
+            TIGER_ANDROID_ABIS="$abis" \
+            TIGER_ANDROID_LITE=0 \
+            TIGER_ANDROID_MODEL_TIER="$tier" \
+            TIGER_ANDROID_SKIP_NDK="$skip_ndk" \
+              ./platform/android/scripts/build_apk.sh release
+
+            APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${abi_tag}-${tier}.apk"
+            cp "platform/android/dist/tiger-mixed-ime-android-release.apk" "$APK_DEST"
+
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_DEST" | grep -E "libtiger_ffi|engine/|Verification"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_DEST"
+
+            python3 - "$APK_DEST" "$tier" <<'PY'
+          import os, sys, zipfile
+
+          apk_path, tier = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              names = zf.namelist()
+          bins = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".bin"))
+          nns = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".tgrnn"))
+          print(f"[verify-apk] {os.path.basename(apk_path)} ({tier}): bins={bins}, nns={nns}")
+
+          if tier == "lite":
+              assert len(bins) == 0 and len(nns) == 0, f"lite APK must have 0 models, got bins={bins} nns={nns}"
+          elif tier == "20l":
+              assert len(bins) == 1 and len(nns) == 1, f"20l APK must have exactly 1 .bin and 1 .tgrnn, got bins={bins} nns={nns}"
+              nn_base = os.path.basename(nns[0])
+              assert "10l" not in nn_base and "12l" not in nn_base, f"20l APK must never bundle 10l/12l model: {nn_base}"
+          elif tier == "10l":
+              assert len(bins) == 1 and len(nns) == 1, f"10l APK must have exactly 1 .bin and 1 .tgrnn, got bins={bins} nns={nns}"
+              nn_base = os.path.basename(nns[0])
+              assert "20l" not in nn_base, f"10l APK must never bundle 20l model: {nn_base}"
+          else:
+              raise SystemExit(f"Unknown tier: {tier}")
+          PY
+          done
+
           (cd dist/android && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload Android APK artifact
@@ -426,68 +569,146 @@ jobs:
         with:
           workspaces: . -> target
 
-      - name: Download optional compact models from Hugging Face
-        if: ${{ inputs.macos_include_models == true }}
+      - name: Build base macOS .app bundle
         run: |
           set -euo pipefail
+          TIGER_MACOS_INCLUDE_MODELS=0 ./platform/macos/Scripts/build_app.sh
+
+      - name: Download models & package macOS .app zips
+        env:
+          MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
+        run: |
+          set -euo pipefail
+
+          case "${MODEL_TIERS:-both}" in
+            20l) tiers=(20l) ;;
+            10l) tiers=(10l) ;;
+            *)   tiers=(20l 10l) ;;
+          esac
+
           base_url="https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
-          download_first_available() {
-            local tier="$1"
+          cache_dir="${RUNNER_TEMP:-/tmp}/tiger-macos-models"
+          mkdir -p dist/macos "$cache_dir"
+
+          validate_model_file() {
+            local kind="$1"
+            local path="$2"
+            [ -f "$path" ] || return 1
+            local size magic
+            size="$(wc -c < "$path" | tr -d ' ')"
+            [ "${size:-0}" -gt 1048576 ] || return 1
+            magic="$(head -c 8 "$path" 2>/dev/null | tr -d '\0')"
+            case "$kind" in
+              fivegram)
+                case "$magic" in
+                  TGRLM06|TGRLM05|TGRLM04|TCSKNM03) return 0 ;;
+                  *) return 1 ;;
+                esac
+                ;;
+              neural)
+                case "$magic" in
+                  TGRNN03|TGRNN02|TGRNN01) return 0 ;;
+                  *) return 1 ;;
+                esac
+                ;;
+              *) return 1 ;;
+            esac
+          }
+
+          resolve_cached_model() {
+            local kind="$1"
             shift
+            local f dest
             for f in "$@"; do
-              echo "Trying ${tier} model: $f ..."
-              if curl -fsSL --retry 2 --retry-delay 2 "$base_url/$f" -o "data/${f}.tmp" && [ -s "data/${f}.tmp" ]; then
-                mv "data/${f}.tmp" "data/$f"
-                echo "Downloaded ${tier} model: $f"
+              dest="${cache_dir}/${f}"
+              if validate_model_file "$kind" "$dest"; then
+                echo "Reusing cached ${kind} model: $f" >&2
+                printf '%s\n' "$dest"
                 return 0
               fi
-              rm -f "data/${f}.tmp"
+              echo "Trying ${kind} model: $f ..." >&2
+              if curl -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 "${base_url}/${f}" -o "${dest}.tmp" && validate_model_file "$kind" "${dest}.tmp"; then
+                mv "${dest}.tmp" "$dest"
+                echo "Downloaded ${kind} model: $f" >&2
+                printf '%s\n' "$dest"
+                return 0
+              fi
+              rm -f "${dest}.tmp"
             done
-            echo "ERROR: Failed to download any ${tier} model from Hugging Face" >&2
+            echo "ERROR: Failed to download any valid ${kind} model from Hugging Face" >&2
             return 1
           }
-          download_first_available fivegram \
-            tiger-fivegram-tgrlm06-max.bin \
-            tiger-fivegram-tgrlm06-25m.bin \
-            tiger-fivegram-tgrlm06-21m.bin \
-            tiger-fivegram-trie25m.bin \
-            tiger-fivegram-trie48m.bin \
-            tiger-fivegram-trie35m.bin \
-            tiger-fivegram-trie98m.bin
-          download_first_available neural \
-            tiger-qwen3-tgrnn03-10l.tgrnn \
-            tiger-qwen3-tgrnn03-12l.tgrnn \
-            tiger-qwen-bpe-8l-v3.tgrnn \
-            tiger-qwen-bpe-10l.tgrnn \
-            tiger-qwen-bpe-8l.tgrnn \
-            tiger-micro-6l.tgrnn \
-            tiger-micro-4l.tgrnn
 
-      - name: Build macOS .app bundle
-        env:
-          INPUT_MACOS_INCLUDE_MODELS: ${{ inputs.macos_include_models }}
-        run: |
-          set -euo pipefail
-          include_models="0"
-          if [ "${INPUT_MACOS_INCLUDE_MODELS:-false}" = "true" ]; then
-            include_models="1"
-          fi
-          TIGER_MACOS_INCLUDE_MODELS="$include_models" ./platform/macos/Scripts/build_app.sh
+          app_bundle="platform/macos/dist/tiger-mixed-ime.app"
+          app_data="${app_bundle}/Contents/Resources/data"
 
-      - name: Package macOS .app zip & generate SHA256SUMS.txt
-        run: |
-          set -euo pipefail
-          mkdir -p dist/macos
-          ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64.zip"
-          rm -f "$ZIP_PATH"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "platform/macos/dist/tiger-mixed-ime.app" "$ZIP_PATH"
+          for tier in "${tiers[@]}"; do
+            echo "==> Packaging macOS arm64 tier=${tier} ..."
+            if [ "$tier" = "20l" ]; then
+              fg_file="$(resolve_cached_model fivegram \
+                tiger-fivegram-tgrlm06-max.bin \
+                tiger-fivegram-trie98m.bin \
+                tiger-fivegram-trie48m.bin)"
+              nn_file="$(resolve_cached_model neural \
+                tiger-qwen3-tgrnn03-20l.tgrnn \
+                tiger-qwen3-16l-768.tgrnn \
+                tiger-qwen3-0.6b-16l.tgrnn)"
+            else
+              fg_file="$(resolve_cached_model fivegram \
+                tiger-fivegram-tgrlm06-max.bin \
+                tiger-fivegram-tgrlm06-25m.bin \
+                tiger-fivegram-tgrlm06-21m.bin \
+                tiger-fivegram-trie25m.bin \
+                tiger-fivegram-trie48m.bin \
+                tiger-fivegram-trie35m.bin)"
+              nn_file="$(resolve_cached_model neural \
+                tiger-qwen3-tgrnn03-10l.tgrnn \
+                tiger-qwen3-tgrnn03-12l.tgrnn \
+                tiger-qwen-bpe-8l-v3.tgrnn \
+                tiger-qwen-bpe-10l.tgrnn \
+                tiger-qwen-bpe-8l.tgrnn \
+                tiger-micro-6l.tgrnn \
+                tiger-micro-4l.tgrnn)"
+            fi
 
-          verify_dir="$(mktemp -d)"
-          trap 'rm -rf "$verify_dir"' EXIT
-          ditto -x -k "$ZIP_PATH" "$verify_dir"
-          codesign --verify --deep --strict "$verify_dir/tiger-mixed-ime.app"
+            rm -f "${app_data}"/*.bin "${app_data}"/*.tgrnn
+            cp "$fg_file" "${app_data}/"
+            cp "$nn_file" "${app_data}/"
 
+            codesign --force --deep --sign - "$app_bundle"
+            codesign --verify --deep --strict "$app_bundle"
+
+            ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64-${tier}.zip"
+            rm -f "$ZIP_PATH"
+            ditto -c -k --sequesterRsrc --keepParent "$app_bundle" "$ZIP_PATH"
+
+            verify_dir="$(mktemp -d)"
+            ditto -x -k "$ZIP_PATH" "$verify_dir"
+            codesign --verify --deep --strict "${verify_dir}/tiger-mixed-ime.app"
+
+            verify_data="${verify_dir}/tiger-mixed-ime.app/Contents/Resources/data"
+            bin_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')"
+            nn_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.tgrnn' | wc -l | tr -d ' ')"
+            if [ "$bin_count" -ne 1 ] || [ "$nn_count" -ne 1 ]; then
+              echo "ERROR: Expected strictly 1 .bin and 1 .tgrnn in ${ZIP_PATH}, got ${bin_count} .bin and ${nn_count} .tgrnn" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
+            nn_name="$(basename "$(find "$verify_data" -maxdepth 1 -type f -name '*.tgrnn' | head -n 1)")"
+            if [ "$tier" = "20l" ] && [[ "$nn_name" == *10l* || "$nn_name" == *12l* ]]; then
+              echo "ERROR: 20l macOS zip must never bundle 10l/12l neural model: ${nn_name}" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
+            if [ "$tier" = "10l" ] && [[ "$nn_name" == *20l* ]]; then
+              echo "ERROR: 10l macOS zip must never bundle 20l neural model: ${nn_name}" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
+            rm -rf "$verify_dir"
+          done
+
+          rm -rf "$cache_dir"
           (cd dist/macos && shasum -a 256 *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload macOS build artifacts
@@ -515,6 +736,8 @@ jobs:
       PREV_NIGHTLY_SHA: ${{ needs.prepare.outputs.prev_nightly_sha }}
       IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
       UPDATE_NIGHTLY_TAG: ${{ needs.prepare.outputs.update_nightly_tag }}
+      MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
+      ANDROID_LITE: ${{ needs.prepare.outputs.android_lite }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -545,10 +768,21 @@ jobs:
           set -euo pipefail
           rm -f dist/release/SHA256SUMS*.txt
 
-          compgen -G "dist/release/*-x64-setup.exe" >/dev/null
-          compgen -G "dist/release/*-x64-portable.zip" >/dev/null
-          compgen -G "dist/release/*-android-*.apk" >/dev/null
-          compgen -G "dist/release/*-macos-*.zip" >/dev/null
+          case "${MODEL_TIERS:-both}" in
+            20l) tiers=(20l) ;;
+            10l) tiers=(10l) ;;
+            *)   tiers=(20l 10l) ;;
+          esac
+
+          for tier in "${tiers[@]}"; do
+            compgen -G "dist/release/*-x64-${tier}-setup.exe" >/dev/null
+            compgen -G "dist/release/*-x64-${tier}-portable.zip" >/dev/null
+            compgen -G "dist/release/*-macos-*-${tier}.zip" >/dev/null
+            compgen -G "dist/release/*-android-*-${tier}.apk" >/dev/null
+          done
+          if [ "${ANDROID_LITE:-false}" = "true" ]; then
+            compgen -G "dist/release/*-android-*-lite.apk" >/dev/null
+          fi
 
           (
             cd dist/release
@@ -570,10 +804,6 @@ jobs:
 
           short_sha="${COMMIT_SHA:0:7}"
           build_date="$(date -u +%Y-%m-%d)"
-          setup_file="$(basename "$(ls dist/release/*-x64-setup.exe | head -n 1)")"
-          zip_file="$(basename "$(ls dist/release/*-x64-portable.zip | head -n 1)")"
-          apk_file="$(basename "$(ls dist/release/*-android-*.apk | head -n 1)")"
-          macos_zip="$(basename "$(ls dist/release/*-macos-*.zip | head -n 1)")"
 
           changelog=""
           changelog_header=""
@@ -592,6 +822,17 @@ jobs:
             fi
           fi
 
+          list_matches() {
+            local pattern="$1"
+            local label="$2"
+            local f
+            shopt -s nullglob
+            for f in $pattern; do
+              echo "- \`$(basename "$f")\` — ${label}"
+            done
+            shopt -u nullglob
+          }
+
           {
             echo "## tiger-mixed-ime ${APP_VERSION}"
             echo ""
@@ -602,26 +843,44 @@ jobs:
               echo "$changelog"
               echo ""
             fi
-            cat <<EOF
-          ### Windows (x64)
-          1. Download and run \`${setup_file}\` (or extract \`${zip_file}\` and run \`install.bat\` as Administrator).
-          2. Press \`Win + Space\` and select **tiger-mixed-ime**.
-          3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits.
-          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-tgrlm06-max.bin\` / \`tiger-fivegram-tgrlm06-25m.bin\` / \`tiger-fivegram-trie25m.bin\` and \`tiger-qwen3-tgrnn03-10l.tgrnn\` / \`tiger-qwen-bpe-8l-v3.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
-
-          ### Android (Android 8.0+)
-          1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).
-          2. Open **虎码混输** to activate and select the input method.
-
-          ### macOS (Apple Silicon, macOS 14+)
-          1. Download and extract \`${macos_zip}\`, then copy \`tiger-mixed-ime.app\` into \`~/Library/Input Methods/\`.
-          2. Remove the Gatekeeper quarantine attribute (ad-hoc signed build): \`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/tiger-mixed-ime.app\`
-          3. Log out and log back in, then open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **tiger-mixed-ime**.
-          4. *(Optional)* Drop \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/tiger-mixed-ime/models/\` and run \`killall tiger-mixed-ime\` to reload.
-
-          ### Checksums
-          Verify downloads against \`SHA256SUMS.txt\`.
-          EOF
+            echo "### Model Variants"
+            echo ""
+            echo "Every release package ships with a complete offline 5-gram + Stage-2 neural reranker bundle (zero manual model download required):"
+            echo ""
+            echo "- **\`20l\` — Max Accuracy (\`TGRLM06-Max\` + \`TGRNN03-20L\`, \`172.0 MiB\` models)**: \`tiger-fivegram-tgrlm06-max.bin\` (\`26.88 MiB\`) + \`tiger-qwen3-tgrnn03-20l.tgrnn\` (\`145.10 MiB\`) — recommended for desktop & flagship devices."
+            echo "- **\`10l\` — Compact (\`TGRLM06-Max\` / \`21m\` + \`TGRNN03-10L\`, \`49.5 MiB\` desktop / \`44.2 MiB\` Android)**: \`tiger-fivegram-tgrlm06-max.bin\` (\`tiger-fivegram-tgrlm06-21m.bin\` on Android) + \`tiger-qwen3-tgrnn03-10l.tgrnn\` (\`22.66 MiB\`) — compact footprint & fast commit latency."
+            echo ""
+            echo "### Windows (x64)"
+            list_matches "dist/release/*-x64-20l-setup.exe" "Installer (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-x64-20l-portable.zip" "Portable zip (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-x64-10l-setup.exe" "Installer (\`10l\` Compact)"
+            list_matches "dist/release/*-x64-10l-portable.zip" "Portable zip (\`10l\` Compact)"
+            echo ""
+            echo "1. Download and run your chosen \`*-setup.exe\` (or extract \`*-portable.zip\` and run \`install.bat\` as Administrator). Upgrading between \`20l\` and \`10l\` via the installer automatically replaces the bundled models."
+            echo "2. Press \`Win + Space\` and select **tiger-mixed-ime**."
+            echo "3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits."
+            echo "4. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`%LOCALAPPDATA%\\tiger-mixed-ime\\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`."
+            echo ""
+            echo "### Android (Android 8.0+)"
+            list_matches "dist/release/*-android-*-20l.apk" "Signed APK (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-android-*-10l.apk" "Signed APK (\`10l\` Compact)"
+            list_matches "dist/release/*-android-*-lite.apk" "Signed APK (\`lite\` 3-gram only)"
+            echo ""
+            echo "1. Download and sideload your chosen APK (100% offline, zero network permissions)."
+            echo "2. Open **虎码混输** to activate and select the input method."
+            echo ""
+            echo "### macOS (Apple Silicon, macOS 14+)"
+            list_matches "dist/release/*-macos-*-20l.zip" "App bundle (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-macos-*-10l.zip" "App bundle (\`10l\` Compact)"
+            echo ""
+            echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then replace any previous install cleanly before copying:"
+            echo "   \`rm -rf ~/Library/Input\\ Methods/tiger-mixed-ime.app && cp -R tiger-mixed-ime.app ~/Library/Input\\ Methods/\`"
+            echo "2. Remove the Gatekeeper quarantine attribute (ad-hoc signed build): \`xattr -dr com.apple.quarantine ~/Library/Input\\ Methods/tiger-mixed-ime.app\`"
+            echo "3. Log out and log back in, then open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **tiger-mixed-ime**."
+            echo "4. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/tiger-mixed-ime/models/\` and run \`killall tiger-mixed-ime\` to reload."
+            echo ""
+            echo "### Checksums"
+            echo "Verify downloads against \`SHA256SUMS.txt\`."
           } > dist/RELEASE_NOTES.md
 
           cat dist/RELEASE_NOTES.md

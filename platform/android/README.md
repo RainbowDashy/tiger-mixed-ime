@@ -13,15 +13,21 @@ Offline Android `InputMethodService` for Tiger 2/3/4-code and modeless English s
 ## Build APK
 
 ```bash
-# Signed release APK (arm64-v8a by default) -> platform/android/dist/tiger-mixed-ime-android-release.apk
+# Signed release APK (arm64-v8a, compact 10l tier by default) -> platform/android/dist/tiger-mixed-ime-android-release.apk
 ./platform/android/scripts/build_apk.sh release
+
+# Max Accuracy release APK (tgrlm06-max + tgrnn03-20l)
+TIGER_ANDROID_MODEL_TIER=20l ./platform/android/scripts/build_apk.sh release
 
 # Debug APK (include x86_64 for Android Emulator)
 TIGER_ANDROID_ABIS="arm64-v8a,x86_64" ./platform/android/scripts/build_apk.sh debug
 
 # Lightweight 3-gram APK (~14 MB, omitting bundled 5-gram & neural binaries)
-TIGER_ANDROID_LITE=1 ./platform/android/scripts/build_apk.sh release
+TIGER_ANDROID_MODEL_TIER=lite ./platform/android/scripts/build_apk.sh release
+# (Legacy alias: TIGER_ANDROID_LITE=1)
 ```
+
+Optional build environment variables: `TIGER_MODEL_CACHE_DIR` reuses downloaded models across multi-tier builds, and `TIGER_ANDROID_SKIP_NDK=1` skips re-running `cargo-ndk` when `jniLibs/<abi>/libtiger_ffi.so` is already built.
 
 ## Install via ADB
 
