@@ -20,7 +20,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-import argparse, contextlib, gc, gzip, io, itertools, json, math, shutil, struct, sys, tempfile, time
+import argparse, contextlib, gc, gzip, inspect, io, itertools, json, math, shutil, struct, sys, tempfile, time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -572,18 +572,81 @@ def prune_layers_iterative_lattice_kl(
     return active_layers
 
 
-def _collect_calib_clauses(blocklist_gz: Path, hufu_txt: Path | None, n_clauses: int = 512) -> list[str]:
-    bl_lines, bl_5g = load_decontam_blocklist(blocklist_gz) if blocklist_gz.exists() else (set(), set())
+def _extract_lattice_target_clause(row: dict[str, Any]) -> str:
+    exp = row.get("expected")
+    if isinstance(exp, str) and exp.strip():
+        return exp.split("|", 1)[0]
+    if isinstance(exp, (list, tuple)):
+        for item in exp:
+            if s := str(item).split("|", 1)[0].strip():
+                return s
+    if isinstance(row.get("target"), str) and row["target"].strip():
+        return row["target"].split("|", 1)[0]
+    if cands := row.get("candidates"):
+        comm = str(row.get("committed_prefix", "") or "")
+        c0 = str(cands[0].get("text", "") or "")
+        return f"{comm}{c0}" if comm and not c0.startswith(comm) else c0
+    return ""
+
+
+def _collect_calib_clauses(
+    blocklist_gz: Path | None,
+    hufu_txt: Path | None,
+    n_clauses: int = 2048,
+    distill_paths: Sequence[Path] | None = None,
+    val_mod: int = 20,
+    val_salt: str = "tgrnn03_val_v1",
+) -> list[str]:
+    bl_lines, bl_5g = (
+        load_decontam_blocklist(blocklist_gz)
+        if (blocklist_gz is not None and blocklist_gz.exists())
+        else (set(), set())
+    )
     clauses: list[str] = []
-    if hufu_txt is not None and hufu_txt.exists():
+    seen: set[str] = set()
+    has_hufu = hufu_txt is not None and hufu_txt.exists()
+    existing_distill = [p for p in (distill_paths or ()) if p.exists()]
+
+    if has_hufu and hufu_txt is not None:
         for line in hufu_txt.read_text(encoding="utf-8").splitlines():
             s = normalize_bpe_text(line)
-            if 8 <= len(s) <= 44 and not is_contaminated(s, bl_lines, bl_5g):
+            if 8 <= len(s) <= 44 and s not in seen and not is_contaminated(s, bl_lines, bl_5g):
+                seen.add(s)
                 clauses.append(s)
                 if len(clauses) >= n_clauses:
-                    break
-    if len(clauses) < 64:
-        clauses.extend(list(_FALLBACK_CALIB_CLAUSES) * max(1, (64 - len(clauses) + len(_FALLBACK_CALIB_CLAUSES) - 1) // len(_FALLBACK_CALIB_CLAUSES)))
+                    return clauses
+
+    if len(clauses) < n_clauses and existing_distill:
+        with contextlib.ExitStack() as stack:
+            iters = [iter(stack.enter_context(open_maybe_gz(p))) for p in existing_distill]
+            while len(clauses) < n_clauses and iters:
+                next_iters = []
+                for it in iters:
+                    if len(clauses) >= n_clauses:
+                        break
+                    found_one = False
+                    for line in it:
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        if is_val_lattice_row(row, val_mod=val_mod, salt=val_salt):
+                            continue
+                        s = normalize_bpe_text(_extract_lattice_target_clause(row))
+                        if 8 <= len(s) <= 36 and s not in seen and not is_contaminated(s, bl_lines, bl_5g):
+                            seen.add(s)
+                            clauses.append(s)
+                            found_one = True
+                            break
+                    if found_one:
+                        next_iters.append(it)
+                iters = next_iters
+
+    # Fall back to PREFLIGHT_SANITY_PAIRS only in tiny synthetic unit tests where neither hufu_txt nor distill_paths exists.
+    if not clauses and not has_hufu and not existing_distill:
+        fallback = [good for good, _ in PREFLIGHT_SANITY_PAIRS]
+        target_n = min(n_clauses, max(len(fallback), 64))
+        reps = (target_n + len(fallback) - 1) // len(fallback)
+        clauses.extend((fallback * reps)[:target_n])
     return clauses[:n_clauses]
 
 
@@ -594,8 +657,10 @@ def prune_swiglu_channels_ridge(
     blocklist_gz: Path,
     hufu_txt: Path | None,
     target_dff: int = 2048,
-    n_clauses: int = 512,
+    n_clauses: int = 2048,
     ridge_lambda_rel: float = 1e-3,
+    distill_paths: Sequence[Path] | None = None,
+    val_mod: int = 20,
 ) -> Path:
     """Sequential layer-by-layer calibration-activation SwiGLU channel pruning (`3072 -> 2048`) with float64 ridge `w_down` refit."""
     import torch
@@ -608,7 +673,16 @@ def prune_swiglu_channels_ridge(
     t0 = time.perf_counter()
     pl28 = torch.load(init_28l_pt, map_location="cpu", weights_only=False)
     bpe_tok = ByteLevelBpeTokenizer(pl28["vocab_bytes_list"], pl28["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
-    clauses = _collect_calib_clauses(blocklist_gz, hufu_txt, n_clauses=n_clauses)
+    clauses = _collect_calib_clauses(
+        blocklist_gz, hufu_txt, n_clauses=n_clauses, distill_paths=distill_paths, val_mod=val_mod,
+    )
+    assert clauses, f"No clean SwiGLU calibration clauses collected (hufu_txt={hufu_txt}, distill_paths={distill_paths})"
+    print(
+        f"[20L Step 3] Collected {len(clauses):,} unique SwiGLU calibration clauses "
+        f"(hufu={'yes' if (hufu_txt is not None and hufu_txt.exists()) else 'no'}, "
+        f"distill_files={sum(1 for p in (distill_paths or ()) if p.exists())})",
+        flush=True,
+    )
 
     src_dff = int(pl28["layers"][0]["w_gate"].shape[0])
     n_layers = len(selected_layers)
@@ -905,7 +979,9 @@ def run_20l_1024_pipeline(phase: str, wd: Path, args: argparse.Namespace) -> Non
 
     if phase in ("pipeline_20l", "swiglu_prune_20l"):
         pruned_20_pt = prune_swiglu_channels_ridge(
-            init_28_pt, selected_20, pruned_20_pt, blocklist, hufu_opt, target_dff=2048, n_clauses=args.swiglu_clauses,
+            init_28_pt, selected_20, pruned_20_pt, blocklist, hufu_opt,
+            target_dff=2048, n_clauses=args.swiglu_clauses,
+            distill_paths=distill_paths, val_mod=args.val_mod,
         )
     if phase == "swiglu_prune_20l":
         return
@@ -1002,7 +1078,7 @@ def run_compact_24k_pipeline(tier: str, phase: str, wd: Path, args: argparse.Nam
         bpe_pf = ByteLevelBpeTokenizer(pl["vocab_bytes_list"], pl["compact_merges"], bos_id=BOS_ID, eos_id=EOS_ID)
         st_pf = build_student_module(pl, cfg).to(device).eval()
         run_hardware_and_throughput_preflight(
-            st_pf, bpe_pf, _collect_calib_clauses(blocklist, hufu_opt, n_clauses=128),
+            st_pf, bpe_pf, _collect_calib_clauses(blocklist, hufu_opt, n_clauses=128, distill_paths=distill_paths, val_mod=args.val_mod),
             device, cdtype, total_dataset_items=args.distill_steps_compact * 128, check_sanity_pairs=False,
         )
         del st_pf
@@ -1092,14 +1168,79 @@ def run_self_test() -> None:
     assert neural_rerank_k_cap(24, False, False) == 8
     assert neural_rerank_k_cap(24, True, True) == 24 and neural_rerank_k_cap(24, False, True) == 24
 
-    # Verify --compact-init rejects falsified "svd".
+    # Verify --compact-init rejects falsified "svd" and --swiglu-clauses defaults to 2048.
     ap_check = build_arg_parser()
+    assert ap_check.parse_args([]).swiglu_clauses == 2048
+    sig_sw = inspect.signature(prune_swiglu_channels_ridge)
+    assert sig_sw.parameters["n_clauses"].default == 2048
+    assert "distill_paths" in sig_sw.parameters and sig_sw.parameters["val_mod"].default == 20
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             ap_check.parse_args(["--compact-init", "svd"])
         raise AssertionError("--compact-init svd must be rejected")
     except SystemExit:
         pass
+
+    # Verify SwiGLU calibration clause harvesting from synthetic .jsonl.gz lattices when hufu_txt is None
+    # (strictly excluding val-split rows, contaminated rows, duplicates, and out-of-range lengths).
+    with tempfile.TemporaryDirectory() as td_cal:
+        cal_dir = Path(td_cal)
+        bl_p = cal_dir / "eval_decontam_blocklist.json.gz"
+        with gzip.open(bl_p, "wt", encoding="utf-8") as f_bl:
+            json.dump({
+                "blocked_lines": ["这是需要过滤的盲测泄露句子"],
+                "blocked_5grams": ["盲测五元组"],
+            }, f_bl, ensure_ascii=False)
+
+        syn_distill_p = cal_dir / "distill_hufu_5g_2code_syn.jsonl.gz"
+        syn_rows: list[dict[str, Any]] = []
+        expected_clean_non_val: list[str] = []
+        val_excluded_texts: set[str] = set()
+        for i in range(80):
+            txt = f"今天我们在公园里散步讨论输入法模型优化第{i:02d}条"
+            row = {"expected": [txt], "committed_prefix": "", "candidates": [{"text": txt, "total_score": -10.0}]}
+            syn_rows.append(row)
+            if is_val_lattice_row(row, val_mod=20):
+                val_excluded_texts.add(txt)
+            else:
+                expected_clean_non_val.append(txt)
+        # Add edge cases: duplicate non-val, pipe alternative, contaminated line, contaminated 5-gram, too short, too long.
+        assert expected_clean_non_val and val_excluded_texts
+        dup_txt = expected_clean_non_val[0]
+        pipe_row = {"expected": ["我们一起去图书馆看书学习吧|我们一起去自习室看书学习吧"], "committed_prefix": "", "candidates": []}
+        syn_rows.extend([
+            {"expected": [dup_txt], "committed_prefix": "", "candidates": []},
+            pipe_row,
+            {"expected": ["这是需要过滤的盲测泄露句子"], "committed_prefix": "", "candidates": []},
+            {"expected": ["包含盲测五元组的样本必须被彻底剔除"], "committed_prefix": "", "candidates": []},
+            {"expected": ["太短了"], "committed_prefix": "", "candidates": []},
+            {"expected": ["这是一条长度明显超过三十六个字符上限的校准语句用于验证最大长度过滤逻辑边界条件"], "committed_prefix": "", "candidates": []},
+        ])
+        if not is_val_lattice_row(pipe_row, val_mod=20):
+            expected_clean_non_val.append("我们一起去图书馆看书学习吧")
+        with gzip.open(syn_distill_p, "wt", encoding="utf-8") as f_syn:
+            for r in syn_rows:
+                f_syn.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+        harvested = _collect_calib_clauses(bl_p, None, n_clauses=2048, distill_paths=[syn_distill_p], val_mod=20)
+        assert harvested == expected_clean_non_val, f"Unexpected harvested clauses: got {len(harvested)} vs {len(expected_clean_non_val)}"
+        assert not (set(harvested) & val_excluded_texts), "Held-out validation row leaked into SwiGLU calibration clauses!"
+        assert not any(good in harvested for good, _ in PREFLIGHT_SANITY_PAIRS), "Fallback sanity pairs leaked when distill_paths existed!"
+
+        # When hufu_txt has fewer than n_clauses clean lines, top up from distill_paths without duplicates.
+        tiny_hufu = cal_dir / "tiny_hufu.txt"
+        tiny_hufu.write_text(f"虎码整句输入法校准首句示例\n{dup_txt}\n这是需要过滤的盲测泄露句子\n", encoding="utf-8")
+        topped = _collect_calib_clauses(bl_p, tiny_hufu, n_clauses=10, distill_paths=[syn_distill_p], val_mod=20)
+        assert len(topped) == 10 and topped[0] == "虎码整句输入法校准首句示例" and topped[1] == dup_txt
+        assert len(set(topped)) == 10 and not (set(topped) & val_excluded_texts)
+
+        # Fallback to PREFLIGHT_SANITY_PAIRS ONLY when neither hufu_txt nor distill_paths exists.
+        fb_only = _collect_calib_clauses(bl_p, None, n_clauses=64, distill_paths=None, val_mod=20)
+        assert len(fb_only) == 64 and set(fb_only) == {good for good, _ in PREFLIGHT_SANITY_PAIRS}
+        empty_distill = cal_dir / "empty_distill.jsonl.gz"
+        with gzip.open(empty_distill, "wt", encoding="utf-8") as f_em:
+            f_em.write(json.dumps({"expected": ["太短了"]}, ensure_ascii=False) + "\n")
+        assert _collect_calib_clauses(bl_p, None, n_clauses=64, distill_paths=[empty_distill], val_mod=20) == []
 
     if np is None:
         hdr = bytearray(HEADER_SIZE)
@@ -1443,7 +1584,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--teacher-bs", type=int, default=64)
     ap.add_argument("--compact-init", choices=["fresh"], default="fresh")
     ap.add_argument("--kl-lattices", type=int, default=384)
-    ap.add_argument("--swiglu-clauses", type=int, default=512)
+    ap.add_argument("--swiglu-clauses", type=int, default=2048)
     ap.add_argument("--corpus-rows-20l", type=int, default=600_000)
     ap.add_argument("--corpus-rows-compact", type=int, default=1_200_000)
     ap.add_argument("--heal-steps-20l", type=int, default=2000)

@@ -28,12 +28,12 @@ on:
         required: false
         default: ""
       windows_include_models:
-        description: "Bundle compact 5-gram (tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in Windows portable zip"
+        description: "Bundle compact 5-gram (tgrlm06-max/tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in Windows portable zip"
         type: boolean
         required: false
         default: false
       macos_include_models:
-        description: "Bundle compact 5-gram (tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in macOS app zip"
+        description: "Bundle compact 5-gram (tgrlm06-max/tgrlm06-25m/trie25m) + neural (tgrnn03-10l/qwen-bpe-8l-v3) models in macOS app zip"
         type: boolean
         required: false
         default: false
@@ -234,6 +234,7 @@ jobs:
             throw "Failed to download any $tier model from Hugging Face: $($candidates -join ', ')"
           }
           Download-FirstAvailable "fivegram" @(
+            "tiger-fivegram-tgrlm06-max.bin",
             "tiger-fivegram-tgrlm06-25m.bin",
             "tiger-fivegram-tgrlm06-21m.bin",
             "tiger-fivegram-trie25m.bin",
@@ -446,6 +447,7 @@ jobs:
             return 1
           }
           download_first_available fivegram \
+            tiger-fivegram-tgrlm06-max.bin \
             tiger-fivegram-tgrlm06-25m.bin \
             tiger-fivegram-tgrlm06-21m.bin \
             tiger-fivegram-trie25m.bin \
@@ -605,7 +607,7 @@ jobs:
           1. Download and run \`${setup_file}\` (or extract \`${zip_file}\` and run \`install.bat\` as Administrator).
           2. Press \`Win + Space\` and select **tiger-mixed-ime**.
           3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits.
-          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-tgrlm06-25m.bin\` / \`tiger-fivegram-trie25m.bin\` and \`tiger-qwen3-tgrnn03-10l.tgrnn\` / \`tiger-qwen-bpe-8l-v3.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
+          4. *(Optional)* Drop high-accuracy \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) (for example \`tiger-fivegram-tgrlm06-max.bin\` / \`tiger-fivegram-tgrlm06-25m.bin\` / \`tiger-fivegram-trie25m.bin\` and \`tiger-qwen3-tgrnn03-10l.tgrnn\` / \`tiger-qwen-bpe-8l-v3.tgrnn\`) into \`%LOCALAPPDATA%\tiger-mixed-ime\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`.
 
           ### Android (Android 8.0+)
           1. Download and sideload \`${apk_file}\` (100% offline, zero network permissions).
