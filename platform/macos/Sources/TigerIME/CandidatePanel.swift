@@ -13,6 +13,7 @@ private final class CandidateRowView: NSView {
         self.isSelected = isSelected
         self.onClick = onClick
         super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.cornerRadius = 6
         refreshBackground()
@@ -21,12 +22,19 @@ private final class CandidateRowView: NSView {
         indexLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: isSelected ? .bold : .medium)
         indexLabel.textColor = isSelected ? .controlAccentColor : .secondaryLabelColor
         indexLabel.setContentHuggingPriority(.required, for: .horizontal)
+        indexLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let textLabel = NSTextField(labelWithString: candidate.text)
         textLabel.font = .systemFont(ofSize: 15, weight: isSelected ? .semibold : .regular)
         textLabel.textColor = .labelColor
         textLabel.lineBreakMode = .byTruncatingTail
-        textLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textLabel.maximumNumberOfLines = 1
+        textLabel.usesSingleLineMode = true
+        textLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // Stay above NSLayoutConstraint.Priority.fittingSizeCompression (500) so fittingSize
+        // measures the full candidate text instead of collapsing it when commentLabel is absent,
+        // while staying below .defaultHigh (750) so long sentences still truncate cleanly at 540pt.
+        textLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(550), for: .horizontal)
 
         let rowStack = NSStackView(views: [indexLabel, textLabel])
         rowStack.alignment = .firstBaseline
@@ -40,7 +48,10 @@ private final class CandidateRowView: NSView {
                 commentLabel.font = .systemFont(ofSize: 11, weight: .regular)
                 commentLabel.textColor = .secondaryLabelColor
                 commentLabel.lineBreakMode = .byTruncatingTail
+                commentLabel.maximumNumberOfLines = 1
+                commentLabel.usesSingleLineMode = true
                 commentLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+                commentLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(650), for: .horizontal)
                 rowStack.addArrangedSubview(commentLabel)
             }
         }
@@ -117,6 +128,7 @@ final class CandidatePanel: NSPanel {
         candidatesStack.orientation = .vertical
         candidatesStack.alignment = .leading
         candidatesStack.spacing = 2
+        candidatesStack.translatesAutoresizingMaskIntoConstraints = false
 
         pageLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         pageLabel.textColor = .tertiaryLabelColor
@@ -137,6 +149,7 @@ final class CandidatePanel: NSPanel {
             rootStack.trailingAnchor.constraint(equalTo: visualEffectView.trailingAnchor),
             rootStack.topAnchor.constraint(equalTo: visualEffectView.topAnchor),
             rootStack.bottomAnchor.constraint(equalTo: visualEffectView.bottomAnchor),
+            candidatesStack.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -20),
             pageLabel.widthAnchor.constraint(equalTo: candidatesStack.widthAnchor),
         ])
     }
@@ -166,8 +179,9 @@ final class CandidatePanel: NSPanel {
 
         rootStack.layoutSubtreeIfNeeded()
         let fit = rootStack.fittingSize
-        let size = NSSize(width: min(max(fit.width, 180), 540), height: max(fit.height, 36))
+        let size = NSSize(width: min(max(ceil(fit.width), 180), 540), height: max(ceil(fit.height), 36))
         setFrame(NSRect(origin: computeOrigin(panelSize: size, cursorRect: cursorRect), size: size), display: true)
+        visualEffectView.layoutSubtreeIfNeeded()
         orderFrontRegardless()
     }
 

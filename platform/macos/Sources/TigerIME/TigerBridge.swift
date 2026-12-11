@@ -76,6 +76,30 @@ public struct SessionSnapshot: Decodable, Sendable, Equatable {
     public let candidates: [CandidateView]
     public let pageIndex: Int
     public let totalPages: Int
+    public let revision: UInt64
+    public let neuralPending: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case committed, rawDisplay, mode, preeditSegments, candidates, pageIndex, totalPages, revision, neuralPending
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        committed = try c.decodeIfPresent(String.self, forKey: .committed)
+        rawDisplay = try c.decode(String.self, forKey: .rawDisplay)
+        mode = try c.decode(InputMode.self, forKey: .mode)
+        preeditSegments = try c.decode([PreeditSegment].self, forKey: .preeditSegments)
+        candidates = try c.decode([CandidateView].self, forKey: .candidates)
+        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+        totalPages = try c.decodeIfPresent(Int.self, forKey: .totalPages) ?? 1
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        neuralPending = try c.decodeIfPresent(Bool.self, forKey: .neuralPending) ?? false
+    }
+}
+
+public struct PollRefinedResponse: Decodable, Sendable, Equatable {
+    public let ready: Bool
+    public let snapshot: SessionSnapshot?
 }
 
 public struct EngineStats: Decodable, Sendable, Equatable {
@@ -125,6 +149,23 @@ public final class TigerEngineBridge: @unchecked Sendable {
         }
         let rawPtr = jsonStr.withCString { tiger_process_key_json(handle, sessionId, $0, secureInput) }
         return try decode(SessionSnapshot.self, ptr: rawPtr, fn: "tiger_process_key_json")
+    }
+
+    public func processKeyFast(
+        sessionId: UInt64,
+        action: KeyAction,
+        secureInput: Bool = false
+    ) throws -> SessionSnapshot {
+        guard let jsonStr = String(data: try encoder.encode(action), encoding: .utf8) else {
+            throw TigerBridgeError.encodingFailed("UTF-8 conversion failed")
+        }
+        let rawPtr = jsonStr.withCString { tiger_process_key_fast_json(handle, sessionId, $0, secureInput) }
+        return try decode(SessionSnapshot.self, ptr: rawPtr, fn: "tiger_process_key_fast_json")
+    }
+
+    public func pollRefined(sessionId: UInt64, afterRevision: UInt64) throws -> PollRefinedResponse {
+        let rawPtr = tiger_poll_refined_json(handle, sessionId, afterRevision)
+        return try decode(PollRefinedResponse.self, ptr: rawPtr, fn: "tiger_poll_refined_json")
     }
 
     @discardableResult

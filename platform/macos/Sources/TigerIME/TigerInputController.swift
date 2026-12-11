@@ -21,6 +21,13 @@ final class TigerInputController: IMKInputController {
     private var lastSnapshot: SessionSnapshot?
     private var hasRecentCommit = false
     private weak var lastClientObj: AnyObject?
+    private var latestRevision: UInt64 = 0
+    private var pendingNeuralRevision: UInt64?
+    private var refinePollTimer: Timer?
+    private var refinePollTicks = 0
+
+    private static let refinePollInterval: TimeInterval = 0.015
+    private static let maxRefinePollTicks = 200
 
     private static weak var activeController: TigerInputController?
     private static var sharedPanel: CandidatePanel {
@@ -48,6 +55,7 @@ final class TigerInputController: IMKInputController {
 
     nonisolated override func deactivateServer(_ sender: Any!) {
         MainActor.assumeIsolated {
+            self.stopRefinePolling()
             if let textClient = sender as? IMKTextInput, self.hasActivePreedit {
                 self.commitPendingComposition(to: textClient)
             }
@@ -58,6 +66,7 @@ final class TigerInputController: IMKInputController {
 
     nonisolated override func hidePalettes() {
         MainActor.assumeIsolated {
+            self.stopRefinePolling()
             CandidatePanel.shared.hide()
         }
         super.hidePalettes()
@@ -65,6 +74,7 @@ final class TigerInputController: IMKInputController {
 
     nonisolated override func commitComposition(_ sender: Any!) {
         MainActor.assumeIsolated {
+            self.stopRefinePolling()
             if let textClient = sender as? IMKTextInput {
                 self.commitPendingComposition(to: textClient)
             }
@@ -78,6 +88,7 @@ final class TigerInputController: IMKInputController {
 
     private func handleOnMainActor(_ event: NSEvent?, client sender: Any?) -> Bool {
         if IsSecureEventInputEnabled() {
+            stopRefinePolling()
             CandidatePanel.shared.hide()
             return false
         }
@@ -96,7 +107,7 @@ final class TigerInputController: IMKInputController {
         if !hadPreedit {
             if keyCode == kVK_Delete {
                 if hasRecentCommit {
-                    _ = try? engine.processKey(sessionId: token.id, action: .backspace, secureInput: false)
+                    _ = try? engine.processKeyFast(sessionId: token.id, action: .backspace, secureInput: false)
                     hasRecentCommit = false
                 }
                 return false
@@ -114,10 +125,11 @@ final class TigerInputController: IMKInputController {
             syncSurroundingContext(from: textClient)
         }
         do {
-            let snapshot = try engine.processKey(sessionId: token.id, action: action, secureInput: false)
+            let snapshot = try engine.processKeyFast(sessionId: token.id, action: action, secureInput: false)
             apply(snapshot: snapshot, to: textClient)
             return hadPreedit || snapshot.committed != nil || hasActivePreedit
         } catch {
+            stopRefinePolling()
             CandidatePanel.shared.hide()
             return false
         }
@@ -172,6 +184,7 @@ final class TigerInputController: IMKInputController {
             hasRecentCommit = true
         }
         lastSnapshot = snapshot
+        latestRevision = snapshot.revision
         if hasActivePreedit {
             let marked = buildMarkedText(snapshot: snapshot)
             client.setMarkedText(
@@ -180,7 +193,13 @@ final class TigerInputController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
             Self.sharedPanel.update(snapshot: snapshot, cursorRect: queryCursorRect(from: client))
+            if snapshot.neuralPending {
+                startRefinePolling(for: snapshot.revision)
+            } else {
+                stopRefinePolling()
+            }
         } else {
+            stopRefinePolling()
             if hadPreedit && !didInsert && !hasActivePreedit {
                 client.setMarkedText(
                     "",
@@ -234,13 +253,79 @@ final class TigerInputController: IMKInputController {
         }
     }
 
+    private func startRefinePolling(for revision: UInt64) {
+        pendingNeuralRevision = revision
+        refinePollTicks = 0
+        guard refinePollTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.refinePollInterval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.pollRefinedTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        refinePollTimer = timer
+    }
+
+    private func stopRefinePolling() {
+        pendingNeuralRevision = nil
+        refinePollTicks = 0
+        refinePollTimer?.invalidate()
+        refinePollTimer = nil
+    }
+
+    private func pollRefinedTick() {
+        guard Self.activeController === self,
+              !IsSecureEventInputEnabled(),
+              hasActivePreedit,
+              let targetRev = pendingNeuralRevision,
+              targetRev == latestRevision,
+              let token = sessionToken,
+              let engine = TigerEngineRuntime.shared.engine,
+              let textClient = lastClientObj as? IMKTextInput
+        else {
+            stopRefinePolling()
+            return
+        }
+        refinePollTicks += 1
+        if refinePollTicks > Self.maxRefinePollTicks {
+            stopRefinePolling()
+            return
+        }
+        guard let response = try? engine.pollRefined(sessionId: token.id, afterRevision: targetRev) else {
+            stopRefinePolling()
+            return
+        }
+        guard response.ready else { return }
+        stopRefinePolling()
+        guard let refined = response.snapshot, refined.revision == latestRevision else { return }
+        if let prev = lastSnapshot,
+           prev.preeditSegments == refined.preeditSegments,
+           prev.candidates == refined.candidates,
+           prev.pageIndex == refined.pageIndex,
+           prev.totalPages == refined.totalPages,
+           prev.rawDisplay == refined.rawDisplay
+        {
+            lastSnapshot = refined
+            return
+        }
+        apply(snapshot: refined, to: textClient)
+    }
+
     private func handleCandidateClick(index: Int) {
-        guard !IsSecureEventInputEnabled() else { Self.sharedPanel.hide(); return }
+        guard !IsSecureEventInputEnabled() else {
+            stopRefinePolling()
+            Self.sharedPanel.hide()
+            return
+        }
         guard let token = sessionToken,
               let engine = TigerEngineRuntime.shared.engine,
               let textClient = lastClientObj as? IMKTextInput
         else { return }
-        if let snapshot = try? engine.processKey(sessionId: token.id, action: .selectCandidate(index: index)) {
+        if let snapshot = try? engine.processKeyFast(sessionId: token.id, action: .selectCandidate(index: index)) {
             apply(snapshot: snapshot, to: textClient)
         }
     }
@@ -249,7 +334,7 @@ final class TigerInputController: IMKInputController {
         guard hasActivePreedit,
               let token = sessionToken,
               let engine = TigerEngineRuntime.shared.engine,
-              let snapshot = try? engine.processKey(sessionId: token.id, action: .space)
+              let snapshot = try? engine.processKeyFast(sessionId: token.id, action: .space)
         else { return }
         apply(snapshot: snapshot, to: client)
     }
