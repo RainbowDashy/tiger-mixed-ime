@@ -787,16 +787,31 @@ mod tests {
         let s_dig = type_str(&mut session, &engine, "1");
         assert!(s_dig.mode == InputMode::Idle && !s_dig.committed_history.is_empty());
 
-        let s_mid_open = reset_and_type(&mut session, &engine, "ty`");
-        assert_eq!((s_mid_open.mode, s_mid_open.candidates[0].text.as_str(), s_mid_open.preedit_segments.last().unwrap().style.as_str()), (InputMode::ReverseLookup, "用", "py_lookup"));
-        let s_mid_quote = type_str(&mut session, &engine, "taotie'wf");
-        assert_eq!((s_mid_quote.mode, s_mid_quote.candidates[0].spans.len()), (InputMode::DualTrack, 3));
-        assert_eq!((s_mid_quote.candidates[0].spans[0].surface.as_str(), s_mid_quote.candidates[0].spans[1].kind, s_mid_quote.candidates[0].spans[2].surface.as_str()), ("用", SpanKind::PinyinLookup, "写"));
-        let s_mid_commit = type_str(&mut session, &engine, " ");
-        assert!(s_mid_commit.mode == InputMode::Idle && s_mid_commit.committed_history.starts_with('用') && s_mid_commit.committed_history.ends_with('写'));
+        let s_mid = reset_and_type(&mut session, &engine, "ty`");
+        assert_eq!((s_mid.mode, s_mid.committed_history.as_str()), (InputMode::Idle, "用`"));
 
-        let s_mid_bt = reset_and_type(&mut session, &engine, "ty`taotie`wf");
-        assert_eq!((s_mid_bt.mode, s_mid_bt.raw_display.as_str(), s_mid_bt.candidates[0].spans[1].kind), (InputMode::DualTrack, "ty`taotie`wf", SpanKind::PinyinLookup));
+        let s_sep = reset_and_type(&mut session, &engine, "`tao'tie");
+        assert_eq!((s_sep.mode, s_sep.raw_display.as_str(), s_sep.candidates[0].spans[0].kind), (InputMode::ReverseLookup, "`tao'tie", SpanKind::PinyinLookup));
+    }
+
+    #[test]
+    fn test_standalone_pinyin_reverse_lookup_lists_all_exact_candidates_across_pages() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("pinyin_lookup.tsv").is_file() { return; }
+        let engine = Engine::load_from_dir(&data_dir).expect("load real data dir");
+        let mut session = Session::new(DecodeConfig::default());
+
+        let s_p0 = type_str(&mut session, &engine, "`tao");
+        assert_eq!((s_p0.mode, s_p0.page_index, s_p0.candidates.len()), (InputMode::ReverseLookup, 0, 8));
+        assert!(s_p0.total_pages > 10, "expected >10 pages for `tao`, got {}", s_p0.total_pages);
+
+        let s_p1 = session.handle_key(&engine, KeyAction::PageNext);
+        assert_eq!((s_p1.page_index, s_p1.candidates.len(), s_p1.candidates[0].spans[0].kind), (1, 8, SpanKind::PinyinLookup));
+        assert!(s_p1.candidates[0].comment.as_deref().is_some_and(|c| c.starts_with("🔍 ")));
+
+        let s_p2 = session.handle_key(&engine, KeyAction::PageNext);
+        assert_eq!((s_p2.page_index, s_p2.candidates.len()), (2, 8));
+        assert_ne!(s_p2.candidates[0].text, s_p1.candidates[0].text);
     }
 
     #[test]

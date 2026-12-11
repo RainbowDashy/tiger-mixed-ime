@@ -1673,6 +1673,10 @@ mod tests {
         let py_huma = assets.lookup_pinyin("huma", 8);
         assert!(py_huma.len() >= 2 && py_huma[0].text.chars().count() == 2 && py_huma.iter().any(|c| c.text.chars().count() == 1));
         assert!(assets.lookup_pinyin("tt", 60).iter().any(|c| c.text == "饕餮"));
+        let py_tao_all = assets.lookup_pinyin_all_exact("tao", 64);
+        assert!(py_tao_all.len() > 100 && py_tao_all.iter().any(|c| c.text == "饕"));
+        assert_eq!(assets.lookup_pinyin("tao", 12).len(), 12);
+        assert_eq!(assets.lookup_pinyin_all_exact("s", 64).len(), 64);
 
         let store = UserStore::open_in_memory().unwrap();
         store.record_reverse_lookup("饕餮", &assets);

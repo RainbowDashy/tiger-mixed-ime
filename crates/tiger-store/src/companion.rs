@@ -86,6 +86,7 @@ impl CompanionAssets {
     pub fn root_info(&self, ch: char) -> Option<&RootEntry> { self.parsed().root_info(ch) }
     pub fn format_tiger_annotation(&self, text: &str) -> String { self.parsed().format_tiger_annotation(text) }
     pub fn lookup_pinyin(&self, query: &str, limit: usize) -> Vec<PinyinCandidate> { self.parsed().lookup_pinyin(query, limit) }
+    pub fn lookup_pinyin_all_exact(&self, query: &str, fallback_limit: usize) -> Vec<PinyinCandidate> { self.parsed().lookup_pinyin_all_exact(query, fallback_limit) }
     pub fn lookup_symbols(&self, trigger: &str, custom: &[CustomPhraseEntry], limit: usize) -> Vec<SymbolCandidate> { self.parsed().lookup_symbols(trigger, custom, limit) }
     pub fn expand_macros(template: &str) -> String { expand_macros_now(template) }
 }
@@ -201,7 +202,15 @@ impl ParsedCompanion {
     }
 
     pub fn lookup_pinyin(&self, query: &str, limit: usize) -> Vec<PinyinCandidate> {
-        if limit == 0 { return Vec::new(); }
+        self.lookup_pinyin_impl(query, limit, limit)
+    }
+
+    pub fn lookup_pinyin_all_exact(&self, query: &str, fallback_limit: usize) -> Vec<PinyinCandidate> {
+        self.lookup_pinyin_impl(query, usize::MAX, fallback_limit)
+    }
+
+    fn lookup_pinyin_impl(&self, query: &str, exact_limit: usize, fallback_limit: usize) -> Vec<PinyinCandidate> {
+        if exact_limit == 0 && fallback_limit == 0 { return Vec::new(); }
         let mut raw_clean = String::with_capacity(query.len());
         for ch in query.chars() {
             if ch.is_ascii_alphabetic() {
@@ -222,29 +231,31 @@ impl ParsedCompanion {
         let clean: String = raw_clean.chars().filter(|&c| c != '\'').collect();
         if clean.is_empty() { return Vec::new(); }
 
-        let mut results: Vec<PinyinCandidate> = Vec::with_capacity(limit.min(32));
-        let mut seen: HashSet<String> = HashSet::with_capacity(limit.min(32) * 2);
-        let push_rec = |rec: &PinyinRecord, res: &mut Vec<PinyinCandidate>, seen: &mut HashSet<String>| {
-            if res.len() < limit && seen.insert(rec.text(&self.arena).to_string()) {
-                res.push(self.to_pinyin_candidate(rec));
-            }
-        };
-
         let exact_start = self.pinyin_entries.partition_point(|e| e.pinyin(&self.arena) < clean.as_str());
         let exact_end = self.pinyin_entries[exact_start..].partition_point(|e| e.pinyin(&self.arena) == clean.as_str()) + exact_start;
         let exact_slice = &self.pinyin_entries[exact_start..exact_end];
 
+        let cap_hint = exact_slice.len().min(exact_limit).max(fallback_limit.min(32));
+        let mut results: Vec<PinyinCandidate> = Vec::with_capacity(cap_hint);
+        let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint * 2);
+        let push_rec = |rec: &PinyinRecord, cap: usize, res: &mut Vec<PinyinCandidate>, seen: &mut HashSet<String>| {
+            if res.len() < cap && seen.insert(rec.text(&self.arena).to_string()) {
+                res.push(self.to_pinyin_candidate(rec));
+            }
+        };
+
         if !explicit_parts.is_empty() {
             let expected = explicit_parts.len() as u16;
             for rec in exact_slice.iter().filter(|r| r.char_len == expected) {
-                push_rec(rec, &mut results, &mut seen);
-                if results.len() >= limit { return results; }
+                push_rec(rec, exact_limit, &mut results, &mut seen);
+                if results.len() >= exact_limit { return results; }
             }
         }
         for rec in exact_slice {
-            push_rec(rec, &mut results, &mut seen);
-            if results.len() >= limit { return results; }
+            push_rec(rec, exact_limit, &mut results, &mut seen);
+            if results.len() >= exact_limit { return results; }
         }
+        if results.len() >= fallback_limit { return results; }
 
         let mut prefix_indices: Vec<usize> = self.pinyin_entries[exact_end..]
             .iter()
@@ -254,11 +265,11 @@ impl ParsedCompanion {
             .collect();
         prefix_indices.sort_by(|&a, &b| self.pinyin_entries[b].weight.cmp(&self.pinyin_entries[a].weight));
         for idx in prefix_indices {
-            push_rec(&self.pinyin_entries[idx], &mut results, &mut seen);
-            if results.len() >= limit { return results; }
+            push_rec(&self.pinyin_entries[idx], fallback_limit, &mut results, &mut seen);
+            if results.len() >= fallback_limit { return results; }
         }
 
-        if exact_slice.len() < 3 && results.len() < limit {
+        if exact_slice.len() < 3 && results.len() < fallback_limit {
             let segmented = if (2..=4).contains(&explicit_parts.len())
                 && explicit_parts.iter().all(|p| self.valid_syllables.contains(*p))
             {
@@ -274,18 +285,18 @@ impl ParsedCompanion {
                 }
                 if let Some(first_indices) = self.single_char_by_syl.get(&syls[0]) {
                     for &idx in first_indices.iter().take(6) {
-                        if results.len() >= limit { break; }
-                        push_rec(&self.pinyin_entries[idx as usize], &mut results, &mut seen);
+                        if results.len() >= fallback_limit { break; }
+                        push_rec(&self.pinyin_entries[idx as usize], fallback_limit, &mut results, &mut seen);
                     }
                 }
             }
         }
 
-        if results.len() < limit && clean.len() >= 2 && explicit_parts.is_empty() {
+        if results.len() < fallback_limit && clean.len() >= 2 && explicit_parts.is_empty() {
             if let Some(abbr_hits) = self.abbr_index.get(&clean) {
                 for &idx in abbr_hits {
-                    if results.len() >= limit { break; }
-                    push_rec(&self.pinyin_entries[idx as usize], &mut results, &mut seen);
+                    if results.len() >= fallback_limit { break; }
+                    push_rec(&self.pinyin_entries[idx as usize], fallback_limit, &mut results, &mut seen);
                 }
             }
         }

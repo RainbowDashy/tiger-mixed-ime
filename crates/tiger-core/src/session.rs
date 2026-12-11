@@ -54,7 +54,7 @@ enum InputAtom {
     OpenVerbatimQuote, CloseVerbatimQuote, VerbatimChar(char),
     DualChar(char), Semicolon { split_cap_at: Option<usize> },
     TailIdent { tail_len: usize, ch: char }, IdentChar(char),
-    OpenPinyinBacktick, PinyinChar(char), PinyinSemicolon, ClosePinyinLookup { delimiter: char },
+    OpenPinyinBacktick, PinyinChar(char), PinyinSemicolon,
     QuickSymStart(char), QuickSymChar(char),
 }
 
@@ -958,20 +958,22 @@ impl Session {
                 Some(LatticeSegment::Pinyin { raw, locked_rank, .. }) => (raw.is_empty(), *locked_rank),
                 _ => (true, None),
             };
-            if ch == '`' || ch == '\'' {
+            if ch == '`' && py_empty {
+                self.atoms.pop();
+                self.flush_and_append_literal(engine, live_entities, "`");
+                return self.finish_recompute(engine, live_entities, cancel_token, false, "Double backtick ``: committed literal '`'");
+            }
+            if ch == '\'' {
                 let note = if py_empty {
                     self.atoms.pop();
-                    if ch == '`' {
-                        self.flush_and_append_literal(engine, live_entities, "`");
-                        "Double backtick ``: committed literal '`'"
-                    } else {
-                        "Cancelled empty ` reverse lookup"
-                    }
+                    "Cancelled empty ` reverse lookup"
+                } else if !matches!(self.atoms.last(), Some(InputAtom::PinyinChar('\''))) {
+                    self.atoms.push(InputAtom::PinyinChar('\''));
+                    "ReverseLookup: appended syllable separator '\''"
                 } else {
-                    self.atoms.push(InputAtom::ClosePinyinLookup { delimiter: ch });
-                    if ch == '`' { "Closed `...` Pinyin reverse lookup -> DualTrack" } else { "Closed `...' Pinyin reverse lookup -> DualTrack" }
+                    "ReverseLookup: ignored duplicate syllable separator"
                 };
-                return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note);
+                return self.finish_recompute(engine, live_entities, cancel_token, false, note);
             }
             if ch == ';' {
                 let note = if py_empty {
@@ -983,18 +985,14 @@ impl Session {
                     for _ in 0..3 { if matches!(self.atoms.last(), Some(InputAtom::PinyinSemicolon)) { self.atoms.pop(); } }
                     "ReverseLookup ';': cycled rank lock back to unlocked".to_string()
                 };
-                return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note);
+                return self.finish_recompute(engine, live_entities, cancel_token, false, note);
             }
             if ch.is_ascii_lowercase() {
-                return self.push_and_recompute(InputAtom::PinyinChar(ch), engine, live_entities, cancel_token, defer_neural_on_preedit, format!("ReverseLookup: appended '{ch}'"));
-            }
-            if ch.is_ascii_uppercase() {
-                if py_empty { self.atoms.pop(); } else { self.atoms.push(InputAtom::ClosePinyinLookup { delimiter: '\'' }); }
-                return self.push_and_recompute(InputAtom::CapStart(ch), engine, live_entities, cancel_token, defer_neural_on_preedit, format!("Closed ReverseLookup -> CapSpan '{ch}'"));
+                return self.push_and_recompute(InputAtom::PinyinChar(ch), engine, live_entities, cancel_token, false, format!("ReverseLookup: appended '{ch}'"));
             }
             if ch.is_ascii_digit() {
                 let d = (ch as u8 - b'0') as usize;
-                if !py_empty && (1..=9).contains(&d) && (parsed.segments.len() == 1 || d <= self.displayed_tail_state(client_saw_stage1_only).1) {
+                if !py_empty && (1..=9).contains(&d) {
                     return self.handle_select_candidate(engine, d, live_entities, client_saw_stage1_only);
                 }
             }
@@ -1067,8 +1065,8 @@ impl Session {
             }
         }
 
-        if ch == '`' {
-            return self.push_and_recompute(InputAtom::OpenPinyinBacktick, engine, live_entities, cancel_token, defer_neural_on_preedit, "Opened ` Pinyin reverse lookup (shows Tiger code + root split)");
+        if ch == '`' && self.atoms.is_empty() {
+            return self.push_and_recompute(InputAtom::OpenPinyinBacktick, engine, live_entities, cancel_token, false, "Opened ` Pinyin reverse lookup (shows Tiger code + root split)");
         }
 
         if ch == '\'' {
@@ -1489,18 +1487,17 @@ pub(crate) fn replay_keystrokes_readonly(engine: &Engine, keystrokes: &str, conf
 }
 
 fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
-    let (mut segments, mut pinyin_close_delims, mut mode) = (Vec::<LatticeSegment>::new(), Vec::<char>::new(), InputMode::Idle);
-    let push_seg = |segs: &mut Vec<LatticeSegment>, delims: &mut Vec<char>, seg: LatticeSegment| { segs.push(seg); delims.push('\''); };
+    let (mut segments, mut mode) = (Vec::<LatticeSegment>::new(), InputMode::Idle);
 
     for &atom in atoms {
         match atom {
             InputAtom::CapStart(c) => {
-                push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Cap { raw: c.to_string(), explicit_close: false });
+                segments.push(LatticeSegment::Cap { raw: c.to_string(), explicit_close: false });
                 mode = InputMode::CapSpan;
             }
             InputAtom::CapAppend(c) => {
                 if let Some(LatticeSegment::Cap { raw, .. }) = segments.last_mut() { raw.push(c); }
-                else { push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Cap { raw: c.to_string(), explicit_close: false }); }
+                else { segments.push(LatticeSegment::Cap { raw: c.to_string(), explicit_close: false }); }
                 mode = InputMode::CapSpan;
             }
             InputAtom::CloseCapQuote => {
@@ -1508,7 +1505,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                 mode = InputMode::DualTrack;
             }
             InputAtom::OpenVerbatimQuote => {
-                push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Verbatim { raw: String::new(), is_open: true });
+                segments.push(LatticeSegment::Verbatim { raw: String::new(), is_open: true });
                 mode = InputMode::VerbatimSpan;
             }
             InputAtom::CloseVerbatimQuote => {
@@ -1521,7 +1518,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
             }
             InputAtom::DualChar(c) => {
                 if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() { keys.push(c); locks.push(None); }
-                else { push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Dual { keys: c.to_string(), locks: vec![None, None] }); }
+                else { segments.push(LatticeSegment::Dual { keys: c.to_string(), locks: vec![None, None] }); }
                 mode = InputMode::DualTrack;
             }
             InputAtom::Semicolon { split_cap_at } => {
@@ -1534,7 +1531,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                             let dual_part: String = chars[split_idx..].iter().collect();
                             let mut locks = vec![None; dual_part.len() + 1];
                             locks[dual_part.len()] = Some(2);
-                            push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Dual { keys: dual_part, locks });
+                            segments.push(LatticeSegment::Dual { keys: dual_part, locks });
                         }
                     }
                 } else if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() {
@@ -1552,9 +1549,9 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                         let mut ident = keys[split_at..].to_string();
                         keys.truncate(split_at);
                         locks.truncate(split_at + 1);
-                        if keys.is_empty() { segments.pop(); pinyin_close_delims.pop(); }
+                        if keys.is_empty() { segments.pop(); }
                         ident.push(ch);
-                        push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Ident { raw: ident });
+                        segments.push(LatticeSegment::Ident { raw: ident });
                     }
                     Some(LatticeSegment::Cap { raw, explicit_close }) if !*explicit_close && tail_len > 0 => {
                         let chars: Vec<char> = raw.chars().collect();
@@ -1563,25 +1560,25 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                         *explicit_close = true;
                         let mut ident: String = chars[split_at..].iter().collect();
                         ident.push(ch);
-                        push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Ident { raw: ident });
+                        segments.push(LatticeSegment::Ident { raw: ident });
                     }
                     Some(LatticeSegment::Ident { raw }) => raw.push(ch),
-                    _ => push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Ident { raw: ch.to_string() }),
+                    _ => segments.push(LatticeSegment::Ident { raw: ch.to_string() }),
                 }
                 mode = InputMode::DualTrack;
             }
             InputAtom::IdentChar(c) => {
                 if let Some(LatticeSegment::Ident { raw }) = segments.last_mut() { raw.push(c); }
-                else { push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Ident { raw: c.to_string() }); }
+                else { segments.push(LatticeSegment::Ident { raw: c.to_string() }); }
                 mode = InputMode::DualTrack;
             }
             InputAtom::OpenPinyinBacktick => {
-                push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Pinyin { raw: String::new(), is_open: true, locked_rank: None });
+                segments.push(LatticeSegment::Pinyin { raw: String::new(), is_open: true, locked_rank: None });
                 mode = InputMode::ReverseLookup;
             }
             InputAtom::PinyinChar(c) => {
                 if let Some(LatticeSegment::Pinyin { raw, locked_rank, .. }) = segments.last_mut() { raw.push(c); *locked_rank = None; }
-                else { push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Pinyin { raw: c.to_string(), is_open: true, locked_rank: None }); }
+                else { segments.push(LatticeSegment::Pinyin { raw: c.to_string(), is_open: true, locked_rank: None }); }
                 mode = InputMode::ReverseLookup;
             }
             InputAtom::PinyinSemicolon => {
@@ -1590,27 +1587,20 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                 }
                 mode = InputMode::ReverseLookup;
             }
-            InputAtom::ClosePinyinLookup { delimiter } => {
-                if let Some(LatticeSegment::Pinyin { is_open, .. }) = segments.last_mut() {
-                    *is_open = false;
-                    if let Some(d) = pinyin_close_delims.last_mut() { *d = delimiter; }
-                }
-                mode = InputMode::DualTrack;
-            }
             InputAtom::QuickSymStart(c) => {
-                push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Symbol { trigger: c.to_string() });
+                segments.push(LatticeSegment::Symbol { trigger: c.to_string() });
                 mode = InputMode::QuickSymbol;
             }
             InputAtom::QuickSymChar(c) => {
                 if let Some(LatticeSegment::Symbol { trigger }) = segments.last_mut() { trigger.push(c); }
-                else { push_seg(&mut segments, &mut pinyin_close_delims, LatticeSegment::Symbol { trigger: c.to_string() }); }
+                else { segments.push(LatticeSegment::Symbol { trigger: c.to_string() }); }
                 mode = InputMode::QuickSymbol;
             }
         }
     }
 
     let (mut raw_display, mut literal_ascii) = (String::new(), String::new());
-    for (seg_idx, seg) in segments.iter().enumerate() {
+    for seg in &segments {
         match seg {
             LatticeSegment::Verbatim { raw, is_open } => {
                 raw_display.push('\'');
@@ -1634,11 +1624,10 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                     if let Some(Some(r)) = locks.get(i + 1) { raw_display.push(';'); raw_display.push_str(&r.to_string()); }
                 }
             }
-            LatticeSegment::Pinyin { raw, is_open, locked_rank } => {
+            LatticeSegment::Pinyin { raw, locked_rank, .. } => {
                 raw_display.push('`');
                 raw_display.push_str(raw);
                 if let Some(r) = locked_rank { raw_display.push(';'); raw_display.push_str(&r.to_string()); }
-                if !*is_open { raw_display.push(pinyin_close_delims.get(seg_idx).copied().unwrap_or('\'')); }
                 literal_ascii.push_str(raw);
             }
             LatticeSegment::Symbol { trigger } => {
@@ -1680,7 +1669,7 @@ fn is_closing_or_lock_atom(atom: InputAtom) -> bool {
     matches!(
         atom,
         InputAtom::CloseCapQuote | InputAtom::CloseVerbatimQuote | InputAtom::Semicolon { .. }
-        | InputAtom::PinyinSemicolon | InputAtom::ClosePinyinLookup { .. }
+        | InputAtom::PinyinSemicolon
     )
 }
 

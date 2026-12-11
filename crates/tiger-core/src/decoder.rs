@@ -352,7 +352,6 @@ struct DecodeEnv<'a> {
     dict: &'a TigerDict,
     lexicon: &'a EnglishLexicon,
     lm: &'a ZhLm,
-    companion: &'a CompanionAssets,
     store: &'a UserStore,
     pack_overlay: &'a PackOverlay,
     extras: &'a ExtraScoringContext<'a>,
@@ -765,15 +764,13 @@ fn scan_segments(segments: &[LatticeSegment]) -> SegmentScan {
 }
 
 fn max_returned_cands_for(
-    segments: &[LatticeSegment],
+    _segments: &[LatticeSegment],
     config: &DecodeConfig,
     lm: &ZhLm,
     two_code_pass: bool,
     fast_preedit: bool,
 ) -> usize {
-    if matches!(segments, [LatticeSegment::Pinyin { .. }]) {
-        config.page_size.max(9)
-    } else if fast_preedit {
+    if fast_preedit {
         config.page_size.max(2)
     } else {
         let rerank_pool = if lm.has_neural() && two_code_pass { 32 } else { 8 };
@@ -1019,6 +1016,19 @@ pub fn decode_lattice_with_extras(
         };
     }
 
+    if let [LatticeSegment::Pinyin { raw, locked_rank, .. }] = segments {
+        if !raw.is_empty() {
+            let output = decode_standalone_pinyin(raw, *locked_rank, total_keys, config, companion);
+            if let Some(c) = cache.as_deref_mut() {
+                c.last_updated_frozen_fp = 0;
+                c.last_full_key = Some(full_key);
+                c.last_output = Some(output.clone());
+                c.prefix_state = None;
+            }
+            return output;
+        }
+    }
+
     let has_custom_phrases = match cache.as_deref_mut() {
         Some(c) if c.store_phrases_rev == Some(store_revision) => c.has_custom_phrases,
         Some(c) => {
@@ -1030,7 +1040,7 @@ pub fn decode_lattice_with_extras(
         None => !store.list_custom_phrases().is_empty(),
     };
     let env = DecodeEnv {
-        config, dict, lexicon, lm, companion, store, pack_overlay, extras,
+        config, dict, lexicon, lm, store, pack_overlay, extras,
         has_custom_phrases, two_code_pass: false,
     };
     let mut prob_cache_opt = lm.has_fivegram().then(|| {
@@ -1480,6 +1490,93 @@ pub fn decode_lattice_with_extras(
     output
 }
 
+fn decode_standalone_pinyin(
+    raw: &str,
+    locked_rank: Option<usize>,
+    total_keys: usize,
+    config: &DecodeConfig,
+    companion: &CompanionAssets,
+) -> DecodeOutput {
+    const STANDALONE_PINYIN_FALLBACK_LIMIT: usize = 64;
+    let ceq = (total_keys as f64 / 2.6) * config.char_reward;
+    let py_cands = companion.lookup_pinyin_all_exact(raw, STANDALONE_PINYIN_FALLBACK_LIMIT);
+
+    let raw_candidates: Vec<CandidateView> = if py_cands.is_empty() {
+        let score = 2.0 + ceq;
+        vec![CandidateView {
+            text: raw.into(),
+            score,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![SpanDebug {
+                raw_code: raw.into(), surface: raw.into(), kind: SpanKind::PinyinLookup,
+                dict_rank: 1, locked_rank, is_frozen: false, lm_score: 2.0, tier_delta: 0.0,
+                rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: score,
+            }],
+            consumed_keys: total_keys,
+        }]
+    } else if let Some(r) = locked_rank {
+        let pick_idx = r.saturating_sub(1).min(py_cands.len() - 1);
+        let pc = &py_cands[pick_idx];
+        let ann = (!pc.tiger_hint.is_empty()).then(|| pc.tiger_hint.clone());
+        let comment = ann.as_deref().map(|a| format!("🔍 {a}"));
+        let score = 4.5 + ceq;
+        vec![CandidateView {
+            text: pc.text.clone(),
+            score,
+            confidence: 1.0,
+            comment,
+            spans: vec![SpanDebug {
+                raw_code: raw.into(), surface: pc.text.clone(), kind: SpanKind::PinyinLookup,
+                dict_rank: pick_idx + 1, locked_rank: Some(r), is_frozen: false, lm_score: 4.5,
+                tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+                annotation: ann, total_span_score: score,
+            }],
+            consumed_keys: total_keys,
+        }]
+    } else {
+        let sum_exp = (0..py_cands.len()).map(|i| (-0.42 * (i as f64)).exp()).sum::<f64>().max(1e-12);
+        py_cands
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pc)| {
+                let lm_base = 4.5 - 0.42 * (idx as f64);
+                let score = lm_base + ceq;
+                let confidence = ((-0.42 * (idx as f64)).exp() / sum_exp).clamp(0.0, 1.0);
+                let ann = (!pc.tiger_hint.is_empty()).then_some(pc.tiger_hint);
+                let comment = ann.as_deref().map(|a| format!("🔍 {a}"));
+                CandidateView {
+                    text: pc.text.clone(),
+                    score,
+                    confidence,
+                    comment,
+                    spans: vec![SpanDebug {
+                        raw_code: raw.into(), surface: pc.text, kind: SpanKind::PinyinLookup,
+                        dict_rank: idx + 1, locked_rank: None, is_frozen: false, lm_score: lm_base,
+                        tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+                        annotation: ann, total_span_score: score,
+                    }],
+                    consumed_keys: total_keys,
+                }
+            })
+            .collect()
+    };
+
+    let candidates = crate::filter::apply_post_filters(raw_candidates, config);
+    let display = candidates.first().map(|c| c.text.clone()).unwrap_or_else(|| raw.into());
+    let badge = Some(locked_rank.map_or_else(|| "拼".into(), |r| format!("拼#{r}")));
+    DecodeOutput {
+        candidates,
+        preedit_segments: vec![PreeditSegment {
+            display, raw: raw.into(), frozen: false, style: "py_lookup".into(), badge,
+        }],
+        updated_frozen: Vec::new(),
+        active_key_count: total_keys,
+        trailing_cap_active: false,
+        telemetry: DecodeStepTelemetry::default(),
+    }
+}
+
 fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &CompanionAssets, store: &UserStore) -> DecodeOutput {
     let active_key_count = trigger.chars().count();
     let syms = companion.lookup_symbols(trigger, &store.list_custom_phrases(), 9);
@@ -1667,30 +1764,10 @@ fn populate_lattice_edges(
             LatticeSegment::Pinyin { raw, locked_rank, .. } => {
                 if cursor + len > reused_edge_keys {
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
-                    let py_cands = env.companion.lookup_pinyin(raw, 12);
-                    if py_cands.is_empty() {
-                        edges_by_start[cursor].push(CandidateEdge::new(
-                            cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::PinyinLookup, 1, *locked_rank,
-                            2.0 + ceq, None, EdgePayload::Phrase { lm_base: 2.0, char_reward_equiv: ceq },
-                        ));
-                    } else if let Some(r) = locked_rank {
-                        let pick_idx = r.saturating_sub(1).min(py_cands.len() - 1);
-                        let pc = &py_cands[pick_idx];
-                        let ann = (!pc.tiger_hint.is_empty()).then(|| pc.tiger_hint.clone());
-                        edges_by_start[cursor].push(CandidateEdge::new(
-                            cursor, cursor + len, raw.clone(), pc.text.clone(), SpanKind::PinyinLookup, pick_idx + 1, Some(*r),
-                            4.5 + ceq, ann, EdgePayload::Phrase { lm_base: 4.5, char_reward_equiv: ceq },
-                        ));
-                    } else {
-                        for (idx, pc) in py_cands.iter().enumerate() {
-                            let ann = (!pc.tiger_hint.is_empty()).then(|| pc.tiger_hint.clone());
-                            let lm_base = 4.5 - 0.42 * (idx as f64);
-                            edges_by_start[cursor].push(CandidateEdge::new(
-                                cursor, cursor + len, raw.clone(), pc.text.clone(), SpanKind::PinyinLookup, idx + 1, None,
-                                lm_base + ceq, ann, EdgePayload::Phrase { lm_base, char_reward_equiv: ceq },
-                            ));
-                        }
-                    }
+                    edges_by_start[cursor].push(CandidateEdge::new(
+                        cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::PinyinLookup, 1, *locked_rank,
+                        2.0 + ceq, None, EdgePayload::Phrase { lm_base: 2.0, char_reward_equiv: ceq },
+                    ));
                 }
             }
             LatticeSegment::Symbol { trigger } => {
@@ -4151,7 +4228,7 @@ pub(crate) fn diagnose_waterfall_segments(
 
     let has_custom_phrases = !store.list_custom_phrases().is_empty();
     let env = DecodeEnv {
-        config, dict, lexicon, lm, companion, store, pack_overlay,
+        config, dict, lexicon, lm, store, pack_overlay,
         extras: &extras, has_custom_phrases, two_code_pass: used_two_code_pass,
     };
 
@@ -4377,7 +4454,7 @@ mod tests {
         fn env<'a>(&'a self, overlay: &'a PackOverlay, extras: &'a ExtraScoringContext<'a>) -> DecodeEnv<'a> {
             DecodeEnv {
                 config: &self.config, dict: &self.dict, lexicon: &self.lexicon, lm: &self.lm,
-                companion: &self.companion, store: &self.store, pack_overlay: overlay, extras,
+                store: &self.store, pack_overlay: overlay, extras,
                 has_custom_phrases: !self.store.list_custom_phrases().is_empty(),
                 two_code_pass: false,
             }
@@ -5649,7 +5726,7 @@ mod tests {
             // both with and without `FivegramProbCache`.
             let env = DecodeEnv {
                 config: &fx.config, dict: &fx.dict, lexicon: &fx.lexicon, lm: &fx.lm,
-                companion: &fx.companion, store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
+                store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
                 extras: &ExtraScoringContext::default(), two_code_pass: true, has_custom_phrases: false,
             };
             let prev_node = ArenaNode {
