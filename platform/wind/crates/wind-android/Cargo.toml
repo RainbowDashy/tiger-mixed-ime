@@ -1,0 +1,35 @@
+[package]
+name = "wind-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wind_android"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["uniffi/cli"]
+
+[dependencies]
+tiger-core.workspace = true
+tiger-types.workspace = true
+tiger-store.workspace = true
+wind-keys = { path = "../wind-keys" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uniffi = "0.32"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+tracing-android = "0.2"
+
+[lints]
+workspace = true

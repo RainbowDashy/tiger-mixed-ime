@@ -1,0 +1,23 @@
+# Tiger Mixed IME (Android WindInput frontend) default configuration.
+# Core decoding parameters live in user/config.json (managed by tiger-core).
+
+[schema]
+active = "tiger"
+available = ["tiger", "english"]
+
+[input]
+s2t = false
+chinese_punctuation = true
+
+[tiger]
+smart_punctuation = true
+pangu_spacing = true
+traditional_output = false
+enable_user_learning = true
+quick_symbol_auto_commit = true
+beam_width = 48
+freeze_horizon_keys = 8
+page_size = 8
+
+[debug]
+log_level = "warn"

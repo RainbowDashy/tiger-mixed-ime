@@ -1,0 +1,435 @@
+//! Pure-Rust UniFFI bridge (`libwind_android.so`) connecting the WindInputAndroid Kotlin UI
+//! directly to `tiger-core` (`AsyncEngineHost`) with zero Rime/OpenCC/network dependencies.
+
+#![forbid(unsafe_code)]
+
+mod engine;
+pub mod types;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use engine::TigerMobileEngine;
+pub use types::{
+    CandidateMenuItemInfo, CandidateTooltipInfo, CandidateUpdate, CandidateWindow, ConfigError,
+    ConfigField, ConfigValue, DailyTotalInfo, DictImportInfo, DictImportSectionInfo, EditOp,
+    EmojiModuleInfo, EngineCommand, InputStatus, InstalledSchemaInfo, KeyResult, KeySource,
+    LayoutInfo, LeadingReadingInfo, PhraseInfo, PressKey, QuickMixMembersInfo, SchemaDictItem,
+    SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind, SchemaSettingsInfo,
+    SchemeDeleteInfo, SchemeFormInfo, SchemeFormSet, SchemeImportInfo, SchemePreviewInfo,
+    StatsSummaryInfo, TextSegment, TooltipSectionStateInfo, UiEventListener, UserWordInfo,
+    UserWordPageInfo,
+};
+
+uniffi::setup_scaffolding!();
+
+/// Initialize Rust logging -> Android logcat (`tag: TigerWindRust`). Safe to call repeatedly.
+#[uniffi::export]
+pub fn init_logging(filter: String) {
+    #[cfg(target_os = "android")]
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let filter = if filter.is_empty() {
+            "warn".to_string()
+        } else {
+            filter
+        };
+        let _ = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new(filter))
+            .with(tracing_android::layer("TigerWindRust").expect("android tracing layer"))
+            .try_init();
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = filter;
+}
+
+/// Process-wide IME core handle exported to Kotlin via UniFFI (`uniffi.wind_android.WindCore`).
+#[derive(uniffi::Object)]
+pub struct WindCore {
+    inner: Arc<TigerMobileEngine>,
+}
+
+#[uniffi::export]
+impl WindCore {
+    #[uniffi::constructor]
+    pub fn new(
+        data_dir: String,
+        user_root: String,
+        local_root: String,
+        schema: String,
+        listener: Arc<dyn UiEventListener>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: TigerMobileEngine::new(
+                Path::new(&data_dir),
+                Path::new(&user_root),
+                Path::new(&local_root),
+                &schema,
+                listener,
+            ),
+        })
+    }
+
+    pub fn key_down(&self, vk: u32, modifiers: u32) -> KeyResult {
+        self.inner.key_down(vk, modifiers)
+    }
+
+    pub fn press(&self, key: PressKey, source: KeySource) -> KeyResult {
+        self.inner.press(key, source)
+    }
+
+    pub fn set_keypad(&self, _on: bool) -> KeyResult {
+        // Tiger Mixed IME uses 26-key QWERTY; toggling T9 is a clean no-op.
+        KeyResult::default()
+    }
+
+    pub fn keypad_supported(&self, _schema_id: String) -> bool {
+        false
+    }
+
+    pub fn keypad_active(&self) -> bool {
+        false
+    }
+
+    pub fn press_literal(&self, text: String) -> KeyResult {
+        self.inner.press_literal(&text)
+    }
+
+    pub fn set_auto_space(&self, on: bool) {
+        self.inner.set_auto_space(on);
+    }
+
+    pub fn set_touch_quick_trigger(&self, on: bool) {
+        self.inner.set_touch_quick_trigger(on);
+    }
+
+    pub fn set_touch_key_bindings(&self, spec: String) {
+        self.inner.set_touch_key_bindings(&spec);
+    }
+
+    pub fn focus_gained(&self) {
+        self.inner.focus_gained();
+    }
+
+    pub fn set_preceding_text(&self, text: String) {
+        self.inner.set_preceding_text(text);
+    }
+
+    pub fn set_learning_suspended(&self, on: bool) {
+        self.inner.set_learning_suspended(on);
+    }
+
+    pub fn set_password_mode(&self, on: bool) {
+        self.inner.set_password_mode(on);
+    }
+
+    pub fn note_passthrough_char(&self, ch: String) {
+        if let Some(c) = ch.chars().next() {
+            self.inner.note_passthrough_char(c);
+        }
+    }
+
+    pub fn focus_lost(&self) {
+        self.inner.focus_lost();
+    }
+
+    pub fn run_command(&self, cmd: EngineCommand) {
+        self.inner.run_command(cmd);
+    }
+
+    pub fn schemas(&self) -> Vec<SchemaInfo> {
+        self.inner.schemas()
+    }
+
+    pub fn separator_key(&self) -> Option<String> {
+        self.inner.separator_key()
+    }
+
+    pub fn candidates(&self, offset: u32, limit: u32) -> CandidateWindow {
+        self.inner.candidates(offset as usize, limit as usize, false)
+    }
+
+    pub fn candidates_with_comments(&self, offset: u32, limit: u32) -> CandidateWindow {
+        self.inner.candidates(offset as usize, limit as usize, true)
+    }
+
+    pub fn select_candidate(&self, index: u32) -> KeyResult {
+        self.inner.select_candidate(index as usize, true)
+    }
+
+    pub fn select_candidate_plain(&self, index: u32) -> KeyResult {
+        self.inner.select_candidate(index as usize, false)
+    }
+
+    pub fn leading_readings(&self) -> Vec<LeadingReadingInfo> {
+        self.inner.leading_readings()
+    }
+
+    pub fn set_leading_reading(&self, _head: String, _orig_len: u32) -> Option<KeyResult> {
+        None
+    }
+
+    pub fn candidate_menu(&self, index: u32) -> Vec<CandidateMenuItemInfo> {
+        self.inner.candidate_menu(index as usize)
+    }
+
+    pub fn candidate_tooltip(&self, index: u32) -> Vec<CandidateTooltipInfo> {
+        self.inner.candidate_tooltip(index as usize)
+    }
+
+    pub fn candidate_menu_run(&self, index: u32, action: String) -> bool {
+        self.inner.candidate_menu_run(index as usize, &action)
+    }
+
+    pub fn forget_user_habit(&self, query: String) -> Result<u64, ConfigError> {
+        self.inner.forget_user_habit(&query)
+    }
+
+    pub fn shuangpin_layouts(&self) -> Vec<LayoutInfo> {
+        self.inner.shuangpin_layouts()
+    }
+
+    pub fn config_snapshot(&self) -> String {
+        self.inner.config_snapshot()
+    }
+
+    pub fn config_defaults(&self) -> String {
+        self.inner.config_defaults()
+    }
+
+    pub fn config_registry(&self) -> Vec<ConfigField> {
+        self.inner.config_registry()
+    }
+
+    pub fn config_set(&self, key: String, value: ConfigValue) -> Result<(), ConfigError> {
+        self.inner.config_set(&key, value)
+    }
+
+    pub fn schema_dicts(&self, schema_id: String) -> Vec<SchemaDictItem> {
+        self.inner.schema_dicts(&schema_id)
+    }
+
+    pub fn set_schema_dict_enabled(
+        &self,
+        schema_id: String,
+        dict_id: String,
+        on: bool,
+    ) -> Result<(), ConfigError> {
+        self.inner.set_schema_dict_enabled(&schema_id, &dict_id, on)
+    }
+
+    pub fn schema_settings(&self, schema_id: String) -> Result<SchemaSettingsInfo, ConfigError> {
+        self.inner.schema_settings(&schema_id)
+    }
+
+    pub fn set_schema_setting(
+        &self,
+        schema_id: String,
+        key: String,
+        value: String,
+    ) -> Result<(), ConfigError> {
+        self.inner
+            .set_schema_setting(&schema_id, &key, Some(&value))
+    }
+
+    pub fn reset_schema_setting(&self, schema_id: String, key: String) -> Result<(), ConfigError> {
+        self.inner.set_schema_setting(&schema_id, &key, None)
+    }
+
+    pub fn reset_schema_settings(&self, schema_id: String) -> Result<(), ConfigError> {
+        self.inner.reset_schema_settings(&schema_id)
+    }
+
+    pub fn scheme_form(&self, schema_id: String) -> Result<SchemeFormInfo, ConfigError> {
+        self.inner.scheme_form(&schema_id)
+    }
+
+    pub fn apply_scheme_form(
+        &self,
+        schema_id: String,
+        sets: Vec<SchemeFormSet>,
+        resets: Vec<String>,
+    ) -> Result<(), ConfigError> {
+        self.inner.apply_scheme_form(&schema_id, sets, resets)
+    }
+
+    pub fn emoji_modules(&self) -> Vec<EmojiModuleInfo> {
+        self.inner.emoji_modules()
+    }
+
+    pub fn set_emoji_module(&self, _id: String, _on: bool) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    pub fn installed_schemas(&self) -> Vec<InstalledSchemaInfo> {
+        self.inner.installed_schemas()
+    }
+
+    pub fn scheme_preview(&self, _path: String) -> Result<SchemePreviewInfo, ConfigError> {
+        Err(self.inner.unsupported_scheme_pkg())
+    }
+
+    pub fn scheme_import(
+        &self,
+        _path: String,
+        _replace: bool,
+    ) -> Result<SchemeImportInfo, ConfigError> {
+        Err(self.inner.unsupported_scheme_pkg())
+    }
+
+    pub fn scheme_delete(&self, _id: String) -> Result<SchemeDeleteInfo, ConfigError> {
+        Err(self.inner.unsupported_scheme_pkg())
+    }
+
+    pub fn set_schema_enabled(&self, _id: String, _on: bool) -> Result<(), ConfigError> {
+        Err(ConfigError::rejected("内置虎码与英文方案保持常驻"))
+    }
+
+    pub fn set_schema_order(&self, _order: Vec<String>) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    pub fn tooltip_sections(&self) -> Vec<TooltipSectionStateInfo> {
+        self.inner.tooltip_sections()
+    }
+
+    pub fn set_tooltip_section_enabled(&self, _label: String, _on: bool) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    pub fn quick_mix_members(&self) -> QuickMixMembersInfo {
+        self.inner.quick_mix_members()
+    }
+
+    pub fn set_quick_mix_members(&self, _members: Vec<String>) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    pub fn stats_summary(&self) -> Option<StatsSummaryInfo> {
+        self.inner.stats_summary()
+    }
+
+    pub fn stats_daily(&self, from: String, to: String) -> Vec<DailyTotalInfo> {
+        self.inner.stats_daily(&from, &to)
+    }
+
+    pub fn stats_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn stats_summary_for(
+        &self,
+        device: String,
+    ) -> Result<Option<StatsSummaryInfo>, ConfigError> {
+        match device.as_str() {
+            "all" | "self" | "" => Ok(self.inner.stats_summary()),
+            _ => Err(ConfigError::rejected(format!("未知设备：{device}"))),
+        }
+    }
+
+    pub fn stats_daily_for(
+        &self,
+        from: String,
+        to: String,
+        device: String,
+    ) -> Result<Vec<DailyTotalInfo>, ConfigError> {
+        match device.as_str() {
+            "all" | "self" | "" => Ok(self.inner.stats_daily(&from, &to)),
+            _ => Err(ConfigError::rejected(format!("未知设备：{device}"))),
+        }
+    }
+
+    pub fn stats_clear(&self) -> Result<(), ConfigError> {
+        self.inner.stats_clear()
+    }
+
+    pub fn user_words(
+        &self,
+        schema_id: String,
+        query: String,
+        offset: u32,
+        limit: u32,
+    ) -> UserWordPageInfo {
+        self.inner.user_words(&schema_id, &query, offset, limit)
+    }
+
+    pub fn user_word_add(
+        &self,
+        schema_id: String,
+        code: String,
+        text: String,
+    ) -> Result<(), ConfigError> {
+        self.inner.user_word_add(&schema_id, &code, &text)
+    }
+
+    pub fn user_word_remove(
+        &self,
+        schema_id: String,
+        code: String,
+        text: String,
+    ) -> Result<(), ConfigError> {
+        self.inner.user_word_remove(&schema_id, &code, &text)
+    }
+
+    pub fn phrases(&self) -> Vec<PhraseInfo> {
+        self.inner.phrases()
+    }
+
+    pub fn phrase_set_enabled(
+        &self,
+        code: String,
+        text: String,
+        enabled: bool,
+    ) -> Result<(), ConfigError> {
+        self.inner.phrase_set_enabled(&code, &text, enabled)
+    }
+
+    pub fn phrase_add(&self, code: String, text: String) -> Result<(), ConfigError> {
+        self.inner.phrase_add(&code, &text)
+    }
+
+    pub fn phrase_remove(&self, code: String, text: String) -> Result<(), ConfigError> {
+        self.inner.phrase_remove(&code, &text)
+    }
+
+    pub fn phrases_restore_defaults(&self) -> Result<u64, ConfigError> {
+        Ok(0)
+    }
+
+    pub fn assoc_hold(&self, _hold: bool) {}
+
+    pub fn assoc_history_count(&self) -> u64 {
+        self.inner.assoc_history_count()
+    }
+
+    pub fn assoc_history_clear(&self) -> Result<u64, ConfigError> {
+        self.inner.assoc_history_clear()
+    }
+
+    pub fn user_words_clear(&self, schema_id: String) -> Result<u64, ConfigError> {
+        self.inner.user_words_clear(&schema_id)
+    }
+
+    pub fn dict_export(&self, schema_id: String) -> Result<String, ConfigError> {
+        self.inner.dict_export(&schema_id)
+    }
+
+    pub fn dict_stats(
+        &self,
+        schema_id: String,
+        _top_n: u32,
+        _refresh: bool,
+    ) -> Result<String, ConfigError> {
+        self.inner.dict_stats(&schema_id)
+    }
+
+    pub fn dict_import(
+        &self,
+        schema_id: String,
+        content: String,
+        replace: bool,
+    ) -> Result<DictImportInfo, ConfigError> {
+        self.inner.dict_import(&schema_id, &content, replace)
+    }
+}

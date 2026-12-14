@@ -9,6 +9,7 @@ members = [
     "crates/wind-scene",
     "crates/wind-ui",
     "crates/tiger-wind-service",
+    "crates/wind-android",
 ]
 
 [workspace.package]

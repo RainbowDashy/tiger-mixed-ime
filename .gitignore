@@ -20,6 +20,13 @@
 /platform/wind/wind_tsf/build*/
 /platform/wind/wind_tsf/tests/win/build/
 /platform/wind/wind_linux/build*/
+/platform/wind/wind_android/.gradle/
+/platform/wind/wind_android/build/
+/platform/wind/wind_android/app/build/
+/platform/wind/wind_android/app/src/main/jniLibs/
+/platform/wind/wind_android/app/src/main/assets/engine/
+/platform/wind/wind_android/dist/
+/platform/wind/wind_android/local.properties
 /platform/macos/.build/
 /platform/macos/dist/
 /platform/linux/fcitx5/build/
