@@ -754,8 +754,14 @@ pub(crate) fn dispatch_command(
         }
 
         // ── Host Render 失败上报（DLL 侧初始化/映射失败，异步通知） ──
-        // 载荷首 4 字节为 reason（u32 LE）；交处理器记录（协调器打 WARN）。不回响应。
+        // 载荷首 4 字节为 reason（u32 LE）；先从 HostRenderManager 摘除本连接以免后续帧继续写死 SHM
+        // 压住本地 LayeredWindow，再交处理器记录（协调器打 WARN）。不回响应。
         CMD_HOST_RENDER_FAILED => {
+            #[cfg(windows)]
+            if let Some(mgr) = host_render {
+                let seq = mgr.setup_seq_of(ctx.conn_id);
+                mgr.cleanup_client(ctx.conn_id, seq);
+            }
             let reason = if payload.len() >= 4 {
                 u32::from_le_bytes(payload[0..4].try_into().unwrap())
             } else {

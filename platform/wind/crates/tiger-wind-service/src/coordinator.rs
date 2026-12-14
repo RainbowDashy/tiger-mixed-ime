@@ -23,8 +23,8 @@ use wind_ipc::codec::{
 #[cfg(windows)]
 use wind_ipc::codec::{encode_activation_status_push, encode_refresh_icon};
 use wind_ipc::protocol::{
-    CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHIFT, MOD_SHORTCUT,
-    TOGGLE_CAPSLOCK, menu_pointer, menu_target,
+    CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_LSHIFT, MOD_RSHIFT, MOD_SHIFT,
+    MOD_SHORTCUT, TOGGLE_CAPSLOCK, calc_key_hash, menu_pointer, menu_target,
 };
 use wind_keys::keymap;
 #[cfg(any(windows, test))]
@@ -333,6 +333,9 @@ impl TigerCoordinator {
             return;
         }
         let host_render_avail = self.host_render_avail_for_token(client_token);
+        let tooltip = build_langbar_tooltip(status, traditional, input_blocked);
+        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
+        self.push_server.push_to_token(client_token, &tip_frame);
         let frame = encode_activation_status_push(
             status.chinese_mode,
             status.full_width,
@@ -348,9 +351,6 @@ impl TigerCoordinator {
             &status.icon_label,
         );
         self.push_server.push_to_token(client_token, &frame);
-        let tooltip = build_langbar_tooltip(status, traditional, input_blocked);
-        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
-        self.push_server.push_to_token(client_token, &tip_frame);
     }
 
     /// Invoked on Windows when a new TSF push client finishes its token handshake.
@@ -422,9 +422,12 @@ impl TigerCoordinator {
                             self.build_status(&st)
                         };
                         self.publish_langbar_icon(&status);
-                        self.push_server.push_to_active(&encode_refresh_icon());
                     }
                 }
+                // Windows Custom theme mode tracks AppsUseLightTheme and SystemUsesLightTheme
+                // independently: always notify the taskbar indicator to re-check SystemUsesLightTheme.
+                #[cfg(windows)]
+                self.push_server.push_to_active(&encode_refresh_icon());
             }
             UiEvent::Toolbar(action) => match action {
                 ToolbarAction::ToggleMode => {
@@ -582,7 +585,19 @@ impl TigerCoordinator {
             hotkey_session: false,
             icon_label,
             key_down_hotkeys: Vec::new(),
-            key_up_hotkeys: vec![keymap::VK_LSHIFT, keymap::VK_RSHIFT],
+            key_up_hotkeys: vec![
+                // Physical Shift taps carry MOD_SHIFT | MOD_LSHIFT/MOD_RSHIFT in KeyEventSink.cpp.
+                calc_key_hash(MOD_SHIFT | MOD_LSHIFT, keymap::VK_LSHIFT),
+                calc_key_hash(MOD_SHIFT | MOD_RSHIFT, keymap::VK_RSHIFT),
+                // WebView2 / Chromium / synthetic Shift events may omit side-specific modifier bits
+                // or report generic VK_SHIFT (0x10).
+                calc_key_hash(MOD_SHIFT, keymap::VK_LSHIFT),
+                calc_key_hash(MOD_SHIFT, keymap::VK_RSHIFT),
+                calc_key_hash(MOD_SHIFT, 0x10 /* VK_SHIFT */),
+                // Bare VKs for legacy/modifierless fallback callers.
+                keymap::VK_LSHIFT,
+                keymap::VK_RSHIFT,
+            ],
         }
     }
 
@@ -591,6 +606,9 @@ impl TigerCoordinator {
         let traditional = self.host.default_config().traditional_output;
         #[cfg(windows)]
         self.publish_langbar_icon(&status);
+        let tooltip = build_langbar_tooltip(&status, traditional, st.input_blocked);
+        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
+        self.push_server.push_to_active(&tip_frame);
         let frame = encode_state_push(
             status.chinese_mode,
             status.full_width,
@@ -603,9 +621,6 @@ impl TigerCoordinator {
             &status.icon_label,
         );
         self.push_server.push_to_active(&frame);
-        let tooltip = build_langbar_tooltip(&status, traditional, st.input_blocked);
-        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
-        self.push_server.push_to_active(&tip_frame);
         self.ui_tx.send(UiCommand::UpdateToolbar(ToolbarState {
             chinese_mode: status.chinese_mode,
             icon_label: status.icon_label,
@@ -1361,8 +1376,12 @@ impl MessageHandler for TigerCoordinator {
         Some(status)
     }
 
-    fn handle_input_state_report(&self, _pid: u32, disabled: bool, _reason: u8, mask: u64) {
+    fn handle_input_state_report(&self, pid: u32, disabled: bool, _reason: u8, mask: u64) {
         let mut st = self.lock_state();
+        let active_pid = (st.active_client >> 32) as u32;
+        if pid != 0 && active_pid != 0 && pid != active_pid {
+            return;
+        }
         let blocked = disabled || (mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
         self.apply_input_block_state(&mut st, blocked);
     }
@@ -2369,5 +2388,79 @@ mod tests {
         // Toolbar mode toggle flips to English.
         coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleMode));
         assert!(!coord.lock_state().chinese_mode);
+    }
+
+    #[test]
+    fn key_up_hotkeys_include_modifier_qualified_shift_hashes() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let status = {
+            let st = coord.lock_state();
+            coord.build_status(&st)
+        };
+        // Exact hashes computed by KeyEventSink.cpp CalcKeyHash(modifiers, resolvedVK).
+        assert!(
+            status.key_up_hotkeys.contains(&0x0011_00A0),
+            "missing MOD_SHIFT|MOD_LSHIFT + VK_LSHIFT (0x0011_00A0): {:?}",
+            status.key_up_hotkeys
+        );
+        assert!(
+            status.key_up_hotkeys.contains(&0x0021_00A1),
+            "missing MOD_SHIFT|MOD_RSHIFT + VK_RSHIFT (0x0021_00A1): {:?}",
+            status.key_up_hotkeys
+        );
+        // WebView2 / synthetic Shift variants + bare VKs.
+        assert!(status.key_up_hotkeys.contains(&0x0001_00A0));
+        assert!(status.key_up_hotkeys.contains(&0x0001_00A1));
+        assert!(status.key_up_hotkeys.contains(&0x0001_0010));
+        assert!(status.key_up_hotkeys.contains(&keymap::VK_LSHIFT));
+        assert!(status.key_up_hotkeys.contains(&keymap::VK_RSHIFT));
+    }
+
+    #[test]
+    fn input_state_report_ignores_background_pid() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let fg_pid: u32 = 4242;
+        let bg_pid: u32 = 9999;
+        let fg_token: u64 = (u64::from(fg_pid) << 32) | 1;
+
+        // Foreground focuses a password field -> input_blocked = true.
+        let _ = coord.handle_focus_gained(&FocusData {
+            x: 100,
+            y: 100,
+            height: 20,
+            composition_start_x: 0,
+            composition_start_y: 0,
+            client_token: fg_token,
+            input_scope_mask: INPUT_SCOPE_PASSWORD_BIT,
+            disabled: false,
+            reason: 0,
+            caret_source: 0,
+            bundle_id: String::new(),
+            window_class: String::new(),
+            window_title: String::new(),
+        });
+        assert!(coord.lock_state().input_blocked);
+
+        // Delayed background PID report with disabled=false, mask=0 MUST NOT unblock foreground password field.
+        coord.handle_input_state_report(bg_pid, false, 0, 0);
+        assert!(
+            coord.lock_state().input_blocked,
+            "background PID report must not unblock foreground password field"
+        );
+
+        // Foreground leaves password field and starts composing.
+        coord.handle_input_state_report(fg_pid, false, 0, 0);
+        assert!(!coord.lock_state().input_blocked);
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+
+        // Background PID report with disabled=true MUST NOT wipe foreground preedit or block input.
+        coord.handle_input_state_report(bg_pid, true, 1, 0);
+        assert!(!coord.lock_state().input_blocked);
+        assert!(
+            TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot),
+            "background PID disabled report must not wipe foreground preedit"
+        );
     }
 }

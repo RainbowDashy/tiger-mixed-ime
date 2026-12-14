@@ -88,12 +88,18 @@ pub mod window;
 
 pub use manager::UiManager;
 
-/// Install an OS termination handler (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; `WM_ENDSESSION` on Windows)
-/// that signals `shutdown_tx` so safe-only callers (such as `tiger-wind-service`) can flush SQLite WAL
-/// before exiting.
-pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>) {
+/// Install an OS termination handler (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; `WM_ENDSESSION`,
+/// `WM_CLOSE`, `SetConsoleCtrlHandler`, and a hidden `TigerWindServiceCtrl[_dev]` control window
+/// on Windows) that runs `on_flush` synchronously before signaling `shutdown_tx` so safe-only
+/// callers (such as `tiger-wind-service`) flush SQLite WAL before Windows terminates the process.
+pub fn install_shutdown_signal_handler_with_flush(
+    shutdown_tx: std::sync::mpsc::Sender<()>,
+    on_flush: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    dev: bool,
+) {
     #[cfg(unix)]
     {
+        let _ = dev;
         use std::sync::Once;
         use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -139,6 +145,9 @@ pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>)
                     loop {
                         let n = libc::read(rfd, buf.as_mut_ptr().cast(), 1);
                         if n > 0 {
+                            if let Some(ref flush) = on_flush {
+                                flush();
+                            }
                             let _ = shutdown_tx.send(());
                             break;
                         }
@@ -155,10 +164,119 @@ pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>)
     }
     #[cfg(windows)]
     {
+        use std::sync::Once;
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::HBRUSH;
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HCURSOR,
+            HICON, MSG, PostQuitMessage, RegisterClassExW, TranslateMessage, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::PCWSTR;
+
+        static WIN_CTRL_ONCE: Once = Once::new();
+
         window::set_session_end_hook(Box::new(move || {
+            if let Some(ref flush) = on_flush {
+                flush();
+            }
             let _ = shutdown_tx.send(());
         }));
+
+        unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> BOOL {
+            window::run_session_end_hook();
+            BOOL(1)
+        }
+
+        unsafe extern "system" fn ctrl_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == crate::sys::WM_QUERYENDSESSION {
+                return LRESULT(1);
+            }
+            if msg == crate::sys::WM_ENDSESSION && wparam.0 != 0 {
+                window::run_session_end_hook();
+                return LRESULT(0);
+            }
+            if msg == crate::sys::WM_CLOSE {
+                window::run_session_end_hook();
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WIN_CTRL_ONCE.call_once(move || {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true);
+            }
+            let class_name = if dev {
+                "TigerWindServiceCtrl_dev"
+            } else {
+                "TigerWindServiceCtrl"
+            };
+            let _ = std::thread::Builder::new()
+                .name("tiger-ctrl-window".into())
+                .spawn(move || unsafe {
+                    let Ok(instance) = GetModuleHandleW(None) else {
+                        return;
+                    };
+                    let class_wide: Vec<u16> = class_name
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let wc = WNDCLASSEXW {
+                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                        lpfnWndProc: Some(ctrl_wnd_proc),
+                        hInstance: instance.into(),
+                        hbrBackground: HBRUSH::default(),
+                        lpszMenuName: PCWSTR::null(),
+                        lpszClassName: PCWSTR(class_wide.as_ptr()),
+                        hIcon: HICON::default(),
+                        hIconSm: HICON::default(),
+                        hCursor: HCURSOR::default(),
+                        ..Default::default()
+                    };
+                    RegisterClassExW(&wc);
+                    // Hidden top-level window (NOT HWND_MESSAGE) so FindWindowByClassName,
+                    // taskkill /IM (without /F), and WM_ENDSESSION all reach it directly.
+                    let Ok(_hwnd) = CreateWindowExW(
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        PCWSTR(class_wide.as_ptr()),
+                        PCWSTR(class_wide.as_ptr()),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        None,
+                        instance,
+                        None,
+                    ) else {
+                        return;
+                    };
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                });
+        });
     }
+}
+
+/// Install an OS termination handler without a synchronous pre-exit flush callback.
+pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>) {
+    install_shutdown_signal_handler_with_flush(shutdown_tx, None, false);
 }
 
 /// Read Windows app dark-mode preference from

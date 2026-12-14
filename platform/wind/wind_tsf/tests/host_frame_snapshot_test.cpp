@@ -116,8 +116,31 @@ void TestTornFrameDropped()
 
     // sequence == 0 为写端 in-flight 标记，即使首尾都是 0 也必须拒收
     std::vector<uint8_t> inflight = MakeShm(0);
-    const Header h0 = CopyHeader<Header>(inflight.data());
-    Expect(!CopyPayload(inflight.data(), kBuf, h0, kMaxRects, s), "sequence == 0 写帧中 ⇒ 拒收");
+    Header h0{};
+    Expect(!TryCopyHeader(inflight.data(), h0), "TryCopyHeader: sequence == 0 写帧中 ⇒ 拒收");
+    Expect(h0.sequence == 0 && h0.magic == 0, "TryCopyHeader 拒收后清零输出帧头");
+    const Header h0Copy = CopyHeader<Header>(inflight.data());
+    Expect(h0Copy.sequence == 0 && !CopyPayload(inflight.data(), kBuf, h0Copy, kMaxRects, s),
+           "sequence == 0 写帧中 ⇒ CopyPayload 也拒收");
+
+    // 帧头拷出前 sequence 发生切换（seq1 != h.sequence）⇒ TryCopyHeader 必须拒收撕裂帧头
+    std::vector<uint8_t> tornHdr = MakeShm(5);
+    Header hTorn{};
+    const bool hdrOk = TryCopyHeader(tornHdr.data(), hTorn, [&] {
+        const uint32_t next = 6;
+        std::memcpy(tornHdr.data() + offsetof(Header, sequence), &next, sizeof(next));
+    });
+    Expect(!hdrOk, "TryCopyHeader: h.sequence != seq1 撕裂帧头 ⇒ 拒收");
+    Expect(hTorn.sequence == 0 && hTorn.magic == 0, "撕裂帧头拒收后清零输出");
+
+    // 帧头拷出前写端进入 in-flight（sequence 变 0）⇒ TryCopyHeader 必须拒收
+    std::vector<uint8_t> tornZero = MakeShm(7);
+    Header hZero{};
+    const bool zeroOk = TryCopyHeader(tornZero.data(), hZero, [&] {
+        const uint32_t zero = 0;
+        std::memcpy(tornZero.data() + offsetof(Header, sequence), &zero, sizeof(zero));
+    });
+    Expect(!zeroOk, "TryCopyHeader: 拷帧头中途 sequence 清零 ⇒ 拒收");
 }
 
 void TestRejectsOversize()

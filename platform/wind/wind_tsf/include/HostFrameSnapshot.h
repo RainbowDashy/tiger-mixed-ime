@@ -1,23 +1,22 @@
 #pragma once
 
-// Modified 2026-12-14 for tiger-mixed-ime: use acquire atomic load on GCC/Clang
-// and reject sequence == 0 (writer in-flight seqlock marker).
+// Modified 2026-12-14 for tiger-mixed-ime: enforce seqlock leading acquire read
+// and unconditional C++11 <atomic> acquire fences across MSVC, Clang, and GCC.
 
 // Host render 帧从 SHM 拷出来（纯 C++17、不含 Win32 头，本机 g++ 可测：tests/host_frame_snapshot_test.cpp）。
 //
 // SHM 由服务端随时改写，渲染线程这边没有锁。内存安全靠两条：
-//   - 帧头只读一次（`CopyHeader`），之后的校验、偏移、尺寸一律用这份拷贝；
-//   - 用这份拷贝自洽地校验：宽高与 dataSize、stride 对得上，像素 / 矩形表 / 穿透层都落在缓冲区内。
-//     帧头那 64 字节本身也可能读到一半新一半旧（如新 width/height + 旧 dataSize），不自洽就丢帧——
-//     否则按旧的、更大的 dataSize 往按新宽高建的 DIB 里拷，写越界。
-// 拷完再核一次 sequence（`CopyPayload`），只能发现「拷的途中帧头已经换了」：服务端正在写像素、帧头还没改
-// 的那一刻拷到的像素会新旧混杂（撕裂一帧），这里发现不了，下一帧会纠正。不做 seqlock。
+//   - 帧头读端先以 acquire 读 sequence（seq1 == 0 表示写端 in-flight，直接拒收），拷出帧头后再加
+//     acquire 屏障复核 h.sequence == seq1 && ReadSequence(shm) == seq1（`TryCopyHeader` / `CopyHeader`）；
+//   - 用这份自洽帧头校验：宽高与 dataSize、stride 对得上，像素 / 矩形表 / 穿透层都落在缓冲区内；
+//     拷完后再加 acquire 屏障复核 sequence == h.sequence（`CopyPayload`）。
 //
 // 帧头 / 命中矩形的类型作模板参数：DLL 用 BinaryProtocol.h 的 SharedRenderHeader / HostRenderHitRect
 // （那个头文件带 Win32 内联函数，本机编不了），测试用同布局的镜像。
 
 #include "HostPassLayerPolicy.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -43,16 +42,53 @@ uint32_t ReadSequence(const uint8_t* shm)
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 #else
-    const volatile uint32_t* vp = p;
-    return *vp;
+    const uint32_t seq = *reinterpret_cast<const volatile uint32_t*>(p);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return seq;
 #endif
+}
+
+// 完整 seqlock 帧头快照：先读 seq1（0 表示写端进行中，拒收），acquire 屏障后拷出 64B 帧头，
+// 再 acquire 屏障复核 h.sequence == seq1 且末尾 ReadSequence(shm) == seq1。
+// `afterSeq1` 是测试钩子，在读完 seq1、memcpy 帧头前调用（模拟并发撕裂）。
+template <class Header, class Hook>
+bool TryCopyHeader(const uint8_t* shm, Header& out, Hook afterSeq1)
+{
+    const uint32_t seq1 = ReadSequence<Header>(shm);
+    if (seq1 == 0)
+    {
+        out = Header{};
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    afterSeq1();
+    Header h{};
+    std::memcpy(&h, shm, sizeof(h));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t seq2 = ReadSequence<Header>(shm);
+    if (h.sequence != seq1 || seq2 != seq1)
+    {
+        out = Header{};
+        return false;
+    }
+    out = h;
+    return true;
+}
+
+template <class Header>
+bool TryCopyHeader(const uint8_t* shm, Header& out)
+{
+    return TryCopyHeader(shm, out, [] {});
 }
 
 template <class Header>
 Header CopyHeader(const uint8_t* shm)
 {
-    Header h;
-    std::memcpy(&h, shm, sizeof(h));
+    Header h{};
+    if (!TryCopyHeader(shm, h))
+    {
+        h = Header{};
+    }
     return h;
 }
 
@@ -98,9 +134,7 @@ bool CopyPayload(const uint8_t* shm, uint32_t bufferSize, const Header& h, uint3
     }
 
     afterCopy();
-#if defined(__GNUC__) || defined(__clang__)
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
+    std::atomic_thread_fence(std::memory_order_acquire);
     return ReadSequence<Header>(shm) == h.sequence;
 }
 

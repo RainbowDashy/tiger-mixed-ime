@@ -89,7 +89,9 @@ fn parse_args() -> CliArgs {
 }
 
 fn has_core_dict(dir: &Path) -> bool {
-    dir.join("core.tigerdict").exists() || dir.join("tiger.tsv").exists()
+    dir.join("core.tigerdict").exists()
+        || dir.join("tigress.dict.yaml").exists()
+        || dir.join("tiger.dict.yaml").exists()
 }
 
 fn find_data_dir_with_fallback(
@@ -229,12 +231,15 @@ fn detect_portable_user_dir(exe_dir: &Path) -> Option<PathBuf> {
 
 fn default_user_dir_from(
     exe_dir: Option<&Path>,
+    install_dir: Option<&Path>,
     data_local_dir: Option<&Path>,
     dev: bool,
     check_portable: bool,
 ) -> PathBuf {
     if check_portable
-        && let Some(portable_user) = exe_dir.and_then(detect_portable_user_dir)
+        && let Some(portable_user) = exe_dir
+            .and_then(detect_portable_user_dir)
+            .or_else(|| install_dir.and_then(detect_portable_user_dir))
     {
         return portable_user;
     }
@@ -250,9 +255,11 @@ fn default_user_dir(dev: bool) -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    let install_dir = wind_ui::read_windows_install_dir(dev);
     let local_dir = dirs::data_local_dir();
     default_user_dir_from(
         exe_dir.as_deref(),
+        install_dir.as_deref(),
         local_dir.as_deref(),
         dev,
         cfg!(windows),
@@ -422,9 +429,16 @@ fn main() -> Result<()> {
     };
 
     let (restart_tx, restart_rx) = mpsc::channel::<()>();
-    wind_ui::install_shutdown_signal_handler(restart_tx.clone());
-    let is_dark = detect_system_dark_mode();
     let host_for_flush = host.clone();
+    let flush_host = host_for_flush.clone();
+    wind_ui::install_shutdown_signal_handler_with_flush(
+        restart_tx.clone(),
+        Some(Arc::new(move || {
+            flush_host.engine().flush_user_store();
+        })),
+        args.dev,
+    );
+    let is_dark = detect_system_dark_mode();
     let coord = TigerCoordinator::new(
         host,
         push_server.clone(),
@@ -515,30 +529,39 @@ mod path_discovery_tests {
     #[test]
     fn portable_marker_selects_exe_adjacent_user_dir() {
         let exe_dir = TempDirGuard::new("portable");
+        let install_dir = TempDirGuard::new("portable_install");
         let local_dir = TempDirGuard::new("local");
 
         // Without marker, uses data_local_dir/TigerMixedIME[Dev]/user.
         assert_eq!(
-            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), false, true),
             local_dir.0.join("TigerMixedIME").join("user")
         );
         assert_eq!(
-            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), true, true),
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), true, true),
             local_dir.0.join("TigerMixedIMEDev").join("user")
         );
 
         // Directory named portable_mode is NOT a marker file (matches WindIsPortableRoot).
         std::fs::create_dir_all(exe_dir.0.join("portable_mode")).unwrap();
         assert_eq!(
-            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), false, true),
             local_dir.0.join("TigerMixedIME").join("user")
         );
         std::fs::remove_dir(exe_dir.0.join("portable_mode")).unwrap();
 
-        // File portable_mode activates portable user dir.
+        // Fallback to InstallDir portable_mode when exe_dir has no marker (e.g. --dev target/release).
+        std::fs::write(install_dir.0.join("portable_mode"), b"").unwrap();
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), true, true),
+            install_dir.0.join("user")
+        );
+        std::fs::remove_file(install_dir.0.join("portable_mode")).unwrap();
+
+        // File portable_mode next to exe activates portable user dir (takes precedence over install_dir).
         std::fs::write(exe_dir.0.join("portable_mode"), b"").unwrap();
         assert_eq!(
-            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), false, true),
             exe_dir.0.join("user")
         );
 
@@ -546,9 +569,20 @@ mod path_discovery_tests {
         std::fs::remove_file(exe_dir.0.join("portable_mode")).unwrap();
         std::fs::write(exe_dir.0.join("wind_portable_mode"), b"stopped=0\n").unwrap();
         assert_eq!(
-            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), true, true),
+            default_user_dir_from(Some(&exe_dir.0), Some(&install_dir.0), Some(&local_dir.0), true, true),
             exe_dir.0.join("user")
         );
+    }
+
+    #[test]
+    fn has_core_dict_recognizes_yaml_and_binary_dicts() {
+        let dir = TempDirGuard::new("dict_yaml");
+        assert!(!has_core_dict(&dir.0));
+        std::fs::write(dir.0.join("tigress.dict.yaml"), b"# yaml\n").unwrap();
+        assert!(has_core_dict(&dir.0));
+        std::fs::remove_file(dir.0.join("tigress.dict.yaml")).unwrap();
+        std::fs::write(dir.0.join("tiger.dict.yaml"), b"# yaml\n").unwrap();
+        assert!(has_core_dict(&dir.0));
     }
 
     #[test]

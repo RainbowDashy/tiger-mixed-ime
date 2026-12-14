@@ -329,11 +329,8 @@ public:
     // 这里只存一份原样交给 CLangBarItemButton::GetTooltipString。
     //
     // 必须加锁：写在 IPC 读线程、读在 TSF 线程，std::wstring 不像 BOOL 那样读写原子。
-    void SetLangBarTooltip(const std::wstring& text)
-    {
-        std::lock_guard<std::mutex> lk(_langBarTooltipMutex);
-        _langBarTooltip = text;
-    }
+    // 文案变化时通过 PostRefreshTooltip() 通知 TSF 线程调用 OnUpdate(TF_LBI_TOOLTIP)。
+    void SetLangBarTooltip(const std::wstring& text);
     std::wstring GetLangBarTooltip() const
     {
         std::lock_guard<std::mutex> lk(_langBarTooltipMutex);

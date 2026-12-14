@@ -563,6 +563,57 @@ fn host_render_failed_routes_reason_to_handler() {
         42,
         "reason 应路由到 handler"
     );
+
+    // 截断载荷（<4 字节）仍应安全上报 reason=0 而不 panic。
+    let short_resp = dispatch_for_test(&dyn_handler, CMD_HOST_RENDER_FAILED, true, &[1, 2], ctx);
+    assert!(short_resp.is_none());
+    assert_eq!(handler.last_failed_reason.load(Ordering::SeqCst), 0);
+}
+
+/// Windows 上 HOST_RENDER_FAILED 必须同步从 HostRenderManager 清理该 conn_id，
+/// 使后续帧回退到本地 LayeredWindow 而非继续写死 SHM。
+#[cfg(windows)]
+#[test]
+fn host_render_failed_evicts_client_from_manager() {
+    let pid = std::process::id();
+    let mgr = HostRenderManager::new(&format!("_srv_fail_{pid}"), vec!["*".to_string()]);
+    let handler = Arc::new(RecordingHandler::default());
+    let dyn_handler: Arc<dyn MessageHandler> = handler.clone();
+    let ctx = ClientCtx { conn_id: 11, pid };
+
+    // 先完成 setup + focus，确保 active_target() 指向本连接。
+    let setup_resp = dispatch_command(
+        &dyn_handler,
+        CMD_HOST_RENDER_REQUEST,
+        false,
+        &[],
+        ctx,
+        Some(&mgr),
+    )
+    .expect("setup 应回响应");
+    let hdr_arr: [u8; IpcHeader::SIZE] = setup_resp[..IpcHeader::SIZE].try_into().unwrap();
+    let cmd = IpcHeader::from_bytes(&hdr_arr).command;
+    assert_eq!(cmd, CMD_HOST_RENDER_SETUP);
+    mgr.note_focus(ctx.conn_id, ctx.pid);
+    assert!(mgr.active_target().is_some());
+    assert_ne!(mgr.setup_seq_of(ctx.conn_id), 0);
+
+    // DLL 初始化失败后上报 CMD_HOST_RENDER_FAILED：必须立即清理该连接并记录 reason。
+    let fail_resp = dispatch_command(
+        &dyn_handler,
+        CMD_HOST_RENDER_FAILED,
+        true,
+        &7u32.to_le_bytes(),
+        ctx,
+        Some(&mgr),
+    );
+    assert!(fail_resp.is_none());
+    assert_eq!(handler.last_failed_reason.load(Ordering::SeqCst), 7);
+    assert_eq!(mgr.setup_seq_of(ctx.conn_id), 0);
+    assert!(
+        mgr.active_target().is_none(),
+        "失败后应回退到本地 LayeredWindow，active_target() 必须为 None"
+    );
 }
 
 #[test]

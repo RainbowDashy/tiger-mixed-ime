@@ -114,6 +114,10 @@ public:
     // 只发 OnUpdate(TF_LBI_ICON) 让系统重取图标，不碰状态字段：服务端换的是共享内存里的位图。
     void PostRefreshIcon();
 
+    // Thread-safe tooltip-refresh request from async reader thread (CONFIG_KEY_LANGBAR_TOOLTIP)。
+    // 在 TSF 线程发 OnUpdate(TF_LBI_TOOLTIP) 让语言栏立即拉取新悬停提示（即使状态字段未变，如密码框禁用）。
+    void PostRefreshTooltip();
+
     // Thread-safe「标题采集开关刚由关变开」通知（async reader 线程调用）。TSF 线程上让
     // TextService 在仍有焦点、且上一条 focus_gained 没带标题时补发一次（带类名与标题）。
     void PostTitleMatchResync();
@@ -150,6 +154,7 @@ private:
     static const UINT WM_PAIR_COMMIT;
     static const UINT WM_REFRESH_ICON;
     static const UINT WM_TITLE_MATCH_RESYNC;
+    static const UINT WM_REFRESH_TOOLTIP;
 
     // Packed status for message passing
     struct StatusUpdateData {

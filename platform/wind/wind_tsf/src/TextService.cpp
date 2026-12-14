@@ -4385,6 +4385,23 @@ void CTextService::SetTitleMatchEnabled(BOOL bEnabled)
         _pLangBarItemButton->PostTitleMatchResync();
 }
 
+void CTextService::SetLangBarTooltip(const std::wstring& text)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(_langBarTooltipMutex);
+        if (_langBarTooltip != text)
+        {
+            _langBarTooltip = text;
+            changed = true;
+        }
+    }
+    if (changed && _pLangBarItemButton != nullptr)
+    {
+        _pLangBarItemButton->PostRefreshTooltip();
+    }
+}
+
 void CTextService::ResyncFocusForTitleMatch()
 {
     // 判据见 WindowTitlePolicy.h ShouldResyncFocusOnSwitch。

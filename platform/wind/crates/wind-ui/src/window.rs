@@ -536,6 +536,12 @@ mod platform {
             if msg == crate::sys::WM_ENDSESSION && wparam.0 != 0 {
                 super::run_session_end_hook();
             }
+            // 优雅关闭（taskkill /IM 或安装器发 WM_CLOSE）：就地同步落盘并触发主循环退出，
+            // 避免落入 DefWindowProcW 只销毁单个浮层而服务继续悬挂。
+            if msg == crate::sys::WM_CLOSE {
+                super::run_session_end_hook();
+                return LRESULT(0);
+            }
             // 不抢焦点：点击浮层不激活窗口，目标应用保持前台
             if msg == WM_MOUSEACTIVATE {
                 return LRESULT(MA_NOACTIVATE as isize);

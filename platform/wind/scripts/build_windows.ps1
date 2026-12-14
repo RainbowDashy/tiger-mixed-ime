@@ -23,6 +23,10 @@
 .PARAMETER Dev
     Build WIND_DEV_VARIANT (separate CLSIDs, registry key, and _dev pipes).
 
+.PARAMETER AllowSse2
+    Build tiger-wind-service.exe targeting baseline x86-64 (SSE2) instead of
+    +avx2,+fma, and disable the Inno Setup AVX2 CPU preflight check (/DRequireAvx2=0).
+
 .PARAMETER IsccPath
     Optional explicit path to Inno Setup's ISCC.exe.
 #>
@@ -35,6 +39,7 @@ param(
     [switch]$SkipInstaller,
     [switch]$SkipPortable,
     [switch]$Dev,
+    [switch]$AllowSse2,
     [string]$IsccPath = ""
 )
 
@@ -118,9 +123,15 @@ function Find-Iscc {
     return $null
 }
 
-Write-Host "==> [1/6] Building tiger-wind-service.exe (release, +crt-static,+avx2,+fma)"
+$requireAvx2 = if ($AllowSse2) { 0 } else { 1 }
+$requiredFeatures = if ($AllowSse2) {
+    "-C target-feature=+crt-static -C target-cpu=x86-64"
+} else {
+    "-C target-feature=+crt-static,+avx2,+fma"
+}
+$featureDesc = if ($AllowSse2) { "+crt-static, target-cpu=x86-64 (SSE2)" } else { "+crt-static,+avx2,+fma" }
+Write-Host "==> [1/6] Building tiger-wind-service.exe (release, $featureDesc)"
 $prevRustFlags = $env:RUSTFLAGS
-$requiredFeatures = "-C target-feature=+crt-static,+avx2,+fma"
 if ([string]::IsNullOrWhiteSpace($prevRustFlags)) {
     $env:RUSTFLAGS = $requiredFeatures
 } elseif ($prevRustFlags -notmatch 'crt-static') {
@@ -217,7 +228,8 @@ Copy-Item -Path (Join-Path $WindDir "data\themes\*") -Destination $StageThemesDi
 
 Write-Host "==> [4/6] Compiling core.tigerdict and bundling data/models (tier=$ModelTier)"
 $RepoDataDir = Join-Path $RepoDir "data"
-$HasSourceTsvs = (Test-Path -LiteralPath (Join-Path $RepoDataDir "tiger.tsv") -PathType Leaf) -or
+$HasSourceTsvs = (Test-Path -LiteralPath (Join-Path $RepoDataDir "tigress.dict.yaml") -PathType Leaf) -or
+                 (Test-Path -LiteralPath (Join-Path $RepoDataDir "tiger.dict.yaml") -PathType Leaf) -or
                  (Test-Path -LiteralPath (Join-Path $RepoDataDir "zh_lm.tsv") -PathType Leaf)
 
 if ($HasSourceTsvs) {
@@ -303,7 +315,8 @@ if (-not $SkipInstaller -and -not $Dev) {
             "/DMyAppVersion=$Version",
             "/DStageDir=$StageDir",
             "/DOutDir=$DistDir",
-            "/DModelTier=$ModelTier"
+            "/DModelTier=$ModelTier",
+            "/DRequireAvx2=$requireAvx2"
         )
         if ($TsfX86Dll) {
             $isccArgs += "/DHasX86=1"

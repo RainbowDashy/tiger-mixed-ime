@@ -1,3 +1,4 @@
 // Tiger Mixed IME TSF Resource File
-// Modified 2026-12-14 for tiger-mixed-ime: remove deleted upstream wind_input.ico reference
-// (language bar icons are rendered dynamically via Local\TigerIME_IconShm_v1 and LoadingIcon.h).
+// Provides static icon index 0 (TEXTSERVICE_ICON_INDEX) for Windows Win+Space switcher and Settings.
+#define IDI_TEXTSERVICE 101
+IDI_TEXTSERVICE ICON "tiger_ime.ico"

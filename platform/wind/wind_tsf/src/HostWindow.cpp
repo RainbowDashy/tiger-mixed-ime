@@ -755,9 +755,11 @@ void CHostWindow::_RenderLoop()
             if (!_pSharedMem || !_hwnd)
                 continue;
 
-            // 帧头只读这一次：服务端随时会改写 SHM，下面的校验与拷贝全按这份拷贝。
+            // 帧头按 seqlock 完整快照（seq1 != 0 且首尾 sequence 一致），避免在检查 visible/forMe 前读到撕裂帧头。
             const uint8_t* shm = static_cast<const uint8_t*>(_pSharedMem);
-            const SharedRenderHeader hdr = wind::hostframe::CopyHeader<SharedRenderHeader>(shm);
+            SharedRenderHeader hdr{};
+            if (!wind::hostframe::TryCopyHeader(shm, hdr))
+                continue;
             const SharedRenderHeader* header = &hdr;
 
             // Validate magic

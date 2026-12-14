@@ -15,6 +15,12 @@
 #ifndef ModelTier
   #define ModelTier "10l"
 #endif
+#ifndef RequireAvx2
+  #define RequireAvx2 1
+#endif
+#ifndef DevSuffix
+  #define DevSuffix ""
+#endif
 
 #define MyAppName "虎码整句输入法 (Tiger Mixed IME)"
 #define MyAppShortName "TigerMixedIME"
@@ -38,8 +44,9 @@ Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
+SetupMutex=TigerMixedIMEWindSetupMutex{#DevSuffix}
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayName={#MyAppName}
@@ -70,9 +77,21 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "Launch Tiger Mixed IME service"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
+type
+  TFileTime = record
+    dwLowDateTime: DWORD;
+    dwHighDateTime: DWORD;
+  end;
+
 const
   MOVEFILE_DELAY_UNTIL_REBOOT = $4;
+  PF_AVX2_INSTRUCTIONS_AVAILABLE = 40;
+  WM_CLOSE = $0010;
   REG_KEY = '{#MyRegKey}';
+  CTRL_WND_CLASS = 'TigerWindServiceCtrl{#DevSuffix}';
+
+var
+  gGuardAcquired: Boolean;
 
 function MoveFileExW(lpExistingFileName: string; lpNewFileName: LongInt; dwFlags: DWORD): BOOL;
   external 'MoveFileExW@kernel32.dll stdcall';
@@ -80,26 +99,116 @@ function MoveFileExW(lpExistingFileName: string; lpNewFileName: LongInt; dwFlags
 function GetTickCount(): DWORD;
   external 'GetTickCount@kernel32.dll stdcall';
 
-procedure SetInstallerRunningGuard();
+function IsProcessorFeaturePresent(ProcessorFeature: DWORD): BOOL;
+  external 'IsProcessorFeaturePresent@kernel32.dll stdcall';
+
+function GetCurrentProcess(): THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+
+function GetCurrentProcessId(): DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+function GetProcessTimes(hProcess: THandle; var lpCreationTime, lpExitTime, lpKernelTime, lpUserTime: TFileTime): BOOL;
+  external 'GetProcessTimes@kernel32.dll stdcall';
+
+function InitializeSetup(): Boolean;
 begin
-  // Matches wind_tsf/src/IPCClient.cpp _InstallerGuardBlocks():
-  // InstallerRunning must be "1" (8-WCHAR buffer compatibility) in HKLM 64-bit view.
-  RegDeleteValue(HKLM64, REG_KEY, 'InstallerRunningOwner');
+  if IsArm64 then
+  begin
+    MsgBox(
+      'Tiger Mixed IME for Windows currently requires native x64 Windows.' + #13#10 + #13#10 +
+      'Windows on ARM64 requires native ARM64X TSF components and is not supported by this x64 installer.',
+      mbCriticalError,
+      MB_OK
+    );
+    Result := False;
+    Exit;
+  end;
+
+#if RequireAvx2 != 0
+  if not IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) then
+  begin
+    MsgBox(
+      'This Tiger Mixed IME package was built with AVX2 optimizations and requires a CPU with AVX2 support.' + #13#10 + #13#10 +
+      'Your processor does not report AVX2 support (PF_AVX2_INSTRUCTIONS_AVAILABLE). Please install an SSE2-compatible build (-AllowSse2) instead.',
+      mbCriticalError,
+      MB_OK
+    );
+    Result := False;
+    Exit;
+  end;
+#endif
+
+  Result := True;
+end;
+
+procedure SetInstallerRunningGuard();
+var
+  CreateFt, ExitFt, KernelFt, UserFt: TFileTime;
+  CreateTime64: Int64;
+  OwnerVal: string;
+begin
+  // Matches wind_tsf/src/IPCClient.cpp _InstallerGuardBlocks() and InstallerGuard.h ParseOwner():
+  // InstallerRunning must be "1" (8-WCHAR buffer compatibility) in HKLM 64-bit view,
+  // paired with InstallerRunningOwner = "<pid>|<createTimeFILETIME>" so an aborted installer
+  // never triggers a 10-minute service startup outage.
+  if GetProcessTimes(GetCurrentProcess(), CreateFt, ExitFt, KernelFt, UserFt) then
+  begin
+    CreateTime64 := (Int64(CreateFt.dwHighDateTime) shl 32) or (Int64(CreateFt.dwLowDateTime) and $FFFFFFFF);
+    OwnerVal := Format('%u|%s', [GetCurrentProcessId(), IntToStr(CreateTime64)]);
+    RegWriteStringValue(HKLM64, REG_KEY, 'InstallerRunningOwner', OwnerVal);
+  end
+  else
+  begin
+    RegDeleteValue(HKLM64, REG_KEY, 'InstallerRunningOwner');
+  end;
   RegWriteStringValue(HKLM64, REG_KEY, 'InstallerRunning', '1');
+  gGuardAcquired := True;
 end;
 
 procedure ClearInstallerRunningGuard();
 begin
+  if not gGuardAcquired then
+    Exit;
   RegDeleteValue(HKLM64, REG_KEY, 'InstallerRunning');
   RegDeleteValue(HKLM64, REG_KEY, 'InstallerRunningOwner');
+  gGuardAcquired := False;
 end;
 
 procedure StopRunningService();
 var
   ResultCode: Integer;
+  CtrlHwnd: HWND;
+  HadCtrlWnd: Boolean;
+  WaitMs: Integer;
 begin
+  // Signal graceful shutdown first so tiger-wind-service flushes SQLite WAL before exit.
+  CtrlHwnd := FindWindowByClassName(CTRL_WND_CLASS);
+  HadCtrlWnd := (CtrlHwnd <> 0);
+  if HadCtrlWnd then
+    PostMessage(CtrlHwnd, WM_CLOSE, 0, 0);
+
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  if HadCtrlWnd then
+  begin
+    WaitMs := 0;
+    while (WaitMs < 1500) and (FindWindowByClassName(CTRL_WND_CLASS) <> 0) do
+    begin
+      Sleep(100);
+      WaitMs := WaitMs + 100;
+    end;
+    // Allow main thread teardown and SQLite WAL close to finish cleanly.
+    Sleep(200);
+  end
+  else if ResultCode = 0 then
+  begin
+    Sleep(500);
+  end;
+
+  // Fallback force-kill in case an older or hung service instance did not exit.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
+  Sleep(200);
 end;
 
 // Rename-aside helper for in-use DLLs/EXEs so upgrades succeed without forcing running apps to exit.
@@ -160,20 +269,34 @@ var
   Dll64: string;
   Dll32: string;
   Regsvr32Wow64: string;
+  ExecOk: Boolean;
 begin
   Dll64 := AppDir + '\wind_tsf.dll';
   if FileExists(Dll64) then
   begin
-    Exec(ExpandConstant('{sys}\regsvr32.exe'), Format('/s "%s"', [Dll64]), AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Log(Format('regsvr32 x64 exit=%d', [ResultCode]));
+    ResultCode := -1;
+    ExecOk := Exec(ExpandConstant('{sys}\regsvr32.exe'), Format('/s "%s"', [Dll64]), AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log(Format('regsvr32 x64 ok=%d exit=%d', [Ord(ExecOk), ResultCode]));
+    if (not ExecOk) or (ResultCode <> 0) then
+    begin
+      SuppressibleMsgBox(
+        Format('Failed to register 64-bit TSF component "%s" (exit code %d).' + #13#10 +
+               'Tiger Mixed IME may not appear in the Windows input switcher until registered as Administrator.',
+               [Dll64, ResultCode]),
+        mbError,
+        MB_OK,
+        IDOK
+      );
+    end;
   end;
 
   Dll32 := AppDir + '\wind_tsf_x86.dll';
   Regsvr32Wow64 := ExpandConstant('{syswow64}\regsvr32.exe');
   if FileExists(Dll32) and FileExists(Regsvr32Wow64) then
   begin
-    Exec(Regsvr32Wow64, Format('/s "%s"', [Dll32]), AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Log(Format('regsvr32 x86 exit=%d', [ResultCode]));
+    ResultCode := -1;
+    ExecOk := Exec(Regsvr32Wow64, Format('/s "%s"', [Dll32]), AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log(Format('regsvr32 x86 ok=%d exit=%d', [Ord(ExecOk), ResultCode]));
   end;
 end;
 

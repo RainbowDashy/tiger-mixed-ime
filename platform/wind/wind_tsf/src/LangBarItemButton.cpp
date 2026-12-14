@@ -47,6 +47,7 @@ const UINT CLangBarItemButton::WM_REPLACE_BACKWARD = WM_USER + 106;
 const UINT CLangBarItemButton::WM_PAIR_COMMIT = WM_USER + 107;
 const UINT CLangBarItemButton::WM_REFRESH_ICON = WM_USER + 108;
 const UINT CLangBarItemButton::WM_TITLE_MATCH_RESYNC = WM_USER + 109;
+const UINT CLangBarItemButton::WM_REFRESH_TOOLTIP = WM_USER + 110;
 
 static const UINT_PTR TIMER_ID_CARET_RETRY    = 0xC401;
 static const UINT_PTR TIMER_ID_SERVICE_READY  = 0xC402;
@@ -745,6 +746,20 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         }
         return 0;
     }
+    else if (msg == WM_REFRESH_TOOLTIP)
+    {
+        MSG discarded;
+        while (PeekMessageW(&discarded, hwnd, WM_REFRESH_TOOLTIP, WM_REFRESH_TOOLTIP, PM_REMOVE))
+        {
+        }
+
+        CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (pThis != nullptr && pThis->_pLangBarItemSink != nullptr)
+        {
+            pThis->_pLangBarItemSink->OnUpdate(TF_LBI_TOOLTIP);
+        }
+        return 0;
+    }
     else if (msg == WM_TIMER)
     {
         if (wParam == TIMER_ID_FOCUS_RECOVERY)
@@ -1206,6 +1221,16 @@ void CLangBarItemButton::PostTitleMatchResync()
     }
     if (!PostMessageW(_hMsgWnd, WM_TITLE_MATCH_RESYNC, 0, 0))
         WIND_LOG_WARN(L"PostTitleMatchResync: PostMessage failed\n");
+}
+
+void CLangBarItemButton::PostRefreshTooltip()
+{
+    if (_hMsgWnd == NULL)
+    {
+        return;
+    }
+    if (!PostMessageW(_hMsgWnd, WM_REFRESH_TOOLTIP, 0, 0))
+        WIND_LOG_WARN(L"PostRefreshTooltip: PostMessage failed\n");
 }
 
 void CLangBarItemButton::_RunServiceReadySync(HWND hwnd)

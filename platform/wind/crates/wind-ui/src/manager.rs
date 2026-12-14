@@ -43,7 +43,7 @@ pub struct UiManager {
     cmd_tx: mpsc::Sender<UiCommand>,
     waker: crate::wake::UiWaker,
     event_rx: Option<mpsc::Receiver<UiEvent>>,
-    _thread: std::thread::JoinHandle<()>,
+    _thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UiManager {
@@ -63,7 +63,7 @@ impl UiManager {
             cmd_tx: tx,
             waker,
             event_rx: Some(ev_rx),
-            _thread: thread,
+            _thread: Some(thread),
         })
     }
 
@@ -1296,6 +1296,10 @@ impl UiManager {
 impl Drop for UiManager {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(UiCommand::Shutdown);
+        self.waker.wake();
+        if let Some(thread) = self._thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

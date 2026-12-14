@@ -23,6 +23,10 @@ mod imp {
     };
     // WM_MOUSELEAVE 不在 WindowsAndMessaging 模块内，直接以字面量定义（与 Win32 一致）。
     pub const WM_MOUSELEAVE: u32 = 0x02A3;
+    /// 优雅关闭窗口请求（`taskkill /IM` 或安装器发来的 `WM_CLOSE`）。
+    pub const WM_CLOSE: u32 = 0x0010;
+    /// 会话结束询问（返回 1 允许继续关机/注销）。
+    pub const WM_QUERYENDSESSION: u32 = 0x0011;
     /// 会话结束（注销 / 关机）。
     pub const WM_ENDSESSION: u32 = 0x0016;
 }
@@ -97,6 +101,8 @@ mod imp {
     pub const WM_SETCURSOR: u32 = 0x0020;
     pub const WM_MOUSELEAVE: u32 = 0x02A3;
     pub const WM_TIMER: u32 = 0x0113;
+    pub const WM_CLOSE: u32 = 0x0010;
+    pub const WM_QUERYENDSESSION: u32 = 0x0011;
     pub const WM_ENDSESSION: u32 = 0x0016;
 
     // ---- 光标/窗口 API（mock：无副作用）----
