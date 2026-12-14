@@ -44,8 +44,12 @@ OutputBaseFilename={#OutputBaseName}
 #else
 OutputBaseFilename=TigerMixedIME-Wind-{#MyAppVersion}-{#ModelTier}-setup
 #endif
-Compression=lzma2/normal
+; 64 MB dictionary (65536 KB) keeps 32-bit ISCC.exe peak VM around ~700 MB so
+; lzma2/ultra64 never hits out-of-memory on Windows runners (unlike 128 MB).
+Compression=lzma2/ultra64
 SolidCompression=yes
+LZMADictionarySize=65536
+LZMANumBlockThreads=2
 WizardStyle=modern
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64

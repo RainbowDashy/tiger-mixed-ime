@@ -259,12 +259,8 @@ if ($HasSourceTsvs) {
     throw "Neither source TSVs nor $RepoDataDir\core.tigerdict found."
 }
 
-foreach ($companion in @("pinyin_lookup.tsv", "tiger_roots.tsv", "quick_symbols.tsv")) {
-    $src = Join-Path $RepoDataDir $companion
-    if (Test-Path -LiteralPath $src -PathType Leaf) {
-        Copy-Item -LiteralPath $src -Destination (Join-Path $StageDataDir $companion) -Force
-    }
-}
+# Companion tables (pinyin_lookup.tsv, tiger_roots.tsv, quick_symbols.tsv) are embedded
+# directly in core.tigerdict v5, so only opt-in domain packs need separate staging.
 $PacksSrc = Join-Path $RepoDataDir "packs"
 if (Test-Path -LiteralPath $PacksSrc -PathType Container) {
     Copy-Item -LiteralPath $PacksSrc -Destination (Join-Path $StageDataDir "packs") -Recurse -Force
@@ -347,7 +343,15 @@ if (-not $SkipPortable) {
     if (Test-Path -LiteralPath $ZipPath) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
-    Compress-Archive -Path (Join-Path $PortableStage "*") -DestinationPath $ZipPath -Force
+    $sevenZip = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+    if (-not $sevenZip) {
+        $sevenZip = Get-Command "7z" -ErrorAction SilentlyContinue
+    }
+    if ($sevenZip) {
+        Invoke-Checked -Exe $sevenZip.Source -Arguments @("a", "-tzip", "-mx=9", $ZipPath, (Join-Path $PortableStage "*"))
+    } else {
+        Compress-Archive -Path (Join-Path $PortableStage "*") -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+    }
     Remove-Item -LiteralPath $PortableStage -Recurse -Force
     Write-Host "    Portable archive ready: $ZipPath"
 } else {

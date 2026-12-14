@@ -130,6 +130,22 @@ target_compile_options(${TSF_TARGET_NAME} PRIVATE
              # 签名由接口定义, 用不到的参数是常态而非漏用。全仓 23 处已逐一核对确认。
 )
 
+# Minimize Release DLL footprint for per-process TSF injection (/O1 + COMDAT folding + LTCG).
+# Scoped strictly to ${TSF_TARGET_NAME} so unit test targets are unaffected by /GL.
+if(MSVC)
+    target_compile_options(${TSF_TARGET_NAME} PRIVATE
+        $<$<CONFIG:Release>:/O1>
+        $<$<CONFIG:Release>:/Gy>
+        $<$<CONFIG:Release>:/Gw>
+        $<$<CONFIG:Release>:/GL>
+    )
+    target_link_options(${TSF_TARGET_NAME} PRIVATE
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
+        $<$<CONFIG:Release>:/LTCG>
+    )
+endif()
+
 # 从模板生成模块定义文件（LIBRARY 名称随 TSF_TARGET_NAME 变化）
 configure_file(
     ${CMAKE_SOURCE_DIR}/wind_tsf.def.in

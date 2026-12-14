@@ -34,6 +34,9 @@ mkdir -p \
 cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/TigerMixedIME"
 cp "$SERVICE_BIN" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
 chmod +x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+# Strip local symbol tables before codesign (swift build -c release retains ~467 KB of local symbols).
+strip -x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME"
+strip -x "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
 
 cp "$RES_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -n "${APP_VERSION:-}" ]]; then
@@ -53,7 +56,7 @@ cp -R "$WIND_DIR/data/themes/"* "$APP_BUNDLE/Contents/Resources/themes/"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
 # Bundle fresh core.tigerdict (compile from source TSVs when present so stale prebuilt caches
-# never ship) + companion TSVs + opt-in domain packs.
+# never ship; core.tigerdict v5 embeds tiger_roots/pinyin_lookup/quick_symbols directly) + opt-in packs.
 DATA_DST="$APP_BUNDLE/Contents/Resources/data"
 if [[ -f "$REPO_DIR/data/tigress.dict.yaml" || -f "$REPO_DIR/data/tiger.dict.yaml" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
   echo "    Compiling fresh core.tigerdict via tiger-cli dict-compile"
@@ -67,11 +70,6 @@ else
   exit 1
 fi
 
-for companion in pinyin_lookup.tsv tiger_roots.tsv quick_symbols.tsv; do
-  if [[ -f "$REPO_DIR/data/$companion" ]]; then
-    cp "$REPO_DIR/data/$companion" "$DATA_DST/"
-  fi
-done
 if [[ -d "$REPO_DIR/data/packs" ]]; then
   cp -R "$REPO_DIR/data/packs" "$DATA_DST/"
 fi

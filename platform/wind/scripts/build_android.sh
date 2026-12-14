@@ -88,6 +88,19 @@ else
   echo "[wind-android] Building libwind_android.so via cargo-ndk (${ABIS}, 16 KB page alignment)..."
   cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
     build --release --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
+
+  # Strip any leftover non-dynamic symbols (preserves exported UniFFI/JNI .dynsym).
+  LLVM_STRIP=""
+  if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    LLVM_STRIP="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$LLVM_STRIP" ] && [ -x "$LLVM_STRIP" ]; then
+    for abi in "${ABI_LIST[@]}"; do
+      trimmed="$(echo "$abi" | xargs)"
+      so_path="$JNI_LIBS_DIR/$trimmed/libwind_android.so"
+      [ -f "$so_path" ] && "$LLVM_STRIP" --strip-unneeded "$so_path" || true
+    done
+  fi
 fi
 
 # Remove stale ABI directories not in TIGER_ANDROID_ABIS so AGP only packages requested ABIs.
@@ -121,20 +134,25 @@ esac
 cargo run --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --features cli --bin uniffi-bindgen -- \
   generate --library "$HOST_LIB" --language kotlin --out-dir "$KOTLIN_OUT_DIR"
 
-# ── 3. Compile core.tigerdict, copy companion TSVs + packs, and stage tier models ──
+# ── 3. Compile core.tigerdict (v5 embeds companion TSVs), copy packs, and stage tier models ──
 
 if [ ! -s "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/tigress.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/tigress_ci.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/en_lexicon.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/zh_lm.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ]; then
+   [ "$DATA_DIR/zh_lm.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+   [ "$DATA_DIR/tiger_roots.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+   [ "$DATA_DIR/quick_symbols.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+   [ "$DATA_DIR/pinyin_lookup.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ]; then
   echo "[wind-android] Compiling core.tigerdict..."
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \
     dict-compile --data-dir "$DATA_DIR" --out "$ENGINE_ASSETS_DIR/core.tigerdict"
 fi
 
-cp "$DATA_DIR/tiger_roots.tsv" "$DATA_DIR/quick_symbols.tsv" "$DATA_DIR/pinyin_lookup.tsv" "$ENGINE_ASSETS_DIR/"
+# Companion tables (tiger_roots.tsv, quick_symbols.tsv, pinyin_lookup.tsv) are embedded
+# directly in core.tigerdict v5; prune any stale loose copies from prior builds.
+rm -f "$ENGINE_ASSETS_DIR/tiger_roots.tsv" "$ENGINE_ASSETS_DIR/quick_symbols.tsv" "$ENGINE_ASSETS_DIR/pinyin_lookup.tsv"
 rm -rf "$ENGINE_ASSETS_DIR/packs"
 [ -d "$DATA_DIR/packs" ] && cp -R "$DATA_DIR/packs" "$ENGINE_ASSETS_DIR/packs"
 

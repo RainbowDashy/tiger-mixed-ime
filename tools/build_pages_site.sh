@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build a static Cloudflare Pages (`*.pages.dev`) bundle in `pages-dist/`
 # running the full Rust engine in WebAssembly (Web Worker) with:
-#   - Compiled TGRDCT01 v4 core dictionary + 3-gram (`core.tigerdict`, ~9.2 MiB)
+#   - Compiled TGRDCT01 v5 core dictionary + 3-gram + embedded companion tables (`core.tigerdict`)
 #   - Compact 5-gram (`TGRLM06` `tgrlm06-21m`/`25m`/`max` -> `TGRLM05` `trie25m` -> `TGRLM04` `trie35m`, split into <=19 MiB chunks)
 #   - Compact Stage-2 reranker (`TGRNN03` `10l`/`12l` -> `TGRNN02` `8l-v3`/`10l`/`8l` -> `TGRNN01` `6l`/`4l`, split into <=19 MiB chunks)
 #
@@ -13,6 +13,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/pages-dist}"
 DATA_DIR="$ROOT_DIR/data"
 WASM_BINDGEN_VER="0.2.130"
+BINARYEN_VER="version_133"
 HF_BASE_URL="${TIGER_HF_BASE_URL:-https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main}"
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -66,6 +67,44 @@ ensure_wasm_bindgen() {
   rm -rf "$tmpdir"
 }
 ensure_wasm_bindgen
+
+# 2b. Ensure Binaryen wasm-opt for post-bindgen -Oz size optimization (non-fatal fallback)
+ensure_wasm_opt() {
+  if command -v wasm-opt >/dev/null 2>&1; then
+    return 0
+  fi
+  local os arch target
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  if [ "$os" = "Linux" ] && [ "$arch" = "x86_64" ]; then
+    target="x86_64-linux"
+  elif [ "$os" = "Linux" ] && { [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; }; then
+    target="aarch64-linux"
+  elif [ "$os" = "Darwin" ] && [ "$arch" = "arm64" ]; then
+    target="arm64-macos"
+  elif [ "$os" = "Darwin" ] && [ "$arch" = "x86_64" ]; then
+    target="x86_64-macos"
+  else
+    echo "[pages] WARNING: No prebuilt Binaryen wasm-opt for ${os}/${arch}; skipping wasm-opt download." >&2
+    return 0
+  fi
+  echo "[pages] Downloading Binaryen ${BINARYEN_VER} (wasm-opt)..."
+  mkdir -p "$HOME/.local/bin"
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  if curl -fsSL --connect-timeout 10 --retry 2 \
+      "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/binaryen-${BINARYEN_VER}-${target}.tar.gz" \
+      | tar -xz -C "$tmpdir" --strip-components=1; then
+    rm -rf "$HOME/.local/binaryen"
+    mv "$tmpdir" "$HOME/.local/binaryen"
+    ln -sf "$HOME/.local/binaryen/bin/wasm-opt" "$HOME/.local/bin/wasm-opt"
+    chmod +x "$HOME/.local/binaryen/bin/wasm-opt"
+  else
+    echo "[pages] WARNING: Failed to download Binaryen wasm-opt; continuing without wasm-opt -Oz." >&2
+    rm -rf "$tmpdir"
+  fi
+}
+ensure_wasm_opt
 
 # 3. Resolve compact 5-gram (TGRLM06 -> TGRLM05 -> TGRLM04) and neural (TGRNN03 -> TGRNN02 -> TGRNN01) models in data/
 try_download_model() {
@@ -145,11 +184,13 @@ TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
   cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \
   dict-compile --data-dir "$DATA_DIR" --out "$OUT_DIR/assets/core.tigerdict"
 
-# 6. Build WASM module with SIMD128 + thin LTO enabled and emit web bindings
-echo "[pages] Building tiger-wasm (wasm32-unknown-unknown, +simd128, thin LTO)..."
+# 6. Build WASM module with SIMD128 + fat LTO + abort/strip enabled, emit bindings, and run wasm-opt -Oz
+echo "[pages] Building tiger-wasm (wasm32-unknown-unknown, +simd128, fat LTO, panic=abort, strip)..."
 RUSTFLAGS="-C target-feature=+simd128" \
-  CARGO_PROFILE_RELEASE_LTO=thin \
+  CARGO_PROFILE_RELEASE_LTO=true \
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  CARGO_PROFILE_RELEASE_PANIC=abort \
+  CARGO_PROFILE_RELEASE_STRIP=true \
   cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown -p tiger-wasm
 
@@ -157,10 +198,31 @@ wasm-bindgen --target web --no-typescript \
   --out-dir "$OUT_DIR/pkg" \
   "$ROOT_DIR/target/wasm32-unknown-unknown/release/tiger_wasm.wasm"
 
-# 7. Copy companion TSVs, demo scenarios, Web Worker, Cloudflare _headers, and inject WASM meta into index.html
-cp "$DATA_DIR/tiger_roots.tsv" "$OUT_DIR/assets/"
-cp "$DATA_DIR/quick_symbols.tsv" "$OUT_DIR/assets/"
-cp "$DATA_DIR/pinyin_lookup.tsv" "$OUT_DIR/assets/"
+if command -v wasm-opt >/dev/null 2>&1; then
+  WASM_BG="$OUT_DIR/pkg/tiger_wasm_bg.wasm"
+  WASM_BEFORE="$(wc -c < "$WASM_BG" | tr -d ' ')"
+  echo "[pages] Optimizing tiger_wasm_bg.wasm with wasm-opt -Oz..."
+  if wasm-opt -Oz \
+      --enable-simd \
+      --enable-bulk-memory \
+      --enable-mutable-globals \
+      --enable-nontrapping-float-to-int \
+      --enable-sign-ext \
+      --enable-reference-types \
+      --enable-multivalue \
+      -o "${WASM_BG}.opt" \
+      "$WASM_BG"; then
+    mv "${WASM_BG}.opt" "$WASM_BG"
+    WASM_AFTER="$(wc -c < "$WASM_BG" | tr -d ' ')"
+    echo "[pages] wasm-opt -Oz: ${WASM_BEFORE} B -> ${WASM_AFTER} B"
+  else
+    echo "[pages] WARNING: wasm-opt -Oz failed; keeping unoptimized tiger_wasm_bg.wasm." >&2
+    rm -f "${WASM_BG}.opt"
+  fi
+fi
+
+# 7. Copy demo scenarios, opt-in packs, Web Worker, Cloudflare _headers, and inject WASM meta into index.html
+# (tiger_roots.tsv, quick_symbols.tsv, and pinyin_lookup.tsv are embedded inside core.tigerdict v5.)
 cp "$DATA_DIR/demo_sentences.json" "$OUT_DIR/assets/"
 if [ -d "$DATA_DIR/packs/developer" ]; then
   mkdir -p "$OUT_DIR/assets/packs/developer"
@@ -238,11 +300,8 @@ def split_model(filename: str, label: str):
 fg_manifest = split_model(fg_file, fg_label)
 nn_manifest = split_model(nn_file, nn_label)
 
-# 4. Compute per-asset SHAs and overall bundle revision across all WASM + dict + TSV + pack + model assets
+# 4. Compute per-asset SHAs and overall bundle revision across all WASM + dict + pack + model assets
 asset_rel_paths = [
-    "tiger_roots.tsv",
-    "quick_symbols.tsv",
-    "pinyin_lookup.tsv",
     "demo_sentences.json",
     "packs/developer/manifest.json",
     "packs/developer/en.tsv",

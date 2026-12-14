@@ -88,15 +88,25 @@ android {
         }
     }
 
-    // Android 15+ 16 KB page-size compatibility & zero-copy mmap-ready asset staging.
+    // Android 15+ 16 KB page-size compatibility (uncompressed 16 KB-aligned JNI libs)
+    // and stripped debug/build metadata. Engine assets are extracted by AssetsInstaller
+    // on first launch via assets.open(), so letting AAPT2 Deflate-compress them inside
+    // the APK shrinks downloads by ~18-25 MB without affecting runtime mmap or alignment.
     packaging {
         jniLibs {
             useLegacyPackaging = false
         }
+        resources {
+            excludes += setOf(
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "META-INF/*.version",
+            )
+        }
     }
 
     androidResources {
-        noCompress += listOf("tigerdict", "bin", "tgrnn", "tsv")
+        localeFilters += listOf("zh", "zh-rCN", "zh-rHK", "zh-rTW", "en")
     }
 
     compileOptions {

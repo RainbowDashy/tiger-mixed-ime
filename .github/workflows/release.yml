@@ -415,7 +415,14 @@ jobs:
             }
 
             if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-            Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+            $sevenZip = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+            if (-not $sevenZip) { $sevenZip = Get-Command "7z" -ErrorAction SilentlyContinue }
+            if ($sevenZip) {
+              & $sevenZip.Source a -tzip -mx=9 "$zipPath" "$portableStage\*"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+            }
             Remove-Item -Recurse -Force $portableStage
             Remove-Item -Recurse -Force $tierStage
           }
@@ -775,7 +782,7 @@ jobs:
 
             ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64-${tier}.zip"
             rm -f "$ZIP_PATH"
-            ditto -c -k --sequesterRsrc "$zip_stage" "$ZIP_PATH"
+            ditto --zlibCompressionLevel 9 -c -k --sequesterRsrc "$zip_stage" "$ZIP_PATH"
             rm -rf "$zip_stage"
 
             verify_dir="$(mktemp -d)"
