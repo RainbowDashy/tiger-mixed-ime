@@ -20,7 +20,7 @@
 3. 整句冻结窗、五阶 LM、BPE 神经重排与可抢占异步引擎：
    - 整句留在预编辑区按空格一次性上屏，默认 8 键冻结窗（2 码模式 12 键）锁定稳定前文防跳动，自动插入中英边界半角空格，并内置 96 字滚动上下文缓存提升跨句专名连贯性。
    - 支持 `TGRLM06` 零头部 `G_2` 秩位打包紧凑五阶前缀树（`21.55 MiB` `tgrlm06-21m` / `26.88 MiB` `TGRLM06-Max` `tgrlm06-max`，`100%` 二阶闭环早退 + `ArenaNode` 提升式 `resolve_ctx`，兼容 `TGRLM05` `trie25m`/`trie48m`/`trie98m` 与 `TGRLM04`）与 `TGRNN03` 硬件分块多架构 SIMD BPE 神经重排模型（紧凑默认挂载 `Tiger-Qwen3-TGRNN03-10L` `22.66 MiB` `10L-512` `24K` BPE，高容量天花板 `Tiger-Qwen3-TGRNN03-20L` `145.10 MiB` `20L-1024` `32K` BPE，以及可选 `12L-640` `~35.2 MiB`；`272 B` `Tile4x128` 统一 `sdot.4s`/`vpmaddwd`/`simd128` 微核 + `WHT-128` 离群旋转 + 四工况 5 折 CV 校准 `Exact-Z` + 跨键位因果 KV 缓存复用；同时兼容 `TGRNN02` 与 `TGRNN01`），配合 `TGRDCT01` v4 量化零拷贝核心词典（`core.tigerdict` `9.19 MiB`）。当模型文件存在于 `data/` 时自动挂载，也可用 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` 切换。
-   - 内置 `AsyncEngineHost` 两阶段可抢占异步运行时（Rust `process_key_fast`/`poll_refined`、IPC `ProcessKeyFast`/`PollRefined`、HTTP `/api/key_fast` & `/api/poll_refined`、C FFI `tiger_process_key_fast_json`/`tiger_poll_refined_json`）：预编辑击键立即返回一阶段候选并在后台最新覆盖精排，空格与选词上屏同步执行完整二阶段重排（`100%` 上屏精度一致），交互击键 `fast_p99` 低至 `0.132 ms`（`TGRLM06-Max + TGRNN03-10L`）/ `0.133 ms`（`TGRLM06-Max + TGRNN03-20L`）。
+   - 内置 `AsyncEngineHost` 两阶段可抢占异步运行时（Rust `process_key_fast`/`poll_refined`、HTTP `/api/key_fast` & `/api/poll_refined`、`platform/wind` 异步推送回调）：预编辑击键立即返回一阶段候选并在后台最新覆盖精排，空格与选词上屏同步执行完整二阶段重排（`100%` 上屏精度一致），交互击键 `fast_p99` 低至 `0.132 ms`（`TGRLM06-Max + TGRNN03-10L`）/ `0.133 ms`（`TGRLM06-Max + TGRNN03-20L`）。
 4. 本地 `SQLite (WAL)` 个人习惯自学习、扩展领域词库与配套工具链（`crates/tiger-store`）：
    - 内存 `RwLock` 热缓存（`< 100 ns`）+ `SQLite WAL` 持久化，按上屏句数逻辑时钟（`commit_tick` EMA，`habit_half_life_ticks` 默认 `10_000`）衰减、零被动强化（仅记录显式选重、`;` 锁词与纠偏）、保护单字肌肉记忆，并支持上屏后按 `⌫` 降权纠偏、按词遗忘（`POST /api/habits/forget` / `tiger-cli habits forget <query>`）及 `.tigersync` v2 跨设备同步。
    - 领域扩展词库位于 `data/packs/`（如 `data/packs/developer/` 技术中英词表），默认按需开启，支持在设置页、`GET /api/packs` & `POST /api/packs/toggle`、`tiger-cli packs` 以及 `sentence-bench --pack developer` 中热切换与评测。
@@ -35,12 +35,10 @@ tiger-mixed-ime/
 │   ├── tiger-mmap/     # 隔离式只读 mmap 缓冲抽象（使上层核心 crate 全程保持 #![forbid(unsafe_code)]）
 │   ├── tiger-store/    # SQLite (WAL) 自学习库、拼音拆根反查、智能标点、快符短语引擎
 │   ├── tiger-core/     # 虎码分层字典 (TGRDCT01 v4)、TGRLM06/05/04/TCSKNM03 五阶与 TGRNN03/02/01 神经重排、束搜索、状态机与 AsyncEngineHost
-│   ├── tiger-ipc/      # 面向跨平台输入法外壳的 JSON IPC 协议与传输层（含 ProcessKeyFast / PollRefined）
-│   ├── tiger-ffi/      # 面向 Windows TSF / macOS IMK / Linux Fcitx5 / Android JNI 的 C ABI 封装（include/tiger_ffi.h）
-│   ├── tiger-server/   # 后台守护进程（tiger-mixed-ime-daemon）与开发调参沙盒（tiger-sandbox）
+│   ├── tiger-server/   # 本地可视化开发调参沙盒（tiger-sandbox）与静态前端资源
 │   ├── tiger-cli/      # 命令行配置、自学习词条管理（habits forget）与领域扩展包（packs）控制工具
 │   └── tiger-wasm/     # 纯安全 Rust WebAssembly (SIMD128) 浏览器端运行时，支持五阶与神经重排分片热挂载
-├── platform/           # 原生输入法外壳（windows/ TSF、macos/ InputMethodKit、linux/ Fcitx5、android/ JNI+IME）
+├── platform/wind/      # 跨平台 WindInput 前端外壳（wind_macos/ IMK、wind_tsf/ Windows TSF、wind_linux/ Fcitx5、wind_android/ UniFFI+Miuix）
 ├── web/                # Cloudflare Pages 纯静态 WASM 演示站 Web Worker 与响应头配置
 ├── data/               # 虎码词表、英文主流词库、三阶/词凝聚度基线、领域扩展包（packs/developer/）、拆根、拼音反查与快符表
 ├── benchmarks/         # 内置中英混输评测套件（sentences_suite.tsv）与外部评测语料拉取目录

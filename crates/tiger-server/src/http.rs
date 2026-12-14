@@ -392,9 +392,6 @@ pub struct CommonServerArgs {
     pub port: u16,
     pub data_dir: Option<PathBuf>,
     pub user_dir: Option<PathBuf>,
-    pub ipc_endpoint: Option<String>,
-    pub no_ipc: bool,
-    pub no_http: bool,
     pub allowed_origins: Vec<String>,
 }
 
@@ -415,14 +412,11 @@ impl CommonServerArgs {
             port,
             data_dir: env_path("TIGER_DATA_DIR"),
             user_dir: env_path("TIGER_USER_DATA_DIR"),
-            ipc_endpoint: None,
-            no_ipc: false,
-            no_http: false,
             allowed_origins,
         })
     }
 
-    pub fn consume_arg(&mut self, args: &[String], i: &mut usize, allow_no_http: bool) -> Result<bool, String> {
+    pub fn consume_arg(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
         if let Some(v) = take_flag_val(args, i, "--port", Some("-p"))? {
             self.port = v.parse::<u16>().map_err(|_| format!("Invalid port value: {v}"))?;
         } else if let Some(v) = take_flag_val(args, i, "--host", None)? {
@@ -431,14 +425,8 @@ impl CommonServerArgs {
             self.data_dir = Some(PathBuf::from(v));
         } else if let Some(v) = take_flag_val(args, i, "--user-dir", None)? {
             self.user_dir = Some(PathBuf::from(v));
-        } else if let Some(v) = take_flag_val(args, i, "--ipc", None)? {
-            self.ipc_endpoint = Some(v);
         } else if let Some(v) = take_flag_val(args, i, "--allow-origin", None)? {
             self.allowed_origins.extend(v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-        } else if args[*i] == "--no-ipc" {
-            self.no_ipc = true;
-        } else if allow_no_http && args[*i] == "--no-http" {
-            self.no_http = true;
         } else {
             return Ok(false);
         }

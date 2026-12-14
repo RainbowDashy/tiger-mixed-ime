@@ -3,17 +3,14 @@ resolver = "2"
 members = [
     "crates/tiger-types",
     "crates/tiger-mmap",
-    "crates/tiger-ipc",
     "crates/tiger-store",
     "crates/tiger-core",
-    "crates/tiger-ffi",
     "crates/tiger-server",
     "crates/tiger-cli",
     "crates/tiger-wasm",
 ]
 exclude = [
     "platform/wind",
-    "platform/windows",
 ]
 
 [workspace.package]
@@ -26,6 +23,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tiger-types = { path = "crates/tiger-types" }
 tiger-mmap = { path = "crates/tiger-mmap" }
-tiger-ipc = { path = "crates/tiger-ipc" }
 tiger-store = { path = "crates/tiger-store" }
 tiger-core = { path = "crates/tiger-core" }

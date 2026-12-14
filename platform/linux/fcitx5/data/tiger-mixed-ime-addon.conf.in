@@ -1,9 +1,0 @@
-[Addon]
-Name=tiger-mixed-ime
-Comment=tiger-mixed-ime dual-track Chinese/English IME backed by tiger-mixed-ime-daemon
-Category=InputMethod
-Library=tiger-mixed-ime
-Type=SharedLibrary
-Version=@PROJECT_VERSION@
-OnDemand=True
-Configurable=False

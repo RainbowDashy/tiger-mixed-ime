@@ -13,7 +13,7 @@ use tiger_server::http::{
     serve_http_loop, take_flag_val, validate_request_security, CommonServerArgs, HttpRequest,
     HttpResponse, SecurityPolicy,
 };
-use tiger_server::{ipc_server, routes};
+use tiger_server::routes;
 use tiger_types::{
     map_sequence_char, BatchKeysRequest, BatchKeysResponse, InitResponse, KeyAction, LookupRequest,
     LookupResponse, PollRefinedRequest, PollRefinedResponse, ResetRequest,
@@ -68,10 +68,10 @@ fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--help" || args[i] == "-h" {
-            println!("Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--ipc <endpoint>] [--no-ipc] [--allow-origin <origin>]");
+            println!("Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--allow-origin <origin>]");
             std::process::exit(0);
         }
-        if !common.consume_arg(&args, &mut i, false)? {
+        if !common.consume_arg(&args, &mut i)? {
             if let Some(v) = take_flag_val(&args, &mut i, "--fivegram", None)? {
                 fivegram_path = Some(PathBuf::from(v));
                 no_fivegram = false;
@@ -293,13 +293,6 @@ fn main() {
     });
 
     let sandbox_session_id = host.create_session_default();
-    let _ipc_handle = ipc_server::start_optional_ipc(
-        "tiger-sandbox",
-        cli.common.no_ipc,
-        cli.common.ipc_endpoint,
-        false,
-        Arc::clone(&host),
-    );
 
     let state = Arc::new(AppState {
         host,

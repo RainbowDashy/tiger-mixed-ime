@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">虎码混输</string>
-    <string name="ime_name">虎码混输</string>
-    <string name="subtype_tiger_mixed">中文 / 英文</string>
-    <string name="engine_settings_title">输入与词库</string>
-</resources>

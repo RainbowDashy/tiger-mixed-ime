@@ -1,7 +1,0 @@
-[InputMethod]
-Name=tiger-mixed-ime
-Icon=fcitx-tiger-mixed-ime
-Label=虎
-LangCode=zh_CN
-Addon=tiger-mixed-ime
-Configurable=False

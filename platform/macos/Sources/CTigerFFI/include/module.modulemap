@@ -1,4 +1,0 @@
-module CTigerFFI {
-    header "tiger_ffi.h"
-    export *
-}
