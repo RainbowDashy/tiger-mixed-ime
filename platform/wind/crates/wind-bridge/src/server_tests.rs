@@ -51,6 +51,7 @@ use wind_ipc::protocol::{
 #[cfg(windows)]
 use wind_ipc::protocol::{
     CMD_CANDIDATE_SCROLL, CMD_HOST_RENDER_REQUEST, CMD_HOST_RENDER_SETUP, CMD_KEY_EVENT,
+    HOST_WINDOW_KIND_COUNT,
 };
 
 /// 面板指针事件 (kind, event, button, x, y)。
@@ -401,7 +402,7 @@ fn key_event_notes_focus_for_host_render() {
     assert_eq!(target.instance_id, 7, "active 实例应为键事件来源连接");
 }
 
-/// 命中白名单（`*`）的连接请求应回 HostRenderSetup（含 instanceId + 三 kind 条目）。
+/// 命中白名单（`*`）的连接请求应回 HostRenderSetup（含 instanceId + 全 kind 条目）。
 #[cfg(windows)]
 #[test]
 fn host_render_request_returns_setup_payload() {
@@ -433,8 +434,8 @@ fn host_render_request_returns_setup_payload() {
     );
     assert_eq!(
         u32::from_le_bytes(p[4..8].try_into().unwrap()),
-        3,
-        "应含三 kind 条目"
+        HOST_WINDOW_KIND_COUNT as u32,
+        "应含 HOST_WINDOW_KIND_COUNT 个 kind 条目"
     );
 }
 
