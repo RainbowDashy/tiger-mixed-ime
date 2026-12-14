@@ -13,7 +13,7 @@ import PackageDescription
 
 let package = Package(
     name: "WindInput",
-    platforms: [.macOS(.v12)],
+    platforms: [.macOS(.v13)],
     products: [
         .library(name: "WindInputKit", targets: ["WindInputKit"]),
         .executable(name: "wind-smoke", targets: ["WindInputSmoke"]),

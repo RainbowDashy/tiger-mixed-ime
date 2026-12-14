@@ -1,6 +1,7 @@
 // Modified 2026-12-14 for tiger-mixed-ime: extracts both assets/data (UI assets) and
-// assets/engine (core.tigerdict, TSVs, packs/**, *.bin, *.tgrnn) with bundle-stamp upgrade
-// cleanup while preserving user/user_habits.db and user/config.json.
+// assets/engine (core.tigerdict v5 with embedded companions, packs/**, *.bin, *.tgrnn) with
+// bundle-stamp upgrade cleanup (pruning stale models & legacy pre-v5 *.tsv files) while
+// preserving user/user_habits.db and user/config.json.
 
 package com.windinput.ime.core
 
@@ -14,11 +15,11 @@ import java.io.IOException
 /**
  * Factory asset installer for Tiger Mixed IME:
  * - Extracts `assets/data` -> [DataDirs.dataDir] (UI icons, layouts, skins, keymaps, emoji)
- * - Extracts `assets/engine` -> [DataDirs.engineDir] (`core.tigerdict`, companion TSVs, `packs/`, `*.bin`, `*.tgrnn`)
+ * - Extracts `assets/engine` -> [DataDirs.engineDir] (`core.tigerdict` v5 with embedded companions, `packs/`, `*.bin`, `*.tgrnn`)
  *
  * Uses a combined `versionCode:lastUpdateTime:bundleStamp` marker so APK upgrades cleanly replace
- * stale dictionary/model binaries (and prune obsolete `*.bin` / `*.tgrnn` files) while never
- * touching `user/user_habits.db` or `user/config.json`.
+ * stale dictionary/model binaries (and prune obsolete `*.bin` / `*.tgrnn` models & legacy pre-v5
+ * `*.tsv` files) while never touching `user/user_habits.db` or `user/config.json`.
  */
 class AssetsInstaller(private val context: Context, private val dirs: DataDirs) {
 

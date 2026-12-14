@@ -34,7 +34,13 @@ MODEL_TIER="${TIGER_ANDROID_MODEL_TIER:-10l}"
 [ "${TIGER_ANDROID_LITE:-0}" = "1" ] && MODEL_TIER="lite"
 HF_BASE_URL="${TIGER_HF_BASE_URL:-https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main}"
 MODEL_CACHE_DIR="${TIGER_MODEL_CACHE_DIR:-}"
-[ -n "$MODEL_CACHE_DIR" ] && mkdir -p "$MODEL_CACHE_DIR"
+if [ -n "$MODEL_CACHE_DIR" ]; then
+  mkdir -p "$MODEL_CACHE_DIR"
+  MODEL_CACHE_DIR="$(cd "$MODEL_CACHE_DIR" && pwd)"
+fi
+
+# Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
+cd "$ROOT_DIR"
 
 [ -z "${JAVA_HOME:-}" ] && [ -d "/opt/homebrew/opt/openjdk@21" ] && export JAVA_HOME="/opt/homebrew/opt/openjdk@21"
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$HOME/.cargo/bin:$PATH"
@@ -86,7 +92,9 @@ if [ "${TIGER_ANDROID_SKIP_NDK:-0}" = "1" ] && [ "${#NDK_ARGS[@]}" -gt 0 ] && [ 
   echo "[wind-android] Reusing pre-built libwind_android.so (${ABIS}); skipping cargo-ndk."
 else
   echo "[wind-android] Building libwind_android.so via cargo-ndk (${ABIS}, 16 KB page alignment)..."
-  cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
+  # Preserve UniFFI JNI panic containment (catch_unwind -> Kotlin InternalException instead of SIGABRT).
+  CARGO_PROFILE_RELEASE_PANIC=unwind \
+    cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
     build --release --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
 
   # Strip any leftover non-dynamic symbols (preserves exported UniFFI/JNI .dynsym).
@@ -136,14 +144,30 @@ cargo run --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --features cli 
 
 # ── 3. Compile core.tigerdict (v5 embeds companion TSVs), copy packs, and stage tier models ──
 
-if [ ! -s "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+core_dict_is_v5() {
+  local path="$1"
+  [ -s "$path" ] || return 1
+  python3 - "$path" <<'PY'
+import sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        hdr = f.read(12)
+    sys.exit(0 if len(hdr) == 12 and hdr[:8] == b"TGRDCT01" and int.from_bytes(hdr[8:12], "little") == 5 else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+if ! core_dict_is_v5 "$ENGINE_ASSETS_DIR/core.tigerdict" || \
    [ "$DATA_DIR/tigress.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/tigress_ci.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/en_lexicon.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/zh_lm.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/tiger_roots.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
    [ "$DATA_DIR/quick_symbols.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/pinyin_lookup.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ]; then
+   [ "$DATA_DIR/pinyin_lookup.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+   [ "$ROOT_DIR/crates/tiger-core/src/compiled.rs" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
+   [ "$ROOT_DIR/crates/tiger-store/src/companion.rs" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ]; then
   echo "[wind-android] Compiling core.tigerdict..."
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \

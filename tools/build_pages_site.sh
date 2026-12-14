@@ -11,6 +11,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/pages-dist}"
+case "$OUT_DIR" in
+  /*) ;;
+  *)  OUT_DIR="$PWD/$OUT_DIR" ;;
+esac
+# Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
+cd "$ROOT_DIR"
 DATA_DIR="$ROOT_DIR/data"
 WASM_BINDGEN_VER="0.2.130"
 BINARYEN_VER="version_133"
@@ -178,7 +184,7 @@ NN_MODEL_LABEL="${NN_RESOLVED#*:}"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/pkg" "$OUT_DIR/assets/models"
 
-# 5. Compile TGRDCT01 v4 core dictionary (~9.2 MiB)
+# 5. Compile TGRDCT01 v5 core dictionary (~9.3 MiB, with embedded TGRCMP01 companions)
 echo "[pages] Compiling TGRDCT01 core dictionary..."
 TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
   cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \

@@ -87,6 +87,18 @@ if "%SVC_STOPPED%"=="0" (
 echo [2/6] Enabling portable_mode marker (user data in "%INSTALL_DIR%\user")...
 type nul > "%INSTALL_DIR%\portable_mode"
 
+:: Prune stale pre-v5 loose companion TSVs on in-place portable upgrades
+:: (core.tigerdict v5 embeds them directly; skip if running inside a source tree).
+if exist "%INSTALL_DIR%\data\core.tigerdict" (
+    if not exist "%INSTALL_DIR%\data\tigress.dict.yaml" (
+        if not exist "%INSTALL_DIR%\data\tiger.dict.yaml" (
+            for %%F in (tiger_roots.tsv pinyin_lookup.tsv quick_symbols.tsv) do (
+                if exist "%INSTALL_DIR%\data\%%F" del /f /q "%INSTALL_DIR%\data\%%F" >nul 2>&1
+            )
+        )
+    )
+)
+
 echo [3/6] Granting AppContainer RX permissions for UWP / WinUI3 / Start Menu Search...
 icacls "%INSTALL_DIR%" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /Q >nul
 icacls "%INSTALL_DIR%\%DLL64%" /grant "*S-1-15-2-1:(RX)" /grant "*S-1-15-2-2:(RX)" /Q >nul

@@ -123,6 +123,14 @@ function Find-Iscc {
     return $null
 }
 
+if ($IsccPath) {
+    $IsccPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IsccPath)
+}
+
+# Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
+Push-Location -LiteralPath $RepoDir
+try {
+
 $requireAvx2 = if ($AllowSse2) { 0 } else { 1 }
 $requiredFeatures = if ($AllowSse2) {
     "-C target-feature=+crt-static -C target-cpu=x86-64"
@@ -359,3 +367,7 @@ if (-not $SkipPortable) {
 }
 
 Write-Host "==> Done! Artifacts in: $DistDir"
+
+} finally {
+    Pop-Location
+}

@@ -8,7 +8,11 @@ MACOS_DIR="$WIND_DIR/wind_macos"
 DIST_DIR="$WIND_DIR/dist"
 APP_BUNDLE="$DIST_DIR/TigerMixedIME.app"
 
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+export SQLITE3_NO_PKG_CONFIG=1
+
+# Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
+cd "$REPO_DIR"
 
 echo "==> [1/4] Building tiger-wind-service (release, macOS >= $MACOSX_DEPLOYMENT_TARGET)"
 cargo build --manifest-path "$WIND_DIR/Cargo.toml" --release -p tiger-wind-service
@@ -37,6 +41,19 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME" "$APP_BUNDLE/Contents/MacOS/
 # Strip local symbol tables before codesign (swift build -c release retains ~467 KB of local symbols).
 strip -x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME"
 strip -x "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+
+# Verify system SQLite linkage and ensure no Homebrew/local/Nix dylibs leaked in.
+DYLIB_DEPS="$(otool -L "$APP_BUNDLE/Contents/MacOS/tiger-wind-service" | tail -n +2)"
+if ! printf '%s\n' "$DYLIB_DEPS" | grep -q '/usr/lib/libsqlite3\.dylib'; then
+  echo "ERROR: tiger-wind-service is not linked against /usr/lib/libsqlite3.dylib:" >&2
+  printf '%s\n' "$DYLIB_DEPS" >&2
+  exit 1
+fi
+if printf '%s\n' "$DYLIB_DEPS" | grep -Eq '(/opt/homebrew/|/usr/local/|/nix/)'; then
+  echo "ERROR: tiger-wind-service links against non-system dylib(s):" >&2
+  printf '%s\n' "$DYLIB_DEPS" >&2
+  exit 1
+fi
 
 cp "$RES_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -n "${APP_VERSION:-}" ]]; then

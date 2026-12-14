@@ -641,7 +641,8 @@ jobs:
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       APP_BUILD_NUMBER: ${{ github.run_number }}
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      SQLITE3_NO_PKG_CONFIG: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -788,6 +789,20 @@ jobs:
             verify_dir="$(mktemp -d)"
             ditto -x -k "$ZIP_PATH" "$verify_dir"
             codesign --verify --deep --strict "${verify_dir}/TigerMixedIME.app"
+            verify_svc="${verify_dir}/TigerMixedIME.app/Contents/MacOS/tiger-wind-service"
+            dylib_deps="$(otool -L "$verify_svc" | tail -n +2)"
+            if ! printf '%s\n' "$dylib_deps" | grep -q '/usr/lib/libsqlite3\.dylib'; then
+              echo "ERROR: tiger-wind-service in ${ZIP_PATH} is not linked against /usr/lib/libsqlite3.dylib:" >&2
+              printf '%s\n' "$dylib_deps" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
+            if printf '%s\n' "$dylib_deps" | grep -Eq '(/opt/homebrew/|/usr/local/|/nix/)'; then
+              echo "ERROR: tiger-wind-service in ${ZIP_PATH} links against non-system dylib(s):" >&2
+              printf '%s\n' "$dylib_deps" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
             if [ ! -x "${verify_dir}/install_macos.sh" ]; then
               echo "ERROR: Missing executable install_macos.sh in ${ZIP_PATH}" >&2
               rm -rf "$verify_dir"
@@ -981,7 +996,7 @@ jobs:
             echo "1. Download and sideload your chosen APK (100% offline, zero network permissions)."
             echo "2. Open **虎码整句输入法** to activate and select the input method."
             echo ""
-            echo "### macOS (Apple Silicon, macOS 12+, Wind Frontend)"
+            echo "### macOS (Apple Silicon, macOS 13+, Wind Frontend)"
             list_matches "dist/release/*-macos-*-20l.zip" "App bundle + installer (\`20l\` Max Accuracy)"
             list_matches "dist/release/*-macos-*-10l.zip" "App bundle + installer (\`10l\` Compact)"
             echo ""
