@@ -17,7 +17,9 @@ use tiger_core::AsyncEngineHost;
 #[cfg(not(ext_presenter))]
 use tracing::warn;
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use wind_bridge::deferred::DeferredHandler;
 use wind_bridge::push::{PushConfig, PushServer};
 use wind_bridge::server::{BridgeConfig, BridgeServer};
@@ -313,12 +315,34 @@ pub(crate) fn detect_system_dark_mode() -> bool {
     }
 }
 
+fn default_log_targets() -> Targets {
+    Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target("tiger_core", LevelFilter::INFO)
+        .with_target("wind_bridge", LevelFilter::INFO)
+        .with_target("wind_ui", LevelFilter::WARN)
+}
+
+fn parse_log_targets(spec: &str) -> Targets {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return default_log_targets();
+    }
+    trimmed.parse::<Targets>().unwrap_or_else(|_| default_log_targets())
+}
+
 fn init_logging() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,tiger_core=info,wind_bridge=info,wind_ui=warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .map(|spec| parse_log_targets(&spec))
+        .unwrap_or_else(default_log_targets);
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(true),
+        )
         .try_init();
 }
 
@@ -614,5 +638,27 @@ mod path_discovery_tests {
             Some(&install_dir.0),
         );
         assert!(resolved_themes.contains(&install_themes));
+    }
+
+    #[test]
+    fn parse_log_targets_handles_levels_targets_and_invalid_specs() {
+        assert_eq!(parse_log_targets(""), default_log_targets());
+        assert_eq!(parse_log_targets("   "), default_log_targets());
+        assert_eq!(
+            parse_log_targets("debug"),
+            Targets::new().with_default(LevelFilter::DEBUG)
+        );
+        assert_eq!(
+            parse_log_targets("warn,tiger_core=debug,wind_ui=error"),
+            Targets::new()
+                .with_default(LevelFilter::WARN)
+                .with_target("tiger_core", LevelFilter::DEBUG)
+                .with_target("wind_ui", LevelFilter::ERROR)
+        );
+        // Exotic EnvFilter span/regex syntax falls back gracefully to defaults.
+        assert_eq!(
+            parse_log_targets("tiger_core[foo{bar=^baz$}]=trace"),
+            default_log_targets()
+        );
     }
 }

@@ -8,8 +8,11 @@ license.workspace = true
 serde = { workspace = true }
 tiger-types = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 rusqlite = { workspace = true }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

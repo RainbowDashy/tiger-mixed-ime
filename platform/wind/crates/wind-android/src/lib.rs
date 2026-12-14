@@ -28,15 +28,19 @@ uniffi::setup_scaffolding!();
 pub fn init_logging(filter: String) {
     #[cfg(target_os = "android")]
     {
+        use tracing_subscriber::filter::{LevelFilter, Targets};
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        let filter = if filter.is_empty() {
-            "warn".to_string()
+        let trimmed = filter.trim();
+        let targets = if trimmed.is_empty() {
+            Targets::new().with_default(LevelFilter::WARN)
         } else {
-            filter
+            trimmed
+                .parse::<Targets>()
+                .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::WARN))
         };
         let _ = tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new(filter))
+            .with(targets)
             .with(tracing_android::layer("TigerWindRust").expect("android tracing layer"))
             .try_init();
     }

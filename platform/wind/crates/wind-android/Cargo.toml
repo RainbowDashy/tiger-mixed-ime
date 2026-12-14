@@ -28,7 +28,7 @@ tracing.workspace = true
 uniffi = "0.32"
 
 [target.'cfg(target_os = "android")'.dependencies]
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 tracing-android = "0.2"
 
 [lints]

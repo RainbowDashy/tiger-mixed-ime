@@ -36,7 +36,7 @@ image = { workspace = true }
 # 只留 raster-images：主题 SVG 里内嵌的 data: 位图要能显示（主题编辑器就是这么引导的）。
 # 默认的 text / system-fonts / memmap-fonts 不开——我们从不往 usvg 的 fontdb 里装字体，
 # `<text>` 本来就画不出来，开着只是把 fontdb / rustybuzz / unicode-* 白编进去。
-resvg = { version = "0.44", default-features = false, features = ["raster-images"] }
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
 # 主题内嵌图片（`data:image/...;base64,` 形态）的载荷解码，见 image_cache。
 # 版本跟随 wind-cmdbar 里既有的那一份。
 base64 = "0.22"
@@ -132,4 +132,4 @@ workspace = true
 # 测试专用 API（缓存时钟回拨、View 调试转储等）。
 wind-scene = { path = "../wind-scene", features = ["test-util"] }
 # 测试现生成 APNG 夹具；版本与 image 依赖的那份一致，不多编一份。
-png = "0.18"
+png = "0.17"

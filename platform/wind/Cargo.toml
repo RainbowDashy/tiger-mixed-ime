@@ -33,12 +33,12 @@ tiger-mmap = { path = "../../crates/tiger-mmap" }
 # Shared dependencies for vendored WindInput frontend crates
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 anyhow = "1"
 thiserror = "2"
-image = { version = "0.25", default-features = false, features = [
+image = { version = "=0.25.6", default-features = false, features = [
     "png",
     "jpeg",
     "webp",
@@ -90,3 +90,4 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"
