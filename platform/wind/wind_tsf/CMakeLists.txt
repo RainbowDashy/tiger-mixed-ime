@@ -1,3 +1,5 @@
+# Modified 2026-12-14 for tiger-mixed-ime: emit `_x86` suffix on Win32 builds so
+# CMake (`-A Win32`) matches Makefile (`wind_tsf_x86[_dev].dll`) and the Windows installer.
 cmake_minimum_required(VERSION 3.15)
 project(WindTsf)
 
@@ -18,6 +20,8 @@ option(WIND_DEV_VARIANT "Build debug variant with separate CLSID/pipe names" OFF
 # wind_tsf[_dev].dll (见 forwarder/CMakeLists.txt)。x64 / x86 的目标名与产物不受影响。
 if(MSVC_CXX_ARCHITECTURE_ID STREQUAL "ARM64")
     set(WIND_TSF_ARCH_SUFFIX "_arm64")
+elseif(MSVC_CXX_ARCHITECTURE_ID STREQUAL "X86" OR CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(WIND_TSF_ARCH_SUFFIX "_x86")
 else()
     set(WIND_TSF_ARCH_SUFFIX "")
 endif()

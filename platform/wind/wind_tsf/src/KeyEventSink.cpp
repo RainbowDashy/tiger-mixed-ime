@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: rebrand log-dump clipboard notices to TigerMixedIME.
 #include "KeyEventSink.h"
 #include "DeferredCompositionPolicy.h"
 #include "CtrlAltCleanupPolicy.h"
@@ -1088,7 +1089,7 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
 
         // 环形缓冲为空时不碰剪贴板（免得清掉用户内容），但提示照给，好分清是没生效还是没日志。
         std::wstring logs = lg.DumpRingBuffer();
-        const wchar_t* notice = L"[WindInput 配置已重读 · 环形缓冲为空]";
+        const wchar_t* notice = L"[TigerMixedIME 配置已重读 · 环形缓冲为空]";
         if (!logs.empty() && OpenClipboard(nullptr))
         {
             EmptyClipboard();
@@ -1102,7 +1103,7 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
                     memcpy(pDst, logs.c_str(), cbSize);
                     GlobalUnlock(hMem);
                     SetClipboardData(CF_UNICODETEXT, hMem);
-                    notice = L"[WindInput 配置已重读 · 日志已复制]";
+                    notice = L"[TigerMixedIME 配置已重读 · 日志已复制]";
                 }
             }
             CloseClipboard();

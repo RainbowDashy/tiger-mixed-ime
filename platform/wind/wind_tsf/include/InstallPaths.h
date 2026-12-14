@@ -1,5 +1,7 @@
 #pragma once
 
+// Modified 2026-12-14 for tiger-mixed-ime: update registry path documentation to Software\TigerMixedIME[Dev].
+
 #include <windows.h>
 
 // ============================================================================
@@ -17,7 +19,7 @@
 
 // 解析应用安装目录（写入 outDir，末尾不带反斜杠）。
 //
-// ★ 优先取 `HKLM\Software\WindInput[Dev]\InstallDir`，**不能**由模块路径推导：本 DLL 被
+// ★ 优先取 `HKLM\Software\TigerMixedIME[Dev]\InstallDir`，**不能**由模块路径推导：本 DLL 被
 // 部署到系统目录（System32\IME\<app>\）后 GetModuleFileName 取到的是系统副本路径，
 // 其同级目录既没有服务 exe 也没有便携标记。三个部署方（wind-installer /
 // scripts\dev.ps1 / wind-portable）在注册 COM 前都会写该值。

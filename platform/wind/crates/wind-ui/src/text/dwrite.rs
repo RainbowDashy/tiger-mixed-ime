@@ -1,5 +1,8 @@
 //! 文本渲染后端（DirectWrite 实现）
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: qualify `crate::text::font_name` imports
+//! inside `dwrite::platform` / mock submodules for clean Windows compilation.
+//!
 //! 管线：IDWriteFactory → IDWriteTextFormat/IDWriteTextLayout（测量）
 //!      → IDWriteGdiInterop::CreateBitmapRenderTarget（内存 DC 上的 32bpp 顶端向下 DIB）
 //!      → 自定义 IDWriteTextRenderer 回调里调 IDWriteBitmapRenderTarget::DrawGlyphRun
@@ -432,7 +435,7 @@ mod imp {
         ///
         /// 全量遍历系统字体集（几千个 face），只在确认不是 family 名时调，调用方按名字缓存。
         pub fn find_face(&self, name: &str) -> Option<(String, i32)> {
-            use super::font_name::{font_name_eq, pick_localized_name};
+            use crate::text::font_name::{font_name_eq, pick_localized_name};
             let name = name.trim();
             if name.is_empty() {
                 return None;
@@ -1611,7 +1614,7 @@ mod imp {
             _desc: *const DWRITE_GLYPH_RUN_DESCRIPTION,
             _effect: Option<&windows::core::IUnknown>,
         ) -> windows::core::Result<()> {
-            use super::font_name::pick_localized_name;
+            use crate::text::font_name::pick_localized_name;
             let Some(run) = (unsafe { glyph_run.as_ref() }) else {
                 return Ok(());
             };
@@ -2010,7 +2013,7 @@ mod imp {
             self.asked_families.borrow_mut().push(family.to_string());
             self.mock_families.as_ref().map(|fs| {
                 fs.iter()
-                    .any(|f| super::font_name::font_name_eq(f, family))
+                    .any(|f| crate::text::font_name::font_name_eq(f, family))
             })
         }
 

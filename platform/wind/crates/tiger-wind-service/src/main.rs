@@ -9,7 +9,7 @@
 mod coordinator;
 mod key_map;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use anyhow::Result;
@@ -21,7 +21,9 @@ use tracing_subscriber::EnvFilter;
 use wind_bridge::deferred::DeferredHandler;
 use wind_bridge::push::{PushConfig, PushServer};
 use wind_bridge::server::{BridgeConfig, BridgeServer};
-use wind_ui_types::{UiCommand, UiEvent};
+use wind_ui_types::UiCommand;
+#[cfg(ext_presenter)]
+use wind_ui_types::UiEvent;
 
 use crate::coordinator::{TigerCoordinator, UiSender};
 
@@ -86,15 +88,22 @@ fn parse_args() -> CliArgs {
     args
 }
 
-fn find_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+fn has_core_dict(dir: &Path) -> bool {
+    dir.join("core.tigerdict").exists() || dir.join("tiger.tsv").exists()
+}
+
+fn find_data_dir_with_fallback(
+    explicit: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> PathBuf {
     if let Some(d) = explicit
         && d.exists()
     {
         return d;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         for rel in [
             "data",
             "../Resources/data",
@@ -104,15 +113,22 @@ fn find_data_dir(explicit: Option<PathBuf>) -> PathBuf {
             "../../../../data",
         ] {
             let cand = dir.join(rel);
-            if cand.join("core.tigerdict").exists() || cand.join("tiger.tsv").exists() {
+            if has_core_dict(&cand) {
                 return cand;
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd {
         for rel in ["data", "../../data"] {
             let cand = cwd.join(rel);
-            if cand.join("core.tigerdict").exists() || cand.join("tiger.tsv").exists() {
+            if has_core_dict(&cand) {
+                return cand;
+            }
+        }
+    }
+    if let Some(root) = install_dir {
+        for cand in [root.join("data"), root.to_path_buf()] {
+            if has_core_dict(&cand) {
                 return cand;
             }
         }
@@ -120,7 +136,27 @@ fn find_data_dir(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from("data")
 }
 
-fn find_theme_dirs(explicit: Option<PathBuf>, user_dir: &PathBuf) -> Vec<PathBuf> {
+fn find_data_dir(explicit: Option<PathBuf>, dev: bool) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let install_dir = wind_ui::read_windows_install_dir(dev);
+    find_data_dir_with_fallback(
+        explicit,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        install_dir.as_deref(),
+    )
+}
+
+fn find_theme_dirs_with_fallback(
+    explicit: Option<PathBuf>,
+    user_dir: &Path,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let user_themes = user_dir.join("themes");
     if user_themes.exists() {
@@ -131,9 +167,7 @@ fn find_theme_dirs(explicit: Option<PathBuf>, user_dir: &PathBuf) -> Vec<PathBuf
     {
         dirs.push(d);
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         for rel in [
             "themes",
             "data/themes",
@@ -148,9 +182,17 @@ fn find_theme_dirs(explicit: Option<PathBuf>, user_dir: &PathBuf) -> Vec<PathBuf
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd {
         for rel in ["platform/wind/data/themes", "data/themes"] {
             let cand = cwd.join(rel);
+            if cand.exists() && !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
+    }
+    if let Some(root) = install_dir {
+        for rel in ["themes", "data/themes"] {
+            let cand = root.join(rel);
             if cand.exists() && !dirs.contains(&cand) {
                 dirs.push(cand);
             }
@@ -159,13 +201,85 @@ fn find_theme_dirs(explicit: Option<PathBuf>, user_dir: &PathBuf) -> Vec<PathBuf
     dirs
 }
 
-fn default_user_dir(dev: bool) -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+fn find_theme_dirs(explicit: Option<PathBuf>, user_dir: &Path, dev: bool) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let install_dir = wind_ui::read_windows_install_dir(dev);
+    find_theme_dirs_with_fallback(
+        explicit,
+        user_dir,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        install_dir.as_deref(),
+    )
+}
+
+/// Detect portable-mode marker next to the executable (matching `wind_tsf/src/InstallPaths.cpp`
+/// `WindIsPortableRoot`: `portable_mode` or legacy `wind_portable_mode` file).
+fn detect_portable_user_dir(exe_dir: &Path) -> Option<PathBuf> {
+    const MARKERS: [&str; 2] = ["portable_mode", "wind_portable_mode"];
+    if MARKERS.iter().any(|name| exe_dir.join(name).is_file()) {
+        Some(exe_dir.join("user"))
+    } else {
+        None
+    }
+}
+
+fn default_user_dir_from(
+    exe_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+    dev: bool,
+    check_portable: bool,
+) -> PathBuf {
+    if check_portable
+        && let Some(portable_user) = exe_dir.and_then(detect_portable_user_dir)
+    {
+        return portable_user;
+    }
+    let base = data_local_dir.unwrap_or_else(|| Path::new("."));
     if dev {
         base.join("TigerMixedIMEDev").join("user")
     } else {
         base.join("TigerMixedIME").join("user")
     }
+}
+
+fn default_user_dir(dev: bool) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local_dir = dirs::data_local_dir();
+    default_user_dir_from(
+        exe_dir.as_deref(),
+        local_dir.as_deref(),
+        dev,
+        cfg!(windows),
+    )
+}
+
+#[cfg(windows)]
+fn default_host_render_whitelist() -> Vec<String> {
+    let mut list = vec![
+        "SearchHost.exe".to_string(),
+        "SearchApp.exe".to_string(),
+        "SearchUI.exe".to_string(),
+        "StartMenuExperienceHost.exe".to_string(),
+        "ShellExperienceHost.exe".to_string(),
+        "TextInputHost.exe".to_string(),
+        "WindowsInternal.ComposableShell.Experiences.TextInput.InputApp.exe".to_string(),
+        "LockApp.exe".to_string(),
+        "ApplicationFrameHost.exe".to_string(),
+    ];
+    if let Ok(extra) = std::env::var("TIGER_HOST_RENDER_WHITELIST") {
+        for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+                list.push(item.to_string());
+            }
+        }
+    }
+    list
 }
 
 pub(crate) fn detect_system_dark_mode() -> bool {
@@ -182,7 +296,11 @@ pub(crate) fn detect_system_dark_mode() -> bool {
                         .eq_ignore_ascii_case("Dark")
             })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        wind_ui::detect_windows_dark_mode()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }
@@ -202,10 +320,10 @@ fn main() -> Result<()> {
     let args = parse_args();
     let pipe_suffix = if args.dev { "_dev" } else { "" };
 
-    let data_dir = find_data_dir(args.data_dir);
+    let data_dir = find_data_dir(args.data_dir, args.dev);
     let user_dir = args.user_dir.unwrap_or_else(|| default_user_dir(args.dev));
     let _ = std::fs::create_dir_all(&user_dir);
-    let theme_dirs = find_theme_dirs(args.themes_dir, &user_dir);
+    let theme_dirs = find_theme_dirs(args.themes_dir, &user_dir, args.dev);
 
     info!(
         data_dir = %data_dir.display(),
@@ -235,6 +353,12 @@ fn main() -> Result<()> {
     }));
     push_server.start()?;
 
+    #[cfg(windows)]
+    let host_render = wind_bridge::host_render_windows::HostRenderManager::new(
+        pipe_suffix,
+        default_host_render_whitelist(),
+    );
+
     let bridge = BridgeServer::new(
         BridgeConfig {
             suffix: pipe_suffix.to_string(),
@@ -242,6 +366,8 @@ fn main() -> Result<()> {
         },
         deferred.clone(),
     );
+    #[cfg(windows)]
+    let bridge = bridge.with_host_render(host_render.clone());
     bridge.start()?;
 
     // 2. Load tiger-core AsyncEngineHost (core.tigerdict + 5-gram + TGRNN neural reranker).
@@ -281,6 +407,10 @@ fn main() -> Result<()> {
         Ok(mut ui) => {
             let waker = ui.waker();
             let tx = UiSender::new(ui.sender(), Some(Arc::new(move || waker.wake())));
+            #[cfg(windows)]
+            tx.send(UiCommand::SetHostRender(wind_ui::manager::HostRenderArc(
+                host_render.clone(),
+            )));
             let rx = ui.take_event_rx();
             (Some(ui), tx, rx)
         }
@@ -305,6 +435,8 @@ fn main() -> Result<()> {
         is_dark,
         Some(restart_tx),
     );
+    #[cfg(windows)]
+    coord.set_host_render(host_render);
 
     // 4. Pump reverse UiEvent channel (mouse clicks, hovers, system dark-mode changes).
     if let Some(ev_rx) = event_rx {
@@ -319,8 +451,15 @@ fn main() -> Result<()> {
     }
 
     // 5. Promote DeferredHandler -> TigerCoordinator and announce SERVICE_READY.
-    deferred.set_ready(coord);
+    deferred.set_ready(coord.clone());
     push_server.mark_ready();
+    #[cfg(windows)]
+    {
+        let c = coord.clone();
+        push_server.set_client_connected_hook(Box::new(move |token| {
+            c.on_push_client_connected(token);
+        }));
+    }
     info!("tiger-wind-service ready");
 
     // 6. Main thread event loop.
@@ -345,5 +484,101 @@ fn main() -> Result<()> {
         info!("tiger-wind-service shutting down; flushing user store");
         host_for_flush.engine().flush_user_store();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod path_discovery_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tiger_wind_paths_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn portable_marker_selects_exe_adjacent_user_dir() {
+        let exe_dir = TempDirGuard::new("portable");
+        let local_dir = TempDirGuard::new("local");
+
+        // Without marker, uses data_local_dir/TigerMixedIME[Dev]/user.
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            local_dir.0.join("TigerMixedIME").join("user")
+        );
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), true, true),
+            local_dir.0.join("TigerMixedIMEDev").join("user")
+        );
+
+        // Directory named portable_mode is NOT a marker file (matches WindIsPortableRoot).
+        std::fs::create_dir_all(exe_dir.0.join("portable_mode")).unwrap();
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            local_dir.0.join("TigerMixedIME").join("user")
+        );
+        std::fs::remove_dir(exe_dir.0.join("portable_mode")).unwrap();
+
+        // File portable_mode activates portable user dir.
+        std::fs::write(exe_dir.0.join("portable_mode"), b"").unwrap();
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), false, true),
+            exe_dir.0.join("user")
+        );
+
+        // Legacy wind_portable_mode marker also activates portable user dir.
+        std::fs::remove_file(exe_dir.0.join("portable_mode")).unwrap();
+        std::fs::write(exe_dir.0.join("wind_portable_mode"), b"stopped=0\n").unwrap();
+        assert_eq!(
+            default_user_dir_from(Some(&exe_dir.0), Some(&local_dir.0), true, true),
+            exe_dir.0.join("user")
+        );
+    }
+
+    #[test]
+    fn install_dir_fallback_resolves_data_and_themes() {
+        let empty_exe = TempDirGuard::new("empty_exe");
+        let empty_cwd = TempDirGuard::new("empty_cwd");
+        let user_dir = TempDirGuard::new("user");
+        let install_dir = TempDirGuard::new("install");
+
+        let install_data = install_dir.0.join("data");
+        let install_themes = install_dir.0.join("themes");
+        std::fs::create_dir_all(&install_data).unwrap();
+        std::fs::create_dir_all(&install_themes).unwrap();
+        std::fs::write(install_data.join("core.tigerdict"), b"stub").unwrap();
+
+        let resolved_data = find_data_dir_with_fallback(
+            None,
+            Some(&empty_exe.0),
+            Some(&empty_cwd.0),
+            Some(&install_dir.0),
+        );
+        assert_eq!(resolved_data, install_data);
+
+        let resolved_themes = find_theme_dirs_with_fallback(
+            None,
+            &user_dir.0,
+            Some(&empty_exe.0),
+            Some(&empty_cwd.0),
+            Some(&install_dir.0),
+        );
+        assert!(resolved_themes.contains(&install_themes));
     }
 }

@@ -1,5 +1,8 @@
 //! wind-ui: UI 渲染层（tiny-skia 渲染、Layered Window、多种窗口类型）
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: add safe Windows registry helpers
+//! (`detect_windows_dark_mode` and `read_windows_install_dir`) and shutdown signal hook.
+//!
 //! 与 Go 版本 `wind_input/internal/ui/` 对齐。
 //!
 //! # 跨平台与测试边界
@@ -155,5 +158,151 @@ pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>)
         window::set_session_end_hook(Box::new(move || {
             let _ = shutdown_tx.send(());
         }));
+    }
+}
+
+/// Read Windows app dark-mode preference from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
+/// Returns `true` when dark mode is active (`AppsUseLightTheme == 0`), `false` otherwise.
+pub fn detect_windows_dark_mode() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut value: u32 = 1;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value_name.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            )
+        };
+        status == ERROR_SUCCESS && value == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Read `HKLM\Software\TigerMixedIME[Dev]\InstallDir` from the 64-bit registry view on Windows.
+/// Returns `None` on non-Windows platforms or when the key/value is absent or empty.
+pub fn read_windows_install_dir(dev: bool) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+            REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey_str = if dev {
+            "Software\\TigerMixedIMEDev"
+        } else {
+            "Software\\TigerMixedIME"
+        };
+        let subkey: Vec<u16> = subkey_str
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = "InstallDir"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut hkey = HKEY::default();
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if open_status != ERROR_SUCCESS {
+            return None;
+        }
+
+        let mut value_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        let probe_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if probe_status != ERROR_SUCCESS
+            || byte_len < 2
+            || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+
+        let wide_len = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; wide_len];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut actual_bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if query_status != ERROR_SUCCESS
+            || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        {
+            return None;
+        }
+
+        let used_units = (actual_bytes as usize / 2).min(buf.len());
+        let trimmed_units = match buf[..used_units].iter().position(|&c| c == 0) {
+            Some(nul) => &buf[..nul],
+            None => &buf[..used_units],
+        };
+        let path_str = String::from_utf16_lossy(trimmed_units);
+        let cleaned = path_str.trim_end_matches(['\\', '/']);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(cleaned))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dev;
+        None
     }
 }

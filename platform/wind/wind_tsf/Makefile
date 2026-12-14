@@ -1,4 +1,5 @@
 # ============================================================================
+# Modified 2026-12-14 for tiger-mixed-ime: substitute @TSF_TARGET_NAME@ in version.rc.
 # wind_tsf — clang + cargo-xwin SDK(Linux→Windows MSVC 交叉编译) Makefile
 # ----------------------------------------------------------------------------
 # 用 clang(--target=*-pc-windows-msvc)+ lld-link + llvm-rc，配合 cargo-xwin
@@ -136,7 +137,8 @@ $(VERRC): res/version.rc.in | $(OBJDIR)
 	    -e 's/@APP_VERSION_MINOR@/$(VER_MINOR)/g' \
 	    -e 's/@APP_VERSION_PATCH@/$(VER_PATCH)/g' \
 	    -e 's/@APP_VERSION_BUILD@/0/g' \
-	    -e 's/@APP_VERSION_STR@/$(VERSION)/g' $< > $@
+	    -e 's/@APP_VERSION_STR@/$(VERSION)/g' \
+	    -e 's/@TSF_TARGET_NAME@/$(TARGET)/g' $< > $@
 
 # 资源编译（llvm-rc → .res）
 $(RESOBJ): res/resource.rc | $(OBJDIR)

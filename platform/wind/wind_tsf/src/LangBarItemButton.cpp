@@ -1,4 +1,5 @@
-// Modified 2026-12-14 for tiger-mixed-ime: isolate message window class name.
+// Modified 2026-12-14 for tiger-mixed-ime: isolate message window class name,
+// rebrand fallback tooltips/default label to TigerMixedIME, and refresh taskbar dark mode on WM_REFRESH_ICON.
 #include "LangBarItemButton.h"
 #include "TextService.h"
 #include "IPCClient.h"
@@ -70,7 +71,7 @@ CLangBarItemButton::CLangBarItemButton(CTextService* pTextService)
     , _focusRecoveryFailures(0)
 {
     // Default input type label
-    wcscpy_s(_inputTypeLabel, L"中");
+    wcscpy_s(_inputTypeLabel, L"虎");
     // Initialize Caps Lock state
     _bCapsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
     DllAddRef();
@@ -172,7 +173,7 @@ STDAPI CLangBarItemButton::GetTooltipString(BSTR* pbstrToolTip)
     // 例外是图标显示加载中时，旧文案与「…」图标对不上，只说正在加载。
     if (_bIconLoading)
     {
-        *pbstrToolTip = SysAllocString(L"清风输入法：正在加载…");
+        *pbstrToolTip = SysAllocString(TEXTSERVICE_NAME L"：正在加载…");
         return (*pbstrToolTip != nullptr) ? S_OK : E_OUTOFMEMORY;
     }
     if (_pTextService != nullptr)
@@ -187,7 +188,7 @@ STDAPI CLangBarItemButton::GetTooltipString(BSTR* pbstrToolTip)
 
     // 回落：只在连接建立前走到（握手时必推一次）。刻意只给中性文案，不在这里重建一份
     // 会与服务端漂移的判定。
-    *pbstrToolTip = SysAllocString(L"清风输入法");
+    *pbstrToolTip = SysAllocString(TEXTSERVICE_NAME);
     return (*pbstrToolTip != nullptr) ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -733,6 +734,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (pThis != nullptr && pThis->_pLangBarItemSink != nullptr)
         {
+            // Refresh cached taskbar dark/light theme before GetIcon re-reads IconShm.
+            pThis->_bDarkMode = IsSystemDarkMode() ? TRUE : FALSE;
             // 平时只报 TF_LBI_ICON（本命令可高频，演示动画每帧一次）。例外是加载中：服务首次
             // 发布图标走这里，不连带 TOOLTIP 的话悬停会一直停在「正在加载…」。
             DWORD flags = TF_LBI_ICON;

@@ -203,26 +203,22 @@ fn run_pipe_server(
             )
         };
 
-        let pipe_handle = match pipe_handle {
-            Ok(h) => {
-                if first_instance {
-                    first_instance = false;
-                    let _ = ready_tx.send(Ok(()));
-                }
-                h
+        if pipe_handle.is_invalid() {
+            let err = windows::core::Error::from_win32();
+            if first_instance {
+                let msg = format!("CreateNamedPipeW({pipe_name}) failed: {err}");
+                error!("{msg}");
+                let _ = ready_tx.send(Err(msg));
+                return;
             }
-            Err(e) => {
-                if first_instance {
-                    let msg = format!("CreateNamedPipeW({pipe_name}) failed: {e}");
-                    error!("{msg}");
-                    let _ = ready_tx.send(Err(msg));
-                    return;
-                }
-                error!("CreateNamedPipeW failed: {}", e);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-        };
+            error!("CreateNamedPipeW failed: {}", err);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        if first_instance {
+            first_instance = false;
+            let _ = ready_tx.send(Ok(()));
+        }
 
         // 等待客户端连接
         let connected = unsafe { ConnectNamedPipe(pipe_handle, None) };

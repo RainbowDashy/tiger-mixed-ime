@@ -17,16 +17,20 @@ use wind_bridge::handler::{
 };
 use wind_bridge::push::PushServer;
 use wind_ipc::codec::{
-    MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_update_composition,
+    MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_sync_config,
+    encode_update_composition,
 };
+#[cfg(windows)]
+use wind_ipc::codec::{encode_activation_status_push, encode_refresh_icon};
 use wind_ipc::protocol::{
-    EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHIFT, MOD_SHORTCUT, TOGGLE_CAPSLOCK, menu_pointer,
-    menu_target,
+    CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHIFT, MOD_SHORTCUT,
+    TOGGLE_CAPSLOCK, menu_pointer, menu_target,
 };
 use wind_keys::keymap;
+use wind_ui::langbar_icon::{IconSpec, PunctBadge};
 use wind_ui_types::candidate::{CandidateItem, TooltipDoc};
 use wind_ui_types::menu::{
-    CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent,
+    CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent, ToolbarAction,
 };
 use wind_ui_types::styled::StyledText;
 use wind_ui_types::toast::{ToastKind, ToastPosition};
@@ -172,6 +176,10 @@ pub struct TigerCoordinator {
     theme_dirs: Vec<PathBuf>,
     restart_tx: Option<Sender<()>>,
     state: Mutex<CoordState>,
+    #[cfg(windows)]
+    icon_publisher: Mutex<Option<wind_ui::langbar_icon::LangBarIconPublisher>>,
+    #[cfg(windows)]
+    host_render: Mutex<Option<Arc<wind_bridge::host_render_windows::HostRenderManager>>>,
 }
 
 impl TigerCoordinator {
@@ -190,6 +198,23 @@ impl TigerCoordinator {
         let theme_name = theme_override.unwrap_or(prefs.theme);
         let vertical_layout = prefs.vertical_layout;
         let default_session = host.create_session_default();
+        #[cfg(windows)]
+        let icon_publisher = match wind_ui::langbar_icon::LangBarIconPublisher::new(
+            push_server.suffix(),
+            wind_ui::langbar_icon::BadgeStyle::None,
+        ) {
+            Ok(publisher) => {
+                info!(
+                    shm = %publisher.shm_name(),
+                    "Windows language-bar icon SHM initialized"
+                );
+                Some(publisher)
+            }
+            Err(e) => {
+                warn!("Failed to initialize Windows language-bar icon SHM: {e}");
+                None
+            }
+        };
         let coord = Arc::new(Self {
             host,
             push_server,
@@ -222,6 +247,10 @@ impl TigerCoordinator {
                 menu_open: false,
                 menu_candidate_target: None,
             }),
+            #[cfg(windows)]
+            icon_publisher: Mutex::new(icon_publisher),
+            #[cfg(windows)]
+            host_render: Mutex::new(None),
         });
 
         // Wire Stage-2 async neural refinement push into wind-ui.
@@ -246,6 +275,99 @@ impl TigerCoordinator {
             coord.broadcast_state(&st);
         }
         coord
+    }
+
+    #[cfg(windows)]
+    pub fn set_host_render(
+        &self,
+        mgr: Arc<wind_bridge::host_render_windows::HostRenderManager>,
+    ) {
+        *self.host_render.lock().unwrap_or_else(|p| p.into_inner()) = Some(mgr);
+    }
+
+    #[cfg(windows)]
+    fn host_render_avail_for_token(&self, client_token: u64) -> bool {
+        let pid = (client_token >> 32) as u32;
+        if pid == 0 {
+            return false;
+        }
+        let mgr = self
+            .host_render
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        mgr.is_some_and(|hr| hr.is_process_whitelisted(pid))
+    }
+
+    #[cfg(windows)]
+    fn publish_langbar_icon(&self, status: &StatusUpdateData) {
+        let spec = build_icon_spec(status);
+        let mut guard = self.icon_publisher.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(publisher) = guard.as_mut() {
+            match publisher.publish(&spec) {
+                Ok(Some(seq)) => {
+                    debug!(
+                        seq,
+                        label = %spec.label,
+                        english = spec.english,
+                        "Published Windows language-bar icon SHM"
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => warn!("Failed to publish Windows language-bar icon SHM: {e}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn push_activation_status_data(
+        &self,
+        client_token: u64,
+        status: &StatusUpdateData,
+        traditional: bool,
+        input_blocked: bool,
+    ) {
+        self.publish_langbar_icon(status);
+        if client_token == 0 {
+            return;
+        }
+        let host_render_avail = self.host_render_avail_for_token(client_token);
+        let frame = encode_activation_status_push(
+            status.chinese_mode,
+            status.full_width,
+            status.chinese_punct,
+            status.toolbar_visible,
+            status.caps_lock,
+            host_render_avail,
+            status.soft_keyboard,
+            status.soft_keyboard_keys,
+            status.hotkey_session,
+            &status.key_down_hotkeys,
+            &status.key_up_hotkeys,
+            &status.icon_label,
+        );
+        self.push_server.push_to_token(client_token, &frame);
+        let tooltip = build_langbar_tooltip(status, traditional, input_blocked);
+        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
+        self.push_server.push_to_token(client_token, &tip_frame);
+    }
+
+    /// Invoked on Windows when a new TSF push client finishes its token handshake.
+    /// Sends directed `CMD_ACTIVATION_STATUS_PUSH` (with per-PID `host_render_avail` + hotkeys),
+    /// tooltip text, and `CMD_REFRESH_ICON` so the taskbar indicator leaves the loading state immediately.
+    #[cfg(windows)]
+    pub fn on_push_client_connected(&self, client_token: u64) {
+        let (status, traditional, input_blocked) = {
+            let st = self.lock_state();
+            (
+                self.build_status(&st),
+                self.host.default_config().traditional_output,
+                st.input_blocked,
+            )
+        };
+        self.push_activation_status_data(client_token, &status, traditional, input_blocked);
+        self.push_server
+            .push_to_token(client_token, &encode_refresh_icon());
     }
 
     /// Re-load and apply the currently selected wind-theme to `wind-ui`.
@@ -292,7 +414,30 @@ impl TigerCoordinator {
                 if changed {
                     info!("System theme changed: is_dark={is_dark}");
                     self.apply_current_theme();
+                    #[cfg(windows)]
+                    {
+                        let status = {
+                            let st = self.lock_state();
+                            self.build_status(&st)
+                        };
+                        self.publish_langbar_icon(&status);
+                        self.push_server.push_to_active(&encode_refresh_icon());
+                    }
                 }
+            }
+            UiEvent::Toolbar(action) => match action {
+                ToolbarAction::ToggleMode => {
+                    let _ = self.handle_toggle_mode();
+                }
+                ToolbarAction::ToggleS2t => self.toggle_traditional(),
+                ToolbarAction::OpenSettings => self.open_data_dir(),
+                _ => {}
+            },
+            UiEvent::RequestCandidateMenu { page_local, x, y } => {
+                self.open_candidate_context_menu(page_local, x, y);
+            }
+            UiEvent::RequestMainMenu(anchor) | UiEvent::RequestToolbarMenu { anchor, .. } => {
+                self.open_main_context_menu(anchor);
             }
             UiEvent::CandidateOp { op, page_local } => {
                 if matches!(op, CandidateOp::Delete) {
@@ -443,6 +588,8 @@ impl TigerCoordinator {
     fn broadcast_state(&self, st: &CoordState) {
         let status = self.build_status(st);
         let traditional = self.host.default_config().traditional_output;
+        #[cfg(windows)]
+        self.publish_langbar_icon(&status);
         let frame = encode_state_push(
             status.chinese_mode,
             status.full_width,
@@ -455,6 +602,9 @@ impl TigerCoordinator {
             &status.icon_label,
         );
         self.push_server.push_to_active(&frame);
+        let tooltip = build_langbar_tooltip(&status, traditional, st.input_blocked);
+        let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
+        self.push_server.push_to_active(&tip_frame);
         self.ui_tx.send(UiCommand::UpdateToolbar(ToolbarState {
             chinese_mode: status.chinese_mode,
             icon_label: status.icon_label,
@@ -948,6 +1098,47 @@ impl TigerCoordinator {
         ));
         items
     }
+
+    fn open_candidate_context_menu(&self, page_local: usize, x: i32, y: i32) {
+        let mut st = self.lock_state();
+        let cand_text = st
+            .last_snapshot
+            .as_ref()
+            .and_then(|s| s.candidates.get(page_local))
+            .map(|c| c.text.clone());
+        let copy_label = cand_text
+            .as_deref()
+            .map(|t| format!("复制「{t}」"))
+            .unwrap_or_else(|| "复制候选".into());
+        let forget_label = cand_text
+            .as_deref()
+            .map(|t| format!("忘记「{t}」习惯"))
+            .unwrap_or_else(|| "忘记此词习惯".into());
+        st.menu_open = true;
+        st.menu_candidate_target = Some(page_local);
+        drop(st);
+        self.ui_tx.send(UiCommand::ShowCandidateMenu {
+            items: vec![
+                MenuItemSpec::leaf(copy_label, MenuKind::Copy, true, false),
+                MenuItemSpec::leaf(
+                    forget_label,
+                    MenuKind::Op(CandidateOp::Delete),
+                    true,
+                    false,
+                ),
+            ],
+            anchor: MenuAnchor::at_point(x, y),
+        });
+    }
+
+    fn open_main_context_menu(&self, anchor: MenuAnchor) {
+        let mut st = self.lock_state();
+        let items = self.build_self_drawn_main_menu(&st);
+        st.menu_open = true;
+        st.menu_candidate_target = None;
+        drop(st);
+        self.ui_tx.send(UiCommand::ShowCandidateMenu { items, anchor });
+    }
 }
 
 impl MessageHandler for TigerCoordinator {
@@ -1141,23 +1332,32 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
-        let mut st = self.lock_state();
-        self.ensure_session_for_client(&mut st, data.client_token);
-        let blocked = data.disabled || (data.input_scope_mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
-        self.apply_input_block_state(&mut st, blocked);
-        if data.x != 0 || data.y != 0 {
-            st.caret_x = data.x;
-            st.caret_y = data.y;
-            if data.height > 0 {
-                st.caret_height = data.height;
+        let (status, _traditional, _input_blocked) = {
+            let mut st = self.lock_state();
+            self.ensure_session_for_client(&mut st, data.client_token);
+            let blocked = data.disabled || (data.input_scope_mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
+            self.apply_input_block_state(&mut st, blocked);
+            if data.x != 0 || data.y != 0 {
+                st.caret_x = data.x;
+                st.caret_y = data.y;
+                if data.height > 0 {
+                    st.caret_height = data.height;
+                }
+                st.caret_valid = true;
             }
-            st.caret_valid = true;
-        }
-        self.push_server.note_focus_gained(data.client_token);
+            self.push_server.note_focus_gained(data.client_token);
+            #[cfg(windows)]
+            self.push_server.set_active_token(data.client_token);
+            self.broadcast_state(&st);
+            (
+                self.build_status(&st),
+                self.host.default_config().traditional_output,
+                st.input_blocked,
+            )
+        };
         #[cfg(windows)]
-        self.push_server.set_active_token(data.client_token);
-        self.broadcast_state(&st);
-        Some(self.build_status(&st))
+        self.push_activation_status_data(data.client_token, &status, _traditional, _input_blocked);
+        Some(status)
     }
 
     fn handle_input_state_report(&self, _pid: u32, disabled: bool, _reason: u8, mask: u64) {
@@ -1185,12 +1385,21 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_ime_activated(&self, client_token: u64) -> Option<StatusUpdateData> {
-        let mut st = self.lock_state();
-        self.ensure_session_for_client(&mut st, client_token);
+        let (status, _traditional, _input_blocked) = {
+            let mut st = self.lock_state();
+            self.ensure_session_for_client(&mut st, client_token);
+            #[cfg(windows)]
+            self.push_server.set_active_token(client_token);
+            self.broadcast_state(&st);
+            (
+                self.build_status(&st),
+                self.host.default_config().traditional_output,
+                st.input_blocked,
+            )
+        };
         #[cfg(windows)]
-        self.push_server.set_active_token(client_token);
-        self.broadcast_state(&st);
-        Some(self.build_status(&st))
+        self.push_activation_status_data(client_token, &status, _traditional, _input_blocked);
+        Some(status)
     }
 
     fn handle_ime_deactivated(&self, client_token: u64) {
@@ -1471,45 +1680,9 @@ impl MessageHandler for TigerCoordinator {
                     });
                 }
                 if req.target >= 0 {
-                    let mut st = self.lock_state();
-                    let cand_text = st
-                        .last_snapshot
-                        .as_ref()
-                        .and_then(|s| s.candidates.get(req.target as usize))
-                        .map(|c| c.text.clone());
-                    let copy_label = cand_text
-                        .as_deref()
-                        .map(|t| format!("复制「{t}」"))
-                        .unwrap_or_else(|| "复制候选".into());
-                    let forget_label = cand_text
-                        .as_deref()
-                        .map(|t| format!("忘记「{t}」习惯"))
-                        .unwrap_or_else(|| "忘记此词习惯".into());
-                    st.menu_open = true;
-                    st.menu_candidate_target = Some(req.target as usize);
-                    drop(st);
-                    self.ui_tx.send(UiCommand::ShowCandidateMenu {
-                        items: vec![
-                            MenuItemSpec::leaf(copy_label, MenuKind::Copy, true, false),
-                            MenuItemSpec::leaf(
-                                forget_label,
-                                MenuKind::Op(CandidateOp::Delete),
-                                true,
-                                false,
-                            ),
-                        ],
-                        anchor: MenuAnchor::at_point(req.x, req.y),
-                    });
+                    self.open_candidate_context_menu(req.target as usize, req.x, req.y);
                 } else if req.target == menu_target::MENU_TARGET_MAIN {
-                    let mut st = self.lock_state();
-                    let items = self.build_self_drawn_main_menu(&st);
-                    st.menu_open = true;
-                    st.menu_candidate_target = None;
-                    drop(st);
-                    self.ui_tx.send(UiCommand::ShowCandidateMenu {
-                        items,
-                        anchor: MenuAnchor::at_point(req.x, req.y),
-                    });
+                    self.open_main_context_menu(MenuAnchor::at_point(req.x, req.y));
                 }
             }
             "menu.dismiss" => {
@@ -1707,6 +1880,17 @@ impl MessageHandler for TigerCoordinator {
         }
     }
 
+    fn handle_host_render_failed(&self, reason: u32) {
+        warn!(
+            reason,
+            "wind_tsf reported host-render failure; falling back to local LayeredWindow"
+        );
+    }
+
+    fn handle_show_context_menu(&self, x: i32, y: i32) {
+        self.open_main_context_menu(MenuAnchor::at_point(x, y));
+    }
+
     fn get_current_mode(
         &self,
         _client_token: u64,
@@ -1720,6 +1904,46 @@ impl MessageHandler for TigerCoordinator {
 
 fn clean_comment(raw: &str) -> String {
     raw.replace('⚡', "").trim().to_string()
+}
+
+/// Build the `wind_ui::langbar_icon::IconSpec` for Windows taskbar / language-bar SHM rendering.
+fn build_icon_spec(status: &StatusUpdateData) -> IconSpec {
+    IconSpec {
+        label: status.icon_label.clone(),
+        punct: if status.chinese_mode {
+            PunctBadge::Chinese
+        } else {
+            PunctBadge::None
+        },
+        full_width: status.full_width,
+        dimmed: false,
+        frame: 0,
+        english: !status.chinese_mode,
+    }
+}
+
+fn build_langbar_tooltip(
+    status: &StatusUpdateData,
+    traditional: bool,
+    input_blocked: bool,
+) -> String {
+    if input_blocked {
+        "虎码整句输入法 (安全输入/已禁用)".to_string()
+    } else if !status.chinese_mode {
+        "虎码整句输入法 (英文)".to_string()
+    } else if traditional {
+        "虎码整句输入法 (繁体)".to_string()
+    } else {
+        "虎码整句输入法 (中文)".to_string()
+    }
+}
+
+fn encode_utf16_le(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2081,5 +2305,67 @@ mod tests {
         coord.handle_menu_action_id(MENU_ID_PACK_BASE);
         let after_restore = coord.host.engine().enabled_packs();
         assert_eq!(after_restore.contains(&first_id), was_enabled);
+    }
+
+    #[test]
+    fn langbar_icon_spec_tracks_chinese_traditional_and_english_modes() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+
+        let status_zh = {
+            let st = coord.lock_state();
+            coord.build_status(&st)
+        };
+        let spec_zh = build_icon_spec(&status_zh);
+        assert_eq!(spec_zh.label, "虎");
+        assert!(!spec_zh.english);
+        assert_eq!(spec_zh.punct, PunctBadge::Chinese);
+        assert_eq!(
+            build_langbar_tooltip(&status_zh, false, false),
+            "虎码整句输入法 (中文)"
+        );
+
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_TRADITIONAL);
+        let status_trad = {
+            let st = coord.lock_state();
+            coord.build_status(&st)
+        };
+        let spec_trad = build_icon_spec(&status_trad);
+        assert_eq!(spec_trad.label, "繁");
+        assert!(!spec_trad.english);
+        assert_eq!(
+            build_langbar_tooltip(&status_trad, true, false),
+            "虎码整句输入法 (繁体)"
+        );
+
+        let _ = coord.handle_toggle_mode();
+        let status_en = {
+            let st = coord.lock_state();
+            coord.build_status(&st)
+        };
+        let spec_en = build_icon_spec(&status_en);
+        assert_eq!(spec_en.label, "英");
+        assert!(spec_en.english);
+        assert_eq!(spec_en.punct, PunctBadge::None);
+        assert_eq!(
+            build_langbar_tooltip(&status_en, true, false),
+            "虎码整句输入法 (英文)"
+        );
+    }
+
+    #[test]
+    fn windows_context_menu_and_toolbar_events_drive_ui() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        // Taskbar right-click (`CMD_SHOW_CONTEXT_MENU`) opens self-drawn main menu.
+        coord.handle_show_context_menu(500, 1020);
+        assert!(coord.lock_state().menu_open);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::ShowCandidateMenu { .. })
+        ));
+
+        // Toolbar mode toggle flips to English.
+        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleMode));
+        assert!(!coord.lock_state().chinese_mode);
     }
 }

@@ -48,13 +48,35 @@ swift build --package-path platform/wind/wind_macos
 ./platform/wind/scripts/install_macos.sh
 ```
 
+## Build & Test (Windows)
+
+```powershell
+# Build tiger-wind-service.exe (+crt-static,+avx2,+fma), wind_tsf.dll (x64) +
+# wind_tsf_x86.dll (Win32), core.tigerdict, Inno Setup setup.exe, and portable.zip
+.\platform\wind\scripts\build_windows.ps1
+
+# Optional: build high-capacity 20L tier or skip Inno Setup
+.\platform\wind\scripts\build_windows.ps1 -ModelTier 20l -SkipInstaller
+```
+
+- **Inno Setup installer**: [`installer/windows/tiger-mixed-ime-wind.iss`](installer/windows/tiger-mixed-ime-wind.iss)
+  writes `HKLM\Software\TigerMixedIME\InstallDir` (64-bit view), coordinates the
+  `InstallerRunning` guard, grants UWP/AppContainer `RX` ACLs, registers x64 + optional x86
+  TSF DLLs, and supports zero-reboot upgrades via rename-aside (`PrepareLockedFile`).
+- **Portable package**: includes `portable_mode` (keeps user SQLite/prefs in `<exe_dir>\user`),
+  [`installer/windows/install.bat`](installer/windows/install.bat), and
+  [`installer/windows/uninstall.bat`](installer/windows/uninstall.bat).
+
 ## Status by Platform
 
 - **macOS (`wind_macos` + `tiger-wind-service`)**: Ready to build, test, and install via
   `scripts/build_macos.sh` & `scripts/install_macos.sh`.
-- **Windows (`wind_tsf` + `tiger-wind-service`)**: Rebranded to `TigerMixedIME` CLSIDs,
-  `\\.\pipe\tiger_wind` owner-only Named Pipes (`FILE_FLAG_FIRST_PIPE_INSTANCE`), and
-  `Local\TigerIME_*` SHM, driving `wind_ui::manager::UiManager` on `cfg(not(ext_presenter))`.
+- **Windows (`wind_tsf` + `tiger-wind-service`)**: Complete first-class Windows 10/11 support:
+  `TigerMixedIME` CLSIDs, `\\.\pipe\tiger_wind` owner-only Named Pipes
+  (`FILE_FLAG_FIRST_PIPE_INSTANCE`), Windows dark-mode detection (`AppsUseLightTheme`),
+  pre-rendered multi-DPI language-bar icons (`Local\TigerIME_IconShm_v1`), in-band UWP/Start Menu
+  host rendering (`Local\TigerIME_SHM` / `Local\TigerIME_EVT`), portable mode & `InstallDir`
+  registry fallback, `scripts/build_windows.ps1`, Inno Setup installer, and portable ZIP.
 - **Linux (`wind_linux` + `tiger-wind-service --features linux-host`)**: Rebranded to
   Fcitx5 addon `tigerime` (`tiger-wind-service`), aligned with `/TigerIME.<uid>` SHM
   seqlock and `$XDG_RUNTIME_DIR/TigerMixedIME` UDS endpoints.

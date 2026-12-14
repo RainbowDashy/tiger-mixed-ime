@@ -1,4 +1,6 @@
-// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC handler and ShellExecCallback.
+// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC handler and ShellExecCallback,
+// and pass baseDir as lpCurrentDirectory + quoted command line (with --dev for WIND_DEV_VARIANT)
+// in CIPCClient::_StartService().
 #include "IPCClient.h"
 #include "FileLogger.h"
 #include "InstallPaths.h"
@@ -557,7 +559,14 @@ BOOL CIPCClient::_StartService()
     wcscat_s(exePath, MAX_PATH, L"\\");
     wcscat_s(exePath, MAX_PATH, WIND_SERVICE_EXE);
 
-    _LogDebug(L"Starting service: %s", exePath);
+    WCHAR cmdLine[MAX_PATH + 32];
+#ifdef WIND_DEV_VARIANT
+    _snwprintf_s(cmdLine, _countof(cmdLine), _TRUNCATE, L"\"%ls\" --dev", exePath);
+#else
+    _snwprintf_s(cmdLine, _countof(cmdLine), _TRUNCATE, L"\"%ls\"", exePath);
+#endif
+
+    _LogDebug(L"Starting service: %s (cwd=%s)", cmdLine, baseDir);
 
     STARTUPINFOW si = { sizeof(STARTUPINFOW) };
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -571,12 +580,16 @@ BOOL CIPCClient::_StartService()
     DWORD flags = CREATE_NEW_CONSOLE | CREATE_DEFAULT_ERROR_MODE;
 
     // 尝试脱离 Job 对象（某些宿主进程可能不允许，失败后回退）
-    if (!CreateProcessW(exePath, nullptr, nullptr, nullptr, FALSE,
-        flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi))
+    WCHAR cmdLineFirst[MAX_PATH + 32];
+    wcscpy_s(cmdLineFirst, cmdLine);
+    if (!CreateProcessW(exePath, cmdLineFirst, nullptr, nullptr, FALSE,
+        flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, baseDir, &si, &pi))
     {
-        // 回退：不使用 BREAKAWAY（部分进程可能限制此标志）
-        if (!CreateProcessW(exePath, nullptr, nullptr, nullptr, FALSE,
-            flags, nullptr, nullptr, &si, &pi))
+        // 回退：不使用 BREAKAWAY（部分进程可能限制此标志）；传入未修改的命令行副本
+        WCHAR cmdLineRetry[MAX_PATH + 32];
+        wcscpy_s(cmdLineRetry, cmdLine);
+        if (!CreateProcessW(exePath, cmdLineRetry, nullptr, nullptr, FALSE,
+            flags, nullptr, baseDir, &si, &pi))
         {
             _LogError(L"Failed to start service: error=%d", GetLastError());
             return FALSE;

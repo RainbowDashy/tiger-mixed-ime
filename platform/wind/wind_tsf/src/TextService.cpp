@@ -1,4 +1,5 @@
-// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC / ShellExecuteW callback.
+// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC / ShellExecuteW callback,
+// isolate hotkey hidden window class/message names, and rebrand UIElement description.
 #include "TextService.h"
 #include "FocusInputScopePolicy.h"
 #include "EditableContextPolicy.h"
@@ -1726,7 +1727,7 @@ void CTextService::_UninitThreadMgrEventSink()
 // 让对方立即重试注册。消息 ID 用 RegisterWindowMessage 全局注册，各进程取到相同 ID。
 static UINT GetRetryHotkeyMessageId()
 {
-    static UINT s_msg = RegisterWindowMessageW(L"WindInputHotkeyRetry_v1");
+    static UINT s_msg = RegisterWindowMessageW(L"TigerIMEHotkeyRetry_v1");
     return s_msg;
 }
 
@@ -1774,11 +1775,11 @@ static constexpr ULONGLONG kActivateSettleMs = 250;
 // 窗口类名按 Debug / Release 区分（class name 是 per-process 不会跨进程冲突，但
 // 命名约定与 pipe / CLSID 等其他跨进程资源保持一致，便于 Spy++ 等工具区分两版本）。
 #ifdef WIND_DEV_VARIANT
-static const wchar_t* kHotkeyWndClassName = L"WindInputHotkeyWndDebug";
-static const wchar_t* kHotkeyWndTitle     = L"WindInputHotkeyDebug";
+static const wchar_t* kHotkeyWndClassName = L"TigerIMEHotkeyWndDebug";
+static const wchar_t* kHotkeyWndTitle     = L"TigerIMEHotkeyDebug";
 #else
-static const wchar_t* kHotkeyWndClassName = L"WindInputHotkeyWnd";
-static const wchar_t* kHotkeyWndTitle     = L"WindInputHotkey";
+static const wchar_t* kHotkeyWndClassName = L"TigerIMEHotkeyWnd";
+static const wchar_t* kHotkeyWndTitle     = L"TigerIMEHotkey";
 #endif
 // 候选热键（置顶/删除）的 id 段。id 与组合键之间没有约定：注册时按服务端 SESSION 热键表的迭代序顺次取 id，
 // 并把 (id, rawHash) 记进 _candidateHotkeyIds，WM_HOTKEY 分发处反解，与加词热键同构。
@@ -2168,7 +2169,7 @@ LRESULT CALLBACK CTextService::_HotkeyWndProc(HWND hWnd, UINT msg, WPARAM wParam
                 if (self->_hotkeysActive) self->_UnregisterCandidateHotkeys();
                 if (self->_addWordHotkeysActive) self->_UnregisterAddWordHotkeys();
                 // 通知前台 IME 立即重试
-                const wchar_t* classNames[] = { L"WindInputHotkeyWnd", L"WindInputHotkeyWndDebug" };
+                const wchar_t* classNames[] = { L"TigerIMEHotkeyWnd", L"TigerIMEHotkeyWndDebug" };
                 UINT retryMsg = GetRetryHotkeyMessageId();
                 for (auto cls : classNames)
                 {
@@ -2221,7 +2222,7 @@ LRESULT CALLBACK CTextService::_HotkeyWndProc(HWND hWnd, UINT msg, WPARAM wParam
                 if (self->_addWordHotkeysActive) self->_UnregisterAddWordHotkeys();
                 // 通知前台进程的 IME hidden window 立即重试注册（避免它要等下次
                 // 候选变化才发现热键空了）。两个变体的 class name 都搜。
-                const wchar_t* classNames[] = { L"WindInputHotkeyWnd", L"WindInputHotkeyWndDebug" };
+                const wchar_t* classNames[] = { L"TigerIMEHotkeyWnd", L"TigerIMEHotkeyWndDebug" };
                 UINT retryMsg = GetRetryHotkeyMessageId();
                 for (auto cls : classNames)
                 {
@@ -2389,7 +2390,7 @@ static constexpr DWORD kUiElementAllFlags =
 STDAPI CTextService::GetDescription(BSTR* pbstrDescription)
 {
     if (pbstrDescription == nullptr) return E_INVALIDARG;
-    *pbstrDescription = SysAllocString(L"WindInput Candidate List");
+    *pbstrDescription = SysAllocString(L"TigerMixedIME Candidate List");
     return *pbstrDescription ? S_OK : E_OUTOFMEMORY;
 }
 
