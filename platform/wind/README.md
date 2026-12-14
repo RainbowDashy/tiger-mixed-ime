@@ -67,6 +67,20 @@ swift build --package-path platform/wind/wind_macos
   [`installer/windows/install.bat`](installer/windows/install.bat), and
   [`installer/windows/uninstall.bat`](installer/windows/uninstall.bat).
 
+## Build & Test (Android)
+
+```bash
+# Run UniFFI bridge unit & integration tests on host
+cargo test --manifest-path platform/wind/Cargo.toml -p wind-android
+
+# Build signed/aligned Android APK (arm64-v8a, compact 10l tier by default, 16 KB page-aligned)
+./platform/wind/scripts/build_android.sh release
+
+# Optional: Max Accuracy 20L tier, 3-gram lite tier, or multi-ABI debug build
+TIGER_ANDROID_MODEL_TIER=20l ./platform/wind/scripts/build_android.sh release
+TIGER_ANDROID_ABIS="arm64-v8a,x86_64" ./platform/wind/scripts/build_android.sh debug
+```
+
 ## Status by Platform
 
 - **macOS (`wind_macos` + `tiger-wind-service`)**: Ready to build, test, and install via

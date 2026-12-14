@@ -27,6 +27,7 @@ use wind_ipc::protocol::{
     TOGGLE_CAPSLOCK, menu_pointer, menu_target,
 };
 use wind_keys::keymap;
+#[cfg(any(windows, test))]
 use wind_ui::langbar_icon::{IconSpec, PunctBadge};
 use wind_ui_types::candidate::{CandidateItem, TooltipDoc};
 use wind_ui_types::menu::{
@@ -1907,6 +1908,7 @@ fn clean_comment(raw: &str) -> String {
 }
 
 /// Build the `wind_ui::langbar_icon::IconSpec` for Windows taskbar / language-bar SHM rendering.
+#[cfg(any(windows, test))]
 fn build_icon_spec(status: &StatusUpdateData) -> IconSpec {
     IconSpec {
         label: status.icon_label.clone(),
