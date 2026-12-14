@@ -563,11 +563,22 @@ fn anim_window(tag: &str, motion: fn() -> bool) -> CandidateWindow {
 }
 
 /// 装饰右上角的像素（BGRA）：装饰挂在窗体右上外侧，缓冲右上角就是它。
+/// Windows 上 `DecorHit::Pass` 拆到独立的 `pass_window`，主缓冲该处透明，回落读 `pass_window`。
 fn decor_px(w: &CandidateWindow) -> [u8; 4] {
-    let (bw, _) = w.window.size();
-    let o = ((bw - 1) * 4) as usize;
-    let b = w.window.buffer();
-    [b[o], b[o + 1], b[o + 2], b[o + 3]]
+    let top_right = |win: &crate::window::LayeredWindow| {
+        let (bw, _) = win.size();
+        let o = ((bw - 1) * 4) as usize;
+        let b = win.buffer();
+        [b[o], b[o + 1], b[o + 2], b[o + 3]]
+    };
+    let px = top_right(&w.window);
+    #[cfg(windows)]
+    if px == [0, 0, 0, 0] {
+        if let Some(pw) = &w.pass_window {
+            return top_right(pw);
+        }
+    }
+    px
 }
 
 /// 期限在 `now` 之后 `max` 之内。
