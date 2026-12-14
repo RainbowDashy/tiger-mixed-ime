@@ -452,6 +452,8 @@ pub struct CandidateWindow {
     checked_theme_families: Vec<(String, String)>,
     /// DPI 缩放（主题几何为逻辑像素，渲染时乘此）
     scale: f32,
+    #[cfg(test)]
+    scale_locked: bool,
     /// 竖排布局（候选纵向堆叠）；默认横排。来自 ui.candidate.layout。
     vertical: bool,
     /// 候选文字节点的字族覆盖（方案级 `[candidate] font_family`）；空 = 不覆盖。
@@ -606,6 +608,8 @@ impl CandidateWindow {
             ),
             checked_theme_families: Vec::new(),
             scale: CandidateWindowConfig::get_dpi_scale(),
+            #[cfg(test)]
+            scale_locked: false,
             vertical: false,
             rotated: false,
             upright: false,
@@ -1024,6 +1028,7 @@ impl CandidateWindow {
     fn mark_visible(&mut self) {
         if !self.visible {
             self.mouse.borrow_mut().reset_hover();
+            self.anim_start = Instant::now();
         }
         self.visible = true;
         self.pixel_release.shown();
@@ -1418,6 +1423,13 @@ impl CandidateWindow {
         // DPI 动态化：按光标所在显示器实时取缩放，换显示器后自动按新 DPI 渲染。
         // 本路径一直按光标点取，不像另两个渲染入口那样在固定位置模式下改按固定点取；
         // 三份管线合并时保持原样，没有顺手统一。
+        #[cfg(test)]
+        let new_scale = if self.scale_locked {
+            self.scale
+        } else {
+            crate::dpi::scale_for_point(self.x, self.y)
+        };
+        #[cfg(not(test))]
         let new_scale = crate::dpi::scale_for_point(self.x, self.y);
         self.show_at(new_scale, Instant::now());
     }
@@ -1548,6 +1560,13 @@ impl CandidateWindow {
             Some(f) if f != (0, 0) => f,
             _ => (self.x, self.y),
         };
+        #[cfg(test)]
+        let new_scale = if self.scale_locked {
+            self.scale
+        } else {
+            crate::dpi::scale_for_point(dpi_x, dpi_y)
+        };
+        #[cfg(not(test))]
         let new_scale = crate::dpi::scale_for_point(dpi_x, dpi_y);
         if (new_scale - self.scale).abs() > 0.01 {
             self.scale = new_scale;
@@ -1784,6 +1803,13 @@ impl CandidateWindow {
             Some(f) if f != (0, 0) => f,
             _ => (self.x, self.y),
         };
+        #[cfg(test)]
+        let new_scale = if self.scale_locked {
+            self.scale
+        } else {
+            crate::dpi::scale_for_point(dpi_x, dpi_y)
+        };
+        #[cfg(not(test))]
         let new_scale = crate::dpi::scale_for_point(dpi_x, dpi_y);
         if (new_scale - self.scale).abs() > 0.01 {
             self.scale = new_scale;

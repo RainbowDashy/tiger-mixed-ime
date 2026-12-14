@@ -1,8 +1,12 @@
-//! Windows 命名共享内存写端（HostRender SHM）
+//! Windows 命名共享内存写端（HostRender / Icon SHM）
 //!
-//! 与 Go `internal/bridge/shared_memory.go` 对齐：
-//! CreateFileMappingW(page-file backed) + AppContainer SDDL，
-//! 由 wind_tsf.dll 侧用 OpenFileMappingW 以只读权限打开。
+//! Modified 2026-12-14 for tiger-mixed-ime: use read-only AppContainer `SDDL_SHM`
+//! (`create_shm_security_attributes`), expose raw pointer accessors (`as_mut_ptr`,
+//! `as_ptr`, `capacity`) instead of `&mut [u8]` over shared views, and write frames via
+//! lock-free seqlock `encode_frame_into_raw` / `encode_hidden_into_raw`.
+//!
+//! CreateFileMappingW(page-file backed) + hardened SDDL，
+//! 由 wind_tsf.dll 侧用 OpenFileMappingW 以只读权限（FILE_MAP_READ）打开。
 
 #![cfg(windows)]
 
@@ -16,7 +20,7 @@ use windows::Win32::System::Memory::{
 };
 
 use crate::shared_render_frame::{
-    FrameParams, FrameTooLarge, encode_frame_into, encode_hidden_into,
+    FrameParams, FrameTooLarge, encode_frame_into_raw, encode_hidden_into_raw,
 };
 
 #[cfg(test)]
@@ -27,10 +31,18 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[inline]
+fn next_nonzero_seq(cur: u32) -> u32 {
+    match cur.wrapping_add(1) {
+        0 => 1,
+        s => s,
+    }
+}
+
 /// Windows 命名共享内存（page-file backed）写端
 ///
-/// - 创建时附加与 bridge pipe 相同的 SDDL，允许 AppContainer/UWP 进程 OpenFileMappingW。
-/// - `write_frame` / `write_hidden` 内部维护单调递增 sequence，序号先提交后写帧。
+/// - 创建时附加只读 AppContainer SDDL（`AC` 仅 `GR` = `FILE_MAP_READ`，无 `WD`）。
+/// - `write_frame` / `write_hidden` 内部维护单调递增非零 sequence（0 保留为写中哨兵）。
 pub struct WindowsSharedMemory {
     handle: HANDLE,
     ptr: *mut u8,
@@ -39,21 +51,25 @@ pub struct WindowsSharedMemory {
     sequence: u32,
 }
 
-// SAFETY: 访问由调用方单线程序列化（HostRenderSink 持有 &mut）
+// SAFETY: 访问由调用方单线程序列化（HostRenderSink / IconShm 持有 &mut）
 unsafe impl Send for WindowsSharedMemory {}
 
 impl WindowsSharedMemory {
     /// 创建命名共享内存（page-file backed），大小为 `size` 字节。
     ///
-    /// 名称格式应为 `"Local\\WindXxx"` 或 `"Global\\WindXxx"`。
+    /// 名称格式应为 `"Local\\TigerIME_..."`。
     pub fn create(name: &str, size: usize) -> io::Result<Self> {
-        // 构建与 bridge pipe 相同的 SDDL 安全属性，允许 AppContainer 打开
-        let sd = crate::security::create_pipe_security_attributes();
-        let sa = sd.as_ref().map(|s| SECURITY_ATTRIBUTES {
+        let sd = crate::security::create_shm_security_attributes().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to construct SDDL_SHM security descriptor",
+            )
+        })?;
+        let sa = SECURITY_ATTRIBUTES {
             nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: s.as_ptr() as *mut _,
+            lpSecurityDescriptor: sd.as_ptr() as *mut _,
             bInheritHandle: false.into(),
-        });
+        };
 
         let name_w = to_wide(name);
         let size_u64 = size as u64;
@@ -63,7 +79,7 @@ impl WindowsSharedMemory {
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                sa.as_ref().map(|s| s as *const _),
+                Some(&sa as *const _),
                 PAGE_READWRITE,
                 hi,
                 lo,
@@ -100,14 +116,22 @@ impl WindowsSharedMemory {
         self.size
     }
 
-    /// 整段映射的可写视图，供**自带布局与并发协议**的使用方（如语言栏图标 SHM）。
-    ///
-    /// [`Self::write_frame`] 那套是 host-render 帧格式专用；图标 SHM 走的是
-    /// 双缓冲 + seqlock，布局完全不同，故这里只出借原始字节、不施加任何格式。
-    /// 调用方负责保证写入不越界、并在切换活动 slot 前完成数据写入。
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: ptr/size 来自成功的 MapViewOfFile，生命周期由 &mut self 约束
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
+    /// 返回映射字节容量（与 `PosixSharedMemory::capacity` 对齐）
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.size
+    }
+
+    /// 返回映射区原始可变指针（避免在跨进程共享视图上构造 `&mut [u8]`）
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// 返回映射区原始只读指针
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
     }
 
     /// 编码并写入一帧可见帧。
@@ -115,34 +139,39 @@ impl WindowsSharedMemory {
     /// 内部自增 sequence，以新序号覆盖 `p.sequence`，成功返回新 seq。
     /// 失败（FrameTooLarge）时不递增 sequence。
     pub fn write_frame(&mut self, p: &FrameParams) -> Result<u32, FrameTooLarge> {
-        let new_seq = self.sequence + 1;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) };
-        // 仅在 encode 成功后才提交序号（与 brief 语义对齐：失败不递增）
-        encode_frame_into(
-            dst,
-            &FrameParams {
-                sequence: new_seq,
-                x: p.x,
-                y: p.y,
-                width: p.width,
-                height: p.height,
-                bgra: p.bgra,
-                rects: p.rects,
-                rendered_hover_index: p.rendered_hover_index,
-                target_instance_id: p.target_instance_id,
-                software_shadow: p.software_shadow,
-                pass: p.pass,
-            },
-        )?;
+        let new_seq = next_nonzero_seq(self.sequence);
+        // SAFETY: `self.ptr` 来自成功的 `MapViewOfFile(FILE_MAP_ALL_ACCESS, size)`，单写者 `&mut self`。
+        unsafe {
+            encode_frame_into_raw(
+                self.as_mut_ptr(),
+                self.capacity(),
+                &FrameParams {
+                    sequence: new_seq,
+                    x: p.x,
+                    y: p.y,
+                    width: p.width,
+                    height: p.height,
+                    bgra: p.bgra,
+                    rects: p.rects,
+                    rendered_hover_index: p.rendered_hover_index,
+                    target_instance_id: p.target_instance_id,
+                    software_shadow: p.software_shadow,
+                    pass: p.pass,
+                },
+            )?;
+        }
         self.sequence = new_seq;
         Ok(new_seq)
     }
 
     /// 写入"隐藏"帧（flags=0，不可见），sequence 递增，返回新 seq。
     pub fn write_hidden(&mut self, target_instance_id: u32) -> u32 {
-        self.sequence += 1;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) };
-        encode_hidden_into(dst, self.sequence, target_instance_id);
+        let new_seq = next_nonzero_seq(self.sequence);
+        // SAFETY: 同 `write_frame`。
+        unsafe {
+            encode_hidden_into_raw(self.as_mut_ptr(), self.capacity(), new_seq, target_instance_id);
+        }
+        self.sequence = new_seq;
         self.sequence
     }
 
@@ -150,11 +179,19 @@ impl WindowsSharedMemory {
     #[cfg(test)]
     pub fn read_back(&self) -> (SharedRenderHeader, Vec<u8>) {
         let hdr: SharedRenderHeader =
-            unsafe { std::ptr::read_unaligned(self.ptr as *const SharedRenderHeader) };
+            unsafe { std::ptr::read_unaligned(self.as_ptr() as *const SharedRenderHeader) };
         let n =
             ({ hdr.data_size } as usize).min(self.size.saturating_sub(SharedRenderHeader::SIZE));
-        let slice = unsafe { std::slice::from_raw_parts(self.ptr, self.size) };
-        let pixels = slice[SharedRenderHeader::SIZE..SharedRenderHeader::SIZE + n].to_vec();
+        let mut pixels = vec![0u8; n];
+        if n > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.as_ptr().add(SharedRenderHeader::SIZE),
+                    pixels.as_mut_ptr(),
+                    n,
+                );
+            }
+        }
         (hdr, pixels)
     }
 }
@@ -243,7 +280,7 @@ mod tests {
 
     #[test]
     fn create_write_and_open_readback() {
-        let name = format!("Local\\WindTestShm{}", std::process::id());
+        let name = format!("Local\\TigerTestShm{}", std::process::id());
         let mut shm = WindowsSharedMemory::create(&name, 1 << 20).unwrap();
         let bgra = vec![0x7Fu8; 4 * 4 * 4];
         let rects = [HostRenderHitRect {
@@ -269,7 +306,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seq, 1);
-        // 用原生 OpenFileMappingW 以读权限二次打开（模拟 DLL 端），校验字节可见
         let (hdr, pixels) = open_readonly_and_read(&name);
         assert_eq!({ hdr.sequence }, 1);
         assert_eq!({ hdr.target_instance_id }, 42);
@@ -279,16 +315,15 @@ mod tests {
     #[test]
     fn named_event_create_and_signal() {
         use crate::named_event::NamedEvent;
-        let name = format!("Local\\WindTestEvt{}", std::process::id());
+        let name = format!("Local\\TigerTestEvt{}", std::process::id());
         let evt = NamedEvent::create(&name).unwrap();
         evt.signal();
-        // 以 OpenEventW + WaitForSingleObject(0) 验证已置信号（auto-reset：等待成功即被消费）
         assert!(open_and_wait0(&name));
     }
 
     #[test]
     fn write_hidden_bumps_sequence_and_clears_visible() {
-        let name = format!("Local\\WindTestShmHide{}", std::process::id());
+        let name = format!("Local\\TigerTestShmHide{}", std::process::id());
         let mut shm = WindowsSharedMemory::create(&name, 4096).unwrap();
         let s1 = shm
             .write_frame(&FrameParams {

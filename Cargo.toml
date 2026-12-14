@@ -11,6 +11,13 @@ members = [
     "crates/tiger-cli",
     "crates/tiger-wasm",
 ]
+exclude = [
+    "platform/wind",
+    "platform/windows",
+]
+
+[workspace.package]
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 memmap2 = "0.9"

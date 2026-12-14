@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: document valid NSRange(NSNotFound, 0)
+// and add optional substring(for:) lookback query for UTF-16 surrogate safety.
 import Foundation
 
 // TextInputClient — IMKTextInput 的最小化抽象, 仅暴露我们 commit/composition 路径
@@ -13,7 +15,7 @@ import Foundation
 //   - 单测里用 InMemoryTextInputClient 实现协议, 记录调用历史
 public protocol TextInputClient: AnyObject {
     /// 替换 marked text 或在当前光标插入新文本 (commit).
-    /// replacementRange = NSRange(NSNotFound, NSNotFound) 表示"替换当前 marked
+    /// replacementRange = NSRange(location: NSNotFound, length: 0) 表示"替换当前 marked
     /// text" (IMKit 标准用法).
     func insertText(_ text: String, replacementRange: NSRange)
 
@@ -26,8 +28,13 @@ public protocol TextInputClient: AnyObject {
     /// 智能符号替换据此把 replacementRange 锚定到"光标前 N 个字符"。
     /// 默认实现返回 NSNotFound（无法定位），由调用方降级为仅插入。
     func selectedRange() -> NSRange
+
+    /// 读取宿主文本框在指定 UTF-16 范围内的纯文本（用于防止退格替换切裂 UTF-16 代理对）。
+    /// 默认返回 nil（不支持读取时由调用方回退）。
+    func substring(for range: NSRange) -> String?
 }
 
 public extension TextInputClient {
     func selectedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+    func substring(for range: NSRange) -> String? { nil }
 }

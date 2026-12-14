@@ -1,4 +1,6 @@
-# wind_linux：清风输入法的 Fcitx5 addon（C++17；新版 Fcitx5 头文件下自动升 C++20）。
+# wind_linux：Tiger Mixed IME 的 Fcitx5 addon（C++17；新版 Fcitx5 头文件下自动升 C++20）。
+# Modified 2026-12-14 for tiger-mixed-ime: fix WIND_PROTOCOL_RS path to
+# `../crates/wind-ipc/src/protocol.rs` and guard optional `data/icons/hicolor` install.
 #
 #   eval "$(scripts/linux/bootstrap-sdk.sh env)"      # 无 root 机器上先引入用户前缀 SDK
 #   cmake -S wind_linux -B wind_linux/build -G Ninja
@@ -74,7 +76,7 @@ foreach(t codec_test keymap_test router_test bridge_test protocol_sync_test shm_
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE windcore)
     target_compile_definitions(${t} PRIVATE
-        WIND_PROTOCOL_RS="${CMAKE_CURRENT_SOURCE_DIR}/../wind_input/crates/wind-ipc/src/protocol.rs"
+        WIND_PROTOCOL_RS="${CMAKE_CURRENT_SOURCE_DIR}/../crates/wind-ipc/src/protocol.rs"
         WIND_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
@@ -189,7 +191,9 @@ if(WIND_BUILD_ADDON)
     # mimetypes/ 下方案包、主题包的文件类型图标）：成品入库，分别由 scripts/linux/gen-icons.py、
     # wind-ui 的 gen_tray_icons 例子与 scripts/linux/gen-mime-icons.py 一次性生成，构建与打包都
     # 不需要额外工具。
-    install(DIRECTORY data/icons/hicolor DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor")
+        install(DIRECTORY data/icons/hicolor DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
+    endif()
     # GNOME Shell 扩展：只在这次构建真的编了客户端时安装，避免没有 Wayland/gio 的包带一份用不上的扩展。
     # 启用步骤见 gnome-shell-extension/README.md（装上文件不会自动启用）。
     if(WIND_GNOME_CARET_EXT)

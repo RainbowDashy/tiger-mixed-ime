@@ -1,3 +1,6 @@
+// Modified 2026-12-14 for tiger-mixed-ime: assign fresh unique TigerMixedIME
+// CLSID/GUIDs (never colliding with WindInput) and rename IPC pipes to
+// `tiger_wind` / `tiger_wind_push`.
 #include "Globals.h"
 #include <appmodel.h>
 #include <sddl.h>  // ConvertSidToStringSidW（per-user 管道名）
@@ -17,49 +20,49 @@
 HINSTANCE g_hInstance = nullptr;
 LONG g_lServerLock = 0;
 
-// GUID 定义
+// GUID 定义（Tiger Mixed IME 独立 GUID，绝不覆盖 WindInput 注册项）
 #ifdef WIND_DEV_VARIANT
-// Debug variant GUIDs (DEBx series, coexists with release)
-// {99C2DEB0-5C57-45A2-9C63-FB54B34FD90A}
+// Debug variant GUIDs (746967Dx series, coexists with release)
+// {746967D0-8B4E-4C1D-A5E9-3F2A81D6C400}
 const CLSID c_clsidTextService =
-    { 0x99c2deb0, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x746967d0, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x00 } };
 
-// {99C2DEB1-5C57-45A2-9C63-FB54B34FD90A}
+// {746967D1-8B4E-4C1D-A5E9-3F2A81D6C401}
 const GUID c_guidProfile =
-    { 0x99c2deb1, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x746967d1, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x01 } };
 
-// {99C2DEB2-5C57-45A2-9C63-FB54B34FD90A}
+// {746967D2-8B4E-4C1D-A5E9-3F2A81D6C402}
 const GUID c_guidLangBarItemButton =
-    { 0x99c2deb2, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x746967d2, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x02 } };
 
-// {99C2DEB3-5C57-45A2-9C63-FB54B34FD90A}
+// {746967D3-8B4E-4C1D-A5E9-3F2A81D6C403}
 const GUID c_guidDisplayAttributeInput =
-    { 0x99c2deb3, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x746967d3, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x03 } };
 
-// {99C2DEB4-5C57-45A2-9C63-FB54B34FD90A}
+// {746967D4-8B4E-4C1D-A5E9-3F2A81D6C404}
 const GUID c_guidDisplayAttributeConverted =
-    { 0x99c2deb4, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x746967d4, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x04 } };
 #else
-// Release GUIDs (EE3x series)
-// {99C2EE30-5C57-45A2-9C63-FB54B34FD90A}
+// Release GUIDs (7469673x series)
+// {74696730-8B4E-4C1D-A5E9-3F2A81D6C400}
 const CLSID c_clsidTextService =
-    { 0x99c2ee30, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x74696730, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x00 } };
 
-// {99C2EE31-5C57-45A2-9C63-FB54B34FD90A}
+// {74696731-8B4E-4C1D-A5E9-3F2A81D6C401}
 const GUID c_guidProfile =
-    { 0x99c2ee31, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x74696731, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x01 } };
 
-// {99C2EE32-5C57-45A2-9C63-FB54B34FD90A}
+// {74696732-8B4E-4C1D-A5E9-3F2A81D6C402}
 const GUID c_guidLangBarItemButton =
-    { 0x99c2ee32, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x74696732, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x02 } };
 
-// {99C2EE33-5C57-45A2-9C63-FB54B34FD90A}
+// {74696733-8B4E-4C1D-A5E9-3F2A81D6C403}
 const GUID c_guidDisplayAttributeInput =
-    { 0x99c2ee33, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x74696733, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x03 } };
 
-// {99C2EE34-5C57-45A2-9C63-FB54B34FD90A}
+// {74696734-8B4E-4C1D-A5E9-3F2A81D6C404}
 const GUID c_guidDisplayAttributeConverted =
-    { 0x99c2ee34, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+    { 0x74696734, 0x8b4e, 0x4c1d, { 0xa5, 0xe9, 0x3f, 0x2a, 0x81, 0xd6, 0xc4, 0x04 } };
 #endif
 
 LONG DllAddRef()
@@ -221,13 +224,13 @@ namespace {
 
 // 主/推送管道名：进程内惰性求值一次（含 SID），静态局部存活至进程退出，
 // 故返回的 c_str() 全程有效。变体后缀由 WIND_DEV_VARIANT 决定，须与 Rust
-// 端的 wind_input{_dev} / wind_input_push{_dev} 完全一致。
+// 端的 tiger_wind{_dev} / tiger_wind_push{_dev} 完全一致。
 const wchar_t* WindPipeName()
 {
 #ifdef WIND_DEV_VARIANT
-    static const std::wstring name = _BuildPipeName(L"wind_input_dev");
+    static const std::wstring name = _BuildPipeName(L"tiger_wind_dev");
 #else
-    static const std::wstring name = _BuildPipeName(L"wind_input");
+    static const std::wstring name = _BuildPipeName(L"tiger_wind");
 #endif
     return name.c_str();
 }
@@ -235,9 +238,9 @@ const wchar_t* WindPipeName()
 const wchar_t* WindPushPipeName()
 {
 #ifdef WIND_DEV_VARIANT
-    static const std::wstring name = _BuildPipeName(L"wind_input_push_dev");
+    static const std::wstring name = _BuildPipeName(L"tiger_wind_push_dev");
 #else
-    static const std::wstring name = _BuildPipeName(L"wind_input_push");
+    static const std::wstring name = _BuildPipeName(L"tiger_wind_push");
 #endif
     return name.c_str();
 }

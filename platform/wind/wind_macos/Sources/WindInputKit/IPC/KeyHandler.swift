@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add layout-aware ASCII -> Windows VK
+// resolution in encodeKeyEvent for non-QWERTY layouts (Dvorak, Colemak, ISO, JIS).
 import Cocoa
 
 
@@ -139,6 +141,97 @@ public enum KeyHandler {
         return flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
     }
 
+    /// 判断物理 keyCode 是否为小键盘 (0x41...0x5C) 或控制/导航/功能键 (不走字符布局重映射)。
+    public static func isKeypadOrControlKeyCode(_ macKeyCode: UInt16) -> Bool {
+        if (0x41...0x5C).contains(macKeyCode) { return true }
+        if (0x60...0x7E).contains(macKeyCode) { return true }
+        switch macKeyCode {
+        case 0x24, 0x30, 0x31, 0x33, 0x35: // Return, Tab, Space, Backspace, Escape
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 把键盘布局翻译出的单个可打印 ASCII 字符映射为服务端 `vk_to_ascii` 期望的 `(Win VK, 是否带 Shift)`。
+    /// 字母键返回 `shiftedSymbol = nil`，保留物理 Shift / CapsLock 原有修饰位。
+    public static func asciiToWindowsVK(_ scalar: UnicodeScalar) -> (vk: UInt32, shiftedSymbol: Bool?)? {
+        let v = scalar.value
+        if (0x61...0x7A).contains(v) { // a-z
+            return (0x41 + (v - 0x61), nil)
+        }
+        if (0x41...0x5A).contains(v) { // A-Z
+            return (0x41 + (v - 0x41), nil)
+        }
+        if (0x30...0x39).contains(v) { // 0-9
+            return (0x30 + (v - 0x30), false)
+        }
+        switch scalar {
+        // 标准 OEM 标点（未按 Shift 态）
+        case ";":  return (0xBA, false) // VK_OEM_1
+        case "=":  return (0xBB, false) // VK_OEM_PLUS
+        case ",":  return (0xBC, false) // VK_OEM_COMMA
+        case "-":  return (0xBD, false) // VK_OEM_MINUS
+        case ".":  return (0xBE, false) // VK_OEM_PERIOD
+        case "/":  return (0xBF, false) // VK_OEM_2
+        case "`":  return (0xC0, false) // VK_OEM_3
+        case "[":  return (0xDB, false) // VK_OEM_4
+        case "\\": return (0xDC, false) // VK_OEM_5
+        case "]":  return (0xDD, false) // VK_OEM_6
+        case "'":  return (0xDE, false) // VK_OEM_7
+        // 标准 OEM 标点与顶排数字在 Shift (或 JIS/ISO 独立键位) 下产出的 ASCII 符号：
+        // `NSEvent.charactersIgnoringModifiers` 仍包含 Shift 的效果，同步对齐 ModShift 位让服务端
+        // `vk_to_ascii` 还原出用户键盘布局真实打出的字符（如 Dvorak `:`、JIS `"` / `_` / `^`）。
+        case ":":  return (0xBA, true)
+        case "+":  return (0xBB, true)
+        case "<":  return (0xBC, true)
+        case "_":  return (0xBD, true)
+        case ">":  return (0xBE, true)
+        case "?":  return (0xBF, true)
+        case "~":  return (0xC0, true)
+        case "{":  return (0xDB, true)
+        case "|":  return (0xDC, true)
+        case "}":  return (0xDD, true)
+        case "\"": return (0xDE, true)
+        case ")":  return (0x30, true)
+        case "!":  return (0x31, true)
+        case "@":  return (0x32, true)
+        case "#":  return (0x33, true)
+        case "$":  return (0x34, true)
+        case "%":  return (0x35, true)
+        case "^":  return (0x36, true)
+        case "&":  return (0x37, true)
+        case "*":  return (0x38, true)
+        case "(":  return (0x39, true)
+        default:
+            return nil
+        }
+    }
+
+    /// 结合当前键盘布局 (`charactersIgnoringModifiers`) 与物理 `keyCode` 解析 `(Win VK, modifiers)`。
+    /// 非宿主快捷键且非小键盘/控制键时优先按布局产出的 ASCII 字符映射，支持 Dvorak / Colemak / ISO / JIS。
+    public static func resolveLayoutVK(keyCode: UInt16,
+                                       modifierFlags: NSEvent.ModifierFlags,
+                                       charactersIgnoringModifiers: String?) -> (vk: UInt32, modifiers: UInt32) {
+        var mods = toModifiers(modifierFlags)
+        if !isHostShortcut(modifierFlags),
+           !isKeypadOrControlKeyCode(keyCode),
+           let chars = charactersIgnoringModifiers,
+           chars.unicodeScalars.count == 1,
+           let scalar = chars.unicodeScalars.first,
+           let mapped = asciiToWindowsVK(scalar) {
+            if let needShift = mapped.shiftedSymbol {
+                if needShift {
+                    mods |= 0x0001
+                } else {
+                    mods &= ~UInt32(0x0001)
+                }
+            }
+            return (mapped.vk, mods)
+        }
+        return (toWindowsVK(keyCode), mods)
+    }
+
     /// 把 NSEvent 编码成可发送的 KeyEvent 帧字节 (含 header).
     /// `seq` 由调用方维护自增, 用于服务端 stale 检测.
     ///
@@ -149,21 +242,24 @@ public enum KeyHandler {
     /// `seqChar`: 输入序列末字符代表值, 传 `router.seqTracker.seqChar`（见 [`InputSequenceTracker`]）。
     public static func encodeKeyEvent(_ event: NSEvent, seq: UInt16, prevChar: UInt16 = 0,
                                       seqChar: UInt16 = 0) -> Data? {
-        let vk = toWindowsVK(event.keyCode)
-        // VK==0 的键我们不发, 让 IMKit 自行 PassThrough.
-        // (Modifier keys 本身的 keyDown/keyUp 在 IMKit 通常以 .flagsChanged 走, 这里 nil)
-        guard vk != 0 else { return nil }
-
-        let mods = toModifiers(event.modifierFlags)
-        var toggles: UInt8 = 0
-        if event.modifierFlags.contains(.capsLock) {
-            toggles |= 0x01 // ToggleCapsLock
-        }
         let kind: KeyEventType
         switch event.type {
         case .keyDown: kind = .down
         case .keyUp:   kind = .up
         default:       return nil
+        }
+
+        let (vk, mods) = resolveLayoutVK(
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers)
+        // VK==0 的键我们不发, 让 IMKit 自行 PassThrough.
+        // (Modifier keys 本身的 keyDown/keyUp 在 IMKit 通常以 .flagsChanged 走, 这里 nil)
+        guard vk != 0 else { return nil }
+
+        var toggles: UInt8 = 0
+        if event.modifierFlags.contains(.capsLock) {
+            toggles |= 0x01 // ToggleCapsLock
         }
 
         let payload = KeyEventPayload(

@@ -116,7 +116,7 @@ fn roles_theme() -> wind_theme::Resolved {
     wind_theme::load_resolved_dirs(
         &[
             root.join("../wind-theme/testdata/themes"),
-            root.join("../../../data/themes"),
+            root.join("../../data/themes"),
         ],
         "span-roles",
         false,

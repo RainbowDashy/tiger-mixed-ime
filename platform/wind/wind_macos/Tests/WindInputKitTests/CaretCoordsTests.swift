@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add non-finite, CGRect.infinite/null,
+// and Int32 overflow clamping tests for CaretCoords.caretRectToWire.
 import XCTest
 import CoreGraphics
 @testable import WindInputKit
@@ -37,6 +39,31 @@ final class CaretCoordsTests: XCTestCase {
         let (x, _, h) = CaretCoords.caretRectToWire(rect, screenHeight: 1000)
         XCTAssertEqual(x, 101)   // 100.7 rounded
         XCTAssertEqual(h, 18)    // 18.4 rounded
+    }
+
+    func testCaretRectToWire_NonFiniteAndOverflowNeverTrap() {
+        let nanRect = CGRect(x: CGFloat.nan, y: 100, width: 10, height: 18)
+        XCTAssertTrue(CaretCoords.caretRectToWire(nanRect, screenHeight: 1000) == (0, 0, 0))
+
+        let infRect = CGRect(x: 100, y: CGFloat.infinity, width: 10, height: 18)
+        XCTAssertTrue(CaretCoords.caretRectToWire(infRect, screenHeight: 1000) == (0, 0, 0))
+
+        XCTAssertTrue(CaretCoords.caretRectToWire(.null, screenHeight: 1000) == (0, 0, 0))
+
+        let infScreen = CaretCoords.caretRectToWire(CGRect(x: 10, y: 20, width: 2, height: 16),
+                                                    screenHeight: -.infinity)
+        XCTAssertTrue(infScreen == (0, 0, 0))
+
+        // CoreGraphics CGRect.infinite has finite ±DBL_MAX components; must clamp cleanly without SIGTRAP.
+        let clampedInf = CaretCoords.caretRectToWire(.infinite, screenHeight: 1000)
+        XCTAssertEqual(clampedInf.x, Int32.min + 1)
+        XCTAssertEqual(clampedInf.y, Int32.min + 1)
+        XCTAssertEqual(clampedInf.height, Int32.max - 1)
+
+        let hugeRect = CGRect(x: 1e20, y: -1e20, width: 10, height: 1e20)
+        let clampedHuge = CaretCoords.caretRectToWire(hugeRect, screenHeight: 1000)
+        XCTAssertEqual(clampedHuge.x, Int32.max - 1)
+        XCTAssertEqual(clampedHuge.height, Int32.max - 1)
     }
 
     // MARK: - Frame 字节布局

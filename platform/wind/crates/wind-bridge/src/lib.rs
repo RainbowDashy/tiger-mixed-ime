@@ -1,4 +1,7 @@
-//! wind-bridge: Named Pipe 服务器 + 共享内存
+//! wind-bridge: Named Pipe / UDS 服务器 + 共享内存
+//!
+//! Modified 2026-12-14 for tiger-mixed-ime: re-export `ServiceLock` and
+//! `acquire_service_lock`, and compile `security` SDDL tests across all platforms.
 //!
 //! 与 Go 版本 `wind_input/internal/bridge/` 对齐。
 
@@ -32,10 +35,11 @@ pub mod host_render_windows;
 pub mod icon_shm_windows;
 #[cfg(windows)]
 pub mod named_event;
-// 管道安全描述符（SDDL）纯属 Windows 概念，消费者也全在 cfg(windows) 内。
-#[cfg(windows)]
+// 管道与共享内存安全描述符（SDDL）：Windows 生产启用，非 Windows 单测编译以校验 SDDL 生成规则。
+#[cfg(any(windows, test))]
 pub mod security;
 #[cfg(windows)]
 pub mod shared_memory_windows;
 
+pub use endpoint::{ServiceLock, acquire_service_lock};
 pub use host_render_sink::HostRenderSink;

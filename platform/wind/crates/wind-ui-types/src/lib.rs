@@ -1,5 +1,9 @@
 //! **wind-ui-types：协调器 ↔ 任意前端的表现层协议（纯数据）。**
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: enforce `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+//!
 //! 正向 [`UiCommand`]（协调器 → 渲染端）、反向 [`UiEvent`]（渲染端 → 协调器）
 //! 及其载荷类型。此处 "ui" 指**表现层边界**，不特指 wind-ui crate——消费者包括
 //! 桌面渲染线程（wind-ui）、macOS `.app`（经 host-render 转发）、Android Kotlin 壳

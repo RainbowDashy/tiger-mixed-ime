@@ -1,5 +1,6 @@
 // 协议同步守卫：ExtProtocol.h 里每个 cmd id 都必须与 Rust 真源 protocol.rs 的同名常量
 // 逐字相等。protocol.rs 路径由编译参数 WIND_PROTOCOL_RS 传入。
+// Modified 2026-12-14 for tiger-mixed-ime: update `#error` path hint to `crates/wind-ipc`.
 //
 // 为什么要这条：外部宿主专用的 cmd（候选帧、tooltip、按键合成…）Windows 不用，故不在
 // wind_tsf/include/BinaryProtocol.h 里，是本目录第二份手抄。手抄的值改一边忘一边，症状只会是
@@ -17,7 +18,7 @@
 #include <sstream>
 
 #ifndef WIND_PROTOCOL_RS
-#error "编译时需 -DWIND_PROTOCOL_RS=\"<仓库>/wind_input/crates/wind-ipc/src/protocol.rs\""
+#error "编译时需 -DWIND_PROTOCOL_RS=\"<仓库>/crates/wind-ipc/src/protocol.rs\""
 #endif
 
 namespace {

@@ -724,7 +724,7 @@ fn theme_roles_color_the_tooltip() {
     let theme = wind_theme::load_resolved_dirs(
         &[
             root.join("../wind-theme/testdata/themes"),
-            root.join("../../../data/themes"),
+            root.join("../../data/themes"),
         ],
         "span-roles",
         false,

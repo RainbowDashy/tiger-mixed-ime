@@ -1,4 +1,6 @@
 // 交给 Fcitx5 呈现的那部分宿主 UI 的纯逻辑：托盘 / 面板的中英模式图标、应用内预编辑显示什么。
+// Modified 2026-12-14 for tiger-mixed-ime: align dynamic tray icon prefix docs
+// (`tigerime-lbl-` / `tigerime-lbl-dev-`) with `HostUi.cpp`.
 //
 // 与候选窗、浮层不同，这两样不是自绘的：模式图标由 Fcitx5 的 UI 模块（classicui 托盘、
 // notificationitem 的 StatusNotifierItem、kimpanel）经 `subModeIcon` 取，预编辑由应用自己画。
@@ -81,8 +83,8 @@ public:
     /// 状态档：图标名里的状态段，也决定底色。
     enum class Variant { Chinese, English, Caps };
     Variant variant() const;
-    /// 运行时图标名：`<前缀><zh|en|caps>-<主字编码>`。前缀正式版 `windinput-lbl-`、dev 版
-    /// `windinput-lbl-dev-`（两个变体共用用户图标目录，名字不分会在启动清理时互删）；主字编码是
+    /// 运行时图标名：`<前缀><zh|en|caps>-<主字编码>`。前缀正式版 `tigerime-lbl-`、dev 版
+    /// `tigerime-lbl-dev-`（两个变体共用用户图标目录，名字不分会在启动清理时互删）；主字编码是
     /// UTF-8 小写十六进制，超过 32 字节改为 `h` + FNV-1a 64 位散列的 16 位十六进制（文件名上限
     /// 255 字节）。与 `wind_ui::tray_icon::icon_name` 同一规则（host_ui_test 读那边源码核对样例）。
     /// `dev` 缺省取本 addon 的变体（`variantSuffix()`）。

@@ -384,6 +384,23 @@ mod async_host {
             true
         }
 
+        pub fn note_passthrough_char(&self, session_id: u64, ch: char) -> bool {
+            let Some(entry) = self.touch_entry(session_id) else { return false };
+            self.preempt_and_mark_polled(session_id, &entry);
+            lock_unpoison(&entry.session).note_passthrough_char(ch);
+            true
+        }
+
+        pub fn note_host_prev_char(&self, session_id: u64, prev: char) -> bool {
+            if !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '/' | ':' | '.')) {
+                return self.has_session(session_id);
+            }
+            let Some(entry) = self.touch_entry(session_id) else { return false };
+            self.preempt_and_mark_polled(session_id, &entry);
+            lock_unpoison(&entry.session).note_host_prev_char(prev);
+            true
+        }
+
         pub fn get_config(&self, session_id: u64) -> Option<DecodeConfig> {
             let entry = self.get_entry(session_id)?;
             let cfg = lock_unpoison(&entry.session).config().clone();

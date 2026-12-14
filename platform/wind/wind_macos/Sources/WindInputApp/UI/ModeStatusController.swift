@@ -1,5 +1,5 @@
-// Modified 2026-12-14 for tiger-mixed-ime: open user data directory instead of
-// WindInput settings app.
+// Modified 2026-12-14 for tiger-mixed-ime: open user data directory (honoring
+// TIGER_USER_DIR before BridgeEndpoints.runtimeDir/user) instead of WindInput settings app.
 import Cocoa
 import WindInputKit
 
@@ -130,7 +130,12 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in self?.openSettings(arguments: arguments) }
             return
         }
-        let dir = "\(BridgeEndpoints.runtimeDir)/user"
+        let dir: String
+        if let env = ProcessInfo.processInfo.environment["TIGER_USER_DIR"], !env.isEmpty {
+            dir = env
+        } else {
+            dir = "\(BridgeEndpoints.runtimeDir)/user"
+        }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: dir, isDirectory: true))
     }

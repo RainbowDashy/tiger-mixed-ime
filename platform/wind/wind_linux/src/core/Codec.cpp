@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: fix 32-bit `size_t` unsigned addition
+// overflow in `Reader::has(size_t n)`.
 #include "Codec.h"
 
 #include <cmath>
@@ -91,7 +93,7 @@ struct Reader {
 
     explicit Reader(const Bytes& bytes) : b(bytes) {}
 
-    bool has(size_t n) const { return ok && off + n <= b.size(); }
+    bool has(size_t n) const { return ok && off <= b.size() && n <= b.size() - off; }
 
     uint32_t u32()
     {

@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: align dynamic tray icon prefix
+// (`tigerime-lbl-` / `tigerime-lbl-dev-`) with `wind_ui::tray_icon::icon_prefix`.
 #include "HostUi.h"
 
 #include "Bridge.h"
@@ -134,7 +136,7 @@ std::string ModeIndicator::dynamicIconName(Variant v, const std::string& label)
 std::string ModeIndicator::dynamicIconName(Variant v, const std::string& label, bool dev)
 {
     static const char* kHex = "0123456789abcdef";
-    std::string s = dev ? "windinput-lbl-dev-" : "windinput-lbl-";
+    std::string s = dev ? "tigerime-lbl-dev-" : "tigerime-lbl-";
     s += v == Variant::Chinese ? "zh" : v == Variant::English ? "en" : "caps";
     s += '-';
     if (label.size() > 32) { // tray_icon::MAX_HEX_LABEL_BYTES

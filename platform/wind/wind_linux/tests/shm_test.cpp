@@ -1,5 +1,6 @@
 // SHM 帧读端与候选窗落位几何单测。SHM 用本进程建一段假装是服务端写的（布局按 Rust
 // `shared_render_frame.rs::encode_frame_into`：64 字节头 + 紧跟像素）。
+// Modified 2026-12-14 for tiger-mixed-ime: add seqlock `sequence == 0` in-flight rejection test.
 
 #include "ExtProtocol.h"
 #include "Protocol.h"
@@ -106,6 +107,15 @@ void TestRejectBad()
         big.write(2, 0, 0, 16384, 1, 0x10);
         CHECK(rb.snapshot(f));
     }
+
+    CASE("写端进行中（sequence=0）：seqlock 拒收且不覆盖旧帧");
+    SharedRenderHeader inflight{};
+    inflight.magic = SHARED_RENDER_MAGIC;
+    inflight.version = SHARED_RENDER_VERSION;
+    inflight.sequence = 0;
+    inflight.flags = SHARED_FLAG_VISIBLE;
+    std::memcpy(svc.p, &inflight, sizeof(inflight));
+    CHECK(!r.snapshot(f));
 
     CASE("隐藏帧（dataSize=0）：成功、像素为空");
     SharedRenderHeader hdr{};

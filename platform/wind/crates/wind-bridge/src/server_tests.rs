@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: test `tiger_wind` pipe naming, deeply nested
+// `CMD_BATCH_EVENTS` DoS rejection, and `CMD_INPUT_STATE_REPORT` batch delivery.
 use super::*;
 
 /// ASSOC_SESSION 标志（0x20）只加在不带新组合的 InsertText 上，其它一律不加。
@@ -66,6 +68,7 @@ struct RecordingHandler {
     /// 视为后台客户端的 pid（0 = 无）。
     background_pid: AtomicU32,
     activation_calls: std::sync::Mutex<Vec<String>>,
+    state_reports: std::sync::Mutex<Vec<(u32, bool, u8, u64)>>,
 }
 
 impl MessageHandler for RecordingHandler {
@@ -157,6 +160,18 @@ impl MessageHandler for RecordingHandler {
             .lock()
             .unwrap()
             .push(format!("observed:{key_code}:{modifiers}"));
+    }
+    fn handle_input_state_report(
+        &self,
+        pid: u32,
+        disabled: bool,
+        reason: u8,
+        input_scope_mask: u64,
+    ) {
+        self.state_reports
+            .lock()
+            .unwrap()
+            .push((pid, disabled, reason, input_scope_mask));
     }
 }
 
@@ -547,5 +562,85 @@ fn host_render_failed_routes_reason_to_handler() {
         handler.last_failed_reason.load(Ordering::SeqCst),
         42,
         "reason 应路由到 handler"
+    );
+}
+
+#[test]
+fn test_bridge_pipe_name_uses_tiger_wind_prefix() {
+    let dev = BridgeServer::new(
+        BridgeConfig {
+            suffix: "_dev".into(),
+            request_timeout_ms: 1000,
+        },
+        Arc::new(RecordingHandler::default()),
+    );
+    assert!(
+        dev.pipe_name().starts_with(r"\\.\pipe\tiger_wind_dev"),
+        "got {}",
+        dev.pipe_name()
+    );
+    let rel = BridgeServer::new(
+        BridgeConfig::default(),
+        Arc::new(RecordingHandler::default()),
+    );
+    assert!(
+        rel.pipe_name().starts_with(r"\\.\pipe\tiger_wind"),
+        "got {}",
+        rel.pipe_name()
+    );
+}
+
+/// 深度嵌套的 CMD_BATCH_EVENTS 必须在首层即被拒绝（不递归爆栈），且合法的
+/// CMD_INPUT_STATE_REPORT 子事件在批处理内正常投递给 handler。
+#[test]
+fn batch_events_rejects_deep_nesting_and_delivers_input_state_report() {
+    use wind_ipc::protocol::{
+        CMD_BATCH_EVENTS, CMD_BATCH_RESPONSE, CMD_INPUT_STATE_REPORT, InputStateReportPayload,
+    };
+
+    let handler = Arc::new(RecordingHandler::default());
+    let dyn_handler: Arc<dyn MessageHandler> = handler.clone();
+    let ctx = ClientCtx { conn_id: 0, pid: 0 };
+
+    // 构造 4096 层嵌套的 CMD_BATCH_EVENTS：若递归调用会直接炸穿线程栈。
+    let mut nested = vec![0u8; 4]; // 最内层空 batch (event_count=0, reserved=0)
+    for _ in 0..4096 {
+        let mut outer = Vec::with_capacity(4 + IpcHeader::SIZE + nested.len());
+        outer.extend_from_slice(&1u16.to_le_bytes()); // event_count = 1
+        outer.extend_from_slice(&0u16.to_le_bytes()); // reserved = 0
+        outer.extend_from_slice(
+            &IpcHeader::new(CMD_BATCH_EVENTS, nested.len() as u32).to_bytes(),
+        );
+        outer.extend_from_slice(&nested);
+        nested = outer;
+    }
+
+    // 外层 batch：先放一条合法 CMD_INPUT_STATE_REPORT，再跟深度嵌套的 CMD_BATCH_EVENTS
+    let report = InputStateReportPayload {
+        pid: 7788,
+        disabled: 1,
+        reason: 3,
+        input_scope_mask: 1u64 << 31,
+    }
+    .to_bytes();
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&u16::MAX.to_le_bytes()); // 顺带验证巨大 event_count 不盲目预分配
+    batch.extend_from_slice(&0u16.to_le_bytes());
+    batch.extend_from_slice(
+        &IpcHeader::new_async(CMD_INPUT_STATE_REPORT, report.len() as u32).to_bytes(),
+    );
+    batch.extend_from_slice(&report);
+    batch.extend_from_slice(&IpcHeader::new(CMD_BATCH_EVENTS, nested.len() as u32).to_bytes());
+    batch.extend_from_slice(&nested);
+
+    let resp = dispatch_for_test(&dyn_handler, CMD_BATCH_EVENTS, false, &batch, ctx)
+        .expect("同步 batch 必须回 CMD_BATCH_RESPONSE");
+    let hdr: [u8; IpcHeader::SIZE] = resp[..IpcHeader::SIZE].try_into().unwrap();
+    let cmd = IpcHeader::from_bytes(&hdr).command;
+    assert_eq!(cmd, CMD_BATCH_RESPONSE);
+    assert_eq!(
+        *handler.state_reports.lock().unwrap(),
+        vec![(7788, true, 3, 1u64 << 31)],
+        "批处理内的 CMD_INPUT_STATE_REPORT 应送达 handler"
     );
 }

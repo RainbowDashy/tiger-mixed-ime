@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn status_bits_match_the_cpp_header() {
     let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../wind_tsf/include/BinaryProtocol.h");
+        .join("../../wind_tsf/include/BinaryProtocol.h");
     let src = std::fs::read_to_string(&header)
         .unwrap_or_else(|e| panic!("读不到 {}: {e}", header.display()));
 
@@ -184,8 +184,8 @@ fn icon_variant_table_is_contiguous_and_complete() {
 /// C++ 侧 `Globals.h` 的 `WIND_ICON_SHM_NAME` 必须逐字一致。
 #[test]
 fn icon_shm_name_uses_pipe_style_suffix() {
-    assert_eq!(icon_shm_name(""), "Local\\WindInput_IconShm_v1");
-    assert_eq!(icon_shm_name("_dev"), "Local\\WindInput_IconShm_v1_dev");
+    assert_eq!(icon_shm_name(""), "Local\\TigerIME_IconShm_v1");
+    assert_eq!(icon_shm_name("_dev"), "Local\\TigerIME_IconShm_v1_dev");
 }
 
 /// 版本号进了名字，bump `ICON_SHM_VERSION` 会静默改掉 SHM 名，而 C++ 侧 `WIND_ICON_SHM_NAME`
@@ -342,7 +342,7 @@ fn every_caret_source_has_its_own_name() {
 #[test]
 fn caret_sources_match_the_cpp_header() {
     let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../wind_tsf/include/BinaryProtocol.h");
+        .join("../../wind_tsf/include/BinaryProtocol.h");
     let src = std::fs::read_to_string(&header)
         .unwrap_or_else(|e| panic!("读不到 {}: {e}", header.display()));
 

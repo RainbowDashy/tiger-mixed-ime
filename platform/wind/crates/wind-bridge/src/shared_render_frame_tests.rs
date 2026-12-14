@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add dimension overflow and short-bgra
+// non-clobbering seqlock regression tests.
 use super::*;
 use wind_ipc::protocol::{HostRenderHitRect, SharedRenderHeader};
 
@@ -144,4 +146,95 @@ fn frame_too_large_rejected() {
 fn hidden_into_undersized_dst_panics_with_contract_message() {
     let mut dst = vec![0u8; 32];
     encode_hidden_into(&mut dst, 1, 0);
+}
+
+#[test]
+fn overflow_dimensions_and_short_bgra_rejected_without_clobbering_shm() {
+    let mut dst = vec![0u8; 4096];
+    let ok_bgra = vec![0x55u8; 16];
+    encode_frame_into(
+        &mut dst,
+        &FrameParams {
+            sequence: 7,
+            x: 1,
+            y: 2,
+            width: 2,
+            height: 2,
+            bgra: &ok_bgra,
+            rects: &[],
+            rendered_hover_index: -1,
+            target_instance_id: 3,
+            software_shadow: false,
+            pass: None,
+        },
+    )
+    .unwrap();
+
+    // width * 4 溢出 u32
+    assert_eq!(
+        encode_frame_into(
+            &mut dst,
+            &FrameParams {
+                sequence: 8,
+                x: 0,
+                y: 0,
+                width: 0x4000_0000,
+                height: 2,
+                bgra: &ok_bgra,
+                rects: &[],
+                rendered_hover_index: -1,
+                target_instance_id: 3,
+                software_shadow: false,
+                pass: None,
+            },
+        ),
+        Err(FrameTooLarge)
+    );
+
+    // stride * height 溢出 u32
+    assert_eq!(
+        encode_frame_into(
+            &mut dst,
+            &FrameParams {
+                sequence: 8,
+                x: 0,
+                y: 0,
+                width: 65536,
+                height: 65536,
+                bgra: &ok_bgra,
+                rects: &[],
+                rendered_hover_index: -1,
+                target_instance_id: 3,
+                software_shadow: false,
+                pass: None,
+            },
+        ),
+        Err(FrameTooLarge)
+    );
+
+    // bgra 长度小于 width * height * 4
+    assert_eq!(
+        encode_frame_into(
+            &mut dst,
+            &FrameParams {
+                sequence: 8,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                bgra: &ok_bgra, // 16 < 64
+                rects: &[],
+                rendered_hover_index: -1,
+                target_instance_id: 3,
+                software_shadow: false,
+                pass: None,
+            },
+        ),
+        Err(FrameTooLarge)
+    );
+
+    // 校验失败不得把已发布的上一帧 sequence 清成 0
+    let hdr: SharedRenderHeader = unsafe { std::ptr::read_unaligned(dst.as_ptr() as *const _) };
+    assert_eq!({ hdr.sequence }, 7);
+    assert_eq!(&dst[64..80], &ok_bgra[..]);
 }

@@ -1,5 +1,9 @@
 //! HostRenderManager（Windows）：全局 SHM per kind + SetupSeq 守卫 + hide 必达
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: rename Windows host-render SHM and Event
+//! kernel objects from `Local\WindInput_SHM` / `Local\WindInput_EVT` to
+//! `Local\TigerIME_SHM` / `Local\TigerIME_EVT`.
+//!
 //! 对齐 Go `internal/bridge/host_render.go`，根治「单进程多实例致候选窗不隐藏」bug。
 
 #![cfg(windows)]
@@ -70,14 +74,14 @@ pub struct HostRenderManager {
 
 fn shm_name_for(suffix: &str, kind: u32) -> String {
     format!(
-        "Local\\WindInput_SHM{}{}",
+        "Local\\TigerIME_SHM{}{}",
         suffix, KIND_SUFFIXES[kind as usize]
     )
 }
 
 fn event_name_for(suffix: &str, conn_id: u32, kind: u32) -> String {
     format!(
-        "Local\\WindInput_EVT{}_C{}{}",
+        "Local\\TigerIME_EVT{}_C{}{}",
         suffix, conn_id, KIND_SUFFIXES[kind as usize]
     )
 }
@@ -495,6 +499,16 @@ mod tests {
             "should cover CANDIDATE/TOOLTIP/STATUS/MENU levels"
         );
         for entry in &entries {
+            assert!(
+                entry.shm_name.starts_with("Local\\TigerIME_SHM"),
+                "shm_name 应以 Local\\TigerIME_SHM 开头: {}",
+                entry.shm_name
+            );
+            assert!(
+                entry.event_name.starts_with("Local\\TigerIME_EVT"),
+                "event_name 应以 Local\\TigerIME_EVT 开头: {}",
+                entry.event_name
+            );
             assert!(
                 entry.event_name.contains("_C1"),
                 "event_name 应含 _C1: {}",

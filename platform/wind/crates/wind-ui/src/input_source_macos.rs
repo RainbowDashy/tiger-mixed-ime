@@ -50,7 +50,10 @@ unsafe extern "C" {
 
 /// 本变体的 TIS input mode id（ComponentInputModeDict 下的 bundleID + `.mode`）。
 fn mode_id() -> String {
-    if wind_config::variant::is_dev() {
+    let is_dev = std::env::var("TIGER_WIND_DEV")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "dev" | "DEV"));
+    if is_dev {
         "dev.tigerime.inputmethod.TigerMixedIMEDev.mode".to_string()
     } else {
         "dev.tigerime.inputmethod.TigerMixedIME.mode".to_string()

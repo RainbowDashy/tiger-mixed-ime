@@ -2,6 +2,7 @@
 name = "wind-ui-types"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 # 仅为 UiCommand::SetTheme(Box<Resolved>)；wind-theme 无平台依赖。

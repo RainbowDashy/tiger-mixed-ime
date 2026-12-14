@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: test unified UID-scoped SHM names,
+// `PSHMNAMLEN` truncation, `ServiceLock`, and universal `ensure_runtime_dir` hardening.
 use super::*;
 use std::sync::Mutex;
 
@@ -29,7 +31,12 @@ impl Drop for EnvRestore {
 #[test]
 fn runtime_dir_honors_env_override() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "WIND_INPUT_RUNTIME_DIR", "HOME"]);
+    let _restore = EnvRestore::capture(&[
+        "TIGER_WIND_RUNTIME_DIR",
+        "WIND_INPUT_RUNTIME_DIR",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+    ]);
     unsafe { std::env::set_var("TIGER_WIND_RUNTIME_DIR", "/tmp/wind_test_rt") };
     assert_eq!(
         runtime_dir(""),
@@ -45,8 +52,8 @@ fn runtime_dir_honors_env_override() {
     );
 }
 
-/// Linux 外部宿主形态：socket 在 `$XDG_RUNTIME_DIR/TigerMixedIME[Dev]`，且绝不落到 HOME 下。
-#[cfg(all(target_os = "linux", ext_presenter))]
+/// Linux / BSD（不论是否开 ext_presenter）：优先 `$XDG_RUNTIME_DIR/TigerMixedIME[Dev]`，绝不退到 macOS 式 HOME 路径。
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn linux_runtime_dir_uses_xdg_runtime_dir() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -62,9 +69,9 @@ fn linux_runtime_dir_uses_xdg_runtime_dir() {
         request_socket_path("_dev"),
         std::path::PathBuf::from("/run/user/1000/TigerMixedIMEDev/bridge.sock")
     );
-    // 没有 XDG_RUNTIME_DIR 时退到 /tmp（带 uid，各用户各一个），而不是 HOME 下的 macOS 式路径。
+    // 没有 XDG_RUNTIME_DIR 时退到 /tmp（带 euid，各用户各一个），而不是 HOME 下的 macOS 式路径。
     unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
-    let uid = unsafe { libc::getuid() };
+    let uid = unsafe { libc::geteuid() };
     assert_eq!(
         runtime_dir("_dev"),
         std::path::PathBuf::from(format!("/tmp/tiger_wind_dev-{uid}"))
@@ -80,7 +87,7 @@ fn check_private_dir_rejects_unsafe_dirs() {
     let root = std::env::temp_dir().join(format!("wind_priv_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let uid = unsafe { libc::getuid() };
+    let uid = unsafe { libc::geteuid() };
     let ok = root.join("ok");
     std::fs::DirBuilder::new().mode(0o700).create(&ok).unwrap();
     assert!(check_private_dir(&ok, uid).is_ok());
@@ -108,45 +115,112 @@ fn check_private_dir_rejects_unsafe_dirs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 兜底目录：服务建成 0700；被放开权限后拒绝（不在别人可写的目录里 bind）。
+/// 所有运行时目录（含 `/tmp` 兜底与 `TIGER_WIND_RUNTIME_DIR`）：
+/// - 新建即 0700；
+/// - 本用户已有的宽松目录自动收紧回 0700；
+/// - 符号链接或非目录一律拒绝（不跟符号链接改权限、不在不可信路径下 bind）。
 #[cfg(unix)]
 #[test]
-fn ensure_runtime_dir_creates_private_tmp_fallback() {
+fn ensure_runtime_dir_hardens_and_validates_all_runtime_dirs() {
     use std::os::unix::fs::PermissionsExt;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "XDG_RUNTIME_DIR", "HOME"]);
     unsafe { std::env::remove_var("TIGER_WIND_RUNTIME_DIR") };
     unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
     unsafe { std::env::remove_var("HOME") };
-    // 测试专用后缀：不碰本机真服务可能在用的兜底目录。
     let suffix = format!("_t{}", std::process::id());
     let dir = tmp_fallback_dir(&suffix);
     let _ = std::fs::remove_dir_all(&dir);
+
     assert_eq!(ensure_runtime_dir(&suffix).unwrap(), dir);
     let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
+
+    // 本用户已存在的 0755 目录会被自动收紧回 0700 并通过校验
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(ensure_runtime_dir(&suffix).unwrap(), dir);
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+
+    // 被替换成符号链接时拒绝启动且不跟链 chmod
+    let target = std::env::temp_dir().join(format!("wind_sym_target_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
     let err = ensure_runtime_dir(&suffix).unwrap_err();
     assert!(err.to_string().contains("不可信"), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "不得跟符号链接修改目标目录权限"
+    );
+    let _ = std::fs::remove_file(&dir);
+    let _ = std::fs::remove_dir_all(&target);
+
+    // TIGER_WIND_RUNTIME_DIR 指向符号链接同样被 check_private_dir 拦截
+    let env_root = std::env::temp_dir().join(format!("wind_env_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&env_root);
+    std::fs::create_dir_all(&env_root).unwrap();
+    let real_rt = env_root.join("real");
+    std::fs::create_dir_all(&real_rt).unwrap();
+    std::fs::set_permissions(&real_rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe { std::env::set_var("TIGER_WIND_RUNTIME_DIR", &real_rt) };
+    assert_eq!(ensure_runtime_dir("").unwrap(), real_rt);
+    assert_eq!(
+        std::fs::metadata(&real_rt).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let sym_rt = env_root.join("sym");
+    std::os::unix::fs::symlink(&real_rt, &sym_rt).unwrap();
+    unsafe { std::env::set_var("TIGER_WIND_RUNTIME_DIR", &sym_rt) };
+    let err = ensure_runtime_dir("").unwrap_err();
+    assert!(err.to_string().contains("不可信"), "{err}");
+    let _ = std::fs::remove_dir_all(&env_root);
+}
+
+#[test]
+fn service_lock_prevents_second_instance_until_dropped() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR"]);
+    let rt = std::env::temp_dir().join(format!("tiger_svclock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rt);
+    unsafe { std::env::set_var("TIGER_WIND_RUNTIME_DIR", &rt) };
+
+    let suffix = format!("_lck{}", std::process::id());
+    let first = acquire_service_lock(&suffix).expect("首次获取单例锁应成功");
+    let second = acquire_service_lock(&suffix);
+    assert!(second.is_err(), "持有期间第二次获取必须失败");
+    assert_eq!(
+        second.err().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+
+    drop(first);
+    let third = acquire_service_lock(&suffix).expect("释放后重新获取应成功");
+    drop(third);
+    let _ = std::fs::remove_dir_all(&rt);
 }
 
 /// 对端 uid：socketpair 两端都是本进程。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn peer_uid_of_socketpair_is_us() {
     let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
     assert!(peer_is_current_user(&a));
 }
 
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
+#[cfg(unix)]
 #[test]
 fn runtime_dir_tmp_fallback_with_suffix() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "HOME"]);
+    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "XDG_RUNTIME_DIR", "HOME"]);
     unsafe { std::env::remove_var("TIGER_WIND_RUNTIME_DIR") };
+    unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
     unsafe { std::env::remove_var("HOME") };
-    let uid = unsafe { libc::getuid() };
+    let uid = unsafe { libc::geteuid() };
     assert_eq!(
         runtime_dir("_debug"),
         std::path::PathBuf::from(format!("/tmp/tiger_wind_debug-{uid}"))
@@ -161,19 +235,11 @@ fn runtime_dir_tmp_fallback_with_suffix() {
     );
 }
 
-/// macOS（及不开 linux-host 的 Linux）：名字一字不变，Swift 那边写死的是同一个串。
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
+/// macOS 与 Linux 统一 SHM 名：`/TigerIME{variant}.<uid>`。
+/// 样例与 `wind_linux/tests/bridge_test.cpp`（`shmNameForUid`）逐字对齐。
+#[cfg(unix)]
 #[test]
-fn shm_name_has_leading_slash_and_suffix() {
-    assert_eq!(shm_name(""), "/TigerIME_SHM");
-    assert_eq!(shm_name("_debug"), "/TigerIME_SHM_debug");
-}
-
-/// Linux 外部宿主：带 uid。样例与 addon `bridge_test`（`shmNameForUid`）逐字相同，
-/// 那边读本文件核对这几个字面量——改规则两侧一起改。
-#[cfg(all(target_os = "linux", ext_presenter))]
-#[test]
-fn linux_shm_name_carries_uid() {
+fn unix_shm_name_carries_uid_and_fits_pshmnamlen() {
     use wind_ipc::protocol::overlay::*;
     assert_eq!(shm_name_for_uid("", 1000), "/TigerIME.1000");
     assert_eq!(
@@ -190,7 +256,7 @@ fn linux_shm_name_carries_uid() {
         overlay_tail(OVERLAY_KIND_MENU + OVERLAY_MENU_LEVELS - 1).unwrap()
     );
     assert_eq!(longest, "/TigerIMEDev.4294967295_MN5");
-    assert!(longest.len() <= 31);
+    assert!(longest.len() <= 30);
     assert_eq!(
         format!(
             "{}{}",
@@ -207,19 +273,41 @@ fn linux_shm_name_carries_uid() {
         ),
         "/TigerIME.1000_TB"
     );
-    let uid = unsafe { libc::getuid() };
+    let uid = unsafe { libc::geteuid() };
+    assert_eq!(shm_name(""), format!("/TigerIME.{uid}"));
     assert_eq!(shm_name("_dev"), format!("/TigerIMEDev.{uid}"));
     assert_eq!(
         overlay_shm_name("", OVERLAY_KIND_TOAST).as_deref(),
         Some(format!("/TigerIME.{uid}_TST").as_str())
     );
+    assert!(
+        overlay_shm_name("_dev", OVERLAY_KIND_DECOR)
+            .unwrap()
+            .len()
+            <= 30
+    );
 }
 
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
+#[test]
+fn shm_name_truncates_long_test_suffix_within_macos_pshmnamlen() {
+    use wind_ipc::protocol::overlay::*;
+    let base = shm_name_for_uid("_very_long_test_suffix_1234567890", u32::MAX);
+    assert!(base.len() <= 26, "base too long ({}): {base}", base.len());
+    assert!(base.ends_with(".4294967295"), "uid must be preserved: {base}");
+    let over = overlay_shm_name("_very_long_test_suffix_1234567890", OVERLAY_KIND_DECOR).unwrap();
+    assert!(
+        over.len() <= 30,
+        "overlay shm name exceeds 30-char macOS PSHMNAMLEN budget ({}): {over}",
+        over.len()
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn dev_runtime_dir_uses_app_dir_style_suffix() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "WIND_INPUT_RUNTIME_DIR", "HOME"]);
+    let _restore =
+        EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "WIND_INPUT_RUNTIME_DIR", "HOME"]);
     unsafe { std::env::remove_var("TIGER_WIND_RUNTIME_DIR") };
     unsafe { std::env::remove_var("WIND_INPUT_RUNTIME_DIR") };
     unsafe { std::env::set_var("HOME", "/Users/tester") };
@@ -242,11 +330,12 @@ fn dev_runtime_dir_uses_app_dir_style_suffix() {
     );
 }
 
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
+#[cfg(target_os = "macos")]
 #[test]
 fn release_runtime_dir_unchanged() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restore = EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "WIND_INPUT_RUNTIME_DIR", "HOME"]);
+    let _restore =
+        EnvRestore::capture(&["TIGER_WIND_RUNTIME_DIR", "WIND_INPUT_RUNTIME_DIR", "HOME"]);
     unsafe { std::env::remove_var("TIGER_WIND_RUNTIME_DIR") };
     unsafe { std::env::remove_var("WIND_INPUT_RUNTIME_DIR") };
     unsafe { std::env::set_var("HOME", "/Users/tester") };
@@ -257,50 +346,49 @@ fn release_runtime_dir_unchanged() {
     );
 }
 
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
+#[cfg(unix)]
 #[test]
 fn overlay_shm_name_appends_kind_suffix() {
     use wind_ipc::protocol::overlay::*;
+    let uid = unsafe { libc::geteuid() };
     assert_eq!(
         overlay_shm_name("_dev", OVERLAY_KIND_STATUS).as_deref(),
-        Some("/TigerIME_SHMDev_STS")
+        Some(format!("/TigerIMEDev.{uid}_STS").as_str())
     );
     assert_eq!(
         overlay_shm_name("", OVERLAY_KIND_TOOLTIP).as_deref(),
-        Some("/TigerIME_SHM_TIP")
+        Some(format!("/TigerIME.{uid}_TIP").as_str())
     );
     assert_eq!(
         overlay_shm_name("", OVERLAY_KIND_TOAST).as_deref(),
-        Some("/TigerIME_SHM_TST")
+        Some(format!("/TigerIME.{uid}_TST").as_str())
     );
     assert_eq!(overlay_shm_name("", 0), None, "候选窗那段不归本函数");
     assert_eq!(
         overlay_shm_name("_dev", OVERLAY_KIND_MENU + 2).as_deref(),
-        Some("/TigerIME_SHMDev_MN2")
+        Some(format!("/TigerIMEDev.{uid}_MN2").as_str())
     );
     assert_eq!(
         overlay_shm_name("", OVERLAY_KIND_MENU + OVERLAY_MENU_LEVELS).as_deref(),
-        Some("/TigerIME_SHM_TB"),
+        Some(format!("/TigerIME.{uid}_TB").as_str()),
         "菜单级数上限之外紧接着是工具栏那层，不会出 _MN6"
     );
     assert_eq!(
         overlay_shm_name("_dev", OVERLAY_KIND_TOOLBAR).as_deref(),
-        Some("/TigerIME_SHMDev_TB")
+        Some(format!("/TigerIMEDev.{uid}_TB").as_str())
     );
     assert_eq!(
         overlay_shm_name("_dev", OVERLAY_KIND_SOFTKEYBOARD).as_deref(),
-        Some("/TigerIME_SHMDev_SKB")
+        Some(format!("/TigerIMEDev.{uid}_SKB").as_str())
     );
     assert_eq!(
         overlay_shm_name("_dev", OVERLAY_KIND_DECOR).as_deref(),
-        Some("/TigerIME_SHMDev_DEC")
+        Some(format!("/TigerIMEDev.{uid}_DEC").as_str())
     );
-}
-
-#[cfg(not(all(target_os = "linux", ext_presenter)))]
-#[test]
-fn shm_name_maps_dev_suffix_like_socket_dir() {
-    assert_eq!(shm_name("_dev"), "/TigerIME_SHMDev");
-    // POSIX shm 名上限 31 字节，映射后不得越界。
-    assert!(shm_name("_dev").len() <= 31);
+    assert!(
+        overlay_shm_name("_dev", OVERLAY_KIND_DECOR)
+            .unwrap()
+            .len()
+            <= 30
+    );
 }

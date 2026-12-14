@@ -8,14 +8,18 @@ MACOS_DIR="$WIND_DIR/wind_macos"
 DIST_DIR="$WIND_DIR/dist"
 APP_BUNDLE="$DIST_DIR/TigerMixedIME.app"
 
-echo "==> [1/4] Building tiger-wind-service (release)"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+
+echo "==> [1/4] Building tiger-wind-service (release, macOS >= $MACOSX_DEPLOYMENT_TARGET)"
 cargo build --manifest-path "$WIND_DIR/Cargo.toml" --release -p tiger-wind-service
 
 echo "==> [2/4] Building wind_macos SwiftPM (release)"
 swift build --package-path "$MACOS_DIR" -c release --product wind-input-app
+SWIFT_BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c release --product wind-input-app --show-bin-path)"
 
-SERVICE_BIN="$WIND_DIR/target/release/tiger-wind-service"
-APP_BIN="$MACOS_DIR/.build/release/wind-input-app"
+CARGO_OUT_DIR="${CARGO_TARGET_DIR:-$WIND_DIR/target}"
+SERVICE_BIN="$CARGO_OUT_DIR/release/tiger-wind-service"
+APP_BIN="$SWIFT_BIN_DIR/wind-input-app"
 RES_SRC="$MACOS_DIR/Sources/WindInputApp/Resources"
 
 echo "==> [3/4] Assembling $APP_BUNDLE"
@@ -37,18 +41,24 @@ cp "$RES_SRC/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$RES_SRC/menu_icon.pdf" "$APP_BUNDLE/Contents/Resources/menu_icon.pdf"
 cp "$RES_SRC/zh-Hans.lproj/InfoPlist.strings" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
 cp "$RES_SRC/en.lproj/InfoPlist.strings" "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"
+cp "$WIND_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+cp "$WIND_DIR/NOTICE.md" "$APP_BUNDLE/Contents/Resources/NOTICE.md"
 cp -R "$WIND_DIR/data/themes/"* "$APP_BUNDLE/Contents/Resources/themes/"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
-# Bundle core.tigerdict (compile on-the-fly on clean checkouts) + companion TSVs + packs
+# Bundle fresh core.tigerdict (compile from source TSVs when present so stale prebuilt caches
+# never ship) + companion TSVs + opt-in domain packs.
 DATA_DST="$APP_BUNDLE/Contents/Resources/data"
-if [[ -f "$REPO_DIR/data/core.tigerdict" ]]; then
-  cp "$REPO_DIR/data/core.tigerdict" "$DATA_DST/"
-elif [[ -d "$REPO_DIR/data" ]]; then
-  echo "    core.tigerdict not found — compiling via tiger-cli dict-compile"
+if [[ -f "$REPO_DIR/data/tiger.tsv" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
+  echo "    Compiling fresh core.tigerdict via tiger-cli dict-compile"
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --manifest-path "$REPO_DIR/Cargo.toml" --release -p tiger-cli -- \
       dict-compile --data-dir "$REPO_DIR/data" --out "$DATA_DST/core.tigerdict"
+elif [[ -f "$REPO_DIR/data/core.tigerdict" ]]; then
+  cp "$REPO_DIR/data/core.tigerdict" "$DATA_DST/"
+else
+  echo "ERROR: Neither source TSVs nor $REPO_DIR/data/core.tigerdict found." >&2
+  exit 1
 fi
 
 for companion in pinyin_lookup.tsv tiger_roots.tsv quick_symbols.tsv; do
@@ -118,19 +128,25 @@ pick_identity() {
   line="$(security find-identity -v -p codesigning 2>/dev/null \
     | grep -E '"(Apple Development|Developer ID Application):' | head -1 || true)"
   if [[ -n "$line" ]]; then
-    printf '%s' "$line" | sed -n 's/.*"\(.*\)".*/\1/p'
+    # Use the unambiguous 40-hex SHA-1 fingerprint ($2) rather than common name.
+    printf '%s' "$line" | awk '{print $2}'
   else
     printf '%s' "-"
   fi
 }
 
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+
 IDENTITY="$(pick_identity)"
 if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
-  echo "    Signing ad-hoc (set SIGN_IDENTITY='Apple Development: ...' for persistent macOS IME registration)"
-  codesign --force --deep --sign - "$APP_BUNDLE"
+  echo "    Signing ad-hoc inside-out (set SIGN_IDENTITY='<SHA-1 or Apple Development: ...>' for persistent macOS IME registration)"
+  codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+  codesign --force --sign - "$APP_BUNDLE"
 else
-  echo "    Signing with certificate: $IDENTITY"
-  codesign --force --deep --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$IDENTITY" "$APP_BUNDLE"
+  echo "    Signing inside-out with certificate: $IDENTITY"
+  codesign --force --options runtime --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+  codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$IDENTITY" "$APP_BUNDLE"
 fi
 
+codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> Done: $APP_BUNDLE"

@@ -7,7 +7,7 @@
 //! GDI face name（「思源宋体 SemiBold」），DirectWrite `FindFamilyName` 查不到，
 //! 此前一律静默回落默认字体。
 
-use wind_config::font_name::split_weight_suffix;
+use super::font_name::split_weight_suffix;
 
 /// 名字是怎么解析出来的。决定调用方记什么日志。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

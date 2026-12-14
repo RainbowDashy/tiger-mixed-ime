@@ -84,3 +84,76 @@ pub mod wake;
 pub mod window;
 
 pub use manager::UiManager;
+
+/// Install an OS termination handler (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; `WM_ENDSESSION` on Windows)
+/// that signals `shutdown_tx` so safe-only callers (such as `tiger-wind-service`) can flush SQLite WAL
+/// before exiting.
+pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>) {
+    #[cfg(unix)]
+    {
+        use std::sync::Once;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+        static ONCE: Once = Once::new();
+
+        extern "C" fn on_sig(_sig: libc::c_int) {
+            let fd = WRITE_FD.load(Ordering::Relaxed);
+            if fd >= 0 {
+                let byte = [1u8; 1];
+                unsafe {
+                    let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+                }
+            }
+        }
+
+        ONCE.call_once(move || unsafe {
+            let mut fds = [-1i32; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return;
+            }
+            let (rfd, wfd) = (fds[0], fds[1]);
+            let _ = libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(wfd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(wfd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            WRITE_FD.store(wfd, Ordering::Release);
+
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_sig as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESTART;
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+
+            let _ = std::thread::Builder::new()
+                .name("tiger-signal-waiter".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 1];
+                    loop {
+                        let n = libc::read(rfd, buf.as_mut_ptr().cast(), 1);
+                        if n > 0 {
+                            let _ = shutdown_tx.send(());
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                    }
+                });
+        });
+    }
+    #[cfg(windows)]
+    {
+        window::set_session_end_hook(Box::new(move || {
+            let _ = shutdown_tx.send(());
+        }));
+    }
+}

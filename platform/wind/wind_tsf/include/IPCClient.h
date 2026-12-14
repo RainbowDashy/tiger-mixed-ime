@@ -1,5 +1,7 @@
 #pragma once
 
+// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC / ShellExecCallback.
+
 #include "Globals.h"
 #include "BinaryProtocol.h"
 #include <atomic>
@@ -338,17 +340,6 @@ public:
     using ModePushCallback =
         std::function<void(bool chineseMode, bool fullWidth, bool chinesePunct)>;
 
-    // Callback type for shell exec push (CMD_SHELL_EXEC).
-    // 在 TSF 侧（前台应用进程）调用 ShellExecuteW，解决 Service 进程无前台权限问题。
-    // 回调在 AsyncReader 线程上调用，ShellExecuteW 线程安全，可直接调用。
-    //
-    // dir = 子进程的工作目录。空串会继承宿主进程的当前目录（不可控），故服务端总会发一个
-    // 确定目录；为空只出现在对接旧版服务时。
-    // verb = ShellExecute 动词（open/runas/edit/print/explore/properties），空串 = open。
-    // show = 初始窗口状态（normal/min/max/hidden），空串 = normal。
-    // verb/show 的取值已由服务端按白名单校验，收到的一定合法或为空。
-    using ShellExecCallback = std::function<void(const std::wstring& target, const std::wstring& params, const std::wstring& dir, const std::wstring& verb, const std::wstring& show)>;
-
     // Set callback for receiving state push from the service
     void SetStatePushCallback(StatePushCallback callback);
 
@@ -381,9 +372,6 @@ public:
 
     // Set callback for icon-refresh push (CMD_REFRESH_ICON, 位图变而状态未变)
     void SetRefreshIconCallback(RefreshIconCallback callback);
-
-    // Set callback for shell exec push (CMD_SHELL_EXEC)
-    void SetShellExecCallback(ShellExecCallback callback);
 
     // Start async reader thread (call after successful connection)
     BOOL StartAsyncReader();
@@ -513,7 +501,6 @@ private:
     ServiceReadyCallback _serviceReadyCallback;
     ModePushCallback _modePushCallback;
     RefreshIconCallback _refreshIconCallback;
-    ShellExecCallback _shellExecCallback;
     CRITICAL_SECTION _asyncLock;         // Lock for thread-safe access
     volatile BOOL _asyncReaderRunning = FALSE;
 

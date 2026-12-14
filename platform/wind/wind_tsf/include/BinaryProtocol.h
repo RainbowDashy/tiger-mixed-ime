@@ -1,6 +1,9 @@
 #pragma once
 
-// 本文件与 wind_input/crates/wind-ipc/src/protocol.rs（常量与结构）、codec.rs（编解码）互为镜像，
+// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC and align
+// protocol path comment with crates/wind-ipc/src/protocol.rs.
+//
+// 本文件与 crates/wind-ipc/src/protocol.rs（常量与结构）、codec.rs（编解码）互为镜像，
 // 改命令码、Header、Payload 布局或状态位时三处同步，否则 DLL 与服务的 IPC 不兼容。
 
 #include <cstdint>
@@ -107,9 +110,6 @@ constexpr uint16_t CMD_ACTIVATION_STATUS_PUSH = 0x020C;
 // CHINESE_PUNCT），DLL 只原子写三个 _b* 字段，不动热键白名单。
 // 标点位不可省：漏了它 _bChinesePunct 每次焦点切换被清零，中文标点态下误用英文态的透传集合。
 constexpr uint16_t CMD_MODE_PUSH              = 0x020D;
-// CMD_SHELL_EXEC：在 TSF 侧（前台应用进程）执行 ShellExecuteW，解决 Service 进程无前台权限问题。
-// 载荷：target_len(u32 LE) + target(UTF-8) + params_len(u32 LE) + params(UTF-8)
-constexpr uint16_t CMD_SHELL_EXEC             = 0x020E;
 // 只让语言栏重取图标（OnUpdate(TF_LBI_ICON)），无载荷。GetIcon 是被动回调，状态推送的去重
 // 又会挡掉「只有位图变了」的情形，故单列命令。刻意不带载荷：图标内容只以 SHM 为准。
 constexpr uint16_t CMD_REFRESH_ICON           = 0x0216;

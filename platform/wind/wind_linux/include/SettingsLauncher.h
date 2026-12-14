@@ -1,6 +1,7 @@
 // 「打开设置」：服务端经下行扩展信封 `settings.open`（body = `{"args":[…]}`）让宿主启动
-// 设置程序（wind_setting）。对位 macOS `.app` 的 openSettings；Windows 由 TSF DLL 的
-// ShellExecuteW 承担同一件事。
+// 设置入口（tiger-wind-service）。
+// Modified 2026-12-14 for tiger-mixed-ime: update env and binary name to
+// `TIGER_WIND_SERVICE` / `tiger-wind-service`.
 //
 // 安全边界：**只启动自己的设置程序**。程序路径只取编译期常量或环境变量
 // WIND_INPUT_SETTING，信封里的内容一律只当参数（argv[1..]），不经 shell、不当路径解析——
@@ -17,7 +18,7 @@ namespace windlinux {
 /// 扩展信封的 kind（真源 protocol.rs `ext_kind::SETTINGS_OPEN`，由 protocol_sync_test 对账）。
 inline constexpr const char* EXT_KIND_SETTINGS_OPEN = "settings.open";
 
-/// 设置程序路径：环境变量 WIND_INPUT_SETTING 优先，其次编译期的 WIND_SETTING_PATH。
+/// 设置程序路径：环境变量 TIGER_WIND_SERVICE 优先，其次编译期的 WIND_SETTING_PATH。
 std::string settingsPath();
 
 /// 解析 `settings.open` 的 body：取 `args` 字符串数组。

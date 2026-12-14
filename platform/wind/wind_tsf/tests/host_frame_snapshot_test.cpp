@@ -1,4 +1,5 @@
 // HostFrameSnapshot 测试：帧头只读一次、拷完复核 sequence
+// Modified 2026-12-14 for tiger-mixed-ime: add seqlock sequence == 0 in-flight rejection test.
 //
 // 跑法（纯 C++17、不含 Win32 头）：
 //   g++ -std=c++17 -I../include -o host_frame_snapshot_test host_frame_snapshot_test.cpp && ./host_frame_snapshot_test
@@ -112,6 +113,11 @@ void TestTornFrameDropped()
         std::memcpy(shm.data() + offsetof(Header, sequence), &next, sizeof(next));
     });
     Expect(!ok, "拷完 sequence 变了 ⇒ 这一帧丢掉");
+
+    // sequence == 0 为写端 in-flight 标记，即使首尾都是 0 也必须拒收
+    std::vector<uint8_t> inflight = MakeShm(0);
+    const Header h0 = CopyHeader<Header>(inflight.data());
+    Expect(!CopyPayload(inflight.data(), kBuf, h0, kMaxRects, s), "sequence == 0 写帧中 ⇒ 拒收");
 }
 
 void TestRejectsOversize()

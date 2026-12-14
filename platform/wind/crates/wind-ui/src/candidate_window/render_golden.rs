@@ -62,7 +62,7 @@ const LAYOUTS: &[(&str, bool, bool, bool, bool)] = &[
 ];
 
 fn themes_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes")
 }
 
 fn golden_dir() -> PathBuf {

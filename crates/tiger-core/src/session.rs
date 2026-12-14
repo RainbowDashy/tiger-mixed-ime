@@ -352,6 +352,45 @@ impl Session {
         }
     }
 
+    /// Record a literal character passed straight through to the host application while Idle
+    /// without clobbering the rolling `Cache-LM` history or `SmartPunctuator` quote-pairing state.
+    pub fn note_passthrough_char(&mut self, ch: char) {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            return;
+        }
+        self.committed_history.push(ch);
+        self.trim_committed_history();
+        self.last_commit = None;
+        self.pending_retype = None;
+        self.clear_stage1_display_cache();
+        self.decode_cache.clear();
+        self.refined_exact_cache = None;
+        self.bump_revision();
+    }
+
+    /// Reconcile a 1-character host-reported preceding character (e.g. TSF/IMK post-digit tracker)
+    /// for smart-punctuation exemptions (`3.14`, `12:30`, `foo_bar`) without wiping `committed_history`,
+    /// `SmartPunctuator` open-quote parity, or `pending_retype` undo-learning state.
+    pub fn note_host_prev_char(&mut self, prev: char) {
+        if self.committed_history.chars().last() == Some(prev) {
+            return;
+        }
+        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '/' | ':' | '.') {
+            self.note_passthrough_char(prev);
+        }
+    }
+
+    fn trim_committed_history(&mut self) {
+        const MAX_HIST_BYTES: usize = 512;
+        const KEEP_CHARS: usize = 128;
+        if self.committed_history.len() > MAX_HIST_BYTES {
+            let chars: Vec<char> = self.committed_history.chars().collect();
+            if chars.len() > KEEP_CHARS {
+                self.committed_history = chars[chars.len() - KEEP_CHARS..].iter().collect();
+            }
+        }
+    }
+
     pub fn set_config(&mut self, engine: &Engine, config: DecodeConfig) -> SessionSnapshot {
         self.bump_revision();
         self.config = config;
@@ -2352,5 +2391,52 @@ mod tests {
         let bs_span = session.handle_key(&engine, KeyAction::Backspace);
         assert_eq!(bs_span.committed_history, "写");
         assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", cfg.habit_half_life_ticks).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_passthrough_and_host_prev_char_preserve_history_quotes_and_retype() {
+        let engine = mini_engine();
+        let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
+        let mut session = Session::new(cfg.clone());
+
+        // 1. Open Chinese double quote, commit CJK, type passthrough " 3.14", then close quote:
+        //    rolling history (>1 char) AND open-quote parity must survive passthrough ASCII
+        //    and redundant 1-char host prev_char reports.
+        let q1 = session.handle_key(&engine, KeyAction::Char { ch: '"' });
+        assert_eq!(q1.committed.as_deref(), Some("“"));
+        feed_chars(&mut session, &engine, "wfjg");
+        let c1 = session.handle_key(&engine, KeyAction::Space);
+        assert_eq!(c1.committed.as_deref(), Some("写个"));
+
+        for ch in " 3.14".chars() {
+            session.note_passthrough_char(ch);
+        }
+        // Host reports last char '4' before next key — redundant tail match is a no-op.
+        session.note_host_prev_char('4');
+        assert_eq!(session.snapshot(&engine).committed_history, "“写个 3.14");
+
+        // Next '.' immediately after '4' sees digit tail -> half-width '.' exemption,
+        // and subsequent '"' closes with '”' instead of reopening '“'!
+        let dot = session.handle_key(&engine, KeyAction::Char { ch: '.' });
+        assert_eq!(dot.committed.as_deref(), Some("."));
+        let q2 = session.handle_key(&engine, KeyAction::Char { ch: '"' });
+        assert_eq!(q2.committed.as_deref(), Some("”"));
+        assert_eq!(session.snapshot(&engine).committed_history, "“写个 3.14.”");
+
+        // 2. Host cursor jump (mismatched prev_char) appends tail context for punctuation
+        //    exemptions without wiping the 96-char rolling Cache-LM history.
+        session.note_host_prev_char('9');
+        assert!(session.snapshot(&engine).committed_history.starts_with("“写个"));
+        let colon = session.handle_key(&engine, KeyAction::Char { ch: ':' });
+        assert_eq!(colon.committed.as_deref(), Some(":"));
+
+        // 3. note_host_prev_char must not destroy pending_retype after Backspace undo.
+        let mut s_ret = Session::new(cfg.clone());
+        feed_chars(&mut s_ret, &engine, "jr");
+        s_ret.handle_key(&engine, KeyAction::Space); // commits "人"
+        s_ret.handle_key(&engine, KeyAction::Backspace); // sets pending_retype for ("jr", "人")
+        assert!(s_ret.pending_retype.is_some());
+        s_ret.note_host_prev_char('：');
+        assert!(s_ret.pending_retype.is_some());
     }
 }

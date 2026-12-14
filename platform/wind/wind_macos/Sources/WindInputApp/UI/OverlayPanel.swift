@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add .fullScreenAuxiliary to collectionBehavior.
 import Cocoa
 import WindInputKit
 
@@ -125,7 +126,7 @@ final class OverlayPanel: NSPanel {
         level = OverlayKind.isMenu(kind)
             ? NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
             : .popUpMenu
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         // 菜单各级不收鼠标：指针事件统一由全屏的捕获窗接，命中测试在服务端做。

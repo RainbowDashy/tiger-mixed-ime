@@ -94,20 +94,20 @@ impl UiManager {
         event_tx: mpsc::Sender<UiEvent>,
         wait_port: crate::wake::UiWaitPort,
     ) {
-        wind_config::startup_trace::stage("ui-thread-begin");
+        tracing::debug!(stage = "ui-thread-begin", "ui startup stage");
 
         // 创建候选窗口
         let config = CandidateWindowConfig::default();
         let mut candidate_window = match CandidateWindow::new(config, event_tx.clone()) {
             Ok(w) => {
                 info!("Candidate window created");
-                wind_config::startup_trace::stage("ui-candidate-window-ok");
+                tracing::debug!(stage = "ui-candidate-window-ok", "ui startup stage");
                 w
             }
             Err(e) => {
                 error!("Failed to create candidate window: {}", e);
                 // UI 线程就此退出 = 全部 GUI 消失，这是最需要留痕的一步。
-                wind_config::startup_trace::stage(&format!("ui-candidate-window-FAILED: {e}"));
+                tracing::warn!("ui-candidate-window-FAILED: {e}");
                 return;
             }
         };
@@ -199,7 +199,7 @@ impl UiManager {
 
         // 所有窗口构造完毕、即将进入消息泵。走到这里说明 GUI 该有的都建起来了；
         // 若客户仍报「无 GUI」，问题就在消息泵或显示逻辑，而非创建失败。
-        wind_config::startup_trace::stage("ui-thread-loop");
+        tracing::debug!(stage = "ui-thread-loop", "ui startup stage");
 
         // Win32 消息循环 + 通道接收
         // 待处理命令队列：每轮排空通道并合并连续候选更新（只渲染最新一帧），
@@ -1289,7 +1289,7 @@ impl UiManager {
         }
 
         // 消息泵退出 = GUI 全部失效，而主线程同样不会察觉（见函数文档）。
-        wind_config::startup_trace::stage("ui-thread-EXIT");
+        tracing::debug!(stage = "ui-thread-EXIT", "ui startup stage");
     }
 }
 

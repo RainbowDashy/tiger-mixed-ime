@@ -1,3 +1,7 @@
+// Modified 2026-12-14 for tiger-mixed-ime: implement acquire seqlock read in
+// `ShmFrameReader::snapshot` (`__atomic_load_n(..., __ATOMIC_ACQUIRE)`, reject
+// `seq == 0` in-flight marker, copy pixels, and re-verify `sequence == seq`)
+// and use `geteuid()` in `currentUid()`.
 #include "ShmFrame.h"
 
 #include "ExtProtocol.h"
@@ -6,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -14,9 +19,22 @@
 
 namespace windlinux {
 
+namespace {
+
+static_assert(offsetof(SharedRenderHeader, sequence) == 8, "SharedRenderHeader.sequence must be at @8");
+
+uint32_t loadSequenceAcquire(const void* base)
+{
+    const auto* seqPtr = reinterpret_cast<const uint32_t*>(
+        static_cast<const uint8_t*>(base) + offsetof(SharedRenderHeader, sequence));
+    return __atomic_load_n(seqPtr, __ATOMIC_ACQUIRE);
+}
+
+} // namespace
+
 uint32_t ShmFrameReader::currentUid()
 {
-    return uint32_t(::getuid());
+    return uint32_t(::geteuid());
 }
 
 bool ShmFrameReader::open(const std::string& name, size_t maxSize, uint32_t owner)
@@ -74,30 +92,40 @@ bool ShmFrameReader::snapshot(SharedFrame& out) const
     if (!ptr_ || size_ < sizeof(SharedRenderHeader)) {
         return false;
     }
+    const uint32_t seq = loadSequenceAcquire(ptr_);
+    if (seq == 0) {
+        return false; // 写端正在更新（in-flight marker）或尚未发布首帧
+    }
     SharedRenderHeader h;
     std::memcpy(&h, ptr_, sizeof(h)); // packed 结构，拷出来再读，免得未对齐访问
-    if (h.magic != SHARED_RENDER_MAGIC || h.width > kMaxFrameDim || h.height > kMaxFrameDim) {
+    if (h.sequence != seq || h.magic != SHARED_RENDER_MAGIC || h.width > kMaxFrameDim
+        || h.height > kMaxFrameDim) {
         return false;
     }
-    out.sequence = h.sequence;
+    std::vector<uint8_t> bgra;
+    if (h.dataSize != 0) {
+        // 头里的尺寸自相矛盾或越出映射范围：宁可丢这一帧，也别越界读。
+        uint64_t need = uint64_t(h.stride) * h.height;
+        if (h.stride < uint64_t(h.width) * 4 || need > h.dataSize
+            || sizeof(SharedRenderHeader) + uint64_t(h.dataSize) > size_) {
+            return false;
+        }
+        const auto* pix = static_cast<const uint8_t*>(ptr_) + sizeof(SharedRenderHeader);
+        bgra.assign(pix, pix + need);
+    }
+    // Load-load 屏障防止弱序架构（ARM64）将上方非原子像素/头读取重排到第二次 sequence 校验之后。
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (loadSequenceAcquire(ptr_) != seq) {
+        return false;
+    }
+    out.sequence = seq;
     out.flags = h.flags;
     out.screenX = h.x;
     out.screenY = h.y;
     out.width = h.width;
     out.height = h.height;
     out.stride = h.stride;
-    out.bgra.clear();
-    if (h.dataSize == 0) {
-        return true;
-    }
-    // 头里的尺寸自相矛盾或越出映射范围：宁可丢这一帧，也别越界读。
-    uint64_t need = uint64_t(h.stride) * h.height;
-    if (h.stride < uint64_t(h.width) * 4 || need > h.dataSize
-        || sizeof(SharedRenderHeader) + uint64_t(h.dataSize) > size_) {
-        return false;
-    }
-    const auto* pix = static_cast<const uint8_t*>(ptr_) + sizeof(SharedRenderHeader);
-    out.bgra.assign(pix, pix + need);
+    out.bgra = std::move(bgra);
     return true;
 }
 

@@ -1,5 +1,6 @@
-// WindInput TSF Version Resource (auto-generated from CMake)
-// DO NOT EDIT - modify version.rc.in template instead
+// Tiger Mixed IME TSF Version Resource (auto-generated from CMake)
+// Modified 2026-12-14 for tiger-mixed-ime: rebrand TSF DLL metadata to Tiger Mixed IME.
+// DO NOT EDIT generated version.rc - modify version.rc.in template instead
 
 #include <winver.h>
 
@@ -22,13 +23,13 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName",      "清风输入法"
-            VALUE "FileDescription",  "清风输入法 TSF 模块"
+            VALUE "CompanyName",      "Tiger Mixed IME"
+            VALUE "FileDescription",  "虎码整句输入法 TSF 模块"
             VALUE "FileVersion",      "@APP_VERSION_STR@"
             VALUE "InternalName",     "wind_tsf"
-            VALUE "LegalCopyright",   "Copyright © 清风输入法"
+            VALUE "LegalCopyright",   "Copyright (C) Tiger Mixed IME Contributors (GPL-3.0)"
             VALUE "OriginalFilename", "wind_tsf.dll"
-            VALUE "ProductName",      "清风输入法"
+            VALUE "ProductName",      "虎码整句输入法"
             VALUE "ProductVersion",   "@APP_VERSION_STR@"
         END
     END

@@ -134,3 +134,7 @@ cargo run --release --bin ime-bench
 | `data/tiger-qwen3-tgrnn03-20l.tgrnn` | `145.10 MiB` (`152,148,672 B`) | `TGRNN03` `20L` `d=1024` `d_ff=2048` `32K` BPE `Tile4x128` `WHT-128` `Exact-Z` | `7b8fb6f96ab24ac0dea903809e85c7913e5ecb4f420663c7621c0a39b23dbd28` |
 
 完整历史矩阵（含 `TGRLM05`/`TGRLM04` 与 `TGRNN02`/`TGRNN01` 参考基线）见 [docs/TRAINING.md](docs/TRAINING.md)。大体积二进制模型均已 `.gitignore`，预构建权重托管于 Hugging Face [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime)，从零构建与复现流程见 [docs/TRAINING.md](docs/TRAINING.md) 与 [docs/COLAB.md](docs/COLAB.md)。
+
+## 开源许可 (License)
+
+本仓库采用 **GNU General Public License v3.0 (`GPL-3.0-only`)** 开源许可（全文见 [LICENSE](LICENSE)）。其中 `platform/wind/` 桌面前端外壳改编自开源项目 [WindInput](https://github.com/huanfeng/WindInput)（GPL-3.0），第三方署名与修改声明见 [platform/wind/NOTICE.md](platform/wind/NOTICE.md)。

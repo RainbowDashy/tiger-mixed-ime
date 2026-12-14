@@ -1,4 +1,7 @@
 // UDS 客户端：请求/响应通道（BridgeClient）与服务端推送通道（PushClient），外加端点路径。
+// Modified 2026-12-14 for tiger-mixed-ime: align runtime dir env (`TIGER_WIND_RUNTIME_DIR`),
+// dir name (`TigerMixedIME`), `/tmp/tiger_wind-` fallback, and `/TigerIME{variant}.<uid>` SHM
+// naming with `wind-bridge/src/endpoint.rs`.
 // 纯 POSIX，不依赖 Fcitx5。对位 Swift BridgeClient.swift / PushClient.swift 与 Rust
 // wind-bridge/src/endpoint.rs。
 #pragma once
@@ -23,12 +26,12 @@ namespace windlinux {
 std::string variantSuffix();
 
 /// 运行时目录，与 Rust `endpoint.rs::runtime_dir` 逐条对齐：
-/// `$WIND_INPUT_RUNTIME_DIR` → `$XDG_RUNTIME_DIR/WindInput{Dev}` → `/tmp/wind_input{_dev}-<uid>`。
+/// `$TIGER_WIND_RUNTIME_DIR` → `$XDG_RUNTIME_DIR/TigerMixedIME{Dev}` → `/tmp/tiger_wind{_dev}-<uid>`。
 std::string runtimeDir();
-/// 无 `$XDG_RUNTIME_DIR` 时的兜底目录 `/tmp/wind_input{_dev}-<uid>`。`/tmp` 人人可写：别的用户
+/// 无 `$XDG_RUNTIME_DIR` 时的兜底目录 `/tmp/tiger_wind{_dev}-<uid>`。`/tmp` 人人可写：别的用户
 /// 可以抢先建这个目录、在里面监听 socket，收走全部按键（含密码框）再经推送通道注入文本 / 按键。
 /// 所以连这个目录下的 socket 之前先 `privateDirProblem` 校验（服务端建目录时同一套规则）。
-/// `$XDG_RUNTIME_DIR`（规范要求本用户 0700）与显式覆盖不校验目录；两条通道一律校验对端 uid。
+/// 两条通道一律校验对端 uid。
 std::string fallbackRuntimeDir();
 /// 目录是否「本用户私有」：`lstat` 是目录（不是符号链接）、属主 = `uid`、组与其他人无任何权限。
 /// 合格返回空串，否则返回原因。与 Rust `endpoint::check_private_dir` 同一规则。
@@ -37,11 +40,10 @@ std::string privateDirProblem(const std::string& dir, uint32_t uid);
 int64_t peerUid(int fd);
 std::string requestSocketPath();
 std::string pushSocketPath();
-/// POSIX SHM 名：`/WindInput{Dev}.<uid>`（与 Rust `endpoint.rs::shm_name` 的 Linux 外部宿主
-/// 分支对齐；macOS 是 `/WindInput_SHM{Dev}`，Swift 写死）。
+/// POSIX SHM 名：`/TigerIME{Dev}.<uid>`（与 Rust `endpoint.rs::shm_name` 对齐）。
 ///
 /// 带 uid：`/dev/shm` 全系统共用，不带则同机第二个用户建不了段，别的用户还能抢先建同名段。
-/// 名字连层后缀最长 28 字节，须守 macOS PSHMNAMLEN 的 31，Rust 侧 debug_assert 同一个数。
+/// 基名上限 26 字节、连层后缀最长 30 字节（守 macOS PSHMNAMLEN = 31）。
 std::string shmName();
 /// 同上，uid 显式给（单测钉样例用）。
 std::string shmNameForUid(uint32_t uid);

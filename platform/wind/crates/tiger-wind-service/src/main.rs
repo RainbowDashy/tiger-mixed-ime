@@ -39,7 +39,9 @@ fn parse_args() -> CliArgs {
         user_dir: std::env::var_os("TIGER_USER_DIR").map(PathBuf::from),
         themes_dir: std::env::var_os("TIGER_THEMES_DIR").map(PathBuf::from),
         theme: std::env::var("TIGER_THEME").ok().filter(|v| !v.is_empty()),
-        dev: wind_config::variant::is_dev(),
+        dev: std::env::var("TIGER_WIND_DEV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "dev" | "DEV")),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -213,10 +215,19 @@ fn main() -> Result<()> {
         "Starting tiger-wind-service"
     );
 
-    // 1. Ensure private runtime dir (0700 on /tmp fallback) and start Push & Bridge servers early
-    //    behind DeferredHandler so OS shells never stall.
+    // 1. Ensure private runtime dir (0700 on /tmp fallback), acquire the cross-platform
+    //    single-instance lock, and start Push & Bridge servers early behind DeferredHandler
+    //    so OS shells never stall.
     #[cfg(unix)]
     wind_bridge::endpoint::ensure_runtime_dir(pipe_suffix)?;
+    let _service_lock = match wind_bridge::endpoint::acquire_service_lock(pipe_suffix) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            info!("Another tiger-wind-service instance is already running ({e}); exiting");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let deferred = DeferredHandler::new();
     let push_server = Arc::new(PushServer::new(PushConfig {
         suffix: pipe_suffix.to_string(),
@@ -266,22 +277,22 @@ fn main() -> Result<()> {
     };
 
     #[cfg(not(ext_presenter))]
-    let (ui_tx, event_rx) = match wind_ui::manager::UiManager::new() {
+    let (_ui_guard, ui_tx, event_rx) = match wind_ui::manager::UiManager::new() {
         Ok(mut ui) => {
             let waker = ui.waker();
             let tx = UiSender::new(ui.sender(), Some(Arc::new(move || waker.wake())));
             let rx = ui.take_event_rx();
-            std::mem::forget(ui);
-            (tx, rx)
+            (Some(ui), tx, rx)
         }
         Err(e) => {
             warn!("UiManager init failed ({e}); running headless");
             let (tx, _rx) = mpsc::channel::<UiCommand>();
-            (UiSender::new(tx, None), None)
+            (None, UiSender::new(tx, None), None)
         }
     };
 
     let (restart_tx, restart_rx) = mpsc::channel::<()>();
+    wind_ui::install_shutdown_signal_handler(restart_tx.clone());
     let is_dark = detect_system_dark_mode();
     let host_for_flush = host.clone();
     let coord = TigerCoordinator::new(

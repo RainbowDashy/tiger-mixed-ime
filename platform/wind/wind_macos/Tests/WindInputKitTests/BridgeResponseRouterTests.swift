@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add tests for valid NSRange(NSNotFound, 0),
+// hostShortcut commit-#1 pass-through, statusUpdate handling, and UTF-16 surrogate-safe replaceBackward.
 import XCTest
 @testable import WindInputKit
 
@@ -19,6 +21,8 @@ final class BridgeResponseRouterTests: XCTestCase {
         }
         private(set) var insertCalls: [InsertCall] = []
         private(set) var setMarkedCalls: [SetMarkedCall] = []
+        var document: NSString = ""
+        var selection = NSRange(location: NSNotFound, length: 0)
 
         func insertText(_ text: String, replacementRange: NSRange) {
             insertCalls.append(InsertCall(text: text, replacementRange: replacementRange))
@@ -30,9 +34,19 @@ final class BridgeResponseRouterTests: XCTestCase {
                                                 selectionRange: selectionRange,
                                                 replacementRange: replacementRange))
         }
+        func selectedRange() -> NSRange {
+            selection
+        }
+        func substring(for range: NSRange) -> String? {
+            guard document.length > 0,
+                  range.location != NSNotFound,
+                  range.length > 0,
+                  range.location + range.length <= document.length else { return nil }
+            return document.substring(with: range)
+        }
     }
 
-    private static let notFound = NSRange(location: NSNotFound, length: NSNotFound)
+    private static let notFound = NSRange(location: NSNotFound, length: 0)
 
     // MARK: - 控制流
 
@@ -85,8 +99,55 @@ final class BridgeResponseRouterTests: XCTestCase {
         XCTAssertTrue(r.apply(frame, to: mock))
         XCTAssertEqual(mock.insertCalls.count, 1)
         XCTAssertEqual(mock.insertCalls[0].text, "你好")
-        XCTAssertEqual(mock.insertCalls[0].replacementRange.location, NSNotFound)
+        XCTAssertEqual(mock.insertCalls[0].replacementRange, Self.notFound)
         XCTAssertTrue(r.composition.isEmpty)
+    }
+
+    func testApply_CommitText_HostShortcutWithoutNewComp_CommitsAndPassesThrough() {
+        let r = BridgeResponseRouter()
+        let mock = MockClient()
+        let frame = commitFrame("你好")
+
+        XCTAssertFalse(r.apply(frame, to: mock, hostShortcut: true),
+                       "宿主快捷键触发提交 #1 后应返回 false 让宿主继续执行快捷键")
+        XCTAssertEqual(mock.insertCalls.map { $0.text }, ["你好"])
+        XCTAssertTrue(r.composition.isEmpty)
+    }
+
+    func testApply_StatusUpdate_ClearsStaleCompositionAndConsumes() {
+        let r = BridgeResponseRouter()
+        let mock = MockClient()
+        _ = r.apply(updateCompFrame("ni"), to: mock)
+        XCTAssertFalse(r.composition.isEmpty)
+
+        var statusPayload = Data(count: 12)
+        statusPayload.writeUInt32LE(0, at: 0) // switched to English (!chineseMode)
+        let frame = Frame(cmd: DownstreamCmd.statusUpdate, isAsync: false, payload: statusPayload)
+
+        XCTAssertTrue(r.apply(frame, to: mock, hostShortcut: true))
+        XCTAssertTrue(r.composition.isEmpty)
+        XCTAssertEqual(mock.setMarkedCalls.last?.text, "")
+    }
+
+    func testApply_ReplaceBackward_DoesNotSplitUTF16SurrogatePair() {
+        let r = BridgeResponseRouter()
+        let mock = MockClient()
+        // "虎𠀀" = BMP '虎' (1 UTF-16 unit) + CJK Ext-B '𠀀' U+20000 (2 UTF-16 units) → total 3 UTF-16 units
+        mock.document = "虎𠀀" as NSString
+        mock.selection = NSRange(location: 3, length: 0)
+
+        var payload = Data(count: 8)
+        payload.writeUInt32LE(1, at: 0) // delete 1 character ('𠀀')
+        let rep = "!"
+        payload.writeUInt32LE(UInt32(rep.utf8.count), at: 4)
+        payload.append(contentsOf: rep.utf8)
+        let frame = Frame(cmd: DownstreamCmd.replaceBackward, isAsync: false, payload: payload)
+
+        XCTAssertTrue(r.apply(frame, to: mock))
+        XCTAssertEqual(mock.insertCalls.count, 1)
+        // Must replace full surrogate pair at UTF-16 range (1, 2), NEVER (2, 1)!
+        XCTAssertEqual(mock.insertCalls[0].replacementRange, NSRange(location: 1, length: 2))
+        XCTAssertEqual(mock.insertCalls[0].text, "!")
     }
 
     func testApply_CommitText_WithNewComposition_AlsoSetsMarked() {

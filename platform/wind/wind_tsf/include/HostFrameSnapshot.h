@@ -1,5 +1,8 @@
 #pragma once
 
+// Modified 2026-12-14 for tiger-mixed-ime: use acquire atomic load on GCC/Clang
+// and reject sequence == 0 (writer in-flight seqlock marker).
+
 // Host render 帧从 SHM 拷出来（纯 C++17、不含 Win32 头，本机 g++ 可测：tests/host_frame_snapshot_test.cpp）。
 //
 // SHM 由服务端随时改写，渲染线程这边没有锁。内存安全靠两条：
@@ -32,13 +35,17 @@ struct FrameSnapshot
     std::vector<uint8_t> pass;   // 穿透装饰层（本帧没有时为空）
 };
 
-// SHM 里此刻的 sequence（按 volatile 读，编译器不得拿先前读到的值顶替）。
+// SHM 里此刻的 sequence（读端 acquire 读取，配对写端 AtomicU32 Release 发布）。
 template <class Header>
 uint32_t ReadSequence(const uint8_t* shm)
 {
-    const volatile uint32_t* p =
-        reinterpret_cast<const volatile uint32_t*>(shm + offsetof(Header, sequence));
-    return *p;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(shm + offsetof(Header, sequence));
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+    const volatile uint32_t* vp = p;
+    return *vp;
+#endif
 }
 
 template <class Header>
@@ -56,6 +63,10 @@ template <class Header, class Rect, class Hook>
 bool CopyPayload(const uint8_t* shm, uint32_t bufferSize, const Header& h, uint32_t maxRects,
                  FrameSnapshot<Header, Rect>& out, Hook afterCopy)
 {
+    if (h.sequence == 0)
+    {
+        return false;
+    }
     if (static_cast<uint64_t>(h.width) * h.height * 4 != h.dataSize ||
         static_cast<uint64_t>(h.width) * 4 != h.stride)
     {
@@ -87,6 +98,9 @@ bool CopyPayload(const uint8_t* shm, uint32_t bufferSize, const Header& h, uint3
     }
 
     afterCopy();
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
     return ReadSequence<Header>(shm) == h.sequence;
 }
 

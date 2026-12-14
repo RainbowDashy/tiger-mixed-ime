@@ -1,4 +1,5 @@
 // HostPassLayerPolicy 判据测试
+// Modified 2026-12-14 for tiger-mixed-ime: fix relative path to crates/wind-ipc/src/protocol.rs.
 //
 // 跑法（纯 C++17、不含 Win32 头）：
 //   g++ -std=c++17 -I../include -o host_pass_test host_pass_layer_policy_test.cpp && ./host_pass_test
@@ -86,7 +87,7 @@ void TestSyncedWithProtocol()
         return s.str();
     };
     const std::string cpp = read("../include/BinaryProtocol.h");
-    const std::string rs = read("../../wind_input/crates/wind-ipc/src/protocol.rs");
+    const std::string rs = read("../../crates/wind-ipc/src/protocol.rs");
     Expect(!cpp.empty() && !rs.empty(), "读得到两份协议文件");
     Expect(cpp.find("SHARED_FLAG_PASS_LAYER = 0x0020;") != std::string::npos, "C++ PASS_LAYER 同值");
     Expect(cpp.find("SHARED_FLAG_PASS_BELOW = 0x0040;") != std::string::npos, "C++ PASS_BELOW 同值");

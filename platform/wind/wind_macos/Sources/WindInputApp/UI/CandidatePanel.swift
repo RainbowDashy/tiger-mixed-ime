@@ -1,3 +1,6 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add .fullScreenAuxiliary, prevent
+// CandidatePanel & decorPanel from becoming key/main window, and clamp live drag
+// origin to target screen visibleFrame.
 import Cocoa
 import WindInputKit
 
@@ -134,7 +137,13 @@ final class CandidateContentView: NSView {
             guard abs(dx) >= Self.dragThreshold || abs(dy) >= Self.dragThreshold else { return }
             dragMoved = true
         }
-        win.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+        let rawNext = NSPoint(x: origin.x + dx, y: origin.y + dy)
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(now) })
+            ?? PanelGeometry.screen(containing: NSRect(origin: rawNext, size: win.frame.size))
+        let next = targetScreen.map {
+            WireGeometry.clamp(origin: rawNext, size: win.frame.size, visibleFrame: $0.visibleFrame)
+        } ?? rawNext
+        win.setFrameOrigin(next)
         // 拖动**进行中**就要落 dragPin：候选内容若在此期间刷新 (翻页/继续输入)，show() 会
         // 按服务端算的位置重摆，把窗口从手底下拽回光标处。对齐 Windows 的 WM_MOUSEMOVE 分支。
         onDragMoved?()
@@ -213,6 +222,11 @@ final class CandidateContentView: NSView {
     }
 }
 
+private final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 final class CandidatePanel: NSPanel {
     private let content = CandidateContentView()
 
@@ -259,8 +273,8 @@ final class CandidatePanel: NSPanel {
     /// 拆出的穿透装饰层 (设计 theme-skin-animation.md §17.3)：同原点同尺寸的子 panel，不接鼠标、
     /// 不投影，作为子窗口随候选窗拖动与显隐。点击穿过它与候选窗的透明处落到下面的应用。
     private lazy var decorPanel: NSPanel = {
-        let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: true)
+        let p = NonActivatingPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: true)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
@@ -291,7 +305,7 @@ final class CandidatePanel: NSPanel {
         // `.popUpMenu`; floating 压不住 Spotlight / Alfred 这类高层宿主, 候选窗会被整个盖住。
         // Tooltip / StatusBubble / Toast 同理。
         self.level = .popUpMenu
-        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         self.hidesOnDeactivate = false
         self.becomesKeyOnlyIfNeeded = true
         self.contentView = content
@@ -302,6 +316,9 @@ final class CandidatePanel: NSPanel {
             NSLog("CandidatePanel: windowNumber == 0, 窗口未注册到窗口服务器, 候选框将不会显示; 须在 NSApplication.shared 之后构造")
         }
     }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 
     /// 以窗口**当前真实位置**落 dragPin（避免按位移累加产生误差）。
     @discardableResult

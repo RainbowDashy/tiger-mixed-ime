@@ -2,6 +2,7 @@
 name = "wind-scene"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # 测试专用 API（`set_last_use_for_test`、`View::debug_dump` 之类）对外开放，给 wind-ui 的测试用；

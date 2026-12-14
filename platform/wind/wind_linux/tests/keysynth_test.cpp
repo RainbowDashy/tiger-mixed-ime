@@ -1,5 +1,6 @@
 // 命令直通车按键合成的纯逻辑：键名 → keysym 的覆盖（对照 Windows / macOS 两侧源码，防漂移）、
 // 组合的按下 / 抬起顺序与 state 位、key.hold 的记账与卡键兜底、seq / 频率限流、帧解码。
+// Modified 2026-12-14 for tiger-mixed-ime: fix `crates/wind-keys` relative paths.
 
 #include "Codec.h"
 #include "KeyMap.h"
@@ -128,15 +129,15 @@ int main()
 
     CASE("Windows key_inject::parse_key 的具名键与 KEY_TABLE 符号键在 Linux 都有映射");
     {
-        std::string rs = readFile("wind_input/crates/wind-keys/src/key_inject.rs");
+        std::string rs = readFile("crates/wind-keys/src/key_inject.rs");
         std::string arms = between(rs, "let vk = match low.as_str() {", "_ =>");
-        std::vector<std::string> names = quoted(arms);
-        std::string km = readFile("wind_input/crates/wind-keys/src/keymap.rs");
+        std::vector<std::string> names = ::quoted(arms);
+        std::string km = readFile("crates/wind-keys/src/keymap.rs");
         std::string table = between(km, "const KEY_TABLE: &[KeyDef] = &[", "\n];");
         std::istringstream lines(table);
         for (std::string line; std::getline(lines, line);) {
             if (line.find("names:") != std::string::npos) {
-                for (auto& s : quoted(line)) {
+                for (auto& s : ::quoted(line)) {
                     names.push_back(s);
                 }
             }

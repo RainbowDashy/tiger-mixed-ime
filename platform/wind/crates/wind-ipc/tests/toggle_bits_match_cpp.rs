@@ -14,7 +14,7 @@ use std::path::PathBuf;
 fn header() -> Option<String> {
     // 三级：crates/wind-ipc → crates → wind_input → 仓库根。
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../wind_tsf/include/BinaryProtocol.h");
+        .join("../../wind_tsf/include/BinaryProtocol.h");
     std::fs::read_to_string(p).ok()
 }
 

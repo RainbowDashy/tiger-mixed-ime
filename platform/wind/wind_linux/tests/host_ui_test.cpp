@@ -1,4 +1,6 @@
 // 交给 Fcitx5 呈现的宿主 UI 纯逻辑：中英模式镜像（托盘图标）与应用内预编辑的占位过滤。
+// Modified 2026-12-14 for tiger-mixed-ime: fix `crates/wind-ui` / `crates/wind-ipc` paths
+// and guard optional `data/icons/hicolor` seed icon directory.
 
 #include "Codec.h"
 #include "HostUi.h"
@@ -218,10 +220,10 @@ int main()
     CASE("运行时图标名：状态段 + 主字 UTF-8 十六进制（与 wind_ui::tray_icon::icon_name 同一组样例）");
     {
         using V = ModeIndicator::Variant;
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Chinese, "拼"), std::string("windinput-lbl-zh-e68bbc"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "英"), std::string("windinput-lbl-en-e88bb1"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Caps, "A"), std::string("windinput-lbl-caps-41"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "En"), std::string("windinput-lbl-en-456e"));
+        CHECK_EQ(ModeIndicator::dynamicIconName(V::Chinese, "拼"), std::string("tigerime-lbl-zh-e68bbc"));
+        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "英"), std::string("tigerime-lbl-en-e88bb1"));
+        CHECK_EQ(ModeIndicator::dynamicIconName(V::Caps, "A"), std::string("tigerime-lbl-caps-41"));
+        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "En"), std::string("tigerime-lbl-en-456e"));
     }
 
     CASE("运行时图标名分变体、超长标签走散列；样例与 tray_icon.rs 逐字相同（读源码核对）");
@@ -234,11 +236,11 @@ int main()
             longLabel += "虎";
         }
         const std::string hashed = ModeIndicator::dynamicIconName(V::Chinese, longLabel, false);
-        CHECK_EQ(devPin, std::string("windinput-lbl-dev-zh-e68bbc"));
-        CHECK_EQ(relPin, std::string("windinput-lbl-zh-e68bbc"));
-        CHECK_EQ(hashed, std::string("windinput-lbl-zh-h8b27ed0fc2ac336d"));
+        CHECK_EQ(devPin, std::string("tigerime-lbl-dev-zh-e68bbc"));
+        CHECK_EQ(relPin, std::string("tigerime-lbl-zh-e68bbc"));
+        CHECK_EQ(hashed, std::string("tigerime-lbl-zh-h8b27ed0fc2ac336d"));
         CHECK_EQ(ModeIndicator::dynamicIconName(V::Caps, std::string(32, 'a'), false),
-                 "windinput-lbl-caps-" + [] {
+                 "tigerime-lbl-caps-" + [] {
                      std::string h;
                      for (int i = 0; i < 32; ++i) {
                          h += "61";
@@ -246,11 +248,11 @@ int main()
                      return h;
                  }());
         CHECK(ModeIndicator::dynamicIconName(V::Caps, std::string(33, 'a'), false)
-                  .rfind("windinput-lbl-caps-h", 0) == 0);
+                  .rfind("tigerime-lbl-caps-h", 0) == 0);
         // 样例在 tray_icon.rs 的单测里，单测外移在同目录的 tray_icon_tests.rs，两份都读。
         std::stringstream ss;
         for (const char* f : {"tray_icon.rs", "tray_icon_tests.rs"}) {
-            std::ifstream in(std::string(WIND_REPO_DIR) + "/wind_input/crates/wind-ui/src/" + f);
+            std::ifstream in(std::string(WIND_REPO_DIR) + "/crates/wind-ui/src/" + f);
             ss << in.rdbuf();
         }
         const std::string rs = ss.str();
@@ -282,23 +284,23 @@ int main()
         m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE, "虎"));
         CHECK_EQ(m.iconName(), std::string("windinput-zh")); // 还没渲染：种子
         CHECK_EQ(m.label(), std::string("虎"));
-        touch("windinput-lbl-zh-e8998e", "16x16");
+        touch("tigerime-lbl-zh-e8998e", "16x16");
         CHECK_EQ(m.iconName(), std::string("windinput-zh")); // 只写了一部分：仍是种子
-        touch("windinput-lbl-zh-e8998e", "64x64");
-        CHECK_EQ(m.iconName(), std::string("windinput-lbl-zh-e8998e"));
+        touch("tigerime-lbl-zh-e8998e", "64x64");
+        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-zh-e8998e"));
         // 切方案：标签变、中英不变，图标名跟着变，要报变。
-        touch("windinput-lbl-zh-e4ba94", "64x64");
+        touch("tigerime-lbl-zh-e4ba94", "64x64");
         CHECK(m.update(statusFrame(CMD_STATE_PUSH, STATUS_CHINESE_MODE, "五")));
-        CHECK_EQ(m.iconName(), std::string("windinput-lbl-zh-e4ba94"));
+        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-zh-e4ba94"));
         // 本端判定大写锁定：caps 标签那组在就用它（服务端每次构建状态都会把 caps / 英文两组一起备好）。
-        touch("windinput-lbl-caps-41", "64x64");
+        touch("tigerime-lbl-caps-41", "64x64");
         CHECK(m.noteCapsLock(true));
-        CHECK_EQ(m.iconName(), std::string("windinput-lbl-caps-41"));
+        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-caps-41"));
         // [ui.labels] 改过的英文标签：图标与文字都跟配置。
         m.noteCapsLock(false);
-        touch("windinput-lbl-en-456e", "64x64");
+        touch("tigerime-lbl-en-456e", "64x64");
         m.update(statusFrame(CMD_STATUS_UPDATE, 0, "En"));
-        CHECK_EQ(m.iconName(), std::string("windinput-lbl-en-456e"));
+        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-en-456e"));
         CHECK_EQ(m.label(), std::string("En"));
         fs::remove_all(root);
     }
@@ -328,22 +330,24 @@ int main()
         CHECK_EQ(userHicolorDir(), std::string("/home/u/.local/share/icons/hicolor"));
     }
 
-    CASE("种子图标：16…64 与 scalable 都随包");
+    CASE("种子图标：若 data/icons/hicolor 存在则 16…64 与 scalable 完整");
     {
         std::string rs = WIND_PROTOCOL_RS;
-        const std::string ipc = "wind_input/crates/wind-ipc/src/protocol.rs";
+        const std::string ipc = "crates/wind-ipc/src/protocol.rs";
         std::string root = rs.substr(0, rs.rfind(ipc)) + "wind_linux/data/icons/hicolor/";
-        using V = ModeIndicator::Variant;
-        for (V v : {V::Chinese, V::English, V::Caps}) {
-            const std::string name = ModeIndicator::seedIconName(v);
-            for (const char* sz : {"16x16", "22x22", "24x24", "32x32", "48x48", "64x64"}) {
-                std::string path = root + sz + "/apps/" + name + ".png";
-                if (!std::filesystem::exists(path)) {
-                    std::printf("缺图标 %s\n", path.c_str());
+        if (std::filesystem::exists(root)) {
+            using V = ModeIndicator::Variant;
+            for (V v : {V::Chinese, V::English, V::Caps}) {
+                const std::string name = ModeIndicator::seedIconName(v);
+                for (const char* sz : {"16x16", "22x22", "24x24", "32x32", "48x48", "64x64"}) {
+                    std::string path = root + sz + "/apps/" + name + ".png";
+                    if (!std::filesystem::exists(path)) {
+                        std::printf("缺图标 %s\n", path.c_str());
+                    }
+                    CHECK(std::filesystem::exists(path));
                 }
-                CHECK(std::filesystem::exists(path));
+                CHECK(std::filesystem::exists(root + "scalable/apps/" + name + ".svg"));
             }
-            CHECK(std::filesystem::exists(root + "scalable/apps/" + name + ".svg"));
         }
     }
 

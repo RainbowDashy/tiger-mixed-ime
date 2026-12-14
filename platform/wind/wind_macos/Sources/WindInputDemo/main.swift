@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: adapt standalone demo harness to TigerMixedIME
+// endpoints, valid FocusGained + async IMEActivated handshake, and UID-scoped SHM.
 import Cocoa
 import WindInputKit
 
@@ -32,6 +34,15 @@ final class TextViewClient: TextInputClient {
         } else {
             tv.setMarkedText(text, selectedRange: selectionRange, replacementRange: replacementRange)
         }
+    }
+    func selectedRange() -> NSRange {
+        tv?.selectedRange() ?? NSRange(location: NSNotFound, length: 0)
+    }
+    func substring(for range: NSRange) -> String? {
+        guard let tv = tv, range.location != NSNotFound, range.length > 0 else { return nil }
+        let ns = tv.string as NSString
+        guard range.location + range.length <= ns.length else { return nil }
+        return ns.substring(with: range)
     }
 }
 
@@ -94,10 +105,12 @@ final class DemoCandidatePanel: NSPanel {
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false; backgroundColor = .clear; hasShadow = true
         level = .popUpMenu // 勿再设 isFloatingPanel：会把 level 冲回 3
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         hidesOnDeactivate = false; becomesKeyOnlyIfNeeded = true
         contentView = view
     }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
     func show(_ img: NSImage, at p: NSPoint, rects: [CandidateHitRect]) {
         view.frame = NSRect(origin: .zero, size: img.size)
         view.update(img, rects)
@@ -136,25 +149,26 @@ final class IMEHarness: NSObject {
 
     func start() {
         do {
-            bridge = try BridgeClient(socketPath: BridgeEndpoints.requestSocket)
-            // 激活 IME: FocusGained + IMEActivated (payload = pid u32, 取 0)
-            var pid = Data(count: 4)
-            _ = try? bridge?.send(makeFrame(UpstreamCmd.focusGained, pid)); _ = try? bridge?.readFrame()
-            _ = try? bridge?.send(makeFrame(UpstreamCmd.imeActivated, pid)); _ = try? bridge?.readFrame()
-            _ = pid
-            NSLog("Demo: bridge connected + IME activated")
+            let b = try BridgeClient(socketPath: BridgeEndpoints.requestSocket,
+                                     ioTimeoutMs: BridgeEndpoints.requestIOTimeoutMs)
+            bridge = b
+            try b.send(BinaryCodec.encodeFocusGainedFrame(
+                clientToken: 1,
+                inputScopeMask: 0,
+                bundleID: "dev.tigerime.demo"))
+            _ = try b.readFrame()
+            try b.send(BinaryCodec.encodeTokenFrame(
+                cmd: UpstreamCmd.imeActivated,
+                clientToken: 1,
+                async: true))
+            NSLog("TigerMixedIME[Demo] bridge connected + IME activated")
         } catch {
-            NSLog("Demo: bridge connect failed: \(error) (先起 wind_input 服务)")
+            NSLog("TigerMixedIME[Demo] bridge connect failed: \(error) (先起 tiger-wind-service 服务)")
         }
         let pc = PushClient(socketPath: BridgeEndpoints.pushSocket)
         pc.onFrame = { [weak self] f in self?.handlePush(f) }
         try? pc.start()
         push = pc
-    }
-
-    private func makeFrame(_ cmd: UInt16, _ payload: Data) -> Data {
-        var out = BinaryCodec.encodeHeader(cmd: cmd, payloadLen: UInt32(payload.count))
-        out.append(payload); return out
     }
 
     // MARK: 键盘 → bridge 同步
@@ -229,12 +243,16 @@ final class IMEHarness: NSObject {
     }
 
     private func showFrame(_ p: HostRenderFramePayload) {
-        if (p.flags & 0x1) == 0 || p.width == 0 {
+        if (p.flags & 0x1) == 0 || p.width == 0 || p.height == 0 {
             DispatchQueue.main.async { [weak self] in self?.panel.hidePanel() }; return
         }
         let scale = max(1, CGFloat(p.scale))
-        if reader == nil { reader = try? SharedMemoryReader(name: "/TigerIME_SHM", size: 4 * 1024 * 1024) }
-        guard let f = reader?.snapshot(), let img = Self.makeImage(f, scale: scale) else { return }
+        if reader == nil {
+            reader = try? SharedMemoryReader(name: BridgeEndpoints.shmName, size: 4 * 1024 * 1024)
+        }
+        guard let f = reader?.snapshot(),
+              f.width == Int(p.width), f.height == Int(p.height),
+              let img = Self.makeImage(f, scale: scale) else { return }
         lock.lock(); currentScale = scale; let rects = Self.scaleRects(latestRects, by: scale); lock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.panel.show(img, at: NSPoint(x: CGFloat(p.x), y: CGFloat(p.y)), rects: rects)
@@ -269,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: frame,
                           styleMask: [.titled, .closable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "WindInput Demo — 打拼音 → 选词 (键盘/鼠标)"
+        window.title = "TigerMixedIME Demo — 虎码整句测试台 (键盘/鼠标)"
         window.center()
 
         let scroll = NSScrollView(frame: frame)

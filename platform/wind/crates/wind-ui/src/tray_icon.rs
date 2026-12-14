@@ -80,13 +80,13 @@ pub fn icon_name(dev: bool, variant: Variant, label: &str) -> String {
     s
 }
 
-/// 运行时图标的前缀：正式版 `windinput-lbl-`（保持原名，已装机用户磁盘上的运行时图标照认），
-/// dev 版 `windinput-lbl-dev-`。清理时据此认领自己的文件（见 [`TrayIcons::prune`]）。
+/// 运行时图标的前缀：正式版 `tigerime-lbl-`，dev 版 `tigerime-lbl-dev-`。
+/// 清理时据此认领自己的文件（见 [`TrayIcons::prune`]），不误删其他输入法图标。
 pub fn icon_prefix(dev: bool) -> &'static str {
     if dev {
-        "windinput-lbl-dev-"
+        "tigerime-lbl-dev-"
     } else {
-        "windinput-lbl-"
+        "tigerime-lbl-"
     }
 }
 

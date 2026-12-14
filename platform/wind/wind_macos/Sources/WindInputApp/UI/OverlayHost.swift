@@ -1,4 +1,4 @@
-// Modified 2026-12-14 for tiger-mixed-ime: isolate overlay SHM names to /TigerIME_SHM*.
+// Modified 2026-12-14 for tiger-mixed-ime: use UID-scoped BridgeEndpoints.shmName for overlay SHM segments.
 import Cocoa
 import os
 import WindInputKit
@@ -187,8 +187,8 @@ final class OverlayHost: OverlayPanelDelegate {
         case OverlayKind.decor: tail = "_DEC"
         default: tail = "_MN\(kind - OverlayKind.menu)"
         }
-        // 与 Rust `wind_bridge::endpoint::overlay_shm_name` 对齐：候选窗那段 + 层后缀。
-        return "/TigerIME_SHM\(BridgeEndpoints.variantSuffix)\(tail)"
+        // 与 Rust `wind_bridge::endpoint::overlay_shm_name` 对齐：UID 隔离基名 + 层后缀。
+        return "\(BridgeEndpoints.shmName)\(tail)"
     }
 
     private func reader(for kind: UInt32) -> SharedMemoryReader? {

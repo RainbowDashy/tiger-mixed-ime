@@ -515,7 +515,7 @@ fn png_text_sample() {
 #[ignore = "产出 PNG 供肉眼检查"]
 fn png_candidate_window() {
     use crate::candidate_window::{CandidateItem, CandidateWindow, CandidateWindowConfig};
-    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes");
+    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes");
     for (name, vertical) in [("default", false), ("default", true)] {
         let theme = wind_theme::load_resolved(&themes, name, false).expect("加载默认主题");
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -992,7 +992,7 @@ fn png_candidate_window_emoji() {
         store::with(|st| st.emoji_face_for('😀')).is_some(),
         "fontconfig 找不到彩色 emoji 字体（见本用例说明）"
     );
-    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes");
+    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes");
     let theme = wind_theme::load_resolved(&themes, "default", false).expect("加载默认主题");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut w = CandidateWindow::new(CandidateWindowConfig::default(), tx).unwrap();

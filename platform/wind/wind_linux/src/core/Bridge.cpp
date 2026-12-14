@@ -1,3 +1,7 @@
+// Modified 2026-12-14 for tiger-mixed-ime: align `TIGER_WIND_RUNTIME_DIR`,
+// `TigerMixedIME` XDG runtime dir, `/tmp/tiger_wind{_dev}-<euid>` fallback,
+// and `/TigerIME{variant}.<euid>` SHM naming (`<= 26` base / `<= 30` overlay)
+// with `wind-bridge/src/endpoint.rs`.
 #include "Bridge.h"
 
 #include "ExtProtocol.h"
@@ -7,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -16,6 +21,10 @@
 
 #ifndef WIND_VARIANT_DEV
 #define WIND_VARIANT_DEV 0
+#endif
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 namespace windlinux {
@@ -33,6 +42,11 @@ std::string envOr(const char* name)
 
 bool isDev()
 {
+    std::string td = envOr("TIGER_WIND_DEV");
+    if (!td.empty()) {
+        return td == "1" || strcasecmp(td.c_str(), "true") == 0
+            || strcasecmp(td.c_str(), "dev") == 0;
+    }
     std::string v = envOr("WIND_VARIANT");
     if (!v.empty()) {
         return strcasecmp(v.c_str(), "dev") == 0;
@@ -58,7 +72,7 @@ int connectUnix(const std::string& path, int timeoutMs, uint32_t expectedUid, st
     result = ConnectResult::Failed;
     // 兜底目录在人人可写的 /tmp 下：先确认它是本用户私有的，再去连里面的 socket。
     if (const std::string dir = dirnameOf(path); dir == fallbackRuntimeDir()) {
-        if (std::string why = privateDirProblem(dir, uint32_t(::getuid())); !why.empty()) {
+        if (std::string why = privateDirProblem(dir, uint32_t(::geteuid())); !why.empty()) {
             err = "运行时目录 " + dir + " 不可信（" + why + "），拒绝连接";
             result = ConnectResult::Untrusted;
             return -1;
@@ -69,11 +83,18 @@ int connectUnix(const std::string& path, int timeoutMs, uint32_t expectedUid, st
         err = "socket 路径超过 " + std::to_string(sizeof(addr.sun_path) - 1) + " 字节: " + path;
         return -1;
     }
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         err = std::string("socket: ") + std::strerror(errno);
         return -1;
     }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     if (timeoutMs > 0) {
         timeval tv{};
         tv.tv_sec = timeoutMs / 1000;
@@ -195,22 +216,22 @@ std::string variantSuffix()
 
 std::string runtimeDir()
 {
-    std::string env = envOr("WIND_INPUT_RUNTIME_DIR");
+    std::string env = envOr("TIGER_WIND_RUNTIME_DIR");
     if (!env.empty()) {
         return env;
     }
     std::string xdg = envOr("XDG_RUNTIME_DIR");
     if (!xdg.empty()) {
-        return xdg + "/WindInput" + variantSuffix();
+        return xdg + "/TigerMixedIME" + variantSuffix();
     }
     return fallbackRuntimeDir();
 }
 
 std::string fallbackRuntimeDir()
 {
-    // 沿用管道风格的 snake 后缀（`_dev`），同 Rust；带 uid，各用户各一个。
-    return std::string("/tmp/wind_input") + (isDev() ? "_dev" : "") + "-"
-        + std::to_string(::getuid());
+    // 沿用管道风格的 snake 后缀（`_dev`），同 Rust `endpoint.rs`；带 euid，各用户各一个。
+    return std::string("/tmp/tiger_wind") + (isDev() ? "_dev" : "") + "-"
+        + std::to_string(::geteuid());
 }
 
 std::string privateDirProblem(const std::string& dir, uint32_t uid)
@@ -238,12 +259,25 @@ std::string privateDirProblem(const std::string& dir, uint32_t uid)
 
 int64_t peerUid(int fd)
 {
+#if defined(__linux__)
     ucred cred{};
     socklen_t len = sizeof(cred);
     if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len != sizeof(cred)) {
         return -1;
     }
     return int64_t(cred.uid);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+    || defined(__DragonFly__)
+    uid_t euid = 0;
+    gid_t egid = 0;
+    if (::getpeereid(fd, &euid, &egid) != 0) {
+        return -1;
+    }
+    return int64_t(euid);
+#else
+    (void)fd;
+    return -1;
+#endif
 }
 
 std::string requestSocketPath()
@@ -258,12 +292,22 @@ std::string pushSocketPath()
 
 std::string shmNameForUid(uint32_t uid)
 {
-    return "/WindInput" + variantSuffix() + "." + std::to_string(uid);
+    constexpr size_t kMaxBaseLen = 26;
+    const std::string prefix = "/TigerIME";
+    const std::string uidPart = "." + std::to_string(uid);
+    std::string var = variantSuffix();
+    const size_t maxVar = kMaxBaseLen > prefix.size() + uidPart.size()
+        ? kMaxBaseLen - (prefix.size() + uidPart.size())
+        : 0;
+    if (var.size() > maxVar) {
+        var.resize(maxVar);
+    }
+    return prefix + var + uidPart;
 }
 
 std::string shmName()
 {
-    return shmNameForUid(uint32_t(::getuid()));
+    return shmNameForUid(uint32_t(::geteuid()));
 }
 
 std::string overlayShmName(uint32_t kind, const std::string& base)
@@ -279,6 +323,8 @@ std::string overlayShmName(uint32_t kind, const std::string& base)
         return base + "_TB";
     case OVERLAY_KIND_SOFTKEYBOARD:
         return base + "_SKB";
+    case OVERLAY_KIND_DECOR:
+        return base + "_DEC";
     default:
         // 菜单每级一段：`_MN0`、`_MN1`…
         if (kind >= OVERLAY_KIND_MENU && kind < OVERLAY_KIND_MENU + OVERLAY_MENU_LEVELS) {
@@ -291,7 +337,7 @@ std::string overlayShmName(uint32_t kind, const std::string& base)
 // ── BridgeClient ───────────────────────────────────────────────────
 
 BridgeClient::BridgeClient(int ioTimeoutMs, int breakerMs)
-    : timeoutMs_(ioTimeoutMs), breakerMs_(breakerMs), expectedPeerUid_(uint32_t(::getuid()))
+    : timeoutMs_(ioTimeoutMs), breakerMs_(breakerMs), expectedPeerUid_(uint32_t(::geteuid()))
 {
 }
 
@@ -441,7 +487,7 @@ void PushClient::run()
         std::string err;
         ConnectResult result;
         // 连接也带超时：服务停住时 connect 会阻塞，stop() 要等它返回才 join 得上。
-        int fd = connectUnix(path_, kPushConnectTimeoutMs, uint32_t(::getuid()), err, result);
+        int fd = connectUnix(path_, kPushConnectTimeoutMs, uint32_t(::geteuid()), err, result);
         if (fd >= 0) {
             {
                 std::lock_guard<std::mutex> lk(mu_);

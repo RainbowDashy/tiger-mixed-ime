@@ -1,7 +1,12 @@
-//! 推送管道服务器
+//! 推送管道 / UDS 推送服务器
+//!
+//! Modified 2026-12-14 for tiger-mixed-ime: rename Windows push pipe to `tiger_wind_push`,
+//! use `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE` and synchronous bind readiness
+//! channel, wire Unix `write_timeout_ms`, and select the newest connected push client when
+//! `active_token == 0` in `push_commit_to_active`.
 //!
 //! 与 Go 版本 `wind_input/internal/bridge/server_push.go` 对齐。
-//! 服务端主动推送状态更新、配置同步等消息给 TSF DLL。
+//! 服务端主动推送状态更新、配置同步等消息给 TSF DLL / macOS / Linux 宿主。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -292,11 +297,11 @@ impl PushServer {
 
     /// 获取推送管道名称
     ///
-    /// 格式 `wind_input_push{变体后缀}{SID 后缀}`，C++ TSF 端（`Globals.h`）算同一名字，顺序须一致。
+    /// 格式 `tiger_wind_push{变体后缀}{SID 后缀}`，C++ TSF 端（`Globals.cpp`）算同一名字，顺序须一致。
     /// SID 后缀按用户隔离机器级的管道名字空间（见 [`crate::pipe_scope`]）。
     pub fn pipe_name(&self) -> String {
         format!(
-            r"\\.\pipe\wind_input_push{}{}",
+            r"\\.\pipe\tiger_wind_push{}{}",
             self.config.suffix,
             crate::pipe_scope::user_scope_suffix()
         )
@@ -311,30 +316,48 @@ impl PushServer {
         let clients = self.clients.clone();
         let hook = self.connected_hook.clone();
         let ready = self.ready.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         std::thread::Builder::new()
             .name("push-server".into())
             .spawn(move || {
-                run_push_pipe_server(&pipe_name, clients, hook, ready);
+                run_push_pipe_server(&pipe_name, clients, hook, ready, ready_tx);
             })?;
 
-        Ok(())
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow::Error::msg(msg)),
+            Err(e) => Err(anyhow::anyhow!("push-server exited before pipe bind: {e}")),
+        }
     }
 
     /// 启动 UDS 推送服务器（macOS / Linux）
     #[cfg(unix)]
     pub fn start(&self) -> anyhow::Result<()> {
         // 同 BridgeServer::start：运行时目录不可信就不 bind。
-        #[cfg(all(target_os = "linux", ext_presenter))]
         crate::endpoint::ensure_runtime_dir(&self.config.suffix)?;
         let path = crate::endpoint::push_socket_path(&self.config.suffix);
         info!("Push UDS server starting on {:?}", path);
         let clients = self.clients.clone();
         let hook = self.connected_hook.clone();
+        let write_timeout_ms = self.config.write_timeout_ms;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         std::thread::Builder::new()
             .name("push-server".into())
-            .spawn(move || crate::push_unix::run_uds_push_server(path, clients, hook))?;
-        Ok(())
+            .spawn(move || {
+                crate::push_unix::run_uds_push_server_with_ready(
+                    path,
+                    clients,
+                    hook,
+                    write_timeout_ms,
+                    Some(ready_tx),
+                )
+            })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow::Error::msg(msg)),
+            Err(e) => Err(anyhow::anyhow!("push-server exited before UDS bind: {e}")),
+        }
     }
 
     #[cfg(not(any(windows, unix)))]
@@ -417,6 +440,9 @@ impl PushServer {
             && let Some(i) = clients.iter().position(|c| c.token == active)
         {
             Some(i)
+        } else if active == 0 {
+            // Unix UDS push 不做 active_token 追踪：选择最新连上的 push 客户端投递。
+            Some(clients.len() - 1)
         } else if clients.len() == 1 {
             Some(0)
         } else {
@@ -486,49 +512,63 @@ fn run_push_pipe_server(
     clients: Arc<Mutex<Vec<PushClient>>>,
     connected_hook: Arc<Mutex<Option<ClientConnectedHook>>>,
     ready: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
-    use std::ffi::CString;
     use windows::Win32::Foundation::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Pipes::*;
 
-    let pipe_name_c = match CString::new(pipe_name) {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Invalid push pipe name: {}", e);
-            return;
-        }
+    let pipe_name_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // 解析 SDDL 安全描述符，允许本用户 + AppContainer/UWP 进程连接
+    let Some(sd) = crate::security::create_pipe_security_attributes() else {
+        let msg = "Failed to build push pipe security descriptor".to_string();
+        error!("{msg}");
+        let _ = ready_tx.send(Err(msg));
+        return;
+    };
+    let sa = windows::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<windows::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr() as *mut _,
+        bInheritHandle: false.into(),
     };
 
-    // 解析 SDDL 安全描述符，允许 AppContainer/UWP 进程连接
-    let sd = crate::security::create_pipe_security_attributes();
-    let sa = sd.as_ref().map(|s| {
-        use windows::Win32::Security::SECURITY_ATTRIBUTES;
-        SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: s.as_ptr() as *mut _,
-            bInheritHandle: false.into(),
-        }
-    });
-
+    let mut first_instance = true;
     loop {
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         let pipe_handle = unsafe {
-            CreateNamedPipeA(
-                windows::core::PCSTR(pipe_name_c.as_ptr() as *const u8),
-                PIPE_ACCESS_DUPLEX,
+            CreateNamedPipeW(
+                windows::core::PCWSTR(pipe_name_w.as_ptr()),
+                open_mode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
                 65536,
                 0,
-                sa.as_ref().map(|s| s as *const _),
+                Some(&sa as *const _),
             )
         };
 
         let pipe_handle = match pipe_handle {
-            Ok(h) => h,
+            Ok(h) => {
+                if first_instance {
+                    first_instance = false;
+                    let _ = ready_tx.send(Ok(()));
+                }
+                h
+            }
             Err(e) => {
-                error!("CreateNamedPipe (push) failed: {}", e);
+                if first_instance {
+                    let msg = format!("CreateNamedPipeW({pipe_name}) (push) failed: {e}");
+                    error!("{msg}");
+                    let _ = ready_tx.send(Err(msg));
+                    return;
+                }
+                error!("CreateNamedPipeW (push) failed: {}", e);
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }

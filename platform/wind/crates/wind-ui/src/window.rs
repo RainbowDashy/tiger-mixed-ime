@@ -271,13 +271,13 @@ mod platform {
                 // 此时建出的窗口不属于用户当前桌面：服务逻辑全对、管道照常通信、TSF 是 in-proc
                 // 所以打字正常，而所有浮层在用户眼里都不存在——且 kill 重启即恢复。
                 // 这是「所有 GUI 元素同时不可见」少数能一次性解释的成因，故在创建时就留证。
-                wind_config::startup_trace::stage(&format!(
+                tracing::debug!(
                     "win-create {} hwnd={:?} desktop={} winsta={}",
                     class_name,
                     hwnd.0,
                     current_desktop_name(),
                     current_window_station_name(),
-                ));
+                );
 
                 Ok(Self {
                     hwnd,
@@ -468,7 +468,7 @@ mod platform {
                     self.geometry_logged.set(true);
                     let mut rect = RECT::default();
                     let got = GetWindowRect(self.hwnd, &mut rect).is_ok();
-                    wind_config::startup_trace::stage(&format!(
+                    tracing::debug!(
                         "win-show {} req=({x},{y}) {}x{} rect={} visible={}",
                         self.class_name,
                         self.width,
@@ -482,7 +482,7 @@ mod platform {
                             "GetWindowRect-FAILED".to_string()
                         },
                         IsWindowVisible(self.hwnd).as_bool(),
-                    ));
+                    );
                 }
             }
         }

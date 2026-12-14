@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: rebrand display attribute description.
 #include "DisplayAttributeInfo.h"
 
 // ============================================================================
@@ -80,7 +81,7 @@ STDAPI CDisplayAttributeInfoInput::GetDescription(BSTR* pbstrDesc)
     if (pbstrDesc == nullptr)
         return E_INVALIDARG;
 
-    *pbstrDesc = SysAllocString(L"WindInput Input Attribute");
+    *pbstrDesc = SysAllocString(L"TigerMixedIME Input Attribute");
     return (*pbstrDesc != nullptr) ? S_OK : E_OUTOFMEMORY;
 }
 

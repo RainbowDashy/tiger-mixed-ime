@@ -2,6 +2,7 @@
 name = "tiger-server"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [[bin]]
 name = "tiger-mixed-ime-daemon"

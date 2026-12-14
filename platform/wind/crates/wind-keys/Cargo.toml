@@ -2,9 +2,9 @@
 name = "wind-keys"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
-wind-cmdbar = { path = "../wind-cmdbar" }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 

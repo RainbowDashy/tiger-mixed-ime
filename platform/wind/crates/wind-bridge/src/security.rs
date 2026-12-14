@@ -1,38 +1,71 @@
-//! Named Pipe 安全描述符工具
+//! Named Pipe / Shared Memory 安全描述符工具（SDDL）
 //!
-//! 提供与 Go 版 go-winio 相同的 SDDL 安全描述符，
-//! 允许 AppContainer/UWP 进程（如 Windows Store 版记事本）连接管道。
+//! Modified 2026-12-14 for tiger-mixed-ime: remove `WD` (`Everyone`) completely,
+//! scope full access (`GA`) to the current user SID (`pipe_scope::current_user_sid()`,
+//! falling back to `OW`), `SY`, and `BA`, restrict `AC` (AppContainer) to `GRGW` on
+//! pipes/events (never `GA` / `FILE_CREATE_PIPE_INSTANCE`), and add `SDDL_SHM`
+//! (`create_shm_security_attributes`) restricting `AC` to `GR` (`FILE_MAP_READ` only).
 
 #[cfg(windows)]
 use tracing::error;
 
-/// 共享的 SDDL 安全描述符字符串（与 Go 版 go-winio 的 PipeConfig.SecurityDescriptor 一致）
-///
-/// - `D:P` — DACL 受保护（禁用继承）
-/// - `(A;;GA;;;WD)` — 所有人完全访问
-/// - `(A;;GA;;;SY)` — SYSTEM 完全访问
-/// - `(A;;GA;;;BA)` — Administrators 完全访问
-/// - `(A;;GA;;;AC)` — AppContainer 完全访问（UWP/Store 应用必需）
-/// - `S:(ML;;NW;;;LW)` — 低完整性级别（UWP 进程必需）
-pub(crate) const SDDL: &str = "D:P(A;;GA;;;WD)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AC)S:(ML;;NW;;;LW)";
+/// 取不到进程令牌 SID 时的管道 SDDL 兜底（Owner + SYSTEM + Administrators 完全访问，
+/// AppContainer 仅 `GRGW` 读写、无 `FILE_CREATE_PIPE_INSTANCE`，移除 `WD`）。
+pub(crate) const SDDL_PIPE_FALLBACK: &str =
+    "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
+
+/// 取不到进程令牌 SID 时的共享内存只读 SDDL 兜底（AppContainer 仅 `GR` = `FILE_MAP_READ`，绝不可写）。
+pub(crate) const SDDL_SHM: &str =
+    "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AC)S:(ML;;NW;;;LW)";
 
 /// SDDL_REVISION_1 = 1
+#[cfg(windows)]
 const SDDL_REVISION_1: u32 = 1;
 
-/// 解析后的安全描述符（RAII 封装，析构时释放 LocalAlloc 内存）
+fn is_valid_sid_token(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+}
+
+/// 按当前用户 SID 动态构造命名管道 SDDL：
+/// - 移除 `WD`（Everyone）；
+/// - 当前用户 SID（或 `OW` 兜底）、`SY`、`BA` 赋予 `GA`；
+/// - `AC`（AppContainer）仅赋予 `GRGW`（绝不给 `GA` / `FILE_CREATE_PIPE_INSTANCE`）；
+/// - `S:(ML;;NW;;;LW)` 允许本用户的低完整性/UWP 进程打开。
+pub(crate) fn pipe_sddl_for_sid(sid: Option<&str>) -> String {
+    match sid.filter(|s| is_valid_sid_token(s)) {
+        Some(sid) => {
+            format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)")
+        }
+        None => SDDL_PIPE_FALLBACK.to_string(),
+    }
+}
+
+/// 按当前用户 SID 动态构造共享内存 SDDL：
+/// - `AC`（AppContainer）仅赋予 `GR`（`FILE_MAP_READ`，绝不允许映射写入）；
+/// - 移除 `WD`（Everyone）。
+pub(crate) fn shm_sddl_for_sid(sid: Option<&str>) -> String {
+    match sid.filter(|s| is_valid_sid_token(s)) {
+        Some(sid) => {
+            format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AC)S:(ML;;NW;;;LW)")
+        }
+        None => SDDL_SHM.to_string(),
+    }
+}
+
+/// 解析后的安全描述符（RAII 封装）
 pub struct SecurityDescriptor {
     bytes: Vec<u8>,
 }
 
 impl SecurityDescriptor {
-    /// 从 SDDL 字符串解析安全描述符（仅 Windows；非 Windows 平台返回 None，
-    /// 让 wind-bridge 整体可原生编译/测试——`windows` 依赖是 `cfg(windows)` gated）。
     #[cfg(not(windows))]
     pub(crate) fn from_sddl(_sddl: &str) -> Option<Self> {
         None
     }
 
-    /// 从 SDDL 字符串解析安全描述符
     #[cfg(windows)]
     pub(crate) fn from_sddl(sddl: &str) -> Option<Self> {
         use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorA;
@@ -55,11 +88,10 @@ impl SecurityDescriptor {
         };
 
         if ok.is_err() || psd.0.is_null() {
-            error!("Failed to parse SDDL security descriptor");
+            error!("Failed to parse SDDL security descriptor: {sddl}");
             return None;
         }
 
-        // 复制到 Vec<u8>，然后释放原始内存
         let bytes =
             unsafe { std::slice::from_raw_parts(psd.0 as *const u8, sd_len as usize) }.to_vec();
         unsafe {
@@ -75,23 +107,57 @@ impl SecurityDescriptor {
     }
 }
 
-/// 与命名管道同款的安全描述符，供本 crate 之外的命名内核对象复用
-/// （目前：服务的全局单例互斥体 `Global\WindInputIMEService*`）。
-///
-/// 单例互斥体此前不带安全描述符，拿的是令牌默认 DACL——实测形如
-/// `O:BA D:(A;;0x1f0001;;;SY)(A;;0x1f0001;;;BA)(A;;0x120001;;;<登录会话SID>)`，
-/// 既无 `AC` 也无完整性标签。于是 AppContainer / 低完整性 / 异账户的宿主进程
-/// 调 `CreateMutexW`（隐含请求 `MUTEX_ALL_ACCESS`）会被拒，服务的单例判断随之失真。
-/// 四个 IPC 对象（两条管道 + 命名事件 + 共享内存）早就统一用这份描述符了，
-/// 互斥体当年不在那批对象里才被漏掉，此处补齐。
+/// 供命名内核对象（如管道、事件）复用的当前用户作用域安全描述符。
 pub fn shared_object_security_descriptor() -> Option<SecurityDescriptor> {
-    SecurityDescriptor::from_sddl(SDDL)
+    let sid = crate::pipe_scope::current_user_sid();
+    let sddl = pipe_sddl_for_sid(sid.as_deref());
+    SecurityDescriptor::from_sddl(&sddl)
 }
 
-/// 创建管道安全属性，包含 SDDL 安全描述符
-///
-/// 返回 SecurityDescriptor。
-/// SecurityDescriptor 必须保持存活直到 CreateNamedPipe 调用完成。
+/// 创建命名管道安全属性（无 `WD`，`AC` 仅 `GRGW`）。
+#[cfg(windows)]
 pub(crate) fn create_pipe_security_attributes() -> Option<SecurityDescriptor> {
-    SecurityDescriptor::from_sddl(SDDL)
+    shared_object_security_descriptor()
+}
+
+/// 创建共享内存安全属性（无 `WD`，`AC` 仅 `GR` 只读映射）。
+#[cfg(windows)]
+pub(crate) fn create_shm_security_attributes() -> Option<SecurityDescriptor> {
+    let sid = crate::pipe_scope::current_user_sid();
+    let sddl = shm_sddl_for_sid(sid.as_deref());
+    SecurityDescriptor::from_sddl(&sddl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_sddl_removes_everyone_and_caps_appcontainer_to_grgw() {
+        let with_sid = pipe_sddl_for_sid(Some("S-1-5-21-100-200-300-1001"));
+        assert!(!with_sid.contains("WD"), "must not grant Everyone: {with_sid}");
+        assert!(!with_sid.contains("GA;;;AC"), "AC must not get GA: {with_sid}");
+        assert!(with_sid.contains("(A;;GA;;;S-1-5-21-100-200-300-1001)"));
+        assert!(with_sid.contains("(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)"));
+
+        let fallback = pipe_sddl_for_sid(None);
+        assert_eq!(fallback, SDDL_PIPE_FALLBACK);
+        assert!(!fallback.contains("WD"));
+        assert!(fallback.contains("(A;;GA;;;OW)"));
+        assert!(fallback.contains("(A;;GRGW;;;AC)"));
+    }
+
+    #[test]
+    fn shm_sddl_grants_appcontainer_read_only() {
+        let with_sid = shm_sddl_for_sid(Some("S-1-5-21-100-200-300-1001"));
+        assert!(!with_sid.contains("WD"), "must not grant Everyone: {with_sid}");
+        assert!(!with_sid.contains("GW;;;AC"), "AC must not get write on SHM: {with_sid}");
+        assert!(!with_sid.contains("GA;;;AC"), "AC must not get GA on SHM: {with_sid}");
+        assert!(with_sid.contains("(A;;GR;;;AC)S:(ML;;NW;;;LW)"));
+
+        let fallback = shm_sddl_for_sid(None);
+        assert_eq!(fallback, SDDL_SHM);
+        assert!(!fallback.contains("WD"));
+        assert!(fallback.contains("(A;;GR;;;AC)"));
+    }
 }

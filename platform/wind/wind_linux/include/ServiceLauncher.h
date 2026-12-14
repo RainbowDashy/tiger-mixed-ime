@@ -1,4 +1,6 @@
 // 服务进程的自动拉起。
+// Modified 2026-12-14 for tiger-mixed-ime: rename service env/binary to
+// `TIGER_WIND_SERVICE` / `tiger-wind-service`.
 //
 // addon 只是薄壳，服务（wind_input）不在就什么都输入不了；而 Linux 上没有 launchd 那样替我们
 // 保活的东西（systemd 用户单元需要用户自己启用），所以由 addon 在连不上时自己拉。
@@ -11,7 +13,7 @@
 
 namespace windlinux {
 
-/// 服务可执行文件路径：环境变量 WIND_INPUT_SERVICE 优先，其次编译期的 WIND_SERVICE_PATH。
+/// 服务可执行文件路径：环境变量 TIGER_WIND_SERVICE 优先，其次编译期的 WIND_SERVICE_PATH。
 std::string servicePath();
 
 /// 脱离 fcitx5 地启动 `argv`（argv[0] 为可执行文件路径，不经 PATH、不经 shell）：

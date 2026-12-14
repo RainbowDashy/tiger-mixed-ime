@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: isolate host window class name and
+// skip sequence == 0 in-flight seqlock marker.
 #include "HostWindow.h"
 #include "FileLogger.h"
 #include "HostBandPolicy.h"
@@ -33,7 +35,7 @@ static_assert(wind::hostmenu::kMenuBase == HOST_WINDOW_MENU, "HostMenuPolicy kin
 static_assert(wind::hostmenu::kMenuLevels == HOST_MENU_LEVELS, "HostMenuPolicy kind drift");
 static_assert(HOST_WINDOW_KIND_COUNT == HOST_WINDOW_MENU + HOST_MENU_LEVELS, "kind count drift");
 
-static const wchar_t* HOST_WND_CLASS = L"WindInputHostCandidateWnd";
+static const wchar_t* HOST_WND_CLASS = L"TigerIMEHostCandidateWnd";
 // Accessed only on the UI thread (STA). No synchronization needed.
 static ATOM s_hostWndClassAtom = 0;
 
@@ -766,7 +768,7 @@ void CHostWindow::_RenderLoop()
             // _lastSequence 只在这一帧真正处理完（隐藏或画出）时才记：帧头可能读到写了一半的
             // （新 sequence 配旧尺寸），校验或拷帧失败时若已记下，服务端写完再发的事件会因
             // sequence 相同被当成旧帧跳过，候选窗停在旧内容上。
-            if (header->sequence == _lastSequence)
+            if (header->sequence == 0 || header->sequence == _lastSequence)
                 continue;
 
             // 本进程多个 TextService 实例共享一块 SHM 且都被唤醒：只有帧可见且指向本实例才画，

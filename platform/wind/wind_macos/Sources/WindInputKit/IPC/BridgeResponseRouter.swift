@@ -1,3 +1,6 @@
+// Modified 2026-12-14 for tiger-mixed-ime: use valid NSRange(NSNotFound, 0),
+// pass host shortcuts through after commit-#1, handle statusUpdate (0x0202),
+// and prevent splitting UTF-16 surrogate pairs in replaceBackward.
 import Foundation
 
 // BridgeResponseRouter — 把服务端返回的 Frame 路由到 TextInputClient 调用。
@@ -45,6 +48,8 @@ public final class BridgeResponseRouter {
     /// `seqChar` 记账（中英间补空格 / 英文后智能标点）。与 `digitTracker` 分开的理由见
     /// [`InputSequenceTracker`]：组字更新不动它，只在真写进文档时更新。
     public let seqTracker = InputSequenceTracker()
+
+    private static let notFoundRange = NSRange(location: NSNotFound, length: 0)
 
     public init() {}
 
@@ -111,11 +116,27 @@ public final class BridgeResponseRouter {
         case DownstreamCmd.consumed, DownstreamCmd.ack:
             return true
 
+        case DownstreamCmd.statusUpdate:
+            // 模式切换 / 状态更新 (0x0202): 若本端仍有残留组合或待定标点 (例如服务端切换中英时已清空会话),
+            // 同步收口本端状态, 避免宿主残留孤立 marked text。
+            if !composition.text.isEmpty || heldSymbol != nil || !pendingCommitPrefix.isEmpty {
+                let switchedToEnglish = frame.payload.count >= 4 && (frame.payload.readUInt32LE(at: 0) & 0x0001) == 0
+                if switchedToEnglish || !composition.text.isEmpty {
+                    applyClearComposition(client: client)
+                } else {
+                    flushPendingPrefix(client: client)
+                }
+            }
+            return true
+
         case DownstreamCmd.commitText:
             if let p = try? BinaryCodec.decodeCommitTextPayload(frame.payload) {
                 applyCommitText(p, client: client)
+                // 宿主快捷键 (⌘Return / ⌘C / ⌘A / ⌘S 等) 触发服务端先提交 #1 候选时:
+                // 文本已插入且无后续组合, 返回 false 让宿主继续执行该快捷键。
+                return !(hostShortcut && p.newComposition.isEmpty)
             }
-            return true
+            return !hostShortcut
 
         case DownstreamCmd.commitTextWithCursor:
             if let p = try? BinaryCodec.decodeCommitTextWithCursorPayload(frame.payload) {
@@ -142,8 +163,7 @@ public final class BridgeResponseRouter {
         case DownstreamCmd.keyType:
             // 命令直通车 key.type / clip.paste 文本上屏：整段直接 insertText（不经 composition）。
             if let text = try? BinaryCodec.decodeKeyTypePayload(frame.payload), !text.isEmpty {
-                let notFound = NSRange(location: NSNotFound, length: NSNotFound)
-                insertCommitted(text, replacementRange: notFound, client: client)
+                insertCommitted(text, replacementRange: Self.notFoundRange, client: client)
             }
             return true
 
@@ -164,9 +184,9 @@ public final class BridgeResponseRouter {
             return true
 
         case DownstreamCmd.replaceBackward:
-            // 智能符号：删除光标前 count 个字符并插入替换文本。用 selectedRange 定位，
-            // insertText(replacementRange:) 一步原子替换，免去合成退格的时序问题。
-            // 取不到光标时只插入不删除，保证不误删。
+            // 智能符号：删除光标前 count 个字符并插入替换文本。用 selectedRange + 安全向前读子串定位，
+            // 避免把非 BMP 字符 (CJK Ext-B..I / Emoji) 的 UTF-16 代理对从中间切开。
+            // 取不到光标或不足 count 个字符时只插入不删除，保证不误删。
             if let p = try? BinaryCodec.decodeReplaceBackwardPayload(frame.payload), let client = client {
                 let count = Int(p.count)
                 // `text` 为空 = 纯删除（ime.undo_commit）。文档确实变了，不能沿用
@@ -176,12 +196,10 @@ public final class BridgeResponseRouter {
                     seqTracker.reset()
                 }
                 let sel = client.selectedRange()
-                if count > 0, sel.location != NSNotFound, sel.location >= count {
-                    let range = NSRange(location: sel.location - count, length: count)
+                if let range = Self.utf16BackwardRange(cursor: sel.location, charCount: count, client: client) {
                     insertCommitted(p.text, replacementRange: range, client: client)
                 } else {
-                    let notFound = NSRange(location: NSNotFound, length: NSNotFound)
-                    insertCommitted(p.text, replacementRange: notFound, client: client)
+                    insertCommitted(p.text, replacementRange: Self.notFoundRange, client: client)
                 }
             }
             return true
@@ -223,7 +241,6 @@ public final class BridgeResponseRouter {
     // MARK: - 具体动作
 
     public func applyCommitText(_ p: BinaryCodec.CommitTextPayload, client: TextInputClient?) {
-        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         // hold 预览态活跃时，本次提交必须交代待定符号的去向（insertText 会换掉显示它的 marked
         // text），规则对齐 Windows CTextService::CommitText：replacingHeld（press2）丢弃，其余并入
         // 前缀一起上屏。默认追加是刻意的：hold 期间能触发提交的路径很多，安全一侧做默认，
@@ -240,10 +257,10 @@ public final class BridgeResponseRouter {
         if p.flags & BinaryCodec.commitFlagReplacingHeld != 0, !composition.text.isEmpty {
             client?.setMarkedText("",
                                   selectionRange: NSRange(location: 0, length: 0),
-                                  replacementRange: notFound)
+                                  replacementRange: Self.notFoundRange)
             composition.clear()
         }
-        insertCommitted(prefix + p.text, replacementRange: notFound, client: client)
+        insertCommitted(prefix + p.text, replacementRange: Self.notFoundRange, client: client)
 
         if !p.newComposition.isEmpty {
             // 内联 preedit: commit 后立即开始新一轮 marked text
@@ -259,9 +276,8 @@ public final class BridgeResponseRouter {
 
     public func applyCommitTextWithCursor(_ p: BinaryCodec.CommitTextWithCursorPayload,
                                           client: TextInputClient?) {
-        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         // 同 applyCommitText: 待定符号并入前缀一起上屏, 否则智能配对插入时它会被吃掉。
-        insertCommitted(takePendingPrefix() + p.text, replacementRange: notFound, client: client)
+        insertCommitted(takePendingPrefix() + p.text, replacementRange: Self.notFoundRange, client: client)
         composition.clear()
         // 自动配对插入 `（）` 后，cursorOffset 是从末尾向左的字符数，经 moveHostCursor 合成左方向键
         // 把光标退回配对中间；未注入则光标停在右侧。
@@ -294,31 +310,52 @@ public final class BridgeResponseRouter {
     /// EndComposition），服务端也已按上屏记过账。
     public func applyClearComposition(client: TextInputClient?) {
         let prefix = takePendingPrefix()
-        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         client?.setMarkedText("",
                               selectionRange: NSRange(location: 0, length: 0),
-                              replacementRange: notFound)
+                              replacementRange: Self.notFoundRange)
         composition.clear()
         if !prefix.isEmpty {
-            insertCommitted(prefix, replacementRange: notFound, client: client)
+            insertCommitted(prefix, replacementRange: Self.notFoundRange, client: client)
         }
     }
 
     // MARK: - Helpers
+
+    /// 计算光标前 `charCount` 个 Unicode 标量所占的合法 UTF-16 `NSRange`，防止切裂代理对。
+    private static func utf16BackwardRange(cursor: Int, charCount: Int, client: TextInputClient) -> NSRange? {
+        guard charCount > 0, cursor != NSNotFound, cursor > 0 else { return nil }
+        let windowLen = min(cursor, charCount * 2 + 2)
+        let windowStart = cursor - windowLen
+        if var lookback = client.substring(for: NSRange(location: windowStart, length: windowLen)) {
+            if windowStart > 0, let firstUnit = lookback.utf16.first, (0xDC00...0xDFFF).contains(firstUnit) {
+                lookback = String(decoding: lookback.utf16.dropFirst(), as: UTF16.self)
+            }
+            let scalars = lookback.unicodeScalars
+            guard scalars.count >= charCount else { return nil }
+            var idx = scalars.endIndex
+            for _ in 0..<charCount {
+                idx = scalars.index(before: idx)
+            }
+            let utf16Count = String(scalars[idx..<scalars.endIndex]).utf16.count
+            guard utf16Count > 0, cursor >= utf16Count else { return nil }
+            return NSRange(location: cursor - utf16Count, length: utf16Count)
+        }
+        guard cursor >= charCount else { return nil }
+        return NSRange(location: cursor - charCount, length: charCount)
+    }
 
     /// 把待定前缀真上屏并清掉 marked text。用于按键交回系统、组合被主动结束这两种没有后续
     /// CommitText 收口的情况（对位 Windows 的 OnHoldTimerExpired 与 EndComposition）。
     private func flushPendingPrefix(client: TextInputClient?) {
         let prefix = takePendingPrefix()
         guard !prefix.isEmpty else { return }
-        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         if !composition.text.isEmpty {
             client?.setMarkedText("",
                                   selectionRange: NSRange(location: 0, length: 0),
-                                  replacementRange: notFound)
+                                  replacementRange: Self.notFoundRange)
             composition.clear()
         }
-        insertCommitted(prefix, replacementRange: notFound, client: client)
+        insertCommitted(prefix, replacementRange: Self.notFoundRange, client: client)
     }
 
     /// 到点把待定标点定稿成正文（内容不变，只收掉 marked 的下划线）。
@@ -345,10 +382,9 @@ public final class BridgeResponseRouter {
     /// （必须传带分句属性的 NSAttributedString）。
     private func applyMarkedText(text: String, caretUTF16InText: Int, client: TextInputClient?) {
         guard let client = client else { return }
-        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         let caret = CompositionState(text: text, caretUTF16: caretUTF16InText).caretInUTF16()
         let selRange = NSRange(location: caret, length: 0)
-        client.setMarkedText(text, selectionRange: selRange, replacementRange: notFound)
+        client.setMarkedText(text, selectionRange: selRange, replacementRange: Self.notFoundRange)
         // marked text 也摆在光标前，同样要记账：否则组字中仍报着之前的 '3'，智能符号 press1 走
         // HoldComposition 时 press2 的 prev_char 比对会失配，连按替换静默失效。
         // 只在光标确实在串尾时取串尾；光标在编码中间（码表可把 0-9 配成码元）就清零。

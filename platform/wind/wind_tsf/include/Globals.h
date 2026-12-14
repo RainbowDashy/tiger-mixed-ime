@@ -1,5 +1,10 @@
 #pragma once
 
+// Modified 2026-12-14 for tiger-mixed-ime: rebrand IME display names,
+// registry key (`Software\TigerMixedIME`), service binary (`tiger-wind-service.exe`),
+// SHM/event names (`Local\TigerIME_SHM`, `Local\TigerIME_EVT`, `Local\TigerIME_IconShm_v1`),
+// and COM CLSID/GUID documentation.
+
 #include <windows.h>
 #include <msctf.h>
 #include <ctfutb.h>
@@ -150,28 +155,28 @@ struct WindHostProcessInfo
 };
 
 // GUID 定义
-// {99C2EE30-5C57-45A2-9C63-FB54B34FD90A}
+// {74696730-8B4E-4C1D-A5E9-3F2A81D6C400} (Dev: 746967D0-...)
 extern const CLSID c_clsidTextService;
 
-// {99C2EE31-5C57-45A2-9C63-FB54B34FD90A}
+// {74696731-8B4E-4C1D-A5E9-3F2A81D6C401} (Dev: 746967D1-...)
 extern const GUID c_guidProfile;
 
-// {99C2EE32-5C57-45A2-9C63-FB54B34FD90A}
+// {74696732-8B4E-4C1D-A5E9-3F2A81D6C402} (Dev: 746967D2-...)
 extern const GUID c_guidLangBarItemButton;
 
-// {99C2EE33-5C57-45A2-9C63-FB54B34FD90A}
+// {74696733-8B4E-4C1D-A5E9-3F2A81D6C403} (Dev: 746967D3-...)
 extern const GUID c_guidDisplayAttributeInput;
 
-// {99C2EE34-5C57-45A2-9C63-FB54B34FD90A}
+// {74696734-8B4E-4C1D-A5E9-3F2A81D6C404} (Dev: 746967D4-...)
 extern const GUID c_guidDisplayAttributeConverted;
 
 // 输入法名称
 #ifdef WIND_DEV_VARIANT
-#define TEXTSERVICE_NAME        L"清风输入法 (开发版)"
-#define TEXTSERVICE_DESC        L"清风输入法 Dev (WindInputDev)"
+#define TEXTSERVICE_NAME        L"虎码整句输入法 (开发版)"
+#define TEXTSERVICE_DESC        L"虎码整句输入法 Dev (TigerMixedIMEDev)"
 #else
-#define TEXTSERVICE_NAME        L"清风输入法"
-#define TEXTSERVICE_DESC        L"清风输入法 (WindInput)"
+#define TEXTSERVICE_NAME        L"虎码整句输入法"
+#define TEXTSERVICE_DESC        L"虎码整句输入法 (TigerMixedIME)"
 #endif
 #define TEXTSERVICE_ICON_INDEX  0
 
@@ -195,13 +200,14 @@ extern const GUID c_guidDisplayAttributeConverted;
 // GetModuleFileName 推不出安装目录。三个部署方（wind-installer / scripts\dev.ps1 /
 // wind-portable）在注册 COM 前都必须写该值。
 #ifdef WIND_DEV_VARIANT
-#define WIND_APP_NAME           L"WindInputDev"
-#define WIND_SERVICE_EXE        L"wind_input_dev.exe"
+#define WIND_APP_NAME           L"TigerMixedIMEDev"
+#define WIND_APP_REGKEY         L"Software\\TigerMixedIMEDev"
+#define WIND_SERVICE_EXE        L"tiger-wind-service.exe"
 #else
-#define WIND_APP_NAME           L"WindInput"
-#define WIND_SERVICE_EXE        L"wind_input.exe"
+#define WIND_APP_NAME           L"TigerMixedIME"
+#define WIND_APP_REGKEY         L"Software\\TigerMixedIME"
+#define WIND_SERVICE_EXE        L"tiger-wind-service.exe"
 #endif
-#define WIND_APP_REGKEY         L"Software\\" WIND_APP_NAME
 
 // 语言 ID (简体中文)
 #define TEXTSERVICE_LANGID      0x0804
@@ -227,9 +233,13 @@ const wchar_t* WindPushPipeName();
 // （explorer.exe、SearchHost.exe 等）持着映射时以更大的 view 映射会返回 ACCESS_DENIED。
 // 版本进名字后新旧两代各用各的内核对象。IconShmReader.cpp 的 static_assert 守这一点。
 #ifdef WIND_DEV_VARIANT
-#define WIND_ICON_SHM_NAME      L"Local\\WindInput_IconShm_v1_dev"
+#define WIND_HOST_SHM_PREFIX    L"Local\\TigerIME_SHM_dev"
+#define WIND_HOST_EVT_PREFIX    L"Local\\TigerIME_EVT_dev"
+#define WIND_ICON_SHM_NAME      L"Local\\TigerIME_IconShm_v1_dev"
 #else
-#define WIND_ICON_SHM_NAME      L"Local\\WindInput_IconShm_v1"
+#define WIND_HOST_SHM_PREFIX    L"Local\\TigerIME_SHM"
+#define WIND_HOST_EVT_PREFIX    L"Local\\TigerIME_EVT"
+#define WIND_ICON_SHM_NAME      L"Local\\TigerIME_IconShm_v1"
 #endif
 
 // Modifier key flags (using KEY_ prefix to avoid Windows macro conflicts)

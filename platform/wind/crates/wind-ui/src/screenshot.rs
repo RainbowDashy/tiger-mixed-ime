@@ -102,21 +102,35 @@ fn unpremultiply(px: &mut [u8]) {
     }
 }
 
-/// 将 BGRA 像素缓冲区编码为 PNG 并写入 path（包含自动创建父目录）。
-/// 自动裁去四周透明边缘（主题阴影/圆角留白），并把预乘 alpha 还原为 PNG 的直通 alpha。
-pub fn save_bgra_to_png(buffer: &[u8], width: u32, height: u32, path: &Path) -> Result<(), String> {
+fn decode_bgra_to_rgba_image(
+    buffer: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage, String> {
     if buffer.is_empty() || width == 0 || height == 0 {
         return Err("empty buffer or zero size".into());
     }
     let (trimmed, w, h) = trim_transparent(buffer, width, height);
-    // BGRA（预乘）→ RGBA（直通）：Win32 DIB 以 B-G-R-A 顺序存储
     let mut rgba = trimmed;
     for chunk in rgba.as_chunks_mut::<4>().0 {
-        chunk.swap(0, 2); // B ↔ R
+        chunk.swap(0, 2);
         unpremultiply(chunk);
     }
-    let img: image::RgbaImage =
-        image::ImageBuffer::from_vec(w, h, rgba).ok_or("ImageBuffer::from_vec failed")?;
+    image::ImageBuffer::from_vec(w, h, rgba).ok_or_else(|| "ImageBuffer::from_vec failed".into())
+}
+
+pub fn encode_bgra_to_png_bytes(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let img = decode_bgra_to_rgba_image(buffer, width, height)?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode: {e}"))?;
+    Ok(png)
+}
+
+/// 将 BGRA 像素缓冲区编码为 PNG 并写入 path（包含自动创建父目录）。
+/// 自动裁去四周透明边缘（主题阴影/圆角留白），并把预乘 alpha 还原为 PNG 的直通 alpha。
+pub fn save_bgra_to_png(buffer: &[u8], width: u32, height: u32, path: &Path) -> Result<(), String> {
+    let img = decode_bgra_to_rgba_image(buffer, width, height)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
@@ -230,12 +244,35 @@ pub fn copy_bgra_to_clipboard(buffer: &[u8], width: u32, height: u32) -> Result<
 /// 的成功提示，用户去粘贴才发现是空的。宁可如实报错。
 #[cfg(target_os = "macos")]
 pub fn copy_bgra_to_clipboard(buffer: &[u8], width: u32, height: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    // 复用 save_bgra_to_png 的裁边/反预乘处理，保证与存盘的那张一模一样。
+    static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let png = encode_bgra_to_png_bytes(buffer, width, height)?;
+    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let mut tmp = std::env::temp_dir();
-    tmp.push(format!("windinput_clip_{}.png", std::process::id()));
-    save_bgra_to_png(buffer, width, height, &tmp)?;
+    tmp.push(format!(
+        "tigerime_clip_{}_{}_{}.png",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("创建安全临时 PNG 失败: {e}"))?;
+        f.write_all(&png)
+            .map_err(|e| format!("写入临时 PNG 失败: {e}"))?;
+    }
 
     // POSIX 路径进 AppleScript 字符串：反斜杠与双引号需转义，否则含这些字符的
     // 临时目录路径会让脚本语法错误（TMPDIR 由系统给出，不假设它一定"干净"）。
@@ -259,16 +296,11 @@ pub fn copy_bgra_to_clipboard(buffer: &[u8], width: u32, height: u32) -> Result<
     }
 }
 
-/// Linux 外部宿主形态：BGRA → PNG 字节 → wl-copy / xclip（见 `linux_host`）。
+/// Linux 外部宿主形态：BGRA → 内存编码 PNG 字节 → wl-copy / xclip（不落临时文件，无 `/tmp` 符号链接风险）。
 #[cfg(all(target_os = "linux", ext_presenter))]
 pub fn copy_bgra_to_clipboard(buffer: &[u8], width: u32, height: u32) -> Result<(), String> {
-    // 复用 save_bgra_to_png 的裁边/反预乘处理，保证与存盘的那张一模一样。
-    let mut tmp = std::env::temp_dir();
-    tmp.push(format!("windinput_clip_{}.png", std::process::id()));
-    save_bgra_to_png(buffer, width, height, &tmp)?;
-    let png = std::fs::read(&tmp).map_err(|e| format!("读临时 PNG 失败: {e}"));
-    let _ = std::fs::remove_file(&tmp);
-    crate::linux_host::set_png(&png?).map_err(|e| e.to_string())
+    let png = encode_bgra_to_png_bytes(buffer, width, height)?;
+    crate::linux_host::set_png(&png).map_err(|e| e.to_string())
 }
 
 /// 其它非 Windows 平台（Linux mock）：明确报不支持，不谎报成功。

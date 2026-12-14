@@ -20,7 +20,7 @@ fn main() {
     }
     let dirs = vec![
         PathBuf::from(&args[1]),
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../data/themes")),
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/themes")),
     ];
     let scale: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let vertical = args.get(5).is_some_and(|s| s == "vertical");

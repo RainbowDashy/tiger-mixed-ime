@@ -1,9 +1,9 @@
-//! 按键注入（cmdbar key.* 动作后端）。
+//! 按键注入（平台按键合成后端）。
+//!
+//! Modified 2026-12-14 for tiger-mixed-ime: decouple `SysKeys` from `wind-cmdbar`.
 //!
 //! combo 解析（"Ctrl+Shift+End" / "Enter" / "vk:0x5D"）跨平台、可原生测试；
 //! 实际注入用 Win32 `SendInput`，仅 `cfg(windows)`，非 Windows 返回错误降级。
-
-use wind_cmdbar::KeyInjector;
 
 /// 修饰键虚拟键码。
 const VK_SHIFT: u32 = 0x10;
@@ -77,36 +77,36 @@ fn parse_key(name: &str) -> Option<u32> {
     Some(vk)
 }
 
-/// `SendInput` 后端的 KeyInjector（宿主经 wind-cmdbar 的 KeyInjector trait 使用）。
+/// `SendInput` 后端的平台按键注入器。
 pub struct SysKeys;
 
-impl KeyInjector for SysKeys {
-    fn tap(&self, combo: &str) -> anyhow::Result<()> {
+impl SysKeys {
+    pub fn tap(&self, combo: &str) -> anyhow::Result<()> {
         let (mods, vk) =
             parse_combo(combo).ok_or_else(|| anyhow::anyhow!("无法解析按键组合 {:?}", combo))?;
         tap_combo(&mods, vk)
     }
-    fn sequence(&self, combos: &[String]) -> anyhow::Result<()> {
+    pub fn sequence(&self, combos: &[String]) -> anyhow::Result<()> {
         for c in combos {
             self.tap(c)?;
         }
         Ok(())
     }
-    fn hold(&self, combo: &str) -> anyhow::Result<()> {
+    pub fn hold(&self, combo: &str) -> anyhow::Result<()> {
         let (mods, vk) =
             parse_combo(combo).ok_or_else(|| anyhow::anyhow!("无法解析按键组合 {:?}", combo))?;
         let mut events: Vec<(u32, bool)> = mods.iter().map(|m| (*m, false)).collect();
         events.push((vk, false));
         send_key_events(&events)
     }
-    fn release(&self, combo: &str) -> anyhow::Result<()> {
+    pub fn release(&self, combo: &str) -> anyhow::Result<()> {
         let (mods, vk) =
             parse_combo(combo).ok_or_else(|| anyhow::anyhow!("无法解析按键组合 {:?}", combo))?;
         let mut events: Vec<(u32, bool)> = vec![(vk, true)];
         events.extend(mods.iter().rev().map(|m| (*m, true)));
         send_key_events(&events)
     }
-    fn type_text(&self, text: &str) -> anyhow::Result<()> {
+    pub fn type_text(&self, text: &str) -> anyhow::Result<()> {
         for chunk in split_type_text(text) {
             match chunk {
                 TypeChunk::Text(s) => type_unicode(s)?,

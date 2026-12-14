@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: update log tags and accessibility prompts.
 import Cocoa
 import WindInputKit
 

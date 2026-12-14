@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: remove CMD_SHELL_EXEC / ShellExecuteW callback.
 #include "TextService.h"
 #include "FocusInputScopePolicy.h"
 #include "EditableContextPolicy.h"
@@ -4500,52 +4501,6 @@ BOOL CTextService::_InitIPCClient()
         {
             pThis->_pLangBarItemButton->PostRefreshIcon();
         }
-    });
-
-    // 外部程序启动回调（CMD_SHELL_EXEC）：在前台宿主进程里调 ShellExecuteW，借它的前台权限让窗口正确置顶。
-    // 回调在 AsyncReader 线程执行，ShellExecuteW 线程安全，无需切回 TSF 线程。
-    // lpDirectory 用服务端算好的工作目录：传 nullptr 会沿用宿主的当前目录（通用文件对话框会改掉它），
-    // 靠相对路径找数据文件的程序会找不到自己的数据。
-    _pIPCClient->SetShellExecCallback([](const std::wstring& target, const std::wstring& params, const std::wstring& dir, const std::wstring& verb, const std::wstring& show) {
-        const wchar_t* pParams = params.empty() ? nullptr : params.c_str();
-        const wchar_t* pDir = dir.empty() ? nullptr : dir.c_str();
-        // 空 verb 传 nullptr 而非 L"open"：nullptr 用该文件类型的默认动词（未必是 open）。
-        const wchar_t* pVerb = verb.empty() ? nullptr : verb.c_str();
-        // 语义名 → SW_ 常量。取值已由服务端白名单校验；未知值落 SW_SHOWNORMAL，
-        // 这只会在「新服务加了新取值 + 旧 DLL」的版本错配下出现。
-        int nShow = SW_SHOWNORMAL;
-        if      (show == L"min")    nShow = SW_SHOWMINNOACTIVE;  // 最小化且不抢焦点
-        else if (show == L"max")    nShow = SW_SHOWMAXIMIZED;
-        else if (show == L"hidden") nShow = SW_HIDE;
-
-        // 启动期间把线程降为 DPI-unaware：manifest 未声明 DPI 感知的子进程继承创建线程的上下文，
-        // 而本回调跑在用户所在的宿主里，同一程序在不同宿主里启动会得到不同感知级别（宿主是 PMv2 时，
-        // 老程序按 96 DPI 作画而系统不再缩放）。降为 unaware 后与用户自己双击启动一致：有 manifest 的
-        // 照走自己的声明，没有的由系统做位图缩放。
-        //
-        // 动态取符号（Win10 1607+），取不到就退回原样调用。必须无条件还原且只包这一次 ShellExecuteW：
-        // 这是宿主的 AsyncReader 线程，留下被改写的上下文会让宿主后续的窗口/坐标操作换一套语义。
-        //
-        // 只需改这一处：cmdbar 的 `open` 与 `proc.run` 都经 push_shell_exec 到这里；`proc.shell` 走
-        // `cmd /C`，继承 cmd.exe 自己的感知级别；服务端 open_path / open_app 的目标都带 manifest。
-        using SetThreadDpiAwarenessContextFn =
-            DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        static auto pSetThreadDpiAwarenessContext =
-            reinterpret_cast<SetThreadDpiAwarenessContextFn>(
-                GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
-
-        DPI_AWARENESS_CONTEXT prevCtx = nullptr;
-        if (pSetThreadDpiAwarenessContext != nullptr)
-            prevCtx = pSetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
-
-        HINSTANCE ret = ::ShellExecuteW(nullptr, pVerb, target.c_str(), pParams, pDir, nShow);
-
-        if (prevCtx != nullptr)
-            pSetThreadDpiAwarenessContext(prevCtx);
-        // ──────────────────────────────────────────────────────────────────
-
-        if (reinterpret_cast<INT_PTR>(ret) <= 32)
-            WIND_LOG_ERROR_FMT(L"ShellExecuteW failed: target=%s dir=%s verb=%s code=%d", target.c_str(), dir.c_str(), verb.c_str(), static_cast<int>(reinterpret_cast<INT_PTR>(ret)));
     });
 
     // Set up state push callback

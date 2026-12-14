@@ -467,9 +467,6 @@ pub const CMD_ACTIVATION_STATUS_PUSH: u16 = 0x020C;
 // 注：0x020D 双用途——下行此 CMD_MODE_PUSH（service→client push，仅编码）；
 // 上行 CMD_CANDIDATE_SELECT（client→service 请求，仅 dispatch）。方向区分，勿在 dispatch 加 MODE_PUSH 臂。
 pub const CMD_MODE_PUSH: u16 = 0x020D;
-/// TSF 侧在前台应用进程中执行 ShellExecute（打开 URL / 启动程序），解决 Service 进程无前台权限的问题。
-/// 载荷：target_len(u32 LE) + target(UTF-8) + params_len(u32 LE) + params(UTF-8)
-pub const CMD_SHELL_EXEC: u16 = 0x020E;
 /// 「只重取语言栏图标」的下行推送，无载荷。
 ///
 /// `GetIcon` 是被动回调：位图写进共享内存后须由 `OnUpdate(TF_LBI_ICON)` 让系统再取一次，
@@ -1444,8 +1441,29 @@ impl SharedRenderHeader {
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        // SAFETY: SharedRenderHeader is repr(C, packed) with no padding
-        unsafe { std::mem::transmute_copy(self) }
+        let mut out = [0u8; Self::SIZE];
+        let words: [u32; 16] = [
+            self.magic,
+            self.version,
+            self.sequence,
+            self.flags,
+            self.x as u32,
+            self.y as u32,
+            self.width,
+            self.height,
+            self.stride,
+            self.data_size,
+            self.rect_count,
+            self.rects_offset,
+            self.rendered_hover_index as u32,
+            self.target_instance_id,
+            self.pass_offset,
+            self.reserved,
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -1475,7 +1493,7 @@ pub const ICON_SHM_VERSION: u32 = 1;
 /// 版本进名字后新旧两代各用各的内核对象，跨版本时互相看不见、退回本地绘制，正是想要的结果。
 /// 直接拼常量是为了让「改版本号」与「改名字」是同一个动作。
 pub fn icon_shm_name(suffix: &str) -> String {
-    format!("Local\\WindInput_IconShm_v{ICON_SHM_VERSION}{suffix}")
+    format!("Local\\TigerIME_IconShm_v{ICON_SHM_VERSION}{suffix}")
 }
 
 /// 预渲染的尺寸档，对应 100/125/150/175/200/250/300% DPI。
@@ -1556,8 +1574,26 @@ impl IconShmHeader {
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        // SAFETY: repr(C, packed) 且字段总长恰为 SIZE，无填充
-        unsafe { std::mem::transmute_copy(self) }
+        let mut out = [0u8; Self::SIZE];
+        let head = [
+            self.magic,
+            self.version,
+            self.sequence,
+            self.active_slot,
+            self.variant_count,
+            self.slot_stride,
+            self.slot0_offset,
+            self.table_offset,
+        ];
+        for (i, w) in head.into_iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let reserved = self.reserved;
+        for (i, w) in reserved.into_iter().enumerate() {
+            let off = 32 + i * 4;
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -1583,8 +1619,14 @@ impl IconVariant {
     pub const SIZE: usize = 16;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        // SAFETY: repr(C, packed) 且字段总长恰为 SIZE，无填充
-        unsafe { std::mem::transmute_copy(self) }
+        let mut out = [0u8; Self::SIZE];
+        out[0..2].copy_from_slice(&self.size_px.to_le_bytes());
+        out[2] = self.theme;
+        out[3] = self.flags;
+        out[4..8].copy_from_slice(&self.offset.to_le_bytes());
+        out[8..12].copy_from_slice(&self.byte_len.to_le_bytes());
+        out[12..16].copy_from_slice(&self.reserved.to_le_bytes());
+        out
     }
 }
 

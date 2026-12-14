@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WIND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_DIR="$(cd "$WIND_DIR/../.." && pwd)"
 RES_SRC="$WIND_DIR/wind_macos/Sources/WindInputApp/Resources"
 APP_SRC="$WIND_DIR/dist/TigerMixedIME.app"
 APP_DST="$HOME/Library/Input Methods/TigerMixedIME.app"
@@ -12,6 +11,7 @@ AGENT_PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
 IME_AGENT_LABEL="dev.tigerime.wind.ime"
 IME_AGENT_PLIST="$HOME/Library/LaunchAgents/${IME_AGENT_LABEL}.plist"
 APP_SUPPORT="$HOME/Library/Application Support/TigerMixedIME"
+USER_DIR="$APP_SUPPORT/user"
 
 xml_escape() {
   local s="$1"
@@ -31,10 +31,24 @@ pick_identity() {
   line="$(security find-identity -v -p codesigning 2>/dev/null \
     | grep -E '"(Apple Development|Developer ID Application):' | head -1 || true)"
   if [[ -n "$line" ]]; then
-    printf '%s' "$line" | sed -n 's/.*"\(.*\)".*/\1/p'
+    printf '%s' "$line" | awk '{print $2}'
   else
     printf '%s' "-"
   fi
+}
+
+sign_bundle() {
+  local bundle="$1"
+  local identity="$2"
+  xattr -cr "$bundle" 2>/dev/null || true
+  if [[ "$identity" == "-" || -z "$identity" ]]; then
+    codesign --force --sign - "$bundle/Contents/MacOS/tiger-wind-service"
+    codesign --force --sign - "$bundle"
+  else
+    codesign --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/tiger-wind-service"
+    codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$identity" "$bundle"
+  fi
+  codesign --verify --deep --strict "$bundle"
 }
 
 refresh_imk_caches() {
@@ -46,7 +60,8 @@ refresh_imk_caches() {
   fi
   killall -HUP cfprefsd 2>/dev/null || true
   pkill -f "Keyboard-Settings.extension" 2>/dev/null || true
-  killall TextInputMenuAgent TextInputSwitcher CursorUIViewService imklaunchagent 2>/dev/null || true
+  # Do NOT killall imklaunchagent — killing it disrupts all other active third-party IMEs.
+  killall TextInputMenuAgent TextInputSwitcher CursorUIViewService 2>/dev/null || true
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
@@ -55,16 +70,29 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
   rm -f "$IME_AGENT_PLIST" "$AGENT_PLIST"
   pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
-  pkill -f "tiger-wind-service" 2>/dev/null || true
+  pkill -x "tiger-wind-service" 2>/dev/null || true
+  # Preserve user-downloaded 5-gram / neural model files before removing the app bundle.
+  if [[ -d "$APP_DST/Contents/Resources/data" ]]; then
+    for f in "$APP_DST"/Contents/Resources/data/*.bin "$APP_DST"/Contents/Resources/data/*.tgrnn; do
+      if [[ -f "$f" ]]; then
+        mkdir -p "$USER_DIR/models"
+        cp -p "$f" "$USER_DIR/models/"
+      fi
+    done
+  fi
   rm -rf "$APP_DST"
-  rm -f "$APP_SUPPORT/bridge.sock" "$APP_SUPPORT/bridge_push.sock" "$APP_SUPPORT/ime.lock"
+  rm -f \
+    "$APP_SUPPORT/bridge.sock" \
+    "$APP_SUPPORT/bridge_push.sock" \
+    "$APP_SUPPORT/ime.lock" \
+    "$APP_SUPPORT/service.lock"
   refresh_imk_caches
-  echo "==> Uninstalled TigerMixedIME (user data preserved in $APP_SUPPORT/user)"
+  echo "==> Uninstalled TigerMixedIME (user data & models preserved in $USER_DIR)"
   exit 0
 fi
 
-if [[ ! -d "$APP_SRC" ]]; then
-  echo "Bundle not found at $APP_SRC — building first..."
+if [[ ! -d "$APP_SRC" || ! -f "$APP_SRC/Contents/Resources/data/core.tigerdict" ]]; then
+  echo "Bundle or core.tigerdict missing at $APP_SRC — building first..."
   "$SCRIPT_DIR/build_macos.sh"
 fi
 
@@ -72,30 +100,41 @@ echo "==> Stopping existing service & IME controller"
 launchctl bootout "gui/$(id -u)/$IME_AGENT_LABEL" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
 pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
-pkill -f "tiger-wind-service" 2>/dev/null || true
+pkill -x "tiger-wind-service" 2>/dev/null || true
 
-echo "==> Preserving any previously installed 5-gram / neural models"
+echo "==> Preserving any previously installed 5-gram / neural models & migrating legacy user data"
+mkdir -p "$HOME/Library/Input Methods" "$HOME/Library/LaunchAgents" "$APP_SUPPORT/logs" "$USER_DIR"
+
+for legacy_user in \
+  "$HOME/Library/Application Support/tiger-mixed-ime/user" \
+  "$HOME/Library/Application Support/tiger-mixed-ime"; do
+  if [[ -f "$legacy_user/user_habits.db" && ! -f "$USER_DIR/user_habits.db" ]]; then
+    echo "    Migrating user_habits.db from $legacy_user"
+    cp -p "$legacy_user/user_habits.db" "$USER_DIR/user_habits.db"
+    if [[ -f "$legacy_user/config.json" && ! -f "$USER_DIR/config.json" ]]; then
+      cp -p "$legacy_user/config.json" "$USER_DIR/config.json"
+    fi
+    break
+  fi
+done
+
 MODEL_TMP="$(mktemp -d)"
 trap 'rm -rf "$MODEL_TMP"' EXIT
-if [[ -d "$APP_DST/Contents/Resources/data" ]]; then
-  for f in "$APP_DST"/Contents/Resources/data/*.bin "$APP_DST"/Contents/Resources/data/*.tgrnn; do
-    [[ -f "$f" ]] && cp "$f" "$MODEL_TMP/"
-  done
-fi
-for legacy_dir in \
+for model_src in \
+  "$APP_DST/Contents/Resources/data" \
+  "$USER_DIR/models" \
   "/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data" \
   "$HOME/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data"; do
-  if [[ -d "$legacy_dir" ]]; then
-    for f in "$legacy_dir"/*.bin "$legacy_dir"/*.tgrnn; do
+  if [[ -d "$model_src" ]]; then
+    for f in "$model_src"/*.bin "$model_src"/*.tgrnn; do
       if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" && ! -f "$APP_SRC/Contents/Resources/data/$(basename "$f")" ]]; then
-        cp "$f" "$MODEL_TMP/"
+        cp -p "$f" "$MODEL_TMP/"
       fi
     done
   fi
 done
 
 echo "==> Installing $APP_DST"
-mkdir -p "$HOME/Library/Input Methods" "$HOME/Library/LaunchAgents" "$APP_SUPPORT/logs"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
 
@@ -104,7 +143,7 @@ for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn; do
   if [[ -f "$f" ]]; then
     mkdir -p "$APP_DST/Contents/Resources/data"
     if [[ ! -f "$APP_DST/Contents/Resources/data/$(basename "$f")" ]]; then
-      cp "$f" "$APP_DST/Contents/Resources/data/"
+      cp -p "$f" "$APP_DST/Contents/Resources/data/"
       RESTORED_MODELS=1
     fi
   fi
@@ -113,16 +152,20 @@ done
 IDENTITY="$(pick_identity)"
 if [[ "$RESTORED_MODELS" -eq 1 ]]; then
   echo "==> Re-signing $APP_DST after restoring model files"
-  if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
-    codesign --force --deep --sign - "$APP_DST"
-  else
-    codesign --force --deep --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$IDENTITY" "$APP_DST"
-  fi
+  sign_bundle "$APP_DST" "$IDENTITY"
 fi
 
 DATA_DIR="${TIGER_DATA_DIR:-$APP_DST/Contents/Resources/data}"
-if [[ ! -f "$DATA_DIR/core.tigerdict" && -f "$REPO_DIR/data/core.tigerdict" ]]; then
-  DATA_DIR="$REPO_DIR/data"
+EXTRA_ENV_XML=""
+if [[ -n "${TIGER_FIVEGRAM_BIN:-}" ]]; then
+  EXTRA_ENV_XML+="
+        <key>TIGER_FIVEGRAM_BIN</key>
+        <string>$(xml_escape "$TIGER_FIVEGRAM_BIN")</string>"
+fi
+if [[ -n "${TIGER_NEURAL_BIN:-}" ]]; then
+  EXTRA_ENV_XML+="
+        <key>TIGER_NEURAL_BIN</key>
+        <string>$(xml_escape "$TIGER_NEURAL_BIN")</string>"
 fi
 
 cat > "$AGENT_PLIST" <<EOF
@@ -137,9 +180,20 @@ cat > "$AGENT_PLIST" <<EOF
         <string>$(xml_escape "${APP_DST}/Contents/MacOS/tiger-wind-service")</string>
         <string>--data-dir</string>
         <string>$(xml_escape "${DATA_DIR}")</string>
+        <string>--user-dir</string>
+        <string>$(xml_escape "${USER_DIR}")</string>
         <string>--themes-dir</string>
         <string>$(xml_escape "${APP_DST}/Contents/Resources/themes")</string>
     </array>
+    <key>WorkingDirectory</key>
+    <string>$(xml_escape "${APP_SUPPORT}")</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TIGER_USER_DIR</key>
+        <string>$(xml_escape "${USER_DIR}")</string>${EXTRA_ENV_XML}
+    </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -168,7 +222,8 @@ pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
 
 # Under ad-hoc signing, macOS 15+ imklaunchagent may decline to cold-spawn an IME with
 # ComponentInputModeDict; keep a single supervised controller alive (protected by flock in
-# main.swift). With a real Apple/Developer certificate, let imklaunchagent own the lifecycle.
+# main.swift). Use SuccessfulExit=false so clean exit(0) when imklaunchagent already owns
+# ime.lock never triggers a launchd 10-second respawn loop.
 if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
   cat > "$IME_AGENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -186,7 +241,10 @@ if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>$(xml_escape "${APP_SUPPORT}/logs/ime.out.log")</string>
     <key>StandardErrorPath</key>

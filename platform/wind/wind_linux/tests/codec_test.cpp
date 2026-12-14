@@ -1,6 +1,7 @@
 // 帧编解码单测。字节偏移按 Rust `wind-ipc` 的解码器写死——这里断言的是「服务端按它的
 // 布局能不能解出来」，不是「编码再解码回来一样」（后者两边同错也会绿）。
 
+// Modified 2026-12-14 for tiger-mixed-ime: add 32-bit/wraparound length overflow test for `Reader::has`.
 #include "Codec.h"
 #include "ExtProtocol.h"
 #include "Protocol.h"
@@ -416,6 +417,13 @@ void TestOverlayDragTail()
     CHECK_EQ(u32At(pp, 16), 1u);
     CHECK_EQ(int32_t(u32At(pp, 20)), -5);
     CHECK_EQ(int32_t(u32At(pp, 24)), 40);
+
+    CASE("Reader::has 溢出回归：接近 0xFFFFFFFF 的长度前缀在非零偏移下不得绕回");
+    Bytes wrap;
+    append(wrap, le32(0));          // flags (off -> 4)
+    append(wrap, le32(0xFFFFFFFEu)); // textLen: 4 + 0xFFFFFFFE 在 32 位 size_t 下绕回为 2 <= b.size()
+    append(wrap, le32(0));          // compLen
+    CHECK(!decodeCommitText(wrap).has_value());
 }
 
 } // namespace

@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: isolate message window class name.
 #include "LangBarItemButton.h"
 #include "TextService.h"
 #include "IPCClient.h"
@@ -544,7 +545,7 @@ STDAPI CLangBarItemButton::UnadviseSink(DWORD dwCookie)
 }
 
 // Message window class name
-static const wchar_t* MSG_WND_CLASS = L"WindInputLangBarMsgWnd";
+static const wchar_t* MSG_WND_CLASS = L"TigerIMELangBarMsgWnd";
 static ATOM s_msgWndClass = 0;
 
 LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)

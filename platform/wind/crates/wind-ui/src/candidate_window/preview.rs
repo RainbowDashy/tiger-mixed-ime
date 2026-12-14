@@ -388,7 +388,7 @@ mod tests {
     }
 
     fn themes_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/themes")
     }
 
     #[test]
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn preview_does_not_touch_live_image_cache() {
         let base =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes/_base");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/themes/_base");
         let live_img = base.join("chevron_prev.svg").to_string_lossy().into_owned();
         let preview_img = base.join("chevron_next.svg").to_string_lossy().into_owned();
         // 实时侧先在缓存里有一条（相当于上一次实时 layout 留下的）。

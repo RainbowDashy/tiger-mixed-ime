@@ -1,4 +1,8 @@
+// Modified 2026-12-14 for tiger-mixed-ime: verify SHM owner UID via fstat and
+// read frames under lock-free seqlock with hardware acquire memory fences.
+import Darwin
 import Foundation
+import _Builtin_stdatomic
 
 // SharedMemoryReader — Swift 端的 POSIX SHM 读端 (M3-5).
 //
@@ -41,6 +45,7 @@ public struct SharedFrame {
 
 public enum SharedMemoryError: Error {
     case shmOpenFailed(errno: Int32)
+    case ownerMismatch(expected: uid_t, got: uid_t)
     case mmapFailed(errno: Int32)
     case magicMismatch(got: UInt32)
     case sizeTooSmall
@@ -72,6 +77,21 @@ public final class SharedMemoryReader {
         if fd < 0 {
             throw SharedMemoryError.shmOpenFailed(errno: errno)
         }
+        var st = stat()
+        if fstat(fd, &st) != 0 {
+            let err = errno
+            Darwin.close(fd)
+            throw SharedMemoryError.shmOpenFailed(errno: err)
+        }
+        let uid = getuid()
+        if st.st_uid != uid {
+            Darwin.close(fd)
+            throw SharedMemoryError.ownerMismatch(expected: uid, got: st.st_uid)
+        }
+        if size < Self.headerSize || st.st_size < off_t(Self.headerSize) {
+            Darwin.close(fd)
+            throw SharedMemoryError.sizeTooSmall
+        }
         let mapped = mmap(nil, size, PROT_READ, MAP_SHARED, fd, 0)
         if mapped == nil || mapped == MAP_FAILED {
             let err = errno
@@ -96,43 +116,77 @@ public final class SharedMemoryReader {
         }
     }
 
-    /// 读当前 header + BGRA, 返回 SharedFrame; magic 不对返 nil。
-    /// 不做 seq 比较, 调用方自行决定是否相对上次变化才处理。
+    /// 从 SHM 头部 `@8` 读取 seqlock 序号，禁止内联以确保编译器不跨栅栏合并两次读取。
+    @inline(never)
+    private static func loadSequence(_ base: UnsafeRawPointer) -> UInt32 {
+        base.load(fromByteOffset: 8, as: UInt32.self).littleEndian
+    }
+
+    /// 读当前 header + BGRA (seqlock 无锁一致性快照), 返回 SharedFrame; magic 不对或写端并发竞争未收敛返 nil。
+    /// 服务端在更新像素/头期间以 Release 写 `sequence = 0`, 写完以 Release 写 `sequence = frame_seq (>= 1)`。
+    /// 不做相对上次的 seq 比较, 调用方自行决定是否相对上次变化才处理。
     public func snapshot() -> SharedFrame? {
         lock.lock(); defer { lock.unlock() }
         guard let p = ptr else { return nil }
+        let raw = UnsafeRawPointer(p)
 
-        let hdr = UnsafeRawBufferPointer(start: p, count: Self.headerSize)
-        let magic: UInt32 = hdr.load(fromByteOffset: 0, as: UInt32.self).littleEndian
-        guard magic == Self.expectedMagic else { return nil }
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                Darwin.sched_yield()
+            }
+            let seq1 = Self.loadSequence(raw)
+            atomic_thread_fence(memory_order_acquire)
+            if seq1 == 0 {
+                continue
+            }
 
-        let sequence: UInt32 = hdr.load(fromByteOffset: 8, as: UInt32.self).littleEndian
-        let flags: UInt32 = hdr.load(fromByteOffset: 12, as: UInt32.self).littleEndian
-        let x = Int32(bitPattern: hdr.load(fromByteOffset: 16, as: UInt32.self).littleEndian)
-        let y = Int32(bitPattern: hdr.load(fromByteOffset: 20, as: UInt32.self).littleEndian)
-        let width: UInt32 = hdr.load(fromByteOffset: 24, as: UInt32.self).littleEndian
-        let height: UInt32 = hdr.load(fromByteOffset: 28, as: UInt32.self).littleEndian
-        let stride: UInt32 = hdr.load(fromByteOffset: 32, as: UInt32.self).littleEndian
-        let dataSize: UInt32 = hdr.load(fromByteOffset: 36, as: UInt32.self).littleEndian
+            let hdr = UnsafeRawBufferPointer(start: raw, count: Self.headerSize)
+            let magic: UInt32 = hdr.load(fromByteOffset: 0, as: UInt32.self).littleEndian
+            guard magic == Self.expectedMagic else { return nil }
 
-        guard Int(dataSize) > 0 else {
-            return SharedFrame(sequence: sequence, flags: flags,
-                               screenX: x, screenY: y,
-                               width: 0, height: 0, stride: 0,
-                               bgra: Data())
+            let flags: UInt32 = hdr.load(fromByteOffset: 12, as: UInt32.self).littleEndian
+            let x = Int32(bitPattern: hdr.load(fromByteOffset: 16, as: UInt32.self).littleEndian)
+            let y = Int32(bitPattern: hdr.load(fromByteOffset: 20, as: UInt32.self).littleEndian)
+            let width: UInt32 = hdr.load(fromByteOffset: 24, as: UInt32.self).littleEndian
+            let height: UInt32 = hdr.load(fromByteOffset: 28, as: UInt32.self).littleEndian
+            let stride: UInt32 = hdr.load(fromByteOffset: 32, as: UInt32.self).littleEndian
+            let dataSize: UInt32 = hdr.load(fromByteOffset: 36, as: UInt32.self).littleEndian
+
+            let pixOffset = Self.headerSize
+            let byteCount = Int(dataSize)
+            let bgra: Data
+            if byteCount > 0 {
+                if byteCount > size - pixOffset {
+                    // 若正撞上写端并发改头导致 dataSize 撕裂，校验 seq2 后进入下一轮重试。
+                    atomic_thread_fence(memory_order_acquire)
+                    if Self.loadSequence(raw) != seq1 {
+                        continue
+                    }
+                    return nil
+                }
+                // 把 BGRA 复制出来, 避免后续 mmap 区被覆盖时 NSImage 拿到撕裂数据。
+                bgra = Data(bytes: p.advanced(by: pixOffset), count: byteCount)
+            } else {
+                bgra = Data()
+            }
+
+            atomic_thread_fence(memory_order_acquire)
+            let seq2 = Self.loadSequence(raw)
+            if seq2 == seq1 && seq1 != 0 {
+                guard byteCount > 0 else {
+                    return SharedFrame(sequence: seq1, flags: flags,
+                                       screenX: x, screenY: y,
+                                       width: 0, height: 0, stride: 0,
+                                       bgra: Data())
+                }
+                return SharedFrame(sequence: seq1, flags: flags,
+                                   screenX: x, screenY: y,
+                                   width: Int(width), height: Int(height),
+                                   stride: Int(stride),
+                                   bgra: bgra)
+            }
         }
-        let pixOffset = Self.headerSize
-        guard pixOffset + Int(dataSize) <= size else { return nil }
-
-        let pixPtr = p.advanced(by: pixOffset)
-        // 把 BGRA 复制出来, 避免后续 mmap 区被覆盖时 NSImage 拿到撕裂数据
-        let bgra = Data(bytes: pixPtr, count: Int(dataSize))
-
-        return SharedFrame(sequence: sequence, flags: flags,
-                           screenX: x, screenY: y,
-                           width: Int(width), height: Int(height),
-                           stride: Int(stride),
-                           bgra: bgra)
+        return nil
     }
 
     /// 仅当 sequence > 上次返回值时返回新 frame, 否则 nil。

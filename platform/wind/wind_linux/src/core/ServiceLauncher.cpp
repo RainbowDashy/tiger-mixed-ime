@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: update service env and default binary
+// path to `TIGER_WIND_SERVICE` / `/usr/lib/tiger-mixed-ime/tiger-wind-service`.
 #include "ServiceLauncher.h"
 
 #include <algorithm>
@@ -13,14 +15,14 @@
 extern char** environ;
 
 #ifndef WIND_SERVICE_PATH
-#define WIND_SERVICE_PATH "/usr/lib/windinput/wind_input"
+#define WIND_SERVICE_PATH "/usr/lib/tiger-mixed-ime/tiger-wind-service"
 #endif
 
 namespace windlinux {
 
 std::string servicePath()
 {
-    if (const char* env = std::getenv("WIND_INPUT_SERVICE"); env && *env) {
+    if (const char* env = std::getenv("TIGER_WIND_SERVICE"); env && *env) {
         return env;
     }
     return WIND_SERVICE_PATH;
@@ -64,7 +66,7 @@ bool spawnDetached(const std::vector<std::string>& argv, const std::string& work
         // stdio 接 /dev/null；3 起的 fd 全关（fcitx5 的 socket、X 连接、DBus 等不带
         // CLOEXEC 的都会漏进去）。
         sigset_t none;
-        ::sigemptyset(&none);
+        sigemptyset(&none);
         ::sigprocmask(SIG_SETMASK, &none, nullptr);
         struct sigaction dfl {};
         dfl.sa_handler = SIG_DFL;

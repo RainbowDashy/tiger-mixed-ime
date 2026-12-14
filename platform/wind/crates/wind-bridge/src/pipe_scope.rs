@@ -1,4 +1,7 @@
-//! 命名管道的 per-user 作用域后缀。
+//! 命名管道的 per-user 作用域后缀与当前用户 SID 查询。
+//!
+//! Modified 2026-12-14 for tiger-mixed-ime: expose `current_user_sid()` so `security.rs`
+//! can construct per-user pipe/SHM SDDLs without `WD` (`Everyone`).
 //!
 //! 命名管道的名字空间是**机器级**的（不像互斥体有 `Local\` 每会话前缀），要按用户
 //! 隔离只能把用户身份编进名字里。用**当前用户 SID 字符串**：
@@ -24,9 +27,15 @@ pub fn user_scope_suffix() -> String {
     String::new()
 }
 
+/// 当前进程令牌的用户 SID 字符串（`S-1-5-...`）。非 Windows 平台返回 `None`。
+#[cfg(not(windows))]
+pub fn current_user_sid() -> Option<String> {
+    None
+}
+
 /// 当前进程令牌的用户 SID 字符串（`S-1-5-...`）。
 #[cfg(windows)]
-fn current_user_sid() -> Option<String> {
+pub fn current_user_sid() -> Option<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};

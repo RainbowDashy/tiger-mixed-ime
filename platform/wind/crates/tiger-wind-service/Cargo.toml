@@ -2,7 +2,7 @@
 name = "tiger-wind-service"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-only"
+license.workspace = true
 
 [features]
 default = []
@@ -13,7 +13,6 @@ tiger-core = { workspace = true }
 tiger-types = { workspace = true }
 
 wind-bridge = { path = "../wind-bridge" }
-wind-config = { path = "../wind-config" }
 wind-ipc = { path = "../wind-ipc" }
 wind-keys = { path = "../wind-keys" }
 wind-theme = { path = "../wind-theme" }

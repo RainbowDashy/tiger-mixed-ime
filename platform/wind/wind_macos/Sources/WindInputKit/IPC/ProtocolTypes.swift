@@ -1,5 +1,7 @@
-// Modified 2026-12-14 for tiger-mixed-ime: isolate runtimeDir to TigerMixedIME
-// and TIGER_WIND_RUNTIME_DIR.
+// Modified 2026-12-14 for tiger-mixed-ime: isolate runtimeDir to TigerMixedIME,
+// support TIGER_WIND_DEV / TIGER_WIND_RUNTIME_DIR, UID-scoped /tmp fallback,
+// and UID-scoped POSIX SHM name (/TigerIME{variant}.{uid}).
+import Darwin
 import Foundation
 
 // 跨语言协议同步: 与 wind_input/crates/wind-ipc/src/protocol.rs (权威) 及
@@ -122,6 +124,8 @@ public enum ExtKind {
     /// 上行：点了候选窗上的一块皮肤装饰 (drag / block)。body = `{"index":N}`，N 为
     /// `CMD_CANDIDATE_SKIN` 里该装饰的 index；服务端触发它的 click 事件，旧服务安静忽略。
     public static let skinDecorClick = "skin.decor_click"
+    /// 上行：聚焦时上报宿主文本框光标前最多 48 个 UTF-16 单元的左侧上下文 (裸 UTF-8 body)。
+    public static let hostSurroundingLeft = "host.surrounding_left"
 }
 
 /// 按键组合 (CmdKeyTap/Hold/Release 解码结果, 及 KeySeq 内单项)。
@@ -425,18 +429,47 @@ public enum BridgeEndpoints {
     /// 超时后的冷却期 (秒): 期内带超时的连接直接抛 .timeout, 不再逐个等满超时。
     public static let requestStallCooldown: TimeInterval = 5
 
-    /// 变体后缀: dev 变体的 .app (bundleID 以 "Dev" 结尾) 用 "Dev", 与 Rust
-    /// wind_config::variant::app_dir_name() 对齐, 让 dev/release 两套 .app + 服务各用独立运行时
-    /// 目录共存, 可同时注册为两个输入法。
+    /// 是否为 dev 变体：bundleID 以 "Dev" 结尾，或环境变量 `TIGER_WIND_DEV` 为 1/true/dev。
+    public static var isDevVariant: Bool {
+        if Bundle.main.bundleIdentifier?.hasSuffix("Dev") == true {
+            return true
+        }
+        if let raw = ProcessInfo.processInfo.environment["TIGER_WIND_DEV"] {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "dev":
+                return true
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    /// 变体后缀: dev 变体用 "Dev", 与 Rust `wind_bridge::endpoint` 对齐, 让 dev/release
+    /// 两套 .app + 服务各用独立运行时目录与 SHM 段共存, 可同时注册为两个输入法。
     public static var variantSuffix: String {
-        (Bundle.main.bundleIdentifier?.hasSuffix("Dev") ?? false) ? "Dev" : ""
+        isDevVariant ? "Dev" : ""
+    }
+
+    /// 管道风格变体后缀 (`""` / `"_dev"`), 供 `/tmp` 兜底目录与 `endpoint.rs` 对齐。
+    public static var pipeSuffix: String {
+        isDevVariant ? "_dev" : ""
     }
 
     public static var runtimeDir: String {
         if let env = ProcessInfo.processInfo.environment["TIGER_WIND_RUNTIME_DIR"], !env.isEmpty {
             return env
         }
-        return "\(NSHomeDirectory())/Library/Application Support/TigerMixedIME\(variantSuffix)"
+        if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+            return "\(home)/Library/Application Support/TigerMixedIME\(variantSuffix)"
+        }
+        return "/tmp/tiger_wind\(pipeSuffix)-\(getuid())"
+    }
+
+    /// UID 隔离的 POSIX SHM 基名 (`/TigerIME{variant}.{uid}`), 与 `endpoint.rs::shm_name` 对齐。
+    /// 连同浮层后缀 (`_DEC`/`_TIP`/`_MN0`) 长度恒 <= 30 字节 (< macOS PSHMNAMLEN 31)。
+    public static var shmName: String {
+        "/TigerIME\(variantSuffix).\(getuid())"
     }
 
     public static var requestSocket: String { "\(runtimeDir)/bridge.sock" }

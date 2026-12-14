@@ -16,8 +16,8 @@ pub enum CodecError {
     InvalidUtf8(#[from] std::string::FromUtf8Error),
 }
 
-/// 最大载荷大小 (16MB，与 RPC 一致)
-pub const MAX_PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
+/// 最大二进制协议载荷大小 (1 MiB；与 C++ / Swift 客户端上限对齐，防恶意长度头分配大内存)
+pub const MAX_PAYLOAD_SIZE: usize = 1024 * 1024;
 
 /// 从字节流解码 IPC Header
 pub fn decode_header(buf: &[u8]) -> Result<IpcHeader, CodecError> {
@@ -512,34 +512,6 @@ pub fn encode_mode_push(chinese_mode: bool, full_width: bool, chinese_punct: boo
     out
 }
 
-/// 编码 ShellExec 推送（CMD_SHELL_EXEC 0x020E）：让 TSF DLL 在前台应用进程中执行 ShellExecuteW。
-///
-/// 格式: 依次为 5 个 `len(u32 LE) + bytes(UTF-8)` 段：
-/// target / params / dir / verb / show
-///
-/// - open(url/file): target = url, params = ""
-/// - proc.run(cmd, args): target = cmd, params = args joined with space
-/// - dir: 子进程工作目录，空串 = 不指定（TSF 侧即沿用宿主应用当前目录）
-/// - verb: ShellExecute 动词（`open` / `runas` / …），空串 = `open`
-/// - show: 初始窗口状态（`normal` / `min` / `max` / `hidden`），空串 = `normal`
-///
-/// `verb` / `show` 传语义名而非 SW_ 数值：协议自描述，Windows API 常量留在 C++ 侧。
-///
-/// dir/verb/show 是追加段，两向容错：旧 DLL 只读前几段（新选项静默不生效），新 DLL 每段先查
-/// 剩余长度、遇旧服务按空串处理。ShellExecuteW 的入参已全部覆盖，这条协议不会再长。
-pub fn encode_shell_exec(target: &str, params: &str, dir: &str, verb: &str, show: &str) -> Vec<u8> {
-    let segs = [target, params, dir, verb, show];
-    let payload_len: usize = segs.iter().map(|s| 4 + s.len()).sum();
-    let mut buf = Vec::with_capacity(IpcHeader::SIZE + payload_len);
-    let ipc = IpcHeader::new(CMD_SHELL_EXEC, payload_len as u32);
-    buf.extend_from_slice(&ipc.to_bytes());
-    for s in segs {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-    }
-    buf
-}
-
 /// 编码「只重取语言栏图标」推送（无载荷，见 [`CMD_REFRESH_ICON`]）。
 pub fn encode_refresh_icon() -> Vec<u8> {
     let ipc = IpcHeader::new(CMD_REFRESH_ICON, 0);
@@ -957,10 +929,6 @@ mod refresh_icon_tests {
         assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 0);
     }
 }
-
-#[cfg(test)]
-#[path = "codec_shell_exec_tests.rs"]
-mod shell_exec_tests;
 
 #[cfg(test)]
 #[path = "codec_tests.rs"]

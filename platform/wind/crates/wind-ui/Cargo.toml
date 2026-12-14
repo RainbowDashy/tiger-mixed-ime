@@ -2,6 +2,7 @@
 name = "wind-ui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Linux 上作为外部宿主（Fcitx5 addon）的服务端：启用 host-render forwarder 与真实文本后端。默认关，
@@ -27,8 +28,6 @@ wind-ipc = { path = "../wind-ipc" }
 # 游戏被别的进程的窗口盖一下就会被踢出独占态，协调器那份事件驱动的缓存过期时由这里兜住。
 # 曾只在 macOS 下依赖（全局热键的 VK 表），现在两个平台都要。
 wind-keys = { path = "../wind-keys" }
-# 仅用于 startup_trace：UI 线程若在窗口创建阶段退出，主线程与主日志都可能毫无察觉
-wind-config = { path = "../wind-config" }
 tiny-skia = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
@@ -72,6 +71,9 @@ rustybuzz = { version = "0.18", optional = true }
 
 # macOS：CoreText 真字形文本后端（text/coretext.rs）。
 # （wind-ipc 已提为通用依赖，manager_macos forwarder 的帧编码照旧可用。）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

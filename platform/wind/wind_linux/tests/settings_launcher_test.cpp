@@ -1,4 +1,6 @@
 // SettingsLauncher：`settings.open` body 解析与 argv 组装（程序路径不受信封内容影响）。
+// Modified 2026-12-14 for tiger-mixed-ime: align env and binary name with
+// `TIGER_WIND_SERVICE` / `tiger-wind-service`.
 #include "SettingsLauncher.h"
 #include "TestHarness.h"
 
@@ -55,24 +57,24 @@ int main()
     CHECK(!parseSettingsOpenArgs(many + "]}"));
 
     CASE("argv[0] 恒为设置程序路径；信封内容只进参数位");
-    unsetenv("WIND_INPUT_SETTING");
+    unsetenv("TIGER_WIND_SERVICE");
     auto argv = settingsArgv({"/bin/sh", "-c", "evil"});
     const std::string prog = argv[0];
     CHECK(!prog.empty() && prog[0] == '/');
-    const std::string tail = "/wind_setting";
+    const std::string tail = "/tiger-wind-service";
     CHECK(prog.size() >= tail.size() &&
           prog.compare(prog.size() - tail.size(), tail.size(), tail) == 0);
 #if !WIND_SETTING_PATH_INJECTED
     // 没注入 = deb / 源码构建：默认值必须是发行布局里那一份（打包脚本按这个路径安装）。
-    CHECK_EQ(prog, std::string("/usr/lib/windinput/wind_setting"));
+    CHECK_EQ(prog, std::string("/usr/lib/tiger-mixed-ime/tiger-wind-service"));
 #endif
     CHECK_EQ(argv.size(), size_t(4));
     CHECK_EQ(argv[1], std::string("/bin/sh"));
 
     CASE("环境变量覆盖设置程序路径");
-    setenv("WIND_INPUT_SETTING", "/opt/x/wind_setting", 1);
-    CHECK_EQ(settingsArgv({})[0], std::string("/opt/x/wind_setting"));
-    unsetenv("WIND_INPUT_SETTING");
+    setenv("TIGER_WIND_SERVICE", "/opt/x/tiger-wind-service", 1);
+    CHECK_EQ(settingsArgv({})[0], std::string("/opt/x/tiger-wind-service"));
+    unsetenv("TIGER_WIND_SERVICE");
 
     TEST_MAIN_END();
 }

@@ -1,4 +1,7 @@
 // UDS 客户端单测：用进程内的假服务端验证请求/响应、读超时、断线自愈、push 重连。
+// Modified 2026-12-14 for tiger-mixed-ime: align endpoint tests with `TIGER_WIND_RUNTIME_DIR`,
+// `TigerMixedIME`, `/tmp/tiger_wind-`, `/TigerIME{variant}.<uid>`, and `crates/wind-bridge`;
+// make FakeServer and accept helpers portable across Linux/macOS via poll() + wake pipe.
 // socket 放 $TMPDIR（未设则 /tmp）下的短路径——sun_path 上限 108 字节。
 
 #include "Bridge.h"
@@ -12,14 +15,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
 #include <fstream>
+#include <fcntl.h>
 #include <sstream>
 #include <unistd.h>
 #include <vector>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 using namespace windlinux;
 
@@ -46,6 +55,24 @@ int listenOn(const std::string& path)
     return fd;
 }
 
+int acceptWithTimeout(int lfd, int timeoutMs)
+{
+    if (lfd < 0) {
+        return -1;
+    }
+    pollfd pfd{};
+    pfd.fd = lfd;
+    pfd.events = POLLIN;
+    int pr;
+    do {
+        pr = ::poll(&pfd, 1, timeoutMs);
+    } while (pr < 0 && errno == EINTR);
+    if (pr <= 0 || !(pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+        return -1;
+    }
+    return ::accept(lfd, nullptr, nullptr);
+}
+
 void writeAll(int fd, const Bytes& b)
 {
     size_t off = 0;
@@ -67,7 +94,10 @@ void TestRequestResponse()
     std::atomic<uint16_t> seenCmd{0};
     std::atomic<uint32_t> seenLen{0};
     std::thread srv([&] {
-        int c = ::accept(lfd, nullptr, nullptr);
+        int c = acceptWithTimeout(lfd, 5000);
+        if (c < 0) {
+            return;
+        }
         uint8_t hdr[8];
         if (readFully(c, hdr, 8)) {
             HeaderInfo info;
@@ -108,7 +138,10 @@ void TestReadTimeout()
     std::condition_variable cv;
     bool done = false;
     std::thread srv([&] {
-        int c = ::accept(lfd, nullptr, nullptr);
+        int c = acceptWithTimeout(lfd, 5000);
+        if (c < 0) {
+            return;
+        }
         std::unique_lock<std::mutex> lk(m);
         cv.wait(lk, [&] { return done; }); // 收下但永不回复
         ::close(c);
@@ -138,6 +171,8 @@ enum class Reply { Never, CloseWithoutReply, Consumed };
 struct FakeServer {
     std::string path;
     int lfd = -1;
+    int wakePipe[2] = {-1, -1};
+    std::atomic<bool> stopping{false};
     std::atomic<int> frames{0};
     std::atomic<int> conns{0};
     std::thread th;
@@ -145,8 +180,42 @@ struct FakeServer {
     FakeServer(const char* name, std::vector<Reply> plan) : path(tmpPath(name))
     {
         lfd = listenOn(path);
+        if (::pipe(wakePipe) != 0) {
+            wakePipe[0] = wakePipe[1] = -1;
+        }
         th = std::thread([this, plan] {
+            if (lfd < 0) {
+                return;
+            }
             for (Reply r : plan) {
+                while (!stopping.load()) {
+                    pollfd pfds[2]{};
+                    pfds[0].fd = lfd;
+                    pfds[0].events = POLLIN;
+                    nfds_t nfds = 1;
+                    if (wakePipe[0] >= 0) {
+                        pfds[1].fd = wakePipe[0];
+                        pfds[1].events = POLLIN;
+                        nfds = 2;
+                    }
+                    int pr = ::poll(pfds, nfds, 100);
+                    if (pr < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        return;
+                    }
+                    if (stopping.load()
+                        || (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)))) {
+                        return;
+                    }
+                    if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+                        break;
+                    }
+                }
+                if (stopping.load()) {
+                    return;
+                }
                 int c = ::accept(lfd, nullptr, nullptr);
                 if (c < 0) {
                     return;
@@ -162,8 +231,34 @@ struct FakeServer {
                     if (r == Reply::Consumed) {
                         writeAll(c, encodeEmptyFrame(CMD_CONSUMED));
                     } else if (r == Reply::Never) {
-                        char b;
-                        while (::read(c, &b, 1) > 0) { // 收下不回，直到客户端放弃（关连接）
+                        while (!stopping.load()) {
+                            pollfd pfds[2]{};
+                            pfds[0].fd = c;
+                            pfds[0].events = POLLIN;
+                            nfds_t nfds = 1;
+                            if (wakePipe[0] >= 0) {
+                                pfds[1].fd = wakePipe[0];
+                                pfds[1].events = POLLIN;
+                                nfds = 2;
+                            }
+                            int pr = ::poll(pfds, nfds, 100);
+                            if (pr < 0) {
+                                if (errno == EINTR) {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (stopping.load()
+                                || (nfds == 2
+                                    && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)))) {
+                                break;
+                            }
+                            if (pr > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                                char b;
+                                if (::read(c, &b, 1) <= 0) {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -173,9 +268,27 @@ struct FakeServer {
     }
     ~FakeServer()
     {
-        ::shutdown(lfd, SHUT_RDWR); // 打断还在等的 accept
-        th.join();
-        ::close(lfd);
+        stopping.store(true);
+        if (wakePipe[1] >= 0) {
+            char x = 1;
+            ssize_t ignored = ::write(wakePipe[1], &x, 1);
+            (void)ignored;
+        }
+        if (lfd >= 0) {
+            ::shutdown(lfd, SHUT_RDWR);
+        }
+        if (th.joinable()) {
+            th.join();
+        }
+        if (lfd >= 0) {
+            ::close(lfd);
+        }
+        if (wakePipe[0] >= 0) {
+            ::close(wakePipe[0]);
+        }
+        if (wakePipe[1] >= 0) {
+            ::close(wakePipe[1]);
+        }
         ::unlink(path.c_str());
     }
 };
@@ -272,11 +385,12 @@ void TestConnectTimeout()
     a.sun_family = AF_UNIX;
     std::strncpy(a.sun_path, path.c_str(), sizeof(a.sun_path) - 1);
     CHECK(::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
-    CHECK(::listen(lfd, 0) == 0); // 从不 accept
-    // 把队列塞满：非阻塞地连到 EAGAIN 为止。
+    CHECK(::listen(lfd, 1) == 0); // 从不 accept
+    // 把队列塞满：非阻塞地连到 EAGAIN / ECONNREFUSED 为止。
     std::vector<int> fillers;
-    for (int i = 0; i < 64; ++i) {
-        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    for (int i = 0; i < 256; ++i) {
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        ::fcntl(fd, F_SETFL, O_NONBLOCK);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
             ::close(fd);
             break;
@@ -288,9 +402,17 @@ void TestConnectTimeout()
     auto t0 = std::chrono::steady_clock::now();
     CHECK(!bc.connect(path));
     const long ms = msSince(t0);
+#ifdef __linux__
     CHECK(bc.lastFailure() == BridgeClient::Failure::ConnectTimeout);
     CHECK(ms >= 250 && ms < 1500);
     CHECK(bc.suspended());
+#else
+    // macOS/BSD XNU returns ECONNREFUSED immediately when an AF_UNIX listen queue is full
+    // rather than blocking on SO_SNDTIMEO; verify connect fails promptly without hanging.
+    CHECK(bc.lastFailure() == BridgeClient::Failure::Connect
+          || bc.lastFailure() == BridgeClient::Failure::ConnectTimeout);
+    CHECK(ms < 1500);
+#endif
     for (int fd : fillers) {
         ::close(fd);
     }
@@ -303,7 +425,7 @@ void TestPrivateDir()
     CASE("兜底运行时目录的私有性：目录、本用户、0700，符号链接 / 文件 / 放开权限 / 别人的都拒绝");
     char tmpl[] = "/tmp/wl-priv-XXXXXX";
     const std::string root = mkdtemp(tmpl);
-    const uint32_t me = uint32_t(getuid());
+    const uint32_t me = uint32_t(geteuid());
     const std::string ok = root + "/ok";
     CHECK(::mkdir(ok.c_str(), 0700) == 0);
     CHECK(privateDirProblem(ok, me).empty());
@@ -327,11 +449,12 @@ void TestPrivateDir()
     }
 
     CASE("兜底目录名带 uid（/tmp 下各用户各一个）");
+    unsetenv("TIGER_WIND_DEV");
     unsetenv("WIND_VARIANT");
     setenv("WIND_VARIANT", "release", 1);
-    CHECK_EQ(fallbackRuntimeDir(), "/tmp/wind_input-" + std::to_string(me));
+    CHECK_EQ(fallbackRuntimeDir(), "/tmp/tiger_wind-" + std::to_string(me));
     setenv("WIND_VARIANT", "dev", 1);
-    CHECK_EQ(fallbackRuntimeDir(), "/tmp/wind_input_dev-" + std::to_string(me));
+    CHECK_EQ(fallbackRuntimeDir(), "/tmp/tiger_wind_dev-" + std::to_string(me));
     unsetenv("WIND_VARIANT");
 }
 
@@ -359,7 +482,7 @@ void TestPeerUid()
 void TestFallbackDirRejected()
 {
     CASE("兜底目录不私有（如被放开成 0755）：连都不连，报不可信；收紧成 0700 后照连");
-    unsetenv("WIND_INPUT_RUNTIME_DIR");
+    unsetenv("TIGER_WIND_RUNTIME_DIR");
     unsetenv("XDG_RUNTIME_DIR");
     // 本机可能真有本用户某个变体的兜底目录在用：挑一个不存在的变体来造，不碰在用的那个。
     std::string dir;
@@ -383,8 +506,10 @@ void TestFallbackDirRejected()
         CHECK(bc.lastError().find("不可信") != std::string::npos);
         CHECK(::chmod(dir.c_str(), 0700) == 0);
         std::thread srv([&] {
-            int c = ::accept(lfd, nullptr, nullptr);
-            ::close(c);
+            int c = acceptWithTimeout(lfd, 5000);
+            if (c >= 0) {
+                ::close(c);
+            }
         });
         CHECK(bc.connect(sock));
         srv.join();
@@ -430,15 +555,18 @@ void TestPushReconnect()
 
     auto serveOnce = [&](uint16_t cmd) {
         int lfd = listenOn(path);
-        int c = ::accept(lfd, nullptr, nullptr);
-        writeAll(c, encodeEmptyFrame(CMD_SERVICE_READY));
-        writeAll(c, encodeEmptyFrame(cmd));
-        std::unique_lock<std::mutex> lk(m);
-        cv.wait_for(lk, std::chrono::seconds(3), [&] {
-            return !got.empty() && got.back() == cmd;
-        });
-        lk.unlock();
-        ::close(c);
+        int c = acceptWithTimeout(lfd, 5000);
+        CHECK(c >= 0);
+        if (c >= 0) {
+            writeAll(c, encodeEmptyFrame(CMD_SERVICE_READY));
+            writeAll(c, encodeEmptyFrame(cmd));
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait_for(lk, std::chrono::seconds(3), [&] {
+                return !got.empty() && got.back() == cmd;
+            });
+            lk.unlock();
+            ::close(c);
+        }
         ::close(lfd);
         ::unlink(path.c_str());
     };
@@ -462,7 +590,10 @@ void TestStopWhileIdle()
     std::string path = tmpPath("idle.sock");
     int lfd = listenOn(path);
     std::thread srv([&] {
-        int c = ::accept(lfd, nullptr, nullptr);
+        int c = acceptWithTimeout(lfd, 5000);
+        if (c < 0) {
+            return;
+        }
         char b;
         while (::read(c, &b, 1) > 0) {
         }
@@ -484,51 +615,53 @@ void TestStopWhileIdle()
 
 void TestEndpoints()
 {
-    CASE("端点：WIND_INPUT_RUNTIME_DIR 优先；XDG_RUNTIME_DIR/WindInput[Dev]；/tmp 兜底");
-    setenv("WIND_INPUT_RUNTIME_DIR", "/tmp/rt1", 1);
+    CASE("端点：TIGER_WIND_RUNTIME_DIR 优先；XDG_RUNTIME_DIR/TigerMixedIME[Dev]；/tmp 兜底");
+    unsetenv("TIGER_WIND_DEV");
+    setenv("TIGER_WIND_RUNTIME_DIR", "/tmp/rt1", 1);
     CHECK(requestSocketPath() == "/tmp/rt1/bridge.sock");
     CHECK(pushSocketPath() == "/tmp/rt1/bridge_push.sock");
-    unsetenv("WIND_INPUT_RUNTIME_DIR");
+    unsetenv("TIGER_WIND_RUNTIME_DIR");
     setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
     setenv("WIND_VARIANT", "release", 1);
-    CHECK(runtimeDir() == "/run/user/1000/WindInput");
-    const std::string uid = std::to_string(getuid());
-    CHECK(shmName() == "/WindInput." + uid);
+    CHECK(runtimeDir() == "/run/user/1000/TigerMixedIME");
+    const std::string uid = std::to_string(geteuid());
+    CHECK(shmName() == "/TigerIME." + uid);
     setenv("WIND_VARIANT", "DEV", 1);
-    CHECK(runtimeDir() == "/run/user/1000/WindInputDev");
-    CHECK(shmName() == "/WindInputDev." + uid);
-    CHECK(overlayShmName(OVERLAY_KIND_STATUS) == "/WindInputDev." + uid + "_STS");
-    CHECK(overlayShmName(OVERLAY_KIND_TOOLTIP) == "/WindInputDev." + uid + "_TIP");
-    CHECK(overlayShmName(OVERLAY_KIND_TOAST) == "/WindInputDev." + uid + "_TST");
+    CHECK(runtimeDir() == "/run/user/1000/TigerMixedIMEDev");
+    CHECK(shmName() == "/TigerIMEDev." + uid);
+    CHECK(overlayShmName(OVERLAY_KIND_STATUS) == "/TigerIMEDev." + uid + "_STS");
+    CHECK(overlayShmName(OVERLAY_KIND_TOOLTIP) == "/TigerIMEDev." + uid + "_TIP");
+    CHECK(overlayShmName(OVERLAY_KIND_TOAST) == "/TigerIMEDev." + uid + "_TST");
+    CHECK(overlayShmName(OVERLAY_KIND_DECOR) == "/TigerIMEDev." + uid + "_DEC");
     CHECK(overlayShmName(0).empty());
 
-    CASE("SHM 名带 uid：与 Rust endpoint.rs 钉同一组样例；最长的也不超过 31 字节");
-    // 样例同时写在 endpoint.rs 的 Linux 测试里（下面读源码核对），两侧规则改一边当场红。
+    CASE("SHM 名带 uid：与 Rust endpoint.rs 钉同一组样例；最长的也不超过 30 字节");
+    // 样例同时写在 endpoint_tests.rs 里（下面读源码核对），两侧规则改一边当场红。
     const std::string longest =
         overlayShmName(OVERLAY_KIND_MENU + OVERLAY_MENU_LEVELS - 1, shmNameForUid(4294967295u));
-    CHECK_EQ(longest, std::string("/WindInputDev.4294967295_MN5"));
-    CHECK(longest.size() <= 31);
+    CHECK_EQ(longest, std::string("/TigerIMEDev.4294967295_MN5"));
+    CHECK(longest.size() <= 30);
     CHECK_EQ(overlayShmName(OVERLAY_KIND_SOFTKEYBOARD, shmNameForUid(4294967295u)),
-             std::string("/WindInputDev.4294967295_SKB"));
+             std::string("/TigerIMEDev.4294967295_SKB"));
     setenv("WIND_VARIANT", "release", 1);
-    CHECK_EQ(shmNameForUid(1000), std::string("/WindInput.1000"));
+    CHECK_EQ(shmNameForUid(1000), std::string("/TigerIME.1000"));
     CHECK_EQ(overlayShmName(OVERLAY_KIND_STATUS, shmNameForUid(1000)),
-             std::string("/WindInput.1000_STS"));
+             std::string("/TigerIME.1000_STS"));
     CHECK_EQ(overlayShmName(OVERLAY_KIND_TOOLBAR, shmNameForUid(1000)),
-             std::string("/WindInput.1000_TB"));
+             std::string("/TigerIME.1000_TB"));
     setenv("WIND_VARIANT", "DEV", 1);
     {
         // 样例在 endpoint.rs 的单测里，单测外移在同目录的 endpoint_tests.rs，两份都读。
         std::stringstream ss;
         for (const char* f : {"endpoint.rs", "endpoint_tests.rs"}) {
-            std::ifstream in(std::string(WIND_REPO_DIR) + "/wind_input/crates/wind-bridge/src/" + f);
+            std::ifstream in(std::string(WIND_REPO_DIR) + "/crates/wind-bridge/src/" + f);
             ss << in.rdbuf();
         }
         const std::string rs = ss.str();
         CHECK(!rs.empty());
-        for (const char* sample : {"\"/WindInputDev.4294967295_MN5\"", "\"/WindInput.1000\"",
-                                   "\"/WindInput.1000_STS\"", "\"/WindInput.1000_TB\"",
-                                   "\"/WindInputDev.4294967295_SKB\""}) {
+        for (const char* sample : {"\"/TigerIMEDev.4294967295_MN5\"", "\"/TigerIME.1000\"",
+                                   "\"/TigerIME.1000_STS\"", "\"/TigerIME.1000_TB\"",
+                                   "\"/TigerIMEDev.4294967295_SKB\""}) {
             if (rs.find(sample) == std::string::npos) {
                 std::printf("  endpoint.rs 里没有样例 %s\n", sample);
                 CHECK(false);
@@ -536,7 +669,7 @@ void TestEndpoints()
         }
     }
     unsetenv("XDG_RUNTIME_DIR");
-    CHECK(runtimeDir() == "/tmp/wind_input_dev-" + uid);
+    CHECK(runtimeDir() == "/tmp/tiger_wind_dev-" + uid);
     unsetenv("WIND_VARIANT");
 }
 

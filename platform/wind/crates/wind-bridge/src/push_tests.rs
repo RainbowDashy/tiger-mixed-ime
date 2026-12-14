@@ -1,6 +1,8 @@
+// Modified 2026-12-14 for tiger-mixed-ime: test `tiger_wind_push` pipe naming and
+// `push_commit_to_active` latest-client selection when `active_token == 0`.
 use super::*;
 
-/// 锁定 push 管道名格式：变体后缀紧跟 `wind_input_push`，per-user SID 后缀再在其后，
+/// 锁定 push 管道名格式：变体后缀紧跟 `tiger_wind_push`，per-user SID 后缀再在其后，
 /// 与 TSF Globals.cpp 一致，否则 TSF 连不上 push 管道。SID 段随机器/用户变化，
 /// 故只断言前缀不变量；Windows 上另断言确有 `_S-` 后缀。
 #[test]
@@ -11,8 +13,8 @@ fn test_push_pipe_name_suffix_position() {
     });
     let dev_name = dev.pipe_name();
     assert!(
-        dev_name.starts_with(r"\\.\pipe\wind_input_push_dev"),
-        "变体后缀须紧跟 wind_input_push，实得 {dev_name}"
+        dev_name.starts_with(r"\\.\pipe\tiger_wind_push_dev"),
+        "变体后缀须紧跟 tiger_wind_push，实得 {dev_name}"
     );
 
     let release = PushServer::new(PushConfig {
@@ -21,7 +23,7 @@ fn test_push_pipe_name_suffix_position() {
     });
     let rel_name = release.pipe_name();
     assert!(
-        rel_name.starts_with(r"\\.\pipe\wind_input_push"),
+        rel_name.starts_with(r"\\.\pipe\tiger_wind_push"),
         "实得 {rel_name}"
     );
 
@@ -29,11 +31,11 @@ fn test_push_pipe_name_suffix_position() {
     #[cfg(windows)]
     {
         assert!(
-            dev_name.contains(r"\wind_input_push_dev_S-"),
+            dev_name.contains(r"\tiger_wind_push_dev_S-"),
             "缺 per-user SID 后缀，实得 {dev_name}"
         );
         assert!(
-            rel_name.contains(r"\wind_input_push_S-"),
+            rel_name.contains(r"\tiger_wind_push_S-"),
             "缺 per-user SID 后缀，实得 {rel_name}"
         );
     }
@@ -221,4 +223,33 @@ fn service_ready_precedes_replayed_handshake_config() {
 
     assert_eq!(rx.try_recv().ok(), Some(service_ready_frame()));
     assert_eq!(rx.try_recv().ok(), Some(b"cfg".to_vec()));
+}
+
+/// Unix UDS push 下 `active_token == 0`：有多个已注册客户端时（如旧连接尚未收尾、新连接刚连上），
+/// `push_commit_to_active` 必须投递给最新注册的客户端（`clients.len() - 1`），而非因 `len > 1` 丢弃。
+#[test]
+fn push_commit_to_active_delivers_to_latest_client_when_active_is_zero() {
+    let srv = PushServer::new(PushConfig::default());
+    let (tx1, rx1) = push_channel();
+    let (tx2, rx2) = push_channel();
+    {
+        let clients = srv.clients_for_test();
+        let mut c = clients.lock().unwrap();
+        c.push(PushClient {
+            token: 1,
+            tx: tx1,
+            hooked: true,
+            ready_sent: true,
+        });
+        c.push(PushClient {
+            token: 2,
+            tx: tx2,
+            hooked: true,
+            ready_sent: true,
+        });
+    }
+    assert_eq!(srv.active_token(), 0);
+    assert!(srv.push_commit_to_active(b"commit_payload"));
+    assert!(rx1.try_recv().is_err(), "旧客户端不得收到重复上屏");
+    assert_eq!(rx2.try_recv().ok(), Some(b"commit_payload".to_vec()));
 }

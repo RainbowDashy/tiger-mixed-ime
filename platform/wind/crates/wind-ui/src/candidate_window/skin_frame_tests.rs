@@ -67,6 +67,7 @@ fn fixture_window_decor(
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut w = CandidateWindow::new(super::super::CandidateWindowConfig::default(), tx).unwrap();
     w.scale = 1.0;
+    w.scale_locked = true;
     w.set_theme(theme);
     w.set_orientation(false, false, false);
     w

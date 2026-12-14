@@ -1,4 +1,9 @@
-//! Named Pipe 请求-响应服务器
+//! Named Pipe / UDS 请求-响应服务器
+//!
+//! Modified 2026-12-14 for tiger-mixed-ime: rename Windows pipe to `tiger_wind`,
+//! use `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE` and synchronous bind
+//! readiness channel, harden `handle_batch_events` against nested `CMD_BATCH_EVENTS`
+//! and unbounded `with_capacity`, and dispatch `CMD_INPUT_STATE_REPORT` sub-events.
 //!
 //! 每个客户端连接在独立线程中处理。
 
@@ -70,7 +75,7 @@ impl BridgeServer {
     /// 靠 SID 后缀按用户隔离（详见 [`crate::pipe_scope`]）。C++ TSF 端算同一名字。
     pub fn pipe_name(&self) -> String {
         format!(
-            r"\\.\pipe\wind_input{}{}",
+            r"\\.\pipe\tiger_wind{}{}",
             self.config.suffix,
             crate::pipe_scope::user_scope_suffix()
         )
@@ -85,30 +90,47 @@ impl BridgeServer {
         let handler = self.handler.clone();
         let timeout_ms = self.config.request_timeout_ms;
         let host_render = self.host_render.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        // 在独立线程中运行阻塞的 Named Pipe 循环
+        // 在独立线程中运行阻塞的 Named Pipe 循环，并同步等待首个实例创建成功
         std::thread::Builder::new()
             .name("bridge-server".into())
             .spawn(move || {
-                run_pipe_server(&pipe_name, handler, timeout_ms, host_render);
+                run_pipe_server(&pipe_name, handler, timeout_ms, host_render, ready_tx);
             })?;
 
-        Ok(())
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow::Error::msg(msg)),
+            Err(e) => Err(anyhow::anyhow!("bridge-server exited before pipe bind: {e}")),
+        }
     }
 
     /// 启动 UDS 请求服务器（macOS / Linux）
     #[cfg(unix)]
     pub fn start(&self) -> anyhow::Result<()> {
-        // Linux：先把运行时目录建好并校验（/tmp 兜底必须本用户私有），不合格就不 bind。
-        #[cfg(all(target_os = "linux", ext_presenter))]
+        // 先把运行时目录建好并校验（0700 + 本用户私有），不合格就不 bind。
         crate::endpoint::ensure_runtime_dir(&self.config.suffix)?;
         let path = crate::endpoint::request_socket_path(&self.config.suffix);
         info!("Bridge UDS server starting on {:?}", path);
         let handler = self.handler.clone();
+        let timeout_ms = self.config.request_timeout_ms;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         std::thread::Builder::new()
             .name("bridge-server".into())
-            .spawn(move || crate::server_unix::run_uds_server(path, handler))?;
-        Ok(())
+            .spawn(move || {
+                crate::server_unix::run_uds_server_with_ready(
+                    path,
+                    handler,
+                    timeout_ms,
+                    Some(ready_tx),
+                )
+            })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow::Error::msg(msg)),
+            Err(e) => Err(anyhow::anyhow!("bridge-server exited before UDS bind: {e}")),
+        }
     }
 
     /// 其余平台占位实现
@@ -135,55 +157,68 @@ fn run_pipe_server(
     handler: Arc<dyn MessageHandler>,
     timeout_ms: u64,
     host_render: Option<Arc<HostRenderManager>>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
-    use std::ffi::CString;
     use windows::Win32::Foundation::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Pipes::*;
 
     // 连接身份计数器：从 1 起单调递增（0 保留为 host-render 广播 target）。
     let mut next_conn_id: u32 = 1;
+    let pipe_name_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-    let pipe_name_c = match CString::new(pipe_name) {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Invalid pipe name: {}", e);
-            return;
-        }
+    // 解析 SDDL 安全描述符，允许本用户 + AppContainer/UWP 进程连接
+    let Some(sd) = crate::security::create_pipe_security_attributes() else {
+        let msg = "Failed to build pipe security descriptor".to_string();
+        error!("{msg}");
+        let _ = ready_tx.send(Err(msg));
+        return;
     };
 
-    // 解析 SDDL 安全描述符，允许 AppContainer/UWP 进程连接
-    let sd = crate::security::create_pipe_security_attributes();
-
     // 构建 SECURITY_ATTRIBUTES（sd 保持存活直到函数结束）
-    let sa = sd.as_ref().map(|s| {
-        use windows::Win32::Security::SECURITY_ATTRIBUTES;
-        SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: s.as_ptr() as *mut _,
-            bInheritHandle: false.into(),
-        }
-    });
+    let sa = windows::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<windows::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr() as *mut _,
+        bInheritHandle: false.into(),
+    };
 
+    let mut first_instance = true;
     loop {
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         // 创建 Named Pipe 实例
         let pipe_handle = unsafe {
-            CreateNamedPipeA(
-                windows::core::PCSTR(pipe_name_c.as_ptr() as *const u8),
-                PIPE_ACCESS_DUPLEX,
+            CreateNamedPipeW(
+                windows::core::PCWSTR(pipe_name_w.as_ptr()),
+                open_mode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
                 65536, // out buffer
                 65536, // in buffer
                 0,     // default timeout
-                sa.as_ref().map(|s| s as *const _),
+                Some(&sa as *const _),
             )
         };
 
         let pipe_handle = match pipe_handle {
-            Ok(h) => h,
+            Ok(h) => {
+                if first_instance {
+                    first_instance = false;
+                    let _ = ready_tx.send(Ok(()));
+                }
+                h
+            }
             Err(e) => {
-                error!("CreateNamedPipe failed: {}", e);
+                if first_instance {
+                    let msg = format!("CreateNamedPipeW({pipe_name}) failed: {e}");
+                    error!("{msg}");
+                    let _ = ready_tx.send(Err(msg));
+                    return;
+                }
+                error!("CreateNamedPipeW failed: {}", e);
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
@@ -1052,7 +1087,7 @@ fn handle_batch_events(
 
     let event_count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
     let mut offset = 4; // skip BatchHeader (eventCount:u16 + reserved:u16)
-    let mut responses = Vec::with_capacity(event_count);
+    let mut responses = Vec::with_capacity(event_count.min(payload.len() / IpcHeader::SIZE));
 
     for _ in 0..event_count {
         if offset + IpcHeader::SIZE > payload.len() {
@@ -1062,6 +1097,10 @@ fn handle_batch_events(
             Ok(h) => h,
             Err(_) => break,
         };
+        if sub_header.command == CMD_BATCH_EVENTS {
+            warn!("Rejecting nested CMD_BATCH_EVENTS in batch payload");
+            break;
+        }
         offset += IpcHeader::SIZE;
 
         let sub_payload_len = sub_header.length as usize;
@@ -1070,6 +1109,18 @@ fn handle_batch_events(
         }
         let sub_payload = &payload[offset..offset + sub_payload_len];
         offset += sub_payload_len;
+
+        if sub_header.command == CMD_INPUT_STATE_REPORT {
+            if let Ok(r) = decode_input_state_report(sub_payload) {
+                handler.handle_input_state_report(
+                    r.pid,
+                    r.disabled != 0,
+                    r.reason,
+                    r.input_scope_mask,
+                );
+            }
+            continue;
+        }
 
         // 分发子命令（cfg-split 转发 host_render）；异步命令仍分发（如 caret update）
         // 以产生副作用，仅同步命令收集响应（对齐 Go）。

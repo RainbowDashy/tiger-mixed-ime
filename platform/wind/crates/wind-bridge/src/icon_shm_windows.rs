@@ -1,5 +1,8 @@
 //! 语言栏图标 SHM 写端（Windows）
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: write via raw pointer + `AtomicU32::from_ptr`
+//! release stores instead of `&mut [u8]` over shared memory views.
+//!
 //! 服务端把预渲染好的多档图标位图投送给 `wind_tsf.dll`，后者在 `GetIcon` 里直接取用。
 //! 布局与并发协议见 `wind_ipc::protocol` 的 `IconShmHeader` / `IconVariant`，
 //! 整体设计见 `docs/design/langbar-icon-shared-render.md`。
@@ -21,7 +24,7 @@
 #![cfg(windows)]
 
 use std::io;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
@@ -163,13 +166,17 @@ impl IconShm {
     fn write_header_and_table(&mut self) {
         let header = IconShmHeader::new();
         let bytes = header.to_bytes();
-        let buf = self.shm.as_mut_slice();
-        buf[..IconShmHeader::SIZE].copy_from_slice(&bytes);
-
-        let mut off = ICON_TABLE_OFFSET;
-        for v in &self.table {
-            buf[off..off + IconVariant::SIZE].copy_from_slice(&v.to_bytes());
-            off += IconVariant::SIZE;
+        let base = self.shm.as_mut_ptr();
+        let cap = self.shm.capacity();
+        assert!(cap >= ICON_SHM_SIZE);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, IconShmHeader::SIZE);
+            let mut off = ICON_TABLE_OFFSET;
+            for v in &self.table {
+                let vb = v.to_bytes();
+                std::ptr::copy_nonoverlapping(vb.as_ptr(), base.add(off), IconVariant::SIZE);
+                off += IconVariant::SIZE;
+            }
         }
     }
 
@@ -197,12 +204,13 @@ impl IconShm {
 
         let target_slot = 1 - self.active_slot;
         let slot_base = ICON_SLOT0_OFFSET + (target_slot as usize) * icon_slot_stride();
-        let table = self.table.clone();
-        {
-            let buf = self.shm.as_mut_slice();
-            for (bmp, v) in bitmaps.iter().zip(table.iter()) {
-                let start = slot_base + { v.offset } as usize;
-                buf[start..start + bmp.len()].copy_from_slice(bmp);
+        let base = self.shm.as_mut_ptr();
+        let cap = self.shm.capacity();
+        for (bmp, v) in bitmaps.iter().zip(self.table.iter()) {
+            let start = slot_base + { v.offset } as usize;
+            assert!(start + bmp.len() <= cap);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bmp.as_ptr(), base.add(start), bmp.len());
             }
         }
 
@@ -210,14 +218,16 @@ impl IconShm {
         // 去读尚未写完的字节。
         fence(Ordering::Release);
 
-        let new_seq = self.sequence.wrapping_add(1);
-        {
-            let buf = self.shm.as_mut_slice();
-            // active_slot @12
-            buf[12..16].copy_from_slice(&target_slot.to_le_bytes());
-            // sequence @8 —— 必须最后写，它是读端判定「快照完整」的唯一依据
-            fence(Ordering::Release);
-            buf[8..12].copy_from_slice(&new_seq.to_le_bytes());
+        let new_seq = match self.sequence.wrapping_add(1) {
+            0 => 1,
+            s => s,
+        };
+        unsafe {
+            // active_slot @12，sequence @8（页对齐映射下均 4 字节对齐）
+            AtomicU32::from_ptr(base.add(12) as *mut u32)
+                .store(target_slot.to_le(), Ordering::Release);
+            AtomicU32::from_ptr(base.add(8) as *mut u32)
+                .store(new_seq.to_le(), Ordering::Release);
         }
 
         self.active_slot = target_slot;

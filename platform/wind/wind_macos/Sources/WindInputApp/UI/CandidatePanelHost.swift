@@ -1,4 +1,5 @@
-// Modified 2026-12-14 for tiger-mixed-ime: isolate SHM name to /TigerIME_SHM.
+// Modified 2026-12-14 for tiger-mixed-ime: use UID-scoped BridgeEndpoints.shmName
+// (& _DEC), validate frame dimensions against payload, and rebrand logs to TigerMixedIME.
 import Cocoa
 import os
 import WindInputKit
@@ -380,10 +381,9 @@ public final class CandidatePanelHost {
 
     private func openSHMIfNeeded() {
         if reader != nil { return }
-        // SHM 名按变体后缀与 Rust wind_bridge::endpoint::shm_name 对齐 (release: /WindInput_SHM;
-        // dev: /WindInput_SHMDev), 否则两变体抢同一段或 dev 拿不到帧。服务端内部的管道后缀
-        // "_dev" 由 endpoint.rs 的 variant_suffix 映射成 "Dev"。
-        let shmName = "/TigerIME_SHM\(BridgeEndpoints.variantSuffix)"
+        // SHM 名按变体后缀与 UID 同 Rust `wind_bridge::endpoint::shm_name` 对齐
+        // (release: /TigerIME.<uid>; dev: /TigerIMEDev.<uid>)。
+        let shmName = BridgeEndpoints.shmName
         do {
             reader = try SharedMemoryReader(name: shmName, size: 4 * 1024 * 1024)
             NSLog("CandidatePanelHost: SHM opened \(shmName)")
@@ -537,7 +537,7 @@ public final class CandidatePanelHost {
                     self.reportPos(isCandidate ? ExtKind.posCandidate : ExtKind.posStatusTip, x, y)
                 }
             default:
-                NSLog("WindInput[ext] 未处理的 kind=\(kind)")
+                NSLog("TigerMixedIME[ext] 未处理的 kind=\(kind)")
             }
         // 合成按键四路往宿主打任意键 (含数字、退格), router 不经手, 「光标前一字符」的记账
         // 只能作废, 否则打完宏再打标点会出错形。
@@ -598,6 +598,11 @@ public final class CandidatePanelHost {
             return
         }
         Self.renderLog.debug("renderFrame SHM frame \(frame.width, privacy: .public)x\(frame.height, privacy: .public) flags=0x\(String(frame.flags, radix: 16), privacy: .public) seq=\(frame.sequence, privacy: .public) dataSize=\(frame.bgra.count, privacy: .public)")
+        // Stage-1 -> Stage-2 神经重排连续推送时，若 SHM 已前进到更新尺寸的一帧，放弃旧通知（对应的新通知随后即到）。
+        guard frame.width == Int(p.width), frame.height == Int(p.height) else {
+            Self.renderLog.debug("renderFrame skip dimension mismatch: shm=\(frame.width, privacy: .public)x\(frame.height, privacy: .public) payload=\(p.width, privacy: .public)x\(p.height, privacy: .public)")
+            return
+        }
         guard let img = Self.makeNSImage(from: frame, scale: scale) else {
             Self.renderLog.error("renderFrame FAIL: makeNSImage returned nil (frame \(frame.width, privacy: .public)x\(frame.height, privacy: .public) bgra=\(frame.bgra.count, privacy: .public))")
             return
@@ -628,7 +633,7 @@ public final class CandidatePanelHost {
             return
         }
         if decorReader == nil {
-            decorReader = try? SharedMemoryReader(name: OverlayHost.shmName(for: OverlayKind.decor),
+            decorReader = try? SharedMemoryReader(name: "\(BridgeEndpoints.shmName)_DEC",
                                                   size: 4 * 1024 * 1024)
         }
         // 取到的若是更新的一帧 (尺寸不符)，这次放弃、保留现有画面：它自己的通知随后就到。

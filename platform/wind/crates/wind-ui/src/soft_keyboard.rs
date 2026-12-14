@@ -2466,7 +2466,7 @@ mod active_key_color_tests {
     use super::Colors;
 
     fn theme(name: &str) -> wind_theme::Resolved {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/themes");
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes");
         wind_theme::load_resolved(&dir, name, false).unwrap()
     }
 

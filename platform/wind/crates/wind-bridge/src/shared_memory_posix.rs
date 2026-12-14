@@ -1,12 +1,16 @@
 //! POSIX 共享内存 hostrender 写端（macOS / Linux）
 //!
+//! Modified 2026-12-14 for tiger-mixed-ime: add raw pointer accessors (`as_mut_ptr`,
+//! `as_ptr`, `capacity`) and write frames via `encode_frame_into_raw` /
+//! `encode_hidden_into_raw` without constructing `&mut [u8]` over `MAP_SHARED` memory.
+//!
 //! 与 Go `internal/bridge/host_render_darwin.go` 对齐：64 字节 SharedRenderHeader
-//! + 紧跟 BGRA 像素，sequence 单调递增。
+//! + 紧跟 BGRA 像素，sequence 单调递增（跳过 0 写中哨兵）。
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use wind_ipc::protocol::SharedRenderHeader;
 
-use crate::shared_render_frame::{FrameParams, encode_frame_into, encode_hidden_into};
+use crate::shared_render_frame::{FrameParams, encode_frame_into_raw, encode_hidden_into_raw};
 
 pub struct PosixSharedMemory {
     fd: libc::c_int,
@@ -21,6 +25,14 @@ unsafe impl Send for PosixSharedMemory {}
 
 fn cname(name: &str) -> std::ffi::CString {
     std::ffi::CString::new(std::ffi::OsStr::new(name).as_bytes()).unwrap()
+}
+
+#[inline]
+fn next_nonzero_seq(cur: u32) -> u32 {
+    match cur.wrapping_add(1) {
+        0 => 1,
+        s => s,
+    }
 }
 
 impl PosixSharedMemory {
@@ -77,47 +89,73 @@ impl PosixSharedMemory {
         })
     }
 
+    /// 映射区首地址原始可变指针（避免在跨进程 `MAP_SHARED` 内存上构造 `&mut [u8]`）。
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr as *mut u8
+    }
+
+    /// 映射区首地址原始只读指针。
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    /// 映射区字节容量。
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.size
+    }
+
     pub fn write_frame(&mut self, x: i32, y: i32, width: u32, height: u32, bgra: &[u8]) -> u32 {
-        self.sequence += 1;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size) };
-        let _ = encode_frame_into(
-            dst,
-            &FrameParams {
-                sequence: self.sequence,
-                x,
-                y,
-                width,
-                height,
-                bgra,
-                rects: &[],
-                rendered_hover_index: -1,
-                target_instance_id: 0,
-                software_shadow: false,
-                pass: None,
-            },
-        );
+        let next_seq = next_nonzero_seq(self.sequence);
+        // SAFETY: `self.ptr` 来自 `PROT_READ | PROT_WRITE` 的 `mmap`，容量为 `self.size`，
+        // 且写端由 `&mut self` 保证单写者串行。
+        let res = unsafe {
+            encode_frame_into_raw(
+                self.as_mut_ptr(),
+                self.capacity(),
+                &FrameParams {
+                    sequence: next_seq,
+                    x,
+                    y,
+                    width,
+                    height,
+                    bgra,
+                    rects: &[],
+                    rendered_hover_index: -1,
+                    target_instance_id: 0,
+                    software_shadow: false,
+                    pass: None,
+                },
+            )
+        };
+        if res.is_ok() {
+            self.sequence = next_seq;
+        }
         self.sequence
     }
 
     /// 写一帧"隐藏"header：flags=0（不可见），sequence 递增，不写像素。
     /// 与 Go host_render_darwin.go 的 hide 路径对齐（候选窗隐藏时通知 .app 撤帧）。
     pub fn write_hidden(&mut self) -> u32 {
-        self.sequence += 1;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size) };
-        encode_hidden_into(dst, self.sequence, 0);
+        let next_seq = next_nonzero_seq(self.sequence);
+        // SAFETY: 同 `write_frame`。
+        unsafe {
+            encode_hidden_into_raw(self.as_mut_ptr(), self.capacity(), next_seq, 0);
+        }
+        self.sequence = next_seq;
         self.sequence
     }
 
     pub fn read_header(&self) -> SharedRenderHeader {
-        unsafe { std::ptr::read_unaligned(self.ptr as *const SharedRenderHeader) }
+        unsafe { std::ptr::read_unaligned(self.as_ptr() as *const SharedRenderHeader) }
     }
 
     pub fn pixels(&self) -> &[u8] {
         let hdr = self.read_header();
         let n = (hdr.data_size as usize).min(self.size.saturating_sub(SharedRenderHeader::SIZE));
-        unsafe {
-            std::slice::from_raw_parts((self.ptr as *const u8).add(SharedRenderHeader::SIZE), n)
-        }
+        unsafe { std::slice::from_raw_parts(self.as_ptr().add(SharedRenderHeader::SIZE), n) }
     }
 }
 
@@ -149,6 +187,8 @@ mod tests {
             .collect();
         let mut shm =
             PosixSharedMemory::create(&name, SharedRenderHeader::SIZE + bgra.len()).unwrap();
+        assert_eq!(shm.capacity(), SharedRenderHeader::SIZE + bgra.len());
+        assert!(!shm.as_mut_ptr().is_null());
         let seq = shm.write_frame(10, 20, w, h, &bgra);
         assert_eq!(seq, 1);
 

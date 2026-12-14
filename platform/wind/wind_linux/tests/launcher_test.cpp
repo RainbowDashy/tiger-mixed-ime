@@ -1,11 +1,15 @@
 // ServiceLauncher：拉起是否真的发生、节流是否生效、缺失路径是否如实失败。
+// Modified 2026-12-14 for tiger-mixed-ime: align service env var with `TIGER_WIND_SERVICE`;
+// add portable POSIX probe mode on non-Linux hosts without `/proc`.
 #include "ServiceLauncher.h"
 #include "TestHarness.h"
 
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <pthread.h>
@@ -23,8 +27,37 @@ static std::string writeScript(const std::string& dir, const std::string& body)
     return p;
 }
 
-int main()
+int main(int argc, char** argv)
 {
+#ifndef __linux__
+    if (argc >= 3 && std::strcmp(argv[1], "--probe") == 0) {
+        const std::string out = argv[2];
+        const bool fd77Closed = (::fcntl(77, F_GETFD) < 0 && errno == EBADF);
+        sigset_t cur{};
+        sigemptyset(&cur);
+        pthread_sigmask(SIG_SETMASK, nullptr, &cur);
+        const bool usr1Unblocked = (sigismember(&cur, SIGUSR1) == 0);
+        struct sigaction sa {};
+        ::sigaction(SIGUSR2, nullptr, &sa);
+        const bool usr2Default = (sa.sa_handler == SIG_DFL);
+        const long sid = long(::getsid(0));
+        char cwdBuf[PATH_MAX]{};
+        const char* cwd = ::getcwd(cwdBuf, sizeof(cwdBuf));
+        {
+            std::ofstream f(out + ".tmp");
+            f << (fd77Closed ? "1" : "0") << "\n"
+              << (usr1Unblocked ? "1" : "0") << "\n"
+              << (usr2Default ? "1" : "0") << "\n"
+              << sid << "\n"
+              << (cwd ? cwd : "") << "\n";
+        }
+        ::rename((out + ".tmp").c_str(), out.c_str());
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     char tmpl[] = "/tmp/wi-launcher-XXXXXX";
     std::string dir = mkdtemp(tmpl);
     std::string marker = dir + "/started";
@@ -67,6 +100,7 @@ int main()
         pthread_sigmask(SIG_BLOCK, &blk, &old);
         signal(SIGUSR2, SIG_IGN);
         std::string out = dir + "/env";
+#ifdef __linux__
         std::string sh = writeScript(dir, "{ ls /proc/$$/fd | tr '\\n' ' '; echo; "
                                           // 用内建 read 读：bash（Arch 等的 /bin/sh）fork 外部命令期间
                                           // 会临时屏蔽 SIGCHLD，grep 读到的 SigBlk 恒带 0x10000（GH#192）。
@@ -100,6 +134,29 @@ int main()
         CHECK((ign & 0x800ull) == 0);
         CHECK(!sid.empty() && std::stol(sid) != long(getsid(0)));
         CHECK_EQ(cwd, std::string("/tmp"));
+#else
+        CHECK(spawnDetached(std::vector<std::string>{argv[0], "--probe", out}, "/tmp"));
+        for (int i = 0; i < 100 && access(out.c_str(), F_OK) != 0; ++i) {
+            usleep(20 * 1000);
+        }
+        pthread_sigmask(SIG_SETMASK, &old, nullptr);
+        signal(SIGUSR2, SIG_DFL);
+        close(77);
+        std::ifstream in(out);
+        std::string fd77Closed, usr1Unblocked, usr2Default, sid, cwd;
+        std::getline(in, fd77Closed);
+        std::getline(in, usr1Unblocked);
+        std::getline(in, usr2Default);
+        std::getline(in, sid);
+        std::getline(in, cwd);
+        char expectedTmpBuf[PATH_MAX]{};
+        const std::string expectedTmp = ::realpath("/tmp", expectedTmpBuf) ? expectedTmpBuf : "/tmp";
+        CHECK_EQ(fd77Closed, std::string("1"));
+        CHECK_EQ(usr1Unblocked, std::string("1"));
+        CHECK_EQ(usr2Default, std::string("1"));
+        CHECK(!sid.empty() && std::stol(sid) != long(getsid(0)));
+        CHECK_EQ(cwd, expectedTmp);
+#endif
     }
 
     CASE("路径不存在或不可执行：如实返回 false");
@@ -121,9 +178,9 @@ int main()
     CHECK(!missing.maybeLaunch(svc));
 
     CASE("环境变量覆盖服务路径");
-    setenv("WIND_INPUT_SERVICE", "/custom/path", 1);
+    setenv("TIGER_WIND_SERVICE", "/custom/path", 1);
     CHECK_EQ(servicePath(), std::string("/custom/path"));
-    unsetenv("WIND_INPUT_SERVICE");
+    unsetenv("TIGER_WIND_SERVICE");
     CHECK(!servicePath().empty());
 
     if (std::system(("rm -rf " + dir).c_str()) != 0) {

@@ -20,17 +20,22 @@ use wind_ipc::codec::{
     MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_update_composition,
 };
 use wind_ipc::protocol::{
-    EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHORTCUT, TOGGLE_CAPSLOCK, menu_pointer,
+    EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHIFT, MOD_SHORTCUT, TOGGLE_CAPSLOCK, menu_pointer,
+    menu_target,
 };
 use wind_keys::keymap;
 use wind_ui_types::candidate::{CandidateItem, TooltipDoc};
-use wind_ui_types::menu::{CandidateOp, MenuAnchor, MenuItemSpec, MenuKind, MenuPointerEvent};
+use wind_ui_types::menu::{
+    CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent,
+};
 use wind_ui_types::styled::StyledText;
 use wind_ui_types::toast::{ToastKind, ToastPosition};
 use wind_ui_types::toolbar::ToolbarState;
 use wind_ui_types::{HOVER_PAGE_NEXT, HOVER_PAGE_PREV, UiCommand, UiEvent};
 
-use crate::key_map::{MappedKey, map_key_down};
+use crate::key_map::{
+    MappedKey, is_bare_modifier_or_function_vk, map_key_down, passthrough_char_for, vk_to_ascii,
+};
 
 const MENU_ID_TOGGLE_MODE: i32 = 1001;
 const MENU_ID_TOGGLE_TRADITIONAL: i32 = 1002;
@@ -40,6 +45,9 @@ const MENU_ID_OPEN_DATA_DIR: i32 = 1005;
 const MENU_ID_RESTART: i32 = 1006;
 const MENU_ID_THEME_BASE: i32 = 1100;
 const MENU_ID_PACK_BASE: i32 = 1200;
+
+const CUSTOM_SCHEMA_TOGGLE_VERTICAL: usize = 1;
+const CUSTOM_SCHEMA_PACK_OFFSET: usize = 100;
 
 const UI_PREFS_FILE: &str = "ui.json";
 
@@ -149,9 +157,10 @@ struct CoordState {
     caret_y: i32,
     caret_height: i32,
     caret_valid: bool,
-    has_recent_commit: bool,
+    recent_commit_chars: usize,
     shift_down_pending: bool,
     shift_interrupted: bool,
+    menu_open: bool,
     menu_candidate_target: Option<usize>,
 }
 
@@ -207,9 +216,10 @@ impl TigerCoordinator {
                 caret_y: 0,
                 caret_height: 24,
                 caret_valid: false,
-                has_recent_commit: false,
+                recent_commit_chars: 0,
                 shift_down_pending: false,
                 shift_interrupted: false,
+                menu_open: false,
                 menu_candidate_target: None,
             }),
         });
@@ -290,21 +300,58 @@ impl TigerCoordinator {
                 }
             }
             UiEvent::MenuAction(kind) => {
-                let target = {
+                let (target, cand_text) = {
                     let mut st = self.lock_state();
-                    st.menu_candidate_target.take()
+                    st.menu_open = false;
+                    let idx = st.menu_candidate_target.take();
+                    let text = idx.and_then(|i| {
+                        st.last_snapshot
+                            .as_ref()
+                            .and_then(|s| s.candidates.get(i))
+                            .map(|c| c.text.clone())
+                    });
+                    (idx, text)
                 };
                 self.ui_tx.send(UiCommand::HideMenu);
-                if matches!(kind, MenuKind::Op(CandidateOp::Delete))
-                    && let Some(idx) = target
-                {
-                    self.forget_candidate_at(idx);
+                match kind {
+                    MenuKind::Copy => {
+                        if let Some(text) = cand_text {
+                            self.ui_tx.send(UiCommand::CopyToClipboard(text.clone()));
+                            self.show_toast(&format!("已复制「{text}」"), ToastKind::Info);
+                        }
+                    }
+                    MenuKind::Op(CandidateOp::Delete) => {
+                        if let Some(idx) = target {
+                            self.forget_candidate_at(idx);
+                        }
+                    }
+                    MenuKind::Command(cmd) => match cmd {
+                        MenuCmd::SchemaEnglish => {
+                            let _ = self.handle_toggle_mode();
+                        }
+                        MenuCmd::ToggleS2t => self.toggle_traditional(),
+                        MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_VERTICAL) => {
+                            self.toggle_vertical_layout();
+                        }
+                        MenuCmd::SchemaSelect(n) if n >= CUSTOM_SCHEMA_PACK_OFFSET => {
+                            self.toggle_pack(n - CUSTOM_SCHEMA_PACK_OFFSET);
+                        }
+                        MenuCmd::ThemeSelect(idx) => {
+                            if let Some(&(name, _)) = BUILTIN_THEMES.get(idx) {
+                                self.switch_theme(name);
+                            }
+                        }
+                        MenuCmd::ReloadConfig => self.handle_menu_action_id(MENU_ID_RELOAD_ENGINE),
+                        MenuCmd::OpenConfigDir => self.open_data_dir(),
+                        MenuCmd::RestartService => self.handle_menu_action_id(MENU_ID_RESTART),
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
             UiEvent::MenuClose => {
                 let mut st = self.lock_state();
-                st.menu_candidate_target = None;
-                self.ui_tx.send(UiCommand::HideMenu);
+                self.dismiss_menu_if_open(&mut st);
             }
             _ => {}
         }
@@ -312,6 +359,24 @@ impl TigerCoordinator {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn dismiss_menu_if_open(&self, st: &mut CoordState) {
+        if st.menu_open || st.menu_candidate_target.is_some() {
+            st.menu_open = false;
+            st.menu_candidate_target = None;
+            self.ui_tx.send(UiCommand::HideMenu);
+        }
+    }
+
+    fn note_idle_passthrough(&self, st: &mut CoordState, data: &KeyEventData) {
+        if is_bare_modifier_or_function_vk(data.key_code) {
+            return;
+        }
+        st.recent_commit_chars = 0;
+        if let Some(ch) = passthrough_char_for(data) {
+            let _ = self.host.note_passthrough_char(st.active_session_id, ch);
+        }
     }
 
     fn ensure_session_for_client(&self, st: &mut CoordState, client_token: u64) -> u64 {
@@ -340,8 +405,8 @@ impl TigerCoordinator {
             st.last_revision = st.last_snapshot.as_ref().map_or(0, |s| s.revision);
             st.selected = 0;
             st.hover = -1;
-            st.has_recent_commit = false;
-            st.menu_candidate_target = None;
+            st.recent_commit_chars = 0;
+            self.dismiss_menu_if_open(st);
             if st.last_snapshot.is_none() {
                 self.ui_tx.send(UiCommand::HideCandidates);
             }
@@ -371,7 +436,7 @@ impl TigerCoordinator {
             hotkey_session: false,
             icon_label,
             key_down_hotkeys: Vec::new(),
-            key_up_hotkeys: vec![keymap::VK_LSHIFT],
+            key_up_hotkeys: vec![keymap::VK_LSHIFT, keymap::VK_RSHIFT],
         }
     }
 
@@ -463,15 +528,17 @@ impl TigerCoordinator {
             .collect()
     }
 
-    fn emit_candidates_ui(&self, st: &CoordState) {
-        let Some(snap) = st.last_snapshot.as_ref() else {
-            self.ui_tx.send(UiCommand::HideCandidates);
-            return;
-        };
+    fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
+            self.dismiss_menu_if_open(st);
             self.ui_tx.send(UiCommand::HideCandidates);
             return;
         }
+        let Some(snap) = st.last_snapshot.as_ref() else {
+            self.dismiss_menu_if_open(st);
+            self.ui_tx.send(UiCommand::HideCandidates);
+            return;
+        };
         let preedit = Self::format_preedit(snap);
         let preedit_caret = preedit.len();
         let items = Self::build_candidate_items(snap);
@@ -527,21 +594,33 @@ impl TigerCoordinator {
             top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
             "Stage-2 async neural refinement applied"
         );
+        let prev_selected_text = if st.selected > 0 {
+            st.last_snapshot
+                .as_ref()
+                .and_then(|s| s.candidates.get(st.selected))
+                .map(|c| c.text.clone())
+        } else {
+            None
+        };
         let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
         let new_preedit = Self::format_preedit(&refined);
         st.last_revision = refined.revision;
-        st.last_snapshot = Some(refined);
-        if let Some(s) = &st.last_snapshot
-            && st.selected >= s.candidates.len()
-        {
+        if let Some(sel_text) = prev_selected_text {
+            st.selected = refined
+                .candidates
+                .iter()
+                .position(|c| c.text == sel_text)
+                .unwrap_or(0);
+        } else if st.selected >= refined.candidates.len() {
             st.selected = 0;
         }
+        st.last_snapshot = Some(refined);
         if old_preedit.as_deref() != Some(new_preedit.as_str()) {
-            let caret = new_preedit.chars().count() as u32;
-            let frame = encode_update_composition(&new_preedit, caret);
+            let caret_utf16 = new_preedit.encode_utf16().count() as u32;
+            let frame = encode_update_composition(&new_preedit, caret_utf16);
             self.push_server.push_to_active(&frame);
         }
-        self.emit_candidates_ui(&st);
+        self.emit_candidates_ui(&mut st);
     }
 
     fn apply_snapshot_to_bridge_action(
@@ -558,8 +637,8 @@ impl TigerCoordinator {
         st.last_snapshot = Some(snap);
         st.selected = 0;
         st.hover = -1;
-        if committed.is_some() {
-            st.has_recent_commit = true;
+        if let Some(ref text) = committed {
+            st.recent_commit_chars = text.chars().count();
         }
 
         self.emit_candidates_ui(st);
@@ -602,7 +681,7 @@ impl TigerCoordinator {
                 st.selected = 0;
             }
             st.last_snapshot = Some(snap);
-            self.emit_candidates_ui(&st);
+            self.emit_candidates_ui(&mut st);
         }
     }
 
@@ -732,15 +811,23 @@ impl TigerCoordinator {
 
     fn commit_pending_on_deactivate(&self, st: &mut CoordState) -> String {
         if !Self::has_preedit(&st.last_snapshot) {
+            self.dismiss_menu_if_open(st);
             return String::new();
         }
         let sid = st.active_session_id;
         let secure = st.input_blocked;
+        let action = if st.selected > 0 {
+            TigerKeyAction::SelectCandidate {
+                index: st.selected + 1,
+            }
+        } else {
+            TigerKeyAction::Space
+        };
         let committed = if secure {
             String::new()
         } else {
             self.host
-                .process_key(sid, TigerKeyAction::Space, secure)
+                .process_key(sid, action, secure)
                 .and_then(|s| s.committed)
                 .unwrap_or_default()
         };
@@ -748,8 +835,10 @@ impl TigerCoordinator {
         st.last_snapshot = None;
         st.selected = 0;
         st.hover = -1;
-        st.menu_candidate_target = None;
-        self.ui_tx.send(UiCommand::HideMenu);
+        if !committed.is_empty() {
+            st.recent_commit_chars = committed.chars().count();
+        }
+        self.dismiss_menu_if_open(st);
         self.ui_tx.send(UiCommand::HideCandidates);
         committed
     }
@@ -765,11 +854,99 @@ impl TigerCoordinator {
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
-            st.menu_candidate_target = None;
-            self.ui_tx.send(UiCommand::HideMenu);
+            st.recent_commit_chars = 0;
+            self.dismiss_menu_if_open(st);
             self.ui_tx.send(UiCommand::HideCandidates);
         }
         self.broadcast_state(st);
+    }
+
+    fn build_self_drawn_main_menu(&self, st: &CoordState) -> Vec<MenuItemSpec> {
+        let traditional = self.host.default_config().traditional_output;
+        let chinese_mode = st.chinese_mode;
+        let vertical = st.vertical_layout;
+        let current_theme = st.theme_name.clone();
+
+        let mut items = vec![
+            MenuItemSpec::leaf(
+                if chinese_mode {
+                    "中/英切换 (当前：虎码中英混输)"
+                } else {
+                    "中/英切换 (当前：纯英文)"
+                },
+                MenuKind::Command(MenuCmd::SchemaEnglish),
+                true,
+                chinese_mode,
+            ),
+            MenuItemSpec::leaf(
+                "繁体输出",
+                MenuKind::Command(MenuCmd::ToggleS2t),
+                true,
+                traditional,
+            ),
+            MenuItemSpec::leaf(
+                "竖排候选窗",
+                MenuKind::Command(MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_VERTICAL)),
+                true,
+                vertical,
+            ),
+            MenuItemSpec::separator(),
+        ];
+
+        let theme_children = BUILTIN_THEMES
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, label))| {
+                MenuItemSpec::leaf(
+                    *label,
+                    MenuKind::Command(MenuCmd::ThemeSelect(idx)),
+                    true,
+                    *id == current_theme,
+                )
+            })
+            .collect();
+        items.push(MenuItemSpec::submenu("候选窗主题", theme_children));
+
+        let packs = self.host.engine().list_packs();
+        if !packs.is_empty() {
+            let pack_children = packs
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    MenuItemSpec::leaf(
+                        format!(
+                            "{} ({} 英 / {} 词)",
+                            p.name, p.en_word_count, p.zh_phrase_count
+                        ),
+                        MenuKind::Command(MenuCmd::SchemaSelect(CUSTOM_SCHEMA_PACK_OFFSET + idx)),
+                        true,
+                        p.enabled,
+                    )
+                })
+                .collect();
+            items.push(MenuItemSpec::submenu("扩展词库包", pack_children));
+        }
+
+        items.push(MenuItemSpec::separator());
+        items.push(MenuItemSpec::leaf(
+            "重新加载词库与模型",
+            MenuKind::Command(MenuCmd::ReloadConfig),
+            true,
+            false,
+        ));
+        items.push(MenuItemSpec::leaf(
+            "打开配置与数据目录",
+            MenuKind::Command(MenuCmd::OpenConfigDir),
+            true,
+            false,
+        ));
+        items.push(MenuItemSpec::leaf(
+            "重启服务",
+            MenuKind::Command(MenuCmd::RestartService),
+            true,
+            false,
+        ));
+        items
     }
 }
 
@@ -799,6 +976,7 @@ impl MessageHandler for TigerCoordinator {
                 && !was_interrupted
                 && (data.modifiers & MOD_SHORTCUT) == 0
             {
+                let had_preedit = Self::has_preedit(&st.last_snapshot);
                 let committed = self.commit_pending_on_deactivate(&mut st);
                 st.chinese_mode = !st.chinese_mode;
                 self.broadcast_state(&st);
@@ -810,6 +988,9 @@ impl MessageHandler for TigerCoordinator {
                         chinese_mode: st.chinese_mode,
                         has_new_composition: false,
                     };
+                }
+                if had_preedit {
+                    return BridgeKeyAction::ClearComposition;
                 }
                 return BridgeKeyAction::StatusUpdate(self.build_status(&st));
             }
@@ -829,7 +1010,27 @@ impl MessageHandler for TigerCoordinator {
             st.shift_interrupted = true;
         }
 
+        // Route keyboard navigation or guaranteed dismissal when a self-drawn popup menu is open,
+        // ensuring full-screen MenuCatcherPanel overlays on macOS can never get stranded.
+        if st.menu_open && !is_bare_modifier_or_function_vk(data.key_code) {
+            match data.key_code {
+                keymap::VK_ESCAPE => {
+                    self.dismiss_menu_if_open(&mut st);
+                    return BridgeKeyAction::Consumed;
+                }
+                keymap::VK_UP | keymap::VK_DOWN | keymap::VK_LEFT | keymap::VK_RIGHT
+                | keymap::VK_RETURN => {
+                    self.ui_tx.send(UiCommand::MenuKey(data.key_code));
+                    return BridgeKeyAction::Consumed;
+                }
+                _ => {
+                    self.dismiss_menu_if_open(&mut st);
+                }
+            }
+        }
+
         if !st.chinese_mode {
+            self.note_idle_passthrough(&mut st, data);
             return BridgeKeyAction::PassThrough;
         }
 
@@ -839,41 +1040,49 @@ impl MessageHandler for TigerCoordinator {
             .as_ref()
             .map_or(InputMode::Idle, |s| s.mode);
 
-        // Idle Backspace notifies engine for undo-commit / habit bookkeeping without consuming.
+        // Idle Backspace notifies engine for multi-char undo-commit / negative-feedback retype
+        // bookkeeping across all characters of the most recent commit without consuming the key.
         if !had_preedit && data.key_code == keymap::VK_BACK {
-            if st.has_recent_commit {
+            if st.recent_commit_chars > 0 {
                 let sid = st.active_session_id;
                 let _ = self
                     .host
                     .process_key_fast(sid, TigerKeyAction::Backspace, st.input_blocked);
-                st.has_recent_commit = false;
+                st.recent_commit_chars -= 1;
             }
             return BridgeKeyAction::PassThrough;
         }
 
-        // Feed preceding character from host tracker so post-digit smart punctuation
-        // (e.g. `3.14`, `12:30`) emits half-width `.` and `:` instead of `。` and `：`.
+        // Reconcile preceding character from host tracker for post-digit / post-identifier
+        // half-width exemptions (`3.14`, `12:30`, `foo_bar`) WITHOUT clobbering `committed_history`,
+        // `Cache-LM`, `SmartPunctuator` quote parity, or `pending_retype`.
         if !had_preedit
             && data.prev_char != 0
             && let Some(prev) = char::from_u32(u32::from(data.prev_char))
         {
-            let mut buf = [0u8; 4];
-            let s = prev.encode_utf8(&mut buf);
-            let _ = self.host.sync_context(st.active_session_id, s);
+            let _ = self.host.note_host_prev_char(st.active_session_id, prev);
         }
 
         match map_key_down(data, had_preedit, mode, st.selected) {
-            MappedKey::PassThrough => BridgeKeyAction::PassThrough,
-            MappedKey::ClearAndPassThrough => {
-                let sid = st.active_session_id;
-                let _ = self.host.reset_session(sid, false);
-                st.last_snapshot = None;
-                st.selected = 0;
-                st.hover = -1;
-                st.menu_candidate_target = None;
-                self.ui_tx.send(UiCommand::HideMenu);
-                self.ui_tx.send(UiCommand::HideCandidates);
-                BridgeKeyAction::ClearComposition
+            MappedKey::PassThrough => {
+                if !had_preedit {
+                    self.note_idle_passthrough(&mut st, data);
+                }
+                BridgeKeyAction::PassThrough
+            }
+            MappedKey::CommitAndPassThrough => {
+                let committed = self.commit_pending_on_deactivate(&mut st);
+                if !committed.is_empty() {
+                    BridgeKeyAction::InsertText {
+                        text: committed,
+                        new_composition: None,
+                        mode_changed: false,
+                        chinese_mode: st.chinese_mode,
+                        has_new_composition: false,
+                    }
+                } else {
+                    BridgeKeyAction::ClearComposition
+                }
             }
             MappedKey::MoveHighlight(delta) => {
                 let (count, cur_page) = st
@@ -886,7 +1095,7 @@ impl MessageHandler for TigerCoordinator {
                 if delta > 0 {
                     if st.selected + 1 < count {
                         st.selected += 1;
-                        self.emit_candidates_ui(&st);
+                        self.emit_candidates_ui(&mut st);
                     } else {
                         let sid = st.active_session_id;
                         if let Some(snap) = self.host.process_key_fast(
@@ -898,12 +1107,12 @@ impl MessageHandler for TigerCoordinator {
                             st.last_revision = snap.revision;
                             st.last_snapshot = Some(snap);
                             st.selected = 0;
-                            self.emit_candidates_ui(&st);
+                            self.emit_candidates_ui(&mut st);
                         }
                     }
                 } else if st.selected > 0 {
                     st.selected -= 1;
-                    self.emit_candidates_ui(&st);
+                    self.emit_candidates_ui(&mut st);
                 } else {
                     let sid = st.active_session_id;
                     if let Some(snap) = self.host.process_key_fast(
@@ -916,7 +1125,7 @@ impl MessageHandler for TigerCoordinator {
                         st.last_revision = snap.revision;
                         st.last_snapshot = Some(snap);
                         st.selected = last_idx;
-                        self.emit_candidates_ui(&st);
+                        self.emit_candidates_ui(&mut st);
                     }
                 }
                 BridgeKeyAction::Consumed
@@ -970,8 +1179,8 @@ impl MessageHandler for TigerCoordinator {
         st.last_snapshot = None;
         st.selected = 0;
         st.hover = -1;
-        st.menu_candidate_target = None;
-        self.ui_tx.send(UiCommand::HideMenu);
+        st.recent_commit_chars = 0;
+        self.dismiss_menu_if_open(&mut st);
         self.ui_tx.send(UiCommand::HideCandidates);
     }
 
@@ -994,6 +1203,8 @@ impl MessageHandler for TigerCoordinator {
         st.last_snapshot = None;
         st.selected = 0;
         st.hover = -1;
+        st.recent_commit_chars = 0;
+        self.dismiss_menu_if_open(&mut st);
         self.ui_tx.send(UiCommand::HideCandidates);
     }
 
@@ -1049,6 +1260,7 @@ impl MessageHandler for TigerCoordinator {
         st.last_snapshot = None;
         st.selected = 0;
         st.hover = -1;
+        self.dismiss_menu_if_open(&mut st);
         self.ui_tx.send(UiCommand::HideCandidates);
     }
 
@@ -1061,7 +1273,7 @@ impl MessageHandler for TigerCoordinator {
         }
         st.caret_valid = true;
         if Self::has_preedit(&st.last_snapshot) {
-            self.emit_candidates_ui(&st);
+            self.emit_candidates_ui(&mut st);
         }
     }
 
@@ -1085,12 +1297,26 @@ impl MessageHandler for TigerCoordinator {
 
     fn handle_commit_request(&self, data: &CommitRequestData) -> Option<CommitResultData> {
         let mut st = self.lock_state();
+        self.dismiss_menu_if_open(&mut st);
         let sid = st.active_session_id;
-        let action = match data.trigger_key as u32 {
+        let vk = data.trigger_key as u32;
+        let shift = (data.modifiers & MOD_SHIFT) != 0;
+        let action = match vk {
             keymap::VK_RETURN => TigerKeyAction::Enter,
             keymap::VK_ESCAPE => TigerKeyAction::Escape,
-            _ => {
+            keymap::VK_SPACE => {
                 if st.selected > 0 {
+                    TigerKeyAction::SelectCandidate {
+                        index: st.selected + 1,
+                    }
+                } else {
+                    TigerKeyAction::Space
+                }
+            }
+            _ => {
+                if let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock) {
+                    TigerKeyAction::Char { ch }
+                } else if st.selected > 0 {
                     TigerKeyAction::SelectCandidate {
                         index: st.selected + 1,
                     }
@@ -1110,7 +1336,10 @@ impl MessageHandler for TigerCoordinator {
         st.last_snapshot = Some(snap);
         st.selected = 0;
         st.hover = -1;
-        self.emit_candidates_ui(&st);
+        if !committed.is_empty() {
+            st.recent_commit_chars = committed.chars().count();
+        }
+        self.emit_candidates_ui(&mut st);
         Some(CommitResultData {
             barrier_seq: data.barrier_seq,
             text: committed,
@@ -1133,6 +1362,7 @@ impl MessageHandler for TigerCoordinator {
             return;
         }
         let mut st = self.lock_state();
+        self.dismiss_menu_if_open(&mut st);
         let sid = st.active_session_id;
         let idx_1based = (page_local_index as usize) + 1;
         let Some(snap) = self.host.process_key(
@@ -1150,7 +1380,7 @@ impl MessageHandler for TigerCoordinator {
         st.selected = 0;
         st.hover = -1;
         if !committed.is_empty() {
-            st.has_recent_commit = true;
+            st.recent_commit_chars = committed.chars().count();
             let frame = encode_commit_text(
                 &committed,
                 new_comp.as_deref(),
@@ -1160,7 +1390,7 @@ impl MessageHandler for TigerCoordinator {
             );
             self.push_server.push_commit_to_active(&frame);
         }
-        self.emit_candidates_ui(&st);
+        self.emit_candidates_ui(&mut st);
     }
 
     fn handle_candidate_scroll(&self, delta: i32) {
@@ -1178,7 +1408,7 @@ impl MessageHandler for TigerCoordinator {
             st.last_revision = snap.revision;
             st.last_snapshot = Some(snap);
             st.selected = 0;
-            self.emit_candidates_ui(&st);
+            self.emit_candidates_ui(&mut st);
         }
     }
 
@@ -1194,11 +1424,32 @@ impl MessageHandler for TigerCoordinator {
             return;
         }
         st.hover = mapped;
-        self.emit_candidates_ui(&st);
+        self.emit_candidates_ui(&mut st);
     }
 
     fn handle_ext(&self, kind: &str, body: &[u8]) {
         match kind {
+            "host.surrounding_left" => {
+                if let Ok(text) = std::str::from_utf8(body) {
+                    let mut st = self.lock_state();
+                    if !st.input_blocked && !Self::has_preedit(&st.last_snapshot) {
+                        st.recent_commit_chars = 0;
+                        let _ = self.host.sync_context(st.active_session_id, text);
+                    }
+                }
+            }
+            "host.reduce_motion" => {
+                #[cfg(ext_presenter)]
+                {
+                    #[derive(Deserialize)]
+                    struct ReduceMotionReq {
+                        reduce: bool,
+                    }
+                    if let Ok(req) = serde_json::from_slice::<ReduceMotionReq>(body) {
+                        wind_ui::candidate_window::set_host_reduce_motion(req.reduce);
+                    }
+                }
+            }
             "menu.open" => {
                 #[derive(Deserialize)]
                 struct MenuOpenReq {
@@ -1221,29 +1472,49 @@ impl MessageHandler for TigerCoordinator {
                 }
                 if req.target >= 0 {
                     let mut st = self.lock_state();
-                    let label = st
+                    let cand_text = st
                         .last_snapshot
                         .as_ref()
                         .and_then(|s| s.candidates.get(req.target as usize))
-                        .map(|c| format!("忘记「{}」习惯", c.text))
+                        .map(|c| c.text.clone());
+                    let copy_label = cand_text
+                        .as_deref()
+                        .map(|t| format!("复制「{t}」"))
+                        .unwrap_or_else(|| "复制候选".into());
+                    let forget_label = cand_text
+                        .as_deref()
+                        .map(|t| format!("忘记「{t}」习惯"))
                         .unwrap_or_else(|| "忘记此词习惯".into());
+                    st.menu_open = true;
                     st.menu_candidate_target = Some(req.target as usize);
                     drop(st);
                     self.ui_tx.send(UiCommand::ShowCandidateMenu {
-                        items: vec![MenuItemSpec::leaf(
-                            label,
-                            MenuKind::Op(CandidateOp::Delete),
-                            true,
-                            false,
-                        )],
+                        items: vec![
+                            MenuItemSpec::leaf(copy_label, MenuKind::Copy, true, false),
+                            MenuItemSpec::leaf(
+                                forget_label,
+                                MenuKind::Op(CandidateOp::Delete),
+                                true,
+                                false,
+                            ),
+                        ],
+                        anchor: MenuAnchor::at_point(req.x, req.y),
+                    });
+                } else if req.target == menu_target::MENU_TARGET_MAIN {
+                    let mut st = self.lock_state();
+                    let items = self.build_self_drawn_main_menu(&st);
+                    st.menu_open = true;
+                    st.menu_candidate_target = None;
+                    drop(st);
+                    self.ui_tx.send(UiCommand::ShowCandidateMenu {
+                        items,
                         anchor: MenuAnchor::at_point(req.x, req.y),
                     });
                 }
             }
             "menu.dismiss" => {
                 let mut st = self.lock_state();
-                st.menu_candidate_target = None;
-                self.ui_tx.send(UiCommand::HideMenu);
+                self.dismiss_menu_if_open(&mut st);
             }
             _ => debug!("Unhandled ext message kind={kind}"),
         }
@@ -1341,7 +1612,10 @@ impl MessageHandler for TigerCoordinator {
                         separator: false,
                         checked: p.enabled,
                         disabled: false,
-                        label: format!("{} ({} 英 / {} 词)", p.name, p.en_word_count, p.zh_phrase_count),
+                        label: format!(
+                            "{} ({} 英 / {} 词)",
+                            p.name, p.en_word_count, p.zh_phrase_count
+                        ),
                         children: Vec::new(),
                     })
                     .collect();
@@ -1452,12 +1726,19 @@ fn clean_comment(raw: &str) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use tiger_core::{Engine, ModelSelection};
     use wind_bridge::push::PushConfig;
+    use wind_ipc::protocol::MOD_ALT;
 
+    const VK_B: u32 = keymap::VK_A + (b'B' - b'A') as u32;
+    const VK_H: u32 = keymap::VK_A + (b'H' - b'A') as u32;
     const VK_J: u32 = keymap::VK_A + (b'J' - b'A') as u32;
+    const VK_V: u32 = keymap::VK_A + (b'V' - b'A') as u32;
     const VK_X: u32 = keymap::VK_A + (b'X' - b'A') as u32;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
@@ -1480,19 +1761,21 @@ mod tests {
             .expect("load core.tigerdict from repo data/"),
         );
         let host = Arc::new(AsyncEngineHost::new(engine));
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let push = Arc::new(PushServer::new(PushConfig {
-            suffix: "_test".into(),
+            suffix: format!("_test_{seq}"),
             write_timeout_ms: 1000,
         }));
         let (tx, rx) = mpsc::channel();
         let ui = UiSender::new(tx, None);
         let test_dir = std::env::temp_dir().join(format!(
-            "tiger_wind_test_{}_{}",
+            "tiger_wind_test_{}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_nanos()
+                .as_nanos(),
+            seq
         ));
         let guard = TempDirGuard(test_dir.clone());
         let coord = TigerCoordinator::new(
@@ -1568,26 +1851,29 @@ mod tests {
     }
 
     #[test]
-    fn shift_tap_key_up_only_toggles_chinese_mode() {
+    fn shift_tap_key_up_toggles_mode_and_clears_empty_quote_capsule() {
         let (coord, _rx, _dir) = make_test_coordinator();
-        // macOS/Windows send ONLY EVENT_KEY_UP for solitary Shift taps.
+        // Open an empty verbatim quote capsule `'`, then tap Shift: must clear host marked text!
+        let open_quote = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        assert!(matches!(open_quote, BridgeKeyAction::UpdateComposition { .. }));
+
         let shift_up = KeyEventData {
             key_code: keymap::VK_LSHIFT,
             scan_code: 0,
             modifiers: 0,
             event_type: EVENT_KEY_UP,
             toggles: 0,
-            event_seq: 1,
+            event_seq: 2,
             prev_char: 0,
             seq_char: 0,
         };
         let resp = coord.handle_key_event(&shift_up);
-        assert!(matches!(resp, BridgeKeyAction::StatusUpdate(ref s) if !s.chinese_mode));
+        assert!(matches!(resp, BridgeKeyAction::ClearComposition));
         assert!(matches!(
             coord.handle_key_event(&key_down(keymap::VK_A)),
             BridgeKeyAction::PassThrough
         ));
-        // Second Shift-tap returns to Chinese mode.
+        // Second Shift-tap when Idle returns StatusUpdate back to Chinese mode.
         let resp2 = coord.handle_key_event(&shift_up);
         assert!(matches!(resp2, BridgeKeyAction::StatusUpdate(ref s) if s.chinese_mode));
     }
@@ -1610,15 +1896,149 @@ mod tests {
     }
 
     #[test]
-    fn host_shortcut_during_preedit_clears_composition() {
+    fn host_shortcut_commits_pending_sentence_while_bare_option_preserves_it() {
         let (coord, _rx, _dir) = make_test_coordinator();
         let _ = coord.handle_key_event(&key_down(VK_J));
-        let mut cmd_v = key_down(keymap::VK_A + (b'V' - b'A') as u32);
+        let _ = coord.handle_key_event(&key_down(VK_X));
+
+        // Bare Option press during preedit must NOT wipe or commit the sentence.
+        let mut bare_opt = key_down(0xA4);
+        bare_opt.modifiers = MOD_ALT;
+        assert!(matches!(
+            coord.handle_key_event(&bare_opt),
+            BridgeKeyAction::PassThrough
+        ));
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+
+        // Real host shortcut (Cmd/Ctrl+V) commits top-1 ("你") before letting shortcut run.
+        let mut cmd_v = key_down(VK_V);
         cmd_v.modifiers = MOD_SHORTCUT;
         assert!(matches!(
             coord.handle_key_event(&cmd_v),
-            BridgeKeyAction::ClearComposition
+            BridgeKeyAction::InsertText { ref text, .. } if text == "你"
         ));
+    }
+
+    #[test]
+    fn quote_pairing_and_history_survive_passthrough_digits_and_prev_char() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let mut dbl_quote = key_down(keymap::VK_QUOTE);
+        dbl_quote.modifiers = MOD_SHIFT;
+
+        // Opening `"` -> `“`
+        let open = coord.handle_key_event(&dbl_quote);
+        assert!(matches!(
+            open,
+            BridgeKeyAction::InsertText { ref text, .. } if text == "“"
+        ));
+
+        // Commit `你好` (`jxbh` + Space)
+        for vk in [VK_J, VK_X, VK_B, VK_H, keymap::VK_SPACE] {
+            let _ = coord.handle_key_event(&key_down(vk));
+        }
+
+        // Passthrough Space + `3`, then `.` with `prev_char = '3'` -> half-width `.`!
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_SPACE)),
+            BridgeKeyAction::PassThrough
+        ));
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_0 + 3)),
+            BridgeKeyAction::PassThrough
+        ));
+        let mut dot = key_down(keymap::VK_PERIOD);
+        dot.prev_char = b'3' as u16;
+        assert!(matches!(
+            coord.handle_key_event(&dot),
+            BridgeKeyAction::InsertText { ref text, .. } if text == "."
+        ));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_0 + 1));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_0 + 4));
+
+        // Closing `"` MUST still emit `”` (not a second `“`) AND preserve `"你好"` in history!
+        let close = coord.handle_key_event(&dbl_quote);
+        assert!(matches!(
+            close,
+            BridgeKeyAction::InsertText { ref text, .. } if text == "”"
+        ));
+        let sid = coord.lock_state().active_session_id;
+        let hist = coord.host.snapshot(sid).unwrap().committed_history;
+        assert!(
+            hist.contains("你好") && hist.ends_with("3.14”"),
+            "unexpected committed_history: {hist}"
+        );
+    }
+
+    #[test]
+    fn context_menu_dismisses_on_escape_and_supports_main_menu_target() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        while rx.try_recv().is_ok() {}
+
+        coord.handle_ext("menu.open", br#"{"target":0,"x":100,"y":120}"#);
+        assert!(coord.lock_state().menu_open);
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::ShowCandidateMenu { .. })));
+
+        // First Escape closes the popup menu (removing full-screen catchers) without losing preedit.
+        let esc1 = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        assert!(matches!(esc1, BridgeKeyAction::Consumed));
+        assert!(!coord.lock_state().menu_open);
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::HideMenu)));
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+
+        // Second Escape clears preedit and hides candidates.
+        let esc2 = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        assert!(matches!(esc2, BridgeKeyAction::ClearComposition));
+
+        // Right-clicking blank candidate background (`target: -1`) opens main menu.
+        while rx.try_recv().is_ok() {}
+        coord.handle_ext("menu.open", br#"{"target":-1,"x":80,"y":90}"#);
+        assert!(coord.lock_state().menu_open);
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::ShowCandidateMenu { .. })));
+    }
+
+    #[test]
+    fn multi_char_backspace_undo_and_barrier_digit_commit() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        for vk in [VK_J, VK_X, VK_B, VK_H] {
+            let _ = coord.handle_key_event(&key_down(vk));
+        }
+        // Barrier commit with Space commits 2-char "你好" and tracks 2 undoable chars.
+        let res = coord
+            .handle_commit_request(&CommitRequestData {
+                barrier_seq: 7,
+                trigger_key: keymap::VK_SPACE as u16,
+                modifiers: 0,
+                input_buffer: String::new(),
+            })
+            .unwrap();
+        assert_eq!(res.text, "你好");
+        assert_eq!(coord.lock_state().recent_commit_chars, 2);
+
+        // Two idle Backspaces revert both characters from committed_history.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK));
+        assert_eq!(coord.lock_state().recent_commit_chars, 1);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK));
+        assert_eq!(coord.lock_state().recent_commit_chars, 0);
+        let sid = coord.lock_state().active_session_id;
+        assert!(coord.host.snapshot(sid).unwrap().committed_history.is_empty());
+
+        // Barrier commit with digit `2` selects candidate #2 rather than top-1 Space.
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        let cand2 = coord.lock_state().last_snapshot.as_ref().unwrap().candidates[1]
+            .text
+            .clone();
+        let res2 = coord
+            .handle_commit_request(&CommitRequestData {
+                barrier_seq: 8,
+                trigger_key: (keymap::VK_0 + 2) as u16,
+                modifiers: 0,
+                input_buffer: String::new(),
+            })
+            .unwrap();
+        assert_eq!(res2.text, cand2);
     }
 
     #[test]

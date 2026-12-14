@@ -1,10 +1,12 @@
+// Modified 2026-12-14 for tiger-mixed-ime: update env and default binary name
+// to `TIGER_WIND_SERVICE` / `/usr/lib/tiger-mixed-ime/tiger-wind-service`.
 #include "SettingsLauncher.h"
 
 #include <cstdint>
 #include <cstdlib>
 
 #ifndef WIND_SETTING_PATH
-#define WIND_SETTING_PATH "/usr/lib/windinput/wind_setting"
+#define WIND_SETTING_PATH "/usr/lib/tiger-mixed-ime/tiger-wind-service"
 #endif
 
 namespace windlinux {
@@ -204,7 +206,7 @@ private:
 
 std::string settingsPath()
 {
-    if (const char* env = std::getenv("WIND_INPUT_SETTING"); env && *env) {
+    if (const char* env = std::getenv("TIGER_WIND_SERVICE"); env && *env) {
         return env;
     }
     return WIND_SETTING_PATH;

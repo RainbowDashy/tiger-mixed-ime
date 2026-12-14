@@ -1,3 +1,4 @@
+// Modified 2026-12-14 for tiger-mixed-ime: rebrand debug log tags to TigerMixedIME.
 #include "FileLogger.h"
 #include "InstallPaths.h"  // WindResolveInstallRoot / WindIsPortableRoot
 #include <shlobj.h>  // SHGetFolderPathW
@@ -104,7 +105,7 @@ void CFileLogger::Init()
         LeaveCriticalSection(&_fileLock);
         if (_hFile == nullptr)
         {
-            OutputDebugStringW(L"[WindInput][FileLogger] Failed to open log file, file logging disabled\n");
+            OutputDebugStringW(L"[TigerMixedIME][FileLogger] Failed to open log file, file logging disabled\n");
             // Fall back to debugstring-only if we had All mode
             if (_mode == LogMode::All)
                 _mode = LogMode::DebugString;
@@ -184,7 +185,7 @@ void CFileLogger::_WriteToDebugString(LogLevel level, const wchar_t* message)
 {
     WCHAR buf[600];
     _snwprintf_s(buf, _countof(buf), _TRUNCATE,
-        L"[WindInput][%ls] %ls\n", _LevelStr(level), message);
+        L"[TigerMixedIME][%ls] %ls\n", _LevelStr(level), message);
     OutputDebugStringW(buf);
 }
 
@@ -510,7 +511,7 @@ std::wstring CFileLogger::DumpRingBuffer()
     // Header
     wchar_t header[128];
     _snwprintf_s(header, _countof(header), _TRUNCATE,
-        L"=== WindInput TSF Log Dump (PID:%lu, entries:%d) ===\r\n", _pid, _ringCount);
+        L"=== TigerMixedIME TSF Log Dump (PID:%lu, entries:%d) ===\r\n", _pid, _ringCount);
     result += header;
 
     if (_ringCount == 0)

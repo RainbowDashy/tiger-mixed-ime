@@ -1,3 +1,5 @@
+// Modified 2026-12-14 for tiger-mixed-ime: add layout-aware VK resolution tests
+// for Dvorak, Colemak, JIS, keypad exclusion, and host shortcut preservation.
 import XCTest
 @testable import WindInputKit
 
@@ -77,5 +79,39 @@ final class KeyHandlerTests: XCTestCase {
     func testToModifiers_CommandMapsToWinBit() {
         XCTAssertEqual(KeyHandler.toModifiers(.command), 0x0008)
         XCTAssertEqual(KeyHandler.toModifiers([.command, .shift]), 0x0009)
+    }
+
+    func testResolveLayoutVK_DvorakColemakAndJIS() {
+        // Dvorak: physical 'S' key (0x01) types ';' unshifted and ':' shifted
+        let dvSemi = KeyHandler.resolveLayoutVK(keyCode: 0x01, modifierFlags: [], charactersIgnoringModifiers: ";")
+        XCTAssertEqual(dvSemi.vk, 0xBA)
+        XCTAssertEqual(dvSemi.modifiers, 0)
+
+        let dvColon = KeyHandler.resolveLayoutVK(keyCode: 0x01, modifierFlags: .shift, charactersIgnoringModifiers: ":")
+        XCTAssertEqual(dvColon.vk, 0xBA)
+        XCTAssertEqual(dvColon.modifiers, 0x0001)
+
+        // Colemak: physical 'E' key (0x0E) types 'f'
+        let cmF = KeyHandler.resolveLayoutVK(keyCode: 0x0E, modifierFlags: [], charactersIgnoringModifiers: "f")
+        XCTAssertEqual(cmF.vk, 0x46) // VK_F
+
+        // JIS: Shift + 2 (0x13) types '"' → VK_OEM_7 (0xDE) + ModShift
+        let jisQuote = KeyHandler.resolveLayoutVK(keyCode: 0x13, modifierFlags: .shift, charactersIgnoringModifiers: "\"")
+        XCTAssertEqual(jisQuote.vk, 0xDE)
+        XCTAssertEqual(jisQuote.modifiers, 0x0001)
+
+        // JIS dedicated Ro underscore key (0x5E, outside keypad 0x41...0x5C) unshifted types '_' → VK_OEM_MINUS + ModShift
+        let jisUnderscore = KeyHandler.resolveLayoutVK(keyCode: 0x5E, modifierFlags: [], charactersIgnoringModifiers: "_")
+        XCTAssertEqual(jisUnderscore.vk, 0xBD)
+        XCTAssertEqual(jisUnderscore.modifiers, 0x0001)
+
+        // Keypad keys (0x41...0x5C) must keep VK_NUMPAD*, never remap to main row VK_0..9
+        let pad3 = KeyHandler.resolveLayoutVK(keyCode: 0x55, modifierFlags: [], charactersIgnoringModifiers: "3")
+        XCTAssertEqual(pad3.vk, 0x63) // VK_NUMPAD3
+
+        // Host shortcuts (⌘C on Dvorak where physical 'J' 0x26 produces 'c' or physical 'I' produces 'c')
+        let cmdShortcut = KeyHandler.resolveLayoutVK(keyCode: 0x08, modifierFlags: .command, charactersIgnoringModifiers: "j")
+        XCTAssertEqual(cmdShortcut.vk, 0x43) // falls back to toWindowsVK(0x08) when shortcut modifier is held
+        XCTAssertEqual(cmdShortcut.modifiers, 0x0008)
     }
 }
