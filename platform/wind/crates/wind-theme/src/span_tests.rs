@@ -955,7 +955,9 @@ fn contract_expected_table_is_current() {
             std::fs::write(&path, &got).unwrap();
             continue;
         }
-        let want = std::fs::read_to_string(&path).expect("读 expected.json");
+        let want = std::fs::read_to_string(&path)
+            .expect("读 expected.json")
+            .replace("\r\n", "\n");
         assert_eq!(
             got, want,
             "{fixture}：引擎求值与检入的期望表不一致；有意改变时 WIND_THEME_BLESS=1 重录"
@@ -972,7 +974,9 @@ fn span_roles_expected_table_is_current() {
         std::fs::write(&path, &got).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path).expect("读 expected.json");
+    let want = std::fs::read_to_string(&path)
+        .expect("读 expected.json")
+        .replace("\r\n", "\n");
     assert_eq!(
         got, want,
         "引擎求值与检入的期望表不一致；有意改变时 WIND_THEME_BLESS=1 重录"
