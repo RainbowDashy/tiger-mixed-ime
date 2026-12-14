@@ -80,8 +80,11 @@ Source: "{#StageDir}\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\themes\*"; DestDir: "{app}\themes"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-#if ModelTier != "none"
 [InstallDelete]
+Type: files; Name: "{app}\data\tiger_roots.tsv"
+Type: files; Name: "{app}\data\pinyin_lookup.tsv"
+Type: files; Name: "{app}\data\quick_symbols.tsv"
+#if ModelTier != "none"
 Type: files; Name: "{app}\data\*.bin"
 Type: files; Name: "{app}\data\*.tgrnn"
 #endif

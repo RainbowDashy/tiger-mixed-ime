@@ -1,6 +1,6 @@
 # End-to-end decoding pipeline methodology
 
-This document describes the architecture, scoring equations, causal error attribution, and evaluation protocol for `tiger-mixed-ime`'s decoding pipeline across 3-gram (`TGRDCT01` v4 `9.19 MiB` `core.tigerdict`), 5-gram (`TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03`), and Stage-2 neural (`TGRNN03` `Tile4x128` `WHT-128` / `TGRNN02` `e4_l4` & `e8_l4` / `TGRNN01`) regimes. For Tiger 2/3/4-code lattice rules and Scheme-A keybindings see [docs/DESIGN.md](DESIGN.md). For model training, pruning, distillation, and binary formats see [docs/TRAINING.md](TRAINING.md).
+This document describes the architecture, scoring equations, causal error attribution, and evaluation protocol for `tiger-mixed-ime`'s decoding pipeline across 3-gram (`TGRDCT01` v5 `9.27 MiB` `core.tigerdict`), 5-gram (`TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03`), and Stage-2 neural (`TGRNN03` `Tile4x128` `WHT-128` / `TGRNN02` `e4_l4` & `e8_l4` / `TGRNN01`) regimes. For Tiger 2/3/4-code lattice rules and Scheme-A keybindings see [docs/DESIGN.md](DESIGN.md). For model training, pruning, distillation, and binary formats see [docs/TRAINING.md](TRAINING.md).
 
 ## 1. Pipeline architecture and stage ownership
 
