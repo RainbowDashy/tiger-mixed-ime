@@ -1,0 +1,5 @@
+CFBundleName        = "Tiger Mixed IME";
+CFBundleDisplayName = "Tiger Mixed IME";
+
+"dev.tigerime.inputmethod.TigerMixedIME" = "Tiger Mixed IME";
+"dev.tigerime.inputmethod.TigerMixedIME.mode" = "Tiger Mixed IME";

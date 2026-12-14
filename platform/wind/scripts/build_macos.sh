@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WIND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_DIR="$(cd "$WIND_DIR/../.." && pwd)"
+MACOS_DIR="$WIND_DIR/wind_macos"
+DIST_DIR="$WIND_DIR/dist"
+APP_BUNDLE="$DIST_DIR/TigerMixedIME.app"
+
+echo "==> [1/4] Building tiger-wind-service (release)"
+cargo build --manifest-path "$WIND_DIR/Cargo.toml" --release -p tiger-wind-service
+
+echo "==> [2/4] Building wind_macos SwiftPM (release)"
+swift build --package-path "$MACOS_DIR" -c release --product wind-input-app
+
+SERVICE_BIN="$WIND_DIR/target/release/tiger-wind-service"
+APP_BIN="$MACOS_DIR/.build/release/wind-input-app"
+RES_SRC="$MACOS_DIR/Sources/WindInputApp/Resources"
+
+echo "==> [3/4] Assembling $APP_BUNDLE"
+rm -rf "$APP_BUNDLE"
+mkdir -p \
+  "$APP_BUNDLE/Contents/MacOS" \
+  "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj" \
+  "$APP_BUNDLE/Contents/Resources/en.lproj" \
+  "$APP_BUNDLE/Contents/Resources/themes" \
+  "$APP_BUNDLE/Contents/Resources/data"
+
+cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/TigerMixedIME"
+cp "$SERVICE_BIN" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+chmod +x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
+
+cp "$RES_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
+cp "$RES_SRC/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+cp "$RES_SRC/menu_icon.pdf" "$APP_BUNDLE/Contents/Resources/menu_icon.pdf"
+cp "$RES_SRC/zh-Hans.lproj/InfoPlist.strings" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
+cp "$RES_SRC/en.lproj/InfoPlist.strings" "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"
+cp -R "$WIND_DIR/data/themes/"* "$APP_BUNDLE/Contents/Resources/themes/"
+printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+
+# Bundle core.tigerdict (compile on-the-fly on clean checkouts) + companion TSVs + packs
+DATA_DST="$APP_BUNDLE/Contents/Resources/data"
+if [[ -f "$REPO_DIR/data/core.tigerdict" ]]; then
+  cp "$REPO_DIR/data/core.tigerdict" "$DATA_DST/"
+elif [[ -d "$REPO_DIR/data" ]]; then
+  echo "    core.tigerdict not found — compiling via tiger-cli dict-compile"
+  TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
+    cargo run --manifest-path "$REPO_DIR/Cargo.toml" --release -p tiger-cli -- \
+      dict-compile --data-dir "$REPO_DIR/data" --out "$DATA_DST/core.tigerdict"
+fi
+
+for companion in pinyin_lookup.tsv tiger_roots.tsv quick_symbols.tsv; do
+  if [[ -f "$REPO_DIR/data/$companion" ]]; then
+    cp "$REPO_DIR/data/$companion" "$DATA_DST/"
+  fi
+done
+if [[ -d "$REPO_DIR/data/packs" ]]; then
+  cp -R "$REPO_DIR/data/packs" "$DATA_DST/"
+fi
+
+# Bundle at most ONE 5-gram and ONE neural model matching priority order (avoid globbing all checkpoints)
+copy_first_model() {
+  local kind="$1"
+  shift
+  local fname
+  for fname in "$@"; do
+    if [[ -s "$REPO_DIR/data/$fname" ]]; then
+      cp "$REPO_DIR/data/$fname" "$DATA_DST/$fname"
+      echo "    Bundled $kind model: $fname"
+      return 0
+    fi
+  done
+  return 0
+}
+
+TIER="${TIGER_MACOS_MODEL_TIER:-10l}"
+if [[ "$TIER" == "20l" ]]; then
+  copy_first_model fivegram \
+    "tiger-fivegram-tgrlm06-max.bin" \
+    "tiger-fivegram-trie98m.bin" \
+    "tiger-fivegram-trie48m.bin" \
+    "tiger-fivegram-tgrlm06-25m.bin" \
+    "tiger-fivegram-tgrlm06-21m.bin" \
+    "tiger-fivegram-trie25m.bin" \
+    "sentence-fivegram-mobile.bin"
+  copy_first_model neural \
+    "tiger-qwen3-tgrnn03-20l.tgrnn" \
+    "tiger-qwen3-tgrnn03-12l.tgrnn" \
+    "tiger-qwen3-tgrnn03-10l.tgrnn" \
+    "tiger-qwen-bpe-8l-v3.tgrnn" \
+    "tiger-micro-6l.tgrnn"
+else
+  copy_first_model fivegram \
+    "tiger-fivegram-tgrlm06-max.bin" \
+    "tiger-fivegram-tgrlm06-25m.bin" \
+    "tiger-fivegram-tgrlm06-21m.bin" \
+    "tiger-fivegram-trie25m.bin" \
+    "tiger-fivegram-trie48m.bin" \
+    "tiger-fivegram-trie98m.bin" \
+    "sentence-fivegram-mobile.bin"
+  copy_first_model neural \
+    "tiger-qwen3-tgrnn03-10l.tgrnn" \
+    "tiger-qwen3-tgrnn03-12l.tgrnn" \
+    "tiger-qwen3-tgrnn03-20l.tgrnn" \
+    "tiger-qwen-bpe-8l-v3.tgrnn" \
+    "tiger-micro-6l.tgrnn"
+fi
+
+echo "==> [4/4] Code signing $APP_BUNDLE"
+pick_identity() {
+  if [[ -n "${SIGN_IDENTITY+x}" ]]; then
+    printf '%s' "$SIGN_IDENTITY"
+    return
+  fi
+  local line
+  line="$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep -E '"(Apple Development|Developer ID Application):' | head -1 || true)"
+  if [[ -n "$line" ]]; then
+    printf '%s' "$line" | sed -n 's/.*"\(.*\)".*/\1/p'
+  else
+    printf '%s' "-"
+  fi
+}
+
+IDENTITY="$(pick_identity)"
+if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
+  echo "    Signing ad-hoc (set SIGN_IDENTITY='Apple Development: ...' for persistent macOS IME registration)"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+else
+  echo "    Signing with certificate: $IDENTITY"
+  codesign --force --deep --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$IDENTITY" "$APP_BUNDLE"
+fi
+
+echo "==> Done: $APP_BUNDLE"

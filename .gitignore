@@ -13,6 +13,12 @@
 /data/*.tigerdict
 /data/*_report.json
 /platform/windows/target/
+/platform/wind/target/
+/platform/wind/dist/
+/platform/wind/wind_macos/.build/
+/platform/wind/wind_macos/.swiftpm/
+/platform/wind/wind_tsf/build/
+/platform/wind/wind_linux/build/
 /platform/macos/.build/
 /platform/macos/dist/
 /platform/linux/fcitx5/build/

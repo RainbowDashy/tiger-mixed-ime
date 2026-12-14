@@ -1,0 +1,31 @@
+[package]
+name = "tiger-wind-service"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-only"
+
+[features]
+default = []
+linux-host = ["wind-bridge/linux-host", "wind-ui/linux-host"]
+
+[dependencies]
+tiger-core = { workspace = true }
+tiger-types = { workspace = true }
+
+wind-bridge = { path = "../wind-bridge" }
+wind-config = { path = "../wind-config" }
+wind-ipc = { path = "../wind-ipc" }
+wind-keys = { path = "../wind-keys" }
+wind-theme = { path = "../wind-theme" }
+wind-ui = { path = "../wind-ui" }
+wind-ui-types = { path = "../wind-ui-types" }
+
+anyhow = { workspace = true }
+dirs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

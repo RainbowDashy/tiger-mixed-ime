@@ -1,0 +1,1665 @@
+//! `TigerCoordinator`: implements `wind_bridge::handler::MessageHandler` backed by
+//! `tiger_core::AsyncEngineHost` and drives `wind-ui` via `UiCommand`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, Weak};
+
+use serde::{Deserialize, Serialize};
+use tiger_core::AsyncEngineHost;
+use tiger_types::{InputMode, KeyAction as TigerKeyAction, SessionSnapshot};
+use tracing::{debug, info, warn};
+use wind_bridge::handler::{
+    CaretData, CommitRequestData, CommitResultData, FocusData, FocusLostReason,
+    KeyAction as BridgeKeyAction, KeyEventData, MessageHandler, ModeSwitchSource,
+    StatusUpdateData,
+};
+use wind_bridge::push::PushServer;
+use wind_ipc::codec::{
+    MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_update_composition,
+};
+use wind_ipc::protocol::{
+    EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_SHORTCUT, TOGGLE_CAPSLOCK, menu_pointer,
+};
+use wind_keys::keymap;
+use wind_ui_types::candidate::{CandidateItem, TooltipDoc};
+use wind_ui_types::menu::{CandidateOp, MenuAnchor, MenuItemSpec, MenuKind, MenuPointerEvent};
+use wind_ui_types::styled::StyledText;
+use wind_ui_types::toast::{ToastKind, ToastPosition};
+use wind_ui_types::toolbar::ToolbarState;
+use wind_ui_types::{HOVER_PAGE_NEXT, HOVER_PAGE_PREV, UiCommand, UiEvent};
+
+use crate::key_map::{MappedKey, map_key_down};
+
+const MENU_ID_TOGGLE_MODE: i32 = 1001;
+const MENU_ID_TOGGLE_TRADITIONAL: i32 = 1002;
+const MENU_ID_TOGGLE_VERTICAL: i32 = 1003;
+const MENU_ID_RELOAD_ENGINE: i32 = 1004;
+const MENU_ID_OPEN_DATA_DIR: i32 = 1005;
+const MENU_ID_RESTART: i32 = 1006;
+const MENU_ID_THEME_BASE: i32 = 1100;
+const MENU_ID_PACK_BASE: i32 = 1200;
+
+const UI_PREFS_FILE: &str = "ui.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct UiPrefs {
+    #[serde(default = "default_theme_name")]
+    theme: String,
+    #[serde(default)]
+    vertical_layout: bool,
+}
+
+fn default_theme_name() -> String {
+    "default".to_string()
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: default_theme_name(),
+            vertical_layout: false,
+        }
+    }
+}
+
+fn load_ui_prefs(user_dir: &Path) -> UiPrefs {
+    let path = user_dir.join(UI_PREFS_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<UiPrefs>(&raw) {
+            Ok(prefs) => prefs,
+            Err(e) => {
+                warn!("Invalid {}: {e}; using defaults", path.display());
+                UiPrefs::default()
+            }
+        },
+        Err(_) => UiPrefs::default(),
+    }
+}
+
+fn save_ui_prefs(user_dir: &Path, prefs: &UiPrefs) {
+    if let Err(e) = std::fs::create_dir_all(user_dir) {
+        warn!("Failed to create {}: {e}", user_dir.display());
+        return;
+    }
+    let path = user_dir.join(UI_PREFS_FILE);
+    let tmp = user_dir.join(format!("{UI_PREFS_FILE}.tmp"));
+    match serde_json::to_string_pretty(prefs) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&tmp, json) {
+                warn!("Failed to write {}: {e}", tmp.display());
+                return;
+            }
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                warn!("Failed to persist {}: {e}", path.display());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => warn!("Failed to serialize ui prefs: {e}"),
+    }
+}
+
+const BUILTIN_THEMES: &[(&str, &str)] = &[
+    ("default", "默认蓝"),
+    ("amber", "琥珀暖"),
+    ("jade", "翡翠绿"),
+    ("msime", "现代简白"),
+    ("violet", "紫罗兰"),
+];
+
+/// Sends `UiCommand` to the UI thread and wakes it when required (Windows LayeredWindow).
+#[derive(Clone)]
+pub struct UiSender {
+    tx: Sender<UiCommand>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl UiSender {
+    pub fn new(tx: Sender<UiCommand>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { tx, wake }
+    }
+
+    pub fn send(&self, cmd: UiCommand) {
+        let _ = self.tx.send(cmd);
+        if let Some(w) = &self.wake {
+            w();
+        }
+    }
+}
+
+const INPUT_SCOPE_PASSWORD_BIT: u64 = 1u64 << 31;
+
+struct CoordState {
+    chinese_mode: bool,
+    input_blocked: bool,
+    caps_lock: bool,
+    vertical_layout: bool,
+    theme_name: String,
+    persisted_theme: String,
+    is_dark: bool,
+    active_client: u64,
+    active_session_id: u64,
+    client_sessions: HashMap<u64, u64>,
+    last_snapshot: Option<SessionSnapshot>,
+    last_revision: u64,
+    selected: usize,
+    hover: i32,
+    caret_x: i32,
+    caret_y: i32,
+    caret_height: i32,
+    caret_valid: bool,
+    has_recent_commit: bool,
+    shift_down_pending: bool,
+    shift_interrupted: bool,
+    menu_candidate_target: Option<usize>,
+}
+
+pub struct TigerCoordinator {
+    host: Arc<AsyncEngineHost>,
+    push_server: Arc<PushServer>,
+    ui_tx: UiSender,
+    user_dir: PathBuf,
+    theme_dirs: Vec<PathBuf>,
+    restart_tx: Option<Sender<()>>,
+    state: Mutex<CoordState>,
+}
+
+impl TigerCoordinator {
+    pub fn new(
+        host: Arc<AsyncEngineHost>,
+        push_server: Arc<PushServer>,
+        ui_tx: UiSender,
+        user_dir: PathBuf,
+        theme_dirs: Vec<PathBuf>,
+        theme_override: Option<String>,
+        is_dark: bool,
+        restart_tx: Option<Sender<()>>,
+    ) -> Arc<Self> {
+        let prefs = load_ui_prefs(&user_dir);
+        let persisted_theme = prefs.theme.clone();
+        let theme_name = theme_override.unwrap_or(prefs.theme);
+        let vertical_layout = prefs.vertical_layout;
+        let default_session = host.create_session_default();
+        let coord = Arc::new(Self {
+            host,
+            push_server,
+            ui_tx,
+            user_dir,
+            theme_dirs,
+            restart_tx,
+            state: Mutex::new(CoordState {
+                chinese_mode: true,
+                input_blocked: false,
+                caps_lock: false,
+                vertical_layout,
+                theme_name,
+                persisted_theme,
+                is_dark,
+                active_client: 0,
+                active_session_id: default_session,
+                client_sessions: HashMap::new(),
+                last_snapshot: None,
+                last_revision: 0,
+                selected: 0,
+                hover: -1,
+                caret_x: 0,
+                caret_y: 0,
+                caret_height: 24,
+                caret_valid: false,
+                has_recent_commit: false,
+                shift_down_pending: false,
+                shift_interrupted: false,
+                menu_candidate_target: None,
+            }),
+        });
+
+        // Wire Stage-2 async neural refinement push into wind-ui.
+        let weak: Weak<Self> = Arc::downgrade(&coord);
+        coord
+            .host
+            .set_refined_callback(Some(Arc::new(move |session_id, revision| {
+                if let Some(c) = weak.upgrade() {
+                    c.on_neural_refined(session_id, revision);
+                }
+            })));
+
+        coord.apply_current_theme();
+        coord.ui_tx.send(UiCommand::SetCandidateLayout {
+            vertical: vertical_layout,
+            rotated: false,
+            upright: false,
+        });
+        coord.ui_tx.send(UiCommand::SetPreeditEmbedded(false));
+        {
+            let st = coord.lock_state();
+            coord.broadcast_state(&st);
+        }
+        coord
+    }
+
+    /// Re-load and apply the currently selected wind-theme to `wind-ui`.
+    pub fn apply_current_theme(&self) {
+        let (theme_name, is_dark) = {
+            let st = self.lock_state();
+            (st.theme_name.clone(), st.is_dark)
+        };
+        if self.theme_dirs.is_empty() {
+            return;
+        }
+        match wind_theme::load_resolved_dirs(&self.theme_dirs, &theme_name, is_dark)
+            .or_else(|_| wind_theme::load_resolved_dirs(&self.theme_dirs, "default", is_dark))
+        {
+            Ok(resolved) => {
+                self.ui_tx.send(UiCommand::SetTheme(Box::new(resolved)));
+            }
+            Err(e) => {
+                warn!("Failed to load theme '{theme_name}': {e}");
+            }
+        }
+    }
+
+    /// Process a reverse `UiEvent` coming from `wind-ui` or macOS system theme observer.
+    pub fn handle_ui_event(&self, ev: UiEvent) {
+        match ev {
+            UiEvent::CandidateSelect(idx) => self.handle_candidate_select(idx as i32),
+            UiEvent::Page(delta) | UiEvent::PageClick(delta) => {
+                let wheel = if delta > 0 { -120 } else { 120 };
+                self.handle_candidate_scroll(wheel);
+            }
+            UiEvent::Hover(idx) => self.handle_candidate_hover(idx),
+            UiEvent::SystemThemeChanged => {
+                let is_dark = crate::detect_system_dark_mode();
+                let changed = {
+                    let mut st = self.lock_state();
+                    if st.is_dark == is_dark {
+                        false
+                    } else {
+                        st.is_dark = is_dark;
+                        true
+                    }
+                };
+                if changed {
+                    info!("System theme changed: is_dark={is_dark}");
+                    self.apply_current_theme();
+                }
+            }
+            UiEvent::CandidateOp { op, page_local } => {
+                if matches!(op, CandidateOp::Delete) {
+                    self.forget_candidate_at(page_local);
+                }
+            }
+            UiEvent::MenuAction(kind) => {
+                let target = {
+                    let mut st = self.lock_state();
+                    st.menu_candidate_target.take()
+                };
+                self.ui_tx.send(UiCommand::HideMenu);
+                if matches!(kind, MenuKind::Op(CandidateOp::Delete))
+                    && let Some(idx) = target
+                {
+                    self.forget_candidate_at(idx);
+                }
+            }
+            UiEvent::MenuClose => {
+                let mut st = self.lock_state();
+                st.menu_candidate_target = None;
+                self.ui_tx.send(UiCommand::HideMenu);
+            }
+            _ => {}
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn ensure_session_for_client(&self, st: &mut CoordState, client_token: u64) -> u64 {
+        if client_token == 0 {
+            return st.active_session_id;
+        }
+        let prev_sid = st.active_session_id;
+        let sid = if let Some(&existing) = st.client_sessions.get(&client_token)
+            && self.host.has_session(existing)
+        {
+            existing
+        } else {
+            // Prune evicted sessions so the map stays bounded with AsyncEngineHost.
+            st.client_sessions
+                .retain(|_, &mut s| self.host.has_session(s));
+            let created = self.host.create_session_default();
+            st.client_sessions.insert(client_token, created);
+            created
+        };
+        st.active_client = client_token;
+        st.active_session_id = sid;
+        if sid != prev_sid {
+            st.last_snapshot = self.host.snapshot(sid).filter(|s| {
+                !s.preedit_segments.is_empty() || !s.raw_display.is_empty()
+            });
+            st.last_revision = st.last_snapshot.as_ref().map_or(0, |s| s.revision);
+            st.selected = 0;
+            st.hover = -1;
+            st.has_recent_commit = false;
+            st.menu_candidate_target = None;
+            if st.last_snapshot.is_none() {
+                self.ui_tx.send(UiCommand::HideCandidates);
+            }
+        }
+        sid
+    }
+
+    fn build_status(&self, st: &CoordState) -> StatusUpdateData {
+        let traditional = self.host.default_config().traditional_output;
+        let icon_label = if st.chinese_mode && !st.input_blocked {
+            if traditional {
+                "繁".to_string()
+            } else {
+                "虎".to_string()
+            }
+        } else {
+            "英".to_string()
+        };
+        StatusUpdateData {
+            chinese_mode: st.chinese_mode && !st.input_blocked,
+            full_width: false,
+            chinese_punct: st.chinese_mode && !st.input_blocked,
+            toolbar_visible: true,
+            caps_lock: st.caps_lock,
+            soft_keyboard: false,
+            soft_keyboard_keys: false,
+            hotkey_session: false,
+            icon_label,
+            key_down_hotkeys: Vec::new(),
+            key_up_hotkeys: vec![keymap::VK_LSHIFT],
+        }
+    }
+
+    fn broadcast_state(&self, st: &CoordState) {
+        let status = self.build_status(st);
+        let traditional = self.host.default_config().traditional_output;
+        let frame = encode_state_push(
+            status.chinese_mode,
+            status.full_width,
+            status.chinese_punct,
+            status.toolbar_visible,
+            status.caps_lock,
+            status.soft_keyboard,
+            status.soft_keyboard_keys,
+            status.hotkey_session,
+            &status.icon_label,
+        );
+        self.push_server.push_to_active(&frame);
+        self.ui_tx.send(UiCommand::UpdateToolbar(ToolbarState {
+            chinese_mode: status.chinese_mode,
+            icon_label: status.icon_label,
+            caps_lock: status.caps_lock,
+            full_width: status.full_width,
+            chinese_punct: status.chinese_punct,
+            s2t_enabled: traditional,
+            t2s_enabled: false,
+            s2t_shown: true,
+            soft_keyboard_on: false,
+            input_blocked: st.input_blocked,
+        }));
+    }
+
+    fn has_preedit(snap: &Option<SessionSnapshot>) -> bool {
+        snap.as_ref()
+            .is_some_and(|s| !s.preedit_segments.is_empty() || !s.raw_display.is_empty())
+    }
+
+    fn format_preedit(snap: &SessionSnapshot) -> String {
+        if !snap.preedit_segments.is_empty() {
+            snap.preedit_segments
+                .iter()
+                .map(|seg| seg.display.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            snap.raw_display.clone()
+        }
+    }
+
+    fn mode_label_for(snap: &SessionSnapshot) -> String {
+        match snap.mode {
+            InputMode::ReverseLookup => "反查".to_string(),
+            InputMode::QuickSymbol => "符".to_string(),
+            InputMode::VerbatimSpan => "英".to_string(),
+            InputMode::CapSpan => "Aa".to_string(),
+            InputMode::DualTrack => {
+                if snap.config.traditional_output {
+                    "繁".to_string()
+                } else {
+                    "虎".to_string()
+                }
+            }
+            InputMode::Idle => String::new(),
+        }
+    }
+
+    fn build_candidate_items(snap: &SessionSnapshot) -> Vec<CandidateItem> {
+        let empty_tip = Arc::new(TooltipDoc::default());
+        snap.candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let comment = c
+                    .comment
+                    .as_deref()
+                    .map(clean_comment)
+                    .unwrap_or_default();
+                CandidateItem {
+                    text: c.text.clone(),
+                    text_styled: StyledText::default(),
+                    code: String::new(),
+                    label: (i + 1).to_string(),
+                    tooltip: Arc::clone(&empty_tip),
+                    comment: StyledText::from(comment),
+                    comment_above: StyledText::default(),
+                    no_index: false,
+                }
+            })
+            .collect()
+    }
+
+    fn emit_candidates_ui(&self, st: &CoordState) {
+        let Some(snap) = st.last_snapshot.as_ref() else {
+            self.ui_tx.send(UiCommand::HideCandidates);
+            return;
+        };
+        if !Self::has_preedit(&st.last_snapshot) {
+            self.ui_tx.send(UiCommand::HideCandidates);
+            return;
+        }
+        let preedit = Self::format_preedit(snap);
+        let preedit_caret = preedit.len();
+        let items = Self::build_candidate_items(snap);
+        let selected = if items.is_empty() {
+            0
+        } else {
+            st.selected.min(items.len() - 1)
+        };
+        let page = snap.page_index + 1;
+        let total_pages = snap.total_pages.max(1);
+
+        self.ui_tx.send(UiCommand::UpdateCandidates {
+            preedit,
+            preedit_caret,
+            preedit_host_owned: true,
+            composing: true,
+            mode_label: Self::mode_label_for(snap),
+            candidates: items,
+            selected,
+            hover: st.hover,
+            page,
+            total_pages,
+            grid: None,
+            caret_x: st.caret_x,
+            caret_y: st.caret_y,
+            caret_height: st.caret_height.max(18),
+            caret_valid: st.caret_valid,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+    }
+
+    /// Callback invoked on `AsyncEngineHost`'s neural worker thread when Stage-2 finishes.
+    fn on_neural_refined(&self, session_id: u64, revision: u64) {
+        let mut st = self.lock_state();
+        if st.active_session_id != session_id || revision < st.last_revision {
+            return;
+        }
+        let Some(refined) = self.host.poll_refined(session_id, st.last_revision.saturating_sub(1))
+        else {
+            return;
+        };
+        if refined.revision < st.last_revision {
+            return;
+        }
+        if !Self::has_preedit(&Some(refined.clone())) {
+            return;
+        }
+        debug!(
+            session_id,
+            revision = refined.revision,
+            top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
+            "Stage-2 async neural refinement applied"
+        );
+        let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
+        let new_preedit = Self::format_preedit(&refined);
+        st.last_revision = refined.revision;
+        st.last_snapshot = Some(refined);
+        if let Some(s) = &st.last_snapshot
+            && st.selected >= s.candidates.len()
+        {
+            st.selected = 0;
+        }
+        if old_preedit.as_deref() != Some(new_preedit.as_str()) {
+            let caret = new_preedit.chars().count() as u32;
+            let frame = encode_update_composition(&new_preedit, caret);
+            self.push_server.push_to_active(&frame);
+        }
+        self.emit_candidates_ui(&st);
+    }
+
+    fn apply_snapshot_to_bridge_action(
+        &self,
+        st: &mut CoordState,
+        had_preedit: bool,
+        snap: SessionSnapshot,
+    ) -> BridgeKeyAction {
+        let committed = snap.committed.clone().filter(|t| !t.is_empty());
+        let has_new_preedit = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
+        let new_comp = has_new_preedit.then(|| Self::format_preedit(&snap));
+
+        st.last_revision = snap.revision;
+        st.last_snapshot = Some(snap);
+        st.selected = 0;
+        st.hover = -1;
+        if committed.is_some() {
+            st.has_recent_commit = true;
+        }
+
+        self.emit_candidates_ui(st);
+
+        if let Some(text) = committed {
+            let has_comp = new_comp.is_some();
+            return BridgeKeyAction::InsertText {
+                text,
+                new_composition: new_comp,
+                mode_changed: false,
+                chinese_mode: st.chinese_mode,
+                has_new_composition: has_comp,
+            };
+        }
+
+        if let Some(comp) = new_comp {
+            let caret_utf16 = comp.encode_utf16().count() as u32;
+            return BridgeKeyAction::UpdateComposition {
+                text: comp,
+                caret_pos: caret_utf16,
+            };
+        }
+
+        if had_preedit {
+            BridgeKeyAction::ClearComposition
+        } else {
+            BridgeKeyAction::PassThrough
+        }
+    }
+
+    fn refresh_active_candidates(&self) {
+        let mut st = self.lock_state();
+        if !Self::has_preedit(&st.last_snapshot) {
+            return;
+        }
+        let sid = st.active_session_id;
+        if let Some(snap) = self.host.snapshot(sid) {
+            st.last_revision = snap.revision;
+            if st.selected >= snap.candidates.len() {
+                st.selected = 0;
+            }
+            st.last_snapshot = Some(snap);
+            self.emit_candidates_ui(&st);
+        }
+    }
+
+    fn forget_candidate_at(&self, page_local: usize) {
+        let text = {
+            let st = self.lock_state();
+            st.last_snapshot
+                .as_ref()
+                .and_then(|s| s.candidates.get(page_local))
+                .map(|c| c.text.clone())
+        };
+        let Some(query) = text else { return };
+        match self.host.engine().forget_user_habit(&query) {
+            Ok(deleted) => {
+                self.refresh_active_candidates();
+                self.show_toast(
+                    &format!("已遗忘「{query}」习惯 ({deleted} 条)"),
+                    ToastKind::Info,
+                );
+            }
+            Err(e) => {
+                warn!("forget_user_habit failed: {e}");
+            }
+        }
+    }
+
+    fn show_toast(&self, text: &str, kind: ToastKind) {
+        self.ui_tx.send(UiCommand::ShowToast {
+            text: text.to_string(),
+            position: ToastPosition::BottomRight,
+            kind,
+            duration_ms: 2200,
+            accent: None,
+        });
+    }
+
+    fn switch_theme(&self, name: &str) {
+        let prefs = {
+            let mut st = self.lock_state();
+            st.theme_name = name.to_string();
+            st.persisted_theme = name.to_string();
+            UiPrefs {
+                theme: st.persisted_theme.clone(),
+                vertical_layout: st.vertical_layout,
+            }
+        };
+        save_ui_prefs(&self.user_dir, &prefs);
+        self.apply_current_theme();
+        self.show_toast(&format!("已切换主题：{name}"), ToastKind::Info);
+    }
+
+    fn toggle_traditional(&self) {
+        let mut cfg = self.host.default_config();
+        cfg.traditional_output = !cfg.traditional_output;
+        let enabled = cfg.traditional_output;
+        if let Err(e) = self.host.update_default_config(cfg) {
+            warn!("Failed to toggle traditional_output: {e}");
+            return;
+        }
+        {
+            let st = self.lock_state();
+            self.broadcast_state(&st);
+        }
+        self.refresh_active_candidates();
+        self.show_toast(
+            if enabled { "已切换：繁体输出" } else { "已切换：简体输出" },
+            ToastKind::Info,
+        );
+    }
+
+    fn toggle_vertical_layout(&self) {
+        let (vertical, prefs) = {
+            let mut st = self.lock_state();
+            st.vertical_layout = !st.vertical_layout;
+            let prefs = UiPrefs {
+                theme: st.persisted_theme.clone(),
+                vertical_layout: st.vertical_layout,
+            };
+            (st.vertical_layout, prefs)
+        };
+        save_ui_prefs(&self.user_dir, &prefs);
+        self.ui_tx.send(UiCommand::SetCandidateLayout {
+            vertical,
+            rotated: false,
+            upright: false,
+        });
+        self.show_toast(
+            if vertical { "候选窗：竖排" } else { "候选窗：横排" },
+            ToastKind::Info,
+        );
+    }
+
+    fn toggle_pack(&self, pack_index: usize) {
+        let packs = self.host.engine().list_packs();
+        let Some(pack) = packs.get(pack_index) else {
+            return;
+        };
+        let mut cfg = self.host.default_config();
+        let enabled = if let Some(pos) = cfg.enabled_packs.iter().position(|id| id == &pack.id) {
+            cfg.enabled_packs.remove(pos);
+            false
+        } else {
+            cfg.enabled_packs.push(pack.id.clone());
+            true
+        };
+        if let Err(e) = self.host.update_default_config(cfg) {
+            warn!("Failed to toggle dictionary pack '{}': {e}", pack.id);
+            self.show_toast(&format!("词库包切换失败: {e}"), ToastKind::Error);
+            return;
+        }
+        self.refresh_active_candidates();
+        self.show_toast(
+            &format!(
+                "{}词库包：{}",
+                if enabled { "已启用" } else { "已关闭" },
+                pack.name
+            ),
+            ToastKind::Info,
+        );
+    }
+
+    fn open_data_dir(&self) {
+        let _ = std::fs::create_dir_all(&self.user_dir);
+        self.ui_tx
+            .send(UiCommand::OpenPath(self.user_dir.to_string_lossy().into_owned()));
+    }
+
+    fn commit_pending_on_deactivate(&self, st: &mut CoordState) -> String {
+        if !Self::has_preedit(&st.last_snapshot) {
+            return String::new();
+        }
+        let sid = st.active_session_id;
+        let secure = st.input_blocked;
+        let committed = if secure {
+            String::new()
+        } else {
+            self.host
+                .process_key(sid, TigerKeyAction::Space, secure)
+                .and_then(|s| s.committed)
+                .unwrap_or_default()
+        };
+        let _ = self.host.reset_session(sid, false);
+        st.last_snapshot = None;
+        st.selected = 0;
+        st.hover = -1;
+        st.menu_candidate_target = None;
+        self.ui_tx.send(UiCommand::HideMenu);
+        self.ui_tx.send(UiCommand::HideCandidates);
+        committed
+    }
+
+    fn apply_input_block_state(&self, st: &mut CoordState, blocked: bool) {
+        if st.input_blocked == blocked {
+            return;
+        }
+        st.input_blocked = blocked;
+        if blocked {
+            let sid = st.active_session_id;
+            let _ = self.host.reset_session(sid, false);
+            st.last_snapshot = None;
+            st.selected = 0;
+            st.hover = -1;
+            st.menu_candidate_target = None;
+            self.ui_tx.send(UiCommand::HideMenu);
+            self.ui_tx.send(UiCommand::HideCandidates);
+        }
+        self.broadcast_state(st);
+    }
+}
+
+impl MessageHandler for TigerCoordinator {
+    fn handle_key_event(&self, data: &KeyEventData) -> BridgeKeyAction {
+        let mut st = self.lock_state();
+
+        let caps_now = (data.toggles & TOGGLE_CAPSLOCK) != 0;
+        if st.caps_lock != caps_now {
+            st.caps_lock = caps_now;
+            self.broadcast_state(&st);
+        }
+
+        // Password / secure-input / disabled contexts must always pass raw keys straight through.
+        if st.input_blocked {
+            return BridgeKeyAction::PassThrough;
+        }
+
+        // Handle Shift tap to toggle Chinese / English mode.
+        // Note: macOS (`wind_macos`) and Windows (`wind_tsf`) detect solitary Shift taps
+        // client-side and send ONLY `EVENT_KEY_UP` (no `EVENT_KEY_DOWN`).
+        if data.event_type == EVENT_KEY_UP {
+            let was_interrupted = st.shift_interrupted;
+            st.shift_down_pending = false;
+            st.shift_interrupted = false;
+            if matches!(data.key_code, keymap::VK_LSHIFT | keymap::VK_RSHIFT)
+                && !was_interrupted
+                && (data.modifiers & MOD_SHORTCUT) == 0
+            {
+                let committed = self.commit_pending_on_deactivate(&mut st);
+                st.chinese_mode = !st.chinese_mode;
+                self.broadcast_state(&st);
+                if !committed.is_empty() {
+                    return BridgeKeyAction::InsertText {
+                        text: committed,
+                        new_composition: None,
+                        mode_changed: true,
+                        chinese_mode: st.chinese_mode,
+                        has_new_composition: false,
+                    };
+                }
+                return BridgeKeyAction::StatusUpdate(self.build_status(&st));
+            }
+            return BridgeKeyAction::PassThrough;
+        }
+
+        if data.event_type != EVENT_KEY_DOWN {
+            return BridgeKeyAction::PassThrough;
+        }
+
+        if matches!(data.key_code, keymap::VK_LSHIFT | keymap::VK_RSHIFT) {
+            st.shift_down_pending = true;
+            st.shift_interrupted = (data.modifiers & MOD_SHORTCUT) != 0;
+            return BridgeKeyAction::PassThrough;
+        }
+        if st.shift_down_pending {
+            st.shift_interrupted = true;
+        }
+
+        if !st.chinese_mode {
+            return BridgeKeyAction::PassThrough;
+        }
+
+        let had_preedit = Self::has_preedit(&st.last_snapshot);
+        let mode = st
+            .last_snapshot
+            .as_ref()
+            .map_or(InputMode::Idle, |s| s.mode);
+
+        // Idle Backspace notifies engine for undo-commit / habit bookkeeping without consuming.
+        if !had_preedit && data.key_code == keymap::VK_BACK {
+            if st.has_recent_commit {
+                let sid = st.active_session_id;
+                let _ = self
+                    .host
+                    .process_key_fast(sid, TigerKeyAction::Backspace, st.input_blocked);
+                st.has_recent_commit = false;
+            }
+            return BridgeKeyAction::PassThrough;
+        }
+
+        // Feed preceding character from host tracker so post-digit smart punctuation
+        // (e.g. `3.14`, `12:30`) emits half-width `.` and `:` instead of `。` and `：`.
+        if !had_preedit
+            && data.prev_char != 0
+            && let Some(prev) = char::from_u32(u32::from(data.prev_char))
+        {
+            let mut buf = [0u8; 4];
+            let s = prev.encode_utf8(&mut buf);
+            let _ = self.host.sync_context(st.active_session_id, s);
+        }
+
+        match map_key_down(data, had_preedit, mode, st.selected) {
+            MappedKey::PassThrough => BridgeKeyAction::PassThrough,
+            MappedKey::ClearAndPassThrough => {
+                let sid = st.active_session_id;
+                let _ = self.host.reset_session(sid, false);
+                st.last_snapshot = None;
+                st.selected = 0;
+                st.hover = -1;
+                st.menu_candidate_target = None;
+                self.ui_tx.send(UiCommand::HideMenu);
+                self.ui_tx.send(UiCommand::HideCandidates);
+                BridgeKeyAction::ClearComposition
+            }
+            MappedKey::MoveHighlight(delta) => {
+                let (count, cur_page) = st
+                    .last_snapshot
+                    .as_ref()
+                    .map_or((0, 0), |s| (s.candidates.len(), s.page_index));
+                if count == 0 {
+                    return BridgeKeyAction::Consumed;
+                }
+                if delta > 0 {
+                    if st.selected + 1 < count {
+                        st.selected += 1;
+                        self.emit_candidates_ui(&st);
+                    } else {
+                        let sid = st.active_session_id;
+                        if let Some(snap) = self.host.process_key_fast(
+                            sid,
+                            TigerKeyAction::PageNext,
+                            st.input_blocked,
+                        ) && snap.page_index != cur_page
+                        {
+                            st.last_revision = snap.revision;
+                            st.last_snapshot = Some(snap);
+                            st.selected = 0;
+                            self.emit_candidates_ui(&st);
+                        }
+                    }
+                } else if st.selected > 0 {
+                    st.selected -= 1;
+                    self.emit_candidates_ui(&st);
+                } else {
+                    let sid = st.active_session_id;
+                    if let Some(snap) = self.host.process_key_fast(
+                        sid,
+                        TigerKeyAction::PagePrev,
+                        st.input_blocked,
+                    ) && snap.page_index != cur_page
+                    {
+                        let last_idx = snap.candidates.len().saturating_sub(1);
+                        st.last_revision = snap.revision;
+                        st.last_snapshot = Some(snap);
+                        st.selected = last_idx;
+                        self.emit_candidates_ui(&st);
+                    }
+                }
+                BridgeKeyAction::Consumed
+            }
+            MappedKey::Engine(action) => {
+                let sid = st.active_session_id;
+                let Some(snap) = self.host.process_key_fast(sid, action, st.input_blocked) else {
+                    return BridgeKeyAction::PassThrough;
+                };
+                self.apply_snapshot_to_bridge_action(&mut st, had_preedit, snap)
+            }
+        }
+    }
+
+    fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
+        let mut st = self.lock_state();
+        self.ensure_session_for_client(&mut st, data.client_token);
+        let blocked = data.disabled || (data.input_scope_mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
+        self.apply_input_block_state(&mut st, blocked);
+        if data.x != 0 || data.y != 0 {
+            st.caret_x = data.x;
+            st.caret_y = data.y;
+            if data.height > 0 {
+                st.caret_height = data.height;
+            }
+            st.caret_valid = true;
+        }
+        self.push_server.note_focus_gained(data.client_token);
+        #[cfg(windows)]
+        self.push_server.set_active_token(data.client_token);
+        self.broadcast_state(&st);
+        Some(self.build_status(&st))
+    }
+
+    fn handle_input_state_report(&self, _pid: u32, disabled: bool, _reason: u8, mask: u64) {
+        let mut st = self.lock_state();
+        let blocked = disabled || (mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
+        self.apply_input_block_state(&mut st, blocked);
+    }
+
+    fn handle_focus_lost(&self, client_token: u64, reason: FocusLostReason) {
+        if matches!(reason, FocusLostReason::CtxLost) {
+            return;
+        }
+        let mut st = self.lock_state();
+        if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
+            return;
+        }
+        let sid = st.active_session_id;
+        let _ = self.host.reset_session(sid, false);
+        st.last_snapshot = None;
+        st.selected = 0;
+        st.hover = -1;
+        st.menu_candidate_target = None;
+        self.ui_tx.send(UiCommand::HideMenu);
+        self.ui_tx.send(UiCommand::HideCandidates);
+    }
+
+    fn handle_ime_activated(&self, client_token: u64) -> Option<StatusUpdateData> {
+        let mut st = self.lock_state();
+        self.ensure_session_for_client(&mut st, client_token);
+        #[cfg(windows)]
+        self.push_server.set_active_token(client_token);
+        self.broadcast_state(&st);
+        Some(self.build_status(&st))
+    }
+
+    fn handle_ime_deactivated(&self, client_token: u64) {
+        let mut st = self.lock_state();
+        if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
+            return;
+        }
+        let sid = st.active_session_id;
+        let _ = self.host.reset_session(sid, false);
+        st.last_snapshot = None;
+        st.selected = 0;
+        st.hover = -1;
+        self.ui_tx.send(UiCommand::HideCandidates);
+    }
+
+    fn handle_mode_notify(&self, _flags: u32) {}
+
+    fn handle_toggle_mode(&self) -> (Option<StatusUpdateData>, String) {
+        let mut st = self.lock_state();
+        let committed = self.commit_pending_on_deactivate(&mut st);
+        st.chinese_mode = !st.chinese_mode;
+        let status = self.build_status(&st);
+        self.broadcast_state(&st);
+        (Some(status), committed)
+    }
+
+    fn handle_system_mode_switch(
+        &self,
+        chinese_mode: bool,
+        _source: ModeSwitchSource,
+        _ctrl_held: bool,
+    ) -> (Option<StatusUpdateData>, String) {
+        let mut st = self.lock_state();
+        let committed = if !chinese_mode {
+            self.commit_pending_on_deactivate(&mut st)
+        } else {
+            String::new()
+        };
+        st.chinese_mode = chinese_mode;
+        let status = self.build_status(&st);
+        self.broadcast_state(&st);
+        (Some(status), committed)
+    }
+
+    fn handle_menu_command(&self, command: &str) -> Option<StatusUpdateData> {
+        match command {
+            "toggle_mode" => return self.handle_toggle_mode().0,
+            "toggle_s2t" => self.toggle_traditional(),
+            "settings" => self.open_data_dir(),
+            "restart" => {
+                if let Some(tx) = &self.restart_tx {
+                    let _ = tx.send(());
+                }
+            }
+            _ => debug!("Unhandled menu command: {command}"),
+        }
+        let st = self.lock_state();
+        Some(self.build_status(&st))
+    }
+
+    fn handle_composition_terminated(&self) {
+        let mut st = self.lock_state();
+        let sid = st.active_session_id;
+        let _ = self.host.reset_session(sid, false);
+        st.last_snapshot = None;
+        st.selected = 0;
+        st.hover = -1;
+        self.ui_tx.send(UiCommand::HideCandidates);
+    }
+
+    fn handle_caret_update(&self, data: &CaretData) {
+        let mut st = self.lock_state();
+        st.caret_x = data.x;
+        st.caret_y = data.y;
+        if data.height > 0 {
+            st.caret_height = data.height;
+        }
+        st.caret_valid = true;
+        if Self::has_preedit(&st.last_snapshot) {
+            self.emit_candidates_ui(&st);
+        }
+    }
+
+    fn handle_focus_gained_caret(&self, data: &CaretData) {
+        let mut st = self.lock_state();
+        st.caret_x = data.x;
+        st.caret_y = data.y;
+        if data.height > 0 {
+            st.caret_height = data.height;
+        }
+        st.caret_valid = true;
+    }
+
+    fn handle_caret_pending(&self) {}
+
+    fn handle_caret_probe(&self, data: &CaretData) {
+        self.handle_caret_update(data);
+    }
+
+    fn handle_selection_changed(&self, _prev_char: u16) {}
+
+    fn handle_commit_request(&self, data: &CommitRequestData) -> Option<CommitResultData> {
+        let mut st = self.lock_state();
+        let sid = st.active_session_id;
+        let action = match data.trigger_key as u32 {
+            keymap::VK_RETURN => TigerKeyAction::Enter,
+            keymap::VK_ESCAPE => TigerKeyAction::Escape,
+            _ => {
+                if st.selected > 0 {
+                    TigerKeyAction::SelectCandidate {
+                        index: st.selected + 1,
+                    }
+                } else {
+                    TigerKeyAction::Space
+                }
+            }
+        };
+        let snap = self.host.process_key(sid, action, st.input_blocked)?;
+        let committed = snap.committed.clone().unwrap_or_default();
+        let new_comp = if !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty() {
+            Self::format_preedit(&snap)
+        } else {
+            String::new()
+        };
+        st.last_revision = snap.revision;
+        st.last_snapshot = Some(snap);
+        st.selected = 0;
+        st.hover = -1;
+        self.emit_candidates_ui(&st);
+        Some(CommitResultData {
+            barrier_seq: data.barrier_seq,
+            text: committed,
+            new_composition: new_comp,
+            mode_changed: false,
+            chinese_mode: st.chinese_mode,
+        })
+    }
+
+    fn handle_candidate_select(&self, page_local_index: i32) {
+        if page_local_index == -1 {
+            self.handle_candidate_scroll(120);
+            return;
+        }
+        if page_local_index == -2 {
+            self.handle_candidate_scroll(-120);
+            return;
+        }
+        if page_local_index < 0 {
+            return;
+        }
+        let mut st = self.lock_state();
+        let sid = st.active_session_id;
+        let idx_1based = (page_local_index as usize) + 1;
+        let Some(snap) = self.host.process_key(
+            sid,
+            TigerKeyAction::SelectCandidate { index: idx_1based },
+            st.input_blocked,
+        ) else {
+            return;
+        };
+        let committed = snap.committed.clone().unwrap_or_default();
+        let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
+        let new_comp = has_new.then(|| Self::format_preedit(&snap));
+        st.last_revision = snap.revision;
+        st.last_snapshot = Some(snap);
+        st.selected = 0;
+        st.hover = -1;
+        if !committed.is_empty() {
+            st.has_recent_commit = true;
+            let frame = encode_commit_text(
+                &committed,
+                new_comp.as_deref(),
+                false,
+                st.chinese_mode,
+                has_new,
+            );
+            self.push_server.push_commit_to_active(&frame);
+        }
+        self.emit_candidates_ui(&st);
+    }
+
+    fn handle_candidate_scroll(&self, delta: i32) {
+        let mut st = self.lock_state();
+        if !Self::has_preedit(&st.last_snapshot) {
+            return;
+        }
+        let sid = st.active_session_id;
+        let action = if delta > 0 {
+            TigerKeyAction::PagePrev
+        } else {
+            TigerKeyAction::PageNext
+        };
+        if let Some(snap) = self.host.process_key_fast(sid, action, st.input_blocked) {
+            st.last_revision = snap.revision;
+            st.last_snapshot = Some(snap);
+            st.selected = 0;
+            self.emit_candidates_ui(&st);
+        }
+    }
+
+    fn handle_candidate_hover(&self, page_local_index: i32) {
+        let mapped = match page_local_index {
+            -1 => HOVER_PAGE_PREV,
+            -2 => HOVER_PAGE_NEXT,
+            i if i == i32::MIN || i < 0 => -1,
+            i => i,
+        };
+        let mut st = self.lock_state();
+        if st.hover == mapped || !Self::has_preedit(&st.last_snapshot) {
+            return;
+        }
+        st.hover = mapped;
+        self.emit_candidates_ui(&st);
+    }
+
+    fn handle_ext(&self, kind: &str, body: &[u8]) {
+        match kind {
+            "menu.open" => {
+                #[derive(Deserialize)]
+                struct MenuOpenReq {
+                    target: i32,
+                    x: i32,
+                    y: i32,
+                    #[serde(default)]
+                    work: Option<[i32; 4]>,
+                }
+                let Ok(req) = serde_json::from_slice::<MenuOpenReq>(body) else {
+                    return;
+                };
+                if let Some([left, top, right, bottom]) = req.work {
+                    self.ui_tx.send(UiCommand::SetWorkArea {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    });
+                }
+                if req.target >= 0 {
+                    let mut st = self.lock_state();
+                    let label = st
+                        .last_snapshot
+                        .as_ref()
+                        .and_then(|s| s.candidates.get(req.target as usize))
+                        .map(|c| format!("忘记「{}」习惯", c.text))
+                        .unwrap_or_else(|| "忘记此词习惯".into());
+                    st.menu_candidate_target = Some(req.target as usize);
+                    drop(st);
+                    self.ui_tx.send(UiCommand::ShowCandidateMenu {
+                        items: vec![MenuItemSpec::leaf(
+                            label,
+                            MenuKind::Op(CandidateOp::Delete),
+                            true,
+                            false,
+                        )],
+                        anchor: MenuAnchor::at_point(req.x, req.y),
+                    });
+                }
+            }
+            "menu.dismiss" => {
+                let mut st = self.lock_state();
+                st.menu_candidate_target = None;
+                self.ui_tx.send(UiCommand::HideMenu);
+            }
+            _ => debug!("Unhandled ext message kind={kind}"),
+        }
+    }
+
+    fn handle_menu_pointer(&self, event: u32, button: u32, x: i32, y: i32) {
+        let ev = match event {
+            menu_pointer::MENU_POINTER_MOTION => MenuPointerEvent::Move,
+            menu_pointer::MENU_POINTER_PRESS => match button {
+                1 => MenuPointerEvent::LeftPress,
+                3 => MenuPointerEvent::RightPress,
+                _ => MenuPointerEvent::OtherPress,
+            },
+            _ => return,
+        };
+        self.ui_tx.send(UiCommand::MenuPointer { event: ev, x, y });
+    }
+
+    fn query_menu_encoded(&self, _simplified: bool) -> Vec<u8> {
+        let st = self.lock_state();
+        let traditional = self.host.default_config().traditional_output;
+        let chinese_mode = st.chinese_mode;
+        let vertical = st.vertical_layout;
+        let current_theme = st.theme_name.clone();
+        drop(st);
+
+        let mut items = vec![
+            MenuNode {
+                id: MENU_ID_TOGGLE_MODE,
+                separator: false,
+                checked: chinese_mode,
+                disabled: false,
+                label: if chinese_mode {
+                    "中/英切换 (当前：虎码中英混输)".into()
+                } else {
+                    "中/英切换 (当前：纯英文)".into()
+                },
+                children: Vec::new(),
+            },
+            MenuNode {
+                id: MENU_ID_TOGGLE_TRADITIONAL,
+                separator: false,
+                checked: traditional,
+                disabled: false,
+                label: "繁体输出".into(),
+                children: Vec::new(),
+            },
+            MenuNode {
+                id: MENU_ID_TOGGLE_VERTICAL,
+                separator: false,
+                checked: vertical,
+                disabled: false,
+                label: "竖排候选窗".into(),
+                children: Vec::new(),
+            },
+        ];
+
+        {
+            let theme_children = BUILTIN_THEMES
+                .iter()
+                .enumerate()
+                .map(|(idx, (id, label))| MenuNode {
+                    id: MENU_ID_THEME_BASE + idx as i32,
+                    separator: false,
+                    checked: *id == current_theme,
+                    disabled: false,
+                    label: (*label).to_string(),
+                    children: Vec::new(),
+                })
+                .collect();
+            items.push(MenuNode {
+                id: 0,
+                separator: true,
+                checked: false,
+                disabled: false,
+                label: String::new(),
+                children: Vec::new(),
+            });
+            items.push(MenuNode {
+                id: 0,
+                separator: false,
+                checked: false,
+                disabled: false,
+                label: "候选窗主题".into(),
+                children: theme_children,
+            });
+
+            let packs = self.host.engine().list_packs();
+            if !packs.is_empty() {
+                let pack_children = packs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| MenuNode {
+                        id: MENU_ID_PACK_BASE + idx as i32,
+                        separator: false,
+                        checked: p.enabled,
+                        disabled: false,
+                        label: format!("{} ({} 英 / {} 词)", p.name, p.en_word_count, p.zh_phrase_count),
+                        children: Vec::new(),
+                    })
+                    .collect();
+                items.push(MenuNode {
+                    id: 0,
+                    separator: false,
+                    checked: false,
+                    disabled: false,
+                    label: "扩展词库包".into(),
+                    children: pack_children,
+                });
+            }
+        }
+
+        items.push(MenuNode {
+            id: 0,
+            separator: true,
+            checked: false,
+            disabled: false,
+            label: String::new(),
+            children: Vec::new(),
+        });
+        items.push(MenuNode {
+            id: MENU_ID_RELOAD_ENGINE,
+            separator: false,
+            checked: false,
+            disabled: false,
+            label: "重新加载词库与模型".into(),
+            children: Vec::new(),
+        });
+        items.push(MenuNode {
+            id: MENU_ID_OPEN_DATA_DIR,
+            separator: false,
+            checked: false,
+            disabled: false,
+            label: "打开配置与数据目录".into(),
+            children: Vec::new(),
+        });
+        items.push(MenuNode {
+            id: MENU_ID_RESTART,
+            separator: false,
+            checked: false,
+            disabled: false,
+            label: "重启服务".into(),
+            children: Vec::new(),
+        });
+
+        encode_menu_show(&items)
+    }
+
+    fn handle_menu_action_id(&self, id: i32) {
+        match id {
+            MENU_ID_TOGGLE_MODE => {
+                let _ = self.handle_toggle_mode();
+            }
+            MENU_ID_TOGGLE_TRADITIONAL => self.toggle_traditional(),
+            MENU_ID_TOGGLE_VERTICAL => self.toggle_vertical_layout(),
+            MENU_ID_RELOAD_ENGINE => match self.host.reload_engine() {
+                Ok(stats) => {
+                    self.refresh_active_candidates();
+                    self.show_toast(
+                        &format!(
+                            "已重载词库 ({} 字 / 5g={} / nn={})",
+                            stats.tiger_char_count, stats.has_fivegram, stats.has_neural
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Err(e) => {
+                    self.show_toast(&format!("重载失败: {e}"), ToastKind::Error);
+                }
+            },
+            MENU_ID_OPEN_DATA_DIR => self.open_data_dir(),
+            MENU_ID_RESTART => {
+                if let Some(tx) = &self.restart_tx {
+                    let _ = tx.send(());
+                }
+            }
+            t if t >= MENU_ID_THEME_BASE
+                && ((t - MENU_ID_THEME_BASE) as usize) < BUILTIN_THEMES.len() =>
+            {
+                let (name, _) = BUILTIN_THEMES[(t - MENU_ID_THEME_BASE) as usize];
+                self.switch_theme(name);
+            }
+            p if p >= MENU_ID_PACK_BASE => {
+                self.toggle_pack((p - MENU_ID_PACK_BASE) as usize);
+            }
+            _ => debug!("Unknown menu action id: {id}"),
+        }
+    }
+
+    fn get_current_mode(
+        &self,
+        _client_token: u64,
+        _window_class: &str,
+        _window_title: &str,
+    ) -> (bool, bool, bool) {
+        let st = self.lock_state();
+        (st.chinese_mode, false, st.chinese_mode)
+    }
+}
+
+fn clean_comment(raw: &str) -> String {
+    raw.replace('⚡', "").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use tiger_core::{Engine, ModelSelection};
+    use wind_bridge::push::PushConfig;
+
+    const VK_J: u32 = keymap::VK_A + (b'J' - b'A') as u32;
+    const VK_X: u32 = keymap::VK_A + (b'X' - b'A') as u32;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_coordinator() -> (Arc<TigerCoordinator>, mpsc::Receiver<UiCommand>, TempDirGuard) {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../data");
+        let engine = Arc::new(
+            Engine::load_from_dir_with_options(
+                &data_dir,
+                None,
+                ModelSelection::Disabled,
+                &[],
+                ModelSelection::Disabled,
+                &[],
+            )
+            .expect("load core.tigerdict from repo data/"),
+        );
+        let host = Arc::new(AsyncEngineHost::new(engine));
+        let push = Arc::new(PushServer::new(PushConfig {
+            suffix: "_test".into(),
+            write_timeout_ms: 1000,
+        }));
+        let (tx, rx) = mpsc::channel();
+        let ui = UiSender::new(tx, None);
+        let test_dir = std::env::temp_dir().join(format!(
+            "tiger_wind_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let guard = TempDirGuard(test_dir.clone());
+        let coord = TigerCoordinator::new(
+            host,
+            push,
+            ui,
+            test_dir,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        // Drain startup layout commands.
+        while rx.try_recv().is_ok() {}
+        (coord, rx, guard)
+    }
+
+    fn key_down(vk: u32) -> KeyEventData {
+        KeyEventData {
+            key_code: vk,
+            scan_code: 0,
+            modifiers: 0,
+            event_type: EVENT_KEY_DOWN,
+            toggles: 0,
+            event_seq: 1,
+            prev_char: 0,
+            seq_char: 0,
+        }
+    }
+
+    #[test]
+    fn typing_emits_composition_and_candidates_then_space_commits() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        let act1 = coord.handle_key_event(&key_down(VK_J));
+        assert!(matches!(act1, BridgeKeyAction::UpdateComposition { .. }));
+
+        let act2 = coord.handle_key_event(&key_down(VK_X));
+        assert!(matches!(act2, BridgeKeyAction::UpdateComposition { .. }));
+
+        // Drain emitted UpdateCandidates commands and check latest top-1 ("你" for "jx").
+        let mut last_top1 = String::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates { candidates, .. } = cmd {
+                assert!(!candidates.is_empty());
+                last_top1 = candidates[0].text.clone();
+            }
+        }
+        assert_eq!(last_top1, "你", "expected 'jx' to decode to '你'");
+
+        // Space commits top candidate ("你") and hides panel.
+        let commit = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(matches!(
+            commit,
+            BridgeKeyAction::InsertText { ref text, .. } if text == "你"
+        ));
+        let mut saw_hide = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::HideCandidates) {
+                saw_hide = true;
+            }
+        }
+        assert!(saw_hide, "expected HideCandidates after commit");
+    }
+
+    #[test]
+    fn toggle_mode_switches_to_english_passthrough() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let (status, _) = coord.handle_toggle_mode();
+        assert!(!status.unwrap().chinese_mode);
+        let act = coord.handle_key_event(&key_down(keymap::VK_A));
+        assert!(matches!(act, BridgeKeyAction::PassThrough));
+    }
+
+    #[test]
+    fn shift_tap_key_up_only_toggles_chinese_mode() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        // macOS/Windows send ONLY EVENT_KEY_UP for solitary Shift taps.
+        let shift_up = KeyEventData {
+            key_code: keymap::VK_LSHIFT,
+            scan_code: 0,
+            modifiers: 0,
+            event_type: EVENT_KEY_UP,
+            toggles: 0,
+            event_seq: 1,
+            prev_char: 0,
+            seq_char: 0,
+        };
+        let resp = coord.handle_key_event(&shift_up);
+        assert!(matches!(resp, BridgeKeyAction::StatusUpdate(ref s) if !s.chinese_mode));
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_A)),
+            BridgeKeyAction::PassThrough
+        ));
+        // Second Shift-tap returns to Chinese mode.
+        let resp2 = coord.handle_key_event(&shift_up);
+        assert!(matches!(resp2, BridgeKeyAction::StatusUpdate(ref s) if s.chinese_mode));
+    }
+
+    #[test]
+    fn password_field_blocks_interception_and_clears_preedit() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        coord.handle_input_state_report(1, false, 0, INPUT_SCOPE_PASSWORD_BIT);
+        assert!(matches!(
+            coord.handle_key_event(&key_down(VK_X)),
+            BridgeKeyAction::PassThrough
+        ));
+        // Leaving password field restores normal Tiger decoding.
+        coord.handle_input_state_report(1, false, 0, 0);
+        assert!(matches!(
+            coord.handle_key_event(&key_down(VK_J)),
+            BridgeKeyAction::UpdateComposition { .. }
+        ));
+    }
+
+    #[test]
+    fn host_shortcut_during_preedit_clears_composition() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let mut cmd_v = key_down(keymap::VK_A + (b'V' - b'A') as u32);
+        cmd_v.modifiers = MOD_SHORTCUT;
+        assert!(matches!(
+            coord.handle_key_event(&cmd_v),
+            BridgeKeyAction::ClearComposition
+        ));
+    }
+
+    #[test]
+    fn escape_clears_preedit_and_hides_candidates() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        while rx.try_recv().is_ok() {}
+        let esc = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        assert!(matches!(esc, BridgeKeyAction::ClearComposition));
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::HideCandidates)));
+    }
+
+    #[test]
+    fn ui_prefs_persist_across_restart() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let dir = coord.user_dir.clone();
+
+        // Switch to "jade" (index 2 in BUILTIN_THEMES) and enable vertical layout.
+        coord.handle_menu_action_id(MENU_ID_THEME_BASE + 2);
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_VERTICAL);
+
+        let loaded = load_ui_prefs(&dir);
+        assert_eq!(loaded.theme, "jade");
+        assert!(loaded.vertical_layout);
+    }
+
+    #[test]
+    fn pack_toggle_updates_enabled_packs() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let packs = coord.host.engine().list_packs();
+        if packs.is_empty() {
+            return;
+        }
+        let first_id = packs[0].id.clone();
+        let was_enabled = packs[0].enabled;
+        coord.handle_menu_action_id(MENU_ID_PACK_BASE);
+        let after_enable = coord.host.engine().enabled_packs();
+        assert_eq!(after_enable.contains(&first_id), !was_enabled);
+
+        coord.handle_menu_action_id(MENU_ID_PACK_BASE);
+        let after_restore = coord.host.engine().enabled_packs();
+        assert_eq!(after_restore.contains(&first_id), was_enabled);
+    }
+}
