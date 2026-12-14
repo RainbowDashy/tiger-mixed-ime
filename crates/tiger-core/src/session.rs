@@ -46,6 +46,55 @@ fn extend_undo(dst: &mut CommitUndoOps, src: &mut CommitUndoOps) {
     dst.bigram_ops.append(&mut src.bigram_ops);
     dst.entity_ops.append(&mut src.entity_ops);
     dst.neg_feedback_ops.append(&mut src.neg_feedback_ops);
+    dst.draft_ops.append(&mut src.draft_ops);
+}
+
+fn fill_canonical_2code(spans: &[SpanDebug], canon: &mut String, surface: &mut String) -> Option<bool> {
+    if !(2..=6).contains(&spans.len()) {
+        return None;
+    }
+    canon.clear();
+    surface.clear();
+    let mut had_long_code = false;
+    let mut has_content_cjk = false;
+    for sp in spans {
+        if !is_cjk_tiger_span_kind(sp.kind) {
+            return None;
+        }
+        let mut chars = sp.surface.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        if !is_cjk_char(ch) {
+            return None;
+        }
+        let raw_bytes = sp.raw_code.as_bytes();
+        if raw_bytes.len() < 2 || !raw_bytes.iter().all(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        let b0 = raw_bytes[0].to_ascii_lowercase();
+        let b1 = raw_bytes[1].to_ascii_lowercase();
+        if ch == '您' && b0 == b'j' && b1 == b'x' {
+            return None;
+        }
+        canon.push(b0 as char);
+        canon.push(b1 as char);
+        surface.push(ch);
+        if raw_bytes.len() >= 3 {
+            had_long_code = true;
+        }
+        if !tiger_store::is_function_cjk_char(ch) {
+            has_content_cjk = true;
+        }
+    }
+    has_content_cjk.then_some(had_long_code)
+}
+
+fn extract_canonical_2code(spans: &[SpanDebug]) -> Option<(String, String, bool)> {
+    let mut canon = String::with_capacity(spans.len() * 2);
+    let mut surface = String::with_capacity(spans.len() * 3);
+    let had_long_code = fill_canonical_2code(spans, &mut canon, &mut surface)?;
+    Some((canon, surface, had_long_code))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1356,7 +1405,8 @@ impl Session {
 
             if !records.is_empty() {
                 let (mut promoted_entity, mut recorded_paired) = (None::<(String, String)>, None::<(String, String, String)>);
-                let mut record_diverging_slice = |div_raw: String, rej_text: String, pref_text: String, c_hi: usize| {
+                let mut handled_drafts: Vec<(String, String)> = Vec::new();
+                let mut record_diverging_slice = |div_raw: String, rej_text: String, pref_text: String, c_lo: usize, c_hi: usize| {
                     let mut slice_ops = CommitUndoOps::default();
                     if !recorded_paired.as_ref().is_some_and(|(r, rej, pref)| r == &div_raw && rej == &rej_text && pref == &pref_text) {
                         if let Some(nf_op) = engine.store.record_paired_correction_with_half_life_ticks(&div_raw, &rej_text, &pref_text, half_life_ticks) {
@@ -1367,7 +1417,18 @@ impl Session {
                     if promoted_entity.as_ref().is_none_or(|(r, p)| r != &div_raw || p != &pref_text) {
                         if let Some(eop) = engine.store.record_personal_entity_with_half_life_ticks(&div_raw, &pref_text, Some(override_total_jump), half_life_ticks) {
                             slice_ops.entity_ops.push(eop);
-                            promoted_entity = Some((div_raw, pref_text));
+                            promoted_entity = Some((div_raw.clone(), pref_text.clone()));
+                        }
+                    }
+                    if c_lo < c_hi && c_hi <= chosen.spans.len() {
+                        if let Some((canon_2code, surf, _)) = extract_canonical_2code(&chosen.spans[c_lo..c_hi]) {
+                            if canon_2code != div_raw && surf == pref_text && !handled_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf) {
+                                let mut d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_2code, &surf, Some(override_total_jump), half_life_ticks);
+                                if !d_ops.is_empty() {
+                                    extend_undo(&mut slice_ops, &mut d_ops);
+                                    handled_drafts.push((canon_2code, surf));
+                                }
+                            }
                         }
                     }
                     if !slice_ops.is_empty() {
@@ -1377,20 +1438,66 @@ impl Session {
                 };
 
                 if cand_idx > 0 {
-                    if let Some((div_raw, rej_text, pref_text, c_hi)) = minimal_diverging_slice(
+                    if let Some((div_raw, rej_text, pref_text, c_lo, c_hi)) = minimal_diverging_slice(
                         &chosen.spans, top1_spans, |sp| sp.raw_code.chars().count(), |tsp| (tsp.raw_code.chars().count(), tsp.surface.as_str()), false, self.config.pangu_spacing,
                     ) {
-                        record_diverging_slice(div_raw, rej_text, pref_text, c_hi);
+                        record_diverging_slice(div_raw, rej_text, pref_text, c_lo, c_hi);
                     }
                 }
                 if let Some(pending) = matched_pending {
-                    let (div_raw, rej_text, pref_text, c_hi) = minimal_diverging_slice(
+                    let (div_raw, rej_text, pref_text, c_lo, c_hi) = minimal_diverging_slice(
                         &chosen.spans, &pending.tail_spans,
                         |sp| normalize_raw_keys(&sp.raw_code).chars().count(),
                         |(rc, surf, _)| (normalize_raw_keys(rc).chars().count(), surf.as_str()),
                         true, self.config.pangu_spacing,
-                    ).unwrap_or_else(|| (pending.tail_raw_keys.clone(), pending.tail_text.clone(), chosen_simplified_text.clone(), chosen.spans.len()));
-                    record_diverging_slice(div_raw, rej_text, pref_text, c_hi);
+                    ).unwrap_or_else(|| (pending.tail_raw_keys.clone(), pending.tail_text.clone(), chosen_simplified_text.clone(), 0, chosen.spans.len()));
+                    record_diverging_slice(div_raw, rej_text, pref_text, c_lo, c_hi);
+                }
+
+                // Promote any active draft phrase confirmed in this commit (works for both 2222 recall and repeated 3322).
+                if engine.store.has_any_draft_phrases() && chosen.spans.len() >= 2 {
+                    let max_w = chosen.spans.len().min(6);
+                    let mut canon_buf = String::with_capacity(12);
+                    let mut surf_buf = String::with_capacity(18);
+                    for wlen in (2..=max_w).rev() {
+                        for start in 0..=(chosen.spans.len() - wlen) {
+                            let end = start + wlen;
+                            if fill_canonical_2code(&chosen.spans[start..end], &mut canon_buf, &mut surf_buf).is_some()
+                                && !handled_drafts.iter().any(|(c, s)| c == &canon_buf && s == &surf_buf)
+                                && engine.store.has_active_draft_phrase(&canon_buf, &surf_buf)
+                            {
+                                let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_buf, &surf_buf, None, half_life_ticks);
+                                if !d_ops.is_empty() {
+                                    let slice_end = span_to_slice_idx[..end.min(span_to_slice_idx.len())].iter().rev().find_map(|&opt| opt.map(|i| i + 1)).unwrap_or(total_slices);
+                                    scoped_slice_undo.push((slice_end, d_ops));
+                                    handled_drafts.push((canon_buf.clone(), surf_buf.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Stage a new 2-code re-indexed draft phrase when committing a standalone 2..=6-char OOV entity
+                // disambiguated with at least one 3/4-code (e.g. 3322 `mzktccqnsw` -> 2222 `mztcqnsw`).
+                if let Some((canon_2code, surf, had_long_code)) = extract_canonical_2code(&chosen.spans) {
+                    if had_long_code
+                        && !handled_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf)
+                    {
+                        let surf_chars: Vec<char> = surf.chars().collect();
+                        let boundary_is_function = surf_chars.first().is_some_and(|&c| tiger_store::is_function_cjk_char(c))
+                            || surf_chars.last().is_some_and(|&c| tiger_store::is_function_cjk_char(c));
+                        let has_oov_transition = chosen.spans[1..].iter().any(|sp| sp.lm_score < -6.5);
+                        let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+                        if !boundary_is_function
+                            && has_oov_transition
+                            && !engine.lm.is_partitionable_known_phrase(&surf_chars, Some(&pack_overlay))
+                        {
+                            let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_2code, &surf, None, half_life_ticks);
+                            if !d_ops.is_empty() {
+                                scoped_slice_undo.push((total_slices, d_ops));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1781,7 +1888,7 @@ fn crosses_modality_or_case(cur_kind: SpanKind, cur_surface: &str, other_kind: S
 fn minimal_diverging_slice<'a, T>(
     chosen_spans: &[SpanDebug], other_items: &'a [T], chosen_key_len: impl Fn(&SpanDebug) -> usize,
     other_extract: impl Fn(&'a T) -> (usize, &'a str), require_full_other: bool, pangu_spacing: bool,
-) -> Option<(String, String, String, usize)> {
+) -> Option<(String, String, String, usize, usize)> {
     let (mut chosen_iv, mut c_end) = (Vec::with_capacity(chosen_spans.len()), 0usize);
     for sp in chosen_spans {
         let len = chosen_key_len(sp);
@@ -1827,7 +1934,7 @@ fn minimal_diverging_slice<'a, T>(
         append_with_pangu(&mut rej_text, osurf, pangu_spacing);
     }
     (!div_raw.is_empty() && !rej_text.is_empty() && !pref_text.is_empty() && rej_text != pref_text)
-        .then_some((div_raw, rej_text, pref_text, c_hi))
+        .then_some((div_raw, rej_text, pref_text, c_lo, c_hi))
 }
 
 #[cfg(test)]

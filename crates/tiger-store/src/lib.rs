@@ -25,12 +25,16 @@ pub use companion::CompanionAssets;
 use companion::{expand_macros_now, is_cjk_char};
 
 pub const DEFAULT_HABIT_HALF_LIFE_TICKS: u64 = 10_000;
+pub const DEFAULT_DRAFT_TTL_SECS: u64 = 86_400;
 pub(crate) const MIN_SPAN_DELTA: f64 = -4.5;
 pub(crate) const MAX_SPAN_DELTA: f64 = 6.0;
 pub(crate) const MAX_MODALITY_GLOBAL_DELTA: f64 = 0.90;
 pub(crate) const MAX_BIGRAM_BONUS: f64 = 1.4;
 pub(crate) const MAX_ENTITY_WEIGHT: f64 = 6.5;
 pub(crate) const STANDARD_ENTITY_DELTA_NATS: f64 = 1.80;
+pub(crate) const DRAFT_ENTITY_WEIGHT_NATS: f64 = 1.80;
+pub(crate) const DRAFT_PROMOTION_HITS: u32 = 2;
+const MAX_DRAFT_PHRASES: usize = 256;
 pub(crate) const BIGRAM_HIT_DELTA_NATS: f64 = 0.25;
 pub(crate) const STALE_SYNC_GUARD_SECS: u64 = 86_400 * 30;
 
@@ -131,18 +135,32 @@ pub struct RevertNegFeedbackOp {
     pub count_delta: u32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevertDraftOp {
+    pub raw_code: String,
+    pub surface: String,
+    pub prev_hits: u32,
+    pub prev_updated_at: u64,
+    pub prev_pending_jump: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommitUndoOps {
     pub habit_ops: Vec<RevertSpanOp>,
     pub bigram_ops: Vec<RevertBigramOp>,
     pub entity_ops: Vec<RevertEntityOp>,
     pub neg_feedback_ops: Vec<RevertNegFeedbackOp>,
+    pub draft_ops: Vec<RevertDraftOp>,
 }
 
 impl CommitUndoOps {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.habit_ops.is_empty() && self.bigram_ops.is_empty() && self.entity_ops.is_empty() && self.neg_feedback_ops.is_empty()
+        self.habit_ops.is_empty()
+            && self.bigram_ops.is_empty()
+            && self.entity_ops.is_empty()
+            && self.neg_feedback_ops.is_empty()
+            && self.draft_ops.is_empty()
     }
 }
 
@@ -152,7 +170,7 @@ pub struct SmartPunctuator {
     pub single_quote_open: bool,
 }
 
-fn is_function_cjk_char(c: char) -> bool {
+pub fn is_function_cjk_char(c: char) -> bool {
     matches!(
         c,
         '的' | '了' | '是' | '在' | '我' | '你' | '他' | '她' | '它' | '这' | '那' | '就'
@@ -320,6 +338,13 @@ pub(crate) struct PersonalEntitySlot {
     pub confirmations: u32,
     pub last_tick: u64,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DraftPhraseSlot {
+    pub hits: u32,
+    pub updated_at: u64,
+    pub pending_jump: f64,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -491,6 +516,7 @@ pub(crate) struct HotCache {
     pub bigrams: HashMap<(char, char), BigramSlot>,
     pub negative_feedback: HashMap<String, HashMap<(String, String), NegFeedbackSlot>>,
     pub personal_entities: HashMap<String, HashMap<String, PersonalEntitySlot>>,
+    pub draft_phrases: HashMap<String, HashMap<String, DraftPhraseSlot>>,
     pub cleared_before_epoch: u64,
     pub phrases: Vec<CustomPhraseEntry>,
     pub inline_by_code: HashMap<String, Vec<CustomPhraseEntry>>,
@@ -629,6 +655,107 @@ impl HotCache {
         out
     }
 
+    #[inline]
+    pub(crate) fn has_active_draft(&self, raw_code: &str, surface: &str, now: u64) -> bool {
+        self.draft_phrases
+            .get(raw_code)
+            .and_then(|m| m.get(surface))
+            .is_some_and(|s| s.hits > 0 && now.saturating_sub(s.updated_at) <= DEFAULT_DRAFT_TTL_SECS)
+    }
+
+    #[inline]
+    pub(crate) fn lookup_draft_phrases(&self, raw_code: &str, now: u64) -> Vec<(String, f64, u32)> {
+        let Some(by_surf) = self.draft_phrases.get(raw_code) else { return Vec::new() };
+        let perm = self.personal_entities.get(raw_code);
+        let mut out: Vec<_> = by_surf
+            .iter()
+            .filter(|(surf, s)| {
+                s.hits > 0
+                    && now.saturating_sub(s.updated_at) <= DEFAULT_DRAFT_TTL_SECS
+                    && !perm.is_some_and(|pm| pm.get(surf.as_str()).is_some_and(|p| p.confirmations > 0 && p.weight > 0.0))
+            })
+            .map(|(surf, s)| (surf.clone(), DRAFT_ENTITY_WEIGHT_NATS, s.hits))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    fn remove_draft_phrase(&mut self, raw_code: &str, surface: &str) {
+        if let Some(by_surf) = self.draft_phrases.get_mut(raw_code) {
+            by_surf.remove(surface);
+            if by_surf.is_empty() { self.draft_phrases.remove(raw_code); }
+        }
+    }
+
+    fn prune_draft_phrases(&mut self, now: u64) {
+        self.draft_phrases.retain(|_, by_surf| {
+            by_surf.retain(|_, s| s.hits > 0 && now.saturating_sub(s.updated_at) <= DEFAULT_DRAFT_TTL_SECS);
+            !by_surf.is_empty()
+        });
+        let total: usize = self.draft_phrases.values().map(HashMap::len).sum();
+        if total > MAX_DRAFT_PHRASES {
+            let mut entries: Vec<(u64, String, String)> = Vec::with_capacity(total);
+            for (rc, by_surf) in &self.draft_phrases {
+                for (surf, s) in by_surf {
+                    entries.push((s.updated_at, rc.clone(), surf.clone()));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            for (_, rc, surf) in entries.into_iter().take(total - MAX_DRAFT_PHRASES) {
+                self.remove_draft_phrase(&rc, &surf);
+            }
+        }
+    }
+
+    pub(crate) fn apply_draft_or_promote(
+        &mut self,
+        rc: &str,
+        surf: &str,
+        jump_nats: Option<f64>,
+        tick: u64,
+        ts: u64,
+        hl: u64,
+    ) -> Option<(CommitUndoOps, SqliteBatchMutations)> {
+        if !is_valid_personal_entity(rc, surf) {
+            return None;
+        }
+        if self.get_personal_entity(rc, surf).is_some_and(|s| s.confirmations > 0 && s.weight > 0.0) {
+            self.remove_draft_phrase(rc, surf);
+            return None;
+        }
+        let prev = self.draft_phrases.get(rc).and_then(|m| m.get(surf)).copied();
+        let active_prev = prev.filter(|s| s.hits > 0 && ts.saturating_sub(s.updated_at) <= DEFAULT_DRAFT_TTL_SECS);
+        let (prev_hits, prev_updated_at, prev_pending_jump) =
+            active_prev.map_or((0, 0, 0.0), |s| (s.hits, s.updated_at, s.pending_jump));
+        let incoming_jump = jump_nats.filter(|g| g.is_finite() && *g > 0.0).unwrap_or(0.0);
+        let combined_jump = prev_pending_jump.max(incoming_jump);
+        let new_hits = prev_hits.saturating_add(1);
+        let mut undo = CommitUndoOps::default();
+        let mut mutations = SqliteBatchMutations::default();
+        undo.draft_ops.push(RevertDraftOp {
+            raw_code: rc.to_string(),
+            surface: surf.to_string(),
+            prev_hits,
+            prev_updated_at,
+            prev_pending_jump,
+        });
+        if new_hits >= DRAFT_PROMOTION_HITS {
+            self.remove_draft_phrase(rc, surf);
+            let promote_jump = (combined_jump > 0.0).then_some(combined_jump);
+            if let Some((eop, slot)) = self.apply_personal_entity(rc, surf, promote_jump, tick, ts, hl) {
+                undo.entity_ops.push(eop);
+                mutations.entities.push(RowMutation::Upsert((rc.to_string(), surf.to_string()), slot));
+            }
+        } else {
+            self.draft_phrases
+                .entry(rc.to_string())
+                .or_default()
+                .insert(surf.to_string(), DraftPhraseSlot { hits: new_hits, updated_at: ts, pending_jump: combined_jump });
+            self.prune_draft_phrases(ts);
+        }
+        Some((undo, mutations))
+    }
+
     fn apply_commit_plan(&mut self, plan: PlannedCommit, tick: u64, ts: u64, hl: u64) -> (CommitUndoOps, SqliteBatchMutations) {
         let (mut undo, mut mutations) = (CommitUndoOps::default(), SqliteBatchMutations::default());
         for op in plan.habit_ops {
@@ -736,6 +863,21 @@ impl HotCache {
                 mutations.neg_feedback.push(RowMutation::Upsert((rc, rej, pref), slot));
             }
         }
+
+        for d in ops.draft_ops.iter().rev() {
+            if d.prev_hits == 0 {
+                self.remove_draft_phrase(&d.raw_code, &d.surface);
+            } else {
+                self.draft_phrases
+                    .entry(d.raw_code.clone())
+                    .or_default()
+                    .insert(d.surface.clone(), DraftPhraseSlot {
+                        hits: d.prev_hits,
+                        updated_at: d.prev_updated_at,
+                        pending_jump: d.prev_pending_jump,
+                    });
+            }
+        }
         mutations
     }
 
@@ -800,6 +942,15 @@ impl HotCache {
             !by_pair.is_empty()
         });
         deleted += forget_code_surf_map(&mut self.personal_entities, query);
+        deleted += forget_code_surf_map(&mut self.draft_phrases, query);
+        if let ForgetBigramTarget::SingleCjk(c) = forget_bigram_target(query) {
+            self.draft_phrases.retain(|_, by_surf| {
+                let before = by_surf.len();
+                by_surf.retain(|surf, _| !surf.contains(c));
+                deleted += before - by_surf.len();
+                !by_surf.is_empty()
+            });
+        }
         match forget_bigram_target(query) {
             ForgetBigramTarget::None => {}
             ForgetBigramTarget::SingleCjk(c) => {
@@ -820,6 +971,7 @@ impl HotCache {
         self.bigrams.clear();
         self.negative_feedback.clear();
         self.personal_entities.clear();
+        self.draft_phrases.clear();
         self.cleared_before_epoch = cleared_at;
         if clear_phrases { self.phrases.clear(); self.inline_by_code.clear(); }
         if clear_notebook { self.notebook.clear(); }
@@ -835,6 +987,7 @@ impl HotCache {
         self.bigrams.retain(|_, s| s.updated_at >= cutoff);
         self.negative_feedback.retain(|_, m| { m.retain(|_, s| s.updated_at >= cutoff); !m.is_empty() });
         self.personal_entities.retain(|_, m| { m.retain(|_, s| s.updated_at >= cutoff); !m.is_empty() });
+        self.draft_phrases.retain(|_, m| { m.retain(|_, s| s.updated_at >= cutoff); !m.is_empty() });
     }
 
     pub(crate) fn export_sync_snapshot(&self, tick: u64, now_secs: u64, hl: u64) -> UserSyncSnapshot {
@@ -968,7 +1121,10 @@ impl HotCache {
             if let RowMutation::Upsert((rc, rej, pref), slot) = m { self.negative_feedback.entry(rc).or_default().insert((rej, pref), slot); }
         }
         for m in plan.mutations.entities {
-            if let RowMutation::Upsert((rc, surf), slot) = m { self.put_personal_entity(&rc, &surf, slot); }
+            if let RowMutation::Upsert((rc, surf), slot) = m {
+                self.remove_draft_phrase(&rc, &surf);
+                self.put_personal_entity(&rc, &surf, slot);
+            }
         }
         UserSyncImportReport {
             habits_merged: plan.habits_merged,
@@ -1147,6 +1303,99 @@ impl UserStore {
         self.cache.read().unwrap_or_else(|p| p.into_inner()).lookup_personal_entities(raw_code, tick, half_life_ticks)
     }
 
+    #[inline]
+    pub fn has_any_draft_phrases(&self) -> bool {
+        !self.cache.read().unwrap_or_else(|p| p.into_inner()).draft_phrases.is_empty()
+    }
+
+    #[inline]
+    pub fn has_active_draft_phrase(&self, raw_code: &str, surface: &str) -> bool {
+        if raw_code.is_empty() || surface.is_empty() { return false; }
+        let ts = now_unix_secs();
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).has_active_draft(raw_code, surface, ts)
+    }
+
+    #[inline]
+    pub fn lookup_draft_phrases(&self, raw_code: &str) -> Vec<(String, f64, u32)> {
+        if raw_code.is_empty() { return Vec::new(); }
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        if cache.draft_phrases.is_empty() || !cache.draft_phrases.contains_key(raw_code) {
+            return Vec::new();
+        }
+        cache.lookup_draft_phrases(raw_code, now_unix_secs())
+    }
+
+    #[inline]
+    pub fn lookup_personal_and_draft_entities_with_half_life_ticks(
+        &self,
+        raw_code: &str,
+        half_life_ticks: u64,
+    ) -> Vec<(String, f64, u32)> {
+        if raw_code.is_empty() { return Vec::new(); }
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        let has_perm = cache.personal_entities.contains_key(raw_code);
+        let has_draft = cache.draft_phrases.contains_key(raw_code);
+        if !has_perm && !has_draft {
+            return Vec::new();
+        }
+        let mut out = if has_perm {
+            cache.lookup_personal_entities(raw_code, self.commit_tick(), half_life_ticks)
+        } else {
+            Vec::new()
+        };
+        if has_draft {
+            for draft in cache.lookup_draft_phrases(raw_code, now_unix_secs()) {
+                if !out.iter().any(|(s, _, _)| s == &draft.0) {
+                    out.push(draft);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn has_any_active_personal_or_draft_entity(&self, raw_code: &str, half_life_ticks: u64) -> bool {
+        if raw_code.is_empty() { return false; }
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(by_surf) = cache.personal_entities.get(raw_code) {
+            let tick = self.commit_tick();
+            if by_surf.values().any(|s| s.confirmations > 0 && decay_weight_by_ticks(s.weight, s.last_tick, tick, half_life_ticks) > 1e-6) {
+                return true;
+            }
+        }
+        if let Some(by_surf) = cache.draft_phrases.get(raw_code) {
+            let now = now_unix_secs();
+            if by_surf.values().any(|s| s.hits > 0 && now.saturating_sub(s.updated_at) <= DEFAULT_DRAFT_TTL_SECS) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn record_draft_or_promote_with_half_life_ticks(
+        &self,
+        raw_code: &str,
+        surface: &str,
+        jump_nats: Option<f64>,
+        half_life_ticks: u64,
+    ) -> CommitUndoOps {
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        let (ts, tick) = (now_unix_secs(), self.commit_tick());
+        let Some((undo_ops, mutations)) = self
+            .cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_draft_or_promote(raw_code, surface, jump_nats, tick, ts, half_life_ticks)
+        else {
+            return CommitUndoOps::default();
+        };
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        if !mutations.is_empty() {
+            self.send_mutations(mutations);
+        }
+        undo_ops
+    }
+
     pub fn match_inline_phrases(&self, raw_slice: &str) -> Vec<CustomPhraseEntry> {
         if raw_slice.is_empty() || raw_slice.starts_with('/') || raw_slice.starts_with(';') { return Vec::new(); }
         let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
@@ -1186,8 +1435,10 @@ impl UserStore {
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
         let tick = self.commit_tick();
         let mutations = self.cache.write().unwrap_or_else(|p| p.into_inner()).apply_revert_commit(ops, tick, half_life_ticks);
-        if !mutations.is_empty() {
+        if !mutations.is_empty() || !ops.draft_ops.is_empty() {
             self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        if !mutations.is_empty() {
             self.send_mutations(mutations);
         }
     }
@@ -2347,5 +2598,97 @@ mod tests {
             assert_eq!((a.id, &a.code, &a.content, &a.comment, a.sort_order, a.enabled), (b.id, &b.code, &b.content, &b.comment, b.sort_order, b.enabled));
         }
         assert_approx_snap_eq(&live_snap, &reopened.export_sync_snapshot());
+    }
+
+    #[test]
+    fn draft_phrase_ttl_promotion_rollback_and_forget() {
+        // 1. HotCache deterministic TTL expiry & promotion lifecycle (no global clock dependency).
+        let mut hc = HotCache::default();
+        let t0 = 1_750_000_000u64;
+        let (u1, m1) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, 1, t0, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        assert!(m1.is_empty() && u1.entity_ops.is_empty() && u1.draft_ops.len() == 1);
+        assert!(hc.has_active_draft("mztcqnsw", "奇蛋物语", t0 + 60));
+        assert_eq!(hc.lookup_draft_phrases("mztcqnsw", t0 + 60).len(), 1);
+        assert!(hc.lookup_personal_entities("mztcqnsw", 1, DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+
+        // After 24h TTL expires: draft is invisible and a fresh commit re-stages (does not promote).
+        let t_expired = t0 + DEFAULT_DRAFT_TTL_SECS + 1;
+        assert!(!hc.has_active_draft("mztcqnsw", "奇蛋物语", t_expired));
+        assert!(hc.lookup_draft_phrases("mztcqnsw", t_expired).is_empty());
+        let (u_exp, m_exp) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, 2, t_expired, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        assert!(m_exp.is_empty() && u_exp.entity_ops.is_empty() && hc.has_active_draft("mztcqnsw", "奇蛋物语", t_expired));
+
+        // 2nd commit within TTL promotes to permanent personal_entities and clears draft.
+        let (u2, m2) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, 3, t_expired + 30, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        assert!(!m2.entities.is_empty() && u2.entity_ops.len() == 1 && u2.draft_ops.len() == 1);
+        assert!(!hc.has_active_draft("mztcqnsw", "奇蛋物语", t_expired + 30));
+        assert_eq!(hc.lookup_personal_entities("mztcqnsw", 3, DEFAULT_HABIT_HALF_LIFE_TICKS).len(), 1);
+
+        // 3rd commit when already permanent is a no-op (zero passive inflation).
+        assert!(hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, 4, t_expired + 60, DEFAULT_HABIT_HALF_LIFE_TICKS).is_none());
+
+        // Reverting promotion deletes permanent entity AND restores draft slot.
+        let rev_m = hc.apply_revert_commit(&u2, 4, DEFAULT_HABIT_HALF_LIFE_TICKS);
+        assert!(!rev_m.entities.is_empty());
+        assert!(hc.lookup_personal_entities("mztcqnsw", 4, DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+        assert!(hc.has_active_draft("mztcqnsw", "奇蛋物语", t_expired + 60));
+
+        // 2. End-to-end UserStore + SQLite persistence on promotion, rollback, and forget_habit.
+        let db = TempDb::new("draft_promote");
+        {
+            let store = UserStore::open(db.path()).unwrap();
+            let rev0 = store.revision();
+            let ops1 = store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert!(!ops1.is_empty() && store.revision() > rev0);
+            assert!(store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+            assert_eq!(store.summary().personal_entity_count, 0);
+
+            // Revert initial draft cleanly bumps revision and removes draft.
+            let rev1 = store.revision();
+            store.revert_commit_with_half_life_ticks(&ops1, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert!(store.revision() > rev1 && !store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+            // Forget by single CJK char purges matching draft.
+            store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert!(store.forget_habit("蛋").unwrap() >= 1);
+            assert!(!store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+            // Two commits promote to SQLite personal_entities.
+            store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(store.summary().personal_entity_count, 1);
+            store.flush_checked().unwrap();
+        }
+        let reopened = UserStore::open(db.path()).unwrap();
+        assert_eq!(reopened.summary().personal_entity_count, 1);
+        assert_eq!(reopened.lookup_personal_entities_with_half_life_ticks("mztcqnsw", DEFAULT_HABIT_HALF_LIFE_TICKS)[0].0, "奇蛋物语");
+
+        // 3. Pending margin jump preserved from hit #1 -> hit #2 promotion, sync cleanup, and 256-cap LRU eviction.
+        let mut hc2 = HotCache::default();
+        hc2.apply_draft_or_promote("aabb", "甲乙", Some(4.0), 1, t0, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        hc2.apply_draft_or_promote("aabb", "甲乙", None, 2, t0 + 10, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        let promoted_w = hc2.lookup_personal_entities("aabb", 2, DEFAULT_HABIT_HALF_LIFE_TICKS)[0].1;
+        assert!(promoted_w >= STANDARD_ENTITY_DELTA_NATS + 3.9, "expected preserved margin jump on promotion, got {promoted_w}");
+
+        // Sync import cleans up shadowed drafts.
+        hc2.apply_draft_or_promote("ccdd", "丙丁", None, 3, t0 + 20, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        assert!(hc2.has_active_draft("ccdd", "丙丁", t0 + 20));
+        let snap = UserSyncSnapshot {
+            version: 2, exported_at_secs: t0 + 30, cleared_before_epoch: 0,
+            habits: Vec::new(), bigrams: Vec::new(), negative_feedback: Vec::new(),
+            personal_entities: vec![sent("ccdd", "丙丁", 2.5, 1, t0 + 30)],
+        };
+        let plan = hc2.plan_import_sync_snapshot(&snap, 4, DEFAULT_HABIT_HALF_LIFE_TICKS);
+        hc2.apply_import_sync_plan(plan);
+        assert!(!hc2.has_active_draft("ccdd", "丙丁", t0 + 30), "sync import must clear shadowed draft");
+
+        // 256-entry LRU eviction evicts oldest updated_at entry.
+        let mut hc_lru = HotCache::default();
+        for i in 0..=MAX_DRAFT_PHRASES {
+            let code = format!("c{i:04}");
+            hc_lru.apply_draft_or_promote(&code, "奇蛋", None, 1, t0 + (i as u64), DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
+        }
+        assert!(!hc_lru.has_active_draft("c0000", "奇蛋", t0 + MAX_DRAFT_PHRASES as u64), "oldest draft should be evicted");
+        assert!(hc_lru.has_active_draft(&format!("c{:04}", MAX_DRAFT_PHRASES), "奇蛋", t0 + MAX_DRAFT_PHRASES as u64));
     }
 }

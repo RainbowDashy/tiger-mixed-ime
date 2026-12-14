@@ -534,6 +534,31 @@ impl ZhLm {
     }
 
     #[inline]
+    pub(crate) fn is_partitionable_known_phrase(&self, chars: &[char], pack_overlay: Option<&PackOverlay>) -> bool {
+        let n = chars.len();
+        if !(2..=6).contains(&n) {
+            return false;
+        }
+        let mut dp = [false; 7];
+        dp[0] = true;
+        for i in 0..n {
+            if !dp[i] {
+                continue;
+            }
+            for wlen in 2..=(n - i).min(6) {
+                let mut key = ['\0'; 6];
+                for (k, &ch) in chars[i..i + wlen].iter().enumerate() {
+                    key[k] = ch;
+                }
+                if self.word_cohesion_6_with_overlay(&key, pack_overlay).is_some_and(|w| w > 0.0) {
+                    dp[i + wlen] = true;
+                }
+            }
+        }
+        dp[n]
+    }
+
+    #[inline]
     fn word_cohesion_6_with_overlay(&self, key: &[char; 6], pack_overlay: Option<&PackOverlay>) -> Option<f64> {
         let base = (key[5] == '\0')
             .then(|| self.words_short.lookup(&[key[0], key[1], key[2], key[3], key[4]]))

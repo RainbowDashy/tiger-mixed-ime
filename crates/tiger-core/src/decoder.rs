@@ -1152,7 +1152,18 @@ pub fn decode_lattice_with_extras(
         .map_or(TwoCodeSig { eligible: false, all_explicit_std: false, even_non_en: true }, |h| {
             detect_two_code_signature(h, segments, total_keys, &active_frozen, lm, extras.fast_preedit)
         });
-    if std_dropped_frozen || two_sig.eligible {
+    let entity_triggers_two_code = !two_sig.eligible
+        && config.enable_user_learning
+        && segments.len() == 1
+        && matches!(
+            &segments[0],
+            LatticeSegment::Dual { keys, locks }
+                if locks.iter().all(Option::is_none)
+                    && (4..=12).contains(&keys.len())
+                    && keys.len() % 2 == 0
+                    && store.has_any_active_personal_or_draft_entity(keys, config.habit_half_life_ticks)
+        );
+    if std_dropped_frozen || two_sig.eligible || entity_triggers_two_code {
         let two_env = DecodeEnv { two_code_pass: true, ..env };
         let two_horizon = if extras.fast_preedit {
             0
@@ -1979,7 +1990,7 @@ fn populate_dual_edges(
             }
 
             if env.config.enable_user_learning && (2..=24).contains(&slen) && lock_at_end.is_none() {
-                for (surface, decayed_weight, _) in env.store.lookup_personal_entities_with_half_life_ticks(slice, env.config.habit_half_life_ticks) {
+                for (surface, decayed_weight, _) in env.store.lookup_personal_and_draft_entities_with_half_life_ticks(slice, env.config.habit_half_life_ticks) {
                     let chars: Vec<char> = surface.chars().collect();
                     let plen = chars.len();
                     if !(2..=6).contains(&plen) {
