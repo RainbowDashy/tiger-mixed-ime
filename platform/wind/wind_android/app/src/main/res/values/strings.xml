@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Modified 2026-12-14 for tiger-mixed-ime: rebranded to Tiger Mixed IME (虎码整句输入法) and pruned unused transfer/share strings. -->
+<resources>
+    <string name="app_name">虎码整句输入法</string>
+    <string name="ime_name">虎码整句输入法</string>
+    <string name="subtype_zh">虎码整句混输</string>
+</resources>

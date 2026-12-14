@@ -1,0 +1,589 @@
+//! Comprehensive integration tests for `wind-android` UniFFI bridge backed by `tiger-core`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wind_android::{
+    CandidateUpdate, ConfigValue, EngineCommand, InputStatus, KeyResult, KeySource, PressKey,
+    UiEventListener, WindCore,
+};
+
+struct TempWorkspace {
+    root: PathBuf,
+    data_dir: PathBuf,
+    user_dir: PathBuf,
+    local_dir: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tiger_wind_android_{tag}_{}_{nonce}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let user_dir = root.join("user");
+        let local_dir = root.join("local");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&local_dir).unwrap();
+        Self {
+            root,
+            data_dir,
+            user_dir,
+            local_dir,
+        }
+    }
+
+    fn write_data(&self, rel: &str, content: &[u8]) {
+        let p = self.data_dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct RecordedEvents {
+    candidates: Vec<CandidateUpdate>,
+    hides: usize,
+    statuses: Vec<InputStatus>,
+    toasts: Vec<String>,
+}
+
+struct MockListener {
+    state: Mutex<RecordedEvents>,
+    cvar: Condvar,
+}
+
+impl MockListener {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RecordedEvents::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn last_status(&self) -> Option<InputStatus> {
+        self.state.lock().unwrap().statuses.last().cloned()
+    }
+
+    fn candidate_updates_count(&self) -> usize {
+        self.state.lock().unwrap().candidates.len()
+    }
+
+    fn last_candidate_update(&self) -> Option<CandidateUpdate> {
+        self.state.lock().unwrap().candidates.last().cloned()
+    }
+
+    fn wait_for_candidate_updates(&self, min_count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap();
+        while guard.candidates.len() < min_count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, _) = self.cvar.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        }
+        true
+    }
+}
+
+impl UiEventListener for MockListener {
+    fn on_candidates(&self, update: CandidateUpdate) {
+        let mut g = self.state.lock().unwrap();
+        g.candidates.push(update);
+        self.cvar.notify_all();
+    }
+
+    fn on_hide_candidates(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.hides += 1;
+        self.cvar.notify_all();
+    }
+
+    fn on_status(&self, status: InputStatus) {
+        let mut g = self.state.lock().unwrap();
+        g.statuses.push(status);
+        self.cvar.notify_all();
+    }
+
+    fn on_toast(&self, text: String) {
+        let mut g = self.state.lock().unwrap();
+        g.toasts.push(text);
+        self.cvar.notify_all();
+    }
+}
+
+fn real_repo_data_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../data")
+}
+
+fn type_touch(core: &WindCore, s: &str) -> KeyResult {
+    let mut last = KeyResult::default();
+    for ch in s.chars() {
+        let key = match ch {
+            ' ' => PressKey::Space,
+            '\n' => PressKey::Enter,
+            '\u{0008}' => PressKey::Backspace,
+            c if c.is_ascii_uppercase() => PressKey::Char {
+                ch: c.to_ascii_lowercase().to_string(),
+                shifted: true,
+            },
+            c => PressKey::Char {
+                ch: c.to_string(),
+                shifted: false,
+            },
+        };
+        last = core.press(key, KeySource::Touch);
+    }
+    last
+}
+
+fn committed_text(res: &KeyResult) -> String {
+    res.ops
+        .iter()
+        .filter(|op| op.kind == 0)
+        .map(|op| op.text.as_str())
+        .collect()
+}
+
+fn build_synthetic_tgrnn01_bytes(extra_chars: &[char], lm_bias_overrides: &[(usize, f32)]) -> Vec<u8> {
+    const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
+    let (d_model, kv_dim, d_ff, vocab_size) =
+        (16usize, 8usize, 24usize, SPECIALS.len() + extra_chars.len());
+    let align4 = |b: &mut Vec<u8>| {
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+    };
+    let push_f32 = |b: &mut Vec<u8>, vs: &[f32]| {
+        align4(b);
+        for &v in vs {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let push_q = |b: &mut Vec<u8>, r: usize, c: usize| {
+        push_f32(b, &vec![0.0; r]);
+        b.extend(std::iter::repeat_n(0u8, r * c));
+    };
+
+    let mut buf = vec![0u8; 256];
+    let vocab_offset = buf.len() as u64;
+    for &tok in &SPECIALS {
+        buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+        buf.extend_from_slice(tok.as_bytes());
+    }
+    for &ch in extra_chars {
+        let mut tmp = [0u8; 4];
+        let s = ch.encode_utf8(&mut tmp).as_bytes();
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s);
+    }
+    let vocab_bytes = (buf.len() as u64) - vocab_offset;
+    align4(&mut buf);
+    let weights_offset = buf.len() as u64;
+    push_q(&mut buf, vocab_size, d_model);
+    push_f32(&mut buf, &vec![1.0; d_model]);
+    for &(r, c) in &[
+        (d_model, d_model),
+        (kv_dim, d_model),
+        (kv_dim, d_model),
+        (d_model, d_model),
+    ] {
+        push_q(&mut buf, r, c);
+    }
+    push_f32(&mut buf, &vec![1.0; d_model]);
+    for &(r, c) in &[(d_ff, d_model), (d_ff, d_model), (d_model, d_ff)] {
+        push_q(&mut buf, r, c);
+    }
+    push_f32(&mut buf, &vec![1.0; d_model]);
+    push_q(&mut buf, vocab_size, d_model);
+    let mut lm_bias = vec![-2.0f32; vocab_size];
+    for &(id, val) in lm_bias_overrides {
+        if id < vocab_size {
+            lm_bias[id] = val;
+        }
+    }
+    push_f32(&mut buf, &lm_bias);
+    push_f32(&mut buf, &vec![0.0; d_model]);
+    push_f32(&mut buf, &[0.25]);
+
+    let (weights_bytes, total) = ((buf.len() as u64) - weights_offset, buf.len() as u64);
+    buf[0..8].copy_from_slice(b"TGRNN01\0");
+    for (o, v) in [
+        (8, 1u32),
+        (12, 256),
+        (24, vocab_size as u32),
+        (28, 16),
+        (32, 1),
+        (36, 4),
+        (40, 2),
+        (44, 24),
+        (48, 32),
+        (60, 8),
+    ] {
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    buf[16..24].copy_from_slice(&total.to_le_bytes());
+    for (o, v) in [
+        (52, 10_000.0f32),
+        (56, 1e-5),
+        (64, 1.0),
+        (68, 0.0),
+        (72, 20.0),
+        (76, 0.25),
+        (80, 0.10),
+        (84, 2.0),
+    ] {
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (o, v) in [
+        (88, vocab_offset),
+        (96, vocab_bytes),
+        (104, weights_offset),
+        (112, weights_bytes),
+    ] {
+        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    buf
+}
+
+#[test]
+fn test_tiger_typing_paging_full_and_partial_candidate_selection() {
+    let data_dir = real_repo_data_dir();
+    assert!(data_dir.join("tigress.dict.yaml").is_file());
+    let ws = TempWorkspace::new("typing");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // Initial status reflects Tiger Mixed IME.
+    let status = listener.last_status().expect("initial status");
+    assert!(status.chinese_mode && !status.latin_input && status.icon_label == "虎" && status.s2t_shown);
+    assert!(!core.keypad_supported("tiger".to_string()) && !core.keypad_active());
+
+    // Type `wfjg` -> `写个`
+    let r = type_touch(&core, "wfjg");
+    assert!(r.consumed);
+    let page0 = core.candidates(0, 2);
+    assert_eq!(page0.items[0], "写个");
+    assert!(page0.total >= 2);
+
+    // Paging window slice offset=2 returns non-overlapping subsequent candidates.
+    let page1 = core.candidates(2, 4);
+    assert_eq!(page1.offset, 2);
+    assert_eq!(page1.total, page0.total);
+    if !page1.items.is_empty() {
+        assert_ne!(page1.items[0], page0.items[0]);
+    }
+
+    // Space commits top-1 candidate `写个`.
+    let commit = core.press(PressKey::Space, KeySource::Touch);
+    assert!(commit.consumed);
+    assert_eq!(committed_text(&commit), "写个");
+    assert_eq!(core.candidates(0, 10).total, 0);
+
+    // Partial-prefix candidate selection: type `wfjgjpmn` ("写个代码") and select a 1-char/2-char prefix candidate.
+    let _ = type_touch(&core, "wfjgjpmn");
+    let all = core.candidates(0, 64);
+    assert_eq!(all.items[0], "写个代码");
+    let partial_idx = all
+        .items
+        .iter()
+        .position(|item| item == "写个" || item == "写")
+        .expect("partial-prefix candidate should exist in window");
+    let partial_res = core.select_candidate(partial_idx as u32);
+    assert!(partial_res.consumed);
+    let committed_prefix = committed_text(&partial_res);
+    assert!(committed_prefix == "写个" || committed_prefix == "写");
+    // Remaining raw keys stay composing!
+    assert!(
+        partial_res.ops.iter().any(|op| op.kind == 1 && !op.text.is_empty()),
+        "partial prefix commit should leave remaining raw keys composing"
+    );
+    let rem = core.candidates(0, 10);
+    assert!(rem.total > 0);
+    // Commit remaining keys cleanly.
+    let rest_commit = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(
+        format!("{committed_prefix}{}", committed_text(&rest_commit)),
+        "写个代码"
+    );
+}
+
+#[test]
+fn test_two_phase_async_stage2_neural_refinement_callback() {
+    let ws = TempWorkspace::new("async_neural");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        b"...\n\xe4\xba\xba\t2289348\tjr\n\xe4\xbb\x85\t92355\tjr\n\xe5\x86\x99\t109315\twf\n",
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        b"U\t\xe4\xba\xba\t-4.7\nU\t\xe4\xbb\x85\t-6.0\nU\t\xe5\x86\x99\t-7.3\nB\t\xe5\x86\x99\xe4\xba\xba\t-2.0\nB\t\xe5\x86\x99\xe4\xbb\x85\t-2.4\n",
+    );
+    // Bias token #8 ('仅') strongly so Stage-2 neural flips "写人" -> "写仅".
+    let nn_bytes = build_synthetic_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
+    ws.write_data("engine/tiger-micro-4l.tgrnn", &nn_bytes);
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    let _ = type_touch(&core, "wfjr");
+    let before_count = listener.candidate_updates_count();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let top = core.candidates(0, 5);
+        if top.items.first().map(String::as_str) == Some("写仅") {
+            let upd = listener.last_candidate_update().expect("refined update pushed");
+            assert!(upd.composing && upd.has_candidates);
+            assert_eq!(upd.preedit_caret as usize, upd.preedit.len());
+            assert!(upd.preedit.is_char_boundary(upd.preedit_caret as usize));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Stage-2 async neural refinement; got {:?}",
+            top.items
+        );
+        let _ = listener.wait_for_candidate_updates(before_count + 1, Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn test_mode_toggles_smart_punctuation_and_password_incognito() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("modes");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // Smart paired double quotes `“` then `”`.
+    let q1 = core.press(PressKey::Char { ch: "\"".into(), shifted: true }, KeySource::Touch);
+    let q2 = core.press(PressKey::Char { ch: "\"".into(), shifted: true }, KeySource::Touch);
+    assert_eq!(committed_text(&q1), "“");
+    assert_eq!(committed_text(&q2), "”");
+
+    // `3.14` passthrough numeric exemption: literal `3` then `.` stays ASCII `.` (not `。`).
+    let lit3 = core.press_literal("3".to_string());
+    assert!(!lit3.consumed);
+    let dot = core.press(PressKey::Char { ch: ".".into(), shifted: false }, KeySource::Touch);
+    assert_eq!(committed_text(&dot), ".");
+
+    // Toggle Simplified -> Traditional.
+    core.run_command(EngineCommand::ToggleS2t);
+    assert!(listener.last_status().unwrap().s2t_enabled);
+    let _ = type_touch(&core, "wfjg");
+    assert_eq!(core.candidates(0, 5).items[0], "寫個");
+    let _ = core.key_down(0x1B, 0); // Escape clears preedit
+    core.run_command(EngineCommand::ToggleS2t);
+    assert!(!listener.last_status().unwrap().s2t_enabled);
+
+    // Toggle Chinese -> English mode.
+    core.run_command(EngineCommand::English);
+    let en_status = listener.last_status().unwrap();
+    assert!(!en_status.chinese_mode && en_status.latin_input && en_status.icon_label == "英");
+    let en_key = core.press(PressKey::Char { ch: "a".into(), shifted: false }, KeySource::Touch);
+    assert!(!en_key.consumed, "English mode passes ASCII keys through");
+
+    // Back to Tiger Chinese mode.
+    core.run_command(EngineCommand::SelectSchema { index: 0 });
+    assert!(listener.last_status().unwrap().chinese_mode);
+
+    // Password / secure-input mode passes everything through without composing.
+    core.set_password_mode(true);
+    let pw_status = listener.last_status().unwrap();
+    assert!(pw_status.latin_input);
+    let pw_key = core.press(PressKey::Char { ch: "w".into(), shifted: false }, KeySource::Touch);
+    assert!(!pw_key.consumed);
+    assert_eq!(core.candidates(0, 5).total, 0);
+    core.set_password_mode(false);
+
+    // Incognito learning suspension disables learning without breaking decoding.
+    core.set_learning_suspended(true);
+    let _ = type_touch(&core, "wfjg");
+    assert_eq!(core.candidates(0, 5).items[0], "写个");
+    let _ = core.key_down(0x1B, 0);
+    core.set_learning_suspended(false);
+}
+
+#[test]
+fn test_multi_char_backspace_undo_habit_forgetting_and_developer_pack() {
+    let ws = TempWorkspace::new("habits_packs");
+    // Seed a mini dictionary + developer pack so the test is deterministic and fast.
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        b"...\n\xe6\x9c\xa8\t2000000\taa\n\xe5\xbe\xae\t2000000\tbb\n\xe9\x9f\xb3\t2000000\tcc\n\xe6\x9e\x97\t400000\taa\n\xe5\xbe\xbd\t300000\tbb\n\xe5\x9b\xa0\t400000\tcc\n\xe6\x88\x91\t2302420\tt\ttu\n\xe7\x94\xa8\t607554\tty\n\xe5\x86\x99\t109315\twf\n",
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        b"U\t\xe6\x9c\xa8\t-4.2\nU\t\xe5\xbe\xae\t-4.2\nU\t\xe9\x9f\xb3\t-4.2\nB\t\xe6\x9c\xa8\xe5\xbe\xae\t-1.5\nB\t\xe5\xbe\xae\xe9\x9f\xb3\t-1.5\nU\t\xe6\x9e\x97\t-5.0\nU\t\xe5\xbe\xbd\t-5.2\nU\t\xe5\x9b\xa0\t-5.0\nB\t\xe6\x9e\x97\xe5\xbe\xbd\t-2.2\nB\t\xe5\xbe\xbd\xe5\x9b\xa0\t-2.2\nU\t\xe6\x88\x91\t-4.7\nU\t\xe7\x94\xa8\t-5.9\nU\t\xe5\x86\x99\t-7.3\n",
+    );
+    ws.write_data(
+        "engine/packs/developer/manifest.json",
+        br#"{"id":"developer","name":"Developer Pack","description":"Dev terms","version":"1.0.0","en_lexicon":"en.tsv"}"#,
+    );
+    ws.write_data(
+        "engine/packs/developer/en.tsv",
+        b"kubectl\tkubectl\t-7.0\t1\nredis\tRedis\t-6.8\t1\n",
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Multi-char idle Backspace undo reverts a freshly learned habit even when Android
+    // echoes `set_preceding_text` after commit.
+    let _ = type_touch(&core, "aabbcc");
+    let win = core.candidates(0, 16);
+    assert_eq!(win.items[0], "木微音");
+    let lin_idx = win
+        .items
+        .iter()
+        .position(|s| s == "林徽因")
+        .expect("林徽因 candidate");
+    let sel = core.select_candidate(lin_idx as u32);
+    assert_eq!(committed_text(&sel), "林徽因");
+    // Simulate Android `onUpdateSelection` echoing the committed text!
+    core.set_preceding_text("林徽因".to_string());
+    // Idle Backspace reverts the newly learned habit (key passes through to host editor).
+    let bs = core.press(PressKey::Backspace, KeySource::Touch);
+    assert!(!bs.consumed);
+    let _ = core.press(PressKey::Backspace, KeySource::Touch);
+    let _ = core.press(PressKey::Backspace, KeySource::Touch);
+    // Retyping `aabbcc` should still rank `木微音` #1 because learning was undone.
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+
+    // 2. Select `林徽因` again (keep it learned), switch to a fresh field so Cache-LM doesn't mask
+    // persistent UserStore forgetting, then forget it via candidate long-press menu!
+    let lin_idx2 = core
+        .candidates(0, 16)
+        .items
+        .iter()
+        .position(|s| s == "林徽因")
+        .unwrap();
+    let _ = core.select_candidate(lin_idx2 as u32);
+    core.set_preceding_text(String::new());
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "林徽因");
+    let menu = core.candidate_menu(0);
+    assert!(menu.iter().any(|m| m.action == "delete"));
+    assert!(core.candidate_menu_run(0, "delete".to_string()));
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+    let _ = core.key_down(0x1B, 0);
+
+    // 3. Domain pack toggling (`developer`): disabled by default, enabled via `set_schema_dict_enabled`.
+    let packs = core.schema_dicts("tiger".to_string());
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].id, "developer");
+    assert!(!packs[0].enabled);
+
+    let _ = type_touch(&core, "kubectl");
+    assert_ne!(core.candidates(0, 5).items.first().map(String::as_str), Some("kubectl"));
+    let _ = core.key_down(0x1B, 0);
+
+    core.set_schema_dict_enabled("tiger".to_string(), "developer".to_string(), true)
+        .unwrap();
+    assert!(core.schema_dicts("tiger".to_string())[0].enabled);
+    let _ = type_touch(&core, "kubectl");
+    assert_eq!(core.candidates(0, 5).items[0], "kubectl");
+    let _ = core.key_down(0x1B, 0);
+
+    // Toggle pack off again -> clean core behavior restored.
+    core.set_schema_dict_enabled("tiger".to_string(), "developer".to_string(), false)
+        .unwrap();
+    assert!(!core.schema_dicts("tiger".to_string())[0].enabled);
+
+    // 4. Config registry & config_set roundtrip.
+    assert!(core.config_registry().iter().any(|f| f.key == "tiger.pangu_spacing"));
+    core.config_set("tiger.pangu_spacing".to_string(), ConfigValue::Bool { v: false })
+        .unwrap();
+    assert!(core.config_snapshot().contains("pangu_spacing = false"));
+}
+
+#[test]
+fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_stats() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("scheme_a");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Mid-sentence `;` rank lock: `jr` -> `人`, `jr;` -> `#2` (`仅`).
+    let _ = type_touch(&core, "jr");
+    assert_eq!(core.candidates(0, 5).items[0], "人");
+    let _ = core.press(PressKey::Char { ch: ";".into(), shifted: false }, KeySource::Touch);
+    let locked = core.candidates(0, 5);
+    assert_ne!(locked.items[0], "人");
+    let _ = core.key_down(0x1B, 0);
+
+    // 2. Verbatim capsule `'go'` and uppercase CapSpan `MyRpc` mixed with Tiger codes.
+    let _ = type_touch(&core, "wfjg'go'vzhssmgtyMyRpc'uibdk");
+    assert_eq!(core.candidates(0, 5).items[0], "写个 go 服务调用 MyRpc 接口");
+    let c = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(committed_text(&c), "写个 go 服务调用 MyRpc 接口");
+
+    // 3. Pinyin reverse lookup `` `hu `` returns candidates with Tiger code comments & tooltip.
+    let _ = type_touch(&core, "`hu");
+    let py_win = core.candidates_with_comments(0, 10);
+    assert!(py_win.total > 0);
+    assert_eq!(py_win.comments.len(), py_win.items.len());
+    let tooltip = core.candidate_tooltip(0);
+    assert!(!tooltip.is_empty(), "candidate tooltip should show Tiger codes / roots");
+    let _ = core.key_down(0x1B, 0);
+
+    // 4. Quick symbol `/rq` returns date candidates.
+    let _ = type_touch(&core, "/rq");
+    let sym_win = core.candidates(0, 10);
+    assert!(sym_win.total > 0, "/rq should produce quick-symbol candidates");
+    let _ = core.key_down(0x1B, 0);
+
+    // 5. Local typing stats recorded the committed mixed sentence.
+    let stats = core.stats_summary().expect("local stats summary");
+    assert!(stats.total_chars > 0 && stats.today_chinese > 0 && stats.today_english > 0);
+}

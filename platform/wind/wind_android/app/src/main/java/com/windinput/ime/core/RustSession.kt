@@ -1,0 +1,319 @@
+// Modified 2026-12-14 for tiger-mixed-ime: initializes WindCore with "tiger" default schema
+// and tiger-core AsyncEngineHost Stage-2 async neural refinement callbacks.
+
+package com.windinput.ime.core
+
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import com.windinput.ime.keyboard.KeyAction
+import java.io.File
+import uniffi.wind_android.UiEventListener
+import uniffi.wind_android.WindCore
+
+/**
+ * Rust core session backed by `tiger-core` (`AsyncEngineHost`) via UniFFI (`uniffi.wind_android`).
+ *
+ * - Forward path: key / candidate select -> synchronous `KeyResult` (`EditOp` stream) + Stage-1 `CandidateUpdate`
+ * - Reverse path: Stage-2 neural worker callback -> `UiEventListener.onCandidates` posted onto main looper
+ */
+class RustSession(
+    internal val core: WindCore,
+) : ImeSession {
+
+    companion object {
+        private const val TAG = "RustSession"
+        private const val FRAME_BUDGET_US = 16_000L
+        private const val VK_ESCAPE = 0x1Bu
+
+        @Volatile
+        private var verboseLog = false
+
+        @Volatile
+        private var instance: RustSession? = null
+
+        @Synchronized
+        fun getOrCreate(dataDir: File, userRoot: File, localRoot: File): RustSession? {
+            instance?.let {
+                Log.i(TAG, "复用已有 Tiger 核心（IME 服务重建）")
+                return it
+            }
+            return create(dataDir, userRoot, localRoot)?.also { instance = it }
+        }
+
+        private fun create(dataDir: File, userRoot: File, localRoot: File): RustSession? {
+            return try {
+                userRoot.mkdirs()
+                localRoot.mkdirs()
+                val level = LogLevel.read(File(userRoot, "config.toml"), dataDir)
+                verboseLog = LogLevel.verbose(level)
+                uniffi.wind_android.initLogging(level)
+                var sessionRef: RustSession? = null
+                val core = WindCore(
+                    dataDir.absolutePath,
+                    userRoot.absolutePath,
+                    localRoot.absolutePath,
+                    "tiger",
+                    object : UiEventListener {
+                        override fun onCandidates(update: uniffi.wind_android.CandidateUpdate) {
+                            sessionRef?.post(
+                                UiEvent.Candidates(
+                                    composing = update.composing,
+                                    hasCandidates = update.hasCandidates,
+                                    preedit = update.preedit,
+                                    preeditCaret = update.preeditCaret.toInt(),
+                                    modeLabel = update.modeLabel,
+                                    selected = update.selected.toInt(),
+                                    page = update.page.toInt(),
+                                    totalPages = update.totalPages.toInt(),
+                                ),
+                            )
+                        }
+
+                        override fun onHideCandidates() {
+                            sessionRef?.post(UiEvent.Candidates(composing = false, hasCandidates = false))
+                        }
+
+                        override fun onStatus(status: uniffi.wind_android.InputStatus) {
+                            sessionRef?.post(
+                                UiEvent.Status(
+                                    chineseMode = status.chineseMode,
+                                    iconLabel = status.iconLabel,
+                                    latinInput = status.latinInput,
+                                    fullWidth = status.fullWidth,
+                                    chinesePunct = status.chinesePunct,
+                                    s2tEnabled = status.s2tEnabled,
+                                    s2tShown = status.s2tShown,
+                                ),
+                            )
+                        }
+
+                        override fun onToast(text: String) {
+                            sessionRef?.post(UiEvent.Toast(text))
+                        }
+                    },
+                )
+                Log.i(TAG, "Tiger Rust core ready: data=${dataDir.absolutePath}")
+                RustSession(core).also { sessionRef = it }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Tiger Rust core init failed, falling back to FakeSession", e)
+                null
+            }
+        }
+    }
+
+    override var listener: ((UiEvent) -> Unit)? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun post(event: UiEvent) {
+        mainHandler.post { listener?.invoke(event) }
+    }
+
+    private val guard = CoreGuard { what, e, first ->
+        Log.e(TAG, "核心调用 $what 出错，已兜住", e)
+        if (first) post(UiEvent.Toast("输入法核心出错，已恢复"))
+    }
+
+    override fun focusGained() = guard.run("focusGained", Unit) { core.focusGained() }
+
+    override fun focusLost() = guard.run("focusLost", Unit) { core.focusLost() }
+
+    override fun setLearningSuspended(on: Boolean) =
+        guard.run("setLearningSuspended", Unit) { core.setLearningSuspended(on) }
+
+    override fun assocHold(hold: Boolean) = guard.run("assocHold", Unit) { core.assocHold(hold) }
+
+    override fun setPrecedingText(text: String) =
+        guard.run("setPrecedingText", Unit) { core.setPrecedingText(text) }
+
+    override fun separatorKey(): Char? =
+        guard.run<String?>("separatorKey", null) { core.separatorKey() }?.firstOrNull()
+
+    override fun schemas(): List<SchemaEntry> =
+        guard.run("schemas", emptyList()) { core.schemas() }.mapIndexed { i, s ->
+            SchemaEntry(
+                index = i,
+                id = s.id,
+                name = s.name,
+                iconLabel = s.iconLabel,
+                active = s.active,
+            )
+        }
+
+    override fun shuangpinLayouts(): List<LayoutEntry> =
+        guard.run("shuangpinLayouts", emptyList()) { core.shuangpinLayouts() }
+            .map { LayoutEntry(id = it.id, name = it.name, active = it.active) }
+
+    override fun runCommand(cmd: EngineCmd) {
+        val native = when (cmd) {
+            EngineCmd.English -> uniffi.wind_android.EngineCommand.English
+            is EngineCmd.SelectSchema ->
+                uniffi.wind_android.EngineCommand.SelectSchema(cmd.index.toUInt())
+            EngineCmd.TogglePunct -> uniffi.wind_android.EngineCommand.TogglePunct
+            EngineCmd.ToggleWidth -> uniffi.wind_android.EngineCommand.ToggleWidth
+            EngineCmd.ToggleS2t -> uniffi.wind_android.EngineCommand.ToggleS2t
+            EngineCmd.ReloadConfig -> uniffi.wind_android.EngineCommand.ReloadConfig
+            is EngineCmd.SetShuangpinLayout ->
+                uniffi.wind_android.EngineCommand.SetShuangpinLayout(cmd.id)
+        }
+        guard.run("runCommand($cmd)", Unit) { core.runCommand(native) }
+    }
+
+    override fun setAutoSpace(on: Boolean) {
+        guard.run("setAutoSpace", Unit) { core.setAutoSpace(on) }
+    }
+
+    override fun setTouchQuickTrigger(on: Boolean) {
+        guard.run("setTouchQuickTrigger", Unit) { core.setTouchQuickTrigger(on) }
+    }
+
+    override fun setTouchKeyBindings(spec: String) {
+        guard.run("setTouchKeyBindings", Unit) { core.setTouchKeyBindings(spec) }
+    }
+
+    override fun setKeypad(on: Boolean) {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        val result = guard.run("setKeypad", null) { core.setKeypad(on) } ?: return
+        deliver(result, "setKeypad", t0)
+    }
+
+    override fun keypadActive(): Boolean = guard.run("keypadActive", false) { core.keypadActive() }
+
+    override fun keypadSupported(schemaId: String): Boolean =
+        guard.run("keypadSupported", false) { core.keypadSupported(schemaId) }
+
+    override fun schemeEngineType(schemaId: String): String? =
+        guard.run<String?>("schemeEngineType", null) {
+            try {
+                core.schemaSettings(schemaId).engineType
+            } catch (e: uniffi.wind_android.ConfigException) {
+                null
+            }
+        }
+
+    override fun keyPressed(action: KeyAction, shifted: Boolean, source: KeySource): Boolean {
+        if (action is KeyAction.Commit) {
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            val result = guard.run("pressLiteral", null) { core.pressLiteral(action.text) } ?: return false
+            return deliver(result, "pressLiteral", t0)
+        }
+        val key = when (action) {
+            is KeyAction.Text -> uniffi.wind_android.PressKey.Char(action.char.toString(), shifted)
+            is KeyAction.Keypad -> uniffi.wind_android.PressKey.Keypad(action.key.toString())
+            KeyAction.ClearInput -> {
+                reset()
+                return true
+            }
+            KeyAction.Space -> uniffi.wind_android.PressKey.Space
+            KeyAction.Backspace -> uniffi.wind_android.PressKey.Backspace
+            KeyAction.Enter -> uniffi.wind_android.PressKey.Enter
+            else -> return false
+        }
+        val native = when (source) {
+            KeySource.TOUCH -> uniffi.wind_android.KeySource.TOUCH
+            KeySource.PHYSICAL -> uniffi.wind_android.KeySource.PHYSICAL
+        }
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        val result = guard.run("press", null) { core.press(key, native) } ?: return false
+        return deliver(result, "press", t0)
+    }
+
+    override fun candidateSelected(index: Int, autoSpace: Boolean): Boolean {
+        if (index < 0) return false
+        val result = guard.run("selectCandidate", null) {
+            if (autoSpace) core.selectCandidate(index.toUInt()) else core.selectCandidatePlain(index.toUInt())
+        } ?: return false
+        if (result.ops.isNotEmpty()) {
+            listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
+        }
+        return result.consumed
+    }
+
+    override fun leadingReadings(): List<LeadingReading> =
+        guard.run("leadingReadings", emptyList()) { core.leadingReadings() }
+            .map { LeadingReading(it.label, it.head, it.origLen.toInt(), it.selected) }
+
+    override fun setLeadingReading(reading: LeadingReading): Boolean {
+        val result = guard.run("setLeadingReading", null) {
+            core.setLeadingReading(reading.head, reading.origLen.toUInt())
+        } ?: return false
+        if (result.ops.isNotEmpty()) listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
+        return true
+    }
+
+    override fun candidateMenu(index: Int): List<CandidateMenuEntry> {
+        if (index < 0) return emptyList()
+        return guard.run("candidateMenu", emptyList()) { core.candidateMenu(index.toUInt()) }
+            .map { CandidateMenuEntry(it.label, it.action, it.enabled) }
+    }
+
+    override fun candidateTooltip(index: Int): List<TooltipSection> {
+        if (index < 0) return emptyList()
+        return guard.run("candidateTooltip", emptyList()) { core.candidateTooltip(index.toUInt()) }
+            .map { TooltipSection(it.title, it.inline, it.lines) }
+    }
+
+    override fun candidateMenuRun(index: Int, action: String): Boolean =
+        index >= 0 && guard.run("candidateMenuRun", false) { core.candidateMenuRun(index.toUInt(), action) }
+
+    override var candidateComments: Boolean = false
+
+    override fun candidateWindow(offset: Int, limit: Int): CandidatePage {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        val w = guard.run("candidates", null) {
+            if (candidateComments) {
+                core.candidatesWithComments(offset.toUInt(), limit.toUInt())
+            } else {
+                core.candidates(offset.toUInt(), limit.toUInt())
+            }
+        } ?: return CandidatePage(emptyList(), offset, 0, 0)
+        val costUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000
+        if (costUs > FRAME_BUDGET_US) {
+            Log.w(TAG, "候选拉取阻塞主线程 ${costUs}µs（超一帧）offset=$offset limit=$limit")
+        }
+        return CandidatePage(
+            items = w.items,
+            offset = w.offset.toInt(),
+            total = w.total.toInt(),
+            selected = w.selected.toInt(),
+            comments = w.comments,
+            segments = w.textSegments.map { segs -> segs.map { TextSegment(it.text, it.role) } },
+            rebuilt = w.rebuilt,
+        )
+    }
+
+    override fun reset() {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        val result = guard.run("keyDown", null) { core.keyDown(VK_ESCAPE, 0u) } ?: return
+        deliver(result, "reset", t0)
+    }
+
+    private fun deliver(result: uniffi.wind_android.KeyResult, label: String, t0: Long): Boolean {
+        val costUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000
+        if (costUs > FRAME_BUDGET_US) {
+            Log.w(TAG, "$label 阻塞主线程 ${costUs}µs（超一帧）")
+        }
+        if (verboseLog) {
+            Log.d(
+                TAG,
+                "$label ${costUs}µs -> consumed=${result.consumed} " +
+                    "ops=" + result.ops.joinToString { "k${it.kind}:'${it.text}'" },
+            )
+        }
+        if (result.ops.isNotEmpty()) {
+            listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
+        }
+        return result.consumed
+    }
+
+    private fun toEditOp(op: uniffi.wind_android.EditOp): EditOp = when (op.kind.toInt()) {
+        0 -> EditOp.Commit(op.text)
+        1 -> EditOp.SetComposition(op.text, op.count.toInt())
+        2 -> EditOp.DeleteBackward(op.count.toInt())
+        3 -> EditOp.ReplaceBackward(op.count.toInt(), op.text)
+        4 -> EditOp.MoveCursor(op.delta)
+        else -> error("未知 EditOp.kind=${op.kind}，核心与 K 侧的判别位定义已漂移")
+    }
+}

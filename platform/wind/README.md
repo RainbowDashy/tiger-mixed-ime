@@ -80,4 +80,7 @@ swift build --package-path platform/wind/wind_macos
 - **Linux (`wind_linux` + `tiger-wind-service --features linux-host`)**: Rebranded to
   Fcitx5 addon `tigerime` (`tiger-wind-service`), aligned with `/TigerIME.<uid>` SHM
   seqlock and `$XDG_RUNTIME_DIR/TigerMixedIME` UDS endpoints.
-- **Android**: Next phase via `WindInputAndroid` Kotlin shell + `TigerMobileCore` UniFFI adapter.
+- **Android (`wind_android` + `crates/wind-android`)**: 100% offline WindInputAndroid (`MPL-2.0`)
+  Kotlin/Miuix shell (`dev.tigerime.wind.android`) wired directly to `tiger-core` (`AsyncEngineHost`)
+  via pure-Rust `#![forbid(unsafe_code)]` UniFFI (`uniffi = "0.32"`, `libwind_android.so`).
+  Build via `./platform/wind/scripts/build_android.sh [release|debug]`.
