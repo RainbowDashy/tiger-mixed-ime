@@ -1,4 +1,5 @@
-//! Version 4 core assets: compact quantized fixed-width zero-copy tables in read-only mmap.
+//! Version 5 core assets: compact quantized fixed-width zero-copy tables + embedded
+//! zero-copy `TGRCMP01` companion tables (`roots`, `pinyin_lookup`, `quick_symbols`) in read-only mmap.
 //! Only APIs returning Rust references materialize their referenced records, on demand.
 
 use std::cmp::Ordering;
@@ -11,14 +12,15 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use tiger_mmap::MmapBytes;
+use tiger_store::{CompanionAssets, SharedBytes};
 use tiger_types::SpanKind;
 use crate::dict::{DictEntry, TigerDict};
 use crate::lexicon::EnglishLexicon;
 use crate::lm::{CharLmMeta, Compound2Entry, ZhLm};
 
 pub const MAGIC: &[u8; 8] = b"TGRDCT01";
-pub const VERSION: u32 = 4;
-const TABLE_COUNT: usize = 24;
+pub const VERSION: u32 = 5;
+const TABLE_COUNT: usize = 25;
 pub(crate) const QUANT_COUNT: usize = 13;
 const QUANT_OFFSET: usize = 128 + TABLE_COUNT * 16;
 const HEADER_SIZE: usize = QUANT_OFFSET + QUANT_COUNT * 16;
@@ -110,6 +112,30 @@ impl FixedKey for Cp24 {
     #[inline]
     fn cmp_row(row: &[u8], key: &Self) -> Option<Ordering> {
         (row.len() >= 3).then(|| read_le_u24(row).cmp(&(key.0 as u32)))
+    }
+}
+
+/// 3-byte little-endian unsigned 24-bit table key (e.g. `pack_code24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(crate) struct U24Key(pub(crate) u32);
+
+impl Fixed for U24Key {
+    const SIZE: usize = 3;
+    #[inline]
+    fn read(b: &[u8]) -> Option<Self> {
+        (b.len() >= 3).then(|| U24Key(read_le_u24(b)))
+    }
+    #[inline]
+    fn write(&self, out: &mut Vec<u8>) {
+        write_le_u24(self.0, out);
+    }
+}
+
+impl FixedKey for U24Key {
+    #[inline] fn first_u32(&self) -> Option<u32> { Some(self.0) }
+    #[inline]
+    fn cmp_row(row: &[u8], key: &Self) -> Option<Ordering> {
+        (row.len() >= 3).then(|| read_le_u24(row).cmp(&key.0))
     }
 }
 
@@ -219,28 +245,41 @@ fn read_kind(b: u8) -> Option<SpanKind> {
     })
 }
 
+#[inline]
+pub(crate) fn pack_entry_flags(kind: SpanKind, is_explicit_short: bool, cruise_only_prefix: bool) -> u8 {
+    kind_byte(kind) | (u8::from(is_explicit_short) << 4) | (u8::from(cruise_only_prefix) << 5)
+}
+
+#[inline]
+pub(crate) fn unpack_entry_flags(packed: u8) -> Option<(SpanKind, bool, bool)> {
+    if packed & 0xC0 != 0 {
+        return None;
+    }
+    Some((
+        read_kind(packed & 0x0F)?,
+        packed & 0x10 != 0,
+        packed & 0x20 != 0,
+    ))
+}
+
 impl Fixed for DictEntry {
-    const SIZE: usize = 13;
+    const SIZE: usize = 4;
     #[inline]
     fn read(b: &[u8]) -> Option<Self> {
-        if b.len() < 13 { return None; }
-        let flags = b[4];
-        if flags & !3 != 0 { return None; }
+        if b.len() < 4 { return None; }
+        let (kind, is_explicit_short, cruise_only_prefix) = unpack_entry_flags(b[3])?;
         Some(Self {
             ch: Cp24::read(b)?.0,
-            kind: read_kind(b[3])?,
-            is_explicit_short: flags & 1 != 0,
-            cruise_only_prefix: flags & 2 != 0,
-            weight: u64::from(read_le_u32(&b[5..])),
-            file_order: read_le_u32(&b[9..]) as usize,
+            kind,
+            is_explicit_short,
+            cruise_only_prefix,
+            weight: 0,
+            file_order: 0,
         })
     }
     fn write(&self, out: &mut Vec<u8>) {
         Cp24(self.ch).write(out);
-        out.push(kind_byte(self.kind));
-        out.push(u8::from(self.is_explicit_short) | (u8::from(self.cruise_only_prefix) << 1));
-        (self.weight.min(u64::from(u32::MAX)) as u32).write(out);
-        (self.file_order.min(u32::MAX as usize) as u32).write(out);
+        out.push(pack_entry_flags(self.kind, self.is_explicit_short, self.cruise_only_prefix));
     }
 }
 
@@ -270,18 +309,6 @@ impl Fixed for Compound2Entry {
         out.push(u8::from(self.cruise_only2));
         self.dict_rank2.write(out);
     }
-}
-
-#[inline]
-pub(crate) fn pack_code(s: &str) -> u32 {
-    let mut bytes = [0; 4];
-    if s.len() <= 4 { bytes[..s.len()].copy_from_slice(s.as_bytes()); }
-    u32::from_be_bytes(bytes)
-}
-
-pub(crate) fn unpack_code(code: u32) -> String {
-    let b = code.to_be_bytes();
-    String::from_utf8_lossy(&b[..b.iter().position(|&v| v == 0).unwrap_or(4)]).into_owned()
 }
 
 /// Lossless 24-bit base-27 encoding for 1..=4 lowercase ASCII Tiger codes (preserves lex order).
@@ -350,6 +377,11 @@ impl Table {
     #[inline]
     pub fn read<T: Fixed>(&self, i: usize) -> Option<T> { T::read(self.row(i)?) }
     #[inline]
+    pub fn read_u24(&self, i: usize) -> Option<u32> {
+        let r = self.row(i)?;
+        (r.len() >= 3).then(|| read_le_u24(r))
+    }
+    #[inline]
     pub fn read_u32(&self, i: usize) -> Option<u32> {
         let r = self.row(i)?;
         (r.len() >= 4).then(|| read_le_u32(r))
@@ -414,31 +446,6 @@ impl Table {
         let idx = self.find(key)?;
         let start = self.offset + idx * self.stride;
         self.bytes.get(start..start + self.stride)
-    }
-    #[inline]
-    pub fn range(&self, key: u32) -> std::ops::Range<usize> {
-        let kb = usize::from(self.key_bytes).max(1);
-        if self.count == 0 || self.stride < kb { return 0..0; }
-        let Some(data) = self.data() else { return 0..0; };
-        let stride = self.stride;
-        let coarse = self.coarse.as_ref().map(|lock| lock.get_or_init(|| self.build_coarse()));
-        let lower = |target: u64| {
-            let (mut lo, mut hi) = if let Some(idx) = coarse {
-                let b = idx.samples.partition_point(|&v| u64::from(v) < target);
-                if b == 0 { return 0; }
-                let lo = (b - 1) * idx.step + 1;
-                let hi = if b < idx.samples.len() { b * idx.step } else { self.count };
-                (lo, hi)
-            } else {
-                (0, self.count)
-            };
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if u64::from(self.read_key(&data[mid * stride..])) < target { lo = mid + 1; } else { hi = mid; }
-            }
-            lo
-        };
-        lower(u64::from(key))..lower(u64::from(key) + 1)
     }
 }
 
@@ -1032,7 +1039,13 @@ fn build_csr(vocab_len: usize, sorted_c0: &[u16]) -> Vec<u32> {
 }
 
 const CORE_SOURCE_FILES: [&str; 4] = ["", "en_lexicon.tsv", "zh_lm.tsv", "tigress_ci.dict.yaml"];
-const COMPANION_COUNT_FILES: [&str; 2] = ["pinyin_lookup.tsv", "quick_symbols.tsv"];
+const COMPANION_FILES: [&str; 3] = ["tiger_roots.tsv", "pinyin_lookup.tsv", "quick_symbols.tsv"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheCompanionStatus {
+    UseEmbedded,
+    DiskOverride,
+}
 
 fn active_core_files(data_dir: &Path) -> [&'static str; 4] {
     let active_dict = if data_dir.join("tigress.dict.yaml").is_file() { "tigress.dict.yaml" } else { "tiger.dict.yaml" };
@@ -1059,7 +1072,7 @@ pub fn source_fingerprint(data_dir: &Path) -> u64 {
 }
 
 fn companion_fingerprint(data_dir: &Path) -> u64 {
-    hash_file_sizes(data_dir, &COMPANION_COUNT_FILES).max(1)
+    hash_file_sizes(data_dir, &COMPANION_FILES).max(1)
 }
 
 fn files_not_newer_than(data_dir: &Path, names: &[&str], compiled_path: &Path) -> bool {
@@ -1260,6 +1273,22 @@ pub(crate) fn write_compiled_for_dir(path: &Path, dict: &TigerDict, lexicon: &En
     w.table(csr_w35);
     w.table(csr_pc);
 
+    // Section 24: embedded zero-copy TGRCMP01 companion tables (roots, pinyin_lookup, quick_symbols)
+    let has_any_comp = COMPANION_FILES.iter().any(|name| source_dir.join(name).is_file());
+    let (comp_blob, pinyin_count, quick_symbol_count) = if has_any_comp {
+        let read_opt = |name: &str| fs::read_to_string(source_dir.join(name)).unwrap_or_default();
+        CompanionAssets::encode_from_strs(
+            &read_opt("tiger_roots.tsv"),
+            &read_opt("quick_symbols.tsv"),
+            &read_opt("pinyin_lookup.tsv"),
+        )?
+    } else {
+        (Vec::new(), 0usize, CompanionAssets::empty().quick_symbol_count())
+    };
+    let comp_start = w.data.len();
+    w.data.extend_from_slice(&comp_blob);
+    w.sections.push((comp_start, comp_blob.len(), 1));
+
     assert_eq!(w.sections.len(), TABLE_COUNT);
     w.data[..8].copy_from_slice(MAGIC); put(&mut w.data, 8, VERSION);
     let payload_len = (w.data.len() - HEADER_SIZE) as u64;
@@ -1268,8 +1297,7 @@ pub(crate) fn write_compiled_for_dir(path: &Path, dict: &TigerDict, lexicon: &En
     put(&mut w.data, 28, source_fingerprint(source_dir)); put(&mut w.data, 36, dict.total_char_weight);
     put(&mut w.data, 44, dict.char_count as u64); put(&mut w.data, 52, dict.code_entries as u64);
     put(&mut w.data, 60, lm.phrase_count as u64); w.data[68] = u8::from(lm.has_kn_meta());
-    let companion = tiger_store::CompanionAssets::load_from_dir(source_dir);
-    put(&mut w.data, 72, companion.pinyin_entry_count() as u64); put(&mut w.data, 80, companion.quick_symbol_count() as u64);
+    put(&mut w.data, 72, pinyin_count as u64); put(&mut w.data, 80, quick_symbol_count as u64);
     put(&mut w.data, 88, companion_fingerprint(source_dir));
     put(&mut w.data, 96, char_meta_present as u32);
     for (i, &(offset, count, stride)) in w.sections.iter().enumerate() {
@@ -1328,7 +1356,7 @@ pub(crate) fn cache_metadata(path: &Path, fingerprint: u64) -> Option<(usize, us
     Some((usize::try_from(u64::read(&h[72..])?).ok()?, usize::try_from(u64::read(&h[80..])?).ok()?))
 }
 
-pub(crate) fn inspect_compiled_cache(path: &Path, data_dir: &Path, has_yaml_sources: bool) -> Option<Option<(usize, usize)>> {
+pub(crate) fn inspect_compiled_cache(path: &Path, data_dir: &Path, has_yaml_sources: bool) -> Option<CacheCompanionStatus> {
     use std::io::Read;
     let mut file = fs::File::open(path).ok()?;
     let mut h = [0; HEADER_SIZE]; file.read_exact(&mut h).ok()?;
@@ -1338,34 +1366,59 @@ pub(crate) fn inspect_compiled_cache(path: &Path, data_dir: &Path, has_yaml_sour
     {
         return None;
     }
+    let any_disk_tsv = COMPANION_FILES.iter().any(|name| data_dir.join(name).is_file());
+    if !any_disk_tsv {
+        return Some(CacheCompanionStatus::UseEmbedded);
+    }
     let pinyin = usize::try_from(u64::read(&h[72..])?).ok()?;
-    let symbols = usize::try_from(u64::read(&h[80..])?).ok()?;
     let stored_comp_fp = u64::read(&h[88..])?;
-    let companion_valid = stored_comp_fp != 0
+    let companion_matches = stored_comp_fp != 0
         && stored_comp_fp == companion_fingerprint(data_dir)
         && !(pinyin == 0 && data_dir.join("pinyin_lookup.tsv").is_file())
-        && (!has_yaml_sources || files_not_newer_than(data_dir, &COMPANION_COUNT_FILES, path));
-    Some(companion_valid.then_some((pinyin, symbols)))
+        && (!has_yaml_sources || files_not_newer_than(data_dir, &COMPANION_FILES, path));
+    Some(if companion_matches {
+        CacheCompanionStatus::UseEmbedded
+    } else {
+        CacheCompanionStatus::DiskOverride
+    })
 }
 
 pub fn load_compiled(path: &Path) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
+    let (dict, lexicon, lm, _) = load_backing(Arc::new(MmapBytes::open_mmap(path)?), false)?;
+    Ok((dict, lexicon, lm))
+}
+
+pub(crate) fn load_compiled_with_companion(
+    path: &Path,
+) -> Result<(TigerDict, EnglishLexicon, ZhLm, Option<CompanionAssets>), String> {
     load_backing(Arc::new(MmapBytes::open_mmap(path)?), false)
 }
 
 pub fn load_compiled_from_bytes(bytes: &[u8]) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
+    let (dict, lexicon, lm, _) = load_compiled_from_bytes_with_companion(bytes)?;
+    Ok((dict, lexicon, lm))
+}
+
+pub(crate) fn load_compiled_from_bytes_with_companion(
+    bytes: &[u8],
+) -> Result<(TigerDict, EnglishLexicon, ZhLm, Option<CompanionAssets>), String> {
     header(bytes, true)?;
     load_backing(Arc::new(MmapBytes::from_vec(bytes.to_vec())), true)
 }
 
-fn load_backing(bytes: Arc<MmapBytes>, validate: bool) -> Result<(TigerDict, EnglishLexicon, ZhLm), String> {
+fn load_backing(
+    bytes: Arc<MmapBytes>,
+    validate: bool,
+) -> Result<(TigerDict, EnglishLexicon, ZhLm, Option<CompanionAssets>), String> {
     header(&bytes, false)?;
     let strides: [usize; TABLE_COUNT] = [
-        11, 12, 13, 9, 11,           // 0..5: dict (meta, codes, entries, chars, prefixes)
+        12, 6, 4, 4, 10,             // 0..5: dict (meta, codes, entries, chars, prefixes)
         15, 1,                       // 5..7: lexicon (entries, strings)
         3, 10, 4, 6, 4, 10,          // 7..13: lm (vocab, char_meta, bigrams, trigrams, words2, words35)
         4, 4, 4, 4,                  // 13..17: lm (x_left, x_right, pair_cohesion, max_pair_cohesion_first)
         12, 14,                      // 17..19: lm (compound2.dir, compound2.entries)
         4, 4, 4, 4, 4,               // 19..24: csr (bigrams, trigrams, words2, words35, pair_cohesion)
+        1,                           // 24: embedded zero-copy TGRCMP01 companion blob
     ];
     let mut tables = Vec::with_capacity(TABLE_COUNT);
     let mut end = HEADER_SIZE;
@@ -1379,11 +1432,11 @@ fn load_backing(bytes: Arc<MmapBytes>, validate: bool) -> Result<(TigerDict, Eng
             return Err("TGRDCT01 table exceeds remaining payload".into());
         }
         let key_bytes: u8 = match i {
-            0 | 3 | 7 => 3,
-            1 | 4 | 17 => 4,
+            0 | 1 | 4 | 7 => 3,
+            17 => 4,
             _ => 0,
         };
-        let coarse = (count >= 1024 && matches!(i, 0 | 1 | 3 | 4 | 17))
+        let coarse = (count >= 1024 && matches!(i, 0 | 1 | 4 | 17))
             .then(|| Arc::new(OnceLock::new()));
         tables.push(Table { bytes: Arc::clone(&bytes), offset, count, stride, key_bytes, coarse });
         end = next;
@@ -1424,6 +1477,19 @@ fn load_backing(bytes: Arc<MmapBytes>, validate: bool) -> Result<(TigerDict, Eng
         }
     }
 
+    let comp_table = tables.pop().unwrap();
+    let embedded_companion = if comp_table.count > 0 {
+        let shared: SharedBytes = bytes.clone();
+        Some(CompanionAssets::from_compiled_slice(
+            shared,
+            comp_table.offset,
+            comp_table.count,
+            validate,
+        )?)
+    } else {
+        None
+    };
+
     let csrs = tables.split_off(19);
     let mut t = tables.into_iter();
     let dict = TigerDict::from_mapped(
@@ -1444,7 +1510,7 @@ fn load_backing(bytes: Arc<MmapBytes>, validate: bool) -> Result<(TigerDict, Eng
         u64::read(&bytes[60..]).unwrap() as usize,
         validate,
     )?;
-    Ok((dict, lexicon, lm))
+    Ok((dict, lexicon, lm, embedded_companion))
 }
 
 #[cfg(test)]
@@ -1691,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn test_real_data_v4_compiled_size_and_zero_copy() {
+    fn test_real_data_v5_compiled_size_and_zero_copy() {
         let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         if !data_dir.join("tigress.dict.yaml").is_file() {
             return;
@@ -1704,15 +1770,17 @@ mod tests {
         }
         lm.build_compound2_index(&dict);
 
-        let path = temp_path("real_data_v4_size");
+        let path = temp_path("real_data_v5_size");
         let stats = write_compiled_for_dir(&path, &dict, &lexicon, &lm, &data_dir).unwrap();
+        // v5 embeds roots + pinyin_lookup + quick_symbols (7.13 MB raw TSVs) AND compacts TigerDict,
+        // keeping the entire all-in-one core.tigerdict under 10,500,000 bytes (down from 16.76 MB v4 + TSVs).
         assert!(
-            stats.file_bytes <= 12_000_000,
-            "v4 core.tigerdict exceeded 12,000,000 bytes: {} bytes",
+            stats.file_bytes <= 10_500_000,
+            "v5 core.tigerdict exceeded 10,500,000 bytes: {} bytes",
             stats.file_bytes
         );
 
-        let (d2, l2, lm2) = load_compiled(&path).unwrap();
+        let (d2, l2, lm2, comp) = load_compiled_with_companion(&path).unwrap();
         let _ = fs::remove_file(&path);
         // Probe lookups across all mapped tables and ensure zero HashMap materialization
         let (sample_tri_k, sample_tri_v) = lm.trigrams.items().into_iter().next().unwrap();
@@ -1730,6 +1798,14 @@ mod tests {
         assert!(lm2.max_pair_cohesion_first.owned.get().is_none());
         assert!(lm2.x_left.owned.get().is_none());
         assert!(lm2.x_right.owned.get().is_none());
+
+        // Verify embedded zero-copy companion tables
+        let comp = comp.expect("expected embedded v5 companion tables");
+        assert!(comp.pinyin_entry_count() > 90_000);
+        assert!(comp.quick_symbol_count() >= 700);
+        assert_eq!(comp.format_tiger_annotation("我"), "wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]");
+        assert!(!comp.lookup_pinyin("nihao", 8).is_empty());
+        assert!(!comp.lookup_symbols(";a", &[], 4).is_empty());
     }
 
     #[test]
@@ -1819,8 +1895,8 @@ mod tests {
 
         // Verify 1/2/3/4-letter active_entries parity & zero-copy DictEntryRef.
         for code in ["a", "m", "z", "aa", "ab", "az", "zz", "nonexistent", "qx", "a1", ""] {
-            let exp: Vec<_> = dict.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.weight)).collect();
-            let got: Vec<_> = d2.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.weight)).collect();
+            let exp: Vec<_> = dict.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.is_explicit_short, e.cruise_only_prefix)).collect();
+            let got: Vec<_> = d2.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.is_explicit_short, e.cruise_only_prefix)).collect();
             assert_eq!(got, exp, "active_entries mismatch for {code:?}");
             let exp_p = dict.best_prefix_completion(code).map(|p| (p.ch, p.weight));
             let got_p = d2.best_prefix_completion(code).map(|p| (p.ch, p.weight));

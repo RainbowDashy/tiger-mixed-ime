@@ -152,24 +152,24 @@ impl Engine {
         let has_yaml_sources = data_dir.join("tigress.dict.yaml").is_file() || data_dir.join("tiger.dict.yaml").is_file();
         let cache_paths: Vec<_> = user_dir.into_iter().chain(std::iter::once(data_dir)).map(|d| d.join("core.tigerdict")).collect();
         let cached = cache_paths.iter().find_map(|path| {
-            let counts = compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources)?;
-            compiled::load_compiled(path).ok().map(|assets| (assets, counts))
+            let status = compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources)?;
+            compiled::load_compiled_with_companion(path).ok().map(|assets| (assets, status))
         });
-        let ((dict, lexicon, mut lm), companion_counts) = if let Some((assets, counts)) = cached {
-            (assets, counts)
+        let ((dict, lexicon, mut lm, embedded_companion), companion_status) = if let Some((assets, status)) = cached {
+            (assets, Some(status))
         } else {
             let (dict, lexicon, mut lm) = Self::load_text_assets(data_dir)?;
             lm.build_compound2_index(&dict);
             let mut rebuilt = None;
             for path in &cache_paths {
                 if compiled::write_compiled_for_dir(path, &dict, &lexicon, &lm, data_dir).is_ok() {
-                    if let Ok(assets) = compiled::load_compiled(path) {
-                        rebuilt = Some((assets, compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources).flatten()));
+                    if let Ok(assets) = compiled::load_compiled_with_companion(path) {
+                        rebuilt = Some((assets, compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources)));
                         break;
                     }
                 }
             }
-            rebuilt.unwrap_or(((dict, lexicon, lm), None))
+            rebuilt.unwrap_or(((dict, lexicon, lm, None), None))
         };
 
         let model_dirs = build_model_search_dirs(data_dir, user_dir);
@@ -190,8 +190,13 @@ impl Engine {
             lm.set_neural(nn);
         }
 
-        let companion = Arc::new(match companion_counts {
-            Some((pinyin, symbols)) => CompanionAssets::load_from_dir_with_counts(data_dir, pinyin, symbols),
+        let companion = Arc::new(match companion_status {
+            Some(compiled::CacheCompanionStatus::UseEmbedded) => {
+                embedded_companion.unwrap_or_else(|| CompanionAssets::load_from_dir(data_dir))
+            }
+            Some(compiled::CacheCompanionStatus::DiskOverride) => {
+                CompanionAssets::with_disk_overrides(data_dir, embedded_companion)
+            }
             None => CompanionAssets::load_from_dir(data_dir),
         });
         let db_path = match user_dir {
@@ -234,9 +239,14 @@ impl Engine {
     }
 
     pub fn from_compiled_bytes(core_bytes: &[u8], roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Result<Self, String> {
-        let (dict, lexicon, lm) = compiled::load_compiled_from_bytes(core_bytes)?;
+        let (dict, lexicon, lm, embedded_companion) = compiled::load_compiled_from_bytes_with_companion(core_bytes)?;
+        let companion = if roots_tsv.is_empty() && quick_symbols_tsv.is_empty() && pinyin_tsv.is_empty() {
+            embedded_companion.unwrap_or_else(CompanionAssets::empty)
+        } else {
+            CompanionAssets::from_strs_with_fallback(roots_tsv, quick_symbols_tsv, pinyin_tsv, embedded_companion)
+        };
         Ok(Self::assemble(
-            dict, lexicon, lm, Arc::new(CompanionAssets::from_strs(roots_tsv, quick_symbols_tsv, pinyin_tsv)),
+            dict, lexicon, lm, Arc::new(companion),
             Arc::new(UserStore::open_in_memory()?), PackManager::empty(),
         ))
     }
@@ -331,8 +341,8 @@ impl Engine {
                 }
             };
             if let Some(root) = self.companion.root_info(ch) {
-                info.root_split = root.annotated_split.clone();
-                info.pinyin = root.tone_pinyin.clone();
+                info.root_split = root.annotated_split;
+                info.pinyin = root.tone_pinyin;
             }
             Some(info)
         }).collect()

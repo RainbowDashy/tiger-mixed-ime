@@ -215,17 +215,14 @@ async function bootEngine(savedSyncJson, savedPhrasesJson, savedConfigJson) {
   self.postMessage({ type: "progress", phase: "core", label: "正在加载 WASM 核心词典…", percent: 10 });
   await initWasm();
 
-  const [coreBytes, rootsTsv, quickSymTsv, pinyinTsv, scenariosJson, manifestText] = await Promise.all([
+  const [coreBytes, scenariosJson, manifestText] = await Promise.all([
     fetchBytesWithProgress("./assets/core.tigerdict", cache, null),
-    fetchTextAsset("./assets/tiger_roots.tsv", cache),
-    fetchTextAsset("./assets/quick_symbols.tsv", cache),
-    fetchTextAsset("./assets/pinyin_lookup.tsv", cache),
     fetchTextAsset("./assets/demo_sentences.json", cache).catch(() => "[]"),
     fetchManifestText("./assets/models/manifest.json").catch(() => "{}")
   ]);
 
   self.postMessage({ type: "progress", phase: "core", label: "正在构建双轨词图索引…", percent: 80 });
-  sandbox = new TigerWasmSandbox(coreBytes, rootsTsv, quickSymTsv, pinyinTsv, scenariosJson, nowSecs());
+  sandbox = new TigerWasmSandbox(coreBytes, "", "", "", scenariosJson, nowSecs());
 
   const devManifest = await fetchTextAsset("./assets/packs/developer/manifest.json", cache).catch(() => null);
   if (devManifest) {

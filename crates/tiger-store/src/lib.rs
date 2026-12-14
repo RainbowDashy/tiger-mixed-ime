@@ -21,7 +21,7 @@ use tiger_types::{
     UserSyncPersonalEntity, UserSyncSnapshot,
 };
 
-pub use companion::CompanionAssets;
+pub use companion::{CompanionAssets, SharedBytes};
 use companion::{expand_macros_now, is_cjk_char};
 
 pub const DEFAULT_HABIT_HALF_LIFE_TICKS: u64 = 10_000;
@@ -1502,10 +1502,10 @@ impl UserStore {
                 ch: ch_str, pinyin: String::new(), full_code: String::new(), short_code: String::new(), root_split: String::new(), lookup_count: 0, updated_at: ts,
             });
             if let Some(info) = assets.root_info(ch) {
-                if !info.tone_pinyin.is_empty() { e.pinyin = info.tone_pinyin.clone(); }
-                if !info.full_code.is_empty() { e.full_code = info.full_code.clone(); }
-                if !info.short_code.is_empty() { e.short_code = info.short_code.clone(); }
-                if !info.annotated_split.is_empty() { e.root_split = info.annotated_split.clone(); }
+                if !info.tone_pinyin.is_empty() { e.pinyin = info.tone_pinyin; }
+                if !info.full_code.is_empty() { e.full_code = info.full_code; }
+                if !info.short_code.is_empty() { e.short_code = info.short_code; }
+                if !info.annotated_split.is_empty() { e.root_split = info.annotated_split; }
             }
             e.lookup_count = e.lookup_count.saturating_add(1);
             e.updated_at = ts;

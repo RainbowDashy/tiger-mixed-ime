@@ -133,6 +133,48 @@ fn gate_compiled_only_android_bundle_loads_without_yaml() {
     let compiled_path = bundle_dir.path.join("core.tigerdict");
     text_engine.compile_to_file(&compiled_path).unwrap();
 
+    // 1. Slimmed v5 compiled-only bundle: ONLY core.tigerdict, ZERO .tsv files on disk.
+    assert!(!bundle_dir.path.join("tigress.dict.yaml").exists());
+    assert!(!bundle_dir.path.join("tiger.dict.yaml").exists());
+    assert!(!bundle_dir.path.join("pinyin_lookup.tsv").exists());
+    assert!(!bundle_dir.path.join("quick_symbols.tsv").exists());
+    assert!(!bundle_dir.path.join("tiger_roots.tsv").exists());
+
+    let slim_engine = Engine::load_from_dir(&bundle_dir.path).unwrap();
+    let ss = slim_engine.stats();
+    assert!(ss.tiger_char_count > 50_000, "unexpected tiger_char_count={}", ss.tiger_char_count);
+    assert!(ss.pinyin_entry_count > 0, "expected non-zero embedded pinyin_entry_count");
+    assert!(ss.quick_symbol_count >= 700, "expected embedded quick symbols");
+
+    let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
+    let slim_decode = type_sequence(&slim_engine, &mut Session::new(cfg.clone()), "attupgreviewvujggithubjzjxyc");
+    assert!(!slim_decode.candidates.is_empty());
+    assert!(slim_decode.candidates[0].text.contains("GitHub"));
+
+    let slim_lookup = type_sequence(&slim_engine, &mut Session::new(cfg.clone()), "`nihao");
+    assert_eq!(slim_lookup.mode, InputMode::ReverseLookup);
+    assert!(!slim_lookup.candidates.is_empty());
+    assert!(!slim_lookup.candidates[0].comment.as_deref().unwrap_or("").is_empty());
+
+    let slim_root = slim_engine.lookup_chars("虎", false);
+    assert_eq!(slim_root.len(), 1);
+    assert!(!slim_root[0].root_split.is_empty());
+
+    // WASM / in-memory bytes path with empty TSV strings must also mount embedded v5 companion tables.
+    let compiled_bytes = fs::read(&compiled_path).unwrap();
+    let bytes_engine = Engine::from_compiled_bytes(&compiled_bytes, "", "", "").unwrap();
+    assert_eq!(bytes_engine.stats().pinyin_entry_count, ss.pinyin_entry_count);
+    assert_eq!(bytes_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
+
+    // 2. Partial disk override: only pinyin_lookup.tsv on disk overrides pinyin while keeping embedded roots.
+    let partial_dir = TempDirGuard::new("tiger_gate_partial_override");
+    fs::copy(&compiled_path, partial_dir.path.join("core.tigerdict")).unwrap();
+    fs::write(partial_dir.path.join("pinyin_lookup.tsv"), "ni\t你\t100\nhao\t好\t100\n").unwrap();
+    let partial_engine = Engine::load_from_dir(&partial_dir.path).unwrap();
+    assert_eq!(partial_engine.stats().pinyin_entry_count, 2);
+    assert_eq!(partial_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
+
+    // 3. Full companion TSV copy alongside core.tigerdict (with newer mtimes) + subsequent override.
     let compiled_mtime = fs::metadata(&compiled_path).and_then(|m| m.modified()).unwrap();
     let fresh_mtime = compiled_mtime + std::time::Duration::from_secs(60);
     for name in ["pinyin_lookup.tsv", "quick_symbols.tsv", "tiger_roots.tsv"] {
@@ -142,15 +184,12 @@ fn gate_compiled_only_android_bundle_loads_without_yaml() {
         fs::copy(&src, &dst).unwrap();
         let _ = fs::OpenOptions::new().write(true).open(&dst).and_then(|f| f.set_modified(fresh_mtime));
     }
-    assert!(!bundle_dir.path.join("tigress.dict.yaml").exists());
-    assert!(!bundle_dir.path.join("tiger.dict.yaml").exists());
 
     let bundle_engine = Engine::load_from_dir(&bundle_dir.path).unwrap();
     let bs = bundle_engine.stats();
     assert!(bs.tiger_char_count > 50_000, "unexpected tiger_char_count={}", bs.tiger_char_count);
     assert!(bs.pinyin_entry_count > 0, "expected non-zero pinyin_entry_count");
 
-    let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
     let decode_snap = type_sequence(&bundle_engine, &mut Session::new(cfg.clone()), "attupgreviewvujggithubjzjxyc");
     assert!(!decode_snap.candidates.is_empty());
     assert!(decode_snap.candidates[0].text.contains("GitHub"));

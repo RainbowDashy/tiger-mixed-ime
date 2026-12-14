@@ -41,7 +41,9 @@ pub struct TigerWasmSandbox {
 
 #[wasm_bindgen]
 impl TigerWasmSandbox {
-    /// Initialize the sandbox from compiled `core.tigerdict` (`TGRDCT01`) bytes and companion TSVs.
+    /// Initialize the sandbox from compiled `core.tigerdict` (`TGRDCT01` v5) bytes and optional
+    /// companion TSV overrides. When `roots_tsv`, `quick_symbols_tsv`, and `pinyin_tsv` are empty,
+    /// embedded zero-copy `TGRCMP01` companion tables inside `core_bytes` are mounted directly.
     #[wasm_bindgen(constructor)]
     pub fn new(
         core_bytes: &[u8],

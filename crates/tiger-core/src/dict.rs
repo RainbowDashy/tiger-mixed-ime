@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use crate::compiled::{
-    Cp24, Fixed, Table, pack_code, pack_code24, read_le_u24, unpack_code, unpack_code24,
-    write_le_u24,
+    Cp24, Fixed, Table, U24Key, pack_code24, pack_entry_flags, read_le_u16, read_le_u24,
+    unpack_code24, unpack_entry_flags, write_le_u24,
 };
 use std::collections::{HashMap, HashSet};
 use tiger_types::{CharCodeInfo, CodeBadge, SpanKind};
@@ -124,22 +124,22 @@ struct MappedDict {
 }
 
 impl MappedDict {
-    fn build_pack_code_prefix2(table: &Table) -> Box<[u32; 677]> {
+    fn build_code24_prefix2(table: &Table) -> Box<[u32; 677]> {
         let mut starts = Box::new([0u32; 677]);
         let mut lo = 0usize;
         for b0 in 0u8..26 {
             for b1 in 0u8..26 {
-                let target = u32::from_be_bytes([b'a' + b0, b'a' + b1, 0, 0]);
+                let target = (u32::from(b0 + 1) * 27 + u32::from(b1 + 1)) * 27 * 27;
                 let mut step = 1usize;
                 let mut hi = lo;
-                while hi < table.count && table.read_u32(hi).is_some_and(|v| v < target) {
+                while hi < table.count && table.read_u24(hi).is_some_and(|v| v < target) {
                     lo = hi + 1;
                     hi = lo.saturating_add(step).min(table.count);
                     step <<= 1;
                 }
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    if table.read_u32(mid).is_some_and(|v| v < target) {
+                    if table.read_u24(mid).is_some_and(|v| v < target) {
                         lo = mid + 1;
                     } else {
                         hi = mid;
@@ -153,41 +153,41 @@ impl MappedDict {
     }
 
     #[inline]
-    fn find_pack_code(table: &Table, index: &OnceLock<Box<[u32; 677]>>, code: &str) -> Option<usize> {
+    fn find_code24(table: &Table, index: &OnceLock<Box<[u32; 677]>>, code: &str) -> Option<usize> {
         let bytes = code.as_bytes();
         let len = bytes.len();
         if len == 0 || len > 4 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
             return None;
         }
-        let key = pack_code(code);
-        let starts = index.get_or_init(|| Self::build_pack_code_prefix2(table));
+        let key = pack_code24(code);
+        let starts = index.get_or_init(|| Self::build_code24_prefix2(table));
         if len == 1 {
             let b0 = (bytes[0] - b'a') as usize;
             let hi = starts[b0 * 26] as usize;
-            if hi > 0 && table.read_u32(hi - 1) == Some(key) {
+            if hi > 0 && table.read_u24(hi - 1) == Some(key) {
                 return Some(hi - 1);
             }
             let lo = if b0 == 0 { 0 } else { starts[b0 * 26 - 1] as usize };
-            return table.find_in_range(&key, lo, hi);
+            return table.find_in_range(&U24Key(key), lo, hi);
         }
         let idx = (bytes[0] - b'a') as usize * 26 + (bytes[1] - b'a') as usize;
         let lo = starts[idx] as usize;
         if len == 2 {
-            return (lo < table.count && table.read_u32(lo) == Some(key)).then_some(lo);
+            return (lo < table.count && table.read_u24(lo) == Some(key)).then_some(lo);
         }
         let hi = starts[idx + 1] as usize;
-        let search_lo = if lo < hi && table.read_u32(lo).is_some_and(|v| v < key) { lo + 1 } else { lo };
-        table.find_in_range(&key, search_lo, hi)
+        let search_lo = if lo < hi && table.read_u24(lo).is_some_and(|v| v < key) { lo + 1 } else { lo };
+        table.find_in_range(&U24Key(key), search_lo, hi)
     }
 
     #[inline]
     fn find_code(&self, code: &str) -> Option<usize> {
-        Self::find_pack_code(&self.codes, &self.code_prefix2, code)
+        Self::find_code24(&self.codes, &self.code_prefix2, code)
     }
 
     #[inline]
     fn find_prefix(&self, prefix: &str) -> Option<usize> {
-        Self::find_pack_code(&self.prefixes, &self.prefix_prefix2, prefix)
+        Self::find_code24(&self.prefixes, &self.prefix_prefix2, prefix)
     }
 }
 
@@ -450,16 +450,28 @@ impl TigerDict {
 
     fn char_items(&self, ch: char) -> Option<Cow<'_, [CharCodeItem]>> {
         if let Some(m) = &self.mapped {
-            if !self.contains_char(ch) { return None; }
-            let items = m.chars.range(ch as u32).filter_map(|i| {
-                let row = m.chars.row(i)?;
-                let code = unpack_code24(read_le_u24(&row[3..]))?;
-                let ei = read_le_u24(&row[6..]) as usize;
-                let e = m.entries.read::<DictEntry>(ei)?;
-                Some(CharCodeItem { code, kind: e.kind, is_explicit_short: e.is_explicit_short, cruise_only_prefix: e.cruise_only_prefix })
-            }).collect();
+            let idx = m.meta.find(&Cp24(ch))?;
+            let lo = read_le_u24(&m.meta.row(idx)?[9..]) as usize;
+            let hi = if idx + 1 < m.meta.count {
+                read_le_u24(&m.meta.row(idx + 1)?[9..]) as usize
+            } else {
+                m.chars.count
+            };
+            if lo > hi || hi > m.chars.count {
+                return None;
+            }
+            let items = (lo..hi)
+                .filter_map(|i| {
+                    let row = m.chars.row(i)?;
+                    let code = unpack_code24(read_le_u24(row))?;
+                    let (kind, is_explicit_short, cruise_only_prefix) = unpack_entry_flags(row[3])?;
+                    Some(CharCodeItem { code, kind, is_explicit_short, cruise_only_prefix })
+                })
+                .collect();
             Some(Cow::Owned(items))
-        } else { self.by_char.get(&ch).map(|v| Cow::Borrowed(v.as_slice())) }
+        } else {
+            self.by_char.get(&ch).map(|v| Cow::Borrowed(v.as_slice()))
+        }
     }
 
     pub(crate) fn from_mapped(tables: Vec<Table>, total_char_weight: f64, char_count: usize, code_entries: usize, validate: bool) -> Result<Self, String> {
@@ -470,36 +482,60 @@ impl TigerDict {
         let (meta, codes, entries, chars, prefixes) = (t.next().unwrap(), t.next().unwrap(), t.next().unwrap(), t.next().unwrap(), t.next().unwrap());
         if validate {
             let mut prev_meta: Option<char> = None;
+            let mut prev_char_csr = 0usize;
             for i in 0..meta.count {
-                let (ch, _) = decode_meta(meta.row(i).unwrap()).ok_or("Invalid compiled character metadata")?;
+                let row = meta.row(i).ok_or("Invalid compiled character metadata")?;
+                let (ch, _) = decode_meta(row).ok_or("Invalid compiled character metadata")?;
                 if prev_meta.is_some_and(|p| p >= ch) {
                     return Err("Unsorted compiled character metadata".into());
                 }
+                let csr_start = read_le_u24(&row[9..]) as usize;
+                if (i == 0 && csr_start != 0) || csr_start < prev_char_csr || csr_start > chars.count {
+                    return Err("Invalid compiled reverse dictionary CSR range".into());
+                }
+                prev_char_csr = csr_start;
                 prev_meta = Some(ch);
             }
-            for i in 0..entries.count { entries.read::<DictEntry>(i).ok_or("Invalid compiled dictionary entry")?; }
+            for i in 0..entries.count {
+                entries.read::<DictEntry>(i).ok_or("Invalid compiled dictionary entry")?;
+            }
             let mut prev_code: Option<u32> = None;
+            let mut prev_entry_csr = 0usize;
             for i in 0..codes.count {
-                let (code, start, len) = codes.read::<(u32,u32,u32)>(i).unwrap();
-                if prev_code.is_some_and(|p| p >= code) {
+                let row = codes.row(i).ok_or("Invalid compiled dictionary codes")?;
+                let code24 = read_le_u24(row);
+                if unpack_code24(code24).is_none() {
+                    return Err("Invalid compiled dictionary code24".into());
+                }
+                if prev_code.is_some_and(|p| p >= code24) {
                     return Err("Unsorted compiled dictionary codes".into());
                 }
-                prev_code = Some(code);
-                if (start as usize).checked_add(len as usize).is_none_or(|end| end > entries.count) {
+                prev_code = Some(code24);
+                let start = read_le_u24(&row[3..]) as usize;
+                if (i == 0 && start != 0) || start < prev_entry_csr || start > entries.count {
                     return Err("Invalid compiled dictionary range".into());
                 }
+                prev_entry_csr = start;
             }
             for i in 0..chars.count {
                 let row = chars.row(i).ok_or("Invalid compiled reverse dictionary")?;
-                let _ch = Cp24::read(row).ok_or("Invalid compiled reverse dictionary")?;
-                let _code = unpack_code24(read_le_u24(&row[3..])).ok_or("Invalid compiled reverse dictionary")?;
-                let idx = read_le_u24(&row[6..]) as usize;
-                if idx >= entries.count {
+                if unpack_code24(read_le_u24(row)).is_none() || unpack_entry_flags(row[3]).is_none() {
                     return Err("Invalid compiled reverse dictionary".into());
                 }
             }
+            let mut prev_pref: Option<u32> = None;
             for i in 0..prefixes.count {
-                prefixes.read::<(u32, Cp24, u32)>(i).ok_or("Invalid compiled prefix completion")?;
+                let row = prefixes.row(i).ok_or("Invalid compiled prefix completion")?;
+                let code24 = read_le_u24(row);
+                if unpack_code24(code24).is_none() {
+                    return Err("Invalid compiled prefix completion".into());
+                }
+                if prev_pref.is_some_and(|p| p >= code24) {
+                    return Err("Unsorted compiled prefix completions".into());
+                }
+                prev_pref = Some(code24);
+                Cp24::read(&row[3..]).ok_or("Invalid compiled prefix completion")?;
+                u32::read(&row[6..]).ok_or("Invalid compiled prefix completion")?;
             }
         }
         Ok(Self {
@@ -525,48 +561,84 @@ impl TigerDict {
             }
             return Ok(());
         }
-        let mut meta: Vec<_> = self.char_meta.iter().collect(); meta.sort_unstable_by_key(|(c,_)| **c);
-        sections.push((data.len(), meta.len(), 11));
-        for (&ch, m) in meta {
-            Cp24(ch).write(data);
-            (m.max_weight.min(u64::from(u32::MAX)) as u32).write(data);
-            data.push(u8::from(m.is_one_jian));
-            let one_byte = m.one_jian_code.as_deref()
-                .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase())
-                .map_or(0u8, |s| s.as_bytes()[0]);
-            data.push(one_byte);
-            let stem_bytes = m.stem2.as_deref()
-                .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase()))
-                .map_or([0u8; 2], |s| [s.as_bytes()[0], s.as_bytes()[1]]);
-            data.extend_from_slice(&stem_bytes);
-        }
-        let mut buckets: Vec<_> = self.by_code.iter().collect(); buckets.sort_unstable_by_key(|(c,_)| *c);
-        let (mut entries, mut chars) = (Vec::new(), Vec::new());
-        sections.push((data.len(), buckets.len(), 12));
+
+        let mut buckets: Vec<_> = self.by_code.iter().collect();
+        buckets.sort_unstable_by_key(|(c, _)| pack_code24(c));
+
+        let mut entries: Vec<DictEntry> = Vec::new();
+        let mut code_rows: Vec<(u32, u32)> = Vec::with_capacity(buckets.len());
+        let mut by_char_rows: HashMap<char, Vec<(u32, u8)>> = HashMap::with_capacity(self.char_meta.len());
         for (code, bucket) in buckets {
-            pack_code(code).write(data); (entries.len() as u32).write(data); (bucket.len() as u32).write(data);
             let code24 = pack_code24(code);
+            if unpack_code24(code24).is_none() {
+                return Err(format!("Invalid Tiger code {code:?} for v5 encoding"));
+            }
+            code_rows.push((code24, entries.len() as u32));
             for e in bucket {
-                chars.push((e.ch, code24, entries.len() as u32));
+                let pf = pack_entry_flags(e.kind, e.is_explicit_short, e.cruise_only_prefix);
+                by_char_rows.entry(e.ch).or_default().push((code24, pf));
                 entries.push(*e);
             }
         }
         if entries.len() > 0x00FF_FFFF {
-            return Err("TigerDict entry count exceeds v4 24-bit index limit".into());
+            return Err("TigerDict entry count exceeds v5 24-bit index limit".into());
         }
-        sections.push((data.len(), entries.len(), DictEntry::SIZE));
-        for e in entries { e.write(data); }
-        chars.sort_unstable();
-        sections.push((data.len(), chars.len(), 9));
-        for (ch, code24, entry_idx) in chars {
+
+        let mut meta: Vec<_> = self.char_meta.iter().collect();
+        meta.sort_unstable_by_key(|(c, _)| **c);
+        let mut flat_chars: Vec<(u32, u8)> = Vec::with_capacity(entries.len());
+
+        // Table 0: dict.meta (stride 12: Cp24 + max_weight u32 + packed_jian_stem u16 + char_csr_start u24)
+        sections.push((data.len(), meta.len(), 12));
+        for (&ch, m) in meta {
+            if flat_chars.len() > 0x00FF_FFFF {
+                return Err("TigerDict reverse char count exceeds v5 24-bit index limit".into());
+            }
             Cp24(ch).write(data);
-            write_le_u24(code24, data);
-            write_le_u24(entry_idx, data);
+            (m.max_weight.min(u64::from(u32::MAX)) as u32).write(data);
+            encode_jian_stem(m).write(data);
+            write_le_u24(flat_chars.len() as u32, data);
+            if let Some(mut rows) = by_char_rows.remove(&ch) {
+                rows.sort_unstable();
+                flat_chars.extend(rows);
+            }
         }
-        let mut prefixes: Vec<_> = self.prefix_map.iter().collect(); prefixes.sort_unstable_by_key(|(c,_)| *c);
-        sections.push((data.len(), prefixes.len(), 11));
+        if flat_chars.len() > 0x00FF_FFFF {
+            return Err("TigerDict reverse char count exceeds v5 24-bit index limit".into());
+        }
+
+        // Table 1: dict.codes (stride 6: code24 u24 + entry_csr_start u24)
+        sections.push((data.len(), code_rows.len(), 6));
+        for (code24, start) in code_rows {
+            write_le_u24(code24, data);
+            write_le_u24(start, data);
+        }
+
+        // Table 2: dict.entries (stride 4: Cp24 + packed_kind_flags u8)
+        sections.push((data.len(), entries.len(), DictEntry::SIZE));
+        for e in entries {
+            e.write(data);
+        }
+
+        // Table 3: dict.chars (stride 4: code24 u24 + packed_kind_flags u8)
+        sections.push((data.len(), flat_chars.len(), 4));
+        for (code24, pf) in flat_chars {
+            write_le_u24(code24, data);
+            data.push(pf);
+        }
+
+        // Table 4: dict.prefixes (stride 10: code24 u24 + Cp24 + weight u32)
+        let mut prefixes: Vec<_> = self.prefix_map.iter().collect();
+        prefixes.sort_unstable_by_key(|(c, _)| pack_code24(c));
+        sections.push((data.len(), prefixes.len(), 10));
         for (code, p) in prefixes {
-            (pack_code(code), Cp24(p.ch), p.weight.min(u64::from(u32::MAX)) as u32).write(data);
+            let code24 = pack_code24(code);
+            if unpack_code24(code24).is_none() {
+                return Err(format!("Invalid Tiger prefix {code:?} for v5 encoding"));
+            }
+            write_le_u24(code24, data);
+            Cp24(p.ch).write(data);
+            (p.weight.min(u64::from(u32::MAX)) as u32).write(data);
         }
         Ok(())
     }
@@ -616,8 +688,10 @@ impl TigerDict {
     #[inline]
     pub fn best_prefix_completion(&self, prefix: &str) -> Option<PrefixCompletion> {
         if let Some(m) = &self.mapped {
-            let (_, ch, weight) = m.prefixes.read::<(u32, Cp24, u32)>(m.find_prefix(prefix)?)?;
-            return Some(PrefixCompletion { ch: ch.0, weight: u64::from(weight) });
+            let row = m.prefixes.row(m.find_prefix(prefix)?)?;
+            let ch = Cp24::read(&row[3..])?.0;
+            let weight = u32::read(&row[6..])?;
+            return Some(PrefixCompletion { ch, weight: u64::from(weight) });
         }
         self.prefix_map.get(prefix).copied()
     }
@@ -637,11 +711,14 @@ impl TigerDict {
     pub fn active_entries<'a>(&'a self, code: &str, allow_single1: bool) -> impl Iterator<Item = (usize, DictEntryRef<'a>)> {
         let source = if let Some(m) = &self.mapped {
             m.find_code(code)
-                .and_then(|i| m.codes.read::<(u32, u32, u32)>(i))
-                .and_then(|(_, start, len)| {
-                    let s = start as usize;
-                    let e = s.checked_add(len as usize)?;
-                    if e > m.entries.count || m.entries.stride != DictEntry::SIZE {
+                .and_then(|i| {
+                    let s = read_le_u24(&m.codes.row(i)?[3..]) as usize;
+                    let e = if i + 1 < m.codes.count {
+                        read_le_u24(&m.codes.row(i + 1)?[3..]) as usize
+                    } else {
+                        m.entries.count
+                    };
+                    if s > e || e > m.entries.count || m.entries.stride != DictEntry::SIZE {
                         return None;
                     }
                     let byte_start = m.entries.offset.checked_add(s.checked_mul(DictEntry::SIZE)?)?;
@@ -667,8 +744,13 @@ impl TigerDict {
     pub(crate) fn collect_char_2codes(&self, max_rank: usize) -> HashMap<char, Vec<Char2CodeEntry>> {
         let mut out: HashMap<char, Vec<Char2CodeEntry>> = HashMap::new();
         let codes: Vec<String> = if let Some(m) = &self.mapped {
-            (0..m.codes.count).filter_map(|i| m.codes.read::<u32>(i)).map(unpack_code).filter(|c| c.len() == 2).collect()
-        } else { self.by_code.keys().filter(|c| c.len() == 2).cloned().collect() };
+            (0..m.codes.count)
+                .filter_map(|i| m.codes.read_u24(i).and_then(unpack_code24))
+                .filter(|c| c.len() == 2)
+                .collect()
+        } else {
+            self.by_code.keys().filter(|c| c.len() == 2).cloned().collect()
+        };
         for code in &codes {
             let b = code.as_bytes();
             for (dict_rank, entry) in self.active_entries(code, false).take(max_rank) {
@@ -741,28 +823,44 @@ fn tier_sort_order(kind: SpanKind) -> u8 {
     }
 }
 
+fn encode_jian_stem(m: &CharMeta) -> u16 {
+    let one_idx: u16 = m.one_jian_code.as_deref()
+        .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase())
+        .map_or(0, |s| u16::from(s.as_bytes()[0] - b'a') + 1);
+    let stem2_idx: u16 = m.stem2.as_deref()
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase()))
+        .map_or(0, |s| {
+            let b = s.as_bytes();
+            1 + u16::from(b[0] - b'a') * 26 + u16::from(b[1] - b'a')
+        });
+    (u16::from(m.is_one_jian) * 27 + one_idx) * 677 + stem2_idx
+}
+
 fn decode_meta(b: &[u8]) -> Option<(char, CharMeta)> {
-    if b.len() < 11 { return None; }
+    if b.len() < 12 { return None; }
     let ch = Cp24::read(b)?.0;
     let max_weight = u64::from(u32::read(&b[3..])?);
-    let flags = b[7];
-    if flags > 1 { return None; }
-    let one_jian_code = match b[8] {
-        0 => None,
-        c if c.is_ascii_lowercase() => Some(String::from(c as char)),
-        _ => return None,
+    let packed = read_le_u16(&b[7..]);
+    if packed >= 2 * 27 * 677 { return None; }
+    let stem2_idx = packed % 677;
+    let rem = packed / 677;
+    let one_idx = rem % 27;
+    let is_one_jian = rem / 27 != 0;
+    let one_jian_code = if one_idx == 0 {
+        None
+    } else {
+        Some(String::from((b'a' + (one_idx - 1) as u8) as char))
     };
-    let stem2 = match [b[9], b[10]] {
-        [0, 0] => None,
-        [a, c] if a.is_ascii_lowercase() && c.is_ascii_lowercase() => {
-            let mut s = String::with_capacity(2);
-            s.push(a as char);
-            s.push(c as char);
-            Some(s)
-        }
-        _ => return None,
+    let stem2 = if stem2_idx == 0 {
+        None
+    } else {
+        let v = stem2_idx - 1;
+        let mut s = String::with_capacity(2);
+        s.push((b'a' + (v / 26) as u8) as char);
+        s.push((b'a' + (v % 26) as u8) as char);
+        Some(s)
     };
-    Some((ch, CharMeta { max_weight, is_one_jian: flags != 0, one_jian_code, stem2 }))
+    Some((ch, CharMeta { max_weight, is_one_jian, one_jian_code, stem2 }))
 }
 
 #[cfg(test)]
