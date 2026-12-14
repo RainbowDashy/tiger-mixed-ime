@@ -98,7 +98,7 @@ Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "Launch Tig
 
 [Code]
 type
-  TFileTime = record
+  TWinFileTime = record
     dwLowDateTime: DWORD;
     dwHighDateTime: DWORD;
   end;
@@ -128,7 +128,7 @@ function GetCurrentProcess(): THandle;
 function GetCurrentProcessId(): DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 
-function GetProcessTimes(hProcess: THandle; var lpCreationTime, lpExitTime, lpKernelTime, lpUserTime: TFileTime): BOOL;
+function GetProcessTimes(hProcess: THandle; var lpCreationTime, lpExitTime, lpKernelTime, lpUserTime: TWinFileTime): BOOL;
   external 'GetProcessTimes@kernel32.dll stdcall';
 
 function InitializeSetup(): Boolean;
@@ -164,7 +164,7 @@ end;
 
 procedure SetInstallerRunningGuard();
 var
-  CreateFt, ExitFt, KernelFt, UserFt: TFileTime;
+  CreateFt, ExitFt, KernelFt, UserFt: TWinFileTime;
   CreateTime64: Int64;
   OwnerVal: string;
 begin
@@ -300,9 +300,10 @@ begin
     if (not ExecOk) or (ResultCode <> 0) then
     begin
       SuppressibleMsgBox(
-        Format('Failed to register 64-bit TSF component "%s" (exit code %d).' + #13#10 +
-               'Tiger Mixed IME may not appear in the Windows input switcher until registered as Administrator.',
-               [Dll64, ResultCode]),
+        Format(
+          'Failed to register 64-bit TSF component "%s" (exit code %d).' + #13#10 +
+          'Tiger Mixed IME may not appear in the Windows input switcher until registered as Administrator.', [Dll64, ResultCode]
+        ),
         mbError,
         MB_OK,
         IDOK
