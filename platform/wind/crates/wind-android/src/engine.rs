@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tiger_core::{AsyncEngineHost, Engine};
+use tiger_core::{load_persisted_config, AsyncEngineHost, Engine};
 use tiger_types::{
     CandidateView, DecodeConfig, InputMode, KeyAction as TigerKeyAction, SessionSnapshot, SpanKind,
     UpsertPhraseRequest, UserSyncSnapshot,
@@ -28,7 +28,7 @@ use crate::types::{
 pub const SCHEMA_TIGER: &str = "tiger";
 pub const SCHEMA_ENGLISH: &str = "english";
 const DEFAULT_MOBILE_PAGE_SIZE: usize = 12;
-const MAX_COLLECTED_PAGES: usize = 4;
+const MAX_COLLECTED_PAGES: usize = 32;
 const INPUT_SCOPE_PASSWORD_BIT: u32 = 1u32 << 31;
 const MOD_SHIFT: u32 = 0x01;
 const MOD_SHORTCUT_MASK: u32 = 0x0E; // Ctrl | Alt | Meta
@@ -88,8 +88,11 @@ impl LocalStats {
             .unwrap_or_default()
     }
 
-    fn save(&self, user_dir: &Path) {
-        if fs::create_dir_all(user_dir).is_err() {
+    fn save(&self, user_dir: Option<&Path>) {
+        let Some(user_dir) = user_dir else {
+            return;
+        };
+        if user_dir.as_os_str().is_empty() || fs::create_dir_all(user_dir).is_err() {
             return;
         }
         let path = user_dir.join(STATS_FILE);
@@ -100,6 +103,21 @@ impl LocalStats {
         {
             let _ = fs::remove_file(&tmp);
         }
+    }
+
+    fn merge_from(&mut self, other: &Self) -> bool {
+        if other.days.is_empty() {
+            return false;
+        }
+        for (date, rec) in &other.days {
+            let dst = self.days.entry(date.clone()).or_default();
+            dst.chinese = dst.chinese.saturating_add(rec.chinese);
+            dst.english = dst.english.saturating_add(rec.english);
+            dst.commits = dst.commits.saturating_add(rec.commits);
+            dst.top1_commits = dst.top1_commits.saturating_add(rec.top1_commits);
+            dst.total_keys = dst.total_keys.saturating_add(rec.total_keys);
+        }
+        true
     }
 
     fn record_commit(&mut self, text: &str, key_count: usize, was_top1: bool) {
@@ -225,12 +243,16 @@ enum TouchBindingAction {
 
 enum OutboundEvent {
     Candidates(CandidateUpdate),
-    HideCandidates,
+    HideCandidates(u64),
     Status(InputStatus),
     Toast(String),
 }
 
 struct MobileState {
+    host_gen: u64,
+    is_fallback: bool,
+    user_root: Option<PathBuf>,
+    event_seq: u64,
     session_id: u64,
     chinese_mode: bool,
     full_width: bool,
@@ -245,22 +267,30 @@ struct MobileState {
     selected: usize,
     recent_commit_chars: usize,
     last_committed_history: String,
-    last_synced_preceding: String,
+    last_synced_preceding: Option<String>,
     prefs: MobilePrefs,
     stats: LocalStats,
 }
 
+impl MobileState {
+    fn next_event_seq(&mut self) -> u64 {
+        self.event_seq = self.event_seq.saturating_add(1);
+        self.event_seq
+    }
+}
+
 pub struct TigerMobileEngine {
-    host: Arc<AsyncEngineHost>,
-    user_root: PathBuf,
+    engine_dir: PathBuf,
+    host: RwLock<Arc<AsyncEngineHost>>,
     listener: Arc<dyn UiEventListener>,
     state: Mutex<MobileState>,
 }
 
 impl Drop for TigerMobileEngine {
     fn drop(&mut self) {
-        self.host.set_refined_callback(None);
-        self.host.engine().flush_user_store();
+        let host = self.current_host();
+        host.set_refined_callback(None);
+        host.engine().flush_user_store();
     }
 }
 
@@ -272,42 +302,58 @@ impl TigerMobileEngine {
         schema: &str,
         listener: Arc<dyn UiEventListener>,
     ) -> Arc<Self> {
-        let _ = fs::create_dir_all(user_root);
+        let user_root_opt = (!user_root.as_os_str().is_empty()).then(|| user_root.to_path_buf());
+        if let Some(dir) = user_root_opt.as_deref() {
+            let _ = fs::create_dir_all(dir);
+        }
         let engine_dir = resolve_engine_data_dir(data_dir);
-        let host = match AsyncEngineHost::from_dirs(engine_dir.clone(), Some(user_root.to_path_buf())) {
-            Ok(h) => Arc::new(h),
-            Err(err) => {
-                error!(
-                    "Failed loading tiger-core from {} (user={}): {err}; falling back to minimal engine",
-                    engine_dir.display(),
-                    user_root.display()
-                );
-                let fallback = Engine::from_parts(
-                    "...\n的\t1000000\tu\tun\n我\t900000\tt\ttu\n",
-                    "hello\thello\t-5.0\t0\n",
-                    "U\t的\t-3.2\nU\t我\t-4.7\n",
-                )
-                .expect("minimal fallback engine must construct");
-                Arc::new(AsyncEngineHost::from_engine_and_dirs(
-                    Arc::new(fallback),
-                    engine_dir,
-                    user_root.to_path_buf(),
-                ))
-            }
-        };
+        let (host, is_fallback) =
+            match AsyncEngineHost::from_dirs(engine_dir.clone(), user_root_opt.clone()) {
+                Ok(h) => (Arc::new(h), false),
+                Err(err) => {
+                    error!(
+                        "Failed loading tiger-core from {} (user={}): {err}; falling back to minimal engine",
+                        engine_dir.display(),
+                        user_root.display()
+                    );
+                    let fallback = Engine::from_parts(
+                        "...\n的\t1000000\tu\tun\n我\t900000\tt\ttu\n",
+                        "hello\thello\t-5.0\t0\n",
+                        "U\t的\t-3.2\nU\t我\t-4.7\n",
+                    )
+                    .expect("minimal fallback engine must construct");
+                    let host = match user_root_opt.clone() {
+                        Some(udir) => {
+                            AsyncEngineHost::from_engine_and_dirs(Arc::new(fallback), engine_dir.clone(), udir)
+                        }
+                        None => AsyncEngineHost::new(Arc::new(fallback)),
+                    };
+                    (Arc::new(host), true)
+                }
+            };
 
-        let prefs = load_mobile_prefs(user_root);
-        let stats = LocalStats::load(user_root);
+        let prefs = user_root_opt
+            .as_deref()
+            .map(load_mobile_prefs)
+            .unwrap_or_default();
+        let stats = user_root_opt
+            .as_deref()
+            .map(LocalStats::load)
+            .unwrap_or_default();
         let mut session_cfg = host.default_config();
         session_cfg.page_size = session_cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let session_id = host.create_session(session_cfg);
         let chinese_mode = schema != SCHEMA_ENGLISH;
 
         let engine = Arc::new(Self {
-            host,
-            user_root: user_root.to_path_buf(),
+            engine_dir,
+            host: RwLock::new(Arc::clone(&host)),
             listener,
             state: Mutex::new(MobileState {
+                host_gen: 1,
+                is_fallback,
+                user_root: user_root_opt,
+                event_seq: 0,
                 session_id,
                 chinese_mode,
                 full_width: prefs.full_width,
@@ -322,29 +368,132 @@ impl TigerMobileEngine {
                 selected: 0,
                 recent_commit_chars: 0,
                 last_committed_history: String::new(),
-                last_synced_preceding: String::new(),
+                last_synced_preceding: None,
                 prefs,
                 stats,
             }),
         });
 
-        let weak: Weak<Self> = Arc::downgrade(&engine);
-        engine
-            .host
-            .set_refined_callback(Some(Arc::new(move |sid, rev| {
-                if let Some(me) = weak.upgrade() {
-                    me.on_neural_refined(sid, rev);
-                }
-            })));
+        engine.attach_refined_callback(&host, 1);
 
         // Emit initial status so Kotlin toolbar/mode badge reflects Tiger Mixed IME immediately.
         let status = {
-            let st = engine.lock_state();
-            engine.build_status(&st)
+            let mut st = engine.lock_state();
+            engine.build_status_with_host(&host, &mut st)
         };
         engine.listener.on_status(status);
-        info!("TigerMobileEngine initialized (schema={schema}, chinese_mode={chinese_mode})");
+        info!(
+            "TigerMobileEngine initialized (schema={schema}, chinese_mode={chinese_mode}, direct_boot_locked={}, fallback={is_fallback})",
+            user_root.as_os_str().is_empty()
+        );
         engine
+    }
+
+    fn current_host(&self) -> Arc<AsyncEngineHost> {
+        Arc::clone(&self.host.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn attach_refined_callback(self: &Arc<Self>, host: &AsyncEngineHost, host_gen: u64) {
+        let weak: Weak<Self> = Arc::downgrade(self);
+        host.set_refined_callback(Some(Arc::new(move |sid, rev| {
+            if let Some(me) = weak.upgrade() {
+                me.on_neural_refined(host_gen, sid, rev);
+            }
+        })));
+    }
+
+    pub fn is_fallback_engine(&self) -> bool {
+        self.lock_state().is_fallback
+    }
+
+    pub fn current_status(&self) -> InputStatus {
+        let host = self.current_host();
+        let mut st = self.lock_state();
+        self.build_status_with_host(&host, &mut st)
+    }
+
+    /// Mount persistent Credential-Encrypted user storage after Direct Boot unlock by swapping
+    /// the inner `AsyncEngineHost` while preserving active input mode flags.
+    pub fn mount_user_dir(self: &Arc<Self>, user_root: &str) -> Result<(), ConfigError> {
+        let trimmed = user_root.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let dir = PathBuf::from(trimmed);
+        let (learning_suspended, password_mode, next_host_gen) = {
+            let st = self.lock_state();
+            if st.user_root.as_deref() == Some(dir.as_path()) && !st.is_fallback {
+                return Ok(());
+            }
+            (
+                st.learning_suspended,
+                st.password_mode,
+                st.host_gen.saturating_add(1),
+            )
+        };
+
+        fs::create_dir_all(&dir)
+            .map_err(|e| ConfigError::rejected(format!("无法创建用户目录 {}: {e}", dir.display())))?;
+
+        // Build the persistent host outside all locks so typing/callbacks never block on disk/model load.
+        let new_host = Arc::new(
+            AsyncEngineHost::from_dirs(self.engine_dir.clone(), Some(dir.clone()))
+                .map_err(ConfigError::rejected)?,
+        );
+        let disk_prefs = load_mobile_prefs(&dir);
+        let mut disk_stats = LocalStats::load(&dir);
+
+        let mut session_cfg = new_host.default_config();
+        session_cfg.page_size = session_cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
+        if learning_suspended || password_mode {
+            session_cfg.enable_user_learning = false;
+        }
+        let new_session_id = new_host.create_session(session_cfg);
+        self.attach_refined_callback(&new_host, next_host_gen);
+
+        let old_host = {
+            let mut g = self.host.write().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *g, Arc::clone(&new_host))
+        };
+        old_host.set_refined_callback(None);
+        old_host.engine().flush_user_store();
+
+        let events = {
+            let mut st = self.lock_state();
+            st.host_gen = next_host_gen;
+            st.is_fallback = false;
+            st.user_root = Some(dir.clone());
+            st.session_id = new_session_id;
+            st.prefs = disk_prefs.clone();
+            st.full_width = disk_prefs.full_width;
+            st.auto_space = disk_prefs.auto_space;
+            st.touch_quick_trigger = disk_prefs.touch_quick_trigger;
+            if disk_stats.merge_from(&st.stats) {
+                disk_stats.save(Some(&dir));
+            }
+            st.stats = disk_stats;
+            st.last_snapshot = None;
+            st.all_candidates.clear();
+            st.last_revision = 0;
+            st.selected = 0;
+            st.recent_commit_chars = 0;
+            st.last_synced_preceding = None;
+
+            // Re-sync session config in case learning_suspended / password_mode changed during load.
+            let eff_cfg = self.effective_session_config(&new_host, &st);
+            let _ = new_host.set_config(new_session_id, eff_cfg);
+
+            let hide_seq = st.next_event_seq();
+            let status = self.build_status_with_host(&new_host, &mut st);
+            vec![
+                OutboundEvent::HideCandidates(hide_seq),
+                OutboundEvent::Status(status),
+            ]
+        };
+        drop(old_host);
+        self.emit_events(events);
+        info!("Mounted persistent user_dir: {}", dir.display());
+        Ok(())
     }
 
     fn lock_state(&self) -> MutexGuard<'_, MobileState> {
@@ -355,33 +504,43 @@ impl TigerMobileEngine {
         for ev in events {
             match ev {
                 OutboundEvent::Candidates(u) => self.listener.on_candidates(u),
-                OutboundEvent::HideCandidates => self.listener.on_hide_candidates(),
+                OutboundEvent::HideCandidates(seq) => self.listener.on_hide_candidates(seq),
                 OutboundEvent::Status(s) => self.listener.on_status(s),
                 OutboundEvent::Toast(t) => self.listener.on_toast(t),
             }
         }
     }
 
-    fn on_neural_refined(&self, session_id: u64, revision: u64) {
-        let Some(refined) = self.host.poll_refined(session_id, revision) else {
+    fn on_neural_refined(&self, host_gen: u64, session_id: u64, revision: u64) {
+        let host = self.current_host();
+        let Some(refined) = host.poll_refined(session_id, revision) else {
             return;
         };
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let event = {
             let mut st = self.lock_state();
-            if session_id != st.session_id
+            if st.host_gen != host_gen
+                || session_id != st.session_id
                 || refined.revision < st.last_revision
                 || !has_preedit(&refined)
             {
                 return;
             }
             st.last_revision = refined.revision;
-            let all_cands = self.collect_all_candidates_locked(&mut st, &refined);
+            let all_cands = self.collect_all_candidates_locked(&host, &mut st, &refined);
             if !all_cands.is_empty() {
                 st.selected = st.selected.min(all_cands.len() - 1);
             } else {
                 st.selected = 0;
             }
-            let update = build_candidate_update(&refined, st.selected, !all_cands.is_empty());
+            let seq = st.next_event_seq();
+            let update = build_candidate_update(
+                seq,
+                &refined,
+                st.selected,
+                all_cands.len(),
+                page_size,
+            );
             st.all_candidates = all_cands;
             st.last_snapshot = Some(refined);
             OutboundEvent::Candidates(update)
@@ -389,10 +548,12 @@ impl TigerMobileEngine {
         self.emit_events(vec![event]);
     }
 
-    fn build_status(&self, st: &MobileState) -> InputStatus {
-        let cfg = self.host.default_config();
+    fn build_status_with_host(&self, host: &AsyncEngineHost, st: &mut MobileState) -> InputStatus {
+        let cfg = host.default_config();
         let latin_input = !st.chinese_mode || st.password_mode;
+        let seq = st.next_event_seq();
         InputStatus {
+            seq,
             chinese_mode: st.chinese_mode,
             latin_input,
             icon_label: if latin_input {
@@ -407,8 +568,8 @@ impl TigerMobileEngine {
         }
     }
 
-    fn effective_session_config(&self, st: &MobileState) -> DecodeConfig {
-        let mut cfg = self.host.default_config();
+    fn effective_session_config(&self, host: &AsyncEngineHost, st: &MobileState) -> DecodeConfig {
+        let mut cfg = host.default_config();
         cfg.page_size = cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         if st.learning_suspended || st.password_mode {
             cfg.enable_user_learning = false;
@@ -417,11 +578,13 @@ impl TigerMobileEngine {
     }
 
     /// Collect all pages of candidates for the scrollable Android candidate bar (including trailing
-    /// partial-prefix candidates on page 2+) from `Session`'s exact decode cache, then restore
-    /// `page_index = 0` so `SelectCandidate { index: abs_index + 1 }` always indexes from 0.
-    /// Skips extra paging while `snap.neural_pending` is true so Stage-2 is never preempted.
+    /// partial-prefix candidates on page 2+ and Pinyin reverse-lookup homophones) from `Session`'s
+    /// exact decode cache, then restore `page_index = 0` so `SelectCandidate { index: abs_index + 1 }`
+    /// always indexes from 0. Skips extra paging while `snap.neural_pending` is true so Stage-2 is
+    /// never preempted.
     fn collect_all_candidates_locked(
         &self,
+        host: &AsyncEngineHost,
         st: &mut MobileState,
         snap: &SessionSnapshot,
     ) -> Vec<CandidateView> {
@@ -434,8 +597,7 @@ impl TigerMobileEngine {
         let mut stepped = 0usize;
         for _ in 1..max_pages {
             let Some(next_snap) =
-                self.host
-                    .process_key_fast(sid, TigerKeyAction::PageNext, st.password_mode)
+                host.process_key_fast(sid, TigerKeyAction::PageNext, st.password_mode)
             else {
                 break;
             };
@@ -445,8 +607,7 @@ impl TigerMobileEngine {
         }
         for _ in 0..stepped {
             if let Some(prev_snap) =
-                self.host
-                    .process_key_fast(sid, TigerKeyAction::PagePrev, st.password_mode)
+                host.process_key_fast(sid, TigerKeyAction::PagePrev, st.password_mode)
             {
                 st.last_revision = prev_snap.revision;
             }
@@ -454,14 +615,20 @@ impl TigerMobileEngine {
         all
     }
 
-    fn apply_session_config_locked(&self, st: &mut MobileState) -> Option<OutboundEvent> {
-        let cfg = self.effective_session_config(st);
-        let snap = self.host.set_config(st.session_id, cfg)?;
+    fn apply_session_config_locked(
+        &self,
+        host: &AsyncEngineHost,
+        st: &mut MobileState,
+    ) -> Option<OutboundEvent> {
+        let cfg = self.effective_session_config(host, st);
+        let page_size = cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
+        let snap = host.set_config(st.session_id, cfg)?;
         st.last_revision = snap.revision;
         if has_preedit(&snap) {
-            let all_cands = self.collect_all_candidates_locked(st, &snap);
+            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
             st.selected = st.selected.min(all_cands.len().saturating_sub(1));
-            let update = build_candidate_update(&snap, st.selected, !all_cands.is_empty());
+            let seq = st.next_event_seq();
+            let update = build_candidate_update(seq, &snap, st.selected, all_cands.len(), page_size);
             st.all_candidates = all_cands;
             st.last_snapshot = Some(snap);
             Some(OutboundEvent::Candidates(update))
@@ -469,75 +636,93 @@ impl TigerMobileEngine {
             st.last_snapshot = None;
             st.all_candidates.clear();
             st.selected = 0;
-            Some(OutboundEvent::HideCandidates)
+            let seq = st.next_event_seq();
+            Some(OutboundEvent::HideCandidates(seq))
         }
     }
 
     pub fn focus_gained(&self) {
-        let status = {
+        let host = self.current_host();
+        let events = {
             let mut st = self.lock_state();
-            let _ = self.host.reset_session(st.session_id, false);
+            let _ = host.reset_session(st.session_id, false);
             st.last_snapshot = None;
             st.all_candidates.clear();
             st.selected = 0;
             st.recent_commit_chars = 0;
-            self.build_status(&st)
+            let hide_seq = st.next_event_seq();
+            let status = self.build_status_with_host(&host, &mut st);
+            vec![
+                OutboundEvent::HideCandidates(hide_seq),
+                OutboundEvent::Status(status),
+            ]
         };
-        self.emit_events(vec![
-            OutboundEvent::HideCandidates,
-            OutboundEvent::Status(status),
-        ]);
+        self.emit_events(events);
     }
 
     pub fn focus_lost(&self) {
-        {
+        let host = self.current_host();
+        let hide_seq = {
             let mut st = self.lock_state();
-            let _ = self.host.reset_session(st.session_id, false);
+            let _ = host.reset_session(st.session_id, false);
             st.last_snapshot = None;
             st.all_candidates.clear();
             st.selected = 0;
             st.recent_commit_chars = 0;
-            st.last_synced_preceding.clear();
-        }
-        self.host.engine().flush_user_store();
-        self.emit_events(vec![OutboundEvent::HideCandidates]);
+            st.last_synced_preceding = None;
+            st.next_event_seq()
+        };
+        host.engine().flush_user_store();
+        self.emit_events(vec![OutboundEvent::HideCandidates(hide_seq)]);
     }
 
     pub fn set_preceding_text(&self, text: String) {
+        let host = self.current_host();
         let mut st = self.lock_state();
-        if text == st.last_synced_preceding {
+        if st.last_synced_preceding.as_deref() == Some(text.as_str()) {
             return;
         }
-        // Preserve multi-char idle Backspace undo / pending_retype when the editor merely echoes
-        // back the text we just committed or backspaced.
-        if st.recent_commit_chars > 0
+        // Preserve 96-char Cache-LM, open quote parity, and multi-char idle Backspace undo /
+        // pending_retype when the editor echoes back a trailing window of our committed history.
+        if !text.is_empty()
             && !st.last_committed_history.is_empty()
-            && text.ends_with(&st.last_committed_history)
+            && matches_committed_history_suffix(
+                &text,
+                &st.last_committed_history,
+                st.full_width,
+                st.recent_commit_chars > 0,
+            )
         {
-            st.last_synced_preceding = text;
+            st.last_synced_preceding = Some(text);
             return;
         }
-        st.last_synced_preceding = text.clone();
+        st.last_synced_preceding = Some(text.clone());
         st.recent_commit_chars = 0;
-        let _ = self.host.sync_context(st.session_id, &text);
-        st.last_committed_history = text.chars().rev().take(64).collect::<Vec<_>>().into_iter().rev().collect();
+        let _ = host.sync_context(st.session_id, &text);
+        st.last_committed_history = tail_chars(&text, 128);
     }
 
     pub fn note_passthrough_char(&self, ch: char) {
+        let host = self.current_host();
         let mut st = self.lock_state();
-        let _ = self.host.note_passthrough_char(st.session_id, ch);
+        let _ = host.note_passthrough_char(st.session_id, ch);
         st.recent_commit_chars = 0;
+        st.last_synced_preceding = None;
         st.last_committed_history.push(ch);
+        if st.last_committed_history.chars().count() > 128 {
+            st.last_committed_history = tail_chars(&st.last_committed_history, 128);
+        }
     }
 
     pub fn set_learning_suspended(&self, on: bool) {
+        let host = self.current_host();
         let ev = {
             let mut st = self.lock_state();
             if st.learning_suspended == on {
                 return;
             }
             st.learning_suspended = on;
-            self.apply_session_config_locked(&mut st)
+            self.apply_session_config_locked(&host, &mut st)
         };
         if let Some(ev) = ev {
             self.emit_events(vec![ev]);
@@ -545,6 +730,7 @@ impl TigerMobileEngine {
     }
 
     pub fn set_password_mode(&self, on: bool) {
+        let host = self.current_host();
         let events = {
             let mut st = self.lock_state();
             if st.password_mode == on {
@@ -553,14 +739,18 @@ impl TigerMobileEngine {
             st.password_mode = on;
             let mut out = Vec::new();
             if on {
-                let _ = self.host.reset_session(st.session_id, false);
+                let _ = host.reset_session(st.session_id, false);
                 st.last_snapshot = None;
+                st.all_candidates.clear();
                 st.selected = 0;
                 st.recent_commit_chars = 0;
-                out.push(OutboundEvent::HideCandidates);
+                let hide_seq = st.next_event_seq();
+                out.push(OutboundEvent::HideCandidates(hide_seq));
             }
-            let _ = self.apply_session_config_locked(&mut st);
-            out.push(OutboundEvent::Status(self.build_status(&st)));
+            let _ = self.apply_session_config_locked(&host, &mut st);
+            out.push(OutboundEvent::Status(
+                self.build_status_with_host(&host, &mut st),
+            ));
             out
         };
         self.emit_events(events);
@@ -570,14 +760,14 @@ impl TigerMobileEngine {
         let mut st = self.lock_state();
         st.auto_space = on;
         st.prefs.auto_space = on;
-        save_mobile_prefs(&self.user_root, &st.prefs);
+        save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
     }
 
     pub fn set_touch_quick_trigger(&self, on: bool) {
         let mut st = self.lock_state();
         st.touch_quick_trigger = on;
         st.prefs.touch_quick_trigger = on;
-        save_mobile_prefs(&self.user_root, &st.prefs);
+        save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
     }
 
     pub fn set_touch_key_bindings(&self, spec: &str) {
@@ -626,8 +816,8 @@ impl TigerMobileEngine {
             keymap::VK_RETURN => return self.press(PressKey::Enter, KeySource::Physical),
             keymap::VK_LEFT | keymap::VK_UP => return self.move_highlight(-1),
             keymap::VK_RIGHT | keymap::VK_DOWN => return self.move_highlight(1),
-            keymap::VK_PRIOR => return self.dispatch_tiger_action(TigerKeyAction::PagePrev, false),
-            keymap::VK_NEXT => return self.dispatch_tiger_action(TigerKeyAction::PageNext, false),
+            keymap::VK_PRIOR => return self.step_page(-1),
+            keymap::VK_NEXT => return self.step_page(1),
             _ => {}
         }
 
@@ -682,12 +872,8 @@ impl TigerMobileEngine {
         if let Some(act) = binding {
             match act {
                 TouchBindingAction::Select(idx) => return self.select_candidate(idx, true),
-                TouchBindingAction::PageNext => {
-                    return self.dispatch_tiger_action(TigerKeyAction::PageNext, false);
-                }
-                TouchBindingAction::PagePrev => {
-                    return self.dispatch_tiger_action(TigerKeyAction::PagePrev, false);
-                }
+                TouchBindingAction::PageNext => return self.step_page(1),
+                TouchBindingAction::PagePrev => return self.step_page(-1),
             }
         }
 
@@ -720,12 +906,12 @@ impl TigerMobileEngine {
             }
             PressKey::Backspace => {
                 if !had_preedit {
+                    let host = self.current_host();
                     let mut st = self.lock_state();
                     if st.recent_commit_chars > 0 {
                         let sid = st.session_id;
                         if let Some(snap) =
-                            self.host
-                                .process_key_fast(sid, TigerKeyAction::Backspace, false)
+                            host.process_key_fast(sid, TigerKeyAction::Backspace, false)
                         {
                             st.last_committed_history = snap.committed_history;
                         }
@@ -753,7 +939,7 @@ impl TigerMobileEngine {
                     && effective_ch == ';'
                     && !touch_quick
                 {
-                    let smart_punct = self.host.default_config().smart_punctuation;
+                    let smart_punct = self.current_host().default_config().smart_punctuation;
                     let text = if full_width || smart_punct {
                         "；"
                     } else {
@@ -769,20 +955,55 @@ impl TigerMobileEngine {
                     };
                 }
 
-                // On touch keyboards, digits 0-9 while composing are literal unless in ReverseLookup/QuickSymbol
-                // (matching WindInputAndroid's rule: physical keyboard digits select candidates,
-                // touch digits on QWERTY flick/number row stay digits unless in symbol/reverse lookup).
+                // On touch keyboards, digits 0-9 while composing are literal unless in
+                // ReverseLookup / QuickSymbol / VerbatimSpan / CapSpan: commit current #1
+                // candidate, append literal digit, and note passthrough for SmartPunctuator.
                 let in_verbatim_or_cap = matches!(mode, InputMode::VerbatimSpan | InputMode::CapSpan);
+                let in_special_digit_mode = matches!(
+                    mode,
+                    InputMode::ReverseLookup
+                        | InputMode::QuickSymbol
+                        | InputMode::VerbatimSpan
+                        | InputMode::CapSpan
+                );
+                if had_preedit
+                    && source == KeySource::Touch
+                    && effective_ch.is_ascii_digit()
+                    && !in_special_digit_mode
+                {
+                    let mut ops = Vec::new();
+                    let flush = if selected > 0 {
+                        self.select_candidate(selected, true)
+                    } else {
+                        self.dispatch_tiger_action(TigerKeyAction::Space, true)
+                    };
+                    ops.extend(flush.ops);
+                    let digit_text = if full_width {
+                        to_fullwidth_char(effective_ch).to_string()
+                    } else {
+                        effective_ch.to_string()
+                    };
+                    if let Some(c) = digit_text.chars().next() {
+                        self.note_passthrough_char(c);
+                    }
+                    ops.push(EditOp::commit(digit_text));
+                    return KeyResult {
+                        consumed: true,
+                        ops,
+                        mode_changed: flush.mode_changed,
+                    };
+                }
+
                 if had_preedit
                     && source == KeySource::Physical
                     && !in_verbatim_or_cap
                     && !shifted
                 {
                     if effective_ch == '=' {
-                        return self.dispatch_tiger_action(TigerKeyAction::PageNext, false);
+                        return self.step_page(1);
                     }
                     if effective_ch == '-' {
-                        return self.dispatch_tiger_action(TigerKeyAction::PagePrev, false);
+                        return self.step_page(-1);
                     }
                 }
 
@@ -905,6 +1126,8 @@ impl TigerMobileEngine {
     }
 
     fn move_highlight(&self, delta: i32) -> KeyResult {
+        let host = self.current_host();
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let event = {
             let mut st = self.lock_state();
             let len = if has_preedit_opt(&st.last_snapshot) && !st.all_candidates.is_empty() {
@@ -918,8 +1141,43 @@ impl TigerMobileEngine {
                 st.selected = st.selected.saturating_sub(1);
             }
             let selected = st.selected;
+            let seq = st.next_event_seq();
             let snap = st.last_snapshot.as_ref().expect("checked above");
-            OutboundEvent::Candidates(build_candidate_update(snap, selected, true))
+            OutboundEvent::Candidates(build_candidate_update(seq, snap, selected, len, page_size))
+        };
+        self.emit_events(vec![event]);
+        KeyResult {
+            consumed: true,
+            ops: Vec::new(),
+            mode_changed: false,
+        }
+    }
+
+    /// Step candidate selection by one page across `st.all_candidates` while keeping
+    /// `Session.page_index == 0` so `all_candidates` is never truncated and `SelectCandidate`
+    /// always indexes from 0.
+    fn step_page(&self, delta: i32) -> KeyResult {
+        let host = self.current_host();
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
+        let event = {
+            let mut st = self.lock_state();
+            let len = if has_preedit_opt(&st.last_snapshot) && !st.all_candidates.is_empty() {
+                st.all_candidates.len()
+            } else {
+                return KeyResult::default();
+            };
+            let total_pages = len.div_ceil(page_size).max(1);
+            let cur_page = st.selected / page_size;
+            let next_page = if delta > 0 {
+                (cur_page + 1).min(total_pages - 1)
+            } else {
+                cur_page.saturating_sub(1)
+            };
+            st.selected = (next_page * page_size).min(len - 1);
+            let selected = st.selected;
+            let seq = st.next_event_seq();
+            let snap = st.last_snapshot.as_ref().expect("checked above");
+            OutboundEvent::Candidates(build_candidate_update(seq, snap, selected, len, page_size))
         };
         self.emit_events(vec![event]);
         KeyResult {
@@ -930,6 +1188,7 @@ impl TigerMobileEngine {
     }
 
     fn dispatch_tiger_action(&self, action: TigerKeyAction, was_top1_commit: bool) -> KeyResult {
+        let host = self.current_host();
         let (result, events) = {
             let mut st = self.lock_state();
             let sid = st.session_id;
@@ -938,10 +1197,10 @@ impl TigerMobileEngine {
                 .last_snapshot
                 .as_ref()
                 .map_or(0, |s| s.active_key_count);
-            let Some(snap) = self.host.process_key_fast(sid, action, st.password_mode) else {
+            let Some(snap) = host.process_key_fast(sid, action, st.password_mode) else {
                 return KeyResult::default();
             };
-            self.apply_snapshot_locked(&mut st, had_preedit, prev_keys, was_top1_commit, snap)
+            self.apply_snapshot_locked(&host, &mut st, had_preedit, prev_keys, was_top1_commit, snap)
         };
         self.emit_events(events);
         result
@@ -949,6 +1208,7 @@ impl TigerMobileEngine {
 
     fn apply_snapshot_locked(
         &self,
+        host: &AsyncEngineHost,
         st: &mut MobileState,
         had_preedit: bool,
         prev_keys: usize,
@@ -958,6 +1218,7 @@ impl TigerMobileEngine {
         st.last_revision = snap.revision;
         st.selected = 0;
         let still_composing = has_preedit(&snap);
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let mut ops = Vec::new();
         let mut events = Vec::new();
 
@@ -971,19 +1232,21 @@ impl TigerMobileEngine {
                 ops.push(EditOp::commit(committed.clone()));
                 st.recent_commit_chars = committed.chars().count();
                 st.last_committed_history = snap.committed_history.clone();
+                st.last_synced_preceding = None;
                 if !st.learning_suspended && !st.password_mode {
                     st.stats.record_commit(&committed, prev_keys.max(1), was_top1);
-                    st.stats.save(&self.user_root);
+                    st.stats.save(st.user_root.as_deref());
                 }
             }
         }
 
         if still_composing {
             let preedit = format_preedit(&snap);
-            let caret_chars = preedit.chars().count();
-            ops.push(EditOp::set_composition(preedit, caret_chars));
-            let all_cands = self.collect_all_candidates_locked(st, &snap);
-            let update = build_candidate_update(&snap, st.selected, !all_cands.is_empty());
+            let caret_utf16 = preedit.encode_utf16().count();
+            ops.push(EditOp::set_composition(preedit, caret_utf16));
+            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
+            let seq = st.next_event_seq();
+            let update = build_candidate_update(seq, &snap, st.selected, all_cands.len(), page_size);
             st.all_candidates = all_cands;
             st.last_snapshot = Some(snap);
             events.push(OutboundEvent::Candidates(update));
@@ -993,7 +1256,8 @@ impl TigerMobileEngine {
             }
             st.last_snapshot = None;
             st.all_candidates.clear();
-            events.push(OutboundEvent::HideCandidates);
+            let hide_seq = st.next_event_seq();
+            events.push(OutboundEvent::HideCandidates(hide_seq));
         }
 
         let consumed = had_preedit || still_composing || !ops.is_empty();
@@ -1043,6 +1307,7 @@ impl TigerMobileEngine {
     }
 
     pub fn select_candidate(&self, abs_index: usize, _auto_space: bool) -> KeyResult {
+        let host = self.current_host();
         let (result, events) = {
             let mut st = self.lock_state();
             let had_preedit = has_preedit_opt(&st.last_snapshot);
@@ -1058,7 +1323,7 @@ impl TigerMobileEngine {
                 return KeyResult::default();
             }
             let sid = st.session_id;
-            let Some(snap) = self.host.process_key_fast(
+            let Some(snap) = host.process_key_fast(
                 sid,
                 TigerKeyAction::SelectCandidate {
                     index: abs_index + 1,
@@ -1067,7 +1332,7 @@ impl TigerMobileEngine {
             ) else {
                 return KeyResult::default();
             };
-            self.apply_snapshot_locked(&mut st, had_preedit, prev_keys, abs_index == 0, snap)
+            self.apply_snapshot_locked(&host, &mut st, had_preedit, prev_keys, abs_index == 0, snap)
         };
         self.emit_events(events);
         result
@@ -1084,7 +1349,7 @@ impl TigerMobileEngine {
         let mut sections = Vec::new();
 
         // Character codes & root splits from tiger-core companion assets.
-        let char_infos = self.host.engine().lookup_chars(&cand.text, true);
+        let char_infos = self.current_host().engine().lookup_chars(&cand.text, true);
         if !char_infos.is_empty() {
             let mut code_lines = Vec::new();
             for ci in char_infos.into_iter().take(6) {
@@ -1152,11 +1417,11 @@ impl TigerMobileEngine {
             return false;
         };
 
+        let host = self.current_host();
         let mut events = Vec::new();
         let ok = match action {
             "delete" | "reset" | "forget" => {
-                let mut total_deleted = self
-                    .host
+                let mut total_deleted = host
                     .engine()
                     .forget_user_habit(&cand.text)
                     .unwrap_or(0);
@@ -1164,8 +1429,7 @@ impl TigerMobileEngine {
                 if cand.spans.len() > 1 {
                     for sp in &cand.spans {
                         if sp.user_delta > 0.0 && !sp.surface.is_empty() && sp.surface != cand.text {
-                            total_deleted += self
-                                .host
+                            total_deleted += host
                                 .engine()
                                 .forget_user_habit(&sp.surface)
                                 .unwrap_or(0);
@@ -1195,7 +1459,7 @@ impl TigerMobileEngine {
                         sort_order: 1,
                         enabled: true,
                     };
-                    match self.host.engine().upsert_custom_phrase(req) {
+                    match host.engine().upsert_custom_phrase(req) {
                         Ok(_) => {
                             events.push(OutboundEvent::Toast(format!("已置顶「{}」", cand.text)));
                             true
@@ -1214,7 +1478,7 @@ impl TigerMobileEngine {
 
         if ok {
             let mut st = self.lock_state();
-            if let Some(ev) = self.apply_session_config_locked(&mut st) {
+            if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
                 events.push(ev);
             }
         }
@@ -1227,14 +1491,14 @@ impl TigerMobileEngine {
         if q.is_empty() {
             return Err(ConfigError::rejected("查询词不能为空"));
         }
-        let deleted = self
-            .host
+        let host = self.current_host();
+        let deleted = host
             .engine()
             .forget_user_habit(q)
             .map_err(ConfigError::rejected)?;
         let ev = {
             let mut st = self.lock_state();
-            self.apply_session_config_locked(&mut st)
+            self.apply_session_config_locked(&host, &mut st)
         };
         if let Some(ev) = ev {
             self.emit_events(vec![ev]);
@@ -1243,41 +1507,52 @@ impl TigerMobileEngine {
     }
 
     pub fn run_command(&self, cmd: EngineCommand) {
+        let host = self.current_host();
         let mut events = Vec::new();
         match cmd {
             EngineCommand::English => {
                 let mut st = self.lock_state();
                 if st.chinese_mode {
-                    let _ = self.host.reset_session(st.session_id, false);
+                    let _ = host.reset_session(st.session_id, false);
                     st.last_snapshot = None;
+                    st.all_candidates.clear();
                     st.selected = 0;
                     st.chinese_mode = false;
-                    events.push(OutboundEvent::HideCandidates);
-                    events.push(OutboundEvent::Status(self.build_status(&st)));
+                    let hide_seq = st.next_event_seq();
+                    events.push(OutboundEvent::HideCandidates(hide_seq));
+                    events.push(OutboundEvent::Status(
+                        self.build_status_with_host(&host, &mut st),
+                    ));
                 }
             }
             EngineCommand::SelectSchema { index } => {
                 let mut st = self.lock_state();
                 let target_chinese = index == 0;
                 if st.chinese_mode != target_chinese {
-                    let _ = self.host.reset_session(st.session_id, false);
+                    let _ = host.reset_session(st.session_id, false);
                     st.last_snapshot = None;
+                    st.all_candidates.clear();
                     st.selected = 0;
                     st.chinese_mode = target_chinese;
-                    events.push(OutboundEvent::HideCandidates);
+                    let hide_seq = st.next_event_seq();
+                    events.push(OutboundEvent::HideCandidates(hide_seq));
                 }
-                events.push(OutboundEvent::Status(self.build_status(&st)));
+                events.push(OutboundEvent::Status(
+                    self.build_status_with_host(&host, &mut st),
+                ));
             }
             EngineCommand::TogglePunct => {
-                let mut cfg = self.host.default_config();
+                let mut cfg = host.default_config();
                 cfg.smart_punctuation = !cfg.smart_punctuation;
                 let now_zh = cfg.smart_punctuation;
-                if let Err(e) = self.host.update_default_config(cfg) {
+                if let Err(e) = host.update_default_config(cfg) {
                     warn!("TogglePunct failed: {e}");
                 }
                 let mut st = self.lock_state();
-                let _ = self.apply_session_config_locked(&mut st);
-                events.push(OutboundEvent::Status(self.build_status(&st)));
+                let _ = self.apply_session_config_locked(&host, &mut st);
+                events.push(OutboundEvent::Status(
+                    self.build_status_with_host(&host, &mut st),
+                ));
                 events.push(OutboundEvent::Toast(if now_zh {
                     "中文标点".to_string()
                 } else {
@@ -1288,8 +1563,10 @@ impl TigerMobileEngine {
                 let mut st = self.lock_state();
                 st.full_width = !st.full_width;
                 st.prefs.full_width = st.full_width;
-                save_mobile_prefs(&self.user_root, &st.prefs);
-                events.push(OutboundEvent::Status(self.build_status(&st)));
+                save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
+                events.push(OutboundEvent::Status(
+                    self.build_status_with_host(&host, &mut st),
+                ));
                 events.push(OutboundEvent::Toast(if st.full_width {
                     "全角字符".to_string()
                 } else {
@@ -1297,17 +1574,19 @@ impl TigerMobileEngine {
                 }));
             }
             EngineCommand::ToggleS2t => {
-                let mut cfg = self.host.default_config();
+                let mut cfg = host.default_config();
                 cfg.traditional_output = !cfg.traditional_output;
                 let trad = cfg.traditional_output;
-                if let Err(e) = self.host.update_default_config(cfg) {
+                if let Err(e) = host.update_default_config(cfg) {
                     warn!("ToggleS2t failed: {e}");
                 }
                 let mut st = self.lock_state();
-                if let Some(ev) = self.apply_session_config_locked(&mut st) {
+                if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
                     events.push(ev);
                 }
-                events.push(OutboundEvent::Status(self.build_status(&st)));
+                events.push(OutboundEvent::Status(
+                    self.build_status_with_host(&host, &mut st),
+                ));
                 events.push(OutboundEvent::Toast(if trad {
                     "繁体输出".to_string()
                 } else {
@@ -1315,14 +1594,40 @@ impl TigerMobileEngine {
                 }));
             }
             EngineCommand::ReloadConfig => {
-                if let Err(e) = self.host.reload_engine() {
-                    warn!("ReloadConfig failed: {e}");
+                // Lightweight config-only reload: re-reads `config.json` and `mobile_engine_prefs.json`
+                // and updates active sessions + enabled packs without reloading core.tigerdict/5-gram/neural.
+                let user_root = self.lock_state().user_root.clone();
+                if let Some(dir) = user_root.as_deref() {
+                    if dir.join("config.json").is_file() {
+                        let disk_cfg = load_persisted_config(dir);
+                        if let Err(e) = host.update_default_config(disk_cfg) {
+                            warn!("ReloadConfig update_default_config failed: {e}");
+                        }
+                    } else {
+                        let cur = host.default_config();
+                        host.engine().set_enabled_packs(&cur.enabled_packs);
+                    }
+                    let disk_prefs = load_mobile_prefs(dir);
+                    let mut st = self.lock_state();
+                    st.prefs = disk_prefs.clone();
+                    st.full_width = disk_prefs.full_width;
+                    st.auto_space = disk_prefs.auto_space;
+                    st.touch_quick_trigger = disk_prefs.touch_quick_trigger;
+                    if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
+                        events.push(ev);
+                    }
+                    events.push(OutboundEvent::Status(
+                        self.build_status_with_host(&host, &mut st),
+                    ));
+                } else {
+                    let mut st = self.lock_state();
+                    if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
+                        events.push(ev);
+                    }
+                    events.push(OutboundEvent::Status(
+                        self.build_status_with_host(&host, &mut st),
+                    ));
                 }
-                let mut st = self.lock_state();
-                if let Some(ev) = self.apply_session_config_locked(&mut st) {
-                    events.push(ev);
-                }
-                events.push(OutboundEvent::Status(self.build_status(&st)));
             }
             EngineCommand::SetShuangpinLayout { .. } => {}
         }
@@ -1369,12 +1674,9 @@ impl TigerMobileEngine {
     }
 
     pub fn separator_key(&self) -> Option<String> {
-        let st = self.lock_state();
-        if st.chinese_mode {
-            Some("'".to_string())
-        } else {
-            None
-        }
+        // Tiger Mixed IME does not hijack Shift into an apostrophe syllable separator:
+        // keep soft-keyboard Shift dedicated to uppercase `CapSpan` (`MyRpc`, `wfjgGitHub`).
+        None
     }
 
     // ── Domain dictionary packs & schema settings ────────────────────────
@@ -1383,7 +1685,7 @@ impl TigerMobileEngine {
         if schema_id != SCHEMA_TIGER {
             return Vec::new();
         }
-        self.host
+        self.current_host()
             .engine()
             .list_packs()
             .into_iter()
@@ -1415,8 +1717,8 @@ impl TigerMobileEngine {
         if schema_id != SCHEMA_TIGER {
             return Err(ConfigError::rejected(format!("方案 {schema_id} 无可扩展词库包")));
         }
-        let known = self
-            .host
+        let host = self.current_host();
+        let known = host
             .engine()
             .list_packs()
             .into_iter()
@@ -1424,7 +1726,7 @@ impl TigerMobileEngine {
         if !known {
             return Err(ConfigError::rejected(format!("未知词库包：{dict_id}")));
         }
-        let mut cfg = self.host.default_config();
+        let mut cfg = host.default_config();
         if on {
             if !cfg.enabled_packs.iter().any(|p| p == dict_id) {
                 cfg.enabled_packs.push(dict_id.to_string());
@@ -1432,12 +1734,11 @@ impl TigerMobileEngine {
         } else {
             cfg.enabled_packs.retain(|p| p != dict_id);
         }
-        self.host
-            .update_default_config(cfg)
+        host.update_default_config(cfg)
             .map_err(ConfigError::rejected)?;
         let ev = {
             let mut st = self.lock_state();
-            self.apply_session_config_locked(&mut st)
+            self.apply_session_config_locked(&host, &mut st)
         };
         if let Some(ev) = ev {
             self.emit_events(vec![ev]);
@@ -1446,13 +1747,13 @@ impl TigerMobileEngine {
     }
 
     pub fn schema_settings(&self, schema_id: &str) -> Result<SchemaSettingsInfo, ConfigError> {
-        let cfg = self.host.default_config();
+        let cfg = self.current_host().default_config();
         let def = DecodeConfig::default();
         match schema_id {
             SCHEMA_TIGER => Ok(SchemaSettingsInfo {
                 id: SCHEMA_TIGER.to_string(),
                 name: "虎码整句混输".to_string(),
-                engine_type: "mixed".to_string(),
+                engine_type: SCHEMA_TIGER.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 author: "tiger-mixed-ime".to_string(),
                 description: "纯 Rust 虎码 2/3/4 码整句 + 无模式中英混输 + 5-gram / TGRNN 神经重排"
@@ -1527,8 +1828,9 @@ impl TigerMobileEngine {
         if schema_id != SCHEMA_TIGER {
             return Err(ConfigError::rejected(format!("方案 {schema_id} 无可修改设置")));
         }
+        let host = self.current_host();
         let def = DecodeConfig::default();
-        let mut cfg = self.host.default_config();
+        let mut cfg = host.default_config();
         let parse_bool = |v: &str| -> Result<bool, ConfigError> {
             match v.trim() {
                 "true" | "1" => Ok(true),
@@ -1569,13 +1871,12 @@ impl TigerMobileEngine {
             }
             _ => return Err(ConfigError::rejected(format!("不支持的方案设置键：{key}"))),
         }
-        self.host
-            .update_default_config(cfg)
+        host.update_default_config(cfg)
             .map_err(ConfigError::rejected)?;
         let (ev, status) = {
             let mut st = self.lock_state();
-            let ev = self.apply_session_config_locked(&mut st);
-            (ev, self.build_status(&st))
+            let ev = self.apply_session_config_locked(&host, &mut st);
+            (ev, self.build_status_with_host(&host, &mut st))
         };
         let mut out = Vec::new();
         if let Some(ev) = ev {
@@ -1590,18 +1891,18 @@ impl TigerMobileEngine {
         if schema_id != SCHEMA_TIGER {
             return Ok(());
         }
-        let enabled_packs = self.host.default_config().enabled_packs;
+        let host = self.current_host();
+        let enabled_packs = host.default_config().enabled_packs;
         let def = DecodeConfig {
             enabled_packs,
             ..DecodeConfig::default()
         };
-        self.host
-            .update_default_config(def)
+        host.update_default_config(def)
             .map_err(ConfigError::rejected)?;
         let status = {
             let mut st = self.lock_state();
-            let _ = self.apply_session_config_locked(&mut st);
-            self.build_status(&st)
+            let _ = self.apply_session_config_locked(&host, &mut st);
+            self.build_status_with_host(&host, &mut st)
         };
         self.emit_events(vec![OutboundEvent::Status(status)]);
         Ok(())
@@ -1614,7 +1915,7 @@ impl TigerMobileEngine {
         Ok(SchemeFormInfo {
             effective: self.config_snapshot(),
             default_values: self.config_defaults(),
-            builtin: self.config_defaults(),
+            builtin: String::new(),
             members: Vec::new(),
         })
     }
@@ -1645,6 +1946,15 @@ impl TigerMobileEngine {
                 }
                 "tiger.quick_symbol_auto_commit" => {
                     self.config_set(&key, ConfigValue::Bool { v: def.quick_symbol_auto_commit })?;
+                }
+                "tiger.beam_width" => {
+                    self.config_set(&key, ConfigValue::Int { v: def.beam_width as i64 })?;
+                }
+                "tiger.freeze_horizon_keys" => {
+                    self.config_set(&key, ConfigValue::Int { v: def.freeze_horizon_keys as i64 })?;
+                }
+                "tiger.page_size" => {
+                    self.config_set(&key, ConfigValue::Int { v: def.page_size as i64 })?;
                 }
                 _ => {}
             }
@@ -1724,7 +2034,7 @@ impl TigerMobileEngine {
     }
 
     pub fn config_snapshot(&self) -> String {
-        let cfg = self.host.default_config();
+        let cfg = self.current_host().default_config();
         let log_level = self.lock_state().prefs.log_level.clone();
         render_config_toml(&cfg, &log_level)
     }
@@ -1733,8 +2043,27 @@ impl TigerMobileEngine {
         render_config_toml(&DecodeConfig::default(), "warn")
     }
 
+    pub fn config_get(&self, key: &str) -> Option<String> {
+        let cfg = self.current_host().default_config();
+        match key {
+            "debug.log_level" => Some(self.lock_state().prefs.log_level.clone()),
+            "input.s2t" | "tiger.traditional_output" => Some(cfg.traditional_output.to_string()),
+            "input.chinese_punctuation" | "tiger.smart_punctuation" => {
+                Some(cfg.smart_punctuation.to_string())
+            }
+            "tiger.pangu_spacing" => Some(cfg.pangu_spacing.to_string()),
+            "tiger.enable_user_learning" => Some(cfg.enable_user_learning.to_string()),
+            "tiger.quick_symbol_auto_commit" => Some(cfg.quick_symbol_auto_commit.to_string()),
+            "tiger.beam_width" => Some(cfg.beam_width.to_string()),
+            "tiger.freeze_horizon_keys" => Some(cfg.freeze_horizon_keys.to_string()),
+            "tiger.page_size" => Some(cfg.page_size.to_string()),
+            _ => None,
+        }
+    }
+
     pub fn config_set(&self, key: &str, value: ConfigValue) -> Result<(), ConfigError> {
-        let mut cfg = self.host.default_config();
+        let host = self.current_host();
+        let mut cfg = host.default_config();
         let mut updated_decode = true;
         match (key, value) {
             ("input.s2t" | "tiger.traditional_output", ConfigValue::Bool { v }) => {
@@ -1765,20 +2094,19 @@ impl TigerMobileEngine {
                 updated_decode = false;
                 let mut st = self.lock_state();
                 st.prefs.log_level = v;
-                save_mobile_prefs(&self.user_root, &st.prefs);
+                save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
             }
             (k, _) => {
                 return Err(ConfigError::rejected(format!("不支持的配置键或类型：{k}")));
             }
         }
         if updated_decode {
-            self.host
-                .update_default_config(cfg)
+            host.update_default_config(cfg)
                 .map_err(ConfigError::rejected)?;
             let status = {
                 let mut st = self.lock_state();
-                let _ = self.apply_session_config_locked(&mut st);
-                self.build_status(&st)
+                let _ = self.apply_session_config_locked(&host, &mut st);
+                self.build_status_with_host(&host, &mut st)
             };
             self.emit_events(vec![OutboundEvent::Status(status)]);
         }
@@ -1798,7 +2126,8 @@ impl TigerMobileEngine {
     pub fn stats_clear(&self) -> Result<(), ConfigError> {
         let mut st = self.lock_state();
         st.stats.days.clear();
-        st.stats.save(&self.user_root);
+        let dir = st.user_root.clone();
+        st.stats.save(dir.as_deref());
         Ok(())
     }
 
@@ -1809,7 +2138,7 @@ impl TigerMobileEngine {
         offset: u32,
         limit: u32,
     ) -> UserWordPageInfo {
-        let summary = self.host.engine().user_store_summary();
+        let summary = self.current_host().engine().user_store_summary();
         let q = query.trim();
         let mut all: Vec<UserWordInfo> = Vec::new();
         for p in summary.custom_phrases {
@@ -1849,7 +2178,7 @@ impl TigerMobileEngine {
         if code.is_empty() || text.is_empty() {
             return Err(ConfigError::rejected("编码与词条均不能为空"));
         }
-        self.host
+        self.current_host()
             .engine()
             .upsert_custom_phrase(UpsertPhraseRequest {
                 id: None,
@@ -1869,20 +2198,19 @@ impl TigerMobileEngine {
         code: &str,
         text: &str,
     ) -> Result<(), ConfigError> {
-        let summary = self.host.engine().user_store_summary();
+        let host = self.current_host();
+        let summary = host.engine().user_store_summary();
         let mut removed = false;
         for p in summary.custom_phrases {
             if p.code == code && p.content == text {
-                self.host
-                    .engine()
+                host.engine()
                     .delete_custom_phrase(p.id)
                     .map_err(ConfigError::rejected)?;
                 removed = true;
             }
         }
         if !removed {
-            let _ = self
-                .host
+            let _ = host
                 .engine()
                 .forget_user_habit(text)
                 .map_err(ConfigError::rejected)?;
@@ -1891,17 +2219,17 @@ impl TigerMobileEngine {
     }
 
     pub fn user_words_clear(&self, _schema_id: &str) -> Result<u64, ConfigError> {
-        let before = self.host.engine().user_store_summary();
+        let host = self.current_host();
+        let before = host.engine().user_store_summary();
         let count = (before.habit_count + before.custom_phrase_count) as u64;
-        self.host
-            .engine()
+        host.engine()
             .clear_user_habits(true, false)
             .map_err(ConfigError::rejected)?;
         Ok(count)
     }
 
     pub fn phrases(&self) -> Vec<PhraseInfo> {
-        self.host
+        self.current_host()
             .engine()
             .user_store_summary()
             .custom_phrases
@@ -1922,7 +2250,8 @@ impl TigerMobileEngine {
         text: &str,
         enabled: bool,
     ) -> Result<(), ConfigError> {
-        let summary = self.host.engine().user_store_summary();
+        let host = self.current_host();
+        let summary = host.engine().user_store_summary();
         let Some(p) = summary
             .custom_phrases
             .into_iter()
@@ -1930,8 +2259,7 @@ impl TigerMobileEngine {
         else {
             return Err(ConfigError::rejected("未找到该短语"));
         };
-        self.host
-            .engine()
+        host.engine()
             .upsert_custom_phrase(UpsertPhraseRequest {
                 id: Some(p.id),
                 code: p.code,
@@ -1953,7 +2281,7 @@ impl TigerMobileEngine {
     }
 
     pub fn dict_export(&self, _schema_id: &str) -> Result<String, ConfigError> {
-        let snap = self.host.engine().export_sync_snapshot();
+        let snap = self.current_host().engine().export_sync_snapshot();
         serde_json::to_string_pretty(&snap).map_err(|e| ConfigError::rejected(e.to_string()))
     }
 
@@ -1963,15 +2291,15 @@ impl TigerMobileEngine {
         content: &str,
         replace: bool,
     ) -> Result<DictImportInfo, ConfigError> {
+        let host = self.current_host();
         if replace {
-            let _ = self.host.engine().clear_user_habits(false, false);
+            let _ = host.engine().clear_user_habits(false, false);
         }
         let trimmed = content.trim();
         if trimmed.starts_with('{') {
             let snap: UserSyncSnapshot = serde_json::from_str(trimmed)
                 .map_err(|e| ConfigError::rejected(format!("JSON 解析失败：{e}")))?;
-            let report = self
-                .host
+            let report = host
                 .engine()
                 .import_sync_snapshot(&snap)
                 .map_err(ConfigError::rejected)?;
@@ -2029,7 +2357,7 @@ impl TigerMobileEngine {
     }
 
     pub fn dict_stats(&self, _schema_id: &str) -> Result<String, ConfigError> {
-        let stats = self.host.engine().stats();
+        let stats = self.current_host().engine().stats();
         let mut layers = vec![serde_json::json!({
             "name": "虎码核心词典 (core.tigerdict)",
             "entries": stats.tiger_code_entries,
@@ -2052,7 +2380,7 @@ impl TigerMobileEngine {
         let doc = serde_json::json!({
             "schemaId": SCHEMA_TIGER,
             "schemaName": "虎码整句混输",
-            "engineType": "mixed",
+            "engineType": SCHEMA_TIGER,
             "totalEntries": stats.tiger_code_entries + stats.en_word_count,
             "uniqueChars": stats.tiger_char_count,
             "uniqueWords": stats.zh_phrase_count + stats.en_word_count,
@@ -2065,14 +2393,14 @@ impl TigerMobileEngine {
     }
 
     pub fn assoc_history_count(&self) -> u64 {
-        let s = self.host.engine().user_store_summary();
+        let s = self.current_host().engine().user_store_summary();
         (s.habit_count + s.bigram_count + s.personal_entity_count) as u64
     }
 
     pub fn assoc_history_clear(&self) -> Result<u64, ConfigError> {
+        let host = self.current_host();
         let count = self.assoc_history_count();
-        self.host
-            .engine()
+        host.engine()
             .clear_user_habits(false, false)
             .map_err(ConfigError::rejected)?;
         Ok(count)
@@ -2165,21 +2493,30 @@ fn mode_label_for(mode: InputMode) -> String {
 }
 
 fn build_candidate_update(
+    seq: u64,
     snap: &SessionSnapshot,
     selected: usize,
-    has_candidates: bool,
+    total_candidates: usize,
+    page_size: usize,
 ) -> CandidateUpdate {
     let preedit = format_preedit(snap);
-    let preedit_caret = preedit.len() as u32; // UTF-8 byte offset at end (always char boundary)
+    let preedit_caret = preedit.encode_utf16().count() as u32;
+    let ps = page_size.max(1);
+    let total_pages = total_candidates
+        .div_ceil(ps)
+        .max(snap.total_pages)
+        .max(1);
+    let page = (selected / ps) + 1;
     CandidateUpdate {
+        seq,
         preedit,
         preedit_caret,
         mode_label: mode_label_for(snap.mode),
         composing: has_preedit(snap),
-        has_candidates,
+        has_candidates: total_candidates > 0,
         selected: selected as u32,
-        page: (snap.page_index + 1) as u32,
-        total_pages: snap.total_pages.max(1) as u32,
+        page: page as u32,
+        total_pages: total_pages as u32,
     }
 }
 
@@ -2232,8 +2569,11 @@ fn load_mobile_prefs(user_dir: &Path) -> MobilePrefs {
         .unwrap_or_default()
 }
 
-fn save_mobile_prefs(user_dir: &Path, prefs: &MobilePrefs) {
-    if fs::create_dir_all(user_dir).is_err() {
+fn save_mobile_prefs(user_dir: Option<&Path>, prefs: &MobilePrefs) {
+    let Some(user_dir) = user_dir else {
+        return;
+    };
+    if user_dir.as_os_str().is_empty() || fs::create_dir_all(user_dir).is_err() {
         return;
     }
     let path = user_dir.join(MOBILE_PREFS_FILE);
@@ -2244,6 +2584,43 @@ fn save_mobile_prefs(user_dir: &Path, prefs: &MobilePrefs) {
     {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(count - max_chars).collect()
+}
+
+fn matches_committed_history_suffix(
+    text: &str,
+    history: &str,
+    full_width: bool,
+    allow_longer_prefix: bool,
+) -> bool {
+    let text_chars = text.chars().count();
+    let hist_chars = history.chars().count();
+    if text_chars <= hist_chars {
+        let hist_tail = tail_chars(history, text_chars);
+        if hist_tail == text {
+            return true;
+        }
+        if full_width && to_fullwidth_str(&hist_tail) == text {
+            return true;
+        }
+        return false;
+    }
+    if allow_longer_prefix {
+        if text.ends_with(history) {
+            return true;
+        }
+        if full_width && text.ends_with(&to_fullwidth_str(history)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn single_char(s: &str) -> Option<char> {

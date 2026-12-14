@@ -35,7 +35,7 @@ object LegacyUserDataMigration {
             File(rust, "meta.toml") to File(userRoot, "meta.toml"),
             File(rust, "userdata.redb.state") to File(userRoot, "userdata.redb.state"),
         ) + (rust.resolve("data").listFiles().orEmpty())
-            .filter { it.name != "WindInput" }
+            .filter { it.name != "WindInput" && it.name != "TigerMixedIME" }
             .map { it to File(userRoot, "data/${it.name}") }
 
         var moved = false

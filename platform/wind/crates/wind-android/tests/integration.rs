@@ -59,7 +59,7 @@ impl Drop for TempWorkspace {
 #[derive(Default)]
 struct RecordedEvents {
     candidates: Vec<CandidateUpdate>,
-    hides: usize,
+    hide_seqs: Vec<u64>,
     statuses: Vec<InputStatus>,
     toasts: Vec<String>,
 }
@@ -89,6 +89,10 @@ impl MockListener {
         self.state.lock().unwrap().candidates.last().cloned()
     }
 
+    fn last_hide_seq(&self) -> Option<u64> {
+        self.state.lock().unwrap().hide_seqs.last().copied()
+    }
+
     fn wait_for_candidate_updates(&self, min_count: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap();
@@ -111,9 +115,9 @@ impl UiEventListener for MockListener {
         self.cvar.notify_all();
     }
 
-    fn on_hide_candidates(&self) {
+    fn on_hide_candidates(&self, seq: u64) {
         let mut g = self.state.lock().unwrap();
-        g.hides += 1;
+        g.hide_seqs.push(seq);
         self.cvar.notify_all();
     }
 
@@ -365,8 +369,8 @@ fn test_two_phase_async_stage2_neural_refinement_callback() {
         if top.items.first().map(String::as_str) == Some("写仅") {
             let upd = listener.last_candidate_update().expect("refined update pushed");
             assert!(upd.composing && upd.has_candidates);
-            assert_eq!(upd.preedit_caret as usize, upd.preedit.len());
-            assert!(upd.preedit.is_char_boundary(upd.preedit_caret as usize));
+            assert_eq!(upd.preedit_caret as usize, upd.preedit.encode_utf16().count());
+            assert!(upd.seq > 0);
             break;
         }
         assert!(
@@ -586,4 +590,323 @@ fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_
     // 5. Local typing stats recorded the committed mixed sentence.
     let stats = core.stats_summary().expect("local stats summary");
     assert!(stats.total_chars > 0 && stats.today_chinese > 0 && stats.today_english > 0);
+}
+
+#[test]
+fn test_direct_boot_locked_then_mount_user_dir_preserves_mode_and_persists_habits() {
+    let ws = TempWorkspace::new("direct_boot");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        b"...\n\xe6\x9c\xa8\t2000000\taa\n\xe5\xbe\xae\t2000000\tbb\n\xe9\x9f\xb3\t2000000\tcc\n\xe6\x9e\x97\t400000\taa\n\xe5\xbe\xbd\t300000\tbb\n\xe5\x9b\xa0\t300000\tcc\n",
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        b"U\t\xe6\x9c\xa8\t-4.2\nU\t\xe5\xbe\xae\t-4.2\nU\t\xe9\x9f\xb3\t-4.2\nB\t\xe6\x9c\xa8\xe5\xbe\xae\t-1.5\nB\t\xe5\xbe\xae\xe9\x9f\xb3\t-1.5\nU\t\xe6\x9e\x97\t-5.0\nU\t\xe5\xbe\xbd\t-5.2\nU\t\xe5\x9b\xa0\t-5.0\nB\t\xe6\x9e\x97\xe5\xbe\xbd\t-2.2\nB\t\xe5\xbe\xbd\xe5\x9b\xa0\t-2.2\n",
+    );
+
+    // Pre-populate persistent config.json in ws.user_dir by persisting a modified config first.
+    {
+        let seed_listener = MockListener::new();
+        let seed = WindCore::new(
+            ws.data_dir.to_string_lossy().into_owned(),
+            ws.user_dir.to_string_lossy().into_owned(),
+            ws.local_dir.to_string_lossy().into_owned(),
+            "tiger".to_string(),
+            seed_listener,
+        );
+        seed.config_set(
+            "tiger.pangu_spacing".to_string(),
+            ConfigValue::Bool { v: false },
+        )
+        .unwrap();
+    }
+
+    // 1. Start in Direct Boot locked state (`user_root == ""`): full engine works in-memory,
+    // zero CE writes attempted.
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        String::new(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+    assert!(!core.is_fallback_engine());
+    assert!(core.current_status().chinese_mode);
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+    let commit = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(committed_text(&commit), "木微音");
+
+    // Switch to English mode before user unlock to verify mount_user_dir preserves active mode.
+    core.run_command(EngineCommand::English);
+    assert!(!core.current_status().chinese_mode);
+
+    // 2. Unlock arrives -> mount persistent CE user_dir.
+    core.mount_user_dir(ws.user_dir.to_string_lossy().into_owned())
+        .expect("mount_user_dir should succeed");
+    assert!(!core.is_fallback_engine());
+    // Active English mode preserved across host swap!
+    assert!(!core.current_status().chinese_mode);
+    // Persisted config.json from CE user_dir was loaded!
+    assert_eq!(
+        core.config_get("tiger.pangu_spacing".to_string()).as_deref(),
+        Some("false")
+    );
+    // Pre-unlock typing stats merged and persisted to stats.json!
+    assert!(core.stats_summary().unwrap().total_chars >= 3);
+    assert!(ws.user_dir.join("stats.json").is_file());
+
+    // Switch back to Tiger mode, learn `林徽因`, and verify it persists in CE user_habits.db.
+    core.run_command(EngineCommand::SelectSchema { index: 0 });
+    assert!(core.current_status().chinese_mode);
+    let _ = type_touch(&core, "aabbcc");
+    let lin_idx = core
+        .candidates(0, 16)
+        .items
+        .iter()
+        .position(|s| s == "林徽因")
+        .expect("林徽因 candidate");
+    let _ = core.select_candidate(lin_idx as u32);
+    core.focus_lost();
+    assert!(ws.user_dir.join("user_habits.db").is_file());
+
+    // Verify monotonic event sequence across hide/status callbacks.
+    assert!(listener.last_hide_seq().unwrap_or(0) > 0);
+    let cur = core.current_status();
+    assert!(cur.seq > 0);
+}
+
+#[test]
+fn test_soft_keyboard_capspan_and_touch_literal_digits() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("capspan_digits");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Soft keyboard Shift must NOT be hijacked into an apostrophe separator.
+    assert_eq!(core.separator_key(), None);
+
+    // 2. Inline CamelCase CapSpan (`MyRpc`, `wfjgGitHub`) via soft-keyboard shifted letters.
+    let _ = type_touch(&core, "MyRpc");
+    assert_eq!(core.candidates(0, 5).items[0], "MyRpc");
+    let c1 = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(committed_text(&c1), "MyRpc");
+
+    let _ = type_touch(&core, "wfjgGitHub");
+    let cand = core.candidates(0, 5).items[0].clone();
+    assert!(
+        cand.contains("写个") && cand.contains("GitHub"),
+        "expected mixed CapSpan candidate, got {cand}"
+    );
+    let _ = core.key_down(0x1B, 0);
+
+    // 3. Touch digit `1` while composing commits `#1` candidate + literal `1` + notes passthrough.
+    core.set_preceding_text(String::new());
+    let _ = type_touch(&core, "wfjg");
+    assert_eq!(core.candidates(0, 5).items[0], "写个");
+    let d1 = core.press(
+        PressKey::Char {
+            ch: "1".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert!(d1.consumed);
+    assert_eq!(committed_text(&d1), "写个1");
+    assert_eq!(core.candidates(0, 5).total, 0);
+    // Because `note_passthrough_char('1')` was called, `.` immediately after stays ASCII `.`.
+    let dot = core.press(
+        PressKey::Char {
+            ch: ".".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert_eq!(committed_text(&dot), ".");
+
+    // 4. Physical keyboard digit `2` while composing still selects candidate #2.
+    let _ = type_touch(&core, "wfjg");
+    let second = core.candidates(0, 5).items[1].clone();
+    let phys2 = core.press(
+        PressKey::Char {
+            ch: "2".to_string(),
+            shifted: false,
+        },
+        KeySource::Physical,
+    );
+    assert!(phys2.consumed);
+    assert_eq!(committed_text(&phys2), second);
+}
+
+#[test]
+fn test_long_commit_32char_preceding_echo_preserves_cache_lm_quotes_and_pending_retype() {
+    let ws = TempWorkspace::new("preceding_echo");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        b"...\n\xe6\x9c\xa8\t2000000\taa\n\xe5\xbe\xae\t2000000\tbb\n\xe9\x9f\xb3\t2000000\tcc\n\xe6\x9e\x97\t400000\taa\n\xe5\xbe\xbd\t300000\tbb\n\xe5\x9b\xa0\t300000\tcc\n\xe5\xa4\xa9\t2000000\tdd\n\xe6\xb0\x94\t2000000\tee\n",
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        b"U\t\xe6\x9c\xa8\t-4.2\nU\t\xe5\xbe\xae\t-4.2\nU\t\xe9\x9f\xb3\t-4.2\nB\t\xe6\x9c\xa8\xe5\xbe\xae\t-1.5\nB\t\xe5\xbe\xae\xe9\x9f\xb3\t-1.5\nU\t\xe6\x9e\x97\t-5.0\nU\t\xe5\xbe\xbd\t-5.2\nU\t\xe5\x9b\xa0\t-5.0\nB\t\xe6\x9e\x97\xe5\xbe\xbd\t-2.2\nB\t\xe5\xbe\xbd\xe5\x9b\xa0\t-2.2\nU\t\xe5\xa4\xa9\t-4.0\nU\t\xe6\xb0\x94\t-4.0\nB\t\xe5\xa4\xa9\xe6\xb0\x94\t-1.2\n",
+    );
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Open double quote `“`.
+    let open_q = core.press(
+        PressKey::Char {
+            ch: "\"".into(),
+            shifted: true,
+        },
+        KeySource::Touch,
+    );
+    assert_eq!(committed_text(&open_q), "“");
+
+    // 2. Commit >50 chars: start with 25× `天气` (50 chars) so `“` is >50 chars back,
+    //    then select `林徽因` (non-top1) so `pending_retype` is armed.
+    let mut doc = String::from("“");
+    for _ in 0..25 {
+        let _ = type_touch(&core, "ddee");
+        let c = core.press(PressKey::Space, KeySource::Touch);
+        doc.push_str(&committed_text(&c));
+    }
+    let _ = type_touch(&core, "aabbcc");
+    let lin_idx = core
+        .candidates(0, 16)
+        .items
+        .iter()
+        .position(|s| s == "林徽因")
+        .expect("林徽因 candidate");
+    let c_lin = core.select_candidate(lin_idx as u32);
+    assert_eq!(committed_text(&c_lin), "林徽因");
+    doc.push_str("林徽因");
+    assert!(doc.chars().count() > 50);
+
+    // 3. Simulate an editor echoing only the trailing 32 chars (which does NOT contain `“`).
+    let tail32: String = doc
+        .chars()
+        .rev()
+        .take(32)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert!(!tail32.contains('“'));
+    core.set_preceding_text(tail32);
+
+    // 4. Verify `pending_retype` survived the 32-char echo: 3 idle Backspaces revert `林徽因` habit!
+    for _ in 0..3 {
+        let bs = core.press(PressKey::Backspace, KeySource::Touch);
+        assert!(!bs.consumed);
+    }
+    // Verify `“` open-quote parity survived >50 chars + 32-char echo: next `"` closes with `”`!
+    let close_q = core.press(
+        PressKey::Char {
+            ch: "\"".into(),
+            shifted: true,
+        },
+        KeySource::Touch,
+    );
+    assert_eq!(committed_text(&close_q), "”");
+
+    // Verify `林徽因` habit was reverted by the preserved `pending_retype`.
+    core.set_preceding_text(String::new());
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+}
+
+#[test]
+fn test_multipage_pinyin_homophones_and_non_destructive_page_next() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("multipage");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // Pinyin reverse lookup `` `yi `` has >48 homophones.
+    let _ = type_touch(&core, "`yi");
+    let win_before = core.candidates(0, 128);
+    assert!(
+        win_before.total > 48,
+        "expected >48 Pinyin homophones for `yi, got {}",
+        win_before.total
+    );
+    assert_eq!(win_before.selected, 0);
+
+    // PageNext (`VK_NEXT` = 0x22) steps selection to page 2 without truncating `all_candidates`!
+    let pnext = core.key_down(0x22, 0);
+    assert!(pnext.consumed);
+    let win_after = core.candidates(0, 128);
+    assert_eq!(
+        win_after.total, win_before.total,
+        "PageNext must preserve total candidate count"
+    );
+    assert_eq!(win_after.selected, 12);
+    let expected_item = win_after.items[12].clone();
+
+    // Space commits the highlighted page-2 item cleanly (proving Session.page_index stayed 0).
+    let commit = core.press(PressKey::Space, KeySource::Physical);
+    assert_eq!(committed_text(&commit), expected_item);
+}
+
+#[test]
+fn test_tiger_schema_settings_config_get_and_lightweight_reload() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("settings_reload");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // Tiger schema reports `engine_type = "tiger"` and non-empty Tiger settings.
+    let info = core.schema_settings("tiger".to_string()).unwrap();
+    assert_eq!(info.engine_type, "tiger");
+    assert_eq!(info.items.len(), 5);
+
+    // `debug.log_level` roundtrips via `config_set` + `config_get` + `ReloadConfig`.
+    assert_eq!(
+        core.config_get("debug.log_level".to_string()).as_deref(),
+        Some("warn")
+    );
+    core.config_set(
+        "debug.log_level".to_string(),
+        ConfigValue::Str {
+            v: "debug".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        core.config_get("debug.log_level".to_string()).as_deref(),
+        Some("debug")
+    );
+    core.run_command(EngineCommand::ReloadConfig);
+    assert_eq!(
+        core.config_get("debug.log_level".to_string()).as_deref(),
+        Some("debug")
+    );
+    assert!(ws.user_dir.join("mobile_engine_prefs.json").is_file());
 }

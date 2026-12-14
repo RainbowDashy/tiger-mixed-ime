@@ -71,6 +71,18 @@ impl WindCore {
         })
     }
 
+    pub fn mount_user_dir(&self, user_root: String) -> Result<(), ConfigError> {
+        self.inner.mount_user_dir(&user_root)
+    }
+
+    pub fn is_fallback_engine(&self) -> bool {
+        self.inner.is_fallback_engine()
+    }
+
+    pub fn current_status(&self) -> InputStatus {
+        self.inner.current_status()
+    }
+
     pub fn key_down(&self, vk: u32, modifiers: u32) -> KeyResult {
         self.inner.key_down(vk, modifiers)
     }
@@ -204,6 +216,10 @@ impl WindCore {
 
     pub fn config_set(&self, key: String, value: ConfigValue) -> Result<(), ConfigError> {
         self.inner.config_set(&key, value)
+    }
+
+    pub fn config_get(&self, key: String) -> Option<String> {
+        self.inner.config_get(&key)
     }
 
     pub fn schema_dicts(&self, schema_id: String) -> Vec<SchemaDictItem> {

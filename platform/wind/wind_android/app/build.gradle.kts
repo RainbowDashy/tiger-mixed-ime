@@ -28,15 +28,32 @@ android {
         val f = rootProject.file("local.properties")
         if (f.isFile) f.inputStream().use { load(it) }
     }
-    val personalSigning = listOf(
+    val envSigning = listOf(
+        "TIGER_ANDROID_KEYSTORE",
+        "TIGER_ANDROID_KEYSTORE_PASSWORD",
+        "TIGER_ANDROID_KEY_ALIAS",
+        "TIGER_ANDROID_KEY_PASSWORD",
+    ).map { System.getenv(it)?.takeIf(String::isNotBlank) }.takeIf { values -> values.all { it != null } }
+    val propSigning = listOf(
         "signing.storeFile", "signing.storePassword", "signing.keyAlias", "signing.keyPassword",
-    ).map { localProps.getProperty(it) }.takeIf { values -> values.all { it != null } }
+    ).map { localProps.getProperty(it)?.takeIf(String::isNotBlank) }.takeIf { values -> values.all { it != null } }
+    val releaseSigning = envSigning ?: propSigning
 
     signingConfigs {
-        if (personalSigning != null) {
+        getByName("debug") {
+            val bundledDebug = rootProject.file("keystore/debug.keystore")
+            if (bundledDebug.isFile) {
+                storeFile = bundledDebug
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+        if (releaseSigning != null) {
             create("release") {
-                val (store, storePass, alias, keyPass) = personalSigning
-                storeFile = rootProject.file(store!!)
+                val (store, storePass, alias, keyPass) = releaseSigning
+                val storeCandidate = File(store!!)
+                storeFile = if (storeCandidate.isAbsolute) storeCandidate else rootProject.file(store)
                 storePassword = storePass
                 keyAlias = alias
                 keyPassword = keyPass
@@ -47,6 +64,7 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = true
@@ -55,8 +73,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (personalSigning != null) {
-                signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseSigning != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
     }

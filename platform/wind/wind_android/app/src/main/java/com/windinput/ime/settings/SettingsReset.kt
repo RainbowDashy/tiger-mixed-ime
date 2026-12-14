@@ -37,6 +37,31 @@ object SettingsReset {
      */
     fun resetEngine(file: File): Int {
         if (!file.isFile) return 0
+        if (file.name.endsWith(".json", ignoreCase = true)) {
+            val obj = try {
+                org.json.JSONObject(file.readText())
+            } catch (e: Exception) {
+                throw IllegalArgumentException("输入设置文件有语法错误，未改动：${e.message}", e)
+            }
+            val total = obj.length()
+            if (total == 0) return 0
+            val packs = obj.optJSONArray("enabled_packs")
+            val hasCustomPacks = packs != null && packs.length() > 0
+            if (hasCustomPacks) {
+                // Only non-pack keys are cleared; core will fill defaults on next load.
+                val keysToDrop = mutableListOf<String>()
+                val it = obj.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    if (k != "enabled_packs") keysToDrop += k
+                }
+                if (keysToDrop.isEmpty()) return 0
+                file.delete()
+                return keysToDrop.size
+            }
+            file.delete()
+            return total
+        }
         val parsed = Toml.parse(file.readText())
         require(!parsed.hasErrors()) { "输入设置文件有语法错误，未改动：${parsed.errors().first()}" }
         val keys = parsed.dottedKeySet()

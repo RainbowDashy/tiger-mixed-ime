@@ -2,6 +2,10 @@
 // switched default modeLabel to "虎" and userRoot to dirs.userDir.
 package com.windinput.ime.service
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -137,6 +141,7 @@ class WindInputImeService :
     private lateinit var recentEmojiStore: RecentStore
     private lateinit var recentSymbolStore: RecentStore
     private lateinit var dataDirs: com.windinput.ime.core.DataDirs
+    private var unlockReceiver: BroadcastReceiver? = null
 
     private var barView: BarView? = null
     private var windowManager: InputWindowManager? = null
@@ -193,7 +198,7 @@ class WindInputImeService :
             val installer = AssetsInstaller(this, dirs)
             DeferredSession(
                 dataDir = dirs.dataDir,
-                userRoot = dirs.userDir,
+                userRootProvider = { dirs.unlockedUserDir },
                 localRoot = dirs.localRoot,
                 // 出厂数据拷出也必须在后台：数 MB 逐文件流式拷贝，留在这里会连同
                 // 核心构造一起把 onCreate 拖过输入分发超时（实测 ANR）
@@ -232,9 +237,51 @@ class WindInputImeService :
         }
         recentEmojiStore = RecentStore(this, "recent_emoji")
         recentSymbolStore = RecentStore(this, "recent_symbol")
+        if (!dirs.isUnlocked) {
+            registerDirectBootUnlockReceiver()
+        }
+    }
+
+    private fun registerDirectBootUnlockReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != Intent.ACTION_USER_UNLOCKED) return
+                unregisterDirectBootUnlockReceiver()
+                onUserUnlocked()
+            }
+        }
+        unlockReceiver = receiver
+        val filter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun unregisterDirectBootUnlockReceiver() {
+        unlockReceiver?.let { r ->
+            unlockReceiver = null
+            runCatching { unregisterReceiver(r) }
+        }
+    }
+
+    private fun onUserUnlocked() {
+        val dirs = dataDirs
+        skinStore = dirs.skinStore()
+        keymapRepository = KeymapRepository(dirs.keymapFile, presetFile = {
+            KeymapPresets.fileFor(userConfig.getString(KeymapPresets.SETTING_KEY, KeymapPresets.DEFAULT))
+                ?.let(dirs::resolveDataFile)
+        }, editorFile = dirs.keymapEditorFile)
+        userConfig = UserConfig(dirs.keyboardConfigFile)
+        IconSet.init(assets, listOf(File(dirs.mobileDir, "icons")))
+        clipboardStore.onUserUnlocked()
+        (application as WindInputApp).onUserUnlockedAsync()
     }
 
     override fun onDestroy() {
+        unregisterDirectBootUnlockReceiver()
         clipboardStore.stop()
         super.onDestroy()
     }
@@ -382,8 +429,8 @@ class WindInputImeService :
         /** 退格上滑清空时向前 / 向后各取多少字：够一般输入框，超长文档清不干净好过一次读几 MB */
         const val CLEAR_ALL_MAX = 100_000
 
-        /** 光标前文报几个字给核心：联想的下一词表只看 4 个字，留些余量 */
-        const val PRECEDING_CHARS = 32
+        /** 光标前文报几个字给核心：对齐 tiger-core 96 字滚动 Cache-LM 与长引号配对 */
+        const val PRECEDING_CHARS = 128
 
         /** 退格单删前先读光标前多少字备恢复：一下最多删一个字素（带 ZWJ 的 emoji 十几个单元），留足余量 */
         const val UNDO_PEEK_CHARS = 64
@@ -402,10 +449,9 @@ class WindInputImeService :
         const val ACTION_SWITCH_IME = "switch_ime"
 
         /**
-         * 英文切回中文时，找不到切走前的方案（首次安装就在英文里）就回出厂默认方案。
-         * 与 RustSession 的首装兜底、出厂 config.toml 的 schema.active 一致：手机用户绝大多数打全拼
+         * 英文切回中文时，找不到切走前的方案（首次安装就在英文里）就回出厂默认方案（虎码）。
          */
-        const val DEFAULT_CHINESE_SCHEMA_ID = "pinyin"
+        const val DEFAULT_CHINESE_SCHEMA_ID = "tiger"
         const val KEY_LAST_CHINESE = "last_chinese_schema"
 
         /** 按系统切换器切方案后最多等引擎报到位多久（首次切到拼音要现编词库，模拟器上近 5 秒） */
@@ -572,6 +618,9 @@ class WindInputImeService :
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        (session as? DeferredSession)?.let { ds ->
+            if (!ds.ready) ds.start()
+        }
         if (!restarting) editorSession++
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
@@ -1105,9 +1154,9 @@ class WindInputImeService :
                             // 里一个带下划线的空格（真机反馈）。两种都只清掉我们的内联编码
                             clearInlineComposition(ic)
                         } else if (inlinePreedit) {
-                            // 编码默认只显示在自绘编码栏：五笔码嵌在正文里是噪声，且与
-                            // 编码栏重复。想要宿主内联的用户开 ui.android.inline_preedit。
-                            ic.setComposingText(op.text, op.caret.coerceAtLeast(1))
+                            // Android InputConnection.setComposingText(text, 1) places caret at end of composing text;
+                            // passing >1 jumps past the composing span into subsequent document text.
+                            ic.setComposingText(op.text, 1)
                             hasInlineComposition = true
                         }
                     }
@@ -1136,18 +1185,52 @@ class WindInputImeService :
     private fun isCompositionPlaceholder(text: String): Boolean =
         text.all { it == ' ' || it == '\u200B' || it == '\u2800' }
 
-    /** 相对移动光标：取当前选区绝对位置再 setSelection，比连发方向键可靠 */
+    /** 相对移动光标：按 Unicode 码点步进（避免拆断 emoji / CJK 扩展区代理对），再换算为文档绝对偏移 */
     private fun moveCursor(ic: android.view.inputmethod.InputConnection, delta: Int) {
         if (delta == 0) return
         val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
-        if (extracted == null) {
+        val text = extracted?.text
+        if (extracted == null || text == null) {
             // 拿不到选区时退回方向键（部分宿主不支持 ExtractedText）
             val code = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
             repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(code) }
             return
         }
-        val pos = (extracted.startOffset + extracted.selectionEnd + delta).coerceAtLeast(0)
+        val localEnd = extracted.selectionEnd.coerceIn(0, text.length)
+        val localTarget = offsetByCodePointsClamped(text, localEnd, delta)
+        val pos = (extracted.startOffset.coerceAtLeast(0) + localTarget).coerceAtLeast(0)
         ic.setSelection(pos, pos)
+    }
+
+    /** 按 Unicode 码点偏移并安全钳制到 [0, text.length]，保证不落在代理对中间 */
+    private fun offsetByCodePointsClamped(text: CharSequence, index: Int, codePointOffset: Int): Int {
+        val len = text.length
+        var pos = index.coerceIn(0, len)
+        if (pos > 0 && pos < len && Character.isLowSurrogate(text[pos])) {
+            pos = if (codePointOffset < 0) pos - 1 else pos + 1
+        }
+        if (codePointOffset == 0) return pos
+        var remaining = kotlin.math.abs(codePointOffset)
+        if (codePointOffset > 0) {
+            while (remaining > 0 && pos < len) {
+                pos = try {
+                    Character.offsetByCodePoints(text, pos, 1)
+                } catch (_: IndexOutOfBoundsException) {
+                    len
+                }
+                remaining--
+            }
+        } else {
+            while (remaining > 0 && pos > 0) {
+                pos = try {
+                    Character.offsetByCodePoints(text, pos, -1)
+                } catch (_: IndexOutOfBoundsException) {
+                    0
+                }
+                remaining--
+            }
+        }
+        return pos.coerceIn(0, len)
     }
 
     /**
@@ -1514,6 +1597,7 @@ class WindInputImeService :
             val target = active?.takeIf { it.id != ENGLISH_SCHEMA_ID }
                 ?: schemas.firstOrNull { it.id == lastId }
                 ?: schemas.firstOrNull { it.id == DEFAULT_CHINESE_SCHEMA_ID }
+                ?: schemas.firstOrNull { it.id != ENGLISH_SCHEMA_ID }
                 ?: return
             session.runCommand(EngineCmd.SelectSchema(target.index))
             return
@@ -1584,8 +1668,8 @@ class WindInputImeService :
         applySystemSchema(schemas, id)
     }
 
-    /** 键盘自己的小状态（不属于引擎配置的那种），如中英切换前的中文方案 */
-    private val statePrefs by lazy { getSharedPreferences("ime_state", MODE_PRIVATE) }
+    /** 键盘自己的小状态（设备加密存储，锁屏 Direct Boot 下安全可读），如中英切换前的中文方案 */
+    private val statePrefs by lazy { com.windinput.ime.core.DataDirs.deviceProtectedPrefs(this, "ime_state") }
 
     /**
      * 长按中英键：直接弹方案选择卡片（五笔 / 全拼 / 双拼 / 英文…），点一下就切。
@@ -1639,7 +1723,9 @@ class WindInputImeService :
         }
     }
 
-    private val onboardingPrefs by lazy { getSharedPreferences("ime_onboarding", MODE_PRIVATE) }
+    private val onboardingPrefs by lazy {
+        com.windinput.ime.core.DataDirs.deviceProtectedPrefs(this, "ime_onboarding")
+    }
 
     /** 方案选择卡片（长按中英键、首次使用共用）。@return 是否弹出（核心未就绪 / 条区未就位时为 false） */
     private fun showSchemaPicker(title: String, dismissOnOutside: Boolean = true): Boolean {
@@ -1747,12 +1833,14 @@ class WindInputImeService :
      * 有编码时整个手势等价于清空编码（抬手时做，见 [onBackspaceSwipeDelete]）。
      */
     override fun onBackspaceSelect(count: Int) {
-        if (composing) return
+        if (composing || count <= 0) return
         val ic = currentInputConnection ?: return
         val extracted = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return
-        val end = extracted.startOffset + extracted.selectionEnd
-        val start = (end - count).coerceAtLeast(0)
-        ic.setSelection(start, end)
+        val text = extracted.text ?: return
+        val base = extracted.startOffset.coerceAtLeast(0)
+        val localEnd = extracted.selectionEnd.coerceIn(0, text.length)
+        val localStart = offsetByCodePointsClamped(text, localEnd, -count)
+        ic.setSelection(base + localStart, base + localEnd)
     }
 
     /** 退格滑动抬手：有编码 → 清空编码；否则删除选区 */
@@ -2209,28 +2297,25 @@ class WindInputImeService :
             sendDownUpKeyEvents(code)
             return
         }
-        val base = ext.startOffset
-        val selStart = base + ext.selectionStart
-        val selEnd = base + ext.selectionEnd
-        // 焦点端：选择模式下是锚点的对侧；非选择模式选区已合并，取 end
-        val anchor = if (selecting && selAnchor >= 0) selAnchor else selEnd
-        val focus = if (selecting) (if (selStart == anchor) selEnd else selStart) else selEnd
+        val base = ext.startOffset.coerceAtLeast(0)
         val len = text.length
+        val localStart = ext.selectionStart.coerceIn(0, len)
+        val localEnd = ext.selectionEnd.coerceIn(0, len)
+        // selAnchor 存文档全局偏移；本函数内所有索引运算严格保持在 text 切片局部 [0, len]，只在 setSelection 时加回 base
+        val anchorDoc = if (selecting && selAnchor >= 0) selAnchor else (base + localEnd)
+        val localAnchor = (anchorDoc - base).coerceIn(0, len)
+        val focus = if (selecting) (if (localStart == localAnchor) localEnd else localStart) else localEnd
 
-        fun lineStart(pos: Int) = text.lastIndexOf('\n', pos - 1) + 1
-        fun lineEnd(pos: Int) = text.indexOf('\n', pos).let { if (it < 0) len else it }
+        fun lineStart(pos: Int) = if (pos <= 0) 0 else text.lastIndexOf('\n', (pos - 1).coerceIn(0, len - 1)) + 1
+        fun lineEnd(pos: Int) = text.indexOf('\n', pos.coerceIn(0, len)).let { if (it < 0) len else it }
+        fun snapOutOfSurrogate(pos: Int): Int {
+            val p = pos.coerceIn(0, len)
+            return if (p > 0 && p < len && Character.isLowSurrogate(text[p])) p - 1 else p
+        }
 
-        val newFocus = when (action) {
-            TextEditingWindow.EditAction.LEFT -> {
-                var p = (focus - 1).coerceAtLeast(0)
-                if (p > 0 && Character.isLowSurrogate(text[p])) p--
-                p
-            }
-            TextEditingWindow.EditAction.RIGHT -> {
-                var p = (focus + 1).coerceAtMost(len)
-                if (p < len && Character.isLowSurrogate(text[p])) p++
-                p
-            }
+        val newFocusLocal = when (action) {
+            TextEditingWindow.EditAction.LEFT -> offsetByCodePointsClamped(text, focus, -1)
+            TextEditingWindow.EditAction.RIGHT -> offsetByCodePointsClamped(text, focus, 1)
             TextEditingWindow.EditAction.HOME -> lineStart(focus)
             TextEditingWindow.EditAction.END -> lineEnd(focus)
             TextEditingWindow.EditAction.UP -> {
@@ -2238,23 +2323,24 @@ class WindInputImeService :
                 if (ls == 0) 0 else {
                     val prevEnd = ls - 1
                     val prevStart = lineStart(prevEnd)
-                    (prevStart + (focus - ls)).coerceAtMost(prevEnd)
+                    snapOutOfSurrogate((prevStart + (focus - ls)).coerceAtMost(prevEnd))
                 }
             }
             TextEditingWindow.EditAction.DOWN -> {
                 val le = lineEnd(focus)
                 if (le >= len) len else {
                     val nextStart = le + 1
-                    (nextStart + (focus - lineStart(focus))).coerceAtMost(lineEnd(nextStart))
+                    snapOutOfSurrogate((nextStart + (focus - lineStart(focus))).coerceAtMost(lineEnd(nextStart)))
                 }
             }
             else -> focus
         }
+        val newFocusDoc = base + newFocusLocal
         if (selecting) {
-            if (selAnchor < 0) selAnchor = anchor
-            ic.setSelection(minOf(selAnchor, newFocus), maxOf(selAnchor, newFocus))
+            if (selAnchor < 0) selAnchor = anchorDoc
+            ic.setSelection(minOf(selAnchor, newFocusDoc), maxOf(selAnchor, newFocusDoc))
         } else {
-            ic.setSelection(newFocus, newFocus)
+            ic.setSelection(newFocusDoc, newFocusDoc)
         }
     }
 

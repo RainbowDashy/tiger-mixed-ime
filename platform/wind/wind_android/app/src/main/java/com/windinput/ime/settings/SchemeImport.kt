@@ -49,7 +49,7 @@ import java.io.File
 import java.io.InputStream
 
 /**
- * 方案包（.wpkg / .zip）导入。设置页「导入方案」与文件关联的 [SchemeImportActivity] 共用本文件，
+ * 方案包（.wpkg / .zip）导入校验逻辑（保留供单元测试覆盖）。
  * 包的格式、解压守卫、限额、版本门禁全在核心（`scheme_preview` / `scheme_import`），这里只管
  * 把用户选的文件放进应用私有目录、把核心的预览说给人听、把结果交回去。
  */

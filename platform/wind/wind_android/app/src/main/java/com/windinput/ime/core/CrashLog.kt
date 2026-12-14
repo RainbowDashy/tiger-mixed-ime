@@ -24,7 +24,8 @@ object CrashLog {
     /** 单个崩溃栈最多记这么多字：栈溢出那种几千帧的，前面的帧就够定位 */
     private const val MAX_CHARS = 16_000
 
-    fun file(context: Context): File = File(File(context.noBackupFilesDir, DIR), FILE)
+    fun file(context: Context): File =
+        File(File(DataDirs.deviceProtectedContext(context).noBackupFilesDir, DIR), FILE)
 
     /** 在 Application.onCreate 最前面调；重复调用只装一层 */
     fun install(context: Context) {

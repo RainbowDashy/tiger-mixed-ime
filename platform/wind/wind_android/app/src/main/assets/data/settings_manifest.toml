@@ -1614,6 +1614,47 @@ enabled_when = "schema.english.auto_learn.enabled"
 min = 0
 max = 20
 
+# 虎码整句混输方案解码参数（与核心 schema_settings("tiger") 中的自定义行为开关配合，零空白子页）
+[[item]]
+page = "scheme_form"
+section = "解码参数"
+schemes = ["tiger"]
+key = "tiger.beam_width"
+source = "engine"
+type = "int"
+title = "整句解码束宽"
+summary = "同时保留的候选路径数量，越大召回越高、耗时略增"
+min = 16
+max = 128
+step = 8
+
+[[item]]
+page = "scheme_form"
+section = "解码参数"
+schemes = ["tiger"]
+key = "tiger.freeze_horizon_keys"
+source = "engine"
+type = "int"
+title = "长句冻结视窗"
+summary = "连续输入超过该键数且前缀唯一时逐步冻结前段，保持长句低延迟"
+min = 4
+max = 32
+step = 2
+unit = "键"
+
+[[item]]
+page = "scheme_form"
+section = "解码参数"
+schemes = ["tiger"]
+key = "tiger.page_size"
+source = "engine"
+type = "int"
+title = "每页候选数"
+summary = "实体键盘翻页与默认候选页容量"
+min = 4
+max = 32
+step = 2
+
 # ═══ 输入 ═══════════════════════════════════════════════════════
 
 [[item]]

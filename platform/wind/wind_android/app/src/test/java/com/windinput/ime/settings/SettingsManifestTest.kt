@@ -14,10 +14,17 @@ class SettingsManifestTest {
     @Test
     fun homeHasThreeSegmentsInDesignOrder() {
         assertEquals(
-            listOf("schema", "input", "ui", "stats", "dict", "keyboard", "keys", "toolbar", "advanced", "sync", "about"),
+            listOf("schema", "input", "ui", "stats", "dict", "keyboard", "keys", "toolbar", "advanced", "about"),
             bundled.homePages.map { it.id },
         )
         assertEquals(listOf("shared", "android", "tail"), bundled.homePages.map { it.segment }.distinct())
+    }
+
+    @Test
+    fun tigerSchemeFormHasDecodingSettings() {
+        val groups = bundled.schemeGroups("tiger")
+        assertTrue("虎码方案设置页不能为空", groups.isNotEmpty())
+        assertTrue(groups.flatMap { it.second }.any { it.key == "tiger.beam_width" })
     }
 
     /** 键盘项的值只在 K 侧，没有默认值就显示成空 */

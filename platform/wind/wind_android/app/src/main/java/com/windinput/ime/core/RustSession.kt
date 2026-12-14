@@ -34,30 +34,50 @@ class RustSession(
         private var instance: RustSession? = null
 
         @Synchronized
-        fun getOrCreate(dataDir: File, userRoot: File, localRoot: File): RustSession? {
-            instance?.let {
-                Log.i(TAG, "复用已有 Tiger 核心（IME 服务重建）")
-                return it
+        fun getOrCreate(dataDir: File, userRoot: File?, localRoot: File): RustSession? {
+            instance?.let { existing ->
+                if (!existing.core.isFallbackEngine()) {
+                    Log.i(TAG, "复用已有 Tiger 核心（IME 服务重建）")
+                    if (userRoot != null) {
+                        runCatching { existing.mountUserDir(userRoot) }
+                    }
+                    return existing
+                }
+                // Never permanently cache a 2-char dummy fallback engine.
+                instance = null
             }
-            return create(dataDir, userRoot, localRoot)?.also { instance = it }
+            val created = create(dataDir, userRoot, localRoot) ?: return null
+            if (created.core.isFallbackEngine()) {
+                Log.e(TAG, "Tiger 核心退化为兜底词库，不缓存单例，等待下次重试")
+                return null
+            }
+            instance = created
+            return created
         }
 
-        private fun create(dataDir: File, userRoot: File, localRoot: File): RustSession? {
+        fun mountUserDirIfInitialized(userDir: File): Boolean {
+            val cur = instance ?: return false
+            return cur.mountUserDir(userDir)
+        }
+
+        private fun create(dataDir: File, userRoot: File?, localRoot: File): RustSession? {
             return try {
-                userRoot.mkdirs()
+                userRoot?.mkdirs()
                 localRoot.mkdirs()
-                val level = LogLevel.read(File(userRoot, "config.toml"), dataDir)
+                val prefsFile = userRoot?.let { File(it, "mobile_engine_prefs.json") }
+                val level = LogLevel.read(prefsFile, dataDir)
                 verboseLog = LogLevel.verbose(level)
                 uniffi.wind_android.initLogging(level)
                 var sessionRef: RustSession? = null
                 val core = WindCore(
                     dataDir.absolutePath,
-                    userRoot.absolutePath,
+                    userRoot?.absolutePath ?: "",
                     localRoot.absolutePath,
                     "tiger",
                     object : UiEventListener {
                         override fun onCandidates(update: uniffi.wind_android.CandidateUpdate) {
-                            sessionRef?.post(
+                            sessionRef?.dispatchCandidate(
+                                update.seq.toLong(),
                                 UiEvent.Candidates(
                                     composing = update.composing,
                                     hasCandidates = update.hasCandidates,
@@ -71,49 +91,116 @@ class RustSession(
                             )
                         }
 
-                        override fun onHideCandidates() {
-                            sessionRef?.post(UiEvent.Candidates(composing = false, hasCandidates = false))
+                        override fun onHideCandidates(seq: kotlin.ULong) {
+                            sessionRef?.dispatchCandidate(
+                                seq.toLong(),
+                                UiEvent.Candidates(composing = false, hasCandidates = false),
+                            )
                         }
 
                         override fun onStatus(status: uniffi.wind_android.InputStatus) {
-                            sessionRef?.post(
-                                UiEvent.Status(
-                                    chineseMode = status.chineseMode,
-                                    iconLabel = status.iconLabel,
-                                    latinInput = status.latinInput,
-                                    fullWidth = status.fullWidth,
-                                    chinesePunct = status.chinesePunct,
-                                    s2tEnabled = status.s2tEnabled,
-                                    s2tShown = status.s2tShown,
-                                ),
+                            sessionRef?.dispatchStatus(
+                                status.seq.toLong(),
+                                toUiStatus(status),
                             )
                         }
 
                         override fun onToast(text: String) {
-                            sessionRef?.post(UiEvent.Toast(text))
+                            sessionRef?.dispatchToast(text)
                         }
                     },
                 )
-                Log.i(TAG, "Tiger Rust core ready: data=${dataDir.absolutePath}")
-                RustSession(core).also { sessionRef = it }
+                Log.i(TAG, "Tiger Rust core ready: data=${dataDir.absolutePath} unlocked=${userRoot != null}")
+                val session = RustSession(core)
+                sessionRef = session
+                // Sync initial status right after sessionRef is wired so constructor on_status is never lost.
+                val initial = core.currentStatus()
+                session.dispatchStatus(initial.seq.toLong(), toUiStatus(initial))
+                session
             } catch (e: Throwable) {
                 Log.e(TAG, "Tiger Rust core init failed, falling back to FakeSession", e)
                 null
             }
         }
+
+        private fun toUiStatus(status: uniffi.wind_android.InputStatus): UiEvent.Status =
+            UiEvent.Status(
+                chineseMode = status.chineseMode,
+                iconLabel = status.iconLabel,
+                latinInput = status.latinInput,
+                fullWidth = status.fullWidth,
+                chinesePunct = status.chinesePunct,
+                s2tEnabled = status.s2tEnabled,
+                s2tShown = status.s2tShown,
+            )
     }
 
     override var listener: ((UiEvent) -> Unit)? = null
+        set(value) {
+            field = value
+            val cached = lastStatus
+            if (value != null && cached != null) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    value.invoke(cached)
+                } else {
+                    mainHandler.post { listener?.invoke(cached) }
+                }
+            }
+        }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastCandidateSeq = 0L
+    private var lastStatusSeq = 0L
+    @Volatile
+    private var lastStatus: UiEvent.Status? = null
 
-    private fun post(event: UiEvent) {
-        mainHandler.post { listener?.invoke(event) }
+    private fun dispatchCandidate(seq: Long, event: UiEvent.Candidates) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyCandidateOnMain(seq, event)
+        } else {
+            mainHandler.post { applyCandidateOnMain(seq, event) }
+        }
+    }
+
+    private fun applyCandidateOnMain(seq: Long, event: UiEvent.Candidates) {
+        if (seq < lastCandidateSeq) return
+        lastCandidateSeq = seq
+        listener?.invoke(event)
+    }
+
+    private fun dispatchStatus(seq: Long, event: UiEvent.Status) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyStatusOnMain(seq, event)
+        } else {
+            mainHandler.post { applyStatusOnMain(seq, event) }
+        }
+    }
+
+    private fun applyStatusOnMain(seq: Long, event: UiEvent.Status) {
+        if (seq < lastStatusSeq) return
+        lastStatusSeq = seq
+        lastStatus = event
+        listener?.invoke(event)
+    }
+
+    private fun dispatchToast(text: String) {
+        val event = UiEvent.Toast(text)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener?.invoke(event)
+        } else {
+            mainHandler.post { listener?.invoke(event) }
+        }
+    }
+
+    fun mountUserDir(userDir: File): Boolean = guard.run("mountUserDir", false) {
+        userDir.mkdirs()
+        core.mountUserDir(userDir.absolutePath)
+        true
     }
 
     private val guard = CoreGuard { what, e, first ->
         Log.e(TAG, "核心调用 $what 出错，已兜住", e)
-        if (first) post(UiEvent.Toast("输入法核心出错，已恢复"))
+        if (first) dispatchToast("输入法核心出错，已恢复")
     }
 
     override fun focusGained() = guard.run("focusGained", Unit) { core.focusGained() }

@@ -561,7 +561,8 @@ private fun SettingsApp(
         Box(Modifier.width(SettingsLayout.navWidth(widthDp).dp).fillMaxHeight()) {
             // 左栏用自己的 key：若宽窄切换不重建 Activity，切换那一帧右栏可能仍画着首页（Route().key），同 key 登记两次会抛异常
             stateHolder.SaveableStateProvider(SPLIT_NAV_KEY) {
-                Screen(route = Route(), title = "清风输入法", onBack = null) {
+                val appTitle = LocalContext.current.getString(com.windinput.ime.R.string.ime_name)
+                Screen(route = Route(), title = appTitle, onBack = null) {
                     HomeScreen(setup, manifest, values, schemaState, versionName, actions, selectedPage = shown.page, compactStart = true) {
                         selectPage(it)
                     }
@@ -580,7 +581,7 @@ private const val SPLIT_NAV_KEY = "split-nav-home"
 
 private fun screenTitle(manifest: SettingsManifestData, r: Route, titles: Map<String, String>): String =
     if (r.page == SettingsLayout.START_PAGE) SettingsLayout.START_TITLE else r.sub?.let { sub -> titles[sub] ?: schemeIdOf(sub) ?: sub }
-        ?: manifest.pages.firstOrNull { it.id == r.page }?.title ?: "清风输入法"
+        ?: manifest.pages.firstOrNull { it.id == r.page }?.title ?: "虎码整句输入法"
 
 
 /** 分组页下「更多设置」页的路由：`Route(page, sub = <组名>, detail = "more:<组名>")` */
@@ -666,7 +667,7 @@ private fun Screen(
 // ── 首页 ─────────────────────────────────────────────────────────
 
 private val SEGMENT_TITLES = listOf(
-    "shared" to "清风引擎",
+    "shared" to "虎码引擎",
     "android" to "手机键盘",
     "tail" to "其他",
 )
@@ -674,10 +675,11 @@ private val SEGMENT_TITLES = listOf(
 /** 「启用输入法」「切换输入法」两行：单栏首页与分栏的开始使用页共用 */
 @Composable
 private fun ImeSetupRows(setup: ImeSetup, actions: SettingsActions) {
+    val imeName = LocalContext.current.getString(com.windinput.ime.R.string.ime_name)
     val enabled = setup != ImeSetup.ENABLE
     NavRow(
         title = "启用输入法",
-        summary = if (enabled) "已启用 ✓" else "下一步：在系统的输入法列表里打开「清风输入法」",
+        summary = if (enabled) "已启用 ✓" else "下一步：在系统的输入法列表里打开「$imeName」",
         icon = if (enabled) SettingsIcons.enabled else SettingsIcons.enable,
         highlight = !enabled,
         onClick = actions.enableIme,
@@ -685,8 +687,8 @@ private fun ImeSetupRows(setup: ImeSetup, actions: SettingsActions) {
     NavRow(
         title = "切换输入法",
         summary = when (setup) {
-            ImeSetup.READY -> "当前正在使用清风输入法 ✓"
-            ImeSetup.SWITCH -> "下一步：在弹出的选择框里选「清风输入法」"
+            ImeSetup.READY -> "当前正在使用${imeName} ✓"
+            ImeSetup.SWITCH -> "下一步：在弹出的选择框里选「$imeName」"
             ImeSetup.ENABLE -> "启用后再切换"
         },
         icon = SettingsIcons.switchIme,

@@ -223,7 +223,7 @@ class InputRootView(context: Context) : LinearLayout(context) {
                 "顶边屏幕y=$topOnScreen 底边屏幕y=${topOnScreen + rootH} 屏幕高=$screenH 底边距屏幕底=${screenH - topOnScreen - rootH}"
 
         private fun prefs(context: Context) =
-            context.getSharedPreferences("ime_insets", Context.MODE_PRIVATE)
+            com.windinput.ime.core.DataDirs.deviceProtectedPrefs(context, "ime_insets")
 
         private fun savedInset(context: Context, portrait: Boolean): Int =
             prefs(context).getInt(if (portrait) "bottom_portrait" else "bottom_landscape", 0)
