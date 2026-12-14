@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 108dp 自适应画布；风字位于中央直径 66dp 的安全圆内，保留浅浮雕高光和投影。 -->
+<!-- 108dp 自适应画布；虎码吉祥物位于中央安全区域内。 -->
 <bitmap xmlns:android="http://schemas.android.com/apk/res/android"
     android:src="@drawable/ic_launcher_artwork"
     android:gravity="fill"

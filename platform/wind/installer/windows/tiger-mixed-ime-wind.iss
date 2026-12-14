@@ -54,7 +54,8 @@ SetupMutex=TigerMixedIMEWindSetupMutex{#DevSuffix}
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayName={#MyAppName}
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\wind_tsf.dll,0
+SetupIconFile=..\..\wind_tsf\res\tiger_ime.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
