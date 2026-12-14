@@ -24,7 +24,7 @@
 4. 本地 `SQLite (WAL)` 个人习惯自学习、扩展领域词库与配套工具链（`crates/tiger-store`）：
    - 内存 `RwLock` 热缓存（`< 100 ns`）+ `SQLite WAL` 持久化，按上屏句数逻辑时钟（`commit_tick` EMA，`habit_half_life_ticks` 默认 `10_000`）衰减、零被动强化（仅记录显式选重、`;` 锁词与纠偏）、保护单字肌肉记忆，并支持上屏后按 `⌫` 降权纠偏、按词遗忘（`POST /api/habits/forget` / `tiger-cli habits forget <query>`）及 `.tigersync` v2 跨设备同步。
    - 领域扩展词库位于 `data/packs/`（如 `data/packs/developer/` 技术中英词表），默认按需开启，支持在设置页、`GET /api/packs` & `POST /api/packs/toggle`、`tiger-cli packs` 以及 `sentence-bench --pack developer` 中热切换与评测。
-   - 支持空态（`` `taotie ``）与句中内联反查（`` tuty`tao' ``），提示读音、简全码与按键标注的虎码拆解（如 `我 -> wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]`），并配备中文智能配对标点（豁免 `3.14`、`12:30`、`snake_case` 与 URL）、`;a`-`;z` 快符及 `/rq`、`/sj`、`/xq` 动态宏。
+   - 支持空态独立拼音反查（如 `` `taotie ``、`` `tao'tie ``，完整列出所有精确同音候选并支持翻页），提示读音、简全码与按键标注的虎码拆解（如 `我 -> wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]`），并配备中文智能配对标点（豁免 `3.14`、`12:30`、`snake_case` 与 URL）、`;a`-`;z` 快符及 `/rq`、`/sj`、`/xq` 动态宏。
 
 ## 仓库目录结构
 

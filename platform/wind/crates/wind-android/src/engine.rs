@@ -2465,13 +2465,7 @@ fn format_preedit(snap: &SessionSnapshot) -> String {
         let joined: String = snap
             .preedit_segments
             .iter()
-            .map(|seg| {
-                if let Some(badge) = &seg.badge {
-                    format!("{}{}", seg.display, badge)
-                } else {
-                    seg.display.clone()
-                }
-            })
+            .map(|seg| seg.display.as_str())
             .collect::<Vec<_>>()
             .join(" ");
         if !joined.is_empty() {

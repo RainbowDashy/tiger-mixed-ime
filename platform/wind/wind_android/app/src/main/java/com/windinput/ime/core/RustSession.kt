@@ -151,14 +151,60 @@ class RustSession(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastCandidateSeq = 0L
     private var lastStatusSeq = 0L
+    private var deferCandidateDepth = 0
+    private var deferredCandidate: Pair<Long, UiEvent.Candidates>? = null
     @Volatile
     private var lastStatus: UiEvent.Status? = null
 
     private fun dispatchCandidate(seq: Long, event: UiEvent.Candidates) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            applyCandidateOnMain(seq, event)
+            if (deferCandidateDepth > 0) {
+                val cur = deferredCandidate
+                if (cur == null || seq >= cur.first) {
+                    deferredCandidate = seq to event
+                }
+            } else {
+                applyCandidateOnMain(seq, event)
+            }
         } else {
             mainHandler.post { applyCandidateOnMain(seq, event) }
+        }
+    }
+
+    private fun <T> withDeferredCandidates(
+        block: () -> T,
+        onResult: (T) -> Unit,
+    ): T {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val result = block()
+            onResult(result)
+            return result
+        }
+        deferCandidateDepth++
+        val result: T
+        try {
+            result = block()
+            onResult(result)
+        } finally {
+            deferCandidateDepth--
+            if (deferCandidateDepth == 0) {
+                val pending = deferredCandidate
+                deferredCandidate = null
+                if (pending != null) {
+                    applyCandidateOnMain(pending.first, pending.second)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun dispatchEdits(ops: List<uniffi.wind_android.EditOp>) {
+        if (ops.isEmpty()) return
+        val event = UiEvent.Edits(ops.map(::toEditOp))
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener?.invoke(event)
+        } else {
+            mainHandler.post { listener?.invoke(event) }
         }
     }
 
@@ -262,8 +308,10 @@ class RustSession(
 
     override fun setKeypad(on: Boolean) {
         val t0 = SystemClock.elapsedRealtimeNanos()
-        val result = guard.run("setKeypad", null) { core.setKeypad(on) } ?: return
-        deliver(result, "setKeypad", t0)
+        withDeferredCandidates(
+            block = { guard.run("setKeypad", null) { core.setKeypad(on) } },
+            onResult = { result -> if (result != null) deliver(result, "setKeypad", t0) },
+        )
     }
 
     override fun keypadActive(): Boolean = guard.run("keypadActive", false) { core.keypadActive() }
@@ -283,8 +331,12 @@ class RustSession(
     override fun keyPressed(action: KeyAction, shifted: Boolean, source: KeySource): Boolean {
         if (action is KeyAction.Commit) {
             val t0 = SystemClock.elapsedRealtimeNanos()
-            val result = guard.run("pressLiteral", null) { core.pressLiteral(action.text) } ?: return false
-            return deliver(result, "pressLiteral", t0)
+            var consumed = false
+            withDeferredCandidates(
+                block = { guard.run("pressLiteral", null) { core.pressLiteral(action.text) } },
+                onResult = { result -> if (result != null) consumed = deliver(result, "pressLiteral", t0) },
+            )
+            return consumed
         }
         val key = when (action) {
             is KeyAction.Text -> uniffi.wind_android.PressKey.Char(action.char.toString(), shifted)
@@ -303,19 +355,31 @@ class RustSession(
             KeySource.PHYSICAL -> uniffi.wind_android.KeySource.PHYSICAL
         }
         val t0 = SystemClock.elapsedRealtimeNanos()
-        val result = guard.run("press", null) { core.press(key, native) } ?: return false
-        return deliver(result, "press", t0)
+        var consumed = false
+        withDeferredCandidates(
+            block = { guard.run("press", null) { core.press(key, native) } },
+            onResult = { result -> if (result != null) consumed = deliver(result, "press", t0) },
+        )
+        return consumed
     }
 
     override fun candidateSelected(index: Int, autoSpace: Boolean): Boolean {
         if (index < 0) return false
-        val result = guard.run("selectCandidate", null) {
-            if (autoSpace) core.selectCandidate(index.toUInt()) else core.selectCandidatePlain(index.toUInt())
-        } ?: return false
-        if (result.ops.isNotEmpty()) {
-            listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
-        }
-        return result.consumed
+        var consumed = false
+        withDeferredCandidates(
+            block = {
+                guard.run("selectCandidate", null) {
+                    if (autoSpace) core.selectCandidate(index.toUInt()) else core.selectCandidatePlain(index.toUInt())
+                }
+            },
+            onResult = { result ->
+                if (result != null) {
+                    dispatchEdits(result.ops)
+                    consumed = result.consumed
+                }
+            },
+        )
+        return consumed
     }
 
     override fun leadingReadings(): List<LeadingReading> =
@@ -323,11 +387,21 @@ class RustSession(
             .map { LeadingReading(it.label, it.head, it.origLen.toInt(), it.selected) }
 
     override fun setLeadingReading(reading: LeadingReading): Boolean {
-        val result = guard.run("setLeadingReading", null) {
-            core.setLeadingReading(reading.head, reading.origLen.toUInt())
-        } ?: return false
-        if (result.ops.isNotEmpty()) listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
-        return true
+        var applied = false
+        withDeferredCandidates(
+            block = {
+                guard.run("setLeadingReading", null) {
+                    core.setLeadingReading(reading.head, reading.origLen.toUInt())
+                }
+            },
+            onResult = { result ->
+                if (result != null) {
+                    dispatchEdits(result.ops)
+                    applied = true
+                }
+            },
+        )
+        return applied
     }
 
     override fun candidateMenu(index: Int): List<CandidateMenuEntry> {
@@ -373,8 +447,10 @@ class RustSession(
 
     override fun reset() {
         val t0 = SystemClock.elapsedRealtimeNanos()
-        val result = guard.run("keyDown", null) { core.keyDown(VK_ESCAPE, 0u) } ?: return
-        deliver(result, "reset", t0)
+        withDeferredCandidates(
+            block = { guard.run("keyDown", null) { core.keyDown(VK_ESCAPE, 0u) } },
+            onResult = { result -> if (result != null) deliver(result, "reset", t0) },
+        )
     }
 
     private fun deliver(result: uniffi.wind_android.KeyResult, label: String, t0: Long): Boolean {
@@ -389,9 +465,7 @@ class RustSession(
                     "ops=" + result.ops.joinToString { "k${it.kind}:'${it.text}'" },
             )
         }
-        if (result.ops.isNotEmpty()) {
-            listener?.invoke(UiEvent.Edits(result.ops.map(::toEditOp)))
-        }
+        dispatchEdits(result.ops)
         return result.consumed
     }
 

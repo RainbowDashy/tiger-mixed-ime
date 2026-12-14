@@ -623,6 +623,7 @@ class WindInputImeService :
         }
         if (!restarting) editorSession++
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
+        lastInlinePreedit = ""
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
         // 先定学习开关再给焦点：焦点一到，引擎就可能开始记东西
         fieldSuspendsLearning = suspendsLearning(attribute?.inputType ?: 0, attribute?.imeOptions ?: 0)
@@ -818,6 +819,7 @@ class WindInputImeService :
      * 作用在选区上，会把用户选中的文字删掉。
      */
     private var hasInlineComposition = false
+    private var lastInlinePreedit = ""
 
     /** 退格下滑恢复用：最近一次输入框里的删除，见 [DeleteUndo] */
     private val deleteUndo = DeleteUndo()
@@ -828,6 +830,7 @@ class WindInputImeService :
     private fun clearInlineComposition(ic: android.view.inputmethod.InputConnection) {
         if (hasInlineComposition) ic.setComposingText("", 1)
         hasInlineComposition = false
+        lastInlinePreedit = ""
     }
 
     /**
@@ -1082,6 +1085,19 @@ class WindInputImeService :
                 candidateTotal = page.total
                 val composingChanged = composing != event.composing
                 composing = event.composing
+                // Stage-2 async neural refinement only pushes UiEvent.Candidates (no EditOp.SetComposition);
+                // sync host inline composing text when segmentation changes.
+                if (inlinePreedit &&
+                    ic != null &&
+                    event.composing &&
+                    event.preedit.isNotEmpty() &&
+                    !isCompositionPlaceholder(event.preedit) &&
+                    event.preedit != lastInlinePreedit
+                ) {
+                    ic.setComposingText(event.preedit, 1)
+                    hasInlineComposition = true
+                    lastInlinePreedit = event.preedit
+                }
                 // 只露条区的模式下，开始/结束打字时跟着显示/收起输入法窗口
                 if (hardKeyboardOnly && composingChanged) updateInputViewShown()
                 keyboardWindow?.keyboardView?.let { kv ->
@@ -1144,6 +1160,7 @@ class WindInputImeService :
                         // commitText 会顶掉组合区里的内联编码
                         ic.commitText(op.text, 1)
                         hasInlineComposition = false
+                        lastInlinePreedit = ""
                         wroteText = true
                         deleteUndo.invalidate()
                     }
@@ -1158,6 +1175,7 @@ class WindInputImeService :
                             // passing >1 jumps past the composing span into subsequent document text.
                             ic.setComposingText(op.text, 1)
                             hasInlineComposition = true
+                            lastInlinePreedit = op.text
                         }
                     }
                     // 按**码点**删除：核心按字符计数，deleteSurroundingText 的单位是

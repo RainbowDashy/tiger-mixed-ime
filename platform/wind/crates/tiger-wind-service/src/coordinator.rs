@@ -167,6 +167,7 @@ struct CoordState {
     shift_interrupted: bool,
     menu_open: bool,
     menu_candidate_target: Option<usize>,
+    host_inline_preedit: bool,
 }
 
 pub struct TigerCoordinator {
@@ -247,6 +248,7 @@ impl TigerCoordinator {
                 shift_interrupted: false,
                 menu_open: false,
                 menu_candidate_target: None,
+                host_inline_preedit: true,
             }),
             #[cfg(windows)]
             icon_publisher: Mutex::new(icon_publisher),
@@ -719,7 +721,7 @@ impl TigerCoordinator {
         self.ui_tx.send(UiCommand::UpdateCandidates {
             preedit,
             preedit_caret,
-            preedit_host_owned: true,
+            preedit_host_owned: st.host_inline_preedit,
             composing: true,
             mode_label: Self::mode_label_for(snap),
             candidates: items,
@@ -781,7 +783,7 @@ impl TigerCoordinator {
             st.selected = 0;
         }
         st.last_snapshot = Some(refined);
-        if old_preedit.as_deref() != Some(new_preedit.as_str()) {
+        if st.host_inline_preedit && old_preedit.as_deref() != Some(new_preedit.as_str()) {
             let caret_utf16 = new_preedit.encode_utf16().count() as u32;
             let frame = encode_update_composition(&new_preedit, caret_utf16);
             self.push_server.push_to_active(&frame);
@@ -1556,8 +1558,13 @@ impl MessageHandler for TigerCoordinator {
         };
         let snap = self.host.process_key(sid, action, st.input_blocked)?;
         let committed = snap.committed.clone().unwrap_or_default();
-        let new_comp = if !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty() {
-            Self::format_preedit(&snap)
+        let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
+        let new_comp = if has_new {
+            if st.host_inline_preedit {
+                Self::format_preedit(&snap)
+            } else {
+                self.composition_placeholder().to_string()
+            }
         } else {
             String::new()
         };
@@ -1603,7 +1610,13 @@ impl MessageHandler for TigerCoordinator {
         };
         let committed = snap.committed.clone().unwrap_or_default();
         let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
-        let new_comp = has_new.then(|| Self::format_preedit(&snap));
+        let new_comp = has_new.then(|| {
+            if st.host_inline_preedit {
+                Self::format_preedit(&snap)
+            } else {
+                self.composition_placeholder().to_string()
+            }
+        });
         st.last_revision = snap.revision;
         st.last_snapshot = Some(snap);
         st.selected = 0;
@@ -1656,8 +1669,36 @@ impl MessageHandler for TigerCoordinator {
         self.emit_candidates_ui(&mut st);
     }
 
+    fn preedit_uses_placeholder(&self) -> bool {
+        !self.lock_state().host_inline_preedit
+    }
+
+    fn handle_client_disconnected(&self) {
+        let mut st = self.lock_state();
+        st.host_inline_preedit = true;
+        self.dismiss_menu_if_open(&mut st);
+    }
+
     fn handle_ext(&self, kind: &str, body: &[u8]) {
         match kind {
+            "host.display" => {
+                #[derive(Deserialize)]
+                struct HostDisplayReq {
+                    #[serde(default)]
+                    inline_preedit: Option<bool>,
+                }
+                if let Ok(req) = serde_json::from_slice::<HostDisplayReq>(body) {
+                    if let Some(inline_preedit) = req.inline_preedit {
+                        let mut st = self.lock_state();
+                        if st.host_inline_preedit != inline_preedit {
+                            st.host_inline_preedit = inline_preedit;
+                            if Self::has_preedit(&st.last_snapshot) {
+                                self.emit_candidates_ui(&mut st);
+                            }
+                        }
+                    }
+                }
+            }
             "host.surrounding_left" => {
                 if let Ok(text) = std::str::from_utf8(body) {
                     let mut st = self.lock_state();
@@ -1978,8 +2019,12 @@ mod tests {
     use wind_ipc::protocol::MOD_ALT;
 
     const VK_B: u32 = keymap::VK_A + (b'B' - b'A') as u32;
+    const VK_E: u32 = keymap::VK_A + (b'E' - b'A') as u32;
     const VK_H: u32 = keymap::VK_A + (b'H' - b'A') as u32;
+    const VK_I: u32 = keymap::VK_A + (b'I' - b'A') as u32;
     const VK_J: u32 = keymap::VK_A + (b'J' - b'A') as u32;
+    const VK_O: u32 = keymap::VK_A + (b'O' - b'A') as u32;
+    const VK_T: u32 = keymap::VK_A + (b'T' - b'A') as u32;
     const VK_V: u32 = keymap::VK_A + (b'V' - b'A') as u32;
     const VK_X: u32 = keymap::VK_A + (b'X' - b'A') as u32;
 
@@ -2084,6 +2129,120 @@ mod tests {
             }
         }
         assert!(saw_hide, "expected HideCandidates after commit");
+    }
+
+    #[test]
+    fn reverse_lookup_emits_raw_ascii_composition_not_wysiwyg() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        let act0 = coord.handle_key_event_policed(&key_down(keymap::VK_BACKTICK));
+        assert!(matches!(act0, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`"));
+
+        let act1 = coord.handle_key_event_policed(&key_down(VK_T));
+        assert!(matches!(act1, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`t"));
+
+        let act2 = coord.handle_key_event_policed(&key_down(keymap::VK_A));
+        assert!(matches!(act2, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`ta"));
+
+        let act3 = coord.handle_key_event_policed(&key_down(VK_O));
+        assert!(matches!(act3, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao"));
+
+        // Syllable separator `'` and `;` rank lock keep raw ASCII composition without WYSIWYG.
+        let act_sep = coord.handle_key_event_policed(&key_down(keymap::VK_QUOTE));
+        assert!(matches!(act_sep, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'"));
+        let _ = coord.handle_key_event_policed(&key_down(VK_T));
+        let _ = coord.handle_key_event_policed(&key_down(VK_I));
+        let act_tie = coord.handle_key_event_policed(&key_down(VK_E));
+        assert!(matches!(act_tie, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'tie"));
+
+        let act_lock = coord.handle_key_event_policed(&key_down(keymap::VK_SEMICOLON));
+        assert!(matches!(act_lock, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'tie"));
+
+        let mut last_preedit = String::new();
+        let mut last_top1 = String::new();
+        let mut last_host_owned = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates {
+                preedit,
+                preedit_host_owned,
+                candidates,
+                ..
+            } = cmd
+            {
+                last_preedit = preedit;
+                last_host_owned = preedit_host_owned;
+                if let Some(first) = candidates.first() {
+                    last_top1 = first.text.clone();
+                }
+            }
+        }
+        assert_eq!(last_preedit, "`tao'tie");
+        assert!(last_host_owned);
+        assert!(
+            last_top1.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "expected CJK reverse-lookup candidate for `tao'tie`, got {:?}",
+            last_top1
+        );
+    }
+
+    #[test]
+    fn host_display_inline_preedit_false_moves_preedit_to_candidate_window() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        coord.handle_ext("host.display", br#"{"inline_preedit":false}"#);
+        assert!(coord.preedit_uses_placeholder());
+
+        // Host receives a placeholder composition while candidate window owns the raw ASCII preedit.
+        let act = coord.handle_key_event_policed(&key_down(keymap::VK_BACKTICK));
+        assert!(matches!(
+            act,
+            BridgeKeyAction::UpdateComposition { ref text, caret_pos: 0 }
+                if text == wind_bridge::handler::COMPOSITION_PLACEHOLDER
+        ));
+        let act_t = coord.handle_key_event_policed(&key_down(VK_T));
+        assert!(matches!(
+            act_t,
+            BridgeKeyAction::UpdateComposition { ref text, caret_pos: 0 }
+                if text == wind_bridge::handler::COMPOSITION_PLACEHOLDER
+        ));
+
+        let mut last_preedit = String::new();
+        let mut last_host_owned = true;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates {
+                preedit,
+                preedit_host_owned,
+                ..
+            } = cmd
+            {
+                last_preedit = preedit;
+                last_host_owned = preedit_host_owned;
+            }
+        }
+        assert_eq!(last_preedit, "`t");
+        assert!(!last_host_owned);
+
+        // Escape clears reverse lookup, then `;` followed by `A` via handle_commit_request
+        // commits `；` with remaining `A` replaced by placeholder (not raw `"A"`).
+        let _ = coord.handle_key_event_policed(&key_down(keymap::VK_ESCAPE));
+        let _ = coord.handle_key_event_policed(&key_down(keymap::VK_SEMICOLON));
+        let commit_req = CommitRequestData {
+            barrier_seq: 99,
+            trigger_key: keymap::VK_A as u16,
+            modifiers: wind_ipc::protocol::MOD_SHIFT,
+            input_buffer: String::new(),
+        };
+        let commit_res = coord
+            .handle_commit_request(&commit_req)
+            .expect("expected commit result");
+        assert_eq!(
+            commit_res.new_composition,
+            wind_bridge::handler::COMPOSITION_PLACEHOLDER
+        );
+
+        // Client disconnect resets back to host-owned inline preedit.
+        coord.handle_client_disconnected();
+        assert!(!coord.preedit_uses_placeholder());
     }
 
     #[test]

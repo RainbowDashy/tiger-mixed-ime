@@ -167,6 +167,14 @@ fn committed_text(res: &KeyResult) -> String {
         .collect()
 }
 
+fn composition_text(res: &KeyResult) -> Option<String> {
+    res.ops
+        .iter()
+        .rev()
+        .find(|op| op.kind == 1)
+        .map(|op| op.text.clone())
+}
+
 fn build_synthetic_tgrnn01_bytes(extra_chars: &[char], lm_bias_overrides: &[(usize, f32)]) -> Vec<u8> {
     const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
     let (d_model, kv_dim, d_ff, vocab_size) =
@@ -561,19 +569,34 @@ fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_
     // 1. Mid-sentence `;` rank lock: `jr` -> `人`, `jr;` -> `#2` (`仅`).
     let _ = type_touch(&core, "jr");
     assert_eq!(core.candidates(0, 5).items[0], "人");
-    let _ = core.press(PressKey::Char { ch: ";".into(), shifted: false }, KeySource::Touch);
+    let locked_res = core.press(PressKey::Char { ch: ";".into(), shifted: false }, KeySource::Touch);
+    assert_eq!(composition_text(&locked_res).as_deref(), Some("jr"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "jr");
     let locked = core.candidates(0, 5);
     assert_ne!(locked.items[0], "人");
     let _ = core.key_down(0x1B, 0);
 
     // 2. Verbatim capsule `'go'` and uppercase CapSpan `MyRpc` mixed with Tiger codes.
+    let open_verb = type_touch(&core, "'");
+    assert_eq!(composition_text(&open_verb).as_deref(), Some("'"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "'");
+    let verb_go = type_touch(&core, "go'");
+    assert_eq!(composition_text(&verb_go).as_deref(), Some("go"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "go");
+    let _ = core.key_down(0x1B, 0);
+
     let _ = type_touch(&core, "wfjg'go'vzhssmgtyMyRpc'uibdk");
     assert_eq!(core.candidates(0, 5).items[0], "写个 go 服务调用 MyRpc 接口");
     let c = core.press(PressKey::Space, KeySource::Touch);
     assert_eq!(committed_text(&c), "写个 go 服务调用 MyRpc 接口");
 
-    // 3. Pinyin reverse lookup `` `hu `` returns candidates with Tiger code comments & tooltip.
-    let _ = type_touch(&core, "`hu");
+    // 3. Pinyin reverse lookup `` `hu `` emits raw ASCII preedit/composition (not WYSIWYG or badges).
+    let open_py = type_touch(&core, "`");
+    assert_eq!(composition_text(&open_py).as_deref(), Some("`"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "`");
+    let py_res = type_touch(&core, "hu");
+    assert_eq!(composition_text(&py_res).as_deref(), Some("`hu"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "`hu");
     let py_win = core.candidates_with_comments(0, 10);
     assert!(py_win.total > 0);
     assert_eq!(py_win.comments.len(), py_win.items.len());
@@ -581,8 +604,10 @@ fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_
     assert!(!tooltip.is_empty(), "candidate tooltip should show Tiger codes / roots");
     let _ = core.key_down(0x1B, 0);
 
-    // 4. Quick symbol `/rq` returns date candidates.
-    let _ = type_touch(&core, "/rq");
+    // 4. Quick symbol `/rq` returns date candidates with raw `/rq` preedit.
+    let sym_res = type_touch(&core, "/rq");
+    assert_eq!(composition_text(&sym_res).as_deref(), Some("/rq"));
+    assert_eq!(listener.last_candidate_update().unwrap().preedit, "/rq");
     let sym_win = core.candidates(0, 10);
     assert!(sym_win.total > 0, "/rq should produce quick-symbol candidates");
     let _ = core.key_down(0x1B, 0);

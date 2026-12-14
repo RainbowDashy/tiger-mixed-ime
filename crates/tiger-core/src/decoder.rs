@@ -1574,7 +1574,7 @@ fn decode_standalone_pinyin(
     };
 
     let candidates = crate::filter::apply_post_filters(raw_candidates, config);
-    let display = candidates.first().map(|c| c.text.clone()).unwrap_or_else(|| raw.into());
+    let display = format!("`{raw}");
     let badge = Some(locked_rank.map_or_else(|| "拼".into(), |r| format!("拼#{r}")));
     DecodeOutput {
         candidates,

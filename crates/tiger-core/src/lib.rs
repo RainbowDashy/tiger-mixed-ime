@@ -803,9 +803,9 @@ mod tests {
         assert_eq!((s_dbl.mode, s_dbl.committed_history.as_str()), (InputMode::Idle, "`"));
 
         let s_py = reset_and_type(&mut session, &engine, "`taotie");
-        assert_eq!((s_py.mode, s_py.candidates[0].spans[0].kind, s_py.preedit_segments[0].badge.as_deref()), (InputMode::ReverseLookup, SpanKind::PinyinLookup, Some("拼")));
+        assert_eq!((s_py.mode, s_py.candidates[0].spans[0].kind, s_py.preedit_segments[0].display.as_str(), s_py.preedit_segments[0].style.as_str(), s_py.preedit_segments[0].badge.as_deref()), (InputMode::ReverseLookup, SpanKind::PinyinLookup, "`taotie", "py_lookup", Some("拼")));
         let s_py_l2 = type_str(&mut session, &engine, ";");
-        assert_eq!((s_py_l2.candidates[0].spans[0].locked_rank, s_py_l2.preedit_segments[0].badge.as_deref(), s_py_l2.raw_display.as_str()), (Some(2), Some("拼#2"), "`taotie;2"));
+        assert_eq!((s_py_l2.candidates[0].spans[0].locked_rank, s_py_l2.preedit_segments[0].display.as_str(), s_py_l2.preedit_segments[0].badge.as_deref(), s_py_l2.raw_display.as_str()), (Some(2), "`taotie", Some("拼#2"), "`taotie;2"));
         assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼#3"));
         assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼#4"));
         assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼"));
@@ -816,7 +816,16 @@ mod tests {
         assert_eq!((s_mid.mode, s_mid.committed_history.as_str()), (InputMode::Idle, "用`"));
 
         let s_sep = reset_and_type(&mut session, &engine, "`tao'tie");
-        assert_eq!((s_sep.mode, s_sep.raw_display.as_str(), s_sep.candidates[0].spans[0].kind), (InputMode::ReverseLookup, "`tao'tie", SpanKind::PinyinLookup));
+        assert_eq!((s_sep.mode, s_sep.raw_display.as_str(), s_sep.preedit_segments[0].display.as_str(), s_sep.candidates[0].spans[0].kind), (InputMode::ReverseLookup, "`tao'tie", "`tao'tie", SpanKind::PinyinLookup));
+
+        let s_miss = reset_and_type(&mut session, &engine, "`zzzz");
+        assert_eq!((s_miss.mode, s_miss.preedit_segments[0].display.as_str(), s_miss.preedit_segments[0].raw.as_str()), (InputMode::ReverseLookup, "`zzzz", "zzzz"));
+
+        let mut trad_cfg = DecodeConfig::default();
+        trad_cfg.traditional_output = true;
+        let mut trad_session = Session::new(trad_cfg);
+        let s_trad = type_str(&mut trad_session, &engine, "`taotie");
+        assert_eq!((s_trad.mode, s_trad.preedit_segments[0].display.as_str(), s_trad.preedit_segments[0].raw.as_str()), (InputMode::ReverseLookup, "`taotie", "taotie"));
     }
 
     #[test]
@@ -827,7 +836,7 @@ mod tests {
         let mut session = Session::new(DecodeConfig::default());
 
         let s_p0 = type_str(&mut session, &engine, "`tao");
-        assert_eq!((s_p0.mode, s_p0.page_index, s_p0.candidates.len()), (InputMode::ReverseLookup, 0, 8));
+        assert_eq!((s_p0.mode, s_p0.page_index, s_p0.candidates.len(), s_p0.preedit_segments[0].display.as_str()), (InputMode::ReverseLookup, 0, 8, "`tao"));
         assert!(s_p0.total_pages > 10, "expected >10 pages for `tao`, got {}", s_p0.total_pages);
 
         let s_p1 = session.handle_key(&engine, KeyAction::PageNext);
@@ -837,6 +846,13 @@ mod tests {
         let s_p2 = session.handle_key(&engine, KeyAction::PageNext);
         assert_eq!((s_p2.page_index, s_p2.candidates.len()), (2, 8));
         assert_ne!(s_p2.candidates[0].text, s_p1.candidates[0].text);
+
+        let mut trad_cfg = DecodeConfig::default();
+        trad_cfg.traditional_output = true;
+        let mut trad_session = Session::new(trad_cfg);
+        let s_trad = type_str(&mut trad_session, &engine, "`long");
+        assert_eq!(s_trad.preedit_segments[0].display, "`long");
+        assert!(s_trad.candidates.iter().any(|c| c.text == "龍"));
     }
 
     #[test]
