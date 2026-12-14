@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';" />
   <title>tiger-mixed-ime 设置</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
   <style>
     :root {
       color-scheme: light dark;
@@ -31,7 +32,7 @@
     .shell { max-width: 760px; margin: 0 auto; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
     .brand { display: flex; align-items: center; gap: 11px; }
-    .brand-mark { width: 34px; height: 34px; border-radius: 7px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 16px; display: grid; place-items: center; flex-shrink: 0; }
+    .brand-mark { width: 34px; height: 34px; border-radius: 7px; display: block; object-fit: contain; flex-shrink: 0; }
     h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
     .subtitle { margin: 1px 0 0; font-size: 12.5px; color: var(--text-muted); }
     .status-pill { font-size: 12px; font-weight: 500; white-space: nowrap; padding: 4px 10px; border-radius: 999px; background: var(--ok-bg); color: var(--ok-fg); }
@@ -90,7 +91,7 @@
   <div class="shell">
     <header>
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">虎</div>
+        <img class="brand-mark" src="logo-icon.png" alt="tiger-mixed-ime" width="34" height="34" />
         <div><h1>tiger-mixed-ime</h1><p class="subtitle">虎码二三四码整句 + 英文免切混输 · 全局引擎设置</p></div>
       </div>
       <span class="status-pill" id="connPill">已连接</span>

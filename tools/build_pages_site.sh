@@ -168,6 +168,8 @@ if [ -d "$DATA_DIR/packs/developer" ]; then
   [ -f "$DATA_DIR/packs/developer/en.tsv" ] && cp "$DATA_DIR/packs/developer/en.tsv" "$OUT_DIR/assets/packs/developer/"
   [ -f "$DATA_DIR/packs/developer/zh_phrases.tsv" ] && cp "$DATA_DIR/packs/developer/zh_phrases.tsv" "$OUT_DIR/assets/packs/developer/"
 fi
+cp "$ROOT_DIR/crates/tiger-server/static/logo-icon.png" "$OUT_DIR/logo-icon.png"
+cp "$ROOT_DIR/crates/tiger-server/static/favicon.png" "$OUT_DIR/favicon.png"
 cp "$ROOT_DIR/web/worker.js" "$OUT_DIR/worker.js"
 cp "$ROOT_DIR/web/_headers" "$OUT_DIR/_headers"
 

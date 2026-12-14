@@ -43,6 +43,9 @@ impl HttpResponse {
     pub fn html(body: impl Into<Vec<u8>>) -> Self {
         Self { status: 200, content_type: "text/html; charset=utf-8", body: body.into() }
     }
+    pub fn bytes(content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self { status: 200, content_type, body: body.into() }
+    }
     pub fn no_content() -> Self {
         Self { status: 204, content_type: "text/plain; charset=utf-8", body: Vec::new() }
     }

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo-mascot.png" alt="tiger-mixed-ime mascot" width="144" height="144" />
+</p>
+
 # `tiger-mixed-ime`
 
 跨平台「虎码二三四码 + 英文混输」整句输入引擎与可视化调参沙盒（纯安全 Rust `#![forbid(unsafe_code)]` 核心）。

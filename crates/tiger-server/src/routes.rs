@@ -7,6 +7,9 @@ use tiger_types::{
 
 use crate::http::{parse_json, parse_json_or_default, HttpRequest, HttpResponse};
 
+const EMBEDDED_LOGO_ICON_PNG: &[u8] = include_bytes!("../static/logo-icon.png");
+const EMBEDDED_FAVICON_PNG: &[u8] = include_bytes!("../static/favicon.png");
+
 fn json_res<T: Serialize>(res: Result<T, String>, err_status: u16, err_reason: &'static str) -> HttpResponse {
     match res {
         Ok(val) => HttpResponse::json(200, "OK", &val),
@@ -22,6 +25,10 @@ pub fn apply_default_config(host: &AsyncEngineHost, body: &[u8]) -> Result<Decod
 /// Dispatch management & persistence `/api/*` endpoints shared across `tiger-mixed-ime-daemon` and `tiger-sandbox`.
 pub fn dispatch_shared_api(host: &AsyncEngineHost, req: &HttpRequest) -> Option<HttpResponse> {
     let resp = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/logo-icon.png") => HttpResponse::bytes("image/png", EMBEDDED_LOGO_ICON_PNG),
+        ("GET", "/favicon.png") | ("GET", "/favicon.ico") => {
+            HttpResponse::bytes("image/png", EMBEDDED_FAVICON_PNG)
+        }
         ("GET", "/api/status") => HttpResponse::json(200, "OK", &host.runtime_status()),
         ("GET", "/api/stats") => HttpResponse::json(200, "OK", &host.engine().stats()),
         ("GET", "/api/config") => HttpResponse::json(200, "OK", &host.default_config()),

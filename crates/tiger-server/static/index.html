@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self';" />
   <title>tiger-mixed-ime · 虎码整句混输沙盒</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
   <style>
     :root {
       color-scheme: light dark;
@@ -35,7 +36,7 @@
 
     .topbar { background: var(--surface); border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
     .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
-    .brand-seal { width: 34px; height: 34px; border-radius: 7px; background: var(--seal); color: var(--on-seal); font-weight: 700; font-size: 16px; display: grid; place-items: center; flex-shrink: 0; }
+    .brand-seal { width: 34px; height: 34px; border-radius: 7px; display: block; object-fit: contain; flex-shrink: 0; }
     .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
     .brand-sub { margin: 1px 0 0; font-size: 12.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
     .tele-row, .poke-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -181,7 +182,7 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-seal" aria-hidden="true">虎</div>
+      <img class="brand-seal" src="logo-icon.png" alt="tiger-mixed-ime" width="34" height="34" />
       <div><h1>tiger-mixed-ime · 虎码整句混输沙盒</h1><p class="brand-sub" id="brandSub">正在连接解码引擎…</p></div>
     </div>
     <div class="tele-row">
