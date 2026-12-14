@@ -151,11 +151,19 @@ impl Engine {
     ) -> Result<Self, String> {
         let has_yaml_sources = data_dir.join("tigress.dict.yaml").is_file() || data_dir.join("tiger.dict.yaml").is_file();
         let cache_paths: Vec<_> = user_dir.into_iter().chain(std::iter::once(data_dir)).map(|d| d.join("core.tigerdict")).collect();
-        let cached = cache_paths.iter().find_map(|path| {
+        let cached = cache_paths.iter().enumerate().find_map(|(idx, path)| {
             let status = compiled::inspect_compiled_cache(path, data_dir, has_yaml_sources)?;
-            compiled::load_compiled_with_companion(path).ok().map(|assets| (assets, status))
+            compiled::load_compiled_with_companion(path).ok().map(|assets| (idx, assets, status))
         });
-        let ((dict, lexicon, mut lm, embedded_companion), companion_status) = if let Some((assets, status)) = cached {
+        let ((dict, lexicon, mut lm, embedded_companion), companion_status) = if let Some((idx, assets, status)) = cached {
+            if idx > 0 {
+                if let Some(udir) = user_dir.filter(|u| *u != data_dir) {
+                    let stale_user_cache = udir.join("core.tigerdict");
+                    if stale_user_cache.is_file() {
+                        let _ = fs::remove_file(&stale_user_cache);
+                    }
+                }
+            }
             (assets, Some(status))
         } else {
             let (dict, lexicon, mut lm) = Self::load_text_assets(data_dir)?;
@@ -235,7 +243,14 @@ impl Engine {
         let source_dir = self.source_data_dir.as_deref()
             .or_else(|| out_path.parent())
             .unwrap_or_else(|| Path::new("."));
-        compiled::write_compiled_for_dir(out_path, &self.dict, &self.lexicon, &self.lm, source_dir)
+        compiled::write_compiled_for_dir_with_companion(
+            out_path,
+            &self.dict,
+            &self.lexicon,
+            &self.lm,
+            source_dir,
+            Some(self.companion.as_ref()),
+        )
     }
 
     pub fn from_compiled_bytes(core_bytes: &[u8], roots_tsv: &str, quick_symbols_tsv: &str, pinyin_tsv: &str) -> Result<Self, String> {

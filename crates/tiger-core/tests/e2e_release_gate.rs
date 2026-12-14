@@ -166,6 +166,26 @@ fn gate_compiled_only_android_bundle_loads_without_yaml() {
     assert_eq!(bytes_engine.stats().pinyin_entry_count, ss.pinyin_entry_count);
     assert_eq!(bytes_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
 
+    // 1b. Re-compiling from a slim v5 Engine (no TSVs in source_dir) must preserve embedded TGRCMP01.
+    let recompiled_dir = TempDirGuard::new("tiger_gate_slim_recompile");
+    let recompiled_path = recompiled_dir.path.join("core.tigerdict");
+    slim_engine.compile_to_file(&recompiled_path).unwrap();
+    let recompiled_engine = Engine::load_from_dir(&recompiled_dir.path).unwrap();
+    assert_eq!(recompiled_engine.stats().pinyin_entry_count, ss.pinyin_entry_count);
+    assert_eq!(recompiled_engine.stats().quick_symbol_count, ss.quick_symbol_count);
+    assert_eq!(recompiled_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
+
+    // 1c. Orphaned v4 user_dir/core.tigerdict is pruned when data_dir/core.tigerdict loads cleanly.
+    let stale_user_dir = TempDirGuard::new("tiger_gate_stale_user_v4");
+    let mut fake_v4 = compiled_bytes[..128].to_vec();
+    fake_v4[8..12].copy_from_slice(&4u32.to_le_bytes());
+    let stale_user_cache = stale_user_dir.path.join("core.tigerdict");
+    fs::write(&stale_user_cache, &fake_v4).unwrap();
+    assert!(stale_user_cache.is_file());
+    let upgraded_engine = Engine::load_from_dir_with_user_dir(&bundle_dir.path, Some(&stale_user_dir.path)).unwrap();
+    assert_eq!(upgraded_engine.stats().pinyin_entry_count, ss.pinyin_entry_count);
+    assert!(!stale_user_cache.exists(), "stale v4 user_dir/core.tigerdict should have been pruned");
+
     // 2. Partial disk override: only pinyin_lookup.tsv on disk overrides pinyin while keeping embedded roots.
     let partial_dir = TempDirGuard::new("tiger_gate_partial_override");
     fs::copy(&compiled_path, partial_dir.path.join("core.tigerdict")).unwrap();
@@ -173,6 +193,30 @@ fn gate_compiled_only_android_bundle_loads_without_yaml() {
     let partial_engine = Engine::load_from_dir(&partial_dir.path).unwrap();
     assert_eq!(partial_engine.stats().pinyin_entry_count, 2);
     assert_eq!(partial_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
+
+    // 2b. Same-byte-length in-place edit to a disk TSV override must invalidate companion_fingerprint
+    // even when all 3 TSVs exist with identical byte sizes, no YAML sources exist, and mtime is older.
+    let same_len_dir = TempDirGuard::new("tiger_gate_same_len_override");
+    let same_len_compiled = same_len_dir.path.join("core.tigerdict");
+    fs::copy(&compiled_path, &same_len_compiled).unwrap();
+    let older_mtime = fs::metadata(&same_len_compiled).and_then(|m| m.modified()).unwrap()
+        - std::time::Duration::from_secs(60);
+    for name in ["tiger_roots.tsv", "pinyin_lookup.tsv"] {
+        let dst = same_len_dir.path.join(name);
+        fs::copy(data_dir.join(name), &dst).unwrap();
+        let _ = fs::OpenOptions::new().write(true).open(&dst).and_then(|f| f.set_modified(older_mtime));
+    }
+    let orig_qs = fs::read_to_string(data_dir.join("quick_symbols.tsv")).unwrap();
+    assert!(orig_qs.contains(";a\t！"));
+    let edited_qs = orig_qs.replacen(";a\t！", ";a\t？", 1);
+    assert_eq!(edited_qs.len(), orig_qs.len());
+    let qs_dst = same_len_dir.path.join("quick_symbols.tsv");
+    fs::write(&qs_dst, &edited_qs).unwrap();
+    let _ = fs::OpenOptions::new().write(true).open(&qs_dst).and_then(|f| f.set_modified(older_mtime));
+    let same_len_engine = Engine::load_from_dir(&same_len_dir.path).unwrap();
+    let sym_snap = type_sequence(&same_len_engine, &mut Session::new(cfg.clone()), ";a");
+    assert_eq!(sym_snap.committed.as_deref(), Some("？"));
+    assert_eq!(same_len_engine.lookup_chars("虎", false)[0].root_split, slim_root[0].root_split);
 
     // 3. Full companion TSV copy alongside core.tigerdict (with newer mtimes) + subsequent override.
     let compiled_mtime = fs::metadata(&compiled_path).and_then(|m| m.modified()).unwrap();

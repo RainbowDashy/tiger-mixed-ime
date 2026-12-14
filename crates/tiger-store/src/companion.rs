@@ -40,7 +40,10 @@ impl fmt::Debug for SharedSlice {
 const COMP_MAGIC: &[u8; 8] = b"TGRCMP01";
 const COMP_VERSION: u32 = 1;
 const COMP_SECTION_COUNT: usize = 15;
-const COMP_HEADER_SIZE: usize = 32 + COMP_SECTION_COUNT * 8;
+const COMP_SOURCE_HASHES_OFFSET: usize = 32;
+const COMP_SECTIONS_OFFSET: usize = COMP_SOURCE_HASHES_OFFSET + 24;
+const COMP_HEADER_SIZE: usize = COMP_SECTIONS_OFFSET + COMP_SECTION_COUNT * 8;
+const MAX_COMP_INDEX_COUNT: u32 = 0x00FF_FFFF;
 
 const FLAG_HAS_ROOTS: u32 = 1 << 0;
 const FLAG_HAS_PINYIN: u32 = 1 << 1;
@@ -240,12 +243,23 @@ impl CompanionAssets {
         })
     }
 
-    /// Use any companion `.tsv` files present on disk in `data_dir` as overrides, falling back
-    /// to `embedded` zero-copy tables for any `.tsv` file absent from `data_dir`.
+    /// Use any companion `.tsv` files present on disk in `data_dir` whose content differs from
+    /// the embedded per-file hashes as overrides, keeping embedded zero-copy tables for any
+    /// absent or byte-identical `.tsv` file.
     pub fn with_disk_overrides(data_dir: &Path, embedded: Option<CompanionAssets>) -> Self {
-        let ov_roots = data_dir.join("tiger_roots.tsv").is_file();
-        let ov_pinyin = data_dir.join("pinyin_lookup.tsv").is_file();
-        let ov_symbols = data_dir.join("quick_symbols.tsv").is_file();
+        let emb_hashes = embedded
+            .as_ref()
+            .and_then(|c| c.embedded.as_ref())
+            .map_or([0u64; 3], |m| m.source_hashes);
+        let needs_override = |name: &str, emb_hash: u64| -> bool {
+            let Some(disk_hash) = hash_file_nonzero(&data_dir.join(name)) else {
+                return false;
+            };
+            !(emb_hash != 0 && disk_hash == emb_hash)
+        };
+        let ov_roots = needs_override("tiger_roots.tsv", emb_hashes[0]);
+        let ov_pinyin = needs_override("pinyin_lookup.tsv", emb_hashes[1]);
+        let ov_symbols = needs_override("quick_symbols.tsv", emb_hashes[2]);
         let override_mask = (u8::from(ov_roots) * OV_ROOTS)
             | (u8::from(ov_pinyin) * OV_PINYIN)
             | (u8::from(ov_symbols) * OV_SYMBOLS);
@@ -262,6 +276,36 @@ impl CompanionAssets {
         }
     }
 
+    /// Non-zero FNV-1a content hash for raw companion TSV bytes (always `>= 1`).
+    pub fn content_hash(bytes: &[u8]) -> u64 {
+        hash_bytes_nonzero(bytes)
+    }
+
+    /// Streaming non-zero FNV-1a content hash of a companion file on disk, or `None` if absent.
+    pub fn file_content_hash(path: &Path) -> Option<u64> {
+        hash_file_nonzero(path)
+    }
+
+    /// Returns the raw zero-copy `TGRCMP01` bytes when backed purely by an embedded blob with
+    /// no active overrides.
+    pub fn compiled_bytes(&self) -> Option<&[u8]> {
+        if self.override_mask == 0 {
+            self.embedded.as_ref().map(|m| m.data.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the per-file `[roots, pinyin, symbols]` content hashes from the embedded
+    /// `TGRCMP01` header when backed purely by an embedded blob with no active overrides.
+    pub fn embedded_source_hashes(&self) -> Option<[u64; 3]> {
+        if self.override_mask == 0 {
+            self.embedded.as_ref().map(|m| m.source_hashes)
+        } else {
+            None
+        }
+    }
+
     /// Encode raw TSV contents into a compact zero-copy `TGRCMP01` binary blob, returning
     /// `(blob_bytes, pinyin_entry_count, quick_symbol_count)`.
     pub fn encode_from_strs(
@@ -269,7 +313,26 @@ impl CompanionAssets {
         quick_symbols_tsv: &str,
         pinyin_tsv: &str,
     ) -> Result<(Vec<u8>, usize, usize), String> {
-        encode_companion_blob(roots_tsv, quick_symbols_tsv, pinyin_tsv)
+        let source_hashes = [
+            if roots_tsv.is_empty() { 0 } else { hash_bytes_nonzero(roots_tsv.as_bytes()) },
+            if pinyin_tsv.is_empty() { 0 } else { hash_bytes_nonzero(pinyin_tsv.as_bytes()) },
+            if quick_symbols_tsv.is_empty() {
+                0
+            } else {
+                hash_bytes_nonzero(quick_symbols_tsv.as_bytes())
+            },
+        ];
+        encode_companion_blob(roots_tsv, quick_symbols_tsv, pinyin_tsv, source_hashes)
+    }
+
+    /// Encode raw TSV contents with explicit per-file `[roots, pinyin, symbols]` content hashes.
+    pub fn encode_from_strs_with_hashes(
+        roots_tsv: &str,
+        quick_symbols_tsv: &str,
+        pinyin_tsv: &str,
+        source_hashes: [u64; 3],
+    ) -> Result<(Vec<u8>, usize, usize), String> {
+        encode_companion_blob(roots_tsv, quick_symbols_tsv, pinyin_tsv, source_hashes)
     }
 
     fn parsed(&self) -> &ParsedCompanion {
@@ -425,6 +488,35 @@ fn count_records(path: &Path, pinyin: bool) -> usize {
 // ============================================================================
 
 #[inline]
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn hash_bytes_nonzero(bytes: &[u8]) -> u64 {
+    fnv1a64_update(0xcbf2_9ce4_8422_2325, bytes).max(1)
+}
+
+fn hash_file_nonzero(path: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h = fnv1a64_update(h, &buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(h.max(1))
+}
+
+#[inline]
 fn read_le_u16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
@@ -442,6 +534,11 @@ fn write_le_u24(v: u32, out: &mut Vec<u8>) {
 #[inline]
 fn read_le_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+fn read_le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline]
@@ -470,8 +567,13 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<usize> {
     let mut shift = 0u32;
     loop {
         let b = *buf.get(*pos)?;
-        *pos += 1;
-        val |= usize::from(b & 0x7F).checked_shl(shift)?;
+        *pos = pos.checked_add(1)?;
+        let low = usize::from(b & 0x7F);
+        let shifted = low.checked_shl(shift)?;
+        if (shifted >> shift) != low {
+            return None;
+        }
+        val |= shifted;
         if b & 0x80 == 0 {
             return Some(val);
         }
@@ -499,18 +601,18 @@ fn write_tok_id(id: u16, out: &mut Vec<u8>) {
 #[inline]
 fn read_tok_id(buf: &[u8], pos: &mut usize) -> Option<u16> {
     let b0 = *buf.get(*pos)?;
-    *pos += 1;
+    *pos = pos.checked_add(1)?;
     if u16::from(b0) < TOK_1B_CUTOFF {
         Some(u16::from(b0))
     } else if b0 < 255 {
         let b1 = *buf.get(*pos)?;
-        *pos += 1;
+        *pos = pos.checked_add(1)?;
         Some(TOK_1B_CUTOFF + (u16::from(b0 - TOK_1B_CUTOFF as u8) << 8) + u16::from(b1))
     } else {
-        let lo = *buf.get(*pos)?;
-        let hi = *buf.get(*pos + 1)?;
-        *pos += 2;
-        Some(u16::from_le_bytes([lo, hi]))
+        let end = pos.checked_add(2)?;
+        let pair = buf.get(*pos..end)?;
+        *pos = end;
+        Some(u16::from_le_bytes([pair[0], pair[1]]))
     }
 }
 
@@ -577,6 +679,7 @@ fn encode_companion_blob(
     roots_tsv: &str,
     quick_symbols_tsv: &str,
     pinyin_tsv: &str,
+    source_hashes: [u64; 3],
 ) -> Result<(Vec<u8>, usize, usize), String> {
     let parsed_roots = if roots_tsv.is_empty() {
         HashMap::new()
@@ -1010,8 +1113,12 @@ fn encode_companion_blob(
     out[20..24].copy_from_slice(&(pinyin_entries.len() as u32).to_le_bytes());
     out[24..28].copy_from_slice(&(parsed_syms.len() as u32).to_le_bytes());
     out[28..32].copy_from_slice(&0u32.to_le_bytes());
+    for (i, &h) in source_hashes.iter().enumerate() {
+        let p = COMP_SOURCE_HASHES_OFFSET + i * 8;
+        out[p..p + 8].copy_from_slice(&h.to_le_bytes());
+    }
     for (i, &(off, len)) in section_meta.iter().enumerate() {
-        let p = 32 + i * 8;
+        let p = COMP_SECTIONS_OFFSET + i * 8;
         out[p..p + 4].copy_from_slice(&off.to_le_bytes());
         out[p + 4..p + 8].copy_from_slice(&len.to_le_bytes());
     }
@@ -1059,6 +1166,7 @@ struct MappedCompanion {
     pinyin_count: usize,
     stored_quick_symbols_count: usize,
     quick_symbol_count: usize,
+    source_hashes: [u64; 3],
     sections: [(usize, usize); COMP_SECTION_COUNT],
 }
 
@@ -1080,22 +1188,37 @@ impl MappedCompanion {
         if &bytes[0..8] != COMP_MAGIC {
             return Err("Invalid TGRCMP01 magic".into());
         }
-        if read_le_u32(&bytes[8..]) != COMP_VERSION {
+        if read_le_u32(&bytes[8..12]) != COMP_VERSION {
             return Err("Unsupported TGRCMP01 version".into());
         }
-        let flags = read_le_u32(&bytes[12..]);
-        let roots_count = read_le_u32(&bytes[16..]) as usize;
-        let pinyin_count = read_le_u32(&bytes[20..]) as usize;
-        let stored_quick_symbols_count = read_le_u32(&bytes[24..]) as usize;
-        if read_le_u32(&bytes[28..]) != 0 {
+        let flags = read_le_u32(&bytes[12..16]);
+        let roots_count_u32 = read_le_u32(&bytes[16..20]);
+        let pinyin_count_u32 = read_le_u32(&bytes[20..24]);
+        let stored_quick_symbols_count = read_le_u32(&bytes[24..28]) as usize;
+        if read_le_u32(&bytes[28..32]) != 0 {
             return Err("Non-zero reserved field in TGRCMP01 header".into());
         }
+        if roots_count_u32 > MAX_COMP_INDEX_COUNT {
+            return Err("TGRCMP01 roots_count exceeds 24-bit index limit".into());
+        }
+        if pinyin_count_u32 > MAX_COMP_INDEX_COUNT {
+            return Err("TGRCMP01 pinyin_count exceeds 24-bit index limit".into());
+        }
+        let roots_count = roots_count_u32 as usize;
+        let pinyin_count = pinyin_count_u32 as usize;
+
+        let mut source_hashes = [0u64; 3];
+        for (i, slot) in source_hashes.iter_mut().enumerate() {
+            let p = COMP_SOURCE_HASHES_OFFSET + i * 8;
+            *slot = read_le_u64(&bytes[p..p + 8]);
+        }
+
         let mut sections = [(0usize, 0usize); COMP_SECTION_COUNT];
         let mut expected_off = COMP_HEADER_SIZE;
         for (i, slot) in sections.iter_mut().enumerate() {
-            let p = 32 + i * 8;
-            let off = read_le_u32(&bytes[p..]) as usize;
-            let len = read_le_u32(&bytes[p + 4..]) as usize;
+            let p = COMP_SECTIONS_OFFSET + i * 8;
+            let off = read_le_u32(&bytes[p..p + 4]) as usize;
+            let len = read_le_u32(&bytes[p + 4..p + 8]) as usize;
             let end = off
                 .checked_add(len)
                 .ok_or_else(|| "TGRCMP01 section overflow".to_string())?;
@@ -1107,6 +1230,19 @@ impl MappedCompanion {
         }
         if expected_off != bytes.len() {
             return Err("Unexpected trailing bytes in TGRCMP01".into());
+        }
+
+        // Unconditionally enforce structural block-table invariants for both validate=true and false.
+        let expected_root_blocks = roots_count.div_ceil(ROOT_BLOCK);
+        if expected_root_blocks.checked_mul(4) != Some(sections[7].1) {
+            return Err("TGRCMP01 root block offset count mismatch".into());
+        }
+        let expected_py_blocks = pinyin_count.div_ceil(PY_BLOCK);
+        if expected_py_blocks.checked_mul(4) != Some(sections[9].1) {
+            return Err("TGRCMP01 pinyin block offset count mismatch".into());
+        }
+        if !sections[12].1.is_multiple_of(4) {
+            return Err("TGRCMP01 invalid abbr block offsets".into());
         }
 
         let quick_symbol_count =
@@ -1123,6 +1259,7 @@ impl MappedCompanion {
             pinyin_count,
             stored_quick_symbols_count,
             quick_symbol_count,
+            source_hashes,
             sections,
         };
         if validate {
@@ -1204,12 +1341,12 @@ impl MappedCompanion {
                 prev_end_cp = Some(start_cp.saturating_add(run_len - 1));
             }
             let expected_blocks = self.roots_count.div_ceil(ROOT_BLOCK);
-            if root_blocks.len() != expected_blocks * 4 {
+            if expected_blocks.checked_mul(4) != Some(root_blocks.len()) {
                 return Err("TGRCMP01 root block offset count mismatch".into());
             }
             let mut prev = 0usize;
             for b in 0..expected_blocks {
-                let off = read_le_u32(&root_blocks[b * 4..]) as usize;
+                let off = read_le_u32(&root_blocks[b * 4..b * 4 + 4]) as usize;
                 if (b == 0 && off != 0) || off < prev || off > root_payload.len() {
                     return Err("TGRCMP01 invalid root block offset".into());
                 }
@@ -1221,12 +1358,12 @@ impl MappedCompanion {
         let py_blocks = self.sec(9);
         let py_payload = self.sec(10);
         let expected_py_blocks = self.pinyin_count.div_ceil(PY_BLOCK);
-        if py_blocks.len() != expected_py_blocks * 4 {
+        if expected_py_blocks.checked_mul(4) != Some(py_blocks.len()) {
             return Err("TGRCMP01 pinyin block offset count mismatch".into());
         }
         let mut prev_py = 0usize;
         for b in 0..expected_py_blocks {
-            let off = read_le_u32(&py_blocks[b * 4..]) as usize;
+            let off = read_le_u32(&py_blocks[b * 4..b * 4 + 4]) as usize;
             if (b == 0 && off != 0) || off < prev_py || off > py_payload.len() {
                 return Err("TGRCMP01 invalid pinyin block offset".into());
             }
@@ -1250,20 +1387,112 @@ impl MappedCompanion {
             pos = end;
         }
 
-        // Validate abbr_block_offsets
+        // Validate abbr_block_offsets and abbr_payload
         let abbr_blocks = self.sec(12);
         let abbr_payload = self.sec(13);
         if !abbr_blocks.len().is_multiple_of(4) {
             return Err("TGRCMP01 invalid abbr block offsets".into());
         }
+        if abbr_blocks.is_empty() && !abbr_payload.is_empty() {
+            return Err("TGRCMP01 non-empty abbr_payload with empty abbr_blocks".into());
+        }
         let n_abbr_blocks = abbr_blocks.len() / 4;
         let mut prev_ab = 0usize;
         for b in 0..n_abbr_blocks {
-            let off = read_le_u32(&abbr_blocks[b * 4..]) as usize;
+            let off = read_le_u32(&abbr_blocks[b * 4..b * 4 + 4]) as usize;
             if (b == 0 && off != 0) || off < prev_ab || off > abbr_payload.len() {
                 return Err("TGRCMP01 invalid abbr block offset".into());
             }
             prev_ab = off;
+        }
+        let mut prev_abbr_key: Option<String> = None;
+        let mut abbr_key = String::new();
+        for b in 0..n_abbr_blocks {
+            let mut apos = read_le_u32(&abbr_blocks[b * 4..b * 4 + 4]) as usize;
+            let block_end = if b + 1 < n_abbr_blocks {
+                read_le_u32(&abbr_blocks[(b + 1) * 4..(b + 1) * 4 + 4]) as usize
+            } else {
+                abbr_payload.len()
+            };
+            let block_slice = &abbr_payload[..block_end];
+            let mut local_idx = 0usize;
+            while apos < block_end {
+                if local_idx >= ABBR_BLOCK {
+                    return Err("TGRCMP01 abbr block exceeds ABBR_BLOCK entries".into());
+                }
+                if local_idx == 0 {
+                    let len = read_varint(block_slice, &mut apos)
+                        .ok_or_else(|| "TGRCMP01 truncated abbr key length".to_string())?;
+                    let end = apos
+                        .checked_add(len)
+                        .filter(|&e| e <= block_end)
+                        .ok_or_else(|| "TGRCMP01 abbr key out of bounds".to_string())?;
+                    let s = std::str::from_utf8(&block_slice[apos..end])
+                        .map_err(|_| "TGRCMP01 invalid UTF-8 in abbr key".to_string())?;
+                    if !s.is_ascii() {
+                        return Err("TGRCMP01 non-ASCII abbr key".into());
+                    }
+                    abbr_key.clear();
+                    abbr_key.push_str(s);
+                    apos = end;
+                } else {
+                    let lcp = usize::from(
+                        *block_slice
+                            .get(apos)
+                            .ok_or_else(|| "TGRCMP01 truncated abbr lcp".to_string())?,
+                    );
+                    apos += 1;
+                    let slen = read_varint(block_slice, &mut apos)
+                        .ok_or_else(|| "TGRCMP01 truncated abbr suffix length".to_string())?;
+                    let end = apos
+                        .checked_add(slen)
+                        .filter(|&e| e <= block_end)
+                        .ok_or_else(|| "TGRCMP01 abbr suffix out of bounds".to_string())?;
+                    let suf = std::str::from_utf8(&block_slice[apos..end])
+                        .map_err(|_| "TGRCMP01 invalid UTF-8 in abbr suffix".to_string())?;
+                    if !suf.is_ascii() {
+                        return Err("TGRCMP01 non-ASCII abbr suffix".into());
+                    }
+                    if lcp > abbr_key.len() || !abbr_key.is_char_boundary(lcp) {
+                        return Err("TGRCMP01 invalid abbr lcp".into());
+                    }
+                    abbr_key.truncate(lcp);
+                    abbr_key.push_str(suf);
+                    apos = end;
+                }
+                if let Some(prev) = &prev_abbr_key {
+                    if abbr_key.as_str() <= prev.as_str() {
+                        return Err("TGRCMP01 unsorted or duplicate abbr keys".into());
+                    }
+                }
+                match &mut prev_abbr_key {
+                    Some(p) => {
+                        p.clear();
+                        p.push_str(&abbr_key);
+                    }
+                    None => prev_abbr_key = Some(abbr_key.clone()),
+                }
+
+                let cnt = read_varint(block_slice, &mut apos)
+                    .ok_or_else(|| "TGRCMP01 truncated abbr index count".to_string())?;
+                let idx_end = cnt
+                    .checked_mul(3)
+                    .and_then(|n| apos.checked_add(n))
+                    .filter(|&e| e <= block_end)
+                    .ok_or_else(|| "TGRCMP01 abbr index list out of bounds".to_string())?;
+                for i in 0..cnt {
+                    let p = apos + i * 3;
+                    let rec_idx = read_le_u24(&block_slice[p..p + 3]) as usize;
+                    if rec_idx >= self.pinyin_count {
+                        return Err("TGRCMP01 abbr record index out of range".into());
+                    }
+                }
+                apos = idx_end;
+                local_idx += 1;
+            }
+            if local_idx == 0 {
+                return Err("TGRCMP01 empty abbr block".into());
+            }
         }
 
         // Validate quick_symbols
@@ -1284,10 +1513,11 @@ impl MappedCompanion {
                     .map_err(|_| "TGRCMP01 invalid UTF-8 in quick_symbols".to_string())?;
                 qpos = end;
             }
-            if qpos + 4 > qs.len() {
-                return Err("TGRCMP01 truncated quick_symbols sort_order".into());
-            }
-            qpos += 4;
+            let next_qpos = qpos
+                .checked_add(4)
+                .filter(|&e| e <= qs.len())
+                .ok_or_else(|| "TGRCMP01 truncated quick_symbols sort_order".to_string())?;
+            qpos = next_qpos;
             qcount += 1;
         }
         if qcount != self.stored_quick_symbols_count {
@@ -1301,11 +1531,10 @@ impl MappedCompanion {
     fn pool_str(&self, off_sec: usize, bytes_sec: usize, id: usize) -> Option<&str> {
         let offs = self.sec(off_sec);
         let p = id.checked_mul(4)?;
-        if p + 8 > offs.len() {
-            return None;
-        }
-        let s = read_le_u32(&offs[p..]) as usize;
-        let e = read_le_u32(&offs[p + 4..]) as usize;
+        let p4 = p.checked_add(4)?;
+        let p8 = p.checked_add(8)?;
+        let s = read_le_u32(offs.get(p..p4)?) as usize;
+        let e = read_le_u32(offs.get(p4..p8)?) as usize;
         let slice = self.sec(bytes_sec).get(s..e)?;
         std::str::from_utf8(slice).ok()
     }
@@ -1336,7 +1565,7 @@ impl MappedCompanion {
         let mut hi = n_runs;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let start_cp = read_le_u24(&runs[mid * 6..]);
+            let start_cp = read_le_u24(runs.get(mid * 6..mid * 6 + 3)?);
             if start_cp <= target {
                 lo = mid + 1;
             } else {
@@ -1347,15 +1576,18 @@ impl MappedCompanion {
             return None;
         }
         let run_idx = lo - 1;
-        let start_cp = read_le_u24(&runs[run_idx * 6..]);
-        let start_row = read_le_u24(&runs[run_idx * 6 + 3..]) as usize;
+        let base = run_idx * 6;
+        let start_cp = read_le_u24(runs.get(base..base + 3)?);
+        let start_row = read_le_u24(runs.get(base + 3..base + 6)?) as usize;
         let next_row = if run_idx + 1 < n_runs {
-            read_le_u24(&runs[(run_idx + 1) * 6 + 3..]) as usize
+            let nbase = (run_idx + 1) * 6;
+            read_le_u24(runs.get(nbase + 3..nbase + 6)?) as usize
         } else {
             self.roots_count
         };
-        let delta = (target - start_cp) as usize;
-        (delta < next_row.saturating_sub(start_row)).then_some(start_row + delta)
+        let delta = target.checked_sub(start_cp)? as usize;
+        let avail = next_row.checked_sub(start_row)?;
+        (delta < avail).then(|| start_row.checked_add(delta)).flatten()
     }
 
     fn decode_root_at_row(&self, row_idx: usize) -> Option<RootEntry> {
@@ -1365,16 +1597,20 @@ impl MappedCompanion {
         let block_idx = row_idx / ROOT_BLOCK;
         let in_block = row_idx % ROOT_BLOCK;
         let blocks = self.sec(7);
-        let mut pos = read_le_u32(blocks.get(block_idx * 4..block_idx * 4 + 4)?) as usize;
+        let bp = block_idx.checked_mul(4)?;
+        let bp4 = bp.checked_add(4)?;
+        let mut pos = read_le_u32(blocks.get(bp..bp4)?) as usize;
         let payload = self.sec(8);
 
         for step in 0..=in_block {
-            let head = read_le_u24(payload.get(pos..pos + 3)?);
-            pos += 3;
+            let head_end = pos.checked_add(3)?;
+            let head = read_le_u24(payload.get(pos..head_end)?);
+            pos = head_end;
             let (full_code_opt, short_mode, short_inline, slen, tlen) =
                 if head == ROOT_FALLBACK_SENTINEL {
-                    let fb_id = read_le_u24(payload.get(pos..pos + 3)?);
-                    pos += 3;
+                    let fb_end = pos.checked_add(3)?;
+                    let fb_id = read_le_u24(payload.get(pos..fb_end)?);
+                    pos = fb_end;
                     let (sm, si, sl, tl) = parse_root_escape_tail(payload, &mut pos)?;
                     (Some(Err(fb_id)), sm, si, sl, tl)
                 } else {
@@ -1478,9 +1714,11 @@ impl MappedCompanion {
     fn block_first_pinyin(&self, block_idx: usize) -> Option<&str> {
         let blocks = self.sec(9);
         let payload = self.sec(10);
-        let mut pos = read_le_u32(blocks.get(block_idx * 4..block_idx * 4 + 4)?) as usize;
+        let bp = block_idx.checked_mul(4)?;
+        let bp4 = bp.checked_add(4)?;
+        let mut pos = read_le_u32(blocks.get(bp..bp4)?) as usize;
         let _flags = *payload.get(pos)?;
-        pos += 1;
+        pos = pos.checked_add(1)?;
         let py_len = read_varint(payload, &mut pos)?;
         let end = pos.checked_add(py_len)?;
         std::str::from_utf8(payload.get(pos..end)?).ok()
@@ -1495,7 +1733,7 @@ impl MappedCompanion {
         need_tone: bool,
     ) -> Option<DecodedPinyinRow> {
         let flags = *payload.get(*pos)?;
-        *pos += 1;
+        *pos = pos.checked_add(1)?;
         let same_py = flags & 0x01 != 0;
         let tone_from_root = flags & 0x02 != 0;
         let text_is_3x = flags & 0x04 != 0;
@@ -1512,7 +1750,7 @@ impl MappedCompanion {
                 *pos = end;
             } else {
                 let lcp = usize::from(*payload.get(*pos)?);
-                *pos += 1;
+                *pos = pos.checked_add(1)?;
                 let suf_len = read_varint(payload, pos)?;
                 let end = pos.checked_add(suf_len)?;
                 let suf = std::str::from_utf8(payload.get(*pos..end)?).ok()?;
@@ -1532,7 +1770,7 @@ impl MappedCompanion {
             _ => read_varint(payload, pos)?.min(usize::from(u16::MAX)) as u16,
         };
         let text_len = if text_is_3x {
-            usize::from(char_len) * 3
+            usize::from(char_len).checked_mul(3)?
         } else {
             read_varint(payload, pos)?
         };
@@ -1544,28 +1782,32 @@ impl MappedCompanion {
             0 => 0,
             1 => {
                 let v = u64::from(*payload.get(*pos)?);
-                *pos += 1;
+                *pos = pos.checked_add(1)?;
                 v
             }
             2 => {
-                let v = u64::from(read_le_u16(payload.get(*pos..*pos + 2)?));
-                *pos += 2;
+                let end = pos.checked_add(2)?;
+                let v = u64::from(read_le_u16(payload.get(*pos..end)?));
+                *pos = end;
                 v
             }
             3 => {
-                let v = u64::from(read_le_u24(payload.get(*pos..*pos + 3)?));
-                *pos += 3;
+                let end = pos.checked_add(3)?;
+                let v = u64::from(read_le_u24(payload.get(*pos..end)?));
+                *pos = end;
                 v
             }
             4 => {
-                let v = u64::from(read_le_u32(payload.get(*pos..*pos + 4)?));
-                *pos += 4;
+                let end = pos.checked_add(4)?;
+                let v = u64::from(read_le_u32(payload.get(*pos..end)?));
+                *pos = end;
                 v
             }
             5 => {
-                let b = payload.get(*pos..*pos + 8)?;
+                let end = pos.checked_add(8)?;
+                let b = payload.get(*pos..end)?;
                 let v = u64::from_le_bytes(b.try_into().ok()?);
-                *pos += 8;
+                *pos = end;
                 v
             }
             _ => return None,
@@ -1635,7 +1877,9 @@ impl MappedCompanion {
         let in_block = rec_idx % PY_BLOCK;
         let blocks = self.sec(9);
         let payload = self.sec(10);
-        let mut pos = read_le_u32(blocks.get(block_idx * 4..block_idx * 4 + 4)?) as usize;
+        let bp = block_idx.checked_mul(4)?;
+        let bp4 = bp.checked_add(4)?;
+        let mut pos = read_le_u32(blocks.get(bp..bp4)?) as usize;
         let mut prev_py = String::new();
         for step in 0..=in_block {
             let row = self.decode_pinyin_row_at(
@@ -1676,9 +1920,14 @@ impl MappedCompanion {
         let mut prefix = Vec::new();
 
         for b in start_block..n_blocks {
-            let Some(off_bytes) = blocks.get(b * 4..b * 4 + 4) else { break };
+            let Some(bp) = b.checked_mul(4) else { break };
+            let Some(bp4) = bp.checked_add(4) else { break };
+            let Some(off_bytes) = blocks.get(bp..bp4) else { break };
             let mut pos = read_le_u32(off_bytes) as usize;
-            let block_rows = (self.pinyin_count - b * PY_BLOCK).min(PY_BLOCK);
+            let block_rows = self
+                .pinyin_count
+                .saturating_sub(b.saturating_mul(PY_BLOCK))
+                .min(PY_BLOCK);
             let mut prev_py = String::new();
             for local_idx in 0..block_rows {
                 let Some(row) = self.decode_pinyin_row_at(payload, &mut pos, local_idx, &mut prev_py, true) else {
@@ -1713,8 +1962,9 @@ impl MappedCompanion {
         let mut pos = 0usize;
         while pos < extra.len() {
             let Some(len) = read_varint(extra, &mut pos) else { break };
-            let Some(slice) = extra.get(pos..pos + len) else { break };
-            pos += len;
+            let Some(end) = pos.checked_add(len) else { break };
+            let Some(slice) = extra.get(pos..end) else { break };
+            pos = end;
             if slice == s.as_bytes() {
                 return true;
             }
@@ -1731,9 +1981,12 @@ impl MappedCompanion {
         let payload = self.sec(13);
 
         let block_first_key = |b: usize| -> Option<&str> {
-            let mut pos = read_le_u32(blocks.get(b * 4..b * 4 + 4)?) as usize;
+            let bp = b.checked_mul(4)?;
+            let bp4 = bp.checked_add(4)?;
+            let mut pos = read_le_u32(blocks.get(bp..bp4)?) as usize;
             let len = read_varint(payload, &mut pos)?;
-            std::str::from_utf8(payload.get(pos..pos + len)?).ok()
+            let end = pos.checked_add(len)?;
+            std::str::from_utf8(payload.get(pos..end)?).ok()
         };
 
         let mut lo = 0usize;
@@ -1750,45 +2003,62 @@ impl MappedCompanion {
             return Vec::new();
         }
         let b = lo - 1;
-        let mut pos = read_le_u32(&blocks[b * 4..b * 4 + 4]) as usize;
+        let Some(bp) = b.checked_mul(4) else { return Vec::new() };
+        let Some(bp4) = bp.checked_add(4) else { return Vec::new() };
+        let Some(off_b) = blocks.get(bp..bp4) else { return Vec::new() };
+        let mut pos = read_le_u32(off_b) as usize;
         let block_end = if b + 1 < n_blocks {
-            read_le_u32(&blocks[(b + 1) * 4..(b + 1) * 4 + 4]) as usize
+            let Some(np) = (b + 1).checked_mul(4) else { return Vec::new() };
+            let Some(np4) = np.checked_add(4) else { return Vec::new() };
+            let Some(noff_b) = blocks.get(np..np4) else { return Vec::new() };
+            (read_le_u32(noff_b) as usize).min(payload.len())
         } else {
             payload.len()
         };
+        let block_slice = &payload[..block_end];
         let mut key = String::new();
         let mut local_idx = 0usize;
         while pos < block_end && local_idx < ABBR_BLOCK {
             if local_idx == 0 {
-                let Some(len) = read_varint(payload, &mut pos) else { break };
-                let Some(s) = payload.get(pos..pos + len).and_then(|b| std::str::from_utf8(b).ok()) else { break };
+                let Some(len) = read_varint(block_slice, &mut pos) else { break };
+                let Some(end) = pos.checked_add(len).filter(|&e| e <= block_end) else { break };
+                let Some(s) = block_slice.get(pos..end).and_then(|b| std::str::from_utf8(b).ok()) else { break };
                 key.clear();
                 key.push_str(s);
-                pos += len;
+                pos = end;
             } else {
-                let Some(&lcp_b) = payload.get(pos) else { break };
-                pos += 1;
+                let Some(&lcp_b) = block_slice.get(pos) else { break };
+                pos = match pos.checked_add(1) {
+                    Some(next) => next,
+                    None => break,
+                };
                 let lcp = usize::from(lcp_b);
-                let Some(slen) = read_varint(payload, &mut pos) else { break };
-                let Some(suf) = payload.get(pos..pos + slen).and_then(|b| std::str::from_utf8(b).ok()) else { break };
+                let Some(slen) = read_varint(block_slice, &mut pos) else { break };
+                let Some(end) = pos.checked_add(slen).filter(|&e| e <= block_end) else { break };
+                let Some(suf) = block_slice.get(pos..end).and_then(|b| std::str::from_utf8(b).ok()) else { break };
                 if lcp > key.len() || !key.is_char_boundary(lcp) {
                     break;
                 }
                 key.truncate(lcp);
                 key.push_str(suf);
-                pos += slen;
+                pos = end;
             }
-            let Some(cnt) = read_varint(payload, &mut pos) else { break };
-            let bytes_len = cnt.saturating_mul(3);
-            if pos + bytes_len > block_end {
+            let Some(cnt) = read_varint(block_slice, &mut pos) else { break };
+            let Some(end) = cnt
+                .checked_mul(3)
+                .and_then(|n| pos.checked_add(n))
+                .filter(|&e| e <= block_end)
+            else {
                 break;
-            }
+            };
             match key.as_str().cmp(abbr) {
-                Ordering::Less => pos += bytes_len,
+                Ordering::Less => pos = end,
                 Ordering::Equal => {
                     let mut out = Vec::with_capacity(cnt);
                     for i in 0..cnt {
-                        out.push(read_le_u24(&payload[pos + i * 3..]));
+                        let idx_off = pos + i * 3;
+                        let Some(entry) = block_slice.get(idx_off..idx_off + 3) else { break };
+                        out.push(read_le_u24(entry));
                     }
                     return out;
                 }
@@ -1812,6 +2082,7 @@ impl MappedCompanion {
         let Some((clean, explicit_parts)) = normalize_pinyin_query(query) else {
             return Vec::new();
         };
+        let has_explicit_parts = !explicit_parts.is_empty();
 
         let (exact_rows, mut prefix_rows) = self.scan_exact_and_prefix(&clean, true);
         let cap_hint = exact_rows
@@ -1819,7 +2090,7 @@ impl MappedCompanion {
             .min(exact_limit)
             .max(fallback_limit.min(32));
         let mut results: Vec<PinyinCandidate> = Vec::with_capacity(cap_hint);
-        let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint * 2);
+        let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint.saturating_mul(2));
 
         let push_row = |rec: &DecodedPinyinRow,
                         cap: usize,
@@ -1836,7 +2107,7 @@ impl MappedCompanion {
             }
         };
 
-        if !explicit_parts.is_empty() {
+        if has_explicit_parts {
             let expected = explicit_parts.len() as u16;
             for rec in exact_rows.iter().filter(|r| r.char_len == expected) {
                 push_row(rec, exact_limit, &mut results, &mut seen);
@@ -1890,7 +2161,7 @@ impl MappedCompanion {
             }
         }
 
-        if results.len() < fallback_limit && clean.len() >= 2 && !query.contains('\'') {
+        if results.len() < fallback_limit && clean.len() >= 2 && !has_explicit_parts {
             let abbr_hits = self.lookup_abbr_indices(&clean);
             for rec_idx in abbr_hits {
                 if results.len() >= fallback_limit {
@@ -1992,17 +2263,21 @@ impl MappedCompanion {
         let mut b_prefix: Vec<(usize, i32, &str, &str, &str)> = Vec::new();
         while pos < qs.len() {
             let Some(tlen) = read_varint(qs, &mut pos) else { break };
-            let Some(trigger) = qs.get(pos..pos + tlen).and_then(|b| std::str::from_utf8(b).ok()) else { break };
-            pos += tlen;
+            let Some(tend) = pos.checked_add(tlen) else { break };
+            let Some(trigger) = qs.get(pos..tend).and_then(|b| std::str::from_utf8(b).ok()) else { break };
+            pos = tend;
             let Some(slen) = read_varint(qs, &mut pos) else { break };
-            let Some(surface) = qs.get(pos..pos + slen).and_then(|b| std::str::from_utf8(b).ok()) else { break };
-            pos += slen;
+            let Some(send) = pos.checked_add(slen) else { break };
+            let Some(surface) = qs.get(pos..send).and_then(|b| std::str::from_utf8(b).ok()) else { break };
+            pos = send;
             let Some(llen) = read_varint(qs, &mut pos) else { break };
-            let Some(label) = qs.get(pos..pos + llen).and_then(|b| std::str::from_utf8(b).ok()) else { break };
-            pos += llen;
-            let Some(ord_b) = qs.get(pos..pos + 4) else { break };
+            let Some(lend) = pos.checked_add(llen) else { break };
+            let Some(label) = qs.get(pos..lend).and_then(|b| std::str::from_utf8(b).ok()) else { break };
+            pos = lend;
+            let Some(oend) = pos.checked_add(4) else { break };
+            let Some(ord_b) = qs.get(pos..oend) else { break };
             let sort_order = read_le_i32(ord_b);
-            pos += 4;
+            pos = oend;
             if trigger == trigger_prefix {
                 b_exact.push((idx, sort_order, trigger, surface, label));
             } else if trigger.starts_with(trigger_prefix) {
@@ -2035,13 +2310,14 @@ fn parse_root_escape_tail(
     pos: &mut usize,
 ) -> Option<(u8, Option<u32>, usize, usize)> {
     let hdr = *payload.get(*pos)?;
-    *pos += 1;
+    *pos = pos.checked_add(1)?;
     let short_mode = hdr & 0x07;
     let mut tlen = usize::from((hdr >> 3) & 0x03);
     let mut slen = usize::from((hdr >> 5) & 0x07);
     let short_inline = if short_mode == 5 {
-        let v = read_le_u24(payload.get(*pos..*pos + 3)?);
-        *pos += 3;
+        let end = pos.checked_add(3)?;
+        let v = read_le_u24(payload.get(*pos..end)?);
+        *pos = end;
         Some(v)
     } else {
         None
@@ -2657,6 +2933,40 @@ fn tsv_rows(raw: &str) -> impl Iterator<Item = &str> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
+fn normalize_whitespace_field(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut prev_space = false;
+    let mut needs_norm = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            if prev_space {
+                needs_norm = true;
+                break;
+            }
+            prev_space = true;
+        } else if ch.is_whitespace() {
+            needs_norm = true;
+            break;
+        } else {
+            prev_space = false;
+        }
+    }
+    if !needs_norm {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for (i, tok) in trimmed.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
 fn parse_tiger_roots(raw: &str) -> HashMap<char, RootEntry> {
     let mut map = HashMap::with_capacity(108_000);
     for line in tsv_rows(raw) {
@@ -2667,8 +2977,8 @@ fn parse_tiger_roots(raw: &str) -> HashMap<char, RootEntry> {
         map.entry(ch).or_insert(RootEntry {
             full_code: cols.next().unwrap_or("").trim().to_string(),
             short_code: cols.next().unwrap_or("").trim().to_string(),
-            annotated_split: cols.next().unwrap_or("").trim().to_string(),
-            tone_pinyin: cols.next().unwrap_or("").trim().to_string(),
+            annotated_split: normalize_whitespace_field(cols.next().unwrap_or("")),
+            tone_pinyin: normalize_whitespace_field(cols.next().unwrap_or("")),
         });
     }
     map
@@ -2690,7 +3000,7 @@ fn parse_pinyin_lookup(raw: &str, arena: &mut String) -> Vec<PinyinRecord> {
             .next()
             .and_then(|w| w.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let tone_pinyin = cols.next().unwrap_or("").trim().to_string();
+        let tone_pinyin = normalize_whitespace_field(cols.next().unwrap_or(""));
         let char_len = text.chars().count().min(u16::MAX as usize) as u16;
         entries.push(PinyinRecord {
             pinyin: TextRange::insert(arena, &pinyin),
@@ -3066,5 +3376,293 @@ mod lazy_tests {
             );
         }
         assert!(mapped.parsed.get().is_none());
+    }
+
+    fn build_raw_tgrcmp01(
+        flags: u32,
+        roots_count: u32,
+        pinyin_count: u32,
+        qs_count: u32,
+        source_hashes: [u64; 3],
+        sections: [&[u8]; COMP_SECTION_COUNT],
+    ) -> Vec<u8> {
+        let total_payload: usize = sections.iter().map(|s| s.len()).sum();
+        let mut out = vec![0u8; COMP_HEADER_SIZE];
+        out.reserve(total_payload);
+        let mut meta = [(0u32, 0u32); COMP_SECTION_COUNT];
+        for (i, sec) in sections.iter().enumerate() {
+            meta[i] = (out.len() as u32, sec.len() as u32);
+            out.extend_from_slice(sec);
+        }
+        out[0..8].copy_from_slice(COMP_MAGIC);
+        out[8..12].copy_from_slice(&COMP_VERSION.to_le_bytes());
+        out[12..16].copy_from_slice(&flags.to_le_bytes());
+        out[16..20].copy_from_slice(&roots_count.to_le_bytes());
+        out[20..24].copy_from_slice(&pinyin_count.to_le_bytes());
+        out[24..28].copy_from_slice(&qs_count.to_le_bytes());
+        out[28..32].copy_from_slice(&0u32.to_le_bytes());
+        for (i, &h) in source_hashes.iter().enumerate() {
+            let p = COMP_SOURCE_HASHES_OFFSET + i * 8;
+            out[p..p + 8].copy_from_slice(&h.to_le_bytes());
+        }
+        for (i, &(off, len)) in meta.iter().enumerate() {
+            let p = COMP_SECTIONS_OFFSET + i * 8;
+            out[p..p + 4].copy_from_slice(&off.to_le_bytes());
+            out[p + 4..p + 8].copy_from_slice(&len.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn crafted_tgrcmp01_rejects_oversized_counts_and_bad_block_tables() {
+        let empty: [&[u8]; COMP_SECTION_COUNT] = [&[]; COMP_SECTION_COUNT];
+        for &(roots_cnt, py_cnt) in &[
+            (0u32, 0xFFFF_FFF1u32),
+            (0xFFFF_FFF1u32, 0u32),
+            (0u32, 0x0100_0000u32),
+            (0x0100_0000u32, 0u32),
+        ] {
+            let blob = build_raw_tgrcmp01(0, roots_cnt, py_cnt, 0, [0; 3], empty);
+            let len = blob.len();
+            let shared: SharedBytes = Arc::new(blob);
+            assert!(
+                CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err(),
+                "validate=true must reject roots={roots_cnt:#x} py={py_cnt:#x}"
+            );
+            assert!(
+                CompanionAssets::from_compiled_slice(shared, 0, len, false).is_err(),
+                "validate=false must reject roots={roots_cnt:#x} py={py_cnt:#x}"
+            );
+        }
+
+        // Unaligned abbr_blocks (len % 4 != 0) must be rejected unconditionally.
+        let mut secs = empty;
+        secs[12] = &[0u8; 3];
+        let blob = build_raw_tgrcmp01(0, 0, 0, 0, [0; 3], secs);
+        let len = blob.len();
+        let shared: SharedBytes = Arc::new(blob);
+        assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
+        assert!(CompanionAssets::from_compiled_slice(shared, 0, len, false).is_err());
+    }
+
+    #[test]
+    fn crafted_tgrcmp01_abbr_overflow_and_oob_offsets_are_safe() {
+        // 1. Huge abbr count (usize::MAX / 2) in abbr_payload with matching key "tt".
+        let mut abbr_payload = Vec::new();
+        write_varint(2, &mut abbr_payload);
+        abbr_payload.extend_from_slice(b"tt");
+        write_varint(usize::MAX / 2, &mut abbr_payload);
+        abbr_payload.extend_from_slice(&[0u8; 6]);
+        let abbr_blocks = 0u32.to_le_bytes();
+
+        let mut secs: [&[u8]; COMP_SECTION_COUNT] = [&[]; COMP_SECTION_COUNT];
+        secs[12] = &abbr_blocks;
+        secs[13] = &abbr_payload;
+        let blob = build_raw_tgrcmp01(FLAG_HAS_PINYIN, 0, 0, 0, [0; 3], secs);
+        let len = blob.len();
+        let shared: SharedBytes = Arc::new(blob);
+        assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
+        let unval = CompanionAssets::from_compiled_slice(shared, 0, len, false).unwrap();
+        assert!(unval.lookup_pinyin("tt", 10).is_empty());
+
+        // 2. Out-of-bounds abbr_blocks offsets (0x7FFF_FFFF) as both start and next block end.
+        let mut oob_blocks = Vec::new();
+        oob_blocks.extend_from_slice(&0u32.to_le_bytes());
+        oob_blocks.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        secs[12] = &oob_blocks;
+        let blob2 = build_raw_tgrcmp01(FLAG_HAS_PINYIN, 0, 0, 0, [0; 3], secs);
+        let len2 = blob2.len();
+        let shared2: SharedBytes = Arc::new(blob2);
+        assert!(CompanionAssets::from_compiled_slice(shared2.clone(), 0, len2, true).is_err());
+        let unval2 = CompanionAssets::from_compiled_slice(shared2, 0, len2, false).unwrap();
+        assert!(unval2.lookup_pinyin("tt", 10).is_empty());
+        assert!(unval2.lookup_pinyin("zz", 10).is_empty());
+
+        // 3. Single OOB block start offset 0x7FFF_FFFF.
+        let oob_single = 0x7FFF_FFFFu32.to_le_bytes();
+        secs[12] = &oob_single;
+        let blob3 = build_raw_tgrcmp01(FLAG_HAS_PINYIN, 0, 0, 0, [0; 3], secs);
+        let len3 = blob3.len();
+        let shared3: SharedBytes = Arc::new(blob3);
+        assert!(CompanionAssets::from_compiled_slice(shared3.clone(), 0, len3, true).is_err());
+        let unval3 = CompanionAssets::from_compiled_slice(shared3, 0, len3, false).unwrap();
+        assert!(unval3.lookup_pinyin("tt", 10).is_empty());
+
+        // 4. Valid abbr syntax but rec_idx >= pinyin_count -> validate=true rejects.
+        let mut bad_idx_payload = Vec::new();
+        write_varint(2, &mut bad_idx_payload);
+        bad_idx_payload.extend_from_slice(b"tt");
+        write_varint(1, &mut bad_idx_payload);
+        write_le_u24(5, &mut bad_idx_payload);
+        secs[12] = &abbr_blocks;
+        secs[13] = &bad_idx_payload;
+        let blob4 = build_raw_tgrcmp01(FLAG_HAS_PINYIN, 0, 0, 0, [0; 3], secs);
+        let len4 = blob4.len();
+        let shared4: SharedBytes = Arc::new(blob4);
+        assert!(CompanionAssets::from_compiled_slice(shared4.clone(), 0, len4, true).is_err());
+        let unval4 = CompanionAssets::from_compiled_slice(shared4, 0, len4, false).unwrap();
+        assert!(unval4.lookup_pinyin("tt", 10).is_empty());
+    }
+
+    #[test]
+    fn crafted_tgrcmp01_huge_varint_lengths_never_panic() {
+        // Huge varint lengths near usize::MAX in extra_valid_syls, abbr_payload, and quick_symbols.
+        let mut huge_extra = Vec::new();
+        write_varint(usize::MAX - 1, &mut huge_extra);
+        huge_extra.extend_from_slice(b"ab");
+
+        let mut huge_abbr = Vec::new();
+        write_varint(usize::MAX, &mut huge_abbr);
+        huge_abbr.extend_from_slice(b"ab");
+        let abbr_blocks = 0u32.to_le_bytes();
+
+        let mut huge_qs = Vec::new();
+        write_varint(usize::MAX - 2, &mut huge_qs);
+        huge_qs.extend_from_slice(b"/a");
+
+        let mut secs: [&[u8]; COMP_SECTION_COUNT] = [&[]; COMP_SECTION_COUNT];
+        secs[11] = &huge_extra;
+        secs[12] = &abbr_blocks;
+        secs[13] = &huge_abbr;
+        secs[14] = &huge_qs;
+
+        let blob = build_raw_tgrcmp01(
+            FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS,
+            0,
+            0,
+            1,
+            [0; 3],
+            secs,
+        );
+        let len = blob.len();
+        let shared: SharedBytes = Arc::new(blob);
+        assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
+        let unval = CompanionAssets::from_compiled_slice(shared, 0, len, false).unwrap();
+        assert!(unval.lookup_pinyin("qxzz", 10).is_empty());
+        assert!(unval.lookup_symbols("/a", &[], 10).is_empty());
+
+        // Also test huge suffix length in abbr_payload (local_idx == 1) and huge surface/label len in quick_symbols.
+        let mut huge_abbr_suf = Vec::new();
+        write_varint(2, &mut huge_abbr_suf);
+        huge_abbr_suf.extend_from_slice(b"aa");
+        write_varint(0, &mut huge_abbr_suf);
+        huge_abbr_suf.push(1); // lcp = 1
+        write_varint(usize::MAX - 1, &mut huge_abbr_suf);
+        huge_abbr_suf.extend_from_slice(b"z");
+
+        let mut huge_qs2 = Vec::new();
+        write_varint(2, &mut huge_qs2);
+        huge_qs2.extend_from_slice(b"/a");
+        write_varint(usize::MAX, &mut huge_qs2);
+
+        secs[13] = &huge_abbr_suf;
+        secs[14] = &huge_qs2;
+        let blob2 = build_raw_tgrcmp01(
+            FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS,
+            0,
+            0,
+            1,
+            [0; 3],
+            secs,
+        );
+        let len2 = blob2.len();
+        let shared2: SharedBytes = Arc::new(blob2);
+        assert!(CompanionAssets::from_compiled_slice(shared2.clone(), 0, len2, true).is_err());
+        let unval2 = CompanionAssets::from_compiled_slice(shared2, 0, len2, false).unwrap();
+        assert!(unval2.lookup_pinyin("az", 10).is_empty());
+        assert!(unval2.lookup_symbols("/a", &[], 10).is_empty());
+    }
+
+    #[test]
+    fn mapped_vs_parsed_apostrophe_and_whitespace_parity() {
+        let roots = concat!(
+            "你\tjxy\tjx\t人[j]   尔[xy]\tnǐ\n",
+            "好\tfz\tfz\t女[f] \u{000C} 子[z]\thǎo   hào\n",
+            "饕\tdfaq\tdf\t号[d]  食[f]  珍[a]  骨[q]\ttāo\n",
+            "餮\tgjeq\tgj\t夕[g] 匕[j] 食[e] 骨[q]\ttiè\n",
+        );
+        let pinyin = concat!(
+            "ni\t你\t1000\tnǐ\n",
+            "hao\t好\t900\thǎo\n",
+            "nihao\t你好\t850\tnǐ   hǎo\n",
+            "taotie\t饕餮\t800\ttāo  \u{000C}  tiè\n",
+            "tao\t饕\t700\ttāo\n",
+            "tie\t餮\t600\ttiè\n",
+        );
+        let (blob, _, _) = CompanionAssets::encode_from_strs(roots, "", pinyin).unwrap();
+        let owned = CompanionAssets::from_strs(roots, "", pinyin);
+        let shared: SharedBytes = Arc::new(blob);
+        let len = (*shared).as_ref().len();
+        let mapped = CompanionAssets::from_compiled_slice(shared, 0, len, true).unwrap();
+
+        // Whitespace normalization parity
+        for ch in ['你', '好', '饕', '餮'] {
+            let a = mapped.root_info(ch).unwrap();
+            let b = owned.root_info(ch).unwrap();
+            assert_eq!((a.annotated_split, a.tone_pinyin), (b.annotated_split, b.tone_pinyin));
+        }
+        assert_eq!(owned.root_info('你').unwrap().annotated_split, "人[j] 尔[xy]");
+        assert_eq!(owned.root_info('好').unwrap().tone_pinyin, "hǎo hào");
+
+        // Apostrophe parity: trailing/leading apostrophe queries must still match abbreviations.
+        for q in ["tt'", "nh'", "'nh", "'tt'", "ni'hao", "tao'tie", "tt", "nh"] {
+            let a = mapped.lookup_pinyin(q, 10);
+            let b = owned.lookup_pinyin(q, 10);
+            assert_eq!(
+                a.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
+                b.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
+                "apostrophe parity mismatch for {q:?}"
+            );
+        }
+        assert_eq!(mapped.lookup_pinyin("tt'", 5)[0].text, "饕餮");
+        assert_eq!(mapped.lookup_pinyin("nh'", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin("'nh", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin("ni'hao", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin("taotie", 5)[0].tone_pinyin, "tāo tiè");
+    }
+
+    #[test]
+    fn disk_overrides_parse_only_modified_tsv_and_detect_same_len_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "tiger_selective_override_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let roots = "你\tjxy\tjx\t人[j] 尔[xy]\tnǐ\n";
+        let symbols = "/a\t甲\t测试甲\t1\n";
+        let pinyin_v1 = "ni\t你\t100\tnǐ\n";
+        let pinyin_v2 = "ni\t拟\t100\tnǐ\n"; // exact same byte length!
+        assert_eq!(pinyin_v1.len(), pinyin_v2.len());
+
+        let (blob, _, _) = CompanionAssets::encode_from_strs(roots, symbols, pinyin_v1).unwrap();
+        let shared: SharedBytes = Arc::new(blob);
+        let len = (*shared).as_ref().len();
+        let embedded = CompanionAssets::from_compiled_slice(shared, 0, len, true).unwrap();
+
+        fs::write(dir.join("tiger_roots.tsv"), roots).unwrap();
+        fs::write(dir.join("quick_symbols.tsv"), symbols).unwrap();
+        fs::write(dir.join("pinyin_lookup.tsv"), pinyin_v1).unwrap();
+
+        // All 3 files identical -> zero overrides!
+        let unchanged = CompanionAssets::with_disk_overrides(&dir, Some(embedded.clone()));
+        assert_eq!(unchanged.override_mask, 0);
+        assert!(unchanged.compiled_bytes().is_some());
+
+        // Same-byte-length edit to ONLY pinyin_lookup.tsv -> only OV_PINYIN is overridden!
+        fs::write(dir.join("pinyin_lookup.tsv"), pinyin_v2).unwrap();
+        let partial = CompanionAssets::with_disk_overrides(&dir, Some(embedded));
+        assert_eq!(partial.override_mask, OV_PINYIN);
+        assert!(partial.compiled_bytes().is_none());
+        // Roots & symbols queries stay on embedded zero-copy tables without initializing `parsed`.
+        assert_eq!(partial.root_info('你').unwrap().full_code, "jxy");
+        assert_eq!(partial.lookup_symbols("/a", &[], 4)[0].surface, "甲");
+        assert!(partial.parsed.get().is_none());
+        // Pinyin query picks up the same-byte-length disk edit!
+        assert_eq!(partial.lookup_pinyin("ni", 5)[0].text, "拟");
+        assert!(partial.parsed.get().is_some());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

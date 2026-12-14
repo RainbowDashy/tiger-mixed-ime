@@ -1071,8 +1071,26 @@ pub fn source_fingerprint(data_dir: &Path) -> u64 {
     hash_file_sizes(data_dir, &files)
 }
 
+fn companion_file_hashes(data_dir: &Path) -> [u64; 3] {
+    [
+        CompanionAssets::file_content_hash(&data_dir.join(COMPANION_FILES[0])).unwrap_or(0),
+        CompanionAssets::file_content_hash(&data_dir.join(COMPANION_FILES[1])).unwrap_or(0),
+        CompanionAssets::file_content_hash(&data_dir.join(COMPANION_FILES[2])).unwrap_or(0),
+    ]
+}
+
+fn companion_fingerprint_from_hashes(hashes: [u64; 3]) -> u64 {
+    let mut bytes = Vec::with_capacity(64);
+    for (&name, h) in COMPANION_FILES.iter().zip(hashes) {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(u8::from(h != 0));
+        h.write(&mut bytes);
+    }
+    fnv1a64(&bytes).max(1)
+}
+
 fn companion_fingerprint(data_dir: &Path) -> u64 {
-    hash_file_sizes(data_dir, &COMPANION_FILES).max(1)
+    companion_fingerprint_from_hashes(companion_file_hashes(data_dir))
 }
 
 fn files_not_newer_than(data_dir: &Path, names: &[&str], compiled_path: &Path) -> bool {
@@ -1099,6 +1117,17 @@ pub fn write_compiled(path: &Path, dict: &TigerDict, lexicon: &EnglishLexicon, l
 }
 
 pub(crate) fn write_compiled_for_dir(path: &Path, dict: &TigerDict, lexicon: &EnglishLexicon, lm: &ZhLm, source_dir: &Path) -> Result<CompiledStats, String> {
+    write_compiled_for_dir_with_companion(path, dict, lexicon, lm, source_dir, None)
+}
+
+pub(crate) fn write_compiled_for_dir_with_companion(
+    path: &Path,
+    dict: &TigerDict,
+    lexicon: &EnglishLexicon,
+    lm: &ZhLm,
+    source_dir: &Path,
+    passthrough_companion: Option<&CompanionAssets>,
+) -> Result<CompiledStats, String> {
     let mut w = Writer { data: vec![0; HEADER_SIZE], sections: Vec::new() };
     dict.encode_tables(&mut w.data, &mut w.sections)?;
     lexicon.encode_tables(&mut w.data, &mut w.sections)?;
@@ -1275,15 +1304,45 @@ pub(crate) fn write_compiled_for_dir(path: &Path, dict: &TigerDict, lexicon: &En
 
     // Section 24: embedded zero-copy TGRCMP01 companion tables (roots, pinyin_lookup, quick_symbols)
     let has_any_comp = COMPANION_FILES.iter().any(|name| source_dir.join(name).is_file());
-    let (comp_blob, pinyin_count, quick_symbol_count) = if has_any_comp {
-        let read_opt = |name: &str| fs::read_to_string(source_dir.join(name)).unwrap_or_default();
-        CompanionAssets::encode_from_strs(
-            &read_opt("tiger_roots.tsv"),
-            &read_opt("quick_symbols.tsv"),
-            &read_opt("pinyin_lookup.tsv"),
-        )?
+    let (comp_blob, pinyin_count, quick_symbol_count, comp_fp) = if has_any_comp {
+        let read_file = |name: &str| -> (String, u64) {
+            let p = source_dir.join(name);
+            match fs::read(&p) {
+                Ok(raw) => {
+                    let h = CompanionAssets::content_hash(&raw);
+                    let text = String::from_utf8(raw)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    (text, h)
+                }
+                Err(_) => (String::new(), 0),
+            }
+        };
+        let (roots_tsv, h_roots) = read_file("tiger_roots.tsv");
+        let (pinyin_tsv, h_pinyin) = read_file("pinyin_lookup.tsv");
+        let (symbols_tsv, h_symbols) = read_file("quick_symbols.tsv");
+        let source_hashes = [h_roots, h_pinyin, h_symbols];
+        let (blob, py_cnt, sym_cnt) = CompanionAssets::encode_from_strs_with_hashes(
+            &roots_tsv,
+            &symbols_tsv,
+            &pinyin_tsv,
+            source_hashes,
+        )?;
+        (blob, py_cnt, sym_cnt, companion_fingerprint_from_hashes(source_hashes))
+    } else if let Some((bytes, comp)) = passthrough_companion.and_then(|c| c.compiled_bytes().map(|b| (b, c))) {
+        let source_hashes = comp.embedded_source_hashes().unwrap_or([0; 3]);
+        (
+            bytes.to_vec(),
+            comp.pinyin_entry_count(),
+            comp.quick_symbol_count(),
+            companion_fingerprint_from_hashes(source_hashes),
+        )
     } else {
-        (Vec::new(), 0usize, CompanionAssets::empty().quick_symbol_count())
+        (
+            Vec::new(),
+            0usize,
+            CompanionAssets::empty().quick_symbol_count(),
+            companion_fingerprint_from_hashes([0; 3]),
+        )
     };
     let comp_start = w.data.len();
     w.data.extend_from_slice(&comp_blob);
@@ -1298,7 +1357,7 @@ pub(crate) fn write_compiled_for_dir(path: &Path, dict: &TigerDict, lexicon: &En
     put(&mut w.data, 44, dict.char_count as u64); put(&mut w.data, 52, dict.code_entries as u64);
     put(&mut w.data, 60, lm.phrase_count as u64); w.data[68] = u8::from(lm.has_kn_meta());
     put(&mut w.data, 72, pinyin_count as u64); put(&mut w.data, 80, quick_symbol_count as u64);
-    put(&mut w.data, 88, companion_fingerprint(source_dir));
+    put(&mut w.data, 88, comp_fp);
     put(&mut w.data, 96, char_meta_present as u32);
     for (i, &(offset, count, stride)) in w.sections.iter().enumerate() {
         let pos = 128 + i * 16;
@@ -1374,8 +1433,7 @@ pub(crate) fn inspect_compiled_cache(path: &Path, data_dir: &Path, has_yaml_sour
     let stored_comp_fp = u64::read(&h[88..])?;
     let companion_matches = stored_comp_fp != 0
         && stored_comp_fp == companion_fingerprint(data_dir)
-        && !(pinyin == 0 && data_dir.join("pinyin_lookup.tsv").is_file())
-        && (!has_yaml_sources || files_not_newer_than(data_dir, &COMPANION_FILES, path));
+        && !(pinyin == 0 && data_dir.join("pinyin_lookup.tsv").is_file());
     Some(if companion_matches {
         CacheCompanionStatus::UseEmbedded
     } else {
