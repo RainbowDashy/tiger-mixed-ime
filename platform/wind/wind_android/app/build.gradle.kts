@@ -19,9 +19,16 @@ android {
         applicationId = "dev.tigerime.wind.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-tiger"
+        versionCode = System.getenv("TIGER_APP_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        versionName = System.getenv("TIGER_APP_VERSION")?.takeIf(String::isNotBlank) ?: "0.1.0-tiger"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            val requestedAbis = (System.getenv("TIGER_ANDROID_ABIS") ?: "arm64-v8a")
+                .split(",")
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+            abiFilters.addAll(requestedAbis)
+        }
     }
 
     val localProps = Properties().apply {

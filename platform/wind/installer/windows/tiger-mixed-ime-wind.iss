@@ -16,7 +16,7 @@
   #define ModelTier "10l"
 #endif
 #ifndef RequireAvx2
-  #define RequireAvx2 1
+  #define RequireAvx2 "1"
 #endif
 #ifndef DevSuffix
   #define DevSuffix ""
@@ -39,7 +39,11 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
 OutputDir={#OutDir}
+#ifdef OutputBaseName
+OutputBaseFilename={#OutputBaseName}
+#else
 OutputBaseFilename=TigerMixedIME-Wind-{#MyAppVersion}-{#ModelTier}-setup
+#endif
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
@@ -61,11 +65,26 @@ Name: "autostart"; Description: "Start Tiger Mixed IME service automatically at 
 [Files]
 Source: "{#StageDir}\tiger-wind-service.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: PrepareLockedFile
 Source: "{#StageDir}\wind_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: PrepareLockedFile
+#ifdef HasX86
+Source: "{#StageDir}\wind_tsf_x86.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: PrepareLockedFile
+#else
 Source: "{#StageDir}\wind_tsf_x86.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; BeforeInstall: PrepareLockedFile
+#endif
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\themes\*"; DestDir: "{app}\themes"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+#if ModelTier != "none"
+[InstallDelete]
+Type: files; Name: "{app}\data\*.bin"
+Type: files; Name: "{app}\data\*.tgrnn"
+#endif
+
+[UninstallDelete]
+Type: files; Name: "{app}\tiger-wind-service.exe.old.*"
+Type: files; Name: "{app}\wind_tsf.dll.old.*"
+Type: files; Name: "{app}\wind_tsf_x86.dll.old.*"
 
 [Registry]
 ; Write InstallDir in the 64-bit HKLM view (read via KEY_WOW64_64KEY by both x64 and x86 TSF DLLs
@@ -125,7 +144,7 @@ begin
     Exit;
   end;
 
-#if RequireAvx2 != 0
+#if Str(RequireAvx2) != "0"
   if not IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) then
   begin
     MsgBox(

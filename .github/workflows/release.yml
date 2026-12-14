@@ -180,18 +180,17 @@ jobs:
             echo "android_lite=${android_lite}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify Linux Fcitx5 IPC client (CMake + CTest)
+      - name: Verify Linux Wind Fcitx5 core (CMake + CTest)
         if: steps.meta.outputs.should_build == 'true'
         run: |
-          cmake -S platform/linux/fcitx5 -B platform/linux/fcitx5/build-ci \
-            -DBUILD_FCITX5_ADDON=OFF \
-            -DBUILD_TESTING=ON
-          cmake --build platform/linux/fcitx5/build-ci --parallel
-          ctest --test-dir platform/linux/fcitx5/build-ci --output-on-failure -V
-          rm -rf platform/linux/fcitx5/build-ci
+          cmake -S platform/wind/wind_linux -B platform/wind/wind_linux/build-ci \
+            -DWIND_BUILD_ADDON=OFF
+          cmake --build platform/wind/wind_linux/build-ci --parallel
+          ctest --test-dir platform/wind/wind_linux/build-ci --output-on-failure -V
+          rm -rf platform/wind/wind_linux/build-ci
 
   build-windows:
-    name: Build Windows x64 Installer & Portable Zip
+    name: Build Windows x64 Wind Installer & Portable Zip
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
@@ -217,19 +216,32 @@ jobs:
         with:
           workspaces: |
             . -> target
-            platform/windows -> platform/windows/target
+            platform/wind -> platform/wind/target
 
-      - name: Build and test tiger-mixed-ime-daemon
+      - name: Test Windows Wind workspace & TSF C++ policies
         shell: pwsh
         run: |
-          cargo test --release -p tiger-ipc -p tiger-server
-          cargo build --release --bin tiger-mixed-ime-daemon
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path platform/wind/Cargo.toml --release --workspace --exclude wind-android
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build and test Windows TSF DLL & candidate window
+          cmake -S platform/wind/wind_tsf -B platform/wind/target/win-tsf-tests -A x64 -DWIND_TSF_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build platform/wind/target/win-tsf-tests --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir platform/wind/target/win-tsf-tests -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force platform/wind/target/win-tsf-tests
+
+      - name: Build Wind Windows binaries & base staging
         shell: pwsh
         run: |
-          cargo test --manifest-path platform/windows/Cargo.toml --release
-          cargo build --manifest-path platform/windows/Cargo.toml --release
+          $ErrorActionPreference = "Stop"
+          .\platform\wind\scripts\build_windows.ps1 `
+            -ModelTier none `
+            -Version $env:APP_VERSION `
+            -SkipInstaller `
+            -SkipPortable
 
       - name: Download models & package Windows x64 installers and portable zips
         env:
@@ -247,6 +259,14 @@ jobs:
             throw "Inno Setup (ISCC.exe) not found on runner."
           }
 
+          $baseStage = Join-Path $PWD "platform\wind\dist\stage-windows"
+          foreach ($req in @("tiger-wind-service.exe", "wind_tsf.dll", "wind_tsf_x86.dll", "LICENSE", "NOTICE.md", "data\core.tigerdict")) {
+            $p = Join-Path $baseStage $req
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "Missing required base staging file: $p"
+            }
+          }
+
           $tiers = switch ($env:MODEL_TIERS) {
             "20l" { @("20l") }
             "10l" { @("10l") }
@@ -255,8 +275,8 @@ jobs:
 
           $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
           $cacheDir = Join-Path $PWD "dist\model-cache"
-          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist\windows" -Force | Out-Null
+          $winDistDir = Join-Path $PWD "dist\windows"
+          New-Item -ItemType Directory -Path $cacheDir, $winDistDir -Force | Out-Null
 
           function Test-ValidModel([string]$kind, [string]$path) {
             if (-not (Test-Path $path -PathType Leaf)) { return $false }
@@ -302,7 +322,7 @@ jobs:
           }
 
           foreach ($tier in $tiers) {
-            Write-Host "==> Packaging Windows x64 tier=$tier ..."
+            Write-Host "==> Packaging Windows x64 Wind tier=$tier ..."
             if ($tier -eq "20l") {
               $fgPath = Resolve-CachedModel "fivegram" @(
                 "tiger-fivegram-tgrlm06-max.bin",
@@ -334,16 +354,17 @@ jobs:
               )
             }
 
-            $modelStage = Join-Path $PWD "dist\model-stage-$tier"
-            Remove-Item -Recurse -Force $modelStage -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Path $modelStage -Force | Out-Null
-            Copy-Item $fgPath "$modelStage\"
-            Copy-Item $nnPath "$modelStage\"
+            $tierStage = Join-Path $PWD "dist\windows\tier-stage-$tier"
+            Remove-Item -Recurse -Force $tierStage -ErrorAction SilentlyContinue
+            Copy-Item -LiteralPath $baseStage -Destination $tierStage -Recurse -Force
+            Remove-Item "$tierStage\data\*.bin","$tierStage\data\*.tgrnn" -Force -ErrorAction SilentlyContinue
+            Copy-Item $fgPath "$tierStage\data\"
+            Copy-Item $nnPath "$tierStage\data\"
 
-            $stagedBins = @(Get-ChildItem $modelStage -Filter "*.bin" -File)
-            $stagedNns = @(Get-ChildItem $modelStage -Filter "*.tgrnn" -File)
+            $stagedBins = @(Get-ChildItem "$tierStage\data" -Filter "*.bin" -File)
+            $stagedNns = @(Get-ChildItem "$tierStage\data" -Filter "*.tgrnn" -File)
             if ($stagedBins.Count -ne 1 -or $stagedNns.Count -ne 1) {
-              throw "Expected strictly 1 .bin and 1 .tgrnn in $modelStage, got $($stagedBins.Count) .bin and $($stagedNns.Count) .tgrnn"
+              throw "Expected strictly 1 .bin and 1 .tgrnn in $tierStage\data, got $($stagedBins.Count) .bin and $($stagedNns.Count) .tgrnn"
             }
             if ($tier -eq "20l" -and $stagedNns[0].Name -match "10l|12l") {
               throw "20l tier must never bundle 10l/12l neural model: $($stagedNns[0].Name)"
@@ -352,31 +373,39 @@ jobs:
               throw "10l tier must never bundle 20l neural model: $($stagedNns[0].Name)"
             }
 
-            & $iscc "/DAppVersion=$env:APP_VERSION" "/DVariantSuffix=-$tier" "/DModelSourceDir=$modelStage" "platform\windows\installer\tiger-mixed-ime.iss"
+            $setupBase = "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-setup"
+            $isccArgs = @(
+              "/DMyAppVersion=$env:APP_VERSION",
+              "/DStageDir=$tierStage",
+              "/DOutDir=$winDistDir",
+              "/DModelTier=$tier",
+              "/DRequireAvx2=1",
+              "/DOutputBaseName=$setupBase"
+            )
+            if (Test-Path -LiteralPath (Join-Path $tierStage "wind_tsf_x86.dll") -PathType Leaf) {
+              $isccArgs += "/DHasX86=1"
+            }
+            $isccArgs += (Join-Path $PWD "platform\wind\installer\windows\tiger-mixed-ime-wind.iss")
+            & $iscc @isccArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $setupExe = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-$tier-setup.exe"
+
+            $setupExe = Join-Path $winDistDir "$setupBase.exe"
             if (-not (Test-Path $setupExe -PathType Leaf) -or (Get-Item $setupExe).Length -le 0) {
               throw "Expected non-empty installer at $setupExe"
             }
 
-            $stage = "dist\windows\portable-stage-$tier"
-            $zipPath = "dist\windows\tiger-mixed-ime-$env:APP_VERSION-x64-$tier-portable.zip"
-            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Path "$stage\data" -Force | Out-Null
+            $portableStage = Join-Path $PWD "dist\windows\portable-stage-$tier"
+            $zipPath = Join-Path $winDistDir "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-portable.zip"
+            Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue
+            Copy-Item -LiteralPath $tierStage -Destination $portableStage -Recurse -Force
+            Set-Content -LiteralPath (Join-Path $portableStage "portable_mode") -Value "" -Encoding Ascii -NoNewline
+            Copy-Item "platform\wind\installer\windows\install.bat" "$portableStage\" -Force
+            Copy-Item "platform\wind\installer\windows\uninstall.bat" "$portableStage\" -Force
 
-            Copy-Item "target\release\tiger-mixed-ime-daemon.exe" "$stage\"
-            Copy-Item "platform\windows\target\release\tiger_tsf.dll" "$stage\"
-            Copy-Item "platform\windows\target\release\render-helper.exe" "$stage\"
-            Copy-Item "platform\windows\installer\install.bat" "$stage\"
-            Copy-Item "platform\windows\installer\uninstall.bat" "$stage\"
-            Copy-Item "data\*" "$stage\data\" -Recurse -Exclude "user_habits.db*","config.json","*.bin","*.tgrnn",".tiger-*"
-            Remove-Item "$stage\data\*.bin","$stage\data\*.tgrnn" -Force -ErrorAction SilentlyContinue
-            Copy-Item "$modelStage\*" "$stage\data\"
-
-            $zipBins = @(Get-ChildItem "$stage\data" -Filter "*.bin" -File)
-            $zipNns = @(Get-ChildItem "$stage\data" -Filter "*.tgrnn" -File)
+            $zipBins = @(Get-ChildItem "$portableStage\data" -Filter "*.bin" -File)
+            $zipNns = @(Get-ChildItem "$portableStage\data" -Filter "*.tgrnn" -File)
             if ($zipBins.Count -ne 1 -or $zipNns.Count -ne 1) {
-              throw "Expected strictly 1 .bin and 1 .tgrnn in $stage\data, got $($zipBins.Count) .bin and $($zipNns.Count) .tgrnn"
+              throw "Expected strictly 1 .bin and 1 .tgrnn in $portableStage\data, got $($zipBins.Count) .bin and $($zipNns.Count) .tgrnn"
             }
             if ($tier -eq "20l" -and $zipNns[0].Name -match "10l|12l") {
               throw "20l portable zip must never bundle 10l/12l neural model: $($zipNns[0].Name)"
@@ -386,20 +415,20 @@ jobs:
             }
 
             if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
-            Remove-Item -Recurse -Force $stage
-            Remove-Item -Recurse -Force $modelStage
+            Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+            Remove-Item -Recurse -Force $portableStage
+            Remove-Item -Recurse -Force $tierStage
           }
 
           Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
 
-          $files = Get-ChildItem "dist\windows" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $files = Get-ChildItem $winDistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($f.Name)"
           }
-          $lines | Set-Content -Path "dist\windows\SHA256SUMS.txt" -Encoding ascii
-          Get-Content "dist\windows\SHA256SUMS.txt"
+          $lines | Set-Content -Path (Join-Path $winDistDir "SHA256SUMS.txt") -Encoding ascii
+          Get-Content (Join-Path $winDistDir "SHA256SUMS.txt")
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v7
@@ -408,12 +437,14 @@ jobs:
           path: dist/windows/*
 
   build-android:
-    name: Build Android Signed APK
+    name: Build Android Wind APK
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      TIGER_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      TIGER_APP_VERSION_CODE: ${{ github.run_number }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -426,7 +457,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Android SDK Platform 35, Build-Tools 35.0.0 & NDK r27
+      - name: Install Android SDK Platform 37.0, Build-Tools 35.0.0 & NDK r27
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
@@ -435,7 +466,7 @@ jobs:
           fi
           yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMGR" --sdk_root="$SDK_ROOT" \
-            "platforms;android-35" \
+            "platforms;android-37.0" \
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -454,15 +485,42 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
+          workspaces: |
+            . -> target
+            platform/wind -> platform/wind/target
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v5
 
-      - name: Run Rust FFI & async callback tests
-        run: cargo test --release -p tiger-core -p tiger-ffi
+      - name: Configure optional Android release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASS:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASS:-}" ]; then
+            ks_path="${RUNNER_TEMP}/tiger-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks_path"
+            chmod 600 "$ks_path"
+            {
+              echo "TIGER_ANDROID_KEYSTORE=${ks_path}"
+              echo "TIGER_ANDROID_KEYSTORE_PASSWORD=${KEYSTORE_PASS}"
+              echo "TIGER_ANDROID_KEY_ALIAS=${KEY_ALIAS}"
+              echo "TIGER_ANDROID_KEY_PASSWORD=${KEY_PASS}"
+            } >> "$GITHUB_ENV"
+            echo "Configured Android release signing keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; falling back to repository debug keystore."
+          fi
 
-      - name: Build Android Release APKs & verify 16 KB page alignment
+      - name: Run tiger-core & Wind Android UniFFI tests
+        run: |
+          cargo test --release -p tiger-core
+          cargo test --manifest-path platform/wind/Cargo.toml --release -p wind-android
+
+      - name: Build Android Wind Release APKs & verify 16 KB page alignment
         env:
           INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
@@ -500,28 +558,46 @@ jobs:
               skip_ndk="0"
             fi
 
-            echo "==> Building Android APK tier=${tier} (abis=${abis}, skip_ndk=${skip_ndk})..."
+            echo "==> Building Android Wind APK tier=${tier} (abis=${abis}, skip_ndk=${skip_ndk})..."
             TIGER_ANDROID_ABIS="$abis" \
             TIGER_ANDROID_LITE=0 \
             TIGER_ANDROID_MODEL_TIER="$tier" \
             TIGER_ANDROID_SKIP_NDK="$skip_ndk" \
-              ./platform/android/scripts/build_apk.sh release
+              ./platform/wind/scripts/build_android.sh release
 
             APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${abi_tag}-${tier}.apk"
-            cp "platform/android/dist/tiger-mixed-ime-android-release.apk" "$APK_DEST"
+            cp "platform/wind/wind_android/dist/tiger-wind-android-release.apk" "$APK_DEST"
 
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_DEST" | grep -E "libtiger_ffi|engine/|Verification"
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_DEST" | grep -E "libwind_android|engine/|Verification"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_DEST"
 
-            python3 - "$APK_DEST" "$tier" <<'PY'
+            python3 - "$APK_DEST" "$tier" "$abis" <<'PY'
           import os, sys, zipfile
 
-          apk_path, tier = sys.argv[1], sys.argv[2]
+          apk_path, tier, abis_csv = sys.argv[1], sys.argv[2], sys.argv[3]
+          expected_abis = {a.strip() for a in abis_csv.split(",") if a.strip()}
           with zipfile.ZipFile(apk_path, "r") as zf:
               names = zf.namelist()
+          assert "assets/engine/core.tigerdict" in names, "Missing assets/engine/core.tigerdict in APK"
+          assert "assets/engine/manifest.json" in names, "Missing assets/engine/manifest.json in APK"
+
+          apk_abis = {
+              parts[1]
+              for n in names
+              if n.startswith("lib/") and n.endswith(".so")
+              for parts in [n.split("/")]
+              if len(parts) >= 3
+          }
+          assert apk_abis == expected_abis, (
+              f"APK native ABIs {sorted(apk_abis)} do not match requested ABIs {sorted(expected_abis)}"
+          )
+          for abi in sorted(expected_abis):
+              expected_so = f"lib/{abi}/libwind_android.so"
+              assert expected_so in names, f"Missing {expected_so} in APK"
+
           bins = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".bin"))
           nns = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".tgrnn"))
-          print(f"[verify-apk] {os.path.basename(apk_path)} ({tier}): bins={bins}, nns={nns}")
+          print(f"[verify-apk] {os.path.basename(apk_path)} ({tier}): abis={sorted(apk_abis)}, bins={bins}, nns={nns}")
 
           if tier == "lite":
               assert len(bins) == 0 and len(nns) == 0, f"lite APK must have 0 models, got bins={bins} nns={nns}"
@@ -540,6 +616,10 @@ jobs:
 
           (cd dist/android && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/tiger-release.keystore"
+
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v7
         with:
@@ -547,14 +627,14 @@ jobs:
           path: dist/android/*
 
   build-macos:
-    name: Build macOS InputMethodKit App
+    name: Build macOS Wind InputMethodKit App
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: macos-latest
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       APP_BUILD_NUMBER: ${{ github.run_number }}
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -567,12 +647,20 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
+          workspaces: |
+            . -> target
+            platform/wind -> platform/wind/target
 
-      - name: Build base macOS .app bundle
+      - name: Test macOS Wind workspace & Swift WindInputKit
         run: |
           set -euo pipefail
-          TIGER_MACOS_INCLUDE_MODELS=0 ./platform/macos/Scripts/build_app.sh
+          cargo test --manifest-path platform/wind/Cargo.toml --release --workspace
+          swift test --package-path platform/wind/wind_macos
+
+      - name: Build base macOS TigerMixedIME.app bundle
+        run: |
+          set -euo pipefail
+          TIGER_MACOS_INCLUDE_MODELS=0 SIGN_IDENTITY="-" ./platform/wind/scripts/build_macos.sh
 
       - name: Download models & package macOS .app zips
         env:
@@ -639,11 +727,11 @@ jobs:
             return 1
           }
 
-          app_bundle="platform/macos/dist/tiger-mixed-ime.app"
+          app_bundle="platform/wind/dist/TigerMixedIME.app"
           app_data="${app_bundle}/Contents/Resources/data"
 
           for tier in "${tiers[@]}"; do
-            echo "==> Packaging macOS arm64 tier=${tier} ..."
+            echo "==> Packaging macOS arm64 Wind tier=${tier} ..."
             if [ "$tier" = "20l" ]; then
               fg_file="$(resolve_cached_model fivegram \
                 tiger-fivegram-tgrlm06-max.bin \
@@ -675,18 +763,36 @@ jobs:
             cp "$fg_file" "${app_data}/"
             cp "$nn_file" "${app_data}/"
 
-            codesign --force --deep --sign - "$app_bundle"
+            xattr -cr "$app_bundle" 2>/dev/null || true
+            codesign --force --sign - "$app_bundle/Contents/MacOS/tiger-wind-service"
+            codesign --force --sign - "$app_bundle"
             codesign --verify --deep --strict "$app_bundle"
+
+            zip_stage="$(mktemp -d)"
+            cp -R "$app_bundle" "${zip_stage}/TigerMixedIME.app"
+            cp "platform/wind/scripts/install_macos.sh" "${zip_stage}/install_macos.sh"
+            chmod +x "${zip_stage}/install_macos.sh"
 
             ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64-${tier}.zip"
             rm -f "$ZIP_PATH"
-            ditto -c -k --sequesterRsrc --keepParent "$app_bundle" "$ZIP_PATH"
+            ditto -c -k --sequesterRsrc "$zip_stage" "$ZIP_PATH"
+            rm -rf "$zip_stage"
 
             verify_dir="$(mktemp -d)"
             ditto -x -k "$ZIP_PATH" "$verify_dir"
-            codesign --verify --deep --strict "${verify_dir}/tiger-mixed-ime.app"
+            codesign --verify --deep --strict "${verify_dir}/TigerMixedIME.app"
+            if [ ! -x "${verify_dir}/install_macos.sh" ]; then
+              echo "ERROR: Missing executable install_macos.sh in ${ZIP_PATH}" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
 
-            verify_data="${verify_dir}/tiger-mixed-ime.app/Contents/Resources/data"
+            verify_data="${verify_dir}/TigerMixedIME.app/Contents/Resources/data"
+            if [ ! -s "${verify_data}/core.tigerdict" ]; then
+              echo "ERROR: Missing core.tigerdict in ${ZIP_PATH}" >&2
+              rm -rf "$verify_dir"
+              exit 1
+            fi
             bin_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')"
             nn_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.tgrnn' | wc -l | tr -d ' ')"
             if [ "$bin_count" -ne 1 ] || [ "$nn_count" -ne 1 ]; then
@@ -850,34 +956,33 @@ jobs:
             echo "- **\`20l\` — Max Accuracy (\`TGRLM06-Max\` + \`TGRNN03-20L\`, \`172.0 MiB\` models)**: \`tiger-fivegram-tgrlm06-max.bin\` (\`26.88 MiB\`) + \`tiger-qwen3-tgrnn03-20l.tgrnn\` (\`145.10 MiB\`) — recommended for desktop & flagship devices."
             echo "- **\`10l\` — Compact (\`TGRLM06-Max\` / \`21m\` + \`TGRNN03-10L\`, \`49.5 MiB\` desktop / \`44.2 MiB\` Android)**: \`tiger-fivegram-tgrlm06-max.bin\` (\`tiger-fivegram-tgrlm06-21m.bin\` on Android) + \`tiger-qwen3-tgrnn03-10l.tgrnn\` (\`22.66 MiB\`) — compact footprint & fast commit latency."
             echo ""
-            echo "### Windows (x64)"
+            echo "### Windows (x64, Wind Frontend)"
             list_matches "dist/release/*-x64-20l-setup.exe" "Installer (\`20l\` Max Accuracy)"
             list_matches "dist/release/*-x64-20l-portable.zip" "Portable zip (\`20l\` Max Accuracy)"
             list_matches "dist/release/*-x64-10l-setup.exe" "Installer (\`10l\` Compact)"
             list_matches "dist/release/*-x64-10l-portable.zip" "Portable zip (\`10l\` Compact)"
             echo ""
-            echo "1. Download and run your chosen \`*-setup.exe\` (or extract \`*-portable.zip\` and run \`install.bat\` as Administrator). Upgrading between \`20l\` and \`10l\` via the installer automatically replaces the bundled models."
-            echo "2. Press \`Win + Space\` and select **tiger-mixed-ime**."
-            echo "3. Open \`http://127.0.0.1:4399\` to configure preferences, domain packs, and personal habits."
-            echo "4. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`%LOCALAPPDATA%\\tiger-mixed-ime\\models\\\` and restart \`tiger-mixed-ime-daemon.exe\`."
+            echo "1. Download and run your chosen \`*-setup.exe\` (or extract \`*-portable.zip\` and run \`install.bat\` as Administrator; run \`uninstall.bat\` as Administrator before deleting a portable folder). Upgrading between \`20l\` and \`10l\` via the installer automatically replaces the bundled models. Requires an x64 CPU with AVX2."
+            echo "2. Press \`Win + Space\` and select **虎码整句输入法**."
+            echo "3. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`%LOCALAPPDATA%\\TigerMixedIME\\user\\models\\\` (or \`<portable_dir>\\user\\models\\\` in portable mode) and restart \`tiger-wind-service.exe\`."
             echo ""
-            echo "### Android (Android 8.0+)"
-            list_matches "dist/release/*-android-*-20l.apk" "Signed APK (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-android-*-10l.apk" "Signed APK (\`10l\` Compact)"
-            list_matches "dist/release/*-android-*-lite.apk" "Signed APK (\`lite\` 3-gram only)"
+            echo "### Android (Android 8.0+, Wind Frontend)"
+            list_matches "dist/release/*-android-*-20l.apk" "APK (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-android-*-10l.apk" "APK (\`10l\` Compact)"
+            list_matches "dist/release/*-android-*-lite.apk" "APK (\`lite\` 3-gram only)"
             echo ""
             echo "1. Download and sideload your chosen APK (100% offline, zero network permissions)."
-            echo "2. Open **虎码混输** to activate and select the input method."
+            echo "2. Open **虎码整句输入法** to activate and select the input method."
             echo ""
-            echo "### macOS (Apple Silicon, macOS 14+)"
-            list_matches "dist/release/*-macos-*-20l.zip" "App bundle (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-macos-*-10l.zip" "App bundle (\`10l\` Compact)"
+            echo "### macOS (Apple Silicon, macOS 12+, Wind Frontend)"
+            list_matches "dist/release/*-macos-*-20l.zip" "App bundle + installer (\`20l\` Max Accuracy)"
+            list_matches "dist/release/*-macos-*-10l.zip" "App bundle + installer (\`10l\` Compact)"
             echo ""
-            echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then replace any previous install cleanly before copying:"
-            echo "   \`rm -rf ~/Library/Input\\ Methods/tiger-mixed-ime.app && cp -R tiger-mixed-ime.app ~/Library/Input\\ Methods/\`"
-            echo "2. Remove the Gatekeeper quarantine attribute (ad-hoc signed build): \`xattr -dr com.apple.quarantine ~/Library/Input\\ Methods/tiger-mixed-ime.app\`"
-            echo "3. Log out and log back in, then open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **tiger-mixed-ime**."
-            echo "4. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/tiger-mixed-ime/models/\` and run \`killall tiger-mixed-ime\` to reload."
+            echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then run \`./install_macos.sh\` (installs \`~/Library/Input Methods/TigerMixedIME.app\`, strips Gatekeeper quarantine, configures the \`tiger-wind-service\` LaunchAgent, and registers the input source; run \`./install_macos.sh --uninstall\` to remove)."
+            echo "2. Open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **虎码整句输入法**."
+            echo "3. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/TigerMixedIME/user/models/\` and reload via \`launchctl kickstart -k gui/\$(id -u)/dev.tigerime.wind.service\`."
+            echo ""
+            echo "> **Upgrading from pre-Wind releases:** Uninstall the legacy frontend first to avoid duplicate entries in your OS input switcher. On macOS, \`install_macos.sh\` migrates \`user_habits.db\` automatically; on Windows, copy \`%LOCALAPPDATA%\\tiger-mixed-ime\\user_habits.db\` into \`%LOCALAPPDATA%\\TigerMixedIME\\user\\\` if you want to keep prior habits."
             echo ""
             echo "### Checksums"
             echo "Verify downloads against \`SHA256SUMS.txt\`."

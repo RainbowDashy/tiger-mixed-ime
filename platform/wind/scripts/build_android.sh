@@ -90,6 +90,24 @@ else
     build --release --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
 fi
 
+# Remove stale ABI directories not in TIGER_ANDROID_ABIS so AGP only packages requested ABIs.
+for abi_dir in "$JNI_LIBS_DIR"/*; do
+  [ -d "$abi_dir" ] || continue
+  abi_name="$(basename "$abi_dir")"
+  keep_abi=0
+  for abi in "${ABI_LIST[@]}"; do
+    trimmed="$(echo "$abi" | xargs)"
+    if [ "$trimmed" = "$abi_name" ]; then
+      keep_abi=1
+      break
+    fi
+  done
+  if [ "$keep_abi" -eq 0 ]; then
+    echo "[wind-android] Pruning stale ABI dir: $abi_dir"
+    rm -rf "$abi_dir"
+  fi
+done
+
 # ── 2. Build host wind-android + uniffi-bindgen and generate fresh Kotlin bindings ──
 
 echo "[wind-android] Generating UniFFI Kotlin bindings..."
@@ -313,6 +331,7 @@ ensure_compile_sdk_37
 
 chmod +x "$ANDROID_DIR/gradlew"
 cd "$ANDROID_DIR"
+rm -f "$ANDROID_DIR/app/build/outputs/apk/$MODE"/*.apk
 if [ "$MODE" = "debug" ]; then
   ./gradlew :app:assembleDebug --no-daemon
   APK_SRC="$(find "$ANDROID_DIR/app/build/outputs/apk/debug" -maxdepth 1 -name '*.apk' | head -n 1)"

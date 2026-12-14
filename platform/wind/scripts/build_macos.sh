@@ -36,6 +36,12 @@ cp "$SERVICE_BIN" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
 chmod +x "$APP_BUNDLE/Contents/MacOS/TigerMixedIME" "$APP_BUNDLE/Contents/MacOS/tiger-wind-service"
 
 cp "$RES_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "${APP_VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "${APP_BUILD_NUMBER:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_BUILD_NUMBER}" "$APP_BUNDLE/Contents/Info.plist"
+fi
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$RES_SRC/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$RES_SRC/menu_icon.pdf" "$APP_BUNDLE/Contents/Resources/menu_icon.pdf"
@@ -49,7 +55,7 @@ printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 # Bundle fresh core.tigerdict (compile from source TSVs when present so stale prebuilt caches
 # never ship) + companion TSVs + opt-in domain packs.
 DATA_DST="$APP_BUNDLE/Contents/Resources/data"
-if [[ -f "$REPO_DIR/data/tiger.tsv" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
+if [[ -f "$REPO_DIR/data/tigress.dict.yaml" || -f "$REPO_DIR/data/tiger.dict.yaml" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
   echo "    Compiling fresh core.tigerdict via tiger-cli dict-compile"
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --manifest-path "$REPO_DIR/Cargo.toml" --release -p tiger-cli -- \
@@ -86,36 +92,38 @@ copy_first_model() {
 }
 
 TIER="${TIGER_MACOS_MODEL_TIER:-10l}"
-if [[ "$TIER" == "20l" ]]; then
-  copy_first_model fivegram \
-    "tiger-fivegram-tgrlm06-max.bin" \
-    "tiger-fivegram-trie98m.bin" \
-    "tiger-fivegram-trie48m.bin" \
-    "tiger-fivegram-tgrlm06-25m.bin" \
-    "tiger-fivegram-tgrlm06-21m.bin" \
-    "tiger-fivegram-trie25m.bin" \
-    "sentence-fivegram-mobile.bin"
-  copy_first_model neural \
-    "tiger-qwen3-tgrnn03-20l.tgrnn" \
-    "tiger-qwen3-tgrnn03-12l.tgrnn" \
-    "tiger-qwen3-tgrnn03-10l.tgrnn" \
-    "tiger-qwen-bpe-8l-v3.tgrnn" \
-    "tiger-micro-6l.tgrnn"
-else
-  copy_first_model fivegram \
-    "tiger-fivegram-tgrlm06-max.bin" \
-    "tiger-fivegram-tgrlm06-25m.bin" \
-    "tiger-fivegram-tgrlm06-21m.bin" \
-    "tiger-fivegram-trie25m.bin" \
-    "tiger-fivegram-trie48m.bin" \
-    "tiger-fivegram-trie98m.bin" \
-    "sentence-fivegram-mobile.bin"
-  copy_first_model neural \
-    "tiger-qwen3-tgrnn03-10l.tgrnn" \
-    "tiger-qwen3-tgrnn03-12l.tgrnn" \
-    "tiger-qwen3-tgrnn03-20l.tgrnn" \
-    "tiger-qwen-bpe-8l-v3.tgrnn" \
-    "tiger-micro-6l.tgrnn"
+if [[ "${TIGER_MACOS_INCLUDE_MODELS:-1}" == "1" ]]; then
+  if [[ "$TIER" == "20l" ]]; then
+    copy_first_model fivegram \
+      "tiger-fivegram-tgrlm06-max.bin" \
+      "tiger-fivegram-trie98m.bin" \
+      "tiger-fivegram-trie48m.bin" \
+      "tiger-fivegram-tgrlm06-25m.bin" \
+      "tiger-fivegram-tgrlm06-21m.bin" \
+      "tiger-fivegram-trie25m.bin" \
+      "sentence-fivegram-mobile.bin"
+    copy_first_model neural \
+      "tiger-qwen3-tgrnn03-20l.tgrnn" \
+      "tiger-qwen3-tgrnn03-12l.tgrnn" \
+      "tiger-qwen3-tgrnn03-10l.tgrnn" \
+      "tiger-qwen-bpe-8l-v3.tgrnn" \
+      "tiger-micro-6l.tgrnn"
+  else
+    copy_first_model fivegram \
+      "tiger-fivegram-tgrlm06-max.bin" \
+      "tiger-fivegram-tgrlm06-25m.bin" \
+      "tiger-fivegram-tgrlm06-21m.bin" \
+      "tiger-fivegram-trie25m.bin" \
+      "tiger-fivegram-trie48m.bin" \
+      "tiger-fivegram-trie98m.bin" \
+      "sentence-fivegram-mobile.bin"
+    copy_first_model neural \
+      "tiger-qwen3-tgrnn03-10l.tgrnn" \
+      "tiger-qwen3-tgrnn03-12l.tgrnn" \
+      "tiger-qwen3-tgrnn03-20l.tgrnn" \
+      "tiger-qwen-bpe-8l-v3.tgrnn" \
+      "tiger-micro-6l.tgrnn"
+  fi
 fi
 
 echo "==> [4/4] Code signing $APP_BUNDLE"

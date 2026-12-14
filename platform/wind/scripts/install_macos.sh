@@ -4,7 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WIND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 RES_SRC="$WIND_DIR/wind_macos/Sources/WindInputApp/Resources"
-APP_SRC="$WIND_DIR/dist/TigerMixedIME.app"
+if [[ -d "$SCRIPT_DIR/TigerMixedIME.app" ]]; then
+  APP_SRC="$SCRIPT_DIR/TigerMixedIME.app"
+else
+  APP_SRC="$WIND_DIR/dist/TigerMixedIME.app"
+fi
 APP_DST="$HOME/Library/Input Methods/TigerMixedIME.app"
 AGENT_LABEL="dev.tigerime.wind.service"
 AGENT_PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
@@ -46,7 +50,11 @@ sign_bundle() {
     codesign --force --sign - "$bundle"
   else
     codesign --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/tiger-wind-service"
-    codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$identity" "$bundle"
+    if [[ -f "$RES_SRC/WindInput.entitlements" ]]; then
+      codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$identity" "$bundle"
+    else
+      codesign --force --options runtime --sign "$identity" "$bundle"
+    fi
   fi
   codesign --verify --deep --strict "$bundle"
 }
@@ -71,15 +79,6 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   rm -f "$IME_AGENT_PLIST" "$AGENT_PLIST"
   pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
   pkill -x "tiger-wind-service" 2>/dev/null || true
-  # Preserve user-downloaded 5-gram / neural model files before removing the app bundle.
-  if [[ -d "$APP_DST/Contents/Resources/data" ]]; then
-    for f in "$APP_DST"/Contents/Resources/data/*.bin "$APP_DST"/Contents/Resources/data/*.tgrnn; do
-      if [[ -f "$f" ]]; then
-        mkdir -p "$USER_DIR/models"
-        cp -p "$f" "$USER_DIR/models/"
-      fi
-    done
-  fi
   rm -rf "$APP_DST"
   rm -f \
     "$APP_SUPPORT/bridge.sock" \
@@ -92,8 +91,13 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 if [[ ! -d "$APP_SRC" || ! -f "$APP_SRC/Contents/Resources/data/core.tigerdict" ]]; then
-  echo "Bundle or core.tigerdict missing at $APP_SRC — building first..."
-  "$SCRIPT_DIR/build_macos.sh"
+  if [[ -x "$SCRIPT_DIR/build_macos.sh" ]]; then
+    echo "Bundle or core.tigerdict missing at $APP_SRC — building first..."
+    "$SCRIPT_DIR/build_macos.sh"
+  else
+    echo "ERROR: TigerMixedIME.app (with core.tigerdict) not found at $APP_SRC." >&2
+    exit 1
+  fi
 fi
 
 echo "==> Stopping existing service & IME controller"
@@ -118,6 +122,11 @@ for legacy_user in \
   fi
 done
 
+APP_HAS_BIN=0
+APP_HAS_TGRNN=0
+compgen -G "$APP_SRC/Contents/Resources/data/*.bin" >/dev/null 2>&1 && APP_HAS_BIN=1
+compgen -G "$APP_SRC/Contents/Resources/data/*.tgrnn" >/dev/null 2>&1 && APP_HAS_TGRNN=1
+
 MODEL_TMP="$(mktemp -d)"
 trap 'rm -rf "$MODEL_TMP"' EXIT
 for model_src in \
@@ -126,17 +135,27 @@ for model_src in \
   "/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data" \
   "$HOME/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data"; do
   if [[ -d "$model_src" ]]; then
-    for f in "$model_src"/*.bin "$model_src"/*.tgrnn; do
-      if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" && ! -f "$APP_SRC/Contents/Resources/data/$(basename "$f")" ]]; then
-        cp -p "$f" "$MODEL_TMP/"
-      fi
-    done
+    if [[ "$APP_HAS_BIN" -eq 0 ]]; then
+      for f in "$model_src"/*.bin; do
+        if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" ]]; then
+          cp -p "$f" "$MODEL_TMP/"
+        fi
+      done
+    fi
+    if [[ "$APP_HAS_TGRNN" -eq 0 ]]; then
+      for f in "$model_src"/*.tgrnn; do
+        if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" ]]; then
+          cp -p "$f" "$MODEL_TMP/"
+        fi
+      done
+    fi
   fi
 done
 
 echo "==> Installing $APP_DST"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
+xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
 
 RESTORED_MODELS=0
 for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn; do
@@ -149,8 +168,8 @@ for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn; do
   fi
 done
 
-IDENTITY="$(pick_identity)"
 if [[ "$RESTORED_MODELS" -eq 1 ]]; then
+  IDENTITY="$(pick_identity)"
   echo "==> Re-signing $APP_DST after restoring model files"
   sign_bundle "$APP_DST" "$IDENTITY"
 fi
@@ -224,7 +243,7 @@ pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
 # ComponentInputModeDict; keep a single supervised controller alive (protected by flock in
 # main.swift). Use SuccessfulExit=false so clean exit(0) when imklaunchagent already owns
 # ime.lock never triggers a launchd 10-second respawn loop.
-if [[ "$IDENTITY" == "-" || -z "$IDENTITY" ]]; then
+if codesign -dv "$APP_DST" 2>&1 | grep -q '^Signature=adhoc'; then
   cat > "$IME_AGENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
