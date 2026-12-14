@@ -110,8 +110,7 @@ class CandidateMenuPopup(private val anchor: View) {
             sec.lines.forEachIndexed { i, line ->
                 body.addView(
                     TextView(anchor.context).apply {
-                        // 拆字段的字根是私用区字符，只给它们套字根字体，其余照常
-                        text = ZiGenFont.apply(context, if (head != null && sec.inline && i == 0) "$head：$line" else line)
+                        text = if (head != null && sec.inline && i == 0) "$head：$line" else line
                         textSize = 15f
                         setTextColor(p.popupText)
                         setTextIsSelectable(false)

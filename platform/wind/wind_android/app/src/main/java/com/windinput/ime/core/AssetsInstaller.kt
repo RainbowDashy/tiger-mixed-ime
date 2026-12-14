@@ -27,20 +27,21 @@ class AssetsInstaller(private val context: Context, private val dirs: DataDirs) 
         const val ASSET_DATA_ROOT = "data"
         const val ASSET_ENGINE_ROOT = "engine"
         const val VERSION_MARKER = ".installed_version"
+        val INSTALL_LOCK = Any()
     }
 
-    fun installIfNeeded(): Boolean {
+    fun installIfNeeded(): Boolean = synchronized(INSTALL_LOCK) {
         val current = currentVersion()
         val marker = File(dirs.dataDir, VERSION_MARKER)
         val engineMarker = File(dirs.engineDir, VERSION_MARKER)
-        if (marker.isFile && marker.readText().trim() == current &&
-            engineMarker.isFile && engineMarker.readText().trim() == current
-        ) {
+        val hasEngineAssets = !context.assets.list(ASSET_ENGINE_ROOT).isNullOrEmpty()
+        val engineReady = !hasEngineAssets || (engineMarker.isFile && engineMarker.readText().trim() == current)
+        if (marker.isFile && marker.readText().trim() == current && engineReady) {
             return false
         }
         dirs.ensureCreated()
         copyAssetDir(ASSET_DATA_ROOT, dirs.dataDir)
-        if (!context.assets.list(ASSET_ENGINE_ROOT).isNullOrEmpty()) {
+        if (hasEngineAssets) {
             // Remove stale model binaries from older tiers before staging fresh ones.
             dirs.engineDir.listFiles()?.forEach { f ->
                 if (f.isFile && (f.name.endsWith(".bin") || f.name.endsWith(".tgrnn"))) {
@@ -49,11 +50,11 @@ class AssetsInstaller(private val context: Context, private val dirs: DataDirs) 
             }
             File(dirs.engineDir, "packs").deleteRecursively()
             copyAssetDir(ASSET_ENGINE_ROOT, dirs.engineDir)
+            writeTextAtomically(engineMarker, current)
         }
-        marker.writeText(current)
-        engineMarker.writeText(current)
+        writeTextAtomically(marker, current)
         Log.i(TAG, "factory data & engine assets installed, version=$current")
-        return true
+        true
     }
 
     private fun currentVersion(): String {
@@ -77,18 +78,38 @@ class AssetsInstaller(private val context: Context, private val dirs: DataDirs) 
         return if (engineStamp.isNotEmpty()) "$pkgStamp:$engineStamp" else pkgStamp
     }
 
+    private fun writeTextAtomically(target: File, text: String) {
+        val parent = target.parentFile ?: throw IOException("missing parent for ${target.path}")
+        parent.mkdirs()
+        val tmp = File.createTempFile(".${target.name}.", ".tmp", parent)
+        try {
+            tmp.writeText(text)
+            if (!tmp.renameTo(target)) {
+                throw IOException("cannot replace ${target.path}")
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
     private fun copyAssetDir(assetPath: String, target: File) {
         val assets = context.assets
         val children = assets.list(assetPath).orEmpty()
         if (children.isEmpty()) {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, ".${target.name}.tmp")
-            assets.open(assetPath).use { input ->
-                tmp.outputStream().use { output -> input.copyTo(output) }
-            }
-            if (!tmp.renameTo(target)) {
+            val parent = target.parentFile ?: throw IOException("missing parent for ${target.path}")
+            parent.mkdirs()
+            val tmp = File.createTempFile(".${target.name}.", ".tmp", parent)
+            try {
+                assets.open(assetPath).use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!tmp.renameTo(target)) {
+                    throw IOException("cannot replace ${target.path}")
+                }
+            } catch (t: Throwable) {
                 tmp.delete()
-                throw IOException("cannot replace ${target.path}")
+                throw t
             }
             return
         }

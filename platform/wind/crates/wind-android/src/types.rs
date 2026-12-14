@@ -75,8 +75,10 @@ pub struct KeyResult {
 /// Candidate bar + preedit bar update frame pushed via [`UiEventListener::on_candidates`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CandidateUpdate {
+    /// Monotonic event sequence number allocated under `MobileState` lock.
+    pub seq: u64,
     pub preedit: String,
-    /// Byte offset inside `preedit` (always on a UTF-8 char boundary).
+    /// UTF-16 code-unit offset inside `preedit`.
     pub preedit_caret: u32,
     pub mode_label: String,
     pub composing: bool,
@@ -90,6 +92,8 @@ pub struct CandidateUpdate {
 /// Engine input mode truth pushed via [`UiEventListener::on_status`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct InputStatus {
+    /// Monotonic event sequence number allocated under `MobileState` lock.
+    pub seq: u64,
     pub chinese_mode: bool,
     pub latin_input: bool,
     pub icon_label: String,
@@ -168,7 +172,7 @@ pub struct LayoutInfo {
 #[uniffi::export(with_foreign)]
 pub trait UiEventListener: Send + Sync {
     fn on_candidates(&self, update: CandidateUpdate);
-    fn on_hide_candidates(&self);
+    fn on_hide_candidates(&self, seq: u64);
     fn on_status(&self, status: InputStatus);
     fn on_toast(&self, text: String);
 }

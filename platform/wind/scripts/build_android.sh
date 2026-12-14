@@ -64,13 +64,13 @@ for abi in "${ABI_LIST[@]}"; do
   fi
   case "$trimmed" in
     arm64-v8a)
-      export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
+      export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C target-feature=+dotprod -C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
       ;;
     armeabi-v7a)
       export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS:-}"
       ;;
     x86_64)
-      export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS:-}"
+      export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS:-}"
       ;;
     x86)
       export CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 ${CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS:-}"
@@ -94,10 +94,11 @@ fi
 
 echo "[wind-android] Generating UniFFI Kotlin bindings..."
 cargo build --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
+HOST_TARGET_DEBUG="${CARGO_TARGET_DIR:-$WIND_DIR/target}/debug"
 case "$(uname -s)" in
-  Darwin) HOST_LIB="$WIND_DIR/target/debug/libwind_android.dylib" ;;
-  Linux)  HOST_LIB="$WIND_DIR/target/debug/libwind_android.so" ;;
-  *)      HOST_LIB="$WIND_DIR/target/debug/wind_android.dll" ;;
+  Darwin) HOST_LIB="$HOST_TARGET_DEBUG/libwind_android.dylib" ;;
+  Linux)  HOST_LIB="$HOST_TARGET_DEBUG/libwind_android.so" ;;
+  *)      HOST_LIB="$HOST_TARGET_DEBUG/wind_android.dll" ;;
 esac
 cargo run --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --features cli --bin uniffi-bindgen -- \
   generate --library "$HOST_LIB" --language kotlin --out-dir "$KOTLIN_OUT_DIR"
@@ -282,7 +283,33 @@ with open(os.path.join(engine_dir, "manifest.json"), "w", encoding="utf-8") as o
 print(f"[wind-android] Wrote manifest.json ({len(files)} files, stamp={manifest['bundle_stamp']})")
 PY
 
-# ── 4. Assemble Android APK via Gradle wrapper ──
+# ── 4. Ensure Android SDK platform 37 (required by Miuix 0.9.3 AAR) & assemble APK ──
+
+ensure_compile_sdk_37() {
+  local sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  [ -n "$sdk_root" ] || return 0
+  if compgen -G "$sdk_root/platforms/android-37*" >/dev/null 2>&1; then
+    return 0
+  fi
+  local sdkmgr=""
+  if command -v sdkmanager >/dev/null 2>&1; then
+    sdkmgr="$(command -v sdkmanager)"
+  elif [ -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ]; then
+    sdkmgr="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+  elif [ -x "$sdk_root/tools/bin/sdkmanager" ]; then
+    sdkmgr="$sdk_root/tools/bin/sdkmanager"
+  else
+    sdkmgr="$(find "$sdk_root/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$sdkmgr" ]; then
+    echo "[wind-android] Installing missing platforms;android-37.0 (required by Miuix 0.9.3)..."
+    yes | "$sdkmgr" --sdk_root="$sdk_root" "platforms;android-37.0" >/dev/null || true
+  else
+    echo "[wind-android] WARNING: $sdk_root/platforms/android-37* missing and sdkmanager not found; install 'platforms;android-37.0' via Android Studio SDK Manager." >&2
+  fi
+}
+
+ensure_compile_sdk_37
 
 chmod +x "$ANDROID_DIR/gradlew"
 cd "$ANDROID_DIR"

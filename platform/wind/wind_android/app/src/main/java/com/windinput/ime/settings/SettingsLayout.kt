@@ -22,8 +22,8 @@ internal object SettingsLayout {
     const val START_TITLE = "开始使用"
 
     fun startSummary(setup: ImeSetup): String = when (setup) {
-        ImeSetup.ENABLE -> "下一步：启用清风输入法"
-        ImeSetup.SWITCH -> "下一步：切换到清风输入法"
+        ImeSetup.ENABLE -> "下一步：启用虎码整句输入法"
+        ImeSetup.SWITCH -> "下一步：切换到虎码整句输入法"
         ImeSetup.READY -> "已在使用 ✓ · 试一试"
     }
 

@@ -66,8 +66,8 @@ class SettingsLayoutTest {
     // 左栏那一行的摘要：没装好写下一步（强调色），装好了写在用
     @Test
     fun startSummaryFollowsSetup() {
-        assertEquals("下一步：启用清风输入法", SettingsLayout.startSummary(ImeSetup.ENABLE))
-        assertEquals("下一步：切换到清风输入法", SettingsLayout.startSummary(ImeSetup.SWITCH))
+        assertEquals("下一步：启用虎码整句输入法", SettingsLayout.startSummary(ImeSetup.ENABLE))
+        assertEquals("下一步：切换到虎码整句输入法", SettingsLayout.startSummary(ImeSetup.SWITCH))
         assertEquals("已在使用 ✓ · 试一试", SettingsLayout.startSummary(ImeSetup.READY))
         assertTrue(SettingsLayout.startHighlight(ImeSetup.ENABLE))
         assertTrue(SettingsLayout.startHighlight(ImeSetup.SWITCH))

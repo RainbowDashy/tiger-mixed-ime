@@ -35,7 +35,7 @@ class BackupRulesTest {
     @Test
     fun clipboardHistoryAndCachesAreExcluded() {
         val rules = excludes("backup_rules.xml")
-        for (must in listOf("file:clipboard.json", "file:data/", "file:rust/data/WindInput/cache/", "file:rust/data/WindInput/sync/", "file:transfer/")) {
+        for (must in listOf("file:clipboard.json", "file:data/", "file:rust/data/TigerMixedIME/cache/", "file:rust/data/TigerMixedIME/sync/", "file:transfer/")) {
             assertTrue("缺少排除项 $must", must in rules)
         }
     }
@@ -44,7 +44,7 @@ class BackupRulesTest {
     @Test
     fun engineStateIsExcluded() {
         val rules = excludes("backup_rules.xml")
-        for (must in listOf("file:rust/data/WindInput/state/", "external:userdata.redb.state/")) {
+        for (must in listOf("file:rust/data/TigerMixedIME/state/", "external:userdata.redb.state/")) {
             assertTrue("缺少排除项 $must", must in rules)
         }
     }

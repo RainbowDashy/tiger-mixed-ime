@@ -35,14 +35,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class DeferredSession(
     private val dataDir: File,
-    private val userRoot: File,
+    private val userRootProvider: () -> File?,
     private val localRoot: File,
     /**
      * 构造前的准备工作（出厂数据拷出），**同样在后台线程执行**。
-     *
-     * 别把它留在 `onCreate` 里：assets 有数 MB（五笔词库 5MB + 英文库 385KB），
-     * 逐文件流式拷贝在模拟器上要好几秒，而且版本锚点含 `lastUpdateTime`，
-     * 每次重装都会全量重拷——这是压垮输入分发超时的最后一根稻草。
      */
     private val prepareData: () -> Unit,
     /** 就绪后回调（主线程），供 UI 撤掉「准备中」提示 */
@@ -109,22 +105,29 @@ class DeferredSession(
         EngineCmd.TogglePunct, EngineCmd.ToggleWidth, EngineCmd.ToggleS2t -> false
     }
 
-    /** 启动后台构造（幂等） */
+    /** 启动后台构造（失败时重置标志，允许后续重试） */
     fun start() {
-        if (!started.compareAndSet(false, true)) return
+        if (delegate != null || !started.compareAndSet(false, true)) return
         Thread({
             val t0 = System.currentTimeMillis()
+            var prepared = true
             try {
                 prepareData()
             } catch (e: Throwable) {
-                Log.e(TAG, "出厂数据准备失败，引擎可能读不到方案", e)
+                prepared = false
+                Log.e(TAG, "出厂数据准备失败，等待下次重试", e)
+            }
+            if (!prepared) {
+                started.set(false)
+                return@Thread
             }
             val installed = System.currentTimeMillis() - t0
-            val session = RustSession.getOrCreate(dataDir, userRoot, localRoot)
+            val session = RustSession.getOrCreate(dataDir, userRootProvider(), localRoot)
             val cost = System.currentTimeMillis() - t0
             Log.i(TAG, "数据准备 ${installed}ms，核心构造 ${cost - installed}ms")
             if (session == null) {
-                Log.e(TAG, "核心构造失败（${cost}ms），保持直输")
+                Log.e(TAG, "核心构造失败（${cost}ms），重置状态以便下次重试")
+                started.set(false)
                 return@Thread
             }
             mainHandler.post {

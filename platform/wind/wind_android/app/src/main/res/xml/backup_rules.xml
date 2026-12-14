@@ -18,10 +18,10 @@
 <full-backup-content>
     <exclude domain="file" path="clipboard.json" />
     <exclude domain="file" path="data/" />
-    <exclude domain="file" path="rust/data/WindInput/cache/" />
-    <exclude domain="file" path="rust/data/WindInput/logs/" />
-    <exclude domain="file" path="rust/data/WindInput/sync/" />
-    <exclude domain="file" path="rust/data/WindInput/state/" />
+    <exclude domain="file" path="rust/data/TigerMixedIME/cache/" />
+    <exclude domain="file" path="rust/data/TigerMixedIME/logs/" />
+    <exclude domain="file" path="rust/data/TigerMixedIME/sync/" />
+    <exclude domain="file" path="rust/data/TigerMixedIME/state/" />
     <exclude domain="file" path="transfer/" />
     <exclude domain="external" path="userdata.redb.state/" />
     <exclude domain="sharedpref" path="ime_insets.xml" />

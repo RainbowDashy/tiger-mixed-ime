@@ -1455,9 +1455,7 @@ class KeyboardView(context: Context) : View(context) {
                     splitChar?.let { listener?.onKeyAction(KeyAction.Text(it), shifted = false) }
                     return
                 }
-                // 中文有编码、方案又没有分隔键（双拼、码表）：⇧ 没有用处，按下去只会把下一个字母
-                // 顶成大写直出、打断编码，所以忽略
-                if (composing && !englishMode) return
+                // 允许中文编码期间点按 / 锁定 ⇧ 输入大写字母，进入虎码内联 CapSpan（如 MyRpc / wfjgGitHub）。
                 val now = android.os.SystemClock.uptimeMillis()
                 autoShifted = false
                 when {

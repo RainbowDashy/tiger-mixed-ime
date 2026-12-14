@@ -23,9 +23,9 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
         const val MAX_TEXT_LEN = 100_000
     }
 
-    private val file = File(context.filesDir, "clipboard.json")
+    private val appContext = context.applicationContext ?: context
     private val clipboardManager =
-        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
     private val entries = ClipEntries()
     private val io = Executors.newSingleThreadExecutor { Thread(it, "clipboard-io") }
@@ -38,6 +38,25 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
     var onNewClip: ((String) -> Unit)? = null
 
     init {
+        if (DataDirs.isUserUnlocked(appContext)) {
+            scheduleLoadFromDisk()
+        }
+    }
+
+    /** Called after Direct Boot unlock (`ACTION_USER_UNLOCKED`) to mount CE `clipboard.json`. */
+    fun onUserUnlocked() {
+        if (!loaded && DataDirs.isUserUnlocked(appContext)) {
+            scheduleLoadFromDisk()
+        }
+    }
+
+    private fun ceFileOrNull(): File? {
+        if (!DataDirs.isUserUnlocked(appContext)) return null
+        return runCatching { File(appContext.filesDir, "clipboard.json") }.getOrNull()
+    }
+
+    private fun scheduleLoadFromDisk() {
+        if (io.isShutdown) return
         io.execute {
             val fromDisk = readFile()
             main.post { merge(fromDisk) }
@@ -108,6 +127,7 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
     }
 
     private fun writeFile(snapshot: List<ClipEntries.Entry>) {
+        val file = ceFileOrNull() ?: return
         try {
             val arr = JSONArray()
             for (e in snapshot) {
@@ -127,6 +147,7 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
     }
 
     private fun readFile(): List<ClipEntries.Entry> {
+        val file = ceFileOrNull() ?: return emptyList()
         if (!file.isFile) return emptyList()
         return try {
             val arr = JSONArray(file.readText())

@@ -654,7 +654,7 @@ internal interface UniffiCallbackInterfaceUiEventListenerMethod0 : com.sun.jna.C
     fun callback(`uniffiHandle`: Long,`update`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceUiEventListenerMethod1 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`seq`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceUiEventListenerMethod2 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`status`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
@@ -737,11 +737,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_config_defaults(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_config_get(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_config_registry(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_config_set(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_config_snapshot(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_current_status(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_dict_export(
     ): Int
@@ -759,6 +763,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_installed_schemas(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_is_fallback_engine(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_key_down(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_keypad_active(
@@ -766,6 +772,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_keypad_supported(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_leading_readings(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_mount_user_dir(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_note_passthrough_char(
     ): Int
@@ -922,11 +930,15 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_config_defaults(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_config_get(`ptr`: Long,`key`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_config_registry(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_config_set(`ptr`: Long,`key`: RustBuffer.ByValue,`value`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_wind_android_fn_method_windcore_config_snapshot(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_current_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_dict_export(`ptr`: Long,`schemaId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -944,6 +956,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_wind_android_fn_method_windcore_installed_schemas(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_is_fallback_engine(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_wind_android_fn_method_windcore_key_down(`ptr`: Long,`vk`: Int,`modifiers`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_keypad_active(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -952,6 +966,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_wind_android_fn_method_windcore_leading_readings(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_mount_user_dir(`ptr`: Long,`userRoot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_wind_android_fn_method_windcore_note_passthrough_char(`ptr`: Long,`ch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_wind_android_fn_method_windcore_phrase_add(`ptr`: Long,`code`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1058,7 +1074,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_wind_android_fn_method_uieventlistener_on_candidates(`ptr`: Long,`update`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_wind_android_fn_method_uieventlistener_on_hide_candidates(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_wind_android_fn_method_uieventlistener_on_hide_candidates(`ptr`: Long,`seq`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_wind_android_fn_method_uieventlistener_on_status(`ptr`: Long,`status`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1218,6 +1234,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_windcore_config_defaults() and 0xFFFF) != 62951) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_config_get() and 0xFFFF) != 61383) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_wind_android_checksum_method_windcore_config_registry() and 0xFFFF) != 53338) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1225,6 +1244,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_config_snapshot() and 0xFFFF) != 2855) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_current_status() and 0xFFFF) != 17816) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_dict_export() and 0xFFFF) != 63933) {
@@ -1251,6 +1273,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_windcore_installed_schemas() and 0xFFFF) != 15422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_is_fallback_engine() and 0xFFFF) != 9298) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_wind_android_checksum_method_windcore_key_down() and 0xFFFF) != 18351) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1261,6 +1286,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_leading_readings() and 0xFFFF) != 6707) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_mount_user_dir() and 0xFFFF) != 12587) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_note_passthrough_char() and 0xFFFF) != 43959) {
@@ -1413,7 +1441,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_uieventlistener_on_candidates() and 0xFFFF) != 47506) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_wind_android_checksum_method_uieventlistener_on_hide_candidates() and 0xFFFF) != 37781) {
+    if ((lib.uniffi_wind_android_checksum_method_uieventlistener_on_hide_candidates() and 0xFFFF) != 28514) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_uieventlistener_on_status() and 0xFFFF) != 53661) {
@@ -1938,7 +1966,7 @@ public interface UiEventListener {
     
     fun `onCandidates`(`update`: CandidateUpdate)
     
-    fun `onHideCandidates`()
+    fun `onHideCandidates`(`seq`: kotlin.ULong)
     
     fun `onStatus`(`status`: InputStatus)
     
@@ -2064,13 +2092,14 @@ open class UiEventListenerImpl: Disposable, AutoCloseable, UiEventListener
     
     
 
-    override fun `onHideCandidates`()
+    override fun `onHideCandidates`(`seq`: kotlin.ULong)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_wind_android_fn_method_uieventlistener_on_hide_candidates(
         it,
-        _status)
+        
+        FfiConverterULong.lower(`seq`),_status)
 }
     }
     
@@ -2133,10 +2162,11 @@ internal object uniffiCallbackInterfaceUiEventListener {
         }
     }
     internal object `onHideCandidates`: UniffiCallbackInterfaceUiEventListenerMethod1 {
-        override fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`seq`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeUiEventListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`onHideCandidates`(
+                    FfiConverterULong.lift(`seq`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -2355,11 +2385,15 @@ public interface WindCoreInterface {
     
     fun `configDefaults`(): kotlin.String
     
+    fun `configGet`(`key`: kotlin.String): kotlin.String?
+    
     fun `configRegistry`(): List<ConfigField>
     
     fun `configSet`(`key`: kotlin.String, `value`: ConfigValue)
     
     fun `configSnapshot`(): kotlin.String
+    
+    fun `currentStatus`(): InputStatus
     
     fun `dictExport`(`schemaId`: kotlin.String): kotlin.String
     
@@ -2377,6 +2411,8 @@ public interface WindCoreInterface {
     
     fun `installedSchemas`(): List<InstalledSchemaInfo>
     
+    fun `isFallbackEngine`(): kotlin.Boolean
+    
     fun `keyDown`(`vk`: kotlin.UInt, `modifiers`: kotlin.UInt): KeyResult
     
     fun `keypadActive`(): kotlin.Boolean
@@ -2384,6 +2420,8 @@ public interface WindCoreInterface {
     fun `keypadSupported`(`schemaId`: kotlin.String): kotlin.Boolean
     
     fun `leadingReadings`(): List<LeadingReadingInfo>
+    
+    fun `mountUserDir`(`userRoot`: kotlin.String)
     
     fun `notePassthroughChar`(`ch`: kotlin.String)
     
@@ -2745,6 +2783,20 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
     
 
+    override fun `configGet`(`key`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_config_get(
+        it,
+        
+        FfiConverterString.lower(`key`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `configRegistry`(): List<ConfigField> {
             return FfiConverterSequenceTypeConfigField.lift(
     callWithHandle {
@@ -2778,6 +2830,19 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_wind_android_fn_method_windcore_config_snapshot(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `currentStatus`(): InputStatus {
+            return FfiConverterTypeInputStatus.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_current_status(
         it,
         _status)
 }
@@ -2900,6 +2965,19 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
     
 
+    override fun `isFallbackEngine`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_is_fallback_engine(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
     override fun `keyDown`(`vk`: kotlin.UInt, `modifiers`: kotlin.UInt): KeyResult {
             return FfiConverterTypeKeyResult.lift(
     callWithHandle {
@@ -2953,6 +3031,20 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
     )
     }
+    
+
+    
+    @Throws(ConfigException::class)override fun `mountUserDir`(`userRoot`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(ConfigException) { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_mount_user_dir(
+        it,
+        
+        FfiConverterString.lower(`userRoot`),_status)
+}
+    }
+    
     
 
     override fun `notePassthroughChar`(`ch`: kotlin.String)
@@ -3787,10 +3879,15 @@ public object FfiConverterTypeCandidateTooltipInfo: FfiConverterRustBuffer<Candi
  * Candidate bar + preedit bar update frame pushed via [`UiEventListener::on_candidates`].
  */
 data class CandidateUpdate (
+    /**
+     * Monotonic event sequence number allocated under `MobileState` lock.
+     */
+    var `seq`: kotlin.ULong
+    , 
     var `preedit`: kotlin.String
     , 
     /**
-     * Byte offset inside `preedit` (always on a UTF-8 char boundary).
+     * UTF-16 code-unit offset inside `preedit`.
      */
     var `preeditCaret`: kotlin.UInt
     , 
@@ -3824,6 +3921,7 @@ data class CandidateUpdate (
 public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateUpdate> {
     override fun read(buf: ByteBuffer): CandidateUpdate {
         return CandidateUpdate(
+            FfiConverterULong.read(buf),
             FfiConverterString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterString.read(buf),
@@ -3836,6 +3934,7 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
     }
 
     override fun allocationSize(value: CandidateUpdate) = (
+            FfiConverterULong.allocationSize(value.`seq`) +
             FfiConverterString.allocationSize(value.`preedit`) +
             FfiConverterUInt.allocationSize(value.`preeditCaret`) +
             FfiConverterString.allocationSize(value.`modeLabel`) +
@@ -3847,6 +3946,7 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
     )
 
     override fun write(value: CandidateUpdate, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`seq`, buf)
             FfiConverterString.write(value.`preedit`, buf)
             FfiConverterUInt.write(value.`preeditCaret`, buf)
             FfiConverterString.write(value.`modeLabel`, buf)
@@ -4233,6 +4333,11 @@ public object FfiConverterTypeEmojiModuleInfo: FfiConverterRustBuffer<EmojiModul
  * Engine input mode truth pushed via [`UiEventListener::on_status`].
  */
 data class InputStatus (
+    /**
+     * Monotonic event sequence number allocated under `MobileState` lock.
+     */
+    var `seq`: kotlin.ULong
+    , 
     var `chineseMode`: kotlin.Boolean
     , 
     var `latinInput`: kotlin.Boolean
@@ -4262,6 +4367,7 @@ data class InputStatus (
 public object FfiConverterTypeInputStatus: FfiConverterRustBuffer<InputStatus> {
     override fun read(buf: ByteBuffer): InputStatus {
         return InputStatus(
+            FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
@@ -4273,6 +4379,7 @@ public object FfiConverterTypeInputStatus: FfiConverterRustBuffer<InputStatus> {
     }
 
     override fun allocationSize(value: InputStatus) = (
+            FfiConverterULong.allocationSize(value.`seq`) +
             FfiConverterBoolean.allocationSize(value.`chineseMode`) +
             FfiConverterBoolean.allocationSize(value.`latinInput`) +
             FfiConverterString.allocationSize(value.`iconLabel`) +
@@ -4283,6 +4390,7 @@ public object FfiConverterTypeInputStatus: FfiConverterRustBuffer<InputStatus> {
     )
 
     override fun write(value: InputStatus, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`seq`, buf)
             FfiConverterBoolean.write(value.`chineseMode`, buf)
             FfiConverterBoolean.write(value.`latinInput`, buf)
             FfiConverterString.write(value.`iconLabel`, buf)

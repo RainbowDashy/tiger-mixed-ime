@@ -69,9 +69,21 @@ private fun runReset(context: android.content.Context, tier: ResetTier, values: 
             if (n == 0) "键盘设置已是出厂值" else "已恢复 $n 项键盘设置，下次弹出键盘时生效"
         }
         ResetTier.ENGINE -> {
-            val n = SettingsReset.resetEngine((context.applicationContext as WindInputApp).dataDirs.engineConfigFile)
-            // 核心没起来也无妨：文件已改，下次构造时读到的就是出厂值
-            CoreAccess.obtainCore(context)?.runCommand(EngineCommand.ReloadConfig)
+            val dirs = (context.applicationContext as WindInputApp).dataDirs
+            val core = CoreAccess.obtainCore(context)
+            val n = if (core != null) {
+                val cur = runCatching { ConfigSnapshot.flatten(core.configSnapshot()) }.getOrDefault(emptyMap())
+                val def = runCatching { ConfigSnapshot.flatten(core.configDefaults()) }.getOrDefault(emptyMap())
+                val diffCount = def.count { (k, v) -> k in cur && cur[k] != v }
+                core.resetSchemaSettings("tiger")
+                val prefsReset = dirs.mobilePrefsFile.isFile && dirs.mobilePrefsFile.delete()
+                core.runCommand(EngineCommand.ReloadConfig)
+                if (diffCount > 0) diffCount else if (prefsReset) 1 else 0
+            } else {
+                var count = SettingsReset.resetEngine(dirs.engineConfigFile)
+                if (dirs.mobilePrefsFile.isFile && dirs.mobilePrefsFile.delete()) count++
+                count
+            }
             values.load()
             values.touch()
             if (n == 0) "输入设置已是出厂值" else "已恢复 $n 项输入设置"

@@ -39,7 +39,7 @@ sealed interface UiEvent {
      * @param preedit 编码区正文（五笔码/拼音串），编码栏显示它
      * @param modeLabel 模式短称（五/拼/英/符），编码栏左侧角标；空 = 不显示
      * @param page 当前页（1 起），[totalPages] ≤ 1 时不显示翻页指示
-     * @param preeditCaret 编码区插入符（[preedit] 内字节偏移）
+     * @param preeditCaret 编码区插入符（[preedit] 内 UTF-16 码元偏移）
      * @param composing 引擎缓冲里真有未上屏的编码（不是联想态）。联想态的 [preedit]
      *   非空（要显示「联想输入」标识），只看它会把联想当成打字中，故由核心直接给出
      * @param hasCandidates 当前页是否有候选；候选文本不在帧里，需要时经

@@ -67,7 +67,8 @@ internal fun DiagnosticsDialog(versionName: String, onDismiss: () -> Unit) {
                     title = "完整日志",
                     summary = "含输入内容，仅发给信任的人",
                     onClick = {
-                        val level = LogLevel.read(app.dataDirs.engineConfigFile, java.io.File(context.filesDir, "data"))
+                        val level = CoreAccess.obtainCore(context)?.configGet(LogLevel.KEY)
+                            ?: LogLevel.read(app.dataDirs.mobilePrefsFile, app.dataDirs.dataDir)
                         if (LogLevel.verbose(level)) confirmFull = true else needVerbose = true
                     },
                 )

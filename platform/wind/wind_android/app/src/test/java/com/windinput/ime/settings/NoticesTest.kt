@@ -20,33 +20,33 @@ class NoticesTest {
     }
 
     /**
-     * 随包数据都要有声明：assets/data 下的词库与数据目录在这里各对上一条。
-     * 往 assets 加了新数据却忘了写声明，这条会挂。
+     * 核心组件与随包数据都要有开源声明：tiger-mixed-ime (GPL-3.0)、WindInputAndroid (MPL-2.0)、
+     * 虎码码表/字根表、Qwen3 (Apache-2.0)、Emoji 与图标资产。
      */
     @Test
     fun bundledDataHasNotices() {
-        val names = notices.joinToString(" ") { it.name + it.usage }
-        // 列表而非 map：一份数据可以有几个来源，各要一条声明
-        val required = listOf(
-            "schemas/wubi86" to "rime-wubi86-jidian",
-            "schemas/wubi86/wubi86_chaizi.txt" to "wubi86_chaizi.txt",
-            "schemas/wubi86/HeiTiZiGen.ttf" to "HeiTiZiGen.ttf",
-            "schemas/pinyin" to "rime-frost",
-            "schemas/english" to "rime-frost",
-            "opencc" to "OpenCC",
+        val names = notices.joinToString(" ") { it.name + " " + it.usage }
+        val requiredAssets = listOf(
             "emoji" to "rime-emoji",
-            "pinyin_map.txt" to "pinyin-data",
-            "charsets/common_han.yaml" to "通用规范汉字表",
-            "charsets/emoji.yaml" to "Unicode emoji-data",
-            "assoc/assoc_bigram.txt" to "rime-octagram-data",
-            "assoc/assoc_bigram.txt" to "中文维基百科",
-            "schemas/pinyin/grammar/wanxiang-mini.gram" to "万象拼音语法模型（rime-wanxiang-data）",
+            "icons" to "Lucide",
         )
         val data = File("src/main/assets/data")
-        for ((path, notice) in required) {
+        for ((path, notice) in requiredAssets) {
             assertTrue("测试清单过期：$path 已不在 assets/data", File(data, path).exists())
             assertTrue("$path 缺少「$notice」的声明", notice in names)
         }
+        val requiredCore = listOf(
+            "tiger-mixed-ime",
+            "WindInputAndroid",
+            "tiger_roots.tsv",
+            "Qwen3",
+        )
+        for (item in requiredCore) {
+            assertTrue("notices.toml 缺少「$item」声明", item in names)
+        }
+        // MPL-2.0 §3.1-3.3 attribution check for WindInputAndroid
+        val windNotice = notices.firstOrNull { "WindInputAndroid" in it.name }
+        assertTrue("WindInputAndroid 声明必须标注 MPL-2.0", windNotice?.license == "MPL-2.0")
     }
 
     /**
@@ -66,7 +66,8 @@ class NoticesTest {
     @Test
     fun rustCrateListIsGenerated() {
         val lines = File(dir, "rust-crates.txt").readLines().filterNot { it.startsWith("#") || it.isBlank() }
-        assertTrue("Rust 依赖清单为空，跑 scripts/gen-rust-licenses.sh", lines.size > 20)
+        assertTrue("Rust 依赖清单为空", lines.size > 20)
         assertTrue("清单里不该有 wind-* 自家 crate", lines.none { it.startsWith("wind-") })
+        assertTrue("清单里不该有 tiger-* 自家 crate", lines.none { it.startsWith("tiger-") })
     }
 }

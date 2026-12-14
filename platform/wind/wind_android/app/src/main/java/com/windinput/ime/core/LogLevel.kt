@@ -29,12 +29,29 @@ object LogLevel {
     fun verbose(level: String): Boolean = level == "debug" || level == "trace"
 
     /**
-     * 读盘求当前级别。
-     * @param engineConfig 核心用户层 config.toml（用户目录根下）
-     * @param dataDir 出厂数据层（filesDir/data）
+     * 读盘求当前级别。支持 Tiger JSON（`mobile_engine_prefs.json`）与旧 TOML（`config.toml`）。
+     * @param engineConfig 核心用户层配置文件（null 或不存在时回退到出厂层）
+     * @param dataDir 出厂数据层（`dataDir`）
      */
-    fun read(engineConfig: File, dataDir: File): String = resolve(
-        UserConfig(engineConfig).readAll()[KEY] as? String,
-        UserConfig(File(dataDir, "config.toml")).readAll()[KEY] as? String,
-    )
+    fun read(engineConfig: File?, dataDir: File): String {
+        val user = engineConfig?.let(::readUserLevel)
+        val factory = UserConfig(File(dataDir, "config.toml")).readAll()[KEY] as? String
+        return resolve(user, factory)
+    }
+
+    private fun readUserLevel(file: File): String? {
+        if (!file.isFile) return null
+        if (file.name.endsWith(".json", ignoreCase = true)) {
+            return runCatching {
+                org.json.JSONObject(file.readText()).optString("log_level", "").takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+        val siblingPrefs = File(file.parentFile, "mobile_engine_prefs.json")
+        if (siblingPrefs.isFile) {
+            runCatching {
+                org.json.JSONObject(siblingPrefs.readText()).optString("log_level", "").takeIf { it.isNotEmpty() }
+            }.getOrNull()?.let { return it }
+        }
+        return runCatching { UserConfig(file).readAll()[KEY] as? String }.getOrNull()
+    }
 }

@@ -29,7 +29,7 @@ import java.util.zip.ZipOutputStream
  */
 object Diagnostics {
 
-    const val ISSUE_URL = "https://github.com/huanfeng/WindInputAndroid/issues/new"
+    const val ISSUE_URL = "https://github.com/RainbowDashy/tiger-mixed-ime/issues/new"
 
     /** 日志尾部取几行：够看清出错前后，又不至于贴进 issue 里一大屏 */
     const val LOG_LINES = 300
@@ -71,7 +71,7 @@ object Diagnostics {
 
     /** 压缩包里的 README：让收到包的人（和导出包的用户）知道里面是什么、怎么复现 */
     internal fun readme(versionName: String): String = """
-        清风输入法诊断包（版本 $versionName）
+        虎码整句输入法诊断包（版本 $versionName）
 
         反馈键盘显示问题（如下方空白）时的操作：
         1. 打开出问题的界面，让键盘弹出并停留约 2 秒；
@@ -89,7 +89,7 @@ object Diagnostics {
 
     /** 完整日志包的 README：说明含输入内容，以及怎么复现 */
     internal fun readmeFull(versionName: String): String = """
-        清风输入法完整日志包（版本 $versionName）
+        虎码整句输入法完整日志包（版本 $versionName）
 
         ⚠ 本包含调试级别日志，**包含你输入的文字**（上屏内容、自造词、逐键记录等）。
         只发给你信任的人；导出后建议在 设置 → 高级 → 调试 把日志级别改回「警告」。
@@ -186,7 +186,7 @@ object Diagnostics {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zip)
         val send = Intent(Intent.ACTION_SEND)
             .setType("application/zip")
-            .putExtra(Intent.EXTRA_SUBJECT, "清风输入法诊断包")
+            .putExtra(Intent.EXTRA_SUBJECT, "虎码整句输入法诊断包")
             .putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         context.startActivity(Intent.createChooser(send, "导出诊断包").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -200,7 +200,7 @@ object Diagnostics {
         ui: List<String> = emptyList(),
         extra: List<Pair<String, String>> = emptyList(),
     ): String = buildString {
-        append("清风输入法诊断信息\n")
+        append("虎码整句输入法诊断信息\n")
         for ((k, v) in header) append(k).append("：").append(v).append('\n')
         append("\n── 最近一次崩溃 ──\n")
         append(crash?.trimEnd() ?: "（无）").append('\n')
@@ -230,10 +230,11 @@ object Diagnostics {
                         .getInt(key, default)
                 }.getOrNull()
             },
-            "核心日志级别" to LogLevel.read(
-                (context.applicationContext as com.windinput.ime.WindInputApp).dataDirs.engineConfigFile,
-                File(context.filesDir, "data"),
-            ),
+            "核心日志级别" to (CoreAccess.obtainCore(context)?.configGet(LogLevel.KEY)
+                ?: LogLevel.read(
+                    (context.applicationContext as com.windinput.ime.WindInputApp).dataDirs.mobilePrefsFile,
+                    (context.applicationContext as com.windinput.ime.WindInputApp).dataDirs.dataDir,
+                )),
         )
         val logs = runCatching {
             val proc = ProcessBuilder(logcatCommand(Process.myPid())).redirectErrorStream(true).start()
