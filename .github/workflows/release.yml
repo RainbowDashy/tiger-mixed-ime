@@ -60,6 +60,8 @@ jobs:
   prepare:
     name: Check Commits & Resolve Version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       should_build: ${{ steps.meta.outputs.should_build }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
@@ -180,6 +182,34 @@ jobs:
             echo "android_lite=${android_lite}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Ensure target GitHub Release exists for direct asset uploads
+        if: steps.meta.outputs.should_build == 'true' && steps.meta.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          existing_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"${TAG_NAME}\") | .id" | head -n 1 || true)"
+          if [ -n "$existing_id" ]; then
+            echo "Target release '${TAG_NAME}' already exists (id=${existing_id}); build jobs will upload directly to it."
+          else
+            create_flags=(
+              --draft
+              --target "$COMMIT_SHA"
+              --title "tiger-mixed-ime ${APP_VERSION}"
+              --notes "Build in progress for \`${COMMIT_SHA}\`."
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_flags+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${create_flags[@]}"
+            echo "Created draft release '${TAG_NAME}' for direct asset uploads."
+          fi
+
       - name: Verify Linux Wind Fcitx5 core (CMake + CTest)
         if: steps.meta.outputs.should_build == 'true'
         run: |
@@ -194,6 +224,10 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
+    permissions:
+      contents: write
+    outputs:
+      checksums_b64: ${{ steps.package.outputs.checksums_b64 }}
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       # Statically link MSVC CRT so users do not need VC++ Redistributable installed,
@@ -244,6 +278,7 @@ jobs:
             -SkipPortable
 
       - name: Download models & package Windows x64 installers and portable zips
+        id: package
         env:
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
         shell: pwsh
@@ -436,18 +471,49 @@ jobs:
           }
           $lines | Set-Content -Path (Join-Path $winDistDir "SHA256SUMS.txt") -Encoding ascii
           Get-Content (Join-Path $winDistDir "SHA256SUMS.txt")
+          $checksumsText = ($lines -join "`n") + "`n"
+          $checksumsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($checksumsText))
+          "checksums_b64=$checksumsB64" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Upload Windows build artifacts
+      - name: Upload Windows deliverables to GitHub Release
+        if: needs.prepare.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $files = @(Get-ChildItem "dist\windows" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | Select-Object -ExpandProperty FullName)
+          if ($files.Count -eq 0) {
+            throw "No Windows deliverables found in dist\windows"
+          }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release upload $env:TAG_NAME @files --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            Write-Warning "gh release upload failed (attempt $attempt/3); retrying in 5s..."
+            Start-Sleep -Seconds 5
+          }
+
+      - name: Upload Windows build artifacts (artifacts-only)
+        if: needs.prepare.outputs.publish_release != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: tiger-mixed-ime-windows-x64-${{ needs.prepare.outputs.app_version }}
           path: dist/windows/*
+          retention-days: 3
+          compression-level: 0
 
   build-android:
     name: Build Android Wind APK
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      checksums_b64: ${{ steps.package.outputs.checksums_b64 }}
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       TIGER_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -528,6 +594,7 @@ jobs:
           cargo test --manifest-path platform/wind/Cargo.toml --release -p wind-android
 
       - name: Build Android Wind Release APKs & verify 16 KB page alignment
+        id: package
         env:
           INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
@@ -622,22 +689,55 @@ jobs:
           done
 
           (cd dist/android && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "checksums_b64=$(base64 -w 0 dist/android/SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/tiger-release.keystore"
 
-      - name: Upload Android APK artifact
+      - name: Upload Android APKs to GitHub Release
+        if: needs.prepare.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/android/*.apk)
+          shopt -u nullglob
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No Android APKs found in dist/android"
+            exit 1
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "::warning::gh release upload failed (attempt ${attempt}/3); retrying in 5s..."
+            sleep 5
+          done
+
+      - name: Upload Android APK artifact (artifacts-only)
+        if: needs.prepare.outputs.publish_release != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
           path: dist/android/*
+          retention-days: 3
+          compression-level: 0
 
   build-macos:
     name: Build macOS Wind InputMethodKit App
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: macos-latest
+    permissions:
+      contents: write
+    outputs:
+      checksums_b64: ${{ steps.package.outputs.checksums_b64 }}
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       APP_BUILD_NUMBER: ${{ github.run_number }}
@@ -671,6 +771,7 @@ jobs:
           TIGER_MACOS_INCLUDE_MODELS=0 SIGN_IDENTITY="-" ./platform/wind/scripts/build_macos.sh
 
       - name: Download models & package macOS .app zips
+        id: package
         env:
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
         run: |
@@ -838,12 +939,41 @@ jobs:
 
           rm -rf "$cache_dir"
           (cd dist/macos && shasum -a 256 *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "checksums_b64=$(base64 < dist/macos/SHA256SUMS.txt | tr -d '\n')" >> "$GITHUB_OUTPUT"
 
-      - name: Upload macOS build artifacts
+      - name: Upload macOS zips to GitHub Release
+        if: needs.prepare.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/macos/*.zip)
+          shopt -u nullglob
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No macOS zips found in dist/macos"
+            exit 1
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "::warning::gh release upload failed (attempt ${attempt}/3); retrying in 5s..."
+            sleep 5
+          done
+
+      - name: Upload macOS build artifacts (artifacts-only)
+        if: needs.prepare.outputs.publish_release != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: tiger-mixed-ime-macos-arm64-${{ needs.prepare.outputs.app_version }}
           path: dist/macos/*
+          retention-days: 3
+          compression-level: 0
 
   publish:
     name: Tag & Publish GitHub Release
@@ -873,28 +1003,34 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit_sha }}
           fetch-depth: 0
 
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: tiger-mixed-ime-windows-x64-${{ needs.prepare.outputs.app_version }}
-          path: dist/release
-
-      - name: Download Android artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: tiger-mixed-ime-android-${{ needs.prepare.outputs.app_version }}
-          path: dist/release
-
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: tiger-mixed-ime-macos-arm64-${{ needs.prepare.outputs.app_version }}
-          path: dist/release
-
-      - name: Verify deliverables & generate unified SHA256SUMS.txt
+      - name: Verify uploaded release assets & generate unified SHA256SUMS.txt
+        env:
+          WIN_CHECKSUMS_B64: ${{ needs.build-windows.outputs.checksums_b64 }}
+          ANDROID_CHECKSUMS_B64: ${{ needs.build-android.outputs.checksums_b64 }}
+          MACOS_CHECKSUMS_B64: ${{ needs.build-macos.outputs.checksums_b64 }}
         run: |
           set -euo pipefail
-          rm -f dist/release/SHA256SUMS*.txt
+          mkdir -p dist/release
+
+          {
+            printf '%s' "$WIN_CHECKSUMS_B64" | base64 --decode
+            printf '%s' "$ANDROID_CHECKSUMS_B64" | base64 --decode
+            printf '%s' "$MACOS_CHECKSUMS_B64" | base64 --decode
+          } | tr -d '\r' | grep -v '^[[:space:]]*$' | LC_ALL=C sort -k2,2 > dist/release/SHA256SUMS.txt
+
+          cat dist/release/SHA256SUMS.txt
+          awk '{print $2}' dist/release/SHA256SUMS.txt > dist/release/expected_assets.txt
+
+          has_match() {
+            local pattern="$1"
+            while IFS= read -r f; do
+              case "$f" in
+                $pattern) return 0 ;;
+              esac
+            done < dist/release/expected_assets.txt
+            echo "::error::Missing expected release deliverable matching '${pattern}'"
+            return 1
+          }
 
           case "${MODEL_TIERS:-both}" in
             20l) tiers=(20l) ;;
@@ -903,20 +1039,22 @@ jobs:
           esac
 
           for tier in "${tiers[@]}"; do
-            compgen -G "dist/release/*-x64-${tier}-setup.exe" >/dev/null
-            compgen -G "dist/release/*-x64-${tier}-portable.zip" >/dev/null
-            compgen -G "dist/release/*-macos-*-${tier}.zip" >/dev/null
-            compgen -G "dist/release/*-android-*-${tier}.apk" >/dev/null
+            has_match "*-x64-${tier}-setup.exe"
+            has_match "*-x64-${tier}-portable.zip"
+            has_match "*-macos-*-${tier}.zip"
+            has_match "*-android-*-${tier}.apk"
           done
           if [ "${ANDROID_LITE:-false}" = "true" ]; then
-            compgen -G "dist/release/*-android-*-lite.apk" >/dev/null
+            has_match "*-android-*-lite.apk"
           fi
 
-          (
-            cd dist/release
-            LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-          )
+          uploaded="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          while IFS= read -r expected; do
+            if ! printf '%s\n' "$uploaded" | grep -Fxq "$expected"; then
+              echo "::error::Expected asset '${expected}' was not found on GitHub Release '${TAG_NAME}'"
+              exit 1
+            fi
+          done < dist/release/expected_assets.txt
 
       - name: Update nightly Git tag
         if: env.UPDATE_NIGHTLY_TAG == 'true'
@@ -954,11 +1092,11 @@ jobs:
             local pattern="$1"
             local label="$2"
             local f
-            shopt -s nullglob
-            for f in $pattern; do
-              echo "- \`$(basename "$f")\` — ${label}"
-            done
-            shopt -u nullglob
+            while IFS= read -r f; do
+              case "$f" in
+                $pattern) echo "- \`${f}\` — ${label}" ;;
+              esac
+            done < dist/release/expected_assets.txt
           }
 
           {
@@ -979,26 +1117,26 @@ jobs:
             echo "- **\`10l\` — Compact (\`TGRLM06-Max\` / \`21m\` + \`TGRNN03-10L\`, \`49.5 MiB\` desktop / \`44.2 MiB\` Android)**: \`tiger-fivegram-tgrlm06-max.bin\` (\`tiger-fivegram-tgrlm06-21m.bin\` on Android) + \`tiger-qwen3-tgrnn03-10l.tgrnn\` (\`22.66 MiB\`) — compact footprint & fast commit latency."
             echo ""
             echo "### Windows (x64, Wind Frontend)"
-            list_matches "dist/release/*-x64-20l-setup.exe" "Installer (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-x64-20l-portable.zip" "Portable zip (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-x64-10l-setup.exe" "Installer (\`10l\` Compact)"
-            list_matches "dist/release/*-x64-10l-portable.zip" "Portable zip (\`10l\` Compact)"
+            list_matches "*-x64-20l-setup.exe" "Installer (\`20l\` Max Accuracy)"
+            list_matches "*-x64-20l-portable.zip" "Portable zip (\`20l\` Max Accuracy)"
+            list_matches "*-x64-10l-setup.exe" "Installer (\`10l\` Compact)"
+            list_matches "*-x64-10l-portable.zip" "Portable zip (\`10l\` Compact)"
             echo ""
             echo "1. Download and run your chosen \`*-setup.exe\` (or extract \`*-portable.zip\` and run \`install.bat\` as Administrator; run \`uninstall.bat\` as Administrator before deleting a portable folder). Upgrading between \`20l\` and \`10l\` via the installer automatically replaces the bundled models. Requires an x64 CPU with AVX2."
             echo "2. Press \`Win + Space\` and select **虎码整句输入法**."
             echo "3. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`%LOCALAPPDATA%\\TigerMixedIME\\user\\models\\\` (or \`<portable_dir>\\user\\models\\\` in portable mode) and restart \`tiger-wind-service.exe\`."
             echo ""
             echo "### Android (Android 8.0+, Wind Frontend)"
-            list_matches "dist/release/*-android-*-20l.apk" "APK (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-android-*-10l.apk" "APK (\`10l\` Compact)"
-            list_matches "dist/release/*-android-*-lite.apk" "APK (\`lite\` 3-gram only)"
+            list_matches "*-android-*-20l.apk" "APK (\`20l\` Max Accuracy)"
+            list_matches "*-android-*-10l.apk" "APK (\`10l\` Compact)"
+            list_matches "*-android-*-lite.apk" "APK (\`lite\` 3-gram only)"
             echo ""
             echo "1. Download and sideload your chosen APK (100% offline, zero network permissions)."
             echo "2. Open **虎码整句输入法** to activate and select the input method."
             echo ""
             echo "### macOS (Apple Silicon, macOS 13+, Wind Frontend)"
-            list_matches "dist/release/*-macos-*-20l.zip" "App bundle + installer (\`20l\` Max Accuracy)"
-            list_matches "dist/release/*-macos-*-10l.zip" "App bundle + installer (\`10l\` Compact)"
+            list_matches "*-macos-*-20l.zip" "App bundle + installer (\`20l\` Max Accuracy)"
+            list_matches "*-macos-*-10l.zip" "App bundle + installer (\`10l\` Compact)"
             echo ""
             echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then run \`./install_macos.sh\` (installs \`~/Library/Input Methods/TigerMixedIME.app\`, strips Gatekeeper quarantine, configures the \`tiger-wind-service\` LaunchAgent, and registers the input source; run \`./install_macos.sh --uninstall\` to remove)."
             echo "2. Open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **虎码整句输入法**."
@@ -1016,33 +1154,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist/release/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
-              --title "tiger-mixed-ime ${APP_VERSION}" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --prerelease="$IS_PRERELEASE" \
-              --draft=false
-          else
-            create_flags=(--verify-tag)
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              create_flags+=(--prerelease)
-            else
-              create_flags+=(--latest)
-            fi
-            gh release create "$TAG_NAME" dist/release/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "tiger-mixed-ime ${APP_VERSION}" \
-              --notes-file dist/RELEASE_NOTES.md \
-              "${create_flags[@]}"
+          gh release upload "$TAG_NAME" dist/release/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+
+          edit_flags=(
+            --repo "$GITHUB_REPOSITORY"
+            --verify-tag
+            --title "tiger-mixed-ime ${APP_VERSION}"
+            --notes-file dist/RELEASE_NOTES.md
+            --prerelease="$IS_PRERELEASE"
+            --draft=false
+          )
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            edit_flags+=(--latest)
           fi
+          gh release edit "$TAG_NAME" "${edit_flags[@]}"
 
           if [[ "$TAG_NAME" == nightly* ]]; then
             existing="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
             while IFS= read -r name; do
-              if [ -n "$name" ] && [ ! -f "dist/release/$name" ]; then
+              if [ -n "$name" ] && [ "$name" != "SHA256SUMS.txt" ] && ! grep -Fxq "$name" dist/release/expected_assets.txt; then
                 echo "Deleting stale nightly asset: $name"
                 gh release delete-asset "$TAG_NAME" "$name" --repo "$GITHUB_REPOSITORY" --yes
               fi
