@@ -174,6 +174,20 @@ pub fn tap_caps_lock() -> anyhow::Result<()> {
     tap_combo(&[], 0x14)
 }
 
+/// 查询当前系统 CapsLock 开关状态（Windows 上读 `GetKeyState(VK_CAPITAL) & 1`）。
+/// 非 Windows 平台返回 `None`，由按键事件里的 `TOGGLE_CAPSLOCK` 标志追踪。
+pub fn query_caps_lock_state() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+        Some(unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// 本进程低级钩子补发事件的 `dwExtraInfo` 标记：钩子见到它就放行、不改判定状态。
 pub const INJECT_MARK: usize = 0x5749_4E44;
 

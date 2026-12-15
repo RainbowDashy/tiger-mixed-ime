@@ -297,25 +297,12 @@ STDAPI CLangBarItemButton::OnMenuSelect(UINT wID)
     case MENU_ID_TOGGLE_MODE:
         command = "toggle_mode";
         break;
-    case MENU_ID_TOGGLE_WIDTH:
-        command = "toggle_width";
-        break;
-    case MENU_ID_TOGGLE_PUNCT:
-        command = "toggle_punct";
-        break;
     case MENU_ID_TOGGLE_TOOLBAR:
         command = "toggle_toolbar";
         break;
     case MENU_ID_OPEN_SETTINGS:
         command = "open_settings";
         break;
-    case MENU_ID_DICTIONARY:
-        command = "open_dictionary";
-        break;
-    case MENU_ID_ABOUT:
-        command = "show_about";
-        break;
-    // Note: MENU_ID_EXIT removed - IME exit is meaningless
     default:
         return E_INVALIDARG;
     }

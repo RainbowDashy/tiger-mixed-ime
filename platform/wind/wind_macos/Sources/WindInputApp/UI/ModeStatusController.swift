@@ -57,10 +57,11 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         return it
     }
 
-    /// 菜单栏紧凑标题: 模式字 + 标点字。
-    ///   中文: 方案标签 (拼/五/双/混; 空则 "中"); 英文: "英"。
-    ///   标点: 中文标点 "。" / 英文标点 "."。
+    /// 菜单栏紧凑标题: 模式字 + 标点字（大写锁定直接显示 "A"）。
     private func title(for p: ModeStatusPayload) -> String {
+        if p.modeLabel == "A" {
+            return "A"
+        }
         let mode = p.chineseMode ? (p.modeLabel.isEmpty ? "中" : p.modeLabel) : "英"
         let punct = p.chinesePunct ? "。" : "."
         return mode + punct
@@ -88,19 +89,13 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// 兜底只读菜单 (服务不可达时): 当前状态展示 (带勾选) + 设置入口。
+    /// 兜底只读菜单 (服务不可达时): 当前状态展示 (带勾选) + 数据目录入口。
     private func appendFallbackState(_ menu: NSMenu) {
         let p = latest ?? ModeStatusPayload(
             chineseMode: true, fullWidth: false, chinesePunct: true,
             capsLock: false, visible: true, effectiveMode: 0, modeLabel: "")
         addState(menu, "中文模式", on: p.chineseMode)
         addState(menu, "英文模式", on: !p.chineseMode)
-        menu.addItem(.separator())
-        addState(menu, "中文标点", on: p.chinesePunct)
-        addState(menu, "英文标点", on: !p.chinesePunct)
-        menu.addItem(.separator())
-        addState(menu, "全角", on: p.fullWidth)
-        addState(menu, "半角", on: !p.fullWidth)
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "打开数据目录…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
         settings.target = self

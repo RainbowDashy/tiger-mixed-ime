@@ -429,16 +429,11 @@ WindEngine::WindEngine(fcitx::Instance* instance) : instance_(instance)
     });
 #endif
 
-    settingsAction_.setShortText("清风输入法设置");
-    settingsAction_.setIcon("preferences-system");
-    settingsAction_.connect<fcitx::SimpleAction::Activated>(
-        [this](fcitx::InputContext*) { launchSettings({}); });
-    instance_->userInterfaceManager().registerAction("windinput-settings", &settingsAction_);
-    menuAction_.setShortText("清风输入法菜单");
+    menuAction_.setShortText("虎码输入法菜单");
     menuAction_.setIcon("application-menu");
     menuAction_.connect<fcitx::SimpleAction::Activated>(
         [this](fcitx::InputContext*) { openMainMenuAtPointer(); });
-    instance_->userInterfaceManager().registerAction("windinput-menu", &menuAction_);
+    instance_->userInterfaceManager().registerAction("tigerime-menu", &menuAction_);
 
     // Fcitx5 出厂 AltTriggerKeys=Shift_L：它在 InputMethod 阶段先于引擎处理按键，按下即把 Shift
     // 过滤掉、松开时切到组里第一个输入法——「Shift 切中英」永远到不了本引擎。用户不该为此去改
@@ -969,7 +964,6 @@ void WindEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEve
     }
     currentIC_ = ic->watch();
     // 状态区入口：InputMethod 组在切换输入法时由 Fcitx5 自己清空，每次激活挂一次。
-    ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, &settingsAction_);
     ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, &menuAction_);
     // 光标前字符的记账只对「这一个文本框里我们自己打出去的东西」有效，换焦点即作废。
     router_.reset();

@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(windows)]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -11,8 +14,8 @@ use tiger_core::AsyncEngineHost;
 use tiger_types::{InputMode, KeyAction as TigerKeyAction, SessionSnapshot};
 use tracing::{debug, info, warn};
 use wind_bridge::handler::{
-    CaretData, CommitRequestData, CommitResultData, FocusData, FocusLostReason,
-    KeyAction as BridgeKeyAction, KeyEventData, MessageHandler, ModeSwitchSource,
+    COMPOSITION_PLACEHOLDER, CaretData, CommitRequestData, CommitResultData, FocusData,
+    FocusLostReason, KeyAction as BridgeKeyAction, KeyEventData, MessageHandler, ModeSwitchSource,
     StatusUpdateData,
 };
 use wind_bridge::push::PushServer;
@@ -26,6 +29,9 @@ use wind_ipc::protocol::{
     CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_LSHIFT, MOD_RSHIFT, MOD_SHIFT,
     MOD_SHORTCUT, TOGGLE_CAPSLOCK, calc_key_hash, menu_pointer, menu_target,
 };
+#[cfg(windows)]
+use wind_keys::foreground::{FullscreenKind, foreground_fullscreen_kind};
+use wind_keys::key_inject::query_caps_lock_state;
 use wind_keys::keymap;
 #[cfg(any(windows, test))]
 use wind_ui::langbar_icon::{IconSpec, PunctBadge};
@@ -35,6 +41,8 @@ use wind_ui_types::menu::{
 };
 use wind_ui_types::styled::StyledText;
 use wind_ui_types::toast::{ToastKind, ToastPosition};
+#[cfg(any(windows, test))]
+use wind_ui_types::toolbar::ToolbarItem;
 use wind_ui_types::toolbar::ToolbarState;
 use wind_ui_types::{HOVER_PAGE_NEXT, HOVER_PAGE_PREV, UiCommand, UiEvent};
 
@@ -48,11 +56,23 @@ const MENU_ID_TOGGLE_VERTICAL: i32 = 1003;
 const MENU_ID_RELOAD_ENGINE: i32 = 1004;
 const MENU_ID_OPEN_DATA_DIR: i32 = 1005;
 const MENU_ID_RESTART: i32 = 1006;
+const MENU_ID_TOGGLE_TOOLBAR: i32 = 1007;
+const MENU_ID_TOGGLE_PREEDIT_BAR: i32 = 1008;
 const MENU_ID_THEME_BASE: i32 = 1100;
 const MENU_ID_PACK_BASE: i32 = 1200;
 
 const CUSTOM_SCHEMA_TOGGLE_VERTICAL: usize = 1;
+const CUSTOM_SCHEMA_TOGGLE_PREEDIT_BAR: usize = 2;
 const CUSTOM_SCHEMA_PACK_OFFSET: usize = 100;
+
+/// Floating toolbar layout restricted to controls actually implemented by `tiger-wind-service`.
+/// Excludes unimplemented WindInput slots (`Punct`, `FullWidth`, `T2s`, `SoftKeyboard`).
+#[cfg(any(windows, test))]
+const TIGER_TOOLBAR_ITEMS: [ToolbarItem; 3] = [
+    ToolbarItem::Mode,
+    ToolbarItem::S2t,
+    ToolbarItem::Settings,
+];
 
 const UI_PREFS_FILE: &str = "ui.json";
 
@@ -62,6 +82,17 @@ struct UiPrefs {
     theme: String,
     #[serde(default)]
     vertical_layout: bool,
+    /// Desktop floating toolbar visibility (Windows/Linux; hidden by default because the
+    /// taskbar / tray icon already shows input mode and opens the main menu).
+    #[serde(default)]
+    toolbar_visible: bool,
+    /// Persisted bottom-right anchor `(right, bottom)` after dragging the floating toolbar.
+    #[serde(default)]
+    toolbar_anchor: Option<(i32, i32)>,
+    /// Show segmented preedit / code bar inside the candidate window instead of relying
+    /// solely on host-owned inline composition.
+    #[serde(default)]
+    show_preedit_in_window: bool,
 }
 
 fn default_theme_name() -> String {
@@ -73,6 +104,9 @@ impl Default for UiPrefs {
         Self {
             theme: default_theme_name(),
             vertical_layout: false,
+            toolbar_visible: false,
+            toolbar_anchor: None,
+            show_preedit_in_window: false,
         }
     }
 }
@@ -148,6 +182,12 @@ struct CoordState {
     input_blocked: bool,
     caps_lock: bool,
     vertical_layout: bool,
+    toolbar_visible: bool,
+    toolbar_anchor: Option<(i32, i32)>,
+    show_preedit_in_window: bool,
+    host_inline_preedit: bool,
+    ime_active: bool,
+    candidates_flipped: bool,
     theme_name: String,
     persisted_theme: String,
     is_dark: bool,
@@ -167,7 +207,23 @@ struct CoordState {
     shift_interrupted: bool,
     menu_open: bool,
     menu_candidate_target: Option<usize>,
-    host_inline_preedit: bool,
+}
+
+impl CoordState {
+    fn to_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            theme: self.persisted_theme.clone(),
+            vertical_layout: self.vertical_layout,
+            toolbar_visible: self.toolbar_visible,
+            toolbar_anchor: self.toolbar_anchor,
+            show_preedit_in_window: self.show_preedit_in_window,
+        }
+    }
+
+    /// True when the candidate window (rather than host inline composition) owns the preedit text.
+    fn uses_window_preedit(&self) -> bool {
+        self.show_preedit_in_window || !self.host_inline_preedit
+    }
 }
 
 pub struct TigerCoordinator {
@@ -178,10 +234,23 @@ pub struct TigerCoordinator {
     theme_dirs: Vec<PathBuf>,
     restart_tx: Option<Sender<()>>,
     state: Mutex<CoordState>,
+    fullscreen_cached: Arc<AtomicBool>,
+    #[cfg(windows)]
+    fullscreen_wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
     #[cfg(windows)]
     icon_publisher: Mutex<Option<wind_ui::langbar_icon::LangBarIconPublisher>>,
     #[cfg(windows)]
     host_render: Mutex<Option<Arc<wind_bridge::host_render_windows::HostRenderManager>>>,
+}
+
+#[cfg(windows)]
+impl Drop for TigerCoordinator {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.fullscreen_wake;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1 = true; // shutdown
+        cvar.notify_all();
+    }
 }
 
 impl TigerCoordinator {
@@ -199,6 +268,9 @@ impl TigerCoordinator {
         let persisted_theme = prefs.theme.clone();
         let theme_name = theme_override.unwrap_or(prefs.theme);
         let vertical_layout = prefs.vertical_layout;
+        let toolbar_visible = prefs.toolbar_visible;
+        let toolbar_anchor = prefs.toolbar_anchor;
+        let show_preedit_in_window = prefs.show_preedit_in_window;
         let default_session = host.create_session_default();
         #[cfg(windows)]
         let icon_publisher = match wind_ui::langbar_icon::LangBarIconPublisher::new(
@@ -217,6 +289,10 @@ impl TigerCoordinator {
                 None
             }
         };
+        let initial_caps_lock = query_caps_lock_state().unwrap_or(false);
+        let fullscreen_cached = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let fullscreen_wake = Arc::new((Mutex::new((toolbar_visible, false)), Condvar::new()));
         let coord = Arc::new(Self {
             host,
             push_server,
@@ -227,8 +303,14 @@ impl TigerCoordinator {
             state: Mutex::new(CoordState {
                 chinese_mode: true,
                 input_blocked: false,
-                caps_lock: false,
+                caps_lock: initial_caps_lock,
                 vertical_layout,
+                toolbar_visible,
+                toolbar_anchor,
+                show_preedit_in_window,
+                host_inline_preedit: true,
+                ime_active: false,
+                candidates_flipped: false,
                 theme_name,
                 persisted_theme,
                 is_dark,
@@ -248,8 +330,10 @@ impl TigerCoordinator {
                 shift_interrupted: false,
                 menu_open: false,
                 menu_candidate_target: None,
-                host_inline_preedit: true,
             }),
+            fullscreen_cached,
+            #[cfg(windows)]
+            fullscreen_wake,
             #[cfg(windows)]
             icon_publisher: Mutex::new(icon_publisher),
             #[cfg(windows)]
@@ -266,18 +350,92 @@ impl TigerCoordinator {
                 }
             })));
 
+        #[cfg(windows)]
+        coord.spawn_fullscreen_watcher();
+
         coord.apply_current_theme();
+        #[cfg(any(windows, test))]
+        {
+            coord
+                .ui_tx
+                .send(UiCommand::SetToolbarLayout(TIGER_TOOLBAR_ITEMS.to_vec()));
+            if let Some((right, bottom)) = toolbar_anchor {
+                coord
+                    .ui_tx
+                    .send(UiCommand::SetToolbarAnchor { right, bottom });
+            }
+        }
         coord.ui_tx.send(UiCommand::SetCandidateLayout {
             vertical: vertical_layout,
             rotated: false,
             upright: false,
         });
+        coord.ui_tx.send(UiCommand::SetCandidateFlipWhenAbove(true));
+        coord.ui_tx.send(UiCommand::SetCandidateSwapWhenAbove(true));
         coord.ui_tx.send(UiCommand::SetPreeditEmbedded(false));
         {
             let st = coord.lock_state();
             coord.broadcast_state(&st);
         }
         coord
+    }
+
+    #[cfg(windows)]
+    fn spawn_fullscreen_watcher(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let wake = Arc::clone(&self.fullscreen_wake);
+        let _ = std::thread::Builder::new()
+            .name("tiger-fullscreen-watch".into())
+            .spawn(move || {
+                use std::time::Duration;
+                loop {
+                    let enabled = {
+                        let (lock, cvar) = &*wake;
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while !guard.0 && !guard.1 {
+                            let (g, _) = cvar
+                                .wait_timeout(guard, Duration::from_secs(2))
+                                .unwrap_or_else(|p| p.into_inner());
+                            guard = g;
+                            if weak.strong_count() == 0 {
+                                return;
+                            }
+                        }
+                        if guard.1 {
+                            return;
+                        }
+                        guard.0
+                    };
+                    let Some(coord) = weak.upgrade() else {
+                        return;
+                    };
+                    if enabled {
+                        let now_fs = foreground_fullscreen_kind() != FullscreenKind::None;
+                        let prev = coord.fullscreen_cached.swap(now_fs, Ordering::Relaxed);
+                        if prev != now_fs {
+                            let st = coord.lock_state();
+                            let status = coord.build_status(&st);
+                            let traditional = coord.host.default_config().traditional_output;
+                            coord.sync_toolbar_ui(&st, &status, traditional);
+                        }
+                    }
+                    drop(coord);
+                    let (lock, cvar) = &*wake;
+                    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.1 {
+                        return;
+                    }
+                    let _ = cvar.wait_timeout(guard, Duration::from_millis(500));
+                }
+            });
+    }
+
+    #[cfg(windows)]
+    fn notify_fullscreen_watcher(&self, toolbar_enabled: bool) {
+        let (lock, cvar) = &*self.fullscreen_wake;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = toolbar_enabled;
+        cvar.notify_one();
     }
 
     #[cfg(windows)]
@@ -439,6 +597,12 @@ impl TigerCoordinator {
                 ToolbarAction::OpenSettings => self.open_data_dir(),
                 _ => {}
             },
+            UiEvent::ToolbarMoved { right, bottom } => {
+                self.save_toolbar_anchor(right, bottom);
+            }
+            UiEvent::CandidateFlipped(flipped) => {
+                self.lock_state().candidates_flipped = flipped;
+            }
             UiEvent::RequestCandidateMenu { page_local, x, y } => {
                 self.open_candidate_context_menu(page_local, x, y);
             }
@@ -481,8 +645,12 @@ impl TigerCoordinator {
                             let _ = self.handle_toggle_mode();
                         }
                         MenuCmd::ToggleS2t => self.toggle_traditional(),
+                        MenuCmd::ToggleToolbar => self.toggle_toolbar_visible(),
                         MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_VERTICAL) => {
                             self.toggle_vertical_layout();
+                        }
+                        MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_PREEDIT_BAR) => {
+                            self.toggle_preedit_in_window();
                         }
                         MenuCmd::SchemaSelect(n) if n >= CUSTOM_SCHEMA_PACK_OFFSET => {
                             self.toggle_pack(n - CUSTOM_SCHEMA_PACK_OFFSET);
@@ -517,6 +685,21 @@ impl TigerCoordinator {
             st.menu_open = false;
             st.menu_candidate_target = None;
             self.ui_tx.send(UiCommand::HideMenu);
+        }
+    }
+
+    fn hide_candidates(&self, st: &mut CoordState) {
+        st.candidates_flipped = false;
+        self.ui_tx.send(UiCommand::HideCandidates);
+    }
+
+    fn host_composition_text(st: &CoordState, preedit: &str) -> (String, u32) {
+        if preedit.is_empty() {
+            (String::new(), 0)
+        } else if st.uses_window_preedit() {
+            (COMPOSITION_PLACEHOLDER.to_string(), 0)
+        } else {
+            (preedit.to_string(), preedit.encode_utf16().count() as u32)
         }
     }
 
@@ -559,7 +742,7 @@ impl TigerCoordinator {
             st.recent_commit_chars = 0;
             self.dismiss_menu_if_open(st);
             if st.last_snapshot.is_none() {
-                self.ui_tx.send(UiCommand::HideCandidates);
+                self.hide_candidates(st);
             }
         }
         sid
@@ -567,7 +750,11 @@ impl TigerCoordinator {
 
     fn build_status(&self, st: &CoordState) -> StatusUpdateData {
         let traditional = self.host.default_config().traditional_output;
-        let icon_label = if st.chinese_mode && !st.input_blocked {
+        let icon_label = if st.input_blocked {
+            "英".to_string()
+        } else if st.caps_lock {
+            "A".to_string()
+        } else if st.chinese_mode {
             if traditional {
                 "繁".to_string()
             } else {
@@ -579,8 +766,8 @@ impl TigerCoordinator {
         StatusUpdateData {
             chinese_mode: st.chinese_mode && !st.input_blocked,
             full_width: false,
-            chinese_punct: st.chinese_mode && !st.input_blocked,
-            toolbar_visible: true,
+            chinese_punct: st.chinese_mode && !st.input_blocked && !st.caps_lock,
+            toolbar_visible: st.toolbar_visible,
             caps_lock: st.caps_lock,
             soft_keyboard: false,
             soft_keyboard_keys: false,
@@ -600,6 +787,49 @@ impl TigerCoordinator {
                 keymap::VK_LSHIFT,
                 keymap::VK_RSHIFT,
             ],
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn floating_toolbar_should_show(
+        toolbar_visible: bool,
+        ime_active: bool,
+        fullscreen: bool,
+    ) -> bool {
+        toolbar_visible && ime_active && !fullscreen
+    }
+
+    fn sync_toolbar_ui(&self, st: &CoordState, status: &StatusUpdateData, traditional: bool) {
+        let toolbar_state = ToolbarState {
+            chinese_mode: status.chinese_mode,
+            icon_label: status.icon_label.clone(),
+            caps_lock: status.caps_lock,
+            full_width: status.full_width,
+            chinese_punct: status.chinese_punct,
+            s2t_enabled: traditional,
+            t2s_enabled: false,
+            s2t_shown: true,
+            soft_keyboard_on: false,
+            input_blocked: st.input_blocked,
+        };
+        #[cfg(target_os = "macos")]
+        {
+            // macOS renders no floating toolbar; `UpdateToolbar` updates the system menu-bar icon.
+            self.ui_tx.send(UiCommand::UpdateToolbar(toolbar_state));
+        }
+        #[cfg(windows)]
+        {
+            let fullscreen = self.fullscreen_cached.load(Ordering::Relaxed);
+            if Self::floating_toolbar_should_show(st.toolbar_visible, st.ime_active, fullscreen) {
+                self.ui_tx.send(UiCommand::UpdateToolbar(toolbar_state));
+            } else {
+                self.ui_tx.send(UiCommand::HideToolbar);
+            }
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            // Linux floating toolbar panel pointer IPC is not wired; avoid allocating toolbar SHM.
+            let _ = toolbar_state;
         }
     }
 
@@ -623,18 +853,7 @@ impl TigerCoordinator {
             &status.icon_label,
         );
         self.push_server.push_to_active(&frame);
-        self.ui_tx.send(UiCommand::UpdateToolbar(ToolbarState {
-            chinese_mode: status.chinese_mode,
-            icon_label: status.icon_label,
-            caps_lock: status.caps_lock,
-            full_width: status.full_width,
-            chinese_punct: status.chinese_punct,
-            s2t_enabled: traditional,
-            t2s_enabled: false,
-            s2t_shown: true,
-            soft_keyboard_on: false,
-            input_blocked: st.input_blocked,
-        }));
+        self.sync_toolbar_ui(st, &status, traditional);
     }
 
     fn has_preedit(snap: &Option<SessionSnapshot>) -> bool {
@@ -660,14 +879,7 @@ impl TigerCoordinator {
             InputMode::QuickSymbol => "符".to_string(),
             InputMode::VerbatimSpan => "英".to_string(),
             InputMode::CapSpan => "Aa".to_string(),
-            InputMode::DualTrack => {
-                if snap.config.traditional_output {
-                    "繁".to_string()
-                } else {
-                    "虎".to_string()
-                }
-            }
-            InputMode::Idle => String::new(),
+            InputMode::DualTrack | InputMode::Idle => String::new(),
         }
     }
 
@@ -699,12 +911,12 @@ impl TigerCoordinator {
     fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
             self.dismiss_menu_if_open(st);
-            self.ui_tx.send(UiCommand::HideCandidates);
+            self.hide_candidates(st);
             return;
         }
         let Some(snap) = st.last_snapshot.as_ref() else {
             self.dismiss_menu_if_open(st);
-            self.ui_tx.send(UiCommand::HideCandidates);
+            self.hide_candidates(st);
             return;
         };
         let preedit = Self::format_preedit(snap);
@@ -721,7 +933,7 @@ impl TigerCoordinator {
         self.ui_tx.send(UiCommand::UpdateCandidates {
             preedit,
             preedit_caret,
-            preedit_host_owned: st.host_inline_preedit,
+            preedit_host_owned: !st.uses_window_preedit(),
             composing: true,
             mode_label: Self::mode_label_for(snap),
             candidates: items,
@@ -783,7 +995,7 @@ impl TigerCoordinator {
             st.selected = 0;
         }
         st.last_snapshot = Some(refined);
-        if st.host_inline_preedit && old_preedit.as_deref() != Some(new_preedit.as_str()) {
+        if !st.uses_window_preedit() && old_preedit.as_deref() != Some(new_preedit.as_str()) {
             let caret_utf16 = new_preedit.encode_utf16().count() as u32;
             let frame = encode_update_composition(&new_preedit, caret_utf16);
             self.push_server.push_to_active(&frame);
@@ -891,14 +1103,15 @@ impl TigerCoordinator {
             let mut st = self.lock_state();
             st.theme_name = name.to_string();
             st.persisted_theme = name.to_string();
-            UiPrefs {
-                theme: st.persisted_theme.clone(),
-                vertical_layout: st.vertical_layout,
-            }
+            st.to_prefs()
         };
         save_ui_prefs(&self.user_dir, &prefs);
         self.apply_current_theme();
-        self.show_toast(&format!("已切换主题：{name}"), ToastKind::Info);
+        let display = BUILTIN_THEMES
+            .iter()
+            .find(|&&(id, _)| id == name)
+            .map_or(name, |&(_, label)| label);
+        self.show_toast(&format!("已切换主题：{display}"), ToastKind::Info);
     }
 
     fn toggle_traditional(&self) {
@@ -924,22 +1137,90 @@ impl TigerCoordinator {
         let (vertical, prefs) = {
             let mut st = self.lock_state();
             st.vertical_layout = !st.vertical_layout;
-            let prefs = UiPrefs {
-                theme: st.persisted_theme.clone(),
-                vertical_layout: st.vertical_layout,
-            };
-            (st.vertical_layout, prefs)
+            if !st.vertical_layout {
+                st.candidates_flipped = false;
+            }
+            let vertical = st.vertical_layout;
+            let prefs = st.to_prefs();
+            self.ui_tx.send(UiCommand::SetCandidateLayout {
+                vertical,
+                rotated: false,
+                upright: false,
+            });
+            if Self::has_preedit(&st.last_snapshot) {
+                self.emit_candidates_ui(&mut st);
+            }
+            (vertical, prefs)
         };
         save_ui_prefs(&self.user_dir, &prefs);
-        self.ui_tx.send(UiCommand::SetCandidateLayout {
-            vertical,
-            rotated: false,
-            upright: false,
-        });
         self.show_toast(
             if vertical { "候选窗：竖排" } else { "候选窗：横排" },
             ToastKind::Info,
         );
+    }
+
+    fn toggle_toolbar_visible(&self) {
+        let (visible, fullscreen, prefs) = {
+            let mut st = self.lock_state();
+            st.toolbar_visible = !st.toolbar_visible;
+            let visible = st.toolbar_visible;
+            if visible {
+                // Keep toolbar active after opting in from the taskbar menu so clicking
+                // buttons on it does not immediately hide it before the next focus event.
+                st.ime_active = true;
+            }
+            let prefs = st.to_prefs();
+            let fullscreen = self.fullscreen_cached.load(Ordering::Relaxed);
+            self.broadcast_state(&st);
+            (visible, fullscreen, prefs)
+        };
+        #[cfg(windows)]
+        self.notify_fullscreen_watcher(visible);
+        save_ui_prefs(&self.user_dir, &prefs);
+        let msg = if !visible {
+            "已隐藏悬浮工具栏"
+        } else if fullscreen {
+            "已开启悬浮工具栏，退出全屏后显示"
+        } else {
+            "已显示悬浮工具栏"
+        };
+        self.show_toast(msg, ToastKind::Info);
+    }
+
+    fn toggle_preedit_in_window(&self) {
+        let (show, prefs) = {
+            let mut st = self.lock_state();
+            st.show_preedit_in_window = !st.show_preedit_in_window;
+            let show = st.show_preedit_in_window;
+            let prefs = st.to_prefs();
+            if let Some(snap) = st.last_snapshot.clone()
+                && Self::has_preedit(&Some(snap.clone()))
+            {
+                let raw = Self::format_preedit(&snap);
+                let (comp_text, caret_utf16) = Self::host_composition_text(&st, &raw);
+                let frame = encode_update_composition(&comp_text, caret_utf16);
+                self.push_server.push_to_active(&frame);
+                self.emit_candidates_ui(&mut st);
+            }
+            (show, prefs)
+        };
+        save_ui_prefs(&self.user_dir, &prefs);
+        self.show_toast(
+            if show { "已显示编码栏" } else { "已隐藏编码栏" },
+            ToastKind::Info,
+        );
+    }
+
+    fn save_toolbar_anchor(&self, right: i32, bottom: i32) {
+        let prefs = {
+            let mut st = self.lock_state();
+            if st.toolbar_anchor == Some((right, bottom)) {
+                return;
+            }
+            st.toolbar_anchor = Some((right, bottom));
+            st.to_prefs()
+        };
+        save_ui_prefs(&self.user_dir, &prefs);
     }
 
     fn toggle_pack(&self, pack_index: usize) {
@@ -1007,7 +1288,7 @@ impl TigerCoordinator {
             st.recent_commit_chars = committed.chars().count();
         }
         self.dismiss_menu_if_open(st);
-        self.ui_tx.send(UiCommand::HideCandidates);
+        self.hide_candidates(st);
         committed
     }
 
@@ -1024,7 +1305,7 @@ impl TigerCoordinator {
             st.hover = -1;
             st.recent_commit_chars = 0;
             self.dismiss_menu_if_open(st);
-            self.ui_tx.send(UiCommand::HideCandidates);
+            self.hide_candidates(st);
         }
         self.broadcast_state(st);
     }
@@ -1033,6 +1314,9 @@ impl TigerCoordinator {
         let traditional = self.host.default_config().traditional_output;
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
+        let show_preedit_in_window = st.show_preedit_in_window;
+        #[cfg(windows)]
+        let toolbar_visible = st.toolbar_visible;
         let current_theme = st.theme_name.clone();
 
         let mut items = vec![
@@ -1058,8 +1342,21 @@ impl TigerCoordinator {
                 true,
                 vertical,
             ),
-            MenuItemSpec::separator(),
+            MenuItemSpec::leaf(
+                "显示编码栏",
+                MenuKind::Command(MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_PREEDIT_BAR)),
+                true,
+                show_preedit_in_window,
+            ),
         ];
+        #[cfg(windows)]
+        items.push(MenuItemSpec::leaf(
+            "显示悬浮工具栏",
+            MenuKind::Command(MenuCmd::ToggleToolbar),
+            true,
+            toolbar_visible,
+        ));
+        items.push(MenuItemSpec::separator());
 
         let theme_children = BUILTIN_THEMES
             .iter()
@@ -1160,12 +1457,26 @@ impl TigerCoordinator {
 }
 
 impl MessageHandler for TigerCoordinator {
+    fn preedit_uses_placeholder(&self) -> bool {
+        self.lock_state().uses_window_preedit()
+    }
+
     fn handle_key_event(&self, data: &KeyEventData) -> BridgeKeyAction {
         let mut st = self.lock_state();
 
+        let mut need_broadcast = false;
+        if !st.ime_active {
+            st.ime_active = true;
+            if st.toolbar_visible {
+                need_broadcast = true;
+            }
+        }
         let caps_now = (data.toggles & TOGGLE_CAPSLOCK) != 0;
         if st.caps_lock != caps_now {
             st.caps_lock = caps_now;
+            need_broadcast = true;
+        }
+        if need_broadcast {
             self.broadcast_state(&st);
         }
 
@@ -1244,6 +1555,12 @@ impl MessageHandler for TigerCoordinator {
         }
 
         let had_preedit = Self::has_preedit(&st.last_snapshot);
+        if caps_now && !had_preedit {
+            // Under CapsLock from Idle, pass keys straight through as uppercase English
+            // (matching Windows KeyEventSink.cpp and the "A" / "大写锁定" status indicator).
+            self.note_idle_passthrough(&mut st, data);
+            return BridgeKeyAction::PassThrough;
+        }
         let mode = st
             .last_snapshot
             .as_ref()
@@ -1293,7 +1610,14 @@ impl MessageHandler for TigerCoordinator {
                     BridgeKeyAction::ClearComposition
                 }
             }
-            MappedKey::MoveHighlight(delta) => {
+            MappedKey::MoveHighlight(raw_delta) => {
+                let delta = if st.candidates_flipped
+                    && matches!(data.key_code, keymap::VK_UP | keymap::VK_DOWN)
+                {
+                    -raw_delta
+                } else {
+                    raw_delta
+                };
                 let (count, cur_page) = st
                     .last_snapshot
                     .as_ref()
@@ -1350,8 +1674,12 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
-        let (status, _traditional, _input_blocked) = {
+        let (status, _traditional, _input_blocked, _toolbar_visible) = {
             let mut st = self.lock_state();
+            st.ime_active = true;
+            if let Some(caps) = query_caps_lock_state() {
+                st.caps_lock = caps;
+            }
             self.ensure_session_for_client(&mut st, data.client_token);
             let blocked = data.disabled || (data.input_scope_mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
             self.apply_input_block_state(&mut st, blocked);
@@ -1371,10 +1699,21 @@ impl MessageHandler for TigerCoordinator {
                 self.build_status(&st),
                 self.host.default_config().traditional_output,
                 st.input_blocked,
+                st.toolbar_visible,
             )
         };
         #[cfg(windows)]
-        self.push_activation_status_data(data.client_token, &status, _traditional, _input_blocked);
+        {
+            if _toolbar_visible {
+                self.notify_fullscreen_watcher(true);
+            }
+            self.push_activation_status_data(
+                data.client_token,
+                &status,
+                _traditional,
+                _input_blocked,
+            );
+        }
         Some(status)
     }
 
@@ -1396,6 +1735,7 @@ impl MessageHandler for TigerCoordinator {
         if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
             return;
         }
+        st.ime_active = false;
         let sid = st.active_session_id;
         let _ = self.host.reset_session(sid, false);
         st.last_snapshot = None;
@@ -1403,12 +1743,18 @@ impl MessageHandler for TigerCoordinator {
         st.hover = -1;
         st.recent_commit_chars = 0;
         self.dismiss_menu_if_open(&mut st);
-        self.ui_tx.send(UiCommand::HideCandidates);
+        self.hide_candidates(&mut st);
+        #[cfg(windows)]
+        self.ui_tx.send(UiCommand::HideToolbar);
     }
 
     fn handle_ime_activated(&self, client_token: u64) -> Option<StatusUpdateData> {
-        let (status, _traditional, _input_blocked) = {
+        let (status, _traditional, _input_blocked, _toolbar_visible) = {
             let mut st = self.lock_state();
+            st.ime_active = true;
+            if let Some(caps) = query_caps_lock_state() {
+                st.caps_lock = caps;
+            }
             self.ensure_session_for_client(&mut st, client_token);
             #[cfg(windows)]
             self.push_server.set_active_token(client_token);
@@ -1417,10 +1763,16 @@ impl MessageHandler for TigerCoordinator {
                 self.build_status(&st),
                 self.host.default_config().traditional_output,
                 st.input_blocked,
+                st.toolbar_visible,
             )
         };
         #[cfg(windows)]
-        self.push_activation_status_data(client_token, &status, _traditional, _input_blocked);
+        {
+            if _toolbar_visible {
+                self.notify_fullscreen_watcher(true);
+            }
+            self.push_activation_status_data(client_token, &status, _traditional, _input_blocked);
+        }
         Some(status)
     }
 
@@ -1429,6 +1781,7 @@ impl MessageHandler for TigerCoordinator {
         if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
             return;
         }
+        st.ime_active = false;
         let sid = st.active_session_id;
         let _ = self.host.reset_session(sid, false);
         st.last_snapshot = None;
@@ -1436,7 +1789,9 @@ impl MessageHandler for TigerCoordinator {
         st.hover = -1;
         st.recent_commit_chars = 0;
         self.dismiss_menu_if_open(&mut st);
-        self.ui_tx.send(UiCommand::HideCandidates);
+        self.hide_candidates(&mut st);
+        #[cfg(windows)]
+        self.ui_tx.send(UiCommand::HideToolbar);
     }
 
     fn handle_mode_notify(&self, _flags: u32) {}
@@ -1472,7 +1827,8 @@ impl MessageHandler for TigerCoordinator {
         match command {
             "toggle_mode" => return self.handle_toggle_mode().0,
             "toggle_s2t" => self.toggle_traditional(),
-            "settings" => self.open_data_dir(),
+            "toggle_toolbar" => self.toggle_toolbar_visible(),
+            "open_settings" | "settings" => self.open_data_dir(),
             "restart" => {
                 if let Some(tx) = &self.restart_tx {
                     let _ = tx.send(());
@@ -1492,7 +1848,7 @@ impl MessageHandler for TigerCoordinator {
         st.selected = 0;
         st.hover = -1;
         self.dismiss_menu_if_open(&mut st);
-        self.ui_tx.send(UiCommand::HideCandidates);
+        self.hide_candidates(&mut st);
     }
 
     fn handle_caret_update(&self, data: &CaretData) {
@@ -1558,16 +1914,12 @@ impl MessageHandler for TigerCoordinator {
         };
         let snap = self.host.process_key(sid, action, st.input_blocked)?;
         let committed = snap.committed.clone().unwrap_or_default();
-        let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
-        let new_comp = if has_new {
-            if st.host_inline_preedit {
-                Self::format_preedit(&snap)
-            } else {
-                self.composition_placeholder().to_string()
-            }
+        let raw_comp = if !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty() {
+            Self::format_preedit(&snap)
         } else {
             String::new()
         };
+        let (new_comp, _) = Self::host_composition_text(&st, &raw_comp);
         st.last_revision = snap.revision;
         st.last_snapshot = Some(snap);
         st.selected = 0;
@@ -1611,11 +1963,8 @@ impl MessageHandler for TigerCoordinator {
         let committed = snap.committed.clone().unwrap_or_default();
         let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
         let new_comp = has_new.then(|| {
-            if st.host_inline_preedit {
-                Self::format_preedit(&snap)
-            } else {
-                self.composition_placeholder().to_string()
-            }
+            let raw = Self::format_preedit(&snap);
+            Self::host_composition_text(&st, &raw).0
         });
         st.last_revision = snap.revision;
         st.last_snapshot = Some(snap);
@@ -1669,10 +2018,6 @@ impl MessageHandler for TigerCoordinator {
         self.emit_candidates_ui(&mut st);
     }
 
-    fn preedit_uses_placeholder(&self) -> bool {
-        !self.lock_state().host_inline_preedit
-    }
-
     fn handle_client_disconnected(&self) {
         let mut st = self.lock_state();
         st.host_inline_preedit = true;
@@ -1681,30 +2026,41 @@ impl MessageHandler for TigerCoordinator {
 
     fn handle_ext(&self, kind: &str, body: &[u8]) {
         match kind {
-            "host.display" => {
-                #[derive(Deserialize)]
-                struct HostDisplayReq {
-                    #[serde(default)]
-                    inline_preedit: Option<bool>,
-                }
-                if let Ok(req) = serde_json::from_slice::<HostDisplayReq>(body) {
-                    if let Some(inline_preedit) = req.inline_preedit {
-                        let mut st = self.lock_state();
-                        if st.host_inline_preedit != inline_preedit {
-                            st.host_inline_preedit = inline_preedit;
-                            if Self::has_preedit(&st.last_snapshot) {
-                                self.emit_candidates_ui(&mut st);
-                            }
-                        }
-                    }
-                }
-            }
             "host.surrounding_left" => {
                 if let Ok(text) = std::str::from_utf8(body) {
                     let mut st = self.lock_state();
                     if !st.input_blocked && !Self::has_preedit(&st.last_snapshot) {
                         st.recent_commit_chars = 0;
                         let _ = self.host.sync_context(st.active_session_id, text);
+                    }
+                }
+            }
+            "host.display" => {
+                #[derive(Deserialize)]
+                struct HostDisplayReq {
+                    #[serde(default)]
+                    inline_preedit: Option<bool>,
+                    #[serde(default)]
+                    work: Option<[i32; 4]>,
+                }
+                let Ok(req) = serde_json::from_slice::<HostDisplayReq>(body) else {
+                    return;
+                };
+                if let Some([left, top, right, bottom]) = req.work {
+                    self.ui_tx.send(UiCommand::SetWorkArea {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    });
+                }
+                if let Some(inline) = req.inline_preedit {
+                    let mut st = self.lock_state();
+                    if st.host_inline_preedit != inline {
+                        st.host_inline_preedit = inline;
+                        if Self::has_preedit(&st.last_snapshot) {
+                            self.emit_candidates_ui(&mut st);
+                        }
                     }
                 }
             }
@@ -1772,6 +2128,9 @@ impl MessageHandler for TigerCoordinator {
         let traditional = self.host.default_config().traditional_output;
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
+        let show_preedit_in_window = st.show_preedit_in_window;
+        #[cfg(windows)]
+        let toolbar_visible = st.toolbar_visible;
         let current_theme = st.theme_name.clone();
         drop(st);
 
@@ -1804,7 +2163,24 @@ impl MessageHandler for TigerCoordinator {
                 label: "竖排候选窗".into(),
                 children: Vec::new(),
             },
+            MenuNode {
+                id: MENU_ID_TOGGLE_PREEDIT_BAR,
+                separator: false,
+                checked: show_preedit_in_window,
+                disabled: false,
+                label: "显示编码栏".into(),
+                children: Vec::new(),
+            },
         ];
+        #[cfg(windows)]
+        items.push(MenuNode {
+            id: MENU_ID_TOGGLE_TOOLBAR,
+            separator: false,
+            checked: toolbar_visible,
+            disabled: false,
+            label: "显示悬浮工具栏".into(),
+            children: Vec::new(),
+        });
 
         {
             let theme_children = BUILTIN_THEMES
@@ -1907,6 +2283,8 @@ impl MessageHandler for TigerCoordinator {
             }
             MENU_ID_TOGGLE_TRADITIONAL => self.toggle_traditional(),
             MENU_ID_TOGGLE_VERTICAL => self.toggle_vertical_layout(),
+            MENU_ID_TOGGLE_TOOLBAR => self.toggle_toolbar_visible(),
+            MENU_ID_TOGGLE_PREEDIT_BAR => self.toggle_preedit_in_window(),
             MENU_ID_RELOAD_ENGINE => match self.host.reload_engine() {
                 Ok(stats) => {
                     self.refresh_active_candidates();
@@ -1970,9 +2348,10 @@ fn clean_comment(raw: &str) -> String {
 /// Build the `wind_ui::langbar_icon::IconSpec` for Windows taskbar / language-bar SHM rendering.
 #[cfg(any(windows, test))]
 fn build_icon_spec(status: &StatusUpdateData) -> IconSpec {
+    let effective_chinese = status.chinese_mode && !status.caps_lock;
     IconSpec {
         label: status.icon_label.clone(),
-        punct: if status.chinese_mode {
+        punct: if effective_chinese {
             PunctBadge::Chinese
         } else {
             PunctBadge::None
@@ -1980,7 +2359,7 @@ fn build_icon_spec(status: &StatusUpdateData) -> IconSpec {
         full_width: status.full_width,
         dimmed: false,
         frame: 0,
-        english: !status.chinese_mode,
+        english: !effective_chinese,
     }
 }
 
@@ -1991,6 +2370,8 @@ fn build_langbar_tooltip(
 ) -> String {
     if input_blocked {
         "虎码整句输入法 (安全输入/已禁用)".to_string()
+    } else if status.caps_lock {
+        "虎码整句输入法 (大写锁定)".to_string()
     } else if !status.chinese_mode {
         "虎码整句输入法 (英文)".to_string()
     } else if traditional {
@@ -2621,5 +3002,286 @@ mod tests {
             TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot),
             "background PID disabled report must not wipe foreground preedit"
         );
+    }
+
+    #[test]
+    fn toolbar_defaults_hidden_with_real_controls_only_and_persists_toggle_and_anchor() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../data");
+        let engine = Arc::new(
+            tiger_core::Engine::load_from_dir_with_options(
+                &data_dir,
+                None,
+                ModelSelection::Disabled,
+                &[],
+                ModelSelection::Disabled,
+                &[],
+            )
+            .expect("load core.tigerdict"),
+        );
+        let host = Arc::new(AsyncEngineHost::new(engine));
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let push = Arc::new(PushServer::new(PushConfig {
+            suffix: format!("_tb_test_{seq}"),
+            write_timeout_ms: 1000,
+        }));
+        let (tx, rx) = mpsc::channel();
+        let test_dir = std::env::temp_dir().join(format!(
+            "tiger_wind_tb_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _guard = TempDirGuard(test_dir.clone());
+        let coord = TigerCoordinator::new(
+            host.clone(),
+            push.clone(),
+            UiSender::new(tx, None),
+            test_dir.clone(),
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+
+        // Startup must restrict toolbar layout to the 3 working controls (no dead placeholders)
+        // and enable above-caret flipping + preedit swap so `CandidateFlipped` actually fires.
+        let mut saw_layout = None;
+        let mut saw_flip_above = false;
+        let mut saw_swap_above = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                UiCommand::SetToolbarLayout(items) => saw_layout = Some(items),
+                UiCommand::SetCandidateFlipWhenAbove(true) => saw_flip_above = true,
+                UiCommand::SetCandidateSwapWhenAbove(true) => saw_swap_above = true,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            saw_layout,
+            Some(vec![
+                ToolbarItem::Mode,
+                ToolbarItem::S2t,
+                ToolbarItem::Settings
+            ])
+        );
+        assert!(saw_flip_above, "expected SetCandidateFlipWhenAbove(true)");
+        assert!(saw_swap_above, "expected SetCandidateSwapWhenAbove(true)");
+        // Floating toolbar defaults to hidden, ime_active starts false.
+        assert!(!coord.lock_state().toolbar_visible);
+        assert!(!coord.lock_state().ime_active);
+        assert!(!coord.build_status(&coord.lock_state()).toolbar_visible);
+
+        // Toggling toolbar ON while unfocused (`ime_active == false`, e.g. from taskbar menu)
+        // must activate `ime_active` so subsequent toolbar clicks do not hide it under the cursor.
+        let status = coord.handle_menu_command("toggle_toolbar").unwrap();
+        assert!(status.toolbar_visible);
+        assert!(coord.lock_state().ime_active);
+        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleMode));
+        assert!(coord.lock_state().ime_active);
+        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleS2t));
+        assert!(coord.lock_state().ime_active);
+
+        // Losing focus clears `ime_active`; typing in a transient host recovers it.
+        coord.handle_focus_lost(0, FocusLostReason::Thread);
+        assert!(!coord.lock_state().ime_active);
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        assert!(coord.lock_state().ime_active);
+
+        coord.handle_ui_event(UiEvent::ToolbarMoved {
+            right: 1440,
+            bottom: 900,
+        });
+        let loaded = load_ui_prefs(&test_dir);
+        assert!(loaded.toolbar_visible);
+        assert_eq!(loaded.toolbar_anchor, Some((1440, 900)));
+
+        // Re-instantiating replays the persisted toolbar anchor.
+        let (tx2, rx2) = mpsc::channel();
+        let coord2 = TigerCoordinator::new(
+            host,
+            push,
+            UiSender::new(tx2, None),
+            test_dir,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        assert!(coord2.lock_state().toolbar_visible);
+        let mut replayed_anchor = None;
+        while let Ok(cmd) = rx2.try_recv() {
+            if let UiCommand::SetToolbarAnchor { right, bottom } = cmd {
+                replayed_anchor = Some((right, bottom));
+            }
+        }
+        assert_eq!(replayed_anchor, Some((1440, 900)));
+
+        // Floating toolbar visibility gate requires opt-in, active focus, and non-fullscreen.
+        assert!(!TigerCoordinator::floating_toolbar_should_show(
+            false, true, false
+        ));
+        assert!(!TigerCoordinator::floating_toolbar_should_show(
+            true, false, false
+        ));
+        assert!(!TigerCoordinator::floating_toolbar_should_show(
+            true, true, true
+        ));
+        assert!(TigerCoordinator::floating_toolbar_should_show(
+            true, true, false
+        ));
+    }
+
+    #[test]
+    fn normal_typing_omits_mode_label_and_preedit_bar_toggle_uses_host_placeholder() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        // Default inline mode: host gets real preedit text and candidate bar omits '虎'/'繁'.
+        let act1 = coord.handle_key_event_policed(&key_down(VK_J));
+        assert!(
+            matches!(act1, BridgeKeyAction::UpdateComposition { ref text, caret_pos } if text != COMPOSITION_PLACEHOLDER && caret_pos > 0),
+            "default inline mode should send real preedit to host: {act1:?}"
+        );
+        let _ = coord.handle_key_event_policed(&key_down(VK_X));
+        let mut last_label = None;
+        let mut last_host_owned = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates {
+                mode_label,
+                preedit_host_owned,
+                ..
+            } = cmd
+            {
+                last_label = Some(mode_label);
+                last_host_owned = Some(preedit_host_owned);
+            }
+        }
+        assert_eq!(
+            last_label.as_deref(),
+            Some(""),
+            "normal DualTrack typing must not clutter candidate bar with '虎'/'繁'"
+        );
+        assert_eq!(last_host_owned, Some(true));
+
+        // Toggling "候选窗显示编码栏" switches preedit_host_owned to false, persists,
+        // and causes subsequent policed key events to send COMPOSITION_PLACEHOLDER (no duplicate text).
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_PREEDIT_BAR);
+        let mut toggled_host_owned = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates {
+                preedit_host_owned, ..
+            } = cmd
+            {
+                toggled_host_owned = Some(preedit_host_owned);
+            }
+        }
+        assert_eq!(toggled_host_owned, Some(false));
+        assert!(load_ui_prefs(&coord.user_dir).show_preedit_in_window);
+        assert!(coord.preedit_uses_placeholder());
+        let act_placeholder = coord.handle_key_event_policed(&key_down(VK_B));
+        assert!(
+            matches!(act_placeholder, BridgeKeyAction::UpdateComposition { ref text, caret_pos: 0 } if text == COMPOSITION_PLACEHOLDER),
+            "window-preedit mode must replace host inline composition with placeholder: {act_placeholder:?}"
+        );
+
+        // Turning off show_preedit_in_window but reporting host.display inline_preedit=false
+        // still forces window preedit + placeholder for non-inline hosts (e.g., XIM apps).
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_PREEDIT_BAR);
+        assert!(!coord.preedit_uses_placeholder());
+        coord.handle_ext("host.display", br#"{"inline_preedit":false}"#);
+        assert!(coord.preedit_uses_placeholder());
+
+        // Special temporary mode (verbatim `'`) still renders its mode chip ("英").
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        while rx.try_recv().is_ok() {}
+        let _ = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        let mut special_label = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::UpdateCandidates { mode_label, .. } = cmd {
+                special_label = Some(mode_label);
+            }
+        }
+        assert_eq!(special_label.as_deref(), Some("英"));
+    }
+
+    #[test]
+    fn candidate_flipped_inverts_up_down_resets_cleanly_and_capslock_passes_through() {
+        let (coord, rx, _dir) = make_test_coordinator();
+
+        // Enable vertical layout so switching back to horizontal exercises flip clearing.
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_VERTICAL);
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        assert_eq!(coord.lock_state().selected, 0);
+
+        // When candidate list is flipped above caret, VK_UP moves to next candidate (#2, idx 1).
+        coord.handle_ui_event(UiEvent::CandidateFlipped(true));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_UP));
+        assert_eq!(coord.lock_state().selected, 1);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        assert_eq!(coord.lock_state().selected, 0);
+        // Horizontal arrow keys remain unflipped.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_RIGHT));
+        assert_eq!(coord.lock_state().selected, 1);
+
+        // Toggling vertical -> horizontal immediately clears `candidates_flipped` and re-emits UI.
+        while rx.try_recv().is_ok() {}
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_VERTICAL);
+        assert!(!coord.lock_state().candidates_flipped);
+        let mut saw_relayout = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::UpdateCandidates { .. }) {
+                saw_relayout = true;
+            }
+        }
+        assert!(saw_relayout, "expected immediate UpdateCandidates on layout toggle");
+
+        // Synchronous teardown paths clear `candidates_flipped`.
+        coord.handle_ui_event(UiEvent::CandidateFlipped(true));
+        coord.handle_composition_terminated();
+        assert!(!coord.lock_state().candidates_flipped);
+
+        coord.handle_ui_event(UiEvent::CandidateFlipped(true));
+        coord.handle_focus_lost(0, FocusLostReason::Thread);
+        assert!(!coord.lock_state().candidates_flipped);
+
+        coord.handle_ui_event(UiEvent::CandidateFlipped(true));
+        coord.handle_ime_deactivated(0);
+        assert!(!coord.lock_state().candidates_flipped);
+
+        // CapsLock from Idle passes letters straight through (no CapSpan composition),
+        // clears `chinese_punct`, and sets icon_label = "A" + CapsLock tooltip.
+        let mut caps_a = key_down(keymap::VK_A);
+        caps_a.toggles = TOGGLE_CAPSLOCK;
+        let caps_act = coord.handle_key_event(&caps_a);
+        assert!(
+            matches!(caps_act, BridgeKeyAction::PassThrough),
+            "CapsLock letter from Idle must pass through as uppercase English: {caps_act:?}"
+        );
+        {
+            let st = coord.lock_state();
+            let status = coord.build_status(&st);
+            assert_eq!(status.icon_label, "A");
+            assert!(!status.chinese_punct, "CapsLock must clear chinese_punct");
+            let spec = build_icon_spec(&status);
+            assert_eq!(spec.label, "A");
+            assert!(spec.english);
+            assert_eq!(spec.punct, PunctBadge::None);
+            assert_eq!(
+                build_langbar_tooltip(&status, false, false),
+                "虎码整句输入法 (大写锁定)"
+            );
+        }
+
+        // Theme switch toast uses Chinese display label rather than raw internal ID.
+        while rx.try_recv().is_ok() {}
+        coord.handle_menu_action_id(MENU_ID_THEME_BASE + 3); // "msime" -> "现代简白"
+        let mut saw_cn_toast = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::ShowToast { text, .. } = cmd
+                && text.contains("现代简白")
+            {
+                saw_cn_toast = true;
+            }
+        }
+        assert!(saw_cn_toast, "expected Chinese theme label in toast");
     }
 }

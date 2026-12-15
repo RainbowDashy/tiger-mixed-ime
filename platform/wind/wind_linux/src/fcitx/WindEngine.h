@@ -199,10 +199,7 @@ private:
 #ifdef WIND_HAVE_WAYLAND
     std::unique_ptr<WaylandCandidatePanel> wlPanel_;
 #endif
-    /// 「清风输入法设置」：挂进 Fcitx5 状态区（托盘菜单 / kimpanel 面板），点了打开设置程序。
-    fcitx::SimpleAction settingsAction_;
-    /// 「清风输入法菜单」：同挂状态区，点了在指针处弹出主菜单（Linux 没有工具栏，不组字时
-    /// 别无入口；对位 Windows 托盘 / 工具栏的右键菜单）。
+    /// 「虎码输入法菜单」：挂进 Fcitx5 状态区，点了在指针处弹出主菜单。
     fcitx::SimpleAction menuAction_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> shiftClaim_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> capabilityWatch_;
