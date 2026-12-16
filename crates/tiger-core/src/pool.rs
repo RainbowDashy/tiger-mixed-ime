@@ -783,6 +783,30 @@ mod async_host {
                 return Some(snap);
             }
 
+            // When no neural reranker is mounted (pure 3-gram or pure 5-gram), all keys execute
+            // synchronously on `Session.decode_cache`; keep commits on the same cache so Space
+            // hits the last keystroke's exact decode cache (~50 us) instead of a cold pooled slot.
+            if !engine.has_neural() {
+                let prev_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel);
+                let my_gen = prev_gen + 1;
+                entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
+                let saw_stage1 = entry.last_polled_gen.load(Ordering::Acquire) < prev_gen;
+                self.clear_stale_async_state(session_id, my_gen);
+                let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
+                let snap = lock_unpoison(&entry.session).process_key_with_external_full_cache(
+                    &engine,
+                    action,
+                    false,
+                    live_arc.as_deref(),
+                    None,
+                    false,
+                    saw_stage1,
+                    None,
+                );
+                entry.last_polled_gen.store(my_gen, Ordering::Release);
+                return Some(snap);
+            }
+
             // 1. Sample WYSIWYG state & perform O(1) read-only probe (< 0.5 us) before touching full_slot.
             let cur_key_gen = entry.key_gen.load(Ordering::Acquire);
             let client_saw_stage1_only = entry.last_polled_gen.load(Ordering::Acquire) < cur_key_gen;
@@ -1051,7 +1075,7 @@ mod async_host {
     }
 
     fn worker_loop(shared: Arc<AsyncWorkerShared>) {
-        // TODO(phase-2a-merge): call `crate::neural::run_worker_thread_init();` here once Module 1 merges.
+        crate::neural::run_worker_thread_init();
         loop {
             let (session_id, expected_key_gen) = {
                 let (lock, cvar) = &shared.queue;

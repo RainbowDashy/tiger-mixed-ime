@@ -198,6 +198,7 @@ pub(crate) struct RefinedNeuralOutput {
 }
 
 impl PendingNeuralInput {
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn engine_revisions(&self) -> (u64, u64, u64, u64) {
         (self.store_revision, self.pack_revision, self.pack_overlay_revision, self.engine_revision)
@@ -304,9 +305,11 @@ impl Session {
         self.refined_exact_cache = None;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn has_refined_exact_cache(&self) -> bool { self.refined_exact_cache.is_some() }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn last_span_is_single_incomplete_tail(&self) -> bool {
         self.cached_top_last_span == Some((SpanKind::IncompleteTail, 1))
@@ -316,6 +319,7 @@ impl Session {
     /// unchanged current preedit buffer (e.g. `Space`, paging, candidate selection, or committing
     /// punctuation). Returns `false` when idle, in `QuickSymbol`, or when the action edits/appends
     /// to preedit (`v1.2`, `rust2`, letters, `;`, `'`, `Backspace`, `Escape`, `Enter`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn action_needs_unchanged_full_decode(&self, action: &KeyAction, client_saw_stage1_only: bool) -> bool {
         if self.atoms.is_empty() || self.cached_mode == InputMode::QuickSymbol {
             return false;
@@ -395,6 +399,7 @@ impl Session {
     /// Inject a same-generation background `RefinedNeuralOutput` obtained via Join directly into
     /// `refined_exact_cache` without overwriting `last_stage1_candidates` (preserving `SelectCandidate`
     /// WYSIWYG anchoring and zero-spurious-habit semantics).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn inject_joined_exact_cache(
         &mut self,
         output: RefinedNeuralOutput,

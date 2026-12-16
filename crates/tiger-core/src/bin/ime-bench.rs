@@ -165,6 +165,9 @@ struct AsyncHostReport {
     paced_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paced_commit_latency: Option<LatencySummary>,
+    join_hits: u64,
+    takeover_hits: u64,
+    odd_key_exemptions: u64,
     fast_keystroke_throughput_kps: f64,
 }
 
@@ -477,6 +480,7 @@ fn run_async_host_latency(
         (None, None)
     };
 
+    let host_stats = host.stats();
     AsyncHostReport {
         commit_top1_hits,
         commit_top1_rate: commit_top1_hits as f64 / cases.len().max(1) as f64,
@@ -484,6 +488,9 @@ fn run_async_host_latency(
         commit_latency: summarize_ns(&commit_ns),
         paced_ms: paced_ms_report,
         paced_commit_latency,
+        join_hits: host_stats.join_hits,
+        takeover_hits: host_stats.takeover_hits,
+        odd_key_exemptions: host_stats.odd_key_exemptions,
         fast_keystroke_throughput_kps,
     }
 }
@@ -587,7 +594,14 @@ fn print_human_report(r: &BenchReport) {
         let label = format!("Paced({}ms)", r.async_host.paced_ms.unwrap_or(0));
         fmt_lat_line(&label, paced);
     }
-    println!("Commit Top-1 : {}/{} ({:.2}%)  | Fast Throughput: {:.0} keys/sec", r.async_host.commit_top1_hits, ac.cases, r.async_host.commit_top1_rate * 100.0, r.async_host.fast_keystroke_throughput_kps);
+    println!(
+        "Commit Top-1 : {}/{} ({:.2}%)  | Fast Throughput: {:.0} keys/sec",
+        r.async_host.commit_top1_hits, ac.cases, r.async_host.commit_top1_rate * 100.0, r.async_host.fast_keystroke_throughput_kps
+    );
+    println!(
+        "Async Stats  : join_hits={} | takeover_hits={} | odd_key_exemptions={}",
+        r.async_host.join_hits, r.async_host.takeover_hits, r.async_host.odd_key_exemptions
+    );
 
     println!("\nLatency by Preedit Buffer Length:");
     for b in r.latency_by_buffer_len.iter().filter(|b| b.summary.samples > 0) {

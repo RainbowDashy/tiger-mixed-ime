@@ -402,6 +402,8 @@ fn main() -> Result<()> {
     bridge.start()?;
 
     // 2. Load tiger-core AsyncEngineHost (core.tigerdict + 5-gram + TGRNN neural reranker).
+    // Register the platform thread-QoS hook before spawning neural worker / ComputeTeam threads.
+    tiger_core::neural::set_worker_thread_init(Arc::new(wind_bridge::boost_compute_worker_thread));
     let host = match AsyncEngineHost::from_dirs(data_dir.clone(), Some(user_dir.clone())) {
         Ok(h) => Arc::new(h),
         Err(e) => {
