@@ -955,7 +955,7 @@ impl TigerCoordinator {
     /// Callback invoked on `AsyncEngineHost`'s neural worker thread when Stage-2 finishes.
     fn on_neural_refined(&self, session_id: u64, revision: u64) {
         let mut st = self.lock_state();
-        if st.active_session_id != session_id || revision < st.last_revision {
+        if !st.ime_active || st.active_session_id != session_id || revision < st.last_revision {
             return;
         }
         let Some(refined) = self.host.poll_refined(session_id, st.last_revision.saturating_sub(1))
@@ -1005,7 +1005,7 @@ impl TigerCoordinator {
 
     fn apply_snapshot_to_bridge_action(
         &self,
-        st: &mut CoordState,
+        sid: u64,
         had_preedit: bool,
         snap: SessionSnapshot,
     ) -> BridgeKeyAction {
@@ -1013,15 +1013,22 @@ impl TigerCoordinator {
         let has_new_preedit = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
         let new_comp = has_new_preedit.then(|| Self::format_preedit(&snap));
 
-        st.last_revision = snap.revision;
-        st.last_snapshot = Some(snap);
-        st.selected = 0;
-        st.hover = -1;
-        if let Some(ref text) = committed {
-            st.recent_commit_chars = text.chars().count();
-        }
-
-        self.emit_candidates_ui(st);
+        let chinese_mode = {
+            let mut st = self.lock_state();
+            if st.active_session_id == sid {
+                if let Some(ref text) = committed {
+                    st.recent_commit_chars = text.chars().count();
+                }
+                if st.ime_active && snap.revision >= st.last_revision {
+                    st.last_revision = snap.revision;
+                    st.last_snapshot = Some(snap);
+                    st.selected = 0;
+                    st.hover = -1;
+                    self.emit_candidates_ui(&mut st);
+                }
+            }
+            st.chinese_mode
+        };
 
         if let Some(text) = committed {
             let has_comp = new_comp.is_some();
@@ -1029,7 +1036,7 @@ impl TigerCoordinator {
                 text,
                 new_composition: new_comp,
                 mode_changed: false,
-                chinese_mode: st.chinese_mode,
+                chinese_mode,
                 has_new_composition: has_comp,
             };
         }
@@ -1258,37 +1265,53 @@ impl TigerCoordinator {
             .send(UiCommand::OpenPath(self.user_dir.to_string_lossy().into_owned()));
     }
 
-    fn commit_pending_on_deactivate(&self, st: &mut CoordState) -> String {
-        if !Self::has_preedit(&st.last_snapshot) {
-            self.dismiss_menu_if_open(st);
-            return String::new();
-        }
-        let sid = st.active_session_id;
-        let secure = st.input_blocked;
-        let action = if st.selected > 0 {
-            TigerKeyAction::SelectCandidate {
-                index: st.selected + 1,
+    fn commit_pending_on_deactivate(&self) -> String {
+        let (sid, secure, action) = {
+            let mut st = self.lock_state();
+            if !Self::has_preedit(&st.last_snapshot) {
+                self.dismiss_menu_if_open(&mut st);
+                return String::new();
             }
-        } else {
-            TigerKeyAction::Space
+            let sid = st.active_session_id;
+            let secure = st.input_blocked;
+            let action = if st.selected > 0 {
+                TigerKeyAction::SelectCandidate {
+                    index: st.selected + 1,
+                }
+            } else {
+                TigerKeyAction::Space
+            };
+            (sid, secure, action)
         };
-        let committed = if secure {
-            String::new()
+
+        let (committed, mut latest_rev) = if secure {
+            (String::new(), 0u64)
         } else {
-            self.host
-                .process_key(sid, action, secure)
-                .and_then(|s| s.committed)
-                .unwrap_or_default()
+            match self.host.process_key(sid, action, secure) {
+                Some(snap) => (snap.committed.unwrap_or_default(), snap.revision),
+                None => (String::new(), 0),
+            }
         };
-        let _ = self.host.reset_session(sid, false);
-        st.last_snapshot = None;
-        st.selected = 0;
-        st.hover = -1;
-        if !committed.is_empty() {
-            st.recent_commit_chars = committed.chars().count();
+        if let Some(reset_snap) = self.host.reset_session(sid, false) {
+            latest_rev = latest_rev.max(reset_snap.revision);
         }
-        self.dismiss_menu_if_open(st);
-        self.hide_candidates(st);
+
+        {
+            let mut st = self.lock_state();
+            if st.active_session_id == sid {
+                if !committed.is_empty() {
+                    st.recent_commit_chars = committed.chars().count();
+                }
+                if latest_rev >= st.last_revision {
+                    st.last_revision = latest_rev;
+                    st.last_snapshot = None;
+                    st.selected = 0;
+                    st.hover = -1;
+                    self.dismiss_menu_if_open(&mut st);
+                    self.hide_candidates(&mut st);
+                }
+            }
+        }
         committed
     }
 
@@ -1497,7 +1520,9 @@ impl MessageHandler for TigerCoordinator {
                 && (data.modifiers & MOD_SHORTCUT) == 0
             {
                 let had_preedit = Self::has_preedit(&st.last_snapshot);
-                let committed = self.commit_pending_on_deactivate(&mut st);
+                drop(st);
+                let committed = self.commit_pending_on_deactivate();
+                let mut st = self.lock_state();
                 st.chinese_mode = !st.chinese_mode;
                 self.broadcast_state(&st);
                 if !committed.is_empty() {
@@ -1571,10 +1596,15 @@ impl MessageHandler for TigerCoordinator {
         if !had_preedit && data.key_code == keymap::VK_BACK {
             if st.recent_commit_chars > 0 {
                 let sid = st.active_session_id;
+                let blocked = st.input_blocked;
+                drop(st);
                 let _ = self
                     .host
-                    .process_key_fast(sid, TigerKeyAction::Backspace, st.input_blocked);
-                st.recent_commit_chars -= 1;
+                    .process_key_fast(sid, TigerKeyAction::Backspace, blocked);
+                let mut st = self.lock_state();
+                if st.active_session_id == sid && st.recent_commit_chars > 0 {
+                    st.recent_commit_chars -= 1;
+                }
             }
             return BridgeKeyAction::PassThrough;
         }
@@ -1597,13 +1627,15 @@ impl MessageHandler for TigerCoordinator {
                 BridgeKeyAction::PassThrough
             }
             MappedKey::CommitAndPassThrough => {
-                let committed = self.commit_pending_on_deactivate(&mut st);
+                drop(st);
+                let committed = self.commit_pending_on_deactivate();
                 if !committed.is_empty() {
+                    let chinese_mode = self.lock_state().chinese_mode;
                     BridgeKeyAction::InsertText {
                         text: committed,
                         new_composition: None,
                         mode_changed: false,
-                        chinese_mode: st.chinese_mode,
+                        chinese_mode,
                         has_new_composition: false,
                     }
                 } else {
@@ -1631,16 +1663,24 @@ impl MessageHandler for TigerCoordinator {
                         self.emit_candidates_ui(&mut st);
                     } else {
                         let sid = st.active_session_id;
+                        let blocked = st.input_blocked;
+                        drop(st);
                         if let Some(snap) = self.host.process_key_fast(
                             sid,
                             TigerKeyAction::PageNext,
-                            st.input_blocked,
+                            blocked,
                         ) && snap.page_index != cur_page
                         {
-                            st.last_revision = snap.revision;
-                            st.last_snapshot = Some(snap);
-                            st.selected = 0;
-                            self.emit_candidates_ui(&mut st);
+                            let mut st = self.lock_state();
+                            if st.ime_active
+                                && st.active_session_id == sid
+                                && snap.revision >= st.last_revision
+                            {
+                                st.last_revision = snap.revision;
+                                st.last_snapshot = Some(snap);
+                                st.selected = 0;
+                                self.emit_candidates_ui(&mut st);
+                            }
                         }
                     }
                 } else if st.selected > 0 {
@@ -1648,27 +1688,37 @@ impl MessageHandler for TigerCoordinator {
                     self.emit_candidates_ui(&mut st);
                 } else {
                     let sid = st.active_session_id;
+                    let blocked = st.input_blocked;
+                    drop(st);
                     if let Some(snap) = self.host.process_key_fast(
                         sid,
                         TigerKeyAction::PagePrev,
-                        st.input_blocked,
+                        blocked,
                     ) && snap.page_index != cur_page
                     {
-                        let last_idx = snap.candidates.len().saturating_sub(1);
-                        st.last_revision = snap.revision;
-                        st.last_snapshot = Some(snap);
-                        st.selected = last_idx;
-                        self.emit_candidates_ui(&mut st);
+                        let mut st = self.lock_state();
+                        if st.ime_active
+                            && st.active_session_id == sid
+                            && snap.revision >= st.last_revision
+                        {
+                            let last_idx = snap.candidates.len().saturating_sub(1);
+                            st.last_revision = snap.revision;
+                            st.last_snapshot = Some(snap);
+                            st.selected = last_idx;
+                            self.emit_candidates_ui(&mut st);
+                        }
                     }
                 }
                 BridgeKeyAction::Consumed
             }
             MappedKey::Engine(action) => {
                 let sid = st.active_session_id;
-                let Some(snap) = self.host.process_key_fast(sid, action, st.input_blocked) else {
+                let blocked = st.input_blocked;
+                drop(st);
+                let Some(snap) = self.host.process_key_fast(sid, action, blocked) else {
                     return BridgeKeyAction::PassThrough;
                 };
-                self.apply_snapshot_to_bridge_action(&mut st, had_preedit, snap)
+                self.apply_snapshot_to_bridge_action(sid, had_preedit, snap)
             }
         }
     }
@@ -1797,8 +1847,8 @@ impl MessageHandler for TigerCoordinator {
     fn handle_mode_notify(&self, _flags: u32) {}
 
     fn handle_toggle_mode(&self) -> (Option<StatusUpdateData>, String) {
+        let committed = self.commit_pending_on_deactivate();
         let mut st = self.lock_state();
-        let committed = self.commit_pending_on_deactivate(&mut st);
         st.chinese_mode = !st.chinese_mode;
         let status = self.build_status(&st);
         self.broadcast_state(&st);
@@ -1811,12 +1861,12 @@ impl MessageHandler for TigerCoordinator {
         _source: ModeSwitchSource,
         _ctrl_held: bool,
     ) -> (Option<StatusUpdateData>, String) {
-        let mut st = self.lock_state();
         let committed = if !chinese_mode {
-            self.commit_pending_on_deactivate(&mut st)
+            self.commit_pending_on_deactivate()
         } else {
             String::new()
         };
+        let mut st = self.lock_state();
         st.chinese_mode = chinese_mode;
         let status = self.build_status(&st);
         self.broadcast_state(&st);
@@ -1883,51 +1933,62 @@ impl MessageHandler for TigerCoordinator {
     fn handle_selection_changed(&self, _prev_char: u16) {}
 
     fn handle_commit_request(&self, data: &CommitRequestData) -> Option<CommitResultData> {
-        let mut st = self.lock_state();
-        self.dismiss_menu_if_open(&mut st);
-        let sid = st.active_session_id;
-        let vk = data.trigger_key as u32;
-        let shift = (data.modifiers & MOD_SHIFT) != 0;
-        let action = match vk {
-            keymap::VK_RETURN => TigerKeyAction::Enter,
-            keymap::VK_ESCAPE => TigerKeyAction::Escape,
-            keymap::VK_SPACE => {
-                if st.selected > 0 {
-                    TigerKeyAction::SelectCandidate {
-                        index: st.selected + 1,
+        let (sid, blocked, action) = {
+            let mut st = self.lock_state();
+            self.dismiss_menu_if_open(&mut st);
+            let sid = st.active_session_id;
+            let blocked = st.input_blocked;
+            let vk = data.trigger_key as u32;
+            let shift = (data.modifiers & MOD_SHIFT) != 0;
+            let action = match vk {
+                keymap::VK_RETURN => TigerKeyAction::Enter,
+                keymap::VK_ESCAPE => TigerKeyAction::Escape,
+                keymap::VK_SPACE => {
+                    if st.selected > 0 {
+                        TigerKeyAction::SelectCandidate {
+                            index: st.selected + 1,
+                        }
+                    } else {
+                        TigerKeyAction::Space
                     }
-                } else {
-                    TigerKeyAction::Space
                 }
-            }
-            _ => {
-                if let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock) {
-                    TigerKeyAction::Char { ch }
-                } else if st.selected > 0 {
-                    TigerKeyAction::SelectCandidate {
-                        index: st.selected + 1,
+                _ => {
+                    if let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock) {
+                        TigerKeyAction::Char { ch }
+                    } else if st.selected > 0 {
+                        TigerKeyAction::SelectCandidate {
+                            index: st.selected + 1,
+                        }
+                    } else {
+                        TigerKeyAction::Space
                     }
-                } else {
-                    TigerKeyAction::Space
                 }
-            }
+            };
+            (sid, blocked, action)
         };
-        let snap = self.host.process_key(sid, action, st.input_blocked)?;
+
+        let snap = self.host.process_key(sid, action, blocked)?;
         let committed = snap.committed.clone().unwrap_or_default();
         let raw_comp = if !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty() {
             Self::format_preedit(&snap)
         } else {
             String::new()
         };
+
+        let mut st = self.lock_state();
         let (new_comp, _) = Self::host_composition_text(&st, &raw_comp);
-        st.last_revision = snap.revision;
-        st.last_snapshot = Some(snap);
-        st.selected = 0;
-        st.hover = -1;
-        if !committed.is_empty() {
-            st.recent_commit_chars = committed.chars().count();
+        if st.active_session_id == sid {
+            if !committed.is_empty() {
+                st.recent_commit_chars = committed.chars().count();
+            }
+            if st.ime_active && snap.revision >= st.last_revision {
+                st.last_revision = snap.revision;
+                st.last_snapshot = Some(snap);
+                st.selected = 0;
+                st.hover = -1;
+                self.emit_candidates_ui(&mut st);
+            }
         }
-        self.emit_candidates_ui(&mut st);
         Some(CommitResultData {
             barrier_seq: data.barrier_seq,
             text: committed,
@@ -1949,53 +2010,73 @@ impl MessageHandler for TigerCoordinator {
         if page_local_index < 0 {
             return;
         }
-        let mut st = self.lock_state();
-        self.dismiss_menu_if_open(&mut st);
-        let sid = st.active_session_id;
+        let (sid, blocked) = {
+            let mut st = self.lock_state();
+            self.dismiss_menu_if_open(&mut st);
+            (st.active_session_id, st.input_blocked)
+        };
         let idx_1based = (page_local_index as usize) + 1;
         let Some(snap) = self.host.process_key(
             sid,
             TigerKeyAction::SelectCandidate { index: idx_1based },
-            st.input_blocked,
+            blocked,
         ) else {
             return;
         };
         let committed = snap.committed.clone().unwrap_or_default();
         let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
-        let new_comp = has_new.then(|| {
-            let raw = Self::format_preedit(&snap);
-            Self::host_composition_text(&st, &raw).0
-        });
-        st.last_revision = snap.revision;
-        st.last_snapshot = Some(snap);
-        st.selected = 0;
-        st.hover = -1;
-        if !committed.is_empty() {
-            st.recent_commit_chars = committed.chars().count();
-            let frame = encode_commit_text(
-                &committed,
-                new_comp.as_deref(),
-                false,
-                st.chinese_mode,
-                has_new,
-            );
+        let raw_comp = has_new.then(|| Self::format_preedit(&snap));
+
+        let push_frame = {
+            let mut st = self.lock_state();
+            let new_comp = raw_comp
+                .as_deref()
+                .map(|raw| Self::host_composition_text(&st, raw).0);
+            if st.active_session_id == sid {
+                if !committed.is_empty() {
+                    st.recent_commit_chars = committed.chars().count();
+                }
+                if st.ime_active && snap.revision >= st.last_revision {
+                    st.last_revision = snap.revision;
+                    st.last_snapshot = Some(snap);
+                    st.selected = 0;
+                    st.hover = -1;
+                    self.emit_candidates_ui(&mut st);
+                }
+            }
+            (!committed.is_empty()).then(|| {
+                encode_commit_text(
+                    &committed,
+                    new_comp.as_deref(),
+                    false,
+                    st.chinese_mode,
+                    has_new,
+                )
+            })
+        };
+        if let Some(frame) = push_frame {
             self.push_server.push_commit_to_active(&frame);
         }
-        self.emit_candidates_ui(&mut st);
     }
 
     fn handle_candidate_scroll(&self, delta: i32) {
-        let mut st = self.lock_state();
-        if !Self::has_preedit(&st.last_snapshot) {
-            return;
-        }
-        let sid = st.active_session_id;
+        let (sid, blocked) = {
+            let st = self.lock_state();
+            if !Self::has_preedit(&st.last_snapshot) {
+                return;
+            }
+            (st.active_session_id, st.input_blocked)
+        };
         let action = if delta > 0 {
             TigerKeyAction::PagePrev
         } else {
             TigerKeyAction::PageNext
         };
-        if let Some(snap) = self.host.process_key_fast(sid, action, st.input_blocked) {
+        let Some(snap) = self.host.process_key_fast(sid, action, blocked) else {
+            return;
+        };
+        let mut st = self.lock_state();
+        if st.ime_active && st.active_session_id == sid && snap.revision >= st.last_revision {
             st.last_revision = snap.revision;
             st.last_snapshot = Some(snap);
             st.selected = 0;
@@ -3283,5 +3364,167 @@ mod tests {
             }
         }
         assert!(saw_cn_toast, "expected Chinese theme label in toast");
+    }
+
+    #[test]
+    fn concurrent_on_neural_refined_commits_without_deadlock_or_dropped_text() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let sid = coord.lock_state().active_session_id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let coord_bg = Arc::clone(&coord);
+
+        // Background thread continuously contends for CoordState via `on_neural_refined`,
+        // mirroring the async Stage-2 worker callback racing with foreground commits.
+        let bg = std::thread::spawn(move || {
+            let mut rev = 1u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                coord_bg.on_neural_refined(sid, rev);
+                rev = rev.wrapping_add(1);
+                std::thread::yield_now();
+            }
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let coord_fg = Arc::clone(&coord);
+        let fg = std::thread::spawn(move || {
+            for round in 0..8u16 {
+                // 1. handle_key_event(Space)
+                let _ = coord_fg.handle_key_event(&key_down(VK_J));
+                let _ = coord_fg.handle_key_event(&key_down(VK_X));
+                let space_act = coord_fg.handle_key_event(&key_down(keymap::VK_SPACE));
+                assert!(
+                    matches!(space_act, BridgeKeyAction::InsertText { ref text, .. } if text == "你"),
+                    "round {round}: handle_key_event(Space) dropped or mismatched commit: {space_act:?}"
+                );
+
+                // 2. handle_commit_request(Space)
+                let _ = coord_fg.handle_key_event(&key_down(VK_J));
+                let _ = coord_fg.handle_key_event(&key_down(VK_X));
+                let req = CommitRequestData {
+                    barrier_seq: 100 + round,
+                    trigger_key: keymap::VK_SPACE as u16,
+                    modifiers: 0,
+                    input_buffer: String::new(),
+                };
+                let res = coord_fg
+                    .handle_commit_request(&req)
+                    .expect("expected CommitResultData");
+                assert_eq!(res.text, "你", "round {round}: handle_commit_request mismatched");
+
+                // 3. handle_candidate_scroll + handle_candidate_select(0)
+                let _ = coord_fg.handle_key_event(&key_down(VK_J));
+                let _ = coord_fg.handle_key_event(&key_down(VK_X));
+                coord_fg.handle_candidate_scroll(-120);
+                coord_fg.handle_candidate_scroll(120);
+                coord_fg.handle_candidate_select(0);
+                assert_eq!(coord_fg.lock_state().recent_commit_chars, 1);
+                let hist = coord_fg.host.snapshot(sid).unwrap().committed_history;
+                assert!(
+                    hist.ends_with('你'),
+                    "round {round}: handle_candidate_select lost commit, hist={hist:?}"
+                );
+
+                // 4. Shift tap commit_pending_on_deactivate + toggle back
+                let _ = coord_fg.handle_key_event(&key_down(VK_J));
+                let _ = coord_fg.handle_key_event(&key_down(VK_X));
+                let shift_up = KeyEventData {
+                    key_code: keymap::VK_LSHIFT,
+                    scan_code: 0,
+                    modifiers: 0,
+                    event_type: EVENT_KEY_UP,
+                    toggles: 0,
+                    event_seq: 200 + round,
+                    prev_char: 0,
+                    seq_char: 0,
+                };
+                let shift_act = coord_fg.handle_key_event(&shift_up);
+                assert!(
+                    matches!(
+                        shift_act,
+                        BridgeKeyAction::InsertText {
+                            ref text,
+                            mode_changed: true,
+                            chinese_mode: false,
+                            ..
+                        } if text == "你"
+                    ),
+                    "round {round}: Shift tap commit mismatch: {shift_act:?}"
+                );
+                let restore = coord_fg.handle_key_event(&shift_up);
+                assert!(matches!(restore, BridgeKeyAction::StatusUpdate(ref s) if s.chinese_mode));
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("deadlock detected while committing concurrently with on_neural_refined");
+        stop.store(true, Ordering::Relaxed);
+        fg.join().expect("foreground test thread panicked");
+        bg.join().expect("background refinement thread panicked");
+    }
+
+    #[test]
+    fn phase3_concurrent_focus_loss_and_stale_revision_never_swallow_commit() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        let sid = coord.lock_state().active_session_id;
+
+        // Simulate Phase 2 completing Space commit while unlocked.
+        let commit_snap = coord
+            .host
+            .process_key_fast(sid, TigerKeyAction::Space, false)
+            .expect("expected Space snapshot");
+        assert_eq!(commit_snap.committed.as_deref(), Some("你"));
+
+        // Interleave concurrent focus loss and mode flip before Phase 3 relocks CoordState.
+        coord.handle_focus_lost(0, FocusLostReason::Thread);
+        coord.lock_state().chinese_mode = false;
+        while rx.try_recv().is_ok() {}
+
+        let action = coord.apply_snapshot_to_bridge_action(sid, true, commit_snap);
+        assert!(
+            matches!(
+                action,
+                BridgeKeyAction::InsertText {
+                    ref text,
+                    chinese_mode: false,
+                    ..
+                } if text == "你"
+            ),
+            "concurrent focus loss must never swallow commit and must reflect latest chinese_mode: {action:?}"
+        );
+        {
+            let st = coord.lock_state();
+            assert_eq!(
+                st.recent_commit_chars, 1,
+                "recent_commit_chars must still record committed text for same session"
+            );
+            assert!(
+                st.last_snapshot.is_none(),
+                "inactive focus must not overwrite cleared last_snapshot"
+            );
+        }
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::UpdateCandidates { .. }),
+                "inactive focus must not re-emit candidates UI"
+            );
+        }
+
+        // Stale revision guard: a snapshot older than `last_revision` must not regress UI state.
+        coord.lock_state().chinese_mode = true;
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let stale_snap = coord
+            .lock_state()
+            .last_snapshot
+            .clone()
+            .expect("expected active snapshot");
+        let newer_rev = stale_snap.revision + 50;
+        coord.lock_state().last_revision = newer_rev;
+        let _ = coord.apply_snapshot_to_bridge_action(sid, true, stale_snap);
+        assert_eq!(coord.lock_state().last_revision, newer_rev);
     }
 }

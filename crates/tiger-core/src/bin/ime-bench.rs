@@ -2,35 +2,81 @@
 
 mod bench_common;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bench_common::{char_to_action, levenshtein_chars, percentile_us, ArgCursor};
 use serde::{Deserialize, Serialize};
 use tiger_core::{AsyncEngineHost, Engine, Session};
 use tiger_types::{DecodeConfig, InputMode, KeyAction};
 
+const DEFAULT_2CODE_PACED_MS: u64 = 90;
+const MAX_PACED_CASES: usize = 4;
+const BUILTIN_2CODE_CASES: &[(&str, &str)] = &[
+    ("2code_builtin: 她的鞋底总是有一边", "她的鞋底总是有一边"),
+    ("2code_builtin: 回改过一次", "回改过一次"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeMode {
+    Standard,
+    TwoCode,
+}
+
+impl CodeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::TwoCode => "2code",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "standard" | "std" | "234" => Ok(Self::Standard),
+            "2code" | "two" | "2" => Ok(Self::TwoCode),
+            _ => Err(format!("invalid --code-mode '{s}' (expected: standard | 2code)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BenchArgs {
-    data_dir: PathBuf, corpus_path: Option<PathBuf>, iters: usize, warmup: usize,
-    with_learning: bool, json_output: bool,
+    data_dir: PathBuf,
+    corpus_path: Option<PathBuf>,
+    code_mode: CodeMode,
+    paced_ms: u64,
+    iters: usize,
+    warmup: usize,
+    with_learning: bool,
+    json_output: bool,
 }
 
 impl BenchArgs {
     fn parse() -> Result<Self, String> {
+        Self::parse_from(env::args().skip(1))
+    }
+
+    fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Self, String> {
         let (mut data_dir, mut corpus_path) = (PathBuf::from("data"), None);
+        let mut code_mode = CodeMode::Standard;
+        let mut paced_ms_opt: Option<u64> = None;
         let (mut iters, mut warmup) = (20usize, 3usize);
         let (mut with_learning, mut json_output) = (false, false);
-        let mut cur = ArgCursor::new(env::args().skip(1));
+        let mut cur = ArgCursor::new(iter);
         while let Some(flag) = cur.next_flag() {
             match flag {
                 "--help" | "-h" => { print_usage(); std::process::exit(0); }
                 "--data" => data_dir = cur.path("--data")?,
                 "--corpus" => corpus_path = Some(cur.path("--corpus")?),
+                "--code-mode" => code_mode = CodeMode::parse(cur.val("--code-mode")?)?,
+                "--paced-ms" => paced_ms_opt = Some(cur.parse_val("--paced-ms")?),
                 "--iters" => iters = cur.parse_val("--iters")?,
                 "--warmup" => warmup = cur.parse_val("--warmup")?,
                 "--with-learning" => with_learning = true,
@@ -39,7 +85,20 @@ impl BenchArgs {
             }
         }
         if iters == 0 { return Err("--iters must be >= 1".to_string()); }
-        Ok(Self { data_dir, corpus_path, iters, warmup, with_learning, json_output })
+        let paced_ms = paced_ms_opt.unwrap_or(match code_mode {
+            CodeMode::Standard => 0,
+            CodeMode::TwoCode => DEFAULT_2CODE_PACED_MS,
+        });
+        Ok(Self {
+            data_dir,
+            corpus_path,
+            code_mode,
+            paced_ms,
+            iters,
+            warmup,
+            with_learning,
+            json_output,
+        })
     }
 }
 
@@ -50,6 +109,8 @@ USAGE:\n  cargo run --release --bin ime-bench -- [OPTIONS]\n\n\
 OPTIONS:\n\
   --data <dir>         Path to data directory (default: ./data)\n\
   --corpus <path>      Custom corpus (.json demo format, .tsv expected\\tkeys, or .txt sentences)\n\
+  --code-mode <mode>   Tiger encoding mode: standard | 2code (default: standard)\n\
+  --paced-ms <ms>      Inter-key sleep for paced async commit benchmark (default: 0 for standard, 90 for 2code)\n\
   --iters <N>          Timed iterations over corpus (default: 20)\n\
   --warmup <N>         Warmup iterations before timing (default: 3)\n\
   --with-learning      Enable SQLite user learning during commit timing (default: off)\n\
@@ -96,13 +157,20 @@ struct StressReport {
 
 #[derive(Debug, Serialize)]
 struct AsyncHostReport {
-    commit_top1_hits: usize, commit_top1_rate: f64,
-    fast_keystroke_latency: LatencySummary, commit_latency: LatencySummary,
+    commit_top1_hits: usize,
+    commit_top1_rate: f64,
+    fast_keystroke_latency: LatencySummary,
+    commit_latency: LatencySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paced_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paced_commit_latency: Option<LatencySummary>,
     fast_keystroke_throughput_kps: f64,
 }
 
 #[derive(Debug, Serialize)]
 struct BenchReport {
+    code_mode: String,
     cold_start_ms: f64, warm_load_ms: Option<f64>, rss_after_load_kb: Option<u64>,
     dirty_footprint_after_load_kb: Option<u64>, dirty_footprint_after_stress_kb: Option<u64>,
     has_fivegram: bool, has_neural_lm: bool,
@@ -160,10 +228,81 @@ fn current_dirty_footprint_kb() -> Option<u64> {
     None
 }
 
-fn load_cases(corpus_path: &Path, engine: &Engine) -> Result<Vec<EvalCase>, String> {
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF)
+}
+
+fn encode_2code_sentence(engine: &Engine, sentence: &str) -> Option<String> {
+    let (mut out, mut ascii_buf) = (String::new(), String::new());
+    let flush_ascii = |buf: &mut String, out: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&engine.encode_sentence_hint(buf, false));
+            buf.clear();
+        }
+    };
+    for ch in sentence.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut out);
+            let info = engine.lookup_chars(&ch.to_string(), true);
+            let codes = info.first().map(|i| &i.codes).filter(|c| !c.is_empty())?;
+            let chosen = codes
+                .iter()
+                .find(|b| b.code.len() == 2)
+                .map_or_else(|| codes[0].code.chars().take(2).collect(), |b| b.code.clone());
+            out.push_str(&chosen);
+        } else if ch != ' ' || !ascii_buf.is_empty() {
+            ascii_buf.push(ch);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut out);
+    (!out.is_empty() && out.is_ascii()).then_some(out)
+}
+
+fn load_cases(
+    corpus_path: &Path,
+    is_default_corpus: bool,
+    code_mode: CodeMode,
+    engine: &Engine,
+) -> Result<Vec<EvalCase>, String> {
     let raw = fs::read_to_string(corpus_path).map_err(|e| format!("failed reading corpus {}: {e}", corpus_path.display()))?;
     if corpus_path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
         let scenarios: Vec<DemoScenario> = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON corpus {}: {e}", corpus_path.display()))?;
+        if code_mode == CodeMode::TwoCode {
+            let mut cases = Vec::new();
+            let mut seen = HashSet::new();
+            if is_default_corpus {
+                for &(id, sentence) in BUILTIN_2CODE_CASES {
+                    if seen.insert(sentence.to_string()) {
+                        if let Some(keys) = encode_2code_sentence(engine, sentence) {
+                            cases.push(EvalCase {
+                                id: id.to_string(),
+                                expected: sentence.to_string(),
+                                keystrokes: keys,
+                            });
+                        }
+                    }
+                }
+            }
+            for sc in scenarios {
+                for (idx, v) in sc.variants.into_iter().enumerate() {
+                    if is_default_corpus && !v.expected_output.chars().all(is_cjk) {
+                        continue;
+                    }
+                    if !seen.insert(v.expected_output.clone()) {
+                        continue;
+                    }
+                    if let Some(keys) = encode_2code_sentence(engine, &v.expected_output) {
+                        cases.push(EvalCase {
+                            id: format!("{}#{}[2code]", sc.id, idx + 1),
+                            expected: v.expected_output,
+                            keystrokes: keys,
+                        });
+                    }
+                }
+            }
+            return Ok(cases);
+        }
+
         let mut cases = Vec::new();
         for sc in scenarios {
             for (idx, v) in sc.variants.into_iter().enumerate() {
@@ -182,10 +321,18 @@ fn load_cases(corpus_path: &Path, engine: &Engine) -> Result<Vec<EvalCase>, Stri
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
         if let Some((expected, keys)) = trimmed.split_once('\t') {
-            cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: expected.trim().to_string(), keystrokes: keys.trim().to_string() });
+            let exp = expected.trim();
+            let keystrokes = match code_mode {
+                CodeMode::Standard => keys.trim().to_string(),
+                CodeMode::TwoCode => encode_2code_sentence(engine, exp).unwrap_or_else(|| keys.trim().to_string()),
+            };
+            cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: exp.to_string(), keystrokes });
         } else {
-            let encoded = engine.encode_sentence_hint(trimmed, false);
-            if !encoded.is_empty() {
+            let encoded = match code_mode {
+                CodeMode::Standard => Some(engine.encode_sentence_hint(trimmed, false)),
+                CodeMode::TwoCode => encode_2code_sentence(engine, trimmed),
+            };
+            if let Some(encoded) = encoded.filter(|s| !s.is_empty()) {
                 cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: trimmed.to_string(), keystrokes: encoded });
             }
         }
@@ -265,7 +412,14 @@ fn run_latency(engine: &Engine, cases: &[EvalCase], cfg: &DecodeConfig, warmup: 
     (summarize_ns(&key_ns), summarize_ns(&commit_ns), kps, buckets)
 }
 
-fn run_async_host_latency(engine: Arc<Engine>, cases: &[EvalCase], cfg: &DecodeConfig, warmup: usize, iters: usize) -> AsyncHostReport {
+fn run_async_host_latency(
+    engine: Arc<Engine>,
+    cases: &[EvalCase],
+    cfg: &DecodeConfig,
+    warmup: usize,
+    iters: usize,
+    paced_ms: u64,
+) -> AsyncHostReport {
     let host = AsyncEngineHost::new(engine);
     let sid = host.create_session(cfg.clone());
     for _ in 0..warmup {
@@ -293,10 +447,44 @@ fn run_async_host_latency(engine: Arc<Engine>, cases: &[EvalCase], cfg: &DecodeC
             }
         }
     }
+    let fast_keystroke_throughput_kps = fast_key_ns.len() as f64 / total_start.elapsed().as_secs_f64().max(1e-9);
+
+    let (paced_ms_report, paced_commit_latency) = if paced_ms > 0 {
+        let interval = Duration::from_millis(paced_ms);
+        let mut paced_commit_ns = Vec::new();
+        for (idx, case) in cases.iter().take(MAX_PACED_CASES).enumerate() {
+            let _ = host.reset_session(sid, true);
+            let chars: Vec<char> = case.keystrokes.chars().collect();
+            for &ch in &chars {
+                let _ = host.process_key_fast(sid, char_to_action(ch), false);
+                thread::sleep(interval);
+            }
+            // Exercise tail Backspace + retype before Space on half the representative subset.
+            if idx % 2 == 1 {
+                if let Some(&last_ch) = chars.last() {
+                    let _ = host.process_key_fast(sid, KeyAction::Backspace, false);
+                    thread::sleep(interval);
+                    let _ = host.process_key_fast(sid, char_to_action(last_ch), false);
+                    thread::sleep(interval);
+                }
+            }
+            let t0 = Instant::now();
+            let _ = host.process_key_fast(sid, KeyAction::Space, false);
+            paced_commit_ns.push(t0.elapsed().as_nanos());
+        }
+        (Some(paced_ms), Some(summarize_ns(&paced_commit_ns)))
+    } else {
+        (None, None)
+    };
+
     AsyncHostReport {
-        commit_top1_hits, commit_top1_rate: commit_top1_hits as f64 / cases.len().max(1) as f64,
-        fast_keystroke_latency: summarize_ns(&fast_key_ns), commit_latency: summarize_ns(&commit_ns),
-        fast_keystroke_throughput_kps: fast_key_ns.len() as f64 / total_start.elapsed().as_secs_f64().max(1e-9),
+        commit_top1_hits,
+        commit_top1_rate: commit_top1_hits as f64 / cases.len().max(1) as f64,
+        fast_keystroke_latency: summarize_ns(&fast_key_ns),
+        commit_latency: summarize_ns(&commit_ns),
+        paced_ms: paced_ms_report,
+        paced_commit_latency,
+        fast_keystroke_throughput_kps,
     }
 }
 
@@ -370,7 +558,7 @@ fn print_human_report(r: &BenchReport) {
         r.dirty_footprint_after_load_kb.map_or_else(|| "n/a".to_string(), |kb| kb.to_string()),
         r.dirty_footprint_after_stress_kb.map_or_else(|| "n/a".to_string(), |kb| kb.to_string()));
     println!("Dictionary   : {} chars ({} entries), {} EN words, {} bigrams, {} trigrams, {} phrases", r.tiger_char_count, r.tiger_code_entries, r.en_word_count, r.zh_bigram_count, r.zh_trigram_count, r.zh_phrase_count);
-    println!("Config       : learning={}, iters={}", r.learning_enabled, r.iters);
+    println!("Config       : code_mode={}, learning={}, iters={}", r.code_mode, r.learning_enabled, r.iters);
 
     let ac = &r.accuracy;
     println!("\n--- 1. Conversion Quality ({} cases) ---", ac.cases);
@@ -395,6 +583,10 @@ fn print_human_report(r: &BenchReport) {
     println!("\n--- 2b. Two-Phase AsyncEngineHost (Preemptible Stage-2) ---");
     fmt_lat_line("Fast Key", &r.async_host.fast_keystroke_latency);
     fmt_lat_line("Async Commit", &r.async_host.commit_latency);
+    if let Some(ref paced) = r.async_host.paced_commit_latency {
+        let label = format!("Paced({}ms)", r.async_host.paced_ms.unwrap_or(0));
+        fmt_lat_line(&label, paced);
+    }
     println!("Commit Top-1 : {}/{} ({:.2}%)  | Fast Throughput: {:.0} keys/sec", r.async_host.commit_top1_hits, ac.cases, r.async_host.commit_top1_rate * 100.0, r.async_host.fast_keystroke_throughput_kps);
 
     println!("\nLatency by Preedit Buffer Length:");
@@ -426,8 +618,9 @@ fn main() {
     drop(warm_engine);
     let stats = engine.stats();
 
+    let is_default_corpus = args.corpus_path.is_none();
     let corpus_path = args.corpus_path.unwrap_or_else(|| args.data_dir.join("demo_sentences.json"));
-    let cases = match load_cases(&corpus_path, &engine) {
+    let cases = match load_cases(&corpus_path, is_default_corpus, args.code_mode, &engine) {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => { eprintln!("corpus {} produced 0 evaluation cases", corpus_path.display()); std::process::exit(1); }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
@@ -438,7 +631,7 @@ fn main() {
     let accuracy = run_accuracy(&engine, &cases, &cfg);
     let (keystroke_latency, commit_latency, keystroke_throughput_kps, latency_by_buffer_len) =
         run_latency(&engine, &cases, &cfg, args.warmup, args.iters);
-    let async_host = run_async_host_latency(Arc::clone(&engine), &cases, &cfg, args.warmup, args.iters);
+    let async_host = run_async_host_latency(Arc::clone(&engine), &cases, &cfg, args.warmup, args.iters, args.paced_ms);
     let stress = run_stress(&engine, &cases, &cfg, args.iters);
     let stress_with_learning = if args.with_learning {
         let _ = engine.clear_user_habits(false, false);
@@ -452,6 +645,7 @@ fn main() {
     let _ = fs::remove_dir_all(&temp_user_dir);
 
     let report = BenchReport {
+        code_mode: args.code_mode.as_str().to_string(),
         cold_start_ms, warm_load_ms, rss_after_load_kb, dirty_footprint_after_load_kb,
         dirty_footprint_after_stress_kb, has_fivegram: stats.has_fivegram, has_neural_lm: stats.has_neural,
         tiger_char_count: stats.tiger_char_count, tiger_code_entries: stats.tiger_code_entries,
@@ -464,4 +658,73 @@ fn main() {
 
     if args.json_output { println!("{}", serde_json::to_string_pretty(&report).unwrap()); }
     else { print_human_report(&report); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiger_core::ModelSelection;
+
+    #[test]
+    fn parse_args_defaults_and_2code_pacing() {
+        let std_args = BenchArgs::parse_from(Vec::<String>::new()).unwrap();
+        assert_eq!(std_args.code_mode, CodeMode::Standard);
+        assert_eq!(std_args.paced_ms, 0);
+
+        let two_args = BenchArgs::parse_from(["--code-mode", "2code"].into_iter().map(str::to_string)).unwrap();
+        assert_eq!(two_args.code_mode, CodeMode::TwoCode);
+        assert_eq!(two_args.paced_ms, DEFAULT_2CODE_PACED_MS);
+
+        let two_no_pace = BenchArgs::parse_from(
+            ["--code-mode", "2code", "--paced-ms", "0"].into_iter().map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(two_no_pace.code_mode, CodeMode::TwoCode);
+        assert_eq!(two_no_pace.paced_ms, 0);
+
+        let std_paced = BenchArgs::parse_from(["--paced-ms", "45"].into_iter().map(str::to_string)).unwrap();
+        assert_eq!(std_paced.code_mode, CodeMode::Standard);
+        assert_eq!(std_paced.paced_ms, 45);
+
+        assert!(BenchArgs::parse_from(["--code-mode", "invalid"].into_iter().map(str::to_string)).is_err());
+    }
+
+    #[test]
+    fn encode_2code_builtin_cases_and_default_corpus() {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let engine = Engine::load_from_dir_with_options(
+            &data_dir,
+            None,
+            ModelSelection::Disabled,
+            &[],
+            ModelSelection::Disabled,
+            &[],
+        )
+        .expect("load core.tigerdict");
+
+        let long_keys = encode_2code_sentence(&engine, "她的鞋底总是有一边").expect("encode long 2code");
+        assert_eq!(long_keys.len(), 18, "expected 9 chars * 2 keys, got {long_keys}");
+        let short_keys = encode_2code_sentence(&engine, "回改过一次").expect("encode short 2code");
+        assert_eq!(short_keys.len(), 10, "expected 5 chars * 2 keys, got {short_keys}");
+
+        let cases = load_cases(
+            &data_dir.join("demo_sentences.json"),
+            true,
+            CodeMode::TwoCode,
+            &engine,
+        )
+        .expect("load 2code cases");
+        assert!(cases.iter().any(|c| c.expected == "她的鞋底总是有一边"));
+        assert!(cases.iter().any(|c| c.expected == "回改过一次"));
+        assert!(cases.len() >= 4);
+        for c in &cases {
+            assert_eq!(
+                c.keystrokes.len(),
+                c.expected.chars().count() * 2,
+                "case {} should be pure 2-code: {}",
+                c.id,
+                c.keystrokes
+            );
+        }
+    }
 }

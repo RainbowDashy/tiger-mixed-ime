@@ -13,6 +13,7 @@ pub mod pipe_scope;
 pub mod push;
 pub mod server;
 pub mod shared_render_frame;
+pub mod thread_qos;
 
 // macOS / Linux：UDS 请求/推送服务器 + POSIX SHM hostrender 写端。
 // Windows 的请求/推送管道主循环内联在 server.rs / push.rs（cfg(windows)）；
@@ -43,3 +44,4 @@ pub mod shared_memory_windows;
 
 pub use endpoint::{ServiceLock, acquire_service_lock};
 pub use host_render_sink::HostRenderSink;
+pub use thread_qos::boost_compute_worker_thread;
