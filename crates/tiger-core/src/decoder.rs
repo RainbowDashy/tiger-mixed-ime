@@ -601,6 +601,9 @@ impl IncrementalDecodeCache {
     pub fn has_cached_prefix(&self) -> bool { self.prefix_state.is_some() }
 
     #[cfg(test)]
+    pub fn has_neural_scratch(&self) -> bool { self.neural_scratch.is_some() }
+
+    #[cfg(test)]
     pub fn last_cached_key_len(&self) -> usize {
         self.prefix_state.as_ref().map_or(0, |p| p.total_keys)
     }
