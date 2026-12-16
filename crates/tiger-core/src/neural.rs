@@ -1884,6 +1884,7 @@ struct TeamShared {
     caller_waiting: AtomicBool,
     pass_active_atomic: AtomicBool,
     pass_cancelled: AtomicBool,
+    team_poisoned: AtomicBool,
     in_use: AtomicBool,
 }
 
@@ -1902,6 +1903,24 @@ struct PassLease<'a> {
 struct PassLease<'a>(std::marker::PhantomData<&'a ()>);
 
 #[cfg(not(target_arch = "wasm32"))]
+struct WorkerAliveGuard<'a> {
+    shared: &'a TeamShared,
+    clean_exit: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WorkerAliveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            self.shared.team_poisoned.store(true, Ordering::SeqCst);
+            self.shared.pass_cancelled.store(true, Ordering::SeqCst);
+            let _g = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.done_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct WorkerDoneGuard<'a> {
     shared: &'a TeamShared,
 }
@@ -1909,11 +1928,16 @@ struct WorkerDoneGuard<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for WorkerDoneGuard<'_> {
     fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+        if panicking {
+            self.shared.team_poisoned.store(true, Ordering::SeqCst);
+            self.shared.pass_cancelled.store(true, Ordering::SeqCst);
+        }
         let num_workers = self.shared.n_threads - 1;
         let finished = self.shared.done_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if finished == num_workers && self.shared.caller_waiting.load(Ordering::SeqCst) {
+        if (panicking || finished == num_workers) && self.shared.caller_waiting.load(Ordering::SeqCst) {
             let _g = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.done_cv.notify_one();
+            self.shared.done_cv.notify_all();
         }
     }
 }
@@ -2031,6 +2055,7 @@ fn execute_worker_job(shared: &TeamShared, tid: usize, w: usize) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compute_team_worker_loop(shared: Arc<TeamShared>, tid: usize) {
+    let mut alive = WorkerAliveGuard { shared: &shared, clean_exit: false };
     run_worker_thread_init();
     let w = tid - 1;
     let mut local_job_epoch = 0u64;
@@ -2065,6 +2090,7 @@ fn compute_team_worker_loop(shared: Arc<TeamShared>, tid: usize) {
         loop {
             if state.shutdown {
                 shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                alive.clean_exit = true;
                 return;
             }
             let j = shared.job_epoch.load(Ordering::SeqCst);
@@ -2111,6 +2137,7 @@ impl ComputeTeam {
             caller_waiting: AtomicBool::new(false),
             pass_active_atomic: AtomicBool::new(false),
             pass_cancelled: AtomicBool::new(false),
+            team_poisoned: AtomicBool::new(false),
             in_use: AtomicBool::new(false),
         });
         let mut workers = Vec::with_capacity(num_workers);
@@ -2141,7 +2168,14 @@ impl ComputeTeam {
     }
 
     fn try_acquire_pass(&self) -> Option<PassLease<'_>> {
+        if self.shared.team_poisoned.load(Ordering::Acquire) {
+            return None;
+        }
         if self.shared.in_use.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        if self.shared.team_poisoned.load(Ordering::Acquire) {
+            self.shared.in_use.store(false, Ordering::Release);
             return None;
         }
         self.shared.pass_cancelled.store(false, Ordering::Release);
@@ -2201,11 +2235,14 @@ impl PassLease<'_> {
         }
     }
 
-    fn wait_for_workers(&self, cancel: Option<NeuralCancelToken<'_>>) {
+    fn wait_for_workers(&self, cancel: Option<NeuralCancelToken<'_>>) -> bool {
         let num_workers = self.shared.n_threads - 1;
         let mut spins = 0u32;
         let mut spin_start: Option<Instant> = None;
         while self.shared.done_count.load(Ordering::Acquire) < num_workers {
+            if self.shared.team_poisoned.load(Ordering::Acquire) {
+                return false;
+            }
             if cancel.is_some_and(|c| c.is_cancelled()) {
                 self.shared.pass_cancelled.store(true, Ordering::Relaxed);
             }
@@ -2217,6 +2254,10 @@ impl PassLease<'_> {
                     let mut guard = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                     self.shared.caller_waiting.store(true, Ordering::SeqCst);
                     while self.shared.done_count.load(Ordering::SeqCst) < num_workers {
+                        if self.shared.team_poisoned.load(Ordering::SeqCst) {
+                            self.shared.caller_waiting.store(false, Ordering::SeqCst);
+                            return false;
+                        }
                         if cancel.is_some_and(|c| c.is_cancelled()) {
                             self.shared.pass_cancelled.store(true, Ordering::Relaxed);
                         }
@@ -2230,6 +2271,7 @@ impl PassLease<'_> {
                 }
             }
         }
+        !self.shared.team_poisoned.load(Ordering::Acquire)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2245,6 +2287,9 @@ impl PassLease<'_> {
         accumulate: bool,
         cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
+        if self.shared.team_poisoned.load(Ordering::Acquire) {
+            return None;
+        }
         let cols = mats[0].cols;
         {
             let mut dispatch = self.shared.dispatch.write().unwrap_or_else(|e| e.into_inner());
@@ -2305,8 +2350,8 @@ impl PassLease<'_> {
             }
         }
 
-        self.wait_for_workers(cancel);
-        if caller_cancelled
+        if !self.wait_for_workers(cancel)
+            || caller_cancelled
             || self.shared.pass_cancelled.load(Ordering::Relaxed)
             || cancel.is_some_and(|c| c.is_cancelled())
         {
@@ -2364,6 +2409,9 @@ impl PassLease<'_> {
         logz_sum: &mut [f32],
         cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
+        if self.shared.team_poisoned.load(Ordering::Acquire) {
+            return None;
+        }
         {
             let mut dispatch = self.shared.dispatch.write().unwrap_or_else(|e| e.into_inner());
             if dispatch
@@ -2416,8 +2464,8 @@ impl PassLease<'_> {
             }
         }
 
-        self.wait_for_workers(cancel);
-        if caller_cancelled
+        if !self.wait_for_workers(cancel)
+            || caller_cancelled
             || self.shared.pass_cancelled.load(Ordering::Relaxed)
             || cancel.is_some_and(|c| c.is_cancelled())
         {
@@ -7349,6 +7397,37 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             std::thread::yield_now();
         }
         assert!(hits.load(Ordering::SeqCst) >= 2, "expected >=2 worker init hook invocations");
+        drop(team);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_p1_1_compute_team_poisoned_worker_falls_back_without_hanging() {
+        let dummy = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
+        let team = ComputeTeam::spawn(dummy, 3).expect("spawn 3-thread team (2 workers)");
+        // Simulate an unexpected worker exit (panic unwind) via WorkerAliveGuard.
+        {
+            let _unclean = WorkerAliveGuard { shared: &team.shared, clean_exit: false };
+        }
+        assert!(team.shared.team_poisoned.load(Ordering::SeqCst));
+        assert!(
+            team.try_acquire_pass().is_none(),
+            "poisoned team must refuse new passes and fall back to single-threaded execution"
+        );
+        // Also verify wait_for_workers breaks out immediately when team_poisoned fires mid-wait.
+        let dummy2 = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
+        let team2 = ComputeTeam::spawn(dummy2, 3).expect("spawn second 3-thread team");
+        let lease = team2.try_acquire_pass().expect("healthy lease");
+        team2.shared.done_count.store(0, Ordering::SeqCst);
+        let shared_bg = Arc::clone(&team2.shared);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let _unclean = WorkerAliveGuard { shared: &shared_bg, clean_exit: false };
+        });
+        assert!(!lease.wait_for_workers(None), "wait_for_workers must return false instead of hanging");
+        killer.join().unwrap();
+        drop(lease);
+        drop(team2);
         drop(team);
     }
 

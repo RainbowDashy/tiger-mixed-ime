@@ -1057,12 +1057,18 @@ impl TigerCoordinator {
     }
 
     fn refresh_active_candidates(&self) {
-        let mut st = self.lock_state();
-        if !Self::has_preedit(&st.last_snapshot) {
+        let sid = {
+            let st = self.lock_state();
+            if !Self::has_preedit(&st.last_snapshot) {
+                return;
+            }
+            st.active_session_id
+        };
+        let Some(snap) = self.host.snapshot(sid) else {
             return;
-        }
-        let sid = st.active_session_id;
-        if let Some(snap) = self.host.snapshot(sid) {
+        };
+        let mut st = self.lock_state();
+        if st.ime_active && st.active_session_id == sid && snap.revision >= st.last_revision {
             st.last_revision = snap.revision;
             if st.selected >= snap.candidates.len() {
                 st.selected = 0;
@@ -1315,22 +1321,27 @@ impl TigerCoordinator {
         committed
     }
 
-    fn apply_input_block_state(&self, st: &mut CoordState, blocked: bool) {
+    /// Updates `st.input_blocked` and UI state under `CoordState`, returning `Some(sid)` when the
+    /// caller should call `self.host.reset_session(sid, false)` AFTER releasing `CoordState`.
+    fn apply_input_block_state(&self, st: &mut CoordState, blocked: bool) -> Option<u64> {
         if st.input_blocked == blocked {
-            return;
+            return None;
         }
         st.input_blocked = blocked;
-        if blocked {
+        let reset_sid = if blocked {
             let sid = st.active_session_id;
-            let _ = self.host.reset_session(sid, false);
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
             st.recent_commit_chars = 0;
             self.dismiss_menu_if_open(st);
             self.hide_candidates(st);
-        }
+            Some(sid)
+        } else {
+            None
+        };
         self.broadcast_state(st);
+        reset_sid
     }
 
     fn build_self_drawn_main_menu(&self, st: &CoordState) -> Vec<MenuItemSpec> {
@@ -1724,7 +1735,7 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
-        let (status, _traditional, _input_blocked, _toolbar_visible) = {
+        let (status, _traditional, _input_blocked, _toolbar_visible, reset_sid) = {
             let mut st = self.lock_state();
             st.ime_active = true;
             if let Some(caps) = query_caps_lock_state() {
@@ -1732,7 +1743,7 @@ impl MessageHandler for TigerCoordinator {
             }
             self.ensure_session_for_client(&mut st, data.client_token);
             let blocked = data.disabled || (data.input_scope_mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
-            self.apply_input_block_state(&mut st, blocked);
+            let reset_sid = self.apply_input_block_state(&mut st, blocked);
             if data.x != 0 || data.y != 0 {
                 st.caret_x = data.x;
                 st.caret_y = data.y;
@@ -1750,8 +1761,12 @@ impl MessageHandler for TigerCoordinator {
                 self.host.default_config().traditional_output,
                 st.input_blocked,
                 st.toolbar_visible,
+                reset_sid,
             )
         };
+        if let Some(sid) = reset_sid {
+            let _ = self.host.reset_session(sid, false);
+        }
         #[cfg(windows)]
         {
             if _toolbar_visible {
@@ -1768,34 +1783,42 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_input_state_report(&self, pid: u32, disabled: bool, _reason: u8, mask: u64) {
-        let mut st = self.lock_state();
-        let active_pid = (st.active_client >> 32) as u32;
-        if pid != 0 && active_pid != 0 && pid != active_pid {
-            return;
+        let reset_sid = {
+            let mut st = self.lock_state();
+            let active_pid = (st.active_client >> 32) as u32;
+            if pid != 0 && active_pid != 0 && pid != active_pid {
+                return;
+            }
+            let blocked = disabled || (mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
+            self.apply_input_block_state(&mut st, blocked)
+        };
+        if let Some(sid) = reset_sid {
+            let _ = self.host.reset_session(sid, false);
         }
-        let blocked = disabled || (mask & INPUT_SCOPE_PASSWORD_BIT) != 0;
-        self.apply_input_block_state(&mut st, blocked);
     }
 
     fn handle_focus_lost(&self, client_token: u64, reason: FocusLostReason) {
         if matches!(reason, FocusLostReason::CtxLost) {
             return;
         }
-        let mut st = self.lock_state();
-        if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
-            return;
-        }
-        st.ime_active = false;
-        let sid = st.active_session_id;
+        let sid = {
+            let mut st = self.lock_state();
+            if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
+                return;
+            }
+            st.ime_active = false;
+            let sid = st.active_session_id;
+            st.last_snapshot = None;
+            st.selected = 0;
+            st.hover = -1;
+            st.recent_commit_chars = 0;
+            self.dismiss_menu_if_open(&mut st);
+            self.hide_candidates(&mut st);
+            #[cfg(windows)]
+            self.ui_tx.send(UiCommand::HideToolbar);
+            sid
+        };
         let _ = self.host.reset_session(sid, false);
-        st.last_snapshot = None;
-        st.selected = 0;
-        st.hover = -1;
-        st.recent_commit_chars = 0;
-        self.dismiss_menu_if_open(&mut st);
-        self.hide_candidates(&mut st);
-        #[cfg(windows)]
-        self.ui_tx.send(UiCommand::HideToolbar);
     }
 
     fn handle_ime_activated(&self, client_token: u64) -> Option<StatusUpdateData> {
@@ -1827,21 +1850,24 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_ime_deactivated(&self, client_token: u64) {
-        let mut st = self.lock_state();
-        if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
-            return;
-        }
-        st.ime_active = false;
-        let sid = st.active_session_id;
+        let sid = {
+            let mut st = self.lock_state();
+            if client_token != 0 && st.active_client != 0 && client_token != st.active_client {
+                return;
+            }
+            st.ime_active = false;
+            let sid = st.active_session_id;
+            st.last_snapshot = None;
+            st.selected = 0;
+            st.hover = -1;
+            st.recent_commit_chars = 0;
+            self.dismiss_menu_if_open(&mut st);
+            self.hide_candidates(&mut st);
+            #[cfg(windows)]
+            self.ui_tx.send(UiCommand::HideToolbar);
+            sid
+        };
         let _ = self.host.reset_session(sid, false);
-        st.last_snapshot = None;
-        st.selected = 0;
-        st.hover = -1;
-        st.recent_commit_chars = 0;
-        self.dismiss_menu_if_open(&mut st);
-        self.hide_candidates(&mut st);
-        #[cfg(windows)]
-        self.ui_tx.send(UiCommand::HideToolbar);
     }
 
     fn handle_mode_notify(&self, _flags: u32) {}
@@ -1891,14 +1917,17 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_composition_terminated(&self) {
-        let mut st = self.lock_state();
-        let sid = st.active_session_id;
+        let sid = {
+            let mut st = self.lock_state();
+            let sid = st.active_session_id;
+            st.last_snapshot = None;
+            st.selected = 0;
+            st.hover = -1;
+            self.dismiss_menu_if_open(&mut st);
+            self.hide_candidates(&mut st);
+            sid
+        };
         let _ = self.host.reset_session(sid, false);
-        st.last_snapshot = None;
-        st.selected = 0;
-        st.hover = -1;
-        self.dismiss_menu_if_open(&mut st);
-        self.hide_candidates(&mut st);
     }
 
     fn handle_caret_update(&self, data: &CaretData) {
@@ -2010,16 +2039,19 @@ impl MessageHandler for TigerCoordinator {
         if page_local_index < 0 {
             return;
         }
-        let (sid, blocked) = {
+        let (sid, active_client, blocked) = {
             let mut st = self.lock_state();
             self.dismiss_menu_if_open(&mut st);
-            (st.active_session_id, st.input_blocked)
+            (st.active_session_id, st.active_client, st.input_blocked)
         };
+        if blocked {
+            return;
+        }
         let idx_1based = (page_local_index as usize) + 1;
         let Some(snap) = self.host.process_key(
             sid,
             TigerKeyAction::SelectCandidate { index: idx_1based },
-            blocked,
+            false,
         ) else {
             return;
         };
@@ -2044,7 +2076,13 @@ impl MessageHandler for TigerCoordinator {
                     self.emit_candidates_ui(&mut st);
                 }
             }
-            (!committed.is_empty()).then(|| {
+            // Only push to the globally active client if focus has NOT moved to another window
+            // or a password/disabled field while `process_key` ran unlocked (fixes P0-2).
+            let same_live_target = st.ime_active
+                && !st.input_blocked
+                && st.active_session_id == sid
+                && st.active_client == active_client;
+            (same_live_target && !committed.is_empty()).then(|| {
                 encode_commit_text(
                     &committed,
                     new_comp.as_deref(),
@@ -3526,5 +3564,27 @@ mod tests {
         coord.lock_state().last_revision = newer_rev;
         let _ = coord.apply_snapshot_to_bridge_action(sid, true, stale_snap);
         assert_eq!(coord.lock_state().last_revision, newer_rev);
+    }
+
+    #[test]
+    fn p0_2_candidate_select_blocked_never_commits_and_refresh_unlocks_cleanly() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        let _ = coord.handle_key_event(&key_down(VK_X));
+        let sid = coord.lock_state().active_session_id;
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+
+        // Verify refresh_active_candidates runs unlocked without dropping preedit.
+        coord.refresh_active_candidates();
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+
+        // If input becomes blocked (e.g. password field) before click dispatch, candidate select
+        // must return early without mutating or pushing a commit.
+        coord.lock_state().input_blocked = true;
+        coord.handle_candidate_select(0);
+        assert!(
+            coord.host.snapshot(sid).unwrap().committed_history.is_empty(),
+            "blocked input must not commit candidate on click"
+        );
     }
 }

@@ -275,14 +275,15 @@ fn handle_client(
     use windows::Win32::Foundation::*;
     use windows::Win32::Storage::FileSystem::*;
 
-    // 键处理线程提到 HIGHEST（进程保持 Normal）：hybrid CPU 下同核常驻线程会抢占时间片，
-    // 表现为出候选顿挫。失败静默，只影响延迟上限。
+    // 键处理线程提到 HIGHEST 并关闭 Win11 EcoQoS（进程保持 Normal）：hybrid CPU 下同核常驻
+    // 线程或 E-core 降频会拖慢出候选及同步冷空格 ComputeTeam tid=0 屏障。失败静默。
     unsafe {
         let _ = windows::Win32::System::Threading::SetThreadPriority(
             windows::Win32::System::Threading::GetCurrentThread(),
             windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
         );
     }
+    crate::thread_qos::disable_current_thread_power_throttling();
 
     // 连接建立即通知（此时 `ctx.pid` 现成可用）。放在读循环之前不会丢消息：命名管道有内核
     // 缓冲，本调用只推迟本连接读第一条消息，每连接一次。

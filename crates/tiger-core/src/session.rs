@@ -307,6 +307,16 @@ impl Session {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
+    pub(crate) fn has_preedit(&self) -> bool { !self.atoms.is_empty() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_private_decode_neural_scratch(&self) -> bool {
+        self.decode_cache.has_neural_scratch()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(crate) fn has_refined_exact_cache(&self) -> bool { self.refined_exact_cache.is_some() }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -528,18 +538,30 @@ impl Session {
     }
 
     pub fn set_config(&mut self, engine: &Engine, config: DecodeConfig) -> SessionSnapshot {
+        self.set_config_with_external_full_cache(engine, config, None)
+    }
+
+    pub(crate) fn set_config_with_external_full_cache(
+        &mut self,
+        engine: &Engine,
+        config: DecodeConfig,
+        mut full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> SessionSnapshot {
         self.bump_revision();
         self.config = config;
         self.frozen_prefix.clear();
         self.frozen_revisions = None;
         self.fast_cache.clear();
         self.decode_cache.clear();
+        if let Some(fc) = full_cache.as_deref_mut() {
+            fc.clear();
+        }
         self.refined_exact_cache = None;
         self.clear_stage1_display_cache();
         self.page_index = 0;
         self.last_committed = None;
         self.last_event_note = "Updated decoder configuration".to_string();
-        self.recompute_and_snapshot(engine)
+        self.recompute_and_snapshot_with_options(engine, None, None, false, full_cache)
     }
 
     pub fn reset(&mut self, clear_history: bool, engine: &Engine) -> SessionSnapshot {
@@ -940,6 +962,9 @@ impl Session {
         self.last_event_note = if delta > 0 { "PageNext: advanced candidate page" } else { "PagePrev: moved to previous candidate page" }.to_string();
         let parsed = parse_atoms(&self.atoms);
         if let Some(decoded) = self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref()) {
+            self.frozen_prefix = decoded.updated_frozen.clone();
+            let revs = self.engine_revisions(engine);
+            self.frozen_revisions = (!self.frozen_prefix.is_empty()).then_some(revs);
             let committed = self.last_committed.clone();
             return self.build_paged_snapshot(parsed, decoded, 0, committed, Stage1CachePolicy::Clear, false);
         }

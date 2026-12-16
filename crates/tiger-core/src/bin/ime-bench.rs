@@ -432,6 +432,8 @@ fn run_async_host_latency(
             let _ = host.process_key_fast(sid, KeyAction::Space, false);
         }
     }
+    // Snapshot stats after warmup so reported counters reflect only timed runs (not warmup).
+    let stats_before_timed = host.stats();
     let (mut fast_key_ns, mut commit_ns, mut commit_top1_hits) = (Vec::new(), Vec::new(), 0usize);
     let total_start = Instant::now();
     for iter_idx in 0..iters {
@@ -480,7 +482,7 @@ fn run_async_host_latency(
         (None, None)
     };
 
-    let host_stats = host.stats();
+    let stats_after_timed = host.stats();
     AsyncHostReport {
         commit_top1_hits,
         commit_top1_rate: commit_top1_hits as f64 / cases.len().max(1) as f64,
@@ -488,9 +490,9 @@ fn run_async_host_latency(
         commit_latency: summarize_ns(&commit_ns),
         paced_ms: paced_ms_report,
         paced_commit_latency,
-        join_hits: host_stats.join_hits,
-        takeover_hits: host_stats.takeover_hits,
-        odd_key_exemptions: host_stats.odd_key_exemptions,
+        join_hits: stats_after_timed.join_hits.saturating_sub(stats_before_timed.join_hits),
+        takeover_hits: stats_after_timed.takeover_hits.saturating_sub(stats_before_timed.takeover_hits),
+        odd_key_exemptions: stats_after_timed.odd_key_exemptions.saturating_sub(stats_before_timed.odd_key_exemptions),
         fast_keystroke_throughput_kps,
     }
 }

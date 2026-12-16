@@ -555,6 +555,31 @@ mod async_host {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) fn session_has_private_decode_neural_scratch(&self, session_id: u64) -> bool {
+            let Some(entry) = self.get_entry(session_id) else { return false };
+            let has = lock_unpoison(&entry.session).has_private_decode_neural_scratch();
+            has
+        }
+
+        #[cfg(test)]
+        pub(crate) fn spawn_checked_out_hold_for_test(&self, session_id: u64, hold: std::time::Duration) -> thread::JoinHandle<()> {
+            let entry = self.get_entry(session_id).expect("session exists");
+            {
+                let mut slot = lock_unpoison(&entry.full_slot.0);
+                while slot.checked_out {
+                    slot = entry.full_slot.1.wait(slot).unwrap_or_else(|p| p.into_inner());
+                }
+                slot.checked_out = true;
+            }
+            thread::spawn(move || {
+                thread::sleep(hold);
+                let mut slot = lock_unpoison(&entry.full_slot.0);
+                slot.checked_out = false;
+                entry.full_slot.1.notify_all();
+            })
+        }
+
         fn all_entries(&self) -> Vec<(u64, Arc<SessionEntry>)> {
             lock_unpoison(&self.shared.sessions).entries.iter().map(|(&id, (e, _))| (id, Arc::clone(e))).collect()
         }
@@ -604,6 +629,37 @@ mod async_host {
             lock_unpoison(&self.shared.full_cache_pool).reset(session_id, drop_all);
         }
 
+        fn apply_session_config(
+            &self,
+            session_id: u64,
+            entry: &SessionEntry,
+            engine: &Engine,
+            config: DecodeConfig,
+        ) -> SessionSnapshot {
+            let use_pooled = engine.has_neural() && lock_unpoison(&entry.session).has_preedit();
+            if !use_pooled {
+                self.reset_pooled_full_cache(session_id, entry, false);
+                return lock_unpoison(&entry.session).set_config_with_external_full_cache(engine, config, None);
+            }
+            {
+                let (lock, cvar) = &entry.full_slot;
+                let mut slot = lock_unpoison(lock);
+                while slot.checked_out {
+                    slot = cvar.wait(slot).unwrap_or_else(|p| p.into_inner());
+                }
+                slot.checked_out = true;
+                slot.joined_output = None;
+            }
+            let (mut guard, _) = FullCacheGuard::checkout(&self.shared, entry, session_id, false);
+            let snap = lock_unpoison(&entry.session).set_config_with_external_full_cache(
+                engine,
+                config,
+                Some(guard.cache_mut()),
+            );
+            drop(guard);
+            snap
+        }
+
         pub fn update_default_config(&self, config: DecodeConfig) -> Result<DecodeConfig, String> {
             if let Some(udir) = self.shared.user_dir.as_deref() {
                 save_persisted_config(udir, &config)?;
@@ -613,7 +669,7 @@ mod async_host {
             engine.set_enabled_packs(&config.enabled_packs);
             for (session_id, entry) in self.all_entries() {
                 self.preempt_and_mark_polled(session_id, &entry);
-                let _ = lock_unpoison(&entry.session).set_config(&engine, config.clone());
+                let _ = self.apply_session_config(session_id, &entry, &engine, config.clone());
             }
             Ok(config)
         }
@@ -638,11 +694,10 @@ mod async_host {
             for (session_id, entry) in self.all_entries() {
                 self.preempt_and_mark_polled(session_id, &entry);
                 self.reset_pooled_full_cache(session_id, &entry, true);
-                let mut session = lock_unpoison(&entry.session);
                 if let Some(cfg) = &new_config {
-                    let _ = session.set_config(&new_engine, cfg.clone());
+                    let _ = self.apply_session_config(session_id, &entry, &new_engine, cfg.clone());
                 } else {
-                    session.invalidate_decode_cache();
+                    lock_unpoison(&entry.session).invalidate_decode_cache();
                 }
             }
             Ok(new_stats)
@@ -720,7 +775,7 @@ mod async_host {
             let entry = self.touch_entry(session_id)?;
             self.preempt_and_mark_polled(session_id, &entry);
             let engine = self.engine();
-            let snap = lock_unpoison(&entry.session).set_config(&engine, config);
+            let snap = self.apply_session_config(session_id, &entry, &engine, config);
             Some(snap)
         }
 
@@ -1110,7 +1165,17 @@ mod async_host {
             let eng_revs = pending.engine_revisions();
 
             let claimed = {
-                let mut slot = lock_unpoison(&entry.full_slot.0);
+                let (lock, cvar) = &entry.full_slot;
+                let mut slot = lock_unpoison(lock);
+                // Wait for any departing foreground RAII guard to finish returning `full_cache`
+                // instead of dropping this already-dequeued job (fixes P0-1 lost wakeup / hang).
+                while slot.checked_out
+                    && !entry.destroyed.load(Ordering::Acquire)
+                    && entry.key_gen.load(Ordering::Acquire) == expected_key_gen
+                    && entry.worker_cancel_gen.load(Ordering::Acquire) == expected_cancel_gen
+                {
+                    slot = cvar.wait(slot).unwrap_or_else(|p| p.into_inner());
+                }
                 if slot.checked_out
                     || entry.destroyed.load(Ordering::Acquire)
                     || entry.key_gen.load(Ordering::Acquire) != expected_key_gen
@@ -1629,5 +1694,59 @@ mod tests {
         // Give the background worker a moment to finish any in-flight cancelled job on destroyed sessions.
         thread::sleep(Duration::from_millis(20));
         assert_eq!(host.full_cache_pool_len(), 0, "destroying all sessions must release all pooled caches");
+    }
+
+    #[test]
+    fn test_p0_1_worker_loop_waits_for_checked_out_slot_instead_of_dropping_job() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+        // Hold `slot.checked_out = true` across the keystroke enqueue window (simulating a departing
+        // foreground RAII guard between session unlock and full_slot release).
+        let holder = host.spawn_checked_out_hold_for_test(sid, Duration::from_millis(30));
+        let snap = fast_type(&host, sid, "wfjr");
+        assert!(snap.neural_pending && snap.candidates[0].text == "写人");
+        holder.join().unwrap();
+
+        // Worker must have waited for `checked_out == false` rather than dropping the dequeued job!
+        let refined = wait_for_refined(&host, sid, snap.revision);
+        assert_eq!(refined.revision, snap.revision);
+        assert!(!refined.neural_pending);
+        assert_eq!(refined.candidates[0].text, "写仅");
+    }
+
+    #[test]
+    fn test_p1_3_set_config_and_update_default_config_keep_neural_scratch_pooled() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
+        let sid = host.create_session(cfg.clone());
+        let _idle_sid = host.create_session(cfg.clone());
+        let _ = fast_type(&host, sid, "wfjr");
+
+        let snap1 = host.set_config(sid, DecodeConfig { page_size: 4, ..cfg.clone() }).unwrap();
+        assert_eq!(snap1.candidates[0].text, "写仅");
+        assert!(
+            !host.session_has_private_decode_neural_scratch(sid),
+            "set_config must route neural scratch through pooled FullCacheGuard, not Session.decode_cache"
+        );
+
+        let _ = host.update_default_config(DecodeConfig { page_size: 5, ..cfg }).unwrap();
+        assert!(
+            !host.session_has_private_decode_neural_scratch(sid),
+            "update_default_config must not leak private NeuralScratch into Session.decode_cache"
+        );
+        assert!(host.full_cache_pool_len() <= 2);
+    }
+
+    #[test]
+    fn test_non_neural_space_commit_uses_session_cache_without_pooling() {
+        let engine = Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap());
+        assert!(!engine.has_neural());
+        let host = AsyncEngineHost::new(engine);
+        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+        let snap = fast_type(&host, sid, "wfjr");
+        assert!(!snap.neural_pending && snap.candidates[0].text == "写人");
+        let commit = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
+        assert_eq!(commit.committed.as_deref(), Some("写人"));
+        assert_eq!(host.full_cache_pool_len(), 0, "non-neural engine must not allocate pooled full caches");
     }
 }
