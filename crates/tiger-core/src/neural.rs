@@ -8,8 +8,14 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Arc, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 use tiger_mmap::MmapBytes;
 
@@ -25,7 +31,16 @@ const MAX_HIST_TOKENS: usize = 24;
 const MAX_WEIGHTS_TRAILING_PAD: usize = 64;
 const LOGZ_V_CHUNK: usize = 8;
 const TILE_4X128_BYTES: usize = 272;
-const TILE_M_BLK: usize = 64;
+const TILE_M_BLK: usize = 128;
+const ASYNC_SLAB_SPLIT_MIN_DELTA: usize = 24;
+const ASYNC_SLAB0_MIN: usize = 16;
+const ASYNC_SLAB0_MAX: usize = 28;
+#[cfg(not(target_arch = "wasm32"))]
+const TEAM_MATMUL_MIN_WORK: usize = 32_768;
+#[cfg(not(target_arch = "wasm32"))]
+const TEAM_EXACT_Z_MIN_SCORED: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const TEAM_SPIN_BUDGET: Duration = Duration::from_micros(150);
 static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PAD_ID: u16 = 0;
@@ -74,6 +89,29 @@ impl<'a> NeuralCancelToken<'a> {
     #[inline]
     pub fn is_cancelled(self) -> bool {
         self.latest_seq.load(Ordering::Relaxed) != self.expected_seq
+    }
+}
+
+/// Platform-agnostic worker thread initialization hook invoked when resident compute or async
+/// worker threads start (e.g., to configure OS QoS / scheduling hints).
+#[cfg(not(target_arch = "wasm32"))]
+pub type WorkerThreadInit = Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static WORKER_THREAD_INIT: RwLock<Option<WorkerThreadInit>> = RwLock::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_worker_thread_init(hook: WorkerThreadInit) {
+    if let Ok(mut slot) = WORKER_THREAD_INIT.write() {
+        *slot = Some(hook);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_worker_thread_init() {
+    let hook = WORKER_THREAD_INIT.read().ok().and_then(|slot| slot.clone());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -193,7 +231,7 @@ struct QLinearInt4G64 {
 ///       for column `p` (`((b[p] << 4) as i8) >> 4`); high nibble (`bits 4..7`) is `s_w[p + 64]`
 ///       for column `p + 64` (`(b[p] as i8) >> 4`).
 ///     - Packing formula: `b[p] = (((s_w[p + 64] as i8) as u8) << 4) | (((s_w[p] as i8) as u8) & 0x0F)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default)]
 struct QLinearTile4x128 {
     rows: usize,
     cols: usize,
@@ -291,7 +329,7 @@ struct TransformerLayer {
     ffn_norm_w: FloatTable, w_gate: QLinear, w_up: QLinear, w_down: QLinear,
 }
 
-const MAX_KV_CACHE_NODES: usize = 96;
+const MAX_KV_CACHE_NODES: usize = 256;
 const IDLE_BUF_CAP_FLOATS: usize = 49_152;
 
 /// IEEE 754 binary32 -> binary16 round-to-nearest-even conversion in pure safe Rust,
@@ -392,10 +430,15 @@ impl NeuralKvTrie {
     }
 
     fn reserve(&mut self, parent: Option<usize>, token: u16, pinned: &[bool], nn: &TinyTransformerLm) -> Option<usize> {
-        let slot = if self.nodes.len() < MAX_KV_CACHE_NODES {
+        let slot = if let Some(free) = (0..self.nodes.len())
+            .find(|&i| !pinned[i] && !self.nodes[i].valid && self.nodes[i].children == 0)
+        {
+            free
+        } else if self.nodes.len() < MAX_KV_CACHE_NODES {
             self.nodes.len()
         } else {
-            (0..self.nodes.len()).filter(|&i| !pinned[i] && self.nodes[i].children == 0)
+            (0..self.nodes.len())
+                .filter(|&i| !pinned[i] && self.nodes[i].children == 0)
                 .min_by_key(|&i| self.nodes[i].used)?
         };
         if slot < self.nodes.len() {
@@ -405,7 +448,13 @@ impl NeuralKvTrie {
         let kv_len = nn.n_layers * nn.n_kv_heads * nn.head_dim;
         if slot == self.nodes.len() {
             if self.nodes.capacity() == self.nodes.len() {
-                let add = MAX_KV_CACHE_NODES.saturating_sub(self.nodes.len());
+                let next_cap = if self.nodes.is_empty() {
+                    64
+                } else {
+                    self.nodes.len().saturating_mul(2)
+                }
+                .min(MAX_KV_CACHE_NODES);
+                let add = next_cap.saturating_sub(self.nodes.len());
                 self.nodes.reserve_exact(add);
                 self.k_arena.reserve_exact(add * kv_len);
                 self.v_arena.reserve_exact(add * kv_len);
@@ -671,9 +720,11 @@ fn dot_i8_128_4x1(w: &[[i8; 128]; 4], x0: &[i8; 128]) -> [i32; 4] {
 }
 
 /// Safe-Rust `4 rows x 2 cols` pairwise (`i16 x i16 -> i32`) microkernel for `x86_64` (`x86-64-v3`).
-/// Emits textbook zero-spill 256-bit `vpmaddwd` + `vpaddd` (`13/16` YMM registers, `0` `%rsp` spills).
+/// Emits textbook zero-spill 256-bit `vpmaddwd` + `vpaddd` (`13/16` YMM registers, `0` `%rsp` spills)
+/// when inlined into `tile4x128_eval_group_i16_4x2` (which uses `as_chunks::<2>()` so no bounds
+/// checks inhibit LLVM's SLP vectorizer).
 #[cfg(any(target_arch = "x86_64", test))]
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::needless_range_loop)]
 fn dot_i16_128_4x2_pairwise(
     w: &[[i16; 128]; 4], x0: &[i16; 128], x1: &[i16; 128],
@@ -770,6 +821,43 @@ fn tile4x128_eval_block_i8_4x4(
 }
 
 #[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tile4x128_eval_group_i16_4x2(
+    w: &[[i16; 128]; 4],
+    ws: &[f32; 4],
+    wzb: &[f32; 4],
+    xg: &[[i16; 128]],
+    xsg: &[f32],
+    xmg: &[f32],
+    m_len: usize,
+    sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let m_len = m_len.min(xg.len()).min(xsg.len()).min(xmg.len()).min(TILE_M_BLK);
+    let (xg_pairs, xg_rem) = xg[..m_len].as_chunks::<2>();
+    let (xs_pairs, xs_rem) = xsg[..m_len].as_chunks::<2>();
+    let (xm_pairs, xm_rem) = xmg[..m_len].as_chunks::<2>();
+    for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
+        let c = idx * 2;
+        let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
+        let (xs0, xs1) = (xsp[0], xsp[1]);
+        let (xm0, xm1) = (xmp[0], xmp[1]);
+        for r in 0..4 {
+            let (s, zb) = (ws[r], wzb[r]);
+            sums[r][c] += fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
+            sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
+        }
+    }
+    if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
+        let c = xg_pairs.len() * 2;
+        let dots = dot_i16_128_4x2_pairwise(w, x0, x0);
+        for r in 0..4 {
+            sums[r][c] += fma_f32(dots[r][0] as f32, ws[r] * xs, wzb[r] * xsum);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
 fn tile4x128_eval_block_i16_4x2(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
@@ -782,23 +870,7 @@ fn tile4x128_eval_block_i16_4x2(
         let xg = &x_groups[g_off..g_off + m_len];
         let xsg = &quant.scales[g_off..g_off + m_len];
         let xmg = &quant.sums[g_off..g_off + m_len];
-        let mut c = 0usize;
-        while c + 2 <= m_len {
-            let dots = dot_i16_128_4x2_pairwise(&w, &xg[c], &xg[c + 1]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                sums[r][c] += fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
-                sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
-            }
-            c += 2;
-        }
-        if c < m_len {
-            let dots = dot_i16_128_4x2_pairwise(&w, &xg[c], &xg[c]);
-            let (xs, xsum) = (xsg[c], xmg[c]);
-            for r in 0..4 {
-                sums[r][c] += fma_f32(dots[r][0] as f32, ws[r] * xs, wzb[r] * xsum);
-            }
-        }
+        tile4x128_eval_group_i16_4x2(&w, &ws, &wzb, xg, xsg, xmg, m_len, sums);
     }
 }
 
@@ -848,18 +920,28 @@ fn tile4x128_eval_block_arch(
     { tile4x128_eval_block_i8_4x4(rb_tiles, quant, m_nodes, m_base, m_len, sums); }
 }
 
-/// Hoisted-L1 multi-arch SIMD GEMM for `QLinearTile4x128`.
+/// Hoisted-L1 multi-arch SIMD GEMM for a contiguous row-block range `[rb_start, rb_end)` of `QLinearTile4x128`.
 #[allow(clippy::too_many_arguments)]
-fn tile4x128_matmul_tiled(
-    data: &[u8], q: &QLinearTile4x128, quant: &QuantizedActivations, m_nodes: usize,
-    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
+fn tile4x128_matmul_rb_range(
+    data: &[u8],
+    q: &QLinearTile4x128,
+    quant: &QuantizedActivations,
+    m_nodes: usize,
+    rb_start: usize,
+    rb_end: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_r_base: usize,
+    accumulate: bool,
+    mut is_cancelled: impl FnMut(usize) -> bool,
 ) -> Option<()> {
     let tiles = data[q.w_off..q.w_off + q.w_len].as_chunks::<TILE_4X128_BYTES>().0;
     let (rows, groups) = (q.rows, q.groups_per_row);
-    for rb in 0..q.row_blocks {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+    for rb in rb_start..rb_end {
+        if is_cancelled(rb) { return None; }
         let r_base = rb * 4;
         let valid_rows = (rows - r_base).min(4);
+        let out_r = out_r_base + (rb - rb_start) * 4;
         let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
         let mut m_base = 0usize;
         while m_base < m_nodes {
@@ -869,11 +951,68 @@ fn tile4x128_matmul_tiled(
             if valid_rows == 4 {
                 store_4rows_slice(
                     &sums[0], &sums[1], &sums[2], &sums[3],
-                    out, m_base, m_len, rows, r_base, accumulate,
+                    out, m_base, m_len, out_stride, out_r, accumulate,
                 );
             } else {
                 for (i, row_sums) in sums.iter().enumerate().take(valid_rows) {
-                    store_1row_slice(row_sums, out, m_base, m_len, rows, r_base + i, accumulate);
+                    store_1row_slice(row_sums, out, m_base, m_len, out_stride, out_r + i, accumulate);
+                }
+            }
+            m_base += m_len;
+        }
+    }
+    Some(())
+}
+
+/// Hoisted-L1 multi-arch SIMD GEMM for `QLinearTile4x128`.
+#[allow(clippy::too_many_arguments)]
+fn tile4x128_matmul_tiled(
+    data: &[u8], q: &QLinearTile4x128, quant: &QuantizedActivations, m_nodes: usize,
+    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
+) -> Option<()> {
+    tile4x128_matmul_rb_range(
+        data, q, quant, m_nodes, 0, q.row_blocks, out, q.rows, 0, accumulate,
+        |_| cancel.is_some_and(|c| c.is_cancelled()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tile4x128_exact_log_z_rb_range(
+    data: &[u8],
+    qt: &QLinearTile4x128,
+    quant: &QuantizedActivations,
+    m_scored: usize,
+    rb_start: usize,
+    rb_end: usize,
+    logz_max: &mut [f32],
+    logz_sum: &mut [f32],
+    mut is_cancelled: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    let tiles = data[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
+    let (vocab_size, groups) = (qt.rows, qt.groups_per_row);
+    for rb in rb_start..rb_end {
+        if is_cancelled(rb) { return None; }
+        let r_base = rb * 4;
+        let valid_rows = (vocab_size - r_base).min(4);
+        let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
+        let mut m_base = 0usize;
+        while m_base < m_scored {
+            let m_len = (m_scored - m_base).min(TILE_M_BLK);
+            let mut sums = [[0.0f32; TILE_M_BLK]; 4];
+            tile4x128_eval_block_arch(rb_tiles, quant, m_scored, m_base, m_len, &mut sums);
+            if valid_rows == 4 {
+                update_online_lse_4_slice(
+                    &sums[0][..m_len], &sums[1][..m_len], &sums[2][..m_len], &sums[3][..m_len],
+                    &mut logz_max[m_base..m_base + m_len],
+                    &mut logz_sum[m_base..m_base + m_len],
+                );
+            } else {
+                for row_sums in sums.iter().take(valid_rows) {
+                    update_online_lse_1_slice(
+                        &row_sums[..m_len],
+                        &mut logz_max[m_base..m_base + m_len],
+                        &mut logz_sum[m_base..m_base + m_len],
+                    );
                 }
             }
             m_base += m_len;
@@ -1434,6 +1573,7 @@ fn q8_matmul_i32_tiled(
 pub struct NeuralScratch {
     scores: Vec<f32>, hist_tokens: Vec<u16>, base_ctx: Vec<u16>, cand_tokens_tmp: Vec<u16>,
     norm_buf: String, tree_tokens: Vec<u16>, tree_pos: Vec<usize>, tree_parent: Vec<usize>,
+    tree_first_child: Vec<usize>, tree_next_sibling: Vec<usize>,
     seq_node_offsets: Vec<(usize, usize)>, seq_node_ids: Vec<usize>,
     tree_x: Vec<f32>, tree_h: Vec<f32>, tree_k: Vec<f32>, tree_v: Vec<f32>,
     work_a: Vec<f32>, work_b: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
@@ -1441,6 +1581,97 @@ pub struct NeuralScratch {
     scored_nids: Vec<usize>, scored_nid_mark: Vec<u8>, logz_max: Vec<f32>, logz_sum: Vec<f32>,
     quant: QuantizedActivations,
     kv_model_fp: (u64, usize, usize, usize, usize), kv_trie: NeuralKvTrie, tree_slots: Vec<Option<usize>>,
+    last_m_nodes: usize, last_reuse_nodes: usize, last_delta_m: usize,
+}
+
+/// RAII guard for a contiguous range `[start, end)` of KV-Trie slot reservations.
+/// If dropped without calling `commit()`, rolls back every reserved slot in reverse topological
+/// order so `parent.children` never leaks on cancellation or non-finite abort.
+struct SlabReservationGuard<'a> {
+    scratch: &'a mut NeuralScratch,
+    start: usize,
+    end: usize,
+    committed: bool,
+}
+
+impl<'a> SlabReservationGuard<'a> {
+    fn reserve_range(
+        scratch: &'a mut NeuralScratch,
+        start: usize,
+        target_end: usize,
+        pinned: &mut [bool; MAX_KV_CACHE_NODES],
+        nn: &TinyTransformerLm,
+        stop_on_full: bool,
+    ) -> Self {
+        let mut actual_end = start;
+        for i in start..target_end {
+            let p = scratch.tree_parent[i];
+            if p != usize::MAX && scratch.tree_slots[p].is_none() {
+                if stop_on_full {
+                    break;
+                }
+                scratch.tree_slots[i] = None;
+                actual_end = i + 1;
+                continue;
+            }
+            let parent = if p == usize::MAX { None } else { scratch.tree_slots[p] };
+            if let Some(slot) = scratch.kv_trie.reserve(parent, scratch.tree_tokens[i], pinned, nn) {
+                scratch.tree_slots[i] = Some(slot);
+                pinned[slot] = true;
+                actual_end = i + 1;
+            } else if stop_on_full {
+                break;
+            } else {
+                scratch.tree_slots[i] = None;
+                actual_end = i + 1;
+            }
+        }
+        Self { scratch, start, end: actual_end, committed: false }
+    }
+
+    #[inline]
+    fn noop(scratch: &'a mut NeuralScratch) -> Self {
+        Self { scratch, start: 0, end: 0, committed: true }
+    }
+
+    #[inline]
+    fn reserved_end(&self) -> usize {
+        self.end
+    }
+
+    fn commit(mut self) {
+        if !self.committed {
+            for m in self.start..self.end {
+                if let Some(slot) = self.scratch.tree_slots[m] {
+                    self.scratch.kv_trie.nodes[slot].valid = true;
+                }
+            }
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for SlabReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for m in (self.start..self.end).rev() {
+            if let Some(slot) = self.scratch.tree_slots[m].take() {
+                let old_parent = self.scratch.kv_trie.nodes[slot].parent;
+                debug_assert_eq!(self.scratch.kv_trie.nodes[slot].children, 0);
+                if let Some(parent_slot) = old_parent {
+                    self.scratch.kv_trie.nodes[parent_slot].children -= 1;
+                }
+                let node = &mut self.scratch.kv_trie.nodes[slot];
+                node.parent = None;
+                node.token = 0;
+                node.valid = false;
+                node.exact_z = f32::NAN;
+                node.used = 0;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1456,6 +1687,12 @@ fn grow<T: Copy>(v: &mut Vec<T>, min_len: usize, fill: T) {
 impl NeuralScratch {
     pub fn new() -> Self { Self::default() }
 
+    /// Diagnostic counts `(m_nodes, reuse_nodes, delta_m)` from the most recent scoring call.
+    #[inline]
+    pub fn last_tree_stats(&self) -> (usize, usize, usize) {
+        (self.last_m_nodes, self.last_reuse_nodes, self.last_delta_m)
+    }
+
     fn ensure_capacity(&mut self, nn: &TinyTransformerLm) {
         let (d_model, max_seq, kv_dim) = (nn.d_model, nn.max_seq_len, nn.n_kv_heads * nn.head_dim);
         let model_fp = (nn.model_id, nn.data.as_slice().len(), d_model, nn.n_layers, kv_dim);
@@ -1467,7 +1704,7 @@ impl NeuralScratch {
 
     }
 
-    fn match_cached_tree(&mut self, nn: &TinyTransformerLm) -> usize {
+    fn match_cached_tree(&mut self) -> (usize, [bool; MAX_KV_CACHE_NODES]) {
         let n = self.tree_tokens.len();
         self.tree_slots.clear();
         self.tree_slots.resize(n, None);
@@ -1500,16 +1737,7 @@ impl NeuralScratch {
         self.tree_parent = parents;
         self.tree_slots = slots;
         for nid in &mut self.seq_node_ids { *nid = remap[*nid]; }
-        for i in reused..n {
-            let p = self.tree_parent[i];
-            if p != usize::MAX && self.tree_slots[p].is_none() { continue; }
-            let parent = if p == usize::MAX { None } else { self.tree_slots[p] };
-            if let Some(slot) = self.kv_trie.reserve(parent, self.tree_tokens[i], &pinned, nn) {
-                self.tree_slots[i] = Some(slot);
-                pinned[slot] = true;
-            }
-        }
-        reused
+        (reused, pinned)
     }
 
     fn ensure_tree_capacity(&mut self, nn: &TinyTransformerLm, m_nodes: usize, delta_m: usize) {
@@ -1578,6 +1806,8 @@ impl NeuralScratch {
         trim_vec(&mut self.tree_tokens, 256);
         trim_vec(&mut self.tree_pos, 256);
         trim_vec(&mut self.tree_parent, 256);
+        trim_vec(&mut self.tree_first_child, 256);
+        trim_vec(&mut self.tree_next_sibling, 256);
         trim_vec(&mut self.seq_node_offsets, 64);
         trim_vec(&mut self.seq_node_ids, 1024);
         trim_vec(&mut self.tree_slots, 256);
@@ -1602,8 +1832,614 @@ struct CodepointMap {
     bmp: Box<[u16; BMP_TABLE_LEN]>, ext: HashMap<u32, u16>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum TeamJob {
+    FusedMatmul {
+        mats: [QLinearTile4x128; 3],
+        mat_count: usize,
+        m_nodes: usize,
+    },
+    ExactLogZ {
+        head: QLinearTile4x128,
+        m_scored: usize,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WorkerOutput {
+    matmul_buf: Vec<f32>,
+    lse_max: Vec<f32>,
+    lse_sum: Vec<f32>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct TeamDispatch {
+    quant: QuantizedActivations,
+    job: Option<TeamJob>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WakeState {
+    pass_active: bool,
+    shutdown: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TeamShared {
+    data: Arc<MmapBytes>,
+    n_threads: usize,
+    dispatch: RwLock<TeamDispatch>,
+    outputs: Vec<Mutex<WorkerOutput>>,
+    wake_mu: Mutex<WakeState>,
+    wake_cv: Condvar,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
+    job_epoch: AtomicU64,
+    pass_epoch: AtomicU64,
+    done_count: AtomicUsize,
+    sleeping_workers: AtomicUsize,
+    caller_waiting: AtomicBool,
+    pass_active_atomic: AtomicBool,
+    pass_cancelled: AtomicBool,
+    in_use: AtomicBool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ComputeTeam {
+    shared: Arc<TeamShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PassLease<'a> {
+    shared: &'a TeamShared,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PassLease<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerDoneGuard<'a> {
+    shared: &'a TeamShared,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        let num_workers = self.shared.n_threads - 1;
+        let finished = self.shared.done_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if finished == num_workers && self.shared.caller_waiting.load(Ordering::SeqCst) {
+            let _g = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.done_cv.notify_one();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn rb_shard_range(total_rb: usize, tid: usize, n_threads: usize) -> (usize, usize) {
+    let base = total_rb / n_threads;
+    let rem = total_rb % n_threads;
+    let start = tid * base + tid.min(rem);
+    let end = start + base + usize::from(tid < rem);
+    (start, end)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn fused_mat_overlaps(
+    mats: &[QLinearTile4x128; 3],
+    mat_count: usize,
+    v_start: usize,
+    v_end: usize,
+) -> [(usize, usize); 3] {
+    let mut out = [(0usize, 0usize); 3];
+    let mut base = 0usize;
+    for k in 0..mat_count {
+        let rb_k = mats[k].row_blocks;
+        let lo = v_start.max(base);
+        let hi = v_end.min(base + rb_k);
+        if lo < hi {
+            out[k] = (lo - base, hi - base);
+        }
+        base += rb_k;
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_worker_job(shared: &TeamShared, tid: usize, w: usize) {
+    let _done = WorkerDoneGuard { shared };
+    if shared.pass_cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let dispatch = shared.dispatch.read().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = dispatch.job else {
+        return;
+    };
+    let d = shared.data.as_slice();
+    let quant = &dispatch.quant;
+    let mut worker_out = shared.outputs[w].lock().unwrap_or_else(|e| e.into_inner());
+    match job {
+        TeamJob::FusedMatmul { mats, mat_count, m_nodes } => {
+            let total_rb: usize = mats[..mat_count].iter().map(|m| m.row_blocks).sum();
+            let (v_start, v_end) = rb_shard_range(total_rb, tid, shared.n_threads);
+            let overlaps = fused_mat_overlaps(&mats, mat_count, v_start, v_end);
+            let mut total_floats = 0usize;
+            for k in 0..mat_count {
+                let (l_start, l_end) = overlaps[k];
+                if l_start < l_end {
+                    let r_lo = l_start * 4;
+                    let r_hi = (l_end * 4).min(mats[k].rows);
+                    total_floats += m_nodes * (r_hi - r_lo);
+                }
+            }
+            grow(&mut worker_out.matmul_buf, total_floats, 0.0);
+            let mut buf_off = 0usize;
+            for k in 0..mat_count {
+                let (l_start, l_end) = overlaps[k];
+                if l_start < l_end {
+                    let r_lo = l_start * 4;
+                    let r_hi = (l_end * 4).min(mats[k].rows);
+                    let chunk_rows = r_hi - r_lo;
+                    let len = m_nodes * chunk_rows;
+                    if tile4x128_matmul_rb_range(
+                        d,
+                        &mats[k],
+                        quant,
+                        m_nodes,
+                        l_start,
+                        l_end,
+                        &mut worker_out.matmul_buf[buf_off..buf_off + len],
+                        chunk_rows,
+                        0,
+                        false,
+                        |rb| (rb & 3) == 0 && shared.pass_cancelled.load(Ordering::Relaxed),
+                    )
+                    .is_none()
+                    {
+                        break;
+                    }
+                    buf_off += len;
+                }
+            }
+        }
+        TeamJob::ExactLogZ { head, m_scored } => {
+            let (rb_start, rb_end) = rb_shard_range(head.row_blocks, tid, shared.n_threads);
+            grow(&mut worker_out.lse_max, m_scored, -1e30);
+            grow(&mut worker_out.lse_sum, m_scored, 0.0);
+            worker_out.lse_max[..m_scored].fill(-1e30);
+            worker_out.lse_sum[..m_scored].fill(0.0);
+            let WorkerOutput { lse_max, lse_sum, .. } = &mut *worker_out;
+            let _ = tile4x128_exact_log_z_rb_range(
+                d,
+                &head,
+                quant,
+                m_scored,
+                rb_start,
+                rb_end,
+                &mut lse_max[..m_scored],
+                &mut lse_sum[..m_scored],
+                |rb| (rb & 3) == 0 && shared.pass_cancelled.load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_team_worker_loop(shared: Arc<TeamShared>, tid: usize) {
+    run_worker_thread_init();
+    let w = tid - 1;
+    let mut local_job_epoch = 0u64;
+    let mut local_pass_epoch = 0u64;
+    loop {
+        if shared.pass_active_atomic.load(Ordering::Acquire) {
+            let mut spins = 0u32;
+            let mut spin_start: Option<Instant> = None;
+            while shared.job_epoch.load(Ordering::Acquire) == local_job_epoch
+                && shared.pass_active_atomic.load(Ordering::Acquire)
+            {
+                std::hint::spin_loop();
+                spins += 1;
+                if (spins & 63) == 0 {
+                    let start = *spin_start.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= TEAM_SPIN_BUDGET {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let cur_job = shared.job_epoch.load(Ordering::Acquire);
+        if cur_job != local_job_epoch {
+            local_job_epoch = cur_job;
+            execute_worker_job(&shared, tid, w);
+            continue;
+        }
+
+        let mut state = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+        shared.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if state.shutdown {
+                shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            let j = shared.job_epoch.load(Ordering::SeqCst);
+            if j != local_job_epoch {
+                local_job_epoch = j;
+                shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                drop(state);
+                execute_worker_job(&shared, tid, w);
+                break;
+            }
+            let p = shared.pass_epoch.load(Ordering::SeqCst);
+            if p != local_pass_epoch && state.pass_active {
+                local_pass_epoch = p;
+                shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                drop(state);
+                break;
+            }
+            state = shared.wake_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ComputeTeam {
+    fn spawn(data: Arc<MmapBytes>, n_threads: usize) -> Option<Self> {
+        if n_threads <= 1 {
+            return None;
+        }
+        let num_workers = n_threads - 1;
+        let outputs = (0..num_workers).map(|_| Mutex::new(WorkerOutput::default())).collect();
+        let shared = Arc::new(TeamShared {
+            data,
+            n_threads,
+            dispatch: RwLock::new(TeamDispatch::default()),
+            outputs,
+            wake_mu: Mutex::new(WakeState { pass_active: false, shutdown: false }),
+            wake_cv: Condvar::new(),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+            job_epoch: AtomicU64::new(0),
+            pass_epoch: AtomicU64::new(0),
+            done_count: AtomicUsize::new(0),
+            sleeping_workers: AtomicUsize::new(0),
+            caller_waiting: AtomicBool::new(false),
+            pass_active_atomic: AtomicBool::new(false),
+            pass_cancelled: AtomicBool::new(false),
+            in_use: AtomicBool::new(false),
+        });
+        let mut workers = Vec::with_capacity(num_workers);
+        for tid in 1..n_threads {
+            let shared_clone = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name(format!("tiger-nn-{tid}"))
+                .spawn(move || compute_team_worker_loop(shared_clone, tid))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(_) => {
+                    // Cleanly shut down already-spawned workers and fall back to single-threaded.
+                    {
+                        let mut state = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        state.shutdown = true;
+                        state.pass_active = false;
+                        shared.pass_active_atomic.store(false, Ordering::Release);
+                        shared.wake_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(Self { shared, workers })
+    }
+
+    fn try_acquire_pass(&self) -> Option<PassLease<'_>> {
+        if self.shared.in_use.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        self.shared.pass_cancelled.store(false, Ordering::Release);
+        self.shared.pass_active_atomic.store(true, Ordering::Release);
+        {
+            let mut state = self.shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.pass_active = true;
+            self.shared.pass_epoch.fetch_add(1, Ordering::SeqCst);
+            self.shared.wake_cv.notify_all();
+        }
+        Some(PassLease { shared: &self.shared })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ComputeTeam {
+    fn drop(&mut self) {
+        self.shared.pass_cancelled.store(true, Ordering::Release);
+        self.shared.pass_active_atomic.store(false, Ordering::Release);
+        {
+            let mut state = self.shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.pass_active = false;
+            self.shared.wake_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PassLease<'_> {
+    fn drop(&mut self) {
+        self.shared.pass_active_atomic.store(false, Ordering::Release);
+        {
+            let mut state = self.shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.pass_active = false;
+        }
+        self.shared.in_use.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PassLease<'_> {
+    #[inline]
+    fn n_threads(&self) -> usize {
+        self.shared.n_threads
+    }
+
+    fn publish_job_and_wake(&self) {
+        self.shared.done_count.store(0, Ordering::Release);
+        self.shared.job_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.wake_cv.notify_all();
+        }
+    }
+
+    fn wait_for_workers(&self, cancel: Option<NeuralCancelToken<'_>>) {
+        let num_workers = self.shared.n_threads - 1;
+        let mut spins = 0u32;
+        let mut spin_start: Option<Instant> = None;
+        while self.shared.done_count.load(Ordering::Acquire) < num_workers {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+            }
+            std::hint::spin_loop();
+            spins += 1;
+            if (spins & 63) == 0 {
+                let start = *spin_start.get_or_insert_with(Instant::now);
+                if start.elapsed() >= TEAM_SPIN_BUDGET {
+                    let mut guard = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    self.shared.caller_waiting.store(true, Ordering::SeqCst);
+                    while self.shared.done_count.load(Ordering::SeqCst) < num_workers {
+                        if cancel.is_some_and(|c| c.is_cancelled()) {
+                            self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+                        }
+                        let (g, _) = self.shared.done_cv
+                            .wait_timeout(guard, Duration::from_micros(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                    self.shared.caller_waiting.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fused_matmul(
+        &self,
+        mats: [QLinearTile4x128; 3],
+        mat_count: usize,
+        x_batch: &[f32],
+        m_nodes: usize,
+        out0: &mut [f32],
+        mut out1: Option<&mut [f32]>,
+        mut out2: Option<&mut [f32]>,
+        accumulate: bool,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        let cols = mats[0].cols;
+        {
+            let mut dispatch = self.shared.dispatch.write().unwrap_or_else(|e| e.into_inner());
+            if dispatch
+                .quant
+                .prepare_tile4x128_arch(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], cancel)
+                .is_none()
+            {
+                self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+                return None;
+            }
+            dispatch.job = Some(TeamJob::FusedMatmul { mats, mat_count, m_nodes });
+        }
+
+        self.publish_job_and_wake();
+
+        let total_rb: usize = mats[..mat_count].iter().map(|m| m.row_blocks).sum();
+        let d = self.shared.data.as_slice();
+        let mut caller_cancelled = false;
+        {
+            let dispatch = self.shared.dispatch.read().unwrap_or_else(|e| e.into_inner());
+            let (v_start, v_end) = rb_shard_range(total_rb, 0, self.shared.n_threads);
+            let overlaps = fused_mat_overlaps(&mats, mat_count, v_start, v_end);
+            for k in 0..mat_count {
+                let (l_start, l_end) = overlaps[k];
+                if l_start < l_end {
+                    let dst_mat: &mut [f32] = match k {
+                        0 => out0,
+                        1 => out1.as_deref_mut().unwrap(),
+                        _ => out2.as_deref_mut().unwrap(),
+                    };
+                    if tile4x128_matmul_rb_range(
+                        d,
+                        &mats[k],
+                        &dispatch.quant,
+                        m_nodes,
+                        l_start,
+                        l_end,
+                        dst_mat,
+                        mats[k].rows,
+                        l_start * 4,
+                        accumulate,
+                        |rb| {
+                            if (rb & 3) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+                                self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                    .is_none()
+                    {
+                        caller_cancelled = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.wait_for_workers(cancel);
+        if caller_cancelled
+            || self.shared.pass_cancelled.load(Ordering::Relaxed)
+            || cancel.is_some_and(|c| c.is_cancelled())
+        {
+            return None;
+        }
+
+        let num_workers = self.shared.n_threads - 1;
+        for w in 0..num_workers {
+            let tid = w + 1;
+            let (v_start, v_end) = rb_shard_range(total_rb, tid, self.shared.n_threads);
+            let overlaps = fused_mat_overlaps(&mats, mat_count, v_start, v_end);
+            let worker_out = self.shared.outputs[w].lock().unwrap_or_else(|e| e.into_inner());
+            let mut buf_off = 0usize;
+            for k in 0..mat_count {
+                let (l_start, l_end) = overlaps[k];
+                if l_start < l_end {
+                    let mat_rows = mats[k].rows;
+                    let r_lo = l_start * 4;
+                    let r_hi = (l_end * 4).min(mat_rows);
+                    let chunk_rows = r_hi - r_lo;
+                    let len = m_nodes * chunk_rows;
+                    let src_all = &worker_out.matmul_buf[buf_off..buf_off + len];
+                    let dst_mat: &mut [f32] = match k {
+                        0 => out0,
+                        1 => out1.as_deref_mut().unwrap(),
+                        _ => out2.as_deref_mut().unwrap(),
+                    };
+                    for m in 0..m_nodes {
+                        let src = &src_all[m * chunk_rows..(m + 1) * chunk_rows];
+                        let dst = &mut dst_mat[m * mat_rows + r_lo..m * mat_rows + r_hi];
+                        if accumulate {
+                            for (dst_v, &src_v) in dst.iter_mut().zip(src.iter()) {
+                                *dst_v += src_v;
+                            }
+                        } else {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                    buf_off += len;
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_exact_log_z(
+        &self,
+        head: QLinearTile4x128,
+        m_scored: usize,
+        scored_nids: &[usize],
+        tree_hf: &[f32],
+        cols: usize,
+        logz_max: &mut [f32],
+        logz_sum: &mut [f32],
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        {
+            let mut dispatch = self.shared.dispatch.write().unwrap_or_else(|e| e.into_inner());
+            if dispatch
+                .quant
+                .prepare_tile4x128_arch(
+                    m_scored,
+                    cols,
+                    |m| {
+                        let nid = scored_nids[m];
+                        &tree_hf[nid * cols..(nid + 1) * cols]
+                    },
+                    cancel,
+                )
+                .is_none()
+            {
+                self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+                return None;
+            }
+            dispatch.job = Some(TeamJob::ExactLogZ { head, m_scored });
+        }
+
+        self.publish_job_and_wake();
+
+        let d = self.shared.data.as_slice();
+        let (rb_start, rb_end) = rb_shard_range(head.row_blocks, 0, self.shared.n_threads);
+        let mut caller_cancelled = false;
+        {
+            let dispatch = self.shared.dispatch.read().unwrap_or_else(|e| e.into_inner());
+            if tile4x128_exact_log_z_rb_range(
+                d,
+                &head,
+                &dispatch.quant,
+                m_scored,
+                rb_start,
+                rb_end,
+                logz_max,
+                logz_sum,
+                |rb| {
+                    if (rb & 3) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+                        self.shared.pass_cancelled.store(true, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            .is_none()
+            {
+                caller_cancelled = true;
+            }
+        }
+
+        self.wait_for_workers(cancel);
+        if caller_cancelled
+            || self.shared.pass_cancelled.load(Ordering::Relaxed)
+            || cancel.is_some_and(|c| c.is_cancelled())
+        {
+            return None;
+        }
+
+        let num_workers = self.shared.n_threads - 1;
+        for w in 0..num_workers {
+            let worker_out = self.shared.outputs[w].lock().unwrap_or_else(|e| e.into_inner());
+            merge_online_lse_slice(
+                logz_max,
+                logz_sum,
+                &worker_out.lse_max[..m_scored],
+                &worker_out.lse_sum[..m_scored],
+            );
+        }
+        Some(())
+    }
+}
+
 pub struct TinyTransformerLm {
-    data: MmapBytes, model_id: u64, format_version: u8, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
+    data: Arc<MmapBytes>, model_id: u64, format_version: u8, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
     pub n_heads: usize, pub n_kv_heads: usize, pub head_dim: usize, pub d_ff: usize,
     pub max_seq_len: usize, pub rope_theta: f32, pub rms_eps: f32, top_k_rerank: usize,
     regimes: [NeuralFusionParams; 4], arch_flags: u32, bos_id: u16, eos_id: u16,
@@ -1613,6 +2449,10 @@ pub struct TinyTransformerLm {
     cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinear, layers: Vec<TransformerLayer>,
     final_norm_w: FloatTable, lm_head: Option<QLinear>, lm_bias: FloatTable,
     snlm_w_z: FloatTable, snlm_b_z: f32, exact_log_z: bool, override_mask: u8,
+    #[cfg(not(target_arch = "wasm32"))]
+    compute_team: OnceLock<Option<ComputeTeam>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    test_thread_override: Option<usize>,
 }
 
 impl std::fmt::Debug for TinyTransformerLm {
@@ -1936,38 +2776,88 @@ fn fast_exp_neg_f32(x: f32) -> f32 {
 
 #[inline(always)]
 fn update_online_lse_4_slice(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], max_dst: &mut [f32], sum_dst: &mut [f32]) {
-    let w = max_dst.len().min(sum_dst.len()).min(a0.len());
-    for c in 0..w {
-        let (z0, z1, z2, z3) = (a0[c], a1[c], a2[c], a3[c]);
-        let old_m = max_dst[c];
-        if !z0.is_finite() || !z1.is_finite() || !z2.is_finite() || !z3.is_finite() || !old_m.is_finite() {
-            max_dst[c] = f32::NAN;
-            sum_dst[c] = f32::NAN;
-            continue;
+    let w = max_dst.len().min(sum_dst.len())
+        .min(a0.len()).min(a1.len()).min(a2.len()).min(a3.len());
+    let (a0c, a0r) = a0[..w].as_chunks::<8>();
+    let (a1c, a1r) = a1[..w].as_chunks::<8>();
+    let (a2c, a2r) = a2[..w].as_chunks::<8>();
+    let (a3c, a3r) = a3[..w].as_chunks::<8>();
+    let (mc, mr) = max_dst[..w].as_chunks_mut::<8>();
+    let (sc, sr) = sum_dst[..w].as_chunks_mut::<8>();
+    for (((((c0, c1), c2), c3), m8), s8) in a0c.iter().zip(a1c).zip(a2c).zip(a3c).zip(mc).zip(sc) {
+        for i in 0..8 {
+            let (z0, z1, z2, z3, old_m) = (c0[i], c1[i], c2[i], c3[i], m8[i]);
+            // Branchless IEEE-754 finiteness guard: `x - x` is +0.0 iff finite, NaN for NaN/±Inf.
+            let guard = ((z0 - z0) + (z1 - z1)) + ((z2 - z2) + (z3 - z3)) + (old_m - old_m);
+            let new_m = old_m.max(z0.max(z1).max(z2.max(z3)));
+            s8[i] = (s8[i] * fast_exp_neg_f32(old_m - new_m)
+                + fast_exp_neg_f32(z0 - new_m)
+                + fast_exp_neg_f32(z1 - new_m)
+                + fast_exp_neg_f32(z2 - new_m)
+                + fast_exp_neg_f32(z3 - new_m))
+                + guard;
+            m8[i] = new_m + guard;
         }
+    }
+    for i in 0..mr.len() {
+        let (z0, z1, z2, z3, old_m) = (a0r[i], a1r[i], a2r[i], a3r[i], mr[i]);
+        let guard = ((z0 - z0) + (z1 - z1)) + ((z2 - z2) + (z3 - z3)) + (old_m - old_m);
         let new_m = old_m.max(z0.max(z1).max(z2.max(z3)));
-        sum_dst[c] = sum_dst[c] * fast_exp_neg_f32(old_m - new_m)
+        sr[i] = (sr[i] * fast_exp_neg_f32(old_m - new_m)
             + fast_exp_neg_f32(z0 - new_m)
             + fast_exp_neg_f32(z1 - new_m)
             + fast_exp_neg_f32(z2 - new_m)
-            + fast_exp_neg_f32(z3 - new_m);
-        max_dst[c] = new_m;
+            + fast_exp_neg_f32(z3 - new_m))
+            + guard;
+        mr[i] = new_m + guard;
     }
 }
 
 #[inline(always)]
 fn update_online_lse_1_slice(acc: &[f32], max_dst: &mut [f32], sum_dst: &mut [f32]) {
     let w = max_dst.len().min(sum_dst.len()).min(acc.len());
-    for c in 0..w {
-        let (z, old_m) = (acc[c], max_dst[c]);
-        if !z.is_finite() || !old_m.is_finite() {
-            max_dst[c] = f32::NAN;
-            sum_dst[c] = f32::NAN;
-            continue;
+    let (ac, ar) = acc[..w].as_chunks::<8>();
+    let (mc, mr) = max_dst[..w].as_chunks_mut::<8>();
+    let (sc, sr) = sum_dst[..w].as_chunks_mut::<8>();
+    for ((c0, m8), s8) in ac.iter().zip(mc).zip(sc) {
+        for i in 0..8 {
+            let (z, old_m) = (c0[i], m8[i]);
+            let guard = (z - z) + (old_m - old_m);
+            let new_m = old_m.max(z);
+            s8[i] = (s8[i] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m)) + guard;
+            m8[i] = new_m + guard;
         }
+    }
+    for i in 0..mr.len() {
+        let (z, old_m) = (ar[i], mr[i]);
+        let guard = (z - z) + (old_m - old_m);
         let new_m = old_m.max(z);
-        sum_dst[c] = sum_dst[c] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m);
-        max_dst[c] = new_m;
+        sr[i] = (sr[i] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m)) + guard;
+        mr[i] = new_m + guard;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn merge_online_lse_slice(dst_max: &mut [f32], dst_sum: &mut [f32], src_max: &[f32], src_sum: &[f32]) {
+    let w = dst_max.len().min(dst_sum.len()).min(src_max.len()).min(src_sum.len());
+    for i in 0..w {
+        let (ma, sa, mb, sb) = (dst_max[i], dst_sum[i], src_max[i], src_sum[i]);
+        if !ma.is_finite() || !sa.is_finite() || !mb.is_finite() || !sb.is_finite() {
+            dst_max[i] = f32::NAN;
+            dst_sum[i] = f32::NAN;
+        } else if sb == 0.0 {
+            // Empty shard contributes nothing.
+        } else if sa == 0.0 {
+            dst_max[i] = mb;
+            dst_sum[i] = sb;
+        } else {
+            let new_m = ma.max(mb);
+            let new_s = f64::from(sa) * f64::from(ma - new_m).exp()
+                + f64::from(sb) * f64::from(mb - new_m).exp();
+            dst_max[i] = new_m;
+            dst_sum[i] = new_s as f32;
+        }
     }
 }
 
@@ -2148,11 +3038,6 @@ fn rms_norm_in_place(x: &mut [f32], norm_w: &FloatTable, data: &[u8], rms_eps: f
     for (v, w) in x.iter_mut().zip(norm_w.iter(data)) {
         *v = *v * inv_rms * w;
     }
-}
-
-#[inline]
-fn common_prefix_len(a: &[u16], b: &[u16]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 struct PreparedSeq {
@@ -2623,13 +3508,112 @@ impl TinyTransformerLm {
         }
 
         Ok(Self {
-            data, model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), format_version, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
+            data: Arc::new(data), model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), format_version, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
             rope_theta, rms_eps, top_k_rerank, regimes, arch_flags, bos_id, eos_id, bos_first_tok_scale, bos_char_scale_5g, tok_char_counts,
             byte_to_id, bpe_merges: OnceLock::new(), merges_offset, merges_count, codepoint_map: OnceLock::new(), vocab_offset, vocab_end, cos_table, sin_table, tok_emb, layers,
             final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z,
             exact_log_z: (arch_flags & FLAG_EXACT_LOG_Z) != 0,
             override_mask: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            compute_team: OnceLock::new(),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            test_thread_override: None,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_team_threads(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.test_thread_override {
+            return n.max(1);
+        }
+        if let Ok(raw) = std::env::var("TIGER_NEURAL_THREADS") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n >= 1 {
+                    return n.min(64);
+                }
+            }
+        }
+        let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+        if self.d_model < 1024 {
+            avail.clamp(1, 4)
+        } else {
+            avail.clamp(1, 6)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_acquire_pass_lease(&self, m_nodes: usize, delta_m: usize, use_exact_z: bool) -> Option<PassLease<'_>> {
+        if (self.arch_flags & FLAG_TILE_4X128_S4_F16) == 0 {
+            return None;
+        }
+        let q_dim = self.n_heads * self.head_dim;
+        let kv_dim = self.n_kv_heads * self.head_dim;
+        let max_fused_rows = (q_dim + 2 * kv_dim).max(2 * self.d_ff);
+        let matmul_eligible = delta_m.saturating_mul(max_fused_rows) >= TEAM_MATMUL_MIN_WORK;
+        let exact_z_eligible = use_exact_z && m_nodes >= TEAM_EXACT_Z_MIN_SCORED;
+        if !matmul_eligible && !exact_z_eligible {
+            return None;
+        }
+        let team = self.compute_team.get_or_init(|| {
+            let n_threads = self.resolve_team_threads();
+            ComputeTeam::spawn(Arc::clone(&self.data), n_threads)
+        });
+        team.as_ref()?.try_acquire_pass()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn try_acquire_pass_lease(&self, _m_nodes: usize, _delta_m: usize, _use_exact_z: bool) -> Option<PassLease<'_>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile4x128_fused_matmul(
+        &self,
+        mats: [QLinearTile4x128; 3],
+        mat_count: usize,
+        x_batch: &[f32],
+        m_nodes: usize,
+        out0: &mut [f32],
+        mut out1: Option<&mut [f32]>,
+        mut out2: Option<&mut [f32]>,
+        accumulate: bool,
+        quant: &mut QuantizedActivations,
+        lease: Option<&PassLease<'_>>,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return None;
+        }
+        if m_nodes == 0 {
+            return Some(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(lease) = lease {
+            let total_rows: usize = mats[..mat_count].iter().map(|m| m.rows).sum();
+            let total_rb: usize = mats[..mat_count].iter().map(|m| m.row_blocks).sum();
+            if m_nodes.saturating_mul(total_rows) >= TEAM_MATMUL_MIN_WORK
+                && total_rb >= lease.n_threads() * 2
+            {
+                return lease.run_fused_matmul(
+                    mats, mat_count, x_batch, m_nodes, out0, out1, out2, accumulate, cancel,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = lease;
+
+        let cols = mats[0].cols;
+        quant.prepare_tile4x128_arch(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], cancel)?;
+        let d = self.data.as_slice();
+        tile4x128_matmul_tiled(d, &mats[0], quant, m_nodes, out0, accumulate, cancel)?;
+        if mat_count >= 2 {
+            tile4x128_matmul_tiled(d, &mats[1], quant, m_nodes, out1.as_deref_mut().unwrap(), accumulate, cancel)?;
+        }
+        if mat_count >= 3 {
+            tile4x128_matmul_tiled(d, &mats[2], quant, m_nodes, out2.as_deref_mut().unwrap(), accumulate, cancel)?;
+        }
+        Some(())
     }
 
     fn codepoint_map(&self) -> &CodepointMap {
@@ -2951,9 +3935,19 @@ impl TinyTransformerLm {
         max_logit + (sum_exp.ln() as f32)
     }
 
+    #[cfg(test)]
     fn compute_batched_exact_log_z(
         &self,
         scratch: &mut NeuralScratch,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        self.compute_batched_exact_log_z_with_lease(scratch, None, cancel)
+    }
+
+    fn compute_batched_exact_log_z_with_lease(
+        &self,
+        scratch: &mut NeuralScratch,
+        lease: Option<&PassLease<'_>>,
         cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
         let m_scored = scratch.scored_nids.len();
@@ -2964,50 +3958,60 @@ impl TinyTransformerLm {
         let head = self.lm_head_ref();
         let (cols, vocab_size, has_bias) = (self.d_model, self.vocab_size, !self.lm_bias.is_empty());
         if let QLinear::Tile4x128(qt) = head {
-            scratch.quant.prepare_tile4x128_arch(
-                m_scored,
-                cols,
-                |m| {
-                    let nid = scratch.scored_nids[m];
-                    &scratch.tree_hf[nid * cols..(nid + 1) * cols]
-                },
-                cancel,
-            )?;
             grow(&mut scratch.logz_max, m_scored, -1e30);
             grow(&mut scratch.logz_sum, m_scored, 0.0);
             scratch.logz_max[..m_scored].fill(-1e30);
             scratch.logz_sum[..m_scored].fill(0.0);
 
-            let tiles = d[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
-            let groups = qt.groups_per_row;
-            for rb in 0..qt.row_blocks {
-                if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                let r_base = rb * 4;
-                let valid_rows = (vocab_size - r_base).min(4);
-                let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
-                let mut m_base = 0usize;
-                while m_base < m_scored {
-                    let m_len = (m_scored - m_base).min(TILE_M_BLK);
-                    let mut sums = [[0.0f32; TILE_M_BLK]; 4];
-                    tile4x128_eval_block_arch(rb_tiles, &scratch.quant, m_scored, m_base, m_len, &mut sums);
-                    if valid_rows == 4 {
-                        update_online_lse_4_slice(
-                            &sums[0][..m_len], &sums[1][..m_len], &sums[2][..m_len], &sums[3][..m_len],
-                            &mut scratch.logz_max[m_base..m_base + m_len],
-                            &mut scratch.logz_sum[m_base..m_base + m_len],
-                        );
-                    } else {
-                        for row_sums in sums.iter().take(valid_rows) {
-                            update_online_lse_1_slice(
-                                &row_sums[..m_len],
-                                &mut scratch.logz_max[m_base..m_base + m_len],
-                                &mut scratch.logz_sum[m_base..m_base + m_len],
-                            );
-                        }
-                    }
-                    m_base += m_len;
+            #[cfg(not(target_arch = "wasm32"))]
+            let ran_parallel = if let Some(lease) = lease {
+                if m_scored >= TEAM_EXACT_Z_MIN_SCORED && qt.row_blocks >= lease.n_threads() * 2 {
+                    lease.run_exact_log_z(
+                        *qt,
+                        m_scored,
+                        &scratch.scored_nids,
+                        &scratch.tree_hf,
+                        cols,
+                        &mut scratch.logz_max[..m_scored],
+                        &mut scratch.logz_sum[..m_scored],
+                        cancel,
+                    )?;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            #[cfg(target_arch = "wasm32")]
+            let ran_parallel = {
+                let _ = lease;
+                false
+            };
+
+            if !ran_parallel {
+                scratch.quant.prepare_tile4x128_arch(
+                    m_scored,
+                    cols,
+                    |m| {
+                        let nid = scratch.scored_nids[m];
+                        &scratch.tree_hf[nid * cols..(nid + 1) * cols]
+                    },
+                    cancel,
+                )?;
+                tile4x128_exact_log_z_rb_range(
+                    d,
+                    qt,
+                    &scratch.quant,
+                    m_scored,
+                    0,
+                    qt.row_blocks,
+                    &mut scratch.logz_max[..m_scored],
+                    &mut scratch.logz_sum[..m_scored],
+                    |_| cancel.is_some_and(|c| c.is_cancelled()),
+                )?;
             }
+
             for (m, &nid) in scratch.scored_nids.iter().enumerate() {
                 let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
                 if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
@@ -3279,8 +4283,21 @@ impl TinyTransformerLm {
         f64::from(raw_logit - log_z)
     }
 
+    #[cfg(test)]
     fn forward_prefix_tree(
-        &self, m_nodes: usize, reuse_nodes: usize, _save_len: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
+        &self, m_nodes: usize, reuse_nodes: usize, save_len: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<()> {
+        self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, save_len, scratch, None, cancel)
+    }
+
+    fn forward_prefix_tree_with_lease(
+        &self,
+        m_nodes: usize,
+        reuse_nodes: usize,
+        _save_len: usize,
+        scratch: &mut NeuralScratch,
+        lease: Option<&PassLease<'_>>,
+        cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
         if m_nodes == 0 {
             return Some(());
@@ -3342,9 +4359,27 @@ impl TinyTransformerLm {
                 }
 
                 let h_new = &scratch.tree_h[..delta_m * d_model];
-                qlinear_matmul_batch_cancellable(d, &layer.w_q, h_new, delta_m, &mut scratch.work_a[..delta_m * q_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                qlinear_matmul_batch_cancellable(d, &layer.w_k, h_new, delta_m, &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                qlinear_matmul_batch_cancellable(d, &layer.w_v, h_new, delta_m, &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                if let (QLinear::Tile4x128(wq), QLinear::Tile4x128(wk), QLinear::Tile4x128(wv)) =
+                    (&layer.w_q, &layer.w_k, &layer.w_v)
+                {
+                    self.tile4x128_fused_matmul(
+                        [*wq, *wk, *wv],
+                        3,
+                        h_new,
+                        delta_m,
+                        &mut scratch.work_a[..delta_m * q_dim],
+                        Some(&mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim]),
+                        Some(&mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim]),
+                        false,
+                        &mut scratch.quant,
+                        lease,
+                        cancel,
+                    )?;
+                } else {
+                    qlinear_matmul_batch_cancellable(d, &layer.w_q, h_new, delta_m, &mut scratch.work_a[..delta_m * q_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                    qlinear_matmul_batch_cancellable(d, &layer.w_k, h_new, delta_m, &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                    qlinear_matmul_batch_cancellable(d, &layer.w_v, h_new, delta_m, &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                }
 
                 for dm in 0..delta_m {
                     if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
@@ -3447,7 +4482,23 @@ impl TinyTransformerLm {
                     }
                 }
 
-                qlinear_matmul_batch_cancellable(d, &layer.w_o, &scratch.work_b[..delta_m * q_dim], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                if let QLinear::Tile4x128(wo) = &layer.w_o {
+                    self.tile4x128_fused_matmul(
+                        [*wo, QLinearTile4x128::default(), QLinearTile4x128::default()],
+                        1,
+                        &scratch.work_b[..delta_m * q_dim],
+                        delta_m,
+                        &mut scratch.tree_x[..delta_m * d_model],
+                        None,
+                        None,
+                        true,
+                        &mut scratch.quant,
+                        lease,
+                        cancel,
+                    )?;
+                } else {
+                    qlinear_matmul_batch_cancellable(d, &layer.w_o, &scratch.work_b[..delta_m * q_dim], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                }
 
                 for dm in 0..delta_m {
                     if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
@@ -3463,13 +4514,45 @@ impl TinyTransformerLm {
                 }
 
                 let h_ffn = &scratch.tree_h[..delta_m * d_model];
-                qlinear_matmul_batch_cancellable(d, &layer.w_gate, h_ffn, delta_m, &mut scratch.work_a[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                qlinear_matmul_batch_cancellable(d, &layer.w_up, h_ffn, delta_m, &mut scratch.work_b[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                if let (QLinear::Tile4x128(wg), QLinear::Tile4x128(wu)) = (&layer.w_gate, &layer.w_up) {
+                    self.tile4x128_fused_matmul(
+                        [*wg, *wu, QLinearTile4x128::default()],
+                        2,
+                        h_ffn,
+                        delta_m,
+                        &mut scratch.work_a[..delta_m * d_ff],
+                        Some(&mut scratch.work_b[..delta_m * d_ff]),
+                        None,
+                        false,
+                        &mut scratch.quant,
+                        lease,
+                        cancel,
+                    )?;
+                } else {
+                    qlinear_matmul_batch_cancellable(d, &layer.w_gate, h_ffn, delta_m, &mut scratch.work_a[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                    qlinear_matmul_batch_cancellable(d, &layer.w_up, h_ffn, delta_m, &mut scratch.work_b[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                }
                 swiglu_in_place(&mut scratch.work_a[..delta_m * d_ff], &scratch.work_b[..delta_m * d_ff]);
                 if (self.arch_flags & FLAG_WHT128_WDOWN) != 0 {
                     fwht128_in_place(&mut scratch.work_a[..delta_m * d_ff]);
                 }
-                qlinear_matmul_batch_cancellable(d, &layer.w_down, &scratch.work_a[..delta_m * d_ff], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                if let QLinear::Tile4x128(wd) = &layer.w_down {
+                    self.tile4x128_fused_matmul(
+                        [*wd, QLinearTile4x128::default(), QLinearTile4x128::default()],
+                        1,
+                        &scratch.work_a[..delta_m * d_ff],
+                        delta_m,
+                        &mut scratch.tree_x[..delta_m * d_model],
+                        None,
+                        None,
+                        true,
+                        &mut scratch.quant,
+                        lease,
+                        cancel,
+                    )?;
+                } else {
+                    qlinear_matmul_batch_cancellable(d, &layer.w_down, &scratch.work_a[..delta_m * d_ff], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
+                }
             }
         }
 
@@ -3535,6 +4618,9 @@ impl TinyTransformerLm {
         let n = candidates.len();
         let mut results = vec![(0.0f64, 0.0f64); n];
         if n == 0 {
+            scratch.last_m_nodes = 0;
+            scratch.last_reuse_nodes = 0;
+            scratch.last_delta_m = 0;
             return Some(results);
         }
 
@@ -3554,67 +4640,163 @@ impl TinyTransformerLm {
             }
         }
         if order.is_empty() {
+            scratch.last_m_nodes = 0;
+            scratch.last_reuse_nodes = 0;
+            scratch.last_delta_m = 0;
             return Some(results);
         }
-
-        order.sort_by(|&a, &b| prepared[a].as_ref().unwrap().tokens.cmp(&prepared[b].as_ref().unwrap().tokens));
 
         let active_bos_scale = self.bos_char_scale(has_fivegram);
         let scale_bos_first = scratch.hist_tokens.is_empty() && (active_bos_scale - 1.0).abs() > 1e-6;
         let bos_scale = f64::from(active_bos_scale);
 
+        // Insert candidates into the prefix Trie in Stage-1 rank order (`0..n`), keeping `<bos>` +
+        // Top-1 spine + Top-2/3 branches at the front while preserving topological `parent < child`.
         scratch.tree_tokens.clear();
         scratch.tree_pos.clear();
         scratch.tree_parent.clear();
+        scratch.tree_first_child.clear();
+        scratch.tree_next_sibling.clear();
         scratch.seq_node_ids.clear();
         scratch.seq_node_offsets.clear();
         scratch.seq_node_offsets.resize(n, (0, 0));
 
-        let (mut active_tokens, mut active_nodes, mut active_len) = ([0u16; 512], [0usize; 512], 0usize);
+        let mut root_head = usize::MAX;
         for &idx in &order {
             let seq = &prepared[idx].as_ref().unwrap().tokens;
             let needed_states = seq.len() - 1;
-            let lcp = common_prefix_len(&active_tokens[..active_len], &seq[..needed_states]);
-            for p in lcp..needed_states {
-                let nid = scratch.tree_tokens.len();
-                scratch.tree_tokens.push(seq[p]);
-                scratch.tree_pos.push(p);
-                scratch.tree_parent.push(if p == 0 { usize::MAX } else { active_nodes[p - 1] });
-                active_tokens[p] = seq[p];
-                active_nodes[p] = nid;
-            }
-            active_len = needed_states;
             let off = scratch.seq_node_ids.len();
-            scratch.seq_node_ids.extend_from_slice(&active_nodes[..needed_states]);
+            let mut parent = usize::MAX;
+            for (p, &tok) in seq.iter().take(needed_states).enumerate() {
+                let mut child = if parent == usize::MAX { root_head } else { scratch.tree_first_child[parent] };
+                let mut found = usize::MAX;
+                while child != usize::MAX {
+                    if scratch.tree_tokens[child] == tok {
+                        found = child;
+                        break;
+                    }
+                    child = scratch.tree_next_sibling[child];
+                }
+                let nid = if found != usize::MAX {
+                    found
+                } else {
+                    let nid = scratch.tree_tokens.len();
+                    scratch.tree_tokens.push(tok);
+                    scratch.tree_pos.push(p);
+                    scratch.tree_parent.push(parent);
+                    scratch.tree_first_child.push(usize::MAX);
+                    let old_head = if parent == usize::MAX {
+                        let h = root_head;
+                        root_head = nid;
+                        h
+                    } else {
+                        let h = scratch.tree_first_child[parent];
+                        scratch.tree_first_child[parent] = nid;
+                        h
+                    };
+                    scratch.tree_next_sibling.push(old_head);
+                    nid
+                };
+                scratch.seq_node_ids.push(nid);
+                parent = nid;
+            }
             scratch.seq_node_offsets[idx] = (off, needed_states);
         }
 
         let m_nodes = scratch.tree_tokens.len();
-        let reuse_nodes = scratch.match_cached_tree(self);
-        self.forward_prefix_tree(m_nodes, reuse_nodes, 0, scratch, cancel)?;
+        let (reuse_nodes, mut pinned) = scratch.match_cached_tree();
+        let delta_m = m_nodes - reuse_nodes;
+        scratch.last_m_nodes = m_nodes;
+        scratch.last_reuse_nodes = reuse_nodes;
+        scratch.last_delta_m = delta_m;
+
+        let lease = self.try_acquire_pass_lease(m_nodes, delta_m, use_exact_z);
+        let lease_ref = lease.as_ref();
+
+        let two_stage_async = cancel.is_some() && delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA;
+        let single_guard = if two_stage_async {
+            // Slab 0: Top-1 + Top-2 uncached prefix clamped to [16, 28], stopping before the
+            // first node that cannot reserve a KV slot so `0..slab0_end` all hold `Some(slot)`.
+            let top12_uncached = order.iter().take(2).fold(0usize, |acc, &idx| {
+                let (off, len) = scratch.seq_node_offsets[idx];
+                let max_nid = scratch.seq_node_ids[off..off + len]
+                    .iter()
+                    .copied()
+                    .filter(|&nid| nid >= reuse_nodes)
+                    .max();
+                match max_nid {
+                    Some(m) => acc.max(m + 1 - reuse_nodes),
+                    None => acc,
+                }
+            });
+            let slab0_target = top12_uncached
+                .clamp(ASYNC_SLAB0_MIN, ASYNC_SLAB0_MAX)
+                .min(delta_m);
+            let slab0_end = {
+                let guard0 = SlabReservationGuard::reserve_range(
+                    scratch,
+                    reuse_nodes,
+                    reuse_nodes + slab0_target,
+                    &mut pinned,
+                    self,
+                    true,
+                );
+                let end = guard0.reserved_end();
+                if end > reuse_nodes {
+                    self.forward_prefix_tree_with_lease(end, reuse_nodes, 0, guard0.scratch, lease_ref, cancel)?;
+                }
+                guard0.commit();
+                end
+            };
+            if slab0_end < m_nodes {
+                let guard1 = SlabReservationGuard::reserve_range(
+                    scratch,
+                    slab0_end,
+                    m_nodes,
+                    &mut pinned,
+                    self,
+                    false,
+                );
+                self.forward_prefix_tree_with_lease(m_nodes, slab0_end, 0, guard1.scratch, lease_ref, cancel)?;
+                guard1.commit();
+            }
+            SlabReservationGuard::noop(scratch)
+        } else {
+            let guard = SlabReservationGuard::reserve_range(
+                scratch,
+                reuse_nodes,
+                m_nodes,
+                &mut pinned,
+                self,
+                false,
+            );
+            self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, 0, guard.scratch, lease_ref, cancel)?;
+            guard
+        };
 
         if use_exact_z {
-            scratch.scored_nids.clear();
-            grow(&mut scratch.scored_nid_mark, m_nodes, 0);
-            scratch.scored_nid_mark[..m_nodes].fill(0);
+            single_guard.scratch.scored_nids.clear();
+            grow(&mut single_guard.scratch.scored_nid_mark, m_nodes, 0);
+            single_guard.scratch.scored_nid_mark[..m_nodes].fill(0);
             for &idx in &order {
                 let score_start = prepared[idx].as_ref().unwrap().ctx_len - 1;
-                let (node_off, needed_states) = scratch.seq_node_offsets[idx];
+                let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
                 for p in score_start..needed_states {
-                    let nid = scratch.seq_node_ids[node_off + p];
-                    let cached_z = scratch.tree_slots[nid].map_or(f32::NAN, |slot| scratch.kv_trie.nodes[slot].exact_z);
+                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                    let cached_z = single_guard.scratch.tree_slots[nid]
+                        .map_or(f32::NAN, |slot| single_guard.scratch.kv_trie.nodes[slot].exact_z);
                     if cached_z.is_finite() {
-                        scratch.tree_log_z[nid] = cached_z;
-                        scratch.scored_nid_mark[nid] = 1;
-                    } else if scratch.scored_nid_mark[nid] == 0 {
-                        scratch.scored_nid_mark[nid] = 1;
-                        scratch.scored_nids.push(nid);
+                        single_guard.scratch.tree_log_z[nid] = cached_z;
+                        single_guard.scratch.scored_nid_mark[nid] = 1;
+                    } else if single_guard.scratch.scored_nid_mark[nid] == 0 {
+                        single_guard.scratch.scored_nid_mark[nid] = 1;
+                        single_guard.scratch.scored_nids.push(nid);
                     }
                 }
             }
-            self.compute_batched_exact_log_z(scratch, cancel)?;
-            for &nid in &scratch.scored_nids {
-                if !scratch.tree_log_z[nid].is_finite() {
+            self.compute_batched_exact_log_z_with_lease(single_guard.scratch, lease_ref, cancel)?;
+            for &nid in &single_guard.scratch.scored_nids {
+                if !single_guard.scratch.tree_log_z[nid].is_finite() {
                     return None;
                 }
             }
@@ -3627,15 +4809,15 @@ impl TinyTransformerLm {
             }
             let prep = prepared[idx].as_ref().unwrap();
             let score_start = prep.ctx_len - 1;
-            let (node_off, needed_states) = scratch.seq_node_offsets[idx];
+            let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
             let (mut cand_ll, mut eos_lp) = (0.0f64, 0.0f64);
             for p in score_start..needed_states {
-                let nid = scratch.seq_node_ids[node_off + p];
-                let h_final = &scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
+                let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
                 let lp = self.step_ln_prob_with_cached_z(
                     h_final,
                     prep.tokens[p + 1],
-                    &mut scratch.tree_log_z[nid],
+                    &mut single_guard.scratch.tree_log_z[nid],
                     use_exact_z,
                 );
                 if !lp.is_finite() {
@@ -3660,13 +4842,9 @@ impl TinyTransformerLm {
             }
             results[idx] = (cand_ll, eos_lp);
         }
-        // Commit newly computed KV-trie nodes and exact_z caches only after all layers,
-        // Exact-Z denominators, and candidate logits are confirmed finite.
-        for m in reuse_nodes..m_nodes {
-            if let Some(slot) = scratch.tree_slots.get(m).copied().flatten() {
-                scratch.kv_trie.nodes[slot].valid = true;
-            }
-        }
+        // Commit newly computed KV-trie nodes (single-batch path) and exact_z caches only after
+        // all layers, Exact-Z denominators, and candidate logits are confirmed finite.
+        single_guard.commit();
         if use_exact_z {
             for &nid in &scratch.scored_nids {
                 if let Some(slot) = scratch.tree_slots[nid] {
@@ -5112,7 +6290,7 @@ mod tests {
             let q = QLinear::Tile4x128(qt.clone());
             let tiles = buf[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
 
-            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 16, 65] {
+            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 16, 65, 128, 129] {
                 let x_batch: Vec<f32> = (0..m_nodes * cols)
                     .map(|i| (((i * 37 + 13) % 103) as f32 - 51.0) * 0.025)
                     .collect();
@@ -5776,6 +6954,402 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             drop(nn);
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    fn assert_kv_trie_invariants(trie: &NeuralKvTrie) {
+        let n = trie.nodes.len();
+        let mut expected_children = vec![0u16; n];
+        for (i, node) in trie.nodes.iter().enumerate() {
+            if let Some(p) = node.parent {
+                assert!(p < n, "node {i} has out-of-bounds parent {p}");
+                assert!(node.valid, "invalid node {i} must not hold a parent link");
+                expected_children[p] += 1;
+            }
+            if !node.valid {
+                assert_eq!(node.parent, None, "invalid node {i} must have parent=None");
+                assert_eq!(node.children, 0, "invalid node {i} must have children=0");
+                assert!(!node.exact_z.is_finite(), "invalid node {i} must have non-finite exact_z");
+            }
+        }
+        for (i, (&exp, node)) in expected_children.iter().zip(trie.nodes.iter()).enumerate() {
+            assert_eq!(
+                node.children, exp,
+                "kv_trie children refcount mismatch at slot {i}: stored={} expected={exp}",
+                node.children
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_compute_team_tile4x128_single_vs_multi_parity_and_concurrent_fallback() {
+        let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
+        let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
+        let flags_wht = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
+        // d_model=512, n_heads=8, n_kv_heads=4, head_dim=64, d_ff=1024, vocab=263 (non-mult-4!).
+        // With delta_m >= 65, ALL FIVE ops (QKV, w_o, Gate+Up, w_down, Exact-Z) exceed parallel thresholds.
+        let bytes = build_synthetic_tgrnn03(512, 2, 8, 4, 64, 1024, flags_wht, [r; 4], 0.8, 1.0, &extra_tokens, &merges, 0x5EED_C0DE_1234_5678);
+
+        let mut nn_1t = TinyTransformerLm::from_bytes(bytes.clone()).unwrap();
+        nn_1t.test_thread_override = Some(1);
+
+        // 12 candidates yielding >70 unique Trie nodes (> 64 so w_o/w_down also go parallel).
+        let cands: Vec<String> = (0..12)
+            .map(|i| format!("我们{:02}abcdef{}", i, (b'g' + (i as u8)) as char))
+            .collect();
+
+        let mut sc_1t = NeuralScratch::new();
+        let res_1t = nn_1t
+            .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut sc_1t, None)
+            .unwrap();
+        let (m_nodes, reuse_nodes, delta_m) = sc_1t.last_tree_stats();
+        assert_eq!(reuse_nodes, 0);
+        assert_eq!(delta_m, m_nodes);
+        assert!(delta_m >= 65, "expected delta_m >= 65 to trigger all 5 parallel ops, got {delta_m}");
+
+        for threads in [3usize, 4usize] {
+            let mut nn_mt = TinyTransformerLm::from_bytes(bytes.clone()).unwrap();
+            nn_mt.test_thread_override = Some(threads);
+            let mut sc_mt = NeuralScratch::new();
+            let res_mt = nn_mt
+                .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut sc_mt, None)
+                .unwrap();
+            assert!(nn_mt.compute_team.get().is_some(), "ComputeTeam must lazily initialize for threads={threads}");
+
+            // Transformer layers (Fused QKV, w_o, Fused Gate+Up, w_down) must be 0-ULP bit-exact!
+            for idx in 0..m_nodes * nn_1t.d_model {
+                assert_eq!(
+                    sc_mt.tree_hf[idx].to_bits(),
+                    sc_1t.tree_hf[idx].to_bits(),
+                    "threads={threads} tree_hf[{idx}] drifted from single-thread: mt={} st={}",
+                    sc_mt.tree_hf[idx],
+                    sc_1t.tree_hf[idx]
+                );
+            }
+            // Exact-Z reduction across disjoint vocab shards must match within < 1e-5.
+            for &nid in &sc_1t.scored_nids {
+                let diff = (sc_mt.tree_log_z[nid] - sc_1t.tree_log_z[nid]).abs();
+                assert!(diff < 1e-5, "threads={threads} nid={nid} log_z diff={diff}");
+            }
+            for (i, (&(ll_mt, eos_mt), &(ll_st, eos_st))) in res_mt.iter().zip(res_1t.iter()).enumerate() {
+                assert!(
+                    (ll_mt - ll_st).abs() < 1e-5 && (eos_mt - eos_st).abs() < 1e-5,
+                    "threads={threads} cand[{i}] mismatch: mt=({ll_mt},{eos_mt}) st=({ll_st},{eos_st})"
+                );
+            }
+        }
+
+        // Concurrent caller fallback: two threads calling the same Arc<TinyTransformerLm>
+        // simultaneously must never block/deadlock and both must match single-thread results.
+        let mut nn_shared = TinyTransformerLm::from_bytes(bytes).unwrap();
+        nn_shared.test_thread_override = Some(4);
+        let nn_arc = Arc::new(nn_shared);
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let model = Arc::clone(&nn_arc);
+                let c = cands.clone();
+                std::thread::spawn(move || {
+                    let mut sc = NeuralScratch::new();
+                    for _ in 0..3 {
+                        let got = model
+                            .score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, true, &mut sc, None)
+                            .unwrap();
+                        assert_eq!(got.len(), c.len());
+                    }
+                    model
+                        .score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, true, &mut NeuralScratch::new(), None)
+                        .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            let got = h.join().unwrap();
+            for (&(ll_g, eos_g), &(ll_st, eos_st)) in got.iter().zip(res_1t.iter()) {
+                assert!((ll_g - ll_st).abs() < 1e-5 && (eos_g - eos_st).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn test_rank_ordered_trie_parity_top1_retention_and_tree_stats() {
+        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
+        let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
+        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
+        let nn = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x1122_3344),
+        )
+        .unwrap();
+
+        // 1. Rank-ordered vs lexicographically-sorted candidates produce identical scores and
+        // preserve topological ordering `parent < child`.
+        let cands_rank = ["zzz_top1", "aaa_second", "zzz_branch", "mmm_mid", "aaa_branch"];
+        let mut cands_lex = cands_rank.to_vec();
+        cands_lex.sort();
+        let mut sc_rank = NeuralScratch::new();
+        let mut sc_lex = NeuralScratch::new();
+        let res_rank = nn.score_candidates_shared_prefix_cancellable("", &cands_rank, true, &mut sc_rank, None).unwrap();
+        let res_lex = nn.score_candidates_shared_prefix_cancellable("", &cands_lex, true, &mut sc_lex, None).unwrap();
+        assert_eq!(sc_rank.tree_tokens.len(), sc_lex.tree_tokens.len());
+        for i in 0..sc_rank.tree_tokens.len() {
+            let p = sc_rank.tree_parent[i];
+            assert!(p == usize::MAX || p < i, "topological invariant broken at nid={i}, parent={p}");
+        }
+        // Top-1 ("zzz_top1") must occupy the earliest node IDs `0..top1_len`.
+        let (off0, len0) = sc_rank.seq_node_offsets[0];
+        for (pos, &nid) in sc_rank.seq_node_ids[off0..off0 + len0].iter().enumerate() {
+            assert_eq!(nid, pos, "Top-1 path must be placed at node IDs 0..len0");
+        }
+        for (i, &cand) in cands_rank.iter().enumerate() {
+            let lex_idx = cands_lex.iter().position(|&c| c == cand).unwrap();
+            assert!((res_rank[i].0 - res_lex[lex_idx].0).abs() < 1e-6);
+            assert!((res_rank[i].1 - res_lex[lex_idx].1).abs() < 1e-6);
+        }
+
+        // Verify `last_tree_stats()` on cold vs warm calls.
+        let (m1, r1, d1) = sc_rank.last_tree_stats();
+        assert!(m1 > 0 && r1 == 0 && d1 == m1);
+        let _ = nn.score_candidates_shared_prefix_cancellable("", &cands_rank, true, &mut sc_rank, None).unwrap();
+        let (m2, r2, d2) = sc_rank.last_tree_stats();
+        assert_eq!((m2, r2, d2), (m1, m1, 0));
+
+        // 2. Under MAX_KV_CACHE_NODES (256) pressure where Top-1 has lexicographically large bytes
+        // ('z') and 35 lower-ranked candidates have smaller bytes ('a'..) exceeding 256 total nodes,
+        // Top-1 must retain 100% KV-Trie slots and hit cache on the follow-up call!
+        let mut pressure_cands = Vec::with_capacity(36);
+        pressure_cands.push("zzzzzzzzzz".to_string()); // Top-1 (10 bytes)
+        for i in 0..35u8 {
+            let ch = (b'a' + (i % 20)) as char;
+            pressure_cands.push(format!("{ch}{i:02}0123456789"));
+        }
+        let mut sc_press = NeuralScratch::new();
+        let _ = nn.score_candidates_shared_prefix_cancellable("", &pressure_cands, true, &mut sc_press, None).unwrap();
+        let (mp, _, _) = sc_press.last_tree_stats();
+        assert!(mp > MAX_KV_CACHE_NODES, "expected pressure batch > {MAX_KV_CACHE_NODES} nodes, got {mp}");
+        assert_kv_trie_invariants(&sc_press.kv_trie);
+        // Every node of Top-1 ("zzzzzzzzzz") must have received a valid KV slot!
+        let (top1_off, top1_len) = sc_press.seq_node_offsets[0];
+        for &nid in &sc_press.seq_node_ids[top1_off..top1_off + top1_len] {
+            let slot = sc_press.tree_slots[nid].expect("Top-1 node must not be dropped under KV pressure");
+            assert!(sc_press.kv_trie.nodes[slot].valid);
+        }
+        // Re-scoring Top-1 alone must be a 100% cache hit (`delta_m == 0`).
+        let _ = nn.score_candidates_shared_prefix_cancellable("", &["zzzzzzzzzz"], true, &mut sc_press, None).unwrap();
+        let (mt, rt, dt) = sc_press.last_tree_stats();
+        assert_eq!((rt, dt), (mt, 0), "Top-1 must be 100% cached after pressure batch");
+    }
+
+    #[test]
+    fn test_two_stage_async_slab_parity_and_raii_rollback_zero_leak() {
+        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
+        let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
+        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS
+            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
+        let nn = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x7788_99AA),
+        )
+        .unwrap();
+
+        // Build candidates with delta_m > 40 (> ASYNC_SLAB_SPLIT_MIN_DELTA=24) so cancel=Some triggers 2 Slabs.
+        let cands: Vec<String> = (0..8)
+            .map(|i| format!("我们{:02}xyz{}", i, (b'a' + (i as u8)) as char))
+            .collect();
+
+        // 1. Single-batch (cancel=None) vs two-stage Slab (cancel=Some(active)) bit-exact parity.
+        let mut sc_sync = NeuralScratch::new();
+        let res_sync = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc_sync, None).unwrap();
+        let (m_nodes, _, delta_m) = sc_sync.last_tree_stats();
+        assert!(delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA, "expected delta_m > 24, got {delta_m}");
+        assert_kv_trie_invariants(&sc_sync.kv_trie);
+
+        let seq = AtomicU64::new(42);
+        let tok = NeuralCancelToken::new(&seq, 42);
+        let mut sc_async = NeuralScratch::new();
+        let res_async = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc_async, Some(tok)).unwrap();
+        assert_kv_trie_invariants(&sc_async.kv_trie);
+
+        for i in 0..m_nodes * nn.d_model {
+            assert_eq!(sc_async.tree_hf[i].to_bits(), sc_sync.tree_hf[i].to_bits(), "2-slab tree_hf[{i}] mismatch");
+        }
+        for (i, (&(la, ea), &(ls, es))) in res_async.iter().zip(res_sync.iter()).enumerate() {
+            assert_eq!((la.to_bits(), ea.to_bits()), (ls.to_bits(), es.to_bits()), "2-slab cand[{i}] mismatch");
+        }
+
+        // 2. Direct RAII SlabReservationGuard rollback test: both on fresh growth AND at full
+        // MAX_KV_CACHE_NODES eviction capacity, dropping without commit() leaves ZERO refcount leaks!
+        {
+            let mut sc = NeuralScratch::new();
+            // Fill cache to MAX_KV_CACHE_NODES first so reserve() exercises eviction too.
+            for batch_i in 0..40u8 {
+                let hist = format!("h{batch_i:02}");
+                let _ = nn.score_candidates_shared_prefix_cancellable(&hist, &["abcdefg", "hijklmn"], true, &mut sc, None).unwrap();
+            }
+            assert_eq!(sc.kv_trie.nodes.len(), MAX_KV_CACHE_NODES);
+            assert_kv_trie_invariants(&sc.kv_trie);
+
+            // Prepare a new tree with uncached nodes, reserve a slab, and drop the guard uncommitted.
+            let _ = nn.score_candidates_shared_prefix_cancellable("h00", &["abcdefg"], true, &mut sc, None).unwrap();
+            let valid_before: Vec<bool> = sc.kv_trie.nodes.iter().map(|n| n.valid).collect();
+            let (reused, mut pinned) = sc.match_cached_tree();
+            assert_eq!(reused, sc.tree_tokens.len());
+            // Append 5 synthetic uncached child nodes under node 0 and reserve them with a guard that drops.
+            let base_len = sc.tree_tokens.len();
+            let mut p = 0usize;
+            for k in 0..5u16 {
+                sc.tree_tokens.push(200 + k);
+                sc.tree_pos.push(k as usize + 1);
+                sc.tree_parent.push(p);
+                sc.tree_slots.push(None);
+                p = base_len + k as usize;
+            }
+            {
+                let guard = SlabReservationGuard::reserve_range(&mut sc, base_len, base_len + 5, &mut pinned, &nn, true);
+                assert!(guard.reserved_end() > base_len);
+                // Drop guard without commit()!
+            }
+            assert_kv_trie_invariants(&sc.kv_trie);
+            // Node 0's children count must be completely restored (zero leak).
+            let _ = valid_before;
+            // Re-scoring original batch must still succeed and match fresh scratch.
+            let after = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
+            assert_kv_trie_invariants(&sc.kv_trie);
+            for (a, b) in after.iter().zip(res_sync.iter()) {
+                assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5);
+            }
+        }
+
+        // 3. Simulated Slab 0 commit + Slab 1 cancellation: verify Slab 0 nodes remain valid with
+        // `exact_z = NaN`, Slab 1 rolls back cleanly with zero children leaks, and the next sync
+        // call reuses Slab 0 and computes exact scores matching fresh scratch!
+        {
+            let mut sc = NeuralScratch::new();
+            // Run once to get tree layout in sc, then reset kv_trie and manually execute Slab 0 commit + Slab 1 drop.
+            let _ = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
+            sc.kv_trie.clear_and_shrink();
+            let (reuse_nodes, mut pinned) = sc.match_cached_tree();
+            assert_eq!(reuse_nodes, 0);
+            let total_m = sc.tree_tokens.len();
+            let slab0_end = 20usize.min(total_m);
+            {
+                let g0 = SlabReservationGuard::reserve_range(&mut sc, 0, slab0_end, &mut pinned, &nn, true);
+                assert_eq!(g0.reserved_end(), slab0_end);
+                nn.forward_prefix_tree(slab0_end, 0, 0, g0.scratch, None).unwrap();
+                g0.commit();
+            }
+            {
+                let _g1 = SlabReservationGuard::reserve_range(&mut sc, slab0_end, total_m, &mut pinned, &nn, false);
+                // Simulate cancellation mid-Slab-1: drop `_g1` without commit!
+            }
+            assert_kv_trie_invariants(&sc.kv_trie);
+            let valid_count = sc.kv_trie.nodes.iter().filter(|n| n.valid).count();
+            assert_eq!(valid_count, slab0_end, "Slab 0 must remain committed while Slab 1 rolled back");
+            assert!(sc.kv_trie.nodes.iter().all(|n| !n.exact_z.is_finite()), "Slab 0 must keep exact_z=NaN");
+
+            // Follow-up sync commit call must reuse all `slab0_end` nodes and produce bit-exact scores!
+            let follow_up = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
+            let (_, reused_after, _) = sc.last_tree_stats();
+            assert_eq!(reused_after, slab0_end, "follow-up call must reuse committed Slab 0");
+            assert_kv_trie_invariants(&sc.kv_trie);
+            for (&(lf, ef), &(ls, es)) in follow_up.iter().zip(res_sync.iter()) {
+                assert_eq!((lf.to_bits(), ef.to_bits()), (ls.to_bits(), es.to_bits()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_update_online_lse_nan_inf_propagation() {
+        for &w in &[1usize, 7, 8, 9, 15, 16, 17] {
+            let base_a0: Vec<f32> = (0..w).map(|i| -1.5 + 0.2 * (i as f32)).collect();
+            let base_a1: Vec<f32> = (0..w).map(|i| 0.3 - 0.1 * (i as f32)).collect();
+            let base_a2: Vec<f32> = (0..w).map(|i| 1.1 + 0.05 * (i as f32)).collect();
+            let base_a3: Vec<f32> = (0..w).map(|i| -0.7 + 0.15 * (i as f32)).collect();
+
+            // Reference finite result.
+            let mut ref_m = vec![-1e30f32; w];
+            let mut ref_s = vec![0.0f32; w];
+            update_online_lse_4_slice(&base_a0, &base_a1, &base_a2, &base_a3, &mut ref_m, &mut ref_s);
+            for i in 0..w {
+                assert!(ref_m[i].is_finite() && ref_s[i].is_finite() && ref_s[i] > 0.0);
+                let exact_lse = [base_a0[i], base_a1[i], base_a2[i], base_a3[i]]
+                    .into_iter()
+                    .map(|v| f64::from(v).exp())
+                    .sum::<f64>()
+                    .ln();
+                let got_lse = f64::from(ref_m[i] + ref_s[i].ln());
+                assert!((got_lse - exact_lse).abs() < 1e-5, "w={w} lane={i}: got={got_lse} exact={exact_lse}");
+            }
+
+            // Inject NaN, +Inf, -Inf into each of the 5 inputs (a0, a1, a2, a3, old_m) at every lane.
+            for &bad_val in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for src_idx in 0..5 {
+                    for lane in 0..w {
+                        let (mut a0, mut a1, mut a2, mut a3) = (base_a0.clone(), base_a1.clone(), base_a2.clone(), base_a3.clone());
+                        let mut m = vec![-1e30f32; w];
+                        let mut s = vec![0.0f32; w];
+                        match src_idx {
+                            0 => a0[lane] = bad_val,
+                            1 => a1[lane] = bad_val,
+                            2 => a2[lane] = bad_val,
+                            3 => a3[lane] = bad_val,
+                            _ => m[lane] = bad_val,
+                        }
+                        update_online_lse_4_slice(&a0, &a1, &a2, &a3, &mut m, &mut s);
+                        assert!(
+                            m[lane].is_nan() && s[lane].is_nan(),
+                            "4-slice w={w} src={src_idx} lane={lane} bad={bad_val}: must propagate NaN, got m={} s={}",
+                            m[lane],
+                            s[lane]
+                        );
+                        // Subsequent finite update must NEVER launder NaN back to finite!
+                        update_online_lse_4_slice(&base_a0, &base_a1, &base_a2, &base_a3, &mut m, &mut s);
+                        assert!(m[lane].is_nan() && s[lane].is_nan(), "NaN was laundered by subsequent update!");
+                        // Unpoisoned lanes must remain finite.
+                        for other in 0..w {
+                            if other != lane {
+                                assert!(m[other].is_finite() && s[other].is_finite());
+                            }
+                        }
+                    }
+                }
+
+                // Also verify update_online_lse_1_slice across all lanes.
+                for src_idx in 0..2 {
+                    for lane in 0..w {
+                        let mut a0 = base_a0.clone();
+                        let mut m = vec![-1e30f32; w];
+                        let mut s = vec![0.0f32; w];
+                        if src_idx == 0 { a0[lane] = bad_val; } else { m[lane] = bad_val; }
+                        update_online_lse_1_slice(&a0, &mut m, &mut s);
+                        assert!(m[lane].is_nan() && s[lane].is_nan(), "1-slice w={w} src={src_idx} lane={lane} bad={bad_val}");
+                        update_online_lse_1_slice(&base_a0, &mut m, &mut s);
+                        assert!(m[lane].is_nan() && s[lane].is_nan(), "1-slice NaN laundered!");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_worker_thread_init_hook_invoked_on_compute_team_spawn() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        set_worker_thread_init(Arc::new(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        let dummy = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
+        let team = ComputeTeam::spawn(dummy, 3).expect("spawn 3-thread team (2 workers)");
+        // Wait briefly for both worker threads to execute run_worker_thread_init().
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(hits.load(Ordering::SeqCst) >= 2, "expected >=2 worker init hook invocations");
+        drop(team);
     }
 
     #[test]
