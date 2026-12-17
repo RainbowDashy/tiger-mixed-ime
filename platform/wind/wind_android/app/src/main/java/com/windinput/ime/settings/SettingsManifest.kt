@@ -95,7 +95,7 @@ object SettingsManifest {
     const val HIDDEN_SEGMENT = "hidden"
 
     /** 方案表单项 schemes 的取值 */
-    val SCHEME_TYPES = setOf("pinyin", "shuangpin", "codetable", "mixed", "english")
+    val SCHEME_TYPES = setOf("pinyin", "shuangpin", "codetable", "mixed", "english", "tiger")
 
     /** 设置页认识的预览种类 */
     val PREVIEWS = setOf("keyboard_rows", "candidate_text")

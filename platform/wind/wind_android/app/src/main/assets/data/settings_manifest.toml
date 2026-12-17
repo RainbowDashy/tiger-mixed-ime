@@ -121,7 +121,8 @@ key = "tiger.smart_punctuation"
 source = "engine"
 type = "toggle"
 title = "智能中文标点"
-summary = "自动配对引号，并在数字后保留半角小数点（如 3.14）"
+summary = "自动配对引号，数字后保留半角小数点"
+detail = "自动配对引号，并在数字后保留半角小数点（如 3.14）。"
 
 [[item]]
 page = "input"
@@ -148,7 +149,8 @@ key = "tiger.enable_user_learning"
 source = "engine"
 type = "toggle"
 title = "个人习惯学习"
-summary = "仅在手动选词或 ; 锁位时学习偏好，密码框与无痕模式自动暂停"
+summary = "手动选词或 ; 锁位时学习个人偏好"
+detail = "仅在手动选词或 ; 锁位时学习偏好，密码框与无痕模式自动暂停。"
 
 [[item]]
 page = "input"
@@ -1623,7 +1625,8 @@ key = "tiger.beam_width"
 source = "engine"
 type = "int"
 title = "整句解码束宽"
-summary = "同时保留的候选路径数量，越大召回越高、耗时略增"
+summary = "整句解码同时保留的候选路径数量"
+detail = "同时保留的候选路径数量，越大召回越高、耗时略增。"
 min = 16
 max = 128
 step = 8
@@ -1636,7 +1639,8 @@ key = "tiger.freeze_horizon_keys"
 source = "engine"
 type = "int"
 title = "长句冻结视窗"
-summary = "连续输入超过该键数且前缀唯一时逐步冻结前段，保持长句低延迟"
+summary = "超过该键数且前缀唯一时冻结前段"
+detail = "连续输入超过该键数且前缀唯一时逐步冻结前段，保持长句低延迟。"
 min = 4
 max = 32
 step = 2

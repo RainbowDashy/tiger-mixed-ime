@@ -240,7 +240,7 @@ class SettingsManifestTest {
 
     // ── 方案设置表单（scheme_form 页）──────────────────────────────
 
-    private val schemeTypes = setOf("pinyin", "shuangpin", "codetable", "mixed", "english")
+    private val schemeTypes = setOf("pinyin", "shuangpin", "codetable", "mixed", "english", "tiger")
 
     @Test
     fun schemeFormItemsDeclareSchemes() {
@@ -272,7 +272,7 @@ class SettingsManifestTest {
     fun schemeFormEngineKeysMatchType() {
         val prefix = mapOf(
             "pinyin" to "schema.pinyin.", "shuangpin" to "schema.pinyin.", "codetable" to "schema.codetable.",
-            "mixed" to "schema.mix.", "english" to "schema.english.",
+            "mixed" to "schema.mix.", "english" to "schema.english.", "tiger" to "tiger.",
         )
         val bad = bundled.itemsOf(SettingsManifest.SCHEME_FORM_PAGE)
             .filter { it.source == SettingSource.ENGINE }
