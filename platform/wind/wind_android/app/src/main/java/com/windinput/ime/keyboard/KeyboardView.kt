@@ -2,8 +2,11 @@ package com.windinput.ime.keyboard
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.CornerPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -15,6 +18,10 @@ import com.windinput.ime.core.KeyDropStats
 import com.windinput.ime.keyboard.keymap.KeyOutput
 import com.windinput.ime.keyboard.keymap.KeyTemplate
 import com.windinput.ime.keyboard.keymap.KeymapMerge
+import com.windinput.ime.panels.PanelScaffold
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.hypot
 
 /**
  * 软键盘主视图：自定义 View + Canvas 绘制（渲染路线见 docs/architecture.md §3.6）。
@@ -57,6 +64,9 @@ class KeyboardView(context: Context) : View(context) {
         /** 退格下滑过阈值抬手：恢复刚删的内容 */
         fun onBackspaceRestore() = Unit
 
+        /** Hex 全局左滑退格的一步：[firstStep] = 本次左滑的首次触发（用于锁定编码态，避免跨过预编辑误删宿主文本） */
+        fun onHexSwipeDelete(firstStep: Boolean) = onKeyAction(KeyAction.Backspace, false)
+
         /** 有没有可恢复的删除；没有时退格下滑不进恢复（照旧是单击 / 连删） */
         fun canRestoreDeleted(): Boolean = false
 
@@ -94,11 +104,24 @@ class KeyboardView(context: Context) : View(context) {
     var listener: Listener? = null
 
     /** 布局来源，缺省内置；Service 注入 LayoutRepository 后走 TOML + 覆盖解析 */
-    var layoutProvider: (KeyboardLayer) -> List<List<KeyDef>> = KeyboardLayouts::rows
+    var layoutProvider: (KeyboardLayer) -> List<List<KeyDef>> = { l ->
+        if (hexMode && l == KeyboardLayer.LETTERS) KeyboardLayouts.hex else KeyboardLayouts.rows(l)
+    }
         set(value) {
             field = value
             reloadLayout()
         }
+
+    /** Hex 5·5 蜂巢布局开关（仅 LETTERS 层生效，SYMBOLS / NUMBER 保持矩形布局） */
+    var hexMode: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) PanelScaffold.activeKeyboardHeightPx = 0
+            reloadLayout()
+        }
+
+    private val isHexActive: Boolean get() = hexMode && layer == KeyboardLayer.LETTERS
 
 
     /** 按键音开关（设置项 ui.android.sound）；音量随系统 */
@@ -329,6 +352,37 @@ class KeyboardView(context: Context) : View(context) {
     private val edgePadPx = KeyboardDimens.EDGE_PAD_DP * density
     private val padTopPx = KeyboardDimens.PAD_TOP_DP * density
     private val keyRadiusPx = KeyboardDimens.keyRadiusPx(density)
+    private val hexGapPx get() = (KeyboardDimens.KEY_GAP_DP * density * 1.2f).coerceIn(2f * density, 5f * density)
+    private val hexCornerRadiusPx get() = (KeyboardDimens.keyRadiusPx(density) * 0.65f).coerceIn(0f, 6f * density)
+    private val hexPadTopPx = padTopPx + 3f * density
+    private val hexPadBottomPx = 4f * density
+    private fun hexHeightScale(): Float = (KeyboardDimens.rowHeightDp / 60f).coerceIn(0.75f, 1.25f)
+
+    private fun buildHexPathEffect(): CornerPathEffect? =
+        hexCornerRadiusPx.takeIf { it > 0f }?.let { CornerPathEffect(it) }
+
+    private var hexPathEffect: CornerPathEffect? = buildHexPathEffect()
+    private val hexFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        pathEffect = hexPathEffect
+    }
+    private val hexShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        pathEffect = hexPathEffect
+    }
+    private val hexBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = density
+        pathEffect = hexPathEffect
+    }
+
+    private fun updateHexPathEffect() {
+        val effect = buildHexPathEffect()
+        hexPathEffect = effect
+        hexFillPaint.pathEffect = effect
+        hexShadowPaint.pathEffect = effect
+        hexBorderPaint.pathEffect = effect
+    }
     private val swipeThresholdPx = KeyboardDimens.SWIPE_THRESHOLD_DP * density
     private val swipeActivatePx = KeyboardDimens.SWIPE_ACTIVATE_DP * density
     private val cursorStepPx = KeyboardDimens.CURSOR_STEP_DP * density
@@ -358,6 +412,10 @@ class KeyboardView(context: Context) : View(context) {
 
     /** [keyBounds] 的矩形，供 [TapHit.nearest] 用；与它同步重建 */
     private var tapRects: List<TapHit.Rect> = emptyList()
+
+    /** 蜂巢布局的六边形网格与预建绘制路径（仅 [isHexActive] 时非空，onDraw 零分配） */
+    private var hexCells: List<HexCell> = emptyList()
+    private var hexPaths: List<Path> = emptyList()
 
     /**
      * 左列符号的区域：布局从第 1 行起、每行打头的等宽占位空白连成的一列（数字键盘的左列）。
@@ -392,6 +450,13 @@ class KeyboardView(context: Context) : View(context) {
     private val touchSlopPx = android.view.ViewConfiguration.get(context).scaledTouchSlop
     private var pressedKey: KeyDef? = null
     private var pressedRect: RectF? = null
+    private var pressedHexCell: HexCell? = null
+
+    /** 蜂巢模式下手指已漂出点按容差区（抬手不再补单击，但继续等待水平划动激活全局退格/恢复） */
+    private var hexTapCancelled = false
+
+    /** 本次 Hex 左滑退格尚未触发过第一步（用于通知 Service 锁定编码态） */
+    private var hexDeleteFirstStep = true
 
     /**
      * **绘制用**的按下高亮，与手势状态 [pressedKey] 分开。
@@ -459,6 +524,12 @@ class KeyboardView(context: Context) : View(context) {
     /** 空格滑动移光标进行中 */
     private var spaceSwipeActive = false
     private var lastStepX = 0f
+
+    /** 蜂巢布局全局左滑删除 / 右滑恢复手势机（与空格移光标共存：空格开着移光标时留给光标，其余键走全局划动） */
+    private val hexSwipe = HexSwipeMachine(
+        activatePx = 34f * density,
+        stepPx = 30f * density,
+    )
 
     /** 退格键的全部手势（点按 / 连删 / 左滑扩选 / 上滑双选项 / 下滑恢复）见 [BackspaceGesture] */
     private val backspaceGesture = BackspaceGesture(
@@ -540,16 +611,36 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(width, KeyboardDimens.keyboardHeightPx(density, rows.size))
+        val height = if (isHexActive) {
+            HexGeometry.measureHeightPx(
+                widthPx = width.toFloat(),
+                rowCount = rows.size,
+                density = density,
+                edgePadPx = edgePadPx,
+                padTopPx = hexPadTopPx,
+                padBottomPx = hexPadBottomPx,
+                gapPx = hexGapPx,
+                heightScale = hexHeightScale(),
+            )
+        } else {
+            KeyboardDimens.keyboardHeightPx(density, rows.size)
+        }
+        if (layer == KeyboardLayer.LETTERS) {
+            PanelScaffold.activeKeyboardHeightPx = if (isHexActive) height else 0
+        }
+        setMeasuredDimension(width, height)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        rebuildBounds(w)
+        rebuildBounds(w, h)
     }
 
     override fun onDetachedFromWindow() {
         backspaceGesture.cancel()
+        hexSwipe.reset()
+        hexTapCancelled = false
+        hexDeleteFirstStep = true
         popupManager.dismissAll()
         handler.removeCallbacks(clearHighlight)
         handler.removeCallbacks(clearSideHighlight)
@@ -563,32 +654,89 @@ class KeyboardView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
-    private fun rebuildBounds(width: Int) {
+    private fun rebuildBounds(width: Int, viewHeight: Int = height) {
         keyBounds.clear()
-        rows.forEachIndexed { rowIndex, row ->
-            val totalWeight = row.sumOf { it.widthWeight.toDouble() }.toFloat()
-            val unit = (width - 2 * edgePadPx) / totalWeight
-            var x = edgePadPx
-            val top = padTopPx + rowIndex * rowHeightPx
-            for (key in row) {
-                val keyWidth = unit * key.widthWeight
-                // 占位空白只占宽度，不进命中表也不绘制
-                if (key.action != KeyAction.Spacer) {
-                    keyBounds += KeyBounds(
-                        key,
-                        RectF(
-                            x + keyGapPx, top + keyGapVPx,
-                            x + keyWidth - keyGapPx, top + rowHeightPx * key.rowSpan - keyGapVPx,
-                        ),
-                    )
+        if (isHexActive) {
+            val grid = HexGeometry.layout(
+                rows = rows,
+                widthPx = width.toFloat(),
+                density = density,
+                edgePadPx = edgePadPx,
+                padTopPx = hexPadTopPx,
+                gapPx = hexGapPx,
+                heightScale = hexHeightScale(),
+            )
+            hexCells = grid.cells
+            hexPaths = grid.cells.map { c ->
+                val v = HexGeometry.hexVertices(c.cx, c.cy, c.rx, c.ry)
+                Path().apply {
+                    moveTo(v[0], v[1])
+                    lineTo(v[2], v[3])
+                    lineTo(v[4], v[5])
+                    lineTo(v[6], v[7])
+                    lineTo(v[8], v[9])
+                    lineTo(v[10], v[11])
+                    close()
                 }
-                x += keyWidth
             }
+            for (c in grid.cells) {
+                keyBounds += KeyBounds(
+                    c.key,
+                    RectF(c.bounds.left, c.bounds.top, c.bounds.right, c.bounds.bottom),
+                )
+            }
+            tapRects = grid.cells.map { it.bounds }
+            sideRect = null
+            val exclusionH = if (viewHeight > 0) viewHeight else ceil(grid.totalHeight + hexPadBottomPx).toInt()
+            updateSystemGestureExclusion(width, exclusionH)
+        } else {
+            hexCells = emptyList()
+            hexPaths = emptyList()
+            rows.forEachIndexed { rowIndex, row ->
+                val totalWeight = row.sumOf { it.widthWeight.toDouble() }.toFloat()
+                val unit = (width - 2 * edgePadPx) / totalWeight
+                var x = edgePadPx
+                val top = padTopPx + rowIndex * rowHeightPx
+                for (key in row) {
+                    val keyWidth = unit * key.widthWeight
+                    // 占位空白只占宽度，不进命中表也不绘制
+                    if (key.action != KeyAction.Spacer) {
+                        keyBounds += KeyBounds(
+                            key,
+                            RectF(
+                                x + keyGapPx, top + keyGapVPx,
+                                x + keyWidth - keyGapPx, top + rowHeightPx * key.rowSpan - keyGapVPx,
+                            ),
+                        )
+                    }
+                    x += keyWidth
+                }
+            }
+            tapRects = keyBounds.map { TapHit.Rect(it.rect.left, it.rect.top, it.rect.right, it.rect.bottom) }
+            sideRect = computeSideRect(width)
+            updateSystemGestureExclusion(width, viewHeight)
         }
-        tapRects = keyBounds.map { TapHit.Rect(it.rect.left, it.rect.top, it.rect.right, it.rect.bottom) }
-        sideRect = computeSideRect(width)
         // 键位变了（换层、改尺寸）：旧的虚拟节点作废，让无障碍服务重取
         if (a11yAttached) a11y.invalidateRoot()
+    }
+
+    /**
+     * 蜂巢模式在 API 29+ 屏蔽左右 24dp 边缘的系统返回手势（贴底至多 200dp，贴合系统上限），
+     * 避免右手从右缘左滑删字被系统侧滑返回截走；切回矩形布局时清空。
+     */
+    private fun updateSystemGestureExclusion(viewWidth: Int, viewHeight: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!isHexActive || viewWidth <= 0 || viewHeight <= 0) {
+            systemGestureExclusionRects = emptyList()
+            return
+        }
+        val edgeW = (24f * density).toInt().coerceAtMost(viewWidth / 2)
+        val stripH = minOf(viewHeight, (200f * density).toInt())
+        val top = viewHeight - stripH
+        systemGestureExclusionRects = listOf(
+            android.graphics.Rect(0, top, edgeW, viewHeight),
+            android.graphics.Rect(viewWidth - edgeW, top, viewWidth, viewHeight),
+        )
     }
 
     /**
@@ -764,6 +912,11 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(bgColor)
+        if (isHexActive) {
+            if (highlightKey != null) highlightFrames++
+            drawHexKeys(canvas)
+            return
+        }
         drawSide(canvas)
         if (highlightKey != null) highlightFrames++
         for ((key, rect) in keyBounds) {
@@ -842,6 +995,154 @@ class KeyboardView(context: Context) : View(context) {
                 }
             }
         }
+    }
+
+    private fun drawHexKeys(canvas: Canvas) {
+        for (i in hexCells.indices) {
+            val cell = hexCells[i]
+            val path = hexPaths.getOrNull(i) ?: continue
+            val kb = keyBounds.getOrNull(i) ?: continue
+            val key = cell.key
+            val rect = kb.rect
+
+            hexFillPaint.color = when {
+                key === highlightKey -> keyPressedColor
+                key.isAccent -> palette.keyAccent
+                key.action == KeyAction.Shift && (shifted || shiftLocked) -> keyPressedColor
+                key.isSpecial -> keySpecialColor
+                else -> keyColor
+            }
+            if (palette.keyShadow != 0) {
+                hexShadowPaint.color = palette.keyShadow
+                canvas.save()
+                canvas.translate(0f, density)
+                canvas.drawPath(path, hexShadowPaint)
+                canvas.restore()
+            }
+            canvas.drawPath(path, hexFillPaint)
+            if (palette.keyBorder != 0) {
+                hexBorderPaint.color = palette.keyBorder
+                canvas.drawPath(path, hexBorderPaint)
+            }
+
+            textPaint.color = when {
+                key.isAccent -> palette.onAccent
+                key.isSpecial -> palette.keySpecialText
+                else -> palette.keyText
+            }
+
+            val isLetter = (key.action as? KeyAction.Text)?.char?.isLetter() == true
+            val rawHint = if (isLetter && !showSwipeHints || (key.upOut as? KeyOutput.Func)?.name in CANDIDATE_SWIPES) null else upLabelOf(key)
+            val hint = if (shiftLocked && isHexShiftLockSwipe(key)) null else rawHint
+            val downHint = if (isLetter && !showSwipeHints) null else downLabelOf(key)
+            val hexWidthScale = (rect.width() / (58f * density)).coerceIn(0.75f, 1.0f)
+
+            // 尖顶六边形上下角标居中置于上下尖帽内，避免被斜边裁切；2 字顶标下移到较宽处防切角
+            if (hint != null) {
+                val hintY = cell.cy - cell.ry * if (hint.length >= 2) 0.44f else 0.56f
+                drawHexHint(canvas, hint, cell.cx, hintY, hexWidthScale)
+            }
+            if (downHint != null) {
+                drawHexHint(canvas, downHint, cell.cx, cell.cy + cell.ry * 0.62f, hexWidthScale)
+            }
+
+            when {
+                key.action == KeyAction.SwitchLang ->
+                    drawHexLangKey(
+                        canvas,
+                        cell,
+                        rect,
+                        hexWidthScale,
+                        hasUpHint = hint != null,
+                        hasLongUpHint = (hint?.length ?: 0) >= 2,
+                    )
+                key.action == KeyAction.Space && spaceLabel.isNotEmpty() -> {
+                    smallPaint.textSize = 12 * density * labelScale * hexWidthScale
+                    val maxW = rect.width() * 0.78f
+                    val measured = smallPaint.measureText(spaceLabel)
+                    if (measured > maxW && measured > 0f) smallPaint.textSize *= maxW / measured
+                    drawCentered(canvas, spaceLabel, rect, smallPaint)
+                    smallPaint.textSize = 12 * density * labelScale
+                }
+                key.action == KeyAction.Shift && !splitMode -> {
+                    val shiftScale = hexWidthScale * when {
+                        downHint != null && hint != null -> 0.80f
+                        downHint != null -> 0.84f
+                        hint != null -> 0.88f
+                        else -> 1f
+                    }
+                    val shiftCy = when {
+                        downHint != null && hint == null -> cell.cy - cell.ry * 0.14f
+                        downHint != null -> cell.cy - cell.ry * 0.04f
+                        hint != null -> cell.cy + cell.ry * 0.08f
+                        else -> cell.cy
+                    }
+                    canvas.save()
+                    canvas.translate(0f, shiftCy - cell.cy)
+                    canvas.scale(shiftScale, shiftScale, cell.cx, cell.cy)
+                    drawShiftIcon(canvas, rect, textPaint.color)
+                    canvas.restore()
+                }
+                key.action == KeyAction.Backspace ->
+                    drawBackspaceIcon(canvas, rect, textPaint.color)
+                else -> {
+                    val label = displayLabel(key)
+                    textPaint.textSize = labelSizePx(label) * hexWidthScale
+                    val maxW = rect.width() * 0.78f
+                    val measured = textPaint.measureText(label)
+                    if (measured > maxW && measured > 0f) textPaint.textSize *= maxW / measured
+                    val shiftDown = when {
+                        hint != null && downHint == null -> cell.ry * if (hint.length >= 2) 0.16f else 0.10f
+                        hint == null && downHint != null -> -cell.ry * 0.08f
+                        else -> 0f
+                    }
+                    val textY = cell.cy - (textPaint.ascent() + textPaint.descent()) / 2 + shiftDown
+                    textPaint.getTextBounds(label, 0, label.length, glyphBounds)
+                    canvas.drawText(label, cell.cx - glyphBounds.exactCenterX(), textY, textPaint)
+                }
+            }
+        }
+    }
+
+    private fun drawHexHint(canvas: Canvas, text: String, cx: Float, baselineY: Float, widthScale: Float) {
+        val savedSize = hintPaint.textSize
+        val savedAlign = hintPaint.textAlign
+        hintPaint.textAlign = Paint.Align.CENTER
+        hintPaint.textSize = (if (text.length >= 2) 8.5f else 10.5f) * density * labelScale * widthScale
+        canvas.drawText(text, cx, baselineY, hintPaint)
+        hintPaint.textSize = savedSize
+        hintPaint.textAlign = savedAlign
+    }
+
+    private fun drawHexLangKey(
+        canvas: Canvas,
+        cell: HexCell,
+        rect: RectF,
+        widthScale: Float,
+        hasUpHint: Boolean,
+        hasLongUpHint: Boolean = false,
+    ) {
+        val (major, minor) = if (englishMode) "英" to "中" else "中" to "英"
+        val yOffset = when {
+            hasLongUpHint -> cell.ry * 0.17f
+            hasUpHint -> cell.ry * 0.12f
+            else -> 0f
+        }
+        textPaint.textSize = 16 * density * widthScale
+        canvas.drawText(
+            major,
+            rect.left + rect.width() * 0.22f,
+            cell.cy + yOffset - (textPaint.ascent() + textPaint.descent()) / 2f,
+            textPaint,
+        )
+        smallPaint.textSize = 10.5f * density * labelScale * widthScale
+        canvas.drawText(
+            minor,
+            rect.left + rect.width() * 0.56f,
+            cell.cy + yOffset + cell.ry * 0.28f,
+            smallPaint,
+        )
+        smallPaint.textSize = 12 * density * labelScale
     }
 
     private val iconPaint = KeyIcons.strokePaint(density)
@@ -990,7 +1291,7 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun gestureInProgress(): Boolean =
         popupManager.isPopupShown || swipeShown || swipeDownShown || spaceSwipeActive || backspaceGesture.isEngaged ||
-            longPressFired
+            hexSwipe.isActive || longPressFired
 
     private fun startPress(pointerId: Int, x: Float, y: Float) {
         activePointerId = pointerId
@@ -1005,7 +1306,13 @@ class KeyboardView(context: Context) : View(context) {
         longPressFired = false
         spaceSwipeActive = false
         lastStepX = x
-        val bounds = findBounds(x, y)
+        hexTapCancelled = false
+        hexDeleteFirstStep = true
+        hexSwipe.reset()
+        if (isHexActive) hexSwipe.onDown(x, y)
+        val hexIndex = if (isHexActive) HexGeometry.nearestHex(hexCells, x, y) else -1
+        val bounds = if (isHexActive) keyBounds.getOrNull(hexIndex) else findBounds(x, y)
+        pressedHexCell = if (isHexActive) hexCells.getOrNull(hexIndex) else null
         pressedKey = bounds?.key
         pressedRect = bounds?.rect
         val key = bounds?.key
@@ -1043,7 +1350,14 @@ class KeyboardView(context: Context) : View(context) {
         val dy = downY - y
         val dx = x - downX
 
-        // 空格横向滑动：移动光标（步进制，进入后不再出空格）
+        // 已进入蜂巢全局左右滑：锁死在此手势里，不再切到上滑/下滑或点按取消
+        if (isHexActive && hexSwipe.isActive) {
+            processHexSwipeEvents(hexSwipe.onMove(x, y))
+            return
+        }
+
+        // 空格横向滑动：移动光标（步进制，进入后不再出空格）。
+        // 蜂巢模式下若开启空格移光标，空格键保留光标滑动，其余键走全局左滑删除 / 右滑恢复。
         if (key.action == KeyAction.Space && spaceSwipeEnabled) {
             if (!spaceSwipeActive && kotlin.math.abs(dx) > swipeActivatePx) {
                 spaceSwipeActive = true
@@ -1067,19 +1381,59 @@ class KeyboardView(context: Context) : View(context) {
             if (backspaceGesture.isEngaged) return
         }
 
+        // 蜂巢全局左滑退格 / 右滑恢复（未进入气泡、菜单、已上膛上下滑或空格移光标时生效；允许抢占未上膛的上下滑）
+        val canHexSwipe = isHexActive && backspaceSwipeEnabled &&
+            !(key.action == KeyAction.Space && spaceSwipeEnabled) &&
+            !swipeArmed && !swipeDownArmed && !spaceSwipeActive
+        if (canHexSwipe) {
+            val events = hexSwipe.onMove(x, y)
+            if (hexSwipe.isActive) {
+                swipeShown = false
+                swipeDownShown = false
+                cancelTimers()
+                popupManager.dismissAll()
+                if (highlightKey != null) {
+                    handler.removeCallbacks(clearHighlight)
+                    finishHighlight()
+                    invalidate()
+                }
+                processHexSwipeEvents(events)
+                return
+            }
+        }
+
         // 上滑副字符：往上一动就从键位长出一体式气泡（上半副字符、下半主字符），过阈值副字符
         // 变强调色，抬手才上屏——上滑途中看得见要出什么，滑过头了退回来还能反悔
         val upLabel = upLabelOf(key)
-        if (swipeSymbolsEnabled && upLabel != null) {
-            if (!swipeShown && dy > swipeActivatePx && dy > kotlin.math.abs(dx)) {
+        if (!hexTapCancelled && swipeSymbolsEnabled && upLabel != null) {
+            if (!swipeShown && dy > swipeActivatePx && dy > abs(dx)) {
                 val rect = pressedRect ?: return
                 swipeShown = true
                 cancelTimers()
                 popupManager.showSwipeBubble(rect, displayLabel(key), upLabel, y)
             }
             if (swipeShown) {
-                popupManager.moveSwipeBubble(y)
                 val armed = dy > swipeThresholdPx
+                val margin = TapHit.margin(if (isHexActive) hexGapPx else keyGapPx, touchSlopPx.toFloat())
+                if (!armed && abs(dx) > margin && abs(dx) > abs(dy)) {
+                    swipeShown = false
+                    swipeArmed = false
+                    popupManager.dismissAll()
+                    if (isHexActive && canHexSwipe) {
+                        hexTapCancelled = true
+                        cancelTimers()
+                        if (highlightKey != null) {
+                            handler.removeCallbacks(clearHighlight)
+                            finishHighlight()
+                            invalidate()
+                        }
+                    } else {
+                        KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
+                        cancelPress()
+                    }
+                    return
+                }
+                popupManager.moveSwipeBubble(y)
                 if (armed != swipeArmed) {
                     swipeArmed = armed
                     popupManager.setSwipeArmed(armed)
@@ -1090,9 +1444,9 @@ class KeyboardView(context: Context) : View(context) {
         }
         // 下滑（只有用户在 keymap.toml 里给这个键绑了下滑才有）：过起算距离后进入，过阈值「上膛」，
         // 抬手执行；滑回阈值内再抬手就作罢。没有上滑那样的气泡，靠键帽底部的角标提示
-        if (swipeSymbolsEnabled && key.downOut != null) {
+        if (!hexTapCancelled && swipeSymbolsEnabled && key.downOut != null) {
             val down = -dy
-            if (!swipeDownShown && down > swipeActivatePx && down > kotlin.math.abs(dx)) {
+            if (!swipeDownShown && down > swipeActivatePx && down > abs(dx)) {
                 swipeDownShown = true
                 cancelTimers()
                 popupManager.dismissAll()
@@ -1108,9 +1462,35 @@ class KeyboardView(context: Context) : View(context) {
         }
         // 滑出键位即取消（滑动输入为二期能力）。判据以**按下的键**为准、带键缝一半 + touchSlop 的
         // 容差：此前一出矩形就按「同行最近键」改判，快打时拇指蹭几像素整次点按就丢了（B4）
+        if (isHexActive) {
+            if (hexTapCancelled) return
+            if (swipeSymbolsEnabled && key.downOut != null && dy < 0) return
+            if (swipeSymbolsEnabled && upLabel != null && dy > 0 && dy >= abs(dx)) return
+            val cell = pressedHexCell ?: return
+            val margin = TapHit.margin(hexGapPx, touchSlopPx.toFloat())
+            val inTapZone = HexGeometry.withinTapZone(cell, x, y, margin) || hypot(dx, dy) <= margin
+            if (!inTapZone && dy < swipeThresholdPx / 2f) {
+                if (canHexSwipe) {
+                    // 蜂巢开启全局划动时：漂出六边形容差先作废点按与高亮，但保留按压继续监听水平划动
+                    // （防止单手窄键或从键边缘起手时在未满 34dp 前就被取消）
+                    hexTapCancelled = true
+                    cancelTimers()
+                    popupManager.dismissAll()
+                    if (highlightKey != null) {
+                        handler.removeCallbacks(clearHighlight)
+                        finishHighlight()
+                        invalidate()
+                    }
+                } else {
+                    KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
+                    cancelPress()
+                }
+            }
+            return
+        }
         val r = pressedRect ?: return
         // 绑了下滑的键：向下漂移不判取消（否则漂过容差就在起算距离之前被取消了）
-        if (key.downOut != null && dy < 0) return
+        if (swipeSymbolsEnabled && key.downOut != null && dy < 0) return
         if (TapHit.shouldCancelOnMove(
                 TapHit.Rect(r.left, r.top, r.right, r.bottom),
                 x,
@@ -1125,8 +1505,38 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
+    private fun processHexSwipeEvents(events: List<HexSwipeMachine.Event>) {
+        for (event in events) {
+            when (event) {
+                HexSwipeMachine.Event.Delete -> {
+                    KeyHaptics.tap(this)
+                    val first = hexDeleteFirstStep
+                    hexDeleteFirstStep = false
+                    listener?.onHexSwipeDelete(first)
+                }
+                HexSwipeMachine.Event.Restore -> {
+                    if (listener?.canRestoreDeleted() == true) {
+                        KeyHaptics.tap(this)
+                        listener?.onBackspaceRestore()
+                    }
+                }
+            }
+        }
+    }
+
     /** 当前手指抬起（或被下一指顶替）：按本次按压的状态决定发什么 */
     private fun finishPress() {
+        if (hexSwipe.isActive) {
+            hexSwipe.reset()
+            hexDeleteFirstStep = true
+            cancelPress()
+            return
+        }
+        if (hexTapCancelled) {
+            KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
+            cancelPress()
+            return
+        }
         optionsAction?.let { action ->
             val index = popupManager.popupSelectedIndex()?.takeIf { it != optionsInitial }
             optionsAction = null
@@ -1135,16 +1545,17 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         val key = pressedKey
+        val hexShiftLock = swipeArmed && key != null && isHexShiftLockSwipe(key)
         val swipeOutput: KeyOutput? = when {
             swipeArmed && key?.upOut != null -> key.upOut
             swipeDownArmed -> key?.downOut
             else -> null
         }
-        val swipeChar = if (swipeArmed && swipeOutput == null) key?.swipeFor(englishMode) else null
+        val swipeChar = if (swipeArmed && swipeOutput == null && !hexShiftLock) key?.swipeFor(englishMode) else null
         val popupChoice = popupManager.popupSelectedIndex()
             ?.let { i -> key?.let { popupChars(it).getOrNull(i) } }
-        // 长按触发过、或字符气泡弹出过（含下滑取消）都不补单击
-        val skipTap = longPressFired || popupManager.isPopupShown
+        // 长按触发过、字符气泡弹出过（含下滑取消）或已进入下滑手势（未过阈值 / 反悔抬手）都不补单击
+        val skipTap = longPressFired || popupManager.isPopupShown || swipeDownShown
         // 字符气泡弹着、手指却滑出了气泡（选中项为空）：抬手既不上屏也不补单击——用户可能是
         // 慢点按，记一笔供诊断
         if (key != null && popupManager.isPopupShown && popupChoice == null && !longPressFired) {
@@ -1158,6 +1569,12 @@ class KeyboardView(context: Context) : View(context) {
         }
         cancelPress()
         when {
+            hexShiftLock -> {
+                shiftLocked = !shiftLocked
+                shifted = shiftLocked
+                autoShifted = false
+                invalidate()
+            }
             swipeOutput != null -> {
                 performOutput(swipeOutput)
                 resetSingleShift(key)
@@ -1195,9 +1612,16 @@ class KeyboardView(context: Context) : View(context) {
      */
     private fun symbolAction(c: Char): KeyAction = symbolActionFor(c, chinesePunct)
 
+    /** 蜂巢模式下 ⇧ 未被用户覆写上滑且非分词态时，上滑切换大写锁定（⇪） */
+    private fun isHexShiftLockSwipe(key: KeyDef): Boolean =
+        isHexActive && key.action == KeyAction.Shift && !splitMode && key.upOut == null && key.swipeUp == null
+
     /** 上滑角标 / 气泡上显示的文字：用户覆盖的文本与功能名，或出厂的副字符（按当前中英标点形态） */
     private fun upLabelOf(key: KeyDef): String? = when (val o = key.upOut) {
-        null -> key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
+        null -> when {
+            isHexShiftLockSwipe(key) -> "⇪"
+            else -> key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
+        }
         else -> KeymapMerge.outputLabel(o)
     }
 
@@ -1255,6 +1679,7 @@ class KeyboardView(context: Context) : View(context) {
     private fun clearPressed() {
         pressedKey = null
         pressedRect = null
+        pressedHexCell = null
         if (highlightKey != null) {
             val shown = android.os.SystemClock.uptimeMillis() - highlightAt
             if (shown >= MIN_HIGHLIGHT_MS) {
@@ -1268,16 +1693,22 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun cancelPress() {
         backspaceGesture.cancel()
+        hexSwipe.reset()
+        hexTapCancelled = false
+        hexDeleteFirstStep = true
         cancelTimers()
         popupManager.dismissAll()
         clearPressed()
     }
 
     /**
-     * 命中的键。落在键缝、占位空白或边缘留白里时，归到矩形边距离最近的键（见 [TapHit.nearest]）——
-     * 可点的范围比画出来的键大一圈，缝里点不会落空，也不会被不相干的键抢走。
+     * 命中的键。蜂巢模式按归一化椭圆 Voronoi 归最近六边形中心；矩形模式落在键缝、占位空白或边缘
+     * 留白里时，归到矩形边距离最近的键（见 [TapHit.nearest]）。
      */
     private fun findBounds(x: Float, y: Float): KeyBounds? {
+        if (isHexActive) {
+            return keyBounds.getOrNull(HexGeometry.nearestHex(hexCells, x, y))
+        }
         keyBounds.firstOrNull { it.rect.contains(x, y) }?.let { return it }
         val i = TapHit.nearest(tapRects, x, y)
         if (i < 0) return null
@@ -1330,6 +1761,7 @@ class KeyboardView(context: Context) : View(context) {
     fun refreshLayout() = reloadLayout()
 
     private fun reloadLayout() {
+        updateHexPathEffect()
         rows = layoutProvider(layer)
         requestLayout()
         if (width > 0) {
@@ -1349,6 +1781,10 @@ class KeyboardView(context: Context) : View(context) {
             val side = sideRect
             if (side != null && side.contains(x, y)) {
                 return sideIndexAt(y).takeIf { it >= 0 }?.let { SIDE_A11Y_BASE + it } ?: INVALID_ID
+            }
+            if (isHexActive) {
+                val i = HexGeometry.nearestHex(hexCells, x, y)
+                return if (i in keyBounds.indices) i else INVALID_ID
             }
             return keyBounds.indexOfFirst { it.rect.contains(x, y) }.takeIf { it >= 0 } ?: INVALID_ID
         }
@@ -1471,7 +1907,7 @@ class KeyboardView(context: Context) : View(context) {
                 invalidate()
             }
             KeyAction.SwitchSymbols -> {
-                if (layer == KeyboardLayer.LETTERS && numberPad9) {
+                if (layer == KeyboardLayer.LETTERS && numberPad9 && !isHexActive) {
                     setLayer(KeyboardLayer.NUMBER, returnTo = KeyboardLayer.LETTERS)
                     return
                 }

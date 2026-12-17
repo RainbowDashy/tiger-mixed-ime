@@ -23,7 +23,7 @@ object KeymapMerge {
     /** 阶段 1 已实现的功能动作；白名单里其余名字（punct_toggle / one_hand / history）等阶段 2 */
     val IMPLEMENTED_FUNCS = setOf(
         "select_all", "cut", "copy", "paste", "undo", "redo", "para_start", "para_end", "clipboard", "symbol_page",
-        "punct_toggle", "one_hand", "candidate_2", "candidate_3",
+        "punct_toggle", "one_hand", "candidate_2", "candidate_3", "clear_input", "number_pad",
     )
     // history（输入历史）没有现成的键盘侧入口（核心的「快捷输入历史」是候选来源，不是面板），仍留在白名单里但跳过并告警
 
@@ -43,6 +43,8 @@ object KeymapMerge {
         "one_hand" -> "单手"
         "candidate_2" -> "次选"
         "candidate_3" -> "三选"
+        "clear_input" -> "重输"
+        "number_pad" -> "九数"
         "history" -> "历史"
         else -> name
     }

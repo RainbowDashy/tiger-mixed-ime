@@ -117,6 +117,9 @@ class WindInputImeService :
     /** 引擎侧是否有未上屏的编码（来自候选帧的 preedit 非空） */
     private var composing = false
 
+    /** Hex 左滑连删起始时是否处于组码态：同一手势把编码删空后不再溢出删宿主正文 */
+    private var hexSwipeStartedComposing = false
+
     /** 设置里的「退格滑动手势」开关：键盘与各面板的退格键共用 */
     private var backspaceSwipeOn = true
 
@@ -347,15 +350,18 @@ class WindInputImeService :
             layoutProvider = provider@{ layer ->
                 // 九宫格拼音代替字母层：不套底行改写与键位覆盖（那两样按 26 键的键位认）
                 if (layer == KeyboardLayer.LETTERS && t9Layout) return@provider layoutRepository.t9Rows()
-                // 用户键位覆盖放在 LayoutTweaks 之后：底行改写会产生新键（合一键 merged_punct），覆盖按 id 认
-                val merged = keymapRepository.apply(
+                // Hex 5·5 蜂巢布局代替字母层：自带 5 键底行，跳过 LayoutTweaks，仍保留键位覆盖与候选上滑
+                val baseRows = if (layer == KeyboardLayer.LETTERS && isHexLayoutEnabled()) {
+                    layoutRepository.hexRows()
+                } else {
+                    // 用户键位覆盖放在 LayoutTweaks 之后：底行改写会产生新键（合一键 merged_punct），覆盖按 id 认
                     LayoutTweaks.apply(
                         layoutRepository.rows(layer), layer,
                         bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
                         numberPage = userConfig.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9),
-                    ),
-                    layer,
-                )
+                    )
+                }
+                val merged = keymapRepository.apply(baseRows, layer)
                 // R7：开关（默认关）打开时，空格上滑选第二候选、中英键上滑选第三候选；用户绑过的不碰
                 val space = userConfig.getBoolean(KEY_SECOND_CANDIDATE_SWIPE, false)
                 val lang = userConfig.getBoolean(KEY_THIRD_CANDIDATE_SWIPE, false)
@@ -389,6 +395,7 @@ class WindInputImeService :
             }
             it.attachInitial()
         }
+        keyboardWindow?.keyboardView?.hexMode = isHexLayoutEnabled() && !t9Layout
         bar.setPreparing((session as? DeferredSession)?.ready == false)
         root.post {
             android.util.Log.i(
@@ -406,6 +413,7 @@ class WindInputImeService :
     private companion object {
         /** 单手模式：off / left / right；last 记着上次用的那一侧，快捷面板重新打开时回到它 */
         const val KEY_ONE_HAND = "ui.android.one_hand"
+        const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
         const val KEY_SECOND_CANDIDATE_SWIPE = "ui.android.second_candidate_swipe"
         const val KEY_THIRD_CANDIDATE_SWIPE = "ui.android.third_candidate_swipe"
         const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
@@ -616,6 +624,13 @@ class WindInputImeService :
         return if (inline) 0f to 42f else 19f to 38f
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        keyboardWindow?.keyboardView?.let { kv ->
+            kv.hexMode = isHexLayoutEnabled() && !t9Layout
+        }
+    }
+
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         (session as? DeferredSession)?.let { ds ->
@@ -692,7 +707,10 @@ class WindInputImeService :
         barView?.iconChip = userConfig.getBoolean("ui.android.toolbar_icon_chip", false)
         keyboardWindow?.keyboardView?.let {
             it.numberPad9 = userConfig.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9) == LayoutTweaks.NUMBER_PAD9
-            it.refreshLayout()
+            val wantHex = isHexLayoutEnabled() && !t9Layout
+            val hexChanged = it.hexMode != wantHex
+            it.hexMode = wantHex
+            if (!hexChanged) it.refreshLayout()
         }
         // 输入视图可能刚重建（配色变了），无痕标记跟着重设
         barView?.setIncognito(manualIncognito || fieldSuspendsLearning)
@@ -959,6 +977,10 @@ class WindInputImeService :
     /** 字母层此刻画的是不是九宫格（[layoutProvider] 读它） */
     private var t9Layout = false
 
+    private fun isHexLayoutEnabled(): Boolean =
+        resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE &&
+            userConfig.getBoolean(KEY_HEX_LAYOUT, false)
+
     /** 记着用九宫格布局的方案 */
     private fun t9SchemaSet(): Set<String> =
         statePrefs.getStringSet(KEY_T9_SCHEMAS, null)?.toSet() ?: emptySet()
@@ -1034,7 +1056,10 @@ class WindInputImeService :
                 emptyList()
             }
             kv.letterSideCustomize = layout
-            if (changed) kv.refreshLayout()
+            val hexOn = isHexLayoutEnabled() && !layout
+            val hexChanged = kv.hexMode != hexOn
+            kv.hexMode = hexOn
+            if (changed && !hexChanged) kv.refreshLayout()
         }
         refreshT9Readings()
     }
@@ -1297,6 +1322,8 @@ class WindInputImeService :
             "para_end" -> onEditAction(TextEditingWindow.EditAction.END)
             "clipboard" -> onOpenPanel(QuickPanelWindow.Target.CLIPBOARD)
             "symbol_page" -> onKeyAction(KeyAction.SymbolPage, shifted = false)
+            "clear_input" -> abandonComposition()
+            "number_pad" -> keyboardWindow?.keyboardView?.setLayer(KeyboardLayer.NUMBER, returnTo = KeyboardLayer.LETTERS)
             "punct_toggle" -> session.runCommand(EngineCmd.TogglePunct)
             "one_hand" -> onToggleOneHand()
             // R7：预编辑时选第二 / 第三候选；没有编码 / 候选不足时什么也不做
@@ -1313,6 +1340,12 @@ class WindInputImeService :
             ?: return
         val text = hit.preview.ifEmpty { hit.text }
         if (text.isNotEmpty()) onKeyAction(KeyAction.Commit(text), shifted = false)
+    }
+
+    override fun onHexSwipeDelete(firstStep: Boolean) {
+        if (firstStep) hexSwipeStartedComposing = composing
+        if (hexSwipeStartedComposing && !composing) return
+        onKeyAction(KeyAction.Backspace, shifted = false)
     }
 
     override fun onKeyAction(action: KeyAction, shifted: Boolean) {
@@ -1423,10 +1456,15 @@ class WindInputImeService :
         val strip = oneHandStrip ?: return
         val mode = oneHandMode()
         row.removeView(strip)
-        if (mode != OneHandStrip.LEFT && mode != OneHandStrip.RIGHT) return
-        val width = (resources.displayMetrics.widthPixels * OneHandStrip.WIDTH_FRACTION).toInt()
-        val lp = LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.MATCH_PARENT)
-        if (mode == OneHandStrip.RIGHT) row.addView(strip, 0, lp) else row.addView(strip, lp)
+        if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
+            val width = (resources.displayMetrics.widthPixels * OneHandStrip.WIDTH_FRACTION).toInt()
+            val lp = LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.MATCH_PARENT)
+            if (mode == OneHandStrip.RIGHT) row.addView(strip, 0, lp) else row.addView(strip, lp)
+        }
+        keyboardWindow?.keyboardView?.let { kv ->
+            kv.requestLayout()
+            kv.invalidate()
+        }
     }
 
     private fun setOneHand(mode: String) {

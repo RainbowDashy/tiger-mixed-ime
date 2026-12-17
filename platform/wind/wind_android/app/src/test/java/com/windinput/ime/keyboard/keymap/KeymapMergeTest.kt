@@ -122,6 +122,8 @@ class KeymapMergeTest {
         assertEquals("rq", KeymapMerge.outputLabel(KeyOutput.Phrase("rq")))
         assertEquals("标点", KeymapMerge.outputLabel(KeyOutput.Func("punct_toggle")))
         assertEquals("次选", KeymapMerge.outputLabel(KeyOutput.Func("candidate_2")))
+        assertEquals("重输", KeymapMerge.outputLabel(KeyOutput.Func("clear_input")))
+        assertEquals("九数", KeymapMerge.outputLabel(KeyOutput.Func("number_pad")))
         assertEquals("《", KeymapMerge.outputLabel(KeyOutput.Text("《")))
     }
 
@@ -187,5 +189,24 @@ class KeymapMergeTest {
         val nk = KeymapMerge.apply(listOf(listOf(k)), KeyboardLayer.SYMBOLS, r).flatten().first()
         assertEquals('~', nk.swipeUp)
         assertEquals("~", nk.longPress)
+    }
+
+    @Test
+    fun hexLayoutAcceptsClearInputAndNumberPadFuncsEndToEnd() {
+        val parsed = KeymapParser.parse(
+            """
+            [layer.letters.key.space]
+            swipe_down = { func = "clear_input" }
+            swipe_up = { func = "number_pad" }
+            """.trimIndent(),
+        )
+        assertTrue(parsed.warnings.toString(), parsed.warnings.isEmpty())
+        val warns = mutableListOf<String>()
+        val merged = KeymapMerge.apply(KeyboardLayouts.hex, KeyboardLayer.LETTERS, parsed) { warns += it }
+        assertTrue(warns.toString(), warns.isEmpty())
+        val space = key(merged, "space")
+        assertEquals(KeyOutput.Func("clear_input"), space.downOut)
+        assertEquals(KeyOutput.Func("number_pad"), space.upOut)
+        assertNull(space.swipeUp)
     }
 }

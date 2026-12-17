@@ -201,4 +201,38 @@ class DeleteUndoTest {
         u.onSelectionUpdate(3, 3, 2, 2, nowMs = 50)
         assertFalse(u.canRestore)
     }
+
+    @Test fun 快速连删两下共享旧快照按回报顺序合并() {
+        u.onBackwardDelete("你好世界", "", 4, 4, 4, 4, nowMs = 100L)
+        u.onBackwardDelete("你好世界", "", 4, 4, 4, 4, nowMs = 108L)
+        u.onSelectionUpdate(4, 4, 3, 3, nowMs = 120L)
+        u.onSelectionUpdate(3, 3, 2, 2, nowMs = 140L)
+        assertTrue(u.canRestore)
+        assertEquals(DeleteUndo.Entry("世界", "", 2), u.take(2, 2))
+    }
+
+    @Test fun 快速连删三下共享旧快照按回报顺序合并() {
+        u.onBackwardDelete("你好世界", "", 4, 4, 4, 4, nowMs = 100L)
+        u.onBackwardDelete("你好世界", "", 4, 4, 4, 4, nowMs = 108L)
+        u.onBackwardDelete("你好世界", "", 4, 4, 4, 4, nowMs = 116L)
+        u.onSelectionUpdate(4, 4, 3, 3, nowMs = 120L)
+        u.onSelectionUpdate(3, 3, 2, 2, nowMs = 140L)
+        u.onSelectionUpdate(2, 2, 1, 1, nowMs = 160L)
+        assertTrue(u.canRestore)
+        assertEquals(DeleteUndo.Entry("好世界", "", 1), u.take(1, 1))
+    }
+
+    @Test fun 全宽左滑连删超过8步不溢出挂起队列() {
+        val text = "一二三四五六七八九十甲乙"
+        val steps = 12
+        repeat(steps) { idx ->
+            u.onBackwardDelete(text, "", text.length, text.length, text.length, text.length, nowMs = 100L + idx * 8L)
+        }
+        for (k in 0 until steps) {
+            val from = text.length - k
+            u.onSelectionUpdate(from, from, from - 1, from - 1, nowMs = 250L + k * 10L)
+        }
+        assertTrue(u.canRestore)
+        assertEquals(DeleteUndo.Entry(text, "", 0), u.take(0, 0))
+    }
 }

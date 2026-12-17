@@ -32,20 +32,24 @@ object PanelScaffold {
 
     const val KEYBOARD_ROWS = 4
 
-    /** 面板整体高度（px）= 条区 + 键盘四行 */
+    /** 当前字母层激活键盘的实测高度（px）；蜂巢等非 4 行布局写入，0 表示沿用 4 行公式 */
+    @Volatile
+    var activeKeyboardHeightPx: Int = 0
+
+    /** 面板整体高度（px）= 条区 + 当前键盘高 */
     fun panelHeightPx(context: Context): Int {
         val density = context.resources.displayMetrics.density
-        return KeyboardDimens.barHeightPx(density) + KeyboardDimens.keyboardHeightPx(density, KEYBOARD_ROWS)
+        return KeyboardDimens.barHeightPx(density) + keyboardHeightPx(context)
     }
 
     /**
-     * 键盘四行的高度（px）——**保留条区**的窗口（[com.windinput.ime.keyboard.InputWindow.keepsBar]）
+     * 当前键盘区的高度（px）——**保留条区**的窗口（[com.windinput.ime.keyboard.InputWindow.keepsBar]）
      * 该用这个高度，而不是 [panelHeightPx]：条区没让位，再按整体高铺开就会把 IME 窗口
      * 顶高一整条，键盘随之上跳。
      */
     fun keyboardHeightPx(context: Context): Int {
         val density = context.resources.displayMetrics.density
-        return KeyboardDimens.keyboardHeightPx(density, KEYBOARD_ROWS)
+        return activeKeyboardHeightPx.takeIf { it > 0 } ?: KeyboardDimens.keyboardHeightPx(density, KEYBOARD_ROWS)
     }
 
     /**

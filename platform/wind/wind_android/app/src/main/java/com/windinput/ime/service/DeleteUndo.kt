@@ -27,7 +27,13 @@ class DeleteUndo {
     private var entry: Entry? = null
 
     /** 删前读到的光标前文、选区文字与选区位置，删除结果还没回报时挂着 */
-    private class Pending(val textBefore: String, val selected: String, val oldStart: Int, val oldEnd: Int, val atMs: Long)
+    private class Pending(
+        var textBefore: String,
+        val selected: String,
+        var oldStart: Int,
+        var oldEnd: Int,
+        val atMs: Long,
+    )
 
     private val pending = ArrayDeque<Pending>()
 
@@ -88,6 +94,18 @@ class DeleteUndo {
             resolve(p.textBefore, p.selected, p.oldStart, newStart, newEnd)
             // 这条就是删除自己的回报
             if (entry?.anchor == newStart) awaitingOwn = false
+            // 快速连删（如 Hex 左滑连删）：回报到达前可能已对同一旧快照连续挂起多条 Pending，
+            // 首条回报到位后把其余共享旧快照的 Pending 推进到删后状态，避免下一条回报失配触发 invalidate()
+            if (p.selected.isEmpty() && newStart == newEnd && newStart < oldStart) {
+                val deletedLen = oldStart - newStart
+                for (q in pending) {
+                    if (q.oldStart == p.oldStart && q.oldEnd == p.oldEnd && q.selected.isEmpty()) {
+                        q.oldStart = newStart
+                        q.oldEnd = newEnd
+                        q.textBefore = if (q.textBefore.length >= deletedLen) q.textBefore.dropLast(deletedLen) else ""
+                    }
+                }
+            }
             return
         }
         val e = entry ?: return
@@ -115,7 +133,7 @@ class DeleteUndo {
 
     companion object {
         const val PENDING_TTL_MS = 1000L
-        private const val MAX_PENDING = 8
+        private const val MAX_PENDING = 24
 
         /**
          * 一次光标前删除删掉了什么：删前读到的光标前文 [textBefore]（只需覆盖删掉的部分）与选区文字

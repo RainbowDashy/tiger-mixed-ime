@@ -26,6 +26,7 @@ internal object KeymapEdit {
     val FUNC_CHOICES = listOf(
         "select_all", "cut", "copy", "paste", "undo", "redo", "para_start", "para_end",
         "clipboard", "symbol_page", "punct_toggle", "one_hand", "candidate_2", "candidate_3",
+        "clear_input", "number_pad",
     ).also { check(KeymapMerge.IMPLEMENTED_FUNCS.containsAll(it)) }
 
     /** 模板的常用写法（输入框里也可以自己拼，如 `今天是{date_cn}`） */

@@ -2730,6 +2730,17 @@ enabled_when = "stats.enabled"
 
 [[item]]
 page = "keyboard"
+section = "键盘样式"
+key = "ui.android.hex_layout"
+source = "android"
+type = "toggle"
+title = "六边形蜂巢键盘（Hex 5·5）"
+summary = "5.5 列蜂巢布局，全局左滑退格、右滑恢复"
+detail = "5.5 列纵向蜂巢布局，支持全局左滑退格、右滑恢复，适配单手模式。"
+default = false
+
+[[item]]
+page = "keyboard"
 section = "键盘高度"
 key = "ui.android.row_height_portrait"
 source = "android"

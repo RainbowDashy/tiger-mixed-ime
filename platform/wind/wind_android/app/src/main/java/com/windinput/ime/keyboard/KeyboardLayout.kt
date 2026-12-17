@@ -354,6 +354,37 @@ object KeyboardLayouts {
         ),
     ))
 
+    /**
+     * Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键）。
+     * 偶数行偏移 0.0、奇数行偏移 0.5；无双空格与独立退格键（全局左滑退格、右滑恢复）。
+     * 功能键滑动：`⇧` 下滑清码、`中英` 上滑分类符号页、`123` 上滑九宫格数字键盘。
+     */
+    val hex: List<List<KeyDef>> = LayoutIds.assign(listOf(
+        charKeys("qetuo", "13579"),
+        charKeys("wryip", "24680"),
+        charKeys("adgjl", "~@%”?", "   & "),
+        buildList {
+            addAll(charKeys("sfhk", "!#\"*"))
+            add(KeyDef("⇧", KeyAction.Shift, isSpecial = true, downOut = KeyOutput.Func("clear_input")))
+        },
+        buildList {
+            addAll(charKeys("zcbm", "(-:\\", "   |"))
+            add(KeyDef("'", KeyAction.Text('\''), swipeUp = '`', longPress = "`"))
+        },
+        buildList {
+            addAll(charKeys("xvn", ")_/"))
+            add(KeyDef(";", KeyAction.Text(';'), swipeUp = '^', longPress = "^"))
+            add(KeyDef("中英", KeyAction.SwitchLang, isSpecial = true, upOut = KeyOutput.Func("symbol_page")))
+        },
+        listOf(
+            KeyDef("123", KeyAction.SwitchSymbols, isSpecial = true, upOut = KeyOutput.Func("number_pad")),
+            KeyDef(",", KeyAction.Text(','), swipeUp = '<', longPress = ",<;:\"'\\"),
+            KeyDef("空格", KeyAction.Space),
+            KeyDef(".", KeyAction.Text('.'), swipeUp = '>', longPress = ".>?!^"),
+            KeyDef("换行", KeyAction.Enter, isSpecial = true),
+        ),
+    ))
+
     fun rows(layer: KeyboardLayer): List<List<KeyDef>> = when (layer) {
         KeyboardLayer.LETTERS -> qwerty
         KeyboardLayer.SYMBOLS -> symbols

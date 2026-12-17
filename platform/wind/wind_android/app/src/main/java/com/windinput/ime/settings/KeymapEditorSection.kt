@@ -82,11 +82,16 @@ internal fun KeymapEditorSection() {
     val dirs = (context.applicationContext as WindInputApp).dataDirs
     val rows = remember {
         val cfg = UserConfig(dirs.keyboardConfigFile)
-        LayoutTweaks.apply(
-            LayoutRepository(dirs).rows(KeyboardLayer.LETTERS), KeyboardLayer.LETTERS,
-            bottomRow = cfg.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-            numberPage = cfg.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9),
-        )
+        val repo = LayoutRepository(dirs)
+        if (cfg.getBoolean("ui.android.hex_layout", false)) {
+            repo.hexRows()
+        } else {
+            LayoutTweaks.apply(
+                repo.rows(KeyboardLayer.LETTERS), KeyboardLayer.LETTERS,
+                bottomRow = cfg.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
+                numberPage = cfg.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9),
+            )
+        }
     }
     var edits by remember {
         mutableStateOf(KeymapParser.load(dirs.keymapEditorFile).layers[EDIT_LAYER].orEmpty())
