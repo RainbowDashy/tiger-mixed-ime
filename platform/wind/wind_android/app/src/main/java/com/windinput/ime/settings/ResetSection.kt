@@ -64,7 +64,13 @@ internal fun ResetSection(values: SettingsValues) {
 private fun runReset(context: android.content.Context, tier: ResetTier, values: SettingsValues): String = try {
     when (tier) {
         ResetTier.KEYBOARD -> {
-            val n = SettingsReset.resetKeyboard(UserConfig((context.applicationContext as WindInputApp).dataDirs.keyboardConfigFile))
+            val dirs = (context.applicationContext as WindInputApp).dataDirs
+            var n = SettingsReset.resetKeyboard(UserConfig(dirs.keyboardConfigFile))
+            if (dirs.keymapEditorFile.isFile) {
+                com.windinput.ime.keyboard.keymap.KeymapWriter.writeFile(dirs.keymapEditorFile, emptyMap())
+                n++
+            }
+            KeymapEditorCache.invalidate()
             values.touch()
             if (n == 0) "键盘设置已是出厂值" else "已恢复 $n 项键盘设置，下次弹出键盘时生效"
         }

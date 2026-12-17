@@ -6,7 +6,7 @@ package com.windinput.ime.keyboard.keymap
  * 只输出差异：没有任何覆盖的键不出现。输出稳定（层、键位、手势按固定次序），便于同步与比对。
  */
 object KeymapWriter {
-    private const val HEADER = "# 由「设置 → 键盘 → 自定义键位」生成，页面会整份重写它；\n" +
+    private const val HEADER = "# 由「设置 → 键盘布局 → 自定义键位」生成，页面会整份重写它；\n" +
         "# 想手写 / 保留自己的注释，请改 keymap.toml（它的优先级更高，不会被页面改动）。\n"
 
     fun write(layers: Map<String, Map<String, Map<Gesture, GestureOverride>>>): String {
@@ -27,7 +27,6 @@ object KeymapWriter {
     }
 
     private fun gestureLine(g: Gesture, ov: GestureOverride): String? = when (g) {
-        Gesture.TAP -> null
         Gesture.LONG_PRESS -> "long_press = [" + ov.bubble.joinToString(", ") { output(it) } + "]"
         else -> ov.output?.let { "${g.toml} = ${output(it)}" }
     }
@@ -42,6 +41,28 @@ object KeymapWriter {
 
     private fun bareOrQuoted(id: String): String =
         if (id.isNotEmpty() && id.all { it.isLetterOrDigit() || it == '_' || it == '-' }) id else quote(id)
+
+    private val fileLock = Any()
+
+    /**
+     * 原子写入 `keymap_editor.toml`（空映射时删文件回到零开销）。全局加锁串行，避免重置与离开页面并发踩同一 `.tmp`。
+     */
+    fun writeFile(file: java.io.File, layers: Map<String, Map<String, Map<Gesture, GestureOverride>>>) {
+        synchronized(fileLock) {
+            val nonEmpty = layers.filterValues { it.isNotEmpty() }
+            if (nonEmpty.isEmpty()) {
+                file.delete()
+                return
+            }
+            file.parentFile?.mkdirs()
+            val tmp = java.io.File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(write(nonEmpty))
+            if (!tmp.renameTo(file)) {
+                file.writeText(tmp.readText())
+                tmp.delete()
+            }
+        }
+    }
 
     /** TOML 基本字符串转义（控制字符、引号、反斜杠） */
     fun quote(s: String): String {

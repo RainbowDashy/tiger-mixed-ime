@@ -91,6 +91,9 @@ object SettingsManifest {
     /** 方案设置表单页：每个方案的设置页按方案类型从这里取项 */
     const val SCHEME_FORM_PAGE = "scheme_form"
 
+    /** 自定义键位页：从「键盘布局 → 自定义键位」进入，收纳字母页底行排法 */
+    const val KEYMAP_CUSTOM_PAGE = "keymap_custom"
+
     /** 首页不列的页面段 */
     const val HIDDEN_SEGMENT = "hidden"
 

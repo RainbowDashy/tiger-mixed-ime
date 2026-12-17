@@ -371,6 +371,24 @@ class SettingsManifestTest {
         assertTrue(bundled.items.none { it.key in dead })
     }
 
+    /** 原「键盘布局 → 键位」的 6 项精简到只留底行排法（收进 keymap_custom），其余 5 项由单键自定义承担 */
+    @Test
+    fun keymapOptionsConsolidatedIntoKeymapCustomPage() {
+        assertTrue("键盘布局首页不再单列「键位」分组", bundled.sectionsOf("keyboard").none { it.first == "键位" })
+        assertTrue("自定义键位页不进首页列表", bundled.homePages.none { it.id == SettingsManifest.KEYMAP_CUSTOM_PAGE })
+        val sections = bundled.sectionsOf(SettingsManifest.KEYMAP_CUSTOM_PAGE)
+        assertEquals(listOf("底行布局"), sections.map { it.first })
+        assertEquals(listOf("ui.android.bottom_row"), bundled.itemsOf(SettingsManifest.KEYMAP_CUSTOM_PAGE).map { it.key })
+        val retired = setOf(
+            "ui.android.keymap_preset",
+            "ui.android.number_page",
+            "ui.android.touch_select_keys",
+            "ui.android.second_candidate_swipe",
+            "ui.android.third_candidate_swipe",
+        )
+        assertTrue("已并入单键自定义的 5 项不再出现在清单", bundled.items.none { it.key in retired })
+    }
+
     private companion object {
         const val SUMMARY_MAX = 20.0
         const val DETAIL_MAX = 100.0

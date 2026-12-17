@@ -8,8 +8,6 @@ import java.io.File
 /**
  * `<userRoot>/mobile/keymap.toml`（用户键位覆盖，只存差异）的读取器。纯 JVM、不依赖 Context。
  *
- * **阶段 0：只解析成数据结构，没有任何调用方**——不接入 KeyboardView，不改变渲染与手势。
- *
  * 容错原则（与「解析失败回退」同一哲学，但粒度更细）：
  * - 文件不存在 / 空文件：无覆盖；
  * - 缺 `version`：按 1；
@@ -30,7 +28,7 @@ object KeymapParser {
     val FUNC_WHITELIST = setOf(
         "punct_toggle", "one_hand", "undo", "redo", "symbol_page", "clipboard",
         "select_all", "cut", "copy", "paste", "history", "para_start", "para_end", "candidate_2", "candidate_3",
-        "clear_input", "number_pad",
+        "clear_input", "number_pad", "symbol_layer",
     )
 
     private val OUTPUT_FIELDS = setOf("char", "text", "template", "phrase", "func")

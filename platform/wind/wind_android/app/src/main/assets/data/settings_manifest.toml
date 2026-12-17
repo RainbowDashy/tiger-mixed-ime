@@ -112,6 +112,13 @@ title = "方案设置"
 segment = "hidden"
 icon = "Layers"
 
+# 自定义键位页：从「键盘布局 → 自定义键位」进入，仅保留底行布局开关，其余键位/手势统一在单键编辑器里调整
+[[page]]
+id = "keymap_custom"
+title = "自定义键位"
+segment = "hidden"
+icon = "GridView"
+
 # ═══ 虎码整句混输引擎设置 ══════════════════════════════════════════════════
 
 [[item]]
@@ -2835,40 +2842,8 @@ options = [
 ]
 
 [[item]]
-page = "keyboard"
-section = "键位"
-key = "ui.android.number_page"
-source = "android"
-type = "select"
-title = "「123」键先进哪一页"
-summary = "点「123」键时先打开的数字页"
-detail = "全键盘数字页带常用符号，九宫数字页适合只输数字。数字框、电话框始终直接进九宫数字页。"
-default = "pad9"
-options = [
-  { value = "full", label = "全键盘数字" },
-  { value = "pad9", label = "九宫数字" },
-]
-
-[[item]]
-page = "keyboard"
-section = "键位"
-key = "ui.android.touch_select_keys"
-source = "android"
-type = "select"
-title = "逗号句号选候选"
-summary = "有候选时，点逗号或句号选词"
-detail = "开启后有候选时，点这些键选候选而不是打标点；候选不够时仍打标点。只管触摸键盘，外接键盘不受影响。"
-default = "off"
-options = [
-  { value = "off", label = "关" },
-  { value = "comma", label = "逗号选次选" },
-  { value = "period", label = "句号选次选" },
-  { value = "comma_period", label = "逗号次选、句号三选" },
-]
-
-[[item]]
-page = "keyboard"
-section = "键位"
+page = "keymap_custom"
+section = "底行布局"
 key = "ui.android.bottom_row"
 source = "android"
 type = "select"
@@ -2880,45 +2855,6 @@ options = [
   { value = "sym", label = "数字符号键分开" },
   { value = "merge", label = "数字符号键合并" },
 ]
-
-[[item]]
-page = "keyboard"
-section = "键位"
-key = "ui.android.keymap_preset"
-source = "android"
-type = "select"
-title = "上滑 / 下滑符号方案"
-summary = "字母键上滑、下滑输入的内容"
-detail = "「默认」不改任何键位；其它方案只换上滑符号或加下滑编辑操作。在 mobile/keymap.toml 里手写的改动优先于方案。"
-default = "default"
-options = [
-  { value = "default", label = "默认" },
-  { value = "cn_marks", label = "中文书名号与引号" },
-  { value = "cn_brackets", label = "中文括号" },
-  { value = "edit_swipe_down", label = "下滑编辑（全选 / 剪切 / 复制 / 粘贴）" },
-]
-
-[[item]]
-page = "keyboard"
-section = "键位"
-key = "ui.android.second_candidate_swipe"
-source = "android"
-type = "toggle"
-title = "空格上滑选第二候选"
-summary = "有编码时在空格键上滑，选第二候选"
-detail = "没有编码时不起作用。空格键原本没有上滑功能，打开后不影响其它操作。默认关闭。"
-default = false
-
-[[item]]
-page = "keyboard"
-section = "键位"
-key = "ui.android.third_candidate_swipe"
-source = "android"
-type = "toggle"
-title = "中英键上滑选第三候选"
-summary = "有编码时在中英键上滑，选第三候选"
-detail = "没有编码或候选不足三个时不起作用。中英键原本没有上滑功能，打开后不影响其它操作。默认关闭。"
-default = false
 
 [[item]]
 page = "keyboard"
@@ -3140,7 +3076,7 @@ source = "android"
 type = "toggle"
 title = "字母键上滑/下滑出符号"
 summary = "在字母键上往上滑/下滑时，输入数字或符号"
-detail = "具体符号由「上滑 / 下滑符号方案」决定。"
+detail = "具体符号可在「键盘布局 → 自定义键位」里调整。"
 default = true
 
 # ═══ 工具栏与剪贴板 ═════════════════════════════════════════════

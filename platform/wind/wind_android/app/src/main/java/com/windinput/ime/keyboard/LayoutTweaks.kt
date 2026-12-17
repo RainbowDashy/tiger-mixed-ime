@@ -13,7 +13,7 @@ object LayoutTweaks {
     const val BOTTOM_SYM = "sym"
     const val BOTTOM_MERGE = "merge"
 
-    /** 设置项 ui.android.number_page 的取值 */
+    /** 数字页互切模式：由字母层 123 键的点按覆盖派生 */
     const val NUMBER_FULL = "full"
     const val NUMBER_PAD9 = "pad9"
 

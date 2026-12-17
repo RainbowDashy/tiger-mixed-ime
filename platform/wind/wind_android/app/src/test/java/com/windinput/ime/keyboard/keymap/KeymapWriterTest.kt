@@ -15,6 +15,8 @@ class KeymapWriterTest {
             "x2c" to mapOf(Gesture.SWIPE_UP to GestureOverride(output = KeyOutput.Template("{date} \"引\"\\"))),
             "q" to mapOf(Gesture.SWIPE_DOWN to GestureOverride(output = KeyOutput.Phrase("rq"))),
             "a" to mapOf(Gesture.SWIPE_UP to GestureOverride(output = KeyOutput.Char('!'))),
+            "comma" to mapOf(Gesture.TAP to GestureOverride(output = KeyOutput.Func("candidate_2"))),
+            "switch_symbols" to mapOf(Gesture.TAP to GestureOverride(output = KeyOutput.Func("symbol_layer"))),
         ),
     )
 

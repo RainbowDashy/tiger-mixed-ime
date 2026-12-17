@@ -50,8 +50,7 @@ import com.windinput.ime.keyboard.InputWindowManager
 import com.windinput.ime.keyboard.KeyAction
 import com.windinput.ime.keyboard.KeyboardDimens
 import com.windinput.ime.keyboard.LayoutTweaks
-import com.windinput.ime.keyboard.keymap.KeymapPresets
-import com.windinput.ime.keyboard.keymap.KeymapMerge
+import com.windinput.ime.keyboard.keymap.KeymapMigration
 import com.windinput.ime.keyboard.keymap.KeymapRepository
 import com.windinput.ime.keyboard.KeyboardLayer
 import com.windinput.ime.keyboard.IconSet
@@ -61,7 +60,6 @@ import com.windinput.ime.keyboard.LayoutRepository
 import com.windinput.ime.keyboard.NumberSideSymbols
 import com.windinput.ime.keyboard.T9Availability
 import com.windinput.ime.keyboard.T9SideSymbols
-import com.windinput.ime.keyboard.TouchSelectKeys
 import com.windinput.ime.keyboard.T9_SEPARATOR
 import com.windinput.ime.keyboard.Palette
 import com.windinput.ime.panels.ClipboardWindow
@@ -179,10 +177,7 @@ class WindInputImeService :
         dataDirs = dirs
         layoutRepository = LayoutRepository(dirs)
         skinStore = dirs.skinStore()
-        keymapRepository = KeymapRepository(dirs.keymapFile, presetFile = {
-            KeymapPresets.fileFor(userConfig.getString(KeymapPresets.SETTING_KEY, KeymapPresets.DEFAULT))
-                ?.let(dirs::resolveDataFile)
-        }, editorFile = dirs.keymapEditorFile)
+        keymapRepository = KeymapRepository(dirs.keymapFile, editorFile = dirs.keymapEditorFile)
         userConfig = UserConfig(dirs.keyboardConfigFile)
         // 图标：用户目录 icons/ 下的同名 SVG 覆盖内置图标（日后主题包挂同一机制）
         IconSet.init(assets, listOf(File(dirs.mobileDir, "icons")))
@@ -190,6 +185,7 @@ class WindInputImeService :
         // 放在 onCreateInputView 里就是主线程上一百多毫秒（模拟器实测，键盘弹出掉帧）
         // 配置排在最前：onCreateInputView 头一件事就是按配置定键高，它先进缓存，主线程就不用自己解析
         Thread({
+            KeymapMigration.migrate(userConfig, dirs.keymapEditorFile, dirs::resolveDataFile)
             userConfig.readAll()
             layoutRepository.prewarm()
             SymbolPages.load(dirs)
@@ -273,11 +269,9 @@ class WindInputImeService :
     private fun onUserUnlocked() {
         val dirs = dataDirs
         skinStore = dirs.skinStore()
-        keymapRepository = KeymapRepository(dirs.keymapFile, presetFile = {
-            KeymapPresets.fileFor(userConfig.getString(KeymapPresets.SETTING_KEY, KeymapPresets.DEFAULT))
-                ?.let(dirs::resolveDataFile)
-        }, editorFile = dirs.keymapEditorFile)
+        keymapRepository = KeymapRepository(dirs.keymapFile, editorFile = dirs.keymapEditorFile)
         userConfig = UserConfig(dirs.keyboardConfigFile)
+        KeymapMigration.migrate(userConfig, dirs.keymapEditorFile, dirs::resolveDataFile)
         IconSet.init(assets, listOf(File(dirs.mobileDir, "icons")))
         clipboardStore.onUserUnlocked()
         (application as WindInputApp).onUserUnlockedAsync()
@@ -350,26 +344,24 @@ class WindInputImeService :
             layoutProvider = provider@{ layer ->
                 // 九宫格拼音代替字母层：不套底行改写与键位覆盖（那两样按 26 键的键位认）
                 if (layer == KeyboardLayer.LETTERS && t9Layout) return@provider layoutRepository.t9Rows()
-                // Hex 5·5 蜂巢布局代替字母层：自带 5 键底行，跳过 LayoutTweaks，仍保留键位覆盖与候选上滑
-                val baseRows = if (layer == KeyboardLayer.LETTERS && isHexLayoutEnabled()) {
+                // Hex 5·5 蜂巢布局代替字母层：自带 5 键底行，跳过 LayoutTweaks，仍保留键位覆盖
+                val hexActive = isHexLayoutEnabled() && !t9Layout
+                val baseRows = if (layer == KeyboardLayer.LETTERS && hexActive) {
                     layoutRepository.hexRows()
                 } else {
                     // 用户键位覆盖放在 LayoutTweaks 之后：底行改写会产生新键（合一键 merged_punct），覆盖按 id 认
+                    val numberPage = if (keymapRepository.needsNumberLayerToggle(defaultPad9 = !hexActive)) {
+                        LayoutTweaks.NUMBER_PAD9
+                    } else {
+                        LayoutTweaks.NUMBER_FULL
+                    }
                     LayoutTweaks.apply(
                         layoutRepository.rows(layer), layer,
                         bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-                        numberPage = userConfig.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9),
+                        numberPage = numberPage,
                     )
                 }
-                val merged = keymapRepository.apply(baseRows, layer)
-                // R7：开关（默认关）打开时，空格上滑选第二候选、中英键上滑选第三候选；用户绑过的不碰
-                val space = userConfig.getBoolean(KEY_SECOND_CANDIDATE_SWIPE, false)
-                val lang = userConfig.getBoolean(KEY_THIRD_CANDIDATE_SWIPE, false)
-                if (layer != KeyboardLayer.NUMBER && (space || lang)) {
-                    KeymapMerge.fillCandidateSwipes(merged, space = space, lang = lang)
-                } else {
-                    merged
-                }
+                keymapRepository.apply(baseRows, layer)
             },
         )
         textEditingWindow = TextEditingWindow(listener = this)
@@ -414,8 +406,6 @@ class WindInputImeService :
         /** 单手模式：off / left / right；last 记着上次用的那一侧，快捷面板重新打开时回到它 */
         const val KEY_ONE_HAND = "ui.android.one_hand"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
-        const val KEY_SECOND_CANDIDATE_SWIPE = "ui.android.second_candidate_swipe"
-        const val KEY_THIRD_CANDIDATE_SWIPE = "ui.android.third_candidate_swipe"
         const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
 
         /** 用九宫格布局的方案 id 集合（statePrefs）：布局按方案记，键盘列表里选哪格就记哪种 */
@@ -626,9 +616,33 @@ class WindInputImeService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncKeymapRuntimeState(forceRefresh = false)
+    }
+
+    /** 当前字母层基础键位（未叠加 keymap 覆盖），供 touchSelectBindings 匹配真实存在的标点键 */
+    private fun activeLetterBaseRows(hexOn: Boolean): List<List<com.windinput.ime.keyboard.KeyDef>> = if (hexOn) {
+        layoutRepository.hexRows()
+    } else {
+        LayoutTweaks.apply(
+            layoutRepository.rows(KeyboardLayer.LETTERS), KeyboardLayer.LETTERS,
+            bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
+            numberPage = LayoutTweaks.NUMBER_PAD9,
+        )
+    }
+
+    /** 同步与当前布局形态（T9 / Hex / 26 键）强绑定的键位运行时状态：numberPad9、hexMode 与 touch_bindings */
+    private fun syncKeymapRuntimeState(forceRefresh: Boolean) {
+        val hexOn = isHexLayoutEnabled() && !t9Layout
+        val preferPad9 = keymapRepository.prefersNumberPad9(defaultPad9 = !hexOn)
         keyboardWindow?.keyboardView?.let { kv ->
-            kv.hexMode = isHexLayoutEnabled() && !t9Layout
+            kv.numberPad9 = preferPad9
+            val hexChanged = kv.hexMode != hexOn
+            kv.hexMode = hexOn
+            if (forceRefresh && !hexChanged) kv.refreshLayout()
         }
+        session.setTouchKeyBindings(
+            if (t9Layout) "" else keymapRepository.touchSelectBindings(activeLetterBaseRows(hexOn)),
+        )
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -705,13 +719,6 @@ class WindInputImeService :
         barView?.candidateBar?.showDividers = userConfig.getBoolean("ui.android.candidate_divider", true)
         barView?.showPageNo = userConfig.getBoolean("ui.android.candidate_page_no", false)
         barView?.iconChip = userConfig.getBoolean("ui.android.toolbar_icon_chip", false)
-        keyboardWindow?.keyboardView?.let {
-            it.numberPad9 = userConfig.getString("ui.android.number_page", LayoutTweaks.NUMBER_PAD9) == LayoutTweaks.NUMBER_PAD9
-            val wantHex = isHexLayoutEnabled() && !t9Layout
-            val hexChanged = it.hexMode != wantHex
-            it.hexMode = wantHex
-            if (!hexChanged) it.refreshLayout()
-        }
         // 输入视图可能刚重建（配色变了），无痕标记跟着重设
         barView?.setIncognito(manualIncognito || fieldSuspendsLearning)
         barView?.setPinned(visiblePins())
@@ -721,12 +728,12 @@ class WindInputImeService :
         autoCapEnabled = userConfig.getBoolean("ui.android.auto_cap", true)
         session.setAutoSpace(userConfig.getBoolean("ui.android.auto_space", true))
         session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
-        session.setTouchKeyBindings(TouchSelectKeys.bindings(userConfig.getString(TouchSelectKeys.KEY, TouchSelectKeys.OFF)))
         selecting = false
         applyGaps()
         windowManager?.showKeyboard()
         applyEditorScene(info)
         refreshSchemaKeys()
+        syncKeymapRuntimeState(forceRefresh = true)
         maybeShowFirstRunPicker()
     }
 
@@ -1056,11 +1063,8 @@ class WindInputImeService :
                 emptyList()
             }
             kv.letterSideCustomize = layout
-            val hexOn = isHexLayoutEnabled() && !layout
-            val hexChanged = kv.hexMode != hexOn
-            kv.hexMode = hexOn
-            if (changed && !hexChanged) kv.refreshLayout()
         }
+        syncKeymapRuntimeState(forceRefresh = changed)
         refreshT9Readings()
     }
 
@@ -1323,7 +1327,8 @@ class WindInputImeService :
             "clipboard" -> onOpenPanel(QuickPanelWindow.Target.CLIPBOARD)
             "symbol_page" -> onKeyAction(KeyAction.SymbolPage, shifted = false)
             "clear_input" -> abandonComposition()
-            "number_pad" -> keyboardWindow?.keyboardView?.setLayer(KeyboardLayer.NUMBER, returnTo = KeyboardLayer.LETTERS)
+            "number_pad" -> keyboardWindow?.keyboardView?.openNumberPad()
+            "symbol_layer" -> keyboardWindow?.keyboardView?.setLayer(KeyboardLayer.SYMBOLS)
             "punct_toggle" -> session.runCommand(EngineCmd.TogglePunct)
             "one_hand" -> onToggleOneHand()
             // R7：预编辑时选第二 / 第三候选；没有编码 / 候选不足时什么也不做

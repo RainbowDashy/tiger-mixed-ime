@@ -14,9 +14,6 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/** 「键位」小节所在的二级页名（settings_manifest.toml 里的 section） */
-internal const val KEYMAP_SECTION = "键位"
-
 /** 提示文案：纯函数，JVM 单测直接测 */
 internal fun keymapStatusText(tooNew: Boolean, version: Int, warnings: Int): String? = when {
     tooNew -> "mobile/keymap.toml 来自更新版本（version=$version），当前版本不认识，已整份忽略；文件原样保留，不会被改写。"

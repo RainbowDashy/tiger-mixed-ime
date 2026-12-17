@@ -859,7 +859,7 @@ private fun PageScreen(
         if (page.id == "ui") SkinSection()
         if (page.id == "ui") TooltipSectionsSection()
         if (page.id == SettingsActivity.PAGE_KEYBOARD) NumpadSymbolsEntry { onOpenSub(SUB_NUMPAD_SYMBOLS) }
-        if (page.id == SettingsActivity.PAGE_KEYBOARD) KeymapEditorEntry { onOpenSub(SUB_KEYMAP_EDITOR) }
+        if (page.id == SettingsActivity.PAGE_KEYBOARD) KeymapEditorEntry(manifest, values) { onOpenSub(SUB_KEYMAP_EDITOR) }
         if (page.id == "advanced") ResetSection(values)
     }
     // 隐藏的方案收在方案页的最末尾
@@ -891,7 +891,7 @@ private fun sectionSummary(
     return items.take(3).joinToString(" · ") { it.title }
 }
 
-private fun visibleSections(
+internal fun visibleSections(
     manifest: SettingsManifestData,
     pageId: String,
     values: SettingsValues,
@@ -921,7 +921,7 @@ private fun SubScreen(
         page.id == "dict" && sub == DICT_PHRASES -> PhrasesSection()
         page.id == "dict" && sub == DICT_STATS -> DictStatsSection(session)
         page.id == SettingsActivity.PAGE_KEYBOARD && sub == SUB_NUMPAD_SYMBOLS -> NumpadSymbolsSection()
-        page.id == SettingsActivity.PAGE_KEYBOARD && sub == SUB_KEYMAP_EDITOR -> KeymapEditorSection()
+        page.id == SettingsActivity.PAGE_KEYBOARD && sub == SUB_KEYMAP_EDITOR -> KeymapEditorSection(manifest, values)
         page.id == "about" && sub == SUB_PRIVACY -> PrivacySection()
         page.id == "schema" && sub == SUB_SCHEME_ADVANCED -> SchemeAdvancedSection(schemaState, onOpenScheme)
         else -> {
@@ -937,7 +937,6 @@ private fun SubScreen(
                 else SettingsCard(title, cardItems, values)
             }
             if (sub == "联想输入") AssocLearningSection()
-            if (page.id == SettingsActivity.PAGE_KEYBOARD && sub == KEYMAP_SECTION) KeymapStatusNote()
             if (page.id == "input" && sub == SECTION_QUICK_INPUT) {
                 QuickSourcesEntry { onOpenDetail(DETAIL_QUICK_SOURCES, DETAIL_QUICK_SOURCES) }
             }
@@ -1005,7 +1004,7 @@ private fun PageResetInTitle(values: SettingsValues, items: () -> List<SettingIt
 
 /** 一张卡片：逐行列出（进阶项不在这里画，见 [MoreSettingsEntry]） */
 @Composable
-private fun SettingsCard(title: String, items: List<SettingItem>, values: ItemValues) {
+internal fun SettingsCard(title: String, items: List<SettingItem>, values: ItemValues) {
     if (title.isNotEmpty()) SmallTitle(title)
     Card(modifier = Modifier.fillMaxWidth()) {
         // 按键名定身份：enabled_when 让中间某行出现 / 消失时，各行记住的状态（滑块草稿等）

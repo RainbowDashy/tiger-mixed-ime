@@ -85,6 +85,8 @@ data class KeyDef(
      * 空串 = 尚未分配。只是标识，不参与任何绘制与手势逻辑。
      */
     val id: String = "",
+    /** 用户键位覆盖带来的点按输出（仅对底行辅助键与标点键生效）；null = 走原有 action */
+    val tapOut: KeyOutput? = null,
     /**
      * 用户键位覆盖带来的上滑输出（keymap.toml）：多字符文本或功能动作。单字符覆盖直接落在 [swipeUp]
      * （走原有路径），所以出厂布局里它恒为 null。非 null 时 [swipeUp] / [enSwipeUp] 已被清空。

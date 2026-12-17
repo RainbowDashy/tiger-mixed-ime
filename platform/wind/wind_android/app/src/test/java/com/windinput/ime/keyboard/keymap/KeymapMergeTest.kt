@@ -124,38 +124,12 @@ class KeymapMergeTest {
         assertEquals("次选", KeymapMerge.outputLabel(KeyOutput.Func("candidate_2")))
         assertEquals("重输", KeymapMerge.outputLabel(KeyOutput.Func("clear_input")))
         assertEquals("九数", KeymapMerge.outputLabel(KeyOutput.Func("number_pad")))
+        assertEquals("全数", KeymapMerge.outputLabel(KeyOutput.Func("symbol_layer")))
         assertEquals("《", KeymapMerge.outputLabel(KeyOutput.Text("《")))
-    }
-
-    @Test
-    fun spaceSwipePicksSecondAndLangSwipePicksThird() {
-        val filled = KeymapMerge.fillCandidateSwipes(rows, space = true, lang = true).flatten()
-        val spaces = filled.filter { it.action == KeyAction.Space }
-        val langs = filled.filter { it.action == KeyAction.SwitchLang }
-        assertTrue(spaces.isNotEmpty() && langs.isNotEmpty())
-        assertTrue(spaces.all { it.upOut == KeyOutput.Func("candidate_2") })
-        assertTrue(langs.all { it.upOut == KeyOutput.Func("candidate_3") })
-        // 其余键一个字节都不变
-        val others = { l: List<List<KeyDef>> -> l.flatten().filter { it.action != KeyAction.Space && it.action != KeyAction.SwitchLang } }
-        assertEquals(others(rows), others(KeymapMerge.fillCandidateSwipes(rows, space = true, lang = true)))
-    }
-
-    @Test
-    fun eachSwipeSwitchIsIndependent() {
-        val onlySpace = KeymapMerge.fillCandidateSwipes(rows, space = true, lang = false).flatten()
-        assertTrue(onlySpace.filter { it.action == KeyAction.SwitchLang }.all { it.upOut == null })
-        val onlyLang = KeymapMerge.fillCandidateSwipes(rows, space = false, lang = true).flatten()
-        assertTrue(onlyLang.filter { it.action == KeyAction.Space }.all { it.upOut == null })
-        assertTrue(onlyLang.filter { it.action == KeyAction.SwitchLang }.all { it.upOut == KeyOutput.Func("candidate_3") })
-    }
-
-    @Test
-    fun candidateSwipeKeepsUserBoundSlot() {
-        val bound = merge("[layer.letters.key.space]\nswipe_up = { func = \"paste\" }")
-        val space = bound.flatten().first { it.action == KeyAction.Space }
-        assertEquals(KeyOutput.Func("paste"), space.upOut)
-        val filled = KeymapMerge.fillCandidateSwipes(bound, space = true, lang = true).flatten().first { it.action == KeyAction.Space }
-        assertEquals(KeyOutput.Func("paste"), filled.upOut)
+        assertEquals("全键盘数字", KeymapMerge.outputA11yLabel(KeyOutput.Func("symbol_layer"), chinesePunct = true))
+        assertEquals("九宫数字键盘", KeymapMerge.outputA11yLabel(KeyOutput.Func("number_pad"), chinesePunct = true))
+        assertEquals("短语 rq", KeymapMerge.outputA11yLabel(KeyOutput.Phrase("rq"), chinesePunct = true))
+        assertEquals("use…", KeymapMerge.keycapLabel(KeyOutput.Text("user@example.com")))
     }
 
     @Test
@@ -208,5 +182,143 @@ class KeymapMergeTest {
         assertEquals(KeyOutput.Func("clear_input"), space.downOut)
         assertEquals(KeyOutput.Func("number_pad"), space.upOut)
         assertNull(space.swipeUp)
+    }
+
+    @Test
+    fun safeTapOverridesAuxiliaryAndPunctuationKeys() {
+        val warns = mutableListOf<String>()
+        val parsed = KeymapParser.parse(
+            """
+            [layer.letters.key.symbol_page]
+            tap = { func = "clipboard" }
+            [layer.letters.key.switch_symbols]
+            tap = { func = "symbol_layer" }
+            [layer.letters.key.comma]
+            tap = "、"
+            """.trimIndent(),
+        )
+        val merged = KeymapMerge.apply(rows, KeyboardLayer.LETTERS, parsed) { warns += it }
+        assertTrue(warns.toString(), warns.isEmpty())
+        val sym = key(merged, "symbol_page")
+        assertEquals(KeyOutput.Func("clipboard"), sym.tapOut)
+        assertEquals("剪贴板", sym.label)
+        val num = key(merged, "switch_symbols")
+        assertEquals(KeyOutput.Func("symbol_layer"), num.tapOut)
+        assertEquals("123", num.label)
+        assertEquals(false, KeymapMerge.prefersNumberPad9(parsed))
+        val comma = key(merged, "comma")
+        assertEquals(KeyOutput.Text("、"), comma.tapOut)
+        assertEquals("、", comma.label)
+    }
+
+    @Test
+    fun protectedKeysRejectTapOverrideWithWarning() {
+        val warns = mutableListOf<String>()
+        val merged = merge(
+            """
+            [layer.letters.key.a]
+            tap = "b"
+            [layer.letters.key.space]
+            tap = { func = "paste" }
+            [layer.letters.key.enter]
+            tap = { func = "copy" }
+            """.trimIndent(),
+            warns,
+        )
+        assertEquals(rows, merged)
+        assertEquals(3, warns.size)
+        assertTrue(warns.all { "不支持改点按" in it })
+    }
+
+    @Test
+    fun punctTapCandidateSelectRoutesToTouchBindingsAndPreservesPunctuation() {
+        val warns = mutableListOf<String>()
+        val parsed = KeymapParser.parse(
+            """
+            [layer.letters.key.comma]
+            tap = { func = "candidate_2" }
+            [layer.letters.key.period]
+            tap = { func = "candidate_3" }
+            """.trimIndent(),
+        )
+        val merged = KeymapMerge.apply(rows, KeyboardLayer.LETTERS, parsed) { warns += it }
+        assertTrue(warns.toString(), warns.isEmpty())
+        assertNull(key(merged, "comma").tapOut)
+        assertEquals(",", key(merged, "comma").label)
+        assertNull(key(merged, "period").tapOut)
+        assertEquals(".", key(merged, "period").label)
+        assertEquals(",=select:2 .=select:3", KeymapMerge.touchSelectBindings(rows, parsed))
+        assertTrue(KeymapMerge.prefersNumberPad9(parsed))
+    }
+
+    @Test
+    fun symbolsAndNumberLayersProtectReturnAndDigitsFromTapOverrides() {
+        val warns = mutableListOf<String>()
+        val symParsed = KeymapParser.parse(
+            """
+            [layer.symbols.key.switch_symbols]
+            tap = { func = "clipboard" }
+            [layer.symbols.key.1]
+            tap = "!"
+            """.trimIndent(),
+        )
+        val symMerged = KeymapMerge.apply(KeyboardLayouts.symbols, KeyboardLayer.SYMBOLS, symParsed) { warns += it }
+        assertEquals(KeyboardLayouts.symbols, symMerged)
+        assertEquals(2, warns.size)
+        assertTrue(warns.all { "不支持改点按" in it })
+    }
+
+    @Test
+    fun mergedPunctHandlesCandidateSelectAndDirectTapOverride() {
+        val symRows = com.windinput.ime.keyboard.LayoutTweaks.apply(
+            rows, KeyboardLayer.LETTERS,
+            bottomRow = com.windinput.ime.keyboard.LayoutTweaks.BOTTOM_SYM,
+            numberPage = com.windinput.ime.keyboard.LayoutTweaks.NUMBER_PAD9,
+        )
+        val candParsed = KeymapParser.parse("[layer.letters.key.merged_punct]\ntap = { func = \"candidate_2\" }")
+        val candMerged = KeymapMerge.apply(symRows, KeyboardLayer.LETTERS, candParsed)
+        val mpCand = key(candMerged, "merged_punct")
+        assertNull(mpCand.tapOut)
+        assertEquals('.', mpCand.enText)
+        assertEquals(",=select:2", KeymapMerge.touchSelectBindings(symRows, candParsed))
+
+        val charParsed = KeymapParser.parse("[layer.letters.key.merged_punct]\ntap = \"、\"")
+        val charMerged = KeymapMerge.apply(symRows, KeyboardLayer.LETTERS, charParsed)
+        val mpChar = key(charMerged, "merged_punct")
+        assertEquals(KeyOutput.Text("、"), mpChar.tapOut)
+        assertEquals("、", mpChar.label)
+        assertNull(mpChar.enText)
+        assertEquals("", KeymapMerge.touchSelectBindings(symRows, charParsed))
+    }
+
+    @Test
+    fun hexPunctuationTapAndNumberPadDefaultsWorkIndependently() {
+        val parsed = KeymapParser.parse(
+            """
+            [layer.letters.key.x27]
+            tap = { func = "candidate_2" }
+            [layer.letters.key.x3b]
+            tap = { func = "candidate_3" }
+            """.trimIndent(),
+        )
+        assertEquals("'=select:2 ;=select:3", KeymapMerge.touchSelectBindings(KeyboardLayouts.hex, parsed))
+        assertEquals(false, KeymapMerge.prefersNumberPad9(KeymapParseResult.EMPTY, defaultPad9 = false))
+        assertEquals(false, KeymapMerge.needsNumberLayerToggle(KeymapParseResult.EMPTY, defaultPad9 = false))
+        val hexPad9 = KeymapParser.parse("[layer.letters.key.switch_symbols]\ntap = { func = \"number_pad\" }")
+        assertEquals(true, KeymapMerge.prefersNumberPad9(hexPad9, defaultPad9 = false))
+        assertEquals(true, KeymapMerge.needsNumberLayerToggle(hexPad9, defaultPad9 = false))
+        val nonLayer = KeymapParser.parse("[layer.letters.key.switch_symbols]\ntap = { func = \"clipboard\" }")
+        assertEquals(false, KeymapMerge.prefersNumberPad9(nonLayer, defaultPad9 = true))
+        assertEquals(true, KeymapMerge.needsNumberLayerToggle(nonLayer, defaultPad9 = true))
+    }
+
+    @Test
+    fun handWrittenKeymapOverridesEditorTapBinding() {
+        val editor = KeymapParser.parse("[layer.letters.key.comma]\ntap = { func = \"candidate_2\" }")
+        val hand = KeymapParser.parse("[layer.letters.key.comma]\ntap = \"、\"")
+        val combined = editor.overlaid(hand)
+        val merged = KeymapMerge.apply(rows, KeyboardLayer.LETTERS, combined)
+        assertEquals(KeyOutput.Text("、"), key(merged, "comma").tapOut)
+        assertEquals("", KeymapMerge.touchSelectBindings(rows, combined))
     }
 }
