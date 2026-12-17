@@ -44,7 +44,7 @@ swift build --package-path platform/wind/wind_macos
 # Build release service + signed TigerMixedIME.app bundle (bundles LICENSE + NOTICE.md)
 ./platform/wind/scripts/build_macos.sh
 
-# Install LaunchAgent + ~/Library/Input Methods/TigerMixedIME.app + register input source
+# Install LaunchAgent + /Library/Input Methods/TigerMixedIME.app + register input source (prompts for sudo only for /Library/Input Methods)
 ./platform/wind/scripts/install_macos.sh
 ```
 

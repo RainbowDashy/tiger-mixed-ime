@@ -4,18 +4,115 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WIND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 RES_SRC="$WIND_DIR/wind_macos/Sources/WindInputApp/Resources"
-if [[ -d "$SCRIPT_DIR/TigerMixedIME.app" ]]; then
+
+ACTION="install"
+INSTALL_SCOPE="system"
+APP_SRC_OVERRIDE="${TIGER_APP_SRC:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --uninstall)
+      ACTION="uninstall"
+      shift
+      ;;
+    --user)
+      INSTALL_SCOPE="user"
+      shift
+      ;;
+    --system)
+      INSTALL_SCOPE="system"
+      shift
+      ;;
+    --from)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --from requires a path to TigerMixedIME.app" >&2
+        exit 1
+      fi
+      APP_SRC_OVERRIDE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: install_macos.sh [--system | --user] [--from <TigerMixedIME.app>] [--uninstall]
+
+Options:
+  --system          Install to /Library/Input Methods/TigerMixedIME.app (default; uses sudo
+                    only for /Library/Input Methods so macOS marks the IME secure under
+                    Secure Event Input).
+  --user            Install to ~/Library/Input Methods/TigerMixedIME.app without sudo
+                    (macOS blocks switching to user-dir IMEs while Secure Event Input is active).
+  --from <path>     Install or migrate from an existing TigerMixedIME.app bundle.
+  --uninstall       Stop LaunchAgents and remove TigerMixedIME.app from system & user dirs.
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Support both normal invocation (`./install_macos.sh`) and `sudo ./install_macos.sh` without
+# creating root-owned files in ~/Library/LaunchAgents or ~/Library/Application Support.
+if [[ "$EUID" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  TARGET_USER="$SUDO_USER"
+  TARGET_UID="$(id -u "$TARGET_USER")"
+  TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  if [[ -z "$TARGET_HOME" ]]; then
+    TARGET_HOME="$(eval printf '%s' "~$TARGET_USER")"
+  fi
+else
+  TARGET_USER="$(id -un)"
+  TARGET_UID="$(id -u)"
+  TARGET_HOME="$HOME"
+fi
+
+run_as_user() {
+  if [[ "$EUID" -eq 0 && "$TARGET_USER" != "root" ]]; then
+    sudo -u "$TARGET_USER" env HOME="$TARGET_HOME" "$@"
+  else
+    "$@"
+  fi
+}
+
+as_root() {
+  if [[ "$EUID" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+if [[ -n "$APP_SRC_OVERRIDE" ]]; then
+  APP_SRC="$APP_SRC_OVERRIDE"
+elif [[ -d "$SCRIPT_DIR/TigerMixedIME.app" ]]; then
   APP_SRC="$SCRIPT_DIR/TigerMixedIME.app"
 else
   APP_SRC="$WIND_DIR/dist/TigerMixedIME.app"
 fi
-APP_DST="$HOME/Library/Input Methods/TigerMixedIME.app"
+
+# macOS HIToolbox (`islGetInputSourceIsSecureCandidate`) sets TSMInputSourcePropertyIsSecure=true
+# only for third-party IMEs under `/Library/Input Methods/`. Installing under `~/Library/Input Methods/`
+# causes HIToolbox's `ValidateInputSourceToUseWithEnabledSet` to reject switching whenever Secure
+# Event Input (`IsSecureEventInputEnabled()`) is active (password fields, terminals, stuck loginwindow).
+SYSTEM_INPUT_METHODS="/Library/Input Methods"
+USER_INPUT_METHODS="$TARGET_HOME/Library/Input Methods"
+SYSTEM_APP_DST="$SYSTEM_INPUT_METHODS/TigerMixedIME.app"
+USER_APP_DST="$USER_INPUT_METHODS/TigerMixedIME.app"
+if [[ "$INSTALL_SCOPE" == "user" ]]; then
+  APP_DST="$USER_APP_DST"
+else
+  APP_DST="$SYSTEM_APP_DST"
+fi
+
 AGENT_LABEL="dev.tigerime.wind.service"
-AGENT_PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
+AGENT_PLIST="$TARGET_HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
 IME_AGENT_LABEL="dev.tigerime.wind.ime"
-IME_AGENT_PLIST="$HOME/Library/LaunchAgents/${IME_AGENT_LABEL}.plist"
-APP_SUPPORT="$HOME/Library/Application Support/TigerMixedIME"
+IME_AGENT_PLIST="$TARGET_HOME/Library/LaunchAgents/${IME_AGENT_LABEL}.plist"
+APP_SUPPORT="$TARGET_HOME/Library/Application Support/TigerMixedIME"
 USER_DIR="$APP_SUPPORT/user"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 xml_escape() {
   local s="$1"
@@ -32,7 +129,7 @@ pick_identity() {
     return
   fi
   local line
-  line="$(security find-identity -v -p codesigning 2>/dev/null \
+  line="$(run_as_user security find-identity -v -p codesigning 2>/dev/null \
     | grep -E '"(Apple Development|Developer ID Application):' | head -1 || true)"
   if [[ -n "$line" ]]; then
     printf '%s' "$line" | awk '{print $2}'
@@ -44,42 +141,53 @@ pick_identity() {
 sign_bundle() {
   local bundle="$1"
   local identity="$2"
-  xattr -cr "$bundle" 2>/dev/null || true
+  run_as_user xattr -cr "$bundle" 2>/dev/null || true
   if [[ "$identity" == "-" || -z "$identity" ]]; then
-    codesign --force --sign - "$bundle/Contents/MacOS/tiger-wind-service"
-    codesign --force --sign - "$bundle"
+    run_as_user codesign --force --sign - "$bundle/Contents/MacOS/tiger-wind-service"
+    run_as_user codesign --force --sign - "$bundle"
   else
-    codesign --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/tiger-wind-service"
+    run_as_user codesign --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/tiger-wind-service"
     if [[ -f "$RES_SRC/WindInput.entitlements" ]]; then
-      codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$identity" "$bundle"
+      run_as_user codesign --force --options runtime --entitlements "$RES_SRC/WindInput.entitlements" --sign "$identity" "$bundle"
     else
-      codesign --force --options runtime --sign "$identity" "$bundle"
+      run_as_user codesign --force --options runtime --sign "$identity" "$bundle"
     fi
   fi
-  codesign --verify --deep --strict "$bundle"
+  run_as_user codesign --verify --deep --strict "$bundle"
 }
 
 refresh_imk_caches() {
   local cache_dir
-  cache_dir="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+  cache_dir="$(run_as_user getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
   if [[ -n "$cache_dir" ]]; then
-    rm -f "$cache_dir"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache* \
-          "$cache_dir"/com.apple.IntlDataCache* 2>/dev/null || true
+    run_as_user rm -f "$cache_dir"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache* \
+                      "$cache_dir"/com.apple.IntlDataCache* 2>/dev/null || true
   fi
-  killall -HUP cfprefsd 2>/dev/null || true
-  pkill -f "Keyboard-Settings.extension" 2>/dev/null || true
+  if [[ -d "$USER_INPUT_METHODS" ]]; then
+    run_as_user touch "$USER_INPUT_METHODS" 2>/dev/null || true
+  fi
+  run_as_user killall -HUP cfprefsd 2>/dev/null || true
+  run_as_user pkill -f "Keyboard-Settings.extension" 2>/dev/null || true
   # Do NOT killall imklaunchagent — killing it disrupts all other active third-party IMEs.
-  killall TextInputMenuAgent TextInputSwitcher CursorUIViewService 2>/dev/null || true
+  run_as_user killall TextInputMenuAgent TextInputSwitcher CursorUIViewService 2>/dev/null || true
 }
 
-if [[ "${1:-}" == "--uninstall" ]]; then
+if [[ "$ACTION" == "uninstall" ]]; then
   echo "==> Uninstalling TigerMixedIME"
-  launchctl bootout "gui/$(id -u)/$IME_AGENT_LABEL" 2>/dev/null || true
-  launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
+  run_as_user launchctl bootout "gui/$TARGET_UID/$IME_AGENT_LABEL" 2>/dev/null || true
+  run_as_user launchctl bootout "gui/$TARGET_UID/$AGENT_LABEL" 2>/dev/null || true
   rm -f "$IME_AGENT_PLIST" "$AGENT_PLIST"
-  pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
-  pkill -x "tiger-wind-service" 2>/dev/null || true
-  rm -rf "$APP_DST"
+  run_as_user pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
+  run_as_user pkill -x "tiger-wind-service" 2>/dev/null || true
+  if [[ -d "$USER_APP_DST" ]]; then
+    [[ -x "$LSREGISTER" ]] && run_as_user "$LSREGISTER" -u "$USER_APP_DST" 2>/dev/null || true
+    rm -rf "$USER_APP_DST"
+  fi
+  if [[ -d "$SYSTEM_APP_DST" ]]; then
+    [[ -x "$LSREGISTER" ]] && run_as_user "$LSREGISTER" -u "$SYSTEM_APP_DST" 2>/dev/null || true
+    as_root rm -rf "$SYSTEM_APP_DST"
+    as_root touch "$SYSTEM_INPUT_METHODS" 2>/dev/null || true
+  fi
   rm -f \
     "$APP_SUPPORT/bridge.sock" \
     "$APP_SUPPORT/bridge_push.sock" \
@@ -91,32 +199,41 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 if [[ ! -d "$APP_SRC" || ! -f "$APP_SRC/Contents/Resources/data/core.tigerdict" ]]; then
-  if [[ -x "$SCRIPT_DIR/build_macos.sh" ]]; then
+  if [[ -z "$APP_SRC_OVERRIDE" && -x "$SCRIPT_DIR/build_macos.sh" ]]; then
     echo "Bundle or core.tigerdict missing at $APP_SRC — building first..."
-    "$SCRIPT_DIR/build_macos.sh"
+    run_as_user "$SCRIPT_DIR/build_macos.sh"
   else
     echo "ERROR: TigerMixedIME.app (with core.tigerdict) not found at $APP_SRC." >&2
     exit 1
   fi
 fi
 
+if [[ "$INSTALL_SCOPE" == "user" ]]; then
+  echo "NOTE: Installing to $USER_APP_DST (--user). macOS HIToolbox marks ~/Library/Input Methods/"
+  echo "      IMEs as non-secure and blocks switching to them whenever Secure Event Input is active."
+  echo "      Use the default system install (/Library/Input Methods/) for reliable switching."
+fi
+
 echo "==> Stopping existing service & IME controller"
-launchctl bootout "gui/$(id -u)/$IME_AGENT_LABEL" 2>/dev/null || true
-launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
-pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
-pkill -x "tiger-wind-service" 2>/dev/null || true
+run_as_user launchctl bootout "gui/$TARGET_UID/$IME_AGENT_LABEL" 2>/dev/null || true
+run_as_user launchctl bootout "gui/$TARGET_UID/$AGENT_LABEL" 2>/dev/null || true
+run_as_user pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
+run_as_user pkill -x "tiger-wind-service" 2>/dev/null || true
 
 echo "==> Preserving any previously installed 5-gram / neural models & migrating legacy user data"
-mkdir -p "$HOME/Library/Input Methods" "$HOME/Library/LaunchAgents" "$APP_SUPPORT/logs" "$USER_DIR"
+run_as_user mkdir -p "$TARGET_HOME/Library/LaunchAgents" "$APP_SUPPORT/logs" "$USER_DIR"
+if [[ "$INSTALL_SCOPE" == "user" ]]; then
+  run_as_user mkdir -p "$USER_INPUT_METHODS"
+fi
 
 for legacy_user in \
-  "$HOME/Library/Application Support/tiger-mixed-ime/user" \
-  "$HOME/Library/Application Support/tiger-mixed-ime"; do
+  "$TARGET_HOME/Library/Application Support/tiger-mixed-ime/user" \
+  "$TARGET_HOME/Library/Application Support/tiger-mixed-ime"; do
   if [[ -f "$legacy_user/user_habits.db" && ! -f "$USER_DIR/user_habits.db" ]]; then
     echo "    Migrating user_habits.db from $legacy_user"
-    cp -p "$legacy_user/user_habits.db" "$USER_DIR/user_habits.db"
+    run_as_user cp -p "$legacy_user/user_habits.db" "$USER_DIR/user_habits.db"
     if [[ -f "$legacy_user/config.json" && ! -f "$USER_DIR/config.json" ]]; then
-      cp -p "$legacy_user/config.json" "$USER_DIR/config.json"
+      run_as_user cp -p "$legacy_user/config.json" "$USER_DIR/config.json"
     fi
     break
   fi
@@ -127,42 +244,48 @@ APP_HAS_TGRNN=0
 compgen -G "$APP_SRC/Contents/Resources/data/*.bin" >/dev/null 2>&1 && APP_HAS_BIN=1
 compgen -G "$APP_SRC/Contents/Resources/data/*.tgrnn" >/dev/null 2>&1 && APP_HAS_TGRNN=1
 
-MODEL_TMP="$(mktemp -d)"
-trap 'rm -rf "$MODEL_TMP"' EXIT
+STAGE_TMP="$(run_as_user mktemp -d)"
+MODEL_TMP="$STAGE_TMP/models"
+STAGED_APP="$STAGE_TMP/TigerMixedIME.app"
+run_as_user mkdir -p "$MODEL_TMP"
+trap 'rm -rf "$STAGE_TMP"' EXIT
+
 for model_src in \
-  "$APP_DST/Contents/Resources/data" \
+  "$SYSTEM_APP_DST/Contents/Resources/data" \
+  "$USER_APP_DST/Contents/Resources/data" \
   "$USER_DIR/models" \
   "/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data" \
-  "$HOME/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data"; do
+  "$TARGET_HOME/Library/Input Methods/tiger-mixed-ime.app/Contents/Resources/data"; do
   if [[ -d "$model_src" ]]; then
     if [[ "$APP_HAS_BIN" -eq 0 ]]; then
       for f in "$model_src"/*.bin; do
         if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" ]]; then
-          cp -p "$f" "$MODEL_TMP/"
+          run_as_user cp -p "$f" "$MODEL_TMP/"
         fi
       done
     fi
     if [[ "$APP_HAS_TGRNN" -eq 0 ]]; then
       for f in "$model_src"/*.tgrnn; do
         if [[ -f "$f" && ! -f "$MODEL_TMP/$(basename "$f")" ]]; then
-          cp -p "$f" "$MODEL_TMP/"
+          run_as_user cp -p "$f" "$MODEL_TMP/"
         fi
       done
     fi
   fi
 done
 
-echo "==> Installing $APP_DST"
-rm -rf "$APP_DST"
-cp -R "$APP_SRC" "$APP_DST"
-xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
+# Stage and (if models were restored) re-sign as the target user before touching /Library/Input Methods
+# so `codesign` can access the user's keychain and `--from ~/Library/Input Methods/TigerMixedIME.app`
+# remains safe before the legacy user-dir copy is removed.
+run_as_user cp -R "$APP_SRC" "$STAGED_APP"
+run_as_user xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
 
 RESTORED_MODELS=0
 for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn; do
   if [[ -f "$f" ]]; then
-    mkdir -p "$APP_DST/Contents/Resources/data"
-    if [[ ! -f "$APP_DST/Contents/Resources/data/$(basename "$f")" ]]; then
-      cp -p "$f" "$APP_DST/Contents/Resources/data/"
+    run_as_user mkdir -p "$STAGED_APP/Contents/Resources/data"
+    if [[ ! -f "$STAGED_APP/Contents/Resources/data/$(basename "$f")" ]]; then
+      run_as_user cp -p "$f" "$STAGED_APP/Contents/Resources/data/"
       RESTORED_MODELS=1
     fi
   fi
@@ -170,8 +293,35 @@ done
 
 if [[ "$RESTORED_MODELS" -eq 1 ]]; then
   IDENTITY="$(pick_identity)"
-  echo "==> Re-signing $APP_DST after restoring model files"
-  sign_bundle "$APP_DST" "$IDENTITY"
+  echo "==> Re-signing staged bundle after restoring model files"
+  sign_bundle "$STAGED_APP" "$IDENTITY"
+fi
+
+echo "==> Installing $APP_DST"
+if [[ "$INSTALL_SCOPE" == "system" ]]; then
+  as_root mkdir -p "$SYSTEM_INPUT_METHODS"
+  as_root rm -rf "$SYSTEM_APP_DST"
+  as_root cp -R "$STAGED_APP" "$SYSTEM_APP_DST"
+  as_root xattr -dr com.apple.quarantine "$SYSTEM_APP_DST" 2>/dev/null || true
+  as_root chown -R root:wheel "$SYSTEM_APP_DST"
+  as_root chmod -R a+rX "$SYSTEM_APP_DST"
+  as_root touch "$SYSTEM_INPUT_METHODS" "$SYSTEM_APP_DST"
+
+  # Remove any previous ~/Library/Input Methods/TigerMixedIME.app copy so LaunchServices and
+  # IntlDataCache never resolve the bundle ID back to the non-secure user-directory path.
+  if [[ -d "$USER_APP_DST" ]]; then
+    echo "==> Removing legacy user-directory bundle $USER_APP_DST"
+    [[ -x "$LSREGISTER" ]] && run_as_user "$LSREGISTER" -u "$USER_APP_DST" 2>/dev/null || true
+    rm -rf "$USER_APP_DST"
+  fi
+else
+  rm -rf "$USER_APP_DST"
+  run_as_user cp -R "$STAGED_APP" "$USER_APP_DST"
+  run_as_user xattr -dr com.apple.quarantine "$USER_APP_DST" 2>/dev/null || true
+  run_as_user touch "$USER_INPUT_METHODS" "$USER_APP_DST"
+  if [[ -d "$SYSTEM_APP_DST" ]]; then
+    echo "WARNING: $SYSTEM_APP_DST also exists and may shadow $USER_APP_DST." >&2
+  fi
 fi
 
 DATA_DIR="${TIGER_DATA_DIR:-$APP_DST/Contents/Resources/data}"
@@ -187,7 +337,7 @@ if [[ -n "${TIGER_NEURAL_BIN:-}" ]]; then
         <string>$(xml_escape "$TIGER_NEURAL_BIN")</string>"
 fi
 
-cat > "$AGENT_PLIST" <<EOF
+run_as_user tee "$AGENT_PLIST" >/dev/null <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -226,25 +376,27 @@ cat > "$AGENT_PLIST" <<EOF
 EOF
 
 echo "==> Starting LaunchAgent $AGENT_LABEL"
-launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
-launchctl kickstart -k "gui/$(id -u)/$AGENT_LABEL"
+run_as_user launchctl bootstrap "gui/$TARGET_UID" "$AGENT_PLIST"
+run_as_user launchctl kickstart -k "gui/$TARGET_UID/$AGENT_LABEL"
 
 echo "==> Registering macOS input source & refreshing LaunchServices / IMK caches"
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "$LSREGISTER" ]]; then
-  "$LSREGISTER" -f -R "$APP_DST" || true
+  run_as_user "$LSREGISTER" -f -R "$APP_DST" || true
 fi
 refresh_imk_caches
 sleep 0.5
-pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
-"$APP_DST/Contents/MacOS/TigerMixedIME" --register-input-source || true
+run_as_user pkill -f "TigerMixedIME.app/Contents/MacOS/TigerMixedIME" 2>/dev/null || true
+run_as_user "$APP_DST/Contents/MacOS/TigerMixedIME" --register-input-source || true
 
 # Under ad-hoc signing, macOS 15+ imklaunchagent may decline to cold-spawn an IME with
 # ComponentInputModeDict; keep a single supervised controller alive (protected by flock in
 # main.swift). Use SuccessfulExit=false so clean exit(0) when imklaunchagent already owns
 # ime.lock never triggers a launchd 10-second respawn loop.
-if codesign -dv "$APP_DST" 2>&1 | grep -q '^Signature=adhoc'; then
-  cat > "$IME_AGENT_PLIST" <<EOF
+# Capture codesign output in a variable instead of piping to `grep -q` so `set -o pipefail`
+# cannot turn a `SIGPIPE` from early grep exit into a false negative.
+CODESIGN_INFO="$(codesign -dv "$APP_DST" 2>&1 || true)"
+if [[ "$CODESIGN_INFO" == *"Signature=adhoc"* ]]; then
+  run_as_user tee "$IME_AGENT_PLIST" >/dev/null <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -272,14 +424,14 @@ if codesign -dv "$APP_DST" 2>&1 | grep -q '^Signature=adhoc'; then
 </plist>
 EOF
   echo "==> Starting ad-hoc IMK controller LaunchAgent $IME_AGENT_LABEL"
-  launchctl bootstrap "gui/$(id -u)" "$IME_AGENT_PLIST"
-  launchctl kickstart -k "gui/$(id -u)/$IME_AGENT_LABEL"
+  run_as_user launchctl bootstrap "gui/$TARGET_UID" "$IME_AGENT_PLIST"
+  run_as_user launchctl kickstart -k "gui/$TARGET_UID/$IME_AGENT_LABEL"
 else
   rm -f "$IME_AGENT_PLIST"
 fi
 
 echo ""
-echo "Installed TigerMixedIME!"
+echo "Installed TigerMixedIME to $APP_DST!"
 echo "  1. Open System Settings -> Keyboard -> Text Input -> Input Sources -> Edit..."
 echo "  2. Click '+' -> Chinese, Simplified -> add '虎码整句输入法' (Tiger Mixed IME)"
 echo "  3. Service logs: $APP_SUPPORT/logs/service.err.log"

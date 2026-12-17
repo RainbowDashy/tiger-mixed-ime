@@ -1138,7 +1138,7 @@ jobs:
             list_matches "*-macos-*-20l.zip" "App bundle + installer (\`20l\` Max Accuracy)"
             list_matches "*-macos-*-10l.zip" "App bundle + installer (\`10l\` Compact)"
             echo ""
-            echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then run \`./install_macos.sh\` (installs \`~/Library/Input Methods/TigerMixedIME.app\`, strips Gatekeeper quarantine, configures the \`tiger-wind-service\` LaunchAgent, and registers the input source; run \`./install_macos.sh --uninstall\` to remove)."
+            echo "1. Download and extract your chosen \`*-macos-arm64-*.zip\`, then run \`./install_macos.sh\` (installs \`/Library/Input Methods/TigerMixedIME.app\` using \`sudo\` so macOS marks it secure under Secure Event Input, migrates any previous \`~/Library/Input Methods/TigerMixedIME.app\`, strips Gatekeeper quarantine, configures the \`tiger-wind-service\` LaunchAgent, and registers the input source; run \`./install_macos.sh --uninstall\` to remove)."
             echo "2. Open **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> + -> Chinese, Simplified** and add **虎码整句输入法**."
             echo "3. *(Optional)* Drop custom \`.bin\` / \`.tgrnn\` models from [\`p0ny/tiger-mixed-ime\`](https://huggingface.co/p0ny/tiger-mixed-ime) into \`~/Library/Application Support/TigerMixedIME/user/models/\` and reload via \`launchctl kickstart -k gui/\$(id -u)/dev.tigerime.wind.service\`."
             echo ""
