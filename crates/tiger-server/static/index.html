@@ -213,11 +213,11 @@
               <span class="mono" id="bufferMeta">0 键 · 冻结窗 8 键</span>
             </div>
             <div class="cand-strip" id="candidateStrip"><div class="cand-empty">直接敲击虎码、英文、反引号拼音反查或分号快符…</div></div>
-            <span class="event-note" id="lastEventNote">空格上屏 · 单引号包裹英文 · 分号锁次选 · 反引号拼音反查 · -/= 翻页</span>
+            <span class="event-note" id="lastEventNote">空格上屏 · 单引号包裹英文 · 句中分号顶屏 · 反引号拼音反查 · -/= 翻页</span>
             <div class="poke-bar">
               <div class="poke-group">
                 <button type="button" class="btn" data-poke="quote"><span class="keycap">'</span>英文</button>
-                <button type="button" class="btn" data-poke="semi"><span class="keycap">;</span>锁词</button>
+                <button type="button" class="btn" data-poke="semi"><span class="keycap">;</span>分号</button>
                 <button type="button" class="btn" data-poke="backtick"><span class="keycap">`</span>反查</button>
                 <button type="button" class="btn" data-poke="quick_sym"><span class="keycap">;w</span>快符</button>
                 <button type="button" class="btn" data-poke="space"><span class="keycap">Space</span>上屏</button>
@@ -591,7 +591,7 @@
           const rank = idx + 1, conf = ((cand.confidence || 0) * 100).toFixed(1);
           const spansHtml = (cand.spans || []).map((sp) => {
             const k = KIND_LABELS[normKind(sp.kind)] || normKind(sp.kind);
-            const rk = sp.locked_rank != null ? `;#${sp.locked_rank}` : sp.dict_rank > 1 ? `#${sp.dict_rank}` : "";
+            const rk = sp.dict_rank > 1 ? `#${sp.dict_rank}` : "";
             const u = Number(sp.user_delta || 0);
             const tierCls = sp.tier_delta < -0.001 ? "sc-neg" : sp.tier_delta > 0.001 ? "sc-pos" : "";
             const csCls = sp.cs_delta < -0.001 ? "sc-neg" : sp.cs_delta > 0.001 ? "sc-pos" : "";

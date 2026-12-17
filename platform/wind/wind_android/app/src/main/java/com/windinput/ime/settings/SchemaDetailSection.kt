@@ -86,7 +86,7 @@ internal val BEHAVIOR_ROWS = linkedMapOf(
     "tiger.smart_punctuation" to ("智能中文标点" to "自动配对引号，并在数字后保留半角小数点（如 3.14）"),
     "tiger.pangu_spacing" to ("中英文自动空格（盘古之白）" to "中文与英文单词之间自动插入半角空格"),
     "tiger.traditional_output" to ("繁体输出" to "开启后将整句候选与符号输出为繁体中文"),
-    "tiger.enable_user_learning" to ("个人习惯学习" to "仅在手动选词或 ; 锁位时学习偏好，密码框与无痕模式自动暂停"),
+    "tiger.enable_user_learning" to ("个人习惯学习" to "仅在手动选词或退格纠偏时学习偏好，密码框与无痕模式自动暂停"),
     "tiger.quick_symbol_auto_commit" to ("快捷符号自动上屏" to "命中唯一快捷符号（如 /rq、;a）时直接上屏"),
 )
 

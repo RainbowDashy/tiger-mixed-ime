@@ -90,7 +90,7 @@ mod tests {
             comment: None,
             spans: vec![SpanDebug {
                 raw_code: "ab".to_string(), surface: text.to_string(), kind: SpanKind::Primary2,
-                dict_rank: 1, locked_rank: None, is_frozen: false, lm_score: score,
+                dict_rank: 1, is_frozen: false, lm_score: score,
                 tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
                 annotation: None, total_span_score: score,
             }],

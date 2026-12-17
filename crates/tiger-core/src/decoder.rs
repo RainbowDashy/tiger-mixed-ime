@@ -26,8 +26,8 @@ pub enum LatticeSegment {
     Verbatim { raw: String, is_open: bool },
     Ident { raw: String },
     Cap { raw: String, explicit_close: bool },
-    Dual { keys: String, locks: Vec<Option<usize>> },
-    Pinyin { raw: String, is_open: bool, locked_rank: Option<usize> },
+    Dual { keys: String },
+    Pinyin { raw: String, is_open: bool },
     Symbol { trigger: String },
 }
 
@@ -35,15 +35,15 @@ impl LatticeSegment {
     fn key_len(&self) -> usize {
         match self {
             Self::Verbatim { raw, .. } | Self::Ident { raw } | Self::Cap { raw, .. } | Self::Pinyin { raw, .. } => raw.chars().count(),
-            Self::Dual { keys, .. } => keys.len(),
+            Self::Dual { keys } => keys.len(),
             Self::Symbol { trigger } => trigger.chars().count(),
         }
     }
 
     fn prefix_eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Verbatim { raw: a, .. }, Self::Verbatim { raw: b, .. }) => a == b,
-            (Self::Pinyin { raw: a, locked_rank: la, .. }, Self::Pinyin { raw: b, locked_rank: lb, .. }) => a == b && la == lb,
+            (Self::Verbatim { raw: a, .. }, Self::Verbatim { raw: b, .. })
+            | (Self::Pinyin { raw: a, .. }, Self::Pinyin { raw: b, .. }) => a == b,
             _ => self == other,
         }
     }
@@ -135,16 +135,16 @@ impl From<String> for MiniStr {
 #[derive(Debug, Clone)]
 struct CandidateEdge {
     raw_start: usize, raw_end: usize, raw_code: MiniStr, surface: MiniStr, kind: SpanKind,
-    dict_rank: usize, locked_rank: Option<usize>, intrinsic_score: f64, annotation: Option<String>, payload: EdgePayload,
+    dict_rank: usize, intrinsic_score: f64, annotation: Option<String>, payload: EdgePayload,
 }
 
 impl CandidateEdge {
     #[allow(clippy::too_many_arguments)]
     fn new(
         raw_start: usize, raw_end: usize, raw_code: impl Into<MiniStr>, surface: impl Into<MiniStr>, kind: SpanKind,
-        dict_rank: usize, locked_rank: Option<usize>, intrinsic_score: f64, annotation: Option<String>, payload: EdgePayload,
+        dict_rank: usize, intrinsic_score: f64, annotation: Option<String>, payload: EdgePayload,
     ) -> Self {
-        Self { raw_start, raw_end, raw_code: raw_code.into(), surface: surface.into(), kind, dict_rank, locked_rank, intrinsic_score, annotation, payload }
+        Self { raw_start, raw_end, raw_code: raw_code.into(), surface: surface.into(), kind, dict_rank, intrinsic_score, annotation, payload }
     }
 }
 
@@ -704,19 +704,11 @@ fn compute_common_prefix_keys(prev: &[LatticeSegment], prev_total: usize, cur: &
             }
             offset += len;
         } else if let (
-            LatticeSegment::Dual { keys: pk, locks: pl },
-            LatticeSegment::Dual { keys: ck, locks: cl },
+            LatticeSegment::Dual { keys: pk },
+            LatticeSegment::Dual { keys: ck },
         ) = (p, c)
         {
-            let mut common = 0usize;
-            if pl.first() == cl.first() {
-                for i in 0..pk.len().min(ck.len()) {
-                    if pk.as_bytes()[i] != ck.as_bytes()[i] || pl.get(i + 1) != cl.get(i + 1) {
-                        break;
-                    }
-                    common = i + 1;
-                }
-            }
+            let common = pk.as_bytes().iter().zip(ck.as_bytes()).take_while(|(a, b)| a == b).count();
             offset += common;
             break;
         } else {
@@ -734,24 +726,22 @@ struct SegmentScan {
 }
 
 fn scan_segments(segments: &[LatticeSegment]) -> SegmentScan {
-    let (mut total_keys, mut non_empty, mut has_quotes_or_locks) = (0usize, 0usize, false);
+    let (mut total_keys, mut non_empty, mut has_non_dual) = (0usize, 0usize, false);
     let (mut trailing_empty_verbatim, mut trailing_empty_pinyin) = (false, false);
     for (idx, seg) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
         let n = seg.key_len();
         match seg {
             LatticeSegment::Verbatim { is_open, .. } => {
-                has_quotes_or_locks = true;
+                has_non_dual = true;
                 if n == 0 && *is_open && is_last { trailing_empty_verbatim = true; }
             }
             LatticeSegment::Pinyin { is_open, .. } => {
-                has_quotes_or_locks = true;
+                has_non_dual = true;
                 if n == 0 && *is_open && is_last { trailing_empty_pinyin = true; }
             }
-            LatticeSegment::Dual { locks, .. } => {
-                if locks.iter().any(|l| l.is_some()) { has_quotes_or_locks = true; }
-            }
-            _ => has_quotes_or_locks = true,
+            LatticeSegment::Dual { .. } => {}
+            _ => has_non_dual = true,
         }
         if n > 0 {
             total_keys += n;
@@ -760,7 +750,7 @@ fn scan_segments(segments: &[LatticeSegment]) -> SegmentScan {
     }
     SegmentScan {
         total_keys,
-        allow_single1: total_keys == 1 && non_empty == 1 && !has_quotes_or_locks,
+        allow_single1: total_keys == 1 && non_empty == 1 && !has_non_dual,
         trailing_empty_verbatim,
         trailing_empty_pinyin,
     }
@@ -806,11 +796,10 @@ fn detect_two_code_signature(
     let none = TwoCodeSig { eligible: false, all_explicit_std: false, even_non_en: true };
     if total_keys < 4
         || active_frozen.iter().any(|fc| is_zh_span_kind(fc.kind) && fc.raw_end - fc.raw_start != 2)
-        || !segments.iter().all(|s| match s {
-            LatticeSegment::Dual { locks, .. } => locks.iter().all(Option::is_none),
-            LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. } => true,
-            _ => false,
-        })
+        || !segments.iter().all(|s| matches!(
+            s,
+            LatticeSegment::Dual { .. } | LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. }
+        ))
     {
         return none;
     }
@@ -1019,9 +1008,9 @@ pub fn decode_lattice_with_extras(
         };
     }
 
-    if let [LatticeSegment::Pinyin { raw, locked_rank, .. }] = segments {
+    if let [LatticeSegment::Pinyin { raw, .. }] = segments {
         if !raw.is_empty() {
-            let output = decode_standalone_pinyin(raw, *locked_rank, total_keys, config, companion);
+            let output = decode_standalone_pinyin(raw, total_keys, config, companion);
             if let Some(c) = cache.as_deref_mut() {
                 c.last_updated_frozen_fp = 0;
                 c.last_full_key = Some(full_key);
@@ -1160,9 +1149,8 @@ pub fn decode_lattice_with_extras(
         && segments.len() == 1
         && matches!(
             &segments[0],
-            LatticeSegment::Dual { keys, locks }
-                if locks.iter().all(Option::is_none)
-                    && (4..=12).contains(&keys.len())
+            LatticeSegment::Dual { keys }
+                if (4..=12).contains(&keys.len())
                     && keys.len() % 2 == 0
                     && store.has_any_active_personal_or_draft_entity(keys, config.habit_half_life_ticks)
         );
@@ -1372,9 +1360,7 @@ pub fn decode_lattice_with_extras(
                 _ => "active_zh",
             };
             let badge = if sp.debug.kind == SpanKind::PinyinLookup {
-                Some(sp.debug.locked_rank.map_or_else(|| "拼".into(), |r| format!("拼#{r}")))
-            } else if let Some(r) = sp.debug.locked_rank {
-                Some(format!("#{r}"))
+                Some("拼".into())
             } else if sp.debug.kind == SpanKind::EngVerbatim {
                 Some("EN".into())
             } else if sp.debug.kind == SpanKind::QuickSymbol {
@@ -1506,7 +1492,6 @@ pub fn decode_lattice_with_extras(
 
 fn decode_standalone_pinyin(
     raw: &str,
-    locked_rank: Option<usize>,
     total_keys: usize,
     config: &DecodeConfig,
     companion: &CompanionAssets,
@@ -1524,27 +1509,8 @@ fn decode_standalone_pinyin(
             comment: None,
             spans: vec![SpanDebug {
                 raw_code: raw.into(), surface: raw.into(), kind: SpanKind::PinyinLookup,
-                dict_rank: 1, locked_rank, is_frozen: false, lm_score: 2.0, tier_delta: 0.0,
+                dict_rank: 1, is_frozen: false, lm_score: 2.0, tier_delta: 0.0,
                 rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: score,
-            }],
-            consumed_keys: total_keys,
-        }]
-    } else if let Some(r) = locked_rank {
-        let pick_idx = r.saturating_sub(1).min(py_cands.len() - 1);
-        let pc = &py_cands[pick_idx];
-        let ann = (!pc.tiger_hint.is_empty()).then(|| pc.tiger_hint.clone());
-        let comment = ann.as_deref().map(|a| format!("🔍 {a}"));
-        let score = 4.5 + ceq;
-        vec![CandidateView {
-            text: pc.text.clone(),
-            score,
-            confidence: 1.0,
-            comment,
-            spans: vec![SpanDebug {
-                raw_code: raw.into(), surface: pc.text.clone(), kind: SpanKind::PinyinLookup,
-                dict_rank: pick_idx + 1, locked_rank: Some(r), is_frozen: false, lm_score: 4.5,
-                tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
-                annotation: ann, total_span_score: score,
             }],
             consumed_keys: total_keys,
         }]
@@ -1566,7 +1532,7 @@ fn decode_standalone_pinyin(
                     comment,
                     spans: vec![SpanDebug {
                         raw_code: raw.into(), surface: pc.text, kind: SpanKind::PinyinLookup,
-                        dict_rank: idx + 1, locked_rank: None, is_frozen: false, lm_score: lm_base,
+                        dict_rank: idx + 1, is_frozen: false, lm_score: lm_base,
                         tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
                         annotation: ann, total_span_score: score,
                     }],
@@ -1578,11 +1544,10 @@ fn decode_standalone_pinyin(
 
     let candidates = crate::filter::apply_post_filters(raw_candidates, config);
     let display = format!("`{raw}");
-    let badge = Some(locked_rank.map_or_else(|| "拼".into(), |r| format!("拼#{r}")));
     DecodeOutput {
         candidates,
         preedit_segments: vec![PreeditSegment {
-            display, raw: raw.into(), frozen: false, style: "py_lookup".into(), badge,
+            display, raw: raw.into(), frozen: false, style: "py_lookup".into(), badge: Some("拼".into()),
         }],
         updated_frozen: Vec::new(),
         active_key_count: total_keys,
@@ -1606,7 +1571,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
             comment: None,
             spans: vec![SpanDebug {
                 raw_code: trigger.into(), surface: trigger.into(), kind: SpanKind::QuickSymbol,
-                dict_rank: 1, locked_rank: None, is_frozen: false, lm_score: 0.0, tier_delta: 0.0,
+                dict_rank: 1, is_frozen: false, lm_score: 0.0, tier_delta: 0.0,
                 rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: 0.0,
             }],
             consumed_keys: active_key_count,
@@ -1631,7 +1596,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
                     comment: Some(label.clone()),
                     spans: vec![SpanDebug {
                         raw_code: sym.trigger, surface: sym.surface, kind, dict_rank: idx + 1,
-                        locked_rank: None, is_frozen: false, lm_score: score, tier_delta: 0.0,
+                        is_frozen: false, lm_score: score, tier_delta: 0.0,
                         rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: Some(label),
                         total_span_score: score,
                     }],
@@ -1673,7 +1638,7 @@ fn populate_lattice_edges(
                 if cursor + len > reused_edge_keys {
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
                     edges_by_start[cursor].push(CandidateEdge::new(
-                        cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::EngVerbatim, 1, None,
+                        cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::EngVerbatim, 1,
                         8.0 + ceq, None, EdgePayload::En { lm_base: 2.5, cs_base: 0.0, char_reward_equiv: ceq },
                     ));
                 }
@@ -1683,7 +1648,7 @@ fn populate_lattice_edges(
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
                     let surface = env.lookup_en(raw).map_or_else(|| raw.clone(), |e| e.surface.clone());
                     edges_by_start[cursor].push(CandidateEdge::new(
-                        cursor, cursor + len, raw.clone(), surface, SpanKind::EngVerbatim, 1, None,
+                        cursor, cursor + len, raw.clone(), surface, SpanKind::EngVerbatim, 1,
                         6.0 + ceq, None, EdgePayload::En { lm_base: 2.0, cs_base: 0.0, char_reward_equiv: ceq },
                     ));
                 }
@@ -1694,15 +1659,14 @@ fn populate_lattice_edges(
                 if cursor + len <= reused_edge_keys {
                     if !*explicit_close && cursor + len == total_keys && hard_len < len {
                         let tail_str: String = chars[hard_len..len].iter().collect();
-                        let empty_locks = vec![None; tail_str.len() + 1];
-                        populate_dual_tail_edges(&tail_str, &empty_locks, cursor + hard_len, total_keys, env.dict, tail_edges_by_start);
+                        populate_dual_tail_edges(&tail_str, cursor + hard_len, total_keys, env.dict, tail_edges_by_start);
                     }
                 } else if *explicit_close {
                     let lower = raw.to_ascii_lowercase();
                     let surface = resolve_cap_surface(raw, env.lookup_en(&lower));
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
                     edges_by_start[cursor].push(CandidateEdge::new(
-                        cursor, cursor + len, raw.clone(), surface, SpanKind::EngCap, 1, None,
+                        cursor, cursor + len, raw.clone(), surface, SpanKind::EngCap, 1,
                         7.0 + ceq, None, EdgePayload::En { lm_base: 2.4, cs_base: 0.0, char_reward_equiv: ceq },
                     ));
                 } else {
@@ -1748,38 +1712,37 @@ fn populate_lattice_edges(
                         };
                         let ceq = (reward_len as f64 / 2.6) * env.config.char_reward;
                         edges_by_start[cursor].push(CandidateEdge::new(
-                            cursor, cursor + cap_len, cap_str, surface, SpanKind::EngCap, 1, None,
+                            cursor, cursor + cap_len, cap_str, surface, SpanKind::EngCap, 1,
                             lm_base + ceq, None, EdgePayload::En { lm_base, cs_base: 0.0, char_reward_equiv: ceq },
                         ));
                     }
                     if hard_len < len {
                         let tail_str: String = chars[hard_len..len].iter().collect();
-                        let empty_locks = vec![None; tail_str.len() + 1];
                         populate_dual_edges(
-                            env, &tail_str, &empty_locks, cursor + hard_len, total_keys, 1, false,
+                            env, &tail_str, cursor + hard_len, total_keys, 1, false,
                             slot_caps, edges_by_start, tail_edges_by_start,
                         );
                     }
                 }
             }
-            LatticeSegment::Dual { keys, locks } => {
+            LatticeSegment::Dual { keys } => {
                 if cursor + len <= reused_edge_keys {
                     if cursor + len == total_keys {
-                        populate_dual_tail_edges(keys, locks, cursor, total_keys, env.dict, tail_edges_by_start);
+                        populate_dual_tail_edges(keys, cursor, total_keys, env.dict, tail_edges_by_start);
                     }
                 } else {
                     let min_end = if cursor < reused_edge_keys { (reused_edge_keys - cursor) + 1 } else { 1 };
                     populate_dual_edges(
-                        env, keys, locks, cursor, total_keys, min_end, allow_single1,
+                        env, keys, cursor, total_keys, min_end, allow_single1,
                         slot_caps, edges_by_start, tail_edges_by_start,
                     );
                 }
             }
-            LatticeSegment::Pinyin { raw, locked_rank, .. } => {
+            LatticeSegment::Pinyin { raw, .. } => {
                 if cursor + len > reused_edge_keys {
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
                     edges_by_start[cursor].push(CandidateEdge::new(
-                        cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::PinyinLookup, 1, *locked_rank,
+                        cursor, cursor + len, raw.clone(), raw.clone(), SpanKind::PinyinLookup, 1,
                         2.0 + ceq, None, EdgePayload::Phrase { lm_base: 2.0, char_reward_equiv: ceq },
                     ));
                 }
@@ -1788,7 +1751,7 @@ fn populate_lattice_edges(
                 if cursor + len > reused_edge_keys {
                     let ceq = (len as f64 / 2.6) * env.config.char_reward;
                     edges_by_start[cursor].push(CandidateEdge::new(
-                        cursor, cursor + len, trigger.clone(), trigger.clone(), SpanKind::QuickSymbol, 1, None,
+                        cursor, cursor + len, trigger.clone(), trigger.clone(), SpanKind::QuickSymbol, 1,
                         3.0 + ceq, None, EdgePayload::Phrase { lm_base: 2.0, char_reward_equiv: ceq },
                     ));
                 }
@@ -1800,15 +1763,13 @@ fn populate_lattice_edges(
 
 #[allow(clippy::too_many_arguments)]
 fn populate_dual_edges(
-    env: &DecodeEnv<'_>, keys: &str, locks: &[Option<usize>], base_offset: usize, total_keys: usize,
+    env: &DecodeEnv<'_>, keys: &str, base_offset: usize, total_keys: usize,
     min_end: usize, allow_single1: bool, slot_caps: (usize, usize, usize),
     edges_by_start: &mut [Vec<CandidateEdge>], tail_edges_by_start: &mut [Vec<CandidateEdge>],
 ) {
     let has_fivegram = env.has_fg();
     let char_rew = env.char_rew();
     let n = keys.len();
-    let any_locks = locks.iter().any(Option::is_some);
-    let mut by_end: Vec<Vec<(usize, Vec<CandidateEdge>)>> = if any_locks { vec![Vec::new(); n + 1] } else { Vec::new() };
     let mut slot_candidates: Vec<CandidateEdge> = Vec::new();
 
     for start in 0..n {
@@ -1818,12 +1779,8 @@ fn populate_dual_edges(
             continue;
         }
         for end in end_lo..=max_end {
-            if any_locks && ((start + 1)..end).any(|mid| locks.get(mid).and_then(|x| *x).is_some()) {
-                break;
-            }
             let slice = &keys[start..end];
             let slen = end - start;
-            let lock_at_end = if any_locks { locks.get(end).and_then(|x| *x) } else { None };
             let (g_start, g_end) = (base_offset + start, base_offset + end);
             slot_candidates.clear();
 
@@ -1840,7 +1797,7 @@ fn populate_dual_edges(
                         + env.habit_delta(None, slice, &surface)
                         + env.extras.span_bonus(&surface);
                     slot_candidates.push(CandidateEdge::new(
-                        g_start, g_end, slice.to_string(), surface, SpanKind::CustomPhrase, p_idx + 1, lock_at_end,
+                        g_start, g_end, slice.to_string(), surface, SpanKind::CustomPhrase, p_idx + 1,
                         intrinsic, ann, EdgePayload::Phrase { lm_base, char_reward_equiv: ceq },
                     ));
                 }
@@ -1848,12 +1805,11 @@ fn populate_dual_edges(
 
             let mut tiger_has_unigram = false;
             if (slen == 1 && allow_single1) || (2..=4).contains(&slen) {
-                let slot_cap = match slen {
+                let take_limit = match slen {
                     2 => slot_caps.0,
                     3 => slot_caps.1,
                     _ => slot_caps.2,
                 };
-                let take_limit = lock_at_end.map_or(slot_cap, |r| slot_cap.max(r));
                 if take_limit > 0 {
                     let scan_limit = if env.config.enable_user_learning { take_limit.saturating_mul(2).max(32) } else { take_limit };
                     let mut tiger_cands = Vec::with_capacity(take_limit.min(64));
@@ -1865,7 +1821,7 @@ fn populate_dual_edges(
                         }
                         let (tier_delta, rank_penalty) = compute_zh_char_channel(
                             entry.ch, entry.kind, entry.is_explicit_short, entry.cruise_only_prefix,
-                            dict_rank, slen, total_keys, lock_at_end.is_some(), has_fivegram, env.two_code_pass, env.lm, env.config,
+                            dict_rank, slen, total_keys, has_fivegram, env.two_code_pass, env.lm, env.config,
                         );
                         let surface = MiniStr::from_char(entry.ch);
                         let cf_habit = env.habit_delta(None, slice, &surface);
@@ -1873,10 +1829,10 @@ fn populate_dual_edges(
                         if cf_habit.abs() > 1e-9 || extra_bonus.abs() > 1e-9 {
                             any_tiger_habit = true;
                         }
-                        let user_total = clamp_unlocked_jx_user(entry.ch, slice, lock_at_end.is_some(), cf_habit + extra_bonus);
+                        let user_total = clamp_jx_user(entry.ch, slice, cf_habit + extra_bonus);
                         let base_intrinsic = tier_delta + rank_penalty + char_rew + user_total;
                         tiger_cands.push(CandidateEdge::new(
-                            g_start, g_end, slice, surface, entry.kind, dict_rank, lock_at_end,
+                            g_start, g_end, slice, surface, entry.kind, dict_rank,
                             base_intrinsic, None,
                             EdgePayload::Zh { ch: entry.ch, is_explicit_short: entry.is_explicit_short, tier_delta, rank_penalty },
                         ));
@@ -1919,7 +1875,7 @@ fn populate_dual_edges(
                             + env.habit_delta(None, slice, &en_entry.surface)
                             + env.extras.span_bonus(&en_entry.surface);
                         let en_edge = CandidateEdge::new(
-                            g_start, g_end, slice, en_entry.surface.as_str(), SpanKind::EngAuto, 1, lock_at_end,
+                            g_start, g_end, slice, en_entry.surface.as_str(), SpanKind::EngAuto, 1,
                             intrinsic, None, EdgePayload::En { lm_base, cs_base, char_reward_equiv: ceq },
                         );
                         let pos = slot_candidates.iter().position(|c| intrinsic > c.intrinsic_score).unwrap_or(slot_candidates.len());
@@ -1928,8 +1884,8 @@ fn populate_dual_edges(
                 }
             }
 
-            // Core Invariant #4: emit `ZhCompound2` strictly when `two_code_pass && slen == 4 && lock_at_end.is_none()`.
-            if env.two_code_pass && slen == 4 && lock_at_end.is_none() {
+            // Core Invariant #4: emit `ZhCompound2` strictly in the internal `2code` beam pass (`slen == 4`).
+            if env.two_code_pass && slen == 4 {
                 let b = slice.as_bytes();
                 let compounds = env.lm.lookup_compound2([b[0], b[1], b[2], b[3]]);
                 if !compounds.is_empty() {
@@ -1949,7 +1905,7 @@ fn populate_dual_edges(
                         let surface = MiniStr::from_chars2(comp.c1, comp.c2);
                         let intrinsic = td1 + td2 + rp1 + rp2 + 2.0 * char_rew;
                         slot_candidates.push(CandidateEdge::new(
-                            g_start, g_end, slice, surface, comp.kind1, r1, None, intrinsic, None,
+                            g_start, g_end, slice, surface, comp.kind1, r1, intrinsic, None,
                             EdgePayload::ZhCompound2 {
                                 c1: comp.c1, kind1: comp.kind1, rank1: r1, tier_delta1: td1, rank_pen1: rp1,
                                 c2: comp.c2, kind2: comp.kind2, rank2: r2, tier_delta2: td2, rank_pen2: rp2,
@@ -1959,7 +1915,7 @@ fn populate_dual_edges(
                 }
             }
 
-            if slen >= 4 && slen <= env.pack_overlay.max_phrase_code_len && lock_at_end.is_none() {
+            if slen >= 4 && slen <= env.pack_overlay.max_phrase_code_len {
                 for op in env.pack_overlay.lookup_phrases(slice) {
                     if op.requires_stem2 && !env.two_code_pass {
                         continue;
@@ -1975,7 +1931,7 @@ fn populate_dual_edges(
                     for (i, oc) in op.chars.iter().enumerate() {
                         let (td, rp) = compute_zh_char_channel(
                             oc.ch, oc.kind, oc.is_explicit_short, oc.cruise_only, oc.dict_rank as usize,
-                            (oc.code_end - oc.code_start) as usize, total_keys, false, has_fivegram, env.two_code_pass, env.lm, env.config,
+                            (oc.code_end - oc.code_start) as usize, total_keys, has_fivegram, env.two_code_pass, env.lm, env.config,
                         );
                         steps[i] = ZhPhraseStep {
                             ch: oc.ch, code_start: oc.code_start, code_end: oc.code_end,
@@ -1986,13 +1942,13 @@ fn populate_dual_edges(
                     }
                     slot_candidates.push(CandidateEdge::new(
                         g_start, g_end, slice, op.surface.as_str(), steps[0].kind, steps[0].dict_rank as usize,
-                        None, intrinsic, None,
+                        intrinsic, None,
                         EdgePayload::ZhPhrase { steps: Box::new(steps), len: plen as u8, entity_user_boost: 0.0, is_personal_entity: false },
                     ));
                 }
             }
 
-            if env.config.enable_user_learning && (2..=24).contains(&slen) && lock_at_end.is_none() {
+            if env.config.enable_user_learning && (2..=24).contains(&slen) {
                 for (surface, decayed_weight, _) in env.store.lookup_personal_and_draft_entities_with_half_life_ticks(slice, env.config.habit_half_life_ticks) {
                     let chars: Vec<char> = surface.chars().collect();
                     let plen = chars.len();
@@ -2008,56 +1964,25 @@ fn populate_dual_edges(
                     }).sum::<f64>();
                     slot_candidates.push(CandidateEdge::new(
                         g_start, g_end, slice.to_string(), surface, steps[0].kind, steps[0].dict_rank as usize,
-                        None, intrinsic, None,
+                        intrinsic, None,
                         EdgePayload::ZhPhrase { steps: Box::new(steps), len: plen as u8, entity_user_boost, is_personal_entity: true },
                     ));
                 }
             }
 
             if !slot_candidates.is_empty() {
-                if any_locks {
-                    by_end[end].push((start, std::mem::take(&mut slot_candidates)));
-                } else {
-                    edges_by_start[g_start].append(&mut slot_candidates);
-                }
-            }
-        }
-    }
-
-    if any_locks {
-        for (end, groups) in by_end.into_iter().enumerate() {
-            if groups.is_empty() {
-                continue;
-            }
-            if let Some(lock_r) = locks.get(end).and_then(|x| *x) {
-                let has_exact_rank = groups.iter().any(|(_, cands)| cands.len() >= lock_r);
-                for (start, mut cands) in groups {
-                    let picked = if has_exact_rank {
-                        (lock_r <= cands.len()).then(|| cands.swap_remove(lock_r - 1))
-                    } else {
-                        cands.pop()
-                    };
-                    if let Some(mut chosen) = picked {
-                        chosen.locked_rank = Some(lock_r);
-                        edges_by_start[base_offset + start].push(chosen);
-                    }
-                }
-            } else {
-                for (start, cands) in groups {
-                    edges_by_start[base_offset + start].extend(cands);
-                }
+                edges_by_start[g_start].append(&mut slot_candidates);
             }
         }
     }
 
     if base_offset + n == total_keys {
-        populate_dual_tail_edges(keys, locks, base_offset, total_keys, env.dict, tail_edges_by_start);
+        populate_dual_tail_edges(keys, base_offset, total_keys, env.dict, tail_edges_by_start);
     }
 }
 
 fn populate_dual_tail_edges(
     keys: &str,
-    locks: &[Option<usize>],
     base_offset: usize,
     total_keys: usize,
     dict: &TigerDict,
@@ -2066,22 +1991,19 @@ fn populate_dual_tail_edges(
     let n = keys.len();
     for tail_len in 1..=3usize.min(n) {
         let start = n - tail_len;
-        if ((start + 1)..n).any(|mid| locks.get(mid).and_then(|x| *x).is_some()) {
-            continue;
-        }
         let slice = &keys[start..n];
         let g_start = base_offset + start;
         if let Some(pref) = dict.best_prefix_completion(slice) {
             let score = -9.5 * (tail_len as f64);
             tail_edges_by_start[g_start].push(CandidateEdge::new(
                 g_start, total_keys, slice, MiniStr::from_char(pref.ch), SpanKind::IncompleteTail,
-                1, None, score, None, EdgePayload::Tail { score },
+                1, score, None, EdgePayload::Tail { score },
             ));
         }
         let raw_score = -10.2 * (tail_len as f64);
         tail_edges_by_start[g_start].push(CandidateEdge::new(
             g_start, total_keys, slice, slice, SpanKind::IncompleteTail,
-            1, None, raw_score, None, EdgePayload::Tail { score: raw_score },
+            1, raw_score, None, EdgePayload::Tail { score: raw_score },
         ));
     }
 }
@@ -2185,10 +2107,10 @@ pub(crate) fn trailing_clause_cjk(history: &str) -> Option<char> {
     None
 }
 
-/// Core Invariant #3: never allow positive user boost on unlocked `jx -> 您` or negative user delta on `jx -> 你`.
+/// Core Invariant #3: never allow positive user boost on 2-key `jx -> 您` or negative user delta on `jx -> 你`.
 #[inline]
-fn clamp_unlocked_jx_user(ch: char, raw_code: &str, locked: bool, user_delta: f64) -> f64 {
-    if !locked && raw_code == "jx" {
+fn clamp_jx_user(ch: char, raw_code: &str, user_delta: f64) -> f64 {
+    if raw_code == "jx" {
         if ch == '您' && user_delta > 0.0 { return 0.0; }
         if ch == '你' && user_delta < 0.0 { return 0.0; }
     }
@@ -2291,7 +2213,6 @@ fn compute_zh_char_channel(
     dict_rank: usize,
     sub_len: usize,
     total_keys: usize,
-    locked: bool,
     has_fivegram: bool,
     two_code_pass: bool,
     lm: &ZhLm,
@@ -2343,7 +2264,7 @@ fn compute_zh_char_channel(
             _ => 0.0,
         }
     };
-    let nin_demotion = if ch == '您' && sub_len == 2 && !locked {
+    let nin_demotion = if ch == '您' && sub_len == 2 {
         if has_fivegram { -11.50 } else { -2.40 }
     } else {
         0.0
@@ -2436,7 +2357,7 @@ fn align_personal_entity_steps(
         let (cs, ce, kind, is_explicit_short, cruise_only, rank) = raw_align[i];
         let (td, rp) = compute_zh_char_channel(
             chars[i], kind, is_explicit_short, cruise_only, rank as usize,
-            (ce - cs) as usize, total_keys, false, has_fivegram, two_code_pass, lm, config,
+            (ce - cs) as usize, total_keys, has_fivegram, two_code_pass, lm, config,
         );
         steps[i] = ZhPhraseStep { ch: chars[i], code_start: cs, code_end: ce, kind, is_explicit_short, dict_rank: rank, tier_delta: td, rank_penalty: rp };
     }
@@ -2463,7 +2384,7 @@ fn edge_node_limit(
     fast_preedit: bool,
     return_all_finals: bool,
 ) -> u32 {
-    if return_all_finals || edge.locked_rank.is_some() {
+    if return_all_finals {
         return total_nodes;
     }
     let EdgePayload::Zh { .. } = edge.payload else {
@@ -2820,7 +2741,7 @@ fn run_beam_dp(
                 eos_pure_lm = 0.65 * eos_lp;
                 adj_score += eos_pure_lm;
             }
-        } else if node.span_count >= 2 && last_edge.is_some_and(|e| e.kind != SpanKind::IncompleteTail && e.locked_rank.is_none()) {
+        } else if node.span_count >= 2 && last_edge.is_some_and(|e| e.kind != SpanKind::IncompleteTail) {
             if let ContextToken::Zh(last_ch) = node.tokens[1] {
                 eos_pure_lm = 0.45 * lm.eos_ln_prob_3g(last_ch, dict);
                 adj_score += eos_pure_lm;
@@ -2834,9 +2755,6 @@ fn run_beam_dp(
             };
             for i in 0..chain_buf.len() {
                 let edge = edge_for_node(&chain_buf[i], edges_by_start, tail_edges_by_start);
-                if has_fg && edge.locked_rank.is_some() {
-                    continue;
-                }
                 let left_zh = (i > 0)
                     .then(|| edge_for_node(&chain_buf[i - 1], edges_by_start, tail_edges_by_start).surface.chars().last())
                     .flatten()
@@ -2870,7 +2788,7 @@ fn run_beam_dp(
                         }
                     }
                     _ => {
-                        if is_zh_span_kind(edge.kind) && edge.locked_rank.is_none() {
+                        if is_zh_span_kind(edge.kind) {
                             let ch = edge.surface.chars().next().unwrap_or('\0');
                             if has_fg {
                                 adj_score -= lm.char_isolation_penalty_5g(ch, left_zh, right_zh);
@@ -3248,8 +3166,6 @@ fn eval_zh_step(
     surface: &str,
     tier_delta: f64,
     rank_penalty: f64,
-    apply_oov_guard: bool,
-    locked: bool,
     tokens: [ContextToken; 2],
     zh_tail: &[char; 5],
     zh_tail_len: u8,
@@ -3265,16 +3181,16 @@ fn eval_zh_step(
         let h_slice = &fg_hist[..fg_hist_len as usize];
         match (fg_ctx, prob_cache) {
             (Some(ctx), Some(pc)) => env.lm.score_zh_5g_cached_with_ctx_detailed(
-                ch, ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
+                ch, ctx, zh_tail, zh_tail_len, true, overlay_opt, pc,
             ),
             (Some(ctx), None) => env.lm.score_zh_5g_with_ctx_detailed(
-                ch, ctx, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
+                ch, ctx, zh_tail, zh_tail_len, true, overlay_opt,
             ),
             (None, Some(pc)) => env.lm.score_zh_5g_cached_detailed(
-                ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt, pc,
+                ch, h_slice, zh_tail, zh_tail_len, true, overlay_opt, pc,
             ),
             (None, None) => env.lm.score_zh_5g_detailed(
-                ch, h_slice, zh_tail, zh_tail_len, apply_oov_guard, overlay_opt,
+                ch, h_slice, zh_tail, zh_tail_len, true, overlay_opt,
             ),
         }
     } else {
@@ -3286,7 +3202,7 @@ fn eval_zh_step(
         + env.bigram_habit_delta(prev_cjk, ch)
         + env.extras.span_bonus(surface)
         + env.extras.zh_tail_entity_bonus(zh_tail, zh_tail_len, ch);
-    let user_delta = clamp_unlocked_jx_user(ch, raw_code, locked, raw_user);
+    let user_delta = clamp_jx_user(ch, raw_code, raw_user);
     let total_span_score = lm_score + tier_delta + rank_penalty + cs_delta + env.char_rew() + user_delta;
     let (next_tail, next_tail_len) = push_ring(zh_tail, zh_tail_len, ch);
     let (next_fg, next_fg_len) = push_ring(fg_hist, fg_hist_len, ch as u32);
@@ -3317,11 +3233,11 @@ fn eval_compound2_steps(
     let (mut b1, mut b2) = ([0u8; 4], [0u8; 4]);
     let (s1, s2) = (c1.encode_utf8(&mut b1), c2.encode_utf8(&mut b2));
     let step1 = eval_zh_step(
-        env, c1, &raw_code[0..2], s1, td1, rp1, true, false, prev_hyp.tokens,
+        env, c1, &raw_code[0..2], s1, td1, rp1, prev_hyp.tokens,
         &prev_hyp.zh_tail, prev_hyp.zh_tail_len, &prev_hyp.fg_hist, prev_hyp.fg_hist_len, prev_cjk, fg_ctx, prob_cache.as_deref_mut(),
     );
     let step2 = eval_zh_step(
-        env, c2, &raw_code[2..4], s2, td2, rp2, true, false, step1.next_tokens,
+        env, c2, &raw_code[2..4], s2, td2, rp2, step1.next_tokens,
         &step1.next_tail, step1.next_tail_len, &step1.next_fg, step1.next_fg_len, Some(c1), None, prob_cache,
     );
     (step1, step2)
@@ -3356,7 +3272,7 @@ fn eval_phrase_steps(
         let s = step.ch.encode_utf8(&mut s_buf);
         let sub_code = &raw_code[step.code_start as usize..step.code_end as usize];
         let ev = eval_zh_step(
-            env, step.ch, sub_code, s, step.tier_delta, step.rank_penalty, true, false,
+            env, step.ch, sub_code, s, step.tier_delta, step.rank_penalty,
             cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len, cur_prev_cjk,
             if idx == 0 { fg_ctx } else { None }, prob_cache.as_deref_mut(),
         );
@@ -3416,7 +3332,6 @@ fn extend_node(
         EdgePayload::Zh { ch, tier_delta, rank_penalty, .. } => {
             let step = eval_zh_step(
                 env, *ch, &edge.raw_code, &edge.surface, *tier_delta, *rank_penalty,
-                edge.locked_rank.is_none(), edge.locked_rank.is_some(),
                 hyp.tokens, &hyp.zh_tail, hyp.zh_tail_len, &hyp.fg_hist, hyp.fg_hist_len, prev_cjk, fg_ctx, prob_cache,
             );
             ArenaNode {
@@ -3585,7 +3500,7 @@ fn materialize_spans(
                         is_explicit_short,
                         debug: SpanDebug {
                             raw_code: code.to_string(), surface: ch.to_string(), kind, dict_rank: rank,
-                            locked_rank: None, is_frozen: false, lm_score: st.lm_score, tier_delta: td,
+                            is_frozen: false, lm_score: st.lm_score, tier_delta: td,
                             rank_penalty: rp, cs_delta: st.cs_delta, user_delta: st.user_delta,
                             annotation: None, total_span_score: st.total_span_score,
                         },
@@ -3607,7 +3522,7 @@ fn materialize_spans(
                             is_explicit_short: step.is_explicit_short,
                             debug: SpanDebug {
                                 raw_code: sub_code.to_string(), surface: s.to_string(), kind: step.kind,
-                                dict_rank: step.dict_rank as usize, locked_rank: None, is_frozen: false,
+                                dict_rank: step.dict_rank as usize, is_frozen: false,
                                 lm_score: ev.lm_score, tier_delta: step.tier_delta, rank_penalty: step.rank_penalty,
                                 cs_delta: ev.cs_delta, user_delta: step_user, annotation: None, total_span_score: step_total,
                             },
@@ -3626,7 +3541,7 @@ fn materialize_spans(
                     is_explicit_short,
                     debug: SpanDebug {
                         raw_code: edge.raw_code.as_str().to_string(), surface: edge.surface.as_str().to_string(), kind: edge.kind,
-                        dict_rank: edge.dict_rank, locked_rank: edge.locked_rank, is_frozen: false,
+                        dict_rank: edge.dict_rank, is_frozen: false,
                         lm_score: node.lm_score, tier_delta, rank_penalty, cs_delta: node.cs_delta,
                         user_delta: node.user_delta, annotation: edge.annotation.clone(),
                         total_span_score: node.total_span_score,
@@ -3802,18 +3717,18 @@ fn en_auto_signature(hyp: &BeamHyp) -> Vec<(usize, usize)> {
     hyp.spans.iter().filter(|sp| sp.debug.kind == SpanKind::EngAuto).map(|sp| (sp.raw_start, sp.raw_end)).collect()
 }
 
-fn unlocked_jx_ni_spans(hyp: &BeamHyp) -> Vec<(usize, usize)> {
+fn jx_ni_spans(hyp: &BeamHyp) -> Vec<(usize, usize)> {
     hyp.spans
         .iter()
-        .filter(|sp| sp.debug.raw_code == "jx" && sp.debug.locked_rank.is_none() && sp.debug.surface == "你")
+        .filter(|sp| sp.debug.raw_code == "jx" && sp.debug.surface == "你")
         .map(|sp| (sp.raw_start, sp.raw_end))
         .collect()
 }
 
-fn flips_unlocked_ni_to_nin(hyp: &BeamHyp, ni_spans: &[(usize, usize)]) -> bool {
+fn flips_ni_to_nin(hyp: &BeamHyp, ni_spans: &[(usize, usize)]) -> bool {
     !ni_spans.is_empty()
         && hyp.spans.iter().any(|sp| {
-            sp.debug.raw_code == "jx" && sp.debug.locked_rank.is_none() && sp.debug.surface == "您"
+            sp.debug.raw_code == "jx" && sp.debug.surface == "您"
                 && ni_spans.contains(&(sp.raw_start, sp.raw_end))
         })
 }
@@ -3887,11 +3802,9 @@ fn compute_top0_isolated_2char_w(unique_hyps: &[BeamHyp], has_fivegram: bool, co
         return None;
     }
     let top0 = &unique_hyps[0];
-    (top0.spans.len() == 2
-        && top0.spans[1].raw_end == 4
-        && top0.spans.iter().all(|s| s.debug.locked_rank.is_none()))
-    .then(|| top0.spans[1].matched_word_w)
-    .filter(|&w0| w0 >= 0.72)
+    (top0.spans.len() == 2 && top0.spans[1].raw_end == 4)
+        .then(|| top0.spans[1].matched_word_w)
+        .filter(|&w0| w0 >= 0.72)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3959,12 +3872,12 @@ fn maybe_rerank_with_neural_with_opts(
 
     // Core Invariant #1: lock `en_auto_signature` under `!nn.is_bpe()`, unlock under `nn.is_bpe()`.
     let top0_en_sig = (!opts.relax_guards && !nn.is_bpe()).then(|| en_auto_signature(&unique_hyps[0]));
-    let top0_ni_spans = if !opts.relax_guards { unlocked_jx_ni_spans(&unique_hyps[0]) } else { Vec::new() };
+    let top0_ni_spans = if !opts.relax_guards { jx_ni_spans(&unique_hyps[0]) } else { Vec::new() };
     let top0_unk_cjk: Vec<(usize, usize, &str)> = if !opts.relax_guards {
         unique_hyps[0]
             .spans
             .iter()
-            .filter(|sp| sp.debug.locked_rank.is_none() && nn.contains_unk_cjk(&sp.debug.surface))
+            .filter(|sp| nn.contains_unk_cjk(&sp.debug.surface))
             .map(|sp| (sp.raw_start, sp.raw_end, sp.debug.surface.as_str()))
             .collect()
     } else {
@@ -4001,13 +3914,13 @@ fn maybe_rerank_with_neural_with_opts(
         }
         if hyp.spans.last().is_some_and(|s| s.debug.kind == SpanKind::IncompleteTail)
             || top0_en_sig.as_ref().is_some_and(|sig0| en_auto_signature(hyp) != *sig0)
-            || flips_unlocked_ni_to_nin(hyp, &top0_ni_spans)
+            || flips_ni_to_nin(hyp, &top0_ni_spans)
         {
             continue;
         }
         if !opts.relax_guards
             && top0_unk_cjk.is_empty()
-            && hyp.spans.iter().any(|sp| sp.debug.locked_rank.is_none() && nn.contains_unk_cjk(&sp.debug.surface))
+            && hyp.spans.iter().any(|sp| nn.contains_unk_cjk(&sp.debug.surface))
         {
             continue;
         }
@@ -4234,11 +4147,10 @@ pub(crate) fn diagnose_waterfall_segments(
     let used_two_code_pass = probe_cache.used_two_code_pass;
     let mode_free_two_capable = !used_two_code_pass
         && total_keys >= 4
-        && segments.iter().all(|s| match s {
-            LatticeSegment::Dual { locks, .. } => locks.iter().all(Option::is_none),
-            LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. } => true,
-            _ => false,
-        });
+        && segments.iter().all(|s| matches!(
+            s,
+            LatticeSegment::Dual { .. } | LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. }
+        ));
 
     let has_custom_phrases = !store.list_custom_phrases().is_empty();
     let env = DecodeEnv {
@@ -4476,7 +4388,7 @@ mod tests {
     }
 
     fn dual(keys: &str) -> LatticeSegment {
-        LatticeSegment::Dual { keys: keys.to_string(), locks: vec![None; keys.len() + 1] }
+        LatticeSegment::Dual { keys: keys.to_string() }
     }
 
     fn fspan(raw_start: usize, raw_end: usize, surface: &str, kind: SpanKind) -> FrozenConstraint {
@@ -4692,16 +4604,16 @@ mod tests {
         let rare_std = out_std.candidates.iter().find(|c| c.text == "𠭶").unwrap();
         assert!((rare_std.spans[0].tier_delta - 1.15).abs() < 1e-9);
 
-        let (td_rare_std, _) = compute_zh_char_channel('𠭶', SpanKind::Primary4, false, false, 2, 4, 4, false, false, false, &rfx.lm, &rfx.config);
-        let (td_rare_2c, _) = compute_zh_char_channel('𠭶', SpanKind::Primary4, false, false, 2, 4, 4, false, false, true, &rfx.lm, &rfx.config);
-        let (td_common_2c, _) = compute_zh_char_channel('我', SpanKind::Primary4, false, false, 1, 4, 4, false, false, true, &rfx.lm, &rfx.config);
+        let (td_rare_std, _) = compute_zh_char_channel('𠭶', SpanKind::Primary4, false, false, 2, 4, 4, false, false, &rfx.lm, &rfx.config);
+        let (td_rare_2c, _) = compute_zh_char_channel('𠭶', SpanKind::Primary4, false, false, 2, 4, 4, false, true, &rfx.lm, &rfx.config);
+        let (td_common_2c, _) = compute_zh_char_channel('我', SpanKind::Primary4, false, false, 1, 4, 4, false, true, &rfx.lm, &rfx.config);
         assert!((td_rare_std - 1.15).abs() < 1e-9);
         assert!((td_rare_2c - 0.55).abs() < 1e-9);
         assert!((td_common_2c - 1.15).abs() < 1e-9);
     }
 
     #[test]
-    fn test_ni_outranks_nin_on_unlocked_jx_preserving_jxy_and_rank_lock() {
+    fn test_ni_outranks_nin_on_jx_preserving_jxy() {
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml("...\n谢\t500000\tsz\n你\t1150732\tjx\n你\t256\tjxyx\n您\t70259\tjxy\n您\t397\tjxyh\n").unwrap();
         fx.lm = ZhLm::from_tsv("U\t谢\t-5.0\nU\t你\t-4.5\nU\t您\t-4.6\nB\t谢谢\t-0.8\nB\t谢你\t-2.4\nB\t谢您\t-1.2\nW\t谢谢\t1.8\n");
@@ -4713,8 +4625,7 @@ mod tests {
         assert!(out.candidates.iter().any(|c| c.text == "谢谢您"));
         assert_eq!(fx.decode(&[dual("jx")], None).candidates[0].text, "你");
         assert_eq!(fx.decode(&[dual("szszjxy")], None).candidates[0].text, "谢谢您");
-        let locked_jx = LatticeSegment::Dual { keys: "jx".into(), locks: vec![None, None, Some(2)] };
-        assert_eq!(fx.decode(&[locked_jx], None).candidates[0].text, "您");
+        assert_eq!(fx.decode(&[dual("jxyh")], None).candidates[0].text, "您");
     }
 
     #[test]
@@ -4857,7 +4768,7 @@ mod tests {
             span_count: 1, zh_tail_len: 1, fg_hist_len: 2, matched_order: 1, hist_depth: 0, is_tail: false, is_py_or_custom: false,
         };
         let next_edge_ma = CandidateEdge::new(
-            2, 4, "mn", "码", SpanKind::Primary2, 1, None, 0.0, None,
+            2, 4, "mn", "码", SpanKind::Primary2, 1, 0.0, None,
             EdgePayload::Zh { ch: '码', is_explicit_short: true, tier_delta: 0.0, rank_penalty: 0.0 },
         );
         let (mut sc, mut sh, mut ob) = (BeamStateCounts::default(), BeamSeenHashes::default(), Vec::new());
@@ -5268,7 +5179,7 @@ mod tests {
         let _ = fz_b.store.record_commit(
             &[CommitSpanRecord {
                 prev_char: None, raw_code: "aabb".into(), surface: "乙丙".into(),
-                was_semicolon_locked: false, beaten_top1_surface: None, is_active_override: true,
+                beaten_top1_surface: None, is_active_override: true,
                 is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: None,
             }],
             "乙丙",
@@ -5769,13 +5680,13 @@ mod tests {
             );
             // Two separate 2-key Zh edges (unhoisted & hoisted)
             let zh_s1 = eval_zh_step(
-                &env, '朋', "vv", "朋", -0.55, -0.1, true, false,
+                &env, '朋', "vv", "朋", -0.55, -0.1,
                 prev_node.tokens, &prev_node.zh_tail, prev_node.zh_tail_len,
                 &prev_node.fg_hist, prev_node.fg_hist_len, Some('的'), None, None,
             );
             let ctx_after_c1 = fx.lm.resolve_fivegram_ctx(&zh_s1.next_fg[..zh_s1.next_fg_len as usize]).unwrap();
             let zh_s2 = eval_zh_step(
-                &env, '友', "uu", "友", 0.0, 0.0, true, false,
+                &env, '友', "uu", "友", 0.0, 0.0,
                 zh_s1.next_tokens, &zh_s1.next_tail, zh_s1.next_tail_len,
                 &zh_s1.next_fg, zh_s1.next_fg_len, Some('朋'), Some(&ctx_after_c1), None,
             );
@@ -5965,10 +5876,10 @@ mod tests {
 
     #[test]
     fn test_stage2_dynamic_gate_helpers_exact_multipliers() {
-        let mk_sp = |raw_start: usize, raw_end: usize, surface: &str, matched_order: u8, hist_depth: u8, matched_word_w: f32, locked_rank: Option<usize>| SpanRangeDebug {
+        let mk_sp = |raw_start: usize, raw_end: usize, surface: &str, matched_order: u8, hist_depth: u8, matched_word_w: f32| SpanRangeDebug {
             raw_start, raw_end, matched_order, hist_depth, matched_word_w, is_explicit_short: true,
             debug: SpanDebug {
-                raw_code: "ab".into(), surface: surface.into(), kind: SpanKind::Primary2, dict_rank: 1, locked_rank,
+                raw_code: "ab".into(), surface: surface.into(), kind: SpanKind::Primary2, dict_rank: 1,
                 is_frozen: false, lm_score: -2.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
                 annotation: None, total_span_score: -2.0,
             },
@@ -5979,23 +5890,23 @@ mod tests {
 
         // Severe backoff (unshared span with matched_order <= 2 & W < 1.2) -> 1.0
         let h_sev = vec![
-            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 2, 2, 0.5, None)]),
-            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "丙", 4, 2, 0.5, None)]),
+            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "乙", 2, 2, 0.5)]),
+            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "丙", 4, 2, 0.5)]),
         ];
         assert_eq!(compute_stage2_bo_boost_mult(&h_sev, true), 1.0);
         assert_eq!(compute_stage2_bo_boost_mult(&h_sev, false), 0.0);
 
         // Mild backoff (hist_depth >= 3 && matched_order == 3 & W < 1.2) -> 0.5
         let h_mild = vec![
-            mk_hyp("甲乙丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 4, 2, 0.0, None), mk_sp(4, 6, "丙", 3, 3, 0.4, None)]),
-            mk_hyp("甲乙丁", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 4, 2, 0.0, None), mk_sp(4, 6, "丁", 4, 3, 0.4, None)]),
+            mk_hyp("甲乙丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "乙", 4, 2, 0.0), mk_sp(4, 6, "丙", 3, 3, 0.4)]),
+            mk_hyp("甲乙丁", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "乙", 4, 2, 0.0), mk_sp(4, 6, "丁", 4, 3, 0.4)]),
         ];
         assert_eq!(compute_stage2_bo_boost_mult(&h_mild, true), 0.5);
 
         // High-W compound (W >= 1.2) or order >= 4 -> 0.0
         let h_none = vec![
-            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "乙", 2, 2, 1.5, None)]),
-            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0, None), mk_sp(2, 4, "丙", 4, 2, 0.5, None)]),
+            mk_hyp("甲乙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "乙", 2, 2, 1.5)]),
+            mk_hyp("甲丙", vec![mk_sp(0, 2, "甲", 4, 2, 0.0), mk_sp(2, 4, "丙", 4, 2, 0.5)]),
         ];
         assert_eq!(compute_stage2_bo_boost_mult(&h_none, true), 0.0);
 

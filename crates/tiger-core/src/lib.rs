@@ -579,18 +579,25 @@ mod tests {
     }
 
     #[test]
-    fn test_mid_sentence_semicolon_rank_lock_and_backspace_reversibility() {
+    fn test_mid_sentence_semicolon_commits_punct_and_idle_quick_symbols() {
         let engine = sample_engine();
         let mut session = Session::new(DecodeConfig::default());
+
+        // Mid-sentence DualTrack: `;` auto-commits #1 and appends Chinese semicolon `；`.
         assert_eq!(type_str(&mut session, &engine, "jr").candidates[0].text, "人");
-        let s2 = session.handle_key(&engine, KeyAction::Char { ch: ';' });
-        assert_eq!((s2.candidates[0].text.as_str(), s2.candidates[0].spans[0].locked_rank, s2.preedit_segments[0].badge.as_deref()), ("仅", Some(2), Some("#2")));
-        let s3 = type_str(&mut session, &engine, "jpmn");
-        assert_eq!((s3.candidates[0].text.as_str(), s3.candidates[0].spans[0].surface.as_str(), s3.candidates[0].spans[0].locked_rank), ("仅代码", "仅", Some(2)));
-        let s_rev = type_str(&mut session, &engine, "⌫⌫⌫⌫⌫");
-        assert_eq!((s_rev.candidates[0].text.as_str(), s_rev.candidates[0].spans[0].locked_rank), ("人", None));
-        let s_unlocked = type_str(&mut session, &engine, ";;;;");
-        assert_eq!((s_unlocked.candidates[0].text.as_str(), s_unlocked.candidates[0].spans[0].locked_rank), ("人", None));
+        let s_commit = session.handle_key(&engine, KeyAction::Char { ch: ';' });
+        assert_eq!((s_commit.mode, s_commit.committed.as_deref(), s_commit.committed_history.as_str()), (InputMode::Idle, Some("人；"), "人；"));
+        assert_eq!(reset_and_type(&mut session, &engine, "wfjpmn;").committed_history, "写代码；");
+
+        // CapSpan: `;` commits English span + `；`.
+        assert_eq!(reset_and_type(&mut session, &engine, "Rust;").committed_history, "Rust；");
+
+        // VerbatimSpan: `;` stays literal ASCII `;` inside `'...'`.
+        assert_eq!(reset_and_type(&mut session, &engine, "'a;b' ").committed_history, "a;b");
+
+        // smart_punctuation = false: mid-sentence `;` commits ASCII `;`.
+        let mut raw_sess = Session::new(DecodeConfig { smart_punctuation: false, ..DecodeConfig::default() });
+        assert_eq!(type_str(&mut raw_sess, &engine, "jr;").committed_history, "人;");
     }
 
     #[test]
@@ -600,7 +607,7 @@ mod tests {
         let snap = type_str(&mut session, &engine, "wfjgvzhssmgty");
         assert_eq!(snap.candidates[0].text, "写个服务调用");
         assert!(snap.candidates[0].spans[..3].iter().all(|s| s.is_frozen) && snap.preedit_segments[0].style == "frozen_zh");
-        let enter_snap = reset_and_type(&mut session, &engine, "'go'jr;\n");
+        let enter_snap = reset_and_type(&mut session, &engine, "'go'jr\n");
         assert_eq!((enter_snap.committed.as_deref(), enter_snap.mode), (Some("gojr"), InputMode::Idle));
     }
 
@@ -779,9 +786,13 @@ mod tests {
         }
 
         let s_semi_space = reset_and_type(&mut session, &engine, "; ");
-        assert!(s_semi_space.mode == InputMode::Idle && !s_semi_space.committed_history.is_empty());
+        assert_eq!((s_semi_space.mode, s_semi_space.committed_history.as_str()), (InputMode::Idle, "；"));
+        let s_semi_dbl = reset_and_type(&mut session, &engine, ";;");
+        assert_eq!((s_semi_dbl.mode, s_semi_dbl.committed_history.as_str()), (InputMode::Idle, "："));
+        let s_semi_enter = reset_and_type(&mut session, &engine, ";\n");
+        assert_eq!((s_semi_enter.mode, s_semi_enter.committed_history.as_str()), (InputMode::Idle, ";"));
         let s_semi_cap = reset_and_type(&mut session, &engine, ";A");
-        assert!(s_semi_cap.mode == InputMode::CapSpan && !s_semi_cap.committed_history.is_empty());
+        assert_eq!((s_semi_cap.mode, s_semi_cap.committed_history.as_str()), (InputMode::CapSpan, "；"));
 
         let s_slash = reset_and_type(&mut session, &engine, "/rq");
         assert_eq!((s_slash.mode, s_slash.raw_display.as_str(), s_slash.preedit_segments[0].style.as_str(), s_slash.preedit_segments[0].badge.as_deref()), (InputMode::QuickSymbol, "/rq", "quick_sym", Some("符")));
@@ -790,7 +801,7 @@ mod tests {
         let s_slash_commit = type_str(&mut session, &engine, "q ");
         assert!(s_slash_commit.mode == InputMode::Idle && !s_slash_commit.committed_history.is_empty());
         let s_mid = reset_and_type(&mut session, &engine, "jr;");
-        assert_eq!((s_mid.mode, s_mid.candidates[0].text.as_str()), (InputMode::DualTrack, "仅"));
+        assert_eq!((s_mid.mode, s_mid.committed_history.as_str()), (InputMode::Idle, "人；"));
     }
 
     #[test]
@@ -804,13 +815,13 @@ mod tests {
 
         let s_py = reset_and_type(&mut session, &engine, "`taotie");
         assert_eq!((s_py.mode, s_py.candidates[0].spans[0].kind, s_py.preedit_segments[0].display.as_str(), s_py.preedit_segments[0].style.as_str(), s_py.preedit_segments[0].badge.as_deref()), (InputMode::ReverseLookup, SpanKind::PinyinLookup, "`taotie", "py_lookup", Some("拼")));
-        let s_py_l2 = type_str(&mut session, &engine, ";");
-        assert_eq!((s_py_l2.candidates[0].spans[0].locked_rank, s_py_l2.preedit_segments[0].display.as_str(), s_py_l2.preedit_segments[0].badge.as_deref(), s_py_l2.raw_display.as_str()), (Some(2), "`taotie", Some("拼#2"), "`taotie;2"));
-        assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼#3"));
-        assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼#4"));
-        assert_eq!(type_str(&mut session, &engine, ";").preedit_segments[0].badge.as_deref(), Some("拼"));
         let s_dig = type_str(&mut session, &engine, "1");
         assert!(s_dig.mode == InputMode::Idle && !s_dig.committed_history.is_empty());
+
+        let s_py_semi = reset_and_type(&mut session, &engine, "`taotie;");
+        assert!(s_py_semi.mode == InputMode::Idle && s_py_semi.committed_history.ends_with('；'));
+        let s_empty_py_semi = reset_and_type(&mut session, &engine, "`;");
+        assert_eq!((s_empty_py_semi.mode, s_empty_py_semi.committed_history.as_str()), (InputMode::Idle, "；"));
 
         let s_mid = reset_and_type(&mut session, &engine, "ty`");
         assert_eq!((s_mid.mode, s_mid.committed_history.as_str()), (InputMode::Idle, "用`"));
@@ -891,7 +902,11 @@ mod tests {
         }).is_ok() {
             let s_cp = reset_and_type(&mut session, &engine, "mygh");
             assert_eq!((s_cp.candidates[0].text.as_str(), s_cp.candidates[0].spans[0].kind, s_cp.candidates[0].comment.as_deref()), ("https://github.com/tiger", SpanKind::CustomPhrase, Some("项目主页")));
-            for _ in 0..3 { reset_and_type(&mut session, &engine, "wfjr; "); }
+            for _ in 0..3 {
+                let s_wfjr = reset_and_type(&mut session, &engine, "wfjr");
+                let idx = s_wfjr.candidates.iter().position(|c| c.text == "写仅").unwrap() + 1;
+                session.handle_key(&engine, KeyAction::SelectCandidate { index: idx });
+            }
             let s_ctx = reset_and_type(&mut session, &engine, "wfjr");
             assert!(s_ctx.candidates.iter().find(|c| c.text == "写仅").unwrap().spans[1].user_delta > 0.0);
             assert_eq!(reset_and_type(&mut session, &engine, "jr").candidates[0].text, "人");
@@ -994,10 +1009,18 @@ mod tests {
         assert_eq!((engine.user_store_summary().habit_count, engine.user_store_summary().bigram_count), (0, 0));
 
         for _ in 0..5 {
-            assert_eq!(reset_and_type(&mut session, &engine, "wx; ").committed_history, "旺");
-            assert_eq!(reset_and_type(&mut session, &engine, "jx; ").committed_history, "您");
-            type_str(&mut session, &engine, "wxgd.wx; ");
-            reset_and_type(&mut session, &engine, "wxgd.jx; ");
+            let s_wx = reset_and_type(&mut session, &engine, "wx");
+            let idx_wx = s_wx.candidates.iter().position(|c| c.text == "旺").unwrap() + 1;
+            assert_eq!(session.handle_key(&engine, KeyAction::SelectCandidate { index: idx_wx }).committed_history, "旺");
+            let s_jx = reset_and_type(&mut session, &engine, "jx");
+            let idx_jx = s_jx.candidates.iter().position(|c| c.text == "您").unwrap() + 1;
+            assert_eq!(session.handle_key(&engine, KeyAction::SelectCandidate { index: idx_jx }).committed_history, "您");
+            let s_pwx = reset_and_type(&mut session, &engine, "wxgd.wx");
+            let idx_pwx = s_pwx.candidates.iter().position(|c| c.text == "旺").unwrap() + 1;
+            session.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pwx });
+            let s_pjx = reset_and_type(&mut session, &engine, "wxgd.jx");
+            let idx_pjx = s_pjx.candidates.iter().position(|c| c.text == "您").unwrap() + 1;
+            session.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pjx });
         }
         assert_eq!(engine.user_store_summary().habit_count, 0);
 
@@ -1159,7 +1182,7 @@ mod tests {
     fn test_p0_7_and_p1_5_paired_correction_rollback_per_span_undo_and_traditional_habits() {
         let yaml = "...\n写\t500000\twf\n泻\t50000\twf\n人\t2289348\tjr\n仅\t92355\tjr\n个\t1485568\tjg\n代\t249263\tjp\n码\t200000\tmn\n竹\t50000\tru\n诉\t50000\tst\n";
         let en_tsv = "rust\tRust\t-4.5\t1\n";
-        let lm_tsv = "U\t写\t-5.0\nU\t泻\t-6.5\nU\t人\t-4.7\nU\t仅\t-6.0\nU\t个\t-5.1\nU\t代\t-5.5\nU\t码\t-5.5\nU\t竹\t-7.0\nU\t诉\t-7.0\nB\t写人\t-2.0\nB\t写仅\t-2.4\nB\t写个\t-1.5\nB\t代码\t-1.0\nB\t仅写\t-2.0\nB\t仅泻\t-2.4\nW\t代码\t1.8\n";
+        let lm_tsv = "U\t写\t-5.0\nU\t泻\t-6.5\nU\t人\t-4.7\nU\t仅\t-6.0\nU\t个\t-5.1\nU\t代\t-5.5\nU\t码\t-5.5\nU\t竹\t-7.0\nU\t诉\t-7.0\nB\t写人\t-2.0\nB\t人写\t-1.8\nB\t写仅\t-2.4\nB\t写个\t-1.5\nB\t代码\t-1.0\nB\t仅写\t-2.0\nB\t仅泻\t-2.4\nW\t代码\t1.8\n";
 
         let engine = mk_engine(yaml, en_tsv, lm_tsv);
         let mut session = Session::new(DecodeConfig { enable_user_learning: true, habit_half_life_ticks: 20, ..DecodeConfig::default() });
@@ -1173,7 +1196,9 @@ mod tests {
         assert!(engine.store.paired_correction_delta_with_half_life_ticks("rust", "竹诉", 20) == 0.0 && engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", 20) == 0.0);
 
         engine.clear_user_habits(false, false).unwrap();
-        assert_eq!(reset_and_type(&mut session, &engine, "wfjr;wf; ").committed_history, "写仅泻");
+        let s_triple = reset_and_type(&mut session, &engine, "wfjrwf");
+        let triple_idx = s_triple.candidates.iter().position(|c| c.text == "写仅泻").unwrap() + 1;
+        assert_eq!(session.handle_key(&engine, KeyAction::SelectCandidate { index: triple_idx }).committed_history, "写仅泻");
         assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0 && engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20) > 0.0);
 
         session.handle_key(&engine, KeyAction::Backspace);
@@ -1511,7 +1536,7 @@ W\t物语\t2.0
         assert_eq!(g_eng.user_store_summary().personal_entity_count, 0);
         assert!(g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
 
-        // 1c. `entity_triggers_two_code` via real `Session::handle_key` (`parse_atoms` populates `locks` with `None`s):
+        // 1c. `entity_triggers_two_code` via real `Session::handle_key`:
         // 4-key 2-code `aabb` collides with a 4-key single char `单` (`Primary4`), so `two_sig.eligible == false`,
         // while `僻` is a low-rank derived 2-prefix (`aak`) that collides with high-freq `高` (`aa`).
         let coll_dict = "\
@@ -1533,12 +1558,12 @@ U\t蛋\t-7.5\t-0.3
         assert_eq!(type_str(&mut cs1, &c_eng, "aakbb").candidates[0].text, "僻蛋");
         cs1.handle_key(&c_eng, KeyAction::Space);
         assert!(c_eng.store.has_active_draft_phrase("aabb", "僻蛋"));
-        // Fresh session typing `aabb` exercises `locks.iter().all(Option::is_none)` -> `entity_triggers_two_code`!
+        // Fresh session typing `aabb` exercises `entity_triggers_two_code`!
         let mut cs2 = Session::new(DecodeConfig::default());
         assert_eq!(type_str(&mut cs2, &c_eng, "aabb").candidates[0].text, "僻蛋", "draft 2-char entity should trigger two_code_pass over 4-key single char");
 
         // 2. Real workspace dictionary/LM verification for `奇蛋物语` (isolated in-memory UserStore),
-        // including traditional output mode and real 2-key `;`-lock disambiguation.
+        // including traditional output mode and 3/4-code disambiguation.
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         if data_dir.join("core.tigerdict").is_file() {
             let mut real_eng = Engine::load_from_dir(&data_dir).unwrap();

@@ -109,7 +109,6 @@ pub struct SpanDebug {
     pub surface: String,
     pub kind: SpanKind,
     pub dict_rank: usize,
-    pub locked_rank: Option<usize>,
     pub is_frozen: bool,
     pub lm_score: f64,
     pub tier_delta: f64,

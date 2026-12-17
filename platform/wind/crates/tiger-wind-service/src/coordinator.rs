@@ -2647,16 +2647,13 @@ mod tests {
         let act3 = coord.handle_key_event_policed(&key_down(VK_O));
         assert!(matches!(act3, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao"));
 
-        // Syllable separator `'` and `;` rank lock keep raw ASCII composition without WYSIWYG.
+        // Syllable separator `'` keeps raw ASCII composition without WYSIWYG.
         let act_sep = coord.handle_key_event_policed(&key_down(keymap::VK_QUOTE));
         assert!(matches!(act_sep, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'"));
         let _ = coord.handle_key_event_policed(&key_down(VK_T));
         let _ = coord.handle_key_event_policed(&key_down(VK_I));
         let act_tie = coord.handle_key_event_policed(&key_down(VK_E));
         assert!(matches!(act_tie, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'tie"));
-
-        let act_lock = coord.handle_key_event_policed(&key_down(keymap::VK_SEMICOLON));
-        assert!(matches!(act_lock, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "`tao'tie"));
 
         let mut last_preedit = String::new();
         let mut last_top1 = String::new();
@@ -2683,6 +2680,10 @@ mod tests {
             "expected CJK reverse-lookup candidate for `tao'tie`, got {:?}",
             last_top1
         );
+
+        // `;` in reverse lookup commits `#1` candidate and appends `；`.
+        let act_semi = coord.handle_key_event_policed(&key_down(keymap::VK_SEMICOLON));
+        assert!(matches!(act_semi, BridgeKeyAction::InsertText { ref text, .. } if text.ends_with('；')));
     }
 
     #[test]

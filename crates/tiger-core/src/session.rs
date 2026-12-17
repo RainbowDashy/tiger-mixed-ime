@@ -38,7 +38,6 @@ static SKIP_NEURAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[inline] fn skip_neural_token() -> NeuralCancelToken<'static> { NeuralCancelToken::new(&SKIP_NEURAL_SEQ, 0) }
 #[inline] fn is_composing_mode(mode: InputMode) -> bool { !matches!(mode, InputMode::Idle | InputMode::QuickSymbol) }
-#[inline] fn next_rank_lock(cur: Option<usize>) -> Option<usize> { match cur { None => Some(2), Some(2) => Some(3), Some(3) => Some(4), _ => None } }
 
 #[inline]
 fn extend_undo(dst: &mut CommitUndoOps, src: &mut CommitUndoOps) {
@@ -101,9 +100,9 @@ fn extract_canonical_2code(spans: &[SpanDebug]) -> Option<(String, String, bool)
 enum InputAtom {
     CapStart(char), CapAppend(char), CloseCapQuote,
     OpenVerbatimQuote, CloseVerbatimQuote, VerbatimChar(char),
-    DualChar(char), Semicolon { split_cap_at: Option<usize> },
+    DualChar(char),
     TailIdent { tail_len: usize, ch: char }, IdentChar(char),
-    OpenPinyinBacktick, PinyinChar(char), PinyinSemicolon,
+    OpenPinyinBacktick, PinyinChar(char),
     QuickSymStart(char), QuickSymChar(char),
 }
 
@@ -251,7 +250,6 @@ pub struct Session {
     cached_mode: InputMode,
     cached_cand_count: usize,
     cached_top_last_span: Option<(SpanKind, usize)>,
-    cached_last_eng_cap_len: Option<usize>,
     cached_trailing_cap: Option<TrailingCapSummary>,
     cached_stage1_cand_count: usize,
     cached_stage1_top_last_span: Option<(SpanKind, usize)>,
@@ -273,7 +271,7 @@ impl Session {
             decode_cache: IncrementalDecodeCache::new(), refined_exact_cache: None, last_committed: None,
             last_event_note: "Session initialized (Idle)".to_string(), last_decode_us: 0,
             cached_mode: InputMode::Idle, cached_cand_count: 0, cached_top_last_span: None,
-            cached_last_eng_cap_len: None, cached_trailing_cap: None, cached_stage1_cand_count: 0,
+            cached_trailing_cap: None, cached_stage1_cand_count: 0,
             cached_stage1_top_last_span: None, page_index: 0, punct: SmartPunctuator::new(),
             last_commit: None, pending_retype: None, last_stage1_candidates: Vec::new(),
             last_step_telemetry: DecodeStepTelemetry::default(), revision: 0,
@@ -327,8 +325,8 @@ impl Session {
 
     /// O(1) read-only probe (`< 0.5 us`) deciding whether `action` requires a full decode of the
     /// unchanged current preedit buffer (e.g. `Space`, paging, candidate selection, or committing
-    /// punctuation). Returns `false` when idle, in `QuickSymbol`, or when the action edits/appends
-    /// to preedit (`v1.2`, `rust2`, letters, `;`, `'`, `Backspace`, `Escape`, `Enter`).
+    /// punctuation including `;`). Returns `false` when idle, in `QuickSymbol`, or when the action
+    /// edits/appends to preedit (`v1.2`, `rust2`, letters, `'`, `Backspace`, `Escape`, `Enter`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn action_needs_unchanged_full_decode(&self, action: &KeyAction, client_saw_stage1_only: bool) -> bool {
         if self.atoms.is_empty() || self.cached_mode == InputMode::QuickSymbol {
@@ -355,7 +353,7 @@ impl Session {
                         let py_empty = matches!(self.atoms.last(), Some(InputAtom::OpenPinyinBacktick));
                         if ch == '`' && py_empty {
                             self.atoms.len() > 1
-                        } else if ch == '\'' || ch == ';' || ch.is_ascii_lowercase() {
+                        } else if ch == '\'' || ch.is_ascii_lowercase() {
                             false
                         } else if ch.is_ascii_digit() {
                             let d = (ch as u8 - b'0') as usize;
@@ -369,14 +367,14 @@ impl Session {
                         }
                     }
                     InputMode::CapSpan => {
-                        if ch == '\'' || ch == ';' {
+                        if ch == '\'' {
                             false
                         } else {
                             !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
                         }
                     }
                     InputMode::DualTrack | InputMode::Idle => {
-                        if ch == '\'' || ch == ';' || ch.is_ascii_alphabetic() {
+                        if ch == '\'' || ch.is_ascii_alphabetic() {
                             return false;
                         }
                         let ends_with_ident = matches!(
@@ -591,16 +589,15 @@ impl Session {
 
     pub fn handle_sequence_fast(&mut self, engine: &Engine, seq: &str) -> SessionSnapshot {
         let mode_blocking = !self.atoms.is_empty() && matches!(self.cached_mode, InputMode::QuickSymbol | InputMode::ReverseLookup);
-        let starts_idle_semi = self.atoms.is_empty() && seq.starts_with(';');
-        let (mut saw_upper, mut saw_lower_after_upper, mut second_upper, mut has_q_or_s) = (false, false, false, false);
+        let (mut saw_upper, mut saw_lower_after_upper, mut second_upper, mut has_quote) = (false, false, false, false);
         for ch in seq.chars() {
-            if ch == '\'' || ch == ';' { has_q_or_s = true; }
+            if ch == '\'' { has_quote = true; }
             else if ch.is_ascii_uppercase() { second_upper |= saw_lower_after_upper; saw_upper = true; }
             else if ch.is_ascii_lowercase() && saw_upper { saw_lower_after_upper = true; }
         }
-        let simple = !seq.is_empty() && !mode_blocking && !starts_idle_semi
-            && !(saw_upper && (has_q_or_s || second_upper)) && !seq.contains("''")
-            && seq.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == ';');
+        let simple = !seq.is_empty() && !mode_blocking
+            && !(saw_upper && (has_quote || second_upper)) && !seq.contains("''")
+            && seq.chars().all(|c| c.is_ascii_alphabetic() || c == '\'');
         if !simple {
             let mut snap = self.snapshot(engine);
             for ch in seq.chars() {
@@ -622,19 +619,6 @@ impl Session {
             } else if ch == '\'' {
                 if in_cap { self.atoms.push(InputAtom::CloseCapQuote); in_cap = false; }
                 else { self.atoms.push(InputAtom::OpenVerbatimQuote); in_verbatim = true; }
-            } else if ch == ';' {
-                in_cap = false;
-                if let Some(LatticeSegment::Dual { keys, locks }) = parse_atoms(&self.atoms).segments.last() {
-                    if !keys.is_empty() {
-                        if locks.last().copied().flatten() == Some(4) {
-                            for _ in 0..3 {
-                                if matches!(self.atoms.last(), Some(InputAtom::Semicolon { .. })) { self.atoms.pop(); }
-                            }
-                        } else {
-                            self.atoms.push(InputAtom::Semicolon { split_cap_at: None });
-                        }
-                    }
-                }
             } else if ch.is_ascii_uppercase() {
                 self.atoms.push(if in_cap { InputAtom::CapAppend(ch) } else { InputAtom::CapStart(ch) });
                 in_cap = true;
@@ -812,9 +796,6 @@ impl Session {
         decoded.telemetry = DecodeStepTelemetry::default();
         let mode = resolve_effective_mode(&parsed, &decoded);
         self.cached_top_last_span = decoded.candidates.first().and_then(|c| c.spans.last()).map(|sp| (sp.kind, sp.raw_code.chars().count()));
-        self.cached_last_eng_cap_len = decoded.candidates.first().and_then(|c| {
-            c.spans.iter().rev().find(|sp| sp.kind == SpanKind::EngCap).map(|sp| sp.raw_code.chars().count())
-        });
         self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
 
         let (page_index, total_pages, page_candidates) = match stage1_policy {
@@ -1078,7 +1059,12 @@ impl Session {
             let custom = engine.store.list_custom_phrases();
             let syms = engine.companion.lookup_symbols(";", &custom, 9);
             self.clear_preedit_buffers_with_cache(full_cache.as_deref_mut());
-            let out = syms.first().map_or_else(|| self.map_semicolon_punct(), |s| s.surface.clone());
+            let raw_out = syms.first().map_or_else(|| self.map_semicolon_punct(), |s| s.surface.clone());
+            let out = if self.config.enable_post_filters && self.config.traditional_output {
+                crate::filter::simplified_to_traditional(&raw_out)
+            } else {
+                raw_out
+            };
             let chunk = self.commit_untracked_literal(&out, true);
             return self.finish_recompute(engine, live_entities, None, false, format!("Space: committed symbol \"{chunk}\""), full_cache);
         }
@@ -1272,9 +1258,9 @@ impl Session {
         }
 
         if cur_mode == InputMode::ReverseLookup {
-            let (py_empty, py_lock) = match parsed.segments.last() {
-                Some(LatticeSegment::Pinyin { raw, locked_rank, .. }) => (raw.is_empty(), *locked_rank),
-                _ => (true, None),
+            let py_empty = match parsed.segments.last() {
+                Some(LatticeSegment::Pinyin { raw, .. }) => raw.is_empty(),
+                _ => true,
             };
             if ch == '`' && py_empty {
                 self.atoms.pop();
@@ -1290,18 +1276,6 @@ impl Session {
                     "ReverseLookup: appended syllable separator '\''"
                 } else {
                     "ReverseLookup: ignored duplicate syllable separator"
-                };
-                return self.finish_recompute(engine, live_entities, cancel_token, false, note, full_cache);
-            }
-            if ch == ';' {
-                let note = if py_empty {
-                    "ReverseLookup: type pinyin letters before ';'".to_string()
-                } else if let Some(next_r) = next_rank_lock(py_lock) {
-                    self.atoms.push(InputAtom::PinyinSemicolon);
-                    format!("ReverseLookup ';': pinned homophone rank lock to #{next_r}")
-                } else {
-                    for _ in 0..3 { if matches!(self.atoms.last(), Some(InputAtom::PinyinSemicolon)) { self.atoms.pop(); } }
-                    "ReverseLookup ';': cycled rank lock back to unlocked".to_string()
                 };
                 return self.finish_recompute(engine, live_entities, cancel_token, false, note, full_cache);
             }
@@ -1399,32 +1373,8 @@ impl Session {
             };
         }
 
-        if ch == ';' {
-            if self.atoms.is_empty() {
-                return self.push_and_recompute(InputAtom::QuickSymStart(';'), engine, live_entities, cancel_token, false, "Entered ';' QuickSymbol mode", full_cache);
-            }
-            if let Some(LatticeSegment::Dual { keys, locks }) = parsed.segments.last() {
-                if !keys.is_empty() {
-                    let cur_lock = locks.last().copied().flatten();
-                    let note = if let Some(next_r) = next_rank_lock(cur_lock) {
-                        self.atoms.push(InputAtom::Semicolon { split_cap_at: None });
-                        format!("Semicolon: pinned mid-sentence rank lock to #{next_r}")
-                    } else {
-                        for _ in 0..3 { if matches!(self.atoms.last(), Some(InputAtom::Semicolon { .. })) { self.atoms.pop(); } }
-                        "Semicolon: cycled rank lock back to unlocked".to_string()
-                    };
-                    return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache);
-                }
-            }
-            if let Some(LatticeSegment::Cap { raw, explicit_close: false }) = parsed.segments.last() {
-                if cur_mode == InputMode::DualTrack {
-                    let cap_span_len = self.cached_last_eng_cap_len.unwrap_or(1);
-                    if cap_span_len < raw.chars().count() {
-                        return self.push_and_recompute(InputAtom::Semicolon { split_cap_at: Some(cap_span_len) }, engine, live_entities, cancel_token, defer_neural_on_preedit, "Semicolon: pinned mid-sentence rank lock to #2", full_cache);
-                    }
-                }
-            }
-            return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, "Semicolon: no active Tiger span boundary to lock", full_cache);
+        if self.atoms.is_empty() && ch == ';' {
+            return self.push_and_recompute(InputAtom::QuickSymStart(';'), engine, live_entities, cancel_token, false, "Entered ';' QuickSymbol mode", full_cache);
         }
 
         if self.atoms.is_empty() && ch == '/' {
@@ -1627,7 +1577,7 @@ impl Session {
                     None
                 };
 
-                let is_active_override = differs_from_top1 || (sp.locked_rank.is_some() && running_prev_cjk.is_some()) || differs_from_retype;
+                let is_active_override = differs_from_top1 || differs_from_retype;
                 let is_modality_or_case_override = (differs_from_top1
                     && top1_intervals.iter().filter(|&&(ts, te, _)| ts < raw_end && te > raw_start).any(|&(_, _, tsp)| crosses_modality_or_case(sp.kind, &sp.surface, tsp.kind, &tsp.surface)))
                     || (differs_from_retype
@@ -1646,7 +1596,7 @@ impl Session {
                     span_to_slice_idx[span_idx],
                     CommitSpanRecord {
                         prev_char: running_prev_cjk, raw_code: sp.raw_code.clone(), surface: sp.surface.clone(),
-                        was_semicolon_locked: sp.locked_rank.is_some(), beaten_top1_surface, is_active_override,
+                        beaten_top1_surface, is_active_override,
                         is_modality_or_case_override, is_standalone_single_cjk, margin_jump_nats: None,
                     },
                     jump_tag,
@@ -1902,38 +1852,16 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                 mode = InputMode::VerbatimSpan;
             }
             InputAtom::DualChar(c) => {
-                if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() { keys.push(c); locks.push(None); }
-                else { segments.push(LatticeSegment::Dual { keys: c.to_string(), locks: vec![None, None] }); }
-                mode = InputMode::DualTrack;
-            }
-            InputAtom::Semicolon { split_cap_at } => {
-                if let Some(split_idx) = split_cap_at {
-                    if let Some(LatticeSegment::Cap { raw, explicit_close }) = segments.last_mut() {
-                        let chars: Vec<char> = raw.chars().collect();
-                        if split_idx < chars.len() {
-                            *raw = chars[..split_idx].iter().collect();
-                            *explicit_close = true;
-                            let dual_part: String = chars[split_idx..].iter().collect();
-                            let mut locks = vec![None; dual_part.len() + 1];
-                            locks[dual_part.len()] = Some(2);
-                            segments.push(LatticeSegment::Dual { keys: dual_part, locks });
-                        }
-                    }
-                } else if let Some(LatticeSegment::Dual { keys, locks }) = segments.last_mut() {
-                    if !keys.is_empty() {
-                        let pos = keys.len();
-                        locks[pos] = next_rank_lock(locks[pos]);
-                    }
-                }
+                if let Some(LatticeSegment::Dual { keys }) = segments.last_mut() { keys.push(c); }
+                else { segments.push(LatticeSegment::Dual { keys: c.to_string() }); }
                 mode = InputMode::DualTrack;
             }
             InputAtom::TailIdent { tail_len, ch } => {
                 match segments.last_mut() {
-                    Some(LatticeSegment::Dual { keys, locks }) if tail_len > 0 => {
+                    Some(LatticeSegment::Dual { keys }) if tail_len > 0 => {
                         let split_at = keys.len() - tail_len.min(keys.len());
                         let mut ident = keys[split_at..].to_string();
                         keys.truncate(split_at);
-                        locks.truncate(split_at + 1);
                         if keys.is_empty() { segments.pop(); }
                         ident.push(ch);
                         segments.push(LatticeSegment::Ident { raw: ident });
@@ -1958,18 +1886,12 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                 mode = InputMode::DualTrack;
             }
             InputAtom::OpenPinyinBacktick => {
-                segments.push(LatticeSegment::Pinyin { raw: String::new(), is_open: true, locked_rank: None });
+                segments.push(LatticeSegment::Pinyin { raw: String::new(), is_open: true });
                 mode = InputMode::ReverseLookup;
             }
             InputAtom::PinyinChar(c) => {
-                if let Some(LatticeSegment::Pinyin { raw, locked_rank, .. }) = segments.last_mut() { raw.push(c); *locked_rank = None; }
-                else { segments.push(LatticeSegment::Pinyin { raw: c.to_string(), is_open: true, locked_rank: None }); }
-                mode = InputMode::ReverseLookup;
-            }
-            InputAtom::PinyinSemicolon => {
-                if let Some(LatticeSegment::Pinyin { raw, locked_rank, .. }) = segments.last_mut() {
-                    if !raw.is_empty() { *locked_rank = next_rank_lock(*locked_rank); }
-                }
+                if let Some(LatticeSegment::Pinyin { raw, .. }) = segments.last_mut() { raw.push(c); }
+                else { segments.push(LatticeSegment::Pinyin { raw: c.to_string(), is_open: true }); }
                 mode = InputMode::ReverseLookup;
             }
             InputAtom::QuickSymStart(c) => {
@@ -2002,17 +1924,13 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
                 if *explicit_close { raw_display.push('\''); }
                 literal_ascii.push_str(raw);
             }
-            LatticeSegment::Dual { keys, locks } => {
-                for (i, ch) in keys.chars().enumerate() {
-                    raw_display.push(ch);
-                    literal_ascii.push(ch);
-                    if let Some(Some(r)) = locks.get(i + 1) { raw_display.push(';'); raw_display.push_str(&r.to_string()); }
-                }
+            LatticeSegment::Dual { keys } => {
+                raw_display.push_str(keys);
+                literal_ascii.push_str(keys);
             }
-            LatticeSegment::Pinyin { raw, locked_rank, .. } => {
+            LatticeSegment::Pinyin { raw, .. } => {
                 raw_display.push('`');
                 raw_display.push_str(raw);
-                if let Some(r) = locked_rank { raw_display.push(';'); raw_display.push_str(&r.to_string()); }
                 literal_ascii.push_str(raw);
             }
             LatticeSegment::Symbol { trigger } => {
@@ -2050,12 +1968,8 @@ fn atom_key_count(atom: InputAtom) -> usize {
 }
 
 #[inline]
-fn is_closing_or_lock_atom(atom: InputAtom) -> bool {
-    matches!(
-        atom,
-        InputAtom::CloseCapQuote | InputAtom::CloseVerbatimQuote | InputAtom::Semicolon { .. }
-        | InputAtom::PinyinSemicolon
-    )
+fn is_closing_atom(atom: InputAtom) -> bool {
+    matches!(atom, InputAtom::CloseCapQuote | InputAtom::CloseVerbatimQuote)
 }
 
 fn drop_leading_key_atoms(atoms: &mut Vec<InputAtom>, keys_to_drop: usize) {
@@ -2065,14 +1979,12 @@ fn drop_leading_key_atoms(atoms: &mut Vec<InputAtom>, keys_to_drop: usize) {
         dropped_keys += atom_key_count(atoms[cut]);
         cut += 1;
     }
-    while cut < atoms.len() && is_closing_or_lock_atom(atoms[cut]) { cut += 1; }
+    while cut < atoms.len() && is_closing_atom(atoms[cut]) { cut += 1; }
     atoms.drain(0..cut);
 
-    let mut converted_cap_lower = false;
     for atom in atoms.iter_mut() {
         match *atom {
-            InputAtom::CapAppend(c) if c.is_ascii_lowercase() => { *atom = InputAtom::DualChar(c); converted_cap_lower = true; }
-            InputAtom::Semicolon { ref mut split_cap_at } if converted_cap_lower && split_cap_at.is_some() => { *split_cap_at = None; break; }
+            InputAtom::CapAppend(c) if c.is_ascii_lowercase() => { *atom = InputAtom::DualChar(c); }
             InputAtom::CapAppend(c) if c.is_ascii_uppercase() => { *atom = InputAtom::CapStart(c); break; }
             _ => break,
         }
@@ -2388,12 +2300,12 @@ mod tests {
         };
         let mut session = Session::new(cfg);
         // Explicitly reinforce "写仅" on "wfjr" so "仅" dominates "jr" via user habit.
-        feed_chars(&mut session, &engine, "wfjr; ");
-        for _ in 0..3 {
-            feed_chars(&mut session, &engine, "wfjr");
-            session.handle_key(&engine, KeyAction::SelectCandidate { index: 1 });
+        for _ in 0..4 {
+            let snap = feed_chars(&mut session, &engine, "wfjr");
+            let idx = snap.candidates.iter().position(|c| c.text == "写仅").unwrap() + 1;
+            session.handle_key(&engine, KeyAction::SelectCandidate { index: idx });
+            session.reset(true, &engine);
         }
-        session.reset(true, &engine);
 
         let generation = AtomicU64::new(1);
         let token = NeuralCancelToken::new(&generation, 1);
@@ -2406,8 +2318,9 @@ mod tests {
         // 1. Capture PendingNeuralInput BEFORE forget_user_habit / custom phrase mutation, decode pre-forget, then mutate store_revision.
         let pending_store = session.capture_pending_neural_input(&engine).unwrap();
         let output_store = pending_store.decode(&engine, None, token, &mut cache).unwrap();
+        assert_eq!(output_store.decoded.candidates[0].text, "写仅写", "habit-reinforced pre-forget decode should pick 写仅写");
         assert!(!output_store.decoded.updated_frozen.is_empty(), "stage-2 output would have frozen pre-forget prefix");
-        engine.forget_user_habit("仅").unwrap();
+        assert!(engine.forget_user_habit("仅").unwrap() > 0, "expected habit rows for 仅 to be forgotten");
         engine.upsert_custom_phrase(UpsertPhraseRequest {
             id: None, code: "zz".into(), content: "测试".into(), comment: String::new(), sort_order: 1, enabled: true,
         }).unwrap();
@@ -2445,7 +2358,12 @@ mod tests {
 
         let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
         let seq = AtomicU64::new(99);
-        for (act, expected) in [(KeyAction::Space, "仅"), (KeyAction::Char { ch: '.' }, "仅。"), (KeyAction::SelectCandidate { index: 1 }, "仅")] {
+        for (act, expected) in [
+            (KeyAction::Space, "仅"),
+            (KeyAction::Char { ch: '.' }, "仅。"),
+            (KeyAction::Char { ch: ';' }, "仅；"),
+            (KeyAction::SelectCandidate { index: 1 }, "仅"),
+        ] {
             let mut s = Session::new(cfg.clone());
             s.process_key_with_options(&engine, KeyAction::Char { ch: 'j' }, false, None, None, true);
             s.process_key_with_options(&engine, KeyAction::Char { ch: 'r' }, false, None, None, true);
@@ -2493,7 +2411,7 @@ mod tests {
     }
 
     #[test]
-    fn test_r2_p1_2_closed_cap_verbatim_digit_select_and_githubwf_semi_lock() {
+    fn test_r2_p1_2_closed_cap_verbatim_digit_select_and_githubwf_partial_commit() {
         let engine = Engine::from_parts("...\n写\t500000\twf\n些\t100000\twf\n个\t500000\tjg\n", "github\tGitHub\t-5.0\t1\n", "").unwrap();
         let after_digit = feed_chars(&mut Session::new(DecodeConfig::default()), &engine, "wfjgGitHub'1");
         assert!(after_digit.committed.as_deref() == Some("写个 GitHub") && after_digit.raw_display.is_empty());
@@ -2501,11 +2419,16 @@ mod tests {
         assert!(after_verb.committed.as_deref() == Some("写个 go") && after_verb.raw_display.is_empty());
 
         let mut s3 = Session::new(DecodeConfig { page_size: 16, ..DecodeConfig::default() });
-        let snap = feed_chars(&mut s3, &engine, "GitHubwf;jg");
-        assert_eq!(snap.candidates[0].text, "GitHub 些个");
+        let snap = feed_chars(&mut s3, &engine, "GitHubwfjg");
+        assert_eq!(snap.candidates[0].text, "GitHub 写个");
         let gh_idx = snap.candidates.iter().position(|c| c.text == "GitHub" && c.consumed_keys == 6).unwrap() + 1;
         let after_partial = s3.handle_key(&engine, KeyAction::SelectCandidate { index: gh_idx });
-        assert_eq!((after_partial.committed.as_deref(), after_partial.candidates[0].text.as_str()), (Some("GitHub"), "些个"));
+        assert_eq!((after_partial.committed.as_deref(), after_partial.candidates[0].text.as_str()), (Some("GitHub"), "写个"));
+
+        // Mid-sentence `;` after CapSpan+Dual commits `#1` + `；`, then continues into fresh preedit.
+        let mut s4 = Session::new(DecodeConfig::default());
+        let after_semi = feed_chars(&mut s4, &engine, "GitHubwf;jg");
+        assert_eq!((after_semi.committed_history.as_str(), after_semi.candidates[0].text.as_str()), ("GitHub 写；", "个"));
     }
 
     #[test]
@@ -2593,7 +2516,10 @@ mod tests {
         for seq in ["GitHubwbsg'foo'", "GitHubwfMyClass", "GitHubwf;jg"] {
             let (_, snap_key) = type_seq(seq);
             let snap_fast = Session::new(DecodeConfig::default()).handle_sequence_fast(&engine, seq);
-            assert_eq!((&snap_fast.candidates[0].text, &snap_fast.raw_display, snap_fast.mode), (&snap_key.candidates[0].text, &snap_key.raw_display, snap_key.mode));
+            assert_eq!(
+                (&snap_fast.candidates[0].text, &snap_fast.raw_display, snap_fast.mode, &snap_fast.committed_history),
+                (&snap_key.candidates[0].text, &snap_key.raw_display, snap_key.mode, &snap_key.committed_history),
+            );
         }
     }
 
@@ -2617,19 +2543,28 @@ mod tests {
         let engine = mini_engine();
         let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
         let mut session = Session::new(cfg.clone());
-        let committed = feed_chars(&mut session, &engine, "wfjr;.");
-        assert_eq!((committed.committed.as_deref(), committed.committed_history.as_str()), (Some("写仅。"), "写仅。"));
-        let habit_after_commit = engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", cfg.habit_half_life_ticks);
-        assert!(habit_after_commit > 0.0);
+        feed_chars(&mut session, &engine, "wfrust");
+        let c0 = session.handle_key(&engine, KeyAction::Space);
+        assert_eq!(c0.committed_history, "写 rust");
+        for _ in 0..5 { session.handle_key(&engine, KeyAction::Backspace); }
+        assert_eq!(session.snapshot(&engine).committed_history, "写");
+
+        let committed = feed_chars(&mut session, &engine, "Rust;");
+        assert_eq!((committed.committed.as_deref(), committed.committed_history.as_str()), (Some(" Rust；"), "写 Rust；"));
+        let habit_after_commit = engine.store.query_span_delta_with_half_life_ticks(Some('写'), "Rust", "Rust", cfg.habit_half_life_ticks);
+        let pair_after_commit = engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", cfg.habit_half_life_ticks);
+        assert!(habit_after_commit > 0.0 && pair_after_commit > 0.0);
 
         let bs_punct = session.handle_key(&engine, KeyAction::Backspace);
-        assert_eq!(bs_punct.committed_history, "写仅");
-        let habit_after_punct_bs = engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", cfg.habit_half_life_ticks);
-        assert!((habit_after_punct_bs - habit_after_commit).abs() < 1e-9 && habit_after_punct_bs > 0.0);
+        assert_eq!(bs_punct.committed_history, "写 Rust");
+        let habit_after_punct_bs = engine.store.query_span_delta_with_half_life_ticks(Some('写'), "Rust", "Rust", cfg.habit_half_life_ticks);
+        let pair_after_punct_bs = engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", cfg.habit_half_life_ticks);
+        assert!((habit_after_punct_bs - habit_after_commit).abs() < 1e-9 && (pair_after_punct_bs - pair_after_commit).abs() < 1e-9);
 
         let bs_span = session.handle_key(&engine, KeyAction::Backspace);
-        assert_eq!(bs_span.committed_history, "写");
-        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", cfg.habit_half_life_ticks).abs() < 1e-9);
+        assert_eq!(bs_span.committed_history, "写 Rus");
+        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "Rust", "Rust", cfg.habit_half_life_ticks).abs() < 1e-9);
+        assert!(engine.store.paired_correction_delta_with_half_life_ticks("rust", "Rust", cfg.habit_half_life_ticks).abs() < 1e-9);
     }
 
     #[test]
@@ -2770,8 +2705,8 @@ mod tests {
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '.' }, false));
         session.reset(true, &engine);
 
-        // 3. DualTrack Chinese ("wfjr"): Space, paging, SelectCandidate(1..), valid digit, and '.' -> true;
-        //    letters, ';', '\'', Backspace, Escape, Enter, SelectCandidate(0), out-of-range digit -> false.
+        // 3. DualTrack Chinese ("wfjr"): Space, paging, SelectCandidate(1..), valid digit, '.', ',', and ';' -> true;
+        //    letters, '\'', Backspace, Escape, Enter, SelectCandidate(0), out-of-range digit -> false.
         let snap_zh = feed_chars(&mut session, &engine, "wfjr");
         assert!(snap_zh.candidates.len() >= 2);
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Space, false));
@@ -2787,9 +2722,9 @@ mod tests {
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '9' }, false));
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '.' }, false));
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ',' }, false));
+        assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: 'a' }, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: 'A' }, false));
-        assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '\'' }, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Backspace, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Escape, false));
@@ -2824,27 +2759,37 @@ mod tests {
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Space, false));
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ',' }, false));
 
-        // 6. CapSpan ("Rust"): alphanumeric / '_' / '-' / '.' / '\'' / ';' -> false; ',' / Space -> true.
+        // 6. CapSpan ("Rust"): alphanumeric / '_' / '-' / '.' / '\'' -> false; ',' / ';' / Space -> true.
         session.reset(true, &engine);
         feed_chars(&mut session, &engine, "Rust");
         assert_eq!(session.cached_mode, InputMode::CapSpan);
-        for c in ['2', 'a', '_', '-', '.', '\'', ';'] {
+        for c in ['2', 'a', '_', '-', '.', '\''] {
             assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: c }, false), "CapSpan+{c}");
         }
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ',' }, false));
+        assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Space, false));
 
-        // 7. VerbatimSpan: inside `'go` -> false; empty `wf''` with smart_punctuation -> true; bare `''` -> false.
+        // 7. VerbatimSpan: inside `'go` -> false (including ';'); empty `wf''` with smart_punctuation -> true; bare `''` -> false.
         session.reset(true, &engine);
         feed_chars(&mut session, &engine, "'");
         assert_eq!(session.cached_mode, InputMode::VerbatimSpan);
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '\'' }, false));
         feed_chars(&mut session, &engine, "go");
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '.' }, false));
+        assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '\'' }, false));
         session.reset(true, &engine);
         feed_chars(&mut session, &engine, "wf'");
         assert_eq!(session.cached_mode, InputMode::VerbatimSpan);
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: '\'' }, false));
+
+        // 8. ReverseLookup: bare '`' + ';' -> false; non-empty '`a' + ';' -> true.
+        session.reset(true, &engine);
+        feed_chars(&mut session, &engine, "`");
+        assert_eq!(session.cached_mode, InputMode::ReverseLookup);
+        assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
+        feed_chars(&mut session, &engine, "a");
+        assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
     }
 }

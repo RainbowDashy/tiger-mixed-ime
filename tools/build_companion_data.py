@@ -175,7 +175,7 @@ def main() -> None:
                 surf, trig = (p.strip() for p in s.split("\t")[:2])
                 if trig == ";":
                     add_sym(";;", surf, "双击分号快符", 1)
-                    add_sym(";", surf, "分号快符 (空格直出)", 1)
+                    add_sym(";", "；", "分号快符 (空格直出)", 1)
                 elif trig.startswith((";", "/")):
                     add_sym(trig, surf, f"虎码快符 {trig}", order)
                     order += 1

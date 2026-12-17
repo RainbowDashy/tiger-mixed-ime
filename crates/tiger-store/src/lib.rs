@@ -92,7 +92,6 @@ pub struct CommitSpanRecord {
     pub prev_char: Option<char>,
     pub raw_code: String,
     pub surface: String,
-    pub was_semicolon_locked: bool,
     pub beaten_top1_surface: Option<String>,
     pub is_active_override: bool,
     pub is_modality_or_case_override: bool,
@@ -267,11 +266,7 @@ fn plan_commit_ops(spans: &[CommitSpanRecord]) -> PlannedCommit {
         if sp.is_standalone_single_cjk && !sp.is_modality_or_case_override { continue; }
         let jump = sp.margin_jump_nats.filter(|g| g.is_finite() && *g > 0.0).map_or(0.0, |g| g.clamp(0.8, 5.5));
 
-        if sp.was_semicolon_locked {
-            if let Some(ch) = sp.prev_char {
-                push_h(&sp.raw_code, Some(ch), &sp.surface, 1, 1, 0, (1.35 + jump).min(MAX_SPAN_DELTA));
-            }
-        } else if sp.is_modality_or_case_override {
+        if sp.is_modality_or_case_override {
             if let Some(ch) = sp.prev_char {
                 push_h(&sp.raw_code, Some(ch), &sp.surface, 1, 1, 0, (1.25 + jump).min(MAX_SPAN_DELTA));
             }
@@ -1690,21 +1685,21 @@ mod tests {
         fn drop(&mut self) { if let Some(dir) = self.0.parent() { let _ = fs::remove_dir_all(dir); } }
     }
 
-    fn cspan(prev: Option<char>, code: &str, surf: &str, locked: bool, beaten: Option<&str>) -> CommitSpanRecord {
+    fn cspan(prev: Option<char>, code: &str, surf: &str, beaten: Option<&str>) -> CommitSpanRecord {
         CommitSpanRecord {
-            prev_char: prev, raw_code: code.to_string(), surface: surf.to_string(), was_semicolon_locked: locked,
+            prev_char: prev, raw_code: code.to_string(), surface: surf.to_string(),
             beaten_top1_surface: beaten.map(str::to_string), is_active_override: true,
             is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: None,
         }
     }
     fn cspan_mod(prev: Option<char>, code: &str, surf: &str, beaten: Option<&str>) -> CommitSpanRecord {
-        CommitSpanRecord { is_modality_or_case_override: true, ..cspan(prev, code, surf, false, beaten) }
+        CommitSpanRecord { is_modality_or_case_override: true, ..cspan(prev, code, surf, beaten) }
     }
-    fn cspan_jump(prev: Option<char>, code: &str, surf: &str, locked: bool, beaten: Option<&str>, jump: f64) -> CommitSpanRecord {
-        CommitSpanRecord { margin_jump_nats: Some(jump), ..cspan(prev, code, surf, locked, beaten) }
+    fn cspan_jump(prev: Option<char>, code: &str, surf: &str, beaten: Option<&str>, jump: f64) -> CommitSpanRecord {
+        CommitSpanRecord { margin_jump_nats: Some(jump), ..cspan(prev, code, surf, beaten) }
     }
     fn cspan_passive(prev: Option<char>, code: &str, surf: &str) -> CommitSpanRecord {
-        CommitSpanRecord { is_active_override: false, ..cspan(prev, code, surf, false, None) }
+        CommitSpanRecord { is_active_override: false, ..cspan(prev, code, surf, None) }
     }
     struct ClockResetGuard;
     impl Drop for ClockResetGuard {
@@ -1782,7 +1777,7 @@ mod tests {
             assert_eq!((inline.len(), inline[0].content.as_str()), (1, "虎码二三四码混输"));
             assert!(store.match_inline_phrases("/gh").is_empty());
 
-            store.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞");
+            store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
             for p in phrases { store.delete_phrase(p.id).unwrap(); }
             assert!(store.list_custom_phrases().is_empty());
         }
@@ -1794,14 +1789,14 @@ mod tests {
     }
 
     #[test]
-    fn semicolon_lock_candidate_selection_passive_cap_and_backspace_penalty() {
+    fn candidate_selection_passive_cap_and_backspace_penalty() {
         let store = UserStore::open_in_memory().unwrap();
         assert!((compute_entry_delta(1, 1, 0) - 1.4556).abs() < 0.01);
 
         for _ in 0..40 { store.record_commit(&[cspan_mod(None, "rust", "Rust", Some("rust"))], "Rust"); }
         assert!((store.query_span_delta(None, "rust", "Rust") - 0.90).abs() < 1e-6);
 
-        store.record_commit(&[cspan(Some('窗'), "rui", "帷", false, Some("维"))], "窗帷");
+        store.record_commit(&[cspan(Some('窗'), "rui", "帷", Some("维"))], "窗帷");
         assert!(store.query_span_delta(Some('窗'), "rui", "帷") > 1.3 && store.query_span_delta(Some('窗'), "rui", "维") < -0.9);
         assert_eq!((store.query_span_delta(None, "rui", "帷"), store.query_span_delta(None, "rui", "维")), (0.0, 0.0));
 
@@ -1812,7 +1807,7 @@ mod tests {
 
         for _ in 0..60 {
             neg_def(&store, &[(Some('在'), "go".into(), "go".into())]);
-            store.record_commit(&[cspan(Some('窗'), "rui", "帷", true, None)], "窗帷");
+            store.record_commit(&[cspan(Some('窗'), "rui", "帷", None)], "窗帷");
         }
         assert_eq!((store.query_span_delta(Some('在'), "go", "go"), store.query_span_delta(Some('窗'), "rui", "帷"), store.query_bigram_bonus('窗', '帷')), (-4.5, 6.0, 1.4));
 
@@ -1843,7 +1838,7 @@ mod tests {
         assert_eq!(store.list_custom_phrases().len(), 1);
 
         store.record_reverse_lookup("饕餮饕", &CompanionAssets::empty());
-        store.record_commit(&[cspan(Some('大'), "dfaq", "饕", true, None)], "大饕");
+        store.record_commit(&[cspan(Some('大'), "dfaq", "饕", None)], "大饕");
         store.record_personal_entity("dfgj", "饕餮", None);
         store.flush();
 
@@ -1895,7 +1890,7 @@ mod tests {
 
         let assets = CompanionAssets::empty();
         assert!(assets.quick_symbol_count() >= 38);
-        for (trig, surf) in [(";", "："), (";;", "："), (";a", "！"), (";f", "“"), (";g", "”"), (";z", "|"), ("/dui", "✅"), ("/cuo", "❌")] {
+        for (trig, surf) in [(";", "；"), (";;", "："), (";a", "！"), (";f", "“"), (";g", "”"), (";z", "|"), ("/dui", "✅"), ("/cuo", "❌")] {
             assert_eq!(assets.lookup_symbols(trig, &[], 4)[0].surface, surf);
         }
         let rq = assets.lookup_symbols("/rq", &[], 5);
@@ -1962,7 +1957,7 @@ mod tests {
     #[test]
     fn tigersync_v2_roundtrip_v1_compat_stale_guard_and_idempotent_merge() {
         let store_a = UserStore::open_in_memory().unwrap();
-        store_a.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞");
+        store_a.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
         store_a.record_paired_correction("ruix", "维修", "帷幕");
         store_a.record_personal_entity("muwxgy", "林黛玉", Some(2.4));
         store_a.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
@@ -2044,9 +2039,9 @@ mod tests {
         {
             let store = UserStore::open(db.path()).unwrap();
             assert_eq!(store.commit_tick(), 0);
-            for _ in 0..4 { store.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞"); }
+            for _ in 0..4 { store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞"); }
             let peak = store.query_span_delta(Some('水'), "uks", "汞");
-            assert!((peak - 5.4).abs() < 1e-6);
+            assert!((peak - 5.8).abs() < 1e-6);
 
             {
                 let _clock_guard = ClockResetGuard;
@@ -2064,14 +2059,14 @@ mod tests {
             store.advance_commit_ticks(9 * DEFAULT_HABIT_HALF_LIFE_TICKS);
             assert!(store.query_span_delta(Some('水'), "uks", "汞") < 0.01);
 
-            store.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞");
+            store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
             let after = store.query_span_delta(Some('水'), "uks", "汞");
-            assert!(after > 1.34 && after < 1.37);
+            assert!(after > 1.44 && after < 1.47);
         }
         let reopened = UserStore::open(db.path()).unwrap();
         assert_eq!((reopened.commit_tick(), reopened.summary().commit_tick), (10 * DEFAULT_HABIT_HALF_LIFE_TICKS, 10 * DEFAULT_HABIT_HALF_LIFE_TICKS));
         let d = reopened.query_span_delta(Some('水'), "uks", "汞");
-        assert!(d > 1.34 && d < 1.37);
+        assert!(d > 1.44 && d < 1.47);
     }
 
     #[test]
@@ -2079,7 +2074,7 @@ mod tests {
         let db = TempDb::new("margin_entities_forget");
         {
             let store = UserStore::open(db.path()).unwrap();
-            let ops_jump = store.record_commit(&[cspan_jump(Some('开'), "fa", "设", false, Some("发"), 3.4)], "开设");
+            let ops_jump = store.record_commit(&[cspan_jump(Some('开'), "fa", "设", Some("发"), 3.4)], "开设");
             assert!(store.query_span_delta(Some('开'), "fa", "设") > 4.5);
             revert_def(&store, &ops_jump);
             assert_eq!((store.query_span_delta(Some('开'), "fa", "设"), store.query_span_delta(Some('开'), "fa", "发"), store.summary().habit_count), (0.0, 0.0, 0));
@@ -2099,9 +2094,9 @@ mod tests {
             assert!(lin.2 == 1 && (lin.1 - ent_op1.weight_delta).abs() < 1e-9);
 
             store.record_paired_correction("muwxgy", "木卫一", "林黛玉");
-            store.record_commit(&[cspan(Some('看'), "muwxgy", "林黛玉", true, None)], "看林黛玉");
+            store.record_commit(&[cspan(Some('看'), "muwxgy", "林黛玉", None)], "看林黛玉");
             let rev_before = store.revision();
-            assert_eq!(store.forget_habit("林黛玉").unwrap(), 5);
+            assert_eq!(store.forget_habit("林黛玉").unwrap(), 6);
             assert!(store.revision() > rev_before);
             assert_eq!((store.query_span_delta(Some('看'), "muwxgy", "林黛玉"), store.paired_correction_delta("muwxgy", "林黛玉"), store.query_bigram_bonus('林', '黛'), store.query_bigram_bonus('黛', '玉')), (0.0, 0.0, 0.0, 0.0));
             assert!(store.query_bigram_bonus('看', '林') > 0.0 && ents_def(&store, "muwxgy")[0].0 == "木卫一");
@@ -2141,7 +2136,7 @@ mod tests {
         revert_def(&store, &passive);
         assert_eq!(store.revision(), 1);
 
-        let ops = store.record_commit(&[cspan(Some('窗'), "rui", "帷", false, Some("维"))], "窗帷");
+        let ops = store.record_commit(&[cspan(Some('窗'), "rui", "帷", Some("维"))], "窗帷");
         assert!(!ops.habit_ops.is_empty() && store.revision() == 2);
         revert_def(&store, &ops);
         assert_eq!(store.revision(), 3);
@@ -2163,18 +2158,18 @@ mod tests {
     }
 
     #[test]
-    fn standalone_single_cjk_protection_and_semicolon_contextual_only() {
+    fn standalone_single_cjk_protection_and_contextual_only() {
         let store = UserStore::open_in_memory().unwrap();
-        let standalone = CommitSpanRecord { is_standalone_single_cjk: true, ..cspan(None, "jx", "您", false, Some("你")) };
+        let standalone = CommitSpanRecord { is_standalone_single_cjk: true, ..cspan(None, "jx", "您", Some("你")) };
         assert!(store.record_commit(&[standalone], "您").is_empty() && store.revision() == 1);
         assert_eq!((store.query_span_delta(None, "jx", "您"), store.query_span_delta(None, "jx", "你")), (0.0, 0.0));
-        assert!(store.record_commit(&[cspan(None, "uks", "汞", true, None)], "汞").is_empty() && store.revision() == 1);
+        assert!(store.record_commit(&[cspan(None, "uks", "汞", None)], "汞").is_empty() && store.revision() == 1);
 
-        let ops_ctx = store.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞");
+        let ops_ctx = store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
         assert_eq!((ops_ctx.habit_ops.len(), ops_ctx.habit_ops[0].context_prev, store.query_span_delta(None, "uks", "汞")), (1, Some('水'), 0.0));
         assert!(store.query_span_delta(Some('水'), "uks", "汞") > 1.2);
 
-        let ops_multi = store.record_commit(&[cspan(Some('窗'), "ruix", "帷幕", false, Some("维修"))], "窗帷幕");
+        let ops_multi = store.record_commit(&[cspan(Some('窗'), "ruix", "帷幕", Some("维修"))], "窗帷幕");
         assert!(ops_multi.habit_ops.len() == 4 && store.query_span_delta(None, "ruix", "帷幕") > 1.4 && store.query_span_delta(Some('窗'), "ruix", "帷幕") > 2.5);
         assert!(store.query_span_delta(None, "ruix", "维修") < -1.0 && store.query_span_delta(Some('窗'), "ruix", "维修") < -2.0);
     }
@@ -2194,7 +2189,7 @@ mod tests {
     fn user_bigrams_filter_function_chars_and_ignore_unoverridden_full_text() {
         let store = UserStore::open_in_memory().unwrap();
         let ops = store.record_commit(
-            &[cspan(Some('的'), "ruix", "帷幕", false, Some("维修")), cspan(Some('窗'), "uks", "汞", true, None), cspan(Some('水'), "de", "的", true, None)],
+            &[cspan(Some('的'), "ruix", "帷幕", Some("维修")), cspan(Some('窗'), "uks", "汞", None), cspan(Some('水'), "de", "的", None)],
             "今天天气的帷幕窗汞水的",
         );
         assert_eq!(ops.bigram_ops.iter().map(|b| (b.left_char, b.right_char)).collect::<Vec<_>>(), vec![('帷', '幕'), ('窗', '汞')]);
@@ -2207,14 +2202,14 @@ mod tests {
         let db = TempDb::new("revert_commit");
         {
             let store = UserStore::open(db.path()).unwrap();
-            let ops1 = store.record_commit(&[cspan(Some('窗'), "ruix", "帷幕", false, Some("维修"))], "窗帷幕");
+            let ops1 = store.record_commit(&[cspan(Some('窗'), "ruix", "帷幕", Some("维修"))], "窗帷幕");
             let (ctx1, glob1, beaten1, bg1) = (
                 store.query_span_delta(Some('窗'), "ruix", "帷幕"),
                 store.query_span_delta(None, "ruix", "帷幕"),
                 store.query_span_delta(Some('窗'), "ruix", "维修"),
                 store.query_bigram_bonus('窗', '帷'),
             );
-            let ops2 = store.record_commit(&[cspan_jump(Some('窗'), "ruix", "帷幕", false, Some("维修"), 2.0), cspan(Some('水'), "uks", "汞", true, None)], "窗帷幕水汞");
+            let ops2 = store.record_commit(&[cspan_jump(Some('窗'), "ruix", "帷幕", Some("维修"), 2.0), cspan(Some('水'), "uks", "汞", None)], "窗帷幕水汞");
             assert!(store.query_span_delta(Some('窗'), "ruix", "帷幕") > ctx1 && store.query_span_delta(Some('水'), "uks", "汞") > 1.2);
 
             revert_def(&store, &ops2);
@@ -2240,7 +2235,7 @@ mod tests {
         let db = TempDb::new("async_writer_perf");
         {
             let store = UserStore::open(db.path()).unwrap();
-            let sample = [cspan_jump(Some('数'), "juku", "据库", false, Some("剧酷"), 1.6)];
+            let sample = [cspan_jump(Some('数'), "juku", "据库", Some("剧酷"), 1.6)];
             let (iters, t0) = (250_u64, Instant::now());
             for _ in 0..iters { store.record_commit(&sample, "数据库"); store.advance_commit_tick(); }
             store.record_personal_entity("ujku", "数据库", Some(2.0));
@@ -2297,7 +2292,7 @@ mod tests {
     #[test]
     fn half_life_ticks_zero_disables_decay_across_all_write_revert_export_summary_paths() {
         let store = UserStore::open_in_memory().unwrap();
-        let span = [cspan(Some('水'), "uks", "汞", true, None)];
+        let span = [cspan(Some('水'), "uks", "汞", None)];
         store.record_commit_with_half_life_ticks(&span, "水汞", 0);
         store.record_paired_correction_with_half_life_ticks("ruix", "维修", "帷幕", 0).unwrap();
         store.record_personal_entity_with_half_life_ticks("muwxgy", "林黛玉", None, 0).unwrap();
@@ -2399,7 +2394,7 @@ mod tests {
         let db = TempDb::new("forget_bigrams");
         {
             let store = UserStore::open(db.path()).unwrap();
-            store.record_commit(&[cspan(Some('看'), "muwxgy", "林黛玉", true, None), cspan(Some('水'), "uks", "汞", true, None)], "看林黛玉水汞");
+            store.record_commit(&[cspan(Some('看'), "muwxgy", "林黛玉", None), cspan(Some('水'), "uks", "汞", None)], "看林黛玉水汞");
             for (l, r) in [('看', '林'), ('林', '黛'), ('黛', '玉'), ('水', '汞')] { assert!(store.query_bigram_bonus(l, r) > 0.0); }
             store.forget_habit("林黛玉").unwrap();
             assert_eq!((store.query_bigram_bonus('林', '黛'), store.query_bigram_bonus('黛', '玉')), (0.0, 0.0));
@@ -2416,10 +2411,10 @@ mod tests {
         let db = TempDb::new("coalesce_revert");
         {
             let store = UserStore::open(db.path()).unwrap();
-            store.record_commit(&[cspan(Some('开'), "fa", "设", false, Some("发"))], "开设");
+            store.record_commit(&[cspan(Some('开'), "fa", "设", Some("发"))], "开设");
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-9);
 
-            let ops2 = store.record_commit(&[cspan(Some('开'), "fa", "发", true, None), cspan(Some('开'), "fa", "发", true, None)], "开发开发");
+            let ops2 = store.record_commit(&[cspan(Some('开'), "fa", "发", None), cspan(Some('开'), "fa", "发", None)], "开发开发");
             assert_eq!(ops2.habit_ops.len(), 2);
             revert_def(&store, &ops2);
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-9);
@@ -2431,7 +2426,7 @@ mod tests {
                 ],
                 ..CommitUndoOps::default()
             };
-            store.record_commit(&[cspan_jump(Some('开'), "fa", "发", true, None, 1.7)], "开发");
+            store.record_commit(&[cspan_jump(Some('开'), "fa", "发", None, 1.6)], "开发");
             assert!((store.query_span_delta(Some('开'), "fa", "发") - 2.0).abs() < 1e-6);
             revert_def(&store, &ops3);
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-6);
@@ -2488,7 +2483,7 @@ mod tests {
         let db = TempDb::new("sqlite_error_rollback");
         {
             let store = UserStore::open(db.path()).unwrap();
-            store.record_commit(&[cspan(Some('水'), "uks", "汞", true, None)], "水汞");
+            store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
             store.flush_checked().unwrap();
             rusqlite::Connection::open(db.path()).unwrap().execute_batch("CREATE TRIGGER abort_fail_me BEFORE INSERT ON code_habits WHEN NEW.raw_code = 'FAIL_ME' BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END;").unwrap();
 
@@ -2497,7 +2492,7 @@ mod tests {
             assert!(store.import_sync_snapshot(&failing).is_err() && store.revision() == rev_before);
             assert_eq!((store.query_span_delta(None, "good_row", "好词"), store.query_span_delta(None, "FAIL_ME", "坏词")), (0.0, 0.0));
 
-            store.record_commit(&[cspan(Some('新'), "ok_batch", "词", true, None), cspan(Some('坏'), "FAIL_ME", "词", true, None)], "新词坏词");
+            store.record_commit(&[cspan(Some('新'), "ok_batch", "词", None), cspan(Some('坏'), "FAIL_ME", "词", None)], "新词坏词");
             assert!(store.flush_checked().is_err());
         }
         let reopened = UserStore::open(db.path()).unwrap();
@@ -2523,7 +2518,7 @@ mod tests {
                     let chars = ['水', '火', '风', '雷', '山', '林'];
                     for i in 0..160usize {
                         let (ch, surf) = (chars[i % chars.len()], format!("词{}", i % 8));
-                        let ops = s.record_commit(&[cspan(Some(ch), &format!("c{}", i % 12), &surf, i % 2 == 0, Some("旧词"))], &format!("{ch}{surf}"));
+                        let ops = s.record_commit(&[cspan(Some(ch), &format!("c{}", i % 12), &surf, (i % 2 == 0).then_some("旧词"))], &format!("{ch}{surf}"));
                         if i % 5 == 0 { revert_def(&s, &ops); }
                         if i % 3 == 0 { s.advance_commit_ticks(1); }
                     }

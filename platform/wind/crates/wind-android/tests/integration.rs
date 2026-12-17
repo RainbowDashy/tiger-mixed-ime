@@ -554,7 +554,7 @@ fn test_multi_char_backspace_undo_habit_forgetting_and_developer_pack() {
 }
 
 #[test]
-fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_stats() {
+fn test_scheme_a_semicolon_commit_reverse_lookup_verbatim_capspan_quicksymbol_and_stats() {
     let data_dir = real_repo_data_dir();
     let ws = TempWorkspace::new("scheme_a");
     let listener = MockListener::new();
@@ -566,15 +566,12 @@ fn test_scheme_a_semicolon_lock_reverse_lookup_verbatim_capspan_quicksymbol_and_
         listener.clone(),
     );
 
-    // 1. Mid-sentence `;` rank lock: `jr` -> `人`, `jr;` -> `#2` (`仅`).
+    // 1. Mid-sentence `;` commits `#1` and appends Chinese semicolon `；`.
     let _ = type_touch(&core, "jr");
     assert_eq!(core.candidates(0, 5).items[0], "人");
-    let locked_res = core.press(PressKey::Char { ch: ";".into(), shifted: false }, KeySource::Touch);
-    assert_eq!(composition_text(&locked_res).as_deref(), Some("jr"));
-    assert_eq!(listener.last_candidate_update().unwrap().preedit, "jr");
-    let locked = core.candidates(0, 5);
-    assert_ne!(locked.items[0], "人");
-    let _ = core.key_down(0x1B, 0);
+    let semi_res = core.press(PressKey::Char { ch: ";".into(), shifted: false }, KeySource::Touch);
+    assert_eq!(committed_text(&semi_res), "人；");
+    assert_eq!(composition_text(&semi_res), None);
 
     // 2. Verbatim capsule `'go'` and uppercase CapSpan `MyRpc` mixed with Tiger codes.
     let open_verb = type_touch(&core, "'");

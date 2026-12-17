@@ -1143,17 +1143,17 @@
     ]
   },
   {
-    "id": "scenario_4_semicolon_rank_lock",
+    "id": "scenario_4_fourth_code_disambiguation",
     "index": 4,
-    "title": "句中分号 ; 选重锁不断流",
-    "category": "句中选重锁",
+    "title": "四码补码精准消歧不断流",
+    "category": "补码免看消歧",
     "target_text": "检测水样中的汞含量是否超标",
     "expected_output": "检测水样中的汞含量是否超标",
     "expected_output_no_pangu": "检测水样中的汞含量是否超标",
-    "keystrokes": "ejkkoksegydgsuniuks;jadofdotscdppdefs",
-    "keystrokes_stem2": "ejkkoksegydgunuks;jadofdotcdppdefs",
+    "keystrokes": "ejkkoksegydgsuniuksgjadofdotscdppdefs",
+    "keystrokes_stem2": "ejkkoksegydgunuksgjadofdotcdppdefs",
     "commit_key": "Space",
-    "description": "虎码编码 uks 下首选 #1 为高频字「泉(权重13734)」，次选 #2 为「汞(权重1053)」。在句中输完 uks 后紧按分号 uks; 即可原地钉死 #2「汞」而不提前上屏断流，随后继续顺畅输入「含量是否超标」整句解码。",
+    "description": "虎码三码 uks 下首选 #1 为高频字「泉(权重13734)」，次选 #2 为「汞(权重1053)」。在句中补打第 4 码 uksg 即可免看屏盲打钉死唯一全码字「汞」，无需选重断流，随后继续顺畅输入「含量是否超标」整句解码。",
     "token_breakdown": [
       {
         "token": "检",
@@ -1205,10 +1205,11 @@
       },
       {
         "token": "汞",
-        "code": "uks;",
-        "code_stem2": "uks;",
-        "tier": "primary3_locked_rank2",
-        "rank": 2,
+        "code": "uksg",
+        "optimal_code": "uks",
+        "code_stem2": "uksg",
+        "tier": "redundant4",
+        "rank": 1,
         "competing_rank1": "泉"
       },
       {
@@ -1262,10 +1263,10 @@
     ],
     "variants": [
       {
-        "label": "句中 uks; 锁定 #2「汞」(不断流整句)",
+        "label": "句中补第 4 码 uksg 精准消歧「汞」(盲打不断流)",
         "expected_output": "检测水样中的汞含量是否超标",
-        "keystrokes": "ejkkoksegydgsuniuks;jadofdotscdppdefs",
-        "keystrokes_stem2": "ejkkoksegydgunuks;jadofdotcdppdefs",
+        "keystrokes": "ejkkoksegydgsuniuksgjadofdotscdppdefs",
+        "keystrokes_stem2": "ejkkoksegydgunuksgjadofdotcdppdefs",
         "token_breakdown": [
           {
             "token": "检",
@@ -1317,10 +1318,11 @@
           },
           {
             "token": "汞",
-            "code": "uks;",
-            "code_stem2": "uks;",
-            "tier": "primary3_locked_rank2",
-            "rank": 2,
+            "code": "uksg",
+            "optimal_code": "uks",
+            "code_stem2": "uksg",
+            "tier": "redundant4",
+            "rank": 1,
             "competing_rank1": "泉"
           },
           {
@@ -1374,16 +1376,16 @@
         ]
       },
       {
-        "label": "对比：不按分号直打 uks (#1 泉 与 #2 汞 自由竞争)",
+        "label": "对比：不补第 4 码直打三码 uks (语言模型上下文自由消歧)",
         "expected_output": "检测水样中的汞含量是否超标",
         "keystrokes": "ejkkoksegydgsuniuksjadofdotscdppdefs",
         "keystrokes_stem2": "ejkkoksegydgunuksjadofdotcdppdefs"
       },
       {
-        "label": "示例 B：拉开帷(rui;)幕开启整句混输演示 (rui: #1 难 / #2 帷)",
+        "label": "示例 B：拉开帷(ruij)幕开启整句混输演示 (rui: #1 难 / #2 帷，补第 4 码 ruij)",
         "expected_output": "拉开帷幕开启整句混输演示",
-        "keystrokes": "uiflrui;lomrflmdxhfgjkovyjvkwfhfs",
-        "keystrokes_stem2": "uiflrui;lomrflmdxhfgjkovyjvkwfhfs",
+        "keystrokes": "uiflruijlomrflmdxhfgjkovyjvkwfhfs",
+        "keystrokes_stem2": "uiflruijlomrflmdxhfgjkovyjvkwfhfs",
         "token_breakdown": [
           {
             "token": "拉",
@@ -1403,10 +1405,11 @@
           },
           {
             "token": "帷",
-            "code": "rui;",
-            "code_stem2": "rui;",
-            "tier": "primary3_locked_rank2",
-            "rank": 2,
+            "code": "ruij",
+            "optimal_code": "rui",
+            "code_stem2": "ruij",
+            "tier": "redundant4",
+            "rank": 1,
             "competing_rank1": "难"
           },
           {

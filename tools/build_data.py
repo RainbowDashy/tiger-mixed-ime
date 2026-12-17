@@ -386,20 +386,20 @@ class TigressCodeTable:
                         "tier": "redundant4",
                         "rank": self.rank_in_code(ch, c_full),
                     })
-            elif kind == "zh_lock2":
+            elif kind == "zh_disambig4":
                 assert len(val) == 1
                 ch = val
-                c_std, c_st2 = self.primary_code(ch, False), self.primary_code(ch, True)
-                used = c_st2 if enable_stem2 else c_std
-                assert self.rank_in_code(ch, used) == 2
-                raw_parts.append(used + ";")
+                c_std, c_full = self.primary_code(ch, False), self.full_code(ch)
+                assert len(c_full) == 4 and self.rank_in_code(ch, c_std) == 2
+                raw_parts.append(c_full)
                 breakdown.append({
                     "token": ch,
-                    "code": c_std + ";",
-                    "code_stem2": c_st2 + ";",
-                    "tier": f"primary{len(used)}_locked_rank2",
-                    "rank": 2,
-                    "competing_rank1": self.code_ranked[used][0][0],
+                    "code": c_full,
+                    "optimal_code": c_std,
+                    "code_stem2": c_full,
+                    "tier": "redundant4",
+                    "rank": self.rank_in_code(ch, c_full),
+                    "competing_rank1": self.code_ranked[c_std][0][0],
                 })
             elif kind in ("en_auto", "en_cap", "en_verbatim"):
                 raw_parts.append(val)
@@ -443,10 +443,10 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
     s3_ks_st2, _ = table.encode_segments(s3_segs, True)
     s3_ks_p2, _ = table.encode_segments(s3_segs_p2, True)
 
-    s4_locked = [("zh", "检测水样中的"), ("zh_lock2", "汞"), ("zh", "含量是否超标")]
-    s4_alt = [("zh", "拉开"), ("zh_lock2", "帷"), ("zh", "幕开启整句混输演示")]
-    s4_ks, s4_bd = table.encode_segments(s4_locked, False)
-    s4_ks_st2, _ = table.encode_segments(s4_locked, True)
+    s4_disambig = [("zh", "检测水样中的"), ("zh_disambig4", "汞"), ("zh", "含量是否超标")]
+    s4_alt = [("zh", "拉开"), ("zh_disambig4", "帷"), ("zh", "幕开启整句混输演示")]
+    s4_ks, s4_bd = table.encode_segments(s4_disambig, False)
+    s4_ks_st2, _ = table.encode_segments(s4_disambig, True)
     s4_un_ks, _ = table.encode_segments([("zh", "检测水样中的汞含量是否超标")], False)
     s4_un_ks_st2, _ = table.encode_segments([("zh", "检测水样中的汞含量是否超标")], True)
     s4_alt_ks, s4_alt_bd = table.encode_segments(s4_alt, False)
@@ -531,10 +531,10 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
             ],
         },
         {
-            "id": "scenario_4_semicolon_rank_lock",
+            "id": "scenario_4_fourth_code_disambiguation",
             "index": 4,
-            "title": "句中分号 ; 选重锁不断流",
-            "category": "句中选重锁",
+            "title": "四码补码精准消歧不断流",
+            "category": "补码免看消歧",
             "target_text": "检测水样中的汞含量是否超标",
             "expected_output": "检测水样中的汞含量是否超标",
             "expected_output_no_pangu": "检测水样中的汞含量是否超标",
@@ -542,14 +542,14 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
             "keystrokes_stem2": s4_ks_st2,
             "commit_key": "Space",
             "description": (
-                "虎码编码 uks 下首选 #1 为高频字「泉(权重13734)」，次选 #2 为「汞(权重1053)」。"
-                "在句中输完 uks 后紧按分号 uks; 即可原地钉死 #2「汞」而不提前上屏断流，随后继续顺畅输入「含量是否超标」整句解码。"
+                "虎码三码 uks 下首选 #1 为高频字「泉(权重13734)」，次选 #2 为「汞(权重1053)」。"
+                "在句中补打第 4 码 uksg 即可免看屏盲打钉死唯一全码字「汞」，无需选重断流，随后继续顺畅输入「含量是否超标」整句解码。"
             ),
             "token_breakdown": s4_bd,
             "variants": [
-                {"label": "句中 uks; 锁定 #2「汞」(不断流整句)", "expected_output": "检测水样中的汞含量是否超标", "keystrokes": s4_ks, "keystrokes_stem2": s4_ks_st2, "token_breakdown": s4_bd},
-                {"label": "对比：不按分号直打 uks (#1 泉 与 #2 汞 自由竞争)", "expected_output": "检测水样中的汞含量是否超标", "keystrokes": s4_un_ks, "keystrokes_stem2": s4_un_ks_st2},
-                {"label": "示例 B：拉开帷(rui;)幕开启整句混输演示 (rui: #1 难 / #2 帷)", "expected_output": "拉开帷幕开启整句混输演示", "keystrokes": s4_alt_ks, "keystrokes_stem2": s4_alt_ks_st2, "token_breakdown": s4_alt_bd},
+                {"label": "句中补第 4 码 uksg 精准消歧「汞」(盲打不断流)", "expected_output": "检测水样中的汞含量是否超标", "keystrokes": s4_ks, "keystrokes_stem2": s4_ks_st2, "token_breakdown": s4_bd},
+                {"label": "对比：不补第 4 码直打三码 uks (语言模型上下文自由消歧)", "expected_output": "检测水样中的汞含量是否超标", "keystrokes": s4_un_ks, "keystrokes_stem2": s4_un_ks_st2},
+                {"label": "示例 B：拉开帷(ruij)幕开启整句混输演示 (rui: #1 难 / #2 帷，补第 4 码 ruij)", "expected_output": "拉开帷幕开启整句混输演示", "keystrokes": s4_alt_ks, "keystrokes_stem2": s4_alt_ks_st2, "token_breakdown": s4_alt_bd},
             ],
         },
         {

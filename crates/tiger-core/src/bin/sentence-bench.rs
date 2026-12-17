@@ -729,7 +729,7 @@ mod tests {
         assert!(a_nn.no_neural && a_nn.neural_path.is_none());
 
         let mk_span = |raw: &str, surf: &str, kind: SpanKind, lm: f64, tot: f64| SpanDebug {
-            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1, locked_rank: None, is_frozen: false,
+            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1, is_frozen: false,
             lm_score: lm, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: tot,
         };
         let s0 = mk_span("ko", "测", SpanKind::Primary2, -6.4, -4.8);

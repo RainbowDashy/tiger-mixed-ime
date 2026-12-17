@@ -375,7 +375,6 @@ fn gate_post_decode_traditional_filter_and_dedup() {
             surface: text.to_string(),
             kind: SpanKind::Primary2,
             dict_rank: 1,
-            locked_rank: None,
             is_frozen: false,
             lm_score: score,
             tier_delta: 0.0,
