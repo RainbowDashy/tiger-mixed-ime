@@ -59,6 +59,8 @@ class DataDirs(context: Context) {
 
     val engineDir: File = File(dataDir, "engine")
 
+    val swipeDir: File = File(engineDir, "futo-swipe")
+
     private val directBootFallbackUserRoot: File = File(deviceContext.filesDir, "direct_boot_user")
 
     val userRoot: File

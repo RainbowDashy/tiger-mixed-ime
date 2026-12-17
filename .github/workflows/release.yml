@@ -41,7 +41,7 @@ on:
         required: false
         default: "arm64-v8a"
       android_lite:
-        description: "Also build lightweight 3-gram-only Android APK (~14 MB, omitting bundled 5-gram & neural binaries)"
+        description: "Also build lightweight 3-gram-only Android APK (~26 MB, omitting bundled 5-gram & Chinese neural binaries; keeps FUTO Swipe)"
         type: boolean
         required: false
         default: false
@@ -325,6 +325,12 @@ jobs:
 
           cargo test --profile ci-test -p tiger-core
           cargo test --manifest-path platform/wind/Cargo.toml --profile ci-test -p wind-android
+          g++ -std=c++17 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror \
+            -Iplatform/wind/wind_android/app/src/main/cpp \
+            platform/wind/wind_android/app/src/main/cpp/test_swipe_trie.cpp \
+            -o "${RUNNER_TEMP:-/tmp}/test_swipe_trie"
+          "${RUNNER_TEMP:-/tmp}/test_swipe_trie"
+          rm -f "${RUNNER_TEMP:-/tmp}/test_swipe_trie"
 
           cmake_rc=0
           wait "$cmake_pid" || cmake_rc=$?
@@ -1002,6 +1008,32 @@ jobs:
             dl_pids+=("$!")
           done
 
+          # Also pre-download FUTO Swipe model/vocab assets concurrently (AAR is fetched by NDK_ONLY step).
+          futo_hf="https://huggingface.co/futo-org/futo-swipe/resolve/main"
+          futo_assets=(
+            "honorable_sturgeon/model_fp32.pte|${futo_hf}/honorable_sturgeon/model_fp32.pte"
+            "honorable_sturgeon/metadata.json|${futo_hf}/honorable_sturgeon/metadata.json"
+            "magic_macaw/model_fp32.pte|${futo_hf}/magic_macaw/model_fp32.pte"
+            "magic_macaw/metadata.json|${futo_hf}/magic_macaw/metadata.json"
+            "chosen_planarian/context_lm.pte|${futo_hf}/chosen_planarian/context_lm.pte"
+            "chosen_planarian/metadata.json|${futo_hf}/chosen_planarian/metadata.json"
+            "chosen_planarian/vocab.txt|${futo_hf}/chosen_planarian/vocab.txt"
+            "scoring.json|${futo_hf}/scoring.json"
+            "vocab_en.txt.gz|https://huggingface.co/spaces/futo-org/futo-swipe-client-side/resolve/main/vocab_en.txt.gz"
+          )
+          for entry in "${futo_assets[@]}"; do
+            rel="${entry%%|*}"
+            url="${entry##*|}"
+            (
+              dest="$TIGER_MODEL_CACHE_DIR/futo-swipe/$rel"
+              mkdir -p "$(dirname "$dest")"
+              if [ ! -s "$dest" ]; then
+                curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 "$url" -o "${dest}.tmp" && mv "${dest}.tmp" "$dest" || rm -f "${dest}.tmp"
+              fi
+            ) &
+            dl_pids+=("$!")
+          done
+
           echo "==> Building libwind_android.so & UniFFI Kotlin bindings (abis=${abis})..."
           TIGER_ANDROID_ABIS="$abis" \
           TIGER_ANDROID_NDK_ONLY=1 \
@@ -1031,36 +1063,61 @@ jobs:
             APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${abi_tag}-${tier}.apk"
             cp "platform/wind/wind_android/dist/tiger-wind-android-release.apk" "$APK_DEST"
 
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_DEST" | grep -E "libwind_android|engine/|Verification"
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK_DEST" | grep -E "libwind_android|libswipe_jni|libtiger_swipe_trie|libc\+\+_shared|engine/|Verification"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK_DEST"
 
             python3 - "$APK_DEST" "$tier" "$abis" <<'PY'
-          import os, sys, zipfile
+          import os, struct, sys, zipfile
 
           apk_path, tier, abis_csv = sys.argv[1], sys.argv[2], sys.argv[3]
           expected_abis = {a.strip() for a in abis_csv.split(",") if a.strip()}
           with zipfile.ZipFile(apk_path, "r") as zf:
               names = zf.namelist()
-          assert "assets/engine/core.tigerdict" in names, "Missing assets/engine/core.tigerdict in APK"
-          assert "assets/engine/manifest.json" in names, "Missing assets/engine/manifest.json in APK"
+              assert "assets/engine/core.tigerdict" in names, "Missing assets/engine/core.tigerdict in APK"
+              assert "assets/engine/manifest.json" in names, "Missing assets/engine/manifest.json in APK"
 
-          apk_abis = {
-              parts[1]
-              for n in names
-              if n.startswith("lib/") and n.endswith(".so")
-              for parts in [n.split("/")]
-              if len(parts) >= 3
-          }
-          assert apk_abis == expected_abis, (
-              f"APK native ABIs {sorted(apk_abis)} do not match requested ABIs {sorted(expected_abis)}"
-          )
-          for abi in sorted(expected_abis):
-              expected_so = f"lib/{abi}/libwind_android.so"
-              assert expected_so in names, f"Missing {expected_so} in APK"
+              required_swipe_assets = [
+                  "assets/engine/futo-swipe/honorable_sturgeon/model_fp32.pte",
+                  "assets/engine/futo-swipe/honorable_sturgeon/metadata.json",
+                  "assets/engine/futo-swipe/magic_macaw/model_fp32.pte",
+                  "assets/engine/futo-swipe/magic_macaw/metadata.json",
+                  "assets/engine/futo-swipe/chosen_planarian/context_lm.pte",
+                  "assets/engine/futo-swipe/chosen_planarian/metadata.json",
+                  "assets/engine/futo-swipe/chosen_planarian/vocab.txt",
+                  "assets/engine/futo-swipe/scoring.json",
+                  "assets/engine/futo-swipe/vocab_en.txt",
+              ]
+              for asset in required_swipe_assets:
+                  assert asset in names, f"Missing {asset} in APK"
+
+              apk_abis = {
+                  parts[1]
+                  for n in names
+                  if n.startswith("lib/") and n.endswith(".so")
+                  for parts in [n.split("/")]
+                  if len(parts) >= 3
+              }
+              assert apk_abis == expected_abis, (
+                  f"APK native ABIs {sorted(apk_abis)} do not match requested ABIs {sorted(expected_abis)}"
+              )
+              for abi in sorted(expected_abis):
+                  for lib in ("libwind_android.so", "libtiger_swipe_trie.so", "libswipe_jni.so", "libc++_shared.so"):
+                      expected_so = f"lib/{abi}/{lib}"
+                      assert expected_so in names, f"Missing {expected_so} in APK"
+                      if abi in ("arm64-v8a", "x86_64"):
+                          blob = zf.read(expected_so)
+                          assert blob[:4] == b"\x7fELF" and blob[4] == 2, f"{expected_so} is not ELF64"
+                          e_phoff = struct.unpack_from("<Q", blob, 32)[0]
+                          e_phentsize, e_phnum = struct.unpack_from("<HH", blob, 54)
+                          for i in range(e_phnum):
+                              off = e_phoff + i * e_phentsize
+                              if struct.unpack_from("<I", blob, off)[0] == 1:  # PT_LOAD
+                                  p_align = struct.unpack_from("<Q", blob, off + 48)[0]
+                                  assert p_align >= 0x4000, f"{expected_so} PT_LOAD p_align={hex(p_align)} < 16 KB"
 
           bins = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".bin"))
           nns = sorted(n for n in names if n.startswith("assets/engine/") and n.endswith(".tgrnn"))
-          print(f"[verify-apk] {os.path.basename(apk_path)} ({tier}): abis={sorted(apk_abis)}, bins={bins}, nns={nns}")
+          print(f"[verify-apk] {os.path.basename(apk_path)} ({tier}): abis={sorted(apk_abis)}, bins={bins}, nns={nns}, futo_swipe=OK")
 
           if tier == "lite":
               assert len(bins) == 0 and len(nns) == 0, f"lite APK must have 0 models, got bins={bins} nns={nns}"

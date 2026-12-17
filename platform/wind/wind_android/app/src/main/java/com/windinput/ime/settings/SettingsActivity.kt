@@ -1329,6 +1329,7 @@ private fun AboutSection(versionName: String, onOpenSub: (String) -> Unit) {
             Diagnostics.openIssues(context)
         }
         NavRow("诊断信息", "导出日志，附在反馈里", icon = SettingsIcons.diagnostics) { diagnostics = true }
+        NavRow("英文滑行技术", "英文滑行输入由 FUTO Swipe 技术驱动", icon = SettingsIcons.page("Info"))
         NavRow(
             if (showLicenses) "开源许可 ▴" else "开源许可 ▾",
             "词库与程序库的来源和许可证",

@@ -9,9 +9,14 @@ set -euo pipefail
 #   TIGER_ANDROID_MODEL_TIER  Model tier: 10l (default compact), 20l (max accuracy), or lite (3-gram only)
 #   TIGER_MODEL_CACHE_DIR     Optional local cache directory for downloaded .bin / .tgrnn models
 #   TIGER_HF_BASE_URL         Optional HuggingFace resolve URL override
-#   TIGER_ANDROID_SKIP_NDK    Set to 1 to reuse prebuilt jniLibs/<abi>/libwind_android.so
-#   TIGER_ANDROID_NDK_ONLY    Set to 1 to build/bindgen/strip libwind_android.so and exit early
+#   TIGER_ANDROID_SKIP_NDK    Set to 1 to reuse prebuilt jniLibs/<abi>/libwind_android.so (and swipe .so libs)
+#   TIGER_ANDROID_NDK_ONLY    Set to 1 to build/bindgen/strip native .so libs and exit early
 #   TIGER_ANDROID_SKIP_BINDGEN Set to 1 to reuse existing Kotlin UniFFI bindings
+#   TIGER_ANDROID_SKIP_SWIPE  Set to 1 to omit FUTO Swipe native libs and models
+#   TIGER_FUTO_SWIPE_AAR_URL  Optional override URL for futo-swipe-release.aar
+#   TIGER_FUTO_SWIPE_HF_URL   Optional override base URL for FUTO Swipe HuggingFace models
+#   TIGER_FUTO_SWIPE_VOCAB_URL Optional override URL for vocab_en.txt.gz
+#   TIGER_FUTO_SWIPE_SKIP_SHA256 Set to 1 to bypass pinned SHA-256 checks for local custom FUTO assets
 #   TIGER_CORE_DICT_PATH      Optional path to a prebuilt v5 core.tigerdict (skips tiger-cli)
 #   TIGER_GRADLE_DAEMON       Set to 1 to keep Gradle daemon alive across multi-tier builds
 #   TIGER_GRADLE_EXTRA_ARGS   Optional extra flags passed to gradlew (e.g. -x lintVitalRelease)
@@ -25,6 +30,15 @@ DATA_DIR="$ROOT_DIR/data"
 ENGINE_ASSETS_DIR="$ANDROID_DIR/app/src/main/assets/engine"
 JNI_LIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
 KOTLIN_OUT_DIR="$ANDROID_DIR/app/src/main/java"
+SWIPE_CPP_DIR="$ANDROID_DIR/app/src/main/cpp"
+SWIPE_ASSETS_DIR="$ENGINE_ASSETS_DIR/futo-swipe"
+
+FUTO_SWIPE_AAR_URL="${TIGER_FUTO_SWIPE_AAR_URL:-https://gitlab.futo.org/keyboard/android-libs/-/raw/master/futo-swipe-release.aar}"
+FUTO_SWIPE_AAR_SHA256="acf4729f0c795be0859c637e6dc3685e5fe4cacd14f9966375e5cdfab97ea088"
+FUTO_SWIPE_HF_URL="${TIGER_FUTO_SWIPE_HF_URL:-https://huggingface.co/futo-org/futo-swipe/resolve/main}"
+FUTO_SWIPE_VOCAB_URL="${TIGER_FUTO_SWIPE_VOCAB_URL:-https://huggingface.co/spaces/futo-org/futo-swipe-client-side/resolve/main/vocab_en.txt.gz}"
+FUTO_SWIPE_VOCAB_GZ_SHA256="d34ca3c06998f3d449a293632f7f8207406e00b86877a15b093f9911fd251636"
+FUTO_SWIPE_VOCAB_SHA256="2f7c268d22d0367443c1f08d1e63036e9db85ad738ee0c04a90a2fdf5a8caab9"
 
 MODE="${1:-release}"
 case "$MODE" in
@@ -61,6 +75,71 @@ if [ -z "${ANDROID_NDK_HOME:-}" ]; then
 fi
 
 mkdir -p "$ENGINE_ASSETS_DIR" "$JNI_LIBS_DIR" "$ANDROID_DIR/dist"
+
+SHARED_GIT_DATA=""
+if command -v git >/dev/null 2>&1; then
+  COMMON_GIT="$(git -C "$ROOT_DIR" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$COMMON_GIT" ]; then
+    SHARED_ROOT="$(cd "$ROOT_DIR" && cd "$(dirname "$COMMON_GIT")" && pwd)"
+    [ -d "$SHARED_ROOT/data" ] && SHARED_GIT_DATA="$SHARED_ROOT/data"
+  fi
+fi
+
+SWIPE_CACHE_DIR="${MODEL_CACHE_DIR:+$MODEL_CACHE_DIR/futo-swipe}"
+if [ -z "$SWIPE_CACHE_DIR" ]; then
+  SWIPE_CACHE_DIR="$ANDROID_DIR/build/futo-swipe-cache"
+fi
+
+verify_sha256() {
+  local path="$1"
+  local expected="$2"
+  [ -s "$path" ] || return 1
+  [ "${TIGER_FUTO_SWIPE_SKIP_SHA256:-0}" = "1" ] && return 0
+  python3 - "$path" "$expected" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+sys.exit(0 if h.hexdigest() == sys.argv[2] else 1)
+PY
+}
+
+resolve_or_download_verified() {
+  local rel="$1"
+  local url="$2"
+  local expected_sha="$3"
+  local dest="$4"
+  local cand
+  for cand in \
+    "$DATA_DIR/futo-swipe/$rel" \
+    "$SWIPE_CACHE_DIR/$rel" \
+    "${SHARED_GIT_DATA:+$SHARED_GIT_DATA/futo-swipe/$rel}" \
+    "$dest"
+  do
+    [ -n "$cand" ] || continue
+    if [ -s "$cand" ] && verify_sha256 "$cand" "$expected_sha"; then
+      if [ "$cand" != "$dest" ]; then
+        mkdir -p "$(dirname "$dest")"
+        cp "$cand" "$dest"
+      fi
+      return 0
+    fi
+  done
+
+  mkdir -p "$(dirname "$SWIPE_CACHE_DIR/$rel")" "$(dirname "$dest")"
+  local cache_target="$SWIPE_CACHE_DIR/$rel"
+  local tmp="${cache_target}.tmp.$$"
+  echo "[wind-android] Downloading futo-swipe/$rel..."
+  if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 -o "$tmp" "$url" && verify_sha256 "$tmp" "$expected_sha"; then
+    mv "$tmp" "$cache_target"
+    [ "$cache_target" != "$dest" ] && cp "$cache_target" "$dest"
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "[wind-android] ERROR: Failed to fetch or verify futo-swipe/$rel from $url (expected sha256=$expected_sha)" >&2
+  return 1
+}
 
 # ── 1. Compile libwind_android.so for each requested Android ABI (16 KB page aligned) ──
 
@@ -159,7 +238,7 @@ else
   # Strip non-dynamic symbols from packaged jniLibs copies (preserves exported UniFFI/JNI .dynsym).
   LLVM_STRIP=""
   if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ]; then
-    LLVM_STRIP="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
+    LLVM_STRIP="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 \( -type f -o -type l \) -name llvm-strip 2>/dev/null | head -n 1 || true)"
   fi
   if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
     if [ "$MODE" = "release" ]; then
@@ -175,6 +254,109 @@ else
       [ -f "$so_path" ] && "$LLVM_STRIP" --strip-unneeded "$so_path"
     done
   fi
+fi
+
+# ── 1b. Build libtiger_swipe_trie.so (16 KB aligned) & stage FUTO Swipe JNI libs ──
+
+build_swipe_native_libs() {
+  local ndk_llvm_bin=""
+  local llvm_strip=""
+  if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ]; then
+    ndk_llvm_bin="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 2 -type d -name bin 2>/dev/null | head -n 1 || true)"
+    [ -n "$ndk_llvm_bin" ] && [ -x "$ndk_llvm_bin/llvm-strip" ] && llvm_strip="$ndk_llvm_bin/llvm-strip"
+  fi
+
+  local need_trie=0 need_aar=0 abi trimmed
+  for abi in "${ABI_LIST[@]}"; do
+    trimmed="$(echo "$abi" | xargs)"
+    [ -z "$trimmed" ] && continue
+    if [ "${TIGER_ANDROID_SKIP_NDK:-0}" != "1" ] || [ ! -s "$JNI_LIBS_DIR/$trimmed/libtiger_swipe_trie.so" ]; then
+      need_trie=1
+    fi
+    if [ "${TIGER_ANDROID_SKIP_NDK:-0}" != "1" ] || [ ! -s "$JNI_LIBS_DIR/$trimmed/libswipe_jni.so" ] || [ ! -s "$JNI_LIBS_DIR/$trimmed/libc++_shared.so" ]; then
+      need_aar=1
+    fi
+  done
+
+  if [ "$need_trie" -eq 1 ]; then
+    if [ -z "$ndk_llvm_bin" ]; then
+      echo "[wind-android] ERROR: NDK LLVM toolchain not found under ANDROID_NDK_HOME='${ANDROID_NDK_HOME:-}' (needed to compile libtiger_swipe_trie.so)" >&2
+      exit 1
+    fi
+    for abi in "${ABI_LIST[@]}"; do
+      trimmed="$(echo "$abi" | xargs)"
+      [ -z "$trimmed" ] && continue
+      local cxx=""
+      case "$trimmed" in
+        arm64-v8a)   cxx="$ndk_llvm_bin/aarch64-linux-android26-clang++" ;;
+        armeabi-v7a) cxx="$ndk_llvm_bin/armv7a-linux-androideabi26-clang++" ;;
+        x86_64)      cxx="$ndk_llvm_bin/x86_64-linux-android26-clang++" ;;
+        x86)         cxx="$ndk_llvm_bin/i686-linux-android26-clang++" ;;
+        *)
+          echo "[wind-android] ERROR: Unsupported ABI '$trimmed' for libtiger_swipe_trie.so" >&2
+          exit 1
+          ;;
+      esac
+      if [ ! -x "$cxx" ]; then
+        echo "[wind-android] ERROR: NDK C++ compiler not found: $cxx" >&2
+        exit 1
+      fi
+      mkdir -p "$JNI_LIBS_DIR/$trimmed"
+      local out_so="$JNI_LIBS_DIR/$trimmed/libtiger_swipe_trie.so"
+      echo "[wind-android] Compiling libtiger_swipe_trie.so ($trimmed, 16 KB page aligned)..."
+      "$cxx" -std=c++17 -O3 -fPIC -shared -fvisibility=hidden \
+        -static-libstdc++ -Wl,--exclude-libs,ALL \
+        -Wl,-z,max-page-size=16384 -Wl,--gc-sections \
+        -I"$SWIPE_CPP_DIR" \
+        "$SWIPE_CPP_DIR/swipe_trie_jni.cpp" \
+        -llog -o "$out_so"
+      if [ -n "$llvm_strip" ]; then
+        "$llvm_strip" --strip-unneeded "$out_so"
+      elif [ "$MODE" = "release" ]; then
+        echo "[wind-android] ERROR: llvm-strip not found for release libtiger_swipe_trie.so" >&2
+        exit 1
+      fi
+    done
+  else
+    echo "[wind-android] Reusing pre-built libtiger_swipe_trie.so (${ABIS})."
+  fi
+
+  if [ "$need_aar" -eq 1 ]; then
+    local aar_path="$SWIPE_CACHE_DIR/futo-swipe-release.aar"
+    resolve_or_download_verified "futo-swipe-release.aar" "$FUTO_SWIPE_AAR_URL" "$FUTO_SWIPE_AAR_SHA256" "$aar_path"
+    python3 - "$aar_path" "$JNI_LIBS_DIR" "$ABIS" <<'PY'
+import os, sys, zipfile
+aar_path, jni_dir, abis_csv = sys.argv[1], sys.argv[2], sys.argv[3]
+abis = [a.strip() for a in abis_csv.split(",") if a.strip()]
+with zipfile.ZipFile(aar_path, "r") as zf:
+    for abi in abis:
+        out_dir = os.path.join(jni_dir, abi)
+        os.makedirs(out_dir, exist_ok=True)
+        for lib in ("libswipe_jni.so", "libc++_shared.so"):
+            member = f"jni/{abi}/{lib}"
+            if member not in zf.namelist():
+                raise SystemExit(f"[wind-android] ERROR: {member} not found in {aar_path}")
+            dst = os.path.join(out_dir, lib)
+            with zf.open(member) as src, open(dst, "wb") as out:
+                out.write(src.read())
+            print(f"[wind-android] Extracted {member} -> {dst}")
+PY
+  else
+    echo "[wind-android] Reusing pre-staged libswipe_jni.so & libc++_shared.so (${ABIS})."
+  fi
+}
+
+if [ "${TIGER_ANDROID_SKIP_SWIPE:-0}" != "1" ]; then
+  build_swipe_native_libs
+else
+  for abi in "${ABI_LIST[@]}"; do
+    trimmed="$(echo "$abi" | xargs)"
+    [ -z "$trimmed" ] && continue
+    rm -f "$JNI_LIBS_DIR/$trimmed/libtiger_swipe_trie.so" \
+          "$JNI_LIBS_DIR/$trimmed/libswipe_jni.so" \
+          "$JNI_LIBS_DIR/$trimmed/libc++_shared.so"
+  done
+  echo "[wind-android] Skipping FUTO Swipe native libs (TIGER_ANDROID_SKIP_SWIPE=1)."
 fi
 
 # Remove stale ABI directories not in TIGER_ANDROID_ABIS so AGP only packages requested ABIs.
@@ -245,15 +427,6 @@ fi
 rm -f "$ENGINE_ASSETS_DIR/tiger_roots.tsv" "$ENGINE_ASSETS_DIR/quick_symbols.tsv" "$ENGINE_ASSETS_DIR/pinyin_lookup.tsv"
 rm -rf "$ENGINE_ASSETS_DIR/packs"
 [ -d "$DATA_DIR/packs" ] && cp -R "$DATA_DIR/packs" "$ENGINE_ASSETS_DIR/packs"
-
-SHARED_GIT_DATA=""
-if command -v git >/dev/null 2>&1; then
-  COMMON_GIT="$(git -C "$ROOT_DIR" rev-parse --git-common-dir 2>/dev/null || true)"
-  if [ -n "$COMMON_GIT" ]; then
-    SHARED_ROOT="$(cd "$ROOT_DIR" && cd "$(dirname "$COMMON_GIT")" && pwd)"
-    [ -d "$SHARED_ROOT/data" ] && SHARED_GIT_DATA="$SHARED_ROOT/data"
-  fi
-fi
 
 validate_model_file() {
   local ext="$1"
@@ -379,6 +552,72 @@ case "$MODEL_TIER" in
     exit 1
     ;;
 esac
+
+# ── 2b. Stage full FUTO Swipe bundle (encoder + QWERTY decoder + Context LM + 144k vocab) ──
+
+stage_futo_swipe_assets() {
+  mkdir -p "$SWIPE_ASSETS_DIR"
+  local items=(
+    "honorable_sturgeon/model_fp32.pte|725242bab5d14345e96ff214e8de2bfbc1f962c232d320df9c24cb82ffd1fbaf"
+    "honorable_sturgeon/metadata.json|af24e004ca7241aa31d0e97f5730b9e6daf7f388abd2e775bf80a2024b8f071f"
+    "magic_macaw/model_fp32.pte|01eaf16ac4bc0f1ed0698c240807f0e95e6d427bcf6de04983ffc50736744d85"
+    "magic_macaw/metadata.json|65ffc8890de41782eb3322aa96f31df24463ea434a200d3ce84aad4fe7c28a11"
+    "chosen_planarian/context_lm.pte|30aee96265c6f3831ea2536363796bc625b1fe4607e108edaadf936e82da3d3e"
+    "chosen_planarian/metadata.json|2bc6484979b21bb783baae48c37f5f9e86dc5bb6eb3068ea64e3313f3d0b3257"
+    "chosen_planarian/vocab.txt|a7db66376783b5a23ee3d4a2aaa8f2499fd9b35f975e92bcb248664c2cf6ebd1"
+    "scoring.json|3b595f4b4b36a7a5f4da6554c5bbe77041965ee35a8ebb5e0df451218a21c7d9"
+  )
+  local entry rel sha
+  for entry in "${items[@]}"; do
+    rel="${entry%%|*}"
+    sha="${entry##*|}"
+    resolve_or_download_verified "$rel" "${FUTO_SWIPE_HF_URL}/${rel}" "$sha" "$SWIPE_ASSETS_DIR/$rel"
+  done
+
+  local vocab_dest="$SWIPE_ASSETS_DIR/vocab_en.txt"
+  if ! verify_sha256 "$vocab_dest" "$FUTO_SWIPE_VOCAB_SHA256"; then
+    local vocab_cache="$SWIPE_CACHE_DIR/vocab_en.txt"
+    if verify_sha256 "$vocab_cache" "$FUTO_SWIPE_VOCAB_SHA256"; then
+      cp "$vocab_cache" "$vocab_dest"
+    elif [ -s "$DATA_DIR/futo-swipe/vocab_en.txt" ] && verify_sha256 "$DATA_DIR/futo-swipe/vocab_en.txt" "$FUTO_SWIPE_VOCAB_SHA256"; then
+      cp "$DATA_DIR/futo-swipe/vocab_en.txt" "$vocab_dest"
+    elif [ -n "$SHARED_GIT_DATA" ] && [ -s "$SHARED_GIT_DATA/futo-swipe/vocab_en.txt" ] && verify_sha256 "$SHARED_GIT_DATA/futo-swipe/vocab_en.txt" "$FUTO_SWIPE_VOCAB_SHA256"; then
+      cp "$SHARED_GIT_DATA/futo-swipe/vocab_en.txt" "$vocab_dest"
+    else
+      local gz_path="$SWIPE_CACHE_DIR/vocab_en.txt.gz"
+      resolve_or_download_verified "vocab_en.txt.gz" "$FUTO_SWIPE_VOCAB_URL" "$FUTO_SWIPE_VOCAB_GZ_SHA256" "$gz_path"
+      python3 - "$gz_path" "$vocab_cache" "$vocab_dest" "$FUTO_SWIPE_VOCAB_SHA256" <<'PY'
+import gzip, hashlib, os, shutil, sys
+gz_path, cache_dst, asset_dst, expected = sys.argv[1:5]
+os.makedirs(os.path.dirname(cache_dst), exist_ok=True)
+os.makedirs(os.path.dirname(asset_dst), exist_ok=True)
+tmp = f"{cache_dst}.tmp.{os.getpid()}"
+h = hashlib.sha256()
+with gzip.open(gz_path, "rb") as src, open(tmp, "wb") as out:
+    while True:
+        chunk = src.read(1 << 20)
+        if not chunk:
+            break
+        h.update(chunk)
+        out.write(chunk)
+if os.environ.get("TIGER_FUTO_SWIPE_SKIP_SHA256") != "1" and h.hexdigest() != expected:
+    os.remove(tmp)
+    raise SystemExit(f"[wind-android] ERROR: gunzipped vocab_en.txt sha256 mismatch: {h.hexdigest()} != {expected}")
+os.replace(tmp, cache_dst)
+if os.path.abspath(cache_dst) != os.path.abspath(asset_dst):
+    shutil.copy2(cache_dst, asset_dst)
+PY
+    fi
+  fi
+  echo "[wind-android] Staged full FUTO Swipe bundle into $SWIPE_ASSETS_DIR"
+}
+
+if [ "${TIGER_ANDROID_SKIP_SWIPE:-0}" != "1" ]; then
+  stage_futo_swipe_assets
+else
+  rm -rf "$SWIPE_ASSETS_DIR"
+  echo "[wind-android] Skipping FUTO Swipe assets (TIGER_ANDROID_SKIP_SWIPE=1)."
+fi
 
 python3 - "$ENGINE_ASSETS_DIR" <<'PY'
 import hashlib, json, os, sys

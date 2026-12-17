@@ -3079,6 +3079,39 @@ summary = "在字母键上往上滑/下滑时，输入数字或符号"
 detail = "具体符号可在「键盘布局 → 自定义键位」里调整。"
 default = true
 
+[[item]]
+page = "keys"
+section = "手势"
+key = "ui.android.glide_typing"
+source = "android"
+type = "toggle"
+title = "英文滑行输入"
+summary = "英文模式下滑动拼词，由 FUTO Swipe 驱动"
+detail = "仅英文模式字母层生效，支持 26 键、蜂巢与单手布局。抬手直接上屏首选，候选栏展示另 3 个备选词供一键替换，立即退格整词撤销。英文滑行由 FUTO Swipe 技术驱动。"
+default = true
+
+[[item]]
+page = "keys"
+section = "手势"
+key = "ui.android.glide_trail"
+source = "android"
+type = "toggle"
+title = "滑行轨迹"
+summary = "滑行时在键面上显示淡出拖尾"
+enabled_when = "ui.android.glide_typing"
+default = true
+
+[[item]]
+page = "keys"
+section = "手势"
+key = "ui.android.glide_preview"
+source = "android"
+type = "toggle"
+title = "滑行实时预览"
+summary = "拖动时在候选栏实时预览当前识别词"
+enabled_when = "ui.android.glide_typing"
+default = true
+
 # ═══ 工具栏与剪贴板 ═════════════════════════════════════════════
 
 [[item]]

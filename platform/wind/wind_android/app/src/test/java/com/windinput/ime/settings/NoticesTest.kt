@@ -40,6 +40,8 @@ class NoticesTest {
             "WindInputAndroid",
             "tiger_roots.tsv",
             "Qwen3",
+            "FUTO Swipe",
+            "swipe-library",
         )
         for (item in requiredCore) {
             assertTrue("notices.toml 缺少「$item」声明", item in names)
@@ -47,6 +49,8 @@ class NoticesTest {
         // MPL-2.0 §3.1-3.3 attribution check for WindInputAndroid
         val windNotice = notices.firstOrNull { "WindInputAndroid" in it.name }
         assertTrue("WindInputAndroid 声明必须标注 MPL-2.0", windNotice?.license == "MPL-2.0")
+        val futoNotice = notices.firstOrNull { "FUTO Swipe" in it.name }
+        assertTrue("FUTO Swipe 模型必须标注 FUTO-Model-Weights-1.0", futoNotice?.license == "FUTO-Model-Weights-1.0")
     }
 
     /**

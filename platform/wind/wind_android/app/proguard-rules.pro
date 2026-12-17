@@ -10,3 +10,9 @@
 # tomlj 的 ANTLR 解析器
 -dontwarn org.antlr.**
 -dontwarn org.checkerframework.**
+
+# FUTO Swipe JNI（libswipe_jni.so 与 libtiger_swipe_trie.so 按固定类名/签名反射构造与回调）
+-keep class org.futo.ml.inference.SwipeDecoder { *; }
+-keep class org.futo.ml.inference.SwipeDecoder$** { *; }
+-keep class com.windinput.ime.swipe.NativeSwipeTrie { *; }
+-keep class com.windinput.ime.swipe.NativeSwipeTrie$** { *; }

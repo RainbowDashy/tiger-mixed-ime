@@ -1,5 +1,5 @@
 // Modified 2026-12-14 for tiger-mixed-ime: extracts both assets/data (UI assets) and
-// assets/engine (core.tigerdict v5 with embedded companions, packs/**, *.bin, *.tgrnn) with
+// assets/engine (core.tigerdict v5 with embedded companions, packs/**, futo-swipe/**, *.bin, *.tgrnn) with
 // bundle-stamp upgrade cleanup (pruning stale models & legacy pre-v5 *.tsv files) while
 // preserving user/user_habits.db and user/config.json.
 
@@ -15,7 +15,7 @@ import java.io.IOException
 /**
  * Factory asset installer for Tiger Mixed IME:
  * - Extracts `assets/data` -> [DataDirs.dataDir] (UI icons, layouts, skins, keymaps, emoji)
- * - Extracts `assets/engine` -> [DataDirs.engineDir] (`core.tigerdict` v5 with embedded companions, `packs/`, `*.bin`, `*.tgrnn`)
+ * - Extracts `assets/engine` -> [DataDirs.engineDir] (`core.tigerdict` v5 with embedded companions, `packs/`, `futo-swipe/`, `*.bin`, `*.tgrnn`)
  *
  * Uses a combined `versionCode:lastUpdateTime:bundleStamp` marker so APK upgrades cleanly replace
  * stale dictionary/model binaries (and prune obsolete `*.bin` / `*.tgrnn` models & legacy pre-v5
@@ -50,6 +50,7 @@ class AssetsInstaller(private val context: Context, private val dirs: DataDirs) 
                 }
             }
             File(dirs.engineDir, "packs").deleteRecursively()
+            File(dirs.engineDir, "futo-swipe").deleteRecursively()
             copyAssetDir(ASSET_ENGINE_ROOT, dirs.engineDir)
             writeTextAtomically(engineMarker, current)
         }

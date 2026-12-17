@@ -76,6 +76,11 @@ import com.windinput.ime.settings.SettingsActivity
 import com.windinput.ime.settings.SUB_NUMPAD_SYMBOLS
 import com.windinput.ime.settings.GROUP_T9
 import com.windinput.ime.settings.schemeSub
+import com.windinput.ime.swipe.EnglishGlideEngine
+import com.windinput.ime.swipe.GlideCommitState
+import com.windinput.ime.swipe.GlideGeometry
+import com.windinput.ime.swipe.GlidePostProcessor
+import com.windinput.ime.swipe.GlideShiftMode
 import java.io.File
 
 /**
@@ -133,6 +138,30 @@ class WindInputImeService :
      */
     private var autoCapEnabled = true
 
+    /** 英文自动空格开关（设置项 ui.android.auto_space），与核心共用，供英文滑行上屏判断前导空格 */
+    private var autoSpaceEnabled = true
+
+    /** 英文滑行输入总开关（设置项 ui.android.glide_typing） */
+    private var glideTypingEnabled = true
+
+    /** FUTO Swipe 英文滑行引擎（仅在英文模式按需加载，中文模式零常驻开销） */
+    private lateinit var glideEngine: EnglishGlideEngine
+
+    /** 最近一次滑行直接上屏的词与另外 3 个备选词（一键原位替换 & 立即退格整词撤销） */
+    private var glideCommitState: GlideCommitState? = null
+
+    /** 候选栏当前展示的是滑行实时预览或滑行备选词（不走核心选词 / 续取 / 长按菜单 / 展开） */
+    private var glideCandidatesInBar = false
+
+    /** 候选栏当前是否处于滑行拖动实时预览态（点按无效，抬手或取消时清除） */
+    private var glidePreviewActive = false
+
+    /** 最近一次滑行上屏/替换后的期望光标绝对位置，用于甄别用户主动挪光标 */
+    private var glideCommitAnchor: Int? = null
+
+    /** 正在等待本端滑行上屏/替换引起的那次异步 onUpdateSelection 回报 */
+    private var glideAwaitingOwnSelection = false
+
     private lateinit var layoutRepository: LayoutRepository
     private lateinit var keymapRepository: KeymapRepository
     private lateinit var skinStore: com.windinput.ime.skin.SkinStore
@@ -175,6 +204,10 @@ class WindInputImeService :
         super.onCreate()
         val dirs = (application as WindInputApp).dataDirs
         dataDirs = dirs
+        glideEngine = EnglishGlideEngine(
+            swipeDir = dirs.swipeDir,
+            isAssetsReady = { !::session.isInitialized || (session as? DeferredSession)?.ready != false },
+        )
         layoutRepository = LayoutRepository(dirs)
         skinStore = dirs.skinStore()
         keymapRepository = KeymapRepository(dirs.keymapFile, editorFile = dirs.keymapEditorFile)
@@ -207,6 +240,7 @@ class WindInputImeService :
                     if (currentInputConnection != null) ready.focusGained()
                     barView?.setPreparing(false)
                     refreshSchemaKeys()
+                    maybePrewarmGlide()
                     // 第一次弹键盘时核心多半还没起来，方案卡片等到这里再弹
                     if (isInputViewShown) maybeShowFirstRunPicker()
                 },
@@ -279,6 +313,7 @@ class WindInputImeService :
 
     override fun onDestroy() {
         unregisterDirectBootUnlockReceiver()
+        if (::glideEngine.isInitialized) glideEngine.close()
         clipboardStore.stop()
         super.onDestroy()
     }
@@ -407,6 +442,10 @@ class WindInputImeService :
         const val KEY_ONE_HAND = "ui.android.one_hand"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
         const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
+        const val KEY_GLIDE_TYPING = "ui.android.glide_typing"
+        const val KEY_GLIDE_TRAIL = "ui.android.glide_trail"
+        const val KEY_GLIDE_PREVIEW = "ui.android.glide_preview"
+        const val GLIDE_CONTEXT_CHARS = 256
 
         /** 用九宫格布局的方案 id 集合（statePrefs）：布局按方案记，键盘列表里选哪格就记哪种 */
         const val KEY_T9_SCHEMAS = "t9_schemas"
@@ -545,6 +584,11 @@ class WindInputImeService :
         // 只露条区的模式下空闲时屏幕上什么都没有，但窗口在系统眼里是「显示着」的：
         // 交给基类会把这一下返回当成「收起输入法」吃掉，用户得按两下才退得出页面
         if (keyCode == KeyEvent.KEYCODE_BACK && hardKeyboardOnly && !composing) return false
+        if ((glideCommitState != null || glideCandidatesInBar) &&
+            !KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK
+        ) {
+            clearGlideState()
+        }
         // 一次按压归谁，在首次按下时定；按住产生的重复按下沿用，不能半途换手——
         // 否则按住退格删完编码后，应用收到的是一串没有首次按下、也没有抬起的重复事件
         if (event.repeatCount > 0) {
@@ -654,6 +698,7 @@ class WindInputImeService :
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
         lastInlinePreedit = ""
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
+        clearGlideState()
         // 先定学习开关再给焦点：焦点一到，引擎就可能开始记东西
         fieldSuspendsLearning = suspendsLearning(attribute?.inputType ?: 0, attribute?.imeOptions ?: 0)
         applyLearningSuspended()
@@ -704,6 +749,7 @@ class WindInputImeService :
         KeyHaptics.warmUp()
         backspaceSwipeOn = userConfig.getBoolean("ui.android.gesture_backspace_select", true)
         longPressDelayMs = userConfig.getInt("ui.android.long_press_delay", 300)
+        glideTypingEnabled = userConfig.getBoolean(KEY_GLIDE_TYPING, true)
         keyboardWindow?.keyboardView?.apply {
             soundEnabled = userConfig.getBoolean("ui.android.sound", false)
             previewEnabled = userConfig.getBoolean("ui.android.key_preview", false)
@@ -713,6 +759,9 @@ class WindInputImeService :
             backspaceSwipeEnabled = backspaceSwipeOn
             swipeSymbolsEnabled = userConfig.getBoolean("ui.android.gesture_swipe_symbols", true)
             showSwipeHints = userConfig.getBoolean("ui.android.show_swipe_hints", true)
+            glideTypingEnabled = this@WindInputImeService.glideTypingEnabled && !directInput
+            glideTrailEnabled = userConfig.getBoolean(KEY_GLIDE_TRAIL, true)
+            glidePreviewEnabled = userConfig.getBoolean(KEY_GLIDE_PREVIEW, true)
             enterLabel = enterActionLabel(info)
         }
         barView?.candidateBar?.textSizeSp = userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat()
@@ -726,7 +775,8 @@ class WindInputImeService :
         barView?.suggestionSeconds = userConfig.getInt("ui.android.clip_suggestion_seconds", 30)
         inlinePreedit = userConfig.getBoolean("ui.android.inline_preedit", false)
         autoCapEnabled = userConfig.getBoolean("ui.android.auto_cap", true)
-        session.setAutoSpace(userConfig.getBoolean("ui.android.auto_space", true))
+        autoSpaceEnabled = userConfig.getBoolean("ui.android.auto_space", true)
+        session.setAutoSpace(autoSpaceEnabled)
         session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
         selecting = false
         applyGaps()
@@ -734,6 +784,7 @@ class WindInputImeService :
         applyEditorScene(info)
         refreshSchemaKeys()
         syncKeymapRuntimeState(forceRefresh = true)
+        maybePrewarmGlide()
         maybeShowFirstRunPicker()
     }
 
@@ -743,6 +794,7 @@ class WindInputImeService :
         candidatesStart: Int, candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        onGlideSelectionUpdate(newSelStart, newSelEnd)
         updateAutoCaps()
         deleteUndo.onSelectionUpdate(oldSelStart, oldSelEnd, newSelStart, newSelEnd, SystemClock.uptimeMillis())
         // 挂着内联编码时光标前是组合区里的码，不是正文；组合开始前报的那份仍然对
@@ -831,6 +883,7 @@ class WindInputImeService :
      * 否则那串灰字会留在正文里。空组合时两步都是空操作，随便调。
      */
     private fun abandonComposition() {
+        clearGlideState()
         session.reset()
         currentInputConnection?.let(::clearInlineComposition)
     }
@@ -900,6 +953,7 @@ class WindInputImeService :
 
     override fun onFinishInput() {
         consumedHardKeys.clear()
+        clearGlideState()
         session.focusLost()
         super.onFinishInput()
     }
@@ -921,6 +975,7 @@ class WindInputImeService :
 
         directInput = isPasswordField(info)
         if (directInput) {
+            clearGlideState()
             session.reset()
         }
 
@@ -928,6 +983,7 @@ class WindInputImeService :
             clazz == InputType.TYPE_CLASS_PHONE ||
             clazz == InputType.TYPE_CLASS_DATETIME
         keyboardWindow?.keyboardView?.let { kv ->
+            kv.glideTypingEnabled = glideTypingEnabled && !directInput
             kv.setLayer(if (numericScene) KeyboardLayer.NUMBER else KeyboardLayer.LETTERS)
             val phone = clazz == InputType.TYPE_CLASS_PHONE
             kv.sideSymbols = if (phone) {
@@ -1097,9 +1153,10 @@ class WindInputImeService :
         when (event) {
             is UiEvent.Edits -> applyEdits(ic ?: return, event.ops)
             is UiEvent.Candidates -> {
-                // 引擎推来真候选：条区不再是符号页的历史
+                // 引擎推来真候选：条区不再是符号页的历史 / 滑行备选
                 symbolHistoryInBar = false
                 t9SymbolsInBar = false
+                clearGlideBarStateOnly()
                 // 推送帧只用来画编码栏（编码/短称/页码）；候选列表另行**拉取**——
                 // 帧里的是当页 6~9 条，装不下一条可滚动的长列表。
                 val page = if (!event.hasCandidates) {
@@ -1158,8 +1215,11 @@ class WindInputImeService :
             }
             is UiEvent.Status -> {
                 modeLabel = event.iconLabel.ifEmpty { if (event.chineseMode) "虎" else "英" }
+                val wasLatin = latinInput
                 latinInput = event.latinInput
+                if (wasLatin && !latinInput) clearGlideState()
                 refreshSchemaKeys()
+                if (latinInput && !directInput && glideTypingEnabled) maybePrewarmGlide()
                 // 键面标点形态跟引擎的真值走：英文模式或关了中文标点，键面就显示 ASCII
                 keyboardWindow?.keyboardView?.chinesePunct = event.chineseMode && event.chinesePunct
                 quickPanelWindow?.updateStatus(event)
@@ -1355,8 +1415,13 @@ class WindInputImeService :
 
     override fun onKeyAction(action: KeyAction, shifted: Boolean) {
         when (action) {
-            KeyAction.Backspace -> recordBackwardDelete { performKeyAction(action, shifted) }
+            KeyAction.Backspace -> {
+                if (tryUndoGlidedWord()) return
+                clearGlideState()
+                recordBackwardDelete { performKeyAction(action, shifted) }
+            }
             else -> {
+                clearGlideState()
                 // 输入任何字符都让「恢复刚删的」作废：之后再恢复会插到新字后面
                 if (action is KeyAction.Text || action is KeyAction.Commit ||
                     action == KeyAction.Space || action == KeyAction.Enter
@@ -1497,7 +1562,10 @@ class WindInputImeService :
     private val switchHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val showSwitching = Runnable { barView?.setPreparing(true) }
 
-    override fun onCandidateLongPressed(index: Int) = showCandidateMenu(index)
+    override fun onCandidateLongPressed(index: Int) {
+        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
+        showCandidateMenu(index)
+    }
 
     override fun onExpandedCandidateLongPressed(index: Int) = showCandidateMenu(index)
 
@@ -1555,6 +1623,10 @@ class WindInputImeService :
     }
 
     override fun onCandidateSelected(index: Int) {
+        if (glideCandidatesInBar) {
+            if (!glidePreviewActive) onGlideAlternativeSelected(index)
+            return
+        }
         if (t9SymbolsInBar) {
             loadedCandidates.getOrNull(index)?.let {
                 hideT9Symbols()
@@ -1583,6 +1655,7 @@ class WindInputImeService :
      * 「还有没有」的真值在核心，视图自己记一份必然漂移。
      */
     override fun onNeedMoreCandidates() {
+        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
         if (loadedCandidates.size >= candidateTotal) return
         val page = session.candidateWindow(loadedCandidates.size, CANDIDATE_CHUNK)
         if (page.rebuilt) {
@@ -1881,6 +1954,7 @@ class WindInputImeService :
     /** 空格滑动移光标 */
     override fun onCursorMove(delta: Int) {
         if (delta == 0) return
+        clearGlideState()
         val keyCode =
             if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(keyCode) }
@@ -1894,6 +1968,7 @@ class WindInputImeService :
      * 有编码时整个手势等价于清空编码（抬手时做，见 [onBackspaceSwipeDelete]）。
      */
     override fun onBackspaceSelect(count: Int) {
+        clearGlideState()
         if (composing || count <= 0) return
         val ic = currentInputConnection ?: return
         val extracted = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return
@@ -1906,6 +1981,7 @@ class WindInputImeService :
 
     /** 退格滑动抬手：有编码 → 清空编码；否则删除选区 */
     override fun onBackspaceSwipeDelete() {
+        clearGlideState()
         if (composing) {
             abandonComposition()
             return
@@ -1923,6 +1999,7 @@ class WindInputImeService :
      * 有选区先删选区。同样包在批处理里，文本框撤销栈可整体找回
      */
     override fun onBackspaceDeleteBeforeCursor() {
+        clearGlideState()
         if (composing) {
             abandonComposition()
             return
@@ -1965,6 +2042,7 @@ class WindInputImeService :
      * 误清了可以在编辑面板「撤销」找回（文本框自带的撤销栈）
      */
     override fun onBackspaceClearAll() {
+        clearGlideState()
         if (composing) {
             abandonComposition()
             return
@@ -2026,6 +2104,7 @@ class WindInputImeService :
      * 恢复前同步核对光标仍在记录点，不在就作废不放——防止把旧内容插到别处
      */
     override fun onBackspaceRestore() {
+        clearGlideState()
         if (composing) return
         val ic = currentInputConnection ?: return
         val sel = selectionOf(ic) ?: return
@@ -2073,6 +2152,7 @@ class WindInputImeService :
     override fun quickSchemas(): List<SchemaEntry> = HiddenSchemas.visible(session.schemas(), hiddenSchemas())
 
     override fun onOpenPanel(target: QuickPanelWindow.Target) {
+        clearGlideState()
         val wm = windowManager ?: return
         when (target) {
             QuickPanelWindow.Target.EMOJI -> emojiWindow?.let { wm.show(it) }
@@ -2256,6 +2336,7 @@ class WindInputImeService :
     }
 
     override fun onToggleExpanded() {
+        if (glideCandidatesInBar) return
         val wm = windowManager ?: return
         if (wm.current === expandedCandidatesWindow) {
             wm.showKeyboard()
@@ -2268,6 +2349,7 @@ class WindInputImeService :
     }
 
     override fun onPasteSuggestion(text: String) {
+        clearGlideState()
         currentInputConnection?.commitText(text, 1)
     }
 
@@ -2306,6 +2388,7 @@ class WindInputImeService :
      * 拿不到 ExtractedText 的宿主（极少数自绘编辑器）退回方向键，能移不能选。
      */
     override fun onEditAction(action: TextEditingWindow.EditAction) {
+        clearGlideState()
         val ic = currentInputConnection ?: return
         when (action) {
             TextEditingWindow.EditAction.TOGGLE_SELECT -> {
@@ -2410,6 +2493,7 @@ class WindInputImeService :
     override fun onPickImage(id: String) {}
 
     override fun onPasteText(text: String) {
+        clearGlideState()
         currentInputConnection?.commitText(text, 1)
         windowManager?.showKeyboard()
     }
@@ -2433,6 +2517,7 @@ class WindInputImeService :
     private var t9SymbolsInBar = false
 
     private fun showT9Symbols() {
+        clearGlideBarStateOnly()
         t9SymbolsInBar = true
         loadedCandidates = T9_BAR_SYMBOLS
         loadedComments = emptyList()
@@ -2457,6 +2542,7 @@ class WindInputImeService :
             if (composing) return
             val recent = recentSymbolStore.list()
             if (recent.isEmpty()) return
+            clearGlideBarStateOnly()
             symbolHistoryInBar = true
             loadedCandidates = recent
             loadedComments = emptyList()
@@ -2492,6 +2578,7 @@ class WindInputImeService :
      * 字符却已插到了它前面。选词是同步回调，上屏顺序有保证。
      */
     private fun commitDirect(text: String) {
+        clearGlideState()
         deleteUndo.invalidate()
         if (composing && !directInput) {
             if (loadedCandidates.isNotEmpty()) {
@@ -2506,5 +2593,289 @@ class WindInputImeService :
     override fun onEmojiBackspace() {
         // KEYCODE_DEL 由编辑器按字素删除，代理链正确处理 emoji 代理对
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+    }
+
+    // ── 英文滑行输入（FUTO Swipe）─────────────────────────────────
+
+    private fun maybePrewarmGlide() {
+        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled) return
+        if ((session as? DeferredSession)?.ready == false) return
+        glideEngine.prewarm(keyboardWindow?.keyboardView?.currentGlideLayout())
+    }
+
+    override fun onGlideLayoutChanged(spec: GlideGeometry.LayoutSpec) {
+        if (::glideEngine.isInitialized) {
+            glideEngine.updateLayout(spec)
+        }
+    }
+
+    override fun onGlidePreview(
+        spec: GlideGeometry.LayoutSpec,
+        x: FloatArray,
+        y: FloatArray,
+        t: LongArray,
+        count: Int,
+        shiftMode: GlideShiftMode,
+    ) {
+        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled || composing) return
+        val previewEditorSession = editorSession
+        val beforeCursor = currentInputConnection
+            ?.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val contextWords = if (manualIncognito || fieldSuspendsLearning) {
+            emptyList()
+        } else {
+            GlidePostProcessor.extractContextWords(beforeCursor)
+        }
+        val leadingSpace = GlidePostProcessor.needsLeadingSpace(beforeCursor, autoSpaceEnabled)
+        val effShift = computeEffectiveGlideShift(shiftMode, beforeCursor, leadingSpace)
+
+        glideEngine.requestPreview(spec, x, y, t, count, contextWords) { word ->
+            if (previewEditorSession != editorSession || directInput || !latinInput || !glideTypingEnabled || composing) {
+                return@requestPreview
+            }
+            if (word.isNullOrBlank()) return@requestPreview
+            val formatted = GlidePostProcessor.applyCapitalization(word.trim(), effShift)
+            showGlideBar(listOf(formatted), preview = true)
+        }
+    }
+
+    override fun onGlideCommit(
+        spec: GlideGeometry.LayoutSpec,
+        x: FloatArray,
+        y: FloatArray,
+        t: LongArray,
+        count: Int,
+        shiftMode: GlideShiftMode,
+    ) {
+        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled || composing) {
+            clearGlideBarOnly()
+            return
+        }
+        val commitEditorSession = editorSession
+        val icAtStart = currentInputConnection ?: run {
+            clearGlideBarOnly()
+            return
+        }
+        val beforeCursor = icAtStart.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val contextWords = if (manualIncognito || fieldSuspendsLearning) {
+            emptyList()
+        } else {
+            GlidePostProcessor.extractContextWords(beforeCursor)
+        }
+
+        glideEngine.requestCommit(spec, x, y, t, count, contextWords) { rawWords ->
+            if (commitEditorSession != editorSession || directInput || !latinInput || !glideTypingEnabled || composing) {
+                clearGlideState(cancelEngine = false)
+                return@requestCommit
+            }
+            val ic = currentInputConnection ?: run {
+                clearGlideState(cancelEngine = false)
+                return@requestCommit
+            }
+            // Re-read editor text at commit time so FIFO back-to-back glides see the just-committed previous word.
+            val liveBefore = ic.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
+            val leadingSpace = GlidePostProcessor.needsLeadingSpace(liveBefore, autoSpaceEnabled)
+            val effShift = computeEffectiveGlideShift(shiftMode, liveBefore, leadingSpace)
+            val state = GlidePostProcessor.buildCommitState(rawWords, effShift, leadingSpace)
+            if (state == null) {
+                clearGlideBarOnly()
+                updateAutoCaps()
+                return@requestCommit
+            }
+            barView?.dismissClipSuggestion()
+            deleteUndo.invalidate()
+            val textToCommit = state.committedTextWithSpace
+            val selBefore = selectionOf(ic)
+            ic.commitText(textToCommit, 1)
+            // Compute expected anchor from selBefore first: async InputConnections (WebView/Compose)
+            // may return stale pre-commit offsets from a synchronous post-edit selectionOf(ic).
+            glideCommitAnchor = if (selBefore != null) {
+                minOf(selBefore[0], selBefore[1]) + textToCommit.length
+            } else {
+                selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
+            }
+            glideAwaitingOwnSelection = glideCommitAnchor != null
+            glideCommitState = state
+            if (state.alternatives.isNotEmpty()) {
+                showGlideBar(state.alternatives, preview = false)
+            } else {
+                clearGlideBarOnly()
+            }
+            reportPrecedingText()
+            updateAutoCaps()
+        }
+    }
+
+    override fun onGlideCancel() {
+        clearGlideState(cancelEngine = true)
+    }
+
+    private fun computeEffectiveGlideShift(
+        requested: GlideShiftMode,
+        beforeCursor: String,
+        leadingSpace: Boolean,
+    ): GlideShiftMode {
+        val info = currentInputEditorInfo
+        val allowAutoCap = autoCapEnabled && info != null && !noAutoCapField(info)
+        val inputType = info?.inputType ?: 0
+        val capSentences = allowAutoCap && (inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
+        val capWords = allowAutoCap && (inputType and InputType.TYPE_TEXT_FLAG_CAP_WORDS) != 0
+        return GlidePostProcessor.effectiveShiftMode(
+            requested = requested,
+            textBeforeCursor = beforeCursor,
+            leadingSpace = leadingSpace,
+            capSentences = capSentences,
+            capWords = capWords,
+        )
+    }
+
+    private fun onGlideAlternativeSelected(index: Int) {
+        val state = glideCommitState ?: run {
+            clearGlideState(cancelEngine = false)
+            return
+        }
+        val (picked, deleteCp, nextState) = state.pickAlternative(index) ?: return
+        val ic = currentInputConnection ?: run {
+            clearGlideState(cancelEngine = false)
+            return
+        }
+        val before = ic.getTextBeforeCursor(state.committedWord.length, 0)?.toString()
+        if (before != null && before != state.committedWord) {
+            clearGlideState(cancelEngine = false)
+            return
+        }
+        val selBefore = selectionOf(ic)
+        val oldLen = state.committedWord.length
+        deleteUndo.invalidate()
+        ic.beginBatchEdit()
+        try {
+            ic.deleteSurroundingTextInCodePoints(deleteCp, 0)
+            ic.commitText(picked, 1)
+        } finally {
+            ic.endBatchEdit()
+        }
+        val baseCursor = selBefore?.takeIf { it[0] == it[1] }?.get(0) ?: glideCommitAnchor
+        glideCommitAnchor = if (baseCursor != null) {
+            (baseCursor - oldLen + picked.length).coerceAtLeast(0)
+        } else {
+            selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
+        }
+        glideAwaitingOwnSelection = glideCommitAnchor != null
+        glideCommitState = nextState
+        showGlideBar(nextState.alternatives, preview = false)
+        reportPrecedingText()
+        updateAutoCaps()
+    }
+
+    /**
+     * 滑行后立即按退格（或蜂巢左滑首步）：整词删除刚上屏的滑行词（含自动补出的前导空格），
+     * 并写入 [deleteUndo] 以便退格下滑一键恢复。
+     */
+    private fun tryUndoGlidedWord(): Boolean {
+        val state = glideCommitState ?: return false
+        if (composing || directInput) {
+            clearGlideState()
+            return false
+        }
+        val ic = currentInputConnection ?: return false
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            clearGlideState()
+            return false
+        }
+        val expected = state.committedTextWithSpace
+        val before = ic.getTextBeforeCursor(expected.length, 0)?.toString()
+        if (before != null && before != expected) {
+            clearGlideState()
+            return false
+        }
+        val selBefore = selectionOf(ic)
+        val expectedAnchor = selBefore?.takeIf { it[0] == it[1] }?.get(0)
+            ?.let { (it - expected.length).coerceAtLeast(0) }
+            ?: glideCommitAnchor?.let { (it - expected.length).coerceAtLeast(0) }
+        clearGlideState()
+        ic.beginBatchEdit()
+        try {
+            ic.deleteSurroundingTextInCodePoints(state.totalUndoCodePoints, 0)
+        } finally {
+            ic.endBatchEdit()
+        }
+        if (expectedAnchor != null) {
+            if (!directInput) deleteUndo.record(expected, "", expectedAnchor)
+        } else {
+            recordDeleted(ic, expected, "")
+        }
+        reportPrecedingText()
+        updateAutoCaps()
+        return true
+    }
+
+    private fun onGlideSelectionUpdate(newSelStart: Int, newSelEnd: Int) {
+        if (glideCommitState == null) return
+        val anchor = glideCommitAnchor ?: return
+        val atAnchor = newSelStart == anchor && newSelEnd == anchor
+        if (glideAwaitingOwnSelection) {
+            if (atAnchor) glideAwaitingOwnSelection = false
+            return
+        }
+        if (!atAnchor) {
+            clearGlideState(cancelEngine = false)
+        }
+    }
+
+    private fun showGlideBar(items: List<String>, preview: Boolean) {
+        symbolHistoryInBar = false
+        t9SymbolsInBar = false
+        glideCandidatesInBar = items.isNotEmpty()
+        glidePreviewActive = preview && items.isNotEmpty()
+        loadedCandidates = items
+        loadedComments = emptyList()
+        loadedSegments = emptyList()
+        candidateTotal = items.size
+        barView?.setCandidateFrame(
+            items = items,
+            preedit = "",
+            modeLabel = "",
+            page = 1,
+            totalPages = 1,
+            allowExpand = false,
+        )
+    }
+
+    private fun clearGlideBarOnly() {
+        val wasInBar = glideCandidatesInBar
+        glideCandidatesInBar = false
+        glidePreviewActive = false
+        if (wasInBar && !composing && !symbolHistoryInBar && !t9SymbolsInBar) {
+            loadedCandidates = emptyList()
+            loadedComments = emptyList()
+            loadedSegments = emptyList()
+            candidateTotal = 0
+            barView?.setCandidateFrame(
+                items = emptyList(),
+                preedit = "",
+                modeLabel = "",
+                page = 1,
+                totalPages = 1,
+            )
+        }
+    }
+
+    private fun clearGlideBarStateOnly() {
+        glideCandidatesInBar = false
+        glidePreviewActive = false
+        glideCommitState = null
+        glideCommitAnchor = null
+        glideAwaitingOwnSelection = false
+    }
+
+    private fun clearGlideState(cancelEngine: Boolean = true) {
+        if (cancelEngine && ::glideEngine.isInitialized) {
+            glideEngine.cancelPending()
+        }
+        glideCommitState = null
+        glideCommitAnchor = null
+        glideAwaitingOwnSelection = false
+        clearGlideBarOnly()
     }
 }

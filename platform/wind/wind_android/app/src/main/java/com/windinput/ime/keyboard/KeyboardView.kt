@@ -2,6 +2,7 @@ package com.windinput.ime.keyboard
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.CornerPathEffect
 import android.graphics.Paint
 import android.graphics.Path
@@ -19,6 +20,8 @@ import com.windinput.ime.keyboard.keymap.KeyOutput
 import com.windinput.ime.keyboard.keymap.KeyTemplate
 import com.windinput.ime.keyboard.keymap.KeymapMerge
 import com.windinput.ime.panels.PanelScaffold
+import com.windinput.ime.swipe.GlideGeometry
+import com.windinput.ime.swipe.GlideShiftMode
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -41,6 +44,11 @@ class KeyboardView(context: Context) : View(context) {
         /** 左列各格的无障碍节点 id 起点（键的 id 是键位下标，远小于它） */
         const val SIDE_A11Y_BASE = 10_000
 
+        /** 英文滑行轨迹点上限、实时预览节流间隔与拖尾保留/淡出时长 */
+        const val GLIDE_MAX_POINTS = 1024
+        const val GLIDE_PREVIEW_INTERVAL_MS = 70L
+        const val GLIDE_TRAIL_WINDOW_MS = 260L
+        const val GLIDE_TRAIL_FADE_MS = 140L
     }
 
     interface Listener {
@@ -96,6 +104,32 @@ class KeyboardView(context: Context) : View(context) {
          * [t9] = 九宫格拼音的标点列（否则是数字键盘那一列）。
          */
         fun onSideCustomize(t9: Boolean) = Unit
+
+        /** 英文滑行布局几何已更新（26 键 / 蜂巢 5·5 / 单手 / 旋转） */
+        fun onGlideLayoutChanged(spec: GlideGeometry.LayoutSpec) = Unit
+
+        /** 英文滑行拖动中的实时预览请求 */
+        fun onGlidePreview(
+            spec: GlideGeometry.LayoutSpec,
+            x: FloatArray,
+            y: FloatArray,
+            t: LongArray,
+            count: Int,
+            shiftMode: GlideShiftMode,
+        ) = Unit
+
+        /** 英文滑行抬手最终识别提交 */
+        fun onGlideCommit(
+            spec: GlideGeometry.LayoutSpec,
+            x: FloatArray,
+            y: FloatArray,
+            t: LongArray,
+            count: Int,
+            shiftMode: GlideShiftMode,
+        ) = Unit
+
+        /** 英文滑行手势被系统取消 */
+        fun onGlideCancel() = Unit
     }
 
     /** 长按菜单的内容：[selected] 为初始选中（通常是当前状态，如当前方案） */
@@ -143,6 +177,18 @@ class KeyboardView(context: Context) : View(context) {
     var spaceLongPressEnabled = false
     var backspaceSwipeEnabled = true
     var swipeSymbolsEnabled = true
+
+    /** 英文滑行输入开关（仅英文模式字母层生效；支持 26 键、蜂巢 5·5 与单手模式；默认滑行优先） */
+    var glideTypingEnabled = true
+
+    /** 英文滑行轨迹拖尾显示开关 */
+    var glideTrailEnabled = true
+
+    /** 英文滑行拖动时在候选栏显示实时预览 */
+    var glidePreviewEnabled = true
+
+    /** 当前已测量的英文滑行几何规格（26 键走 QWERTY 精修，蜂巢走布局无关编码器） */
+    fun currentGlideLayout(): GlideGeometry.LayoutSpec? = glideLayoutSpec
 
     /**
      * 中文标点形态开关：键面、角标、长按气泡里的标点按它显示成「，。？」还是「,.?」。
@@ -525,6 +571,41 @@ class KeyboardView(context: Context) : View(context) {
     private var spaceSwipeActive = false
     private var lastStepX = 0f
 
+    // ── 英文滑行手势状态（FUTO 优先：仅英文模式字母层生效，复用缓冲零分配） ──
+    private var glideLayoutSpec: GlideGeometry.LayoutSpec? = null
+    private var glideEligible = false
+    private var glideActive = false
+    private var glideShiftMode = GlideShiftMode.NONE
+    private var glideCount = 0
+    private var glideX = FloatArray(256)
+    private var glideY = FloatArray(256)
+    private var glideT = LongArray(256)
+    private var lastGlidePreviewAt = 0L
+
+    private var trailCount = 0
+    private var trailX = FloatArray(256)
+    private var trailY = FloatArray(256)
+    private var trailT = LongArray(256)
+    private var trailFadeEndMs = 0L
+    private var trailFadeStartMs = 0L
+
+    private val glideTrailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val glideActivatePx: Float
+        get() = maxOf(touchSlopPx * 1.6f, 18f * density)
+
+    private val isGlideModeActive: Boolean
+        get() = glideTypingEnabled && englishMode && layer == KeyboardLayer.LETTERS && glideLayoutSpec != null
+
+    private fun isGlideLetterKey(key: KeyDef?): Boolean {
+        val ch = (key?.action as? KeyAction.Text)?.char ?: return false
+        return ch in 'a'..'z'
+    }
+
     /** 蜂巢布局全局左滑删除 / 右滑恢复手势机（与空格移光标共存：空格开着移光标时留给光标，其余键走全局划动） */
     private val hexSwipe = HexSwipeMachine(
         activatePx = 34f * density,
@@ -637,6 +718,8 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        if (glideActive) listener?.onGlideCancel()
+        resetGlideState(clearTrail = true)
         backspaceGesture.cancel()
         hexSwipe.reset()
         hexTapCancelled = false
@@ -716,8 +799,50 @@ class KeyboardView(context: Context) : View(context) {
             sideRect = computeSideRect(width)
             updateSystemGestureExclusion(width, viewHeight)
         }
+        rebuildGlideLayoutSpec()
         // 键位变了（换层、改尺寸）：旧的虚拟节点作废，让无障碍服务重取
         if (a11yAttached) a11y.invalidateRoot()
+    }
+
+    private fun rebuildGlideLayoutSpec() {
+        if (layer != KeyboardLayer.LETTERS) {
+            glideLayoutSpec = null
+            return
+        }
+        val boxes = if (isHexActive) {
+            hexCells.mapNotNull { c ->
+                val ch = (c.key.action as? KeyAction.Text)?.char ?: return@mapNotNull null
+                if (ch !in 'a'..'z') return@mapNotNull null
+                GlideGeometry.KeyBox(
+                    ch = ch,
+                    cx = c.cx,
+                    cy = c.cy,
+                    left = c.bounds.left,
+                    top = c.bounds.top,
+                    right = c.bounds.right,
+                    bottom = c.bounds.bottom,
+                )
+            }
+        } else {
+            keyBounds.mapNotNull { kb ->
+                val ch = (kb.key.action as? KeyAction.Text)?.char ?: return@mapNotNull null
+                if (ch !in 'a'..'z') return@mapNotNull null
+                GlideGeometry.KeyBox(
+                    ch = ch,
+                    cx = kb.rect.centerX(),
+                    cy = kb.rect.centerY(),
+                    left = kb.rect.left,
+                    top = kb.rect.top,
+                    right = kb.rect.right,
+                    bottom = kb.rect.bottom,
+                )
+            }
+        }
+        val spec = GlideGeometry.buildLayoutSpec(boxes, isHex = isHexActive)
+        glideLayoutSpec = spec
+        if (spec != null) {
+            listener?.onGlideLayoutChanged(spec)
+        }
     }
 
     /**
@@ -915,6 +1040,7 @@ class KeyboardView(context: Context) : View(context) {
         if (isHexActive) {
             if (highlightKey != null) highlightFrames++
             drawHexKeys(canvas)
+            drawGlideTrail(canvas)
             return
         }
         drawSide(canvas)
@@ -1001,6 +1127,66 @@ class KeyboardView(context: Context) : View(context) {
                     canvas.drawText(text, rect.right - 5 * density, rect.top + 13 * density, hintPaint)
                 }
             }
+        }
+        drawGlideTrail(canvas)
+    }
+
+    private fun drawGlideTrail(canvas: Canvas) {
+        if (!glideTrailEnabled) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val active = glideActive && glideCount >= 2
+        val fading = !active && trailCount >= 2 && now < trailFadeEndMs
+        if (!active && !fading) {
+            if (trailCount > 0 && now >= trailFadeEndMs) {
+                trailCount = 0
+                trailFadeEndMs = 0L
+            }
+            return
+        }
+
+        val xs = if (active) glideX else trailX
+        val ys = if (active) glideY else trailY
+        val ts = if (active) glideT else trailT
+        val count = if (active) glideCount else trailCount
+        val fadeFactor = if (fading) {
+            val dur = (trailFadeEndMs - trailFadeStartMs).coerceAtLeast(1L).toFloat()
+            ((trailFadeEndMs - now).toFloat() / dur).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+
+        val latestT = ts[count - 1]
+        val cutoffT = latestT - GLIDE_TRAIL_WINDOW_MS
+        var startIdx = count - 2
+        while (startIdx > 0 && ts[startIdx] > cutoffT) {
+            startIdx--
+        }
+
+        val accent = palette.accent
+        val r = Color.red(accent)
+        val g = Color.green(accent)
+        val b = Color.blue(accent)
+        val maxStroke = 6.5f * density
+        val minStroke = 1.6f * density
+        val segCount = (count - 1 - startIdx).coerceAtLeast(1)
+
+        for (i in startIdx until count - 1) {
+            val progress = ((i - startIdx + 1).toFloat() / segCount.toFloat()).coerceIn(0f, 1f)
+            val ageAlpha = if (active) {
+                val age = (latestT - ts[i + 1]).coerceAtLeast(0L).toFloat()
+                (1f - age / GLIDE_TRAIL_WINDOW_MS).coerceIn(0.08f, 1f)
+            } else {
+                progress
+            }
+            val alpha = (210f * progress * ageAlpha * fadeFactor).toInt().coerceIn(0, 255)
+            if (alpha <= 2) continue
+            glideTrailPaint.color = Color.argb(alpha, r, g, b)
+            glideTrailPaint.strokeWidth = minStroke + (maxStroke - minStroke) * progress
+            canvas.drawLine(xs[i], ys[i], xs[i + 1], ys[i + 1], glideTrailPaint)
+        }
+
+        if (fading) {
+            postInvalidateOnAnimation()
         }
     }
 
@@ -1266,10 +1452,10 @@ class KeyboardView(context: Context) : View(context) {
                     startSideTouch(event)
                     return true
                 }
-                startPress(event.getPointerId(0), event.x, event.y)
+                startPress(event.getPointerId(0), event.x, event.y, event.eventTime)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // 上一指正处在手势里（气泡选字、空格移光标、退格扩选/连删、长按）时不打断它
+                // 上一指正处在手势里（气泡选字、空格移光标、退格扩选/连删、长按、英文滑行）时不打断它
                 if (pressedKey != null && gestureInProgress()) {
                     KeyDropStats.global.record(KeyDropStats.Reason.SECOND_FINGER_IGNORED)
                     return true
@@ -1283,20 +1469,41 @@ class KeyboardView(context: Context) : View(context) {
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     return true
                 }
-                startPress(event.getPointerId(i), event.getX(i), event.getY(i))
+                startPress(event.getPointerId(i), event.getX(i), event.getY(i), event.eventTime)
             }
             MotionEvent.ACTION_MOVE -> {
                 val i = event.findPointerIndex(activePointerId)
-                if (i >= 0) movePress(event.getX(i), event.getY(i))
+                if (i >= 0) {
+                    if (glideEligible && !popupManager.isPopupShown) {
+                        val hCount = event.historySize
+                        for (h in 0 until hCount) {
+                            movePress(
+                                event.getHistoricalX(i, h),
+                                event.getHistoricalY(i, h),
+                                event.getHistoricalEventTime(h),
+                                allowPreview = false,
+                            )
+                        }
+                    }
+                    movePress(event.getX(i), event.getY(i), event.eventTime, allowPreview = true)
+                }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (event.getPointerId(event.actionIndex) == activePointerId) finishPress()
+                val idx = event.actionIndex
+                if (event.getPointerId(idx) == activePointerId) {
+                    finishPress(event.getX(idx), event.getY(idx), event.eventTime)
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                }
             }
             MotionEvent.ACTION_UP -> {
-                if (event.getPointerId(0) == activePointerId) finishPress()
+                if (event.getPointerId(0) == activePointerId) {
+                    finishPress(event.x, event.y, event.eventTime)
+                }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (glideActive) listener?.onGlideCancel()
+                resetGlideState(clearTrail = true)
                 if (pressedKey != null) KeyDropStats.global.record(KeyDropStats.Reason.CANCEL_ACTION)
                 cancelPress()
                 activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -1306,10 +1513,43 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun gestureInProgress(): Boolean =
-        popupManager.isPopupShown || swipeShown || swipeDownShown || spaceSwipeActive || backspaceGesture.isEngaged ||
-            hexSwipe.isActive || longPressFired
+        glideActive || popupManager.isPopupShown || swipeShown || swipeDownShown || spaceSwipeActive ||
+            backspaceGesture.isEngaged || hexSwipe.isActive || longPressFired
 
-    private fun startPress(pointerId: Int, x: Float, y: Float) {
+    private fun resetGlideState(clearTrail: Boolean) {
+        glideEligible = false
+        glideActive = false
+        glideCount = 0
+        lastGlidePreviewAt = 0L
+        if (clearTrail) {
+            trailCount = 0
+            trailFadeEndMs = 0L
+            trailFadeStartMs = 0L
+        }
+    }
+
+    private fun appendGlidePoint(x: Float, y: Float, tMs: Long, force: Boolean = false) {
+        if (glideCount >= GLIDE_MAX_POINTS) return
+        if (!force && glideCount > 0) {
+            val prevX = glideX[glideCount - 1]
+            val prevY = glideY[glideCount - 1]
+            val prevT = glideT[glideCount - 1]
+            val d2 = (x - prevX) * (x - prevX) + (y - prevY) * (y - prevY)
+            if (d2 < 4f && (tMs - prevT) < 16L) return
+        }
+        if (glideCount >= glideX.size) {
+            val nextCap = minOf(glideX.size * 2, GLIDE_MAX_POINTS)
+            glideX = glideX.copyOf(nextCap)
+            glideY = glideY.copyOf(nextCap)
+            glideT = glideT.copyOf(nextCap)
+        }
+        glideX[glideCount] = x
+        glideY[glideCount] = y
+        glideT[glideCount] = tMs
+        glideCount++
+    }
+
+    private fun startPress(pointerId: Int, x: Float, y: Float, eventTimeMs: Long = android.os.SystemClock.uptimeMillis()) {
         activePointerId = pointerId
         lastY = y
         downX = x
@@ -1325,13 +1565,24 @@ class KeyboardView(context: Context) : View(context) {
         hexTapCancelled = false
         hexDeleteFirstStep = true
         hexSwipe.reset()
-        if (isHexActive) hexSwipe.onDown(x, y)
+        resetGlideState(clearTrail = false)
         val hexIndex = if (isHexActive) HexGeometry.nearestHex(hexCells, x, y) else -1
         val bounds = if (isHexActive) keyBounds.getOrNull(hexIndex) else findBounds(x, y)
         pressedHexCell = if (isHexActive) hexCells.getOrNull(hexIndex) else null
         pressedKey = bounds?.key
         pressedRect = bounds?.rect
         val key = bounds?.key
+        if (isGlideModeActive && isGlideLetterKey(key)) {
+            glideEligible = true
+            glideShiftMode = when {
+                shiftLocked -> GlideShiftMode.LOCKED
+                shifted -> GlideShiftMode.ONCE
+                else -> GlideShiftMode.NONE
+            }
+            lastGlidePreviewAt = eventTimeMs
+            appendGlidePoint(x, y, eventTimeMs, force = true)
+        }
+        if (isHexActive && !glideEligible) hexSwipe.onDown(x, y)
         // 高亮立刻改指新键（连击时上一键的延迟清除不会误伤：clearHighlight 已撤销）
         handler.removeCallbacks(clearHighlight)
         highlightKey = key
@@ -1352,7 +1603,12 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
-    private fun movePress(x: Float, y: Float) {
+    private fun movePress(
+        x: Float,
+        y: Float,
+        eventTimeMs: Long = android.os.SystemClock.uptimeMillis(),
+        allowPreview: Boolean = true,
+    ) {
         val key = pressedKey ?: return
         lastY = y
         if (popupManager.isPopupShown) {
@@ -1365,6 +1621,55 @@ class KeyboardView(context: Context) : View(context) {
         }
         val dy = downY - y
         val dx = x - downX
+
+        // 英文滑行优先模式（与 FUTO Keyboard 一致）：从字母键起手移动过阈值即进入滑行，
+        // 优先于字母上滑符号与蜂巢左滑删字（蜂巢英文模式下仍可从非字母键左滑删除）。
+        if (glideEligible) {
+            val dist = hypot(dx, dy)
+            if (!glideActive) {
+                if (dist > touchSlopPx) {
+                    cancelTimers()
+                }
+                val leftStartKey = if (isHexActive) {
+                    val cell = pressedHexCell
+                    val margin = TapHit.margin(hexGapPx, touchSlopPx.toFloat())
+                    cell != null && !HexGeometry.withinTapZone(cell, x, y, margin)
+                } else {
+                    val r = pressedRect
+                    val margin = TapHit.margin(keyGapPx, touchSlopPx.toFloat())
+                    r != null && !TapHit.withinTapZone(
+                        TapHit.Rect(r.left, r.top, r.right, r.bottom), x, y, margin,
+                    )
+                }
+                val activate = dist >= glideActivatePx ||
+                    (leftStartKey && dist >= touchSlopPx * 1.25f)
+                if (activate) {
+                    glideActive = true
+                    cancelTimers()
+                    popupManager.dismissAll()
+                    if (highlightKey != null) {
+                        handler.removeCallbacks(clearHighlight)
+                        finishHighlight()
+                    }
+                    appendGlidePoint(x, y, eventTimeMs, force = true)
+                    invalidate()
+                } else {
+                    appendGlidePoint(x, y, eventTimeMs, force = false)
+                }
+                return
+            }
+            appendGlidePoint(x, y, eventTimeMs, force = false)
+            if (allowPreview && glidePreviewEnabled && glideCount >= 4 &&
+                eventTimeMs - lastGlidePreviewAt >= GLIDE_PREVIEW_INTERVAL_MS
+            ) {
+                lastGlidePreviewAt = eventTimeMs
+                glideLayoutSpec?.let { spec ->
+                    listener?.onGlidePreview(spec, glideX, glideY, glideT, glideCount, glideShiftMode)
+                }
+            }
+            invalidate()
+            return
+        }
 
         // 已进入蜂巢全局左右滑：锁死在此手势里，不再切到上滑/下滑或点按取消
         if (isHexActive && hexSwipe.isActive) {
@@ -1541,7 +1846,49 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     /** 当前手指抬起（或被下一指顶替）：按本次按压的状态决定发什么 */
-    private fun finishPress() {
+    private fun finishPress(
+        finalX: Float = Float.NaN,
+        finalY: Float = Float.NaN,
+        eventTimeMs: Long = android.os.SystemClock.uptimeMillis(),
+    ) {
+        if (glideActive) {
+            if (!finalX.isNaN() && !finalY.isNaN()) {
+                appendGlidePoint(finalX, finalY, eventTimeMs, force = true)
+            }
+            val spec = glideLayoutSpec
+            val count = glideCount
+            val shiftMode = glideShiftMode
+            // Snapshot trajectory into fade-out trail buffer so trail smoothly dissolves after lift.
+            if (glideTrailEnabled && count >= 2) {
+                if (trailX.size < count) {
+                    trailX = FloatArray(count)
+                    trailY = FloatArray(count)
+                    trailT = LongArray(count)
+                }
+                System.arraycopy(glideX, 0, trailX, 0, count)
+                System.arraycopy(glideY, 0, trailY, 0, count)
+                System.arraycopy(glideT, 0, trailT, 0, count)
+                trailCount = count
+                val now = android.os.SystemClock.uptimeMillis()
+                trailFadeStartMs = now
+                trailFadeEndMs = now + GLIDE_TRAIL_FADE_MS
+            }
+            val commitX = glideX.copyOf(count)
+            val commitY = glideY.copyOf(count)
+            val commitT = glideT.copyOf(count)
+            resetGlideState(clearTrail = false)
+            if (shifted && !shiftLocked) {
+                shifted = false
+                autoShifted = false
+            }
+            cancelPress()
+            if (spec != null && count >= 2) {
+                listener?.onGlideCommit(spec, commitX, commitY, commitT, count, shiftMode)
+            }
+            postInvalidateOnAnimation()
+            return
+        }
+        resetGlideState(clearTrail = false)
         if (hexSwipe.isActive) {
             hexSwipe.reset()
             hexDeleteFirstStep = true
@@ -1762,6 +2109,10 @@ class KeyboardView(context: Context) : View(context) {
     fun setLayer(newLayer: KeyboardLayer, returnTo: KeyboardLayer = KeyboardLayer.LETTERS) {
         if (newLayer == KeyboardLayer.NUMBER) numberReturnLayer = returnTo
         if (layer == newLayer) return
+        if (glideActive) listener?.onGlideCancel()
+        resetGlideState(clearTrail = true)
+        cancelPress()
+        activePointerId = MotionEvent.INVALID_POINTER_ID
         layer = newLayer
         resetSideScroll()
         shifted = false

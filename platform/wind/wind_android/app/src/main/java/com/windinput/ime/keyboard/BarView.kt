@@ -400,9 +400,11 @@ class BarView(
         totalPages: Int,
         comments: List<String> = emptyList(),
         segments: List<List<TextSegment>> = emptyList(),
+        allowExpand: Boolean = true,
     ) {
         candidateBar.setCandidates(items, comments, segments)
         hasCandidates = items.isNotEmpty()
+        expandButton.visibility = if (allowExpand) VISIBLE else GONE
 
         currentPreedit = preedit
         if (preedit.isNotEmpty()) preparing = false

@@ -5,7 +5,8 @@
 #   name     名称
 #   usage    在本输入法里用来做什么
 #   license  许可证；有全文的写 licenses/ 下的文件名去掉 .txt（GPL-3.0 / LGPL-3.0 /
-#            Apache-2.0 / MIT / MPL-2.0 / ISC / Unicode-3.0 / CC-BY-SA-4.0 / CC-BY-4.0 / BSD-3-Clause）
+#            Apache-2.0 / MIT / MPL-2.0 / ISC / Unicode-3.0 / CC-BY-SA-4.0 / CC-BY-4.0 /
+#            BSD-3-Clause / FUTO-Model-Weights-1.0）
 #   url      来源
 #
 # Rust 依赖清单由 cargo metadata（-p wind-android）自动生成至 rust-crates.txt。
@@ -37,6 +38,20 @@ name = "Qwen3"
 usage = "Stage-2 神经重排模型（TGRNN03 Tiger-Qwen3）的预训练基础架构与蒸馏教师模型"
 license = "Apache-2.0"
 url = "https://github.com/QwenLM/Qwen3"
+
+[[notice]]
+group = "词库与数据"
+name = "FUTO Swipe 滑行模型（honorable_sturgeon / magic_macaw / chosen_planarian）"
+usage = "英文离线滑行输入神经网络模型权重（本输入法英文滑行输入由 FUTO Swipe 技术驱动）"
+license = "FUTO-Model-Weights-1.0"
+url = "https://huggingface.co/futo-org/futo-swipe"
+
+[[notice]]
+group = "词库与数据"
+name = "FUTO / AOSP 英文滑行词表（vocab_en.txt）"
+usage = "英文滑行输入 Trie 词典与词频表（144k 英文词条）"
+license = "Apache-2.0"
+url = "https://huggingface.co/spaces/futo-org/futo-swipe-client-side"
 
 [[notice]]
 group = "词库与数据"
@@ -93,3 +108,17 @@ name = "UniFFI"
 usage = "生成 Rust 核心与 Kotlin 界面之间的安全绑定接口"
 license = "MPL-2.0"
 url = "https://github.com/mozilla/uniffi-rs"
+
+[[notice]]
+group = "程序库"
+name = "FUTO swipe-library（ExecuTorch JNI 运行时）"
+usage = "英文滑行神经网络推理与 CTC 束搜索解码库（libswipe_jni.so、SwipeDecoder.kt、ITrie C ABI）"
+license = "GPL-3.0"
+url = "https://gitlab.futo.org/keyboard/swipe-library"
+
+[[notice]]
+group = "程序库"
+name = "PyTorch ExecuTorch / XNNPACK"
+usage = "内嵌于 libswipe_jni.so 中的端侧神经网络推理与 CPU SIMD 加速运行时"
+license = "BSD-3-Clause"
+url = "https://github.com/pytorch/executorch"
