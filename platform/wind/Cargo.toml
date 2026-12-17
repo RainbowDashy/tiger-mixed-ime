@@ -10,6 +10,7 @@ members = [
     "crates/wind-ui",
     "crates/tiger-wind-service",
     "crates/wind-android",
+    "crates/wind-uniffi-bindgen",
 ]
 
 [workspace.package]
@@ -87,7 +88,18 @@ opt-level = 2
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "abort"
+
+[profile.ci-test]
+inherits = "dev"
+opt-level = 1
+debug = 0
+lto = false
+codegen-units = 16
+incremental = false
+
+[profile.ci-test.package."*"]
+opt-level = 2

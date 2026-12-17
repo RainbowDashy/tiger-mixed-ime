@@ -12,6 +12,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # (与旧交叉编译产物一致)。需 CMake ≥3.15 的 CMP0091(本文件 minimum 3.15 → 默认 NEW)。
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Compile C++ translation units in parallel under MSVC without overriding default
+# CMAKE_CXX_FLAGS (/DWIN32 /D_WINDOWS /EHsc).
+if(MSVC)
+    add_compile_options(/MP)
+endif()
+
 # Debug variant option: builds with separate CLSID/pipe names for coexistence
 option(WIND_DEV_VARIANT "Build debug variant with separate CLSID/pipe names" OFF)
 
@@ -81,6 +87,8 @@ endforeach()
 include_directories(${CMAKE_SOURCE_DIR}/include)
 include_directories(${CMAKE_SOURCE_DIR}/src)
 
+option(WIND_TSF_BUILD_DLL "Build the wind_tsf DLL target" ON)
+if(WIND_TSF_BUILD_DLL)
 # Source files
 set(SOURCES
     src/dllmain.cpp
@@ -162,6 +170,7 @@ if(WIND_TSF_ARM64_FORWARDER)
     endif()
     add_subdirectory(forwarder)
 endif()
+endif() # WIND_TSF_BUILD_DLL
 
 # ── 单元测试（默认 OFF，不影响 DLL 构建）───────────────────────────────────
 #

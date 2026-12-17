@@ -116,7 +116,11 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
+        buildConfig = false
+    }
+
+    lint {
+        checkReleaseBuilds = System.getenv("TIGER_SKIP_RELEASE_LINT") != "1"
     }
 
     applicationVariants.all {

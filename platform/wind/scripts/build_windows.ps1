@@ -29,6 +29,9 @@
 
 .PARAMETER IsccPath
     Optional explicit path to Inno Setup's ISCC.exe.
+
+.PARAMETER PrebuiltDict
+    Optional path to a prebuilt v5 core.tigerdict (skips compiling tiger-cli).
 #>
 [CmdletBinding()]
 param(
@@ -40,7 +43,8 @@ param(
     [switch]$SkipPortable,
     [switch]$Dev,
     [switch]$AllowSse2,
-    [string]$IsccPath = ""
+    [string]$IsccPath = "",
+    [string]$PrebuiltDict = $(if ($env:TIGER_CORE_DICT_PATH) { $env:TIGER_CORE_DICT_PATH } else { "" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -123,8 +127,28 @@ function Find-Iscc {
     return $null
 }
 
+function Test-CoreDictV5 {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $Path).Length -lt 12) { return $false }
+    $buf = New-Object byte[] 12
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $n = $fs.Read($buf, 0, 12)
+    } finally {
+        $fs.Dispose()
+    }
+    if ($n -lt 12) { return $false }
+    $magic = [System.Text.Encoding]::ASCII.GetString($buf, 0, 8)
+    $ver = [System.BitConverter]::ToUInt32($buf, 8)
+    return ($magic -eq "TGRDCT01" -and $ver -eq 5)
+}
+
 if ($IsccPath) {
     $IsccPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IsccPath)
+}
+if ($PrebuiltDict) {
+    $PrebuiltDict = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrebuiltDict)
 }
 
 # Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
@@ -138,31 +162,6 @@ $requiredFeatures = if ($AllowSse2) {
     "-C target-feature=+crt-static,+avx2,+fma"
 }
 $featureDesc = if ($AllowSse2) { "+crt-static, target-cpu=x86-64 (SSE2)" } else { "+crt-static,+avx2,+fma" }
-Write-Host "==> [1/6] Building tiger-wind-service.exe (release, $featureDesc)"
-$prevRustFlags = $env:RUSTFLAGS
-if ([string]::IsNullOrWhiteSpace($prevRustFlags)) {
-    $env:RUSTFLAGS = $requiredFeatures
-} elseif ($prevRustFlags -notmatch 'crt-static') {
-    $env:RUSTFLAGS = "$prevRustFlags $requiredFeatures"
-}
-try {
-    Invoke-Checked -Exe "cargo" -Arguments @(
-        "build",
-        "--manifest-path", (Join-Path $WindDir "Cargo.toml"),
-        "--release",
-        "-p", "tiger-wind-service"
-    )
-} finally {
-    $env:RUSTFLAGS = $prevRustFlags
-}
-
-$CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $WindDir "target" }
-$ServiceExe = Join-Path $CargoTargetDir "release\tiger-wind-service.exe"
-if (-not (Test-Path -LiteralPath $ServiceExe -PathType Leaf)) {
-    throw "Expected service binary not found: $ServiceExe"
-}
-
-Write-Host "==> [2/6] Building wind_tsf.dll (x64) and optional wind_tsf_x86.dll (Win32) via CMake + MSVC /MT"
 $TsfOutDir = Join-Path $BuildDir "out"
 if (Test-Path -LiteralPath $TsfOutDir) {
     Remove-Item -LiteralPath $TsfOutDir -Recurse -Force
@@ -172,48 +171,107 @@ New-Item -ItemType Directory -Path $TsfOutDir -Force | Out-Null
 $devFlag = if ($Dev) { "ON" } else { "OFF" }
 $devSuffix = if ($Dev) { "_dev" } else { "" }
 
+# Launch CMake x64 (and optional Win32 x86) TSF DLL builds in parallel with the Rust build
+# so C++ compilation overlaps with single-threaded Rust codegen/linking phases.
+Write-Host "==> [1-2/6] Building tiger-wind-service.exe (release, $featureDesc) and wind_tsf DLLs in parallel"
 $TsfBuildX64 = Join-Path $BuildDir "x64$devSuffix"
-Invoke-Checked -Exe "cmake" -Arguments @(
-    "-S", $TsfDir,
-    "-B", $TsfBuildX64,
-    "-A", "x64",
-    "-DWIND_DEV_VARIANT=$devFlag",
-    "-DAPP_VERSION_MAJOR=$VerMajor",
-    "-DAPP_VERSION_MINOR=$VerMinor",
-    "-DAPP_VERSION_PATCH=$VerPatch",
-    "-DAPP_VERSION_STR=$Version",
-    "-DWIND_TSF_OUTPUT_DIR=$TsfOutDir"
-)
-Invoke-Checked -Exe "cmake" -Arguments @("--build", $TsfBuildX64, "--config", "Release")
-
-$TsfX64Dll = Join-Path $TsfOutDir "wind_tsf$devSuffix.dll"
-if (-not (Test-Path -LiteralPath $TsfX64Dll -PathType Leaf)) {
-    throw "Expected x64 TSF DLL not found: $TsfX64Dll"
-}
-
+$TsfOutX64   = Join-Path $TsfOutDir "x64"
+New-Item -ItemType Directory -Path $TsfOutX64 -Force | Out-Null
+$tsfX64Job = $null
+$tsfX86Job = $null
+$TsfX64Dll = $null
 $TsfX86Dll = $null
-if (-not $SkipX86) {
-    $TsfBuildX86 = Join-Path $BuildDir "x86$devSuffix"
+$ServiceExe = $null
+
+try {
+    $tsfX64Job = Start-Job -ScriptBlock {
+        param($tsfDir, $buildDir, $outDir, $devFlag, $verMajor, $verMinor, $verPatch, $verStr)
+        $ErrorActionPreference = "Continue"
+        $PSNativeCommandUseErrorActionPreference = $false
+        & cmake -S $tsfDir -B $buildDir -A x64 `
+            "-DWIND_DEV_VARIANT=$devFlag" `
+            "-DAPP_VERSION_MAJOR=$verMajor" `
+            "-DAPP_VERSION_MINOR=$verMinor" `
+            "-DAPP_VERSION_PATCH=$verPatch" `
+            "-DAPP_VERSION_STR=$verStr" `
+            "-DWIND_TSF_OUTPUT_DIR=$outDir" 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0) { throw "cmake configure (x64) failed with exit $LASTEXITCODE" }
+        & cmake --build $buildDir --config Release --parallel 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0) { throw "cmake build (x64) failed with exit $LASTEXITCODE" }
+    } -ArgumentList $TsfDir, $TsfBuildX64, $TsfOutX64, $devFlag, $VerMajor, $VerMinor, $VerPatch, $Version
+
+    $TsfOutX86 = Join-Path $TsfOutDir "x86"
+    if (-not $SkipX86) {
+        $TsfBuildX86 = Join-Path $BuildDir "x86$devSuffix"
+        New-Item -ItemType Directory -Path $TsfOutX86 -Force | Out-Null
+        $tsfX86Job = Start-Job -ScriptBlock {
+            param($tsfDir, $buildDir, $outDir, $devFlag, $verMajor, $verMinor, $verPatch, $verStr)
+            $ErrorActionPreference = "Continue"
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cmake -S $tsfDir -B $buildDir -A Win32 `
+                "-DWIND_DEV_VARIANT=$devFlag" `
+                "-DAPP_VERSION_MAJOR=$verMajor" `
+                "-DAPP_VERSION_MINOR=$verMinor" `
+                "-DAPP_VERSION_PATCH=$verPatch" `
+                "-DAPP_VERSION_STR=$verStr" `
+                "-DWIND_TSF_OUTPUT_DIR=$outDir" 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "cmake configure (Win32) failed with exit $LASTEXITCODE" }
+            & cmake --build $buildDir --config Release --parallel 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "cmake build (Win32) failed with exit $LASTEXITCODE" }
+        } -ArgumentList $TsfDir, $TsfBuildX86, $TsfOutX86, $devFlag, $VerMajor, $VerMinor, $VerPatch, $Version
+    }
+
+    $prevRustFlags = $env:RUSTFLAGS
+    if ([string]::IsNullOrWhiteSpace($prevRustFlags)) {
+        $env:RUSTFLAGS = $requiredFeatures
+    } elseif ($prevRustFlags -notmatch 'crt-static') {
+        $env:RUSTFLAGS = "$prevRustFlags $requiredFeatures"
+    }
     try {
-        Invoke-Checked -Exe "cmake" -Arguments @(
-            "-S", $TsfDir,
-            "-B", $TsfBuildX86,
-            "-A", "Win32",
-            "-DWIND_DEV_VARIANT=$devFlag",
-            "-DAPP_VERSION_MAJOR=$VerMajor",
-            "-DAPP_VERSION_MINOR=$VerMinor",
-            "-DAPP_VERSION_PATCH=$VerPatch",
-            "-DAPP_VERSION_STR=$Version",
-            "-DWIND_TSF_OUTPUT_DIR=$TsfOutDir"
+        Invoke-Checked -Exe "cargo" -Arguments @(
+            "build",
+            "--manifest-path", (Join-Path $WindDir "Cargo.toml"),
+            "--release",
+            "-p", "tiger-wind-service"
         )
-        Invoke-Checked -Exe "cmake" -Arguments @("--build", $TsfBuildX86, "--config", "Release")
-        $candX86 = Join-Path $TsfOutDir "wind_tsf_x86$devSuffix.dll"
-        if (Test-Path -LiteralPath $candX86 -PathType Leaf) {
-            $TsfX86Dll = $candX86
-            Write-Host "    Built 32-bit TSF DLL: $TsfX86Dll"
+    } finally {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
+
+    $CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $WindDir "target" }
+    $ServiceExe = Join-Path $CargoTargetDir "release\tiger-wind-service.exe"
+    if (-not (Test-Path -LiteralPath $ServiceExe -PathType Leaf)) {
+        throw "Expected service binary not found: $ServiceExe"
+    }
+
+    Write-Host "==> Waiting for parallel wind_tsf.dll builds..."
+    Receive-Job -Job $tsfX64Job -Wait -ErrorAction Stop
+    Remove-Job -Job $tsfX64Job -Force -ErrorAction SilentlyContinue
+    $tsfX64Job = $null
+    $TsfX64Dll = Join-Path $TsfOutX64 "wind_tsf$devSuffix.dll"
+    if (-not (Test-Path -LiteralPath $TsfX64Dll -PathType Leaf)) {
+        throw "Expected x64 TSF DLL not found: $TsfX64Dll"
+    }
+
+    if ($tsfX86Job) {
+        try {
+            Receive-Job -Job $tsfX86Job -Wait -ErrorAction Stop
+            $candX86 = Join-Path $TsfOutX86 "wind_tsf_x86$devSuffix.dll"
+            if (Test-Path -LiteralPath $candX86 -PathType Leaf) {
+                $TsfX86Dll = $candX86
+                Write-Host "    Built 32-bit TSF DLL: $TsfX86Dll"
+            }
+        } catch {
+            Write-Warning "Win32 (x86) wind_tsf build failed ($($_.Exception.Message)); continuing with x64 only (pass -SkipX86 to suppress)."
+        } finally {
+            Remove-Job -Job $tsfX86Job -Force -ErrorAction SilentlyContinue
+            $tsfX86Job = $null
         }
-    } catch {
-        Write-Warning "Win32 (x86) wind_tsf build failed ($($_.Exception.Message)); continuing with x64 only (pass -SkipX86 to suppress)."
+    }
+} finally {
+    foreach ($j in @($tsfX64Job, $tsfX86Job) | Where-Object { $_ }) {
+        Stop-Job -Job $j -ErrorAction SilentlyContinue
+        Remove-Job -Job $j -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -240,7 +298,10 @@ $HasSourceTsvs = (Test-Path -LiteralPath (Join-Path $RepoDataDir "tigress.dict.y
                  (Test-Path -LiteralPath (Join-Path $RepoDataDir "tiger.dict.yaml") -PathType Leaf) -or
                  (Test-Path -LiteralPath (Join-Path $RepoDataDir "zh_lm.tsv") -PathType Leaf)
 
-if ($HasSourceTsvs) {
+if ($PrebuiltDict -and (Test-CoreDictV5 -Path $PrebuiltDict)) {
+    Write-Host "    Using prebuilt v5 core.tigerdict: $PrebuiltDict"
+    Copy-Item -LiteralPath $PrebuiltDict -Destination (Join-Path $StageDataDir "core.tigerdict") -Force
+} elseif ($HasSourceTsvs) {
     Write-Host "    Compiling fresh core.tigerdict via tiger-cli dict-compile"
     $prevFivegram = $env:TIGER_FIVEGRAM_BIN
     $prevNeural   = $env:TIGER_NEURAL_BIN
@@ -356,7 +417,7 @@ if (-not $SkipPortable) {
         $sevenZip = Get-Command "7z" -ErrorAction SilentlyContinue
     }
     if ($sevenZip) {
-        Invoke-Checked -Exe $sevenZip.Source -Arguments @("a", "-tzip", "-mx=9", $ZipPath, (Join-Path $PortableStage "*"))
+        Invoke-Checked -Exe $sevenZip.Source -Arguments @("a", "-tzip", "-mx=3", "-mmt=on", $ZipPath, (Join-Path $PortableStage "*"))
     } else {
         Compress-Archive -Path (Join-Path $PortableStage "*") -DestinationPath $ZipPath -CompressionLevel Optimal -Force
     }

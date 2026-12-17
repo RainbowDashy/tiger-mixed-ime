@@ -58,7 +58,7 @@ env:
 
 jobs:
   prepare:
-    name: Check Commits & Resolve Version
+    name: Check Commits, Resolve Version & Cache Core Dict
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,6 +73,10 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       model_tiers: ${{ steps.meta.outputs.model_tiers }}
       android_lite: ${{ steps.meta.outputs.android_lite }}
+      dict_cache_key: ${{ steps.meta.outputs.dict_cache_key }}
+      staging_release_id: ${{ steps.staging.outputs.staging_release_id }}
+      target_release_id: ${{ steps.staging.outputs.target_release_id }}
+      staging_is_target: ${{ steps.staging.outputs.staging_is_target }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -89,6 +93,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_MODEL_TIERS: ${{ inputs.model_tiers }}
           INPUT_ANDROID_LITE: ${{ inputs.android_lite }}
+          DICT_HASH: ${{ hashFiles('data/*.yaml', 'data/*.tsv', 'crates/tiger-core/src/**/*.rs', 'crates/tiger-store/src/**/*.rs', 'crates/tiger-types/src/**/*.rs') }}
         run: |
           set -euo pipefail
 
@@ -180,9 +185,14 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
             echo "model_tiers=${model_tiers}"
             echo "android_lite=${android_lite}"
+            echo "dict_cache_key=core-tigerdict-v5-${DICT_HASH}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Ensure target GitHub Release exists for direct asset uploads
+      # Stage build uploads on an isolated draft GitHub Release (never mutating a live
+      # public release before all build/test/lint jobs pass, while staying off the 500 MB
+      # private-repo Actions artifact storage quota). Draft releases do not create Git tags.
+      - name: Create staging draft release for atomic asset uploads
+        id: staging
         if: steps.meta.outputs.should_build == 'true' && steps.meta.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -194,30 +204,243 @@ jobs:
           set -euo pipefail
           existing_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
             --jq ".[] | select(.tag_name == \"${TAG_NAME}\") | .id" | head -n 1 || true)"
+
           if [ -n "$existing_id" ]; then
-            echo "Target release '${TAG_NAME}' already exists (id=${existing_id}); build jobs will upload directly to it."
+            staging_tag="ci-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            staging_id="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$staging_tag" \
+              -f target_commitish="$COMMIT_SHA" \
+              -f name="[staging] tiger-mixed-ime ${APP_VERSION} (run ${GITHUB_RUN_ID})" \
+              -f body="Temporary CI staging draft for run ${GITHUB_RUN_ID} (\`${COMMIT_SHA}\`). Deleted automatically on completion." \
+              -F draft=true \
+              -F prerelease=true \
+              --jq '.id')"
+            target_id="$existing_id"
+            staging_is_target="false"
+            echo "Created isolated staging draft release id=${staging_id} (target '${TAG_NAME}' id=${target_id} remains untouched until all gates pass)."
           else
-            create_flags=(
-              --draft
-              --target "$COMMIT_SHA"
-              --title "tiger-mixed-ime ${APP_VERSION}"
-              --notes "Build in progress for \`${COMMIT_SHA}\`."
-            )
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              create_flags+=(--prerelease)
-            fi
-            gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${create_flags[@]}"
-            echo "Created draft release '${TAG_NAME}' for direct asset uploads."
+            staging_id="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG_NAME" \
+              -f target_commitish="$COMMIT_SHA" \
+              -f name="tiger-mixed-ime ${APP_VERSION}" \
+              -f body="Build in progress for \`${COMMIT_SHA}\`." \
+              -F draft=true \
+              -F prerelease="$IS_PRERELEASE" \
+              --jq '.id')"
+            target_id="$staging_id"
+            staging_is_target="true"
+            echo "Created draft target release '${TAG_NAME}' id=${staging_id} (remains draft until all gates pass)."
           fi
 
-      - name: Verify Linux Wind Fcitx5 core (CMake + CTest)
+          if [ -z "$staging_id" ] || [ "$staging_id" = "null" ]; then
+            echo "::error::Failed to obtain staging draft release ID"
+            exit 1
+          fi
+
+          {
+            echo "staging_release_id=${staging_id}"
+            echo "target_release_id=${target_id}"
+            echo "staging_is_target=${staging_is_target}"
+          } >> "$GITHUB_OUTPUT"
+
+      # core.tigerdict v5 is deterministic & OS-independent (little-endian sorted tables).
+      # Cache once here with cross-OS archive enabled so Windows, Android, and macOS skip tiger-cli.
+      - name: Cache shared v5 core.tigerdict
         if: steps.meta.outputs.should_build == 'true'
+        id: dict-cache
+        uses: actions/cache@v6
+        with:
+          path: data/core.tigerdict
+          key: ${{ steps.meta.outputs.dict_cache_key }}
+          enableCrossOsArchive: true
+
+      - name: Install Rust stable (dict compiler fallback)
+        if: steps.meta.outputs.should_build == 'true' && steps.dict-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache root Cargo dependencies (dict compiler fallback)
+        if: steps.meta.outputs.should_build == 'true' && steps.dict-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: dict-builder
+
+      - name: Compile shared v5 core.tigerdict
+        if: steps.meta.outputs.should_build == 'true' && steps.dict-cache.outputs.cache-hit != 'true'
+        env:
+          TIGER_FIVEGRAM_BIN: /nonexistent
+          TIGER_NEURAL_BIN: ""
         run: |
-          cmake -S platform/wind/wind_linux -B platform/wind/wind_linux/build-ci \
-            -DWIND_BUILD_ADDON=OFF
-          cmake --build platform/wind/wind_linux/build-ci --parallel
-          ctest --test-dir platform/wind/wind_linux/build-ci --output-on-failure -V
-          rm -rf platform/wind/wind_linux/build-ci
+          set -euo pipefail
+          cargo run --profile ci-test -p tiger-cli -- \
+            dict-compile --data-dir data --out data/core.tigerdict
+
+  verify-linux:
+    name: Verify Linux Wind CMake, tiger-core & Wind Android Tests
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            platform/wind -> target
+
+      - name: Verify Linux Wind Fcitx5 core (CMake + CTest) & Rust core/Android UniFFI tests
+        run: |
+          set -euo pipefail
+          cmake_pid=""
+          cmake_log="$(mktemp)"
+          cleanup_cmake() {
+            if [ -n "${cmake_pid:-}" ]; then
+              kill "$cmake_pid" 2>/dev/null || true
+              wait "$cmake_pid" 2>/dev/null || true
+              cmake_pid=""
+            fi
+            rm -f "${cmake_log:-}"
+          }
+          trap cleanup_cmake EXIT
+          (
+            cmake_gen=()
+            if command -v ninja >/dev/null 2>&1; then
+              cmake_gen=(-G Ninja)
+            fi
+            cmake -S platform/wind/wind_linux -B platform/wind/wind_linux/build-ci \
+              "${cmake_gen[@]}" -DWIND_BUILD_ADDON=OFF
+            cmake --build platform/wind/wind_linux/build-ci --parallel
+            ctest --test-dir platform/wind/wind_linux/build-ci --output-on-failure --parallel "$(nproc)"
+            rm -rf platform/wind/wind_linux/build-ci
+          ) >"$cmake_log" 2>&1 &
+          cmake_pid=$!
+
+          cargo test --profile ci-test -p tiger-core
+          cargo test --manifest-path platform/wind/Cargo.toml --profile ci-test -p wind-android
+
+          cmake_rc=0
+          wait "$cmake_pid" || cmake_rc=$?
+          cmake_pid=""
+          echo "=== Linux Wind Fcitx5 CMake + CTest ==="
+          cat "$cmake_log"
+          rm -f "$cmake_log"
+          cmake_log=""
+          exit "$cmake_rc"
+
+  verify-android-lint:
+    name: Verify Android Release Lint
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK Platform 37.0 & Build-Tools 35.0.0
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          missing=()
+          [ -d "$SDK_ROOT/platforms/android-37.0" ] || missing+=("platforms;android-37.0")
+          [ -d "$SDK_ROOT/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$SDKMGR" ] || SDKMGR="$(command -v sdkmanager)"
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMGR" --sdk_root="$SDK_ROOT" "${missing[@]}"
+          else
+            echo "Reusing preinstalled Android SDK Platform 37.0 & Build-Tools 35.0.0"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Run Android release lintVital
+        run: |
+          set -euo pipefail
+          chmod +x platform/wind/wind_android/gradlew
+          cd platform/wind/wind_android
+          ./gradlew :app:lintVitalRelease
+
+  test-windows:
+    name: Test Windows Wind Workspace & TSF C++ Policies
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            platform/wind -> target
+
+      - name: Run Windows Wind Rust & TSF C++ policy tests in parallel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repoDir = $PWD.Path
+          $tsfSrc = Join-Path $repoDir "platform\wind\wind_tsf"
+          $tsfBuild = Join-Path $env:RUNNER_TEMP "win-tsf-tests"
+
+          # Build only the pure-C++ TSF policy tests (skipping /GL /LTCG DLL target) concurrently with Rust tests.
+          $tsfJob = Start-Job -ScriptBlock {
+            param($src, $bld)
+            $ErrorActionPreference = "Continue"
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cmake -S $src -B $bld -A x64 -DWIND_TSF_BUILD_DLL=OFF -DWIND_TSF_TESTS=ON 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit $LASTEXITCODE" }
+            & cmake --build $bld --config Release --parallel 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "cmake build failed with exit $LASTEXITCODE" }
+            & ctest --test-dir $bld -C Release --output-on-failure --parallel 4 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "ctest failed with exit $LASTEXITCODE" }
+            Remove-Item -Recurse -Force $bld -ErrorAction SilentlyContinue
+          } -ArgumentList $tsfSrc, $tsfBuild
+
+          $rustRc = 0
+          $tsfFailed = $false
+          try {
+            cargo test --manifest-path platform/wind/Cargo.toml --profile ci-test --workspace --exclude wind-android --exclude wind-uniffi-bindgen
+            $rustRc = $LASTEXITCODE
+
+            Write-Host "=== Windows TSF C++ Policy Tests ==="
+            try {
+              Receive-Job -Job $tsfJob -Wait -ErrorAction Stop
+            } catch {
+              Write-Error $_
+              $tsfFailed = $true
+            }
+          } finally {
+            Stop-Job -Job $tsfJob -ErrorAction SilentlyContinue
+            Remove-Job -Job $tsfJob -Force -ErrorAction SilentlyContinue
+          }
+
+          if ($rustRc -ne 0) { exit $rustRc }
+          if ($tsfFailed) { exit 1 }
 
   build-windows:
     name: Build Windows x64 Wind Installer & Portable Zip
@@ -234,6 +457,7 @@ jobs:
       # and enable AVX2 + FMA3 (standard on all x86-64 CPUs since 2013 & all Win11 CPUs)
       # so Stage-2 neural GEMM emits 256-bit vfmadd231ps instead of scalar/SSE2 loops.
       RUSTFLAGS: "-C target-feature=+crt-static,+avx2,+fma"
+      TIGER_CORE_DICT_PATH: "${{ github.workspace }}\\data\\core.tigerdict"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -249,35 +473,67 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            . -> target
-            platform/wind -> platform/wind/target
+            platform/wind -> target
 
-      - name: Test Windows Wind workspace & TSF C++ policies
+      - name: Restore shared v5 core.tigerdict
+        uses: actions/cache/restore@v6
+        with:
+          path: data/core.tigerdict
+          key: ${{ needs.prepare.outputs.dict_cache_key }}
+          enableCrossOsArchive: true
+
+      - name: Build Wind Windows binaries & pre-download models in parallel
+        env:
+          MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo test --manifest-path platform/wind/Cargo.toml --release --workspace --exclude wind-android
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cmake -S platform/wind/wind_tsf -B platform/wind/target/win-tsf-tests -A x64 -DWIND_TSF_TESTS=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build platform/wind/target/win-tsf-tests --config Release --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir platform/wind/target/win-tsf-tests -C Release --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item -Recurse -Force platform/wind/target/win-tsf-tests
+          $cacheDir = Join-Path $PWD "dist\model-cache"
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
 
-      - name: Build Wind Windows binaries & base staging
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          .\platform\wind\scripts\build_windows.ps1 `
-            -ModelTier none `
-            -Version $env:APP_VERSION `
-            -SkipInstaller `
-            -SkipPortable
+          $neededModels = @("tiger-fivegram-tgrlm06-max.bin")
+          if ($env:MODEL_TIERS -in @("both", "20l")) {
+            $neededModels += "tiger-qwen3-tgrnn03-20l.tgrnn"
+          }
+          if ($env:MODEL_TIERS -in @("both", "10l")) {
+            $neededModels += "tiger-qwen3-tgrnn03-10l.tgrnn"
+          }
 
-      - name: Download models & package Windows x64 installers and portable zips
+          # Pre-download primary Hugging Face models in parallel while Rust + MSVC build runs.
+          $dlJobs = foreach ($fname in $neededModels) {
+            Start-Job -ScriptBlock {
+              param($f, $dir)
+              $PSNativeCommandUseErrorActionPreference = $false
+              $dest = Join-Path $dir $f
+              $tmp = "$dest.tmp"
+              $url = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main/$f"
+              & curl.exe -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 $url -o $tmp | Out-Null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $tmp -PathType Leaf) -and (Get-Item $tmp).Length -gt 1048576) {
+                Move-Item -Force $tmp $dest
+                Write-Host "Pre-downloaded model: $f"
+              } else {
+                Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+                Write-Warning "Pre-download skipped/failed for $f (will resolve via fallback list during packaging)."
+              }
+            } -ArgumentList $fname, $cacheDir
+          }
+
+          try {
+            .\platform\wind\scripts\build_windows.ps1 `
+              -ModelTier none `
+              -Version $env:APP_VERSION `
+              -SkipInstaller `
+              -SkipPortable
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            foreach ($j in $dlJobs) {
+              Receive-Job -Job $j -Wait -ErrorAction SilentlyContinue
+              Remove-Job -Job $j -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Package Windows x64 installers and portable zips (parallel)
         id: package
         env:
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
@@ -293,6 +549,10 @@ jobs:
           if (-not $iscc) {
             throw "Inno Setup (ISCC.exe) not found on runner."
           }
+
+          $sevenZip = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+          if (-not $sevenZip) { $sevenZip = Get-Command "7z" -ErrorAction SilentlyContinue }
+          $sevenZipExe = if ($sevenZip) { $sevenZip.Source } else { "" }
 
           $baseStage = Join-Path $PWD "platform\wind\dist\stage-windows"
           foreach ($req in @("tiger-wind-service.exe", "wind_tsf.dll", "wind_tsf_x86.dll", "LICENSE", "NOTICE.md", "data\core.tigerdict")) {
@@ -310,8 +570,10 @@ jobs:
 
           $baseUrl = "https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
           $cacheDir = Join-Path $PWD "dist\model-cache"
+          $winWorkDir = Join-Path $PWD "dist\win-work"
           $winDistDir = Join-Path $PWD "dist\windows"
-          New-Item -ItemType Directory -Path $cacheDir, $winDistDir -Force | Out-Null
+          $issPath = Join-Path $PWD "platform\wind\installer\windows\tiger-mixed-ime-wind.iss"
+          New-Item -ItemType Directory -Path $cacheDir, $winWorkDir, $winDistDir -Force | Out-Null
 
           function Test-ValidModel([string]$kind, [string]$path) {
             if (-not (Test-Path $path -PathType Leaf)) { return $false }
@@ -356,8 +618,21 @@ jobs:
             throw "Failed to download any valid $kind model from Hugging Face: $($candidates -join ', ')"
           }
 
+          function Link-OrCopy([string]$src, [string]$dstDir) {
+            $dst = Join-Path $dstDir (Split-Path -Leaf $src)
+            try {
+              New-Item -ItemType HardLink -Path $dst -Target $src -Force | Out-Null
+            } catch {
+              Copy-Item -LiteralPath $src -Destination $dst -Force
+            }
+          }
+
+          $pkgJobs = @()
+          $stageDirs = @()
+          $expectedOutputs = @()
+
           foreach ($tier in $tiers) {
-            Write-Host "==> Packaging Windows x64 Wind tier=$tier ..."
+            Write-Host "==> Staging Windows x64 Wind tier=$tier ..."
             if ($tier -eq "20l") {
               $fgPath = Resolve-CachedModel "fivegram" @(
                 "tiger-fivegram-tgrlm06-max.bin",
@@ -389,12 +664,12 @@ jobs:
               )
             }
 
-            $tierStage = Join-Path $PWD "dist\windows\tier-stage-$tier"
+            $tierStage = Join-Path $winWorkDir "tier-stage-$tier"
             Remove-Item -Recurse -Force $tierStage -ErrorAction SilentlyContinue
             Copy-Item -LiteralPath $baseStage -Destination $tierStage -Recurse -Force
             Remove-Item "$tierStage\data\*.bin","$tierStage\data\*.tgrnn" -Force -ErrorAction SilentlyContinue
-            Copy-Item $fgPath "$tierStage\data\"
-            Copy-Item $nnPath "$tierStage\data\"
+            Link-OrCopy $fgPath "$tierStage\data"
+            Link-OrCopy $nnPath "$tierStage\data"
 
             $stagedBins = @(Get-ChildItem "$tierStage\data" -Filter "*.bin" -File)
             $stagedNns = @(Get-ChildItem "$tierStage\data" -Filter "*.tgrnn" -File)
@@ -408,31 +683,12 @@ jobs:
               throw "10l tier must never bundle 20l neural model: $($stagedNns[0].Name)"
             }
 
-            $setupBase = "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-setup"
-            $isccArgs = @(
-              "/DMyAppVersion=$env:APP_VERSION",
-              "/DStageDir=$tierStage",
-              "/DOutDir=$winDistDir",
-              "/DModelTier=$tier",
-              "/DRequireAvx2=1",
-              "/DOutputBaseName=$setupBase"
-            )
-            if (Test-Path -LiteralPath (Join-Path $tierStage "wind_tsf_x86.dll") -PathType Leaf) {
-              $isccArgs += "/DHasX86=1"
-            }
-            $isccArgs += (Join-Path $PWD "platform\wind\installer\windows\tiger-mixed-ime-wind.iss")
-            & $iscc @isccArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            $setupExe = Join-Path $winDistDir "$setupBase.exe"
-            if (-not (Test-Path $setupExe -PathType Leaf) -or (Get-Item $setupExe).Length -le 0) {
-              throw "Expected non-empty installer at $setupExe"
-            }
-
-            $portableStage = Join-Path $PWD "dist\windows\portable-stage-$tier"
-            $zipPath = Join-Path $winDistDir "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-portable.zip"
+            $portableStage = Join-Path $winWorkDir "portable-stage-$tier"
             Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue
-            Copy-Item -LiteralPath $tierStage -Destination $portableStage -Recurse -Force
+            Copy-Item -LiteralPath $baseStage -Destination $portableStage -Recurse -Force
+            Remove-Item "$portableStage\data\*.bin","$portableStage\data\*.tgrnn" -Force -ErrorAction SilentlyContinue
+            Link-OrCopy $fgPath "$portableStage\data"
+            Link-OrCopy $nnPath "$portableStage\data"
             Set-Content -LiteralPath (Join-Path $portableStage "portable_mode") -Value "" -Encoding Ascii -NoNewline
             Copy-Item "platform\wind\installer\windows\install.bat" "$portableStage\" -Force
             Copy-Item "platform\wind\installer\windows\uninstall.bat" "$portableStage\" -Force
@@ -449,20 +705,71 @@ jobs:
               throw "10l portable zip must never bundle 20l neural model: $($zipNns[0].Name)"
             }
 
+            $stageDirs += @($tierStage, $portableStage)
+
+            $setupBase = "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-setup"
+            $setupExe = Join-Path $winDistDir "$setupBase.exe"
+            $zipPath = Join-Path $winDistDir "tiger-mixed-ime-$env:APP_VERSION-x64-$tier-portable.zip"
             if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-            $sevenZip = Get-Command "7z.exe" -ErrorAction SilentlyContinue
-            if (-not $sevenZip) { $sevenZip = Get-Command "7z" -ErrorAction SilentlyContinue }
-            if ($sevenZip) {
-              & $sevenZip.Source a -tzip -mx=9 "$zipPath" "$portableStage\*"
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } else {
-              Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -CompressionLevel Optimal
-            }
-            Remove-Item -Recurse -Force $portableStage
-            Remove-Item -Recurse -Force $tierStage
+            $expectedOutputs += @($setupExe, $zipPath)
+
+            $hasX86 = Test-Path -LiteralPath (Join-Path $tierStage "wind_tsf_x86.dll") -PathType Leaf
+            $isccTmp = Join-Path $winWorkDir "iscc-tmp-$tier"
+            New-Item -ItemType Directory -Path $isccTmp -Force | Out-Null
+            $stageDirs += $isccTmp
+
+            $pkgJobs += Start-Job -ScriptBlock {
+              param($isccExe, $appVer, $stage, $outDir, $tierName, $baseName, $withX86, $iss, $tmpDir)
+              $ErrorActionPreference = "Continue"
+              $PSNativeCommandUseErrorActionPreference = $false
+              $env:TEMP = $tmpDir
+              $env:TMP = $tmpDir
+              $isccArgs = @(
+                "/DMyAppVersion=$appVer",
+                "/DStageDir=$stage",
+                "/DOutDir=$outDir",
+                "/DModelTier=$tierName",
+                "/DRequireAvx2=1",
+                "/DOutputBaseName=$baseName"
+              )
+              if ($withX86) { $isccArgs += "/DHasX86=1" }
+              $isccArgs += $iss
+              & $isccExe @isccArgs 2>&1 | ForEach-Object { "$_" }
+              if ($LASTEXITCODE -ne 0) { throw "ISCC failed for tier=$tierName (exit $LASTEXITCODE)" }
+            } -ArgumentList $iscc, $env:APP_VERSION, $tierStage, $winDistDir, $tier, $setupBase, $hasX86, $issPath, $isccTmp
+
+            $pkgJobs += Start-Job -ScriptBlock {
+              param($szExe, $zipOut, $pStage, $tierName)
+              $ErrorActionPreference = "Continue"
+              $PSNativeCommandUseErrorActionPreference = $false
+              if ($szExe) {
+                & $szExe a -tzip -mx=3 -mmt=on "$zipOut" "$pStage\*" 2>&1 | ForEach-Object { "$_" }
+                if ($LASTEXITCODE -ne 0) { throw "7z failed for tier=$tierName (exit $LASTEXITCODE)" }
+              } else {
+                Compress-Archive -Path "$pStage\*" -DestinationPath $zipOut -CompressionLevel Fastest
+              }
+            } -ArgumentList $sevenZipExe, $zipPath, $portableStage, $tier
           }
 
-          Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
+          Write-Host "==> Waiting for $($pkgJobs.Count) parallel Windows packaging jobs..."
+          foreach ($j in $pkgJobs) {
+            try {
+              Receive-Job -Job $j -Wait -ErrorAction Stop
+            } finally {
+              Remove-Job -Job $j -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          foreach ($outFile in $expectedOutputs) {
+            if (-not (Test-Path -LiteralPath $outFile -PathType Leaf) -or (Get-Item -LiteralPath $outFile).Length -le 0) {
+              throw "Expected non-empty package at $outFile"
+            }
+          }
+
+          foreach ($d in $stageDirs) {
+            Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+          }
+          Remove-Item -Recurse -Force $winWorkDir, $cacheDir -ErrorAction SilentlyContinue
 
           $files = Get-ChildItem $winDistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
           $lines = foreach ($f in $files) {
@@ -475,11 +782,11 @@ jobs:
           $checksumsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($checksumsText))
           "checksums_b64=$checksumsB64" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Upload Windows deliverables to GitHub Release
+      - name: Upload Windows deliverables to staging draft release (parallel)
         if: needs.prepare.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          STAGING_RELEASE_ID: ${{ needs.prepare.outputs.staging_release_id }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -488,13 +795,13 @@ jobs:
           if ($files.Count -eq 0) {
             throw "No Windows deliverables found in dist\windows"
           }
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            gh release upload $env:TAG_NAME @files --clobber --repo $env:GITHUB_REPOSITORY
-            if ($LASTEXITCODE -eq 0) { break }
-            if ($attempt -eq 3) { exit $LASTEXITCODE }
-            Write-Warning "gh release upload failed (attempt $attempt/3); retrying in 5s..."
-            Start-Sleep -Seconds 5
-          }
+          $py = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $py) { $py = Get-Command python3 -ErrorAction Stop }
+          & $py.Source "tools\ci_release_assets.py" upload `
+            --release-id $env:STAGING_RELEASE_ID `
+            --workers 4 `
+            @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows build artifacts (artifacts-only)
         if: needs.prepare.outputs.publish_release != 'true'
@@ -518,6 +825,9 @@ jobs:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       TIGER_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       TIGER_APP_VERSION_CODE: ${{ github.run_number }}
+      TIGER_CORE_DICT_PATH: "${{ github.workspace }}/data/core.tigerdict"
+      TIGER_GRADLE_DAEMON: "1"
+      TIGER_SKIP_RELEASE_LINT: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -530,25 +840,68 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Android SDK Platform 37.0, Build-Tools 35.0.0 & NDK r27
+      - name: Ensure Android SDK Platform 37.0, Build-Tools 35.0.0 & NDK r27
         run: |
+          set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMGR" ]; then
-            SDKMGR="$(command -v sdkmanager)"
-          fi
-          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMGR" --sdk_root="$SDK_ROOT" \
-            "platforms;android-37.0" \
-            "build-tools;35.0.0" \
-            "ndk;27.2.12479018"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          missing=()
+          [ -d "$SDK_ROOT/platforms/android-37.0" ] || missing+=("platforms;android-37.0")
+          [ -d "$SDK_ROOT/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
 
-      - name: Install Rust stable + Android targets
+          # Reuse preinstalled NDK r27 (e.g. 27.3.13750724 on ubuntu-latest) instead of re-downloading 650 MB r27c.
+          NDK_DIR=""
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ] && [[ "$(basename "$ANDROID_NDK_HOME")" == 27.* ]]; then
+            NDK_DIR="$ANDROID_NDK_HOME"
+          elif [ -d "$SDK_ROOT/ndk" ]; then
+            latest_r27="$(ls -1 "$SDK_ROOT/ndk" | grep -E '^27\.' | sort -V | tail -n 1 || true)"
+            [ -n "$latest_r27" ] && NDK_DIR="$SDK_ROOT/ndk/$latest_r27"
+          fi
+          if [ -z "$NDK_DIR" ]; then
+            missing+=("ndk;27.2.12479018")
+            NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$SDKMGR" ] || SDKMGR="$(command -v sdkmanager)"
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMGR" --sdk_root="$SDK_ROOT" "${missing[@]}"
+          else
+            echo "Reusing preinstalled Android SDK 37.0, Build-Tools 35.0.0 & NDK at $NDK_DIR"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Resolve requested Rust Android targets
+        id: abis
+        env:
+          INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
+        run: |
+          set -euo pipefail
+          abis="$(printf '%s' "${INPUT_ANDROID_ABIS:-arm64-v8a}" | xargs)"
+          [ -n "$abis" ] || abis="arm64-v8a"
+          targets=()
+          IFS=',' read -ra abi_list <<< "$abis"
+          for abi in "${abi_list[@]}"; do
+            trimmed="$(printf '%s' "$abi" | xargs)"
+            case "$trimmed" in
+              arm64-v8a)   targets+=("aarch64-linux-android") ;;
+              x86_64)      targets+=("x86_64-linux-android") ;;
+              armeabi-v7a) targets+=("armv7-linux-androideabi") ;;
+              x86)         targets+=("i686-linux-android") ;;
+              "") ;;
+              *) echo "::error::Unsupported Android ABI: $trimmed"; exit 1 ;;
+            esac
+          done
+          rust_targets="$(IFS=','; echo "${targets[*]}")"
+          echo "abis=${abis}" >> "$GITHUB_OUTPUT"
+          echo "rust_targets=${rust_targets}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable + requested Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: ${{ steps.abis.outputs.rust_targets }}
 
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
@@ -559,8 +912,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            . -> target
-            platform/wind -> platform/wind/target
+            platform/wind -> target
+
+      - name: Restore shared v5 core.tigerdict
+        uses: actions/cache/restore@v6
+        with:
+          path: data/core.tigerdict
+          key: ${{ needs.prepare.outputs.dict_cache_key }}
+          enableCrossOsArchive: true
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v5
@@ -588,24 +947,16 @@ jobs:
             echo "::warning::ANDROID_KEYSTORE_* secrets not configured; falling back to repository debug keystore."
           fi
 
-      - name: Run tiger-core & Wind Android UniFFI tests
-        run: |
-          cargo test --release -p tiger-core
-          cargo test --manifest-path platform/wind/Cargo.toml --release -p wind-android
-
       - name: Build Android Wind Release APKs & verify 16 KB page alignment
         id: package
         env:
-          INPUT_ANDROID_ABIS: ${{ inputs.android_abis }}
+          ANDROID_ABIS: ${{ steps.abis.outputs.abis }}
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
           ANDROID_LITE: ${{ needs.prepare.outputs.android_lite }}
         run: |
           set -euo pipefail
 
-          abis="$(printf '%s' "${INPUT_ANDROID_ABIS:-arm64-v8a}" | xargs)"
-          if [ -z "$abis" ]; then
-            abis="arm64-v8a"
-          fi
+          abis="$ANDROID_ABIS"
           case "$abis" in
             arm64-v8a) abi_tag="android-arm64" ;;
             x86_64)    abi_tag="android-x86_64" ;;
@@ -624,19 +975,57 @@ jobs:
           export TIGER_MODEL_CACHE_DIR="${RUNNER_TEMP:-/tmp}/tiger-android-models"
           mkdir -p dist/android "$TIGER_MODEL_CACHE_DIR"
 
-          pass=0
-          for tier in "${apk_tiers[@]}"; do
-            pass=$((pass + 1))
-            skip_ndk="1"
-            if [ "$pass" -eq 1 ]; then
-              skip_ndk="0"
+          # Pre-download all required Hugging Face models concurrently while cargo-ndk compiles libwind_android.so.
+          base_url="https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
+          dl_files=()
+          for t in "${apk_tiers[@]}"; do
+            if [ "$t" = "20l" ]; then
+              dl_files+=("tiger-fivegram-tgrlm06-max.bin" "tiger-qwen3-tgrnn03-20l.tgrnn")
+            elif [ "$t" = "10l" ]; then
+              dl_files+=("tiger-fivegram-tgrlm06-21m.bin" "tiger-qwen3-tgrnn03-10l.tgrnn")
             fi
+          done
+          dl_pids=()
+          cleanup_dl() {
+            for pid in "${dl_pids[@]}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup_dl EXIT
+          for f in "${dl_files[@]}"; do
+            (
+              dest="$TIGER_MODEL_CACHE_DIR/$f"
+              if [ ! -s "$dest" ]; then
+                curl -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 "${base_url}/${f}" -o "${dest}.tmp" && mv "${dest}.tmp" "$dest" || rm -f "${dest}.tmp"
+              fi
+            ) &
+            dl_pids+=("$!")
+          done
 
-            echo "==> Building Android Wind APK tier=${tier} (abis=${abis}, skip_ndk=${skip_ndk})..."
+          echo "==> Building libwind_android.so & UniFFI Kotlin bindings (abis=${abis})..."
+          TIGER_ANDROID_ABIS="$abis" \
+          TIGER_ANDROID_NDK_ONLY=1 \
+            ./platform/wind/scripts/build_android.sh release
+
+          for pid in "${dl_pids[@]}"; do
+            wait "$pid" || true
+          done
+          dl_pids=()
+          trap - EXIT
+
+          # Ensure committed Kotlin UniFFI bindings (checked by verify-android-lint) have not drifted.
+          if ! git diff --exit-code -- platform/wind/wind_android/app/src/main/java/uniffi/; then
+            echo "::error::Generated UniFFI Kotlin bindings drifted from committed files under platform/wind/wind_android/app/src/main/java/uniffi/. Re-run build_android.sh and commit updated bindings."
+            exit 1
+          fi
+
+          for tier in "${apk_tiers[@]}"; do
+            echo "==> Packaging Android Wind APK tier=${tier} (abis=${abis})..."
             TIGER_ANDROID_ABIS="$abis" \
             TIGER_ANDROID_LITE=0 \
             TIGER_ANDROID_MODEL_TIER="$tier" \
-            TIGER_ANDROID_SKIP_NDK="$skip_ndk" \
+            TIGER_ANDROID_SKIP_NDK=1 \
+            TIGER_ANDROID_SKIP_BINDGEN=1 \
               ./platform/wind/scripts/build_android.sh release
 
             APK_DEST="dist/android/tiger-mixed-ime-${APP_VERSION}-${abi_tag}-${tier}.apk"
@@ -695,11 +1084,11 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/tiger-release.keystore"
 
-      - name: Upload Android APKs to GitHub Release
+      - name: Upload Android APKs to staging draft release (parallel)
         if: needs.prepare.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          STAGING_RELEASE_ID: ${{ needs.prepare.outputs.staging_release_id }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -709,16 +1098,10 @@ jobs:
             echo "::error::No Android APKs found in dist/android"
             exit 1
           fi
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-            echo "::warning::gh release upload failed (attempt ${attempt}/3); retrying in 5s..."
-            sleep 5
-          done
+          python3 tools/ci_release_assets.py upload \
+            --release-id "$STAGING_RELEASE_ID" \
+            --workers 4 \
+            "${files[@]}"
 
       - name: Upload Android APK artifact (artifacts-only)
         if: needs.prepare.outputs.publish_release != 'true'
@@ -743,6 +1126,7 @@ jobs:
       APP_BUILD_NUMBER: ${{ github.run_number }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       SQLITE3_NO_PKG_CONFIG: "1"
+      TIGER_CORE_DICT_PATH: "${{ github.workspace }}/data/core.tigerdict"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -756,21 +1140,105 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            . -> target
-            platform/wind -> platform/wind/target
+            platform/wind -> target
 
-      - name: Test macOS Wind workspace & Swift WindInputKit
+      - name: Compute Swift toolchain cache key
+        id: swift-env
         run: |
           set -euo pipefail
-          cargo test --manifest-path platform/wind/Cargo.toml --release --workspace
-          swift test --package-path platform/wind/wind_macos
+          swift_hash="$(xcrun swift --version | shasum -a 256 | cut -c1-12)"
+          echo "swift_hash=${swift_hash}" >> "$GITHUB_OUTPUT"
+          xcrun swift --version
 
-      - name: Build base macOS TigerMixedIME.app bundle
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v6
+        with:
+          path: platform/wind/wind_macos/.build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-env.outputs.swift_hash }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('platform/wind/wind_macos/Package.swift', 'platform/wind/wind_macos/Sources/**/*.swift', 'platform/wind/wind_macos/Tests/**/*.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-env.outputs.swift_hash }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-
+
+      - name: Restore shared v5 core.tigerdict
+        uses: actions/cache/restore@v6
+        with:
+          path: data/core.tigerdict
+          key: ${{ needs.prepare.outputs.dict_cache_key }}
+          enableCrossOsArchive: true
+
+      - name: Test macOS Wind workspace & Swift WindInputKit in parallel
         run: |
           set -euo pipefail
+          swift_pid=""
+          swift_log="$(mktemp)"
+          cleanup_swift() {
+            if [ -n "${swift_pid:-}" ]; then
+              kill "$swift_pid" 2>/dev/null || true
+              wait "$swift_pid" 2>/dev/null || true
+              swift_pid=""
+            fi
+            rm -f "${swift_log:-}"
+          }
+          trap cleanup_swift EXIT
+          swift test --package-path platform/wind/wind_macos >"$swift_log" 2>&1 &
+          swift_pid=$!
+
+          cargo test --manifest-path platform/wind/Cargo.toml --profile ci-test --workspace --exclude wind-android --exclude wind-uniffi-bindgen
+
+          swift_rc=0
+          wait "$swift_pid" || swift_rc=$?
+          swift_pid=""
+          echo "=== Swift WindInputKit Tests ==="
+          cat "$swift_log"
+          rm -f "$swift_log"
+          swift_log=""
+          exit "$swift_rc"
+
+      - name: Build base macOS TigerMixedIME.app & pre-download models in parallel
+        env:
+          MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
+        run: |
+          set -euo pipefail
+          case "${MODEL_TIERS:-both}" in
+            20l) tiers=(20l) ;;
+            10l) tiers=(10l) ;;
+            *)   tiers=(20l 10l) ;;
+          esac
+
+          base_url="https://huggingface.co/p0ny/tiger-mixed-ime/resolve/main"
+          cache_dir="${RUNNER_TEMP:-/tmp}/tiger-macos-models"
+          mkdir -p "$cache_dir"
+
+          dl_files=("tiger-fivegram-tgrlm06-max.bin")
+          for t in "${tiers[@]}"; do
+            [ "$t" = "20l" ] && dl_files+=("tiger-qwen3-tgrnn03-20l.tgrnn")
+            [ "$t" = "10l" ] && dl_files+=("tiger-qwen3-tgrnn03-10l.tgrnn")
+          done
+          dl_pids=()
+          cleanup_dl() {
+            for pid in "${dl_pids[@]}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup_dl EXIT
+          for f in "${dl_files[@]}"; do
+            (
+              dest="${cache_dir}/${f}"
+              if [ ! -s "$dest" ]; then
+                curl -fsSL --connect-timeout 10 --retry 2 --retry-delay 2 "${base_url}/${f}" -o "${dest}.tmp" && mv "${dest}.tmp" "$dest" || rm -f "${dest}.tmp"
+              fi
+            ) &
+            dl_pids+=("$!")
+          done
+
           TIGER_MACOS_INCLUDE_MODELS=0 SIGN_IDENTITY="-" ./platform/wind/scripts/build_macos.sh
 
-      - name: Download models & package macOS .app zips
+          for pid in "${dl_pids[@]}"; do
+            wait "$pid" || true
+          done
+          dl_pids=()
+          trap - EXIT
+
+      - name: Package macOS .app zips (parallel)
         id: package
         env:
           MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
@@ -837,10 +1305,88 @@ jobs:
           }
 
           app_bundle="platform/wind/dist/TigerMixedIME.app"
-          app_data="${app_bundle}/Contents/Resources/data"
 
-          for tier in "${tiers[@]}"; do
+          package_tier() {
+            local tier="$1"
+            local fg_file="$2"
+            local nn_file="$3"
             echo "==> Packaging macOS arm64 Wind tier=${tier} ..."
+            local zip_stage
+            zip_stage="$(mktemp -d)"
+            cp -cR "$app_bundle" "${zip_stage}/TigerMixedIME.app" 2>/dev/null || {
+              rm -rf "${zip_stage}/TigerMixedIME.app"
+              cp -R "$app_bundle" "${zip_stage}/TigerMixedIME.app"
+            }
+            cp "platform/wind/scripts/install_macos.sh" "${zip_stage}/install_macos.sh"
+            chmod +x "${zip_stage}/install_macos.sh"
+
+            local tier_app="${zip_stage}/TigerMixedIME.app"
+            local tier_data="${tier_app}/Contents/Resources/data"
+            rm -f "${tier_data}"/*.bin "${tier_data}"/*.tgrnn
+            cp -c "$fg_file" "${tier_data}/" 2>/dev/null || cp "$fg_file" "${tier_data}/"
+            cp -c "$nn_file" "${tier_data}/" 2>/dev/null || cp "$nn_file" "${tier_data}/"
+
+            xattr -cr "$tier_app" 2>/dev/null || true
+            codesign --force --sign - "$tier_app/Contents/MacOS/tiger-wind-service"
+            codesign --force --sign - "$tier_app"
+            codesign --verify --deep --strict "$tier_app"
+
+            local verify_svc="${tier_app}/Contents/MacOS/tiger-wind-service"
+            local dylib_deps
+            dylib_deps="$(otool -L "$verify_svc" | tail -n +2)"
+            if ! printf '%s\n' "$dylib_deps" | grep -q '/usr/lib/libsqlite3\.dylib'; then
+              echo "ERROR: tiger-wind-service (${tier}) is not linked against /usr/lib/libsqlite3.dylib:" >&2
+              printf '%s\n' "$dylib_deps" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            if printf '%s\n' "$dylib_deps" | grep -Eq '(/opt/homebrew/|/usr/local/|/nix/)'; then
+              echo "ERROR: tiger-wind-service (${tier}) links against non-system dylib(s):" >&2
+              printf '%s\n' "$dylib_deps" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            if [ ! -x "${zip_stage}/install_macos.sh" ]; then
+              echo "ERROR: Missing executable install_macos.sh (${tier})" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            if [ ! -s "${tier_data}/core.tigerdict" ]; then
+              echo "ERROR: Missing core.tigerdict (${tier})" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            local bin_count nn_count nn_name
+            bin_count="$(find "$tier_data" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')"
+            nn_count="$(find "$tier_data" -maxdepth 1 -type f -name '*.tgrnn' | wc -l | tr -d ' ')"
+            if [ "$bin_count" -ne 1 ] || [ "$nn_count" -ne 1 ]; then
+              echo "ERROR: Expected strictly 1 .bin and 1 .tgrnn (${tier}), got ${bin_count} .bin and ${nn_count} .tgrnn" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            nn_name="$(basename "$(find "$tier_data" -maxdepth 1 -type f -name '*.tgrnn' | head -n 1)")"
+            if [ "$tier" = "20l" ] && [[ "$nn_name" == *10l* || "$nn_name" == *12l* ]]; then
+              echo "ERROR: 20l macOS zip must never bundle 10l/12l neural model: ${nn_name}" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            if [ "$tier" = "10l" ] && [[ "$nn_name" == *20l* ]]; then
+              echo "ERROR: 10l macOS zip must never bundle 20l neural model: ${nn_name}" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+
+            local zip_path="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64-${tier}.zip"
+            rm -f "$zip_path"
+            ditto --zlibCompressionLevel 3 -c -k --sequesterRsrc "$zip_stage" "$zip_path"
+            rm -rf "$zip_stage"
+            unzip -tq "$zip_path" >/dev/null
+            echo "==> Verified ${zip_path}"
+          }
+
+          # Resolve models first (single-threaded), then zip & verify all tiers in parallel.
+          pkg_pids=()
+          for tier in "${tiers[@]}"; do
             if [ "$tier" = "20l" ]; then
               fg_file="$(resolve_cached_model fivegram \
                 tiger-fivegram-tgrlm06-max.bin \
@@ -867,85 +1413,27 @@ jobs:
                 tiger-micro-6l.tgrnn \
                 tiger-micro-4l.tgrnn)"
             fi
-
-            rm -f "${app_data}"/*.bin "${app_data}"/*.tgrnn
-            cp "$fg_file" "${app_data}/"
-            cp "$nn_file" "${app_data}/"
-
-            xattr -cr "$app_bundle" 2>/dev/null || true
-            codesign --force --sign - "$app_bundle/Contents/MacOS/tiger-wind-service"
-            codesign --force --sign - "$app_bundle"
-            codesign --verify --deep --strict "$app_bundle"
-
-            zip_stage="$(mktemp -d)"
-            cp -R "$app_bundle" "${zip_stage}/TigerMixedIME.app"
-            cp "platform/wind/scripts/install_macos.sh" "${zip_stage}/install_macos.sh"
-            chmod +x "${zip_stage}/install_macos.sh"
-
-            ZIP_PATH="dist/macos/tiger-mixed-ime-${APP_VERSION}-macos-arm64-${tier}.zip"
-            rm -f "$ZIP_PATH"
-            ditto --zlibCompressionLevel 9 -c -k --sequesterRsrc "$zip_stage" "$ZIP_PATH"
-            rm -rf "$zip_stage"
-
-            verify_dir="$(mktemp -d)"
-            ditto -x -k "$ZIP_PATH" "$verify_dir"
-            codesign --verify --deep --strict "${verify_dir}/TigerMixedIME.app"
-            verify_svc="${verify_dir}/TigerMixedIME.app/Contents/MacOS/tiger-wind-service"
-            dylib_deps="$(otool -L "$verify_svc" | tail -n +2)"
-            if ! printf '%s\n' "$dylib_deps" | grep -q '/usr/lib/libsqlite3\.dylib'; then
-              echo "ERROR: tiger-wind-service in ${ZIP_PATH} is not linked against /usr/lib/libsqlite3.dylib:" >&2
-              printf '%s\n' "$dylib_deps" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            if printf '%s\n' "$dylib_deps" | grep -Eq '(/opt/homebrew/|/usr/local/|/nix/)'; then
-              echo "ERROR: tiger-wind-service in ${ZIP_PATH} links against non-system dylib(s):" >&2
-              printf '%s\n' "$dylib_deps" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            if [ ! -x "${verify_dir}/install_macos.sh" ]; then
-              echo "ERROR: Missing executable install_macos.sh in ${ZIP_PATH}" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-
-            verify_data="${verify_dir}/TigerMixedIME.app/Contents/Resources/data"
-            if [ ! -s "${verify_data}/core.tigerdict" ]; then
-              echo "ERROR: Missing core.tigerdict in ${ZIP_PATH}" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            bin_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')"
-            nn_count="$(find "$verify_data" -maxdepth 1 -type f -name '*.tgrnn' | wc -l | tr -d ' ')"
-            if [ "$bin_count" -ne 1 ] || [ "$nn_count" -ne 1 ]; then
-              echo "ERROR: Expected strictly 1 .bin and 1 .tgrnn in ${ZIP_PATH}, got ${bin_count} .bin and ${nn_count} .tgrnn" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            nn_name="$(basename "$(find "$verify_data" -maxdepth 1 -type f -name '*.tgrnn' | head -n 1)")"
-            if [ "$tier" = "20l" ] && [[ "$nn_name" == *10l* || "$nn_name" == *12l* ]]; then
-              echo "ERROR: 20l macOS zip must never bundle 10l/12l neural model: ${nn_name}" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            if [ "$tier" = "10l" ] && [[ "$nn_name" == *20l* ]]; then
-              echo "ERROR: 10l macOS zip must never bundle 20l neural model: ${nn_name}" >&2
-              rm -rf "$verify_dir"
-              exit 1
-            fi
-            rm -rf "$verify_dir"
+            package_tier "$tier" "$fg_file" "$nn_file" &
+            pkg_pids+=("$!")
           done
+
+          pkg_failed=0
+          for pid in "${pkg_pids[@]}"; do
+            wait "$pid" || pkg_failed=1
+          done
+          if [ "$pkg_failed" -ne 0 ]; then
+            exit 1
+          fi
 
           rm -rf "$cache_dir"
           (cd dist/macos && shasum -a 256 *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
           echo "checksums_b64=$(base64 < dist/macos/SHA256SUMS.txt | tr -d '\n')" >> "$GITHUB_OUTPUT"
 
-      - name: Upload macOS zips to GitHub Release
+      - name: Upload macOS zips to staging draft release (parallel)
         if: needs.prepare.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          STAGING_RELEASE_ID: ${{ needs.prepare.outputs.staging_release_id }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -955,16 +1443,10 @@ jobs:
             echo "::error::No macOS zips found in dist/macos"
             exit 1
           fi
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-            echo "::warning::gh release upload failed (attempt ${attempt}/3); retrying in 5s..."
-            sleep 5
-          done
+          python3 tools/ci_release_assets.py upload \
+            --release-id "$STAGING_RELEASE_ID" \
+            --workers 4 \
+            "${files[@]}"
 
       - name: Upload macOS build artifacts (artifacts-only)
         if: needs.prepare.outputs.publish_release != 'true'
@@ -979,6 +1461,9 @@ jobs:
     name: Tag & Publish GitHub Release
     needs:
       - prepare
+      - verify-linux
+      - verify-android-lint
+      - test-windows
       - build-windows
       - build-android
       - build-macos
@@ -996,14 +1481,18 @@ jobs:
       UPDATE_NIGHTLY_TAG: ${{ needs.prepare.outputs.update_nightly_tag }}
       MODEL_TIERS: ${{ needs.prepare.outputs.model_tiers }}
       ANDROID_LITE: ${{ needs.prepare.outputs.android_lite }}
+      STAGING_RELEASE_ID: ${{ needs.prepare.outputs.staging_release_id }}
+      TARGET_RELEASE_ID: ${{ needs.prepare.outputs.target_release_id }}
+      STAGING_IS_TARGET: ${{ needs.prepare.outputs.staging_is_target }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
           fetch-depth: 0
+          filter: blob:none
 
-      - name: Verify uploaded release assets & generate unified SHA256SUMS.txt
+      - name: Verify staged release assets & generate unified SHA256SUMS.txt
         env:
           WIN_CHECKSUMS_B64: ${{ needs.build-windows.outputs.checksums_b64 }}
           ANDROID_CHECKSUMS_B64: ${{ needs.build-android.outputs.checksums_b64 }}
@@ -1048,21 +1537,18 @@ jobs:
             has_match "*-android-*-lite.apk"
           fi
 
-          uploaded="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-          while IFS= read -r expected; do
-            if ! printf '%s\n' "$uploaded" | grep -Fxq "$expected"; then
-              echo "::error::Expected asset '${expected}' was not found on GitHub Release '${TAG_NAME}'"
-              exit 1
-            fi
-          done < dist/release/expected_assets.txt
+          python3 tools/ci_release_assets.py verify-staged \
+            --release-id "$STAGING_RELEASE_ID" \
+            --expected-file dist/release/expected_assets.txt
 
-      - name: Update nightly Git tag
-        if: env.UPDATE_NIGHTLY_TAG == 'true'
-        run: |
-          set -euo pipefail
-          git tag -f "$TAG_NAME" "$COMMIT_SHA"
-          git push --force origin "refs/tags/$TAG_NAME"
-          echo "Updated tag ${TAG_NAME} -> ${COMMIT_SHA}"
+          if [ "$STAGING_IS_TARGET" != "true" ]; then
+            python3 tools/ci_release_assets.py download \
+              --release-id "$STAGING_RELEASE_ID" \
+              --expected-file dist/release/expected_assets.txt \
+              --out-dir dist/staged \
+              --sha256-file dist/release/SHA256SUMS.txt \
+              --workers 8
+          fi
 
       - name: Generate unified release notes
         run: |
@@ -1150,31 +1636,86 @@ jobs:
 
           cat dist/RELEASE_NOTES.md
 
-      - name: Publish GitHub Release & prune stale nightly assets
+      - name: Promote staged assets, publish GitHub Release & prune stale nightly assets
         run: |
           set -euo pipefail
 
-          gh release upload "$TAG_NAME" dist/release/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
-
-          edit_flags=(
-            --repo "$GITHUB_REPOSITORY"
-            --verify-tag
-            --title "tiger-mixed-ime ${APP_VERSION}"
-            --notes-file dist/RELEASE_NOTES.md
-            --prerelease="$IS_PRERELEASE"
-            --draft=false
-          )
-          if [ "$IS_PRERELEASE" != "true" ]; then
-            edit_flags+=(--latest)
+          if [ "$STAGING_IS_TARGET" != "true" ]; then
+            staged_files=()
+            while IFS= read -r fname; do
+              [ -n "$fname" ] && staged_files+=("dist/staged/${fname}")
+            done < dist/release/expected_assets.txt
+            python3 tools/ci_release_assets.py upload \
+              --release-id "$TARGET_RELEASE_ID" \
+              --clobber \
+              --workers 8 \
+              "${staged_files[@]}"
           fi
-          gh release edit "$TAG_NAME" "${edit_flags[@]}"
+
+          python3 tools/ci_release_assets.py upload \
+            --release-id "$TARGET_RELEASE_ID" \
+            --clobber \
+            --workers 1 \
+            dist/release/SHA256SUMS.txt
+
+          if [ "$UPDATE_NIGHTLY_TAG" = "true" ]; then
+            git tag -f "$TAG_NAME" "$COMMIT_SHA"
+            git push --force origin "refs/tags/$TAG_NAME"
+            echo "Updated tag ${TAG_NAME} -> ${COMMIT_SHA}"
+          fi
+
+          make_latest="false"
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            make_latest="true"
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${TARGET_RELEASE_ID}" \
+            -f target_commitish="$COMMIT_SHA" \
+            -f name="tiger-mixed-ime ${APP_VERSION}" \
+            -F body=@dist/RELEASE_NOTES.md \
+            -F draft=false \
+            -F prerelease="$IS_PRERELEASE" \
+            -f make_latest="$make_latest" >/dev/null
 
           if [[ "$TAG_NAME" == nightly* ]]; then
-            existing="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            while IFS= read -r name; do
-              if [ -n "$name" ] && [ "$name" != "SHA256SUMS.txt" ] && ! grep -Fxq "$name" dist/release/expected_assets.txt; then
-                echo "Deleting stale nightly asset: $name"
-                gh release delete-asset "$TAG_NAME" "$name" --repo "$GITHUB_REPOSITORY" --yes
-              fi
-            done <<< "$existing"
+            python3 tools/ci_release_assets.py prune \
+              --release-id "$TARGET_RELEASE_ID" \
+              --keep-file dist/release/expected_assets.txt \
+              --keep-name SHA256SUMS.txt
+          fi
+
+          if [ "$STAGING_IS_TARGET" != "true" ]; then
+            python3 tools/ci_release_assets.py delete-draft --release-id "$STAGING_RELEASE_ID"
+          fi
+
+  cleanup-staging:
+    name: Clean Up Staging Draft Release
+    needs:
+      - prepare
+      - verify-linux
+      - verify-android-lint
+      - test-windows
+      - build-windows
+      - build-android
+      - build-macos
+      - publish
+    if: >-
+      always() &&
+      needs.prepare.outputs.staging_release_id != '' &&
+      needs.publish.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete temporary draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_RELEASE_ID: ${{ needs.prepare.outputs.staging_release_id }}
+        run: |
+          set -euo pipefail
+          draft_state="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${STAGING_RELEASE_ID}" --jq '.draft' 2>/dev/null || echo 'gone')"
+          if [ "$draft_state" = "true" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${STAGING_RELEASE_ID}"
+            echo "Deleted temporary draft release id=${STAGING_RELEASE_ID}."
+          else
+            echo "Draft release id=${STAGING_RELEASE_ID} already cleaned up or published (state=${draft_state})."
           fi

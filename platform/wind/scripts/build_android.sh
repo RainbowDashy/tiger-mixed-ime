@@ -10,6 +10,12 @@ set -euo pipefail
 #   TIGER_MODEL_CACHE_DIR     Optional local cache directory for downloaded .bin / .tgrnn models
 #   TIGER_HF_BASE_URL         Optional HuggingFace resolve URL override
 #   TIGER_ANDROID_SKIP_NDK    Set to 1 to reuse prebuilt jniLibs/<abi>/libwind_android.so
+#   TIGER_ANDROID_NDK_ONLY    Set to 1 to build/bindgen/strip libwind_android.so and exit early
+#   TIGER_ANDROID_SKIP_BINDGEN Set to 1 to reuse existing Kotlin UniFFI bindings
+#   TIGER_CORE_DICT_PATH      Optional path to a prebuilt v5 core.tigerdict (skips tiger-cli)
+#   TIGER_GRADLE_DAEMON       Set to 1 to keep Gradle daemon alive across multi-tier builds
+#   TIGER_GRADLE_EXTRA_ARGS   Optional extra flags passed to gradlew (e.g. -x lintVitalRelease)
+#   TIGER_SKIP_RELEASE_LINT   Set to 1 to disable AGP lintVital during assembleRelease
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WIND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -88,25 +94,85 @@ for abi in "${ABI_LIST[@]}"; do
   esac
 done
 
+FIRST_ABI="$(echo "${ABI_LIST[0]}" | xargs)"
+FIRST_ANDROID_SO="$JNI_LIBS_DIR/$FIRST_ABI/libwind_android.so"
+case "$FIRST_ABI" in
+  arm64-v8a)   FIRST_RUST_TARGET="aarch64-linux-android" ;;
+  armeabi-v7a) FIRST_RUST_TARGET="armv7-linux-androideabi" ;;
+  x86_64)      FIRST_RUST_TARGET="x86_64-linux-android" ;;
+  x86)         FIRST_RUST_TARGET="i686-linux-android" ;;
+  *)           FIRST_RUST_TARGET="" ;;
+esac
+
+generate_kotlin_bindings() {
+  local lib_path="$1"
+  echo "[wind-android] Generating UniFFI Kotlin bindings from $(basename "$lib_path")..."
+  local tmp_out rc=0
+  tmp_out="$(mktemp -d)"
+  # Run from $WIND_DIR so Cargo discovers platform/wind workspace metadata (uniffi.toml),
+  # and pass --metadata-no-deps so Linux hosts do not fetch unrelated cross-OS crates.
+  if ! (cd "$WIND_DIR" && cargo run --profile ci-test -p wind-uniffi-bindgen -- \
+    generate --no-format --metadata-no-deps --library "$lib_path" --language kotlin --out-dir "$tmp_out"); then
+    rc=$?
+    rm -rf "$tmp_out"
+    return "$rc"
+  fi
+  while IFS= read -r -d '' gen_file; do
+    local rel="${gen_file#"$tmp_out"/}"
+    local dst="$KOTLIN_OUT_DIR/$rel"
+    mkdir -p "$(dirname "$dst")"
+    if [ ! -f "$dst" ] || ! cmp -s "$gen_file" "$dst"; then
+      cp "$gen_file" "$dst"
+      echo "[wind-android] Updated $rel"
+    else
+      echo "[wind-android] Unchanged $rel (preserving mtime for Gradle cache)"
+    fi
+  done < <(find "$tmp_out" -type f -print0)
+  rm -rf "$tmp_out"
+}
+
 if [ "${TIGER_ANDROID_SKIP_NDK:-0}" = "1" ] && [ "${#NDK_ARGS[@]}" -gt 0 ] && [ "$ALL_LIBS_PRESENT" = "1" ]; then
   echo "[wind-android] Reusing pre-built libwind_android.so (${ABIS}); skipping cargo-ndk."
+  if [ "${TIGER_ANDROID_SKIP_BINDGEN:-0}" != "1" ] && [ ! -s "$KOTLIN_OUT_DIR/uniffi/wind_android/wind_android.kt" ]; then
+    UNSTRIPPED_SO="${CARGO_TARGET_DIR:-$WIND_DIR/target}/${FIRST_RUST_TARGET}/release/libwind_android.so"
+    if [ -n "$FIRST_RUST_TARGET" ] && [ -s "$UNSTRIPPED_SO" ]; then
+      generate_kotlin_bindings "$UNSTRIPPED_SO"
+    else
+      generate_kotlin_bindings "$FIRST_ANDROID_SO"
+    fi
+  fi
 else
   echo "[wind-android] Building libwind_android.so via cargo-ndk (${ABIS}, 16 KB page alignment)..."
-  # Preserve UniFFI JNI panic containment (catch_unwind -> Kotlin InternalException instead of SIGABRT).
+  # Preserve UniFFI JNI panic containment (catch_unwind -> Kotlin InternalException instead of SIGABRT)
+  # and keep .symtab unstripped during link so uniffi-bindgen can extract UNIFFI_META_* symbols.
   CARGO_PROFILE_RELEASE_PANIC=unwind \
+  CARGO_PROFILE_RELEASE_STRIP=none \
     cargo ndk --platform 26 "${NDK_ARGS[@]}" -o "$JNI_LIBS_DIR" \
     build --release --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
 
-  # Strip any leftover non-dynamic symbols (preserves exported UniFFI/JNI .dynsym).
+  # Generate Kotlin bindings directly from the unstripped cross-compiled Android .so
+  # (uniffi-bindgen reads ELF .symtab statically via goblin — no host libwind_android build needed).
+  if [ "${TIGER_ANDROID_SKIP_BINDGEN:-0}" != "1" ]; then
+    generate_kotlin_bindings "$FIRST_ANDROID_SO"
+  fi
+
+  # Strip non-dynamic symbols from packaged jniLibs copies (preserves exported UniFFI/JNI .dynsym).
   LLVM_STRIP=""
-  if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+  if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ]; then
     LLVM_STRIP="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
   fi
-  if [ -n "$LLVM_STRIP" ] && [ -x "$LLVM_STRIP" ]; then
+  if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
+    if [ "$MODE" = "release" ]; then
+      echo "[wind-android] ERROR: llvm-strip not found under ANDROID_NDK_HOME='${ANDROID_NDK_HOME:-}'" >&2
+      exit 1
+    fi
+    echo "[wind-android] WARNING: llvm-strip not found; leaving debug .so unstripped." >&2
+  else
     for abi in "${ABI_LIST[@]}"; do
       trimmed="$(echo "$abi" | xargs)"
+      [ -z "$trimmed" ] && continue
       so_path="$JNI_LIBS_DIR/$trimmed/libwind_android.so"
-      [ -f "$so_path" ] && "$LLVM_STRIP" --strip-unneeded "$so_path" || true
+      [ -f "$so_path" ] && "$LLVM_STRIP" --strip-unneeded "$so_path"
     done
   fi
 fi
@@ -129,20 +195,12 @@ for abi_dir in "$JNI_LIBS_DIR"/*; do
   fi
 done
 
-# ── 2. Build host wind-android + uniffi-bindgen and generate fresh Kotlin bindings ──
+if [ "${TIGER_ANDROID_NDK_ONLY:-0}" = "1" ]; then
+  echo "[wind-android] NDK build, bindgen, and strip complete (TIGER_ANDROID_NDK_ONLY=1)."
+  exit 0
+fi
 
-echo "[wind-android] Generating UniFFI Kotlin bindings..."
-cargo build --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --lib
-HOST_TARGET_DEBUG="${CARGO_TARGET_DIR:-$WIND_DIR/target}/debug"
-case "$(uname -s)" in
-  Darwin) HOST_LIB="$HOST_TARGET_DEBUG/libwind_android.dylib" ;;
-  Linux)  HOST_LIB="$HOST_TARGET_DEBUG/libwind_android.so" ;;
-  *)      HOST_LIB="$HOST_TARGET_DEBUG/wind_android.dll" ;;
-esac
-cargo run --manifest-path "$WIND_DIR/Cargo.toml" -p wind-android --features cli --bin uniffi-bindgen -- \
-  generate --library "$HOST_LIB" --language kotlin --out-dir "$KOTLIN_OUT_DIR"
-
-# ── 3. Compile core.tigerdict (v5 embeds companion TSVs), copy packs, and stage tier models ──
+# ── 2. Compile core.tigerdict (v5 embeds companion TSVs), copy packs, and stage tier models ──
 
 core_dict_is_v5() {
   local path="$1"
@@ -158,16 +216,24 @@ except OSError:
 PY
 }
 
-if ! core_dict_is_v5 "$ENGINE_ASSETS_DIR/core.tigerdict" || \
-   [ "$DATA_DIR/tigress.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/tigress_ci.dict.yaml" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/en_lexicon.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/zh_lm.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/tiger_roots.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/quick_symbols.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$DATA_DIR/pinyin_lookup.tsv" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$ROOT_DIR/crates/tiger-core/src/compiled.rs" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ] || \
-   [ "$ROOT_DIR/crates/tiger-store/src/companion.rs" -nt "$ENGINE_ASSETS_DIR/core.tigerdict" ]; then
+core_dict_is_stale() {
+  local dict="$1"
+  core_dict_is_v5 "$dict" || return 0
+  if [ -n "$(find "$DATA_DIR" -maxdepth 1 \( -name '*.yaml' -o -name '*.tsv' \) -newer "$dict" -print -quit 2>/dev/null)" ]; then
+    return 0
+  fi
+  if [ -n "$(find "$ROOT_DIR/crates/tiger-core/src" "$ROOT_DIR/crates/tiger-store/src" "$ROOT_DIR/crates/tiger-types/src" -name '*.rs' -newer "$dict" -print -quit 2>/dev/null)" ]; then
+    return 0
+  fi
+  return 1
+}
+
+if [ -n "${TIGER_CORE_DICT_PATH:-}" ] && core_dict_is_v5 "$TIGER_CORE_DICT_PATH"; then
+  if [ ! -f "$ENGINE_ASSETS_DIR/core.tigerdict" ] || ! cmp -s "$TIGER_CORE_DICT_PATH" "$ENGINE_ASSETS_DIR/core.tigerdict"; then
+    cp "$TIGER_CORE_DICT_PATH" "$ENGINE_ASSETS_DIR/core.tigerdict"
+  fi
+  echo "[wind-android] Using prebuilt v5 core.tigerdict from $TIGER_CORE_DICT_PATH"
+elif core_dict_is_stale "$ENGINE_ASSETS_DIR/core.tigerdict"; then
   echo "[wind-android] Compiling core.tigerdict..."
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --release --manifest-path "$ROOT_DIR/Cargo.toml" -p tiger-cli -- \
@@ -374,11 +440,19 @@ ensure_compile_sdk_37
 chmod +x "$ANDROID_DIR/gradlew"
 cd "$ANDROID_DIR"
 rm -f "$ANDROID_DIR/app/build/outputs/apk/$MODE"/*.apk
+GRADLE_ARGS=()
+if [ "${TIGER_GRADLE_DAEMON:-0}" != "1" ]; then
+  GRADLE_ARGS+=(--no-daemon)
+fi
+if [ -n "${TIGER_GRADLE_EXTRA_ARGS:-}" ]; then
+  read -r -a _extra_gradle_args <<< "$TIGER_GRADLE_EXTRA_ARGS"
+  GRADLE_ARGS+=(${_extra_gradle_args[@]+"${_extra_gradle_args[@]}"})
+fi
 if [ "$MODE" = "debug" ]; then
-  ./gradlew :app:assembleDebug --no-daemon
+  ./gradlew :app:assembleDebug ${GRADLE_ARGS[@]+"${GRADLE_ARGS[@]}"}
   APK_SRC="$(find "$ANDROID_DIR/app/build/outputs/apk/debug" -maxdepth 1 -name '*.apk' | head -n 1)"
 else
-  ./gradlew :app:assembleRelease --no-daemon
+  ./gradlew :app:assembleRelease ${GRADLE_ARGS[@]+"${GRADLE_ARGS[@]}"}
   APK_SRC="$(find "$ANDROID_DIR/app/build/outputs/apk/release" -maxdepth 1 -name '*.apk' | head -n 1)"
 fi
 

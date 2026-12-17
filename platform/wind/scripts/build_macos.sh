@@ -14,11 +14,35 @@ export SQLITE3_NO_PKG_CONFIG=1
 # Ensure Cargo discovers <repo>/.cargo/config.toml regardless of caller cwd.
 cd "$REPO_DIR"
 
-echo "==> [1/4] Building tiger-wind-service (release, macOS >= $MACOSX_DEPLOYMENT_TARGET)"
+echo "==> [1-2/4] Building tiger-wind-service (release, macOS >= $MACOSX_DEPLOYMENT_TARGET) and wind_macos SwiftPM (release) in parallel"
+SWIFT_PID=""
+SWIFT_LOG="$(mktemp)"
+cleanup_swift() {
+  if [[ -n "${SWIFT_PID:-}" ]]; then
+    kill "$SWIFT_PID" 2>/dev/null || true
+    wait "$SWIFT_PID" 2>/dev/null || true
+    SWIFT_PID=""
+  fi
+  rm -f "${SWIFT_LOG:-}"
+}
+trap cleanup_swift EXIT
+(
+  swift build --package-path "$MACOS_DIR" -c release --product wind-input-app
+) >"$SWIFT_LOG" 2>&1 &
+SWIFT_PID=$!
+
 cargo build --manifest-path "$WIND_DIR/Cargo.toml" --release -p tiger-wind-service
 
-echo "==> [2/4] Building wind_macos SwiftPM (release)"
-swift build --package-path "$MACOS_DIR" -c release --product wind-input-app
+SWIFT_RC=0
+wait "$SWIFT_PID" || SWIFT_RC=$?
+SWIFT_PID=""
+cat "$SWIFT_LOG"
+rm -f "$SWIFT_LOG"
+SWIFT_LOG=""
+if [[ "$SWIFT_RC" -ne 0 ]]; then
+  echo "ERROR: swift build failed with exit code $SWIFT_RC" >&2
+  exit "$SWIFT_RC"
+fi
 SWIFT_BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c release --product wind-input-app --show-bin-path)"
 
 CARGO_OUT_DIR="${CARGO_TARGET_DIR:-$WIND_DIR/target}"
@@ -72,10 +96,27 @@ cp "$WIND_DIR/NOTICE.md" "$APP_BUNDLE/Contents/Resources/NOTICE.md"
 cp -R "$WIND_DIR/data/themes/"* "$APP_BUNDLE/Contents/Resources/themes/"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
-# Bundle fresh core.tigerdict (compile from source TSVs when present so stale prebuilt caches
-# never ship; core.tigerdict v5 embeds tiger_roots/pinyin_lookup/quick_symbols directly) + opt-in packs.
+# Bundle fresh core.tigerdict (use verified prebuilt v5 path when provided by CI, otherwise
+# compile from source TSVs so stale prebuilt caches never ship) + opt-in packs.
+core_dict_is_v5() {
+  local path="$1"
+  [[ -s "$path" ]] || return 1
+  python3 - "$path" <<'PY'
+import sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        hdr = f.read(12)
+    sys.exit(0 if len(hdr) == 12 and hdr[:8] == b"TGRDCT01" and int.from_bytes(hdr[8:12], "little") == 5 else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
 DATA_DST="$APP_BUNDLE/Contents/Resources/data"
-if [[ -f "$REPO_DIR/data/tigress.dict.yaml" || -f "$REPO_DIR/data/tiger.dict.yaml" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
+if [[ -n "${TIGER_CORE_DICT_PATH:-}" ]] && core_dict_is_v5 "$TIGER_CORE_DICT_PATH"; then
+  echo "    Using prebuilt v5 core.tigerdict: $TIGER_CORE_DICT_PATH"
+  cp "$TIGER_CORE_DICT_PATH" "$DATA_DST/core.tigerdict"
+elif [[ -f "$REPO_DIR/data/tigress.dict.yaml" || -f "$REPO_DIR/data/tiger.dict.yaml" || -f "$REPO_DIR/data/zh_lm.tsv" ]]; then
   echo "    Compiling fresh core.tigerdict via tiger-cli dict-compile"
   TIGER_FIVEGRAM_BIN=/nonexistent TIGER_NEURAL_BIN="" \
     cargo run --manifest-path "$REPO_DIR/Cargo.toml" --release -p tiger-cli -- \
