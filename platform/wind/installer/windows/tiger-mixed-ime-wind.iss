@@ -21,6 +21,9 @@
 #ifndef DevSuffix
   #define DevSuffix ""
 #endif
+#ifndef UseUltraLzma
+  #define UseUltraLzma "0"
+#endif
 
 #define MyAppName "虎码整句输入法 (Tiger Mixed IME)"
 #define MyAppShortName "TigerMixedIME"
@@ -44,7 +47,7 @@ OutputBaseFilename={#OutputBaseName}
 #else
 OutputBaseFilename=TigerMixedIME-Wind-{#MyAppVersion}-{#ModelTier}-setup
 #endif
-#if Defined(UseUltraLzma) && (Str(UseUltraLzma) != "0")
+#if Str(UseUltraLzma) != "0"
 ; 64 MB dictionary (65536 KB) keeps 32-bit ISCC.exe peak VM around ~700 MB so
 ; lzma2/ultra64 never hits out-of-memory on Windows runners (unlike 128 MB).
 Compression=lzma2/ultra64
