@@ -356,7 +356,14 @@ class WindInputImeService :
         // 面板区外面再包一层横排：单手模式时在一侧放「换边 / 退出」那一条（见 applyOneHand）。
         // 条区不进这一层——候选在单手时照样满宽，能多看几个
         val panelContainer = FrameLayout(this)
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        panelContainerView = panelContainer
+        activeDragWidthPercent = null
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            // 禁基线对齐避免 LinearLayout 3 轮重测；锁 LTR 保证「左手/右手」与物理屏幕左右及拖动方向一致
+            isBaselineAligned = false
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
         row.addView(panelContainer, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(
             row,
@@ -371,6 +378,15 @@ class WindInputImeService :
             this,
             onSwitchSide = { setOneHand(OneHandStrip.otherSide(oneHandMode())) },
             onExit = { setOneHand(OneHandStrip.OFF) },
+            onWidthChange = { percent, phase -> setOneHandWidth(percent, phase) },
+            onResizeTapHint = {
+                android.widget.Toast.makeText(
+                    this,
+                    "左右拖动可调节单手键盘宽度（当前 ${oneHandWidthPercent()}%）",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+            containerWidthPx = { oneHandRow?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels },
         )
         applyOneHand()
 
@@ -438,8 +454,9 @@ class WindInputImeService :
     }
 
     private companion object {
-        /** 单手模式：off / left / right；last 记着上次用的那一侧，快捷面板重新打开时回到它 */
+        /** 单手模式：off / left / right；width 为键盘宽度占比（60..90%）；last 记着上次用的那一侧 */
         const val KEY_ONE_HAND = "ui.android.one_hand"
+        const val KEY_ONE_HAND_WIDTH = "ui.android.one_hand_width"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
         const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
         const val KEY_GLIDE_TYPING = "ui.android.glide_typing"
@@ -661,6 +678,7 @@ class WindInputImeService :
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         syncKeymapRuntimeState(forceRefresh = false)
+        applyOneHand()
     }
 
     /** 当前字母层基础键位（未叠加 keymap 覆盖），供 touchSelectBindings 匹配真实存在的标点键 */
@@ -849,6 +867,7 @@ class WindInputImeService :
      * 忘了它——接着按的第一个键就拼进了那串旧码，出来的字完全对不上。
      */
     override fun onFinishInputView(finishingInput: Boolean) {
+        activeDragWidthPercent = null
         candidateMenu?.dismiss()
         schemaPicker?.dismiss()
         assocHold.clear()
@@ -1513,35 +1532,93 @@ class WindInputImeService :
 
     private var inputRoot: InputRootView? = null
 
-    // ── 单手模式（设置项 ui.android.one_hand：off / left / right）──────────────
+    // ── 单手模式（设置项 ui.android.one_hand：off / left / right，ui.android.one_hand_width：60..90%）──
 
     private var oneHandRow: LinearLayout? = null
+    private var panelContainerView: FrameLayout? = null
     private var oneHandStrip: OneHandStrip? = null
+    /** 侧栏调宽拖动中的实时占比：拖动期间遇 restartInput 重入 applyOneHand 时不回弹 */
+    private var activeDragWidthPercent: Int? = null
+    /** 防重入：row.removeView(strip) 会同步派发 ACTION_CANCEL → CANCELLED，避免嵌套改动 oneHandRow 子视图 */
+    private var applyingOneHand = false
 
     private fun oneHandMode(): String = userConfig.getString(KEY_ONE_HAND, OneHandStrip.OFF)
 
-    /** 按配置摆放让出的那一条：右手模式键盘靠右、条在左；左手相反；关着就不放 */
+    private fun oneHandWidthPercent(): Int =
+        OneHandStrip.clampWidthPercent(userConfig.getInt(KEY_ONE_HAND_WIDTH, OneHandStrip.DEFAULT_WIDTH_PERCENT))
+
+    /**
+     * 按配置摆放让出的那一条：右手模式键盘靠右、条在左；左手相反；关着就不放。
+     * 用 LinearLayout 权重分配键盘与侧栏宽度，旋转屏幕、分屏、折叠屏与左右留边下始终保持准确比例；
+     * 侧栏已在目标位置时原地改权重而不 removeView，避免拖动调宽时中断触摸手势。
+     */
     private fun applyOneHand() {
+        if (applyingOneHand) return
         val row = oneHandRow ?: return
+        val panel = panelContainerView ?: return
         val strip = oneHandStrip ?: return
-        val mode = oneHandMode()
-        row.removeView(strip)
-        if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
-            val width = (resources.displayMetrics.widthPixels * OneHandStrip.WIDTH_FRACTION).toInt()
-            val lp = LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.MATCH_PARENT)
-            if (mode == OneHandStrip.RIGHT) row.addView(strip, 0, lp) else row.addView(strip, lp)
-        }
-        keyboardWindow?.keyboardView?.let { kv ->
-            kv.requestLayout()
-            kv.invalidate()
+        applyingOneHand = true
+        try {
+            val mode = oneHandMode()
+            val widthPercent = OneHandStrip.clampWidthPercent(activeDragWidthPercent ?: oneHandWidthPercent())
+            if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
+                strip.updateState(mode, widthPercent)
+                val panelLp = (panel.layoutParams as? LinearLayout.LayoutParams)
+                    ?: LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, widthPercent.toFloat())
+                panelLp.width = 0
+                panelLp.weight = widthPercent.toFloat()
+                panel.layoutParams = panelLp
+
+                val stripWeight = (100 - widthPercent).toFloat()
+                val wantIndex = if (mode == OneHandStrip.RIGHT) 0 else 1
+                if (strip.parent === row && row.indexOfChild(strip) == wantIndex) {
+                    val stripLp = (strip.layoutParams as? LinearLayout.LayoutParams)
+                        ?: LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, stripWeight)
+                    stripLp.width = 0
+                    stripLp.weight = stripWeight
+                    strip.layoutParams = stripLp
+                } else {
+                    row.removeView(strip)
+                    val stripLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, stripWeight)
+                    if (mode == OneHandStrip.RIGHT) row.addView(strip, 0, stripLp) else row.addView(strip, stripLp)
+                }
+            } else {
+                activeDragWidthPercent = null
+                if (strip.parent === row) row.removeView(strip)
+                val panelLp = (panel.layoutParams as? LinearLayout.LayoutParams)
+                    ?: LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                panelLp.width = 0
+                panelLp.weight = 1f
+                panel.layoutParams = panelLp
+            }
+            keyboardWindow?.keyboardView?.let { kv ->
+                kv.requestLayout()
+                kv.invalidate()
+            }
+        } finally {
+            applyingOneHand = false
         }
     }
 
     private fun setOneHand(mode: String) {
+        activeDragWidthPercent = null
         userConfig.put(KEY_ONE_HAND, mode)
         if (mode != OneHandStrip.OFF) userConfig.put(KEY_ONE_HAND_LAST, mode)
         applyOneHand()
         quickPanelWindow?.refresh()
+    }
+
+    private fun setOneHandWidth(percent: Int, phase: OneHandStrip.ResizePhase) {
+        val clamped = OneHandStrip.clampWidthPercent(percent)
+        when (phase) {
+            OneHandStrip.ResizePhase.DRAGGING -> activeDragWidthPercent = clamped
+            OneHandStrip.ResizePhase.COMMITTED -> {
+                activeDragWidthPercent = null
+                userConfig.put(KEY_ONE_HAND_WIDTH, clamped)
+            }
+            OneHandStrip.ResizePhase.CANCELLED -> activeDragWidthPercent = null
+        }
+        applyOneHand()
     }
 
     override fun oneHand(): Boolean = oneHandMode() != OneHandStrip.OFF

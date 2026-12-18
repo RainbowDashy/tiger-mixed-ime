@@ -89,6 +89,7 @@ import com.windinput.ime.core.ImeSession
 import com.windinput.ime.core.LayoutEntry
 import com.windinput.ime.core.SchemaEntry
 import com.windinput.ime.core.UserConfig
+import com.windinput.ime.keyboard.OneHandStrip
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -152,6 +153,8 @@ class SettingsActivity : ComponentActivity() {
      * 而「切换输入法」弹的是系统对话框，本页不 pause、只失焦——两处都要查。
      */
     private val imeSetup = mutableStateOf(ImeSetup.ENABLE)
+    /** 回到前台或重新获焦时递增，通知设置页从共享 UserConfig 缓存重读（如在键盘单手侧栏调宽/换边后返回） */
+    private val configRefreshTick = mutableIntStateOf(0)
 
     private fun refreshImeSetup() {
         val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
@@ -164,11 +167,15 @@ class SettingsActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshImeSetup()
+        configRefreshTick.intValue++
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) refreshImeSetup()
+        if (hasFocus) {
+            refreshImeSetup()
+            configRefreshTick.intValue++
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -190,6 +197,7 @@ class SettingsActivity : ComponentActivity() {
             MiuixTheme(controller = theme) {
                 SettingsApp(
                     setup = imeSetup.value,
+                    configRefreshTick = configRefreshTick.intValue,
                     manifest = manifest,
                     userConfig = userConfig,
                     versionName = versionName,
@@ -351,6 +359,7 @@ private class SchemaState(private val core: ImeSession, private val scope: kotli
 @Composable
 private fun SettingsApp(
     setup: ImeSetup,
+    configRefreshTick: Int,
     manifest: SettingsManifestData,
     userConfig: UserConfig,
     versionName: String,
@@ -403,6 +412,10 @@ private fun SettingsApp(
         }
         session = s
         values = v
+    }
+
+    LaunchedEffect(configRefreshTick) {
+        if (configRefreshTick > 0) values.touch()
     }
 
     val schemaState = remember(session) { session?.let { SchemaState(it, appScope) } }
@@ -1086,9 +1099,18 @@ internal fun ItemRow(raw: SettingItem, values: ItemValues, enabled: Boolean = tr
             }
         }
     }
+    val previewSide = if (item.preview == "one_hand_width") {
+        val kb = (values as? SettingsValues)?.keyboardValues()
+        resolveOneHandPreviewSide(
+            mode = kb?.get("ui.android.one_hand") as? String,
+            lastSide = kb?.get("ui.android.one_hand_last") as? String,
+        )
+    } else {
+        OneHandStrip.RIGHT
+    }
     when (item.type) {
         "toggle" -> ToggleLine(item.title, item.summary, values.bool(item), enabled, item.detail) { write(it) }
-        "int" -> IntRow(item, values.int(item), enabled) { write(it) }
+        "int" -> IntRow(item, values.int(item), enabled, previewSide) { write(it) }
         "select" -> SelectRow(item, values.choice(item), enabled) { write(it) }
         "text" -> TextRow(item, values.text(item)) { v ->
             withContext(Dispatchers.IO) { values.set(item, v) }
@@ -1429,7 +1451,13 @@ private fun SelectRow(item: SettingItem, value: String, enabled: Boolean = true,
  * 带 [SettingItem.preview] 的项在拖动后显示预览：行高画出四行键，字号写一行候选。
  */
 @Composable
-private fun IntRow(item: SettingItem, value: Int, enabled: Boolean = true, onValueChange: (Int) -> Unit) {
+private fun IntRow(
+    item: SettingItem,
+    value: Int,
+    enabled: Boolean = true,
+    previewSide: String = OneHandStrip.RIGHT,
+    onValueChange: (Int) -> Unit,
+) {
     val min = item.min ?: 0
     val max = item.max ?: 100
     var draft by remember(value) { mutableIntStateOf(value) }
@@ -1463,6 +1491,7 @@ private fun IntRow(item: SettingItem, value: Int, enabled: Boolean = true, onVal
         when (item.preview) {
             "keyboard_rows" -> if (touched) KeyboardRowsPreview(draft)
             "candidate_text" -> CandidateTextPreview(draft)
+            "one_hand_width" -> OneHandWidthPreview(draft, previewSide)
         }
     }
 }
@@ -1502,6 +1531,71 @@ private fun KeyboardRowsPreview(rowHeightDp: Int) {
 }
 
 private val PREVIEW_ROWS = listOf(10, 9, 9, 5)
+
+/** 单手宽度预览对齐方向：优先当前开启方向，关闭时沿用上次记忆方向，未用过默认右手 */
+internal fun resolveOneHandPreviewSide(mode: String?, lastSide: String?): String = when (mode) {
+    OneHandStrip.LEFT, OneHandStrip.RIGHT -> mode
+    else -> lastSide?.takeIf { it == OneHandStrip.LEFT || it == OneHandStrip.RIGHT } ?: OneHandStrip.RIGHT
+}
+
+/** 按所选单手键盘宽度占比（60%～90%）画一整屏的缩略示意：键盘区与侧栏按实际比例切分 */
+@Composable
+private fun OneHandWidthPreview(widthPercent: Int, side: String) {
+    val colors = MiuixTheme.colorScheme
+    val bgColor = colors.secondaryContainer
+    val keyColor = colors.primary.copy(alpha = 0.28f)
+    val stripBtnColor = colors.dividerLine
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp)
+            .height(64.dp),
+    ) {
+        val frameRadius = CornerRadius(8.dp.toPx())
+        drawRoundRect(color = bgColor, size = size, cornerRadius = frameRadius)
+
+        val pad = 4.dp.toPx()
+        val innerW = (size.width - pad * 2).coerceAtLeast(0f)
+        val innerH = (size.height - pad * 2).coerceAtLeast(0f)
+        val kbW = innerW * OneHandStrip.keyboardFraction(widthPercent)
+        val stripW = (innerW - kbW).coerceAtLeast(0f)
+        val leftMode = side == OneHandStrip.LEFT
+        val kbX = if (leftMode) pad else pad + stripW
+        val stripX = if (leftMode) pad + kbW else pad
+
+        val rowH = innerH / PREVIEW_ROWS.size
+        val keyGap = 1.5.dp.toPx()
+        val keyRadius = CornerRadius(2.5.dp.toPx())
+        PREVIEW_ROWS.forEachIndexed { r, keys ->
+            val slot = kbW / 10f
+            val indent = (10 - keys) * slot / 2f
+            for (k in 0 until keys) {
+                val w = (slot - keyGap * 2).coerceAtLeast(1f)
+                val h = (rowH - keyGap * 2).coerceAtLeast(1f)
+                drawRoundRect(
+                    color = keyColor,
+                    topLeft = Offset(kbX + indent + k * slot + keyGap, pad + r * rowH + keyGap),
+                    size = Size(w, h),
+                    cornerRadius = keyRadius,
+                )
+            }
+        }
+
+        val btnPadH = (stripW * 0.16f).coerceIn(1.5.dp.toPx(), 6.dp.toPx())
+        val btnW = (stripW - btnPadH * 2).coerceAtMost(24.dp.toPx()).coerceAtLeast(2.dp.toPx())
+        val btnX = stripX + (stripW - btnW) / 2f
+        val btnGapV = 3.dp.toPx()
+        val btnH = ((innerH - btnGapV * 4) / 3f).coerceAtLeast(4.dp.toPx())
+        for (i in 0 until 3) {
+            drawRoundRect(
+                color = stripBtnColor,
+                topLeft = Offset(btnX, pad + btnGapV + i * (btnH + btnGapV)),
+                size = Size(btnW, btnH),
+                cornerRadius = CornerRadius(3.dp.toPx()),
+            )
+        }
+    }
+}
 
 @Composable
 private fun CandidateTextPreview(textSp: Int) {

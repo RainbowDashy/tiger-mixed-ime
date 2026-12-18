@@ -81,9 +81,34 @@ class SettingsManifestTest {
                 "ui.android.candidate_text_sp" to "candidate_text",
                 "ui.android.row_height_portrait" to "keyboard_rows",
                 "ui.android.row_height_landscape" to "keyboard_rows",
+                "ui.android.one_hand_width" to "one_hand_width",
             ),
             previews,
         )
+    }
+
+    @Test
+    fun oneHandWidthItemMatchesStripBounds() {
+        val item = bundled.itemsOf("keyboard").firstOrNull { it.key == "ui.android.one_hand_width" }
+        assertTrue("键盘布局页缺少单手键盘宽度项", item != null)
+        assertEquals("边距", item!!.section)
+        assertEquals("int", item.type)
+        assertEquals("%", item.unit)
+        assertEquals(com.windinput.ime.keyboard.OneHandStrip.DEFAULT_WIDTH_PERCENT.toLong(), item.defaultValue)
+        assertEquals(com.windinput.ime.keyboard.OneHandStrip.MIN_WIDTH_PERCENT, item.min)
+        assertEquals(com.windinput.ime.keyboard.OneHandStrip.MAX_WIDTH_PERCENT, item.max)
+        assertEquals(1, item.step)
+        assertEquals("one_hand_width", item.preview)
+    }
+
+    @Test
+    fun oneHandPreviewSidePrecedence() {
+        assertEquals("left", resolveOneHandPreviewSide("left", "right"))
+        assertEquals("right", resolveOneHandPreviewSide("right", "left"))
+        assertEquals("left", resolveOneHandPreviewSide("off", "left"))
+        assertEquals("right", resolveOneHandPreviewSide("off", "right"))
+        assertEquals("right", resolveOneHandPreviewSide("off", null))
+        assertEquals("right", resolveOneHandPreviewSide(null, ""))
     }
 
     @Test(expected = IllegalArgumentException::class)

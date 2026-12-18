@@ -46,7 +46,7 @@ data class SettingItem(
     val options: List<Pair<String, String>> = emptyList(),
     /** 工程参数：不在分组页列出，放进分组页底部「更多设置」的下一层（只用于分子页的页面） */
     val advanced: Boolean = false,
-    /** int 项拖动时的预览：keyboard_rows（按所选行高画四行键）/ candidate_text（按所选字号写一行候选） */
+    /** int 项拖动时的预览：keyboard_rows（四行键）/ candidate_text（一行候选）/ one_hand_width（单手宽度比例） */
     val preview: String? = null,
     /** 二选一的另一个开关键：本项打开时把它关掉（照电脑版清单的 exclusive_with） */
     val exclusiveWith: String? = null,
@@ -101,7 +101,7 @@ object SettingsManifest {
     val SCHEME_TYPES = setOf("pinyin", "shuangpin", "codetable", "mixed", "english", "tiger")
 
     /** 设置页认识的预览种类 */
-    val PREVIEWS = setOf("keyboard_rows", "candidate_text")
+    val PREVIEWS = setOf("keyboard_rows", "candidate_text", "one_hand_width")
 
     /**
      * 直接从 APK 的 assets 读清单，**不走**数据目录：数据目录里的出厂数据要等核心启动时

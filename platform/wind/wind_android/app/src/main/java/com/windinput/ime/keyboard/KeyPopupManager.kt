@@ -136,16 +136,17 @@ class KeyPopupManager(private val anchor: View) {
                 it.setPadding(pad, 0, pad, 0)
             }
         }
+        val inset = (BUBBLE_INSET_DP * density).toInt()
+        val maxContentW = (anchor.width - 2 * inset).coerceAtLeast(1)
         val w = maxOf(
             (120 * density).toInt(),
             views.maxOf { it.paint.measureText(it.text.toString()).toInt() } + 2 * pad,
-        ).coerceAtMost(anchor.width)
+        ).coerceAtMost(maxContentW)
         // 方案多、上方放不下时行高往下收（不低于 32dp），条整个仍在屏内
         val loc = IntArray(2)
         anchor.getLocationOnScreen(loc)
         val room = loc[1] + keyRect.top - 40 * density
         val rowH = (room / labels.size).coerceIn(32 * density, 44 * density).toInt()
-        val inset = (BUBBLE_INSET_DP * density).toInt()
         val col = LinearLayout(anchor.context).apply {
             orientation = LinearLayout.VERTICAL
             background = bubbleBackground()
@@ -156,7 +157,12 @@ class KeyPopupManager(private val anchor: View) {
         val h = rowH * labels.size + 2 * inset
         val win = IntArray(2)
         anchor.getLocationInWindow(win)
-        val x = (win[0] + keyRect.left).toInt().coerceIn(win[0], win[0] + anchor.width - w - 2 * inset)
+        val x = clampHorizontalPopupX(
+            desiredX = (win[0] + keyRect.left).toInt(),
+            minX = win[0],
+            anchorWidth = anchor.width,
+            popupWidth = w + 2 * inset,
+        )
         val y = (win[1] + keyRect.top - h - 8 * density).toInt()
         menuTop = y - win[1] + inset
         menuRowH = rowH
@@ -242,7 +248,12 @@ class KeyPopupManager(private val anchor: View) {
         swipeTop = top
         val loc = IntArray(2)
         anchor.getLocationInWindow(loc)
-        swipeX = (loc[0] + keyRect.centerX() - w / 2f).toInt().coerceIn(loc[0], loc[0] + anchor.width - w)
+        swipeX = clampHorizontalPopupX(
+            desiredX = (loc[0] + keyRect.centerX() - w / 2f).toInt(),
+            minX = loc[0],
+            anchorWidth = anchor.width,
+            popupWidth = w,
+        )
         swipeW = w
         swipeH = h
         setSwipeArmed(false)
@@ -308,8 +319,12 @@ class KeyPopupManager(private val anchor: View) {
     private fun positionAbove(keyRect: RectF, w: Int, h: Int): IntArray {
         val loc = IntArray(2)
         anchor.getLocationInWindow(loc)
-        val x = (loc[0] + keyRect.centerX() - w / 2f).toInt()
-            .coerceIn(loc[0], maxOf(loc[0], loc[0] + anchor.width - w))
+        val x = clampHorizontalPopupX(
+            desiredX = (loc[0] + keyRect.centerX() - w / 2f).toInt(),
+            minX = loc[0],
+            anchorWidth = anchor.width,
+            popupWidth = w,
+        )
         val y = (loc[1] + keyRect.top - h - 8 * density).toInt()
         return intArrayOf(x, y)
     }
@@ -336,6 +351,10 @@ class KeyPopupManager(private val anchor: View) {
             setStroke((1 * density).toInt(), Palette.current.popupBorder)
         }
 }
+
+/** 弹窗水平坐标钳制：窄锚点（如 60% 单手 + 留边 / 大字体）下弹窗超宽时钉在 [minX]，不抛空区间异常 */
+internal fun clampHorizontalPopupX(desiredX: Int, minX: Int, anchorWidth: Int, popupWidth: Int): Int =
+    desiredX.coerceIn(minX, maxOf(minX, minX + anchorWidth - popupWidth))
 
 /** 竖排菜单弹出时打的日志标签（e2e `lang_menu_pick` 读它） */
 private const val MENU_LOG_TAG = "WindMenu"
