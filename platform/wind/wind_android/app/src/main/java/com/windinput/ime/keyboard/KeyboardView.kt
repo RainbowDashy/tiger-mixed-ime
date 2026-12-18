@@ -1228,7 +1228,9 @@ class KeyboardView(context: Context) : View(context) {
             val hideCandidateHint = (key.action == KeyAction.Space || key.action == KeyAction.SwitchLang) &&
                 (key.upOut as? KeyOutput.Func)?.name in CANDIDATE_SWIPES
             val rawHint = if (isLetter && !showSwipeHints || hideCandidateHint) null else upLabelOf(key)
-            val hint = if (shiftLocked && isHexShiftLockSwipe(key)) null else rawHint
+            val hideCapsHint = shiftLocked && key.action == KeyAction.Shift &&
+                (key.upOut as? KeyOutput.Func)?.name == "caps_lock"
+            val hint = if (hideCapsHint) null else rawHint
             val downHint = if (isLetter && !showSwipeHints) null else downLabelOf(key)
             val hexWidthScale = (rect.width() / (58f * density)).coerceIn(0.75f, 1.0f)
 
@@ -1582,7 +1584,7 @@ class KeyboardView(context: Context) : View(context) {
             lastGlidePreviewAt = eventTimeMs
             appendGlidePoint(x, y, eventTimeMs, force = true)
         }
-        if (isHexActive && !glideEligible) hexSwipe.onDown(x, y)
+        if (isHexActive && !glideEligible && key?.action != KeyAction.Backspace) hexSwipe.onDown(x, y)
         // 高亮立刻改指新键（连击时上一键的延迟清除不会误伤：clearHighlight 已撤销）
         handler.removeCallbacks(clearHighlight)
         highlightKey = key
@@ -1704,6 +1706,7 @@ class KeyboardView(context: Context) : View(context) {
 
         // 蜂巢全局左滑退格 / 右滑恢复（未进入气泡、菜单、已上膛上下滑或空格移光标时生效；允许抢占未上膛的上下滑）
         val canHexSwipe = isHexActive && backspaceSwipeEnabled &&
+            key.action != KeyAction.Backspace &&
             !(key.action == KeyAction.Space && spaceSwipeEnabled) &&
             !swipeArmed && !swipeDownArmed && !spaceSwipeActive
         if (canHexSwipe) {
@@ -1908,13 +1911,12 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         val key = pressedKey
-        val hexShiftLock = swipeArmed && key != null && isHexShiftLockSwipe(key)
         val swipeOutput: KeyOutput? = when {
             swipeArmed && key?.upOut != null -> key.upOut
             swipeDownArmed -> key?.downOut
             else -> null
         }
-        val swipeChar = if (swipeArmed && swipeOutput == null && !hexShiftLock) key?.swipeFor(englishMode) else null
+        val swipeChar = if (swipeArmed && swipeOutput == null) key?.swipeFor(englishMode) else null
         val popupChoice = popupManager.popupSelectedIndex()
             ?.let { i -> key?.let { popupChars(it).getOrNull(i) } }
         // 长按触发过、字符气泡弹出过（含下滑取消）或已进入下滑手势（未过阈值 / 反悔抬手）都不补单击
@@ -1932,12 +1934,6 @@ class KeyboardView(context: Context) : View(context) {
         }
         cancelPress()
         when {
-            hexShiftLock -> {
-                shiftLocked = !shiftLocked
-                shifted = shiftLocked
-                autoShifted = false
-                invalidate()
-            }
             swipeOutput != null -> {
                 performOutput(swipeOutput)
                 resetSingleShift(key)
@@ -1975,16 +1971,9 @@ class KeyboardView(context: Context) : View(context) {
      */
     private fun symbolAction(c: Char): KeyAction = symbolActionFor(c, chinesePunct)
 
-    /** 蜂巢模式下 ⇧ 未被用户覆写上滑且非分词态时，上滑切换大写锁定（⇪） */
-    private fun isHexShiftLockSwipe(key: KeyDef): Boolean =
-        isHexActive && key.action == KeyAction.Shift && !splitMode && key.upOut == null && key.swipeUp == null
-
     /** 上滑角标 / 气泡上显示的文字：用户覆盖的文本与功能名，或出厂的副字符（按当前中英标点形态） */
     private fun upLabelOf(key: KeyDef): String? = when (val o = key.upOut) {
-        null -> when {
-            isHexShiftLockSwipe(key) -> "⇪"
-            else -> key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
-        }
+        null -> key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
         else -> KeymapMerge.outputLabel(o)
     }
 
@@ -2002,7 +1991,14 @@ class KeyboardView(context: Context) : View(context) {
             is KeyOutput.Text ->
                 if (o.text.length == 1) listener?.onKeyAction(symbolAction(o.text[0]), shifted = false)
                 else listener?.onKeyAction(KeyAction.Commit(o.text), shifted = false)
-            is KeyOutput.Func -> listener?.onKeyFunc(o.name)
+            is KeyOutput.Func -> if (o.name == "caps_lock") {
+                shiftLocked = !shiftLocked
+                shifted = shiftLocked
+                autoShifted = false
+                invalidate()
+            } else {
+                listener?.onKeyFunc(o.name)
+            }
             is KeyOutput.Template -> {
                 val text = KeyTemplate.render(o.template, java.time.LocalDateTime.now())
                 if (text.isNotEmpty()) listener?.onKeyAction(KeyAction.Commit(text), shifted = false)

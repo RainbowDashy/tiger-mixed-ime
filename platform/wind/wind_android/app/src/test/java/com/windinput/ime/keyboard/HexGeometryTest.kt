@@ -54,8 +54,8 @@ class HexGeometryTest {
         assertTrue(ids.none { it.isBlank() })
         assertEquals(ids.size, ids.toSet().size)
 
-        // 无独立退格、单空格
-        assertTrue(keys.none { it.action == KeyAction.Backspace })
+        // 独立退格键 + 单空格
+        assertEquals(1, keys.count { it.action == KeyAction.Backspace })
         assertEquals(1, keys.count { it.action == KeyAction.Space })
 
         // 26 个字母全且不重
@@ -63,33 +63,36 @@ class HexGeometryTest {
         assertEquals(26, letters.size)
         assertEquals(('a'..'z').toSet(), letters.toSet())
 
-        // 4 个标点一键 + 30 个中文模式上滑 = 34 个互不重复的标点 / 数字
+        // 3 个标点一键 + 29 个中文模式上滑
         val punctMain = keys.mapNotNull { (it.action as? KeyAction.Text)?.char?.takeIf { c -> c !in 'a'..'z' } }
-        assertEquals(listOf('\'', ';', ',', '.'), punctMain)
+        assertEquals(listOf(';', ',', '.'), punctMain)
         val zhSwipes = keys.mapNotNull { it.swipeUp }
-        assertEquals(30, zhSwipes.size)
-        val all34 = punctMain + zhSwipes
-        assertEquals(34, all34.size)
-        assertEquals("34 个符号/数字应零冗余", 34, all34.toSet().size)
+        assertEquals(29, zhSwipes.size)
 
-        // 英文模式两处覆写（j→&、m→|）与其余均不重，h 保留 ASCII 双引号
+        // 英文模式 j→& 覆写，h 保留 ASCII 双引号，l/s/k/m/,/. 按定制映射
         val byChar = keys.filter { it.action is KeyAction.Text }.associateBy { (it.action as KeyAction.Text).char }
         assertEquals('&', byChar.getValue('j').swipeFor(english = true))
-        assertEquals('”', byChar.getValue('j').swipeFor(english = false))
+        assertEquals('=', byChar.getValue('j').swipeFor(english = false))
+        assertEquals('\'', byChar.getValue('l').swipeFor(english = false))
+        assertEquals('`', byChar.getValue('s').swipeFor(english = false))
         assertEquals('"', byChar.getValue('h').swipeFor(english = true))
         assertEquals('"', byChar.getValue('h').swipeFor(english = false))
         assertNull(byChar.getValue('h').enSwipeUp)
-        assertEquals('|', byChar.getValue('m').swipeFor(english = true))
+        assertEquals(';', byChar.getValue('k').swipeFor(english = false))
+        assertEquals('\\', byChar.getValue('m').swipeFor(english = true))
         assertEquals('\\', byChar.getValue('m').swipeFor(english = false))
-        assertTrue(setOf('&', '|').none { it in all34.toSet() })
+        assertNull(byChar.getValue('m').enSwipeUp)
+        assertEquals('?', byChar.getValue(',').swipeFor(english = false))
+        assertEquals('!', byChar.getValue('.').swipeFor(english = false))
 
         // 功能键滑动输出
         val shift = keys.first { it.action == KeyAction.Shift }
         val lang = keys.first { it.action == KeyAction.SwitchLang }
-        val sym = keys.first { it.action == KeyAction.SwitchSymbols }
-        assertEquals(KeyOutput.Func("clear_input"), shift.downOut)
+        val numPad = keys.first { it.action == KeyAction.NumberPad }
+        assertEquals(KeyOutput.Func("caps_lock"), shift.upOut)
+        assertNull(shift.downOut)
         assertEquals(KeyOutput.Func("symbol_page"), lang.upOut)
-        assertEquals(KeyOutput.Func("number_pad"), sym.upOut)
+        assertEquals(KeyOutput.Func("symbol_layer"), numPad.upOut)
     }
 
     @Test
@@ -100,7 +103,6 @@ class HexGeometryTest {
         )
         for ((name, rows) in sources) {
             val byId = rows.flatten().associateBy { it.id }
-            assertEquals("$name x27 long_press", "`", byId.getValue("x27").longPress)
             assertEquals("$name x3b long_press", "^", byId.getValue("x3b").longPress)
             assertEquals("$name comma long_press", ",<;:\"'\\", byId.getValue("comma").longPress)
             assertEquals("$name period long_press", ".>?!^", byId.getValue("period").longPress)
@@ -119,10 +121,10 @@ class HexGeometryTest {
             "q", "e", "t", "u", "o",
             "w", "r", "y", "i", "p",
             "a", "d", "g", "j", "l",
-            "s", "f", "h", "k", "shift",
-            "z", "c", "b", "m", "x27",
+            "s", "f", "h", "k", "space",
+            "z", "c", "b", "m", "backspace",
             "x", "v", "n", "x3b", "switch_lang",
-            "switch_symbols", "comma", "space", "period", "enter",
+            "number_pad", "shift", "comma", "period", "enter",
         )
         assertEquals(35, ids.size)
         assertEquals(expected, ids)

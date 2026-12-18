@@ -26,7 +26,7 @@ internal object KeymapEdit {
     val FUNC_CHOICES = listOf(
         "select_all", "cut", "copy", "paste", "undo", "redo", "para_start", "para_end",
         "clipboard", "symbol_page", "punct_toggle", "one_hand", "candidate_2", "candidate_3",
-        "clear_input", "number_pad", "symbol_layer",
+        "clear_input", "number_pad", "symbol_layer", "caps_lock",
     ).also { check(KeymapMerge.IMPLEMENTED_FUNCS.containsAll(it)) }
 
     /** 模板的常用写法（输入框里也可以自己拼，如 `今天是{date_cn}`） */
@@ -47,9 +47,11 @@ internal object KeymapEdit {
         val priority = when {
             gesture == Gesture.TAP && key.action is KeyAction.Text && !key.action.char.isLetterOrDigit() ->
                 listOf("candidate_2", "candidate_3")
-            gesture == Gesture.TAP && key.action == KeyAction.SwitchSymbols ->
+            gesture == Gesture.TAP && (key.action == KeyAction.SwitchSymbols || key.action == KeyAction.NumberPad) ->
                 if (hexLayout) listOf("number_pad", "symbol_layer", "symbol_page")
                 else listOf("symbol_layer", "number_pad", "symbol_page")
+            gesture == Gesture.SWIPE_UP && key.action == KeyAction.Shift ->
+                listOf("caps_lock")
             gesture == Gesture.SWIPE_UP && (key.action == KeyAction.Space || key.action == KeyAction.SwitchLang) ->
                 listOf("candidate_2", "candidate_3")
             else -> return FUNC_CHOICES

@@ -155,7 +155,9 @@ object LayoutParser {
             } else {
                 null
             }
-            val downOut = entry.getString("down_func")?.takeIf { it.isNotEmpty() }?.let(KeyOutput::Func)
+            val swipeDown = entry.getString("swipe_down")?.firstOrNull()
+            val downOut: KeyOutput? = swipeDown?.let(KeyOutput::Char)
+                ?: entry.getString("down_func")?.takeIf { it.isNotEmpty() }?.let(KeyOutput::Func)
 
             val chars = entry.getString("chars")
             if (chars != null) {

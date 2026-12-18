@@ -295,13 +295,14 @@ class KeymapMergeTest {
     fun hexPunctuationTapAndNumberPadDefaultsWorkIndependently() {
         val parsed = KeymapParser.parse(
             """
-            [layer.letters.key.x27]
+            [layer.letters.key.comma]
             tap = { func = "candidate_2" }
             [layer.letters.key.x3b]
             tap = { func = "candidate_3" }
             """.trimIndent(),
         )
-        assertEquals("'=select:2 ;=select:3", KeymapMerge.touchSelectBindings(KeyboardLayouts.hex, parsed))
+        assertEquals(";=select:3 ,=select:2", KeymapMerge.touchSelectBindings(KeyboardLayouts.hex, parsed))
+        assertEquals("⇪", KeymapMerge.outputLabel(KeyOutput.Func("caps_lock")))
         assertEquals(false, KeymapMerge.prefersNumberPad9(KeymapParseResult.EMPTY, defaultPad9 = false))
         assertEquals(false, KeymapMerge.needsNumberLayerToggle(KeymapParseResult.EMPTY, defaultPad9 = false))
         val hexPad9 = KeymapParser.parse("[layer.letters.key.switch_symbols]\ntap = { func = \"number_pad\" }")

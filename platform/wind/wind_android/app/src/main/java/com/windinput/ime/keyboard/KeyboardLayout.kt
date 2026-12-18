@@ -358,20 +358,20 @@ object KeyboardLayouts {
 
     /**
      * Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键）。
-     * 偶数行偏移 0.0、奇数行偏移 0.5；无双空格与独立退格键（全局左滑退格、右滑恢复）。
-     * 功能键滑动：`⇧` 下滑清码、`中英` 上滑分类符号页、`123` 上滑九宫格数字键盘。
+     * 偶数行偏移 0.0、奇数行偏移 0.5；带右侧独立退格键（兼容 FUTO 滑行，同时中文模式保留全局左滑退格 / 右滑恢复）。
+     * 功能键滑动：`⇧` 上滑大写锁定、`中英` 上滑分类符号页、`123` 默认九宫格数字键盘、上滑全键盘数字 / 符号。
      */
     val hex: List<List<KeyDef>> = LayoutIds.assign(listOf(
         charKeys("qetuo", "13579"),
         charKeys("wryip", "24680"),
-        charKeys("adgjl", "~@%”?", "   & "),
+        charKeys("adgjl", "~@%='", "   & "),
         buildList {
-            addAll(charKeys("sfhk", "!#\"*"))
-            add(KeyDef("⇧", KeyAction.Shift, isSpecial = true, downOut = KeyOutput.Func("clear_input")))
+            addAll(charKeys("sfhk", "`#\";"))
+            add(KeyDef("空格", KeyAction.Space))
         },
         buildList {
-            addAll(charKeys("zcbm", "(-:\\", "   |"))
-            add(KeyDef("'", KeyAction.Text('\''), swipeUp = '`', longPress = "`"))
+            addAll(charKeys("zcbm", "(-:\\"))
+            add(KeyDef("⌫", KeyAction.Backspace, isSpecial = true))
         },
         buildList {
             addAll(charKeys("xvn", ")_/"))
@@ -379,10 +379,10 @@ object KeyboardLayouts {
             add(KeyDef("中英", KeyAction.SwitchLang, isSpecial = true, upOut = KeyOutput.Func("symbol_page")))
         },
         listOf(
-            KeyDef("123", KeyAction.SwitchSymbols, isSpecial = true, upOut = KeyOutput.Func("number_pad")),
-            KeyDef(",", KeyAction.Text(','), swipeUp = '<', longPress = ",<;:\"'\\"),
-            KeyDef("空格", KeyAction.Space),
-            KeyDef(".", KeyAction.Text('.'), swipeUp = '>', longPress = ".>?!^"),
+            KeyDef("123", KeyAction.NumberPad, isSpecial = true, upOut = KeyOutput.Func("symbol_layer")),
+            KeyDef("⇧", KeyAction.Shift, isSpecial = true, upOut = KeyOutput.Func("caps_lock")),
+            KeyDef(",", KeyAction.Text(','), swipeUp = '?', longPress = ",<;:\"'\\"),
+            KeyDef(".", KeyAction.Text('.'), swipeUp = '!', longPress = ".>?!^"),
             KeyDef("换行", KeyAction.Enter, isSpecial = true),
         ),
     ))

@@ -25,6 +25,7 @@ object KeymapMerge {
     val IMPLEMENTED_FUNCS = setOf(
         "select_all", "cut", "copy", "paste", "undo", "redo", "para_start", "para_end", "clipboard", "symbol_page",
         "punct_toggle", "one_hand", "candidate_2", "candidate_3", "clear_input", "number_pad", "symbol_layer",
+        "caps_lock",
     )
 
     /** 键帽文本最大字符数：防止自定义长文本/短语名溢出窄键帽 */
@@ -49,6 +50,7 @@ object KeymapMerge {
         "clear_input" -> "重输"
         "number_pad" -> "九数"
         "symbol_layer" -> "全数"
+        "caps_lock" -> "⇪"
         "history" -> "历史"
         else -> name
     }
@@ -72,6 +74,7 @@ object KeymapMerge {
         "clear_input" -> "清空编码"
         "number_pad" -> "九宫数字键盘"
         "symbol_layer" -> "全键盘数字"
+        "caps_lock" -> "大写锁定"
         "history" -> "输入历史"
         else -> name
     }

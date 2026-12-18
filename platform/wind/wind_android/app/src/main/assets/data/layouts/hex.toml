@@ -1,11 +1,11 @@
 # Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键；语法说明见 qwerty.toml）
 #
-# 无双空格、无独立退格键（全局左滑退格、右滑恢复，见 HexSwipeMachine）；
-# 26 字母按奇偶行交错排列（偶数行偏移 0.0、奇数行偏移 0.5），34 个常用数字 / 标点零冗余。
+# 右侧独立退格键（兼容 FUTO 英文滑行模式，同时在中文模式下保留全局左滑退格、右滑恢复）；
+# 26 字母按奇偶行交错排列（偶数行偏移 0.0、奇数行偏移 0.5）。
 # 功能键附加滑动动作通过 up_func / down_func 绑定到 KeyDef.upOut / downOut：
-#   ⇧ 下滑 = clear_input（重输）
+#   ⇧ 上滑 = caps_lock（大写锁定）
 #   中英 上滑 = symbol_page（分类符号页）
-#   123 上滑 = number_pad（九宫格数字键盘）
+#   123 默认九宫格数字键盘，上滑 = symbol_layer（全键盘数字 / 符号）
 
 [meta]
 id = "hex"
@@ -24,17 +24,17 @@ key = [
   { text = "a", swipe_up = "~" },
   { text = "d", swipe_up = "@" },
   { text = "g", swipe_up = "%" },
-  { text = "j", swipe_up = "”", en_swipe_up = "&" },
-  { text = "l", swipe_up = "?" },
+  { text = "j", swipe_up = "=", en_swipe_up = "&" },
+  { text = "l", swipe_up = "'" },
 ]
 
 [[rows]]
 key = [
-  { text = "s", swipe_up = "!" },
+  { text = "s", swipe_up = "`" },
   { text = "f", swipe_up = "#" },
   { text = "h", swipe_up = "\"" },
-  { text = "k", swipe_up = "*" },
-  { label = "⇧", action = "shift", special = true, down_func = "clear_input" },
+  { text = "k", swipe_up = ";" },
+  { label = "空格", action = "space" },
 ]
 
 [[rows]]
@@ -42,8 +42,8 @@ key = [
   { text = "z", swipe_up = "(" },
   { text = "c", swipe_up = "-" },
   { text = "b", swipe_up = ":" },
-  { text = "m", swipe_up = "\\", en_swipe_up = "|" },
-  { text = "'", swipe_up = "`", long_press = "`" },
+  { text = "m", swipe_up = "\\" },
+  { label = "⌫", action = "backspace", special = true },
 ]
 
 [[rows]]
@@ -57,9 +57,9 @@ key = [
 
 [[rows]]
 key = [
-  { label = "123", action = "switch_symbols", special = true, up_func = "number_pad" },
-  { text = ",", swipe_up = "<", long_press = ",<;:\"'\\" },
-  { label = "空格", action = "space" },
-  { text = ".", swipe_up = ">", long_press = ".>?!^" },
+  { label = "123", action = "number_pad", special = true, up_func = "symbol_layer" },
+  { label = "⇧", action = "shift", special = true, up_func = "caps_lock" },
+  { text = ",", swipe_up = "?", long_press = ",<;:\"'\\" },
+  { text = ".", swipe_up = "!", long_press = ".>?!^" },
   { label = "换行", action = "enter", special = true },
 ]
