@@ -160,6 +160,8 @@ class BarView(
     private val preeditRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+        // 锁 LTR 保证单手左右排布与屏幕物理左右一致
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
         // 横屏编码行只有 16dp：去掉顶部内边距、短称收矮，否则短称被裁、拼音的 g/j/p/q/y 下伸被裁
         val compact = KeyboardDimens.barPreeditDp < 20f
         setPadding(dp(10), 0, 0, 0)
@@ -167,6 +169,67 @@ class BarView(
         addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (compact) 13 else 15)))
         addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+    }
+
+    /** 候选栏（含展开钮）所在行：单手右手模式时将展开钮挪到最左、候选靠右 */
+    private val candidateLine: LinearLayout
+
+    /** 当前单手方向（off / left / right） */
+    private var oneHandMode: String = OneHandStrip.OFF
+
+    /** 候选栏排布模式（smart / horizontal / vertical） */
+    var candidateBarMode: String
+        get() = candidateBar.barMode
+        set(value) {
+            candidateBar.barMode = value
+        }
+
+    /**
+     * 同步单手模式：
+     * - 右手模式：展开钮移到最左，第一候选紧贴最右侧（中英文均生效），编码行同步右对齐；
+     * - 左手 / 关闭：展开钮留在最右，第一候选靠左，编码行常规左对齐。
+     */
+    fun setOneHandMode(mode: String) {
+        if (oneHandMode == mode) return
+        oneHandMode = mode
+        val right = mode == OneHandStrip.RIGHT
+        candidateBar.rightAligned = right
+        applyCandidateLineOrder(right)
+        applyPreeditOrder(right)
+    }
+
+    private fun applyCandidateLineOrder(right: Boolean) {
+        val wantExpandIndex = if (right) 0 else 1
+        if (candidateLine.childCount == 2 && candidateLine.indexOfChild(expandButton) == wantExpandIndex) return
+        candidateLine.removeAllViews()
+        if (right) {
+            candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+            candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+        }
+    }
+
+    private fun applyPreeditOrder(right: Boolean) {
+        val compact = KeyboardDimens.barPreeditDp < 20f
+        val modeH = dp(if (compact) 13 else 15)
+        preeditRow.removeAllViews()
+        if (right) {
+            preeditRow.setPadding(0, 0, dp(10), 0)
+            preeditText.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            pagerText.setPadding(dp(12), 0, dp(6), 0)
+            preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            preeditRow.addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+        } else {
+            preeditRow.setPadding(dp(10), 0, 0, 0)
+            preeditText.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            pagerText.setPadding(dp(6), 0, dp(12), 0)
+            preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+            preeditRow.addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        }
     }
 
     /** 核心构造期 / 切方案现编词库时的提示（显示在工具栏中间，见 [refreshCenterNote]） */
@@ -313,8 +376,9 @@ class BarView(
         orientation = VERTICAL
 
         // ── 候选态：编码行 + 候选行（含展开钮） ──
-        val candidateLine = LinearLayout(context).apply {
+        candidateLine = LinearLayout(context).apply {
             orientation = HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             addView(
                 candidateBar,
                 LayoutParams(0, LayoutParams.MATCH_PARENT, 1f),

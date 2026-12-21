@@ -2561,6 +2561,22 @@ options = [
 [[item]]
 page = "ui"
 section = "候选字体"
+key = "ui.android.candidate_bar_mode"
+source = "android"
+type = "select"
+title = "候选栏排布"
+summary = "长句时自动切竖排并缩小字号"
+detail = "「智能切换」短词保持单行大字横排，长句自动切为紧凑两行竖排并动态缩放字号；「单行横排」始终横排但长句自动缩字；「竖排列表」始终竖排显示多条候选。"
+default = "smart"
+options = [
+  { value = "smart", label = "智能切换" },
+  { value = "horizontal", label = "单行横排" },
+  { value = "vertical", label = "竖排列表" },
+]
+
+[[item]]
+page = "ui"
+section = "候选字体"
 key = "ui.android.candidate_text_sp"
 source = "android"
 type = "int"

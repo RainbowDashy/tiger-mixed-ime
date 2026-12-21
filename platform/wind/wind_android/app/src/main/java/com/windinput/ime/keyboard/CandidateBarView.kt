@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
+import android.text.TextPaint
+import android.text.TextUtils
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -11,26 +13,17 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.OverScroller
 import com.windinput.ime.core.TextSegment
+import kotlin.math.abs
 
 /**
- * 候选条：横向展示候选词，**可拖动滚动**，点选上屏。
- *
- * # 滚动为什么必须有
- *
- * 中文重码多，一屏放不下的候选此前是**直接不画**（`if (rect.left > width) return`）——
- * 用户既看不到也够不着，只能去开展开面板。现在支持拖动 + 惯性滑行。
- *
- * # 拖动与点选的区分
- *
- * 两者共用同一片触摸区，判据是**位移是否超过 touchSlop**：超过即进入滚动、
- * 本次抬手不选词；未超过才算点选。没有这条，轻微手抖会变成误选词。
+ * 候选条：支持**智能结合**（短词单行横排 + 长句自动切紧凑多行竖排）、**动态字号缩放**（类 FUTO）、
+ * 惯性滚动与**单手模式对齐**（右手模式第一候选锚定最右端，中英文通用）。
  *
  * # 为什么分「设置」与「追加」两个入口
  *
  * 候选全量可达上千条，宿主按窗口分批取（见 `ImeSession.candidateWindow`）。
- * 若续取时也走 [setCandidates]，就得把已经量过的那几百条**重新 measureText 一遍**
- * ——那是主线程上的实打实开销，而且发生在用户正在滑动的时候，最容易掉帧。
- * [appendCandidates] 只量新来的那一段。
+ * [appendCandidates] 保持当前已选定的横/竖排形态与字号基准，**只量新来的那一段**，
+ * 避免滑动续取时重测已有几百条导致掉帧或布局跳变。
  */
 class CandidateBarView(context: Context) : View(context) {
 
@@ -61,59 +54,68 @@ class CandidateBarView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
     private var barHeightPx = (44 * density).toInt()
-    private val itemPaddingH = 14 * density
+    private val normalPadH = 14 * density
+    private val compactPadH = 9 * density
+    private val verticalPadH = 12 * density
+    private var activePadH = normalPadH
 
     private val bgColor = Palette.current.barBackground
     private val pressedColor = Palette.current.accentSoft
     private val separatorColor = Palette.current.separator
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Palette.current.candidateText
         textSize = 21 * density
     }
 
     /** 首选的字：强调字色，与其余候选区分开（首选再加一块键面色的圆角底，见 [onDraw]） */
-    private val firstPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val firstPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Palette.current.candidateSelected
         textSize = 21 * density
     }
 
     /** 正文里的提示段（正确拼音「(ping)」）：与正文同字号，只换颜色 */
-    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val hintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = CandidateText.hintColor(Palette.current)
         textSize = 21 * density
     }
 
     /** 注释灰字（码表剩余编码、拼音候选反查码）：候选字号的 0.6 倍，紧跟在字后 */
-    private val commentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val commentPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Palette.current.candidateComment
         textSize = 21 * density * COMMENT_SCALE
     }
     private val commentGap = 3 * density
 
-    /** 候选字号（sp，设置项 ui.android.candidate_text_sp）；改后全部重量 */
+    /** 候选字号上限（sp，设置项 ui.android.candidate_text_sp）；动态缩放只向下不向上 */
     var textSizeSp = 21f
         set(value) {
             if (field == value) return
             field = value
-            textPaint.textSize = value * density
-            firstPaint.textSize = value * density
-            hintPaint.textSize = value * density
-            commentPaint.textSize = value * density * COMMENT_SCALE
-            itemBounds.clear()
-            contentWidth = 0f
-            measureFrom(0)
-            invalidate()
+            relayoutAll(preserveScroll = false)
         }
-    private val helperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    /** 首选底块与按下底块：圆角，不用整格矩形（两家主流都是圆角块） */
-    private val pillColor = Palette.current.key
-    private val pillRadius = 11 * density
-    private val pillHeight = 34 * density
-    private val pillInsetH = 2 * density
-    private val pillRect = RectF()
+    /** 候选栏模式（设置项 ui.android.candidate_bar_mode：smart / horizontal / vertical） */
+    var barMode: String = CandidateBarLayout.MODE_SMART
+        set(value) {
+            val normalized = CandidateBarLayout.normalizeMode(value)
+            if (field == normalized) return
+            field = normalized
+            relayoutAll(preserveScroll = false)
+        }
 
-    /** 候选之间的竖分隔线（设置项 ui.android.candidate_divider）；很淡，只起分格作用 */
+    /** 右手单手模式：第一候选靠右（横排自右向左，竖排右对齐） */
+    var rightAligned: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            scrollOffset = 0f
+            scroller.forceFinished(true)
+            invalidate()
+            a11yChanged()
+        }
+
+    /** 候选之间的分隔线（设置项 ui.android.candidate_divider）；很淡，只起分格作用 */
     var showDividers = true
         set(value) {
             if (field == value) return
@@ -121,28 +123,41 @@ class CandidateBarView(context: Context) : View(context) {
             invalidate()
         }
 
-    private fun pill(item: RectF): RectF {
-        val pad = (barHeightPx - pillHeight) / 2
-        pillRect.set(item.left + pillInsetH, pad, item.right - pillInsetH, barHeightPx - pad)
-        return pillRect
-    }
+    private val helperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pillColor = Palette.current.key
+    private val horizPillRadius = 11 * density
+    private val vertPillRadius = 7 * density
+    private val pillInsetH = 2 * density
+    private val pillRect = RectF()
 
     private var candidates: List<String> = emptyList()
-
-    /** 与 [candidates] 一一对应的注释；可以比它短（没开注释时为空） */
     private var comments: List<String> = emptyList()
-
-    /** 与 [candidates] 一一对应的分段正文（见 [CandidateText]）；可以比它短，缺的那条按原文画 */
     private var segments: List<List<TextSegment>> = emptyList()
 
-    /** 每个候选的命中区域（内容坐标系，未减滚动量） */
+    /** 当前帧实际是否处于竖排形态 */
+    private var activeVertical = false
+
+    /** 竖排下每行的像素高 */
+    private var verticalRowHeightPx = 0f
+
+    /** 竖排下每条候选实际采用的字号（px），按整行宽度独立动态适配 */
+    private val verticalRowTextSizes = mutableListOf<Float>()
+
+    /** 横排下本帧实际采用的字号（px） */
+    private var horizontalTextSizePx = 21 * density
+
+    /**
+     * 命中与布局区间：
+     * - 横排时存逻辑偏移 `[start, end]`（自锚点边起算，与 `rightAligned` 解耦）；
+     * - 竖排时存 `[0, width]` × `[top, bottom]`。
+     */
     private val itemBounds = mutableListOf<RectF>()
     private var pressedIndex = -1
 
-    /** 内容总宽（决定可滚动范围） */
-    private var contentWidth = 0f
+    /** 内容总长（横排为总宽，竖排为总高） */
+    private var contentExtent = 0f
 
-    private var scrollX = 0f
+    private var scrollOffset = 0f
     private val scroller = OverScroller(context)
     private var velocityTracker: VelocityTracker? = null
 
@@ -151,17 +166,14 @@ class CandidateBarView(context: Context) : View(context) {
     private val maxFlingVelocity = ViewConfiguration.get(context).scaledMaximumFlingVelocity
 
     private var downX = 0f
+    private var downY = 0f
     private var dragging = false
 
     /**
      * 还有未加载的候选时，滚到接近尾部会回调它（宿主据此续取）。
-     *
-     * 由宿主置为 null 表示"取完了"，本视图不自己记总数——总数的真值在核心那边，
-     * 视图另存一份必然漂移。
      */
     var onNeedMore: (() -> Unit)? = null
 
-    /** 已请求续取、尚未到货：挡住重复请求（一次滑动会产生几十个 MOVE 事件） */
     private var loadingMore = false
 
     /** 新一轮候选（替换全部） */
@@ -175,20 +187,10 @@ class CandidateBarView(context: Context) : View(context) {
         segments = itemSegments
         pressedIndex = -1
         loadingMore = false
-        // 新一轮候选从头看起：保留上一轮的滚动位置会让用户以为候选没更新
-        scrollX = 0f
-        scroller.forceFinished(true)
-        itemBounds.clear()
-        contentWidth = 0f
-        measureFrom(0)
-        invalidate()
-        a11yChanged()
+        relayoutAll(preserveScroll = false)
     }
 
-    /**
-     * 核心扩容重建后整份替换：内容可能整体变了，全部重量；**滚动位置保留**（夹回新范围）——
-     * 用户正往后滑，跳回开头会以为列表被清空了。
-     */
+    /** 核心扩容重建后整份替换：保留滚动位置并夹回新范围 */
     fun replaceCandidates(
         items: List<String>,
         itemComments: List<String>,
@@ -199,15 +201,10 @@ class CandidateBarView(context: Context) : View(context) {
         segments = itemSegments
         pressedIndex = -1
         loadingMore = false
-        itemBounds.clear()
-        contentWidth = 0f
-        measureFrom(0)
-        scrollX = scrollX.coerceIn(0f, maxScroll())
-        invalidate()
-        a11yChanged()
+        relayoutAll(preserveScroll = true)
     }
 
-    /** 续取到货：**只量新来的这一段**，已有的量过就不再动 */
+    /** 续取到货：保持本帧横/竖排形态，**只量新来的这一段** */
     fun appendCandidates(
         more: List<String>,
         moreComments: List<String> = emptyList(),
@@ -216,49 +213,201 @@ class CandidateBarView(context: Context) : View(context) {
         loadingMore = false
         if (more.isEmpty()) return
         val from = candidates.size
-        // 注释与候选按下标对齐：前面那段若没带注释（中途开了开关），先用空串补齐
         if (moreComments.isNotEmpty()) comments = alignComments(comments, from) + moreComments
         if (moreSegments.isNotEmpty()) segments = CandidateText.align(segments, from, emptyList()) + moreSegments
         candidates = candidates + more
-        measureFrom(from)
+        if (activeVertical) {
+            measureVerticalFrom(from)
+        } else {
+            applyPaintSize(horizontalTextSizePx)
+            measureHorizontalFrom(from)
+        }
         invalidate()
         a11yChanged()
     }
 
-    /** 从第 [from] 项起量文字宽度并累加命中区域（内容坐标系） */
-    private fun measureFrom(from: Int) {
-        var x = if (from == 0) 0f else contentWidth
+    /** 全量重算横/竖排与动态字号（候选更换、字号/模式改动、尺寸变化时调用） */
+    private fun relayoutAll(preserveScroll: Boolean) {
+        val prevScroll = scrollOffset
+        val prevVertical = activeVertical
+        scroller.forceFinished(true)
+        itemBounds.clear()
+        verticalRowTextSizes.clear()
+        contentExtent = 0f
+
+        if (candidates.isEmpty()) {
+            activeVertical = false
+            scrollOffset = 0f
+            invalidate()
+            a11yChanged()
+            return
+        }
+
+        val viewportW = width.toFloat()
+        val basePx = textSizeSp * density
+        applyPaintSize(basePx)
+
+        val firstTextW = itemTextWidth(0)
+        val secondTextW = if (candidates.size >= 2) itemTextWidth(1) else 0f
+        val firstBoxW = firstTextW + normalPadH * 2f
+        val secondBoxW = if (candidates.size >= 2) secondTextW + normalPadH * 2f else 0f
+
+        activeVertical = CandidateBarLayout.shouldUseVertical(
+            mode = barMode,
+            candidateCount = candidates.size,
+            firstItemWidthPx = firstBoxW,
+            secondItemWidthPx = secondBoxW,
+            viewportWidthPx = viewportW,
+        )
+
+        if (activeVertical) {
+            val visibleRows = CandidateBarLayout.verticalVisibleRows(barMode, barHeightPx, density)
+            verticalRowHeightPx = barHeightPx.toFloat() / visibleRows
+            measureVerticalFrom(0)
+        } else {
+            val fit = CandidateBarLayout.computeHorizontalFit(
+                baseTextPx = basePx,
+                minTextPx = CandidateBarLayout.MIN_HORIZONTAL_SP * density,
+                candidateCount = candidates.size,
+                firstTextWidthPx = firstTextW,
+                secondTextWidthPx = secondTextW,
+                viewportWidthPx = viewportW,
+                normalPadHPx = normalPadH,
+                compactPadHPx = compactPadH,
+            )
+            horizontalTextSizePx = fit.textSizePx
+            activePadH = fit.itemPadHPx
+            applyPaintSize(horizontalTextSizePx)
+            measureHorizontalFrom(0)
+        }
+
+        scrollOffset = if (preserveScroll && prevVertical == activeVertical) {
+            prevScroll.coerceIn(0f, maxScroll())
+        } else {
+            0f
+        }
+        invalidate()
+        a11yChanged()
+    }
+
+    private fun applyPaintSize(px: Float) {
+        textPaint.textSize = px
+        firstPaint.textSize = px
+        hintPaint.textSize = px
+        commentPaint.textSize = px * COMMENT_SCALE
+    }
+
+    private fun measureHorizontalFrom(from: Int) {
+        var x = if (from == 0) 0f else contentExtent
         for (i in from until candidates.size) {
-            val comment = comments.getOrNull(i).orEmpty()
-            val commentW = if (comment.isEmpty()) 0f else commentGap + commentPaint.measureText(comment)
-            val w = bodyWidth(i) + commentW + itemPaddingH * 2
+            val w = itemTextWidth(i) + activePadH * 2f
             itemBounds += RectF(x, 0f, x + w, barHeightPx.toFloat())
             x += w
         }
-        contentWidth = x
+        contentExtent = x
     }
 
-    /** 第 [i] 条正文宽（分段时逐段按各自的笔量） */
+    private fun measureVerticalFrom(from: Int) {
+        val basePx = textSizeSp * density
+        val maxRowPx = minOf(basePx, (verticalRowHeightPx * 0.66f).coerceAtLeast(1f))
+        val minPx = (CandidateBarLayout.MIN_VERTICAL_SP * density).coerceAtMost(maxRowPx)
+        val availTextW = (width - verticalPadH * 2f).coerceAtLeast(1f)
+        val rowW = width.toFloat().coerceAtLeast(1f)
+        for (i in from until candidates.size) {
+            applyPaintSize(maxRowPx)
+            val comment = comments.getOrNull(i).orEmpty()
+            val gap = if (comment.isEmpty()) 0f else commentGap
+            val scalableW = bodyWidth(i) + if (comment.isEmpty()) 0f else commentPaint.measureText(comment)
+            val availForGlyphs = (availTextW - gap).coerceAtLeast(1f)
+            var rowPx = CandidateBarLayout.computeVerticalRowTextSizePx(
+                baseTextPx = basePx,
+                minTextPx = minPx,
+                rowHeightPx = verticalRowHeightPx,
+                rawTextWidthAtMaxPx = scalableW,
+                availWidthPx = availForGlyphs,
+            )
+            // 复测分数像素字号下的实际字形宽度，消除 hinting 舍入误差，避免未达 minPx 就误入省略号分支
+            if (rowPx < maxRowPx && rowPx > minPx) {
+                applyPaintSize(rowPx)
+                val actualW = itemTextWidth(i)
+                if (actualW > availTextW) {
+                    val actualGlyphs = (actualW - gap).coerceAtLeast(1f)
+                    rowPx = (rowPx * (availForGlyphs / actualGlyphs) * 0.99f).coerceAtLeast(minPx)
+                    applyPaintSize(rowPx)
+                    if (itemTextWidth(i) > availTextW && rowPx > minPx) {
+                        val retryGlyphs = (itemTextWidth(i) - gap).coerceAtLeast(1f)
+                        rowPx = (rowPx * (availForGlyphs / retryGlyphs) * 0.98f).coerceAtLeast(minPx)
+                    }
+                }
+            }
+            verticalRowTextSizes += rowPx
+            val top = i * verticalRowHeightPx
+            itemBounds += RectF(0f, top, rowW, top + verticalRowHeightPx)
+        }
+        contentExtent = CandidateBarLayout.verticalContentHeight(candidates.size, verticalRowHeightPx)
+    }
+
+    /** 第 [i] 条文本总宽（正文 + 注释），按当前 paint 字号量 */
+    private fun itemTextWidth(i: Int): Float {
+        val comment = comments.getOrNull(i).orEmpty()
+        val commentW = if (comment.isEmpty()) 0f else commentGap + commentPaint.measureText(comment)
+        return bodyWidth(i) + commentW
+    }
+
     private fun bodyWidth(i: Int): Float =
         CandidateText.width(candidates[i], segments.getOrNull(i)) { text, hint ->
             (if (hint) hintPaint else textPaint).measureText(text)
         }
 
+    /**
+     * 横排时是否真正以右边缘为锚点：右手模式下常规情况均靠右；
+     * 若首条本身在最小字号下仍超过整条宽，首条已铺满整条，保持左起阅读以免句首被裁出左边界。
+     */
+    private fun effectiveHorizontalRightAligned(): Boolean {
+        if (!rightAligned || width <= 0) return false
+        val firstW = itemBounds.firstOrNull()?.width() ?: return true
+        return firstW <= width.toFloat()
+    }
+
+    private fun horizontalPill(screenLeft: Float, screenRight: Float): RectF {
+        val pillH = (barHeightPx - 10 * density).coerceIn(28 * density, 38 * density)
+        val pad = (barHeightPx - pillH) / 2f
+        pillRect.set(screenLeft + pillInsetH, pad, screenRight - pillInsetH, barHeightPx - pad)
+        return pillRect
+    }
+
+    private fun verticalPill(screenTop: Float, screenBottom: Float): RectF {
+        val insetV = (1.5f * density).coerceAtMost((screenBottom - screenTop) * 0.12f)
+        val insetH = 4 * density
+        pillRect.set(insetH, screenTop + insetV, width - insetH, screenBottom - insetV)
+        return pillRect
+    }
+
     // ── 无障碍 ──────────────────────────────────────────────────────
-    // 候选是画出来的：视口里看得见的每个候选报成一个虚拟节点（读屏念「词，编码 x」），
-    // 单击即选词、长按出提示卡，与手指操作同一条路。uiautomator 也因此读得到候选栏。
 
     private val a11y = object : androidx.customview.widget.ExploreByTouchHelper(this) {
         override fun getVirtualViewAt(x: Float, y: Float): Int =
-            findIndex(x).takeIf { it >= 0 } ?: INVALID_ID
+            findIndex(x, y).takeIf { it >= 0 } ?: INVALID_ID
 
         override fun getVisibleVirtualViews(ids: MutableList<Int>) {
-            itemBounds.forEachIndexed { i, r ->
-                if (r.right > scrollX && r.left < scrollX + width) ids += i
+            if (activeVertical) {
+                itemBounds.forEachIndexed { i, r ->
+                    if (r.bottom > scrollOffset && r.top < scrollOffset + height) ids += i
+                }
+            } else {
+                val ra = effectiveHorizontalRightAligned()
+                val vw = width.toFloat()
+                itemBounds.forEachIndexed { i, r ->
+                    val (left, right) = CandidateBarLayout.horizontalScreenSpan(r.left, r.right, scrollOffset, vw, ra)
+                    if (right > 0f && left < vw) ids += i
+                }
             }
         }
 
-        override fun onPopulateNodeForVirtualView(id: Int, node: androidx.core.view.accessibility.AccessibilityNodeInfoCompat) {
+        override fun onPopulateNodeForVirtualView(
+            id: Int,
+            node: androidx.core.view.accessibility.AccessibilityNodeInfoCompat,
+        ) {
             val rect = itemBounds.getOrNull(id)
             val text = candidates.getOrNull(id)
             if (rect == null || text == null) {
@@ -270,10 +419,23 @@ class CandidateBarView(context: Context) : View(context) {
             node.className = android.widget.Button::class.java.name
             node.text = text
             node.contentDescription = if (comment.isEmpty()) text else "$text，编码 $comment"
-            // 内容坐标 → 视图坐标，并夹进视口（部分露出的候选只报看得见的那段）
-            val left = (rect.left - scrollX).coerceAtLeast(0f)
-            val right = (rect.right - scrollX).coerceAtMost(width.toFloat())
-            node.setBoundsInParent(android.graphics.Rect(left.toInt(), 0, right.toInt().coerceAtLeast(left.toInt() + 1), height))
+            if (activeVertical) {
+                val top = (rect.top - scrollOffset).coerceAtLeast(0f).toInt()
+                val bottom = (rect.bottom - scrollOffset).coerceAtMost(height.toFloat()).toInt()
+                node.setBoundsInParent(
+                    android.graphics.Rect(0, top, width.coerceAtLeast(1), bottom.coerceAtLeast(top + 1)),
+                )
+            } else {
+                val ra = effectiveHorizontalRightAligned()
+                val (sLeft, sRight) = CandidateBarLayout.horizontalScreenSpan(
+                    rect.left, rect.right, scrollOffset, width.toFloat(), ra,
+                )
+                val left = sLeft.coerceAtLeast(0f).toInt()
+                val right = sRight.coerceAtMost(width.toFloat()).toInt()
+                node.setBoundsInParent(
+                    android.graphics.Rect(left, 0, right.coerceAtLeast(left + 1), height.coerceAtLeast(1)),
+                )
+            }
             node.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_CLICK)
             node.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_LONG_CLICK)
         }
@@ -301,38 +463,45 @@ class CandidateBarView(context: Context) : View(context) {
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
         a11y.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
 
-    /** 内容或滚动位置变了：虚拟节点重取（候选换一轮、续取、滑动后看得见的那几个都变了） */
     private fun a11yChanged() {
         a11y.invalidateRoot()
     }
 
-    /** 视口右缘距内容尾部不足一屏时续取：留一屏的余量，滑到尽头前就到货 */
+    /** 视口距内容尾部不足一屏时续取 */
     private fun maybeRequestMore() {
         val more = onNeedMore ?: return
         if (loadingMore) return
-        if (scrollX < maxScroll() - width) return
+        val pageSpan = if (activeVertical) height.toFloat() else width.toFloat()
+        if (scrollOffset < maxScroll() - pageSpan) return
         loadingMore = true
         more()
     }
 
-    private fun maxScroll(): Float = (contentWidth - width).coerceAtLeast(0f)
+    private fun maxScroll(): Float {
+        val viewport = if (activeVertical) barHeightPx.toFloat() else width.toFloat()
+        return (contentExtent - viewport).coerceAtLeast(0f)
+    }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        // 高度跟父容器走（条区候选行的高度由 KeyboardDimens 定），没给定值才用自带的 44dp
         val h = MeasureSpec.getSize(heightMeasureSpec).takeIf { it > 0 } ?: barHeightPx
         if (h != barHeightPx) {
             barHeightPx = h
-            itemBounds.clear()
-            contentWidth = 0f
-            measureFrom(0)
         }
         setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), barHeightPx)
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (h > 0) barHeightPx = h
+        if (w > 0 && (w != oldw || h != oldh) && candidates.isNotEmpty()) {
+            relayoutAll(preserveScroll = false)
+        }
+    }
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
-            scrollX = scroller.currX.toFloat().coerceIn(0f, maxScroll())
-            // 惯性滑行同样要能触发续取：甩一下就到尾部是最常见的用法
+            val raw = if (activeVertical) scroller.currY else scroller.currX
+            scrollOffset = raw.toFloat().coerceIn(0f, maxScroll())
             maybeRequestMore()
             postInvalidateOnAnimation()
         }
@@ -340,53 +509,125 @@ class CandidateBarView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(bgColor)
-        canvas.save()
-        canvas.translate(-scrollX, 0f)
+        if (candidates.isEmpty()) return
+        if (activeVertical) {
+            drawVertical(canvas)
+        } else {
+            drawHorizontal(canvas)
+        }
+    }
+
+    private fun drawHorizontal(canvas: Canvas) {
+        applyPaintSize(horizontalTextSizePx)
+        val ra = effectiveHorizontalRightAligned()
+        val vw = width.toFloat()
+        val y = barHeightPx / 2f - (textPaint.ascent() + textPaint.descent()) / 2f
+
         candidates.forEachIndexed { i, item ->
             val rect = itemBounds.getOrNull(i) ?: return@forEachIndexed
-            // 视口裁剪：只画看得见的
-            if (rect.right < scrollX || rect.left > scrollX + width) return@forEachIndexed
+            val (screenLeft, screenRight) = CandidateBarLayout.horizontalScreenSpan(
+                rect.left, rect.right, scrollOffset, vw, ra,
+            )
+            if (screenRight < 0f || screenLeft > vw) return@forEachIndexed
+
             if (i == 0) {
                 helperPaint.color = pillColor
-                canvas.drawRoundRect(pill(rect), pillRadius, pillRadius, helperPaint)
+                canvas.drawRoundRect(horizontalPill(screenLeft, screenRight), horizPillRadius, horizPillRadius, helperPaint)
             }
             if (i == pressedIndex) {
                 helperPaint.color = pressedColor
-                canvas.drawRoundRect(pill(rect), pillRadius, pillRadius, helperPaint)
+                canvas.drawRoundRect(horizontalPill(screenLeft, screenRight), horizPillRadius, horizPillRadius, helperPaint)
             }
-            // 首选右边那条线贴着底块，不画
             if (i > 1 && showDividers) {
                 helperPaint.color = separatorColor
+                val divX = if (ra) screenRight else screenLeft
                 canvas.drawLine(
-                    rect.left,
+                    divX,
                     barHeightPx * 0.28f,
-                    rect.left,
+                    divX,
                     barHeightPx * 0.72f,
                     helperPaint,
                 )
             }
-            val y = rect.centerY() - (textPaint.ascent() + textPaint.descent()) / 2
-            val x0 = rect.left + itemPaddingH
-            val segs = segments.getOrNull(i)
-            if (segs.isNullOrEmpty()) {
-                canvas.drawText(item, x0, y, if (i == 0) firstPaint else textPaint)
-            } else {
-                // 逐段落笔，提示段换色；与 bodyWidth 同一种量法，注释位置才对得上
-                var x = x0
-                for (s in segs) {
-                    val paint = if (CandidateText.isHint(s)) hintPaint else if (i == 0) firstPaint else textPaint
-                    canvas.drawText(s.text, x, y, paint)
-                    x += paint.measureText(s.text)
-                }
+            val x0 = screenLeft + activePadH
+            drawCandidateText(canvas, i, item, x0, y)
+        }
+    }
+
+    private fun drawVertical(canvas: Canvas) {
+        val availTextW = (width - verticalPadH * 2f).coerceAtLeast(1f)
+        val vh = barHeightPx.toFloat()
+
+        candidates.forEachIndexed { i, item ->
+            val rect = itemBounds.getOrNull(i) ?: return@forEachIndexed
+            val screenTop = rect.top - scrollOffset
+            val screenBottom = rect.bottom - scrollOffset
+            if (screenBottom < 0f || screenTop > vh) return@forEachIndexed
+
+            if (i == 0) {
+                helperPaint.color = pillColor
+                canvas.drawRoundRect(verticalPill(screenTop, screenBottom), vertPillRadius, vertPillRadius, helperPaint)
             }
-            val comment = comments.getOrNull(i).orEmpty()
-            if (comment.isNotEmpty()) {
-                // 与候选字同一条基线：小字落在字脚，读起来是「字 + 下标式编码」
-                val x = x0 + bodyWidth(i) + commentGap
-                canvas.drawText(comment, x, y, commentPaint)
+            if (i == pressedIndex) {
+                helperPaint.color = pressedColor
+                canvas.drawRoundRect(verticalPill(screenTop, screenBottom), vertPillRadius, vertPillRadius, helperPaint)
+            }
+            if (i > 1 && showDividers) {
+                helperPaint.color = separatorColor
+                canvas.drawLine(
+                    10 * density,
+                    screenTop,
+                    width - 10 * density,
+                    screenTop,
+                    helperPaint,
+                )
+            }
+
+            val rowPx = verticalRowTextSizes.getOrElse(i) { textSizeSp * density }
+            applyPaintSize(rowPx)
+            val totalW = itemTextWidth(i)
+            val y = (screenTop + screenBottom) / 2f - (textPaint.ascent() + textPaint.descent()) / 2f
+
+            if (totalW <= availTextW + 0.5f) {
+                val x0 = if (rightAligned) {
+                    (width - verticalPadH - totalW).coerceAtLeast(verticalPadH)
+                } else {
+                    verticalPadH
+                }
+                drawCandidateText(canvas, i, item, x0, y)
+            } else {
+                // 极长句在最小字号下仍超出一行：尾部省略号截断，不裁半字
+                val paint = if (i == 0) firstPaint else textPaint
+                val fullText = CandidateText.display(item, segments.getOrNull(i))
+                val ellipsized = TextUtils.ellipsize(fullText, paint, availTextW, TextUtils.TruncateAt.END).toString()
+                val drawnW = paint.measureText(ellipsized)
+                val x0 = if (rightAligned) {
+                    (width - verticalPadH - drawnW).coerceAtLeast(verticalPadH)
+                } else {
+                    verticalPadH
+                }
+                canvas.drawText(ellipsized, x0, y, paint)
             }
         }
-        canvas.restore()
+    }
+
+    private fun drawCandidateText(canvas: Canvas, i: Int, item: String, x0: Float, y: Float) {
+        val segs = segments.getOrNull(i)
+        if (segs.isNullOrEmpty()) {
+            canvas.drawText(item, x0, y, if (i == 0) firstPaint else textPaint)
+        } else {
+            var x = x0
+            for (s in segs) {
+                val paint = if (CandidateText.isHint(s)) hintPaint else if (i == 0) firstPaint else textPaint
+                canvas.drawText(s.text, x, y, paint)
+                x += paint.measureText(s.text)
+            }
+        }
+        val comment = comments.getOrNull(i).orEmpty()
+        if (comment.isNotEmpty()) {
+            val x = x0 + bodyWidth(i) + commentGap
+            canvas.drawText(comment, x, y, commentPaint)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -397,53 +638,73 @@ class CandidateBarView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 scroller.forceFinished(true)
                 downX = event.x
+                downY = event.y
                 dragging = false
-                pressedIndex = findIndex(event.x)
+                pressedIndex = findIndex(event.x, event.y)
                 longPressFired = false
                 if (pressedIndex >= 0) {
                     KeyHaptics.tap(this)
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 }
-                // 候选条在可滚动时要拦住父容器的横向手势，否则拖动会被上层吃掉
-                parent?.requestDisallowInterceptTouchEvent(maxScroll() > 0)
+                parent?.requestDisallowInterceptTouchEvent(maxScroll() > 0f)
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
-                // 手指竖着滑出候选条：不再算长按（多半是想去按键盘）
-                if (event.y < 0 || event.y > height) removeCallbacks(longPress)
-                val dx = downX - event.x
-                if (!dragging && kotlin.math.abs(dx) > touchSlop) {
+                if (event.x < 0 || event.x > width || event.y < 0 || event.y > height) {
+                    removeCallbacks(longPress)
+                }
+                val delta = if (activeVertical) {
+                    downY - event.y
+                } else if (effectiveHorizontalRightAligned()) {
+                    event.x - downX
+                } else {
+                    downX - event.x
+                }
+                if (!dragging && abs(delta) > touchSlop) {
                     dragging = true
-                    // 一旦判定为拖动就取消按下态：本次抬手不再算点选
                     pressedIndex = -1
                     removeCallbacks(longPress)
                 }
                 if (dragging) {
-                    scrollX = (scrollX + dx).coerceIn(0f, maxScroll())
+                    scrollOffset = (scrollOffset + delta).coerceIn(0f, maxScroll())
                     downX = event.x
+                    downY = event.y
                     maybeRequestMore()
                     invalidate()
                 }
             }
             MotionEvent.ACTION_UP -> {
-                // 拖动过：视口里看得见的候选换了一批，虚拟节点重取（无障碍没开时是空操作）
                 if (dragging) a11yChanged()
                 removeCallbacks(longPress)
                 val index = if (longPressFired) -1 else pressedIndex
                 pressedIndex = -1
                 if (dragging) {
                     tracker.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
-                    val vx = tracker.xVelocity
-                    if (kotlin.math.abs(vx) > minFlingVelocity) {
-                        scroller.fling(
-                            scrollX.toInt(), 0,
-                            -vx.toInt(), 0,
-                            0, maxScroll().toInt(),
-                            0, 0,
-                        )
-                        postInvalidateOnAnimation()
+                    if (activeVertical) {
+                        val vy = tracker.yVelocity
+                        if (abs(vy) > minFlingVelocity) {
+                            scroller.fling(
+                                0, scrollOffset.toInt(),
+                                0, -vy.toInt(),
+                                0, 0,
+                                0, maxScroll().toInt(),
+                            )
+                            postInvalidateOnAnimation()
+                        }
+                    } else {
+                        val vx = tracker.xVelocity
+                        if (abs(vx) > minFlingVelocity) {
+                            val flingVx = if (effectiveHorizontalRightAligned()) vx else -vx
+                            scroller.fling(
+                                scrollOffset.toInt(), 0,
+                                flingVx.toInt(), 0,
+                                0, maxScroll().toInt(),
+                                0, 0,
+                            )
+                            postInvalidateOnAnimation()
+                        }
                     }
-                } else if (index >= 0 && findIndex(event.x) == index) {
+                } else if (index >= 0 && findIndex(event.x, event.y) == index) {
                     listener?.onCandidateSelected(index)
                 }
                 releaseTracker()
@@ -459,7 +720,6 @@ class CandidateBarView(context: Context) : View(context) {
         return true
     }
 
-    /** 输入视图重建（配色变了）时旧条被摘下：待触发的长按不能再弹到新条上 */
     override fun onDetachedFromWindow() {
         removeCallbacks(longPress)
         super.onDetachedFromWindow()
@@ -471,21 +731,25 @@ class CandidateBarView(context: Context) : View(context) {
         dragging = false
     }
 
-    /** 视口 x → 候选下标（内部换算滚动量） */
-    private fun findIndex(viewX: Float): Int {
-        val contentX = viewX + scrollX
+    private fun findIndex(viewX: Float, viewY: Float): Int {
+        if (viewX < 0f || viewX > width || viewY < 0f || viewY > height) return -1
+        if (activeVertical) {
+            val contentY = viewY + scrollOffset
+            return itemBounds.indexOfFirst { contentY >= it.top && contentY < it.bottom }
+        }
+        val contentX = CandidateBarLayout.horizontalContentPos(
+            viewX = viewX,
+            scrollOffset = scrollOffset,
+            viewportWidth = width.toFloat(),
+            rightAligned = effectiveHorizontalRightAligned(),
+        )
         return itemBounds.indexOfFirst { contentX >= it.left && contentX < it.right }
     }
 
     companion object {
-        /**
-         * 把已有注释对齐到 [size] 条：短了补空串（前一段没带注释，中途开了开关），
-         * 长了截掉（核心两次返回的条数对不上时也不该崩，宁可那几条不显示灰字）。
-         */
         fun alignComments(comments: List<String>, size: Int): List<String> =
             if (comments.size >= size) comments.take(size) else comments + List(size - comments.size) { "" }
 
-        /** 注释灰字相对候选字号的比例 */
         private const val COMMENT_SCALE = 0.6f
     }
 }

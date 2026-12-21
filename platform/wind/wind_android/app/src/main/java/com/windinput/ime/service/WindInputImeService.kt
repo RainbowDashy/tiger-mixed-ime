@@ -42,6 +42,7 @@ import com.windinput.ime.keyboard.HardwareKeys
 import com.windinput.ime.keyboard.ToolbarItem
 import com.windinput.ime.keyboard.KeyHaptics
 import com.windinput.ime.keyboard.BarView
+import com.windinput.ime.keyboard.CandidateBarLayout
 import com.windinput.ime.keyboard.CandidateBarView
 import com.windinput.ime.keyboard.CandidateMenuPopup
 import com.windinput.ime.keyboard.InputRootView
@@ -343,7 +344,10 @@ class WindInputImeService :
         inputRoot = root
         applyGaps()
 
-        val bar = BarView(this, candidateListener = this, listener = this)
+        val bar = BarView(this, candidateListener = this, listener = this).apply {
+            candidateBarMode = candidateBarMode()
+            setOneHandMode(oneHandMode())
+        }
         barView = bar
         root.addView(
             bar,
@@ -419,7 +423,9 @@ class WindInputImeService :
         clipboardWindow = ClipboardWindow(clipboardStore, listener = this)
         emojiWindow = EmojiWindow(recentEmojiStore, listener = this)
         symbolWindow = SymbolWindow({ SymbolPages.load(dataDirs) }, recentSymbolStore, listener = this)
-        expandedCandidatesWindow = ExpandedCandidatesWindow(listener = this)
+        expandedCandidatesWindow = ExpandedCandidatesWindow(listener = this).apply {
+            setOneHandMode(oneHandMode())
+        }
         quickPanelWindow = QuickPanelWindow(listener = this)
         keyboardSelectWindow = KeyboardSelectWindow(listener = this)
 
@@ -457,6 +463,7 @@ class WindInputImeService :
         /** 单手模式：off / left / right；width 为键盘宽度占比（60..90%）；last 记着上次用的那一侧 */
         const val KEY_ONE_HAND = "ui.android.one_hand"
         const val KEY_ONE_HAND_WIDTH = "ui.android.one_hand_width"
+        const val KEY_CANDIDATE_BAR_MODE = "ui.android.candidate_bar_mode"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
         const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
         const val KEY_GLIDE_TYPING = "ui.android.glide_typing"
@@ -664,15 +671,20 @@ class WindInputImeService :
         }
     }
 
+    private fun candidateBarMode(): String =
+        CandidateBarLayout.normalizeMode(
+            userConfig.getString(KEY_CANDIDATE_BAR_MODE, CandidateBarLayout.MODE_SMART),
+        )
+
     /**
-     * 条区两段高度（编码行, 候选/工具栏行）。横竖屏同高：候选字号不随横屏变小，此前横屏收到
-     * 14 + 32dp，候选与编码挤得发扁（真机反馈「太矮」）；横屏省高度靠键行高（单独可调）。
-     * 编码写在输入框里（ui.android.inline_preedit）时**不要编码行**：编码只出现在一处，
-     * 两处都写是重复（真机反馈），条区也因此矮一截。
+     * 条区两段高度（编码行, 候选/工具栏行）。
+     * 同一模式下高度恒定（工具栏、短词横排、长句竖排共用同一总高），打字过程不跳动；
+     * 切换候选栏排布模式（smart / horizontal / vertical）或 inline_preedit 时重建输入视图生效。
      */
     private fun barDims(): Pair<Float, Float> {
         val inline = userConfig.getBoolean("ui.android.inline_preedit", false)
-        return if (inline) 0f to 42f else 19f to 38f
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return CandidateBarLayout.barDims(candidateBarMode(), inlinePreedit = inline, landscape = landscape)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -782,6 +794,7 @@ class WindInputImeService :
             glidePreviewEnabled = userConfig.getBoolean(KEY_GLIDE_PREVIEW, true)
             enterLabel = enterActionLabel(info)
         }
+        barView?.candidateBarMode = candidateBarMode()
         barView?.candidateBar?.textSizeSp = userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat()
         barView?.candidateBar?.showDividers = userConfig.getBoolean("ui.android.candidate_divider", true)
         barView?.showPageNo = userConfig.getBoolean("ui.android.candidate_page_no", false)
@@ -1560,6 +1573,8 @@ class WindInputImeService :
         applyingOneHand = true
         try {
             val mode = oneHandMode()
+            barView?.setOneHandMode(mode)
+            expandedCandidatesWindow?.setOneHandMode(mode)
             val widthPercent = OneHandStrip.clampWidthPercent(activeDragWidthPercent ?: oneHandWidthPercent())
             if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
                 strip.updateState(mode, widthPercent)

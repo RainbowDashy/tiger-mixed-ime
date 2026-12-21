@@ -1,31 +1,42 @@
 package com.windinput.ime.panels
 
-import com.windinput.ime.keyboard.setHapticClick
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.text.SpannableStringBuilder
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.windinput.ime.core.LeadingReading
 import com.windinput.ime.core.TextSegment
+import com.windinput.ime.keyboard.CandidateBarView
 import com.windinput.ime.keyboard.CandidateText
 import com.windinput.ime.keyboard.InputWindow
+import com.windinput.ime.keyboard.OneHandStrip
 import com.windinput.ime.keyboard.Palette
+import com.windinput.ime.keyboard.setHapticClick
 
 /**
- * 展开式候选面板：条区的展开钮进入，整个面板区网格铺开全部候选（中文重码刚需）。
+ * 展开式候选面板：条区的展开钮进入，整个面板区铺开全部候选。
+ *
+ * 采用 12 列自适应跨列网格（[ExpandedCandidateLayout]）：
+ * - 单字/短词保留 4 列（有读法栏时 3 列）紧凑选字效率；
+ * - 中等词组自动占 3 列或 2 列；
+ * - 长整句自动独占整行，并在超长时动态微缩字号与多行换行，彻底消除“每格最多 6 字”截断。
  *
  * # 为什么不用 PanelScaffold
  *
- * 它没有自己的标题栏与返回按钮：**选中即原位返回**，或点条区尾格返回。为它专设一行
- * 返回栏是浪费——那一行的位置正被条区占着，而条区在展开态已经把尾格让给了「返回」。
- *
- * 这也是本窗口 [keepsBar] 为 true 的原因：条区是它的返回入口，不能让位。
- * 相应地，视图高度只取**键盘四行**而非整体面板高，否则条区没让位、这里又按整体高
- * 铺开，IME 窗口会被顶高一条。
- *
- * 分页加载（对接核心的按页取候选）为后续能力，当前展示会话给出的全量。
+ * 它没有自己的标题栏与返回按钮：**选中即原位返回**，或点条区尾格返回。
+ * [keepsBar] 为 true，视图高度取键盘高度而非整体面板高，前后总高不变、键盘不跳。
  */
 class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
 
@@ -45,23 +56,19 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     }
 
     private companion object {
-        const val COLUMNS = 4
-
-        /** 有读法栏时候选网格让出一列 */
-        const val COLUMNS_WITH_READINGS = 3
-
         /** 读法栏占面板宽度的比例 */
         const val READING_COLUMN_RATIO = 0.22f
 
-        /** 距底部还剩几行就预约续取：留出余量，滚到底之前就到货 */
-        const val PREFETCH_ROWS = 3
+        /** 距底部还剩几条就预约续取：不按 spanCount 乘，免得全行整句场景过早触发 */
+        const val PREFETCH_ITEMS = 8
     }
 
     private var grid: RecyclerView? = null
     private var gridLayout: GridLayoutManager? = null
-    private var readingScroll: android.widget.ScrollView? = null
-    private var readingList: android.widget.LinearLayout? = null
+    private var readingScroll: ScrollView? = null
+    private var readingList: LinearLayout? = null
     private var readings: List<LeadingReading> = emptyList()
+    private var oneHandMode: String = OneHandStrip.OFF
     private val adapter = CandidateAdapter(
         onClick = { listener.onExpandedCandidateSelected(it) },
         onLongClick = { listener.onExpandedCandidateLongPressed(it) },
@@ -70,6 +77,23 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     /** 已请求续取、尚未到货：挡住重复请求 */
     private var loadingMore = false
 
+    /** 合并去重的宽度同步任务：不在 layout 回调中提前改写 cachedSpans，避免与当前帧布局失步 */
+    private val syncGridWidth = Runnable {
+        val rv = grid ?: return@Runnable
+        val w = rv.width
+        if (w > 0 && adapter.setLayoutContext(w, readings.isNotEmpty())) {
+            gridLayout?.spanSizeLookup?.invalidateSpanIndexCache()
+            adapter.notifySpansChanged()
+        }
+    }
+
+    /** 同步单手模式（右手模式下独占整行的长句同步右对齐，方便右手拇指点选） */
+    fun setOneHandMode(mode: String) {
+        if (oneHandMode == mode) return
+        oneHandMode = mode
+        adapter.setRightAligned(mode == OneHandStrip.RIGHT)
+    }
+
     /** 会话候选更新入口（附着与否都先存着）：新一轮候选，回到顶部 */
     fun setCandidates(
         items: List<String>,
@@ -77,6 +101,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         segments: List<List<TextSegment>> = emptyList(),
     ) {
         loadingMore = false
+        gridLayout?.spanSizeLookup?.invalidateSpanIndexCache()
         adapter.submit(items, comments, segments)
         grid?.scrollToPosition(0)
     }
@@ -88,15 +113,11 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         segments: List<List<TextSegment>> = emptyList(),
     ) {
         loadingMore = false
+        gridLayout?.spanSizeLookup?.invalidateSpanIndexCache()
         adapter.submit(items, comments, segments)
     }
 
-    /**
-     * 续取到货：**只通知新增区间**。
-     *
-     * 不用 `notifyDataSetChanged`——那会让 RecyclerView 丢弃全部 ViewHolder 重新绑定，
-     * 用户正在滑动时表现为一顿，而且滚动位置也保不住。
-     */
+    /** 续取到货：**只通知新增区间**，不动已绑定的 ViewHolder */
     fun appendCandidates(
         more: List<String>,
         moreComments: List<String> = emptyList(),
@@ -104,24 +125,63 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     ) {
         loadingMore = false
         if (more.isEmpty()) return
+        gridLayout?.spanSizeLookup?.invalidateSpanIndexCache()
         adapter.append(more, moreComments, moreSegments)
     }
 
+    private fun readingWidthPx(screenWidth: Int): Int =
+        (screenWidth * READING_COLUMN_RATIO).toInt()
+
+    private fun targetGridWidthPx(containerWidth: Int, screenWidth: Int, readingsVisible: Boolean): Int {
+        val readingW = if (readingsVisible) readingWidthPx(screenWidth) else 0
+        return (containerWidth - readingW).coerceAtLeast(1)
+    }
+
     override fun onCreateView(context: Context): View {
-        val lm = GridLayoutManager(context, COLUMNS)
+        val density = context.resources.displayMetrics.density
+        val screenWidth = context.resources.displayMetrics.widthPixels
+        val readingW = readingWidthPx(screenWidth)
+        adapter.setDensity(density)
+        adapter.setRightAligned(oneHandMode == OneHandStrip.RIGHT)
+        adapter.setLayoutContext(
+            targetGridWidthPx(screenWidth, screenWidth, readings.isNotEmpty()),
+            readings.isNotEmpty(),
+        )
+
+        val lm = GridLayoutManager(context, ExpandedCandidateLayout.TOTAL_SPAN).apply {
+            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                override fun getSpanSize(position: Int): Int = adapter.spanForPosition(position)
+            }.also { it.isSpanIndexCacheEnabled = true }
+        }
         gridLayout = lm
         grid = RecyclerView(context).apply {
             layoutManager = lm
             adapter = this@ExpandedCandidatesWindow.adapter
             setBackgroundColor(Palette.current.panelBackground)
+            addItemDecoration(FullRowDividerDecoration(density, this@ExpandedCandidatesWindow.adapter))
+            addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+                val newW = right - left
+                if (newW > 0 &&
+                    this@ExpandedCandidatesWindow.adapter.needsLayoutContextUpdate(newW, readings.isNotEmpty())
+                ) {
+                    removeCallbacks(syncGridWidth)
+                    post(syncGridWidth)
+                }
+            }
+            addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) = Unit
+                    override fun onViewDetachedFromWindow(v: View) {
+                        v.removeCallbacks(syncGridWidth)
+                    }
+                },
+            )
             addOnScrollListener(
                 object : RecyclerView.OnScrollListener() {
                     override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                         if (loadingMore || dy <= 0) return
                         val last = lm.findLastVisibleItemPosition()
-                        val threshold =
-                            this@ExpandedCandidatesWindow.adapter.itemCount -
-                                PREFETCH_ROWS * lm.spanCount
+                        val threshold = this@ExpandedCandidatesWindow.adapter.itemCount - PREFETCH_ITEMS
                         if (last >= threshold) {
                             loadingMore = true
                             listener.onNeedMoreCandidates()
@@ -131,44 +191,43 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
             )
         }
         // 读法栏：最前面那个单元的几种读法，点一个候选就按它重算（编码不动）。没得选时整栏收起
-        val list = android.widget.LinearLayout(context).apply { orientation = android.widget.LinearLayout.VERTICAL }
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         readingList = list
-        readingScroll = android.widget.ScrollView(context).apply {
+        readingScroll = ScrollView(context).apply {
             visibility = View.GONE
             setBackgroundColor(Palette.current.background)
             isVerticalScrollBarEnabled = false
             addView(
                 list,
-                android.view.ViewGroup.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
                 ),
             )
         }
-        val width = context.resources.displayMetrics.widthPixels
-        val root = android.widget.LinearLayout(context).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            // 锁 LTR：保证读法栏始终在物理左侧、单手右手对齐始终靠物理右侧，与 BarView / oneHandRow 一致
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             addView(
                 readingScroll,
-                android.widget.LinearLayout.LayoutParams(
-                    (width * READING_COLUMN_RATIO).toInt(),
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams(
+                    readingW,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-            addView(grid, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addView(grid, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         }
         // 条区留着（keepsBar），故只占键盘四行的高度，前后总高不变、键盘不跳
-        root.layoutParams = android.view.ViewGroup.LayoutParams(
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        root.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
             PanelScaffold.keyboardHeightPx(context),
         )
         renderReadings()
         return root
     }
 
-    /**
-     * 读法栏数据到达（附着与否都先存着）。空 = 没得选（非全拼 / 只有一种读法），栏收起、网格恢复四列。
-     */
+    /** 读法栏数据到达（附着与否都先存着）。空 = 没得选，栏收起、网格恢复满宽。 */
     fun setReadings(list: List<LeadingReading>) {
         readings = list
         renderReadings()
@@ -179,9 +238,16 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         list.removeAllViews()
         val show = readings.isNotEmpty()
         readingScroll?.visibility = if (show) View.VISIBLE else View.GONE
-        gridLayout?.spanCount = if (show) COLUMNS_WITH_READINGS else COLUMNS
-        if (!show) return
         val ctx = list.context
+        val screenWidth = ctx.resources.displayMetrics.widthPixels
+        val containerW = (grid?.parent as? View)?.width?.takeIf { it > 0 } ?: screenWidth
+        val targetW = targetGridWidthPx(containerW, screenWidth, show)
+        grid?.removeCallbacks(syncGridWidth)
+        if (adapter.setLayoutContext(targetW, show)) {
+            gridLayout?.spanSizeLookup?.invalidateSpanIndexCache()
+            adapter.notifySpansChanged()
+        }
+        if (!show) return
         val density = ctx.resources.displayMetrics.density
         val palette = Palette.current
         for (r in readings) {
@@ -197,13 +263,40 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
                         setColor(palette.accentSoft)
                     }
                 }
-                layoutParams = android.widget.LinearLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     (46 * density).toInt(),
                 ).apply { setMargins((4 * density).toInt(), 0, (4 * density).toInt(), 0) }
                 setHapticClick { listener.onReadingTapped(r) }
             }
             list.addView(row)
+        }
+    }
+
+    /** 独占整行的长句之间画一道淡色细线，视觉分界清晰但不加序号干扰 */
+    private class FullRowDividerDecoration(
+        density: Float,
+        private val adapter: CandidateAdapter,
+    ) : RecyclerView.ItemDecoration() {
+
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Palette.current.separator
+            strokeWidth = (0.75f * density).coerceAtLeast(1f)
+        }
+        private val insetH = 12 * density
+
+        override fun onDrawOver(c: Canvas, parent: RecyclerView, state: RecyclerView.State) {
+            val count = parent.childCount
+            val lastAdapterPos = adapter.itemCount - 1
+            for (i in 0 until count) {
+                val child = parent.getChildAt(i)
+                val pos = parent.getChildAdapterPosition(child)
+                if (pos < 0 || pos >= lastAdapterPos) continue
+                if (adapter.spanForPosition(pos) == ExpandedCandidateLayout.TOTAL_SPAN) {
+                    val y = child.bottom.toFloat()
+                    c.drawLine(insetH, y, parent.width - insetH, y, paint)
+                }
+            }
         }
     }
 
@@ -213,87 +306,201 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     ) : RecyclerView.Adapter<CandidateAdapter.Holder>() {
 
         private var items: List<String> = emptyList()
-
-        /** 与 [items] 按下标对应的编码提示灰字；可以比它短（没开提示时为空） */
         private var comments: List<String> = emptyList()
-
-        /** 与 [items] 按下标对应的分段正文（正确拼音提示）；可以比它短，缺的那条按原文显示 */
         private var segments: List<List<TextSegment>> = emptyList()
+
+        /** 初值 0f 确保 mdpi (density=1f) 设备首次调用 setDensity 也必然初始化画笔字号 */
+        private var density = 0f
+        private var gridWidthPx = 0
+        private var hasReadings = false
+        private var rightAligned = false
+
+        private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val commentMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        /** 缓存每条候选对应的列宽（12 列制）与基准字号下的自然文本宽度（px） */
+        private val cachedSpans = mutableListOf<Int>()
+        private val cachedTextWidths = mutableListOf<Float>()
+
+        fun setDensity(d: Float) {
+            if (d <= 0f || density == d) return
+            density = d
+            measurePaint.textSize = ExpandedCandidateLayout.BASE_TEXT_DP * density
+            commentMeasurePaint.textSize = measurePaint.textSize * COMMENT_SCALE
+            if (items.isNotEmpty() && gridWidthPx > 0) {
+                recomputeSpansFrom(0)
+            }
+        }
+
+        fun needsLayoutContextUpdate(widthPx: Int, readingsVisible: Boolean): Boolean =
+            widthPx != gridWidthPx || readingsVisible != hasReadings
+
+        fun setLayoutContext(widthPx: Int, readingsVisible: Boolean): Boolean {
+            if (!needsLayoutContextUpdate(widthPx, readingsVisible)) return false
+            gridWidthPx = widthPx
+            hasReadings = readingsVisible
+            recomputeSpansFrom(0)
+            return true
+        }
+
+        @Suppress("NotifyDataSetChanged")
+        fun setRightAligned(right: Boolean) {
+            if (rightAligned == right) return
+            rightAligned = right
+            notifyDataSetChanged()
+        }
+
+        @Suppress("NotifyDataSetChanged")
+        fun notifySpansChanged() {
+            notifyDataSetChanged()
+        }
 
         @Suppress("NotifyDataSetChanged")
         fun submit(newItems: List<String>, newComments: List<String>, newSegments: List<List<TextSegment>>) {
             items = newItems
             comments = newComments
             segments = newSegments
+            cachedSpans.clear()
+            cachedTextWidths.clear()
+            recomputeSpansFrom(0)
             notifyDataSetChanged()
         }
 
-        /** 追加：只通知新增区间，不动已绑定的 ViewHolder */
+        /** 追加：只计算新增区间的 span，并只通知新增区间 */
         fun append(more: List<String>, moreComments: List<String>, moreSegments: List<List<TextSegment>>) {
             val from = items.size
             if (moreComments.isNotEmpty()) {
-                comments = com.windinput.ime.keyboard.CandidateBarView.alignComments(comments, from) + moreComments
+                comments = CandidateBarView.alignComments(comments, from) + moreComments
             }
             if (moreSegments.isNotEmpty()) {
                 segments = CandidateText.align(segments, from, emptyList()) + moreSegments
             }
             items = items + more
+            recomputeSpansFrom(from)
             notifyItemRangeInserted(from, more.size)
+        }
+
+        fun spanForPosition(position: Int): Int =
+            cachedSpans.getOrElse(position) { if (hasReadings) 4 else 3 }
+
+        private fun recomputeSpansFrom(from: Int) {
+            if (from == 0) {
+                cachedSpans.clear()
+                cachedTextWidths.clear()
+            }
+            val effectiveDensity = if (density > 0f) density else 1f
+            val cellMarginPx = 24f * effectiveDensity
+            val spaceW = measurePaint.measureText(" ")
+            for (i in from until items.size) {
+                val bodyW = CandidateText.width(items[i], segments.getOrNull(i)) { t, _ ->
+                    measurePaint.measureText(t)
+                }
+                val comment = comments.getOrNull(i).orEmpty()
+                val commentW = if (comment.isEmpty()) 0f else spaceW + commentMeasurePaint.measureText(comment)
+                val textW = bodyW + commentW
+                cachedTextWidths += textW
+                cachedSpans += ExpandedCandidateLayout.spanForItem(
+                    itemTotalWidthPx = textW + cellMarginPx,
+                    availWidthPx = gridWidthPx.toFloat(),
+                    hasReadings = hasReadings,
+                )
+            }
         }
 
         class Holder(val view: TextView) : RecyclerView.ViewHolder(view)
 
-        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): Holder {
-            val density = parent.resources.displayMetrics.density
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val d = parent.resources.displayMetrics.density
+            if (density != d) setDensity(d)
             val tv = TextView(parent.context).apply {
-                textSize = 18f
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, ExpandedCandidateLayout.BASE_TEXT_DP)
                 gravity = Gravity.CENTER
                 setTextColor(Palette.current.text)
                 layoutParams = RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
-                    (46 * density).toInt(),
+                    (46 * d).toInt(),
                 )
             }
             return Holder(tv)
         }
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
+            val tv = holder.view
+            val span = spanForPosition(position)
+            val isFullRow = span == ExpandedCandidateLayout.TOTAL_SPAN
+            val textW = cachedTextWidths.getOrElse(position) { 0f }
+            val minRowH = (46 * density).toInt()
+            val lp = tv.layoutParams as RecyclerView.LayoutParams
+
+            if (isFullRow) {
+                val padH = (14 * density).toInt()
+                val padV = (10 * density).toInt()
+                lp.height = RecyclerView.LayoutParams.WRAP_CONTENT
+                tv.layoutParams = lp
+                tv.minHeight = minRowH
+                tv.setPadding(padH, padV, padH, padV)
+                tv.gravity = Gravity.CENTER_VERTICAL or if (rightAligned) Gravity.END else Gravity.START
+                tv.maxLines = 3
+                tv.ellipsize = TextUtils.TruncateAt.END
+                val availW = (gridWidthPx - padH * 2).toFloat().coerceAtLeast(1f)
+                val dp = ExpandedCandidateLayout.fullRowTextSizeDp(textW, availW)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, dp)
+            } else {
+                val padH = (6 * density).toInt()
+                lp.height = minRowH
+                tv.layoutParams = lp
+                tv.minHeight = minRowH
+                tv.setPadding(padH, 0, padH, 0)
+                tv.gravity = Gravity.CENTER
+                tv.maxLines = 1
+                tv.ellipsize = TextUtils.TruncateAt.END
+                val cellW = (gridWidthPx * (span.toFloat() / ExpandedCandidateLayout.TOTAL_SPAN) - padH * 2)
+                    .coerceAtLeast(1f)
+                val dp = ExpandedCandidateLayout.cellTextSizeDp(textW, cellW)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, dp)
+            }
+
+            tv.setTextColor(if (position == 0) Palette.current.candidateSelected else Palette.current.text)
+
             val comment = comments.getOrNull(position).orEmpty()
             val segs = segments.getOrNull(position)
-            holder.view.text = if (comment.isEmpty() && segs.isNullOrEmpty()) {
+            tv.text = if (comment.isEmpty() && segs.isNullOrEmpty()) {
                 items[position]
             } else {
-                android.text.SpannableStringBuilder().apply {
+                SpannableStringBuilder().apply {
                     if (segs.isNullOrEmpty()) {
                         append(items[position])
                     } else {
-                        // 提示段（正确拼音）与正文同字号，只换颜色
                         for (s in segs) {
                             val start = length
                             append(s.text)
                             if (CandidateText.isHint(s)) {
                                 val color = CandidateText.hintColor(Palette.current)
-                                setSpan(android.text.style.ForegroundColorSpan(color), start, length, 0)
+                                setSpan(ForegroundColorSpan(color), start, length, 0)
                             }
                         }
                     }
                     if (comment.isNotEmpty()) {
-                        // 与候选栏同一种排法：字后跟小一号灰字（码表剩余编码 / 拼音反查码）
                         append(' ')
                         val start = length
                         append(comment)
-                        setSpan(android.text.style.RelativeSizeSpan(0.6f), start, length, 0)
-                        setSpan(android.text.style.ForegroundColorSpan(Palette.current.hint), start, length, 0)
+                        setSpan(RelativeSizeSpan(COMMENT_SCALE), start, length, 0)
+                        setSpan(ForegroundColorSpan(Palette.current.hint), start, length, 0)
                     }
                 }
             }
-            holder.view.setHapticClick { onClick(position) }
-            holder.view.setOnLongClickListener {
+            tv.setHapticClick { onClick(position) }
+            tv.setOnLongClickListener {
                 onLongClick(position)
                 true
             }
         }
 
         override fun getItemCount() = items.size
+
+        companion object {
+            private const val COMMENT_SCALE = 0.6f
+        }
     }
 }
