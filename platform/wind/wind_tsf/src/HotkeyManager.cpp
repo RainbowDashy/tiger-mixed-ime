@@ -260,15 +260,19 @@ uint32_t CHotkeyManager::GetCurrentModifiers()
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000))
         modifiers |= KEYMOD_ALT;
 
-    // Check specific left/right modifiers
+    // Check specific left/right modifiers (also propagate generic SHIFT/CTRL/ALT in case synthetic
+    // VK_L*/VK_R* injection didn't update generic VK state).
     if ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) || (GetKeyState(VK_LSHIFT) & 0x8000))
-        modifiers |= KEYMOD_LSHIFT;
+        modifiers |= (KEYMOD_SHIFT | KEYMOD_LSHIFT);
     if ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) || (GetKeyState(VK_RSHIFT) & 0x8000))
-        modifiers |= KEYMOD_RSHIFT;
+        modifiers |= (KEYMOD_SHIFT | KEYMOD_RSHIFT);
     if ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) || (GetKeyState(VK_LCONTROL) & 0x8000))
-        modifiers |= KEYMOD_LCTRL;
+        modifiers |= (KEYMOD_CTRL | KEYMOD_LCTRL);
     if ((GetAsyncKeyState(VK_RCONTROL) & 0x8000) || (GetKeyState(VK_RCONTROL) & 0x8000))
-        modifiers |= KEYMOD_RCTRL;
+        modifiers |= (KEYMOD_CTRL | KEYMOD_RCTRL);
+    if ((GetAsyncKeyState(VK_LMENU) & 0x8000) || (GetKeyState(VK_LMENU) & 0x8000) ||
+        (GetAsyncKeyState(VK_RMENU) & 0x8000) || (GetKeyState(VK_RMENU) & 0x8000))
+        modifiers |= KEYMOD_ALT;
 
     // 不并入 CapsLock 锁定态：服务端编译的热键 hash 不含此位，混进来会让大写锁定期间所有热键失配。
     // 「CapsLock 作切换键」走显式 CalcKeyHash(KEYMOD_CAPSLOCK, VK_CAPITAL)（OnKeyUp 的 VK_CAPITAL 分支）。

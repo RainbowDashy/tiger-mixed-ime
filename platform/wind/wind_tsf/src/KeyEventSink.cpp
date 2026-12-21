@@ -769,7 +769,7 @@ STDAPI CKeyEventSink::OnTestKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM 
     {
         bool hasShift = (modifiers & KEYMOD_SHIFT) != 0;
         wchar_t pairChar = _MapVkToEnglishPairChar(wParam, hasShift);
-        if (pairChar != 0 && _englishPairEngine.ShouldEat(pairChar))
+        if (_ShouldEatEnglishPair(pairChar))
         {
             // 吃下转发给 core 出字 + 记栈（不再本地插入）。判据与 core 的
             // handle_english_custom_punct 同源，漂移即「吃了再吐」丢键。
@@ -847,7 +847,8 @@ STDAPI CKeyEventSink::OnTestKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM 
             // 当前列有无映射。判据见 SpaceKeyPolicy.h。
             if (isChineseMode && keyType == HotkeyType::Space &&
                 wind::spacekey::ShouldEatIdleSpace(_pTextService->IsChinesePunct() != FALSE,
-                                                   _pTextService->IsFullWidth() != FALSE, _spaceCustomCols))
+                                                   _pTextService->IsFullWidth() != FALSE,
+                                                   _spaceCustomCols.load(std::memory_order_relaxed)))
             {
                 *pfEaten = TRUE;
                 _LogKeyDecision(L"test_down", _pTextService->GetFocusSessionId(), wParam, modifiers, keyType,
@@ -988,9 +989,12 @@ void CKeyEventSink::_NoteInputSequenceAtExit(WPARAM vk, bool eaten, bool suppres
     // 非数字键 _DigitCharFromVk 返回 0，即清零。修饰键用 GetKeyState（与这条按键消息同步），
     // 不用 GetCurrentModifiers：它掺了实时值，用户可能已按下下一个字符的 Shift（「3:」的 3 被判成 Shift+3）。
     uint32_t mods = 0;
-    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= KEYMOD_SHIFT;
-    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= KEYMOD_CTRL;
-    if (GetKeyState(VK_MENU) & 0x8000) mods |= KEYMOD_ALT;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_LSHIFT) & 0x8000) || (GetKeyState(VK_RSHIFT) & 0x8000))
+        mods |= KEYMOD_SHIFT;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_LCONTROL) & 0x8000) || (GetKeyState(VK_RCONTROL) & 0x8000))
+        mods |= KEYMOD_CTRL;
+    if ((GetKeyState(VK_MENU) & 0x8000) || (GetKeyState(VK_LMENU) & 0x8000) || (GetKeyState(VK_RMENU) & 0x8000))
+        mods |= KEYMOD_ALT;
     _lastPassthroughDigit = _DigitCharFromVk(vk, mods);
     _seqChar = WindInputSeq::FromVk((uint32_t)vk, (mods & KEYMOD_SHIFT) != 0,
                                     (mods & (KEYMOD_CTRL | KEYMOD_ALT)) != 0);
@@ -1011,9 +1015,12 @@ void CKeyEventSink::_ReportObservedKeyAtExit(WPARAM vk, LPARAM lParam, bool from
         return;
     // 修饰键取法同 _NoteInputSequenceAtExit：GetKeyState 与正在处理的这条按键消息同步。
     uint32_t mods = 0;
-    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= KEYMOD_SHIFT;
-    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= KEYMOD_CTRL;
-    if (GetKeyState(VK_MENU) & 0x8000) mods |= KEYMOD_ALT;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_LSHIFT) & 0x8000) || (GetKeyState(VK_RSHIFT) & 0x8000))
+        mods |= KEYMOD_SHIFT;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_LCONTROL) & 0x8000) || (GetKeyState(VK_RCONTROL) & 0x8000))
+        mods |= KEYMOD_CTRL;
+    if ((GetKeyState(VK_MENU) & 0x8000) || (GetKeyState(VK_LMENU) & 0x8000) || (GetKeyState(VK_RMENU) & 0x8000))
+        mods |= KEYMOD_ALT;
     if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= KEYMOD_WIN;
     if (CIPCClient* ipc = _pTextService->GetIPCClient())
         ipc->SendKeyObserved((uint32_t)vk, mods);
@@ -1444,7 +1451,7 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
     // 英文模式 + 半角 + 该键是配对字符：与 OnTestKeyDown 的 english_autopair 成对，是它唯一的转发出口。
     else if (!isChineseMode && !_pTextService->IsFullWidth()
              && !(modifiers & (KEYMOD_CTRL | KEYMOD_ALT))
-             && _englishPairEngine.ShouldEat(
+             && _ShouldEatEnglishPair(
                     _MapVkToEnglishPairChar(wParam, (modifiers & KEYMOD_SHIFT) != 0)))
     {
         isInputKey = TRUE;
@@ -1525,7 +1532,7 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
             wchar_t pairChar = _MapVkToEnglishPairChar(wParam, hasShift);
             if ((!isChineseMode || (GetKeyState(VK_CAPITAL) & 0x0001)) && !_pTextService->IsFullWidth()
                 && !(modifiers & (KEYMOD_CTRL | KEYMOD_ALT))
-                && pairChar != 0 && _englishPairEngine.ShouldEat(pairChar))
+                && _ShouldEatEnglishPair(pairChar))
             {
                 std::wstring ch(1, pairChar);
                 _pTextService->InsertText(ch);
@@ -1905,12 +1912,11 @@ STDAPI CKeyEventSink::OnKeyTraceDown(WPARAM wParam, LPARAM lParam)
     if (!capsLockPassthrough)
     {
         // 1. English auto-pair check（与 OnTestKeyDown/OnKeyDown 一致：Ctrl/Alt 不走配对）
-        if (_englishPairEngine.IsEnabled()
-            && !(modifiers & (KEYMOD_CTRL | KEYMOD_ALT)))
+        if (!(modifiers & (KEYMOD_CTRL | KEYMOD_ALT)))
         {
             bool hasShift = (modifiers & KEYMOD_SHIFT) != 0;
             wchar_t pairChar = _MapVkToEnglishPairChar(wParam, hasShift);
-            if (pairChar != 0 && (_englishPairEngine.IsLeft(pairChar) || _englishPairEngine.IsRight(pairChar)))
+            if (_IsEnglishPairBoundaryChar(pairChar))
             {
                 // This key will be eaten by OnTestKeyDown for auto-pairing.
                 return S_OK;
@@ -2840,15 +2846,16 @@ void CKeyEventSink::_SyncStateFromResponse(uint32_t statusFlags)
 // 空集合时零开销返回 FALSE —— 未启用自定义映射的用户完全不受本机制影响。
 BOOL CKeyEventSink::_IsCustomEnglishPunctKey(WPARAM vk, uint32_t modifiers) const
 {
-    if (_customEnPunctChars.empty())
-        return FALSE;
     // Ctrl/Alt 组合是功能热键，不参与出字（与 ClassifyInputKey 对其返回 None 保持一致）。
     if (modifiers & (KEYMOD_CTRL | KEYMOD_ALT))
         return FALSE;
     if (!CHotkeyManager::IsPunctuationKey(vk))
         return FALSE;
     wchar_t ch = CHotkeyManager::VirtualKeyToPunctuation(vk, (modifiers & KEYMOD_SHIFT) != 0);
-    return ch != 0 && _customEnPunctChars.count(ch) > 0;
+    if (ch == 0)
+        return FALSE;
+    ScopedSrwShared guard(_syncConfigLock);
+    return !_customEnPunctChars.empty() && _customEnPunctChars.count(ch) > 0;
 }
 
 // 英文半角下会被吃下转发 core 的标点键：英半自定义键，或英文配对键（含右符号）。
@@ -2861,7 +2868,7 @@ BOOL CKeyEventSink::_IsEnglishHalfEatenPunctKey(WPARAM vk, uint32_t modifiers) c
     if (modifiers & (KEYMOD_CTRL | KEYMOD_ALT))
         return FALSE;
     wchar_t pairChar = _MapVkToEnglishPairChar(vk, (modifiers & KEYMOD_SHIFT) != 0);
-    return pairChar != 0 && _englishPairEngine.ShouldEat(pairChar);
+    return _ShouldEatEnglishPair(pairChar) ? TRUE : FALSE;
 }
 
 // 该键在中文模式下是否该透传（不吃），由 core 推送的字符集合决定，空集合恒 FALSE。
@@ -2869,12 +2876,6 @@ BOOL CKeyEventSink::_IsEnglishHalfEatenPunctKey(WPARAM vk, uint32_t modifiers) c
 // `!IsFullWidth()`（全角下 `#` 要出 `＃`）两道动态闸门。
 BOOL CKeyEventSink::_IsPassthroughPunctKey(WPARAM vk, uint32_t modifiers) const
 {
-    // 按当下标点态二选一（运行时状态，只能问 CTextService 的镜像）。英文标点态那份是中文那份的超集。
-    const std::set<wchar_t>& chars = _pTextService->IsChinesePunct()
-                                         ? _cnPassthroughPunctChars
-                                         : _enPassthroughPunctChars;
-    if (chars.empty())
-        return FALSE;
     // Ctrl/Alt 组合是功能热键，不参与出字（同 _IsCustomEnglishPunctKey）。
     if (modifiers & (KEYMOD_CTRL | KEYMOD_ALT))
         return FALSE;
@@ -2896,7 +2897,15 @@ BOOL CKeyEventSink::_IsPassthroughPunctKey(WPARAM vk, uint32_t modifiers) const
         // OEM 标点键（`-_` `=+` `[{` `]}` `\|` `;:` `\'"` `,<` `.>` `/?` `` `~ ``）两态。
         ch = CHotkeyManager::VirtualKeyToPunctuation(vk, shift);
     }
-    return ch != 0 && chars.count(ch) > 0;
+    if (ch == 0)
+        return FALSE;
+    // 按当下标点态二选一（在拿叶子锁前读取 _pTextService 镜像，避免嵌套锁）。
+    const BOOL chinesePunct = _pTextService->IsChinesePunct();
+    ScopedSrwShared guard(_syncConfigLock);
+    const std::set<wchar_t>& chars = chinesePunct
+                                         ? _cnPassthroughPunctChars
+                                         : _enPassthroughPunctChars;
+    return !chars.empty() && chars.count(ch) > 0;
 }
 
 void CKeyEventSink::OnSyncConfig(const std::string& key, const std::vector<uint8_t>& value)
@@ -2915,77 +2924,114 @@ void CKeyEventSink::OnSyncConfig(const std::string& key, const std::vector<uint8
             pairs.push_back({(wchar_t)left, (wchar_t)right});
         }
 
-        _englishPairEngine.SetPairs(pairs);
-        _englishPairEngine.SetEnabled(enabled);
+        {
+            ScopedSrwExclusive guard(_syncConfigLock);
+            _englishPairEngine.SetPairs(pairs);
+            _englishPairEngine.SetEnabled(enabled);
+        }
 
         WIND_LOG_INFO_FMT(L"English pair config updated: enabled=%d, pairs=%d\n", enabled, (int)pairs.size());
     }
     else if (key == CONFIG_KEY_JUMP_OUT_KEYS)
     {
         // 格式：right_symbol(u8) + count(u8) + [vk:u16(LE)]...（对齐 Rust encode_jump_out_keys_value）
-        _jumpOutKeys.clear();
-        _jumpOutOnRightSymbol = false;
-        if (value.size() < 2) return;
-        _jumpOutOnRightSymbol = value[0] != 0;
-        uint8_t count = value[1];
-        for (size_t i = 0; i < count && (2 + i * 2 + 2) <= value.size(); i++)
+        std::set<UINT> nextJumpOutKeys;
+        bool nextRightSymbol = false;
+        if (value.size() >= 2)
         {
-            uint16_t vk = *reinterpret_cast<const uint16_t*>(value.data() + 2 + i * 2);
-            _jumpOutKeys.insert((UINT)vk);
+            nextRightSymbol = value[0] != 0;
+            uint8_t count = value[1];
+            for (size_t i = 0; i < count && (2 + i * 2 + 2) <= value.size(); i++)
+            {
+                uint16_t vk = *reinterpret_cast<const uint16_t*>(value.data() + 2 + i * 2);
+                nextJumpOutKeys.insert((UINT)vk);
+            }
         }
+        const size_t newSize = nextJumpOutKeys.size();
+        {
+            ScopedSrwExclusive guard(_syncConfigLock);
+            _jumpOutKeys.swap(nextJumpOutKeys);
+            _jumpOutOnRightSymbol = nextRightSymbol;
+        }
+        if (value.size() < 2) return;
         WIND_LOG_INFO_FMT(L"Jump-out keys config updated: count=%d, right_symbol=%d\n",
-                          (int)_jumpOutKeys.size(), (int)_jumpOutOnRightSymbol);
+                          (int)newSize, (int)nextRightSymbol);
     }
     else if (key == CONFIG_KEY_CUSTOM_EN_PUNCT)
     {
         // 格式：count(u8) + [ch:u16(LE)]...（对齐 Rust encode_custom_en_punct_value）
-        _customEnPunctChars.clear();
-        if (value.empty()) return;
-        uint8_t count = value[0];
-        for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+        std::set<wchar_t> nextChars;
+        if (!value.empty())
         {
-            uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
-            _customEnPunctChars.insert((wchar_t)ch);
+            uint8_t count = value[0];
+            for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+            {
+                uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
+                nextChars.insert((wchar_t)ch);
+            }
         }
-        WIND_LOG_INFO_FMT(L"Custom english punct chars updated: count=%d\n", (int)_customEnPunctChars.size());
+        const size_t newSize = nextChars.size();
+        {
+            ScopedSrwExclusive guard(_syncConfigLock);
+            _customEnPunctChars.swap(nextChars);
+        }
+        if (value.empty()) return;
+        WIND_LOG_INFO_FMT(L"Custom english punct chars updated: count=%d\n", (int)newSize);
     }
     else if (key == CONFIG_KEY_CN_PASSTHROUGH_PUNCT)
     {
         // 格式同上（count(u8) + [ch:u16(LE)]...，core 侧复用 encode_custom_en_punct_value）。
-        _cnPassthroughPunctChars.clear();
-        if (value.empty()) return;
-        uint8_t count = value[0];
-        for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+        std::set<wchar_t> nextChars;
+        if (!value.empty())
         {
-            uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
-            _cnPassthroughPunctChars.insert((wchar_t)ch);
+            uint8_t count = value[0];
+            for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+            {
+                uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
+                nextChars.insert((wchar_t)ch);
+            }
         }
-        WIND_LOG_INFO_FMT(L"CN passthrough punct chars updated: count=%d\n", (int)_cnPassthroughPunctChars.size());
+        const size_t newSize = nextChars.size();
+        {
+            ScopedSrwExclusive guard(_syncConfigLock);
+            _cnPassthroughPunctChars.swap(nextChars);
+        }
+        if (value.empty()) return;
+        WIND_LOG_INFO_FMT(L"CN passthrough punct chars updated: count=%d\n", (int)newSize);
     }
     else if (key == CONFIG_KEY_EN_PASSTHROUGH_PUNCT)
     {
-        _enPassthroughPunctChars.clear();
-        if (value.empty()) return;
-        uint8_t count = value[0];
-        for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+        std::set<wchar_t> nextChars;
+        if (!value.empty())
         {
-            uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
-            _enPassthroughPunctChars.insert((wchar_t)ch);
+            uint8_t count = value[0];
+            for (size_t i = 0; i < count && (1 + i * 2 + 2) <= value.size(); i++)
+            {
+                uint16_t ch = *reinterpret_cast<const uint16_t*>(value.data() + 1 + i * 2);
+                nextChars.insert((wchar_t)ch);
+            }
         }
-        WIND_LOG_INFO_FMT(L"EN passthrough punct chars updated: count=%d\n", (int)_enPassthroughPunctChars.size());
+        const size_t newSize = nextChars.size();
+        {
+            ScopedSrwExclusive guard(_syncConfigLock);
+            _enPassthroughPunctChars.swap(nextChars);
+        }
+        if (value.empty()) return;
+        WIND_LOG_INFO_FMT(L"EN passthrough punct chars updated: count=%d\n", (int)newSize);
     }
     else if (key == CONFIG_KEY_SPACE_CUSTOM_COLS)
     {
         // 格式：mask(u8)（对齐 Rust encode_space_custom_cols_value）。
-        _spaceCustomCols = value.empty() ? 0 : value[0];
-        WIND_LOG_INFO_FMT(L"Space custom cols updated: mask=0x%X\n", (unsigned)_spaceCustomCols);
+        const uint8_t mask = value.empty() ? 0 : value[0];
+        _spaceCustomCols.store(mask, std::memory_order_relaxed);
+        WIND_LOG_INFO_FMT(L"Space custom cols updated: mask=0x%X\n", (unsigned)mask);
     }
     else if (key == CONFIG_KEY_PAIR_STATE_TTL)
     {
         // 格式：secs(u16 LE)（对齐 Rust encode_pair_state_ttl_value）
         if (value.size() < 2) return;
         uint16_t secs = *reinterpret_cast<const uint16_t*>(value.data());
-        _pairStateTtlMs = (ULONGLONG)secs * 1000ULL;
+        _pairStateTtlMs.store((ULONGLONG)secs * 1000ULL, std::memory_order_relaxed);
         WIND_LOG_INFO_FMT(L"Pair state TTL updated: %d s\n", (int)secs);
     }
     else if (key == CONFIG_KEY_PAIR_VIA_COMP)
@@ -3350,8 +3396,14 @@ void CKeyEventSink::_ReplayKeyToHost(WORD vk)
 bool CKeyEventSink::_AreModifiersHeld()
 {
     return (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0 ||
            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+           (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
 }
 
 // ── SkipKeyTable 的三个薄包装 ────────────────────────────────────────────────

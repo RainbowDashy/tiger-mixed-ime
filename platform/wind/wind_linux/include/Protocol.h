@@ -22,6 +22,8 @@
 #define VK_RSHIFT 0
 #define VK_LCONTROL 0
 #define VK_RCONTROL 0
+#define VK_LMENU 0
+#define VK_RMENU 0
 
 #include "../../wind_tsf/include/BinaryProtocol.h"
 
@@ -35,3 +37,5 @@
 #undef VK_RSHIFT
 #undef VK_LCONTROL
 #undef VK_RCONTROL
+#undef VK_LMENU
+#undef VK_RMENU

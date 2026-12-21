@@ -606,11 +606,11 @@ public class InputController: IMKInputController {
     /// 上屏侧 (经引擎写进文档的文本) 由 `BridgeResponseRouter.insertCommitted` 记, 两侧成对。
     @discardableResult
     private func passThroughToHost(_ event: NSEvent) -> Bool {
-        let chars = (event.type == .keyDown || event.type == .keyUp) ? event.charactersIgnoringModifiers : nil
         let (vk, mods) = KeyHandler.resolveLayoutVK(
             keyCode: event.keyCode,
             modifierFlags: event.modifierFlags,
-            charactersIgnoringModifiers: chars)
+            characters: KeyHandler.layoutCharacters(for: event),
+            charactersIgnoringModifiers: nil)
         router.digitTracker.noteKeyPassthrough(vk: vk, modifiers: mods)
         router.seqTracker.noteKeyPassthrough(vk: vk, modifiers: mods)
         return false

@@ -1,5 +1,6 @@
 // Modified 2026-12-14 for tiger-mixed-ime: add layout-aware ASCII -> Windows VK
 // resolution in encodeKeyEvent for non-QWERTY layouts (Dvorak, Colemak, ISO, JIS).
+import Carbon.HIToolbox
 import Cocoa
 
 
@@ -180,8 +181,8 @@ public enum KeyHandler {
         case "]":  return (0xDD, false) // VK_OEM_6
         case "'":  return (0xDE, false) // VK_OEM_7
         // 标准 OEM 标点与顶排数字在 Shift (或 JIS/ISO 独立键位) 下产出的 ASCII 符号：
-        // `NSEvent.charactersIgnoringModifiers` 仍包含 Shift 的效果，同步对齐 ModShift 位让服务端
-        // `vk_to_ascii` 还原出用户键盘布局真实打出的字符（如 Dvorak `:`、JIS `"` / `_` / `^`）。
+        // 优先用 `NSEvent.characters`（IMKit 下 `charactersIgnoringModifiers` 可能不含 Shift），
+        // 同步对齐 ModShift 位让服务端 `vk_to_ascii` 还原出用户键盘布局真实打出的字符（如 Dvorak `:`、JIS `"` / `_` / `^`）。
         case ":":  return (0xBA, true)
         case "+":  return (0xBB, true)
         case "<":  return (0xBC, true)
@@ -208,15 +209,128 @@ public enum KeyHandler {
         }
     }
 
-    /// 结合当前键盘布局 (`charactersIgnoringModifiers`) 与物理 `keyCode` 解析 `(Win VK, modifiers)`。
+    /// 使用当前（或指定的）键盘布局 `'uchr'` 数据，在 `kUCKeyTranslateNoDeadKeysMask` 下把物理
+    /// `keyCode` + `Shift`/`CapsLock` 翻译成非死键独立字符，供死键在 `characters` 和
+    /// `characters(byApplyingModifiers:)` 均为空串时准确还原布局字符并保留真实 Shift 语义。
+    public static func translateKeyCodeWithoutDeadKeys(_ keyCode: UInt16,
+                                                       modifierFlags: NSEvent.ModifierFlags,
+                                                       layoutData: Data? = nil) -> String? {
+        let resolvedData: Data
+        if let explicit = layoutData {
+            resolvedData = explicit
+        } else {
+            guard Thread.isMainThread,
+                  let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+                return nil
+            }
+            resolvedData = Unmanaged<CFData>.fromOpaque(rawPtr).takeUnretainedValue() as Data
+        }
+
+        var modState: UInt32 = 0
+        if modifierFlags.contains(.shift) {
+            modState |= UInt32((shiftKey >> 8) & 0xFF)
+        }
+        if modifierFlags.contains(.capsLock) {
+            modState |= UInt32((alphaLock >> 8) & 0xFF)
+        }
+
+        return resolvedData.withUnsafeBytes { rawBuf -> String? in
+            guard rawBuf.count >= MemoryLayout<UCKeyboardLayout>.size,
+                  let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
+                return nil
+            }
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 8)
+            var actualLength = 0
+            let status = UCKeyTranslate(
+                ptr,
+                keyCode,
+                UInt16(kUCKeyActionDown),
+                modState,
+                UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                &deadKeyState,
+                chars.count,
+                &actualLength,
+                &chars)
+            guard status == noErr, actualLength > 0 else { return nil }
+            return String(utf16CodeUnits: chars, count: actualLength)
+        }
+    }
+
+    /// 从 `NSEvent` 提取当前键盘布局在「仅考虑 Shift / CapsLock」下实际产出的字符。
+    ///
+    /// IMKit 下 `event.charactersIgnoringModifiers` 对标点与顶排数字可能不含 Shift 效果（如 `Shift + /`
+    /// 仍返回 `"/"`），直接喂给 `resolveLayoutVK` 会误清 `ModShift` 而变成未按 Shift 的 `/`（触发快符模式）。
+    /// 非宿主快捷键时优先取 `event.characters`；若按下 Shift 但 `event.characters` 仍与无修饰字符相同
+    /// （异常合成事件）或为空（死键），再依次通过 `characters(byApplyingModifiers:)` 与
+    /// `UCKeyTranslate(..., kUCKeyTranslateNoDeadKeysMask, ...)` 按当前布局重算。
+    public static func layoutCharacters(for event: NSEvent) -> String? {
+        guard event.type == .keyDown || event.type == .keyUp else { return nil }
+        let flags = event.modifierFlags
+        if isHostShortcut(flags) || isKeypadOrControlKeyCode(event.keyCode) {
+            return nil
+        }
+        let inputMods = flags.intersection([.shift, .capsLock])
+        if let chars = event.characters, !chars.isEmpty {
+            if flags.contains(.shift),
+               let unshifted = event.characters(byApplyingModifiers: []),
+               chars == unshifted {
+                if let shifted = event.characters(byApplyingModifiers: inputMods),
+                   !shifted.isEmpty,
+                   shifted != chars {
+                    return shifted
+                }
+                if let translated = translateKeyCodeWithoutDeadKeys(event.keyCode, modifierFlags: inputMods),
+                   !translated.isEmpty,
+                   translated != chars {
+                    return translated
+                }
+            }
+            return chars
+        }
+        if let applied = event.characters(byApplyingModifiers: inputMods), !applied.isEmpty {
+            return applied
+        }
+        if let translated = translateKeyCodeWithoutDeadKeys(event.keyCode, modifierFlags: inputMods),
+           !translated.isEmpty {
+            return translated
+        }
+        return nil
+    }
+
+    /// 结合当前键盘布局 (`characters` / `charactersIgnoringModifiers`) 与物理 `keyCode` 解析 `(Win VK, modifiers)`。
     /// 非宿主快捷键且非小键盘/控制键时优先按布局产出的 ASCII 字符映射，支持 Dvorak / Colemak / ISO / JIS。
     public static func resolveLayoutVK(keyCode: UInt16,
                                        modifierFlags: NSEvent.ModifierFlags,
+                                       characters: String? = nil,
                                        charactersIgnoringModifiers: String?) -> (vk: UInt32, modifiers: UInt32) {
         var mods = toModifiers(modifierFlags)
-        if !isHostShortcut(modifierFlags),
-           !isKeypadOrControlKeyCode(keyCode),
-           let chars = charactersIgnoringModifiers,
+        guard !isHostShortcut(modifierFlags),
+              !isKeypadOrControlKeyCode(keyCode) else {
+            return (toWindowsVK(keyCode), mods)
+        }
+
+        if let chars = characters, !chars.isEmpty {
+            if chars.unicodeScalars.count == 1,
+               let scalar = chars.unicodeScalars.first,
+               let mapped = asciiToWindowsVK(scalar) {
+                if let needShift = mapped.shiftedSymbol {
+                    if needShift {
+                        mods |= 0x0001
+                    } else {
+                        mods &= ~UInt32(0x0001)
+                    }
+                }
+                return (mapped.vk, mods)
+            }
+            // 非 ASCII（如全角标点、重音符或死键独立符）直接回退物理键码并保留真实 Shift 位，
+            // 避免再读可能丢失 Shift 的 `charactersIgnoringModifiers`。
+            return (toWindowsVK(keyCode), mods)
+        }
+
+        if let chars = charactersIgnoringModifiers,
            chars.unicodeScalars.count == 1,
            let scalar = chars.unicodeScalars.first,
            let mapped = asciiToWindowsVK(scalar) {
@@ -252,7 +366,8 @@ public enum KeyHandler {
         let (vk, mods) = resolveLayoutVK(
             keyCode: event.keyCode,
             modifierFlags: event.modifierFlags,
-            charactersIgnoringModifiers: event.charactersIgnoringModifiers)
+            characters: layoutCharacters(for: event),
+            charactersIgnoringModifiers: nil)
         // VK==0 的键我们不发, 让 IMKit 自行 PassThrough.
         // (Modifier keys 本身的 keyDown/keyUp 在 IMKit 通常以 .flagsChanged 走, 这里 nil)
         guard vk != 0 else { return nil }

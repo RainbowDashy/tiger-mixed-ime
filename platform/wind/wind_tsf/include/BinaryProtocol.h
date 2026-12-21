@@ -874,11 +874,13 @@ inline uint32_t GetCurrentModifiers()
     if (GetAsyncKeyState(VK_MENU) < 0)    mods |= KEYMOD_ALT;
     if (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) mods |= KEYMOD_WIN;
 
-    // Check specific left/right modifiers
-    if (GetAsyncKeyState(VK_LSHIFT) < 0)   mods |= KEYMOD_LSHIFT;
-    if (GetAsyncKeyState(VK_RSHIFT) < 0)   mods |= KEYMOD_RSHIFT;
-    if (GetAsyncKeyState(VK_LCONTROL) < 0) mods |= KEYMOD_LCTRL;
-    if (GetAsyncKeyState(VK_RCONTROL) < 0) mods |= KEYMOD_RCTRL;
+    // Check specific left/right modifiers (also propagate generic SHIFT/CTRL/ALT
+    // in case synthetic VK_L*/VK_R* injection didn't update generic VK state).
+    if (GetAsyncKeyState(VK_LSHIFT) < 0)   mods |= (KEYMOD_SHIFT | KEYMOD_LSHIFT);
+    if (GetAsyncKeyState(VK_RSHIFT) < 0)   mods |= (KEYMOD_SHIFT | KEYMOD_RSHIFT);
+    if (GetAsyncKeyState(VK_LCONTROL) < 0) mods |= (KEYMOD_CTRL | KEYMOD_LCTRL);
+    if (GetAsyncKeyState(VK_RCONTROL) < 0) mods |= (KEYMOD_CTRL | KEYMOD_RCTRL);
+    if (GetAsyncKeyState(VK_LMENU) < 0 || GetAsyncKeyState(VK_RMENU) < 0) mods |= KEYMOD_ALT;
 
     return mods;
 }

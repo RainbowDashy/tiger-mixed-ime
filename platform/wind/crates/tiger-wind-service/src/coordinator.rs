@@ -19,15 +19,19 @@ use wind_bridge::handler::{
     StatusUpdateData,
 };
 use wind_bridge::push::PushServer;
+#[cfg(any(windows, test))]
+use wind_ipc::codec::encode_custom_en_punct_value;
 use wind_ipc::codec::{
     MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_sync_config,
     encode_update_composition,
 };
 #[cfg(windows)]
 use wind_ipc::codec::{encode_activation_status_push, encode_refresh_icon};
+#[cfg(any(windows, test))]
+use wind_ipc::protocol::{CONFIG_KEY_CN_PASSTHROUGH_PUNCT, CONFIG_KEY_EN_PASSTHROUGH_PUNCT};
 use wind_ipc::protocol::{
     CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_LSHIFT, MOD_RSHIFT, MOD_SHIFT,
-    MOD_SHORTCUT, TOGGLE_CAPSLOCK, calc_key_hash, menu_pointer, menu_target,
+    TOGGLE_CAPSLOCK, calc_key_hash, menu_pointer, menu_target,
 };
 #[cfg(windows)]
 use wind_keys::foreground::{FullscreenKind, foreground_fullscreen_kind};
@@ -46,8 +50,11 @@ use wind_ui_types::toolbar::ToolbarItem;
 use wind_ui_types::toolbar::ToolbarState;
 use wind_ui_types::{HOVER_PAGE_NEXT, HOVER_PAGE_PREV, UiCommand, UiEvent};
 
+#[cfg(any(windows, test))]
+use crate::key_map::IDLE_PASSTHROUGH_PUNCT_CHARS;
 use crate::key_map::{
-    MappedKey, is_bare_modifier_or_function_vk, map_key_down, passthrough_char_for, vk_to_ascii,
+    MappedKey, is_bare_modifier_or_function_vk, is_shift_held, is_shortcut_held, map_key_down,
+    passthrough_char_for, vk_to_ascii,
 };
 
 const MENU_ID_TOGGLE_MODE: i32 = 1001;
@@ -480,6 +487,15 @@ impl TigerCoordinator {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn idle_passthrough_punct_sync_frames() -> [Vec<u8>; 2] {
+        let val = encode_custom_en_punct_value(IDLE_PASSTHROUGH_PUNCT_CHARS);
+        [
+            encode_sync_config(CONFIG_KEY_CN_PASSTHROUGH_PUNCT, &val),
+            encode_sync_config(CONFIG_KEY_EN_PASSTHROUGH_PUNCT, &val),
+        ]
+    }
+
     #[cfg(windows)]
     fn push_activation_status_data(
         &self,
@@ -514,8 +530,9 @@ impl TigerCoordinator {
     }
 
     /// Invoked on Windows when a new TSF push client finishes its token handshake.
-    /// Sends directed `CMD_ACTIVATION_STATUS_PUSH` (with per-PID `host_render_avail` + hotkeys),
-    /// tooltip text, and `CMD_REFRESH_ICON` so the taskbar indicator leaves the loading state immediately.
+    /// Sends static idle-passthrough punctuation sets once per connection, directed
+    /// `CMD_ACTIVATION_STATUS_PUSH` (with per-PID `host_render_avail` + hotkeys), tooltip text,
+    /// and `CMD_REFRESH_ICON` so the taskbar indicator leaves the loading state immediately.
     #[cfg(windows)]
     pub fn on_push_client_connected(&self, client_token: u64) {
         let (status, traditional, input_blocked) = {
@@ -526,6 +543,11 @@ impl TigerCoordinator {
                 st.input_blocked,
             )
         };
+        if client_token != 0 {
+            for sync_frame in Self::idle_passthrough_punct_sync_frames() {
+                self.push_server.push_to_token(client_token, &sync_frame);
+            }
+        }
         self.push_activation_status_data(client_token, &status, traditional, input_blocked);
         self.push_server
             .push_to_token(client_token, &encode_refresh_icon());
@@ -782,10 +804,11 @@ impl TigerCoordinator {
                 // or report generic VK_SHIFT (0x10).
                 calc_key_hash(MOD_SHIFT, keymap::VK_LSHIFT),
                 calc_key_hash(MOD_SHIFT, keymap::VK_RSHIFT),
-                calc_key_hash(MOD_SHIFT, 0x10 /* VK_SHIFT */),
+                calc_key_hash(MOD_SHIFT, keymap::VK_SHIFT),
                 // Bare VKs for legacy/modifierless fallback callers.
                 keymap::VK_LSHIFT,
                 keymap::VK_RSHIFT,
+                keymap::VK_SHIFT,
             ],
         }
     }
@@ -1526,9 +1549,11 @@ impl MessageHandler for TigerCoordinator {
             let was_interrupted = st.shift_interrupted;
             st.shift_down_pending = false;
             st.shift_interrupted = false;
-            if matches!(data.key_code, keymap::VK_LSHIFT | keymap::VK_RSHIFT)
-                && !was_interrupted
-                && (data.modifiers & MOD_SHORTCUT) == 0
+            if matches!(
+                data.key_code,
+                keymap::VK_SHIFT | keymap::VK_LSHIFT | keymap::VK_RSHIFT
+            ) && !was_interrupted
+                && !is_shortcut_held(data.modifiers)
             {
                 let had_preedit = Self::has_preedit(&st.last_snapshot);
                 drop(st);
@@ -1557,9 +1582,12 @@ impl MessageHandler for TigerCoordinator {
             return BridgeKeyAction::PassThrough;
         }
 
-        if matches!(data.key_code, keymap::VK_LSHIFT | keymap::VK_RSHIFT) {
+        if matches!(
+            data.key_code,
+            keymap::VK_SHIFT | keymap::VK_LSHIFT | keymap::VK_RSHIFT
+        ) {
             st.shift_down_pending = true;
-            st.shift_interrupted = (data.modifiers & MOD_SHORTCUT) != 0;
+            st.shift_interrupted = is_shortcut_held(data.modifiers);
             return BridgeKeyAction::PassThrough;
         }
         if st.shift_down_pending {
@@ -1968,7 +1996,8 @@ impl MessageHandler for TigerCoordinator {
             let sid = st.active_session_id;
             let blocked = st.input_blocked;
             let vk = data.trigger_key as u32;
-            let shift = (data.modifiers & MOD_SHIFT) != 0;
+            let shift = is_shift_held(data.modifiers);
+            let shortcut = is_shortcut_held(data.modifiers);
             let action = match vk {
                 keymap::VK_RETURN => TigerKeyAction::Enter,
                 keymap::VK_ESCAPE => TigerKeyAction::Escape,
@@ -1982,7 +2011,9 @@ impl MessageHandler for TigerCoordinator {
                     }
                 }
                 _ => {
-                    if let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock) {
+                    if !shortcut
+                        && let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock)
+                    {
                         TigerKeyAction::Char { ch }
                     } else if st.selected > 0 {
                         TigerKeyAction::SelectCandidate {
@@ -2516,7 +2547,7 @@ mod tests {
     use std::sync::mpsc;
     use tiger_core::{Engine, ModelSelection};
     use wind_bridge::push::PushConfig;
-    use wind_ipc::protocol::MOD_ALT;
+    use wind_ipc::protocol::{MOD_ALT, MOD_LCTRL, MOD_RCTRL, MOD_SHORTCUT};
 
     const VK_B: u32 = keymap::VK_A + (b'B' - b'A') as u32;
     const VK_E: u32 = keymap::VK_A + (b'E' - b'A') as u32;
@@ -2798,6 +2829,129 @@ mod tests {
             coord.handle_key_event(&key_down(VK_J)),
             BridgeKeyAction::UpdateComposition { .. }
         ));
+    }
+
+    #[test]
+    fn shift_slash_commits_question_mark_while_bare_slash_enters_quick_symbol() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+
+        // Shift + / from Idle commits fullwidth `？` instead of opening `/` QuickSymbol mode.
+        let mut q = key_down(keymap::VK_SLASH);
+        q.modifiers = MOD_SHIFT | MOD_LSHIFT;
+        let act_idle = coord.handle_key_event_policed(&q);
+        assert!(
+            matches!(act_idle, BridgeKeyAction::InsertText { ref text, new_composition: None, .. } if text == "？"),
+            "expected Shift+/ from Idle to commit '？', got {act_idle:?}"
+        );
+
+        // Shift + / while composing commits `#1` candidate + `？`.
+        assert!(matches!(
+            coord.handle_key_event_policed(&key_down(VK_J)),
+            BridgeKeyAction::UpdateComposition { .. }
+        ));
+        assert!(matches!(
+            coord.handle_key_event_policed(&key_down(VK_X)),
+            BridgeKeyAction::UpdateComposition { .. }
+        ));
+        let act_comp = coord.handle_key_event_policed(&q);
+        assert!(
+            matches!(act_comp, BridgeKeyAction::InsertText { ref text, new_composition: None, .. } if text == "你？"),
+            "expected Shift+/ during composition to commit '你？', got {act_comp:?}"
+        );
+
+        // Unshifted `/` from Idle still opens `/` QuickSymbol mode.
+        let act_slash = coord.handle_key_event_policed(&key_down(keymap::VK_SLASH));
+        assert!(
+            matches!(act_slash, BridgeKeyAction::UpdateComposition { ref text, .. } if text == "/"),
+            "expected bare '/' from Idle to enter QuickSymbol, got {act_slash:?}"
+        );
+    }
+
+    #[test]
+    fn commit_request_respects_lr_shift_and_ignores_shortcut_vk_text() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+
+        for mods in [MOD_LSHIFT, MOD_RSHIFT] {
+            let _ = coord.handle_key_event(&key_down(VK_J));
+            let _ = coord.handle_key_event(&key_down(VK_X));
+            let res = coord
+                .handle_commit_request(&CommitRequestData {
+                    barrier_seq: 1,
+                    trigger_key: keymap::VK_SLASH as u16,
+                    modifiers: mods,
+                    input_buffer: String::new(),
+                })
+                .expect("commit result");
+            assert_eq!(
+                res.text, "你？",
+                "expected handle_commit_request with mods={mods:#x} to commit '你？'"
+            );
+        }
+
+        // Shortcut modifiers (including bare MOD_LCTRL / MOD_RCTRL) must commit pending
+        // composition rather than feeding the letter key into the engine.
+        for mods in [MOD_SHORTCUT, MOD_LCTRL, MOD_RCTRL] {
+            let _ = coord.handle_key_event(&key_down(VK_J));
+            let _ = coord.handle_key_event(&key_down(VK_X));
+            let res = coord
+                .handle_commit_request(&CommitRequestData {
+                    barrier_seq: 2,
+                    trigger_key: VK_V as u16,
+                    modifiers: mods,
+                    input_buffer: String::new(),
+                })
+                .expect("commit result");
+            assert_eq!(
+                res.text, "你",
+                "expected shortcut commit request mods={mods:#x} to commit top-1 '你'"
+            );
+            assert!(res.new_composition.is_empty());
+        }
+    }
+
+    #[test]
+    fn generic_vk_shift_tap_toggles_mode_and_lctrl_blocks_toggle() {
+        let (coord, _rx, _dir) = make_test_coordinator();
+
+        // Generic VK_SHIFT (0x10) with MOD_SHIFT (WebView2/Chromium/synthetic path) toggles mode.
+        let generic_shift_up = KeyEventData {
+            key_code: keymap::VK_SHIFT,
+            scan_code: 0,
+            modifiers: MOD_SHIFT,
+            event_type: EVENT_KEY_UP,
+            toggles: 0,
+            event_seq: 1,
+            prev_char: 0,
+            seq_char: 0,
+        };
+        let resp = coord.handle_key_event(&generic_shift_up);
+        assert!(matches!(resp, BridgeKeyAction::StatusUpdate(ref s) if !s.chinese_mode));
+
+        // MOD_LCTRL on Shift key-up must prevent toggling mode.
+        let mut ctrl_shift_up = generic_shift_up.clone();
+        ctrl_shift_up.modifiers = MOD_SHIFT | MOD_LCTRL;
+        let blocked = coord.handle_key_event(&ctrl_shift_up);
+        assert!(matches!(blocked, BridgeKeyAction::PassThrough));
+        assert!(!coord.lock_state().chinese_mode);
+
+        // Clean generic VK_SHIFT key-up toggles back to Chinese mode.
+        let resp2 = coord.handle_key_event(&generic_shift_up);
+        assert!(matches!(resp2, BridgeKeyAction::StatusUpdate(ref s) if s.chinese_mode));
+    }
+
+    #[test]
+    fn idle_passthrough_punct_sync_frames_match_tsf_wire_format() {
+        let frames = TigerCoordinator::idle_passthrough_punct_sync_frames();
+        let expected_val = encode_custom_en_punct_value(IDLE_PASSTHROUGH_PUNCT_CHARS);
+        assert_eq!(expected_val[0] as usize, IDLE_PASSTHROUGH_PUNCT_CHARS.len());
+        assert_eq!(
+            frames[0],
+            encode_sync_config(CONFIG_KEY_CN_PASSTHROUGH_PUNCT, &expected_val)
+        );
+        assert_eq!(
+            frames[1],
+            encode_sync_config(CONFIG_KEY_EN_PASSTHROUGH_PUNCT, &expected_val)
+        );
     }
 
     #[test]

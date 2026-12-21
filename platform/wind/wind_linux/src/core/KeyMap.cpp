@@ -107,46 +107,68 @@ constexpr uint32_t Super_L = 0xffeb;
 constexpr uint32_t Super_R = 0xffec;
 } // namespace ks
 
-/// 可打印 ASCII keysym（0x20..0x7E，与 Latin-1 码点相同）→ VK。
-/// Shift 过的符号按 US 布局反查到它所在的物理键：`!` → VK '1'，`{` → VK_OEM_4 …
-uint32_t asciiToVK(uint32_t c)
+/// 可打印 ASCII keysym（0x20..0x7E，与 Latin-1 码点相同）→ (VK, US 布局是否需 Shift)。
+/// `shiftedSymbol == 0` 表示 US 无 Shift、`1` 表示 US 需 Shift、`-1` 表示保留物理 Shift（字母与空格）。
+struct AsciiVK {
+    uint32_t vk;
+    int8_t shiftedSymbol;
+};
+
+AsciiVK asciiToVKInfo(uint32_t c)
 {
     if (c >= 'a' && c <= 'z') {
-        return vk::A + (c - 'a');
+        return {vk::A + (c - 'a'), -1};
     }
     if (c >= 'A' && c <= 'Z') {
-        return vk::A + (c - 'A');
+        return {vk::A + (c - 'A'), -1};
     }
     if (c >= '0' && c <= '9') {
-        return vk::K0 + (c - '0');
+        return {vk::K0 + (c - '0'), 0};
     }
     switch (c) {
-    case ' ': return vk::SPACE;
+    case ' ': return {vk::SPACE, -1};
     // Shift + 顶排数字（US 布局）
-    case '!': return vk::K0 + 1;
-    case '@': return vk::K0 + 2;
-    case '#': return vk::K0 + 3;
-    case '$': return vk::K0 + 4;
-    case '%': return vk::K0 + 5;
-    case '^': return vk::K0 + 6;
-    case '&': return vk::K0 + 7;
-    case '*': return vk::K0 + 8;
-    case '(': return vk::K0 + 9;
-    case ')': return vk::K0;
-    // OEM 键（本键 / Shift 键）
-    case ';': case ':': return vk::OEM_1;
-    case '=': case '+': return vk::OEM_PLUS;
-    case ',': case '<': return vk::OEM_COMMA;
-    case '-': case '_': return vk::OEM_MINUS;
-    case '.': case '>': return vk::OEM_PERIOD;
-    case '/': case '?': return vk::OEM_2;
-    case '`': case '~': return vk::OEM_3;
-    case '[': case '{': return vk::OEM_4;
-    case '\\': case '|': return vk::OEM_5;
-    case ']': case '}': return vk::OEM_6;
-    case '\'': case '"': return vk::OEM_7;
-    default: return 0;
+    case '!': return {vk::K0 + 1, 1};
+    case '@': return {vk::K0 + 2, 1};
+    case '#': return {vk::K0 + 3, 1};
+    case '$': return {vk::K0 + 4, 1};
+    case '%': return {vk::K0 + 5, 1};
+    case '^': return {vk::K0 + 6, 1};
+    case '&': return {vk::K0 + 7, 1};
+    case '*': return {vk::K0 + 8, 1};
+    case '(': return {vk::K0 + 9, 1};
+    case ')': return {vk::K0, 1};
+    // OEM 键（未按 Shift 态）
+    case ';': return {vk::OEM_1, 0};
+    case '=': return {vk::OEM_PLUS, 0};
+    case ',': return {vk::OEM_COMMA, 0};
+    case '-': return {vk::OEM_MINUS, 0};
+    case '.': return {vk::OEM_PERIOD, 0};
+    case '/': return {vk::OEM_2, 0};
+    case '`': return {vk::OEM_3, 0};
+    case '[': return {vk::OEM_4, 0};
+    case '\\': return {vk::OEM_5, 0};
+    case ']': return {vk::OEM_6, 0};
+    case '\'': return {vk::OEM_7, 0};
+    // OEM 键（Shift 态）
+    case ':': return {vk::OEM_1, 1};
+    case '+': return {vk::OEM_PLUS, 1};
+    case '<': return {vk::OEM_COMMA, 1};
+    case '_': return {vk::OEM_MINUS, 1};
+    case '>': return {vk::OEM_PERIOD, 1};
+    case '?': return {vk::OEM_2, 1};
+    case '~': return {vk::OEM_3, 1};
+    case '{': return {vk::OEM_4, 1};
+    case '|': return {vk::OEM_5, 1};
+    case '}': return {vk::OEM_6, 1};
+    case '"': return {vk::OEM_7, 1};
+    default: return {0, -1};
     }
+}
+
+uint32_t asciiToVK(uint32_t c)
+{
+    return asciiToVKInfo(c).vk;
 }
 
 } // namespace
@@ -229,6 +251,21 @@ uint32_t statesToModifiers(uint32_t states)
         m |= KEYMOD_WIN;
     }
     return m;
+}
+
+uint32_t alignModifiersForKeysym(uint32_t keysym, uint32_t states)
+{
+    uint32_t mods = statesToModifiers(states);
+    if (isHostShortcut(states) || keysym < 0x21 || keysym > 0x7E) {
+        return mods;
+    }
+    const AsciiVK info = asciiToVKInfo(keysym);
+    if (info.shiftedSymbol == 1) {
+        mods |= KEYMOD_SHIFT;
+    } else if (info.shiftedSymbol == 0) {
+        mods &= ~KEYMOD_SHIFT;
+    }
+    return mods;
 }
 
 uint8_t statesToToggles(uint32_t states)

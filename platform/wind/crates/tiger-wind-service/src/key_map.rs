@@ -2,7 +2,9 @@
 
 use tiger_types::{InputMode, KeyAction};
 use wind_bridge::handler::KeyEventData;
-use wind_ipc::protocol::{MOD_SHIFT, MOD_SHORTCUT, TOGGLE_CAPSLOCK};
+use wind_ipc::protocol::{
+    MOD_LCTRL, MOD_LSHIFT, MOD_RCTRL, MOD_RSHIFT, MOD_SHIFT, MOD_SHORTCUT, TOGGLE_CAPSLOCK,
+};
 use wind_keys::keymap;
 
 /// High-level interpreted action from a single key-down event.
@@ -62,6 +64,14 @@ pub fn is_bare_modifier_or_function_vk(vk: u32) -> bool {
 pub fn is_numpad_vk(vk: u32) -> bool {
     (keymap::VK_NUMPAD0..=keymap::VK_DIVIDE).contains(&vk)
 }
+
+/// Shifted-digit and OEM punctuation characters that `tiger-wind-service` returns `PassThrough`
+/// for when Idle (exact complement of `is_idle_trigger_char` over Windows TSF `HotkeyType::Punctuation`).
+/// Pushed to Windows TSF via `CONFIG_KEY_CN_PASSTHROUGH_PUNCT` / `CONFIG_KEY_EN_PASSTHROUGH_PUNCT`
+/// so `OnTestKeyDown` leaves `*pfEaten = FALSE` instead of eating and spitting back.
+pub const IDLE_PASSTHROUGH_PUNCT_CHARS: &[char] = &[
+    '#', '%', '&', '*', '+', '-', '=', '@', '{', '|', '}',
+];
 
 /// Returns true for main-keyboard ASCII scalars that can initiate a Tiger Mixed IME session from Idle.
 pub fn is_idle_trigger_char(ch: char) -> bool {
@@ -138,10 +148,20 @@ pub fn vk_to_ascii(vk: u32, shift: bool, caps_lock: bool) -> Option<char> {
     Some(if shift { pair.1 } else { pair.0 })
 }
 
+#[inline]
+pub(crate) fn is_shift_held(modifiers: u32) -> bool {
+    (modifiers & (MOD_SHIFT | MOD_LSHIFT | MOD_RSHIFT)) != 0
+}
+
+#[inline]
+pub(crate) fn is_shortcut_held(modifiers: u32) -> bool {
+    (modifiers & (MOD_SHORTCUT | MOD_LCTRL | MOD_RCTRL)) != 0
+}
+
 /// Extract the literal ASCII character written to the host document by an idle passthrough key,
 /// or `None` for shortcuts / navigation keys.
 pub fn passthrough_char_for(data: &KeyEventData) -> Option<char> {
-    if (data.modifiers & MOD_SHORTCUT) != 0 || is_bare_modifier_or_function_vk(data.key_code) {
+    if is_shortcut_held(data.modifiers) || is_bare_modifier_or_function_vk(data.key_code) {
         return None;
     }
     match data.key_code {
@@ -150,7 +170,7 @@ pub fn passthrough_char_for(data: &KeyEventData) -> Option<char> {
         keymap::VK_TAB => return Some('\t'),
         _ => {}
     }
-    let shift = (data.modifiers & MOD_SHIFT) != 0;
+    let shift = is_shift_held(data.modifiers);
     let caps = (data.toggles & TOGGLE_CAPSLOCK) != 0;
     vk_to_ascii(data.key_code, shift, caps)
 }
@@ -166,7 +186,7 @@ pub fn map_key_down(
         return MappedKey::PassThrough;
     }
 
-    if (data.modifiers & MOD_SHORTCUT) != 0 {
+    if is_shortcut_held(data.modifiers) {
         return if has_preedit {
             MappedKey::CommitAndPassThrough
         } else {
@@ -179,7 +199,7 @@ pub fn map_key_down(
         return MappedKey::PassThrough;
     }
 
-    let shift = (data.modifiers & MOD_SHIFT) != 0;
+    let shift = is_shift_held(data.modifiers);
     let caps = (data.toggles & TOGGLE_CAPSLOCK) != 0;
 
     match data.key_code {
@@ -394,5 +414,74 @@ mod tests {
             map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::VerbatimSpan, 0),
             MappedKey::Engine(KeyAction::Char { ch: '-' })
         );
+    }
+
+    #[test]
+    fn shift_slash_maps_to_question_mark_across_shift_modifier_bits() {
+        assert_eq!(
+            map_key_down(&key(keymap::VK_SLASH, 0), false, InputMode::Idle, 0),
+            MappedKey::Engine(KeyAction::Char { ch: '/' })
+        );
+        for mods in [
+            MOD_SHIFT,
+            MOD_SHIFT | MOD_LSHIFT,
+            MOD_SHIFT | MOD_RSHIFT,
+            MOD_LSHIFT,
+            MOD_RSHIFT,
+        ] {
+            assert_eq!(
+                map_key_down(&key(keymap::VK_SLASH, mods), false, InputMode::Idle, 0),
+                MappedKey::Engine(KeyAction::Char { ch: '?' }),
+                "expected '?' for VK_SLASH with mods={mods:#x}"
+            );
+            assert_eq!(
+                passthrough_char_for(&key(keymap::VK_SLASH, mods)),
+                Some('?'),
+                "expected passthrough_char_for '?' with mods={mods:#x}"
+            );
+        }
+        // Left/right Ctrl without generic MOD_CTRL must still be recognized as a shortcut.
+        for ctrl_mods in [MOD_LCTRL, MOD_RCTRL] {
+            assert_eq!(passthrough_char_for(&key(keymap::VK_SLASH, ctrl_mods)), None);
+            assert_eq!(
+                map_key_down(&key(keymap::VK_A, ctrl_mods), false, InputMode::Idle, 0),
+                MappedKey::PassThrough
+            );
+            assert_eq!(
+                map_key_down(&key(keymap::VK_A, ctrl_mods), true, InputMode::DualTrack, 0),
+                MappedKey::CommitAndPassThrough
+            );
+        }
+    }
+
+    #[test]
+    fn idle_passthrough_punct_chars_matches_exact_complement_of_tsf_punctuation() {
+        let mut tsf_punct_chars = Vec::new();
+        for vk in keymap::VK_0..=keymap::VK_9 {
+            tsf_punct_chars.push(vk_to_ascii(vk, true, false).unwrap());
+        }
+        for vk in [
+            keymap::VK_SEMICOLON,
+            keymap::VK_EQUAL,
+            keymap::VK_COMMA,
+            keymap::VK_MINUS,
+            keymap::VK_PERIOD,
+            keymap::VK_SLASH,
+            keymap::VK_BACKTICK,
+            keymap::VK_LBRACKET,
+            keymap::VK_BACKSLASH,
+            keymap::VK_RBRACKET,
+            keymap::VK_QUOTE,
+        ] {
+            tsf_punct_chars.push(vk_to_ascii(vk, false, false).unwrap());
+            tsf_punct_chars.push(vk_to_ascii(vk, true, false).unwrap());
+        }
+        let mut expected_passthrough: Vec<char> = tsf_punct_chars
+            .into_iter()
+            .filter(|&ch| !is_idle_trigger_char(ch))
+            .collect();
+        expected_passthrough.sort_unstable();
+        expected_passthrough.dedup();
+        assert_eq!(IDLE_PASSTHROUGH_PUNCT_CHARS, expected_passthrough.as_slice());
     }
 }

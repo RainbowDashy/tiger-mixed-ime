@@ -34,6 +34,12 @@ uint32_t keysymToVK(uint32_t keysym);
 /// 不报左右专用位（KEYMOD_LSHIFT…）：服务端的热键哈希按通用位算。
 uint32_t statesToModifiers(uint32_t states);
 
+/// 对非宿主快捷键的可打印 ASCII 符号/数字 keysym（0x21..=0x7E，不含字母），按 US 布局
+/// 对齐协议修饰位中的 `KEYMOD_SHIFT`，使服务端 `vk_to_ascii` 还原出当前 XKB 布局实际产出的字符
+/// （如德语 QWERTZ `Shift+7='/'` 清掉 Shift，法语 AZERTY 单按 `':'` 补上 Shift、`Shift+'&'='1'` 清掉 Shift）。
+/// 字母、空格、控制/导航/小键盘键与宿主快捷键（Ctrl/Alt/Super）原样保留 `KEYMOD_SHIFT`。
+uint32_t alignModifiersForKeysym(uint32_t keysym, uint32_t states);
+
 /// 修饰键状态 → 协议 toggles（TOGGLE_CAPSLOCK / TOGGLE_NUMLOCK）。
 uint8_t statesToToggles(uint32_t states);
 

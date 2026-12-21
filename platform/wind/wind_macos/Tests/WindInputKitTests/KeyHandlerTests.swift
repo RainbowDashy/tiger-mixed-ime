@@ -1,5 +1,6 @@
 // Modified 2026-12-14 for tiger-mixed-ime: add layout-aware VK resolution tests
 // for Dvorak, Colemak, JIS, keypad exclusion, and host shortcut preservation.
+import Carbon.HIToolbox
 import XCTest
 @testable import WindInputKit
 
@@ -113,5 +114,224 @@ final class KeyHandlerTests: XCTestCase {
         let cmdShortcut = KeyHandler.resolveLayoutVK(keyCode: 0x08, modifierFlags: .command, charactersIgnoringModifiers: "j")
         XCTAssertEqual(cmdShortcut.vk, 0x43) // falls back to toWindowsVK(0x08) when shortcut modifier is held
         XCTAssertEqual(cmdShortcut.modifiers, 0x0008)
+    }
+
+    func testResolveLayoutVK_PreservesShiftWhenIMKStripsCharactersIgnoringModifiers() {
+        // IMKit may deliver characters="?" while charactersIgnoringModifiers="/" for Shift+/.
+        let shiftSlash = KeyHandler.resolveLayoutVK(
+            keyCode: 0x2C,
+            modifierFlags: .shift,
+            characters: "?",
+            charactersIgnoringModifiers: "/")
+        XCTAssertEqual(shiftSlash.vk, 0xBF)
+        XCTAssertEqual(shiftSlash.modifiers, 0x0001)
+
+        // When both characters and charactersIgnoringModifiers are nil (live fallback),
+        // physical keyCode + ModShift is preserved.
+        let shiftSlashFallback = KeyHandler.resolveLayoutVK(
+            keyCode: 0x2C,
+            modifierFlags: .shift,
+            characters: nil,
+            charactersIgnoringModifiers: nil)
+        XCTAssertEqual(shiftSlashFallback.vk, 0xBF)
+        XCTAssertEqual(shiftSlashFallback.modifiers, 0x0001)
+
+        // Fullwidth/non-ASCII characters must fall back to physical keyCode + Shift,
+        // never to an unshifted charactersIgnoringModifiers.
+        let fullwidthQuestion = KeyHandler.resolveLayoutVK(
+            keyCode: 0x2C,
+            modifierFlags: .shift,
+            characters: "？",
+            charactersIgnoringModifiers: "/")
+        XCTAssertEqual(fullwidthQuestion.vk, 0xBF)
+        XCTAssertEqual(fullwidthQuestion.modifiers, 0x0001)
+
+        // Unshifted slash still produces VK_OEM_2 without Shift (enters '/' quick-symbol mode).
+        let bareSlash = KeyHandler.resolveLayoutVK(
+            keyCode: 0x2C,
+            modifierFlags: [],
+            characters: "/",
+            charactersIgnoringModifiers: "/")
+        XCTAssertEqual(bareSlash.vk, 0xBF)
+        XCTAssertEqual(bareSlash.modifiers, 0)
+
+        // Other shifted punctuation/digit keys remain shifted when charactersIgnoringModifiers is unshifted.
+        let shiftSemi = KeyHandler.resolveLayoutVK(
+            keyCode: 0x29, modifierFlags: .shift, characters: ":", charactersIgnoringModifiers: ";")
+        XCTAssertEqual(shiftSemi.vk, 0xBA)
+        XCTAssertEqual(shiftSemi.modifiers, 0x0001)
+
+        let shiftOne = KeyHandler.resolveLayoutVK(
+            keyCode: 0x12, modifierFlags: .shift, characters: "!", charactersIgnoringModifiers: "1")
+        XCTAssertEqual(shiftOne.vk, 0x31)
+        XCTAssertEqual(shiftOne.modifiers, 0x0001)
+
+        // French AZERTY: Shift + physical '1' (0x12, unshifted '&') produces digit '1' -> must clear Shift
+        // both with characters="1" and via direct charactersIgnoringModifiers="1" fallback.
+        let frShift1Live = KeyHandler.resolveLayoutVK(
+            keyCode: 0x12, modifierFlags: .shift, characters: "1", charactersIgnoringModifiers: "&")
+        XCTAssertEqual(frShift1Live.vk, 0x31)
+        XCTAssertEqual(frShift1Live.modifiers, 0)
+
+        let frShift1Direct = KeyHandler.resolveLayoutVK(
+            keyCode: 0x12, modifierFlags: .shift, charactersIgnoringModifiers: "1")
+        XCTAssertEqual(frShift1Direct.vk, 0x31)
+        XCTAssertEqual(frShift1Direct.modifiers, 0)
+
+        // Non-US layouts where Shift produces an unshifted-on-US symbol still clear Shift (e.g. German Shift+7 = '/', JIS Shift+7 = '\'').
+        let deShift7 = KeyHandler.resolveLayoutVK(
+            keyCode: 0x1A, modifierFlags: .shift, characters: "/", charactersIgnoringModifiers: "7")
+        XCTAssertEqual(deShift7.vk, 0xBF)
+        XCTAssertEqual(deShift7.modifiers, 0)
+
+        let jisShift7 = KeyHandler.resolveLayoutVK(
+            keyCode: 0x1A, modifierFlags: .shift, characters: "'", charactersIgnoringModifiers: "7")
+        XCTAssertEqual(jisShift7.vk, 0xDE)
+        XCTAssertEqual(jisShift7.modifiers, 0)
+    }
+
+    func testLayoutCharacters_GuardsAndRecoveryBranches() throws {
+        // Non-keyDown/keyUp event returns nil.
+        let flagsEv = try XCTUnwrap(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: .shift,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 0x38))
+        XCTAssertNil(KeyHandler.layoutCharacters(for: flagsEv))
+
+        // Host shortcut returns nil.
+        let cmdEv = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 0x08))
+        XCTAssertNil(KeyHandler.layoutCharacters(for: cmdEv))
+
+        // Keypad / control keyCode returns nil.
+        let padEv = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "3",
+            charactersIgnoringModifiers: "3",
+            isARepeat: false,
+            keyCode: 0x55))
+        XCTAssertNil(KeyHandler.layoutCharacters(for: padEv))
+
+        // Synthetic event where Shift is held yet `characters` still equals unshifted layout output
+        // must recover via `characters(byApplyingModifiers:)` (layout-independent assertion).
+        let probeEv = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .shift,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 0x2C))
+        let unshifted = probeEv.characters(byApplyingModifiers: []) ?? "/"
+        let expectedShifted = probeEv.characters(byApplyingModifiers: [.shift])
+        if let expectedShifted, !expectedShifted.isEmpty, expectedShifted != unshifted {
+            let strippedEv = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: .shift,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: unshifted,
+                charactersIgnoringModifiers: unshifted,
+                isARepeat: false,
+                keyCode: 0x2C))
+            XCTAssertEqual(KeyHandler.layoutCharacters(for: strippedEv), expectedShifted)
+
+            // Empty `characters` (e.g. dead key or synthetic event) also recovers via active layout.
+            XCTAssertEqual(KeyHandler.layoutCharacters(for: probeEv), expectedShifted)
+        }
+    }
+
+    func testTranslateKeyCodeWithoutDeadKeys_NonUSDeadKeys() {
+        func uchrData(for layoutID: String) -> Data? {
+            guard let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] else {
+                return nil
+            }
+            for src in list {
+                guard let idPtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID),
+                      let dataPtr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else {
+                    continue
+                }
+                let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+                if id == layoutID {
+                    return Unmanaged<CFData>.fromOpaque(dataPtr).takeUnretainedValue() as Data
+                }
+            }
+            return nil
+        }
+
+        // Empty or truncated layout buffers must safely return nil without invoking UCKeyTranslate.
+        XCTAssertNil(KeyHandler.translateKeyCodeWithoutDeadKeys(0x2C, modifierFlags: [], layoutData: Data()))
+        XCTAssertNil(KeyHandler.translateKeyCodeWithoutDeadKeys(0x2C, modifierFlags: [], layoutData: Data([0, 1, 2, 3])))
+
+        // Spanish 0x1E: unshifted dead '`' -> VK_OEM_3 unshifted; shifted dead '¨' (non-ASCII) -> physical 0xDD + Shift.
+        if let esData = uchrData(for: "com.apple.keylayout.Spanish") {
+            let unshifted = KeyHandler.translateKeyCodeWithoutDeadKeys(0x1E, modifierFlags: [], layoutData: esData)
+            XCTAssertEqual(unshifted, "`")
+            let resUnshifted = KeyHandler.resolveLayoutVK(
+                keyCode: 0x1E, modifierFlags: [], characters: unshifted, charactersIgnoringModifiers: nil)
+            XCTAssertEqual(resUnshifted.vk, 0xC0)
+            XCTAssertEqual(resUnshifted.modifiers, 0)
+
+            let shifted = KeyHandler.translateKeyCodeWithoutDeadKeys(0x1E, modifierFlags: .shift, layoutData: esData)
+            XCTAssertEqual(shifted, "¨")
+            let resShifted = KeyHandler.resolveLayoutVK(
+                keyCode: 0x1E, modifierFlags: .shift, characters: shifted, charactersIgnoringModifiers: nil)
+            XCTAssertEqual(resShifted.vk, 0xDD)
+            XCTAssertEqual(resShifted.modifiers, 0x0001)
+        }
+
+        // USInternational-PC 0x27: dead '\'' unshifted, dead '"' shifted.
+        if let usIntlData = uchrData(for: "com.apple.keylayout.USInternational-PC") {
+            XCTAssertEqual(
+                KeyHandler.translateKeyCodeWithoutDeadKeys(0x27, modifierFlags: [], layoutData: usIntlData),
+                "'")
+            XCTAssertEqual(
+                KeyHandler.translateKeyCodeWithoutDeadKeys(0x27, modifierFlags: .shift, layoutData: usIntlData),
+                "\"")
+        }
+    }
+
+    func testEncodeKeyEvent_ShiftSlashWithUnshiftedCharsIgnoringModifiers() throws {
+        let ev = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .shift,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "?",
+            charactersIgnoringModifiers: "/",
+            isARepeat: false,
+            keyCode: 0x2C))
+        let frame = try XCTUnwrap(KeyHandler.encodeKeyEvent(ev, seq: 7))
+        let payload = try BinaryCodec.decodeKeyEventPayload(frame.subdata(in: 8..<frame.count))
+        XCTAssertEqual(payload.keyCode, 0xBF)
+        XCTAssertEqual(payload.modifiers, 0x0001)
     }
 }

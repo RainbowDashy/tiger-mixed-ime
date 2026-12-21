@@ -52,6 +52,8 @@ pub const VK_Z: u32 = 0x5A;
 pub const VK_0: u32 = 0x30;
 pub const VK_9: u32 = 0x39;
 pub const VK_1: u32 = 0x31;
+// 通用 Shift 键码（WebView2 / Chromium / 合成事件可能只报 0x10 而不区分左右）。
+pub const VK_SHIFT: u32 = 0x10;
 // 纯修饰键的左右具体键码。只在「修饰键被配成功能键」的路径出现：中英文切换键、
 // 二三候选键的 lrshift/lrctrl 组——这两条都由 TSF 在 keyup 转发**具体**键码（笼统的
 // VK_SHIFT/VK_CONTROL 已在那边解析成左右），故服务端只需认这四个。

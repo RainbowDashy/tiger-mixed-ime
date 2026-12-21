@@ -1153,7 +1153,7 @@ void WindEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& event
         return;
     }
     uint32_t vk = keysymToVK(sym);
-    uint32_t mods = statesToModifiers(states);
+    uint32_t mods = alignModifiersForKeysym(sym, states);
     if (vk == 0) {
         router_.noteKeyPassthrough(0, mods);
         return; // 未覆盖的键：交还宿主

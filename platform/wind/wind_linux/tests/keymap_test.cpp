@@ -101,6 +101,26 @@ void TestModifiers()
     CHECK(isHostShortcut(xstate::Super));
     CHECK(!isHostShortcut(xstate::Shift));
     CHECK(!isHostShortcut(xstate::CapsLock | xstate::NumLock));
+
+    CASE("非 US 布局可打印 ASCII 符号/数字对齐 KEYMOD_SHIFT；字母/空格/控制键/宿主快捷键原样保留");
+    // 德语 QWERTZ Shift+7 = '/' → 清掉 Shift，避免服务端解成 '?'
+    CHECK_EQ(alignModifiersForKeysym('/', xstate::Shift), 0u);
+    // 法语 AZERTY 单按 ':' → 补上 Shift；Shift+':' = '/' → 清掉 Shift；Shift+'&' = '1' → 清掉 Shift
+    CHECK_EQ(alignModifiersForKeysym(':', 0), uint32_t(KEYMOD_SHIFT));
+    CHECK_EQ(alignModifiersForKeysym('/', xstate::Shift), 0u);
+    CHECK_EQ(alignModifiersForKeysym('1', xstate::Shift), 0u);
+    // US Shift+'/' = '?' → 保留/置位 Shift
+    CHECK_EQ(alignModifiersForKeysym('?', xstate::Shift), uint32_t(KEYMOD_SHIFT));
+    CHECK_EQ(alignModifiersForKeysym('?', 0), uint32_t(KEYMOD_SHIFT));
+    // 字母、空格、Shift+Tab、宿主快捷键不改写 KEYMOD_SHIFT
+    CHECK_EQ(alignModifiersForKeysym('A', 0), 0u); // CapsLock 大写不注入 Shift
+    CHECK_EQ(alignModifiersForKeysym('A', xstate::Shift), uint32_t(KEYMOD_SHIFT));
+    CHECK_EQ(alignModifiersForKeysym(' ', xstate::Shift), uint32_t(KEYMOD_SHIFT));
+    CHECK_EQ(alignModifiersForKeysym(0xfe20, xstate::Shift), uint32_t(KEYMOD_SHIFT)); // ISO_Left_Tab
+    CHECK_EQ(alignModifiersForKeysym('/', xstate::Ctrl | xstate::Shift),
+             uint32_t(KEYMOD_CTRL | KEYMOD_SHIFT));
+    CHECK_EQ(alignModifiersForKeysym('1', xstate::Alt | xstate::Shift),
+             uint32_t(KEYMOD_ALT | KEYMOD_SHIFT));
 }
 
 void TestToggleTap()

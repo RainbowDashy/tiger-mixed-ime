@@ -60,6 +60,23 @@ private:
 class CKeyEventSink : public ITfKeyEventSink,
                       public ITfKeyTraceEventSink
 {
+    // 非递归读写锁 RAII 守卫（置顶声明以便类内内联方法可见），保护所有由异步读线程
+    // `OnSyncConfig` 写入、TSF UI 线程读取的容器与配置状态；严格作叶子锁使用。
+    struct ScopedSrwShared {
+        SRWLOCK& lock;
+        explicit ScopedSrwShared(SRWLOCK& l) : lock(l) { AcquireSRWLockShared(&lock); }
+        ~ScopedSrwShared() { ReleaseSRWLockShared(&lock); }
+        ScopedSrwShared(const ScopedSrwShared&) = delete;
+        ScopedSrwShared& operator=(const ScopedSrwShared&) = delete;
+    };
+    struct ScopedSrwExclusive {
+        SRWLOCK& lock;
+        explicit ScopedSrwExclusive(SRWLOCK& l) : lock(l) { AcquireSRWLockExclusive(&lock); }
+        ~ScopedSrwExclusive() { ReleaseSRWLockExclusive(&lock); }
+        ScopedSrwExclusive(const ScopedSrwExclusive&) = delete;
+        ScopedSrwExclusive& operator=(const ScopedSrwExclusive&) = delete;
+    };
+
 public:
     CKeyEventSink(CTextService* pTextService);
     ~CKeyEventSink();
@@ -118,9 +135,10 @@ public:
     // 判据必须留在 DLL 侧：吃键闸门在这里，只有协调器过期而这边照吃跳出键，就是「吃了再吐」，
     // 不补发 WM_KEYDOWN 的宿主（EverEdit 等）直接丢键。
     BOOL IsPairStateStale() const {
-        if (_pairStateTtlMs == 0 || _pairPendingDepth <= 0 || _pairLastActivityTick == 0)
+        const ULONGLONG ttlMs = _pairStateTtlMs.load(std::memory_order_relaxed);
+        if (ttlMs == 0 || _pairPendingDepth <= 0 || _pairLastActivityTick == 0)
             return FALSE;
-        return (GetTickCount64() - _pairLastActivityTick) >= _pairStateTtlMs;
+        return (GetTickCount64() - _pairLastActivityTick) >= ttlMs;
     }
 
     // Flush pending English pass-through stats before focus/mode teardown.
@@ -128,7 +146,10 @@ public:
 
     // Status queries
     BOOL IsStatsTrackingEnglish() const { return _statsEnabled && _statsTrackEnglish; }
-    BOOL IsEnglishAutoPairEnabled() const { return _englishPairEngine.IsEnabled(); }
+    BOOL IsEnglishAutoPairEnabled() const {
+        ScopedSrwShared guard(_syncConfigLock);
+        return _englishPairEngine.IsEnabled();
+    }
 
     // Handle config sync from the service (called from async reader thread)
     void OnSyncConfig(const std::string& key, const std::vector<uint8_t>& value);
@@ -268,6 +289,8 @@ private:
             _hotkeyModeSession = FALSE;
         }
     }
+    mutable SRWLOCK _syncConfigLock = SRWLOCK_INIT;
+
     // 配对跳出键（VK 码集合，由 core 经 CONFIG_KEY_JUMP_OUT_KEYS 推送）。英文模式配对直接
     // 据此跳出；中文模式仅用于「有待跳出配对」时放行 Enter 等被会话门控的键转发给协调器。
     std::set<UINT> _jumpOutKeys;
@@ -277,8 +300,24 @@ private:
     // 配对状态最后一次活动时刻（GetTickCount64，0=无）与时效阈值（毫秒，0=不过期）。
     // 阈值由协调器经 CONFIG_KEY_PAIR_STATE_TTL 推送，见 IsPairStateStale。
     ULONGLONG _pairLastActivityTick = 0;
-    ULONGLONG _pairStateTtlMs = 0;
-    bool _IsJumpOutKey(UINT vk) const { return _jumpOutKeys.count(vk) > 0; }
+    std::atomic<ULONGLONG> _pairStateTtlMs{0};
+    bool _IsJumpOutKey(UINT vk) const {
+        ScopedSrwShared guard(_syncConfigLock);
+        return _jumpOutKeys.count(vk) > 0;
+    }
+    bool _ShouldEatEnglishPair(wchar_t pairChar) const {
+        if (pairChar == 0)
+            return false;
+        ScopedSrwShared guard(_syncConfigLock);
+        return _englishPairEngine.ShouldEat(pairChar);
+    }
+    bool _IsEnglishPairBoundaryChar(wchar_t pairChar) const {
+        if (pairChar == 0)
+            return false;
+        ScopedSrwShared guard(_syncConfigLock);
+        return _englishPairEngine.IsEnabled()
+            && (_englishPairEngine.IsLeft(pairChar) || _englishPairEngine.IsRight(pairChar));
+    }
 
     // 软键盘布局之外的键：小键盘（docs/design/soft-keyboard.md §4.1，透传）。
     //
@@ -316,14 +355,19 @@ private:
     // 标点透传按它开例外，与「英文 + CapsLock」对齐。
     BOOL _IsEnglishHalfEatenPunctKey(WPARAM vk, uint32_t modifiers) const;
     // 「中文模式下该透传不吃」的标点集合（core 经 CONFIG_KEY_CN_PASSTHROUGH_PUNCT 推送）。
-    // 空集合（默认）= 全部按常规处理。
-    std::set<wchar_t> _cnPassthroughPunctChars;
+    // 预置 Tiger 空闲态不拦截的 11 个标点（与 `tiger-wind-service` `IDLE_PASSTHROUGH_PUNCT_CHARS` 同源），
+    // 确保异步推送管道握手完成前的冷启动首键也不会「吃了再吐」。
+    std::set<wchar_t> _cnPassthroughPunctChars{
+        L'#', L'%', L'&', L'*', L'+', L'-', L'=', L'@', L'{', L'|', L'}'
+    };
     // 同上，英文标点态那份（core 经 CONFIG_KEY_EN_PASSTHROUGH_PUNCT 推送）。
-    // 是上一份的超集：那个态不走中文标点表。按当下标点态二选一。
-    std::set<wchar_t> _enPassthroughPunctChars;
+    // 按当下标点态二选一；同样预置空闲透传默认集合避免冷启动竞态。
+    std::set<wchar_t> _enPassthroughPunctChars{
+        L'#', L'%', L'&', L'*', L'+', L'-', L'=', L'@', L'{', L'|', L'}'
+    };
     // 自定义标点「空格」行配了值的列（位掩码，core 经 CONFIG_KEY_SPACE_CUSTOM_COLS 推送）。
     // 0（默认）= 中文模式空缓冲只在全角态吃空格。判据见 SpaceKeyPolicy.h。
-    uint8_t _spaceCustomCols = 0;
+    std::atomic<uint8_t> _spaceCustomCols{0};
     // 该键在中文输入模式下是否该透传（不吃），按当下标点态在两份集合间二选一。
     // 仅答「配置上该不该」，调用方须自行叠上 `!hasInputSession`（组码中按标点是顶码）与
     // `!IsFullWidth()`（全角下 `#` 要出 `＃`）两道动态闸门。
