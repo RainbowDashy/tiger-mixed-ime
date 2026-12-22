@@ -114,7 +114,7 @@ group = "程序库"
 name = "FUTO swipe-library（ExecuTorch JNI 运行时）"
 usage = "英文滑行神经网络推理与 CTC 束搜索解码库（libswipe_jni.so、SwipeDecoder.kt、ITrie C ABI）"
 license = "GPL-3.0"
-url = "https://gitlab.futo.org/keyboard/swipe-library"
+url = "https://code.futo.org/keyboard/swipe-library"
 
 [[notice]]
 group = "程序库"

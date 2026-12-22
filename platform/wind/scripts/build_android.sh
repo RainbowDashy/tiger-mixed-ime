@@ -13,7 +13,7 @@ set -euo pipefail
 #   TIGER_ANDROID_NDK_ONLY    Set to 1 to build/bindgen/strip native .so libs and exit early
 #   TIGER_ANDROID_SKIP_BINDGEN Set to 1 to reuse existing Kotlin UniFFI bindings
 #   TIGER_ANDROID_SKIP_SWIPE  Set to 1 to omit FUTO Swipe native libs and models
-#   TIGER_FUTO_SWIPE_AAR_URL  Optional override URL for futo-swipe-release.aar
+#   TIGER_FUTO_SWIPE_AAR_URL  Optional override URL for swipe-library AAR
 #   TIGER_FUTO_SWIPE_HF_URL   Optional override base URL for FUTO Swipe HuggingFace models
 #   TIGER_FUTO_SWIPE_VOCAB_URL Optional override URL for vocab_en.txt.gz
 #   TIGER_FUTO_SWIPE_SKIP_SHA256 Set to 1 to bypass pinned SHA-256 checks for local custom FUTO assets
@@ -33,8 +33,9 @@ KOTLIN_OUT_DIR="$ANDROID_DIR/app/src/main/java"
 SWIPE_CPP_DIR="$ANDROID_DIR/app/src/main/cpp"
 SWIPE_ASSETS_DIR="$ENGINE_ASSETS_DIR/futo-swipe"
 
-FUTO_SWIPE_AAR_URL="${TIGER_FUTO_SWIPE_AAR_URL:-https://gitlab.futo.org/keyboard/android-libs/-/raw/master/futo-swipe-release.aar}"
-FUTO_SWIPE_AAR_SHA256="acf4729f0c795be0859c637e6dc3685e5fe4cacd14f9966375e5cdfab97ea088"
+FUTO_SWIPE_AAR_NAME="swipe-library-0.5.2.aar"
+FUTO_SWIPE_AAR_URL="${TIGER_FUTO_SWIPE_AAR_URL:-https://code.futo.org/api/packages/keyboard/maven/org/futo/ml/swipe-library/0.5.2/swipe-library-0.5.2.aar}"
+FUTO_SWIPE_AAR_SHA256="59e3db55ad77d705da5a39bcbd4700f914030653cdcb00db165aef14ca876976"
 FUTO_SWIPE_HF_URL="${TIGER_FUTO_SWIPE_HF_URL:-https://huggingface.co/futo-org/futo-swipe/resolve/main}"
 FUTO_SWIPE_VOCAB_URL="${TIGER_FUTO_SWIPE_VOCAB_URL:-https://huggingface.co/spaces/futo-org/futo-swipe-client-side/resolve/main/vocab_en.txt.gz}"
 FUTO_SWIPE_VOCAB_GZ_SHA256="d34ca3c06998f3d449a293632f7f8207406e00b86877a15b093f9911fd251636"
@@ -322,8 +323,8 @@ build_swipe_native_libs() {
   fi
 
   if [ "$need_aar" -eq 1 ]; then
-    local aar_path="$SWIPE_CACHE_DIR/futo-swipe-release.aar"
-    resolve_or_download_verified "futo-swipe-release.aar" "$FUTO_SWIPE_AAR_URL" "$FUTO_SWIPE_AAR_SHA256" "$aar_path"
+    local aar_path="$SWIPE_CACHE_DIR/$FUTO_SWIPE_AAR_NAME"
+    resolve_or_download_verified "$FUTO_SWIPE_AAR_NAME" "$FUTO_SWIPE_AAR_URL" "$FUTO_SWIPE_AAR_SHA256" "$aar_path"
     python3 - "$aar_path" "$JNI_LIBS_DIR" "$ABIS" <<'PY'
 import os, sys, zipfile
 aar_path, jni_dir, abis_csv = sys.argv[1], sys.argv[2], sys.argv[3]

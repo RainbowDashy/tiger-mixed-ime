@@ -1,7 +1,7 @@
 /**
  * Interface that allows the FUTO Swipe decoder to traverse an abstract trie.
  *
- * Exact C ABI definition from https://gitlab.futo.org/keyboard/swipe-library
+ * Exact C ABI definition from https://code.futo.org/keyboard/swipe-library
  * (include/swipe_decoder/itrie.h), licensed under GNU GPL v3.
  */
 
