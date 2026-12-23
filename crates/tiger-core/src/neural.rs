@@ -36,11 +36,11 @@ const ASYNC_SLAB_SPLIT_MIN_DELTA: usize = 24;
 const ASYNC_SLAB0_MIN: usize = 16;
 const ASYNC_SLAB0_MAX: usize = 28;
 #[cfg(not(target_arch = "wasm32"))]
-const TEAM_MATMUL_MIN_WORK: usize = 32_768;
+const TEAM_MATMUL_MIN_WORK_GROUPS: usize = 16_384;
 #[cfg(not(target_arch = "wasm32"))]
-const TEAM_EXACT_Z_MIN_SCORED: usize = 8;
+const TEAM_EXACT_Z_MIN_SCORED: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
-const TEAM_SPIN_BUDGET: Duration = Duration::from_micros(150);
+const TEAM_SPIN_BUDGET: Duration = Duration::from_micros(300);
 static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PAD_ID: u16 = 0;
@@ -389,23 +389,66 @@ pub fn fwht128_in_place(slice: &mut [f32]) {
     debug_assert!(slice.len().is_multiple_of(128));
     const INV_SQRT_128: f32 = std::f32::consts::FRAC_1_SQRT_2 * 0.125;
     for block in slice.as_chunks_mut::<128>().0 {
-        let mut h = 1usize;
-        while h < 128 {
-            let step = h * 2;
-            let mut i = 0usize;
-            while i < 128 {
-                let (lo, hi) = block[i..i + step].split_at_mut(h);
-                for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let (a, b) = (*u, *v);
-                    *u = a + b;
-                    *v = a - b;
-                }
-                i += step;
-            }
-            h = step;
+        // Fused stages h = 1, 2, 4 in registers (1 load + 1 store per 8 floats).
+        for x in block.as_chunks_mut::<8>().0 {
+            let a0 = x[0] + x[1];
+            let a1 = x[0] - x[1];
+            let a2 = x[2] + x[3];
+            let a3 = x[2] - x[3];
+            let a4 = x[4] + x[5];
+            let a5 = x[4] - x[5];
+            let a6 = x[6] + x[7];
+            let a7 = x[6] - x[7];
+
+            let b0 = a0 + a2;
+            let b1 = a1 + a3;
+            let b2 = a0 - a2;
+            let b3 = a1 - a3;
+            let b4 = a4 + a6;
+            let b5 = a5 + a7;
+            let b6 = a4 - a6;
+            let b7 = a5 - a7;
+
+            x[0] = b0 + b4;
+            x[1] = b1 + b5;
+            x[2] = b2 + b6;
+            x[3] = b3 + b7;
+            x[4] = b0 - b4;
+            x[5] = b1 - b5;
+            x[6] = b2 - b6;
+            x[7] = b3 - b7;
         }
-        for v in block.iter_mut() {
-            *v *= INV_SQRT_128;
+        // Stages h = 8, 16, 32.
+        for chunk in block.as_chunks_mut::<16>().0 {
+            let (lo, hi) = chunk.split_at_mut(8);
+            for i in 0..8 {
+                let (a, b) = (lo[i], hi[i]);
+                lo[i] = a + b;
+                hi[i] = a - b;
+            }
+        }
+        for chunk in block.as_chunks_mut::<32>().0 {
+            let (lo, hi) = chunk.split_at_mut(16);
+            for i in 0..16 {
+                let (a, b) = (lo[i], hi[i]);
+                lo[i] = a + b;
+                hi[i] = a - b;
+            }
+        }
+        for chunk in block.as_chunks_mut::<64>().0 {
+            let (lo, hi) = chunk.split_at_mut(32);
+            for i in 0..32 {
+                let (a, b) = (lo[i], hi[i]);
+                lo[i] = a + b;
+                hi[i] = a - b;
+            }
+        }
+        // Stage h = 64 fused with 1 / sqrt(128) normalization.
+        let (lo, hi) = block.split_at_mut(64);
+        for i in 0..64 {
+            let (a, b) = (lo[i], hi[i]);
+            lo[i] = (a + b) * INV_SQRT_128;
+            hi[i] = (a - b) * INV_SQRT_128;
         }
     }
 }
@@ -487,6 +530,118 @@ impl NeuralKvTrie {
     }
 }
 
+/// Auto-vectorizable per-128-group `i8` (`[-127, 127]`) quantization using exact ties-away-from-zero
+/// `.round()` followed by IEEE-754 magic-addition (`3 * 2^22`) so LLVM avoids saturating
+/// `fptosi.sat` lane scalarization while staying 0-ULP bit-exact with scalar quantization.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline(always)]
+fn quantize_group_128_i8(xg: &[f32; 128], dst: &mut [i8; 128]) -> Option<(f32, f32)> {
+    const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000); low 8 bits hold signed i8
+    let mut max_v = [0.0f32; 8];
+    for chunk in xg.as_chunks::<8>().0 {
+        for j in 0..8 {
+            let a = chunk[j].abs();
+            if a > max_v[j] {
+                max_v[j] = a;
+            }
+        }
+    }
+    let mut max_abs = 0.0f32;
+    for &m in &max_v {
+        if m > max_abs {
+            max_abs = m;
+        }
+    }
+    let mut sum = 0.0f32;
+    for &v in xg {
+        sum += v;
+    }
+    if !max_abs.is_finite() || !sum.is_finite() {
+        return None;
+    }
+    let (scale, inv) = {
+        let s = max_abs / 127.0;
+        let r = s.recip();
+        if s > 0.0 && r.is_finite() {
+            (s, r)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    if inv == 0.0 {
+        dst.fill(0);
+        return Some((0.0, sum));
+    }
+    for i in 0..128 {
+        let r = (xg[i] * inv).round();
+        let rc = if r > 127.0 {
+            127.0
+        } else if r < -127.0 {
+            -127.0
+        } else {
+            r
+        };
+        dst[i] = (rc + MAGIC).to_bits() as i8;
+    }
+    Some((scale, sum))
+}
+
+/// Auto-vectorizable per-128-group `i16` (`[-16383, 16383]`) quantization using exact ties-away-from-zero
+/// `.round()` followed by IEEE-754 magic-addition (`3 * 2^22`) so LLVM emits pure vector
+/// `vaddps` + `vpmovdw` with zero saturating `vcvttss2si` scalarization and 0-ULP bit-exact parity.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn quantize_group_128_i16(xg: &[f32; 128], dst: &mut [i16; 128]) -> Option<(f32, f32)> {
+    const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000); low 16 bits hold signed i16
+    let mut max_v = [0.0f32; 8];
+    for chunk in xg.as_chunks::<8>().0 {
+        for j in 0..8 {
+            let a = chunk[j].abs();
+            if a > max_v[j] {
+                max_v[j] = a;
+            }
+        }
+    }
+    let mut max_abs = 0.0f32;
+    for &m in &max_v {
+        if m > max_abs {
+            max_abs = m;
+        }
+    }
+    let mut sum = 0.0f32;
+    for &v in xg {
+        sum += v;
+    }
+    if !max_abs.is_finite() || !sum.is_finite() {
+        return None;
+    }
+    let (scale, inv) = {
+        let s = max_abs / 16383.0;
+        let r = s.recip();
+        if s > 0.0 && r.is_finite() {
+            (s, r)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    if inv == 0.0 {
+        dst.fill(0);
+        return Some((0.0, sum));
+    }
+    for i in 0..128 {
+        let r = (xg[i] * inv).round();
+        let rc = if r > 16383.0 {
+            16383.0
+        } else if r < -16383.0 {
+            -16383.0
+        } else {
+            r
+        };
+        dst[i] = (rc + MAGIC).to_bits() as i16;
+    }
+    Some((scale, sum))
+}
+
 #[derive(Debug, Clone, Default)]
 struct QuantizedActivations {
     values: Vec<i16>, values_i8: Vec<i8>, scales: Vec<f32>, sums: Vec<f32>,
@@ -545,27 +700,15 @@ impl QuantizedActivations {
         grow(&mut self.values_i8, m * cols, 0);
         grow(&mut self.scales, m * groups, 0.0);
         grow(&mut self.sums, m * groups, 0.0);
+        let dst_groups = self.values_i8[..m * cols].as_chunks_mut::<128>().0;
         for mi in 0..m {
             if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            let x = row(mi);
-            for g in 0..groups {
-                let xg = &x[g * 128..(g + 1) * 128];
-                let (mut max_abs, mut sum) = (0.0f32, 0.0f32);
-                for &v in xg {
-                    if !v.is_finite() { return None; }
-                    max_abs = max_abs.max(v.abs());
-                    sum += v;
-                }
-                if !max_abs.is_finite() || !sum.is_finite() { return None; }
-                let scale = max_abs / 127.0;
+            let x_groups = row(mi)[..cols].as_chunks::<128>().0;
+            for (g, xg) in x_groups.iter().enumerate() {
                 let idx = g * m + mi;
+                let (scale, sum) = quantize_group_128_i8(xg, &mut dst_groups[idx])?;
                 self.scales[idx] = scale;
                 self.sums[idx] = sum;
-                let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
-                let dst = &mut self.values_i8[idx * 128..(idx + 1) * 128];
-                for (d, &v) in dst.iter_mut().zip(xg.iter()) {
-                    *d = (v * inv).round().clamp(-127.0, 127.0) as i8;
-                }
             }
         }
         Some(())
@@ -582,27 +725,15 @@ impl QuantizedActivations {
         grow(&mut self.values, m * cols, 0);
         grow(&mut self.scales, m * groups, 0.0);
         grow(&mut self.sums, m * groups, 0.0);
+        let dst_groups = self.values[..m * cols].as_chunks_mut::<128>().0;
         for mi in 0..m {
             if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            let x = row(mi);
-            for g in 0..groups {
-                let xg = &x[g * 128..(g + 1) * 128];
-                let (mut max_abs, mut sum) = (0.0f32, 0.0f32);
-                for &v in xg {
-                    if !v.is_finite() { return None; }
-                    max_abs = max_abs.max(v.abs());
-                    sum += v;
-                }
-                if !max_abs.is_finite() || !sum.is_finite() { return None; }
-                let scale = max_abs / 16383.0;
+            let x_groups = row(mi)[..cols].as_chunks::<128>().0;
+            for (g, xg) in x_groups.iter().enumerate() {
                 let idx = g * m + mi;
+                let (scale, sum) = quantize_group_128_i16(xg, &mut dst_groups[idx])?;
                 self.scales[idx] = scale;
                 self.sums[idx] = sum;
-                let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
-                let dst = &mut self.values[idx * 128..(idx + 1) * 128];
-                for (d, &v) in dst.iter_mut().zip(xg.iter()) {
-                    *d = (v * inv).round().clamp(-16383.0, 16383.0) as i16;
-                }
             }
         }
         Some(())
@@ -656,6 +787,8 @@ fn unpack_tile4x128_i8(tile: &[u8; TILE_4X128_BYTES]) -> [[i8; 128]; 4] {
 }
 
 /// Unpack a `272 B` `Tile4x128` into 4 L1-resident `[i16; 128]` rows for `x86_64` `vpmaddwd`.
+/// Widens `u8 -> i16` before shifting so LLVM emits native `vpmovzxbw` + `vpsllw` + `vpsraw`
+/// instead of emulating signed byte arithmetic right shifts.
 #[cfg(any(target_arch = "x86_64", test))]
 #[inline(always)]
 fn unpack_tile4x128_i16(tile: &[u8; TILE_4X128_BYTES]) -> [[i16; 128]; 4] {
@@ -664,9 +797,9 @@ fn unpack_tile4x128_i16(tile: &[u8; TILE_4X128_BYTES]) -> [[i16; 128]; 4] {
         let src = &tile[16 + r * 64..16 + (r + 1) * 64];
         let (lo, hi) = wr.split_at_mut(64);
         for p in 0..64 {
-            let b = src[p];
-            lo[p] = i16::from(((b << 4) as i8) >> 4);
-            hi[p] = i16::from((b as i8) >> 4);
+            let b = i16::from(src[p]);
+            lo[p] = (b << 12) >> 12;
+            hi[p] = (b << 8) >> 12;
         }
     }
     w
@@ -762,9 +895,38 @@ fn dot_i16_128_4x2_pairwise(
     out
 }
 
-/// Safe-Rust flat `4 rows x 2 cols` (`i8 x i8 -> i32`) microkernel for `wasm32` (`+simd128`).
-/// Flat `0..128` iteration emits zero-shuffle `i16x8.extend_*` + `i32x4.extmul_*` + `i32x4.add`.
-#[cfg(any(target_arch = "wasm32", test))]
+/// Safe-Rust `4 rows x 1 col` pairwise (`i16 x i16 -> i32`) tail microkernel for `x86_64`.
+/// Fixed 16-element chunks with `8` pairwise lanes emit 70-96 insns, zero `%rsp`, and zero `pinsr/extr`
+/// on both AVX-512 VNNI and AVX2 (`x86-64-v3`).
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+#[allow(clippy::needless_range_loop)]
+fn dot_i16_128_4x1_pairwise(w: &[[i16; 128]; 4], x0: &[i16; 128]) -> [i32; 4] {
+    let mut acc = [[0i32; 8]; 4];
+    for blk in 0..8 {
+        let base = blk * 16;
+        let xb: &[i16; 16] = x0[base..base + 16].try_into().unwrap();
+        for r in 0..4 {
+            let wb: &[i16; 16] = w[r][base..base + 16].try_into().unwrap();
+            for l in 0..8 {
+                let (j0, j1) = (2 * l, 2 * l + 1);
+                acc[r][l] = acc[r][l].wrapping_add(
+                    i32::from(wb[j0]) * i32::from(xb[j0]) + i32::from(wb[j1]) * i32::from(xb[j1]),
+                );
+            }
+        }
+    }
+    let mut out = [0i32; 4];
+    for r in 0..4 {
+        let a = acc[r];
+        out[r] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+    }
+    out
+}
+
+/// Safe-Rust flat `4 rows x 2 cols` (`i8 x i8 -> i32`) microkernel for `wasm32` (`+simd128`) and `aarch64` tails.
+/// Flat `0..128` iteration emits zero-shuffle `i16x8.extend_*` + `i32x4.extmul_*` + `i32x4.add` / `sdot.4s`.
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(never)]
 fn dot_i8_128_4x2_flat(
     w: &[[i8; 128]; 4], x0: &[i8; 128], x1: &[i8; 128],
@@ -792,6 +954,7 @@ fn tile4x128_eval_block_i8_4x4(
 ) {
     let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
     for (g, tile) in rb_tiles.iter().enumerate() {
+        let is_first = g == 0;
         let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
         let w = unpack_tile4x128_i8(tile);
         let g_off = g * m_nodes + m_base;
@@ -804,19 +967,143 @@ fn tile4x128_eval_block_i8_4x4(
             for r in 0..4 {
                 let (s, zb) = (ws[r], wzb[r]);
                 for k in 0..4 {
-                    sums[r][c + k] += fma_f32(dots[r][k] as f32, s * xsg[c + k], zb * xmg[c + k]);
+                    let term = fma_f32(dots[r][k] as f32, s * xsg[c + k], zb * xmg[c + k]);
+                    if is_first { sums[r][c + k] = term; } else { sums[r][c + k] += term; }
                 }
             }
             c += 4;
         }
-        while c < m_len {
+        if c + 2 <= m_len {
+            let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
+            for r in 0..4 {
+                let (s, zb) = (ws[r], wzb[r]);
+                let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
+                let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
+                if is_first {
+                    sums[r][c] = t0;
+                    sums[r][c + 1] = t1;
+                } else {
+                    sums[r][c] += t0;
+                    sums[r][c + 1] += t1;
+                }
+            }
+            c += 2;
+        }
+        if c < m_len {
             let dots = dot_i8_128_4x1(&w, &xg[c]);
             let (xs, xsum) = (xsg[c], xmg[c]);
             for r in 0..4 {
-                sums[r][c] += fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+                let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+                if is_first { sums[r][c] = term; } else { sums[r][c] += term; }
             }
-            c += 1;
         }
+    }
+}
+
+/// Register-only fused `4 rows x 1 col` nibble-unpack + pairwise dot (`Tile4x128`, `x86_64`).
+/// Unpacks each 16-byte chunk in registers and mirrors `dot_i16_128_4x2_pairwise` so LLVM emits
+/// direct `vpdpwssd` / `vpmaddwd` with zero 1 KiB `w_buf` stack roundtrip and zero spills.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+#[allow(clippy::needless_range_loop)]
+fn dot_tile4x128_i16_4x1(tile: &[u8; TILE_4X128_BYTES], x0: &[i16; 128]) -> [i32; 4] {
+    let mut acc = [[0i32; 8]; 4];
+    for blk in 0..4 {
+        let base = blk * 16;
+        let xl: &[i16; 16] = x0[base..base + 16].try_into().unwrap();
+        let xh: &[i16; 16] = x0[64 + base..80 + base].try_into().unwrap();
+        let mut wl = [[0i16; 16]; 4];
+        let mut wh = [[0i16; 16]; 4];
+        for r in 0..4 {
+            let src: &[u8; 16] = tile[16 + r * 64 + base..32 + r * 64 + base].try_into().unwrap();
+            for p in 0..16 {
+                let b = i16::from(src[p]);
+                wl[r][p] = (b << 12) >> 12;
+                wh[r][p] = (b << 8) >> 12;
+            }
+        }
+        for l in 0..8 {
+            let (j0, j1) = (2 * l, 2 * l + 1);
+            let (ul0, ul1) = (i32::from(xl[j0]), i32::from(xl[j1]));
+            let (uh0, uh1) = (i32::from(xh[j0]), i32::from(xh[j1]));
+            let pl0 = i32::from(wl[0][j0]) * ul0 + i32::from(wl[0][j1]) * ul1;
+            let ph0 = i32::from(wh[0][j0]) * uh0 + i32::from(wh[0][j1]) * uh1;
+            let pl1 = i32::from(wl[1][j0]) * ul0 + i32::from(wl[1][j1]) * ul1;
+            let ph1 = i32::from(wh[1][j0]) * uh0 + i32::from(wh[1][j1]) * uh1;
+            let pl2 = i32::from(wl[2][j0]) * ul0 + i32::from(wl[2][j1]) * ul1;
+            let ph2 = i32::from(wh[2][j0]) * uh0 + i32::from(wh[2][j1]) * uh1;
+            let pl3 = i32::from(wl[3][j0]) * ul0 + i32::from(wl[3][j1]) * ul1;
+            let ph3 = i32::from(wh[3][j0]) * uh0 + i32::from(wh[3][j1]) * uh1;
+            acc[0][l] = acc[0][l].wrapping_add(pl0).wrapping_add(ph0);
+            acc[1][l] = acc[1][l].wrapping_add(pl1).wrapping_add(ph1);
+            acc[2][l] = acc[2][l].wrapping_add(pl2).wrapping_add(ph2);
+            acc[3][l] = acc[3][l].wrapping_add(pl3).wrapping_add(ph3);
+        }
+    }
+    let mut out = [0i32; 4];
+    for r in 0..4 {
+        let a = acc[r];
+        out[r] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+    }
+    out
+}
+
+/// Register-accumulated `m_len == 1` `Tile4x128` evaluator for `x86_64`.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+fn tile4x128_eval_block_i16_m1(
+    rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
+    m_nodes: usize, m_base: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
+    let mut s = [0.0f32; 4];
+    for (g, tile) in rb_tiles.iter().enumerate() {
+        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+        let idx = g * m_nodes + m_base;
+        let (xs, xm) = (quant.scales[idx], quant.sums[idx]);
+        let dots = dot_tile4x128_i16_4x1(tile, &x_groups[idx]);
+        for r in 0..4 {
+            let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xm);
+            if g == 0 { s[r] = term; } else { s[r] += term; }
+        }
+    }
+    for r in 0..4 {
+        sums[r][0] = s[r];
+    }
+}
+
+/// Register-accumulated `m_len == 2` `Tile4x128` evaluator for `x86_64` using the zero-spill
+/// `dot_i16_128_4x2_pairwise` kernel (`vpdpwssd %zmm` / `vpmaddwd %ymm`) while keeping `s` in registers.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+fn tile4x128_eval_block_i16_m2(
+    rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
+    m_nodes: usize, m_base: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
+    let mut s = [[0.0f32; 2]; 4];
+    for (g, tile) in rb_tiles.iter().enumerate() {
+        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+        let w = unpack_tile4x128_i16(tile);
+        let idx = g * m_nodes + m_base;
+        let (xs0, xs1) = (quant.scales[idx], quant.scales[idx + 1]);
+        let (xm0, xm1) = (quant.sums[idx], quant.sums[idx + 1]);
+        let dots = dot_i16_128_4x2_pairwise(&w, &x_groups[idx], &x_groups[idx + 1]);
+        for r in 0..4 {
+            let t0 = fma_f32(dots[r][0] as f32, ws[r] * xs0, wzb[r] * xm0);
+            let t1 = fma_f32(dots[r][1] as f32, ws[r] * xs1, wzb[r] * xm1);
+            if g == 0 {
+                s[r][0] = t0;
+                s[r][1] = t1;
+            } else {
+                s[r][0] += t0;
+                s[r][1] += t1;
+            }
+        }
+    }
+    for r in 0..4 {
+        sums[r][0] = s[r][0];
+        sums[r][1] = s[r][1];
     }
 }
 
@@ -831,28 +1118,50 @@ fn tile4x128_eval_group_i16_4x2(
     xsg: &[f32],
     xmg: &[f32],
     m_len: usize,
+    is_first: bool,
     sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
     let m_len = m_len.min(xg.len()).min(xsg.len()).min(xmg.len()).min(TILE_M_BLK);
     let (xg_pairs, xg_rem) = xg[..m_len].as_chunks::<2>();
     let (xs_pairs, xs_rem) = xsg[..m_len].as_chunks::<2>();
     let (xm_pairs, xm_rem) = xmg[..m_len].as_chunks::<2>();
-    for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
-        let c = idx * 2;
-        let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
-        let (xs0, xs1) = (xsp[0], xsp[1]);
-        let (xm0, xm1) = (xmp[0], xmp[1]);
-        for r in 0..4 {
-            let (s, zb) = (ws[r], wzb[r]);
-            sums[r][c] += fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
-            sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
+    if is_first {
+        for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
+            let c = idx * 2;
+            let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
+            let (xs0, xs1) = (xsp[0], xsp[1]);
+            let (xm0, xm1) = (xmp[0], xmp[1]);
+            for r in 0..4 {
+                let (s, zb) = (ws[r], wzb[r]);
+                sums[r][c] = fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
+                sums[r][c + 1] = fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
+            }
         }
-    }
-    if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
-        let c = xg_pairs.len() * 2;
-        let dots = dot_i16_128_4x2_pairwise(w, x0, x0);
-        for r in 0..4 {
-            sums[r][c] += fma_f32(dots[r][0] as f32, ws[r] * xs, wzb[r] * xsum);
+        if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
+            let c = xg_pairs.len() * 2;
+            let dots = dot_i16_128_4x1_pairwise(w, x0);
+            for r in 0..4 {
+                sums[r][c] = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+            }
+        }
+    } else {
+        for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
+            let c = idx * 2;
+            let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
+            let (xs0, xs1) = (xsp[0], xsp[1]);
+            let (xm0, xm1) = (xmp[0], xmp[1]);
+            for r in 0..4 {
+                let (s, zb) = (ws[r], wzb[r]);
+                sums[r][c] += fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
+                sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
+            }
+        }
+        if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
+            let c = xg_pairs.len() * 2;
+            let dots = dot_i16_128_4x1_pairwise(w, x0);
+            for r in 0..4 {
+                sums[r][c] += fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+            }
         }
     }
 }
@@ -862,6 +1171,14 @@ fn tile4x128_eval_block_i16_4x2(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
+    if m_len == 1 {
+        tile4x128_eval_block_i16_m1(rb_tiles, quant, m_nodes, m_base, sums);
+        return;
+    }
+    if m_len == 2 {
+        tile4x128_eval_block_i16_m2(rb_tiles, quant, m_nodes, m_base, sums);
+        return;
+    }
     let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
     for (g, tile) in rb_tiles.iter().enumerate() {
         let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
@@ -870,7 +1187,7 @@ fn tile4x128_eval_block_i16_4x2(
         let xg = &x_groups[g_off..g_off + m_len];
         let xsg = &quant.scales[g_off..g_off + m_len];
         let xmg = &quant.sums[g_off..g_off + m_len];
-        tile4x128_eval_group_i16_4x2(&w, &ws, &wzb, xg, xsg, xmg, m_len, sums);
+        tile4x128_eval_group_i16_4x2(&w, &ws, &wzb, xg, xsg, xmg, m_len, g == 0, sums);
     }
 }
 
@@ -881,6 +1198,7 @@ fn tile4x128_eval_block_i8_4x2(
 ) {
     let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
     for (g, tile) in rb_tiles.iter().enumerate() {
+        let is_first = g == 0;
         let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
         let w = unpack_tile4x128_i8(tile);
         let g_off = g * m_nodes + m_base;
@@ -892,8 +1210,15 @@ fn tile4x128_eval_block_i8_4x2(
             let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
             for r in 0..4 {
                 let (s, zb) = (ws[r], wzb[r]);
-                sums[r][c] += fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
-                sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
+                let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
+                let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
+                if is_first {
+                    sums[r][c] = t0;
+                    sums[r][c + 1] = t1;
+                } else {
+                    sums[r][c] += t0;
+                    sums[r][c + 1] += t1;
+                }
             }
             c += 2;
         }
@@ -901,7 +1226,8 @@ fn tile4x128_eval_block_i8_4x2(
             let dots = dot_i8_128_4x1(&w, &xg[c]);
             let (xs, xsum) = (xsg[c], xmg[c]);
             for r in 0..4 {
-                sums[r][c] += fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+                let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+                if is_first { sums[r][c] = term; } else { sums[r][c] += term; }
             }
         }
     }
@@ -937,6 +1263,9 @@ fn tile4x128_matmul_rb_range(
 ) -> Option<()> {
     let tiles = data[q.w_off..q.w_off + q.w_len].as_chunks::<TILE_4X128_BYTES>().0;
     let (rows, groups) = (q.rows, q.groups_per_row);
+    // Hoisted outside `rb` loop: `tile4x128_eval_block_arch` overwrites `[0..m_len]` on `g == 0`,
+    // eliminating the 2 KiB per-row-block `memset`.
+    let mut sums = [[0.0f32; TILE_M_BLK]; 4];
     for rb in rb_start..rb_end {
         if is_cancelled(rb) { return None; }
         let r_base = rb * 4;
@@ -946,7 +1275,6 @@ fn tile4x128_matmul_rb_range(
         let mut m_base = 0usize;
         while m_base < m_nodes {
             let m_len = (m_nodes - m_base).min(TILE_M_BLK);
-            let mut sums = [[0.0f32; TILE_M_BLK]; 4];
             tile4x128_eval_block_arch(rb_tiles, quant, m_nodes, m_base, m_len, &mut sums);
             if valid_rows == 4 {
                 store_4rows_slice(
@@ -990,6 +1318,7 @@ fn tile4x128_exact_log_z_rb_range(
 ) -> Option<()> {
     let tiles = data[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
     let (vocab_size, groups) = (qt.rows, qt.groups_per_row);
+    let mut sums = [[0.0f32; TILE_M_BLK]; 4];
     for rb in rb_start..rb_end {
         if is_cancelled(rb) { return None; }
         let r_base = rb * 4;
@@ -998,7 +1327,6 @@ fn tile4x128_exact_log_z_rb_range(
         let mut m_base = 0usize;
         while m_base < m_scored {
             let m_len = (m_scored - m_base).min(TILE_M_BLK);
-            let mut sums = [[0.0f32; TILE_M_BLK]; 4];
             tile4x128_eval_block_arch(rb_tiles, quant, m_scored, m_base, m_len, &mut sums);
             if valid_rows == 4 {
                 update_online_lse_4_slice(
@@ -1568,13 +1896,43 @@ fn q8_matmul_i32_tiled(
     Some(())
 }
 
+#[derive(Debug, Clone, Default)]
+struct BpeScratch {
+    next: Vec<usize>,
+    prev: Vec<usize>,
+    heap: BinaryHeap<Reverse<(u32, usize, usize, u16, u16, u16)>>,
+}
+
+impl BpeScratch {
+    fn trim(&mut self, max_cap: usize) {
+        self.next.clear();
+        if self.next.capacity() > max_cap {
+            self.next = Vec::new();
+        }
+        self.prev.clear();
+        if self.prev.capacity() > max_cap {
+            self.prev = Vec::new();
+        }
+        self.heap.clear();
+        if self.heap.capacity() > max_cap * 2 {
+            self.heap = BinaryHeap::new();
+        }
+    }
+}
+
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
 #[derive(Debug, Clone, Default)]
 pub struct NeuralScratch {
     scores: Vec<f32>, hist_tokens: Vec<u16>, base_ctx: Vec<u16>, cand_tokens_tmp: Vec<u16>,
-    norm_buf: String, tree_tokens: Vec<u16>, tree_pos: Vec<usize>, tree_parent: Vec<usize>,
+    norm_buf: String, bpe_scratch: BpeScratch,
+    prep_tokens: Vec<u16>, prep_off: Vec<usize>, prep_len: Vec<usize>, prep_ctx_len: Vec<usize>,
+    cand_order: Vec<usize>,
+    tree_tokens: Vec<u16>, tree_pos: Vec<usize>, tree_parent: Vec<usize>,
     tree_first_child: Vec<usize>, tree_next_sibling: Vec<usize>,
     seq_node_offsets: Vec<(usize, usize)>, seq_node_ids: Vec<usize>,
+    match_order: Vec<usize>, match_remap: Vec<usize>,
+    tmp_tree_tokens: Vec<u16>, tmp_tree_pos: Vec<usize>, tmp_tree_parent: Vec<usize>,
+    tmp_tree_slots: Vec<Option<usize>>,
     tree_x: Vec<f32>, tree_h: Vec<f32>, tree_k: Vec<f32>, tree_v: Vec<f32>,
     work_a: Vec<f32>, work_b: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
     x_pack_16: Vec<[f32; 16]>, x_pack_8: Vec<[f32; 8]>, x_pack_4: Vec<[f32; 4]>, w_f32_buf: Vec<f32>,
@@ -1720,23 +2078,46 @@ impl NeuralScratch {
                 self.kv_trie.nodes[slot].used = self.kv_trie.tick;
             }
         }
-        let mut order: Vec<usize> = (0..n).filter(|&i| self.tree_slots[i].is_some()).collect();
-        let reused = order.len();
-        order.extend((0..n).filter(|&i| self.tree_slots[i].is_none()));
-        let mut remap = vec![0; n];
-        for (new, &old) in order.iter().enumerate() { remap[old] = new; }
-        let tokens: Vec<_> = order.iter().map(|&i| self.tree_tokens[i]).collect();
-        let positions: Vec<_> = order.iter().map(|&i| self.tree_pos[i]).collect();
-        let parents: Vec<_> = order.iter().map(|&i| {
-            let p = self.tree_parent[i];
-            if p == usize::MAX { p } else { remap[p] }
-        }).collect();
-        let slots: Vec<_> = order.iter().map(|&i| self.tree_slots[i]).collect();
-        self.tree_tokens = tokens;
-        self.tree_pos = positions;
-        self.tree_parent = parents;
-        self.tree_slots = slots;
-        for nid in &mut self.seq_node_ids { *nid = remap[*nid]; }
+        self.match_order.clear();
+        self.match_order.reserve(n.saturating_sub(self.match_order.capacity()));
+        for i in 0..n {
+            if self.tree_slots[i].is_some() {
+                self.match_order.push(i);
+            }
+        }
+        let reused = self.match_order.len();
+        for i in 0..n {
+            if self.tree_slots[i].is_none() {
+                self.match_order.push(i);
+            }
+        }
+        self.match_remap.clear();
+        self.match_remap.resize(n, 0);
+        for (new_i, &old_i) in self.match_order.iter().enumerate() {
+            self.match_remap[old_i] = new_i;
+        }
+        self.tmp_tree_tokens.clear();
+        self.tmp_tree_pos.clear();
+        self.tmp_tree_parent.clear();
+        self.tmp_tree_slots.clear();
+        self.tmp_tree_tokens.reserve(n.saturating_sub(self.tmp_tree_tokens.capacity()));
+        self.tmp_tree_pos.reserve(n.saturating_sub(self.tmp_tree_pos.capacity()));
+        self.tmp_tree_parent.reserve(n.saturating_sub(self.tmp_tree_parent.capacity()));
+        self.tmp_tree_slots.reserve(n.saturating_sub(self.tmp_tree_slots.capacity()));
+        for &old_i in &self.match_order {
+            self.tmp_tree_tokens.push(self.tree_tokens[old_i]);
+            self.tmp_tree_pos.push(self.tree_pos[old_i]);
+            let p = self.tree_parent[old_i];
+            self.tmp_tree_parent.push(if p == usize::MAX { p } else { self.match_remap[p] });
+            self.tmp_tree_slots.push(self.tree_slots[old_i]);
+        }
+        std::mem::swap(&mut self.tree_tokens, &mut self.tmp_tree_tokens);
+        std::mem::swap(&mut self.tree_pos, &mut self.tmp_tree_pos);
+        std::mem::swap(&mut self.tree_parent, &mut self.tmp_tree_parent);
+        std::mem::swap(&mut self.tree_slots, &mut self.tmp_tree_slots);
+        for nid in &mut self.seq_node_ids {
+            *nid = self.match_remap[*nid];
+        }
         (reused, pinned)
     }
 
@@ -1803,6 +2184,12 @@ impl NeuralScratch {
         trim_vec(&mut self.x_pack_16, IDLE_BUF_CAP_FLOATS / 16);
         trim_vec(&mut self.x_pack_8, IDLE_BUF_CAP_FLOATS / 8);
         trim_vec(&mut self.x_pack_4, IDLE_BUF_CAP_FLOATS / 4);
+        self.bpe_scratch.trim(256);
+        trim_vec(&mut self.prep_tokens, 1024);
+        trim_vec(&mut self.prep_off, 64);
+        trim_vec(&mut self.prep_len, 64);
+        trim_vec(&mut self.prep_ctx_len, 64);
+        trim_vec(&mut self.cand_order, 64);
         trim_vec(&mut self.tree_tokens, 256);
         trim_vec(&mut self.tree_pos, 256);
         trim_vec(&mut self.tree_parent, 256);
@@ -1810,6 +2197,12 @@ impl NeuralScratch {
         trim_vec(&mut self.tree_next_sibling, 256);
         trim_vec(&mut self.seq_node_offsets, 64);
         trim_vec(&mut self.seq_node_ids, 1024);
+        trim_vec(&mut self.match_order, 256);
+        trim_vec(&mut self.match_remap, 256);
+        trim_vec(&mut self.tmp_tree_tokens, 256);
+        trim_vec(&mut self.tmp_tree_pos, 256);
+        trim_vec(&mut self.tmp_tree_parent, 256);
+        trim_vec(&mut self.tmp_tree_slots, 256);
         trim_vec(&mut self.tree_slots, 256);
         trim_vec(&mut self.scored_nids, 256);
         trim_vec(&mut self.scored_nid_mark, 256);
@@ -2069,7 +2462,7 @@ fn compute_team_worker_loop(shared: Arc<TeamShared>, tid: usize) {
             {
                 std::hint::spin_loop();
                 spins += 1;
-                if (spins & 63) == 0 {
+                if (spins & 255) == 0 {
                     let start = *spin_start.get_or_insert_with(Instant::now);
                     if start.elapsed() >= TEAM_SPIN_BUDGET {
                         break;
@@ -2248,7 +2641,7 @@ impl PassLease<'_> {
             }
             std::hint::spin_loop();
             spins += 1;
-            if (spins & 63) == 0 {
+            if (spins & 255) == 0 {
                 let start = *spin_start.get_or_insert_with(Instant::now);
                 if start.elapsed() >= TEAM_SPIN_BUDGET {
                     let mut guard = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2674,6 +3067,36 @@ fn dot_tile4x128_row_f32(data: &[u8], q: &QLinearTile4x128, row: usize, x: &[f32
     total
 }
 
+/// Vectorizable single-lane `Tile4x128` (`64 B` packed `s4` -> `[i8; 128]`) dot product
+/// against quantized `[i8; 128]` activations using 4-way `i32` accumulators over 16-byte chunks
+/// so LLVM emits NEON `sdot.4s` cleanly on `aarch64` while staying 100% safe and bit-exact.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline(always)]
+fn dot_tile4x128_lane_i8(src: &[u8; 64], q_tmp: &[i8; 128]) -> i32 {
+    let mut w_tmp = [0i8; 128];
+    {
+        let (w_lo, w_hi) = w_tmp.split_at_mut(64);
+        for p in 0..64 {
+            let b = src[p];
+            w_lo[p] = ((b << 4) as i8) >> 4;
+            w_hi[p] = (b as i8) >> 4;
+        }
+    }
+    let mut acc = [0i32; 4];
+    for (wc, qc) in w_tmp.as_chunks::<16>().0.iter().zip(q_tmp.as_chunks::<16>().0.iter()) {
+        for l in 0..4 {
+            let j = l * 4;
+            acc[l] = acc[l].wrapping_add(
+                i32::from(wc[j]) * i32::from(qc[j])
+                    + i32::from(wc[j + 1]) * i32::from(qc[j + 1])
+                    + i32::from(wc[j + 2]) * i32::from(qc[j + 2])
+                    + i32::from(wc[j + 3]) * i32::from(qc[j + 3]),
+            );
+        }
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
 /// Evaluate a single `Tile4x128` output row using the exact same per-128-group activation
 /// quantization (`i16` on `x86_64`, `i8` on `aarch64`/`wasm32`/other) and `f16` `scale`/`zero_bias`
 /// arithmetic as `tile4x128_eval_block_arch` and `compute_batched_exact_log_z`.
@@ -2684,8 +3107,9 @@ fn dot_tile4x128_row_quant_arch(data: &[u8], q: &QLinearTile4x128, row: usize, x
     let (rb, lane) = (row / 4, row % 4);
     let tiles = data[q.w_off..q.w_off + q.w_len].as_chunks::<TILE_4X128_BYTES>().0;
     let rb_tiles = &tiles[rb * q.groups_per_row..(rb + 1) * q.groups_per_row];
+    let x_groups = x[..q.cols].as_chunks::<128>().0;
     let mut total = 0.0f32;
-    for (g, tile) in rb_tiles.iter().enumerate() {
+    for (tile, xg) in rb_tiles.iter().zip(x_groups.iter()) {
         let s_bits = u16::from_le_bytes([tile[lane * 2], tile[lane * 2 + 1]]);
         let zb_bits = u16::from_le_bytes([tile[8 + lane * 2], tile[8 + lane * 2 + 1]]);
         if (s_bits & 0x7C00) == 0x7C00 || (zb_bits & 0x7C00) == 0x7C00 {
@@ -2693,48 +3117,45 @@ fn dot_tile4x128_row_quant_arch(data: &[u8], q: &QLinearTile4x128, row: usize, x
         }
         let ws = f16_to_f32(s_bits);
         let wzb = f16_to_f32(zb_bits);
-        let xg = &x[g * 128..(g + 1) * 128];
-        let (mut max_abs, mut xsum) = (0.0f32, 0.0f32);
-        for &v in xg {
-            if !v.is_finite() {
-                return f32::NAN;
-            }
-            max_abs = max_abs.max(v.abs());
-            xsum += v;
-        }
-        if !max_abs.is_finite() || !xsum.is_finite() {
-            return f32::NAN;
-        }
-        let src = &tile[16 + lane * 64..16 + (lane + 1) * 64];
+        let src: &[u8; 64] = tile[16 + lane * 64..16 + (lane + 1) * 64].try_into().unwrap();
         #[cfg(target_arch = "x86_64")]
-        let (xs, dot) = {
-            let xs = max_abs / 16383.0;
-            let inv = if xs > 0.0 { xs.recip() } else { 0.0 };
-            let mut acc = 0i32;
-            for p in 0..64 {
-                let b = src[p];
-                let w_lo = i32::from(((b << 4) as i8) >> 4);
-                let w_hi = i32::from((b as i8) >> 4);
-                let x_lo = i32::from((xg[p] * inv).round().clamp(-16383.0, 16383.0) as i16);
-                let x_hi = i32::from((xg[p + 64] * inv).round().clamp(-16383.0, 16383.0) as i16);
-                acc += w_lo * x_lo + w_hi * x_hi;
+        let (xs, xsum, dot) = {
+            let mut q_tmp = [0i16; 128];
+            let Some((xs, xsum)) = quantize_group_128_i16(xg, &mut q_tmp) else {
+                return f32::NAN;
+            };
+            let mut acc_lo = [0i32; 8];
+            let mut acc_hi = [0i32; 8];
+            for blk in 0..4 {
+                let base = blk * 16;
+                for l in 0..8 {
+                    let (p0, p1) = (base + 2 * l, base + 2 * l + 1);
+                    let b0 = i16::from(src[p0]);
+                    let b1 = i16::from(src[p1]);
+                    acc_lo[l] = acc_lo[l].wrapping_add(
+                        i32::from((b0 << 12) >> 12) * i32::from(q_tmp[p0])
+                            + i32::from((b1 << 12) >> 12) * i32::from(q_tmp[p1]),
+                    );
+                    acc_hi[l] = acc_hi[l].wrapping_add(
+                        i32::from((b0 << 8) >> 12) * i32::from(q_tmp[64 + p0])
+                            + i32::from((b1 << 8) >> 12) * i32::from(q_tmp[64 + p1]),
+                    );
+                }
             }
-            (xs, acc)
+            let mut v = [0i32; 8];
+            for l in 0..8 {
+                v[l] = acc_lo[l].wrapping_add(acc_hi[l]);
+            }
+            let dot = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+            (xs, xsum, dot)
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let (xs, dot) = {
-            let xs = max_abs / 127.0;
-            let inv = if xs > 0.0 { xs.recip() } else { 0.0 };
-            let mut acc = 0i32;
-            for p in 0..64 {
-                let b = src[p];
-                let w_lo = i32::from(((b << 4) as i8) >> 4);
-                let w_hi = i32::from((b as i8) >> 4);
-                let x_lo = i32::from((xg[p] * inv).round().clamp(-127.0, 127.0) as i8);
-                let x_hi = i32::from((xg[p + 64] * inv).round().clamp(-127.0, 127.0) as i8);
-                acc += w_lo * x_lo + w_hi * x_hi;
-            }
-            (xs, acc)
+        let (xs, xsum, dot) = {
+            let mut q_tmp = [0i8; 128];
+            let Some((xs, xsum)) = quantize_group_128_i8(xg, &mut q_tmp) else {
+                return f32::NAN;
+            };
+            (xs, xsum, dot_tile4x128_lane_i8(src, &q_tmp))
         };
         total += fma_f32(dot as f32, ws * xs, wzb * xsum);
     }
@@ -2803,15 +3224,18 @@ fn pack_contiguous_panels<'a, F: FnMut(usize) -> &'a [f32]>(
     p16_idx
 }
 
-/// Fast branchless `exp(x)` for `x <= 0.0` (relative error `< 2e-7`).
+/// Fast branchless auto-vectorizable `exp(x)` for `x <= 0.0` (relative error `< 2e-7`).
+/// Uses IEEE-754 magic-addition (`3 * 2^22 = 12_582_912.0`) instead of saturating `as i32`
+/// so LLVM emits pure vector FMA + shift instructions with zero lane extraction.
 #[inline(always)]
 fn fast_exp_neg_f32(x: f32) -> f32 {
     const INV_LN2: f32 = std::f32::consts::LOG2_E;
+    const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000)
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
-    let xc = x.max(-86.0);
-    let k = fma_f32(xc, INV_LN2, -0.5) as i32;
-    let kf = k as f32;
+    let xc = if x < -86.0 { -86.0 } else { x };
+    let m = fma_f32(xc, INV_LN2, MAGIC);
+    let kf = m - MAGIC;
     let r = fma_f32(-kf, LN2_LO, fma_f32(-kf, LN2_HI, xc));
     let mut p = fma_f32(1.3888889e-3f32, r, 8.333334e-3f32);
     p = fma_f32(p, r, 4.1666668e-2f32);
@@ -2819,7 +3243,30 @@ fn fast_exp_neg_f32(x: f32) -> f32 {
     p = fma_f32(p, r, 0.5f32);
     p = fma_f32(p, r, 1.0f32);
     p = fma_f32(p, r, 1.0f32);
-    p * f32::from_bits(((k + 127) as u32) << 23)
+    let pow2 = f32::from_bits(m.to_bits().wrapping_sub(0x4B3F_FF81) << 23);
+    p * pow2
+}
+
+#[inline(always)]
+fn fast_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Auto-vectorizable finiteness check across an `f32` slice (`v - v` is `+0.0` iff finite, `NaN` otherwise).
+#[inline]
+fn all_finite_f32(xs: &[f32]) -> bool {
+    let mut acc = [0.0f32; 8];
+    let (chunks, rem) = xs.as_chunks::<8>();
+    for c in chunks {
+        for i in 0..8 {
+            acc[i] += c[i] - c[i];
+        }
+    }
+    let mut chk = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for &v in rem {
+        chk += v - v;
+    }
+    chk.is_finite()
 }
 
 #[inline(always)]
@@ -2837,7 +3284,7 @@ fn update_online_lse_4_slice(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], max
             let (z0, z1, z2, z3, old_m) = (c0[i], c1[i], c2[i], c3[i], m8[i]);
             // Branchless IEEE-754 finiteness guard: `x - x` is +0.0 iff finite, NaN for NaN/±Inf.
             let guard = ((z0 - z0) + (z1 - z1)) + ((z2 - z2) + (z3 - z3)) + (old_m - old_m);
-            let new_m = old_m.max(z0.max(z1).max(z2.max(z3)));
+            let new_m = fast_max_f32(old_m, fast_max_f32(fast_max_f32(z0, z1), fast_max_f32(z2, z3)));
             s8[i] = (s8[i] * fast_exp_neg_f32(old_m - new_m)
                 + fast_exp_neg_f32(z0 - new_m)
                 + fast_exp_neg_f32(z1 - new_m)
@@ -2850,7 +3297,7 @@ fn update_online_lse_4_slice(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], max
     for i in 0..mr.len() {
         let (z0, z1, z2, z3, old_m) = (a0r[i], a1r[i], a2r[i], a3r[i], mr[i]);
         let guard = ((z0 - z0) + (z1 - z1)) + ((z2 - z2) + (z3 - z3)) + (old_m - old_m);
-        let new_m = old_m.max(z0.max(z1).max(z2.max(z3)));
+        let new_m = fast_max_f32(old_m, fast_max_f32(fast_max_f32(z0, z1), fast_max_f32(z2, z3)));
         sr[i] = (sr[i] * fast_exp_neg_f32(old_m - new_m)
             + fast_exp_neg_f32(z0 - new_m)
             + fast_exp_neg_f32(z1 - new_m)
@@ -2871,7 +3318,7 @@ fn update_online_lse_1_slice(acc: &[f32], max_dst: &mut [f32], sum_dst: &mut [f3
         for i in 0..8 {
             let (z, old_m) = (c0[i], m8[i]);
             let guard = (z - z) + (old_m - old_m);
-            let new_m = old_m.max(z);
+            let new_m = fast_max_f32(old_m, z);
             s8[i] = (s8[i] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m)) + guard;
             m8[i] = new_m + guard;
         }
@@ -2879,7 +3326,7 @@ fn update_online_lse_1_slice(acc: &[f32], max_dst: &mut [f32], sum_dst: &mut [f3
     for i in 0..mr.len() {
         let (z, old_m) = (ar[i], mr[i]);
         let guard = (z - z) + (old_m - old_m);
-        let new_m = old_m.max(z);
+        let new_m = fast_max_f32(old_m, z);
         sr[i] = (sr[i] * fast_exp_neg_f32(old_m - new_m) + fast_exp_neg_f32(z - new_m)) + guard;
         mr[i] = new_m + guard;
     }
@@ -3086,11 +3533,6 @@ fn rms_norm_in_place(x: &mut [f32], norm_w: &FloatTable, data: &[u8], rms_eps: f
     for (v, w) in x.iter_mut().zip(norm_w.iter(data)) {
         *v = *v * inv_rms * w;
     }
-}
-
-struct PreparedSeq {
-    tokens: Vec<u16>,
-    ctx_len: usize,
 }
 
 impl TinyTransformerLm {
@@ -3591,18 +4033,7 @@ impl TinyTransformerLm {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_acquire_pass_lease(&self, m_nodes: usize, delta_m: usize, use_exact_z: bool) -> Option<PassLease<'_>> {
-        if (self.arch_flags & FLAG_TILE_4X128_S4_F16) == 0 {
-            return None;
-        }
-        let q_dim = self.n_heads * self.head_dim;
-        let kv_dim = self.n_kv_heads * self.head_dim;
-        let max_fused_rows = (q_dim + 2 * kv_dim).max(2 * self.d_ff);
-        let matmul_eligible = delta_m.saturating_mul(max_fused_rows) >= TEAM_MATMUL_MIN_WORK;
-        let exact_z_eligible = use_exact_z && m_nodes >= TEAM_EXACT_Z_MIN_SCORED;
-        if !matmul_eligible && !exact_z_eligible {
-            return None;
-        }
+    fn try_acquire_team_lease(&self) -> Option<PassLease<'_>> {
         let team = self.compute_team.get_or_init(|| {
             let n_threads = self.resolve_team_threads();
             ComputeTeam::spawn(Arc::clone(&self.data), n_threads)
@@ -3610,8 +4041,85 @@ impl TinyTransformerLm {
         team.as_ref()?.try_acquire_pass()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn matmul_max_work_groups(&self) -> usize {
+        let q_dim = self.n_heads * self.head_dim;
+        let kv_dim = self.n_kv_heads * self.head_dim;
+        let d_groups = self.d_model / 128;
+        let ffn_groups = self.d_ff / 128;
+        (q_dim + 2 * kv_dim)
+            .saturating_mul(d_groups)
+            .max((2 * self.d_ff).saturating_mul(d_groups))
+            .max(self.d_model.saturating_mul(ffn_groups))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn matmul_would_use_team(&self, delta_m: usize) -> bool {
+        (self.arch_flags & FLAG_TILE_4X128_S4_F16) != 0
+            && delta_m > 0
+            && delta_m.saturating_mul(self.matmul_max_work_groups()) >= TEAM_MATMUL_MIN_WORK_GROUPS
+    }
+
     #[cfg(target_arch = "wasm32")]
-    fn try_acquire_pass_lease(&self, _m_nodes: usize, _delta_m: usize, _use_exact_z: bool) -> Option<PassLease<'_>> {
+    fn matmul_would_use_team(&self, _delta_m: usize) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_acquire_matmul_lease(&self, delta_m: usize) -> Option<PassLease<'_>> {
+        if !self.matmul_would_use_team(delta_m) {
+            return None;
+        }
+        self.try_acquire_team_lease()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn try_acquire_matmul_lease(&self, _delta_m: usize) -> Option<PassLease<'_>> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exact_z_would_use_team(&self, m_scored: usize) -> bool {
+        if (self.arch_flags & FLAG_TILE_4X128_S4_F16) == 0 || m_scored < TEAM_EXACT_Z_MIN_SCORED {
+            return false;
+        }
+        let QLinear::Tile4x128(qt) = self.lm_head_ref() else {
+            return false;
+        };
+        let n_threads = match self.compute_team.get() {
+            Some(Some(team)) => team.shared.n_threads,
+            Some(None) => return false,
+            None => self.resolve_team_threads(),
+        };
+        n_threads > 1 && qt.row_blocks >= n_threads * 2
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn exact_z_would_use_team(&self, _m_scored: usize) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_acquire_exact_z_lease(&self, m_scored: usize) -> Option<PassLease<'_>> {
+        if !self.exact_z_would_use_team(m_scored) {
+            return None;
+        }
+        let QLinear::Tile4x128(qt) = self.lm_head_ref() else {
+            return None;
+        };
+        let team = self.compute_team.get_or_init(|| {
+            let n_threads = self.resolve_team_threads();
+            ComputeTeam::spawn(Arc::clone(&self.data), n_threads)
+        });
+        let team = team.as_ref()?;
+        if qt.row_blocks < team.shared.n_threads * 2 {
+            return None;
+        }
+        team.try_acquire_pass()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn try_acquire_exact_z_lease(&self, _m_scored: usize) -> Option<PassLease<'_>> {
         None
     }
 
@@ -3640,7 +4148,10 @@ impl TinyTransformerLm {
         if let Some(lease) = lease {
             let total_rows: usize = mats[..mat_count].iter().map(|m| m.rows).sum();
             let total_rb: usize = mats[..mat_count].iter().map(|m| m.row_blocks).sum();
-            if m_nodes.saturating_mul(total_rows) >= TEAM_MATMUL_MIN_WORK
+            let work_groups = m_nodes
+                .saturating_mul(total_rows)
+                .saturating_mul(mats[0].groups_per_row);
+            if work_groups >= TEAM_MATMUL_MIN_WORK_GROUPS
                 && total_rb >= lease.n_threads() * 2
             {
                 return lease.run_fused_matmul(
@@ -3724,6 +4235,17 @@ impl TinyTransformerLm {
     }
 
     fn tokenize_text_with_buf(&self, s: &str, norm_buf: &mut String, out: &mut Vec<u16>) {
+        let mut bpe_scratch = BpeScratch::default();
+        self.tokenize_text_with_scratch(s, norm_buf, &mut bpe_scratch, out);
+    }
+
+    fn tokenize_text_with_scratch(
+        &self,
+        s: &str,
+        norm_buf: &mut String,
+        bpe_scratch: &mut BpeScratch,
+        out: &mut Vec<u16>,
+    ) {
         if !self.is_bpe() {
             self.tokenize_char_v1(s, out);
             return;
@@ -3735,7 +4257,7 @@ impl TinyTransformerLm {
         let start_idx = out.len();
         out.extend(norm_buf.as_bytes().iter().map(|&b| self.byte_to_id[b as usize]));
         if out.len() - start_idx >= 32 && self.merges_count != 0 {
-            self.merge_bpe_heap(out, start_idx);
+            self.merge_bpe_heap(out, start_idx, bpe_scratch);
             return;
         }
         if self.merges_count != 0 {
@@ -3758,11 +4280,18 @@ impl TinyTransformerLm {
         }
     }
 
-    fn merge_bpe_heap(&self, out: &mut Vec<u16>, start: usize) {
+    fn merge_bpe_heap(&self, out: &mut Vec<u16>, start: usize, sc: &mut BpeScratch) {
         let end = out.len();
-        let mut next: Vec<usize> = (start + 1..=end).collect();
-        let mut prev: Vec<usize> = (start..end).map(|i| i.wrapping_sub(1)).collect();
-        let mut heap = BinaryHeap::new();
+        let span = end - start;
+        sc.next.clear();
+        sc.prev.clear();
+        sc.heap.clear();
+        sc.next.reserve(span.saturating_sub(sc.next.capacity()));
+        sc.prev.reserve(span.saturating_sub(sc.prev.capacity()));
+        for i in start..end {
+            sc.next.push(i + 1);
+            sc.prev.push(i.wrapping_sub(1));
+        }
         let enqueue = |i: usize, j: usize, out: &[u16], heap: &mut BinaryHeap<_>| {
             if j < end {
                 let key = (u32::from(out[i]) << 16) | u32::from(out[j]);
@@ -3771,23 +4300,23 @@ impl TinyTransformerLm {
                 }
             }
         };
-        for i in start..end - 1 { enqueue(i, i + 1, out, &mut heap); }
-        while let Some(Reverse((_, i, j, merged, left, right))) = heap.pop() {
-            if next[i - start] != j || out[i] != left || out[j] != right { continue; }
+        for i in start..end - 1 { enqueue(i, i + 1, out, &mut sc.heap); }
+        while let Some(Reverse((_, i, j, merged, left, right))) = sc.heap.pop() {
+            if sc.next[i - start] != j || out[i] != left || out[j] != right { continue; }
             out[i] = merged;
-            let after = next[j - start];
-            next[i - start] = after;
-            next[j - start] = end;
-            if after < end { prev[after - start] = i; }
-            let before = prev[i - start];
-            if before >= start && before < i { enqueue(before, i, out, &mut heap); }
-            enqueue(i, after, out, &mut heap);
+            let after = sc.next[j - start];
+            sc.next[i - start] = after;
+            sc.next[j - start] = end;
+            if after < end { sc.prev[after - start] = i; }
+            let before = sc.prev[i - start];
+            if before >= start && before < i { enqueue(before, i, out, &mut sc.heap); }
+            enqueue(i, after, out, &mut sc.heap);
         }
         let (mut read, mut write) = (start, start);
         while read < end {
             out[write] = out[read];
             write += 1;
-            read = next[read - start];
+            read = sc.next[read - start];
         }
         out.truncate(write);
     }
@@ -3845,7 +4374,12 @@ impl TinyTransformerLm {
 
     fn build_base_context(&self, committed_history: &str, scratch: &mut NeuralScratch) {
         scratch.hist_tokens.clear();
-        self.tokenize_text_with_buf(committed_history, &mut scratch.norm_buf, &mut scratch.hist_tokens);
+        self.tokenize_text_with_scratch(
+            committed_history,
+            &mut scratch.norm_buf,
+            &mut scratch.bpe_scratch,
+            &mut scratch.hist_tokens,
+        );
         scratch.base_ctx.clear();
         if scratch.hist_tokens.len() < MAX_HIST_TOKENS {
             scratch.base_ctx.push(self.bos_id);
@@ -3855,7 +4389,15 @@ impl TinyTransformerLm {
         }
     }
 
-    fn prepare_sequence(&self, base_ctx: &[u16], cand_tokens: &[u16], include_eos: bool) -> PreparedSeq {
+    /// Append one prepared sequence into flat `out_tokens` (zero per-candidate allocations).
+    /// Returns `(seq_len, ctx_len)`.
+    fn append_prepared_sequence(
+        &self,
+        base_ctx: &[u16],
+        cand_tokens: &[u16],
+        include_eos: bool,
+        out_tokens: &mut Vec<u16>,
+    ) -> (usize, usize) {
         let target_len = cand_tokens.len() + usize::from(include_eos);
         let max_seq = self.max_seq_len;
         let (ctx_slice, drop_target_left) = if base_ctx.len() + target_len <= max_seq {
@@ -3866,20 +4408,21 @@ impl TinyTransformerLm {
             (&base_ctx[base_ctx.len().saturating_sub(1)..], target_len - (max_seq - 1))
         };
 
-        let mut tokens = Vec::with_capacity(ctx_slice.len().max(1) + target_len.saturating_sub(drop_target_left));
+        let start = out_tokens.len();
+        out_tokens.reserve(ctx_slice.len().max(1) + target_len.saturating_sub(drop_target_left));
         if ctx_slice.is_empty() {
-            tokens.push(self.bos_id);
+            out_tokens.push(self.bos_id);
         } else {
-            tokens.extend_from_slice(ctx_slice);
+            out_tokens.extend_from_slice(ctx_slice);
         }
-        let ctx_len = tokens.len();
+        let ctx_len = out_tokens.len() - start;
         if drop_target_left < cand_tokens.len() {
-            tokens.extend_from_slice(&cand_tokens[drop_target_left..]);
+            out_tokens.extend_from_slice(&cand_tokens[drop_target_left..]);
         }
         if include_eos {
-            tokens.push(self.eos_id);
+            out_tokens.push(self.eos_id);
         }
-        PreparedSeq { tokens, ctx_len }
+        (out_tokens.len() - start, ctx_len)
     }
 
     #[inline]
@@ -3888,11 +4431,11 @@ impl TinyTransformerLm {
         let cos = &self.cos_table[pos * half..(pos + 1) * half];
         let sin = &self.sin_table[pos * half..(pos + 1) * half];
         for h in 0..num_heads {
-            let head = &mut buf[h * head_dim..(h + 1) * head_dim];
+            let (h_lo, h_hi) = buf[h * head_dim..(h + 1) * head_dim].split_at_mut(half);
             for i in 0..half {
-                let (v0, v1, c, s) = (head[i], head[i + half], cos[i], sin[i]);
-                head[i] = v0 * c - v1 * s;
-                head[i + half] = v1 * c + v0 * s;
+                let (v0, v1, c, s) = (h_lo[i], h_hi[i], cos[i], sin[i]);
+                h_lo[i] = v0 * c - v1 * s;
+                h_hi[i] = v1 * c + v0 * s;
             }
         }
     }
@@ -3962,11 +4505,11 @@ impl TinyTransformerLm {
                 }
                 let tiles = d[head.w_off..head.w_off + head.w_len].as_chunks::<TILE_4X128_BYTES>().0;
                 let groups = head.groups_per_row;
+                let mut sums = [[0.0f32; TILE_M_BLK]; 4];
                 for rb in 0..head.row_blocks {
                     let r_base = rb * 4;
                     let valid_rows = (head.rows - r_base).min(4);
                     let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
-                    let mut sums = [[0.0f32; TILE_M_BLK]; 4];
                     tile4x128_eval_block_arch(rb_tiles, &qa, 1, 0, 1, &mut sums);
                     for (i, row_sums) in sums.iter().enumerate().take(valid_rows) {
                         let z = row_sums[0] + if has_bias { self.lm_bias.get(d, r_base + i) } else { 0.0 };
@@ -4457,10 +5000,7 @@ impl TinyTransformerLm {
                     let q_slice = &scratch.work_a[dm * q_dim..(dm + 1) * q_dim];
                     let k_slice = &mut scratch.tree_k[m * kv_dim..(m + 1) * kv_dim];
                     let v_slice = &mut scratch.tree_v[m * kv_dim..(m + 1) * kv_dim];
-                    if q_slice.iter().any(|v| !v.is_finite())
-                        || k_slice.iter().any(|v| !v.is_finite())
-                        || v_slice.iter().any(|v| !v.is_finite())
-                    {
+                    if !all_finite_f32(q_slice) || !all_finite_f32(k_slice) || !all_finite_f32(v_slice) {
                         return None;
                     }
                     if let Some(slot) = slot {
@@ -4675,19 +5215,41 @@ impl TinyTransformerLm {
         scratch.ensure_capacity(self);
         self.build_base_context(committed_history, scratch);
 
-        let mut prepared: Vec<Option<PreparedSeq>> = Vec::with_capacity(n);
-        let mut order: Vec<usize> = Vec::with_capacity(n);
+        scratch.prep_tokens.clear();
+        scratch.prep_off.clear();
+        scratch.prep_len.clear();
+        scratch.prep_ctx_len.clear();
+        scratch.cand_order.clear();
+        scratch.prep_off.reserve(n.saturating_sub(scratch.prep_off.capacity()));
+        scratch.prep_len.reserve(n.saturating_sub(scratch.prep_len.capacity()));
+        scratch.prep_ctx_len.reserve(n.saturating_sub(scratch.prep_ctx_len.capacity()));
+        scratch.cand_order.reserve(n.saturating_sub(scratch.cand_order.capacity()));
         for (i, cand) in candidates.iter().enumerate() {
             scratch.cand_tokens_tmp.clear();
-            self.tokenize_text_with_buf(cand.as_ref(), &mut scratch.norm_buf, &mut scratch.cand_tokens_tmp);
+            self.tokenize_text_with_scratch(
+                cand.as_ref(),
+                &mut scratch.norm_buf,
+                &mut scratch.bpe_scratch,
+                &mut scratch.cand_tokens_tmp,
+            );
+            let off = scratch.prep_tokens.len();
+            scratch.prep_off.push(off);
             if scratch.cand_tokens_tmp.is_empty() {
-                prepared.push(None);
+                scratch.prep_len.push(0);
+                scratch.prep_ctx_len.push(0);
             } else {
-                prepared.push(Some(self.prepare_sequence(&scratch.base_ctx, &scratch.cand_tokens_tmp, include_eos)));
-                order.push(i);
+                let (seq_len, ctx_len) = self.append_prepared_sequence(
+                    &scratch.base_ctx,
+                    &scratch.cand_tokens_tmp,
+                    include_eos,
+                    &mut scratch.prep_tokens,
+                );
+                scratch.prep_len.push(seq_len);
+                scratch.prep_ctx_len.push(ctx_len);
+                scratch.cand_order.push(i);
             }
         }
-        if order.is_empty() {
+        if scratch.cand_order.is_empty() {
             scratch.last_m_nodes = 0;
             scratch.last_reuse_nodes = 0;
             scratch.last_delta_m = 0;
@@ -4710,12 +5272,15 @@ impl TinyTransformerLm {
         scratch.seq_node_offsets.resize(n, (0, 0));
 
         let mut root_head = usize::MAX;
-        for &idx in &order {
-            let seq = &prepared[idx].as_ref().unwrap().tokens;
-            let needed_states = seq.len() - 1;
+        let order_len = scratch.cand_order.len();
+        for oi in 0..order_len {
+            let idx = scratch.cand_order[oi];
+            let poff = scratch.prep_off[idx];
+            let needed_states = scratch.prep_len[idx] - 1;
             let off = scratch.seq_node_ids.len();
             let mut parent = usize::MAX;
-            for (p, &tok) in seq.iter().take(needed_states).enumerate() {
+            for p in 0..needed_states {
+                let tok = scratch.prep_tokens[poff + p];
                 let mut child = if parent == usize::MAX { root_head } else { scratch.tree_first_child[parent] };
                 let mut found = usize::MAX;
                 while child != usize::MAX {
@@ -4758,14 +5323,13 @@ impl TinyTransformerLm {
         scratch.last_reuse_nodes = reuse_nodes;
         scratch.last_delta_m = delta_m;
 
-        let lease = self.try_acquire_pass_lease(m_nodes, delta_m, use_exact_z);
-        let lease_ref = lease.as_ref();
+        let mut lease = self.try_acquire_matmul_lease(delta_m);
 
         let two_stage_async = cancel.is_some() && delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA;
         let single_guard = if two_stage_async {
             // Slab 0: Top-1 + Top-2 uncached prefix clamped to [16, 28], stopping before the
             // first node that cannot reserve a KV slot so `0..slab0_end` all hold `Some(slot)`.
-            let top12_uncached = order.iter().take(2).fold(0usize, |acc, &idx| {
+            let top12_uncached = scratch.cand_order.iter().take(2).fold(0usize, |acc, &idx| {
                 let (off, len) = scratch.seq_node_offsets[idx];
                 let max_nid = scratch.seq_node_ids[off..off + len]
                     .iter()
@@ -4791,12 +5355,16 @@ impl TinyTransformerLm {
                 );
                 let end = guard0.reserved_end();
                 if end > reuse_nodes {
-                    self.forward_prefix_tree_with_lease(end, reuse_nodes, 0, guard0.scratch, lease_ref, cancel)?;
+                    self.forward_prefix_tree_with_lease(end, reuse_nodes, 0, guard0.scratch, lease.as_ref(), cancel)?;
                 }
                 guard0.commit();
                 end
             };
             if slab0_end < m_nodes {
+                let slab1_m = m_nodes - slab0_end;
+                if !self.matmul_would_use_team(slab1_m) {
+                    lease = None;
+                }
                 let guard1 = SlabReservationGuard::reserve_range(
                     scratch,
                     slab0_end,
@@ -4805,7 +5373,7 @@ impl TinyTransformerLm {
                     self,
                     false,
                 );
-                self.forward_prefix_tree_with_lease(m_nodes, slab0_end, 0, guard1.scratch, lease_ref, cancel)?;
+                self.forward_prefix_tree_with_lease(m_nodes, slab0_end, 0, guard1.scratch, lease.as_ref(), cancel)?;
                 guard1.commit();
             }
             SlabReservationGuard::noop(scratch)
@@ -4818,7 +5386,7 @@ impl TinyTransformerLm {
                 self,
                 false,
             );
-            self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, 0, guard.scratch, lease_ref, cancel)?;
+            self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, 0, guard.scratch, lease.as_ref(), cancel)?;
             guard
         };
 
@@ -4826,8 +5394,9 @@ impl TinyTransformerLm {
             single_guard.scratch.scored_nids.clear();
             grow(&mut single_guard.scratch.scored_nid_mark, m_nodes, 0);
             single_guard.scratch.scored_nid_mark[..m_nodes].fill(0);
-            for &idx in &order {
-                let score_start = prepared[idx].as_ref().unwrap().ctx_len - 1;
+            for oi in 0..order_len {
+                let idx = single_guard.scratch.cand_order[oi];
+                let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
                 let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
                 for p in score_start..needed_states {
                     let nid = single_guard.scratch.seq_node_ids[node_off + p];
@@ -4842,29 +5411,40 @@ impl TinyTransformerLm {
                     }
                 }
             }
-            self.compute_batched_exact_log_z_with_lease(single_guard.scratch, lease_ref, cancel)?;
+            let m_scored = single_guard.scratch.scored_nids.len();
+            if !self.exact_z_would_use_team(m_scored) {
+                lease = None;
+            } else if lease.is_none() {
+                lease = self.try_acquire_exact_z_lease(m_scored);
+            }
+            self.compute_batched_exact_log_z_with_lease(single_guard.scratch, lease.as_ref(), cancel)?;
+            drop(lease);
             for &nid in &single_guard.scratch.scored_nids {
                 if !single_guard.scratch.tree_log_z[nid].is_finite() {
                     return None;
                 }
             }
+        } else {
+            drop(lease);
         }
 
         let d_model = self.d_model;
-        for idx in order {
+        for oi in 0..order_len {
             if cancel.is_some_and(|c| c.is_cancelled()) {
                 return None;
             }
-            let prep = prepared[idx].as_ref().unwrap();
-            let score_start = prep.ctx_len - 1;
+            let idx = single_guard.scratch.cand_order[oi];
+            let poff = single_guard.scratch.prep_off[idx];
+            let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
             let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
             let (mut cand_ll, mut eos_lp) = (0.0f64, 0.0f64);
             for p in score_start..needed_states {
                 let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
                 let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
                 let lp = self.step_ln_prob_with_cached_z(
                     h_final,
-                    prep.tokens[p + 1],
+                    next_tok,
                     &mut single_guard.scratch.tree_log_z[nid],
                     use_exact_z,
                 );
@@ -4874,7 +5454,7 @@ impl TinyTransformerLm {
                 let is_eos_step = include_eos && p + 1 == needed_states;
                 cand_ll += if scale_bos_first && p == score_start && !is_eos_step {
                     let eff_scale = if self.format_version == 3 {
-                        let first_tok = usize::from(prep.tokens[p + 1]);
+                        let first_tok = usize::from(next_tok);
                         let first_chars = f64::from(self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1));
                         1.0 - (1.0 - bos_scale) / first_chars
                     } else {
@@ -7429,6 +8009,53 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         drop(lease);
         drop(team2);
         drop(team);
+    }
+
+    #[test]
+    fn test_p1_1_quantize_group_128_subnormal_no_nan() {
+        for &tiny in &[0.0f32, 1e-36, 1e-38, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            let mut xg = [0.0f32; 128];
+            xg[0] = tiny;
+            xg[17] = -tiny;
+            xg[63] = tiny * 0.5;
+            xg[127] = 0.0;
+
+            let mut dst_i8 = [42i8; 128];
+            let (s8, sum8) = quantize_group_128_i8(&xg, &mut dst_i8).expect("finite i8 quantization");
+            assert!(s8.is_finite() && sum8.is_finite(), "i8 non-finite for tiny={tiny:e}: s={s8}, sum={sum8}");
+            if !(tiny / 127.0).recip().is_finite() {
+                assert_eq!(s8, 0.0, "i8 scale must zero when recip overflows for tiny={tiny:e}");
+                assert_eq!(dst_i8, [0i8; 128], "i8 dst must be zeroed for tiny={tiny:e}");
+            }
+
+            let mut dst_i16 = [42i16; 128];
+            let (s16, sum16) = quantize_group_128_i16(&xg, &mut dst_i16).expect("finite i16 quantization");
+            assert!(s16.is_finite() && sum16.is_finite(), "i16 non-finite for tiny={tiny:e}: s={s16}, sum={sum16}");
+            if !(tiny / 16383.0).recip().is_finite() {
+                assert_eq!(s16, 0.0, "i16 scale must zero when recip overflows for tiny={tiny:e}");
+                assert_eq!(dst_i16, [0i16; 128], "i16 dst must be zeroed for tiny={tiny:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_p2_6_dot_tile4x128_lane_i8_matches_scalar() {
+        let mut src = [0u8; 64];
+        let mut q_tmp = [0i8; 128];
+        for p in 0..64 {
+            src[p] = ((p as u8).wrapping_mul(37).wrapping_add(13)) ^ 0xA5;
+        }
+        for i in 0..128 {
+            q_tmp[i] = ((i as i32 * 19 - 97) % 127) as i8;
+        }
+        let mut expected = 0i32;
+        for p in 0..64 {
+            let b = src[p];
+            let w_lo = i32::from(((b << 4) as i8) >> 4);
+            let w_hi = i32::from((b as i8) >> 4);
+            expected += w_lo * i32::from(q_tmp[p]) + w_hi * i32::from(q_tmp[p + 64]);
+        }
+        assert_eq!(dot_tile4x128_lane_i8(&src, &q_tmp), expected);
     }
 
     #[test]

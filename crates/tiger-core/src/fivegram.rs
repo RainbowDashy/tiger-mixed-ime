@@ -127,6 +127,12 @@ impl ResolvedFgCtx {
     pub fn hist_len(&self) -> u8 {
         self.hist_len
     }
+
+    /// Most recent codepoint in the packed history, if non-empty.
+    #[inline]
+    pub fn last_hist_cp(&self) -> Option<u32> {
+        (self.hist_len > 0).then(|| self.hist[self.hist_len as usize - 1])
+    }
 }
 
 enum FivegramBackend {
@@ -219,55 +225,163 @@ fn parse_quant_table(d: &[u8], base: usize, step_div: f64) -> [Quant; 5] {
     })
 }
 
+#[inline]
+fn decode_single_utf8_cp(tok: &[u8]) -> Option<u32> {
+    match tok.len() {
+        3 => {
+            let (b0, b1, b2) = (tok[0], tok[1], tok[2]);
+            if (b0 & 0xF0) == 0xE0 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                let cp = (u32::from(b0 & 0x0F) << 12)
+                    | (u32::from(b1 & 0x3F) << 6)
+                    | u32::from(b2 & 0x3F);
+                (cp >= 0x800 && !(0xD800..=0xDFFF).contains(&cp)).then_some(cp)
+            } else {
+                None
+            }
+        }
+        1 => (tok[0] < 0x80).then_some(u32::from(tok[0])),
+        2 => {
+            let (b0, b1) = (tok[0], tok[1]);
+            ((0xC2..=0xDF).contains(&b0) && (b1 & 0xC0) == 0x80)
+                .then_some((u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F))
+        }
+        4 => {
+            let (b0, b1, b2, b3) = (tok[0], tok[1], tok[2], tok[3]);
+            if (0xF0..=0xF4).contains(&b0)
+                && (b1 & 0xC0) == 0x80
+                && (b2 & 0xC0) == 0x80
+                && (b3 & 0xC0) == 0x80
+            {
+                let cp = (u32::from(b0 & 0x07) << 18)
+                    | (u32::from(b1 & 0x3F) << 12)
+                    | (u32::from(b2 & 0x3F) << 6)
+                    | u32::from(b3 & 0x3F);
+                (0x10000..=0x10FFFF).contains(&cp).then_some(cp)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn record_freq_rank(
+    cp: u32,
+    r1: usize,
+    bmp_freq_rank: &mut [u16; BMP_TABLE_LEN],
+    ext_freq_rank: &mut HashMap<u32, u32>,
+) {
+    if cp < BMP_TABLE_LEN as u32 {
+        bmp_freq_rank[cp as usize] = u16::try_from(r1).unwrap_or(u16::MAX);
+        // The largest supported vocabulary can place a BMP token at the
+        // sentinel rank (or one above it). Preserve those two ranks too.
+        if r1 >= u16::MAX as usize {
+            ext_freq_rank.insert(cp, r1 as u32);
+        }
+    } else {
+        ext_freq_rank.insert(cp, r1 as u32);
+    }
+}
+
 fn parse_vocab_section(vb: &[u8], vocab_count: usize, qbytes: usize, unknown_id: u16, quant0: Quant, label: &str) -> Result<ParsedVocab, String> {
     let mut bmp_cp2id: Box<[u16; BMP_TABLE_LEN]> =
         vec![unknown_id; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
     let mut ext_cp2id = HashMap::new();
-    let mut id2cp: Vec<Option<u32>> = Vec::with_capacity(vocab_count);
+    let mut id2cp: Vec<u32> = Vec::with_capacity(vocab_count);
     let mut unigram_log10 = Vec::with_capacity(vocab_count);
+    let mut id_qp: Vec<u8> = if qbytes == 1 { Vec::with_capacity(vocab_count) } else { Vec::new() };
+    let mut qp_counts = [0u32; 256];
+    let vblen = vb.len();
+    let trailing = qbytes * 2;
     let mut pos = 0usize;
-    let tok_err = format!("Truncated {label} vocab entry");
 
     for id in 0..vocab_count {
-        let len_end = check_bounds(pos, 2, 1, 0, vb.len(), &tok_err)?;
-        let token_end = check_bounds(len_end, rd_u16(vb, pos) as usize, 1, 0, vb.len(), &tok_err)?;
-        let entry_end = check_bounds(token_end, qbytes, 2, 0, vb.len(), &tok_err)?;
-        unigram_log10.push(decode_prob(vb, token_end, qbytes, quant0));
-        let one = std::str::from_utf8(&vb[len_end..token_end]).ok().and_then(|s| {
-            let mut it = s.chars();
-            match (it.next(), it.next()) {
-                (Some(c), None) => Some(c as u32),
-                _ => None,
-            }
-        });
-        if let Some(cp) = one {
+        if vblen.saturating_sub(pos) < 2 {
+            return Err(format!("Truncated {label} vocab entry"));
+        }
+        let tok_len = rd_u16(vb, pos) as usize;
+        let len_end = pos + 2;
+        if tok_len > vblen - len_end || vblen - len_end - tok_len < trailing {
+            return Err(format!("Truncated {label} vocab entry"));
+        }
+        let token_end = len_end + tok_len;
+        if qbytes == 1 {
+            let qp_b = vb[token_end];
+            unigram_log10.push(quant0.pmin + f64::from(qp_b) * quant0.pstep);
+            id_qp.push(qp_b);
+            qp_counts[usize::from(qp_b)] += 1;
+        } else {
+            unigram_log10.push(decode_prob(vb, token_end, qbytes, quant0));
+        }
+        if let Some(cp) = decode_single_utf8_cp(&vb[len_end..token_end]) {
             if cp < BMP_TABLE_LEN as u32 {
                 bmp_cp2id[cp as usize] = id as u16;
             } else {
                 ext_cp2id.insert(cp, id as u16);
             }
+            id2cp.push(cp);
+        } else {
+            id2cp.push(u32::MAX);
         }
-        id2cp.push(one);
-        pos = entry_end;
+        pos = token_end + trailing;
     }
 
-    let mut order: Vec<usize> = (0..vocab_count).collect();
-    order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
     let mut bmp_freq_rank: Box<[u16; BMP_TABLE_LEN]> = vec![u16::MAX; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
     let mut ext_freq_rank = HashMap::new();
-    for (rank, &id) in order.iter().enumerate() {
-        if let Some(cp) = id2cp[id] {
-            if cp < BMP_TABLE_LEN as u32 {
-                bmp_freq_rank[cp as usize] = u16::try_from(rank + 1).unwrap_or(u16::MAX);
-                // The largest supported vocabulary can place a BMP token at the
-                // sentinel rank (or one above it). Preserve those two ranks too.
-                if rank + 1 >= u16::MAX as usize { ext_freq_rank.insert(cp, (rank + 1) as u32); }
-            } else {
-                ext_freq_rank.insert(cp, (rank + 1) as u32);
+    let strictly_monotonic_u8 = qbytes == 1
+        && quant0.pmin.is_finite()
+        && quant0.pstep.is_finite()
+        && quant0.pstep > 0.0
+        && quant0.pstep > quant0.pmin.abs().max((quant0.pmin + 255.0 * quant0.pstep).abs()) * f64::EPSILON;
+
+    if strictly_monotonic_u8 {
+        // O(V) 256-bucket stable descending rank assignment by `qp_b: u8`, bit-exact with
+        // stable descending `unigram_log10` sort whenever `pstep` resolves every step cleanly.
+        let mut bucket_rank = [0u32; 256];
+        let mut cur = 1u32;
+        for q in (0..256).rev() {
+            bucket_rank[q] = cur;
+            cur += qp_counts[q];
+        }
+        for (id, &q) in id_qp.iter().enumerate() {
+            let slot = usize::from(q);
+            let r1 = bucket_rank[slot] as usize;
+            bucket_rank[slot] += 1;
+            let cp = id2cp[id];
+            if cp != u32::MAX {
+                record_freq_rank(cp, r1, &mut bmp_freq_rank, &mut ext_freq_rank);
+            }
+        }
+    } else if quant0.pmin.is_finite() && quant0.pstep == 0.0 {
+        for (id, &cp) in id2cp.iter().enumerate() {
+            if cp != u32::MAX {
+                record_freq_rank(cp, id + 1, &mut bmp_freq_rank, &mut ext_freq_rank);
+            }
+        }
+    } else {
+        let mut order: Vec<usize> = (0..vocab_count).collect();
+        order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
+        for (rank, &id) in order.iter().enumerate() {
+            let cp = id2cp[id];
+            if cp != u32::MAX {
+                record_freq_rank(cp, rank + 1, &mut bmp_freq_rank, &mut ext_freq_rank);
             }
         }
     }
     Ok(ParsedVocab { bmp_cp2id, ext_cp2id, bmp_freq_rank, ext_freq_rank, unigram_log10 })
+}
+
+#[inline]
+fn bsearch_u16_stride2(d: &[u8], base: usize, lo: usize, hi: usize, target: u16) -> Option<usize> {
+    if lo >= hi {
+        return None;
+    }
+    let byte_lo = base.checked_add(lo.checked_mul(2)?)?;
+    let byte_hi = base.checked_add(hi.checked_mul(2)?)?;
+    let chunks = d.get(byte_lo..byte_hi)?.as_chunks::<2>().0;
+    let idx = chunks.partition_point(|&b| u16::from_le_bytes(b) < target);
+    (idx < chunks.len() && u16::from_le_bytes(chunks[idx]) == target).then_some(lo + idx)
 }
 
 #[inline]
@@ -310,17 +424,22 @@ fn lower_bound_csr_overflow(d: &[u8], ovf_off: usize, ovf_count: usize, target_n
 
 fn expand_succinct_csr_starts(d: &[u8], csr: &SuccinctCsr) -> Result<Box<[u32]>, String> {
     let mut starts = vec![0u32; csr.ctx_count + 1];
+    let degs = &d[csr.deg_off..csr.deg_off + csr.ctx_count];
+    let ovfs = if csr.ovf_count > 0 {
+        &d[csr.ovf_off..csr.ovf_off + csr.ovf_count * 8]
+    } else {
+        &[]
+    };
     let mut cum = 0usize;
     let mut ovf_cursor = 0usize;
-    for node in 0..csr.ctx_count {
-        let b = d[csr.deg_off + node];
+    for (node, &b) in degs.iter().enumerate() {
         let deg = if b < 255 {
             usize::from(b)
         } else {
-            if ovf_cursor >= csr.ovf_count || rd_u32(d, csr.ovf_off + ovf_cursor * 8) as usize != node {
+            if ovf_cursor >= csr.ovf_count || rd_u32(ovfs, ovf_cursor * 8) as usize != node {
                 return Err("Invalid TGRLM05 lvl0 CSR overflow alignment".to_string());
             }
-            let exact = rd_u32(d, csr.ovf_off + ovf_cursor * 8 + 4) as usize;
+            let exact = rd_u32(ovfs, ovf_cursor * 8 + 4) as usize;
             ovf_cursor += 1;
             exact
         };
@@ -357,28 +476,34 @@ fn succinct_csr_range(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Option<(u
         return None;
     }
     let local_idx = node_idx - base_node;
+    let blk_end_node = (base_node + 32).min(csr.ctx_count);
+    let degs = d.get(csr.deg_off + base_node..csr.deg_off + blk_end_node)?;
     let (lo, hi) = if blk_span < 255 {
         if last_b == 255 {
             return None;
         }
         let deg = usize::from(last_b);
-        let blk_end_node = (base_node + 32).min(csr.ctx_count);
         if local_idx < 16 {
-            let mut lo = blk_start;
-            for &b in &d[csr.deg_off + base_node..csr.deg_off + node_idx] {
-                if b == 255 {
-                    return None;
-                }
-                lo = lo.checked_add(usize::from(b))?;
+            let mut sum = 0usize;
+            let mut has_ovf = false;
+            for &b in &degs[..local_idx] {
+                has_ovf |= b == 255;
+                sum += usize::from(b);
             }
+            if has_ovf {
+                return None;
+            }
+            let lo = blk_start.checked_add(sum)?;
             (lo, lo.checked_add(deg)?)
         } else {
             let mut tail = 0usize;
-            for &b in &d[csr.deg_off + node_idx + 1..csr.deg_off + blk_end_node] {
-                if b == 255 {
-                    return None;
-                }
-                tail = tail.checked_add(usize::from(b))?;
+            let mut has_ovf = false;
+            for &b in &degs[local_idx + 1..] {
+                has_ovf |= b == 255;
+                tail += usize::from(b);
+            }
+            if has_ovf {
+                return None;
             }
             let hi = blk_end.checked_sub(tail)?;
             (hi.checked_sub(deg)?, hi)
@@ -397,7 +522,7 @@ fn succinct_csr_range(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Option<(u
             ovf_cursor = Some(pos + 1);
             Some(rd_u32(d, csr.ovf_off + pos * 8 + 4) as usize)
         };
-        for (i, &b) in d[csr.deg_off + base_node..csr.deg_off + node_idx].iter().enumerate() {
+        for (i, &b) in degs[..local_idx].iter().enumerate() {
             let step = if b < 255 { usize::from(b) } else { resolve_ovf((base_node + i) as u32)? };
             lo = lo.checked_add(step)?;
         }
@@ -422,23 +547,6 @@ fn root_rank_bits(deg0: usize) -> u8 {
 }
 
 #[inline]
-fn read_bits_u16(d: &[u8], base: usize, bit_pos: usize, width: u8) -> u16 {
-    if width == 0 || width > 16 {
-        return 0;
-    }
-    let Some(byte_off) = base.checked_add(bit_pos >> 3) else {
-        return 0;
-    };
-    if byte_off.checked_add(8).is_none_or(|end| end > d.len()) {
-        return 0;
-    }
-    let shift = bit_pos & 7;
-    let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
-    let mask = u64::from((1u32 << width) - 1);
-    ((word >> shift) & mask) as u16
-}
-
-#[inline]
 fn search_bits_u16(d: &[u8], base: usize, bit_base: usize, len: usize, width: u8, target: u16) -> Option<usize> {
     if len == 0 || width == 0 || width > 16 {
         return None;
@@ -446,15 +554,14 @@ fn search_bits_u16(d: &[u8], base: usize, bit_base: usize, len: usize, width: u8
     let w = usize::from(width);
     let last_bp = (len - 1).checked_mul(w).and_then(|span| bit_base.checked_add(span))?;
     let last_byte = base.checked_add(last_bp >> 3)?;
-    if last_byte.checked_add(8).is_none_or(|end| end > d.len()) {
-        return None;
-    }
+    let end_byte = last_byte.checked_add(8)?;
+    let sub = d.get(base..end_byte)?;
     let mask = u64::from((1u32 << width) - 1);
     if len <= 8 {
         let mut bp = bit_base;
         for i in 0..len {
-            let byte_off = base + (bp >> 3);
-            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let byte_off = bp >> 3;
+            let word = u64::from_le_bytes(sub[byte_off..byte_off + 8].try_into().unwrap());
             let v = ((word >> (bp & 7)) & mask) as u16;
             if v >= target {
                 return (v == target).then_some(i);
@@ -467,8 +574,8 @@ fn search_bits_u16(d: &[u8], base: usize, bit_base: usize, len: usize, width: u8
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
             let bp = bit_base + mid * w;
-            let byte_off = base + (bp >> 3);
-            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let byte_off = bp >> 3;
+            let word = u64::from_le_bytes(sub[byte_off..byte_off + 8].try_into().unwrap());
             let v = ((word >> (bp & 7)) & mask) as u16;
             if v < target {
                 lo = mid + 1;
@@ -478,14 +585,68 @@ fn search_bits_u16(d: &[u8], base: usize, bit_base: usize, len: usize, width: u8
         }
         if lo < len {
             let bp = bit_base + lo * w;
-            let byte_off = base + (bp >> 3);
-            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
+            let byte_off = bp >> 3;
+            let word = u64::from_le_bytes(sub[byte_off..byte_off + 8].try_into().unwrap());
             let v = ((word >> (bp & 7)) & mask) as u16;
             (v == target).then_some(lo)
         } else {
             None
         }
     }
+}
+
+#[inline]
+fn validate_bitpacked_lt(sub: &[u8], bit_start: usize, cnt: usize, w: u8, limit: usize) -> bool {
+    if cnt == 0 {
+        return true;
+    }
+    if w == 8 && (bit_start & 7) == 0 {
+        let s = bit_start >> 3;
+        let lim = limit as u8;
+        return sub[s..s + cnt].iter().all(|&b| b < lim);
+    }
+    if w == 16 && (bit_start & 7) == 0 {
+        let s = bit_start >> 3;
+        let lim = limit as u16;
+        return sub[s..s + cnt * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&b| u16::from_le_bytes(b) < lim);
+    }
+    let w_usize = usize::from(w);
+    let mask = u64::from((1u32 << w) - 1);
+    let lim = limit as u64;
+    let mut bp = bit_start;
+    let mut rem = cnt;
+    if w <= 14 {
+        // 4 * w + 7 <= 63 < 64, so 4 consecutive w-bit entries always fit inside one u64 load.
+        let w2 = w_usize * 2;
+        let w3 = w_usize * 3;
+        let w4 = w_usize * 4;
+        while rem >= 4 {
+            let byte_off = bp >> 3;
+            let word = u64::from_le_bytes(sub[byte_off..byte_off + 8].try_into().unwrap()) >> (bp & 7);
+            if (word & mask) >= lim
+                || ((word >> w_usize) & mask) >= lim
+                || ((word >> w2) & mask) >= lim
+                || ((word >> w3) & mask) >= lim
+            {
+                return false;
+            }
+            bp += w4;
+            rem -= 4;
+        }
+    }
+    for _ in 0..rem {
+        let byte_off = bp >> 3;
+        let word = u64::from_le_bytes(sub[byte_off..byte_off + 8].try_into().unwrap());
+        if ((word >> (bp & 7)) & mask) >= lim {
+            return false;
+        }
+        bp += w_usize;
+    }
+    true
 }
 
 #[inline]
@@ -507,15 +668,35 @@ fn succinct_csr_prefix_sum(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Resu
     if blk_span == 0 || node_idx == base_node {
         return Ok(blk_start);
     }
-    let mut lo = blk_start;
-    if blk_span < 255 {
-        for &b in &d[csr.deg_off + base_node..csr.deg_off + node_idx] {
-            if b == 255 {
+    let local_idx = node_idx - base_node;
+    let lo = if blk_span < 255 {
+        let blk_end_node = (base_node + 32).min(csr.ctx_count);
+        let degs = &d[csr.deg_off + base_node..csr.deg_off + blk_end_node];
+        if local_idx < 16 {
+            let mut sum = 0usize;
+            let mut has_ovf = false;
+            for &b in &degs[..local_idx] {
+                has_ovf |= b == 255;
+                sum += usize::from(b);
+            }
+            if has_ovf {
                 return Err("TGRLM06 unexpected CSR overflow byte in small block".to_string());
             }
-            lo += usize::from(b);
+            blk_start + sum
+        } else {
+            let mut tail = 0usize;
+            let mut has_ovf = false;
+            for &b in &degs[local_idx..] {
+                has_ovf |= b == 255;
+                tail += usize::from(b);
+            }
+            if has_ovf {
+                return Err("TGRLM06 unexpected CSR overflow byte in small block".to_string());
+            }
+            blk_end.checked_sub(tail).ok_or_else(|| "TGRLM06 CSR prefix-sum underflow".to_string())?
         }
     } else {
+        let mut lo = blk_start;
         let mut ovf_cursor: Option<usize> = None;
         for (i, &b) in d[csr.deg_off + base_node..csr.deg_off + node_idx].iter().enumerate() {
             let step = if b < 255 {
@@ -534,7 +715,8 @@ fn succinct_csr_prefix_sum(d: &[u8], csr: &SuccinctCsr, node_idx: usize) -> Resu
             };
             lo = lo.checked_add(step).ok_or_else(|| "TGRLM06 CSR prefix-sum overflow".to_string())?;
         }
-    }
+        lo
+    };
     if lo > blk_end || lo > csr.total_items {
         return Err("TGRLM06 CSR prefix-sum exceeded block checkpoint".to_string());
     }
@@ -594,12 +776,13 @@ fn validate_tgrlm_bow(
             return Err(format!("Invalid {fmt} sparse bow count"));
         }
         let num_blocks = ctx_c.div_ceil(32);
-        check_bounds(bow_rank_off, num_blocks, 8, hdr_size, d.len(), &format!("Invalid {fmt} bow_rank bounds"))?;
+        let rank_end = check_bounds(bow_rank_off, num_blocks, 8, hdr_size, d.len(), &format!("Invalid {fmt} bow_rank bounds"))?;
         check_bounds(bow_data_off, bow_count, 1, hdr_size, d.len(), &format!("Invalid {fmt} bow_data bounds"))?;
+        let rank_sub = &d[bow_rank_off..rank_end];
         let mut expected_cum = 0u64;
-        for blk in 0..num_blocks {
-            let bm = rd_u32(d, bow_rank_off + blk * 8);
-            let cum = u64::from(rd_u32(d, bow_rank_off + blk * 8 + 4));
+        for (blk, chunk) in rank_sub.as_chunks::<8>().0.iter().enumerate() {
+            let bm = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let cum = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
             if cum != expected_cum {
                 return Err(format!("Invalid {fmt} bow_rank cumulative offset"));
             }
@@ -672,49 +855,63 @@ fn validate_succinct_csr(
     }
     let num_blocks = ctx_count.div_ceil(32);
     let ckpt_len = num_blocks.checked_add(1).ok_or_else(|| format!("TGRLM05 {label} CSR overflow"))?;
-    check_bounds(ckpt_off, ckpt_len, 4, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} checkpoint bounds"))?;
-    check_bounds(deg_off, ctx_count, 1, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} degree bounds"))?;
-    if ovf_count > 0 {
-        check_bounds(ovf_off, ovf_count, 8, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} overflow bounds"))?;
+    let ckpt_end = check_bounds(ckpt_off, ckpt_len, 4, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} checkpoint bounds"))?;
+    let deg_end = check_bounds(deg_off, ctx_count, 1, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} degree bounds"))?;
+    let ovf_end = if ovf_count > 0 {
+        check_bounds(ovf_off, ovf_count, 8, HEADER_SIZE_TGRLM05, d.len(), &format!("Invalid TGRLM05 {label} overflow bounds"))?
     } else if ovf_off != 0 {
         return Err(format!("Invalid TGRLM05 {label} non-zero overflow offset with zero count"));
-    }
-    if rd_u32(d, ckpt_off) != 0 || (rd_u32(d, ckpt_off + num_blocks * 4) as usize) != total_items {
+    } else {
+        0
+    };
+    let ckpts = d[ckpt_off..ckpt_end].as_chunks::<4>().0;
+    let degs = &d[deg_off..deg_end];
+    let ovfs = if ovf_count > 0 { &d[ovf_off..ovf_end] } else { &[] };
+    if u32::from_le_bytes(ckpts[0]) != 0 || (u32::from_le_bytes(ckpts[num_blocks]) as usize) != total_items {
         return Err(format!("Invalid TGRLM05 {label} CSR checkpoint endpoints"));
     }
     let mut ovf_idx = 0usize;
+    let mut blk_start = 0usize;
     for blk in 0..num_blocks {
-        let blk_start = rd_u32(d, ckpt_off + blk * 4) as usize;
-        let blk_end = rd_u32(d, ckpt_off + (blk + 1) * 4) as usize;
+        let blk_end = u32::from_le_bytes(ckpts[blk + 1]) as usize;
         let blk_span = blk_end
             .checked_sub(blk_start)
             .ok_or_else(|| format!("Invalid TGRLM05 {label} CSR non-monotonic checkpoints"))?;
         let base_node = blk << 5;
         let end_node = (base_node + 32).min(ctx_count);
-        let mut sum = 0usize;
-        for node in base_node..end_node {
-            let b = d[deg_off + node];
-            let deg = if b < 255 {
-                usize::from(b)
-            } else {
-                if ovf_idx >= ovf_count {
-                    return Err(format!("Invalid TGRLM05 {label} CSR missing overflow entry"));
-                }
-                let ovf_node = rd_u32(d, ovf_off + ovf_idx * 8) as usize;
-                let exact_deg = rd_u32(d, ovf_off + ovf_idx * 8 + 4) as usize;
-                if ovf_node != node || exact_deg < 255 || exact_deg > blk_span {
-                    return Err(format!("Invalid TGRLM05 {label} CSR overflow entry"));
-                }
-                ovf_idx += 1;
-                exact_deg
-            };
-            sum = sum
-                .checked_add(deg)
-                .ok_or_else(|| format!("Invalid TGRLM05 {label} CSR degree sum overflow"))?;
+        if blk_span < 255 {
+            // Any byte == 255 forces sum >= 255 > blk_span, guaranteeing rejection without per-byte branching.
+            let sum: usize = degs[base_node..end_node].iter().map(|&b| usize::from(b)).sum();
+            if sum != blk_span {
+                return Err(format!("Invalid TGRLM05 {label} CSR block degree sum mismatch"));
+            }
+        } else {
+            let mut sum = 0usize;
+            for (offset, &b) in degs[base_node..end_node].iter().enumerate() {
+                let node = base_node + offset;
+                let deg = if b < 255 {
+                    usize::from(b)
+                } else {
+                    if ovf_idx >= ovf_count {
+                        return Err(format!("Invalid TGRLM05 {label} CSR missing overflow entry"));
+                    }
+                    let ovf_node = rd_u32(ovfs, ovf_idx * 8) as usize;
+                    let exact_deg = rd_u32(ovfs, ovf_idx * 8 + 4) as usize;
+                    if ovf_node != node || exact_deg < 255 || exact_deg > blk_span {
+                        return Err(format!("Invalid TGRLM05 {label} CSR overflow entry"));
+                    }
+                    ovf_idx += 1;
+                    exact_deg
+                };
+                sum = sum
+                    .checked_add(deg)
+                    .ok_or_else(|| format!("Invalid TGRLM05 {label} CSR degree sum overflow"))?;
+            }
+            if sum != blk_span {
+                return Err(format!("Invalid TGRLM05 {label} CSR block degree sum mismatch"));
+            }
         }
-        if sum != blk_span {
-            return Err(format!("Invalid TGRLM05 {label} CSR block degree sum mismatch"));
-        }
+        blk_start = blk_end;
     }
     if ovf_idx != ovf_count {
         return Err(format!("Invalid TGRLM05 {label} CSR overflow entry"));
@@ -759,6 +956,14 @@ impl FivegramLm {
             FivegramBackend::Tgrlm05 { .. } => "TGRLM05",
             FivegramBackend::Tgrlm06 { .. } => "TGRLM06",
         }
+    }
+
+    /// Returns `true` iff this 5-gram backend enforces 100% `G_2` bigram closure
+    /// (every higher-order n-gram `(..., w_{i-1}, w_i)` implies `(w_{i-1}, w_i)` exists
+    /// at level 0). Strictly `true` only for `TGRLM06`.
+    #[inline]
+    pub fn has_full_g2_closure(&self) -> bool {
+        matches!(self.backend, FivegramBackend::Tgrlm06 { .. })
     }
 
     fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
@@ -1083,17 +1288,18 @@ impl FivegramLm {
                     let ext_total_bytes = ext_payload_bytes
                         .checked_add(8)
                         .ok_or_else(|| "TGRLM06 ext_tok guard overflow".to_string())?;
-                    check_bounds(ext_tok_off, ext_total_bytes, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_tok bounds")?;
+                    let ext_end = check_bounds(ext_tok_off, ext_total_bytes, 1, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_tok bounds")?;
 
                     let ext_limit = if ext_pal_count > 0 {
                         if ext_pal_count > vocab_count || ext_pal_count > (1usize << w_ext) {
                             return Err("Invalid TGRLM06 ext_pal_count".to_string());
                         }
-                        check_bounds(ext_pal_off, ext_pal_count, 2, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_pal bounds")?;
+                        let ep_end = check_bounds(ext_pal_off, ext_pal_count, 2, HEADER_SIZE_TGRLM06, d.len(), "Invalid TGRLM06 ext_pal bounds")?;
+                        let ep_sub = &d[ext_pal_off..ep_end];
                         let mut lut = vec![u16::MAX; vocab_count].into_boxed_slice();
                         let mut prev_tok: Option<u16> = None;
-                        for idx in 0..ext_pal_count {
-                            let tok = rd_u16(d, ext_pal_off + idx * 2);
+                        for (idx, chunk) in ep_sub.as_chunks::<2>().0.iter().enumerate() {
+                            let tok = u16::from_le_bytes(*chunk);
                             if usize::from(tok) >= vocab_count || prev_tok.is_some_and(|p| tok <= p) {
                                 return Err("Invalid TGRLM06 ext_pal ordering or token ID".to_string());
                             }
@@ -1108,15 +1314,10 @@ impl FivegramLm {
                         }
                         vocab_count
                     };
-                    if ext_limit < (1usize << w_ext) {
-                        let w_usize = usize::from(w_ext);
-                        let mut bp = 0usize;
-                        for _ in 0..ctx_c {
-                            if usize::from(read_bits_u16(d, ext_tok_off, bp, w_ext)) >= ext_limit {
-                                return Err("Invalid TGRLM06 ext_tok value out of range".to_string());
-                            }
-                            bp += w_usize;
-                        }
+                    if ext_limit < (1usize << w_ext)
+                        && !validate_bitpacked_lt(&d[ext_tok_off..ext_end], 0, ctx_c, w_ext, ext_limit)
+                    {
+                        return Err("Invalid TGRLM06 ext_tok value out of range".to_string());
                     }
                     ext_bits[lvl - 1] = w_ext;
                 }
@@ -1172,6 +1373,16 @@ impl FivegramLm {
             vec![0i64; vocab_count].into_boxed_slice(),
         ];
 
+        let st_subs: [&[u8]; 3] = std::array::from_fn(|lvl_idx| {
+            let lvl = lvl_idx + 1;
+            if succ_targets_bytes[lvl] > 0 {
+                let base = levels[lvl].succ_targets_off;
+                &d[base..base + succ_targets_bytes[lvl] + 8]
+            } else {
+                &[]
+            }
+        });
+
         let mut node_lo = [0usize; 3];
         let mut item_lo = [0usize; 3];
         let mut bit_cursor = [0i64; 3];
@@ -1188,7 +1399,9 @@ impl FivegramLm {
             if n1_hi < node_lo[0] || n1_hi > levels[1].ctx_count {
                 return Err("Invalid TGRLM06 lvl1 node range".to_string());
             }
-            let n2_hi = if levels[1].ctx_count > 0 {
+            let n2_hi = if n1_hi == node_lo[0] {
+                node_lo[1]
+            } else if levels[1].ctx_count > 0 {
                 succinct_csr_prefix_sum(d, &levels[1].child_csr, n1_hi)?
             } else {
                 0
@@ -1196,7 +1409,9 @@ impl FivegramLm {
             if n2_hi < node_lo[1] || n2_hi > levels[2].ctx_count {
                 return Err("Invalid TGRLM06 lvl2 node range".to_string());
             }
-            let n3_hi = if levels[2].ctx_count > 0 {
+            let n3_hi = if n2_hi == node_lo[1] {
+                node_lo[2]
+            } else if levels[2].ctx_count > 0 {
                 succinct_csr_prefix_sum(d, &levels[2].child_csr, n2_hi)?
             } else {
                 0
@@ -1208,7 +1423,9 @@ impl FivegramLm {
 
             for lvl_idx in 0..3 {
                 let lvl = lvl_idx + 1;
-                let it_hi = if levels[lvl].ctx_count > 0 {
+                let it_hi = if node_hi[lvl_idx] == node_lo[lvl_idx] {
+                    item_lo[lvl_idx]
+                } else if levels[lvl].ctx_count > 0 {
                     succinct_csr_prefix_sum(d, &levels[lvl].succ_csr, node_hi[lvl_idx])?
                 } else {
                     0
@@ -1229,20 +1446,10 @@ impl FivegramLm {
                     if bit_end > max_bits {
                         return Err("Invalid TGRLM06 bitpacked succ_targets bit-length exceeded".to_string());
                     }
-                    if deg0 < (1usize << w) {
-                        let base = levels[lvl].succ_targets_off;
-                        let w_usize = usize::from(w);
-                        let mask = u64::from((1u32 << w) - 1);
-                        let max_r0 = deg0 as u64;
-                        let mut bp = bit_start as usize;
-                        for _ in 0..cnt {
-                            let byte_off = base + (bp >> 3);
-                            let word = u64::from_le_bytes(d[byte_off..byte_off + 8].try_into().unwrap());
-                            if ((word >> (bp & 7)) & mask) >= max_r0 {
-                                return Err("Invalid TGRLM06 succ_target rank >= deg_0".to_string());
-                            }
-                            bp += w_usize;
-                        }
+                    if deg0 < (1usize << w)
+                        && !validate_bitpacked_lt(st_subs[lvl_idx], bit_start as usize, cnt, w, deg0)
+                    {
+                        return Err("Invalid TGRLM06 succ_target rank >= deg_0".to_string());
                     }
                 }
                 bit_cursor[lvl_idx] = bit_end;
@@ -1292,6 +1499,9 @@ impl FivegramLm {
 
     #[inline]
     pub fn is_known_cp(&self, cp: u32) -> bool { self.cp_to_id(cp) != self.unknown_id }
+
+    #[inline]
+    pub fn is_known_id(&self, cp: u32) -> bool { self.id_of(cp) != self.unknown_id }
 
     #[inline]
     pub fn id_of(&self, cp: u32) -> u16 {
@@ -1384,7 +1594,7 @@ impl FivegramLm {
                         succinct_csr_range(d, &lm.succ_csr, node_idx)
                     };
                     if let Some(hit) = succ_rng
-                        .and_then(|(lo, hi)| bsearch_u16_strided(d, lm.succ_targets_off, lo, hi, 2, target))
+                        .and_then(|(lo, hi)| bsearch_u16_stride2(d, lm.succ_targets_off, lo, hi, target))
                     {
                         let q6 = read_u6_packed(d, lm.succ_probs_off, hit);
                         best_log10 = f64::from(prob_codebooks[lvl][q6]);
@@ -1404,7 +1614,7 @@ impl FivegramLm {
                     };
                     let nl = &levels[lvl + 1];
                     let Some(child) = child_rng
-                        .and_then(|(lo, hi)| bsearch_u16_strided(d, nl.ext_tok_off, lo, hi, 2, ids_full[n - 2 - lvl]))
+                        .and_then(|(lo, hi)| bsearch_u16_stride2(d, nl.ext_tok_off, lo, hi, ids_full[n - 2 - lvl]))
                     else {
                         break;
                     };
@@ -1435,7 +1645,7 @@ impl FivegramLm {
                 let lo0 = lvl0_succ_starts[n0] as usize;
                 let hi0 = lvl0_succ_starts[n0 + 1] as usize;
                 let hit0 = if lo0 < hi0 {
-                    bsearch_u16_strided(d, levels[0].succ_targets_off, lo0, hi0, 2, target)
+                    bsearch_u16_stride2(d, levels[0].succ_targets_off, lo0, hi0, target)
                 } else {
                     None
                 };
@@ -1576,7 +1786,7 @@ impl FivegramLm {
                     };
                     let nl = &levels[lvl + 1];
                     let Some(child) = child_rng
-                        .and_then(|(lo, hi)| bsearch_u16_strided(d, nl.ext_tok_off, lo, hi, 2, ids_full[n - 2 - lvl]))
+                        .and_then(|(lo, hi)| bsearch_u16_stride2(d, nl.ext_tok_off, lo, hi, ids_full[n - 2 - lvl]))
                     else {
                         break;
                     };
@@ -1688,7 +1898,7 @@ impl FivegramLm {
                     let hi = ctx.succ_hi[lvl] as usize;
                     if lo < hi {
                         let lm = &levels[lvl];
-                        if let Some(hit) = bsearch_u16_strided(d, lm.succ_targets_off, lo, hi, 2, target) {
+                        if let Some(hit) = bsearch_u16_stride2(d, lm.succ_targets_off, lo, hi, target) {
                             let q6 = read_u6_packed(d, lm.succ_probs_off, hit);
                             let p = f64::from(prob_codebooks[lvl][q6]);
                             return ((acc_bow + p) * std::f64::consts::LN_10, (lvl + 2) as u8);
@@ -1709,7 +1919,7 @@ impl FivegramLm {
                 let lo0 = ctx.succ_lo[0] as usize;
                 let hi0 = ctx.succ_hi[0] as usize;
                 let Some(hit0) = (lo0 < hi0)
-                    .then(|| bsearch_u16_strided(d, levels[0].succ_targets_off, lo0, hi0, 2, target))
+                    .then(|| bsearch_u16_stride2(d, levels[0].succ_targets_off, lo0, hi0, target))
                     .flatten()
                 else {
                     // O(1) lvl-0 bigram-miss early exit under 100% G_2 closure with exact Stolcke backoff.
@@ -1798,7 +2008,7 @@ impl FivegramLm {
                 }
                 let lo = lvl0_succ_starts[idx] as usize;
                 let hi = lvl0_succ_starts[idx + 1] as usize;
-                lo < hi && bsearch_u16_strided(self.data.as_slice(), levels[0].succ_targets_off, lo, hi, 2, r).is_some()
+                lo < hi && bsearch_u16_stride2(self.data.as_slice(), levels[0].succ_targets_off, lo, hi, r).is_some()
             }
         }
     }
@@ -3907,4 +4117,107 @@ print("JSON_OUT:" + json.dumps(out))
     let tgr6_bytes = build_custom_tgrlm06(vocab, [&o2, &o3, &o4, &o5]);
     (tcs_bytes, tgr4_bytes, tgr5_bytes, tgr6_bytes)
 }
+
+    #[test]
+    fn test_has_full_g2_closure_only_for_tgrlm06() {
+        let (tcs, tgr4, tgr5, tgr6) = build_matched_fivegram_backends();
+        assert!(!FivegramLm::from_bytes(tcs).unwrap().has_full_g2_closure());
+        assert!(!FivegramLm::from_bytes(tgr4).unwrap().has_full_g2_closure());
+        assert!(!FivegramLm::from_bytes(tgr5).unwrap().has_full_g2_closure());
+        assert!(FivegramLm::from_bytes(tgr6).unwrap().has_full_g2_closure());
+    }
+
+    #[test]
+    fn test_decode_single_utf8_cp_matches_std() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"ab",
+            b"\x7F",
+            b"\x80",
+            b"\xC0\xAF",       // overlong 2-byte
+            b"\xC2\xA9",       // '©'
+            b"\xE0\x80\x80",   // overlong 3-byte
+            b"\xE0\xA0\x80",   // U+0800
+            b"\xED\xA0\x80",   // surrogate U+D800
+            b"\xED\xBF\xBF",   // surrogate U+DFFF
+            "我".as_bytes(),
+            "我们".as_bytes(),
+            "\u{20000}".as_bytes(),
+            b"\xF0\x80\x80\x80", // overlong 4-byte
+            b"\xF4\x90\x80\x80", // > U+10FFFF
+            "<unk>".as_bytes(),
+        ];
+        for &s in samples {
+            let expected = std::str::from_utf8(s).ok().and_then(|st| {
+                let mut it = st.chars();
+                match (it.next(), it.next()) {
+                    (Some(c), None) => Some(c as u32),
+                    _ => None,
+                }
+            });
+            assert_eq!(decode_single_utf8_cp(s), expected, "mismatch on {s:?}");
+        }
+    }
+
+    #[test]
+    fn test_tgrlm06_counting_rank_exact_parity_with_sort_by() {
+        let verify_blob = |d: &[u8]| {
+            let fg = FivegramLm::from_bytes(d.to_vec()).expect("valid TGRLM06");
+            let vocab_count = rd_u32(d, 28) as usize;
+            let vocab_offset = rd_u64(d, 40) as usize;
+            let vocab_bytes = rd_u64(d, 48) as usize;
+            let quant0 = parse_quant_table(d, 88, 1e9)[0];
+            let vb = &d[vocab_offset..vocab_offset + vocab_bytes];
+
+            let mut id2cp: Vec<Option<u32>> = Vec::with_capacity(vocab_count);
+            let mut unigram_log10: Vec<f64> = Vec::with_capacity(vocab_count);
+            let mut pos = 0usize;
+            for _ in 0..vocab_count {
+                let tok_len = rd_u16(vb, pos) as usize;
+                let tok = &vb[pos + 2..pos + 2 + tok_len];
+                let q = vb[pos + 2 + tok_len];
+                unigram_log10.push(quant0.pmin + f64::from(q) * quant0.pstep);
+                let one = std::str::from_utf8(tok).ok().and_then(|s| {
+                    let mut it = s.chars();
+                    match (it.next(), it.next()) {
+                        (Some(c), None) => Some(c as u32),
+                        _ => None,
+                    }
+                });
+                id2cp.push(one);
+                pos += 2 + tok_len + 2;
+            }
+
+            let mut order: Vec<usize> = (0..vocab_count).collect();
+            order.sort_by(|&a, &b| unigram_log10[b].total_cmp(&unigram_log10[a]));
+            let mut ref_rank: HashMap<u32, usize> = HashMap::with_capacity(vocab_count);
+            for (rank, &id) in order.iter().enumerate() {
+                if let Some(cp) = id2cp[id] {
+                    ref_rank.insert(cp, rank + 1);
+                }
+            }
+            for (&cp, &expected) in &ref_rank {
+                assert_eq!(
+                    fg.freq_rank(cp),
+                    expected,
+                    "freq_rank mismatch for U+{cp:04X}: got {} vs sort_by {expected}",
+                    fg.freq_rank(cp)
+                );
+            }
+            assert_eq!(fg.freq_rank(0x10FFFE), usize::MAX);
+        };
+
+        // 1. Synthetic multi-width TGRLM06 (1120 vocab entries with many tie buckets).
+        let (_, synth_tgr6, _) = build_matched_tgrlm05_and_tgrlm06();
+        verify_blob(&synth_tgr6);
+
+        // 2. Real production TGRLM06-Max (19,500 vocab entries) when present on disk.
+        let real_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/tiger-fivegram-tgrlm06-max.bin");
+        if real_path.is_file() {
+            let raw = fs::read(&real_path).expect("read real TGRLM06-Max");
+            verify_blob(&raw);
+        }
+    }
 }

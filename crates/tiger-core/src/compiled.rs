@@ -60,8 +60,19 @@ pub(crate) fn write_le_u24(v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn read_le_u32(b: &[u8]) -> u32 {
+pub(crate) fn read_le_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Read the 4-way big-endian-comparable `u16` tuple `(id1, id2, id3, id4)` from a 10-byte `words35` row
+/// with a single 64-bit little-endian load and register swizzle.
+#[inline]
+fn read_w35_key(row: &[u8]) -> u64 {
+    let raw = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+    ((raw & 0xFFFF) << 48)
+        | ((raw & 0xFFFF_0000) << 16)
+        | ((raw >> 16) & 0xFFFF_0000)
+        | (raw >> 48)
 }
 
 /// 3-byte little-endian Unicode scalar value (`0..=0x10FFFF`), lossless for every Rust `char`.
@@ -112,30 +123,6 @@ impl FixedKey for Cp24 {
     #[inline]
     fn cmp_row(row: &[u8], key: &Self) -> Option<Ordering> {
         (row.len() >= 3).then(|| read_le_u24(row).cmp(&(key.0 as u32)))
-    }
-}
-
-/// 3-byte little-endian unsigned 24-bit table key (e.g. `pack_code24`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub(crate) struct U24Key(pub(crate) u32);
-
-impl Fixed for U24Key {
-    const SIZE: usize = 3;
-    #[inline]
-    fn read(b: &[u8]) -> Option<Self> {
-        (b.len() >= 3).then(|| U24Key(read_le_u24(b)))
-    }
-    #[inline]
-    fn write(&self, out: &mut Vec<u8>) {
-        write_le_u24(self.0, out);
-    }
-}
-
-impl FixedKey for U24Key {
-    #[inline] fn first_u32(&self) -> Option<u32> { Some(self.0) }
-    #[inline]
-    fn cmp_row(row: &[u8], key: &Self) -> Option<Ordering> {
-        (row.len() >= 3).then(|| read_le_u24(row).cmp(&key.0))
     }
 }
 
@@ -421,6 +408,16 @@ impl Table {
         None
     }
     #[inline]
+    pub fn find_u24_in_range<const STRIDE: usize>(&self, key: u32, lo: usize, hi: usize) -> Option<usize> {
+        let hi = hi.min(self.count);
+        if lo >= hi || self.stride != STRIDE || STRIDE < 3 {
+            return None;
+        }
+        let rows = self.data()?.as_chunks::<STRIDE>().0.get(lo..hi)?;
+        let idx = rows.partition_point(|r| read_le_u24(r) < key);
+        (idx < rows.len() && read_le_u24(&rows[idx]) == key).then_some(lo + idx)
+    }
+    #[inline]
     pub fn find<K: FixedKey>(&self, key: &K) -> Option<usize> {
         if self.count == 0 || self.stride < K::SIZE { return None; }
         if let (Some(coarse_lock), Some(k0)) = (&self.coarse, key.first_u32()) {
@@ -440,12 +437,6 @@ impl Table {
             return self.find_in_range(key, lo, hi);
         }
         self.find_in_range(key, 0, self.count)
-    }
-    #[inline]
-    pub fn find_row<K: FixedKey>(&self, key: &K) -> Option<&[u8]> {
-        let idx = self.find(key)?;
-        let start = self.offset + idx * self.stride;
-        self.bytes.get(start..start + self.stride)
     }
 }
 
@@ -474,8 +465,8 @@ impl LmVocab {
         let mut bmp: Box<[u16; 65_536]> = vec![u16::MAX; 65_536].into_boxed_slice().try_into().unwrap();
         let mut non_bmp_start = self.table.count;
         if let Some(data) = self.table.data() {
-            for i in 0..self.table.count {
-                let cp = read_le_u24(&data[i * 3..]);
+            for (i, row) in data.as_chunks::<3>().0.iter().enumerate() {
+                let cp = read_le_u24(row);
                 if cp < 65_536 {
                     bmp[cp as usize] = i as u16;
                 } else {
@@ -497,18 +488,9 @@ impl LmVocab {
             let v = idx.bmp[cp as usize];
             return (v != u16::MAX).then_some(v);
         }
-        let data = self.table.data()?;
-        let mut lo = idx.non_bmp_start;
-        let mut hi = self.table.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match read_le_u24(&data[mid * 3..]).cmp(&cp) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(mid as u16),
-            }
-        }
-        None
+        let rows = self.table.data()?.as_chunks::<3>().0.get(idx.non_bmp_start..)?;
+        let pos = rows.partition_point(|r| read_le_u24(r) < cp);
+        (pos < rows.len() && read_le_u24(&rows[pos]) == cp).then_some((idx.non_bmp_start + pos) as u16)
     }
     #[inline]
     pub fn char_at(&self, id: u16) -> Option<char> {
@@ -560,6 +542,13 @@ pub(crate) struct MappedCharMeta {
 impl MappedCharMeta {
     pub fn new(vocab: Arc<LmVocab>, table: Table, scales: [QuantScale; 5], present_count: usize) -> Self {
         Self { vocab, table, scales, present_count }
+    }
+    #[inline]
+    pub fn get_by_id(&self, id: u16) -> Option<CharLmMeta> {
+        if self.table.count == 0 {
+            return None;
+        }
+        self.decode_row(self.table.row(usize::from(id))?)
     }
     #[inline]
     fn decode_row(&self, row: &[u8]) -> Option<CharLmMeta> {
@@ -638,18 +627,11 @@ impl<V: QuantFloat> MappedStore<char, V> for MappedIdVal<V> {
     fn get(&self, &ch: &char) -> Option<V> {
         if self.table.count == 0 { return None; }
         let target = self.vocab.id(ch)?;
-        let data = self.table.data()?;
-        let (mut lo, mut hi) = (0usize, self.table.count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = &data[mid * 4..];
-            match read_le_u16(row).cmp(&target) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(V::from_f64(self.scale.decode(read_le_u16(&row[2..])))),
-            }
-        }
-        None
+        let rows = self.table.data()?.as_chunks::<4>().0;
+        let idx = rows.partition_point(|r| u16::from_le_bytes([r[0], r[1]]) < target);
+        rows.get(idx)
+            .filter(|r| u16::from_le_bytes([r[0], r[1]]) == target)
+            .map(|r| V::from_f64(self.scale.decode(u16::from_le_bytes([r[2], r[3]]))))
     }
     fn len(&self) -> usize { self.table.count }
     fn items(&self) -> Vec<(char, V)> {
@@ -695,6 +677,32 @@ impl<V> MappedPairCsr<V> {
     pub fn new(vocab: Arc<LmVocab>, table: Table, csr: Table, scale: QuantScale) -> Self {
         Self { vocab, table, csr, scale, _marker: PhantomData }
     }
+    #[inline]
+    pub fn csr_range_by_id(&self, id0: u16) -> Option<(u32, u32)> {
+        if self.table.count == 0 {
+            return None;
+        }
+        csr_bounds(&self.csr, id0, self.table.count).map(|(lo, hi)| (lo as u32, hi as u32))
+    }
+}
+
+impl<V: QuantFloat> MappedPairCsr<V> {
+    #[inline]
+    pub fn lookup_in_range(&self, lo: usize, hi: usize, id1: u16) -> Option<V> {
+        let rows = self.table.data()?.as_chunks::<4>().0.get(lo..hi)?;
+        let idx = rows.partition_point(|r| u16::from_le_bytes([r[0], r[1]]) < id1);
+        rows.get(idx)
+            .filter(|r| u16::from_le_bytes([r[0], r[1]]) == id1)
+            .map(|r| V::from_f64(self.scale.decode(u16::from_le_bytes([r[2], r[3]]))))
+    }
+    #[inline]
+    pub fn get_by_ids(&self, id0: u16, id1: u16) -> Option<V> {
+        if self.table.count == 0 {
+            return None;
+        }
+        let (lo, hi) = csr_bounds(&self.csr, id0, self.table.count)?;
+        self.lookup_in_range(lo, hi, id1)
+    }
 }
 
 impl<V: QuantFloat> MappedStore<(char, char), V> for MappedPairCsr<V> {
@@ -703,18 +711,7 @@ impl<V: QuantFloat> MappedStore<(char, char), V> for MappedPairCsr<V> {
         if self.table.count == 0 { return None; }
         let id0 = self.vocab.id(c0)?;
         let id1 = self.vocab.id(c1)?;
-        let (mut lo, mut hi) = csr_bounds(&self.csr, id0, self.table.count)?;
-        let data = self.table.data()?;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = &data[mid * 4..];
-            match read_le_u16(row).cmp(&id1) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(V::from_f64(self.scale.decode(read_le_u16(&row[2..])))),
-            }
-        }
-        None
+        self.get_by_ids(id0, id1)
     }
     fn len(&self) -> usize { self.table.count }
     fn items(&self) -> Vec<((char, char), V)> {
@@ -766,6 +763,57 @@ impl MappedTrigramCsr {
     pub fn new(vocab: Arc<LmVocab>, table: Table, csr: Table, scale: QuantScale) -> Self {
         Self { vocab, table, csr, scale }
     }
+    #[inline]
+    pub fn prefix_range_by_ids(&self, id0: u16, id1: u16) -> (u32, u32) {
+        if self.table.count == 0 {
+            return (0, 0);
+        }
+        let Some((row_lo, row_hi)) = csr_bounds(&self.csr, id0, self.table.count) else {
+            return (0, 0);
+        };
+        let Some(rows) = self.table.data().and_then(|d| d.as_chunks::<6>().0.get(row_lo..row_hi)) else {
+            return (0, 0);
+        };
+        let lo_rel = rows.partition_point(|r| u16::from_le_bytes([r[0], r[1]]) < id1);
+        if lo_rel >= rows.len() || u16::from_le_bytes([rows[lo_rel][0], rows[lo_rel][1]]) != id1 {
+            return (0, 0);
+        }
+        let next = lo_rel + 1;
+        if next >= rows.len() || u16::from_le_bytes([rows[next][0], rows[next][1]]) != id1 {
+            return ((row_lo + lo_rel) as u32, (row_lo + next) as u32);
+        }
+        let hi_rel = next + 1 + rows[next + 1..].partition_point(|r| u16::from_le_bytes([r[0], r[1]]) == id1);
+        ((row_lo + lo_rel) as u32, (row_lo + hi_rel) as u32)
+    }
+    #[inline]
+    pub fn lookup_in_range(&self, lo: usize, hi: usize, id2: u16) -> Option<f64> {
+        let rows = self.table.data()?.as_chunks::<6>().0.get(lo..hi)?;
+        let idx = rows.partition_point(|r| u16::from_le_bytes([r[2], r[3]]) < id2);
+        rows.get(idx)
+            .filter(|r| u16::from_le_bytes([r[2], r[3]]) == id2)
+            .map(|r| self.scale.decode(u16::from_le_bytes([r[4], r[5]])))
+    }
+    #[inline]
+    pub fn get_by_ids(&self, id0: u16, id1: u16, id2: u16) -> Option<f64> {
+        if self.table.count == 0 {
+            return None;
+        }
+        let target = (u32::from(id1) << 16) | u32::from(id2);
+        let (lo, hi) = csr_bounds(&self.csr, id0, self.table.count)?;
+        let rows = self.table.data()?.as_chunks::<6>().0.get(lo..hi)?;
+        let idx = rows.partition_point(|r| {
+            let rk = (u32::from(u16::from_le_bytes([r[0], r[1]])) << 16)
+                | u32::from(u16::from_le_bytes([r[2], r[3]]));
+            rk < target
+        });
+        rows.get(idx)
+            .filter(|r| {
+                ((u32::from(u16::from_le_bytes([r[0], r[1]])) << 16)
+                    | u32::from(u16::from_le_bytes([r[2], r[3]])))
+                    == target
+            })
+            .map(|r| self.scale.decode(u16::from_le_bytes([r[4], r[5]])))
+    }
 }
 
 impl MappedStore<(char, char, char), f64> for MappedTrigramCsr {
@@ -775,20 +823,7 @@ impl MappedStore<(char, char, char), f64> for MappedTrigramCsr {
         let id0 = self.vocab.id(c0)?;
         let id1 = self.vocab.id(c1)?;
         let id2 = self.vocab.id(c2)?;
-        let target = (u32::from(id1) << 16) | u32::from(id2);
-        let (mut lo, mut hi) = csr_bounds(&self.csr, id0, self.table.count)?;
-        let data = self.table.data()?;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = &data[mid * 6..];
-            let rk = (u32::from(read_le_u16(row)) << 16) | u32::from(read_le_u16(&row[2..]));
-            match rk.cmp(&target) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(self.scale.decode(read_le_u16(&row[4..]))),
-            }
-        }
-        None
+        self.get_by_ids(id0, id1, id2)
     }
     fn len(&self) -> usize { self.table.count }
     fn items(&self) -> Vec<((char, char, char), f64)> {
@@ -850,6 +885,216 @@ impl MappedWordsShort {
     ) -> Self {
         Self { vocab, words2, words35, csr35, scale35 }
     }
+
+    #[inline]
+    pub fn vocab(&self) -> &LmVocab {
+        &self.vocab
+    }
+
+    #[inline]
+    pub fn has_words35(&self) -> bool {
+        self.words35.count > 0
+    }
+
+    #[inline]
+    pub fn words2_range_by_id(&self, id0: u16) -> (u32, u32) {
+        self.words2.csr_range_by_id(id0).unwrap_or((0, 0))
+    }
+
+    #[inline]
+    pub fn lookup_w2_in_range(&self, lo: usize, hi: usize, id1: u16) -> Option<f64> {
+        self.words2.lookup_in_range(lo, hi, id1)
+    }
+
+    #[inline]
+    pub fn words35_prefix_range(&self, id0: u16, prefix_lo: u64, prefix_hi: u64) -> (u32, u32) {
+        if self.words35.count == 0 {
+            return (0, 0);
+        }
+        let Some((row_lo, row_hi)) = csr_bounds(&self.csr35, id0, self.words35.count) else {
+            return (0, 0);
+        };
+        let Some(rows) = self.words35.data().and_then(|d| d.as_chunks::<10>().0.get(row_lo..row_hi)) else {
+            return (0, 0);
+        };
+        let lo_rel = rows.partition_point(|r| read_w35_key(r) < prefix_lo);
+        if lo_rel >= rows.len() || read_w35_key(&rows[lo_rel]) > prefix_hi {
+            return (0, 0);
+        }
+        let next = lo_rel + 1;
+        if next >= rows.len() || read_w35_key(&rows[next]) > prefix_hi {
+            return ((row_lo + lo_rel) as u32, (row_lo + next) as u32);
+        }
+        let hi_rel = next + 1 + rows[next + 1..].partition_point(|r| read_w35_key(r) <= prefix_hi);
+        ((row_lo + lo_rel) as u32, (row_lo + hi_rel) as u32)
+    }
+
+    #[inline]
+    pub fn lookup_w35_in_range(&self, lo: usize, hi: usize, target: u64) -> Option<f64> {
+        let rows = self.words35.data()?.as_chunks::<10>().0.get(lo..hi)?;
+        let idx = rows.partition_point(|r| read_w35_key(r) < target);
+        rows.get(idx)
+            .filter(|r| read_w35_key(*r) == target)
+            .map(|r| self.scale35.decode(u16::from_le_bytes([r[8], r[9]])))
+    }
+
+    /// Direct suffix word-cohesion lookup across lengths `2..=5` resolving each vocab ID at most once.
+    #[inline]
+    pub fn best_suffix_cohesion(&self, zh_tail: &[char], tlen: usize, ch: char) -> (f64, u8) {
+        if tlen == 0 || self.vocab.len() == 0 {
+            return (0.0, 0);
+        }
+        let Some(cp_id) = self.vocab.id(ch) else {
+            return (0.0, 0);
+        };
+        let Some(v0) = self.vocab.id(zh_tail[tlen - 1]) else {
+            return (0.0, 0);
+        };
+        let mut best_w = 0.0_f64;
+        let mut best_w_len = 0_u8;
+        if let Some(b) = self.words2.get_by_ids(v0, cp_id) {
+            if b > best_w || (b == best_w && 2 > best_w_len) {
+                best_w = b;
+                best_w_len = 2;
+            }
+        }
+        if tlen < 2 || self.words35.count == 0 {
+            return (best_w, best_w_len);
+        }
+        let Some(v1) = self.vocab.id(zh_tail[tlen - 2]) else {
+            return (best_w, best_w_len);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v1, self.words35.count) {
+            let t3 = (u64::from(v0) << 48) | (u64::from(cp_id) << 32) | 0x0000_0000_FFFF_FFFF;
+            if let Some(b) = self.lookup_w35_in_range(lo, hi, t3) {
+                if b > best_w || (b == best_w && 3 > best_w_len) {
+                    best_w = b;
+                    best_w_len = 3;
+                }
+            }
+        }
+        if tlen < 3 {
+            return (best_w, best_w_len);
+        }
+        let Some(v2) = self.vocab.id(zh_tail[tlen - 3]) else {
+            return (best_w, best_w_len);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v2, self.words35.count) {
+            let t4 = (u64::from(v1) << 48)
+                | (u64::from(v0) << 32)
+                | (u64::from(cp_id) << 16)
+                | 0x0000_0000_0000_FFFF;
+            if let Some(b) = self.lookup_w35_in_range(lo, hi, t4) {
+                if b > best_w || (b == best_w && 4 > best_w_len) {
+                    best_w = b;
+                    best_w_len = 4;
+                }
+            }
+        }
+        if tlen < 4 {
+            return (best_w, best_w_len);
+        }
+        let Some(v3) = self.vocab.id(zh_tail[tlen - 4]) else {
+            return (best_w, best_w_len);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v3, self.words35.count) {
+            let t5 = (u64::from(v2) << 48)
+                | (u64::from(v1) << 32)
+                | (u64::from(v0) << 16)
+                | u64::from(cp_id);
+            if let Some(b) = self.lookup_w35_in_range(lo, hi, t5) {
+                if b > best_w || (b == best_w && 5 > best_w_len) {
+                    best_w = b;
+                    best_w_len = 5;
+                }
+            }
+        }
+        (best_w, best_w_len)
+    }
+
+    /// Direct 3-gram suffix word bonus `(best_word_bonus, raw_best_w_matched)` resolving each vocab ID at most once.
+    #[inline]
+    pub fn best_suffix_word_bonus_3g(
+        &self,
+        zh_tail: &[char],
+        tlen: usize,
+        ch: char,
+        matched_order: u8,
+    ) -> (f64, f64) {
+        if tlen == 0 || self.vocab.len() == 0 {
+            return (0.0, 0.0);
+        }
+        let Some(cp_id) = self.vocab.id(ch) else {
+            return (0.0, 0.0);
+        };
+        let Some(v0) = self.vocab.id(zh_tail[tlen - 1]) else {
+            return (0.0, 0.0);
+        };
+        let (mut best_word_bonus, mut raw_best_w_matched) = (0.0_f64, 0.0_f64);
+        if let Some(raw_bonus) = self.words2.get_by_ids(v0, cp_id) {
+            let bonus = if matched_order >= 2 && raw_bonus < 1.6 {
+                raw_bonus * 0.75
+            } else {
+                raw_bonus
+            };
+            if bonus > best_word_bonus {
+                best_word_bonus = bonus;
+                raw_best_w_matched = raw_bonus;
+            }
+        }
+        if tlen < 2 || self.words35.count == 0 {
+            return (best_word_bonus, raw_best_w_matched);
+        }
+        let Some(v1) = self.vocab.id(zh_tail[tlen - 2]) else {
+            return (best_word_bonus, raw_best_w_matched);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v1, self.words35.count) {
+            let t3 = (u64::from(v0) << 48) | (u64::from(cp_id) << 32) | 0x0000_0000_FFFF_FFFF;
+            if let Some(raw_bonus) = self.lookup_w35_in_range(lo, hi, t3) {
+                if raw_bonus > best_word_bonus {
+                    best_word_bonus = raw_bonus;
+                    raw_best_w_matched = raw_bonus;
+                }
+            }
+        }
+        if tlen < 3 {
+            return (best_word_bonus, raw_best_w_matched);
+        }
+        let Some(v2) = self.vocab.id(zh_tail[tlen - 3]) else {
+            return (best_word_bonus, raw_best_w_matched);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v2, self.words35.count) {
+            let t4 = (u64::from(v1) << 48)
+                | (u64::from(v0) << 32)
+                | (u64::from(cp_id) << 16)
+                | 0x0000_0000_0000_FFFF;
+            if let Some(raw_bonus) = self.lookup_w35_in_range(lo, hi, t4) {
+                if raw_bonus > best_word_bonus {
+                    best_word_bonus = raw_bonus;
+                    raw_best_w_matched = raw_bonus;
+                }
+            }
+        }
+        if tlen < 4 {
+            return (best_word_bonus, raw_best_w_matched);
+        }
+        let Some(v3) = self.vocab.id(zh_tail[tlen - 4]) else {
+            return (best_word_bonus, raw_best_w_matched);
+        };
+        if let Some((lo, hi)) = csr_bounds(&self.csr35, v3, self.words35.count) {
+            let t5 = (u64::from(v2) << 48)
+                | (u64::from(v1) << 32)
+                | (u64::from(v0) << 16)
+                | u64::from(cp_id);
+            if let Some(raw_bonus) = self.lookup_w35_in_range(lo, hi, t5) {
+                if raw_bonus > best_word_bonus {
+                    best_word_bonus = raw_bonus;
+                    raw_best_w_matched = raw_bonus;
+                }
+            }
+        }
+        (best_word_bonus, raw_best_w_matched)
+    }
 }
 
 impl MappedStore<[char; 5], f64> for MappedWordsShort {
@@ -881,22 +1126,8 @@ impl MappedStore<[char; 5], f64> for MappedWordsShort {
             | (u64::from(id2) << 32)
             | (u64::from(id3) << 16)
             | u64::from(id4);
-        let (mut lo, mut hi) = csr_bounds(&self.csr35, id0, self.words35.count)?;
-        let data = self.words35.data()?;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = &data[mid * 10..];
-            let rk = (u64::from(read_le_u16(row)) << 48)
-                | (u64::from(read_le_u16(&row[2..])) << 32)
-                | (u64::from(read_le_u16(&row[4..])) << 16)
-                | u64::from(read_le_u16(&row[6..]));
-            match rk.cmp(&target) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(self.scale35.decode(read_le_u16(&row[8..]))),
-            }
-        }
-        None
+        let (lo, hi) = csr_bounds(&self.csr35, id0, self.words35.count)?;
+        self.lookup_w35_in_range(lo, hi, target)
     }
     fn len(&self) -> usize { self.words2.len() + self.words35.count }
     fn items(&self) -> Vec<([char; 5], f64)> {
@@ -971,6 +1202,14 @@ pub(crate) struct FrozenMap<K, V, M> {
 
 impl<K: Eq + Hash, V: Copy, M: MappedStore<K, V>> FrozenMap<K, V, M> {
     pub fn mapped(store: M) -> Self { Self { owned: OnceLock::new(), mapped: Some(store) } }
+    #[inline]
+    pub fn mapped_ref(&self) -> Option<&M> {
+        if self.owned.get().is_some() {
+            None
+        } else {
+            self.mapped.as_ref()
+        }
+    }
     #[inline]
     pub fn lookup(&self, key: &K) -> Option<V> {
         if let Some(m) = self.owned.get() { return m.get(key).copied(); }
@@ -1494,8 +1733,9 @@ fn load_backing(
             17 => 4,
             _ => 0,
         };
-        let coarse = (count >= 1024 && matches!(i, 0 | 1 | 4 | 17))
-            .then(|| Arc::new(OnceLock::new()));
+        // Only table 17 (compound2.dir) uses Table::find; dict.meta uses O(1) BMP index,
+        // and dict.codes / dict.prefixes use 677-entry 2-letter prefix tables.
+        let coarse = (count >= 1024 && i == 17).then(|| Arc::new(OnceLock::new()));
         tables.push(Table { bytes: Arc::clone(&bytes), offset, count, stride, key_bytes, coarse });
         end = next;
     }

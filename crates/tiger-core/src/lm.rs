@@ -1,4 +1,6 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 use crate::compiled::{
     FrozenMap, LmVocab, MappedCharMeta, MappedIdVal, MappedPairCsr, MappedTrigramCsr,
     MappedWordsShort, QUANT_COUNT, QuantScale, Table,
@@ -45,9 +47,149 @@ pub(crate) struct ZhStepBreakdown {
     pub hist_depth: u8,
 }
 
+/// Pre-resolved `words2` / `words35` (and 3-gram `bigrams` / `trigrams` when no 5-gram is mounted)
+/// CSR prefix ranges for a DP node's `zh_tail`, amortizing vocab ID lookups and prefix-range
+/// binary searches across all sibling candidate edges extended from the same beam node.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedZhTail {
+    w2_lo: u32,
+    w2_hi: u32,
+    w3_lo: u32,
+    w3_hi: u32,
+    w4_lo: u32,
+    w4_hi: u32,
+    w5_lo: u32,
+    w5_hi: u32,
+    bi_lo: u32,
+    bi_hi: u32,
+    tri_lo: u32,
+    tri_hi: u32,
+    c1_ln_bow1: f64,
+    zh_tail: [char; 5],
+    w3_id1: u16,
+    w4_id1: u16,
+    w4_id2: u16,
+    w5_id1: u16,
+    w5_id2: u16,
+    w5_id3: u16,
+    tlen: u8,
+    mapped: bool,
+    has_3g_ctx: bool,
+    has_c1_bow: bool,
+}
+
+impl Default for ResolvedZhTail {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl ResolvedZhTail {
+    /// Empty `ResolvedZhTail` corresponding to an empty Chinese suffix.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            w2_lo: 0,
+            w2_hi: 0,
+            w3_lo: 0,
+            w3_hi: 0,
+            w4_lo: 0,
+            w4_hi: 0,
+            w5_lo: 0,
+            w5_hi: 0,
+            bi_lo: 0,
+            bi_hi: 0,
+            tri_lo: 0,
+            tri_hi: 0,
+            c1_ln_bow1: 0.0,
+            zh_tail: ['\0'; 5],
+            w3_id1: 0,
+            w4_id1: 0,
+            w4_id2: 0,
+            w5_id1: 0,
+            w5_id2: 0,
+            w5_id3: 0,
+            tlen: 0,
+            mapped: false,
+            has_3g_ctx: false,
+            has_c1_bow: false,
+        }
+    }
+
+    /// Number of tracked Chinese tail characters (`0..=5`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.tlen as usize
+    }
+
+    /// Returns `true` when no Chinese tail characters are tracked.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.tlen == 0
+    }
+
+    /// Most recent Chinese character in the resolved tail, if any.
+    #[inline]
+    pub const fn last_char(&self) -> Option<char> {
+        if self.tlen > 0 {
+            Some(self.zh_tail[self.tlen as usize - 1])
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn apply_oov_compound_rescue_formula(
+    base: f64,
+    matched_order: u8,
+    hist_depth: u8,
+    observed_bigram: bool,
+    best_w: f64,
+    best_w_len: u8,
+) -> (f64, f64) {
+    if best_w < 0.45 {
+        return (base, best_w);
+    }
+    if !observed_bigram {
+        if best_w >= 1.2 {
+            return (base + 4.6 + 0.5 * (best_w - 1.2), best_w);
+        } else if best_w >= 0.72 {
+            return (base + 3.2 + 1.5 * (best_w - 0.72), best_w);
+        } else {
+            return (base + 1.6 + 3.2 * (best_w - 0.45), best_w);
+        }
+    } else if best_w >= 2.08 && matched_order < 4 {
+        let extra = if matched_order <= 2 && hist_depth >= 2 { 2.05 } else { 1.20 };
+        return (base.max(-3.0) + extra, best_w);
+    } else {
+        let gentle = if best_w >= 0.68 { ((best_w - 0.62) * 0.58).clamp(0.0, 0.60) } else { 0.0 };
+        let backoff_word_boost = if best_w >= 0.52 && matched_order < 4 {
+            if best_w_len >= 3 && matched_order < best_w_len {
+                ((best_w - 0.45) * 1.45 + 0.45).clamp(0.0, 1.75)
+            } else if matched_order <= 2 && hist_depth >= 2 && base < -3.0 {
+                let sev = ((-3.0 - base) * 0.25).clamp(0.0, 1.0);
+                let w_term = ((best_w - 0.50) * 1.35).clamp(0.0, 1.35);
+                0.30 * w_term + 0.70 * w_term * sev
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let boost = gentle.max(backoff_word_boost);
+        if boost > 0.0 {
+            return (base + boost, best_w);
+        }
+    }
+    (base, best_w)
+}
+
 const COMPOUND2_MIN_W: f64 = 1.05;
 const COMPOUND2_MAX_PER_KEY: usize = 6;
 const COMPOUND2_MAX_SLOT_RANK: usize = 36;
+#[cfg(test)]
 const COMPOUND2_BLOCK: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +204,7 @@ pub(crate) struct Compound2Entry {
     pub dict_rank2: u16,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct Compound2Block {
     ranges: Vec<(usize, usize)>,
@@ -72,6 +215,7 @@ struct Compound2Block {
 struct MappedCompound2 {
     dir: Table,
     entries: Table,
+    #[cfg(test)]
     blocks: OnceLock<Box<[OnceLock<Compound2Block>]>>,
 }
 
@@ -472,13 +616,19 @@ impl ZhLm {
             pair_cohesion,
             max_pair_cohesion_first,
             compound2_index: HashMap::new(),
-            mapped_compound2: Some(MappedCompound2 { dir, entries, blocks: OnceLock::new() }),
+            mapped_compound2: Some(MappedCompound2 {
+                dir,
+                entries,
+                #[cfg(test)]
+                blocks: OnceLock::new(),
+            }),
             fivegram: None,
             neural: None,
             phrase_count,
         })
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn lookup_compound2(&self, key4: [u8; 4]) -> &[Compound2Entry] {
         if let Some(mc) = &self.mapped_compound2 {
@@ -516,8 +666,34 @@ impl ZhLm {
         self.compound2_index.get(&key4).map(|b| &**b).unwrap_or(&[])
     }
 
+    /// Populate `out` with the 4-key (`2+2`) compound lattice bridge entries for `key4`
+    /// without materializing `Compound2Block` `OnceLock` caches when backed by mapped tables.
+    #[inline]
+    pub(crate) fn lookup_compound2_into(&self, key4: [u8; 4], out: &mut Vec<Compound2Entry>) {
+        out.clear();
+        if let Some(mc) = &self.mapped_compound2 {
+            let Some(dir_idx) = mc.dir.find(&u32::from_be_bytes(key4)) else { return; };
+            let Some((_, start, len)) = mc.dir.read::<(u32, u32, u32)>(dir_idx) else { return; };
+            let s = start as usize;
+            let e = s.saturating_add(len as usize).min(mc.entries.count);
+            for idx in s..e {
+                if let Some(item) = mc.entries.read::<Compound2Entry>(idx) {
+                    out.push(item);
+                }
+            }
+            return;
+        }
+        if let Some(slice) = self.compound2_index.get(&key4) {
+            out.extend_from_slice(slice);
+        }
+    }
+
     pub fn set_fivegram(&mut self, fg: FivegramLm) { self.fivegram = Some(fg); }
     pub fn has_fivegram(&self) -> bool { self.fivegram.is_some() }
+    #[inline]
+    pub fn has_full_g2_closure(&self) -> bool {
+        self.fivegram.as_ref().is_some_and(FivegramLm::has_full_g2_closure)
+    }
     pub fn set_neural(&mut self, nn: TinyTransformerLm) { self.neural = Some(nn); }
     pub fn has_neural(&self) -> bool { self.neural.is_some() }
 
@@ -589,29 +765,131 @@ impl ZhLm {
         self.word_cohesion_6_with_overlay(&key6, pack_overlay)
     }
 
-    /// Monotonic `W` compound rescue: full rescue when bigram is unobserved, capped at `<= 0.60`
-    /// on full 4/5-gram hits (`matched_order >= 4`), and proportional rescue on pruned backoffs.
+    /// Pre-resolve `words2` / `words35` (and 3-gram `bigrams` / `trigrams` when no 5-gram is mounted)
+    /// CSR prefix sub-ranges once per DP node for amortized lookup across all sibling candidate edges.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn apply_oov_compound_rescue_with_match(
-        &self,
-        base: f64,
-        matched_order: u8,
-        hist_depth: u8,
-        ch: char,
-        zh_tail: &[char],
-        zh_tail_len: u8,
-        pack_overlay: Option<&PackOverlay>,
-    ) -> (f64, f64) {
-        let tlen = (zh_tail_len as usize).min(zh_tail.len()).min(5);
+    pub fn resolve_zh_tail(&self, zh_tail: &[char]) -> ResolvedZhTail {
+        let mut out = ResolvedZhTail::empty();
+        let tlen = zh_tail.len().min(5);
         if tlen == 0 {
-            return (base, 0.0);
+            return out;
         }
-        let observed = self
-            .fivegram
-            .as_ref()
-            .is_some_and(|fg| fg.has_bigram(zh_tail[tlen - 1] as u32, ch as u32));
+        let tail_slice = &zh_tail[zh_tail.len() - tlen..];
+        out.zh_tail[..tlen].copy_from_slice(tail_slice);
+        out.tlen = tlen as u8;
 
+        let Some(ws) = self.words_short.mapped_ref() else {
+            return out;
+        };
+        out.mapped = true;
+        let vocab = ws.vocab();
+        if vocab.len() == 0 {
+            return out;
+        }
+        let want_3g = !self.has_fivegram();
+        let bi_tri = if want_3g {
+            match (self.bigrams.mapped_ref(), self.trigrams.mapped_ref()) {
+                (Some(bi), Some(tri)) => {
+                    out.has_3g_ctx = true;
+                    Some((bi, tri))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(v0) = vocab.id(tail_slice[tlen - 1]) else {
+            return out;
+        };
+        (out.w2_lo, out.w2_hi) = ws.words2_range_by_id(v0);
+
+        if let Some((bi, _)) = bi_tri {
+            if let Some((lo, hi)) = bi.csr_range_by_id(v0) {
+                out.bi_lo = lo;
+                out.bi_hi = hi;
+            }
+            if let Some(cm) = self.char_meta.mapped_ref() {
+                if let Some(m) = cm.get_by_id(v0) {
+                    out.c1_ln_bow1 = m.ln_bow1;
+                    out.has_c1_bow = true;
+                }
+            }
+        }
+
+        if tlen < 2 {
+            return out;
+        }
+        let Some(v1) = vocab.id(tail_slice[tlen - 2]) else {
+            return out;
+        };
+        if let Some((_, tri)) = bi_tri {
+            (out.tri_lo, out.tri_hi) = tri.prefix_range_by_ids(v1, v0);
+        }
+        if !ws.has_words35() {
+            return out;
+        }
+        let p3_lo = u64::from(v0) << 48;
+        (out.w3_lo, out.w3_hi) = ws.words35_prefix_range(v1, p3_lo, p3_lo | 0x0000_FFFF_FFFF_FFFF);
+        out.w3_id1 = v0;
+
+        if tlen < 3 {
+            return out;
+        }
+        let Some(v2) = vocab.id(tail_slice[tlen - 3]) else {
+            return out;
+        };
+        let p4_lo = (u64::from(v1) << 48) | (u64::from(v0) << 32);
+        // Valid vocab IDs are < 65534 < 0xFFFF, so `0xFFFE_FFFF` excludes 3-char `(v2, v1, v0)` itself.
+        (out.w4_lo, out.w4_hi) = ws.words35_prefix_range(v2, p4_lo, p4_lo | 0x0000_0000_FFFE_FFFF);
+        out.w4_id1 = v1;
+        out.w4_id2 = v0;
+
+        if tlen < 4 {
+            return out;
+        }
+        let Some(v3) = vocab.id(tail_slice[tlen - 4]) else {
+            return out;
+        };
+        let p5_lo = (u64::from(v2) << 48) | (u64::from(v1) << 32) | (u64::from(v0) << 16);
+        // `0xFFFE` excludes 4-char `(v3, v2, v1, v0)` itself while covering all valid 5-char words.
+        (out.w5_lo, out.w5_hi) = ws.words35_prefix_range(v3, p5_lo, p5_lo | 0x0000_0000_0000_FFFE);
+        out.w5_id1 = v2;
+        out.w5_id2 = v1;
+        out.w5_id3 = v0;
+        out
+    }
+
+    #[inline]
+    fn best_suffix_cohesion_direct(
+        &self,
+        zh_tail: &[char],
+        tlen: usize,
+        ch: char,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, u8) {
+        if tlen == 0 {
+            return (0.0, 0);
+        }
+        if let Some(ws) = self.words_short.mapped_ref() {
+            let (mut best_w, mut best_w_len) = ws.best_suffix_cohesion(zh_tail, tlen, ch);
+            if let Some(po) = pack_overlay {
+                for prefix_take in 1..=tlen {
+                    let start = tlen - prefix_take;
+                    let mut key6 = ['\0'; 6];
+                    key6[..prefix_take].copy_from_slice(&zh_tail[start..start + prefix_take]);
+                    key6[prefix_take] = ch;
+                    if let Some(b) = po.zh_phrase_weight(&key6) {
+                        let wlen = prefix_take as u8 + 1;
+                        if b > best_w || (b == best_w && wlen > best_w_len) {
+                            best_w = b;
+                            best_w_len = wlen;
+                        }
+                    }
+                }
+            }
+            return (best_w, best_w_len);
+        }
         let mut best_w = 0.0_f64;
         let mut best_w_len = 0_u8;
         for prefix_take in 1..=tlen {
@@ -623,39 +901,338 @@ impl ZhLm {
                 }
             }
         }
+        (best_w, best_w_len)
+    }
 
-        if !observed {
-            if best_w >= 1.2 {
-                return (base + 4.6 + 0.5 * (best_w - 1.2), best_w);
-            } else if best_w >= 0.72 {
-                return (base + 3.2 + 1.5 * (best_w - 0.72), best_w);
-            } else if best_w >= 0.45 {
-                return (base + 1.6 + 3.2 * (best_w - 0.45), best_w);
-            }
-        } else if best_w >= 2.08 && matched_order < 4 {
-            let extra = if matched_order <= 2 && hist_depth >= 2 { 2.05 } else { 1.20 };
-            return (base.max(-3.0) + extra, best_w);
-        } else {
-            let gentle = if best_w >= 0.68 { ((best_w - 0.62) * 0.58).clamp(0.0, 0.60) } else { 0.0 };
-            let backoff_word_boost = if best_w >= 0.52 && matched_order < 4 {
-                if best_w_len >= 3 && matched_order < best_w_len {
-                    ((best_w - 0.45) * 1.45 + 0.45).clamp(0.0, 1.75)
-                } else if matched_order <= 2 && hist_depth >= 2 && base < -3.0 {
-                    let sev = ((-3.0 - base) * 0.25).clamp(0.0, 1.0);
-                    let w_term = ((best_w - 0.50) * 1.35).clamp(0.0, 1.35);
-                    0.30 * w_term + 0.70 * w_term * sev
-                } else {
-                    0.0
+    #[inline]
+    fn best_suffix_cohesion_resolved(
+        &self,
+        tail: &ResolvedZhTail,
+        ch: char,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, u8) {
+        let tlen = tail.tlen as usize;
+        if tlen == 0 {
+            return (0.0, 0);
+        }
+        if tail.mapped {
+            if let Some(ws) = self.words_short.mapped_ref() {
+                let mut best_w = 0.0_f64;
+                let mut best_w_len = 0_u8;
+                let any_range = tail.w2_lo < tail.w2_hi
+                    || tail.w3_lo < tail.w3_hi
+                    || tail.w4_lo < tail.w4_hi
+                    || tail.w5_lo < tail.w5_hi;
+                if any_range {
+                    if let Some(cp_id) = ws.vocab().id(ch) {
+                        if tail.w2_lo < tail.w2_hi {
+                            if let Some(b) = ws.lookup_w2_in_range(tail.w2_lo as usize, tail.w2_hi as usize, cp_id) {
+                                if b > best_w || (b == best_w && 2 > best_w_len) {
+                                    best_w = b;
+                                    best_w_len = 2;
+                                }
+                            }
+                        }
+                        if tail.w3_lo < tail.w3_hi {
+                            let t3 = (u64::from(tail.w3_id1) << 48)
+                                | (u64::from(cp_id) << 32)
+                                | 0x0000_0000_FFFF_FFFF;
+                            if let Some(b) = ws.lookup_w35_in_range(tail.w3_lo as usize, tail.w3_hi as usize, t3) {
+                                if b > best_w || (b == best_w && 3 > best_w_len) {
+                                    best_w = b;
+                                    best_w_len = 3;
+                                }
+                            }
+                        }
+                        if tail.w4_lo < tail.w4_hi {
+                            let t4 = (u64::from(tail.w4_id1) << 48)
+                                | (u64::from(tail.w4_id2) << 32)
+                                | (u64::from(cp_id) << 16)
+                                | 0x0000_0000_0000_FFFF;
+                            if let Some(b) = ws.lookup_w35_in_range(tail.w4_lo as usize, tail.w4_hi as usize, t4) {
+                                if b > best_w || (b == best_w && 4 > best_w_len) {
+                                    best_w = b;
+                                    best_w_len = 4;
+                                }
+                            }
+                        }
+                        if tail.w5_lo < tail.w5_hi {
+                            let t5 = (u64::from(tail.w5_id1) << 48)
+                                | (u64::from(tail.w5_id2) << 32)
+                                | (u64::from(tail.w5_id3) << 16)
+                                | u64::from(cp_id);
+                            if let Some(b) = ws.lookup_w35_in_range(tail.w5_lo as usize, tail.w5_hi as usize, t5) {
+                                if b > best_w || (b == best_w && 5 > best_w_len) {
+                                    best_w = b;
+                                    best_w_len = 5;
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                0.0
-            };
-            let boost = gentle.max(backoff_word_boost);
-            if boost > 0.0 {
-                return (base + boost, best_w);
+                if let Some(po) = pack_overlay {
+                    for prefix_take in 1..=tlen {
+                        let start = tlen - prefix_take;
+                        let mut key6 = ['\0'; 6];
+                        key6[..prefix_take].copy_from_slice(&tail.zh_tail[start..start + prefix_take]);
+                        key6[prefix_take] = ch;
+                        if let Some(b) = po.zh_phrase_weight(&key6) {
+                            let wlen = prefix_take as u8 + 1;
+                            if b > best_w || (b == best_w && wlen > best_w_len) {
+                                best_w = b;
+                                best_w_len = wlen;
+                            }
+                        }
+                    }
+                }
+                return (best_w, best_w_len);
             }
         }
-        (base, best_w)
+        self.best_suffix_cohesion_direct(&tail.zh_tail, tlen, ch, pack_overlay)
+    }
+
+    #[inline]
+    fn best_suffix_word_bonus_3g_resolved(
+        &self,
+        tail: &ResolvedZhTail,
+        ch: char,
+        ch_id_cached: Option<Option<u16>>,
+        matched_order: u8,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, f64) {
+        let tlen = tail.tlen as usize;
+        if tlen == 0 {
+            return (0.0, 0.0);
+        }
+        if tail.mapped {
+            if let Some(ws) = self.words_short.mapped_ref() {
+                if pack_overlay.is_none() {
+                    let any_range = tail.w2_lo < tail.w2_hi
+                        || tail.w3_lo < tail.w3_hi
+                        || tail.w4_lo < tail.w4_hi
+                        || tail.w5_lo < tail.w5_hi;
+                    if !any_range {
+                        return (0.0, 0.0);
+                    }
+                    let cp_id = match ch_id_cached {
+                        Some(v) => v,
+                        None => ws.vocab().id(ch),
+                    };
+                    let Some(cp_id) = cp_id else {
+                        return (0.0, 0.0);
+                    };
+                    let (mut best_word_bonus, mut raw_best_w_matched) = (0.0_f64, 0.0_f64);
+                    if tail.w2_lo < tail.w2_hi {
+                        if let Some(raw_bonus) = ws.lookup_w2_in_range(tail.w2_lo as usize, tail.w2_hi as usize, cp_id) {
+                            let bonus = if matched_order >= 2 && raw_bonus < 1.6 {
+                                raw_bonus * 0.75
+                            } else {
+                                raw_bonus
+                            };
+                            if bonus > best_word_bonus {
+                                best_word_bonus = bonus;
+                                raw_best_w_matched = raw_bonus;
+                            }
+                        }
+                    }
+                    if tail.w3_lo < tail.w3_hi {
+                        let t3 = (u64::from(tail.w3_id1) << 48)
+                            | (u64::from(cp_id) << 32)
+                            | 0x0000_0000_FFFF_FFFF;
+                        if let Some(raw_bonus) = ws.lookup_w35_in_range(tail.w3_lo as usize, tail.w3_hi as usize, t3) {
+                            if raw_bonus > best_word_bonus {
+                                best_word_bonus = raw_bonus;
+                                raw_best_w_matched = raw_bonus;
+                            }
+                        }
+                    }
+                    if tail.w4_lo < tail.w4_hi {
+                        let t4 = (u64::from(tail.w4_id1) << 48)
+                            | (u64::from(tail.w4_id2) << 32)
+                            | (u64::from(cp_id) << 16)
+                            | 0x0000_0000_0000_FFFF;
+                        if let Some(raw_bonus) = ws.lookup_w35_in_range(tail.w4_lo as usize, tail.w4_hi as usize, t4) {
+                            if raw_bonus > best_word_bonus {
+                                best_word_bonus = raw_bonus;
+                                raw_best_w_matched = raw_bonus;
+                            }
+                        }
+                    }
+                    if tail.w5_lo < tail.w5_hi {
+                        let t5 = (u64::from(tail.w5_id1) << 48)
+                            | (u64::from(tail.w5_id2) << 32)
+                            | (u64::from(tail.w5_id3) << 16)
+                            | u64::from(cp_id);
+                        if let Some(raw_bonus) = ws.lookup_w35_in_range(tail.w5_lo as usize, tail.w5_hi as usize, t5) {
+                            if raw_bonus > best_word_bonus {
+                                best_word_bonus = raw_bonus;
+                                raw_best_w_matched = raw_bonus;
+                            }
+                        }
+                    }
+                    return (best_word_bonus, raw_best_w_matched);
+                }
+                // Pack overlay present: merge per `prefix_take` in exact 1..=tlen order.
+                let po = pack_overlay.unwrap();
+                let cp_id = match ch_id_cached {
+                    Some(v) => v,
+                    None => ws.vocab().id(ch),
+                };
+                let (mut best_word_bonus, mut raw_best_w_matched) = (0.0_f64, 0.0_f64);
+                for prefix_take in 1..=tlen {
+                    let base = cp_id.and_then(|cid| match prefix_take {
+                        1 if tail.w2_lo < tail.w2_hi => {
+                            ws.lookup_w2_in_range(tail.w2_lo as usize, tail.w2_hi as usize, cid)
+                        }
+                        2 if tail.w3_lo < tail.w3_hi => {
+                            let t3 = (u64::from(tail.w3_id1) << 48)
+                                | (u64::from(cid) << 32)
+                                | 0x0000_0000_FFFF_FFFF;
+                            ws.lookup_w35_in_range(tail.w3_lo as usize, tail.w3_hi as usize, t3)
+                        }
+                        3 if tail.w4_lo < tail.w4_hi => {
+                            let t4 = (u64::from(tail.w4_id1) << 48)
+                                | (u64::from(tail.w4_id2) << 32)
+                                | (u64::from(cid) << 16)
+                                | 0x0000_0000_0000_FFFF;
+                            ws.lookup_w35_in_range(tail.w4_lo as usize, tail.w4_hi as usize, t4)
+                        }
+                        4 if tail.w5_lo < tail.w5_hi => {
+                            let t5 = (u64::from(tail.w5_id1) << 48)
+                                | (u64::from(tail.w5_id2) << 32)
+                                | (u64::from(tail.w5_id3) << 16)
+                                | u64::from(cid);
+                            ws.lookup_w35_in_range(tail.w5_lo as usize, tail.w5_hi as usize, t5)
+                        }
+                        _ => None,
+                    });
+                    let start = tlen - prefix_take;
+                    let mut key6 = ['\0'; 6];
+                    key6[..prefix_take].copy_from_slice(&tail.zh_tail[start..start + prefix_take]);
+                    key6[prefix_take] = ch;
+                    let pack = po.zh_phrase_weight(&key6);
+                    let combined = match (base, pack) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some(raw_bonus) = combined {
+                        let bonus = if prefix_take == 1 && matched_order >= 2 && raw_bonus < 1.6 {
+                            raw_bonus * 0.75
+                        } else {
+                            raw_bonus
+                        };
+                        if bonus > best_word_bonus {
+                            best_word_bonus = bonus;
+                            raw_best_w_matched = raw_bonus;
+                        }
+                    }
+                }
+                return (best_word_bonus, raw_best_w_matched);
+            }
+        }
+        let (mut best_word_bonus, mut raw_best_w_matched) = (0.0_f64, 0.0_f64);
+        for prefix_take in 1..=tlen {
+            if let Some(raw_bonus) = self.suffix_cohesion(&tail.zh_tail, tlen, prefix_take, ch, pack_overlay) {
+                let bonus = if prefix_take == 1 && matched_order >= 2 && raw_bonus < 1.6 {
+                    raw_bonus * 0.75
+                } else {
+                    raw_bonus
+                };
+                if bonus > best_word_bonus {
+                    best_word_bonus = bonus;
+                    raw_best_w_matched = raw_bonus;
+                }
+            }
+        }
+        (best_word_bonus, raw_best_w_matched)
+    }
+
+    #[inline]
+    fn resolve_observed_bigram(
+        &self,
+        left_cp: u32,
+        ch: char,
+        matched_order: u8,
+        last_h_cp: Option<u32>,
+    ) -> bool {
+        let Some(fg) = &self.fivegram else {
+            return false;
+        };
+        if fg.has_full_g2_closure() && last_h_cp == Some(left_cp) {
+            // Under TGRLM06's 100% G_2 bigram closure, when the 5-gram query's last history
+            // codepoint matches `left_cp`, level-0 bigram presence equals `matched_order >= 2`
+            // (guarded by known endpoint IDs to preserve exact `has_bigram` semantics).
+            return matched_order >= 2 && fg.is_known_id(left_cp) && fg.is_known_id(ch as u32);
+        }
+        fg.has_bigram(left_cp, ch as u32)
+    }
+
+    /// Monotonic `W` compound rescue: full rescue when bigram is unobserved, capped at `<= 0.60`
+    /// on full 4/5-gram hits (`matched_order >= 4`), and proportional rescue on pruned backoffs.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_oov_compound_rescue_with_match_and_hist(
+        &self,
+        base: f64,
+        matched_order: u8,
+        hist_depth: u8,
+        ch: char,
+        last_h_cp: Option<u32>,
+        zh_tail: &[char],
+        zh_tail_len: u8,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, f64) {
+        let tlen = (zh_tail_len as usize).min(zh_tail.len()).min(5);
+        if tlen == 0 {
+            return (base, 0.0);
+        }
+        let (best_w, best_w_len) = self.best_suffix_cohesion_direct(zh_tail, tlen, ch, pack_overlay);
+        if best_w < 0.45 {
+            return (base, best_w);
+        }
+        let observed = self.resolve_observed_bigram(zh_tail[tlen - 1] as u32, ch, matched_order, last_h_cp);
+        apply_oov_compound_rescue_formula(base, matched_order, hist_depth, observed, best_w, best_w_len)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_oov_compound_rescue_with_match(
+        &self,
+        base: f64,
+        matched_order: u8,
+        hist_depth: u8,
+        ch: char,
+        zh_tail: &[char],
+        zh_tail_len: u8,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, f64) {
+        self.apply_oov_compound_rescue_with_match_and_hist(
+            base, matched_order, hist_depth, ch, None, zh_tail, zh_tail_len, pack_overlay,
+        )
+    }
+
+    /// Monotonic `W` compound rescue backed by a pre-resolved `ResolvedZhTail`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_oov_compound_rescue_with_resolved_tail(
+        &self,
+        base: f64,
+        matched_order: u8,
+        hist_depth: u8,
+        ch: char,
+        last_h_cp: Option<u32>,
+        tail: &ResolvedZhTail,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> (f64, f64) {
+        let Some(last_ch) = tail.last_char() else {
+            return (base, 0.0);
+        };
+        let (best_w, best_w_len) = self.best_suffix_cohesion_resolved(tail, ch, pack_overlay);
+        if best_w < 0.45 {
+            return (base, best_w);
+        }
+        let observed = self.resolve_observed_bigram(last_ch as u32, ch, matched_order, last_h_cp);
+        apply_oov_compound_rescue_formula(base, matched_order, hist_depth, observed, best_w, best_w_len)
     }
 
     #[inline]
@@ -664,14 +1241,38 @@ impl ZhLm {
         &self,
         (base, matched_order): (f64, u8),
         hist_depth: u8,
+        last_h_cp: Option<u32>,
         ch: char,
         zh_tail: &[char],
         zh_tail_len: u8,
         apply_oov_guard: bool,
         pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
-        let (rescued, best_w) = self.apply_oov_compound_rescue_with_match(
-            base, matched_order, hist_depth, ch, zh_tail, zh_tail_len, pack_overlay,
+        let (rescued, best_w) = self.apply_oov_compound_rescue_with_match_and_hist(
+            base, matched_order, hist_depth, ch, last_h_cp, zh_tail, zh_tail_len, pack_overlay,
+        );
+        let total = if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
+            rescued - 4.5
+        } else {
+            rescued
+        };
+        ZhStepBreakdown { total, ngram_ln_prob: base, matched_word_w: best_w, matched_order, hist_depth }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_score_zh_5g_with_resolved_tail(
+        &self,
+        (base, matched_order): (f64, u8),
+        hist_depth: u8,
+        last_h_cp: Option<u32>,
+        ch: char,
+        tail: &ResolvedZhTail,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> ZhStepBreakdown {
+        let (rescued, best_w) = self.apply_oov_compound_rescue_with_resolved_tail(
+            base, matched_order, hist_depth, ch, last_h_cp, tail, pack_overlay,
         );
         let total = if apply_oov_guard && best_w == 0.0 && self.is_oov_or_ext_5g(ch) {
             rescued - 4.5
@@ -697,7 +1298,24 @@ impl ZhLm {
         pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
         let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_with_order(h_cps, ch as u32));
-        self.finish_score_zh_5g_detailed(step, h_cps.len().min(4) as u8, ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
+        self.finish_score_zh_5g_detailed(
+            step, h_cps.len().min(4) as u8, h_cps.last().copied(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn score_zh_5g_detailed_with_resolved_tail(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        tail: &ResolvedZhTail,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> ZhStepBreakdown {
+        let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_with_order(h_cps, ch as u32));
+        self.finish_score_zh_5g_with_resolved_tail(
+            step, h_cps.len().min(4) as u8, h_cps.last().copied(), ch, tail, apply_oov_guard, pack_overlay,
+        )
     }
 
     #[inline]
@@ -711,7 +1329,24 @@ impl ZhLm {
         pack_overlay: Option<&PackOverlay>,
     ) -> ZhStepBreakdown {
         let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_with_resolved_ctx(ctx, ch as u32));
-        self.finish_score_zh_5g_detailed(step, ctx.hist_len(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
+        self.finish_score_zh_5g_detailed(
+            step, ctx.hist_len(), ctx.last_hist_cp(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn score_zh_5g_with_ctx_and_tail_detailed(
+        &self,
+        ch: char,
+        ctx: &ResolvedFgCtx,
+        tail: &ResolvedZhTail,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> ZhStepBreakdown {
+        let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_with_resolved_ctx(ctx, ch as u32));
+        self.finish_score_zh_5g_with_resolved_tail(
+            step, ctx.hist_len(), ctx.last_hist_cp(), ch, tail, apply_oov_guard, pack_overlay,
+        )
     }
 
     #[cfg(test)]
@@ -742,7 +1377,26 @@ impl ZhLm {
         cache: &mut FivegramProbCache,
     ) -> ZhStepBreakdown {
         let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_order(h_cps, ch as u32, cache));
-        self.finish_score_zh_5g_detailed(step, h_cps.len().min(4) as u8, ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
+        self.finish_score_zh_5g_detailed(
+            step, h_cps.len().min(4) as u8, h_cps.last().copied(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_zh_5g_cached_detailed_with_resolved_tail(
+        &self,
+        ch: char,
+        h_cps: &[u32],
+        tail: &ResolvedZhTail,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+        cache: &mut FivegramProbCache,
+    ) -> ZhStepBreakdown {
+        let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_order(h_cps, ch as u32, cache));
+        self.finish_score_zh_5g_with_resolved_tail(
+            step, h_cps.len().min(4) as u8, h_cps.last().copied(), ch, tail, apply_oov_guard, pack_overlay,
+        )
     }
 
     #[inline]
@@ -758,7 +1412,26 @@ impl ZhLm {
         cache: &mut FivegramProbCache,
     ) -> ZhStepBreakdown {
         let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_resolved_ctx(ctx, ch as u32, cache));
-        self.finish_score_zh_5g_detailed(step, ctx.hist_len(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay)
+        self.finish_score_zh_5g_detailed(
+            step, ctx.hist_len(), ctx.last_hist_cp(), ch, zh_tail, zh_tail_len, apply_oov_guard, pack_overlay,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_zh_5g_cached_with_ctx_and_tail_detailed(
+        &self,
+        ch: char,
+        ctx: &ResolvedFgCtx,
+        tail: &ResolvedZhTail,
+        apply_oov_guard: bool,
+        pack_overlay: Option<&PackOverlay>,
+        cache: &mut FivegramProbCache,
+    ) -> ZhStepBreakdown {
+        let step = self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_resolved_ctx(ctx, ch as u32, cache));
+        self.finish_score_zh_5g_with_resolved_tail(
+            step, ctx.hist_len(), ctx.last_hist_cp(), ch, tail, apply_oov_guard, pack_overlay,
+        )
     }
 
     #[inline]
@@ -962,16 +1635,35 @@ impl ZhLm {
         };
 
         let tlen = (zh_tail_len as usize).min(zh_tail.len()).min(5);
-        let (mut best_word_bonus, mut raw_best_w_matched) = (0.0_f64, 0.0_f64);
-        for prefix_take in 1..=tlen {
-            if let Some(raw_bonus) = self.suffix_cohesion(zh_tail, tlen, prefix_take, ch, pack_overlay) {
-                let bonus = if prefix_take == 1 && matched_order >= 2 && raw_bonus < 1.6 { raw_bonus * 0.75 } else { raw_bonus };
-                if bonus > best_word_bonus {
-                    best_word_bonus = bonus;
-                    raw_best_w_matched = raw_bonus;
+        let (best_word_bonus, raw_best_w_matched) = if pack_overlay.is_none() {
+            if let Some(ws) = self.words_short.mapped_ref() {
+                ws.best_suffix_word_bonus_3g(zh_tail, tlen, ch, matched_order)
+            } else {
+                let (mut best_wb, mut raw_w) = (0.0_f64, 0.0_f64);
+                for prefix_take in 1..=tlen {
+                    if let Some(raw_bonus) = self.suffix_cohesion(zh_tail, tlen, prefix_take, ch, None) {
+                        let bonus = if prefix_take == 1 && matched_order >= 2 && raw_bonus < 1.6 { raw_bonus * 0.75 } else { raw_bonus };
+                        if bonus > best_wb {
+                            best_wb = bonus;
+                            raw_w = raw_bonus;
+                        }
+                    }
+                }
+                (best_wb, raw_w)
+            }
+        } else {
+            let (mut best_wb, mut raw_w) = (0.0_f64, 0.0_f64);
+            for prefix_take in 1..=tlen {
+                if let Some(raw_bonus) = self.suffix_cohesion(zh_tail, tlen, prefix_take, ch, pack_overlay) {
+                    let bonus = if prefix_take == 1 && matched_order >= 2 && raw_bonus < 1.6 { raw_bonus * 0.75 } else { raw_bonus };
+                    if bonus > best_wb {
+                        best_wb = bonus;
+                        raw_w = raw_bonus;
+                    }
                 }
             }
-        }
+            (best_wb, raw_w)
+        };
 
         ZhStepBreakdown {
             total: base_ln + best_word_bonus,
@@ -979,6 +1671,144 @@ impl ZhLm {
             matched_word_w: raw_best_w_matched,
             matched_order,
             hist_depth,
+        }
+    }
+
+    /// 3-gram scoring backed by a pre-resolved `ResolvedZhTail` (bit-exact with `score_zh_char_detailed`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_zh_char_detailed_with_resolved_tail(
+        &self,
+        ch: char,
+        prev2: ContextToken,
+        prev1: ContextToken,
+        tail: &ResolvedZhTail,
+        dict: &TigerDict,
+        pack_overlay: Option<&PackOverlay>,
+    ) -> ZhStepBreakdown {
+        let hist_depth: u8 = match (prev2, prev1) {
+            (ContextToken::Zh(_), ContextToken::Zh(_)) => 2,
+            (_, ContextToken::Zh(_)) => 1,
+            _ => 0,
+        };
+
+        // Resolve `ch` vocab ID once across char_meta / trigrams / bigrams / words2 / words35.
+        let ch_id_cached: Option<Option<u16>> = if tail.mapped {
+            self.words_short.mapped_ref().map(|ws| ws.vocab().id(ch))
+        } else {
+            None
+        };
+
+        let m_ch = match (ch_id_cached, self.char_meta.mapped_ref()) {
+            (Some(Some(cid)), Some(cm)) => cm.get_by_id(cid).unwrap_or_else(|| self.fallback_char_lm_meta(ch, dict)),
+            (Some(None), Some(_)) => self.fallback_char_lm_meta(ch, dict),
+            _ => self.char_lm_meta(ch, dict),
+        };
+        let u_kn = m_ch.ln_kn_u.exp();
+
+        let (base_ln, matched_order): (f64, u8) = match prev1 {
+            ContextToken::Zh(c1) => {
+                let tail_matches_c1 = tail.has_3g_ctx && tail.last_char() == Some(c1);
+                let ln_bow1 = if tail_matches_c1 && tail.has_c1_bow {
+                    tail.c1_ln_bow1
+                } else {
+                    self.char_lm_meta(c1, dict).ln_bow1
+                };
+                let bo_u = if self.has_kn_meta {
+                    0.60 * m_ch.ln_kn_u + 0.40 * m_ch.ln_true_u
+                } else {
+                    m_ch.ln_kn_u
+                };
+                let bo_ln = ln_bow1 + bo_u;
+
+                let (tri_hit, bi_hit): (Option<f64>, Option<f64>) = if tail_matches_c1 {
+                    match (ch_id_cached, self.bigrams.mapped_ref(), self.trigrams.mapped_ref()) {
+                        (Some(Some(cid)), Some(bi), Some(tri)) => {
+                            let tri_h = match prev2 {
+                                ContextToken::Zh(c0) => {
+                                    if tail.tlen >= 2 && tail.zh_tail[tail.tlen as usize - 2] == c0 {
+                                        if tail.tri_lo < tail.tri_hi {
+                                            tri.lookup_in_range(tail.tri_lo as usize, tail.tri_hi as usize, cid)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        self.trigrams.lookup(&(c0, c1, ch))
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let bi_h = if tail.bi_lo < tail.bi_hi {
+                                bi.lookup_in_range(tail.bi_lo as usize, tail.bi_hi as usize, cid)
+                            } else {
+                                None
+                            };
+                            (tri_h, bi_h)
+                        }
+                        (Some(None), Some(_), Some(_)) => (None, None),
+                        _ => {
+                            let tri_h = if let ContextToken::Zh(c0) = prev2 { self.trigrams.lookup(&(c0, c1, ch)) } else { None };
+                            let bi_h = self.bigrams.lookup(&(c1, ch));
+                            (tri_h, bi_h)
+                        }
+                    }
+                } else {
+                    let tri_h = if let ContextToken::Zh(c0) = prev2 { self.trigrams.lookup(&(c0, c1, ch)) } else { None };
+                    let bi_h = self.bigrams.lookup(&(c1, ch));
+                    (tri_h, bi_h)
+                };
+
+                if let Some(ln_t) = tri_hit {
+                    if self.has_kn_meta {
+                        let b = bi_hit.unwrap_or(bo_ln).exp();
+                        ((0.88 * ln_t.exp() + 0.11 * b + 0.01 * u_kn).ln(), 3)
+                    } else {
+                        let b = bi_hit.map_or(u_kn, f64::exp);
+                        ((0.80 * ln_t.exp() + 0.18 * b + 0.02 * u_kn).ln(), 3)
+                    }
+                } else if let Some(ln_b) = bi_hit {
+                    let (w_b, w_u) = if self.has_kn_meta { (0.98, 0.02) } else { (0.94, 0.06) };
+                    ((w_b * ln_b.exp() + w_u * u_kn).ln(), 2)
+                } else {
+                    (bo_ln, 1)
+                }
+            }
+            ContextToken::En => match prev2 {
+                ContextToken::Zh(c0) => match self.bigrams.lookup(&(c0, ch)) {
+                    Some(ln_b) => ((0.30 * ln_b.exp() + 0.70 * u_kn).ln(), 1),
+                    None => (m_ch.ln_kn_u, 1),
+                },
+                _ => (m_ch.ln_kn_u, 1),
+            },
+            ContextToken::Bos => (m_ch.ln_bos_bi, 1),
+        };
+
+        let (best_word_bonus, raw_best_w_matched) = self.best_suffix_word_bonus_3g_resolved(
+            tail, ch, ch_id_cached, matched_order, pack_overlay,
+        );
+
+        ZhStepBreakdown {
+            total: base_ln + best_word_bonus,
+            ngram_ln_prob: base_ln,
+            matched_word_w: raw_best_w_matched,
+            matched_order,
+            hist_depth,
+        }
+    }
+
+    #[inline]
+    fn fallback_char_lm_meta(&self, ch: char, dict: &TigerDict) -> CharLmMeta {
+        let fb = dict.fallback_unigram_ln_prob(ch);
+        if self.has_kn_meta {
+            CharLmMeta {
+                ln_true_u: fb,
+                ln_kn_u: (0.30 * fb - 6.40).clamp(-10.8, -8.8),
+                ln_bow1: 0.0,
+                ln_bos_bi: (0.45 * fb - 5.20).clamp(-14.5, -7.5),
+                ln_eos: -4.5,
+            }
+        } else {
+            CharLmMeta::from_legacy_unigram(fb)
         }
     }
 
@@ -1004,6 +1834,8 @@ impl ZhLm {
         if n < 3 {
             return 0.0;
         }
+        let has_pack = pack_overlay.is_some_and(|p| !p.zh_phrases_short.is_empty());
+        let max_len = if has_pack { 6 } else { 5 };
         let mut stack_dp = [0.0_f64; 65];
         let mut heap_dp = Vec::new();
         let dp_slice: &mut [f64] = if n <= 64 {
@@ -1016,11 +1848,11 @@ impl ZhLm {
         let mut overlapping_sum = 0.0_f64;
         for end in 1..=n {
             let (mut best, mut max_ending_here) = (dp_slice[end - 1], 0.0_f64);
-            for wlen in 2..=end.min(6) {
+            for wlen in 2..=end.min(max_len) {
                 let start = end - wlen;
                 let mut key = ['\0'; 6];
                 key[..wlen].copy_from_slice(&zh_run[start..end]);
-                if let Some(w) = self.word_cohesion_6_with_overlay(&key, pack_overlay) {
+                if let Some(w) = self.word_cohesion_6_with_overlay(&key, if has_pack { pack_overlay } else { None }) {
                     max_ending_here = max_ending_here.max(w);
                     best = best.max(dp_slice[start] + w);
                 }
@@ -1383,5 +2215,218 @@ mod tests {
         assert_eq!(w_no, 0.0);
         assert!((w_pk - 1.85).abs() < 1e-12 && rescued_pk > rescued_no + 4.0);
         assert!(lm.nbest_partition_adjustment(&['人', '工', '智', '能', '技', '术'], Some(&ov)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_resolved_zh_tail_bit_exact_parity_3g_and_5g() {
+        let dict_yaml = concat!(
+            "...\n",
+            "我\t500000\ttu\n们\t450000\tjm\n的\t900000\tde\n",
+            "朋\t200000\tvv\n友\t200000\tuu\n家\t250000\tja\n",
+            "国\t300000\tgo\n人\t400000\taa\n工\t350000\tbb\n",
+            "智\t180000\tcc\n能\t220000\tdd\n龙\t50000\tee\n",
+        );
+        let lm_tsv = concat!(
+            "U\t我\t-4.5\t-5.1\t-0.9\t-4.2\t-2.8\n",
+            "U\t们\t-5.0\t-5.6\t-1.0\t-6.1\t-2.5\n",
+            "U\t的\t-3.1\t-3.9\t-0.7\t-5.5\t-2.1\n",
+            "U\t朋\t-6.4\t-7.0\t-1.1\t-6.8\t-3.8\n",
+            "U\t友\t-6.2\t-6.9\t-1.2\t-7.1\t-2.9\n",
+            "U\t家\t-5.8\t-6.3\t-0.8\t-5.9\t-2.4\n",
+            "U\t国\t-5.3\t-5.9\t-0.85\t-5.6\t-2.6\n",
+            "B\t我们\t-1.1\nB\t们的\t-1.5\nB\t的朋\t-2.2\nB\t朋友\t-0.8\nB\t的家\t-1.9\nB\t国家\t-1.0\n",
+            "T\t我们的\t-0.6\nT\t们的朋\t-1.4\nT\t的朋友\t-0.7\n",
+            "W\t我们\t1.95\nW\t朋友\t2.10\nW\t好朋友\t1.85\nW\t我们的\t1.40\nW\t我们朋\t1.15\n",
+            "W\t我们的朋\t1.72\nW\t我们的朋友\t2.25\nW\t国家\t1.88\nW\t我国家\t1.30\nW\t人工智能\t2.15\n",
+        );
+        let dict = TigerDict::from_yaml(dict_yaml).unwrap();
+        let lexicon = crate::lexicon::EnglishLexicon::minimal_fallback();
+        let mut lm_unmapped = ZhLm::from_tsv(lm_tsv);
+        lm_unmapped.build_compound2_index(&dict);
+
+        let tmp = std::env::temp_dir().join(format!("tiger_r1a_resolved_tail_{}.tigerdict", std::process::id()));
+        crate::compiled::write_compiled(&tmp, &dict, &lexicon, &lm_unmapped).unwrap();
+        let (dict_mapped, _, mut lm_mapped) = crate::compiled::load_compiled(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut ov = PackOverlay::default();
+        ov.zh_phrases_short.insert(['朋', '友', '\0', '\0', '\0', '\0'], 1.45);
+        ov.zh_phrases_short.insert(['我', '们', '的', '朋', '友', '家'], 1.90);
+        ov.zh_phrases_short.insert(['家', '国', '\0', '\0', '\0', '\0'], 1.30);
+
+        let tails: &[(&[char], ContextToken, ContextToken)] = &[
+            (&[], ContextToken::Bos, ContextToken::Bos),
+            (&['我'], ContextToken::Bos, ContextToken::Zh('我')),
+            (&['我', '们'], ContextToken::Zh('我'), ContextToken::Zh('们')),
+            (&['我', '们', '的'], ContextToken::Zh('们'), ContextToken::Zh('的')),
+            (&['我', '们', '的', '朋'], ContextToken::Zh('的'), ContextToken::Zh('朋')),
+            (&['我', '们', '的', '朋', '友'], ContextToken::Zh('朋'), ContextToken::Zh('友')),
+            (&['龙'], ContextToken::Bos, ContextToken::Zh('龙')),
+            (&['人', '工', '智'], ContextToken::Zh('工'), ContextToken::Zh('智')),
+            // Deliberate prev1/prev2 != tail mismatch & En context
+            (&['我', '们'], ContextToken::En, ContextToken::Zh('的')),
+            (&['我', '们'], ContextToken::Zh('我'), ContextToken::En),
+        ];
+        let targets = ['我', '们', '的', '朋', '友', '家', '国', '能', '龙', '饕'];
+
+        // 1. 3-gram bit-exact parity (mapped & unmapped, with & without PackOverlay)
+        for (label, lm_ref, dict_ref) in [
+            ("unmapped", &lm_unmapped, &dict),
+            ("mapped", &lm_mapped, &dict_mapped),
+        ] {
+            for pack_opt in [None, Some(&ov)] {
+                for &(t_slice, p2, p1) in tails {
+                    let resolved = lm_ref.resolve_zh_tail(t_slice);
+                    for &ch in &targets {
+                        let direct = lm_ref.score_zh_char_detailed(
+                            ch, p2, p1, t_slice, t_slice.len() as u8, dict_ref, pack_opt,
+                        );
+                        let fast = lm_ref.score_zh_char_detailed_with_resolved_tail(
+                            ch, p2, p1, &resolved, dict_ref, pack_opt,
+                        );
+                        assert_eq!(
+                            (fast.total.to_bits(), fast.ngram_ln_prob.to_bits(), fast.matched_word_w.to_bits(), fast.matched_order, fast.hist_depth),
+                            (direct.total.to_bits(), direct.ngram_ln_prob.to_bits(), direct.matched_word_w.to_bits(), direct.matched_order, direct.hist_depth),
+                            "3g {label} pack={} tail={t_slice:?} ch={ch}",
+                            pack_opt.is_some()
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. 5-gram bit-exact parity across all 4 backends (TCSKNM03, TGRLM04, TGRLM05, TGRLM06)
+        let (tcs, tgr4, tgr5, tgr6) = crate::fivegram::build_matched_fivegram_backends();
+        let all_backends = [tcs, tgr4, tgr5, tgr6];
+        for bytes in all_backends {
+            let fg_m = FivegramLm::from_bytes(bytes.clone()).unwrap();
+            let fg_u = FivegramLm::from_bytes(bytes).unwrap();
+            let tag = fg_m.format_tag();
+            lm_mapped.set_fivegram(fg_m);
+            lm_unmapped.set_fivegram(fg_u);
+
+            for (label, lm_ref) in [("mapped", &lm_mapped), ("unmapped", &lm_unmapped)] {
+                let mut cache_a = FivegramProbCache::with_capacity(64);
+                let mut cache_b = FivegramProbCache::with_capacity(64);
+                for pack_opt in [None, Some(&ov)] {
+                    for &(t_slice, _, _) in tails {
+                        let hist: Vec<u32> = if t_slice.is_empty() {
+                            vec![crate::fivegram::BOS_CP]
+                        } else {
+                            std::iter::once(crate::fivegram::BOS_CP)
+                                .chain(t_slice.iter().map(|&c| c as u32))
+                                .collect()
+                        };
+                        let fg_ctx = lm_ref.resolve_fivegram_ctx(&hist).unwrap();
+                        let resolved = lm_ref.resolve_zh_tail(t_slice);
+                        for &ch in &targets {
+                            let d1 = lm_ref.score_zh_5g_detailed(ch, &hist, t_slice, t_slice.len() as u8, true, pack_opt);
+                            let r1 = lm_ref.score_zh_5g_detailed_with_resolved_tail(ch, &hist, &resolved, true, pack_opt);
+                            let d2 = lm_ref.score_zh_5g_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt);
+                            let r2 = lm_ref.score_zh_5g_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt);
+                            let c1 = lm_ref.score_zh_5g_cached_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt, &mut cache_a);
+                            let c2 = lm_ref.score_zh_5g_cached_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt, &mut cache_b);
+                            for (mode, got, exp) in [("direct", r1, d1), ("ctx", r2, d2), ("cached_ctx", c2, c1)] {
+                                assert_eq!(
+                                    (got.total.to_bits(), got.ngram_ln_prob.to_bits(), got.matched_word_w.to_bits(), got.matched_order, got.hist_depth),
+                                    (exp.total.to_bits(), exp.ngram_ln_prob.to_bits(), exp.matched_word_w.to_bits(), exp.matched_order, exp.hist_depth),
+                                    "5g {tag} {label} {mode} pack={} tail={t_slice:?} ch={ch}",
+                                    pack_opt.is_some()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. lookup_compound2_into parity
+        let mut buf = Vec::new();
+        for key4 in [*b"vvuu", *b"tujm", *b"zzzz"] {
+            lm_mapped.lookup_compound2_into(key4, &mut buf);
+            assert_eq!(buf.as_slice(), lm_mapped.lookup_compound2(key4));
+        }
+    }
+
+    #[test]
+    fn test_tgrlm06_g2_closure_has_bigram_skip_zero_diffs_on_chime_head50() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let core_path = repo_root.join("data/core.tigerdict");
+        let fg_path = repo_root.join("data/tiger-fivegram-tgrlm06-max.bin");
+        let chime_path = repo_root.join("benchmarks/external/chime_holdout.tsv");
+        if !core_path.is_file() || !fg_path.is_file() || !chime_path.is_file() {
+            return;
+        }
+        let (dict, _, mut lm) = crate::compiled::load_compiled(&core_path).expect("load core.tigerdict");
+        let fg = FivegramLm::load(&fg_path).expect("load TGRLM06-Max");
+        assert!(fg.has_full_g2_closure());
+        lm.set_fivegram(fg);
+
+        let raw = std::fs::read_to_string(&chime_path).expect("read chime_holdout.tsv");
+        let mut checked_transitions = 0usize;
+        let mut tested_sentences = 0usize;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some(sent_col) = line.split('\t').nth(5) else { continue; };
+            let sent = sent_col.split('|').next().unwrap_or(sent_col);
+            let chars: Vec<char> = sent.chars().filter(|&c| is_cjk_char(c)).collect();
+            if chars.len() < 2 {
+                continue;
+            }
+            tested_sentences += 1;
+            let mut hist = vec![crate::fivegram::BOS_CP];
+            let mut tail: Vec<char> = Vec::new();
+            for &ch in &chars {
+                let fg_ctx = lm.resolve_fivegram_ctx(&hist).unwrap();
+                let r_tail = lm.resolve_zh_tail(&tail);
+                // Probe both gold char and 2-code homocode siblings (std & 2code stress).
+                let mut probes = vec![ch];
+                if let Some(code) = dict.optimal_sentence_code(ch, true) {
+                    let c2 = &code[..code.len().min(2)];
+                    for (_, e) in dict.active_entries(c2, false).take(8) {
+                        if e.ch != ch {
+                            probes.push(e.ch);
+                        }
+                    }
+                }
+                for cand in probes {
+                    let (base, order) = lm.fivegram.as_ref().unwrap().step_ln_prob_with_resolved_ctx(&fg_ctx, cand as u32);
+                    if let Some(&prev_ch) = tail.last() {
+                        let explicit_obs = lm.fivegram.as_ref().unwrap().has_bigram(prev_ch as u32, cand as u32);
+                        let shortcut_obs = lm.resolve_observed_bigram(prev_ch as u32, cand, order, fg_ctx.last_hist_cp());
+                        assert_eq!(
+                            shortcut_obs, explicit_obs,
+                            "TGRLM06 G_2 closure has_bigram mismatch: prev={prev_ch} cand={cand} order={order}"
+                        );
+                        let (bw, bw_len) = lm.best_suffix_cohesion_resolved(&r_tail, cand, None);
+                        let (ref_rescued, ref_w) = apply_oov_compound_rescue_formula(
+                            base, order, fg_ctx.hist_len(), explicit_obs, bw, bw_len,
+                        );
+                        let (fast_rescued, fast_w) = lm.apply_oov_compound_rescue_with_resolved_tail(
+                            base, order, fg_ctx.hist_len(), cand, fg_ctx.last_hist_cp(), &r_tail, None,
+                        );
+                        assert!((fast_rescued - ref_rescued).abs() < 1e-12);
+                        assert_eq!(fast_w.to_bits(), ref_w.to_bits());
+                        let direct_bd = lm.score_zh_5g_with_ctx_detailed(cand, &fg_ctx, &tail, tail.len().min(5) as u8, true, None);
+                        let resolved_bd = lm.score_zh_5g_with_ctx_and_tail_detailed(cand, &fg_ctx, &r_tail, true, None);
+                        assert_eq!(resolved_bd.total.to_bits(), direct_bd.total.to_bits());
+                        checked_transitions += 1;
+                    }
+                }
+                hist.push(ch as u32);
+                tail.push(ch);
+                if tail.len() > 5 {
+                    tail.remove(0);
+                }
+            }
+            if tested_sentences >= 50 {
+                break;
+            }
+        }
+        assert_eq!(tested_sentences, 50);
+        assert!(checked_transitions > 2000);
     }
 }

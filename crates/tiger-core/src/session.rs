@@ -7,9 +7,9 @@ use tiger_store::{CommitSpanRecord, CommitUndoOps, SmartPunctuator};
 use tiger_types::{CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind};
 
 use crate::decoder::{
-    append_with_pangu, decode_lattice_with_extras, needs_pangu_space, trailing_clause_cjk,
-    DecodeOutput, DecodeStepTelemetry, ExactDecodeCache, ExtraScoringContext, FrozenConstraint,
-    IncrementalDecodeCache, LatticeSegment,
+    append_with_pangu, decode_lattice_with_extras, decode_lattice_with_extras_paged,
+    needs_pangu_space, trailing_clause_cjk, DecodeOutput, DecodeStepTelemetry, ExactDecodeCache,
+    ExtraScoringContext, FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
@@ -35,6 +35,18 @@ impl StepTimer {
 }
 
 static SKIP_NEURAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const DUAL_APPEND_NOTES: [&str; 26] = [
+    "DualTrack: appended 'a'", "DualTrack: appended 'b'", "DualTrack: appended 'c'",
+    "DualTrack: appended 'd'", "DualTrack: appended 'e'", "DualTrack: appended 'f'",
+    "DualTrack: appended 'g'", "DualTrack: appended 'h'", "DualTrack: appended 'i'",
+    "DualTrack: appended 'j'", "DualTrack: appended 'k'", "DualTrack: appended 'l'",
+    "DualTrack: appended 'm'", "DualTrack: appended 'n'", "DualTrack: appended 'o'",
+    "DualTrack: appended 'p'", "DualTrack: appended 'q'", "DualTrack: appended 'r'",
+    "DualTrack: appended 's'", "DualTrack: appended 't'", "DualTrack: appended 'u'",
+    "DualTrack: appended 'v'", "DualTrack: appended 'w'", "DualTrack: appended 'x'",
+    "DualTrack: appended 'y'", "DualTrack: appended 'z'",
+];
 
 #[inline] fn skip_neural_token() -> NeuralCancelToken<'static> { NeuralCancelToken::new(&SKIP_NEURAL_SEQ, 0) }
 #[inline] fn is_composing_mode(mode: InputMode) -> bool { !matches!(mode, InputMode::Idle | InputMode::QuickSymbol) }
@@ -142,12 +154,17 @@ fn take_page(candidates: &mut Vec<CandidateView>, page_size: usize, page_index: 
     let clamped_idx = page_index.min(total_pages - 1);
     let start = clamped_idx * ps;
     let end = (start + ps).min(total);
-    let page = if start < total {
-        candidates.drain(start..end).collect()
+    let page = if start == 0 && total > 0 {
+        candidates.truncate(end);
+        std::mem::take(candidates)
+    } else if start < total {
+        let p = candidates.drain(start..end).collect();
+        candidates.clear();
+        p
     } else {
+        candidates.clear();
         Vec::new()
     };
-    candidates.clear();
     (clamped_idx, total_pages, page)
 }
 
@@ -169,6 +186,28 @@ fn run_lattice_decode(
         segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
         engine.engine_revision(), &extras, cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lattice_decode_paged(
+    engine: &Engine,
+    config: &DecodeConfig,
+    committed_history: &str,
+    frozen_prefix: &[FrozenConstraint],
+    segments: &[LatticeSegment],
+    live_entities: Option<&HashMap<String, f64>>,
+    cancel_token: Option<NeuralCancelToken<'_>>,
+    fast_preedit: bool,
+    cache: Option<&mut IncrementalDecodeCache>,
+    page_index: usize,
+) -> (usize, usize, DecodeOutput) {
+    let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
+    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit };
+    decode_lattice_with_extras_paged(
+        segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
+        &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
+        engine.engine_revision(), &extras, cache, page_index,
     )
 }
 
@@ -446,7 +485,7 @@ impl Session {
         self.atoms.clear();
         self.frozen_prefix.clear();
         self.frozen_revisions = None;
-        self.fast_cache.clear();
+        self.fast_cache.trim_idle(false);
         if let Some(ext) = full_cache {
             ext.trim_idle(false);
         }
@@ -488,8 +527,8 @@ impl Session {
             self.committed_history = tail;
             self.punct.sync_from_history(&self.committed_history);
             self.last_commit = None;
-            self.fast_cache.clear();
-            self.decode_cache.clear();
+            self.fast_cache.trim_idle(false);
+            self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
             self.bump_revision();
         }
@@ -506,8 +545,8 @@ impl Session {
         self.last_commit = None;
         self.pending_retype = None;
         self.clear_stage1_display_cache();
-        self.fast_cache.clear();
-        self.decode_cache.clear();
+        self.fast_cache.trim_idle(false);
+        self.decode_cache.trim_idle(false);
         self.refined_exact_cache = None;
         self.bump_revision();
     }
@@ -831,6 +870,29 @@ impl Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_snapshot_from_page(
+        &mut self, parsed: ParsedBuffer, mut decoded: DecodeOutput,
+        page_index: usize, total_pages: usize, decode_us: u64,
+        committed: Option<String>, neural_pending: bool,
+    ) -> SessionSnapshot {
+        self.last_step_telemetry = decoded.telemetry;
+        decoded.telemetry = DecodeStepTelemetry::default();
+        let mode = resolve_effective_mode(&parsed, &decoded);
+        self.cached_top_last_span = decoded.candidates.first().and_then(|c| c.spans.last()).map(|sp| (sp.kind, sp.raw_code.chars().count()));
+        self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        self.clear_stage1_display_cache();
+        self.page_index = page_index;
+        self.cached_mode = mode;
+        self.cached_cand_count = decoded.candidates.len();
+        SessionSnapshot {
+            committed, committed_history: self.committed_history.clone(), raw_display: parsed.raw_display,
+            active_key_count: decoded.active_key_count, mode, preedit_segments: decoded.preedit_segments,
+            candidates: decoded.candidates, decode_us, last_event_note: self.last_event_note.clone(),
+            config: self.config.clone(), page_index: self.page_index, total_pages, revision: self.revision, neural_pending,
+        }
+    }
+
     fn decode_segments(
         &mut self, engine: &Engine, segments: &[LatticeSegment],
         live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
@@ -839,12 +901,73 @@ impl Session {
         self.decode_segments_with_mode(engine, segments, live_entities, cancel_token, false, full_cache)
     }
 
+    fn decode_segments_for_commit(
+        &mut self, engine: &Engine, segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>,
+        mut full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> DecodeOutput {
+        if self.frozen_revisions.is_some() {
+            self.ensure_frozen_prefix_fresh(engine);
+        }
+        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        if let Some(decoded) = self.refined_exact_cache.as_mut().and_then(|c| {
+            c.take_exact_full(
+                segments, &self.committed_history, &self.frozen_prefix, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras,
+            )
+        }) {
+            return decoded;
+        }
+        let target_cache: &mut IncrementalDecodeCache = match full_cache.as_deref_mut() {
+            Some(ext) => ext,
+            None => &mut self.decode_cache,
+        };
+        if let Some(decoded) = target_cache.take_exact_full(
+            segments, &self.committed_history, &self.frozen_prefix, &self.config,
+            &engine.store, pack_revision, engine.engine_revision(), &extras,
+        ) {
+            return decoded;
+        }
+        run_lattice_decode(
+            engine, &self.config, &self.committed_history, &self.frozen_prefix,
+            segments, live_entities, None, false, Some(target_cache),
+        )
+    }
+
+    fn decode_segments_paged(
+        &mut self, engine: &Engine, segments: &[LatticeSegment],
+        live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
+        page_index: usize, mut full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> (usize, usize, DecodeOutput) {
+        if self.frozen_revisions.is_some() {
+            self.ensure_frozen_prefix_fresh(engine);
+        }
+        if self.refined_exact_cache.is_some() && !cancel_token.is_some_and(|c| c.is_cancelled()) {
+            if let Some(paged) = self.lookup_exact_cached_decode_paged(
+                engine, segments, live_entities, page_index, full_cache.as_deref(),
+            ) {
+                return paged;
+            }
+        }
+        let target_cache: &mut IncrementalDecodeCache = match full_cache.as_deref_mut() {
+            Some(ext) => ext,
+            None => &mut self.decode_cache,
+        };
+        run_lattice_decode_paged(
+            engine, &self.config, &self.committed_history, &self.frozen_prefix,
+            segments, live_entities, cancel_token, false, Some(target_cache), page_index,
+        )
+    }
+
     fn decode_segments_with_mode(
         &mut self, engine: &Engine, segments: &[LatticeSegment],
         live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
         fast_preedit: bool, mut full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> DecodeOutput {
-        self.ensure_frozen_prefix_fresh(engine);
+        if self.frozen_revisions.is_some() {
+            self.ensure_frozen_prefix_fresh(engine);
+        }
         if !fast_preedit && self.refined_exact_cache.is_some() && !cancel_token.is_some_and(|c| c.is_cancelled()) {
             if let Some(decoded) = self.lookup_exact_cached_decode(engine, segments, live_entities, full_cache.as_deref()) {
                 return decoded;
@@ -882,6 +1005,25 @@ impl Session {
             ))
     }
 
+    fn lookup_exact_cached_decode_paged(
+        &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
+        page_index: usize, full_cache: Option<&IncrementalDecodeCache>,
+    ) -> Option<(usize, usize, DecodeOutput)> {
+        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        let active_full = full_cache.unwrap_or(&self.decode_cache);
+        self.refined_exact_cache
+            .as_ref()
+            .and_then(|c| c.lookup_exact_full_paged(
+                segments, &self.committed_history, &self.frozen_prefix, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras, page_index,
+            ))
+            .or_else(|| active_full.lookup_exact_full_paged(
+                segments, &self.committed_history, &self.frozen_prefix, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras, page_index,
+            ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_recompute(
         &mut self, engine: &Engine, live_entities: Option<&HashMap<String, f64>>,
@@ -893,6 +1035,17 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn finish_recompute_str(
+        &mut self, engine: &Engine, live_entities: Option<&HashMap<String, f64>>,
+        cancel_token: Option<NeuralCancelToken<'_>>, defer_neural_on_preedit: bool, note: &str,
+        full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> SessionSnapshot {
+        self.last_event_note.clear();
+        self.last_event_note.push_str(note);
+        self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, defer_neural_on_preedit, full_cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_and_recompute(
         &mut self, atom: InputAtom, engine: &Engine, live_entities: Option<&HashMap<String, f64>>,
         cancel_token: Option<NeuralCancelToken<'_>>, defer_neural_on_preedit: bool, note: impl Into<String>,
@@ -900,6 +1053,16 @@ impl Session {
     ) -> SessionSnapshot {
         self.atoms.push(atom);
         self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_and_recompute_str(
+        &mut self, atom: InputAtom, engine: &Engine, live_entities: Option<&HashMap<String, f64>>,
+        cancel_token: Option<NeuralCancelToken<'_>>, defer_neural_on_preedit: bool, note: &str,
+        full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> SessionSnapshot {
+        self.atoms.push(atom);
+        self.finish_recompute_str(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache)
     }
 
     fn recompute_and_snapshot(&mut self, engine: &Engine) -> SessionSnapshot {
@@ -916,13 +1079,37 @@ impl Session {
         let should_defer = defer_neural_on_preedit && engine.has_neural() && self.last_committed.is_none()
             && !self.atoms.is_empty() && is_composing_mode(parsed.structural_mode);
         let effective_cancel = if should_defer { Some(skip_neural_token()) } else { cancel_token };
-        let decoded = self.decode_segments_with_mode(engine, &parsed.segments, live_entities, effective_cancel, should_defer, full_cache);
+        if !should_defer && self.page_index == 0 {
+            let (page_index, total_pages, mut decoded) = self.decode_segments_paged(
+                engine, &parsed.segments, live_entities, effective_cancel, 0, full_cache,
+            );
+            let elapsed_us = t0.elapsed_us();
+            self.last_decode_us = elapsed_us;
+            if !effective_cancel.is_some_and(|c| c.is_cancelled()) {
+                self.frozen_prefix = std::mem::take(&mut decoded.updated_frozen);
+                self.frozen_revisions = if self.frozen_prefix.is_empty() {
+                    None
+                } else {
+                    Some(self.engine_revisions(engine))
+                };
+            }
+            let committed = self.last_committed.clone();
+            return self.build_snapshot_from_page(
+                parsed, decoded, page_index, total_pages, elapsed_us, committed, false,
+            );
+        }
+        let mut decoded = self.decode_segments_with_mode(
+            engine, &parsed.segments, live_entities, effective_cancel, should_defer, full_cache,
+        );
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         if !should_defer && !effective_cancel.is_some_and(|c| c.is_cancelled()) {
-            self.frozen_prefix = decoded.updated_frozen.clone();
-            let revs = self.engine_revisions(engine);
-            self.frozen_revisions = (!self.frozen_prefix.is_empty()).then_some(revs);
+            self.frozen_prefix = std::mem::take(&mut decoded.updated_frozen);
+            self.frozen_revisions = if self.frozen_prefix.is_empty() {
+                None
+            } else {
+                Some(self.engine_revisions(engine))
+            };
         }
         let policy = if should_defer { Stage1CachePolicy::StoreDeferred } else { Stage1CachePolicy::Clear };
         let committed = self.last_committed.clone();
@@ -959,15 +1146,19 @@ impl Session {
     ) -> SessionSnapshot {
         self.page_index = 0;
         if self.atoms.pop().is_some() {
-            let new_horizon = count_active_keys(&parse_atoms(&self.atoms).segments).saturating_sub(self.config.freeze_horizon_keys);
-            self.frozen_prefix.retain(|fc| fc.raw_end <= new_horizon);
-            self.last_event_note = "Backspace: reverted last input event".to_string();
-        } else if let Some(popped) = self.committed_history.pop() {
-            self.fast_cache.clear();
-            if let Some(ext) = full_cache.as_deref_mut() {
-                ext.clear();
+            if !self.frozen_prefix.is_empty() {
+                let active_keys: usize = self.atoms.iter().map(|&a| atom_key_count(a)).sum();
+                let new_horizon = active_keys.saturating_sub(self.config.freeze_horizon_keys);
+                self.frozen_prefix.retain(|fc| fc.raw_end <= new_horizon);
             }
-            self.decode_cache.clear();
+            self.last_event_note.clear();
+            self.last_event_note.push_str("Backspace: reverted last input event");
+        } else if let Some(popped) = self.committed_history.pop() {
+            self.fast_cache.trim_idle(false);
+            if let Some(ext) = full_cache.as_deref_mut() {
+                ext.trim_idle(false);
+            }
+            self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
             self.punct.sync_from_history(&self.committed_history);
             let cur_len = self.committed_history.len();
@@ -1041,17 +1232,17 @@ impl Session {
         self.page_index = 0;
         if self.atoms.is_empty() {
             self.committed_history.push(' ');
-            self.fast_cache.clear();
+            self.fast_cache.trim_idle(false);
             if let Some(ext) = full_cache.as_deref_mut() {
-                ext.clear();
+                ext.trim_idle(false);
             }
-            self.decode_cache.clear();
+            self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
             self.last_committed = Some(" ".to_string());
             self.last_commit = None;
             self.pending_retype = None;
             self.clear_stage1_display_cache();
-            return self.finish_recompute(engine, live_entities, None, false, "Space (Idle): committed literal space", full_cache);
+            return self.finish_recompute_str(engine, live_entities, None, false, "Space (Idle): committed literal space", full_cache);
         }
 
         let parsed = parse_atoms(&self.atoms);
@@ -1069,7 +1260,7 @@ impl Session {
             return self.finish_recompute(engine, live_entities, None, false, format!("Space: committed symbol \"{chunk}\""), full_cache);
         }
 
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+        let decoded = self.decode_segments_for_commit(engine, &parsed.segments, live_entities, full_cache.as_deref_mut());
         self.clear_preedit_buffers_with_cache(full_cache.as_deref_mut());
 
         if !decoded.candidates.is_empty() {
@@ -1173,7 +1364,7 @@ impl Session {
                 if is_partial { drop_leading_key_atoms(&mut self.atoms, consumed_keys); } else { self.atoms.clear(); }
                 self.frozen_prefix.clear();
                 self.frozen_revisions = None;
-                self.fast_cache.clear();
+                self.fast_cache.trim_idle(false);
                 if let Some(ext) = full_cache.as_deref_mut() {
                     ext.trim_idle(false);
                 }
@@ -1198,7 +1389,7 @@ impl Session {
     ) -> String {
         let mut combined = if !self.atoms.is_empty() {
             let rem_parsed = parse_atoms(&self.atoms);
-            let rem_decoded = self.decode_segments(engine, &rem_parsed.segments, live_entities, None, full_cache.as_deref_mut());
+            let rem_decoded = self.decode_segments_for_commit(engine, &rem_parsed.segments, live_entities, full_cache.as_deref_mut());
             self.flush_preedit_for_punct(engine, &rem_decoded, &rem_parsed, full_cache)
         } else {
             self.last_commit = None;
@@ -1212,10 +1403,17 @@ impl Session {
 
     fn decode_current_and_commit_punct(
         &mut self, engine: &Engine, ch: char, live_entities: Option<&HashMap<String, f64>>,
-        mut full_cache: Option<&mut IncrementalDecodeCache>,
+        full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> SessionSnapshot {
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+        self.commit_parsed_and_punct(engine, parsed, ch, live_entities, full_cache)
+    }
+
+    fn commit_parsed_and_punct(
+        &mut self, engine: &Engine, parsed: ParsedBuffer, ch: char, live_entities: Option<&HashMap<String, f64>>,
+        mut full_cache: Option<&mut IncrementalDecodeCache>,
+    ) -> SessionSnapshot {
+        let decoded = self.decode_segments_for_commit(engine, &parsed.segments, live_entities, full_cache.as_deref_mut());
         self.commit_current_and_punct(engine, &decoded, &parsed, ch, live_entities, full_cache)
     }
 
@@ -1235,8 +1433,21 @@ impl Session {
         mut full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> SessionSnapshot {
         if !ch.is_ascii_digit() { self.page_index = 0; }
-        let parsed = parse_atoms(&self.atoms);
         let cur_mode = if self.atoms.is_empty() { InputMode::Idle } else { self.cached_mode };
+
+        // Fast path for lowercase DualTrack / Idle typing: skips redundant pre-push `parse_atoms`
+        // and reuses `last_event_note` buffer without `format!` allocation.
+        if ch.is_ascii_lowercase() && matches!(cur_mode, InputMode::Idle | InputMode::DualTrack) {
+            let atom = if matches!(self.atoms.last(), Some(InputAtom::CapStart(_) | InputAtom::CapAppend(_))) {
+                InputAtom::CapAppend(ch)
+            } else {
+                InputAtom::DualChar(ch)
+            };
+            let note = DUAL_APPEND_NOTES[(ch as u8 - b'a') as usize];
+            return self.push_and_recompute_str(
+                atom, engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache,
+            );
+        }
 
         if cur_mode == InputMode::VerbatimSpan {
             self.page_index = 0;
@@ -1256,6 +1467,8 @@ impl Session {
             }
             return self.push_and_recompute(InputAtom::CloseVerbatimQuote, engine, live_entities, cancel_token, defer_neural_on_preedit, "Closed '...' verbatim English capsule -> DualTrack", full_cache);
         }
+
+        let parsed = parse_atoms(&self.atoms);
 
         if cur_mode == InputMode::ReverseLookup {
             let py_empty = match parsed.segments.last() {
@@ -1325,7 +1538,7 @@ impl Session {
                     let semi_out = self.map_semicolon_punct();
                     self.commit_untracked_literal(&semi_out, true)
                 } else {
-                    let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+                    let decoded = self.decode_segments_for_commit(engine, &parsed.segments, live_entities, full_cache.as_deref_mut());
                     self.flush_preedit_for_punct(engine, &decoded, &parsed, full_cache.as_deref_mut())
                 };
                 let mut snap = self.handle_printable_char(engine, ch, live_entities, cancel_token, false, false, full_cache);
@@ -1353,7 +1566,7 @@ impl Session {
                     self.page_index = 0;
                     return self.push_and_recompute(InputAtom::QuickSymChar(ch), engine, live_entities, cancel_token, false, format!("Slash symbol: appended '{ch}'"), full_cache);
                 }
-                return self.decode_current_and_commit_punct(engine, ch, live_entities, full_cache);
+                return self.commit_parsed_and_punct(engine, parsed, ch, live_entities, full_cache);
             }
         }
 
@@ -1386,7 +1599,7 @@ impl Session {
             if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
                 return self.push_and_recompute(InputAtom::CapAppend(ch), engine, live_entities, cancel_token, defer_neural_on_preedit, format!("CapSpan: appended '{ch}'"), full_cache);
             }
-            return self.decode_current_and_commit_punct(engine, ch, live_entities, full_cache);
+            return self.commit_parsed_and_punct(engine, parsed, ch, live_entities, full_cache);
         }
 
         if ch.is_ascii_uppercase() {
@@ -1399,15 +1612,6 @@ impl Session {
             } else {
                 self.push_and_recompute(InputAtom::CapStart(ch), engine, live_entities, cancel_token, defer_neural_on_preedit, format!("Uppercase '{ch}': entered CapSpan"), full_cache)
             };
-        }
-
-        if ch.is_ascii_lowercase() {
-            let atom = if matches!(parsed.segments.last(), Some(LatticeSegment::Cap { explicit_close: false, .. })) {
-                InputAtom::CapAppend(ch)
-            } else {
-                InputAtom::DualChar(ch)
-            };
-            return self.push_and_recompute(atom, engine, live_entities, cancel_token, defer_neural_on_preedit, format!("DualTrack: appended '{ch}'"), full_cache);
         }
 
         if ch.is_ascii_digit() {
@@ -1440,7 +1644,7 @@ impl Session {
             }
         }
 
-        self.decode_current_and_commit_punct(engine, ch, live_entities, full_cache)
+        self.commit_parsed_and_punct(engine, parsed, ch, live_entities, full_cache)
     }
 
     fn flush_preedit_for_punct(
@@ -1475,7 +1679,7 @@ impl Session {
         self.clear_stage1_display_cache();
         let mapped = self.map_smart_punct(punct);
         combined.push_str(&self.append_to_history(&mapped));
-        self.fast_cache.clear();
+        self.fast_cache.trim_idle(false);
         if let Some(ext) = full_cache.as_deref_mut() {
             ext.trim_idle(false);
         }
@@ -1822,17 +2026,49 @@ pub(crate) fn replay_keystrokes_readonly(engine: &Engine, keystrokes: &str, conf
 }
 
 fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
-    let (mut segments, mut mode) = (Vec::<LatticeSegment>::new(), InputMode::Idle);
+    if atoms.is_empty() {
+        return ParsedBuffer {
+            segments: Vec::new(),
+            raw_display: String::new(),
+            literal_ascii: String::new(),
+            structural_mode: InputMode::Idle,
+        };
+    }
+
+    if atoms.iter().all(|a| matches!(a, InputAtom::DualChar(_))) {
+        let mut keys = String::with_capacity(atoms.len());
+        for &atom in atoms {
+            if let InputAtom::DualChar(c) = atom {
+                keys.push(c);
+            }
+        }
+        let raw_display = keys.clone();
+        let literal_ascii = keys.clone();
+        return ParsedBuffer {
+            segments: vec![LatticeSegment::Dual { keys }],
+            raw_display,
+            literal_ascii,
+            structural_mode: InputMode::DualTrack,
+        };
+    }
+
+    let (mut segments, mut mode) = (Vec::<LatticeSegment>::with_capacity(4), InputMode::Idle);
 
     for &atom in atoms {
         match atom {
             InputAtom::CapStart(c) => {
-                segments.push(LatticeSegment::Cap { raw: c.to_string(), explicit_close: false });
+                let mut raw = String::with_capacity(16);
+                raw.push(c);
+                segments.push(LatticeSegment::Cap { raw, explicit_close: false });
                 mode = InputMode::CapSpan;
             }
             InputAtom::CapAppend(c) => {
                 if let Some(LatticeSegment::Cap { raw, .. }) = segments.last_mut() { raw.push(c); }
-                else { segments.push(LatticeSegment::Cap { raw: c.to_string(), explicit_close: false }); }
+                else {
+                    let mut raw = String::with_capacity(16);
+                    raw.push(c);
+                    segments.push(LatticeSegment::Cap { raw, explicit_close: false });
+                }
                 mode = InputMode::CapSpan;
             }
             InputAtom::CloseCapQuote => {
@@ -1853,7 +2089,11 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
             }
             InputAtom::DualChar(c) => {
                 if let Some(LatticeSegment::Dual { keys }) = segments.last_mut() { keys.push(c); }
-                else { segments.push(LatticeSegment::Dual { keys: c.to_string() }); }
+                else {
+                    let mut keys = String::with_capacity(atoms.len().min(32));
+                    keys.push(c);
+                    segments.push(LatticeSegment::Dual { keys });
+                }
                 mode = InputMode::DualTrack;
             }
             InputAtom::TailIdent { tail_len, ch } => {
@@ -1906,7 +2146,7 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
         }
     }
 
-    let (mut raw_display, mut literal_ascii) = (String::new(), String::new());
+    let (mut raw_display, mut literal_ascii) = (String::with_capacity(atoms.len()), String::with_capacity(atoms.len()));
     for seg in &segments {
         match seg {
             LatticeSegment::Verbatim { raw, is_open } => {
@@ -1946,15 +2186,6 @@ fn parse_atoms(atoms: &[InputAtom]) -> ParsedBuffer {
 #[inline]
 fn resolve_effective_mode(parsed: &ParsedBuffer, decoded: &DecodeOutput) -> InputMode {
     if parsed.structural_mode == InputMode::CapSpan && !decoded.trailing_cap_active { InputMode::DualTrack } else { parsed.structural_mode }
-}
-
-fn count_active_keys(segments: &[LatticeSegment]) -> usize {
-    segments.iter().map(|s| match s {
-        LatticeSegment::Verbatim { raw, .. } | LatticeSegment::Ident { raw }
-        | LatticeSegment::Cap { raw, .. } | LatticeSegment::Pinyin { raw, .. } => raw.chars().count(),
-        LatticeSegment::Symbol { trigger } => trigger.chars().count(),
-        LatticeSegment::Dual { keys, .. } => keys.len(),
-    }).sum()
 }
 
 #[inline]
@@ -2791,5 +3022,52 @@ mod tests {
         assert!(!session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
         feed_chars(&mut session, &engine, "a");
         assert!(session.action_needs_unchanged_full_decode(&KeyAction::Char { ch: ';' }, false));
+    }
+
+    #[test]
+    fn test_p1_2_select_candidate_out_of_range_preserves_exact_cache() {
+        let engine = mini_engine();
+        let mut session = Session::new(DecodeConfig::default());
+        let snap = feed_chars(&mut session, &engine, "wfjr");
+        assert!(!snap.candidates.is_empty());
+
+        let parsed = parse_atoms(&session.atoms);
+        let (_, pack_rev) = engine.packs.resolve_overlay(&session.config.enabled_packs, &engine.dict);
+        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false };
+
+        // 1. Verify decode_cache exact entry is preserved on out-of-range SelectCandidate.
+        let oob_idx = session.config.page_size.max(1) + 4;
+        let oob = session.handle_key(&engine, KeyAction::SelectCandidate { index: oob_idx });
+        assert!(oob.committed.is_none());
+        assert!(oob.last_event_note.contains("out of range"), "note={}", oob.last_event_note);
+        assert!(
+            session.decode_cache.lookup_exact_full(
+                &parsed.segments, &session.committed_history, &session.frozen_prefix,
+                &session.config, &engine.store, pack_rev, engine.engine_revision(), &extras,
+            ).is_some(),
+            "decode_cache exact entry must be preserved after out-of-range SelectCandidate"
+        );
+
+        // 2. Verify refined_exact_cache is preserved (not consumed by take_exact_full) AND
+        //    recompute is served directly from it without triggering a fallback re-decode.
+        let refined = session.decode_cache.snapshot_exact();
+        session.decode_cache.clear();
+        session.refined_exact_cache = Some(refined);
+        assert!(!session.decode_cache.has_cached_prefix());
+
+        let oob2 = session.handle_key(&engine, KeyAction::SelectCandidate { index: oob_idx });
+        assert!(oob2.committed.is_none());
+        assert!(oob2.last_event_note.contains("out of range"), "note={}", oob2.last_event_note);
+        assert!(
+            session.refined_exact_cache.as_ref().and_then(|c| c.lookup_exact_full(
+                &parsed.segments, &session.committed_history, &session.frozen_prefix,
+                &session.config, &engine.store, pack_rev, engine.engine_revision(), &extras,
+            )).is_some(),
+            "refined_exact_cache must not be consumed on out-of-range SelectCandidate"
+        );
+        assert!(
+            !session.decode_cache.has_cached_prefix(),
+            "out-of-range SelectCandidate must not trigger a redundant re-decode into decode_cache"
+        );
     }
 }

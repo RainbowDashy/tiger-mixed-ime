@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use crate::compiled::{
-    Cp24, Fixed, Table, U24Key, pack_code24, pack_entry_flags, read_le_u16, read_le_u24,
+    Cp24, Fixed, Table, pack_code24, pack_entry_flags, read_le_u16, read_le_u24, read_le_u32,
     unpack_code24, unpack_entry_flags, write_le_u24,
 };
 use std::collections::{HashMap, HashSet};
@@ -112,82 +112,128 @@ struct CharCodeItem {
 const CHAR_META_BLOCK: usize = 16;
 type CharMetaBlock = OnceLock<Vec<Option<CharMeta>>>;
 
+struct MetaBmpIndex {
+    bmp: Box<[u16; 65_536]>,
+    non_bmp_start: usize,
+}
+
 struct MappedDict {
     meta: Table,
     codes: Table,
     entries: Table,
     chars: Table,
     prefixes: Table,
+    meta_bmp: OnceLock<MetaBmpIndex>,
     code_prefix2: OnceLock<Box<[u32; 677]>>,
     prefix_prefix2: OnceLock<Box<[u32; 677]>>,
     meta_values: OnceLock<Box<[CharMetaBlock]>>,
 }
 
 impl MappedDict {
-    fn build_code24_prefix2(table: &Table) -> Box<[u32; 677]> {
+    fn build_meta_bmp(meta: &Table) -> MetaBmpIndex {
+        let mut bmp: Box<[u16; 65_536]> = vec![u16::MAX; 65_536].into_boxed_slice().try_into().unwrap();
+        let mut non_bmp_start = meta.count;
+        if let Some(data) = meta.data() {
+            for (i, row) in data.as_chunks::<12>().0.iter().enumerate() {
+                let cp = read_le_u24(row);
+                if cp < 65_536 {
+                    // Valid BMP scalar values have at most 63,488 entries (< u16::MAX).
+                    if i < usize::from(u16::MAX) {
+                        bmp[cp as usize] = i as u16;
+                    }
+                } else {
+                    non_bmp_start = i;
+                    break;
+                }
+            }
+        }
+        MetaBmpIndex { bmp, non_bmp_start }
+    }
+
+    #[inline]
+    fn find_meta_idx(&self, ch: char) -> Option<usize> {
+        if self.meta.count == 0 {
+            return None;
+        }
+        let cp = ch as u32;
+        let idx = self.meta_bmp.get_or_init(|| Self::build_meta_bmp(&self.meta));
+        if cp < 65_536 {
+            let v = idx.bmp[cp as usize];
+            return (v != u16::MAX).then_some(usize::from(v));
+        }
+        self.meta.find_u24_in_range::<12>(cp, idx.non_bmp_start, self.meta.count)
+    }
+
+    fn build_code24_prefix2<const STRIDE: usize>(table: &Table) -> Box<[u32; 677]> {
         let mut starts = Box::new([0u32; 677]);
+        let Some(rows) = table.data().map(|d| d.as_chunks::<STRIDE>().0) else {
+            return starts;
+        };
+        let count = rows.len();
         let mut lo = 0usize;
         for b0 in 0u8..26 {
             for b1 in 0u8..26 {
                 let target = (u32::from(b0 + 1) * 27 + u32::from(b1 + 1)) * 27 * 27;
                 let mut step = 1usize;
                 let mut hi = lo;
-                while hi < table.count && table.read_u24(hi).is_some_and(|v| v < target) {
+                while hi < count && read_le_u24(&rows[hi]) < target {
                     lo = hi + 1;
-                    hi = lo.saturating_add(step).min(table.count);
+                    hi = lo.saturating_add(step).min(count);
                     step <<= 1;
                 }
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if table.read_u24(mid).is_some_and(|v| v < target) {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
+                lo += rows[lo..hi].partition_point(|r| read_le_u24(r) < target);
                 starts[b0 as usize * 26 + b1 as usize] = lo as u32;
             }
         }
-        starts[676] = table.count as u32;
+        starts[676] = count as u32;
         starts
     }
 
     #[inline]
-    fn find_code24(table: &Table, index: &OnceLock<Box<[u32; 677]>>, code: &str) -> Option<usize> {
+    fn find_code24<const STRIDE: usize>(
+        table: &Table,
+        index: &OnceLock<Box<[u32; 677]>>,
+        code: &str,
+    ) -> Option<usize> {
         let bytes = code.as_bytes();
         let len = bytes.len();
         if len == 0 || len > 4 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
             return None;
         }
         let key = pack_code24(code);
-        let starts = index.get_or_init(|| Self::build_code24_prefix2(table));
+        let starts = index.get_or_init(|| Self::build_code24_prefix2::<STRIDE>(table));
+        let rows = table.data()?.as_chunks::<STRIDE>().0;
         if len == 1 {
             let b0 = (bytes[0] - b'a') as usize;
             let hi = starts[b0 * 26] as usize;
-            if hi > 0 && table.read_u24(hi - 1) == Some(key) {
+            if hi > 0 && read_le_u24(&rows[hi - 1]) == key {
                 return Some(hi - 1);
             }
             let lo = if b0 == 0 { 0 } else { starts[b0 * 26 - 1] as usize };
-            return table.find_in_range(&U24Key(key), lo, hi);
+            let slice = rows.get(lo..hi)?;
+            let pos = slice.partition_point(|r| read_le_u24(r) < key);
+            return (pos < slice.len() && read_le_u24(&slice[pos]) == key).then_some(lo + pos);
         }
         let idx = (bytes[0] - b'a') as usize * 26 + (bytes[1] - b'a') as usize;
         let lo = starts[idx] as usize;
         if len == 2 {
-            return (lo < table.count && table.read_u24(lo) == Some(key)).then_some(lo);
+            return rows.get(lo).filter(|r| read_le_u24(*r) == key).map(|_| lo);
         }
         let hi = starts[idx + 1] as usize;
-        let search_lo = if lo < hi && table.read_u24(lo).is_some_and(|v| v < key) { lo + 1 } else { lo };
-        table.find_in_range(&U24Key(key), search_lo, hi)
+        let search_lo = if lo < hi && read_le_u24(&rows[lo]) < key { lo + 1 } else { lo };
+        let slice = rows.get(search_lo..hi)?;
+        let pos = slice.partition_point(|r| read_le_u24(r) < key);
+        (pos < slice.len() && read_le_u24(&slice[pos]) == key).then_some(search_lo + pos)
     }
 
     #[inline]
     fn find_code(&self, code: &str) -> Option<usize> {
-        Self::find_code24(&self.codes, &self.code_prefix2, code)
+        Self::find_code24::<6>(&self.codes, &self.code_prefix2, code)
     }
 
     #[inline]
     fn find_prefix(&self, prefix: &str) -> Option<usize> {
-        Self::find_code24(&self.prefixes, &self.prefix_prefix2, prefix)
+        Self::find_code24::<10>(&self.prefixes, &self.prefix_prefix2, prefix)
     }
 }
 
@@ -450,7 +496,7 @@ impl TigerDict {
 
     fn char_items(&self, ch: char) -> Option<Cow<'_, [CharCodeItem]>> {
         if let Some(m) = &self.mapped {
-            let idx = m.meta.find(&Cp24(ch))?;
+            let idx = m.find_meta_idx(ch)?;
             let lo = read_le_u24(&m.meta.row(idx)?[9..]) as usize;
             let hi = if idx + 1 < m.meta.count {
                 read_le_u24(&m.meta.row(idx + 1)?[9..]) as usize
@@ -545,6 +591,7 @@ impl TigerDict {
                 entries,
                 chars,
                 prefixes,
+                meta_bmp: OnceLock::new(),
                 code_prefix2: OnceLock::new(),
                 prefix_prefix2: OnceLock::new(),
                 meta_values: OnceLock::new(),
@@ -665,7 +712,7 @@ impl TigerDict {
 
     pub fn char_meta(&self, ch: char) -> Option<&CharMeta> {
         if let Some(m) = &self.mapped {
-            let index = m.meta.find(&Cp24(ch))?;
+            let index = m.find_meta_idx(ch)?;
             let blocks = m.meta_values.get_or_init(|| {
                 (0..m.meta.count.div_ceil(CHAR_META_BLOCK))
                     .map(|_| OnceLock::new())
@@ -683,14 +730,14 @@ impl TigerDict {
     }
     #[inline]
     pub fn contains_char(&self, ch: char) -> bool {
-        self.mapped.as_ref().map_or_else(|| self.char_meta.contains_key(&ch), |m| m.meta.find(&Cp24(ch)).is_some())
+        self.mapped.as_ref().map_or_else(|| self.char_meta.contains_key(&ch), |m| m.find_meta_idx(ch).is_some())
     }
     #[inline]
     pub fn best_prefix_completion(&self, prefix: &str) -> Option<PrefixCompletion> {
         if let Some(m) = &self.mapped {
             let row = m.prefixes.row(m.find_prefix(prefix)?)?;
             let ch = Cp24::read(&row[3..])?.0;
-            let weight = u32::read(&row[6..])?;
+            let weight = read_le_u32(&row[6..]);
             return Some(PrefixCompletion { ch, weight: u64::from(weight) });
         }
         self.prefix_map.get(prefix).copied()
@@ -699,11 +746,51 @@ impl TigerDict {
     #[inline]
     pub fn fallback_unigram_ln_prob(&self, ch: char) -> f64 {
         let weight = if let Some(m) = &self.mapped {
-            m.meta.find_row(&Cp24(ch)).and_then(|row| u32::read(row.get(3..)?)).map(u64::from)
-        } else { self.char_meta.get(&ch).map(|m| m.max_weight) };
+            m.find_meta_idx(ch)
+                .and_then(|idx| m.meta.row(idx))
+                .map(|row| u64::from(read_le_u32(&row[3..])))
+        } else {
+            self.char_meta.get(&ch).map(|m| m.max_weight)
+        };
         match weight {
             Some(w) if w > 0 => ((w as f64) / self.total_char_weight).ln().clamp(-16.5, -2.5),
             _ => -17.5,
+        }
+    }
+
+    /// Populate `out` with all active `DictEntry` rows for `code` (reusing `out`'s buffer).
+    #[inline]
+    pub(crate) fn active_entries_into(&self, code: &str, allow_single1: bool, out: &mut Vec<DictEntry>) {
+        out.clear();
+        if let Some(m) = &self.mapped {
+            let Some(i) = m.find_code(code) else { return; };
+            let Some(codes_rows) = m.codes.data().map(|d| d.as_chunks::<6>().0) else { return; };
+            let s = read_le_u24(&codes_rows[i][3..]) as usize;
+            let e = if i + 1 < codes_rows.len() {
+                read_le_u24(&codes_rows[i + 1][3..]) as usize
+            } else {
+                m.entries.count
+            };
+            if s > e || e > m.entries.count || m.entries.stride != DictEntry::SIZE {
+                return;
+            }
+            let Some(entries_rows) = m.entries.data().map(|d| d.as_chunks::<{ DictEntry::SIZE }>().0) else {
+                return;
+            };
+            for row in &entries_rows[s..e] {
+                if !allow_single1 && (row[3] & 0x0F) == 0 {
+                    continue;
+                }
+                if let Some(entry) = DictEntry::read(row) {
+                    out.push(entry);
+                }
+            }
+        } else if let Some(v) = self.by_code.get(code) {
+            for &e in v {
+                if allow_single1 || e.kind != SpanKind::Single1 {
+                    out.push(e);
+                }
+            }
         }
     }
 
@@ -712,20 +799,20 @@ impl TigerDict {
         let source = if let Some(m) = &self.mapped {
             m.find_code(code)
                 .and_then(|i| {
-                    let s = read_le_u24(&m.codes.row(i)?[3..]) as usize;
-                    let e = if i + 1 < m.codes.count {
-                        read_le_u24(&m.codes.row(i + 1)?[3..]) as usize
+                    let codes_rows = m.codes.data()?.as_chunks::<6>().0;
+                    let s = read_le_u24(&codes_rows[i][3..]) as usize;
+                    let e = if i + 1 < codes_rows.len() {
+                        read_le_u24(&codes_rows[i + 1][3..]) as usize
                     } else {
                         m.entries.count
                     };
                     if s > e || e > m.entries.count || m.entries.stride != DictEntry::SIZE {
                         return None;
                     }
-                    let byte_start = m.entries.offset.checked_add(s.checked_mul(DictEntry::SIZE)?)?;
-                    let byte_end = m.entries.offset.checked_add(e.checked_mul(DictEntry::SIZE)?)?;
-                    m.entries.bytes.get(byte_start..byte_end)
+                    let entries_rows = m.entries.data()?.as_chunks::<{ DictEntry::SIZE }>().0;
+                    entries_rows.get(s..e)
                 })
-                .map_or(EntrySource::Empty, |slice| EntrySource::Mapped(slice.as_chunks::<{ DictEntry::SIZE }>().0.iter()))
+                .map_or(EntrySource::Empty, |chunks| EntrySource::Mapped(chunks.iter()))
         } else {
             self.by_code.get(code).map_or(EntrySource::Empty, |v| EntrySource::Slice(v.iter()))
         };
@@ -890,5 +977,11 @@ mod tests {
         assert_eq!(dict.optimal_sentence_code(ch_3501, true).as_deref(), Some("ab"));
         assert_eq!(dict.optimal_sentence_code(ch_7500, true).as_deref(), Some("ab"));
         assert_eq!(dict.optimal_sentence_code(ch_7501, true).as_deref(), Some("abcd"));
+
+        let mut buf = Vec::new();
+        dict.active_entries_into("ab", false, &mut buf);
+        let iter_entries: Vec<char> = dict.active_entries("ab", false).map(|(_, e)| e.ch).collect();
+        let buf_entries: Vec<char> = buf.iter().map(|e| e.ch).collect();
+        assert_eq!(buf_entries, iter_entries);
     }
 }
