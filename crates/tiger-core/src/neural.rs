@@ -948,55 +948,84 @@ fn dot_i8_128_4x2_flat(
 }
 
 #[cfg(any(not(any(target_arch = "x86_64", target_arch = "wasm32")), test))]
+#[inline(always)]
+fn tile4x128_eval_group_i8_4x4<const IS_FIRST: bool>(
+    tile: &[u8; TILE_4X128_BYTES],
+    xg: &[[i8; 128]],
+    xsg: &[f32],
+    xmg: &[f32],
+    m_len: usize,
+    sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let m_len = m_len.min(xg.len()).min(xsg.len()).min(xmg.len()).min(TILE_M_BLK);
+    let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+    let w = unpack_tile4x128_i8(tile);
+    let mut c = 0usize;
+    while c + 4 <= m_len {
+        let dots = dot_i8_128_4x4(&w, &xg[c], &xg[c + 1], &xg[c + 2], &xg[c + 3]);
+        for r in 0..4 {
+            let (s, zb) = (ws[r], wzb[r]);
+            for k in 0..4 {
+                let term = fma_f32(dots[r][k] as f32, s * xsg[c + k], zb * xmg[c + k]);
+                if IS_FIRST { sums[r][c + k] = term; } else { sums[r][c + k] += term; }
+            }
+        }
+        c += 4;
+    }
+    if c + 2 <= m_len {
+        let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
+        for r in 0..4 {
+            let (s, zb) = (ws[r], wzb[r]);
+            let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
+            let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
+            if IS_FIRST {
+                sums[r][c] = t0;
+                sums[r][c + 1] = t1;
+            } else {
+                sums[r][c] += t0;
+                sums[r][c + 1] += t1;
+            }
+        }
+        c += 2;
+    }
+    if c < m_len {
+        let dots = dot_i8_128_4x1(&w, &xg[c]);
+        let (xs, xsum) = (xsg[c], xmg[c]);
+        for r in 0..4 {
+            let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+            if IS_FIRST { sums[r][c] = term; } else { sums[r][c] += term; }
+        }
+    }
+}
+
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "wasm32")), test))]
 fn tile4x128_eval_block_i8_4x4(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
+    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
+        return;
+    };
     let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    for (g, tile) in rb_tiles.iter().enumerate() {
-        let is_first = g == 0;
-        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
-        let w = unpack_tile4x128_i8(tile);
-        let g_off = g * m_nodes + m_base;
-        let xg = &x_groups[g_off..g_off + m_len];
-        let xsg = &quant.scales[g_off..g_off + m_len];
-        let xmg = &quant.sums[g_off..g_off + m_len];
-        let mut c = 0usize;
-        while c + 4 <= m_len {
-            let dots = dot_i8_128_4x4(&w, &xg[c], &xg[c + 1], &xg[c + 2], &xg[c + 3]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                for k in 0..4 {
-                    let term = fma_f32(dots[r][k] as f32, s * xsg[c + k], zb * xmg[c + k]);
-                    if is_first { sums[r][c + k] = term; } else { sums[r][c + k] += term; }
-                }
-            }
-            c += 4;
-        }
-        if c + 2 <= m_len {
-            let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
-                let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
-                if is_first {
-                    sums[r][c] = t0;
-                    sums[r][c + 1] = t1;
-                } else {
-                    sums[r][c] += t0;
-                    sums[r][c + 1] += t1;
-                }
-            }
-            c += 2;
-        }
-        if c < m_len {
-            let dots = dot_i8_128_4x1(&w, &xg[c]);
-            let (xs, xsum) = (xsg[c], xmg[c]);
-            for r in 0..4 {
-                let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
-                if is_first { sums[r][c] = term; } else { sums[r][c] += term; }
-            }
-        }
+    let mut g_off = m_base;
+    tile4x128_eval_group_i8_4x4::<true>(
+        first_tile,
+        &x_groups[g_off..g_off + m_len],
+        &quant.scales[g_off..g_off + m_len],
+        &quant.sums[g_off..g_off + m_len],
+        m_len,
+        sums,
+    );
+    for tile in rest_tiles {
+        g_off += m_nodes;
+        tile4x128_eval_group_i8_4x4::<false>(
+            tile,
+            &x_groups[g_off..g_off + m_len],
+            &quant.scales[g_off..g_off + m_len],
+            &quant.sums[g_off..g_off + m_len],
+            m_len,
+            sums,
+        );
     }
 }
 
@@ -1048,6 +1077,23 @@ fn dot_tile4x128_i16_4x1(tile: &[u8; TILE_4X128_BYTES], x0: &[i16; 128]) -> [i32
     out
 }
 
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn tile4x128_eval_group_i16_m1<const IS_FIRST: bool>(
+    tile: &[u8; TILE_4X128_BYTES],
+    x0: &[i16; 128],
+    xs: f32,
+    xm: f32,
+    s: &mut [f32; 4],
+) {
+    let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+    let dots = dot_tile4x128_i16_4x1(tile, x0);
+    for r in 0..4 {
+        let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xm);
+        if IS_FIRST { s[r] = term; } else { s[r] += term; }
+    }
+}
+
 /// Register-accumulated `m_len == 1` `Tile4x128` evaluator for `x86_64`.
 #[cfg(any(target_arch = "x86_64", test))]
 #[inline(never)]
@@ -1055,20 +1101,52 @@ fn tile4x128_eval_block_i16_m1(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
+    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
+        return;
+    };
     let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
     let mut s = [0.0f32; 4];
-    for (g, tile) in rb_tiles.iter().enumerate() {
-        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
-        let idx = g * m_nodes + m_base;
-        let (xs, xm) = (quant.scales[idx], quant.sums[idx]);
-        let dots = dot_tile4x128_i16_4x1(tile, &x_groups[idx]);
-        for r in 0..4 {
-            let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xm);
-            if g == 0 { s[r] = term; } else { s[r] += term; }
-        }
+    let mut idx = m_base;
+    tile4x128_eval_group_i16_m1::<true>(
+        first_tile, &x_groups[idx], quant.scales[idx], quant.sums[idx], &mut s,
+    );
+    for tile in rest_tiles {
+        idx += m_nodes;
+        tile4x128_eval_group_i16_m1::<false>(
+            tile, &x_groups[idx], quant.scales[idx], quant.sums[idx], &mut s,
+        );
     }
     for r in 0..4 {
         sums[r][0] = s[r];
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tile4x128_eval_group_i16_m2<const IS_FIRST: bool>(
+    tile: &[u8; TILE_4X128_BYTES],
+    x0: &[i16; 128],
+    x1: &[i16; 128],
+    xs0: f32,
+    xs1: f32,
+    xm0: f32,
+    xm1: f32,
+    s: &mut [[f32; 2]; 4],
+) {
+    let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+    let w = unpack_tile4x128_i16(tile);
+    let dots = dot_i16_128_4x2_pairwise(&w, x0, x1);
+    for r in 0..4 {
+        let t0 = fma_f32(dots[r][0] as f32, ws[r] * xs0, wzb[r] * xm0);
+        let t1 = fma_f32(dots[r][1] as f32, ws[r] * xs1, wzb[r] * xm1);
+        if IS_FIRST {
+            s[r][0] = t0;
+            s[r][1] = t1;
+        } else {
+            s[r][0] += t0;
+            s[r][1] += t1;
+        }
     }
 }
 
@@ -1080,26 +1158,34 @@ fn tile4x128_eval_block_i16_m2(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
+    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
+        return;
+    };
     let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
     let mut s = [[0.0f32; 2]; 4];
-    for (g, tile) in rb_tiles.iter().enumerate() {
-        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
-        let w = unpack_tile4x128_i16(tile);
-        let idx = g * m_nodes + m_base;
-        let (xs0, xs1) = (quant.scales[idx], quant.scales[idx + 1]);
-        let (xm0, xm1) = (quant.sums[idx], quant.sums[idx + 1]);
-        let dots = dot_i16_128_4x2_pairwise(&w, &x_groups[idx], &x_groups[idx + 1]);
-        for r in 0..4 {
-            let t0 = fma_f32(dots[r][0] as f32, ws[r] * xs0, wzb[r] * xm0);
-            let t1 = fma_f32(dots[r][1] as f32, ws[r] * xs1, wzb[r] * xm1);
-            if g == 0 {
-                s[r][0] = t0;
-                s[r][1] = t1;
-            } else {
-                s[r][0] += t0;
-                s[r][1] += t1;
-            }
-        }
+    let mut idx = m_base;
+    tile4x128_eval_group_i16_m2::<true>(
+        first_tile,
+        &x_groups[idx],
+        &x_groups[idx + 1],
+        quant.scales[idx],
+        quant.scales[idx + 1],
+        quant.sums[idx],
+        quant.sums[idx + 1],
+        &mut s,
+    );
+    for tile in rest_tiles {
+        idx += m_nodes;
+        tile4x128_eval_group_i16_m2::<false>(
+            tile,
+            &x_groups[idx],
+            &x_groups[idx + 1],
+            quant.scales[idx],
+            quant.scales[idx + 1],
+            quant.sums[idx],
+            quant.sums[idx + 1],
+            &mut s,
+        );
     }
     for r in 0..4 {
         sums[r][0] = s[r][0];
@@ -1110,7 +1196,7 @@ fn tile4x128_eval_block_i16_m2(
 #[cfg(any(target_arch = "x86_64", test))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tile4x128_eval_group_i16_4x2(
+fn tile4x128_eval_group_i16_4x2<const IS_FIRST: bool>(
     w: &[[i16; 128]; 4],
     ws: &[f32; 4],
     wzb: &[f32; 4],
@@ -1118,52 +1204,53 @@ fn tile4x128_eval_group_i16_4x2(
     xsg: &[f32],
     xmg: &[f32],
     m_len: usize,
-    is_first: bool,
     sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
     let m_len = m_len.min(xg.len()).min(xsg.len()).min(xmg.len()).min(TILE_M_BLK);
     let (xg_pairs, xg_rem) = xg[..m_len].as_chunks::<2>();
     let (xs_pairs, xs_rem) = xsg[..m_len].as_chunks::<2>();
     let (xm_pairs, xm_rem) = xmg[..m_len].as_chunks::<2>();
-    if is_first {
-        for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
-            let c = idx * 2;
-            let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
-            let (xs0, xs1) = (xsp[0], xsp[1]);
-            let (xm0, xm1) = (xmp[0], xmp[1]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                sums[r][c] = fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
-                sums[r][c + 1] = fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
-            }
-        }
-        if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
-            let c = xg_pairs.len() * 2;
-            let dots = dot_i16_128_4x1_pairwise(w, x0);
-            for r in 0..4 {
-                sums[r][c] = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
-            }
-        }
-    } else {
-        for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
-            let c = idx * 2;
-            let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
-            let (xs0, xs1) = (xsp[0], xsp[1]);
-            let (xm0, xm1) = (xmp[0], xmp[1]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                sums[r][c] += fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
-                sums[r][c + 1] += fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
-            }
-        }
-        if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
-            let c = xg_pairs.len() * 2;
-            let dots = dot_i16_128_4x1_pairwise(w, x0);
-            for r in 0..4 {
-                sums[r][c] += fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+    for (idx, ((xp, xsp), xmp)) in xg_pairs.iter().zip(xs_pairs).zip(xm_pairs).enumerate() {
+        let c = idx * 2;
+        let dots = dot_i16_128_4x2_pairwise(w, &xp[0], &xp[1]);
+        let (xs0, xs1) = (xsp[0], xsp[1]);
+        let (xm0, xm1) = (xmp[0], xmp[1]);
+        for r in 0..4 {
+            let (s, zb) = (ws[r], wzb[r]);
+            let t0 = fma_f32(dots[r][0] as f32, s * xs0, zb * xm0);
+            let t1 = fma_f32(dots[r][1] as f32, s * xs1, zb * xm1);
+            if IS_FIRST {
+                sums[r][c] = t0;
+                sums[r][c + 1] = t1;
+            } else {
+                sums[r][c] += t0;
+                sums[r][c + 1] += t1;
             }
         }
     }
+    if let (Some(x0), Some(&xs), Some(&xsum)) = (xg_rem.first(), xs_rem.first(), xm_rem.first()) {
+        let c = xg_pairs.len() * 2;
+        let dots = dot_i16_128_4x1_pairwise(w, x0);
+        for r in 0..4 {
+            let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+            if IS_FIRST { sums[r][c] = term; } else { sums[r][c] += term; }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn tile4x128_eval_tile_i16_4x2<const IS_FIRST: bool>(
+    tile: &[u8; TILE_4X128_BYTES],
+    xg: &[[i16; 128]],
+    xsg: &[f32],
+    xmg: &[f32],
+    m_len: usize,
+    sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+    let w = unpack_tile4x128_i16(tile);
+    tile4x128_eval_group_i16_4x2::<IS_FIRST>(&w, &ws, &wzb, xg, xsg, xmg, m_len, sums);
 }
 
 #[cfg(any(target_arch = "x86_64", test))]
@@ -1179,15 +1266,69 @@ fn tile4x128_eval_block_i16_4x2(
         tile4x128_eval_block_i16_m2(rb_tiles, quant, m_nodes, m_base, sums);
         return;
     }
+    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
+        return;
+    };
     let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    for (g, tile) in rb_tiles.iter().enumerate() {
-        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
-        let w = unpack_tile4x128_i16(tile);
-        let g_off = g * m_nodes + m_base;
-        let xg = &x_groups[g_off..g_off + m_len];
-        let xsg = &quant.scales[g_off..g_off + m_len];
-        let xmg = &quant.sums[g_off..g_off + m_len];
-        tile4x128_eval_group_i16_4x2(&w, &ws, &wzb, xg, xsg, xmg, m_len, g == 0, sums);
+    let mut g_off = m_base;
+    tile4x128_eval_tile_i16_4x2::<true>(
+        first_tile,
+        &x_groups[g_off..g_off + m_len],
+        &quant.scales[g_off..g_off + m_len],
+        &quant.sums[g_off..g_off + m_len],
+        m_len,
+        sums,
+    );
+    for tile in rest_tiles {
+        g_off += m_nodes;
+        tile4x128_eval_tile_i16_4x2::<false>(
+            tile,
+            &x_groups[g_off..g_off + m_len],
+            &quant.scales[g_off..g_off + m_len],
+            &quant.sums[g_off..g_off + m_len],
+            m_len,
+            sums,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(always)]
+fn tile4x128_eval_group_i8_4x2<const IS_FIRST: bool>(
+    tile: &[u8; TILE_4X128_BYTES],
+    xg: &[[i8; 128]],
+    xsg: &[f32],
+    xmg: &[f32],
+    m_len: usize,
+    sums: &mut [[f32; TILE_M_BLK]; 4],
+) {
+    let m_len = m_len.min(xg.len()).min(xsg.len()).min(xmg.len()).min(TILE_M_BLK);
+    let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
+    let w = unpack_tile4x128_i8(tile);
+    let mut c = 0usize;
+    while c + 2 <= m_len {
+        let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
+        for r in 0..4 {
+            let (s, zb) = (ws[r], wzb[r]);
+            let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
+            let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
+            if IS_FIRST {
+                sums[r][c] = t0;
+                sums[r][c + 1] = t1;
+            } else {
+                sums[r][c] += t0;
+                sums[r][c + 1] += t1;
+            }
+        }
+        c += 2;
+    }
+    if c < m_len {
+        let dots = dot_i8_128_4x1(&w, &xg[c]);
+        let (xs, xsum) = (xsg[c], xmg[c]);
+        for r in 0..4 {
+            let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
+            if IS_FIRST { sums[r][c] = term; } else { sums[r][c] += term; }
+        }
     }
 }
 
@@ -1196,40 +1337,29 @@ fn tile4x128_eval_block_i8_4x2(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
+    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
+        return;
+    };
     let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    for (g, tile) in rb_tiles.iter().enumerate() {
-        let is_first = g == 0;
-        let (ws, wzb) = unpack_tile4x128_scales_biases(tile);
-        let w = unpack_tile4x128_i8(tile);
-        let g_off = g * m_nodes + m_base;
-        let xg = &x_groups[g_off..g_off + m_len];
-        let xsg = &quant.scales[g_off..g_off + m_len];
-        let xmg = &quant.sums[g_off..g_off + m_len];
-        let mut c = 0usize;
-        while c + 2 <= m_len {
-            let dots = dot_i8_128_4x2_flat(&w, &xg[c], &xg[c + 1]);
-            for r in 0..4 {
-                let (s, zb) = (ws[r], wzb[r]);
-                let t0 = fma_f32(dots[r][0] as f32, s * xsg[c], zb * xmg[c]);
-                let t1 = fma_f32(dots[r][1] as f32, s * xsg[c + 1], zb * xmg[c + 1]);
-                if is_first {
-                    sums[r][c] = t0;
-                    sums[r][c + 1] = t1;
-                } else {
-                    sums[r][c] += t0;
-                    sums[r][c + 1] += t1;
-                }
-            }
-            c += 2;
-        }
-        if c < m_len {
-            let dots = dot_i8_128_4x1(&w, &xg[c]);
-            let (xs, xsum) = (xsg[c], xmg[c]);
-            for r in 0..4 {
-                let term = fma_f32(dots[r] as f32, ws[r] * xs, wzb[r] * xsum);
-                if is_first { sums[r][c] = term; } else { sums[r][c] += term; }
-            }
-        }
+    let mut g_off = m_base;
+    tile4x128_eval_group_i8_4x2::<true>(
+        first_tile,
+        &x_groups[g_off..g_off + m_len],
+        &quant.scales[g_off..g_off + m_len],
+        &quant.sums[g_off..g_off + m_len],
+        m_len,
+        sums,
+    );
+    for tile in rest_tiles {
+        g_off += m_nodes;
+        tile4x128_eval_group_i8_4x2::<false>(
+            tile,
+            &x_groups[g_off..g_off + m_len],
+            &quant.scales[g_off..g_off + m_len],
+            &quant.sums[g_off..g_off + m_len],
+            m_len,
+            sums,
+        );
     }
 }
 
