@@ -25,7 +25,7 @@ class BundledSchemasTest {
         assertTrue("config.toml 解析出错：${parsed.errors()}", !parsed.hasErrors())
         assertEquals("tiger", parsed.getString("schema.active"))
         val available = parsed.getArray("schema.available")?.toList()?.map { it.toString() }.orEmpty()
-        assertEquals(listOf("tiger", "english"), available)
+        assertEquals(listOf("tiger", "mohu_zrm", "english"), available)
     }
 
     @Test

@@ -80,7 +80,7 @@ private fun runReset(context: android.content.Context, tier: ResetTier, values: 
             val n = if (core != null) {
                 val cur = runCatching { ConfigSnapshot.flatten(core.configSnapshot()) }.getOrDefault(emptyMap())
                 val def = runCatching { ConfigSnapshot.flatten(core.configDefaults()) }.getOrDefault(emptyMap())
-                val diffCount = def.count { (k, v) -> k in cur && cur[k] != v }
+                val diffCount = def.count { (k, v) -> k != "tiger.input_scheme" && k in cur && cur[k] != v }
                 core.resetSchemaSettings("tiger")
                 val prefsReset = dirs.mobilePrefsFile.isFile && dirs.mobilePrefsFile.delete()
                 core.runCommand(EngineCommand.ReloadConfig)

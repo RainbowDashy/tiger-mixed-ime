@@ -15,8 +15,8 @@ use tiger_server::http::{
 };
 use tiger_server::routes;
 use tiger_types::{
-    map_sequence_char, BatchKeysRequest, BatchKeysResponse, InitResponse, KeyAction, LookupRequest,
-    LookupResponse, PollRefinedRequest, PollRefinedResponse, ResetRequest,
+    map_sequence_char, BatchKeysRequest, BatchKeysResponse, InitResponse, InputScheme, KeyAction,
+    LookupRequest, LookupResponse, PollRefinedRequest, PollRefinedResponse, ResetRequest,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../static/index.html");
@@ -60,19 +60,25 @@ struct CliArgs {
     no_fivegram: bool,
     neural_path: Option<PathBuf>,
     no_neural: bool,
+    scheme: Option<InputScheme>,
 }
 
 fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
     let mut common = CommonServerArgs::from_env()?;
-    let (mut fivegram_path, mut no_fivegram, mut neural_path, mut no_neural) = (None, false, None, false);
+    let (mut fivegram_path, mut no_fivegram, mut neural_path, mut no_neural, mut scheme) = (None, false, None, false, None);
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--help" || args[i] == "-h" {
-            println!("Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--allow-origin <origin>]");
+            println!("Usage: tiger-sandbox [--host 127.0.0.1] [--port 4399] [--data-dir ./data] [--user-dir <dir>] [--scheme tiger|mohu-zrm] [--fivegram <path> | --no-fivegram] [--neural <path> | --no-neural] [--allow-origin <origin>]");
             std::process::exit(0);
         }
         if !common.consume_arg(&args, &mut i)? {
-            if let Some(v) = take_flag_val(&args, &mut i, "--fivegram", None)? {
+            if let Some(v) = take_flag_val(&args, &mut i, "--scheme", None)? {
+                scheme = Some(
+                    InputScheme::parse(&v)
+                        .ok_or_else(|| format!("Unknown --scheme '{v}' (expected: tiger | mohu-zrm)"))?,
+                );
+            } else if let Some(v) = take_flag_val(&args, &mut i, "--fivegram", None)? {
                 fivegram_path = Some(PathBuf::from(v));
                 no_fivegram = false;
             } else if args[i] == "--no-fivegram" {
@@ -90,7 +96,7 @@ fn parse_cli_args_from(args: Vec<String>) -> Result<CliArgs, String> {
         }
         i += 1;
     }
-    Ok(CliArgs { common, fivegram_path, no_fivegram, neural_path, no_neural })
+    Ok(CliArgs { common, fivegram_path, no_fivegram, neural_path, no_neural, scheme })
 }
 
 fn build_static_index_candidates() -> Vec<PathBuf> {
@@ -214,10 +220,20 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
         ("POST", "/api/lookup") => match parse_json::<LookupRequest>(&req.body, "lookup") {
             Ok(l) => {
                 let enable_stem2 = l.enable_stem2.unwrap_or(true);
+                let scheme = l
+                    .input_scheme
+                    .unwrap_or_else(|| state.host.get_config(sid).map_or(InputScheme::Tiger, |c| c.input_scheme));
                 let engine = state.host.engine();
+                if !engine.has_scheme(scheme) {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        &format!("Input scheme '{}' is not available in the loaded engine", scheme.as_str()),
+                    );
+                }
                 HttpResponse::json(200, "OK", &LookupResponse {
-                    chars: engine.lookup_chars(&l.text, enable_stem2),
-                    hint: engine.encode_sentence_hint(&l.text, enable_stem2),
+                    chars: engine.lookup_chars_for_scheme(&l.text, enable_stem2, scheme),
+                    hint: engine.encode_sentence_hint_for_scheme(&l.text, enable_stem2, scheme),
                 })
             }
             Err(resp) => resp,
@@ -293,6 +309,15 @@ fn main() {
     });
 
     let sandbox_session_id = host.create_session_default();
+    if let Some(scheme) = cli.scheme {
+        if host.engine().has_scheme(scheme) {
+            let mut cfg = host.default_config();
+            cfg.input_scheme = scheme;
+            let _ = host.set_default_config_in_memory(cfg);
+        } else {
+            eprintln!("[tiger-sandbox] Warning: requested scheme '{}' not available in {}", scheme.as_str(), data_dir.display());
+        }
+    }
 
     let state = Arc::new(AppState {
         host,
@@ -550,8 +575,11 @@ mod tests {
         );
         assert!(DEMO_FIVEGRAM_CANDIDATES.contains(&"tiger-fivegram-trie25m.bin"));
         assert!(DEMO_NEURAL_CANDIDATES.contains(&"tiger-qwen-bpe-8l-v3.tgrnn"));
-        let parsed = parse_cli_args_from(vec!["--fivegram".into(), "data/fg.bin".into(), "--neural=data/nn.tgrnn".into()]).unwrap();
-        assert_eq!((parsed.fivegram_path.as_deref(), parsed.neural_path.as_deref(), parsed.no_fivegram, parsed.no_neural), (Some(Path::new("data/fg.bin")), Some(Path::new("data/nn.tgrnn")), false, false));
+        let parsed = parse_cli_args_from(vec!["--fivegram".into(), "data/fg.bin".into(), "--neural=data/nn.tgrnn".into(), "--scheme=mohu-zrm".into()]).unwrap();
+        assert_eq!(
+            (parsed.fivegram_path.as_deref(), parsed.neural_path.as_deref(), parsed.no_fivegram, parsed.no_neural, parsed.scheme),
+            (Some(Path::new("data/fg.bin")), Some(Path::new("data/nn.tgrnn")), false, false, Some(tiger_types::InputScheme::MohuZrm))
+        );
         let disabled = parse_cli_args_from(vec!["--no-fivegram".into(), "--no-neural".into()]).unwrap();
         assert!(disabled.no_fivegram && disabled.fivegram_path.is_none() && disabled.no_neural && disabled.neural_path.is_none());
         assert!(parse_cli_args_from(vec!["--bogus-flag".into()]).is_err());
@@ -562,12 +590,57 @@ mod tests {
         fs::create_dir_all(&sb_data).unwrap();
         fs::create_dir_all(&sb_user).unwrap();
         fs::write(sb_data.join("tigress.dict.yaml"), "...\n我\t2302420\tt\ttu\n").unwrap();
+        fs::write(sb_data.join("mohu_zrm.dict.yaml"), "...\n我\t2302420\twopd\n").unwrap();
         fs::write(sb_data.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").unwrap();
         fs::write(sb_data.join("zh_lm.tsv"), "U\t我\t-4.7\n").unwrap();
-        let sb_host = load_sandbox_host(&disabled, &sb_data, Some(&sb_user)).expect("load sandbox host with --no-fivegram --no-neural");
+        let sb_host = Arc::new(load_sandbox_host(&disabled, &sb_data, Some(&sb_user)).expect("load sandbox host with --no-fivegram --no-neural"));
         let rt_status = sb_host.runtime_status();
         assert_eq!(rt_status.data_dir.as_deref(), sb_data.to_str());
         assert_eq!(rt_status.user_dir.as_deref(), sb_user.to_str());
+        let sb_sid = sb_host.create_session_default();
+        let sb_state = make_state(sb_host, sb_sid, sb_data.clone());
+        let lookup_mohu = route_request(&sb_state, &req("POST", "/api/lookup", r#"{"text":"我","enable_stem2":true,"input_scheme":"mohu_zrm"}"#.as_bytes()));
+        assert_eq!(lookup_mohu.status, 200);
+        let lookup_json: Value = serde_json::from_slice(&lookup_mohu.body).unwrap();
+        assert!(lookup_json["chars"][0]["codes"].as_array().unwrap().iter().any(|c| c["code"] == "wo"));
+
+        // Authoring inline custom phrases under MohuZrm namespaces the code with `mohu_zrm:`,
+        // triggers in MohuZrm, does not hijack Tiger, and leaves `/` / `;` triggers unprefixed.
+        let switch_mohu = route_request(&sb_state, &req("POST", "/api/config", br#"{"input_scheme":"mohu_zrm"}"#));
+        assert_eq!(switch_mohu.status, 200);
+        let add_inline = route_request(
+            &sb_state,
+            &req("POST", "/api/phrases/upsert", r#"{"code":"wopd","content":"魔虎短语","comment":"m","sort_order":1,"enabled":true}"#.as_bytes()),
+        );
+        assert_eq!(add_inline.status, 200);
+        let add_macro = route_request(
+            &sb_state,
+            &req("POST", "/api/phrases/upsert", r#"{"code":"/mh","content":"全局宏","comment":"","sort_order":1,"enabled":true}"#.as_bytes()),
+        );
+        assert_eq!(add_macro.status, 200);
+        let store_after: Value = serde_json::from_slice(&add_macro.body).unwrap();
+        let phrases = store_after["custom_phrases"].as_array().unwrap();
+        assert!(phrases.iter().any(|p| p["code"] == "mohu_zrm:wopd" && p["content"] == "魔虎短语"));
+        assert!(phrases.iter().any(|p| p["code"] == "/mh" && p["content"] == "全局宏"));
+        let batch_mohu = route_request(&sb_state, &req("POST", "/api/batch_keys", br#"{"sequence":"wopd","reset_first":true,"commit_at_end":false}"#));
+        assert_eq!(batch_mohu.status, 200);
+        let bm_json: Value = serde_json::from_slice(&batch_mohu.body).unwrap();
+        assert_eq!(bm_json["final_snapshot"]["candidates"][0]["text"], "魔虎短语");
+        let switch_tiger = route_request(&sb_state, &req("POST", "/api/config", br#"{"input_scheme":"tiger"}"#));
+        assert_eq!(switch_tiger.status, 200);
+        let batch_tiger = route_request(&sb_state, &req("POST", "/api/batch_keys", br#"{"sequence":"wopd","reset_first":true,"commit_at_end":false}"#));
+        let bt_json: Value = serde_json::from_slice(&batch_tiger.body).unwrap();
+        assert_ne!(bt_json["final_snapshot"]["candidates"][0]["text"], "魔虎短语");
+
+        // `POST /api/config` AND `POST /api/lookup` must return 400 Bad Request when requesting an unavailable scheme.
+        let tiger_only_engine = Arc::new(Engine::from_parts("...\n我\t2302420\tt\ttu\n", "rust\tRust\t-7.6\t1\n", "U\t我\t-4.7\n").unwrap());
+        let tiger_only_host = Arc::new(AsyncEngineHost::new(tiger_only_engine));
+        let to_sid = tiger_only_host.create_session_default();
+        let to_state = make_state(tiger_only_host, to_sid, sb_data);
+        let bad_scheme_resp = route_request(&to_state, &req("POST", "/api/config", br#"{"input_scheme":"mohu_zrm"}"#));
+        assert_eq!(bad_scheme_resp.status, 400);
+        let bad_lookup_resp = route_request(&to_state, &req("POST", "/api/lookup", r#"{"text":"我","input_scheme":"mohu_zrm"}"#.as_bytes()));
+        assert_eq!(bad_lookup_resp.status, 400);
         let _ = fs::remove_dir_all(&sb_root);
     }
 }

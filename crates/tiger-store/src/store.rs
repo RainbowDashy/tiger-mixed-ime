@@ -5,12 +5,12 @@ use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use tiger_types::{CustomPhraseEntry, LookupNotebookEntry, UpsertPhraseRequest};
+use tiger_types::{CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest};
 
 use crate::{
     compute_bigram_bonus, compute_legacy_habit_weight, forget_bigram_target, BigramSlot,
     ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot, RowMutation,
-    SqliteBatchMutations,
+    SqliteBatchMutations, MOHU_ZRM_CODE_PREFIX,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -27,8 +27,9 @@ pub(crate) enum WriteCmd {
         reply: SyncSender<Result<CustomPhraseEntry, String>>,
     },
     DeletePhrase { id: i64, reply: SyncSender<Result<(), String>> },
-    ForgetHabit { query: String, reply: SyncSender<Result<(), String>> },
+    ForgetHabit { query: String, scheme: Option<InputScheme>, reply: SyncSender<Result<(), String>> },
     ClearHabits { cleared_at: u64, clear_phrases: bool, clear_notebook: bool, reply: SyncSender<Result<(), String>> },
+    ClearSchemeHabits { scheme: InputScheme, clear_inline_phrases: bool, reply: SyncSender<Result<(), String>> },
     SyncSnapshotPersist { cleared_before_epoch: u64, mutations: SqliteBatchMutations, reply: SyncSender<Result<(), String>> },
     Flush { ack: SyncSender<Result<(), String>> },
     Shutdown,
@@ -310,24 +311,67 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                 WriteCmd::DeletePhrase { id, reply } => {
                     let _ = reply.send(conn.execute("DELETE FROM custom_phrases WHERE id = ?1", params![id]).map(|_| ()).map_err(|e| format!("Delete phrase #{id}: {e}")));
                 }
-                WriteCmd::ForgetHabit { query, reply } => {
+                WriteCmd::ForgetHabit { query, scheme, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("forget_habit tx: {e}"))?;
-                        for sql in [
-                            "DELETE FROM code_habits WHERE raw_code = ?1 OR surface = ?1",
-                            "DELETE FROM negative_feedback WHERE raw_code = ?1 OR rejected_surface = ?1 OR preferred_surface = ?1",
-                            "DELETE FROM personal_entities WHERE raw_code = ?1 OR surface = ?1",
-                        ] {
-                            tx.execute(sql, params![&query]).map_err(|e| format!("forget_habit: {e}"))?;
-                        }
-                        match forget_bigram_target(&query) {
-                            ForgetBigramTarget::None => {}
-                            ForgetBigramTarget::SingleCjk(c) => {
-                                tx.execute("DELETE FROM user_bigrams WHERE left_char = ?1 OR right_char = ?1", params![c.to_string()]).map_err(|e| format!("forget_habit bigram: {e}"))?;
+                        match scheme {
+                            None => {
+                                let mohu_code = (!query.starts_with(MOHU_ZRM_CODE_PREFIX)
+                                    && !query.contains(':')
+                                    && query.is_ascii())
+                                .then(|| format!("{MOHU_ZRM_CODE_PREFIX}{query}"));
+                                if let Some(mc) = &mohu_code {
+                                    for sql in [
+                                        "DELETE FROM code_habits WHERE raw_code IN (?1, ?2) OR surface = ?1",
+                                        "DELETE FROM negative_feedback WHERE raw_code IN (?1, ?2) OR rejected_surface = ?1 OR preferred_surface = ?1",
+                                        "DELETE FROM personal_entities WHERE raw_code IN (?1, ?2) OR surface = ?1",
+                                    ] {
+                                        tx.execute(sql, params![&query, mc]).map_err(|e| format!("forget_habit: {e}"))?;
+                                    }
+                                } else {
+                                    for sql in [
+                                        "DELETE FROM code_habits WHERE raw_code = ?1 OR surface = ?1",
+                                        "DELETE FROM negative_feedback WHERE raw_code = ?1 OR rejected_surface = ?1 OR preferred_surface = ?1",
+                                        "DELETE FROM personal_entities WHERE raw_code = ?1 OR surface = ?1",
+                                    ] {
+                                        tx.execute(sql, params![&query]).map_err(|e| format!("forget_habit: {e}"))?;
+                                    }
+                                }
                             }
-                            ForgetBigramTarget::Pairs(pairs) => {
-                                for (l, r) in pairs {
-                                    tx.execute("DELETE FROM user_bigrams WHERE left_char = ?1 AND right_char = ?2", params![l.to_string(), r.to_string()]).map_err(|e| format!("forget_habit pair: {e}"))?;
+                            Some(InputScheme::Tiger) => {
+                                for sql in [
+                                    "DELETE FROM code_habits WHERE (raw_code = ?1 OR surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
+                                    "DELETE FROM negative_feedback WHERE (raw_code = ?1 OR rejected_surface = ?1 OR preferred_surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
+                                    "DELETE FROM personal_entities WHERE (raw_code = ?1 OR surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
+                                ] {
+                                    tx.execute(sql, params![&query]).map_err(|e| format!("forget_habit: {e}"))?;
+                                }
+                            }
+                            Some(InputScheme::MohuZrm) => {
+                                let mohu_code = if query.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                                    query.clone()
+                                } else {
+                                    format!("{MOHU_ZRM_CODE_PREFIX}{query}")
+                                };
+                                for sql in [
+                                    "DELETE FROM code_habits WHERE raw_code = ?2 OR (surface = ?1 AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
+                                    "DELETE FROM negative_feedback WHERE raw_code = ?2 OR ((rejected_surface = ?1 OR preferred_surface = ?1) AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
+                                    "DELETE FROM personal_entities WHERE raw_code = ?2 OR (surface = ?1 AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
+                                ] {
+                                    tx.execute(sql, params![&query, &mohu_code]).map_err(|e| format!("forget_habit: {e}"))?;
+                                }
+                            }
+                        }
+                        if scheme.is_none() {
+                            match forget_bigram_target(&query) {
+                                ForgetBigramTarget::None => {}
+                                ForgetBigramTarget::SingleCjk(c) => {
+                                    tx.execute("DELETE FROM user_bigrams WHERE left_char = ?1 OR right_char = ?1", params![c.to_string()]).map_err(|e| format!("forget_habit bigram: {e}"))?;
+                                }
+                                ForgetBigramTarget::Pairs(pairs) => {
+                                    for (l, r) in pairs {
+                                        tx.execute("DELETE FROM user_bigrams WHERE left_char = ?1 AND right_char = ?2", params![l.to_string(), r.to_string()]).map_err(|e| format!("forget_habit pair: {e}"))?;
+                                    }
                                 }
                             }
                         }
@@ -345,6 +389,38 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                         if clear_phrases { tx.execute_batch("DELETE FROM custom_phrases;").map_err(|e| format!("clear custom_phrases: {e}"))?; }
                         if clear_notebook { tx.execute_batch("DELETE FROM lookup_notebook;").map_err(|e| format!("clear lookup_notebook: {e}"))?; }
                         tx.commit().map_err(|e| format!("clear_habits commit: {e}"))
+                    })();
+                    let _ = reply.send(res);
+                }
+                WriteCmd::ClearSchemeHabits { scheme, clear_inline_phrases, reply } => {
+                    let res = (|| -> Result<(), String> {
+                        let tx = conn.transaction().map_err(|e| format!("clear_scheme_habits tx: {e}"))?;
+                        match scheme {
+                            InputScheme::MohuZrm => {
+                                tx.execute_batch(
+                                    "DELETE FROM code_habits WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';\
+                                     DELETE FROM negative_feedback WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';\
+                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';"
+                                ).map_err(|e| format!("clear_scheme_habits mohu_zrm: {e}"))?;
+                                if clear_inline_phrases {
+                                    tx.execute_batch("DELETE FROM custom_phrases WHERE substr(code, 1, 9) = 'mohu_zrm:';")
+                                        .map_err(|e| format!("clear mohu_zrm custom_phrases: {e}"))?;
+                                }
+                            }
+                            InputScheme::Tiger => {
+                                tx.execute_batch(
+                                    "DELETE FROM code_habits WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';\
+                                     DELETE FROM negative_feedback WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';\
+                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';"
+                                ).map_err(|e| format!("clear_scheme_habits tiger: {e}"))?;
+                                if clear_inline_phrases {
+                                    tx.execute_batch(
+                                        "DELETE FROM custom_phrases WHERE substr(code, 1, 9) != 'mohu_zrm:' AND substr(code, 1, 1) NOT IN ('/', ';');"
+                                    ).map_err(|e| format!("clear tiger custom_phrases: {e}"))?;
+                                }
+                            }
+                        }
+                        tx.commit().map_err(|e| format!("clear_scheme_habits commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }

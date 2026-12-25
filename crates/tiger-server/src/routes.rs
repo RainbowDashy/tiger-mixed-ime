@@ -19,6 +19,13 @@ fn json_res<T: Serialize>(res: Result<T, String>, err_status: u16, err_reason: &
 
 pub fn apply_default_config(host: &AsyncEngineHost, body: &[u8]) -> Result<DecodeConfig, HttpResponse> {
     let cfg: DecodeConfig = parse_json(body, "DecodeConfig")?;
+    if !host.engine().has_scheme(cfg.input_scheme) {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            &format!("Input scheme '{}' is not available in the loaded engine", cfg.input_scheme.as_str()),
+        ));
+    }
     host.update_default_config(cfg).map_err(|msg| HttpResponse::error(500, "Internal Server Error", &msg))
 }
 
@@ -36,7 +43,18 @@ pub fn dispatch_shared_api(host: &AsyncEngineHost, req: &HttpRequest) -> Option<
         ("POST", "/api/reload") => json_res(host.reload_engine().map(|_| host.runtime_status()), 500, "Internal Server Error"),
         ("GET", "/api/user_store") => HttpResponse::json(200, "OK", &host.engine().user_store_summary()),
         ("POST", "/api/phrases/upsert") => match parse_json::<UpsertPhraseRequest>(&req.body, "UpsertPhraseRequest") {
-            Ok(r) => json_res(host.engine().upsert_custom_phrase(r), 400, "Bad Request"),
+            Ok(mut r) => {
+                let trimmed = r.code.trim();
+                if r.id.is_none()
+                    && r.input_scheme.is_none()
+                    && !trimmed.starts_with('/')
+                    && !trimmed.starts_with(';')
+                    && !trimmed.starts_with("mohu_zrm:")
+                {
+                    r.input_scheme = Some(host.default_config().input_scheme);
+                }
+                json_res(host.engine().upsert_custom_phrase(r), 400, "Bad Request")
+            }
             Err(resp) => resp,
         },
         ("POST", "/api/phrases/delete") => match parse_json::<DeletePhraseRequest>(&req.body, "DeletePhraseRequest") {
@@ -54,7 +72,7 @@ pub fn dispatch_shared_api(host: &AsyncEngineHost, req: &HttpRequest) -> Option<
                     HttpResponse::error(400, "Bad Request", "Forget query must not be empty")
                 } else {
                     json_res(
-                        host.engine().forget_user_habit(query).map(|deleted| ForgetHabitResponse {
+                        host.engine().forget_user_habit_for_scheme(query, r.input_scheme).map(|deleted| ForgetHabitResponse {
                             deleted,
                             summary: host.engine().user_store_summary(),
                         }),

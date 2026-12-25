@@ -11,8 +11,36 @@ fn default_one_usize() -> usize { 1 }
 fn default_habit_half_life_ticks() -> u64 { 10_000 }
 fn default_sort_order() -> i32 { 1 }
 
+/// Active Chinese input encoding scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputScheme {
+    #[default]
+    Tiger,
+    MohuZrm,
+}
+
+impl InputScheme {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiger => "tiger",
+            Self::MohuZrm => "mohu_zrm",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tiger" | "huma" => Some(Self::Tiger),
+            "mohu_zrm" | "mohu-zrm" | "mohuzrm" | "mohu" | "zrm" => Some(Self::MohuZrm),
+            _ => None,
+        }
+    }
+}
+
 /// Real-time tunable parameters exposed across desktop, mobile, and sandbox UIs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DecodeConfig {
     pub redundant3_penalty: f64,
     pub redundant4_penalty: f64,
@@ -53,6 +81,9 @@ pub struct DecodeConfig {
     /// Enable fixed 1-key words/chars and exact-match 3/4-key ZRM fast phrases (`fast_phrases.tsv`).
     #[serde(default = "default_true")]
     pub enable_fast_phrases: bool,
+    /// Active Chinese encoding scheme (`tiger` default, or `mohu_zrm`).
+    #[serde(default)]
+    pub input_scheme: InputScheme,
 }
 
 impl Default for DecodeConfig {
@@ -82,6 +113,7 @@ impl Default for DecodeConfig {
             habit_half_life_ticks: 10_000,
             enabled_packs: Vec::new(),
             enable_fast_phrases: true,
+            input_scheme: InputScheme::Tiger,
         }
     }
 }
@@ -249,6 +281,8 @@ pub struct EngineStats {
     pub fivegram_model: Option<String>,
     #[serde(default)]
     pub neural_model: Option<String>,
+    #[serde(default)]
+    pub available_schemes: Vec<InputScheme>,
 }
 
 /// Metadata for a discoverable extra dictionary pack (e.g. `developer`).
@@ -303,6 +337,8 @@ pub struct UpsertPhraseRequest {
     pub sort_order: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
 }
 
 /// Learned personal habit record from SQLite (`code_habits` table).
@@ -452,6 +488,8 @@ pub struct LookupRequest {
     pub text: String,
     #[serde(default)]
     pub enable_stem2: Option<bool>,
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +526,8 @@ pub struct TogglePackResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForgetHabitRequest {
     pub query: String,
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

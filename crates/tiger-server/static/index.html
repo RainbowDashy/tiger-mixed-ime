@@ -198,6 +198,10 @@
         <div class="card-head">
           <h2 class="card-title" id="sheetTitle">实时整句输入画布</h2>
           <div class="poke-group">
+            <select id="schemeSelect" aria-label="输入方案" style="min-height:36px;padding:4px 10px;font-size:13px">
+              <option value="tiger">虎码 (Tiger)</option>
+              <option value="mohu_zrm">魔虎·自然码 (Mohu ZRM)</option>
+            </select>
             <label class="inline-toggle" for="digitSelectToggle"><input type="checkbox" id="digitSelectToggle" checked /><span>数字键 1–9 选重</span></label>
             <span class="pill" id="focusPill">点击画布打字</span>
           </div>
@@ -344,7 +348,7 @@
         char_reward: 1.6, freeze_horizon_keys: 8, beam_width: 48,
         pangu_spacing: true, smart_punctuation: true, enable_user_learning: true, user_learning_scale: 1.0,
         quick_symbol_auto_commit: true, freeze_min_score_gap: 1.2, enable_post_filters: true,
-        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [], enable_fast_phrases: true
+        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [], enable_fast_phrases: true, input_scheme: "tiger"
       };
 
       const BOOL_SWITCHES = [
@@ -505,11 +509,17 @@
 
       function renderHeader() {
         const st = state.stats;
+        const activeScheme = (state.snapshot && state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+        const schemeLabel = activeScheme === "mohu_zrm" ? "魔虎·自然码" : "虎码";
         if (st) {
           const fg = st.has_fivegram ? (st.fivegram_model || "5-gram").split(" ")[0] : "3-gram";
           const nn = st.has_neural ? ` + ${(st.neural_model || "Neural").split(" (")[0]}` : "";
-          $("brandSub").textContent = `${fg}${nn} · 虎码 ${Number(st.tiger_char_count || 0).toLocaleString()} 字 · 英文 ${Number(st.en_word_count || 0).toLocaleString()} 词`;
+          $("brandSub").textContent = `${schemeLabel} · ${fg}${nn} · ${Number(st.tiger_char_count || 0).toLocaleString()} 字 · 英文 ${Number(st.en_word_count || 0).toLocaleString()} 词`;
+          const avail = Array.isArray(st.available_schemes) ? st.available_schemes : ["tiger"];
+          const mohuOpt = $("schemeSelect").querySelector('option[value="mohu_zrm"]');
+          if (mohuOpt) mohuOpt.disabled = !avail.includes("mohu_zrm");
         }
+        $("schemeSelect").value = activeScheme;
         const snap = state.snapshot, ms = (Number(snap.decode_us || 0) / 1000).toFixed(2);
         $("statLatency").textContent = snap.neural_pending ? `${ms} ms · 精排中` : `${ms} ms`;
         const modeMap = {
@@ -612,6 +622,7 @@
 
       function syncConfigControls() {
         const cfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
+        $("schemeSelect").value = cfg.input_scheme || "tiger";
         for (const [id, key] of BOOL_SWITCHES) $(id).checked = Boolean(cfg[key]);
         $("cfgPageSize").value = cfg.page_size ?? 8;
         for (const s of SLIDERS) { const v = cfg[s.key] ?? DEFAULT_CONFIG[s.key]; $(`rng-${s.key}`).value = v; $(`val-${s.key}`).textContent = s.fmt(v); }
@@ -633,22 +644,33 @@
           : `<div class="empty">${emptyText}</div>`;
       };
 
+      function parseSchemeCode(raw) {
+        const s = String(raw || "");
+        if (s.startsWith("mohu_zrm:")) return { scheme: "mohu_zrm", code: s.slice("mohu_zrm:".length), badge: "魔虎" };
+        if (s.startsWith("/") || s.startsWith(";")) return { scheme: "", code: s, badge: "" };
+        return { scheme: "tiger", code: s, badge: "" };
+      }
+
       function renderStore() {
         const us = state.userStore || {}, habits = us.top_habits || [], phrases = us.custom_phrases || [], lookups = us.recent_lookups || [];
         $("storeSummary").textContent = `习惯 ${us.habit_count ?? habits.length} · 二元 ${us.bigram_count ?? 0} · 短语 ${us.custom_phrase_count ?? phrases.length} · 生字 ${us.notebook_count ?? lookups.length}`;
         renderTable($("habitsTableWrap"), "暂无已学习编码习惯", ["编码 → 词面", "上文", "选/锁/退", "净加权", "操作"], habits.map((h) => {
           const net = Number(h.net_delta || 0), cls = net > 0.005 ? "sc-pos" : net < -0.005 ? "sc-bad" : "";
-          return `<tr><td><code class="mono">${esc(h.raw_code)}</code> → <strong>${esc(h.surface)}</strong></td><td>${esc(h.context_prev || "—")}</td>` +
+          const parsed = parseSchemeCode(h.raw_code);
+          const badge = parsed.badge ? `<span class="badge" style="margin-right:4px">${esc(parsed.badge)}</span>` : "";
+          return `<tr><td>${badge}<code class="mono">${esc(parsed.code)}</code> → <strong>${esc(h.surface)}</strong></td><td>${esc(h.context_prev || "—")}</td>` +
             `<td class="mono">${h.pos_hits || 0}/${h.locked_hits || 0}/${h.neg_hits || 0}</td><td class="mono ${cls}">${fmtSigned(net)}</td>` +
-            `<td><div class="poke-group"><button type="button" class="btn" data-replay-raw="${esc(h.raw_code)}">演练</button><button type="button" class="btn btn-danger" data-forget-surface="${esc(h.surface)}">忘却</button></div></td></tr>`;
+            `<td><div class="poke-group"><button type="button" class="btn" data-replay-raw="${esc(parsed.code)}" data-replay-scheme="${esc(parsed.scheme)}">演练</button><button type="button" class="btn btn-danger" data-forget-surface="${esc(h.surface)}" data-forget-scheme="${esc(parsed.scheme)}">忘却</button></div></td></tr>`;
         }));
-        renderTable($("phrasesTableWrap"), "暂无自定义短语", ["启用", "触发码", "内容", "操作"], phrases.map((p) =>
-          `<tr><td><label class="chk-hit"><input type="checkbox" data-phrase-toggle-id="${p.id}" ${p.enabled ? "checked" : ""} aria-label="启用短语 ${esc(p.code)}" /></label></td>` +
-          `<td><button type="button" class="btn mono" data-replay-raw="${esc(p.code)}">${esc(p.code)}</button></td>` +
-          `<td class="mono">${esc(p.content)}${p.comment ? ` <span style="color:var(--text-muted)">(${esc(p.comment)})</span>` : ""}</td>` +
-          `<td><button type="button" class="btn btn-danger" data-phrase-del-id="${p.id}">删除</button></td></tr>`
-        ));
-        renderTable($("notebookTableWrap"), "生字本为空", ["生字", "拼音", "虎码", "字根拆解", "次数", "操作"], lookups.map((e) => {
+        renderTable($("phrasesTableWrap"), "暂无自定义短语", ["启用", "触发码", "内容", "操作"], phrases.map((p) => {
+          const parsed = parseSchemeCode(p.code);
+          const badge = parsed.badge ? `<span class="badge" style="margin-right:4px">${esc(parsed.badge)}</span>` : "";
+          return `<tr><td><label class="chk-hit"><input type="checkbox" data-phrase-toggle-id="${p.id}" ${p.enabled ? "checked" : ""} aria-label="启用短语 ${esc(parsed.code)}" /></label></td>` +
+            `<td>${badge}<button type="button" class="btn mono" data-replay-raw="${esc(parsed.code)}" data-replay-scheme="${esc(parsed.scheme)}">${esc(parsed.code)}</button></td>` +
+            `<td class="mono">${esc(p.content)}${p.comment ? ` <span style="color:var(--text-muted)">(${esc(p.comment)})</span>` : ""}</td>` +
+            `<td><button type="button" class="btn btn-danger" data-phrase-del-id="${p.id}">删除</button></td></tr>`;
+        }));
+        renderTable($("notebookTableWrap"), "生字本为空", ["生字", "拼音", "编码", "字根拆解", "次数", "操作"], lookups.map((e) => {
           const pair = e.short_code && e.short_code !== e.full_code ? `${e.short_code} / ${e.full_code}` : (e.full_code || e.short_code || "—");
           const code = e.short_code || e.full_code || "";
           return `<tr><td><strong>${esc(e.ch)}</strong></td><td>${esc(e.pinyin || "—")}</td><td><code class="mono">${esc(pair)}</code></td>` +
@@ -749,7 +771,8 @@
         const text = $("lookupInput").value || "";
         if (!text.trim()) { state.lastLookupHint = ""; $("lookupHintCode").textContent = "--"; $("lookupCharsGrid").innerHTML = ""; return; }
         try {
-          const res = await apiRequest("/api/lookup", "POST", { text });
+          const activeScheme = (state.snapshot && state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+          const res = await apiRequest("/api/lookup", "POST", { text, input_scheme: activeScheme });
           state.lastLookupHint = res.hint || "";
           $("lookupHintCode").textContent = res.hint || "--";
           $("lookupCharsGrid").innerHTML = (res.chars || []).map((item) => {
@@ -760,8 +783,12 @@
         } catch (err) { console.warn("Lookup failed:", err); }
       }
 
-      function pushConfig(partial, refreshLkp = false) {
+      let configRollbackCfg = null;
+      function pushConfig(partial, refreshLkp = false, successToast = "") {
         const baseCfg = state.snapshot.config || {};
+        if (!configRollbackCfg) {
+          configRollbackCfg = { ...DEFAULT_CONFIG, ...baseCfg };
+        }
         const nextCfg = {
           ...DEFAULT_CONFIG,
           ...baseCfg,
@@ -773,9 +800,20 @@
         configTimer = setTimeout(async () => {
           try {
             applySnapshot(await enqueueApi("/api/config", "POST", nextCfg), true);
+            configRollbackCfg = null;
             persistWasmConfig(nextCfg);
+            renderStore();
             if (refreshLkp) runLookup();
-          } catch (err) { showToast(`参数更新失败: ${err.message}`); }
+            if (successToast) showToast(successToast);
+          } catch (err) {
+            if (configRollbackCfg) {
+              state.snapshot.config = configRollbackCfg;
+              configRollbackCfg = null;
+              syncConfigControls();
+              renderStore();
+            }
+            showToast(`参数更新失败: ${err.message}`);
+          }
         }, 25);
       }
 
@@ -940,13 +978,40 @@
           return;
         }
         const replayBtn = e.target.closest("[data-replay-raw]");
-        if (replayBtn) { await fillSequence(replayBtn.dataset.replayRaw, false); return; }
+        if (replayBtn) {
+          const targetScheme = replayBtn.dataset.replayScheme || "";
+          const curScheme = (state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+          if (targetScheme && targetScheme !== curScheme && (state.stats.available_schemes || ["tiger"]).includes(targetScheme)) {
+            clearTimeout(configTimer);
+            const prevCfg = configRollbackCfg || { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}) };
+            configRollbackCfg = null;
+            const nextCfg = { ...DEFAULT_CONFIG, ...(state.snapshot.config || {}), input_scheme: targetScheme };
+            state.snapshot.config = nextCfg;
+            syncConfigControls();
+            renderStore();
+            try {
+              applySnapshot(await enqueueApi("/api/config", "POST", nextCfg), true);
+              persistWasmConfig(nextCfg);
+              runLookup();
+            } catch (err) {
+              state.snapshot.config = prevCfg;
+              syncConfigControls();
+              renderStore();
+              showToast(`切换方案失败: ${err.message}`);
+              return;
+            }
+          }
+          await fillSequence(replayBtn.dataset.replayRaw, false);
+          return;
+        }
         const forgetBtn = e.target.closest("[data-forget-surface]");
         if (forgetBtn) {
           const surface = forgetBtn.dataset.forgetSurface;
+          const inputScheme = forgetBtn.dataset.forgetScheme || undefined;
           forgetBtn.disabled = true;
           try {
-            const res = await enqueueApi("/api/habits/forget", "POST", { query: surface });
+            const payload = inputScheme ? { query: surface, input_scheme: inputScheme } : { query: surface };
+            const res = await enqueueApi("/api/habits/forget", "POST", payload);
             if (res && res.summary) { state.userStore = res.summary; renderStore(); } else await refreshStore(false);
             await persistWasmSync();
             if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
@@ -999,6 +1064,14 @@
         focusTypingSurface();
       });
 
+      $("schemeSelect").addEventListener("change", (e) => {
+        const nextScheme = e.target.value || "tiger";
+        const toastMsg = nextScheme === "mohu_zrm" ? "已切换至 魔虎·自然码 (Mohu ZRM)" : "已切换至 虎码 (Tiger)";
+        pushConfig({ input_scheme: nextScheme }, true, toastMsg);
+        renderStore();
+        focusTypingSurface();
+      });
+
       for (const [id, key] of BOOL_SWITCHES) $(id).addEventListener("change", (e) => pushConfig({ [key]: e.target.checked }));
       $("cfgPageSize").addEventListener("change", (e) => pushConfig({ page_size: Math.min(9, Math.max(5, Number(e.target.value) || 8)) }));
       $("slidersBox").addEventListener("input", (e) => {
@@ -1023,7 +1096,12 @@
         e.preventDefault();
         const code = $("phraseCodeInput").value.trim(), content = $("phraseContentInput").value.trim(), comment = $("phraseCommentInput").value.trim();
         if (!code || !content) return;
-        try { state.userStore = await enqueueApi("/api/phrases/upsert", "POST", { code, content, comment, sort_order: 1, enabled: true }); renderStore(); await persistWasmSync(); e.target.reset(); showToast(`已添加短语「${code}」`); }
+        const curScheme = (state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+        const payload = { code, content, comment, sort_order: 1, enabled: true };
+        if (!code.startsWith("/") && !code.startsWith(";") && !code.startsWith("mohu_zrm:")) {
+          payload.input_scheme = curScheme;
+        }
+        try { state.userStore = await enqueueApi("/api/phrases/upsert", "POST", payload); renderStore(); await persistWasmSync(); e.target.reset(); showToast(`已添加短语「${code}」`); }
         catch (err) { showToast(`添加失败: ${err.message}`); }
       });
 

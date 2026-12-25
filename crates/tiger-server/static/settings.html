@@ -92,7 +92,7 @@
     <header>
       <div class="brand">
         <img class="brand-mark" src="logo-icon.png" alt="tiger-mixed-ime" width="34" height="34" />
-        <div><h1>tiger-mixed-ime</h1><p class="subtitle">虎码二三四码整句 + 英文免切混输 · 全局引擎设置</p></div>
+        <div><h1>tiger-mixed-ime</h1><p class="subtitle" id="headerSubtitle">虎码二三四码整句 + 英文免切混输 · 全局引擎设置</p></div>
       </div>
       <span class="status-pill" id="connPill">已连接</span>
     </header>
@@ -107,6 +107,13 @@
       <div class="card">
         <div class="card-head"><h2 class="card-title">输入行为</h2><button class="btn btn-sm" id="btnResetConfig" type="button">恢复默认</button></div>
         <div class="card-body">
+          <label class="row" for="cfgInputScheme" id="rowInputScheme" hidden>
+            <span class="row-info"><span class="row-label">输入方案</span><span class="row-desc">在虎码（二三四码形码）与魔虎·自然码（双拼 + 虎码形辅）之间切换。</span></span>
+            <select id="cfgInputScheme">
+              <option value="tiger">虎码整句混输</option>
+              <option value="mohu_zrm">魔虎·自然码</option>
+            </select>
+          </label>
           <label class="row" for="cfgPangu"><span class="row-info"><span class="row-label">中英文自动空格</span></span><input type="checkbox" id="cfgPangu" /></label>
           <label class="row" for="cfgPunct"><span class="row-info"><span class="row-label">智能中文标点</span><span class="row-desc">自动配对弯引号，豁免小数点（3.14）、时间（12:30）与网址。</span></span><input type="checkbox" id="cfgPunct" /></label>
           <label class="row" for="cfgLearning"><span class="row-info"><span class="row-label">词频与习惯学习</span><span class="row-desc">仅在显式选重或退格纠偏时更新权重。</span></span><input type="checkbox" id="cfgLearning" /></label>
@@ -241,8 +248,17 @@
         : `<div class="empty">${emptyText}</div>`;
     };
 
+    function formatScopedCode(raw) {
+      const s = String(raw ?? "");
+      if (s.startsWith("mohu_zrm:")) {
+        return `<span class="badge">魔虎</span> <code>${esc(s.slice(9))}</code>`;
+      }
+      return `<code>${esc(s)}</code>`;
+    }
+
     function renderConfig(cfg) {
       currentConfig = cfg;
+      $("cfgInputScheme").value = cfg.input_scheme || "tiger";
       for (const [id, key] of BOOL_CFGS) $(id).checked = Boolean(cfg[key]);
       $("cfgPageSize").value = cfg.page_size ?? 8;
       $("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
@@ -250,8 +266,14 @@
 
     function renderStatus(status) {
       const s = status.stats;
+      const schemes = Array.isArray(s.available_schemes) ? s.available_schemes : ["tiger"];
+      const hasMohu = schemes.includes("mohu_zrm");
+      $("rowInputScheme").hidden = !hasMohu;
+      $("headerSubtitle").textContent = hasMohu
+        ? "虎码 / 魔虎·自然码整句 + 英文免切混输 · 全局引擎设置"
+        : "虎码二三四码整句 + 英文免切混输 · 全局引擎设置";
       $("statBaseDesc").textContent =
-        `虎码 ${s.tiger_char_count.toLocaleString()} 字 (${s.tiger_code_entries.toLocaleString()} 码) · 英文 ${s.en_word_count.toLocaleString()} 词 · 词组 ${s.zh_phrase_count.toLocaleString()}`;
+        `虎码 ${s.tiger_char_count.toLocaleString()} 字 (${s.tiger_code_entries.toLocaleString()} 码)${hasMohu ? " · 魔虎·自然码已就绪" : ""} · 英文 ${s.en_word_count.toLocaleString()} 词 · 词组 ${s.zh_phrase_count.toLocaleString()}`;
       for (const [id, on, name, off] of [
         ["statFivegramBadge", s.has_fivegram, s.fivegram_model, "未挂载 (3-gram)"],
         ["statNeuralBadge", s.has_neural, s.neural_model, "未挂载"],
@@ -288,13 +310,14 @@
       $("habitsCountBadge").textContent = `${habitTotal} 条`;
       $("lookupCountBadge").textContent = `${notebookTotal} 字`;
       renderTable($("phraseList"), "暂无自定义短语", ["编码", "内容", "备注", "操作"], phrases.map((p) =>
-        `<tr><td><code>${esc(p.code)}</code></td><td>${esc(p.content)}</td><td>${esc(p.comment || "—")}</td><td><button class="btn btn-danger btn-sm" type="button" data-del-id="${esc(p.id)}" aria-label="删除短语 ${esc(p.code)}">删除</button></td></tr>`
+        `<tr><td>${formatScopedCode(p.code)}</td><td>${esc(p.content)}</td><td>${esc(p.comment || "—")}</td><td><button class="btn btn-danger btn-sm" type="button" data-del-id="${esc(p.id)}" aria-label="删除短语 ${esc(p.code)}">删除</button></td></tr>`
       ));
       renderTable($("habitsList"), "暂无习惯记录", ["编码", "词面", "上文", "净加权", "操作"], habits.map((h) => {
         const d = Number(h.net_delta || 0);
-        return `<tr><td><code>${esc(h.raw_code)}</code></td><td>${esc(h.surface)}</td><td>${esc(h.context_prev || "—")}</td><td><code>${d >= 0 ? "+" : ""}${d.toFixed(2)}</code></td><td><button class="btn btn-danger btn-sm" type="button" data-forget-surface="${esc(h.surface)}" aria-label="忘却习惯 ${esc(h.surface)}">忘却</button></td></tr>`;
+        const hScheme = String(h.raw_code || "").startsWith("mohu_zrm:") ? "mohu_zrm" : "tiger";
+        return `<tr><td>${formatScopedCode(h.raw_code)}</td><td>${esc(h.surface)}</td><td>${esc(h.context_prev || "—")}</td><td><code>${d >= 0 ? "+" : ""}${d.toFixed(2)}</code></td><td><button class="btn btn-danger btn-sm" type="button" data-forget-surface="${esc(h.surface)}" data-forget-scheme="${hScheme}" aria-label="忘却习惯 ${esc(h.surface)}">忘却</button></td></tr>`;
       }));
-      renderTable($("lookupList"), "暂无反查生字记录", ["汉字", "拼音", "虎码", "字根拆解", "次数"], notebook.map((e) => {
+      renderTable($("lookupList"), "暂无反查生字记录", ["汉字", "拼音", "编码", "字根拆解", "次数"], notebook.map((e) => {
         const pair = e.short_code && e.short_code !== e.full_code ? `${e.short_code} / ${e.full_code}` : (e.full_code || e.short_code || "—");
         return `<tr><td><strong>${esc(e.ch)}</strong></td><td>${esc(e.pinyin || "—")}</td><td><code>${esc(pair)}</code></td><td>${esc(e.root_split || "—")}</td><td class="num">${Number(e.lookup_count || 1)}</td></tr>`;
       }));
@@ -304,14 +327,15 @@
       if (!currentConfig) return;
       const next = {
         ...currentConfig,
+        input_scheme: $("cfgInputScheme").value || "tiger",
         page_size: Math.min(9, Math.max(5, Number($("cfgPageSize").value) || 8)),
         freeze_horizon_keys: Math.min(16, Math.max(4, Number($("cfgFreeze").value) || 8)),
       };
       for (const [id, key] of BOOL_CFGS) next[key] = $(id).checked;
       try { renderConfig(await apiCall("POST", "/api/config", next)); showToast("已保存"); }
-      catch (err) { showToast(`保存失败: ${err.message}`); }
+      catch (err) { renderConfig(currentConfig); showToast(`保存失败: ${err.message}`); }
     }
-    [...BOOL_CFGS.map(([id]) => id), "cfgPageSize", "cfgFreeze"].forEach((id) => $(id).addEventListener("change", saveConfigFromForm));
+    [...BOOL_CFGS.map(([id]) => id), "cfgInputScheme", "cfgPageSize", "cfgFreeze"].forEach((id) => $(id).addEventListener("change", saveConfigFromForm));
 
     $("packsList").addEventListener("change", async (e) => {
       const chk = e.target.closest("[data-pack-id]");
@@ -337,9 +361,11 @@
       const forgetBtn = e.target.closest("[data-forget-surface]");
       if (forgetBtn) {
         const surface = forgetBtn.dataset.forgetSurface;
+        const inputScheme = forgetBtn.dataset.forgetScheme || undefined;
         forgetBtn.disabled = true;
         try {
-          const res = await apiCall("POST", "/api/habits/forget", { query: surface });
+          const payload = inputScheme ? { query: surface, input_scheme: inputScheme } : { query: surface };
+          const res = await apiCall("POST", "/api/habits/forget", payload);
           renderUserStore(res && res.summary ? res.summary : await apiCall("GET", "/api/user_store"));
           showToast(`已忘却「${surface}」`);
         } catch (err) { forgetBtn.disabled = false; showToast(`忘却失败: ${err.message}`); }
@@ -369,8 +395,13 @@
       e.preventDefault();
       const code = $("phraseCode").value.trim(), content = $("phraseContent").value.trim(), comment = $("phraseComment").value.trim();
       if (!code || !content) return;
+      const isGlobalTrigger = code.startsWith("/") || code.startsWith(";") || code.startsWith("mohu_zrm:");
+      const req = { code, content, comment, sort_order: 1, enabled: true };
+      if (!isGlobalTrigger && currentConfig && currentConfig.input_scheme) {
+        req.input_scheme = currentConfig.input_scheme;
+      }
       try {
-        renderUserStore(await apiCall("POST", "/api/phrases/upsert", { code, content, comment, sort_order: 1, enabled: true }));
+        renderUserStore(await apiCall("POST", "/api/phrases/upsert", req));
         e.target.reset(); showToast("已添加短语");
       } catch (err) { showToast(`添加失败: ${err.message}`); }
     });

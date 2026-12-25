@@ -4,12 +4,13 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use tiger_store::{CommitSpanRecord, CommitUndoOps, SmartPunctuator};
-use tiger_types::{CandidateView, DecodeConfig, InputMode, KeyAction, SessionSnapshot, SpanDebug, SpanKind};
+use tiger_types::{CandidateView, DecodeConfig, InputMode, InputScheme, KeyAction, SessionSnapshot, SpanDebug, SpanKind};
 
 use crate::decoder::{
     append_with_pangu, decode_lattice_with_extras, decode_lattice_with_extras_paged,
-    needs_pangu_space, trailing_clause_cjk, DecodeOutput, DecodeStepTelemetry, ExactDecodeCache,
-    ExtraScoringContext, FrozenConstraint, IncrementalDecodeCache, LatticeSegment,
+    effective_freeze_horizon_keys, needs_pangu_space, scheme_code_key, trailing_clause_cjk,
+    DecodeOutput, DecodeStepTelemetry, ExactDecodeCache, ExtraScoringContext, FrozenConstraint,
+    IncrementalDecodeCache, LatticeSegment,
 };
 use crate::dict::TigerDict;
 use crate::lexicon::EnglishLexicon;
@@ -60,7 +61,7 @@ fn extend_undo(dst: &mut CommitUndoOps, src: &mut CommitUndoOps) {
     dst.draft_ops.append(&mut src.draft_ops);
 }
 
-fn fill_canonical_2code(spans: &[SpanDebug], canon: &mut String, surface: &mut String) -> Option<bool> {
+fn fill_canonical_2code(spans: &[SpanDebug], scheme: InputScheme, canon: &mut String, surface: &mut String) -> Option<bool> {
     if !(2..=6).contains(&spans.len()) {
         return None;
     }
@@ -85,7 +86,7 @@ fn fill_canonical_2code(spans: &[SpanDebug], canon: &mut String, surface: &mut S
         }
         let b0 = raw_bytes[0].to_ascii_lowercase();
         let b1 = raw_bytes[1].to_ascii_lowercase();
-        if ch == '您' && b0 == b'j' && b1 == b'x' {
+        if scheme == InputScheme::Tiger && ch == '您' && b0 == b'j' && b1 == b'x' {
             return None;
         }
         canon.push(b0 as char);
@@ -101,10 +102,10 @@ fn fill_canonical_2code(spans: &[SpanDebug], canon: &mut String, surface: &mut S
     has_content_cjk.then_some(had_long_code)
 }
 
-fn extract_canonical_2code(spans: &[SpanDebug]) -> Option<(String, String, bool)> {
+fn extract_canonical_2code(spans: &[SpanDebug], scheme: InputScheme) -> Option<(String, String, bool)> {
     let mut canon = String::with_capacity(spans.len() * 2);
     let mut surface = String::with_capacity(spans.len() * 3);
-    let had_long_code = fill_canonical_2code(spans, &mut canon, &mut surface)?;
+    let had_long_code = fill_canonical_2code(spans, scheme, &mut canon, &mut surface)?;
     Some((canon, surface, had_long_code))
 }
 
@@ -180,10 +181,17 @@ fn run_lattice_decode(
     fast_preedit: bool,
     cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
-    let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
-    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit, fast_phrases: Some(&engine.fast_phrases) };
+    let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(config.input_scheme);
+    let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, dict);
+    let extras = ExtraScoringContext {
+        live_entities,
+        cancel_token,
+        fast_preedit,
+        fast_phrases: Some(&engine.fast_phrases),
+        compound2_override,
+    };
     decode_lattice_with_extras(
-        segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
+        segments, committed_history, frozen_prefix, config, dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
         engine.engine_revision(), &extras, cache,
     )
@@ -202,10 +210,17 @@ fn run_lattice_decode_paged(
     cache: Option<&mut IncrementalDecodeCache>,
     page_index: usize,
 ) -> (usize, usize, DecodeOutput) {
-    let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
-    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit, fast_phrases: Some(&engine.fast_phrases) };
+    let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(config.input_scheme);
+    let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, dict);
+    let extras = ExtraScoringContext {
+        live_entities,
+        cancel_token,
+        fast_preedit,
+        fast_phrases: Some(&engine.fast_phrases),
+        compound2_override,
+    };
     decode_lattice_with_extras_paged(
-        segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
+        segments, committed_history, frozen_prefix, config, dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
         engine.engine_revision(), &extras, cache, page_index,
     )
@@ -496,7 +511,8 @@ impl Session {
 
     #[inline]
     pub(crate) fn engine_revisions(&self, engine: &Engine) -> (u64, u64, u64, u64) {
-        let (_, overlay_rev) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
+        let (_, overlay_rev) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
         (engine.store.revision(), engine.packs.revision(), overlay_rev, engine.engine_revision())
     }
 
@@ -584,8 +600,13 @@ impl Session {
         config: DecodeConfig,
         mut full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> SessionSnapshot {
+        let scheme_changed = self.config.input_scheme != config.input_scheme;
         self.bump_revision();
         self.config = config;
+        if scheme_changed {
+            self.last_commit = None;
+            self.pending_retype = None;
+        }
         self.frozen_prefix.clear();
         self.frozen_revisions = None;
         self.fast_cache.clear();
@@ -909,8 +930,9 @@ impl Session {
         if self.frozen_revisions.is_some() {
             self.ensure_frozen_prefix_fresh(engine);
         }
-        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
+        let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
+        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
         if let Some(decoded) = self.refined_exact_cache.as_mut().and_then(|c| {
             c.take_exact_full(
                 segments, &self.committed_history, &self.frozen_prefix, &self.config,
@@ -990,8 +1012,9 @@ impl Session {
         &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
         full_cache: Option<&IncrementalDecodeCache>,
     ) -> Option<DecodeOutput> {
-        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
+        let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
+        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1009,8 +1032,9 @@ impl Session {
         &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
         page_index: usize, full_cache: Option<&IncrementalDecodeCache>,
     ) -> Option<(usize, usize, DecodeOutput)> {
-        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
+        let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
+        let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1148,7 +1172,9 @@ impl Session {
         if self.atoms.pop().is_some() {
             if !self.frozen_prefix.is_empty() {
                 let active_keys: usize = self.atoms.iter().map(|&a| atom_key_count(a)).sum();
-                let new_horizon = active_keys.saturating_sub(self.config.freeze_horizon_keys);
+                let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+                let eff_horizon = effective_freeze_horizon_keys(eff_scheme, self.config.freeze_horizon_keys);
+                let new_horizon = active_keys.saturating_sub(eff_horizon);
                 self.frozen_prefix.retain(|fc| fc.raw_end <= new_horizon);
             }
             self.last_event_note.clear();
@@ -1574,7 +1600,12 @@ impl Session {
         }
 
         if ch == '`' && self.atoms.is_empty() {
-            return self.push_and_recompute(InputAtom::OpenPinyinBacktick, engine, live_entities, cancel_token, false, "Opened ` Pinyin reverse lookup (shows Tiger code + root split)", full_cache);
+            let note = if engine.dict_for_scheme(self.config.input_scheme).scheme() == InputScheme::MohuZrm {
+                "Opened ` Pinyin reverse lookup (shows Mohu ZRM code + root split)"
+            } else {
+                "Opened ` Pinyin reverse lookup (shows Tiger code + root split)"
+            };
+            return self.push_and_recompute(InputAtom::OpenPinyinBacktick, engine, live_entities, cancel_token, false, note, full_cache);
         }
 
         if ch == '\'' {
@@ -1781,10 +1812,34 @@ impl Session {
         let top1_score_gap = if effective_is_override { baseline_cand.map_or(0.0, |top1| (top1.score - chosen.score).max(0.0)) } else { 0.0 };
         let override_total_jump = if effective_is_override { (top1_score_gap + 0.65).clamp(1.0, 5.5) } else if matched_pending.is_some() { 2.2 } else { 0.0 };
 
+        let effective_dict = engine.dict_for_scheme(self.config.input_scheme);
+        let effective_scheme = effective_dict.scheme();
         let (mut records, mut diff_span_count, mut running_prev_cjk) = (Vec::with_capacity(chosen.spans.len()), 0usize, initial_prev_cjk);
         for (span_idx, &(raw_start, raw_end, norm_start, norm_end, sp)) in chosen_intervals.iter().enumerate() {
             if sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
-                engine.store.record_reverse_lookup(&sp.surface, &engine.companion);
+                if effective_scheme == InputScheme::MohuZrm {
+                    engine.store.record_reverse_lookup_with_codes(&sp.surface, &engine.companion, |ch| {
+                        let info = effective_dict.lookup_char_info(ch, true)?;
+                        let short_code = info
+                            .codes
+                            .iter()
+                            .find(|b| b.tier == SpanKind::Primary2)
+                            .or_else(|| info.codes.first())
+                            .map(|b| b.code.clone())
+                            .unwrap_or_default();
+                        let full_code = info
+                            .codes
+                            .iter()
+                            .find(|b| b.tier == SpanKind::Primary4)
+                            .or_else(|| info.codes.iter().find(|b| b.tier == SpanKind::Primary3))
+                            .or_else(|| info.codes.last())
+                            .map(|b| b.code.clone())
+                            .unwrap_or_default();
+                        Some((short_code, full_code))
+                    });
+                } else {
+                    engine.store.record_reverse_lookup(&sp.surface, &engine.companion);
+                }
             }
             if !sp.raw_code.is_empty() && !matches!(sp.kind, SpanKind::QuickSymbol | SpanKind::FastPhrase) {
                 let exact_top1 = top1_intervals.iter().find(|&&(ts, te, _)| ts == raw_start && te == raw_end).map(|&(_, _, tsp)| tsp);
@@ -1824,7 +1879,9 @@ impl Session {
                 records.push((
                     span_to_slice_idx[span_idx],
                     CommitSpanRecord {
-                        prev_char: running_prev_cjk, raw_code: sp.raw_code.clone(), surface: sp.surface.clone(),
+                        prev_char: running_prev_cjk,
+                        raw_code: scheme_code_key(effective_scheme, &sp.raw_code).into_owned(),
+                        surface: sp.surface.clone(),
                         beaten_top1_surface, is_active_override,
                         is_modality_or_case_override, is_standalone_single_cjk, margin_jump_nats: None,
                     },
@@ -1865,22 +1922,24 @@ impl Session {
                 let mut handled_drafts: Vec<(String, String)> = Vec::new();
                 let mut record_diverging_slice = |div_raw: String, rej_text: String, pref_text: String, c_lo: usize, c_hi: usize| {
                     let mut slice_ops = CommitUndoOps::default();
+                    let div_key = scheme_code_key(effective_scheme, &div_raw);
                     if !recorded_paired.as_ref().is_some_and(|(r, rej, pref)| r == &div_raw && rej == &rej_text && pref == &pref_text) {
-                        if let Some(nf_op) = engine.store.record_paired_correction_with_half_life_ticks(&div_raw, &rej_text, &pref_text, half_life_ticks) {
+                        if let Some(nf_op) = engine.store.record_paired_correction_with_half_life_ticks(&div_key, &rej_text, &pref_text, half_life_ticks) {
                             slice_ops.neg_feedback_ops.push(nf_op);
                             recorded_paired = Some((div_raw.clone(), rej_text, pref_text.clone()));
                         }
                     }
                     if promoted_entity.as_ref().is_none_or(|(r, p)| r != &div_raw || p != &pref_text) {
-                        if let Some(eop) = engine.store.record_personal_entity_with_half_life_ticks(&div_raw, &pref_text, Some(override_total_jump), half_life_ticks) {
+                        if let Some(eop) = engine.store.record_personal_entity_with_half_life_ticks(&div_key, &pref_text, Some(override_total_jump), half_life_ticks) {
                             slice_ops.entity_ops.push(eop);
                             promoted_entity = Some((div_raw.clone(), pref_text.clone()));
                         }
                     }
                     if c_lo < c_hi && c_hi <= chosen.spans.len() {
-                        if let Some((canon_2code, surf, _)) = extract_canonical_2code(&chosen.spans[c_lo..c_hi]) {
+                        if let Some((canon_2code, surf, _)) = extract_canonical_2code(&chosen.spans[c_lo..c_hi], effective_scheme) {
                             if canon_2code != div_raw && surf == pref_text && !handled_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf) {
-                                let mut d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_2code, &surf, Some(override_total_jump), half_life_ticks);
+                                let canon_key = scheme_code_key(effective_scheme, &canon_2code);
+                                let mut d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_key, &surf, Some(override_total_jump), half_life_ticks);
                                 if !d_ops.is_empty() {
                                     extend_undo(&mut slice_ops, &mut d_ops);
                                     handled_drafts.push((canon_2code, surf));
@@ -1919,15 +1978,17 @@ impl Session {
                     for wlen in (2..=max_w).rev() {
                         for start in 0..=(chosen.spans.len() - wlen) {
                             let end = start + wlen;
-                            if fill_canonical_2code(&chosen.spans[start..end], &mut canon_buf, &mut surf_buf).is_some()
+                            if fill_canonical_2code(&chosen.spans[start..end], effective_scheme, &mut canon_buf, &mut surf_buf).is_some()
                                 && !handled_drafts.iter().any(|(c, s)| c == &canon_buf && s == &surf_buf)
-                                && engine.store.has_active_draft_phrase(&canon_buf, &surf_buf)
                             {
-                                let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_buf, &surf_buf, None, half_life_ticks);
-                                if !d_ops.is_empty() {
-                                    let slice_end = span_to_slice_idx[..end.min(span_to_slice_idx.len())].iter().rev().find_map(|&opt| opt.map(|i| i + 1)).unwrap_or(total_slices);
-                                    scoped_slice_undo.push((slice_end, d_ops));
-                                    handled_drafts.push((canon_buf.clone(), surf_buf.clone()));
+                                let canon_key = scheme_code_key(effective_scheme, &canon_buf);
+                                if engine.store.has_active_draft_phrase(&canon_key, &surf_buf) {
+                                    let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_key, &surf_buf, None, half_life_ticks);
+                                    if !d_ops.is_empty() {
+                                        let slice_end = span_to_slice_idx[..end.min(span_to_slice_idx.len())].iter().rev().find_map(|&opt| opt.map(|i| i + 1)).unwrap_or(total_slices);
+                                        scoped_slice_undo.push((slice_end, d_ops));
+                                        handled_drafts.push((canon_buf.clone(), surf_buf.clone()));
+                                    }
                                 }
                             }
                         }
@@ -1936,7 +1997,7 @@ impl Session {
 
                 // Stage a new 2-code re-indexed draft phrase when committing a standalone 2..=6-char OOV entity
                 // disambiguated with at least one 3/4-code (e.g. 3322 `mzktccqnsw` -> 2222 `mztcqnsw`).
-                if let Some((canon_2code, surf, had_long_code)) = extract_canonical_2code(&chosen.spans) {
+                if let Some((canon_2code, surf, had_long_code)) = extract_canonical_2code(&chosen.spans, effective_scheme) {
                     if had_long_code
                         && !handled_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf)
                     {
@@ -1944,12 +2005,13 @@ impl Session {
                         let boundary_is_function = surf_chars.first().is_some_and(|&c| tiger_store::is_function_cjk_char(c))
                             || surf_chars.last().is_some_and(|&c| tiger_store::is_function_cjk_char(c));
                         let has_oov_transition = chosen.spans[1..].iter().any(|sp| sp.lm_score < -6.5);
-                        let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+                        let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, effective_dict);
                         if !boundary_is_function
                             && has_oov_transition
                             && !engine.lm.is_partitionable_known_phrase(&surf_chars, Some(&pack_overlay))
                         {
-                            let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_2code, &surf, None, half_life_ticks);
+                            let canon_key = scheme_code_key(effective_scheme, &canon_2code);
+                            let d_ops = engine.store.record_draft_or_promote_with_half_life_ticks(&canon_key, &surf, None, half_life_ticks);
                             if !d_ops.is_empty() {
                                 scoped_slice_undo.push((total_slices, d_ops));
                             }
@@ -2006,7 +2068,7 @@ impl Session {
             return false;
         }
         let cap_lower: String = raw.chars().take(summary.cap_len).map(|c| c.to_ascii_lowercase()).collect();
-        let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
+        let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, engine.dict_for_scheme(self.config.input_scheme));
         let Some(entry) = pack_overlay.lookup_en(&cap_lower).or_else(|| engine.lexicon.exact(&cap_lower)) else { return false };
         if entry.is_tech || entry.surface != cap_lower { return true; }
         let min_zh = if !require_tech_for_single_zh { 1 } else if summary.cap_len >= 5 { 2 } else { 3 };
@@ -2578,7 +2640,7 @@ mod tests {
         assert!(!output_store.decoded.updated_frozen.is_empty(), "stage-2 output would have frozen pre-forget prefix");
         assert!(engine.forget_user_habit("仅").unwrap() > 0, "expected habit rows for 仅 to be forgotten");
         engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "zz".into(), content: "测试".into(), comment: String::new(), sort_order: 1, enabled: true,
+            id: None, code: "zz".into(), content: "测试".into(), comment: String::new(), sort_order: 1, enabled: true, input_scheme: None,
         }).unwrap();
         assert!(session.commit_refined_neural_output(&engine, &mut Some(output_store), token).is_none());
         assert!(session.frozen_prefix_slice().is_empty(), "stale store_revision output must NOT populate frozen_prefix");
@@ -2698,11 +2760,11 @@ mod tests {
         let snap2 = feed_chars(&mut sess, &engine, "ot");
         assert_eq!((snap2.candidates[0].text.as_str(), snap2.preedit_segments[0].display.as_str()), ("題", "ot"));
 
-        engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: "/wt".into(), content: "问题测试".into(), comment: "test".into(), sort_order: 1, enabled: true }).unwrap();
+        engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: "/wt".into(), content: "问题测试".into(), comment: "test".into(), sort_order: 1, enabled: true, input_scheme: None }).unwrap();
         let sym_snap = feed_chars(&mut Session::new(cfg.clone()), &engine, "/wt");
         assert_eq!((sym_snap.candidates[0].text.as_str(), sym_snap.preedit_segments[0].display.as_str()), ("問題測試", "/wt"));
 
-        engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: ";w".into(), content: "问题".into(), comment: "quick".into(), sort_order: 1, enabled: true }).unwrap();
+        engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: ";w".into(), content: "问题".into(), comment: "quick".into(), sort_order: 1, enabled: true, input_scheme: None }).unwrap();
         let q_snap = feed_chars(&mut Session::new(cfg), &engine, ";w");
         assert_eq!((q_snap.committed.as_deref(), q_snap.committed_history.as_str()), (Some("問題"), "問題"));
     }
@@ -2713,7 +2775,7 @@ mod tests {
         let engine = Engine::from_parts(yaml, "github\tGitHub\t-5.0\t1\n", "").unwrap();
         let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
         for (ord, content) in [(1, "工具箱"), (2, "代码库")] {
-            engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: "wf".into(), content: content.into(), comment: String::new(), sort_order: ord, enabled: true }).unwrap();
+            engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest { id: None, code: "wf".into(), content: content.into(), comment: String::new(), sort_order: ord, enabled: true, input_scheme: None }).unwrap();
         }
         let mut s_multi = Session::new(cfg.clone());
         let snap_m = feed_chars(&mut s_multi, &engine, "wf");
@@ -3058,7 +3120,7 @@ mod tests {
 
         let parsed = parse_atoms(&session.atoms);
         let (_, pack_rev) = engine.packs.resolve_overlay(&session.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
+        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override: None };
 
         // 1. Verify decode_cache exact entry is preserved on out-of-range SelectCandidate.
         let oob_idx = session.config.page_size.max(1) + 4;

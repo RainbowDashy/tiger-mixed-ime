@@ -13,8 +13,8 @@ use tiger_core::packs::PackManager;
 use tiger_core::{load_persisted_config, save_persisted_config, Engine, Session};
 use tiger_store::UserStore;
 use tiger_types::{
-    DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, KeyAction, PackInfo, TogglePackRequest,
-    TogglePackResponse, UserStoreSummary,
+    DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, InputScheme, KeyAction, PackInfo,
+    TogglePackRequest, TogglePackResponse, UserStoreSummary,
 };
 
 const DEFAULT_DATA_DIR: &str = "data";
@@ -356,13 +356,14 @@ struct StoreSubcmdArgs {
     use_daemon: bool,
     subcmd: Option<String>,
     arg: Option<String>,
+    scheme: Option<InputScheme>,
     help: bool,
 }
 
 fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcmdArgs, String> {
     let mut data_dir = default_data_dir();
     let (mut custom_data_dir, mut offline, mut help) = (false, false, false);
-    let (mut user_dir, mut subcmd, mut arg) = (None, None, None);
+    let (mut user_dir, mut subcmd, mut arg, mut scheme) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -376,6 +377,12 @@ fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcm
             }
             "--user-dir" => user_dir = Some(PathBuf::from(next_flag_value(args, &mut i, "--user-dir")?)),
             "--offline" => offline = true,
+            "--scheme" if cmd_name == "habits" => {
+                let raw = next_flag_value(args, &mut i, "--scheme")?;
+                scheme = Some(InputScheme::parse(&raw).ok_or_else(|| {
+                    format!("unknown --scheme '{raw}' (expected 'tiger' or 'mohu-zrm')")
+                })?);
+            }
             other if other.starts_with('-') => return Err(format!("unknown option '{other}' for {cmd_name}")),
             pos if subcmd.is_none() => subcmd = Some(pos.to_string()),
             pos if arg.is_none() => arg = Some(pos.to_string()),
@@ -388,7 +395,7 @@ fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcm
         && user_dir.is_none()
         && !env_dir_is_set("TIGER_USER_DATA_DIR")
         && !env_dir_is_set("TIGER_DATA_DIR");
-    Ok(StoreSubcmdArgs { data_dir, user_dir, use_daemon, subcmd, arg, help })
+    Ok(StoreSubcmdArgs { data_dir, user_dir, use_daemon, subcmd, arg, scheme, help })
 }
 
 fn print_packs(packs: &[PackInfo], empty_hint: &str) {
@@ -529,7 +536,7 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
     let parsed = parse_store_subcmd_args(args, "habits")?;
     if parsed.help {
         println!(
-            "USAGE:\n    tiger-cli habits list [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli habits forget <query> [--data-dir <dir>] [--user-dir <dir>] [--offline]"
+            "USAGE:\n    tiger-cli habits list [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli habits forget <query> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]"
         );
         return Ok(());
     }
@@ -565,8 +572,11 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "missing <query> argument. Usage: tiger-cli habits forget <query> [--data-dir <dir>] [--user-dir <dir>] [--offline]".to_string())?;
             if parsed.use_daemon {
-                let payload = serde_json::to_vec(&ForgetHabitRequest { query: target.to_string() })
-                    .map_err(|e| format!("failed serializing forget request: {e}"))?;
+                let payload = serde_json::to_vec(&ForgetHabitRequest {
+                    query: target.to_string(),
+                    input_scheme: parsed.scheme,
+                })
+                .map_err(|e| format!("failed serializing forget request: {e}"))?;
                 match query_live_daemon("POST", "/api/habits/forget", Some(&payload)) {
                     DaemonCallResult::Ok(body) => {
                         let resp: ForgetHabitResponse = serde_json::from_slice(&body)
@@ -584,7 +594,7 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
-            let deleted = store.forget_habit(target)?;
+            let deleted = store.forget_habit_for_scheme(target, parsed.scheme)?;
             let summary = store.summary_with_half_life_ticks(persisted.habit_half_life_ticks);
             println!(
                 "Forgot {deleted} habit/entity record(s) matching '{target}' (remaining: {} habits, {} personal entities, commit_tick={})",

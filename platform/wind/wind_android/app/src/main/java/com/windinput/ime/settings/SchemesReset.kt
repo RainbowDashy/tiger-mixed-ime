@@ -16,7 +16,7 @@ object SchemesReset {
                 val form = io.load(id)
                 val eff = ConfigSnapshot.flatten(form.effective)
                 val def = ConfigSnapshot.flatten(form.defaultValues)
-                val keys = def.keys.filter { eff[it] != def[it] }
+                val keys = def.keys.filter { it != "tiger.input_scheme" && eff[it] != def[it] }
                 if (keys.isNotEmpty()) {
                     io.apply(id, emptyList(), keys)
                     changed++

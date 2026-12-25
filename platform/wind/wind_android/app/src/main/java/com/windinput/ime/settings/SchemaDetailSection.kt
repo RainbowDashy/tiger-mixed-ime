@@ -87,6 +87,7 @@ internal val BEHAVIOR_ROWS = linkedMapOf(
     "tiger.pangu_spacing" to ("中英文自动空格（盘古之白）" to "中文与英文单词之间自动插入半角空格"),
     "tiger.traditional_output" to ("繁体输出" to "开启后将整句候选与符号输出为繁体中文"),
     "tiger.enable_user_learning" to ("个人习惯学习" to "仅在手动选词或退格纠偏时学习偏好，密码框与无痕模式自动暂停"),
+    "tiger.enable_fast_phrases" to ("一码固顶与声母快词" to "启用单键首码高频字词与 3~4 键自然码整串快词"),
     "tiger.quick_symbol_auto_commit" to ("快捷符号自动上屏" to "命中唯一快捷符号（如 /rq、;a）时直接上屏"),
 )
 

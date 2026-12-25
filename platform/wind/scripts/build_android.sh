@@ -428,6 +428,11 @@ fi
 rm -f "$ENGINE_ASSETS_DIR/tiger_roots.tsv" "$ENGINE_ASSETS_DIR/quick_symbols.tsv" "$ENGINE_ASSETS_DIR/pinyin_lookup.tsv"
 rm -rf "$ENGINE_ASSETS_DIR/packs"
 [ -d "$DATA_DIR/packs" ] && cp -R "$DATA_DIR/packs" "$ENGINE_ASSETS_DIR/packs"
+if [ -f "$DATA_DIR/mohu_zrm.dict.yaml" ]; then
+  cp "$DATA_DIR/mohu_zrm.dict.yaml" "$ENGINE_ASSETS_DIR/mohu_zrm.dict.yaml"
+else
+  rm -f "$ENGINE_ASSETS_DIR/mohu_zrm.dict.yaml"
+fi
 
 validate_model_file() {
   local ext="$1"

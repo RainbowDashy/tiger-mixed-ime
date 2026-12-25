@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
-use tiger_types::{EngineStats, RuntimeStatus};
+use tiger_types::{EngineStats, InputScheme, RuntimeStatus};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::decoder::IncrementalDecodeCache;
@@ -465,12 +465,19 @@ mod async_host {
     }
 
     impl AsyncEngineHost {
+        fn clamp_config_scheme(engine: &Engine, mut cfg: DecodeConfig) -> DecodeConfig {
+            if !engine.has_scheme(cfg.input_scheme) {
+                cfg.input_scheme = engine.available_schemes().first().copied().unwrap_or(InputScheme::Tiger);
+            }
+            cfg
+        }
+
         pub fn new(engine: Arc<Engine>) -> Self {
             Self::new_with_metadata(engine, DecodeConfig::default(), None, None)
         }
 
         pub fn from_engine_and_dirs(engine: Arc<Engine>, data_dir: PathBuf, user_dir: PathBuf) -> Self {
-            let default_config = load_persisted_config(&user_dir);
+            let default_config = Self::clamp_config_scheme(&engine, load_persisted_config(&user_dir));
             engine.set_enabled_packs(&default_config.enabled_packs);
             Self::new_with_metadata(engine, default_config, Some(data_dir), Some(user_dir))
         }
@@ -489,6 +496,7 @@ mod async_host {
             data_dir: Option<PathBuf>,
             user_dir: Option<PathBuf>,
         ) -> Self {
+            let default_config = Self::clamp_config_scheme(&engine, default_config);
             if !default_config.enabled_packs.is_empty() {
                 engine.set_enabled_packs(&default_config.enabled_packs);
             }
@@ -660,12 +668,20 @@ mod async_host {
             snap
         }
 
-        pub fn update_default_config(&self, config: DecodeConfig) -> Result<DecodeConfig, String> {
-            if let Some(udir) = self.shared.user_dir.as_deref() {
-                save_persisted_config(udir, &config)?;
+        fn apply_default_config_inner(&self, config: DecodeConfig, persist: bool) -> Result<DecodeConfig, String> {
+            let engine = self.engine();
+            if !engine.has_scheme(config.input_scheme) {
+                return Err(format!(
+                    "Input scheme '{}' is not available in the loaded engine",
+                    config.input_scheme.as_str()
+                ));
+            }
+            if persist {
+                if let Some(udir) = self.shared.user_dir.as_deref() {
+                    save_persisted_config(udir, &config)?;
+                }
             }
             *write_unpoison(&self.shared.default_config) = config.clone();
-            let engine = self.engine();
             engine.set_enabled_packs(&config.enabled_packs);
             for (session_id, entry) in self.all_entries() {
                 self.preempt_and_mark_polled(session_id, &entry);
@@ -674,13 +690,28 @@ mod async_host {
             Ok(config)
         }
 
+        pub fn update_default_config(&self, config: DecodeConfig) -> Result<DecodeConfig, String> {
+            self.apply_default_config_inner(config, true)
+        }
+
+        pub fn set_default_config_in_memory(&self, config: DecodeConfig) -> Result<DecodeConfig, String> {
+            self.apply_default_config_inner(config, false)
+        }
+
         pub fn reload_engine(&self) -> Result<EngineStats, String> {
             self.engine().flush_user_store();
             let data_dir = self.shared.data_dir.as_deref()
                 .ok_or_else(|| "Cannot reload an in-memory Engine without a configured data_dir".to_string())?;
             let user_dir = self.shared.user_dir.as_deref();
             let new_engine = Arc::new(Engine::load_from_dir_with_user_dir(data_dir, user_dir)?);
-            let new_config = user_dir.filter(|udir| udir.join("config.json").is_file()).map(load_persisted_config);
+            let persisted_cfg = user_dir
+                .filter(|udir| udir.join("config.json").is_file())
+                .map(|udir| Self::clamp_config_scheme(&new_engine, load_persisted_config(udir)));
+            let clamped_existing = {
+                let cur = self.default_config();
+                (!new_engine.has_scheme(cur.input_scheme)).then(|| Self::clamp_config_scheme(&new_engine, cur))
+            };
+            let new_config = persisted_cfg.or(clamped_existing);
             let active_packs = new_config.as_ref().map_or_else(|| self.default_config().enabled_packs, |c| c.enabled_packs.clone());
             if !active_packs.is_empty() {
                 new_engine.set_enabled_packs(&active_packs);
@@ -717,6 +748,8 @@ mod async_host {
         }
 
         pub fn create_session(&self, config: DecodeConfig) -> u64 {
+            let engine = self.engine();
+            let config = Self::clamp_config_scheme(&engine, config);
             let entry = Arc::new(SessionEntry {
                 session: Mutex::new(Session::new(config)),
                 key_gen: Arc::new(AtomicU64::new(0)),
@@ -775,6 +808,7 @@ mod async_host {
             let entry = self.touch_entry(session_id)?;
             self.preempt_and_mark_polled(session_id, &entry);
             let engine = self.engine();
+            let config = Self::clamp_config_scheme(&engine, config);
             let snap = self.apply_session_config(session_id, &entry, &engine, config);
             Some(snap)
         }
@@ -1748,5 +1782,77 @@ mod tests {
         let commit = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
         assert_eq!(commit.committed.as_deref(), Some("写人"));
         assert_eq!(host.full_cache_pool_len(), 0, "non-neural engine must not allocate pooled full caches");
+    }
+
+    #[test]
+    fn test_async_host_mohu_zrm_hot_switch_poll_refined_and_scheme_validation() {
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "写\t109315\txxaa\n",
+            "人\t2289348\trfbb\n",
+            "仅\t92355\trfcc\n",
+        );
+        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM)
+            .unwrap()
+            .with_mohu_zrm_yaml(mohu_yaml)
+            .unwrap();
+        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap();
+        engine.set_neural(nn);
+
+        let root = std::env::temp_dir().join(format!("tiger-pool-mohu-{}", std::process::id()));
+        let (data_dir, user_dir) = (root.join("data"), root.join("user"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let host = AsyncEngineHost::from_engine_and_dirs(Arc::new(engine), data_dir.clone(), user_dir.clone());
+        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+
+        // 1. Hot-switch in-memory without mutating `config.json`.
+        let mohu_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, ..DecodeConfig::default() };
+        host.set_default_config_in_memory(mohu_cfg.clone()).unwrap();
+        assert!(!user_dir.join("config.json").exists(), "set_default_config_in_memory must not persist config.json");
+
+        // 2. Async key_fast + poll_refined under MohuZrm (`xxrf` -> stage1 `写人`, neural refined `写仅`).
+        let fast = fast_type(&host, sid, "xxrf");
+        assert!(fast.neural_pending && fast.candidates[0].text == "写人");
+        let refined = wait_for_refined(&host, sid, fast.revision);
+        assert_eq!((refined.revision, refined.neural_pending, refined.candidates[0].text.as_str()), (fast.revision, false, "写仅"));
+        assert!(host.full_cache_pool_len() <= 2);
+
+        // 3. Hot-switch back to Tiger mid-preedit (`wfjr` -> `写仅`).
+        let tiger_cfg = DecodeConfig { input_scheme: InputScheme::Tiger, enable_user_learning: false, ..DecodeConfig::default() };
+        let _ = host.set_config(sid, tiger_cfg.clone()).unwrap();
+        let _ = host.reset_session(sid, true);
+        let fast_t = fast_type(&host, sid, "wfjr");
+        let refined_t = wait_for_refined(&host, sid, fast_t.revision);
+        assert_eq!(refined_t.candidates[0].text, "写仅");
+        assert!(host.full_cache_pool_len() <= 2);
+
+        // 4. Persisted unavailable scheme is clamped to `Tiger` on load, and `update_default_config` rejects it.
+        std::fs::write(user_dir.join("config.json"), r#"{"input_scheme":"mohu_zrm"}"#).unwrap();
+        let tiger_only = Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap());
+        let host_only = AsyncEngineHost::from_engine_and_dirs(tiger_only, data_dir, user_dir);
+        assert_eq!(host_only.default_config().input_scheme, InputScheme::Tiger);
+        assert!(host_only.update_default_config(mohu_cfg.clone()).is_err());
+
+        // 5. `create_session` and `set_config` clamp unavailable schemes to the engine's first available scheme
+        //    (both Tiger-only clamping `MohuZrm -> Tiger` and MohuZrm-only clamping `Tiger -> MohuZrm`).
+        let sid_clamped = host_only.create_session(mohu_cfg.clone());
+        assert_eq!(host_only.get_config(sid_clamped).unwrap().input_scheme, InputScheme::Tiger);
+        let snap_clamped = host_only.set_config(sid_clamped, mohu_cfg).unwrap();
+        assert_eq!(snap_clamped.config.input_scheme, InputScheme::Tiger);
+
+        let mohu_only_engine = Arc::new(
+            Engine::from_parts_for_scheme(mohu_yaml, ASYNC_TEST_EN, ASYNC_TEST_LM, InputScheme::MohuZrm).unwrap(),
+        );
+        let host_mohu_only = AsyncEngineHost::new(mohu_only_engine);
+        assert_eq!(host_mohu_only.default_config().input_scheme, InputScheme::MohuZrm);
+        let sid_m = host_mohu_only.create_session(tiger_cfg.clone());
+        assert_eq!(host_mohu_only.get_config(sid_m).unwrap().input_scheme, InputScheme::MohuZrm);
+        let snap_m = host_mohu_only.set_config(sid_m, tiger_cfg).unwrap();
+        assert_eq!(snap_m.config.input_scheme, InputScheme::MohuZrm);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

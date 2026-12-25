@@ -561,7 +561,7 @@ jobs:
           $sevenZipExe = if ($sevenZip) { $sevenZip.Source } else { "" }
 
           $baseStage = Join-Path $PWD "platform\wind\dist\stage-windows"
-          foreach ($req in @("tiger-wind-service.exe", "wind_tsf.dll", "wind_tsf_x86.dll", "LICENSE", "NOTICE.md", "data\core.tigerdict")) {
+          foreach ($req in @("tiger-wind-service.exe", "wind_tsf.dll", "wind_tsf_x86.dll", "LICENSE", "NOTICE.md", "data\core.tigerdict", "data\mohu_zrm.dict.yaml")) {
             $p = Join-Path $baseStage $req
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
               throw "Missing required base staging file: $p"
@@ -1074,6 +1074,7 @@ jobs:
           with zipfile.ZipFile(apk_path, "r") as zf:
               names = zf.namelist()
               assert "assets/engine/core.tigerdict" in names, "Missing assets/engine/core.tigerdict in APK"
+              assert "assets/engine/mohu_zrm.dict.yaml" in names, "Missing assets/engine/mohu_zrm.dict.yaml in APK"
               assert "assets/engine/manifest.json" in names, "Missing assets/engine/manifest.json in APK"
 
               required_swipe_assets = [
@@ -1410,6 +1411,11 @@ jobs:
             fi
             if [ ! -s "${tier_data}/core.tigerdict" ]; then
               echo "ERROR: Missing core.tigerdict (${tier})" >&2
+              rm -rf "$zip_stage"
+              return 1
+            fi
+            if [ ! -s "${tier_data}/mohu_zrm.dict.yaml" ]; then
+              echo "ERROR: Missing mohu_zrm.dict.yaml (${tier})" >&2
               rm -rf "$zip_stage"
               return 1
             fi

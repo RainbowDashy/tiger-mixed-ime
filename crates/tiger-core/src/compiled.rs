@@ -703,6 +703,20 @@ impl<V: QuantFloat> MappedPairCsr<V> {
         let (lo, hi) = csr_bounds(&self.csr, id0, self.table.count)?;
         self.lookup_in_range(lo, hi, id1)
     }
+
+    pub fn for_each_pair(&self, mut f: impl FnMut(char, char, V)) {
+        let Some(data) = self.table.data() else { return; };
+        for id0 in 0..self.vocab.len() {
+            let Some((lo, hi)) = csr_bounds(&self.csr, id0 as u16, self.table.count) else { continue; };
+            let Some(c0) = self.vocab.char_at(id0 as u16) else { continue; };
+            for i in lo..hi {
+                let row = &data[i * 4..];
+                if let Some(c1) = self.vocab.char_at(read_le_u16(row)) {
+                    f(c0, c1, V::from_f64(self.scale.decode(read_le_u16(&row[2..]))));
+                }
+            }
+        }
+    }
 }
 
 impl<V: QuantFloat> MappedStore<(char, char), V> for MappedPairCsr<V> {
@@ -904,6 +918,10 @@ impl MappedWordsShort {
     #[inline]
     pub fn lookup_w2_in_range(&self, lo: usize, hi: usize, id1: u16) -> Option<f64> {
         self.words2.lookup_in_range(lo, hi, id1)
+    }
+
+    pub fn for_each_words2(&self, f: impl FnMut(char, char, f64)) {
+        self.words2.for_each_pair(f);
     }
 
     #[inline]

@@ -154,4 +154,21 @@ class KeyboardChoicesTest {
             KeyboardChoices.expand(listOf(pinyin), setOf("pinyin")),
         )
     }
+
+    @Test
+    fun tigerAndMohuZrmSchemasGetDistinctBadgesAndOrderBeforeEnglish() {
+        val tigerSchemas = listOf(
+            entry(0, "tiger", "虎码整句混输"),
+            entry(1, "mohu_zrm", "魔虎·自然码", active = true),
+            entry(2, "english", "英文"),
+        )
+        val choices = KeyboardChoices.build(tigerSchemas, chineseMode = true)
+        assertEquals(
+            listOf("虎码整句混输", "魔虎·自然码", "英文", KeyboardChoices.DIRECT_ENGLISH_LABEL, KeyboardChoices.MANAGE_LABEL),
+            choices.map { it.label },
+        )
+        assertEquals(listOf("虎", "魔", "英", "A", null), choices.map { it.badge })
+        assertEquals(listOf("魔虎·自然码"), choices.filter { it.selected }.map { it.label })
+        assertEquals(Action.Schema(1), choices[1].action)
+    }
 }

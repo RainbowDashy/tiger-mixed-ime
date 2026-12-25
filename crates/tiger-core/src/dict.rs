@@ -5,7 +5,7 @@ use crate::compiled::{
     unpack_code24, unpack_entry_flags, write_le_u24,
 };
 use std::collections::{HashMap, HashSet};
-use tiger_types::{CharCodeInfo, CodeBadge, SpanKind};
+use tiger_types::{CharCodeInfo, CodeBadge, InputScheme, SpanKind};
 
 const DERIVED_PREFIX_TOP_CHARS: usize = 3500;
 const DERIVED_PREFIX_CRUISE_TOP_CHARS: usize = 7500;
@@ -99,7 +99,7 @@ pub(crate) fn parse_rime_yaml(content: &str) -> (RimeColumns, Vec<(usize, &str)>
 }
 
 type OneJianCandidate = (char, u64, usize, Option<String>);
-pub(crate) type Char2CodeEntry = ([u8; 2], u16, SpanKind, bool);
+pub(crate) type Char2CodeEntry = ([u8; 2], u16, SpanKind, bool, f32);
 
 #[derive(Debug, Clone)]
 struct CharCodeItem {
@@ -107,6 +107,7 @@ struct CharCodeItem {
     kind: SpanKind,
     is_explicit_short: bool,
     cruise_only_prefix: bool,
+    weight: u64,
 }
 
 const CHAR_META_BLOCK: usize = 16;
@@ -261,6 +262,7 @@ impl<'a> Iterator for EntrySource<'a> {
 }
 
 pub struct TigerDict {
+    scheme: InputScheme,
     mapped: Option<MappedDict>,
     pub(crate) by_code: HashMap<String, Vec<DictEntry>>,
     by_char: HashMap<char, Vec<CharCodeItem>>,
@@ -272,7 +274,19 @@ pub struct TigerDict {
 }
 
 impl TigerDict {
+    #[inline]
+    pub fn scheme(&self) -> InputScheme {
+        self.scheme
+    }
+
     pub fn from_yaml(content: &str) -> Result<Self, String> {
+        Self::from_yaml_for_scheme(content, InputScheme::Tiger)
+    }
+
+    pub fn from_yaml_for_scheme(content: &str, scheme: InputScheme) -> Result<Self, String> {
+        if scheme == InputScheme::MohuZrm {
+            return Self::from_mohu_zrm_yaml(content);
+        }
         let (cols, body_lines) = parse_rime_yaml(content);
         let mut char_official_codes: HashMap<char, Vec<(String, u64, usize)>> = HashMap::new();
         let mut char_max_weight: HashMap<char, u64> = HashMap::new();
@@ -399,7 +413,7 @@ impl TigerDict {
                         ch, kind, is_explicit_short: is_exp, cruise_only_prefix: cruise, weight, file_order,
                     });
                     char_list.push(CharCodeItem {
-                        code: code.to_string(), kind, is_explicit_short: is_exp, cruise_only_prefix: cruise,
+                        code: code.to_string(), kind, is_explicit_short: is_exp, cruise_only_prefix: cruise, weight,
                     });
                 }
             };
@@ -488,9 +502,183 @@ impl TigerDict {
 
         let char_count = char_meta.len();
         Ok(Self {
+            scheme: InputScheme::Tiger,
             mapped: None, by_code, by_char, char_meta, prefix_map,
             total_char_weight: (total_weight_u128 as f64).max(1.0),
             char_count, code_entries,
+        })
+    }
+
+    /// Build a Mohu ZRM (`YYXX` = Ziranma double pinyin `YY` + first two Huma radical keys `XX`)
+    /// dictionary with full polyphone support and reading-prior-aware weights across `YY`, `YYX`,
+    /// and `YYXX`, without Tiger's 26 one-jian `Stem2` overrides.
+    fn from_mohu_zrm_yaml(content: &str) -> Result<Self, String> {
+        let (cols, body_lines) = parse_rime_yaml(content);
+        // Compute `char_max_weight` from 2..=4-key entries only (falling back to Single1 only if
+        // a char has no 2..=4-key entries) so Single1 rows never inflate reading_prior_ln.
+        let mut char_raw_codes: HashMap<char, Vec<(String, u64, usize)>> = HashMap::new();
+        let mut char_max_weight_24: HashMap<char, u64> = HashMap::new();
+        let mut char_max_weight_1: HashMap<char, u64> = HashMap::new();
+
+        for (line_idx, line) in body_lines {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let (text_s, code_s, weight_s) = if cols.has_cols {
+                (
+                    cols.text.and_then(|i| parts.get(i).copied()),
+                    cols.code.and_then(|i| parts.get(i).copied()),
+                    cols.weight.and_then(|i| parts.get(i).copied()),
+                )
+            } else if parts.len() >= 3 && parts[1].bytes().all(|b| b.is_ascii_digit()) {
+                (Some(parts[0]), Some(parts[2]), Some(parts[1]))
+            } else {
+                (Some(parts[0]), Some(parts[1]), parts.get(2).copied())
+            };
+
+            let (Some(text_s), Some(code_s)) = (text_s.map(str::trim), code_s.map(str::trim)) else { continue };
+            let mut chars = text_s.chars();
+            let (Some(ch), None) = (chars.next(), chars.next()) else { continue };
+            if !(1..=4).contains(&code_s.len()) || !code_s.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            let weight = weight_s.and_then(|w| w.trim().parse::<u64>().ok()).unwrap_or(0);
+            if code_s.len() == 1 {
+                let entry_max = char_max_weight_1.entry(ch).or_insert(0);
+                *entry_max = (*entry_max).max(weight);
+            } else {
+                let entry_max = char_max_weight_24.entry(ch).or_insert(0);
+                *entry_max = (*entry_max).max(weight);
+            }
+
+            let list = char_raw_codes.entry(ch).or_default();
+            if let Some(ex) = list.iter_mut().find(|(c, _, _)| c == code_s) {
+                ex.1 = ex.1.max(weight);
+                ex.2 = ex.2.min(line_idx);
+            } else {
+                list.push((code_s.to_string(), weight, line_idx));
+            }
+        }
+
+        let mut char_meta = HashMap::with_capacity(char_raw_codes.len());
+        let mut total_weight_u128: u128 = 0;
+        for &ch in char_raw_codes.keys() {
+            let max_w = char_max_weight_24
+                .get(&ch)
+                .copied()
+                .unwrap_or_else(|| char_max_weight_1.get(&ch).copied().unwrap_or(0));
+            total_weight_u128 += max_w as u128;
+            char_meta.insert(ch, CharMeta {
+                max_weight: max_w,
+                is_one_jian: false,
+                one_jian_code: None,
+                stem2: None,
+            });
+        }
+
+        let mut by_code: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut by_char: HashMap<char, Vec<CharCodeItem>> = HashMap::with_capacity(char_raw_codes.len());
+        let mut code_entries: usize = 0;
+
+        for (&ch, codes) in &char_raw_codes {
+            // Aggregate per-reading (sub_code) -> (kind, max_reading_weight, min_file_order).
+            let mut derived: HashMap<String, (SpanKind, u64, usize)> = HashMap::new();
+            let mut upsert = |sub: &str, kind: SpanKind, weight: u64, order: usize| {
+                if let Some(ex) = derived.get_mut(sub) {
+                    if weight > ex.1 {
+                        ex.1 = weight;
+                    }
+                    ex.2 = ex.2.min(order);
+                } else {
+                    derived.insert(sub.to_string(), (kind, weight, order));
+                }
+            };
+
+            for (code, row_weight, order) in codes {
+                let len = code.len();
+                if len == 1 {
+                    upsert(code, SpanKind::Single1, *row_weight, *order);
+                    code_entries += 1;
+                    continue;
+                }
+                code_entries += 1;
+                if len >= 2 {
+                    upsert(&code[..2], SpanKind::Primary2, *row_weight, *order);
+                }
+                if len >= 3 {
+                    upsert(&code[..3], SpanKind::Primary3, *row_weight, *order);
+                }
+                if len == 4 {
+                    upsert(code, SpanKind::Primary4, *row_weight, *order);
+                }
+            }
+
+            let char_max_w = char_meta.get(&ch).map_or(0, |m| m.max_weight);
+            let char_list = by_char.entry(ch).or_default();
+            for (code, (kind, weight, file_order)) in derived {
+                // Keep weight-0 ultra-rare extended BMP chars and weight<=1 rare polyphone
+                // secondary readings of common chars out of normal 2-key YY slots, while still
+                // keeping them directly reachable via 3-key YYX, 4-key YYXX, or 2-code cruise.
+                let cruise_only_prefix = kind == SpanKind::Primary2
+                    && (weight == 0 || (weight <= 1 && char_max_w >= 1000));
+                by_code.entry(code.clone()).or_default().push(DictEntry {
+                    ch,
+                    kind,
+                    is_explicit_short: true,
+                    cruise_only_prefix,
+                    weight,
+                    file_order,
+                });
+                char_list.push(CharCodeItem {
+                    code,
+                    kind,
+                    is_explicit_short: true,
+                    cruise_only_prefix,
+                    weight,
+                });
+            }
+        }
+
+        for list in by_code.values_mut() {
+            list.sort_by(|a, b| {
+                a.cruise_only_prefix
+                    .cmp(&b.cruise_only_prefix)
+                    .then_with(|| b.weight.cmp(&a.weight))
+                    .then_with(|| a.file_order.cmp(&b.file_order))
+            });
+        }
+
+        // Prefix completion uses per-reading entry weight so rare readings (e.g. 万=mo) never win `mo`.
+        let mut prefix_map: HashMap<String, PrefixCompletion> = HashMap::new();
+        for (code, entries) in by_code.iter().filter(|(c, _)| c.len() >= 2) {
+            for entry in entries {
+                let w = entry.weight;
+                for plen in 1..=code.len().min(3) {
+                    match prefix_map.get_mut(&code[..plen]) {
+                        Some(ex) if (w, std::cmp::Reverse(entry.ch)) > (ex.weight, std::cmp::Reverse(ex.ch)) => {
+                            *ex = PrefixCompletion { ch: entry.ch, weight: w };
+                        }
+                        Some(_) => {}
+                        None => {
+                            prefix_map.insert(code[..plen].to_string(), PrefixCompletion { ch: entry.ch, weight: w });
+                        }
+                    }
+                }
+            }
+        }
+
+        let char_count = char_meta.len();
+        Ok(Self {
+            scheme: InputScheme::MohuZrm,
+            mapped: None,
+            by_code,
+            by_char,
+            char_meta,
+            prefix_map,
+            total_char_weight: (total_weight_u128 as f64).max(1.0),
+            char_count,
+            code_entries,
         })
     }
 
@@ -511,7 +699,7 @@ impl TigerDict {
                     let row = m.chars.row(i)?;
                     let code = unpack_code24(read_le_u24(row))?;
                     let (kind, is_explicit_short, cruise_only_prefix) = unpack_entry_flags(row[3])?;
-                    Some(CharCodeItem { code, kind, is_explicit_short, cruise_only_prefix })
+                    Some(CharCodeItem { code, kind, is_explicit_short, cruise_only_prefix, weight: 0 })
                 })
                 .collect();
             Some(Cow::Owned(items))
@@ -585,6 +773,7 @@ impl TigerDict {
             }
         }
         Ok(Self {
+            scheme: InputScheme::Tiger,
             mapped: Some(MappedDict {
                 meta,
                 codes,
@@ -703,11 +892,11 @@ impl TigerDict {
         for (code, entries) in &by_code {
             for e in entries {
                 by_char.entry(e.ch).or_default().push(CharCodeItem {
-                    code: code.clone(), kind: e.kind, is_explicit_short: e.is_explicit_short, cruise_only_prefix: e.cruise_only_prefix,
+                    code: code.clone(), kind: e.kind, is_explicit_short: e.is_explicit_short, cruise_only_prefix: e.cruise_only_prefix, weight: e.weight,
                 });
             }
         }
-        Self { mapped: None, by_code, by_char, char_meta, prefix_map, total_char_weight, char_count, code_entries }
+        Self { scheme: InputScheme::Tiger, mapped: None, by_code, by_char, char_meta, prefix_map, total_char_weight, char_count, code_entries }
     }
 
     pub fn char_meta(&self, ch: char) -> Option<&CharMeta> {
@@ -743,6 +932,43 @@ impl TigerDict {
         self.prefix_map.get(prefix).copied()
     }
 
+    /// Bayesian reading-prior log-probability `ln(P(reading | char))` for polyphone
+    /// phonetic schemes (`MohuZrm`). Returns `0.0` for `Tiger` or primary readings.
+    #[inline]
+    pub fn reading_prior_ln(&self, ch: char, entry_weight: u64) -> f64 {
+        if self.scheme != InputScheme::MohuZrm {
+            return 0.0;
+        }
+        let Some(max_w) = self.char_meta.get(&ch).map(|m| m.max_weight) else {
+            return 0.0;
+        };
+        if max_w == 0 || entry_weight >= max_w {
+            return 0.0;
+        }
+        ((entry_weight.max(1) as f64) / (max_w as f64)).ln().clamp(-7.0, 0.0)
+    }
+
+    /// Look up the Bayesian reading-prior log-probability for `(code, ch)`.
+    #[inline]
+    pub fn reading_prior_ln_for_code(&self, code: &str, ch: char) -> f64 {
+        if self.scheme != InputScheme::MohuZrm {
+            return 0.0;
+        }
+        self.by_code
+            .get(code)
+            .and_then(|v| v.iter().find(|e| e.ch == ch))
+            .map_or(0.0, |e| self.reading_prior_ln(ch, e.weight))
+    }
+
+    #[inline]
+    pub(crate) fn fallback_unigram_ln_prob_for_weight(&self, weight: u64) -> f64 {
+        if weight > 0 {
+            ((weight as f64) / self.total_char_weight).ln().clamp(-16.5, -2.5)
+        } else {
+            -17.5
+        }
+    }
+
     #[inline]
     pub fn fallback_unigram_ln_prob(&self, ch: char) -> f64 {
         let weight = if let Some(m) = &self.mapped {
@@ -753,8 +979,8 @@ impl TigerDict {
             self.char_meta.get(&ch).map(|m| m.max_weight)
         };
         match weight {
-            Some(w) if w > 0 => ((w as f64) / self.total_char_weight).ln().clamp(-16.5, -2.5),
-            _ => -17.5,
+            Some(w) => self.fallback_unigram_ln_prob_for_weight(w),
+            None => -17.5,
         }
     }
 
@@ -838,13 +1064,21 @@ impl TigerDict {
         } else {
             self.by_code.keys().filter(|c| c.len() == 2).cloned().collect()
         };
+        let is_mohu = self.scheme == InputScheme::MohuZrm;
         for code in &codes {
             let b = code.as_bytes();
             for (dict_rank, entry) in self.active_entries(code, false).take(max_rank) {
                 if dict_rank > u16::MAX as usize {
                     break;
                 }
-                out.entry(entry.ch).or_default().push(([b[0], b[1]], dict_rank as u16, entry.kind, entry.cruise_only_prefix));
+                if is_mohu
+                    && entry.weight <= 1
+                    && self.char_meta(entry.ch).is_some_and(|m| m.max_weight >= 1000)
+                {
+                    continue;
+                }
+                let rp = if is_mohu { self.reading_prior_ln(entry.ch, entry.weight) as f32 } else { 0.0 };
+                out.entry(entry.ch).or_default().push(([b[0], b[1]], dict_rank as u16, entry.kind, entry.cruise_only_prefix, rp));
             }
         }
         out
@@ -852,6 +1086,30 @@ impl TigerDict {
 
     pub fn lookup_char_info(&self, ch: char, enable_stem2: bool) -> Option<CharCodeInfo> {
         let items = self.char_items(ch)?;
+        if self.scheme == InputScheme::MohuZrm {
+            let mut scored: Vec<(u64, CodeBadge)> = items
+                .iter()
+                .filter(|item| item.kind != SpanKind::Single1 && (!item.cruise_only_prefix || enable_stem2))
+                .map(|item| {
+                    (
+                        item.weight,
+                        CodeBadge {
+                            code: item.code.clone(),
+                            tier: item.kind,
+                            rank: self.active_rank_of(&item.code, ch, item.kind),
+                        },
+                    )
+                })
+                .collect();
+            scored.sort_by(|(wa, a), (wb, b)| {
+                wb.cmp(wa)
+                    .then_with(|| a.code.len().cmp(&b.code.len()))
+                    .then_with(|| a.rank.cmp(&b.rank))
+                    .then_with(|| a.code.cmp(&b.code))
+            });
+            let badges: Vec<CodeBadge> = scored.into_iter().map(|(_, b)| b).collect();
+            return Some(CharCodeInfo { ch: ch.to_string(), codes: badges, root_split: String::new(), pinyin: String::new() });
+        }
         let mut badges: Vec<CodeBadge> = items.iter()
             .filter(|item| match item.kind {
                 SpanKind::Single1 => false,
@@ -879,6 +1137,34 @@ impl TigerDict {
 
     pub fn optimal_sentence_code(&self, ch: char, enable_stem2: bool) -> Option<String> {
         let items = self.char_items(ch)?;
+        if self.scheme == InputScheme::MohuZrm {
+            let max_w = items.iter().filter(|i| i.kind != SpanKind::Single1).map(|i| i.weight).max()?;
+            let primary: Vec<&CharCodeItem> = items
+                .iter()
+                .filter(|i| i.kind != SpanKind::Single1 && i.weight == max_w)
+                .collect();
+            let pick_len = |target_len: usize, max_rank: Option<usize>| -> Option<String> {
+                primary
+                    .iter()
+                    .filter(|i| i.code.len() == target_len && (!i.cruise_only_prefix || enable_stem2))
+                    .map(|i| (self.active_rank_of(&i.code, ch, i.kind), i.code.as_str()))
+                    .filter(|&(rank, _)| max_rank.is_none_or(|mr| rank <= mr))
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+                    .map(|(_, c)| c.to_string())
+            };
+            if enable_stem2 {
+                // Bare 2-key ZRM mode: prefer primary 2-key YY.
+                return pick_len(2, None)
+                    .or_else(|| pick_len(3, None))
+                    .or_else(|| pick_len(4, None));
+            }
+            // Standard disambiguated Mohu ZRM: 2-key YY if rank <= 2, else 3-key YYX if rank <= 2, else 4-key YYXX.
+            return pick_len(2, Some(2))
+                .or_else(|| pick_len(3, Some(2)))
+                .or_else(|| pick_len(4, None))
+                .or_else(|| pick_len(3, None))
+                .or_else(|| pick_len(2, None));
+        }
         items.iter()
             .filter(|item| match item.kind {
                 SpanKind::Primary2 => item.is_explicit_short || enable_stem2,
@@ -983,5 +1269,58 @@ mod tests {
         let iter_entries: Vec<char> = dict.active_entries("ab", false).map(|(_, e)| e.ch).collect();
         let buf_entries: Vec<char> = buf.iter().map(|e| e.ch).collect();
         assert_eq!(buf_entries, iter_entries);
+    }
+
+    #[test]
+    fn test_mohu_zrm_polyphone_derivation_and_reading_prior() {
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "了\t3481243\tlezy\n",
+            "了\t16638\tlczy\n",
+            "聊\t200000\tlcer\n",
+            "没\t7560391\tmzss\n",
+            "没\t99019\tmoss\n",
+            "末\t500000\tmomh\n",
+            "万\t1201402\twjyh\n",
+            "万\t1\tmoyh\n",
+            "㖠\t0\tbadm\n",
+        );
+        let dict = TigerDict::from_yaml_for_scheme(yaml, InputScheme::MohuZrm).unwrap();
+        assert_eq!(dict.scheme(), InputScheme::MohuZrm);
+        assert!(dict.char_meta('了').is_some_and(|m| !m.is_one_jian && m.stem2.is_none()));
+
+        // Primary reading prior is 0.0; secondary reading prior is negative and clamped at -7.0.
+        assert!((dict.reading_prior_ln_for_code("le", '了') - 0.0).abs() < 1e-12);
+        let lc_prior = dict.reading_prior_ln_for_code("lc", '了');
+        assert!(lc_prior < -5.0 && lc_prior > -5.5, "got {lc_prior}");
+        assert!((dict.reading_prior_ln_for_code("lc", '聊') - 0.0).abs() < 1e-12);
+        assert!((dict.reading_prior_ln_for_code("mo", '万') - (-7.0)).abs() < 1e-12);
+
+        // `lc` bucket ranks `聊` (weight 200k) above secondary reading `了` (weight 16k).
+        let lc_chars: Vec<char> = dict.active_entries("lc", false).map(|(_, e)| e.ch).collect();
+        assert_eq!(lc_chars, vec!['聊', '了']);
+
+        // Weight-0 extended char and weight<=1 rare secondary reading of a common char are
+        // both marked `cruise_only_prefix` on Primary2, not on Primary4.
+        let p2_rare = dict.active_entries("ba", false).find(|(_, e)| e.ch == '㖠').unwrap().1;
+        assert!(p2_rare.cruise_only_prefix);
+        let p4_rare = dict.active_entries("badm", false).find(|(_, e)| e.ch == '㖠').unwrap().1;
+        assert!(!p4_rare.cruise_only_prefix);
+        let p2_wan_mo = dict.active_entries("mo", false).find(|(_, e)| e.ch == '万').unwrap().1;
+        assert!(p2_wan_mo.cruise_only_prefix, "weight<=1 rare secondary reading on max_w>=1000 char must be cruise_only_prefix");
+
+        // Single1 rows must NOT inflate `char_max_weight` for `reading_prior_ln`.
+        let s1_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "我\t99999999\tw\n",
+            "我\t500000\twopd\n",
+        );
+        let s1_dict = TigerDict::from_yaml_for_scheme(s1_yaml, InputScheme::MohuZrm).unwrap();
+        assert_eq!(s1_dict.char_meta('我').unwrap().max_weight, 500_000);
+        assert!((s1_dict.reading_prior_ln_for_code("wo", '我') - 0.0).abs() < 1e-12);
+
+        // Tiger dictionary always returns 0.0 reading prior.
+        let tiger = TigerDict::from_yaml("...\n了\t3481243\tle\n").unwrap();
+        assert_eq!(tiger.reading_prior_ln_for_code("le", '了'), 0.0);
     }
 }

@@ -252,8 +252,21 @@ impl TigerWasmSandbox {
             }
             ("GET", "/api/user_store") => to_json(&self.engine.user_store_summary()),
             ("POST", "/api/phrases/upsert") => {
-                let req: UpsertPhraseRequest = serde_json::from_str(body_json)
+                let mut req: UpsertPhraseRequest = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid UpsertPhraseRequest JSON: {e}"))?;
+                let trimmed = req.code.trim();
+                if req.id.is_none()
+                    && req.input_scheme.is_none()
+                    && !trimmed.starts_with('/')
+                    && !trimmed.starts_with(';')
+                    && !trimmed.starts_with("mohu_zrm:")
+                {
+                    req.input_scheme = Some(
+                        self.pool
+                            .get_session(self.session_id)
+                            .map_or(tiger_types::InputScheme::Tiger, |s| s.config().input_scheme),
+                    );
+                }
                 to_json(&self.engine.upsert_custom_phrase(req)?)
             }
             ("POST", "/api/phrases/delete") => {
@@ -284,7 +297,7 @@ impl TigerWasmSandbox {
                 }
                 self.pending_refined = None;
                 self.unrefined_stage1_displayed = false;
-                let deleted = self.engine.forget_user_habit(query)?;
+                let deleted = self.engine.forget_user_habit_for_scheme(query, req.input_scheme)?;
                 to_json(&ForgetHabitResponse { deleted, summary: self.engine.user_store_summary() })
             }
             ("POST", "/api/key") => self.process_key_api(body_json, false),
@@ -339,6 +352,12 @@ impl TigerWasmSandbox {
             ("POST", "/api/config") => {
                 let cfg: DecodeConfig = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid DecodeConfig JSON: {e}"))?;
+                if !self.engine.has_scheme(cfg.input_scheme) {
+                    return Err(format!(
+                        "Input scheme '{}' is not available in the loaded engine",
+                        cfg.input_scheme.as_str()
+                    ));
+                }
                 self.pending_refined = None;
                 self.unrefined_stage1_displayed = false;
                 self.engine.set_enabled_packs(&cfg.enabled_packs);
@@ -366,8 +385,19 @@ impl TigerWasmSandbox {
                 let req: LookupRequest = serde_json::from_str(body_json)
                     .map_err(|e| format!("Invalid lookup JSON: {e}"))?;
                 let enable_stem2 = req.enable_stem2.unwrap_or(true);
-                let chars = self.engine.lookup_chars(&req.text, enable_stem2);
-                let hint = self.engine.encode_sentence_hint(&req.text, enable_stem2);
+                let scheme = req.input_scheme.unwrap_or_else(|| {
+                    self.pool
+                        .get_session(self.session_id)
+                        .map_or(tiger_types::InputScheme::Tiger, |s| s.config().input_scheme)
+                });
+                if !self.engine.has_scheme(scheme) {
+                    return Err(format!(
+                        "Input scheme '{}' is not available in the loaded engine",
+                        scheme.as_str()
+                    ));
+                }
+                let chars = self.engine.lookup_chars_for_scheme(&req.text, enable_stem2, scheme);
+                let hint = self.engine.encode_sentence_hint_for_scheme(&req.text, enable_stem2, scheme);
                 to_json(&LookupResponse { chars, hint })
             }
             ("GET", "/api/sync/export") => to_json(&self.engine.export_sync_snapshot()),

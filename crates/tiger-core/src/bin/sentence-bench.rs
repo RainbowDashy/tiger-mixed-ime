@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bench_common::{char_to_action, levenshtein_chars, percentile_us, ArgCursor};
 use serde::Serialize;
 use tiger_core::{CandidateGateMeta, Engine, Session, WaterfallStage};
-use tiger_types::{CandidateView, DecodeConfig, SpanKind};
+use tiger_types::{CandidateView, DecodeConfig, InputScheme, SpanKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeMode { Standard, TwoCode, Full }
@@ -33,7 +33,7 @@ impl CodeMode {
 
 #[derive(Debug, Clone)]
 struct Args {
-    data_dir: PathBuf, corpus_path: PathBuf, code_mode: CodeMode,
+    data_dir: PathBuf, corpus_path: PathBuf, scheme: InputScheme, code_mode: CodeMode,
     beam_width: Option<usize>, freeze_horizon: Option<usize>, top_k: usize,
     dump_nbest: Option<PathBuf>, limit: Option<usize>, seed: u64, show_errors: usize,
     record_path: Option<PathBuf>, tag: Option<String>, json_output: bool, only_category: Option<String>,
@@ -48,6 +48,7 @@ impl Args {
 
     fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Self, String> {
         let (mut data_dir, mut corpus_path) = (PathBuf::from("data"), PathBuf::from("benchmarks/sentences_suite.tsv"));
+        let mut scheme = InputScheme::Tiger;
         let mut code_mode = CodeMode::Standard;
         let (mut json_output, mut no_neural, mut waterfall, mut respect_left_ctx, mut fast_seq) = (false, false, false, false, false);
         let (mut beam_width, mut freeze_horizon, mut top_k_opt, mut limit) = (None, None, None, None);
@@ -63,6 +64,11 @@ impl Args {
                 "-h" | "--help" => { print_usage(); std::process::exit(0); }
                 "--data" => data_dir = cur.path("--data")?,
                 "--corpus" => corpus_path = cur.path("--corpus")?,
+                "--scheme" => {
+                    let v = cur.val("--scheme")?;
+                    scheme = InputScheme::parse(v)
+                        .ok_or_else(|| format!("invalid --scheme '{v}' (expected: tiger | mohu-zrm)"))?;
+                }
                 "--code-mode" => code_mode = CodeMode::parse(cur.val("--code-mode")?)?,
                 "--beam-width" => beam_width = cur.pos_usize("--beam-width")?,
                 "--freeze-horizon" => freeze_horizon = Some(cur.parse_val("--freeze-horizon")?),
@@ -96,7 +102,7 @@ impl Args {
         }
         let top_k = top_k_opt.unwrap_or(if dump_nbest.is_some() { 16 } else { 5 });
         Ok(Self {
-            data_dir, corpus_path, code_mode, beam_width, freeze_horizon, top_k, dump_nbest,
+            data_dir, corpus_path, scheme, code_mode, beam_width, freeze_horizon, top_k, dump_nbest,
             limit, seed, show_errors, record_path, tag, json_output, only_category, neural_path, no_neural,
             neural_alpha, neural_eos_w, neural_gate, neural_lambda, neural_gamma, neural_bo_gate,
             waterfall, respect_left_ctx, fast_seq, packs,
@@ -111,7 +117,8 @@ USAGE:\n  cargo run --release --bin sentence-bench -- [OPTIONS]\n\n\
 OPTIONS:\n\
   --data <dir>           Data directory (default: ./data)\n\
   --corpus <path>        Corpus file: TSV or plain .txt (default: benchmarks/sentences_suite.tsv)\n\
-  --code-mode <mode>     Tiger encoding mode: standard | 2code | full (default: standard)\n\
+  --scheme <scheme>      Input scheme: tiger | mohu-zrm (default: tiger)\n\
+  --code-mode <mode>     Encoding mode: standard | 2code | full (default: standard)\n\
   --pack <id>            Enable an extra dictionary pack (repeatable, e.g. --pack developer)\n\
   --beam-width <N>       Override decoder beam width (default: 48)\n\
   --freeze-horizon <N>   Override Chime-style freeze horizon keys (default: 8)\n\
@@ -191,21 +198,40 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF)
 }
 
-fn encode_sentence(engine: &Engine, sentence: &str, mode: CodeMode) -> Option<String> {
+fn encode_sentence(engine: &Engine, sentence: &str, mode: CodeMode, scheme: InputScheme) -> Option<String> {
     let encoded = match mode {
-        CodeMode::Standard => engine.encode_sentence_hint(sentence, false),
+        CodeMode::Standard => engine.encode_sentence_hint_for_scheme(sentence, false, scheme),
         CodeMode::TwoCode | CodeMode::Full => {
             let (mut out, mut ascii_buf) = (String::new(), String::new());
-            let flush_ascii = |buf: &mut String, out: &mut String| {
-                if !buf.is_empty() { out.push_str(&engine.encode_sentence_hint(buf, false)); buf.clear(); }
+            let flush_ascii = |buf: &mut String, out: &mut String, before_cjk: bool| {
+                let trimmed = buf.trim_end();
+                if !trimmed.is_empty() {
+                    let encoded_ascii = engine.encode_sentence_hint_for_scheme(trimmed, false, scheme);
+                    out.push_str(&encoded_ascii);
+                    if before_cjk && !encoded_ascii.ends_with('\'') {
+                        if let Some(last_tok) = trimmed.split_whitespace().last() {
+                            let is_open_cap = last_tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                                && last_tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                            if is_open_cap {
+                                out.push('\'');
+                            }
+                        }
+                    }
+                }
+                buf.clear();
             };
             for ch in sentence.chars() {
                 if is_cjk(ch) {
-                    flush_ascii(&mut ascii_buf, &mut out);
-                    let info = engine.lookup_chars(&ch.to_string(), true);
+                    flush_ascii(&mut ascii_buf, &mut out, true);
+                    let info = engine.lookup_chars_for_scheme(&ch.to_string(), true, scheme);
                     let codes = info.first().map(|i| &i.codes).filter(|c| !c.is_empty())?;
                     let chosen = if mode == CodeMode::TwoCode {
                         codes.iter().find(|b| b.code.len() == 2).map_or_else(|| codes[0].code.chars().take(2).collect(), |b| b.code.clone())
+                    } else if scheme == InputScheme::MohuZrm {
+                        // In MohuZrm, `codes` is sorted by (reading_weight DESC, len ASC), so pick the FIRST longest code
+                        // (preserving primary reading and canonical Huma radical keys rather than the last rare alias).
+                        let max_len = codes.iter().filter(|b| b.tier != SpanKind::Single1).map(|b| b.code.len()).max().unwrap_or(0);
+                        codes.iter().find(|b| b.tier != SpanKind::Single1 && b.code.len() == max_len).unwrap_or(&codes[0]).code.clone()
                     } else {
                         codes.iter().filter(|b| b.tier != SpanKind::Single1).max_by_key(|b| b.code.len()).unwrap_or(&codes[0]).code.clone()
                     };
@@ -214,7 +240,7 @@ fn encode_sentence(engine: &Engine, sentence: &str, mode: CodeMode) -> Option<St
                     ascii_buf.push(ch);
                 }
             }
-            flush_ascii(&mut ascii_buf, &mut out);
+            flush_ascii(&mut ascii_buf, &mut out, false);
             out
         }
     };
@@ -311,7 +337,7 @@ struct NbestCandidate {
 #[derive(Debug, Serialize)]
 struct NbestRecord<'a> {
     schema: &'static str, index: usize, category: &'a str, expected: &'a [String],
-    keystrokes: &'a str, code_mode: &'static str, has_fivegram: bool,
+    keystrokes: &'a str, scheme: &'static str, code_mode: &'static str, has_fivegram: bool,
     #[serde(default)] has_neural: bool,
     beam_width: usize, freeze_horizon_keys: usize, top_k: usize,
     left_context: &'a str, committed_prefix: &'a str, hit_rank: Option<usize>,
@@ -323,7 +349,7 @@ struct NbestRecord<'a> {
 
 #[derive(Debug, Serialize)]
 struct SentenceBenchReport {
-    timestamp_unix: u64, tag: Option<String>, corpus: String, code_mode: String, has_fivegram: bool,
+    timestamp_unix: u64, tag: Option<String>, corpus: String, scheme: String, code_mode: String, has_fivegram: bool,
     #[serde(default)] has_neural: bool,
     #[serde(default)] beam_width: usize,
     #[serde(default)] freeze_horizon_keys: usize,
@@ -408,8 +434,8 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
     println!("Corpus       : {} (evaluated {}/{}, skipped OOV: {})", r.corpus, r.evaluated, r.total_loaded, r.skipped_oov);
     let packs_label = if r.enabled_packs.is_empty() { "none".to_string() } else { r.enabled_packs.join(",") };
     println!(
-        "Config       : code_mode={}, packs=[{}], fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
-        r.code_mode, packs_label, if r.has_fivegram { "ON" } else { "OFF" },
+        "Config       : scheme={}, code_mode={}, packs=[{}], fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
+        r.scheme, r.code_mode, packs_label, if r.has_fivegram { "ON" } else { "OFF" },
         if r.has_neural { "ON" } else { "OFF" }, r.beam_width, r.freeze_horizon_keys,
     );
 
@@ -475,6 +501,14 @@ fn main() {
         eprintln!("failed to load engine from {}: {e}", args.data_dir.display());
         std::process::exit(1);
     });
+    if !engine.has_scheme(args.scheme) {
+        eprintln!(
+            "error: scheme '{}' dictionary not found in {} (run `python3 tools/build_mohu_zrm_dict.py` to generate data/mohu_zrm.dict.yaml)",
+            args.scheme.as_str(),
+            args.data_dir.display()
+        );
+        std::process::exit(1);
+    }
     engine.override_neural_params(args.neural_alpha, args.neural_eos_w, args.neural_gate);
     engine.override_neural_fusion_params(args.neural_lambda, args.neural_gamma, args.neural_bo_gate);
     if !args.packs.is_empty() { engine.set_enabled_packs(&args.packs); }
@@ -495,6 +529,7 @@ fn main() {
     let mut cfg = DecodeConfig {
         enable_user_learning: false,
         enable_fast_phrases: false,
+        input_scheme: args.scheme,
         page_size: args.top_k.max(8), enabled_packs: enabled_packs.clone(), ..DecodeConfig::default()
     };
     if let Some(bw) = args.beam_width { cfg.beam_width = bw; }
@@ -518,7 +553,7 @@ fn main() {
 
     for case in &cases {
         let norm_alts: Vec<String> = case.alternatives.iter().map(|alt| normalize_target_sentence(alt)).filter(|alt| !alt.is_empty()).collect();
-        let Some(keystrokes) = norm_alts.first().and_then(|target| encode_sentence(&engine, target, args.code_mode)) else {
+        let Some(keystrokes) = norm_alts.first().and_then(|target| encode_sentence(&engine, target, args.code_mode, args.scheme)) else {
             skipped_oov += 1;
             continue;
         };
@@ -572,7 +607,7 @@ fn main() {
             let nbest_hit_rank = nbest_cands.iter().position(|cand| alt_cmps.contains(&strip_spaces(&cand.text))).map(|idx| idx + 1);
             let rec = NbestRecord {
                 schema: "tiger_nbest_v1", index: eval_idx, category: &case.category, expected: &norm_alts,
-                keystrokes: &keystrokes, code_mode: args.code_mode.as_str(),
+                keystrokes: &keystrokes, scheme: args.scheme.as_str(), code_mode: args.code_mode.as_str(),
                 has_fivegram, has_neural, beam_width: cfg.beam_width, freeze_horizon_keys: cfg.freeze_horizon_keys,
                 top_k: args.top_k, left_context: initial_hist.as_str(), committed_prefix: prefix,
                 hit_rank: nbest_hit_rank,
@@ -650,7 +685,7 @@ fn main() {
 
     let report = SentenceBenchReport {
         timestamp_unix, tag: args.tag.clone(), corpus: args.corpus_path.display().to_string(),
-        code_mode: args.code_mode.as_str().to_string(), has_fivegram, has_neural,
+        scheme: args.scheme.as_str().to_string(), code_mode: args.code_mode.as_str().to_string(), has_fivegram, has_neural,
         beam_width: cfg.beam_width, freeze_horizon_keys: cfg.freeze_horizon_keys, enabled_packs,
         total_loaded, evaluated, skipped_oov, top1_hits, top1_rate: top1_hits as f64 / n,
         top1_wilson95_low: ci_lo, top1_wilson95_high: ci_hi, top1_case_insensitive_rate: top1_ci_case as f64 / n,
@@ -756,7 +791,7 @@ mod tests {
         assert!((nbest[0].last_matched_word_w - 1.35).abs() < 1e-12 && nbest[0].min_fg_order == Some(3));
         let rec = NbestRecord {
             schema: "tiger_nbest_v1", index: 0, category: "test", expected: &["已测试".to_string()],
-            keystrokes: "kosp", code_mode: "standard", has_fivegram: true, has_neural: false,
+            keystrokes: "kosp", scheme: "tiger", code_mode: "standard", has_fivegram: true, has_neural: false,
             beam_width: 64, freeze_horizon_keys: 24, top_k: 16, left_context: "", committed_prefix: "已",
             hit_rank: Some(1), bo_boost_mult: 0.5, top0_isolated_2char_w: Some(0.95), candidates: nbest,
         };

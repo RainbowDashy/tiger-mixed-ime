@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tiger_core::{load_persisted_config, AsyncEngineHost, Engine};
 use tiger_types::{
-    CandidateView, DecodeConfig, InputMode, KeyAction as TigerKeyAction, SessionSnapshot, SpanKind,
-    UpsertPhraseRequest, UserSyncSnapshot,
+    CandidateView, DecodeConfig, InputMode, InputScheme, KeyAction as TigerKeyAction,
+    SessionSnapshot, SpanKind, UpsertPhraseRequest, UserSyncSnapshot,
 };
 use tracing::{error, info, warn};
 use wind_keys::keymap;
@@ -26,7 +26,9 @@ use crate::types::{
 };
 
 pub const SCHEMA_TIGER: &str = "tiger";
+pub const SCHEMA_MOHU_ZRM: &str = "mohu_zrm";
 pub const SCHEMA_ENGLISH: &str = "english";
+const MOHU_ZRM_CODE_PREFIX: &str = "mohu_zrm:";
 const DEFAULT_MOBILE_PAGE_SIZE: usize = 12;
 const MAX_COLLECTED_PAGES: usize = 32;
 const INPUT_SCOPE_PASSWORD_BIT: u32 = 1u32 << 31;
@@ -340,7 +342,15 @@ impl TigerMobileEngine {
             .as_deref()
             .map(LocalStats::load)
             .unwrap_or_default();
+        if schema == SCHEMA_MOHU_ZRM && host.engine().has_scheme(InputScheme::MohuZrm) {
+            let mut cfg = host.default_config();
+            if cfg.input_scheme != InputScheme::MohuZrm {
+                cfg.input_scheme = InputScheme::MohuZrm;
+                let _ = host.update_default_config(cfg);
+            }
+        }
         let mut session_cfg = host.default_config();
+        session_cfg.input_scheme = active_scheme_with_host(&host);
         session_cfg.page_size = session_cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let session_id = host.create_session(session_cfg);
         let chinese_mode = schema != SCHEMA_ENGLISH;
@@ -444,6 +454,7 @@ impl TigerMobileEngine {
         let mut disk_stats = LocalStats::load(&dir);
 
         let mut session_cfg = new_host.default_config();
+        session_cfg.input_scheme = active_scheme_with_host(&new_host);
         session_cfg.page_size = session_cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         if learning_suspended || password_mode {
             session_cfg.enable_user_learning = false;
@@ -537,6 +548,7 @@ impl TigerMobileEngine {
             let update = build_candidate_update(
                 seq,
                 &refined,
+                active_scheme_with_host(&host),
                 st.selected,
                 all_cands.len(),
                 page_size,
@@ -550,6 +562,7 @@ impl TigerMobileEngine {
 
     fn build_status_with_host(&self, host: &AsyncEngineHost, st: &mut MobileState) -> InputStatus {
         let cfg = host.default_config();
+        let scheme = active_scheme_with_host(host);
         let latin_input = !st.chinese_mode || st.password_mode;
         let seq = st.next_event_seq();
         InputStatus {
@@ -558,6 +571,8 @@ impl TigerMobileEngine {
             latin_input,
             icon_label: if latin_input {
                 "英".to_string()
+            } else if scheme == InputScheme::MohuZrm {
+                "魔".to_string()
             } else {
                 "虎".to_string()
             },
@@ -570,6 +585,7 @@ impl TigerMobileEngine {
 
     fn effective_session_config(&self, host: &AsyncEngineHost, st: &MobileState) -> DecodeConfig {
         let mut cfg = host.default_config();
+        cfg.input_scheme = active_scheme_with_host(host);
         cfg.page_size = cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         if st.learning_suspended || st.password_mode {
             cfg.enable_user_learning = false;
@@ -628,7 +644,14 @@ impl TigerMobileEngine {
             let all_cands = self.collect_all_candidates_locked(host, st, &snap);
             st.selected = st.selected.min(all_cands.len().saturating_sub(1));
             let seq = st.next_event_seq();
-            let update = build_candidate_update(seq, &snap, st.selected, all_cands.len(), page_size);
+            let update = build_candidate_update(
+                seq,
+                &snap,
+                active_scheme_with_host(host),
+                st.selected,
+                all_cands.len(),
+                page_size,
+            );
             st.all_candidates = all_cands;
             st.last_snapshot = Some(snap);
             Some(OutboundEvent::Candidates(update))
@@ -1143,7 +1166,14 @@ impl TigerMobileEngine {
             let selected = st.selected;
             let seq = st.next_event_seq();
             let snap = st.last_snapshot.as_ref().expect("checked above");
-            OutboundEvent::Candidates(build_candidate_update(seq, snap, selected, len, page_size))
+            OutboundEvent::Candidates(build_candidate_update(
+                seq,
+                snap,
+                active_scheme_with_host(&host),
+                selected,
+                len,
+                page_size,
+            ))
         };
         self.emit_events(vec![event]);
         KeyResult {
@@ -1177,7 +1207,14 @@ impl TigerMobileEngine {
             let selected = st.selected;
             let seq = st.next_event_seq();
             let snap = st.last_snapshot.as_ref().expect("checked above");
-            OutboundEvent::Candidates(build_candidate_update(seq, snap, selected, len, page_size))
+            OutboundEvent::Candidates(build_candidate_update(
+                seq,
+                snap,
+                active_scheme_with_host(&host),
+                selected,
+                len,
+                page_size,
+            ))
         };
         self.emit_events(vec![event]);
         KeyResult {
@@ -1246,7 +1283,14 @@ impl TigerMobileEngine {
             ops.push(EditOp::set_composition(preedit, caret_utf16));
             let all_cands = self.collect_all_candidates_locked(host, st, &snap);
             let seq = st.next_event_seq();
-            let update = build_candidate_update(seq, &snap, st.selected, all_cands.len(), page_size);
+            let update = build_candidate_update(
+                seq,
+                &snap,
+                active_scheme_with_host(host),
+                st.selected,
+                all_cands.len(),
+                page_size,
+            );
             st.all_candidates = all_cands;
             st.last_snapshot = Some(snap);
             events.push(OutboundEvent::Candidates(update));
@@ -1349,7 +1393,9 @@ impl TigerMobileEngine {
         let mut sections = Vec::new();
 
         // Character codes & root splits from tiger-core companion assets.
-        let char_infos = self.current_host().engine().lookup_chars(&cand.text, true);
+        let host = self.current_host();
+        let scheme = active_scheme_with_host(&host);
+        let char_infos = host.engine().lookup_chars_for_scheme(&cand.text, true, scheme);
         if !char_infos.is_empty() {
             let mut code_lines = Vec::new();
             for ci in char_infos.into_iter().take(6) {
@@ -1364,7 +1410,14 @@ impl TigerMobileEngine {
                 code_lines.push(line);
             }
             sections.push(CandidateTooltipInfo {
-                title: Some("虎码编码".to_string()),
+                title: Some(
+                    if scheme == InputScheme::MohuZrm {
+                        "魔虎编码"
+                    } else {
+                        "虎码编码"
+                    }
+                    .to_string(),
+                ),
                 inline: false,
                 lines: code_lines,
             });
@@ -1418,12 +1471,13 @@ impl TigerMobileEngine {
         };
 
         let host = self.current_host();
+        let scheme = active_scheme_with_host(&host);
         let mut events = Vec::new();
         let ok = match action {
             "delete" | "reset" | "forget" => {
                 let mut total_deleted = host
                     .engine()
-                    .forget_user_habit(&cand.text)
+                    .forget_user_habit_for_scheme(&cand.text, Some(scheme))
                     .unwrap_or(0);
                 // Also forget any span-level learned single-char habits that boosted this candidate.
                 if cand.spans.len() > 1 {
@@ -1431,7 +1485,7 @@ impl TigerMobileEngine {
                         if sp.user_delta > 0.0 && !sp.surface.is_empty() && sp.surface != cand.text {
                             total_deleted += host
                                 .engine()
-                                .forget_user_habit(&sp.surface)
+                                .forget_user_habit_for_scheme(&sp.surface, Some(scheme))
                                 .unwrap_or(0);
                         }
                     }
@@ -1458,6 +1512,7 @@ impl TigerMobileEngine {
                         comment: "置顶".to_string(),
                         sort_order: 1,
                         enabled: true,
+                        input_scheme: Some(scheme),
                     };
                     match host.engine().upsert_custom_phrase(req) {
                         Ok(_) => {
@@ -1526,20 +1581,59 @@ impl TigerMobileEngine {
                 }
             }
             EngineCommand::SelectSchema { index } => {
-                let mut st = self.lock_state();
-                let target_chinese = index == 0;
-                if st.chinese_mode != target_chinese {
-                    let _ = host.reset_session(st.session_id, false);
-                    st.last_snapshot = None;
-                    st.all_candidates.clear();
-                    st.selected = 0;
-                    st.chinese_mode = target_chinese;
-                    let hide_seq = st.next_event_seq();
-                    events.push(OutboundEvent::HideCandidates(hide_seq));
+                let has_mohu = host.engine().has_scheme(InputScheme::MohuZrm);
+                match schema_id_at(has_mohu, index as usize) {
+                    Some(SCHEMA_TIGER) | Some(SCHEMA_MOHU_ZRM) => {
+                        let target_scheme = if schema_id_at(has_mohu, index as usize) == Some(SCHEMA_MOHU_ZRM) {
+                            InputScheme::MohuZrm
+                        } else {
+                            InputScheme::Tiger
+                        };
+                        let mut cfg = host.default_config();
+                        let scheme_changed = cfg.input_scheme != target_scheme;
+                        if scheme_changed {
+                            cfg.input_scheme = target_scheme;
+                            if let Err(e) = host.update_default_config(cfg) {
+                                warn!("SelectSchema update_default_config failed: {e}");
+                            }
+                        }
+                        let mut st = self.lock_state();
+                        if !st.chinese_mode || scheme_changed {
+                            let _ = host.reset_session(st.session_id, false);
+                            st.last_snapshot = None;
+                            st.all_candidates.clear();
+                            st.selected = 0;
+                            st.chinese_mode = true;
+                            let _ = self.apply_session_config_locked(&host, &mut st);
+                            let hide_seq = st.next_event_seq();
+                            events.push(OutboundEvent::HideCandidates(hide_seq));
+                        }
+                        events.push(OutboundEvent::Status(
+                            self.build_status_with_host(&host, &mut st),
+                        ));
+                    }
+                    Some(SCHEMA_ENGLISH) => {
+                        let mut st = self.lock_state();
+                        if st.chinese_mode {
+                            let _ = host.reset_session(st.session_id, false);
+                            st.last_snapshot = None;
+                            st.all_candidates.clear();
+                            st.selected = 0;
+                            st.chinese_mode = false;
+                            let hide_seq = st.next_event_seq();
+                            events.push(OutboundEvent::HideCandidates(hide_seq));
+                        }
+                        events.push(OutboundEvent::Status(
+                            self.build_status_with_host(&host, &mut st),
+                        ));
+                    }
+                    _ => {
+                        let mut st = self.lock_state();
+                        events.push(OutboundEvent::Status(
+                            self.build_status_with_host(&host, &mut st),
+                        ));
+                    }
                 }
-                events.push(OutboundEvent::Status(
-                    self.build_status_with_host(&host, &mut st),
-                ));
             }
             EngineCommand::TogglePunct => {
                 let mut cfg = host.default_config();
@@ -1635,42 +1729,62 @@ impl TigerMobileEngine {
     }
 
     pub fn schemas(&self) -> Vec<SchemaInfo> {
-        let st = self.lock_state();
-        vec![
-            SchemaInfo {
-                id: SCHEMA_TIGER.to_string(),
-                name: "虎码整句混输".to_string(),
-                icon_label: "虎".to_string(),
-                active: st.chinese_mode,
-            },
-            SchemaInfo {
-                id: SCHEMA_ENGLISH.to_string(),
-                name: "英文".to_string(),
-                icon_label: "英".to_string(),
-                active: !st.chinese_mode,
-            },
-        ]
+        let host = self.current_host();
+        let has_mohu = host.engine().has_scheme(InputScheme::MohuZrm);
+        let active_scheme = active_scheme_with_host(&host);
+        let chinese_mode = self.lock_state().chinese_mode;
+        let mut out = vec![SchemaInfo {
+            id: SCHEMA_TIGER.to_string(),
+            name: "虎码整句混输".to_string(),
+            icon_label: "虎".to_string(),
+            active: chinese_mode && active_scheme == InputScheme::Tiger,
+        }];
+        if has_mohu {
+            out.push(SchemaInfo {
+                id: SCHEMA_MOHU_ZRM.to_string(),
+                name: "魔虎·自然码".to_string(),
+                icon_label: "魔".to_string(),
+                active: chinese_mode && active_scheme == InputScheme::MohuZrm,
+            });
+        }
+        out.push(SchemaInfo {
+            id: SCHEMA_ENGLISH.to_string(),
+            name: "英文".to_string(),
+            icon_label: "英".to_string(),
+            active: !chinese_mode,
+        });
+        out
     }
 
     pub fn installed_schemas(&self) -> Vec<InstalledSchemaInfo> {
-        vec![
-            InstalledSchemaInfo {
-                id: SCHEMA_TIGER.to_string(),
-                name: "虎码整句混输".to_string(),
+        let has_mohu = self.current_host().engine().has_scheme(InputScheme::MohuZrm);
+        let mut out = vec![InstalledSchemaInfo {
+            id: SCHEMA_TIGER.to_string(),
+            name: "虎码整句混输".to_string(),
+            enabled: true,
+            locked: true,
+            user: false,
+            builtin: true,
+        }];
+        if has_mohu {
+            out.push(InstalledSchemaInfo {
+                id: SCHEMA_MOHU_ZRM.to_string(),
+                name: "魔虎·自然码".to_string(),
                 enabled: true,
                 locked: true,
                 user: false,
                 builtin: true,
-            },
-            InstalledSchemaInfo {
-                id: SCHEMA_ENGLISH.to_string(),
-                name: "英文".to_string(),
-                enabled: true,
-                locked: true,
-                user: false,
-                builtin: true,
-            },
-        ]
+            });
+        }
+        out.push(InstalledSchemaInfo {
+            id: SCHEMA_ENGLISH.to_string(),
+            name: "英文".to_string(),
+            enabled: true,
+            locked: true,
+            user: false,
+            builtin: true,
+        });
+        out
     }
 
     pub fn separator_key(&self) -> Option<String> {
@@ -1682,7 +1796,7 @@ impl TigerMobileEngine {
     // ── Domain dictionary packs & schema settings ────────────────────────
 
     pub fn schema_dicts(&self, schema_id: &str) -> Vec<SchemaDictItem> {
-        if schema_id != SCHEMA_TIGER {
+        if !is_chinese_schema_id(schema_id) {
             return Vec::new();
         }
         self.current_host()
@@ -1714,7 +1828,7 @@ impl TigerMobileEngine {
         dict_id: &str,
         on: bool,
     ) -> Result<(), ConfigError> {
-        if schema_id != SCHEMA_TIGER {
+        if !is_chinese_schema_id(schema_id) {
             return Err(ConfigError::rejected(format!("方案 {schema_id} 无可扩展词库包")));
         }
         let host = self.current_host();
@@ -1747,8 +1861,67 @@ impl TigerMobileEngine {
     }
 
     pub fn schema_settings(&self, schema_id: &str) -> Result<SchemaSettingsInfo, ConfigError> {
-        let cfg = self.current_host().default_config();
+        let host = self.current_host();
+        let cfg = host.default_config();
         let def = DecodeConfig::default();
+        let behavior_items = || {
+            vec![
+                SchemaSettingItem {
+                    key: "tiger.smart_punctuation".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.smart_punctuation.to_string(),
+                    default_value: def.smart_punctuation.to_string(),
+                    overridden: cfg.smart_punctuation != def.smart_punctuation,
+                    options: Vec::new(),
+                },
+                SchemaSettingItem {
+                    key: "tiger.pangu_spacing".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.pangu_spacing.to_string(),
+                    default_value: def.pangu_spacing.to_string(),
+                    overridden: cfg.pangu_spacing != def.pangu_spacing,
+                    options: Vec::new(),
+                },
+                SchemaSettingItem {
+                    key: "tiger.traditional_output".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.traditional_output.to_string(),
+                    default_value: def.traditional_output.to_string(),
+                    overridden: cfg.traditional_output != def.traditional_output,
+                    options: Vec::new(),
+                },
+                SchemaSettingItem {
+                    key: "tiger.enable_user_learning".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.enable_user_learning.to_string(),
+                    default_value: def.enable_user_learning.to_string(),
+                    overridden: cfg.enable_user_learning != def.enable_user_learning,
+                    options: Vec::new(),
+                },
+                SchemaSettingItem {
+                    key: "tiger.enable_fast_phrases".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.enable_fast_phrases.to_string(),
+                    default_value: def.enable_fast_phrases.to_string(),
+                    overridden: cfg.enable_fast_phrases != def.enable_fast_phrases,
+                    options: Vec::new(),
+                },
+                SchemaSettingItem {
+                    key: "tiger.quick_symbol_auto_commit".to_string(),
+                    group: SchemaSettingGroup::Behavior,
+                    kind: SchemaSettingKind::Bool,
+                    value: cfg.quick_symbol_auto_commit.to_string(),
+                    default_value: def.quick_symbol_auto_commit.to_string(),
+                    overridden: cfg.quick_symbol_auto_commit != def.quick_symbol_auto_commit,
+                    options: Vec::new(),
+                },
+            ]
+        };
         match schema_id {
             SCHEMA_TIGER => Ok(SchemaSettingsInfo {
                 id: SCHEMA_TIGER.to_string(),
@@ -1758,63 +1931,24 @@ impl TigerMobileEngine {
                 author: "tiger-mixed-ime".to_string(),
                 description: "纯 Rust 虎码 2/3/4 码整句 + 无模式中英混输 + 5-gram / TGRNN 神经重排"
                     .to_string(),
-                items: vec![
-                    SchemaSettingItem {
-                        key: "tiger.smart_punctuation".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.smart_punctuation.to_string(),
-                        default_value: def.smart_punctuation.to_string(),
-                        overridden: cfg.smart_punctuation != def.smart_punctuation,
-                        options: Vec::new(),
-                    },
-                    SchemaSettingItem {
-                        key: "tiger.pangu_spacing".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.pangu_spacing.to_string(),
-                        default_value: def.pangu_spacing.to_string(),
-                        overridden: cfg.pangu_spacing != def.pangu_spacing,
-                        options: Vec::new(),
-                    },
-                    SchemaSettingItem {
-                        key: "tiger.traditional_output".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.traditional_output.to_string(),
-                        default_value: def.traditional_output.to_string(),
-                        overridden: cfg.traditional_output != def.traditional_output,
-                        options: Vec::new(),
-                    },
-                    SchemaSettingItem {
-                        key: "tiger.enable_user_learning".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.enable_user_learning.to_string(),
-                        default_value: def.enable_user_learning.to_string(),
-                        overridden: cfg.enable_user_learning != def.enable_user_learning,
-                        options: Vec::new(),
-                    },
-                    SchemaSettingItem {
-                        key: "tiger.enable_fast_phrases".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.enable_fast_phrases.to_string(),
-                        default_value: def.enable_fast_phrases.to_string(),
-                        overridden: cfg.enable_fast_phrases != def.enable_fast_phrases,
-                        options: Vec::new(),
-                    },
-                    SchemaSettingItem {
-                        key: "tiger.quick_symbol_auto_commit".to_string(),
-                        group: SchemaSettingGroup::Behavior,
-                        kind: SchemaSettingKind::Bool,
-                        value: cfg.quick_symbol_auto_commit.to_string(),
-                        default_value: def.quick_symbol_auto_commit.to_string(),
-                        overridden: cfg.quick_symbol_auto_commit != def.quick_symbol_auto_commit,
-                        options: Vec::new(),
-                    },
-                ],
+                items: behavior_items(),
             }),
+            SCHEMA_MOHU_ZRM => {
+                if !host.engine().has_scheme(InputScheme::MohuZrm) {
+                    return Err(ConfigError::rejected("魔虎·自然码词库未加载"));
+                }
+                Ok(SchemaSettingsInfo {
+                    id: SCHEMA_MOHU_ZRM.to_string(),
+                    name: "魔虎·自然码".to_string(),
+                    engine_type: SCHEMA_TIGER.to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    author: "tiger-mixed-ime".to_string(),
+                    description:
+                        "自然码双拼 + 虎码一二码形辅整句混输 + 5-gram / TGRNN 神经重排"
+                            .to_string(),
+                    items: behavior_items(),
+                })
+            }
             SCHEMA_ENGLISH => Ok(SchemaSettingsInfo {
                 id: SCHEMA_ENGLISH.to_string(),
                 name: "英文".to_string(),
@@ -1834,7 +1968,7 @@ impl TigerMobileEngine {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), ConfigError> {
-        if schema_id != SCHEMA_TIGER {
+        if !is_chinese_schema_id(schema_id) {
             return Err(ConfigError::rejected(format!("方案 {schema_id} 无可修改设置")));
         }
         let host = self.current_host();
@@ -1903,13 +2037,14 @@ impl TigerMobileEngine {
     }
 
     pub fn reset_schema_settings(&self, schema_id: &str) -> Result<(), ConfigError> {
-        if schema_id != SCHEMA_TIGER {
+        if !is_chinese_schema_id(schema_id) {
             return Ok(());
         }
         let host = self.current_host();
-        let enabled_packs = host.default_config().enabled_packs;
+        let cur = host.default_config();
         let def = DecodeConfig {
-            enabled_packs,
+            enabled_packs: cur.enabled_packs,
+            input_scheme: cur.input_scheme,
             ..DecodeConfig::default()
         };
         host.update_default_config(def)
@@ -1924,7 +2059,7 @@ impl TigerMobileEngine {
     }
 
     pub fn scheme_form(&self, schema_id: &str) -> Result<SchemeFormInfo, ConfigError> {
-        if schema_id != SCHEMA_TIGER && schema_id != SCHEMA_ENGLISH {
+        if !is_chinese_schema_id(schema_id) && schema_id != SCHEMA_ENGLISH {
             return Err(ConfigError::rejected(format!("未知方案：{schema_id}")));
         }
         Ok(SchemeFormInfo {
@@ -1941,7 +2076,7 @@ impl TigerMobileEngine {
         sets: Vec<SchemeFormSet>,
         resets: Vec<String>,
     ) -> Result<(), ConfigError> {
-        if schema_id != SCHEMA_TIGER && schema_id != SCHEMA_ENGLISH {
+        if !is_chinese_schema_id(schema_id) && schema_id != SCHEMA_ENGLISH {
             return Err(ConfigError::rejected(format!("未知方案：{schema_id}")));
         }
         let def = DecodeConfig::default();
@@ -1986,7 +2121,19 @@ impl TigerMobileEngine {
     // ── Config registry & TOML snapshot ──────────────────────────────────
 
     pub fn config_registry(&self) -> Vec<ConfigField> {
+        let scheme_options: Vec<String> = self
+            .current_host()
+            .engine()
+            .available_schemes()
+            .into_iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
         vec![
+            ConfigField {
+                key: "tiger.input_scheme".into(),
+                ty: "enum".into(),
+                options: scheme_options,
+            },
             ConfigField {
                 key: "input.s2t".into(),
                 ty: "bool".into(),
@@ -2067,9 +2214,11 @@ impl TigerMobileEngine {
     }
 
     pub fn config_get(&self, key: &str) -> Option<String> {
-        let cfg = self.current_host().default_config();
+        let host = self.current_host();
+        let cfg = host.default_config();
         match key {
             "debug.log_level" => Some(self.lock_state().prefs.log_level.clone()),
+            "tiger.input_scheme" => Some(active_scheme_with_host(&host).as_str().to_string()),
             "input.s2t" | "tiger.traditional_output" => Some(cfg.traditional_output.to_string()),
             "input.chinese_punctuation" | "tiger.smart_punctuation" => {
                 Some(cfg.smart_punctuation.to_string())
@@ -2090,6 +2239,15 @@ impl TigerMobileEngine {
         let mut cfg = host.default_config();
         let mut updated_decode = true;
         match (key, value) {
+            ("tiger.input_scheme", ConfigValue::Str { v }) => {
+                let Some(scheme) = InputScheme::parse(&v) else {
+                    return Err(ConfigError::rejected(format!("不支持的输入方案：{v}")));
+                };
+                if !host.engine().has_scheme(scheme) {
+                    return Err(ConfigError::rejected(format!("输入方案不可用：{}", scheme.as_str())));
+                }
+                cfg.input_scheme = scheme;
+            }
             ("input.s2t" | "tiger.traditional_output", ConfigValue::Bool { v }) => {
                 cfg.traditional_output = v;
             }
@@ -2160,27 +2318,62 @@ impl TigerMobileEngine {
 
     pub fn user_words(
         &self,
-        _schema_id: &str,
+        schema_id: &str,
         query: &str,
         offset: u32,
         limit: u32,
     ) -> UserWordPageInfo {
         let summary = self.current_host().engine().user_store_summary();
+        let filter_scheme = scheme_for_schema_id(schema_id);
         let q = query.trim();
         let mut all: Vec<UserWordInfo> = Vec::new();
         for p in summary.custom_phrases {
-            if q.is_empty() || p.code.contains(q) || p.content.contains(q) {
+            let is_global = p.code.starts_with('/') || p.code.starts_with(';');
+            let display_code = match filter_scheme {
+                Some(InputScheme::MohuZrm) => {
+                    if let Some(stripped) = p.code.strip_prefix(MOHU_ZRM_CODE_PREFIX) {
+                        stripped.to_string()
+                    } else if is_global {
+                        p.code.clone()
+                    } else {
+                        continue;
+                    }
+                }
+                Some(InputScheme::Tiger) => {
+                    if p.code.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                        continue;
+                    }
+                    p.code.clone()
+                }
+                None => p.code.clone(),
+            };
+            if q.is_empty() || display_code.contains(q) || p.content.contains(q) {
                 all.push(UserWordInfo {
-                    code: p.code,
+                    code: display_code,
                     text: p.content,
                     weight: p.sort_order,
                 });
             }
         }
         for h in summary.top_habits {
-            if q.is_empty() || h.raw_code.contains(q) || h.surface.contains(q) {
+            let display_code = match filter_scheme {
+                Some(InputScheme::MohuZrm) => {
+                    let Some(stripped) = h.raw_code.strip_prefix(MOHU_ZRM_CODE_PREFIX) else {
+                        continue;
+                    };
+                    stripped.to_string()
+                }
+                Some(InputScheme::Tiger) => {
+                    if h.raw_code.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                        continue;
+                    }
+                    h.raw_code.clone()
+                }
+                None => h.raw_code.clone(),
+            };
+            if q.is_empty() || display_code.contains(q) || h.surface.contains(q) {
                 all.push(UserWordInfo {
-                    code: h.raw_code,
+                    code: display_code,
                     text: h.surface,
                     weight: (h.pos_hits + h.locked_hits) as i32,
                 });
@@ -2197,7 +2390,7 @@ impl TigerMobileEngine {
 
     pub fn user_word_add(
         &self,
-        _schema_id: &str,
+        schema_id: &str,
         code: &str,
         text: &str,
     ) -> Result<(), ConfigError> {
@@ -2205,6 +2398,14 @@ impl TigerMobileEngine {
         if code.is_empty() || text.is_empty() {
             return Err(ConfigError::rejected("编码与词条均不能为空"));
         }
+        let is_global = code.starts_with('/')
+            || code.starts_with(';')
+            || code.starts_with(MOHU_ZRM_CODE_PREFIX);
+        let input_scheme = if is_global {
+            None
+        } else {
+            scheme_for_schema_id(schema_id)
+        };
         self.current_host()
             .engine()
             .upsert_custom_phrase(UpsertPhraseRequest {
@@ -2214,6 +2415,7 @@ impl TigerMobileEngine {
                 comment: String::new(),
                 sort_order: 1,
                 enabled: true,
+                input_scheme,
             })
             .map(|_| ())
             .map_err(ConfigError::rejected)
@@ -2221,15 +2423,29 @@ impl TigerMobileEngine {
 
     pub fn user_word_remove(
         &self,
-        _schema_id: &str,
+        schema_id: &str,
         code: &str,
         text: &str,
     ) -> Result<(), ConfigError> {
         let host = self.current_host();
         let summary = host.engine().user_store_summary();
+        let target_scheme = scheme_for_schema_id(schema_id);
+        let is_global_or_prefixed = code.starts_with('/')
+            || code.starts_with(';')
+            || code.starts_with(MOHU_ZRM_CODE_PREFIX);
         let mut removed = false;
         for p in summary.custom_phrases {
-            if p.code == code && p.content == text {
+            let code_matches = match target_scheme {
+                Some(InputScheme::MohuZrm) => {
+                    p.code.strip_prefix(MOHU_ZRM_CODE_PREFIX) == Some(code)
+                        || (is_global_or_prefixed && p.code == code)
+                }
+                Some(InputScheme::Tiger) => {
+                    !p.code.starts_with(MOHU_ZRM_CODE_PREFIX) && p.code == code
+                }
+                None => p.code == code,
+            };
+            if code_matches && p.content == text {
                 host.engine()
                     .delete_custom_phrase(p.id)
                     .map_err(ConfigError::rejected)?;
@@ -2239,20 +2455,22 @@ impl TigerMobileEngine {
         if !removed {
             let _ = host
                 .engine()
-                .forget_user_habit(text)
+                .forget_user_habit_for_scheme(text, target_scheme)
                 .map_err(ConfigError::rejected)?;
         }
         Ok(())
     }
 
-    pub fn user_words_clear(&self, _schema_id: &str) -> Result<u64, ConfigError> {
+    pub fn user_words_clear(&self, schema_id: &str) -> Result<u64, ConfigError> {
+        let Some(scheme) = scheme_for_schema_id(schema_id) else {
+            return Ok(0);
+        };
         let host = self.current_host();
-        let before = host.engine().user_store_summary();
-        let count = (before.habit_count + before.custom_phrase_count) as u64;
-        host.engine()
-            .clear_user_habits(true, false)
+        let removed = host
+            .engine()
+            .clear_user_habits_for_scheme(scheme, true)
             .map_err(ConfigError::rejected)?;
-        Ok(count)
+        Ok(removed as u64)
     }
 
     pub fn phrases(&self) -> Vec<PhraseInfo> {
@@ -2294,17 +2512,28 @@ impl TigerMobileEngine {
                 comment: p.comment,
                 sort_order: p.sort_order,
                 enabled,
+                input_scheme: None,
             })
             .map(|_| ())
             .map_err(ConfigError::rejected)
     }
 
     pub fn phrase_add(&self, code: &str, text: &str) -> Result<(), ConfigError> {
-        self.user_word_add(SCHEMA_TIGER, code, text)
+        let active = active_scheme_with_host(&self.current_host());
+        self.user_word_add(active.as_str(), code, text)
     }
 
     pub fn phrase_remove(&self, code: &str, text: &str) -> Result<(), ConfigError> {
-        self.user_word_remove(SCHEMA_TIGER, code, text)
+        let host = self.current_host();
+        let summary = host.engine().user_store_summary();
+        for p in summary.custom_phrases {
+            if p.code == code && p.content == text {
+                host.engine()
+                    .delete_custom_phrase(p.id)
+                    .map_err(ConfigError::rejected)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn dict_export(&self, _schema_id: &str) -> Result<String, ConfigError> {
@@ -2314,7 +2543,7 @@ impl TigerMobileEngine {
 
     pub fn dict_import(
         &self,
-        _schema_id: &str,
+        schema_id: &str,
         content: &str,
         replace: bool,
     ) -> Result<DictImportInfo, ConfigError> {
@@ -2361,7 +2590,7 @@ impl TigerMobileEngine {
                 (b.trim(), a.trim())
             };
             if !code.is_empty() && !text.is_empty() {
-                if self.user_word_add(SCHEMA_TIGER, code, text).is_ok() {
+                if self.user_word_add(schema_id, code, text).is_ok() {
                     added += 1;
                 } else {
                     skipped += 1;
@@ -2383,18 +2612,31 @@ impl TigerMobileEngine {
         })
     }
 
-    pub fn dict_stats(&self, _schema_id: &str) -> Result<String, ConfigError> {
-        let stats = self.current_host().engine().stats();
+    pub fn dict_stats(&self, schema_id: &str) -> Result<String, ConfigError> {
+        let host = self.current_host();
+        let engine = host.engine();
+        let stats = engine.stats();
+        let is_mohu = schema_id == SCHEMA_MOHU_ZRM;
+        let scheme = if is_mohu {
+            InputScheme::MohuZrm
+        } else {
+            InputScheme::Tiger
+        };
+        let (char_count, code_entries) = engine.scheme_dict_counts(scheme);
         let mut layers = vec![serde_json::json!({
-            "name": "虎码核心词典 (core.tigerdict)",
-            "entries": stats.tiger_code_entries,
-            "chars": stats.tiger_char_count
+            "name": if is_mohu {
+                "魔虎·自然码核心词典 (mohu_zrm.dict.yaml)"
+            } else {
+                "虎码核心词典 (core.tigerdict)"
+            },
+            "entries": code_entries,
+            "chars": char_count
         })];
         if let Some(fg) = &stats.fivegram_model {
             layers.push(serde_json::json!({
                 "name": format!("5-gram 语言模型: {fg}"),
                 "entries": stats.zh_bigram_count + stats.zh_trigram_count,
-                "chars": stats.tiger_char_count
+                "chars": char_count
             }));
         }
         if let Some(nn) = &stats.neural_model {
@@ -2405,11 +2647,11 @@ impl TigerMobileEngine {
             }));
         }
         let doc = serde_json::json!({
-            "schemaId": SCHEMA_TIGER,
-            "schemaName": "虎码整句混输",
+            "schemaId": if is_mohu { SCHEMA_MOHU_ZRM } else { SCHEMA_TIGER },
+            "schemaName": if is_mohu { "魔虎·自然码" } else { "虎码整句混输" },
             "engineType": SCHEMA_TIGER,
-            "totalEntries": stats.tiger_code_entries + stats.en_word_count,
-            "uniqueChars": stats.tiger_char_count,
+            "totalEntries": code_entries + stats.en_word_count,
+            "uniqueChars": char_count,
             "uniqueWords": stats.zh_phrase_count + stats.en_word_count,
             "layers": layers,
             "codeLen": [],
@@ -2502,10 +2744,52 @@ fn format_preedit(snap: &SessionSnapshot) -> String {
     snap.raw_display.clone()
 }
 
-fn mode_label_for(mode: InputMode) -> String {
+fn active_scheme_with_host(host: &AsyncEngineHost) -> InputScheme {
+    let scheme = host.default_config().input_scheme;
+    if host.engine().has_scheme(scheme) {
+        scheme
+    } else {
+        InputScheme::Tiger
+    }
+}
+
+fn is_chinese_schema_id(schema_id: &str) -> bool {
+    matches!(schema_id, SCHEMA_TIGER | SCHEMA_MOHU_ZRM)
+}
+
+fn scheme_for_schema_id(schema_id: &str) -> Option<InputScheme> {
+    match schema_id {
+        SCHEMA_TIGER => Some(InputScheme::Tiger),
+        SCHEMA_MOHU_ZRM => Some(InputScheme::MohuZrm),
+        _ => None,
+    }
+}
+
+fn schema_id_at(has_mohu: bool, index: usize) -> Option<&'static str> {
+    if has_mohu {
+        match index {
+            0 => Some(SCHEMA_TIGER),
+            1 => Some(SCHEMA_MOHU_ZRM),
+            2 => Some(SCHEMA_ENGLISH),
+            _ => None,
+        }
+    } else {
+        match index {
+            0 => Some(SCHEMA_TIGER),
+            1 => Some(SCHEMA_ENGLISH),
+            _ => None,
+        }
+    }
+}
+
+fn mode_label_for(mode: InputMode, scheme: InputScheme) -> String {
     match mode {
         InputMode::Idle => String::new(),
-        InputMode::DualTrack => "虎".to_string(),
+        InputMode::DualTrack => if scheme == InputScheme::MohuZrm {
+            "魔".to_string()
+        } else {
+            "虎".to_string()
+        },
         InputMode::CapSpan => "英".to_string(),
         InputMode::VerbatimSpan => "原".to_string(),
         InputMode::ReverseLookup => "拼".to_string(),
@@ -2516,6 +2800,7 @@ fn mode_label_for(mode: InputMode) -> String {
 fn build_candidate_update(
     seq: u64,
     snap: &SessionSnapshot,
+    scheme: InputScheme,
     selected: usize,
     total_candidates: usize,
     page_size: usize,
@@ -2532,7 +2817,7 @@ fn build_candidate_update(
         seq,
         preedit,
         preedit_caret,
-        mode_label: mode_label_for(snap.mode),
+        mode_label: mode_label_for(snap.mode, scheme),
         composing: has_preedit(snap),
         has_candidates: total_candidates > 0,
         selected: selected as u32,
@@ -2568,9 +2853,10 @@ fn format_candidate_comment(cand: &CandidateView) -> String {
 
 fn render_config_toml(cfg: &DecodeConfig, log_level: &str) -> String {
     format!(
-        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nenable_fast_phrases = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\nfreeze_horizon_keys = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
+        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\ninput_scheme = {:?}\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nenable_fast_phrases = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\nfreeze_horizon_keys = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
         cfg.traditional_output,
         cfg.smart_punctuation,
+        cfg.input_scheme.as_str(),
         cfg.smart_punctuation,
         cfg.pangu_spacing,
         cfg.traditional_output,

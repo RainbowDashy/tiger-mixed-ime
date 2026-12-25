@@ -43,9 +43,9 @@ class AssetsInstaller(private val context: Context, private val dirs: DataDirs) 
         dirs.ensureCreated()
         copyAssetDir(ASSET_DATA_ROOT, dirs.dataDir)
         if (hasEngineAssets) {
-            // Remove stale model binaries and legacy pre-v5 loose companion TSVs before staging fresh ones.
+            // Remove stale model binaries, legacy pre-v5 loose companion TSVs, and old scheme YAMLs before staging fresh ones.
             dirs.engineDir.listFiles()?.forEach { f ->
-                if (f.isFile && (f.name.endsWith(".bin") || f.name.endsWith(".tgrnn") || f.name.endsWith(".tsv"))) {
+                if (f.isFile && (f.name.endsWith(".bin") || f.name.endsWith(".tgrnn") || f.name.endsWith(".tsv") || f.name.endsWith(".yaml"))) {
                     f.delete()
                 }
             }

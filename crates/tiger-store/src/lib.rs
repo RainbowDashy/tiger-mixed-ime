@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use tiger_types::{
-    CustomPhraseEntry, LookupNotebookEntry, UpsertPhraseRequest, UserHabitEntry, UserStoreSummary,
-    UserSyncBigram, UserSyncHabit, UserSyncImportReport, UserSyncNegativeFeedback,
-    UserSyncPersonalEntity, UserSyncSnapshot,
+    CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest, UserHabitEntry,
+    UserStoreSummary, UserSyncBigram, UserSyncHabit, UserSyncImportReport,
+    UserSyncNegativeFeedback, UserSyncPersonalEntity, UserSyncSnapshot,
 };
 
 pub use companion::{CompanionAssets, SharedBytes};
@@ -495,10 +495,52 @@ fn crdt_join_signed_habit(
     HabitSlot { pos_hits: pos, locked_hits: lock, neg_hits: neg, weight: raw_w.clamp(MIN_SPAN_DELTA, cap), last_tick: tick, updated_at }
 }
 
-fn forget_code_surf_map<V>(map: &mut HashMap<String, HashMap<String, V>>, query: &str) -> usize {
-    let mut deleted = map.remove(query).map_or(0, |m| m.len());
-    map.retain(|_, by_surf| {
-        deleted += usize::from(by_surf.remove(query).is_some());
+pub const MOHU_ZRM_CODE_PREFIX: &str = "mohu_zrm:";
+
+pub(crate) fn forget_scheme_raw_match(raw_code: &str, query: &str, scheme: Option<InputScheme>) -> bool {
+    let is_mohu_key = raw_code.starts_with(MOHU_ZRM_CODE_PREFIX);
+    match scheme {
+        None => {
+            raw_code == query
+                || (!query.starts_with(MOHU_ZRM_CODE_PREFIX)
+                    && !query.contains(':')
+                    && query.is_ascii()
+                    && raw_code.strip_prefix(MOHU_ZRM_CODE_PREFIX) == Some(query))
+        }
+        Some(InputScheme::Tiger) => !is_mohu_key && raw_code == query,
+        Some(InputScheme::MohuZrm) => {
+            if query.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                raw_code == query
+            } else {
+                raw_code.strip_prefix(MOHU_ZRM_CODE_PREFIX) == Some(query)
+            }
+        }
+    }
+}
+
+pub(crate) fn forget_scheme_surface_scope(raw_code: &str, scheme: Option<InputScheme>) -> bool {
+    let is_mohu_key = raw_code.starts_with(MOHU_ZRM_CODE_PREFIX);
+    match scheme {
+        None => true,
+        Some(InputScheme::Tiger) => !is_mohu_key,
+        Some(InputScheme::MohuZrm) => is_mohu_key,
+    }
+}
+
+fn forget_code_surf_map<V>(
+    map: &mut HashMap<String, HashMap<String, V>>,
+    query: &str,
+    scheme: Option<InputScheme>,
+) -> usize {
+    let mut deleted = 0usize;
+    map.retain(|rc, by_surf| {
+        if forget_scheme_raw_match(rc, query, scheme) {
+            deleted += by_surf.len();
+            return false;
+        }
+        if forget_scheme_surface_scope(rc, scheme) {
+            deleted += usize::from(by_surf.remove(query).is_some());
+        }
         !by_surf.is_empty()
     });
     deleted
@@ -928,33 +970,52 @@ impl HotCache {
         Some((RevertEntityOp { raw_code: rc.to_string(), surface: surf.to_string(), weight_delta: wn - wd, confirmations_delta: nc - oc }, slot))
     }
 
-    pub(crate) fn forget_habit(&mut self, query: &str) -> usize {
-        let mut deleted = forget_code_surf_map(&mut self.global_habits, query);
-        self.ctx_habits.retain(|_, by_code| { deleted += forget_code_surf_map(by_code, query); !by_code.is_empty() });
-        deleted += self.negative_feedback.remove(query).map_or(0, |m| m.len());
-        self.negative_feedback.retain(|_, by_pair| {
-            by_pair.retain(|(rej, pref), _| { let m = rej == query || pref == query; deleted += usize::from(m); !m });
+    pub(crate) fn forget_habit_for_scheme(&mut self, query: &str, scheme: Option<InputScheme>) -> usize {
+        let mut deleted = forget_code_surf_map(&mut self.global_habits, query, scheme);
+        self.ctx_habits.retain(|_, by_code| {
+            deleted += forget_code_surf_map(by_code, query, scheme);
+            !by_code.is_empty()
+        });
+        self.negative_feedback.retain(|rc, by_pair| {
+            if forget_scheme_raw_match(rc, query, scheme) {
+                deleted += by_pair.len();
+                return false;
+            }
+            if forget_scheme_surface_scope(rc, scheme) {
+                by_pair.retain(|(rej, pref), _| {
+                    let m = rej == query || pref == query;
+                    deleted += usize::from(m);
+                    !m
+                });
+            }
             !by_pair.is_empty()
         });
-        deleted += forget_code_surf_map(&mut self.personal_entities, query);
-        deleted += forget_code_surf_map(&mut self.draft_phrases, query);
+        deleted += forget_code_surf_map(&mut self.personal_entities, query, scheme);
+        deleted += forget_code_surf_map(&mut self.draft_phrases, query, scheme);
         if let ForgetBigramTarget::SingleCjk(c) = forget_bigram_target(query) {
-            self.draft_phrases.retain(|_, by_surf| {
+            self.draft_phrases.retain(|rc, by_surf| {
+                if !forget_scheme_surface_scope(rc, scheme) {
+                    return true;
+                }
                 let before = by_surf.len();
                 by_surf.retain(|surf, _| !surf.contains(c));
                 deleted += before - by_surf.len();
                 !by_surf.is_empty()
             });
         }
-        match forget_bigram_target(query) {
-            ForgetBigramTarget::None => {}
-            ForgetBigramTarget::SingleCjk(c) => {
-                let before = self.bigrams.len();
-                self.bigrams.retain(|&(l, r), _| l != c && r != c);
-                deleted += before - self.bigrams.len();
-            }
-            ForgetBigramTarget::Pairs(pairs) => {
-                for pair in pairs { deleted += usize::from(self.bigrams.remove(&pair).is_some()); }
+        if scheme.is_none() {
+            match forget_bigram_target(query) {
+                ForgetBigramTarget::None => {}
+                ForgetBigramTarget::SingleCjk(c) => {
+                    let before = self.bigrams.len();
+                    self.bigrams.retain(|&(l, r), _| l != c && r != c);
+                    deleted += before - self.bigrams.len();
+                }
+                ForgetBigramTarget::Pairs(pairs) => {
+                    for pair in pairs {
+                        deleted += usize::from(self.bigrams.remove(&pair).is_some());
+                    }
+                }
             }
         }
         deleted
@@ -970,6 +1031,50 @@ impl HotCache {
         self.cleared_before_epoch = cleared_at;
         if clear_phrases { self.phrases.clear(); self.inline_by_code.clear(); }
         if clear_notebook { self.notebook.clear(); }
+    }
+
+    pub(crate) fn clear_scheme_habits(&mut self, scheme: InputScheme, clear_inline_phrases: bool) -> usize {
+        let mut removed = 0usize;
+        self.global_habits.retain(|rc, m| {
+            if forget_scheme_surface_scope(rc, Some(scheme)) {
+                removed += m.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.ctx_habits.retain(|_, by_code| {
+            by_code.retain(|rc, m| {
+                if forget_scheme_surface_scope(rc, Some(scheme)) {
+                    removed += m.len();
+                    false
+                } else {
+                    true
+                }
+            });
+            !by_code.is_empty()
+        });
+        self.negative_feedback.retain(|rc, _| !forget_scheme_surface_scope(rc, Some(scheme)));
+        self.personal_entities.retain(|rc, m| {
+            if forget_scheme_surface_scope(rc, Some(scheme)) {
+                removed += m.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.draft_phrases.retain(|rc, _| !forget_scheme_surface_scope(rc, Some(scheme)));
+        if clear_inline_phrases {
+            let before = self.phrases.len();
+            self.phrases.retain(|p| {
+                p.code.starts_with('/')
+                    || p.code.starts_with(';')
+                    || !forget_scheme_surface_scope(&p.code, Some(scheme))
+            });
+            removed += before.saturating_sub(self.phrases.len());
+            self.rebuild_inline_phrases();
+        }
+        removed
     }
 
     pub(crate) fn purge_before_epoch(&mut self, cutoff: u64) {
@@ -1484,6 +1589,13 @@ impl UserStore {
     }
 
     pub fn record_reverse_lookup(&self, text: &str, assets: &CompanionAssets) {
+        self.record_reverse_lookup_with_codes(text, assets, |_| None);
+    }
+
+    pub fn record_reverse_lookup_with_codes<F>(&self, text: &str, assets: &CompanionAssets, mut code_override: F)
+    where
+        F: FnMut(char) -> Option<(String, String)>,
+    {
         let cjk_chars: Vec<char> = text.chars().filter(|&c| is_cjk_char(c)).collect();
         if cjk_chars.is_empty() { return; }
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
@@ -1501,6 +1613,10 @@ impl UserStore {
                 if !info.full_code.is_empty() { e.full_code = info.full_code; }
                 if !info.short_code.is_empty() { e.short_code = info.short_code; }
                 if !info.annotated_split.is_empty() { e.root_split = info.annotated_split; }
+            }
+            if let Some((short_code, full_code)) = code_override(ch) {
+                if !short_code.is_empty() { e.short_code = short_code; }
+                if !full_code.is_empty() { e.full_code = full_code; }
             }
             e.lookup_count = e.lookup_count.saturating_add(1);
             e.updated_at = ts;
@@ -1576,15 +1692,19 @@ impl UserStore {
     }
 
     pub fn forget_habit(&self, query: &str) -> Result<usize, String> {
+        self.forget_habit_for_scheme(query, None)
+    }
+
+    pub fn forget_habit_for_scheme(&self, query: &str, scheme: Option<InputScheme>) -> Result<usize, String> {
         let q = query.trim();
         if q.is_empty() { return Ok(0); }
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::ForgetHabit { query: q.to_string(), reply })?;
+            sq.call_sync(|reply| store::WriteCmd::ForgetHabit { query: q.to_string(), scheme, reply })?;
         }
-        let deleted = self.cache.write().unwrap_or_else(|p| p.into_inner()).forget_habit(q);
+        let deleted = self.cache.write().unwrap_or_else(|p| p.into_inner()).forget_habit_for_scheme(q, scheme);
         if deleted > 0 { self.revision.fetch_add(1, Ordering::AcqRel); }
         Ok(deleted)
     }
@@ -1605,6 +1725,18 @@ impl UserStore {
         cache.clear_all_habits(cleared_at, clear_phrases, clear_notebook);
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    pub fn clear_habits_for_scheme(&self, scheme: InputScheme, clear_inline_phrases: bool) -> Result<usize, String> {
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            sq.flush_locked()?;
+            sq.call_sync(|reply| store::WriteCmd::ClearSchemeHabits { scheme, clear_inline_phrases, reply })?;
+        }
+        let removed = self.cache.write().unwrap_or_else(|p| p.into_inner()).clear_scheme_habits(scheme, clear_inline_phrases);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        Ok(removed)
     }
 
     #[inline]
@@ -1720,7 +1852,7 @@ mod tests {
         UserSyncPersonalEntity { raw_code: code.into(), surface: surf.into(), effective_weight: w, confirmations: conf, updated_at: ts }
     }
     fn phrase_req(id: Option<i64>, code: &str, content: &str, comment: &str, sort_order: i32, enabled: bool) -> UpsertPhraseRequest {
-        UpsertPhraseRequest { id, code: code.into(), content: content.into(), comment: comment.into(), sort_order, enabled }
+        UpsertPhraseRequest { id, code: code.into(), content: content.into(), comment: comment.into(), sort_order, enabled, input_scheme: None }
     }
     fn revert_def(store: &UserStore, ops: &CommitUndoOps) { store.revert_commit_with_half_life_ticks(ops, DEFAULT_HABIT_HALF_LIFE_TICKS); }
     fn neg_def(store: &UserStore, spans: &[(Option<char>, String, String)]) { store.record_negative_feedback_with_half_life_ticks(spans, DEFAULT_HABIT_HALF_LIFE_TICKS); }
@@ -2685,5 +2817,53 @@ mod tests {
         }
         assert!(!hc_lru.has_active_draft("c0000", "奇蛋", t0 + MAX_DRAFT_PHRASES as u64), "oldest draft should be evicted");
         assert!(hc_lru.has_active_draft(&format!("c{:04}", MAX_DRAFT_PHRASES), "奇蛋", t0 + MAX_DRAFT_PHRASES as u64));
+    }
+
+    #[test]
+    fn forget_habit_matches_mohu_zrm_prefix_and_scheme_filter_across_sqlite_reopen() {
+        let db = TempDb::new("forget_mohu_scheme");
+        {
+            let store = UserStore::open(db.path()).unwrap();
+            let spans = |rc: &str, surf: &str| {
+                vec![CommitSpanRecord {
+                    prev_char: None,
+                    raw_code: rc.into(),
+                    surface: surf.into(),
+                    beaten_top1_surface: Some("其他".into()),
+                    is_active_override: true,
+                    is_modality_or_case_override: false,
+                    is_standalone_single_cjk: false,
+                    margin_jump_nats: None,
+                }]
+            };
+            let _ = store.record_commit(&spans("badm", "甲丙"), "甲丙");
+            let _ = store.record_commit(&spans("mohu_zrm:badm", "八点"), "八点");
+            let _ = store.record_paired_correction("badm", "甲丙", "乙丁");
+            let _ = store.record_paired_correction("mohu_zrm:badm", "八点", "拔电");
+            let _ = store.record_personal_entity("badm", "甲丙", None);
+            let _ = store.record_personal_entity("mohu_zrm:badm", "八点", None);
+            store.flush_checked().unwrap();
+
+            // Scheme-scoped forget removes only MohuZrm `badm`, keeping Tiger `badm` intact.
+            let del_mohu = store.forget_habit_for_scheme("badm", Some(InputScheme::MohuZrm)).unwrap();
+            assert!(del_mohu >= 3, "expected MohuZrm habit + neg_feedback + entity deleted, got {del_mohu}");
+            assert_eq!(store.query_span_delta(None, "mohu_zrm:badm", "八点"), 0.0);
+            assert!(store.query_span_delta(None, "badm", "甲丙") > 0.0);
+            assert!(!store.lookup_personal_entities_with_half_life_ticks("badm", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+            assert!(store.lookup_personal_entities_with_half_life_ticks("mohu_zrm:badm", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+
+            // Re-add MohuZrm `badm`, then unprefixed `forget_habit("badm")` deletes BOTH schemes.
+            let _ = store.record_commit(&spans("mohu_zrm:badm", "八点"), "八点");
+            let _ = store.record_personal_entity("mohu_zrm:badm", "八点", None);
+            store.flush_checked().unwrap();
+            let del_both = store.forget_habit("badm").unwrap();
+            assert!(del_both >= 4, "expected both schemes forgotten, got {del_both}");
+            store.flush_checked().unwrap();
+        }
+        let reopened = UserStore::open(db.path()).unwrap();
+        assert_eq!(reopened.query_span_delta(None, "badm", "甲丙"), 0.0);
+        assert_eq!(reopened.query_span_delta(None, "mohu_zrm:badm", "八点"), 0.0);
+        assert!(reopened.lookup_personal_entities_with_half_life_ticks("badm", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+        assert!(reopened.lookup_personal_entities_with_half_life_ticks("mohu_zrm:badm", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
     }
 }

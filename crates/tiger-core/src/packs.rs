@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::Deserialize;
-use tiger_types::{PackInfo, SpanKind};
+use tiger_types::{InputScheme, PackInfo, SpanKind};
 
 use crate::dict::{parse_rime_yaml, TigerDict};
 use crate::lexicon::{parse_en_tsv, EnEntry};
@@ -90,7 +90,7 @@ struct ActivePackState {
     packs_version: u64,
     enabled_ids: Vec<String>,
     overlay: Arc<PackOverlay>,
-    subset_cache: HashMap<Vec<String>, (Arc<PackOverlay>, u64)>,
+    subset_cache: HashMap<(InputScheme, Vec<String>), (Arc<PackOverlay>, u64)>,
 }
 
 pub struct PackManager {
@@ -148,7 +148,7 @@ impl PackManager {
                 let selected: Vec<&LoadedPack> = key.iter().filter_map(|pid| guard.packs.get(pid)).collect();
                 let built = Arc::new(build_pack_overlay(&selected, dict));
                 let rev = self.next_subset_rev.fetch_add(1, Ordering::AcqRel);
-                guard.subset_cache.insert(key, (Arc::clone(&built), rev));
+                guard.subset_cache.insert((dict.scheme(), key), (Arc::clone(&built), rev));
                 guard.overlay = built;
             }
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -158,12 +158,14 @@ impl PackManager {
 
     pub fn resolve_overlay(&self, enabled_packs: &[String], dict: &TigerDict) -> (Arc<PackOverlay>, u64) {
         if enabled_packs.is_empty() { return (Arc::clone(&self.empty_overlay), 1); }
+        let scheme = dict.scheme();
         loop {
             let (key, selected_owned, snap_version) = {
                 let guard = self.read_state();
                 let key = Self::normalize_sorted_ids(&guard.packs, enabled_packs);
                 if key.is_empty() { return (Arc::clone(&self.empty_overlay), 1); }
-                if let Some((ov, rev)) = guard.subset_cache.get(&key) { return (Arc::clone(ov), *rev); }
+                let cache_key = (scheme, key.clone());
+                if let Some((ov, rev)) = guard.subset_cache.get(&cache_key) { return (Arc::clone(ov), *rev); }
                 let selected: Vec<LoadedPack> = key.iter().filter_map(|id| guard.packs.get(id).cloned()).collect();
                 (key, selected, guard.packs_version)
             };
@@ -171,10 +173,11 @@ impl PackManager {
             let built = Arc::new(build_pack_overlay(&refs, dict));
             let mut guard = self.write_state();
             if guard.packs_version != snap_version { continue; }
-            if let Some((ov, rev)) = guard.subset_cache.get(&key) { return (Arc::clone(ov), *rev); }
+            let cache_key = (scheme, key);
+            if let Some((ov, rev)) = guard.subset_cache.get(&cache_key) { return (Arc::clone(ov), *rev); }
             let rev = self.next_subset_rev.fetch_add(1, Ordering::AcqRel);
             if guard.subset_cache.len() >= MAX_SUBSET_OVERLAY_CACHE { guard.subset_cache.clear(); }
-            guard.subset_cache.insert(key, (Arc::clone(&built), rev));
+            guard.subset_cache.insert(cache_key, (Arc::clone(&built), rev));
             return (built, rev);
         }
     }

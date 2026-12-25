@@ -241,8 +241,10 @@ done
 
 APP_HAS_BIN=0
 APP_HAS_TGRNN=0
+APP_HAS_MOHU=0
 compgen -G "$APP_SRC/Contents/Resources/data/*.bin" >/dev/null 2>&1 && APP_HAS_BIN=1
 compgen -G "$APP_SRC/Contents/Resources/data/*.tgrnn" >/dev/null 2>&1 && APP_HAS_TGRNN=1
+[[ -f "$APP_SRC/Contents/Resources/data/mohu_zrm.dict.yaml" ]] && APP_HAS_MOHU=1
 
 STAGE_TMP="$(run_as_user mktemp -d)"
 MODEL_TMP="$STAGE_TMP/models"
@@ -271,6 +273,9 @@ for model_src in \
         fi
       done
     fi
+    if [[ "$APP_HAS_MOHU" -eq 0 && -f "$model_src/mohu_zrm.dict.yaml" && ! -f "$MODEL_TMP/mohu_zrm.dict.yaml" ]]; then
+      run_as_user cp -p "$model_src/mohu_zrm.dict.yaml" "$MODEL_TMP/"
+    fi
   fi
 done
 
@@ -281,7 +286,7 @@ run_as_user cp -R "$APP_SRC" "$STAGED_APP"
 run_as_user xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
 
 RESTORED_MODELS=0
-for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn; do
+for f in "$MODEL_TMP"/*.bin "$MODEL_TMP"/*.tgrnn "$MODEL_TMP/mohu_zrm.dict.yaml"; do
   if [[ -f "$f" ]]; then
     run_as_user mkdir -p "$STAGED_APP/Contents/Resources/data"
     if [[ ! -f "$STAGED_APP/Contents/Resources/data/$(basename "$f")" ]]; then

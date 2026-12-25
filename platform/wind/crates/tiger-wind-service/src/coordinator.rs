@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use tiger_core::AsyncEngineHost;
-use tiger_types::{InputMode, KeyAction as TigerKeyAction, SessionSnapshot};
+use tiger_types::{InputMode, InputScheme, KeyAction as TigerKeyAction, SessionSnapshot};
 use tracing::{debug, info, warn};
 use wind_bridge::handler::{
     COMPOSITION_PLACEHOLDER, CaretData, CommitRequestData, CommitResultData, FocusData,
@@ -22,8 +22,8 @@ use wind_bridge::push::PushServer;
 #[cfg(any(windows, test))]
 use wind_ipc::codec::encode_custom_en_punct_value;
 use wind_ipc::codec::{
-    MenuNode, encode_commit_text, encode_menu_show, encode_state_push, encode_sync_config,
-    encode_update_composition,
+    MenuNode, encode_clear_composition, encode_commit_text, encode_menu_show, encode_state_push,
+    encode_sync_config, encode_update_composition,
 };
 #[cfg(windows)]
 use wind_ipc::codec::{encode_activation_status_push, encode_refresh_icon};
@@ -65,11 +65,15 @@ const MENU_ID_OPEN_DATA_DIR: i32 = 1005;
 const MENU_ID_RESTART: i32 = 1006;
 const MENU_ID_TOGGLE_TOOLBAR: i32 = 1007;
 const MENU_ID_TOGGLE_PREEDIT_BAR: i32 = 1008;
+const MENU_ID_SCHEME_TIGER: i32 = 1009;
+const MENU_ID_SCHEME_MOHU_ZRM: i32 = 1010;
 const MENU_ID_THEME_BASE: i32 = 1100;
 const MENU_ID_PACK_BASE: i32 = 1200;
 
 const CUSTOM_SCHEMA_TOGGLE_VERTICAL: usize = 1;
 const CUSTOM_SCHEMA_TOGGLE_PREEDIT_BAR: usize = 2;
+const CUSTOM_SCHEMA_SCHEME_TIGER: usize = 3;
+const CUSTOM_SCHEMA_SCHEME_MOHU_ZRM: usize = 4;
 const CUSTOM_SCHEMA_PACK_OFFSET: usize = 100;
 
 /// Floating toolbar layout restricted to controls actually implemented by `tiger-wind-service`.
@@ -509,7 +513,7 @@ impl TigerCoordinator {
             return;
         }
         let host_render_avail = self.host_render_avail_for_token(client_token);
-        let tooltip = build_langbar_tooltip(status, traditional, input_blocked);
+        let tooltip = build_langbar_tooltip(status, self.active_scheme(), traditional, input_blocked);
         let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
         self.push_server.push_to_token(client_token, &tip_frame);
         let frame = encode_activation_status_push(
@@ -674,6 +678,12 @@ impl TigerCoordinator {
                         MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_PREEDIT_BAR) => {
                             self.toggle_preedit_in_window();
                         }
+                        MenuCmd::SchemaSelect(CUSTOM_SCHEMA_SCHEME_TIGER) => {
+                            self.switch_input_scheme(InputScheme::Tiger);
+                        }
+                        MenuCmd::SchemaSelect(CUSTOM_SCHEMA_SCHEME_MOHU_ZRM) => {
+                            self.switch_input_scheme(InputScheme::MohuZrm);
+                        }
                         MenuCmd::SchemaSelect(n) if n >= CUSTOM_SCHEMA_PACK_OFFSET => {
                             self.toggle_pack(n - CUSTOM_SCHEMA_PACK_OFFSET);
                         }
@@ -770,8 +780,23 @@ impl TigerCoordinator {
         sid
     }
 
+    fn active_scheme(&self) -> InputScheme {
+        let scheme = self.host.default_config().input_scheme;
+        if self.host.engine().has_scheme(scheme) {
+            scheme
+        } else {
+            InputScheme::Tiger
+        }
+    }
+
     fn build_status(&self, st: &CoordState) -> StatusUpdateData {
-        let traditional = self.host.default_config().traditional_output;
+        let cfg = self.host.default_config();
+        let traditional = cfg.traditional_output;
+        let scheme = if self.host.engine().has_scheme(cfg.input_scheme) {
+            cfg.input_scheme
+        } else {
+            InputScheme::Tiger
+        };
         let icon_label = if st.input_blocked {
             "英".to_string()
         } else if st.caps_lock {
@@ -780,7 +805,7 @@ impl TigerCoordinator {
             if traditional {
                 "繁".to_string()
             } else {
-                "虎".to_string()
+                scheme_icon_label(scheme).to_string()
             }
         } else {
             "英".to_string()
@@ -858,10 +883,16 @@ impl TigerCoordinator {
 
     fn broadcast_state(&self, st: &CoordState) {
         let status = self.build_status(st);
-        let traditional = self.host.default_config().traditional_output;
+        let cfg = self.host.default_config();
+        let traditional = cfg.traditional_output;
+        let scheme = if self.host.engine().has_scheme(cfg.input_scheme) {
+            cfg.input_scheme
+        } else {
+            InputScheme::Tiger
+        };
         #[cfg(windows)]
         self.publish_langbar_icon(&status);
-        let tooltip = build_langbar_tooltip(&status, traditional, st.input_blocked);
+        let tooltip = build_langbar_tooltip(&status, scheme, traditional, st.input_blocked);
         let tip_frame = encode_sync_config(CONFIG_KEY_LANGBAR_TOOLTIP, &encode_utf16_le(&tooltip));
         self.push_server.push_to_active(&tip_frame);
         let frame = encode_state_push(
@@ -1092,11 +1123,24 @@ impl TigerCoordinator {
         };
         let mut st = self.lock_state();
         if st.ime_active && st.active_session_id == sid && snap.revision >= st.last_revision {
+            let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
+            let new_has_preedit = Self::has_preedit(&Some(snap.clone()));
+            let new_preedit = new_has_preedit.then(|| Self::format_preedit(&snap));
             st.last_revision = snap.revision;
             if st.selected >= snap.candidates.len() {
                 st.selected = 0;
             }
-            st.last_snapshot = Some(snap);
+            st.last_snapshot = if new_has_preedit { Some(snap) } else { None };
+            if !new_has_preedit {
+                let frame = encode_clear_composition();
+                self.push_server.push_to_active(&frame);
+            } else if !st.uses_window_preedit()
+                && old_preedit != new_preedit
+                && let Some(text) = new_preedit.as_deref()
+            {
+                let frame = encode_update_composition(text, text.encode_utf16().count() as u32);
+                self.push_server.push_to_active(&frame);
+            }
             self.emit_candidates_ui(&mut st);
         }
     }
@@ -1110,7 +1154,8 @@ impl TigerCoordinator {
                 .map(|c| c.text.clone())
         };
         let Some(query) = text else { return };
-        match self.host.engine().forget_user_habit(&query) {
+        let scheme = self.active_scheme();
+        match self.host.engine().forget_user_habit_for_scheme(&query, Some(scheme)) {
             Ok(deleted) => {
                 self.refresh_active_candidates();
                 self.show_toast(
@@ -1122,6 +1167,38 @@ impl TigerCoordinator {
                 warn!("forget_user_habit failed: {e}");
             }
         }
+    }
+
+    fn switch_input_scheme(&self, scheme: InputScheme) {
+        if !self.host.engine().has_scheme(scheme) {
+            self.show_toast(
+                &format!("输入方案不可用：{}", scheme_display_name(scheme)),
+                ToastKind::Error,
+            );
+            return;
+        }
+        let mut cfg = self.host.default_config();
+        let scheme_changed = cfg.input_scheme != scheme;
+        if scheme_changed {
+            cfg.input_scheme = scheme;
+            if let Err(e) = self.host.update_default_config(cfg) {
+                warn!("Failed to switch input_scheme to {}: {e}", scheme.as_str());
+                self.show_toast(&format!("切换方案失败: {e}"), ToastKind::Error);
+                return;
+            }
+        }
+        {
+            let mut st = self.lock_state();
+            st.chinese_mode = true;
+            self.broadcast_state(&st);
+        }
+        if scheme_changed {
+            self.refresh_active_candidates();
+        }
+        self.show_toast(
+            &format!("已切换方案：{}", scheme_display_name(scheme)),
+            ToastKind::Info,
+        );
     }
 
     fn show_toast(&self, text: &str, kind: ToastKind) {
@@ -1369,6 +1446,8 @@ impl TigerCoordinator {
 
     fn build_self_drawn_main_menu(&self, st: &CoordState) -> Vec<MenuItemSpec> {
         let traditional = self.host.default_config().traditional_output;
+        let active_scheme = self.active_scheme();
+        let available_schemes = self.host.engine().available_schemes();
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
         let show_preedit_in_window = st.show_preedit_in_window;
@@ -1379,14 +1458,34 @@ impl TigerCoordinator {
         let mut items = vec![
             MenuItemSpec::leaf(
                 if chinese_mode {
-                    "中/英切换 (当前：虎码中英混输)"
+                    format!("中/英切换 (当前：{})", scheme_mode_name(active_scheme))
                 } else {
-                    "中/英切换 (当前：纯英文)"
+                    "中/英切换 (当前：纯英文)".to_string()
                 },
                 MenuKind::Command(MenuCmd::SchemaEnglish),
                 true,
                 chinese_mode,
             ),
+        ];
+        if available_schemes.len() > 1 {
+            let scheme_children = available_schemes
+                .iter()
+                .map(|&scheme| {
+                    let custom_idx = match scheme {
+                        InputScheme::Tiger => CUSTOM_SCHEMA_SCHEME_TIGER,
+                        InputScheme::MohuZrm => CUSTOM_SCHEMA_SCHEME_MOHU_ZRM,
+                    };
+                    MenuItemSpec::leaf(
+                        scheme_display_name(scheme),
+                        MenuKind::Command(MenuCmd::SchemaSelect(custom_idx)),
+                        true,
+                        scheme == active_scheme,
+                    )
+                })
+                .collect();
+            items.push(MenuItemSpec::submenu("输入方案", scheme_children));
+        }
+        items.extend([
             MenuItemSpec::leaf(
                 "繁体输出",
                 MenuKind::Command(MenuCmd::ToggleS2t),
@@ -1405,7 +1504,7 @@ impl TigerCoordinator {
                 true,
                 show_preedit_in_window,
             ),
-        ];
+        ]);
         #[cfg(windows)]
         items.push(MenuItemSpec::leaf(
             "显示悬浮工具栏",
@@ -1932,6 +2031,17 @@ impl MessageHandler for TigerCoordinator {
             "toggle_mode" => return self.handle_toggle_mode().0,
             "toggle_s2t" => self.toggle_traditional(),
             "toggle_toolbar" => self.toggle_toolbar_visible(),
+            "scheme_tiger" => self.switch_input_scheme(InputScheme::Tiger),
+            "scheme_mohu_zrm" => self.switch_input_scheme(InputScheme::MohuZrm),
+            "toggle_scheme" => {
+                let next = match self.active_scheme() {
+                    InputScheme::Tiger if self.host.engine().has_scheme(InputScheme::MohuZrm) => {
+                        InputScheme::MohuZrm
+                    }
+                    _ => InputScheme::Tiger,
+                };
+                self.switch_input_scheme(next);
+            }
             "open_settings" | "settings" => self.open_data_dir(),
             "restart" => {
                 if let Some(tx) = &self.restart_tx {
@@ -2276,6 +2386,8 @@ impl MessageHandler for TigerCoordinator {
     fn query_menu_encoded(&self, _simplified: bool) -> Vec<u8> {
         let st = self.lock_state();
         let traditional = self.host.default_config().traditional_output;
+        let active_scheme = self.active_scheme();
+        let available_schemes = self.host.engine().available_schemes();
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
         let show_preedit_in_window = st.show_preedit_in_window;
@@ -2291,12 +2403,38 @@ impl MessageHandler for TigerCoordinator {
                 checked: chinese_mode,
                 disabled: false,
                 label: if chinese_mode {
-                    "中/英切换 (当前：虎码中英混输)".into()
+                    format!("中/英切换 (当前：{})", scheme_mode_name(active_scheme))
                 } else {
                     "中/英切换 (当前：纯英文)".into()
                 },
                 children: Vec::new(),
             },
+        ];
+        if available_schemes.len() > 1 {
+            let scheme_children = available_schemes
+                .iter()
+                .map(|&scheme| MenuNode {
+                    id: match scheme {
+                        InputScheme::Tiger => MENU_ID_SCHEME_TIGER,
+                        InputScheme::MohuZrm => MENU_ID_SCHEME_MOHU_ZRM,
+                    },
+                    separator: false,
+                    checked: scheme == active_scheme,
+                    disabled: false,
+                    label: scheme_display_name(scheme).into(),
+                    children: Vec::new(),
+                })
+                .collect();
+            items.push(MenuNode {
+                id: 0,
+                separator: false,
+                checked: false,
+                disabled: false,
+                label: "输入方案".into(),
+                children: scheme_children,
+            });
+        }
+        items.extend([
             MenuNode {
                 id: MENU_ID_TOGGLE_TRADITIONAL,
                 separator: false,
@@ -2321,7 +2459,7 @@ impl MessageHandler for TigerCoordinator {
                 label: "显示编码栏".into(),
                 children: Vec::new(),
             },
-        ];
+        ]);
         #[cfg(windows)]
         items.push(MenuNode {
             id: MENU_ID_TOGGLE_TOOLBAR,
@@ -2435,8 +2573,14 @@ impl MessageHandler for TigerCoordinator {
             MENU_ID_TOGGLE_VERTICAL => self.toggle_vertical_layout(),
             MENU_ID_TOGGLE_TOOLBAR => self.toggle_toolbar_visible(),
             MENU_ID_TOGGLE_PREEDIT_BAR => self.toggle_preedit_in_window(),
+            MENU_ID_SCHEME_TIGER => self.switch_input_scheme(InputScheme::Tiger),
+            MENU_ID_SCHEME_MOHU_ZRM => self.switch_input_scheme(InputScheme::MohuZrm),
             MENU_ID_RELOAD_ENGINE => match self.host.reload_engine() {
                 Ok(stats) => {
+                    {
+                        let st = self.lock_state();
+                        self.broadcast_state(&st);
+                    }
                     self.refresh_active_candidates();
                     self.show_toast(
                         &format!(
@@ -2513,21 +2657,47 @@ fn build_icon_spec(status: &StatusUpdateData) -> IconSpec {
     }
 }
 
+fn scheme_display_name(scheme: InputScheme) -> &'static str {
+    match scheme {
+        InputScheme::Tiger => "虎码整句混输",
+        InputScheme::MohuZrm => "魔虎·自然码",
+    }
+}
+
+fn scheme_mode_name(scheme: InputScheme) -> &'static str {
+    match scheme {
+        InputScheme::Tiger => "虎码中英混输",
+        InputScheme::MohuZrm => "魔虎·自然码混输",
+    }
+}
+
+fn scheme_icon_label(scheme: InputScheme) -> &'static str {
+    match scheme {
+        InputScheme::Tiger => "虎",
+        InputScheme::MohuZrm => "魔",
+    }
+}
+
 fn build_langbar_tooltip(
     status: &StatusUpdateData,
+    scheme: InputScheme,
     traditional: bool,
     input_blocked: bool,
 ) -> String {
+    let prefix = match scheme {
+        InputScheme::Tiger => "虎码整句输入法",
+        InputScheme::MohuZrm => "魔虎·自然码输入法",
+    };
     if input_blocked {
-        "虎码整句输入法 (安全输入/已禁用)".to_string()
+        format!("{prefix} (安全输入/已禁用)")
     } else if status.caps_lock {
-        "虎码整句输入法 (大写锁定)".to_string()
+        format!("{prefix} (大写锁定)")
     } else if !status.chinese_mode {
-        "虎码整句输入法 (英文)".to_string()
+        format!("{prefix} (英文)")
     } else if traditional {
-        "虎码整句输入法 (繁体)".to_string()
+        format!("{prefix} (繁体)")
     } else {
-        "虎码整句输入法 (中文)".to_string()
+        format!("{prefix} (中文)")
     }
 }
 
@@ -3155,7 +3325,7 @@ mod tests {
         assert!(!spec_zh.english);
         assert_eq!(spec_zh.punct, PunctBadge::Chinese);
         assert_eq!(
-            build_langbar_tooltip(&status_zh, false, false),
+            build_langbar_tooltip(&status_zh, InputScheme::Tiger, false, false),
             "虎码整句输入法 (中文)"
         );
 
@@ -3168,7 +3338,7 @@ mod tests {
         assert_eq!(spec_trad.label, "繁");
         assert!(!spec_trad.english);
         assert_eq!(
-            build_langbar_tooltip(&status_trad, true, false),
+            build_langbar_tooltip(&status_trad, InputScheme::Tiger, true, false),
             "虎码整句输入法 (繁体)"
         );
 
@@ -3182,7 +3352,7 @@ mod tests {
         assert!(spec_en.english);
         assert_eq!(spec_en.punct, PunctBadge::None);
         assert_eq!(
-            build_langbar_tooltip(&status_en, true, false),
+            build_langbar_tooltip(&status_en, InputScheme::Tiger, true, false),
             "虎码整句输入法 (英文)"
         );
     }
@@ -3540,7 +3710,7 @@ mod tests {
             assert!(spec.english);
             assert_eq!(spec.punct, PunctBadge::None);
             assert_eq!(
-                build_langbar_tooltip(&status, false, false),
+                build_langbar_tooltip(&status, InputScheme::Tiger, false, false),
                 "虎码整句输入法 (大写锁定)"
             );
         }
@@ -3740,6 +3910,181 @@ mod tests {
         assert!(
             coord.host.snapshot(sid).unwrap().committed_history.is_empty(),
             "blocked input must not commit candidate on click"
+        );
+    }
+
+    #[test]
+    fn input_scheme_menu_switches_between_tiger_and_mohu_zrm() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        assert!(
+            coord.host.engine().has_scheme(InputScheme::MohuZrm),
+            "repo data/ should include mohu_zrm.dict.yaml"
+        );
+
+        // Self-drawn main menu exposes "输入方案" submenu with both schemes.
+        let main_menu = {
+            let st = coord.lock_state();
+            coord.build_self_drawn_main_menu(&st)
+        };
+        let scheme_sub = main_menu
+            .iter()
+            .find(|item| item.label == "输入方案")
+            .expect("expected 输入方案 submenu");
+        assert_eq!(scheme_sub.children.len(), 2);
+        assert!(scheme_sub.children[0].checked);
+        assert!(!scheme_sub.children[1].checked);
+
+        // Encoded menu for macOS/native hosts also carries the scheme submenu.
+        let encoded = coord.query_menu_encoded(false);
+        assert!(!encoded.is_empty());
+
+        // Switch to MohuZrm via menu action ID (macOS menu bar / IMK menu path).
+        coord.handle_menu_action_id(MENU_ID_SCHEME_MOHU_ZRM);
+        assert_eq!(coord.active_scheme(), InputScheme::MohuZrm);
+        {
+            let st = coord.lock_state();
+            let status = coord.build_status(&st);
+            assert_eq!(status.icon_label, "魔");
+            assert_eq!(
+                build_langbar_tooltip(&status, InputScheme::MohuZrm, false, false),
+                "魔虎·自然码输入法 (中文)"
+            );
+        }
+
+        // Type `ni` (`N`, `I`) under MohuZrm -> decodes to `你`.
+        let vk_n = keymap::VK_A + (b'N' - b'A') as u32;
+        while rx.try_recv().is_ok() {}
+        let _ = coord.handle_key_event(&key_down(vk_n));
+        let _ = coord.handle_key_event(&key_down(VK_I));
+        let commit = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(
+            matches!(commit, BridgeKeyAction::InsertText { ref text, .. } if text == "你"),
+            "expected MohuZrm 'ni' to commit '你', got {commit:?}"
+        );
+
+        // Switch back to Tiger via self-drawn MenuAction (Windows/Linux popup menu path).
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Command(
+            MenuCmd::SchemaSelect(CUSTOM_SCHEMA_SCHEME_TIGER),
+        )));
+        assert_eq!(coord.active_scheme(), InputScheme::Tiger);
+        assert_eq!(coord.build_status(&coord.lock_state()).icon_label, "虎");
+
+        // Switch via string menu command `toggle_scheme` / `scheme_tiger`.
+        let st_mohu = coord.handle_menu_command("toggle_scheme").unwrap();
+        assert_eq!(st_mohu.icon_label, "魔");
+        let st_tiger = coord.handle_menu_command("scheme_tiger").unwrap();
+        assert_eq!(st_tiger.icon_label, "虎");
+    }
+
+    #[test]
+    fn mid_preedit_scheme_switch_pushes_inline_preedit_and_reload_broadcasts_scheme() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_dir = std::env::temp_dir().join(format!(
+            "tiger_wind_reload_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let data_dir = base_dir.join("data");
+        let user_dir = base_dir.join("user");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let _guard = TempDirGuard(base_dir);
+
+        // Tiger segments `abcd` as 2-char `ab cd`; MohuZrm segments `abcd` as single 4-code `abcd`.
+        std::fs::write(
+            data_dir.join("tigress.dict.yaml"),
+            "...\n甲\t100000\tab\n乙\t100000\tcd\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("mohu_zrm.dict.yaml"),
+            "...\n丙\t100000\tabcd\n",
+        )
+        .unwrap();
+        std::fs::write(data_dir.join("en_lexicon.tsv"), "rust\trust\t-5.0\t1\n").unwrap();
+        std::fs::write(
+            data_dir.join("zh_lm.tsv"),
+            "U\t甲\t-4.0\nU\t乙\t-4.0\nU\t丙\t-4.0\nB\t甲乙\t-2.0\n",
+        )
+        .unwrap();
+
+        let host = Arc::new(AsyncEngineHost::from_dirs(data_dir.clone(), Some(user_dir.clone())).unwrap());
+        let push = Arc::new(PushServer::new(PushConfig {
+            suffix: format!("_reload_{seq}"),
+            write_timeout_ms: 1000,
+        }));
+        let client_token: u64 = 1;
+        let push_rx = push.attach_capture_client(client_token);
+        let (tx, rx) = mpsc::channel();
+        let coord = TigerCoordinator::new(
+            host,
+            push,
+            UiSender::new(tx, None),
+            user_dir,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        let _ = coord.handle_focus_gained(&FocusData {
+            x: 100,
+            y: 100,
+            height: 20,
+            composition_start_x: 0,
+            composition_start_y: 0,
+            client_token,
+            input_scope_mask: 0,
+            disabled: false,
+            reason: 0,
+            caret_source: 0,
+            bundle_id: String::new(),
+            window_class: String::new(),
+            window_title: String::new(),
+        });
+
+        // Type `abcd` under Tiger inline preedit -> `"ab cd"`.
+        let vk_c = keymap::VK_A + (b'C' - b'A') as u32;
+        let vk_d = keymap::VK_A + (b'D' - b'A') as u32;
+        for vk in [keymap::VK_A, VK_B, vk_c, vk_d] {
+            let _ = coord.handle_key_event(&key_down(vk));
+        }
+        assert_eq!(
+            TigerCoordinator::format_preedit(coord.lock_state().last_snapshot.as_ref().unwrap()),
+            "ab cd"
+        );
+        while push_rx.try_recv().is_ok() {}
+        while rx.try_recv().is_ok() {}
+
+        // Mid-preedit scheme switch to MohuZrm must push updated inline composition `"abcd"`.
+        coord.handle_menu_action_id(MENU_ID_SCHEME_MOHU_ZRM);
+        let expected_comp = encode_update_composition("abcd", 4);
+        let mut pushed_frames = Vec::new();
+        while let Ok(frame) = push_rx.try_recv() {
+            pushed_frames.push(frame);
+        }
+        assert!(
+            pushed_frames.contains(&expected_comp),
+            "expected mid-preedit scheme switch to push inline composition update 'abcd'"
+        );
+        assert_eq!(coord.build_status(&coord.lock_state()).icon_label, "魔");
+
+        // Remove mohu_zrm.dict.yaml and trigger MENU_ID_RELOAD_ENGINE -> must clamp to Tiger
+        // and broadcast updated state/tooltip frames to active host!
+        std::fs::remove_file(data_dir.join("mohu_zrm.dict.yaml")).unwrap();
+        while push_rx.try_recv().is_ok() {}
+        coord.handle_menu_action_id(MENU_ID_RELOAD_ENGINE);
+        assert_eq!(coord.active_scheme(), InputScheme::Tiger);
+        let expected_tip = encode_sync_config(
+            CONFIG_KEY_LANGBAR_TOOLTIP,
+            &encode_utf16_le("虎码整句输入法 (中文)"),
+        );
+        let mut reload_frames = Vec::new();
+        while let Ok(frame) = push_rx.try_recv() {
+            reload_frames.push(frame);
+        }
+        assert!(
+            reload_frames.contains(&expected_tip),
+            "expected MENU_ID_RELOAD_ENGINE to broadcast updated scheme tooltip/status"
         );
     }
 }

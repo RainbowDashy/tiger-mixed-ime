@@ -13,14 +13,14 @@ pub mod packs;
 pub mod pool;
 mod session;
 
-use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc}};
+use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc, OnceLock}};
 pub use compiled::CompiledStats;
 pub use decoder::{CandidateGateMeta, DecodeStepTelemetry, WaterfallCaseDiag, WaterfallStage};
 use dict::TigerDict;
 pub use fast_phrases::{FastPhraseEntry, FastPhraseTable};
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
-use lm::ZhLm;
+use lm::{Compound2Map, ZhLm};
 pub use neural::NeuralCancelToken;
 use neural::TinyTransformerLm;
 use packs::PackManager;
@@ -32,8 +32,8 @@ pub use session::Session;
 pub use tiger_store::set_now_unix_secs;
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
-    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, PackInfo, SpanKind, UpsertPhraseRequest,
-    UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
+    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, InputScheme, PackInfo, SpanKind,
+    UpsertPhraseRequest, UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
 };
 
 pub fn load_persisted_config(user_dir: &Path) -> DecodeConfig {
@@ -129,10 +129,17 @@ fn resolve_model_asset<T>(
 
 static NEXT_ENGINE_REV: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) struct MohuZrmAssets {
+    pub(crate) dict: TigerDict,
+    pub(crate) compound2: Compound2Map,
+}
+
 pub struct Engine {
     pub(crate) dict: TigerDict, pub(crate) lexicon: EnglishLexicon, pub(crate) lm: ZhLm,
     pub(crate) companion: Arc<CompanionAssets>, pub(crate) store: Arc<UserStore>,
     pub(crate) packs: PackManager, pub(crate) fast_phrases: FastPhraseTable,
+    mohu_zrm_path: Option<PathBuf>,
+    mohu_zrm_assets: OnceLock<Option<MohuZrmAssets>>,
     source_data_dir: Option<PathBuf>, engine_revision: u64, stats: EngineStats,
 }
 
@@ -218,6 +225,13 @@ impl Engine {
         let fast_phrases = FastPhraseTable::load_from_dir(data_dir, user_dir);
         let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir), fast_phrases);
         engine.source_data_dir = Some(data_dir.to_path_buf());
+        engine.mohu_zrm_path = user_dir
+            .map(|u| u.join("mohu_zrm.dict.yaml"))
+            .filter(|p| p.is_file())
+            .or_else(|| Some(data_dir.join("mohu_zrm.dict.yaml")).filter(|p| p.is_file()));
+        if engine.mohu_zrm_path.is_some() {
+            engine.stats.available_schemes = vec![InputScheme::Tiger, InputScheme::MohuZrm];
+        }
         engine.stats.fivegram_model = fivegram_model;
         engine.stats.neural_model = neural_model;
         Ok(engine)
@@ -277,6 +291,28 @@ impl Engine {
         ))
     }
 
+    pub fn from_parts_for_scheme(dict_yaml: &str, en_lexicon_tsv: &str, zh_lm_tsv: &str, scheme: InputScheme) -> Result<Self, String> {
+        match scheme {
+            InputScheme::Tiger => Self::from_parts(dict_yaml, en_lexicon_tsv, zh_lm_tsv),
+            InputScheme::MohuZrm => {
+                let mut engine = Self::from_parts("...\n", en_lexicon_tsv, zh_lm_tsv)?;
+                engine.stats.available_schemes.retain(|&s| s != InputScheme::Tiger);
+                engine.with_mohu_zrm_yaml(dict_yaml)
+            }
+        }
+    }
+
+    pub fn with_mohu_zrm_yaml(mut self, mohu_yaml: &str) -> Result<Self, String> {
+        let mohu_dict = TigerDict::from_yaml_for_scheme(mohu_yaml, InputScheme::MohuZrm)?;
+        let compound2 = self.lm.make_mohu_zrm_compound2_index(&mohu_dict);
+        self.mohu_zrm_assets = OnceLock::new();
+        let _ = self.mohu_zrm_assets.set(Some(MohuZrmAssets { dict: mohu_dict, compound2 }));
+        if !self.stats.available_schemes.contains(&InputScheme::MohuZrm) {
+            self.stats.available_schemes.push(InputScheme::MohuZrm);
+        }
+        Ok(self)
+    }
+
     fn assemble(dict: TigerDict, lexicon: EnglishLexicon, mut lm: ZhLm, companion: Arc<CompanionAssets>, store: Arc<UserStore>, packs: PackManager, fast_phrases: FastPhraseTable) -> Self {
         lm.build_compound2_index(&dict);
         let stats = EngineStats {
@@ -286,8 +322,61 @@ impl Engine {
             has_fivegram: lm.has_fivegram(), has_neural: lm.has_neural(),
             fivegram_model: lm.fivegram.as_ref().map(|fg| describe_fivegram_model(fg, None)),
             neural_model: lm.neural.as_ref().map(|nn| describe_neural_model(nn, None)),
+            available_schemes: vec![InputScheme::Tiger],
         };
-        Self { dict, lexicon, lm, companion, store, packs, fast_phrases, source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats }
+        Self {
+            dict, lexicon, lm, companion, store, packs, fast_phrases,
+            mohu_zrm_path: None, mohu_zrm_assets: OnceLock::new(),
+            source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats,
+        }
+    }
+
+    pub fn has_scheme(&self, scheme: InputScheme) -> bool {
+        match scheme {
+            InputScheme::Tiger => self.stats.available_schemes.contains(&InputScheme::Tiger),
+            InputScheme::MohuZrm => {
+                if let Some(loaded) = self.mohu_zrm_assets.get() {
+                    loaded.is_some()
+                } else {
+                    self.mohu_zrm_path.as_deref().is_some_and(Path::is_file)
+                }
+            }
+        }
+    }
+
+    pub fn available_schemes(&self) -> Vec<InputScheme> {
+        let mut out = Vec::with_capacity(2);
+        if self.has_scheme(InputScheme::Tiger) {
+            out.push(InputScheme::Tiger);
+        }
+        if self.has_scheme(InputScheme::MohuZrm) {
+            out.push(InputScheme::MohuZrm);
+        }
+        out
+    }
+
+    pub(crate) fn dict_and_compound2_for_scheme(
+        &self,
+        scheme: InputScheme,
+    ) -> (&TigerDict, Option<&Compound2Map>) {
+        if scheme == InputScheme::MohuZrm {
+            let assets = self.mohu_zrm_assets.get_or_init(|| {
+                let path = self.mohu_zrm_path.as_deref()?;
+                let raw = fs::read_to_string(path).ok()?;
+                let dict = TigerDict::from_yaml_for_scheme(&raw, InputScheme::MohuZrm).ok()?;
+                let compound2 = self.lm.make_mohu_zrm_compound2_index(&dict);
+                Some(MohuZrmAssets { dict, compound2 })
+            });
+            if let Some(a) = assets.as_ref() {
+                return (&a.dict, Some(&a.compound2));
+            }
+        }
+        (&self.dict, None)
+    }
+
+    #[inline]
+    pub(crate) fn dict_for_scheme(&self, scheme: InputScheme) -> &TigerDict {
+        self.dict_and_compound2_for_scheme(scheme).0
     }
 
     pub fn fast_phrase_count(&self) -> usize { self.fast_phrases.entry_count() }
@@ -297,7 +386,28 @@ impl Engine {
     }
 
     #[inline] pub fn engine_revision(&self) -> u64 { self.engine_revision }
-    pub fn stats(&self) -> EngineStats { self.stats.clone() }
+    pub fn stats(&self) -> EngineStats {
+        let mut stats = self.stats.clone();
+        stats.available_schemes = self.available_schemes();
+        stats
+    }
+
+    pub fn scheme_dict_counts(&self, scheme: InputScheme) -> (usize, usize) {
+        match scheme {
+            InputScheme::Tiger => (self.dict.char_count, self.dict.code_entries),
+            InputScheme::MohuZrm => {
+                if !self.has_scheme(InputScheme::MohuZrm) {
+                    return (0, 0);
+                }
+                let dict = self.dict_for_scheme(InputScheme::MohuZrm);
+                if dict.scheme() == InputScheme::MohuZrm {
+                    (dict.char_count, dict.code_entries)
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+    }
     pub fn has_fivegram(&self) -> bool { self.lm.has_fivegram() }
     pub fn has_neural(&self) -> bool { self.lm.has_neural() }
 
@@ -336,22 +446,63 @@ impl Engine {
     }
     pub fn flush_user_store(&self) { self.store.flush(); }
     pub fn forget_user_habit(&self, query: &str) -> Result<usize, String> { self.store.forget_habit(query) }
+    pub fn forget_user_habit_for_scheme(&self, query: &str, scheme: Option<InputScheme>) -> Result<usize, String> {
+        self.store.forget_habit_for_scheme(query, scheme)
+    }
     pub fn user_store_summary(&self) -> UserStoreSummary { self.store.summary() }
-    pub fn upsert_custom_phrase(&self, req: UpsertPhraseRequest) -> Result<UserStoreSummary, String> { self.store.upsert_phrase(req)?; Ok(self.store.summary()) }
+    pub fn upsert_custom_phrase(&self, mut req: UpsertPhraseRequest) -> Result<UserStoreSummary, String> {
+        let trimmed = req.code.trim();
+        if let Some(rest) = trimmed.strip_prefix(tiger_store::MOHU_ZRM_CODE_PREFIX) {
+            if !self.has_scheme(InputScheme::MohuZrm) {
+                return Err(format!(
+                    "Input scheme '{}' is not available in the loaded engine",
+                    InputScheme::MohuZrm.as_str()
+                ));
+            }
+            if rest.trim().is_empty() {
+                return Err("Custom phrase trigger code must not be empty".to_string());
+            }
+        }
+        if let Some(scheme) = req.input_scheme {
+            if !self.has_scheme(scheme) {
+                return Err(format!("Input scheme '{}' is not available in the loaded engine", scheme.as_str()));
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.starts_with(';') {
+                let base = trimmed
+                    .strip_prefix(tiger_store::MOHU_ZRM_CODE_PREFIX)
+                    .unwrap_or(trimmed)
+                    .trim();
+                if base.is_empty() {
+                    return Err("Custom phrase trigger code must not be empty".to_string());
+                }
+                req.code = decoder::scheme_code_key(scheme, base).into_owned();
+            }
+        }
+        self.store.upsert_phrase(req)?;
+        Ok(self.store.summary())
+    }
     pub fn delete_custom_phrase(&self, id: i64) -> Result<UserStoreSummary, String> { self.store.delete_phrase(id)?; Ok(self.store.summary()) }
     pub fn clear_user_habits(&self, clear_phrases: bool, clear_notebook: bool) -> Result<UserStoreSummary, String> {
         self.store.clear_habits(clear_phrases, clear_notebook)?;
         Ok(self.store.summary())
     }
+    pub fn clear_user_habits_for_scheme(&self, scheme: InputScheme, clear_inline_phrases: bool) -> Result<usize, String> {
+        self.store.clear_habits_for_scheme(scheme, clear_inline_phrases)
+    }
     pub fn export_sync_snapshot(&self) -> UserSyncSnapshot { self.store.export_sync_snapshot() }
     pub fn import_sync_snapshot(&self, snapshot: &UserSyncSnapshot) -> Result<UserSyncImportReport, String> { self.store.import_sync_snapshot(snapshot) }
 
     pub fn lookup_chars(&self, text: &str, enable_stem2: bool) -> Vec<CharCodeInfo> {
+        self.lookup_chars_for_scheme(text, enable_stem2, InputScheme::Tiger)
+    }
+
+    pub fn lookup_chars_for_scheme(&self, text: &str, enable_stem2: bool, scheme: InputScheme) -> Vec<CharCodeInfo> {
+        let dict = self.dict_for_scheme(scheme);
         let primary_tier = |len: usize| match len { 1 => SpanKind::Single1, 2 => SpanKind::Primary2, 3 => SpanKind::Primary3, _ => SpanKind::Primary4 };
         text.chars().filter_map(|ch| {
-            let mut info = match self.dict.lookup_char_info(ch, enable_stem2) {
+            let mut info = match dict.lookup_char_info(ch, enable_stem2) {
                 Some(info) => info,
-                None => {
+                None if scheme == InputScheme::Tiger && dict.scheme() == InputScheme::Tiger => {
                     let root = self.companion.root_info(ch)?;
                     let mut codes = Vec::new();
                     if !root.short_code.is_empty() && root.short_code != root.full_code {
@@ -364,6 +515,7 @@ impl Engine {
                     }
                     CharCodeInfo { ch: ch.to_string(), codes, root_split: String::new(), pinyin: String::new() }
                 }
+                None => return None,
             };
             if let Some(root) = self.companion.root_info(ch) {
                 info.root_split = root.annotated_split;
@@ -374,7 +526,12 @@ impl Engine {
     }
 
     pub fn encode_sentence_hint(&self, sentence: &str, enable_stem2: bool) -> String {
-        session::encode_sentence_hint_impl(sentence, enable_stem2, &self.dict, &self.lexicon, &self.packs.snapshot_overlay())
+        self.encode_sentence_hint_for_scheme(sentence, enable_stem2, InputScheme::Tiger)
+    }
+
+    pub fn encode_sentence_hint_for_scheme(&self, sentence: &str, enable_stem2: bool, scheme: InputScheme) -> String {
+        let dict = self.dict_for_scheme(scheme);
+        session::encode_sentence_hint_impl(sentence, enable_stem2, dict, &self.lexicon, &self.packs.snapshot_overlay())
     }
 
     pub fn diagnose_waterfall(&self, keystrokes: &str, alt_cmps: &[String], config: &DecodeConfig, live_session: Option<&Session>) -> WaterfallCaseDiag {
@@ -404,10 +561,11 @@ impl Engine {
         if segments.is_empty() {
             return WaterfallCaseDiag { stage: WaterfallStage::DictOrGateMiss, stage1_rank: None, score_deficit: None };
         }
-        let (pack_overlay, _) = self.packs.resolve_overlay(&config.enabled_packs, &self.dict);
+        let (dict, comp2_override) = self.dict_and_compound2_for_scheme(config.input_scheme);
+        let (pack_overlay, _) = self.packs.resolve_overlay(&config.enabled_packs, dict);
         decoder::diagnose_waterfall_segments(
             &segments, committed_prefix, sess.frozen_prefix_slice(), sess.step_telemetry_ref(),
-            &suffix_alts, config, &self.dict, &self.lexicon, &self.lm, &self.companion, &self.store, &pack_overlay,
+            &suffix_alts, config, dict, &self.lexicon, &self.lm, &self.companion, &self.store, &pack_overlay, comp2_override,
         )
     }
 
@@ -908,7 +1066,7 @@ mod tests {
         assert_eq!(session.handle_key(&engine, KeyAction::Backspace).last_event_note, "Backspace: buffer already idle");
 
         if engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "mygh".into(), content: "https://github.com/tiger".into(), comment: "项目主页".into(), sort_order: 1, enabled: true,
+            id: None, code: "mygh".into(), content: "https://github.com/tiger".into(), comment: "项目主页".into(), sort_order: 1, enabled: true, input_scheme: None,
         }).is_ok() {
             let s_cp = reset_and_type(&mut session, &engine, "mygh");
             assert_eq!((s_cp.candidates[0].text.as_str(), s_cp.candidates[0].spans[0].kind, s_cp.candidates[0].comment.as_deref()), ("https://github.com/tiger", SpanKind::CustomPhrase, Some("项目主页")));
@@ -1720,7 +1878,7 @@ U\t蛋\t-7.5\t-0.3
         engine
             .upsert_custom_phrase(UpsertPhraseRequest {
                 id: None, code: "ws".into(), content: "前缀短语".into(),
-                comment: "前缀".into(), sort_order: 1, enabled: true,
+                comment: "前缀".into(), sort_order: 1, enabled: true, input_scheme: None,
             })
             .unwrap();
         let mut s_pref_cp = Session::new(DecodeConfig::default());
@@ -1729,7 +1887,7 @@ U\t蛋\t-7.5\t-0.3
         engine
             .upsert_custom_phrase(UpsertPhraseRequest {
                 id: None, code: "wsm".into(), content: "我的自定义".into(),
-                comment: "自定义".into(), sort_order: 1, enabled: true,
+                comment: "自定义".into(), sort_order: 1, enabled: true, input_scheme: None,
             })
             .unwrap();
         let mut s_cp = Session::new(DecodeConfig::default());
@@ -1754,5 +1912,402 @@ U\t蛋\t-7.5\t-0.3
         }
         assert_eq!(one_key_counts.len(), 26, "all 26 1-key slots must be populated");
         assert!(one_key_counts.values().all(|&c| c == 4), "each 1-key slot should have 4 entries");
+    }
+
+    #[test]
+    fn test_mohu_zrm_coexistence_polyphones_and_en_zh_collisions() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("mohu_zrm.dict.yaml").exists() {
+            return;
+        }
+        let engine = Engine::load_from_dir(&data_dir).expect("load engine from data/");
+        assert!(engine.has_scheme(InputScheme::Tiger));
+        assert!(engine.has_scheme(InputScheme::MohuZrm));
+        assert!(engine.stats.available_schemes.contains(&InputScheme::MohuZrm));
+
+        let type_str = |sess: &mut Session, s: &str| {
+            let mut last = sess.snapshot(&engine);
+            for ch in s.chars() {
+                last = sess.handle_key(&engine, KeyAction::Char { ch });
+            }
+            last
+        };
+
+        // 1. Tiger session remains completely unaffected (including fast phrases and `jx -> 你`).
+        let mut s_tiger = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut s_tiger, "wsm").candidates[0].text, "为什么");
+        let mut s_tiger_ni = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut s_tiger_ni, "jx").candidates[0].text, "你");
+
+        // 2. MohuZrm session decodes polyphones cleanly without rare-reading hijacks,
+        //    and does NOT trigger Tiger fast phrases on `wsm` / `b`.
+        let mohu_cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: false,
+            ..DecodeConfig::default()
+        };
+        let decode_mohu = |keys: &str| {
+            let mut s = Session::new(mohu_cfg.clone());
+            type_str(&mut s, keys)
+        };
+        assert_eq!(decode_mohu("vbmo").candidates[0].text, "周末");
+        let liao_text = decode_mohu("xmbulcle").candidates[0].text.clone();
+        assert!(liao_text.ends_with("不聊了") && !liao_text.ends_with("不了了"), "got {liao_text}");
+        assert_eq!(decode_mohu("lodixijx").candidates[0].text, "落地细节");
+        assert_ne!(decode_mohu("b").candidates[0].text, "如果");
+
+        // 3. EN/ZH collision checks: Chinese-primary `那么`/`立刻` stay #1, while `file`/`time`
+        //    resolve to English #1 and `make`/`name`/`code`/`like` remain reachable in top candidates.
+        assert_eq!(decode_mohu("name").candidates[0].text, "那么");
+        assert!(decode_mohu("name").candidates.iter().take(5).any(|c| c.text == "name"));
+        assert_eq!(decode_mohu("like").candidates[0].text, "立刻");
+        assert!(decode_mohu("like").candidates.iter().take(5).any(|c| c.text == "like"));
+        assert_eq!(decode_mohu("file").candidates[0].text, "file");
+        assert_eq!(decode_mohu("time").candidates[0].text, "time");
+        assert!(decode_mohu("make").candidates.iter().take(5).any(|c| c.text == "make"));
+        assert!(decode_mohu("code").candidates.iter().take(5).any(|c| c.text == "code"));
+
+        // 4. Lookup API returns distinct codes per scheme (`你`: Tiger `jx`, MohuZrm `ni...`).
+        let tiger_ni = engine.lookup_chars_for_scheme("你", false, InputScheme::Tiger);
+        let mohu_ni = engine.lookup_chars_for_scheme("你", false, InputScheme::MohuZrm);
+        assert!(tiger_ni[0].codes.iter().any(|b| b.code == "jx"));
+        assert!(mohu_ni[0].codes.iter().any(|b| b.code == "ni"));
+    }
+
+    #[test]
+    fn test_multi_scheme_invariants_isolation_hot_switch_backspace_packs_and_legacy_json() {
+        // 1. Legacy DecodeConfig JSON missing `input_scheme` deserializes cleanly to `Tiger`.
+        let legacy: DecodeConfig = serde_json::from_str(r#"{"beam_width":64,"page_size":5}"#).unwrap();
+        assert_eq!((legacy.input_scheme, legacy.beam_width, legacy.page_size), (InputScheme::Tiger, 64, 5));
+
+        // 2. `from_parts_for_scheme(..., MohuZrm)` accurately reports only `[MohuZrm]`.
+        let mohu_only = Engine::from_parts_for_scheme(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n我\t1000\twopd\n",
+            "rust\tRust\t-7.6\t1\n",
+            "U\t我\t-4.5\n",
+            InputScheme::MohuZrm,
+        ).unwrap();
+        assert!(!mohu_only.has_scheme(InputScheme::Tiger));
+        assert!(mohu_only.has_scheme(InputScheme::MohuZrm));
+        assert_eq!(mohu_only.available_schemes(), vec![InputScheme::MohuZrm]);
+        assert_eq!(mohu_only.stats().available_schemes, vec![InputScheme::MohuZrm]);
+
+        // 3. Build dual-scheme Engine with shared code `ba` meaning different chars in Tiger vs MohuZrm,
+        //    plus CompanionAssets for reverse lookup notebook verification and an extra pack.
+        let tiger_yaml = concat!(
+            "...\n",
+            "甲\t100000\tba\n",
+            "乙\t90000\tba\n",
+            "丙\t100000\tdm\n",
+            "丁\t90000\tdm\n",
+            "吧\t50000\tdmba\n",
+            "大\t100000\taa\n",
+            "家\t100000\tbb\n",
+            "好\t100000\tcc\n",
+            "天\t100000\tdd\n",
+            "气\t100000\tee\n",
+            "真\t100000\tff\n",
+            "棒\t100000\tgg\n",
+        );
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "八\t100000\tbaab\n",
+            "拔\t90000\tbacc\n",
+            "点\t100000\tdmzs\n",
+            "电\t90000\tdmyh\n",
+            "吧\t240000\tbadm\n",
+            "大\t100000\tdaxx\n",
+            "家\t100000\tjxxx\n",
+            "好\t100000\thcxx\n",
+            "天\t100000\ttmxx\n",
+            "气\t100000\tqixx\n",
+            "真\t100000\tvfxx\n",
+            "棒\t100000\tbhxx\n",
+            "啊\t100000\taaxx\n",
+        );
+        let lm_tsv = concat!(
+            "U\t甲\t-4.5\nU\t乙\t-4.6\nU\t丙\t-4.5\nU\t丁\t-4.6\nU\t吧\t-5.0\n",
+            "U\t八\t-4.5\nU\t拔\t-4.6\nU\t点\t-4.5\nU\t电\t-4.6\n",
+            "U\t大\t-4.2\nU\t家\t-4.3\nU\t好\t-4.2\nU\t天\t-4.2\nU\t气\t-4.3\nU\t真\t-4.4\nU\t棒\t-4.5\nU\t啊\t-4.5\n",
+            "B\t甲丙\t-1.0\nW\t甲丙\t2.0\nB\t乙丁\t-1.4\nW\t乙丁\t1.5\n",
+            "B\t八点\t-1.0\nW\t八点\t2.0\nB\t拔电\t-1.4\nW\t拔电\t1.5\n",
+            "B\t大家\t-0.8\nW\t大家\t2.2\nB\t家好\t-1.0\nW\t家好\t1.8\n",
+            "B\t好天\t-1.2\nB\t天气\t-0.8\nW\t天气\t2.4\nB\t气真\t-1.0\nB\t真棒\t-0.9\nW\t真棒\t2.0\nB\t棒啊\t-1.1\n",
+        );
+        let mut engine = Engine::from_parts(tiger_yaml, "rust\tRust\t-7.6\t1\n", lm_tsv)
+            .unwrap()
+            .with_mohu_zrm_yaml(mohu_yaml)
+            .unwrap();
+        engine.companion = Arc::new(CompanionAssets::from_strs(
+            "吧\tdmba\tdm\t口(d)+巴(m)\tba\n",
+            "",
+            "ba\t吧\t5000\n",
+        ));
+        engine
+            .register_pack_from_tsv(
+                r#"{"id":"developer","name":"Developer","description":"test"}"#,
+                None,
+                Some("八电\t3.5\n"),
+            )
+            .unwrap();
+
+        let type_str = |sess: &mut Session, s: &str| {
+            let mut last = sess.snapshot(&engine);
+            for ch in s.chars() {
+                last = sess.handle_key(&engine, KeyAction::Char { ch });
+            }
+            last
+        };
+
+        // 4. Habit learning isolation across Tiger and MohuZrm: override `badm` -> `乙丁` in Tiger,
+        //    verify Tiger learns `乙丁` while MohuZrm `badm` stays completely unaffected (`八点`),
+        //    and Tiger inline custom phrase `badm` does NOT fire under MohuZrm.
+        let tiger_learn = DecodeConfig { input_scheme: InputScheme::Tiger, enable_user_learning: true, ..DecodeConfig::default() };
+        let mohu_learn = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: true, ..DecodeConfig::default() };
+        let mut s_t = Session::new(tiger_learn.clone());
+        let st_pre = type_str(&mut s_t, "badm");
+        assert_eq!(st_pre.candidates[0].text, "甲丙");
+        let yd_idx = st_pre.candidates.iter().position(|c| c.text == "乙丁").expect("乙丁 present");
+        s_t.handle_key(&engine, KeyAction::SelectCandidate { index: yd_idx + 1 });
+        // Re-type in Tiger -> habit boosts `乙丁` to #1.
+        let mut s_t2 = Session::new(tiger_learn.clone());
+        assert_eq!(type_str(&mut s_t2, "badm").candidates[0].text, "乙丁");
+        // Type same `badm` in MohuZrm -> completely isolated, still `八点`!
+        let mut s_m = Session::new(mohu_learn.clone());
+        assert_eq!(type_str(&mut s_m, "badm").candidates[0].text, "八点");
+        // Tiger inline custom phrase must not hijack MohuZrm.
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "badm".into(), content: "虎码自定义".into(), comment: "t".into(), sort_order: 1, enabled: true, input_scheme: None,
+        }).unwrap();
+        let mut s_t_cp = Session::new(tiger_learn.clone());
+        assert_eq!(type_str(&mut s_t_cp, "badm").candidates[0].text, "虎码自定义");
+        let mut s_m_cp = Session::new(mohu_learn.clone());
+        assert_eq!(type_str(&mut s_m_cp, "badm").candidates[0].text, "八点");
+
+        // 5. Extra pack overlay (`developer`) isolates by (InputScheme, packs) and works in MohuZrm.
+        let mohu_pack = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: false,
+            enabled_packs: vec!["developer".into()],
+            ..DecodeConfig::default()
+        };
+        engine.set_enabled_packs(&mohu_pack.enabled_packs);
+        let mut s_pack = Session::new(mohu_pack);
+        assert!(type_str(&mut s_pack, "badm").candidates.iter().any(|c| c.text == "八电"));
+        engine.set_enabled_packs(&[]);
+
+        // 6. Hot-switching Tiger <-> MohuZrm mid-preedit and across commits clears `last_commit`/`pending_retype`.
+        let mut s_hot = Session::new(tiger_learn.clone());
+        let _ = type_str(&mut s_hot, "badm");
+        let mid_switch = s_hot.set_config(&engine, mohu_learn.clone());
+        assert_eq!(mid_switch.candidates[0].text, "八点", "mid-preedit hot switch must re-decode under MohuZrm");
+        let committed = s_hot.handle_key(&engine, KeyAction::Space);
+        assert_eq!(committed.committed.as_deref(), Some("八点"));
+        // Switch back to Tiger after commit and Backspace: must NOT revert MohuZrm commit or stage Tiger pending_retype.
+        let _ = s_hot.set_config(&engine, tiger_learn.clone());
+        let _ = s_hot.handle_key(&engine, KeyAction::Backspace);
+        let _ = s_hot.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(s_hot.committed_history_str(), "");
+
+        // 7. Reverse lookup (`ba`) under MohuZrm records Mohu codes (`ba`/`badm`) in `lookup_notebook`.
+        let mut s_rev = Session::new(mohu_learn.clone());
+        let rev_pre = type_str(&mut s_rev, "`ba");
+        assert!(rev_pre.candidates[0].comment.as_deref().unwrap_or("").contains("ba/badm"));
+        let _ = s_rev.handle_key(&engine, KeyAction::Space);
+        let nb = engine.user_store_summary().recent_lookups;
+        let ba_nb = nb.iter().find(|e| e.ch == "吧").expect("吧 recorded in notebook");
+        assert_eq!((ba_nb.short_code.as_str(), ba_nb.full_code.as_str()), ("ba", "badm"));
+
+        // 8. Incremental prefix reuse + Backspace parity (including effective 12-key freeze horizon unfreezing) under MohuZrm.
+        let mohu_freeze_cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: false,
+            freeze_horizon_keys: 8, // effective 12 under MohuZrm
+            freeze_min_score_gap: 0.0,
+            ..DecodeConfig::default()
+        };
+        let long_keys = "dajxhctmqivfbhaa"; // 16 keys -> 8 chars: 大家好天气真棒啊
+        let mut s_inc = Session::new(mohu_freeze_cfg.clone());
+        let snap16 = type_str(&mut s_inc, long_keys);
+        assert_eq!(snap16.candidates[0].text, "大家好天气真棒啊");
+        assert!(
+            s_inc.frozen_prefix_slice().last().is_some_and(|fc| fc.raw_end <= 4),
+            "16 keys with effective 12-key horizon should freeze at most raw_end<=4, got {:?}",
+            s_inc.frozen_prefix_slice()
+        );
+        // Backspace 4 keys down to 12 keys -> effective horizon = 12 - 12 = 0 -> frozen prefix must unfreeze completely!
+        for _ in 0..4 {
+            s_inc.handle_key(&engine, KeyAction::Backspace);
+        }
+        assert!(
+            s_inc.frozen_prefix_slice().is_empty(),
+            "Backspacing to 12 keys under MohuZrm effective 12-key horizon must clear frozen prefix, got {:?}",
+            s_inc.frozen_prefix_slice()
+        );
+        let snap12_bs = s_inc.snapshot(&engine);
+        let mut s_fresh12 = Session::new(mohu_freeze_cfg);
+        let snap12_fresh = type_str(&mut s_fresh12, &long_keys[..12]);
+        assert_eq!(snap12_bs.candidates[0].text, snap12_fresh.candidates[0].text);
+    }
+
+    #[test]
+    fn test_bare_mohu_zrm_phrase_rejected_clear_scheme_isolation_and_dict_counts() {
+        // 1. Tiger-only engine rejects `mohu_zrm:` prefixed phrases (both bare and non-empty).
+        let tiger_only = Engine::from_parts(
+            "...\n甲\t100000\taa\n乙\t80000\taa\n",
+            "rust\trust\t-5.0\t1\n",
+            "U\t甲\t-4.0\nU\t乙\t-4.5\n",
+        ).unwrap();
+        assert!(tiger_only.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "mohu_zrm:".into(), content: "x".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: None,
+        }).is_err());
+        assert!(tiger_only.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "mohu_zrm:aa".into(), content: "x".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: None,
+        }).is_err());
+        assert_eq!(tiger_only.scheme_dict_counts(InputScheme::Tiger), (2, 2));
+        assert_eq!(tiger_only.scheme_dict_counts(InputScheme::MohuZrm), (0, 0));
+
+        // 2. Dual-scheme engine with distinct dict sizes and SQLite persistence.
+        let tmp_data = TempDir::new("mohu_clear_data");
+        let tmp_user = TempDir::new("mohu_clear_user");
+        fs::write(
+            tmp_data.0.join("tigress.dict.yaml"),
+            "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n",
+        ).unwrap();
+        fs::write(
+            tmp_data.0.join("mohu_zrm.dict.yaml"),
+            "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n戊\t60000\tcc\n戊\t60000\tccdd\n",
+        ).unwrap();
+        fs::write(tmp_data.0.join("en_lexicon.tsv"), "rust\trust\t-5.0\t1\n").unwrap();
+        fs::write(
+            tmp_data.0.join("zh_lm.tsv"),
+            "U\t甲\t-4.0\nU\t乙\t-4.8\nU\t丙\t-4.0\nU\t丁\t-4.8\nU\t戊\t-5.0\nB\t甲丙\t-1.8\nB\t乙丁\t-2.4\n",
+        ).unwrap();
+
+        let engine = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
+        assert_eq!(engine.scheme_dict_counts(InputScheme::Tiger), (4, 4));
+        assert_eq!(engine.scheme_dict_counts(InputScheme::MohuZrm), (5, 6));
+
+        // Bare `"mohu_zrm:"` and whitespace suffix must be rejected even with `input_scheme: None`.
+        for bad_code in ["mohu_zrm:", "mohu_zrm:   "] {
+            assert!(
+                engine.upsert_custom_phrase(UpsertPhraseRequest {
+                    id: None, code: bad_code.into(), content: "dead".into(), comment: String::new(),
+                    sort_order: 1, enabled: true, input_scheme: None,
+                }).is_err(),
+                "expected bare '{bad_code}' custom phrase to be rejected"
+            );
+        }
+
+        // Seed Tiger + MohuZrm personal entities (2-char divergence `乙丁`) AND contextual habits
+        // (1-char divergence `甲丁`), plus scheme-scoped phrases and global `/` / `;` macros.
+        for scheme in [InputScheme::Tiger, InputScheme::MohuZrm] {
+            let mut s1 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
+            let pre1 = type_str(&mut s1, &engine, "aabb");
+            assert_eq!(pre1.candidates[0].text, "甲丙");
+            let idx_pe = pre1.candidates.iter().position(|c| c.text == "乙丁").unwrap();
+            assert!(idx_pe > 0);
+            s1.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pe + 1 });
+
+            let mut s2 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
+            let pre2 = type_str(&mut s2, &engine, "aabb");
+            let idx_hab = pre2.candidates.iter().position(|c| c.text == "甲丁").unwrap();
+            assert!(idx_hab > 0);
+            s2.handle_key(&engine, KeyAction::SelectCandidate { index: idx_hab + 1 });
+        }
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "tt".into(), content: "虎码短语".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
+        }).unwrap();
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "mm".into(), content: "魔虎短语".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::MohuZrm),
+        }).unwrap();
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "/g".into(), content: "全局斜杠".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: None,
+        }).unwrap();
+        engine.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: ";s".into(), content: "全局分号".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: None,
+        }).unwrap();
+
+        let sum_before = engine.user_store_summary();
+        assert_eq!(sum_before.personal_entity_count, 2);
+        assert!(sum_before.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁"));
+        assert!(sum_before.top_habits.iter().any(|h| h.raw_code == "mohu_zrm:bb" && h.surface == "丁"));
+
+        // Clear MohuZrm only -> Tiger habit/entity/phrase + global `/` & `;` macros survive.
+        let removed_mohu = engine.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
+        assert!(removed_mohu >= 3, "expected MohuZrm habit + entity + phrase removed, got {removed_mohu}");
+        let sum_after_mohu = engine.user_store_summary();
+        assert_eq!(sum_after_mohu.personal_entity_count, 1);
+        assert!(sum_after_mohu.top_habits.iter().all(|h| !h.raw_code.starts_with("mohu_zrm:")));
+        assert!(sum_after_mohu.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁"));
+        let codes: Vec<&str> = sum_after_mohu.custom_phrases.iter().map(|p| p.code.as_str()).collect();
+        assert!(codes.contains(&"tt") && codes.contains(&"/g") && codes.contains(&";s"));
+        assert!(!codes.contains(&"mohu_zrm:mm"));
+
+        // Clear Tiger only -> Tiger habit/entity/phrase gone, global `/` & `;` macros still survive across reload.
+        let removed_tiger = engine.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap();
+        assert!(removed_tiger >= 3, "expected Tiger habit + entity + phrase removed, got {removed_tiger}");
+        engine.flush_user_store();
+        drop(engine);
+
+        let reloaded = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
+        let sum_reloaded = reloaded.user_store_summary();
+        assert!(sum_reloaded.top_habits.is_empty());
+        assert_eq!(sum_reloaded.personal_entity_count, 0);
+        let codes2: Vec<&str> = sum_reloaded.custom_phrases.iter().map(|p| p.code.as_str()).collect();
+        assert!(codes2.contains(&"/g") && codes2.contains(&";s"));
+        assert!(!codes2.contains(&"tt") && !codes2.contains(&"mohu_zrm:mm"));
+        assert!(codes2.iter().all(|c| c.starts_with('/') || c.starts_with(';')));
+
+        // 3. SQLite exact prefix parity (case-sensitive, literal underscore): Tiger phrases
+        // `mohu-zrm:test` (hyphen, NOT `_`) and `MOHU_ZRM:test` (uppercase) must survive
+        // `clear_user_habits_for_scheme(MohuZrm, true)` and be deleted by `Tiger`, both in
+        // HotCache and after SQLite reopen.
+        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "mohu-zrm:test".into(), content: "连字符虎码".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
+        }).unwrap();
+        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "MOHU_ZRM:test".into(), content: "大写虎码".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
+        }).unwrap();
+        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
+            id: None, code: "real".into(), content: "真正魔虎".into(), comment: String::new(),
+            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::MohuZrm),
+        }).unwrap();
+
+        let rm_m = reloaded.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
+        assert_eq!(rm_m, 1);
+        let mem_codes: Vec<String> = reloaded.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
+        assert!(mem_codes.iter().any(|c| c == "mohu-zrm:test"));
+        assert!(mem_codes.iter().any(|c| c == "MOHU_ZRM:test"));
+        assert!(!mem_codes.iter().any(|c| c == "mohu_zrm:real"));
+        reloaded.flush_user_store();
+        drop(reloaded);
+
+        let reopened_after_mohu = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
+        let disk_codes_m: Vec<String> = reopened_after_mohu.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
+        assert!(disk_codes_m.iter().any(|c| c == "mohu-zrm:test"), "SQLite LIKE wildcard must not drop mohu-zrm:test");
+        assert!(disk_codes_m.iter().any(|c| c == "MOHU_ZRM:test"), "SQLite case-insensitive LIKE must not drop MOHU_ZRM:test");
+        assert!(!disk_codes_m.iter().any(|c| c == "mohu_zrm:real"));
+
+        let rm_t = reopened_after_mohu.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap();
+        assert_eq!(rm_t, 2);
+        let mem_codes_t: Vec<String> = reopened_after_mohu.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
+        assert!(!mem_codes_t.iter().any(|c| c == "mohu-zrm:test"));
+        assert!(!mem_codes_t.iter().any(|c| c == "MOHU_ZRM:test"));
+        reopened_after_mohu.flush_user_store();
+        drop(reopened_after_mohu);
+
+        let reopened_after_tiger = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
+        let disk_codes_t: Vec<String> = reopened_after_tiger.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
+        assert!(!disk_codes_t.iter().any(|c| c == "mohu-zrm:test"), "Tiger clear must remove mohu-zrm:test in SQLite");
+        assert!(!disk_codes_t.iter().any(|c| c == "MOHU_ZRM:test"), "Tiger clear must remove MOHU_ZRM:test in SQLite");
     }
 }

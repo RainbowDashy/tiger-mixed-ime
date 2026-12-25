@@ -3,17 +3,19 @@
 
 [schema]
 active = "tiger"
-available = ["tiger", "english"]
+available = ["tiger", "mohu_zrm", "english"]
 
 [input]
 s2t = false
 chinese_punctuation = true
 
 [tiger]
+input_scheme = "tiger"
 smart_punctuation = true
 pangu_spacing = true
 traditional_output = false
 enable_user_learning = true
+enable_fast_phrases = true
 quick_symbol_auto_commit = true
 beam_width = 48
 freeze_horizon_keys = 8

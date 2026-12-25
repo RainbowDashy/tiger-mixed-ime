@@ -43,24 +43,25 @@ object SettingsReset {
             } catch (e: Exception) {
                 throw IllegalArgumentException("输入设置文件有语法错误，未改动：${e.message}", e)
             }
-            val total = obj.length()
-            if (total == 0) return 0
-            val packs = obj.optJSONArray("enabled_packs")
-            val hasCustomPacks = packs != null && packs.length() > 0
-            if (hasCustomPacks) {
-                // Only non-pack keys are cleared; core will fill defaults on next load.
-                val keysToDrop = mutableListOf<String>()
-                val it = obj.keys()
-                while (it.hasNext()) {
-                    val k = it.next()
-                    if (k != "enabled_packs") keysToDrop += k
+            val preserved = setOf("enabled_packs", "input_scheme")
+            val kept = org.json.JSONObject()
+            var dropped = 0
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                if (k in preserved) {
+                    kept.put(k, obj.get(k))
+                } else {
+                    dropped++
                 }
-                if (keysToDrop.isEmpty()) return 0
-                file.delete()
-                return keysToDrop.size
             }
-            file.delete()
-            return total
+            if (dropped == 0) return 0
+            if (kept.length() == 0) {
+                file.delete()
+            } else {
+                file.writeText(kept.toString(2))
+            }
+            return dropped
         }
         val parsed = Toml.parse(file.readText())
         require(!parsed.hasErrors()) { "输入设置文件有语法错误，未改动：${parsed.errors().first()}" }

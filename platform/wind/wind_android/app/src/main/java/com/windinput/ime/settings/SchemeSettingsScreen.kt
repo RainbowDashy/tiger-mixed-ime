@@ -385,7 +385,7 @@ private fun groupSummary(g: SchemeGroup, d: SchemeData): String =
         SchemeGroup.Kind.T9 -> if (d.t9Enabled) "已开启：键盘列表里有「${d.props.name.ifEmpty { d.props.id }} · 九宫格」" else "未开启"
         SchemeGroup.Kind.DICTS -> "本方案的扩展词库开关"
         SchemeGroup.Kind.BEHAVIOR ->
-            if (d.props.engineType == "tiger") "标点、空格、简繁、习惯学习、快捷符号" else "标点、命令短语"
+            if (d.props.engineType == "tiger") "标点、空格、简繁、习惯学习、快词、快捷符号" else "标点、命令短语"
         SchemeGroup.Kind.SENTENCE ->
             if (d.props.items.firstOrNull { it.key == KEY_SENTENCE }?.value == "true") "已开启" else "未开启"
         SchemeGroup.Kind.SPLIT ->

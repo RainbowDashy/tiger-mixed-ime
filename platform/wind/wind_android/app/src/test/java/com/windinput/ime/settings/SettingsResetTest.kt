@@ -96,4 +96,31 @@ class SettingsResetTest {
         val text = SettingsReset.renderToml(mapOf("schema.active" to "a\"b", "version" to 3L))
         assertEquals("version = 3\n\n[schema]\nactive = \"a\\\"b\"\n", text)
     }
+
+    @Test
+    fun resetEngineJsonPreservesInputSchemeAndEnabledPacks() {
+        val f = tmp.newFile("config.json")
+        f.writeText(
+            """
+            {
+              "input_scheme": "mohu_zrm",
+              "enabled_packs": ["developer"],
+              "pangu_spacing": false,
+              "page_size": 9
+            }
+            """.trimIndent(),
+        )
+        assertEquals(2, SettingsReset.resetEngine(f))
+        assertTrue(f.isFile)
+        val rewritten = org.json.JSONObject(f.readText())
+        assertEquals("mohu_zrm", rewritten.getString("input_scheme"))
+        assertEquals(1, rewritten.getJSONArray("enabled_packs").length())
+        assertEquals("developer", rewritten.getJSONArray("enabled_packs").getString(0))
+        assertFalse(rewritten.has("pangu_spacing"))
+        assertFalse(rewritten.has("page_size"))
+
+        // Second reset with only preserved keys reports 0 and leaves file untouched.
+        assertEquals(0, SettingsReset.resetEngine(f))
+        assertTrue(f.isFile)
+    }
 }

@@ -37,4 +37,14 @@ class SchemesResetTest {
         assertEquals(listOf("schema.pinyin.a"), io.resets["ok"])
         assertEquals(1, changed)
     }
+
+    @Test
+    fun ignoresTigerInputSchemeWhenCountingSchemeChanges() {
+        val eff = "[tiger]\ninput_scheme = \"mohu_zrm\"\nbeam_width = 48\n"
+        val def = "[tiger]\ninput_scheme = \"tiger\"\nbeam_width = 48\n"
+        val io = Io(mapOf("tiger" to (eff to def), "mohu_zrm" to (eff to def), "english" to (eff to def)))
+        val changed = SchemesReset.resetAll(listOf("tiger", "mohu_zrm", "english"), io) { }
+        assertEquals(0, changed)
+        assertEquals(emptyMap<String, List<String>>(), io.resets)
+    }
 }

@@ -907,7 +907,7 @@ fn test_tiger_schema_settings_config_get_and_lightweight_reload() {
     // Tiger schema reports `engine_type = "tiger"` and non-empty Tiger settings.
     let info = core.schema_settings("tiger".to_string()).unwrap();
     assert_eq!(info.engine_type, "tiger");
-    assert_eq!(info.items.len(), 5);
+    assert_eq!(info.items.len(), 6);
 
     // `debug.log_level` roundtrips via `config_set` + `config_get` + `ReloadConfig`.
     assert_eq!(
@@ -931,4 +931,206 @@ fn test_tiger_schema_settings_config_get_and_lightweight_reload() {
         Some("debug")
     );
     assert!(ws.user_dir.join("mobile_engine_prefs.json").is_file());
+}
+
+#[test]
+fn test_mohu_zrm_schema_switch_persistence_tooltip_and_scoped_user_words() {
+    let data_dir = real_repo_data_dir();
+    assert!(data_dir.join("mohu_zrm.dict.yaml").is_file());
+    let ws = TempWorkspace::new("mohu_zrm");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Both schemas + English are advertised with distinct icons.
+    let schemas = core.schemas();
+    assert_eq!(schemas.len(), 3);
+    assert_eq!(schemas[0].id, "tiger");
+    assert!(schemas[0].active);
+    assert_eq!(schemas[1].id, "mohu_zrm");
+    assert_eq!(schemas[1].icon_label, "魔");
+    assert!(!schemas[1].active);
+    assert_eq!(schemas[2].id, "english");
+    let installed = core.installed_schemas();
+    assert_eq!(
+        installed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        vec!["tiger", "mohu_zrm", "english"]
+    );
+
+    // 2. Switch to MohuZrm (index 1) -> status badge turns "魔", decodes ZRM double-pinyin.
+    core.run_command(EngineCommand::SelectSchema { index: 1 });
+    let st_mohu = listener.last_status().expect("status after SelectSchema(1)");
+    assert!(st_mohu.chinese_mode && !st_mohu.latin_input && st_mohu.icon_label == "魔");
+    assert_eq!(
+        core.config_get("tiger.input_scheme".to_string()).as_deref(),
+        Some("mohu_zrm")
+    );
+
+    let _ = type_touch(&core, "ni");
+    let cands = core.candidates(0, 10);
+    assert_eq!(cands.items[0], "你");
+    let tooltip = core.candidate_tooltip(0);
+    assert!(
+        tooltip.iter().any(|s| s.title.as_deref() == Some("魔虎编码")),
+        "expected MohuZrm tooltip title, got {tooltip:?}"
+    );
+    let commit = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(committed_text(&commit), "你");
+
+    // 3. MohuZrm schema settings, packs, dict stats, and scheme-scoped user words.
+    let mohu_settings = core.schema_settings("mohu_zrm".to_string()).unwrap();
+    assert_eq!(mohu_settings.engine_type, "tiger");
+    assert_eq!(mohu_settings.items.len(), 6);
+    assert!(!core.schema_dicts("mohu_zrm".to_string()).is_empty());
+    let stats_json = core.dict_stats("mohu_zrm".to_string(), 10, false).unwrap();
+    assert!(stats_json.contains("魔虎·自然码"));
+
+    core.user_word_add("mohu_zrm".to_string(), "zz".to_string(), "魔虎测试".to_string())
+        .unwrap();
+    let mohu_words = core.user_words("mohu_zrm".to_string(), String::new(), 0, 20);
+    assert!(mohu_words.items.iter().any(|w| w.code == "zz" && w.text == "魔虎测试"));
+    let tiger_words = core.user_words("tiger".to_string(), String::new(), 0, 20);
+    assert!(
+        !tiger_words.items.iter().any(|w| w.text == "魔虎测试"),
+        "MohuZrm custom phrase must stay isolated from Tiger user_words"
+    );
+    core.user_word_remove("mohu_zrm".to_string(), "zz".to_string(), "魔虎测试".to_string())
+        .unwrap();
+
+    // 4. Switch to English (index 2) and verify latin mode, then back to MohuZrm.
+    core.run_command(EngineCommand::SelectSchema { index: 2 });
+    let st_en = listener.last_status().unwrap();
+    assert!(!st_en.chinese_mode && st_en.latin_input && st_en.icon_label == "英");
+    core.run_command(EngineCommand::SelectSchema { index: 1 });
+    assert_eq!(listener.last_status().unwrap().icon_label, "魔");
+    drop(core);
+
+    // 5. Persisted `mohu_zrm` survives cold restart even when RustSession passes default `"tiger"`.
+    let listener2 = MockListener::new();
+    let core2 = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener2.clone(),
+    );
+    assert_eq!(listener2.last_status().unwrap().icon_label, "魔");
+    assert_eq!(
+        core2.config_get("tiger.input_scheme".to_string()).as_deref(),
+        Some("mohu_zrm")
+    );
+
+    // 6. Switch back to Tiger via SelectSchema(0) -> badge returns "虎" and `jx` -> `你`.
+    core2.run_command(EngineCommand::SelectSchema { index: 0 });
+    assert_eq!(listener2.last_status().unwrap().icon_label, "虎");
+    let _ = type_touch(&core2, "jx");
+    assert_eq!(core2.candidates(0, 5).items[0], "你");
+}
+
+#[test]
+fn test_mohu_zrm_user_word_remove_phrase_remove_clear_isolation_and_real_dict_stats() {
+    let ws = TempWorkspace::new("mohu_isolation");
+    // Tiger has 2 chars / 2 codes; MohuZrm has 3 chars / 4 codes so dict_stats counts differ.
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        "...\n甲\t200000\taa\n乙\t80000\taa\n".as_bytes(),
+    );
+    ws.write_data(
+        "engine/mohu_zrm.dict.yaml",
+        "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t60000\tbb\n丙\t60000\tbbcd\n".as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-5.0\t1\n");
+    ws.write_data("engine/zh_lm.tsv", "U\t甲\t-4.0\nU\t乙\t-4.5\nU\t丙\t-4.8\n".as_bytes());
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. dict_stats reports actual per-scheme char & entry counts.
+    let tiger_stats: serde_json::Value =
+        serde_json::from_str(&core.dict_stats("tiger".to_string(), 10, false).unwrap()).unwrap();
+    let mohu_stats: serde_json::Value =
+        serde_json::from_str(&core.dict_stats("mohu_zrm".to_string(), 10, false).unwrap()).unwrap();
+    assert_eq!(tiger_stats["uniqueChars"].as_u64(), Some(2));
+    assert_eq!(tiger_stats["layers"][0]["entries"].as_u64(), Some(2));
+    assert_eq!(mohu_stats["uniqueChars"].as_u64(), Some(3));
+    assert_eq!(mohu_stats["layers"][0]["entries"].as_u64(), Some(4));
+
+    // 2. Seed habits in both schemes on `aa` -> `乙`, Tiger phrase `("aa", "乙")`,
+    // MohuZrm phrase `("cc", "魔虎词")`, and global macro `("/g", "全局宏")`.
+    let _ = type_touch(&core, "aa");
+    let idx_t = core.candidates(0, 10).items.iter().position(|s| s == "乙").unwrap();
+    let _ = core.select_candidate(idx_t as u32);
+
+    core.run_command(EngineCommand::SelectSchema { index: 1 }); // MohuZrm
+    let _ = type_touch(&core, "aa");
+    let idx_m = core.candidates(0, 10).items.iter().position(|s| s == "乙").unwrap();
+    let _ = core.select_candidate(idx_m as u32);
+
+    core.user_word_add("tiger".to_string(), "aa".to_string(), "乙".to_string())
+        .unwrap();
+    core.user_word_add("mohu_zrm".to_string(), "cc".to_string(), "魔虎词".to_string())
+        .unwrap();
+    core.user_word_add("tiger".to_string(), "/g".to_string(), "全局宏".to_string())
+        .unwrap();
+
+    // 3. `user_word_remove("mohu_zrm", "aa", "乙")` must NOT delete Tiger's `("aa", "乙")`
+    // phrase AND MUST forget MohuZrm's habit on `"乙"` (leaving Tiger's habit intact).
+    core.user_word_remove("mohu_zrm".to_string(), "aa".to_string(), "乙".to_string())
+        .unwrap();
+    assert!(
+        core.phrases().iter().any(|p| p.code == "aa" && p.text == "乙"),
+        "removing MohuZrm habit must not delete Tiger custom phrase with same raw code"
+    );
+    let mohu_after_rm = core.user_words("mohu_zrm".to_string(), String::new(), 0, 50);
+    assert!(
+        !mohu_after_rm.items.iter().any(|w| w.code == "aa" && w.text == "乙"),
+        "MohuZrm habit on '乙' must be forgotten"
+    );
+
+    // 4. `user_word_remove("tiger", "cc", "魔虎词")` must NOT touch MohuZrm's phrase.
+    core.user_word_remove("tiger".to_string(), "cc".to_string(), "魔虎词".to_string())
+        .unwrap();
+    assert!(
+        core.phrases()
+            .iter()
+            .any(|p| p.code == "mohu_zrm:cc" && p.text == "魔虎词")
+    );
+
+    // 5. `phrase_remove` exact-matches raw phrase code regardless of active scheme:
+    // switch active scheme to Tiger, then remove `mohu_zrm:cc`.
+    core.run_command(EngineCommand::SelectSchema { index: 0 }); // Tiger
+    core.phrase_remove("mohu_zrm:cc".to_string(), "魔虎词".to_string())
+        .unwrap();
+    assert!(
+        !core.phrases().iter().any(|p| p.code == "mohu_zrm:cc"),
+        "phrase_remove must exact-match cross-scheme phrase regardless of active scheme"
+    );
+
+    // 6. `user_words_clear` is strictly per-scheme and preserves global `/` macros.
+    core.user_word_add("mohu_zrm".to_string(), "dd".to_string(), "魔虎保留".to_string())
+        .unwrap();
+    let cleared_m = core.user_words_clear("mohu_zrm".to_string()).unwrap();
+    assert!(cleared_m >= 1);
+    assert!(!core.phrases().iter().any(|p| p.code == "mohu_zrm:dd"));
+    assert!(core.phrases().iter().any(|p| p.code == "aa" && p.text == "乙"));
+    assert!(core.phrases().iter().any(|p| p.code == "/g" && p.text == "全局宏"));
+
+    core.user_word_add("mohu_zrm".to_string(), "ee".to_string(), "魔虎存活".to_string())
+        .unwrap();
+    let cleared_t = core.user_words_clear("tiger".to_string()).unwrap();
+    assert!(cleared_t >= 1);
+    assert!(!core.phrases().iter().any(|p| p.code == "aa" && p.text == "乙"));
+    assert!(core.phrases().iter().any(|p| p.code == "mohu_zrm:ee" && p.text == "魔虎存活"));
+    assert!(core.phrases().iter().any(|p| p.code == "/g" && p.text == "全局宏"));
 }

@@ -132,6 +132,10 @@ if [[ -d "$REPO_DIR/data/packs" ]]; then
   cp -R "$REPO_DIR/data/packs" "$DATA_DST/"
 fi
 
+if [[ -f "$REPO_DIR/data/mohu_zrm.dict.yaml" ]]; then
+  cp "$REPO_DIR/data/mohu_zrm.dict.yaml" "$DATA_DST/mohu_zrm.dict.yaml"
+fi
+
 # Bundle at most ONE 5-gram and ONE neural model matching priority order (avoid globbing all checkpoints)
 copy_first_model() {
   local kind="$1"

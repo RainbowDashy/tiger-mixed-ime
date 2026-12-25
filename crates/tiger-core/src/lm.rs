@@ -189,6 +189,8 @@ fn apply_oov_compound_rescue_formula(
 const COMPOUND2_MIN_W: f64 = 1.05;
 const COMPOUND2_MAX_PER_KEY: usize = 6;
 const COMPOUND2_MAX_SLOT_RANK: usize = 36;
+pub(crate) const MOHU_ZRM_COMPOUND2_MAX_PER_KEY: usize = 10;
+pub(crate) const MOHU_ZRM_COMPOUND2_MAX_SLOT_RANK: usize = 96;
 #[cfg(test)]
 const COMPOUND2_BLOCK: usize = 64;
 
@@ -203,6 +205,8 @@ pub(crate) struct Compound2Entry {
     pub cruise_only2: bool,
     pub dict_rank2: u16,
 }
+
+pub(crate) type Compound2Map = HashMap<[u8; 4], Box<[Compound2Entry]>>;
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -228,7 +232,7 @@ pub struct ZhLm {
     pub(crate) words_short: FrozenMap<[char; 5], f64, MappedWordsShort>,
     pub(crate) pair_cohesion: FrozenMap<(char, char), f32, MappedPairCsr<f32>>,
     pub(crate) max_pair_cohesion_first: FrozenMap<char, f32, MappedIdVal<f32>>,
-    compound2_index: HashMap<[u8; 4], Box<[Compound2Entry]>>,
+    compound2_index: Compound2Map,
     mapped_compound2: Option<MappedCompound2>,
     pub(crate) x_left: FrozenMap<char, f64, MappedIdVal<f64>>,
     pub(crate) x_right: FrozenMap<char, f64, MappedIdVal<f64>>,
@@ -435,35 +439,55 @@ impl ZhLm {
         self.compound2_index = self.make_compound2_index(dict);
     }
 
-    fn make_compound2_index(&self, dict: &TigerDict) -> HashMap<[u8; 4], Box<[Compound2Entry]>> {
+    pub(crate) fn make_mohu_zrm_compound2_index(&self, dict: &TigerDict) -> Compound2Map {
+        self.make_compound2_index_with_limits(dict, MOHU_ZRM_COMPOUND2_MAX_SLOT_RANK, MOHU_ZRM_COMPOUND2_MAX_PER_KEY)
+    }
+
+    fn make_compound2_index(&self, dict: &TigerDict) -> Compound2Map {
+        self.make_compound2_index_with_limits(dict, COMPOUND2_MAX_SLOT_RANK, COMPOUND2_MAX_PER_KEY)
+    }
+
+    fn make_compound2_index_with_limits(
+        &self,
+        dict: &TigerDict,
+        max_slot_rank: usize,
+        max_per_key: usize,
+    ) -> Compound2Map {
         let mut index = HashMap::new();
-        let char_2codes = dict.collect_char_2codes(COMPOUND2_MAX_SLOT_RANK);
+        let char_2codes = dict.collect_char_2codes(max_slot_rank);
         if char_2codes.is_empty() {
             return index;
         }
 
         let mut buckets: HashMap<[u8; 4], Vec<(f64, Compound2Entry)>> = HashMap::new();
-        for (&key, &w) in &self.words_short {
-            if w < COMPOUND2_MIN_W || key[0] == '\0' || key[1] == '\0' || key[2] != '\0' {
-                continue;
-            }
-            let (c1, c2) = (key[0], key[1]);
-            if !is_cjk_char(c1) || !is_cjk_char(c2) {
-                continue;
+        let mut process_pair = |c1: char, c2: char, w: f64| {
+            if w < COMPOUND2_MIN_W || !is_cjk_char(c1) || !is_cjk_char(c2) {
+                return;
             }
             let (Some(codes1), Some(codes2)) = (char_2codes.get(&c1), char_2codes.get(&c2)) else {
-                continue;
+                return;
             };
-            let priority = w + 0.25 * (self.unigram_ln_prob(c1, dict) + self.unigram_ln_prob(c2, dict));
-            for &(code1, dict_rank1, kind1, cruise_only1) in codes1 {
-                for &(code2, dict_rank2, kind2, cruise_only2) in codes2 {
+            let base_priority = w + 0.25 * (self.unigram_ln_prob(c1, dict) + self.unigram_ln_prob(c2, dict));
+            for &(code1, dict_rank1, kind1, cruise_only1, rp1) in codes1 {
+                for &(code2, dict_rank2, kind2, cruise_only2, rp2) in codes2 {
                     if dict_rank1 <= 2 && dict_rank2 <= 2 {
                         continue;
                     }
+                    let priority = base_priority + f64::from(rp1 + rp2);
                     buckets.entry([code1[0], code1[1], code2[0], code2[1]]).or_default().push((
                         priority,
                         Compound2Entry { c1, c2, kind1, cruise_only1, dict_rank1, kind2, cruise_only2, dict_rank2 },
                     ));
+                }
+            }
+        };
+
+        if let Some(ws) = self.words_short.mapped_ref() {
+            ws.for_each_words2(process_pair);
+        } else {
+            for (&key, &w) in &self.words_short {
+                if key[0] != '\0' && key[1] != '\0' && key[2] == '\0' {
+                    process_pair(key[0], key[1], w);
                 }
             }
         }
@@ -477,11 +501,11 @@ impl ZhLm {
                     .then_with(|| a.dict_rank1.cmp(&b.dict_rank1))
                     .then_with(|| a.dict_rank2.cmp(&b.dict_rank2))
             });
-            let mut kept: Vec<Compound2Entry> = Vec::with_capacity(COMPOUND2_MAX_PER_KEY);
+            let mut kept: Vec<Compound2Entry> = Vec::with_capacity(max_per_key);
             for (_, entry) in list {
                 if !kept.iter().any(|e| e.c1 == entry.c1 && e.c2 == entry.c2) {
                     kept.push(entry);
-                    if kept.len() >= COMPOUND2_MAX_PER_KEY {
+                    if kept.len() >= max_per_key {
                         break;
                     }
                 }
@@ -670,7 +694,23 @@ impl ZhLm {
     /// without materializing `Compound2Block` `OnceLock` caches when backed by mapped tables.
     #[inline]
     pub(crate) fn lookup_compound2_into(&self, key4: [u8; 4], out: &mut Vec<Compound2Entry>) {
+        self.lookup_compound2_into_with_override(key4, None, out);
+    }
+
+    #[inline]
+    pub(crate) fn lookup_compound2_into_with_override(
+        &self,
+        key4: [u8; 4],
+        override_index: Option<&Compound2Map>,
+        out: &mut Vec<Compound2Entry>,
+    ) {
         out.clear();
+        if let Some(custom) = override_index {
+            if let Some(slice) = custom.get(&key4) {
+                out.extend_from_slice(slice);
+            }
+            return;
+        }
         if let Some(mc) = &self.mapped_compound2 {
             let Some(dir_idx) = mc.dir.find(&u32::from_be_bytes(key4)) else { return; };
             let Some((_, start, len)) = mc.dir.read::<(u32, u32, u32)>(dir_idx) else { return; };

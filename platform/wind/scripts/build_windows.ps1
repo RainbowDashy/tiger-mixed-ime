@@ -335,6 +335,11 @@ if (Test-Path -LiteralPath $PacksSrc -PathType Container) {
     Copy-Item -LiteralPath $PacksSrc -Destination (Join-Path $StageDataDir "packs") -Recurse -Force
 }
 
+$MohuDictSrc = Join-Path $RepoDataDir "mohu_zrm.dict.yaml"
+if (Test-Path -LiteralPath $MohuDictSrc -PathType Leaf) {
+    Copy-Item -LiteralPath $MohuDictSrc -Destination (Join-Path $StageDataDir "mohu_zrm.dict.yaml") -Force
+}
+
 if ($ModelTier -eq "20l") {
     Copy-FirstModel -Kind "fivegram" -SourceDataDir $RepoDataDir -DestDataDir $StageDataDir -Candidates @(
         "tiger-fivegram-tgrlm06-max.bin",
