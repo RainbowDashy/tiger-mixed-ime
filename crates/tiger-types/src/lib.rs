@@ -50,6 +50,9 @@ pub struct DecodeConfig {
     /// Opt-in extra dictionary pack IDs (e.g. `["developer"]`).
     #[serde(default)]
     pub enabled_packs: Vec<String>,
+    /// Enable fixed 1-key words/chars and exact-match 3/4-key ZRM fast phrases (`fast_phrases.tsv`).
+    #[serde(default = "default_true")]
+    pub enable_fast_phrases: bool,
 }
 
 impl Default for DecodeConfig {
@@ -78,6 +81,7 @@ impl Default for DecodeConfig {
             page_size: 8,
             habit_half_life_ticks: 10_000,
             enabled_packs: Vec::new(),
+            enable_fast_phrases: true,
         }
     }
 }
@@ -99,6 +103,7 @@ pub enum SpanKind {
     PinyinLookup,
     QuickSymbol,
     CustomPhrase,
+    FastPhrase,
     IncompleteTail,
 }
 

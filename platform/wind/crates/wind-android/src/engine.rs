@@ -1796,6 +1796,15 @@ impl TigerMobileEngine {
                         options: Vec::new(),
                     },
                     SchemaSettingItem {
+                        key: "tiger.enable_fast_phrases".to_string(),
+                        group: SchemaSettingGroup::Behavior,
+                        kind: SchemaSettingKind::Bool,
+                        value: cfg.enable_fast_phrases.to_string(),
+                        default_value: def.enable_fast_phrases.to_string(),
+                        overridden: cfg.enable_fast_phrases != def.enable_fast_phrases,
+                        options: Vec::new(),
+                    },
+                    SchemaSettingItem {
                         key: "tiger.quick_symbol_auto_commit".to_string(),
                         group: SchemaSettingGroup::Behavior,
                         kind: SchemaSettingKind::Bool,
@@ -1861,6 +1870,12 @@ impl TigerMobileEngine {
                 cfg.enable_user_learning = match value {
                     Some(v) => parse_bool(v)?,
                     None => def.enable_user_learning,
+                };
+            }
+            "tiger.enable_fast_phrases" => {
+                cfg.enable_fast_phrases = match value {
+                    Some(v) => parse_bool(v)?,
+                    None => def.enable_fast_phrases,
                 };
             }
             "tiger.quick_symbol_auto_commit" => {
@@ -1944,6 +1959,9 @@ impl TigerMobileEngine {
                 "tiger.enable_user_learning" => {
                     self.config_set(&key, ConfigValue::Bool { v: def.enable_user_learning })?;
                 }
+                "tiger.enable_fast_phrases" => {
+                    self.config_set(&key, ConfigValue::Bool { v: def.enable_fast_phrases })?;
+                }
                 "tiger.quick_symbol_auto_commit" => {
                     self.config_set(&key, ConfigValue::Bool { v: def.quick_symbol_auto_commit })?;
                 }
@@ -1996,6 +2014,11 @@ impl TigerMobileEngine {
             },
             ConfigField {
                 key: "tiger.enable_user_learning".into(),
+                ty: "bool".into(),
+                options: Vec::new(),
+            },
+            ConfigField {
+                key: "tiger.enable_fast_phrases".into(),
                 ty: "bool".into(),
                 options: Vec::new(),
             },
@@ -2053,6 +2076,7 @@ impl TigerMobileEngine {
             }
             "tiger.pangu_spacing" => Some(cfg.pangu_spacing.to_string()),
             "tiger.enable_user_learning" => Some(cfg.enable_user_learning.to_string()),
+            "tiger.enable_fast_phrases" => Some(cfg.enable_fast_phrases.to_string()),
             "tiger.quick_symbol_auto_commit" => Some(cfg.quick_symbol_auto_commit.to_string()),
             "tiger.beam_width" => Some(cfg.beam_width.to_string()),
             "tiger.freeze_horizon_keys" => Some(cfg.freeze_horizon_keys.to_string()),
@@ -2077,6 +2101,9 @@ impl TigerMobileEngine {
             }
             ("tiger.enable_user_learning", ConfigValue::Bool { v }) => {
                 cfg.enable_user_learning = v;
+            }
+            ("tiger.enable_fast_phrases", ConfigValue::Bool { v }) => {
+                cfg.enable_fast_phrases = v;
             }
             ("tiger.quick_symbol_auto_commit", ConfigValue::Bool { v }) => {
                 cfg.quick_symbol_auto_commit = v;
@@ -2541,13 +2568,14 @@ fn format_candidate_comment(cand: &CandidateView) -> String {
 
 fn render_config_toml(cfg: &DecodeConfig, log_level: &str) -> String {
     format!(
-        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\nfreeze_horizon_keys = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
+        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nenable_fast_phrases = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\nfreeze_horizon_keys = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
         cfg.traditional_output,
         cfg.smart_punctuation,
         cfg.smart_punctuation,
         cfg.pangu_spacing,
         cfg.traditional_output,
         cfg.enable_user_learning,
+        cfg.enable_fast_phrases,
         cfg.quick_symbol_auto_commit,
         cfg.beam_width,
         cfg.freeze_horizon_keys,

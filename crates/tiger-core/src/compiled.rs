@@ -218,7 +218,7 @@ fn kind_byte(k: SpanKind) -> u8 {
         SpanKind::Single1 => 0, SpanKind::Primary2 => 1, SpanKind::Stem2 => 2, SpanKind::Primary3 => 3,
         SpanKind::Primary4 => 4, SpanKind::Redundant3 => 5, SpanKind::Redundant4 => 6,
         SpanKind::EngAuto => 7, SpanKind::EngCap => 9, SpanKind::EngVerbatim => 10,
-        SpanKind::PinyinLookup => 11, SpanKind::QuickSymbol => 12, SpanKind::CustomPhrase => 13, SpanKind::IncompleteTail => 14,
+        SpanKind::PinyinLookup => 11, SpanKind::QuickSymbol => 12, SpanKind::CustomPhrase => 13, SpanKind::IncompleteTail => 14, SpanKind::FastPhrase => 15,
     }
 }
 
@@ -228,7 +228,7 @@ fn read_kind(b: u8) -> Option<SpanKind> {
         0 => SpanKind::Single1, 1 => SpanKind::Primary2, 2 => SpanKind::Stem2, 3 => SpanKind::Primary3,
         4 => SpanKind::Primary4, 5 => SpanKind::Redundant3, 6 => SpanKind::Redundant4,
         7 => SpanKind::EngAuto, 9 => SpanKind::EngCap, 10 => SpanKind::EngVerbatim,
-        11 => SpanKind::PinyinLookup, 12 => SpanKind::QuickSymbol, 13 => SpanKind::CustomPhrase, 14 => SpanKind::IncompleteTail, _ => return None,
+        11 => SpanKind::PinyinLookup, 12 => SpanKind::QuickSymbol, 13 => SpanKind::CustomPhrase, 14 => SpanKind::IncompleteTail, 15 => SpanKind::FastPhrase, _ => return None,
     })
 }
 

@@ -344,7 +344,7 @@
         char_reward: 1.6, freeze_horizon_keys: 8, beam_width: 48,
         pangu_spacing: true, smart_punctuation: true, enable_user_learning: true, user_learning_scale: 1.0,
         quick_symbol_auto_commit: true, freeze_min_score_gap: 1.2, enable_post_filters: true,
-        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: []
+        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [], enable_fast_phrases: true
       };
 
       const BOOL_SWITCHES = [
@@ -352,6 +352,7 @@
         ["chkSmartPunct", "smart_punctuation", "智能中文标点 (豁免 3.14 / 12:30)"],
         ["chkUserLearning", "enable_user_learning", "习惯与退格纠偏学习"],
         ["chkQuickSymAuto", "quick_symbol_auto_commit", "空态 ;a–;z 唯一快符直出"],
+        ["chkFastPhrases", "enable_fast_phrases", "一码固顶与自然码声母快词"],
         ["chkTraditional", "traditional_output", "繁体中文输出"],
       ];
 
@@ -373,7 +374,7 @@
       const KIND_LABELS = {
         single1: "1码", primary2: "2码", primary3: "3码", primary4: "4码", redundant3: "冗余3", redundant4: "冗余4",
         stem2: "Stem2", eng_auto: "免切EN", eng_verbatim: "包裹EN", eng_cap: "大写EN",
-        pinyin_lookup: "反查", quick_symbol: "快符", custom_phrase: "短语", incomplete_tail: "尾码"
+        pinyin_lookup: "反查", quick_symbol: "快符", custom_phrase: "短语", fast_phrase: "快词", incomplete_tail: "尾码"
       };
       const normKind = (k) => String(k || "primary4").toLowerCase().replace(/_(\d)$/, "$1");
 

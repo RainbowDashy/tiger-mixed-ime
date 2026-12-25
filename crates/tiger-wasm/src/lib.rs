@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 use tiger_core::fivegram::FivegramLm;
 use tiger_core::neural::TinyTransformerLm;
-use tiger_core::{Engine, SessionPool};
+use tiger_core::{Engine, FastPhraseTable, SessionPool};
 use tiger_types::{
     map_sequence_char, BatchKeysRequest, BatchKeysResponse, ClearHabitsRequest, DecodeConfig,
     DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse, InitResponse, KeyAction,
@@ -67,6 +67,22 @@ impl TigerWasmSandbox {
             pending_refined: None,
             unrefined_stage1_displayed: false,
         })
+    }
+
+    /// Overlay custom fast-phrase TSV entries onto the built-in table (or reset to built-in default if blank).
+    pub fn mount_fast_phrases(&mut self, tsv: &str) -> Result<String, JsValue> {
+        let mut tbl = FastPhraseTable::builtin_default();
+        if !tsv.trim().is_empty() {
+            tbl.apply_overlay_tsv(tsv);
+        }
+        self.engine.set_fast_phrases(tbl);
+        self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
+        if let Some(sess) = self.pool.get_session_mut(self.session_id) {
+            let cfg = sess.config().clone();
+            let _ = sess.set_config(&self.engine, cfg);
+        }
+        self.stats_json()
     }
 
     /// Hot-mount a `TGRLM04` / `TCSKNM03` 5-gram binary and return updated `EngineStats` JSON.

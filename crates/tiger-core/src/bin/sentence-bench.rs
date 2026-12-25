@@ -494,6 +494,7 @@ fn main() {
 
     let mut cfg = DecodeConfig {
         enable_user_learning: false,
+        enable_fast_phrases: false,
         page_size: args.top_k.max(8), enabled_packs: enabled_packs.clone(), ..DecodeConfig::default()
     };
     if let Some(bw) = args.beam_width { cfg.beam_width = bw; }

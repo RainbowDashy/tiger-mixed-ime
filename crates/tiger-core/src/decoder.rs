@@ -4,6 +4,7 @@ use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{CandidateView, DecodeConfig, PreeditSegment, SpanDebug, SpanKind};
 
 use crate::dict::{DictEntry, TigerDict};
+use crate::fast_phrases::FastPhraseTable;
 use crate::fivegram::{FivegramProbCache, ResolvedFgCtx, BOS_CP};
 use crate::lexicon::{resolve_cap_surface, EnEntry, EnglishLexicon};
 use crate::lm::{is_cjk_char, seed_context_from_history, Compound2Entry, ContextToken, ResolvedZhTail, ZhLm};
@@ -404,12 +405,13 @@ pub struct DecodeOutput {
     pub telemetry: DecodeStepTelemetry,
 }
 
-/// Optional extra scoring hooks for live-context entities, cancellation, and fast preedit preview.
+/// Optional extra scoring hooks for live-context entities, cancellation, fast preedit preview, and fast phrases.
 #[derive(Default)]
 pub struct ExtraScoringContext<'a> {
     pub live_entities: Option<&'a HashMap<String, f64>>,
     pub cancel_token: Option<NeuralCancelToken<'a>>,
     pub fast_preedit: bool,
+    pub fast_phrases: Option<&'a FastPhraseTable>,
 }
 
 impl<'a> ExtraScoringContext<'a> {
@@ -459,7 +461,8 @@ impl<'a> ExtraScoringContext<'a> {
     }
 
     fn cacheable_fingerprint(&self) -> u64 {
-        fx_step(self.entities_fingerprint(), u64::from(self.fast_preedit))
+        let base = fx_step(self.entities_fingerprint(), u64::from(self.fast_preedit));
+        fx_step(base, self.fast_phrases.map_or(0, FastPhraseTable::revision))
     }
 }
 
@@ -1219,7 +1222,8 @@ fn config_fingerprint(c: &DecodeConfig) -> u64 {
         | (u64::from(c.enable_user_learning) << 2)
         | (u64::from(c.quick_symbol_auto_commit) << 3)
         | (u64::from(c.enable_post_filters) << 4)
-        | (u64::from(c.traditional_output) << 5);
+        | (u64::from(c.traditional_output) << 5)
+        | (u64::from(c.enable_fast_phrases) << 6);
     h = fx_step(h, flags);
     h = fx_step(h, u64::from(c.config_version));
     h = fx_step(h, c.page_size as u64);
@@ -2013,7 +2017,7 @@ fn decode_lattice_impl(
         },
     };
 
-    let updated_frozen: Vec<FrozenConstraint> = if extras.fast_preedit {
+    let mut updated_frozen: Vec<FrozenConstraint> = if extras.fast_preedit {
         used_frozen
     } else {
         let post_frozen = collect_unanimous_frozen(
@@ -2148,6 +2152,12 @@ fn decode_lattice_impl(
         candidates.push(CandidateView { text, score: h.score, confidence, comment, spans, consumed_keys: total_keys });
     }
     candidates.extend(partial_candidates);
+    if let Some(fp_table) = extras.fast_phrases {
+        apply_fast_phrases(
+            segments, total_keys, config, fp_table,
+            &mut candidates, &mut preedit_segments, &mut updated_frozen,
+        );
+    }
     let candidates = if config.enable_post_filters && config.traditional_output {
         crate::filter::apply_post_filters(candidates, config)
     } else {
@@ -2192,6 +2202,178 @@ fn decode_lattice_impl(
     } else {
         (0, 1, output)
     }
+}
+
+fn apply_fast_phrases(
+    segments: &[LatticeSegment],
+    total_keys: usize,
+    config: &DecodeConfig,
+    fast_phrases: &FastPhraseTable,
+    candidates: &mut Vec<CandidateView>,
+    preedit_segments: &mut Vec<PreeditSegment>,
+    updated_frozen: &mut Vec<FrozenConstraint>,
+) {
+    if !config.enable_fast_phrases || fast_phrases.is_empty() || segments.len() != 1 {
+        return;
+    }
+    let LatticeSegment::Dual { keys } = &segments[0] else {
+        return;
+    };
+    let klen = keys.len();
+    if klen != total_keys || !matches!(klen, 1 | 3 | 4) || !keys.bytes().all(|b| b.is_ascii_lowercase()) {
+        return;
+    }
+    let Some(entries) = fast_phrases.lookup(keys) else {
+        return;
+    };
+    if entries.is_empty() {
+        return;
+    }
+    // Only yield to a user CustomPhrase that covers the entire input key sequence
+    // (a 2-key prefix CustomPhrase like `ws` must not suppress an exact 3/4-key fast phrase like `wsm`).
+    if candidates.first().is_some_and(|c| {
+        c.spans.len() == 1 && c.spans[0].kind == SpanKind::CustomPhrase && c.consumed_keys == total_keys
+    }) {
+        return;
+    }
+
+    let base_score = candidates.first().map_or(0.0, |c| c.score);
+    let second_score = candidates.get(1).map(|c| c.score);
+    let comment_str = (klen >= 3).then(|| "快词".to_string());
+    let mk_cand = |text: &str, rank: usize, score: f64| CandidateView {
+        text: text.to_string(),
+        score,
+        confidence: 0.0,
+        comment: comment_str.clone(),
+        spans: vec![SpanDebug {
+            raw_code: keys.clone(),
+            surface: text.to_string(),
+            kind: SpanKind::FastPhrase,
+            dict_rank: rank,
+            is_frozen: false,
+            lm_score: score,
+            tier_delta: 0.0,
+            rank_penalty: 0.0,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            annotation: comment_str.clone(),
+            total_span_score: score,
+        }],
+        consumed_keys: total_keys,
+    };
+
+    let pin1_entries: Vec<&str> = entries.iter().filter(|e| e.pin_slot == 1).map(|e| e.text.as_str()).collect();
+    let pin2_entries: Vec<&str> = entries.iter().filter(|e| e.pin_slot >= 2).map(|e| e.text.as_str()).collect();
+    let replaced_top1 = !pin1_entries.is_empty();
+
+    let prev = std::mem::take(candidates);
+    let mut merged = Vec::with_capacity(prev.len() + entries.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(prev.len() + entries.len());
+    let mut push_unique = |cand: CandidateView| {
+        if seen.insert(cand.text.clone()) {
+            merged.push(cand);
+        }
+    };
+
+    if klen == 1 {
+        let mut primary = Vec::new();
+        let mut tails = Vec::new();
+        for c in prev {
+            let is_tail = c.spans.len() == 1 && c.spans[0].kind == SpanKind::IncompleteTail;
+            if is_tail {
+                tails.push(c);
+            } else {
+                primary.push(c);
+            }
+        }
+        if replaced_top1 {
+            // Place pin1 strictly above pin2 and pin2 strictly above `base_score`, regardless of overlay size.
+            let n1 = pin1_entries.len().max(1);
+            let n2 = pin2_entries.len().max(1);
+            let mut slot = 0usize;
+            for (idx, &text) in pin1_entries.iter().enumerate() {
+                let frac = (idx as f64) / (n1 as f64);
+                let score = base_score + 3.0 - 1.2 * frac;
+                slot += 1;
+                push_unique(mk_cand(text, slot, score));
+            }
+            for (idx, &text) in pin2_entries.iter().enumerate() {
+                let frac = (idx + 1) as f64 / (n2 + 1) as f64;
+                let score = base_score + 1.0 * (1.0 - frac);
+                slot += 1;
+                push_unique(mk_cand(text, slot, score));
+            }
+            for c in primary { push_unique(c); }
+            for c in tails { push_unique(c); }
+        } else {
+            // Keep #1 Single1 at `base_score`, place pin2 strictly between `base_score` and tail score.
+            let floor = tails.first().map_or(base_score - 6.0, |t| t.score);
+            let gap = (base_score - floor).max(0.5);
+            let n2 = pin2_entries.len().max(1);
+            for c in primary { push_unique(c); }
+            for (idx, &text) in pin2_entries.iter().enumerate() {
+                let frac = (idx + 1) as f64 / (n2 + 2) as f64;
+                let score = base_score - gap * 0.55 * frac;
+                push_unique(mk_cand(text, idx + 2, score));
+            }
+            for c in tails { push_unique(c); }
+        }
+    } else {
+        let mut prev_iter = prev.into_iter();
+        let first_prev = prev_iter.next();
+        if replaced_top1 {
+            for (idx, &text) in pin1_entries.iter().enumerate() {
+                let score = base_score + 3.0 - 0.15 * (idx as f64);
+                push_unique(mk_cand(text, idx + 1, score));
+            }
+            if let Some(first) = first_prev {
+                push_unique(first);
+            }
+            if !pin2_entries.is_empty() {
+                let gap = second_score.map_or(2.0, |s2| (base_score - s2).max(0.0));
+                let n2 = pin2_entries.len();
+                for (idx, &text) in pin2_entries.iter().enumerate() {
+                    let frac = (idx + 1) as f64 / (n2 + 1) as f64;
+                    let score = base_score - gap * frac;
+                    push_unique(mk_cand(text, idx + 2, score));
+                }
+            }
+            for c in prev_iter { push_unique(c); }
+            *preedit_segments = vec![PreeditSegment {
+                display: keys.clone(),
+                raw: keys.clone(),
+                frozen: false,
+                style: "active_zh".into(),
+                badge: None,
+            }];
+            updated_frozen.clear();
+        } else {
+            if let Some(first) = first_prev {
+                push_unique(first);
+            }
+            if !pin2_entries.is_empty() {
+                let gap = second_score.map_or(2.0, |s2| (base_score - s2).max(0.0));
+                let n2 = pin2_entries.len();
+                for (idx, &text) in pin2_entries.iter().enumerate() {
+                    let frac = (idx + 1) as f64 / (n2 + 1) as f64;
+                    let score = base_score - gap * frac;
+                    push_unique(mk_cand(text, idx + 2, score));
+                }
+            }
+            for c in prev_iter { push_unique(c); }
+        }
+    }
+
+    // Recompute normalized softmax confidences across `merged` so confidences sum to 1.0
+    // with no duplicate 100% entries after FastPhrase injection.
+    if !merged.is_empty() {
+        let max_s = merged.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
+        let sum_e: f64 = merged.iter().map(|c| (c.score - max_s).exp()).sum::<f64>().max(1e-12);
+        for c in &mut merged {
+            c.confidence = ((c.score - max_s).exp() / sum_e).clamp(0.0, 1.0);
+        }
+    }
+    *candidates = merged;
 }
 
 fn decode_standalone_pinyin(

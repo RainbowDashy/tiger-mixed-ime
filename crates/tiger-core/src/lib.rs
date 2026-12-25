@@ -3,6 +3,7 @@
 pub mod compiled;
 mod decoder;
 mod dict;
+pub mod fast_phrases;
 pub mod filter;
 pub mod fivegram;
 mod lexicon;
@@ -16,6 +17,7 @@ use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering}, Arc}}
 pub use compiled::CompiledStats;
 pub use decoder::{CandidateGateMeta, DecodeStepTelemetry, WaterfallCaseDiag, WaterfallStage};
 use dict::TigerDict;
+pub use fast_phrases::{FastPhraseEntry, FastPhraseTable};
 use fivegram::FivegramLm;
 use lexicon::EnglishLexicon;
 use lm::ZhLm;
@@ -130,7 +132,8 @@ static NEXT_ENGINE_REV: AtomicU64 = AtomicU64::new(1);
 pub struct Engine {
     pub(crate) dict: TigerDict, pub(crate) lexicon: EnglishLexicon, pub(crate) lm: ZhLm,
     pub(crate) companion: Arc<CompanionAssets>, pub(crate) store: Arc<UserStore>,
-    pub(crate) packs: PackManager, source_data_dir: Option<PathBuf>, engine_revision: u64, stats: EngineStats,
+    pub(crate) packs: PackManager, pub(crate) fast_phrases: FastPhraseTable,
+    source_data_dir: Option<PathBuf>, engine_revision: u64, stats: EngineStats,
 }
 
 impl Engine {
@@ -212,7 +215,8 @@ impl Engine {
             None => data_dir.join("user_habits.db"),
         };
         let store = Arc::new(UserStore::open(&db_path).or_else(|_| UserStore::open_in_memory())?);
-        let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir));
+        let fast_phrases = FastPhraseTable::load_from_dir(data_dir, user_dir);
+        let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir), fast_phrases);
         engine.source_data_dir = Some(data_dir.to_path_buf());
         engine.stats.fivegram_model = fivegram_model;
         engine.stats.neural_model = neural_model;
@@ -221,7 +225,7 @@ impl Engine {
 
     pub fn load_text_only_for_compile(data_dir: &Path) -> Result<Self, String> {
         let (dict, lexicon, lm) = Self::load_text_assets(data_dir)?;
-        let mut engine = Self::assemble(dict, lexicon, lm, Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty());
+        let mut engine = Self::assemble(dict, lexicon, lm, Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty(), FastPhraseTable::empty());
         engine.source_data_dir = Some(data_dir.to_path_buf());
         Ok(engine)
     }
@@ -262,18 +266,18 @@ impl Engine {
         };
         Ok(Self::assemble(
             dict, lexicon, lm, Arc::new(companion),
-            Arc::new(UserStore::open_in_memory()?), PackManager::empty(),
+            Arc::new(UserStore::open_in_memory()?), PackManager::empty(), FastPhraseTable::builtin_default(),
         ))
     }
 
     pub fn from_parts(tiger_yaml: &str, en_lexicon_tsv: &str, zh_lm_tsv: &str) -> Result<Self, String> {
         Ok(Self::assemble(
             TigerDict::from_yaml(tiger_yaml)?, EnglishLexicon::from_tsv(en_lexicon_tsv), ZhLm::from_tsv(zh_lm_tsv),
-            Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty(),
+            Arc::new(CompanionAssets::empty()), Arc::new(UserStore::open_in_memory()?), PackManager::empty(), FastPhraseTable::empty(),
         ))
     }
 
-    fn assemble(dict: TigerDict, lexicon: EnglishLexicon, mut lm: ZhLm, companion: Arc<CompanionAssets>, store: Arc<UserStore>, packs: PackManager) -> Self {
+    fn assemble(dict: TigerDict, lexicon: EnglishLexicon, mut lm: ZhLm, companion: Arc<CompanionAssets>, store: Arc<UserStore>, packs: PackManager, fast_phrases: FastPhraseTable) -> Self {
         lm.build_compound2_index(&dict);
         let stats = EngineStats {
             tiger_char_count: dict.char_count, tiger_code_entries: dict.code_entries, en_word_count: lexicon.word_count(),
@@ -283,7 +287,13 @@ impl Engine {
             fivegram_model: lm.fivegram.as_ref().map(|fg| describe_fivegram_model(fg, None)),
             neural_model: lm.neural.as_ref().map(|nn| describe_neural_model(nn, None)),
         };
-        Self { dict, lexicon, lm, companion, store, packs, source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats }
+        Self { dict, lexicon, lm, companion, store, packs, fast_phrases, source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats }
+    }
+
+    pub fn fast_phrase_count(&self) -> usize { self.fast_phrases.entry_count() }
+    pub fn set_fast_phrases(&mut self, table: FastPhraseTable) {
+        self.fast_phrases = table;
+        self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline] pub fn engine_revision(&self) -> u64 { self.engine_revision }
@@ -1584,5 +1594,165 @@ U\t蛋\t-7.5\t-0.3
             assert_eq!(real_eng.user_store_summary().personal_entity_count, 1);
             assert!(!real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
         }
+    }
+
+    #[test]
+    fn test_fast_phrases_1key_and_zrm_34key_with_toggle_and_isolation() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("fast_phrases.tsv").is_file() {
+            return;
+        }
+        let mut engine = Engine::load_from_dir_with_options(
+            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+        )
+        .expect("real data dir should load with fast_phrases.tsv");
+        engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
+        assert!(engine.fast_phrase_count() >= 2500, "count={}", engine.fast_phrase_count());
+
+        let assert_monotonic_and_normalized = |cands: &[tiger_types::CandidateView], label: &str| {
+            for pair in cands.windows(2) {
+                assert!(
+                    pair[0].score >= pair[1].score,
+                    "{label}: non-monotonic scores {} ({}) < {} ({})",
+                    pair[0].text, pair[0].score, pair[1].text, pair[1].score
+                );
+            }
+            let conf_sum: f64 = cands.iter().map(|c| c.confidence).sum();
+            assert!(conf_sum > 0.0 && conf_sum <= 1.0 + 1e-6, "{label}: conf_sum={conf_sum}");
+            let count_99 = cands.iter().filter(|c| c.confidence > 0.99).count();
+            assert!(count_99 <= 1, "{label}: duplicate ~100% confidences ({count_99})");
+        };
+
+        // 1. Weak 1-key override (`b` -> #1 如果, #2..#4 words/chars, #5 original Single1 如, #6 raw b)
+        let mut sess = Session::new(DecodeConfig::default());
+        let sb = type_str(&mut sess, &engine, "b");
+        let b_texts: Vec<&str> = sb.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(&b_texts[..6], &["如果", "希望", "如何", "好", "如", "b"]);
+        assert_eq!(sb.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        assert_eq!(sb.candidates[4].spans[0].kind, SpanKind::Single1);
+        assert_monotonic_and_normalized(&sb.candidates, "1key-b");
+
+        // Pagination at page_size=5 keeps page 1 purely Chinese and puts raw `b` on page 2.
+        let mut s_page = Session::new(DecodeConfig { page_size: 5, ..DecodeConfig::default() });
+        let sp1 = type_str(&mut s_page, &engine, "b");
+        assert_eq!(sp1.candidates.len(), 5);
+        assert_eq!(sp1.total_pages, 2);
+        let sp2 = s_page.handle_key(&engine, KeyAction::PageNext);
+        assert_eq!(sp2.candidates[0].text, "b");
+
+        // 2. Normal 1-key keeps Tiger #1 (`j` -> #1 人, #2 什么, #3 但是, #4 他们, #5 你)
+        let mut sj_sess = Session::new(DecodeConfig::default());
+        let sj = type_str(&mut sj_sess, &engine, "j");
+        let j_texts: Vec<&str> = sj.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(&j_texts[..5], &["人", "什么", "但是", "他们", "你"]);
+        assert_eq!(sj.candidates[0].spans[0].kind, SpanKind::Single1);
+        assert_eq!(sj.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+        assert_monotonic_and_normalized(&sj.candidates, "1key-j");
+
+        // 3. P0 #1: Habit-store isolation across #2 FastPhrase, #5 Single1 bypass, #2 3-key bypass, and backspace/retype!
+        // (a) Commit `j2` ("什么"), backspace twice, retype `j Space` ("人") -> ZERO habit/entity/bigram drift!
+        let committed_j2 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 });
+        assert_eq!(committed_j2.committed.as_deref(), Some("什么"));
+        sj_sess.handle_key(&engine, KeyAction::Backspace);
+        sj_sess.handle_key(&engine, KeyAction::Backspace);
+        type_str(&mut sj_sess, &engine, "j");
+        let committed_j1 = sj_sess.handle_key(&engine, KeyAction::Space);
+        assert_eq!(committed_j1.committed.as_deref(), Some("人"));
+        // (b) With non-empty CJK committed_history ("人"), type `b` and bypass `#1 如果` by picking `#5 如`!
+        type_str(&mut sj_sess, &engine, "b");
+        let committed_b5 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 5 });
+        assert_eq!(committed_b5.committed.as_deref(), Some("如"));
+        // (c) Bypass `#1 为什么` on `wsm` by picking `#2` (natural decoder #1)!
+        type_str(&mut sj_sess, &engine, "wsm");
+        let committed_wsm2 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 });
+        assert!(committed_wsm2.committed.is_some());
+        let sum = engine.user_store_summary();
+        assert_eq!(sum.habit_count, 0, "bypassing or backspacing FastPhrase must not record habits");
+        assert_eq!(sum.personal_entity_count, 0, "bypassing FastPhrase must not create personal entities");
+        assert_eq!(sum.bigram_count, 0, "bypassing FastPhrase must not record spurious bigrams");
+
+        // 4. Exact 3-key & 4-key ZRM fast phrases (`wsm`, `bvd`, `yjuu`, `bhys`, polyphone `yhk`/`diyj`/`jtil`)
+        for (code, expected) in [
+            ("wsm", "为什么"), ("bvd", "不知道"), ("yjuu", "也就是说"), ("bhys", "不好意思"),
+            ("yhk", "银行卡"), ("diyj", "调查研究"), ("jtil", "卷土重来"),
+        ] {
+            let mut s = Session::new(DecodeConfig::default());
+            let snap = type_str(&mut s, &engine, code);
+            assert_eq!(snap.candidates[0].text, expected, "code={code}");
+            assert_eq!(snap.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+            assert_eq!(snap.candidates[0].comment.as_deref(), Some("快词"));
+            assert_monotonic_and_normalized(&snap.candidates, code);
+        }
+
+        // Traditional output post-filter converts FastPhrase candidates too
+        let mut s_trad = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
+        assert_eq!(type_str(&mut s_trad, &engine, "yjuu").candidates[0].text, "也就是說");
+
+        // 5. Typing past an active 3/4-key fast phrase (`PrefixReuse`) and backspacing back
+        let mut s_prefix = Session::new(DecodeConfig { freeze_horizon_keys: 2, ..DecodeConfig::default() });
+        assert_eq!(type_str(&mut s_prefix, &engine, "wsm").candidates[0].text, "为什么");
+        let s_ext = type_str(&mut s_prefix, &engine, "ov");
+        assert_ne!(s_ext.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        s_prefix.handle_key(&engine, KeyAction::Backspace);
+        let s_back = s_prefix.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(s_back.candidates[0].text, "为什么");
+        assert_eq!(s_back.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+
+        let mut s_p4 = Session::new(DecodeConfig { freeze_horizon_keys: 2, ..DecodeConfig::default() });
+        assert_eq!(type_str(&mut s_p4, &engine, "yjuu").candidates[0].text, "也就是说");
+        let s_ext4 = type_str(&mut s_p4, &engine, "ov");
+        assert_ne!(s_ext4.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        s_p4.handle_key(&engine, KeyAction::Backspace);
+        let s_back4 = s_p4.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(s_back4.candidates[0].text, "也就是说");
+
+        // 6. Live in-place cache invalidation via `sess.set_config(&engine, ...)`
+        let mut s_toggle = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut s_toggle, &engine, "b").candidates[0].text, "如果");
+        let toggled_off = s_toggle.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..DecodeConfig::default() });
+        assert_eq!(toggled_off.candidates[0].text, "如");
+        assert_eq!(toggled_off.candidates[1].text, "b");
+        let toggled_on = s_toggle.set_config(&engine, DecodeConfig { enable_fast_phrases: true, ..DecodeConfig::default() });
+        assert_eq!(toggled_on.candidates[0].text, "如果");
+
+        // 7. P1 #4: 2-key prefix CustomPhrase (`ws`) must NOT suppress exact 3-key FastPhrase (`wsm`),
+        //    whereas an exact full-input CustomPhrase (`wsm`) DOES override FastPhrase.
+        engine
+            .upsert_custom_phrase(UpsertPhraseRequest {
+                id: None, code: "ws".into(), content: "前缀短语".into(),
+                comment: "前缀".into(), sort_order: 1, enabled: true,
+            })
+            .unwrap();
+        let mut s_pref_cp = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut s_pref_cp, &engine, "wsm").candidates[0].text, "为什么");
+
+        engine
+            .upsert_custom_phrase(UpsertPhraseRequest {
+                id: None, code: "wsm".into(), content: "我的自定义".into(),
+                comment: "自定义".into(), sort_order: 1, enabled: true,
+            })
+            .unwrap();
+        let mut s_cp = Session::new(DecodeConfig::default());
+        let cp_snap = type_str(&mut s_cp, &engine, "wsm");
+        assert_eq!(cp_snap.candidates[0].text, "我的自定义");
+        assert_eq!(cp_snap.candidates[0].spans[0].kind, SpanKind::CustomPhrase);
+
+        // 8. Data audit invariants: every 1-key entry matches TigerDict 1st-root and zero 3/4-key codes hit en_lexicon.
+        let raw_tsv = fs::read_to_string(data_dir.join("fast_phrases.tsv")).unwrap();
+        let mut one_key_counts = std::collections::HashMap::<String, usize>::new();
+        for line in raw_tsv.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') { continue; }
+            let mut p = t.split('\t');
+            let code = p.next().unwrap();
+            let text = p.next().unwrap();
+            if code.len() == 1 {
+                *one_key_counts.entry(code.to_string()).or_default() += 1;
+            } else {
+                assert!(engine.lexicon.exact(code).is_none(), "fast phrase `{code}:{text}` collides with en_lexicon");
+            }
+        }
+        assert_eq!(one_key_counts.len(), 26, "all 26 1-key slots must be populated");
+        assert!(one_key_counts.values().all(|&c| c == 4), "each 1-key slot should have 4 entries");
     }
 }

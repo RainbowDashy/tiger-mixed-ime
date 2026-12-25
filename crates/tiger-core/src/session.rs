@@ -181,7 +181,7 @@ fn run_lattice_decode(
     cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
     let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
-    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit };
+    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit, fast_phrases: Some(&engine.fast_phrases) };
     decode_lattice_with_extras(
         segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
@@ -203,7 +203,7 @@ fn run_lattice_decode_paged(
     page_index: usize,
 ) -> (usize, usize, DecodeOutput) {
     let (pack_overlay, pack_revision) = engine.packs.resolve_overlay(&config.enabled_packs, &engine.dict);
-    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit };
+    let extras = ExtraScoringContext { live_entities, cancel_token, fast_preedit, fast_phrases: Some(&engine.fast_phrases) };
     decode_lattice_with_extras_paged(
         segments, committed_history, frozen_prefix, config, &engine.dict, &engine.lexicon,
         &engine.lm, &engine.companion, &engine.store, &pack_overlay, pack_revision,
@@ -910,7 +910,7 @@ impl Session {
             self.ensure_frozen_prefix_fresh(engine);
         }
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
         if let Some(decoded) = self.refined_exact_cache.as_mut().and_then(|c| {
             c.take_exact_full(
                 segments, &self.committed_history, &self.frozen_prefix, &self.config,
@@ -991,7 +991,7 @@ impl Session {
         full_cache: Option<&IncrementalDecodeCache>,
     ) -> Option<DecodeOutput> {
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1010,7 +1010,7 @@ impl Session {
         page_index: usize, full_cache: Option<&IncrementalDecodeCache>,
     ) -> Option<(usize, usize, DecodeOutput)> {
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1193,6 +1193,9 @@ impl Session {
                     }
                     self.pending_retype = exact_idx.and_then(|idx| {
                         let tail_slice = &last_commit.spans[idx..];
+                        if tail_slice.iter().any(|s| s.kind == SpanKind::FastPhrase) {
+                            return None;
+                        }
                         let (mut tail_raw_keys, mut tail_text, mut tail_spans) = (String::new(), String::new(), Vec::with_capacity(tail_slice.len()));
                         for s in tail_slice {
                             tail_raw_keys.push_str(&normalize_raw_keys(&s.raw_code));
@@ -1703,7 +1706,25 @@ impl Session {
         let prev_pending = self.pending_retype.take();
         let Some(chosen) = candidates.get(cand_idx).filter(|c| !c.text.is_empty()) else { return String::new() };
 
-        let top1_spans = candidates.first().map_or(&[][..], |c| c.spans.as_slice());
+        let chosen_is_fast = chosen.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase);
+        let top1_is_fast = candidates
+            .first()
+            .is_some_and(|c| c.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase));
+        let (baseline_idx, baseline_cand) = if top1_is_fast {
+            match candidates
+                .iter()
+                .enumerate()
+                .find(|(_, c)| !c.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase))
+            {
+                Some((idx, c)) => (idx, Some(c)),
+                None => (0, None),
+            }
+        } else {
+            (0, candidates.first())
+        };
+        let effective_is_override = !chosen_is_fast && baseline_cand.is_some() && cand_idx > baseline_idx;
+
+        let top1_spans = baseline_cand.map_or(&[][..], |c| c.spans.as_slice());
         let (mut top1_intervals, mut t_off) = (Vec::with_capacity(top1_spans.len()), 0usize);
         for tsp in top1_spans {
             let t_len = tsp.raw_code.chars().count();
@@ -1739,8 +1760,12 @@ impl Session {
 
         let initial_prev_cjk = self.trailing_simp_cjk();
         let matched_pending = prev_pending.as_ref().filter(|p| {
-            !p.tail_raw_keys.is_empty() && new_stripped_raw == p.tail_raw_keys
-                && chosen_simplified_text != p.tail_text && initial_prev_cjk == p.left_cjk
+            !chosen_is_fast
+                && !p.tail_raw_keys.is_empty()
+                && !p.tail_spans.iter().any(|(_, _, k)| *k == SpanKind::FastPhrase)
+                && new_stripped_raw == p.tail_raw_keys
+                && chosen_simplified_text != p.tail_text
+                && initial_prev_cjk == p.left_cjk
         });
 
         let pending_intervals: Vec<(usize, usize, &str, &str, SpanKind)> = matched_pending.map_or_else(Vec::new, |p| {
@@ -1753,17 +1778,17 @@ impl Session {
             }).collect()
         });
 
-        let top1_score_gap = if cand_idx > 0 { candidates.first().map_or(0.0, |top1| (top1.score - chosen.score).max(0.0)) } else { 0.0 };
-        let override_total_jump = if cand_idx > 0 { (top1_score_gap + 0.65).clamp(1.0, 5.5) } else if matched_pending.is_some() { 2.2 } else { 0.0 };
+        let top1_score_gap = if effective_is_override { baseline_cand.map_or(0.0, |top1| (top1.score - chosen.score).max(0.0)) } else { 0.0 };
+        let override_total_jump = if effective_is_override { (top1_score_gap + 0.65).clamp(1.0, 5.5) } else if matched_pending.is_some() { 2.2 } else { 0.0 };
 
         let (mut records, mut diff_span_count, mut running_prev_cjk) = (Vec::with_capacity(chosen.spans.len()), 0usize, initial_prev_cjk);
         for (span_idx, &(raw_start, raw_end, norm_start, norm_end, sp)) in chosen_intervals.iter().enumerate() {
             if sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
                 engine.store.record_reverse_lookup(&sp.surface, &engine.companion);
             }
-            if !sp.raw_code.is_empty() && sp.kind != SpanKind::QuickSymbol {
+            if !sp.raw_code.is_empty() && !matches!(sp.kind, SpanKind::QuickSymbol | SpanKind::FastPhrase) {
                 let exact_top1 = top1_intervals.iter().find(|&&(ts, te, _)| ts == raw_start && te == raw_end).map(|&(_, _, tsp)| tsp);
-                let differs_from_top1 = cand_idx > 0 && raw_end > raw_start && match exact_top1 {
+                let differs_from_top1 = effective_is_override && raw_end > raw_start && match exact_top1 {
                     Some(tsp) => tsp.surface != sp.surface,
                     None => top1_intervals.iter().any(|&(ts, te, _)| ts < raw_end && te > raw_start),
                 };
@@ -1773,7 +1798,7 @@ impl Session {
                     None => pending_intervals.iter().any(|&(ps, pe, _, _, _)| ps < norm_end && pe > norm_start),
                 };
 
-                let beaten_top1_surface = if cand_idx > 0 {
+                let beaten_top1_surface = if effective_is_override {
                     exact_top1.filter(|tsp| tsp.raw_code == sp.raw_code && tsp.surface != sp.surface).map(|tsp| tsp.surface.clone())
                 } else if matched_pending.is_some() {
                     exact_pending.filter(|&&(_, _, prc, psurf, _)| prc == sp.raw_code && psurf != sp.surface).map(|&(_, _, _, psurf, _)| psurf.to_string())
@@ -1869,7 +1894,7 @@ impl Session {
                     }
                 };
 
-                if cand_idx > 0 {
+                if effective_is_override {
                     if let Some((div_raw, rej_text, pref_text, c_lo, c_hi)) = minimal_diverging_slice(
                         &chosen.spans, top1_spans, |sp| sp.raw_code.chars().count(), |tsp| (tsp.raw_code.chars().count(), tsp.surface.as_str()), false, self.config.pangu_spacing,
                     ) {
@@ -2004,7 +2029,7 @@ fn compute_trailing_cap_summary(parsed: &ParsedBuffer, decoded: &DecodeOutput) -
             return None;
         }
         has_tail = true;
-        if is_cjk_tiger_span_kind(sp.kind) || matches!(sp.kind, SpanKind::EngAuto | SpanKind::CustomPhrase) {
+        if is_cjk_tiger_span_kind(sp.kind) || matches!(sp.kind, SpanKind::EngAuto | SpanKind::CustomPhrase | SpanKind::FastPhrase) {
             zh_span_count += 1;
         } else {
             all_tail_complete_zh = false;
@@ -3033,7 +3058,7 @@ mod tests {
 
         let parsed = parse_atoms(&session.atoms);
         let (_, pack_rev) = engine.packs.resolve_overlay(&session.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false };
+        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases) };
 
         // 1. Verify decode_cache exact entry is preserved on out-of-range SelectCandidate.
         let oob_idx = session.config.page_size.max(1) + 4;
