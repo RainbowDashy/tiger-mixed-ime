@@ -316,19 +316,39 @@ fn test_tiger_typing_paging_full_and_partial_candidate_selection() {
     assert_eq!(committed_text(&commit), "写个");
     assert_eq!(core.candidates(0, 10).total, 0);
 
-    // Partial-prefix candidate selection: type `wfjgjpmn` ("写个代码") and select a 1-char/2-char prefix candidate.
+    // Partial-prefix candidate selection: type `wfjgjpmn` ("写个代码" on 3-gram; "写例代码" on
+    // TGRLM06-Max 5-gram) and select a 1-char/2-char prefix candidate. When a neural reranker is
+    // mounted in data/, fast_preedit skips partial candidates until Stage-2 finishes.
     let _ = type_touch(&core, "wfjgjpmn");
-    let all = core.candidates(0, 64);
-    assert_eq!(all.items[0], "写个代码");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let all = loop {
+        let seen_updates = listener.candidate_updates_count();
+        let win = core.candidates(0, 64);
+        if win.items.iter().any(|item| item == "写") || Instant::now() >= deadline {
+            break win;
+        }
+        let _ = listener.wait_for_candidate_updates(seen_updates + 1, Duration::from_millis(50));
+    };
+    let full_top1 = all.items[0].clone();
+    assert!(
+        full_top1 == "写个代码" || full_top1 == "写例代码",
+        "unexpected top-1 for wfjgjpmn: {full_top1} (items={:?})",
+        &all.items[..all.items.len().min(6)]
+    );
+    assert!(
+        all.items.iter().any(|item| item == "写个代码"),
+        "写个代码 should remain in candidate list"
+    );
+    let prefix2: String = full_top1.chars().take(2).collect();
     let partial_idx = all
         .items
         .iter()
-        .position(|item| item == "写个" || item == "写")
+        .position(|item| item == &prefix2 || item == "写")
         .expect("partial-prefix candidate should exist in window");
     let partial_res = core.select_candidate(partial_idx as u32);
     assert!(partial_res.consumed);
     let committed_prefix = committed_text(&partial_res);
-    assert!(committed_prefix == "写个" || committed_prefix == "写");
+    assert!(committed_prefix == prefix2 || committed_prefix == "写");
     // Remaining raw keys stay composing!
     assert!(
         partial_res.ops.iter().any(|op| op.kind == 1 && !op.text.is_empty()),
@@ -340,7 +360,7 @@ fn test_tiger_typing_paging_full_and_partial_candidate_selection() {
     let rest_commit = core.press(PressKey::Space, KeySource::Touch);
     assert_eq!(
         format!("{committed_prefix}{}", committed_text(&rest_commit)),
-        "写个代码"
+        full_top1
     );
 }
 

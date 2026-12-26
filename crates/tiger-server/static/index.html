@@ -561,10 +561,8 @@
       }
 
       function candNoteTag(cand) {
-        const raw = cand.comment ? String(cand.comment).trim().replace(/^[\u26A1\u{1F50D}\u{1F4CC}]+\s*/u, "") : "";
-        const delta = (cand.spans || []).reduce((acc, s) => acc + Number(s.user_delta || 0), 0);
+        const raw = cand.comment ? String(cand.comment).trim().replace(/^[\u{1F50D}\u{1F4CC}]+\s*/u, "") : "";
         if (raw) return `<span class="cand-tag${raw.includes("负反馈") || raw.includes("降权") ? " neg" : ""}">${esc(raw)}</span>`;
-        if (Math.abs(delta) >= 0.04) return delta > 0 ? `<span class="cand-tag">习惯 +${delta.toFixed(1)}</span>` : `<span class="cand-tag neg">降权 ${delta.toFixed(1)}</span>`;
         return "";
       }
 

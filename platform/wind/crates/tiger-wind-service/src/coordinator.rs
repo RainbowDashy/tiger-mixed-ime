@@ -2636,7 +2636,7 @@ impl MessageHandler for TigerCoordinator {
 }
 
 fn clean_comment(raw: &str) -> String {
-    raw.replace('⚡', "").trim().to_string()
+    raw.trim().to_string()
 }
 
 /// Build the `wind_ui::langbar_icon::IconSpec` for Windows taskbar / language-bar SHM rendering.

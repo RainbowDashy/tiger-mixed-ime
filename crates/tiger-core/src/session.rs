@@ -1344,13 +1344,25 @@ impl Session {
 
         let ps = self.config.page_size.max(1);
         let page_slot = |total: usize, page_idx: usize| page_idx.min(total.div_ceil(ps).max(1) - 1) * ps + (index - 1);
-        let pinned_s1 = (client_saw_stage1_only && !self.last_stage1_candidates.is_empty()).then(|| {
+        // For page-0 #1 (Android tap-#1 / desktop click-#1 / digit `1`), commit authoritative
+        // Stage-2 top-1 just like `Space` instead of pinning to the narrow-beam `fast_preedit`
+        // Stage-1 preview (which both degrades accuracy and records a spurious habit override
+        // whenever Stage-1 differs from Stage-2). Preserve WYSIWYG Stage-1 pinning for explicit
+        // non-top-1 selections (`page_index > 0 || index > 1`).
+        let pin_wysiwyg = client_saw_stage1_only
+            && (self.page_index > 0 || index > 1)
+            && !self.last_stage1_candidates.is_empty();
+        let pinned_s1 = pin_wysiwyg.then(|| {
             let total = self.last_stage1_candidates.len();
             (total, self.last_stage1_candidates.get(page_slot(total, self.page_index)).cloned())
         });
 
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+        let decoded = if !pin_wysiwyg && self.page_index == 0 && index == 1 {
+            self.decode_segments_for_commit(engine, &parsed.segments, live_entities, full_cache.as_deref_mut())
+        } else {
+            self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut())
+        };
         self.clear_stage1_display_cache();
 
         let commit_res: Result<(String, usize), usize> = if let Some((s1_total, s1_opt)) = pinned_s1 {

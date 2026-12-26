@@ -1467,16 +1467,68 @@ mod tests {
         assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写仅"));
         assert_eq!(host.engine().user_store_summary().habit_count, 0);
 
+        // Selecting page-0 #1 while Stage-2 is still pending must commit authoritative Stage-2
+        // top-1 ("写仅") just like Space, with zero spurious habit recording.
         host.reset_session(sid, true).unwrap();
         fast_type(&host, sid, "wfjr");
-        assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 1 }, false).unwrap().committed.as_deref(), Some("写人"));
-        assert!(host.engine().user_store_summary().habit_count > 0);
+        let c_s1_1 = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
+        assert!(!c_s1_1.neural_pending && c_s1_1.committed.as_deref() == Some("写仅"));
+        assert_eq!(host.engine().user_store_summary().habit_count, 0);
 
-        host.engine().clear_user_habits(false, false).unwrap();
+        // Deterministic A1 Join on SelectCandidate(1) and digit '1' while worker is in-flight:
+        // joins same-gen Stage-2, suppresses duplicate on_refined callback, and records zero habits.
+        let host_join = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
+        host_join.set_test_worker_delay_ms(40);
+        let cb_count = Arc::new(AtomicU64::new(0));
+        let cb_count_ref = Arc::clone(&cb_count);
+        host_join.set_refined_callback(Some(Arc::new(move |_, _| {
+            cb_count_ref.fetch_add(1, Ordering::AcqRel);
+        })));
+        let sid_join = host_join.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
+        let fast1 = fast_type(&host_join, sid_join, "wfjr");
+        assert!(fast1.neural_pending && fast1.candidates[0].text == "写人");
+        assert!(host_join.wait_until_in_flight(sid_join, Some(4), Duration::from_secs(2)));
+        let c_join1 = host_join.process_key_fast(sid_join, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
+        assert!(!c_join1.neural_pending && c_join1.committed.as_deref() == Some("写仅"));
+        assert_eq!(host_join.engine().user_store_summary().habit_count, 0);
+        let joins_after_sel1 = host_join.stats().join_hits;
+        assert!(joins_after_sel1 >= 1, "expected A1 Join hit on SelectCandidate(1), stats={:?}", host_join.stats());
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(cb_count.load(Ordering::Acquire), 0, "joined SelectCandidate(1) must suppress duplicate on_refined");
+        assert!(host_join.poll_refined(sid_join, 0).is_none());
+
+        // Digit '1' while Stage-2 is in-flight routes through Path A -> handle_select_candidate(1) -> A1 Join.
+        let sid_join2 = host_join.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
+        let fast2 = fast_type(&host_join, sid_join2, "wfjr");
+        assert!(fast2.neural_pending && fast2.candidates[0].text == "写人");
+        assert!(host_join.wait_until_in_flight(sid_join2, Some(4), Duration::from_secs(2)));
+        let c_digit1 = host_join.process_key_fast(sid_join2, KeyAction::Char { ch: '1' }, false).unwrap();
+        assert!(!c_digit1.neural_pending && c_digit1.committed.as_deref() == Some("写仅"));
+        assert_eq!(host_join.engine().user_store_summary().habit_count, 0);
+        assert!(host_join.stats().join_hits > joins_after_sel1, "expected A1 Join hit on pending digit '1'");
+
+        // Direct Session with page_index > 0 and client_saw_stage1_only == true must preserve
+        // Stage-1 WYSIWYG pinning even when index == 1 (page 2 #1 shows Stage-1 "写仅", whereas
+        // Stage-2 page 2 #1 is "写人").
+        let eng_paged = neural_flip_engine();
+        let mut sess_paged = Session::new(DecodeConfig { enable_user_learning: true, page_size: 1, ..DecodeConfig::default() });
+        for ch in ['w', 'f', 'j', 'r'] {
+            let s = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::Char { ch }, false, None, None, true, true);
+            assert!(s.neural_pending);
+        }
+        let page1_s1 = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::PageNext, false, None, None, true, true);
+        assert_eq!((page1_s1.page_index, page1_s1.candidates[0].text.as_str()), (1, "写仅"));
+        let sel_page1_1 = sess_paged.process_key_with_displayed_stage1_options(
+            &eng_paged, KeyAction::SelectCandidate { index: 1 }, false, None, None, false, true,
+        );
+        assert_eq!(sel_page1_1.committed.as_deref(), Some("写仅"));
+        assert_eq!(eng_paged.user_store_summary().habit_count, 0);
+
         host.reset_session(sid, true).unwrap();
         let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfjr").revision);
         assert_eq!((refined.candidates[0].text.as_str(), refined.candidates[1].text.as_str()), ("写仅", "写人"));
         assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写人"));
+        assert!(host.engine().user_store_summary().habit_count > 0);
     }
 
     #[test]

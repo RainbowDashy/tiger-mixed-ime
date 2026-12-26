@@ -2433,15 +2433,10 @@ fn decode_lattice_impl(
             .iter()
             .find(|sp| sp.kind == SpanKind::CustomPhrase)
             .and_then(|sp| sp.annotation.as_deref().filter(|s| !s.is_empty()));
-        let sum_user_delta: f64 = spans.iter().map(|sp| sp.user_delta).sum();
         let comment = if !py_anns.is_empty() {
             Some(format!("🔍 {}", py_anns.join(" | ")))
-        } else if let Some(ann) = custom_ann {
-            Some(ann.to_string())
-        } else if sum_user_delta >= 0.45 {
-            Some(format!("⚡习惯 {sum_user_delta:+.2}"))
         } else {
-            None
+            custom_ann.map(str::to_string)
         };
         candidates.push(CandidateView { text, score: h.score, confidence, comment, spans, consumed_keys: total_keys });
     }
@@ -8196,6 +8191,64 @@ mod tests {
                 "non-habit cruise_only_prefix char '{cc}' should be partitioned after all 64 genuine chars"
             );
         }
+    }
+
+    #[test]
+    fn test_habit_boost_omits_debug_comment_but_preserves_span_user_delta() {
+        let yaml = "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n写\t10000\twf\n人\t10000\tjr\n仅\t5000\tjr\n";
+        let dict = TigerDict::from_yaml(yaml).unwrap();
+        let lm = ZhLm::from_tsv("U\t写\t-4.0\nU\t人\t-4.0\nU\t仅\t-5.0\n");
+        let lexicon = EnglishLexicon::from_tsv("");
+        let companion = CompanionAssets::empty();
+        let store = UserStore::open_in_memory().unwrap();
+        let undo_ops = store.record_commit(
+            &[tiger_store::CommitSpanRecord {
+                prev_char: Some('写'),
+                raw_code: "jr".into(),
+                surface: "仅".into(),
+                beaten_top1_surface: Some("人".into()),
+                is_active_override: true,
+                is_modality_or_case_override: false,
+                is_standalone_single_cjk: false,
+                margin_jump_nats: Some(2.5),
+            }],
+            "写仅",
+        );
+        assert!(!undo_ops.is_empty(), "expected non-empty habit undo ops");
+        let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
+        let out = decode_lattice_with_extras(
+            &[dual("jr")], "写", &[], &cfg, &dict, &lexicon, &lm, &companion,
+            &store, PackOverlay::empty_ref(), 0, 0, &ExtraScoringContext::default(), None,
+        );
+        let jin = out.candidates.iter().find(|c| c.text == "仅").expect("仅 present");
+        let sum_user_delta: f64 = jin.spans.iter().map(|sp| sp.user_delta).sum();
+        assert!(sum_user_delta >= 0.45, "expected habit boost >= 0.45, got {sum_user_delta}");
+        assert!(
+            jin.comment.is_none(),
+            "habit-boosted candidates must not expose internal debug comment, got {:?}",
+            jin.comment
+        );
+
+        // Explicit CustomPhrase annotations must remain visible even when habits are active.
+        store
+            .upsert_phrase(tiger_types::UpsertPhraseRequest {
+                id: None,
+                code: "jr".into(),
+                content: "仅此".into(),
+                comment: "自定义备注".into(),
+                sort_order: 1,
+                enabled: true,
+                input_scheme: None,
+            })
+            .unwrap();
+        let out_custom = decode_lattice_with_extras(
+            &[dual("jr")], "写", &[], &cfg, &dict, &lexicon, &lm, &companion,
+            &store, PackOverlay::empty_ref(), 0, 0, &ExtraScoringContext::default(), None,
+        );
+        let custom = out_custom.candidates.iter().find(|c| c.text == "仅此").expect("仅此 present");
+        assert_eq!(custom.comment.as_deref(), Some("自定义备注"));
+        let jin_after = out_custom.candidates.iter().find(|c| c.text == "仅").expect("仅 present");
+        assert!(jin_after.comment.is_none());
     }
 
 }
