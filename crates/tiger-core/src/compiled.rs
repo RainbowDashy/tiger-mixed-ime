@@ -140,7 +140,7 @@ impl<A: Fixed, B: Fixed, C: Fixed> Fixed for (A, B, C) {
     fn write(&self, out: &mut Vec<u8>) { self.0.write(out); self.1.write(out); self.2.write(out); }
 }
 
-/// Per-table affine `u16` quantization parameters stored in the v4 header.
+/// Per-table affine `u16` quantization parameters stored in the v5 header.
 /// When `min == max`, `step == 0.0` and `q = 0` decodes back to `min` exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct QuantScale {

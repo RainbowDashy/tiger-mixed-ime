@@ -1,5 +1,5 @@
-<!-- Parent: ../../AGENTS.md -->
-<!-- Updated: 2026-06-29 -->
+<!-- Parent: ../../../../AGENTS.md -->
+<!-- Updated: 2026-12-28 -->
 
 # wind-theme
 

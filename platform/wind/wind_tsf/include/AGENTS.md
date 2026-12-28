@@ -12,7 +12,7 @@ Public and internal header files defining interfaces, structures, and protocols 
 | File | Description |
 |------|-------------|
 | `Globals.h` | Logging macros, COM utilities, global state (HINSTANCE, DLL ref count, GUIDs, named pipe names) |
-| `BinaryProtocol.h` | Binary protocol definitions (5KB+ of structures, enums, command IDs); shared with Go service |
+| `BinaryProtocol.h` | Binary protocol definitions (5KB+ of structures, enums, command IDs); shared with Rust `wind-ipc` / `tiger-wind-service` |
 | `TextService.h` | CTextService class (main TSF text input processor, composition management, IPC coordination) |
 | `KeyEventSink.h` | CKeyEventSink class (keyboard event capture, modifier state machine, barrier mechanism) |
 | `IPCClient.h` | CIPCClient class (named pipe client, binary protocol, circuit breaker, async reader thread) |
@@ -23,7 +23,7 @@ Public and internal header files defining interfaces, structures, and protocols 
 | `DisplayAttributeInfo.h` | CDisplayAttributeInfoInput, CDisplayAttributeProvider (composition text styling) |
 | `Register.h` | RegisterServer, UnregisterServer functions (Windows registry integration) |
 | `FileLogger.h` | CFileLogger class (运行时可配置文件日志，单例，支持 none/file/debugstring/all 四种输出模式，5MB 自动轮转，多进程安全) |
-| `HostWindow.h` | CHostWindow 类（开始菜单宿主进程代理渲染窗口，通过 CreateWindowInBand 解决 Win11 z-order 问题，使用共享内存接收 Go 侧渲染帧 + 内嵌命中矩形；`_WndProc` 仅候选 kind 路由鼠标点选/悬停/滚轮经 SendAsync 回传 Go。`Initialize(shmName, eventName, maxBufferSize, instanceId, ipcClient, kind, ownerOverride)`：`instanceId`=本连接 bridge clientID（存 `_instanceId`，渲染线程仅当帧的 `targetInstanceId==_instanceId` 才渲染否则隐藏，解决同进程多实例共用单 SHM 时"两层候选只隐一个"），`kind` 选窗口角色（候选含交互/ tooltip·状态纯显示），`ownerOverride` 让 tooltip/状态 owned 于候选 hwnd 保证 z-order 在上；`GetHwnd()` 暴露句柄供作 owner。每 kind 一实例，由 `CTextService::_pHostWindow[HOST_WINDOW_KIND_COUNT]` 持有） |
+| `HostWindow.h` | CHostWindow 类（开始菜单宿主进程代理渲染窗口，通过 CreateWindowInBand 解决 Win11 z-order 问题，使用共享内存接收 Rust 服务渲染帧 + 内嵌命中矩形；`_WndProc` 仅候选 kind 路由鼠标点选/悬停/滚轮经 SendAsync 回传服务端。`Initialize(shmName, eventName, maxBufferSize, instanceId, ipcClient, kind, ownerOverride)`：`instanceId`=本连接 bridge clientID（存 `_instanceId`，渲染线程仅当帧的 `targetInstanceId==_instanceId` 才渲染否则隐藏，解决同进程多实例共用单 SHM 时"两层候选只隐一个"），`kind` 选窗口角色（候选含交互/ tooltip·状态纯显示），`ownerOverride` 让 tooltip/状态 owned 于候选 hwnd 保证 z-order 在上；`GetHwnd()` 暴露句柄供作 owner。每 kind 一实例，由 `CTextService::_pHostWindow[HOST_WINDOW_KIND_COUNT]` 持有） |
 
 ## Architecture Overview
 
@@ -120,10 +120,12 @@ extern const GUID c_guidProfile;        // Profile GUID
 extern const GUID c_guidLangBarItemButton; // Language bar item GUID
 ```
 
-**Named Pipes:**
+**Named Pipes (per-user SID-scoped, runtime evaluated in `Globals.cpp`):**
 ```cpp
-PIPE_NAME      = L"\\\\.\\pipe\\wind_input"       // Main IPC pipe
-PUSH_PIPE_NAME = L"\\\\.\\pipe\\wind_input_push"  // Async push pipe
+const wchar_t* WindPipeName();      // \\.\pipe\tiger_wind{suffix}_{SID}
+const wchar_t* WindPushPipeName();  // \\.\pipe\tiger_wind_push{suffix}_{SID}
+#define PIPE_NAME      WindPipeName()
+#define PUSH_PIPE_NAME WindPushPipeName()
 ```
 
 ## For AI Agents
@@ -134,7 +136,7 @@ When adding or modifying headers:
 
 1. **Keep headers minimal** - Move implementation to src/ files
 2. **Document all public APIs** with inline comments explaining parameters and return values
-3. **Maintain binary protocol compatibility** - Do not change struct sizes without coordination with Go service
+3. **Maintain binary protocol compatibility** - Do not change struct sizes without coordination with Rust `wind-ipc` / `tiger-wind-service`
 4. **Use pack(1)** for network-protocol structs (all IpcHeader, *Payload, *Header structs)
 5. **Define enums as enum class** (type-safe) unless binary compatibility requires plain enums
 6. **Avoid iostream** - Use WIND_LOG_* macros instead
@@ -152,7 +154,7 @@ if (CFileLogger::Instance().IsEnabled(CFileLogger::LogLevel::Debug)) {
 }
 ```
 
-To enable logging at runtime, create `%LOCALAPPDATA%\WindInput\logs\tsf_log_config`:
+To enable logging at runtime, create `%LOCALAPPDATA%\TigerMixedIME\logs\tsf_log_config`:
 ```
 mode=file
 level=debug
@@ -179,7 +181,7 @@ If modifying BinaryProtocol.h:
 2. **Add new command IDs** before existing ones (e.g., 0x0F01 for batch)
 3. **Extend payloads with new fields** only at the end (backward compatible)
 4. **Document format changes** with comments showing byte offsets
-5. **Update Go service** to recognize both old and new versions during transition
+5. **Update Rust `wind-ipc` / `wind-bridge` / `tiger-wind-service`** to recognize both old and new versions during transition
 
 ### Common Patterns
 

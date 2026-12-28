@@ -11,33 +11,32 @@ Resource files for the TSF DLL, including icon and version information template.
 
 | File | Description |
 |------|-------------|
-| `resource.rc` | Resource script defining icon resource (index 0 = wind_input.ico) |
-| `version.rc.in` | CMake 版本资源模板；`configure_file` 将 `@APP_VERSION_*@` 占位符替换为实际版本号后输出到 build 目录的 `version.rc`，写入 DLL 的 VERSIONINFO 文件属性 |
-| `wind_input.ico` | Icon image displayed in Windows language bar and settings |
+| `resource.rc` | Resource script defining icon resource (`IDI_TEXTSERVICE` = `tiger_ime.ico`) |
+| `version.rc.in` | CMake 版本资源模板；`configure_file` 将 `@APP_VERSION_*@` 与 `@TSF_TARGET_NAME@` 占位符替换为实际值后输出到 build 目录的 `version.rc`，写入 DLL 的 VERSIONINFO 文件属性 |
+| `tiger_ime.ico` | Icon image displayed in Windows language bar and settings |
 
 ## Resource Content
 
 ### resource.rc
 
 ```rc
-// WindInput TSF Resource File
-// Icon resource for input method display in Windows settings
-
-// Icon index 0 - Main input method icon
-0 ICON "wind_input.ico"
+// Tiger Mixed IME TSF Resource File
+// Provides static icon index 0 (TEXTSERVICE_ICON_INDEX) for Windows Win+Space switcher and Settings.
+#define IDI_TEXTSERVICE 101
+IDI_TEXTSERVICE ICON "tiger_ime.ico"
 ```
 
 **Purpose:**
-- Defines a single icon resource (index 0)
+- Defines a single icon resource (`IDI_TEXTSERVICE` = `101`, index 0)
 - Icon is displayed in:
-  - Windows language bar when 清风输入法 is active
+  - Windows language bar when 虎码整句输入法 (`Tiger Mixed IME`) is active
   - Windows Settings > Time & Language > Input Method list
   - IME selector dropdown
 
 **Resource IDs:**
-- `0` - Main icon for input method
+- `IDI_TEXTSERVICE` (`101`, index `0`) - Main icon for input method
 
-### wind_input.ico
+### tiger_ime.ico
 
 **Format:** Standard Windows ICO file (multiple resolutions)
 
@@ -72,14 +71,14 @@ To add new resources to resource.rc:
 // String resources
 STRINGTABLE
 BEGIN
-    IDS_APP_NAME,           L"清风输入法"
-    IDS_APP_DESCRIPTION,    L"Windows TSF Chinese Input Method"
+    IDS_APP_NAME,           L"虎码整句输入法"
+    IDS_APP_DESCRIPTION,    L"Tiger Mixed IME Windows TSF Input Method"
 END
 
 // Dialog resource (if needed)
 IDD_ABOUT DIALOGEX 0, 0, 256, 200, WS_POPUP | WS_CAPTION
 STYLE DS_SHELLFONT
-CAPTION "About 清风输入法"
+CAPTION "About 虎码整句输入法"
 FONT 9, "MS Shell Dlg 2"
 BEGIN
     DEFPUSHBUTTON   "OK", IDOK, 100, 180, 50, 14
@@ -105,7 +104,7 @@ rc.exe /d UNICODE /d _UNICODE /fo resource.res resource.rc
 1. Build DLL: `cmake --build . --config Release`
 2. Register: `regsvr32 wind_tsf.dll`
 3. Open Windows Settings > Time & Language > Input Method
-4. Check 清风输入法 appears with correct icon
+4. Check 虎码整句输入法 (`Tiger Mixed IME`) appears with correct icon
 5. Switch to input method
 6. Verify language bar shows icon at 16x16
 7. Test at different DPI scales (150%, 200%)
@@ -119,7 +118,7 @@ dumpbin /resources wind_tsf.dll | findstr "Icon"
 ## Dependencies
 
 ### Internal
-- `resource.rc` includes `wind_input.ico` via ICON statement
+- `resource.rc` includes `tiger_ime.ico` via ICON statement
 
 ### External
 - Windows Resource Compiler (RC.exe) - part of Windows SDK

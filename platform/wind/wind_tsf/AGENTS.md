@@ -1,36 +1,38 @@
-<!-- Generated: 2026-03-13 | Updated: 2026-06-20 -->
+<!-- Updated for tiger-mixed-ime -->
 
 # wind_tsf - Windows TSF Input Method Bridge
 
-> 已并入 **WindInput** 仓库（`wind_tsf/`）。对端服务现为 **Rust 版** `wind_input`（原 Go 服务继任者）；
-> IPC 协议兼容（`include/BinaryProtocol.h` ↔ Rust `crates/wind-ipc`）。默认经 **MinGW 在 Linux 交叉编译**
-> （`Makefile` / `dev.sh tsf`），亦保留 MSVC/CMake 原生构建。迁移说明见 `../docs/redesign/tsf-migration.md`。
-> 下文历史性提到的 "Go service" 即指现在的 Rust 服务（协议未变）。
+> Adapted for **`tiger-mixed-ime`** (`platform/wind/wind_tsf/`). Communicates with the pure-safe-Rust
+> `tiger-wind-service.exe` (`platform/wind/crates/tiger-wind-service`) via owner-SID Named Pipes
+> (`\\.\pipe\tiger_wind{suffix}_{SID}` / `\\.\pipe\tiger_wind_push{suffix}_{SID}`,
+> `include/BinaryProtocol.h` ↔ `platform/wind/crates/wind-ipc`). See [`README.md`](README.md) for the
+> isolated `TigerMixedIME` runtime identity table, `build_windows.ps1` MSVC/Inno build flow, and
+> `Makefile` cross-compilation instructions.
 
 ## Purpose
 
-C++17 DLL implementing the Windows Text Services Framework (TSF) interface for the 清风输入法 (WindInput) Chinese input method. This component:
+C++17 DLL implementing the Windows Text Services Framework (TSF) interface for **虎码整句输入法
+(`tiger-mixed-ime`)**. This component:
 
-- Registers as a system-level input method with Windows TSF
-- Captures keyboard events and forwards them to the wind_input 服务（Rust）via Named Pipe IPC
+- Registers as a system-level input method with Windows TSF (`TigerMixedIME` CLSIDs)
+- Captures keyboard events and forwards them to `tiger-wind-service.exe` (Rust) via Named Pipe IPC
 - Manages composition, caret position tracking, and candidate selection
-- Provides language bar UI integration and hotkey management
+- Provides language bar UI integration (multi-DPI icons via `Local\TigerIME_IconShm_v1`) and hotkey management
 - Implements display attributes (underline) for composition text
-- Maintains state synchronization with the 服务 via binary protocol
-- Provides HostWindow 机制，在宿主进程（如开始菜单）内通过 CreateWindowInBand 创建带外层级窗口，解决 Win11 开始菜单候选框 z-order 问题
+- Maintains state synchronization with `tiger-wind-service.exe` via binary protocol
+- Provides HostWindow mechanism (`CreateWindowInBand` + `Local\TigerIME_SHM` / `Local\TigerIME_EVT`) for Win11 Start Menu / UWP / AppContainer z-order
 
-The DLL exports standard TSF COM interfaces (DllCanUnloadNow, DllGetClassObject, DllRegisterServer, DllUnregisterServer).
-两条构建路径编同一份源码：**MinGW（`Makefile`，本仓库默认）** 与 **MSVC（`CMakeLists.txt`）**。
+The DLL exports standard TSF COM interfaces (`DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, `DllUnregisterServer`).
+Two build paths compile the same source: **MSVC/CMake (`platform/wind/scripts/build_windows.ps1` / `CMakeLists.txt`, recommended on Windows)** and **clang + `cargo-xwin` (`Makefile`, cross-compilation on Linux/macOS)**.
 
-> **注意：wind_dwrite.dll 已移除。** DirectWrite 渲染改由对端服务直接调用系统 dwrite.dll，C++ 侧不再构建 wind_dwrite 目标。
-> **MinGW 兼容垫片**：mingw-w64 自带 TSF 头不完整，缺失的接口/GUID/常量由 `include/mingw_tsf_compat.h` +
-> `src/mingw_tsf_compat.cpp` 补齐（整体 `#ifdef __MINGW32__`，MSVC 构建为空）。详见迁移文档。
+> **Note: `wind_dwrite.dll` was removed.** DirectWrite rendering is invoked directly by `tiger-wind-service.exe` via system `dwrite.dll`.
+> **MinGW compatibility shims**: `include/mingw_tsf_compat.h` + `src/mingw_tsf_compat.cpp` remain guarded by `#ifdef __MINGW32__` (empty under MSVC).
 
 ## Key Files
 
 | File | Description |
 |------|-------------|
-| `Makefile` | MinGW 交叉编译（Linux→Windows，本仓库默认路径）；`DEV_VARIANT=1` 出dev 变体 |
+| `Makefile` | clang + `cargo-xwin` 交叉编译（Linux/macOS → Windows MSVC x64/x86）；`DEV_VARIANT=1` 出 dev 变体 |
 | `CMakeLists.txt` | MSVC/Windows 原生构建（C++17, UTF-8；唯一目标 wind_tsf.dll；从 res/version.rc.in 生成版本资源） |
 | `include/mingw_tsf_compat.h` / `src/mingw_tsf_compat.cpp` | MinGW TSF 兼容垫片（仅 `__MINGW32__`；补缺失接口/GUID/常量） |
 | `forwarder/` | Windows on ARM 的 ARM64X 纯转发器（CMake 自定义目标，默认关） |
@@ -48,23 +50,27 @@ The DLL exports standard TSF COM interfaces (DllCanUnloadNow, DllGetClassObject,
 
 ## Build Instructions
 
-### MinGW 交叉编译（默认，Linux→Windows）
+### MSVC / Windows 原生（推荐，配合 `build_windows.ps1`）
 
-```bash
-cd wind_tsf
-make                       # → build/wind_tsf.dll（PE32+ x64，静态链接）
-make DEV_VARIANT=1       # → build_dev/wind_tsf_dev.dll
-make VERSION=1.0.0         # 指定版本号写入资源
-# 或经仓库脚本：../scripts/dev.sh tsf [debug]
-```
+```powershell
+# 完整发布流（含 tiger-wind-service.exe、x64+x86 wind_tsf.dll、Inno Setup 与 portable ZIP）
+.\platform\wind\scripts\build_windows.ps1
 
-### MSVC/Windows 原生（可选）
-
-```bash
-cd wind_tsf && mkdir -p build && cd build
+# 仅编 TSF DLL
+cd platform\wind\wind_tsf && mkdir build && cd build
 cmake .. -G "Visual Studio 17 2022" -A x64
 cmake --build . --config Release      # → build/Release/wind_tsf.dll
 # 版本号：cmake .. -DAPP_VERSION_STR="1.0.0" -DAPP_VERSION_MAJOR=1 ...
+```
+
+### clang + `cargo-xwin` 交叉编译（Linux / macOS → Windows MSVC）
+
+```bash
+cd platform/wind/wind_tsf
+make                       # → build/wind_tsf.dll（MSVC x64）
+make x86                   # → build/wind_tsf_x86.dll（32 位宿主）
+make DEV_VARIANT=1         # → build_dev/wind_tsf_dev.dll
+make VERSION=1.0.0         # 指定版本号写入资源
 ```
 
 ### Windows on ARM：转发器 + 两份实现（未经真机验证）
@@ -101,8 +107,8 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 ## IPC Communication
 
 **Named Pipes:**
-- `\\.\pipe\wind_input` - Main command pipe (C++ -> Go, bidirectional)
-- `\\.\pipe\wind_input_push` - Async push pipe (Go -> C++, proactive state updates)
+- `\\.\pipe\tiger_wind{suffix}_{SID}` - Main command pipe (C++ -> Rust `tiger-wind-service.exe`, bidirectional; `suffix` is `""` or `"_dev"`)
+- `\\.\pipe\tiger_wind_push{suffix}_{SID}` - Async push pipe (Rust `tiger-wind-service.exe` -> C++, proactive state updates)
 
 **Binary Protocol:**
 - Header: 8 bytes (version, command, payload length)
@@ -110,7 +116,7 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 - Key types: KeyEvent, CommitRequest, CaretUpdate, FocusGained/Lost, IMEActivated/Deactivated, ToggleMode, MenuCommand, etc.
 
 **跨语言协议同步（必读）：**
-本目录的 [`include/BinaryProtocol.h`](include/BinaryProtocol.h) 与 [`src/IPCClient.cpp`](src/IPCClient.cpp) 是 Go 端 [`wind_input/internal/ipc/binary_protocol.go`](../wind_input/internal/ipc/binary_protocol.go) 与 [`binary_codec.go`](../wind_input/internal/ipc/binary_codec.go) 的 C++ 镜像。**修改命令码、Header 字段、Payload 结构、状态标志位时，必须双边同步**，否则会破坏 IPC 兼容性。Go 侧实现概览见 [`/wind_input/internal/ipc/AGENTS.md`](../wind_input/internal/ipc/AGENTS.md)。
+本目录的 [`include/BinaryProtocol.h`](include/BinaryProtocol.h) 与 [`src/IPCClient.cpp`](src/IPCClient.cpp) 是 Rust 端 [`crates/wind-ipc/src/protocol.rs`](../crates/wind-ipc/src/protocol.rs) 与 [`crates/wind-ipc/src/codec.rs`](../crates/wind-ipc/src/codec.rs) 的 C++ 镜像。**修改命令码、Header 字段、Payload 结构、状态标志位时，必须双边同步**，否则会破坏 IPC 兼容性。Rust 桥接侧实现概览见 [`crates/wind-bridge/AGENTS.md`](../crates/wind-bridge/AGENTS.md)。
 
 **Circuit Breaker:**
 - Handles service unavailability gracefully
@@ -144,7 +150,7 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 ### Input Processing (KeyEventSink)
 - `CKeyEventSink` - Keyboard event capture (ITfKeyEventSink)
 - Modifier key state machine (tracks Shift/Ctrl/Alt/Win state, replaces GetAsyncKeyState)
-- Barrier mechanism for commit requests (Space/Enter/number key coordination with Go service)
+- Barrier mechanism for commit requests (Space/Enter/number key coordination with Rust service)
 - Barrier timeout handling (500ms default)
 - Toggle key tap detection (500ms threshold)
 - Composition state tracking and reset on focus loss
@@ -153,7 +159,7 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 ### IPC Communication (IPCClient)
 - `CIPCClient` - Named pipe client with circuit breaker, async reader thread
 - Binary protocol serialization/deserialization (v1.1)
-- Async reader for receiving state pushes from Go service
+- Async reader for receiving state pushes from Rust service
 - Batch event support for performance optimization
 - Timeout handling and error recovery (100ms connect, 50-100ms read/write)
 - Circuit breaker state management (3 failure threshold, 3-second reset interval)
@@ -168,14 +174,14 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 - Screen-aware context menu positioning
 
 ### Hotkey Management (HotkeyManager)
-- `CHotkeyManager` - Hotkey whitelist from Go service
+- `CHotkeyManager` - Hotkey whitelist from Rust service
 - O(1) lookup using unordered_set
 - Classification: toggle mode, letter, number, punctuation, backspace, enter, escape, space, tab, page key, cursor key, select key
 - Key normalization (left/right modifier handling)
 
 ### HostWindow（开始菜单宿主窗口代理）
 - `CHostWindow` - 在宿主进程（如 SearchHost.exe）内通过 `CreateWindowInBand`（user32.dll 非公开 API）创建与宿主同级 Band 的分层窗口
-- Go 服务通过共享内存传递渲染帧（像素数据），HostWindow 的渲染线程读取 SharedRenderHeader 并 BitBlt 到分层窗口
+- Rust 服务通过共享内存传递渲染帧（像素数据），HostWindow 的渲染线程读取 SharedRenderHeader 并 BitBlt 到分层窗口
 - `_ResolveAPIs()` - 动态解析 CreateWindowInBand 和 GetWindowBand 函数指针
 - `_GetHostBand()` - 获取宿主进程前台窗口的 Band 等级
 - `_CreateBandWindow()` - 在宿主进程的 Band 等级创建无边框分层窗口
@@ -185,10 +191,10 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 ### File Logging (FileLogger)
 - `CFileLogger` - 运行时可配置的文件日志单例（`FileLogger.h` / `FileLogger.cpp`）
 - 四种输出模式：`none`（默认，零开销）/ `file` / `debugstring` / `all`
-- 日志文件：`%LOCALAPPDATA%\WindInput\logs\tsf_log\wind_tsf.<宿主名>.<pid>.log`——
+- 日志文件：`%LOCALAPPDATA%\TigerMixedIME\logs\tsf_log\wind_tsf.<宿主名>.<pid>.log`——
   **每进程一个**，且单独放在 `tsf_log\` 子目录里（文件数是「用过的宿主 × pid」量级，
-  与 core 的 `wind_input.log` 平铺会把主日志淹掉）
-- 配置文件：`%LOCALAPPDATA%\WindInput\logs\tsf_log_config`（mode / level / dump_hotkey 三个键）——
+  与 core 主日志平铺会把主日志淹掉）
+- 配置文件：`%LOCALAPPDATA%\TigerMixedIME\logs\tsf_log_config`（mode / level / dump_hotkey 三个键）——
   **留在 `logs\` 这一层不跟着进子目录**：它是用户手工创建的日志总开关，搬走会让存量失效
 - `dump_hotkey=1` 才启用**环形缓冲 + Ctrl+Shift+F12 导出**，**出厂关**。这个热键的拦截排在
   `OnTestKeyDown` / `OnKeyDown` 的所有闸门之前（早于 `IsKeyboardDisabled`、密码框抑制、
@@ -197,7 +203,7 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
   判据收在 `CKeyEventSink::_IsLogDumpHotkey`（吃与导出两处共用，不许各写一份）
 - ⚠ 改完 `tsf_log_config` 要**重启宿主进程**才生效：唯一的重读入口 `ReloadConfig` 就挂在
   上面那个热键上，而它默认关着。建文件时把 mode / level / dump_hotkey 一次写齐
-- dev 变体只换目录（`WindInputDev\logs\`），**文件名与配置名同正式版**——目录已隔离，
+- dev 变体只换目录（`TigerMixedIMEDev\logs\`），**文件名与配置名同正式版**——目录已隔离，
   文件名不再重复带 `_dev`
 - 多进程安全：**每进程独占自己那个文件，无需任何跨进程同步**。此前是一把
   `Local\WindInput*TSFLogMutex` 串行化所有宿主，而抢锁发生在 TSF 输入线程上
@@ -214,16 +220,20 @@ COM 激活 / regsvr32 / `LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH 或 SEARCH_
 
 ## CLSID / GUID 正式化
 
-CLSID 已替换为正式 UUID 并集中管理（Globals.h / Globals.cpp）：
-- `c_clsidTextService` = `{99C2EE30-5C57-45A2-9C63-FB54B34FD90A}`
-- `c_guidProfile`      = `{99C2EE31-5C57-45A2-9C63-FB54B34FD90A}`
+`tiger-mixed-ime` 使用独立的 `TigerMixedIME` UUID 并集中管理（`Globals.h` / `Globals.cpp`），不与上游 WindInput 冲突：
+- Release (`7469673x` 系列):
+  - `c_clsidTextService` = `{74696730-8B4E-4C1D-A5E9-3F2A81D6C400}`
+  - `c_guidProfile`      = `{74696731-8B4E-4C1D-A5E9-3F2A81D6C401}`
+- Dev (`WIND_DEV_VARIANT`, `746967Dx` 系列):
+  - `c_clsidTextService` = `{746967D0-8B4E-4C1D-A5E9-3F2A81D6C400}`
+  - `c_guidProfile`      = `{746967D1-8B4E-4C1D-A5E9-3F2A81D6C401}`
 
-安装脚本中的 InstallLayoutOrTip 调用使用同一套 GUID。
+安装脚本中的 `InstallLayoutOrTip` 调用使用同一套 GUID。
 
 ## Dependencies
 
 ### Internal
-- `BinaryProtocol.h` - Shared binary protocol definitions with Go service
+- `BinaryProtocol.h` - Shared binary protocol definitions with Rust `wind-ipc` / `tiger-wind-service`
 - `Globals.h` - Logging macros, COM utilities, global state
 
 ### External
@@ -254,7 +264,7 @@ When implementing features or fixes in wind_tsf:
 1. Update modifier state machine (_UpdateModsOnKeyDown)
 2. Check hotkey whitelist (CHotkeyManager::IsKeyDownHotkey)
 3. For special keys (Space/Enter), create commit request with barrier
-4. For normal input, send key event to Go service via CIPCClient
+4. For normal input, send key event to Rust service via CIPCClient
 5. Check service response (key consumed vs passed through)
 ```
 
@@ -273,14 +283,14 @@ When implementing features or fixes in wind_tsf:
 ```cpp
 // Full state sync (after reconnection):
 1. Call _DoFullStateSync() which sends IMEActivated
-2. Go service responds with StatusUpdate (mode, width, punct, caps lock state)
+2. Rust service responds with StatusUpdate (mode, width, punct, caps lock state)
 3. CTextService::_SyncStateFromResponse() applies status
 4. Update language bar and internal state flags
 ```
 
 **Async Reader Thread:**
 ```cpp
-// Async push from Go service (e.g., user clicked candidate):
+// Async push from Rust service (e.g., user clicked candidate):
 1. CIPCClient::StartAsyncReader() spawns async read thread
 2. Thread listens on separate push pipe
 3. Calls registered callbacks:
@@ -304,13 +314,13 @@ When implementing features or fixes in wind_tsf:
 
 **Manual Testing:**
 - Register DLL: `regsvr32 wind_tsf.dll`
-- Switch input method in Windows Settings and select 清风输入法
-- Type in Chinese: keyboard input should trigger Go service
+- Switch input method in Windows Settings and select 虎码整句输入法 (`Tiger Mixed IME`)
+- Type in Chinese: keyboard input should trigger `tiger-wind-service.exe`
 - Language bar should show mode indicator
 - Right-click language bar menu should work
 
 **Protocol Verification:**
-- Use Named Pipe Monitor to sniff binary messages between DLL and Go service
+- Use Named Pipe Monitor to sniff binary messages between DLL and `tiger-wind-service.exe`
 - Verify payload structure matches BinaryProtocol.h definitions
 
 ## Common Tasks
@@ -326,18 +336,18 @@ When implementing features or fixes in wind_tsf:
 2. Add payload struct if needed (must be packed)
 3. Implement send method in CIPCClient
 4. Implement parsing in CIPCClient::_ParseResponse()
-5. Update Go service to handle the command
+5. Update Rust `wind-ipc` / `wind-bridge` / `tiger-wind-service` to handle the command
 6. Test binary protocol compatibility
 
 ### Debugging IPC Issues
-1. Enable file logging: create `%LOCALAPPDATA%\WindInput\logs\tsf_log_config` with `mode=file` and `level=debug`
+1. Enable file logging: create `%LOCALAPPDATA%\TigerMixedIME\logs\tsf_log_config` with `mode=file` and `level=debug`
    （要用 Ctrl+Shift+F12 导出环形缓冲的话再加一行 `dump_hotkey=1`，见 File Logging 一节；
    这些键只在**宿主进程启动时**读一次）
-2. View log at `%LOCALAPPDATA%\WindInput\logs\tsf_log\wind_tsf.<host>.<pid>.log`（每个宿主进程一个文件；
-   按时间戳合并多个宿主：`sort -m -k1,2 tsf_log/wind_tsf.*.log`，格式与 `wind_input.log` 逐字对齐）
+2. View log at `%LOCALAPPDATA%\TigerMixedIME\logs\tsf_log\wind_tsf.<host>.<pid>.log`（每个宿主进程一个文件；
+   按时间戳合并多个宿主：`sort -m -k1,2 tsf_log/wind_tsf.*.log`）
 3. For real-time output: set `mode=debugstring` and use DebugView.exe
 4. Monitor Named Pipes with NamedPipeMon.exe
-5. Check Go service logs for parsing errors
+5. Check `tiger-wind-service.exe` logs for parsing errors
 6. Verify protocol version match (BinaryProtocol.h PROTOCOL_VERSION)
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->

@@ -1,11 +1,14 @@
 # wind_macos
 
-macOS IMKit `.app` 工程。与 Win 端 `wind_tsf/` DLL 对位，与跨平台 Rust 服务
-（`wind_input/`，cargo workspace）通过 Unix Domain Socket 通信。
+> Adapted for **`tiger-mixed-ime`**: communicates with `platform/wind/crates/tiger-wind-service`
+> (`tiger-core` + `wind-ui`) using isolated runtime identity (`dev.tigerime.inputmethod.TigerMixedIME`,
+> `~/Library/Application Support/TigerMixedIME`, `/TigerIME.<uid>` SHM). Build and install via
+> `platform/wind/scripts/build_macos.sh` & `install_macos.sh` (see [`README.md`](README.md)).
 
-`.app` 只是 IMKit 壳：渲染、定位、上屏决策的真身都在 Rust 服务里。对应关系见
-`scripts/mac/dev.sh` 头部注释（Win 的 `m1`=TSF DLL ↔ mac 的 `m1`=`.app`，
-Win 的 `m2`=核心 exe ↔ mac 的 `m2`=Rust 服务）。
+macOS IMKit `.app` 工程。与 Win 端 `wind_tsf/` DLL 对位，与跨平台 Rust 服务
+（`platform/wind/` cargo workspace 中的 `tiger-wind-service`）通过 Unix Domain Socket 通信。
+
+`.app` 只是 IMKit 壳：渲染、定位、上屏决策的真身都在 Rust 服务里。
 
 ## 当前阶段
 
@@ -22,9 +25,9 @@ Win 的 `m2`=核心 exe ↔ mac 的 `m2`=Rust 服务）。
 ### 与 Windows 的功能差距（待补）
 
 Rust 核心跨平台，引擎/词库/候选/词频类改动 macOS 自动受益；差距集中在**宿主层**。
-`wind-ui` 的 `UiCommand` 有 51 个变体，`manager_macos.rs` 的 Forwarder 目前接了 37 个
-（数字随 core 加变体而变，改动时顺手核一下：
-`awk '/^pub enum UiCommand/,/^}/' wind-ui-types/src/command.rs | grep -cE '^    [A-Z]'`）。
+`wind-ui-types` 的 `UiCommand` 当前有 69 个变体，`manager_macos.rs` 的 Forwarder 接入了除
+下表平台专有项以外的外部宿主命令（数字随 core 加变体而变，改动时顺手核一下：
+`awk '/^pub enum UiCommand/,/^}/' platform/wind/crates/wind-ui-types/src/command.rs | grep -cE '^    [A-Z]'`）。
 未接的：
 
 | UiCommand | 影响 | 备注 |
@@ -126,9 +129,8 @@ macOS 侧的通例是「服务进程只光栅化，窗口一律归 `.app`」—�
 
 ### 光栅浮层（悬停提示 / 状态气泡 / Toast / 自绘菜单）
 
-与 Linux Fcitx5 addon 同构（设计与分期见 `docs/design/mac-overlay-raster.md`，Linux 一侧见
-`docs/design/linux-port.md` §5b/§5c）：服务进程按主题光栅化进各层自己的 SHM 段
-（`/WindInput_SHM[Dev]` + `_TIP` / `_STS` / `_TST` / `_MN<k>`），`CMD_OVERLAY_FRAME` 只带落位规则
+与 Linux Fcitx5 addon 同构（上游设计说明见 `mac-overlay-raster.md` / `linux-port.md`）：服务进程按主题光栅化进各层自己的 SHM 段
+（`/TigerIME[Dev].<uid>` + `_DEC` / `_TIP` / `_STS` / `_TST` / `_MN<k>`），`CMD_OVERLAY_FRAME` 只带落位规则
 与自动隐藏时长；`.app` 只贴图、落位、计时、转发鼠标。主题的背景图 / 渐变 / 图层 / 软阴影 / 边框 /
 字号偏移因此与 Windows、Linux 完全一致，不再有「每加一个主题字段就要在 Swift 里再抄一遍」。
 
@@ -277,17 +279,11 @@ Program 公证——已多次实测。
 
 ## 变体共存（release/dev）
 
-`.app` 无编译期变体标记，一律从**自身 bundleID 后缀**派生变体：
+`.app` 无编译期变体标记，一律从**自身 bundleID 后缀**（或 `TIGER_WIND_DEV=1`）派生变体：
 `Bundle.main.bundleIdentifier` 末尾为 `Dev` → dev。`BridgeEndpoints.variantSuffix`
-（`""` / `"_debug"`）决定运行时目录（`…/WindInput[Dev]`、socket / SHM），与 Rust 侧
-`wind-config/src/variant.rs` 对齐；`ModeStatusController` 菜单头读 `CFBundleDisplayName`
-（release「清风输入法」/ dev「清风输入法开发版」）、`openSettings` 按变体启动对应设置应用
-（`com.wails.wind_setting[_debug]`）。
-
-变体化的完整对照表在 `scripts/mac/dev.sh` 头部注释「变体身份」一节。
-
-（`com.wails.` 前缀是历史包袱——设置程序早已是 Rust + windui，不是 Wails。改它要同步
-`scripts/mac/dev.sh` 与所有已安装机器，**不值当**。）
+（`""` / `"Dev"`）与 `pipeSuffix`（`""` / `"_dev"`）决定运行时目录（`~/Library/Application Support/TigerMixedIME[Dev]`，兜底 `/tmp/tiger_wind[_dev]-<uid>`）与 socket / `/TigerIME[Dev].<uid>` SHM，与 Rust 侧
+`wind-bridge/src/endpoint.rs` 对齐；`ModeStatusController` 菜单头读 `CFBundleDisplayName`
+（release「虎码整句输入法」/ dev「虎码整句输入法 (开发版)」）。
 
 ### 设置深链（扩展信封 `settings.open`）
 
@@ -337,14 +333,14 @@ panel 的 `show()` 里；拖动引入了反方向，两边一旦不互逆，每�
 内容刷新（翻页/继续输入）不会把它拽回光标处，`hidePanel()` 清除。对应 Windows 的 `drag_pin`
 ——那边在服务进程里，macOS 的鼠标事件不经过服务进程，只能记在 `.app`。
 
-**关键**：两变体 `.app` 可执行同名 `WindInput`，进程定位须用 `.app` 路径；
-SHM / socket / config 全部变体隔离（漏一处即冲突，如曾漏 SHM → 开机后开发版候选框不显示）。
+**关键**：两变体 `.app` 可执行同名 `TigerMixedIME`（见 `Info.plist` `CFBundleExecutable`），进程定位须用 `.app` 路径；
+SHM / socket / runtimeDir 全部变体隔离（漏一处即冲突，如曾漏 SHM → 开机后开发版候选框不显示）。
 
 ## 目录
 
 | 路径 | 角色 |
 |------|------|
-| `Package.swift` | SwiftPM 清单，4 个 target（kit / smoke / app / tests） |
+| `Package.swift` | SwiftPM 清单，5 个 target（`WindInputKit` / `WindInputSmoke` / `WindInputApp` / `WindInputDemo` / `WindInputKitTests`），4 个 product（`WindInputKit` / `wind-smoke` / `wind-input-app` / `wind-input-demo`） |
 | `Sources/WindInputKit/IPC/ProtocolTypes.swift` | 协议常量 + payload 类型 + endpoint 路径 |
 | `Sources/WindInputKit/IPC/WireGeometry.swift` | 浮窗落位的 wire ↔ Cocoa 坐标换算（双向，互逆性有 round-trip 测试兜底）|
 | `Sources/WindInputKit/IPC/BinaryCodec.swift` | 帧 encode/decode。`encodeFocusGainedFrame(inputScopeMask:)`: FocusGained 帧布局 `pid:u32(0占位) + inputScopeMask:u64`（bit31=IS_PASSWORD 标记密码框；旧版空帧=mask 0） |
@@ -364,60 +360,40 @@ SHM / socket / config 全部变体隔离（漏一处即冲突，如曾漏 SHM �
 | `Sources/WindInputApp/Resources/Info.plist` | IMK 元数据：ComponentInputModeDict / TISInputSourceID / LSUIElement（**不可**设 LSBackgroundOnly，否则候选 NSPanel 无法显示）/ InputMethodConnectionName = bundleID_Connection。**不可设 `tsInputModeDefaultStateKey`**: 会让 mode 注册即「已启用」却不落盘 AppleEnabledInputSources，导致「+ 添加输入法」列表过滤掉它、主列表又没有 → 中英文分组两头都看不见（Tahoe 实测） |
 | `Sources/WindInputApp/Resources/AppIcon.icns` | 应用图标（Finder/安装器/关于面板），plist `CFBundleIconFile=AppIcon` 引用。与菜单栏单色 `menu_icon.pdf`（`tsInputMethodIconFileKey`）互不相干 |
 | `Sources/WindInputApp/Resources/WindInput.entitlements` | App Sandbox 关闭（IMKit `.app` 与服务 UDS 共享文件路径需要） |
-| `Sources/WindInputApp/Resources/{zh-Hans,en}.lproj/InfoPlist.strings` | 本地化菜单名（"清风输入法" / "WindInput"） |
+| `Sources/WindInputApp/Resources/{zh-Hans,en}.lproj/InfoPlist.strings` | 本地化菜单名（"虎码整句输入法" / "Tiger Mixed IME"） |
 
 ## 协议同步铁律
 
 修改 cmd id 或帧布局必须三处同步：
 
-- `wind_input/crates/wind-ipc/src/protocol.rs` + `codec.rs`（**Rust SSOT**）
-- `wind_tsf/include/BinaryProtocol.h`（Win）
-- `wind_macos/Sources/WindInputKit/IPC/{ProtocolTypes,BinaryCodec}.swift`（本目录）
+- `platform/wind/crates/wind-ipc/src/protocol.rs` + `codec.rs`（**Rust SSOT**）
+- `platform/wind/wind_tsf/include/BinaryProtocol.h`（Win）
+- `platform/wind/wind_macos/Sources/WindInputKit/IPC/{ProtocolTypes,BinaryCodec}.swift`（本目录）
 
 ⚠️ **别按"名字像 Windows 的"来判断要不要接**：`CommitThenDefer`/`CommitAndHold`
-的名字来自 TSF 的「吃了再吐」机制，但产出它们的是跨平台协调器逻辑
-（码表顶码 direct_commit 在 `handle_candidate.rs`），macOS 一样会收到。
+的名字来自 TSF 的「吃了再吐」机制，但产出它们的是跨平台协调器逻辑，macOS 一样会收到。
 判断依据只看**谁产出**，不看名字。
 
-## 本地开发
+## 本地开发与构建部署
 
-需要的工具：Xcode（含 swift 5.9+）、Rust toolchain。
-
-```bash
-cd wind_macos
-swift test          # 单测
-swift build         # 编 kit / smoke / app
-
-# 另一终端：起 Rust 服务
-../scripts/mac/dev.sh m2 && ../scripts/mac/dev.sh pm2
-
-# smoke（默认监听 push 10 秒）
-swift run wind-smoke
-```
-
-期望输出：
-
-- 请求通道：`[smoke] <- recv cmd=0x0401 len=0`（Consumed）或 `cmd=0x0002 len=0`（PassThrough）
-- push 通道：至少看到 `cmd=0x0206`（StatePush）一帧
-
-## 构建 / 部署
-
-统一入口 `scripts/mac/dev.sh`（命令面对齐 Windows 的 `scripts/dev.ps1`）：
+需要的工具：Xcode（含 Swift 5.9+）、Rust toolchain。从仓库根目录执行：
 
 ```bash
-scripts/mac/dev.sh sign-setup   # 一次性：建自签证书 "WindInput Dev"
-scripts/mac/dev.sh gd           # 下载词库 + 生成 + 组装 data/ → build_mac/data
-scripts/mac/dev.sh 1            # release 全构建（service + app + 数据校验）
-scripts/mac/dev.sh p1           # 系统安装全部（service LaunchAgent + IME app + 设置 app）
-scripts/mac/dev.sh m1           # 仅构建 .app        pm1  仅安装 .app
-scripts/mac/dev.sh status       # 诊断：service pid / socket / 签名 / 进程
-scripts/mac/dev.sh logs         # 跟踪 service + IME 日志
-scripts/mac/dev.sh 8            # 生成 .pkg 安装包
-scripts/mac/dev.sh hooks        # 激活 pre-commit（提交前 cargo fmt --check）
+# Swift 单测与构建（WindInputKit / wind-input-app / wind-smoke / wind-input-demo）
+swift test --package-path platform/wind/wind_macos
+swift build --package-path platform/wind/wind_macos
+
+# Rust 服务端构建与单测
+cargo test --manifest-path platform/wind/Cargo.toml --workspace
+cargo build --manifest-path platform/wind/Cargo.toml --release -p tiger-wind-service
+
+# 组装签名版 TigerMixedIME.app（默认 10L，可选 TIGER_MACOS_MODEL_TIER=20l）
+./platform/wind/scripts/build_macos.sh
+
+# 安装 LaunchAgent + /Library/Input Methods/TigerMixedIME.app 并注册输入源
+./platform/wind/scripts/install_macos.sh
 ```
 
-`d` 前缀为 dev 变体（`d1` / `pd1` / `dm1` / `pdm1` / `d8`）。
-完整命令表与变体身份说明见 `scripts/mac/dev.sh -h`（或脚本头部注释）。
-
-**固定用自签证书签名**：macOS 26 的 IME 必须真 Authority（纯 ad-hoc 装上能切但 IMK 不拉起
-控制器 → 无法输入）；且证书签名 cdhash 稳定，重装不掉 TIS 注册，不用每次去系统设置重加。
+> 签名说明：正式分发或避免 TCC 辅助功能授权失效时优先使用带 Team ID 的 Apple 证书签名；
+> 本机 ad-hoc 签名下 `install_macos.sh` 会自动安装辅助 LaunchAgent 解决 macOS 15+
+> `imklaunchagent` 冷拉起限制。

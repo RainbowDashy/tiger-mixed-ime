@@ -1,11 +1,21 @@
 # wind_linux
 
-Linux 上的 **Fcitx5 addon**（C++17），与 Windows 的 `wind_tsf/`（TSF DLL）、macOS 的
-`wind_macos/`（IMKit `.app`）对位。它是薄壳：按键转发给 Rust 服务、把服务的上屏/预编辑写回
-Fcitx5 的 `InputContext`。引擎/词库/候选逻辑全在服务里，这里**不做任何中英判定**。
+> Adapted for **`tiger-mixed-ime`**: Fcitx5 addon `windinput` (`libwindinput.so`, display name
+> `Tiger Mixed IME` / `虎码整句输入法`) communicating with `tiger-wind-service --features linux-host`
+> (`TIGER_WIND_SERVICE`, default `/usr/lib/tiger-mixed-ime/tiger-wind-service`) over
+> `$XDG_RUNTIME_DIR/TigerMixedIME/{bridge,bridge_push}.sock` (`TIGER_WIND_RUNTIME_DIR`, fallback
+> `/tmp/tiger_wind{_dev}-<euid>`) and `/TigerIME[Dev].<euid>` SHM with acquire seqlock.
+> See [`README.md`](README.md) for current build instructions and install-path collision notes.
+> Upstream WindInput artifacts mentioned in historical test/design notes (`scripts/linux/*`,
+> `../wind-setting`, `docs/design/*.md`) are not bundled in this repository.
 
-服务以 `cargo build -p wind_service --features linux-host` 构建（在 `wind_input/` 下），
-`linux-host` 让协调器走「外部宿主 forwarder」（`wind-ui/src/manager_macos.rs`，macOS 与 Linux
+Linux 上的 **Fcitx5 addon**（C++17，新版 Fcitx5 头文件下自动升 C++20），与 Windows 的
+`wind_tsf/`（TSF DLL）、macOS 的 `wind_macos/`（IMKit `.app`）对位。它是薄壳：按键转发给
+Rust 服务、把服务的上屏/预编辑写回 Fcitx5 的 `InputContext`。引擎/词库/候选逻辑全在服务里，
+这里**不做任何中英判定**。
+
+服务以 `cargo build --manifest-path platform/wind/Cargo.toml --release -p tiger-wind-service --features linux-host`
+构建，`linux-host` 让协调器走「外部宿主 forwarder」（`wind-ui/src/manager_macos.rs`，macOS 与 Linux
 共用，文件名沿用）。
 
 ## 结构
@@ -21,9 +31,9 @@ Fcitx5 的 `InputContext`。引擎/词库/候选逻辑全在服务里，这里**
 | `include/ResponseRouter.h` + `src/core/ResponseRouter.cpp` | 响应帧 → 宿主操作。Swift `BridgeResponseRouter` 的逐条移植（待定标点 / 定格前缀 / hold 计时器 / 数字后智能标点记账） |
 | `include/Utf.h` + `src/core/Utf.cpp` | UTF-16 码元 ↔ UTF-8 字节换算（服务端光标以 UTF-16 计，Fcitx5 要字节偏移） |
 | `include/ServiceLauncher.h` + `src/core/ServiceLauncher.cpp` | 连不上服务时拉起它（节流 20 秒）。`spawnDetached`（设置程序共用）：双 fork（fcitx5 不替我们回收子进程，实测 posix_spawn 出来的服务退出后留 defunct）、新会话、清信号掩码并复位处置、stdio 接 /dev/null、关掉 3 起的 fd |
-| `include/SettingsLauncher.h` + `src/core/SettingsLauncher.cpp` | 下行扩展信封 `settings.open` 的 body 解析（JSON argv）与设置程序路径（`WIND_INPUT_SETTING` / `/usr/lib/windinput/wind_setting`）。只启动自己的设置程序，信封内容只进参数位 |
+| `include/SettingsLauncher.h` + `src/core/SettingsLauncher.cpp` | 下行扩展信封 `settings.open` 的 body 解析（JSON argv）与设置程序路径（`TIGER_WIND_SERVICE` / `/usr/lib/tiger-mixed-ime/tiger-wind-service`）。只启动自己的服务/设置入口，信封内容只进参数位 |
 | `include/Menu.h` + `src/core/Menu.cpp` | 自绘菜单的纯逻辑：kind ↔ 级、候选窗右键的目标、空闲超时（`WIND_MENU_IDLE_TIMEOUT_MS`） |
-| `include/HostUi.h` + `src/core/HostUi.cpp` | 交给 Fcitx5 呈现的部分：模式镜像（托盘图标：服务端按主字运行时渲染的 `windinput-lbl-[dev-]<状态>-<主字十六进制，超长为 h+散列>`，没写出时退回种子 `windinput-zh/en/caps`；中英、大写锁定位与标签从服务端四种状态帧学）、addon 加载时预建用户图标目录、大写锁定的本端判定（`CapsLockTracker`）、应用内预编辑过滤掉单空格占位组合 |
+| `include/HostUi.h` + `src/core/HostUi.cpp` | 交给 Fcitx5 呈现的部分：模式镜像（托盘图标：服务端按主字运行时渲染的 `tigerime-lbl-[dev-]<状态>-<主字十六进制，超长为 h+散列>`，没写出时退回种子 `windinput-zh/en/caps`；中英、大写锁定位与标签从服务端四种状态帧学）、addon 加载时预建用户图标目录、大写锁定的本端判定（`CapsLockTracker`）、应用内预编辑过滤掉单空格占位组合 |
 | `include/OverlayInput.h` + `src/core/OverlayInput.cpp` | 光栅浮层与候选悬停的鼠标交互纯逻辑：按键 → 动作（拖动 / 菜单 / 关闭）、菜单 target、悬停门控、提示的悬停延后与离开重定、拖动落位 |
 | `include/ShmFrame.h` + `src/core/ShmFrame.cpp` | 候选帧 SHM 读端（对位 `SharedMemoryReader.swift`）、落位几何 `placePanel`（对位 `CandidatePanel.show` 的翻转/钳制）与浮层落位 `placeOverlay`、命中测试 |
 | `src/fcitx/WindEngine.{h,cpp}` | Fcitx5 引擎（`InputMethodEngineV2`）；与 `X11Panel` 是仅有的两个依赖 Fcitx5 头文件的地方 |
@@ -37,10 +47,10 @@ Fcitx5 的 `InputContext`。引擎/词库/候选逻辑全在服务里，这里**
 `src/core` 与 `include` 不依赖 Fcitx5，能单独编、单独测——这条边界别破。
 
 打包用的两个 CMake cache 选项：`WIND_SERVICE_PATH` / `WIND_SETTING_PATH`（空 = 源码内置的
-`/usr/lib/windinput/...`），打非 `/usr` 前缀的包（Nix 等）时注入 store 路径。编译定义是
+`/usr/lib/tiger-mixed-ime/tiger-wind-service`），打非 `/usr` 前缀的包（Nix 等）时注入 store 路径。编译定义是
 `PUBLIC`。`settings_launcher_test` 不跟宏逐字比（`argv[0]` 与宏同源，比宏即恒真），断的是
-「绝对路径 + 末段 `wind_setting`」；宏未定义（deb / 源码构建）时才钉住
-`/usr/lib/windinput/wind_setting` 字面量——改源码里的默认值要同步改那条断言。
+「绝对路径 + 末段 `/tiger-wind-service`」；宏未定义（deb / 源码构建）时才钉住
+`/usr/lib/tiger-mixed-ime/tiger-wind-service` 字面量——改源码里的默认值要同步改那条断言。
 
 addon 的版本写进 `share/fcitx5/addon/windinput.conf` 的 `Version=`，来源是第三个 cache 选项
 `WIND_ADDON_VERSION`（空 = 工程版本 `project(... VERSION ...)`；两条打包链都注入
@@ -49,18 +59,13 @@ addon 的版本写进 `share/fcitx5/addon/windinput.conf` 的 `Version=`，来�
 
 ## 构建 / 测试
 
-本机无 root 时先搭用户前缀 SDK（幂等，只写 `~/.local/opt/fcitx5-sdk`，不碰 `/usr`）：
+从仓库根目录执行：
 
 ```bash
-scripts/linux/bootstrap-sdk.sh                  # apt-get download + dpkg -x fcitx5 全家、Xvfb、cmake(pip)、dbus-next(pip)
-eval "$(scripts/linux/bootstrap-sdk.sh env)"    # PATH / PKG_CONFIG_PATH / CMAKE_PREFIX_PATH / LD_LIBRARY_PATH
-```
-
-```bash
-make -C wind_linux test                         # 单测：不需要 cmake / Fcitx5，g++ 直接编
-cmake -S wind_linux -B wind_linux/build/cmake -G Ninja && cmake --build wind_linux/build/cmake
-ctest --test-dir wind_linux/build/cmake         # 同一批单测经 CMake 跑
-scripts/linux/e2e.sh                            # 端到端：真服务 + 真 fcitx5 + DBus 客户端打字
+make -C platform/wind/wind_linux test           # 纯 C++17 单测：不需要 cmake / Fcitx5，g++ 直接编
+cmake -S platform/wind/wind_linux -B platform/wind/wind_linux/build -G Ninja && cmake --build platform/wind/wind_linux/build
+ctest --test-dir platform/wind/wind_linux/build --output-on-failure
+cargo build --manifest-path platform/wind/Cargo.toml --release -p tiger-wind-service --features linux-host
 ```
 
 两条单测入口**都要跑**：`make` 用 `-O1 -Werror`（与 CI 同），CMake 不带优化、不 `-Werror`——`maybe-uninitialized`
@@ -101,9 +106,7 @@ Shift 切中英 / Ctrl+Shift+E 切方案后等 `wind-status` 出现再等它自�
 `$W/fakebin/xclip`（写入记进 `$W/clipboard.log`）——为此 Xvfb 先于服务起，服务要继承 `DISPLAY`
 才会选 xclip 后端。e2e 把 `ui.status.duration` 调到 2 秒（出厂 800ms，来不及把指针挪上去）。
 
-设置程序用例：e2e 经包装脚本（`$W/svc/wind_setting`，记下 argv 再 exec 真程序，真程序默认取
-`~/.cache/wi-tgt-setting-linux/debug/wind_setting`，`WIND_E2E_SETTING` 可覆盖，缺它 e2e 直接失败）
-设 `WIND_INPUT_SETTING`，按 `Ctrl+Shift+]` 验「热键 → 信封 → 拉起 → 连上服务 → 再按一次转交首实例
+设置程序用例：e2e 经包装脚本设 `TIGER_WIND_SERVICE`，按 `Ctrl+Shift+]` 验「热键 → 信封 → 拉起 → 连上服务 → 再按一次转交首实例
 → 退出」。设置窗口按 WM_CLASS 实例名 `wind_setting` 找；映射早于首帧，截图要轮询到有内容。
 
 e2e 的坑，都踩过：
@@ -173,8 +176,8 @@ e2e 的坑，都踩过：
   不按 `event_seq` 去重，重发就是重复上屏。push 通道断开后每秒重连，收到第二次起的
   `SERVICE_READY` 即视为服务重启：换新请求连接并对当前焦点重报 FocusGained。
 - 只连本用户的服务：两条通道连上即查对端 uid（`SO_PEERCRED`），不是本用户就断开、不重试也不拉起
-  服务（报一次警告，按键透传）；无 `XDG_RUNTIME_DIR` 时的 `/tmp/wind_input{_dev}-<uid>` 兜底目录先校验
-  私有（是目录、非符号链接、本用户、无组 / 其他人权限）再连。取舍见设计文档 §4。
+  服务（报一次警告，按键透传）；无 `XDG_RUNTIME_DIR` 时的 `/tmp/tiger_wind{_dev}-<euid>` 兜底目录先校验
+  私有（是目录、非符号链接、本用户、无组 / 其他人权限）再连。
 - 服务卡死（进程在、不响应）：任何一次超时（连接 / 写 / 读）后**熔断 3 秒**，期间 connect 直接
   失败、按键透传、不再发同步请求——每次卡死至多付一次 2s 超时，而不是每键 4~6 秒（caret +
   按键 + 重试，`activate` 还有三次请求）。熔断时本端收起组字、候选窗、浮层、菜单（放开指针）并补发
@@ -185,7 +188,7 @@ e2e 的坑，都踩过：
 
 ## 候选窗（X11）
 
-与 macOS 同构：服务进程光栅化（BGRA 预乘 alpha）→ 写 POSIX SHM `/WindInput[Dev].<uid>` →
+与 macOS 同构：服务进程光栅化（BGRA 预乘 alpha）→ 写 POSIX SHM `/TigerIME[Dev].<euid>` →
 push `CMD_HOST_RENDER_FRAME`（坐标 + flags）与 `CMD_CANDIDATE_RECTS`（命中矩形，晚于帧）。
 addon 在主线程（经 EventDispatcher）按名只读打开 SHM、拷出一帧，交 `X11CandidatePanel` 呈现。
 
@@ -204,8 +207,8 @@ addon 在主线程（经 EventDispatcher）按名只读打开 SHM、拷出一帧
 - **SHM 与重启**：收到 `SERVICE_READY` 关掉旧映射（服务重启会 unlink + 重建段，旧映射成孤儿、
   候选窗卡在旧帧），下一帧按名重开。
 - **SHM 名带 uid、打开先 `fstat`**：`/dev/shm` 全系统共用，名字不带 uid 时同机第二个用户的服务
-  建不了段（`shm_unlink` EPERM、`O_EXCL` EEXIST）。macOS 名字不变（`/WindInput_SHM[Dev]`，Swift
-  写死）。addon 打开后先 `fstat`：属主不是本用户就拒绝（别人抢先建的同名段）；比一个帧头还小也
+  建不了段（`shm_unlink` EPERM、`O_EXCL` EEXIST）。Linux 与 macOS 均统一使用 `/TigerIME[Dev].<uid>`
+  （与 `endpoint.rs::shm_name` / `ProtocolTypes.swift::shmName` 对齐，连同浮层后缀总长 `<= 30` 字节满足 macOS `PSHMNAMLEN` 限制）。addon 打开后先 `fstat`：属主不是本用户就拒绝（别人抢先建的同名段）；比一个帧头还小也
   拒绝、下一帧再开——服务端 `shm_open(O_CREAT)` 与 `ftruncate` 之间段大小为 0，按 4MB 映射一读就
   SIGBUS、带走整个 fcitx5；映射取 `min(实际大小, 4MB)`，帧头里的尺寸再按映射大小校验。剩余风险：
   别的用户抢先建了我们的名字，服务端建不了段（候选窗不显示），但拿不到也伪造不了内容。
@@ -234,8 +237,8 @@ addon 在主线程（经 EventDispatcher）按名只读打开 SHM、拷出一帧
 
 **与 macOS 同构**（2026-10 起 macOS 也改成这样，见 `docs/design/mac-overlay-raster.md`）：
 本 addon 不排字，这三者与候选窗同构——服务进程按主题光栅化（`wind-ui/src/overlay_host.rs`，
-真实字形走 `text/linux`），像素写进**各层自己的** SHM 段（`/WindInput[Dev].<uid>` + `_TIP` /
-`_STS` / `_TST`，`overlayShmName`），再推 `CMD_OVERLAY_FRAME`（0x0513，68 字节基础布局，macOS 版
+真实字形走 `text/linux`），像素写进**各层自己的** SHM 段（`/TigerIME[Dev].<euid>` + `_DEC` / `_TIP` /
+`_STS` / `_TST` / `_TB` / `_SKB` / `_MN<k>`，`overlayShmName`），再推 `CMD_OVERLAY_FRAME`（0x0513，68 字节基础布局，macOS 版
 末尾多一个 f32 scale，本 addon 不读；布局见 `Codec.h` 的 `OverlayFramePayload`）。服务端代码在
 `cfg(ext_presenter)` 下，macOS `.app` 与本 addon 共用。
 
@@ -307,11 +310,8 @@ addon 在主线程（经 EventDispatcher）按名只读打开 SHM、拷出一帧
   e2e `x_conn_lost_cases`（xkill 菜单窗口的连接、等空闲超时）验 fcitx5 存活并重连。本机 SDK 的
   Fcitx5 5.1.7 上，计时器回调里销毁自身经 ASan 实测不报错（最小复现与 ASan 版 addon 跑 e2e 均无报告），
   别的 Fcitx5 版本未验——修法不依赖哪个版本恰好容忍。
-- **入口**：候选窗右键 → `menu.open`（带工作区）；主菜单另走两个
-  状态区动作（不论组字与否）（`activate` 时挂进 `StatusGroup::InputMethod`）：`windinput-settings`（「清风输入法设置」，
-  直接启动设置程序）与 `windinput-menu`（「清风输入法菜单」，`openMainMenuAtPointer`：主菜单弹在
-  指针处——X11 按 `pointerPosition()`，Wayland 走屏幕菜单、落点等指针进入底板时取），取舍见设计文档 §5c。
-- e2e 的菜单用例都经状态区「清风输入法菜单」开主菜单（`open_main_menu`，指针先挪到固定点）；菜单用例把空闲超时
+- **入口**：候选窗右键 → `menu.open`（带工作区）；主菜单另走状态区动作（不论组字与否，`activate` 时挂进 `StatusGroup::InputMethod`）：`tigerime-menu`（「虎码输入法菜单」，`openMainMenuAtPointer`：主菜单弹在指针处——X11 按 `pointerPosition()`，Wayland 走屏幕菜单、落点等指针进入底板时取）。
+- e2e 的菜单用例经状态区「虎码输入法菜单」开主菜单（`open_main_menu`，指针先挪到固定点）；菜单用例把空闲超时
   调到 5 秒以覆盖超时那条路。客户端扮演 kimpanel（持有 `org.kde.impanel`、发 `TriggerProperty`
   点状态区动作，听 `org.kde.kimpanel.inputmethod` 的 `UpdateProperty` 取当前输入法图标），故
   fcitx5 要 `--enable` 上 `kimpanel`。
@@ -384,7 +384,7 @@ forwardKey 对某类应用确实无效时才值得做，目前没有这样的证
 | 模式指示 | 托盘 / 面板图标（`subModeIcon`）按模式主字运行时渲染，同 Windows 语言栏：中文为方案标签、英文「英」、大写锁定「A」，自定义方案标签 / `[ui.labels]` 同样上图 | 见设计文档 §5d（含 Windows 状态对照表、宿主图标缓存）。e2e 经 kimpanel 验了图标名与标签随 Shift / CapsLock / 切方案 / 菜单切换、换焦点不回退，并验文件在用户图标目录、是合法 PNG；notificationitem（SNI）取的是同一个值但未单独验，真机托盘（GNOME AppIndicator、KDE、Deepin dde-dock）的实际显示与图标缓存时序未验。缺：角标（全角 / 标点）；密码框里不换「英」；首次安装时若用户图标目录此前不存在，托盘要重启 Fcitx5 后才看得见运行时图标（之前显示种子） |
 | 系统输入法配置里的「配置」按钮 | ExternalOption → 设置程序 | e2e 验了 `Controller1.GetConfig` 的描述与命令可启动；fcitx5-configtool 5.1.6+ 直接启动，22.04（5.0.x）显示一页一个按钮；真机点按钮与 Deepin 配置界面未验 |
 | 非嵌入模式的占位组合 | 不写进应用（addon 过滤） | 见设计文档 §5d |
-| 工具栏 / 软键盘 | 已接（0.127，X11 与 Wayland） | Wayland 跨屏拖动保留源 surface 抓取、无输入预览换输出，松手才重绑并报位置（勿在拖动中销毁源角色）；addon 自绘、服务端出像素，见 [linux-toolbar-softkeyboard.md](../docs/design/linux-toolbar-softkeyboard.md)；已知限制见 linux-port.md |
+| 工具栏 / 软键盘 | 已接（0.127，X11 与 Wayland） | Wayland 跨屏拖动保留源 surface 抓取、无输入预览换输出，松手才重绑并报位置（勿在拖动中销毁源角色）；addon 自绘、服务端出像素（详见上游 `linux-toolbar-softkeyboard.md` 与 `linux-port.md` 设计说明） |
 | 输入诊断 HUD | 不做 | 同 macOS；主菜单里按平台摘掉 |
 | 截图所有窗口到文件（主菜单「高级」） | 已接 | 候选窗与各浮层的像素都在服务进程，就地编码存盘（`manager_macos.rs` 的 `TakeScreenshot`，macOS 同一份）；不含菜单。此前因流程按「像素在宿主」写（`shot.panel`）而摘掉，现已不需要宿主回应 |
 | 按应用独立配置（compat） | 机制可用，真机验过（2026-10-09：两个应用分别默认中文 / 英文，切换焦点时正确切换）；**打包时不带 Windows 内置规则**（`scripts/lib/gen-compat.sh linux` 生成「字段说明 + 零规则」的 Linux 版系统层，各平台兼容策略不共用） | 服务按 `FOCUS_GAINED` 的 bundleId（= `InputContext::program()`）匹配规则，同 macOS；设置端的应用兼容性窗口保留 |

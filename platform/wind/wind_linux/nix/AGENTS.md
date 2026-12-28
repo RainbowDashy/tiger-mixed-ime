@@ -1,7 +1,10 @@
-# wind_linux/nix/ —— Linux 端的 Nix 打包
+# wind_linux/nix/ —— Linux 端的 Nix 打包（上游 WindInput 参考文件）
 
-`flake.nix` + 本目录把 Linux（Fcitx5）形态打成可复现的 Nix 包。用户视角的用法与产出见
-[docs/design/nix-packaging.md](../../docs/design/nix-packaging.md)；这里只记**改这些文件前必须知道的约定**。
+> [!NOTE]
+> 本目录下的 `.nix` 文件随 `wind_linux` 一并引入自上游 WindInput（本仓库根目录不包含 `flake.nix`、
+> `scripts/lib/` 或 `docs/design/nix-packaging.md`）。在 `tiger-mixed-ime` 中请使用
+> [`../README.md`](../README.md) 中的 CMake + `cargo build --manifest-path platform/wind/Cargo.toml --release -p tiger-wind-service --features linux-host`
+> 构建流程；以下记录保留供将来接入 Nix 打包时参考。
 
 ## 文件职责
 

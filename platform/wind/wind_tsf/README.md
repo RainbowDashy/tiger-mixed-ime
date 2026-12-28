@@ -38,9 +38,11 @@ installation:
 - Supports Windows 10/11 AppContainer / UWP / Start Menu Search (`SearchHost.exe`,
   `StartMenuExperienceHost.exe`, `TextInputHost.exe`, `LockApp.exe`) via in-band host-rendered
   frames (`Local\TigerIME_SHM*` / `Local\TigerIME_EVT*`).
-- Auto-starts `tiger-wind-service.exe` with `InstallDir` as `lpCurrentDirectory` (passing
-  `--dev` in dev builds) unless `InstallerRunning = "1"` is set in `HKLM\Software\TigerMixedIME`
-  or `stopped=1` is present in `portable_mode`.
+- Auto-starts `tiger-wind-service.exe` (which runs `tiger-core` with Tiger + Mohu ZRM dual
+  schemes, scheme-isolated fast phrases, and Windows floating toolbar hidden by default) with
+  `InstallDir` as `lpCurrentDirectory` (passing `--dev` in dev builds) unless
+  `InstallerRunning = "1"` is set in `HKLM\Software\TigerMixedIME` or `stopped=1` is present in
+  `portable_mode`.
 
 ## Building
 

@@ -1,12 +1,12 @@
-<!-- Parent: ../../AGENTS.md -->
-<!-- Updated: 2026-06-29 -->
+<!-- Parent: ../../../../AGENTS.md -->
+<!-- Updated: 2026-12-28 -->
 
 # wind-ui
 
 ## Purpose
 输入法所有浮层窗口的渲染与交互层：候选窗、常驻工具栏、级联弹出菜单、状态泡、Toast、悬停 Tooltip。
-在独立 UI 线程跑 Win32 消息泵，经 mpsc 通道接收协调器（wind-coordinator）下发的 `UiCommand`、回送鼠标 `UiEvent`。
-所有窗口走自带的 `view` 盒模型渲染到 BGRA 缓冲，再经 Layered Window 透明上屏；外观/颜色/几何全部消费 wind-theme 的 `Resolved`。
+在独立 UI 线程跑 Win32 消息泵（或外部宿主 forwarder），经 mpsc 通道接收服务端（`tiger-wind-service`）下发的 `UiCommand`、回送鼠标 `UiEvent`。
+所有窗口走自带的 `view` 盒模型渲染到 BGRA 缓冲，再经 Layered Window 透明上屏（或经 SHM 推送给 macOS `.app` / Linux Fcitx5 addon）；外观/颜色/几何全部消费 `wind-theme` 的 `Resolved`。
 
 ## Key Files
 | File | Description |
@@ -26,8 +26,8 @@
 | `src/input_diag_hud.rs` | 输入诊断 HUD：四分区文本浮窗（输入态/窗口链/TSF 实例/HostRender），可拖动、双击复制、右键菜单（复制·显示分类·停止刷新·置顶）。定位三档见 `plan_position`——**已定位时走钳制而非原样沿用**，否则内容变长会被屏幕边缘吞掉；拖动不经此路径，故当次说了算、下次更新钳回。`format_diag_lines` 与视图类型已下沉 wind-ui-types（纯测试随迁），此处再导出 |
 | `src/text/dwrite.rs` | DirectWrite 文本测量/渲染（预乘 alpha 回写 BGRA）+ 非 Windows mock（0.6×em 等宽近似） |
 | `src/text/linux/` | Linux 真字形后端（仅 `linux-host` feature）：ttf-parser + ab_glyph_rasterizer，运行期 dlopen fontconfig；无 hinting、普通文字不整形；彩色 emoji（CBDT / COLR v0·v1 / OpenType-SVG）经 `color.rs` 光栅、emoji 序列经 `emoji.rs` 切簇后用 rustybuzz 整形，限制见 `mod.rs` 模块头。默认形态（feature 关）仍是 mock |
-| `src/overlay_host.rs` | Linux 外部宿主（仅 `linux-host`）：状态气泡 / Toast / tooltip 在服务进程光栅化，各层一段 SHM + `CMD_OVERLAY_FRAME`，落位规则（首选/备选点、锚点）交 addon 按工作区定。鼠标交互（悬停保持、拖动、点击关闭、自动隐藏暂停）全在 addon；服务端只管要它判据的两件：悬停提示右键的命中（`UiCommand::TooltipMenuAt` → 按最近画的一帧回 `RequestTooltipMenu`）与「截图此窗口」（从该层 SHM 读回）。macOS 不走这里（`.app` 原生渲染，收文本帧） |
-| `src/menu_host.rs` | Linux 外部宿主（仅 `linux-host`）的自绘菜单：**复用 `popup_menu` 整套**，各级像素 → 各自 SHM + `CMD_OVERLAY_FRAME`（`EXACT`），addon 报来的指针事件经 `UiCommand::MenuPointer` 喂回 `PopupMenu::on_pointer`，工作区经 `SetWorkArea` 进 `work_area_of`。收掉可见菜单时回送 `MenuClose`（协调器有几处持 state 锁发 `HideMenu`，靠它复位 `menu_open`） |
+| `src/overlay_host.rs` | 外部宿主（macOS `.app` 与 Linux `linux-host` 共用，`cfg(ext_presenter)`）：状态气泡 / Toast / tooltip 在服务进程光栅化（macOS 走 CoreText，Linux 走 `text/linux`），各层一段 SHM + `CMD_OVERLAY_FRAME`，落位规则（首选/备选点、锚点）交宿主按工作区定。鼠标交互（悬停保持、拖动、点击关闭、自动隐藏暂停）全在宿主；服务端只管要它判据的两件：悬停提示右键的命中（`UiCommand::TooltipMenuAt` → 按最近画的一帧回 `RequestTooltipMenu`）与「截图此窗口」（从该层 SHM 读回） |
+| `src/menu_host.rs` | 外部宿主（macOS `.app` 与 Linux `linux-host` 共用，`cfg(ext_presenter)`）的自绘菜单：**复用 `popup_menu` 整套**，各级像素 → 各自 SHM + `CMD_OVERLAY_FRAME`（`EXACT`），宿主报来的指针事件经 `UiCommand::MenuPointer` 喂回 `PopupMenu::on_pointer`，工作区经 `SetWorkArea` 进 `work_area_of`。收掉可见菜单时回送 `MenuClose`（协调器有几处持 state 锁发 `HideMenu`，靠它复位 `menu_open`） |
 | `src/linux_host.rs` | Linux 外部宿主形态的系统能力（剪贴板 wl-clipboard/xclip、`xdg-open`），全走外部命令 |
 | `wind_scene::text` | 文字公共类型 + `TextBackend` trait（base_size/measure/draw/draw_runs）；四个后端在 `src/text/dwrite.rs` 一处转发实现；`script`（按脚本切字体段）也在那边 |
 | `wind_scene::theme_assets` | 把 wind-theme 的 `RvImage` ref 解析为绝对路径并转 `ViewImage`/`ViewLayer` |
@@ -42,7 +42,7 @@
 ## For AI Agents
 
 ### Working In This Directory
-- **线程模型**：`UiManager::new()` 启 `ui-manager` 线程跑 `manager::ui_thread`；协调器持 `wind_coordinator::UiSender` 下发（**不是裸 `Sender<UiCommand>`**，见下条）、`take_event_rx()`（仅一次）取 `Receiver<UiEvent>` 收鼠标事件。**所有窗口/缓存（`thread_local` 鼠标处理表、image cache）只在该 UI 线程存活**，禁止跨线程触碰窗口。
+- **线程模型**：`UiManager::new()` 启 `ui-manager` 线程跑 `manager::ui_thread`；服务端（`tiger-wind-service`）持 `UiSender` 下发（**不是裸 `Sender<UiCommand>`**，见下条）、`take_event_rx()`（仅一次）取 `Receiver<UiEvent>` 收鼠标事件。**所有窗口/缓存（`thread_local` 鼠标处理表、image cache）只在该 UI 线程存活**，禁止跨线程触碰窗口。
 - **循环是事件驱动的，不再轮询**：`ui_thread` 空闲时阻塞在 `wake::UiWaitPort::wait`（Windows 等「消息队列 ∪ 唤醒事件 ∪ 最近到期时刻」），到期源全空即无限等待。两条硬约束由此而来：
   - **投递命令必须唤醒**，故协调器侧一律经 `UiSender`（把投递 + 唤醒绑成一次 `send`，编译器守门），别用裸 `Sender`。
   - ⚠ **新增任何「靠每轮被调用才能推进」的状态，必须在循环末尾的 deadline 数组里登记到期时刻**。漏登记不是变慢，是它**永不推进**——只在碰巧有别的事唤醒线程时才动一下，表现为「偶尔不生效」，极难复现。现有登记项：气泡 / toast 自动隐藏、`toolbar_gate`、`tip_debounce`、候选窗悬停闸门与隐藏 30 秒释放像素缓冲 / 离屏表面（`window::HiddenRelease`）、工具栏 `auto_hide`（含淡出逐帧）、菜单外点击轮询、绘制缓存（背景图 + 阴影蒙版）30 秒闲置回收（`view::paint_cache_next_deadline`）。
@@ -67,14 +67,15 @@
 ## Dependencies
 
 ### Internal
-- `wind-theme` — 唯一活跃消费的本仓 crate：`Resolved`/`RvNode`/`RvImage`/`RvGradient`/`schema::Dim`，提供窗口外观。
-- `wind-candidate`、`wind-bridge` — Cargo.toml 已声明，当前源码未直接引用（预留/待接线）。
+- `wind-ui-types`、`wind-theme`、`wind-scene`、`wind-ipc`、`wind-keys`
+- `wind-bridge`（`cfg(not(target_os = "linux"))`，或 Linux 下开启 `linux-host` feature）
 
 ### External
 - `tiny-skia` — 纯 Rust 2D 光栅化（盒模型形状/渐变/背景图填充）。
+- `resvg` / `image` / `base64` — SVG 栅格化与位图/内嵌图片解码（主题图标/背景）。
+- `tracing`、`anyhow`、`thiserror`、`chrono`、`serde_json`。
 - `windows` / `windows-core`（仅 Windows）— Win32 窗口、GDI、DirectWrite、剪贴板、Shell。
-- `resvg` / `image` — SVG 栅格化与位图解码（主题图标/背景）。
-- `tracing`、`anyhow`、`thiserror`、`tokio`。
+- `core-foundation` / `core-graphics` / `core-text` / `objc2*` / `foreign-types`（仅 macOS）；`ttf-parser` / `ab_glyph_rasterizer` / `rustybuzz`（仅 Linux `linux-host`）；`libc`（`cfg(unix)`）。
 
 ## 全局约束
 - 改完跑 `cargo fmt`。

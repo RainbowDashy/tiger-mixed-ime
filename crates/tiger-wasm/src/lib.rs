@@ -2,7 +2,8 @@
 
 //! Pure safe Rust WebAssembly runtime for the Cloudflare Pages (`*.pages.dev`) demo site.
 //! Mirrors `tiger-server`'s JSON API inside a browser Web Worker, with dynamic hot-mounting
-//! of `TGRLM04` 5-gram and `Tiger-Qwen-BPE-8L` (`TGRNN02`) Stage-2 neural reranker binaries.
+//! of `TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03` 5-gram and `TGRNN03` / `TGRNN02` / `TGRNN01`
+//! Stage-2 neural reranker binaries.
 
 use serde_json::{json, Value};
 use tiger_core::fivegram::FivegramLm;
@@ -102,7 +103,7 @@ impl TigerWasmSandbox {
         self.stats_json()
     }
 
-    /// Hot-mount a `TGRLM04` / `TCSKNM03` 5-gram binary and return updated `EngineStats` JSON.
+    /// Hot-mount a `TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03` 5-gram binary and return updated `EngineStats` JSON.
     pub fn mount_fivegram(&mut self, bytes: Vec<u8>, filename: &str) -> Result<String, JsValue> {
         let fg = FivegramLm::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
@@ -116,7 +117,7 @@ impl TigerWasmSandbox {
         self.stats_json()
     }
 
-    /// Hot-mount a `TGRNN02` / `TGRNN01` neural reranker binary and return updated `EngineStats` JSON.
+    /// Hot-mount a `TGRNN03` / `TGRNN02` / `TGRNN01` neural reranker binary and return updated `EngineStats` JSON.
     pub fn mount_neural(&mut self, bytes: Vec<u8>, filename: &str) -> Result<String, JsValue> {
         let nn = TinyTransformerLm::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
