@@ -3,11 +3,11 @@ use std::ops::Range;
 
 use tiger_store::{
     is_function_cjk_char, is_valid_personal_entity, CommitSpanRecord, CommitUndoOps,
-    LearningBatchAction, LearningCommitBatch, UserStore, MOHU_ZRM_CODE_PREFIX,
+    DraftWriteMode, LearningBatchAction, LearningCommitBatch, UserStore, MOHU_ZRM_CODE_PREFIX,
 };
 pub use tiger_store::{
-    encode_regime_tag, REGIME_FIVEGRAM, REGIME_NEURAL, REGIME_NEURAL_TIER_MASK,
-    REGIME_NEURAL_TIER_SHIFT, REGIME_TWO_CODE,
+    encode_regime_tag, DraftWriteMode as LearningDraftWriteMode, REGIME_FIVEGRAM, REGIME_NEURAL,
+    REGIME_NEURAL_TIER_MASK, REGIME_NEURAL_TIER_SHIFT, REGIME_TWO_CODE,
 };
 use tiger_types::{InputScheme, LearningPrivacyMode, SpanDebug, SpanKind};
 
@@ -431,6 +431,51 @@ impl SchemeLearningAdapter {
             }
         }
     }
+
+    /// Validate a single changed CJK slot (`rejected_ch -> preferred_ch`) inside a multi-span
+    /// amendment against explicit short-code protection (B6):
+    /// - Under `Tiger`: blocks `jx -> 您` unconditionally and blocks replacing an explicit 2-code
+    ///   `dict_rank == 1` character (`rank1_explicit == Some(rejected_ch)`) with a non-explicit
+    ///   derived prefix (`!pref_is_explicit`), while still allowing disambiguation between two
+    ///   non-rank-1 derived chars under a code with an unrelated explicit rank-1 char
+    ///   (e.g. `jxvg: 基好 -> 计好` where `jx` rank-1 is `你`).
+    /// - Under `MohuZrm`: blocks 1-key `Single1` slots.
+    pub fn violates_short_code_guard_for_slot(
+        &self,
+        dict: &TigerDict,
+        slot_code: &str,
+        rejected_ch: char,
+        preferred_ch: char,
+    ) -> bool {
+        let bare = normalize_bare_code(slot_code);
+        match self.scheme {
+            InputScheme::MohuZrm => bare.len() == 1,
+            InputScheme::Tiger => {
+                if bare.len() == 1 {
+                    return true;
+                }
+                if bare.len() == 2 {
+                    if bare == "jx" && preferred_ch == '您' {
+                        return true;
+                    }
+                    let mut rank1_explicit = None;
+                    let mut pref_is_explicit = false;
+                    for (rank, entry) in dict.active_entries(&bare, false) {
+                        if rank == 1 && entry.is_explicit_short {
+                            rank1_explicit = Some(entry.ch);
+                        }
+                        if entry.ch == preferred_ch && entry.is_explicit_short {
+                            pref_is_explicit = true;
+                        }
+                    }
+                    if rank1_explicit == Some(rejected_ch) && !pref_is_explicit {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
 }
 
 /// Unified write gate enforcing privacy mode, symmetry guards, Tiger explicit-2code protection,
@@ -604,7 +649,7 @@ impl<'a> LearningWriteGate<'a> {
                             surface: surf,
                             jump_nats,
                             regime_tag,
-                            only_if_active_draft: false,
+                            mode: DraftWriteMode::StageOrPromote,
                         });
                     }
                 }
@@ -685,7 +730,7 @@ impl<'a> LearningWriteGate<'a> {
             .1
     }
 
-    /// Plan staging or promoting a draft phrase through the unified gate (M2, R-B8).
+    /// Plan staging or promoting a draft phrase through the unified gate (M2, R-B8, B5).
     /// When `competing_surfaces` contains any surface that differs from `surface` ONLY by a
     /// symmetry group (`他/她/它`, `你/您`, `的/地/得`, `那/哪`), promotion/staging is blocked.
     pub fn plan_draft_or_promote(
@@ -694,9 +739,9 @@ impl<'a> LearningWriteGate<'a> {
         surface: &str,
         jump_nats: Option<f64>,
         regime_tag: u8,
-        only_if_active_draft: bool,
+        mode: DraftWriteMode,
     ) -> Vec<LearningBatchAction> {
-        self.plan_draft_or_promote_against(bare_code, surface, &[], jump_nats, regime_tag, only_if_active_draft)
+        self.plan_draft_or_promote_against(bare_code, surface, &[], jump_nats, regime_tag, mode)
     }
 
     pub fn plan_draft_or_promote_against(
@@ -706,7 +751,7 @@ impl<'a> LearningWriteGate<'a> {
         competing_surfaces: &[&str],
         jump_nats: Option<f64>,
         regime_tag: u8,
-        only_if_active_draft: bool,
+        mode: DraftWriteMode,
     ) -> Vec<LearningBatchAction> {
         if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
             return Vec::new();
@@ -730,7 +775,7 @@ impl<'a> LearningWriteGate<'a> {
             surface: surface.to_string(),
             jump_nats,
             regime_tag,
-            only_if_active_draft,
+            mode,
         }]
     }
 
@@ -742,7 +787,7 @@ impl<'a> LearningWriteGate<'a> {
         jump_nats: Option<f64>,
         regime_tag: u8,
     ) -> CommitUndoOps {
-        let actions = self.plan_draft_or_promote(bare_code, surface, jump_nats, regime_tag, false);
+        let actions = self.plan_draft_or_promote(bare_code, surface, jump_nats, regime_tag, DraftWriteMode::StageOrPromote);
         if actions.is_empty() {
             return CommitUndoOps::default();
         }
@@ -968,6 +1013,32 @@ impl<'a> LearningWriteGate<'a> {
 
         // Multi-span amend (`span_range.len() >= 2`): direct entity + word-level paired correction
         // with zero internal `ctx_habits` / `user_bigrams` triple-stacking.
+        // B6: Validate every changed canonical slot against its rejected character before
+        // constructing multi-span actions so explicit Tiger 2-code `dict_rank == 1` protection
+        // cannot be bypassed by submitting `span_range = 0..2` instead of `0..1`.
+        let rej_chars: Vec<char> = amend.rejected_surface.chars().collect();
+        let pref_chars: Vec<char> = amend.preferred_surface.chars().collect();
+        if rej_chars.len() == pref_chars.len() && pref_chars.len() == slice_spans.len() {
+            let canon_opt = extract_canonical_2code(slice_spans, self.adapter.scheme()).map(|(c, _, _)| c);
+            let is_canon_dest = canon_opt.as_deref() == Some(bare.as_str());
+            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
+                if rc == pc {
+                    continue;
+                }
+                if is_canon_dest {
+                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
+                        if self.adapter.violates_short_code_guard_for_slot(self.dict, slot_2, rc, pc) {
+                            return None;
+                        }
+                    }
+                } else {
+                    let slot_raw = normalize_bare_code(&slice_spans[i].raw_code);
+                    if self.adapter.violates_short_code_guard_for_slot(self.dict, &slot_raw, rc, pc) {
+                        return None;
+                    }
+                }
+            }
+        }
         let actions = self.plan_diverging_slice(
             &bare,
             &amend.rejected_surface,
@@ -1024,9 +1095,5 @@ impl<'a> LearningWriteGate<'a> {
 
 #[inline]
 pub(crate) fn extend_undo_ops(dst: &mut CommitUndoOps, src: &mut CommitUndoOps) {
-    dst.habit_ops.append(&mut src.habit_ops);
-    dst.bigram_ops.append(&mut src.bigram_ops);
-    dst.entity_ops.append(&mut src.entity_ops);
-    dst.neg_feedback_ops.append(&mut src.neg_feedback_ops);
-    dst.draft_ops.append(&mut src.draft_ops);
+    dst.extend_from(src);
 }

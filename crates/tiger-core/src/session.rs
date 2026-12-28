@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use tiger_store::{CommitSpanRecord, CommitUndoOps, LearningBatchAction, LearningCommitBatch, SmartPunctuator};
+use tiger_store::{CommitSpanRecord, CommitUndoOps, DraftWriteMode, LearningBatchAction, LearningCommitBatch, SmartPunctuator};
 use tiger_types::{
     CandidateView, DecodeConfig, InputMode, InputScheme, KeyAction, LearningPrivacyMode,
     SessionSnapshot, SpanDebug, SpanKind,
@@ -1231,22 +1231,24 @@ impl Session {
                     let target_idx = exact_idx.or_else(|| {
                         last_commit.spans.iter().rposition(|s| cur_len >= s.pre_pangu_start && cur_len < s.hist_byte_end)
                     });
-                    if let Some(idx) = target_idx.filter(|&i| i < last_commit.reverted_from_idx) {
-                        let mut to_revert = CommitUndoOps::default();
-                        for s_idx in idx..last_commit.reverted_from_idx {
-                            if let Some(ops) = last_commit.per_span_undo.get_mut(s_idx) {
-                                extend_undo(&mut to_revert, ops);
+                    if !self.readonly_store {
+                        if let Some(idx) = target_idx.filter(|&i| i < last_commit.reverted_from_idx) {
+                            let mut to_revert = CommitUndoOps::default();
+                            for s_idx in idx..last_commit.reverted_from_idx {
+                                if let Some(ops) = last_commit.per_span_undo.get_mut(s_idx) {
+                                    extend_undo(&mut to_revert, ops);
+                                }
                             }
-                        }
-                        let mut kept = Vec::with_capacity(last_commit.scoped_slice_undo.len());
-                        for (span_hi, mut ops) in last_commit.scoped_slice_undo.drain(..) {
-                            if span_hi > idx { extend_undo(&mut to_revert, &mut ops); } else { kept.push((span_hi, ops)); }
-                        }
-                        last_commit.scoped_slice_undo = kept;
-                        last_commit.reverted_from_idx = idx;
-                        if !to_revert.is_empty() {
-                            engine.store.revert_commit_with_half_life_ticks(&to_revert, self.config.habit_half_life_ticks);
-                            reverted_now = true;
+                            let mut kept = Vec::with_capacity(last_commit.scoped_slice_undo.len());
+                            for (span_hi, mut ops) in last_commit.scoped_slice_undo.drain(..) {
+                                if span_hi > idx { extend_undo(&mut to_revert, &mut ops); } else { kept.push((span_hi, ops)); }
+                            }
+                            last_commit.scoped_slice_undo = kept;
+                            last_commit.reverted_from_idx = idx;
+                            if !to_revert.is_empty() {
+                                engine.store.revert_commit_with_half_life_ticks(&to_revert, self.config.habit_half_life_ticks);
+                                reverted_now = true;
+                            }
                         }
                     }
                     self.pending_retype = exact_idx.and_then(|idx| {
@@ -1958,7 +1960,7 @@ impl Session {
         let mut span_differs_from_top1 = vec![false; chosen.spans.len()];
         let (mut records, mut diff_span_count, mut running_prev_cjk) = (Vec::with_capacity(chosen.spans.len()), 0usize, initial_prev_cjk);
         for (span_idx, &(raw_start, raw_end, norm_start, norm_end, sp)) in chosen_intervals.iter().enumerate() {
-            if sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
+            if !self.readonly_store && sp.kind == SpanKind::PinyinLookup && !sp.surface.is_empty() {
                 if effective_scheme == InputScheme::MohuZrm {
                     engine.store.record_reverse_lookup_with_codes(&sp.surface, &engine.companion, |ch| {
                         let info = effective_dict.lookup_char_info(ch, true)?;
@@ -2245,8 +2247,21 @@ impl Session {
             // 2. Plan multi-char diverging slices & draft confirmations FIRST so we know which
             //    internal spans are covered by `personal_entities` and skip B2 triple-stacking.
             let mut promoted_draft_mask = vec![false; chosen.spans.len()];
+            // B5: Compute full-commit symmetry veto once and propagate across BOTH Step 1b
+            // (promotion) AND Step 4 (staging) so a rejected symmetry-only correction can never
+            // leak through to Step 4.
+            let full_override_sym_only = effective_is_override
+                && !baseline_simplified_text.is_empty()
+                && baseline_simplified_text != chosen_simplified_text
+                && is_symmetry_only_diff(&baseline_simplified_text, &chosen_simplified_text);
+            let full_pending_sym_only = matched_pending.as_ref().is_some_and(|p| {
+                !p.tail_text.is_empty()
+                    && p.tail_text != chosen_simplified_text
+                    && is_symmetry_only_diff(&p.tail_text, &chosen_simplified_text)
+            });
+            let mut symmetry_vetoed_drafts: Vec<(String, String)> = Vec::new();
 
-            // 1b. Promote any active draft phrase EXPLICITLY confirmed in this commit (B9 + M5):
+            // 1b. Promote any active draft phrase EXPLICITLY confirmed in this commit (B9 + M5 + B5):
             //     requires an explicit confirmation signal on `[start..end]` (non-Top1 override
             //     differing from baseline, matched `PendingRetype` differing from deleted tail,
             //     or qualifying auxiliary-code disambiguation `had_long_code`); passive bare-2code
@@ -2287,19 +2302,9 @@ impl Session {
                         } else {
                             None
                         };
-                        // R-B8: Validate competing baseline & deleted surfaces against the symmetry
-                        // guard BEFORE scheduling draft promotion (blocks both select & retype bypasses).
-                        let full_override_sym_only = effective_is_override
-                            && !baseline_simplified_text.is_empty()
-                            && baseline_simplified_text != chosen_simplified_text
-                            && is_symmetry_only_diff(&baseline_simplified_text, &chosen_simplified_text);
-                        let full_pending_sym_only = matched_pending
-                            .as_ref()
-                            .is_some_and(|p| {
-                                !p.tail_text.is_empty()
-                                    && p.tail_text != chosen_simplified_text
-                                    && is_symmetry_only_diff(&p.tail_text, &chosen_simplified_text)
-                            });
+                        // R-B8 + B5: Validate competing baseline & deleted surfaces against the symmetry
+                        // guard BEFORE scheduling draft promotion, and record any symmetry veto so Step 4
+                        // cannot reconsider the same window.
                         let mut competing: Vec<&str> = Vec::with_capacity(2);
                         if let Some(ref b) = baseline_diff {
                             competing.push(b.as_str());
@@ -2307,7 +2312,11 @@ impl Session {
                         if let Some(ref p) = pending_diff {
                             competing.push(p.as_str());
                         }
-                        if full_override_sym_only || full_pending_sym_only {
+                        let comp_sym_veto = competing
+                            .iter()
+                            .any(|comp| !comp.is_empty() && *comp != surf_buf && is_symmetry_only_diff(comp, &surf_buf));
+                        if full_override_sym_only || full_pending_sym_only || comp_sym_veto {
+                            symmetry_vetoed_drafts.push((canon_buf.clone(), surf_buf.clone()));
                             continue;
                         }
                         let window_differs_from_top1 = baseline_diff.is_some();
@@ -2323,7 +2332,7 @@ impl Session {
                             None
                         };
                         let mut d_actions = gate.plan_draft_or_promote_against(
-                            &canon_buf, &surf_buf, &competing, incoming_jump, regime_tag, true,
+                            &canon_buf, &surf_buf, &competing, incoming_jump, regime_tag, DraftWriteMode::PromoteActiveOnly,
                         );
                         if d_actions.is_empty() {
                             continue;
@@ -2490,9 +2499,30 @@ impl Session {
                                         let idx = c_lo;
                                         let has_prev = idx > 0 || initial_prev_cjk.is_some();
                                         // Expand when index 0 without left context, long sentence (>= 3 spans),
-                                        // or high-gap 2-char override (`top1_score_gap >= 2.0`, which cannot be flipped
-                                        // by a `<= 1.0`-capped single-char habit under B8).
-                                        let should_expand = !has_prev || chosen.spans.len() >= 3 || top1_score_gap >= 2.0;
+                                        // high-gap 2-char override (`top1_score_gap >= 2.0`), OR a 2-char override
+                                        // involving a known dictionary word (e.g. `历史 -> 历时`) so known-word
+                                        // preferences route through `PersonalEntity` (`is_known_phrase`: standalone
+                                        // top-up only, 0.0 DP boost) instead of leaking raw `ctx_habit` + `user_bigram`
+                                        // that can hijack unrelated long sentences (`历史经验...`).
+                                        let involves_known_2char = chosen.spans.len() == 2 && {
+                                            let pref_pair: Vec<char> = chosen
+                                                .spans
+                                                .iter()
+                                                .filter_map(|sp| single_cjk_char(&sp.surface))
+                                                .collect();
+                                            if pref_pair.len() == 2 {
+                                                let mut rej_pair = pref_pair.clone();
+                                                rej_pair[idx] = rej_ch;
+                                                engine.lm.is_partitionable_known_phrase(&pref_pair, Some(&pack_overlay))
+                                                    || engine.lm.is_partitionable_known_phrase(&rej_pair, Some(&pack_overlay))
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        let should_expand = !has_prev
+                                            || chosen.spans.len() >= 3
+                                            || top1_score_gap >= 2.0
+                                            || involves_known_2char;
                                         if should_expand {
                                             if let Some(exp) = expand_single_char_diverging_window(&chosen.spans, idx, Some(rej_ch), &engine.lm, Some(&pack_overlay)) {
                                                 if !(exp.start..exp.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
@@ -2819,11 +2849,19 @@ impl Session {
                     }
                 }
 
-                // 4. Stage a new 2-code re-indexed draft phrase when committing a standalone 2..=6-char OOV entity
+                // 4. Stage a NEW 2-code re-indexed draft phrase when committing a standalone 2..=6-char OOV entity
                 //    disambiguated with at least one 3/4-code (e.g. 3322 `mzktccqnsw` -> 2222 `mztcqnsw`).
-                if !amended_span_mask.iter().any(|&m| m) && !promoted_draft_mask.iter().any(|&m| m) {
+                //    B5: Respect full-commit and Step-1b symmetry vetoes, pass competing baseline/pending surfaces,
+                //    and execute strictly as `DraftWriteMode::StageOnly` so Step 4 can NEVER increment or promote
+                //    an existing active draft under the store write lock.
+                if !full_override_sym_only
+                    && !full_pending_sym_only
+                    && !amended_span_mask.iter().any(|&m| m)
+                    && !promoted_draft_mask.iter().any(|&m| m)
+                {
                     if let Some((canon_2code, surf, had_long_code)) = extract_canonical_2code(&chosen.spans, effective_scheme) {
                         if had_long_code
+                            && !symmetry_vetoed_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf)
                             && !plan_state.handled_drafts.iter().any(|(c, s)| c == &canon_2code && s == &surf)
                             && !plan_state.recorded_positive_entities.iter().any(|(c, s, _)| c == &canon_2code && s == &surf)
                         {
@@ -2835,7 +2873,18 @@ impl Session {
                                 && has_oov_transition
                                 && !engine.lm.is_partitionable_known_phrase(&surf_chars, Some(&pack_overlay))
                             {
-                                let d_actions = gate.plan_draft_or_promote(&canon_2code, &surf, None, regime_tag, false);
+                                let mut step4_competing: Vec<&str> = Vec::with_capacity(2);
+                                if effective_is_override && !baseline_simplified_text.is_empty() {
+                                    step4_competing.push(baseline_simplified_text.as_str());
+                                }
+                                if let Some(p) = matched_pending {
+                                    if !p.tail_text.is_empty() {
+                                        step4_competing.push(p.tail_text.as_str());
+                                    }
+                                }
+                                let d_actions = gate.plan_draft_or_promote_against(
+                                    &canon_2code, &surf, &step4_competing, None, regime_tag, DraftWriteMode::StageOnly,
+                                );
                                 if !d_actions.is_empty() {
                                     let slot = plan_state.scoped_slot_ends.len();
                                     plan_state.scoped_slot_ends.push(total_slices);

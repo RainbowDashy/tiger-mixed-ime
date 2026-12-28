@@ -298,7 +298,7 @@ flowchart TB
 | **P0-1 + P0-2** | 拆三重叠加 + 纯负向多字 `paired_correction`（`reject_tail_chars` 尾字回溯 + 已知强词 DP 扣 `0.0`）+ 三账分离（已知累计 `<= 3.0` / OOV 单实体 `<= 5.5`）+ 终态 `standalone_topup` 双扣 `excess` | `session.rs`, `decoder.rs`, `tiger-store/src/lib.rs` | `请跟打→晴跟打` 负反馈生效且 `Zh+Zh` 无法绕过；学完 `费劲`/`马标` 后长句 `费尽千辛万苦`/`编辑码表` **0 劫持**；双专名长句不互相绞杀；`PrefixReuse` 逐键 vs 全量 0 分歧 |
 | **P0-3** | 本地持久化 `draft_phrases`（不进 `.tigersync`）+ `commit_tick` TTL (`1,500`) + `(hits, last_tick)` 淘汰 + `regime_tag` + `is_draft` 降权 + 扇出上限 (`10`) 与无损 `evicted` 撤回 | `store.rs`, `tiger-store/src/lib.rs`, `decoder.rs` | 冷重启草稿 100% 保留；1 次草稿仅进 Top-5、不拿 OOV 救援、不抢强词 `#1`；扇出淘汰后退格 100% 还原 |
 | **P0-4** | `PendingRetype` span 对齐 + 单字扩窗 + 部分删尾回溯 + `HotCache` CAS 撤回锁 + `.tigersync` 单条/单方案删除墓碑 | `session.rs`, `tiger-store/src/lib.rs`, `store.rs` | `qygfda → qyogfda` 退格补码稳定生效；部分删尾可触发；`他/她/它`、`你/您` 0 误晋升；CAS 防同步误回滚、遗忘词同步 0 复活 |
-| **P0-5** | 落地 **Tier-1 确定性状态机回归矩阵（CI 红线）** + **`learning-bench` MVP v0**（复用 `bench_common`，支持 `select`/`aux` 画像并预留 `amend` 枚举位，配对 $(n_{10}, n_{01})$ 与 7 桶 Learning Waterfall） | `crates/tiger-core/src/bin/bench_common/`, `learning-bench.rs`, `benchmarks/learning/` | 全量覆盖 B1–B5、`AmendCorrection` 契约与历史事故剧本；全量 `NOLEARN` 基准 **0.00% 漂移**；P0 起所有后续改动均有量化对比 |
+| **P0-5** | 落地 **Tier-1 确定性状态机回归矩阵（CI 红线）** + **`learning-bench` MVP v0**（复用 `bench_common`，支持 `select`/`aux` 画像并预留 `amend` 枚举位，配对 $(n_{10}, n_{01})$、8 桶 Learning Waterfall 与锁定验收流 `eval_stream.tsv`） | `crates/tiger-core/src/bin/bench_common/`, `learning-bench.rs`, `benchmarks/learning/` | 全量覆盖 B1–B5、`AmendCorrection` 契约与历史事故剧本；全量 `NOLEARN` 基准 **0.00% 漂移**；P0 起所有后续改动均有开发流 + 锁定验收流双重量化对比 |
 | **P1-1** | `MohuZrm` 反事实辅码草稿：`PendingCounterfactualProbe` + 只读 `eval_counterfactual_probe`（`[top1, target]` 双候选 Stage-2）+ `AsyncEngineHost` 低优先级独立 scratch + `commit_epoch`/`clear_rev` + `deferred_cf_draft` | `session.rs`, `decoder.rs`, `pool.rs` | `Space` 提交 `p99` 增幅 `~0 ms`；快速 `Backspace` 0 幽灵草稿；下一句无 `store_revision` 缓存雪崩；`qyogfda` 连打 2 次后裸码稳出 `晴跟打` |
 | **P1-2** | `MohuZrm` 跨提交/局部拆拼组词缓冲（Split-Commit）+ 超长整段毒化 | `session.rs`, `tiger-store` | `qy` 选 `晴` + `gfda` 空格 `跟打` 两次后裸 `qygfda` 出 `晴跟打`；无显式选重时 0 触发；退格全撤回 |
 | **P1-3** | 候选栏硬控层（Pin-at-N 未召回合成 + 双点 Hide 拦截 + 覆盖 `FastPhrase` + 永不复活） | `store.rs`, `decoder.rs`, `session.rs`, `tiger-server`, `tiger-cli` | 多 Pin 不挤位、简繁一致、`Hide` 不污染 Stage-2 门控且 0 复活、Pin 稳压内置 `FastPhrase` |
@@ -335,8 +335,8 @@ flowchart TB
 | 指标 | 定义 / 统计口径 | 硬红线 |
 | :--- | :--- | :--- |
 | **高冲突对抗盲测集（`adversarial_hijack.tsv`）** | 为每批已学词专门配 2–4 条编码碰撞长句（如学 `费劲`/`马标` 后测 `费尽千辛万苦`/`编辑码表`），统计**长句劫持绝对条数** | **`== 0`**（一票否决） |
-| **学后通用盲测配对审计（`chime_holdout` 1,010 + `wanxiang` 399 = `1,409` 句）** | 带着历经学习流后的“脏 `UserStore`”重跑合并盲测集，记录配对四格表 $(n_{10}, n_{01})$（$n_{10}$ 为 `NOLEARN=Hit, PostLearn=Miss` 单向退化条数），附 **McNemar 精确双侧检验 $p$ 值** 与 **单侧 95% Clopper-Pearson 退化率上界** | `LearnHijack_*` 归因条数 **`== 0`**；总 $n_{10} \le 1$（且经复核仅允许无语境对称 Tie） |
-| **未撤回误触噪声鲁棒性曲线** | 扫描用户在流中以 `0% / 1% / 3% / 5%` 概率手滑选错且**不按退格撤回**（`noise_keep`）时的 `n10` 与长句劫持数 | 检验草稿 2 次门槛与静态词慢步长的抗噪能力，高噪声下无雪崩劫持 |
+| **学后通用盲测配对审计（`chime_holdout` 1,010 + `wanxiang` 399 = `1,409` 句）** | 带着历经学习流后的“脏 `UserStore`”重跑合并盲测集，记录配对四格表 $(n_{10}, n_{01})$（$n_{10}$ 为 `NOLEARN=Hit, PostLearn=Miss` 单向退化条数），附 **McNemar 精确双侧检验 $p$ 值** 与 **单侧 95% Clopper-Pearson 退化率上界** | `LearnHijack_*` 归因条数 **`== 0`**；未经逐例人工复核并写入代码显式豁免表（`REVIEWED_CONTEXT_FREE_TIE_EXEMPTIONS`，默认为空）的 $n_{10}$ **`== 0`**，且含复核豁免后总 $n_{10} \le 1$ |
+| **未撤回误触噪声鲁棒性曲线** | 扫描用户在流中以 `0% / 1% / 3% / 5%` 概率手滑选错且**不按退格撤回**（`noise_keep`）时的 `n10` 与长句劫持数（发布门禁默认全程生效；仅探索性高噪实验需显式传入 `--exploratory-noise`，报告标记 `release_gated: false`） | 检验草稿 2 次门槛与静态词慢步长的抗噪能力，高噪声下无雪崩劫持 |
 | **隐藏词复活次数（Hide Resurrection）** | 被 `Hide` 的候选经 50 次选重、拆拼、辅码草稿及 `.tigersync` 同步后的复活次数 | **`0`** |
 
 #### 维度 C：可逆性、时序动态与跨工况迁移（Reversibility, Dynamics & Migration）
@@ -350,13 +350,14 @@ flowchart TB
 
 #### 维度 D：学习态因果瀑布流与引擎不变量（Learning-State Waterfall & Invariants）
 
-对学习流与学后盲测的每一条 Top-1 失误，做 `NOLEARN` vs `LEARN` 配对反事实诊断，归因到 **7 个互斥学习态瀑布流桶**：
+对学习流与学后盲测的每一条 Top-1 失误，做 `NOLEARN` vs `LEARN` 配对反事实诊断，归因到 **8 个互斥学习态瀑布流桶**：
 
 | 桶名 | 归因判定 | 定位与红线 |
 | :--- | :--- | :--- |
 | `LearnHijack_KnownWord` | `NOLEARN=Hit, LEARN=Miss`，且错误由已知词习惯或负反馈触发 | **硬红线 `= 0`** |
-| `LearnHijack_DraftPremature` | `NOLEARN=Hit, LEARN=Miss`，且错误由 `is_draft` 草稿触发 | **硬红线 `= 0`** |
+| `LearnHijack_DraftPremature` | `NOLEARN=Hit, LEARN=Miss`，且经去草稿反事实验证错误由 `is_draft` 草稿触发 | **硬红线 `= 0`** |
 | `LearnHijack_PathAccum` | `NOLEARN=Hit, LEARN=Miss`，且错误由多段偏好 + `Cache-LM` 累加触发 | **硬红线 `= 0`** |
+| `LearnHijack_Unresolved` | `NOLEARN=Hit, LEARN=Miss`，且 `#1` 无正向学习加分（例如负反馈或束搜索路径间接排挤导致基线命中翻车），无法归入上述三类劫持桶 | **硬红线 `= 0`**（与前三类劫持桶同享一票否决发布门禁，绝不允许被静默归入静态失误） |
 | `LearnNotCaptured` | 目标再现词失误，且 `UserStore` 中无对应活跃记录 | 指向信号捕获、对齐或淘汰漏洞 |
 | `LearnInsufficient_Stage1` | 已入库，但 Stage-1 未排 `#1` | 指向 `cruise_only` / 槽位 / `edge_node_limit` / 权重不足 |
 | `NeuralOverrideLearn` | 已入库且 Stage-1 排 `#1`，但 Stage-2 神经重排翻错 | 专测 §5.4 续段 NLL 地板与门控效果 |
@@ -364,7 +365,7 @@ flowchart TB
 
 引擎不变量红线：
 - **`NOLEARN` 零漂移**：跨 `3-gram` / `TGRLM06-Max` / `+TGRNN03-10L` / `+TGRNN03-20L` **0.00% 差异**；
-- **`PrefixReuse` 增量一致性**：带满载学习态逐键 vs 冷全量 **0 分歧**（`< 1e-9`）；
+- **`PrefixReuse` 增量一致性**：带满载学习态逐键（覆盖初始输入、退格重打与辅码纠偏全路径）vs 冷全量 **0 分歧**（完整 Stage-1 预重排分 + Stage-2 终分严格 `< 1e-9`）；
 - **双方案零串扰**：`MohuZrm` 高强度学习/拉黑后切 `Tiger`（关闭跨方案投影时）影响条数 **`0`**。
 
 #### 维度 E：重度画像性能、内存与延迟税（Heavy-Profile Performance）
@@ -402,20 +403,30 @@ trap_01	trap_long	reset	编辑码表非常方便	T:码表	高冲突碰撞长句
 - `session_op`：`cont`（保持会话测试 `Cache-LM` 交互）| `idle_15s`（宿主注入 15s 空闲测试停顿断链）| `reset`（新会话）| `cold_reopen`（关闭并从磁盘重开 SQLite 测试持久化）
 
 **演进节奏**：
-- **P0-5（MVP v0，~350 行）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），即刻输出 `reoccur_top1(occ=1/2/3+)`、`overhead_kspc`（含 Bootstrap 95% CI）、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(7 桶)`、`prefix_reuse_parity_errs`；
+- **P0-5（MVP v0）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），同步提供开发流 `benchmarks/learning/dev_stream.tsv` 与锁定验收流 `benchmarks/learning/eval_stream.tsv`（报告记录 `stream_role` 与 `stream_sha256`），即刻输出 `reoccur_top1(occ=1/2/3+)`、完整 6 位精度成对 Bootstrap 95% CI、`overhead_kspc` / `completed_overhead_kspc` / `penalized_overhead_kspc` 与完成率对照、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(8 桶)`、`prefix_reuse_parity_errs`（分阶段覆盖初始/重打/辅码）与 `release_gated` 标识；
 - **P1-5 / Wave 2（v1 扩展）**：接入 `eval_counterfactual_probe`、补 `split`（拆拼组词）与 `noisy`（`--noise-undo-rate` / `--noise-keep-rate` 噪声曲线）画像，并在 Wave 2 智能补码落地后实现预留的 `amend` 画像（模拟句中隔空补码/混淆网络纠偏经 `AmendCorrection` 直通 `LearningWriteGate` 闭环），同时新增 `--migrate-eval-neural` 跨工况迁移审计。
 
 ```bash
-# P0-5 起即可运行的标准对比命令
+# P0-5 起即可运行的发布门禁标准对比命令（开发流 dev_stream.tsv 与锁定验收流 eval_stream.tsv 均可运行）
+TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \
+  --scheme mohu-zrm --code-mode 2code \
+  --neural data/tiger-qwen3-tgrnn03-10l.tgrnn \
+  --stream benchmarks/learning/eval_stream.tsv \
+  --holdout benchmarks/external/chime_holdout.tsv \
+  --holdout benchmarks/external/wanxiang_suite.tsv \
+  --holdout benchmarks/learning/adversarial_hijack.tsv \
+  --persona aux --learning-waterfall --check-prefix-reuse \
+  --record benchmarks/learning_history.jsonl --tag p0-eval-locked
+
+# 探索性未撤回噪声压力实验（显式标记 release_gated: false，不替代发布门禁）
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \
   --scheme mohu-zrm --code-mode 2code \
   --neural data/tiger-qwen3-tgrnn03-10l.tgrnn \
   --stream benchmarks/learning/dev_stream.tsv \
   --holdout benchmarks/external/chime_holdout.tsv \
   --holdout benchmarks/learning/adversarial_hijack.tsv \
-  --persona aux --noise-keep-rate 0.02 \
-  --learning-waterfall --check-prefix-reuse \
-  --record benchmarks/learning_history.jsonl --tag p0-baseline
+  --persona aux --noise-keep-rate 0.02 --exploratory-noise \
+  --learning-waterfall --check-prefix-reuse
 ```
 
 #### Tier 3：跨模型 Pareto 对比 + 本地脱敏真实回放

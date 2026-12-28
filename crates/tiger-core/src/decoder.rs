@@ -267,6 +267,8 @@ struct SpanMeta {
 #[derive(Debug, Clone)]
 struct BeamHyp {
     score: f64,
+    /// Complete pre-rerank Stage-1 total score preserved across Stage-2 neural fusion (B8).
+    stage1_score: f64,
     pure_lm1_score: f64,
     user_score: f64,
     rendered: String,
@@ -339,6 +341,9 @@ pub struct DecodeStepTelemetry {
     pub stage1_top2_gap: Option<f64>,
     /// Per-full-candidate `(pure_lm1_score, user_score)` aligned 1:1 with full candidates.
     pub candidate_orthogonal_scores: Vec<(f64, f64)>,
+    /// Per-full-candidate complete pre-rerank Stage-1 total score aligned 1:1 with full candidates (B8).
+    /// Combined with `candidate_orthogonal_scores`, recovers `s_chan_and_seg = (stage1_score - user_score) - pure_lm1_score`.
+    pub candidate_stage1_scores: Vec<f64>,
     /// Exact `decoder.rs` Stage-2 backoff gate multiplier (`0.0`, `0.5`, or `1.0`) on Stage-1 Top-1.
     pub stage2_bo_boost_mult: f64,
     /// Exact `decoder.rs` Stage-2 isolated 2-char compound `W >= 0.72` predicate on Stage-1 Top-1.
@@ -2067,6 +2072,7 @@ fn decode_lattice_impl(
                                 let total_span_score = lm_score + tier_delta + rank_penalty + char_rew + user_delta;
                                 mohu_pass1_fallbacks.push(BeamHyp {
                                     score: total_span_score,
+                                    stage1_score: total_span_score,
                                     pure_lm1_score: lm_score,
                                     user_score: user_delta,
                                     rendered: surface.to_string(),
@@ -2195,71 +2201,109 @@ fn decode_lattice_impl(
     if !standalone_draft_fallbacks.is_empty() && !unique_hyps.is_empty() {
         // B9 + M3 + M4: presentation-only post-Stage-2 surfacing of verified active standalone
         // 1-hit drafts into Top-5 (strictly `< #1`). Drafts never enter DP or Stage-2 inputs,
-        // and genuine pre-interpolation scores are preserved in `fallback_genuine_scores`.
+        // genuine pre-interpolation scores are preserved in `fallback_genuine_scores`, and the
+        // complete Top-5 draft budget (up to 2 drafts) is reserved so existing rank-5 drafts
+        // cannot be displaced to rank 6+ and equal-leader ties never produce `fb.score >= #1`.
         standalone_draft_fallbacks.sort_by(|a, b| {
             b.score.total_cmp(&a.score).then_with(|| a.rendered.cmp(&b.rendered))
         });
-        let mut to_surface: Vec<(BeamHyp, f64)> = Vec::new();
+        let mut target_drafts: Vec<BeamHyp> = Vec::with_capacity(2);
         for fb in standalone_draft_fallbacks {
-            let has_clean_top5 = unique_hyps.iter().take(5).any(|h| {
-                h.rendered == fb.rendered
-                    && !h.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail)
-            });
-            if has_clean_top5 || to_surface.iter().any(|(h, _)| h.rendered == fb.rendered) {
+            let matches_clean_top0 = unique_hyps[0].rendered == fb.rendered
+                && !unique_hyps[0].spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail);
+            if matches_clean_top0 || target_drafts.iter().any(|h| h.rendered == fb.rendered) {
                 continue;
             }
-            let genuine_score = if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
-                if dup_idx == 0 {
-                    // Never remove or demote `#1` if it already matches the draft surface.
-                    continue;
-                }
-                let existing = unique_hyps.remove(dup_idx);
-                if existing.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail) {
-                    fb.score
-                } else {
-                    existing.score
-                }
-            } else {
-                fb.score
-            };
-            to_surface.push((fb, genuine_score));
-            if to_surface.len() >= 2 {
+            target_drafts.push(fb);
+            if target_drafts.len() >= 2 {
                 break;
             }
         }
-        if !to_surface.is_empty() {
-            let n = to_surface.len();
-            // R-N2: Choose insertion index >= 1 preserving strict `< #1` and monotonic descending
-            // scores even on tiny top-2 gaps (< 1e-4) or exact floating-point ties at `#1`.
-            let mut insert_at = 1usize.min(unique_hyps.len());
-            let top0_score = unique_hyps[0].score;
-            while insert_at < unique_hyps.len()
-                && insert_at + n <= 5
-                && unique_hyps[insert_at].score >= top0_score
-            {
-                insert_at += 1;
-            }
-            let hi_score = unique_hyps[insert_at - 1].score;
-            let lo_score = unique_hyps.get(insert_at).map(|h| h.score);
-            let mut spliced = Vec::with_capacity(n);
-            for (i, (mut fb, genuine_score)) in to_surface.into_iter().enumerate() {
-                fallback_genuine_scores.push((fb.rendered.clone(), genuine_score));
-                fb.score = if let Some(lo) = lo_score {
-                    let gap = (hi_score - lo).max(0.0);
-                    if gap > 0.0 {
-                        let span = gap.min(0.10);
-                        (lo + span * ((n - i) as f64 / (n + 1) as f64)).clamp(lo, hi_score)
-                    } else {
-                        // Exact tie across all candidate slots up to cap: preserve monotonic
-                        // non-increasing order (`hi_score >= fb.score >= lo`) deterministically.
-                        lo
+        let clean_top5_idx = |rendered: &str, hyps: &[BeamHyp]| -> Option<usize> {
+            hyps.iter().enumerate().take(5).skip(1).find_map(|(idx, h)| {
+                (h.rendered == rendered
+                    && !h.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail))
+                .then_some(idx)
+            })
+        };
+        let n_missing = target_drafts
+            .iter()
+            .filter(|fb| clean_top5_idx(&fb.rendered, &unique_hyps).is_none())
+            .count();
+        if n_missing > 0 {
+            let mut to_surface: Vec<(BeamHyp, f64)> = Vec::with_capacity(target_drafts.len());
+            for fb in target_drafts {
+                if let Some(existing_idx) = clean_top5_idx(&fb.rendered, &unique_hyps) {
+                    if existing_idx + n_missing < 5 {
+                        continue;
                     }
+                    let existing = unique_hyps.remove(existing_idx);
+                    let genuine_score = existing.score;
+                    to_surface.push((existing, genuine_score));
                 } else {
-                    fb.score.min(hi_score - 0.01 * (i + 1) as f64)
-                };
-                spliced.push(fb);
+                    let genuine_score = if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
+                        if dup_idx == 0 {
+                            continue;
+                        }
+                        let existing = unique_hyps.remove(dup_idx);
+                        if existing.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail) {
+                            fb.score
+                        } else {
+                            existing.score
+                        }
+                    } else {
+                        fb.score
+                    };
+                    to_surface.push((fb, genuine_score));
+                }
             }
-            unique_hyps.splice(insert_at..insert_at, spliced);
+            if !to_surface.is_empty() {
+                to_surface.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.rendered.cmp(&b.0.rendered)));
+                let n = to_surface.len();
+                let max_insert = 5usize.saturating_sub(n).max(1).min(unique_hyps.len());
+                let top0_score = unique_hyps[0].score;
+                let mut insert_at = 1usize.min(unique_hyps.len());
+                while insert_at < max_insert && unique_hyps[insert_at].score >= top0_score {
+                    insert_at += 1;
+                }
+                let hi_score = unique_hyps[insert_at - 1].score;
+                let lo_score = unique_hyps.get(insert_at).map(|h| h.score);
+                let strict_eps = (top0_score.abs() * 1e-9).max(1e-6);
+                let mut spliced = Vec::with_capacity(n);
+                let mut prev_score = hi_score;
+                let mut need_clamp_tail = false;
+                for (i, (mut fb, genuine_score)) in to_surface.into_iter().enumerate() {
+                    fallback_genuine_scores.push((fb.rendered.clone(), genuine_score));
+                    let cand_score = if let Some(lo) = lo_score {
+                        let gap = (hi_score - lo).max(0.0);
+                        let span = gap.min(0.10);
+                        let interp = lo + span * ((n - i) as f64 / (n + 1) as f64);
+                        if gap > 0.0 && interp < top0_score && interp < prev_score && interp >= lo {
+                            interp
+                        } else {
+                            need_clamp_tail = true;
+                            top0_score.min(prev_score) - strict_eps
+                        }
+                    } else {
+                        fb.score.min(top0_score.min(prev_score) - 0.01)
+                    };
+                    fb.score = cand_score;
+                    prev_score = cand_score;
+                    spliced.push(fb);
+                }
+                if need_clamp_tail {
+                    let floor_score = prev_score;
+                    for tail_h in unique_hyps.iter_mut().skip(insert_at) {
+                        if tail_h.score > floor_score {
+                            if !fallback_genuine_scores.iter().any(|(r, _)| r == &tail_h.rendered) {
+                                fallback_genuine_scores.push((tail_h.rendered.clone(), tail_h.score));
+                            }
+                            tail_h.score = floor_score;
+                        }
+                    }
+                }
+                unique_hyps.splice(insert_at..insert_at, spliced);
+            }
         }
     }
 
@@ -2271,6 +2315,11 @@ fn decode_lattice_impl(
             Vec::new()
         } else {
             unique_hyps.iter().map(|h| (h.pure_lm1_score, h.user_score)).collect()
+        },
+        candidate_stage1_scores: if extras.fast_preedit {
+            Vec::new()
+        } else {
+            unique_hyps.iter().map(|h| h.stage1_score).collect()
         },
         stage2_bo_boost_mult,
         stage2_top0_isolated_2char_w,
@@ -4226,6 +4275,61 @@ fn run_beam_dp(
     );
     final_bucket.clear();
 
+    // B4: Preserve every exact full-input confirmed personal entity edge independently through
+    // terminal scoring (outside `dp_ranges[total_keys]`, so reusable prefix snapshots stay clean)
+    // before `seen_rendered` deduplicates by final score. Without this, an ordinary `Zh+Zh` or
+    // `ZhCompound2` path with a positive contextual habit can share the same `path_hash` and
+    // evict a known-word personal entity (`entity_user_boost = 0.0`) before `standalone_topup` runs.
+    if env.config.enable_user_learning && !edges_by_start.is_empty() {
+        let root = &arena[0];
+        let mut root_fg_ctx_opt = None;
+        let mut root_zh_tail_opt = None;
+        let mut ctx_resolved = false;
+        for (edge_idx, edge) in edges_by_start[0].iter().take(usize::from(u16::MAX)).enumerate() {
+            if edge.raw_end == total_keys
+                && matches!(
+                    edge.payload,
+                    EdgePayload::ZhPhrase {
+                        is_personal_entity: true,
+                        is_draft: false,
+                        ..
+                    }
+                )
+            {
+                let already_in_finals = final_nodes.iter().any(|n| {
+                    n.prev_node == 0 && n.edge_pos == 0 && !n.is_tail() && n.edge_idx == edge_idx as u16
+                });
+                if !already_in_finals {
+                    if !ctx_resolved {
+                        ctx_resolved = true;
+                        if has_fg {
+                            root_fg_ctx_opt = lm.resolve_fivegram_ctx(&root.fg_hist[..root.fg_hist_len() as usize]);
+                        }
+                        if root.zh_tail_len > 0 {
+                            root_zh_tail_opt = Some(lm.resolve_zh_tail(&root.zh_tail[..root.zh_tail_len as usize]));
+                        }
+                    }
+                    final_nodes.push(extend_node(
+                        env,
+                        root,
+                        0,
+                        0,
+                        edge_idx as u16,
+                        false,
+                        edge,
+                        &arena,
+                        edges_by_start,
+                        tail_edges_by_start,
+                        history_last_cjk,
+                        root_fg_ctx_opt.as_ref(),
+                        root_zh_tail_opt.as_ref(),
+                        prob_cache.as_deref_mut(),
+                    ));
+                }
+            }
+        }
+    }
+
     if committed_history.is_empty() {
         if !ctx_bigrams_key.is_empty() {
             ctx_bigrams_key.clear();
@@ -4479,7 +4583,7 @@ fn run_beam_dp(
                 env, sf.eos_pure_lm, chain_buf, &arena, edges_by_start, tail_edges_by_start,
                 history_last_cjk, prob_cache.as_deref_mut(), mat_fg_ctx_cache.as_deref_mut(),
             );
-            unique_hyps.push(BeamHyp { score: sf.adj_score, pure_lm1_score, user_score: sf.user_score, rendered, spans, span_meta });
+            unique_hyps.push(BeamHyp { score: sf.adj_score, stage1_score: sf.adj_score, pure_lm1_score, user_score: sf.user_score, rendered, spans, span_meta });
             if unique_hyps.len() >= materialize_cap {
                 break;
             }
@@ -4676,6 +4780,7 @@ fn collect_standalone_draft_hyps(
         );
         out.push(BeamHyp {
             score: adj_score,
+            stage1_score: adj_score,
             pure_lm1_score,
             user_score,
             rendered: edge.surface.as_str().to_string(),
@@ -6201,7 +6306,7 @@ fn maybe_rerank_with_neural_with_opts(
     let mut taken: Vec<Option<BeamHyp>> = eligible_indices
         .iter()
         .map(|&idx| Some(std::mem::replace(&mut unique_hyps[idx], BeamHyp {
-            score: 0.0, pure_lm1_score: 0.0, user_score: 0.0, rendered: String::new(), spans: Vec::new(), span_meta: Vec::new(),
+            score: 0.0, stage1_score: 0.0, pure_lm1_score: 0.0, user_score: 0.0, rendered: String::new(), spans: Vec::new(), span_meta: Vec::new(),
         })))
         .collect();
     for (&dst_slot, (src_pos, shifted_score)) in eligible_indices.iter().zip(order) {
@@ -7645,8 +7750,8 @@ mod tests {
         );
         fx.lm.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         let mut hyps = vec![
-            BeamHyp { score: f64::INFINITY, pure_lm1_score: -1.0, user_score: 0.0, rendered: "人".into(), spans: Vec::new(), span_meta: Vec::new() },
-            BeamHyp { score: f64::INFINITY, pure_lm1_score: -2.0, user_score: 0.0, rendered: "仅".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: f64::INFINITY, stage1_score: f64::INFINITY, pure_lm1_score: -1.0, user_score: 0.0, rendered: "人".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: f64::INFINITY, stage1_score: f64::INFINITY, pure_lm1_score: -2.0, user_score: 0.0, rendered: "仅".into(), spans: Vec::new(), span_meta: Vec::new() },
         ];
         let mut scratch = None;
         let escalated = maybe_rerank_with_neural_with_opts(
@@ -7887,8 +7992,8 @@ mod tests {
             .score_candidates_shared_prefix_for_regime_cancellable("", &["甲乙", "丙丁"], true, true, false, &mut NeuralScratch::new(), None)
             .unwrap();
         let make_hyps = || vec![
-            BeamHyp { score: -5.0, pure_lm1_score: -6.0, user_score: 0.4, rendered: "甲乙".into(), spans: Vec::new(), span_meta: Vec::new() },
-            BeamHyp { score: -5.2, pure_lm1_score: -6.5, user_score: 0.1, rendered: "丙丁".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: -5.0, stage1_score: -5.0, pure_lm1_score: -6.0, user_score: 0.4, rendered: "甲乙".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: -5.2, stage1_score: -5.2, pure_lm1_score: -6.5, user_score: 0.1, rendered: "丙丁".into(), spans: Vec::new(), span_meta: Vec::new() },
         ];
         let mut lm0 = ZhLm::from_tsv("");
         lm0.set_neural(nn_gam0);
@@ -7928,8 +8033,8 @@ mod tests {
         let r_bos = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
         let nn_bos_bytes = crate::neural::test_helpers::build_deterministic_tgrnn03([r_bos; 4], 0.25, 1.0, &extra_tokens, &merges, &[(261, 0.05)]);
         let mk_bos_hyps = || vec![
-            BeamHyp { score: -1.0, pure_lm1_score: -1.0, user_score: 0.0, rendered: "甲".into(), spans: Vec::new(), span_meta: Vec::new() },
-            BeamHyp { score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: "乙".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: -1.0, stage1_score: -1.0, pure_lm1_score: -1.0, user_score: 0.0, rendered: "甲".into(), spans: Vec::new(), span_meta: Vec::new() },
+            BeamHyp { score: -4.0, stage1_score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: "乙".into(), spans: Vec::new(), span_meta: Vec::new() },
         ];
 
         let mut lm_3g = ZhLm::from_tsv("");
@@ -7966,8 +8071,8 @@ mod tests {
             };
             let sm = SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true };
             vec![
-                BeamHyp { score: -5.0, pure_lm1_score: -5.0, user_score: 0.0, rendered: "甲".into(), spans: vec![sp_pri], span_meta: vec![sm] },
-                BeamHyp { score: -5.1, pure_lm1_score: -2.1, user_score: 0.0, rendered: "乙".into(), spans: vec![sp_sec], span_meta: vec![sm] },
+                BeamHyp { score: -5.0, stage1_score: -5.0, pure_lm1_score: -5.0, user_score: 0.0, rendered: "甲".into(), spans: vec![sp_pri], span_meta: vec![sm] },
+                BeamHyp { score: -5.1, stage1_score: -5.1, pure_lm1_score: -2.1, user_score: 0.0, rendered: "乙".into(), spans: vec![sp_sec], span_meta: vec![sm] },
             ]
         };
         let mut hyps_mohu_rp = mk_rp_hyps();
@@ -7996,7 +8101,7 @@ mod tests {
         );
         let mk_hyp = |rendered: &str, pairs: Vec<(SpanDebug, SpanMeta)>| {
             let (spans, span_meta): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            BeamHyp { score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: rendered.into(), spans, span_meta }
+            BeamHyp { score: -4.0, stage1_score: -4.0, pure_lm1_score: -4.0, user_score: 0.0, rendered: rendered.into(), spans, span_meta }
         };
 
         // Severe backoff (unshared span with matched_order <= 2 & W < 1.2) -> 1.0
@@ -8185,6 +8290,7 @@ mod tests {
         // 4. `is_neural_2code_regime` keeps standalone 2-key single char with empty history out of 2code regime.
         let single_2key_hyp = BeamHyp {
             score: -5.0,
+            stage1_score: -5.0,
             pure_lm1_score: -5.0,
             user_score: 0.0,
             rendered: "八".into(),
@@ -8206,12 +8312,12 @@ mod tests {
             annotation: None, total_span_score: 0.0,
         };
         let en_hyp = BeamHyp {
-            score: -10.0, pure_lm1_score: -10.0, user_score: 0.0, rendered: "Rust".into(),
+            score: -10.0, stage1_score: -10.0, pure_lm1_score: -10.0, user_score: 0.0, rendered: "Rust".into(),
             spans: vec![mk_span("rust", "Rust", SpanKind::EngAuto, 0.0)],
             span_meta: vec![SpanMeta { raw_start: 0, raw_end: 4, matched_word_w: 0.0, matched_order: 0, hist_depth: 0, is_explicit_short: false }],
         };
         let cjk2_hyp = BeamHyp {
-            score: -10.0, pure_lm1_score: -10.0, user_score: 0.0, rendered: "入室".into(),
+            score: -10.0, stage1_score: -10.0, pure_lm1_score: -10.0, user_score: 0.0, rendered: "入室".into(),
             spans: vec![mk_span("ru", "入", SpanKind::Primary2, 0.0), mk_span("st", "室", SpanKind::Primary2, 0.0)],
             span_meta: vec![
                 SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true },
@@ -8220,7 +8326,7 @@ mod tests {
         };
         assert!((mohu_regime_score(&en_hyp, true) - mohu_regime_score(&cjk2_hyp, true)).abs() < 1e-12);
         let neg_p4_hyp = BeamHyp {
-            score: -8.0, pure_lm1_score: -8.0, user_score: 0.0, rendered: "没".into(),
+            score: -8.0, stage1_score: -8.0, pure_lm1_score: -8.0, user_score: 0.0, rendered: "没".into(),
             spans: vec![mk_span("moss", "没", SpanKind::Primary4, -0.75)],
             span_meta: vec![SpanMeta { raw_start: 0, raw_end: 4, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true }],
         };

@@ -2067,6 +2067,10 @@ pub struct NeuralScratch {
     work_a: Vec<f32>, work_b: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
     x_pack_16: Vec<[f32; 16]>, x_pack_8: Vec<[f32; 8]>, x_pack_4: Vec<[f32; 4]>, w_f32_buf: Vec<f32>,
     scored_nids: Vec<usize>, scored_nid_mark: Vec<u8>, logz_max: Vec<f32>, logz_sum: Vec<f32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    logz_shard_max: Vec<f32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    logz_shard_sum: Vec<f32>,
     quant: QuantizedActivations,
     kv_model_fp: (u64, usize, usize, usize, usize), kv_trie: NeuralKvTrie, tree_slots: Vec<Option<usize>>,
     last_m_nodes: usize, last_reuse_nodes: usize, last_delta_m: usize,
@@ -4209,6 +4213,20 @@ impl TinyTransformerLm {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn exact_z_shard_count(&self, qt: &QLinearTile4x128) -> usize {
+        let n_threads = match self.compute_team.get() {
+            Some(Some(team)) => team.shared.n_threads,
+            Some(None) => 1,
+            None => self.resolve_team_threads(),
+        };
+        if n_threads > 1 && qt.row_blocks >= n_threads * 2 {
+            n_threads
+        } else {
+            1
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn exact_z_would_use_team(&self, m_scored: usize) -> bool {
         if (self.arch_flags & FLAG_TILE_4X128_S4_F16) == 0 || m_scored < TEAM_EXACT_Z_MIN_SCORED {
             return false;
@@ -4216,12 +4234,7 @@ impl TinyTransformerLm {
         let QLinear::Tile4x128(qt) = self.lm_head_ref() else {
             return false;
         };
-        let n_threads = match self.compute_team.get() {
-            Some(Some(team)) => team.shared.n_threads,
-            Some(None) => return false,
-            None => self.resolve_team_threads(),
-        };
-        n_threads > 1 && qt.row_blocks >= n_threads * 2
+        self.exact_z_shard_count(qt) > 1
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -4720,17 +4733,68 @@ impl TinyTransformerLm {
                     },
                     cancel,
                 )?;
-                tile4x128_exact_log_z_rb_range(
-                    d,
-                    qt,
-                    &scratch.quant,
-                    m_scored,
-                    0,
-                    qt.row_blocks,
-                    &mut scratch.logz_max[..m_scored],
-                    &mut scratch.logz_sum[..m_scored],
-                    |_| cancel.is_some_and(|c| c.is_cancelled()),
-                )?;
+                // B8: Match the exact `rb_shard_range` + `merge_online_lse_slice` reduction tree
+                // used by `ComputeTeam::run_exact_log_z` even when `m_scored < TEAM_EXACT_Z_MIN_SCORED`
+                // (e.g. incremental KV-Trie reuse scoring 1 new node) or when `lease` is unacquired,
+                // guaranteeing 0-ULP bit-exact parity between incremental and cold Stage-2 evaluation.
+                #[cfg(not(target_arch = "wasm32"))]
+                let n_shards = self.exact_z_shard_count(qt);
+                #[cfg(target_arch = "wasm32")]
+                let n_shards = 1usize;
+
+                if n_shards > 1 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (rb0_start, rb0_end) = rb_shard_range(qt.row_blocks, 0, n_shards);
+                        tile4x128_exact_log_z_rb_range(
+                            d,
+                            qt,
+                            &scratch.quant,
+                            m_scored,
+                            rb0_start,
+                            rb0_end,
+                            &mut scratch.logz_max[..m_scored],
+                            &mut scratch.logz_sum[..m_scored],
+                            |_| cancel.is_some_and(|c| c.is_cancelled()),
+                        )?;
+                        grow(&mut scratch.logz_shard_max, m_scored, -1e30);
+                        grow(&mut scratch.logz_shard_sum, m_scored, 0.0);
+                        for tid in 1..n_shards {
+                            scratch.logz_shard_max[..m_scored].fill(-1e30);
+                            scratch.logz_shard_sum[..m_scored].fill(0.0);
+                            let (rb_start, rb_end) = rb_shard_range(qt.row_blocks, tid, n_shards);
+                            tile4x128_exact_log_z_rb_range(
+                                d,
+                                qt,
+                                &scratch.quant,
+                                m_scored,
+                                rb_start,
+                                rb_end,
+                                &mut scratch.logz_shard_max[..m_scored],
+                                &mut scratch.logz_shard_sum[..m_scored],
+                                |_| cancel.is_some_and(|c| c.is_cancelled()),
+                            )?;
+                            merge_online_lse_slice(
+                                &mut scratch.logz_max[..m_scored],
+                                &mut scratch.logz_sum[..m_scored],
+                                &scratch.logz_shard_max[..m_scored],
+                                &scratch.logz_shard_sum[..m_scored],
+                            );
+                        }
+                    }
+                } else {
+                    tile4x128_exact_log_z_rb_range(
+                        d,
+                        qt,
+                        &scratch.quant,
+                        m_scored,
+                        0,
+                        qt.row_blocks,
+                        &mut scratch.logz_max[..m_scored],
+                        &mut scratch.logz_sum[..m_scored],
+                        |_| cancel.is_some_and(|c| c.is_cancelled()),
+                    )?;
+                }
             }
 
             for (m, &nid) in scratch.scored_nids.iter().enumerate() {
@@ -8209,6 +8273,67 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                     assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "cached={a:?}, fresh={b:?}");
                 }
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_b8_exact_log_z_bit_exact_between_m_scored_1_and_parallel_team() {
+        let r = NeuralFusionParams {
+            alpha: 1.0,
+            lambda_s1: 0.0,
+            char_gamma: 0.0,
+            eos_w: 0.0,
+            gate_tau: 50.0,
+            backoff_gate_boost: 0.0,
+        };
+        let extra: [&[u8]; 6] = [
+            "甲".as_bytes(),
+            "乙".as_bytes(),
+            "丙".as_bytes(),
+            "丁".as_bytes(),
+            "戊".as_bytes(),
+            "己".as_bytes(),
+        ];
+        let bytes = test_helpers::build_deterministic_tgrnn03(
+            [r; 4],
+            1.0,
+            1.0,
+            &extra,
+            &[],
+            &[(259, 0.03), (260, -0.02), (261, 0.04), (262, 0.01)],
+        );
+        let mut nn = TinyTransformerLm::from_bytes(bytes).unwrap();
+        nn.test_thread_override = Some(4);
+
+        let mut warm = NeuralScratch::new();
+        let _ = nn
+            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac"], true, true, true, &mut warm, None)
+            .unwrap();
+        let inc_scores = nn
+            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac", "abd"], true, true, true, &mut warm, None)
+            .unwrap();
+        assert_eq!(warm.scored_nids.len(), 1, "expected single newly scored node (m_scored == 1)");
+
+        let mut cold = NeuralScratch::new();
+        let cold_scores = nn
+            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac", "abd"], true, true, true, &mut cold, None)
+            .unwrap();
+        assert!(cold.scored_nids.len() >= TEAM_EXACT_Z_MIN_SCORED, "expected parallel exact_log_z path on cold decode");
+
+        for (idx, (a, b)) in inc_scores.iter().zip(&cold_scores).enumerate() {
+            assert_eq!(
+                a.0.to_bits(),
+                b.0.to_bits(),
+                "B8 cand #{idx} ll must be 0-ULP bit-exact: inc={:.12} cold={:.12} diff={:.3e}",
+                a.0, b.0, (a.0 - b.0).abs()
+            );
+            assert_eq!(
+                a.1.to_bits(),
+                b.1.to_bits(),
+                "B8 cand #{idx} eos must be 0-ULP bit-exact: inc={:.12} cold={:.12} diff={:.3e}",
+                a.1, b.1, (a.1 - b.1).abs()
+            );
         }
     }
 

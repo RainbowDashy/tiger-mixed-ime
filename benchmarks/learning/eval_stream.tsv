@@ -1,0 +1,59 @@
+# tiger-mixed-ime Locked Acceptance Learning Stream (eval_stream.tsv)
+# Columns: stream_id	turn_kind	session_op	target_text	entity_tag	note
+# Policy: Locked acceptance suite; 100% zero sentence and entity overlap with
+#         benchmarks/learning/dev_stream.tsv, benchmarks/learning/adversarial_hijack.tsv,
+#         benchmarks/external/chime_holdout.tsv, and benchmarks/external/wanxiang_suite.tsv.
+# turn_kind: normal | entity_burst | trap_long | pref_flip | noise_undo | noise_keep
+# session_op: cont | idle_15s | reset | cold_reopen
+eval_b01	entity_burst	reset	岚溪茶坊	E:岚溪茶坊	首次独立出现
+eval_b01	entity_burst	cont	下午去岚溪茶坊约见客户	E:岚溪茶坊	同会话内嵌长句
+eval_b01	entity_burst	idle_15s	听说岚溪茶坊新到了春茶	E:岚溪茶坊	停顿断链后长句复现
+eval_b01	normal	cont	顺手把会议室的投影仪关掉	-	常规办公句
+eval_b02	entity_burst	reset	顾明川	E:顾明川	人名首次出现
+eval_b02	entity_burst	idle_15s	请把接口文档发给顾明川审阅	E:顾明川	人名停顿后复现
+eval_b02	entity_burst	cold_reopen	顾明川在岚溪茶坊等你	E:顾明川|E:岚溪茶坊	冷重启后双专名协同
+eval_b02	entity_burst	cont	我刚给顾明川发了岚溪茶坊定位	E:顾明川|E:岚溪茶坊	双专名长句协同复现
+eval_t01	pref_flip	reset	仪式	P:仪式	独立短词偏好切换
+eval_t01	pref_flip	reset	仪式	P:仪式	二次确认独立短词
+eval_t01	trap_long	reset	培养团队的安全意识需要长期坚持	T:意识	同音已知词长句抗劫持
+eval_t01	trap_long	cont	他逐渐意识到边界条件的重要性	T:意识	意识长句复测
+eval_t02	pref_flip	reset	历时	P:历时	独立短词偏好切换
+eval_t02	pref_flip	reset	历时	P:历时	二次确认独立短词
+eval_t02	trap_long	reset	这座古城保留着悠久的历史风貌	T:历史	同音已知强词长句抗劫持
+eval_t02	trap_long	cont	我们先查阅历史版本的变更记录	T:历史	历史搭配长句抗劫持
+eval_b03	entity_burst	reset	霜叶工坊	E:霜叶工坊	品牌名首次出现
+eval_b03	entity_burst	idle_15s	定制木盒是从霜叶工坊寄出的	E:霜叶工坊	品牌名长句二次复现
+eval_b03	entity_burst	cold_reopen	霜叶工坊下个月推出秋季礼盒	E:霜叶工坊	冷重启后品牌名复现
+eval_b03	normal	cont	先把本地编译缓存清理干净再测	-	常规工程句
+eval_b04	entity_burst	reset	沈知微	E:沈知微	人名首次出现
+eval_b04	entity_burst	idle_15s	周四上午由沈知微主持技术分享	E:沈知微	人名二次长句复现
+eval_b04	entity_burst	cont	沈知微和顾明川都订了霜叶工坊茶具	E:沈知微|E:顾明川|E:霜叶工坊	三专名长句协同复现
+eval_n01	noise_undo	reset	今天完成了数据库索引迁移方案	-	误触后退格撤回测试
+eval_n01	normal	cont	明天上午核对各节点的内存监控指标	-	撤回后常规句
+eval_b05	entity_burst	reset	云杉笔记	E:云杉笔记	工具名首次出现
+eval_b05	entity_burst	idle_15s	所有实验记录都整理在云杉笔记里	E:云杉笔记	工具名二次复现
+eval_b05	entity_burst	cold_reopen	打开云杉笔记检索去年的会议纪要	E:云杉笔记	冷重启后三次复现
+eval_b06	entity_burst	reset	星澜网关	E:星澜网关	系统代号首次出现
+eval_b06	entity_burst	cont	星澜网关已经切到最新灰度集群	E:星澜网关	同会话长句复现
+eval_b06	entity_burst	idle_15s	沈知微在云杉笔记更新了星澜网关配置	E:沈知微|E:云杉笔记|E:星澜网关	停顿后三专名长句
+eval_b07	entity_burst	reset	镜湖书院	E:镜湖书院	机构名首次出现
+eval_b07	entity_burst	idle_15s	周末去镜湖书院听古典文学讲座	E:镜湖书院	机构名二次复现
+eval_b07	entity_burst	cold_reopen	镜湖书院旁边有一条很安静的林荫道	E:镜湖书院	冷重启后三次复现
+eval_t03	pref_flip	reset	盈利	P:盈利	独立词偏好切换
+eval_t03	trap_long	reset	地球引力让卫星稳定沿着轨道运行	T:引力	同音已知强词长句抗劫持
+eval_t04	pref_flip	reset	私事	P:私事	独立词偏好切换
+eval_t04	trap_long	reset	客观事实胜过一切凭空猜测	T:事实	已知强词长句抗劫持
+eval_b08	entity_burst	reset	鹤鸣咖啡	E:鹤鸣咖啡	地点专名首次出现
+eval_b08	entity_burst	idle_15s	早上路过鹤鸣咖啡带了两杯美式	E:鹤鸣咖啡	地点专名二次复现
+eval_b08	entity_burst	cold_reopen	顾明川和沈知微约在鹤鸣咖啡碰面	E:顾明川|E:沈知微|E:鹤鸣咖啡	冷重启后三专名长句
+eval_n02	noise_keep	reset	发版前把依赖版本号全部锁定	-	未撤回误触噪声样本
+eval_n02	normal	cont	确认自动化测试流水线已经全部通过	-	噪声后常规句
+eval_m01	normal	reset	夜间定时任务会把归档日志传到冷备	-	常规技术句
+eval_m02	normal	cont	这段核心路径几乎没有多余的内存分配	-	常规评审句
+eval_m03	normal	idle_15s	晚饭后顺路去楼下药店买盒润喉糖	-	常规生活句
+eval_m04	normal	cont	周末有小雨出门记得随身带把雨伞	-	常规提醒句
+eval_m05	normal	reset	请把压测报告整理成表格发给大家	-	常规办公句
+eval_m06	normal	cont	排查线上故障时要优先保留现场快照	-	常规排障句
+eval_r01	entity_burst	cold_reopen	顾明川在镜湖书院用云杉笔记调试星澜网关	E:顾明川|E:镜湖书院|E:云杉笔记|E:星澜网关	终局冷重启四专名大考
+eval_r02	trap_long	reset	安全意识和历史数据同样不可忽视	T:意识|T:历史	终局双抗劫持复测
+eval_r03	trap_long	reset	科学实验必须尊重客观事实和引力规律	T:事实|T:引力	终局双抗劫持复测

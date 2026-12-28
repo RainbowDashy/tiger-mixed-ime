@@ -213,19 +213,19 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, Strin
                 .map_err(|e| format!("Failed migrating user_bigrams.write_gen: {e}"))?;
         }
 
-        // Preserve any v3 `reset_floor` as `causal_gen`, and avoid treating a v3 non-global
-        // forget/scheme-clear counter as a global clear generation when `cleared_before_epoch == 0`.
+        // B2: Unconditionally neutralize legacy v3 `reset_floor` to 0 while preserving it in `causal_gen`,
+        // matching legacy v1/v2 snapshot normalization (R-B1): in schema v3 (`046a878`), `reset_floor`
+        // was bumped by scheme-only clears and single-item forgets too, so a nonzero `cleared_before_epoch`
+        // does not prove `old_rf` was a global clear generation. Pre-upgrade global clears remain enforced
+        // via `cleared_before_epoch`.
         let old_rf = read_meta_u64(&tx, "reset_floor")?.unwrap_or(0);
-        let old_ce = read_meta_u64(&tx, "cleared_before_epoch")?.unwrap_or(0);
         if old_rf > 0 {
             upsert_meta_u64_max(&tx, "causal_gen", old_rf).map_err(|e| format!("Migrate causal_gen: {e}"))?;
-            if old_ce == 0 {
-                tx.execute(
-                    "INSERT INTO store_meta (key, value) VALUES ('reset_floor', '0') ON CONFLICT(key) DO UPDATE SET value = '0'",
-                    [],
-                )
-                .map_err(|e| format!("Reset non-global v3 reset_floor: {e}"))?;
-            }
+            tx.execute(
+                "INSERT INTO store_meta (key, value) VALUES ('reset_floor', '0') ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [],
+            )
+            .map_err(|e| format!("Reset ambiguous legacy v3 reset_floor: {e}"))?;
         }
     }
 
@@ -566,8 +566,20 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             "INSERT INTO sync_forget_tombstones (query, scheme, forgotten_at_secs, reset_floor)
                              VALUES (?1, ?2, ?3, ?4)
                              ON CONFLICT(query, scheme) DO UPDATE SET
-                                 forgotten_at_secs = MAX(sync_forget_tombstones.forgotten_at_secs, excluded.forgotten_at_secs),
-                                 reset_floor = MAX(sync_forget_tombstones.reset_floor, excluded.reset_floor)",
+                                 forgotten_at_secs = CASE
+                                     WHEN excluded.forgotten_at_secs > sync_forget_tombstones.forgotten_at_secs
+                                          OR (excluded.forgotten_at_secs = sync_forget_tombstones.forgotten_at_secs
+                                              AND excluded.reset_floor > sync_forget_tombstones.reset_floor)
+                                     THEN excluded.forgotten_at_secs
+                                     ELSE sync_forget_tombstones.forgotten_at_secs
+                                 END,
+                                 reset_floor = CASE
+                                     WHEN excluded.forgotten_at_secs > sync_forget_tombstones.forgotten_at_secs
+                                          OR (excluded.forgotten_at_secs = sync_forget_tombstones.forgotten_at_secs
+                                              AND excluded.reset_floor > sync_forget_tombstones.reset_floor)
+                                     THEN excluded.reset_floor
+                                     ELSE sync_forget_tombstones.reset_floor
+                                 END",
                             params![&query, scheme_opt_to_db(scheme), forgotten_at as i64, tomb_reset_floor as i64],
                         )
                         .map_err(|e| format!("forget_habit tombstone: {e}"))?;
@@ -583,19 +595,25 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                         tx.execute_batch("DELETE FROM code_habits; DELETE FROM user_bigrams; DELETE FROM negative_feedback; DELETE FROM personal_entities; DELETE FROM draft_phrases;")
                             .map_err(|e| format!("clear_habits: {e}"))?;
                         tx.execute(
-                            "DELETE FROM sync_scheme_floors WHERE cleared_before_epoch <= ?1 AND reset_floor <= ?2",
+                            "DELETE FROM sync_scheme_floors WHERE cleared_before_epoch < ?1 OR (cleared_before_epoch = ?1 AND reset_floor <= ?2)",
                             params![cleared_at as i64, reset_floor as i64],
                         )
                         .map_err(|e| format!("clear_habits scheme_floors: {e}"))?;
                         tx.execute(
-                            "DELETE FROM sync_forget_tombstones WHERE forgotten_at_secs <= ?1 AND reset_floor <= ?2",
+                            "DELETE FROM sync_forget_tombstones WHERE forgotten_at_secs < ?1 OR (forgotten_at_secs = ?1 AND reset_floor <= ?2)",
                             params![cleared_at as i64, reset_floor as i64],
                         )
                         .map_err(|e| format!("clear_habits forget_tombstones: {e}"))?;
-                        upsert_meta_u64_max(&tx, "cleared_before_epoch", cleared_at)
-                            .map_err(|e| format!("clear_habits tombstone: {e}"))?;
-                        upsert_meta_u64_max(&tx, "reset_floor", reset_floor)
-                            .map_err(|e| format!("clear_habits reset_floor: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![cleared_at.min(crate::MAX_PERSISTENT_U64).to_string()],
+                        )
+                        .map_err(|e| format!("clear_habits tombstone: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
+                        )
+                        .map_err(|e| format!("clear_habits reset_floor: {e}"))?;
                         upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
                             .map_err(|e| format!("clear_habits causal_gen: {e}"))?;
                         if clear_phrases { tx.execute_batch("DELETE FROM custom_phrases;").map_err(|e| format!("clear custom_phrases: {e}"))?; }
@@ -640,13 +658,25 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             "INSERT INTO sync_scheme_floors (scheme, cleared_before_epoch, reset_floor)
                              VALUES (?1, ?2, ?3)
                              ON CONFLICT(scheme) DO UPDATE SET
-                                 cleared_before_epoch = MAX(sync_scheme_floors.cleared_before_epoch, excluded.cleared_before_epoch),
-                                 reset_floor = MAX(sync_scheme_floors.reset_floor, excluded.reset_floor)",
+                                 cleared_before_epoch = CASE
+                                     WHEN excluded.cleared_before_epoch > sync_scheme_floors.cleared_before_epoch
+                                          OR (excluded.cleared_before_epoch = sync_scheme_floors.cleared_before_epoch
+                                              AND excluded.reset_floor > sync_scheme_floors.reset_floor)
+                                     THEN excluded.cleared_before_epoch
+                                     ELSE sync_scheme_floors.cleared_before_epoch
+                                 END,
+                                 reset_floor = CASE
+                                     WHEN excluded.cleared_before_epoch > sync_scheme_floors.cleared_before_epoch
+                                          OR (excluded.cleared_before_epoch = sync_scheme_floors.cleared_before_epoch
+                                              AND excluded.reset_floor > sync_scheme_floors.reset_floor)
+                                     THEN excluded.reset_floor
+                                     ELSE sync_scheme_floors.reset_floor
+                                 END",
                             params![scheme.as_str(), cleared_at as i64, scheme_reset_floor as i64],
                         )
                         .map_err(|e| format!("clear_scheme_habits floor: {e}"))?;
                         tx.execute(
-                            "DELETE FROM sync_forget_tombstones WHERE scheme = ?1 AND forgotten_at_secs <= ?2 AND reset_floor <= ?3",
+                            "DELETE FROM sync_forget_tombstones WHERE scheme = ?1 AND (forgotten_at_secs < ?2 OR (forgotten_at_secs = ?2 AND reset_floor <= ?3))",
                             params![scheme.as_str(), cleared_at as i64, scheme_reset_floor as i64],
                         )
                         .map_err(|e| format!("clear_scheme_habits tombstones: {e}"))?;
@@ -659,10 +689,16 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                 WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("sync import tx: {e}"))?;
-                        upsert_meta_u64_max(&tx, "cleared_before_epoch", cleared_before_epoch)
-                            .map_err(|e| format!("sync import tombstone: {e}"))?;
-                        upsert_meta_u64_max(&tx, "reset_floor", reset_floor)
-                            .map_err(|e| format!("sync import reset_floor: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![cleared_before_epoch.min(crate::MAX_PERSISTENT_U64).to_string()],
+                        )
+                        .map_err(|e| format!("sync import tombstone: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
+                        )
+                        .map_err(|e| format!("sync import reset_floor: {e}"))?;
                         upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
                             .map_err(|e| format!("sync import causal_gen: {e}"))?;
                         tx.execute_batch("DELETE FROM sync_scheme_floors; DELETE FROM sync_forget_tombstones;")
