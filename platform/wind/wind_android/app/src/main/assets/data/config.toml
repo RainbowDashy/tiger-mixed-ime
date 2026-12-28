@@ -18,7 +18,6 @@ enable_user_learning = true
 enable_fast_phrases = true
 quick_symbol_auto_commit = true
 beam_width = 48
-freeze_horizon_keys = 8
 page_size = 8
 
 [debug]

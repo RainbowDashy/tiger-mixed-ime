@@ -26,7 +26,6 @@ class FactoryConfigSyncTest {
             "tiger.enable_user_learning",
             "tiger.quick_symbol_auto_commit",
             "tiger.beam_width",
-            "tiger.freeze_horizon_keys",
             "tiger.page_size",
             "debug.log_level",
         )
@@ -55,7 +54,6 @@ class FactoryConfigSyncTest {
         assertEquals(true, cfg.getBoolean("tiger.enable_user_learning"))
         assertEquals(true, cfg.getBoolean("tiger.quick_symbol_auto_commit"))
         assertTrue((cfg.getLong("tiger.beam_width") ?: 0L) in 16L..128L)
-        assertTrue((cfg.getLong("tiger.freeze_horizon_keys") ?: 0L) in 4L..32L)
         assertTrue((cfg.getLong("tiger.page_size") ?: 0L) in 4L..64L)
     }
 }

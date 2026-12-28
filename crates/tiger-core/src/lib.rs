@@ -595,12 +595,7 @@ impl Engine {
         };
 
         if !prefix_cmp.is_empty() && suffix_alts.is_empty() {
-            let mut unfrozen_cfg = config.clone();
-            unfrozen_cfg.freeze_horizon_keys = usize::MAX / 2;
-            let uf_snap = session::replay_keystrokes_readonly(self, keystrokes, &unfrozen_cfg).snapshot(self);
-            let uf_top1 = uf_snap.candidates.first().map(|c| format!("{}{}", uf_snap.committed_history, c.text)).unwrap_or(uf_snap.committed_history);
-            let stage = if norm_alts.contains(&decoder::strip_spaces(&uf_top1)) { WaterfallStage::FreezeLockMiss } else { WaterfallStage::ModelRankMiss };
-            return WaterfallCaseDiag { stage, stage1_rank: None, score_deficit: None };
+            return WaterfallCaseDiag { stage: WaterfallStage::ModelRankMiss, stage1_rank: None, score_deficit: None };
         }
         if segments.is_empty() {
             return WaterfallCaseDiag { stage: WaterfallStage::DictOrGateMiss, stage1_rank: None, score_deficit: None };
@@ -608,7 +603,7 @@ impl Engine {
         let (dict, comp2_override) = self.dict_and_compound2_for_scheme(config.input_scheme);
         let (pack_overlay, _) = self.packs.resolve_overlay(&config.enabled_packs, dict);
         decoder::diagnose_waterfall_segments(
-            &segments, committed_prefix, sess.frozen_prefix_slice(), sess.step_telemetry_ref(),
+            &segments, committed_prefix, sess.step_telemetry_ref(),
             &suffix_alts, config, dict, &self.lexicon, &self.lm, &self.companion, &self.store, &pack_overlay, comp2_override,
         )
     }
@@ -813,14 +808,22 @@ mod tests {
     }
 
     #[test]
-    fn test_chime_freeze_horizon_and_enter_raw_commit() {
+    fn test_long_sentence_preedit_and_enter_raw_commit() {
         let engine = sample_engine();
-        let mut session = Session::new(DecodeConfig { freeze_horizon_keys: 6, ..DecodeConfig::default() });
+        let mut session = Session::new(DecodeConfig::default());
         let snap = type_str(&mut session, &engine, "wfjgvzhssmgty");
         assert_eq!(snap.candidates[0].text, "写个服务调用");
-        assert!(snap.candidates[0].spans[..3].iter().all(|s| s.is_frozen) && snap.preedit_segments[0].style == "frozen_zh");
+        assert_eq!(snap.preedit_segments[0].style, "active_zh");
         let enter_snap = reset_and_type(&mut session, &engine, "'go'jr\n");
         assert_eq!((enter_snap.committed.as_deref(), enter_snap.mode), (Some("gojr"), InputMode::Idle));
+    }
+
+    #[test]
+    fn test_decode_config_ignores_legacy_freeze_fields() {
+        let legacy_json = r#"{"freeze_horizon_keys": 12, "freeze_min_score_gap": 1.8, "beam_width": 64, "pangu_spacing": false}"#;
+        let parsed: DecodeConfig = serde_json::from_str(legacy_json).expect("legacy freeze fields should be ignored");
+        assert_eq!((parsed.beam_width, parsed.pangu_spacing), (64, false));
+        assert_eq!(parsed.page_size, DecodeConfig::default().page_size);
     }
 
     #[test]
@@ -1134,19 +1137,17 @@ mod tests {
             "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-6.5\nU\t泻\t-8.5\nU\t个\t-5.1\nU\t服\t-7.1\nU\t务\t-6.9\nU\t调\t-7.2\nU\t用\t-5.9\nU\t代\t-6.8\nU\t码\t-7.8\nU\t竹\t-7.5\nU\t诉\t-7.5\nB\t写个\t-2.0\nB\t服务\t-1.0\nB\t调用\t-1.1\nB\t代码\t-0.9\nW\t服务\t2.0\nW\t调用\t2.0\nW\t代码\t2.0\n",
         );
         let mut session = Session::new(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
-        let (mut prev_keys, mut prev_frozen, mut reuse_hits, mut reuse_eligible) = (0, 0, 0, 0);
+        let (mut prev_keys, mut reuse_hits, mut reuse_eligible) = (0, 0, 0);
         for ch in "wfjgvzhssmgty".chars() {
-            let cur_frozen = session.last_step_telemetry().3;
             let snap = session.handle_key(&engine, KeyAction::Char { ch });
             if prev_keys >= 2 {
                 reuse_eligible += 1;
                 reuse_hits += usize::from(session.last_prefix_reused_keys() > 0);
-                if cur_frozen == prev_frozen { assert_eq!(session.last_prefix_reused_keys(), prev_keys); }
+                assert_eq!(session.last_prefix_reused_keys(), prev_keys);
             }
-            prev_frozen = cur_frozen;
             prev_keys = snap.active_key_count;
         }
-        assert!(reuse_hits >= 9 && reuse_eligible == 11);
+        assert!(reuse_hits == 11 && reuse_eligible == 11);
 
         let mut bs_sess = Session::new(session.config().clone());
         type_str(&mut bs_sess, &engine, "wfjgvzhs");
@@ -1275,20 +1276,6 @@ mod tests {
     }
 
     #[test]
-    fn test_waterfall_freeze_lock_attribution() {
-        let engine = mk_engine(
-            "...\n甲\t2000000\taa\n乙\t500000\taa\n丙\t1000000\tbb\n丁\t1000000\tcc\n", "",
-            "U\t甲\t-3.0\nU\t乙\t-7.5\nU\t丙\t-4.5\nU\t丁\t-4.5\nB\t甲丙\t-1.5\nB\t丙丁\t-2.0\nT\t乙丙丁\t-0.1\nW\t乙丙丁\t18.0\n",
-        );
-        let cfg = DecodeConfig { enable_user_learning: false, freeze_horizon_keys: 2, freeze_min_score_gap: 0.0, ..DecodeConfig::default() };
-        let mut session = Session::new(cfg.clone());
-        assert_eq!(type_str(&mut session, &engine, "aabbcc").candidates[0].text, "甲丙丁");
-        assert!(session.last_step_telemetry().3 > 0);
-        let diag = engine.diagnose_waterfall("aabbcc", &["乙丙丁".to_string()], &cfg, Some(&session));
-        assert_eq!((diag.stage, diag.stage1_rank), (WaterfallStage::FreezeLockMiss, Some(1)));
-    }
-
-    #[test]
     fn test_waterfall_beam_prune_attribution() {
         let (mut yaml, mut lm_tsv, mut c_chars) = (String::from("...\n"), String::new(), Vec::new());
         for i in 0..16u32 {
@@ -1325,7 +1312,7 @@ mod tests {
 
         let mut sess_gated = Session::new(cfg.clone());
         assert_eq!(type_str(&mut sess_gated, &engine, "jr").candidates[0].text, "人");
-        let (esc, s1_top1, s1_gap, _) = sess_gated.last_step_telemetry();
+        let (esc, s1_top1, s1_gap) = sess_gated.last_step_telemetry();
         assert!(!esc && s1_top1 == Some("人") && s1_gap.is_some());
         let diag_gate = engine.diagnose_waterfall("jr", &["仅".to_string()], &cfg, Some(&sess_gated));
         assert_eq!((diag_gate.stage, diag_gate.stage1_rank), (WaterfallStage::NeuralGateBlock, Some(2)));
@@ -1891,7 +1878,7 @@ U\t蛋\t-7.5\t-0.3
         assert_eq!(type_str(&mut s_trad, &engine, "yjuu").candidates[0].text, "也就是說");
 
         // 5. Typing past an active 3/4-key fast phrase (`PrefixReuse`) and backspacing back
-        let mut s_prefix = Session::new(DecodeConfig { freeze_horizon_keys: 2, ..DecodeConfig::default() });
+        let mut s_prefix = Session::new(DecodeConfig::default());
         assert_eq!(type_str(&mut s_prefix, &engine, "wsm").candidates[0].text, "为什么");
         let s_ext = type_str(&mut s_prefix, &engine, "ov");
         assert_ne!(s_ext.candidates[0].spans[0].kind, SpanKind::FastPhrase);
@@ -1900,7 +1887,7 @@ U\t蛋\t-7.5\t-0.3
         assert_eq!(s_back.candidates[0].text, "为什么");
         assert_eq!(s_back.candidates[0].spans[0].kind, SpanKind::FastPhrase);
 
-        let mut s_p4 = Session::new(DecodeConfig { freeze_horizon_keys: 2, ..DecodeConfig::default() });
+        let mut s_p4 = Session::new(DecodeConfig::default());
         assert_eq!(type_str(&mut s_p4, &engine, "yjuu").candidates[0].text, "也就是说");
         let s_ext4 = type_str(&mut s_p4, &engine, "ov");
         assert_ne!(s_ext4.candidates[0].spans[0].kind, SpanKind::FastPhrase);
@@ -2586,36 +2573,29 @@ U\t蛋\t-7.5\t-0.3
         let ba_nb = nb.iter().find(|e| e.ch == "吧").expect("吧 recorded in notebook");
         assert_eq!((ba_nb.short_code.as_str(), ba_nb.full_code.as_str()), ("ba", "badm"));
 
-        // 8. Incremental prefix reuse + Backspace parity (including effective 12-key freeze horizon unfreezing) under MohuZrm.
-        let mohu_freeze_cfg = DecodeConfig {
+        // 8. Incremental prefix reuse + Backspace parity under MohuZrm.
+        let mohu_cfg = DecodeConfig {
             input_scheme: InputScheme::MohuZrm,
             enable_user_learning: false,
-            freeze_horizon_keys: 8, // effective 12 under MohuZrm
-            freeze_min_score_gap: 0.0,
             ..DecodeConfig::default()
         };
         let long_keys = "dajxhctmqivfbhaa"; // 16 keys -> 8 chars: 大家好天气真棒啊
-        let mut s_inc = Session::new(mohu_freeze_cfg.clone());
+        let mut s_inc = Session::new(mohu_cfg.clone());
         let snap16 = type_str(&mut s_inc, long_keys);
         assert_eq!(snap16.candidates[0].text, "大家好天气真棒啊");
-        assert!(
-            s_inc.frozen_prefix_slice().last().is_some_and(|fc| fc.raw_end <= 4),
-            "16 keys with effective 12-key horizon should freeze at most raw_end<=4, got {:?}",
-            s_inc.frozen_prefix_slice()
-        );
-        // Backspace 4 keys down to 12 keys -> effective horizon = 12 - 12 = 0 -> frozen prefix must unfreeze completely!
+        let mut snap12_bs = snap16;
         for _ in 0..4 {
-            s_inc.handle_key(&engine, KeyAction::Backspace);
+            snap12_bs = s_inc.handle_key(&engine, KeyAction::Backspace);
         }
-        assert!(
-            s_inc.frozen_prefix_slice().is_empty(),
-            "Backspacing to 12 keys under MohuZrm effective 12-key horizon must clear frozen prefix, got {:?}",
-            s_inc.frozen_prefix_slice()
-        );
-        let snap12_bs = s_inc.snapshot(&engine);
-        let mut s_fresh12 = Session::new(mohu_freeze_cfg);
+        let mut s_fresh12 = Session::new(mohu_cfg);
         let snap12_fresh = type_str(&mut s_fresh12, &long_keys[..12]);
         assert_eq!(snap12_bs.candidates[0].text, snap12_fresh.candidates[0].text);
+        assert!(
+            (snap12_bs.candidates[0].score - snap12_fresh.candidates[0].score).abs() < 1e-9,
+            "MohuZrm Backspace incremental score must match fresh decode: bs={} fresh={}",
+            snap12_bs.candidates[0].score,
+            snap12_fresh.candidates[0].score
+        );
     }
 
     #[test]

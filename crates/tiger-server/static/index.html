@@ -83,7 +83,6 @@
     @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
     .pre-seg { display: inline-flex; align-items: baseline; gap: 3px; padding: 0 4px 1px; margin: 0 2px; font-family: var(--mono); font-size: 0.92em; }
-    .pre-frozen { background: var(--accent-soft); border-bottom: 2px solid var(--accent); color: var(--text); }
     .pre-active { border-bottom: 2px dashed var(--accent); }
     .pre-en { border-bottom: 2px dashed var(--seal); color: var(--seal); }
     .pre-raw { border-bottom: 2px dotted var(--text-faint); color: var(--text-muted); }
@@ -142,7 +141,6 @@
     .xray-card.top { border-color: var(--accent); }
     .xray-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
     .span-box { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); padding: 6px 8px; min-width: 118px; display: flex; flex-direction: column; gap: 3px; }
-    .span-box.frozen { border-left: 3px solid var(--accent); }
     .span-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
     .span-scores { display: flex; flex-wrap: wrap; gap: 3px 7px; padding-top: 4px; border-top: 1px solid var(--border); font: 11px/1.4 var(--mono); color: var(--text-muted); }
     .sc-pos { color: var(--ok-fg); font-weight: 600; }
@@ -214,7 +212,7 @@
           <div class="ime-dock">
             <div class="ime-meta">
               <div class="poke-group"><span class="tag">RAW</span><span class="raw-stream" id="rawStream">(空缓冲)</span></div>
-              <span class="mono" id="bufferMeta">0 键 · 冻结窗 8 键</span>
+              <span class="mono" id="bufferMeta">0 键</span>
             </div>
             <div class="cand-strip" id="candidateStrip"><div class="cand-empty">直接敲击虎码、英文、反引号拼音反查或分号快符…</div></div>
             <span class="event-note" id="lastEventNote">空格上屏 · 单引号包裹英文 · 句中分号顶屏 · 反引号拼音反查 · -/= 翻页</span>
@@ -345,9 +343,9 @@
       const DEFAULT_CONFIG = {
         redundant3_penalty: 1.8, redundant4_penalty: 2.4, rare4_protection_bonus: 0.6, rank_penalty_beta: 0.85,
         cs_gate_2letter: 3.2, cs_gate_3letter: 1.25, cs_gate_4letter: 0.75, cs_bonus_5plus: 0.6,
-        char_reward: 1.6, freeze_horizon_keys: 8, beam_width: 48,
+        char_reward: 1.6, beam_width: 48,
         pangu_spacing: true, smart_punctuation: true, enable_user_learning: true, user_learning_scale: 1.0,
-        quick_symbol_auto_commit: true, freeze_min_score_gap: 1.2, enable_post_filters: true,
+        quick_symbol_auto_commit: true, enable_post_filters: true,
         traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [], enable_fast_phrases: true, input_scheme: "tiger"
       };
 
@@ -366,7 +364,6 @@
         { key: "redundant4_penalty", label: "四码冗余降权 (nats)", min: 0, max: 5, step: 0.05, fmt: (v) => Number(v).toFixed(2) },
         { key: "cs_gate_3letter", label: "三字母全小写英文门槛", min: 0, max: 4, step: 0.05, fmt: (v) => Number(v).toFixed(2) },
         { key: "cs_gate_4letter", label: "四字母全小写英文门槛", min: 0, max: 4, step: 0.05, fmt: (v) => Number(v).toFixed(2) },
-        { key: "freeze_horizon_keys", label: "视野冻结窗键数", min: 4, max: 16, step: 1, int: true, fmt: (v) => `${v} 键` },
       ];
 
       const FALLBACK_SCENARIOS = [
@@ -540,14 +537,14 @@
         } else {
           if (history) html += `<span>${esc(history)}</span>`;
           for (const seg of segs) {
-            const st = String(seg.style || ""), frozen = Boolean(seg.frozen) || st === "frozen_zh", badge = seg.badge ? String(seg.badge) : "";
+            const st = String(seg.style || ""), badge = seg.badge ? String(seg.badge) : "";
             if (st === "en_verbatim" || badge === "EN") {
               const d = String(seg.display || "");
               html += `<span class="pre-seg pre-capsule">${esc(d.startsWith("[EN:") ? d : `[EN: ${d}]`)}</span>`;
             } else if (st === "py_lookup" || st === "quick_sym") {
               html += `<span class="pre-seg pre-capsule"><span class="seg-tag">${esc(badge || (st === "py_lookup" ? "拼" : "符"))}</span><span>${esc(seg.display)}</span></span>`;
             } else {
-              const cls = frozen ? "pre-frozen" : (st === "en_auto" || st === "en_cap") ? "pre-en" : st === "tail_raw" ? "pre-raw" : "pre-active";
+              const cls = (st === "en_auto" || st === "en_cap") ? "pre-en" : st === "tail_raw" ? "pre-raw" : "pre-active";
               html += `<span class="pre-seg ${cls}"><span>${esc(seg.display)}</span>${badge && badge !== "EN" ? `<span class="seg-tag">${esc(badge)}</span>` : ""}</span>`;
             }
           }
@@ -574,8 +571,7 @@
 
         const totalPages = Math.max(1, Number(snap.total_pages || 1));
         const pageIdx = Math.min(totalPages - 1, Math.max(0, Number(snap.page_index || 0)));
-        const freezeN = snap.config ? snap.config.freeze_horizon_keys : 8;
-        $("bufferMeta").textContent = `${snap.active_key_count || 0} 键 · 冻结窗 ${freezeN} 键${totalPages > 1 ? ` · 第 ${pageIdx + 1}/${totalPages} 页` : ""}`;
+        $("bufferMeta").textContent = `${snap.active_key_count || 0} 键${totalPages > 1 ? ` · 第 ${pageIdx + 1}/${totalPages} 页` : ""}`;
 
         const strip = $("candidateStrip"), cands = Array.isArray(snap.candidates) ? snap.candidates : [];
         if (!cands.length) { strip.innerHTML = `<div class="cand-empty">直接敲击虎码、英文、反引号拼音反查或分号快符…</div>`; return; }
@@ -606,8 +602,8 @@
             const csCls = sp.cs_delta < -0.001 ? "sc-neg" : sp.cs_delta > 0.001 ? "sc-pos" : "";
             const hab = Math.abs(u) > 0.0005 ? `<span class="${u > 0 ? "sc-pos" : "sc-bad"}">Hab:${fmtSigned(u)}</span>` : "";
             const ann = sp.annotation ? `<div style="font-size:11px;color:var(--warn-fg)">${esc(sp.annotation)}</div>` : "";
-            return `<div class="span-box${sp.is_frozen ? " frozen" : ""}"><div class="span-top"><strong>${esc(sp.surface)}</strong><code class="mono" style="font-size:11.5px;color:var(--accent)">[${esc(sp.raw_code)}]</code></div>` +
-              `<div style="display:flex;gap:4px;flex-wrap:wrap"><span class="tag">${esc(k)}</span>${sp.is_frozen ? '<span class="tag">冻</span>' : ""}${rk ? `<span class="tag">${esc(rk)}</span>` : ""}</div>` +
+            return `<div class="span-box"><div class="span-top"><strong>${esc(sp.surface)}</strong><code class="mono" style="font-size:11.5px;color:var(--accent)">[${esc(sp.raw_code)}]</code></div>` +
+              `<div style="display:flex;gap:4px;flex-wrap:wrap"><span class="tag">${esc(k)}</span>${rk ? `<span class="tag">${esc(rk)}</span>` : ""}</div>` +
               `${ann}<div class="span-scores"><span>LM:${fmtSigned(sp.lm_score)}</span><span class="${tierCls}">Tier:${fmtSigned(sp.tier_delta)}</span>` +
               `<span class="${sp.rank_penalty < -0.001 ? "sc-neg" : ""}">Rank:${fmtSigned(sp.rank_penalty)}</span><span class="${csCls}">CS:${fmtSigned(sp.cs_delta)}</span>` +
               `${hab}<span class="sc-sum">Σ:${fmtSigned(sp.total_span_score)}</span></div></div>`;

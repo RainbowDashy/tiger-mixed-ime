@@ -81,7 +81,7 @@ class SentenceSnapshot:
     stem2: bool
     has_fivegram: bool
     beam_width: int
-    freeze_horizon_keys: int
+    freeze_horizon_keys: int | None
     top_k: int
     committed_prefix: str
     left_context: str
@@ -221,7 +221,7 @@ def load_nbest_dataset(path: str | Path, score_tol: float = 0.02) -> DatasetBund
                 keystrokes=str(obj.get("keystrokes", "")), code_mode=str(obj.get("code_mode", "standard")),
                 app_profile=str(obj.get("app_profile", "general")), stem2=bool(obj.get("stem2", False)),
                 has_fivegram=bool(obj.get("has_fivegram", False)), beam_width=int(obj.get("beam_width", 48)),
-                freeze_horizon_keys=int(obj.get("freeze_horizon_keys", 8)), top_k=int(obj.get("top_k", max(len(candidates), 1))),
+                freeze_horizon_keys=(int(obj["freeze_horizon_keys"]) if obj.get("freeze_horizon_keys") is not None else None), top_k=int(obj.get("top_k", max(len(candidates), 1))),
                 committed_prefix=committed_prefix, left_context=left_context,
                 reported_hit_rank=(int(hr) if hr is not None else None), candidates=candidates, oracle_exp_cand=oracle_exp_cand,
             ))
@@ -695,10 +695,13 @@ def evaluate_dataset(
         for cn, st in sorted(by_cat.items())
     ]
     sr = rows[0]
+    snapshot_meta: dict[str, Any] = {"code_mode": sr.code_mode, "app_profile": sr.app_profile, "stem2": sr.stem2, "has_fivegram": sr.has_fivegram, "beam_width": sr.beam_width, "max_score_residual": round(bundle.max_score_residual, 6)}
+    if sr.freeze_horizon_keys is not None:
+        snapshot_meta["freeze_horizon_keys"] = sr.freeze_horizon_keys
     return {
         "dataset": bundle.name, "path": bundle.path, "mode": mode_label, "is_oracle_upper_bound": is_oracle_upper_bound,
         "sentences": n, "pool_k": eff_k_max,
-        "snapshot_meta": {"code_mode": sr.code_mode, "app_profile": sr.app_profile, "stem2": sr.stem2, "has_fivegram": sr.has_fivegram, "beam_width": sr.beam_width, "freeze_horizon_keys": sr.freeze_horizon_keys, "max_score_residual": round(bundle.max_score_residual, 6)},
+        "snapshot_meta": snapshot_meta,
         "params": params.to_dict(),
         "metrics": {
             "cur_at_1_hits": cur1, "cur_at_1": round(cur1 / denom, 6), "cur_at_1_wilson95": [round(ci_cur[0], 6), round(ci_cur[1], 6)],
@@ -746,7 +749,8 @@ def print_detailed_report(rep: dict[str, Any], show_examples: int) -> None:
     meta, m, d, p, k = rep["snapshot_meta"], rep["metrics"], rep["decomposition"], rep["params"], rep["pool_k"]
     tag = " [ORACLE GRID UPPER BOUND - IN-SPLIT TUNED, NOT BLIND HOLDOUT!]" if rep["is_oracle_upper_bound"] else f" [{rep['mode']}]"
     print(f"\n--- Dataset: {rep['dataset']} ({rep['sentences']} sentences){tag} ---")
-    print(f"Snapshot   : code_mode={meta['code_mode']}, profile={meta['app_profile']}, stem2={meta['stem2']}, fivegram={meta['has_fivegram']}, beam={meta['beam_width']}, freeze={meta['freeze_horizon_keys']}, K={k}")
+    freeze_str = f", freeze={meta['freeze_horizon_keys']}" if "freeze_horizon_keys" in meta else ""
+    print(f"Snapshot   : code_mode={meta['code_mode']}, profile={meta['app_profile']}, stem2={meta['stem2']}, fivegram={meta['has_fivegram']}, beam={meta['beam_width']}{freeze_str}, K={k}")
     print(f"Params     : alpha={p['alpha']}, beta={p['lm_scale_beta']}, gamma={p['char_bonus_gamma']}, eos_w={p['closure_weight']}, tau={p['margin_tau']}, sym_guard={p['symmetry_guard']}")
     print(f"Stage-1    : Cur@1={_pct(m['cur_at_1']).strip()} (no-case {_pct(m['cur_at_1_nocase']).strip()}) | Hit@5={_pct(m['hit_at_5']).strip()} | Hit@8={_pct(m['hit_at_8']).strip()} | Hit@{k}={_pct(m['hit_at_k']).strip()}")
     print(f"Teacher    : T_Rerank@8={_pct(m['t_rerank_at_8']).strip()} ({_signed_pp(d['rerank_gain_at_8'])}) | T_Rerank@{k}={_pct(m['t_rerank_at_k']).strip()} ({_signed_pp(d['rerank_gain_at_k'])}, +{d['rerank_wins']}W/-{d['rerank_regressions']}L) | T_Oracle+Exp={_pct(m['t_oracle_exp']).strip()}")
@@ -852,7 +856,7 @@ def _make_row(index: int, category: str, expected: list[str], keystrokes: str, h
     return {
         "schema": SCHEMA_VERSION, "index": index, "category": category, "expected": expected,
         "keystrokes": keystrokes, "code_mode": "standard", "app_profile": "general", "stem2": False,
-        "has_fivegram": False, "beam_width": 48, "freeze_horizon_keys": 8, "top_k": 16,
+        "has_fivegram": False, "beam_width": 48, "top_k": 16,
         "committed_prefix": "", "hit_rank": hit_rank, "candidates": candidates,
     }
 

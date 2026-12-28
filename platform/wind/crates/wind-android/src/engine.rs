@@ -2103,9 +2103,6 @@ impl TigerMobileEngine {
                 "tiger.beam_width" => {
                     self.config_set(&key, ConfigValue::Int { v: def.beam_width as i64 })?;
                 }
-                "tiger.freeze_horizon_keys" => {
-                    self.config_set(&key, ConfigValue::Int { v: def.freeze_horizon_keys as i64 })?;
-                }
                 "tiger.page_size" => {
                     self.config_set(&key, ConfigValue::Int { v: def.page_size as i64 })?;
                 }
@@ -2180,11 +2177,6 @@ impl TigerMobileEngine {
                 options: Vec::new(),
             },
             ConfigField {
-                key: "tiger.freeze_horizon_keys".into(),
-                ty: "int".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
                 key: "tiger.page_size".into(),
                 ty: "int".into(),
                 options: Vec::new(),
@@ -2228,7 +2220,6 @@ impl TigerMobileEngine {
             "tiger.enable_fast_phrases" => Some(cfg.enable_fast_phrases.to_string()),
             "tiger.quick_symbol_auto_commit" => Some(cfg.quick_symbol_auto_commit.to_string()),
             "tiger.beam_width" => Some(cfg.beam_width.to_string()),
-            "tiger.freeze_horizon_keys" => Some(cfg.freeze_horizon_keys.to_string()),
             "tiger.page_size" => Some(cfg.page_size.to_string()),
             _ => None,
         }
@@ -2268,9 +2259,6 @@ impl TigerMobileEngine {
             }
             ("tiger.beam_width", ConfigValue::Int { v }) => {
                 cfg.beam_width = v.clamp(16, 128) as usize;
-            }
-            ("tiger.freeze_horizon_keys", ConfigValue::Int { v }) => {
-                cfg.freeze_horizon_keys = v.clamp(4, 32) as usize;
             }
             ("tiger.page_size", ConfigValue::Int { v }) => {
                 cfg.page_size = v.clamp(4, 64) as usize;
@@ -2853,7 +2841,7 @@ fn format_candidate_comment(cand: &CandidateView) -> String {
 
 fn render_config_toml(cfg: &DecodeConfig, log_level: &str) -> String {
     format!(
-        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\ninput_scheme = {:?}\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nenable_fast_phrases = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\nfreeze_horizon_keys = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
+        "[input]\ns2t = {}\nchinese_punctuation = {}\n\n[tiger]\ninput_scheme = {:?}\nsmart_punctuation = {}\npangu_spacing = {}\ntraditional_output = {}\nenable_user_learning = {}\nenable_fast_phrases = {}\nquick_symbol_auto_commit = {}\nbeam_width = {}\npage_size = {}\n\n[debug]\nlog_level = {:?}\n",
         cfg.traditional_output,
         cfg.smart_punctuation,
         cfg.input_scheme.as_str(),
@@ -2864,7 +2852,6 @@ fn render_config_toml(cfg: &DecodeConfig, log_level: &str) -> String {
         cfg.enable_fast_phrases,
         cfg.quick_symbol_auto_commit,
         cfg.beam_width,
-        cfg.freeze_horizon_keys,
         cfg.page_size,
         log_level,
     )

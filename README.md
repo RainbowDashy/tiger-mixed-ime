@@ -12,14 +12,14 @@
 
 1. 双方案变长派生（虎码 + 魔虎·自然码）、4 键复合桥接与精准快词：
    - **虎码（`tiger`，默认）**：提供常用字前 2 码 / 前 3 码 / 4 码全码三级入口；26 个一简字的 2 码 `stem`（`我=tu`、`的=un`、`是=ot` 等）支持零开关自动识别：常规 `2/3/4` 混打下携带柔性降权以防误触，连续二码输入时自动切入内部 `2code` 解码通道零惩罚放行。支持全程 2 码盲打（如 `tutyzhmnxhgjyjjuabziwigg` -> `我用虎码整句输入效率很高`），在 2 码模式下通过零失真 4 键（`2+2`）复合词格网桥接（`ZhCompound2`）与可选开发者扩展词库（`data/packs/developer/`）保住句中冷门字词，也可在句中任意位置补第 3/4 码消歧，或忘记简码时直接打 4 码全码兜底。
-   - **魔虎·自然码（`mohu_zrm`）**：内置音形双拼整句方案（[data/mohu_zrm.dict.yaml](data/mohu_zrm.dict.yaml)），由 4 码 `YYXX` 自动派生 `YY` / `YYX` / `YYXX` 三级入口，带读音先验权重与生僻多音节隔离（`cruise_only_prefix` 防止二码误劫持同时保留三四码直达）、更宽槽位上限 `(64, 16, 10)` 与默认 12 键冻结窗，以及独立 `mohu_zrm:` SQLite 习惯命名空间，支持在设置页、命令行 `--scheme mohu-zrm` 与全平台外壳切换。
-   - **固定快词与简快码（`FastPhraseTable`）**：按输入方案严格隔离，仅在整串精确命中时于解码后注入候选（不污染词图、冻结窗与个人习惯库；`DecodeConfig.enable_fast_phrases` 默认开启，`sentence-bench` 评测默认关闭）。虎码内置 [data/fast_phrases.tsv](data/fast_phrases.tsv)（`2,577` 条：104 条虎码首根 1 键固定词/字含 `b/h/i/l/p/w` 6 个弱一简置顶 `#1`，以及自然码 3/4 键通用快词）；魔虎·自然码内置 [data/mohu_zrm_fast_phrases.tsv](data/mohu_zrm_fast_phrases.tsv)（`16,849` 条 1–4 键简快码）。两者均支持 `<user_dir>/{fast_phrases,mohu_zrm_fast_phrases}.tsv` 按码覆写或 `code<TAB>-` 禁用。
+   - **魔虎·自然码（`mohu_zrm`）**：内置音形双拼整句方案（[data/mohu_zrm.dict.yaml](data/mohu_zrm.dict.yaml)），由 4 码 `YYXX` 自动派生 `YY` / `YYX` / `YYXX` 三级入口，带读音先验权重与生僻多音节隔离（`cruise_only_prefix` 防止二码误劫持同时保留三四码直达）、更宽槽位上限 `(64, 16, 10)`，以及独立 `mohu_zrm:` SQLite 习惯命名空间，支持在设置页、命令行 `--scheme mohu-zrm` 与全平台外壳切换。
+   - **固定快词与简快码（`FastPhraseTable`）**：按输入方案严格隔离，仅在整串精确命中时于解码后注入候选（不污染词图与个人习惯库；`DecodeConfig.enable_fast_phrases` 默认开启，`sentence-bench` 评测默认关闭）。虎码内置 [data/fast_phrases.tsv](data/fast_phrases.tsv)（`2,577` 条：104 条虎码首根 1 键固定词/字含 `b/h/i/l/p/w` 6 个弱一简置顶 `#1`，以及自然码 3/4 键通用快词）；魔虎·自然码内置 [data/mohu_zrm_fast_phrases.tsv](data/mohu_zrm_fast_phrases.tsv)（`16,849` 条 1–4 键简快码）。两者均支持 `<user_dir>/{fast_phrases,mohu_zrm_fast_phrases}.tsv` 按码覆写或 `code<TAB>-` 禁用。
 2. 双轨英文混输与方案 A 边界键（`'` 与 `;`）：
    - 3+ 字母常用与技术英文（`rust` -> `Rust`、`github` -> `GitHub`、`macos` -> `macOS`、`review`）免切换自动与当前中文方案同轨竞争，支持后文反向消歧。
    - 单引号 `'` 支持纯小写短词刚性包裹（`写个'go'服务`）、大写生造标识符显式收尾（`调用MyRpc'接口`）以及句末免闭合（`提交'pr` + 空格）。
    - 空态 `;` 触发快符模式（`;a`–`;z` 直出符号、`; + 空格` 直出 `；`、`;;` 直出 `：`）；句中 `;` 自动顶屏 `#1` 整句并上屏中文分号 `；`（句中消歧直接补打第 3/4 码不断流）。
-3. 整句冻结窗、五阶 LM、BPE 神经重排与可抢占异步引擎：
-   - 整句留在预编辑区按空格一次性上屏，默认 8 键冻结窗（2 码模式 12 键）锁定稳定前文防跳动，自动插入中英边界半角空格，并内置 96 字滚动上下文缓存提升跨句专名连贯性。
+3. 整句预编辑、五阶 LM、BPE 神经重排与可抢占异步引擎：
+   - 整句留在预编辑区按空格一次性上屏，全程保留后文语义反向消歧前文的能力，自动插入中英边界半角空格，并内置 96 字滚动上下文缓存提升跨句专名连贯性。
    - 支持 `TGRLM06` 零头部 `G_2` 秩位打包紧凑五阶前缀树（`21.55 MiB` `tgrlm06-21m` / `26.88 MiB` `TGRLM06-Max` `tgrlm06-max`，`100%` 二阶闭环早退 + `ArenaNode` 提升式 `resolve_ctx`，兼容 `TGRLM05` `trie25m`/`trie48m`/`trie98m` 与 `TGRLM04`）与 `TGRNN03` 硬件分块多架构 SIMD BPE 神经重排模型（紧凑默认挂载 `Tiger-Qwen3-TGRNN03-10L` `22.66 MiB` `10L-512` `24K` BPE，高容量天花板 `Tiger-Qwen3-TGRNN03-20L` `145.10 MiB` `20L-1024` `32K` BPE，以及可选 `12L-640` `~35.2 MiB`；`272 B` `Tile4x128` 统一 `sdot.4s`/`vpmaddwd`/`simd128` 微核 + `WHT-128` 离群旋转 + 四工况 5 折 CV 校准 `Exact-Z` + `ComputeTeam` 行块并行与两阶段 KV-Trie slab 缓存复用，支持 `TIGER_NEURAL_THREADS` 控制线程数；同时兼容 `TGRNN02` 与 `TGRNN01`），配合 `TGRDCT01` v5 量化零拷贝全合一核心词典（`core.tigerdict` `9.27 MiB`，内嵌零拷贝 `TGRCMP01` 拆根、拼音反查与快符表）。当模型文件存在于 `data/` 时自动挂载，也可用 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` 切换。
    - 内置 `AsyncEngineHost` 两阶段可抢占异步运行时（Rust `process_key_fast`/`poll_refined`、HTTP `/api/key_fast` & `/api/poll_refined`、`platform/wind` 异步推送回调）：预编辑击键走极窄 `fast_preedit` 束宽立即返回一阶段候选并在后台最新覆盖精排；通过 2 槽 LRU `FullCachePool`、同代 Join、跨代热缓存接管与奇数键 `IncompleteTail` 豁免衔接前后台缓存；空格、首页 `#1` 选词与标点顶屏均保证完整二阶段上屏精度（翻页或 `#2+` 选词保持所见即所得），交互击键 `fast_p99` 低至 `0.132 ms`（`TGRLM06-Max + TGRNN03-10L`）/ `0.133 ms`（`TGRLM06-Max + TGRNN03-20L`）。
 4. 本地 `SQLite (WAL)` 个人习惯自学习、扩展领域词库与配套工具链（`crates/tiger-store`）：
@@ -79,7 +79,7 @@ npx wrangler pages deploy pages-dist --project-name tiger-mixed-ime
 
 仓库内置两套评测 CLI（均默认 `NOLEARN`，不污染用户自学习库）：
 
-- `sentence-bench`（[crates/tiger-core/src/bin/sentence-bench.rs](crates/tiger-core/src/bin/sentence-bench.rs)）：整句首选率（Top-1 / Wilson 95% CI）、Hit@5、字准确率（CER）、平均码长与逐键延迟（p50 / p99），默认关闭个人习惯学习与固定快词（`NOLEARN` + `enable_fast_phrases=false`），支持 `--scheme tiger|mohu-zrm` 与 `--waterfall` 11 阶段因果归因。
+- `sentence-bench`（[crates/tiger-core/src/bin/sentence-bench.rs](crates/tiger-core/src/bin/sentence-bench.rs)）：整句首选率（Top-1 / Wilson 95% CI）、Hit@5、字准确率（CER）、平均码长与逐键延迟（p50 / p99），默认关闭个人习惯学习与固定快词（`NOLEARN` + `enable_fast_phrases=false`），支持 `--scheme tiger|mohu-zrm` 与 `--waterfall` 10 阶段因果归因。
 - `ime-bench`（[crates/tiger-core/src/bin/ime-bench.rs](crates/tiger-core/src/bin/ime-bench.rs)）：冷启动耗时、RSS 内存占用、逐键/上屏微基准、`--code-mode 2code --paced-ms <ms>` 异步节奏上屏（Join / takeover / odd-key 统计）与退格编辑流吞吐。
 
 ```bash

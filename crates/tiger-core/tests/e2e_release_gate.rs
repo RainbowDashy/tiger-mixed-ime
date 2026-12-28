@@ -83,7 +83,8 @@ fn gate_config_backward_compat_migration() {
         "redundant3_penalty": 2.1, "redundant4_penalty": 2.7, "rare4_protection_bonus": 0.9,
         "rank_penalty_beta": 0.75, "cs_gate_2letter": 3.5, "cs_gate_3letter": 1.4,
         "cs_gate_4letter": 0.8, "cs_bonus_5plus": 0.65, "char_reward": 1.7,
-        "freeze_horizon_keys": 10, "beam_width": 64, "enable_1jian_stem2": true,
+        "freeze_horizon_keys": 10, "freeze_min_score_gap": 1.5,
+        "beam_width": 64, "enable_1jian_stem2": true,
         "pangu_spacing": false, "english_typo_correct": false, "app_profile": "general"
     }"#;
 
@@ -93,10 +94,9 @@ fn gate_config_backward_compat_migration() {
     assert!((migrated.redundant3_penalty - 2.1).abs() < 1e-9);
     assert!((migrated.redundant4_penalty - 2.7).abs() < 1e-9);
     assert!((migrated.rare4_protection_bonus - 0.9).abs() < 1e-9);
-    assert_eq!((migrated.freeze_horizon_keys, migrated.beam_width), (10, 64));
+    assert_eq!(migrated.beam_width, 64);
     assert!(!migrated.pangu_spacing);
 
-    assert!((migrated.freeze_min_score_gap - defaults.freeze_min_score_gap).abs() < 1e-9);
     assert!((migrated.user_learning_scale - defaults.user_learning_scale).abs() < 1e-9);
     assert_eq!(migrated.config_version, 1);
     assert_eq!(defaults.config_version, 1);
@@ -120,7 +120,7 @@ fn gate_config_backward_compat_migration() {
     let tmp_legacy = TempDirGuard::new("tiger_gate_cfg_legacy");
     fs::write(tmp_legacy.path.join("config.json"), legacy_json).unwrap();
     let loaded = load_persisted_config(&tmp_legacy.path);
-    assert_eq!((loaded.freeze_horizon_keys, loaded.beam_width, loaded.pangu_spacing), (10, 64, false));
+    assert_eq!((loaded.beam_width, loaded.pangu_spacing), (64, false));
 }
 
 #[test]
@@ -375,7 +375,6 @@ fn gate_post_decode_traditional_filter_and_dedup() {
             surface: text.to_string(),
             kind: SpanKind::Primary2,
             dict_rank: 1,
-            is_frozen: false,
             lm_score: score,
             tier_delta: 0.0,
             rank_penalty: 0.0,

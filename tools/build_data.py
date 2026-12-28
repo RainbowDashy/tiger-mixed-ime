@@ -553,10 +553,10 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
             ],
         },
         {
-            "id": "scenario_5_chime_freeze_horizon",
+            "id": "scenario_5_long_mixed_sentence",
             "index": 5,
-            "title": "Chime 式 8 键冻结窗长句稳定性",
-            "category": "8键前缀冻结窗",
+            "title": "长句中英连续混输与增量缓存",
+            "category": "长句连续混输",
             "target_text": "我们在macOS上用Rust开发虎码输入法",
             "expected_output": "我们在 macOS 上用 Rust 开发虎码输入法",
             "expected_output_no_pangu": "我们在macOS上用Rust开发虎码输入法",
@@ -566,8 +566,8 @@ def build_demo_sentences(tigress_rows: Sequence[Sequence[str]], out_path: Path) 
             "commit_key": "Space",
             "description": (
                 "14 个中英语义单元的长句连续混输（标准码 39 键 / 全二码前缀 33 键）："
-                "光标后方超过 8 键的历史前缀依次进入 Chime 式冻结区（我们在 -> macOS -> 上用 -> Rust），"
-                "消除长句尾部输入引起的前文闪烁跳变，同时尾部活跃窗口保持毫秒级束搜索解码。"
+                "整句保持全局语义上下文连贯（我们在 -> macOS -> 上用 -> Rust），"
+                "依靠增量前缀 DP 复用保持毫秒级束搜索解码。"
             ),
             "token_breakdown": s5_bd,
             "variants": [

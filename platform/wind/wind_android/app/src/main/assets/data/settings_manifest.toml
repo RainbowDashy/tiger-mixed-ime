@@ -1652,21 +1652,6 @@ step = 8
 page = "scheme_form"
 section = "解码参数"
 schemes = ["tiger"]
-key = "tiger.freeze_horizon_keys"
-source = "engine"
-type = "int"
-title = "长句冻结视窗"
-summary = "超过该键数且前缀唯一时冻结前段"
-detail = "连续输入超过该键数且前缀唯一时逐步冻结前段，保持长句低延迟。"
-min = 4
-max = 32
-step = 2
-unit = "键"
-
-[[item]]
-page = "scheme_form"
-section = "解码参数"
-schemes = ["tiger"]
 key = "tiger.page_size"
 source = "engine"
 type = "int"

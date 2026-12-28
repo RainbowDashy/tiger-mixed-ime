@@ -34,7 +34,7 @@ impl CodeMode {
 #[derive(Debug, Clone)]
 struct Args {
     data_dir: PathBuf, corpus_path: PathBuf, scheme: InputScheme, code_mode: CodeMode,
-    beam_width: Option<usize>, freeze_horizon: Option<usize>, top_k: usize,
+    beam_width: Option<usize>, top_k: usize,
     dump_nbest: Option<PathBuf>, limit: Option<usize>, seed: u64, show_errors: usize,
     record_path: Option<PathBuf>, tag: Option<String>, json_output: bool, only_category: Option<String>,
     neural_path: Option<PathBuf>, no_neural: bool,
@@ -51,7 +51,7 @@ impl Args {
         let mut scheme = InputScheme::Tiger;
         let mut code_mode = CodeMode::Standard;
         let (mut json_output, mut no_neural, mut waterfall, mut respect_left_ctx, mut fast_seq) = (false, false, false, false, false);
-        let (mut beam_width, mut freeze_horizon, mut top_k_opt, mut limit) = (None, None, None, None);
+        let (mut beam_width, mut top_k_opt, mut limit) = (None, None, None);
         let (mut dump_nbest, mut record_path, mut neural_path, mut tag, mut only_category) = (None, None, None, None, None);
         let (mut seed, mut show_errors) = (20261204u64, 15usize);
         let (mut neural_alpha, mut neural_eos_w, mut neural_gate) = (None, None, None);
@@ -71,7 +71,6 @@ impl Args {
                 }
                 "--code-mode" => code_mode = CodeMode::parse(cur.val("--code-mode")?)?,
                 "--beam-width" => beam_width = cur.pos_usize("--beam-width")?,
-                "--freeze-horizon" => freeze_horizon = Some(cur.parse_val("--freeze-horizon")?),
                 "--top-k" => top_k_opt = cur.pos_usize("--top-k")?,
                 "--dump-nbest" => dump_nbest = Some(cur.path("--dump-nbest")?),
                 "--limit" => limit = Some(cur.parse_val("--limit")?),
@@ -102,7 +101,7 @@ impl Args {
         }
         let top_k = top_k_opt.unwrap_or(if dump_nbest.is_some() { 16 } else { 5 });
         Ok(Self {
-            data_dir, corpus_path, scheme, code_mode, beam_width, freeze_horizon, top_k, dump_nbest,
+            data_dir, corpus_path, scheme, code_mode, beam_width, top_k, dump_nbest,
             limit, seed, show_errors, record_path, tag, json_output, only_category, neural_path, no_neural,
             neural_alpha, neural_eos_w, neural_gate, neural_lambda, neural_gamma, neural_bo_gate,
             waterfall, respect_left_ctx, fast_seq, packs,
@@ -121,7 +120,6 @@ OPTIONS:\n\
   --code-mode <mode>     Encoding mode: standard | 2code | full (default: standard)\n\
   --pack <id>            Enable an extra dictionary pack (repeatable, e.g. --pack developer)\n\
   --beam-width <N>       Override decoder beam width (default: 48)\n\
-  --freeze-horizon <N>   Override Chime-style freeze horizon keys (default: 8)\n\
   --top-k <K>            Candidate pool depth K >= 1 (default: 5, or 16 with --dump-nbest)\n\
   --dump-nbest <path>    Export per-sentence N-best candidates in tiger_nbest_v1 JSONL format\n\
   --limit <N>            Randomly sample N sentences (deterministic via --seed)\n\
@@ -294,13 +292,13 @@ struct WaterfallBucketSummary { stage: String, count: usize, share_of_errors_pct
 #[derive(Debug, Serialize)]
 struct WaterfallSummary {
     encode_oov_skipped: usize, evaluated: usize, top1_hits: usize, total_errors: usize,
-    freeze_active_cases: usize, freeze_active_pct: f64, neural_escalated_cases: usize, neural_escalated_pct: f64,
+    neural_escalated_cases: usize, neural_escalated_pct: f64,
     neural_rescues: usize, neural_regressions: usize, neural_net_gain: isize, buckets: Vec<WaterfallBucketSummary>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_waterfall_summary(
-    encode_oov_skipped: usize, evaluated: usize, top1_hits: usize, freeze_active_cases: usize,
+    encode_oov_skipped: usize, evaluated: usize, top1_hits: usize,
     neural_escalated_cases: usize, neural_rescues: usize, neural_regressions: usize,
     stage_counts: &BTreeMap<WaterfallStage, usize>,
 ) -> WaterfallSummary {
@@ -316,8 +314,7 @@ fn build_waterfall_summary(
     }).collect();
     assert_eq!(buckets.iter().map(|b| b.count).sum::<usize>(), total_errors);
     WaterfallSummary {
-        encode_oov_skipped, evaluated, top1_hits, total_errors, freeze_active_cases,
-        freeze_active_pct: (freeze_active_cases as f64) * 100.0 / eval_denom,
+        encode_oov_skipped, evaluated, top1_hits, total_errors,
         neural_escalated_cases, neural_escalated_pct: (neural_escalated_cases as f64) * 100.0 / eval_denom,
         neural_rescues, neural_regressions, neural_net_gain: (neural_rescues as isize) - (neural_regressions as isize),
         buckets,
@@ -339,7 +336,7 @@ struct NbestRecord<'a> {
     schema: &'static str, index: usize, category: &'a str, expected: &'a [String],
     keystrokes: &'a str, scheme: &'static str, code_mode: &'static str, has_fivegram: bool,
     #[serde(default)] has_neural: bool,
-    beam_width: usize, freeze_horizon_keys: usize, top_k: usize,
+    beam_width: usize, top_k: usize,
     left_context: &'a str, committed_prefix: &'a str, hit_rank: Option<usize>,
     bo_boost_mult: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,7 +349,6 @@ struct SentenceBenchReport {
     timestamp_unix: u64, tag: Option<String>, corpus: String, scheme: String, code_mode: String, has_fivegram: bool,
     #[serde(default)] has_neural: bool,
     #[serde(default)] beam_width: usize,
-    #[serde(default)] freeze_horizon_keys: usize,
     #[serde(default)] enabled_packs: Vec<String>,
     total_loaded: usize, evaluated: usize, skipped_oov: usize,
     top1_hits: usize, top1_rate: f64, top1_wilson95_low: f64, top1_wilson95_high: f64,
@@ -434,9 +430,9 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
     println!("Corpus       : {} (evaluated {}/{}, skipped OOV: {})", r.corpus, r.evaluated, r.total_loaded, r.skipped_oov);
     let packs_label = if r.enabled_packs.is_empty() { "none".to_string() } else { r.enabled_packs.join(",") };
     println!(
-        "Config       : scheme={}, code_mode={}, packs=[{}], fivegram={}, neural={}, beam={}, freeze={}, learning=OFF (NOLEARN)",
+        "Config       : scheme={}, code_mode={}, packs=[{}], fivegram={}, neural={}, beam={}, learning=OFF (NOLEARN)",
         r.scheme, r.code_mode, packs_label, if r.has_fivegram { "ON" } else { "OFF" },
-        if r.has_neural { "ON" } else { "OFF" }, r.beam_width, r.freeze_horizon_keys,
+        if r.has_neural { "ON" } else { "OFF" }, r.beam_width,
     );
 
     println!("\n--- Overall Sentence Metrics ---");
@@ -456,9 +452,6 @@ fn print_human(r: &SentenceBenchReport, show_errors: usize) {
 
     if let Some(ref wf) = r.waterfall {
         println!("\n--- Pipeline Waterfall Attribution ---");
-        if wf.freeze_active_cases > 0 {
-            println!("Freeze Active: {}/{} ({:.2}%)", wf.freeze_active_cases, wf.evaluated, wf.freeze_active_pct);
-        }
         if r.has_neural {
             println!(
                 "Neural Stage2: escalated {}/{} ({:.2}%) | rescues={} | regressions={} | net={:+}",
@@ -533,7 +526,6 @@ fn main() {
         page_size: args.top_k.max(8), enabled_packs: enabled_packs.clone(), ..DecodeConfig::default()
     };
     if let Some(bw) = args.beam_width { cfg.beam_width = bw; }
-    if let Some(fh) = args.freeze_horizon { cfg.freeze_horizon_keys = fh; }
 
     let (has_fivegram, has_neural) = (engine.has_fivegram(), engine.has_neural());
     let mut nbest_writer: Option<BufWriter<File>> = args.dump_nbest.as_ref().map(|path| {
@@ -548,7 +540,7 @@ fn main() {
     let (mut key_latencies_ns, mut sent_latencies_ns) = (Vec::new(), Vec::new());
     let (mut by_cat, mut by_len) = (BTreeMap::<String, GroupAccum>::new(), BTreeMap::<String, GroupAccum>::new());
     let mut errors: Vec<ErrorCase> = Vec::new();
-    let (mut freeze_active_cases, mut neural_escalated_cases, mut neural_rescues, mut neural_regressions) = (0, 0, 0, 0);
+    let (mut neural_escalated_cases, mut neural_rescues, mut neural_regressions) = (0, 0, 0);
     let mut stage_counts: BTreeMap<WaterfallStage, usize> = BTreeMap::new();
 
     for case in &cases {
@@ -608,7 +600,7 @@ fn main() {
             let rec = NbestRecord {
                 schema: "tiger_nbest_v1", index: eval_idx, category: &case.category, expected: &norm_alts,
                 keystrokes: &keystrokes, scheme: args.scheme.as_str(), code_mode: args.code_mode.as_str(),
-                has_fivegram, has_neural, beam_width: cfg.beam_width, freeze_horizon_keys: cfg.freeze_horizon_keys,
+                has_fivegram, has_neural, beam_width: cfg.beam_width,
                 top_k: args.top_k, left_context: initial_hist.as_str(), committed_prefix: prefix,
                 hit_rank: nbest_hit_rank,
                 bo_boost_mult: telem.stage2_bo_boost_mult,
@@ -623,8 +615,7 @@ fn main() {
 
         let (char_len, key_len) = (alt_cmps[0].chars().count(), keystrokes.chars().count());
         if args.waterfall {
-            let (neural_escalated, stage1_top1_opt, _, frozen_len) = session.last_step_telemetry();
-            freeze_active_cases += usize::from(frozen_len > 0);
+            let (neural_escalated, stage1_top1_opt, _) = session.last_step_telemetry();
             neural_escalated_cases += usize::from(neural_escalated);
             if let Some(s1_text) = stage1_top1_opt {
                 let s1_hit = alt_cmps.contains(&strip_spaces(&full_cand_text(s1_text)));
@@ -686,7 +677,7 @@ fn main() {
     let report = SentenceBenchReport {
         timestamp_unix, tag: args.tag.clone(), corpus: args.corpus_path.display().to_string(),
         scheme: args.scheme.as_str().to_string(), code_mode: args.code_mode.as_str().to_string(), has_fivegram, has_neural,
-        beam_width: cfg.beam_width, freeze_horizon_keys: cfg.freeze_horizon_keys, enabled_packs,
+        beam_width: cfg.beam_width, enabled_packs,
         total_loaded, evaluated, skipped_oov, top1_hits, top1_rate: top1_hits as f64 / n,
         top1_wilson95_low: ci_lo, top1_wilson95_high: ci_hi, top1_case_insensitive_rate: top1_ci_case as f64 / n,
         top5_hits, top5_rate: top5_hits as f64 / n, topk_k: args.top_k, topk_hits, topk_rate: topk_hits as f64 / n,
@@ -701,7 +692,7 @@ fn main() {
         by_category: by_cat.into_iter().map(|(k, v)| v.finalize(k)).collect(),
         by_length: by_len.into_iter().map(|(k, v)| v.finalize(k)).collect(),
         waterfall: args.waterfall.then(|| {
-            build_waterfall_summary(skipped_oov, evaluated, top1_hits, freeze_active_cases, neural_escalated_cases, neural_rescues, neural_regressions, &stage_counts)
+            build_waterfall_summary(skipped_oov, evaluated, top1_hits, neural_escalated_cases, neural_rescues, neural_regressions, &stage_counts)
         }),
         errors,
     };
@@ -745,13 +736,13 @@ mod tests {
     #[test]
     fn test_cli_flags_and_nbest_decomposition() {
         let a_default = Args::parse_from(Vec::<String>::new()).unwrap();
-        assert_eq!((a_default.top_k, a_default.beam_width, a_default.freeze_horizon), (5, None, None));
+        assert_eq!((a_default.top_k, a_default.beam_width), (5, None));
         let a_two_code = Args::parse_from(["--code-mode", "2code"].map(str::to_string)).unwrap();
         assert_eq!(a_two_code.code_mode, CodeMode::TwoCode);
 
         let parse = |xs: &[&str]| Args::parse_from(xs.iter().map(|s| s.to_string())).unwrap();
-        let a_dump = parse(&["--dump-nbest", "/tmp/out.jsonl", "--beam-width", "128", "--freeze-horizon", "999"]);
-        assert_eq!((a_dump.top_k, a_dump.beam_width, a_dump.freeze_horizon), (16, Some(128), Some(999)));
+        let a_dump = parse(&["--dump-nbest", "/tmp/out.jsonl", "--beam-width", "128"]);
+        assert_eq!((a_dump.top_k, a_dump.beam_width), (16, Some(128)));
 
         let a_ov = parse(&[
             "--dump-nbest", "/tmp/out.jsonl", "--top-k", "8", "--neural", "/tmp/model.tgrnn",
@@ -765,7 +756,7 @@ mod tests {
         assert!(a_nn.no_neural && a_nn.neural_path.is_none());
 
         let mk_span = |raw: &str, surf: &str, kind: SpanKind, lm: f64, tot: f64| SpanDebug {
-            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1, is_frozen: false,
+            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1,
             lm_score: lm, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: tot,
         };
         let s0 = mk_span("ko", "测", SpanKind::Primary2, -6.4, -4.8);
@@ -792,7 +783,7 @@ mod tests {
         let rec = NbestRecord {
             schema: "tiger_nbest_v1", index: 0, category: "test", expected: &["已测试".to_string()],
             keystrokes: "kosp", scheme: "tiger", code_mode: "standard", has_fivegram: true, has_neural: false,
-            beam_width: 64, freeze_horizon_keys: 24, top_k: 16, left_context: "", committed_prefix: "已",
+            beam_width: 64, top_k: 16, left_context: "", committed_prefix: "已",
             hit_rank: Some(1), bo_boost_mult: 0.5, top0_isolated_2char_w: Some(0.95), candidates: nbest,
         };
         let rec_json = serde_json::to_string(&rec).unwrap();
@@ -806,13 +797,13 @@ mod tests {
         assert!(Args::parse_from(vec!["--waterfall".to_string()]).unwrap().waterfall);
 
         let counts = BTreeMap::from([
-            (WaterfallStage::DictOrGateMiss, 2), (WaterfallStage::FreezeLockMiss, 1),
+            (WaterfallStage::DictOrGateMiss, 2), (WaterfallStage::BeamPruneMiss, 1),
             (WaterfallStage::HomocodeSymmetryTie, 3), (WaterfallStage::ModelRankMiss, 4),
         ]);
-        let wf = build_waterfall_summary(1, 100, 90, 12, 25, 7, 2, &counts);
+        let wf = build_waterfall_summary(1, 100, 90, 25, 7, 2, &counts);
         assert_eq!((wf.total_errors, wf.buckets.len(), wf.neural_net_gain), (10, WaterfallStage::ALL.len(), 5));
         assert_eq!(wf.buckets.iter().map(|b| b.count).sum::<usize>(), wf.total_errors);
-        assert!((wf.freeze_active_pct - 12.0).abs() < 1e-9 && (wf.neural_escalated_pct - 25.0).abs() < 1e-9);
+        assert!((wf.neural_escalated_pct - 25.0).abs() < 1e-9);
         assert!((wf.buckets.iter().map(|b| b.share_of_errors_pct).sum::<f64>() - 100.0).abs() < 1e-9);
     }
 

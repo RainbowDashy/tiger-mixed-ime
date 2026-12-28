@@ -120,7 +120,6 @@
           <label class="row" for="cfgFastPhrases"><span class="row-info"><span class="row-label">方案专属简快码</span><span class="row-desc">虎码启用单键首码固顶与 3~4 键声母快词；魔虎·自然码启用原版 1~4 键简快码（互不串台，不影响整句连打）。</span></span><input type="checkbox" id="cfgFastPhrases" /></label>
           <label class="row" for="cfgTraditional"><span class="row-info"><span class="row-label">繁体输出</span></span><input type="checkbox" id="cfgTraditional" /></label>
           <label class="row" for="cfgPageSize"><span class="row-info"><span class="row-label">每页候选数 (5–9)</span></span><input type="number" id="cfgPageSize" min="5" max="9" step="1" style="width:88px" /></label>
-          <label class="row" for="cfgFreeze"><span class="row-info"><span class="row-label">长句冻结窗键数 (4–16)</span><span class="row-desc">光标前超过该键数的一致前缀固定不跳变。</span></span><input type="number" id="cfgFreeze" min="4" max="16" step="1" style="width:88px" /></label>
         </div>
       </div>
 
@@ -261,7 +260,6 @@
       $("cfgInputScheme").value = cfg.input_scheme || "tiger";
       for (const [id, key] of BOOL_CFGS) $(id).checked = Boolean(cfg[key]);
       $("cfgPageSize").value = cfg.page_size ?? 8;
-      $("cfgFreeze").value = cfg.freeze_horizon_keys ?? 8;
     }
 
     function renderStatus(status) {
@@ -329,13 +327,12 @@
         ...currentConfig,
         input_scheme: $("cfgInputScheme").value || "tiger",
         page_size: Math.min(9, Math.max(5, Number($("cfgPageSize").value) || 8)),
-        freeze_horizon_keys: Math.min(16, Math.max(4, Number($("cfgFreeze").value) || 8)),
       };
       for (const [id, key] of BOOL_CFGS) next[key] = $(id).checked;
       try { renderConfig(await apiCall("POST", "/api/config", next)); showToast("已保存"); }
       catch (err) { renderConfig(currentConfig); showToast(`保存失败: ${err.message}`); }
     }
-    [...BOOL_CFGS.map(([id]) => id), "cfgInputScheme", "cfgPageSize", "cfgFreeze"].forEach((id) => $(id).addEventListener("change", saveConfigFromForm));
+    [...BOOL_CFGS.map(([id]) => id), "cfgInputScheme", "cfgPageSize"].forEach((id) => $(id).addEventListener("change", saveConfigFromForm));
 
     $("packsList").addEventListener("change", async (e) => {
       const chk = e.target.closest("[data-pack-id]");

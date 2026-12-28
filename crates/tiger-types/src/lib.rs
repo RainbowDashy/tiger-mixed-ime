@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool { true }
 fn default_one() -> f64 { 1.0 }
-fn default_freeze_min_score_gap() -> f64 { 1.2 }
 fn default_config_version() -> u32 { 1 }
 fn default_page_size() -> usize { 8 }
 fn default_one_usize() -> usize { 1 }
@@ -51,7 +50,6 @@ pub struct DecodeConfig {
     pub cs_gate_4letter: f64,
     pub cs_bonus_5plus: f64,
     pub char_reward: f64,
-    pub freeze_horizon_keys: usize,
     pub beam_width: usize,
     pub pangu_spacing: bool,
     #[serde(default = "default_true")]
@@ -62,8 +60,6 @@ pub struct DecodeConfig {
     pub user_learning_scale: f64,
     #[serde(default = "default_true")]
     pub quick_symbol_auto_commit: bool,
-    #[serde(default = "default_freeze_min_score_gap")]
-    pub freeze_min_score_gap: f64,
     #[serde(default = "default_true")]
     pub enable_post_filters: bool,
     #[serde(default)]
@@ -98,14 +94,12 @@ impl Default for DecodeConfig {
             cs_gate_4letter: 0.75,
             cs_bonus_5plus: 0.6,
             char_reward: 1.6,
-            freeze_horizon_keys: 8,
             beam_width: 48,
             pangu_spacing: true,
             smart_punctuation: true,
             enable_user_learning: true,
             user_learning_scale: 1.0,
             quick_symbol_auto_commit: true,
-            freeze_min_score_gap: 1.2,
             enable_post_filters: true,
             traditional_output: false,
             config_version: 1,
@@ -146,7 +140,6 @@ pub struct SpanDebug {
     pub surface: String,
     pub kind: SpanKind,
     pub dict_rank: usize,
-    pub is_frozen: bool,
     pub lm_score: f64,
     pub tier_delta: f64,
     pub rank_penalty: f64,
@@ -188,7 +181,6 @@ pub enum InputMode {
 pub struct PreeditSegment {
     pub display: String,
     pub raw: String,
-    pub frozen: bool,
     pub style: String,
     pub badge: Option<String>,
 }

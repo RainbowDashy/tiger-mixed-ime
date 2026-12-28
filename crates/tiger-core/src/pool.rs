@@ -1249,7 +1249,7 @@ mod async_host {
             };
 
             // If key_gen advanced (e.g. odd-key exemption allowed this even-key decode to finish
-            // warming KV in FullCachePool), skip committing stale UI/frozen_prefix.
+            // warming KV in FullCachePool), skip committing stale UI output.
             if entry.destroyed.load(Ordering::Acquire) || entry.key_gen.load(Ordering::Acquire) != expected_key_gen {
                 continue;
             }
@@ -1565,10 +1565,10 @@ mod tests {
     fn test_r2_page_next_stage2_cache_hit_over_8_keys_and_reload_preserves_in_memory_config() {
         let host = AsyncEngineHost::new(neural_flip_engine());
         let sid = host.create_session(DecodeConfig {
-            enable_user_learning: false, page_size: 1, freeze_horizon_keys: 8, freeze_min_score_gap: 0.0, ..DecodeConfig::default()
+            enable_user_learning: false, page_size: 1, ..DecodeConfig::default()
         });
         let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfwfwfwfwfjr").revision);
-        assert!(!refined.neural_pending && refined.candidates[0].text == "写写写写写仅" && refined.preedit_segments.iter().any(|seg| seg.frozen));
+        assert!(!refined.neural_pending && refined.candidates[0].text == "写写写写写仅");
 
         let p1 = host.process_key_fast(sid, KeyAction::PageNext, false).unwrap();
         assert!(!p1.neural_pending && p1.page_index == 1 && p1.candidates[0].text == "写写写写写人");

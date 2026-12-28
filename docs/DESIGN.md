@@ -3,10 +3,10 @@
 > [!IMPORTANT]
 > 核心设计基线：
 > 1. 原型验证先行，先在纯安全 Rust 核心上打磨变长切分、柔性降权与中英边界手感，再对接系统输入法外壳。
-> 2. 整句词图采用纯单字「全码 2 / 3 / 4 前缀自由派生」流与冗余全码柔性降权兼容，**不在词图内引入四码多字词组**以保持 4 码空间纯净；另提供按方案隔离的解码后精确全串快词 / 简快码注入（`FastPhraseTable`），不参与词图切分、冻结窗与习惯学习。
+> 2. 整句词图采用纯单字「全码 2 / 3 / 4 前缀自由派生」流与冗余全码柔性降权兼容，**不在词图内引入四码多字词组**以保持 4 码空间纯净；另提供按方案隔离的解码后精确全串快词 / 简快码注入（`FastPhraseTable`），不参与词图切分与习惯学习。
 > 3. 支持虎码（`tiger`，默认）与魔虎·自然码（`mohu_zrm`）双方案，共享五阶/神经语言模型、双轨英文混输与方案 A 边界键位，并严格隔离字典、快词表与 SQLite 习惯命名空间。
 > 4. 3+ 字母英文与中文同轨自动竞争，配合方案 A 单引号 `'` 包裹/收尾键处理极短英文与生造标识符。
-> 5. 采用整句预编辑（Preedit）、防抖冻结窗口、两阶段异步神经精排与空格一次性上屏，保留后文语义反向消歧前文的能力。
+> 5. 采用整句预编辑（Preedit）、两阶段异步神经精排与空格一次性上屏，保留后文语义反向消歧前文的能力。
 > 6. 核心解码引擎（`tiger-core`）保持零平台耦合与 `#![forbid(unsafe_code)]`，跨 Windows、macOS、Linux、Android 与 WebAssembly 复用。
 
 ## 1. 编码层规范：双方案前缀派生、快词注入与后置过滤
@@ -23,11 +23,11 @@
 
 - 基于 [data/mohu_zrm.dict.yaml](../data/mohu_zrm.dict.yaml) 由 4 码音形编码 `YYXX` 派生 `YY`（双拼）、`YYX`（三码辅码）、`YYXX`（四码全码）三级入口，保留原版 1 键单字入口，不套用虎码 26 一简 `Stem2` 覆盖。
 - 每个 `(char, YYXX)` 条目携带读音先验权重，并将极生僻/古音多音节（`weight == 0` 或 `weight <= 1 && char_max_w >= 1000`，如 `车/車=ju/jv`、`万=mo`）标记为 `cruise_only_prefix`，防止裸 2 码误劫持同时保留 3/4 码直达。
-- 适配双拼更高重码率：槽位上限扩至 `(64, 16, 10)`（`2code` 通道 `(64, 0, 0)`），默认冻结窗由 8 键放宽至 12 键，Compound2 索引每键保留 `10` 项（槽位上限 `96`），且 `UserStore` 习惯键统一加 `mohu_zrm:` 前缀与虎码完全隔离。
+- 适配双拼更高重码率：槽位上限扩至 `(64, 16, 10)`（`2code` 通道 `(64, 0, 0)`），Compound2 索引每键保留 `10` 项（槽位上限 `96`），且 `UserStore` 习惯键统一加 `mohu_zrm:` 前缀与虎码完全隔离。
 
 ### 1.3 固定快词 / 简快码（`FastPhraseTable`）与简繁过滤（`filter.rs`）
 
-- 解码后由 `apply_fast_phrases` 在**整串精确命中**时注入 `SpanKind::FastPhrase` 候选（不进入词图、不触发冻结、不写入个人习惯库；用户全串自定义短语 `CustomPhrase` 优先；`DecodeConfig.enable_fast_phrases` 默认开启，`sentence-bench` 评测默认关闭）：
+- 解码后由 `apply_fast_phrases` 在**整串精确命中**时注入 `SpanKind::FastPhrase` 候选（不进入词图、不写入个人习惯库；用户全串自定义短语 `CustomPhrase` 优先；`DecodeConfig.enable_fast_phrases` 默认开启，`sentence-bench` 评测默认关闭）：
   - **虎码**（[data/fast_phrases.tsv](../data/fast_phrases.tsv)，`2,577` 条）：1 键虎码首根固定词/字（104 条，其中 `b/h/i/l/p/w` 6 个弱一简置顶 `#1`）+ 3/4 键自然码通用快词。
   - **魔虎·自然码**（[data/mohu_zrm_fast_phrases.tsv](../data/mohu_zrm_fast_phrases.tsv)，`16,849` 条）：完整移植原版 1/2/3/4 键简快码（`⚡️` 标记，按 `pin_slot=1/2` 区分置顶与次选）。
   - 支持在 `<user_dir>/fast_phrases.tsv` 或 `<user_dir>/mohu_zrm_fast_phrases.tsv` 中按码覆写或用 `code<TAB>-` 禁用。

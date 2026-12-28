@@ -15,15 +15,6 @@ use crate::lm::{
 use crate::neural::{NeuralCancelToken, NeuralScratch, OVERRIDE_GATE};
 use crate::packs::PackOverlay;
 
-/// Frozen prefix constraint preserved across keystroke appends so preedit never jitters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrozenConstraint {
-    pub raw_start: usize,
-    pub raw_end: usize,
-    pub surface: String,
-    pub kind: SpanKind,
-}
-
 /// Segment of parsed user input fed into the dual-track lattice decoder.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LatticeSegment {
@@ -353,7 +344,6 @@ pub struct DecodeStepTelemetry {
 pub enum WaterfallStage {
     DictOrGateMiss,
     SlotCapMiss,
-    FreezeLockMiss,
     BeamPruneMiss,
     RerankPoolTruncMiss,
     NeuralFlipRegression,
@@ -365,8 +355,8 @@ pub enum WaterfallStage {
 }
 
 impl WaterfallStage {
-    pub const ALL: [Self; 11] = [
-        Self::DictOrGateMiss, Self::SlotCapMiss, Self::FreezeLockMiss, Self::BeamPruneMiss,
+    pub const ALL: [Self; 10] = [
+        Self::DictOrGateMiss, Self::SlotCapMiss, Self::BeamPruneMiss,
         Self::RerankPoolTruncMiss, Self::NeuralFlipRegression, Self::NeuralGateBlock,
         Self::NeuralGuardBlock, Self::NeuralSnlmApproxMiss, Self::HomocodeSymmetryTie, Self::ModelRankMiss,
     ];
@@ -375,7 +365,6 @@ impl WaterfallStage {
         match self {
             Self::DictOrGateMiss => "DictOrGateMiss",
             Self::SlotCapMiss => "SlotCapMiss",
-            Self::FreezeLockMiss => "FreezeLockMiss",
             Self::BeamPruneMiss => "BeamPruneMiss",
             Self::RerankPoolTruncMiss => "RerankPoolTruncMiss",
             Self::NeuralFlipRegression => "NeuralFlipRegression",
@@ -424,17 +413,6 @@ pub(crate) fn scheme_code_key<'a>(scheme: InputScheme, raw_code: &'a str) -> Cow
     }
 }
 
-/// Effective freeze horizon in keys for the active scheme. Under `MohuZrm`, the default
-/// 8-key Tiger horizon widens to 12 keys so two-regime 2-code context has room to resolve.
-#[inline]
-pub(crate) const fn effective_freeze_horizon_keys(scheme: InputScheme, freeze_horizon_keys: usize) -> usize {
-    if matches!(scheme, InputScheme::MohuZrm) && freeze_horizon_keys == 8 {
-        12
-    } else {
-        freeze_horizon_keys
-    }
-}
-
 #[inline]
 const fn mohu_p34_base_tier_bonus(kind: SpanKind, has_fivegram: bool) -> f64 {
     match kind {
@@ -448,7 +426,6 @@ const fn mohu_p34_base_tier_bonus(kind: SpanKind, has_fivegram: bool) -> f64 {
 pub struct DecodeOutput {
     pub candidates: Vec<CandidateView>,
     pub preedit_segments: Vec<PreeditSegment>,
-    pub updated_frozen: Vec<FrozenConstraint>,
     pub active_key_count: usize,
     pub trailing_cap_active: bool,
     pub telemetry: DecodeStepTelemetry,
@@ -571,25 +548,10 @@ struct FullCacheKey {
     segments_fp: u64,
     config_fp: u64,
     history_tail_fp: u64,
-    frozen_fp: u64,
     extras_fp: u64,
     store_revision: u64,
     pack_revision: u64,
     engine_revision: u64,
-}
-
-impl FullCacheKey {
-    #[inline]
-    fn matches_with_updated_frozen(&self, incoming: &Self, updated_frozen_fp: u64) -> bool {
-        self.segments_fp == incoming.segments_fp
-            && self.config_fp == incoming.config_fp
-            && self.history_tail_fp == incoming.history_tail_fp
-            && (self.frozen_fp == incoming.frozen_fp || incoming.frozen_fp == updated_frozen_fp)
-            && self.extras_fp == incoming.extras_fp
-            && self.store_revision == incoming.store_revision
-            && self.pack_revision == incoming.pack_revision
-            && self.engine_revision == incoming.engine_revision
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -598,7 +560,6 @@ struct PrefixBeamState {
     total_keys: usize,
     config_fp: u64,
     history_tail_fp: u64,
-    frozen: Vec<FrozenConstraint>,
     extras_fp: u64,
     entities_fp: u64,
     store_revision: u64,
@@ -943,7 +904,6 @@ struct BeamScratch {
     render_buf: String,
     final_nodes: Vec<ArenaNode>,
     scored_finals: Vec<ScoredFinal>,
-    best_chain: Vec<ArenaNode>,
 }
 
 /// Lightweight exact-match snapshot (~2 KB) published by background Stage-2 refinement
@@ -951,7 +911,6 @@ struct BeamScratch {
 #[derive(Debug, Clone, Default)]
 pub struct ExactDecodeCache {
     last_full_key: Option<FullCacheKey>,
-    last_updated_frozen_fp: u64,
     last_output: Option<DecodeOutput>,
 }
 
@@ -960,7 +919,6 @@ impl ExactDecodeCache {
     fn build_key(
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
@@ -971,7 +929,6 @@ impl ExactDecodeCache {
             segments_fp: segments_fingerprint(segments),
             config_fp: config_fingerprint(config),
             history_tail_fp: history_tail_fp(committed_history),
-            frozen_fp: frozen_fingerprint(prev_frozen),
             extras_fp: extras.cacheable_fingerprint(),
             store_revision: store.revision(),
             pack_revision,
@@ -984,17 +941,14 @@ impl ExactDecodeCache {
         &self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
         engine_revision: u64,
         extras: &ExtraScoringContext<'_>,
     ) -> Option<DecodeOutput> {
-        let key = Self::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        self.last_full_key
-            .as_ref()
-            .is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp))
+        let key = Self::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        (self.last_full_key.as_ref() == Some(&key))
             .then(|| self.last_output.clone())
             .flatten()
     }
@@ -1004,7 +958,6 @@ impl ExactDecodeCache {
         &self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
@@ -1012,10 +965,8 @@ impl ExactDecodeCache {
         extras: &ExtraScoringContext<'_>,
         page_index: usize,
     ) -> Option<(usize, usize, DecodeOutput)> {
-        let key = Self::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        self.last_full_key
-            .as_ref()
-            .is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp))
+        let key = Self::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        (self.last_full_key.as_ref() == Some(&key))
             .then(|| self.last_output.as_ref().map(|out| slice_cached_page(out, config.page_size, page_index)))
             .flatten()
     }
@@ -1026,15 +977,14 @@ impl ExactDecodeCache {
         &mut self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
         engine_revision: u64,
         extras: &ExtraScoringContext<'_>,
     ) -> Option<DecodeOutput> {
-        let key = Self::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        if self.last_full_key.as_ref().is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp)) {
+        let key = Self::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        if self.last_full_key.as_ref() == Some(&key) {
             if let Some(out) = self.last_output.take() {
                 self.last_full_key = None;
                 return Some(out);
@@ -1048,7 +998,6 @@ impl ExactDecodeCache {
 #[derive(Debug, Clone, Default)]
 pub struct IncrementalDecodeCache {
     last_full_key: Option<FullCacheKey>,
-    last_updated_frozen_fp: u64,
     last_output: Option<DecodeOutput>,
     prefix_state: Option<PrefixBeamState>,
     two_code_prefix_state: Option<PrefixBeamState>,
@@ -1068,14 +1017,12 @@ impl IncrementalDecodeCache {
     pub fn snapshot_exact(&self) -> ExactDecodeCache {
         ExactDecodeCache {
             last_full_key: self.last_full_key.clone(),
-            last_updated_frozen_fp: self.last_updated_frozen_fp,
             last_output: self.last_output.clone(),
         }
     }
 
     fn clear_preedit_state(&mut self) {
         self.last_full_key = None;
-        self.last_updated_frozen_fp = 0;
         self.last_output = None;
         self.prefix_state = None;
         self.two_code_prefix_state = None;
@@ -1151,7 +1098,6 @@ impl IncrementalDecodeCache {
         self.beam_scratch.render_buf.clear();
         self.beam_scratch.final_nodes.clear();
         self.beam_scratch.scored_finals.clear();
-        self.beam_scratch.best_chain.clear();
     }
 
     #[cfg(test)]
@@ -1172,17 +1118,14 @@ impl IncrementalDecodeCache {
         &self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
         engine_revision: u64,
         extras: &ExtraScoringContext<'_>,
     ) -> Option<DecodeOutput> {
-        let key = ExactDecodeCache::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        self.last_full_key
-            .as_ref()
-            .is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp))
+        let key = ExactDecodeCache::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        (self.last_full_key.as_ref() == Some(&key))
             .then(|| self.last_output.clone())
             .flatten()
     }
@@ -1192,7 +1135,6 @@ impl IncrementalDecodeCache {
         &self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
@@ -1200,10 +1142,8 @@ impl IncrementalDecodeCache {
         extras: &ExtraScoringContext<'_>,
         page_index: usize,
     ) -> Option<(usize, usize, DecodeOutput)> {
-        let key = ExactDecodeCache::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        self.last_full_key
-            .as_ref()
-            .is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp))
+        let key = ExactDecodeCache::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        (self.last_full_key.as_ref() == Some(&key))
             .then(|| self.last_output.as_ref().map(|out| slice_cached_page(out, config.page_size, page_index)))
             .flatten()
     }
@@ -1214,15 +1154,14 @@ impl IncrementalDecodeCache {
         &mut self,
         segments: &[LatticeSegment],
         committed_history: &str,
-        prev_frozen: &[FrozenConstraint],
         config: &DecodeConfig,
         store: &UserStore,
         pack_revision: u64,
         engine_revision: u64,
         extras: &ExtraScoringContext<'_>,
     ) -> Option<DecodeOutput> {
-        let key = ExactDecodeCache::build_key(segments, committed_history, prev_frozen, config, store, pack_revision, engine_revision, extras);
-        if self.last_full_key.as_ref().is_some_and(|cached| cached.matches_with_updated_frozen(&key, self.last_updated_frozen_fp)) {
+        let key = ExactDecodeCache::build_key(segments, committed_history, config, store, pack_revision, engine_revision, extras);
+        if self.last_full_key.as_ref() == Some(&key) {
             if let Some(out) = self.last_output.take() {
                 self.last_full_key = None;
                 self.last_prefix_reused_keys = out.active_key_count;
@@ -1265,11 +1204,10 @@ fn config_fingerprint(c: &DecodeConfig) -> u64 {
     for f in [
         c.redundant3_penalty, c.redundant4_penalty, c.rare4_protection_bonus, c.rank_penalty_beta,
         c.cs_gate_2letter, c.cs_gate_3letter, c.cs_gate_4letter, c.cs_bonus_5plus,
-        c.char_reward, c.user_learning_scale, c.freeze_min_score_gap,
+        c.char_reward, c.user_learning_scale,
     ] {
         h = fx_step(h, f.to_bits());
     }
-    h = fx_step(h, c.freeze_horizon_keys as u64);
     h = fx_step(h, c.beam_width as u64);
     let flags = u64::from(c.pangu_spacing)
         | (u64::from(c.smart_punctuation) << 1)
@@ -1286,17 +1224,6 @@ fn config_fingerprint(c: &DecodeConfig) -> u64 {
     h = fx_step(h, c.enabled_packs.len() as u64);
     for p in &c.enabled_packs {
         h = hash_str_into(h, p);
-    }
-    h
-}
-
-fn frozen_fingerprint(frozen: &[FrozenConstraint]) -> u64 {
-    let mut h = fx_step(PATH_HASH_INIT, frozen.len() as u64);
-    for fc in frozen {
-        h = fx_step(h, fc.raw_start as u64);
-        h = fx_step(h, fc.raw_end as u64);
-        h = fx_step(h, u64::from(fc.kind as u8));
-        h = hash_str_into(h, &fc.surface);
     }
     h
 }
@@ -1406,7 +1333,6 @@ thread_local! {
 struct TwoCodeSig {
     eligible: bool,
     all_explicit_std: bool,
-    even_non_en: bool,
 }
 
 /// Detect whether an unlocked `Dual` utterance is a candidate for `2code` decoding
@@ -1415,14 +1341,12 @@ fn detect_two_code_signature(
     hyp: &BeamHyp,
     segments: &[LatticeSegment],
     total_keys: usize,
-    active_frozen: &[FrozenConstraint],
     lm: &ZhLm,
     fast_preedit: bool,
     compound2_buf: &mut Vec<Compound2Entry>,
 ) -> TwoCodeSig {
-    let none = TwoCodeSig { eligible: false, all_explicit_std: false, even_non_en: true };
+    let none = TwoCodeSig { eligible: false, all_explicit_std: false };
     if total_keys < 4
-        || active_frozen.iter().any(|fc| is_zh_span_kind(fc.kind) && fc.raw_end - fc.raw_start != 2)
         || !segments.iter().all(|s| matches!(
             s,
             LatticeSegment::Dual { .. } | LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. }
@@ -1480,7 +1404,7 @@ fn detect_two_code_signature(
     if non_en_keys < 4 {
         return none;
     }
-    let has_derived = derived >= 1 || active_frozen.iter().any(|fc| fc.kind == SpanKind::Stem2);
+    let has_derived = derived >= 1;
     let all_explicit = derived == 0 && weak_full == 0 && strong_full == 0 && pairs * 2 == cjk_keys;
     if non_en_keys.is_multiple_of(2) {
         let all_explicit_pairs = if all_explicit && tail_keys == 0 && pairs >= 2 {
@@ -1505,7 +1429,7 @@ fn detect_two_code_signature(
             || (non_en_keys >= 6 && weak_full >= 2 && strong_full == 0)
             || (non_en_keys >= 10 && weak_full >= 2 && strong_full <= 1)
             || all_explicit_pairs;
-        TwoCodeSig { eligible, all_explicit_std: all_explicit_pairs, even_non_en: true }
+        TwoCodeSig { eligible, all_explicit_std: all_explicit_pairs }
     } else {
         // Odd non-EN key length (>= 5): allow continuous `2code` decoding with a 1-key IncompleteTail.
         let all_explicit_odd = all_explicit && tail_keys == 1 && pairs >= 2 && weak_explicit_pairs >= 1;
@@ -1514,7 +1438,7 @@ fn detect_two_code_signature(
             || (pairs >= 1 && weak_full >= 1 && strong_full == 0)
             || (non_en_keys >= 7 && weak_full >= 2 && strong_full <= 1)
             || all_explicit_odd;
-        TwoCodeSig { eligible, all_explicit_std: all_explicit_odd, even_non_en: false }
+        TwoCodeSig { eligible, all_explicit_std: all_explicit_odd }
     }
 }
 
@@ -1634,7 +1558,6 @@ fn slice_cached_page(cached: &DecodeOutput, page_size: usize, page_index: usize)
         DecodeOutput {
             candidates,
             preedit_segments: cached.preedit_segments.clone(),
-            updated_frozen: cached.updated_frozen.clone(),
             active_key_count: cached.active_key_count,
             trailing_cap_active: cached.trailing_cap_active,
             telemetry: cached.telemetry.clone(),
@@ -1662,12 +1585,12 @@ fn slice_owned_page(mut output: DecodeOutput, page_size: usize, page_index: usiz
 fn push_trailing_mode_badges(preedit: &mut Vec<PreeditSegment>, trailing_verbatim: bool, trailing_pinyin: bool) {
     if trailing_verbatim {
         preedit.push(PreeditSegment {
-            display: "'".into(), raw: "'".into(), frozen: false, style: "en_verbatim".into(), badge: Some("EN".into()),
+            display: "'".into(), raw: "'".into(), style: "en_verbatim".into(), badge: Some("EN".into()),
         });
     }
     if trailing_pinyin {
         preedit.push(PreeditSegment {
-            display: "`".into(), raw: "`".into(), frozen: false, style: "py_lookup".into(),
+            display: "`".into(), raw: "`".into(), style: "py_lookup".into(),
             badge: Some("拼·输入拼音反查拆法".into()),
         });
     }
@@ -1677,7 +1600,6 @@ fn push_trailing_mode_badges(preedit: &mut Vec<PreeditSegment>, trailing_verbati
 pub fn decode_lattice_with_extras(
     segments: &[LatticeSegment],
     committed_history: &str,
-    prev_frozen: &[FrozenConstraint],
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
@@ -1691,7 +1613,7 @@ pub fn decode_lattice_with_extras(
     cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
     decode_lattice_impl(
-        segments, committed_history, prev_frozen, config, dict, lexicon, lm,
+        segments, committed_history, config, dict, lexicon, lm,
         companion, store, pack_overlay, pack_revision, engine_revision, extras, cache, 0, false,
     ).2
 }
@@ -1702,7 +1624,6 @@ pub fn decode_lattice_with_extras(
 pub(crate) fn decode_lattice_with_extras_paged(
     segments: &[LatticeSegment],
     committed_history: &str,
-    prev_frozen: &[FrozenConstraint],
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
@@ -1717,7 +1638,7 @@ pub(crate) fn decode_lattice_with_extras_paged(
     page_index: usize,
 ) -> (usize, usize, DecodeOutput) {
     decode_lattice_impl(
-        segments, committed_history, prev_frozen, config, dict, lexicon, lm,
+        segments, committed_history, config, dict, lexicon, lm,
         companion, store, pack_overlay, pack_revision, engine_revision, extras, cache, page_index, true,
     )
 }
@@ -1726,7 +1647,6 @@ pub(crate) fn decode_lattice_with_extras_paged(
 fn decode_lattice_impl(
     segments: &[LatticeSegment],
     committed_history: &str,
-    prev_frozen: &[FrozenConstraint],
     config: &DecodeConfig,
     dict: &TigerDict,
     lexicon: &EnglishLexicon,
@@ -1758,7 +1678,6 @@ fn decode_lattice_impl(
         segments_fp: segments_fingerprint(segments),
         config_fp,
         history_tail_fp,
-        frozen_fp: frozen_fingerprint(prev_frozen),
         extras_fp,
         store_revision,
         pack_revision,
@@ -1766,7 +1685,7 @@ fn decode_lattice_impl(
     };
 
     if let Some(c) = cache.as_deref_mut() {
-        if c.last_full_key.as_ref().is_some_and(|cached| cached.matches_with_updated_frozen(&full_key, c.last_updated_frozen_fp)) {
+        if c.last_full_key.as_ref() == Some(&full_key) {
             if let Some(ref cached_out) = c.last_output {
                 c.last_prefix_reused_keys = cached_out.active_key_count;
                 return if paged_return {
@@ -1791,7 +1710,7 @@ fn decode_lattice_impl(
         let mut preedit_segments = Vec::new();
         push_trailing_mode_badges(&mut preedit_segments, scan.trailing_empty_verbatim, scan.trailing_empty_pinyin);
         return (0, 1, DecodeOutput {
-            candidates: Vec::new(), preedit_segments, updated_frozen: Vec::new(),
+            candidates: Vec::new(), preedit_segments,
             active_key_count: 0, trailing_cap_active: false, telemetry: DecodeStepTelemetry::default(),
         });
     }
@@ -1800,7 +1719,6 @@ fn decode_lattice_impl(
         if !raw.is_empty() {
             let output = decode_standalone_pinyin(raw, total_keys, config, dict, companion);
             if let Some(c) = cache.as_deref_mut() {
-                c.last_updated_frozen_fp = 0;
                 c.last_full_key = Some(full_key);
                 c.prefix_state = None;
                 if paged_return {
@@ -1844,7 +1762,6 @@ fn decode_lattice_impl(
     });
     let mut neural_scratch_opt = cache.as_deref_mut().and_then(|c| c.neural_scratch.take());
 
-    let active_frozen: Vec<FrozenConstraint> = prev_frozen.iter().take_while(|fc| fc.raw_end <= total_keys).cloned().collect();
     let can_cache_prefix = total_keys >= 2 && cache.is_some();
     let cur_cached_segs: Vec<LatticeSegment> = if can_cache_prefix {
         segments.iter().filter(|s| s.key_len() > 0).cloned().collect()
@@ -1869,23 +1786,8 @@ fn decode_lattice_impl(
             None
         }
     });
-    let dp_common_opt = edge_common_opt.and_then(|common_keys| {
-        let ps = previous_prefix.as_ref()?;
-        if ps.extras_fp != extras_fp {
-            return None;
-        }
-        if ps.frozen == active_frozen {
-            Some(common_keys)
-        } else if !ps.frozen.is_empty()
-            && active_frozen.starts_with(&ps.frozen)
-            && !config.enable_user_learning
-            && pack_overlay.max_phrase_code_len == 0
-        {
-            let safe_end = ps.frozen.last().map_or(0, |fc| fc.raw_end);
-            (safe_end > 0).then_some(common_keys.min(safe_end))
-        } else {
-            None
-        }
+    let dp_common_opt = edge_common_opt.filter(|_| {
+        previous_prefix.as_ref().is_some_and(|ps| ps.extras_fp == extras_fp)
     });
     let reused_edge_keys = edge_common_opt.unwrap_or(0);
     let mut edges_by_start = previous_prefix.as_mut().map(|ps| std::mem::take(&mut ps.edges_by_start)).unwrap_or_default();
@@ -1911,30 +1813,12 @@ fn decode_lattice_impl(
     );
 
     let max_returned_cands = max_returned_cands_for(segments, config, lm, active_scheme, false, extras.fast_preedit);
-    let mut horizon = if extras.fast_preedit {
-        0
-    } else {
-        total_keys.saturating_sub(effective_freeze_horizon_keys(active_scheme, config.freeze_horizon_keys))
-    };
 
-    let (mut unique_hyps, mut untruncated_stage1_frozen, mut dp_snapshot) = run_beam_dp(
-        &env, total_keys, model_history, &active_frozen, horizon, &edges_by_start, &tail_edges_by_start,
+    let (mut unique_hyps, dp_snapshot) = run_beam_dp(
+        &env, total_keys, model_history, &edges_by_start, &tail_edges_by_start,
         reused_prefix, can_cache_prefix, max_returned_cands, false, prob_cache_opt.as_mut(), &mut beam_scratch,
     );
-
-    let mut used_frozen = if unique_hyps.is_empty() && !active_frozen.is_empty() {
-        let (hyps2, s1_frozen2, snap2) = run_beam_dp(
-            &env, total_keys, model_history, &[], horizon, &edges_by_start, &tail_edges_by_start,
-            None, can_cache_prefix, max_returned_cands, false, prob_cache_opt.as_mut(), &mut beam_scratch,
-        );
-        (unique_hyps, untruncated_stage1_frozen, dp_snapshot) = (hyps2, s1_frozen2, snap2);
-        Vec::new()
-    } else {
-        active_frozen.clone()
-    };
     beam_scratch.tail_edges_buf = tail_edges_by_start;
-    let std_used_frozen = used_frozen.clone();
-    let std_dropped_frozen = !active_frozen.is_empty() && used_frozen.is_empty();
 
     #[cfg(test)]
     REGIME_PROBE.with(|p| *p.borrow_mut() = serde_json::Value::Null);
@@ -1956,7 +1840,6 @@ fn decode_lattice_impl(
     };
     let mohu_two_eligible = is_mohu_zrm
         && mohu_non_en_keys >= 4
-        && !active_frozen.iter().any(|fc| is_zh_span_kind(fc.kind) && fc.raw_end - fc.raw_start != 2)
         && segments.iter().all(|s| matches!(
             s,
             LatticeSegment::Dual { .. } | LatticeSegment::Cap { .. } | LatticeSegment::Verbatim { .. }
@@ -1965,14 +1848,13 @@ fn decode_lattice_impl(
         TwoCodeSig {
             eligible: mohu_two_eligible,
             all_explicit_std: false,
-            even_non_en: mohu_non_en_keys.is_multiple_of(2),
         }
     } else {
         unique_hyps
             .first()
-            .map_or(TwoCodeSig { eligible: false, all_explicit_std: false, even_non_en: true }, |h| {
+            .map_or(TwoCodeSig { eligible: false, all_explicit_std: false }, |h| {
                 detect_two_code_signature(
-                    h, segments, total_keys, &active_frozen, lm, extras.fast_preedit, &mut beam_scratch.compound2_buf,
+                    h, segments, total_keys, lm, extras.fast_preedit, &mut beam_scratch.compound2_buf,
                 )
             })
     };
@@ -1990,14 +1872,8 @@ fn decode_lattice_impl(
                         config.habit_half_life_ticks,
                     )
         );
-    if std_dropped_frozen || two_sig.eligible || entity_triggers_two_code {
+    if two_sig.eligible || entity_triggers_two_code {
         let two_env = DecodeEnv { two_code_pass: true, ..env };
-        let two_horizon = if extras.fast_preedit {
-            0
-        } else {
-            total_keys.saturating_sub(if config.freeze_horizon_keys == 8 { 12 } else { config.freeze_horizon_keys })
-        };
-        let two_used_frozen = if std_dropped_frozen { &active_frozen } else { &used_frozen };
         let mut previous_two = cache.as_deref_mut().and_then(|c| c.two_code_prefix_state.take());
         let two_edge_reused = previous_two.as_ref().filter(|ps| ps.total_keys >= 2
             && ps.config_fp == config_fp
@@ -2009,23 +1885,13 @@ fn decode_lattice_impl(
                 let ck = compute_common_prefix_keys(&ps.segments, ps.total_keys, &cur_cached_segs, total_keys);
                 if ck < ps.dp_ranges.len() { ck } else { 0 }
             });
-        let two_dp_reused = previous_two.as_ref().filter(|_| two_edge_reused > 0).and_then(|ps| {
-            if ps.extras_fp != extras_fp {
-                return None;
-            }
-            if ps.frozen == *two_used_frozen {
-                Some(two_edge_reused)
-            } else if !ps.frozen.is_empty()
-                && two_used_frozen.starts_with(&ps.frozen)
-                && !config.enable_user_learning
-                && pack_overlay.max_phrase_code_len == 0
-            {
-                let safe_end = ps.frozen.last().map_or(0, |fc| fc.raw_end);
-                (safe_end > 0).then_some(two_edge_reused.min(safe_end))
-            } else {
-                None
-            }
-        }).unwrap_or(0);
+        let two_dp_reused = if two_edge_reused > 0
+            && previous_two.as_ref().is_some_and(|ps| ps.extras_fp == extras_fp)
+        {
+            two_edge_reused
+        } else {
+            0
+        };
         let mut two_edges = previous_two.as_mut().map(|ps| std::mem::take(&mut ps.edges_by_start)).unwrap_or_default();
         two_edges.resize_with(total_keys, Vec::new);
         two_edges.truncate(total_keys);
@@ -2044,15 +1910,15 @@ fn decode_lattice_impl(
             arena: ps.arena, dp_ranges: ps.dp_ranges, common_keys: two_dp_reused,
         });
         let two_pool = max_returned_cands_for(segments, config, lm, active_scheme, true, extras.fast_preedit);
-        let (two_hyps, two_frozen, two_snapshot) = run_beam_dp(
-            &two_env, total_keys, model_history, two_used_frozen, two_horizon, &two_edges, &two_tails,
+        let (two_hyps, two_snapshot) = run_beam_dp(
+            &two_env, total_keys, model_history, &two_edges, &two_tails,
             two_prefix, can_cache_prefix, two_pool, false, prob_cache_opt.as_mut(), &mut beam_scratch,
         );
         beam_scratch.tail_edges_buf = two_tails;
         if let Some(c) = cache.as_deref_mut() {
             c.two_code_prefix_state = two_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
                 segments: cur_cached_segs.clone(), total_keys, config_fp, history_tail_fp,
-                frozen: two_used_frozen.clone(), extras_fp, entities_fp, store_revision, pack_revision, engine_revision,
+                extras_fp, entities_fp, store_revision, pack_revision, engine_revision,
                 edges_by_start: two_edges, arena, dp_ranges,
             });
         }
@@ -2066,21 +1932,17 @@ fn decode_lattice_impl(
         let accept_two = if is_mohu_zrm {
             match (two_hyps.first(), unique_hyps.first()) {
                 (Some(two), Some(mix)) if is_valid_two_code_hyp(two) => {
-                    if std_dropped_frozen {
+                    let two_has_tail = two.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
+                    let mix_has_tail = mix.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
+                    let mix_has_p34 = mix.spans.iter().any(|sp| matches!(sp.kind, SpanKind::Primary3 | SpanKind::Primary4));
+                    if !two_has_tail && mix_has_tail {
                         true
+                    } else if two_has_tail && !mix_has_tail {
+                        false
+                    } else if !mix_has_p34 {
+                        two.score >= mix.score - 1e-6
                     } else {
-                        let two_has_tail = two.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
-                        let mix_has_tail = mix.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
-                        let mix_has_p34 = mix.spans.iter().any(|sp| matches!(sp.kind, SpanKind::Primary3 | SpanKind::Primary4));
-                        if !two_has_tail && mix_has_tail {
-                            true
-                        } else if two_has_tail && !mix_has_tail {
-                            false
-                        } else if !mix_has_p34 {
-                            two.score >= mix.score - 1e-6
-                        } else {
-                            mohu_regime_score(two, lm.has_fivegram()) >= mohu_regime_score(mix, lm.has_fivegram())
-                        }
+                        mohu_regime_score(two, lm.has_fivegram()) >= mohu_regime_score(mix, lm.has_fivegram())
                     }
                 }
                 (Some(two), None) if is_valid_two_code_hyp(two) => true,
@@ -2089,41 +1951,36 @@ fn decode_lattice_impl(
         } else {
             match (two_hyps.first(), unique_hyps.first()) {
                 (Some(two), Some(std)) if is_valid_two_code_hyp(two) => {
-                    if std_dropped_frozen {
-                        true
+                    let two_has_tail = two.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
+                    let std_has_tail = std.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
+                    let std_formed_word = std.span_meta.last().is_some_and(|sm| sm.matched_word_w >= 0.85 || sm.matched_order >= 3);
+                    let margin = if two_sig.all_explicit_std && total_keys <= 4 && std_formed_word {
+                        0.45
+                    } else if two_has_tail && !std_has_tail && total_keys < 9 {
+                        0.35
                     } else {
-                        let two_has_tail = two.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
-                        let std_has_tail = std.spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail);
-                        let std_formed_word = std.span_meta.last().is_some_and(|sm| sm.matched_word_w >= 0.85 || sm.matched_order >= 3);
-                        let margin = if two_sig.all_explicit_std && total_keys <= 4 && std_formed_word {
-                            0.45
-                        } else if two_has_tail && !std_has_tail && total_keys < 9 {
-                            0.35
-                        } else {
-                            -1e-9
-                        };
-                        let std_tail_pen = if !two_has_tail && std_has_tail { -6.5 } else { -1.8 };
-                        let two_q = regime_quality_with_tail(two, env.char_rew(), -1.8);
-                        let std_q = regime_quality_with_tail(std, env.char_rew(), std_tail_pen);
-                        let check_n = if extras.fast_preedit { 1 } else { 8 };
-                        let unlocked_close_derived = !two_sig.all_explicit_std
-                            || two.user_score > std.user_score + 1e-6
-                            || two_hyps.iter().take(check_n).any(|h| {
-                                two.score - h.score <= 3.20
-                                    && h.spans.iter().zip(h.span_meta.iter()).any(|(sp, sm)| {
-                                        sp.kind == SpanKind::Stem2
-                                            || sp.tier_delta < 0.0
-                                            || (is_zh_span_kind(sp.kind) && !sm.is_explicit_short)
-                                    })
-                            });
-                        unlocked_close_derived && two_q >= std_q + margin
-                    }
+                        -1e-9
+                    };
+                    let std_tail_pen = if !two_has_tail && std_has_tail { -6.5 } else { -1.8 };
+                    let two_q = regime_quality_with_tail(two, env.char_rew(), -1.8);
+                    let std_q = regime_quality_with_tail(std, env.char_rew(), std_tail_pen);
+                    let check_n = if extras.fast_preedit { 1 } else { 8 };
+                    let unlocked_close_derived = !two_sig.all_explicit_std
+                        || two.user_score > std.user_score + 1e-6
+                        || two_hyps.iter().take(check_n).any(|h| {
+                            two.score - h.score <= 3.20
+                                && h.spans.iter().zip(h.span_meta.iter()).any(|(sp, sm)| {
+                                    sp.kind == SpanKind::Stem2
+                                        || sp.tier_delta < 0.0
+                                        || (is_zh_span_kind(sp.kind) && !sm.is_explicit_short)
+                                })
+                        });
+                    unlocked_close_derived && two_q >= std_q + margin
                 }
                 _ => false,
             }
         };
         if accept_two {
-            if std_dropped_frozen { used_frozen = active_frozen.clone(); }
             if is_mohu_zrm && !extras.fast_preedit {
                 // Preserve non-duplicate top Pass-1 `Primary4` (and `Primary3`) hypotheses as
                 // lower-ranked selectable candidates so exact 4-key chars (e.g. `吧=badm`,
@@ -2134,7 +1991,6 @@ fn decode_lattice_impl(
                     }
                 }
                 if total_keys == 4
-                    && active_frozen.is_empty()
                     && matches!(segments, [LatticeSegment::Dual { keys }] if keys.len() == 4)
                 {
                     let char_rew = env.char_rew();
@@ -2163,7 +2019,6 @@ fn decode_lattice_impl(
                                         surface: surface.to_string(),
                                         kind: SpanKind::Primary4,
                                         dict_rank: edge.dict_rank,
-                                        is_frozen: false,
                                         lm_score,
                                         tier_delta,
                                         rank_penalty,
@@ -2198,14 +2053,8 @@ fn decode_lattice_impl(
                 }
             }
             unique_hyps = two_hyps;
-            untruncated_stage1_frozen = two_frozen;
-            horizon = two_horizon;
             used_two_code_pass = true;
             effective_reused_keys = effective_reused_keys.max(two_edge_reused);
-        } else if two_sig.eligible && !two_sig.even_non_en && !extras.fast_preedit {
-            // Defer advancing `std`/mixed freeze on an incomplete odd keystroke inside a
-            // `2code`-eligible utterance; the completing even keystroke resolves parity cleanly.
-            horizon = used_frozen.last().map_or(0, |fc| fc.raw_end);
         }
     }
 
@@ -2233,18 +2082,6 @@ fn decode_lattice_impl(
         )
     };
 
-    let mut updated_frozen: Vec<FrozenConstraint> = if extras.fast_preedit {
-        used_frozen
-    } else {
-        let post_frozen = collect_unanimous_frozen(
-            &unique_hyps, &used_frozen, horizon, config.freeze_min_score_gap, lm.has_fivegram(), lm.has_neural(),
-        );
-        post_frozen
-            .into_iter()
-            .take_while(|fc| used_frozen.contains(fc) || untruncated_stage1_frozen.contains(fc))
-            .collect()
-    };
-
     if !mohu_pass1_fallbacks.is_empty() && !unique_hyps.is_empty() {
         let insert_at = unique_hyps.len().min(5);
         let hi_score = unique_hyps[insert_at - 1].score;
@@ -2255,16 +2092,6 @@ fn decode_lattice_impl(
                 || to_insert.iter().any(|h| h.rendered == fb.rendered)
             {
                 continue;
-            }
-            if !updated_frozen.is_empty() {
-                let compatible = updated_frozen.iter().all(|fc| {
-                    fb.spans.iter().zip(fb.span_meta.iter()).any(|(sp, sm)| {
-                        sm.raw_start == fc.raw_start && sm.raw_end == fc.raw_end && sp.surface == fc.surface
-                    })
-                });
-                if !compatible {
-                    continue;
-                }
             }
             to_insert.push(fb);
             if to_insert.len() >= 8 {
@@ -2323,16 +2150,6 @@ fn decode_lattice_impl(
         },
     };
 
-    if !updated_frozen.is_empty() {
-        for hyp in &mut unique_hyps {
-            for (sp, sm) in hyp.spans.iter_mut().zip(hyp.span_meta.iter()) {
-                sp.is_frozen = updated_frozen.iter().any(|fc| {
-                    fc.raw_start == sm.raw_start && fc.raw_end == sm.raw_end && fc.surface == sp.surface
-                });
-            }
-        }
-    }
-
     let max_score = unique_hyps.first().map_or(0.0, |h| h.score);
     let sum_exp = unique_hyps.iter().map(|h| (h.score - max_score).exp()).sum::<f64>().max(1e-12);
     let trailing_cap_active = unique_hyps
@@ -2350,7 +2167,6 @@ fn decode_lattice_impl(
                 SpanKind::PinyinLookup => "py_lookup",
                 SpanKind::QuickSymbol => "quick_sym",
                 SpanKind::IncompleteTail => "tail_raw",
-                _ if sp.is_frozen => "frozen_zh",
                 _ => "active_zh",
             };
             let badge = if sp.kind == SpanKind::PinyinLookup {
@@ -2368,7 +2184,7 @@ fn decode_lattice_impl(
                 sp.raw_code.clone()
             };
             preedit_segments.push(PreeditSegment {
-                display, raw: sp.raw_code.clone(), frozen: sp.is_frozen, style: style.into(), badge,
+                display, raw: sp.raw_code.clone(), style: style.into(), badge,
             });
         }
     }
@@ -2444,7 +2260,7 @@ fn decode_lattice_impl(
     if let Some(fp_table) = extras.fast_phrases {
         apply_fast_phrases(
             segments, total_keys, active_scheme, config, fp_table,
-            &mut candidates, &mut preedit_segments, &mut updated_frozen,
+            &mut candidates, &mut preedit_segments,
         );
     }
     let candidates = if config.enable_post_filters && config.traditional_output {
@@ -2454,7 +2270,7 @@ fn decode_lattice_impl(
     };
 
     let output = DecodeOutput {
-        candidates, preedit_segments, updated_frozen, active_key_count: total_keys, trailing_cap_active, telemetry,
+        candidates, preedit_segments, active_key_count: total_keys, trailing_cap_active, telemetry,
     };
 
     if let Some(c) = cache {
@@ -2467,15 +2283,13 @@ fn decode_lattice_impl(
         if let Some(ns) = neural_scratch_opt { c.neural_scratch = Some(ns); }
         c.last_prefix_reused_keys = effective_reused_keys;
         c.prefix_state = dp_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
-            segments: cur_cached_segs, total_keys, config_fp, history_tail_fp, frozen: std_used_frozen,
+            segments: cur_cached_segs, total_keys, config_fp, history_tail_fp,
             extras_fp, entities_fp, store_revision, pack_revision, engine_revision, edges_by_start, arena, dp_ranges,
         });
         if extras.fast_preedit || extras.cancel_token.is_some_and(|t| t.is_cancelled()) {
             c.last_full_key = None;
-            c.last_updated_frozen_fp = 0;
             c.last_output = None;
         } else {
-            c.last_updated_frozen_fp = frozen_fingerprint(&output.updated_frozen);
             c.last_full_key = Some(full_key);
             if paged_return {
                 let page_res = slice_cached_page(&output, config.page_size, page_index);
@@ -2502,7 +2316,6 @@ fn apply_fast_phrases(
     fast_phrases: &FastPhraseTable,
     candidates: &mut Vec<CandidateView>,
     preedit_segments: &mut Vec<PreeditSegment>,
-    updated_frozen: &mut Vec<FrozenConstraint>,
 ) {
     if !config.enable_fast_phrases
         || fast_phrases.is_empty()
@@ -2554,7 +2367,6 @@ fn apply_fast_phrases(
             surface: text.to_string(),
             kind: SpanKind::FastPhrase,
             dict_rank: rank,
-            is_frozen: false,
             lm_score: score,
             tier_delta: 0.0,
             rank_penalty: 0.0,
@@ -2646,11 +2458,9 @@ fn apply_fast_phrases(
             *preedit_segments = vec![PreeditSegment {
                 display: keys.clone(),
                 raw: keys.clone(),
-                frozen: false,
                 style: "active_zh".into(),
                 badge: None,
             }];
-            updated_frozen.clear();
         } else {
             if let Some(first) = first_prev {
                 push_unique(first);
@@ -2787,7 +2597,7 @@ fn decode_standalone_pinyin(
             comment: None,
             spans: vec![SpanDebug {
                 raw_code: raw.into(), surface: raw.into(), kind: SpanKind::PinyinLookup,
-                dict_rank: 1, is_frozen: false, lm_score: 2.0, tier_delta: 0.0,
+                dict_rank: 1, lm_score: 2.0, tier_delta: 0.0,
                 rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: score,
             }],
             consumed_keys: total_keys,
@@ -2815,7 +2625,7 @@ fn decode_standalone_pinyin(
                     comment,
                     spans: vec![SpanDebug {
                         raw_code: raw.into(), surface: pc.text, kind: SpanKind::PinyinLookup,
-                        dict_rank: idx + 1, is_frozen: false, lm_score: lm_base,
+                        dict_rank: idx + 1, lm_score: lm_base,
                         tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
                         annotation: ann, total_span_score: score,
                     }],
@@ -2830,9 +2640,8 @@ fn decode_standalone_pinyin(
     DecodeOutput {
         candidates,
         preedit_segments: vec![PreeditSegment {
-            display, raw: raw.into(), frozen: false, style: "py_lookup".into(), badge: Some("拼".into()),
+            display, raw: raw.into(), style: "py_lookup".into(), badge: Some("拼".into()),
         }],
-        updated_frozen: Vec::new(),
         active_key_count: total_keys,
         trailing_cap_active: false,
         telemetry: DecodeStepTelemetry::default(),
@@ -2843,7 +2652,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
     let active_key_count = trigger.chars().count();
     let syms = companion.lookup_symbols(trigger, &store.list_custom_phrases(), 9);
     let preedit_segments = vec![PreeditSegment {
-        display: trigger.into(), raw: trigger.into(), frozen: false, style: "quick_sym".into(), badge: Some("符".into()),
+        display: trigger.into(), raw: trigger.into(), style: "quick_sym".into(), badge: Some("符".into()),
     }];
 
     let candidates = if syms.is_empty() {
@@ -2854,7 +2663,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
             comment: None,
             spans: vec![SpanDebug {
                 raw_code: trigger.into(), surface: trigger.into(), kind: SpanKind::QuickSymbol,
-                dict_rank: 1, is_frozen: false, lm_score: 0.0, tier_delta: 0.0,
+                dict_rank: 1, lm_score: 0.0, tier_delta: 0.0,
                 rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: 0.0,
             }],
             consumed_keys: active_key_count,
@@ -2879,7 +2688,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
                     comment: Some(label.clone()),
                     spans: vec![SpanDebug {
                         raw_code: sym.trigger, surface: sym.surface, kind, dict_rank: idx + 1,
-                        is_frozen: false, lm_score: score, tier_delta: 0.0,
+                        lm_score: score, tier_delta: 0.0,
                         rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0, annotation: Some(label),
                         total_span_score: score,
                     }],
@@ -2892,7 +2701,6 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
     DecodeOutput {
         candidates: crate::filter::apply_post_filters(candidates, config),
         preedit_segments,
-        updated_frozen: Vec::new(),
         active_key_count,
         trailing_cap_active: false,
         telemetry: DecodeStepTelemetry::default(),
@@ -3795,11 +3603,7 @@ fn edge_node_limit(
     is_2code: bool,
     is_mohu_zrm: bool,
     fast_preedit: bool,
-    return_all_finals: bool,
 ) -> u32 {
-    if return_all_finals {
-        return total_nodes;
-    }
     let EdgePayload::Zh { .. } = edge.payload else {
         return total_nodes;
     };
@@ -3873,12 +3677,9 @@ fn expand_dp_position(
     r_end: u32,
     edges_at_pos: &[CandidateEdge],
     min_raw_end: usize,
-    frozen: &[FrozenConstraint],
-    frozen_end: usize,
     has_fg: bool,
     is_2code: bool,
     fast_preedit: bool,
-    return_all_finals: bool,
     history_last_cjk: Option<char>,
     active_edges: &mut Vec<(usize, u32)>,
     buckets: &mut [Vec<ArenaNode>],
@@ -3895,12 +3696,10 @@ fn expand_dp_position(
     let mut dst_counts = [0usize; 32];
     let mut max_delta = 0usize;
     for (edge_idx, edge) in edges_at_pos.iter().take(usize::from(u16::MAX)).enumerate() {
-        if (min_raw_end > 0 && edge.raw_end <= min_raw_end)
-            || (pos < frozen_end && !matches_frozen(edge, frozen, frozen_end))
-        {
+        if min_raw_end > 0 && edge.raw_end <= min_raw_end {
             continue;
         }
-        let n_take = edge_node_limit(edge, total_nodes, is_2code, env.is_mohu_zrm(), fast_preedit, return_all_finals);
+        let n_take = edge_node_limit(edge, total_nodes, is_2code, env.is_mohu_zrm(), fast_preedit);
         if n_take == 0 {
             continue;
         }
@@ -4013,8 +3812,6 @@ fn run_beam_dp(
     env: &DecodeEnv<'_>,
     total_keys: usize,
     committed_history: &str,
-    frozen: &[FrozenConstraint],
-    horizon: usize,
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
     reused_prefix: Option<PrefixReuse>,
@@ -4023,7 +3820,7 @@ fn run_beam_dp(
     return_all_finals: bool,
     mut prob_cache: Option<&mut FivegramProbCache>,
     scratch: &mut BeamScratch,
-) -> (Vec<BeamHyp>, Vec<FrozenConstraint>, Option<DpSnapshot>) {
+) -> (Vec<BeamHyp>, Option<DpSnapshot>) {
     let (config, dict, lm, pack_overlay) = (env.config, env.dict, env.lm, env.pack_overlay);
     let (has_fg, is_2code, is_mohu_zrm, fast_preedit) = (lm.has_fivegram(), env.two_code_pass, env.is_mohu_zrm(), env.extras.fast_preedit);
     let beam_width = if fast_preedit {
@@ -4077,7 +3874,7 @@ fn run_beam_dp(
     let mut arena: Vec<ArenaNode>;
     let mut dp_ranges = vec![(0u32, 0u32); total_keys + 1];
     let reused_len = if let Some(prefix) = reused_prefix {
-        let effective_reuse = if is_2code && !fast_preedit {
+        let effective_reuse = if (is_2code || is_mohu_zrm) && !fast_preedit {
             prefix.common_keys.saturating_sub(2).min(total_keys)
         } else if prefix.common_keys == total_keys && (beam_width < final_beam_width || is_2code) {
             total_keys.saturating_sub(1)
@@ -4117,7 +3914,6 @@ fn run_beam_dp(
         dp_ranges[0] = (0, 1);
     }
 
-    let frozen_end = frozen.last().map_or(0, |fc| fc.raw_end);
     let need_buckets = total_keys + 1;
     for (bi, bucket) in scratch.buckets.iter_mut().enumerate() {
         if bi < need_buckets {
@@ -4136,7 +3932,7 @@ fn run_beam_dp(
     let BeamScratch {
         buckets, free_buckets, active_edges, state_counts, seen_hashes, prune_heap,
         lookahead_scores, ctx_bigrams_key, ctx_bigrams, chain_buf, zh_run, render_buf,
-        final_nodes, scored_finals, best_chain, ..
+        final_nodes, scored_finals, ..
     } = scratch;
 
     if reused_len < total_keys {
@@ -4147,7 +3943,7 @@ fn run_beam_dp(
             }
             expand_dp_position(
                 env, &arena, pos, r_start, r_end, &edges_by_start[pos], reused_len,
-                frozen, frozen_end, has_fg, is_2code, fast_preedit, return_all_finals,
+                has_fg, is_2code, fast_preedit,
                 history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
             );
         }
@@ -4175,7 +3971,7 @@ fn run_beam_dp(
             }
             expand_dp_position(
                 env, &arena, pos, r_start, r_end, &edges_by_start[pos], 0,
-                frozen, frozen_end, has_fg, is_2code, fast_preedit, return_all_finals,
+                has_fg, is_2code, fast_preedit,
                 history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
             );
         }
@@ -4204,7 +4000,7 @@ fn run_beam_dp(
     let final_bucket = &mut buckets[total_keys];
     for pos in 0..total_keys.min(usize::from(NO_EDGE_POS)) {
         let tail_edges = &tail_edges_by_start[pos];
-        if tail_edges.is_empty() || pos < frozen_end {
+        if tail_edges.is_empty() {
             continue;
         }
         let (r_start, r_end) = dp_ranges[pos];
@@ -4424,41 +4220,6 @@ fn run_beam_dp(
 
     scored_finals.sort_unstable_by(|a, b| b.adj_score.total_cmp(&a.adj_score).then_with(|| a.node_idx.cmp(&b.node_idx)));
 
-    let untruncated_stage1_frozen: Vec<FrozenConstraint> = if return_all_finals || horizon == 0 {
-        Vec::new()
-    } else if scored_finals.is_empty() {
-        frozen.iter().take_while(|fc| fc.raw_end <= horizon).cloned().collect()
-    } else {
-        collect_node_chain(&final_nodes[scored_finals[0].node_idx], &arena, best_chain);
-        let mut best_spans = Vec::with_capacity(best_chain.len() * 2);
-        expand_chain_logical_spans(best_chain, edges_by_start, tail_edges_by_start, &mut best_spans);
-        let second_distinct = (config.freeze_min_score_gap > 0.0).then(|| {
-            render_chain_into(best_chain, edges_by_start, tail_edges_by_start, config.pangu_spacing, render_buf);
-            let best_rendered = render_buf.clone();
-            scored_finals.iter().skip(1).find_map(|sf| {
-                collect_node_chain(&final_nodes[sf.node_idx], &arena, chain_buf);
-                render_chain_into(chain_buf, edges_by_start, tail_edges_by_start, config.pangu_spacing, render_buf);
-                (render_buf.as_str() != best_rendered.as_str()).then_some(sf.adj_score)
-            })
-        }).flatten();
-
-        compute_unanimous_frozen(
-            &best_spans,
-            scored_finals.len(),
-            |i| (scored_finals[i].adj_score, scored_finals[i].user_score),
-            |i, dst| {
-                collect_node_chain(&final_nodes[scored_finals[i].node_idx], &arena, chain_buf);
-                expand_chain_logical_spans(chain_buf, edges_by_start, tail_edges_by_start, dst);
-            },
-            second_distinct,
-            frozen,
-            horizon,
-            config.freeze_min_score_gap,
-            has_fg,
-            lm.has_neural(),
-        )
-    };
-
     let materialize_cap = if return_all_finals { final_beam_width } else { max_returned_cands };
     let mut seen_rendered: HashSet<String> = if materialize_cap > 16 {
         HashSet::with_capacity(materialize_cap * 2)
@@ -4493,7 +4254,7 @@ fn run_beam_dp(
     }
 
     let dp_snapshot = capture_prefix_snapshot.then_some((arena, dp_ranges));
-    (unique_hyps, untruncated_stage1_frozen, dp_snapshot)
+    (unique_hyps, dp_snapshot)
 }
 
 fn collect_node_chain(end_node: &ArenaNode, arena: &[ArenaNode], out: &mut Vec<ArenaNode>) {
@@ -4507,198 +4268,6 @@ fn collect_node_chain(end_node: &ArenaNode, arena: &[ArenaNode], out: &mut Vec<A
         cur = arena[cur.prev_node as usize];
     }
     out.reverse();
-}
-
-#[derive(Clone, Copy)]
-enum LogicalSurface<'a> {
-    Char(char),
-    Str(&'a str),
-}
-
-impl<'a> LogicalSurface<'a> {
-    #[inline]
-    fn eq_str(self, s: &str) -> bool {
-        match self {
-            Self::Char(c) => {
-                let mut buf = [0u8; 4];
-                c.encode_utf8(&mut buf) == s
-            }
-            Self::Str(st) => st == s,
-        }
-    }
-
-    #[inline]
-    fn eq_other(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Char(a), Self::Char(b)) => a == b,
-            (Self::Str(a), Self::Str(b)) => a == b,
-            (Self::Char(c), Self::Str(s)) | (Self::Str(s), Self::Char(c)) => Self::Char(c).eq_str(s),
-        }
-    }
-
-    fn into_string(self) -> String {
-        match self {
-            Self::Char(c) => c.to_string(),
-            Self::Str(s) => s.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LogicalSpan<'a> {
-    raw_start: usize,
-    raw_end: usize,
-    surface: LogicalSurface<'a>,
-    kind: SpanKind,
-}
-
-fn expand_chain_logical_spans<'a>(
-    chain: &[ArenaNode],
-    edges_by_start: &'a [Vec<CandidateEdge>],
-    tail_edges_by_start: &'a [Vec<CandidateEdge>],
-    out: &mut Vec<LogicalSpan<'a>>,
-) {
-    out.clear();
-    for node in chain {
-        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
-        match &edge.payload {
-            EdgePayload::Zh { ch, .. } => {
-                out.push(LogicalSpan { raw_start: edge.raw_start, raw_end: edge.raw_end, surface: LogicalSurface::Char(*ch), kind: edge.kind });
-            }
-            EdgePayload::ZhCompound2 { c1, kind1, c2, kind2, .. } => {
-                out.push(LogicalSpan { raw_start: edge.raw_start, raw_end: edge.raw_start + 2, surface: LogicalSurface::Char(*c1), kind: *kind1 });
-                out.push(LogicalSpan { raw_start: edge.raw_start + 2, raw_end: edge.raw_end, surface: LogicalSurface::Char(*c2), kind: *kind2 });
-            }
-            EdgePayload::ZhPhrase { steps, len, .. } => {
-                for st in &steps[..(*len as usize)] {
-                    out.push(LogicalSpan {
-                        raw_start: edge.raw_start + st.code_start as usize,
-                        raw_end: edge.raw_start + st.code_end as usize,
-                        surface: LogicalSurface::Char(st.ch),
-                        kind: st.kind,
-                    });
-                }
-            }
-            _ => out.push(LogicalSpan {
-                raw_start: edge.raw_start, raw_end: edge.raw_end, surface: LogicalSurface::Str(&edge.surface), kind: edge.kind,
-            }),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_unanimous_frozen<'a>(
-    best_spans: &[LogicalSpan<'a>],
-    total_hyps: usize,
-    score_and_user: impl Fn(usize) -> (f64, f64),
-    mut fill_spans: impl FnMut(usize, &mut Vec<LogicalSpan<'a>>),
-    second_distinct_score: Option<f64>,
-    used_frozen: &[FrozenConstraint],
-    horizon: usize,
-    freeze_min_score_gap: f64,
-    has_fg: bool,
-    has_neural: bool,
-) -> Vec<FrozenConstraint> {
-    if total_hyps == 0 {
-        return Vec::new();
-    }
-    let limit_spans = best_spans
-        .iter()
-        .take_while(|sp| sp.raw_end <= horizon && !matches!(sp.kind, SpanKind::IncompleteTail | SpanKind::EngAuto))
-        .count();
-    if limit_spans == 0 {
-        return Vec::new();
-    }
-    let min_frozen_spans = best_spans[..limit_spans]
-        .iter()
-        .take_while(|sp| used_frozen.iter().any(|fc| {
-            fc.raw_start == sp.raw_start && fc.raw_end == sp.raw_end && sp.surface.eq_str(&fc.surface) && fc.kind == sp.kind
-        }))
-        .count();
-    // Core Invariant #4: never freeze a hypothesis ending in `SpanKind::IncompleteTail`.
-    if best_spans.last().is_some_and(|sp| sp.kind == SpanKind::IncompleteTail) {
-        return best_spans[..min_frozen_spans]
-            .iter()
-            .map(|sp| FrozenConstraint { raw_start: sp.raw_start, raw_end: sp.raw_end, surface: sp.surface.into_string(), kind: sp.kind })
-            .collect();
-    }
-
-    let (best_score, _) = score_and_user(0);
-    let score_gap_ok = freeze_min_score_gap <= 0.0
-        || second_distinct_score.is_none_or(|s2| best_score - s2 >= freeze_min_score_gap);
-    let mut agreed_len = if score_gap_ok { limit_spans } else { min_frozen_spans };
-
-    if agreed_len > min_frozen_spans {
-        let base_freeze_gap = if has_fg || has_neural { 4.5 } else { 3.0 };
-        let max_model_score = (0..total_hyps)
-            .map(|i| { let (s, u) = score_and_user(i); s - u })
-            .fold(f64::NEG_INFINITY, f64::max);
-        let mut cand_spans = Vec::with_capacity(agreed_len + 4);
-        for rank_idx in 1..total_hyps {
-            let (cand_score, cand_user) = score_and_user(rank_idx);
-            let effective_gap = (best_score - cand_score).min(max_model_score - (cand_score - cand_user));
-            if !(effective_gap <= base_freeze_gap || (has_fg && rank_idx < 8 && effective_gap <= 6.5)) {
-                continue;
-            }
-            fill_spans(rank_idx, &mut cand_spans);
-            let mut prefix_eq = min_frozen_spans;
-            for (span_idx, best_sp) in best_spans.iter().enumerate().take(agreed_len).skip(min_frozen_spans) {
-                if cand_spans.get(span_idx).is_some_and(|o| {
-                    o.raw_start == best_sp.raw_start && o.raw_end == best_sp.raw_end && o.surface.eq_other(best_sp.surface) && o.kind == best_sp.kind
-                }) {
-                    prefix_eq = span_idx + 1;
-                } else {
-                    break;
-                }
-            }
-            agreed_len = prefix_eq;
-            if agreed_len <= min_frozen_spans {
-                break;
-            }
-        }
-    }
-
-    best_spans[..agreed_len]
-        .iter()
-        .map(|sp| FrozenConstraint { raw_start: sp.raw_start, raw_end: sp.raw_end, surface: sp.surface.into_string(), kind: sp.kind })
-        .collect()
-}
-
-fn collect_unanimous_frozen(
-    unique_hyps: &[BeamHyp],
-    used_frozen: &[FrozenConstraint],
-    horizon: usize,
-    freeze_min_score_gap: f64,
-    has_fivegram: bool,
-    has_neural: bool,
-) -> Vec<FrozenConstraint> {
-    let Some(best) = unique_hyps.first() else {
-        return Vec::new();
-    };
-    let best_spans: Vec<LogicalSpan<'_>> = best
-        .spans
-        .iter()
-        .zip(best.span_meta.iter())
-        .map(|(sp, sm)| LogicalSpan { raw_start: sm.raw_start, raw_end: sm.raw_end, surface: LogicalSurface::Str(&sp.surface), kind: sp.kind })
-        .collect();
-    let second_distinct = unique_hyps.get(1).map(|h| h.score);
-    compute_unanimous_frozen(
-        &best_spans,
-        unique_hyps.len(),
-        |i| (unique_hyps[i].score, unique_hyps[i].user_score),
-        |i, dst| {
-            dst.clear();
-            dst.extend(unique_hyps[i].spans.iter().zip(unique_hyps[i].span_meta.iter()).map(|(sp, sm)| LogicalSpan {
-                raw_start: sm.raw_start, raw_end: sm.raw_end, surface: LogicalSurface::Str(&sp.surface), kind: sp.kind,
-            }));
-        },
-        second_distinct,
-        used_frozen,
-        horizon,
-        freeze_min_score_gap,
-        has_fivegram,
-        has_neural,
-    )
 }
 
 #[inline]
@@ -5144,7 +4713,6 @@ fn materialize_spans(
                     surface: edge.surface.as_str().to_string(),
                     kind: edge.kind,
                     dict_rank: edge.dict_rank,
-                    is_frozen: false,
                     lm_score: step.lm_score,
                     tier_delta: *tier_delta,
                     rank_penalty: *rank_penalty,
@@ -5183,7 +4751,6 @@ fn materialize_spans(
                         surface: ch.to_string(),
                         kind,
                         dict_rank: rank,
-                        is_frozen: false,
                         lm_score: st.lm_score,
                         tier_delta: td,
                         rank_penalty: rp,
@@ -5215,7 +4782,6 @@ fn materialize_spans(
                             surface: s.to_string(),
                             kind: step.kind,
                             dict_rank: step.dict_rank as usize,
-                            is_frozen: false,
                             lm_score: ev.lm_score,
                             tier_delta: step.tier_delta,
                             rank_penalty: step.rank_penalty,
@@ -5250,7 +4816,6 @@ fn materialize_spans(
                     surface: edge.surface.as_str().to_string(),
                     kind: edge.kind,
                     dict_rank: edge.dict_rank,
-                    is_frozen: false,
                     lm_score: *lm_base,
                     tier_delta: 0.0,
                     rank_penalty: 0.0,
@@ -5292,7 +4857,6 @@ fn materialize_spans(
                     surface: edge.surface.as_str().to_string(),
                     kind: edge.kind,
                     dict_rank: edge.dict_rank,
-                    is_frozen: false,
                     lm_score: *lm_base,
                     tier_delta: 0.0,
                     rank_penalty: 0.0,
@@ -5316,7 +4880,6 @@ fn materialize_spans(
                     surface: edge.surface.as_str().to_string(),
                     kind: edge.kind,
                     dict_rank: edge.dict_rank,
-                    is_frozen: false,
                     lm_score: *score,
                     tier_delta: 0.0,
                     rank_penalty: 0.0,
@@ -5337,37 +4900,6 @@ fn materialize_spans(
         }
     }
     (spans, metas, pure_lm1_sum + eos_pure_lm)
-}
-
-fn matches_frozen(edge: &CandidateEdge, frozen: &[FrozenConstraint], frozen_end: usize) -> bool {
-    let has_fc = |rs: usize, re: usize, s: &str| frozen.iter().any(|fc| fc.raw_start == rs && fc.raw_end == re && fc.surface == s);
-    match &edge.payload {
-        EdgePayload::ZhCompound2 { c1, c2, .. } => {
-            let (pos, mid) = (edge.raw_start, edge.raw_start + 2);
-            if mid > frozen_end {
-                return false;
-            }
-            let (mut b1, mut b2) = ([0u8; 4], [0u8; 4]);
-            if !has_fc(pos, mid, c1.encode_utf8(&mut b1)) {
-                return false;
-            }
-            mid >= frozen_end || (edge.raw_end <= frozen_end && has_fc(mid, edge.raw_end, c2.encode_utf8(&mut b2)))
-        }
-        EdgePayload::ZhPhrase { steps, len, .. } => {
-            for step in &steps[..(*len as usize)] {
-                let (sub_start, sub_end) = (edge.raw_start + step.code_start as usize, edge.raw_start + step.code_end as usize);
-                if sub_start >= frozen_end {
-                    break;
-                }
-                let mut s_buf = [0u8; 4];
-                if sub_end > frozen_end || !has_fc(sub_start, sub_end, step.ch.encode_utf8(&mut s_buf)) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => edge.raw_end <= frozen_end && has_fc(edge.raw_start, edge.raw_end, &edge.surface),
-    }
 }
 
 #[inline]
@@ -5931,9 +5463,7 @@ fn lattice_can_render_any(
     total_keys: usize,
     edges_by_start: &[Vec<CandidateEdge>],
     target_no_space_alts: &[String],
-    frozen_opt: Option<&[FrozenConstraint]>,
 ) -> bool {
-    let frozen_end = frozen_opt.and_then(|f| f.last().map(|fc| fc.raw_end)).unwrap_or(0);
     for alt in target_no_space_alts {
         let alt_chars: Vec<char> = alt.chars().collect();
         let (m, stride) = (alt_chars.len(), alt_chars.len() + 1);
@@ -5948,10 +5478,7 @@ fn lattice_can_render_any(
             }
             let cur_offsets = std::mem::take(&mut offsets_at[pos]);
             for edge in &edges_by_start[pos] {
-                if frozen_opt.is_some_and(|f| pos < frozen_end && !matches_frozen(edge, f, frozen_end))
-                    || edge.raw_end <= pos
-                    || edge.raw_end > total_keys
-                {
+                if edge.raw_end <= pos || edge.raw_end > total_keys {
                     continue;
                 }
                 for &char_off in &cur_offsets {
@@ -5995,7 +5522,6 @@ fn find_matching_hyp(hyps: &[BeamHyp], suffix_alts: &[String], pangu_spacing: bo
 pub(crate) fn diagnose_waterfall_segments(
     segments: &[LatticeSegment],
     committed_history: &str,
-    live_frozen: &[FrozenConstraint],
     live_telemetry: &DecodeStepTelemetry,
     suffix_alts: &[String],
     config: &DecodeConfig,
@@ -6039,25 +5565,12 @@ pub(crate) fn diagnose_waterfall_segments(
     let active_scheme = dict.scheme();
     let is_mohu_zrm = active_scheme == InputScheme::MohuZrm;
     let extras = ExtraScoringContext { compound2_override, ..Default::default() };
-    let active_live_frozen: Vec<FrozenConstraint> = live_frozen.iter().take_while(|fc| fc.raw_end <= total_keys).cloned().collect();
     let mut probe_cache = IncrementalDecodeCache::new();
     let _ = decode_lattice_with_extras(
-        segments, committed_history, live_frozen, config, dict, lexicon, lm,
+        segments, committed_history, config, dict, lexicon, lm,
         companion, store, pack_overlay, 0, 0, &extras, Some(&mut probe_cache),
     );
     let used_two_code_pass = probe_cache.used_two_code_pass;
-    if !active_live_frozen.is_empty() {
-        let mut unfrozen_cache = IncrementalDecodeCache::new();
-        let unfrozen_out = decode_lattice_with_extras(
-            segments, committed_history, &[], config, dict, lexicon, lm,
-            companion, store, pack_overlay, 0, 0, &extras, Some(&mut unfrozen_cache),
-        );
-        if unfrozen_cache.used_two_code_pass != used_two_code_pass
-            && unfrozen_out.candidates.first().is_some_and(|c| suffix_alts.contains(&strip_spaces(&c.text)))
-        {
-            return WaterfallCaseDiag { stage: WaterfallStage::FreezeLockMiss, stage1_rank: Some(1), score_deficit: None };
-        }
-    }
     let slot_caps = default_slot_caps_for(active_scheme, used_two_code_pass);
     let mode_free_two_capable = !used_two_code_pass
         && total_keys >= 4
@@ -6079,7 +5592,7 @@ pub(crate) fn diagnose_waterfall_segments(
     let mut unlim_tails = vec![Vec::new(); total_keys];
     let unlim_caps = if is_mohu_zrm && used_two_code_pass { (usize::MAX, 0, 0) } else { UNLIMITED_SLOT_CAPS };
     populate_lattice_edges(&env, segments, total_keys, 0, scan.allow_single1, unlim_caps, &mut dict_buf, &mut comp2_buf, &mut unlim_edges, &mut unlim_tails);
-    if !lattice_can_render_any(total_keys, &unlim_edges, suffix_alts, None) {
+    if !lattice_can_render_any(total_keys, &unlim_edges, suffix_alts) {
         if mode_free_two_capable || mohu_mixed_fallback {
             let alt_two_code = !used_two_code_pass;
             let alt_env = DecodeEnv { two_code_pass: alt_two_code, ..env };
@@ -6088,11 +5601,11 @@ pub(crate) fn diagnose_waterfall_segments(
             let mut two_unlim = vec![Vec::new(); total_keys];
             let mut two_tails = vec![Vec::new(); total_keys];
             populate_lattice_edges(&alt_env, segments, total_keys, 0, scan.allow_single1, alt_unlim_caps, &mut dict_buf, &mut comp2_buf, &mut two_unlim, &mut two_tails);
-            if lattice_can_render_any(total_keys, &two_unlim, suffix_alts, None) {
+            if lattice_can_render_any(total_keys, &two_unlim, suffix_alts) {
                 let mut two_cap = vec![Vec::new(); total_keys];
                 let mut two_cap_tails = vec![Vec::new(); total_keys];
                 populate_lattice_edges(&alt_env, segments, total_keys, 0, scan.allow_single1, alt_caps, &mut dict_buf, &mut comp2_buf, &mut two_cap, &mut two_cap_tails);
-                if !lattice_can_render_any(total_keys, &two_cap, suffix_alts, None) {
+                if !lattice_can_render_any(total_keys, &two_cap, suffix_alts) {
                     return WaterfallCaseDiag { stage: WaterfallStage::SlotCapMiss, stage1_rank: None, score_deficit: None };
                 }
                 return WaterfallCaseDiag { stage: WaterfallStage::ModelRankMiss, stage1_rank: None, score_deficit: None };
@@ -6113,12 +5626,12 @@ pub(crate) fn diagnose_waterfall_segments(
         let mut dbuf = Vec::new();
         let mut cbuf = Vec::new();
         populate_lattice_edges(&alt_env, segments, total_keys, 0, scan.allow_single1, alt_caps, &mut dbuf, &mut cbuf, &mut two_cap, &mut two_cap_tails);
-        if !lattice_can_render_any(total_keys, &two_cap, suffix_alts, None) {
+        if !lattice_can_render_any(total_keys, &two_cap, suffix_alts) {
             return None;
         }
         let two_pool = max_returned_cands_for(segments, config, lm, active_scheme, true, false);
-        let (two_s1, _, _) = run_beam_dp(
-            &alt_env, total_keys, committed_history, &[], 0, &two_cap, &two_cap_tails,
+        let (two_s1, _) = run_beam_dp(
+            &alt_env, total_keys, committed_history, &two_cap, &two_cap_tails,
             None, false, two_pool, true, prob_cache.as_mut(), &mut BeamScratch::default(),
         );
         find_matching_hyp(&two_s1, suffix_alts, config.pangu_spacing).map(|(r, _, _)| r)
@@ -6127,7 +5640,7 @@ pub(crate) fn diagnose_waterfall_segments(
     let mut cap_edges = vec![Vec::new(); total_keys];
     let mut cap_tails = vec![Vec::new(); total_keys];
     populate_lattice_edges(&env, segments, total_keys, 0, scan.allow_single1, slot_caps, &mut dict_buf, &mut comp2_buf, &mut cap_edges, &mut cap_tails);
-    if !lattice_can_render_any(total_keys, &cap_edges, suffix_alts, None) {
+    if !lattice_can_render_any(total_keys, &cap_edges, suffix_alts) {
         if let Some(alt_rank) = probe_mohu_pass2_rank(&mut prob_cache_opt) {
             return WaterfallCaseDiag { stage: WaterfallStage::ModelRankMiss, stage1_rank: Some(alt_rank), score_deficit: None };
         }
@@ -6137,52 +5650,26 @@ pub(crate) fn diagnose_waterfall_segments(
     let max_returned_cands = max_returned_cands_for(segments, config, lm, active_scheme, used_two_code_pass, false);
     let mut nn_scratch: Option<NeuralScratch> = None;
 
-    let (unfrozen_stage1_all, _, _) = run_beam_dp(
-        &env, total_keys, committed_history, &[], 0, &cap_edges, &cap_tails,
+    let (stage1_all, _) = run_beam_dp(
+        &env, total_keys, committed_history, &cap_edges, &cap_tails,
         None, false, max_returned_cands, true, prob_cache_opt.as_mut(), &mut BeamScratch::default(),
     );
-    let unfrozen_stage1_rank = find_matching_hyp(&unfrozen_stage1_all, suffix_alts, config.pangu_spacing).map(|(r, _, _)| r);
-    let mut unfrozen_final_hyps: Vec<BeamHyp> = unfrozen_stage1_all.iter().take(max_returned_cands).cloned().collect();
+    let stage1_rank = find_matching_hyp(&stage1_all, suffix_alts, config.pangu_spacing).map(|(r, _, _)| r);
+    let mut final_hyps: Vec<BeamHyp> = stage1_all.iter().take(max_returned_cands).cloned().collect();
     if lm.has_neural() {
         let _ = maybe_rerank_with_neural_with_opts(
-            committed_history, used_two_code_pass, active_scheme, lm, segments, &mut unfrozen_final_hyps, &mut nn_scratch, NeuralRerankOptions::default(), None,
+            committed_history, used_two_code_pass, active_scheme, lm, segments, &mut final_hyps, &mut nn_scratch, NeuralRerankOptions::default(), None,
         );
     }
 
-    let (live_stage1_all, live_final_hyps) = if active_live_frozen.is_empty() {
-        (unfrozen_stage1_all.clone(), unfrozen_final_hyps.clone())
-    } else {
-        let (mut l_s1, _, _) = run_beam_dp(
-            &env, total_keys, committed_history, &active_live_frozen, 0, &cap_edges, &cap_tails,
-            None, false, max_returned_cands, true, prob_cache_opt.as_mut(), &mut BeamScratch::default(),
-        );
-        if l_s1.is_empty() {
-            l_s1 = unfrozen_stage1_all.clone();
-        }
-        let mut l_final: Vec<BeamHyp> = l_s1.iter().take(max_returned_cands).cloned().collect();
-        if lm.has_neural() {
-            let _ = maybe_rerank_with_neural_with_opts(
-                committed_history, used_two_code_pass, active_scheme, lm, segments, &mut l_final, &mut nn_scratch, NeuralRerankOptions::default(), None,
-            );
-        }
-        (l_s1, l_final)
-    };
-
-    let live_top1_score = live_final_hyps.first().map(|h| h.score);
-    let live_final_match = find_matching_hyp(&live_final_hyps, suffix_alts, config.pangu_spacing)
-        .or_else(|| (!lm.has_neural()).then(|| find_matching_hyp(&live_stage1_all, suffix_alts, config.pangu_spacing)).flatten());
-    let live_score_deficit = live_top1_score.zip(live_final_match.as_ref()).map(|(best, (_, alt_s, _))| best - *alt_s);
+    let top1_score = final_hyps.first().map(|h| h.score);
+    let final_match = find_matching_hyp(&final_hyps, suffix_alts, config.pangu_spacing)
+        .or_else(|| (!lm.has_neural()).then(|| find_matching_hyp(&stage1_all, suffix_alts, config.pangu_spacing)).flatten());
+    let score_deficit = top1_score.zip(final_match.as_ref()).map(|(best, (_, alt_s, _))| best - *alt_s);
 
     let top1_matches = |hyps: &[BeamHyp]| hyps.first().is_some_and(|h| suffix_alts.contains(&hyp_cmp(h, config.pangu_spacing)));
-    if top1_matches(&unfrozen_final_hyps)
-        || (!active_live_frozen.is_empty()
-            && unfrozen_stage1_rank.is_some()
-            && !lattice_can_render_any(total_keys, &cap_edges, suffix_alts, Some(&active_live_frozen)))
-    {
-        return WaterfallCaseDiag { stage: WaterfallStage::FreezeLockMiss, stage1_rank: unfrozen_stage1_rank, score_deficit: live_score_deficit };
-    }
 
-    let Some(s1_rank) = unfrozen_stage1_rank else {
+    let Some(s1_rank) = stage1_rank else {
         if let Some(alt_rank) = probe_mohu_pass2_rank(&mut prob_cache_opt) {
             return WaterfallCaseDiag { stage: WaterfallStage::ModelRankMiss, stage1_rank: Some(alt_rank), score_deficit: None };
         }
@@ -6190,27 +5677,24 @@ pub(crate) fn diagnose_waterfall_segments(
     };
 
     if let Some(nn) = &lm.neural {
-        let is_2code = unfrozen_stage1_all.first().is_some_and(|h| {
+        let is_2code = stage1_all.first().is_some_and(|h| {
             is_neural_2code_regime(active_scheme, used_two_code_pass, nn.is_bpe(), committed_history.is_empty(), h)
         });
         let k_pool = neural_rerank_k_cap(nn.top_k_rerank(), max_returned_cands, lm.has_fivegram(), is_2code);
         if s1_rank > k_pool {
-            return WaterfallCaseDiag { stage: WaterfallStage::RerankPoolTruncMiss, stage1_rank: Some(s1_rank), score_deficit: live_score_deficit };
+            return WaterfallCaseDiag { stage: WaterfallStage::RerankPoolTruncMiss, stage1_rank: Some(s1_rank), score_deficit };
         }
 
         let live_s1_top1_matches = live_telemetry.stage1_top1_text.as_deref().is_some_and(|t| suffix_alts.contains(&strip_spaces(t)));
-        if !top1_matches(&live_final_hyps) && (live_s1_top1_matches || s1_rank == 1) {
+        if !top1_matches(&final_hyps) && (live_s1_top1_matches || s1_rank == 1) {
             return WaterfallCaseDiag {
                 stage: WaterfallStage::NeuralFlipRegression,
                 stage1_rank: Some(if live_s1_top1_matches { 1 } else { s1_rank }),
-                score_deficit: live_score_deficit,
+                score_deficit,
             };
         }
 
-        let use_live = !active_live_frozen.is_empty()
-            && find_matching_hyp(&live_stage1_all, suffix_alts, config.pangu_spacing).is_some_and(|(r, _, _)| r <= k_pool);
-        let src_s1 = if use_live { &live_stage1_all } else { &unfrozen_stage1_all };
-        let base_s1_pool: Vec<BeamHyp> = src_s1.iter().take(max_returned_cands).cloned().collect();
+        let base_s1_pool: Vec<BeamHyp> = stage1_all.iter().take(max_returned_cands).cloned().collect();
 
         for (enabled, opts, stage) in [
             (true, NeuralRerankOptions { ignore_gate: true, relax_guards: false, force_exact_log_z: false }, WaterfallStage::NeuralGateBlock),
@@ -6221,22 +5705,22 @@ pub(crate) fn diagnose_waterfall_segments(
                 let mut cf = base_s1_pool.clone();
                 let _ = maybe_rerank_with_neural_with_opts(committed_history, used_two_code_pass, active_scheme, lm, segments, &mut cf, &mut nn_scratch, opts, None);
                 if top1_matches(&cf) {
-                    return WaterfallCaseDiag { stage, stage1_rank: Some(s1_rank), score_deficit: live_score_deficit };
+                    return WaterfallCaseDiag { stage, stage1_rank: Some(s1_rank), score_deficit };
                 }
             }
         }
     }
 
-    let top1_cmp = live_final_hyps.first().map(|h| hyp_cmp(h, config.pangu_spacing)).unwrap_or_default();
-    let is_sym = live_final_match.is_some_and(|(_, _, cmp)| is_single_char_symmetric_homocode(&top1_cmp, &cmp));
+    let top1_cmp = final_hyps.first().map(|h| hyp_cmp(h, config.pangu_spacing)).unwrap_or_default();
+    let is_sym = final_match.is_some_and(|(_, _, cmp)| is_single_char_symmetric_homocode(&top1_cmp, &cmp));
     WaterfallCaseDiag {
-        stage: if live_score_deficit.is_some_and(|d| d <= 0.15) || is_sym {
+        stage: if score_deficit.is_some_and(|d| d <= 0.15) || is_sym {
             WaterfallStage::HomocodeSymmetryTie
         } else {
             WaterfallStage::ModelRankMiss
         },
         stage1_rank: Some(s1_rank),
-        score_deficit: live_score_deficit,
+        score_deficit,
     }
 }
 
@@ -6294,7 +5778,7 @@ mod tests {
         }
 
         fn decode(&self, segments: &[LatticeSegment], cache: Option<&mut IncrementalDecodeCache>) -> DecodeOutput {
-            self.decode_ext(segments, "", &[], PackOverlay::empty_ref(), 0, &ExtraScoringContext::default(), cache)
+            self.decode_ext(segments, "", PackOverlay::empty_ref(), 0, &ExtraScoringContext::default(), cache)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -6302,14 +5786,13 @@ mod tests {
             &self,
             segments: &[LatticeSegment],
             history: &str,
-            frozen: &[FrozenConstraint],
             overlay: &PackOverlay,
             pack_rev: u64,
             extras: &ExtraScoringContext<'_>,
             cache: Option<&mut IncrementalDecodeCache>,
         ) -> DecodeOutput {
             decode_lattice_with_extras(
-                segments, history, frozen, &self.config, &self.dict, &self.lexicon,
+                segments, history, &self.config, &self.dict, &self.lexicon,
                 &self.lm, &self.companion, &self.store, overlay, pack_rev, 0, extras, cache,
             )
         }
@@ -6328,10 +5811,6 @@ mod tests {
 
     fn dual(keys: &str) -> LatticeSegment {
         LatticeSegment::Dual { keys: keys.to_string() }
-    }
-
-    fn fspan(raw_start: usize, raw_end: usize, surface: &str, kind: SpanKind) -> FrozenConstraint {
-        FrozenConstraint { raw_start, raw_end, surface: surface.to_string(), kind }
     }
 
     fn assert_candidates_eq(a: &[CandidateView], b: &[CandidateView]) {
@@ -6429,17 +5908,15 @@ mod tests {
     }
 
     #[test]
-    fn test_cap_overshoot_and_freeze_horizon_guards() {
-        let mut fx = TestFixture::new();
+    fn test_cap_overshoot_guard() {
+        let fx = TestFixture::new();
         let cap_out = fx.decode(&[LatticeSegment::Cap { raw: "GitHubwf".into(), explicit_close: false }], None);
         assert_eq!(cap_out.candidates[0].text, "GitHub 写");
         assert_eq!(cap_out.candidates[0].spans.len(), 2);
         assert_eq!((cap_out.candidates[0].spans[0].kind, &cap_out.candidates[0].spans[0].surface[..]), (SpanKind::EngCap, "GitHub"));
 
-        fx.config.freeze_horizon_keys = 4;
         let en_lead = fx.decode(&[dual("githubwfjgvzhs")], None);
         assert_eq!(en_lead.candidates[0].spans[0].kind, SpanKind::EngAuto);
-        assert!(en_lead.updated_frozen.is_empty());
     }
 
     #[test]
@@ -6510,29 +5987,19 @@ mod tests {
         assert_eq!(guarded_out.candidates[0].text, "甲乙");
 
         let diag = diagnose_waterfall_segments(
-            &segs_hijack, "", &[], &guarded_out.telemetry, &["abef".to_string()],
+            &segs_hijack, "", &guarded_out.telemetry, &["abef".to_string()],
             &hfx.config, &hfx.dict, &hfx.lexicon, &hfx.lm, &hfx.companion, &hfx.store, PackOverlay::empty_ref(), None,
         );
         assert_eq!(diag.stage, WaterfallStage::NeuralGuardBlock);
     }
 
     #[test]
-    fn test_2code_cruise_freeze_horizon_and_rare4_suppression() {
-        let mut fx = TestFixture::new();
-        fx.config.freeze_horizon_keys = 8;
-        fx.config.freeze_min_score_gap = 0.0;
-
-        let std_out = fx.decode(&[dual("wfjgvzhsty")], None);
-        assert_eq!((std_out.updated_frozen.len(), std_out.updated_frozen[0].raw_end), (1, 2));
-
+    fn test_2code_cruise_pass_and_rare4_suppression() {
+        let fx = TestFixture::new();
         let segs10_2c = [dual("wfjgvzsmty")];
         let mut cache_2c = IncrementalDecodeCache::new();
-        let out_2c_10 = fx.decode(&segs10_2c, Some(&mut cache_2c));
+        let _ = fx.decode(&segs10_2c, Some(&mut cache_2c));
         assert!(cache_2c.used_two_code_pass);
-        assert!(out_2c_10.updated_frozen.is_empty());
-
-        fx.config.freeze_horizon_keys = 4;
-        assert!(!fx.decode(&segs10_2c, None).updated_frozen.is_empty());
 
         let mut rfx = TestFixture::new();
         rfx.dict = TigerDict::from_yaml("...\n𠭶\t50\tabcd\n我\t2000000\tabcd\n").unwrap();
@@ -6565,58 +6032,6 @@ mod tests {
         assert_eq!(fx.decode(&[dual("jx")], None).candidates[0].text, "你");
         assert_eq!(fx.decode(&[dual("szszjxy")], None).candidates[0].text, "谢谢您");
         assert_eq!(fx.decode(&[dual("jxyh")], None).candidates[0].text, "您");
-    }
-
-    #[test]
-    fn test_untruncated_freeze_unanimity_prevents_premature_lock() {
-        let mut fx = TestFixture::new();
-        fx.dict = TigerDict::from_yaml(
-            "...\n甲\t2000000\taa\n乙\t500000\taa\n丙\t1000000\tbb\n丁\t800000\tbb\n戊\t600000\tbb\n己\t400000\tbb\n庚\t1000000\tcc\n",
-        ).unwrap();
-        fx.lm = ZhLm::from_tsv(concat!(
-            "U\t甲\t-4.0\nU\t乙\t-7.77\nU\t丙\t-4.5\nU\t丁\t-5.0\nU\t戊\t-5.5\nU\t己\t-6.0\nU\t庚\t-4.5\n",
-            "B\t甲丙\t-1.5\nB\t甲丁\t-2.1\nB\t甲戊\t-2.7\nB\t甲己\t-3.3\nB\t乙丙\t-1.5\nB\t丙庚\t-2.0\nT\t乙丙庚\t-0.1\nW\t乙丙庚\t14.0\n",
-        ));
-        let cfg_zero = SyntheticConfig { alpha_3g: 0.0, eos_w_3g: 0.0, gate_tau_3g: 0.0, ..SyntheticConfig::default() };
-        fx.lm.set_neural(TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&cfg_zero, &['甲', '乙', '丙', '丁', '戊', '己', '庚'], &[], true),
-        ).unwrap());
-        fx.config.freeze_horizon_keys = 2;
-        fx.config.freeze_min_score_gap = 0.0;
-
-        let out4 = fx.decode(&[dual("aabb")], None);
-        for (i, exp) in ["甲丙", "甲丁", "甲戊", "甲己", "乙丙"].into_iter().enumerate() {
-            assert_eq!(out4.candidates[i].text, exp);
-        }
-        assert!(out4.candidates[0].score - out4.candidates[2].score < 2.5);
-        assert!((3.5..=4.5).contains(&(out4.candidates[0].score - out4.candidates[4].score)));
-        assert!(out4.updated_frozen.is_empty());
-
-        let out6 = fx.decode_ext(&[dual("aabbcc")], "", &out4.updated_frozen, PackOverlay::empty_ref(), 0, &ExtraScoringContext::default(), None);
-        assert_eq!(out6.candidates[0].text, "乙丙庚");
-
-        let mut yaml2 = String::from("...\n甲\t2000000\taa\n乙\t500000\taa\n");
-        let mut lm2 = String::from("U\t甲\t-4.0\nU\t乙\t-6.20\n");
-        for i in 0..9u32 {
-            let ch = char::from_u32(0x5100 + i).unwrap();
-            yaml2.push_str(&format!("{ch}\t{}\tbb\n", 1_000_000 - (i as u64) * 20_000));
-            lm2.push_str(&format!("U\t{ch}\t-4.5\nB\t甲{ch}\t{:.2}\n", -1.5 - (i as f64) * 0.25));
-            if i == 0 {
-                lm2.push_str(&format!("B\t乙{ch}\t-1.50\n"));
-            }
-        }
-        let mut fx2 = TestFixture::new();
-        fx2.dict = TigerDict::from_yaml(&yaml2).unwrap();
-        fx2.lm = ZhLm::from_tsv(&lm2);
-        fx2.config.freeze_horizon_keys = 2;
-        fx2.config.freeze_min_score_gap = 0.0;
-        fx2.config.page_size = 8;
-
-        let out_untrunc = fx2.decode(&[dual("aabb")], None);
-        let full_cands: Vec<&CandidateView> = out_untrunc.candidates.iter().filter(|c| c.consumed_keys == 4).collect();
-        assert_eq!(full_cands.len(), 8);
-        assert!(full_cands.iter().all(|c| c.text.starts_with('甲')));
-        assert!(out_untrunc.updated_frozen.is_empty());
     }
 
     #[test]
@@ -6654,7 +6069,7 @@ mod tests {
 
         let entities = HashMap::from([("人".to_string(), 4.0)]);
         let extras = ExtraScoringContext { live_entities: Some(&entities), ..Default::default() };
-        let out_user = ufx.decode_ext(&[dual("jr")], "", &[], PackOverlay::empty_ref(), 0, &extras, None);
+        let out_user = ufx.decode_ext(&[dual("jr")], "", PackOverlay::empty_ref(), 0, &extras, None);
         assert!(out_user.telemetry.neural_escalated && out_user.candidates[0].text == "人");
 
         ufx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_u, &['仅'], &[(6, 20.0)], true)).unwrap());
@@ -6843,7 +6258,7 @@ mod tests {
         assert!(base_model_gap > 0.5 && base_model_gap < 1.8);
 
         let hist = "刚才讨论了量子纠缠现象。";
-        let out_with_hist = fx.decode_ext(&[dual("aabbccdd")], hist, &[], PackOverlay::empty_ref(), 0, &extras, None);
+        let out_with_hist = fx.decode_ext(&[dual("aabbccdd")], hist, PackOverlay::empty_ref(), 0, &extras, None);
         assert_eq!(out_with_hist.candidates[0].text, "量子纠缠");
         assert!(((out_with_hist.candidates[0].score - out_no_hist.candidates[1].score) - 2.00).abs() < 1e-6);
 
@@ -6858,14 +6273,14 @@ mod tests {
         nn.override_fusion_params(Some(0.5), Some(0.0), Some(0.0));
         fx.lm.set_neural(nn);
 
-        let out_nn_hist = fx.decode_ext(&[dual("aabbccdd")], hist, &[], PackOverlay::empty_ref(), 0, &extras, None);
+        let out_nn_hist = fx.decode_ext(&[dual("aabbccdd")], hist, PackOverlay::empty_ref(), 0, &extras, None);
         assert!(out_nn_hist.telemetry.neural_escalated && out_nn_hist.candidates[0].text == "量子纠缠");
 
         let mut fx_fn = TestFixture::new();
         fx_fn.dict = TigerDict::from_yaml(yaml).unwrap();
         fx_fn.lm = ZhLm::from_tsv(lm_tsv);
         let out_fn_empty = fx_fn.decode(&[dual("eeff")], None);
-        let out_fn_hist = fx_fn.decode_ext(&[dual("eeff")], "我的你的他的这里是的。", &[], PackOverlay::empty_ref(), 0, &extras, None);
+        let out_fn_hist = fx_fn.decode_ext(&[dual("eeff")], "我的你的他的这里是的。", PackOverlay::empty_ref(), 0, &extras, None);
         assert_eq!((&out_fn_empty.candidates[0].text[..], &out_fn_hist.candidates[0].text[..]), ("我的", "我的"));
         assert!((out_fn_hist.candidates[0].score - out_fn_empty.candidates[0].score).abs() < 1e-9);
     }
@@ -6887,22 +6302,22 @@ mod tests {
         let mut cache = IncrementalDecodeCache::new();
 
         let cancelled_extras = ExtraScoringContext { cancel_token: Some(NeuralCancelToken::new(&latest_seq, 41)), ..Default::default() };
-        let out_cancelled = fx_nn.decode_ext(&[dual("jr")], "", &[], PackOverlay::empty_ref(), 0, &cancelled_extras, Some(&mut cache));
+        let out_cancelled = fx_nn.decode_ext(&[dual("jr")], "", PackOverlay::empty_ref(), 0, &cancelled_extras, Some(&mut cache));
         assert!(!out_cancelled.telemetry.neural_escalated);
         assert_candidates_eq(&out_cancelled.candidates, &stage1_out.candidates);
 
         let active_extras = ExtraScoringContext { cancel_token: Some(NeuralCancelToken::new(&latest_seq, 42)), ..Default::default() };
-        let out_active = fx_nn.decode_ext(&[dual("jr")], "", &[], PackOverlay::empty_ref(), 0, &active_extras, Some(&mut cache));
+        let out_active = fx_nn.decode_ext(&[dual("jr")], "", PackOverlay::empty_ref(), 0, &active_extras, Some(&mut cache));
         assert!(out_active.telemetry.neural_escalated && out_active.candidates[0].text == "仅");
 
         latest_seq.store(43, Ordering::Relaxed);
-        let out_cancelled_2 = fx_nn.decode_ext(&[dual("jr")], "", &[], PackOverlay::empty_ref(), 0, &active_extras, None);
+        let out_cancelled_2 = fx_nn.decode_ext(&[dual("jr")], "", PackOverlay::empty_ref(), 0, &active_extras, None);
         assert!(!out_cancelled_2.telemetry.neural_escalated);
         assert_candidates_eq(&out_cancelled_2.candidates, &stage1_out.candidates);
     }
 
     #[test]
-    fn test_zh_compound2_zero_distortion_rescue_freeze_cache_parity_and_std_untouched() {
+    fn test_zh_compound2_zero_distortion_rescue_cache_parity_and_std_untouched() {
         let mut yaml = String::from("...\n甲\t2000000\taazz\n乙\t2000000\tbbzz\n");
         let mut lm_tsv = String::from("U\t甲\t-4.50\nU\t乙\t-4.50\n");
         let c_chars: Vec<char> = (0..4u32).map(|i| char::from_u32(0x5600 + i).unwrap()).collect();
@@ -6966,22 +6381,6 @@ mod tests {
         assert_eq!((&rescued_out.candidates[0].spans[5].raw_code[..], &rescued_out.candidates[0].spans[5].surface[..], rescued_out.candidates[0].spans[5].dict_rank), ("ff", "射", 1));
 
         let extras = ExtraScoringContext::default();
-        let half_frozen = vec![
-            fspan(0, 2, "甲", SpanKind::Primary2),
-            fspan(2, 4, "乙", SpanKind::Primary2),
-            fspan(4, 6, &c_chars[0].to_string(), SpanKind::Primary2),
-            fspan(6, 8, &d_chars[0].to_string(), SpanKind::Primary2),
-            fspan(8, 10, "仿", SpanKind::Primary2),
-        ];
-        let out_half_frozen = fx_bridge.decode_ext(&segs12, "", &half_frozen, PackOverlay::empty_ref(), 0, &extras, None);
-        assert_eq!(out_half_frozen.candidates[0].text, expected12);
-        assert!((out_half_frozen.candidates[0].score - oracle_out.candidates[0].score).abs() < 1e-12);
-
-        let mut full_frozen = half_frozen;
-        full_frozen.push(fspan(10, 12, "射", SpanKind::Primary2));
-        let out_full_frozen = fx_bridge.decode_ext(&[dual("aabbccddeeffgghh")], "", &full_frozen, PackOverlay::empty_ref(), 0, &extras, None);
-        assert_eq!(out_full_frozen.candidates[0].text, format!("{expected12}低秩"));
-
         let full_keys = "aabbccddeeffgghhiijj";
         let mut cache = IncrementalDecodeCache::new();
         for len in (1..=20).chain((1..=19).rev()).chain([4, 8, 12, 16, 20, 14, 10, 6]) {
@@ -6994,7 +6393,6 @@ mod tests {
         fx_bridge.config.beam_width = 48;
         let (std_no_bridge, std_with_bridge) = (fx_no_bridge.decode(&[dual("aazzbbzzeezzffzz")], None), fx_bridge.decode(&[dual("aazzbbzzeezzffzz")], None));
         assert_candidates_eq(&std_no_bridge.candidates, &std_with_bridge.candidates);
-        assert_eq!(std_no_bridge.updated_frozen, std_with_bridge.updated_frozen);
 
         let (mut std_edges, mut std_tails) = (vec![Vec::new(); std_full_keys.len()], vec![Vec::new(); std_full_keys.len()]);
         populate_lattice_edges(&fx_bridge.env(PackOverlay::empty_ref(), &extras), &[dual(std_full_keys)], std_full_keys.len(), 0, false, DEFAULT_SLOT_CAPS, &mut Vec::new(), &mut Vec::new(), &mut std_edges, &mut std_tails);
@@ -7024,7 +6422,7 @@ mod tests {
         assert!(!out_bos.telemetry.candidate_orthogonal_scores.is_empty());
 
         assert_eq!(fx.decode(&[dual("rynb")], None).candidates[0].text, "东欧");
-        let out_ctx = fx.decode_ext(&[dual("rynb")], "欢迎来到", &[], PackOverlay::empty_ref(), 0, &ExtraScoringContext::default(), None);
+        let out_ctx = fx.decode_ext(&[dual("rynb")], "欢迎来到", PackOverlay::empty_ref(), 0, &ExtraScoringContext::default(), None);
         assert_eq!(out_ctx.candidates[0].text, "东区");
     }
 
@@ -7062,9 +6460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage2_eligible_resort_user_promoted_pool_and_bidirectional_freeze_decoupling() {
-        use tiger_store::CommitSpanRecord;
-
+    fn test_stage2_eligible_resort_and_user_promoted_pool() {
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml("...\n甲\t2000000\tab\n丙\t1500000\tab\n乙\t2000000\tef\n丁\t1500000\tef\n").unwrap();
         fx.lexicon = EnglishLexicon::from_tsv("abef\tabef\t-4.2\t1\n");
@@ -7091,43 +6487,7 @@ mod tests {
 
         let entities = HashMap::from([("丙丁".to_string(), 8.8)]);
         let extras_u = ExtraScoringContext { live_entities: Some(&entities), ..Default::default() };
-        assert!(fx2.decode_ext(&[dual("aabb")], "", &[], PackOverlay::empty_ref(), 0, &extras_u, None).telemetry.neural_escalated);
-
-        let yaml_fz = "...\n甲\t2000000\taa\n乙\t1200000\taa\n丙\t2000000\tbb\n丁\t2000000\tcc\n";
-        let mut fz = TestFixture::new();
-        fz.dict = TigerDict::from_yaml(yaml_fz).unwrap();
-        fz.lm = ZhLm::from_tsv("U\t甲\t-4.5\nU\t乙\t-5.6\nU\t丙\t-4.5\nU\t丁\t-4.5\nB\t甲丙\t-1.4\nB\t乙丙\t-1.8\n");
-        fz.config.freeze_horizon_keys = 2;
-        fz.config.freeze_min_score_gap = 0.0;
-
-        let boost_top1 = HashMap::from([("甲丙".to_string(), 5.0)]);
-        let ex_top1 = ExtraScoringContext { live_entities: Some(&boost_top1), ..Default::default() };
-        let out_fz_a = fz.decode_ext(&[dual("aabb")], "", &[], PackOverlay::empty_ref(), 0, &ex_top1, None);
-        assert_eq!(out_fz_a.candidates[0].text, "甲丙");
-        assert!(out_fz_a.candidates[0].score - out_fz_a.candidates[1].score > 5.0);
-        assert!(out_fz_a.updated_frozen.is_empty());
-
-        let mut fz_b = TestFixture::new();
-        fz_b.dict = TigerDict::from_yaml(yaml_fz).unwrap();
-        fz_b.lm = ZhLm::from_tsv("U\t甲\t-4.0\nU\t乙\t-8.5\nU\t丙\t-4.5\nB\t甲丙\t-1.2\nB\t乙丙\t-2.5\n");
-        fz_b.config.enable_user_learning = true;
-        fz_b.config.freeze_horizon_keys = 2;
-        fz_b.config.freeze_min_score_gap = 0.0;
-        assert_eq!(fz_b.decode(&[dual("aabb")], None).updated_frozen.len(), 1);
-
-        let _ = fz_b.store.record_commit(
-            &[CommitSpanRecord {
-                prev_char: None, raw_code: "aabb".into(), surface: "乙丙".into(),
-                beaten_top1_surface: None, is_active_override: true,
-                is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: None,
-            }],
-            "乙丙",
-        );
-        let boost_rival = HashMap::from([("乙丙".to_string(), 4.5)]);
-        let ex_rival = ExtraScoringContext { live_entities: Some(&boost_rival), ..Default::default() };
-        let out_fz_b_user = fz_b.decode_ext(&[dual("aabb")], "", &[], PackOverlay::empty_ref(), 0, &ex_rival, None);
-        assert_eq!(out_fz_b_user.candidates[0].text, "甲丙");
-        assert!(out_fz_b_user.updated_frozen.is_empty());
+        assert!(fx2.decode_ext(&[dual("aabb")], "", PackOverlay::empty_ref(), 0, &extras_u, None).telemetry.neural_escalated);
     }
 
     #[test]
@@ -7151,10 +6511,10 @@ mod tests {
         populate_lattice_edges(&fx.env(&ov, &extras), &[dual("szxy")], 4, 0, false, DEFAULT_SLOT_CAPS, &mut Vec::new(), &mut Vec::new(), &mut std_edges, &mut std_tails);
         assert!(!std_edges[0].iter().any(|e| matches!(e.payload, EdgePayload::ZhPhrase { .. })));
 
-        let out_with_overlay = fx.decode_ext(&[dual("szxyc")], "", &[], &ov, ov_rev, &extras, None);
+        let out_with_overlay = fx.decode_ext(&[dual("szxyc")], "", &ov, ov_rev, &extras, None);
         let mut lm_only_ov = PackOverlay::default();
         lm_only_ov.zh_phrases_short = ov.zh_phrases_short.clone();
-        let out_char_by_char = fx.decode_ext(&[dual("szxyc")], "", &[], &lm_only_ov, ov_rev + 1, &extras, None);
+        let out_char_by_char = fx.decode_ext(&[dual("szxyc")], "", &lm_only_ov, ov_rev + 1, &extras, None);
         assert_eq!((&out_with_overlay.candidates[0].text[..], &out_char_by_char.candidates[0].text[..]), ("词库", "词库"));
         assert!((out_with_overlay.candidates[0].score - out_char_by_char.candidates[0].score).abs() < 1e-12);
         let _ = std::fs::remove_dir_all(&dir);
@@ -7229,10 +6589,10 @@ mod tests {
             ov.en_exact.insert(lower.into(), EnEntry { lower: lower.into(), surface: surface.into(), log_prob: -5.0, is_tech: true });
         }
 
-        assert_eq!(fx.decode_ext(&[LatticeSegment::Ident { raw: "qwen3".into() }], "", &[], &ov, 2, &extras, None).candidates[0].text, "Qwen3");
-        assert_eq!(fx.decode_ext(&[LatticeSegment::Ident { raw: "next.js".into() }], "", &[], &ov, 2, &extras, None).candidates[0].text, "Next.js");
+        assert_eq!(fx.decode_ext(&[LatticeSegment::Ident { raw: "qwen3".into() }], "", &ov, 2, &extras, None).candidates[0].text, "Qwen3");
+        assert_eq!(fx.decode_ext(&[LatticeSegment::Ident { raw: "next.js".into() }], "", &ov, 2, &extras, None).candidates[0].text, "Next.js");
         assert_eq!(
-            fx.decode_ext(&[LatticeSegment::Verbatim { raw: "qwen3".into(), is_open: false }], "", &[], &ov, 2, &extras, None).candidates[0].text,
+            fx.decode_ext(&[LatticeSegment::Verbatim { raw: "qwen3".into(), is_open: false }], "", &ov, 2, &extras, None).candidates[0].text,
             "qwen3"
         );
     }
@@ -7260,7 +6620,7 @@ mod tests {
             fx.store.record_personal_entity_with_half_life_ticks("jxaa", "您好", Some(5.0), 10_000);
             fx.store.record_paired_correction_with_half_life_ticks("jx", "你", "您", 10_000);
         }
-        assert_eq!(fx.decode_ext(&[dual("jxaa")], "", &[], PackOverlay::empty_ref(), 1, &ExtraScoringContext::default(), None).candidates[0].text, "你好");
+        assert_eq!(fx.decode_ext(&[dual("jxaa")], "", PackOverlay::empty_ref(), 1, &ExtraScoringContext::default(), None).candidates[0].text, "你好");
 
         fx.store.record_personal_entity_with_half_life_ticks("bbaa", "僻好", Some(4.0), 10_000);
         let chars_pi_hao = ['僻', '好'];
@@ -7280,15 +6640,15 @@ mod tests {
         let mut cache = IncrementalDecodeCache::new();
         let segs = [dual("wfjg")];
 
-        let out1 = fx.decode_ext(&segs, "", &[], PackOverlay::empty_ref(), 1, &extras, Some(&mut cache));
+        let out1 = fx.decode_ext(&segs, "", PackOverlay::empty_ref(), 1, &extras, Some(&mut cache));
         assert_eq!(out1.candidates[0].text, "写个");
 
         fx.store.upsert_phrase(tiger_types::UpsertPhraseRequest {
             id: None, code: "wfjg".into(), content: "自定义输出".into(), comment: String::new(), sort_order: 1, enabled: true, input_scheme: None,
         }).unwrap();
-        assert!(cache.lookup_exact_full(&segs, "", &[], &fx.config, &fx.store, 1, 0, &extras).is_none());
+        assert!(cache.lookup_exact_full(&segs, "", &fx.config, &fx.store, 1, 0, &extras).is_none());
 
-        let out2 = fx.decode_ext(&segs, "", &[], PackOverlay::empty_ref(), 1, &extras, Some(&mut cache));
+        let out2 = fx.decode_ext(&segs, "", PackOverlay::empty_ref(), 1, &extras, Some(&mut cache));
         assert_eq!(out2.candidates[0].text, "自定义输出");
     }
 
@@ -7312,7 +6672,7 @@ mod tests {
         let segs = [dual("aa")];
         let out = fx.decode(&segs, None);
         let diag = diagnose_waterfall_segments(
-            &segs, "", &[], &out.telemetry, &["六".to_string()],
+            &segs, "", &out.telemetry, &["六".to_string()],
             &fx.config, &fx.dict, &fx.lexicon, &fx.lm, &fx.companion, &fx.store, PackOverlay::empty_ref(), None,
         );
         assert_eq!((diag.stage, diag.stage1_rank), (WaterfallStage::RerankPoolTruncMiss, Some(6)));
@@ -7340,7 +6700,7 @@ mod tests {
         let _ = fx.decode(&[dual("aabb")], Some(&mut cache));
         assert_eq!(fx.lm.step_ln_prob_cached(&hist, cp, cache.prob_cache.as_mut().unwrap()), marker);
         let _ = decode_lattice_with_extras(
-            &[dual("aabb")], "", &[], &fx.config, &fx.dict, &fx.lexicon, &fx.lm,
+            &[dual("aabb")], "", &fx.config, &fx.dict, &fx.lexicon, &fx.lm,
             &fx.companion, &fx.store, PackOverlay::empty_ref(), 0, 1,
             &ExtraScoringContext::default(), Some(&mut cache),
         );
@@ -7377,17 +6737,6 @@ mod tests {
         assert!(!fx.lm.lookup_compound2(*b"vvuu").is_empty());
         let keys = "tuotjxunvvuu";
         assert_eq!(fx.decode(&[dual(keys)], None).candidates[0].text, "我是你的朋友");
-        let frozen = [
-            fspan(0, 2, "我", SpanKind::Stem2), fspan(2, 4, "是", SpanKind::Stem2),
-            fspan(4, 6, "你", SpanKind::Primary2), fspan(6, 8, "的", SpanKind::Stem2),
-            fspan(8, 10, "朋", SpanKind::Primary2),
-        ];
-        fx.config.freeze_horizon_keys = 2;
-        let constrained = fx.decode_ext(&[dual(keys)], "", &frozen, PackOverlay::empty_ref(), 0,
-            &ExtraScoringContext::default(), None);
-        assert_eq!(constrained.candidates[0].text, "我是你的朋友");
-        assert!(frozen.iter().all(|fc| constrained.updated_frozen.contains(fc)));
-        fx.config.freeze_horizon_keys = 8;
         for (raw, expected) in [("abcd", "甲"), ("abcdefgh", "甲乙"), ("jx", "你")] {
             assert_eq!(fx.decode(&[dual(raw)], None).candidates[0].text, expected);
         }
@@ -7550,7 +6899,7 @@ mod tests {
         assert_eq!(out.candidates[0].text, "强");
         let expected = format!("{cruise_ch}辅");
         let diag = diagnose_waterfall_segments(
-            &segs, "", &[], &out.telemetry, &[expected],
+            &segs, "", &out.telemetry, &[expected],
             &fx.config, &fx.dict, &fx.lexicon, &fx.lm, &fx.companion, &fx.store, PackOverlay::empty_ref(), None,
         );
         assert_eq!(diag.stage, WaterfallStage::ModelRankMiss);
@@ -7822,12 +7171,12 @@ mod tests {
         let mk_rp_hyps = || {
             let sp_pri = SpanDebug {
                 raw_code: "aa".into(), surface: "甲".into(), kind: SpanKind::Primary2, dict_rank: 1,
-                is_frozen: false, lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0,
+                lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0,
                 user_delta: 0.0, annotation: None, total_span_score: -5.0,
             };
             let sp_sec = SpanDebug {
                 raw_code: "aa".into(), surface: "乙".into(), kind: SpanKind::Primary2, dict_rank: 2,
-                is_frozen: false, lm_score: -2.0, tier_delta: -3.0, rank_penalty: 0.0, cs_delta: 0.0,
+                lm_score: -2.0, tier_delta: -3.0, rank_penalty: 0.0, cs_delta: 0.0,
                 user_delta: 0.0, annotation: None, total_span_score: -5.0,
             };
             let sm = SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true };
@@ -7855,7 +7204,7 @@ mod tests {
         let mk_sp = |raw_start: usize, raw_end: usize, surface: &str, matched_order: u8, hist_depth: u8, matched_word_w: f32| (
             SpanDebug {
                 raw_code: "ab".into(), surface: surface.into(), kind: SpanKind::Primary2, dict_rank: 1,
-                is_frozen: false, lm_score: -2.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+                lm_score: -2.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
                 annotation: None, total_span_score: -2.0,
             },
             SpanMeta { raw_start, raw_end, matched_order, hist_depth, matched_word_w, is_explicit_short: true },
@@ -7932,7 +7281,7 @@ mod tests {
 
         let decode_mohu = |keys: &str| {
             decode_lattice_with_extras(
-                &[dual(keys)], "", &[], &config, &dict, &lexicon, &lm, &companion,
+                &[dual(keys)], "", &config, &dict, &lexicon, &lm, &companion,
                 &store, PackOverlay::empty_ref(), 0, 0, &extras, None,
             )
         };
@@ -8010,13 +7359,13 @@ mod tests {
         let config = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, ..DecodeConfig::default() };
         let empty_comp2 = HashMap::new();
         let out_fused = decode_lattice_with_extras(
-            &[dual("moub")], "", &[], &config, &dict, &lexicon, &lm, &companion,
+            &[dual("moub")], "", &config, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0,
             &ExtraScoringContext { compound2_override: Some(&comp2), ..Default::default() },
             None,
         );
         let out_seq = decode_lattice_with_extras(
-            &[dual("moub")], "", &[], &config, &dict, &lexicon, &lm, &companion,
+            &[dual("moub")], "", &config, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0,
             &ExtraScoringContext { compound2_override: Some(&empty_comp2), ..Default::default() },
             None,
@@ -8030,7 +7379,7 @@ mod tests {
 
         // 2. Exact 4-key weight-0 char `㖠=badm` AND common `吧=badm` remain reachable even when `八点` wins #1.
         let badm_out = decode_lattice_with_extras(
-            &[dual("badm")], "", &[], &config, &dict, &lexicon, &lm, &companion,
+            &[dual("badm")], "", &config, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0,
             &ExtraScoringContext { compound2_override: Some(&comp2), ..Default::default() },
             None,
@@ -8041,7 +7390,7 @@ mod tests {
 
         // 3. Reverse lookup (`ba`) under MohuZrm displays Mohu `ba/badm` + Huma root split, not Tiger codes.
         let py_out = decode_lattice_with_extras(
-            &[LatticeSegment::Pinyin { raw: "ba".into(), is_open: true }], "", &[], &config, &dict, &lexicon, &lm, &companion,
+            &[LatticeSegment::Pinyin { raw: "ba".into(), is_open: true }], "", &config, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0, &ExtraScoringContext::default(), None,
         );
         let ba_comment = py_out.candidates[0].comment.as_deref().unwrap_or("");
@@ -8056,7 +7405,7 @@ mod tests {
             rendered: "八".into(),
             spans: vec![SpanDebug {
                 raw_code: "ba".into(), surface: "八".into(), kind: SpanKind::Primary2, dict_rank: 1,
-                is_frozen: false, lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0,
+                lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0,
                 cs_delta: 0.0, user_delta: 0.0, annotation: None, total_span_score: -5.0,
             }],
             span_meta: vec![SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true }],
@@ -8067,7 +7416,7 @@ mod tests {
         // 5. `mohu_regime_score` gives zero unearned advantage for replacing a 4-key English span with 2 CJK chars,
         //    and strips constant Primary4 base tier bonus even when net tier_delta is negative from reading_prior.
         let mk_span = |raw: &str, surf: &str, kind: SpanKind, td: f64| SpanDebug {
-            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1, is_frozen: false,
+            raw_code: raw.into(), surface: surf.into(), kind, dict_rank: 1,
             lm_score: 0.0, tier_delta: td, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
             annotation: None, total_span_score: 0.0,
         };
@@ -8150,7 +7499,7 @@ mod tests {
             ..DecodeConfig::default()
         };
         let out = decode_lattice_with_extras(
-            &[dual("badm")], "", &[], &cfg_nolearn, &dict, &lexicon, &lm, &companion,
+            &[dual("badm")], "", &cfg_nolearn, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0,
             &ExtraScoringContext { compound2_override: Some(&comp2), ..Default::default() },
             None,
@@ -8188,7 +7537,7 @@ mod tests {
             "好㖠",
         );
         let out_ctx = decode_lattice_with_extras(
-            &[dual("badm")], "好", &[], &cfg_learn, &dict, &lexicon, &lm, &companion,
+            &[dual("badm")], "好", &cfg_learn, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0,
             &ExtraScoringContext { compound2_override: Some(&comp2), ..Default::default() },
             None,
@@ -8255,15 +7604,14 @@ mod tests {
         let tiger_fp = FastPhraseTable::from_tsv_for_scheme("b\t如果\t1\n", InputScheme::Tiger);
         let mut cands_t = Vec::new();
         let mut preedit_t = Vec::new();
-        let mut frozen_t = Vec::new();
         apply_fast_phrases(
             &[dual("nal")], 3, InputScheme::Tiger, &DecodeConfig::default(), &mohu_fp,
-            &mut cands_t, &mut preedit_t, &mut frozen_t,
+            &mut cands_t, &mut preedit_t,
         );
         assert!(cands_t.is_empty(), "MohuZrm FastPhraseTable must be ignored when scheme == Tiger");
         apply_fast_phrases(
             &[dual("b")], 1, InputScheme::MohuZrm, &DecodeConfig::default(), &tiger_fp,
-            &mut cands_t, &mut preedit_t, &mut frozen_t,
+            &mut cands_t, &mut preedit_t,
         );
         assert!(cands_t.is_empty(), "Tiger FastPhraseTable must be ignored when scheme == MohuZrm");
 
@@ -8335,7 +7683,7 @@ mod tests {
         assert!(!undo_ops.is_empty(), "expected non-empty habit undo ops");
         let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
         let out = decode_lattice_with_extras(
-            &[dual("jr")], "写", &[], &cfg, &dict, &lexicon, &lm, &companion,
+            &[dual("jr")], "写", &cfg, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0, &ExtraScoringContext::default(), None,
         );
         let jin = out.candidates.iter().find(|c| c.text == "仅").expect("仅 present");
@@ -8360,7 +7708,7 @@ mod tests {
             })
             .unwrap();
         let out_custom = decode_lattice_with_extras(
-            &[dual("jr")], "写", &[], &cfg, &dict, &lexicon, &lm, &companion,
+            &[dual("jr")], "写", &cfg, &dict, &lexicon, &lm, &companion,
             &store, PackOverlay::empty_ref(), 0, 0, &ExtraScoringContext::default(), None,
         );
         let custom = out_custom.candidates.iter().find(|c| c.text == "仅此").expect("仅此 present");
