@@ -345,6 +345,11 @@ pub struct DecodeStepTelemetry {
     pub stage2_top0_isolated_2char_w: Option<f64>,
     /// Per-full-candidate Stage-2 gate metadata aligned 1:1 with full candidates.
     pub candidate_gate_meta: Vec<CandidateGateMeta>,
+    /// Pre-interpolation genuine ranking scores for surfaced/clamped fallback candidates
+    /// (standalone 1-hit drafts and Mohu Pass-1 Primary4 fallbacks), keyed by canonical
+    /// simplified rendered text so `Session` recovers exact learning gaps regardless of
+    /// `apply_fast_phrases`, `apply_post_filters`, or display score clamping (M4).
+    pub fallback_genuine_scores: Vec<(String, f64)>,
 }
 
 /// Causal pipeline stage responsible for a Top-1 sentence miss.
@@ -546,9 +551,27 @@ impl<'a> DecodeEnv<'a> {
     #[inline]
     fn bigram_habit_delta(&self, prev_cjk: Option<char>, ch: char) -> f64 {
         match prev_cjk.filter(|_| self.config.enable_user_learning) {
-            Some(pc) => self.config.user_learning_scale * self.store.query_bigram_bonus_with_half_life_ticks(pc, ch, self.config.habit_half_life_ticks),
+            Some(pc) => self.config.user_learning_scale
+                * self.store.query_bigram_bonus_for_scheme_with_half_life_ticks(
+                    self.scheme,
+                    pc,
+                    ch,
+                    self.config.habit_half_life_ticks,
+                ),
             None => 0.0,
         }
+    }
+}
+
+/// Consistent learning-clock revision pair for decode caches and async refinement validation (B7).
+/// Returns `(store.revision(), 0)` when `enable_user_learning == false` so `NOLEARN` sessions never
+/// suffer cache churn from another session advancing `commit_tick`.
+#[inline]
+pub(crate) fn effective_store_scoring_revision(store: &UserStore, enable_user_learning: bool) -> (u64, u64) {
+    if enable_user_learning {
+        store.scoring_revision()
+    } else {
+        (store.revision(), 0)
     }
 }
 
@@ -558,7 +581,7 @@ struct FullCacheKey {
     config_fp: u64,
     history_tail_fp: u64,
     extras_fp: u64,
-    store_revision: u64,
+    store_revision: (u64, u64),
     pack_revision: u64,
     engine_revision: u64,
 }
@@ -571,7 +594,7 @@ struct PrefixBeamState {
     history_tail_fp: u64,
     extras_fp: u64,
     entities_fp: u64,
-    store_revision: u64,
+    store_revision: (u64, u64),
     pack_revision: u64,
     engine_revision: u64,
     edges_by_start: Vec<Vec<CandidateEdge>>,
@@ -939,7 +962,7 @@ impl ExactDecodeCache {
             config_fp: config_fingerprint(config),
             history_tail_fp: history_tail_fp(committed_history),
             extras_fp: extras.cacheable_fingerprint(),
-            store_revision: store.revision(),
+            store_revision: effective_store_scoring_revision(store, config.enable_user_learning),
             pack_revision,
             engine_revision,
         }
@@ -1680,7 +1703,7 @@ fn decode_lattice_impl(
 
     let config_fp = config_fingerprint(config);
     let history_tail_fp = history_tail_fp(committed_history);
-    let store_revision = store.revision();
+    let store_revision = effective_store_scoring_revision(store, config.enable_user_learning);
     let entities_fp = extras.entities_fingerprint();
     let extras_fp = extras.cacheable_fingerprint();
     let full_key = FullCacheKey {
@@ -1742,10 +1765,10 @@ fn decode_lattice_impl(
     }
 
     let has_custom_phrases = match cache.as_deref_mut() {
-        Some(c) if c.store_phrases_rev == Some(store_revision) => c.has_custom_phrases,
+        Some(c) if c.store_phrases_rev == Some(store_revision.0) => c.has_custom_phrases,
         Some(c) => {
             let has = !store.list_custom_phrases().is_empty();
-            c.store_phrases_rev = Some(store_revision);
+            c.store_phrases_rev = Some(store_revision.0);
             c.has_custom_phrases = has;
             has
         }
@@ -1874,19 +1897,26 @@ fn decode_lattice_impl(
                 )
             })
     };
-    let has_active_full_entity = config.enable_user_learning
-        && segments.len() == 1
-        && matches!(
-            &segments[0],
-            LatticeSegment::Dual { keys }
-                if (4..=12).contains(&keys.len())
-                    && keys.len() % 2 == 0
-                    && store.has_any_active_personal_or_draft_entity(
-                        &scheme_code_key(active_scheme, keys),
-                        config.habit_half_life_ticks,
-                    )
-        );
-    let entity_triggers_two_code = !is_mohu_zrm && !two_sig.eligible && has_active_full_entity;
+    let full_dual_keys = if config.enable_user_learning && segments.len() == 1 {
+        match &segments[0] {
+            LatticeSegment::Dual { keys } if (4..=12).contains(&keys.len()) && keys.len() % 2 == 0 => {
+                Some(keys.as_str())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let has_active_full_confirmed_entity = full_dual_keys.is_some_and(|keys| {
+        store.has_any_active_personal_entity(
+            &scheme_code_key(active_scheme, keys),
+            config.habit_half_life_ticks,
+        )
+    });
+    let has_active_full_draft = full_dual_keys.is_some_and(|keys| {
+        store.has_any_active_draft_for_code(&scheme_code_key(active_scheme, keys))
+    });
+    let entity_triggers_two_code = !is_mohu_zrm && !two_sig.eligible && has_active_full_confirmed_entity;
     if two_sig.eligible || entity_triggers_two_code {
         let two_env = DecodeEnv { two_code_pass: true, ..env };
         let mut previous_two = cache.as_deref_mut().and_then(|c| c.two_code_prefix_state.take());
@@ -1929,18 +1959,18 @@ fn decode_lattice_impl(
             &two_env, total_keys, model_history, &two_edges, &two_tails,
             two_prefix, can_cache_prefix, two_pool, false, prob_cache_opt.as_mut(), &mut beam_scratch,
         );
-        if has_active_full_entity && !extras.fast_preedit && store.has_any_draft_phrases() {
-            standalone_draft_fallbacks = collect_standalone_draft_hyps(
-                &two_env, total_keys, model_history, &two_edges, &two_tails, prob_cache_opt.as_mut(),
-            );
-        }
         beam_scratch.tail_edges_buf = two_tails;
         if let Some(c) = cache.as_deref_mut() {
-            c.two_code_prefix_state = two_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
-                segments: cur_cached_segs.clone(), total_keys, config_fp, history_tail_fp,
-                extras_fp, entities_fp, store_revision, pack_revision, engine_revision,
-                edges_by_start: two_edges, arena, dp_ranges,
-            });
+            let still_fresh = effective_store_scoring_revision(store, config.enable_user_learning) == store_revision;
+            c.two_code_prefix_state = if still_fresh {
+                two_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
+                    segments: cur_cached_segs.clone(), total_keys, config_fp, history_tail_fp,
+                    extras_fp, entities_fp, store_revision, pack_revision, engine_revision,
+                    edges_by_start: two_edges, arena, dp_ranges,
+                })
+            } else {
+                None
+            };
         }
         #[cfg(test)]
         if std::env::var_os("TIGER_DEV_PROBE").is_some() { REGIME_PROBE.with(|p| *p.borrow_mut() = serde_json::json!({
@@ -2075,30 +2105,7 @@ fn decode_lattice_impl(
             unique_hyps = two_hyps;
             used_two_code_pass = true;
             effective_reused_keys = effective_reused_keys.max(two_edge_reused);
-        } else if has_active_full_entity && !unique_hyps.is_empty() {
-            // P0-3 (B3 fix): when a 1-hit draft (or entity) triggered Pass 2 without winning #1,
-            // surface non-duplicate user-boosted candidates right after #1 (Top-5 visibility)
-            // without ever stealing #1 from the strong static Pass-1 winner.
-            let top1_score = unique_hyps[0].score;
-            let mut inserted = 0usize;
-            for mut h in two_hyps {
-                if inserted >= 4 {
-                    break;
-                }
-                if h.user_score > 0.0 && !unique_hyps.iter().any(|x| x.rendered == h.rendered) {
-                    if h.score >= top1_score {
-                        h.score = top1_score - 1e-3 - (inserted as f64) * 1e-4;
-                    }
-                    let pos = (1 + inserted).min(unique_hyps.len());
-                    unique_hyps.insert(pos, h);
-                    inserted += 1;
-                }
-            }
         }
-    } else if has_active_full_entity && !extras.fast_preedit && store.has_any_draft_phrases() {
-        standalone_draft_fallbacks = collect_standalone_draft_hyps(
-            &env, total_keys, model_history, &edges_by_start, &beam_scratch.tail_edges_buf, prob_cache_opt.as_mut(),
-        );
     }
 
     let stage1_top1_text = (!extras.fast_preedit && lm.has_neural())
@@ -2125,6 +2132,7 @@ fn decode_lattice_impl(
         )
     };
 
+    let mut fallback_genuine_scores: Vec<(String, f64)> = Vec::new();
     if !mohu_pass1_fallbacks.is_empty() && !unique_hyps.is_empty() {
         let insert_at = unique_hyps.len().min(5);
         let hi_score = unique_hyps[insert_at - 1].score;
@@ -2150,6 +2158,9 @@ fn decode_lattice_impl(
                 let b_p4 = b.spans.len() == 1 && b.spans[0].kind == SpanKind::Primary4;
                 b_p4.cmp(&a_p4).then_with(|| b.score.total_cmp(&a.score))
             });
+            for fb in &to_insert {
+                fallback_genuine_scores.push((fb.rendered.clone(), fb.score));
+            }
             let n = to_insert.len();
             if let Some(lo) = lo_score {
                 let gap = (hi_score - lo).max(0.0);
@@ -2167,24 +2178,45 @@ fn decode_lattice_impl(
         }
     }
 
+    if has_active_full_draft && !extras.fast_preedit {
+        if let Some(keys) = full_dual_keys {
+            standalone_draft_fallbacks = collect_standalone_draft_hyps(
+                &env, keys, total_keys, model_history, prob_cache_opt.as_mut(),
+            );
+        }
+    }
+
     if !standalone_draft_fallbacks.is_empty() && !unique_hyps.is_empty() {
-        // P0-3 (B3 fix): surface active standalone 1-hit drafts in Top-5 (right after `#1`)
-        // when pruned by suffix `max_per_state` or ranked `#6+`, without ever stealing `#1`
-        // or disturbing Stage-1/Stage-2 scores (genuine `spans[*].total_span_score` preserved).
+        // B9 + M3 + M4: presentation-only post-Stage-2 surfacing of verified active standalone
+        // 1-hit drafts into Top-5 (strictly `< #1`). Drafts never enter DP or Stage-2 inputs,
+        // and genuine pre-interpolation scores are preserved in `fallback_genuine_scores`.
         standalone_draft_fallbacks.sort_by(|a, b| {
             b.score.total_cmp(&a.score).then_with(|| a.rendered.cmp(&b.rendered))
         });
-        let mut to_surface: Vec<BeamHyp> = Vec::new();
+        let mut to_surface: Vec<(BeamHyp, f64)> = Vec::new();
         for fb in standalone_draft_fallbacks {
-            if unique_hyps.iter().take(5).any(|h| h.rendered == fb.rendered)
-                || to_surface.iter().any(|h| h.rendered == fb.rendered)
-            {
+            let has_clean_top5 = unique_hyps.iter().take(5).any(|h| {
+                h.rendered == fb.rendered
+                    && !h.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail)
+            });
+            if has_clean_top5 || to_surface.iter().any(|(h, _)| h.rendered == fb.rendered) {
                 continue;
             }
-            if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
-                unique_hyps.remove(dup_idx);
-            }
-            to_surface.push(fb);
+            let genuine_score = if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
+                if dup_idx == 0 {
+                    // Never remove or demote `#1` if it already matches the draft surface.
+                    continue;
+                }
+                let existing = unique_hyps.remove(dup_idx);
+                if existing.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail) {
+                    fb.score
+                } else {
+                    existing.score
+                }
+            } else {
+                fb.score
+            };
+            to_surface.push((fb, genuine_score));
             if to_surface.len() >= 2 {
                 break;
             }
@@ -2194,24 +2226,23 @@ fn decode_lattice_impl(
             let hi_score = unique_hyps[insert_at - 1].score;
             let lo_score = unique_hyps.get(insert_at).map(|h| h.score);
             let n = to_surface.len();
-            if let Some(lo) = lo_score {
-                let gap = (hi_score - lo).max(0.0);
-                let span = gap.min(0.10);
-                for (i, fb) in to_surface.iter_mut().enumerate() {
-                    fb.score = if span > 1e-4 {
+            let mut spliced = Vec::with_capacity(n);
+            for (i, (mut fb, genuine_score)) in to_surface.into_iter().enumerate() {
+                fallback_genuine_scores.push((fb.rendered.clone(), genuine_score));
+                fb.score = if let Some(lo) = lo_score {
+                    let gap = (hi_score - lo).max(0.0);
+                    let span = gap.min(0.10);
+                    if span > 1e-4 {
                         lo + span * ((n - i) as f64 / (n + 1) as f64)
                     } else {
-                        lo
-                    };
-                }
-            } else {
-                let mut prev = hi_score;
-                for fb in &mut to_surface {
-                    fb.score = fb.score.min(prev - 0.01);
-                    prev = fb.score;
-                }
+                        hi_score - 1e-4 * (i + 1) as f64
+                    }
+                } else {
+                    fb.score.min(hi_score - 0.01 * (i + 1) as f64)
+                };
+                spliced.push(fb);
             }
-            unique_hyps.splice(insert_at..insert_at, to_surface);
+            unique_hyps.splice(insert_at..insert_at, spliced);
         }
     }
 
@@ -2239,6 +2270,7 @@ fn decode_lattice_impl(
                 })
                 .collect()
         },
+        fallback_genuine_scores,
     };
 
     let max_score = unique_hyps.first().map_or(0.0, |h| h.score);
@@ -2373,11 +2405,18 @@ fn decode_lattice_impl(
         c.used_two_code_pass = used_two_code_pass;
         if let Some(ns) = neural_scratch_opt { c.neural_scratch = Some(ns); }
         c.last_prefix_reused_keys = effective_reused_keys;
-        c.prefix_state = dp_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
-            segments: cur_cached_segs, total_keys, config_fp, history_tail_fp,
-            extras_fp, entities_fp, store_revision, pack_revision, engine_revision, edges_by_start, arena, dp_ranges,
-        });
-        if extras.fast_preedit || extras.cancel_token.is_some_and(|t| t.is_cancelled()) {
+        let store_rev_still_fresh =
+            effective_store_scoring_revision(store, config.enable_user_learning) == store_revision;
+        if store_rev_still_fresh {
+            c.prefix_state = dp_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
+                segments: cur_cached_segs, total_keys, config_fp, history_tail_fp,
+                extras_fp, entities_fp, store_revision, pack_revision, engine_revision, edges_by_start, arena, dp_ranges,
+            });
+        } else {
+            c.prefix_state = None;
+            c.two_code_prefix_state = None;
+        }
+        if !store_rev_still_fresh || extras.fast_preedit || extras.cancel_token.is_some_and(|t| t.is_cancelled()) {
             c.last_full_key = None;
             c.last_output = None;
         } else {
@@ -3211,9 +3250,12 @@ fn populate_dual_edges(
             }
 
             if env.config.enable_user_learning && (2..=24).contains(&slen) {
+                // B9: inject ONLY confirmed `personal_entities` into DP (`edges_by_start`).
+                // Unconfirmed 1-hit drafts NEVER enter DP or Stage-2 inputs; they are surfaced
+                // presentation-only strictly below `#1` after Stage-2 via `collect_standalone_draft_hyps`.
                 let ent_key = scheme_code_key(env.scheme, slice);
-                for entry in env.store.lookup_personal_and_draft_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
-                    let chars: Vec<char> = entry.surface.chars().collect();
+                for (surface, weight, _confirmations) in env.store.lookup_personal_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
+                    let chars: Vec<char> = surface.chars().collect();
                     let plen = chars.len();
                     if !(2..=6).contains(&plen) {
                         continue;
@@ -3222,26 +3264,23 @@ fn populate_dual_edges(
                         continue;
                     };
                     let is_known_phrase = env.lm.is_partitionable_known_phrase(&chars, Some(env.pack_overlay));
-                    let raw_boost = (env.config.user_learning_scale * entry.weight).max(0.0);
-                    let (entity_user_boost, standalone_topup) = if entry.is_draft {
-                        // P0-3 (B3 fix): unconfirmed drafts stay capped <= 1.2 nats with zero standalone jump.
-                        (raw_boost.min(1.2), 0.0)
-                    } else if is_known_phrase {
-                        // P0-2: static known words stay capped <= 1.0 inside DP; standalone top-up lifts to <= 8.5.
+                    let raw_boost = (env.config.user_learning_scale * weight).max(0.0);
+                    let (entity_user_boost, standalone_topup) = if is_known_phrase || plen == 2 {
+                        // P0-2: static known words and high-collision 2-char phrases stay capped <= 1.0
+                        // inside DP so short-word homocodes (e.g. `马标` vs `码表`) never hijack long
+                        // sentences; standalone top-up still lifts up to <= 8.5 when typed in isolation.
                         let dp_b = raw_boost.min(1.0);
                         (dp_b, (raw_boost.min(8.5) - dp_b).max(0.0))
                     } else {
-                        // Confirmed true OOV entity: 2-char <= 1.5 inside DP (already OOV-rescued to normal word LM),
-                        // 3..=6-char <= 5.5 inside DP; standalone top-up lifts to <= 8.5.
-                        let dp_cap = if plen == 2 { 1.5 } else { 5.5 };
-                        let dp_b = raw_boost.min(dp_cap);
+                        // Confirmed true OOV 3..=6-char entity: <= 5.5 inside DP; standalone top-up <= 8.5.
+                        let dp_b = raw_boost.min(5.5);
                         (dp_b, (raw_boost.min(8.5) - dp_b).max(0.0))
                     };
                     let intrinsic = entity_user_boost + steps[..plen].iter().map(|st| {
                         env.dict.fallback_unigram_ln_prob(st.ch) + st.tier_delta + st.rank_penalty + char_rew
                     }).sum::<f64>();
                     dst.push(CandidateEdge::new(
-                        g_start, g_end, slice, entry.surface, steps[0].kind, steps[0].dict_rank as usize,
+                        g_start, g_end, slice, surface, steps[0].kind, steps[0].dict_rank as usize,
                         intrinsic, None,
                         EdgePayload::ZhPhrase {
                             steps: Box::new(steps),
@@ -3249,7 +3288,7 @@ fn populate_dual_edges(
                             entity_user_boost,
                             standalone_topup,
                             is_personal_entity: true,
-                            is_draft: entry.is_draft,
+                            is_draft: false,
                             is_known_phrase,
                         },
                     ));
@@ -4370,11 +4409,11 @@ fn run_beam_dp(
                 }
             }
 
-            // 3. P0-2: Three-ledger separation — cap cumulative known-word / habit / bigram / draft preference
-            // to `<= 3.0` nats on multi-word sentences (`span_count >= 3 && chain_buf.len() >= 2`), leaving
-            // OOV neutralization, Cache-LM (<= 2.0), and per-OOV-entity budgets untouched, and dual-subtracting
+            // 3. P0-2 (B8 fix): Three-ledger separation — cap cumulative positive known-word / habit /
+            // bigram preference to `<= 3.0` nats independently of negative rejection penalties, Cache-LM,
+            // and OOV compensation (never gated on net `node.cum_user_score > 3.0`), dual-subtracting
             // `excess` from BOTH `adj_score` and `user_score` so Stage-2 static channel score is invariant.
-            if node.span_count >= 3 && chain_buf.len() >= 2 && node.cum_user_score > 3.0 {
+            if env.store.has_learning_state() && (chain_buf.len() >= 2 || node.span_count >= 4) {
                 let known_pref = compute_chain_known_habit_pref_sum(
                     env, chain_buf, &arena, edges_by_start, tail_edges_by_start, history_last_cjk,
                 );
@@ -4430,29 +4469,54 @@ fn run_beam_dp(
 
 fn collect_standalone_draft_hyps(
     env: &DecodeEnv<'_>,
+    keys: &str,
     total_keys: usize,
     committed_history: &str,
-    edges_by_start: &[Vec<CandidateEdge>],
-    tail_edges_by_start: &[Vec<CandidateEdge>],
     mut prob_cache: Option<&mut FivegramProbCache>,
 ) -> Vec<BeamHyp> {
-    let Some(start_edges) = edges_by_start.first() else {
+    let ent_key = scheme_code_key(env.scheme, keys);
+    let drafts = env.store.lookup_draft_phrases(&ent_key);
+    if drafts.is_empty() {
         return Vec::new();
-    };
-    let mut draft_indices: Vec<usize> = Vec::new();
-    for (edge_idx, edge) in start_edges.iter().take(usize::from(u16::MAX)).enumerate() {
-        if edge.raw_end != total_keys {
+    }
+    let has_fg = env.has_fg();
+    let draft_env = DecodeEnv { two_code_pass: true, ..*env };
+    let mut local_start_edges: Vec<CandidateEdge> = Vec::with_capacity(drafts.len());
+    for entry in drafts {
+        let chars: Vec<char> = entry.surface.chars().collect();
+        let plen = chars.len();
+        if !(2..=6).contains(&plen) {
             continue;
         }
-        if let EdgePayload::ZhPhrase { steps, len, is_personal_entity: true, is_draft: true, .. } = &edge.payload {
-            if !has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..(*len as usize)]) {
-                draft_indices.push(edge_idx);
-            }
+        let Some(steps) = align_personal_entity_steps(
+            keys, &chars, draft_env.dict, total_keys, true, has_fg, draft_env.lm, draft_env.config,
+        ) else {
+            continue;
+        };
+        if has_unlocked_nin_step(draft_env.scheme, keys, &steps[..plen]) {
+            continue;
         }
+        let is_known_phrase = draft_env.lm.is_partitionable_known_phrase(&chars, Some(draft_env.pack_overlay));
+        local_start_edges.push(CandidateEdge::new(
+            0, total_keys, keys, entry.surface,
+            steps[0].kind, steps[0].dict_rank as usize,
+            0.0, None,
+            EdgePayload::ZhPhrase {
+                steps: Box::new(steps),
+                len: plen as u8,
+                entity_user_boost: 0.0,
+                standalone_topup: 0.0,
+                is_personal_entity: true,
+                is_draft: true,
+                is_known_phrase,
+            },
+        ));
     }
-    if draft_indices.is_empty() {
+    if local_start_edges.is_empty() {
         return Vec::new();
     }
+    let draft_edges_by_start = [local_start_edges];
+    let empty_tails: [Vec<CandidateEdge>; 1] = [Vec::new()];
 
     let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
     let history_last_cjk = trailing_clause_cjk(committed_history);
@@ -4488,23 +4552,21 @@ fn collect_standalone_draft_hyps(
         fg_flags: pack_fg_flags(init_fg_len, false, false),
     };
     let arena = [root];
-    let has_fg = env.has_fg();
     let root_fg_ctx = has_fg
-        .then(|| env.lm.resolve_fivegram_ctx(&root.fg_hist[..root.fg_hist_len() as usize]))
+        .then(|| draft_env.lm.resolve_fivegram_ctx(&root.fg_hist[..root.fg_hist_len() as usize]))
         .flatten();
     let root_zh_tail = (root.zh_tail_len > 0)
-        .then(|| env.lm.resolve_zh_tail(&root.zh_tail[..root.zh_tail_len as usize]));
+        .then(|| draft_env.lm.resolve_zh_tail(&root.zh_tail[..root.zh_tail_len as usize]));
     let mut ctx_bigrams: HashSet<(char, char), BuildHasherDefault<BeamHasher>> = HashSet::default();
     if !committed_history.is_empty() {
         populate_context_cache_bigrams(committed_history, &mut ctx_bigrams);
     }
 
-    let mut out = Vec::with_capacity(draft_indices.len());
-    for edge_idx in draft_indices {
-        let edge = &start_edges[edge_idx];
+    let mut out = Vec::with_capacity(draft_edges_by_start[0].len());
+    for (edge_idx, edge) in draft_edges_by_start[0].iter().enumerate() {
         let node = extend_node(
-            env, &arena[0], 0, 0, edge_idx as u16, false, edge,
-            &arena, edges_by_start, tail_edges_by_start,
+            &draft_env, &arena[0], 0, 0, edge_idx as u16, false, edge,
+            &arena, &draft_edges_by_start, &empty_tails,
             history_last_cjk, root_fg_ctx.as_ref(), root_zh_tail.as_ref(), prob_cache.as_deref_mut(),
         );
         let chain = [node];
@@ -4516,15 +4578,15 @@ fn collect_standalone_draft_hyps(
             if last_zh_ch.is_some() && fg_len > 0 && (node.span_count >= 2 || !committed_history.is_empty()) {
                 let h_slice = &node.fg_hist[..fg_len as usize];
                 let eos_lp = match prob_cache.as_deref_mut() {
-                    Some(pc) => env.lm.eos_ln_prob_5g_cached(h_slice, pc),
-                    None => env.lm.eos_ln_prob_5g(h_slice),
+                    Some(pc) => draft_env.lm.eos_ln_prob_5g_cached(h_slice, pc),
+                    None => draft_env.lm.eos_ln_prob_5g(h_slice),
                 };
                 eos_pure_lm = 0.65 * eos_lp;
                 adj_score += eos_pure_lm;
             }
         } else if node.span_count >= 2 {
             if let Some(last_ch) = last_zh_ch {
-                eos_pure_lm = 0.45 * env.lm.eos_ln_prob_3g(last_ch, env.dict);
+                eos_pure_lm = 0.45 * draft_env.lm.eos_ln_prob_3g(last_ch, draft_env.dict);
                 adj_score += eos_pure_lm;
             }
         }
@@ -4537,14 +4599,14 @@ fn collect_standalone_draft_hyps(
                 let l = (k > 0).then(|| steps[k - 1].ch);
                 let r = (k + 1 < plen).then(|| steps[k + 1].ch);
                 let iso = if has_fg {
-                    env.lm.char_isolation_penalty_5g(ch, l, r)
+                    draft_env.lm.char_isolation_penalty_5g(ch, l, r)
                 } else {
-                    env.lm.char_isolation_penalty_3g(l, ch, r, env.dict)
+                    draft_env.lm.char_isolation_penalty_3g(l, ch, r, draft_env.dict)
                 };
                 adj_score -= iso;
             }
             if !has_fg && zh_run.len() >= 3 {
-                adj_score += 0.65 * env.lm.nbest_partition_adjustment(&zh_run, Some(env.pack_overlay));
+                adj_score += 0.65 * draft_env.lm.nbest_partition_adjustment(&zh_run, Some(draft_env.pack_overlay));
             }
         }
         let mut cache_bonus = 0.0_f64;
@@ -4575,9 +4637,9 @@ fn collect_standalone_draft_hyps(
             }
         }
         let mut extra_user = 0.0_f64;
-        if let Some(tails) = env.reject_tail_max_len {
+        if let Some(tails) = draft_env.reject_tail_max_len {
             let standalone_neg = eval_terminal_standalone_multichar_reject(
-                env, tails, &chain, edges_by_start, tail_edges_by_start,
+                &draft_env, tails, &chain, &draft_edges_by_start, &empty_tails,
             );
             if standalone_neg < 0.0 {
                 adj_score += standalone_neg;
@@ -4586,7 +4648,7 @@ fn collect_standalone_draft_hyps(
         }
         let user_score = node.cum_user_score + cache_bonus + extra_user;
         let (spans, span_meta, pure_lm1_score) = materialize_spans(
-            env, eos_pure_lm, &chain, &arena, edges_by_start, tail_edges_by_start,
+            &draft_env, eos_pure_lm, &chain, &arena, &draft_edges_by_start, &empty_tails,
             history_last_cjk, prob_cache.as_deref_mut(), None,
         );
         out.push(BeamHyp {
@@ -4696,8 +4758,12 @@ fn eval_zh_step(
     let lm_score = bd.total;
     let cs_delta = env.lm.cross_right_bonus(prev1, ch);
     let user_delta = if env.has_user_signals {
-        let raw_user = env.habit_delta(prev_cjk, raw_code, surface)
-            + env.bigram_habit_delta(prev_cjk, ch)
+        // B8: cap positive persistent habit + bigram preference to <= 1.0 nats per DP step
+        // (preserving full negative rejection penalties and live-context entity bonuses).
+        let persistent_pref = (env.habit_delta(prev_cjk, raw_code, surface)
+            + env.bigram_habit_delta(prev_cjk, ch))
+            .min(1.0);
+        let raw_user = persistent_pref
             + env.extras.span_bonus(surface)
             + env.extras.zh_tail_entity_bonus(zh_tail, zh_tail_len, ch);
         clamp_jx_user(env.scheme, ch, raw_code, raw_user)
@@ -4789,27 +4855,8 @@ fn query_multichar_reject_penalty_buf(
         Err(_) => return 0.0,
     };
     let hl = env.config.habit_half_life_ticks;
-    let mut pen = env.store.paired_rejection_penalty_only_with_half_life_ticks(key_str, surf_str, hl);
-
-    // Also probe canonical 2-code key if any sub-code had >= 3 keys.
-    if pen == 0.0 && codes.iter().any(|c| c.len() > 2) && codes.iter().all(|c| c.len() >= 2) {
-        let mut cklen = if env.scheme == InputScheme::MohuZrm { 9 } else { 0 };
-        let mut ok = true;
-        for &sub in codes {
-            if cklen + 2 > key_buf.len() {
-                ok = false;
-                break;
-            }
-            key_buf[cklen..cklen + 2].copy_from_slice(&sub.as_bytes()[..2]);
-            cklen += 2;
-        }
-        if ok {
-            if let Ok(ckey) = std::str::from_utf8(&key_buf[..cklen]) {
-                pen = env.store.paired_rejection_penalty_only_with_half_life_ticks(ckey, surf_str, hl);
-            }
-        }
-    }
-    pen
+    // M6: exact rejection key lookup only — bare-code rejections never leak into explicit longer codes.
+    env.store.paired_rejection_penalty_only_with_half_life_ticks(key_str, surf_str, hl)
 }
 
 /// P0-1 (B1 fix): Tail-char gated DP backtracking for pure-negative multi-char CJK `paired_correction`.
@@ -4993,16 +5040,27 @@ fn compute_chain_known_habit_pref_sum(
         let prev_cjk = resolve_prev_cjk(prev_tokens[1], node.edge_pos as usize, history_last_cjk);
         match &edge.payload {
             EdgePayload::Zh { ch, .. } => {
-                let raw = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface)
-                    + env.bigram_habit_delta(prev_cjk, *ch);
+                let raw = (env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface)
+                    + env.bigram_habit_delta(prev_cjk, *ch))
+                    .min(1.0);
                 let u = clamp_jx_user(env.scheme, *ch, &edge.raw_code, raw);
                 if u > 0.0 { sum += u; }
             }
             EdgePayload::ZhCompound2 { c1, c2, .. } => {
                 let s1 = c1.encode_utf8(&mut c1_buf);
                 let s2 = c2.encode_utf8(&mut c2_buf);
-                let u1 = clamp_jx_user(env.scheme, *c1, &edge.raw_code[0..2], env.habit_delta(prev_cjk, &edge.raw_code[0..2], s1) + env.bigram_habit_delta(prev_cjk, *c1));
-                let u2 = clamp_jx_user(env.scheme, *c2, &edge.raw_code[2..4], env.habit_delta(Some(*c1), &edge.raw_code[2..4], s2) + env.bigram_habit_delta(Some(*c1), *c2));
+                let u1 = clamp_jx_user(
+                    env.scheme,
+                    *c1,
+                    &edge.raw_code[0..2],
+                    (env.habit_delta(prev_cjk, &edge.raw_code[0..2], s1) + env.bigram_habit_delta(prev_cjk, *c1)).min(1.0),
+                );
+                let u2 = clamp_jx_user(
+                    env.scheme,
+                    *c2,
+                    &edge.raw_code[2..4],
+                    (env.habit_delta(Some(*c1), &edge.raw_code[2..4], s2) + env.bigram_habit_delta(Some(*c1), *c2)).min(1.0),
+                );
                 if u1 > 0.0 { sum += u1; }
                 if u2 > 0.0 { sum += u2; }
             }
@@ -5010,7 +5068,7 @@ fn compute_chain_known_habit_pref_sum(
                 let plen = *len as usize;
                 let has_unlocked_nin = has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..plen]);
                 if !has_unlocked_nin {
-                    if *is_personal_entity && (*is_draft || *is_known_phrase) && *entity_user_boost > 0.0 {
+                    if *is_personal_entity && (*is_draft || *is_known_phrase || plen == 2) && *entity_user_boost > 0.0 {
                         sum += *entity_user_boost;
                     }
                     let mut cur_prev = prev_cjk;
@@ -5018,7 +5076,12 @@ fn compute_chain_known_habit_pref_sum(
                         if !(*is_personal_entity && idx > 0) {
                             let s = st.ch.encode_utf8(&mut c1_buf);
                             let sub_code = &edge.raw_code[st.code_start as usize..st.code_end as usize];
-                            let u = clamp_jx_user(env.scheme, st.ch, sub_code, env.habit_delta(cur_prev, sub_code, s) + env.bigram_habit_delta(cur_prev, st.ch));
+                            let u = clamp_jx_user(
+                                env.scheme,
+                                st.ch,
+                                sub_code,
+                                (env.habit_delta(cur_prev, sub_code, s) + env.bigram_habit_delta(cur_prev, st.ch)).min(1.0),
+                            );
                             if u > 0.0 { sum += u; }
                         }
                         cur_prev = Some(st.ch);
@@ -5026,7 +5089,7 @@ fn compute_chain_known_habit_pref_sum(
                 }
             }
             EdgePayload::En { .. } => {
-                let u = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface);
+                let u = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface).min(1.0);
                 if u > 0.0 { sum += u; }
             }
             EdgePayload::Phrase { .. } => {
@@ -5036,6 +5099,7 @@ fn compute_chain_known_habit_pref_sum(
                         u += env.bigram_habit_delta(prev_cjk, c);
                     }
                 }
+                let u = u.min(1.0);
                 if u > 0.0 { sum += u; }
             }
             EdgePayload::Tail { .. } => {}
@@ -5113,7 +5177,7 @@ fn eval_phrase_steps(
         } else {
             0.0
         };
-        let internal_oov_rescue = if allow_oov_rescue && idx > 0 && ev.matched_order <= 1 && full_entity_strength > 0.0 {
+        let internal_oov_rescue = if allow_oov_rescue && plen >= 3 && idx > 0 && ev.matched_order <= 1 && full_entity_strength > 0.0 {
             (-2.0 - (ev.lm_score + oov_exemption)).clamp(0.0, 5.5) * full_entity_strength
         } else {
             0.0
@@ -5251,7 +5315,7 @@ fn extend_node(
         EdgePayload::En { lm_base, cs_base, char_reward_equiv } => {
             let cs_delta = *cs_base + env.lm.cross_left_bonus(prev1);
             let user_delta = if env.has_user_signals {
-                env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface)
+                env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface).min(1.0)
                     + env.extras.span_bonus(&edge.surface)
             } else {
                 0.0
@@ -5288,7 +5352,7 @@ fn extend_node(
                         u += env.bigram_habit_delta(prev_cjk, c);
                     }
                 }
-                u + env.extras.span_bonus(&edge.surface)
+                u.min(1.0) + env.extras.span_bonus(&edge.surface)
             } else {
                 0.0
             };
@@ -5493,7 +5557,7 @@ fn materialize_spans(
             EdgePayload::En { lm_base, cs_base, char_reward_equiv } => {
                 let cs_delta = *cs_base + env.lm.cross_left_bonus(prev1);
                 let user_delta = if env.has_user_signals {
-                    env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface)
+                    env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface).min(1.0)
                         + env.extras.span_bonus(&edge.surface)
                 } else {
                     0.0
@@ -5535,7 +5599,7 @@ fn materialize_spans(
                             u += env.bigram_habit_delta(prev_cjk, c);
                         }
                     }
-                    u + env.extras.span_bonus(&edge.surface)
+                    u.min(1.0) + env.extras.span_bonus(&edge.surface)
                 } else {
                     0.0
                 };

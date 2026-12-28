@@ -14,7 +14,7 @@ use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
 use tiger_types::{EngineStats, InputScheme, RuntimeStatus};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::decoder::IncrementalDecodeCache;
+use crate::decoder::{effective_store_scoring_revision, IncrementalDecodeCache};
 use crate::lm::is_cjk_char;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::neural::NeuralCancelToken;
@@ -313,7 +313,7 @@ mod async_host {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct InFlightMeta {
         target_key_gen: u64,
-        engine_revs: (u64, u64, u64, u64),
+        engine_revs: (u64, u64, u64, u64, u64),
         live_ver: u64,
     }
 
@@ -341,8 +341,8 @@ mod async_host {
         pending: HashMap<u64, u64>,
     }
 
-    type EngineRevTriple = (u64, u64, u64);
-    type RefinedReadyEntry = (u64, EngineRevTriple, SessionSnapshot);
+    type EngineRevQuad = ((u64, u64), u64, u64);
+    type RefinedReadyEntry = (u64, EngineRevQuad, SessionSnapshot);
 
     struct AsyncWorkerShared {
         engine: RwLock<Arc<Engine>>,
@@ -1095,14 +1095,14 @@ mod async_host {
             let entry = self.get_entry(session_id)?;
             let cur_gen = entry.key_gen.load(Ordering::Acquire);
             let cur_engine = self.engine();
-            let cur_revs = (
-                cur_engine.store.revision(),
-                cur_engine.packs.revision(),
-                cur_engine.engine_revision(),
-            );
             let out = {
                 let mut ready = lock_unpoison(&self.shared.refined_ready);
                 let &(snap_gen, snap_revs, ref snap) = ready.get(&session_id)?;
+                let cur_revs = (
+                    effective_store_scoring_revision(&cur_engine.store, snap.config.enable_user_learning),
+                    cur_engine.packs.revision(),
+                    cur_engine.engine_revision(),
+                );
                 if snap_gen != cur_gen || snap_revs != cur_revs {
                     ready.remove(&session_id);
                     return None;
@@ -1256,11 +1256,6 @@ mod async_host {
 
             let mut output = Some(output);
             let current_engine = Arc::clone(&read_unpoison(&shared.engine));
-            let snap_revs = (
-                current_engine.store.revision(),
-                current_engine.packs.revision(),
-                current_engine.engine_revision(),
-            );
             let key_gen_token = NeuralCancelToken::new(&entry.key_gen, expected_key_gen);
             let refined = lock_unpoison(&entry.session).commit_refined_neural_output(
                 &current_engine,
@@ -1269,6 +1264,11 @@ mod async_host {
             );
 
             let Some(snapshot) = refined else { continue };
+            let snap_revs = (
+                effective_store_scoring_revision(&current_engine.store, snapshot.config.enable_user_learning),
+                current_engine.packs.revision(),
+                current_engine.engine_revision(),
+            );
             if entry.key_gen.load(Ordering::Acquire) != expected_key_gen {
                 continue;
             }
@@ -1277,7 +1277,7 @@ mod async_host {
             }
             let check_engine = Arc::clone(&read_unpoison(&shared.engine));
             let post_revs = (
-                check_engine.store.revision(),
+                effective_store_scoring_revision(&check_engine.store, snapshot.config.enable_user_learning),
                 check_engine.packs.revision(),
                 check_engine.engine_revision(),
             );
@@ -1528,7 +1528,8 @@ mod tests {
         let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfjr").revision);
         assert_eq!((refined.candidates[0].text.as_str(), refined.candidates[1].text.as_str()), ("写仅", "写人"));
         assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写人"));
-        assert!(host.engine().user_store_summary().habit_count > 0);
+        let sum = host.engine().user_store_summary();
+        assert!(sum.habit_count + sum.personal_entity_count > 0);
     }
 
     #[test]

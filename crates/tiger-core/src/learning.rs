@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use tiger_store::{
-    is_function_cjk_char, is_valid_personal_entity, CommitSpanRecord, CommitUndoOps, UserStore,
-    MOHU_ZRM_CODE_PREFIX,
+    is_function_cjk_char, is_valid_personal_entity, CommitSpanRecord, CommitUndoOps,
+    LearningBatchAction, LearningCommitBatch, UserStore, MOHU_ZRM_CODE_PREFIX,
 };
 pub use tiger_store::{
     encode_regime_tag, REGIME_FIVEGRAM, REGIME_NEURAL, REGIME_NEURAL_TIER_MASK,
@@ -46,6 +46,17 @@ pub struct AmendCorrection {
     /// Immediately preceding simplified CJK char; resolved strictly at final commit time from
     /// `committed_spans[..span_range.start]` (or `committed_history`), never snapshotted mid-preedit.
     pub left_cjk: Option<char>,
+}
+
+/// Effective accepted result of an [`AmendCorrection`] after revalidation and optional single-char
+/// window expansion (used for B10 span masking, B11 3-way `PendingRetype` dedup, and B13 positive dedup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedAmendSummary {
+    pub covered_range: Range<usize>,
+    pub canonical_bare_code: String,
+    pub effective_rejected: String,
+    pub effective_preferred: String,
+    pub recorded_entity: bool,
 }
 
 /// Compute the shared `regime_tag` bitmask for an `Engine` and `is_two_code` decoding mode.
@@ -485,33 +496,121 @@ impl<'a> LearningWriteGate<'a> {
         self.adapter
     }
 
-    /// Record a single-span override (`CommitSpanRecord`) through the unified gate.
-    pub fn record_span_override(&self, rec: &CommitSpanRecord, full_text: &str) -> CommitUndoOps {
+    /// Plan a single-span override (`CommitSpanRecord`) through the unified gate (M2).
+    pub fn plan_span_override(&self, rec: &CommitSpanRecord) -> Vec<LearningBatchAction> {
         if !self.can_write() || !rec.is_active_override || rec.raw_code.is_empty() || rec.surface.is_empty() {
-            return CommitUndoOps::default();
+            return Vec::new();
         }
         let bare = strip_scheme_prefix(&rec.raw_code);
         if bare.is_empty() {
-            return CommitUndoOps::default();
+            return Vec::new();
         }
         if rec.is_standalone_single_cjk && !rec.is_modality_or_case_override && !self.adapter.allows_standalone_single_cjk() {
-            return CommitUndoOps::default();
+            return Vec::new();
         }
         if self.adapter.is_forbidden_tiger_jx_nin(bare, &rec.surface) {
-            return CommitUndoOps::default();
+            return Vec::new();
         }
         if let Some(beaten) = rec.beaten_top1_surface.as_deref() {
             if is_symmetry_only_diff(beaten, &rec.surface) {
-                return CommitUndoOps::default();
+                return Vec::new();
             }
         }
         if !rec.is_modality_or_case_override && self.adapter.violates_short_code_guard(self.dict, bare, &rec.surface) {
-            return CommitUndoOps::default();
+            return Vec::new();
         }
         let mut normalized = rec.clone();
         normalized.raw_code = self.adapter.code_key(bare).into_owned();
+        vec![LearningBatchAction::SpanOverride(normalized)]
+    }
+
+    /// Record a single-span override (`CommitSpanRecord`) through the unified gate.
+    pub fn record_span_override(&self, rec: &CommitSpanRecord, _full_text: &str) -> CommitUndoOps {
+        let actions = self.plan_span_override(rec);
+        if actions.is_empty() {
+            return CommitUndoOps::default();
+        }
         self.store
-            .record_commit_with_half_life_ticks(std::slice::from_ref(&normalized), full_text, self.half_life_ticks)
+            .apply_learning_commit_batch(
+                &LearningCommitBatch { advance_tick: false, actions },
+                self.half_life_ticks,
+            )
+            .1
+    }
+
+    /// Plan a multi-char diverging slice (paired correction + optional personal entity + optional
+    /// canonical 2-code draft) without triple-stacking internal `ctx_habits` or `user_bigrams` (M2/B13).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_diverging_slice(
+        &self,
+        bare_code: &str,
+        rejected: &str,
+        preferred: &str,
+        preferred_spans: Option<&[SpanDebug]>,
+        jump_nats: Option<f64>,
+        regime_tag: u8,
+        include_paired_reject: bool,
+        include_positive_entity: bool,
+        record_canon_draft: bool,
+    ) -> Vec<LearningBatchAction> {
+        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+            return Vec::new();
+        }
+        let bare = normalize_bare_code(bare_code);
+        if bare.is_empty() {
+            return Vec::new();
+        }
+        if is_symmetry_only_diff(rejected, preferred) {
+            return Vec::new();
+        }
+        if self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred) {
+            return Vec::new();
+        }
+        if let Some(spans) = preferred_spans {
+            if self.adapter.spans_contain_tiger_jx_nin(spans) {
+                return Vec::new();
+            }
+        }
+        if self.adapter.violates_short_code_guard(self.dict, &bare, preferred) {
+            return Vec::new();
+        }
+
+        let mut actions = Vec::with_capacity(3);
+        let div_key = self.adapter.code_key(&bare).into_owned();
+        if include_paired_reject {
+            actions.push(LearningBatchAction::PairedCorrection {
+                raw_code: div_key.clone(),
+                rejected: rejected.to_string(),
+                preferred: preferred.to_string(),
+            });
+        }
+        if include_positive_entity && is_valid_personal_entity(&div_key, preferred) {
+            actions.push(LearningBatchAction::PersonalEntity {
+                raw_code: div_key,
+                surface: preferred.to_string(),
+                jump_nats,
+            });
+        }
+        if record_canon_draft {
+            if let Some(spans) = preferred_spans {
+                if let Some((canon_2code, surf, _)) = extract_canonical_2code(spans, self.adapter.scheme()) {
+                    if canon_2code != bare
+                        && surf == preferred
+                        && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &surf)
+                    {
+                        let canon_key = self.adapter.code_key(&canon_2code).into_owned();
+                        actions.push(LearningBatchAction::DraftOrPromote {
+                            raw_code: canon_key,
+                            surface: surf,
+                            jump_nats,
+                            regime_tag,
+                            only_if_active_draft: false,
+                        });
+                    }
+                }
+            }
+        }
+        actions
     }
 
     /// Record a multi-char diverging slice (paired correction + personal entity + optional canonical 2-code draft)
@@ -527,69 +626,44 @@ impl<'a> LearningWriteGate<'a> {
         regime_tag: u8,
         record_canon_draft: bool,
     ) -> CommitUndoOps {
-        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+        let actions = self.plan_diverging_slice(
+            bare_code, rejected, preferred, preferred_spans, jump_nats, regime_tag, true, true, record_canon_draft,
+        );
+        if actions.is_empty() {
             return CommitUndoOps::default();
+        }
+        self.store
+            .apply_learning_commit_batch(
+                &LearningCommitBatch { advance_tick: false, actions },
+                self.half_life_ticks,
+            )
+            .1
+    }
+
+    /// Plan a single deduped paired correction through the unified gate (M2).
+    pub fn plan_paired_correction_only(
+        &self,
+        bare_code: &str,
+        rejected: &str,
+        preferred: &str,
+    ) -> Vec<LearningBatchAction> {
+        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+            return Vec::new();
         }
         let bare = normalize_bare_code(bare_code);
-        if bare.is_empty() {
-            return CommitUndoOps::default();
+        if bare.is_empty()
+            || is_symmetry_only_diff(rejected, preferred)
+            || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
+            || self.adapter.violates_short_code_guard(self.dict, &bare, preferred)
+        {
+            return Vec::new();
         }
-        if is_symmetry_only_diff(rejected, preferred) {
-            return CommitUndoOps::default();
-        }
-        if self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred) {
-            return CommitUndoOps::default();
-        }
-        if let Some(spans) = preferred_spans {
-            if self.adapter.spans_contain_tiger_jx_nin(spans) {
-                return CommitUndoOps::default();
-            }
-        }
-        if self.adapter.violates_short_code_guard(self.dict, &bare, preferred) {
-            return CommitUndoOps::default();
-        }
-
-        let mut ops = CommitUndoOps::default();
-        let div_key = self.adapter.code_key(&bare);
-        if let Some(nf_op) = self.store.record_paired_correction_with_half_life_ticks(
-            &div_key,
-            rejected,
-            preferred,
-            self.half_life_ticks,
-        ) {
-            ops.neg_feedback_ops.push(nf_op);
-        }
-        if is_valid_personal_entity(&div_key, preferred) {
-            if let Some(eop) = self.store.record_personal_entity_with_half_life_ticks(
-                &div_key,
-                preferred,
-                jump_nats,
-                self.half_life_ticks,
-            ) {
-                ops.entity_ops.push(eop);
-            }
-        }
-        if record_canon_draft {
-            if let Some(spans) = preferred_spans {
-                if let Some((canon_2code, surf, _)) = extract_canonical_2code(spans, self.adapter.scheme()) {
-                    if canon_2code != bare
-                        && surf == preferred
-                        && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &surf)
-                    {
-                        let canon_key = self.adapter.code_key(&canon_2code);
-                        let mut d_ops = self.store.record_draft_or_promote_with_regime_and_half_life_ticks(
-                            &canon_key,
-                            &surf,
-                            jump_nats,
-                            regime_tag,
-                            self.half_life_ticks,
-                        );
-                        extend_undo_ops(&mut ops, &mut d_ops);
-                    }
-                }
-            }
-        }
-        ops
+        let key = self.adapter.code_key(&bare).into_owned();
+        vec![LearningBatchAction::PairedCorrection {
+            raw_code: key,
+            rejected: rejected.to_string(),
+            preferred: preferred.to_string(),
+        }]
     }
 
     /// Record a single deduped paired correction through the unified gate (used e.g. for `PendingRetype` + `AmendCorrection` 3-way dedup).
@@ -599,27 +673,45 @@ impl<'a> LearningWriteGate<'a> {
         rejected: &str,
         preferred: &str,
     ) -> CommitUndoOps {
-        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+        let actions = self.plan_paired_correction_only(bare_code, rejected, preferred);
+        if actions.is_empty() {
             return CommitUndoOps::default();
+        }
+        self.store
+            .apply_learning_commit_batch(
+                &LearningCommitBatch { advance_tick: false, actions },
+                self.half_life_ticks,
+            )
+            .1
+    }
+
+    /// Plan staging or promoting a draft phrase through the unified gate (M2).
+    pub fn plan_draft_or_promote(
+        &self,
+        bare_code: &str,
+        surface: &str,
+        jump_nats: Option<f64>,
+        regime_tag: u8,
+        only_if_active_draft: bool,
+    ) -> Vec<LearningBatchAction> {
+        if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
+            return Vec::new();
         }
         let bare = normalize_bare_code(bare_code);
-        if bare.is_empty()
-            || is_symmetry_only_diff(rejected, preferred)
-            || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
-        {
-            return CommitUndoOps::default();
+        if bare.is_empty() || self.adapter.is_forbidden_tiger_jx_nin(&bare, surface) {
+            return Vec::new();
         }
-        let key = self.adapter.code_key(&bare);
-        let mut ops = CommitUndoOps::default();
-        if let Some(nf_op) = self.store.record_paired_correction_with_half_life_ticks(
-            &key,
-            rejected,
-            preferred,
-            self.half_life_ticks,
-        ) {
-            ops.neg_feedback_ops.push(nf_op);
+        let key = self.adapter.code_key(&bare).into_owned();
+        if !is_valid_personal_entity(&key, surface) {
+            return Vec::new();
         }
-        ops
+        vec![LearningBatchAction::DraftOrPromote {
+            raw_code: key,
+            surface: surface.to_string(),
+            jump_nats,
+            regime_tag,
+            only_if_active_draft,
+        }]
     }
 
     /// Stage or promote a draft phrase through the unified gate.
@@ -630,57 +722,34 @@ impl<'a> LearningWriteGate<'a> {
         jump_nats: Option<f64>,
         regime_tag: u8,
     ) -> CommitUndoOps {
-        if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
+        let actions = self.plan_draft_or_promote(bare_code, surface, jump_nats, regime_tag, false);
+        if actions.is_empty() {
             return CommitUndoOps::default();
         }
-        let bare = normalize_bare_code(bare_code);
-        if bare.is_empty() || self.adapter.is_forbidden_tiger_jx_nin(&bare, surface) {
-            return CommitUndoOps::default();
-        }
-        let key = self.adapter.code_key(&bare);
-        self.store.record_draft_or_promote_with_regime_and_half_life_ticks(
-            &key,
-            surface,
-            jump_nats,
-            regime_tag,
-            self.half_life_ticks,
-        )
+        self.store
+            .apply_learning_commit_batch(
+                &LearningCommitBatch { advance_tick: false, actions },
+                self.half_life_ticks,
+            )
+            .1
     }
 
-    /// Direct-write entry point for Wave 2 mid-sentence `AmendCorrection` events.
+    /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] against `committed_spans` (B10/M2/M7).
     ///
-    /// Contract invariants:
-    /// - **Never advances `commit_tick`**: `Session::record_and_commit_candidate` is the sole
-    ///   owner of `store.advance_commit_tick()` (called once per committed sentence).
-    /// - Applies privacy mode, symmetry guard, Tiger explicit-2code guard, and `Tiger + "jx" + "您"`
-    ///   defensive block uniformly.
-    /// - For single-char amends (`span_range.len() == 1`), expands via `expand_single_char_diverging_window`
-    ///   into a 2–3-char content-CJK chunk when possible before canonical 2-code reduction.
-    /// - Writes `personal_entities` + word-level `negative_feedback` for multi-char entities without
-    ///   triple-stacking internal `ctx_habits` or `user_bigrams`.
-    pub fn record_amend_correction(
+    /// Returns `Some((actions, AcceptedAmendSummary))` only when the amend passes privacy, scheme,
+    /// bounds, simplified surface & canonical/raw code revalidation against `committed_spans`,
+    /// symmetry guard, `Tiger + jx + 您` block, and pre-expansion short-code guard (M7), AND
+    /// produces at least one store action.
+    pub fn plan_amend_correction(
         &self,
         amend: &AmendCorrection,
         committed_spans: &[SpanDebug],
-        commit_tick: u64,
-    ) -> CommitUndoOps {
-        self.record_amend_correction_with_covered_range(amend, committed_spans, commit_tick).0
-    }
-
-    /// Internal variant that also returns the effective covered span range (which may be wider than
-    /// `amend.span_range` when a single-char amend expanded into a 2–3-char window).
-    pub(crate) fn record_amend_correction_with_covered_range(
-        &self,
-        amend: &AmendCorrection,
-        committed_spans: &[SpanDebug],
-        _commit_tick: u64,
-    ) -> (CommitUndoOps, Range<usize>) {
-        let empty = (CommitUndoOps::default(), amend.span_range.clone());
+    ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
         if !self.can_write() || amend.scheme != self.adapter.scheme() {
-            return empty;
+            return None;
         }
         if amend.span_range.is_empty() || amend.span_range.end > committed_spans.len() {
-            return empty;
+            return None;
         }
         let bare = normalize_bare_code(&amend.bare_code);
         if bare.is_empty()
@@ -688,17 +757,45 @@ impl<'a> LearningWriteGate<'a> {
             || amend.preferred_surface.is_empty()
             || amend.rejected_surface == amend.preferred_surface
         {
-            return empty;
+            return None;
         }
         if is_symmetry_only_diff(&amend.rejected_surface, &amend.preferred_surface) {
-            return empty;
+            return None;
         }
         if self.adapter.is_forbidden_tiger_jx_nin(&bare, &amend.preferred_surface) {
-            return empty;
+            return None;
         }
         let slice_spans = &committed_spans[amend.span_range.clone()];
         if self.adapter.spans_contain_tiger_jx_nin(slice_spans) {
-            return empty;
+            return None;
+        }
+
+        // B10: Revalidate committed simplified surface & canonical/raw codes against `slice_spans`
+        // so stale amends from an abandoned or edited composition can never write to an unrelated commit.
+        let direct_surface: String = slice_spans.iter().map(|s| s.surface.as_str()).collect();
+        let pangu_surface = {
+            let mut s = String::with_capacity(direct_surface.len() + 4);
+            for sp in slice_spans.iter().filter(|sp| !sp.surface.is_empty()) {
+                crate::decoder::append_with_pangu(&mut s, &sp.surface, true);
+            }
+            s
+        };
+        if amend.preferred_surface != direct_surface && amend.preferred_surface != pangu_surface {
+            return None;
+        }
+        let code_matches = if amend.span_range.len() == 1 {
+            let span_raw = normalize_bare_code(&slice_spans[0].raw_code);
+            bare == span_raw
+                || (is_cjk_tiger_span_kind(slice_spans[0].kind)
+                    && span_raw.len() >= 2
+                    && bare == span_raw[..2])
+        } else {
+            let concat_raw: String = slice_spans.iter().map(|s| normalize_bare_code(&s.raw_code)).collect();
+            let canon_opt = extract_canonical_2code(slice_spans, self.adapter.scheme()).map(|(c, _, _)| c);
+            bare == concat_raw || canon_opt.as_deref() == Some(bare.as_str())
+        };
+        if !code_matches {
+            return None;
         }
 
         let jump = amend
@@ -711,6 +808,11 @@ impl<'a> LearningWriteGate<'a> {
             let pref_single = single_cjk_char(&amend.preferred_surface);
             let rej_single = single_cjk_char(&amend.rejected_surface);
             if pref_single.is_some() && rej_single.is_some() {
+                // M7: Validate the original changed single-char slot BEFORE single-char window expansion
+                // so Tiger explicit-2code `dict_rank == 1` protection cannot be bypassed via neighbors.
+                if self.adapter.violates_short_code_guard(self.dict, &bare, &amend.preferred_surface) {
+                    return None;
+                }
                 if let Some(exp_range) = expand_single_char_diverging_window(
                     committed_spans,
                     idx,
@@ -720,7 +822,7 @@ impl<'a> LearningWriteGate<'a> {
                 ) {
                     let exp_spans = &committed_spans[exp_range.clone()];
                     if self.adapter.spans_contain_tiger_jx_nin(exp_spans) {
-                        return empty;
+                        return None;
                     }
                     if let Some((canon_2code, exp_pref, _)) =
                         extract_canonical_2code(exp_spans, self.adapter.scheme())
@@ -736,31 +838,44 @@ impl<'a> LearningWriteGate<'a> {
                         if !is_symmetry_only_diff(&exp_rej, &exp_pref)
                             && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &exp_pref)
                         {
-                            let ops = self.record_diverging_slice(
+                            let actions = self.plan_diverging_slice(
                                 &canon_2code,
                                 &exp_rej,
                                 &exp_pref,
                                 Some(exp_spans),
                                 Some(jump),
                                 amend.regime_tag,
+                                true,
+                                true,
                                 false,
                             );
-                            return (ops, exp_range);
+                            if !actions.is_empty() {
+                                let recorded_entity = actions
+                                    .iter()
+                                    .any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
+                                return Some((
+                                    actions,
+                                    AcceptedAmendSummary {
+                                        covered_range: exp_range,
+                                        canonical_bare_code: canon_2code,
+                                        effective_rejected: exp_rej,
+                                        effective_preferred: exp_pref,
+                                        recorded_entity,
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
                 // Could not expand (standalone single char or function-char boundaries):
-                // enforce standalone single-CJK and short-code guards; allow contextual habit only if `left_cjk` exists.
+                // enforce standalone single-CJK guard; allow contextual habit only if `left_cjk` exists.
                 let is_standalone = committed_spans.len() == 1 && amend.left_cjk.is_none();
                 if is_standalone || amend.left_cjk.is_none() {
-                    return empty;
-                }
-                if self.adapter.violates_short_code_guard(self.dict, &bare, &amend.preferred_surface) {
-                    return empty;
+                    return None;
                 }
                 let rec = CommitSpanRecord {
                     prev_char: amend.left_cjk,
-                    raw_code: bare,
+                    raw_code: bare.clone(),
                     surface: amend.preferred_surface.clone(),
                     beaten_top1_surface: Some(amend.rejected_surface.clone()),
                     is_active_override: true,
@@ -768,12 +883,23 @@ impl<'a> LearningWriteGate<'a> {
                     is_standalone_single_cjk: false,
                     margin_jump_nats: Some(jump),
                 };
-                let ops = self.record_span_override(&rec, &amend.preferred_surface);
-                return (ops, amend.span_range.clone());
+                let actions = self.plan_span_override(&rec);
+                if actions.is_empty() {
+                    return None;
+                }
+                return Some((
+                    actions,
+                    AcceptedAmendSummary {
+                        covered_range: amend.span_range.clone(),
+                        canonical_bare_code: bare,
+                        effective_rejected: amend.rejected_surface.clone(),
+                        effective_preferred: amend.preferred_surface.clone(),
+                        recorded_entity: false,
+                    },
+                ));
             }
 
             // Single non-CJK or cross-modality span (e.g. English/CustomPhrase).
-            let mut ops = CommitUndoOps::default();
             let rec = CommitSpanRecord {
                 prev_char: amend.left_cjk,
                 raw_code: bare.clone(),
@@ -784,25 +910,80 @@ impl<'a> LearningWriteGate<'a> {
                 is_standalone_single_cjk: false,
                 margin_jump_nats: Some(jump),
             };
-            let mut h_ops = self.record_span_override(&rec, &amend.preferred_surface);
-            extend_undo_ops(&mut ops, &mut h_ops);
-            let mut nf_ops = self.record_paired_correction_only(&bare, &amend.rejected_surface, &amend.preferred_surface);
-            extend_undo_ops(&mut ops, &mut nf_ops);
-            return (ops, amend.span_range.clone());
+            let mut actions = self.plan_span_override(&rec);
+            actions.extend(self.plan_paired_correction_only(
+                &bare,
+                &amend.rejected_surface,
+                &amend.preferred_surface,
+            ));
+            if actions.is_empty() {
+                return None;
+            }
+            return Some((
+                actions,
+                AcceptedAmendSummary {
+                    covered_range: amend.span_range.clone(),
+                    canonical_bare_code: bare,
+                    effective_rejected: amend.rejected_surface.clone(),
+                    effective_preferred: amend.preferred_surface.clone(),
+                    recorded_entity: false,
+                },
+            ));
         }
 
         // Multi-span amend (`span_range.len() >= 2`): direct entity + word-level paired correction
         // with zero internal `ctx_habits` / `user_bigrams` triple-stacking.
-        let ops = self.record_diverging_slice(
+        let actions = self.plan_diverging_slice(
             &bare,
             &amend.rejected_surface,
             &amend.preferred_surface,
             Some(slice_spans),
             Some(jump),
             amend.regime_tag,
+            true,
+            true,
             false,
         );
-        (ops, amend.span_range.clone())
+        if actions.is_empty() {
+            return None;
+        }
+        let recorded_entity = actions
+            .iter()
+            .any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
+        Some((
+            actions,
+            AcceptedAmendSummary {
+                covered_range: amend.span_range.clone(),
+                canonical_bare_code: bare,
+                effective_rejected: amend.rejected_surface.clone(),
+                effective_preferred: amend.preferred_surface.clone(),
+                recorded_entity,
+            },
+        ))
+    }
+
+    /// Direct-write entry point for Wave 2 mid-sentence `AmendCorrection` events.
+    ///
+    /// Contract invariants:
+    /// - **Never advances `commit_tick`**: `Session::record_and_commit_candidate` is the sole
+    ///   owner of `commit_tick` advancement (called once per committed sentence).
+    /// - Applies privacy mode, surface/code revalidation, symmetry guard, Tiger explicit-2code guard,
+    ///   and `Tiger + "jx" + "您"` defensive block uniformly.
+    pub fn record_amend_correction(
+        &self,
+        amend: &AmendCorrection,
+        committed_spans: &[SpanDebug],
+        _commit_tick: u64,
+    ) -> CommitUndoOps {
+        let Some((actions, _)) = self.plan_amend_correction(amend, committed_spans) else {
+            return CommitUndoOps::default();
+        };
+        self.store
+            .apply_learning_commit_batch(
+                &LearningCommitBatch { advance_tick: false, actions },
+                self.half_life_ticks,
+            )
+            .1
     }
 }
 

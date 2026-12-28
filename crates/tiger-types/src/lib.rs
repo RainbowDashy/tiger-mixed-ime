@@ -436,6 +436,8 @@ pub struct UserSyncPersonalEntity {
     pub effective_weight: f64,
     pub confirmations: u32,
     pub updated_at: u64,
+    #[serde(default)]
+    pub write_gen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -449,16 +451,22 @@ pub struct UserSyncHabit {
     pub updated_at: u64,
     #[serde(default)]
     pub effective_weight: Option<f64>,
+    #[serde(default)]
+    pub write_gen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncBigram {
+    #[serde(default)]
+    pub scheme: InputScheme,
     pub left_char: String,
     pub right_char: String,
     pub hits: u32,
     pub updated_at: u64,
     #[serde(default)]
     pub effective_weight: Option<f64>,
+    #[serde(default)]
+    pub write_gen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -470,6 +478,8 @@ pub struct UserSyncNegativeFeedback {
     pub updated_at: u64,
     #[serde(default)]
     pub effective_weight: Option<f64>,
+    #[serde(default)]
+    pub write_gen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

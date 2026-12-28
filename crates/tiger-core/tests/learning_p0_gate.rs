@@ -196,6 +196,125 @@ fn synth_mohu_engine() -> Engine {
 fn gate_b1_multichar_paired_rejection_and_known_word_isolation() {
     let eng = synth_mohu_engine();
 
+    // 0. Rejection-alone proof across `Zh`, `ZhPhrase`, `ZhCompound2`, and known-word isolation
+    //    (ZERO personal_entities / code_habits / user_bigrams seeded!).
+    {
+        // (a) `Zh` tail (`请跟` inside `今天请跟`): pure-negative rejection fires on `Zh` edge
+        //     without boosting `晴跟`!
+        let eng_zh = synth_mohu_engine();
+        let mut s_b = Session::new(mohu_cfg());
+        let before = type_keys(&mut s_b, &eng_zh, "jbtmqygf");
+        let rej_before = before.candidates.iter().find(|c| c.text == "今天请跟").expect("今天请跟 baseline").score;
+        let pref_before = before.candidates.iter().find(|c| c.text == "今天晴跟").map(|c| c.score);
+
+        eng_zh.user_store().record_paired_correction_with_half_life_ticks(
+            &format!("{MOHU_ZRM_CODE_PREFIX}qygf"),
+            "请跟",
+            "晴跟",
+            10_000,
+        );
+        let mut s_a = Session::new(mohu_cfg());
+        let after = type_keys(&mut s_a, &eng_zh, "jbtmqygf");
+        let rej_after = after.candidates.iter().find(|c| c.text == "今天请跟").expect("今天请跟 after").score;
+        assert!(
+            rej_after < rej_before - 0.5,
+            "rejection-alone must penalize `Zh` tail path 请跟: before={rej_before}, after={rej_after}"
+        );
+        if let (Some(pb), Some(pa)) = (pref_before, after.candidates.iter().find(|c| c.text == "今天晴跟").map(|c| c.score)) {
+            assert!(
+                (pa - pb).abs() < 1e-9,
+                "pure-negative rejection must add 0.0 positive boost to 晴跟: before={pb}, after={pa}"
+            );
+        }
+
+        // (b) `ZhPhrase` tail (`请跟打` inside `今天请跟打`, where `跟打` is a `W` phrase).
+        let eng_ph = synth_mohu_engine();
+        let mut sp_b = Session::new(mohu_cfg());
+        let ph_before = type_keys(&mut sp_b, &eng_ph, "jbtmqygfda")
+            .candidates.iter().find(|c| c.text == "今天请跟打").expect("今天请跟打 baseline").score;
+        eng_ph.user_store().record_paired_correction_with_half_life_ticks(
+            &format!("{MOHU_ZRM_CODE_PREFIX}qygfda"),
+            "请跟打",
+            "晴跟打",
+            10_000,
+        );
+        let mut sp_a = Session::new(mohu_cfg());
+        let ph_after = type_keys(&mut sp_a, &eng_ph, "jbtmqygfda")
+            .candidates.iter().find(|c| c.text == "今天请跟打").expect("今天请跟打 after").score;
+        assert!(
+            ph_after < ph_before - 0.5,
+            "rejection-alone must penalize `ZhPhrase` tail path 请跟打: before={ph_before}, after={ph_after}"
+        );
+
+        // (c) `ZhCompound2` tail: build a minimal Tiger 2-code engine where `戊` has active 2-code
+        //     dict_rank == 4 and `W\t戊己\t2.4` indexes `戊己` into `compound2`, then seed ONLY
+        //     rejection on non-known 3-char `甲戊己` (`aabbcc`) inside `天甲戊己` (`ddaabbcc`).
+        let c2_dict = "\
+天\tdd\t90000
+甲\taa\t90000
+乙\tbb\t90000
+丙\tbb\t80000
+丁\tbb\t70000
+戊\tbb\t60000
+己\tcc\t90000
+";
+        let c2_lm = "\
+U\t天\t-3.2\t-0.3
+U\t甲\t-3.5\t-0.3
+U\t乙\t-3.5\t-0.3
+U\t丙\t-4.0\t-0.3
+U\t丁\t-4.2\t-0.3
+U\t戊\t-4.5\t-0.3
+U\t己\t-3.5\t-0.3
+B\t天\t甲\t-1.6\t0.0
+B\t甲\t戊\t-1.6\t0.0
+B\t戊\t己\t-1.2\t0.0
+W\t戊己\t2.4
+";
+        let eng_c2 = Engine::from_parts(c2_dict, "hello\t1000\n", c2_lm).unwrap();
+        let mut sc_b = Session::new(DecodeConfig::default());
+        let c2_before = type_keys(&mut sc_b, &eng_c2, "ddaabbcc")
+            .candidates.iter().find(|c| c.text == "天甲戊己").expect("天甲戊己 baseline").score;
+        eng_c2.user_store().record_paired_correction_with_half_life_ticks("aabbcc", "甲戊己", "甲乙己", 10_000);
+        let mut sc_a = Session::new(DecodeConfig::default());
+        let c2_after = type_keys(&mut sc_a, &eng_c2, "ddaabbcc")
+            .candidates.iter().find(|c| c.text == "天甲戊己").expect("天甲戊己 after").score;
+        assert!(
+            c2_after < c2_before - 0.5,
+            "rejection-alone must penalize `ZhCompound2` tail path 甲戊己: before={c2_before}, after={c2_after}"
+        );
+
+        // (d) Known-word isolation under rejection-alone: standalone `mabc` penalizes `码表`,
+        //     while embedded `bmjimabc` (`编辑码表`) receives strictly 0.0 DP penalty!
+        let eng_kw = synth_mohu_engine();
+        let mut sk_s0 = Session::new(mohu_cfg());
+        let kw_stand_b = type_keys(&mut sk_s0, &eng_kw, "mabc")
+            .candidates.iter().find(|c| c.text == "码表").expect("码表 standalone baseline").score;
+        let mut sk_l0 = Session::new(mohu_cfg());
+        let kw_long_b = type_keys(&mut sk_l0, &eng_kw, "bmjimabc")
+            .candidates.iter().find(|c| c.text == "编辑码表").expect("编辑码表 baseline").score;
+        eng_kw.user_store().record_paired_correction_with_half_life_ticks(
+            &format!("{MOHU_ZRM_CODE_PREFIX}mabc"),
+            "码表",
+            "马标",
+            10_000,
+        );
+        let mut sk_s1 = Session::new(mohu_cfg());
+        let kw_stand_a = type_keys(&mut sk_s1, &eng_kw, "mabc")
+            .candidates.iter().find(|c| c.text == "码表").expect("码表 standalone after").score;
+        let mut sk_l1 = Session::new(mohu_cfg());
+        let kw_long_a = type_keys(&mut sk_l1, &eng_kw, "bmjimabc")
+            .candidates.iter().find(|c| c.text == "编辑码表").expect("编辑码表 after").score;
+        assert!(
+            kw_stand_a < kw_stand_b - 0.5,
+            "standalone known-word rejection must penalize 码表: before={kw_stand_b}, after={kw_stand_a}"
+        );
+        assert!(
+            (kw_long_a - kw_long_b).abs() < 1e-9,
+            "known-word rejection must NOT penalize embedded 编辑码表: before={kw_long_b}, after={kw_long_a}"
+        );
+    }
+
     // 1. Baseline `qygfda` -> `请跟打`.
     let mut s0 = Session::new(mohu_cfg());
     assert_eq!(type_keys(&mut s0, &eng, "qygfda").candidates[0].text, "请跟打");
@@ -286,9 +405,64 @@ fn gate_b2_no_triple_stacking_on_personal_entity() {
         "internal span 打 must not leak into ctx_habits"
     );
     assert_eq!(
-        eng.user_store().query_bigram_bonus_with_half_life_ticks('晴', '跟', 10_000),
+        eng.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '晴', '跟', 10_000),
         0.0,
         "internal pair 晴->跟 must not triple-stack into user_bigrams"
+    );
+
+    // 2. Same-code multi-character selection (`mabc`: `#1 码表` -> select `马标`, where BOTH
+    //    internal chars `马` and `标` diverge from `#1` and WOULD otherwise write ctx_habits + user_bigrams).
+    let eng_sel = synth_mohu_engine();
+    let mut s_sel = Session::new(mohu_cfg());
+    let snap_sel = type_keys(&mut s_sel, &eng_sel, "mabc");
+    assert_eq!(snap_sel.candidates[0].text, "码表");
+    let mb_idx = snap_sel.candidates.iter().position(|c| c.text == "马标").expect("马标 candidate");
+    assert_eq!(
+        s_sel.handle_key(&eng_sel, KeyAction::SelectCandidate { index: mb_idx + 1 }).committed.as_deref(),
+        Some("马标")
+    );
+    assert_eq!(eng_sel.user_store_summary().personal_entity_count, 1, "should admit personal entity 马标");
+    assert_eq!(
+        eng_sel.user_store().query_span_delta_with_half_life_ticks(None, &format!("{MOHU_ZRM_CODE_PREFIX}ma"), "马", 10_000),
+        0.0,
+        "internal char 马 must not triple-stack into ctx_habits"
+    );
+    assert_eq!(
+        eng_sel.user_store().query_span_delta_with_half_life_ticks(Some('马'), &format!("{MOHU_ZRM_CODE_PREFIX}bc"), "标", 10_000),
+        0.0,
+        "internal char 标 must not triple-stack into ctx_habits"
+    );
+    assert_eq!(
+        eng_sel.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '马', '标', 10_000),
+        0.0,
+        "internal pair 马->标 must not triple-stack into user_bigrams"
+    );
+
+    // 3. B12 Partial-tail override: commit `fwjj -> 费尽`, backspace 1 char (`尽`), retype `jj`,
+    //    and explicitly select `劲` (`#2` on `jj`). Partial-tail expansion creates entity `费劲`,
+    //    and MUST suppress per-span contextual habit `(费, jj) -> 劲` AND bigram `费 -> 劲`!
+    let eng_pt = synth_mohu_engine();
+    let mut s_pt = Session::new(mohu_cfg());
+    assert_eq!(type_keys(&mut s_pt, &eng_pt, "fwjj").candidates[0].text, "费尽");
+    assert_eq!(s_pt.handle_key(&eng_pt, KeyAction::Space).committed.as_deref(), Some("费尽"));
+    s_pt.handle_key(&eng_pt, KeyAction::Backspace); // delete ONLY `尽`, leaving `费`
+    let snap_jj = type_keys(&mut s_pt, &eng_pt, "jj");
+    let jin_idx = snap_jj.candidates.iter().position(|c| c.text == "劲").expect("劲 on jj");
+    assert!(jin_idx >= 1, "劲 must be an active non-#1 override on jj");
+    assert_eq!(
+        s_pt.handle_key(&eng_pt, KeyAction::SelectCandidate { index: jin_idx + 1 }).committed.as_deref(),
+        Some("劲")
+    );
+    assert_eq!(eng_pt.user_store_summary().personal_entity_count, 1, "partial-tail override should admit 费劲");
+    assert_eq!(
+        eng_pt.user_store().query_span_delta_with_half_life_ticks(Some('费'), &format!("{MOHU_ZRM_CODE_PREFIX}jj"), "劲", 10_000),
+        0.0,
+        "B12: partial-tail expanded internal member 劲 must NOT triple-stack into ctx_habits"
+    );
+    assert_eq!(
+        eng_pt.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '费', '劲', 10_000),
+        0.0,
+        "B12: partial-tail expanded pair 费->劲 must NOT triple-stack into user_bigrams"
     );
 }
 
@@ -719,29 +893,41 @@ fn gate_p0_0_amend_correction_guards_dedup_and_privacy() {
     assert_eq!(eng_sym.user_store_summary().personal_entity_count, 0, "symmetry groups must never promote personal entities");
     assert!(!eng_sym.user_store().has_multichar_rejects(), "symmetry groups must never write multi-char negative feedback");
 
-    // 5. Tiger `jx + 您` defensive block & explicit-2code `dict_rank == 1` guard.
+    // 5. Tiger `jx + 您` defensive block (with non-symmetry positive control) &
+    //    embedded explicit-2code `dict_rank == 1` guard (M7, with positive control).
     let tiger_dict = "\
 你\tjx\t90000
+基\tjx\t60000
+计\tjxk\t55000
 您\tjxy\t50000
 丹\tmz\t90000
 奇\tmzk\t50000
+甲\tqpa\t60000
+乙\tqpb\t55000
 好\tvg\t90000
 ";
     let tiger_lm = "\
 U\t你\t-3.0\t-0.3
+U\t基\t-4.2\t-0.3
+U\t计\t-4.5\t-0.3
 U\t您\t-5.5\t-0.3
 U\t丹\t-4.0\t-0.3
 U\t奇\t-6.0\t-0.3
+U\t甲\t-4.2\t-0.3
+U\t乙\t-4.5\t-0.3
 U\t好\t-3.2\t-0.3
 B\t你\t好\t-1.5\t0.0
+B\t基\t好\t-2.0\t0.0
 ";
     let eng_t = Engine::from_parts(tiger_dict, "hello\t1000\n", tiger_lm).unwrap();
+    // (a) `基好 -> 您好` bypasses symmetry (基/您 are NOT a symmetry pair), exercising the dedicated
+    //     Tiger `jx + 您` defensive guard directly!
     let mut st = Session::new(DecodeConfig::default());
-    type_keys(&mut st, &eng_t, "jxyvg");
+    assert_eq!(type_keys(&mut st, &eng_t, "jxyvg").candidates[0].text, "您好");
     st.push_amend_correction(AmendCorrection {
         scheme: InputScheme::Tiger,
         bare_code: "jxvg".to_string(),
-        rejected_surface: "你好".to_string(),
+        rejected_surface: "基好".to_string(),
         preferred_surface: "您好".to_string(),
         span_range: 0..2,
         score_gap: Some(4.0),
@@ -750,11 +936,31 @@ B\t你\t好\t-1.5\t0.0
         left_cjk: None,
     });
     st.handle_key(&eng_t, KeyAction::Space);
-    assert_eq!(eng_t.user_store_summary().personal_entity_count, 0, "Tiger jx+您 must be strictly blocked");
+    assert_eq!(eng_t.user_store_summary().personal_entity_count, 0, "Tiger jx+您 must be strictly blocked even outside symmetry pairs");
 
-    // Explicit 2-code `dict_rank == 1` (`mz -> 丹`) cannot be overwritten by derived single char `奇` (`mzk`).
+    // Positive control for (a): `基好 -> 计好` on the exact same `jxvg` bare code succeeds!
+    let eng_t_pos = Engine::from_parts(tiger_dict, "hello\t1000\n", tiger_lm).unwrap();
+    let mut st_pos = Session::new(DecodeConfig::default());
+    assert_eq!(type_keys(&mut st_pos, &eng_t_pos, "jxkvg").candidates[0].text, "计好");
+    st_pos.push_amend_correction(AmendCorrection {
+        scheme: InputScheme::Tiger,
+        bare_code: "jxvg".to_string(),
+        rejected_surface: "基好".to_string(),
+        preferred_surface: "计好".to_string(),
+        span_range: 0..2,
+        score_gap: Some(4.0),
+        regime_tag: engine_regime_tag(&eng_t_pos, true),
+        aux_len: 1,
+        left_cjk: None,
+    });
+    st_pos.handle_key(&eng_t_pos, KeyAction::Space);
+    assert_eq!(eng_t_pos.user_store_summary().personal_entity_count, 1, "positive control 基好->计好 on jxvg must succeed");
+
+    // (b) M7 Embedded explicit-2code `dict_rank == 1` guard: `mz -> 丹` is explicit 2-code rank 1,
+    //     while `奇` is derived 3-code `mzk`. Amending `丹 -> 奇` inside `奇好` (`mzkvg`) MUST be
+    //     blocked BEFORE single-char expansion turns it into `mzvg -> 奇好`!
     let mut st2 = Session::new(DecodeConfig::default());
-    type_keys(&mut st2, &eng_t, "mzk");
+    assert_eq!(type_keys(&mut st2, &eng_t, "mzkvg").candidates[0].text, "奇好");
     st2.push_amend_correction(AmendCorrection {
         scheme: InputScheme::Tiger,
         bare_code: "mz".to_string(),
@@ -767,37 +973,34 @@ B\t你\t好\t-1.5\t0.0
         left_cjk: None,
     });
     st2.handle_key(&eng_t, KeyAction::Space);
-    assert_eq!(eng_t.user_store_summary().habit_count, 0, "Tiger explicit-2code rank-1 guard must block derived single-char overwrite");
+    assert_eq!(eng_t.user_store_summary().personal_entity_count, 0, "M7: embedded explicit-2code rank-1 guard must block mz 丹->奇 inside 奇好");
+    assert_eq!(eng_t.user_store_summary().habit_count, 0);
 
-    // 6. `LearningPrivacyMode::ReadOnly` & `Disabled` (and `enable_user_learning = false`) block ALL automatic writes.
+    // Positive control for (b): `qp` has NO explicit 2-code (`甲=qpa`, `乙=qpb` are both derived 3-code),
+    // so amending `甲 -> 乙` inside `乙好` (`qpbvg`) expands to `qpvg -> 乙好` and SUCCEEDS!
+    let mut st2_pos = Session::new(DecodeConfig::default());
+    assert_eq!(type_keys(&mut st2_pos, &eng_t, "qpbvg").candidates[0].text, "乙好");
+    st2_pos.push_amend_correction(AmendCorrection {
+        scheme: InputScheme::Tiger,
+        bare_code: "qp".to_string(),
+        rejected_surface: "甲".to_string(),
+        preferred_surface: "乙".to_string(),
+        span_range: 0..1,
+        score_gap: Some(3.0),
+        regime_tag: engine_regime_tag(&eng_t, false),
+        aux_len: 1,
+        left_cjk: None,
+    });
+    st2_pos.handle_key(&eng_t, KeyAction::Space);
+    assert_eq!(eng_t.user_store_summary().personal_entity_count, 1, "positive control: non-explicit-short qp 甲->乙 inside 乙好 must expand and succeed");
+
+    // 6. `LearningPrivacyMode::ReadOnly` & `Disabled` block ALL writes even with VALID `committed_spans`,
+    //    while `ReadWrite` with the exact same AmendCorrection & `committed_spans` succeeds (positive control).
     let eng_priv = synth_mohu_engine();
-    for mode in [LearningPrivacyMode::ReadOnly, LearningPrivacyMode::Disabled] {
-        let gate_ro = LearningWriteGate::for_engine(&eng_priv, InputScheme::MohuZrm, None, mode, 10_000);
-        assert!(!gate_ro.can_write());
-        let ro_ops = gate_ro.record_amend_correction(
-            &AmendCorrection {
-                scheme: InputScheme::MohuZrm,
-                bare_code: "qygfda".to_string(),
-                rejected_surface: "请跟打".to_string(),
-                preferred_surface: "晴跟打".to_string(),
-                span_range: 0..3,
-                score_gap: Some(4.0),
-                regime_tag: engine_regime_tag(&eng_priv, false),
-                aux_len: 1,
-                left_cjk: None,
-            },
-            &[],
-            1,
-        );
-        assert!(ro_ops.is_empty());
-    }
-    let nolearn_cfg = DecodeConfig {
-        enable_user_learning: false,
-        ..mohu_cfg()
-    };
-    let mut sp = Session::new(nolearn_cfg);
-    type_keys(&mut sp, &eng_priv, "qyogfda");
-    sp.push_amend_correction(AmendCorrection {
+    let mut s_spans = Session::new(mohu_cfg());
+    let valid_spans = type_keys(&mut s_spans, &eng_priv, "qyogfda").candidates[0].spans.clone();
+    assert_eq!(valid_spans.len(), 3, "expected 3 valid spans for 晴跟打");
+    let valid_amend = AmendCorrection {
         scheme: InputScheme::MohuZrm,
         bare_code: "qygfda".to_string(),
         rejected_surface: "请跟打".to_string(),
@@ -807,11 +1010,32 @@ B\t你\t好\t-1.5\t0.0
         regime_tag: engine_regime_tag(&eng_priv, false),
         aux_len: 1,
         left_cjk: None,
-    });
+    };
+    for mode in [LearningPrivacyMode::ReadOnly, LearningPrivacyMode::Disabled] {
+        let gate_ro = LearningWriteGate::for_engine(&eng_priv, InputScheme::MohuZrm, None, mode, 10_000);
+        assert!(!gate_ro.can_write());
+        let ro_ops = gate_ro.record_amend_correction(&valid_amend, &valid_spans, 1);
+        assert!(ro_ops.is_empty(), "{mode:?} must produce empty ops even with valid spans");
+        assert_eq!(eng_priv.user_store_summary().personal_entity_count, 0);
+    }
+    let nolearn_cfg = DecodeConfig {
+        enable_user_learning: false,
+        ..mohu_cfg()
+    };
+    let mut sp = Session::new(nolearn_cfg);
+    type_keys(&mut sp, &eng_priv, "qyogfda");
+    sp.push_amend_correction(valid_amend.clone());
     sp.handle_key(&eng_priv, KeyAction::Space);
     assert_eq!(eng_priv.user_store_summary().personal_entity_count, 0);
     assert!(!eng_priv.user_store().has_multichar_rejects());
     assert!(!eng_priv.user_store().has_any_draft_phrases());
+
+    // Positive control: `LearningPrivacyMode::ReadWrite` with the exact same `valid_amend` & `valid_spans` writes!
+    let gate_rw = LearningWriteGate::for_engine(&eng_priv, InputScheme::MohuZrm, None, LearningPrivacyMode::ReadWrite, 10_000);
+    assert!(gate_rw.can_write());
+    let rw_ops = gate_rw.record_amend_correction(&valid_amend, &valid_spans, 1);
+    assert!(!rw_ops.is_empty(), "ReadWrite positive control must produce non-empty CommitUndoOps");
+    assert_eq!(eng_priv.user_store_summary().personal_entity_count, 1);
 }
 
 /// P0-4: Partial-tail backspace retraction (deleting only the last 1..=3 chars of a committed sentence
@@ -849,9 +1073,16 @@ fn gate_p0_4_partial_tail_backspace_retype_captures_correction() {
 #[test]
 fn gate_prefix_reuse_parity_and_dual_scheme_zero_crosstalk() {
     let data_dir = repo_data_dir();
-    if !data_dir.join("core.tigerdict").is_file() || !data_dir.join("mohu_zrm.dict.yaml").is_file() {
-        return;
-    }
+    assert!(
+        data_dir.join("core.tigerdict").is_file(),
+        "required asset core.tigerdict missing in {}",
+        data_dir.display()
+    );
+    assert!(
+        data_dir.join("mohu_zrm.dict.yaml").is_file(),
+        "required asset mohu_zrm.dict.yaml missing in {}",
+        data_dir.display()
+    );
     let mut eng = Engine::load_from_dir_with_options(
         &data_dir,
         None,
@@ -863,18 +1094,63 @@ fn gate_prefix_reuse_parity_and_dual_scheme_zero_crosstalk() {
     .unwrap();
     eng.reopen_user_store(None).unwrap();
 
-    // Seed diverse learning state across BOTH schemes.
+    // Drive REAL MohuZrm gestures via `Session` to populate ALL learning tables under `mohu_zrm:`:
+    // personal_entities, negative_feedback, draft_phrases, code_habits, AND scheme-namespaced user_bigrams!
     let reg_m = encode_regime_tag(true, false, false, 0);
     let reg_t = encode_regime_tag(true, false, false, 0);
-    eng.user_store().record_personal_entity("mohu_zrm:qygfda", "晴跟打", Some(4.0));
-    eng.user_store().record_paired_correction_with_half_life_ticks("mohu_zrm:qygfda", "请跟打", "晴跟打", 10_000);
+    // 1) Contextual 2-char single-span selection in MohuZrm -> writes `mohu_zrm:` `code_habits` + `user_bigrams`!
+    let mut s_m_ctx = Session::new(mohu_cfg());
+    let snap_fw = type_keys(&mut s_m_ctx, &eng, "fzto");
+    assert_eq!(snap_fw.candidates[0].text, "费", "4-code fzto must yield 费");
+    s_m_ctx.handle_key(&eng, KeyAction::Space);
+    let snap_jj = type_keys(&mut s_m_ctx, &eng, "jn");
+    let jin_idx = snap_jj
+        .candidates
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, c)| c.text.chars().count() == 1)
+        .map(|(i, _)| i)
+        .expect("non-#1 single CJK char on Mohu jn");
+    let learned_second_char = snap_jj.candidates[jin_idx].text.chars().next().unwrap();
+    s_m_ctx.handle_key(&eng, KeyAction::SelectCandidate { index: jin_idx + 1 });
+    assert!(
+        eng.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(
+            InputScheme::MohuZrm,
+            '费',
+            learned_second_char,
+            10_000,
+        ) > 0.0,
+        "MohuZrm contextual gesture must populate MohuZrm user_bigram 费->{learned_second_char}"
+    );
+    assert_eq!(
+        eng.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(
+            InputScheme::Tiger,
+            '费',
+            learned_second_char,
+            10_000,
+        ),
+        0.0,
+        "B6: MohuZrm bigram must NOT bleed into Tiger bigram query"
+    );
+
+    // 2) Real MohuZrm retype + draft + Tiger entity/draft.
+    let mut s_m_ret = Session::new(mohu_cfg());
+    type_keys(&mut s_m_ret, &eng, "qygfda");
+    s_m_ret.handle_key(&eng, KeyAction::Space);
+    for _ in 0..3 {
+        s_m_ret.handle_key(&eng, KeyAction::Backspace);
+    }
+    type_keys(&mut s_m_ret, &eng, "qyogfda");
+    s_m_ret.handle_key(&eng, KeyAction::Space);
     eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("mohu_zrm:qidjwuyu", "奇蛋物语", Some(1.2), reg_m, 10_000);
     eng.user_store().record_personal_entity("mztcqnsw", "奇蛋物语", Some(4.2));
     eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("tczvqnsw", "弹词物语", Some(1.2), reg_t, 10_000);
+    assert!(eng.user_store_summary().habit_count > 0 && eng.user_store_summary().bigram_count > 0);
 
-    // 1. PrefixReuse bit-exact parity across both schemes (including standalone drafts, entities, and long sentences).
+    // 1. PrefixReuse bit-exact parity across both schemes (including standalone drafts, entities, habits, bigrams, and long sentences).
     let checks: &[(InputScheme, &[&str])] = &[
-        (InputScheme::MohuZrm, &["qygfda", "qidjwuyu", "wogeqygfdatvjmleqidjwuyu", "bmjimabc"]),
+        (InputScheme::MohuZrm, &["qygfda", "qidjwuyu", "fwjj", "wogeqygfdatvjmleqidjwuyu", "bmjimabc"]),
         (InputScheme::Tiger, &["mztcqnsw", "tczvqnsw", "tmjxmztcqnsw"]),
     ];
     for &(scheme, seqs) in checks {
@@ -912,8 +1188,8 @@ fn gate_prefix_reuse_parity_and_dual_scheme_zero_crosstalk() {
         }
     }
 
-    // 2. Dual-scheme zero cross-talk: heavy MohuZrm learning must not alter a single Tiger decode,
-    //    and clearing MohuZrm habits must leave Tiger personal entities 100% untouched.
+    // 2. Dual-scheme zero cross-talk: heavy MohuZrm learning (including real `费->{learned_second_char}`
+    //    bigram) must not alter Tiger candidate TEXT OR SCORES (`< 1e-9`)!
     let mut eng_clean_tiger = Engine::load_from_dir_with_options(
         &data_dir,
         None,
@@ -927,26 +1203,496 @@ fn gate_prefix_reuse_parity_and_dual_scheme_zero_crosstalk() {
     eng_clean_tiger.user_store().record_personal_entity("mztcqnsw", "奇蛋物语", Some(4.2));
     eng_clean_tiger.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("tczvqnsw", "弹词物语", Some(1.2), reg_t, 10_000);
 
+    // Encode `费{learned_second_char}` in Tiger so the exact MohuZrm bigram pair is evaluated by Tiger!
+    let tiger_bigram_word = format!("费{learned_second_char}");
+    let tiger_bigram_keys = eng.encode_sentence_hint_for_scheme(&tiger_bigram_word, false, InputScheme::Tiger);
+    assert!(!tiger_bigram_keys.is_empty());
+
     let tiger_cfg = DecodeConfig {
         input_scheme: InputScheme::Tiger,
         enable_user_learning: true,
         enable_fast_phrases: false,
         ..DecodeConfig::default()
     };
-    for &seq in &["mztcqnsw", "qygfda", "qidjwuyu", "bmjimabc"] {
+    let tiger_seqs = [
+        "mztcqnsw",
+        "qygfda",
+        "qidjwuyu",
+        "bmjimabc",
+        tiger_bigram_keys.as_str(),
+    ];
+    for &seq in &tiger_seqs {
         let mut s_mixed = Session::new(tiger_cfg.clone());
         let mut s_clean = Session::new(tiger_cfg.clone());
         let a = type_keys(&mut s_mixed, &eng, seq);
         let b = type_keys(&mut s_clean, &eng_clean_tiger, seq);
-        let ta: Vec<&str> = a.candidates.iter().map(|c| c.text.as_str()).collect();
-        let tb: Vec<&str> = b.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(ta, tb, "MohuZrm learning leaked into Tiger decoding for `{seq}`");
+        assert_eq!(a.candidates.len(), b.candidates.len(), "candidate count diverged on Tiger `{seq}`");
+        for (rank, (ca, cb)) in a.candidates.iter().zip(&b.candidates).enumerate() {
+            assert_eq!(ca.text, cb.text, "MohuZrm leaked into Tiger text at rank {} on `{seq}`", rank + 1);
+            assert!(
+                (ca.score - cb.score).abs() < 1e-9,
+                "B6: MohuZrm leaked into Tiger score at rank {} on `{seq}`: mixed={} clean={}",
+                rank + 1,
+                ca.score,
+                cb.score
+            );
+        }
     }
 
-    eng.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
+    // 3. `.tigersync` roundtrip preserves scheme isolation for bigrams/habits/entities!
+    let snap_sync = eng.export_sync_snapshot();
+    let mut eng_imported = Engine::load_from_dir_with_options(
+        &data_dir,
+        None,
+        tiger_core::ModelSelection::Disabled,
+        &[],
+        tiger_core::ModelSelection::Disabled,
+        &[],
+    )
+    .unwrap();
+    eng_imported.reopen_user_store(None).unwrap();
+    eng_imported.import_sync_snapshot(&snap_sync).unwrap();
+    assert!(
+        eng_imported.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(
+            InputScheme::MohuZrm,
+            '费',
+            learned_second_char,
+            10_000,
+        ) > 0.0
+    );
+    assert_eq!(
+        eng_imported.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(
+            InputScheme::Tiger,
+            '费',
+            learned_second_char,
+            10_000,
+        ),
+        0.0
+    );
+    // Tiger scores on imported engine match clean Tiger (modulo non-synced local Tiger draft `tczvqnsw`).
+    let mut s_imp_bg = Session::new(tiger_cfg.clone());
+    let mut s_cln_bg = Session::new(tiger_cfg.clone());
+    let a_bg = type_keys(&mut s_imp_bg, &eng_imported, &tiger_bigram_keys);
+    let b_bg = type_keys(&mut s_cln_bg, &eng_clean_tiger, &tiger_bigram_keys);
+    for (ca, cb) in a_bg.candidates.iter().zip(&b_bg.candidates) {
+        assert_eq!(ca.text, cb.text);
+        assert!((ca.score - cb.score).abs() < 1e-9, "sync import leaked MohuZrm bigram into Tiger score");
+    }
+
+    // 4. Clearing MohuZrm removes MohuZrm bigrams, habits, entities, drafts, and rejects while leaving Tiger untouched!
+    let cleared = eng.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
+    assert!(cleared >= 3, "MohuZrm clear should report removed records across tables, got {cleared}");
+    assert_eq!(eng.user_store_summary().bigram_count, 0, "MohuZrm bigrams must be cleared");
     assert_eq!(eng.user_store_summary().personal_entity_count, 1, "Tiger entity must survive MohuZrm clear");
     let mut s_tiger_after = Session::new(tiger_cfg);
     assert_eq!(type_keys(&mut s_tiger_after, &eng, "mztcqnsw").candidates[0].text, "奇蛋物语");
+}
+
+/// B7: Advancing logical `commit_tick` without mutating `store_revision` (e.g. via ordinary
+/// passive Top-1 Space commits on Session B) MUST invalidate exact & prefix caches on Session A
+/// so an expired draft disappears immediately and matches cold decode bit-for-bit.
+#[test]
+fn gate_b7_tick_advance_invalidates_exact_and_prefix_cache() {
+    let eng = synth_mohu_engine();
+    let reg = encode_regime_tag(true, false, false, 0);
+    eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks(
+        &format!("{MOHU_ZRM_CODE_PREFIX}qygfda"),
+        "晴跟打",
+        Some(1.2),
+        reg,
+        10_000,
+    );
+
+    // Session A decodes `qygfda` and caches the active draft in its exact/prefix caches.
+    let mut sa = Session::new(mohu_cfg());
+    let pre_active = type_keys(&mut sa, &eng, "qygfda");
+    assert!(
+        pre_active.candidates.iter().take(5).any(|c| c.text == "晴跟打"),
+        "active 1-hit draft must surface in Top-5 before TTL expiry"
+    );
+    let rev_before = eng.user_store().revision();
+
+    // Advance commit_tick past `DRAFT_TTL_TICKS` via passive commits (without changing `store_revision`!).
+    for _ in 0..=DRAFT_TTL_TICKS {
+        eng.user_store().advance_commit_tick();
+    }
+    assert_eq!(eng.user_store().revision(), rev_before, "pure tick advance keeps store_revision unchanged");
+    assert!(!eng.user_store().has_active_draft_phrase(&format!("{MOHU_ZRM_CODE_PREFIX}qygfda"), "晴跟打"));
+
+    // Session A re-evaluates via `PageNext`/`PagePrev` AND incremental typing; stale cached draft MUST be gone!
+    let refreshed = sa.handle_key(&eng, KeyAction::PagePrev);
+    let mut s_cold = Session::new(mohu_cfg());
+    let cold = s_cold.handle_sequence_fast(&eng, "qygfda");
+    assert_eq!(refreshed.candidates.len(), cold.candidates.len());
+    for (a, b) in refreshed.candidates.iter().zip(&cold.candidates) {
+        assert_eq!(a.text, b.text, "B7: stale cached draft survived tick expiry");
+        assert!((a.score - b.score).abs() < 1e-9);
+    }
+}
+
+/// B8: Per-step positive persistent preference is capped `<= 1.0` on ordinary `Zh` steps
+/// (preventing `+7.4` bursts on 2-char paths), and terminal cumulative positive preference
+/// is capped `<= 3.0` independently of negative rejection penalties.
+#[test]
+fn gate_b8_per_step_and_terminal_preference_cap() {
+    let eng = synth_mohu_engine();
+    for _ in 0..10 {
+        let _ = eng.user_store().record_commit_with_half_life_ticks(
+            &[
+                tiger_store::CommitSpanRecord {
+                    raw_code: format!("{MOHU_ZRM_CODE_PREFIX}jb"),
+                    prev_char: None,
+                    surface: "今".into(),
+                    beaten_top1_surface: Some("今".into()),
+                    is_active_override: true,
+                    is_modality_or_case_override: false,
+                    is_standalone_single_cjk: false,
+                    margin_jump_nats: Some(3.0),
+                },
+                tiger_store::CommitSpanRecord {
+                    raw_code: format!("{MOHU_ZRM_CODE_PREFIX}tm"),
+                    prev_char: Some('今'),
+                    surface: "天".into(),
+                    beaten_top1_surface: Some("天".into()),
+                    is_active_override: true,
+                    is_modality_or_case_override: false,
+                    is_standalone_single_cjk: false,
+                    margin_jump_nats: Some(3.0),
+                },
+            ],
+            "今天",
+            10_000,
+        );
+    }
+    let mut s2 = Session::new(mohu_cfg());
+    let snap2 = type_keys(&mut s2, &eng, "jbtm");
+    assert_eq!(snap2.candidates[0].text, "今天");
+    let (_, u2) = eng.session_step_telemetry(&s2).candidate_orthogonal_scores[0];
+    assert!(
+        u2 <= 2.0 + 1e-6,
+        "B8: 2-char path with heavy habits + bigram must be capped <= 1.0/step (<= 2.0 total), got {u2}"
+    );
+
+    // 4-char path (`今天请跟`) with heavy positive habits (+4.0 uncapped) AND negative rejection (-1.8 on `请跟`):
+    // positive ledger MUST still be capped at 3.0 even though net user_score is below 3.0!
+    let eng4 = synth_mohu_engine();
+    for _ in 0..10 {
+        let _ = eng4.user_store().record_commit_with_half_life_ticks(
+            &[
+                tiger_store::CommitSpanRecord { raw_code: format!("{MOHU_ZRM_CODE_PREFIX}jb"), prev_char: None, surface: "今".into(), beaten_top1_surface: Some("今".into()), is_active_override: true, is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: Some(3.0) },
+                tiger_store::CommitSpanRecord { raw_code: format!("{MOHU_ZRM_CODE_PREFIX}tm"), prev_char: Some('今'), surface: "天".into(), beaten_top1_surface: Some("天".into()), is_active_override: true, is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: Some(3.0) },
+                tiger_store::CommitSpanRecord { raw_code: format!("{MOHU_ZRM_CODE_PREFIX}qy"), prev_char: Some('天'), surface: "请".into(), beaten_top1_surface: Some("请".into()), is_active_override: true, is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: Some(3.0) },
+                tiger_store::CommitSpanRecord { raw_code: format!("{MOHU_ZRM_CODE_PREFIX}gf"), prev_char: Some('请'), surface: "跟".into(), beaten_top1_surface: Some("跟".into()), is_active_override: true, is_modality_or_case_override: false, is_standalone_single_cjk: false, margin_jump_nats: Some(3.0) },
+            ],
+            "今天请跟",
+            10_000,
+        );
+    }
+    eng4.user_store().record_paired_correction_with_half_life_ticks(
+        &format!("{MOHU_ZRM_CODE_PREFIX}qygf"),
+        "请跟",
+        "晴跟",
+        10_000,
+    );
+    let rej_pen = eng4.user_store().paired_rejection_penalty_only_with_half_life_ticks(
+        &format!("{MOHU_ZRM_CODE_PREFIX}qygf"),
+        "请跟",
+        10_000,
+    );
+    assert!(rej_pen < -0.5);
+    let mut s4 = Session::new(mohu_cfg());
+    let snap4 = type_keys(&mut s4, &eng4, "jbtmqygf");
+    let pos4 = snap4.candidates.iter().position(|c| c.text == "今天请跟").expect("今天请跟");
+    let (_, u4) = eng4.session_step_telemetry(&s4).candidate_orthogonal_scores[pos4];
+    let expected_max_u4 = 3.0 + rej_pen.max(-1.8) + 1e-6;
+    assert!(
+        u4 <= expected_max_u4,
+        "B8: terminal positive cap (<= 3.0) must apply independently of negative rejection {rej_pen}: u4={u4}, max={expected_max_u4}"
+    );
+}
+
+/// B9 + M3 + M4 + M5:
+/// - A 1-hit draft trailing `#1` by `< 1.2` nats CANNOT overtake `#1` and CANNOT passively promote on Space;
+/// - Explicit selection of a 1-hit draft under `traditional_output = true` promotes it AND stores
+///   the canonical SIMPLIFIED rejected surface (`物语`, not `物語`);
+/// - An unrelated active draft never distorts `margin_jump_nats` on normal selections (M4).
+#[test]
+fn gate_b9_m3_m4_m5_draft_non_hijack_no_passive_promote_and_trad_key() {
+    // Close-margin synthetic dict where `丹霞物语` beats `奇蛋物语` by only ~0.4 nats (< 1.2!).
+    let close_dict = "\
+丹\tmz\t90000
+奇\tmzk\t85000
+霞\ttc\t90000
+蛋\ttcc\t85000
+物\tqn\t90000
+语\tsw\t90000
+甲\taa\t90000
+乙\taa\t80000
+丙\tbb\t90000
+丁\tbb\t80000
+";
+    let close_lm = "\
+U\t丹\t-4.0\t-0.3
+U\t奇\t-4.2\t-0.3
+U\t霞\t-4.0\t-0.3
+U\t蛋\t-4.2\t-0.3
+U\t物\t-4.0\t-0.3
+U\t语\t-4.0\t-0.3
+U\t甲\t-4.0\t-0.3
+U\t乙\t-4.3\t-0.3
+U\t丙\t-4.0\t-0.3
+U\t丁\t-4.3\t-0.3
+B\t丹\t霞\t-1.8\t0.0
+B\t奇\t蛋\t-2.0\t0.0
+B\t霞\t物\t-2.0\t0.0
+B\t蛋\t物\t-2.0\t0.0
+B\t物\t语\t-1.5\t0.0
+B\t甲\t丙\t-1.8\t0.0
+B\t乙\t丁\t-2.0\t0.0
+";
+    let eng = Engine::from_parts(close_dict, "hello\t1000\n", close_lm).unwrap();
+
+    // Baseline check: `丹霞物语` wins narrowly over `奇蛋物语` (< 1.0 nat gap).
+    let mut s_base = Session::new(DecodeConfig::default());
+    let base_snap = type_keys(&mut s_base, &eng, "mztcqnsw");
+    assert_eq!(base_snap.candidates[0].text, "丹霞物语");
+
+    // Stage 1-hit draft `奇蛋物语` on `mztcqnsw`.
+    let reg = encode_regime_tag(true, false, false, 0);
+    eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("mztcqnsw", "奇蛋物语", Some(1.2), reg, 10_000);
+    assert!(eng.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+    // B9+M3: On bare `mztcqnsw`, `#1` MUST remain `丹霞物语` (1-hit draft strictly `< #1` in Top-5)!
+    let mut s_chk = Session::new(DecodeConfig::default());
+    let snap_chk = type_keys(&mut s_chk, &eng, "mztcqnsw");
+    assert_eq!(snap_chk.candidates[0].text, "丹霞物语", "B9: 1-hit draft must NEVER hijack narrow #1 winner");
+    let d_pos = snap_chk.candidates.iter().take(5).position(|c| c.text == "奇蛋物语").expect("draft surfaced in Top-5");
+    assert!(d_pos >= 1 && snap_chk.candidates[d_pos].score < snap_chk.candidates[0].score);
+
+    // B9: Passive Top-1 Space on `mztcqnsw` (or even typing an unrelated sentence containing `奇蛋物语` as passive #1?
+    // Even if `奇蛋物语` WERE committed passively on bare 2-code without explicit selection, it must not promote):
+    let mut s_pass = Session::new(DecodeConfig::default());
+    type_keys(&mut s_pass, &eng, "mztcqnsw");
+    s_pass.handle_key(&eng, KeyAction::Space); // commits #1 丹霞物语
+    assert_eq!(eng.user_store_summary().personal_entity_count, 0, "passive Space must not promote draft");
+
+    // M5: Under `traditional_output = true`, explicitly selecting the surfaced 1-hit draft promotes it
+    //     and records canonical SIMPLIFIED rejected surface `丹霞物语` (NOT `丹霞物語`)!
+    let trad_cfg = DecodeConfig {
+        traditional_output: true,
+        ..DecodeConfig::default()
+    };
+    let mut s_trad = Session::new(trad_cfg);
+    let snap_trad = type_keys(&mut s_trad, &eng, "mztcqnsw");
+    let trad_draft_idx = snap_trad
+        .candidates
+        .iter()
+        .position(|c| c.text.contains('奇') && c.text.contains('蛋'))
+        .expect("trad draft surfaced");
+    assert!(trad_draft_idx >= 1);
+    s_trad.handle_key(&eng, KeyAction::SelectCandidate { index: trad_draft_idx + 1 });
+    assert_eq!(eng.user_store_summary().personal_entity_count, 1, "explicit selection promotes draft");
+    assert!(
+        eng.user_store().paired_rejection_penalty_only_with_half_life_ticks("mztcqnsw", "丹霞物语", 10_000) < 0.0,
+        "M5: rejected surface on traditional_output promotion must be canonical simplified `丹霞物语`"
+    );
+    assert_eq!(
+        eng.user_store().paired_rejection_penalty_only_with_half_life_ticks("mztcqnsw", "丹霞物語", 10_000),
+        0.0,
+        "M5: traditional form `丹霞物語` must NOT be stored as rejection key"
+    );
+
+    // M4: An unrelated active draft in the store must NOT distort `margin_jump_nats` on normal `aabb` selection!
+    let eng_m4_a = Engine::from_parts(close_dict, "hello\t1000\n", close_lm).unwrap();
+    let eng_m4_b = Engine::from_parts(close_dict, "hello\t1000\n", close_lm).unwrap();
+    eng_m4_b.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("mztcqnsw", "奇蛋物语", Some(1.2), reg, 10_000);
+    for e in [&eng_m4_a, &eng_m4_b] {
+        let mut s = Session::new(DecodeConfig::default());
+        let sn = type_keys(&mut s, e, "aabb");
+        let idx = sn.candidates.iter().position(|c| c.text == "乙丁").expect("乙丁");
+        s.handle_key(e, KeyAction::SelectCandidate { index: idx + 1 });
+    }
+    let wa = eng_m4_a.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("aabb", 10_000)[0].weight;
+    let wb = eng_m4_b.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("aabb", 10_000)[0].weight;
+    assert!(
+        (wa - wb).abs() < 1e-6,
+        "M4: unrelated active draft must NOT distort margin_jump_nats: without_draft={wa}, with_draft={wb}"
+    );
+}
+
+/// M6: Bare 2-code rejection (`qygfda -> 请跟打`) MUST NOT leak into explicit longer codes (`qyycgfda`).
+#[test]
+fn gate_m6_exact_rejection_key_does_not_leak_to_longer_code() {
+    let eng = synth_mohu_engine();
+    let mut s_nl = Session::new(DecodeConfig {
+        enable_user_learning: false,
+        ..mohu_cfg()
+    });
+    let base_score = type_keys(&mut s_nl, &eng, "qyycgfda")
+        .candidates.iter().find(|c| c.text == "请跟打").expect("请跟打 on qyycgfda").score;
+
+    eng.user_store().record_paired_correction_with_half_life_ticks(
+        &format!("{MOHU_ZRM_CODE_PREFIX}qygfda"),
+        "请跟打",
+        "晴跟打",
+        10_000,
+    );
+
+    let mut s_bare = Session::new(mohu_cfg());
+    let bare_after = type_keys(&mut s_bare, &eng, "qygfda")
+        .candidates.iter().find(|c| c.text == "请跟打").expect("请跟打 on bare qygfda").score;
+    let mut s_bare_nl = Session::new(DecodeConfig { enable_user_learning: false, ..mohu_cfg() });
+    let bare_before = type_keys(&mut s_bare_nl, &eng, "qygfda")
+        .candidates.iter().find(|c| c.text == "请跟打").expect("请跟打 bare nl").score;
+    assert!(bare_after < bare_before - 0.5, "bare 2-code qygfda must receive exact rejection");
+
+    let mut s_long = Session::new(mohu_cfg());
+    let long_after = type_keys(&mut s_long, &eng, "qyycgfda")
+        .candidates.iter().find(|c| c.text == "请跟打").expect("请跟打 on explicit qyycgfda").score;
+    assert!(
+        (long_after - base_score).abs() < 1e-9,
+        "M6: bare qygfda rejection must NOT leak into explicit 4-code qyycgfda: before={base_score}, after={long_after}"
+    );
+}
+
+/// B10 + B11 + B13 + M8:
+/// - B10: Deleting preedit to empty invalidates queued `AmendCorrection` so unrelated compositions never apply it;
+/// - B11: 3-way dedup aligns to expanded range `qygfda` (never writes malformed bare single-char `qy` rejection for `请跟打`);
+/// - B13: Retype + non-#1 selection of a 3rd candidate C increments C's confirmation count ONLY ONCE while recording both rejections;
+/// - M8: Single-span CustomPhrase selection records bidirectional `paired_correction_delta` and rolls back on Backspace.
+#[test]
+fn gate_b10_b11_b13_m8_amend_lifecycle_dedup_and_custom_phrase_pair() {
+    // B10: Stale queued AmendCorrection is cleared when preedit is deleted to empty.
+    let eng_b10 = synth_mohu_engine();
+    let mut s10 = Session::new(mohu_cfg());
+    type_keys(&mut s10, &eng_b10, "qyogfda");
+    s10.push_amend_correction(AmendCorrection {
+        scheme: InputScheme::MohuZrm,
+        bare_code: "qygfda".to_string(),
+        rejected_surface: "请跟打".to_string(),
+        preferred_surface: "晴跟打".to_string(),
+        span_range: 0..3,
+        score_gap: Some(3.5),
+        regime_tag: engine_regime_tag(&eng_b10, false),
+        aux_len: 1,
+        left_cjk: None,
+    });
+    for _ in 0..7 {
+        s10.handle_key(&eng_b10, KeyAction::Backspace);
+    }
+    assert!(s10.pending_amends().is_empty(), "B10: clearing preedit via Backspace must drop stale pending amends");
+    type_keys(&mut s10, &eng_b10, "bmjida");
+    s10.handle_key(&eng_b10, KeyAction::Space);
+    assert_eq!(eng_b10.user_store_summary().personal_entity_count, 0, "B10: unrelated commit must not consume stale amend");
+
+    // B11: Single-char amend (`青 -> 晴` at 0..1) inside retyped `晴跟打` after deleting `请跟打`
+    //      MUST align 3-way rejection to expanded key `mohu_zrm:qygfda` (`请跟打`), NOT `mohu_zrm:qy`!
+    let eng_b11 = synth_mohu_engine();
+    let mut s11 = Session::new(mohu_cfg());
+    type_keys(&mut s11, &eng_b11, "qygfda");
+    s11.handle_key(&eng_b11, KeyAction::Space); // commits 请跟打
+    for _ in 0..3 {
+        s11.handle_key(&eng_b11, KeyAction::Backspace);
+    }
+    type_keys(&mut s11, &eng_b11, "qyogfda");
+    s11.push_amend_correction(AmendCorrection {
+        scheme: InputScheme::MohuZrm,
+        bare_code: "qy".to_string(),
+        rejected_surface: "青".to_string(),
+        preferred_surface: "晴".to_string(),
+        span_range: 0..1,
+        score_gap: Some(3.0),
+        regime_tag: engine_regime_tag(&eng_b11, false),
+        aux_len: 1,
+        left_cjk: None,
+    });
+    s11.handle_key(&eng_b11, KeyAction::Space);
+    let k_exp = format!("{MOHU_ZRM_CODE_PREFIX}qygfda");
+    let k_bad = format!("{MOHU_ZRM_CODE_PREFIX}qy");
+    assert!(
+        eng_b11.user_store().paired_rejection_penalty_only_with_half_life_ticks(&k_exp, "请跟打", 10_000) < 0.0,
+        "B11: expanded key qygfda must record rejection for old committed 请跟打"
+    );
+    assert!(
+        eng_b11.user_store().paired_rejection_penalty_only_with_half_life_ticks(&k_exp, "青跟打", 10_000) < 0.0,
+        "B11: expanded key qygfda must record rejection for expanded 青跟打"
+    );
+    assert_eq!(
+        eng_b11.user_store().paired_rejection_penalty_only_with_half_life_ticks(&k_bad, "请跟打", 10_000),
+        0.0,
+        "B11: malformed single-char key qy must NOT receive 3-char rejection 请跟打"
+    );
+
+    // B13: Single gesture with BOTH `PendingRetype` (A=`马标`) AND non-#1 selection (B=`码表` -> C=`马表`)
+    //      must reinforce C's personal entity ONLY ONCE while recording both distinct rejections!
+    let eng_b13 = synth_mohu_engine();
+    let mut s13 = Session::new(mohu_cfg());
+    let sn_first = type_keys(&mut s13, &eng_b13, "mabc");
+    let a_idx = sn_first.candidates.iter().position(|c| c.text == "马标").expect("马标");
+    s13.handle_key(&eng_b13, KeyAction::SelectCandidate { index: a_idx + 1 }); // commits A = 马标
+    for _ in 0..2 {
+        s13.handle_key(&eng_b13, KeyAction::Backspace); // deletes A (reverts A's learning, arms PendingRetype(A=马标))
+    }
+    let sn_second = type_keys(&mut s13, &eng_b13, "mabc");
+    assert_eq!(sn_second.candidates[0].text, "码表", "top1 B must be 码表");
+    let c_idx = sn_second.candidates.iter().position(|c| c.text == "马表").expect("3rd candidate C = 马表");
+    assert!(c_idx >= 1);
+    s13.handle_key(&eng_b13, KeyAction::SelectCandidate { index: c_idx + 1 }); // selects C = 马表
+    let k_mb = format!("{MOHU_ZRM_CODE_PREFIX}mabc");
+    let ents = eng_b13.user_store().lookup_personal_and_draft_entities_with_half_life_ticks(&k_mb, 10_000);
+    let c_ent = ents.iter().find(|e| e.surface == "马表").expect("C = 马表 recorded");
+    assert_eq!(c_ent.confirmations, 1, "B13: single gesture must increment C confirmations exactly ONCE, got {}", c_ent.confirmations);
+    assert!(
+        eng_b13.user_store().paired_rejection_penalty_only_with_half_life_ticks(&k_mb, "码表", 10_000) < 0.0,
+        "B13: rejection for #1 B (码表) must be recorded"
+    );
+    assert!(
+        eng_b13.user_store().paired_rejection_penalty_only_with_half_life_ticks(&k_mb, "马标", 10_000) < 0.0,
+        "B13: rejection for retracted A (马标) must be recorded"
+    );
+
+    // M8: Single-span CustomPhrase selection records bidirectional `paired_correction_delta` + Backspace undo!
+    let eng_m8 = synth_mohu_engine();
+    eng_m8
+        .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+            id: None,
+            code: format!("{MOHU_ZRM_CODE_PREFIX}wf"),
+            content: "工具箱".into(),
+            comment: String::new(),
+            sort_order: 1,
+            enabled: true,
+            input_scheme: None,
+        })
+        .unwrap();
+    eng_m8
+        .upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+            id: None,
+            code: format!("{MOHU_ZRM_CODE_PREFIX}wf"),
+            content: "代码库".into(),
+            comment: String::new(),
+            sort_order: 2,
+            enabled: true,
+            input_scheme: None,
+        })
+        .unwrap();
+    let mut s_m8 = Session::new(mohu_cfg());
+    let sn_wf = type_keys(&mut s_m8, &eng_m8, "wf");
+    assert_eq!(sn_wf.candidates[0].text, "工具箱");
+    let dmk_idx = sn_wf.candidates.iter().position(|c| c.text == "代码库").expect("代码库");
+    s_m8.handle_key(&eng_m8, KeyAction::SelectCandidate { index: dmk_idx + 1 });
+    let k_wf = format!("{MOHU_ZRM_CODE_PREFIX}wf");
+    let p_pref = eng_m8.user_store().paired_correction_delta_with_half_life_ticks(&k_wf, "代码库", 10_000);
+    let p_rej = eng_m8.user_store().paired_correction_delta_with_half_life_ticks(&k_wf, "工具箱", 10_000);
+    assert!(p_pref > 0.0, "M8: single-span CustomPhrase preferred pair must be positive, got {p_pref}");
+    assert!(p_rej < 0.0, "M8: single-span CustomPhrase rejected pair must be negative, got {p_rej}");
+    for _ in 0..3 {
+        s_m8.handle_key(&eng_m8, KeyAction::Backspace);
+    }
+    assert_eq!(
+        eng_m8.user_store().paired_correction_delta_with_half_life_ticks(&k_wf, "代码库", 10_000),
+        0.0,
+        "M8: Backspace must roll back CustomPhrase paired correction"
+    );
 }
 
 #[test]

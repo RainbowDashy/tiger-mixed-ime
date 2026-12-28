@@ -29,17 +29,17 @@
 
 ---
 
-## 2. 现有实现审计：4 个已核实的结构性盲区与 1 处同步缺口
+## 2. 历史基线审计（`f0d524f`）：4 个结构性盲区与 1 处同步缺口
 
-在推进任何新学习触发入口前，源码审计已确认当前管线存在以下必须优先修复的结构性漏洞（P0 地基）：
+> **基线锚定与 Wave 1 进展说明**：下表记录的是 **Wave 1（P0）落地前基线提交 `f0d524f`** 的源码审计结果与行号证据（当前主干代码行号已随重构移动）。截至 Wave 1 完成：**B1、B2、B3、B5 已全量修复并纳入 CI 回归红线**；**B4** 中三账分离封顶（单步 `<= 1.0` / 整句累计 `<= 3.0` + 终态双扣）与回退候选真实分数留存已在 Wave 1 落地，其余 Stage-2 神经续段保护与免延迟税门控按路线图在 **P1-4** 落地。
 
-| # | 漏洞 | 源码证据 | 真实后果 |
-| :---: | :--- | :--- | :--- |
-| **B1** | **纯 CJK 多字 `paired_correction`（`negative_feedback`）是“死写”** | 写端：[session.rs](../crates/tiger-core/src/session.rs#L1867) 写入多字分歧片段（如 `("mohu_zrm:qygfda", "请跟打", "晴跟打")`）；读端：全仓唯一调用点在 `DecodeEnv::habit_delta`（[decoder.rs](../crates/tiger-core/src/decoder.rs#L527-L536)），仅服务单字/EN/`CustomPhrase`；同时 `apply_paired_correction`（[tiger-store/src/lib.rs](../crates/tiger-store/src/lib.rs#L946-L949)）显式拒绝单字对单字。 | 当前 `negative_feedback` **仅对英文/自定义短语生效**。所有纯中文 2–6 字成对负反馈写入 SQLite、走 CRDT 同步、也做了退格回滚，但**解码器从未读取过**。 |
-| **B2** | **多字选重“三重叠加”击穿封顶（单字 `+6.0` / 双字理论叠加最高 `19.9+ nats`）** | 选重一个 2 字全不同词（如 `mabc` 选 `马标` 压过 `码表`）时，[session.rs](../crates/tiger-core/src/session.rs#L1849-L1888) 同时写入 `ctx_habits`（单字封顶 `+6.0`，双字可达 `+12.0`）、`user_bigrams`（`+1.4`）与 `personal_entities`（`+6.5`）；解码期 `eval_phrase_steps`（[decoder.rs](../crates/tiger-core/src/decoder.rs#L4412-L4480)）先逐字叠加前两者，再叠加 `entity_user_boost` + `internal_oov_rescue`（`+5.5/字`）+ `oov_exemption`（`+4.5/字`）。 | 即使压低 `personal_entities` 内部边封顶，普通 `Zh+Zh` 路径仍带着 `ctx_habits + user_bigrams` 后门，直接劫持长句（如 `编辑码表 → 编辑马标`）。 |
-| **B3** | **`draft_phrases` 纯内存易失 + 墙钟过期/淘汰 + 解码期等同永久实体** | [store.rs](../crates/tiger-store/src/store.rs#L471-L478) 无 `draft_phrases` 表；[tiger-store/src/lib.rs](../crates/tiger-store/src/lib.rs#L28) 使用 `DEFAULT_DRAFT_TTL_SECS = 86_400` 墙钟过期且 `prune_draft_phrases`（[tiger-store/src/lib.rs](../crates/tiger-store/src/lib.rs#L733)）按墙钟 `updated_at` 淘汰；[decoder.rs](../crates/tiger-core/src/decoder.rs#L3114-L3133) 查询结果无 `is_draft` 标记，直接赋 `is_personal_entity: true`，令 `strength = (1.80/1.80) == 1.0`。 | 进程重启即丢草稿；违背 `commit_tick` 约束；**仅命中 1 次的未确认草稿即获得 100% 满额 `internal_oov_rescue` + `oov_exemption`**，彻底击穿“2 次确认才生效”的护栏。 |
-| **B4** | **Stage-2 神经重排与 `user_score` 存在 4 处耦合盲区** | [decoder.rs](../crates/tiger-core/src/decoder.rs#L5242-L5415) 与 [decoder.rs](../crates/tiger-core/src/decoder.rs#L2085-L2136)：(1) 已学 `#1` 静态分偏低导致 `s1_model_gap < 0`，每次强制触发 Stage-2 交延迟税；(2) `top0_isolated_2char_w` 裁剪 `#2` 的带 `user_score` 实体；(3) 缺整句已知词/习惯偏好累计封顶；(4) `mohu_pass1_fallbacks` 的线性插值假分污染选重 `margin_jump_nats`。 | 带来无谓神经延迟、2 字个人实体被门控误杀、多段已知词叠加压死 `TGRNN03-20L`、以及回退候选学习幅度失真。 |
-| **B5** | **`.tigersync` 单条遗忘与单方案清空缺少删除墓碑** | [tiger-store/src/lib.rs](../crates/tiger-store/src/lib.rs#L1110) 仅有全库级墙钟 `cleared_before_epoch`，而 `forget_habit_for_scheme`（[store.rs](../crates/tiger-store/src/store.rs#L288)）与 `clear_habits_for_scheme`（[store.rs](../crates/tiger-store/src/store.rs#L351)）均无墓碑记录。 | 跨设备同步导入时，本机已显式遗忘的单条词条或已清空的单方案习惯会被旧快照重新复活，且墙钟 `cleared_before_epoch` 易受跨设备时钟偏移影响。 |
+| # | 漏洞（基线 `f0d524f`） | 基线源码证据（`@ f0d524f`） | 真实后果 | Wave 1 状态 |
+| :---: | :--- | :--- | :--- | :---: |
+| **B1** | **纯 CJK 多字 `paired_correction`（`negative_feedback`）是“死写”** | 写端：`crates/tiger-core/src/session.rs:1867`（`@ f0d524f`）写入多字分歧片段（如 `("mohu_zrm:qygfda", "请跟打", "晴跟打")`）；读端：全仓唯一调用点在 `DecodeEnv::habit_delta`（`decoder.rs:527-536` `@ f0d524f`），仅服务单字/EN/`CustomPhrase`；同时 `apply_paired_correction`（`tiger-store/src/lib.rs:946-949` `@ f0d524f`）显式拒绝单字对单字。 | 原实现中 `negative_feedback` 仅对英文/自定义短语生效；所有纯中文 2–6 字成对负反馈写入 SQLite 但解码器从未读取。 | **已修复（P0-1）** |
+| **B2** | **多字选重“三重叠加”击穿封顶（单字 `+6.0` / 双字理论叠加最高 `19.9+ nats`）** | 选重一个 2 字全不同词（如 `mabc` 选 `马标` 压过 `码表`）时，`session.rs:1849-1888`（`@ f0d524f`）同时写入 `ctx_habits`（单字封顶 `+6.0`）、`user_bigrams`（`+1.4`）与 `personal_entities`（`+6.5`）；解码期 `eval_phrase_steps`（`decoder.rs:4412-4480` `@ f0d524f`）逐字叠加前两者，再叠加实体加分与 OOV 救援。 | 即使压低 `personal_entities` 内部边封顶，普通 `Zh+Zh` 路径仍带着 `ctx_habits + user_bigrams` 后门，直接劫持长句（如 `编辑码表 → 编辑马标`）。 | **已修复（P0-1）** |
+| **B3** | **`draft_phrases` 纯内存易失 + 墙钟过期/淘汰 + 解码期等同永久实体** | `tiger-store/src/store.rs:471-478`（`@ f0d524f`）无 `draft_phrases` 表；`tiger-store/src/lib.rs:28,733`（`@ f0d524f`）使用 `DEFAULT_DRAFT_TTL_SECS = 86_400` 墙钟过期与 `updated_at` 淘汰；`decoder.rs:3114-3133`（`@ f0d524f`）查询结果无 `is_draft` 标记，令 1 次草稿即享满额 OOV 救援。 | 进程重启即丢草稿；违背 `commit_tick` 约束；仅命中 1 次的未确认草稿直接竞争 `#1` 并可能被动晋升。 | **已修复（P0-3）** |
+| **B4** | **Stage-2 神经重排与 `user_score` 存在 4 处耦合盲区** | `decoder.rs:5242-5415` 与 `decoder.rs:2085-2136`（`@ f0d524f`）：(1) 已学 `#1` 静态分偏低导致 `s1_model_gap < 0` 强制触发 Stage-2；(2) `top0_isolated_2char_w` 裁剪 `#2` 的带 `user_score` 实体；(3) 缺整句已知词/习惯偏好累计封顶；(4) 回退候选线性插值假分污染选重 `margin_jump_nats`。 | 带来无谓神经延迟、2 字个人实体被门控误杀、多段已知词叠加压死 `TGRNN03-20L`、以及回退候选学习幅度失真。 | **(3)(4) 已修（P0-2）；(1)(2) 待 P1-4** |
+| **B5** | **`.tigersync` 单条遗忘与单方案清空缺少删除墓碑** | `tiger-store/src/lib.rs:1110`（`@ f0d524f`）仅有全库级墙钟 `cleared_before_epoch`，而 `forget_habit_for_scheme` / `clear_habits_for_scheme`（`store.rs:288,351` `@ f0d524f`）均无因果墓碑。 | 跨设备同步导入时，本机已显式遗忘的单条词条或已清空的单方案习惯会被旧快照重新复活，且墙钟 `cleared_before_epoch` 易受跨设备时钟偏移影响。 | **已修复（P0-4）** |
 
 ---
 

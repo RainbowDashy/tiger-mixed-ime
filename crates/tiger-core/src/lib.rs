@@ -488,6 +488,9 @@ impl Engine {
             self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
         }
     }
+    pub fn active_neural_fusion_params(&self, is_2code_cruise: bool) -> Option<neural::NeuralFusionParams> {
+        self.lm.neural.as_ref().map(|nn| nn.active_fusion_params(self.lm.has_fivegram(), is_2code_cruise))
+    }
     pub fn list_packs(&self) -> Vec<PackInfo> { self.packs.list_packs() }
     pub fn enabled_packs(&self) -> Vec<String> { self.packs.enabled_packs() }
     pub fn set_enabled_packs(&self, pack_ids: &[String]) -> Vec<PackInfo> { self.packs.set_enabled_packs(pack_ids, &self.dict) }
@@ -499,7 +502,7 @@ impl Engine {
     /// Flush the current `UserStore` and reopen from `user_dir` (or a fresh in-memory store if `None`),
     /// bumping `engine_revision` so all session decode caches invalidate cleanly without reloading LMs.
     pub fn reopen_user_store(&mut self, user_dir: Option<&Path>) -> Result<(), String> {
-        self.store.flush();
+        self.store.flush_checked()?;
         let store = match user_dir {
             Some(dir) => {
                 let _ = fs::create_dir_all(dir);
@@ -990,7 +993,7 @@ mod tests {
         session.handle_key(&engine, KeyAction::SelectCandidate { index: idx2 + 1 });
         assert_eq!(engine.user_store_summary().commit_tick, 1);
         assert_eq!(type_str(&mut Session::new(cfg.clone()), &engine, "aabb").candidates[0].text, "开销");
-        assert!(engine.forget_user_habit("bb").unwrap() >= 1);
+        assert!(engine.forget_user_habit("开销").unwrap() >= 1);
         assert_eq!(type_str(&mut Session::new(cfg), &engine, "aabb").candidates[0].text, "开锁");
     }
 
@@ -2689,7 +2692,7 @@ U\t蛋\t-7.5\t-0.3
         fs::write(tmp_data.0.join("en_lexicon.tsv"), "rust\trust\t-5.0\t1\n").unwrap();
         fs::write(
             tmp_data.0.join("zh_lm.tsv"),
-            "U\t甲\t-4.0\nU\t乙\t-4.8\nU\t丙\t-4.0\nU\t丁\t-4.8\nU\t戊\t-5.0\nB\t甲丙\t-1.8\nB\t乙丁\t-2.4\n",
+            "U\t甲\t-4.0\nU\t乙\t-4.8\nU\t丙\t-4.0\nU\t丁\t-4.8\nU\t戊\t-5.0\nB\t甲丙\t-1.8\nB\t甲丁\t-2.2\nB\t乙丁\t-2.4\n",
         ).unwrap();
 
         let engine = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();

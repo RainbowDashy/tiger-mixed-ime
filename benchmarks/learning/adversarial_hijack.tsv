@@ -1,8 +1,8 @@
 # tiger-mixed-ime High-Conflict Adversarial Hijack Holdout (adversarial_hijack.tsv)
 # Columns: category\tsentence
 # Policy: Hard zero-hijack gate (n10 == 0 against NOLEARN) after running dev_stream.tsv.
-# Zero overlap with benchmarks/external/chime_holdout.tsv and wanxiang_suite.tsv.
-adversarial_mabiao	编辑码表非常方便
+# Zero overlap with benchmarks/learning/dev_stream.tsv, chime_holdout.tsv, and wanxiang_suite.tsv.
+adversarial_mabiao	更新码表内容之后要记得保存
 adversarial_mabiao	导入新的码表文件后需要重新加载
 adversarial_mabiao	这套码表方案兼顾重码率和手感
 adversarial_mabiao	请检查一下词库码表里的生僻字
