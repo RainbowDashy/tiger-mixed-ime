@@ -187,7 +187,7 @@ fn run_lattice_decode(
         live_entities,
         cancel_token,
         fast_preedit,
-        fast_phrases: Some(&engine.fast_phrases),
+        fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())),
         compound2_override,
     };
     decode_lattice_with_extras(
@@ -216,7 +216,7 @@ fn run_lattice_decode_paged(
         live_entities,
         cancel_token,
         fast_preedit,
-        fast_phrases: Some(&engine.fast_phrases),
+        fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())),
         compound2_override,
     };
     decode_lattice_with_extras_paged(
@@ -932,7 +932,7 @@ impl Session {
         }
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
         if let Some(decoded) = self.refined_exact_cache.as_mut().and_then(|c| {
             c.take_exact_full(
                 segments, &self.committed_history, &self.frozen_prefix, &self.config,
@@ -1014,7 +1014,7 @@ impl Session {
     ) -> Option<DecodeOutput> {
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1034,7 +1034,7 @@ impl Session {
     ) -> Option<(usize, usize, DecodeOutput)> {
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()

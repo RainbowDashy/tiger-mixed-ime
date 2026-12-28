@@ -23,6 +23,19 @@ DEFAULT_LEXICON = RIME_DIR / "mohu" / "data" / "zrm" / "mohu_zrm.lexicon.txt"
 DEFAULT_WORDS_YAML = RIME_DIR / "mohu_zrm.words.dict.yaml"
 DEFAULT_OUTPUT = Path("data/mohu_zrm.dict.yaml")
 
+# Archaic / chess-only secondary readings whose upstream Rime lexicon frequency is
+# artificially inflated (e.g. 车=ju/jv at 60,000 = 4.48% of 车=ie, 9x-45x higher than
+# everyday Mandarin secondary readings like 会=ky/便=pm/了=lc, and Traditional 車=ju/jv at
+# 651 vs 774). Demoting them to weight=0 unconditionally marks their bare 2-key Primary2
+# prefix `cruise_only_prefix = true` (even for Traditional 車 with char_max_w < 1000) while
+# keeping 3/4-key `juy`/`juyc`/`jvy`/`jvyc` directly reachable.
+RARE_SECONDARY_WEIGHT_OVERRIDES: dict[tuple[str, str], int] = {
+    ("车", "ju"): 0,
+    ("车", "jv"): 0,
+    ("車", "ju"): 0,
+    ("車", "jv"): 0,
+}
+
 
 def is_cjk(ch: str) -> bool:
     cp = ord(ch)
@@ -216,6 +229,8 @@ def build_mohu_zrm_dict(
 
     # Resolve reading-prior weight for every (ch, yyxx).
     def lookup_reading_weight(ch: str, yy: str) -> int:
+        if (ch, yy) in RARE_SECONDARY_WEIGHT_OVERRIDES:
+            return RARE_SECONDARY_WEIGHT_OVERRIDES[(ch, yy)]
         if (ch, yy) in lex_rf:
             return lex_rf[(ch, yy)]
         if (ch, yy) in words_rf:

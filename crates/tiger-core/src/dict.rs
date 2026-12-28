@@ -945,7 +945,7 @@ impl TigerDict {
         if max_w == 0 || entry_weight >= max_w {
             return 0.0;
         }
-        ((entry_weight.max(1) as f64) / (max_w as f64)).ln().clamp(-7.0, 0.0)
+        ((entry_weight.max(1) as f64) / (max_w as f64)).ln().clamp(-14.0, 0.0)
     }
 
     /// Look up the Bayesian reading-prior log-probability for `(code, ch)`.
@@ -1071,10 +1071,7 @@ impl TigerDict {
                 if dict_rank > u16::MAX as usize {
                     break;
                 }
-                if is_mohu
-                    && entry.weight <= 1
-                    && self.char_meta(entry.ch).is_some_and(|m| m.max_weight >= 1000)
-                {
+                if is_mohu && entry.cruise_only_prefix {
                     continue;
                 }
                 let rp = if is_mohu { self.reading_prior_ln(entry.ch, entry.weight) as f32 } else { 0.0 };
@@ -1089,7 +1086,7 @@ impl TigerDict {
         if self.scheme == InputScheme::MohuZrm {
             let mut scored: Vec<(u64, CodeBadge)> = items
                 .iter()
-                .filter(|item| item.kind != SpanKind::Single1 && (!item.cruise_only_prefix || enable_stem2))
+                .filter(|item| item.kind != SpanKind::Single1 && !item.cruise_only_prefix)
                 .map(|item| {
                     (
                         item.weight,
@@ -1146,7 +1143,7 @@ impl TigerDict {
             let pick_len = |target_len: usize, max_rank: Option<usize>| -> Option<String> {
                 primary
                     .iter()
-                    .filter(|i| i.code.len() == target_len && (!i.cruise_only_prefix || enable_stem2))
+                    .filter(|i| i.code.len() == target_len && !i.cruise_only_prefix)
                     .map(|i| (self.active_rank_of(&i.code, ch, i.kind), i.code.as_str()))
                     .filter(|&(rank, _)| max_rank.is_none_or(|mr| rank <= mr))
                     .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
@@ -1283,18 +1280,26 @@ mod tests {
             "末\t500000\tmomh\n",
             "万\t1201402\twjyh\n",
             "万\t1\tmoyh\n",
+            "車\t774\tieyc\n",
+            "車\t0\tjuyc\n",
+            "車\t0\tjvyc\n",
             "㖠\t0\tbadm\n",
         );
         let dict = TigerDict::from_yaml_for_scheme(yaml, InputScheme::MohuZrm).unwrap();
         assert_eq!(dict.scheme(), InputScheme::MohuZrm);
         assert!(dict.char_meta('了').is_some_and(|m| !m.is_one_jian && m.stem2.is_none()));
 
-        // Primary reading prior is 0.0; secondary reading prior is negative and clamped at -7.0.
+        // Primary reading prior is 0.0; secondary reading prior reflects true log-ratio clamped at -14.0.
         assert!((dict.reading_prior_ln_for_code("le", '了') - 0.0).abs() < 1e-12);
         let lc_prior = dict.reading_prior_ln_for_code("lc", '了');
         assert!(lc_prior < -5.0 && lc_prior > -5.5, "got {lc_prior}");
         assert!((dict.reading_prior_ln_for_code("lc", '聊') - 0.0).abs() < 1e-12);
-        assert!((dict.reading_prior_ln_for_code("mo", '万') - (-7.0)).abs() < 1e-12);
+        let wan_mo_prior = dict.reading_prior_ln_for_code("mo", '万');
+        assert!(
+            (wan_mo_prior - (1.0f64 / 1_201_402.0).ln()).abs() < 1e-9 && wan_mo_prior >= -14.0,
+            "got {wan_mo_prior}"
+        );
+        assert!((dict.reading_prior_ln('万', 0) - (1.0f64 / 1_201_402.0).ln()).abs() < 1e-9);
 
         // `lc` bucket ranks `聊` (weight 200k) above secondary reading `了` (weight 16k).
         let lc_chars: Vec<char> = dict.active_entries("lc", false).map(|(_, e)| e.ch).collect();
@@ -1308,6 +1313,25 @@ mod tests {
         assert!(!p4_rare.cruise_only_prefix);
         let p2_wan_mo = dict.active_entries("mo", false).find(|(_, e)| e.ch == '万').unwrap().1;
         assert!(p2_wan_mo.cruise_only_prefix, "weight<=1 rare secondary reading on max_w>=1000 char must be cruise_only_prefix");
+        for code2 in ["ju", "jv"] {
+            let p2_trad_che = dict.active_entries(code2, false).find(|(_, e)| e.ch == '車').unwrap().1;
+            assert!(p2_trad_che.cruise_only_prefix, "weight=0 secondary reading on char_max_w<1000 (`車={code2}`) must be cruise_only_prefix");
+        }
+        for code34 in ["juy", "juyc"] {
+            let p34_trad_che = dict.active_entries(code34, false).find(|(_, e)| e.ch == '車').unwrap().1;
+            assert!(!p34_trad_che.cruise_only_prefix, "`車={code34}` must remain directly decodable");
+        }
+
+        // P1 #2: `optimal_sentence_code` under MohuZrm must skip blocked `cruise_only_prefix` 2-key codes
+        // even when `enable_stem2 == true`, falling through to decodable 3-key / 4-key codes (`嗲 -> dwd`, `㖠 -> bad`).
+        let dia_dict = TigerDict::from_yaml_for_scheme(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n嗲\t0\tdwdb\n",
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        assert_eq!(dia_dict.optimal_sentence_code('嗲', true).as_deref(), Some("dwd"));
+        assert_eq!(dia_dict.optimal_sentence_code('嗲', false).as_deref(), Some("dwd"));
+        assert_eq!(dict.optimal_sentence_code('㖠', true).as_deref(), Some("bad"));
 
         // Single1 rows must NOT inflate `char_max_weight` for `reading_prior_ln`.
         let s1_yaml = concat!(

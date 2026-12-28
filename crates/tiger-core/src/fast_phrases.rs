@@ -5,7 +5,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BUILTIN_FAST_PHRASES_TSV: &str = include_str!("../../../data/fast_phrases.tsv");
+use tiger_types::InputScheme;
+
+const BUILTIN_TIGER_FAST_PHRASES_TSV: &str = include_str!("../../../data/fast_phrases.tsv");
+const BUILTIN_MOHU_ZRM_FAST_PHRASES_TSV: &str = include_str!("../../../data/mohu_zrm_fast_phrases.tsv");
 static NEXT_FAST_PHRASE_REV: AtomicU64 = AtomicU64::new(1);
 
 fn next_revision() -> u64 {
@@ -20,14 +23,15 @@ pub struct FastPhraseEntry {
     pub pin_slot: u8,
 }
 
-/// Exact-match fast-phrase lookup table:
-/// - 1-key (`a`–`z`): fixed high-frequency words/chars under each key's Tiger 1st-root.
-/// - 3-key & 4-key: ZRM 26-key initial fast phrases (exact full-input match only; never mid-sentence).
+/// Exact-match fast-phrase lookup table (strictly scheme-isolated):
+/// - `InputScheme::Tiger`: 1-key Tiger-root words/chars + 3/4-key ZRM fast phrases (`1 | 3 | 4`).
+/// - `InputScheme::MohuZrm`: original Mohu 1/2/3/4-key quick codes (`1 | 2 | 3 | 4`).
 #[derive(Debug, Clone)]
 pub struct FastPhraseTable {
     by_code: HashMap<String, Vec<FastPhraseEntry>>,
     entry_count: usize,
     revision: u64,
+    scheme: InputScheme,
 }
 
 impl Default for FastPhraseTable {
@@ -38,17 +42,42 @@ impl Default for FastPhraseTable {
 
 impl FastPhraseTable {
     pub fn empty() -> Self {
-        Self { by_code: HashMap::new(), entry_count: 0, revision: 0 }
+        Self::empty_for_scheme(InputScheme::Tiger)
     }
 
-    /// Built-in default table embedded from `data/fast_phrases.tsv` so packaged native
+    pub fn empty_for_scheme(scheme: InputScheme) -> Self {
+        Self {
+            by_code: HashMap::new(),
+            entry_count: 0,
+            revision: 0,
+            scheme,
+        }
+    }
+
+    /// Built-in default Tiger table embedded from `data/fast_phrases.tsv` so packaged native
     /// builds and WASM always have fast phrases even when external TSV files are absent.
     pub fn builtin_default() -> Self {
-        Self::from_tsv(BUILTIN_FAST_PHRASES_TSV)
+        Self::from_tsv_for_scheme(BUILTIN_TIGER_FAST_PHRASES_TSV, InputScheme::Tiger)
+    }
+
+    /// Built-in Mohu ZRM 简快码 table embedded from `data/mohu_zrm_fast_phrases.tsv`.
+    pub fn builtin_mohu_zrm() -> Self {
+        Self::from_tsv_for_scheme(BUILTIN_MOHU_ZRM_FAST_PHRASES_TSV, InputScheme::MohuZrm)
+    }
+
+    pub fn builtin_for_scheme(scheme: InputScheme) -> Self {
+        match scheme {
+            InputScheme::Tiger => Self::builtin_default(),
+            InputScheme::MohuZrm => Self::builtin_mohu_zrm(),
+        }
     }
 
     pub fn from_tsv(raw: &str) -> Self {
-        let mut tbl = Self::empty();
+        Self::from_tsv_for_scheme(raw, InputScheme::Tiger)
+    }
+
+    pub fn from_tsv_for_scheme(raw: &str, scheme: InputScheme) -> Self {
+        let mut tbl = Self::empty_for_scheme(scheme);
         tbl.apply_overlay_tsv(raw);
         tbl
     }
@@ -73,8 +102,13 @@ impl FastPhraseTable {
             let Some(text_raw) = parts.next() else { continue };
             let code = code_raw.trim().to_ascii_lowercase();
             let text = text_raw.trim();
+            let valid_len = match code.len() {
+                1 | 3 | 4 => true,
+                2 => self.allows_two_key(),
+                _ => false,
+            };
             if text.is_empty()
-                || !matches!(code.len(), 1 | 3 | 4)
+                || !valid_len
                 || !code.bytes().all(|b| b.is_ascii_lowercase())
             {
                 continue;
@@ -116,19 +150,30 @@ impl FastPhraseTable {
         self.revision = next_revision();
     }
 
-    /// Load base `fast_phrases.tsv` from `data_dir` (falling back to `builtin_default()`),
+    /// Load base Tiger `fast_phrases.tsv` from `data_dir` (falling back to `builtin_default()`),
     /// then overlay `<user_dir>/fast_phrases.tsv` per-code if present.
     pub fn load_from_dir(data_dir: &Path, user_dir: Option<&Path>) -> Self {
-        let data_path = data_dir.join("fast_phrases.tsv");
+        Self::load_from_dir_for_scheme(data_dir, user_dir, InputScheme::Tiger)
+    }
+
+    /// Load scheme-specific base fast phrases (`fast_phrases.tsv` for `Tiger`,
+    /// `mohu_zrm_fast_phrases.tsv` for `MohuZrm`, falling back to embedded defaults),
+    /// then overlay `<user_dir>/<filename>` per-code if present.
+    pub fn load_from_dir_for_scheme(data_dir: &Path, user_dir: Option<&Path>, scheme: InputScheme) -> Self {
+        let filename = match scheme {
+            InputScheme::Tiger => "fast_phrases.tsv",
+            InputScheme::MohuZrm => "mohu_zrm_fast_phrases.tsv",
+        };
+        let data_path = data_dir.join(filename);
         let mut table = if data_path.is_file() {
             fs::read_to_string(&data_path)
-                .map(|raw| Self::from_tsv(&raw))
-                .unwrap_or_else(|_| Self::builtin_default())
+                .map(|raw| Self::from_tsv_for_scheme(&raw, scheme))
+                .unwrap_or_else(|_| Self::builtin_for_scheme(scheme))
         } else {
-            Self::builtin_default()
+            Self::builtin_for_scheme(scheme)
         };
         if let Some(udir) = user_dir.filter(|u| *u != data_dir) {
-            let user_path = udir.join("fast_phrases.tsv");
+            let user_path = udir.join(filename);
             if user_path.is_file() {
                 if let Ok(raw) = fs::read_to_string(&user_path) {
                     table.apply_overlay_tsv(&raw);
@@ -136,6 +181,16 @@ impl FastPhraseTable {
             }
         }
         table
+    }
+
+    #[inline]
+    pub fn scheme(&self) -> InputScheme {
+        self.scheme
+    }
+
+    #[inline]
+    pub fn allows_two_key(&self) -> bool {
+        self.scheme == InputScheme::MohuZrm
     }
 
     #[inline]
@@ -185,5 +240,32 @@ mod tests {
         assert_eq!(tbl.lookup("wsm").unwrap()[0].text, "为啥嘛");
         assert!(tbl.lookup("yjuu").is_none(), "`-` disables code");
         assert_eq!(tbl.entry_count(), 3);
+    }
+
+    #[test]
+    fn mohu_zrm_table_allows_two_key_and_isolates_user_overlay() {
+        let mut tbl = FastPhraseTable::from_tsv_for_scheme(
+            "g\t感觉\t2\ncx\t才行\t1\ncx\t操作系统\t1\nnal\t哪里\t1\nmmqm\t莫名其妙\t2\nabcde\t忽略\t1\n",
+            InputScheme::MohuZrm,
+        );
+        assert!(tbl.allows_two_key());
+        assert_eq!(tbl.lookup("g").unwrap()[0], FastPhraseEntry { text: "感觉".into(), pin_slot: 2 });
+        assert_eq!(tbl.lookup("cx").unwrap().len(), 2);
+        assert_eq!(tbl.lookup("cx").unwrap()[1].text, "操作系统");
+        assert_eq!(tbl.lookup("nal").unwrap()[0].text, "哪里");
+        assert_eq!(tbl.lookup("mmqm").unwrap()[0], FastPhraseEntry { text: "莫名其妙".into(), pin_slot: 2 });
+        assert!(tbl.lookup("abcde").is_none());
+
+        tbl.apply_overlay_tsv("cx\t自定义系统\t1\nmmqm\t-\n");
+        assert_eq!(tbl.lookup("cx").unwrap().len(), 1);
+        assert_eq!(tbl.lookup("cx").unwrap()[0].text, "自定义系统");
+        assert!(tbl.lookup("mmqm").is_none());
+
+        let builtin_mohu = FastPhraseTable::builtin_mohu_zrm();
+        assert!(builtin_mohu.allows_two_key());
+        assert!(builtin_mohu.entry_count() > 5000);
+        assert!(builtin_mohu.lookup("b").is_none(), "Tiger 1-key b->如果 must not exist in Mohu builtin");
+        assert_eq!(builtin_mohu.lookup("g").unwrap()[0].text, "感觉");
+        assert_eq!(builtin_mohu.lookup("cx").unwrap()[1].text, "操作系统");
     }
 }

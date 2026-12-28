@@ -1045,9 +1045,23 @@ fn test_mohu_zrm_schema_switch_persistence_tooltip_and_scoped_user_words() {
         Some("mohu_zrm")
     );
 
-    // 6. Switch back to Tiger via SelectSchema(0) -> badge returns "虎" and `jx` -> `你`.
+    // 5b. MohuZrm quick phrases (`cx -> 操作系统`, `g -> #2 感觉`) and strict isolation (`b` != `如果`, `geli` != `合理`).
+    let _ = type_touch(&core2, "cx");
+    assert_eq!(core2.candidates(0, 5).items[1], "操作系统");
+    let _ = core2.press(PressKey::Enter, KeySource::Touch);
+    let _ = type_touch(&core2, "b");
+    assert_eq!(core2.candidates(0, 5).items[0], "不");
+    let _ = core2.press(PressKey::Enter, KeySource::Touch);
+    let _ = type_touch(&core2, "geli");
+    assert!(core2.candidates(0, 10).items.iter().all(|s| s != "合理"));
+    let _ = core2.press(PressKey::Enter, KeySource::Touch);
+
+    // 6. Switch back to Tiger via SelectSchema(0) -> badge returns "虎", `jx` -> `你`, `b` -> `如果`.
     core2.run_command(EngineCommand::SelectSchema { index: 0 });
     assert_eq!(listener2.last_status().unwrap().icon_label, "虎");
+    let _ = type_touch(&core2, "b");
+    assert_eq!(core2.candidates(0, 5).items[0], "如果");
+    let _ = core2.press(PressKey::Enter, KeySource::Touch);
     let _ = type_touch(&core2, "jx");
     assert_eq!(core2.candidates(0, 5).items[0], "你");
 }

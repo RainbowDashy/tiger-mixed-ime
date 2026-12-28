@@ -10,9 +10,10 @@ use tiger_core::neural::TinyTransformerLm;
 use tiger_core::{Engine, FastPhraseTable, SessionPool};
 use tiger_types::{
     map_sequence_char, BatchKeysRequest, BatchKeysResponse, ClearHabitsRequest, DecodeConfig,
-    DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse, InitResponse, KeyAction,
-    LookupRequest, LookupResponse, PollRefinedRequest, PollRefinedResponse, ResetRequest,
-    SessionSnapshot, TogglePackRequest, TogglePackResponse, UpsertPhraseRequest, UserSyncSnapshot,
+    DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse, InitResponse, InputScheme,
+    KeyAction, LookupRequest, LookupResponse, PollRefinedRequest, PollRefinedResponse,
+    ResetRequest, SessionSnapshot, TogglePackRequest, TogglePackResponse, UpsertPhraseRequest,
+    UserSyncSnapshot,
 };
 use wasm_bindgen::prelude::*;
 
@@ -69,13 +70,29 @@ impl TigerWasmSandbox {
         })
     }
 
-    /// Overlay custom fast-phrase TSV entries onto the built-in table (or reset to built-in default if blank).
+    /// Overlay custom Tiger fast-phrase TSV entries onto the built-in table (or reset to built-in default if blank).
     pub fn mount_fast_phrases(&mut self, tsv: &str) -> Result<String, JsValue> {
         let mut tbl = FastPhraseTable::builtin_default();
         if !tsv.trim().is_empty() {
             tbl.apply_overlay_tsv(tsv);
         }
         self.engine.set_fast_phrases(tbl);
+        self.pending_refined = None;
+        self.unrefined_stage1_displayed = false;
+        if let Some(sess) = self.pool.get_session_mut(self.session_id) {
+            let cfg = sess.config().clone();
+            let _ = sess.set_config(&self.engine, cfg);
+        }
+        self.stats_json()
+    }
+
+    /// Overlay custom Mohu ZRM 简快码 TSV entries onto the built-in Mohu table (or reset to built-in default if blank).
+    pub fn mount_mohu_fast_phrases(&mut self, tsv: &str) -> Result<String, JsValue> {
+        let mut tbl = FastPhraseTable::builtin_mohu_zrm();
+        if !tsv.trim().is_empty() {
+            tbl.apply_overlay_tsv(tsv);
+        }
+        self.engine.set_fast_phrases_for_scheme(InputScheme::MohuZrm, tbl);
         self.pending_refined = None;
         self.unrefined_stage1_displayed = false;
         if let Some(sess) = self.pool.get_session_mut(self.session_id) {

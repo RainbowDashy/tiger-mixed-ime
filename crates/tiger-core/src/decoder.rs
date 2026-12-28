@@ -2441,13 +2441,11 @@ fn decode_lattice_impl(
         candidates.push(CandidateView { text, score: h.score, confidence, comment, spans, consumed_keys: total_keys });
     }
     candidates.extend(partial_candidates);
-    if !is_mohu_zrm {
-        if let Some(fp_table) = extras.fast_phrases {
-            apply_fast_phrases(
-                segments, total_keys, config, fp_table,
-                &mut candidates, &mut preedit_segments, &mut updated_frozen,
-            );
-        }
+    if let Some(fp_table) = extras.fast_phrases {
+        apply_fast_phrases(
+            segments, total_keys, active_scheme, config, fp_table,
+            &mut candidates, &mut preedit_segments, &mut updated_frozen,
+        );
     }
     let candidates = if config.enable_post_filters && config.traditional_output {
         crate::filter::apply_post_filters(candidates, config)
@@ -2495,23 +2493,34 @@ fn decode_lattice_impl(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_fast_phrases(
     segments: &[LatticeSegment],
     total_keys: usize,
+    scheme: InputScheme,
     config: &DecodeConfig,
     fast_phrases: &FastPhraseTable,
     candidates: &mut Vec<CandidateView>,
     preedit_segments: &mut Vec<PreeditSegment>,
     updated_frozen: &mut Vec<FrozenConstraint>,
 ) {
-    if !config.enable_fast_phrases || fast_phrases.is_empty() || segments.len() != 1 {
+    if !config.enable_fast_phrases
+        || fast_phrases.is_empty()
+        || fast_phrases.scheme() != scheme
+        || segments.len() != 1
+    {
         return;
     }
     let LatticeSegment::Dual { keys } = &segments[0] else {
         return;
     };
     let klen = keys.len();
-    if klen != total_keys || !matches!(klen, 1 | 3 | 4) || !keys.bytes().all(|b| b.is_ascii_lowercase()) {
+    let valid_klen = match klen {
+        1 | 3 | 4 => true,
+        2 => scheme == InputScheme::MohuZrm && fast_phrases.allows_two_key(),
+        _ => false,
+    };
+    if klen != total_keys || !valid_klen || !keys.bytes().all(|b| b.is_ascii_lowercase()) {
         return;
     }
     let Some(entries) = fast_phrases.lookup(keys) else {
@@ -2530,7 +2539,11 @@ fn apply_fast_phrases(
 
     let base_score = candidates.first().map_or(0.0, |c| c.score);
     let second_score = candidates.get(1).map(|c| c.score);
-    let comment_str = (klen >= 3).then(|| "快词".to_string());
+    let comment_str = if scheme == InputScheme::MohuZrm {
+        Some("⚡️".to_string())
+    } else {
+        (klen >= 3).then(|| "快词".to_string())
+    };
     let mk_cand = |text: &str, rank: usize, score: f64| CandidateView {
         text: text.to_string(),
         score,
@@ -3111,7 +3124,7 @@ fn populate_dual_edges(
                     env.dict.active_entries_into(slice, allow_single1, dict_entries_buf);
                     let limit = dict_entries_buf.len().min(scan_limit);
                     for (idx, entry) in dict_entries_buf[..limit].iter().enumerate() {
-                        if entry.cruise_only_prefix && !env.two_code_pass {
+                        if entry.cruise_only_prefix && (!env.two_code_pass || env.is_mohu_zrm()) {
                             continue;
                         }
                         let dict_rank = idx + 1;
@@ -3226,6 +3239,9 @@ fn populate_dual_edges(
                         if r1 > max_comp_rank || r2 > max_comp_rank {
                             continue;
                         }
+                        if is_mohu && (comp.cruise_only1 || comp.cruise_only2) {
+                            continue;
+                        }
                         let rp_prior1 = if is_mohu { env.dict.reading_prior_ln_for_code(&slice[0..2], comp.c1) } else { 0.0 };
                         let rp_prior2 = if is_mohu { env.dict.reading_prior_ln_for_code(&slice[2..4], comp.c2) } else { 0.0 };
                         let td1 = (if comp.kind1 == SpanKind::Primary2 && comp.cruise_only1 { -0.55 } else { 0.0 })
@@ -3252,6 +3268,9 @@ fn populate_dual_edges(
             if slen >= 4 && slen <= env.pack_overlay.max_phrase_code_len {
                 for op in env.pack_overlay.lookup_phrases(slice) {
                     if op.requires_stem2 && !env.two_code_pass {
+                        continue;
+                    }
+                    if env.is_mohu_zrm() && op.chars.iter().any(|oc| oc.cruise_only) {
                         continue;
                     }
                     let plen = op.chars.len();
@@ -3680,12 +3699,13 @@ fn align_entity_rec(
         return false;
     }
     let ch = chars[idx];
+    let allow_cruise = two_code_pass && dict.scheme() != InputScheme::MohuZrm;
     for clen in [2usize, 3, 4] {
         if pos + clen > slice.len() {
             continue;
         }
         let sub = &slice[pos..pos + clen];
-        if let Some((rank, entry)) = dict.active_entries(sub, false).find(|(_, e)| e.ch == ch && (!e.cruise_only_prefix || two_code_pass)) {
+        if let Some((rank, entry)) = dict.active_entries(sub, false).find(|(_, e)| e.ch == ch && (!e.cruise_only_prefix || allow_cruise)) {
             out[idx] = (
                 pos as u8, (pos + clen) as u8, entry.kind, entry.is_explicit_short,
                 entry.cruise_only_prefix, rank.min(u16::MAX as usize) as u16,
@@ -3717,11 +3737,12 @@ fn align_personal_entity_steps(
     if !align_entity_rec(slice, chars, 0, 0, dict, two_code_pass, &mut raw_align[..plen]) {
         let (base_len, rem) = (slice.len() / plen, slice.len() % plen);
         let mut cursor = 0usize;
+        let allow_cruise = two_code_pass && dict.scheme() != InputScheme::MohuZrm;
         for (i, &ch) in chars.iter().enumerate() {
             let clen = base_len + usize::from(i < rem);
             let sub = &slice[cursor..cursor + clen];
             let aligned = if two_code_pass {
-                clen == 2 && dict.active_entries(sub, false).any(|(_, e)| e.ch == ch)
+                clen == 2 && dict.active_entries(sub, false).any(|(_, e)| e.ch == ch && (!e.cruise_only_prefix || allow_cruise))
             } else {
                 dict.active_entries(sub, false).any(|(_, e)| e.ch == ch && !e.cruise_only_prefix)
             };
@@ -7791,6 +7812,42 @@ mod tests {
         assert!(maybe_rerank_with_neural_with_opts("", false, InputScheme::Tiger, &lm_5g, &[dual("aa")], &mut hyps_5g, &mut None, NeuralRerankOptions::default(), None));
         assert_eq!(hyps_5g[0].rendered, "乙", "5g bos_char_scale=1.0 must keep full +6.4 delta (> 3.0 gap)");
         assert!(((hyps_5g[0].score - hyps_5g[1].score) - (6.4 - 3.0)).abs() < 1e-2);
+
+        // 4. `MohuZrm` Stage-2 neural fusion preserves Stage-1 `s_chan_and_seg` (`reading_prior`) at 1.0x
+        //    without compounding it by `lm_scale` (preventing neural flip regressions on everyday secondary readings).
+        let r_rp = NeuralFusionParams { alpha: 1.5, lambda_s1: 0.2, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
+        let nn_rp_bytes = crate::neural::test_helpers::build_deterministic_tgrnn03([r_rp; 4], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]);
+        let mut lm_rp = ZhLm::from_tsv("");
+        lm_rp.set_neural(TinyTransformerLm::from_bytes(nn_rp_bytes).unwrap());
+        let mk_rp_hyps = || {
+            let sp_pri = SpanDebug {
+                raw_code: "aa".into(), surface: "甲".into(), kind: SpanKind::Primary2, dict_rank: 1,
+                is_frozen: false, lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0,
+                user_delta: 0.0, annotation: None, total_span_score: -5.0,
+            };
+            let sp_sec = SpanDebug {
+                raw_code: "aa".into(), surface: "乙".into(), kind: SpanKind::Primary2, dict_rank: 2,
+                is_frozen: false, lm_score: -2.0, tier_delta: -3.0, rank_penalty: 0.0, cs_delta: 0.0,
+                user_delta: 0.0, annotation: None, total_span_score: -5.0,
+            };
+            let sm = SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true };
+            vec![
+                BeamHyp { score: -5.0, pure_lm1_score: -5.0, user_score: 0.0, rendered: "甲".into(), spans: vec![sp_pri], span_meta: vec![sm] },
+                BeamHyp { score: -5.1, pure_lm1_score: -2.1, user_score: 0.0, rendered: "乙".into(), spans: vec![sp_sec], span_meta: vec![sm] },
+            ]
+        };
+        let mut hyps_mohu_rp = mk_rp_hyps();
+        let mut hyps_tiger_rp = mk_rp_hyps();
+        assert!(maybe_rerank_with_neural_with_opts("", true, InputScheme::MohuZrm, &lm_rp, &[dual("aabb")], &mut hyps_mohu_rp, &mut None, NeuralRerankOptions::default(), None));
+        assert!(maybe_rerank_with_neural_with_opts("", true, InputScheme::Tiger, &lm_rp, &[dual("aabb")], &mut hyps_tiger_rp, &mut None, NeuralRerankOptions::default(), None));
+        let gap_mohu = hyps_mohu_rp.iter().find(|h| h.rendered == "甲").unwrap().score
+            - hyps_mohu_rp.iter().find(|h| h.rendered == "乙").unwrap().score;
+        let gap_tiger = hyps_tiger_rp.iter().find(|h| h.rendered == "甲").unwrap().score
+            - hyps_tiger_rp.iter().find(|h| h.rendered == "乙").unwrap().score;
+        assert!(
+            (gap_mohu - gap_tiger).abs() < 1e-6,
+            "MohuZrm Stage-2 neural fusion must not compound reading_prior beyond 1.0x: mohu={gap_mohu} tiger={gap_tiger}"
+        );
     }
 
     #[test]
@@ -8191,6 +8248,67 @@ mod tests {
                 "non-habit cruise_only_prefix char '{cc}' should be partitioned after all 64 genuine chars"
             );
         }
+
+        // 4. P1 #1: Direct `apply_fast_phrases` scheme mismatch guard prevents cross-scheme injection
+        //    even if a caller passes a MohuZrm FastPhraseTable to a Tiger decode (or vice versa).
+        let mohu_fp = FastPhraseTable::from_tsv_for_scheme("g\t感觉\t1\nnal\t哪里\t1\n", InputScheme::MohuZrm);
+        let tiger_fp = FastPhraseTable::from_tsv_for_scheme("b\t如果\t1\n", InputScheme::Tiger);
+        let mut cands_t = Vec::new();
+        let mut preedit_t = Vec::new();
+        let mut frozen_t = Vec::new();
+        apply_fast_phrases(
+            &[dual("nal")], 3, InputScheme::Tiger, &DecodeConfig::default(), &mohu_fp,
+            &mut cands_t, &mut preedit_t, &mut frozen_t,
+        );
+        assert!(cands_t.is_empty(), "MohuZrm FastPhraseTable must be ignored when scheme == Tiger");
+        apply_fast_phrases(
+            &[dual("b")], 1, InputScheme::MohuZrm, &DecodeConfig::default(), &tiger_fp,
+            &mut cands_t, &mut preedit_t, &mut frozen_t,
+        );
+        assert!(cands_t.is_empty(), "Tiger FastPhraseTable must be ignored when scheme == MohuZrm");
+
+        // 5. P1 #2: Pack `OverlayPhrase` under MohuZrm must skip phrases containing `cruise_only` steps.
+        let pack_dict = TigerDict::from_yaml_for_scheme(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n合\t1085786\thejd\n合\t1\tgejd\n理\t500000\tlilw\n",
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        let pack_lm = ZhLm::from_tsv("U\t合\t-4.5\nU\t理\t-4.8\nW\t合理\t2.4\n");
+        let pack_mgr = crate::packs::PackManager::empty();
+        pack_mgr
+            .register_pack_from_tsv(
+                r#"{"id":"test","name":"test","version":"1","description":"test"}"#,
+                None,
+                Some("合理\t2.4\n"),
+                &pack_dict,
+            )
+            .unwrap();
+        let (pack_overlay, _) = pack_mgr.resolve_overlay(&["test".to_string()], &pack_dict);
+        let mut p_edges: Vec<Vec<CandidateEdge>> = vec![Vec::new(); 4];
+        let mut p_tails: Vec<Vec<CandidateEdge>> = vec![Vec::new(); 4];
+        let mut p_dict_buf = Vec::new();
+        let mut p_comp2_buf = Vec::new();
+        let p_env = DecodeEnv {
+            config: &cfg_nolearn,
+            dict: &pack_dict,
+            lexicon: &lexicon,
+            lm: &pack_lm,
+            store: &store,
+            pack_overlay: &pack_overlay,
+            extras: &ExtraScoringContext::default(),
+            scheme: InputScheme::MohuZrm,
+            has_user_signals: false,
+            has_custom_phrases: false,
+            two_code_pass: true,
+        };
+        populate_dual_edges(
+            &p_env, "geli", 0, 4, 0, false, MOHU_ZRM_SLOT_CAPS,
+            &mut p_dict_buf, &mut p_comp2_buf, &mut p_edges, &mut p_tails,
+        );
+        assert!(
+            !p_edges[0].iter().any(|e| e.surface == "合理"),
+            "MohuZrm pack OverlayPhrase must not bypass cruise_only_prefix block on `geli`"
+        );
     }
 
     #[test]

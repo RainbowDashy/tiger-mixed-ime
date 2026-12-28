@@ -165,9 +165,9 @@ section = "虎码混输"
 key = "tiger.enable_fast_phrases"
 source = "engine"
 type = "toggle"
-title = "一码固顶与声母快词"
-summary = "启用单键高频字词与自然码整串快词"
-detail = "启用单键首码高频字词与 3~4 键自然码整串快词（不影响整句连打）。"
+title = "方案专属简快码"
+summary = "虎码一码固顶/快词 · 魔虎 1~4 键简快码"
+detail = "虎码启用单键首码固顶与 3~4 键声母快词；魔虎·自然码启用原版 1~4 键简快码（互不串台，不影响整句连打）。"
 
 [[item]]
 page = "input"

@@ -3875,8 +3875,6 @@ columns:
 腕	60083	wjvl
 腕	60082	wjvw
 腕	60082	wjvz
-车	60000	juyc
-车	59999	jvyc
 眸	59961	mbqk
 眸	59960	mbqq
 芸	59910	yplb
@@ -10851,8 +10849,6 @@ columns:
 矬	654	cooj
 矬	653	coog
 帑	653	thbr
-車	651	juyc
-車	651	jvyc
 大	649	dlmd
 侪	647	iljq
 溦	647	wkkv
@@ -39229,6 +39225,8 @@ columns:
 䵕	0	juxk
 鴃	0	juxn
 䅓	0	juxr
+車	0	juyc
+车	0	juyc
 䤎	0	juyd
 罝	0	juyf
 軥	0	juyg
@@ -39259,6 +39257,8 @@ columns:
 鐍	0	juzt
 鐻	0	juzz
 且	0	jvfq
+車	0	jvyc
+车	0	jvyc
 耞	0	jwad
 㿓	0	jwaj
 疨	0	jwal

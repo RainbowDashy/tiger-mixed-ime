@@ -138,9 +138,12 @@ pub struct Engine {
     pub(crate) dict: TigerDict, pub(crate) lexicon: EnglishLexicon, pub(crate) lm: ZhLm,
     pub(crate) companion: Arc<CompanionAssets>, pub(crate) store: Arc<UserStore>,
     pub(crate) packs: PackManager, pub(crate) fast_phrases: FastPhraseTable,
+    mohu_fast_phrases: OnceLock<FastPhraseTable>,
+    mohu_fast_phrases_builtin_fallback: bool,
     mohu_zrm_path: Option<PathBuf>,
     mohu_zrm_assets: OnceLock<Option<MohuZrmAssets>>,
-    source_data_dir: Option<PathBuf>, engine_revision: u64, stats: EngineStats,
+    source_data_dir: Option<PathBuf>, source_user_dir: Option<PathBuf>,
+    engine_revision: u64, stats: EngineStats,
 }
 
 impl Engine {
@@ -225,6 +228,8 @@ impl Engine {
         let fast_phrases = FastPhraseTable::load_from_dir(data_dir, user_dir);
         let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir), fast_phrases);
         engine.source_data_dir = Some(data_dir.to_path_buf());
+        engine.source_user_dir = user_dir.map(Path::to_path_buf);
+        engine.mohu_fast_phrases_builtin_fallback = true;
         engine.mohu_zrm_path = user_dir
             .map(|u| u.join("mohu_zrm.dict.yaml"))
             .filter(|p| p.is_file())
@@ -278,10 +283,12 @@ impl Engine {
         } else {
             CompanionAssets::from_strs_with_fallback(roots_tsv, quick_symbols_tsv, pinyin_tsv, embedded_companion)
         };
-        Ok(Self::assemble(
+        let mut engine = Self::assemble(
             dict, lexicon, lm, Arc::new(companion),
             Arc::new(UserStore::open_in_memory()?), PackManager::empty(), FastPhraseTable::builtin_default(),
-        ))
+        );
+        engine.mohu_fast_phrases_builtin_fallback = true;
+        Ok(engine)
     }
 
     pub fn from_parts(tiger_yaml: &str, en_lexicon_tsv: &str, zh_lm_tsv: &str) -> Result<Self, String> {
@@ -326,8 +333,11 @@ impl Engine {
         };
         Self {
             dict, lexicon, lm, companion, store, packs, fast_phrases,
+            mohu_fast_phrases: OnceLock::new(),
+            mohu_fast_phrases_builtin_fallback: false,
             mohu_zrm_path: None, mohu_zrm_assets: OnceLock::new(),
-            source_data_dir: None, engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats,
+            source_data_dir: None, source_user_dir: None,
+            engine_revision: NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed), stats,
         }
     }
 
@@ -379,9 +389,43 @@ impl Engine {
         self.dict_and_compound2_for_scheme(scheme).0
     }
 
+    pub(crate) fn fast_phrases_for_scheme(&self, scheme: InputScheme) -> &FastPhraseTable {
+        match scheme {
+            InputScheme::Tiger => &self.fast_phrases,
+            InputScheme::MohuZrm => self.mohu_fast_phrases.get_or_init(|| {
+                if let Some(data_dir) = self.source_data_dir.as_deref() {
+                    FastPhraseTable::load_from_dir_for_scheme(
+                        data_dir,
+                        self.source_user_dir.as_deref(),
+                        InputScheme::MohuZrm,
+                    )
+                } else if self.mohu_fast_phrases_builtin_fallback {
+                    FastPhraseTable::builtin_mohu_zrm()
+                } else {
+                    FastPhraseTable::empty_for_scheme(InputScheme::MohuZrm)
+                }
+            }),
+        }
+    }
+
     pub fn fast_phrase_count(&self) -> usize { self.fast_phrases.entry_count() }
+    pub fn fast_phrase_count_for_scheme(&self, scheme: InputScheme) -> usize {
+        if !self.has_scheme(scheme) {
+            return 0;
+        }
+        self.fast_phrases_for_scheme(scheme).entry_count()
+    }
     pub fn set_fast_phrases(&mut self, table: FastPhraseTable) {
-        self.fast_phrases = table;
+        self.set_fast_phrases_for_scheme(InputScheme::Tiger, table);
+    }
+    pub fn set_fast_phrases_for_scheme(&mut self, scheme: InputScheme, table: FastPhraseTable) {
+        match scheme {
+            InputScheme::Tiger => self.fast_phrases = table,
+            InputScheme::MohuZrm => {
+                self.mohu_fast_phrases = OnceLock::new();
+                let _ = self.mohu_fast_phrases.set(table);
+            }
+        }
         self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1972,6 +2016,430 @@ U\t蛋\t-7.5\t-0.3
         let mohu_ni = engine.lookup_chars_for_scheme("你", false, InputScheme::MohuZrm);
         assert!(tiger_ni[0].codes.iter().any(|b| b.code == "jx"));
         assert!(mohu_ni[0].codes.iter().any(|b| b.code == "ni"));
+    }
+
+    #[test]
+    fn test_fast_phrases_strict_scheme_isolation_and_mohu_quick_codes() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("mohu_zrm.dict.yaml").is_file() || !data_dir.join("mohu_zrm_fast_phrases.tsv").is_file() {
+            return;
+        }
+        let mut engine = Engine::load_from_dir_with_options(
+            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+        )
+        .expect("real data dir should load with both Tiger and MohuZrm fast phrase tables");
+        engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
+        assert!(engine.fast_phrase_count_for_scheme(InputScheme::Tiger) >= 2500);
+        assert!(engine.fast_phrase_count_for_scheme(InputScheme::MohuZrm) >= 10000);
+
+        let mohu_cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: true,
+            enable_fast_phrases: true,
+            page_size: 8,
+            ..DecodeConfig::default()
+        };
+        let decode_with = |cfg: &DecodeConfig, keys: &str| {
+            let mut s = Session::new(cfg.clone());
+            type_str(&mut s, &engine, keys)
+        };
+        let tiger_cfg = DecodeConfig {
+            input_scheme: InputScheme::Tiger,
+            enable_user_learning: true,
+            enable_fast_phrases: true,
+            page_size: 8,
+            ..DecodeConfig::default()
+        };
+
+        // 1. Tiger fast phrases must NOT leak into MohuZrm.
+        let m_b = decode_with(&mohu_cfg, "b");
+        assert_eq!(m_b.candidates[0].text, "不");
+        assert!(m_b.candidates.iter().all(|c| c.text != "如果"), "Tiger b->如果 leaked into MohuZrm");
+        let m_i = decode_with(&mohu_cfg, "i");
+        assert_eq!(m_i.candidates[0].text, "出");
+        assert!(m_i.candidates.iter().all(|c| c.text != "为什么"), "Tiger i->为什么 leaked into MohuZrm");
+        let m_yjuu = decode_with(&mohu_cfg, "yjuu");
+        assert_ne!(m_yjuu.candidates[0].text, "也就是说", "Tiger yjuu->也就是说 must not hijack MohuZrm");
+        assert_eq!(m_yjuu.candidates[1].text, "一介书生", "Mohu yjuu secondary quick phrase should sit at #2");
+        assert_eq!(m_yjuu.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+        assert_eq!(m_yjuu.candidates[1].comment.as_deref(), Some("⚡️"));
+
+        // 2. Mohu 1-key quick words fire ONLY in MohuZrm at #2 (keeping 1-key single char #1).
+        for (key, single, word) in [
+            ("g", "个", "感觉"),
+            ("h", "和", "还是"),
+            ("j", "就", "觉得"),
+            ("k", "可", "可以"),
+            ("m", "没", "没有"),
+        ] {
+            let snap = decode_with(&mohu_cfg, key);
+            assert_eq!(snap.candidates[0].text, single, "Mohu 1-key {key} #1");
+            assert_eq!(snap.candidates[0].spans[0].kind, SpanKind::Single1);
+            assert_eq!(snap.candidates[1].text, word, "Mohu 1-key {key} #2");
+            assert_eq!(snap.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+            assert_eq!(snap.candidates[1].comment.as_deref(), Some("⚡️"));
+        }
+        // Tiger `g` keeps Tiger's own #2 (`就是`), NOT Mohu's `感觉`.
+        assert_eq!(decode_with(&tiger_cfg, "g").candidates[1].text, "就是");
+
+        // 3. Mohu 2-key quick phrases (non-syllable, word-first, and char-first) fire ONLY in MohuZrm.
+        let m_ab = decode_with(&mohu_cfg, "ab");
+        assert_eq!(m_ab.candidates[0].text, "啊不");
+        assert_eq!(m_ab.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        let m_cx = decode_with(&mohu_cfg, "cx");
+        assert_eq!(m_cx.candidates[0].text, "才行");
+        assert_eq!(m_cx.candidates[1].text, "操作系统");
+        assert_eq!(m_cx.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+        let m_fs = decode_with(&mohu_cfg, "fs");
+        assert_eq!(m_fs.candidates[0].text, "发送");
+        assert_eq!(m_fs.candidates[1].text, "文件系统");
+        let m_hm = decode_with(&mohu_cfg, "hm");
+        assert_eq!(m_hm.candidates[0].text, "还没");
+        assert_eq!(m_hm.candidates[2].text, "还没有");
+        let m_dw = decode_with(&mohu_cfg, "dw");
+        assert_eq!(m_dw.candidates[0].text, "单位", "dw has no active non-cruise 2-key char so 单位 must pin #1");
+        assert_eq!(m_dw.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        let m_we = decode_with(&mohu_cfg, "we");
+        assert_eq!(m_we.candidates[0].text, "万恶", "we has no active 2-key char so 万恶 must pin #1");
+        assert_eq!(m_we.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        let m_wan = decode_with(&mohu_cfg, "wan");
+        assert_eq!(m_wan.candidates[0].text, "我爱你", "wan is uppercase WAN in en_lexicon so 我爱你 must pin #1");
+        assert_eq!(m_wan.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        let m_bh = decode_with(&mohu_cfg, "bh");
+        assert_ne!(m_bh.candidates[0].spans[0].kind, SpanKind::FastPhrase, "char-first 2-key bh keeps single char #1");
+        assert_eq!(m_bh.candidates[1].text, "不会");
+        assert_eq!(m_bh.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+        // Typing past word-first 2-key `zj` (`自己`) to `zjmf` (`咱们`) still decodes cleanly!
+        let mut s_zj = Session::new(mohu_cfg.clone());
+        assert_eq!(type_str(&mut s_zj, &engine, "zj").candidates[0].text, "自己");
+        let s_zjmf = type_str(&mut s_zj, &engine, "mf");
+        assert_eq!(s_zjmf.candidates[0].text, "咱们");
+        s_zj.handle_key(&engine, KeyAction::Backspace);
+        assert_eq!(s_zj.handle_key(&engine, KeyAction::Backspace).candidates[0].text, "自己");
+        // Mohu 2-key quick phrases MUST NOT leak into Tiger!
+        for code in ["cx", "fs", "ab", "hm"] {
+            let t_snap = decode_with(&tiger_cfg, code);
+            assert!(
+                t_snap.candidates.iter().all(|c| c.spans.iter().all(|sp| sp.kind != SpanKind::FastPhrase)),
+                "Mohu 2-key `{code}` leaked into Tiger: {:?}",
+                t_snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 4. Mohu 3-key quick phrases (`nal`, `bbd`, `ppt`, `wsm`, `ejw`).
+        assert_eq!(decode_with(&mohu_cfg, "nal").candidates[0].text, "哪里");
+        let m_bbd = decode_with(&mohu_cfg, "bbd");
+        assert_eq!(m_bbd.candidates[0].text, "不必");
+        assert_eq!(m_bbd.candidates[1].text, "巴不得");
+        let m_ppt = decode_with(&mohu_cfg, "ppt");
+        assert_eq!(m_ppt.candidates[0].text, "PPT");
+        assert_eq!(m_ppt.candidates[1].text, "PowerPoint");
+        assert_eq!(decode_with(&mohu_cfg, "ejw").candidates[0].text, "二进制文件");
+        // Tiger `nal` must NOT inherit Mohu's `哪里`.
+        assert_ne!(decode_with(&tiger_cfg, "nal").candidates[0].text, "哪里");
+
+        // 5. Mohu 4-key quick phrases: non-colliding takes #1; colliding with 2+2 word or EN stays #2!
+        assert_eq!(decode_with(&mohu_cfg, "zusu").candidates[0].text, "综上所述");
+        assert_eq!(decode_with(&mohu_cfg, "zvyd").candidates[0].text, "最重要的");
+        assert_eq!(decode_with(&mohu_cfg, "smdb").candidates[0].text, "什么都");
+        assert_eq!(decode_with(&mohu_cfg, "vmdo").candidates[0].text, "这么多");
+        let m_mmqm = decode_with(&mohu_cfg, "mmqm");
+        assert_eq!(m_mmqm.candidates[0].text, "面前", "real 2-char ZRM word must stay #1 on mmqm");
+        assert_eq!(m_mmqm.candidates[1].text, "莫名其妙", "colliding 4-key quick phrase must sit at #2");
+        assert_eq!(m_mmqm.candidates[1].spans[0].kind, SpanKind::FastPhrase);
+        assert_eq!(m_mmqm.candidates[1].comment.as_deref(), Some("⚡️"));
+        let m_lsdr = decode_with(&mohu_cfg, "lsdr");
+        assert_eq!(m_lsdr.candidates[0].text, "垄断", "real 2-char ZRM word must stay #1 on lsdr");
+        assert_eq!(m_lsdr.candidates[1].text, "理所当然");
+        let m_kill = decode_with(&mohu_cfg, "kill");
+        assert_eq!(m_kill.candidates[0].text, "kill", "4-key EN word must stay #1 on kill");
+        assert_eq!(m_kill.candidates[1].text, "口齿伶俐");
+        // Tiger `smdb`/`vmdo`/`lmsd` must NOT inherit Mohu's 4-key quick phrases.
+        assert_ne!(decode_with(&tiger_cfg, "smdb").candidates[0].text, "什么都");
+        assert_ne!(decode_with(&tiger_cfg, "vmdo").candidates[0].text, "这么多");
+        assert_ne!(decode_with(&tiger_cfg, "lmsd").candidates[0].text, "两面三刀");
+
+        // 6. `enable_fast_phrases = false` disables Mohu quick phrases cleanly via live `set_config`.
+        let mut s_tog = Session::new(mohu_cfg.clone());
+        assert_eq!(type_str(&mut s_tog, &engine, "cx").candidates[0].text, "才行");
+        let off = s_tog.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..mohu_cfg.clone() });
+        assert!(off.candidates.iter().all(|c| c.text != "才行" && c.text != "操作系统"));
+        let on = s_tog.set_config(&engine, mohu_cfg.clone());
+        assert_eq!(on.candidates[0].text, "才行");
+
+        // 7. Selecting & backspacing a Mohu FastPhrase must NOT record spurious habits.
+        let mut s_hab = Session::new(mohu_cfg.clone());
+        type_str(&mut s_hab, &engine, "cx");
+        assert_eq!(s_hab.handle_key(&engine, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("操作系统"));
+        let sum = engine.user_store_summary();
+        assert_eq!(sum.habit_count, 0);
+        assert_eq!(sum.personal_entity_count, 0);
+
+        // 8. Scheme-isolated `<user_dir>/mohu_zrm_fast_phrases.tsv` overlay does NOT affect Tiger.
+        let tmp_user = TempDir::new("mohu-fast-overlay");
+        fs::write(tmp_user.0.join("mohu_zrm_fast_phrases.tsv"), "cx\t魔虎自定义\t1\nnal\t-\n").unwrap();
+        fs::write(tmp_user.0.join("fast_phrases.tsv"), "wsm\t虎码自定义\t1\n").unwrap();
+        let eng_ov = Engine::load_from_dir_with_options(
+            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+        )
+        .expect("load with scheme-isolated user overlays");
+        let mut s_ov_m = Session::new(mohu_cfg.clone());
+        assert_eq!(type_str(&mut s_ov_m, &eng_ov, "cx").candidates[0].text, "魔虎自定义");
+        let mut s_ov_m_nal = Session::new(mohu_cfg.clone());
+        assert_ne!(type_str(&mut s_ov_m_nal, &eng_ov, "nal").candidates[0].text, "哪里");
+        let mut s_ov_m_wsm = Session::new(mohu_cfg.clone());
+        assert_eq!(type_str(&mut s_ov_m_wsm, &eng_ov, "wsm").candidates[0].text, "为什么", "Tiger user overlay must not affect MohuZrm");
+        let mut s_ov_t_wsm = Session::new(tiger_cfg.clone());
+        assert_eq!(type_str(&mut s_ov_t_wsm, &eng_ov, "wsm").candidates[0].text, "虎码自定义");
+
+        // 9. P1 #1: Tiger-only Engine (no mohu_zrm.dict.yaml) must NOT leak Mohu fast phrases
+        //    even when config.input_scheme == MohuZrm, and fast_phrase_count_for_scheme(MohuZrm) == 0.
+        let tiger_only_dir = TempDir::new("tiger-only-no-mohu");
+        fs::write(tiger_only_dir.0.join("tiger.dict.yaml"), "...\n个\t10000\tg\n啊\t10000\ta\n").unwrap();
+        fs::write(tiger_only_dir.0.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").unwrap();
+        fs::write(tiger_only_dir.0.join("zh_lm.tsv"), "U\t个\t-4.0\nU\t啊\t-4.5\n").unwrap();
+        let tiger_only_eng = Engine::load_from_dir_with_options(
+            &tiger_only_dir.0, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+        )
+        .expect("tiger-only engine");
+        assert!(!tiger_only_eng.has_scheme(InputScheme::MohuZrm));
+        assert_eq!(tiger_only_eng.fast_phrase_count_for_scheme(InputScheme::MohuZrm), 0);
+        let mut s_fallback = Session::new(DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_fast_phrases: true,
+            ..DecodeConfig::default()
+        });
+        let fb_g = type_str(&mut s_fallback, &tiger_only_eng, "g");
+        assert!(
+            fb_g.candidates.iter().all(|c| c.text != "感觉"),
+            "Mohu 1-key `g->感觉` must not leak onto Tiger fallback dict: {:?}",
+            fb_g.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let mut s_fallback_nal = Session::new(DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_fast_phrases: true,
+            ..DecodeConfig::default()
+        });
+        assert!(
+            type_str(&mut s_fallback_nal, &tiger_only_eng, "nal").candidates.iter().all(|c| c.text != "哪里"),
+            "Mohu 3-key `nal->哪里` must not leak onto Tiger fallback dict"
+        );
+    }
+
+    #[test]
+    fn test_mohu_zrm_rare_polyphone_no_hijack_3g_5g_and_neural() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("mohu_zrm.dict.yaml").is_file() {
+            return;
+        }
+        let verify_engine = |engine: &Engine, label: &str| {
+            let cfg = DecodeConfig {
+                input_scheme: InputScheme::MohuZrm,
+                enable_user_learning: false,
+                enable_fast_phrases: false,
+                page_size: 16,
+                ..DecodeConfig::default()
+            };
+            let decode = |keys: &str, left_ctx: &str| {
+                let mut s = Session::new(cfg.clone());
+                if !left_ctx.is_empty() {
+                    s.sync_context(left_ctx);
+                }
+                type_str(&mut s, engine, keys)
+            };
+
+            // 1. `geli` (bare, in-sentence, and after left context) must NEVER output `合理`!
+            let geli = decode("geli", "");
+            assert!(
+                matches!(geli.candidates[0].text.as_str(), "隔离" | "格力" | "个例"),
+                "{label}: geli top1 should be 隔离/格力/个例, got {:?}",
+                geli.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert!(
+                geli.candidates.iter().all(|c| c.text != "合理"),
+                "{label}: `合=ge` rare reading must never produce `合理` on bare 2-key `geli`"
+            );
+            for (keys, ctx, bad) in [
+                ("geli", "很", "合理"),
+                ("geli", "不", "合理"),
+                ("hfgeli", "", "很合理"),
+                ("bugeli", "", "不合理"),
+                ("fzihgeli", "", "非常合理"),
+            ] {
+                let snap = decode(keys, ctx);
+                assert!(
+                    snap.candidates.iter().all(|c| c.text != bad),
+                    "{label}: ({ctx}+{keys}) must never produce `{bad}`, got {:?}",
+                    snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+
+            // 2. `gejd` (4-key YYXX) still reaches `合`, and `heli` still outputs `#1 合理`!
+            let gejd = decode("gejd", "");
+            assert!(
+                gejd.candidates.iter().any(|c| c.text == "合"),
+                "{label}: 4-key `gejd` must still reach `合`, got {:?}",
+                gejd.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert_eq!(decode("heli", "").candidates[0].text, "合理", "{label}: `heli` must output `合理`");
+
+            // 3. Classic rare polyphone traps (`万=mo`, `说=uv`, `车=ju`/`jv`, `的=di`, `了=lc`).
+            assert!(decode("moyi", "").candidates.iter().all(|c| !c.text.starts_with('万')), "{label}: `万=mo` leaked into `moyi`");
+            assert!(decode("moli", "").candidates.iter().all(|c| !c.text.starts_with('万')), "{label}: `万=mo` leaked into `moli`");
+            assert!(decode("mofp", "").candidates.iter().any(|c| c.text == "万"), "{label}: 4-key `mofp` must reach `万`");
+            assert!(decode("uvli", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvli`");
+            assert!(decode("uvde", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvde`");
+            assert!(decode("uvhw", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvhw`");
+            assert!(decode("uvsh", "").candidates.iter().any(|c| c.text == "说"), "{label}: 4-key `uvsh` must reach `说`");
+            assert!(decode("juvj", "").candidates.iter().all(|c| !c.text.starts_with('车') && !c.text.starts_with('車')), "{label}: `车/車=ju` leaked into `juvj`");
+            assert!(decode("vgju", "").candidates.iter().all(|c| !c.text.ends_with('车') && !c.text.ends_with('車')), "{label}: `车/車=ju` leaked into `vgju`");
+            let mohu_dict = engine.dict_for_scheme(InputScheme::MohuZrm);
+            for ch in ['车', '車'] {
+                for code2 in ["ju", "jv"] {
+                    let e2 = mohu_dict.active_entries(code2, false).find(|(_, e)| e.ch == ch).unwrap().1;
+                    assert!(e2.cruise_only_prefix, "{label}: `{ch}={code2}` must be cruise_only_prefix");
+                }
+                for code34 in ["juy", "juyc"] {
+                    let e34 = mohu_dict.active_entries(code34, false).find(|(_, e)| e.ch == ch).unwrap().1;
+                    assert!(!e34.cruise_only_prefix, "{label}: `{ch}={code34}` must remain directly decodable");
+                }
+            }
+            assert!(decode("juy", "").candidates.iter().any(|c| c.text == "车"), "{label}: 3-key `juy` must reach `车`");
+            assert!(decode("juyc", "").candidates.iter().any(|c| c.text == "车"), "{label}: 4-key `juyc` must reach `车`");
+            assert!(decode("juyc", "").candidates.iter().any(|c| c.text == "車"), "{label}: 4-key `juyc` must reach `車`");
+            assert_eq!(decode("dixm", "").candidates[0].text, "底线", "{label}: `dixm` should output `底线`");
+            assert!(decode("dimi", "").candidates.iter().all(|c| !c.text.starts_with('的')), "{label}: `的=di` hijacked `dimi`");
+            assert_eq!(decode("lcyh", "").candidates[0].text, "辽阳", "{label}: `lcyh` should output `辽阳`");
+            assert!(decode("lcmi", "").candidates.iter().all(|c| !c.text.starts_with('了')), "{label}: `了=lc` hijacked `lcmi`");
+
+            // 4. Genuine everyday Mandarin secondary readings must NOT regress across 3g/5g/neural.
+            let dhkyji = decode("dhkyji", "");
+            if !engine.has_fivegram() || engine.has_neural() {
+                assert_eq!(dhkyji.candidates[0].text, "当会计", "{label}: `dhkyji` -> `当会计`");
+            } else {
+                assert!(
+                    dhkyji.candidates.iter().any(|c| c.text == "当会计"),
+                    "{label}: `dhkyji` must keep `当会计` reachable, got {:?}",
+                    dhkyji.candidates.iter().take(16).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(decode("hrkr", "").candidates[0].text, "还款", "{label}: `hrkr` -> `还款`");
+            let lcjxyixw = decode("lcjxyixw", "");
+            if engine.has_fivegram() {
+                assert_eq!(lcjxyixw.candidates[0].text, "了解一下", "{label}: `lcjxyixw` -> `了解一下`");
+            } else {
+                assert!(
+                    matches!(lcjxyixw.candidates[0].text.as_str(), "了解一下" | "瞭解一下"),
+                    "{label}: `lcjxyixw` top1 got {:?}",
+                    lcjxyixw.candidates[0].text
+                );
+            }
+            let uvjc = decode("uvjc", "");
+            if engine.has_neural() {
+                assert_eq!(uvjc.candidates[0].text, "睡觉", "{label}: `uvjc` -> `睡觉`");
+            } else if engine.has_fivegram() {
+                assert!(
+                    uvjc.candidates.iter().take(3).any(|c| c.text == "睡觉"),
+                    "{label}: 5g `uvjc` must keep `睡觉` in top 3 (contextless `水饺`/`谁叫`/`睡觉` tie), got {:?}",
+                    uvjc.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            } else {
+                assert!(
+                    uvjc.candidates.iter().any(|c| c.text == "睡觉"),
+                    "{label}: 3g `uvjc` must keep `睡觉` reachable, got {:?}",
+                    uvjc.candidates.iter().take(16).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(decode("uvjc", "去").candidates[0].text, "睡觉", "{label}: `去+uvjc` -> `睡觉`");
+            let isqi = decode("isqi", "");
+            assert!(
+                isqi.candidates.iter().take(3).any(|c| c.text == "重启"),
+                "{label}: `isqi` must keep `重启` in top 3, got {:?}",
+                isqi.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            let pianyi = decode("vegedsxihfpmyi", "");
+            if engine.has_neural() {
+                assert_eq!(pianyi.candidates[0].text, "这个东西很便宜", "{label}: `vegedsxihfpmyi` -> `这个东西很便宜`");
+            } else {
+                assert!(
+                    pianyi.candidates.iter().take(2).any(|c| c.text == "这个东西很便宜"),
+                    "{label}: `vegedsxihfpmyi` must keep `这个东西很便宜` in top 2, got {:?}",
+                    pianyi.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+            let moub = decode("moub", "");
+            assert!(
+                moub.candidates.iter().take(8).any(|c| c.text == "没收"),
+                "{label}: `moub` must keep `没收` on page 1, got {:?}",
+                moub.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            let lcjx = decode("lcjx", "");
+            if engine.has_neural() {
+                assert_eq!(lcjx.candidates[0].text, "了解", "{label}: `lcjx` -> `了解`");
+            } else {
+                assert!(
+                    lcjx.candidates.iter().take(3).any(|c| c.text == "了解")
+                        || lcjx.candidates.iter().take(3).any(|c| c.text == "瞭解"),
+                    "{label}: `lcjx` must keep `了解`/`瞭解` in top 3, got {:?}",
+                    lcjx.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+            let ctx_lcjx = decode("lcjx", "充分");
+            assert!(
+                ctx_lcjx.candidates.iter().take(2).any(|c| c.text == "了解"),
+                "{label}: `充分+lcjx` must keep `了解` in top 2, got {:?}",
+                ctx_lcjx.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert_eq!(decode("mude", "").candidates[0].text, "目的", "{label}: `mude` -> `目的`");
+            let mudiu = decode("mudiu", "");
+            assert!(
+                mudiu.candidates.iter().take(5).any(|c| c.text == "目的"),
+                "{label}: 3-key secondary `mudiu` must keep `目的` in top 5, got {:?}",
+                mudiu.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        };
+
+        // (a) Built-in 3-gram (always runs)
+        let eng_3g = Engine::load_from_dir_with_options(
+            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+        )
+        .expect("3g engine");
+        verify_engine(&eng_3g, "3g");
+
+        // (b) Optional real 5-gram and 5-gram + neural when available in `data_dir` or via env
+        let model_dir_env = std::env::var_os("TIGER_MODEL_DIR").map(PathBuf::from);
+        let find_model = |env_key: &str, candidates: &[&str]| -> Option<PathBuf> {
+            if let Some(p) = std::env::var_os(env_key).map(PathBuf::from).filter(|p| p.is_file()) {
+                return Some(p);
+            }
+            let dirs = std::iter::once(data_dir.clone()).chain(model_dir_env.clone());
+            for d in dirs {
+                for name in candidates {
+                    let p = d.join(name);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+        let fg_path = find_model("TIGER_FIVEGRAM_BIN", DEFAULT_FIVEGRAM_CANDIDATES);
+        let nn_path = find_model("TIGER_NEURAL_BIN", DEFAULT_NEURAL_CANDIDATES);
+        if let Some(fg) = fg_path.as_deref() {
+            let eng_5g = Engine::load_from_dir_with_options(
+                &data_dir, None, ModelSelection::Path(fg), &[], ModelSelection::Disabled, &[],
+            )
+            .expect("5g engine");
+            verify_engine(&eng_5g, "5g");
+
+            if let Some(nn) = nn_path.as_deref() {
+                let eng_nn = Engine::load_from_dir_with_options(
+                    &data_dir, None, ModelSelection::Path(fg), &[], ModelSelection::Path(nn), &[],
+                )
+                .expect("5g+neural engine");
+                verify_engine(&eng_nn, "5g+neural");
+            }
+        }
     }
 
     #[test]
