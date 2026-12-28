@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "streams": [
+    {
+      "id": "dev_v1",
+      "path": "benchmarks/learning/dev_stream.tsv",
+      "role": "dev",
+      "sha256": "5f5681a82c720da832b5867029759677f277b0197b421d2a5df9858a457849ee",
+      "description": "Development tuning stream for P0/P1 learning iteration"
+    },
+    {
+      "id": "eval_regression_v1",
+      "path": "benchmarks/learning/eval_stream.tsv",
+      "role": "eval_regression",
+      "sha256": "8cff35f6ae80ad0a65cb6c9eb8dc15331165760c40f07a1d8169e1ba2780d4f9",
+      "description": "Frozen regression stream (former v0 eval stream; retained for regression tracking after Round-3 历史->历时 fix)"
+    },
+    {
+      "id": "eval_accept_v1",
+      "path": "benchmarks/learning/eval_accept_v1.tsv",
+      "role": "eval_locked",
+      "sha256": "ab47be50a7404296678d09d60946068bafd3e277685703a787381f9d0d1a7a68",
+      "description": "Fresh untouched locked acceptance stream (0% sentence & entity overlap with dev_stream.tsv, eval_stream.tsv, adversarial_hijack.tsv, chime_holdout.tsv, wanxiang_suite.tsv, and hufu_100.txt)"
+    }
+  ]
+}

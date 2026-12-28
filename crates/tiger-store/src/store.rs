@@ -13,7 +13,7 @@ use tiger_types::{
 use crate::{
     compute_bigram_bonus, compute_legacy_habit_weight, forget_bigram_target, BigramSlot,
     DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot,
-    RowMutation, SqliteBatchMutations, DEFAULT_HABIT_HALF_LIFE_TICKS, MOHU_ZRM_CODE_PREFIX,
+    RowMutation, SqliteBatchMutations, MOHU_ZRM_CODE_PREFIX,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -53,12 +53,14 @@ pub(crate) enum WriteCmd {
         scheme: Option<InputScheme>,
         forgotten_at: u64,
         tomb_reset_floor: u64,
+        hlc_ts: u64,
         causal_gen: u64,
         reply: SyncSender<Result<(), String>>,
     },
     ClearHabits {
         cleared_at: u64,
         reset_floor: u64,
+        hlc_ts: u64,
         causal_gen: u64,
         clear_phrases: bool,
         clear_notebook: bool,
@@ -68,6 +70,7 @@ pub(crate) enum WriteCmd {
         scheme: InputScheme,
         cleared_at: u64,
         scheme_reset_floor: u64,
+        hlc_ts: u64,
         causal_gen: u64,
         clear_inline_phrases: bool,
         reply: SyncSender<Result<(), String>>,
@@ -75,6 +78,7 @@ pub(crate) enum WriteCmd {
     SyncSnapshotPersist {
         cleared_before_epoch: u64,
         reset_floor: u64,
+        hlc_ts: u64,
         causal_gen: u64,
         scheme_floors: Vec<UserSyncSchemeFloor>,
         forget_tombstones: Vec<UserSyncForgetTombstone>,
@@ -116,16 +120,29 @@ fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>, String> {
         .map(|v| v.min(i64::MAX as u64)))
 }
 
-fn upsert_meta_u64_max(tx: &rusqlite::Transaction<'_>, key: &str, value: u64) -> rusqlite::Result<()> {
-    let clamped = value.min(i64::MAX as u64);
-    tx.execute(
-        "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = CASE
-             WHEN CAST(excluded.value AS INTEGER) > CAST(store_meta.value AS INTEGER) THEN excluded.value
-             ELSE store_meta.value
-         END",
-        params![key, clamped.to_string()],
-    )?;
+fn read_meta_u64_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<Option<u64>> {
+    Ok(tx
+        .query_row("SELECT value FROM store_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.min(i64::MAX as u64)))
+}
+
+fn upsert_meta_hlc_pair(tx: &rusqlite::Transaction<'_>, hlc_ts: u64, causal_gen: u64) -> rusqlite::Result<()> {
+    let old_ts = read_meta_u64_tx(tx, "hlc_ts")?.unwrap_or(0);
+    let old_gen = read_meta_u64_tx(tx, "causal_gen")?.unwrap_or(0);
+    let new_ts = hlc_ts.min(i64::MAX as u64);
+    let new_gen = causal_gen.min(i64::MAX as u64);
+    if (new_ts, new_gen) > (old_ts, old_gen) {
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('hlc_ts', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![new_ts.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('causal_gen', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![new_gen.to_string()],
+        )?;
+    }
     Ok(())
 }
 
@@ -213,20 +230,46 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, Strin
                 .map_err(|e| format!("Failed migrating user_bigrams.write_gen: {e}"))?;
         }
 
-        // B2: Unconditionally neutralize legacy v3 `reset_floor` to 0 while preserving it in `causal_gen`,
-        // matching legacy v1/v2 snapshot normalization (R-B1): in schema v3 (`046a878`), `reset_floor`
-        // was bumped by scheme-only clears and single-item forgets too, so a nonzero `cleared_before_epoch`
-        // does not prove `old_rf` was a global clear generation. Pre-upgrade global clears remain enforced
-        // via `cleared_before_epoch`.
+        // B2: Normalize ALL legacy v3 floors (`store_meta.reset_floor`, `sync_scheme_floors.reset_floor`,
+        // AND `sync_forget_tombstones.reset_floor`) to 0 (preserving their original epoch-only semantics
+        // so valid same-second post-clear writes with legacy `write_gen = 0` are never suppressed),
+        // while folding their legacy counters and max observed timestamp into durable HLC `(hlc_ts, causal_gen)`.
+        let old_ce = read_meta_u64(&tx, "cleared_before_epoch")?.unwrap_or(0);
         let old_rf = read_meta_u64(&tx, "reset_floor")?.unwrap_or(0);
+        let mut mig_ts = old_ce;
+        let mut mig_gen = old_rf;
+        for (ce, rf) in query_rows(&tx, "SELECT cleared_before_epoch, reset_floor FROM sync_scheme_floors", |r| {
+            Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64))
+        })? {
+            mig_ts = mig_ts.max(ce);
+            mig_gen = mig_gen.max(rf);
+        }
+        for (ft, rf) in query_rows(&tx, "SELECT forgotten_at_secs, reset_floor FROM sync_forget_tombstones", |r| {
+            Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64))
+        })? {
+            mig_ts = mig_ts.max(ft);
+            mig_gen = mig_gen.max(rf);
+        }
+        for tbl in ["code_habits", "user_bigrams", "negative_feedback", "personal_entities", "draft_phrases"] {
+            let max_t: i64 = tx
+                .query_row(&format!("SELECT COALESCE(MAX(updated_at), 0) FROM {tbl}"), [], |r| r.get(0))
+                .map_err(|e| format!("Migrate max updated_at {tbl}: {e}"))?;
+            mig_ts = mig_ts.max(max_t.max(0) as u64);
+        }
+        if mig_ts > 0 || mig_gen > 0 {
+            upsert_meta_hlc_pair(&tx, mig_ts, mig_gen).map_err(|e| format!("Migrate HLC: {e}"))?;
+        }
         if old_rf > 0 {
-            upsert_meta_u64_max(&tx, "causal_gen", old_rf).map_err(|e| format!("Migrate causal_gen: {e}"))?;
             tx.execute(
                 "INSERT INTO store_meta (key, value) VALUES ('reset_floor', '0') ON CONFLICT(key) DO UPDATE SET value = '0'",
                 [],
             )
             .map_err(|e| format!("Reset ambiguous legacy v3 reset_floor: {e}"))?;
         }
+        tx.execute("UPDATE sync_scheme_floors SET reset_floor = 0 WHERE reset_floor != 0", [])
+            .map_err(|e| format!("Normalize legacy v3 sync_scheme_floors.reset_floor: {e}"))?;
+        tx.execute("UPDATE sync_forget_tombstones SET reset_floor = 0 WHERE reset_floor != 0", [])
+            .map_err(|e| format!("Normalize legacy v3 sync_forget_tombstones.reset_floor: {e}"))?;
     }
 
     tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '4') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
@@ -332,8 +375,8 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
         }
     }
 
-    if let Some(cg) = m.causal_gen {
-        upsert_meta_u64_max(tx, "causal_gen", cg)?;
+    if let Some((hlc_ts, cg)) = m.hlc {
+        upsert_meta_hlc_pair(tx, hlc_ts, cg)?;
     }
     Ok(())
 }
@@ -459,7 +502,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                 WriteCmd::DeletePhrase { id, reply } => {
                     let _ = reply.send(conn.execute("DELETE FROM custom_phrases WHERE id = ?1", params![id]).map(|_| ()).map_err(|e| format!("Delete phrase #{id}: {e}")));
                 }
-                WriteCmd::ForgetHabit { query, scheme, forgotten_at, tomb_reset_floor, causal_gen, reply } => {
+                WriteCmd::ForgetHabit { query, scheme, forgotten_at, tomb_reset_floor, hlc_ts, causal_gen, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("forget_habit tx: {e}"))?;
                         match scheme {
@@ -583,13 +626,13 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             params![&query, scheme_opt_to_db(scheme), forgotten_at as i64, tomb_reset_floor as i64],
                         )
                         .map_err(|e| format!("forget_habit tombstone: {e}"))?;
-                        upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
-                            .map_err(|e| format!("forget_habit causal_gen: {e}"))?;
+                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                            .map_err(|e| format!("forget_habit hlc: {e}"))?;
                         tx.commit().map_err(|e| format!("forget_habit commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::ClearHabits { cleared_at, reset_floor, causal_gen, clear_phrases, clear_notebook, reply } => {
+                WriteCmd::ClearHabits { cleared_at, reset_floor, hlc_ts, causal_gen, clear_phrases, clear_notebook, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("clear_habits tx: {e}"))?;
                         tx.execute_batch("DELETE FROM code_habits; DELETE FROM user_bigrams; DELETE FROM negative_feedback; DELETE FROM personal_entities; DELETE FROM draft_phrases;")
@@ -614,15 +657,15 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             params![reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
                         )
                         .map_err(|e| format!("clear_habits reset_floor: {e}"))?;
-                        upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
-                            .map_err(|e| format!("clear_habits causal_gen: {e}"))?;
+                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                            .map_err(|e| format!("clear_habits hlc: {e}"))?;
                         if clear_phrases { tx.execute_batch("DELETE FROM custom_phrases;").map_err(|e| format!("clear custom_phrases: {e}"))?; }
                         if clear_notebook { tx.execute_batch("DELETE FROM lookup_notebook;").map_err(|e| format!("clear lookup_notebook: {e}"))?; }
                         tx.commit().map_err(|e| format!("clear_habits commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::ClearSchemeHabits { scheme, cleared_at, scheme_reset_floor, causal_gen, clear_inline_phrases, reply } => {
+                WriteCmd::ClearSchemeHabits { scheme, cleared_at, scheme_reset_floor, hlc_ts, causal_gen, clear_inline_phrases, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("clear_scheme_habits tx: {e}"))?;
                         match scheme {
@@ -680,13 +723,13 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             params![scheme.as_str(), cleared_at as i64, scheme_reset_floor as i64],
                         )
                         .map_err(|e| format!("clear_scheme_habits tombstones: {e}"))?;
-                        upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
-                            .map_err(|e| format!("clear_scheme_habits causal_gen: {e}"))?;
+                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                            .map_err(|e| format!("clear_scheme_habits hlc: {e}"))?;
                         tx.commit().map_err(|e| format!("clear_scheme_habits commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
+                WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, hlc_ts, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("sync import tx: {e}"))?;
                         tx.execute(
@@ -699,8 +742,8 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             params![reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
                         )
                         .map_err(|e| format!("sync import reset_floor: {e}"))?;
-                        upsert_meta_u64_max(&tx, "causal_gen", causal_gen)
-                            .map_err(|e| format!("sync import causal_gen: {e}"))?;
+                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                            .map_err(|e| format!("sync import hlc: {e}"))?;
                         tx.execute_batch("DELETE FROM sync_scheme_floors; DELETE FROM sync_forget_tombstones;")
                             .map_err(|e| format!("sync import clear tombstones: {e}"))?;
                         for sf in &scheme_floors {
@@ -818,23 +861,26 @@ fn maybe_seed_starter_phrases(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: u64) -> Result<HotCache, String> {
+fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick: u64) -> Result<HotCache, String> {
     let cleared_before_epoch = read_meta_u64(conn, "cleared_before_epoch")?.unwrap_or(0);
     let reset_floor = read_meta_u64(conn, "reset_floor")?.unwrap_or(0);
-    let mut max_gen = read_meta_u64(conn, "causal_gen")?.unwrap_or(0).max(reset_floor);
+    let meta_hlc_ts = read_meta_u64(conn, "hlc_ts")?.unwrap_or(0);
+    let meta_causal_gen = read_meta_u64(conn, "causal_gen")?.unwrap_or(0);
     let mut cache = HotCache {
         cleared_before_epoch,
         reset_floor,
-        causal_gen: max_gen,
+        hlc_ts: meta_hlc_ts,
+        causal_gen: meta_causal_gen,
         ..HotCache::default()
     };
+    cache.hlc_observe(cleared_before_epoch, reset_floor);
 
     for (rc, ctx, surf, pos, locked, neg, w, last_tick, ts, wg) in query_rows(
         conn,
         "SELECT raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen FROM code_habits",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u32, r.get::<_, i64>(5)?.max(0) as u32, r.get::<_, f64>(6)?, r.get::<_, i64>(7)?.max(0) as u64, r.get::<_, i64>(8)?.max(0) as u64, r.get::<_, i64>(9)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(wg);
+        cache.hlc_observe(ts, wg);
         let weight = if schema_version < 2 && w == 0.0 && (pos > 0 || locked > 0 || neg > 0) {
             compute_legacy_habit_weight(&ctx, pos, locked, neg)
         } else if w.is_finite() { w } else { 0.0 };
@@ -846,7 +892,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         "SELECT scheme, left_char, right_char, hits, weight, last_tick, updated_at, write_gen FROM user_bigrams",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(wg);
+        cache.hlc_observe(ts, wg);
         let scheme = InputScheme::parse(&scheme_str).unwrap_or(InputScheme::Tiger);
         let (mut lc, mut rc) = (l_str.chars(), r_str.chars());
         if let (Some(c1), None, Some(c2), None) = (lc.next(), lc.next(), rc.next(), rc.next()) {
@@ -875,7 +921,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         "SELECT raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen FROM negative_feedback",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(wg);
+        cache.hlc_observe(ts, wg);
         if !rc.is_empty() && !rej.is_empty() && !pref.is_empty() && rej != pref {
             let weight = if schema_version < 2 && w == 0.0 && count > 0 { count as f64 } else if w.is_finite() { w.max(0.0) } else { 0.0 };
             cache.negative_feedback.entry(rc).or_default().insert((rej, pref), NegFeedbackSlot { count, weight, last_tick, updated_at: ts, write_gen: wg });
@@ -887,7 +933,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         "SELECT raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen FROM personal_entities",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u64, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(wg);
+        cache.hlc_observe(ts, wg);
         if !rc.is_empty() && !surf.is_empty() && confirmations > 0 && w.is_finite() && w > 0.0 {
             cache.put_personal_entity(&rc, &surf, PersonalEntitySlot { weight: w, confirmations, last_tick, updated_at: ts, write_gen: wg });
         }
@@ -909,7 +955,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
             ))
         },
     )? {
-        max_gen = max_gen.max(wg);
+        cache.hlc_observe(ts, wg);
         if !rc.is_empty() && !surf.is_empty() && hits > 0 {
             let pending_jump = if pj.is_finite() && pj > 0.0 { pj } else { 0.0 };
             cache.draft_phrases.entry(rc).or_default().insert(
@@ -924,7 +970,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         "SELECT scheme, cleared_before_epoch, reset_floor FROM sync_scheme_floors",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(rfloor);
+        cache.hlc_observe(cleared_epoch, rfloor);
         if let Some(scheme) = InputScheme::parse(&scheme_str) {
             cache.scheme_floors.insert(
                 scheme,
@@ -938,7 +984,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         "SELECT query, scheme, forgotten_at_secs, reset_floor FROM sync_forget_tombstones",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u64, r.get::<_, i64>(3)?.max(0) as u64)),
     )? {
-        max_gen = max_gen.max(rfloor);
+        cache.hlc_observe(forgotten_at, rfloor);
         if !query.is_empty() {
             let scheme = scheme_opt_from_db(&scheme_str);
             cache.forget_tombstones.insert(
@@ -948,15 +994,8 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, initial_tick: 
         }
     }
 
-    cache.causal_gen = max_gen;
-    let mut fanout_mutations = SqliteBatchMutations::default();
-    cache.enforce_all_habit_fanouts(initial_tick, DEFAULT_HABIT_HALF_LIFE_TICKS, &mut fanout_mutations);
-    if !fanout_mutations.is_empty() {
-        let tx = conn.transaction().map_err(|e| format!("Load fanout cleanup tx: {e}"))?;
-        apply_batch_mutations_tx(&tx, &fanout_mutations).map_err(|e| format!("Load fanout cleanup: {e}"))?;
-        tx.commit().map_err(|e| format!("Load fanout cleanup commit: {e}"))?;
-    }
-
+    // M3: Do NOT destructively truncate `code_habits` on load; the Top-10 fanout bound is enforced
+    // as a deterministic active scoring view (`is_in_top_k_habits`) so CRDT merges stay order-independent.
     cache.rebuild_reject_tail_index();
     Ok(cache)
 }

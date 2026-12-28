@@ -16,7 +16,7 @@ use bench_common::{
     normalize_target_sentence, strip_spaces, wilson_95_ci, ArgCursor, CodeMode, Rng64,
     SentenceCase,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tiger_core::learning::is_symmetry_only_diff;
 use tiger_core::{Engine, Session};
 use tiger_store::MOHU_ZRM_CODE_PREFIX;
@@ -116,14 +116,93 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn classify_stream_role(path: &Path) -> &'static str {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if name.contains("eval_stream") {
-        "eval_locked"
-    } else if name.contains("dev_stream") {
-        "dev"
+#[derive(Debug, Clone, Deserialize)]
+struct StreamManifestEntry {
+    id: String,
+    #[allow(dead_code)]
+    path: String,
+    role: String,
+    sha256: String,
+    #[allow(dead_code)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StreamManifest {
+    schema_version: u32,
+    streams: Vec<StreamManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedStreamIdentity {
+    role: String,
+    manifest_id: Option<String>,
+    manifest_verified: bool,
+    manifest_path: Option<String>,
+}
+
+fn load_stream_manifest(path: &Path) -> Result<StreamManifest, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading stream manifest {}: {e}", path.display()))?;
+    let manifest: StreamManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed parsing stream manifest {}: {e}", path.display()))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported stream manifest schema_version {} in {} (expected 1)",
+            manifest.schema_version,
+            path.display()
+        ));
+    }
+    Ok(manifest)
+}
+
+/// M9: Resolve stream identity strictly from its verified SHA-256 digest in a versioned manifest.
+/// Filenames NEVER grant `eval_locked` status; any unrecognized digest is classified as `custom`.
+fn resolve_stream_identity(
+    stream_sha256: &str,
+    manifest_opt: Option<(&Path, &StreamManifest)>,
+) -> ResolvedStreamIdentity {
+    if let Some((mpath, manifest)) = manifest_opt {
+        let mpath_str = Some(mpath.display().to_string());
+        if let Some(entry) = manifest
+            .streams
+            .iter()
+            .find(|e| e.sha256.eq_ignore_ascii_case(stream_sha256))
+        {
+            return ResolvedStreamIdentity {
+                role: entry.role.clone(),
+                manifest_id: Some(entry.id.clone()),
+                manifest_verified: true,
+                manifest_path: mpath_str,
+            };
+        }
+        return ResolvedStreamIdentity {
+            role: "custom".to_string(),
+            manifest_id: None,
+            manifest_verified: false,
+            manifest_path: mpath_str,
+        };
+    }
+    ResolvedStreamIdentity {
+        role: "custom".to_string(),
+        manifest_id: None,
+        manifest_verified: false,
+        manifest_path: None,
+    }
+}
+
+/// M8: Return the trailing `max_chars` characters of `s` without allocating.
+#[inline]
+fn history_tail_chars(s: &str, max_chars: usize) -> &str {
+    let total = s.chars().count();
+    if total <= max_chars {
+        s
     } else {
-        "custom"
+        let byte_start = s
+            .char_indices()
+            .nth(total - max_chars)
+            .map_or(0, |(b, _)| b);
+        &s[byte_start..]
     }
 }
 
@@ -277,6 +356,8 @@ struct Args {
     neural_bo_gate: Option<f32>,
     packs: Vec<String>,
     stream_path: PathBuf,
+    manifest_path: Option<PathBuf>,
+    require_locked_eval: bool,
     holdout_paths: Vec<PathBuf>,
     persona: Persona,
     noise_keep_rate: f64,
@@ -306,6 +387,8 @@ impl Args {
         let (mut neural_lambda, mut neural_gamma, mut neural_bo_gate) = (None, None, None);
         let mut packs = Vec::new();
         let mut stream_path = PathBuf::from("benchmarks/learning/dev_stream.tsv");
+        let mut manifest_path = None;
+        let mut require_locked_eval = false;
         let mut holdout_paths = Vec::new();
         let mut persona = Persona::Aux;
         let mut noise_keep_rate = 0.0_f64;
@@ -354,6 +437,8 @@ impl Args {
                     packs.push(p.to_string());
                 }
                 "--stream" => stream_path = cur.path("--stream")?,
+                "--manifest" => manifest_path = Some(cur.path("--manifest")?),
+                "--require-locked-eval" => require_locked_eval = true,
                 "--holdout" => holdout_paths.push(cur.path("--holdout")?),
                 "--persona" => persona = Persona::parse(cur.val("--persona")?)?,
                 "--noise-keep-rate" => {
@@ -388,6 +473,8 @@ impl Args {
             neural_bo_gate,
             packs,
             stream_path,
+            manifest_path,
+            require_locked_eval,
             holdout_paths,
             persona,
             noise_keep_rate,
@@ -415,7 +502,9 @@ OPTIONS:\n\
   --beam-width <N>         Override decoder beam width\n\
   --neural <path>          Load a neural reranker binary\n\
   --no-neural              Disable neural reranker\n\
-  --stream <path>          Streaming learning TSV (default: benchmarks/learning/dev_stream.tsv; locked: eval_stream.tsv)\n\
+  --stream <path>          Streaming learning TSV (default: benchmarks/learning/dev_stream.tsv)\n\
+  --manifest <path>        Pinned SHA-256 stream manifest JSON (auto-detects manifest.json next to stream)\n\
+  --require-locked-eval    Fail gate unless --stream SHA-256 matches a manifest entry with role=eval_locked\n\
   --holdout <path>         Post-learn paired holdout corpus (repeatable; must be disjoint from --stream)\n\
   --persona <mode>         User simulation persona: select | aux (amend reserved for Wave 2)\n\
   --noise-keep-rate <f64>  Probability of un-reverted mis-click on normal turns in [0, 1]\n\
@@ -430,8 +519,10 @@ OPTIONS:\n\
     );
 }
 
-fn load_stream(path: &Path) -> Result<Vec<StreamTurn>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed reading stream {}: {e}", path.display()))?;
+/// M9: Parse stream turns from the EXACT byte slice hashed for provenance (zero TOCTOU).
+fn parse_stream_bytes(bytes: &[u8], source_label: &Path) -> Result<Vec<StreamTurn>, String> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|e| format!("stream {} is not valid UTF-8: {e}", source_label.display()))?;
     let mut turns = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -440,13 +531,13 @@ fn load_stream(path: &Path) -> Result<Vec<StreamTurn>, String> {
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
         if cols.len() < 4 {
-            return Err(format!("{}:{}: expected >= 4 tab-separated columns", path.display(), idx + 1));
+            return Err(format!("{}:{}: expected >= 4 tab-separated columns", source_label.display(), idx + 1));
         }
         let stream_id = cols[0].trim().to_string();
         let turn_kind = TurnKind::parse(cols[1].trim())
-            .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+            .map_err(|e| format!("{}:{}: {e}", source_label.display(), idx + 1))?;
         let session_op = SessionOp::parse(cols[2].trim())
-            .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+            .map_err(|e| format!("{}:{}: {e}", source_label.display(), idx + 1))?;
         let target_text = normalize_target_sentence(cols[3].trim());
         if target_text.is_empty() {
             continue;
@@ -602,6 +693,83 @@ fn store_probe_stamp(engine: &Engine) -> ((u64, u64), u64, usize) {
     (store.scoring_revision(), store.commit_tick(), store.summary().notebook_count)
 }
 
+/// M5: Strict `< 1e-9` parity audit across the COMPLETE pre-pagination post-rerank candidate list
+/// `(text, consumed_keys, final_score)` covering all ranks (1..=32+), not only visible page 0.
+fn check_candidate_audit_parity(
+    prefix_keys: &str,
+    stage2_ran: bool,
+    inc_audit: &[(String, usize, f64)],
+    cold_audit: &[(String, usize, f64)],
+    neural_summary: &mut NeuralParitySummary,
+) -> bool {
+    const STRICT_TOL: f64 = 1e-9;
+
+    if inc_audit.len() != cold_audit.len() {
+        if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+            eprintln!(
+                "PARITY AUDIT LEN MISMATCH prefix='{prefix_keys}' stage2={stage2_ran} inc={} cold={}",
+                inc_audit.len(),
+                cold_audit.len()
+            );
+        }
+        return false;
+    }
+
+    if stage2_ran {
+        neural_summary.stage2_prefixes_checked += 1;
+    }
+    let mut prefix_had_neural_fp_drift = false;
+    let mut ok = true;
+    for (i, ((a_text, a_keys, a_score), (b_text, b_keys, b_score))) in
+        inc_audit.iter().zip(cold_audit).enumerate()
+    {
+        if a_text != b_text || a_keys != b_keys || !a_score.is_finite() || !b_score.is_finite() {
+            ok = false;
+            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+                eprintln!(
+                    "PARITY AUDIT IDENTITY/FINITE MISMATCH prefix='{prefix_keys}' rank={} stage2={stage2_ran} inc=({}, {}, {:.12}) cold=({}, {}, {:.12})",
+                    i + 1, a_text, a_keys, a_score, b_text, b_keys, b_score
+                );
+            }
+            break;
+        }
+        let diff = (a_score - b_score).abs();
+        if stage2_ran {
+            if diff > neural_summary.stage2_max_abs_diff {
+                neural_summary.stage2_max_abs_diff = diff;
+            }
+            if diff >= STRICT_TOL {
+                prefix_had_neural_fp_drift = true;
+                if neural_summary.drift_samples.len() < 10 {
+                    neural_summary.drift_samples.push(NeuralFpDriftSample {
+                        prefix: prefix_keys.to_string(),
+                        rank: i + 1,
+                        text: a_text.clone(),
+                        inc_score: *a_score,
+                        cold_score: *b_score,
+                        abs_diff: diff,
+                        stage2_ran: true,
+                    });
+                }
+            }
+        }
+        if !diff.is_finite() || diff >= STRICT_TOL {
+            ok = false;
+            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+                eprintln!(
+                    "PARITY STRICT 1e-9 MISMATCH prefix='{prefix_keys}' rank={} stage2={stage2_ran} inc=({}, {:.12}) cold=({}, {:.12}) diff={:.3e}",
+                    i + 1, a_text, a_score, b_text, b_score, diff
+                );
+            }
+            break;
+        }
+    }
+    if prefix_had_neural_fp_drift {
+        neural_summary.stage2_prefixes_over_1e9 += 1;
+    }
+    ok
+}
+
 fn check_prefix_reuse_parity(
     engine: &Engine,
     cfg: &DecodeConfig,
@@ -613,29 +781,44 @@ fn check_prefix_reuse_parity(
     probe_mutation_errs: &mut usize,
 ) -> bool {
     const STRICT_TOL: f64 = 1e-9;
+    const HIST_KEEP_CHARS: usize = 128;
 
     let stamp_before = store_probe_stamp(engine);
     let mut cold = Session::new_readonly(cfg.clone());
     if !left_ctx.is_empty() {
         cold.seed_history_exact(left_ctx);
     }
+    // M8: Derive cold byte offset from the ACTUAL seeded history (which caps at 128 chars)
+    // and compare per-session committed deltas + 128-char history tails so >128-char continuous
+    // sessions never produce false PrefixReuse failures.
+    let inc_hist_before_len = left_ctx.len();
+    let cold_hist_before_len = cold.committed_history().len();
     let cold_snap = cold.handle_sequence_fast(engine, prefix_keys);
     if store_probe_stamp(engine) != stamp_before {
         *probe_mutation_errs += 1;
     }
 
+    let inc_commit_delta = inc_snap.committed_history.get(inc_hist_before_len..);
+    let cold_commit_delta = cold_snap.committed_history.get(cold_hist_before_len..);
+    let hist_tail_eq = history_tail_chars(&inc_snap.committed_history, HIST_KEEP_CHARS)
+        == history_tail_chars(&cold_snap.committed_history, HIST_KEEP_CHARS);
+
     let (inc_stage2, _, _) = inc_session.last_step_telemetry();
     let (cold_stage2, _, _) = cold.last_step_telemetry();
     if inc_stage2 != cold_stage2
-        || inc_snap.committed_history != cold_snap.committed_history
+        || inc_commit_delta.is_none()
+        || inc_commit_delta != cold_commit_delta
+        || !hist_tail_eq
         || inc_snap.active_key_count != cold_snap.active_key_count
         || inc_snap.total_pages != cold_snap.total_pages
         || inc_snap.candidates.len() != cold_snap.candidates.len()
     {
         if env::var_os("TIGER_DEBUG_PARITY").is_some() {
             eprintln!(
-                "PARITY META MISMATCH prefix='{prefix_keys}' stage2=({inc_stage2},{cold_stage2}) ctx_len={} inc=({},{},{}) cold=({},{},{})",
+                "PARITY META MISMATCH prefix='{prefix_keys}' stage2=({inc_stage2},{cold_stage2}) ctx_len={} delta_eq={} tail_eq={} inc=({},{},{}) cold=({},{},{})",
                 left_ctx.chars().count(),
+                inc_commit_delta == cold_commit_delta,
+                hist_tail_eq,
                 inc_snap.active_key_count, inc_snap.total_pages, inc_snap.candidates.len(),
                 cold_snap.active_key_count, cold_snap.total_pages, cold_snap.candidates.len(),
             );
@@ -691,58 +874,29 @@ fn check_prefix_reuse_parity(
         return false;
     }
 
-    if inc_stage2 {
-        neural_summary.stage2_prefixes_checked += 1;
+    // M5: Compare the COMPLETE pre-pagination post-rerank candidate list (`candidate_final_audit`),
+    // ensuring ranks 9..=32+ are audited identically to page 0.
+    let inc_audit = &inc_telem.candidate_final_audit;
+    let cold_audit = &cold_telem.candidate_final_audit;
+    if inc_audit.len() < inc_snap.candidates.len() || cold_audit.len() < cold_snap.candidates.len() {
+        return false;
     }
-    let mut prefix_had_neural_fp_drift = false;
-    let mut ok = true;
-    for (i, (a, b)) in inc_snap.candidates.iter().zip(&cold_snap.candidates).enumerate() {
-        if a.text != b.text || !a.score.is_finite() || !b.score.is_finite() {
-            ok = false;
-            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
-                eprintln!(
-                    "PARITY TEXT/FINITE MISMATCH prefix='{prefix_keys}' rank={} stage2={inc_stage2} inc=({}, {:.12}) cold=({}, {:.12})",
-                    i + 1, a.text, a.score, b.text, b.score
-                );
-            }
-            break;
-        }
-        let diff = (a.score - b.score).abs();
-        if inc_stage2 {
-            if diff > neural_summary.stage2_max_abs_diff {
-                neural_summary.stage2_max_abs_diff = diff;
-            }
-            if diff >= STRICT_TOL {
-                prefix_had_neural_fp_drift = true;
-                if neural_summary.drift_samples.len() < 10 {
-                    neural_summary.drift_samples.push(NeuralFpDriftSample {
-                        prefix: prefix_keys.to_string(),
-                        rank: i + 1,
-                        text: a.text.clone(),
-                        inc_score: a.score,
-                        cold_score: b.score,
-                        abs_diff: diff,
-                        stage2_ran: true,
-                    });
-                }
-            }
-        }
-        // B8: Strict `< 1e-9` final-score parity unconditionally across BOTH Stage-1 and Stage-2.
-        if !diff.is_finite() || diff >= STRICT_TOL {
-            ok = false;
-            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
-                eprintln!(
-                    "PARITY STRICT 1e-9 MISMATCH prefix='{prefix_keys}' rank={} stage2={inc_stage2} inc=({}, {:.12}) cold=({}, {:.12}) diff={:.3e}",
-                    i + 1, a.text, a.score, b.text, b.score, diff
-                );
-            }
-            break;
+    if !check_candidate_audit_parity(prefix_keys, inc_stage2, inc_audit, cold_audit, neural_summary) {
+        return false;
+    }
+
+    // Cross-check visible page-0 snapshot matches cold page-0 snapshot as well.
+    for (a, b) in inc_snap.candidates.iter().zip(&cold_snap.candidates) {
+        if a.text != b.text
+            || a.consumed_keys != b.consumed_keys
+            || !a.score.is_finite()
+            || !b.score.is_finite()
+            || (a.score - b.score).abs() >= STRICT_TOL
+        {
+            return false;
         }
     }
-    if prefix_had_neural_fp_drift {
-        neural_summary.stage2_prefixes_over_1e9 += 1;
-    }
-    ok
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -903,7 +1057,7 @@ fn top1_has_active_draft_overlapping(
     false
 }
 
-/// Run a strictly read-only matched-context NOLEARN counterfactual decode at `left_ctx` (R-M7/R-M9/M5).
+/// Run a strictly read-only matched-context NOLEARN counterfactual decode at `left_ctx` (R-M7/R-M9/M5/M8).
 fn eval_matched_nolearn_hit(
     engine: &Engine,
     cfg: &DecodeConfig,
@@ -919,7 +1073,8 @@ fn eval_matched_nolearn_hit(
     if !left_ctx.is_empty() {
         cold.seed_history_exact(left_ctx);
     }
-    let hist_before_len = left_ctx.len();
+    // M8: Derive byte offset from the ACTUAL seeded history (which caps at 128 chars).
+    let hist_before_len = cold.committed_history().len();
     let snap = cold.handle_sequence_fast(engine, keys);
     if store_probe_stamp(engine) != stamp_before {
         *probe_mutation_errs += 1;
@@ -930,7 +1085,7 @@ fn eval_matched_nolearn_hit(
     strip_spaces(&agg) == target_cmp
 }
 
-/// Run a strictly read-only draft-disabled counterfactual at `left_ctx` for causal draft attribution (R-M10/M5).
+/// Run a strictly read-only draft-disabled counterfactual at `left_ctx` for causal draft attribution (R-M10/M5/M8).
 fn eval_matched_draft_disabled_hit(
     engine: &Engine,
     cfg: &DecodeConfig,
@@ -945,7 +1100,8 @@ fn eval_matched_draft_disabled_hit(
     if !left_ctx.is_empty() {
         cold.seed_history_exact(left_ctx);
     }
-    let hist_before_len = left_ctx.len();
+    // M8: Derive byte offset from the ACTUAL seeded history (which caps at 128 chars).
+    let hist_before_len = cold.committed_history().len();
     let snap = cold.handle_sequence_fast(engine, keys);
     if store_probe_stamp(engine) != stamp_before {
         *probe_mutation_errs += 1;
@@ -1102,10 +1258,10 @@ fn clopper_pearson_upper_95(k: usize, n: usize) -> Option<f64> {
     Some(hi)
 }
 
-fn bootstrap_ratio_ci_95(pairs: &[(usize, usize)], seed: u64) -> (f64, f64) {
+fn bootstrap_ratio_ci_95(pairs: &[(usize, usize)], seed: u64) -> Option<(f64, f64)> {
     let n = pairs.len();
     if n == 0 {
-        return (0.0, 0.0);
+        return None;
     }
     let mut rng = Rng64::new(seed ^ 0xA5A5_5A5A_1234_5678);
     let mut samples = Vec::with_capacity(1000);
@@ -1119,27 +1275,53 @@ fn bootstrap_ratio_ci_95(pairs: &[(usize, usize)], seed: u64) -> (f64, f64) {
         samples.push(if den > 0 { num as f64 / den as f64 } else { 0.0 });
     }
     samples.sort_by(|a, b| a.total_cmp(b));
-    (samples[25], samples[975])
+    Some((samples[25], samples[975]))
 }
 
-/// Paired turn-level bootstrap 95% CI for `(LEARN overhead KSPC) - (NOLEARN overhead KSPC)`.
-fn bootstrap_paired_ratio_diff_ci_95(
+/// M6: Paired turn-level ratio statistics and 95% bootstrap CI computed on the EXACT SAME
+/// jointly valid turn population, returning `None` (never a synthetic `(0.0, 0.0)`) when 0 paired turns exist.
+#[derive(Debug, Clone, Copy)]
+struct PairedRatioStats {
+    paired_turns: usize,
+    learn_ratio: Option<f64>,
+    nolearn_ratio: Option<f64>,
+    delta: Option<f64>,
+    delta_ci95: Option<(f64, f64)>,
+}
+
+fn paired_ratio_stats_and_ci_95(
     learn_pairs: &[Option<(usize, usize)>],
     nolearn_pairs: &[Option<(usize, usize)>],
     seed: u64,
-) -> (f64, f64) {
+) -> PairedRatioStats {
     let paired: Vec<(usize, usize, usize)> = learn_pairs
         .iter()
         .zip(nolearn_pairs)
         .filter_map(|(l, nl)| match (*l, *nl) {
-            (Some((lo, ld)), Some((nlo, _))) => Some((lo, nlo, ld)),
+            (Some((lo, ld)), Some((nlo, nld))) if ld > 0 && ld == nld => Some((lo, nlo, ld)),
             _ => None,
         })
         .collect();
     let n = paired.len();
     if n == 0 {
-        return (0.0, 0.0);
+        return PairedRatioStats {
+            paired_turns: 0,
+            learn_ratio: None,
+            nolearn_ratio: None,
+            delta: None,
+            delta_ci95: None,
+        };
     }
+    let (mut l_tot, mut nl_tot, mut den_tot) = (0usize, 0usize, 0usize);
+    for &(lo, nlo, d) in &paired {
+        l_tot += lo;
+        nl_tot += nlo;
+        den_tot += d;
+    }
+    let learn_ratio = l_tot as f64 / den_tot as f64;
+    let nolearn_ratio = nl_tot as f64 / den_tot as f64;
+    let delta = learn_ratio - nolearn_ratio;
+
     let mut rng = Rng64::new(seed ^ 0x5A5A_A5A5_8765_4321);
     let mut samples = Vec::with_capacity(1000);
     for _ in 0..1000 {
@@ -1150,15 +1332,16 @@ fn bootstrap_paired_ratio_diff_ci_95(
             nl_num += paired[idx].1;
             den += paired[idx].2;
         }
-        let delta = if den > 0 {
-            (l_num as f64 - nl_num as f64) / den as f64
-        } else {
-            0.0
-        };
-        samples.push(delta);
+        samples.push((l_num as f64 - nl_num as f64) / den as f64);
     }
     samples.sort_by(|a, b| a.total_cmp(b));
-    (samples[25], samples[975])
+    PairedRatioStats {
+        paired_turns: n,
+        learn_ratio: Some(learn_ratio),
+        nolearn_ratio: Some(nolearn_ratio),
+        delta: Some(delta),
+        delta_ci95: Some((samples[25], samples[975])),
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1249,6 +1432,7 @@ struct LearningBenchReport {
     enabled_packs: Vec<String>,
     persona: String,
     release_gated: bool,
+    acceptance_suite_complete: bool,
     noise_keep_rate: f64,
     noise_keep_requested: usize,
     noise_keep_realized: usize,
@@ -1261,6 +1445,9 @@ struct LearningBenchReport {
     resolved_neural_params: Option<ResolvedNeuralParams>,
     stream: String,
     stream_role: String,
+    stream_manifest_id: Option<String>,
+    stream_manifest_verified: bool,
+    stream_manifest_path: Option<String>,
     stream_sha256: String,
     stream_turns: usize,
     stream_evaluated: usize,
@@ -1272,20 +1459,26 @@ struct LearningBenchReport {
     total_kspc: f64,
     nolearn_overhead_kspc: f64,
     overhead_kspc: f64,
-    overhead_kspc_ci95: (f64, f64),
+    overhead_kspc_ci95: Option<(f64, f64)>,
     overhead_kspc_delta: f64,
-    overhead_kspc_delta_ci95: (f64, f64),
+    overhead_kspc_delta_ci95: Option<(f64, f64)>,
+    nolearn_target_eligible_turns: usize,
+    learn_target_eligible_turns: usize,
+    nolearn_prescribed_wrong_turns: usize,
+    learn_prescribed_wrong_turns: usize,
     nolearn_completion_rate: f64,
     learn_completion_rate: f64,
     completion_rate_non_regressing: bool,
-    nolearn_completed_overhead_kspc: f64,
-    completed_overhead_kspc: f64,
-    completed_overhead_kspc_delta: f64,
-    completed_overhead_kspc_delta_ci95: (f64, f64),
-    nolearn_penalized_overhead_kspc: f64,
-    penalized_overhead_kspc: f64,
-    penalized_overhead_kspc_delta: f64,
-    penalized_overhead_kspc_delta_ci95: (f64, f64),
+    completed_paired_turns: usize,
+    completed_paired_coverage: f64,
+    nolearn_completed_overhead_kspc: Option<f64>,
+    completed_overhead_kspc: Option<f64>,
+    completed_overhead_kspc_delta: Option<f64>,
+    completed_overhead_kspc_delta_ci95: Option<(f64, f64)>,
+    nolearn_penalized_overhead_kspc: Option<f64>,
+    penalized_overhead_kspc: Option<f64>,
+    penalized_overhead_kspc_delta: Option<f64>,
+    penalized_overhead_kspc_delta_ci95: Option<(f64, f64)>,
     intervention_rate: f64,
     nolearn_failed_corrections: usize,
     learn_failed_corrections: usize,
@@ -1322,6 +1515,9 @@ struct StreamPassResult {
     total_actions: usize,
     total_chars: usize,
     intervened_turns: usize,
+    target_eligible_turns: usize,
+    target_completed_turns: usize,
+    prescribed_wrong_turns: usize,
     failed_corrections: usize,
     prefix_reuse_coverage: PrefixReuseCoverage,
     neural_stage2_parity: NeuralParitySummary,
@@ -1366,6 +1562,9 @@ fn simulate_stream_pass(
     let mut total_actions = 0usize;
     let mut total_chars = 0usize;
     let mut intervened_turns = 0usize;
+    let mut target_eligible_turns = 0usize;
+    let mut target_completed_turns = 0usize;
+    let mut prescribed_wrong_turns = 0usize;
     let mut failed_corrections = 0usize;
     let mut prefix_reuse_coverage = PrefixReuseCoverage::default();
     let mut neural_stage2_parity = NeuralParitySummary::default();
@@ -1394,7 +1593,7 @@ fn simulate_stream_pass(
             }
         }
 
-        let left_ctx_before = session.snapshot(engine).committed_history;
+        let left_ctx_before = session.committed_history().to_string();
         let hist_before_len = left_ctx_before.len();
         let Some(keys) = encode_sentence(engine, &turn.target_text, code_mode, scheme) else {
             skipped += 1;
@@ -1503,22 +1702,30 @@ fn simulate_stream_pass(
         }
 
         // TRAIN / GESTURE phase.
+        // M7: Separate gesture execution from target completion!
+        // - Realized `NoiseKeep` deliberately commits a wrong candidate; it is excluded from
+        //   target-completion denominators (`prescribed_wrong_outcome = true`) rather than counted as completed.
+        // - If `first_non_top1_full_visible` finds no eligible wrong candidate on `NoiseUndo` or `NoiseKeep`,
+        //   fall through cleanly to the verified normal correction path (never unverified blind `Space`).
         let n_chars = target_cmp.chars().count().max(1);
         total_chars += n_chars;
         total_actions += keys.len();
         let mut turn_overhead = 0usize;
         let mut turn_intervened = false;
         let mut turn_failed = false;
+        let mut handled_special_gesture = false;
+        let mut prescribed_wrong_outcome = false;
         let trigger_noise_keep = noise_keep_flags.get(ti).copied().unwrap_or(false);
 
         if is_trap {
+            handled_special_gesture = true;
             // Read-only diagnostic trap probe: measure real page/aux overhead without mutating UserStore,
             // then advance `committed_history` identically across NOLEARN and LEARN.
             if is_top1 {
                 total_actions += 1;
             } else {
                 turn_intervened = true;
-                match search_target_across_pages(&mut session, engine, snap, &active_target_cmp, MAX_SEARCH_PAGES) {
+                match search_target_across_pages(&mut session, engine, snap.clone(), &active_target_cmp, MAX_SEARCH_PAGES) {
                     PageSearchOutcome::Found { pages_flipped, .. } => {
                         turn_overhead += pages_flipped + 1;
                         total_actions += pages_flipped + 1;
@@ -1535,11 +1742,14 @@ fn simulate_stream_pass(
                                 if !left_ctx_before.is_empty() {
                                     probe_sess.seed_history_exact(&left_ctx_before);
                                 }
+                                // M8: Derive byte offset from the ACTUAL seeded history (capped at 128 chars).
+                                let probe_left_ctx = probe_sess.committed_history().to_string();
+                                let probe_hist_before_len = probe_left_ctx.len();
                                 let aux_snap = type_sequence_with_parity(
                                     &mut probe_sess,
                                     engine,
                                     cfg,
-                                    &left_ctx_before,
+                                    &probe_left_ctx,
                                     &aux_keys,
                                     ParityPhase::Aux,
                                     check_prefix_reuse,
@@ -1549,7 +1759,9 @@ fn simulate_stream_pass(
                                 );
                                 turn_overhead += aux_keys.len();
                                 total_actions += aux_keys.len();
-                                let aux_prefix_cmp = strip_spaces(aux_snap.committed_history.get(hist_before_len..).unwrap_or(""));
+                                let aux_prefix_cmp = strip_spaces(
+                                    aux_snap.committed_history.get(probe_hist_before_len..).unwrap_or(""),
+                                );
                                 let aux_active_target = if !aux_prefix_cmp.is_empty() && target_cmp.starts_with(&aux_prefix_cmp) {
                                     target_cmp[aux_prefix_cmp.len()..].to_string()
                                 } else {
@@ -1599,6 +1811,7 @@ fn simulate_stream_pass(
         } else if turn.turn_kind == TurnKind::NoiseUndo {
             noise_undo_requested += 1;
             if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap, &active_target_cmp) {
+                handled_special_gesture = true;
                 noise_undo_realized += 1;
                 let wrong_full_cmp = strip_spaces(&aggregate_decoded_text(
                     &snap.committed_history,
@@ -1621,7 +1834,7 @@ fn simulate_stream_pass(
                 total_actions += 1 + wrong_len;
                 turn_intervened = true;
                 // M6: Re-type target cleanly after undo through `type_sequence_with_parity` (`ParityPhase::Retype`).
-                let retype_left_ctx = session.snapshot(engine).committed_history;
+                let retype_left_ctx = session.committed_history().to_string();
                 let retype_hist_len = retype_left_ctx.len();
                 let re_snap = type_sequence_with_parity(
                     &mut session,
@@ -1668,14 +1881,13 @@ fn simulate_stream_pass(
                         turn_failed = true;
                     }
                 }
-            } else {
-                session.handle_key(engine, KeyAction::Space);
-                total_actions += 1;
             }
         } else if trigger_noise_keep {
             noise_keep_requested += 1;
             if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap, &active_target_cmp) {
+                handled_special_gesture = true;
                 noise_keep_realized += 1;
+                prescribed_wrong_outcome = true;
                 let wrong_full_cmp = strip_spaces(&aggregate_decoded_text(
                     &snap.committed_history,
                     hist_before_len,
@@ -1688,108 +1900,109 @@ fn simulate_stream_pass(
                 total_actions += 1;
                 turn_overhead += 1;
                 turn_intervened = true;
-            } else {
-                session.handle_key(engine, KeyAction::Space);
-                total_actions += 1;
             }
-        } else if is_top1 {
-            let cs = session.handle_key(engine, KeyAction::Space);
-            if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
-                commit_verify_errs += 1;
-            }
-            total_actions += 1;
-        } else {
-            turn_intervened = true;
-            match search_target_across_pages(&mut session, engine, snap, &active_target_cmp, MAX_SEARCH_PAGES) {
-                PageSearchOutcome::Found { pages_flipped, display_index } => {
-                    let cs = session.handle_key(engine, KeyAction::SelectCandidate { index: display_index });
-                    if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
-                        commit_verify_errs += 1;
-                    }
-                    turn_overhead += pages_flipped + 1;
-                    total_actions += pages_flipped + 1;
+        }
+
+        if !handled_special_gesture {
+            if is_top1 {
+                let cs = session.handle_key(engine, KeyAction::Space);
+                if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
+                    commit_verify_errs += 1;
                 }
-                PageSearchOutcome::NotFound { pages_flipped } => {
-                    turn_overhead += pages_flipped;
-                    total_actions += pages_flipped;
-                    if persona == Persona::Aux {
-                        // Commit wrong top1 -> Backspace -> selective aux retype (`PendingRetype` path)!
-                        let sp_snap = session.handle_key(engine, KeyAction::Space);
-                        let bs = sp_snap
-                            .committed_history
-                            .get(hist_before_len..)
-                            .map(|s| s.chars().count())
-                            .unwrap_or_else(|| top1_cmp.chars().count());
-                        for _ in 0..bs {
-                            session.handle_key(engine, KeyAction::Backspace);
+                total_actions += 1;
+            } else {
+                turn_intervened = true;
+                match search_target_across_pages(&mut session, engine, snap, &active_target_cmp, MAX_SEARCH_PAGES) {
+                    PageSearchOutcome::Found { pages_flipped, display_index } => {
+                        let cs = session.handle_key(engine, KeyAction::SelectCandidate { index: display_index });
+                        if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
+                            commit_verify_errs += 1;
                         }
-                        turn_overhead += 1 + bs;
-                        total_actions += 1 + bs;
-                        if let Some(aux_keys) = encode_selective_aux(engine, &turn.target_text, &top1_raw, scheme) {
-                            // M6: Audit aux retype keystrokes through `type_sequence_with_parity` (`ParityPhase::Aux`).
-                            let aux_left_ctx = session.snapshot(engine).committed_history;
-                            let aux_hist_len = aux_left_ctx.len();
-                            let aux_snap = type_sequence_with_parity(
-                                &mut session,
-                                engine,
-                                cfg,
-                                &aux_left_ctx,
-                                &aux_keys,
-                                ParityPhase::Aux,
-                                check_prefix_reuse,
-                                &mut prefix_reuse_coverage,
-                                &mut neural_stage2_parity,
-                                &mut probe_mutation_errs,
-                            );
-                            turn_overhead += aux_keys.len();
-                            total_actions += aux_keys.len();
-                            let aux_prefix_cmp = strip_spaces(aux_snap.committed_history.get(aux_hist_len..).unwrap_or(""));
-                            let aux_active_target = if !aux_prefix_cmp.is_empty() && target_cmp.starts_with(&aux_prefix_cmp) {
-                                target_cmp[aux_prefix_cmp.len()..].to_string()
-                            } else {
-                                target_cmp.clone()
-                            };
-                            match search_target_across_pages(
-                                &mut session,
-                                engine,
-                                aux_snap,
-                                &aux_active_target,
-                                MAX_SEARCH_PAGES,
-                            ) {
-                                PageSearchOutcome::Found { pages_flipped: ap, display_index: ad } => {
-                                    if ap == 0 && ad == 1 {
-                                        let cs = session.handle_key(engine, KeyAction::Space);
-                                        if !verify_committed_history_matches(&cs, aux_hist_len, &target_cmp) {
-                                            commit_verify_errs += 1;
+                        turn_overhead += pages_flipped + 1;
+                        total_actions += pages_flipped + 1;
+                    }
+                    PageSearchOutcome::NotFound { pages_flipped } => {
+                        turn_overhead += pages_flipped;
+                        total_actions += pages_flipped;
+                        if persona == Persona::Aux {
+                            // Commit wrong top1 -> Backspace -> selective aux retype (`PendingRetype` path)!
+                            let sp_snap = session.handle_key(engine, KeyAction::Space);
+                            let bs = sp_snap
+                                .committed_history
+                                .get(hist_before_len..)
+                                .map(|s| s.chars().count())
+                                .unwrap_or_else(|| top1_cmp.chars().count());
+                            for _ in 0..bs {
+                                session.handle_key(engine, KeyAction::Backspace);
+                            }
+                            turn_overhead += 1 + bs;
+                            total_actions += 1 + bs;
+                            if let Some(aux_keys) = encode_selective_aux(engine, &turn.target_text, &top1_raw, scheme) {
+                                // M6: Audit aux retype keystrokes through `type_sequence_with_parity` (`ParityPhase::Aux`).
+                                let aux_left_ctx = session.committed_history().to_string();
+                                let aux_hist_len = aux_left_ctx.len();
+                                let aux_snap = type_sequence_with_parity(
+                                    &mut session,
+                                    engine,
+                                    cfg,
+                                    &aux_left_ctx,
+                                    &aux_keys,
+                                    ParityPhase::Aux,
+                                    check_prefix_reuse,
+                                    &mut prefix_reuse_coverage,
+                                    &mut neural_stage2_parity,
+                                    &mut probe_mutation_errs,
+                                );
+                                turn_overhead += aux_keys.len();
+                                total_actions += aux_keys.len();
+                                let aux_prefix_cmp = strip_spaces(aux_snap.committed_history.get(aux_hist_len..).unwrap_or(""));
+                                let aux_active_target = if !aux_prefix_cmp.is_empty() && target_cmp.starts_with(&aux_prefix_cmp) {
+                                    target_cmp[aux_prefix_cmp.len()..].to_string()
+                                } else {
+                                    target_cmp.clone()
+                                };
+                                match search_target_across_pages(
+                                    &mut session,
+                                    engine,
+                                    aux_snap,
+                                    &aux_active_target,
+                                    MAX_SEARCH_PAGES,
+                                ) {
+                                    PageSearchOutcome::Found { pages_flipped: ap, display_index: ad } => {
+                                        if ap == 0 && ad == 1 {
+                                            let cs = session.handle_key(engine, KeyAction::Space);
+                                            if !verify_committed_history_matches(&cs, aux_hist_len, &target_cmp) {
+                                                commit_verify_errs += 1;
+                                            }
+                                            total_actions += 1;
+                                        } else {
+                                            let cs = session.handle_key(engine, KeyAction::SelectCandidate { index: ad });
+                                            if !verify_committed_history_matches(&cs, aux_hist_len, &target_cmp) {
+                                                commit_verify_errs += 1;
+                                            }
+                                            turn_overhead += ap + 1;
+                                            total_actions += ap + 1;
                                         }
-                                        total_actions += 1;
-                                    } else {
-                                        let cs = session.handle_key(engine, KeyAction::SelectCandidate { index: ad });
-                                        if !verify_committed_history_matches(&cs, aux_hist_len, &target_cmp) {
-                                            commit_verify_errs += 1;
-                                        }
-                                        turn_overhead += ap + 1;
+                                    }
+                                    PageSearchOutcome::NotFound { pages_flipped: ap } => {
+                                        session.handle_key(engine, KeyAction::Space);
+                                        turn_overhead += ap;
                                         total_actions += ap + 1;
+                                        failed_corrections += 1;
+                                        turn_failed = true;
                                     }
                                 }
-                                PageSearchOutcome::NotFound { pages_flipped: ap } => {
-                                    session.handle_key(engine, KeyAction::Space);
-                                    turn_overhead += ap;
-                                    total_actions += ap + 1;
-                                    failed_corrections += 1;
-                                    turn_failed = true;
-                                }
+                            } else {
+                                failed_corrections += 1;
+                                turn_failed = true;
                             }
                         } else {
+                            // Persona::Select cannot rescue outside Top-2*page_size; commit Space.
+                            session.handle_key(engine, KeyAction::Space);
+                            total_actions += 1;
                             failed_corrections += 1;
                             turn_failed = true;
                         }
-                    } else {
-                        // Persona::Select cannot rescue outside Top-2*page_size; commit Space.
-                        session.handle_key(engine, KeyAction::Space);
-                        total_actions += 1;
-                        failed_corrections += 1;
-                        turn_failed = true;
                     }
                 }
             }
@@ -1798,10 +2011,21 @@ fn simulate_stream_pass(
         if turn_intervened {
             intervened_turns += 1;
         }
+        let target_eligible = !prescribed_wrong_outcome;
+        let target_completed = target_eligible && !turn_failed;
+        if prescribed_wrong_outcome {
+            prescribed_wrong_turns += 1;
+        }
+        if target_eligible {
+            target_eligible_turns += 1;
+        }
+        if target_completed {
+            target_completed_turns += 1;
+        }
         overhead_pairs.push(Some((turn_overhead, n_chars)));
-        completed_overhead_pairs.push((!turn_failed).then_some((turn_overhead, n_chars)));
+        completed_overhead_pairs.push(target_completed.then_some((turn_overhead, n_chars)));
         let pen_overhead = turn_overhead + if turn_failed { 2 * n_chars } else { 0 };
-        penalized_overhead_pairs.push(Some((pen_overhead, n_chars)));
+        penalized_overhead_pairs.push(target_eligible.then_some((pen_overhead, n_chars)));
     }
 
     StreamPassResult {
@@ -1815,6 +2039,9 @@ fn simulate_stream_pass(
         total_actions,
         total_chars,
         intervened_turns,
+        target_eligible_turns,
+        target_completed_turns,
+        prescribed_wrong_turns,
         failed_corrections,
         prefix_reuse_coverage,
         neural_stage2_parity,
@@ -1878,12 +2105,13 @@ fn eval_holdout_once(
 fn print_human(r: &LearningBenchReport) {
     println!("=== tiger-mixed-ime Prequential Learning Benchmark (MVP v0) ===");
     println!(
-        "Config       : scheme={}, code_mode={}, beam={}, persona={}, release_gated={}, noise_keep={:.1}% (realized={}/{}), noise_undo_realized={}/{}, seed={}, packs=[{}]",
+        "Config       : scheme={}, code_mode={}, beam={}, persona={}, release_gated={}, acceptance_complete={}, noise_keep={:.1}% (realized={}/{}), noise_undo_realized={}/{}, seed={}, packs=[{}]",
         r.scheme,
         r.code_mode,
         r.beam_width,
         r.persona,
         r.release_gated,
+        r.acceptance_suite_complete,
         r.noise_keep_rate * 100.0,
         r.noise_keep_realized,
         r.noise_keep_requested,
@@ -1904,9 +2132,11 @@ fn print_human(r: &LearningBenchReport) {
         );
     }
     println!(
-        "Stream       : {} [role={}, sha256={}...] ({} evaluated, {} skipped / {} total)",
+        "Stream       : {} [role={}, manifest_id={}, verified={}, sha256={}...] ({} evaluated, {} skipped / {} total)",
         r.stream,
         r.stream_role,
+        r.stream_manifest_id.as_deref().unwrap_or("none"),
+        r.stream_manifest_verified,
         &r.stream_sha256[..12.min(r.stream_sha256.len())],
         r.stream_evaluated,
         r.stream_skipped,
@@ -1928,31 +2158,39 @@ fn print_human(r: &LearningBenchReport) {
         r.reoccur_top1.occ3_plus.nolearn_sent_rate * 100.0, r.reoccur_top1.occ3_plus.learn_sent_rate * 100.0,
         r.reoccur_top1.occ3_plus.nolearn_entity_rate * 100.0, r.reoccur_top1.occ3_plus.learn_entity_rate * 100.0, r.reoccur_top1.occ3_plus.total,
     );
+    let fmt_opt_f64 = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |x| format!("{x:.6}"));
+    let fmt_opt_delta = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |x| format!("{x:+.6}"));
+    let fmt_opt_ci = |v: Option<(f64, f64)>| {
+        v.map_or_else(|| "N/A".to_string(), |(lo, hi)| format!("[{lo:+.6} .. {hi:+.6}]"))
+    };
     println!(
-        "KSPC         : total={:.6} | overhead={:.6} (NOLEARN {:.6}) | delta={:+.6} [PairedBoot95: {:+.6} .. {:+.6}] | intervention={:.2}%",
+        "KSPC         : total={:.6} | overhead={:.6} (NOLEARN {:.6}) | delta={:+.6} [PairedBoot95: {}] | intervention={:.2}%",
         r.total_kspc,
         r.overhead_kspc,
         r.nolearn_overhead_kspc,
         r.overhead_kspc_delta,
-        r.overhead_kspc_delta_ci95.0,
-        r.overhead_kspc_delta_ci95.1,
+        fmt_opt_ci(r.overhead_kspc_delta_ci95),
         r.intervention_rate * 100.0,
     );
     println!(
-        "Completion   : rate={:.2}% (NOLEARN {:.2}%, non_regressing={}) | failed_corr={}/{} | completed_oh={:.6} (delta={:+.6} [{:+.6} .. {:+.6}]) | penalized_oh={:.6} (delta={:+.6} [{:+.6} .. {:+.6}])",
+        "Completion   : rate={:.2}% ({} elig, {} prescr_wrong) vs NOLEARN {:.2}% ({} elig, {} prescr_wrong), non_regressing={} | failed_corr={}/{} | paired={}/{:.1}% | completed_oh={} (delta={} {}) | penalized_oh={} (delta={} {})",
         r.learn_completion_rate * 100.0,
+        r.learn_target_eligible_turns,
+        r.learn_prescribed_wrong_turns,
         r.nolearn_completion_rate * 100.0,
+        r.nolearn_target_eligible_turns,
+        r.nolearn_prescribed_wrong_turns,
         r.completion_rate_non_regressing,
         r.learn_failed_corrections,
         r.nolearn_failed_corrections,
-        r.completed_overhead_kspc,
-        r.completed_overhead_kspc_delta,
-        r.completed_overhead_kspc_delta_ci95.0,
-        r.completed_overhead_kspc_delta_ci95.1,
-        r.penalized_overhead_kspc,
-        r.penalized_overhead_kspc_delta,
-        r.penalized_overhead_kspc_delta_ci95.0,
-        r.penalized_overhead_kspc_delta_ci95.1,
+        r.completed_paired_turns,
+        r.completed_paired_coverage * 100.0,
+        fmt_opt_f64(r.completed_overhead_kspc),
+        fmt_opt_delta(r.completed_overhead_kspc_delta),
+        fmt_opt_ci(r.completed_overhead_kspc_delta_ci95),
+        fmt_opt_f64(r.penalized_overhead_kspc),
+        fmt_opt_delta(r.penalized_overhead_kspc_delta),
+        fmt_opt_ci(r.penalized_overhead_kspc_delta_ci95),
     );
     println!(
         "Safety Gates : in_stream_trap_hijacks={} | in_stream_hijacks={} | adv_hijacks={} | holdout_n10={} (unreviewed={}, unadjudicated={}) | prefix_parity_errs={} | probe_mut_errs={} | commit_verify_errs={} | store(habits={}, bigrams={}, entities={}, tick={})",
@@ -2028,16 +2266,6 @@ fn print_human(r: &LearningBenchReport) {
     }
 }
 
-fn ratio_of_pairs(pairs: &[Option<(usize, usize)>]) -> f64 {
-    let mut num = 0usize;
-    let mut den = 0usize;
-    for p in pairs.iter().flatten() {
-        num += p.0;
-        den += p.1;
-    }
-    num as f64 / den.max(1) as f64
-}
-
 fn run() -> Result<ExitCode, String> {
     let args = match Args::parse() {
         Ok(a) => a,
@@ -2085,11 +2313,35 @@ fn run() -> Result<ExitCode, String> {
     let stream_bytes = fs::read(&args.stream_path)
         .map_err(|e| format!("failed reading stream {}: {e}", args.stream_path.display()))?;
     let stream_sha256 = sha256_hex(&stream_bytes);
-    let stream_role = classify_stream_role(&args.stream_path).to_string();
-    let turns = load_stream(&args.stream_path)?;
+    let turns = parse_stream_bytes(&stream_bytes, &args.stream_path)?;
     if turns.is_empty() {
         return Err(format!("stream {} yielded 0 turns", args.stream_path.display()));
     }
+
+    // M9: Load pinned SHA-256 stream manifest (explicit `--manifest`, or sibling `manifest.json`,
+    // or default `benchmarks/learning/manifest.json` when present).
+    let loaded_manifest: Option<(PathBuf, StreamManifest)> = if let Some(ref mp) = args.manifest_path {
+        Some((mp.clone(), load_stream_manifest(mp)?))
+    } else {
+        let candidate_paths = [
+            args.stream_path
+                .parent()
+                .map(|p| p.join("manifest.json")),
+            Some(PathBuf::from("benchmarks/learning/manifest.json")),
+        ];
+        let mut found = None;
+        for cand in candidate_paths.into_iter().flatten() {
+            if cand.is_file() {
+                found = Some((cand.clone(), load_stream_manifest(&cand)?));
+                break;
+            }
+        }
+        found
+    };
+    let stream_identity = resolve_stream_identity(
+        &stream_sha256,
+        loaded_manifest.as_ref().map(|(p, m)| (p.as_path(), m)),
+    );
 
     let mut holdout_corpora: Vec<(PathBuf, Vec<SentenceCase>)> = Vec::new();
     for hp in &args.holdout_paths {
@@ -2358,26 +2610,47 @@ fn run() -> Result<ExitCode, String> {
     let learn_stream_rate = if eval_turns > 0 { learn_stream_hits as f64 / n_eval } else { 0.0 };
 
     let learn_oh_pairs_flat: Vec<(usize, usize)> = learn_pass.overhead_pairs.iter().flatten().copied().collect();
-    let nl_overhead_kspc = ratio_of_pairs(&nl_pass.overhead_pairs);
-    let overhead_kspc = ratio_of_pairs(&learn_pass.overhead_pairs);
-    let overhead_kspc_delta = overhead_kspc - nl_overhead_kspc;
+    let oh_paired = paired_ratio_stats_and_ci_95(
+        &learn_pass.overhead_pairs,
+        &nl_pass.overhead_pairs,
+        args.seed,
+    );
+    let nl_overhead_kspc = oh_paired.nolearn_ratio.unwrap_or(0.0);
+    let overhead_kspc = oh_paired.learn_ratio.unwrap_or(0.0);
+    let overhead_kspc_delta = oh_paired.delta.unwrap_or(0.0);
 
-    let nl_completion_rate = if eval_turns > 0 {
-        eval_turns.saturating_sub(nl_pass.failed_corrections) as f64 / n_eval
+    // M7: Completion rate uses target-eligible turns (excluding realized prescribed `NoiseKeep`).
+    let nl_completion_rate = if nl_pass.target_eligible_turns > 0 {
+        nl_pass.target_completed_turns as f64 / nl_pass.target_eligible_turns as f64
     } else {
         0.0
     };
-    let learn_completion_rate = if eval_turns > 0 {
-        eval_turns.saturating_sub(learn_pass.failed_corrections) as f64 / n_eval
+    let learn_completion_rate = if learn_pass.target_eligible_turns > 0 {
+        learn_pass.target_completed_turns as f64 / learn_pass.target_eligible_turns as f64
     } else {
         0.0
     };
-    let nl_completed_overhead_kspc = ratio_of_pairs(&nl_pass.completed_overhead_pairs);
-    let completed_overhead_kspc = ratio_of_pairs(&learn_pass.completed_overhead_pairs);
-    let completed_overhead_kspc_delta = completed_overhead_kspc - nl_completed_overhead_kspc;
-    let nl_penalized_overhead_kspc = ratio_of_pairs(&nl_pass.penalized_overhead_pairs);
-    let penalized_overhead_kspc = ratio_of_pairs(&learn_pass.penalized_overhead_pairs);
-    let penalized_overhead_kspc_delta = penalized_overhead_kspc - nl_penalized_overhead_kspc;
+
+    // M6: Both completed_overhead_kspc point estimate and 95% CI use the EXACT SAME jointly
+    // completed turn population (reporting paired coverage & `None` when empty).
+    let completed_paired = paired_ratio_stats_and_ci_95(
+        &learn_pass.completed_overhead_pairs,
+        &nl_pass.completed_overhead_pairs,
+        args.seed ^ 0x1111_2222,
+    );
+    let completed_paired_denom = learn_pass
+        .target_eligible_turns
+        .max(nl_pass.target_eligible_turns);
+    let completed_paired_coverage = if completed_paired_denom > 0 {
+        completed_paired.paired_turns as f64 / completed_paired_denom as f64
+    } else {
+        0.0
+    };
+    let penalized_paired = paired_ratio_stats_and_ci_95(
+        &learn_pass.penalized_overhead_pairs,
+        &nl_pass.penalized_overhead_pairs,
+        args.seed ^ 0x3333_4444,
+    );
 
     let eng_stats = engine.stats();
     let resolved_neural_params = engine
@@ -2398,6 +2671,16 @@ fn run() -> Result<ExitCode, String> {
     let prefix_reuse_parity_errs = learn_pass.prefix_reuse_coverage.total_errs();
     let total_commit_verify_errs = nl_pass.commit_verify_errs + learn_pass.commit_verify_errs;
     let release_gated = !args.exploratory_noise;
+    // M9: Distinguish release-gate enforcement from full acceptance-suite coverage.
+    let has_general_holdout = holdout_paired.iter().any(|h| !h.is_adversarial && h.evaluated > 0);
+    let has_adv_holdout = holdout_paired.iter().any(|h| h.is_adversarial && h.evaluated > 0);
+    let acceptance_suite_complete = release_gated
+        && stream_identity.manifest_verified
+        && stream_identity.role == "eval_locked"
+        && args.check_prefix_reuse
+        && args.learning_waterfall
+        && has_general_holdout
+        && has_adv_holdout;
     let report = LearningBenchReport {
         timestamp_unix,
         tag: args.tag.clone(),
@@ -2408,6 +2691,7 @@ fn run() -> Result<ExitCode, String> {
         enabled_packs,
         persona: args.persona.as_str().to_string(),
         release_gated,
+        acceptance_suite_complete,
         noise_keep_rate: args.noise_keep_rate,
         noise_keep_requested: learn_pass.noise_keep_requested,
         noise_keep_realized: learn_pass.noise_keep_realized,
@@ -2419,7 +2703,10 @@ fn run() -> Result<ExitCode, String> {
         neural_model: eng_stats.neural_model,
         resolved_neural_params,
         stream: args.stream_path.display().to_string(),
-        stream_role,
+        stream_role: stream_identity.role,
+        stream_manifest_id: stream_identity.manifest_id,
+        stream_manifest_verified: stream_identity.manifest_verified,
+        stream_manifest_path: stream_identity.manifest_path,
         stream_sha256,
         stream_turns: turns.len(),
         stream_evaluated: learn_pass.evaluated,
@@ -2433,30 +2720,24 @@ fn run() -> Result<ExitCode, String> {
         overhead_kspc,
         overhead_kspc_ci95: bootstrap_ratio_ci_95(&learn_oh_pairs_flat, args.seed),
         overhead_kspc_delta,
-        overhead_kspc_delta_ci95: bootstrap_paired_ratio_diff_ci_95(
-            &learn_pass.overhead_pairs,
-            &nl_pass.overhead_pairs,
-            args.seed,
-        ),
+        overhead_kspc_delta_ci95: oh_paired.delta_ci95,
+        nolearn_target_eligible_turns: nl_pass.target_eligible_turns,
+        learn_target_eligible_turns: learn_pass.target_eligible_turns,
+        nolearn_prescribed_wrong_turns: nl_pass.prescribed_wrong_turns,
+        learn_prescribed_wrong_turns: learn_pass.prescribed_wrong_turns,
         nolearn_completion_rate: nl_completion_rate,
         learn_completion_rate,
         completion_rate_non_regressing: learn_completion_rate >= nl_completion_rate,
-        nolearn_completed_overhead_kspc: nl_completed_overhead_kspc,
-        completed_overhead_kspc,
-        completed_overhead_kspc_delta,
-        completed_overhead_kspc_delta_ci95: bootstrap_paired_ratio_diff_ci_95(
-            &learn_pass.completed_overhead_pairs,
-            &nl_pass.completed_overhead_pairs,
-            args.seed ^ 0x1111_2222,
-        ),
-        nolearn_penalized_overhead_kspc: nl_penalized_overhead_kspc,
-        penalized_overhead_kspc,
-        penalized_overhead_kspc_delta,
-        penalized_overhead_kspc_delta_ci95: bootstrap_paired_ratio_diff_ci_95(
-            &learn_pass.penalized_overhead_pairs,
-            &nl_pass.penalized_overhead_pairs,
-            args.seed ^ 0x3333_4444,
-        ),
+        completed_paired_turns: completed_paired.paired_turns,
+        completed_paired_coverage,
+        nolearn_completed_overhead_kspc: completed_paired.nolearn_ratio,
+        completed_overhead_kspc: completed_paired.learn_ratio,
+        completed_overhead_kspc_delta: completed_paired.delta,
+        completed_overhead_kspc_delta_ci95: completed_paired.delta_ci95,
+        nolearn_penalized_overhead_kspc: penalized_paired.nolearn_ratio,
+        penalized_overhead_kspc: penalized_paired.learn_ratio,
+        penalized_overhead_kspc_delta: penalized_paired.delta,
+        penalized_overhead_kspc_delta_ci95: penalized_paired.delta_ci95,
         intervention_rate: if eval_turns > 0 {
             learn_pass.intervened_turns as f64 / n_eval
         } else {
@@ -2542,6 +2823,12 @@ fn run() -> Result<ExitCode, String> {
     if empty_holdout_gate_failed {
         gate_failures.push("One or more holdout corpora yielded 0 encodable cases".to_string());
     }
+    if args.require_locked_eval && !(report.stream_manifest_verified && report.stream_role == "eval_locked") {
+        gate_failures.push(format!(
+            "--require-locked-eval failed: stream role='{}', manifest_verified={}, sha256={}",
+            report.stream_role, report.stream_manifest_verified, report.stream_sha256
+        ));
+    }
     if report.release_gated {
         if report.adversarial_hijacks > 0 {
             gate_failures.push(format!(
@@ -2617,18 +2904,117 @@ mod tests {
         assert_eq!(a.holdout_paths.len(), 2);
         assert!(a.learning_waterfall && a.check_prefix_reuse);
 
-        // M8: SHA-256 NIST test vector ("abc") & stream role classification.
+        // M8/M9: SHA-256 NIST test vector ("abc") & digest-pinned manifest provenance (filename cannot spoof eval_locked).
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(classify_stream_role(Path::new("benchmarks/learning/eval_stream.tsv")), "eval_locked");
-        assert_eq!(classify_stream_role(Path::new("benchmarks/learning/dev_stream.tsv")), "dev");
-        assert_eq!(classify_stream_role(Path::new("tmp/other.tsv")), "custom");
+        let manifest = StreamManifest {
+            schema_version: 1,
+            streams: vec![
+                StreamManifestEntry {
+                    id: "dev_v1".into(),
+                    path: "benchmarks/learning/dev_stream.tsv".into(),
+                    role: "dev".into(),
+                    sha256: sha256_hex(b"dev-bytes"),
+                    description: None,
+                },
+                StreamManifestEntry {
+                    id: "eval_accept_v1".into(),
+                    path: "benchmarks/learning/eval_accept_v1.tsv".into(),
+                    role: "eval_locked".into(),
+                    sha256: sha256_hex(b"locked-bytes"),
+                    description: None,
+                },
+            ],
+        };
+        let mpath = Path::new("benchmarks/learning/manifest.json");
+        let id_dev = resolve_stream_identity(&sha256_hex(b"dev-bytes"), Some((mpath, &manifest)));
+        assert_eq!(id_dev.role, "dev");
+        assert!(id_dev.manifest_verified && id_dev.manifest_id.as_deref() == Some("dev_v1"));
+        let id_locked = resolve_stream_identity(&sha256_hex(b"locked-bytes"), Some((mpath, &manifest)));
+        assert_eq!(id_locked.role, "eval_locked");
+        assert!(id_locked.manifest_verified && id_locked.manifest_id.as_deref() == Some("eval_accept_v1"));
+        let id_spoof = resolve_stream_identity(&sha256_hex(b"tampered-eval-copy"), Some((mpath, &manifest)));
+        assert_eq!(id_spoof.role, "custom");
+        assert!(!id_spoof.manifest_verified && id_spoof.manifest_id.is_none());
+
+        // M5 negative control: rank-9-only 1e-5 discrepancy (ranks 1..=8 identical) MUST fail audit parity!
+        let mut inc_audit: Vec<(String, usize, f64)> = (0..12)
+            .map(|i| (format!("候{i}"), 4usize, -(i as f64)))
+            .collect();
+        let cold_audit = inc_audit.clone();
+        let mut nn_sum = NeuralParitySummary::default();
+        assert!(check_candidate_audit_parity("aabb", true, &inc_audit, &cold_audit, &mut nn_sum));
+        inc_audit[8].2 += 1e-5; // rank 9 only!
+        assert!(
+            !check_candidate_audit_parity("aabb", true, &inc_audit, &cold_audit, &mut nn_sum),
+            "M5: rank-9-only 1e-5 discrepancy must fail complete post-rerank audit parity"
+        );
+        assert_eq!(nn_sum.stage2_prefixes_over_1e9, 1);
+        assert_eq!(nn_sum.drift_samples[0].rank, 9);
+
+        // M6: Point estimate and 95% CI MUST use the EXACT SAME jointly completed population,
+        // and empty intersection MUST return None (not synthetic (0.0, 0.0)).
+        let m6_learn = vec![Some((0, 4)), Some((2, 4))];
+        let m6_nolearn = vec![Some((0, 4)), None];
+        let m6_stats = paired_ratio_stats_and_ci_95(&m6_learn, &m6_nolearn, 42);
+        assert_eq!(m6_stats.paired_turns, 1);
+        assert_eq!(m6_stats.delta, Some(0.0));
+        assert_eq!(m6_stats.delta_ci95, Some((0.0, 0.0)));
+        let m6_empty = paired_ratio_stats_and_ci_95(&[Some((1, 4))], &[None], 42);
+        assert_eq!(m6_empty.paired_turns, 0);
+        assert_eq!(m6_empty.delta, None);
+        assert_eq!(m6_empty.delta_ci95, None);
+        assert_eq!(bootstrap_ratio_ci_95(&[], 42), None);
 
         // M5: Embedded-space aggregation combines committed prefix delta with active final composition.
         assert_eq!(aggregate_decoded_text("prevHello ", 4, "World"), "Hello World");
         assert_eq!(strip_spaces(&aggregate_decoded_text("Hello ", 0, "World")), "HelloWorld");
+
+        // M8: Continuous history > 128 chars with embedded space passes PrefixReuse parity AND counterfactuals!
+        let m8_dict = "你\tjx\t90000\n好\tvg\t90000\n的\ta\t90000\n";
+        let m8_lm = "U\t你\t-3.0\t-0.3\nU\t好\t-3.0\t-0.3\nU\t的\t-2.5\t-0.3\nB\t你\t好\t-1.2\t0.0\n";
+        let m8_eng = Engine::from_parts(m8_dict, "hello\t5000\nworld\t5000\n", m8_lm).unwrap();
+        let m8_cfg = DecodeConfig { enable_fast_phrases: false, ..DecodeConfig::default() };
+        let mut inc_sess = Session::new(m8_cfg.clone());
+        // Commit 140 CJK chars continuously (> 128 char seed_history_exact window).
+        for _ in 0..70 {
+            for ch in "jxvg".chars() {
+                inc_sess.handle_key(&m8_eng, char_to_action(ch));
+            }
+            inc_sess.handle_key(&m8_eng, KeyAction::Space);
+        }
+        let long_ctx = inc_sess.committed_history().to_string();
+        assert!(long_ctx.chars().count() == 140, "expected 140 chars, got {}", long_ctx.chars().count());
+        let mut cov_m8 = PrefixReuseCoverage::default();
+        let mut nn_m8 = NeuralParitySummary::default();
+        let mut mut_m8 = 0usize;
+        let snap_m8 = type_sequence_with_parity(
+            &mut inc_sess,
+            &m8_eng,
+            &m8_cfg,
+            &long_ctx,
+            "Hello World",
+            ParityPhase::Initial,
+            true,
+            &mut cov_m8,
+            &mut nn_m8,
+            &mut mut_m8,
+        );
+        assert_eq!(cov_m8.total_errs(), 0, "M8: >128-char history + embedded space must have 0 parity errs");
+        assert_eq!(mut_m8, 0);
+        assert_eq!(
+            strip_spaces(&aggregate_decoded_text(
+                &snap_m8.committed_history,
+                long_ctx.len(),
+                snap_m8.candidates[0].text.as_str()
+            )),
+            "HelloWorld"
+        );
+        assert!(eval_matched_nolearn_hit(&m8_eng, &m8_cfg, &long_ctx, "Hello World", "HelloWorld", &mut mut_m8));
+        assert!(eval_matched_draft_disabled_hit(&m8_eng, &m8_cfg, &long_ctx, "Hello World", "HelloWorld", &mut mut_m8));
+        assert_eq!(mut_m8, 0);
 
         // M6: Per-phase PrefixReuse coverage accounting.
         let mut cov = PrefixReuseCoverage::default();
@@ -2656,7 +3042,7 @@ mod tests {
         // Paired bootstrap CI sanity check: strictly lower LEARN overhead yields negative CI.
         let learn_p = vec![Some((0, 4)), Some((0, 5)), Some((1, 4)), Some((0, 6))];
         let nl_p = vec![Some((4, 4)), Some((5, 5)), Some((4, 4)), Some((6, 6))];
-        let (lo, hi) = bootstrap_paired_ratio_diff_ci_95(&learn_p, &nl_p, 42);
+        let (lo, hi) = paired_ratio_stats_and_ci_95(&learn_p, &nl_p, 42).delta_ci95.unwrap();
         assert!(lo < 0.0 && hi < 0.0 && lo <= hi, "expected negative paired CI, got ({lo}, {hi})");
 
         // M13: Disjointness enforcement catches overlap and passes disjoint corpora.
@@ -2686,6 +3072,115 @@ mod tests {
             }],
         )];
         assert!(validate_holdout_disjointness(&turns, &disjoint, Path::new("dev.tsv")).is_ok());
+
+        // M7: Separate gesture execution from target completion + verified fallback when no wrong candidate exists!
+        let m7_dict = "甲\taa\t90000\n乙\taa\t80000\n丙\taa\t70000\n丁\tbb\t90000\n戊\tcc\t90000\n己\tdd\t90000\n庚\tdd\t80000\n";
+        let m7_lm = "\
+U\t甲\t-3.5\t-0.3
+U\t乙\t-4.0\t-0.3
+U\t丙\t-5.0\t-0.3
+U\t丁\t-3.5\t-0.3
+U\t戊\t-3.5\t-0.3
+U\t己\t-3.5\t-0.3
+U\t庚\t-4.5\t-0.3
+B\t甲\t丁\t-1.5\t0.0
+B\t乙\t丁\t-1.8\t0.0
+B\t丙\t丁\t-2.5\t0.0
+B\t戊\t己\t-1.5\t0.0
+B\t戊\t庚\t-2.5\t0.0
+";
+        let mut m7_eng = Engine::from_parts(m7_dict, "hello\t1000\n", m7_lm).unwrap();
+        let m7_cfg = DecodeConfig {
+            enable_user_learning: true,
+            enable_fast_phrases: false,
+            page_size: 2,
+            ..DecodeConfig::default()
+        };
+        // Verify exact M7 precondition on `ccdd`: page 0 has ONLY `#1 戊己` (wrong) and `#2 戊庚` (target),
+        // so `first_non_top1_full_visible` returns `None`!
+        {
+            let mut s_chk = Session::new_readonly(m7_cfg.clone());
+            let chk = s_chk.handle_sequence_fast(&m7_eng, "ccdd");
+            assert_eq!(chk.candidates.len(), 2);
+            assert_eq!(chk.candidates[0].text, "戊己");
+            assert_eq!(chk.candidates[1].text, "戊庚");
+            assert!(first_non_top1_full_visible(&chk, "戊庚").is_none());
+        }
+        // Turn 0 (`NoiseKeep` on `甲丁`): `#1 甲丁` (target), `#2 乙丁` (wrong) -> realizes NoiseKeep (prescribed wrong, excluded from completed_overhead_pairs!).
+        // Turn 1 (`NoiseKeep` on `戊庚` with ONLY `#1 戊己` (wrong) and `#2 戊庚` (target)): NO eligible non-#1 wrong candidate!
+        //         MUST fall through to normal verified selection of `#2 戊庚` (`commit_verify_errs == 0`, `target_completed == 1`) instead of blind Space!
+        // Turn 2 (`NoiseUndo` on a fresh engine with the same `#1 戊己` wrong, `#2 戊庚` target precondition):
+        // MUST ALSO fall through to verified selection of `#2 戊庚`!
+        let m7_turns = vec![
+            StreamTurn {
+                stream_id: "m7_0".into(),
+                turn_kind: TurnKind::NoiseKeep,
+                session_op: SessionOp::Reset,
+                target_text: "甲丁".into(),
+                entities: vec![],
+                note: String::new(),
+            },
+            StreamTurn {
+                stream_id: "m7_1".into(),
+                turn_kind: TurnKind::NoiseKeep,
+                session_op: SessionOp::Reset,
+                target_text: "戊庚".into(),
+                entities: vec![],
+                note: String::new(),
+            },
+        ];
+        let m7_flags = vec![true, true];
+        let m7_res = simulate_stream_pass(
+            &mut m7_eng,
+            &m7_cfg,
+            &m7_turns,
+            &m7_flags,
+            CodeMode::TwoCode,
+            InputScheme::Tiger,
+            Persona::Select,
+            None,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(m7_res.commit_verify_errs, 0, "M7: fallback must verify committed target, not blind Space");
+        assert_eq!(m7_res.noise_keep_requested, 2);
+        assert_eq!(m7_res.noise_keep_realized, 1, "M7: turn 0 realizes NoiseKeep; turn 1 has no wrong non-#1 candidate");
+        assert_eq!(m7_res.prescribed_wrong_turns, 1);
+        assert_eq!(m7_res.target_eligible_turns, 1, "M7: realized NoiseKeep excluded from target-eligible denominator");
+        assert_eq!(m7_res.target_completed_turns, 1, "M7: turn 1 fallback cleanly completes target");
+        assert!(m7_res.completed_overhead_pairs[0].is_none(), "M7: wrong NoiseKeep commit MUST NOT enter completed_overhead_pairs");
+        assert!(m7_res.completed_overhead_pairs[1].is_some(), "M7: turn 1 fallback completed turn enters completed_overhead_pairs");
+
+        // Fresh engine for `NoiseUndo` fallback under the same `#1 wrong, #2 target` precondition:
+        let mut m7_eng_undo = Engine::from_parts(m7_dict, "hello\t1000\n", m7_lm).unwrap();
+        let m7_undo_turns = vec![StreamTurn {
+            stream_id: "m7_u0".into(),
+            turn_kind: TurnKind::NoiseUndo,
+            session_op: SessionOp::Reset,
+            target_text: "戊庚".into(),
+            entities: vec![],
+            note: String::new(),
+        }];
+        let m7_undo_res = simulate_stream_pass(
+            &mut m7_eng_undo,
+            &m7_cfg,
+            &m7_undo_turns,
+            &[false],
+            CodeMode::TwoCode,
+            InputScheme::Tiger,
+            Persona::Select,
+            None,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(m7_undo_res.commit_verify_errs, 0, "M7: NoiseUndo fallback must verify committed target");
+        assert_eq!(m7_undo_res.noise_undo_requested, 1);
+        assert_eq!(m7_undo_res.noise_undo_realized, 0);
+        assert_eq!(m7_undo_res.target_eligible_turns, 1);
+        assert_eq!(m7_undo_res.target_completed_turns, 1);
+        assert!(m7_undo_res.completed_overhead_pairs[0].is_some());
 
         // M14: Aligned diff window isolates only the differing substring.
         let (dlo, dhi) = aligned_diff_window("今天去晴跟打测试", "今天去请跟打测试");

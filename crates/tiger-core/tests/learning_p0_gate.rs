@@ -2307,10 +2307,11 @@ U\t好\t-3.2\t-0.3
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    // M4: Draft surfacing preserves Top-5 budget AND strict `< #1` score inequality even under
-    // 6 equal leaders AND when an existing clean draft sits at rank 5!
+    // M4 + N1: Draft surfacing preserves Top-5 budget AND strict `< #1` score inequality even under
+    // 6 literally equal leaders (`rank_penalty_beta = 0.0`, asserting 6-way tie precondition AND
+    // that the tail-clamping fallback branch actually executes) and when an existing clean draft sits at rank 5!
     {
-        // 6 distinct combinations with identical weights & unigram/bigram scores -> 6 equal leaders!
+        // 6 distinct combinations with identical weights & unigram/bigram scores + rank_penalty_beta=0.0 -> 6 equal leaders!
         let tie6_dict = "\
 甲\taa\t90000
 乙\taa\t90000
@@ -2339,11 +2340,27 @@ B\t乙\t戊\t-1.5\t0.0
 B\t丙\t丁\t-1.5\t0.0
 B\t丙\t戊\t-1.5\t0.0
 ";
+        let tie_cfg = DecodeConfig { rank_penalty_beta: 0.0, ..DecodeConfig::default() };
         let eng = Engine::from_parts(tie6_dict, "hello\t1000\n", tie6_lm).unwrap();
         let reg = encode_regime_tag(true, false, false, 0);
-        // (a) 6 equal leaders + 1 draft (`己庚`): must appear in Top-5 with STRICT `score < #1` and monotonic list!
+
+        // N1: Explicitly verify the 6-way tie precondition BEFORE inserting any draft!
+        let mut s_pre = Session::new(tie_cfg.clone());
+        let pre_snap = type_keys(&mut s_pre, &eng, "aabb");
+        assert!(pre_snap.candidates.len() >= 6, "N1: expected >= 6 baseline leaders");
+        for i in 1..6 {
+            assert!(
+                (pre_snap.candidates[i].score - pre_snap.candidates[0].score).abs() < 1e-12,
+                "N1: baseline must have 6 literally equal leaders, idx {i} got {} vs {}",
+                pre_snap.candidates[i].score,
+                pre_snap.candidates[0].score
+            );
+        }
+
+        // (a) 6 equal leaders + 1 draft (`己庚`): must appear in Top-5 with STRICT `score < #1`,
+        //     monotonic list, AND verify the tie-clamping fallback branch actually executed!
         eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "己庚", Some(1.2), reg, 10_000);
-        let mut s1 = Session::new(DecodeConfig::default());
+        let mut s1 = Session::new(tie_cfg.clone());
         let snap1 = type_keys(&mut s1, &eng, "aabb");
         let d1_pos = snap1.candidates.iter().position(|c| c.text == "己庚").expect("M4(a): draft must appear");
         assert!((1..5).contains(&d1_pos), "M4(a): draft must be in Top-5 (ranks 2..=5), got idx {d1_pos}");
@@ -2353,22 +2370,34 @@ B\t丙\t戊\t-1.5\t0.0
             snap1.candidates[d1_pos].score,
             snap1.candidates[0].score
         );
+        // N1: Verify the tail-clamping fallback branch ran: tied leader placed after the draft was
+        // clamped down to `floor_score == draft.score < top0_score` and its genuine score was recorded.
+        let clamped_tail = &snap1.candidates[d1_pos + 1];
+        assert!(
+            (clamped_tail.score - snap1.candidates[d1_pos].score).abs() < 1e-12
+                && clamped_tail.score < pre_snap.candidates[0].score,
+            "N1: tied tail leader after inserted draft must be clamped by fallback branch"
+        );
+        let fb_gen = &eng.session_step_telemetry(&s1).fallback_genuine_scores;
+        assert!(
+            fb_gen.iter().any(|(t, sc)| t == &clamped_tail.text && (*sc - pre_snap.candidates[0].score).abs() < 1e-12),
+            "N1: fallback_genuine_scores must record genuine pre-clamp score for clamped tied leader '{}', got {:?}",
+            clamped_tail.text,
+            fb_gen
+        );
         for win in snap1.candidates.windows(2) {
             assert!(win[0].score >= win[1].score, "M4(a): scores must stay monotonic: {:?} vs {:?}", win[0].score, win[1].score);
         }
 
         // (b) Existing clean draft at rank 5 (`idx = 4`) + second missing draft (`辛壬`):
         //     BOTH drafts MUST stay inside Top-5 with strict `< #1` and monotonic descending scores!
-        let rank5_text = snap1.candidates[4].text.clone();
-        // Use a fresh engine where the 5th natural candidate (`rank5_text`, e.g. `丙丁`) is ALSO an active draft,
-        // alongside an OOV draft `辛壬` that is not in Top-5.
         let eng2 = Engine::from_parts(tie6_dict, "hello\t1000\n", tie6_lm).unwrap();
-        let mut s_base = Session::new(DecodeConfig::default());
+        let mut s_base = Session::new(tie_cfg.clone());
         let base_snap = type_keys(&mut s_base, &eng2, "aabb");
         let existing_r5 = base_snap.candidates[4].text.clone();
         eng2.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("aabb", &existing_r5, Some(1.2), reg, 10_000);
         eng2.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "辛壬", Some(1.2), reg, 10_000);
-        let mut s2 = Session::new(DecodeConfig::default());
+        let mut s2 = Session::new(tie_cfg);
         let snap2 = type_keys(&mut s2, &eng2, "aabb");
         let pos_existing = snap2.candidates.iter().position(|c| c.text == existing_r5).expect("M4(b): existing rank-5 draft missing");
         let pos_new = snap2.candidates.iter().position(|c| c.text == "辛壬").expect("M4(b): new draft missing");
@@ -2379,7 +2408,6 @@ B\t丙\t戊\t-1.5\t0.0
         for win in snap2.candidates.windows(2) {
             assert!(win[0].score >= win[1].score, "M4(b): scores must stay monotonic: {:?} vs {:?}", win[0].score, win[1].score);
         }
-        let _ = rank5_text;
     }
 
     // M5: Embedded-space `"Hello World"` decode produces committed `"Hello "` + active `"World"` -> `"Hello World"`
@@ -2399,59 +2427,374 @@ B\t丙\t戊\t-1.5\t0.0
         assert_eq!(eng.user_store_summary().notebook_count, nb0);
     }
 
-    // Eval-stream lock catch: low-gap (< 2.0) standalone 2-char known-word selection (`历史 -> 历时`
-    // on `liui`) MUST expand into `PersonalEntity` + `PairedCorrection` (`is_known_phrase`: standalone
-    // top-up only, 0.0 DP boost) with ZERO leaked `ctx_habit` or `user_bigram`, so standalone `liui`
-    // flips immediately to `历时` while longer sentences (`历史经验...`) stay completely un-hijacked.
+    // N2: Parameterize low-gap (< 2.0) standalone 2-char known-word selection (`历史 -> 历时` on `liui`)
+    // across BOTH `InputScheme::Tiger` and `InputScheme::MohuZrm` (mounting the miniature Mohu dict and
+    // verifying scheme-namespaced habits/bigrams stay 0.0 while standalone flips and long sentence holds).
     {
         let known2_dict = "\
-...\n\
-历\t100000\tli\n\
-史\t100000\tui\n\
-时\t90000\tui\n\
-经\t100000\tjy\n\
-验\t100000\tyj\n";
+历\tli\t100000
+史\tui\t100000
+时\tui\t90000
+经\tjy\t100000
+验\tyj\t100000
+";
         let known2_lm = "\
-U\t历\t-4.5\n\
-U\t史\t-4.5\n\
-U\t时\t-4.6\n\
-U\t经\t-4.5\n\
-U\t验\t-4.5\n\
-B\t历史\t-2.55\n\
-B\t历时\t-3.35\n\
-B\t史经\t-5.00\n\
-B\t时经\t-5.00\n\
-B\t经验\t-1.20\n\
-W\t历史\t1.38\n\
-W\t历时\t0.82\n\
-W\t经验\t2.00\n";
-        let eng = Engine::from_parts(known2_dict, "hello\t1000\n", known2_lm).unwrap();
-        let cfg = DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() };
+U\t历\t-4.5
+U\t史\t-4.5
+U\t时\t-4.6
+U\t经\t-4.5
+U\t验\t-4.5
+B\t历史\t-2.55
+B\t历时\t-3.35
+B\t史经\t-5.00
+B\t时经\t-5.00
+B\t经验\t-1.20
+W\t历史\t1.38
+W\t历时\t0.82
+W\t经验\t2.00
+";
+        for scheme in [InputScheme::Tiger, InputScheme::MohuZrm] {
+            let eng = Engine::from_parts(known2_dict, "hello\t1000\n", known2_lm)
+                .unwrap()
+                .with_mohu_zrm_yaml(known2_dict)
+                .unwrap();
+            let cfg = DecodeConfig {
+                enable_user_learning: true,
+                enable_fast_phrases: false,
+                input_scheme: scheme,
+                ..DecodeConfig::default()
+            };
+            let ui_key = match scheme {
+                InputScheme::Tiger => "ui".to_string(),
+                InputScheme::MohuZrm => format!("{MOHU_ZRM_CODE_PREFIX}ui"),
+            };
 
-        // Baseline: `liui` -> `历史` with low gap (< 2.0), `liuijyyj` -> `历史经验`.
-        let base_short = type_keys(&mut Session::new(cfg.clone()), &eng, "liui");
-        assert_eq!(base_short.candidates[0].text, "历史");
-        let idx_ls = base_short.candidates.iter().position(|c| c.text == "历时").expect("历时 candidate");
-        let gap = base_short.candidates[0].score - base_short.candidates[idx_ls].score;
-        assert!(gap > 0.0 && gap < 2.0, "fixture must exercise low-gap (<2.0) known-word override, got {gap}");
-        assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "liuijyyj").candidates[0].text, "历史经验");
+            // Baseline: `liui` -> `历史` with low gap (< 2.0), `liuijyyj` -> `历史经验`.
+            let base_short = type_keys(&mut Session::new(cfg.clone()), &eng, "liui");
+            assert_eq!(base_short.candidates[0].text, "历史", "N2({scheme:?}): baseline #1 must be 历史");
+            let idx_ls = base_short.candidates.iter().position(|c| c.text == "历时").expect("历时 candidate");
+            let gap = base_short.candidates[0].score - base_short.candidates[idx_ls].score;
+            assert!(gap > 0.0 && gap < 2.0, "N2({scheme:?}): fixture must exercise low-gap (<2.0) override, got {gap}");
+            assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "liuijyyj").candidates[0].text, "历史经验");
 
-        // User explicitly selects `历时` twice standalone.
-        for _ in 0..2 {
-            let mut s = Session::new(cfg.clone());
-            let pre = type_keys(&mut s, &eng, "liui");
-            let pos = pre.candidates.iter().position(|c| c.text == "历时").unwrap();
-            s.handle_key(&eng, KeyAction::SelectCandidate { index: pos + 1 });
+            // User explicitly selects `历时` twice standalone.
+            for _ in 0..2 {
+                let mut s = Session::new(cfg.clone());
+                let pre = type_keys(&mut s, &eng, "liui");
+                let pos = pre.candidates.iter().position(|c| c.text == "历时").unwrap();
+                s.handle_key(&eng, KeyAction::SelectCandidate { index: pos + 1 });
+            }
+
+            // Must route through `personal_entities` (NOT raw scheme-namespaced `ctx_habits` or `user_bigrams`).
+            assert_eq!(eng.user_store_summary().personal_entity_count, 1, "N2({scheme:?}): must admit personal_entity");
+            assert_eq!(
+                eng.user_store().query_span_delta_with_half_life_ticks(Some('历'), &ui_key, "时", 10_000),
+                0.0,
+                "N2({scheme:?}): must NOT leak ctx_habit (历, {ui_key})->时"
+            );
+            assert_eq!(
+                eng.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(scheme, '历', '时', 10_000),
+                0.0,
+                "N2({scheme:?}): must NOT leak user_bigram 历->时"
+            );
+
+            // Standalone `liui` immediately flips to `历时`, while long sentence `liuijyyj` stays `历史经验` with 0 hijack!
+            assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "liui").candidates[0].text, "历时");
+            let long_snap = type_keys(&mut Session::new(cfg), &eng, "liuijyyj");
+            assert_eq!(
+                long_snap.candidates[0].text,
+                "历史经验",
+                "N2({scheme:?}): known-word standalone preference must NOT hijack long sentence"
+            );
+        }
+    }
+}
+
+/// Round-4 core regressions covering B3 (tail-first & head-first multi-amend Backspace undo + SQLite reopen),
+/// B4 (multi-char aux-retype / override Tiger explicit 2-code protection with preserved positive controls & Step-4 staging),
+/// B5 (simultaneous pending symmetry + non-symmetric aux baseline override cannot promote or stage vetoed canonical draft),
+/// and M5 (complete pre-pagination `candidate_final_audit` covers ranks >= 9).
+#[test]
+fn gate_round4_core_b3_b4_b5_m5_regressions() {
+    // 1. B3: Tail-first (`2..4` then `0..2`) AND head-first (`0..2` then `2..4`) duplicate-key `qpvg`
+    //    amendments unwind cleanly across partial Backspace, complete Backspace, AND SQLite reopen!
+    {
+        let qp_dict = "\
+甲\tqpa\t60000
+乙\tqpb\t55000
+好\tvg\t90000
+";
+        let qp_lm = "\
+U\t甲\t-4.0\t-0.3
+U\t乙\t-4.5\t-0.3
+U\t好\t-3.2\t-0.3
+";
+        for (label, first_range, second_range) in [
+            ("tail_first", 2..4, 0..2),
+            ("head_first", 0..2, 2..4),
+        ] {
+            let tmp = TempDirGuard::new(&format!("r4_b3_{label}"));
+            let mut eng = Engine::from_parts(qp_dict, "hello\t1000\n", qp_lm).unwrap();
+            eng.reopen_user_store(Some(&tmp.0)).unwrap();
+            let reg = engine_regime_tag(&eng, true);
+
+            let mut s = Session::new(DecodeConfig::default());
+            assert_eq!(type_keys(&mut s, &eng, "qpbvgqpbvg").candidates[0].text, "乙好乙好");
+            for range in [first_range.clone(), second_range.clone()] {
+                s.push_amend_correction(AmendCorrection {
+                    scheme: InputScheme::Tiger,
+                    bare_code: "qpvg".into(),
+                    rejected_surface: "甲好".into(),
+                    preferred_surface: "乙好".into(),
+                    span_range: range,
+                    score_gap: Some(3.5),
+                    regime_tag: reg,
+                    aux_len: 1,
+                    left_cjk: None,
+                });
+            }
+            assert_eq!(s.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("乙好乙好"));
+            let ents_after_commit = eng.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
+            assert_eq!(ents_after_commit.len(), 1, "B3({label}): expected 1 entity");
+            assert_eq!(ents_after_commit[0].confirmations, 2, "B3({label}): expected 2 confirmations from disjoint ranges");
+
+            // Partial Backspace: delete tail `乙好` (2 chars), preserving head `乙好` (`confirmations == 1`)!
+            s.handle_key(&eng, KeyAction::Backspace);
+            s.handle_key(&eng, KeyAction::Backspace);
+            let ents_partial = eng.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
+            assert_eq!(ents_partial.len(), 1, "B3({label}): partial backspace must preserve head entity");
+            assert_eq!(
+                ents_partial[0].confirmations, 1,
+                "B3({label}): partial backspace must revert tail confirmation (2 -> 1)"
+            );
+            eng.user_store().flush_checked().unwrap();
+            let reopened_mid = Engine::from_parts(qp_dict, "hello\t1000\n", qp_lm).unwrap();
+            let mut reopened_mid = reopened_mid;
+            reopened_mid.reopen_user_store(Some(&tmp.0)).unwrap();
+            let ents_mid_disk = reopened_mid.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
+            assert_eq!(ents_mid_disk.len(), 1);
+            assert_eq!(ents_mid_disk[0].confirmations, 1, "B3({label}): SQLite reopen after partial backspace must keep 1 confirmation");
+
+            // Complete Backspace: delete remaining head `乙好` (2 chars) -> ZERO phantom entity!
+            s.handle_key(&eng, KeyAction::Backspace);
+            s.handle_key(&eng, KeyAction::Backspace);
+            assert_eq!(
+                eng.user_store_summary().personal_entity_count, 0,
+                "B3({label}): complete backspace must leave 0 personal entities"
+            );
+            assert!(!eng.user_store().has_multichar_rejects(), "B3({label}): complete backspace must clear rejects");
+
+            // Cold SQLite reopen confirms zero persisted phantom entity!
+            eng.user_store().flush_checked().unwrap();
+            eng.reopen_user_store(Some(&tmp.0)).unwrap();
+            assert_eq!(
+                eng.user_store_summary().personal_entity_count, 0,
+                "B3({label}): SQLite reopen after complete backspace must leave 0 entities"
+            );
+            assert!(!eng.user_store().has_multichar_rejects(), "B3({label}): SQLite reopen must keep 0 rejects");
+        }
+    }
+
+    // 2. B4: Multi-character auxiliary retyping (`mztcqnsw -> 丹霞物语`, Backspace 4,
+    //    `mzktccqnsw -> 奇蛋物语`) MUST block permanent `mztc -> 奇蛋` entity & rejection,
+    //    while preserving Step 4 standalone 1-hit draft staging (`mztcqnsw -> 奇蛋物语` non-hijacking)
+    //    AND positive controls (`qpvg` / `jxvg`).
+    {
+        let dx_dict = "\
+丹\tmz\t90000
+奇\tmzk\t50000
+霞\ttc\t90000
+蛋\ttcc\t50000
+物\tqn\t90000
+语\tsw\t90000
+甲\tqpa\t60000
+乙\tqpb\t55000
+好\tvg\t90000
+";
+        let dx_lm = "\
+U\t丹\t-4.0\t-0.3
+U\t奇\t-6.5\t-0.3
+U\t霞\t-4.0\t-0.3
+U\t蛋\t-6.5\t-0.3
+U\t物\t-4.0\t-0.3
+U\t语\t-4.0\t-0.3
+U\t甲\t-4.0\t-0.3
+U\t乙\t-4.5\t-0.3
+U\t好\t-3.2\t-0.3
+B\t丹\t霞\t-1.5\t0.0
+B\t霞\t物\t-2.0\t0.0
+B\t物\t语\t-1.5\t0.0
+W\t丹霞\t2.5
+W\t物语\t2.0
+";
+        let eng = Engine::from_parts(dx_dict, "hello\t1000\n", dx_lm).unwrap();
+        let mut s = Session::new(DecodeConfig::default());
+        assert_eq!(type_keys(&mut s, &eng, "mztcqnsw").candidates[0].text, "丹霞物语");
+        assert_eq!(s.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("丹霞物语"));
+        for _ in 0..4 {
+            s.handle_key(&eng, KeyAction::Backspace);
+        }
+        assert_eq!(type_keys(&mut s, &eng, "mzktccqnsw").candidates[0].text, "奇蛋物语");
+        assert_eq!(s.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("奇蛋物语"));
+
+        assert_eq!(
+            eng.user_store_summary().personal_entity_count, 0,
+            "B4: aux retype `丹霞物语 -> 奇蛋物语` must NOT create permanent `mztc -> 奇蛋` entity"
+        );
+        assert!(
+            !eng.user_store().has_multichar_rejects(),
+            "B4: aux retype `丹霞物语 -> 奇蛋物语` must NOT create paired rejection against explicit 2-codes `丹霞`"
+        );
+        // Legitimate Step 4 standalone 1-hit draft staging is preserved and MUST NOT hijack `#1 丹霞物语`.
+        assert!(
+            eng.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"),
+            "B4: legitimate Step 4 standalone 1-hit draft staging on `mztcqnsw` must remain active"
+        );
+        let check = type_keys(&mut Session::new(DecodeConfig::default()), &eng, "mztcqnsw");
+        assert_eq!(check.candidates[0].text, "丹霞物语", "B4: 1-hit draft must never hijack explicit `#1 丹霞物语`");
+        assert!(check.candidates.iter().take(5).any(|c| c.text == "奇蛋物语"));
+
+        // Direct multi-char non-#1 selection override on `mztc` (`丹霞 -> 奇蛋`) is also blocked.
+        let eng_ov = Engine::from_parts(dx_dict, "hello\t1000\n", dx_lm).unwrap();
+        let mut s_ov = Session::new(DecodeConfig::default());
+        let pre_ov = type_keys(&mut s_ov, &eng_ov, "mztc");
+        assert_eq!(pre_ov.candidates[0].text, "丹霞");
+        if let Some(pos) = pre_ov.candidates.iter().position(|c| c.text == "奇蛋") {
+            s_ov.handle_key(&eng_ov, KeyAction::SelectCandidate { index: pos + 1 });
+            assert_eq!(eng_ov.user_store_summary().personal_entity_count, 0, "B4: direct override `mztc: 丹霞->奇蛋` must be blocked");
+            assert!(!eng_ov.user_store().has_multichar_rejects());
         }
 
-        // Must route through `personal_entities` (NOT raw `ctx_habits` or `user_bigrams`).
-        assert_eq!(eng.user_store_summary().personal_entity_count, 1, "low-gap known-word override must admit personal_entity");
-        assert_eq!(eng.user_store().query_span_delta_with_half_life_ticks(Some('历'), "ui", "时", 10_000), 0.0, "must NOT leak ctx_habit (历, ui)->时");
-        assert_eq!(eng.user_store().query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::Tiger, '历', '时', 10_000), 0.0, "must NOT leak user_bigram 历->时");
+        // Positive control: `qpvg` (`甲好 -> 乙好` where neither is explicit 2-code) succeeds via aux retype!
+        let eng_pos = Engine::from_parts(dx_dict, "hello\t1000\n", dx_lm).unwrap();
+        let mut s_pos = Session::new(DecodeConfig::default());
+        assert_eq!(type_keys(&mut s_pos, &eng_pos, "qpvg").candidates[0].text, "甲好");
+        s_pos.handle_key(&eng_pos, KeyAction::Space);
+        s_pos.handle_key(&eng_pos, KeyAction::Backspace);
+        s_pos.handle_key(&eng_pos, KeyAction::Backspace);
+        assert_eq!(type_keys(&mut s_pos, &eng_pos, "qpbvg").candidates[0].text, "乙好");
+        s_pos.handle_key(&eng_pos, KeyAction::Space);
+        assert_eq!(eng_pos.user_store_summary().personal_entity_count, 1, "B4 positive control: `qpvg` aux retype must succeed");
+    }
 
-        // Standalone `liui` immediately flips to `历时`, while long sentence `liuijyyj` stays `历史经验` with 0 hijack!
-        assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "liui").candidates[0].text, "历时");
-        let long_snap = type_keys(&mut Session::new(cfg), &eng, "liuijyyj");
-        assert_eq!(long_snap.candidates[0].text, "历史经验", "known-word standalone preference must NOT hijack long sentence");
+    // 3. B5: Simultaneous pending symmetry (`请他打 -> 请她打`) AND non-symmetric auxiliary baseline
+    //    override (`qytanvda` baseline `晴她答` -> explicit `#2 请她打`) MUST NOT promote or stage
+    //    the symmetry-vetoed canonical draft `mohu_zrm:qytada -> 请她打`!
+    {
+        let b5_dict = "\
+请\tqy\t85000
+晴\tqy\t80000
+他\tta\t90000
+她\tta\t70000
+她\ttanv\t70000
+打\tda\t85000
+答\tda\t80000
+";
+        let b5_lm = "\
+U\t请\t-4.0
+U\t晴\t-4.2
+U\t他\t-3.5
+U\t她\t-7.5
+U\t打\t-7.2
+U\t答\t-7.0
+B\t请他\t-0.8
+B\t他打\t-0.8
+B\t晴他\t-6.0
+B\t他答\t-6.0
+B\t晴她\t-2.2
+B\t她答\t-2.2
+B\t请她\t-4.0
+B\t她打\t-4.0
+";
+        let mk_eng = || {
+            Engine::from_parts("的\ta\t1000\n", "hello\t1000\n", b5_lm)
+                .unwrap()
+                .with_mohu_zrm_yaml(b5_dict)
+                .unwrap()
+        };
+        let canon_k = format!("{MOHU_ZRM_CODE_PREFIX}qytada");
+        let reg = encode_regime_tag(true, false, false, 0);
+
+        // (a) Pre-seeded active canonical draft `mohu_zrm:qytada -> 请她打` must NEVER be promoted by Step 2a!
+        let eng_a = mk_eng();
+        eng_a.user_store().record_draft_or_promote_with_regime_and_half_life_ticks(&canon_k, "请她打", Some(1.2), reg, 10_000);
+        let mut sa = Session::new(mohu_cfg());
+        assert_eq!(type_keys(&mut sa, &eng_a, "qytada").candidates[0].text, "请他打");
+        sa.handle_key(&eng_a, KeyAction::Space);
+        for _ in 0..3 {
+            sa.handle_key(&eng_a, KeyAction::Backspace);
+        }
+        let pre_aux = type_keys(&mut sa, &eng_a, "qytanvda");
+        assert_eq!(pre_aux.candidates[0].text, "晴她答", "B5 fixture: aux baseline must be non-symmetric 晴她答");
+        let pick_idx = pre_aux.candidates.iter().position(|c| c.text == "请她打").expect("B5 fixture: 请她打 must be visible");
+        assert!(pick_idx >= 1);
+        assert_eq!(
+            sa.handle_key(&eng_a, KeyAction::SelectCandidate { index: pick_idx + 1 }).committed.as_deref(),
+            Some("请她打")
+        );
+        assert!(
+            eng_a.user_store().lookup_personal_entities_with_half_life_ticks(&canon_k, 10_000).is_empty(),
+            "B5: Step 2a MUST NOT promote symmetry-vetoed canonical draft `qytada -> 请她打`"
+        );
+        assert!(
+            eng_a.user_store().has_active_draft_phrase(&canon_k, "请她打"),
+            "B5: vetoed canonical draft should remain unpromoted"
+        );
+
+        // (b) Without any pre-existing draft, Step 2a must NOT stage a symmetry-vetoed canonical draft either!
+        let eng_b = mk_eng();
+        let mut sb = Session::new(mohu_cfg());
+        assert_eq!(type_keys(&mut sb, &eng_b, "qytada").candidates[0].text, "请他打");
+        sb.handle_key(&eng_b, KeyAction::Space);
+        for _ in 0..3 {
+            sb.handle_key(&eng_b, KeyAction::Backspace);
+        }
+        let pre_b = type_keys(&mut sb, &eng_b, "qytanvda");
+        assert_eq!(pre_b.candidates[0].text, "晴她答");
+        let pick_b = pre_b.candidates.iter().position(|c| c.text == "请她打").unwrap();
+        sb.handle_key(&eng_b, KeyAction::SelectCandidate { index: pick_b + 1 });
+        assert!(eng_b.user_store().lookup_personal_entities_with_half_life_ticks(&canon_k, 10_000).is_empty());
+        assert!(
+            !eng_b.user_store().has_active_draft_phrase(&canon_k, "请她打"),
+            "B5: Step 2a must NOT stage a symmetry-vetoed canonical draft on `qytada`"
+        );
+    }
+
+    // 4. M5: `DecodeStepTelemetry::candidate_final_audit` exposes ALL post-rerank candidates BEFORE
+    //    pagination (covering ranks 9..=12+ even when `page_size = 8`).
+    {
+        let m5_dict = "\
+甲\taa\t90000
+乙\taa\t88000
+丙\taa\t86000
+丁\taa\t84000
+戊\tbb\t90000
+己\tbb\t88000
+庚\tbb\t86000
+";
+        let m5_lm = "\
+U\t甲\t-4.0\t-0.3
+U\t乙\t-4.1\t-0.3
+U\t丙\t-4.2\t-0.3
+U\t丁\t-4.3\t-0.3
+U\t戊\t-4.0\t-0.3
+U\t己\t-4.1\t-0.3
+U\t庚\t-4.2\t-0.3
+";
+        let eng = Engine::from_parts(m5_dict, "hello\t1000\n", m5_lm).unwrap();
+        // Use page_size=4 so 12 candidates span 3 pages (ranks 1..=12).
+        let cfg = DecodeConfig { page_size: 4, enable_fast_phrases: false, ..DecodeConfig::default() };
+        let mut s = Session::new(cfg);
+        let p0 = type_keys(&mut s, &eng, "aabb");
+        let audit = eng.session_step_telemetry(&s).candidate_final_audit.clone();
+        assert_eq!(p0.candidates.len(), 4, "M5: page 0 must be paginated to 4");
+        assert!(audit.len() >= 8, "M5: candidate_final_audit must cover ranks beyond page 0, got {}", audit.len());
+        for (c, (at, ak, asc)) in p0.candidates.iter().zip(&audit[..4]) {
+            assert_eq!((&c.text, c.consumed_keys, c.score), (at, *ak, *asc));
+        }
+        let p1 = s.handle_key(&eng, KeyAction::PageNext);
+        for (c, (at, ak, asc)) in p1.candidates.iter().zip(&audit[4..4 + p1.candidates.len()]) {
+            assert_eq!((&c.text, c.consumed_keys, c.score), (at, *ak, *asc));
+        }
     }
 }

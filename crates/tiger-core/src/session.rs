@@ -411,6 +411,7 @@ impl Session {
     pub fn last_candidate_orthogonal_scores(&self) -> &[(f64, f64)] { &self.last_step_telemetry.candidate_orthogonal_scores }
     pub fn last_prefix_reused_keys(&self) -> usize { self.decode_cache.last_prefix_reused_keys() }
     pub(crate) fn parsed_segments(&self) -> Vec<LatticeSegment> { parse_atoms(&self.atoms).segments }
+    pub fn committed_history(&self) -> &str { &self.committed_history }
     pub(crate) fn committed_history_str(&self) -> &str { &self.committed_history }
     pub(crate) fn step_telemetry_ref(&self) -> &DecodeStepTelemetry { &self.last_step_telemetry }
     pub fn config(&self) -> &DecodeConfig { &self.config }
@@ -1233,17 +1234,42 @@ impl Session {
                     });
                     if !self.readonly_store {
                         if let Some(idx) = target_idx.filter(|&i| i < last_commit.reverted_from_idx) {
+                            // B3: Assemble `to_revert` in the EXACT ascending forward-execution
+                            // boundary order `(b, PerSpan(b-1))` then `(b, ScopedSlot(b, slot))`
+                            // so `apply_revert_commit` (iterating `.rev()`) ALWAYS unwinds
+                            // dependent multi-slot updates in exact reverse execution order.
+                            let prev_reverted_from = last_commit.reverted_from_idx;
                             let mut to_revert = CommitUndoOps::default();
-                            for s_idx in idx..last_commit.reverted_from_idx {
+                            let mut kept = Vec::with_capacity(last_commit.scoped_slice_undo.len());
+                            let mut matching_scoped: Vec<(usize, CommitUndoOps)> = Vec::new();
+                            for (span_hi, ops) in last_commit.scoped_slice_undo.drain(..) {
+                                if span_hi > idx {
+                                    matching_scoped.push((span_hi, ops));
+                                } else {
+                                    kept.push((span_hi, ops));
+                                }
+                            }
+                            last_commit.scoped_slice_undo = kept;
+                            let mut scoped_iter = matching_scoped.into_iter().peekable();
+                            for s_idx in idx..prev_reverted_from {
+                                let boundary = s_idx + 1;
+                                while scoped_iter.peek().is_some_and(|(hi, _)| *hi < boundary) {
+                                    if let Some((_, mut ops)) = scoped_iter.next() {
+                                        extend_undo(&mut to_revert, &mut ops);
+                                    }
+                                }
                                 if let Some(ops) = last_commit.per_span_undo.get_mut(s_idx) {
                                     extend_undo(&mut to_revert, ops);
                                 }
+                                while scoped_iter.peek().is_some_and(|(hi, _)| *hi == boundary) {
+                                    if let Some((_, mut ops)) = scoped_iter.next() {
+                                        extend_undo(&mut to_revert, &mut ops);
+                                    }
+                                }
                             }
-                            let mut kept = Vec::with_capacity(last_commit.scoped_slice_undo.len());
-                            for (span_hi, mut ops) in last_commit.scoped_slice_undo.drain(..) {
-                                if span_hi > idx { extend_undo(&mut to_revert, &mut ops); } else { kept.push((span_hi, ops)); }
+                            for (_, mut ops) in scoped_iter {
+                                extend_undo(&mut to_revert, &mut ops);
                             }
-                            last_commit.scoped_slice_undo = kept;
                             last_commit.reverted_from_idx = idx;
                             if !to_revert.is_empty() {
                                 engine.store.revert_commit_with_half_life_ticks(&to_revert, self.config.habit_half_life_ticks);
@@ -2339,7 +2365,7 @@ impl Session {
                         }
                         if let Some(rej_surf) = baseline_diff {
                             if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &rej_surf && p == &surf_buf) {
-                                let nf_actions = gate.plan_paired_correction_only(&canon_buf, &rej_surf, &surf_buf);
+                                let nf_actions = gate.plan_promoted_draft_paired_rejection(&canon_buf, &rej_surf, &surf_buf);
                                 if !nf_actions.is_empty() {
                                     plan_state.recorded_reject_pairs.push((canon_buf.clone(), rej_surf, surf_buf.clone()));
                                     d_actions.extend(nf_actions);
@@ -2348,7 +2374,7 @@ impl Session {
                         }
                         if let Some(old_surf) = pending_diff {
                             if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &old_surf && p == &surf_buf) {
-                                let nf_actions = gate.plan_paired_correction_only(&canon_buf, &old_surf, &surf_buf);
+                                let nf_actions = gate.plan_promoted_draft_paired_rejection(&canon_buf, &old_surf, &surf_buf);
                                 if !nf_actions.is_empty() {
                                     plan_state.recorded_reject_pairs.push((canon_buf.clone(), old_surf, surf_buf.clone()));
                                     d_actions.extend(nf_actions);
@@ -2406,14 +2432,25 @@ impl Session {
                 let canon_info = record_draft
                     .then(|| spans_opt.and_then(|sp| extract_canonical_2code(sp, effective_scheme)))
                     .flatten();
-                let include_canon_draft = canon_info.as_ref().is_some_and(|(canon_2code, surf, _)| {
-                    *canon_2code != norm_raw
-                        && surf == &pref_text
-                        && !ps.handled_drafts.iter().any(|(c, s)| c == canon_2code && s == surf)
-                        && !ps.recorded_positive_entities
-                            .iter()
-                            .any(|(c, s, r)| c == canon_2code && s == surf && *r == range)
-                });
+                let canon_comp_sym_veto = aligned_old_surface_for_range(&range)
+                    .is_some_and(|old_s| !old_s.is_empty() && old_s != pref_text && is_symmetry_only_diff(&old_s, &pref_text))
+                    || (effective_is_override
+                        && aligned_baseline_surface_for_range(&range)
+                            .is_some_and(|base_s| !base_s.is_empty() && base_s != pref_text && is_symmetry_only_diff(&base_s, &pref_text)));
+                // B5: Propagate full-commit and Step-1b symmetry vetoes (plus range-level competing
+                // symmetry checks) into secondary canonical draft staging.
+                let include_canon_draft = !full_override_sym_only
+                    && !full_pending_sym_only
+                    && !canon_comp_sym_veto
+                    && canon_info.as_ref().is_some_and(|(canon_2code, surf, _)| {
+                        *canon_2code != norm_raw
+                            && surf == &pref_text
+                            && !symmetry_vetoed_drafts.iter().any(|(c, s)| c == canon_2code && s == surf)
+                            && !ps.handled_drafts.iter().any(|(c, s)| c == canon_2code && s == surf)
+                            && !ps.recorded_positive_entities
+                                .iter()
+                                .any(|(c, s, r)| c == canon_2code && s == surf && *r == range)
+                    });
                 if !include_paired_reject && !include_positive_entity && !include_canon_draft {
                     return;
                 }
@@ -2899,16 +2936,35 @@ impl Session {
                 }
             }
 
+            // B3: Stably sort planned actions by ascending undo boundary `(span_hi, is_scoped, owner_id, orig_idx)`
+            // BEFORE executing the store batch so forward execution order is ALWAYS the exact
+            // reverse of right-to-left Backspace rollback order across partial and complete deletions.
+            let mut order: Vec<usize> = (0..plan_state.batch_actions.len()).collect();
+            order.sort_by_key(|&orig_idx| match plan_state.batch_owners[orig_idx] {
+                UndoOwner::PerSpan(s_idx) => (s_idx + 1, 0u8, s_idx, orig_idx),
+                UndoOwner::ScopedSlot(slot) => (plan_state.scoped_slot_ends[slot], 1u8, slot, orig_idx),
+            });
+            let mut action_slots: Vec<Option<LearningBatchAction>> =
+                plan_state.batch_actions.into_iter().map(Some).collect();
+            let mut ordered_actions = Vec::with_capacity(order.len());
+            let mut ordered_owners = Vec::with_capacity(order.len());
+            for orig_idx in order {
+                if let Some(act) = action_slots[orig_idx].take() {
+                    ordered_actions.push(act);
+                    ordered_owners.push(plan_state.batch_owners[orig_idx]);
+                }
+            }
+
             // M2: Execute tick advancement + Steps 1..4 atomically under ONE `write_order` lock,
             // ONE logical `commit_tick`, ONE wall-clock timestamp, and ONE SQLite transaction.
             let batch = LearningCommitBatch {
                 advance_tick: true,
-                actions: plan_state.batch_actions,
+                actions: ordered_actions,
             };
             let (_commit_tick, mut per_action_undos) =
                 engine.store.apply_learning_commit_batch_detailed(&batch, half_life_ticks);
             let mut scoped_buckets = vec![CommitUndoOps::default(); plan_state.scoped_slot_ends.len()];
-            for (owner, u_ops) in plan_state.batch_owners.into_iter().zip(per_action_undos.iter_mut()) {
+            for (owner, u_ops) in ordered_owners.into_iter().zip(per_action_undos.iter_mut()) {
                 if u_ops.is_empty() {
                     continue;
                 }
@@ -2917,9 +2973,12 @@ impl Session {
                     UndoOwner::ScopedSlot(slot) => extend_undo(&mut scoped_buckets[slot], u_ops),
                 }
             }
-            for (span_hi, ops) in plan_state.scoped_slot_ends.into_iter().zip(scoped_buckets) {
+            let mut scoped_order: Vec<usize> = (0..plan_state.scoped_slot_ends.len()).collect();
+            scoped_order.sort_by_key(|&slot| (plan_state.scoped_slot_ends[slot], slot));
+            for slot in scoped_order {
+                let ops = std::mem::take(&mut scoped_buckets[slot]);
                 if !ops.is_empty() {
-                    scoped_slice_undo.push((span_hi, ops));
+                    scoped_slice_undo.push((plan_state.scoped_slot_ends[slot], ops));
                 }
             }
         }

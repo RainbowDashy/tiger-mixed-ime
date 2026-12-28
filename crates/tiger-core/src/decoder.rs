@@ -355,6 +355,10 @@ pub struct DecodeStepTelemetry {
     /// simplified rendered text so `Session` recovers exact learning gaps regardless of
     /// `apply_fast_phrases`, `apply_post_filters`, or display score clamping (M4).
     pub fallback_genuine_scores: Vec<(String, f64)>,
+    /// Audit-only complete post-rerank, post-fast-phrase, post-filter candidate list
+    /// `(text, consumed_keys, final_score)` captured BEFORE pagination when `!fast_preedit`
+    /// so PrefixReuse parity audits cover all ranks (1..=32+), not only visible page 0 (M5).
+    pub candidate_final_audit: Vec<(String, usize, f64)>,
 }
 
 /// Causal pipeline stage responsible for a Top-1 sentence miss.
@@ -2307,7 +2311,7 @@ fn decode_lattice_impl(
         }
     }
 
-    let telemetry = DecodeStepTelemetry {
+    let mut telemetry = DecodeStepTelemetry {
         neural_escalated,
         stage1_top1_text,
         stage1_top2_gap,
@@ -2337,6 +2341,7 @@ fn decode_lattice_impl(
                 .collect()
         },
         fallback_genuine_scores,
+        candidate_final_audit: Vec::new(),
     };
 
     let max_score = unique_hyps.first().map_or(0.0, |h| h.score);
@@ -2457,6 +2462,12 @@ fn decode_lattice_impl(
     } else {
         candidates
     };
+    if !extras.fast_preedit {
+        telemetry.candidate_final_audit = candidates
+            .iter()
+            .map(|c| (c.text.clone(), c.consumed_keys, c.score))
+            .collect();
+    }
 
     let output = DecodeOutput {
         candidates, preedit_segments, active_key_count: total_keys, trailing_cap_active, telemetry,
@@ -2832,6 +2843,10 @@ fn decode_standalone_pinyin(
     };
 
     let candidates = crate::filter::apply_post_filters(raw_candidates, config);
+    let candidate_final_audit = candidates
+        .iter()
+        .map(|c| (c.text.clone(), c.consumed_keys, c.score))
+        .collect();
     let display = format!("`{raw}");
     DecodeOutput {
         candidates,
@@ -2840,7 +2855,7 @@ fn decode_standalone_pinyin(
         }],
         active_key_count: total_keys,
         trailing_cap_active: false,
-        telemetry: DecodeStepTelemetry::default(),
+        telemetry: DecodeStepTelemetry { candidate_final_audit, ..DecodeStepTelemetry::default() },
     }
 }
 
@@ -2894,12 +2909,17 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
             .collect()
     };
 
+    let candidates = crate::filter::apply_post_filters(candidates, config);
+    let candidate_final_audit = candidates
+        .iter()
+        .map(|c| (c.text.clone(), c.consumed_keys, c.score))
+        .collect();
     DecodeOutput {
-        candidates: crate::filter::apply_post_filters(candidates, config),
+        candidates,
         preedit_segments,
         active_key_count,
         trailing_cap_active: false,
-        telemetry: DecodeStepTelemetry::default(),
+        telemetry: DecodeStepTelemetry { candidate_final_audit, ..DecodeStepTelemetry::default() },
     }
 }
 

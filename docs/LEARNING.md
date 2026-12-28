@@ -389,7 +389,7 @@ flowchart TB
 
 为避免变成重型纸上工程，先将 `CodeMode`、`load_corpus`、`normalize_target_sentence`、`encode_sentence`、`filter_full_candidates`、`wilson_95_ci` 从 [sentence-bench.rs](../crates/tiger-core/src/bin/sentence-bench.rs) 抽入共享模块 [bench_common/mod.rs](../crates/tiger-core/src/bin/bench_common/mod.rs)，并新增 1 个 **选择性辅码编码器 `encode_selective_aux`**（先裸 2 码试解，仅对与目标句分歧的字位补第 3/4 码，真实模拟 `MohuZrm` 用户手势）。
 
-**流式评测集规范（`benchmarks/learning/*.tsv`，严格拆分 `dev_stream.tsv` 调参集与锁定 `eval_stream.tsv` 验收集，与 `chime_holdout` / `wanxiang` 100% 零重叠；个人 OOV 词从外部百科/术语词表中按 `!zh_lm.tsv` 自动抽样）**：
+**流式评测集规范（`benchmarks/learning/*.tsv` + 版本化 SHA-256 清单 `benchmarks/learning/manifest.json`，严格区分 `dev_stream.tsv` 调参集、`eval_stream.tsv` 回归固化集 `eval_regression` 与未触碰的锁定验收集 `eval_accept_v1.tsv` `eval_locked`，均与 `chime_holdout` / `wanxiang` / `adversarial_hijack` 100% 零重叠；个人 OOV 词从外部百科/术语词表中按 `!zh_lm.tsv` 自动抽样）**：
 
 ```tsv
 # stream_id	turn_kind	session_op	target_text	entity_tag	note
@@ -403,20 +403,20 @@ trap_01	trap_long	reset	编辑码表非常方便	T:码表	高冲突碰撞长句
 - `session_op`：`cont`（保持会话测试 `Cache-LM` 交互）| `idle_15s`（宿主注入 15s 空闲测试停顿断链）| `reset`（新会话）| `cold_reopen`（关闭并从磁盘重开 SQLite 测试持久化）
 
 **演进节奏**：
-- **P0-5（MVP v0）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），同步提供开发流 `benchmarks/learning/dev_stream.tsv` 与锁定验收流 `benchmarks/learning/eval_stream.tsv`（报告记录 `stream_role` 与 `stream_sha256`），即刻输出 `reoccur_top1(occ=1/2/3+)`、完整 6 位精度成对 Bootstrap 95% CI、`overhead_kspc` / `completed_overhead_kspc` / `penalized_overhead_kspc` 与完成率对照、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(8 桶)`、`prefix_reuse_parity_errs`（分阶段覆盖初始/重打/辅码）与 `release_gated` 标识；
+- **P0-5（MVP v0）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），同步提供开发流 `benchmarks/learning/dev_stream.tsv`、回归流 `benchmarks/learning/eval_stream.tsv`（`role=eval_regression`）与独立未触碰的锁定验收流 `benchmarks/learning/eval_accept_v1.tsv`（`role=eval_locked`，由 `benchmarks/learning/manifest.json` 固定 SHA-256 校验，单次读入同字节哈希+解析，严禁按文件名冒充 `eval_locked`），即刻输出 `reoccur_top1(occ=1/2/3+)`、完整 6 位精度成对 Bootstrap 95% CI（`completed_overhead_kspc` 点估与 CI 严格同群体并在空交集时输出 `null`/`N/A`）、`overhead_kspc` / `completed_overhead_kspc` / `penalized_overhead_kspc` 与完成率对照（剔除预设错选 `NoiseKeep`）、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(8 桶)`、`prefix_reuse_parity_errs`（覆盖分页前全量 `candidate_final_audit` 及初始/重打/辅码三阶段）、`release_gated` 与 `acceptance_suite_complete` 标识；
 - **P1-5 / Wave 2（v1 扩展）**：接入 `eval_counterfactual_probe`、补 `split`（拆拼组词）与 `noisy`（`--noise-undo-rate` / `--noise-keep-rate` 噪声曲线）画像，并在 Wave 2 智能补码落地后实现预留的 `amend` 画像（模拟句中隔空补码/混淆网络纠偏经 `AmendCorrection` 直通 `LearningWriteGate` 闭环），同时新增 `--migrate-eval-neural` 跨工况迁移审计。
 
 ```bash
-# P0-5 起即可运行的发布门禁标准对比命令（开发流 dev_stream.tsv 与锁定验收流 eval_stream.tsv 均可运行）
+# P0-5 起即可运行的发布门禁标准对比命令（锁定验收流 eval_accept_v1.tsv 通过 manifest.json SHA-256 强校验）
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \
   --scheme mohu-zrm --code-mode 2code \
   --neural data/tiger-qwen3-tgrnn03-10l.tgrnn \
-  --stream benchmarks/learning/eval_stream.tsv \
+  --stream benchmarks/learning/eval_accept_v1.tsv --require-locked-eval \
   --holdout benchmarks/external/chime_holdout.tsv \
   --holdout benchmarks/external/wanxiang_suite.tsv \
   --holdout benchmarks/learning/adversarial_hijack.tsv \
   --persona aux --learning-waterfall --check-prefix-reuse \
-  --record benchmarks/learning_history.jsonl --tag p0-eval-locked
+  --record benchmarks/learning_history.jsonl --tag p0-eval-accept-v1
 
 # 探索性未撤回噪声压力实验（显式标记 release_gated: false，不替代发布门禁）
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \

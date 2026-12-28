@@ -1,0 +1,59 @@
+# tiger-mixed-ime Untouched Locked Acceptance Learning Stream (eval_accept_v1.tsv)
+# Columns: stream_id	turn_kind	session_op	target_text	entity_tag	note
+# Policy: Frozen locked acceptance suite pinned by SHA-256 in benchmarks/learning/manifest.json.
+#         100% zero sentence and entity overlap with dev_stream.tsv, eval_stream.tsv,
+#         adversarial_hijack.tsv, benchmarks/external/chime_holdout.tsv, and wanxiang_suite.tsv.
+# turn_kind: normal | entity_burst | trap_long | pref_flip | noise_undo | noise_keep
+# session_op: cont | idle_15s | reset | cold_reopen
+acc_b01	entity_burst	reset	青禾烘焙	E:青禾烘焙	首次独立出现
+acc_b01	entity_burst	cont	下班顺路去青禾烘焙买吐司	E:青禾烘焙	同会话内嵌长句
+acc_b01	entity_burst	idle_15s	听说青禾烘焙周末会出新品	E:青禾烘焙	停顿断链后长句复现
+acc_b01	normal	cont	离开工位前记得锁好电脑屏幕	-	常规办公句
+acc_b02	entity_burst	reset	陆景行	E:陆景行	人名首次出现
+acc_b02	entity_burst	idle_15s	请把测试清单转给陆景行复核	E:陆景行	人名停顿后复现
+acc_b02	entity_burst	cold_reopen	陆景行在青禾烘焙门口等你	E:陆景行|E:青禾烘焙	冷重启后双专名协同
+acc_b02	entity_burst	cont	我刚帮陆景行带了青禾烘焙牛角包	E:陆景行|E:青禾烘焙	双专名长句协同复现
+acc_t01	pref_flip	reset	抱负	P:抱负	独立短词偏好切换
+acc_t01	pref_flip	reset	抱负	P:抱负	二次确认独立短词
+acc_t01	trap_long	reset	切忌因为一时冲动采取报复行为	T:报复	同音已知词长句抗劫持
+acc_t01	trap_long	cont	规则明确禁止任何形式的打击报复	T:报复	报复长句复测
+acc_t02	pref_flip	reset	启事	P:启事	独立短词偏好切换
+acc_t02	pref_flip	reset	启事	P:启事	二次确认独立短词
+acc_t02	trap_long	reset	这段经历给我们带来深刻的启示	T:启示	同音已知强词长句抗劫持
+acc_t02	trap_long	cont	复盘报告总结了几条宝贵的历史启示	T:启示	启示搭配长句抗劫持
+acc_b03	entity_burst	reset	白鹭剧场	E:白鹭剧场	场馆专名首次出现
+acc_b03	entity_burst	idle_15s	周五晚上的演出改在白鹭剧场举行	E:白鹭剧场	场馆长句二次复现
+acc_b03	entity_burst	cold_reopen	白鹭剧场附近有直达地铁站	E:白鹭剧场	冷重启后场馆复现
+acc_b03	normal	cont	先把旧日志目录归档再释放磁盘空间	-	常规工程句
+acc_b04	entity_burst	reset	许清晏	E:许清晏	人名首次出现
+acc_b04	entity_burst	idle_15s	周三下午由许清晏主持架构评审	E:许清晏	人名二次长句复现
+acc_b04	entity_burst	cont	许清晏和陆景行约在白鹭剧场看话剧	E:许清晏|E:陆景行|E:白鹭剧场	三专名长句协同复现
+acc_n01	noise_undo	reset	今天梳理了跨平台构建脚本的依赖关系	-	误触后退格撤回测试
+acc_n01	normal	cont	明天上午检查各服务的错误率波动情况	-	撤回后常规句
+acc_b05	entity_burst	reset	赤狐词典	E:赤狐词典	工具名首次出现
+acc_b05	entity_burst	idle_15s	生僻词条已经补充到赤狐词典里	E:赤狐词典	工具名二次复现
+acc_b05	entity_burst	cold_reopen	打开赤狐词典查询古文字释义	E:赤狐词典	冷重启后三次复现
+acc_b06	entity_burst	reset	苍梧调度	E:苍梧调度	系统代号首次出现
+acc_b06	entity_burst	cont	苍梧调度已经接管全部离线任务	E:苍梧调度	同会话长句复现
+acc_b06	entity_burst	idle_15s	许清晏用赤狐词典校验苍梧调度规则	E:许清晏|E:赤狐词典|E:苍梧调度	停顿后三专名长句
+acc_b07	entity_burst	reset	听雨画廊	E:听雨画廊	机构名首次出现
+acc_b07	entity_burst	idle_15s	周末陪朋友去听雨画廊看水墨展	E:听雨画廊	机构名二次复现
+acc_b07	entity_burst	cold_reopen	听雨画廊二楼常年展出地方版画	E:听雨画廊	冷重启后三次复现
+acc_t03	pref_flip	reset	意气	P:意气	独立词偏好切换
+acc_t03	trap_long	reset	老朋友们向来最看重彼此的江湖义气	T:义气	同音已知强词长句抗劫持
+acc_t04	pref_flip	reset	原形	P:原形	独立词偏好切换
+acc_t04	trap_long	reset	设计团队连夜赶制出了硬件原型方案	T:原型	同音已知强词长句抗劫持
+acc_b08	entity_burst	reset	竹影面馆	E:竹影面馆	地点专名首次出现
+acc_b08	entity_burst	idle_15s	中午和同事去竹影面馆吃拌面	E:竹影面馆	地点专名二次复现
+acc_b08	entity_burst	cold_reopen	陆景行和许清晏都在竹影面馆聚餐	E:陆景行|E:许清晏|E:竹影面馆	冷重启后三专名长句
+acc_n02	noise_keep	reset	发布之前先核对签名校验和是否一致	-	未撤回误触噪声样本
+acc_n02	normal	cont	确认回归测试报告里没有任何异常告警	-	噪声后常规句
+acc_m01	normal	reset	后台任务会在凌晨自动压缩历史快照	-	常规技术句
+acc_m02	normal	cont	这条解码路径全程避免了额外堆分配	-	常规评审句
+acc_m03	normal	idle_15s	晚饭后去街角书店翻看新出的杂志	-	常规生活句
+acc_m04	normal	cont	明早气温偏低出门记得戴好围巾	-	常规提醒句
+acc_m05	normal	reset	请把性能对比图表整理后发到邮件组	-	常规办公句
+acc_m06	normal	cont	定位偶现卡顿时先抓取完整的采样火焰图	-	常规排障句
+acc_r01	entity_burst	cold_reopen	陆景行在听雨画廊用赤狐词典调试苍梧调度	E:陆景行|E:听雨画廊|E:赤狐词典|E:苍梧调度	终局冷重启四专名大考
+acc_r02	trap_long	reset	拒绝盲目报复并汲取失败的深刻启示	T:报复|T:启示	终局双抗劫持复测
+acc_r03	trap_long	reset	工程原型评审时不要意气用事更要讲义气	T:原型|T:义气	终局双抗劫持复测

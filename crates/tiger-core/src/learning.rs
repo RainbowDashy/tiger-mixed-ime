@@ -476,6 +476,76 @@ impl SchemeLearningAdapter {
             }
         }
     }
+
+    /// Validate a diverging `(rejected -> preferred)` slice at destination `bare_code` against
+    /// explicit short-code protection across single-char AND multi-char destinations (B4):
+    /// - Single-char `preferred`: delegates to `violates_short_code_guard`.
+    /// - Multi-char equal-length CJK pair (`rej_chars.len() == pref_chars.len() >= 2`):
+    ///   validates every changed slot `i` (`rej_chars[i] != pref_chars[i]`) via
+    ///   `violates_short_code_guard_for_slot`:
+    ///   * When `preferred_spans` aligns 1:1 with `pref_chars`, checks canonical 2-key slots if
+    ///     `bare_code` equals `extract_canonical_2code(spans)`, else checks each span's raw code.
+    ///   * When `preferred_spans` is absent and `bare_code` has exact canonical 2-code length
+    ///     (`2 * pref_chars.len()` ASCII letters), checks each canonical 2-key slot `&bare[2i..2i+2]`.
+    pub fn violates_short_code_guard_for_pair(
+        &self,
+        dict: &TigerDict,
+        bare_code: &str,
+        rejected: &str,
+        preferred: &str,
+        preferred_spans: Option<&[SpanDebug]>,
+    ) -> bool {
+        let bare = normalize_bare_code(bare_code);
+        if bare.is_empty() {
+            return false;
+        }
+        if single_cjk_char(preferred).is_some() {
+            return self.violates_short_code_guard(dict, &bare, preferred);
+        }
+        let rej_chars: Vec<char> = rejected.chars().collect();
+        let pref_chars: Vec<char> = preferred.chars().collect();
+        if rej_chars.len() < 2
+            || rej_chars.len() != pref_chars.len()
+            || !rej_chars.iter().all(|&c| is_cjk_char(c))
+            || !pref_chars.iter().all(|&c| is_cjk_char(c))
+        {
+            return false;
+        }
+        if let Some(spans) = preferred_spans.filter(|s| s.len() == pref_chars.len()) {
+            let canon_opt = extract_canonical_2code(spans, self.scheme).map(|(c, _, _)| c);
+            let is_canon_dest = canon_opt.as_deref() == Some(bare.as_str());
+            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
+                if rc == pc {
+                    continue;
+                }
+                if is_canon_dest {
+                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
+                        if self.violates_short_code_guard_for_slot(dict, slot_2, rc, pc) {
+                            return true;
+                        }
+                    }
+                } else {
+                    let slot_raw = normalize_bare_code(&spans[i].raw_code);
+                    if self.violates_short_code_guard_for_slot(dict, &slot_raw, rc, pc) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if bare.len() == pref_chars.len() * 2 && bare.bytes().all(|b| b.is_ascii_alphabetic()) {
+            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
+                if rc != pc {
+                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
+                        if self.violates_short_code_guard_for_slot(dict, slot_2, rc, pc) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Unified write gate enforcing privacy mode, symmetry guards, Tiger explicit-2code protection,
@@ -616,7 +686,13 @@ impl<'a> LearningWriteGate<'a> {
                 return Vec::new();
             }
         }
-        if self.adapter.violates_short_code_guard(self.dict, &bare, preferred) {
+        if self.adapter.violates_short_code_guard_for_pair(
+            self.dict,
+            &bare,
+            rejected,
+            preferred,
+            preferred_spans,
+        ) {
             return Vec::new();
         }
 
@@ -639,17 +715,20 @@ impl<'a> LearningWriteGate<'a> {
         if record_canon_draft {
             if let Some(spans) = preferred_spans {
                 if let Some((canon_2code, surf, _)) = extract_canonical_2code(spans, self.adapter.scheme()) {
+                    let canon_key = self.adapter.code_key(&canon_2code).into_owned();
                     if canon_2code != bare
                         && surf == preferred
                         && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &surf)
+                        && is_valid_personal_entity(&canon_key, &surf)
                     {
-                        let canon_key = self.adapter.code_key(&canon_2code).into_owned();
+                        // B5: Secondary canonical draft writes are strictly `StageOnly` so
+                        // promotion is reserved exclusively for Step 1b (`PromoteActiveOnly`).
                         actions.push(LearningBatchAction::DraftOrPromote {
                             raw_code: canon_key,
                             surface: surf,
                             jump_nats,
                             regime_tag,
-                            mode: DraftWriteMode::StageOrPromote,
+                            mode: DraftWriteMode::StageOnly,
                         });
                     }
                 }
@@ -687,6 +766,34 @@ impl<'a> LearningWriteGate<'a> {
 
     /// Plan a single deduped paired correction through the unified gate (M2).
     pub fn plan_paired_correction_only(
+        &self,
+        bare_code: &str,
+        rejected: &str,
+        preferred: &str,
+    ) -> Vec<LearningBatchAction> {
+        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+            return Vec::new();
+        }
+        let bare = normalize_bare_code(bare_code);
+        if bare.is_empty()
+            || is_symmetry_only_diff(rejected, preferred)
+            || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
+            || self.adapter.violates_short_code_guard_for_pair(self.dict, &bare, rejected, preferred, None)
+        {
+            return Vec::new();
+        }
+        let key = self.adapter.code_key(&bare).into_owned();
+        vec![LearningBatchAction::PairedCorrection {
+            raw_code: key,
+            rejected: rejected.to_string(),
+            preferred: preferred.to_string(),
+        }]
+    }
+
+    /// Plan a paired rejection accompanying an ALREADY-ACCEPTED Step 1b 2-hit draft promotion
+    /// (e.g. 2-hit 4-char OOV draft `mztcqnsw -> 奇蛋物语` overriding `丹霞物语`).
+    /// Still enforces privacy mode, symmetry guard, `Tiger + jx + 您`, and single-char short-code guard.
+    pub fn plan_promoted_draft_paired_rejection(
         &self,
         bare_code: &str,
         rejected: &str,
@@ -1013,32 +1120,8 @@ impl<'a> LearningWriteGate<'a> {
 
         // Multi-span amend (`span_range.len() >= 2`): direct entity + word-level paired correction
         // with zero internal `ctx_habits` / `user_bigrams` triple-stacking.
-        // B6: Validate every changed canonical slot against its rejected character before
-        // constructing multi-span actions so explicit Tiger 2-code `dict_rank == 1` protection
-        // cannot be bypassed by submitting `span_range = 0..2` instead of `0..1`.
-        let rej_chars: Vec<char> = amend.rejected_surface.chars().collect();
-        let pref_chars: Vec<char> = amend.preferred_surface.chars().collect();
-        if rej_chars.len() == pref_chars.len() && pref_chars.len() == slice_spans.len() {
-            let canon_opt = extract_canonical_2code(slice_spans, self.adapter.scheme()).map(|(c, _, _)| c);
-            let is_canon_dest = canon_opt.as_deref() == Some(bare.as_str());
-            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
-                if rc == pc {
-                    continue;
-                }
-                if is_canon_dest {
-                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
-                        if self.adapter.violates_short_code_guard_for_slot(self.dict, slot_2, rc, pc) {
-                            return None;
-                        }
-                    }
-                } else {
-                    let slot_raw = normalize_bare_code(&slice_spans[i].raw_code);
-                    if self.adapter.violates_short_code_guard_for_slot(self.dict, &slot_raw, rc, pc) {
-                        return None;
-                    }
-                }
-            }
-        }
+        // B4/B6: Changed-slot short-code validation is centralized inside `plan_diverging_slice`
+        // via `violates_short_code_guard_for_pair`.
         let actions = self.plan_diverging_slice(
             &bare,
             &amend.rejected_surface,
