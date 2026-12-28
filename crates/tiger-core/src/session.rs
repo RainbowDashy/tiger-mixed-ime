@@ -20,8 +20,8 @@ use crate::learning::{
     engine_regime_tag, expand_single_char_diverging_window, extend_undo_ops,
     extract_canonical_2code, extract_canonical_2code_sequence_from_raw,
     extract_canonical_2code_sequence_from_spans, fill_canonical_2code, is_cjk_tiger_span_kind,
-    normalize_bare_code, same_symmetry_group, single_cjk_char, AcceptedAmendSummary,
-    AmendCorrection, LearningWriteGate,
+    is_symmetry_only_diff, normalize_bare_code, same_symmetry_group, single_cjk_char,
+    AcceptedAmendSummary, AmendCorrection, LearningWriteGate,
 };
 use crate::lexicon::EnglishLexicon;
 use crate::lm::is_cjk_char;
@@ -140,6 +140,7 @@ fn run_lattice_decode(
     live_entities: Option<&HashMap<String, f64>>,
     cancel_token: Option<NeuralCancelToken<'_>>,
     fast_preedit: bool,
+    suppress_drafts: bool,
     cache: Option<&mut IncrementalDecodeCache>,
 ) -> DecodeOutput {
     let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(config.input_scheme);
@@ -150,6 +151,7 @@ fn run_lattice_decode(
         fast_preedit,
         fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())),
         compound2_override,
+        suppress_drafts,
     };
     decode_lattice_with_extras(
         segments, committed_history, config, dict, &engine.lexicon,
@@ -167,6 +169,7 @@ fn run_lattice_decode_paged(
     live_entities: Option<&HashMap<String, f64>>,
     cancel_token: Option<NeuralCancelToken<'_>>,
     fast_preedit: bool,
+    suppress_drafts: bool,
     cache: Option<&mut IncrementalDecodeCache>,
     page_index: usize,
 ) -> (usize, usize, DecodeOutput) {
@@ -178,6 +181,7 @@ fn run_lattice_decode_paged(
         fast_preedit,
         fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())),
         compound2_override,
+        suppress_drafts,
     };
     decode_lattice_with_extras_paged(
         segments, committed_history, config, dict, &engine.lexicon,
@@ -232,7 +236,7 @@ impl PendingNeuralInput {
         let timer = StepTimer::start();
         let decoded = run_lattice_decode(
             engine, &self.config, &self.committed_history,
-            &parsed.segments, live_entities, Some(cancel), false, Some(cache),
+            &parsed.segments, live_entities, Some(cancel), false, false, Some(cache),
         );
         if cancel.is_cancelled()
             || effective_store_scoring_revision(&engine.store, self.config.enable_user_learning) != self.store_revision
@@ -282,6 +286,11 @@ pub struct Session {
     last_stage1_candidates: Vec<CandidateView>,
     last_step_telemetry: DecodeStepTelemetry,
     revision: u64,
+    /// Diagnostic read-only probe flag (R-M7): suppresses all `UserStore` mutations and `commit_tick`
+    /// advancement on commit while keeping `UserStore` reads identical to normal decoding.
+    readonly_store: bool,
+    /// Diagnostic counterfactual audit flag (R-M10): suppresses draft-phrase surfacing.
+    suppress_drafts_for_audit: bool,
 }
 
 impl Session {
@@ -298,6 +307,30 @@ impl Session {
             composition_gen: 0, pending_amends_gen: 0,
             last_stage1_candidates: Vec::new(),
             last_step_telemetry: DecodeStepTelemetry::default(), revision: 0,
+            readonly_store: false,
+            suppress_drafts_for_audit: false,
+        }
+    }
+
+    /// Create a strictly read-only probe session that reads `UserStore` identically to `Session::new`
+    /// while suppressing all store mutations and `commit_tick` advancement (R-M7).
+    pub fn new_readonly(config: DecodeConfig) -> Self {
+        let mut s = Self::new(config);
+        s.readonly_store = true;
+        s
+    }
+
+    #[inline]
+    pub fn set_readonly_store(&mut self, readonly: bool) {
+        self.readonly_store = readonly;
+    }
+
+    /// Suppress draft-phrase surfacing during causal counterfactual audits (R-M10).
+    #[inline]
+    pub fn set_suppress_drafts_for_audit(&mut self, suppress: bool) {
+        if self.suppress_drafts_for_audit != suppress {
+            self.suppress_drafts_for_audit = suppress;
+            self.invalidate_decode_cache();
         }
     }
 
@@ -863,7 +896,10 @@ impl Session {
     pub fn snapshot(&self, engine: &Engine) -> SessionSnapshot {
         let t0 = StepTimer::start();
         let parsed = parse_atoms(&self.atoms);
-        let mut decoded = run_lattice_decode(engine, &self.config, &self.committed_history, &parsed.segments, None, None, false, None);
+        let mut decoded = run_lattice_decode(
+            engine, &self.config, &self.committed_history, &parsed.segments,
+            None, None, false, self.suppress_drafts_for_audit, None,
+        );
         let decode_us = if self.last_decode_us > 0 { self.last_decode_us } else { t0.elapsed_us() };
         let mode = resolve_effective_mode(&parsed, &decoded);
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
@@ -957,7 +993,7 @@ impl Session {
     ) -> DecodeOutput {
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override, suppress_drafts: self.suppress_drafts_for_audit };
         if let Some(decoded) = self.refined_exact_cache.as_mut().and_then(|c| {
             c.take_exact_full(
                 segments, &self.committed_history, &self.config,
@@ -978,7 +1014,7 @@ impl Session {
         }
         run_lattice_decode(
             engine, &self.config, &self.committed_history,
-            segments, live_entities, None, false, Some(target_cache),
+            segments, live_entities, None, false, self.suppress_drafts_for_audit, Some(target_cache),
         )
     }
 
@@ -1000,7 +1036,7 @@ impl Session {
         };
         run_lattice_decode_paged(
             engine, &self.config, &self.committed_history,
-            segments, live_entities, cancel_token, false, Some(target_cache), page_index,
+            segments, live_entities, cancel_token, false, self.suppress_drafts_for_audit, Some(target_cache), page_index,
         )
     }
 
@@ -1023,7 +1059,7 @@ impl Session {
         };
         run_lattice_decode(
             engine, &self.config, &self.committed_history,
-            segments, live_entities, cancel_token, fast_preedit, Some(target_cache),
+            segments, live_entities, cancel_token, fast_preedit, self.suppress_drafts_for_audit, Some(target_cache),
         )
     }
 
@@ -1033,7 +1069,7 @@ impl Session {
     ) -> Option<DecodeOutput> {
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override, suppress_drafts: self.suppress_drafts_for_audit };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -1053,7 +1089,7 @@ impl Session {
     ) -> Option<(usize, usize, DecodeOutput)> {
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
-        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override };
+        let extras = ExtraScoringContext { live_entities, cancel_token: None, fast_preedit: false, fast_phrases: Some(engine.fast_phrases_for_scheme(dict.scheme())), compound2_override, suppress_drafts: self.suppress_drafts_for_audit };
         let active_full = full_cache.unwrap_or(&self.decode_cache);
         self.refined_exact_cache
             .as_ref()
@@ -2013,7 +2049,7 @@ impl Session {
         let mut scoped_slice_undo: Vec<(usize, CommitUndoOps)> = Vec::new();
         let half_life_ticks = self.config.habit_half_life_ticks;
 
-        if self.config.enable_user_learning {
+        if self.config.enable_user_learning && !self.readonly_store {
             #[derive(Clone, Copy)]
             enum UndoOwner {
                 PerSpan(usize),
@@ -2106,43 +2142,98 @@ impl Session {
                 entity_internal_skip_mask: vec![false; chosen.spans.len()],
             };
 
-            // 1. Consume Wave 2 `AmendCorrection` batch (B10: only accepted amends claim `amended_span_mask`
-            //    and enter `applied_amends`; `left_cjk` resolved at final commit time).
+            // 1. Consume Wave 2 `AmendCorrection` batch (B10 + R-B6 + R-M5):
+            //    - Recompute `left_cjk` strictly from the immediately adjacent preceding span (never
+            //      skipping across EN/non-CJK boundaries and never retaining stale preedit `Some(...)`).
+            //    - Deduplicate overlapping amendments by effective covered range, canonical code, and
+            //      preferred surface before enqueueing while preserving independently valid rejection pairs.
             let mut amended_span_mask = vec![false; chosen.spans.len()];
             let mut applied_amends: Vec<(AcceptedAmendSummary, usize)> = Vec::new();
+            let mut recorded_amend_span_overrides: Vec<(std::ops::Range<usize>, String, String)> = Vec::new();
             if !chosen_is_fast && !pending_amends.is_empty() {
                 for mut amend in pending_amends {
                     if amend.span_range.is_empty() || amend.span_range.end > chosen.spans.len() {
                         continue;
                     }
-                    if amend.left_cjk.is_none() {
-                        amend.left_cjk = chosen.spans[..amend.span_range.start]
-                            .iter()
-                            .rev()
-                            .find_map(|s| s.surface.chars().last().filter(|&c| is_cjk_char(c)))
-                            .or(initial_prev_cjk);
-                    }
-                    if let Some((actions, summary)) = gate.plan_amend_correction(&amend, &chosen.spans) {
+                    amend.left_cjk = if amend.span_range.start == 0 {
+                        initial_prev_cjk
+                    } else {
+                        chosen.spans[amend.span_range.start - 1]
+                            .surface
+                            .chars()
+                            .last()
+                            .filter(|&c| is_cjk_char(c))
+                    };
+                    if let Some((raw_actions, summary)) = gate.plan_amend_correction(&amend, &chosen.spans) {
+                        let entity_already_recorded = plan_state.recorded_positive_entities.iter().any(|(c, s, r)| {
+                            c == &summary.canonical_bare_code
+                                && s == &summary.effective_preferred
+                                && r.start < summary.covered_range.end
+                                && summary.covered_range.start < r.end
+                        });
+                        let span_override_already_recorded = recorded_amend_span_overrides.iter().any(|(r, c, s)| {
+                            *r == summary.covered_range
+                                && c == &summary.canonical_bare_code
+                                && s == &summary.effective_preferred
+                        });
+                        let mut deduped_actions = Vec::with_capacity(raw_actions.len());
+                        let mut added_entity = false;
+                        let mut added_span_override = false;
+                        for act in raw_actions {
+                            match &act {
+                                LearningBatchAction::PersonalEntity { .. }
+                                | LearningBatchAction::DraftOrPromote { .. } => {
+                                    if !entity_already_recorded && !added_entity {
+                                        added_entity = true;
+                                        deduped_actions.push(act);
+                                    }
+                                }
+                                LearningBatchAction::PairedCorrection { rejected, preferred, .. } => {
+                                    if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| {
+                                        c == &summary.canonical_bare_code && r == rejected && p == preferred
+                                    }) {
+                                        plan_state.recorded_reject_pairs.push((
+                                            summary.canonical_bare_code.clone(),
+                                            rejected.clone(),
+                                            preferred.clone(),
+                                        ));
+                                        deduped_actions.push(act);
+                                    }
+                                }
+                                LearningBatchAction::SpanOverride(_) => {
+                                    if !span_override_already_recorded && !added_span_override {
+                                        added_span_override = true;
+                                        deduped_actions.push(act);
+                                    }
+                                }
+                                LearningBatchAction::NegativeFeedback { .. } => {
+                                    deduped_actions.push(act);
+                                }
+                            }
+                        }
+                        if deduped_actions.is_empty() {
+                            continue;
+                        }
                         for m in &mut amended_span_mask[summary.covered_range.start..summary.covered_range.end] {
                             *m = true;
                         }
-                        if summary.recorded_entity {
+                        if added_entity {
                             plan_state.recorded_positive_entities.push((
                                 summary.canonical_bare_code.clone(),
                                 summary.effective_preferred.clone(),
                                 summary.covered_range.clone(),
                             ));
                         }
-                        if actions.iter().any(|a| matches!(a, LearningBatchAction::PairedCorrection { .. })) {
-                            plan_state.recorded_reject_pairs.push((
+                        if added_span_override {
+                            recorded_amend_span_overrides.push((
+                                summary.covered_range.clone(),
                                 summary.canonical_bare_code.clone(),
-                                summary.effective_rejected.clone(),
                                 summary.effective_preferred.clone(),
                             ));
                         }
                         let slot = plan_state.scoped_slot_ends.len();
                         plan_state.scoped_slot_ends.push(slice_end_for(summary.covered_range.end));
-                        for act in actions {
+                        for act in deduped_actions {
                             plan_state.batch_actions.push(act);
                             plan_state.batch_owners.push(UndoOwner::ScopedSlot(slot));
                         }
@@ -2184,11 +2275,43 @@ impl Session {
                         if !engine.store.has_active_draft_phrase_at_offset(&canon_key, &surf_buf, 1) {
                             continue;
                         }
-                        let window_differs_from_top1 = effective_is_override
-                            && (start..end).any(|i| span_differs_from_top1[i]);
-                        let window_differs_from_pending = matched_pending.is_some()
-                            && aligned_old_surface_for_range(&(start..end))
-                                .is_some_and(|old_s| !old_s.is_empty() && old_s != surf_buf);
+                        let baseline_diff = if effective_is_override && (start..end).any(|i| span_differs_from_top1[i]) {
+                            aligned_baseline_surface_for_range(&(start..end))
+                                .filter(|t| !t.is_empty() && t != &surf_buf)
+                        } else {
+                            None
+                        };
+                        let pending_diff = if matched_pending.is_some() {
+                            aligned_old_surface_for_range(&(start..end))
+                                .filter(|t| !t.is_empty() && t != &surf_buf)
+                        } else {
+                            None
+                        };
+                        // R-B8: Validate competing baseline & deleted surfaces against the symmetry
+                        // guard BEFORE scheduling draft promotion (blocks both select & retype bypasses).
+                        let full_override_sym_only = effective_is_override
+                            && !baseline_simplified_text.is_empty()
+                            && baseline_simplified_text != chosen_simplified_text
+                            && is_symmetry_only_diff(&baseline_simplified_text, &chosen_simplified_text);
+                        let full_pending_sym_only = matched_pending
+                            .as_ref()
+                            .is_some_and(|p| {
+                                !p.tail_text.is_empty()
+                                    && p.tail_text != chosen_simplified_text
+                                    && is_symmetry_only_diff(&p.tail_text, &chosen_simplified_text)
+                            });
+                        let mut competing: Vec<&str> = Vec::with_capacity(2);
+                        if let Some(ref b) = baseline_diff {
+                            competing.push(b.as_str());
+                        }
+                        if let Some(ref p) = pending_diff {
+                            competing.push(p.as_str());
+                        }
+                        if full_override_sym_only || full_pending_sym_only {
+                            continue;
+                        }
+                        let window_differs_from_top1 = baseline_diff.is_some();
+                        let window_differs_from_pending = pending_diff.is_some();
                         if !(window_differs_from_top1 || window_differs_from_pending || had_long_code) {
                             continue;
                         }
@@ -2199,35 +2322,27 @@ impl Session {
                         } else {
                             None
                         };
-                        let mut d_actions = gate.plan_draft_or_promote(
-                            &canon_buf, &surf_buf, incoming_jump, regime_tag, true,
+                        let mut d_actions = gate.plan_draft_or_promote_against(
+                            &canon_buf, &surf_buf, &competing, incoming_jump, regime_tag, true,
                         );
                         if d_actions.is_empty() {
                             continue;
                         }
-                        if window_differs_from_top1 {
-                            if let Some(rej_surf) = aligned_baseline_surface_for_range(&(start..end))
-                                .filter(|t| !t.is_empty() && t != &surf_buf)
-                            {
-                                if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &rej_surf && p == &surf_buf) {
-                                    let nf_actions = gate.plan_paired_correction_only(&canon_buf, &rej_surf, &surf_buf);
-                                    if !nf_actions.is_empty() {
-                                        plan_state.recorded_reject_pairs.push((canon_buf.clone(), rej_surf, surf_buf.clone()));
-                                        d_actions.extend(nf_actions);
-                                    }
+                        if let Some(rej_surf) = baseline_diff {
+                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &rej_surf && p == &surf_buf) {
+                                let nf_actions = gate.plan_paired_correction_only(&canon_buf, &rej_surf, &surf_buf);
+                                if !nf_actions.is_empty() {
+                                    plan_state.recorded_reject_pairs.push((canon_buf.clone(), rej_surf, surf_buf.clone()));
+                                    d_actions.extend(nf_actions);
                                 }
                             }
                         }
-                        if window_differs_from_pending {
-                            if let Some(old_surf) = aligned_old_surface_for_range(&(start..end))
-                                .filter(|t| !t.is_empty() && t != &surf_buf)
-                            {
-                                if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &old_surf && p == &surf_buf) {
-                                    let nf_actions = gate.plan_paired_correction_only(&canon_buf, &old_surf, &surf_buf);
-                                    if !nf_actions.is_empty() {
-                                        plan_state.recorded_reject_pairs.push((canon_buf.clone(), old_surf, surf_buf.clone()));
-                                        d_actions.extend(nf_actions);
-                                    }
+                        if let Some(old_surf) = pending_diff {
+                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &old_surf && p == &surf_buf) {
+                                let nf_actions = gate.plan_paired_correction_only(&canon_buf, &old_surf, &surf_buf);
+                                if !nf_actions.is_empty() {
+                                    plan_state.recorded_reject_pairs.push((canon_buf.clone(), old_surf, surf_buf.clone()));
+                                    d_actions.extend(nf_actions);
                                 }
                             }
                         }
@@ -2365,8 +2480,13 @@ impl Session {
                         if !overlaps_owned {
                             if c_hi - c_lo == 1 {
                                 if let (Some(rej_ch), Some(_)) = (single_cjk_char(&rej_text), single_cjk_char(&pref_text)) {
-                                    // M7: validate short-code guard on the original changed single-char slot BEFORE expansion.
-                                    if !gate.adapter().violates_short_code_guard(effective_dict, &div_raw, &pref_text) {
+                                    // M7 + R-B9: validate short-code guard on BOTH raw and canonical 2-key destination BEFORE expansion.
+                                    let norm_div = normalize_bare_code(&div_raw);
+                                    let canon_slot_2 = norm_div.get(..2).unwrap_or("");
+                                    if !gate.adapter().violates_short_code_guard(effective_dict, &div_raw, &pref_text)
+                                        && (canon_slot_2.is_empty()
+                                            || !gate.adapter().violates_short_code_guard(effective_dict, canon_slot_2, &pref_text))
+                                    {
                                         let idx = c_lo;
                                         let has_prev = idx > 0 || initial_prev_cjk.is_some();
                                         // Expand when index 0 without left context, long sentence (>= 3 spans),
@@ -2468,15 +2588,22 @@ impl Session {
 
                             if c_hi - c_lo == 1 {
                                 if let (Some(rej_ch), Some(pref_ch)) = (single_cjk_char(&rej_text), single_cjk_char(&pref_text)) {
+                                    let norm_div = normalize_bare_code(&div_raw);
+                                    let canon_slot_2 = norm_div.get(..2).unwrap_or("");
                                     if !same_symmetry_group(rej_ch, pref_ch)
                                         && !gate.adapter().violates_short_code_guard(effective_dict, &div_raw, &pref_text)
+                                        && (canon_slot_2.is_empty()
+                                            || !gate.adapter().violates_short_code_guard(effective_dict, canon_slot_2, &pref_text))
                                     {
                                         if let Some(exp) = expand_single_char_diverging_window(&chosen.spans, c_lo, Some(rej_ch), &engine.lm, Some(&pack_overlay)) {
                                             if let Some((canon_2code, exp_pref, _)) = extract_canonical_2code(&chosen.spans[exp.clone()], effective_scheme) {
-                                                let mut exp_rej = String::with_capacity(exp_pref.len());
-                                                for (ri, sp) in chosen.spans[exp.clone()].iter().enumerate() {
-                                                    if exp.start + ri == c_lo { exp_rej.push_str(&rej_text); } else { exp_rej.push_str(&sp.surface); }
-                                                }
+                                                let exp_rej = aligned_old_surface_for_range(&exp).unwrap_or_else(|| {
+                                                    let mut s = String::with_capacity(exp_pref.len());
+                                                    for (ri, sp) in chosen.spans[exp.clone()].iter().enumerate() {
+                                                        if exp.start + ri == c_lo { s.push_str(&rej_text); } else { s.push_str(&sp.surface); }
+                                                    }
+                                                    s
+                                                });
                                                 schedule_diverging_slice(
                                                     &mut plan_state,
                                                     canon_2code, exp_rej, exp_pref, exp.start, exp.end,
@@ -2540,16 +2667,23 @@ impl Session {
                                     let (c_lo, c_hi) = (seg_lo + rel_lo, seg_lo + rel_hi);
                                     if c_hi - c_lo == 1 {
                                         if let (Some(rej_ch), Some(pref_ch)) = (single_cjk_char(&rej_text), single_cjk_char(&pref_text)) {
+                                            let norm_div = normalize_bare_code(&div_raw);
+                                            let canon_slot_2 = norm_div.get(..2).unwrap_or("");
                                             if !same_symmetry_group(rej_ch, pref_ch)
                                                 && !gate.adapter().violates_short_code_guard(effective_dict, &div_raw, &pref_text)
+                                                && (canon_slot_2.is_empty()
+                                                    || !gate.adapter().violates_short_code_guard(effective_dict, canon_slot_2, &pref_text))
                                             {
                                                 if let Some(exp) = expand_single_char_diverging_window(&chosen.spans, c_lo, Some(rej_ch), &engine.lm, Some(&pack_overlay)) {
                                                     if !(exp.start..exp.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
                                                         if let Some((canon_2code, exp_pref, _)) = extract_canonical_2code(&chosen.spans[exp.clone()], effective_scheme) {
-                                                            let mut exp_rej = String::with_capacity(exp_pref.len());
-                                                            for (ri, sp) in chosen.spans[exp.clone()].iter().enumerate() {
-                                                                if exp.start + ri == c_lo { exp_rej.push_str(&rej_text); } else { exp_rej.push_str(&sp.surface); }
-                                                            }
+                                                            let exp_rej = aligned_old_surface_for_range(&exp).unwrap_or_else(|| {
+                                                                let mut s = String::with_capacity(exp_pref.len());
+                                                                for (ri, sp) in chosen.spans[exp.clone()].iter().enumerate() {
+                                                                    if exp.start + ri == c_lo { s.push_str(&rej_text); } else { s.push_str(&sp.surface); }
+                                                                }
+                                                                s
+                                                            });
                                                             schedule_diverging_slice(
                                                                 &mut plan_state,
                                                                 canon_2code, exp_rej, exp_pref, exp.start, exp.end,
@@ -2580,8 +2714,11 @@ impl Session {
                         pending_canon_seq.as_ref(),
                         chosen_canon_seq.as_ref(),
                     ) {
-                        // Canonical 2-code aligned aux-code retype (e.g. `qygfda` -> `qyogfda`):
-                        // process each maximal contiguous uncovered diverging run independently.
+                        // Canonical 2-code aligned aux-code retype (e.g. `qygfda` -> `qyogfda`,
+                        // `qygfjj` -> `qyogfjjl`): collect all uncovered diverging/expanded windows,
+                        // coalesce overlapping windows (R-B7), and construct rejected surfaces strictly
+                        // from `old_seq[w_lo..w_hi]` so phantom phrases are never fabricated.
+                        let mut raw_windows: Vec<std::ops::Range<usize>> = Vec::new();
                         let mut idx = 0usize;
                         while idx < new_seq.len() {
                             if amended_span_mask[idx] || promoted_draft_mask[idx] || old_seq[idx].1 == new_seq[idx].1 {
@@ -2608,17 +2745,7 @@ impl Session {
                                 {
                                     if let Some(exp) = expand_single_char_diverging_window(&chosen.spans, c_lo, Some(rej_ch), &engine.lm, Some(&pack_overlay)) {
                                         if !(exp.start..exp.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
-                                            if let Some((canon_2code, exp_pref, _)) = extract_canonical_2code(&chosen.spans[exp.clone()], effective_scheme) {
-                                                let mut exp_rej = String::with_capacity(exp_pref.len());
-                                                for (ri, sp) in chosen.spans[exp.clone()].iter().enumerate() {
-                                                    if exp.start + ri == c_lo { exp_rej.push(rej_ch); } else { exp_rej.push_str(&sp.surface); }
-                                                }
-                                                schedule_diverging_slice(
-                                                    &mut plan_state,
-                                                    canon_2code, exp_rej, exp_pref, exp.start, exp.end,
-                                                    2.2, false, InternalMaskPolicy::EntityInternal,
-                                                );
-                                            }
+                                            raw_windows.push(exp);
                                         }
                                     } else if chosen.spans.len() == 1 && !pending.kept_prefix_spans.is_empty() {
                                         if let Some((canon, exp_rej, exp_pref)) = expand_partial_tail_retype(
@@ -2632,11 +2759,36 @@ impl Session {
                                         }
                                     }
                                 }
-                            } else if let Some((canon_2code, pref_text, _)) = extract_canonical_2code(&chosen.spans[c_lo..c_hi], effective_scheme) {
-                                let rej_text: String = old_seq[c_lo..c_hi].iter().map(|(_, ch)| *ch).collect();
+                            } else {
+                                raw_windows.push(c_lo..c_hi);
+                            }
+                        }
+
+                        // Coalesce overlapping or identical windows (`next.start < cur.end`).
+                        raw_windows.sort_by_key(|r| (r.start, r.end));
+                        let mut merged_windows: Vec<std::ops::Range<usize>> = Vec::with_capacity(raw_windows.len());
+                        for w in raw_windows {
+                            if let Some(last) = merged_windows.last_mut() {
+                                if w.start < last.end {
+                                    let merged_end = last.end.max(w.end);
+                                    if merged_end - last.start <= 6 {
+                                        last.end = merged_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            merged_windows.push(w);
+                        }
+
+                        for win in merged_windows {
+                            if (win.start..win.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
+                                continue;
+                            }
+                            if let Some((canon_2code, pref_text, _)) = extract_canonical_2code(&chosen.spans[win.clone()], effective_scheme) {
+                                let rej_text: String = old_seq[win.clone()].iter().map(|(_, ch)| *ch).collect();
                                 schedule_diverging_slice(
                                     &mut plan_state,
-                                    canon_2code, rej_text, pref_text, c_lo, c_hi,
+                                    canon_2code, rej_text, pref_text, win.start, win.end,
                                     2.2, false, InternalMaskPolicy::EntityInternal,
                                 );
                             }
@@ -3848,7 +4000,7 @@ mod tests {
 
         let parsed = parse_atoms(&session.atoms);
         let (_, pack_rev) = engine.packs.resolve_overlay(&session.config.enabled_packs, &engine.dict);
-        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override: None };
+        let extras = ExtraScoringContext { live_entities: None, cancel_token: None, fast_preedit: false, fast_phrases: Some(&engine.fast_phrases), compound2_override: None, suppress_drafts: false };
 
         // 1. Verify decode_cache exact entry is preserved on out-of-range SelectCandidate.
         let oob_idx = session.config.page_size.max(1) + 4;

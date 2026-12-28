@@ -708,15 +708,18 @@ mod tests {
     #[test]
     fn encode_2code_builtin_cases_and_default_corpus() {
         let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let temp_user_dir = env::temp_dir().join(format!("tiger_ime_bench_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_user_dir);
         let engine = Engine::load_from_dir_with_options(
             &data_dir,
-            None,
+            Some(&temp_user_dir),
             ModelSelection::Disabled,
             &[],
             ModelSelection::Disabled,
             &[],
         )
         .expect("load core.tigerdict");
+        let _ = fs::remove_dir_all(&temp_user_dir);
 
         let long_keys = encode_2code_sentence(&engine, "她的鞋底总是有一边").expect("encode long 2code");
         assert_eq!(long_keys.len(), 18, "expected 9 chars * 2 keys, got {long_keys}");

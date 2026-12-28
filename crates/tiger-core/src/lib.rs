@@ -865,7 +865,8 @@ mod tests {
     fn test_load_real_workspace_data_dir_if_present() {
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         if !data_dir.join("tigress.dict.yaml").is_file() { return; }
-        let engine = Engine::load_from_dir(&data_dir).expect("real data dir should load");
+        let tmp_user = TempDir::new("real_workspace_data");
+        let engine = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).expect("real data dir should load");
         let stats = engine.stats();
         assert!(stats.tiger_char_count > 50_000 && stats.tiger_code_entries > 80_000 && stats.en_word_count > 0);
 
@@ -1093,7 +1094,8 @@ mod tests {
     fn test_standalone_pinyin_reverse_lookup_lists_all_exact_candidates_across_pages() {
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         if !data_dir.join("pinyin_lookup.tsv").is_file() { return; }
-        let engine = Engine::load_from_dir(&data_dir).expect("load real data dir");
+        let tmp_user = TempDir::new("real_pinyin_lookup");
+        let engine = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).expect("load real data dir");
         let mut session = Session::new(DecodeConfig::default());
 
         let s_p0 = type_str(&mut session, &engine, "`tao");
@@ -1820,7 +1822,8 @@ U\t蛋\t-7.5\t-0.3
         // including traditional output mode and 3/4-code disambiguation.
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         if data_dir.join("core.tigerdict").is_file() {
-            let mut real_eng = Engine::load_from_dir(&data_dir).unwrap();
+            let tmp_user = TempDir::new("real_personal_entity_draft");
+            let mut real_eng = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).unwrap();
             real_eng.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
             let mut rs0 = Session::new(DecodeConfig::default());
             assert_eq!(type_str(&mut rs0, &real_eng, "mztcqnsw").candidates[0].text, "丹霞物语");
@@ -1852,8 +1855,9 @@ U\t蛋\t-7.5\t-0.3
         if !data_dir.join("fast_phrases.tsv").is_file() {
             return;
         }
+        let tmp_user = TempDir::new("real_fast_phrases_1key");
         let mut engine = Engine::load_from_dir_with_options(
-            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
         )
         .expect("real data dir should load with fast_phrases.tsv");
         engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
@@ -2012,7 +2016,8 @@ U\t蛋\t-7.5\t-0.3
         if !data_dir.join("mohu_zrm.dict.yaml").exists() {
             return;
         }
-        let engine = Engine::load_from_dir(&data_dir).expect("load engine from data/");
+        let tmp_user = TempDir::new("real_mohu_coexist");
+        let engine = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).expect("load engine from data/");
         assert!(engine.has_scheme(InputScheme::Tiger));
         assert!(engine.has_scheme(InputScheme::MohuZrm));
         assert!(engine.stats.available_schemes.contains(&InputScheme::MohuZrm));
@@ -2072,8 +2077,9 @@ U\t蛋\t-7.5\t-0.3
         if !data_dir.join("mohu_zrm.dict.yaml").is_file() || !data_dir.join("mohu_zrm_fast_phrases.tsv").is_file() {
             return;
         }
+        let tmp_user = TempDir::new("real_mohu_fast_phrases");
         let mut engine = Engine::load_from_dir_with_options(
-            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
         )
         .expect("real data dir should load with both Tiger and MohuZrm fast phrase tables");
         engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
@@ -2448,8 +2454,9 @@ U\t蛋\t-7.5\t-0.3
         };
 
         // (a) Built-in 3-gram (always runs)
+        let tmp_user_poly = TempDir::new("real_mohu_polyphone");
         let eng_3g = Engine::load_from_dir_with_options(
-            &data_dir, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
+            &data_dir, Some(&tmp_user_poly.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
         )
         .expect("3g engine");
         verify_engine(&eng_3g, "3g");
@@ -2475,14 +2482,14 @@ U\t蛋\t-7.5\t-0.3
         let nn_path = find_model("TIGER_NEURAL_BIN", DEFAULT_NEURAL_CANDIDATES);
         if let Some(fg) = fg_path.as_deref() {
             let eng_5g = Engine::load_from_dir_with_options(
-                &data_dir, None, ModelSelection::Path(fg), &[], ModelSelection::Disabled, &[],
+                &data_dir, Some(&tmp_user_poly.0), ModelSelection::Path(fg), &[], ModelSelection::Disabled, &[],
             )
             .expect("5g engine");
             verify_engine(&eng_5g, "5g");
 
             if let Some(nn) = nn_path.as_deref() {
                 let eng_nn = Engine::load_from_dir_with_options(
-                    &data_dir, None, ModelSelection::Path(fg), &[], ModelSelection::Path(nn), &[],
+                    &data_dir, Some(&tmp_user_poly.0), ModelSelection::Path(fg), &[], ModelSelection::Path(nn), &[],
                 )
                 .expect("5g+neural engine");
                 verify_engine(&eng_nn, "5g+neural");

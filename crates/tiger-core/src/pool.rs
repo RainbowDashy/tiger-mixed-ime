@@ -358,6 +358,8 @@ mod async_host {
         stats: AsyncHostStatsAtomic,
         #[cfg(test)]
         test_worker_delay_ms: AtomicU64,
+        #[cfg(test)]
+        test_post_commit_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
 
     /// RAII guard for a checked-out `FullDecodeSlot` + `Box<IncrementalDecodeCache>`.
@@ -514,6 +516,8 @@ mod async_host {
                 stats: AsyncHostStatsAtomic::default(),
                 #[cfg(test)]
                 test_worker_delay_ms: AtomicU64::new(0),
+                #[cfg(test)]
+                test_post_commit_hook: RwLock::new(None),
             });
             let worker_shared = Arc::clone(&shared);
             let worker = thread::Builder::new()
@@ -542,6 +546,11 @@ mod async_host {
         #[cfg(test)]
         pub(crate) fn set_test_worker_delay_ms(&self, ms: u64) {
             self.shared.test_worker_delay_ms.store(ms, Ordering::Release);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_test_post_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+            *write_unpoison(&self.shared.test_post_commit_hook) = hook;
         }
 
         #[cfg(test)]
@@ -1197,6 +1206,9 @@ mod async_host {
             };
             let Some(pending) = pending else { continue };
             let eng_revs = pending.engine_revisions();
+            // R-B5: Preserve the exact revision tuple captured BEFORE decoding throughout
+            // publication and `poll_refined()`; never re-sample fresh revisions onto a stale snapshot.
+            let captured_revs: EngineRevQuad = ((eng_revs.0, eng_revs.1), eng_revs.2, eng_revs.4);
 
             let claimed = {
                 let (lock, cvar) = &entry.full_slot;
@@ -1264,11 +1276,10 @@ mod async_host {
             );
 
             let Some(snapshot) = refined else { continue };
-            let snap_revs = (
-                effective_store_scoring_revision(&current_engine.store, snapshot.config.enable_user_learning),
-                current_engine.packs.revision(),
-                current_engine.engine_revision(),
-            );
+            #[cfg(test)]
+            if let Some(hook) = read_unpoison(&shared.test_post_commit_hook).clone() {
+                hook();
+            }
             if entry.key_gen.load(Ordering::Acquire) != expected_key_gen {
                 continue;
             }
@@ -1276,19 +1287,19 @@ mod async_host {
                 continue;
             }
             let check_engine = Arc::clone(&read_unpoison(&shared.engine));
-            let post_revs = (
+            let live_revs = (
                 effective_store_scoring_revision(&check_engine.store, snapshot.config.enable_user_learning),
                 check_engine.packs.revision(),
                 check_engine.engine_revision(),
             );
-            if post_revs != snap_revs {
+            if live_revs != captured_revs {
                 continue;
             }
             let rev = snapshot.revision;
             let published = {
                 let mut ready = lock_unpoison(&shared.refined_ready);
                 (entry.key_gen.load(Ordering::Acquire) == expected_key_gen)
-                    .then(|| ready.insert(session_id, (expected_key_gen, snap_revs, snapshot)))
+                    .then(|| ready.insert(session_id, (expected_key_gen, captured_revs, snapshot)))
                     .is_some()
             };
             if published {
@@ -1907,5 +1918,76 @@ mod tests {
         let snap_m = host_mohu_only.set_config(sid_m, tiger_cfg).unwrap();
         assert_eq!(snap_m.config.input_scheme, InputScheme::MohuZrm);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rb5_worker_cannot_publish_stale_snapshot_under_fresh_revision() {
+        use std::sync::Barrier;
+
+        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
+        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap();
+        engine.set_neural(nn);
+        let engine = Arc::new(engine);
+
+        let host = AsyncEngineHost::new(Arc::clone(&engine));
+        let notified = Arc::new(AtomicU64::new(0));
+        {
+            let notified_cb = Arc::clone(&notified);
+            host.set_refined_callback(Some(Arc::new(move |_, rev| {
+                notified_cb.store(rev, Ordering::Release);
+            })));
+        }
+
+        // Case 1: Store advances RIGHT AFTER `commit_refined_neural_output` and BEFORE publication.
+        // Worker MUST compare against original `captured_revs` (R), detect R != R+1, and drop publication!
+        let sid = host.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
+        let enter_barrier = Arc::new(Barrier::new(2));
+        let resume_barrier = Arc::new(Barrier::new(2));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        {
+            let eb = Arc::clone(&enter_barrier);
+            let rb = Arc::clone(&resume_barrier);
+            let hf = Arc::clone(&hook_fired);
+            host.set_test_post_commit_hook(Some(Arc::new(move || {
+                if !hf.swap(true, Ordering::AcqRel) {
+                    eb.wait();
+                    rb.wait();
+                }
+            })));
+        }
+
+        let fast = fast_type(&host, sid, "wfjr");
+        assert!(fast.neural_pending);
+
+        // Wait until worker has finished `commit_refined_neural_output` at revision R.
+        enter_barrier.wait();
+        // Advance store from R -> R+1 via another session/write BEFORE worker publishes!
+        engine.user_store().record_personal_entity("wfjr", "写人", Some(3.0));
+        // Release worker to attempt publication.
+        resume_barrier.wait();
+
+        // Give worker thread a brief window to finish its loop iteration.
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(notified.load(Ordering::Acquire), 0, "R-B5: stale snapshot must NOT fire on_refined");
+        assert!(host.poll_refined(sid, 0).is_none(), "R-B5: stale snapshot must NOT be published under R+1");
+
+        // Case 2: Publication completes cleanly at R+1, then store advances to R+2 BEFORE `poll_refined()`.
+        // Because `refined_ready` stores original `captured_revs` (R+1), `poll_refined()` rejects it!
+        host.set_test_post_commit_hook(None);
+        let _ = host.reset_session(sid, true);
+        let fast2 = fast_type(&host, sid, "wfjr");
+        assert!(fast2.neural_pending);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while notified.load(Ordering::Acquire) < fast2.revision {
+            assert!(Instant::now() < deadline, "timed out waiting for clean publication");
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Advance store revision from R+1 -> R+2 before polling.
+        engine.user_store().forget_habit("wfjr").unwrap();
+        assert!(
+            host.poll_refined(sid, 0).is_none(),
+            "R-B5: poll_refined must reject published snapshot tagged R+1 once engine is at R+2"
+        );
     }
 }

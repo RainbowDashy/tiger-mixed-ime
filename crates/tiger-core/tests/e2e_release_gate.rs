@@ -437,7 +437,8 @@ fn gate_paired_negative_feedback_and_tigersync() {
 
 #[test]
 fn gate_keystroke_latency_budget() {
-    let engine = Engine::load_from_dir(&repo_data_dir()).unwrap();
+    let user_dir = TempDirGuard::new("tiger_gate_latency_user");
+    let engine = Engine::load_from_dir_with_user_dir(&repo_data_dir(), Some(&user_dir.path)).unwrap();
     let mut session = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
     let mixed_keys = "tupgjanggtmacosyftyrustflsrzhhmnyjvjukg";
     assert!(mixed_keys.len() >= 20);

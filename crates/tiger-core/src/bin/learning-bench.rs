@@ -16,6 +16,7 @@ use bench_common::{
     SentenceCase,
 };
 use serde::Serialize;
+use tiger_core::learning::is_symmetry_only_diff;
 use tiger_core::{Engine, Session};
 use tiger_store::MOHU_ZRM_CODE_PREFIX;
 use tiger_types::{DecodeConfig, InputScheme, KeyAction, SessionSnapshot};
@@ -113,6 +114,7 @@ enum LearningWaterfallBucket {
     LearnHijackKnownWord,
     LearnHijackDraftPremature,
     LearnHijackPathAccum,
+    LearnHijackUnresolved,
     LearnNotCaptured,
     LearnInsufficientStage1,
     NeuralOverrideLearn,
@@ -120,21 +122,33 @@ enum LearningWaterfallBucket {
 }
 
 impl LearningWaterfallBucket {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::LearnHijackKnownWord,
         Self::LearnHijackDraftPremature,
         Self::LearnHijackPathAccum,
+        Self::LearnHijackUnresolved,
         Self::LearnNotCaptured,
         Self::LearnInsufficientStage1,
         Self::NeuralOverrideLearn,
         Self::StaticMissUnseen,
     ];
 
+    fn is_hijack(self) -> bool {
+        matches!(
+            self,
+            Self::LearnHijackKnownWord
+                | Self::LearnHijackDraftPremature
+                | Self::LearnHijackPathAccum
+                | Self::LearnHijackUnresolved
+        )
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::LearnHijackKnownWord => "LearnHijack_KnownWord",
             Self::LearnHijackDraftPremature => "LearnHijack_DraftPremature",
             Self::LearnHijackPathAccum => "LearnHijack_PathAccum",
+            Self::LearnHijackUnresolved => "LearnHijack_Unresolved",
             Self::LearnNotCaptured => "LearnNotCaptured",
             Self::LearnInsufficientStage1 => "LearnInsufficient_Stage1",
             Self::NeuralOverrideLearn => "NeuralOverrideLearn",
@@ -402,25 +416,63 @@ fn type_sequence(session: &mut Session, engine: &Engine, keys: &str) -> SessionS
     snap
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct NeuralFpDriftSample {
+    prefix: String,
+    rank: usize,
+    text: String,
+    inc_score: f64,
+    cold_score: f64,
+    abs_diff: f64,
+    stage2_ran: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+struct NeuralParitySummary {
+    stage2_prefixes_checked: usize,
+    stage2_prefixes_over_1e9: usize,
+    stage2_max_abs_diff: f64,
+    drift_samples: Vec<NeuralFpDriftSample>,
+}
+
+#[inline]
+fn store_probe_stamp(engine: &Engine) -> ((u64, u64), u64) {
+    (engine.user_store().scoring_revision(), engine.user_store().commit_tick())
+}
+
 fn check_prefix_reuse_parity(
     engine: &Engine,
     cfg: &DecodeConfig,
     left_ctx: &str,
     prefix_keys: &str,
+    inc_session: &Session,
     inc_snap: &SessionSnapshot,
+    neural_summary: &mut NeuralParitySummary,
+    probe_mutation_errs: &mut usize,
 ) -> bool {
-    let mut cold = Session::new(cfg.clone());
+    const STRICT_TOL: f64 = 1e-9;
+    const NEURAL_F32_HARD_TOL: f64 = 5e-4;
+
+    let stamp_before = store_probe_stamp(engine);
+    let mut cold = Session::new_readonly(cfg.clone());
     if !left_ctx.is_empty() {
         cold.seed_history_exact(left_ctx);
     }
     let cold_snap = cold.handle_sequence_fast(engine, prefix_keys);
-    if inc_snap.active_key_count != cold_snap.active_key_count
+    if store_probe_stamp(engine) != stamp_before {
+        *probe_mutation_errs += 1;
+    }
+
+    let (inc_stage2, _, _) = inc_session.last_step_telemetry();
+    let (cold_stage2, _, _) = cold.last_step_telemetry();
+    if inc_stage2 != cold_stage2
+        || inc_snap.active_key_count != cold_snap.active_key_count
         || inc_snap.total_pages != cold_snap.total_pages
         || inc_snap.candidates.len() != cold_snap.candidates.len()
     {
         if env::var_os("TIGER_DEBUG_PARITY").is_some() {
             eprintln!(
-                "PARITY META MISMATCH prefix='{prefix_keys}' ctx_len={} inc=({},{},{}) cold=({},{},{})",
+                "PARITY META MISMATCH prefix='{prefix_keys}' stage2=({inc_stage2},{cold_stage2}) ctx_len={} inc=({},{},{}) cold=({},{},{})",
                 left_ctx.chars().count(),
                 inc_snap.active_key_count, inc_snap.total_pages, inc_snap.candidates.len(),
                 cold_snap.active_key_count, cold_snap.total_pages, cold_snap.candidates.len(),
@@ -428,26 +480,89 @@ fn check_prefix_reuse_parity(
         }
         return false;
     }
-    // Stage-1 (3-gram / 5-gram) runs in f64 (1e-9 parity); Stage-2 neural (`TGRNN03`) runs in f32
-    // where cached KV-Trie `M=1` GEMV vs cold batched `M>1` SIMD matmul can differ by ~1e-5..1e-4.
-    let score_tol = if engine.has_neural() { 5e-4 } else { 1e-9 };
-    let ok = inc_snap.candidates.iter().zip(&cold_snap.candidates).all(|(a, b)| {
-        a.text == b.text && (a.score - b.score).abs() < score_tol
-    });
-    if !ok && env::var_os("TIGER_DEBUG_PARITY").is_some() {
-        for (i, (a, b)) in inc_snap.candidates.iter().zip(&cold_snap.candidates).enumerate() {
-            if a.text != b.text || (a.score - b.score).abs() >= score_tol {
+
+    // R-B10: Always enforce strict 1e-9 on Stage-1 orthogonal scores (even when Stage-2 ran!),
+    // exact candidate texts/ranks, and strict 1e-9 on final scores whenever Stage-2 did NOT run.
+    let inc_ortho = inc_session.last_candidate_orthogonal_scores();
+    let cold_ortho = cold.last_candidate_orthogonal_scores();
+    if inc_ortho.len() != cold_ortho.len()
+        || inc_ortho.iter().zip(cold_ortho).any(|((l1, u1), (l2, u2))| {
+            (l1 - l2).abs() >= STRICT_TOL || (u1 - u2).abs() >= STRICT_TOL
+        })
+    {
+        if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+            eprintln!(
+                "PARITY STAGE1 ORTHO MISMATCH prefix='{prefix_keys}' lens=({},{})",
+                inc_ortho.len(),
+                cold_ortho.len()
+            );
+        }
+        return false;
+    }
+
+    if inc_stage2 {
+        neural_summary.stage2_prefixes_checked += 1;
+    }
+    let mut prefix_had_neural_fp_drift = false;
+    let mut ok = true;
+    for (i, (a, b)) in inc_snap.candidates.iter().zip(&cold_snap.candidates).enumerate() {
+        let diff = (a.score - b.score).abs();
+        if a.text != b.text {
+            ok = false;
+            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
                 eprintln!(
-                    "PARITY CAND MISMATCH prefix='{prefix_keys}' rank={} inc=({}, {:.9}) cold=({}, {:.9}) diff={:.3e}",
-                    i + 1, a.text, a.score, b.text, b.score, (a.score - b.score).abs()
+                    "PARITY TEXT MISMATCH prefix='{prefix_keys}' rank={} stage2={inc_stage2} inc=({}, {:.9}) cold=({}, {:.9})",
+                    i + 1, a.text, a.score, b.text, b.score
                 );
+            }
+            break;
+        }
+        if inc_stage2 {
+            if diff > neural_summary.stage2_max_abs_diff {
+                neural_summary.stage2_max_abs_diff = diff;
+            }
+            if diff >= STRICT_TOL {
+                prefix_had_neural_fp_drift = true;
+                if neural_summary.drift_samples.len() < 10 {
+                    neural_summary.drift_samples.push(NeuralFpDriftSample {
+                        prefix: prefix_keys.to_string(),
+                        rank: i + 1,
+                        text: a.text.clone(),
+                        inc_score: a.score,
+                        cold_score: b.score,
+                        abs_diff: diff,
+                        stage2_ran: true,
+                    });
+                }
+            }
+            if diff >= NEURAL_F32_HARD_TOL {
+                ok = false;
+                if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+                    eprintln!(
+                        "PARITY NEURAL F32 EXCEEDED prefix='{prefix_keys}' rank={} inc=({}, {:.9}) cold=({}, {:.9}) diff={:.3e}",
+                        i + 1, a.text, a.score, b.text, b.score, diff
+                    );
+                }
                 break;
             }
+        } else if diff >= STRICT_TOL {
+            ok = false;
+            if env::var_os("TIGER_DEBUG_PARITY").is_some() {
+                eprintln!(
+                    "PARITY STRICT 1e-9 MISMATCH prefix='{prefix_keys}' rank={} inc=({}, {:.9}) cold=({}, {:.9}) diff={:.3e}",
+                    i + 1, a.text, a.score, b.text, b.score, diff
+                );
+            }
+            break;
         }
+    }
+    if prefix_had_neural_fp_drift {
+        neural_summary.stage2_prefixes_over_1e9 += 1;
     }
     ok
 }
 
+#[allow(clippy::too_many_arguments)]
 fn type_sequence_with_parity(
     session: &mut Session,
     engine: &Engine,
@@ -455,6 +570,8 @@ fn type_sequence_with_parity(
     left_ctx: &str,
     keys: &str,
     check_prefix_reuse: bool,
+    neural_summary: &mut NeuralParitySummary,
+    probe_mutation_errs: &mut usize,
 ) -> (SessionSnapshot, usize) {
     let mut snap = session.snapshot(engine);
     let mut parity_errs = 0usize;
@@ -462,7 +579,16 @@ fn type_sequence_with_parity(
         snap = session.handle_key(engine, char_to_action(ch));
         if check_prefix_reuse {
             let prefix = &keys[..byte_idx + ch.len_utf8()];
-            if !check_prefix_reuse_parity(engine, cfg, left_ctx, prefix, &snap) {
+            if !check_prefix_reuse_parity(
+                engine,
+                cfg,
+                left_ctx,
+                prefix,
+                session,
+                &snap,
+                neural_summary,
+                probe_mutation_errs,
+            ) {
                 parity_errs += 1;
             }
         }
@@ -507,13 +633,17 @@ fn search_target_across_pages(
     }
 }
 
-/// Return the 1-based visible display index and text of the first non-#1 full candidate on page 0.
-fn first_non_top1_full_visible(snap: &SessionSnapshot) -> Option<(usize, String)> {
+/// Return the 1-based visible display index and text of the first non-#1 full candidate on page 0
+/// that is NOT the normalized target itself (R-M8: noise must never reinforce the correct target).
+fn first_non_top1_full_visible(snap: &SessionSnapshot, target_cmp: &str) -> Option<(usize, String)> {
     snap.candidates
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, c)| snap.active_key_count == 0 || c.consumed_keys == snap.active_key_count)
+        .find(|(_, c)| {
+            (snap.active_key_count == 0 || c.consumed_keys == snap.active_key_count)
+                && strip_spaces(&c.text) != target_cmp
+        })
         .map(|(disp_idx, c)| (disp_idx + 1, c.text.clone()))
 }
 
@@ -590,21 +720,49 @@ fn top1_has_active_draft_overlapping(
     false
 }
 
-/// Run a matched-context NOLEARN counterfactual decode at the exact `left_ctx` for causal attribution.
+/// Run a strictly read-only matched-context NOLEARN counterfactual decode at `left_ctx` (R-M7/R-M9).
 fn eval_matched_nolearn_hit(
     engine: &Engine,
     cfg: &DecodeConfig,
     left_ctx: &str,
     keys: &str,
     target_cmp: &str,
+    probe_mutation_errs: &mut usize,
 ) -> bool {
+    let stamp_before = store_probe_stamp(engine);
     let mut nl_cfg = cfg.clone();
     nl_cfg.enable_user_learning = false;
-    let mut cold = Session::new(nl_cfg);
+    let mut cold = Session::new_readonly(nl_cfg);
     if !left_ctx.is_empty() {
         cold.seed_history_exact(left_ctx);
     }
     let snap = cold.handle_sequence_fast(engine, keys);
+    if store_probe_stamp(engine) != stamp_before {
+        *probe_mutation_errs += 1;
+    }
+    let full = filter_full_candidates(&snap.candidates, snap.active_key_count);
+    full.first().is_some_and(|c| strip_spaces(&c.text) == target_cmp)
+}
+
+/// Run a strictly read-only draft-disabled counterfactual at `left_ctx` for causal draft attribution (R-M10).
+fn eval_matched_draft_disabled_hit(
+    engine: &Engine,
+    cfg: &DecodeConfig,
+    left_ctx: &str,
+    keys: &str,
+    target_cmp: &str,
+    probe_mutation_errs: &mut usize,
+) -> bool {
+    let stamp_before = store_probe_stamp(engine);
+    let mut cold = Session::new_readonly(cfg.clone());
+    cold.set_suppress_drafts_for_audit(true);
+    if !left_ctx.is_empty() {
+        cold.seed_history_exact(left_ctx);
+    }
+    let snap = cold.handle_sequence_fast(engine, keys);
+    if store_probe_stamp(engine) != stamp_before {
+        *probe_mutation_errs += 1;
+    }
     let full = filter_full_candidates(&snap.candidates, snap.active_key_count);
     full.first().is_some_and(|c| strip_spaces(&c.text) == target_cmp)
 }
@@ -612,23 +770,31 @@ fn eval_matched_nolearn_hit(
 #[allow(clippy::too_many_arguments)]
 fn classify_learning_miss(
     engine: &Engine,
+    cfg: &DecodeConfig,
     scheme: InputScheme,
     enabled_packs: &[String],
     half_life: u64,
     matched_nolearn_hit: bool,
+    left_ctx: &str,
+    keys: &str,
     target: &str,
     top1: &str,
     reoccurring_entities: &[&str],
     stage1_top1_opt: Option<&str>,
     top1_user_score: f64,
     top1_positive_user_spans: usize,
+    probe_mutation_errs: &mut usize,
 ) -> LearningWaterfallBucket {
     let target_cmp = strip_spaces(target);
     let top1_cmp = strip_spaces(top1);
 
     if matched_nolearn_hit {
         let (diff_lo, diff_hi) = aligned_diff_window(&target_cmp, &top1_cmp);
-        if top1_has_active_draft_overlapping(engine, scheme, &top1_cmp, diff_lo, diff_hi) {
+        // R-M10: Causal draft attribution — require a draft-disabled counterfactual to flip `#1`
+        // back to the target before attributing `LearnHijackDraftPremature`.
+        if top1_has_active_draft_overlapping(engine, scheme, &top1_cmp, diff_lo, diff_hi)
+            && eval_matched_draft_disabled_hit(engine, cfg, left_ctx, keys, &target_cmp, probe_mutation_errs)
+        {
             return LearningWaterfallBucket::LearnHijackDraftPremature;
         }
         let g_chars: Vec<char> = top1_cmp.chars().collect();
@@ -644,7 +810,10 @@ fn classify_learning_miss(
             }
             return LearningWaterfallBucket::LearnHijackPathAccum;
         }
-        return LearningWaterfallBucket::LearnHijackKnownWord;
+        if top1_positive_user_spans > 0 || top1_user_score > 1e-9 {
+            return LearningWaterfallBucket::LearnHijackKnownWord;
+        }
+        return LearningWaterfallBucket::LearnHijackUnresolved;
     }
 
     // Only inspect reoccurring entities that are ACTUALLY missing from `top1_cmp`.
@@ -859,6 +1028,9 @@ struct RegressionCase {
     postlearn_top1: String,
     keystrokes: String,
     bucket: String,
+    is_symmetry_tie: bool,
+    top1_user_score: f64,
+    top1_positive_user_spans: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -888,6 +1060,10 @@ struct LearningBenchReport {
     enabled_packs: Vec<String>,
     persona: String,
     noise_keep_rate: f64,
+    noise_keep_requested: usize,
+    noise_keep_realized: usize,
+    noise_undo_requested: usize,
+    noise_undo_realized: usize,
     has_fivegram: bool,
     fivegram_model: Option<String>,
     has_neural: bool,
@@ -911,8 +1087,14 @@ struct LearningBenchReport {
     nolearn_failed_corrections: usize,
     learn_failed_corrections: usize,
     in_stream_trap_hijacks: usize,
+    in_stream_unadjudicated_hijacks: usize,
     adversarial_hijacks: usize,
+    general_holdout_n10: usize,
+    general_holdout_unadjudicated_hijacks: usize,
     prefix_reuse_parity_errs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    neural_stage2_parity: Option<NeuralParitySummary>,
+    probe_mutation_errs: usize,
     commit_verify_errs: usize,
     final_store_habits: usize,
     final_store_bigrams: usize,
@@ -934,16 +1116,23 @@ struct StreamPassResult {
     intervened_turns: usize,
     failed_corrections: usize,
     prefix_reuse_parity_errs: usize,
+    neural_stage2_parity: NeuralParitySummary,
+    probe_mutation_errs: usize,
     commit_verify_errs: usize,
     wf_counts: BTreeMap<LearningWaterfallBucket, usize>,
     in_stream_trap_hijacks: usize,
+    in_stream_unadjudicated_hijacks: usize,
+    noise_keep_requested: usize,
+    noise_keep_realized: usize,
+    noise_undo_requested: usize,
+    noise_undo_realized: usize,
 }
 
 /// Unified prequential action simulator shared identically between NOLEARN and LEARN passes:
 /// - Same `persona`, same pre-generated `noise_keep_flags`, same real multi-page navigation
 ///   with original visible display indices and post-selection commit verification.
-/// - `TurnKind::TrapLong` turns run as read-only diagnostic probes so a hijacked trap probe
-///   cannot overwrite the `UserStore` and mask downstream adversarial holdout regressions.
+/// - `TurnKind::TrapLong` turns run as strictly read-only diagnostic probes (`set_readonly_store(true)`)
+///   so a hijacked trap probe (or embedded Space) cannot overwrite the `UserStore` or advance `commit_tick`.
 #[allow(clippy::too_many_arguments)]
 fn simulate_stream_pass(
     engine: &mut Engine,
@@ -957,7 +1146,6 @@ fn simulate_stream_pass(
     check_prefix_reuse: bool,
     collect_waterfall: bool,
     enabled_packs: &[String],
-    nolearn_sent_hits: Option<&[Option<bool>]>,
 ) -> StreamPassResult {
     let mut session = Session::new(cfg.clone());
     let mut sent_hits = Vec::with_capacity(turns.len());
@@ -970,9 +1158,16 @@ fn simulate_stream_pass(
     let mut intervened_turns = 0usize;
     let mut failed_corrections = 0usize;
     let mut prefix_reuse_parity_errs = 0usize;
+    let mut neural_stage2_parity = NeuralParitySummary::default();
+    let mut probe_mutation_errs = 0usize;
     let mut commit_verify_errs = 0usize;
     let mut wf_counts: BTreeMap<LearningWaterfallBucket, usize> = BTreeMap::new();
     let mut in_stream_trap_hijacks = 0usize;
+    let mut in_stream_unadjudicated_hijacks = 0usize;
+    let mut noise_keep_requested = 0usize;
+    let mut noise_keep_realized = 0usize;
+    let mut noise_undo_requested = 0usize;
+    let mut noise_undo_realized = 0usize;
     let mut entity_occ: HashMap<String, usize> = HashMap::new();
 
     for (ti, turn) in turns.iter().enumerate() {
@@ -1000,6 +1195,12 @@ fn simulate_stream_pass(
         evaluated += 1;
 
         // TEST phase (prequential, before simulating the user's gesture on this turn).
+        // R-M7: Guard read-only `TrapLong` probes against any store mutation (even on embedded spaces).
+        let is_trap = turn.turn_kind == TurnKind::TrapLong;
+        let trap_stamp_before = store_probe_stamp(engine);
+        if is_trap {
+            session.set_readonly_store(true);
+        }
         let (snap, parity_errs) = type_sequence_with_parity(
             &mut session,
             engine,
@@ -1007,6 +1208,8 @@ fn simulate_stream_pass(
             &left_ctx_before,
             &keys,
             check_prefix_reuse,
+            &mut neural_stage2_parity,
+            &mut probe_mutation_errs,
         );
         prefix_reuse_parity_errs += parity_errs;
 
@@ -1028,38 +1231,51 @@ fn simulate_stream_pass(
             }
         }
 
-        if turn.turn_kind == TurnKind::TrapLong
-            && cfg.enable_user_learning
-            && !is_top1
-            && (nolearn_sent_hits
-                .and_then(|nl| nl.get(ti).copied().flatten())
-                .unwrap_or_else(|| eval_matched_nolearn_hit(engine, cfg, &left_ctx_before, &keys, &target_cmp)))
-        {
-            in_stream_trap_hijacks += 1;
-        }
-
-        if collect_waterfall && !is_top1 {
-            let matched_nl_hit = eval_matched_nolearn_hit(engine, cfg, &left_ctx_before, &keys, &target_cmp);
-            let (_, s1_opt, _) = session.last_step_telemetry();
-            let telem = engine.session_step_telemetry(&session);
-            let top1_user = telem.candidate_orthogonal_scores.first().map_or(0.0, |&(_, u)| u);
-            let pos_spans = full.first().map_or(0, |c| {
-                c.spans.iter().filter(|sp| sp.user_delta > 1e-6).count()
-            });
-            let b = classify_learning_miss(
+        // R-B11 + R-M9: Use the exact same matched-context counterfactual for trap attribution,
+        // mandatory hijack gating (independent of `--learning-waterfall`), and waterfall tallies.
+        if cfg.enable_user_learning && !is_top1 {
+            let matched_nl_hit = eval_matched_nolearn_hit(
                 engine,
-                scheme,
-                enabled_packs,
-                cfg.habit_half_life_ticks,
-                matched_nl_hit,
-                &turn.target_text,
-                &top1_raw,
-                &reoccurring_entities,
-                s1_opt,
-                top1_user,
-                pos_spans,
+                cfg,
+                &left_ctx_before,
+                &keys,
+                &target_cmp,
+                &mut probe_mutation_errs,
             );
-            *wf_counts.entry(b).or_insert(0) += 1;
+            if is_trap && matched_nl_hit {
+                in_stream_trap_hijacks += 1;
+            }
+            if matched_nl_hit || collect_waterfall {
+                let (_, s1_opt, _) = session.last_step_telemetry();
+                let telem = engine.session_step_telemetry(&session);
+                let top1_user = telem.candidate_orthogonal_scores.first().map_or(0.0, |&(_, u)| u);
+                let pos_spans = full.first().map_or(0, |c| {
+                    c.spans.iter().filter(|sp| sp.user_delta > 1e-6).count()
+                });
+                let b = classify_learning_miss(
+                    engine,
+                    cfg,
+                    scheme,
+                    enabled_packs,
+                    cfg.habit_half_life_ticks,
+                    matched_nl_hit,
+                    &left_ctx_before,
+                    &keys,
+                    &turn.target_text,
+                    &top1_raw,
+                    &reoccurring_entities,
+                    s1_opt,
+                    top1_user,
+                    pos_spans,
+                    &mut probe_mutation_errs,
+                );
+                if b.is_hijack() && !is_symmetry_only_diff(&target_cmp, &top1_cmp) {
+                    in_stream_unadjudicated_hijacks += 1;
+                }
+                if collect_waterfall {
+                    *wf_counts.entry(b).or_insert(0) += 1;
+                }
+            }
         }
 
         // TRAIN / GESTURE phase.
@@ -1070,7 +1286,7 @@ fn simulate_stream_pass(
         let mut turn_intervened = false;
         let trigger_noise_keep = noise_keep_flags.get(ti).copied().unwrap_or(false);
 
-        if turn.turn_kind == TurnKind::TrapLong {
+        if is_trap {
             // Read-only diagnostic trap probe: measure real page/aux overhead without mutating UserStore,
             // then advance `committed_history` identically across NOLEARN and LEARN.
             if is_top1 {
@@ -1090,7 +1306,7 @@ fn simulate_stream_pass(
                             turn_overhead += 1 + bs;
                             total_actions += 1 + bs;
                             if let Some(aux_keys) = encode_selective_aux(engine, &turn.target_text, &top1_raw, scheme) {
-                                let mut probe_sess = Session::new(cfg.clone());
+                                let mut probe_sess = Session::new_readonly(cfg.clone());
                                 if !left_ctx_before.is_empty() {
                                     probe_sess.seed_history_exact(&left_ctx_before);
                                 }
@@ -1129,10 +1345,16 @@ fn simulate_stream_pass(
                 }
             }
             session.handle_key(engine, KeyAction::Escape);
+            session.set_readonly_store(false);
+            if store_probe_stamp(engine) != trap_stamp_before {
+                probe_mutation_errs += 1;
+            }
             let next_hist = format!("{left_ctx_before}{}", turn.target_text);
             session.seed_history_exact(&next_hist);
         } else if turn.turn_kind == TurnKind::NoiseUndo {
-            if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap) {
+            noise_undo_requested += 1;
+            if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap, &target_cmp) {
+                noise_undo_realized += 1;
                 let wrong_cmp = strip_spaces(&wrong_text);
                 let sel_snap = session.handle_key(engine, KeyAction::SelectCandidate { index: wrong_disp_idx });
                 if !verify_committed_matches(&sel_snap, &wrong_cmp) {
@@ -1182,7 +1404,9 @@ fn simulate_stream_pass(
                 total_actions += 1;
             }
         } else if trigger_noise_keep {
-            if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap) {
+            noise_keep_requested += 1;
+            if let Some((wrong_disp_idx, wrong_text)) = first_non_top1_full_visible(&snap, &target_cmp) {
+                noise_keep_realized += 1;
                 let wrong_cmp = strip_spaces(&wrong_text);
                 let sel_snap = session.handle_key(engine, KeyAction::SelectCandidate { index: wrong_disp_idx });
                 if !verify_committed_matches(&sel_snap, &wrong_cmp) {
@@ -1292,9 +1516,16 @@ fn simulate_stream_pass(
         intervened_turns,
         failed_corrections,
         prefix_reuse_parity_errs,
+        neural_stage2_parity,
+        probe_mutation_errs,
         commit_verify_errs,
         wf_counts,
         in_stream_trap_hijacks,
+        in_stream_unadjudicated_hijacks,
+        noise_keep_requested,
+        noise_keep_realized,
+        noise_undo_requested,
+        noise_undo_realized,
     }
 }
 
@@ -1304,7 +1535,9 @@ fn eval_holdout_once(
     cfg: &DecodeConfig,
     code_mode: CodeMode,
     scheme: InputScheme,
+    probe_mutation_errs: &mut usize,
 ) -> Vec<(bool, String, String, Option<String>, f64, usize)> {
+    let stamp_before = store_probe_stamp(engine);
     let mut out = Vec::with_capacity(cases.len());
     for case in cases {
         let norm_alts: Vec<String> = case
@@ -1317,7 +1550,7 @@ fn eval_holdout_once(
             out.push((false, String::new(), String::new(), None, 0.0, 0));
             continue;
         };
-        let mut session = Session::new(cfg.clone());
+        let mut session = Session::new_readonly(cfg.clone());
         let snap = session.handle_sequence_fast(engine, &keys);
         let full = filter_full_candidates(&snap.candidates, snap.active_key_count);
         let top1_raw = full.first().map(|c| c.text.clone()).unwrap_or_default();
@@ -1332,18 +1565,25 @@ fn eval_holdout_once(
         });
         out.push((hit, top1_raw, keys, s1_opt.map(str::to_string), top1_user, pos_spans));
     }
+    if store_probe_stamp(engine) != stamp_before {
+        *probe_mutation_errs += 1;
+    }
     out
 }
 
 fn print_human(r: &LearningBenchReport) {
     println!("=== tiger-mixed-ime Prequential Learning Benchmark (MVP v0) ===");
     println!(
-        "Config       : scheme={}, code_mode={}, beam={}, persona={}, noise_keep={:.1}%, seed={}, packs=[{}]",
+        "Config       : scheme={}, code_mode={}, beam={}, persona={}, noise_keep={:.1}% (realized={}/{}), noise_undo_realized={}/{}, seed={}, packs=[{}]",
         r.scheme,
         r.code_mode,
         r.beam_width,
         r.persona,
         r.noise_keep_rate * 100.0,
+        r.noise_keep_realized,
+        r.noise_keep_requested,
+        r.noise_undo_realized,
+        r.noise_undo_requested,
         r.seed,
         r.enabled_packs.join(","),
     );
@@ -1391,16 +1631,26 @@ fn print_human(r: &LearningBenchReport) {
         r.nolearn_failed_corrections,
     );
     println!(
-        "Safety Gates : in_stream_trap_hijacks={} | adversarial_hijacks={} | prefix_reuse_parity_errs={} | commit_verify_errs={} | store(habits={}, bigrams={}, entities={}, tick={})",
+        "Safety Gates : in_stream_trap_hijacks={} | in_stream_hijacks={} | adv_hijacks={} | holdout_n10={} (unadjudicated={}) | prefix_parity_errs={} | probe_mut_errs={} | commit_verify_errs={} | store(habits={}, bigrams={}, entities={}, tick={})",
         r.in_stream_trap_hijacks,
+        r.in_stream_unadjudicated_hijacks,
         r.adversarial_hijacks,
+        r.general_holdout_n10,
+        r.general_holdout_unadjudicated_hijacks,
         r.prefix_reuse_parity_errs,
+        r.probe_mutation_errs,
         r.commit_verify_errs,
         r.final_store_habits,
         r.final_store_bigrams,
         r.final_store_entities,
         r.final_store_commit_tick,
     );
+    if let Some(ref np) = r.neural_stage2_parity {
+        println!(
+            "Stage2 Parity: checked={} | over_1e-9={} | max_abs_diff={:.3e}",
+            np.stage2_prefixes_checked, np.stage2_prefixes_over_1e9, np.stage2_max_abs_diff
+        );
+    }
 
     if !r.holdout_paired.is_empty() {
         println!("\n--- Post-Learn Paired Holdout Audit ---");
@@ -1420,15 +1670,22 @@ fn print_human(r: &LearningBenchReport) {
             );
             for reg in h.regressions.iter().take(5) {
                 println!(
-                    "    REGRESS [{}] ({}) exp={} | got={} | keys={}",
-                    reg.bucket, reg.category, reg.expected, reg.postlearn_top1, reg.keystrokes
+                    "    REGRESS [{}]{} ({}) exp={} | got={} | user={:+.3} (pos_spans={}) | keys={}",
+                    reg.bucket,
+                    if reg.is_symmetry_tie { " [SYM_TIE]" } else { "" },
+                    reg.category,
+                    reg.expected,
+                    reg.postlearn_top1,
+                    reg.top1_user_score,
+                    reg.top1_positive_user_spans,
+                    reg.keystrokes
                 );
             }
         }
     }
 
     if let Some(ref wf) = r.learning_waterfall {
-        println!("\n--- 7-Bucket Learning Waterfall ---");
+        println!("\n--- Learning Waterfall ---");
         for e in wf {
             println!("  {:<28} {:>5}", e.bucket, e.count);
         }
@@ -1528,6 +1785,7 @@ fn main() {
         .collect();
 
     // 1. NOLEARN baselines (stream + holdouts) using freshly seeded isolated `nl_user_dir`.
+    let mut probe_mutation_errs = 0usize;
     let mut nl_cfg = cfg.clone();
     nl_cfg.enable_user_learning = false;
     let nl_pass = simulate_stream_pass(
@@ -1542,12 +1800,14 @@ fn main() {
         false,
         false,
         &enabled_packs,
-        None,
     );
+    probe_mutation_errs += nl_pass.probe_mutation_errs;
 
     let nl_holdouts: Vec<Vec<(bool, String, String, Option<String>, f64, usize)>> = holdout_corpora
         .iter()
-        .map(|(_, cases)| eval_holdout_once(&engine, cases, &nl_cfg, args.code_mode, args.scheme))
+        .map(|(_, cases)| {
+            eval_holdout_once(&engine, cases, &nl_cfg, args.code_mode, args.scheme, &mut probe_mutation_errs)
+        })
         .collect();
 
     // 2. Prequential LEARN pass with identical freshly seeded on-disk SQLite store (`learn_user_dir`).
@@ -1566,8 +1826,8 @@ fn main() {
         args.check_prefix_reuse,
         args.learning_waterfall,
         &enabled_packs,
-        Some(&nl_pass.sent_hits),
     );
+    probe_mutation_errs += learn_pass.probe_mutation_errs;
 
     // Aggregate entity occurrence buckets (`occ1`, `occ2`, `occ3+`).
     let mut entity_occ: HashMap<String, usize> = HashMap::new();
@@ -1607,13 +1867,15 @@ fn main() {
 
     let mut wf_counts = learn_pass.wf_counts;
 
-    // 3. Post-learn paired holdout audit with the dirty UserStore.
+    // 3. Post-learn paired holdout audit with the dirty UserStore (strictly read-only probes).
     let mut holdout_paired = Vec::with_capacity(holdout_corpora.len());
     let mut adversarial_hijacks = 0usize;
+    let mut general_holdout_n10 = 0usize;
+    let mut general_holdout_unadjudicated_hijacks = 0usize;
     let mut empty_holdout_gate_failed = false;
 
     for ((hp, cases), nl_res) in holdout_corpora.iter().zip(&nl_holdouts) {
-        let post_res = eval_holdout_once(&engine, cases, &cfg, args.code_mode, args.scheme);
+        let post_res = eval_holdout_once(&engine, cases, &cfg, args.code_mode, args.scheme, &mut probe_mutation_errs);
         let is_adv = hp
             .file_name()
             .and_then(|s| s.to_str())
@@ -1643,19 +1905,32 @@ fn main() {
                 (true, false) => {
                     n10 += 1;
                     let target = case.alternatives.first().map(String::as_str).unwrap_or("");
+                    let target_cmp = strip_spaces(&normalize_target_sentence(target));
+                    let pl_top1_cmp = strip_spaces(pl_top1);
+                    let is_sym_tie = case
+                        .alternatives
+                        .iter()
+                        .any(|alt| is_symmetry_only_diff(&strip_spaces(&normalize_target_sentence(alt)), &pl_top1_cmp));
                     let b = classify_learning_miss(
                         &engine,
+                        &cfg,
                         args.scheme,
                         &enabled_packs,
                         cfg.habit_half_life_ticks,
                         true,
-                        target,
+                        "",
+                        keys,
+                        &target_cmp,
                         pl_top1,
                         &[],
                         s1_opt.as_deref(),
                         top1_user,
                         pos_spans,
+                        &mut probe_mutation_errs,
                     );
+                    if !is_adv && (!is_sym_tie || !b.is_hijack()) && b.is_hijack() {
+                        general_holdout_unadjudicated_hijacks += 1;
+                    }
                     if args.learning_waterfall {
                         *wf_counts.entry(b).or_insert(0) += 1;
                     }
@@ -1665,6 +1940,9 @@ fn main() {
                         postlearn_top1: pl_top1.clone(),
                         keystrokes: keys.clone(),
                         bucket: b.as_str().to_string(),
+                        is_symmetry_tie: is_sym_tie,
+                        top1_user_score: top1_user,
+                        top1_positive_user_spans: pos_spans,
                     });
                 }
                 (false, true) => n01 += 1,
@@ -1675,16 +1953,20 @@ fn main() {
                         let target = case.alternatives.first().map(String::as_str).unwrap_or("");
                         let b = classify_learning_miss(
                             &engine,
+                            &cfg,
                             args.scheme,
                             &enabled_packs,
                             cfg.habit_half_life_ticks,
                             false,
+                            "",
+                            keys,
                             target,
                             pl_top1,
                             &[],
                             s1_opt.as_deref(),
                             top1_user,
                             pos_spans,
+                            &mut probe_mutation_errs,
                         );
                         *wf_counts.entry(b).or_insert(0) += 1;
                     }
@@ -1697,6 +1979,8 @@ fn main() {
         }
         if is_adv {
             adversarial_hijacks += n10;
+        } else {
+            general_holdout_n10 += n10;
         }
         let d = evaluated.max(1) as f64;
         holdout_paired.push(HoldoutPairedSummary {
@@ -1762,6 +2046,10 @@ fn main() {
         enabled_packs,
         persona: args.persona.as_str().to_string(),
         noise_keep_rate: args.noise_keep_rate,
+        noise_keep_requested: learn_pass.noise_keep_requested,
+        noise_keep_realized: learn_pass.noise_keep_realized,
+        noise_undo_requested: learn_pass.noise_undo_requested,
+        noise_undo_realized: learn_pass.noise_undo_realized,
         has_fivegram: engine.has_fivegram(),
         fivegram_model: eng_stats.fivegram_model,
         has_neural: engine.has_neural(),
@@ -1793,8 +2081,14 @@ fn main() {
         nolearn_failed_corrections: nl_pass.failed_corrections,
         learn_failed_corrections: learn_pass.failed_corrections,
         in_stream_trap_hijacks: learn_pass.in_stream_trap_hijacks,
+        in_stream_unadjudicated_hijacks: learn_pass.in_stream_unadjudicated_hijacks,
         adversarial_hijacks,
+        general_holdout_n10,
+        general_holdout_unadjudicated_hijacks,
         prefix_reuse_parity_errs: learn_pass.prefix_reuse_parity_errs,
+        neural_stage2_parity: (args.check_prefix_reuse && engine.has_neural())
+            .then_some(learn_pass.neural_stage2_parity),
+        probe_mutation_errs,
         commit_verify_errs: total_commit_verify_errs,
         final_store_habits: summary.habit_count,
         final_store_bigrams: summary.bigram_count,
@@ -1833,12 +2127,18 @@ fn main() {
         print_human(&report);
     }
 
-    // M15 & N2: Enforce mandatory invariants with a non-zero exit status.
+    // M15, N2, R-B10, R-B11, R-M7: Enforce mandatory release invariants independently of `--learning-waterfall`.
     let mut gate_failures: Vec<String> = Vec::new();
     if args.check_prefix_reuse && report.prefix_reuse_parity_errs > 0 {
         gate_failures.push(format!(
             "PrefixReuse parity failed: {} errors",
             report.prefix_reuse_parity_errs
+        ));
+    }
+    if report.probe_mutation_errs > 0 {
+        gate_failures.push(format!(
+            "Read-only diagnostic probe mutated live UserStore: {} events",
+            report.probe_mutation_errs
         ));
     }
     if report.commit_verify_errs > 0 {
@@ -1863,6 +2163,24 @@ fn main() {
         gate_failures.push(format!(
             "In-stream trap zero-hijack gate failed: {} hijacks",
             report.in_stream_trap_hijacks
+        ));
+    }
+    if args.noise_keep_rate == 0.0 && report.in_stream_unadjudicated_hijacks > 0 {
+        gate_failures.push(format!(
+            "In-stream zero-hijack gate failed: {} unadjudicated LearnHijack regressions",
+            report.in_stream_unadjudicated_hijacks
+        ));
+    }
+    if args.noise_keep_rate == 0.0 && report.general_holdout_unadjudicated_hijacks > 0 {
+        gate_failures.push(format!(
+            "General holdout zero-hijack gate failed: {} unadjudicated LearnHijack regressions",
+            report.general_holdout_unadjudicated_hijacks
+        ));
+    }
+    if args.noise_keep_rate == 0.0 && report.general_holdout_n10 > 1 {
+        gate_failures.push(format!(
+            "General holdout combined n10 limit exceeded: {} > 1",
+            report.general_holdout_n10
         ));
     }
     if !gate_failures.is_empty() {

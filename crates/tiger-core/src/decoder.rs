@@ -452,6 +452,8 @@ pub struct ExtraScoringContext<'a> {
     pub fast_preedit: bool,
     pub fast_phrases: Option<&'a FastPhraseTable>,
     pub compound2_override: Option<&'a Compound2Map>,
+    /// Diagnostic audit hook (R-M10): suppress all draft-phrase surfacing for causal counterfactual checks.
+    pub suppress_drafts: bool,
 }
 
 impl<'a> ExtraScoringContext<'a> {
@@ -501,7 +503,10 @@ impl<'a> ExtraScoringContext<'a> {
     }
 
     fn cacheable_fingerprint(&self) -> u64 {
-        let base = fx_step(self.entities_fingerprint(), u64::from(self.fast_preedit));
+        let base = fx_step(
+            self.entities_fingerprint(),
+            u64::from(self.fast_preedit) | (u64::from(self.suppress_drafts) << 1),
+        );
         fx_step(base, self.fast_phrases.map_or(0, FastPhraseTable::revision))
     }
 }
@@ -1913,9 +1918,10 @@ fn decode_lattice_impl(
             config.habit_half_life_ticks,
         )
     });
-    let has_active_full_draft = full_dual_keys.is_some_and(|keys| {
-        store.has_any_active_draft_for_code(&scheme_code_key(active_scheme, keys))
-    });
+    let has_active_full_draft = !extras.suppress_drafts
+        && full_dual_keys.is_some_and(|keys| {
+            store.has_any_active_draft_for_code(&scheme_code_key(active_scheme, keys))
+        });
     let entity_triggers_two_code = !is_mohu_zrm && !two_sig.eligible && has_active_full_confirmed_entity;
     if two_sig.eligible || entity_triggers_two_code {
         let two_env = DecodeEnv { two_code_pass: true, ..env };
@@ -2222,20 +2228,31 @@ fn decode_lattice_impl(
             }
         }
         if !to_surface.is_empty() {
-            let insert_at = 1usize.min(unique_hyps.len());
+            let n = to_surface.len();
+            // R-N2: Choose insertion index >= 1 preserving strict `< #1` and monotonic descending
+            // scores even on tiny top-2 gaps (< 1e-4) or exact floating-point ties at `#1`.
+            let mut insert_at = 1usize.min(unique_hyps.len());
+            let top0_score = unique_hyps[0].score;
+            while insert_at < unique_hyps.len()
+                && insert_at + n <= 5
+                && unique_hyps[insert_at].score >= top0_score
+            {
+                insert_at += 1;
+            }
             let hi_score = unique_hyps[insert_at - 1].score;
             let lo_score = unique_hyps.get(insert_at).map(|h| h.score);
-            let n = to_surface.len();
             let mut spliced = Vec::with_capacity(n);
             for (i, (mut fb, genuine_score)) in to_surface.into_iter().enumerate() {
                 fallback_genuine_scores.push((fb.rendered.clone(), genuine_score));
                 fb.score = if let Some(lo) = lo_score {
                     let gap = (hi_score - lo).max(0.0);
-                    let span = gap.min(0.10);
-                    if span > 1e-4 {
-                        lo + span * ((n - i) as f64 / (n + 1) as f64)
+                    if gap > 0.0 {
+                        let span = gap.min(0.10);
+                        (lo + span * ((n - i) as f64 / (n + 1) as f64)).clamp(lo, hi_score)
                     } else {
-                        hi_score - 1e-4 * (i + 1) as f64
+                        // Exact tie across all candidate slots up to cap: preserve monotonic
+                        // non-increasing order (`hi_score >= fb.score >= lo`) deterministically.
+                        lo
                     }
                 } else {
                     fb.score.min(hi_score - 0.01 * (i + 1) as f64)
@@ -3265,10 +3282,16 @@ fn populate_dual_edges(
                     };
                     let is_known_phrase = env.lm.is_partitionable_known_phrase(&chars, Some(env.pack_overlay));
                     let raw_boost = (env.config.user_learning_scale * weight).max(0.0);
-                    let (entity_user_boost, standalone_topup) = if is_known_phrase || plen == 2 {
-                        // P0-2: static known words and high-collision 2-char phrases stay capped <= 1.0
-                        // inside DP so short-word homocodes (e.g. `马标` vs `码表`) never hijack long
-                        // sentences; standalone top-up still lifts up to <= 8.5 when typed in isolation.
+                    let (entity_user_boost, standalone_topup) = if is_known_phrase {
+                        // Static known words (`排查`, `费劲`, `公历`, `期盼`): 0.0 context-free DP boost
+                        // inside longer sentences so a preference never hijacks unrelated sentences
+                        // (e.g. `好久不见聊得特别投机` vs `排查`, `费尽千辛万苦` vs `费劲`), while
+                        // `standalone_topup` (<= 8.5) still lifts them immediately to `#1` in isolation.
+                        (0.0, raw_boost.min(8.5))
+                    } else if plen == 2 {
+                        // Confirmed true 2-char OOV entity (e.g. `马标`): capped <= 1.0 inside DP to
+                        // prevent short-code homocode hijacks in long sentences; remains outside the
+                        // known-word 3.0-nat preference ledger (R-M6).
                         let dp_b = raw_boost.min(1.0);
                         (dp_b, (raw_boost.min(8.5) - dp_b).max(0.0))
                     } else {
@@ -5068,7 +5091,9 @@ fn compute_chain_known_habit_pref_sum(
                 let plen = *len as usize;
                 let has_unlocked_nin = has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..plen]);
                 if !has_unlocked_nin {
-                    if *is_personal_entity && (*is_draft || *is_known_phrase || plen == 2) && *entity_user_boost > 0.0 {
+                    // R-M6: Only drafts and static known phrases draw from the 3.0-nat known-word
+                    // preference ledger; confirmed true OOV entities (including 2-char OOV) stay outside.
+                    if *is_personal_entity && (*is_draft || *is_known_phrase) && *entity_user_boost > 0.0 {
                         sum += *entity_user_boost;
                     }
                     let mut cur_prev = prev_cjk;

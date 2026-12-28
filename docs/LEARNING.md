@@ -197,7 +197,7 @@ flowchart TB
      }
      ```
    - **调用契约与防重闭环**：
-     - **唯一逻辑时钟推进权**：`Session::record_and_commit_candidate` 在 `enable_user_learning == true` 时全句**唯一调用一次 `advance_commit_tick()`**；`LearningWriteGate::record_amend_correction(&self, amend: &AmendCorrection, committed_spans: &[SpanDebug], commit_tick: u64) -> CommitUndoOps` 显式接收 `commit_tick`，内部**绝不再推进时钟**。
+     - **唯一逻辑时钟推进权**：`Session::record_and_commit_candidate` 在 `enable_user_learning == true` 时通过单次原子 `UserStore::apply_learning_commit_batch_detailed(&LearningCommitBatch { advance_tick: true, .. })` 全句**唯一推进一次逻辑 `commit_tick`**（单锁、单 tick、单时间戳、单 SQLite 事务）；`LearningWriteGate::record_amend_correction(&self, amend: &AmendCorrection, committed_spans: &[SpanDebug], commit_tick: u64) -> CommitUndoOps` 显式接收 `commit_tick`，内部**绝不再推进时钟**。
      - **直通写入、零异步反事实开销**：`AmendCorrection` 天然携带原/新词与当前体制真实 `score_gap`，上屏提交时直接同步落盘，无需走 P1-1 的后台反事实解码；
      - **同源守卫与单字自动扩窗**：过闸统一执行隐私静音、`Hide` 永不复活、对称同码守卫、`Tiger` 显式二简保护以及 **`Tiger + "jx" + "您"` 永不写入防御拦截**；若用户仅补码修正了句中单字（如 `请 → 晴`），复用 `PendingRetype` 同源的 `expand_single_char_diverging_window` 按 `committed_spans` 自动扩为 2–3 字非虚词词块（`len <= 6`）再归约裸 2 码；
      - **防三重叠加与已知强词保护**：真 OOV 实体直接写入 `personal_entities`（按 `(score_gap + 0.65).clamp(1.0, 5.5)` 或回退 `2.2`）+ 词级纯负向 `negative_feedback`，**绝不重复写入内部 `ctx_habits`/`user_bigrams`**；静态已知词遵循 P0-1/P0-2 已知词内部封顶与“已知强词 DP 扣 `0.0`、仅独立终态扣分”规则；
@@ -214,7 +214,7 @@ flowchart TB
    - **严格本地化，不进 `.tigersync`**：避免跨设备 `commit_tick` 不可比及未确认手滑污染全设备；同时在 `ClearHabits`、`ClearSchemeHabits`、`ForgetHabit`、`SyncSnapshotPersist`（收到已晋升同名实体或清理事件）中同步清理 SQLite `draft_phrases` 表。
    - **彻底清除墙钟依赖**：废除 `DEFAULT_DRAFT_TTL_SECS = 86_400`，改用 `DRAFT_TTL_TICKS = 1_500`；`prune_draft_phrases` 淘汰排序键同步改为 `(hits, last_tick)`（移除旧墙钟 `updated_at` 排序）。
    - **无损退格与每上下文扇出上限（`10`）**：同一 `(scheme_code, context_prev)` 或草稿前缀下最多保留 `10` 条活跃记录；`SqliteBatchMutations` 增加 `drafts` 变更队列，`RevertDraftOp` 增加 `evicted: Vec<(String, String, DraftPhraseSlot)>` 以保证触发淘汰后退格撤销仍 100% 恢复原状。
-   - **`is_draft` 非侵入降权（借鉴清风）**：`lookup_personal_and_draft_entities` 显式返回 `is_draft: bool`。`is_draft == true` 时禁止启用 `internal_oov_rescue` 与 `oov_exemption`，仅施加温和浮起加分（`<= 1.2 nats`，送入 Top-5 露面、不抢高频强词 `#1`），直到第 2 次确认（`hits >= 2`）才晋升永久 `personal_entities`。
+   - **`is_draft` 零侵入后置浮现（借鉴清风）**：`lookup_personal_and_draft_entities` 显式返回 `is_draft: bool`。未确认 1-hit 草稿（`is_draft == true`）**绝不注入 DP 词图、绝不进入 Stage-2 神经重排输入、禁用 `internal_oov_rescue` 与 `oov_exemption`**，仅在 Stage-2 完成后通过独立后置展示钩子（`collect_standalone_draft_hyps`）按严格 `< #1` 的单调插值分浮现进 Top-5 露面（绝不抢占高频强词 `#1`，亦不污染 `margin_jump_nats`），直到第 2 次显式确认（`hits >= 2`，且通过对称守卫）才晋升永久 `personal_entities`。
    - **`regime_tag` 跨模型量纲隔离**：记录写入 `pending_jump` 时的引擎体制（`has_fivegram | has_neural | neural_tier`）；第 2 次确认晋升时优先使用本次 `incoming_jump`，若历史草稿来自不同体制（如 3-gram 切 5-gram），历史 `pending_jump` 一律降级封顶至 `<= 2.2 nats`（或回退到 `STANDARD_ENTITY_DELTA_NATS = 1.80`）。
 2. **双逻辑时钟衰减 EMA 与即时竞品反转（P2，替代无衰减 G-Counter）**：
    - 为同时满足“新术语 1 次敏捷响应”、“长期逻辑时钟衰减”、“CRDT 无冲突合并（`crdt_join_nonneg`）”与“偏好翻转 `<= 2` 步”，采用**双衰减 EMA**：
@@ -241,9 +241,9 @@ flowchart TB
      1. **OOV 惩罚中和账**（`oov_exemption + internal_oov_rescue + entity_iso_exemption`）：仅用于将 5-gram 对 OOV 汉字的断崖负分抹平回 `-2.0` 普通词基线，自身已有逐字上限，**不占用偏好预算**（仍记在 `user_score` 中保护 `s1_model_gap`）；
      2. **`Cache-LM` 独立账**：保持自有 `<= 2.00 nats` 封顶，不与个人实体争预算；
      3. **持久化偏好账**（在 `run_beam_dp` 终态按路径重算，**不扩大 80B `ArenaNode`**，不破坏 DP 最优子结构与 `PrefixReuse`）：
-        - **静态已知词 / `ctx_habits` / `user_bigrams`**：DP 单边封顶 `<= 1.0 nats`，**整句累计偏好封顶 `<= 3.0 nats`**（从根源消除多段已知词累加劫持长句）；
-        - **已确认真 OOV 实体**：DP 内部单实体 `<= 5.5 nats`（不因同一长句出现 2 个真 OOV 实体如“我给晴跟打推荐了奇蛋物语”而互相截断、反向补贴半错路径，仅设按实体数放宽的安全顶如 `5.5 * n_oov`）；
-        - **未确认草稿（`is_draft`）**：DP 内部 `<= 1.2 nats`，且禁用 OOV 救援项；
+        - **静态已知词 / `ctx_habits` / `user_bigrams`**：上下文习惯与双字 bigram DP 单边封顶 `<= 1.0 nats`，**整句累计偏好封顶 `<= 3.0 nats`**；静态已知词个人实体在长句 DP 内部上下文无关加分为 `0.0`（完全交由静态词图与左语境习惯裁决，从根源消除已知词劫持长句），仅在独立输入时由终态 `standalone_topup` 抬升至 `#1`；
+        - **已确认真 OOV 实体**：2 字真 OOV 实体 DP 单边封顶 `<= 1.0 nats`、3–6 字真 OOV 实体 DP 单边封顶 `<= 5.5 nats`，均**不计入 3.0 nats 已知词偏好账**（避免双专名长句互相截断或挤占普通习惯预算）；
+        - **未确认草稿（`is_draft`）**：不进入 DP 词图与 Stage-2 输入，仅在 Stage-2 后按严格 `< #1` 展示浮现于 Top-5；
         - **终态独立补足**：仅在 `run_beam_dp` 终态结算满足 `chain_buf.len() == 1` 且唯一边为已确认 `personal_entity` 时，补加 $\text{standalone\_topup} = \max(0, W_{\text{standalone}} - W_{\text{internal}})$（上限 $W_{\text{standalone}} \le 8.5$ nats）。
    - **终态双扣不变量**：任何终态偏好封顶裁掉的 `excess`，必须**同时**从 `adj_score` 与 `user_score` 减去，确保 Stage-2 复原的 $S_{\text{chan}} + S_{\text{seg}} = (\text{score} - \text{user\_score}) - \text{pure\_lm1\_score}$ 绝不偷渡截断余量。
 4. **词图全链路准入救援（打通三道关卡，借鉴知意）**：

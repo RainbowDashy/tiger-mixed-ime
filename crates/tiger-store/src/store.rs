@@ -112,17 +112,19 @@ fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>, String> {
         .query_row("SELECT value FROM store_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
         .optional()
         .map_err(|e| format!("Failed reading store_meta.{key}: {e}"))?
-        .and_then(|s| s.trim().parse::<u64>().ok()))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.min(i64::MAX as u64)))
 }
 
 fn upsert_meta_u64_max(tx: &rusqlite::Transaction<'_>, key: &str, value: u64) -> rusqlite::Result<()> {
+    let clamped = value.min(i64::MAX as u64);
     tx.execute(
         "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = CASE
              WHEN CAST(excluded.value AS INTEGER) > CAST(store_meta.value AS INTEGER) THEN excluded.value
              ELSE store_meta.value
          END",
-        params![key, value.to_string()],
+        params![key, clamped.to_string()],
     )?;
     Ok(())
 }

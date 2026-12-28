@@ -406,7 +406,9 @@ pub struct UserSyncForgetTombstone {
     pub reset_floor: u64,
 }
 
-/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1 & v2).
+/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1, v2, and v3).
+/// - v1/v2: legacy wall-clock snapshots without scheme-scoped bigrams or separate global/scheme causal floors.
+/// - v3: scheme-scoped bigrams (`UserSyncBigram.scheme`) and causal per-row `write_gen` + global/scheme/forget floors.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     pub version: u32,

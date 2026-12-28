@@ -685,7 +685,9 @@ impl<'a> LearningWriteGate<'a> {
             .1
     }
 
-    /// Plan staging or promoting a draft phrase through the unified gate (M2).
+    /// Plan staging or promoting a draft phrase through the unified gate (M2, R-B8).
+    /// When `competing_surfaces` contains any surface that differs from `surface` ONLY by a
+    /// symmetry group (`他/她/它`, `你/您`, `的/地/得`, `那/哪`), promotion/staging is blocked.
     pub fn plan_draft_or_promote(
         &self,
         bare_code: &str,
@@ -694,7 +696,25 @@ impl<'a> LearningWriteGate<'a> {
         regime_tag: u8,
         only_if_active_draft: bool,
     ) -> Vec<LearningBatchAction> {
+        self.plan_draft_or_promote_against(bare_code, surface, &[], jump_nats, regime_tag, only_if_active_draft)
+    }
+
+    pub fn plan_draft_or_promote_against(
+        &self,
+        bare_code: &str,
+        surface: &str,
+        competing_surfaces: &[&str],
+        jump_nats: Option<f64>,
+        regime_tag: u8,
+        only_if_active_draft: bool,
+    ) -> Vec<LearningBatchAction> {
         if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
+            return Vec::new();
+        }
+        if competing_surfaces
+            .iter()
+            .any(|comp| !comp.is_empty() && *comp != surface && is_symmetry_only_diff(comp, surface))
+        {
             return Vec::new();
         }
         let bare = normalize_bare_code(bare_code);
@@ -827,6 +847,21 @@ impl<'a> LearningWriteGate<'a> {
                     if let Some((canon_2code, exp_pref, _)) =
                         extract_canonical_2code(exp_spans, self.adapter.scheme())
                     {
+                        // R-B9: Validate the original changed slot's canonical 2-key destination whenever
+                        // expansion will write a canonical entity (blocks 3-key `bare_code = "mzk"` bypass of M7).
+                        let slot_rel = idx - exp_range.start;
+                        let slot_canon_2 = canon_2code
+                            .get(slot_rel * 2..slot_rel * 2 + 2)
+                            .unwrap_or("");
+                        if !slot_canon_2.is_empty()
+                            && self.adapter.violates_short_code_guard(
+                                self.dict,
+                                slot_canon_2,
+                                &amend.preferred_surface,
+                            )
+                        {
+                            return None;
+                        }
                         let mut exp_rej = String::with_capacity(exp_pref.len());
                         for (rel_i, sp) in exp_spans.iter().enumerate() {
                             if exp_range.start + rel_i == idx {
