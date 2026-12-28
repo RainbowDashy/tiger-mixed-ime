@@ -6,30 +6,17 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use bench_common::{char_to_action, levenshtein_chars, percentile_us, ArgCursor};
+use bench_common::{
+    char_to_action, encode_sentence, filter_full_candidates, levenshtein_chars, load_corpus,
+    normalize_target_sentence, percentile_us, strip_spaces, wilson_95_ci,
+    ArgCursor, CodeMode, Rng64,
+};
 use serde::Serialize;
 use tiger_core::{CandidateGateMeta, Engine, Session, WaterfallStage};
 use tiger_types::{CandidateView, DecodeConfig, InputScheme, SpanKind};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodeMode { Standard, TwoCode, Full }
-
-impl CodeMode {
-    fn as_str(self) -> &'static str {
-        match self { Self::Standard => "standard", Self::TwoCode => "2code", Self::Full => "full" }
-    }
-    fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "standard" | "std" | "234" => Ok(Self::Standard),
-            "2code" | "two" | "2" => Ok(Self::TwoCode),
-            "full" | "4code" | "4" => Ok(Self::Full),
-            _ => Err(format!("invalid --code-mode '{s}' (expected: standard | 2code | full)")),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -142,117 +129,6 @@ OPTIONS:\n\
   --json                 Print full report as JSON\n\
   -h, --help             Show this help message"
     );
-}
-
-#[derive(Debug, Clone)]
-struct SentenceCase { category: String, left_ctx: String, alternatives: Vec<String> }
-
-struct Rng64(u64);
-impl Rng64 {
-    fn new(seed: u64) -> Self { Self(if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }) }
-    fn shuffle<T>(&mut self, slice: &mut [T]) {
-        for i in (1..slice.len()).rev() {
-            let mut x = self.0;
-            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-            self.0 = x;
-            slice.swap(i, (x.wrapping_mul(0x2545F4914F6CDD1D) as usize) % (i + 1));
-        }
-    }
-}
-
-fn parse_pipe_alternatives(expected_col: &str) -> Vec<String> {
-    expected_col.split('|').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
-
-fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceCase>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed reading corpus {}: {e}", path.display()))?;
-    let mut cases = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        let (category, left_ctx, expected_raw) = if cols.len() >= 6 {
-            (cols[0].trim().to_string(), cols[3].trim().to_string(), cols[5].trim())
-        } else if cols.len() >= 2 {
-            (cols[0].trim().to_string(), String::new(), cols[1].trim())
-        } else {
-            ("general".to_string(), String::new(), trimmed)
-        };
-        let alternatives = parse_pipe_alternatives(expected_raw);
-        if !alternatives.is_empty() && !only_category.is_some_and(|f| category != f) {
-            cases.push(SentenceCase { category, left_ctx, alternatives });
-        }
-    }
-    Ok(cases)
-}
-
-fn normalize_target_sentence(s: &str) -> String {
-    s.chars().filter(|&c| {
-        !matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》' | '【' | '】' | '—' | '…' | ',' | '.' | '!' | '?')
-    }).collect::<String>().trim().to_string()
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF)
-}
-
-fn encode_sentence(engine: &Engine, sentence: &str, mode: CodeMode, scheme: InputScheme) -> Option<String> {
-    let encoded = match mode {
-        CodeMode::Standard => engine.encode_sentence_hint_for_scheme(sentence, false, scheme),
-        CodeMode::TwoCode | CodeMode::Full => {
-            let (mut out, mut ascii_buf) = (String::new(), String::new());
-            let flush_ascii = |buf: &mut String, out: &mut String, before_cjk: bool| {
-                let trimmed = buf.trim_end();
-                if !trimmed.is_empty() {
-                    let encoded_ascii = engine.encode_sentence_hint_for_scheme(trimmed, false, scheme);
-                    out.push_str(&encoded_ascii);
-                    if before_cjk && !encoded_ascii.ends_with('\'') {
-                        if let Some(last_tok) = trimmed.split_whitespace().last() {
-                            let is_open_cap = last_tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                                && last_tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-                            if is_open_cap {
-                                out.push('\'');
-                            }
-                        }
-                    }
-                }
-                buf.clear();
-            };
-            for ch in sentence.chars() {
-                if is_cjk(ch) {
-                    flush_ascii(&mut ascii_buf, &mut out, true);
-                    let info = engine.lookup_chars_for_scheme(&ch.to_string(), true, scheme);
-                    let codes = info.first().map(|i| &i.codes).filter(|c| !c.is_empty())?;
-                    let chosen = if mode == CodeMode::TwoCode {
-                        codes.iter().find(|b| b.code.len() == 2).map_or_else(|| codes[0].code.chars().take(2).collect(), |b| b.code.clone())
-                    } else if scheme == InputScheme::MohuZrm {
-                        // In MohuZrm, `codes` is sorted by (reading_weight DESC, len ASC), so pick the FIRST longest code
-                        // (preserving primary reading and canonical Huma radical keys rather than the last rare alias).
-                        let max_len = codes.iter().filter(|b| b.tier != SpanKind::Single1).map(|b| b.code.len()).max().unwrap_or(0);
-                        codes.iter().find(|b| b.tier != SpanKind::Single1 && b.code.len() == max_len).unwrap_or(&codes[0]).code.clone()
-                    } else {
-                        codes.iter().filter(|b| b.tier != SpanKind::Single1).max_by_key(|b| b.code.len()).unwrap_or(&codes[0]).code.clone()
-                    };
-                    out.push_str(&chosen);
-                } else if ch != ' ' || !ascii_buf.is_empty() {
-                    ascii_buf.push(ch);
-                }
-            }
-            flush_ascii(&mut ascii_buf, &mut out, false);
-            out
-        }
-    };
-    (!encoded.is_empty() && encoded.is_ascii()).then_some(encoded)
-}
-
-fn wilson_95_ci(hits: usize, total: usize) -> (f64, f64) {
-    if total == 0 { return (0.0, 0.0); }
-    let (n, p, z) = (total as f64, hits as f64 / total as f64, 1.959963984540054f64);
-    let z2 = z * z;
-    let denom = 1.0 + z2 / n;
-    let center = (p + z2 / (2.0 * n)) / denom;
-    let margin = (z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt()) / denom;
-    ((center - margin).max(0.0), (center + margin).min(1.0))
 }
 
 #[derive(Debug, Default)]
@@ -370,12 +246,6 @@ fn length_bucket(char_len: usize) -> &'static str {
         0..=5 => "01..05 chars", 6..=10 => "06..10 chars", 11..=15 => "11..15 chars",
         16..=20 => "16..20 chars", 21..=30 => "21..30 chars", _ => "31+ chars",
     }
-}
-
-fn strip_spaces(s: &str) -> String { s.chars().filter(|c| !c.is_whitespace()).collect() }
-
-fn filter_full_candidates(candidates: &[CandidateView], active_key_count: usize) -> Vec<&CandidateView> {
-    candidates.iter().filter(|c| active_key_count == 0 || c.consumed_keys == active_key_count).collect()
 }
 
 fn build_nbest_candidates(
@@ -713,6 +583,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bench_common::parse_pipe_alternatives;
     use tiger_types::SpanDebug;
 
     #[test]

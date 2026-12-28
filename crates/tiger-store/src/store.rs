@@ -5,16 +5,37 @@ use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use tiger_types::{CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest};
+use tiger_types::{
+    CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest,
+    UserSyncForgetTombstone, UserSyncSchemeFloor,
+};
 
 use crate::{
     compute_bigram_bonus, compute_legacy_habit_weight, forget_bigram_target, BigramSlot,
-    ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot, RowMutation,
-    SqliteBatchMutations, MOHU_ZRM_CODE_PREFIX,
+    DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot,
+    RowMutation, SqliteBatchMutations, MOHU_ZRM_CODE_PREFIX,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
 const WRITER_MAX_BATCH: usize = 256;
+
+#[inline]
+fn scheme_opt_to_db(scheme: Option<InputScheme>) -> &'static str {
+    match scheme {
+        None => "",
+        Some(InputScheme::Tiger) => "tiger",
+        Some(InputScheme::MohuZrm) => "mohu_zrm",
+    }
+}
+
+#[inline]
+fn scheme_opt_from_db(s: &str) -> Option<InputScheme> {
+    match s {
+        "tiger" => Some(InputScheme::Tiger),
+        "mohu_zrm" => Some(InputScheme::MohuZrm),
+        _ => None,
+    }
+}
 
 pub(crate) enum WriteCmd {
     SetCommitTick { tick: u64 },
@@ -27,10 +48,35 @@ pub(crate) enum WriteCmd {
         reply: SyncSender<Result<CustomPhraseEntry, String>>,
     },
     DeletePhrase { id: i64, reply: SyncSender<Result<(), String>> },
-    ForgetHabit { query: String, scheme: Option<InputScheme>, reply: SyncSender<Result<(), String>> },
-    ClearHabits { cleared_at: u64, clear_phrases: bool, clear_notebook: bool, reply: SyncSender<Result<(), String>> },
-    ClearSchemeHabits { scheme: InputScheme, clear_inline_phrases: bool, reply: SyncSender<Result<(), String>> },
-    SyncSnapshotPersist { cleared_before_epoch: u64, mutations: SqliteBatchMutations, reply: SyncSender<Result<(), String>> },
+    ForgetHabit {
+        query: String,
+        scheme: Option<InputScheme>,
+        forgotten_at: u64,
+        reset_floor: u64,
+        reply: SyncSender<Result<(), String>>,
+    },
+    ClearHabits {
+        cleared_at: u64,
+        reset_floor: u64,
+        clear_phrases: bool,
+        clear_notebook: bool,
+        reply: SyncSender<Result<(), String>>,
+    },
+    ClearSchemeHabits {
+        scheme: InputScheme,
+        cleared_at: u64,
+        reset_floor: u64,
+        clear_inline_phrases: bool,
+        reply: SyncSender<Result<(), String>>,
+    },
+    SyncSnapshotPersist {
+        cleared_before_epoch: u64,
+        reset_floor: u64,
+        scheme_floors: Vec<UserSyncSchemeFloor>,
+        forget_tombstones: Vec<UserSyncForgetTombstone>,
+        mutations: SqliteBatchMutations,
+        reply: SyncSender<Result<(), String>>,
+    },
     Flush { ack: SyncSender<Result<(), String>> },
     Shutdown,
 }
@@ -66,55 +112,67 @@ fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>, String> {
 }
 
 fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, String> {
-    let ver = read_meta_u64(conn, "schema_version")?.unwrap_or(0) as u32;
-    if ver >= 2 { return Ok(ver); }
+    let mut ver = read_meta_u64(conn, "schema_version")?.unwrap_or(0) as u32;
+    if ver >= 3 { return Ok(ver); }
 
     let tx = conn.transaction().map_err(|e| format!("Schema migration tx failed: {e}"))?;
-    let mut missing_w = [false; 3];
-    for (idx, table) in ["code_habits", "user_bigrams", "negative_feedback"].iter().enumerate() {
-        let cols = query_rows(&tx, &format!("PRAGMA table_info({table})"), |r| r.get::<_, String>(1))?;
-        if !cols.iter().any(|c| c == "weight") {
-            missing_w[idx] = true;
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN weight REAL NOT NULL DEFAULT 0.0;"))
-                .map_err(|e| format!("Failed migrating {table}.weight: {e}"))?;
+    if ver < 2 {
+        let mut missing_w = [false; 3];
+        for (idx, table) in ["code_habits", "user_bigrams", "negative_feedback"].iter().enumerate() {
+            let cols = query_rows(&tx, &format!("PRAGMA table_info({table})"), |r| r.get::<_, String>(1))?;
+            if !cols.iter().any(|c| c == "weight") {
+                missing_w[idx] = true;
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN weight REAL NOT NULL DEFAULT 0.0;"))
+                    .map_err(|e| format!("Failed migrating {table}.weight: {e}"))?;
+            }
+            if !cols.iter().any(|c| c == "last_tick") {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN last_tick INTEGER NOT NULL DEFAULT 0;"))
+                    .map_err(|e| format!("Failed migrating {table}.last_tick: {e}"))?;
+            }
         }
-        if !cols.iter().any(|c| c == "last_tick") {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN last_tick INTEGER NOT NULL DEFAULT 0;"))
-                .map_err(|e| format!("Failed migrating {table}.last_tick: {e}"))?;
+
+        if missing_w[0] {
+            for (rc, ctx, surf, p, l, n) in query_rows(
+                &tx,
+                "SELECT raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits FROM code_habits",
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u32, r.get::<_, i64>(5)?.max(0) as u32)),
+            )? {
+                tx.execute(
+                    "UPDATE code_habits SET weight = ?1, last_tick = ?2 WHERE raw_code = ?3 AND context_prev = ?4 AND surface = ?5",
+                    params![compute_legacy_habit_weight(&ctx, p, l, n), initial_tick as i64, rc, ctx, surf],
+                ).map_err(|e| format!("Backfill code_habits: {e}"))?;
+            }
         }
+        if missing_w[1] {
+            for (l, r, hits) in query_rows(&tx, "SELECT left_char, right_char, hits FROM user_bigrams", |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u32))
+            })? {
+                tx.execute(
+                    "UPDATE user_bigrams SET weight = ?1, last_tick = ?2 WHERE left_char = ?3 AND right_char = ?4",
+                    params![compute_bigram_bonus(hits), initial_tick as i64, l, r],
+                ).map_err(|e| format!("Backfill user_bigrams: {e}"))?;
+            }
+        }
+        if missing_w[2] {
+            tx.execute("UPDATE negative_feedback SET weight = MAX(0.0, CAST(count AS REAL)), last_tick = ?1", params![initial_tick as i64])
+                .map_err(|e| format!("Backfill negative_feedback: {e}"))?;
+        }
+        ver = 2;
     }
 
-    if missing_w[0] {
-        for (rc, ctx, surf, p, l, n) in query_rows(
-            &tx,
-            "SELECT raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits FROM code_habits",
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u32, r.get::<_, i64>(5)?.max(0) as u32)),
-        )? {
-            tx.execute(
-                "UPDATE code_habits SET weight = ?1, last_tick = ?2 WHERE raw_code = ?3 AND context_prev = ?4 AND surface = ?5",
-                params![compute_legacy_habit_weight(&ctx, p, l, n), initial_tick as i64, rc, ctx, surf],
-            ).map_err(|e| format!("Backfill code_habits: {e}"))?;
-        }
-    }
-    if missing_w[1] {
-        for (l, r, hits) in query_rows(&tx, "SELECT left_char, right_char, hits FROM user_bigrams", |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u32))
-        })? {
-            tx.execute(
-                "UPDATE user_bigrams SET weight = ?1, last_tick = ?2 WHERE left_char = ?3 AND right_char = ?4",
-                params![compute_bigram_bonus(hits), initial_tick as i64, l, r],
-            ).map_err(|e| format!("Backfill user_bigrams: {e}"))?;
-        }
-    }
-    if missing_w[2] {
-        tx.execute("UPDATE negative_feedback SET weight = MAX(0.0, CAST(count AS REAL)), last_tick = ?1", params![initial_tick as i64])
-            .map_err(|e| format!("Backfill negative_feedback: {e}"))?;
+    if ver < 3 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS draft_phrases (raw_code TEXT NOT NULL, surface TEXT NOT NULL, hits INTEGER NOT NULL, pending_jump REAL NOT NULL DEFAULT 0.0, regime_tag INTEGER NOT NULL DEFAULT 0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (raw_code, surface));
+             CREATE TABLE IF NOT EXISTS sync_scheme_floors (scheme TEXT PRIMARY KEY, cleared_before_epoch INTEGER NOT NULL DEFAULT 0, reset_floor INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS sync_forget_tombstones (query TEXT NOT NULL, scheme TEXT NOT NULL, forgotten_at_secs INTEGER NOT NULL, reset_floor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (query, scheme));",
+        )
+        .map_err(|e| format!("Schema v3 tables: {e}"))?;
     }
 
-    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
+    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '3') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
         .map_err(|e| format!("Record schema_version: {e}"))?;
     tx.commit().map_err(|e| format!("Commit schema migration: {e}"))?;
-    Ok(2)
+    Ok(3)
 }
 
 fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutations) -> rusqlite::Result<()> {
@@ -191,6 +249,34 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
                 )?;
             }
         }
+    }
+
+    for dr in &m.drafts {
+        match dr {
+            RowMutation::Upsert((rc, surf), s) => {
+                tx.execute(
+                    "INSERT INTO draft_phrases (raw_code, surface, hits, pending_jump, regime_tag, last_tick, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(raw_code, surface) DO UPDATE SET
+                         hits = excluded.hits, pending_jump = excluded.pending_jump, regime_tag = excluded.regime_tag,
+                         last_tick = excluded.last_tick, updated_at = excluded.updated_at",
+                    params![rc, surf, s.hits as i64, s.pending_jump, i64::from(s.regime_tag), s.last_tick as i64, s.updated_at as i64],
+                )?;
+            }
+            RowMutation::Delete((rc, surf)) => {
+                tx.execute(
+                    "DELETE FROM draft_phrases WHERE raw_code = ?1 AND surface = ?2",
+                    params![rc, surf],
+                )?;
+            }
+        }
+    }
+
+    for (query, scheme) in &m.cleared_forget_tombstones {
+        tx.execute(
+            "DELETE FROM sync_forget_tombstones WHERE query = ?1 AND scheme = ?2",
+            params![query, scheme_opt_to_db(*scheme)],
+        )?;
     }
     Ok(())
 }
@@ -311,7 +397,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                 WriteCmd::DeletePhrase { id, reply } => {
                     let _ = reply.send(conn.execute("DELETE FROM custom_phrases WHERE id = ?1", params![id]).map(|_| ()).map_err(|e| format!("Delete phrase #{id}: {e}")));
                 }
-                WriteCmd::ForgetHabit { query, scheme, reply } => {
+                WriteCmd::ForgetHabit { query, scheme, forgotten_at, reset_floor, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("forget_habit tx: {e}"))?;
                         match scheme {
@@ -325,6 +411,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                         "DELETE FROM code_habits WHERE raw_code IN (?1, ?2) OR surface = ?1",
                                         "DELETE FROM negative_feedback WHERE raw_code IN (?1, ?2) OR rejected_surface = ?1 OR preferred_surface = ?1",
                                         "DELETE FROM personal_entities WHERE raw_code IN (?1, ?2) OR surface = ?1",
+                                        "DELETE FROM draft_phrases WHERE raw_code IN (?1, ?2) OR surface = ?1",
                                     ] {
                                         tx.execute(sql, params![&query, mc]).map_err(|e| format!("forget_habit: {e}"))?;
                                     }
@@ -333,6 +420,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                         "DELETE FROM code_habits WHERE raw_code = ?1 OR surface = ?1",
                                         "DELETE FROM negative_feedback WHERE raw_code = ?1 OR rejected_surface = ?1 OR preferred_surface = ?1",
                                         "DELETE FROM personal_entities WHERE raw_code = ?1 OR surface = ?1",
+                                        "DELETE FROM draft_phrases WHERE raw_code = ?1 OR surface = ?1",
                                     ] {
                                         tx.execute(sql, params![&query]).map_err(|e| format!("forget_habit: {e}"))?;
                                     }
@@ -343,6 +431,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                     "DELETE FROM code_habits WHERE (raw_code = ?1 OR surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
                                     "DELETE FROM negative_feedback WHERE (raw_code = ?1 OR rejected_surface = ?1 OR preferred_surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
                                     "DELETE FROM personal_entities WHERE (raw_code = ?1 OR surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
+                                    "DELETE FROM draft_phrases WHERE (raw_code = ?1 OR surface = ?1) AND substr(raw_code, 1, 9) != 'mohu_zrm:'",
                                 ] {
                                     tx.execute(sql, params![&query]).map_err(|e| format!("forget_habit: {e}"))?;
                                 }
@@ -357,8 +446,26 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                     "DELETE FROM code_habits WHERE raw_code = ?2 OR (surface = ?1 AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
                                     "DELETE FROM negative_feedback WHERE raw_code = ?2 OR ((rejected_surface = ?1 OR preferred_surface = ?1) AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
                                     "DELETE FROM personal_entities WHERE raw_code = ?2 OR (surface = ?1 AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
+                                    "DELETE FROM draft_phrases WHERE raw_code = ?2 OR (surface = ?1 AND substr(raw_code, 1, 9) = 'mohu_zrm:')",
                                 ] {
                                     tx.execute(sql, params![&query, &mohu_code]).map_err(|e| format!("forget_habit: {e}"))?;
+                                }
+                            }
+                        }
+                        if let ForgetBigramTarget::SingleCjk(c) = forget_bigram_target(&query) {
+                            let c_str = c.to_string();
+                            match scheme {
+                                None => {
+                                    tx.execute("DELETE FROM draft_phrases WHERE instr(surface, ?1) > 0", params![&c_str])
+                                        .map_err(|e| format!("forget_habit draft cjk: {e}"))?;
+                                }
+                                Some(InputScheme::Tiger) => {
+                                    tx.execute("DELETE FROM draft_phrases WHERE instr(surface, ?1) > 0 AND substr(raw_code, 1, 9) != 'mohu_zrm:'", params![&c_str])
+                                        .map_err(|e| format!("forget_habit draft cjk: {e}"))?;
+                                }
+                                Some(InputScheme::MohuZrm) => {
+                                    tx.execute("DELETE FROM draft_phrases WHERE instr(surface, ?1) > 0 AND substr(raw_code, 1, 9) = 'mohu_zrm:'", params![&c_str])
+                                        .map_err(|e| format!("forget_habit draft cjk: {e}"))?;
                                 }
                             }
                         }
@@ -375,24 +482,44 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                 }
                             }
                         }
+                        tx.execute(
+                            "INSERT INTO sync_forget_tombstones (query, scheme, forgotten_at_secs, reset_floor)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(query, scheme) DO UPDATE SET
+                                 forgotten_at_secs = MAX(sync_forget_tombstones.forgotten_at_secs, excluded.forgotten_at_secs),
+                                 reset_floor = MAX(sync_forget_tombstones.reset_floor, excluded.reset_floor)",
+                            params![&query, scheme_opt_to_db(scheme), forgotten_at as i64, reset_floor as i64],
+                        )
+                        .map_err(|e| format!("forget_habit tombstone: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![reset_floor.to_string()],
+                        )
+                        .map_err(|e| format!("forget_habit reset_floor: {e}"))?;
                         tx.commit().map_err(|e| format!("forget_habit commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::ClearHabits { cleared_at, clear_phrases, clear_notebook, reply } => {
+                WriteCmd::ClearHabits { cleared_at, reset_floor, clear_phrases, clear_notebook, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("clear_habits tx: {e}"))?;
-                        tx.execute_batch("DELETE FROM code_habits; DELETE FROM user_bigrams; DELETE FROM negative_feedback; DELETE FROM personal_entities;")
+                        tx.execute_batch("DELETE FROM code_habits; DELETE FROM user_bigrams; DELETE FROM negative_feedback; DELETE FROM personal_entities; DELETE FROM draft_phrases;")
                             .map_err(|e| format!("clear_habits: {e}"))?;
+                        tx.execute("DELETE FROM sync_scheme_floors WHERE cleared_before_epoch <= ?1", params![cleared_at as i64])
+                            .map_err(|e| format!("clear_habits scheme_floors: {e}"))?;
+                        tx.execute("DELETE FROM sync_forget_tombstones WHERE forgotten_at_secs <= ?1", params![cleared_at as i64])
+                            .map_err(|e| format!("clear_habits forget_tombstones: {e}"))?;
                         tx.execute("INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![cleared_at.to_string()])
                             .map_err(|e| format!("clear_habits tombstone: {e}"))?;
+                        tx.execute("INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![reset_floor.to_string()])
+                            .map_err(|e| format!("clear_habits reset_floor: {e}"))?;
                         if clear_phrases { tx.execute_batch("DELETE FROM custom_phrases;").map_err(|e| format!("clear custom_phrases: {e}"))?; }
                         if clear_notebook { tx.execute_batch("DELETE FROM lookup_notebook;").map_err(|e| format!("clear lookup_notebook: {e}"))?; }
                         tx.commit().map_err(|e| format!("clear_habits commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::ClearSchemeHabits { scheme, clear_inline_phrases, reply } => {
+                WriteCmd::ClearSchemeHabits { scheme, cleared_at, reset_floor, clear_inline_phrases, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("clear_scheme_habits tx: {e}"))?;
                         match scheme {
@@ -400,7 +527,8 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                 tx.execute_batch(
                                     "DELETE FROM code_habits WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';\
                                      DELETE FROM negative_feedback WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';\
-                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';"
+                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';\
+                                     DELETE FROM draft_phrases WHERE substr(raw_code, 1, 9) = 'mohu_zrm:';"
                                 ).map_err(|e| format!("clear_scheme_habits mohu_zrm: {e}"))?;
                                 if clear_inline_phrases {
                                     tx.execute_batch("DELETE FROM custom_phrases WHERE substr(code, 1, 9) = 'mohu_zrm:';")
@@ -411,7 +539,8 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                 tx.execute_batch(
                                     "DELETE FROM code_habits WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';\
                                      DELETE FROM negative_feedback WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';\
-                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';"
+                                     DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';\
+                                     DELETE FROM draft_phrases WHERE substr(raw_code, 1, 9) != 'mohu_zrm:';"
                                 ).map_err(|e| format!("clear_scheme_habits tiger: {e}"))?;
                                 if clear_inline_phrases {
                                     tx.execute_batch(
@@ -420,18 +549,55 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                 }
                             }
                         }
+                        tx.execute(
+                            "INSERT INTO sync_scheme_floors (scheme, cleared_before_epoch, reset_floor)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(scheme) DO UPDATE SET
+                                 cleared_before_epoch = MAX(sync_scheme_floors.cleared_before_epoch, excluded.cleared_before_epoch),
+                                 reset_floor = MAX(sync_scheme_floors.reset_floor, excluded.reset_floor)",
+                            params![scheme.as_str(), cleared_at as i64, reset_floor as i64],
+                        )
+                        .map_err(|e| format!("clear_scheme_habits floor: {e}"))?;
+                        tx.execute(
+                            "DELETE FROM sync_forget_tombstones WHERE scheme = ?1 AND forgotten_at_secs <= ?2",
+                            params![scheme.as_str(), cleared_at as i64],
+                        )
+                        .map_err(|e| format!("clear_scheme_habits tombstones: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![reset_floor.to_string()],
+                        )
+                        .map_err(|e| format!("clear_scheme_habits reset_floor: {e}"))?;
                         tx.commit().map_err(|e| format!("clear_scheme_habits commit: {e}"))
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::SyncSnapshotPersist { cleared_before_epoch, mutations, reply } => {
+                WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, scheme_floors, forget_tombstones, mutations, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("sync import tx: {e}"))?;
                         tx.execute("INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![cleared_before_epoch.to_string()])
                             .map_err(|e| format!("sync import tombstone: {e}"))?;
+                        tx.execute("INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![reset_floor.to_string()])
+                            .map_err(|e| format!("sync import reset_floor: {e}"))?;
+                        tx.execute_batch("DELETE FROM sync_scheme_floors; DELETE FROM sync_forget_tombstones;")
+                            .map_err(|e| format!("sync import clear tombstones: {e}"))?;
+                        for sf in &scheme_floors {
+                            tx.execute(
+                                "INSERT INTO sync_scheme_floors (scheme, cleared_before_epoch, reset_floor) VALUES (?1, ?2, ?3)",
+                                params![sf.scheme.as_str(), sf.cleared_before_epoch as i64, sf.reset_floor as i64],
+                            )
+                            .map_err(|e| format!("sync import scheme_floor: {e}"))?;
+                        }
+                        for ft in &forget_tombstones {
+                            tx.execute(
+                                "INSERT INTO sync_forget_tombstones (query, scheme, forgotten_at_secs, reset_floor) VALUES (?1, ?2, ?3, ?4)",
+                                params![&ft.query, scheme_opt_to_db(ft.scheme), ft.forgotten_at_secs as i64, ft.reset_floor as i64],
+                            )
+                            .map_err(|e| format!("sync import forget_tombstone: {e}"))?;
+                        }
                         if cleared_before_epoch > 0 {
                             let cutoff = cleared_before_epoch as i64;
-                            for table in ["code_habits", "user_bigrams", "negative_feedback", "personal_entities"] {
+                            for table in ["code_habits", "user_bigrams", "negative_feedback", "personal_entities", "draft_phrases"] {
                                 tx.execute(&format!("DELETE FROM {table} WHERE updated_at < ?1"), params![cutoff]).map_err(|e| format!("purge {table}: {e}"))?;
                             }
                         }
@@ -475,7 +641,10 @@ impl SqliteBackend {
              CREATE TABLE IF NOT EXISTS custom_phrases (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, content TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE IF NOT EXISTS lookup_notebook (ch TEXT PRIMARY KEY, pinyin TEXT NOT NULL, full_code TEXT NOT NULL, short_code TEXT NOT NULL, root_split TEXT NOT NULL, lookup_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS negative_feedback (raw_code TEXT NOT NULL, rejected_surface TEXT NOT NULL, preferred_surface TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (raw_code, rejected_surface, preferred_surface));
-             CREATE TABLE IF NOT EXISTS personal_entities (raw_code TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL, confirmations INTEGER NOT NULL, last_tick INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (raw_code, surface));",
+             CREATE TABLE IF NOT EXISTS personal_entities (raw_code TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL, confirmations INTEGER NOT NULL, last_tick INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (raw_code, surface));
+             CREATE TABLE IF NOT EXISTS draft_phrases (raw_code TEXT NOT NULL, surface TEXT NOT NULL, hits INTEGER NOT NULL, pending_jump REAL NOT NULL DEFAULT 0.0, regime_tag INTEGER NOT NULL DEFAULT 0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (raw_code, surface));
+             CREATE TABLE IF NOT EXISTS sync_scheme_floors (scheme TEXT PRIMARY KEY, cleared_before_epoch INTEGER NOT NULL DEFAULT 0, reset_floor INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS sync_forget_tombstones (query TEXT NOT NULL, scheme TEXT NOT NULL, forgotten_at_secs INTEGER NOT NULL, reset_floor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (query, scheme));",
         )
         .map_err(|e| format!("Init schema: {e}"))?;
 
@@ -536,6 +705,7 @@ fn maybe_seed_starter_phrases(conn: &Connection) -> Result<(), String> {
 fn load_cache_from_db(conn: &Connection, schema_version: u32) -> Result<HotCache, String> {
     let mut cache = HotCache {
         cleared_before_epoch: read_meta_u64(conn, "cleared_before_epoch")?.unwrap_or(0),
+        reset_floor: read_meta_u64(conn, "reset_floor")?.unwrap_or(0),
         ..HotCache::default()
     };
 
@@ -598,5 +768,57 @@ fn load_cache_from_db(conn: &Connection, schema_version: u32) -> Result<HotCache
         }
     }
 
+    for (rc, surf, hits, pj, rtag, last_tick, ts) in query_rows(
+        conn,
+        "SELECT raw_code, surface, hits, pending_jump, regime_tag, last_tick, updated_at FROM draft_phrases",
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u32,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?.clamp(0, 255) as u8,
+                r.get::<_, i64>(5)?.max(0) as u64,
+                r.get::<_, i64>(6)?.max(0) as u64,
+            ))
+        },
+    )? {
+        if !rc.is_empty() && !surf.is_empty() && hits > 0 {
+            let pending_jump = if pj.is_finite() && pj > 0.0 { pj } else { 0.0 };
+            cache.draft_phrases.entry(rc).or_default().insert(
+                surf,
+                DraftPhraseSlot { hits, pending_jump, regime_tag: rtag, last_tick, updated_at: ts },
+            );
+        }
+    }
+
+    for (scheme_str, cleared_epoch, rfloor) in query_rows(
+        conn,
+        "SELECT scheme, cleared_before_epoch, reset_floor FROM sync_scheme_floors",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?.max(0) as u64)),
+    )? {
+        if let Some(scheme) = InputScheme::parse(&scheme_str) {
+            cache.scheme_floors.insert(
+                scheme,
+                UserSyncSchemeFloor { scheme, cleared_before_epoch: cleared_epoch, reset_floor: rfloor },
+            );
+        }
+    }
+
+    for (query, scheme_str, forgotten_at, rfloor) in query_rows(
+        conn,
+        "SELECT query, scheme, forgotten_at_secs, reset_floor FROM sync_forget_tombstones",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u64, r.get::<_, i64>(3)?.max(0) as u64)),
+    )? {
+        if !query.is_empty() {
+            let scheme = scheme_opt_from_db(&scheme_str);
+            cache.forget_tombstones.insert(
+                (query.clone(), scheme),
+                UserSyncForgetTombstone { query, scheme, forgotten_at_secs: forgotten_at, reset_floor: rfloor },
+            );
+        }
+    }
+
+    cache.rebuild_reject_tail_index();
     Ok(cache)
 }

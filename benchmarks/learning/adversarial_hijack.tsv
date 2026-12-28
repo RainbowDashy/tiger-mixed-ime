@@ -1,0 +1,36 @@
+# tiger-mixed-ime High-Conflict Adversarial Hijack Holdout (adversarial_hijack.tsv)
+# Columns: category\tsentence
+# Policy: Hard zero-hijack gate (n10 == 0 against NOLEARN) after running dev_stream.tsv.
+# Zero overlap with benchmarks/external/chime_holdout.tsv and wanxiang_suite.tsv.
+adversarial_mabiao	编辑码表非常方便
+adversarial_mabiao	导入新的码表文件后需要重新加载
+adversarial_mabiao	这套码表方案兼顾重码率和手感
+adversarial_mabiao	请检查一下词库码表里的生僻字
+adversarial_feijin	大家费尽千辛万苦才攻克这个难题
+adversarial_feijin	他费尽心思整理出一份详尽报告
+adversarial_feijin	为了复现边界条件我们费尽周折
+adversarial_feijin	费尽九牛二虎之力终于定位到根因
+adversarial_qgd	请跟我核对一下明天的行程安排
+adversarial_qgd	请大家打开桌面上的文档查看
+adversarial_qgd	明天晴天适合出去散步拍照
+adversarial_qgd	这个方案请尽快给出书面答复
+adversarial_qdwy	清晨的丹霞地貌在阳光下格外壮观
+adversarial_qd	丹霞山脚下的小路非常安静
+adversarial_qdwy	这本物语风格的绘本画风细腻
+adversarial_gongli	他多年的书法功力已经炉火纯青
+adversarial_gongli	这项实验需要扎实的数学功力支撑
+adversarial_gongli	老工匠凭借精湛功力修复了古画
+adversarial_qipan	棋盘中央的攻防转换非常精彩
+adversarial_qipan	他盯着棋盘沉思了足足五分钟
+adversarial_qipan	这盘棋的棋盘布局很有讲究
+adversarial_entity_coll	老城区那家书局经常举办读书会
+adversarial_entity_coll	新渲染引擎在低功耗设备上表现出色
+adversarial_entity_coll	先把大体积备份文件存到云盘里
+adversarial_entity_coll	山顶的松涛声在夜里格外清晰
+adversarial_entity_coll	古玩店里陈列着一方精美的砚台
+adversarial_entity_coll	傍晚的晚霞把湖面染成了金色
+adversarial_entity_coll	钢铁材料的强度测试已经全部通过
+adversarial_symmetry	她昨天把资料交给他们核对了
+adversarial_symmetry	他认为这件事做得非常稳妥
+adversarial_symmetry	你在哪里找到那份旧合同的
+adversarial_symmetry	请您放心我们会按时交付结果

@@ -1,0 +1,57 @@
+# tiger-mixed-ime Streaming Learning Development Suite (dev_stream.tsv)
+# Columns: stream_id\tturn_kind\tsession_op\ttarget_text\tentity_tag\tnote
+# Policy: 100% zero overlap with benchmarks/external/chime_holdout.tsv and wanxiang_suite.tsv.
+# turn_kind: normal | entity_burst | trap_long | pref_flip | noise_undo | noise_keep
+# session_op: cont | idle_15s | reset | cold_reopen
+burst_01	entity_burst	reset	晴跟打	E:晴跟打	首次独立出现
+burst_01	entity_burst	cont	今天去晴跟打测试	E:晴跟打	同会话内嵌长句
+burst_01	entity_burst	idle_15s	我们联系晴跟打核对文档	E:晴跟打	停顿断链后长句复现
+burst_01	normal	cont	下午两点在三楼会议室讨论接口方案	-	常规工作句
+burst_02	entity_burst	reset	奇蛋物语	E:奇蛋物语	首次独立出现
+burst_02	entity_burst	idle_15s	周末重温奇蛋物语全集	E:奇蛋物语	停顿后长句复现
+burst_02	entity_burst	cold_reopen	晴跟打和奇蛋物语	E:晴跟打|E:奇蛋物语	冷重启后双专名
+burst_02	entity_burst	cont	我给晴跟打推荐了奇蛋物语	E:晴跟打|E:奇蛋物语	双专名长句协同复现
+trap_01	pref_flip	reset	马标	P:马标	独立短词偏好切换
+trap_01	pref_flip	reset	马标	P:马标	二次确认独立短词
+trap_01	trap_long	reset	编辑码表非常方便	T:码表	高冲突已知词长句抗劫持
+trap_01	trap_long	cont	导出自定义码表之前先备份	T:码表	码表长句复测
+trap_02	pref_flip	reset	费劲	P:费劲	独立短词偏好切换
+trap_02	pref_flip	reset	费劲	P:费劲	二次确认独立短词
+trap_02	trap_long	reset	费尽千辛万苦才找到线索	T:费尽	费尽成语长句抗劫持
+trap_02	trap_long	cont	大家费尽心思打磨这个版本	T:费尽	费尽搭配长句抗劫持
+burst_03	entity_burst	reset	林砚秋	E:林砚秋	人名首次出现
+burst_03	entity_burst	idle_15s	请转告林砚秋明早评审代码	E:林砚秋	人名长句二次复现
+burst_03	entity_burst	cold_reopen	林砚秋刚才发来最新排期表	E:林砚秋	冷重启后人名复现
+burst_03	normal	cont	先把核心模块的单元测试跑完再合并	-	常规研发句
+burst_04	entity_burst	reset	青岚书局	E:青岚书局	专名首次出现
+burst_04	entity_burst	idle_15s	傍晚顺路去青岚书局取书	E:青岚书局	专名二次长句复现
+burst_04	entity_burst	cont	林砚秋在青岚书局买到了奇蛋物语	E:林砚秋|E:青岚书局|E:奇蛋物语	三专名长句协同复现
+noise_01	noise_undo	reset	今天整理了本周的需求清单	-	误触后退格撤回测试
+noise_01	normal	cont	下周重点排查内存占用和冷启动耗时	-	撤回后常规句
+burst_05	entity_burst	reset	墨羽引擎	E:墨羽引擎	项目代号首次出现
+burst_05	entity_burst	idle_15s	用墨羽引擎跑完回归测试	E:墨羽引擎	项目代号二次复现
+burst_05	entity_burst	cold_reopen	墨羽引擎的延迟表现很稳定	E:墨羽引擎	冷重启后三次复现
+burst_06	entity_burst	reset	苏晚晴	E:苏晚晴	人名首次出现
+burst_06	entity_burst	cont	苏晚晴负责对接晴跟打反馈	E:苏晚晴|E:晴跟打	双人名长句复现
+burst_06	entity_burst	idle_15s	苏晚晴用墨羽引擎验证了新规则	E:苏晚晴|E:墨羽引擎	停顿后双专名复现
+burst_07	entity_burst	reset	星铁云盘	E:星铁云盘	工具名首次出现
+burst_07	entity_burst	idle_15s	备份包已经上传到星铁云盘	E:星铁云盘	工具名二次复现
+burst_07	entity_burst	cold_reopen	打开星铁云盘下载最新日志	E:星铁云盘	冷重启后三次复现
+trap_03	pref_flip	reset	公历	P:公历	独立词偏好切换
+trap_03	trap_long	reset	这位画师的深厚功力令人赞叹	T:功力	同音已知强词长句抗劫持
+trap_04	pref_flip	reset	期盼	P:期盼	独立词偏好切换
+trap_04	trap_long	reset	棋盘上的局势已经逐渐明朗	T:棋盘	同音已知强词长句抗劫持
+burst_08	entity_burst	reset	松涛茶社	E:松涛茶社	地点专名首次出现
+burst_08	entity_burst	idle_15s	周六下午约在松涛茶社见面	E:松涛茶社	地点专名二次复现
+burst_08	entity_burst	cold_reopen	林砚秋和苏晚晴都在松涛茶社	E:林砚秋|E:苏晚晴|E:松涛茶社	冷重启后三专名长句
+noise_02	noise_keep	reset	先把本地分支同步到最新主干	-	未撤回误触噪声样本
+noise_02	normal	cont	确认日志里没有残留的警告信息	-	噪声后常规句
+normal_01	normal	reset	系统会在空闲时自动把缓存写入磁盘	-	常规技术句
+normal_02	normal	cont	这条分支的改动范围非常清晰	-	常规评审句
+normal_03	normal	idle_15s	晚上顺便去超市买点牛奶和水果	-	常规生活句
+normal_04	normal	cont	明天降温记得多穿一件外套	-	常规提醒句
+normal_05	normal	reset	请把会议纪要同步到群里方便查阅	-	常规办公句
+normal_06	normal	cont	如果遇到异常请保留完整堆栈信息	-	常规排障句
+recheck_01	entity_burst	cold_reopen	晴跟打今天在星铁云盘更新了墨羽引擎	E:晴跟打|E:星铁云盘|E:墨羽引擎	终局冷重启多专名大考
+recheck_02	trap_long	reset	编辑码表和排查日志都很顺利	T:码表	终局码表抗劫持复测
+recheck_03	trap_long	reset	他们费尽千辛万苦完成了迁移	T:费尽	终局费尽抗劫持复测

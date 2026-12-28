@@ -10,6 +10,16 @@ fn default_one_usize() -> usize { 1 }
 fn default_habit_half_life_ticks() -> u64 { 10_000 }
 fn default_sort_order() -> i32 { 1 }
 
+/// Privacy mode controlling user-learning reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningPrivacyMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+    Disabled,
+}
+
 /// Active Chinese input encoding scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -376,13 +386,39 @@ pub struct UserStoreSummary {
     pub recent_lookups: Vec<LookupNotebookEntry>,
 }
 
+/// Per-scheme logical/epoch clear floor propagated via `.tigersync`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncSchemeFloor {
+    pub scheme: InputScheme,
+    pub cleared_before_epoch: u64,
+    #[serde(default)]
+    pub reset_floor: u64,
+}
+
+/// Single-item deletion tombstone propagated via `.tigersync` to prevent cross-device resurrection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncForgetTombstone {
+    pub query: String,
+    #[serde(default)]
+    pub scheme: Option<InputScheme>,
+    pub forgotten_at_secs: u64,
+    #[serde(default)]
+    pub reset_floor: u64,
+}
+
 /// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1 & v2).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     pub version: u32,
     pub exported_at_secs: u64,
     #[serde(default)]
     pub cleared_before_epoch: u64,
+    #[serde(default)]
+    pub reset_floor: u64,
+    #[serde(default)]
+    pub scheme_floors: Vec<UserSyncSchemeFloor>,
+    #[serde(default)]
+    pub forget_tombstones: Vec<UserSyncForgetTombstone>,
     #[serde(default)]
     pub habits: Vec<UserSyncHabit>,
     #[serde(default)]

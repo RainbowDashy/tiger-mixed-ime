@@ -159,10 +159,18 @@ enum EdgePayload {
         c1: char, kind1: SpanKind, rank1: usize, tier_delta1: f64, rank_pen1: f64,
         c2: char, kind2: SpanKind, rank2: usize, tier_delta2: f64, rank_pen2: f64,
     },
-    /// Multi-char `2..=6` CJK bridge edge for active Domain Pack phrases and P1 Personal Entities.
+    /// Multi-char `2..=6` CJK bridge edge for active Domain Pack phrases and Personal Entities.
     /// Steps each char sequentially through `eval_zh_step`, hashes each char identically via
     /// `hash_span_step`, and expands transparently into per-char spans.
-    ZhPhrase { steps: Box<[ZhPhraseStep; 6]>, len: u8, entity_user_boost: f64, is_personal_entity: bool },
+    ZhPhrase {
+        steps: Box<[ZhPhraseStep; 6]>,
+        len: u8,
+        entity_user_boost: f64,
+        standalone_topup: f64,
+        is_personal_entity: bool,
+        is_draft: bool,
+        is_known_phrase: bool,
+    },
     En { lm_base: f64, cs_base: f64, char_reward_equiv: f64 },
     Phrase { lm_base: f64, char_reward_equiv: f64 },
     Tail { score: f64 },
@@ -502,6 +510,7 @@ struct DecodeEnv<'a> {
     store: &'a UserStore,
     pack_overlay: &'a PackOverlay,
     extras: &'a ExtraScoringContext<'a>,
+    reject_tail_max_len: Option<&'a HashMap<char, u8>>,
     scheme: InputScheme,
     has_custom_phrases: bool,
     has_user_signals: bool,
@@ -1743,11 +1752,17 @@ fn decode_lattice_impl(
         None => !store.list_custom_phrases().is_empty(),
     };
     let has_user_signals = config.enable_user_learning || extras.live_entities.is_some_and(|m| !m.is_empty());
+    let reject_tails = if config.enable_user_learning && store.has_multichar_rejects() {
+        store.snapshot_multichar_reject_tails()
+    } else {
+        HashMap::new()
+    };
     let active_scheme = dict.scheme();
     let is_mohu_zrm = active_scheme == InputScheme::MohuZrm;
     let slot_caps = default_slot_caps_for(active_scheme, false);
     let env = DecodeEnv {
         config, dict, lexicon, lm, store, pack_overlay, extras,
+        reject_tail_max_len: (!reject_tails.is_empty()).then_some(&reject_tails),
         scheme: active_scheme,
         has_custom_phrases, has_user_signals, two_code_pass: false,
     };
@@ -1825,6 +1840,7 @@ fn decode_lattice_impl(
     let mut used_two_code_pass = false;
     let mut effective_reused_keys = reused_edge_keys;
     let mut mohu_pass1_fallbacks: Vec<BeamHyp> = Vec::new();
+    let mut standalone_draft_fallbacks: Vec<BeamHyp> = Vec::new();
     let mohu_non_en_keys = if is_mohu_zrm {
         let en_keys: usize = unique_hyps.first().map_or(0, |h| {
             h.spans
@@ -1858,9 +1874,7 @@ fn decode_lattice_impl(
                 )
             })
     };
-    let entity_triggers_two_code = !is_mohu_zrm
-        && !two_sig.eligible
-        && config.enable_user_learning
+    let has_active_full_entity = config.enable_user_learning
         && segments.len() == 1
         && matches!(
             &segments[0],
@@ -1872,6 +1886,7 @@ fn decode_lattice_impl(
                         config.habit_half_life_ticks,
                     )
         );
+    let entity_triggers_two_code = !is_mohu_zrm && !two_sig.eligible && has_active_full_entity;
     if two_sig.eligible || entity_triggers_two_code {
         let two_env = DecodeEnv { two_code_pass: true, ..env };
         let mut previous_two = cache.as_deref_mut().and_then(|c| c.two_code_prefix_state.take());
@@ -1914,6 +1929,11 @@ fn decode_lattice_impl(
             &two_env, total_keys, model_history, &two_edges, &two_tails,
             two_prefix, can_cache_prefix, two_pool, false, prob_cache_opt.as_mut(), &mut beam_scratch,
         );
+        if has_active_full_entity && !extras.fast_preedit && store.has_any_draft_phrases() {
+            standalone_draft_fallbacks = collect_standalone_draft_hyps(
+                &two_env, total_keys, model_history, &two_edges, &two_tails, prob_cache_opt.as_mut(),
+            );
+        }
         beam_scratch.tail_edges_buf = two_tails;
         if let Some(c) = cache.as_deref_mut() {
             c.two_code_prefix_state = two_snapshot.map(|(arena, dp_ranges)| PrefixBeamState {
@@ -2055,7 +2075,30 @@ fn decode_lattice_impl(
             unique_hyps = two_hyps;
             used_two_code_pass = true;
             effective_reused_keys = effective_reused_keys.max(two_edge_reused);
+        } else if has_active_full_entity && !unique_hyps.is_empty() {
+            // P0-3 (B3 fix): when a 1-hit draft (or entity) triggered Pass 2 without winning #1,
+            // surface non-duplicate user-boosted candidates right after #1 (Top-5 visibility)
+            // without ever stealing #1 from the strong static Pass-1 winner.
+            let top1_score = unique_hyps[0].score;
+            let mut inserted = 0usize;
+            for mut h in two_hyps {
+                if inserted >= 4 {
+                    break;
+                }
+                if h.user_score > 0.0 && !unique_hyps.iter().any(|x| x.rendered == h.rendered) {
+                    if h.score >= top1_score {
+                        h.score = top1_score - 1e-3 - (inserted as f64) * 1e-4;
+                    }
+                    let pos = (1 + inserted).min(unique_hyps.len());
+                    unique_hyps.insert(pos, h);
+                    inserted += 1;
+                }
+            }
         }
+    } else if has_active_full_entity && !extras.fast_preedit && store.has_any_draft_phrases() {
+        standalone_draft_fallbacks = collect_standalone_draft_hyps(
+            &env, total_keys, model_history, &edges_by_start, &beam_scratch.tail_edges_buf, prob_cache_opt.as_mut(),
+        );
     }
 
     let stage1_top1_text = (!extras.fast_preedit && lm.has_neural())
@@ -2121,6 +2164,54 @@ fn decode_lattice_impl(
                 }
             }
             unique_hyps.splice(insert_at..insert_at, to_insert);
+        }
+    }
+
+    if !standalone_draft_fallbacks.is_empty() && !unique_hyps.is_empty() {
+        // P0-3 (B3 fix): surface active standalone 1-hit drafts in Top-5 (right after `#1`)
+        // when pruned by suffix `max_per_state` or ranked `#6+`, without ever stealing `#1`
+        // or disturbing Stage-1/Stage-2 scores (genuine `spans[*].total_span_score` preserved).
+        standalone_draft_fallbacks.sort_by(|a, b| {
+            b.score.total_cmp(&a.score).then_with(|| a.rendered.cmp(&b.rendered))
+        });
+        let mut to_surface: Vec<BeamHyp> = Vec::new();
+        for fb in standalone_draft_fallbacks {
+            if unique_hyps.iter().take(5).any(|h| h.rendered == fb.rendered)
+                || to_surface.iter().any(|h| h.rendered == fb.rendered)
+            {
+                continue;
+            }
+            if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
+                unique_hyps.remove(dup_idx);
+            }
+            to_surface.push(fb);
+            if to_surface.len() >= 2 {
+                break;
+            }
+        }
+        if !to_surface.is_empty() {
+            let insert_at = 1usize.min(unique_hyps.len());
+            let hi_score = unique_hyps[insert_at - 1].score;
+            let lo_score = unique_hyps.get(insert_at).map(|h| h.score);
+            let n = to_surface.len();
+            if let Some(lo) = lo_score {
+                let gap = (hi_score - lo).max(0.0);
+                let span = gap.min(0.10);
+                for (i, fb) in to_surface.iter_mut().enumerate() {
+                    fb.score = if span > 1e-4 {
+                        lo + span * ((n - i) as f64 / (n + 1) as f64)
+                    } else {
+                        lo
+                    };
+                }
+            } else {
+                let mut prev = hi_score;
+                for fb in &mut to_surface {
+                    fb.score = fb.score.min(prev - 0.01);
+                    prev = fb.score;
+                }
+            }
+            unique_hyps.splice(insert_at..insert_at, to_surface);
         }
     }
 
@@ -3106,15 +3197,23 @@ fn populate_dual_edges(
                     dst.push(CandidateEdge::new(
                         g_start, g_end, slice, op.surface.as_str(), steps[0].kind, steps[0].dict_rank as usize,
                         intrinsic, None,
-                        EdgePayload::ZhPhrase { steps: Box::new(steps), len: plen as u8, entity_user_boost: 0.0, is_personal_entity: false },
+                        EdgePayload::ZhPhrase {
+                            steps: Box::new(steps),
+                            len: plen as u8,
+                            entity_user_boost: 0.0,
+                            standalone_topup: 0.0,
+                            is_personal_entity: false,
+                            is_draft: false,
+                            is_known_phrase: true,
+                        },
                     ));
                 }
             }
 
             if env.config.enable_user_learning && (2..=24).contains(&slen) {
                 let ent_key = scheme_code_key(env.scheme, slice);
-                for (surface, decayed_weight, _) in env.store.lookup_personal_and_draft_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
-                    let chars: Vec<char> = surface.chars().collect();
+                for entry in env.store.lookup_personal_and_draft_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
+                    let chars: Vec<char> = entry.surface.chars().collect();
                     let plen = chars.len();
                     if !(2..=6).contains(&plen) {
                         continue;
@@ -3122,14 +3221,37 @@ fn populate_dual_edges(
                     let Some(steps) = align_personal_entity_steps(slice, &chars, env.dict, total_keys, env.two_code_pass, has_fivegram, env.lm, env.config) else {
                         continue;
                     };
-                    let entity_user_boost = env.config.user_learning_scale * decayed_weight;
+                    let is_known_phrase = env.lm.is_partitionable_known_phrase(&chars, Some(env.pack_overlay));
+                    let raw_boost = (env.config.user_learning_scale * entry.weight).max(0.0);
+                    let (entity_user_boost, standalone_topup) = if entry.is_draft {
+                        // P0-3 (B3 fix): unconfirmed drafts stay capped <= 1.2 nats with zero standalone jump.
+                        (raw_boost.min(1.2), 0.0)
+                    } else if is_known_phrase {
+                        // P0-2: static known words stay capped <= 1.0 inside DP; standalone top-up lifts to <= 8.5.
+                        let dp_b = raw_boost.min(1.0);
+                        (dp_b, (raw_boost.min(8.5) - dp_b).max(0.0))
+                    } else {
+                        // Confirmed true OOV entity: 2-char <= 1.5 inside DP (already OOV-rescued to normal word LM),
+                        // 3..=6-char <= 5.5 inside DP; standalone top-up lifts to <= 8.5.
+                        let dp_cap = if plen == 2 { 1.5 } else { 5.5 };
+                        let dp_b = raw_boost.min(dp_cap);
+                        (dp_b, (raw_boost.min(8.5) - dp_b).max(0.0))
+                    };
                     let intrinsic = entity_user_boost + steps[..plen].iter().map(|st| {
                         env.dict.fallback_unigram_ln_prob(st.ch) + st.tier_delta + st.rank_penalty + char_rew
                     }).sum::<f64>();
                     dst.push(CandidateEdge::new(
-                        g_start, g_end, slice, surface, steps[0].kind, steps[0].dict_rank as usize,
+                        g_start, g_end, slice, entry.surface, steps[0].kind, steps[0].dict_rank as usize,
                         intrinsic, None,
-                        EdgePayload::ZhPhrase { steps: Box::new(steps), len: plen as u8, entity_user_boost, is_personal_entity: true },
+                        EdgePayload::ZhPhrase {
+                            steps: Box::new(steps),
+                            len: plen as u8,
+                            entity_user_boost,
+                            standalone_topup,
+                            is_personal_entity: true,
+                            is_draft: entry.is_draft,
+                            is_known_phrase,
+                        },
                     ));
                 }
             }
@@ -3675,7 +3797,8 @@ fn expand_dp_position(
     pos: usize,
     r_start: u32,
     r_end: u32,
-    edges_at_pos: &[CandidateEdge],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
     min_raw_end: usize,
     has_fg: bool,
     is_2code: bool,
@@ -3689,6 +3812,7 @@ fn expand_dp_position(
     if pos >= usize::from(NO_EDGE_POS) {
         return;
     }
+    let edges_at_pos = &edges_by_start[pos];
     active_edges.clear();
     let total_nodes = r_end - r_start;
     let mut max_take = 0u32;
@@ -3761,7 +3885,8 @@ fn expand_dp_position(
             let edge = &edges_at_pos[edge_idx];
             buckets[edge.raw_end].push(extend_node(
                 env, node, pos, node_idx, edge_idx as u16, false,
-                edge, history_last_cjk, node_fg_ctx.as_ref(), node_zh_tail.as_ref(), prob_cache.as_deref_mut(),
+                edge, arena, edges_by_start, tail_edges_by_start,
+                history_last_cjk, node_fg_ctx.as_ref(), node_zh_tail.as_ref(), prob_cache.as_deref_mut(),
             ));
         }
     }
@@ -3942,7 +4067,7 @@ fn run_beam_dp(
                 continue;
             }
             expand_dp_position(
-                env, &arena, pos, r_start, r_end, &edges_by_start[pos], reused_len,
+                env, &arena, pos, r_start, r_end, edges_by_start, tail_edges_by_start, reused_len,
                 has_fg, is_2code, fast_preedit,
                 history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
             );
@@ -3970,7 +4095,7 @@ fn run_beam_dp(
                 continue;
             }
             expand_dp_position(
-                env, &arena, pos, r_start, r_end, &edges_by_start[pos], 0,
+                env, &arena, pos, r_start, r_end, edges_by_start, tail_edges_by_start, 0,
                 has_fg, is_2code, fast_preedit,
                 history_last_cjk, active_edges, buckets, free_buckets, prob_cache.as_deref_mut(),
             );
@@ -4025,7 +4150,8 @@ fn run_beam_dp(
             for (edge_idx, tail_edge) in tail_edges.iter().take(usize::from(u16::MAX)).enumerate() {
                 final_bucket.push(extend_node(
                     env, node, pos, node_idx, edge_idx as u16, true,
-                    tail_edge, history_last_cjk, node_fg_ctx.as_ref(), node_zh_tail.as_ref(), prob_cache.as_deref_mut(),
+                    tail_edge, &arena, edges_by_start, tail_edges_by_start,
+                    history_last_cjk, node_fg_ctx.as_ref(), node_zh_tail.as_ref(), prob_cache.as_deref_mut(),
                 ));
             }
         }
@@ -4119,9 +4245,12 @@ fn run_beam_dp(
                         adj_score -= iso_pen(left_zh, *c1, Some(*c2));
                         adj_score -= iso_pen(Some(*c1), *c2, right_zh);
                     }
-                    EdgePayload::ZhPhrase { steps, len, is_personal_entity, .. } => {
+                    EdgePayload::ZhPhrase { steps, len, is_personal_entity, is_draft, is_known_phrase, .. } => {
                         let plen = *len as usize;
-                        let exempt_iso = *is_personal_entity && !has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..plen]);
+                        let exempt_iso = *is_personal_entity
+                            && !*is_draft
+                            && !*is_known_phrase
+                            && !has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..plen]);
                         for k in 0..plen {
                             let ch = steps[k].ch;
                             if !has_fg {
@@ -4214,7 +4343,49 @@ fn run_beam_dp(
                 adj_score += cache_bonus;
             }
         }
-        let user_score: f64 = node.cum_user_score + cache_bonus + entity_iso_exemption;
+        let mut extra_user_score = 0.0_f64;
+        if env.config.enable_user_learning {
+            // 1. P0-2: Standalone top-up (ONLY when `chain_buf.len() == 1` and confirmed personal entity).
+            if chain_buf.len() == 1 {
+                let single_edge = edge_for_node(&chain_buf[0], edges_by_start, tail_edges_by_start);
+                if let EdgePayload::ZhPhrase { steps, len, standalone_topup, is_personal_entity: true, is_draft: false, .. } = &single_edge.payload {
+                    if *standalone_topup > 0.0
+                        && !has_unlocked_nin_step(env.scheme, &single_edge.raw_code, &steps[..(*len as usize)])
+                    {
+                        adj_score += *standalone_topup;
+                        extra_user_score += *standalone_topup;
+                    }
+                }
+            }
+
+            // 2. P0-1 (B1 fix): Standalone terminal multi-char negative feedback (applies full penalty
+            // to standalone known words whose DP penalty was 0.0, and tops up non-known fragments from -1.8 to -3.5).
+            if let Some(tails) = env.reject_tail_max_len {
+                let standalone_neg = eval_terminal_standalone_multichar_reject(
+                    env, tails, chain_buf, edges_by_start, tail_edges_by_start,
+                );
+                if standalone_neg < 0.0 {
+                    adj_score += standalone_neg;
+                    extra_user_score += standalone_neg;
+                }
+            }
+
+            // 3. P0-2: Three-ledger separation — cap cumulative known-word / habit / bigram / draft preference
+            // to `<= 3.0` nats on multi-word sentences (`span_count >= 3 && chain_buf.len() >= 2`), leaving
+            // OOV neutralization, Cache-LM (<= 2.0), and per-OOV-entity budgets untouched, and dual-subtracting
+            // `excess` from BOTH `adj_score` and `user_score` so Stage-2 static channel score is invariant.
+            if node.span_count >= 3 && chain_buf.len() >= 2 && node.cum_user_score > 3.0 {
+                let known_pref = compute_chain_known_habit_pref_sum(
+                    env, chain_buf, &arena, edges_by_start, tail_edges_by_start, history_last_cjk,
+                );
+                if known_pref > 3.0 {
+                    let excess = known_pref - 3.0;
+                    adj_score -= excess;
+                    extra_user_score -= excess;
+                }
+            }
+        }
+        let user_score: f64 = node.cum_user_score + cache_bonus + entity_iso_exemption + extra_user_score;
         scored_finals.push(ScoredFinal { adj_score, eos_pure_lm, user_score, node_idx: idx });
     }
 
@@ -4255,6 +4426,179 @@ fn run_beam_dp(
 
     let dp_snapshot = capture_prefix_snapshot.then_some((arena, dp_ranges));
     (unique_hyps, dp_snapshot)
+}
+
+fn collect_standalone_draft_hyps(
+    env: &DecodeEnv<'_>,
+    total_keys: usize,
+    committed_history: &str,
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
+    mut prob_cache: Option<&mut FivegramProbCache>,
+) -> Vec<BeamHyp> {
+    let Some(start_edges) = edges_by_start.first() else {
+        return Vec::new();
+    };
+    let mut draft_indices: Vec<usize> = Vec::new();
+    for (edge_idx, edge) in start_edges.iter().take(usize::from(u16::MAX)).enumerate() {
+        if edge.raw_end != total_keys {
+            continue;
+        }
+        if let EdgePayload::ZhPhrase { steps, len, is_personal_entity: true, is_draft: true, .. } = &edge.payload {
+            if !has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..(*len as usize)]) {
+                draft_indices.push(edge_idx);
+            }
+        }
+    }
+    if draft_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let (seed_tokens, seed_tail, seed_tail_len) = seed_context_from_history(committed_history);
+    let history_last_cjk = trailing_clause_cjk(committed_history);
+    let mut init_fg = [0u32; 4];
+    let init_fg_len: u8 = if seed_tail_len == 0 {
+        init_fg[0] = BOS_CP;
+        1
+    } else {
+        let st = seed_tail_len as usize;
+        let fg_take = st.min(4);
+        let fg_start = st - fg_take;
+        let off = usize::from(fg_take < 4 && seed_tokens[0] == ContextToken::Bos);
+        if off == 1 {
+            init_fg[0] = BOS_CP;
+        }
+        for i in 0..fg_take {
+            init_fg[off + i] = seed_tail[fg_start + i] as u32;
+        }
+        (fg_take + off) as u8
+    };
+    let root = ArenaNode {
+        score: 0.0,
+        path_hash: PATH_HASH_INIT,
+        tokens_packed: pack_state_k0(seed_tokens),
+        cum_user_score: 0.0,
+        zh_tail: seed_tail,
+        fg_hist: init_fg,
+        prev_node: NO_NODE,
+        edge_pos: NO_EDGE_POS,
+        edge_idx: 0,
+        span_count: 0,
+        zh_tail_len: seed_tail_len,
+        fg_flags: pack_fg_flags(init_fg_len, false, false),
+    };
+    let arena = [root];
+    let has_fg = env.has_fg();
+    let root_fg_ctx = has_fg
+        .then(|| env.lm.resolve_fivegram_ctx(&root.fg_hist[..root.fg_hist_len() as usize]))
+        .flatten();
+    let root_zh_tail = (root.zh_tail_len > 0)
+        .then(|| env.lm.resolve_zh_tail(&root.zh_tail[..root.zh_tail_len as usize]));
+    let mut ctx_bigrams: HashSet<(char, char), BuildHasherDefault<BeamHasher>> = HashSet::default();
+    if !committed_history.is_empty() {
+        populate_context_cache_bigrams(committed_history, &mut ctx_bigrams);
+    }
+
+    let mut out = Vec::with_capacity(draft_indices.len());
+    for edge_idx in draft_indices {
+        let edge = &start_edges[edge_idx];
+        let node = extend_node(
+            env, &arena[0], 0, 0, edge_idx as u16, false, edge,
+            &arena, edges_by_start, tail_edges_by_start,
+            history_last_cjk, root_fg_ctx.as_ref(), root_zh_tail.as_ref(), prob_cache.as_deref_mut(),
+        );
+        let chain = [node];
+        let mut adj_score = node.score;
+        let mut eos_pure_lm = 0.0_f64;
+        let last_zh_ch = state_k0_last_zh_char(node.tokens_packed);
+        if has_fg {
+            let fg_len = node.fg_hist_len();
+            if last_zh_ch.is_some() && fg_len > 0 && (node.span_count >= 2 || !committed_history.is_empty()) {
+                let h_slice = &node.fg_hist[..fg_len as usize];
+                let eos_lp = match prob_cache.as_deref_mut() {
+                    Some(pc) => env.lm.eos_ln_prob_5g_cached(h_slice, pc),
+                    None => env.lm.eos_ln_prob_5g(h_slice),
+                };
+                eos_pure_lm = 0.65 * eos_lp;
+                adj_score += eos_pure_lm;
+            }
+        } else if node.span_count >= 2 {
+            if let Some(last_ch) = last_zh_ch {
+                eos_pure_lm = 0.45 * env.lm.eos_ln_prob_3g(last_ch, env.dict);
+                adj_score += eos_pure_lm;
+            }
+        }
+        if let EdgePayload::ZhPhrase { steps, len, .. } = &edge.payload {
+            let plen = *len as usize;
+            let mut zh_run = Vec::with_capacity(plen);
+            for k in 0..plen {
+                let ch = steps[k].ch;
+                if !has_fg { zh_run.push(ch); }
+                let l = (k > 0).then(|| steps[k - 1].ch);
+                let r = (k + 1 < plen).then(|| steps[k + 1].ch);
+                let iso = if has_fg {
+                    env.lm.char_isolation_penalty_5g(ch, l, r)
+                } else {
+                    env.lm.char_isolation_penalty_3g(l, ch, r, env.dict)
+                };
+                adj_score -= iso;
+            }
+            if !has_fg && zh_run.len() >= 3 {
+                adj_score += 0.65 * env.lm.nbest_partition_adjustment(&zh_run, Some(env.pack_overlay));
+            }
+        }
+        let mut cache_bonus = 0.0_f64;
+        if !ctx_bigrams.is_empty() {
+            if let EdgePayload::ZhPhrase { steps, len, .. } = &edge.payload {
+                let (mut prev_cjk, mut first_hit, mut hits) = (None, None, 0usize);
+                for st in &steps[..(*len as usize)] {
+                    if is_cjk_char(st.ch) {
+                        if let Some(p) = prev_cjk {
+                            let pair = (p, st.ch);
+                            if ctx_bigrams.contains(&pair) {
+                                match first_hit {
+                                    None => { first_hit = Some(pair); hits = 1; }
+                                    Some(prev) if prev != pair => { hits = 2; break; }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        prev_cjk = Some(st.ch);
+                    } else {
+                        prev_cjk = None;
+                    }
+                }
+                if hits > 0 {
+                    cache_bonus = (1.05 * hits as f64).min(2.00);
+                    adj_score += cache_bonus;
+                }
+            }
+        }
+        let mut extra_user = 0.0_f64;
+        if let Some(tails) = env.reject_tail_max_len {
+            let standalone_neg = eval_terminal_standalone_multichar_reject(
+                env, tails, &chain, edges_by_start, tail_edges_by_start,
+            );
+            if standalone_neg < 0.0 {
+                adj_score += standalone_neg;
+                extra_user += standalone_neg;
+            }
+        }
+        let user_score = node.cum_user_score + cache_bonus + extra_user;
+        let (spans, span_meta, pure_lm1_score) = materialize_spans(
+            env, eos_pure_lm, &chain, &arena, edges_by_start, tail_edges_by_start,
+            history_last_cjk, prob_cache.as_deref_mut(), None,
+        );
+        out.push(BeamHyp {
+            score: adj_score,
+            pure_lm1_score,
+            user_score,
+            rendered: edge.surface.as_str().to_string(),
+            spans,
+            span_meta,
+        });
+    }
+    out
 }
 
 fn collect_node_chain(end_node: &ArenaNode, arena: &[ArenaNode], out: &mut Vec<ArenaNode>) {
@@ -4408,15 +4752,314 @@ fn eval_compound2_steps(
     (step1, step2)
 }
 
+#[inline]
+fn query_multichar_reject_penalty_buf(
+    env: &DecodeEnv<'_>,
+    chars: &[char],
+    codes: &[&str],
+) -> f64 {
+    let mut surf_buf = [0u8; 24];
+    let mut slen = 0usize;
+    for &ch in chars {
+        let enc = ch.encode_utf8(&mut surf_buf[slen..]);
+        slen += enc.len();
+    }
+    let surf_str = match std::str::from_utf8(&surf_buf[..slen]) {
+        Ok(s) => s,
+        Err(_) => return 0.0,
+    };
+
+    let mut key_buf = [0u8; 64];
+    let mut klen = 0usize;
+    if env.scheme == InputScheme::MohuZrm {
+        let p = b"mohu_zrm:";
+        key_buf[..p.len()].copy_from_slice(p);
+        klen = p.len();
+    }
+    for &sub in codes {
+        let b = sub.as_bytes();
+        if klen + b.len() > key_buf.len() {
+            return 0.0;
+        }
+        key_buf[klen..klen + b.len()].copy_from_slice(b);
+        klen += b.len();
+    }
+    let key_str = match std::str::from_utf8(&key_buf[..klen]) {
+        Ok(s) => s,
+        Err(_) => return 0.0,
+    };
+    let hl = env.config.habit_half_life_ticks;
+    let mut pen = env.store.paired_rejection_penalty_only_with_half_life_ticks(key_str, surf_str, hl);
+
+    // Also probe canonical 2-code key if any sub-code had >= 3 keys.
+    if pen == 0.0 && codes.iter().any(|c| c.len() > 2) && codes.iter().all(|c| c.len() >= 2) {
+        let mut cklen = if env.scheme == InputScheme::MohuZrm { 9 } else { 0 };
+        let mut ok = true;
+        for &sub in codes {
+            if cklen + 2 > key_buf.len() {
+                ok = false;
+                break;
+            }
+            key_buf[cklen..cklen + 2].copy_from_slice(&sub.as_bytes()[..2]);
+            cklen += 2;
+        }
+        if ok {
+            if let Ok(ckey) = std::str::from_utf8(&key_buf[..cklen]) {
+                pen = env.store.paired_rejection_penalty_only_with_half_life_ticks(ckey, surf_str, hl);
+            }
+        }
+    }
+    pen
+}
+
+/// P0-1 (B1 fix): Tail-char gated DP backtracking for pure-negative multi-char CJK `paired_correction`.
+/// Runs only when `env.reject_tail_max_len` contains `cur_ch`; applies `0.0` in DP to known dictionary
+/// phrases (`is_partitionable_known_phrase`) and clamps non-known fragments to `[-1.8, 0.0]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_dp_multichar_reject_penalty(
+    env: &DecodeEnv<'_>,
+    cur_ch: char,
+    cur_code: &str,
+    inline_prev: &[(char, &str)],
+    prev_node_idx: u32,
+    arena: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
+) -> f64 {
+    let Some(tails) = env.reject_tail_max_len else {
+        return 0.0;
+    };
+    let Some(&max_len_u8) = tails.get(&cur_ch) else {
+        return 0.0;
+    };
+    let max_len = (max_len_u8 as usize).clamp(2, 6);
+
+    // Collect up to `max_len` (char, sub_code) entries in reverse order (index 0 = current char).
+    let mut rev_chars = ['\0'; 6];
+    let mut rev_codes = [""; 6];
+    rev_chars[0] = cur_ch;
+    rev_codes[0] = cur_code;
+    let mut collected = 1usize;
+
+    for &(ch, code) in inline_prev.iter().rev() {
+        if collected >= max_len {
+            break;
+        }
+        rev_chars[collected] = ch;
+        rev_codes[collected] = code;
+        collected += 1;
+    }
+
+    let mut walk_idx = prev_node_idx;
+    while collected < max_len && walk_idx != NO_NODE {
+        let node = &arena[walk_idx as usize];
+        if node.edge_pos == NO_EDGE_POS {
+            break;
+        }
+        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        match &edge.payload {
+            EdgePayload::Zh { ch, .. } => {
+                rev_chars[collected] = *ch;
+                rev_codes[collected] = edge.raw_code.as_str();
+                collected += 1;
+            }
+            EdgePayload::ZhCompound2 { c1, c2, .. } => {
+                rev_chars[collected] = *c2;
+                rev_codes[collected] = &edge.raw_code[2..4];
+                collected += 1;
+                if collected < max_len {
+                    rev_chars[collected] = *c1;
+                    rev_codes[collected] = &edge.raw_code[0..2];
+                    collected += 1;
+                }
+            }
+            EdgePayload::ZhPhrase { steps, len, .. } => {
+                for st in steps[..(*len as usize)].iter().rev() {
+                    if collected >= max_len {
+                        break;
+                    }
+                    rev_chars[collected] = st.ch;
+                    rev_codes[collected] = &edge.raw_code[st.code_start as usize..st.code_end as usize];
+                    collected += 1;
+                }
+            }
+            _ => break,
+        }
+        walk_idx = node.prev_node;
+    }
+
+    if collected < 2 {
+        return 0.0;
+    }
+
+    let mut fwd_chars = ['\0'; 6];
+    let mut fwd_codes = [""; 6];
+    let mut best_pen = 0.0_f64;
+    for len in 2..=collected {
+        for i in 0..len {
+            fwd_chars[i] = rev_chars[len - 1 - i];
+            fwd_codes[i] = rev_codes[len - 1 - i];
+        }
+        // Known dictionary phrases get 0.0 DP penalty (applied only at standalone terminal!).
+        if env.lm.is_partitionable_known_phrase(&fwd_chars[..len], Some(env.pack_overlay)) {
+            continue;
+        }
+        let raw_pen = query_multichar_reject_penalty_buf(env, &fwd_chars[..len], &fwd_codes[..len]);
+        if raw_pen < 0.0 {
+            let dp_pen = (env.config.user_learning_scale * raw_pen).clamp(-1.8, 0.0);
+            best_pen = best_pen.min(dp_pen);
+        }
+    }
+    best_pen
+}
+
+fn eval_terminal_standalone_multichar_reject(
+    env: &DecodeEnv<'_>,
+    tails: &HashMap<char, u8>,
+    chain: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
+) -> f64 {
+    let mut chars = ['\0'; 6];
+    let mut codes = [""; 6];
+    let mut n = 0usize;
+    for node in chain {
+        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        match &edge.payload {
+            EdgePayload::Zh { ch, .. } => {
+                if n >= 6 { return 0.0; }
+                chars[n] = *ch;
+                codes[n] = edge.raw_code.as_str();
+                n += 1;
+            }
+            EdgePayload::ZhCompound2 { c1, c2, .. } => {
+                if n + 2 > 6 { return 0.0; }
+                chars[n] = *c1;
+                codes[n] = &edge.raw_code[0..2];
+                chars[n + 1] = *c2;
+                codes[n + 1] = &edge.raw_code[2..4];
+                n += 2;
+            }
+            EdgePayload::ZhPhrase { steps, len, .. } => {
+                let plen = *len as usize;
+                if n + plen > 6 { return 0.0; }
+                for st in &steps[..plen] {
+                    chars[n] = st.ch;
+                    codes[n] = &edge.raw_code[st.code_start as usize..st.code_end as usize];
+                    n += 1;
+                }
+            }
+            _ => return 0.0,
+        }
+    }
+    if n < 2 {
+        return 0.0;
+    }
+    let Some(&max_len) = tails.get(&chars[n - 1]) else {
+        return 0.0;
+    };
+    if (max_len as usize) < n {
+        return 0.0;
+    }
+    let raw_pen = query_multichar_reject_penalty_buf(env, &chars[..n], &codes[..n]);
+    if raw_pen >= 0.0 {
+        return 0.0;
+    }
+    let full_pen = (env.config.user_learning_scale * raw_pen).clamp(-3.5, 0.0);
+    if env.lm.is_partitionable_known_phrase(&chars[..n], Some(env.pack_overlay)) {
+        full_pen
+    } else {
+        let already_applied = (env.config.user_learning_scale * raw_pen).clamp(-1.8, 0.0);
+        (full_pen - already_applied).min(0.0)
+    }
+}
+
+fn compute_chain_known_habit_pref_sum(
+    env: &DecodeEnv<'_>,
+    chain: &[ArenaNode],
+    arena: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
+    history_last_cjk: Option<char>,
+) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut c1_buf = [0u8; 4];
+    let mut c2_buf = [0u8; 4];
+    for node in chain {
+        let edge = edge_for_node(node, edges_by_start, tail_edges_by_start);
+        let prev_hyp = &arena[node.prev_node as usize];
+        let prev_tokens = unpack_state_k0(prev_hyp.tokens_packed);
+        let prev_cjk = resolve_prev_cjk(prev_tokens[1], node.edge_pos as usize, history_last_cjk);
+        match &edge.payload {
+            EdgePayload::Zh { ch, .. } => {
+                let raw = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface)
+                    + env.bigram_habit_delta(prev_cjk, *ch);
+                let u = clamp_jx_user(env.scheme, *ch, &edge.raw_code, raw);
+                if u > 0.0 { sum += u; }
+            }
+            EdgePayload::ZhCompound2 { c1, c2, .. } => {
+                let s1 = c1.encode_utf8(&mut c1_buf);
+                let s2 = c2.encode_utf8(&mut c2_buf);
+                let u1 = clamp_jx_user(env.scheme, *c1, &edge.raw_code[0..2], env.habit_delta(prev_cjk, &edge.raw_code[0..2], s1) + env.bigram_habit_delta(prev_cjk, *c1));
+                let u2 = clamp_jx_user(env.scheme, *c2, &edge.raw_code[2..4], env.habit_delta(Some(*c1), &edge.raw_code[2..4], s2) + env.bigram_habit_delta(Some(*c1), *c2));
+                if u1 > 0.0 { sum += u1; }
+                if u2 > 0.0 { sum += u2; }
+            }
+            EdgePayload::ZhPhrase { steps, len, entity_user_boost, is_personal_entity, is_draft, is_known_phrase, .. } => {
+                let plen = *len as usize;
+                let has_unlocked_nin = has_unlocked_nin_step(env.scheme, &edge.raw_code, &steps[..plen]);
+                if !has_unlocked_nin {
+                    if *is_personal_entity && (*is_draft || *is_known_phrase) && *entity_user_boost > 0.0 {
+                        sum += *entity_user_boost;
+                    }
+                    let mut cur_prev = prev_cjk;
+                    for (idx, st) in steps[..plen].iter().enumerate() {
+                        if !(*is_personal_entity && idx > 0) {
+                            let s = st.ch.encode_utf8(&mut c1_buf);
+                            let sub_code = &edge.raw_code[st.code_start as usize..st.code_end as usize];
+                            let u = clamp_jx_user(env.scheme, st.ch, sub_code, env.habit_delta(cur_prev, sub_code, s) + env.bigram_habit_delta(cur_prev, st.ch));
+                            if u > 0.0 { sum += u; }
+                        }
+                        cur_prev = Some(st.ch);
+                    }
+                }
+            }
+            EdgePayload::En { .. } => {
+                let u = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface);
+                if u > 0.0 { sum += u; }
+            }
+            EdgePayload::Phrase { .. } => {
+                let mut u = env.habit_delta(prev_cjk, &edge.raw_code, &edge.surface);
+                if edge.surface.chars().count() == 1 {
+                    if let Some(c) = edge.surface.chars().next().filter(|&c| is_cjk_char(c)) {
+                        u += env.bigram_habit_delta(prev_cjk, c);
+                    }
+                }
+                if u > 0.0 { sum += u; }
+            }
+            EdgePayload::Tail { .. } => {}
+        }
+    }
+    sum
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_phrase_steps(
     env: &DecodeEnv<'_>,
     raw_code: &str,
     steps: &[ZhPhraseStep],
     entity_user_boost: f64,
+    standalone_topup: f64,
     is_personal_entity: bool,
+    is_draft: bool,
+    is_known_phrase: bool,
     prev_hyp: &ArenaNode,
+    prev_node_idx: u32,
     pos: usize,
+    arena: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
     history_last_cjk: Option<char>,
     fg_ctx: Option<&ResolvedFgCtx>,
     zh_tail_resolved: Option<&ResolvedZhTail>,
@@ -4432,26 +5075,46 @@ fn eval_phrase_steps(
     let mut cur_prev_cjk = resolve_prev_cjk(cur_tokens[1], pos, history_last_cjk);
     let has_unlocked_nin = has_unlocked_nin_step(env.scheme, raw_code, steps);
     let mut nin_user_budget = if has_unlocked_nin { 0.0 } else { f64::INFINITY };
+    let allow_oov_rescue = is_personal_entity && !is_draft && !is_known_phrase;
+    let full_entity_strength = ((entity_user_boost + standalone_topup) / 1.80).clamp(0.0, 1.0);
+    let mut inline_prev = [('\0', ""); 6];
 
     for (idx, step) in steps.iter().enumerate() {
         let mut s_buf = [0u8; 4];
         let s = step.ch.encode_utf8(&mut s_buf);
         let sub_code = &raw_code[step.code_start as usize..step.code_end as usize];
-        let ev = eval_zh_step(
+        let mut ev = eval_zh_step(
             env, step.ch, sub_code, s, step.tier_delta, step.rank_penalty,
             cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len, cur_prev_cjk,
             if idx == 0 { fg_ctx } else { None },
             if idx == 0 { zh_tail_resolved } else { None },
             prob_cache.as_deref_mut(),
         );
-        let oov_exemption = if is_personal_entity && env.has_fg() && ev.matched_word_w == 0.0 && env.lm.is_oov_or_ext_5g(step.ch) {
+        // P0-1 (B2 read-side defense): personal entity internal steps (`idx > 0`) do not stack
+        // single-char `ctx_habits` or `user_bigrams` on top of entity boost.
+        if is_personal_entity && idx > 0 && env.has_user_signals {
+            let live_only = env.extras.span_bonus(s) + env.extras.zh_tail_entity_bonus(&cur_tail, cur_tail_len, step.ch);
+            let clamped_live = clamp_jx_user(env.scheme, step.ch, sub_code, live_only);
+            ev.total_span_score += clamped_live - ev.user_delta;
+            ev.user_delta = clamped_live;
+        }
+        // P0-1 (B1 fix): apply tail-gated multi-char negative feedback identically on `ZhPhrase` paths.
+        let neg_pen = eval_dp_multichar_reject_penalty(
+            env, step.ch, sub_code, &inline_prev[..idx], prev_node_idx, arena, edges_by_start, tail_edges_by_start,
+        );
+        if neg_pen < 0.0 {
+            ev.user_delta += neg_pen;
+            ev.total_span_score += neg_pen;
+        }
+        inline_prev[idx] = (step.ch, sub_code);
+
+        let oov_exemption = if allow_oov_rescue && env.has_fg() && ev.matched_word_w == 0.0 && env.lm.is_oov_or_ext_5g(step.ch) {
             4.5
         } else {
             0.0
         };
-        let internal_oov_rescue = if is_personal_entity && idx > 0 && ev.matched_order <= 1 && entity_user_boost > 0.0 {
-            let strength = (entity_user_boost / 1.80).clamp(0.0, 1.0);
-            (-2.0 - (ev.lm_score + oov_exemption)).clamp(0.0, 5.5) * strength
+        let internal_oov_rescue = if allow_oov_rescue && idx > 0 && ev.matched_order <= 1 && full_entity_strength > 0.0 {
+            (-2.0 - (ev.lm_score + oov_exemption)).clamp(0.0, 5.5) * full_entity_strength
         } else {
             0.0
         };
@@ -4487,6 +5150,9 @@ fn extend_node(
     edge_idx: u16,
     is_tail: bool,
     edge: &CandidateEdge,
+    arena: &[ArenaNode],
+    edges_by_start: &[Vec<CandidateEdge>],
+    tail_edges_by_start: &[Vec<CandidateEdge>],
     history_last_cjk: Option<char>,
     fg_ctx: Option<&ResolvedFgCtx>,
     zh_tail_resolved: Option<&ResolvedZhTail>,
@@ -4506,11 +5172,14 @@ fn extend_node(
                 prev_tokens, &hyp.zh_tail, hyp.zh_tail_len, &hyp.fg_hist, prev_fg_len, prev_cjk,
                 fg_ctx, zh_tail_resolved, prob_cache,
             );
+            let neg_pen = eval_dp_multichar_reject_penalty(
+                env, *ch, &edge.raw_code, &[], prev_node, arena, edges_by_start, tail_edges_by_start,
+            );
             ArenaNode {
-                score: hyp.score + step.total_span_score,
+                score: hyp.score + step.total_span_score + neg_pen,
                 path_hash: hash_span_step_char(hyp.path_hash, *ch, edge.kind),
                 tokens_packed: pack_state_k0(step.next_tokens),
-                cum_user_score: hyp.cum_user_score + step.user_delta,
+                cum_user_score: hyp.cum_user_score + step.user_delta + neg_pen,
                 zh_tail: step.next_tail,
                 fg_hist: step.next_fg,
                 prev_node,
@@ -4526,12 +5195,18 @@ fn extend_node(
                 env, &edge.raw_code, *c1, *tier_delta1, *rank_pen1, *c2, *tier_delta2, *rank_pen2,
                 hyp, pos, history_last_cjk, fg_ctx, zh_tail_resolved, prob_cache,
             );
+            let neg1 = eval_dp_multichar_reject_penalty(
+                env, *c1, &edge.raw_code[0..2], &[], prev_node, arena, edges_by_start, tail_edges_by_start,
+            );
+            let neg2 = eval_dp_multichar_reject_penalty(
+                env, *c2, &edge.raw_code[2..4], &[(*c1, &edge.raw_code[0..2])], prev_node, arena, edges_by_start, tail_edges_by_start,
+            );
             let next_hash = hash_span_step_char(hash_span_step_char(hyp.path_hash, *c1, *kind1), *c2, *kind2);
             ArenaNode {
-                score: (hyp.score + step1.total_span_score) + step2.total_span_score,
+                score: (hyp.score + step1.total_span_score + neg1) + (step2.total_span_score + neg2),
                 path_hash: next_hash,
                 tokens_packed: pack_state_k0(step2.next_tokens),
-                cum_user_score: hyp.cum_user_score + (step1.user_delta + step2.user_delta),
+                cum_user_score: hyp.cum_user_score + (step1.user_delta + neg1 + step2.user_delta + neg2),
                 zh_tail: step2.next_tail,
                 fg_hist: step2.next_fg,
                 prev_node,
@@ -4542,14 +5217,16 @@ fn extend_node(
                 fg_flags: pack_fg_flags(step2.next_fg_len, is_tail, false),
             }
         }
-        EdgePayload::ZhPhrase { steps, len, entity_user_boost, is_personal_entity } => {
+        EdgePayload::ZhPhrase { steps, len, entity_user_boost, standalone_topup, is_personal_entity, is_draft, is_known_phrase } => {
             let plen = *len as usize;
             let mut cur_hash = hyp.path_hash;
             let mut cur_score = hyp.score;
             let mut sum_user = 0.0_f64;
             let (cur_tokens, cur_tail, cur_tail_len, cur_fg, cur_fg_len) = eval_phrase_steps(
-                env, &edge.raw_code, &steps[..plen], *entity_user_boost, *is_personal_entity,
-                hyp, pos, history_last_cjk, fg_ctx, zh_tail_resolved, prob_cache,
+                env, &edge.raw_code, &steps[..plen], *entity_user_boost, *standalone_topup,
+                *is_personal_entity, *is_draft, *is_known_phrase,
+                hyp, prev_node, pos, arena, edges_by_start, tail_edges_by_start,
+                history_last_cjk, fg_ctx, zh_tail_resolved, prob_cache,
                 |step, _, _, _, step_user, step_total| {
                     cur_hash = hash_span_step_char(cur_hash, step.ch, step.kind);
                     cur_score += step_total;
@@ -4707,6 +5384,9 @@ fn materialize_spans(
                     &prev_hyp.fg_hist, prev_hyp.fg_hist_len(), prev_cjk,
                     prev_fg_ctx.as_ref(), None, prob_cache.as_deref_mut(),
                 );
+                let neg_pen = eval_dp_multichar_reject_penalty(
+                    env, *ch, &edge.raw_code, &[], node.prev_node, arena, edges_by_start, tail_edges_by_start,
+                );
                 pure_lm1_sum += step.pure_lm;
                 spans.push(SpanDebug {
                     raw_code: edge.raw_code.as_str().to_string(),
@@ -4717,9 +5397,9 @@ fn materialize_spans(
                     tier_delta: *tier_delta,
                     rank_penalty: *rank_penalty,
                     cs_delta: step.cs_delta,
-                    user_delta: step.user_delta,
+                    user_delta: step.user_delta + neg_pen,
                     annotation: edge.annotation.clone(),
-                    total_span_score: step.total_span_score,
+                    total_span_score: step.total_span_score + neg_pen,
                 });
                 metas.push(SpanMeta {
                     raw_start: edge.raw_start,
@@ -4736,10 +5416,16 @@ fn materialize_spans(
                     env, &edge.raw_code, *c1, *tier_delta1, *rank_pen1, *c2, *tier_delta2, *rank_pen2,
                     prev_hyp, node.edge_pos as usize, history_last_cjk, prev_fg_ctx.as_ref(), None, prob_cache.as_deref_mut(),
                 );
+                let neg1 = eval_dp_multichar_reject_penalty(
+                    env, *c1, &edge.raw_code[0..2], &[], node.prev_node, arena, edges_by_start, tail_edges_by_start,
+                );
+                let neg2 = eval_dp_multichar_reject_penalty(
+                    env, *c2, &edge.raw_code[2..4], &[(*c1, &edge.raw_code[0..2])], node.prev_node, arena, edges_by_start, tail_edges_by_start,
+                );
                 pure_lm1_sum += step1.pure_lm + step2.pure_lm;
-                for (rs, re, code, ch, kind, rank, td, rp, st) in [
-                    (edge.raw_start, edge.raw_start + 2, &edge.raw_code[0..2], *c1, *kind1, *rank1, *tier_delta1, *rank_pen1, &step1),
-                    (edge.raw_start + 2, edge.raw_end, &edge.raw_code[2..4], *c2, *kind2, *rank2, *tier_delta2, *rank_pen2, &step2),
+                for (rs, re, code, ch, kind, rank, td, rp, st, neg_p) in [
+                    (edge.raw_start, edge.raw_start + 2, &edge.raw_code[0..2], *c1, *kind1, *rank1, *tier_delta1, *rank_pen1, &step1, neg1),
+                    (edge.raw_start + 2, edge.raw_end, &edge.raw_code[2..4], *c2, *kind2, *rank2, *tier_delta2, *rank_pen2, &step2, neg2),
                 ] {
                     let is_explicit_short = kind != SpanKind::Stem2
                         && td >= 0.0
@@ -4755,9 +5441,9 @@ fn materialize_spans(
                         tier_delta: td,
                         rank_penalty: rp,
                         cs_delta: st.cs_delta,
-                        user_delta: st.user_delta,
+                        user_delta: st.user_delta + neg_p,
                         annotation: None,
-                        total_span_score: st.total_span_score,
+                        total_span_score: st.total_span_score + neg_p,
                     });
                     metas.push(SpanMeta {
                         raw_start: rs,
@@ -4769,12 +5455,14 @@ fn materialize_spans(
                     });
                 }
             }
-            EdgePayload::ZhPhrase { steps, len, entity_user_boost, is_personal_entity } => {
+            EdgePayload::ZhPhrase { steps, len, entity_user_boost, standalone_topup, is_personal_entity, is_draft, is_known_phrase } => {
                 let prev_fg_ctx = resolve_mat_fg(node.prev_node, prev_hyp);
                 let mut sum_pure_lm = 0.0_f64;
                 eval_phrase_steps(
-                    env, &edge.raw_code, &steps[..(*len as usize)], *entity_user_boost, *is_personal_entity,
-                    prev_hyp, node.edge_pos as usize, history_last_cjk, prev_fg_ctx.as_ref(), None, prob_cache.as_deref_mut(),
+                    env, &edge.raw_code, &steps[..(*len as usize)], *entity_user_boost, *standalone_topup,
+                    *is_personal_entity, *is_draft, *is_known_phrase,
+                    prev_hyp, node.prev_node, node.edge_pos as usize, arena, edges_by_start, tail_edges_by_start,
+                    history_last_cjk, prev_fg_ctx.as_ref(), None, prob_cache.as_deref_mut(),
                     |step, sub_code, s, ev, step_user, step_total| {
                         sum_pure_lm += ev.pure_lm;
                         spans.push(SpanDebug {
@@ -5581,9 +6269,15 @@ pub(crate) fn diagnose_waterfall_segments(
     let mohu_mixed_fallback = is_mohu_zrm && used_two_code_pass;
 
     let has_custom_phrases = !store.list_custom_phrases().is_empty();
+    let reject_tails = if config.enable_user_learning && store.has_multichar_rejects() {
+        store.snapshot_multichar_reject_tails()
+    } else {
+        HashMap::new()
+    };
     let env = DecodeEnv {
         config, dict, lexicon, lm, store, pack_overlay,
-        extras: &extras, scheme: active_scheme, has_custom_phrases, has_user_signals: config.enable_user_learning, two_code_pass: used_two_code_pass,
+        extras: &extras, reject_tail_max_len: (!reject_tails.is_empty()).then_some(&reject_tails),
+        scheme: active_scheme, has_custom_phrases, has_user_signals: config.enable_user_learning, two_code_pass: used_two_code_pass,
     };
 
     let mut dict_buf = Vec::new();
@@ -5801,6 +6495,7 @@ mod tests {
             DecodeEnv {
                 config: &self.config, dict: &self.dict, lexicon: &self.lexicon, lm: &self.lm,
                 store: &self.store, pack_overlay: overlay, extras,
+                reject_tail_max_len: None,
                 scheme: self.dict.scheme(),
                 has_custom_phrases: !self.store.list_custom_phrases().is_empty(),
                 has_user_signals: self.config.enable_user_learning || extras.live_entities.is_some_and(|m| !m.is_empty()),
@@ -6940,7 +7635,8 @@ mod tests {
             let env = DecodeEnv {
                 config: &fx.config, dict: &fx.dict, lexicon: &fx.lexicon, lm: &fx.lm,
                 store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
-                extras: &ExtraScoringContext::default(), scheme: InputScheme::Tiger, two_code_pass: true, has_custom_phrases: false, has_user_signals: false,
+                extras: &ExtraScoringContext::default(), reject_tail_max_len: None,
+                scheme: InputScheme::Tiger, two_code_pass: true, has_custom_phrases: false, has_user_signals: false,
             };
             let prev_node = ArenaNode {
                 score: -10.0, path_hash: 0x1234,
@@ -7575,6 +8271,7 @@ mod tests {
             store: &store,
             pack_overlay: PackOverlay::empty_ref(),
             extras: &ExtraScoringContext { compound2_override: Some(&comp2), ..Default::default() },
+            reject_tail_max_len: None,
             scheme: InputScheme::MohuZrm,
             has_user_signals: true,
             has_custom_phrases: false,
@@ -7644,6 +8341,7 @@ mod tests {
             store: &store,
             pack_overlay: &pack_overlay,
             extras: &ExtraScoringContext::default(),
+            reject_tail_max_len: None,
             scheme: InputScheme::MohuZrm,
             has_user_signals: false,
             has_custom_phrases: false,

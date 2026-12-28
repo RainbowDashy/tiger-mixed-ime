@@ -6,6 +6,7 @@ mod dict;
 pub mod fast_phrases;
 pub mod filter;
 pub mod fivegram;
+pub mod learning;
 mod lexicon;
 mod lm;
 pub mod neural;
@@ -19,6 +20,11 @@ pub use decoder::{CandidateGateMeta, DecodeStepTelemetry, WaterfallCaseDiag, Wat
 use dict::TigerDict;
 pub use fast_phrases::{FastPhraseEntry, FastPhraseTable};
 use fivegram::FivegramLm;
+pub use learning::{
+    encode_regime_tag, engine_regime_tag, AmendCorrection, LearningWriteGate,
+    SchemeLearningAdapter, REGIME_FIVEGRAM, REGIME_NEURAL, REGIME_NEURAL_TIER_MASK,
+    REGIME_NEURAL_TIER_SHIFT, REGIME_TWO_CODE,
+};
 use lexicon::EnglishLexicon;
 use lm::{Compound2Map, ZhLm};
 pub use neural::NeuralCancelToken;
@@ -489,6 +495,32 @@ impl Engine {
         self.packs.register_pack_from_tsv(manifest_json, en_tsv, zh_tsv, &self.dict)
     }
     pub fn flush_user_store(&self) { self.store.flush(); }
+    pub fn user_store(&self) -> &UserStore { &self.store }
+    /// Flush the current `UserStore` and reopen from `user_dir` (or a fresh in-memory store if `None`),
+    /// bumping `engine_revision` so all session decode caches invalidate cleanly without reloading LMs.
+    pub fn reopen_user_store(&mut self, user_dir: Option<&Path>) -> Result<(), String> {
+        self.store.flush();
+        let store = match user_dir {
+            Some(dir) => {
+                let _ = fs::create_dir_all(dir);
+                UserStore::open(&dir.join("user_habits.db"))?
+            }
+            None => UserStore::open_in_memory()?,
+        };
+        self.store = Arc::new(store);
+        self.engine_revision = NEXT_ENGINE_REV.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Returns `true` if `text` is a static dictionary / pack known phrase (partitionable in `zh_lm`).
+    pub fn is_known_phrase(&self, text: &str, enabled_packs: &[String], scheme: InputScheme) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() < 2 {
+            return false;
+        }
+        let dict = self.dict_for_scheme(scheme);
+        let (overlay, _) = self.packs.resolve_overlay(enabled_packs, dict);
+        self.lm.is_partitionable_known_phrase(&chars, Some(&overlay))
+    }
     pub fn forget_user_habit(&self, query: &str) -> Result<usize, String> { self.store.forget_habit(query) }
     pub fn forget_user_habit_for_scheme(&self, query: &str, scheme: Option<InputScheme>) -> Result<usize, String> {
         self.store.forget_habit_for_scheme(query, scheme)
@@ -1398,11 +1430,16 @@ mod tests {
         let s_triple = reset_and_type(&mut session, &engine, "wfjrwf");
         let triple_idx = s_triple.candidates.iter().position(|c| c.text == "写仅泻").unwrap() + 1;
         assert_eq!(session.handle_key(&engine, KeyAction::SelectCandidate { index: triple_idx }).committed_history, "写仅泻");
-        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0 && engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20) > 0.0);
+        // P0-1 (B2 fix): multi-char diverging slice `jrwf -> 仅泻` records `personal_entities` +
+        // left-boundary `写+jr->仅`, while NOT triple-stacking internal `仅+wf->泻`.
+        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0);
+        assert_eq!(engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20), 0.0);
+        assert!(!engine.store.lookup_personal_entities_with_half_life_ticks("jrwf", 20).is_empty());
 
         session.handle_key(&engine, KeyAction::Backspace);
         assert_eq!(session.snapshot(&engine).committed_history, "写仅");
-        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('仅'), "wf", "泻", 20) == 0.0 && engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0);
+        assert!(engine.store.lookup_personal_entities_with_half_life_ticks("jrwf", 20).is_empty());
+        assert!(engine.store.query_span_delta_with_half_life_ticks(Some('写'), "jr", "仅", 20) > 0.0);
 
         engine.clear_user_habits(false, false).unwrap();
         let c_mix = reset_and_type(&mut session, &engine, "wfjgrustjpmn ");
@@ -1645,13 +1682,17 @@ W\t物语\t2.0
         assert!(engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
         assert_eq!(engine.user_store_summary().personal_entity_count, 0);
 
-        // Fresh session (empty committed_history, so no Cache-LM): 2222 `mztcqnsw` now ranks `奇蛋物语` #1!
+        // Fresh session (empty committed_history, so no Cache-LM): P0-3 (B3 fix) keeps strong known
+        // phrase `丹霞物语` at #1 on a 1-hit unconfirmed draft while surfacing `奇蛋物语` in Top-5.
         let mut s2 = Session::new(DecodeConfig::default());
         let pre2 = type_str(&mut s2, &engine, "mztcqnsw");
-        assert_eq!(pre2.candidates[0].text, "奇蛋物语", "draft phrase should lift 奇蛋物语 to #1 on 2222");
+        assert_eq!(pre2.candidates[0].text, "丹霞物语", "1-hit draft must not hijack strong known word #1");
+        let draft_idx = pre2.candidates.iter().take(5).position(|c| c.text == "奇蛋物语")
+            .expect("1-hit draft 奇蛋物语 should surface in Top-5 on 2222");
+        assert!(draft_idx >= 1);
 
-        // Commit #2 via 2222 promotes draft -> permanent personal_entities.
-        assert_eq!(s2.handle_key(&engine, KeyAction::Space).committed.as_deref(), Some("奇蛋物语"));
+        // Commit #2 selecting 奇蛋物语 promotes draft -> permanent personal_entities.
+        assert_eq!(s2.handle_key(&engine, KeyAction::SelectCandidate { index: draft_idx + 1 }).committed.as_deref(), Some("奇蛋物语"));
         assert!(!engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
         assert_eq!(engine.user_store_summary().personal_entity_count, 1);
 
@@ -1719,14 +1760,17 @@ W\t物语\t2.0
         gs3.handle_key(&g_eng, KeyAction::Space);
         assert!(!g_eng.store.has_any_draft_phrases(), "jx:您 entity must never stage a draft");
 
-        // Mid-sentence promotion + partial Backspace rollback: stage `奇蛋物语`, promote via `丹奇蛋物语了`,
-        // then backspace 2 chars (`了`, `语`) to revert promotion back to active draft.
+        // Mid-sentence promotion + partial Backspace rollback: stage `奇蛋物语`, verify 1-hit draft
+        // does NOT hijack mid-sentence `丹丹霞物语了`, confirm mid-sentence via `mzmzktccqnswrl`
+        // (`丹奇蛋物语了`), then backspace 2 chars (`了`, `语`) to revert promotion back to active draft.
         let mut gs4 = Session::new(DecodeConfig::default());
         type_str(&mut gs4, &g_eng, "mzktccqnsw");
         gs4.handle_key(&g_eng, KeyAction::Space);
         assert!(g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        let mut gs_no_hijack = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut gs_no_hijack, &g_eng, "mzmztcqnswrl").candidates[0].text, "丹丹霞物语了");
         let mut gs5 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut gs5, &g_eng, "mzmztcqnswrl").candidates[0].text, "丹奇蛋物语了");
+        assert_eq!(type_str(&mut gs5, &g_eng, "mzmzktccqnswrl").candidates[0].text, "丹奇蛋物语了");
         gs5.handle_key(&g_eng, KeyAction::Space);
         assert_eq!(g_eng.user_store_summary().personal_entity_count, 1);
         assert!(!g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
@@ -1757,9 +1801,17 @@ U\t蛋\t-7.5\t-0.3
         assert_eq!(type_str(&mut cs1, &c_eng, "aakbb").candidates[0].text, "僻蛋");
         cs1.handle_key(&c_eng, KeyAction::Space);
         assert!(c_eng.store.has_active_draft_phrase("aabb", "僻蛋"));
-        // Fresh session typing `aabb` exercises `entity_triggers_two_code`!
+        // Fresh session typing `aabb` exercises `entity_triggers_two_code`: 1-hit draft surfaces in Top-5
+        // without hijacking `#1 单`; selecting it promotes to permanent `personal_entities` and wins `#1` next.
         let mut cs2 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut cs2, &c_eng, "aabb").candidates[0].text, "僻蛋", "draft 2-char entity should trigger two_code_pass over 4-key single char");
+        let cpre2 = type_str(&mut cs2, &c_eng, "aabb");
+        assert_eq!(cpre2.candidates[0].text, "单", "1-hit draft must not hijack 4-key single char #1");
+        let c_draft_idx = cpre2.candidates.iter().take(5).position(|c| c.text == "僻蛋")
+            .expect("draft 2-char entity should trigger two_code_pass and surface in Top-5");
+        assert_eq!(cs2.handle_key(&c_eng, KeyAction::SelectCandidate { index: c_draft_idx + 1 }).committed.as_deref(), Some("僻蛋"));
+        assert_eq!(c_eng.user_store_summary().personal_entity_count, 1);
+        let mut cs3 = Session::new(DecodeConfig::default());
+        assert_eq!(type_str(&mut cs3, &c_eng, "aabb").candidates[0].text, "僻蛋", "confirmed entity should trigger two_code_pass and win #1 over 4-key single char");
 
         // 2. Real workspace dictionary/LM verification for `奇蛋物语` (isolated in-memory UserStore),
         // including traditional output mode and 3/4-code disambiguation.
@@ -1775,13 +1827,19 @@ U\t蛋\t-7.5\t-0.3
             rs1.handle_key(&real_eng, KeyAction::Space);
             assert!(real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
 
-            // Cross-session 2222 recall -> `#1 奇蛋物语` (also verified under traditional_output)!
+            // Cross-session 2222 recall (traditional_output): 1-hit draft surfaces in Top-5 without hijacking `#1 丹霞物語`.
             let mut rs2 = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
             let rpre2 = type_str(&mut rs2, &real_eng, "mztcqnsw");
-            assert_eq!(rpre2.candidates[0].text, "奇蛋物語", "real engine should rank 奇蛋物語 #1 on 2222 after 3322 commit");
-            rs2.handle_key(&real_eng, KeyAction::Space);
+            assert_eq!(rpre2.candidates[0].text, "丹霞物語", "1-hit draft must not hijack known phrase 丹霞物語 #1");
+            let r_draft_idx = rpre2.candidates.iter().take(5).position(|c| c.text == "奇蛋物語")
+                .expect("real engine should surface 1-hit draft 奇蛋物語 in Top-5 on 2222");
+            assert_eq!(rs2.handle_key(&real_eng, KeyAction::SelectCandidate { index: r_draft_idx + 1 }).committed.as_deref(), Some("奇蛋物語"));
             assert_eq!(real_eng.user_store_summary().personal_entity_count, 1);
             assert!(!real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+            // Next session ranks confirmed permanent entity `#1 奇蛋物語` on 2222!
+            let mut rs3 = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
+            assert_eq!(type_str(&mut rs3, &real_eng, "mztcqnsw").candidates[0].text, "奇蛋物語", "confirmed entity should rank #1 on 2222");
         }
     }
 
@@ -2649,21 +2707,21 @@ U\t蛋\t-7.5\t-0.3
             );
         }
 
-        // Seed Tiger + MohuZrm personal entities (2-char divergence `乙丁`) AND contextual habits
-        // (1-char divergence `甲丁`), plus scheme-scoped phrases and global `/` / `;` macros.
+        // Seed Tiger + MohuZrm contextual habits (1-char divergence `甲丁` over `甲丙`) AND
+        // personal entities (2-char divergence `乙丙` over `甲丁`), plus scheme-scoped phrases and `/` / `;` macros.
         for scheme in [InputScheme::Tiger, InputScheme::MohuZrm] {
             let mut s1 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
             let pre1 = type_str(&mut s1, &engine, "aabb");
             assert_eq!(pre1.candidates[0].text, "甲丙");
-            let idx_pe = pre1.candidates.iter().position(|c| c.text == "乙丁").unwrap();
-            assert!(idx_pe > 0);
-            s1.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pe + 1 });
+            let idx_hab = pre1.candidates.iter().position(|c| c.text == "甲丁").unwrap();
+            assert!(idx_hab > 0);
+            s1.handle_key(&engine, KeyAction::SelectCandidate { index: idx_hab + 1 });
 
             let mut s2 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
             let pre2 = type_str(&mut s2, &engine, "aabb");
-            let idx_hab = pre2.candidates.iter().position(|c| c.text == "甲丁").unwrap();
-            assert!(idx_hab > 0);
-            s2.handle_key(&engine, KeyAction::SelectCandidate { index: idx_hab + 1 });
+            let idx_pe = pre2.candidates.iter().position(|c| c.text == "乙丙").unwrap();
+            assert!(idx_pe > 0);
+            s2.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pe + 1 });
         }
         engine.upsert_custom_phrase(UpsertPhraseRequest {
             id: None, code: "tt".into(), content: "虎码短语".into(), comment: String::new(),
