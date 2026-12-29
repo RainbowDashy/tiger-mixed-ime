@@ -615,6 +615,23 @@ mod async_host {
             self.clear_stale_async_state(session_id, my_gen);
         }
 
+        /// Preempt any in-flight Stage-2 worker on `entry` without clobbering outstanding
+        /// Stage-1 display acknowledgment: if the client had NOT yet observed `prev_gen`
+        /// (`last_polled_gen < prev_gen`), keep `last_polled_gen < my_gen` so subsequent
+        /// non-Top-1 WYSIWYG selections still match the displayed Stage-1 candidate list.
+        fn preempt_preserving_polled(&self, session_id: u64, entry: &SessionEntry) {
+            let prev_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel);
+            let my_gen = prev_gen + 1;
+            entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
+            let _ = entry.last_polled_gen.compare_exchange(
+                prev_gen,
+                my_gen,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.clear_stale_async_state(session_id, my_gen);
+        }
+
         fn mark_session_destroyed(&self, session_id: u64, entry: &SessionEntry) {
             entry.destroyed.store(true, Ordering::Release);
             entry.key_gen.fetch_add(1, Ordering::AcqRel);
@@ -746,7 +763,7 @@ mod async_host {
 
         fn preempt_all_sessions(&self) {
             for (session_id, entry) in self.all_entries() {
-                self.preempt_and_mark_polled(session_id, &entry);
+                self.preempt_preserving_polled(session_id, &entry);
             }
         }
 
@@ -2183,5 +2200,48 @@ mod tests {
             "expected Path-A Join hit on Space during in-flight PendingAux2Resolve"
         );
         assert_eq!(host.stats().odd_key_exemptions, 0);
+    }
+
+    #[test]
+    fn test_p1_3_override_preemption_preserves_wysiwyg_and_blocks_hidden_select() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let sid = host.create_session(DecodeConfig {
+            enable_user_learning: true,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+
+        // 1. Fast-type `wfjr` without polling refinement: Stage-1 displays `#1 写人, #2 写仅`,
+        //    whereas Stage-2 flips to `#1 写仅, #2 写人`.
+        let s1 = fast_type(&host, sid, "wfjr");
+        assert!(s1.neural_pending);
+        assert_eq!(s1.candidates[0].text, "写人");
+        assert_eq!(s1.candidates[1].text, "写仅");
+
+        // Pin unrelated `jg -> 个`: override preemption MUST NOT mark `last_polled_gen` as polled
+        // on a session whose client has only seen Stage-1 candidates!
+        host.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
+
+        // Selecting displayed `#2` must still commit displayed Stage-1 `#2` (`写仅`), NOT Stage-2 `#2` (`写人`).
+        let comm = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
+        assert_eq!(
+            comm.committed.as_deref(),
+            Some("写仅"),
+            "unrelated override preemption must preserve unpolled Stage-1 WYSIWYG selection"
+        );
+
+        // 2. Fast-type `wfjr` again without polling refinement (`写仅` was learned to #1, so Stage-1
+        //    displays `#2 写人`), then Hide displayed Stage-1 `#2` (`wfjr -> 写人`).
+        //    Selecting stale displayed `#2` MUST be blocked and return refreshed candidates without committing `写人`.
+        let s1_again = fast_type(&host, sid, "wfjr");
+        assert_eq!(s1_again.candidates[1].text, "写人");
+        host.hide_candidate(tiger_types::InputScheme::Tiger, Some("wfjr"), "写人").unwrap();
+
+        let blocked = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
+        assert_eq!(blocked.committed, None, "selecting a newly hidden Stage-1 candidate must be blocked");
+        assert!(
+            !blocked.candidates.iter().any(|c| c.text == "写人"),
+            "refreshed candidate list must exclude newly hidden '写人'"
+        );
     }
 }

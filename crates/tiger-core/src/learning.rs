@@ -654,7 +654,11 @@ impl<'a> LearningWriteGate<'a> {
         if self.adapter.is_forbidden_tiger_jx_nin(bare, &rec.surface) {
             return Vec::new();
         }
-        if self.store.is_candidate_hidden(self.adapter.scheme(), bare, &rec.surface) {
+        if self.store.is_candidate_hidden(
+            self.adapter.scheme(),
+            bare,
+            crate::filter::traditional_to_simplified_cow(&rec.surface).as_ref(),
+        ) {
             return Vec::new();
         }
         if let Some(beaten) = rec.beaten_top1_surface.as_deref() {
@@ -761,7 +765,11 @@ impl<'a> LearningWriteGate<'a> {
         if self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred) {
             return Vec::new();
         }
-        if self.store.is_candidate_hidden(self.adapter.scheme(), &bare, preferred) {
+        if self.store.is_candidate_hidden(
+            self.adapter.scheme(),
+            &bare,
+            crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
+        ) {
             return Vec::new();
         }
         if let Some(spans) = preferred_spans {
@@ -802,7 +810,11 @@ impl<'a> LearningWriteGate<'a> {
                     if canon_2code != bare
                         && surf == preferred
                         && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &surf)
-                        && !self.store.is_candidate_hidden(self.adapter.scheme(), &canon_2code, &surf)
+                        && !self.store.is_candidate_hidden(
+                            self.adapter.scheme(),
+                            &canon_2code,
+                            crate::filter::traditional_to_simplified_cow(&surf).as_ref(),
+                        )
                         && is_valid_personal_entity(&canon_key, &surf)
                     {
                         // B5: Secondary canonical draft writes are strictly `StageOnly` so
@@ -863,7 +875,11 @@ impl<'a> LearningWriteGate<'a> {
         if bare.is_empty()
             || is_symmetry_only_diff(rejected, preferred)
             || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
-            || self.store.is_candidate_hidden(self.adapter.scheme(), &bare, preferred)
+            || self.store.is_candidate_hidden(
+                self.adapter.scheme(),
+                &bare,
+                crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
+            )
             || self.adapter.violates_short_code_guard_for_pair(self.dict, &bare, rejected, preferred, None)
         {
             return Vec::new();
@@ -892,7 +908,11 @@ impl<'a> LearningWriteGate<'a> {
         if bare.is_empty()
             || is_symmetry_only_diff(rejected, preferred)
             || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
-            || self.store.is_candidate_hidden(self.adapter.scheme(), &bare, preferred)
+            || self.store.is_candidate_hidden(
+                self.adapter.scheme(),
+                &bare,
+                crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
+            )
             || self.adapter.violates_short_code_guard(self.dict, &bare, preferred)
         {
             return Vec::new();
@@ -983,7 +1003,11 @@ impl<'a> LearningWriteGate<'a> {
         let bare = normalize_bare_code(bare_code);
         if bare.is_empty()
             || self.adapter.is_forbidden_tiger_jx_nin(&bare, surface)
-            || self.store.is_candidate_hidden(self.adapter.scheme(), &bare, surface)
+            || self.store.is_candidate_hidden(
+                self.adapter.scheme(),
+                &bare,
+                crate::filter::traditional_to_simplified_cow(surface).as_ref(),
+            )
         {
             return Vec::new();
         }
@@ -1075,7 +1099,11 @@ impl<'a> LearningWriteGate<'a> {
         if self.adapter.is_forbidden_tiger_jx_nin(&bare, &amend.preferred_surface) {
             return None;
         }
-        if self.store.is_candidate_hidden(self.adapter.scheme(), &bare, &amend.preferred_surface) {
+        if self.store.is_candidate_hidden(
+            self.adapter.scheme(),
+            &bare,
+            crate::filter::traditional_to_simplified_cow(&amend.preferred_surface).as_ref(),
+        ) {
             return None;
         }
         let slice_spans = &committed_spans[amend.span_range.clone()];

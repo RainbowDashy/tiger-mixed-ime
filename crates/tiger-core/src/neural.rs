@@ -2064,6 +2064,37 @@ pub struct ProtectedContRange {
     pub cont_chars: usize,
 }
 
+/// Exact fractional UTF-8 character count covered by byte interval `[b0, b1)` inside normalized
+/// UTF-8 string `norm_str`, accurately handling mixed 1/2/3/4-byte characters and byte-level BPE
+/// splits without altering tokenization or KV-Trie layout.
+#[inline]
+fn covered_utf8_chars_in_byte_range(norm_str: &str, b0: usize, b1: usize) -> f64 {
+    if b1 <= b0 || b0 >= norm_str.len() {
+        return 0.0;
+    }
+    let b1 = b1.min(norm_str.len());
+    let bytes = norm_str.as_bytes();
+    let mut cur = b0;
+    while cur > 0 && (bytes[cur] & 0xC0) == 0x80 {
+        cur -= 1;
+    }
+    let mut covered = 0.0f64;
+    for ch in norm_str[cur..].chars() {
+        let clen = ch.len_utf8();
+        let c0 = cur;
+        let c1 = cur + clen;
+        cur = c1;
+        if c0 >= b1 {
+            break;
+        }
+        let ov = b1.min(c1).saturating_sub(b0.max(c0));
+        if ov > 0 {
+            covered += (ov as f64) / (clen as f64);
+        }
+    }
+    covered
+}
+
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
 #[derive(Debug, Clone, Default)]
 pub struct NeuralScratch {
@@ -5731,26 +5762,23 @@ impl TinyTransformerLm {
                     }
                 }
             } else {
+                normalize_bpe_text(candidates[idx].as_ref(), &mut single_guard.scratch.norm_buf);
                 let mut byte_pos = single_guard.scratch.prep_cand_byte_start[idx];
                 let mut r_idx = 0usize;
                 let mut r_active = false;
                 let mut r_sum_lp = 0.0f64;
-                let mut r_covered_bytes = 0usize;
+                let mut r_covered_chars = 0.0f64;
                 let flush_range = |r_active: &mut bool,
                                    r_sum_lp: &mut f64,
-                                   r_covered_bytes: &mut usize,
-                                   range: ProtectedContRange,
+                                   r_covered_chars: &mut f64,
                                    cand_ll: &mut f64| {
-                    if *r_active && *r_covered_bytes > 0 {
-                        let span_bytes = range.byte_end.saturating_sub(range.cont_byte_start).max(1);
-                        let covered_chars =
-                            (*r_covered_bytes as f64) * (range.cont_chars as f64) / (span_bytes as f64);
-                        let floor = -BPE_CONT_NLL_FLOOR_PER_CHAR * covered_chars;
+                    if *r_active && *r_covered_chars > 0.0 {
+                        let floor = -BPE_CONT_NLL_FLOOR_PER_CHAR * (*r_covered_chars);
                         *cand_ll += (*r_sum_lp).max(floor);
                     }
                     *r_active = false;
                     *r_sum_lp = 0.0;
-                    *r_covered_bytes = 0;
+                    *r_covered_chars = 0.0;
                 };
                 for p in score_start..needed_states {
                     let nid = single_guard.scratch.seq_node_ids[node_off + p];
@@ -5771,8 +5799,7 @@ impl TinyTransformerLm {
                             flush_range(
                                 &mut r_active,
                                 &mut r_sum_lp,
-                                &mut r_covered_bytes,
-                                cand_prot[r_idx],
+                                &mut r_covered_chars,
                                 &mut cand_ll,
                             );
                         }
@@ -5789,8 +5816,7 @@ impl TinyTransformerLm {
                             flush_range(
                                 &mut r_active,
                                 &mut r_sum_lp,
-                                &mut r_covered_bytes,
-                                cand_prot[r_idx],
+                                &mut r_covered_chars,
                                 &mut cand_ll,
                             );
                         }
@@ -5805,14 +5831,17 @@ impl TinyTransformerLm {
                     if strictly_inside {
                         r_active = true;
                         r_sum_lp += lp;
-                        r_covered_bytes += tok_len;
+                        r_covered_chars += covered_utf8_chars_in_byte_range(
+                            &single_guard.scratch.norm_buf,
+                            tok_b0,
+                            tok_b1,
+                        );
                     } else {
                         if r_active && r_idx < cand_prot.len() {
                             flush_range(
                                 &mut r_active,
                                 &mut r_sum_lp,
-                                &mut r_covered_bytes,
-                                cand_prot[r_idx],
+                                &mut r_covered_chars,
                                 &mut cand_ll,
                             );
                             while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b1 {
@@ -5839,8 +5868,7 @@ impl TinyTransformerLm {
                     flush_range(
                         &mut r_active,
                         &mut r_sum_lp,
-                        &mut r_covered_bytes,
-                        cand_prot[r_idx],
+                        &mut r_covered_chars,
                         &mut cand_ll,
                     );
                 }
@@ -8641,6 +8669,114 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             .unwrap();
         assert_eq!(after_warm[0].0.to_bits(), base[0].0.to_bits());
         assert_eq!(after_warm[1].0.to_bits(), base[1].0.to_bits());
+    }
+
+    #[test]
+    fn test_p1_4b_mixed_utf8_extb_and_split_char_nll_floor() {
+        let r = NeuralFusionParams {
+            alpha: 1.0,
+            lambda_s1: 0.45,
+            eos_w: 0.0,
+            char_gamma: 0.0,
+            gate_tau: 50.0,
+            backoff_gate_boost: 0.0,
+        };
+        // '甲' = E7 94 B2 (3B), '𠀀' (U+20000 Ext-B) = F0 A0 80 80 (4B),
+        // '丙' = E4 B8 99 (3B), '丁' = E4 B8 81 (3B), '戊' = E6 88 8A (3B).
+        // Case A: full merged 4-byte token '𠀀' + boundary-crossing '丙丁' (6B).
+        let extra_a: [&[u8]; 11] = [
+            &[0xE7, 0x94],         // 258
+            "甲".as_bytes(),       // 259 (3B)
+            &[0xF0, 0xA0],         // 260 (2B, first half of '𠀀')
+            &[0x80, 0x80],         // 261 (2B, second half of '𠀀')
+            "𠀀".as_bytes(),       // 262 (4B)
+            &[0xE4, 0xB8],         // 263
+            "丙".as_bytes(),       // 264 (3B)
+            "丁".as_bytes(),       // 265 (3B)
+            "丙丁".as_bytes(),     // 266 (6B, crosses right boundary of "甲𠀀丙")
+            "戊".as_bytes(),       // 267 (high-logit distractor)
+            &[0xF0, 0xA0, 0x80],   // 268 (unused padding)
+        ];
+        let merges_a: [(u16, u16, u16); 9] = [
+            (0xE7, 0x94, 258),
+            (258, 0xB2, 259),
+            (0xF0, 0xA0, 260),
+            (0x80, 0x80, 261),
+            (260, 261, 262),
+            (0xE4, 0xB8, 263),
+            (263, 0x99, 264),
+            (263, 0x81, 265),
+            (264, 265, 266),
+        ];
+        let nn_a = TinyTransformerLm::from_bytes(test_helpers::build_deterministic_tgrnn03(
+            [r; 4], 1.0, 1.0, &extra_a, &merges_a, &[(267, 0.25)],
+        )).unwrap();
+        let cand_extb = "甲𠀀丙丁"; // bytes: 甲[0..3), 𠀀[3..7), 丙[7..10), 丁[10..13)
+        let mut toks_a = Vec::new();
+        nn_a.tokenize_text(cand_extb, &mut toks_a);
+        assert_eq!(toks_a, vec![259, 262, 266]);
+
+        let mut sc = NeuralScratch::new();
+        let base_a = nn_a
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &[cand_extb], None, false, true, true, &mut sc, None,
+            )
+            .unwrap();
+        let lp_tok_a = base_a[0].0 / 3.0;
+        assert!(lp_tok_a < -10.0);
+
+        // Protected continuation [3, 10) covers '𠀀'(4B) + '丙'(3B) = 2 chars (7B total).
+        // Token '丙丁'[7..13) crosses right boundary 10 -> excluded.
+        // Only '𠀀'[3..7) is covered = EXACTLY 1.0 char -> floor = -3.5 nats (NOT -4.0 nats!).
+        let prot_a = vec![vec![ProtectedContRange { cont_byte_start: 3, byte_end: 10, cont_chars: 2 }]];
+        let guarded_a = nn_a
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &[cand_extb], Some(&prot_a), false, true, true, &mut sc, None,
+            )
+            .unwrap();
+        let expected_a = lp_tok_a + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok_a;
+        assert!(
+            (guarded_a[0].0 - expected_a).abs() < 1e-4,
+            "mixed-width UTF-8 continuation floor must be -3.5 for 1 covered Ext-B char (not -4.0): got={}, expected={}",
+            guarded_a[0].0, expected_a
+        );
+
+        // Case B: byte-level BPE splits 4-byte '𠀀' into two 2-byte tokens [3..5) and [5..7):
+        // fractional coverage 0.5 + 0.5 = 1.0 char -> still EXACTLY -3.5 nats!
+        let merges_b: [(u16, u16, u16); 8] = [
+            (0xE7, 0x94, 258),
+            (258, 0xB2, 259),
+            (0xF0, 0xA0, 260),
+            (0x80, 0x80, 261),
+            (0xE4, 0xB8, 263),
+            (263, 0x99, 264),
+            (263, 0x81, 265),
+            (264, 265, 266),
+        ];
+        let nn_b = TinyTransformerLm::from_bytes(test_helpers::build_deterministic_tgrnn03(
+            [r; 4], 1.0, 1.0, &extra_a, &merges_b, &[(267, 0.25)],
+        )).unwrap();
+        let mut toks_b = Vec::new();
+        nn_b.tokenize_text(cand_extb, &mut toks_b);
+        assert_eq!(toks_b, vec![259, 260, 261, 266]);
+        let mut sc_b = NeuralScratch::new();
+        let base_b = nn_b
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &[cand_extb], None, false, true, true, &mut sc_b, None,
+            )
+            .unwrap();
+        let lp_tok_b = base_b[0].0 / 4.0;
+        let guarded_b = nn_b
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &[cand_extb], Some(&prot_a), false, true, true, &mut sc_b, None,
+            )
+            .unwrap();
+        let expected_b = lp_tok_b + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok_b;
+        assert!(
+            (guarded_b[0].0 - expected_b).abs() < 1e-4,
+            "split Ext-B UTF-8 char (2B + 2B) must sum to 1.0 char (-3.5 floor): got={}, expected={}",
+            guarded_b[0].0, expected_b
+        );
     }
 
 }

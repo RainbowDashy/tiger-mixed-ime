@@ -696,3 +696,285 @@ fn p1_4b_real_tgrnn03_10l_oov_proper_noun_flip_and_prefix_reuse_parity() {
         cold.candidates[0].score
     );
 }
+
+/// Review regression matrix covering P1 findings #1, #2, #3, #4, #5, #6, #7, #9:
+/// - #1 Traditional dict/FastPhrase candidates cannot bypass Hide
+/// - #2 Direct `record_commit` & `record_negative_feedback` cannot resurrect purged habits
+/// - #3 `unpin_candidate` exposing MohuZrm wildcard Hide purges learning in memory/SQLite/sync
+/// - #4 Scoped multi-char Hide (`jpmn -> 代码`) intercepts contiguous span windows inside `jxjpmn`
+/// - #5 Smart Amend filters hidden candidates & blocks stale hidden constraints
+/// - #6 Hidden high-scoring inline custom phrases do not starve materialization budget
+/// - #7 Colliding Pins (`甲甲@1, 乙乙@1, 丙丙@2`) reserve requested slot #2 for `丙丙`
+/// - #9 Gate-2 rescued entries never evict ordinary rank-64 dictionary slots
+#[test]
+fn p1_review_regressions_t2s_direct_writes_unpin_windows_amend_budget_pins_and_rescue() {
+    use tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS;
+    use tiger_types::UpsertPhraseRequest;
+
+    // --- #1: Traditional dict char (`車`) and Traditional FastPhrase (`代碼`) cannot bypass Hide ---
+    let mut trad_eng = Engine::from_parts(
+        "...\n车\t500000\tjuyc\n車\t400000\tjuyc\n巨\t300000\tjuyc\n代\t200000\tjp\n码\t200000\tmn\n马\t150000\tmn\n",
+        "rust\trust\t-7.6\t1\n",
+        "U\t车\t-4.0\nU\t車\t-4.2\nU\t巨\t-5.0\nU\t代\t-5.0\nU\t码\t-5.0\nU\t马\t-5.5\n",
+    )
+    .unwrap()
+    .with_mohu_zrm_yaml("...\n车\t500000\tjuyc\n車\t400000\tjuyc\n巨\t300000\tjuyc\n")
+    .unwrap();
+    trad_eng.set_fast_phrases_for_scheme(
+        InputScheme::Tiger,
+        FastPhraseTable::from_tsv_for_scheme("jpmn\t代碼\n", InputScheme::Tiger),
+    );
+    // Hide Mohu `juyc -> 車` (stored canonical `车`): BOTH `车` and `車` must be filtered out!
+    trad_eng
+        .hide_candidate(InputScheme::MohuZrm, Some("juyc"), "車")
+        .unwrap();
+    let mohu_cfg = DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        ..DecodeConfig::default()
+    };
+    let mut s_mohu = Session::new(mohu_cfg);
+    let snap_juyc = type_keys(&mut s_mohu, &trad_eng, "juyc");
+    assert!(
+        !snap_juyc.candidates.iter().any(|c| c.text == "车" || c.text == "車"),
+        "#1: hiding Mohu juyc->車 must filter BOTH 车 and 車, got {:?}",
+        snap_juyc.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert_eq!(snap_juyc.candidates[0].text, "巨");
+
+    // Hide Tiger `jpmn -> 代码`: Traditional FastPhrase `代碼` must also be filtered out!
+    trad_eng
+        .hide_candidate(InputScheme::Tiger, Some("jpmn"), "代码")
+        .unwrap();
+    let tiger_fp_cfg = DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: true,
+        ..DecodeConfig::default()
+    };
+    let mut s_fp = Session::new(tiger_fp_cfg);
+    let snap_fp = type_keys(&mut s_fp, &trad_eng, "jpmn");
+    assert!(
+        !snap_fp.candidates.iter().any(|c| c.text == "代码" || c.text == "代碼"),
+        "#1: hiding Tiger jpmn->代码 must filter Traditional FastPhrase 代碼, got {:?}",
+        snap_fp.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // --- #2 & #3: Direct store writes cannot resurrect hidden habits; unpin exposing wildcard Hide purges learning ---
+    let db_dir = TempDirGuard::new("review_store_p1_2_3");
+    let db_path = db_dir.0.join("habits.db");
+    let mohu_rc = format!("{MOHU_ZRM_CODE_PREFIX}qygfda");
+    {
+        let store = UserStore::open(&db_path).unwrap();
+        store.hide_candidate(InputScheme::MohuZrm, Some("qygfda"), "请跟打").unwrap();
+        // #2: direct record_commit and record_negative_feedback MUST NOT resurrect hidden rows.
+        let rec = CommitSpanRecord {
+            prev_char: Some('我'),
+            raw_code: mohu_rc.clone(),
+            surface: "请跟打".to_string(),
+            beaten_top1_surface: Some("清跟打".to_string()),
+            is_active_override: true,
+            is_modality_or_case_override: false,
+            is_standalone_single_cjk: false,
+            margin_jump_nats: Some(2.5),
+        };
+        let _ = store.record_commit(&[rec], "我请跟打");
+        store.record_negative_feedback_with_half_life_ticks(
+            &[(Some('我'), mohu_rc.clone(), "请跟打".to_string())],
+            DEFAULT_HABIT_HALF_LIFE_TICKS,
+        );
+        assert_eq!(store.query_span_delta(Some('我'), &mohu_rc, "请跟打"), 0.0);
+        assert_eq!(store.query_span_delta(None, &mohu_rc, "请跟打"), 0.0);
+        store.flush_checked().unwrap();
+        let snap = store.export_sync_snapshot();
+        assert!(
+            !snap.habits.iter().any(|h| h.raw_code == mohu_rc && h.surface == "请跟打"),
+            "#2: direct writes must not export hidden habits"
+        );
+        store.unhide_candidate(InputScheme::MohuZrm, Some("qygfda"), "请跟打").unwrap();
+
+        // #3: Global wildcard Hide + exact Pin -> learn entity -> Unpin exposes wildcard Hide -> MUST purge!
+        store.hide_candidate(InputScheme::MohuZrm, None, "请跟打").unwrap();
+        store.pin_candidate_at(InputScheme::MohuZrm, "qygfda", "请跟打", 1).unwrap();
+        assert!(store.record_personal_entity(&mohu_rc, "请跟打", Some(4.0)).is_some());
+        assert!(
+            !store
+                .lookup_personal_entities_with_half_life_ticks(&mohu_rc, DEFAULT_HABIT_HALF_LIFE_TICKS)
+                .is_empty()
+        );
+
+        assert!(store.unpin_candidate(InputScheme::MohuZrm, "qygfda", "请跟打").unwrap());
+        assert!(
+            store
+                .lookup_personal_entities_with_half_life_ticks(&mohu_rc, DEFAULT_HABIT_HALF_LIFE_TICKS)
+                .is_empty(),
+            "#3: unpin exposing wildcard Hide must purge personal_entities in hot cache"
+        );
+        let export_after = store.export_sync_snapshot();
+        assert!(
+            !export_after.personal_entities.iter().any(|e| e.raw_code == mohu_rc && e.surface == "请跟打"),
+            "#3: unpin exposing wildcard Hide must not export purged entity"
+        );
+        store.flush_checked().unwrap();
+    }
+    // Verify SQLite persistence after cold reopen: zero resurrected rows!
+    let reopened = UserStore::open(&db_path).unwrap();
+    assert!(
+        reopened
+            .lookup_personal_entities_with_half_life_ticks(&mohu_rc, DEFAULT_HABIT_HALF_LIFE_TICKS)
+            .is_empty(),
+        "#3: SQLite reopen must not resurrect entity purged on unpin"
+    );
+
+    // --- #4: Scoped multi-char Hide (`jpmn -> 代码`) leaks inside `jxjpmn` ---
+    let eng4 = dual_scheme_engine();
+    eng4.hide_candidate(InputScheme::Tiger, Some("jpmn"), "代码").unwrap();
+    let tiger_cfg = DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        ..DecodeConfig::default()
+    };
+    let mut s4 = Session::new(tiger_cfg.clone());
+    let snap4 = type_keys(&mut s4, &eng4, "jxjpmn");
+    assert!(
+        !snap4.candidates.iter().any(|c| c.text.contains("代码")),
+        "#4: scoped Hide Tiger jpmn->代码 must filter aligned subphrase inside jxjpmn, got {:?}",
+        snap4.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        !snap4.candidates.is_empty(),
+        "#4: other non-hidden jxjpmn readings must survive"
+    );
+
+    // --- #5: Smart Amend must not reintroduce hidden candidates ---
+    let eng5 = Engine::from_parts(
+        "...\n人\t2289348\tjr\n仅\t92355\tjr\n任\t50000\tjr\n",
+        "rust\trust\t-7.6\t1\n",
+        "U\t人\t-4.7\nU\t仅\t-6.0\nU\t任\t-6.5\n",
+    )
+    .unwrap();
+    eng5.hide_candidate(InputScheme::Tiger, Some("jr"), "仅").unwrap();
+    let amend_cfg = DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        enable_smart_amend: true,
+        ..DecodeConfig::default()
+    };
+    let mut s5 = Session::new(amend_cfg);
+    let _ = type_keys(&mut s5, &eng5, "jr");
+    let left_snap = s5.handle_key(&eng5, KeyAction::Left);
+    assert!(
+        !left_snap.candidates.iter().any(|c| c.text == "仅"),
+        "#5: Smart Amend LockedFocus must filter hidden '仅', got {:?}",
+        left_snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(left_snap.candidates.iter().any(|c| c.text == "任"));
+    // Also verify concurrent Hide after entering LockedFocus blocks stale constraint creation!
+    eng5.hide_candidate(InputScheme::Tiger, Some("jr"), "任").unwrap();
+    let idx_ren = left_snap.candidates.iter().position(|c| c.text == "任").unwrap();
+    let after_stale = s5.handle_key(&eng5, KeyAction::SelectCandidate { index: idx_ren + 1 });
+    assert!(
+        !after_stale.candidates.is_empty() && !after_stale.candidates.iter().any(|c| c.text == "任"),
+        "#5: selecting a concurrently hidden Amend char must not empty candidate bar or admit '任'"
+    );
+
+    // --- #6: Hidden high-scoring inline custom phrases must not starve materialization budget ---
+    let eng6 = dual_scheme_engine();
+    for (i, ch) in ['一', '二', '三', '四', '五', '六', '七', '八'].iter().enumerate() {
+        eng6.user_store()
+            .upsert_phrase(UpsertPhraseRequest {
+                id: None,
+                code: format!("{MOHU_ZRM_CODE_PREFIX}qy"),
+                content: format!("测试{ch}"),
+                comment: String::new(),
+                sort_order: i as i32,
+                enabled: true,
+                input_scheme: Some(InputScheme::MohuZrm),
+            })
+            .unwrap();
+    }
+    eng6.hide_candidate(InputScheme::MohuZrm, None, "测试").unwrap();
+    let mut s6 = Session::new(DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        page_size: 8,
+        ..DecodeConfig::default()
+    });
+    let snap6 = type_keys(&mut s6, &eng6, "qy");
+    assert!(
+        snap6.candidates.iter().any(|c| c.text == "请"),
+        "#6: globally hidden custom phrases must not exhaust materialization budget, got {:?}",
+        snap6.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(!snap6.candidates.iter().any(|c| c.text.contains("测试")));
+
+    // --- #7: Colliding Pins (`甲甲@1, 乙乙@1, 丙丙@2`) must keep `丙丙` at requested slot #2 ---
+    let eng7 = dual_scheme_engine();
+    eng7.pin_candidate_at(InputScheme::Tiger, "jpmn", "甲甲", 1).unwrap();
+    eng7.pin_candidate_at(InputScheme::Tiger, "jpmn", "乙乙", 1).unwrap();
+    eng7.pin_candidate_at(InputScheme::Tiger, "jpmn", "丙丙", 2).unwrap();
+    let mut s7 = Session::new(tiger_cfg);
+    let snap7 = type_keys(&mut s7, &eng7, "jpmn");
+    assert_eq!(snap7.candidates[0].text, "乙乙", "#7: newest slot-1 Pin must win #1");
+    assert_eq!(snap7.candidates[1].text, "丙丙", "#7: explicit slot-2 Pin must NOT be displaced by slot-1 collision");
+    assert_eq!(snap7.candidates[2].text, "甲甲", "#7: displaced slot-1 collision moves to first remaining vacancy #3");
+
+    // --- #9: Gate-2 rescued entries must NEVER evict regular rank-64 dictionary slots ---
+    let mut mohu_yaml = String::from("...\n");
+    let mut lm_tsv = String::new();
+    let mut chars_136: Vec<char> = Vec::with_capacity(136);
+    for i in 0..136u32 {
+        let ch = char::from_u32(0x4E00 + i).unwrap();
+        chars_136.push(ch);
+        let w = 200_000u64 - (i as u64) * 1_000;
+        mohu_yaml.push_str(&format!("{ch}\t{w}\tba\n"));
+        // Give ordinary rank 64 (idx = 63) the strongest LM unigram so eviction is directly observable!
+        let u = if i == 63 { -1.0 } else { -8.0 };
+        lm_tsv.push_str(&format!("U\t{ch}\t{u}\n"));
+    }
+    let eng9 = Engine::from_parts("...\n一\t100000\tba\n", "rust\trust\t-7.6\t1\n", &lm_tsv)
+        .unwrap()
+        .with_mohu_zrm_yaml(&mohu_yaml)
+        .unwrap();
+    let rank2_ch = chars_136[1];
+    let rank64_ch = chars_136[63];
+    let rank129_ch = chars_136[128];
+    let ba_mohu = format!("{MOHU_ZRM_CODE_PREFIX}ba");
+    // Seed global +0.35 modality habits on ranks 2 and 129.
+    for ch in [rank2_ch, rank129_ch] {
+        eng9.user_store().record_commit(
+            &[CommitSpanRecord {
+                prev_char: None,
+                raw_code: ba_mohu.clone(),
+                surface: ch.to_string(),
+                beaten_top1_surface: None,
+                is_active_override: true,
+                is_modality_or_case_override: true,
+                is_standalone_single_cjk: false,
+                margin_jump_nats: Some(0.35),
+            }],
+            &ch.to_string(),
+        );
+    }
+    let mut s9 = Session::new(DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        page_size: 80,
+        ..DecodeConfig::default()
+    });
+    let snap9 = type_keys(&mut s9, &eng9, "ba");
+    assert_eq!(
+        snap9.candidates[0].text,
+        rank64_ch.to_string(),
+        "#9: regular rank-64 char (strongest LM unigram) must NOT be evicted by rescued rank-129"
+    );
+    assert!(
+        snap9.candidates.iter().any(|c| c.text == rank129_ch.to_string()),
+        "#9: rescued rank-129 must still be unioned into the lattice alongside regular slots"
+    );
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use tiger_types::{CandidateView, DecodeConfig};
@@ -59,6 +60,17 @@ pub fn convert_char_t2s(ch: char) -> char {
 
 pub fn traditional_to_simplified(text: &str) -> String {
     text.chars().map(convert_char_t2s).collect()
+}
+
+/// Zero-allocation borrow when `text` is already canonical Simplified; otherwise allocates
+/// the Simplified form (used for Pin/Hide override comparison while preserving display text).
+#[inline]
+pub fn traditional_to_simplified_cow(text: &str) -> Cow<'_, str> {
+    if text.chars().all(|c| convert_char_t2s(c) == c) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(traditional_to_simplified(text))
+    }
 }
 
 /// Converts display `cand.text` to Traditional when enabled (keeping `spans[*].surface` in

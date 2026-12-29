@@ -2770,8 +2770,29 @@ impl Session {
         self.clear_stage1_display_cache();
 
         let fb_genuine = &decoded.telemetry.fallback_genuine_scores;
+        let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let full_dual_code = match parsed.segments.as_slice() {
+            [LatticeSegment::Dual { keys }] if keys.len() == decoded.active_key_count => Some(keys.as_str()),
+            _ => None,
+        };
         let commit_res: Result<(String, usize), usize> = if let Some((s1_total, s1_opt)) = pinned_s1 {
             if let Some(s1_cand) = s1_opt {
+                if crate::decoder::is_candidate_view_hidden_for_store(
+                    &engine.store,
+                    scheme,
+                    full_dual_code,
+                    decoded.active_key_count,
+                    &s1_cand,
+                ) {
+                    return self.finish_recompute(
+                        engine,
+                        live_entities,
+                        None,
+                        false,
+                        format!("SelectCandidate({index}): hidden candidate blocked"),
+                        full_cache,
+                    );
+                }
                 let matched_s2 = decoded.candidates.iter().position(|c| c.text == s1_cand.text && c.consumed_keys == s1_cand.consumed_keys)
                     .or_else(|| decoded.candidates.iter().position(|c| c.text == s1_cand.text));
                 let top_matches = |txt: &str| decoded.candidates.first().is_none_or(|top| top.text == txt);
@@ -5100,6 +5121,32 @@ impl Session {
             self.page_index = 0;
             return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache);
         };
+        let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        if engine.store.has_candidate_overrides() {
+            let ivs = compute_span_key_intervals(&base_top1.spans);
+            if let Some(sp_idx) = ivs.iter().position(|iv| *iv == target_raw_range) {
+                if crate::amend::is_amend_replacement_hidden(
+                    &engine.store,
+                    scheme,
+                    &base_top1.spans,
+                    &[(sp_idx, preferred_char)],
+                    None,
+                    self.config.pangu_spacing,
+                ) {
+                    self.amend_warning = Some("该候选已被隐藏".to_string());
+                    self.amend_state = AmendState::Normal;
+                    self.page_index = 0;
+                    return self.finish_recompute(
+                        engine,
+                        live_entities,
+                        cancel_token,
+                        defer_neural_on_preedit,
+                        "Amend: hidden replacement blocked".to_string(),
+                        full_cache,
+                    );
+                }
+            }
+        }
         let (patches, added_range) = build_pinned_patches_with_addition(
             &self.pinned_patches,
             base_top1,
@@ -5139,6 +5186,32 @@ impl Session {
     ) -> SessionSnapshot {
         let t0 = StepTimer::start();
         if let Some(base_top1) = base_decode.candidates.first() {
+            let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+            if engine.store.has_candidate_overrides() {
+                let ivs = compute_span_key_intervals(&base_top1.spans);
+                if let Some(sp_idx) = ivs.iter().position(|iv| *iv == target_raw_range) {
+                    if crate::amend::is_amend_replacement_hidden(
+                        &engine.store,
+                        scheme,
+                        &base_top1.spans,
+                        &[(sp_idx, preferred_char)],
+                        None,
+                        self.config.pangu_spacing,
+                    ) {
+                        self.amend_warning = Some("该候选已被隐藏".to_string());
+                        self.amend_state = AmendState::Normal;
+                        self.page_index = 0;
+                        return self.finish_recompute_str(
+                            engine,
+                            live_entities,
+                            cancel_token,
+                            defer_neural_on_preedit,
+                            "Amend: hidden replacement blocked",
+                            full_cache,
+                        );
+                    }
+                }
+            }
             let (patches, added_range) = build_pinned_patches_with_addition(
                 &self.pinned_patches,
                 base_top1,
@@ -5230,6 +5303,40 @@ impl Session {
         live_entities: Option<&HashMap<String, f64>>,
         mut full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> SessionSnapshot {
+        let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let (optional_pin, expected_preview) = if engine.store.has_candidate_overrides() {
+            let blocked = optional_pin.as_ref().is_some_and(|(tr, ch, _, _)| {
+                base_decode.candidates.first().is_some_and(|base_top1| {
+                    compute_span_key_intervals(&base_top1.spans)
+                        .iter()
+                        .position(|iv| iv == tr)
+                        .is_some_and(|sp_idx| {
+                            let mut edits = Vec::with_capacity(2);
+                            edits.push((sp_idx, *ch));
+                            if let Some((_, Some((nb_idx, nb_ch)))) = expected_preview {
+                                if nb_idx != sp_idx {
+                                    edits.push((nb_idx, nb_ch));
+                                }
+                            }
+                            crate::amend::is_amend_replacement_hidden(
+                                &engine.store,
+                                scheme,
+                                &base_top1.spans,
+                                &edits,
+                                None,
+                                self.config.pangu_spacing,
+                            )
+                        })
+                })
+            });
+            if blocked {
+                (None, None)
+            } else {
+                (optional_pin, expected_preview)
+            }
+        } else {
+            (optional_pin, expected_preview)
+        };
         let pin_info_for_wysiwyg = optional_pin.as_ref().map(|(tr, ch, _, preserve_2c)| (tr.clone(), *ch, *preserve_2c));
         let added_for_cascade = if let (Some(base_top1), Some((tr, ch, aux_len, preserve_2c))) =
             (base_decode.candidates.first(), optional_pin)

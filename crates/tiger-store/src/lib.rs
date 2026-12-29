@@ -1499,6 +1499,103 @@ impl HotCache {
             .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
     }
 
+    #[inline]
+    pub(crate) fn is_exact_scoped_hidden(&self, scheme: InputScheme, bare_code: &str, surface: &str) -> bool {
+        let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
+        if stripped.is_empty() || surface.is_empty() {
+            return false;
+        }
+        let exact_key: std::borrow::Cow<'_, str> = match scheme {
+            InputScheme::Tiger => std::borrow::Cow::Borrowed(stripped),
+            InputScheme::MohuZrm => std::borrow::Cow::Owned(format!("{MOHU_ZRM_CODE_PREFIX}{stripped}")),
+        };
+        self.candidate_overrides
+            .get(exact_key.as_ref())
+            .and_then(|m| m.get(surface))
+            .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE)
+    }
+
+    #[inline]
+    pub(crate) fn contains_global_mohu_hide(&self, surface: &str) -> bool {
+        let Some(by_surf) = self.candidate_overrides.get(MOHU_ZRM_GLOBAL_HIDE_KEY) else {
+            return false;
+        };
+        by_surf
+            .iter()
+            .any(|(h, s)| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE && h.chars().count() >= 2 && surface.contains(h.as_str()))
+    }
+
+    #[inline]
+    pub(crate) fn has_active_scoped_hide_for_scheme(&self, scheme: InputScheme) -> bool {
+        self.candidate_overrides.iter().any(|(sc, by_surf)| {
+            sc != MOHU_ZRM_GLOBAL_HIDE_KEY
+                && scheme_code_parts(sc).0 == scheme
+                && by_surf.values().any(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE)
+        })
+    }
+
+    /// Single-lock hide evaluation covering:
+    /// 1. Exact full-code Pin override (exempts inner hides and global Mohu hides).
+    /// 2. Exact full-code Hide.
+    /// 3. Global MohuZrm wildcard substring Hide.
+    /// 4. Individual span Hide (`len == 1`) and contiguous multi-span window Hide (`len = 2..=8`).
+    /// Callers must pass canonical Simplified surfaces (e.g. via `traditional_to_simplified_cow`).
+    pub(crate) fn is_utterance_hidden(
+        &self,
+        scheme: InputScheme,
+        full_code: Option<&str>,
+        full_surface: &str,
+        spans: &[(&str, &str)],
+    ) -> bool {
+        if let Some(fc) = full_code {
+            if self.is_candidate_pinned(scheme, fc, full_surface) {
+                return false;
+            }
+            if self.is_candidate_hidden(scheme, fc, full_surface) {
+                return true;
+            }
+        }
+        let check_global_mohu = scheme == InputScheme::MohuZrm && self.has_active_global_mohu_hides();
+        if check_global_mohu && self.contains_global_mohu_hide(full_surface) {
+            return true;
+        }
+        for &(rc, sf) in spans {
+            if !rc.is_empty() && !sf.is_empty() && self.is_candidate_hidden(scheme, rc, sf) {
+                return true;
+            }
+        }
+        if spans.len() >= 2 && (self.has_active_scoped_hide_for_scheme(scheme) || check_global_mohu) {
+            let mut w_code = String::with_capacity(24);
+            let mut w_surf = String::with_capacity(24);
+            for i in 0..spans.len() {
+                if spans[i].0.is_empty() || spans[i].1.is_empty() {
+                    continue;
+                }
+                w_code.clear();
+                w_surf.clear();
+                w_code.push_str(spans[i].0);
+                w_surf.push_str(spans[i].1);
+                for &(rc, sf) in spans.iter().take((i + 8).min(spans.len())).skip(i + 1) {
+                    if rc.is_empty() || sf.is_empty() {
+                        break;
+                    }
+                    w_code.push_str(rc);
+                    w_surf.push_str(sf);
+                    if w_code.len() > 32 {
+                        break;
+                    }
+                    if self.is_exact_scoped_hidden(scheme, &w_code, &w_surf) {
+                        return true;
+                    }
+                    if check_global_mohu && self.contains_global_mohu_hide(&w_surf) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn active_pins_for_code(&self, scheme: InputScheme, bare_code: &str) -> Vec<(u8, String)> {
         let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
         if stripped.is_empty() {
@@ -2253,6 +2350,9 @@ impl HotCache {
     fn apply_commit_plan(&mut self, plan: PlannedCommit, tick: u64, ts: u64, hl: u64) -> (CommitUndoOps, SqliteBatchMutations) {
         let (mut undo, mut mutations) = (CommitUndoOps::default(), SqliteBatchMutations::default());
         for op in plan.habit_ops {
+            if self.is_raw_code_surface_hidden(&op.raw_code, &op.surface) {
+                continue;
+            }
             let Some((eff_ts, write_gen)) = self.alloc_hlc(ts) else { continue };
             let prev_slot = self.get_habit(&op.raw_code, op.context_prev, &op.surface);
             let (old_pos, old_lock, old_neg, wd) = prev_slot.map_or((0, 0, 0, 0.0), |s| {
@@ -2812,7 +2912,9 @@ impl HotCache {
         let mut mutations = SqliteBatchMutations::default();
         let neg2_delta = -1.65 * 3.0_f64.ln();
         for (prev_char, raw_code, surface) in spans {
-            if raw_code.is_empty() || surface.is_empty() { continue; }
+            if raw_code.is_empty() || surface.is_empty() || self.is_raw_code_surface_hidden(raw_code, surface) {
+                continue;
+            }
             let mut targets = [None, None];
             let mut len = 0usize;
             if !is_single_cjk_surface(surface) { targets[len] = None; len += 1; }
@@ -3850,6 +3952,30 @@ impl UserStore {
         self.cache.read().unwrap_or_else(|p| p.into_inner()).is_candidate_pinned(scheme, bare_code, surface)
     }
 
+    #[inline]
+    pub fn contains_global_mohu_hide(&self, surface: &str) -> bool {
+        if !self.has_global_mohu_hides() {
+            return false;
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).contains_global_mohu_hide(surface)
+    }
+
+    pub fn is_utterance_hidden(
+        &self,
+        scheme: InputScheme,
+        full_code: Option<&str>,
+        full_surface: &str,
+        spans: &[(&str, &str)],
+    ) -> bool {
+        if !self.has_candidate_overrides() {
+            return false;
+        }
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_utterance_hidden(scheme, full_code, full_surface, spans)
+    }
+
     pub fn active_pins_for_code(&self, scheme: InputScheme, bare_code: &str) -> Vec<(u8, String)> {
         if !self.has_candidate_overrides() {
             return Vec::new();
@@ -3951,7 +4077,7 @@ impl UserStore {
         }
         let (scheme_code, _, _) = normalize_override_scheme_code(scheme, Some(code), false)?;
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (eff_ts, write_gen) = {
+        let (eff_ts, write_gen, exposes_wildcard_hide) = {
             let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
             if !cache
                 .get_candidate_override(&scheme_code, surf)
@@ -3959,9 +4085,15 @@ impl UserStore {
             {
                 return Ok(false);
             }
-            cache
+            let exposes_wildcard = scheme == InputScheme::MohuZrm
+                && surf.chars().count() >= 2
+                && cache
+                    .get_candidate_override(MOHU_ZRM_GLOBAL_HIDE_KEY, surf)
+                    .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE);
+            let (ts, gen) = cache
                 .preview_next_hlc(now_unix_secs())
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?;
+            (ts, gen, exposes_wildcard)
         };
         let slot = CandidateOverrideSlot {
             op_kind: CANDIDATE_OVERRIDE_OP_TOMBSTONE,
@@ -3976,7 +4108,7 @@ impl UserStore {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
-                purge_hidden_learning: false,
+                purge_hidden_learning: exposes_wildcard_hide,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
@@ -3985,6 +4117,9 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         cache.hlc_observe(eff_ts, write_gen);
         cache.put_candidate_override(&scheme_code, surf, slot);
+        if exposes_wildcard_hide {
+            cache.purge_learning_for_hidden(&scheme_code, surf);
+        }
         self.sync_cache_flags(&cache);
         drop(cache);
         self.revision.fetch_add(1, Ordering::AcqRel);
@@ -4473,16 +4608,30 @@ impl UserStore {
     }
 
     pub fn record_commit_with_half_life_ticks(&self, spans: &[CommitSpanRecord], _full_text: &str, half_life_ticks: u64) -> CommitUndoOps {
-        let plan = plan_commit_ops(spans);
-        if plan.habit_ops.is_empty() && plan.bigram_ops.is_empty() { return CommitUndoOps::default(); }
+        if spans.is_empty() { return CommitUndoOps::default(); }
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
         let (ts, tick) = (now_unix_secs(), self.commit_tick());
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        let plan = if self.has_candidate_overrides() {
+            let visible: Vec<CommitSpanRecord> = spans
+                .iter()
+                .filter(|sp| !cache.is_raw_code_surface_hidden(&sp.raw_code, &sp.surface))
+                .cloned()
+                .collect();
+            plan_commit_ops(&visible)
+        } else {
+            plan_commit_ops(spans)
+        };
+        if plan.habit_ops.is_empty() && plan.bigram_ops.is_empty() {
+            return CommitUndoOps::default();
+        }
         let (undo_ops, mutations) = cache.apply_commit_plan(plan, tick, ts, half_life_ticks);
         self.sync_cache_flags(&cache);
         drop(cache);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        self.send_mutations(mutations);
+        if mutations.has_row_mutations() {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            self.send_mutations(mutations);
+        }
         undo_ops
     }
 

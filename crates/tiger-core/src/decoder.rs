@@ -1921,10 +1921,15 @@ fn decode_lattice_impl(
         &mut edges_by_start, &mut tail_edges_by_start,
     );
 
+    let full_dual_code = match segments {
+        [LatticeSegment::Dual { keys }] if keys.len() == total_keys => Some(keys.as_str()),
+        _ => None,
+    };
+
     let max_returned_cands = max_returned_cands_for(segments, config, lm, active_scheme, false, extras.fast_preedit);
 
     let (mut unique_hyps, dp_snapshot) = run_beam_dp(
-        &env, total_keys, model_history, &edges_by_start, &tail_edges_by_start,
+        &env, total_keys, full_dual_code, model_history, &edges_by_start, &tail_edges_by_start,
         reused_prefix, can_cache_prefix, max_returned_cands, false, prob_cache_opt.as_mut(), &mut beam_scratch,
     );
     beam_scratch.tail_edges_buf = tail_edges_by_start;
@@ -2071,7 +2076,7 @@ fn decode_lattice_impl(
         });
         let two_pool = max_returned_cands_for(segments, config, lm, active_scheme, true, extras.fast_preedit);
         let (two_hyps, two_snapshot) = run_beam_dp(
-            &two_env, total_keys, model_history, &two_edges, &two_tails,
+            &two_env, total_keys, full_dual_code, model_history, &two_edges, &two_tails,
             two_prefix, can_cache_prefix, two_pool, false, prob_cache_opt.as_mut(), &mut beam_scratch,
         );
         beam_scratch.tail_edges_buf = two_tails;
@@ -2226,22 +2231,12 @@ fn decode_lattice_impl(
         }
     }
 
-    let full_dual_code = match segments {
-        [LatticeSegment::Dual { keys }] if keys.len() == total_keys => Some(keys.as_str()),
-        _ => None,
-    };
-
     // P1-3 (a) Pre-Stage-2 Hide interception: filter hidden candidates BEFORE computing Stage-2
     // gates (`s1_model_gap`, `stage2_bo_boost_mult`, `top0_isolated_2char_w`) and BEFORE Stage-2
     // rerank so hidden candidates never occupy Top-K or pollute Stage-2 margin gates.
-    let global_mohu_hides: Vec<String> = if is_mohu_zrm && store.has_global_mohu_hides() {
-        store.active_global_mohu_hides()
-    } else {
-        Vec::new()
-    };
     if store.has_candidate_overrides() {
-        unique_hyps.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, &global_mohu_hides, h));
-        mohu_pass1_fallbacks.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, &global_mohu_hides, h));
+        unique_hyps.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, h));
+        mohu_pass1_fallbacks.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, h));
     }
 
     let stage1_top1_text = (!extras.fast_preedit && lm.has_neural())
@@ -2598,7 +2593,6 @@ fn decode_lattice_impl(
             dict,
             lm,
             store,
-            &global_mohu_hides,
             extras.amend_constraints.is_empty(),
             scan.trailing_empty_verbatim,
             scan.trailing_empty_pinyin,
@@ -2855,45 +2849,47 @@ fn apply_fast_phrases(
     *candidates = merged;
 }
 
+fn is_spans_hidden_canon(
+    store: &UserStore,
+    scheme: InputScheme,
+    full_code: Option<&str>,
+    rendered: &str,
+    spans: &[SpanDebug],
+) -> bool {
+    if !store.has_candidate_overrides() {
+        return false;
+    }
+    let canon_full = crate::filter::traditional_to_simplified_cow(rendered);
+    let canon_spans: Vec<(&str, std::borrow::Cow<'_, str>)> = spans
+        .iter()
+        .map(|sp| (sp.raw_code.as_str(), crate::filter::traditional_to_simplified_cow(&sp.surface)))
+        .collect();
+    let span_refs: Vec<(&str, &str)> = canon_spans
+        .iter()
+        .map(|(rc, sf)| (*rc, sf.as_ref()))
+        .collect();
+    store.is_utterance_hidden(scheme, full_code, canon_full.as_ref(), &span_refs)
+}
+
 fn is_hyp_hidden(
     store: &UserStore,
     scheme: InputScheme,
     full_code: Option<&str>,
-    global_mohu_hides: &[String],
     hyp: &BeamHyp,
 ) -> bool {
-    if let Some(fc) = full_code {
-        if store.is_candidate_pinned(scheme, fc, &hyp.rendered) {
-            return false;
-        }
-        if store.is_candidate_hidden(scheme, fc, &hyp.rendered) {
-            return true;
-        }
-    }
-    for sp in &hyp.spans {
-        if !sp.raw_code.is_empty()
-            && !sp.surface.is_empty()
-            && store.is_candidate_hidden(scheme, &sp.raw_code, &sp.surface)
-        {
-            return true;
-        }
-    }
-    if scheme == InputScheme::MohuZrm && !global_mohu_hides.is_empty() {
-        if global_mohu_hides.iter().any(|h| hyp.rendered.contains(h.as_str())) {
-            return true;
-        }
-    }
-    false
+    is_spans_hidden_canon(store, scheme, full_code, &hyp.rendered, &hyp.spans)
 }
 
-fn is_candidate_view_hidden(
+pub(crate) fn is_candidate_view_hidden_for_store(
     store: &UserStore,
     scheme: InputScheme,
     full_code: Option<&str>,
     total_keys: usize,
-    global_mohu_hides: &[String],
     cand: &CandidateView,
 ) -> bool {
+    if !store.has_candidate_overrides() {
+        return false;
+    }
     let cand_code_owned: Option<String> = if cand.consumed_keys == total_keys {
         full_code.map(str::to_string)
     } else if !cand.spans.is_empty() {
@@ -2901,28 +2897,34 @@ fn is_candidate_view_hidden(
     } else {
         None
     };
-    if let Some(ref cc) = cand_code_owned {
-        if store.is_candidate_pinned(scheme, cc, &cand.text) {
-            return false;
-        }
-        if store.is_candidate_hidden(scheme, cc, &cand.text) {
-            return true;
-        }
+    is_spans_hidden_canon(store, scheme, cand_code_owned.as_deref(), &cand.text, &cand.spans)
+}
+
+#[inline]
+fn is_edge_hidden_pre_dp(
+    env: &DecodeEnv<'_>,
+    slice: &str,
+    surface: &str,
+    g_start: usize,
+    g_end: usize,
+    total_keys: usize,
+) -> bool {
+    if !env.store.has_candidate_overrides() {
+        return false;
     }
-    for sp in &cand.spans {
-        if !sp.raw_code.is_empty()
-            && !sp.surface.is_empty()
-            && store.is_candidate_hidden(scheme, &sp.raw_code, &sp.surface)
-        {
-            return true;
-        }
+    let canon = crate::filter::traditional_to_simplified_cow(surface);
+    if g_start == 0
+        && g_end == total_keys
+        && env.store.is_candidate_pinned(env.scheme, slice, canon.as_ref())
+    {
+        return false;
     }
-    if scheme == InputScheme::MohuZrm && !global_mohu_hides.is_empty() {
-        if global_mohu_hides.iter().any(|h| cand.text.contains(h.as_str())) {
-            return true;
-        }
+    if env.store.is_candidate_hidden(env.scheme, slice, canon.as_ref()) {
+        return true;
     }
-    false
+    env.is_mohu_zrm()
+        && canon.chars().count() >= 2
+        && env.store.contains_global_mohu_hide(canon.as_ref())
 }
 
 fn rebuild_preedit_segments_from_top1(
@@ -3123,7 +3125,6 @@ fn apply_candidate_overrides(
     dict: &TigerDict,
     lm: &ZhLm,
     store: &UserStore,
-    global_mohu_hides: &[String],
     allow_pins: bool,
     trailing_empty_verbatim: bool,
     trailing_empty_pinyin: bool,
@@ -3132,9 +3133,10 @@ fn apply_candidate_overrides(
 ) {
     let prev_top0_text = candidates.first().map(|c| c.text.clone());
 
-    // Step (b1): Post-FastPhrase Hide filter (overrides built-in FastPhrase & global MohuZrm sub-phrase matches).
+    // Step (b1): Post-FastPhrase Hide filter (overrides built-in FastPhrase, Traditional variants,
+    // contiguous multi-span windows, and global MohuZrm sub-phrase matches).
     candidates.retain(|c| {
-        !is_candidate_view_hidden(store, scheme, full_dual_code, total_keys, global_mohu_hides, c)
+        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, c)
     });
 
     // Step (b2): Two-stage Pin-at-N placement (Pin > FastPhrase > Learned > Static).
@@ -3197,15 +3199,24 @@ fn apply_candidate_overrides(
                     extracted.push((pin_slot, cand));
                 }
 
-                // Stage 2: Re-insert each Pin at its 1-based target slot without displacing other Pins.
+                // Stage 2: Reserve every distinct requested slot for its winning Pin first, then
+                // distribute colliding Pins among remaining vacancies so an older collision on
+                // slot N never displaces an independently requested Pin at slot N+1.
                 let final_len = full_cands.len() + extracted.len();
                 let mut placed: Vec<Option<CandidateView>> = vec![None; final_len];
                 let mut is_pinned_slot: Vec<bool> = vec![false; final_len];
+                let mut displaced: Vec<(usize, CandidateView)> = Vec::new();
                 for (pin_slot, cand) in extracted {
                     let desired = (pin_slot.saturating_sub(1) as usize).min(final_len - 1);
-                    let target = if placed[desired].is_none() {
-                        desired
-                    } else if let Some(fwd) = ((desired + 1)..final_len).find(|&j| placed[j].is_none()) {
+                    if placed[desired].is_none() {
+                        placed[desired] = Some(cand);
+                        is_pinned_slot[desired] = true;
+                    } else {
+                        displaced.push((desired, cand));
+                    }
+                }
+                for (desired, cand) in displaced {
+                    let target = if let Some(fwd) = ((desired + 1)..final_len).find(|&j| placed[j].is_none()) {
                         fwd
                     } else {
                         (0..desired)
@@ -3794,7 +3805,9 @@ fn populate_dual_edges(
                 let phrase_key = scheme_code_key(env.scheme, slice);
                 for (p_idx, phrase) in env.store.match_inline_phrases(&phrase_key).into_iter().filter(|p| p.enabled).enumerate() {
                     let surface = CompanionAssets::expand_macros(&phrase.content);
-                    if surface.is_empty() {
+                    if surface.is_empty()
+                        || is_edge_hidden_pre_dp(env, slice, &surface, g_start, g_end, total_keys)
+                    {
                         continue;
                     }
                     let ann = Some(if phrase.comment.is_empty() { "自定义短语".into() } else { phrase.comment });
@@ -3839,15 +3852,20 @@ fn populate_dual_edges(
                     env.dict.active_entries_into(slice, allow_single1, dict_entries_buf);
                     let bucket_len = dict_entries_buf.len();
                     let limit = bucket_len.min(scan_limit);
+                    // Hold Gate-1 (`cruise_only_prefix` rescued) & Gate-2 (`idx >= scan_limit` rescued)
+                    // entries in a separate union buffer so rescued entries NEVER consume ordinary
+                    // `take_limit` dictionary slots when `any_tiger_habit` triggers sorting.
+                    let mut rescued_extra: Vec<(CandidateEdge, u64)> = Vec::new();
                     for (idx, entry) in dict_entries_buf[..limit].iter().enumerate() {
                         let is_rescued = !rescued_chars.is_empty() && rescued_chars.contains(&entry.ch);
-                        if entry.cruise_only_prefix && (!env.two_code_pass || env.is_mohu_zrm()) && !is_rescued {
+                        let is_gate1_only = entry.cruise_only_prefix && (!env.two_code_pass || env.is_mohu_zrm());
+                        if is_gate1_only && !is_rescued {
                             continue;
                         }
                         let surface = MiniStr::from_char(entry.ch);
                         if has_overrides
                             && bucket_len > 1
-                            && env.store.is_candidate_hidden(env.scheme, slice, surface.as_str())
+                            && is_edge_hidden_pre_dp(env, slice, surface.as_str(), g_start, g_end, total_keys)
                         {
                             continue;
                         }
@@ -3860,7 +3878,7 @@ fn populate_dual_edges(
                         let user_total = if env.has_user_signals {
                             let cf_habit = env.habit_delta(None, slice, &surface);
                             let extra_bonus = env.extras.span_bonus(&surface);
-                            if cf_habit.abs() > 1e-9 || extra_bonus.abs() > 1e-9 {
+                            if !is_gate1_only && (cf_habit.abs() > 1e-9 || extra_bonus.abs() > 1e-9) {
                                 any_tiger_habit = true;
                             }
                             clamp_jx_user(env.scheme, entry.ch, slice, cf_habit + extra_bonus)
@@ -3868,10 +3886,7 @@ fn populate_dual_edges(
                             0.0
                         };
                         let base_intrinsic = tier_delta + rank_penalty + char_rew + user_total;
-                        if track_mohu_meta {
-                            mohu_sort_meta.push((entry.weight, entry.cruise_only_prefix, user_total > 1e-9 || is_rescued));
-                        }
-                        dst.push(CandidateEdge::new(
+                        let edge = CandidateEdge::new(
                             g_start, g_end, slice, surface, entry.kind, dict_rank,
                             base_intrinsic, None,
                             EdgePayload::Zh {
@@ -3882,23 +3897,27 @@ fn populate_dual_edges(
                                 is_amended: false,
                                 is_rescued,
                             },
-                        ));
+                        );
+                        if is_gate1_only {
+                            rescued_extra.push((edge, entry.weight));
+                        } else {
+                            if track_mohu_meta {
+                                mohu_sort_meta.push((entry.weight, entry.cruise_only_prefix, user_total > 1e-9));
+                            }
+                            dst.push(edge);
+                        }
                     }
-                    // P1-4a Gate 2: explicitly inject rescued confirmed-entity first chars / high-habit
-                    // single chars sitting beyond `scan_limit` before bucket truncation.
+                    // P1-4a Gate 2: collect rescued confirmed-entity first chars / high-habit
+                    // single chars sitting beyond `scan_limit` into `rescued_extra` (unioned AFTER
+                    // ordinary top-`take_limit` selection so no regular slot is ever evicted).
                     if !rescued_chars.is_empty() && bucket_len > limit {
                         for (rel_idx, entry) in dict_entries_buf[limit..].iter().enumerate() {
                             if !rescued_chars.contains(&entry.ch) {
                                 continue;
                             }
-                            if dst[tiger_base..].iter().any(|c| {
-                                matches!(c.payload, EdgePayload::Zh { ch, .. } if ch == entry.ch)
-                            }) {
-                                continue;
-                            }
                             let surface = MiniStr::from_char(entry.ch);
                             if has_overrides
-                                && env.store.is_candidate_hidden(env.scheme, slice, surface.as_str())
+                                && is_edge_hidden_pre_dp(env, slice, surface.as_str(), g_start, g_end, total_keys)
                             {
                                 continue;
                             }
@@ -3916,20 +3935,20 @@ fn populate_dual_edges(
                                 0.0
                             };
                             let base_intrinsic = tier_delta + rank_penalty + char_rew + user_total;
-                            if track_mohu_meta {
-                                mohu_sort_meta.push((entry.weight, entry.cruise_only_prefix, true));
-                            }
-                            dst.push(CandidateEdge::new(
-                                g_start, g_end, slice, surface, entry.kind, dict_rank,
-                                base_intrinsic, None,
-                                EdgePayload::Zh {
-                                    ch: entry.ch,
-                                    is_explicit_short: entry.is_explicit_short,
-                                    tier_delta,
-                                    rank_penalty,
-                                    is_amended: false,
-                                    is_rescued: true,
-                                },
+                            rescued_extra.push((
+                                CandidateEdge::new(
+                                    g_start, g_end, slice, surface, entry.kind, dict_rank,
+                                    base_intrinsic, None,
+                                    EdgePayload::Zh {
+                                        ch: entry.ch,
+                                        is_explicit_short: entry.is_explicit_short,
+                                        tier_delta,
+                                        rank_penalty,
+                                        is_amended: false,
+                                        is_rescued: true,
+                                    },
+                                ),
+                                entry.weight,
                             ));
                         }
                     }
@@ -3963,13 +3982,29 @@ fn populate_dual_edges(
                             dst.truncate(tiger_base + take_limit);
                         } else {
                             // Keep top `take_limit` regular entries intact while guaranteeing every
-                            // Gate-2 rescued edge survives truncation without evicting regular slots.
+                            // rescued edge within `scan_limit` survives truncation.
                             let overflow_rescued: Vec<CandidateEdge> = dst
                                 .drain(tiger_base + take_limit..)
                                 .filter(|c| matches!(c.payload, EdgePayload::Zh { is_rescued: true, .. }))
                                 .collect();
                             dst.extend(overflow_rescued);
                         }
+                    }
+                    for (mut edge, reading_w) in rescued_extra {
+                        let EdgePayload::Zh { ch, .. } = edge.payload else { continue };
+                        if dst[tiger_base..].iter().any(|c| {
+                            matches!(c.payload, EdgePayload::Zh { ch: existing, .. } if existing == ch)
+                        }) {
+                            continue;
+                        }
+                        if tiger_has_unigram {
+                            edge.intrinsic_score += if env.is_mohu_zrm() {
+                                env.dict.fallback_unigram_ln_prob_for_weight(reading_w)
+                            } else {
+                                env.dict.fallback_unigram_ln_prob(ch)
+                            };
+                        }
+                        dst.push(edge);
                     }
                 }
             }
@@ -3983,7 +4018,7 @@ fn populate_dual_edges(
                     } else {
                         en_entry.is_tech || en_entry.surface == slice
                     };
-                    if allow_en_auto {
+                    if allow_en_auto && !is_edge_hidden_pre_dp(env, slice, &en_entry.surface, g_start, g_end, total_keys) {
                         if !tiger_has_unigram {
                             for cand in &mut dst[slot_base..] {
                                 if let EdgePayload::Zh { ch, .. } = cand.payload {
@@ -4042,9 +4077,7 @@ fn populate_dual_edges(
                         let rp1 = -rank_scale * env.config.rank_penalty_beta * ln_rank(r1);
                         let rp2 = -rank_scale * env.config.rank_penalty_beta * ln_rank(r2);
                         let surface = MiniStr::from_chars2(comp.c1, comp.c2);
-                        if env.store.has_candidate_overrides()
-                            && env.store.is_candidate_hidden(env.scheme, slice, surface.as_str())
-                        {
+                        if is_edge_hidden_pre_dp(env, slice, surface.as_str(), g_start, g_end, total_keys) {
                             continue;
                         }
                         let intrinsic = td1 + td2 + rp1 + rp2 + 2.0 * char_rew;
@@ -4067,9 +4100,7 @@ fn populate_dual_edges(
                     if env.is_mohu_zrm() && op.chars.iter().any(|oc| oc.cruise_only) {
                         continue;
                     }
-                    if env.store.has_candidate_overrides()
-                        && env.store.is_candidate_hidden(env.scheme, slice, &op.surface)
-                    {
+                    if is_edge_hidden_pre_dp(env, slice, &op.surface, g_start, g_end, total_keys) {
                         continue;
                     }
                     let plen = op.chars.len();
@@ -4116,9 +4147,8 @@ fn populate_dual_edges(
                 // Unconfirmed 1-hit drafts NEVER enter DP or Stage-2 inputs; they are surfaced
                 // presentation-only strictly below `#1` after Stage-2 via `collect_standalone_draft_hyps`.
                 let ent_key = scheme_code_key(env.scheme, slice);
-                let has_overrides = env.store.has_candidate_overrides();
                 for (surface, weight, confirmations) in env.store.lookup_personal_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
-                    if has_overrides && env.store.is_candidate_hidden(env.scheme, slice, &surface) {
+                    if is_edge_hidden_pre_dp(env, slice, &surface, g_start, g_end, total_keys) {
                         continue;
                     }
                     let chars: Vec<char> = surface.chars().collect();
@@ -4872,6 +4902,7 @@ fn edge_first_cjk(edge: &CandidateEdge) -> Option<char> {
 fn run_beam_dp(
     env: &DecodeEnv<'_>,
     total_keys: usize,
+    full_dual_code: Option<&str>,
     committed_history: &str,
     edges_by_start: &[Vec<CandidateEdge>],
     tail_edges_by_start: &[Vec<CandidateEdge>],
@@ -5391,16 +5422,14 @@ fn run_beam_dp(
     let mut mat_fg_ctx_storage = [(NO_NODE, ResolvedFgCtx::default()); 64];
     let mut mat_fg_ctx_cache = (has_fg && !fast_preedit).then_some(&mut mat_fg_ctx_storage);
     let mut unique_hyps: Vec<BeamHyp> = Vec::with_capacity(materialize_cap);
+    let check_overrides = env.store.has_candidate_overrides();
     for &sf in scored_finals.iter() {
         collect_node_chain(&final_nodes[sf.node_idx], &arena, chain_buf);
         render_chain_into(chain_buf, edges_by_start, tail_edges_by_start, config.pangu_spacing, render_buf);
         let is_new = if materialize_cap <= 16 {
             !unique_hyps.iter().any(|h| h.rendered.as_str() == render_buf.as_str())
-        } else if seen_rendered.contains(render_buf.as_str()) {
-            false
         } else {
-            seen_rendered.insert(render_buf.clone());
-            true
+            !seen_rendered.contains(render_buf.as_str())
         };
         if is_new {
             let rendered = render_buf.clone();
@@ -5408,6 +5437,16 @@ fn run_beam_dp(
                 env, sf.eos_pure_lm, chain_buf, &arena, edges_by_start, tail_edges_by_start,
                 history_last_cjk, prob_cache.as_deref_mut(), mat_fg_ctx_cache.as_deref_mut(),
             );
+            // Exclude hidden hypotheses BEFORE consuming `materialize_cap` so eligible
+            // alternatives refill the pool instead of being starved by high-scoring hidden paths.
+            if check_overrides
+                && is_spans_hidden_canon(env.store, env.scheme, full_dual_code, &rendered, &spans)
+            {
+                continue;
+            }
+            if materialize_cap > 16 {
+                seen_rendered.insert(rendered.clone());
+            }
             let is_full_confirmed_personal_entity = chain_buf.len() == 1 && {
                 let single_edge = edge_for_node(&chain_buf[0], edges_by_start, tail_edges_by_start);
                 matches!(
@@ -5494,8 +5533,17 @@ fn collect_standalone_draft_hyps(
     let mut local_start_edges: Vec<CandidateEdge> = Vec::with_capacity(drafts.len());
     let has_overrides = draft_env.store.has_candidate_overrides();
     for entry in drafts {
-        if has_overrides && draft_env.store.is_candidate_hidden(draft_env.scheme, keys, &entry.surface) {
-            continue;
+        if has_overrides {
+            let canon = crate::filter::traditional_to_simplified_cow(&entry.surface);
+            let pinned = draft_env.store.is_candidate_pinned(draft_env.scheme, keys, canon.as_ref());
+            if !pinned
+                && (draft_env.store.is_candidate_hidden(draft_env.scheme, keys, canon.as_ref())
+                    || (draft_env.is_mohu_zrm()
+                        && canon.chars().count() >= 2
+                        && draft_env.store.contains_global_mohu_hide(canon.as_ref())))
+            {
+                continue;
+            }
         }
         let chars: Vec<char> = entry.surface.chars().collect();
         let plen = chars.len();
@@ -7596,9 +7644,13 @@ pub(crate) fn diagnose_waterfall_segments(
         if !lattice_can_render_any(total_keys, &two_cap, suffix_alts) {
             return None;
         }
+        let wf_full_dual = match segments {
+            [LatticeSegment::Dual { keys }] if keys.len() == total_keys => Some(keys.as_str()),
+            _ => None,
+        };
         let two_pool = max_returned_cands_for(segments, config, lm, active_scheme, true, false);
         let (two_s1, _) = run_beam_dp(
-            &alt_env, total_keys, committed_history, &two_cap, &two_cap_tails,
+            &alt_env, total_keys, wf_full_dual, committed_history, &two_cap, &two_cap_tails,
             None, false, two_pool, true, prob_cache.as_mut(), &mut BeamScratch::default(),
         );
         find_matching_hyp(&two_s1, suffix_alts, config.pangu_spacing).map(|(r, _, _)| r)
@@ -7617,8 +7669,12 @@ pub(crate) fn diagnose_waterfall_segments(
     let max_returned_cands = max_returned_cands_for(segments, config, lm, active_scheme, used_two_code_pass, false);
     let mut nn_scratch: Option<NeuralScratch> = None;
 
+    let wf_full_dual = match segments {
+        [LatticeSegment::Dual { keys }] if keys.len() == total_keys => Some(keys.as_str()),
+        _ => None,
+    };
     let (stage1_all, _) = run_beam_dp(
-        &env, total_keys, committed_history, &cap_edges, &cap_tails,
+        &env, total_keys, wf_full_dual, committed_history, &cap_edges, &cap_tails,
         None, false, max_returned_cands, true, prob_cache_opt.as_mut(), &mut BeamScratch::default(),
     );
     let stage1_rank = find_matching_hyp(&stage1_all, suffix_alts, config.pangu_spacing).map(|(r, _, _)| r);

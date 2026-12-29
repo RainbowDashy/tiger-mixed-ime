@@ -1087,6 +1087,16 @@ pub(crate) fn plan_b_stage1_search(
             if entry.ch == base_ch {
                 continue;
             }
+            if is_amend_replacement_hidden(
+                store,
+                scheme,
+                &top1.spans,
+                &[(span_idx, entry.ch)],
+                Some((span_idx, &full_code)),
+                config.pangu_spacing,
+            ) {
+                continue;
+            }
             total_active_matches += 1;
 
             let entry_w = dict.entry_weight(entry);
@@ -1173,6 +1183,16 @@ pub(crate) fn plan_b_stage1_search(
                     } else {
                         [(span_idx, entry.ch), (nb_idx, nb_entry.ch)]
                     };
+                    if is_amend_replacement_hidden(
+                        store,
+                        scheme,
+                        &top1.spans,
+                        &edits,
+                        Some((span_idx, &full_code)),
+                        config.pangu_spacing,
+                    ) {
+                        continue;
+                    }
                     let casc_delta_lm = local_model.eval_local_delta(
                         &top1.spans,
                         &edits,
@@ -1315,6 +1335,61 @@ pub(crate) struct SpanCharCandidate {
     pub comment: Option<String>,
 }
 
+/// Returns `true` if applying `edits` (and optional `aux_override = (span_idx, full_code)`)
+/// to `base_spans` violates any active `Hide` override (single-char, Traditional variant,
+/// scoped multi-char subphrase, or MohuZrm global wildcard).
+pub(crate) fn is_amend_replacement_hidden(
+    store: &UserStore,
+    scheme: InputScheme,
+    base_spans: &[SpanDebug],
+    edits: &[(usize, char)],
+    aux_override: Option<(usize, &str)>,
+    pangu_spacing: bool,
+) -> bool {
+    if !store.has_candidate_overrides() || edits.is_empty() {
+        return false;
+    }
+    let mut ch_buf = [0u8; 4];
+    for &(idx, ch) in edits {
+        let Some(sp) = base_spans.get(idx) else { continue };
+        let canon_ch = crate::filter::convert_char_t2s(ch);
+        let canon_s = canon_ch.encode_utf8(&mut ch_buf);
+        if !sp.raw_code.is_empty() && store.is_candidate_hidden(scheme, &sp.raw_code, canon_s) {
+            return true;
+        }
+        if let Some((ov_idx, full_code)) = aux_override {
+            if ov_idx == idx
+                && !full_code.is_empty()
+                && full_code != sp.raw_code
+                && store.is_candidate_hidden(scheme, full_code, canon_s)
+            {
+                return true;
+            }
+        }
+    }
+    let rendered = render_modified_sentence(base_spans, edits, pangu_spacing);
+    let canon_rendered = crate::filter::traditional_to_simplified_cow(&rendered);
+    let mut canon_spans: Vec<(&str, std::borrow::Cow<'_, str>)> = Vec::with_capacity(base_spans.len());
+    let mut all_code = String::new();
+    let mut all_have_code = !base_spans.is_empty();
+    for (i, sp) in base_spans.iter().enumerate() {
+        if sp.raw_code.is_empty() {
+            all_have_code = false;
+        } else {
+            all_code.push_str(&sp.raw_code);
+        }
+        let surf = if let Some(&(_, ch)) = edits.iter().find(|&&(ei, _)| ei == i) {
+            std::borrow::Cow::Owned(crate::filter::convert_char_t2s(ch).to_string())
+        } else {
+            crate::filter::traditional_to_simplified_cow(&sp.surface)
+        };
+        canon_spans.push((sp.raw_code.as_str(), surf));
+    }
+    let span_refs: Vec<(&str, &str)> = canon_spans.iter().map(|(rc, sf)| (*rc, sf.as_ref())).collect();
+    let full_code = all_have_code.then_some(all_code.as_str());
+    store.is_utterance_hidden(scheme, full_code, canon_rendered.as_ref(), &span_refs)
+}
+
 /// Build ranked replacement characters for a focused CJK span (`SlotEmpty` or `LockedFocus`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_focused_span_candidates(
@@ -1363,6 +1438,16 @@ pub(crate) fn build_focused_span_candidates(
         if let Some(info) = plan_a.info_for_span(span_index) {
             for &(alt_ch, mass) in &info.confusion_alts {
                 if seen.insert(alt_ch) {
+                    if is_amend_replacement_hidden(
+                        store,
+                        scheme,
+                        &top1.spans,
+                        &[(span_index, alt_ch)],
+                        None,
+                        config.pangu_spacing,
+                    ) {
+                        continue;
+                    }
                     let delta = local_model.eval_local_delta(
                         &top1.spans,
                         &[(span_index, alt_ch)],
@@ -1401,6 +1486,16 @@ pub(crate) fn build_focused_span_candidates(
             continue;
         }
         if !seen.insert(entry.ch) {
+            continue;
+        }
+        if is_amend_replacement_hidden(
+            store,
+            scheme,
+            &top1.spans,
+            &[(span_index, entry.ch)],
+            Some((span_index, &full_code)),
+            config.pangu_spacing,
+        ) {
             continue;
         }
         let delta = local_model.eval_local_delta(

@@ -14,7 +14,7 @@ use crate::{
     compute_bigram_bonus, compute_legacy_habit_weight, forget_bigram_target, BigramSlot,
     CandidateOverrideSlot, DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache,
     NegFeedbackSlot, PersonalEntitySlot, RowMutation, SqliteBatchMutations,
-    CANDIDATE_OVERRIDE_OP_HIDE, MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
+    MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -801,7 +801,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             ],
                         )
                         .map_err(|e| format!("upsert candidate_override: {e}"))?;
-                        if purge_hidden_learning && slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                        if purge_hidden_learning {
                             if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
                                 for sql in [
                                     "DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND surface = ?1",
