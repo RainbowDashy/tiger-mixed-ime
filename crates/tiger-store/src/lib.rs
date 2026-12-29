@@ -4212,6 +4212,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
+            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
             *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
@@ -4296,9 +4297,9 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
-            // Replace HotCache from the authoritative serialized IMMEDIATE transaction snapshot
-            // so concurrent overrides AND rows deleted by another store are reflected cleanly
-            // without short-circuit skips (R6-#1, R6-#2, R7-#1, R7-#2).
+            // Replace HotCache & advance local commit clock monotonically from the authoritative
+            // serialized IMMEDIATE transaction snapshot (R6-#1, R6-#2, R7-#1, R7-#2, R8-#2).
+            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
             *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
@@ -4374,6 +4375,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
+            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
             *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
@@ -4457,6 +4459,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
+            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
             *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
@@ -8571,6 +8574,13 @@ mod tests {
             );
             store_a.flush_checked().unwrap();
 
+            // R8-#1: Stale-cache Store B (whose cache still has the exact Pin A just removed)
+            // writes the hidden entity and flushes BEFORE removing its wildcard Hide: SQLite batch
+            // write MUST enforce persisted Hide predicates and skip inserting it, and Unhide MUST
+            // leave the entity absent from both export and reopen.
+            let _ = store_b.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0));
+            store_b.flush_checked().unwrap();
+
             // Store B removes wildcard Hide `代码`.
             assert!(store_b.unhide_candidate(InputScheme::MohuZrm, None, "代码").unwrap());
             // R7-#1: B's HotCache must reconcile SQLite's deletion of `mohu_zrm:dama -> 代码`
@@ -8714,6 +8724,70 @@ mod tests {
             assert_eq!((kosp_ov.updated_at, kosp_ov.write_gen), (t + 1, 1));
             let peer = UserStore::open_in_memory().unwrap();
             peer.import_sync_snapshot(&exp).unwrap();
+        }
+
+        // R8-#2: Full cache replacement on Pin/Hide must advance local `commit_tick` monotonically
+        // from SQLite so expired drafts loaded from another store are NEVER promoted, and SQLite's
+        // persisted `commit_tick` can NEVER decrease.
+        let db_r8_2 = TempDb::new("p1_3_r8_commit_tick_monotonic_reconcile");
+        {
+            let init = UserStore::open(db_r8_2.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r8_2.path()).unwrap();
+            let store_b = UserStore::open(db_r8_2.path()).unwrap();
+            let store_c = UserStore::open(db_r8_2.path()).unwrap();
+
+            // B stages draft "mztc" -> "奇蛋", advances beyond DRAFT_TTL_TICKS, and flushes.
+            assert!(
+                !store_b
+                    .record_draft_or_promote_with_half_life_ticks(
+                        "mztc",
+                        "奇蛋",
+                        Some(3.0),
+                        DEFAULT_HABIT_HALF_LIFE_TICKS,
+                    )
+                    .draft_ops
+                    .is_empty()
+            );
+            for _ in 0..=(DRAFT_TTL_TICKS + 1) {
+                store_b.advance_commit_tick();
+            }
+            store_b.flush_checked().unwrap();
+            let b_tick = store_b.commit_tick();
+            assert!(b_tick > DRAFT_TTL_TICKS);
+
+            // A performs unrelated Pin -> reloads B's draft AND advances A's local commit_tick.
+            store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).unwrap();
+            assert!(
+                store_a.commit_tick() >= b_tick,
+                "R8-#2: override reconciliation must advance local commit_tick to SQLite's clock"
+            );
+            // A records "mztc" -> "奇蛋": expired draft must NOT promote to permanent entity!
+            let _ = store_a.record_draft_or_promote_with_half_life_ticks(
+                "mztc",
+                "奇蛋",
+                Some(3.0),
+                DEFAULT_HABIT_HALF_LIFE_TICKS,
+            );
+            assert!(
+                store_a
+                    .lookup_personal_entities_with_half_life_ticks("mztc", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R8-#2: expired draft imported during reconciliation must NOT promote to personal_entity"
+            );
+
+            // Store C (at tick 0) advances 1 tick and flushes: SQLite's persisted commit_tick MUST NOT decrease.
+            store_c.advance_commit_tick();
+            store_c.flush_checked().unwrap();
+        }
+        {
+            let reopened = UserStore::open(db_r8_2.path()).unwrap();
+            assert!(
+                reopened.commit_tick() > DRAFT_TTL_TICKS,
+                "R8-#2: SQLite commit_tick must stay monotonic and never decrease"
+            );
         }
 
         // R6-#2: Stale Unpin from Store A must NOT overwrite Store B's newer exact Hide with a tombstone.

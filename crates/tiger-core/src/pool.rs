@@ -2649,5 +2649,43 @@ mod tests {
             Some("写仅"),
             "R7-#3: changed sync_context without snapshot refresh must preserve displayed Stage-1 #2 '写仅'"
         );
+
+        // R8-#3: Changed `sync_context` while in Smart Amend `LockedFocus` (without UI refresh)
+        // must preserve the displayed Amend replacement state so selecting `#1` pins the displayed
+        // replacement (`人`) and keeps preedit intact instead of committing Normal `写仅`.
+        let host9 = AsyncEngineHost::new(neural_flip_engine());
+        let sid9 = host9.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        });
+        for ch in "wfjr".chars() {
+            let _ = host9.process_key(sid9, KeyAction::Char { ch }, false).unwrap();
+        }
+        let locked_snap = host9.process_key(sid9, KeyAction::Left, false).unwrap();
+        assert!(
+            locked_snap
+                .amend_ui
+                .as_ref()
+                .is_some_and(|u| u.digit_pins_only && u.phase == tiger_types::AmendPhase::LockedFocus),
+            "R8-#3 setup: Left must enter LockedFocus with digit_pins_only=true"
+        );
+        let displayed_repl = locked_snap.candidates[0].text.clone();
+        assert!(host9.sync_context(sid9, "我"));
+        assert!(host9.is_in_amend_mode(sid9), "R8-#3: sync_context must preserve active AmendState");
+        let after_sel9 = host9
+            .process_key(sid9, KeyAction::SelectCandidate { index: 1 }, false)
+            .unwrap();
+        assert_eq!(
+            after_sel9.committed, None,
+            "R8-#3: selecting #1 in LockedFocus after sync_context must pin replacement, NOT commit sentence"
+        );
+        assert_eq!(after_sel9.active_key_count, 4, "R8-#3: preedit 'wfjr' must remain intact after pinning");
+        assert!(
+            after_sel9.candidates[0].text.ends_with(&displayed_repl),
+            "R8-#3: pinned replacement '{displayed_repl}' must appear in updated Normal #1, got {:?}",
+            after_sel9.candidates.first().map(|c| &c.text)
+        );
     }
 }

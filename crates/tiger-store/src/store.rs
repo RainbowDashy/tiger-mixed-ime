@@ -46,6 +46,7 @@ pub(crate) struct UpsertCandidateOverrideOutcome {
     pub(crate) applied: bool,
     pub(crate) persisted_cache: Box<HotCache>,
     pub(crate) effective_updated_at: u64,
+    pub(crate) persisted_commit_tick: u64,
 }
 
 pub(crate) enum WriteCmd {
@@ -321,9 +322,74 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, Strin
 }
 
 fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutations) -> rusqlite::Result<()> {
+    // Apply override mutations FIRST so subsequent learning upserts in the same batch (e.g.
+    // SyncSnapshotPersist) evaluate persisted Hide predicates against the post-override state.
+    for ov in &m.overrides {
+        match ov {
+            RowMutation::Upsert((sc, surf), s) => {
+                tx.execute(
+                    "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(scheme_code, surface) DO UPDATE SET
+                         op_kind = excluded.op_kind, pin_slot = excluded.pin_slot,
+                         updated_at = excluded.updated_at, write_gen = excluded.write_gen
+                     WHERE excluded.updated_at > candidate_overrides.updated_at
+                        OR (excluded.updated_at = candidate_overrides.updated_at
+                            AND excluded.write_gen > candidate_overrides.write_gen)
+                        OR (excluded.updated_at = candidate_overrides.updated_at
+                            AND excluded.write_gen = candidate_overrides.write_gen
+                            AND (excluded.op_kind > candidate_overrides.op_kind
+                                 OR (excluded.op_kind = candidate_overrides.op_kind
+                                     AND excluded.pin_slot > candidate_overrides.pin_slot)))",
+                    params![sc, surf, i64::from(s.op_kind), i64::from(s.pin_slot), s.updated_at as i64, s.write_gen as i64],
+                )?;
+            }
+            RowMutation::Delete((sc, surf)) => {
+                tx.execute(
+                    "DELETE FROM candidate_overrides WHERE scheme_code = ?1 AND surface = ?2",
+                    params![sc, surf],
+                )?;
+            }
+        }
+    }
+
+    // R8-#1: Enforce authoritative persisted Hide predicates inside learning-write transactions
+    // so a stale-cache writer cannot reinsert learning hidden by another store's concurrent Hide
+    // or Unpin. Fast O(1) short-circuit when SQLite has zero active Hide rows.
+    let has_learning_upserts = m.habits.iter().any(|r| matches!(r, RowMutation::Upsert(..)))
+        || m.entities.iter().any(|r| matches!(r, RowMutation::Upsert(..)))
+        || m.neg_feedback.iter().any(|r| matches!(r, RowMutation::Upsert(..)))
+        || m.drafts.iter().any(|r| matches!(r, RowMutation::Upsert(..)));
+    let active_overrides: Option<HashMap<String, HashMap<String, CandidateOverrideSlot>>> =
+        if has_learning_upserts {
+            let has_active_hide = tx
+                .query_row(
+                    "SELECT 1 FROM candidate_overrides WHERE op_kind = ?1 LIMIT 1",
+                    params![i64::from(CANDIDATE_OVERRIDE_OP_HIDE)],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if has_active_hide {
+                Some(load_canonical_overrides_from_conn_sql(tx)?.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let is_hidden = |rc: &str, surf: &str| -> bool {
+        active_overrides
+            .as_ref()
+            .is_some_and(|ovs| is_raw_code_surface_hidden_in_map(ovs, rc, surf))
+    };
+
     for h in &m.habits {
         match h {
             RowMutation::Upsert((rc, ctx, surf), s) => {
+                if is_hidden(rc, surf) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen, orig_weight)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -362,6 +428,9 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
     for ent in &m.entities {
         match ent {
             RowMutation::Upsert((rc, surf), s) => {
+                if is_hidden(rc, surf) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -379,6 +448,9 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
     for nf in &m.neg_feedback {
         match nf {
             RowMutation::Upsert((rc, rej, pref), s) => {
+                if is_hidden(rc, pref) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen, orig_weight)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -399,6 +471,9 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
     for dr in &m.drafts {
         match dr {
             RowMutation::Upsert((rc, surf), s) => {
+                if is_hidden(rc, surf) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO draft_phrases (raw_code, surface, hits, pending_jump, regime_tag, last_tick, updated_at, write_gen)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -412,27 +487,6 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
                 tx.execute(
                     "DELETE FROM draft_phrases WHERE raw_code = ?1 AND surface = ?2",
                     params![rc, surf],
-                )?;
-            }
-        }
-    }
-
-    for ov in &m.overrides {
-        match ov {
-            RowMutation::Upsert((sc, surf), s) => {
-                tx.execute(
-                    "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(scheme_code, surface) DO UPDATE SET
-                         op_kind = excluded.op_kind, pin_slot = excluded.pin_slot,
-                         updated_at = excluded.updated_at, write_gen = excluded.write_gen",
-                    params![sc, surf, i64::from(s.op_kind), i64::from(s.pin_slot), s.updated_at as i64, s.write_gen as i64],
-                )?;
-            }
-            RowMutation::Delete((sc, surf)) => {
-                tx.execute(
-                    "DELETE FROM candidate_overrides WHERE scheme_code = ?1 AND surface = ?2",
-                    params![sc, surf],
                 )?;
             }
         }
@@ -499,9 +553,9 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
 
             if idx > start {
                 if batch[start..idx].iter().any(|c| !matches!(c, WriteCmd::Flush { .. })) {
-                    match conn.transaction() {
+                    match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                         Ok(tx) => {
-                            let res: rusqlite::Result<()> = (|| {
+                            let res: rusqlite::Result<u64> = (|| {
                                 for cmd in &batch[start..idx] {
                                     match cmd {
                                         WriteCmd::SetCommitTick { tick } => target_tick = target_tick.max(*tick),
@@ -526,13 +580,26 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                         _ => {}
                                     }
                                 }
-                                if target_tick > persisted_tick {
-                                    tx.execute("INSERT INTO store_meta (key, value) VALUES ('commit_tick', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![target_tick.to_string()])?;
+                                // R8-#2: Never allow a store with a stale local commit clock to
+                                // decrease SQLite's persisted `commit_tick`.
+                                let db_tick = read_meta_u64_tx(&tx, "commit_tick")?.unwrap_or(0).min(MAX_PERSISTENT_U64);
+                                let effective_tick = target_tick.max(db_tick);
+                                if effective_tick > db_tick {
+                                    tx.execute(
+                                        "INSERT INTO store_meta (key, value) VALUES ('commit_tick', ?1)
+                                         ON CONFLICT(key) DO UPDATE SET
+                                             value = CASE WHEN CAST(excluded.value AS INTEGER) > CAST(store_meta.value AS INTEGER)
+                                                          THEN excluded.value ELSE store_meta.value END",
+                                        params![effective_tick.to_string()],
+                                    )?;
                                 }
-                                Ok(())
+                                Ok(effective_tick)
                             })();
-                            match res.and_then(|()| tx.commit()) {
-                                Ok(()) => persisted_tick = target_tick,
+                            match res.and_then(|eff| tx.commit().map(|()| eff)) {
+                                Ok(eff) => {
+                                    persisted_tick = persisted_tick.max(eff);
+                                    target_tick = persisted_tick;
+                                }
                                 Err(e) => {
                                     let msg = format!("tiger-store writer batch failed: {e}");
                                     eprintln!("{msg}");
@@ -805,6 +872,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                         if meta_hlc > max_hlc {
                             max_hlc = meta_hlc;
                         }
+                        let persisted_commit_tick = read_meta_u64(&tx, "commit_tick")?.unwrap_or(0).min(MAX_PERSISTENT_U64);
                         // R6-#2: Validate expected persisted override kind inside the IMMEDIATE
                         // transaction so a stale Unpin/Unhide can never overwrite another store's
                         // newer Hide/Pin with a tombstone.
@@ -823,8 +891,16 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                     applied: false,
                                     persisted_cache: Box::new(fresh_cache),
                                     effective_updated_at: max_hlc.0,
+                                    persisted_commit_tick,
                                 });
                             }
+                        }
+                        // R8-#1 defense-in-depth: before removing an active Hide via tombstone,
+                        // purge any residual learning rows suppressed by the pre-mutation overrides.
+                        if expected_op_kind == Some(CANDIDATE_OVERRIDE_OP_HIDE)
+                            && slot.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
+                        {
+                            purge_hidden_learning_rows_with_overrides_tx(&tx, &overrides)?;
                         }
                         // R7-#4: Reuse checked HLC allocation (`checked_next_hlc`) against the
                         // authoritative persisted clock: carries saturated `(t, M)` into `(t+1, 1)`
@@ -896,13 +972,20 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             applied: true,
                             persisted_cache: Box::new(fresh_cache),
                             effective_updated_at: eff_ts,
+                            persisted_commit_tick,
                         })
                     })();
+                    if let Ok(ref out) = res {
+                        persisted_tick = persisted_tick.max(out.persisted_commit_tick);
+                        target_tick = target_tick.max(persisted_tick);
+                    }
                     let _ = reply.send(res);
                 }
                 WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, hlc_ts, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
                     let res = (|| -> Result<(), String> {
-                        let tx = conn.transaction().map_err(|e| format!("sync import tx: {e}"))?;
+                        let tx = conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|e| format!("sync import tx: {e}"))?;
                         tx.execute(
                             "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                             params![cleared_before_epoch.min(crate::MAX_PERSISTENT_U64).to_string()],
@@ -1232,26 +1315,27 @@ fn load_cache_from_conn(conn: &Connection, schema_version: u32) -> Result<(HotCa
 }
 
 #[allow(clippy::type_complexity)]
-fn load_canonical_overrides_from_conn(
+fn load_canonical_overrides_from_conn_sql(
     conn: &Connection,
-) -> Result<(HashMap<String, HashMap<String, CandidateOverrideSlot>>, bool, (u64, u64)), String> {
+) -> rusqlite::Result<(HashMap<String, HashMap<String, CandidateOverrideSlot>>, bool, (u64, u64))> {
     let mut overrides: HashMap<String, HashMap<String, CandidateOverrideSlot>> = HashMap::new();
     let mut had_non_canonical = false;
     let mut max_hlc = (0u64, 0u64);
-    for (sc, surf, op_kind, pin_slot, ts, wg) in query_rows(
-        conn,
+    let mut stmt = conn.prepare(
         "SELECT scheme_code, surface, op_kind, pin_slot, updated_at, write_gen FROM candidate_overrides",
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.clamp(0, 255) as u8,
-                r.get::<_, i64>(3)?.clamp(0, 255) as u8,
-                r.get::<_, i64>(4)?.max(0) as u64,
-                r.get::<_, i64>(5)?.max(0) as u64,
-            ))
-        },
-    )? {
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?.clamp(0, 255) as u8,
+            r.get::<_, i64>(3)?.clamp(0, 255) as u8,
+            r.get::<_, i64>(4)?.max(0) as u64,
+            r.get::<_, i64>(5)?.max(0) as u64,
+        ))
+    })?;
+    for row in rows {
+        let (sc, surf, op_kind, pin_slot, ts, wg) = row?;
         let pair = (ts.min(crate::MAX_PERSISTENT_U64), wg.min(crate::MAX_PERSISTENT_U64));
         if pair > max_hlc {
             max_hlc = pair;
@@ -1269,6 +1353,13 @@ fn load_canonical_overrides_from_conn(
         }
     }
     Ok((overrides, had_non_canonical, max_hlc))
+}
+
+#[allow(clippy::type_complexity)]
+fn load_canonical_overrides_from_conn(
+    conn: &Connection,
+) -> Result<(HashMap<String, HashMap<String, CandidateOverrideSlot>>, bool, (u64, u64)), String> {
+    load_canonical_overrides_from_conn_sql(conn).map_err(|e| format!("load candidate_overrides: {e}"))
 }
 
 fn purge_hidden_learning_rows_with_overrides_tx(

@@ -1501,17 +1501,20 @@ impl Session {
             self.committed_history = tail;
             self.punct.sync_from_history(&self.committed_history);
             self.last_commit = None;
-            if self.in_amend_mode() {
-                self.amend_state = AmendState::Normal;
-            }
-            self.pending_unpolled_aux2_hold = None;
             self.fast_cache.trim_idle(false);
             self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
             if self.atoms.is_empty() {
+                if self.in_amend_mode() {
+                    self.amend_state = AmendState::Normal;
+                }
+                self.pending_unpolled_aux2_hold = None;
                 self.clear_stage1_display_cache();
                 self.clear_displayed_candidates();
             } else {
+                // R8-#3: Preserve active AmendState (and its displayed replacement shortlist)
+                // across non-snapshot context updates so candidate selection still pins the
+                // displayed replacement instead of unexpectedly committing a Normal sentence.
                 self.mark_displayed_context_stale();
             }
             self.bump_revision();
@@ -1533,14 +1536,14 @@ impl Session {
             self.committed_history = tail;
             self.punct.sync_from_history(&self.committed_history);
             self.last_commit = None;
-            if self.in_amend_mode() {
-                self.amend_state = AmendState::Normal;
-            }
-            self.pending_unpolled_aux2_hold = None;
             self.fast_cache.trim_idle(false);
             self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
             if self.atoms.is_empty() {
+                if self.in_amend_mode() {
+                    self.amend_state = AmendState::Normal;
+                }
+                self.pending_unpolled_aux2_hold = None;
                 self.clear_stage1_display_cache();
                 self.clear_displayed_candidates();
             } else {
