@@ -15,15 +15,25 @@ import json
 import math
 from pathlib import Path
 import re
-import sys
 from typing import Dict, List, Sequence, Set, Tuple
 import urllib.request
 
 TOOLS_DIR = Path(__file__).resolve().parent
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
 
-from colab_common import is_cjk_word, parse_rime_dict_rows  # noqa: E402
+
+def is_cjk_word(text: str) -> bool:
+    return bool(text) and all(0x2E80 <= ord(ch) and not (0xFF00 <= ord(ch) <= 0xFFFF) for ch in text)
+
+
+def parse_rime_dict_rows(path: str | Path) -> list[list[str]]:
+    in_body, rows = False, []
+    with Path(path).open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            if not in_body:
+                in_body = raw_line.strip() == "..."
+            elif (s := raw_line.rstrip("\r\n").strip()) and not s.startswith("#"):
+                rows.append(s.split("\t"))
+    return rows
 
 ROOT_DIR = TOOLS_DIR.parent
 DATA_DIR = ROOT_DIR / "data"

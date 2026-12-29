@@ -14,14 +14,40 @@ import mmap
 import os
 from pathlib import Path
 import struct
-import sys
 import time
 
 TOOLS_DIR = Path(__file__).resolve().parent
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
 
-from colab_common import clamp, is_cjk_cp, load_zh_lm_uxw  # noqa: E402
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return lo if x < lo else (hi if x > hi else x)
+
+
+def is_cjk_cp(cp: int) -> bool:
+    """Match `crates/tiger-core/src/lm.rs::is_cjk_char`."""
+    return (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0x20000 <= cp <= 0x323AF) or (0xF900 <= cp <= 0xFAFF)
+
+
+def load_zh_lm_uxw(path: str | Path) -> tuple[dict[str, float], list[str], dict[str, float]]:
+    p, u_map, x_rows, w_map, seen_x = Path(path), {}, [], {}, set()
+    if not p.exists():
+        return u_map, x_rows, w_map
+    with p.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n").strip()
+            if not line or line.startswith("#") or len(parts := line.split("\t")) < 3:
+                continue
+            tag = parts[0].strip()
+            if tag == "U" and len(parts[1]) == 1 and is_cjk_cp(ord(parts[1])) and math.isfinite(val := float(parts[2].strip())):
+                u_map[parts[1]] = clamp(val, -14.50, -3.60)
+            elif tag == "W" and math.isfinite(val := float(parts[2].strip())):
+                w_map[parts[1]] = val
+            elif tag == "X" and len(parts) >= 4:
+                side, ch, val_s = parts[1].strip(), parts[2], parts[3].strip()
+                if side in ("L", "R") and len(ch) == 1 and math.isfinite(float(val_s)) and (side, ch) not in seen_x:
+                    seen_x.add((side, ch))
+                    x_rows.append(f"X\t{side}\t{ch}\t{val_s}")
+    return u_map, x_rows, w_map
 
 MAGIC = b"TCSKNM03"
 TGRLM04_MAGIC = b"TGRLM04\x00"

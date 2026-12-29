@@ -1,5 +1,14 @@
 # Language model and neural reranker training runbook
 
+> [!IMPORTANT]
+> **Archived offline training scripts:** All offline Colab training, 5-gram building, and teacher-ceiling evaluation scripts (`tools/colab_*.py`, `tools/tgrnn01_common.py`, `tools/tgrnn02_common.py`, `tools/colab_common.py`) and notebooks (`colab/*.ipynb`) have been archived in Git tag **`archive/pre-cleanup-817b426`** (`817b426`). To inspect or reproduce any offline training pipeline from scratch, check them out at any time:
+>
+> ```bash
+> git checkout archive/pre-cleanup-817b426 -- tools/ colab/
+> ```
+>
+> Pre-built runtime binaries (`TGRLM06` / `TGRNN03`) are distributed via Hugging Face [`p0ny/tiger-mixed-ime`](https://huggingface.co/p0ny/tiger-mixed-ime).
+
 This runbook covers reproducing, pruning, distilling, calibrating, and verifying `tiger-mixed-ime`'s language models and core lexicon data:
 
 - Stage-1 Reverse-History Context Trie 5-grams (`TGRLM06`, `TGRLM05`, `TGRLM04`, and `TCSKNM03` v2): `26.88 MiB` `TGRLM06-Max` (`data/tiger-fivegram-tgrlm06-max.bin`, `19,500` vocab, `2.52M` 4+5-grams, `7.58M` 2–5-grams, `100%` `G_2`-root bigram closure, zero-header `G_2`-rank bitpacked `succ_targets`, adaptive `ext_tok`, `5.13×` compression over `TGRLM04-Max`), `21.55 MiB` `TGRLM06` (`data/tiger-fivegram-tgrlm06-21m.bin`, `1.85M` 4+5-grams, `6.11M` 2–5-grams, `6.40×` compression), `96.85 MiB` `TGRLM05-Max` (`data/tiger-fivegram-trie98m.bin`, lossless succinct recompression of `137.99 MiB` `TGRLM04-Max` `tiger-fivegram-trie135m.bin`, `13.40M` 4+5-grams from `680M` decontaminated chars), `48.11 MiB` `TGRLM05` (`data/tiger-fivegram-trie48m.bin`, `4.74M` 4+5-grams), `26.48 MiB` `TGRLM05` (`data/tiger-fivegram-trie25m.bin`, `2.17M` 4+5-grams), `37.79 MiB` `TGRLM04` (`data/tiger-fivegram-trie35m.bin`, `16,500` vocab, `2.25M` 4+5-grams), and `26.53 MiB` bucketed 5-gram (`data/tiger-fivegram-prune25m.bin`), loaded via zero-copy `mmap` in [fivegram.rs](../crates/tiger-core/src/fivegram.rs).
@@ -7,7 +16,7 @@ This runbook covers reproducing, pruning, distilling, calibrating, and verifying
 - Stage-2 BPE neural rerankers (`TGRNN02` v2): compact `e4_l4` (`FLAG_EMB_INT4_G64 | FLAG_EXACT_LOG_Z`, `arch_flags = 127`) models `21.21 MB` `Tiger-Qwen-BPE-8L-v3` (`data/tiger-qwen-bpe-8l-v3.tgrnn`), `25.15 MB` `Tiger-Qwen-BPE-10L` (`data/tiger-qwen-bpe-10l.tgrnn`), and `76.99 MB` `Tiger-Qwen3-16L-768` (`data/tiger-qwen3-16l-768.tgrnn`); plus `e8_l4` models `309.64 MB` `Tiger-Qwen3-0.6B-28L` (`data/tiger-qwen3-0.6b-28l.tgrnn`), `191.57 MB` `Tiger-Qwen3-0.6B-16L` (`data/tiger-qwen3-0.6b-16l.tgrnn`), `28.77 MB` `Tiger-Qwen-BPE-8L` (`data/tiger-qwen-bpe-8l.tgrnn`, SNLM), and `77.43 MB` `Tiger-Qwen-BPE-12L-768` (`data/tiger-qwen-bpe-12l.tgrnn`).
 - Stage-2 compact character rerankers (`TGRNN01` v1): `7.94 MB` `Tiger-Micro-6L` (`data/tiger-micro-6l.tgrnn`) and `3.83 MB` `Tiger-Micro-4L` (`data/tiger-micro-4l.tgrnn`), per-row `int8` character Transformers for memory-constrained deployments.
 - Built-in 3-gram, dual-scheme lexicon, and fast-phrase builders: [tools/distill_builtin_lm.py](../tools/distill_builtin_lm.py) distills `data/zh_lm.tsv` (`U`/`B`/`T`/`W`/`X`), [tools/build_data.py](../tools/build_data.py) builds `data/en_lexicon.tsv`, `data/demo_sentences.json`, and `data/packs/developer/*`, [tools/build_companion_data.py](../tools/build_companion_data.py) builds `data/tiger_roots.tsv`, `data/pinyin_lookup.tsv`, and `data/quick_symbols.tsv`, [tools/gen_fast_phrases.py](../tools/gen_fast_phrases.py) builds Tiger `data/fast_phrases.tsv`, and [tools/build_mohu_zrm_dict.py](../tools/build_mohu_zrm_dict.py) + [tools/build_mohu_zrm_fast_phrases.py](../tools/build_mohu_zrm_fast_phrases.py) build `data/mohu_zrm.dict.yaml` and `data/mohu_zrm_fast_phrases.tsv`.
-- Teacher ceiling evaluator: 8B-14B causal-LM upper-bound scorer and error decomposition ([tools/colab_eval_teacher_ceiling.py](../tools/colab_eval_teacher_ceiling.py)).
+- Teacher ceiling evaluator: 8B-14B causal-LM upper-bound scorer and error decomposition (`tools/colab_eval_teacher_ceiling.py`, archived in `archive/pre-cleanup-817b426`).
 
 For Google Colab machine selection, XLA static-shape rules, OOM prevention, and runtime teardown, read [docs/COLAB.md](COLAB.md). For Stage-2 margin gating, prefix-tree `Tile4x128` / `4x16` SIMD GEMM, `AsyncEngineHost`, orthogonal convex fusion equations, and causal waterfall attribution, see [docs/METHODOLOGY.md](METHODOLOGY.md). For Tiger / Mohu ZRM 2/3/4-code lattice rules and Scheme-A keybindings, see [docs/DESIGN.md](DESIGN.md).
 
@@ -47,7 +56,9 @@ python3 tools/fetch_external_benchmarks.py
 python3 - <<'PY'
 import gzip, json
 from pathlib import Path
-from tools.colab_common import PUNCT_STRIP, is_cjk_cp
+
+PUNCT_STRIP = " \t\r\n。，、！？；：,.!?;:\"'“”‘’（）()【】[]《》<>—…·"
+is_cjk_cp = lambda cp: (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0x20000 <= cp <= 0x323AF) or (0xF900 <= cp <= 0xFAFF)
 
 EVAL_FILES = [
     Path("benchmarks/sentences_suite.tsv"),
@@ -93,7 +104,7 @@ Path("benchmarks/external/hufu_50k_decontam.txt").write_text("\n".join(clean_huf
 PY
 ```
 
-All training scripts ([colab_build_fivegram.py](../tools/colab_build_fivegram.py), [colab_train_tgrnn03.py](../tools/colab_train_tgrnn03.py), [colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py), [colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py), [colab_train_tgrnn02_qwen06b.py](../tools/colab_train_tgrnn02_qwen06b.py), [colab_train_tiger_micro_tpu.py](../tools/colab_train_tiger_micro_tpu.py), and [colab_train_tiger_micro.py](../tools/colab_train_tiger_micro.py)) load `eval_decontam_blocklist.json.gz` via [tools/colab_common.py](../tools/colab_common.py) and drop any clause or sentence matching `blocked_lines` or containing any 5-character CJK window in `blocked_5grams`.
+All archived training scripts (`tools/colab_build_fivegram.py`, `tools/colab_train_tgrnn03.py`, `tools/colab_train_tgrnn02_qwen_bpe.py`, `tools/colab_train_tgrnn02_12l.py`, `tools/colab_train_tgrnn02_qwen06b.py`, `tools/colab_train_tiger_micro_tpu.py`, and `tools/colab_train_tiger_micro.py`, available under `archive/pre-cleanup-817b426`) load `eval_decontam_blocklist.json.gz` via `tools/colab_common.py` and drop any clause or sentence matching `blocked_lines` or containing any 5-character CJK window in `blocked_5grams`.
 
 For gated HuggingFace datasets (`BAAI/CCI3-HQ`, `BAAI/IndustryCorpus2`), accept access terms on HuggingFace and supply `HF_TOKEN` via Colab Secrets (`google.colab.userdata`) or `/content/.hf.env` (`load_hf_token_silently` checks Colab Secrets first, then loads and immediately unlinks `/content/.hf.env`).
 
@@ -158,7 +169,7 @@ TIGER_FIVEGRAM_BIN=/nonexistent cargo run --release --bin sentence-bench -- \
 
 ### Measuring teacher ceilings on Colab GPU
 
-[tools/colab_eval_teacher_ceiling.py](../tools/colab_eval_teacher_ceiling.py) (notebook: [colab/eval_teacher_ceiling.ipynb](../colab/eval_teacher_ceiling.ipynb)) scores unique `(context_prefix, candidate_text, need_closure)` tuples with exact causal-LM token log-probabilities, sets `eos_lp = 0.0` whenever `has_incomplete_tail == true`, guards context-free symmetric substitutions (`你 <-> 您`, `他 <-> 她 <-> 它`), calibrates `(alpha, beta, gamma, margin_tau)` solely on `--dev`, and decomposes remaining errors into `Rerank_Gain`, `Recall_Gap`, and `Bayes_Floor`:
+`tools/colab_eval_teacher_ceiling.py` (notebook: `colab/eval_teacher_ceiling.ipynb`, archived in `archive/pre-cleanup-817b426`) scores unique `(context_prefix, candidate_text, need_closure)` tuples with exact causal-LM token log-probabilities, sets `eos_lp = 0.0` whenever `has_incomplete_tail == true`, guards context-free symmetric substitutions (`你 <-> 您`, `他 <-> 她 <-> 它`), calibrates `(alpha, beta, gamma, margin_tau)` solely on `--dev`, and decomposes remaining errors into `Rerank_Gain`, `Recall_Gap`, and `Bayes_Floor`:
 
 ```bash
 python3 tools/colab_eval_teacher_ceiling.py --self-test
@@ -175,7 +186,7 @@ python3 tools/colab_eval_teacher_ceiling.py \
 
 ## 4. Stage-1 compact 5-gram runbook (High-RAM CPU)
 
-[tools/colab_build_fivegram.py](../tools/colab_build_fivegram.py) (notebook: [colab/build_fivegram.ipynb](../colab/build_fivegram.ipynb)) builds `TGRLM06` (`data/tiger-fivegram-tgrlm06-max.bin` `26.88 MiB`, `data/tiger-fivegram-tgrlm06-21m.bin` `21.55 MiB`, `--format tgrlm06`), `TGRLM05` (`trie98m`/`trie48m`/`trie25m`, `--format tgrlm05`), `TGRLM04` (`trie35m` `37.79 MB`, `trie135m` `137.99 MB` `--max-135m`), or `TCSKNM03` v2 (`prune25m` `26.53 MB`, `--format tcsknm03`) on a Colab `CPU + High-RAM` (`50+ GB` RAM) runtime.
+`tools/colab_build_fivegram.py` (notebook: `colab/build_fivegram.ipynb`, archived in `archive/pre-cleanup-817b426`) builds `TGRLM06` (`data/tiger-fivegram-tgrlm06-max.bin` `26.88 MiB`, `data/tiger-fivegram-tgrlm06-21m.bin` `21.55 MiB`, `--format tgrlm06`), `TGRLM05` (`trie98m`/`trie48m`/`trie25m`, `--format tgrlm05`), `TGRLM04` (`trie35m` `37.79 MB`, `trie135m` `137.99 MB` `--max-135m`), or `TCSKNM03` v2 (`prune25m` `26.53 MB`, `--format tcsknm03`) on a Colab `CPU + High-RAM` (`50+ GB` RAM) runtime.
 
 ```bash
 python3 tools/colab_build_fivegram.py --self-test
@@ -246,9 +257,9 @@ python3 /content/colab_build_fivegram.py \
 
 ## 5. Stage-2 `TGRNN03` and `TGRNN02` BPE reranker runbook (GPU)
 
-### `TGRNN03` hardware-tiled `Tile4x128` + `WHT-128` trainer ([tools/colab_train_tgrnn03.py](../tools/colab_train_tgrnn03.py))
+### `TGRNN03` hardware-tiled `Tile4x128` + `WHT-128` trainer (`tools/colab_train_tgrnn03.py`, archived in `archive/pre-cleanup-817b426`)
 
-[tools/colab_train_tgrnn03.py](../tools/colab_train_tgrnn03.py) (sharing [tools/tgrnn02_common.py](../tools/tgrnn02_common.py)) trains and exports intact-geometry `TGRNN03` v3 models (`arch_flags = 439`: `FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN`) targeting [neural.rs](../crates/tiger-core/src/neural.rs):
+`tools/colab_train_tgrnn03.py` (sharing `tools/tgrnn02_common.py`, check out via `git checkout archive/pre-cleanup-817b426 -- tools/`) trains and exports intact-geometry `TGRNN03` v3 models (`arch_flags = 439`: `FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN`) targeting [neural.rs](../crates/tiger-core/src/neural.rs):
 
 - **Ceiling Tier (`Tiger-Qwen3-TGRNN03-20L`, `145.10 MiB`, `data/tiger-qwen3-tgrnn03-20l.tgrnn`):** intact-width `Qwen3-0.6B` (`d_model = 1024`, `16Q / 8KV`, `explicit_head_dim = 128`, `vocab = 32,768` CJK-first BPE) trained via `--phase pipeline_20l`: (1) `init_28l` intact 28L init + Step-0 5/5 sanity preflight, (2) `kl_prune_20l` iterative 2-layer-at-a-time Lattice-KL pruning (`28L -> 26L -> 24L -> 22L -> 20L`), (3) `swiglu_prune_20l` `2,048`-clause calibration-activation SwiGLU channel pruning (`d_ff: 3072 -> 2048`) with closed-form `float64` ridge `w_down` refit, (4) `heal_20l` online-KL `Qwen3-8B` healing, and (5) `qat_20l` `WHT-128` `Tile4x128` `Exact-Z` QAT + weight soup + joint 4-regime 5-fold CV calibration (`[3g_std, 3g_2code, 5g_std, 5g_2code]`, `beta_seg = 1.0`, `char_gamma = 0.0`, live `bo_boost_mult` and `top0_isolated_2char_w` gating over `chime_dev` + decontaminated `val_mod=20` multi-domain lattices).
 - **Compact Default Tier (`Tiger-Qwen3-TGRNN03-10L`, `22.66 MiB`, `data/tiger-qwen3-tgrnn03-10l.tgrnn`; optional `Tiger-Qwen3-TGRNN03-12L`, `~35.2 MiB`, `data/tiger-qwen3-tgrnn03-12l.tgrnn`):** `24,576`-vocab CJK-first compound BPE (`10L` `d=512` `8Q/4KV` `head_dim=64` `d_ff=1536`, or `12L` `d=640` `10Q/2KV` `head_dim=64` `d_ff=1792`), trained from scratch via `--phase pipeline_10l` / `pipeline_12l` (`init_{10l,12l}` -> `distill_{10l,12l}` native BF16 `Qwen3-8B` online-KL -> `qat_{10l,12l}` `WHT-128` `Tile4x128` `Exact-Z` QAT + joint 4-regime 5-fold CV export).
@@ -285,13 +296,13 @@ python3 /content/colab_train_tgrnn03.py \
 - Header bytes `204..232`: independent 4th regime `3g_2code` parameters `(alpha_3g_2code, eos_w_3g_2code, gate_tau_3g_2code, lambda_3g_2code, gamma_3g_2code, bo_gate_3g_2code): [f32; 6]` followed by `bos_char_scale_5g: f32` at `228..232` (`232..256` zero-padded).
 - `272 B` `Tile4x128` weight layout (`16 B`-aligned, `cols >= 128 && cols % 128 == 0`, `padded_rows = (rows + 3) & !3`): each `[4 x 128]` tile packs `0..8`: `scales: [f16; 4]`, `8..16`: `zero_biases: [f16; 4]` (`w = scale * s_w + zero_bias`, `s_w in [-8, +7]`), and `16..272`: four `64 B` row blocks using half-group unit-stride nibble packing (`low nibble = col p`, `high nibble = col p + 64`). When `FLAG_WHT128_WDOWN` is set, every `w_down` matrix is pre-rotated along its input dimension by block-128 orthogonal Walsh-Hadamard transform (`fwht128_numpy`) so inference applies a single in-place `fwht128_in_place` after SwiGLU.
 
-### `TGRNN02` v2 trainers ([tools/tgrnn02_common.py](../tools/tgrnn02_common.py))
+### `TGRNN02` v2 trainers (`tools/tgrnn02_common.py`, archived in `archive/pre-cleanup-817b426`)
 
-Three `TGRNN02` (`e4_l4` / `e8_l4`) trainers share [tools/tgrnn02_common.py](../tools/tgrnn02_common.py) and target [neural.rs](../crates/tiger-core/src/neural.rs):
+Three `TGRNN02` (`e4_l4` / `e8_l4`) trainers share `tools/tgrnn02_common.py` (archived in `archive/pre-cleanup-817b426`) and target [neural.rs](../crates/tiger-core/src/neural.rs):
 
-- `Tiger-Qwen-BPE-8L-v3` (`21.21 MB`, `data/tiger-qwen-bpe-8l-v3.tgrnn`) and `Tiger-Qwen-BPE-10L` (`25.15 MB`, `data/tiger-qwen-bpe-10l.tgrnn`): `8L` / `10L`, `d_model = 512`, `8Q / 4KV` (`head_dim = 64`), `d_ff = 1536`, `vocab = 16,384` CJK-first merge-closed Qwen3 BPE, `QK-Norm`, tied `Group-64 4-bit` embeddings (`FLAG_EMB_INT4_G64`), `Group-64 4-bit` layers, and `Exact-Z` (`arch_flags = 127`); plus `Tiger-Qwen-BPE-8L` (`28.77 MB`, `e8_l4` SNLM `arch_flags = 31`). Trained via [tools/colab_train_tgrnn02_qwen_bpe.py](../tools/colab_train_tgrnn02_qwen_bpe.py) (`10L` RoPE-aligned GQA SVD + online KL + lattice QAT -> BI-pruned `8L-v3`).
-- `Tiger-Qwen3-16L-768` (`76.99 MB`, `data/tiger-qwen3-16l-768.tgrnn`, `16L` `d_model = 768` `12Q / 4KV` `vocab = 16,384` `e4_l4` Exact-Z `arch_flags = 127`, trained via `--phase train_16l_768` in [tools/colab_train_tgrnn02_qwen06b.py](../tools/colab_train_tgrnn02_qwen06b.py)) and `Tiger-Qwen-BPE-12L-768` (`77.43 MB`, `data/tiger-qwen-bpe-12l.tgrnn`, `12L` `d_model = 768` `vocab = 32,768` `e8_l4` SNLM, trained via [tools/colab_train_tgrnn02_12l.py](../tools/colab_train_tgrnn02_12l.py)).
-- `Tiger-Qwen3-0.6B-28L` (`309.64 MB`, `data/tiger-qwen3-0.6b-28l.tgrnn`) and `Tiger-Qwen3-0.6B-16L` (`191.57 MB`, `data/tiger-qwen3-0.6b-16l.tgrnn`): intact-width `Qwen3-0.6B` (`d_model = 1024`, `16Q / 8KV`, `explicit_head_dim = 128`, `d_ff = 3072`), CJK-first `32,768`-vocab BPE (`9,004` single CJK chars + `~16.5K` Chinese compound merges), `"。"` BOS/EOS framing, and `arch_flags = 63` (`31 | FLAG_EXACT_LOG_Z`). Trained via [tools/colab_train_tgrnn02_qwen06b.py](../tools/colab_train_tgrnn02_qwen06b.py).
+- `Tiger-Qwen-BPE-8L-v3` (`21.21 MB`, `data/tiger-qwen-bpe-8l-v3.tgrnn`) and `Tiger-Qwen-BPE-10L` (`25.15 MB`, `data/tiger-qwen-bpe-10l.tgrnn`): `8L` / `10L`, `d_model = 512`, `8Q / 4KV` (`head_dim = 64`), `d_ff = 1536`, `vocab = 16,384` CJK-first merge-closed Qwen3 BPE, `QK-Norm`, tied `Group-64 4-bit` embeddings (`FLAG_EMB_INT4_G64`), `Group-64 4-bit` layers, and `Exact-Z` (`arch_flags = 127`); plus `Tiger-Qwen-BPE-8L` (`28.77 MB`, `e8_l4` SNLM `arch_flags = 31`). Trained via `tools/colab_train_tgrnn02_qwen_bpe.py` (`10L` RoPE-aligned GQA SVD + online KL + lattice QAT -> BI-pruned `8L-v3`).
+- `Tiger-Qwen3-16L-768` (`76.99 MB`, `data/tiger-qwen3-16l-768.tgrnn`, `16L` `d_model = 768` `12Q / 4KV` `vocab = 16,384` `e4_l4` Exact-Z `arch_flags = 127`, trained via `--phase train_16l_768` in `tools/colab_train_tgrnn02_qwen06b.py`) and `Tiger-Qwen-BPE-12L-768` (`77.43 MB`, `data/tiger-qwen-bpe-12l.tgrnn`, `12L` `d_model = 768` `vocab = 32,768` `e8_l4` SNLM, trained via `tools/colab_train_tgrnn02_12l.py`).
+- `Tiger-Qwen3-0.6B-28L` (`309.64 MB`, `data/tiger-qwen3-0.6b-28l.tgrnn`) and `Tiger-Qwen3-0.6B-16L` (`191.57 MB`, `data/tiger-qwen3-0.6b-16l.tgrnn`): intact-width `Qwen3-0.6B` (`d_model = 1024`, `16Q / 8KV`, `explicit_head_dim = 128`, `d_ff = 3072`), CJK-first `32,768`-vocab BPE (`9,004` single CJK chars + `~16.5K` Chinese compound merges), `"。"` BOS/EOS framing, and `arch_flags = 63` (`31 | FLAG_EXACT_LOG_Z`). Trained via `tools/colab_train_tgrnn02_qwen06b.py`.
 
 ```bash
 # Offline zero-GPU verification (< 2s each)
@@ -327,10 +338,10 @@ gunzip -kf /content/ckpt_tgrnn02/corpus_16k_1200k.npy.gz
 
 ## 6. Compact `TGRNN01` character reranker runbook (TPU and GPU)
 
-Two `TGRNN01` v1 trainers share [tools/tgrnn01_common.py](../tools/tgrnn01_common.py) for deployments under `10 MB`:
+Two `TGRNN01` v1 trainers share `tools/tgrnn01_common.py` (archived in `archive/pre-cleanup-817b426`) for deployments under `10 MB`:
 
-- `Tiger-Micro-6L` (`7.94 MB`, `data/tiger-micro-6l.tgrnn`): `6L`, `d_model = 256`, `4Q / 2KV` (`head_dim = 64`), `d_ff = 512`. Pure-JAX static-shape trainer ([tools/colab_train_tiger_micro_tpu.py](../tools/colab_train_tiger_micro_tpu.py), [colab/train_tiger_micro_tpu.ipynb](../colab/train_tiger_micro_tpu.ipynb)) for Colab `TPU v6e-1` or CUDA GPUs.
-- `Tiger-Micro-4L` (`3.83 MB`, `data/tiger-micro-4l.tgrnn`): `4L`, `d_model = 160`, `4Q / 2KV` (`head_dim = 40`), `d_ff = 384`. PyTorch trainer ([tools/colab_train_tiger_micro.py](../tools/colab_train_tiger_micro.py), [colab/train_tiger_micro.ipynb](../colab/train_tiger_micro.ipynb)) for Colab `G4 / A100 / L4`.
+- `Tiger-Micro-6L` (`7.94 MB`, `data/tiger-micro-6l.tgrnn`): `6L`, `d_model = 256`, `4Q / 2KV` (`head_dim = 64`), `d_ff = 512`. Pure-JAX static-shape trainer (`tools/colab_train_tiger_micro_tpu.py`, `colab/train_tiger_micro_tpu.ipynb`) for Colab `TPU v6e-1` or CUDA GPUs.
+- `Tiger-Micro-4L` (`3.83 MB`, `data/tiger-micro-4l.tgrnn`): `4L`, `d_model = 160`, `4Q / 2KV` (`head_dim = 40`), `d_ff = 384`. PyTorch trainer (`tools/colab_train_tiger_micro.py`, `colab/train_tiger_micro.ipynb`) for Colab `G4 / A100 / L4`.
 
 ```bash
 python3 tools/colab_train_tiger_micro_tpu.py --self-test

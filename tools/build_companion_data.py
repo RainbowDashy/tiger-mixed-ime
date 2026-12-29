@@ -3,14 +3,21 @@
 
 from __future__ import annotations
 
-import argparse, os, sys
+import argparse, os
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
 
-from colab_common import parse_rime_dict_rows  # noqa: E402
+
+def parse_rime_dict_rows(path: str | Path) -> list[list[str]]:
+    in_body, rows = False, []
+    with Path(path).open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            if not in_body:
+                in_body = raw_line.strip() == "..."
+            elif (s := raw_line.rstrip("\r\n").strip()) and not s.startswith("#"):
+                rows.append(s.split("\t"))
+    return rows
 
 ROOT = TOOLS_DIR.parent
 DATA_DIR = ROOT / "data"
