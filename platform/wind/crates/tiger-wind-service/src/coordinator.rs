@@ -5596,12 +5596,19 @@ mod tests {
             suffix: format!("_p1_priv_{seq}"),
             write_timeout_ms: 1000,
         }));
-        // Simulate Unix UDS push: server assigns sequential tokens (1, 2) with `active_token == 0`,
-        // while macOS/Linux `handle_focus_gained` supplies a nonzero IC focus token `(1001<<32)|1`.
-        let rx_stale = push.attach_capture_client(1);
-        let rx_live = push.attach_capture_client(2);
-        push.set_active_token(0);
         let client_focus: u64 = (1001u64 << 32) | 1;
+        let rx_stale = push.attach_capture_client(1);
+        #[cfg(windows)]
+        let rx_live = push.attach_capture_client(client_focus);
+        #[cfg(not(windows))]
+        let rx_live = {
+            // Simulate Unix UDS push: server assigns sequential tokens (1, 2) with
+            // `active_token == 0`, while macOS/Linux `handle_focus_gained` supplies a
+            // nonzero IC focus token `(1001<<32)|1`.
+            let rx = push.attach_capture_client(2);
+            push.set_active_token(0);
+            rx
+        };
         let (tx, _ui_rx) = mpsc::channel();
         let test_dir = std::env::temp_dir().join(format!(
             "tiger_wind_p1_priv_{}_{}",
@@ -5619,7 +5626,7 @@ mod tests {
             false,
             None,
         );
-        // Focus client with nonzero macOS/Linux IC token.
+        // Focus client with nonzero focus token.
         let _ = coord.handle_focus_gained(&FocusData {
             x: 100,
             y: 100,
@@ -5638,19 +5645,48 @@ mod tests {
         while rx_stale.try_recv().is_ok() {}
         while rx_live.try_recv().is_ok() {}
 
-        // Round 2 P1 #2: on Unix, nonzero focus tokens must deliver via single-recipient routing
-        // to the active UDS connection (never silently dropped, never broadcast to stale clients).
         let frame = encode_update_composition("ab cd", 5);
-        coord.push_composition_to_client(client_focus, &frame);
-        assert_eq!(
-            rx_live.try_recv().ok(),
-            Some(frame),
-            "Unix private composition update must reach active UDS client even with nonzero IC token"
-        );
-        assert!(
-            rx_stale.try_recv().is_err(),
-            "stale/unrelated client must NEVER receive private composition updates"
-        );
+        #[cfg(windows)]
+        {
+            // Windows TSF clients handshake their exact `client_token`: private composition
+            // updates route exclusively via `push_to_token(active_client, frame)` (skipping
+            // `active_client == 0` and unmatched tokens, never broadcasting to stale clients).
+            coord.push_composition_to_client(0, &frame);
+            assert!(
+                rx_live.try_recv().is_err() && rx_stale.try_recv().is_err(),
+                "Windows private composition update with zero token must be skipped"
+            );
+            coord.push_composition_to_client((9999u64 << 32) | 1, &frame);
+            assert!(
+                rx_live.try_recv().is_err() && rx_stale.try_recv().is_err(),
+                "Windows private composition update with unknown token must not fallback/broadcast"
+            );
+            coord.push_composition_to_client(client_focus, &frame);
+            assert_eq!(
+                rx_live.try_recv().ok(),
+                Some(frame),
+                "Windows private composition update must reach exact matched TSF client_token"
+            );
+            assert!(
+                rx_stale.try_recv().is_err(),
+                "stale/unrelated client must NEVER receive private composition updates"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            // Round 2 P1 #2: on Unix, nonzero focus tokens must deliver via single-recipient routing
+            // to the active UDS connection (never silently dropped, never broadcast to stale clients).
+            coord.push_composition_to_client(client_focus, &frame);
+            assert_eq!(
+                rx_live.try_recv().ok(),
+                Some(frame),
+                "Unix private composition update must reach active UDS client even with nonzero IC token"
+            );
+            assert!(
+                rx_stale.try_recv().is_err(),
+                "stale/unrelated client must NEVER receive private composition updates"
+            );
+        }
 
         // Finding 4: stale mouse pin rejected by `should_apply_snapshot` (even when `process_key`
         // returns an Amend pin snapshot with `committed == ""`, `has_new == true`, and
