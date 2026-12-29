@@ -3299,7 +3299,11 @@ impl Session {
             0.0
         };
         let override_total_jump = if effective_is_override {
-            (top1_score_gap + 0.65).clamp(1.0, 5.5)
+            if chosen.is_regime_fallback || baseline_cand.is_some_and(|b| b.is_regime_fallback) {
+                2.2
+            } else {
+                (top1_score_gap + 0.65).clamp(1.0, 5.5)
+            }
         } else if matched_pending.is_some() {
             2.2
         } else {
@@ -6589,6 +6593,7 @@ impl Session {
                         consumed_keys: hold.base_decode.active_key_count,
                         diff_ranges: Vec::new(),
                         amend_span_index: Some(c.span_index),
+                        is_regime_fallback: false,
                     }
                 })
                 .collect();
@@ -6695,6 +6700,7 @@ impl Session {
                 consumed_keys: active_keys,
                 diff_ranges: Vec::new(),
                 amend_span_index: Some(c.span_index),
+                is_regime_fallback: false,
             }
         };
 
@@ -6749,6 +6755,7 @@ impl Session {
                             consumed_keys: span_key_len,
                             diff_ranges: Vec::new(),
                             amend_span_index: Some(*focus_span_index),
+                            is_regime_fallback: false,
                         }
                     })
                     .collect();

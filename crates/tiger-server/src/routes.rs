@@ -1,8 +1,10 @@
 use serde::Serialize;
 use tiger_core::AsyncEngineHost;
 use tiger_types::{
-    ClearHabitsRequest, DecodeConfig, DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse,
-    TogglePackRequest, TogglePackResponse, UpsertPhraseRequest, UserSyncSnapshot,
+    CandidateOverridesResponse, ClearHabitsRequest, DecodeConfig, DeletePhraseRequest,
+    ForgetHabitRequest, ForgetHabitResponse, HideCandidateRequest, PinCandidateRequest,
+    TogglePackRequest, TogglePackResponse, UnhideCandidateRequest, UnpinCandidateRequest,
+    UpsertPhraseRequest, UserSyncSnapshot,
 };
 
 use crate::http::{parse_json, parse_json_or_default, HttpRequest, HttpResponse};
@@ -109,6 +111,70 @@ pub fn dispatch_shared_api(host: &AsyncEngineHost, req: &HttpRequest) -> Option<
                         "Internal Server Error",
                     )
                 }
+            }
+            Err(resp) => resp,
+        },
+        ("GET", "/api/overrides") => HttpResponse::json(
+            200,
+            "OK",
+            &CandidateOverridesResponse {
+                overrides: host.list_candidate_overrides(None),
+                summary: host.engine().user_store_summary(),
+            },
+        ),
+        ("POST", "/api/overrides/pin") => match parse_json::<PinCandidateRequest>(&req.body, "PinCandidateRequest") {
+            Ok(r) => {
+                let scheme = r.input_scheme.unwrap_or_else(|| host.default_config().input_scheme);
+                json_res(
+                    host.pin_candidate_at(scheme, &r.code, &r.surface, r.pin_slot).map(|_| CandidateOverridesResponse {
+                        overrides: host.list_candidate_overrides(None),
+                        summary: host.engine().user_store_summary(),
+                    }),
+                    400,
+                    "Bad Request",
+                )
+            }
+            Err(resp) => resp,
+        },
+        ("POST", "/api/overrides/unpin") => match parse_json::<UnpinCandidateRequest>(&req.body, "UnpinCandidateRequest") {
+            Ok(r) => {
+                let scheme = r.input_scheme.unwrap_or_else(|| host.default_config().input_scheme);
+                json_res(
+                    host.unpin_candidate(scheme, &r.code, &r.surface).map(|_| CandidateOverridesResponse {
+                        overrides: host.list_candidate_overrides(None),
+                        summary: host.engine().user_store_summary(),
+                    }),
+                    400,
+                    "Bad Request",
+                )
+            }
+            Err(resp) => resp,
+        },
+        ("POST", "/api/overrides/hide") => match parse_json::<HideCandidateRequest>(&req.body, "HideCandidateRequest") {
+            Ok(r) => {
+                let scheme = r.input_scheme.unwrap_or_else(|| host.default_config().input_scheme);
+                json_res(
+                    host.hide_candidate(scheme, r.code.as_deref(), &r.surface).map(|_| CandidateOverridesResponse {
+                        overrides: host.list_candidate_overrides(None),
+                        summary: host.engine().user_store_summary(),
+                    }),
+                    400,
+                    "Bad Request",
+                )
+            }
+            Err(resp) => resp,
+        },
+        ("POST", "/api/overrides/unhide") => match parse_json::<UnhideCandidateRequest>(&req.body, "UnhideCandidateRequest") {
+            Ok(r) => {
+                let scheme = r.input_scheme.unwrap_or_else(|| host.default_config().input_scheme);
+                json_res(
+                    host.unhide_candidate(scheme, r.code.as_deref(), &r.surface).map(|_| CandidateOverridesResponse {
+                        overrides: host.list_candidate_overrides(None),
+                        summary: host.engine().user_store_summary(),
+                    }),
+                    400,
+                    "Bad Request",
+                )
             }
             Err(resp) => resp,
         },

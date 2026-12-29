@@ -12,8 +12,9 @@ use tiger_types::{
 
 use crate::{
     compute_bigram_bonus, compute_legacy_habit_weight, forget_bigram_target, BigramSlot,
-    DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot,
-    RowMutation, SqliteBatchMutations, MOHU_ZRM_CODE_PREFIX,
+    CandidateOverrideSlot, DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache,
+    NegFeedbackSlot, PersonalEntitySlot, RowMutation, SqliteBatchMutations,
+    CANDIDATE_OVERRIDE_OP_HIDE, MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -73,6 +74,15 @@ pub(crate) enum WriteCmd {
         hlc_ts: u64,
         causal_gen: u64,
         clear_inline_phrases: bool,
+        reply: SyncSender<Result<(), String>>,
+    },
+    UpsertCandidateOverride {
+        scheme_code: String,
+        surface: String,
+        slot: CandidateOverrideSlot,
+        purge_hidden_learning: bool,
+        hlc_ts: u64,
+        causal_gen: u64,
         reply: SyncSender<Result<(), String>>,
     },
     SyncSnapshotPersist {
@@ -148,7 +158,7 @@ fn upsert_meta_hlc_pair(tx: &rusqlite::Transaction<'_>, hlc_ts: u64, causal_gen:
 
 fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, String> {
     let mut ver = read_meta_u64(conn, "schema_version")?.unwrap_or(0) as u32;
-    if ver >= 5 { return Ok(ver); }
+    if ver >= 6 { return Ok(ver); }
 
     let tx = conn.transaction().map_err(|e| format!("Schema migration tx failed: {e}"))?;
     if ver < 2 {
@@ -284,12 +294,20 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, Strin
                 .map_err(|e| format!("Failed migrating {table}.orig_weight: {e}"))?;
             }
         }
+        ver = 5;
     }
 
-    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '5') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
+    if ver < 6 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS candidate_overrides (scheme_code TEXT NOT NULL, surface TEXT NOT NULL, op_kind INTEGER NOT NULL, pin_slot INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scheme_code, surface));",
+        )
+        .map_err(|e| format!("Schema v6 candidate_overrides: {e}"))?;
+    }
+
+    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '6') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
         .map_err(|e| format!("Record schema_version: {e}"))?;
     tx.commit().map_err(|e| format!("Commit schema migration: {e}"))?;
-    Ok(5)
+    Ok(6)
 }
 
 fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutations) -> rusqlite::Result<()> {
@@ -384,6 +402,27 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
                 tx.execute(
                     "DELETE FROM draft_phrases WHERE raw_code = ?1 AND surface = ?2",
                     params![rc, surf],
+                )?;
+            }
+        }
+    }
+
+    for ov in &m.overrides {
+        match ov {
+            RowMutation::Upsert((sc, surf), s) => {
+                tx.execute(
+                    "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(scheme_code, surface) DO UPDATE SET
+                         op_kind = excluded.op_kind, pin_slot = excluded.pin_slot,
+                         updated_at = excluded.updated_at, write_gen = excluded.write_gen",
+                    params![sc, surf, i64::from(s.op_kind), i64::from(s.pin_slot), s.updated_at as i64, s.write_gen as i64],
+                )?;
+            }
+            RowMutation::Delete((sc, surf)) => {
+                tx.execute(
+                    "DELETE FROM candidate_overrides WHERE scheme_code = ?1 AND surface = ?2",
+                    params![sc, surf],
                 )?;
             }
         }
@@ -743,6 +782,54 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                     })();
                     let _ = reply.send(res);
                 }
+                WriteCmd::UpsertCandidateOverride { scheme_code, surface, slot, purge_hidden_learning, hlc_ts, causal_gen, reply } => {
+                    let res = (|| -> Result<(), String> {
+                        let tx = conn.transaction().map_err(|e| format!("candidate_override tx: {e}"))?;
+                        tx.execute(
+                            "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(scheme_code, surface) DO UPDATE SET
+                                 op_kind = excluded.op_kind, pin_slot = excluded.pin_slot,
+                                 updated_at = excluded.updated_at, write_gen = excluded.write_gen",
+                            params![
+                                &scheme_code,
+                                &surface,
+                                i64::from(slot.op_kind),
+                                i64::from(slot.pin_slot),
+                                slot.updated_at as i64,
+                                slot.write_gen as i64
+                            ],
+                        )
+                        .map_err(|e| format!("upsert candidate_override: {e}"))?;
+                        if purge_hidden_learning && slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                            if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
+                                for sql in [
+                                    "DELETE FROM personal_entities WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND surface = ?1",
+                                    "DELETE FROM draft_phrases WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND surface = ?1",
+                                    "DELETE FROM code_habits WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND surface = ?1",
+                                    "DELETE FROM negative_feedback WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND preferred_surface = ?1",
+                                ] {
+                                    tx.execute(sql, params![&surface])
+                                        .map_err(|e| format!("purge global hidden learning: {e}"))?;
+                                }
+                            } else {
+                                for sql in [
+                                    "DELETE FROM personal_entities WHERE raw_code = ?1 AND surface = ?2",
+                                    "DELETE FROM draft_phrases WHERE raw_code = ?1 AND surface = ?2",
+                                    "DELETE FROM code_habits WHERE raw_code = ?1 AND surface = ?2",
+                                    "DELETE FROM negative_feedback WHERE raw_code = ?1 AND preferred_surface = ?2",
+                                ] {
+                                    tx.execute(sql, params![&scheme_code, &surface])
+                                        .map_err(|e| format!("purge hidden learning: {e}"))?;
+                                }
+                            }
+                        }
+                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                            .map_err(|e| format!("candidate_override hlc: {e}"))?;
+                        tx.commit().map_err(|e| format!("candidate_override commit: {e}"))
+                    })();
+                    let _ = reply.send(res);
+                }
                 WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, hlc_ts, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
                     let res = (|| -> Result<(), String> {
                         let tx = conn.transaction().map_err(|e| format!("sync import tx: {e}"))?;
@@ -816,6 +903,7 @@ impl SqliteBackend {
              CREATE TABLE IF NOT EXISTS negative_feedback (raw_code TEXT NOT NULL, rejected_surface TEXT NOT NULL, preferred_surface TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (raw_code, rejected_surface, preferred_surface));
              CREATE TABLE IF NOT EXISTS personal_entities (raw_code TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL, confirmations INTEGER NOT NULL, last_tick INTEGER NOT NULL, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (raw_code, surface));
              CREATE TABLE IF NOT EXISTS draft_phrases (raw_code TEXT NOT NULL, surface TEXT NOT NULL, hits INTEGER NOT NULL, pending_jump REAL NOT NULL DEFAULT 0.0, regime_tag INTEGER NOT NULL DEFAULT 0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (raw_code, surface));
+             CREATE TABLE IF NOT EXISTS candidate_overrides (scheme_code TEXT NOT NULL, surface TEXT NOT NULL, op_kind INTEGER NOT NULL, pin_slot INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scheme_code, surface));
              CREATE TABLE IF NOT EXISTS sync_scheme_floors (scheme TEXT PRIMARY KEY, cleared_before_epoch INTEGER NOT NULL DEFAULT 0, reset_floor INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_forget_tombstones (query TEXT NOT NULL, scheme TEXT NOT NULL, forgotten_at_secs INTEGER NOT NULL, reset_floor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (query, scheme));",
         )
@@ -1012,8 +1100,33 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
         }
     }
 
+    for (sc, surf, op_kind, pin_slot, ts, wg) in query_rows(
+        conn,
+        "SELECT scheme_code, surface, op_kind, pin_slot, updated_at, write_gen FROM candidate_overrides",
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.clamp(0, 255) as u8,
+                r.get::<_, i64>(3)?.clamp(0, 255) as u8,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, i64>(5)?.max(0) as u64,
+            ))
+        },
+    )? {
+        cache.hlc_observe(ts, wg);
+        if !sc.is_empty() && !surf.is_empty() && op_kind <= 2 {
+            cache.put_candidate_override(
+                &sc,
+                &surf,
+                CandidateOverrideSlot { op_kind, pin_slot, updated_at: ts, write_gen: wg },
+            );
+        }
+    }
+
     // M3: Do NOT destructively truncate `code_habits` on load; the Top-10 fanout bound is enforced
     // as a deterministic active scoring view (`is_in_top_k_habits`) so CRDT merges stay order-independent.
     cache.rebuild_reject_tail_index();
+    cache.rebuild_rescue_indexes();
     Ok(cache)
 }

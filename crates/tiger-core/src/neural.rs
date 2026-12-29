@@ -2050,12 +2050,27 @@ impl BpeScratch {
     }
 }
 
+/// Per-character continuation NLL floor (nats) strictly inside confirmed pure-CJK true-OOV
+/// personal entities (`confirmations >= 2 && !is_known_phrase`) or explicit `Pin` continuations.
+/// Character-conserving so `TGRNN03-10L` (24K) and `TGRNN03-20L` (32K) stay vocab-granularity invariant.
+pub const BPE_CONT_NLL_FLOOR_PER_CHAR: f64 = 3.5;
+
+/// Normalized BPE byte interval `[cont_byte_start, byte_end)` of a protected pure-CJK entity
+/// continuation (`cont_byte_start = entity_start + first_char.len_utf8()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedContRange {
+    pub cont_byte_start: usize,
+    pub byte_end: usize,
+    pub cont_chars: usize,
+}
+
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
 #[derive(Debug, Clone, Default)]
 pub struct NeuralScratch {
     scores: Vec<f32>, hist_tokens: Vec<u16>, base_ctx: Vec<u16>, cand_tokens_tmp: Vec<u16>,
     norm_buf: String, bpe_scratch: BpeScratch,
     prep_tokens: Vec<u16>, prep_off: Vec<usize>, prep_len: Vec<usize>, prep_ctx_len: Vec<usize>,
+    prep_cand_byte_start: Vec<usize>,
     cand_order: Vec<usize>,
     tree_tokens: Vec<u16>, tree_pos: Vec<usize>, tree_parent: Vec<usize>,
     tree_first_child: Vec<usize>, tree_next_sibling: Vec<usize>,
@@ -3018,7 +3033,7 @@ pub struct TinyTransformerLm {
     pub n_heads: usize, pub n_kv_heads: usize, pub head_dim: usize, pub d_ff: usize,
     pub max_seq_len: usize, pub rope_theta: f32, pub rms_eps: f32, top_k_rerank: usize,
     regimes: [NeuralFusionParams; 4], arch_flags: u32, bos_id: u16, eos_id: u16,
-    bos_first_tok_scale: f32, bos_char_scale_5g: f32, tok_char_counts: Vec<u8>,
+    bos_first_tok_scale: f32, bos_char_scale_5g: f32, tok_char_counts: Vec<u8>, tok_byte_lens: Vec<u16>,
     byte_to_id: [u16; 256], bpe_merges: OnceLock<Box<[u64]>>, merges_offset: usize, merges_count: usize,
     codepoint_map: OnceLock<CodepointMap>, vocab_offset: usize, vocab_end: usize,
     cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinear, layers: Vec<TransformerLayer>,
@@ -3962,6 +3977,7 @@ impl TinyTransformerLm {
         let vb = &d[vocab_offset..vocab_end];
         let mut byte_to_id = [u16::MAX; 256];
         let mut tok_char_counts = if is_v3 { Vec::with_capacity(vocab_size) } else { Vec::new() };
+        let mut tok_byte_lens = if use_bpe { Vec::with_capacity(vocab_size) } else { Vec::new() };
         let mut vpos = 0usize;
 
         for id in 0..vocab_size {
@@ -3977,6 +3993,7 @@ impl TinyTransformerLm {
             }
 
             if use_bpe {
+                tok_byte_lens.push(len.min(u16::MAX as usize) as u16);
                 if len == 1 && tid != bos_id && tid != eos_id && byte_to_id[raw_bytes[0] as usize] == u16::MAX {
                     byte_to_id[raw_bytes[0] as usize] = tid;
                 }
@@ -4133,7 +4150,7 @@ impl TinyTransformerLm {
 
         Ok(Self {
             data: Arc::new(data), model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), format_version, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
-            rope_theta, rms_eps, top_k_rerank, regimes, arch_flags, bos_id, eos_id, bos_first_tok_scale, bos_char_scale_5g, tok_char_counts,
+            rope_theta, rms_eps, top_k_rerank, regimes, arch_flags, bos_id, eos_id, bos_first_tok_scale, bos_char_scale_5g, tok_char_counts, tok_byte_lens,
             byte_to_id, bpe_merges: OnceLock::new(), merges_offset, merges_count, codepoint_map: OnceLock::new(), vocab_offset, vocab_end, cos_table, sin_table, tok_emb, layers,
             final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z,
             exact_log_z: (arch_flags & FLAG_EXACT_LOG_Z) != 0,
@@ -4534,13 +4551,18 @@ impl TinyTransformerLm {
 
     /// Append one prepared sequence into flat `out_tokens` (zero per-candidate allocations).
     /// Returns `(seq_len, ctx_len)`.
+    #[inline]
+    pub fn tok_byte_len(&self, tid: u16) -> usize {
+        self.tok_byte_lens.get(usize::from(tid)).map_or(0, |&v| usize::from(v))
+    }
+
     fn append_prepared_sequence(
         &self,
         base_ctx: &[u16],
         cand_tokens: &[u16],
         include_eos: bool,
         out_tokens: &mut Vec<u16>,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let target_len = cand_tokens.len() + usize::from(include_eos);
         let max_seq = self.max_seq_len;
         let (ctx_slice, drop_target_left) = if base_ctx.len() + target_len <= max_seq {
@@ -4565,7 +4587,7 @@ impl TinyTransformerLm {
         if include_eos {
             out_tokens.push(self.eos_id);
         }
-        (out_tokens.len() - start, ctx_len)
+        (out_tokens.len() - start, ctx_len, drop_target_left.min(cand_tokens.len()))
     }
 
     #[inline]
@@ -5370,7 +5392,7 @@ impl TinyTransformerLm {
     pub fn score_candidates_shared_prefix_cancellable<S: AsRef<str>>(
         &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, self.exact_log_z, false, scratch, cancel)
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, self.exact_log_z, false, scratch, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5378,19 +5400,45 @@ impl TinyTransformerLm {
         &self, committed_history: &str, candidates: &[S], include_eos: bool, use_exact_z: bool,
         has_fivegram: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, use_exact_z, has_fivegram, scratch, cancel)
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, use_exact_z, has_fivegram, scratch, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_candidates_shared_prefix_for_regime_with_protected_cancellable<S: AsRef<str>>(
+        &self,
+        committed_history: &str,
+        candidates: &[S],
+        protected_ranges: Option<&[Vec<ProtectedContRange>]>,
+        include_eos: bool,
+        use_exact_z: bool,
+        has_fivegram: bool,
+        scratch: &mut NeuralScratch,
+        cancel: Option<NeuralCancelToken<'_>>,
+    ) -> Option<Vec<(f64, f64)>> {
+        self.score_candidates_shared_prefix_with_mode(
+            committed_history,
+            candidates,
+            protected_ranges,
+            include_eos,
+            use_exact_z,
+            has_fivegram,
+            scratch,
+            cancel,
+        )
     }
 
     pub fn score_candidates_shared_prefix_exact_z<S: AsRef<str>>(
         &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch,
     ) -> Vec<(f64, f64)> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, include_eos, true, false, scratch, None)
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, true, false, scratch, None)
             .unwrap_or_else(|| vec![(f64::NAN, f64::NAN); candidates.len()])
     }
 
     #[allow(clippy::too_many_arguments)]
     fn score_candidates_shared_prefix_with_mode<S: AsRef<str>>(
-        &self, committed_history: &str, candidates: &[S], include_eos: bool, use_exact_z: bool,
+        &self, committed_history: &str, candidates: &[S],
+        protected_ranges: Option<&[Vec<ProtectedContRange>]>,
+        include_eos: bool, use_exact_z: bool,
         has_fivegram: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
         if cancel.is_some_and(|c| c.is_cancelled()) {
@@ -5413,10 +5461,12 @@ impl TinyTransformerLm {
         scratch.prep_off.clear();
         scratch.prep_len.clear();
         scratch.prep_ctx_len.clear();
+        scratch.prep_cand_byte_start.clear();
         scratch.cand_order.clear();
         scratch.prep_off.reserve(n.saturating_sub(scratch.prep_off.capacity()));
         scratch.prep_len.reserve(n.saturating_sub(scratch.prep_len.capacity()));
         scratch.prep_ctx_len.reserve(n.saturating_sub(scratch.prep_ctx_len.capacity()));
+        scratch.prep_cand_byte_start.reserve(n.saturating_sub(scratch.prep_cand_byte_start.capacity()));
         scratch.cand_order.reserve(n.saturating_sub(scratch.cand_order.capacity()));
         for (i, cand) in candidates.iter().enumerate() {
             scratch.cand_tokens_tmp.clear();
@@ -5431,15 +5481,25 @@ impl TinyTransformerLm {
             if scratch.cand_tokens_tmp.is_empty() {
                 scratch.prep_len.push(0);
                 scratch.prep_ctx_len.push(0);
+                scratch.prep_cand_byte_start.push(0);
             } else {
-                let (seq_len, ctx_len) = self.append_prepared_sequence(
+                let (seq_len, ctx_len, drop_left) = self.append_prepared_sequence(
                     &scratch.base_ctx,
                     &scratch.cand_tokens_tmp,
                     include_eos,
                     &mut scratch.prep_tokens,
                 );
+                let init_byte_off = if self.is_bpe() && drop_left > 0 {
+                    scratch.cand_tokens_tmp[..drop_left]
+                        .iter()
+                        .map(|&t| self.tok_byte_len(t))
+                        .sum()
+                } else {
+                    0
+                };
                 scratch.prep_len.push(seq_len);
                 scratch.prep_ctx_len.push(ctx_len);
+                scratch.prep_cand_byte_start.push(init_byte_off);
                 scratch.cand_order.push(i);
             }
         }
@@ -5632,34 +5692,157 @@ impl TinyTransformerLm {
             let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
             let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
             let (mut cand_ll, mut eos_lp) = (0.0f64, 0.0f64);
-            for p in score_start..needed_states {
-                let nid = single_guard.scratch.seq_node_ids[node_off + p];
-                let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
-                let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
-                let lp = self.step_ln_prob_with_cached_z(
-                    h_final,
-                    next_tok,
-                    &mut single_guard.scratch.tree_log_z[nid],
-                    use_exact_z,
-                );
-                if !lp.is_finite() {
-                    return None;
-                }
-                let is_eos_step = include_eos && p + 1 == needed_states;
-                cand_ll += if scale_bos_first && p == score_start && !is_eos_step {
-                    let eff_scale = if self.format_version == 3 {
-                        let first_tok = usize::from(next_tok);
-                        let first_chars = f64::from(self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1));
-                        1.0 - (1.0 - bos_scale) / first_chars
+            let cand_prot: &[ProtectedContRange] = if self.is_bpe() {
+                protected_ranges
+                    .and_then(|all| all.get(idx))
+                    .map_or(&[], Vec::as_slice)
+            } else {
+                &[]
+            };
+            if cand_prot.is_empty() {
+                for p in score_start..needed_states {
+                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                    let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
+                    let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
+                    let lp = self.step_ln_prob_with_cached_z(
+                        h_final,
+                        next_tok,
+                        &mut single_guard.scratch.tree_log_z[nid],
+                        use_exact_z,
+                    );
+                    if !lp.is_finite() {
+                        return None;
+                    }
+                    let is_eos_step = include_eos && p + 1 == needed_states;
+                    cand_ll += if scale_bos_first && p == score_start && !is_eos_step {
+                        let eff_scale = if self.format_version == 3 {
+                            let first_tok = usize::from(next_tok);
+                            let first_chars = f64::from(self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1));
+                            1.0 - (1.0 - bos_scale) / first_chars
+                        } else {
+                            bos_scale
+                        };
+                        lp * eff_scale
                     } else {
-                        bos_scale
+                        lp
                     };
-                    lp * eff_scale
-                } else {
-                    lp
+                    if is_eos_step {
+                        eos_lp = lp;
+                    }
+                }
+            } else {
+                let mut byte_pos = single_guard.scratch.prep_cand_byte_start[idx];
+                let mut r_idx = 0usize;
+                let mut r_active = false;
+                let mut r_sum_lp = 0.0f64;
+                let mut r_covered_bytes = 0usize;
+                let flush_range = |r_active: &mut bool,
+                                   r_sum_lp: &mut f64,
+                                   r_covered_bytes: &mut usize,
+                                   range: ProtectedContRange,
+                                   cand_ll: &mut f64| {
+                    if *r_active && *r_covered_bytes > 0 {
+                        let span_bytes = range.byte_end.saturating_sub(range.cont_byte_start).max(1);
+                        let covered_chars =
+                            (*r_covered_bytes as f64) * (range.cont_chars as f64) / (span_bytes as f64);
+                        let floor = -BPE_CONT_NLL_FLOOR_PER_CHAR * covered_chars;
+                        *cand_ll += (*r_sum_lp).max(floor);
+                    }
+                    *r_active = false;
+                    *r_sum_lp = 0.0;
+                    *r_covered_bytes = 0;
                 };
-                if is_eos_step {
-                    eos_lp = lp;
+                for p in score_start..needed_states {
+                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                    let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
+                    let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
+                    let lp = self.step_ln_prob_with_cached_z(
+                        h_final,
+                        next_tok,
+                        &mut single_guard.scratch.tree_log_z[nid],
+                        use_exact_z,
+                    );
+                    if !lp.is_finite() {
+                        return None;
+                    }
+                    let is_eos_step = include_eos && p + 1 == needed_states;
+                    if is_eos_step {
+                        if r_active && r_idx < cand_prot.len() {
+                            flush_range(
+                                &mut r_active,
+                                &mut r_sum_lp,
+                                &mut r_covered_bytes,
+                                cand_prot[r_idx],
+                                &mut cand_ll,
+                            );
+                        }
+                        cand_ll += lp;
+                        eos_lp = lp;
+                        continue;
+                    }
+                    let tok_len = self.tok_byte_len(next_tok);
+                    let tok_b0 = byte_pos;
+                    let tok_b1 = byte_pos + tok_len;
+                    byte_pos = tok_b1;
+                    while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b0 {
+                        if r_active {
+                            flush_range(
+                                &mut r_active,
+                                &mut r_sum_lp,
+                                &mut r_covered_bytes,
+                                cand_prot[r_idx],
+                                &mut cand_ll,
+                            );
+                        }
+                        r_idx += 1;
+                    }
+                    // Strictly inside `[cont_byte_start, byte_end]`: tokens crossing left OR right
+                    // boundary are NEVER floored.
+                    let strictly_inside = r_idx < cand_prot.len()
+                        && tok_len > 0
+                        && tok_b0 >= cand_prot[r_idx].cont_byte_start
+                        && tok_b1 <= cand_prot[r_idx].byte_end;
+                    if strictly_inside {
+                        r_active = true;
+                        r_sum_lp += lp;
+                        r_covered_bytes += tok_len;
+                    } else {
+                        if r_active && r_idx < cand_prot.len() {
+                            flush_range(
+                                &mut r_active,
+                                &mut r_sum_lp,
+                                &mut r_covered_bytes,
+                                cand_prot[r_idx],
+                                &mut cand_ll,
+                            );
+                            while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b1 {
+                                r_idx += 1;
+                            }
+                        }
+                        cand_ll += if scale_bos_first && p == score_start {
+                            let eff_scale = if self.format_version == 3 {
+                                let first_tok = usize::from(next_tok);
+                                let first_chars = f64::from(
+                                    self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1),
+                                );
+                                1.0 - (1.0 - bos_scale) / first_chars
+                            } else {
+                                bos_scale
+                            };
+                            lp * eff_scale
+                        } else {
+                            lp
+                        };
+                    }
+                }
+                if r_active && r_idx < cand_prot.len() {
+                    flush_range(
+                        &mut r_active,
+                        &mut r_sum_lp,
+                        &mut r_covered_bytes,
+                        cand_prot[r_idx],
+                        &mut cand_ll,
+                    );
                 }
             }
             results[idx] = (cand_ll, eos_lp);
@@ -6647,8 +6830,8 @@ mod tests {
         let mut warm = NeuralScratch::new();
         for exact in [true, false, true] {
             for candidates in [vec!["我们在", "我在上", "个上"], vec!["个上写", "我们在写", "我在上写"], vec!["我在", "个上", "我们在"]] {
-                let got = nn.score_candidates_shared_prefix_with_mode("", &candidates, true, exact, false, &mut warm, None).unwrap();
-                let fresh = nn.score_candidates_shared_prefix_with_mode("", &candidates, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
+                let got = nn.score_candidates_shared_prefix_with_mode("", &candidates, None, true, exact, false, &mut warm, None).unwrap();
+                let fresh = nn.score_candidates_shared_prefix_with_mode("", &candidates, None, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
                 for (a, b) in got.iter().zip(fresh) {
                     assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
                 }
@@ -8267,8 +8450,8 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                 ["我们正在开发输入法", "我们在开设账号", "我们在开发工具"],
                 ["我们在开发工具", "我们正在开发输入法", "我们在开设账号"],
             ] {
-                let got = nn.score_candidates_shared_prefix_with_mode("", &cands, true, exact, false, &mut warm, None).unwrap();
-                let fresh = nn.score_candidates_shared_prefix_with_mode("", &cands, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
+                let got = nn.score_candidates_shared_prefix_with_mode("", &cands, None, true, exact, false, &mut warm, None).unwrap();
+                let fresh = nn.score_candidates_shared_prefix_with_mode("", &cands, None, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
                 for (a, b) in got.iter().zip(fresh) {
                     assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "cached={a:?}, fresh={b:?}");
                 }
@@ -8335,6 +8518,129 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                 a.1, b.1, (a.1 - b.1).abs()
             );
         }
+    }
+
+    #[test]
+    fn test_p1_4b_bpe_cont_nll_floor_right_boundary_guard_and_kv_parity() {
+        let r = NeuralFusionParams {
+            alpha: 1.0,
+            lambda_s1: 0.45,
+            eos_w: 0.0,
+            char_gamma: 0.0,
+            gate_tau: 50.0,
+            backoff_gate_boost: 0.0,
+        };
+        // UTF-8 bytes:
+        // '甲' = E7 94 B2, '乙' = E4 B9 99, '丙' = E4 B8 99, '丁' = E4 B8 81, '戊' = E6 88 8A
+        let extra: [&[u8]; 9] = [
+            &[0xE7, 0x94],       // 258
+            "甲".as_bytes(),     // 259
+            &[0xE4, 0xB9],       // 260
+            "乙".as_bytes(),     // 261
+            &[0xE4, 0xB8],       // 262
+            "丙".as_bytes(),     // 263
+            "丁".as_bytes(),     // 264
+            "丙丁".as_bytes(),   // 265 (crosses right boundary of "甲乙丙" when followed by "丁")
+            "戊".as_bytes(),     // 266 (high-logit distractor so non-distractor log-prob << -3.5)
+        ];
+        let merges: [(u16, u16, u16); 7] = [
+            (0xE7, 0x94, 258),
+            (258, 0xB2, 259),
+            (0xE4, 0xB9, 260),
+            (260, 0x99, 261),
+            (0xE4, 0xB8, 262),
+            (262, 0x99, 263),
+            (262, 0x81, 264),
+        ];
+        let mut merges_with_cross = merges.to_vec();
+        merges_with_cross.push((263, 264, 265)); // "丙" + "丁" -> "丙丁"
+        let bytes = test_helpers::build_deterministic_tgrnn03(
+            [r; 4],
+            1.0,
+            1.0,
+            &extra,
+            &merges_with_cross,
+            &[(266, 0.25)],
+        );
+        let nn = TinyTransformerLm::from_bytes(bytes).unwrap();
+        assert_eq!(nn.tok_byte_lens[259], 3);
+        assert_eq!(nn.tok_byte_lens[261], 3);
+        assert_eq!(nn.tok_byte_lens[263], 3);
+        assert_eq!(nn.tok_byte_lens[265], 6);
+
+        // Verify tokenization shapes: "甲乙丙" -> [甲, 乙, 丙], "甲乙丙丁" -> [甲, 乙, 丙丁].
+        let mut t1 = Vec::new();
+        nn.tokenize_text("甲乙丙", &mut t1);
+        assert_eq!(t1, vec![259, 261, 263]);
+        let mut t2 = Vec::new();
+        nn.tokenize_text("甲乙丙丁", &mut t2);
+        assert_eq!(t2, vec![259, 261, 265]);
+
+        // Unprotected raw Exact-Z log-probs (each non-distractor token is << -3.5 nats).
+        let cands = ["甲乙丙", "甲乙丙丁"];
+        let mut sc_base = NeuralScratch::new();
+        let base = nn
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &cands, None, false, true, true, &mut sc_base, None,
+            )
+            .unwrap();
+        // Raw per-token log-prob is identical across non-distractor tokens:
+        // base[0] = 3 * lp_tok, base[1] = 3 * lp_tok (since "丙丁" is 1 token).
+        let lp_tok = base[0].0 / 3.0;
+        assert!(lp_tok < -10.0, "expected strongly negative raw token log-prob, got {lp_tok}");
+
+        // Protect continuation "乙丙" ([3..9), 2 chars) inside entity "甲乙丙":
+        // - cand 0 ("甲乙丙"): "甲"[0..3) untouched, "乙"[3..6) + "丙"[6..9) strictly inside -> floored to -3.5 * 2 = -7.0.
+        // - cand 1 ("甲乙丙丁"): "甲"[0..3) untouched, "乙"[3..6) strictly inside -> floored to -3.5 * 1 = -3.5,
+        //   "丙丁"[6..12) crosses right boundary 9 -> NEVER floored!
+        let prot = vec![
+            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9, cont_chars: 2 }],
+            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9, cont_chars: 2 }],
+        ];
+        let mut sc_warm = NeuralScratch::new();
+        let guarded = nn
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &cands, Some(&prot), false, true, true, &mut sc_warm, None,
+            )
+            .unwrap();
+        let expected_c0 = lp_tok + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 2.0);
+        let expected_c1 = lp_tok + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok;
+        assert!(
+            (guarded[0].0 - expected_c0).abs() < 1e-4,
+            "cand0 char-conserving floor mismatch: got={}, expected={}",
+            guarded[0].0, expected_c0
+        );
+        assert!(
+            (guarded[1].0 - expected_c1).abs() < 1e-4,
+            "cand1 right-boundary crossing token '丙丁' must NOT be floored: got={}, expected={}",
+            guarded[1].0, expected_c1
+        );
+
+        // Left-boundary guard: a range starting inside token "丙丁" ([6..12)) at byte 9..12 must NOT floor "丙丁".
+        let prot_left_cross = vec![
+            vec![],
+            vec![ProtectedContRange { cont_byte_start: 9, byte_end: 12, cont_chars: 1 }],
+        ];
+        let left_guarded = nn
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &cands, Some(&prot_left_cross), false, true, true, &mut sc_warm, None,
+            )
+            .unwrap();
+        assert_eq!(left_guarded[0].0.to_bits(), base[0].0.to_bits());
+        assert_eq!(
+            left_guarded[1].0.to_bits(),
+            base[1].0.to_bits(),
+            "token crossing left boundary must NEVER be floored"
+        );
+
+        // Zero KV-Trie corruption: re-running unprotected on the SAME warm scratch is bit-exact with fresh scratch.
+        let after_warm = nn
+            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
+                "", &cands, None, false, true, true, &mut sc_warm, None,
+            )
+            .unwrap();
+        assert_eq!(after_warm[0].0.to_bits(), base[0].0.to_bits());
+        assert_eq!(after_warm[1].0.to_bits(), base[1].0.to_bits());
     }
 
 }

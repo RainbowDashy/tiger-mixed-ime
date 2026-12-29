@@ -9,17 +9,17 @@ mod punct;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use tiger_types::{
-    CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest, UserHabitEntry,
-    UserStoreSummary, UserSyncBigram, UserSyncForgetTombstone, UserSyncHabit,
-    UserSyncImportReport, UserSyncNegativeFeedback, UserSyncPersonalEntity, UserSyncSchemeFloor,
-    UserSyncSnapshot,
+    CandidateOverrideEntry, CandidateOverrideKind, CustomPhraseEntry, InputScheme,
+    LookupNotebookEntry, UpsertPhraseRequest, UserHabitEntry, UserStoreSummary, UserSyncBigram,
+    UserSyncCandidateOverride, UserSyncForgetTombstone, UserSyncHabit, UserSyncImportReport,
+    UserSyncNegativeFeedback, UserSyncPersonalEntity, UserSyncSchemeFloor, UserSyncSnapshot,
 };
 
 pub use companion::{CompanionAssets, SharedBytes};
@@ -30,7 +30,12 @@ pub const DRAFT_TTL_TICKS: u64 = 1_500;
 pub const CROSS_REGIME_JUMP_CAP_NATS: f64 = 2.20;
 pub const MAX_DRAFT_FANOUT_PER_CODE: usize = 10;
 pub const MAX_HABIT_FANOUT_PER_CTX: usize = 10;
-pub const SYNC_SNAPSHOT_VERSION: u32 = 4;
+pub const SYNC_SNAPSHOT_VERSION: u32 = 5;
+pub const CANDIDATE_OVERRIDE_OP_TOMBSTONE: u8 = 0;
+pub const CANDIDATE_OVERRIDE_OP_PIN: u8 = 1;
+pub const CANDIDATE_OVERRIDE_OP_HIDE: u8 = 2;
+pub const MAX_PIN_SLOT: u8 = 20;
+pub const MOHU_ZRM_GLOBAL_HIDE_KEY: &str = "mohu_zrm:*";
 /// Minimum `.tigersync` version with scheme-scoped bigrams and per-row causal `write_gen`.
 const MIN_CAUSAL_SYNC_VERSION: u32 = 3;
 /// Maximum persistent `u64` value representable losslessly in SQLite signed 64-bit `INTEGER`.
@@ -190,6 +195,14 @@ pub struct DraftPhraseSlot {
     pub pending_jump: f64,
     pub regime_tag: u8,
     pub last_tick: u64,
+    pub updated_at: u64,
+    pub write_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateOverrideSlot {
+    pub op_kind: u8,
+    pub pin_slot: u8,
     pub updated_at: u64,
     pub write_gen: u64,
 }
@@ -660,6 +673,7 @@ pub(crate) struct SqliteBatchMutations {
     pub entities: Vec<RowMutation<(String, String), PersonalEntitySlot>>,
     pub neg_feedback: Vec<RowMutation<(String, String, String), NegFeedbackSlot>>,
     pub drafts: Vec<RowMutation<(String, String), DraftPhraseSlot>>,
+    pub overrides: Vec<RowMutation<(String, String), CandidateOverrideSlot>>,
 }
 
 impl SqliteBatchMutations {
@@ -670,6 +684,7 @@ impl SqliteBatchMutations {
             || !self.entities.is_empty()
             || !self.neg_feedback.is_empty()
             || !self.drafts.is_empty()
+            || !self.overrides.is_empty()
     }
 
     #[inline]
@@ -691,6 +706,7 @@ pub(crate) struct SyncImportPlan {
     pub bigrams_merged: usize,
     pub negative_feedback_merged: usize,
     pub personal_entities_merged: usize,
+    pub candidate_overrides_merged: usize,
 }
 
 #[inline]
@@ -915,7 +931,110 @@ fn validate_sync_snapshot(snapshot: &UserSyncSnapshot) -> Result<(), String> {
             check_weight("personal_entities.orig_weight", ow)?;
         }
     }
+    for ov in &snapshot.candidate_overrides {
+        check_hlc("candidate_overrides", ov.updated_at, ov.write_gen)?;
+        if ov.scheme_code.is_empty() || ov.surface.is_empty() {
+            return Err("Sync snapshot candidate_override has empty scheme_code or surface".to_string());
+        }
+        if ov.op_kind > CANDIDATE_OVERRIDE_OP_HIDE {
+            return Err(format!("Sync snapshot candidate_override has invalid op_kind: {}", ov.op_kind));
+        }
+        if ov.op_kind == CANDIDATE_OVERRIDE_OP_PIN {
+            if !(1..=MAX_PIN_SLOT).contains(&ov.pin_slot) {
+                return Err(format!("Sync snapshot candidate_override pin_slot {} out of 1..={MAX_PIN_SLOT}", ov.pin_slot));
+            }
+            if ov.scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY || ov.scheme_code.ends_with('*') {
+                return Err("Sync snapshot Pin override cannot use wildcard code".to_string());
+            }
+        }
+        if ov.op_kind == CANDIDATE_OVERRIDE_OP_HIDE
+            && (ov.scheme_code == "*" || ov.scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY)
+        {
+            if ov.scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY || ov.surface.chars().count() < 2 {
+                return Err("Global wildcard Hide is only valid for MohuZrm multi-character phrases".to_string());
+            }
+        }
+    }
     Ok(())
+}
+
+fn normalize_override_scheme_code(
+    scheme: InputScheme,
+    raw_code: Option<&str>,
+    allow_wildcard: bool,
+) -> Result<(String, String, bool), String> {
+    let raw = raw_code.map(str::trim).unwrap_or("");
+    let stripped = raw.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(raw).trim();
+    if stripped.is_empty() || stripped == "*" {
+        if !allow_wildcard {
+            return Err("Override code must not be empty or '*'".to_string());
+        }
+        if scheme != InputScheme::MohuZrm {
+            return Err("Global wildcard Hide ('*') is only supported for MohuZrm multi-character phrases".to_string());
+        }
+        return Ok((MOHU_ZRM_GLOBAL_HIDE_KEY.to_string(), "*".to_string(), true));
+    }
+    if stripped.len() > 24 || !stripped.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("Invalid override code '{stripped}': expected 1..=24 ASCII alphanumeric characters"));
+    }
+    let bare = stripped.to_ascii_lowercase();
+    let scheme_code = match scheme {
+        InputScheme::Tiger => bare.clone(),
+        InputScheme::MohuZrm => format!("{MOHU_ZRM_CODE_PREFIX}{bare}"),
+    };
+    Ok((scheme_code, bare, false))
+}
+
+#[inline]
+fn scheme_code_parts(scheme_code: &str) -> (InputScheme, &str) {
+    if let Some(rest) = scheme_code.strip_prefix(MOHU_ZRM_CODE_PREFIX) {
+        (InputScheme::MohuZrm, rest)
+    } else {
+        (InputScheme::Tiger, scheme_code)
+    }
+}
+
+#[inline]
+fn is_raw_code_surface_hidden_in_map(
+    overrides: &HashMap<String, HashMap<String, CandidateOverrideSlot>>,
+    raw_code: &str,
+    surface: &str,
+) -> bool {
+    if !raw_code.is_empty() {
+        if let Some(slot) = overrides.get(raw_code).and_then(|m| m.get(surface)) {
+            if slot.op_kind == CANDIDATE_OVERRIDE_OP_PIN {
+                return false;
+            }
+            if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                return true;
+            }
+        }
+    }
+    if raw_code.starts_with(MOHU_ZRM_CODE_PREFIX) && surface.chars().count() >= 2 {
+        if let Some(slot) = overrides.get(MOHU_ZRM_GLOBAL_HIDE_KEY).and_then(|m| m.get(surface)) {
+            if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn crdt_join_candidate_override(
+    local: Option<CandidateOverrideSlot>,
+    incoming: CandidateOverrideSlot,
+) -> Option<CandidateOverrideSlot> {
+    match local {
+        None => Some(incoming),
+        Some(cur) => {
+            let cmp = (incoming.updated_at, incoming.write_gen)
+                .cmp(&(cur.updated_at, cur.write_gen))
+                .then_with(|| incoming.op_kind.cmp(&cur.op_kind))
+                .then_with(|| incoming.pin_slot.cmp(&cur.pin_slot));
+            cmp.is_gt().then_some(incoming)
+        }
+    }
 }
 
 pub const MOHU_ZRM_CODE_PREFIX: &str = "mohu_zrm:";
@@ -990,6 +1109,12 @@ pub(crate) struct HotCache {
     pub reject_tail_max_len: HashMap<char, u8>,
     pub personal_entities: HashMap<String, HashMap<String, PersonalEntitySlot>>,
     pub draft_phrases: HashMap<String, HashMap<String, DraftPhraseSlot>>,
+    /// Hard candidate controls (`Pin-at-N`, scoped `Hide`, and `op_kind == 0` deletion tombstones).
+    pub candidate_overrides: HashMap<String, HashMap<String, CandidateOverrideSlot>>,
+    /// Secondary O(1) index mapping `scheme_code -> set of prev_chars` present in `ctx_habits` (for Gate 2 rescue).
+    pub ctx_prevs_by_code: HashMap<String, HashSet<char>>,
+    /// Secondary O(1) index mapping `2..=4`-key prefix `scheme_code` -> `personal_entities` keys (for Gate 2 rescue).
+    pub entity_codes_by_prefix: HashMap<String, HashSet<String>>,
     pub cleared_before_epoch: u64,
     /// Global clear causal generation (bumped ONLY by `clear_habits`, never by scheme clear or single-item forget).
     pub reset_floor: u64,
@@ -1189,6 +1314,7 @@ impl HotCache {
             }
             Some(Some(ch)) => {
                 self.ctx_habits.entry(ch).or_default().entry(raw_code.to_string()).or_default().insert(surface.to_string(), slot);
+                self.ctx_prevs_by_code.entry(raw_code.to_string()).or_default().insert(ch);
                 self.invalidate_top_k_bucket(raw_code, Some(ch));
                 true
             }
@@ -1213,20 +1339,85 @@ impl HotCache {
                 }
             }
             Some(ch) => {
+                let mut code_emptied = false;
                 if let Some(by_code) = self.ctx_habits.get_mut(&ch) {
                     if let Some(by_surf) = by_code.get_mut(raw_code) {
                         by_surf.remove(surface);
-                        if by_surf.is_empty() { by_code.remove(raw_code); }
+                        if by_surf.is_empty() {
+                            by_code.remove(raw_code);
+                            code_emptied = true;
+                        }
                     }
                     if by_code.is_empty() { self.ctx_habits.remove(&ch); }
+                }
+                if code_emptied {
+                    if let Some(prevs) = self.ctx_prevs_by_code.get_mut(raw_code) {
+                        prevs.remove(&ch);
+                        if prevs.is_empty() {
+                            self.ctx_prevs_by_code.remove(raw_code);
+                        }
+                    }
                 }
             }
         }
         self.invalidate_top_k_bucket(raw_code, context_prev);
     }
 
+    fn index_entity_prefixes(&mut self, raw_code: &str) {
+        let (scheme, bare) = scheme_code_parts(raw_code);
+        let blen = bare.len();
+        if blen < 2 || !bare.is_ascii() {
+            return;
+        }
+        for plen in 2..=4usize.min(blen) {
+            let pref = match scheme {
+                InputScheme::Tiger => bare[..plen].to_string(),
+                InputScheme::MohuZrm => format!("{MOHU_ZRM_CODE_PREFIX}{}", &bare[..plen]),
+            };
+            self.entity_codes_by_prefix.entry(pref).or_default().insert(raw_code.to_string());
+        }
+    }
+
+    fn unindex_entity_prefixes(&mut self, raw_code: &str) {
+        let (scheme, bare) = scheme_code_parts(raw_code);
+        let blen = bare.len();
+        if blen < 2 || !bare.is_ascii() {
+            return;
+        }
+        for plen in 2..=4usize.min(blen) {
+            let pref = match scheme {
+                InputScheme::Tiger => bare[..plen].to_string(),
+                InputScheme::MohuZrm => format!("{MOHU_ZRM_CODE_PREFIX}{}", &bare[..plen]),
+            };
+            if let Some(set) = self.entity_codes_by_prefix.get_mut(&pref) {
+                set.remove(raw_code);
+                if set.is_empty() {
+                    self.entity_codes_by_prefix.remove(&pref);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_rescue_indexes(&mut self) {
+        self.ctx_prevs_by_code.clear();
+        for (&ch, by_code) in &self.ctx_habits {
+            for rc in by_code.keys() {
+                self.ctx_prevs_by_code.entry(rc.clone()).or_default().insert(ch);
+            }
+        }
+        self.entity_codes_by_prefix.clear();
+        let ent_codes: Vec<String> = self.personal_entities.keys().cloned().collect();
+        for rc in ent_codes {
+            self.index_entity_prefixes(&rc);
+        }
+    }
+
     pub(crate) fn put_personal_entity(&mut self, raw_code: &str, surface: &str, slot: PersonalEntitySlot) {
+        let is_new_code = !self.personal_entities.contains_key(raw_code);
         self.personal_entities.entry(raw_code.to_string()).or_default().insert(surface.to_string(), slot);
+        if is_new_code {
+            self.index_entity_prefixes(raw_code);
+        }
     }
 
     #[inline]
@@ -1235,10 +1426,307 @@ impl HotCache {
     }
 
     pub(crate) fn remove_personal_entity(&mut self, raw_code: &str, surface: &str) {
+        let mut emptied = false;
         if let Some(by_surf) = self.personal_entities.get_mut(raw_code) {
             by_surf.remove(surface);
-            if by_surf.is_empty() { self.personal_entities.remove(raw_code); }
+            if by_surf.is_empty() {
+                self.personal_entities.remove(raw_code);
+                emptied = true;
+            }
         }
+        if emptied {
+            self.unindex_entity_prefixes(raw_code);
+        }
+    }
+
+    pub(crate) fn put_candidate_override(&mut self, scheme_code: &str, surface: &str, slot: CandidateOverrideSlot) {
+        self.candidate_overrides
+            .entry(scheme_code.to_string())
+            .or_default()
+            .insert(surface.to_string(), slot);
+    }
+
+    #[inline]
+    pub(crate) fn get_candidate_override(&self, scheme_code: &str, surface: &str) -> Option<CandidateOverrideSlot> {
+        self.candidate_overrides.get(scheme_code).and_then(|m| m.get(surface)).copied()
+    }
+
+    #[inline]
+    pub(crate) fn is_raw_code_surface_hidden(&self, raw_code: &str, surface: &str) -> bool {
+        is_raw_code_surface_hidden_in_map(&self.candidate_overrides, raw_code, surface)
+    }
+
+    #[inline]
+    pub(crate) fn is_candidate_hidden(&self, scheme: InputScheme, bare_code: &str, surface: &str) -> bool {
+        let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
+        if !stripped.is_empty() {
+            let exact_key: std::borrow::Cow<'_, str> = match scheme {
+                InputScheme::Tiger => std::borrow::Cow::Borrowed(stripped),
+                InputScheme::MohuZrm => std::borrow::Cow::Owned(format!("{MOHU_ZRM_CODE_PREFIX}{stripped}")),
+            };
+            if let Some(slot) = self.candidate_overrides.get(exact_key.as_ref()).and_then(|m| m.get(surface)) {
+                if slot.op_kind == CANDIDATE_OVERRIDE_OP_PIN {
+                    return false;
+                }
+                if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                    return true;
+                }
+            }
+        }
+        if scheme == InputScheme::MohuZrm && surface.chars().count() >= 2 {
+            if let Some(slot) = self.candidate_overrides.get(MOHU_ZRM_GLOBAL_HIDE_KEY).and_then(|m| m.get(surface)) {
+                if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn is_candidate_pinned(&self, scheme: InputScheme, bare_code: &str, surface: &str) -> bool {
+        let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
+        if stripped.is_empty() {
+            return false;
+        }
+        let exact_key: std::borrow::Cow<'_, str> = match scheme {
+            InputScheme::Tiger => std::borrow::Cow::Borrowed(stripped),
+            InputScheme::MohuZrm => std::borrow::Cow::Owned(format!("{MOHU_ZRM_CODE_PREFIX}{stripped}")),
+        };
+        self.candidate_overrides
+            .get(exact_key.as_ref())
+            .and_then(|m| m.get(surface))
+            .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
+    }
+
+    pub(crate) fn active_pins_for_code(&self, scheme: InputScheme, bare_code: &str) -> Vec<(u8, String)> {
+        let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
+        if stripped.is_empty() {
+            return Vec::new();
+        }
+        let exact_key: std::borrow::Cow<'_, str> = match scheme {
+            InputScheme::Tiger => std::borrow::Cow::Borrowed(stripped),
+            InputScheme::MohuZrm => std::borrow::Cow::Owned(format!("{MOHU_ZRM_CODE_PREFIX}{stripped}")),
+        };
+        let Some(by_surf) = self.candidate_overrides.get(exact_key.as_ref()) else {
+            return Vec::new();
+        };
+        let mut pins: Vec<(u8, u64, u64, String)> = by_surf
+            .iter()
+            .filter(|(_, s)| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN && (1..=MAX_PIN_SLOT).contains(&s.pin_slot))
+            .map(|(surf, s)| (s.pin_slot, s.updated_at, s.write_gen, surf.clone()))
+            .collect();
+        pins.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        pins.into_iter().map(|(slot, _, _, surf)| (slot, surf)).collect()
+    }
+
+    pub(crate) fn active_global_mohu_hides(&self) -> Vec<String> {
+        let Some(by_surf) = self.candidate_overrides.get(MOHU_ZRM_GLOBAL_HIDE_KEY) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = by_surf
+            .iter()
+            .filter(|(surf, s)| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE && surf.chars().count() >= 2)
+            .map(|(surf, _)| surf.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[inline]
+    pub(crate) fn active_override_count(&self) -> usize {
+        self.candidate_overrides
+            .values()
+            .flat_map(|m| m.values())
+            .filter(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN || s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE)
+            .count()
+    }
+
+    #[inline]
+    pub(crate) fn has_active_global_mohu_hides(&self) -> bool {
+        self.candidate_overrides
+            .get(MOHU_ZRM_GLOBAL_HIDE_KEY)
+            .is_some_and(|m| m.iter().any(|(surf, s)| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE && surf.chars().count() >= 2))
+    }
+
+    #[inline]
+    pub(crate) fn has_any_pins_for_scheme(&self, scheme: InputScheme) -> bool {
+        self.candidate_overrides.iter().any(|(sc, by_surf)| {
+            scheme_code_parts(sc).0 == scheme
+                && by_surf.values().any(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
+        })
+    }
+
+    pub(crate) fn list_active_candidate_overrides(&self, scheme_filter: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
+        let mut out = Vec::new();
+        for (sc, by_surf) in &self.candidate_overrides {
+            let (scheme, code) = scheme_code_parts(sc);
+            if scheme_filter.is_some_and(|target| target != scheme) {
+                continue;
+            }
+            for (surf, s) in by_surf {
+                let kind = match s.op_kind {
+                    CANDIDATE_OVERRIDE_OP_PIN => CandidateOverrideKind::Pin,
+                    CANDIDATE_OVERRIDE_OP_HIDE => CandidateOverrideKind::Hide,
+                    _ => continue,
+                };
+                out.push(CandidateOverrideEntry {
+                    scheme,
+                    code: code.to_string(),
+                    surface: surf.clone(),
+                    kind,
+                    pin_slot: if kind == CandidateOverrideKind::Pin { s.pin_slot } else { 0 },
+                    updated_at: s.updated_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.scheme
+                .as_str()
+                .cmp(b.scheme.as_str())
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.pin_slot.cmp(&b.pin_slot))
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+        out
+    }
+
+    pub(crate) fn purge_learning_for_hidden(&mut self, scheme_code: &str, surface: &str) {
+        if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
+            self.personal_entities.retain(|rc, m| {
+                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                    m.remove(surface);
+                }
+                !m.is_empty()
+            });
+            self.draft_phrases.retain(|rc, m| {
+                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                    m.remove(surface);
+                }
+                !m.is_empty()
+            });
+            self.global_habits.retain(|rc, m| {
+                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                    m.remove(surface);
+                }
+                !m.is_empty()
+            });
+            self.ctx_habits.retain(|_, by_code| {
+                by_code.retain(|rc, m| {
+                    if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                        m.remove(surface);
+                    }
+                    !m.is_empty()
+                });
+                !by_code.is_empty()
+            });
+            self.negative_feedback.retain(|rc, by_pair| {
+                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
+                    by_pair.retain(|(_, pref), _| pref != surface);
+                }
+                !by_pair.is_empty()
+            });
+        } else {
+            self.remove_personal_entity(scheme_code, surface);
+            self.remove_draft_phrase(scheme_code, surface);
+            self.remove_habit(scheme_code, None, surface);
+            if let Some(prevs) = self.ctx_prevs_by_code.get(scheme_code).cloned() {
+                for ch in prevs {
+                    self.remove_habit(scheme_code, Some(ch), surface);
+                }
+            }
+            if let Some(by_pair) = self.negative_feedback.get_mut(scheme_code) {
+                by_pair.retain(|(_, pref), _| pref != surface);
+                if by_pair.is_empty() {
+                    self.negative_feedback.remove(scheme_code);
+                }
+            }
+        }
+        self.invalidate_all_top_k_cache();
+        self.rebuild_reject_tail_index();
+        self.rebuild_rescue_indexes();
+    }
+
+    pub(crate) fn collect_rescued_single_chars_for_code(
+        &self,
+        scheme: InputScheme,
+        bare_code: &str,
+        tick: u64,
+        hl: u64,
+    ) -> Vec<char> {
+        let stripped = bare_code.strip_prefix(MOHU_ZRM_CODE_PREFIX).unwrap_or(bare_code);
+        if stripped.is_empty() {
+            return Vec::new();
+        }
+        let scheme_code: std::borrow::Cow<'_, str> = match scheme {
+            InputScheme::Tiger => std::borrow::Cow::Borrowed(stripped),
+            InputScheme::MohuZrm => std::borrow::Cow::Owned(format!("{MOHU_ZRM_CODE_PREFIX}{stripped}")),
+        };
+        let mut out: Vec<char> = Vec::new();
+        let mut push_ch = |ch: char| {
+            if !is_cjk_char(ch) {
+                return;
+            }
+            if scheme == InputScheme::Tiger && stripped == "jx" && ch == '您' {
+                return;
+            }
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            if self.is_candidate_hidden(scheme, stripped, s) {
+                return;
+            }
+            if !out.contains(&ch) {
+                out.push(ch);
+            }
+        };
+
+        if let Some(by_surf) = self.global_habits.get(scheme_code.as_ref()) {
+            for (surf, s) in by_surf {
+                if decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) > 1e-6 {
+                    let mut it = surf.chars();
+                    if let (Some(ch), None) = (it.next(), it.next()) {
+                        push_ch(ch);
+                    }
+                }
+            }
+        }
+        if let Some(prevs) = self.ctx_prevs_by_code.get(scheme_code.as_ref()) {
+            for &prev_ch in prevs {
+                if let Some(by_surf) = self.ctx_habits.get(&prev_ch).and_then(|m| m.get(scheme_code.as_ref())) {
+                    for (surf, s) in by_surf {
+                        if decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) > 1e-6 {
+                            let mut it = surf.chars();
+                            if let (Some(ch), None) = (it.next(), it.next()) {
+                                push_ch(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ent_codes) = self.entity_codes_by_prefix.get(scheme_code.as_ref()) {
+            for ent_rc in ent_codes {
+                if let Some(by_surf) = self.personal_entities.get(ent_rc) {
+                    for (surf, s) in by_surf {
+                        if s.confirmations > 0
+                            && decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) > 1e-6
+                            && !self.is_raw_code_surface_hidden(ent_rc, surf)
+                        {
+                            if let Some(first_ch) = surf.chars().next() {
+                                push_ch(first_ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     pub(crate) fn rebuild_inline_phrases(&mut self) {
@@ -1674,7 +2162,7 @@ impl HotCache {
         ts: u64,
         hl: u64,
     ) -> Option<(CommitUndoOps, SqliteBatchMutations)> {
-        if !is_valid_personal_entity(rc, surf) {
+        if !is_valid_personal_entity(rc, surf) || self.is_raw_code_surface_hidden(rc, surf) {
             return None;
         }
         let mut undo = CommitUndoOps::default();
@@ -1828,14 +2316,16 @@ impl HotCache {
             let mut action_undo = CommitUndoOps::default();
             match action {
                 LearningBatchAction::SpanOverride(rec) => {
-                    let plan = plan_commit_ops(std::slice::from_ref(rec));
-                    if !plan.habit_ops.is_empty() || !plan.bigram_ops.is_empty() {
-                        let (mut u, mut m) = self.apply_commit_plan(plan, tick, ts, hl);
-                        action_undo.extend_from(&mut u);
-                        mutations.habits.append(&mut m.habits);
-                        mutations.bigrams.append(&mut m.bigrams);
-                        if m.hlc.is_some() {
-                            mutations.hlc = Some((self.hlc_ts, self.causal_gen));
+                    if !self.is_raw_code_surface_hidden(&rec.raw_code, &rec.surface) {
+                        let plan = plan_commit_ops(std::slice::from_ref(rec));
+                        if !plan.habit_ops.is_empty() || !plan.bigram_ops.is_empty() {
+                            let (mut u, mut m) = self.apply_commit_plan(plan, tick, ts, hl);
+                            action_undo.extend_from(&mut u);
+                            mutations.habits.append(&mut m.habits);
+                            mutations.bigrams.append(&mut m.bigrams);
+                            if m.hlc.is_some() {
+                                mutations.hlc = Some((self.hlc_ts, self.causal_gen));
+                            }
                         }
                     }
                 }
@@ -1887,7 +2377,8 @@ impl HotCache {
         }
         let ctx = ctx_str(op.context_prev);
         let restorable_prev = op.prev_slot.filter(|prev| {
-            !is_suppressed_by_tombstones(
+            !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
+                && !is_suppressed_by_tombstones(
                 &op.raw_code,
                 &op.surface,
                 None,
@@ -1911,6 +2402,7 @@ impl HotCache {
         }
         for (ev_surf, ev_slot) in &op.evicted {
             if self.get_habit(&op.raw_code, op.context_prev, ev_surf).is_none()
+                && !self.is_raw_code_surface_hidden(&op.raw_code, ev_surf)
                 && self.habit_bucket_len(&op.raw_code, op.context_prev) < MAX_HABIT_FANOUT_PER_CTX
                 && !is_suppressed_by_tombstones(
                     &op.raw_code,
@@ -1967,7 +2459,8 @@ impl HotCache {
             return;
         }
         let restorable_prev = op.prev_slot.filter(|prev| {
-            !is_suppressed_by_tombstones(
+            !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
+                && !is_suppressed_by_tombstones(
                 &op.raw_code,
                 &op.surface,
                 None,
@@ -1993,6 +2486,7 @@ impl HotCache {
             let d_scheme = scheme_of_raw_code(&op.raw_code);
             let code_len = self.draft_phrases.get(&op.raw_code).map_or(0, HashMap::len);
             if self.get_personal_entity(&op.raw_code, &op.surface).is_none()
+                && !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
                 && self.draft_phrases.get(&op.raw_code).and_then(|m| m.get(&op.surface)).is_none()
                 && code_len < MAX_DRAFT_FANOUT_PER_CODE
                 && self.scheme_draft_count(d_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME
@@ -2023,7 +2517,8 @@ impl HotCache {
             return false;
         }
         let restorable_prev = op.prev_slot.filter(|prev| {
-            !is_suppressed_by_tombstones(
+            !self.is_raw_code_surface_hidden(&op.raw_code, &op.preferred_surface)
+                && !is_suppressed_by_tombstones(
                 &op.raw_code,
                 &op.rejected_surface,
                 Some(op.preferred_surface.as_str()),
@@ -2058,6 +2553,7 @@ impl HotCache {
         }
         let restorable_prev = d.prev_slot.filter(|prev| {
             self.get_personal_entity(&d.raw_code, &d.surface).is_none()
+                && !self.is_raw_code_surface_hidden(&d.raw_code, &d.surface)
                 && !is_draft_suppressed_by_tombstones(
                     &d.raw_code,
                     &d.surface,
@@ -2097,6 +2593,7 @@ impl HotCache {
             let ev_scheme = scheme_of_raw_code(ev_rc);
             let ev_code_len = self.draft_phrases.get(ev_rc).map_or(0, HashMap::len);
             if self.get_personal_entity(ev_rc, ev_surf).is_none()
+                && !self.is_raw_code_surface_hidden(ev_rc, ev_surf)
                 && self.draft_phrases.get(ev_rc).and_then(|m| m.get(ev_surf)).is_none()
                 && ev_code_len < MAX_DRAFT_FANOUT_PER_CODE
                 && self.scheme_draft_count(ev_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME
@@ -2364,7 +2861,13 @@ impl HotCache {
         hl: u64,
         mutations: &mut SqliteBatchMutations,
     ) -> Option<(RevertNegFeedbackOp, NegFeedbackSlot)> {
-        if rc.is_empty() || rej.is_empty() || pref.is_empty() || rej == pref || (is_single_cjk_surface(rej) && is_single_cjk_surface(pref)) {
+        if rc.is_empty()
+            || rej.is_empty()
+            || pref.is_empty()
+            || rej == pref
+            || (is_single_cjk_surface(rej) && is_single_cjk_surface(pref))
+            || self.is_raw_code_surface_hidden(rc, pref)
+        {
             return None;
         }
         let (eff_ts, write_gen) = self.alloc_hlc(ts)?;
@@ -2416,7 +2919,7 @@ impl HotCache {
         hl: u64,
         mutations: &mut SqliteBatchMutations,
     ) -> Option<(RevertEntityOp, PersonalEntitySlot)> {
-        if !is_valid_personal_entity(rc, surf) { return None; }
+        if !is_valid_personal_entity(rc, surf) || self.is_raw_code_surface_hidden(rc, surf) { return None; }
         let (eff_ts, write_gen) = self.alloc_hlc(ts)?;
         let jump = jump_nats.filter(|g| g.is_finite() && *g > 0.0).map_or(0.0, |g| g.clamp(0.8, 5.5));
         let max_delta = delta_cap.unwrap_or(MAX_ENTITY_WEIGHT).min(MAX_ENTITY_WEIGHT);
@@ -2523,17 +3026,20 @@ impl HotCache {
             });
         self.invalidate_all_top_k_cache();
         self.rebuild_reject_tail_index();
+        self.rebuild_rescue_indexes();
         deleted
     }
 
     pub(crate) fn clear_all_habits(&mut self, cleared_at: u64, reset_floor: u64, hlc_ts: u64, causal_gen: u64, clear_phrases: bool, clear_notebook: bool) {
         self.global_habits.clear();
         self.ctx_habits.clear();
+        self.ctx_prevs_by_code.clear();
         self.invalidate_all_top_k_cache();
         self.bigrams.clear();
         self.negative_feedback.clear();
         self.reject_tail_max_len.clear();
         self.personal_entities.clear();
+        self.entity_codes_by_prefix.clear();
         self.draft_phrases.clear();
         let (eff_ce, eff_rf) = floor_max(self.cleared_before_epoch, self.reset_floor, cleared_at, reset_floor);
         self.cleared_before_epoch = eff_ce.min(MAX_PERSISTENT_U64);
@@ -2638,6 +3144,7 @@ impl HotCache {
         });
         self.invalidate_all_top_k_cache();
         self.rebuild_reject_tail_index();
+        self.rebuild_rescue_indexes();
         removed
     }
 
@@ -2694,6 +3201,25 @@ impl HotCache {
                 .then_with(|| a.scheme.map(InputScheme::as_str).cmp(&b.scheme.map(InputScheme::as_str)))
         });
 
+        let mut candidate_overrides: Vec<UserSyncCandidateOverride> = Vec::new();
+        for (sc, by_surf) in &self.candidate_overrides {
+            for (surf, s) in by_surf {
+                candidate_overrides.push(UserSyncCandidateOverride {
+                    scheme_code: sc.clone(),
+                    surface: surf.clone(),
+                    op_kind: s.op_kind,
+                    pin_slot: s.pin_slot,
+                    updated_at: s.updated_at,
+                    write_gen: s.write_gen,
+                });
+            }
+        }
+        candidate_overrides.sort_by(|a, b| {
+            a.scheme_code
+                .cmp(&b.scheme_code)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+
         UserSyncSnapshot {
             version: SYNC_SNAPSHOT_VERSION,
             exported_at_secs: now_secs,
@@ -2705,6 +3231,7 @@ impl HotCache {
             bigrams,
             negative_feedback,
             personal_entities,
+            candidate_overrides,
         }
     }
 
@@ -2814,6 +3341,7 @@ impl HotCache {
         for b in &snapshot.bigrams { obs(&mut hlc, b.updated_at, b.write_gen); }
         for nf in &snapshot.negative_feedback { obs(&mut hlc, nf.updated_at, nf.write_gen); }
         for ent in &snapshot.personal_entities { obs(&mut hlc, ent.updated_at, ent.write_gen); }
+        for ov in &snapshot.candidate_overrides { obs(&mut hlc, ov.updated_at, ov.write_gen); }
         if hlc.0 < MAX_PERSISTENT_U64 && legacy_max_gen > hlc.1 {
             hlc.1 = legacy_max_gen;
         }
@@ -2826,9 +3354,40 @@ impl HotCache {
             ..SyncImportPlan::default()
         };
 
-        // 1. Emit Deletes for any existing local rows suppressed by the merged tombstones/floors.
+        // 0. Merge `candidate_overrides` (Pin / Hide / deletion tombstones) FIRST via causal LWW
+        //    so the merged active `Hide` set enforces Hide-never-resurrect across all tables below.
+        let mut merged_overrides = self.candidate_overrides.clone();
+        for ov in &snapshot.candidate_overrides {
+            if ov.scheme_code.is_empty() || ov.surface.is_empty() || ov.op_kind > CANDIDATE_OVERRIDE_OP_HIDE {
+                continue;
+            }
+            let incoming = CandidateOverrideSlot {
+                op_kind: ov.op_kind,
+                pin_slot: if ov.op_kind == CANDIDATE_OVERRIDE_OP_PIN { ov.pin_slot } else { 0 },
+                updated_at: ov.updated_at,
+                write_gen: ov.write_gen,
+            };
+            let existing = merged_overrides
+                .get(&ov.scheme_code)
+                .and_then(|m| m.get(&ov.surface))
+                .copied();
+            if let Some(winner) = crdt_join_candidate_override(existing, incoming) {
+                merged_overrides
+                    .entry(ov.scheme_code.clone())
+                    .or_default()
+                    .insert(ov.surface.clone(), winner);
+                plan.mutations
+                    .overrides
+                    .push(RowMutation::Upsert((ov.scheme_code.clone(), ov.surface.clone()), winner));
+                plan.candidate_overrides_merged += 1;
+            }
+        }
+
+        // 1. Emit Deletes for any existing local rows suppressed by the merged tombstones/floors or active Hides.
         self.for_each_habit(|rc, ctx, surf, s| {
-            if is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones) {
+            if is_raw_code_surface_hidden_in_map(&merged_overrides, rc, surf)
+                || is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+            {
                 plan.mutations.habits.push(RowMutation::Delete((rc.to_string(), ctx.to_string(), surf.to_string())));
             }
         });
@@ -2839,21 +3398,27 @@ impl HotCache {
         }
         for (rc, by_pair) in &self.negative_feedback {
             for ((rej, pref), s) in by_pair {
-                if is_suppressed_by_tombstones(rc, rej, Some(pref.as_str()), s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones) {
+                if is_raw_code_surface_hidden_in_map(&merged_overrides, rc, pref)
+                    || is_suppressed_by_tombstones(rc, rej, Some(pref.as_str()), s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+                {
                     plan.mutations.neg_feedback.push(RowMutation::Delete((rc.clone(), rej.clone(), pref.clone())));
                 }
             }
         }
         for (rc, by_surf) in &self.personal_entities {
             for (surf, s) in by_surf {
-                if is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones) {
+                if is_raw_code_surface_hidden_in_map(&merged_overrides, rc, surf)
+                    || is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+                {
                     plan.mutations.entities.push(RowMutation::Delete((rc.clone(), surf.clone())));
                 }
             }
         }
         for (rc, by_surf) in &self.draft_phrases {
             for (surf, s) in by_surf {
-                if is_draft_suppressed_by_tombstones(rc, surf, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones) {
+                if is_raw_code_surface_hidden_in_map(&merged_overrides, rc, surf)
+                    || is_draft_suppressed_by_tombstones(rc, surf, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+                {
                     plan.mutations.drafts.push(RowMutation::Delete((rc.clone(), surf.clone())));
                 }
             }
@@ -2868,6 +3433,7 @@ impl HotCache {
         for h in &snapshot.habits {
             if h.raw_code.is_empty()
                 || h.surface.is_empty()
+                || is_raw_code_surface_hidden_in_map(&merged_overrides, &h.raw_code, &h.surface)
                 || is_suppressed_by_tombstones(&h.raw_code, &h.surface, None, h.write_gen, h.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
             {
                 continue;
@@ -2929,6 +3495,7 @@ impl HotCache {
                 || nf.rejected_surface.is_empty()
                 || nf.preferred_surface.is_empty()
                 || nf.rejected_surface == nf.preferred_surface
+                || is_raw_code_surface_hidden_in_map(&merged_overrides, &nf.raw_code, &nf.preferred_surface)
                 || is_suppressed_by_tombstones(&nf.raw_code, &nf.rejected_surface, Some(nf.preferred_surface.as_str()), nf.write_gen, nf.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
             {
                 continue;
@@ -2958,6 +3525,7 @@ impl HotCache {
         for ent in &snapshot.personal_entities {
             if !is_valid_personal_entity(&ent.raw_code, &ent.surface)
                 || ent.confirmations == 0
+                || is_raw_code_surface_hidden_in_map(&merged_overrides, &ent.raw_code, &ent.surface)
                 || is_suppressed_by_tombstones(&ent.raw_code, &ent.surface, None, ent.write_gen, ent.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
             {
                 continue;
@@ -3065,13 +3633,30 @@ impl HotCache {
                 }
             }
         }
+        for m in plan.mutations.overrides {
+            match m {
+                RowMutation::Delete((sc, surf)) => {
+                    if let Some(by_surf) = self.candidate_overrides.get_mut(&sc) {
+                        by_surf.remove(&surf);
+                        if by_surf.is_empty() {
+                            self.candidate_overrides.remove(&sc);
+                        }
+                    }
+                }
+                RowMutation::Upsert((sc, surf), slot) => {
+                    self.put_candidate_override(&sc, &surf, slot);
+                }
+            }
+        }
         self.rebuild_reject_tail_index();
+        self.rebuild_rescue_indexes();
 
         UserSyncImportReport {
             habits_merged: plan.habits_merged,
             bigrams_merged: plan.bigrams_merged,
             negative_feedback_merged: plan.negative_feedback_merged,
             personal_entities_merged: plan.personal_entities_merged,
+            candidate_overrides_merged: plan.candidate_overrides_merged,
             total_habits: self.total_habit_count(),
         }
     }
@@ -3136,6 +3721,7 @@ impl HotCache {
             habit_count,
             bigram_count: self.bigrams.len(),
             personal_entity_count: self.total_personal_entity_count(),
+            candidate_override_count: self.active_override_count(),
             custom_phrase_count: self.phrases.len(),
             notebook_count,
             commit_tick: tick,
@@ -3159,6 +3745,8 @@ pub struct UserStore {
     commit_tick: AtomicU64,
     has_multichar_rejects: AtomicBool,
     has_learning_state: AtomicBool,
+    has_candidate_overrides: AtomicBool,
+    has_global_mohu_hides: AtomicBool,
 }
 
 impl UserStore {
@@ -3168,12 +3756,16 @@ impl UserStore {
             let o = store::SqliteBackend::open(db_path)?;
             let has_mc = !o.cache.reject_tail_max_len.is_empty();
             let has_ls = o.cache.has_any_learning_state();
+            let has_ov = o.cache.active_override_count() > 0;
+            let has_gmh = o.cache.has_active_global_mohu_hides();
             Ok(Self {
                 db_path: o.db_path, wal_enabled: o.wal_enabled, sqlite: Some(o.backend),
                 write_order: Mutex::new(()), cache: RwLock::new(o.cache),
                 revision: AtomicU64::new(1), commit_tick: AtomicU64::new(o.initial_tick),
                 has_multichar_rejects: AtomicBool::new(has_mc),
                 has_learning_state: AtomicBool::new(has_ls),
+                has_candidate_overrides: AtomicBool::new(has_ov),
+                has_global_mohu_hides: AtomicBool::new(has_gmh),
             })
         }
         #[cfg(target_arch = "wasm32")]
@@ -3186,12 +3778,16 @@ impl UserStore {
             let o = store::SqliteBackend::open_in_memory()?;
             let has_mc = !o.cache.reject_tail_max_len.is_empty();
             let has_ls = o.cache.has_any_learning_state();
+            let has_ov = o.cache.active_override_count() > 0;
+            let has_gmh = o.cache.has_active_global_mohu_hides();
             Ok(Self {
                 db_path: o.db_path, wal_enabled: o.wal_enabled, sqlite: Some(o.backend),
                 write_order: Mutex::new(()), cache: RwLock::new(o.cache),
                 revision: AtomicU64::new(1), commit_tick: AtomicU64::new(o.initial_tick),
                 has_multichar_rejects: AtomicBool::new(has_mc),
                 has_learning_state: AtomicBool::new(has_ls),
+                has_candidate_overrides: AtomicBool::new(has_ov),
+                has_global_mohu_hides: AtomicBool::new(has_gmh),
             })
         }
         #[cfg(target_arch = "wasm32")]
@@ -3202,6 +3798,8 @@ impl UserStore {
                 cache: RwLock::new(HotCache::default()), revision: AtomicU64::new(1), commit_tick: AtomicU64::new(0),
                 has_multichar_rejects: AtomicBool::new(false),
                 has_learning_state: AtomicBool::new(false),
+                has_candidate_overrides: AtomicBool::new(false),
+                has_global_mohu_hides: AtomicBool::new(false),
             })
         }
     }
@@ -3212,6 +3810,307 @@ impl UserStore {
             .store(!cache.reject_tail_max_len.is_empty(), Ordering::Release);
         self.has_learning_state
             .store(cache.has_any_learning_state(), Ordering::Release);
+        self.has_candidate_overrides
+            .store(cache.active_override_count() > 0, Ordering::Release);
+        self.has_global_mohu_hides
+            .store(cache.has_active_global_mohu_hides(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_candidate_overrides(&self) -> bool {
+        self.has_candidate_overrides.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_global_mohu_hides(&self) -> bool {
+        self.has_global_mohu_hides.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_any_pins_for_scheme(&self, scheme: InputScheme) -> bool {
+        if !self.has_candidate_overrides() {
+            return false;
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).has_any_pins_for_scheme(scheme)
+    }
+
+    #[inline]
+    pub fn is_candidate_hidden(&self, scheme: InputScheme, bare_code: &str, surface: &str) -> bool {
+        if !self.has_candidate_overrides() {
+            return false;
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).is_candidate_hidden(scheme, bare_code, surface)
+    }
+
+    #[inline]
+    pub fn is_candidate_pinned(&self, scheme: InputScheme, bare_code: &str, surface: &str) -> bool {
+        if !self.has_candidate_overrides() {
+            return false;
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).is_candidate_pinned(scheme, bare_code, surface)
+    }
+
+    pub fn active_pins_for_code(&self, scheme: InputScheme, bare_code: &str) -> Vec<(u8, String)> {
+        if !self.has_candidate_overrides() {
+            return Vec::new();
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).active_pins_for_code(scheme, bare_code)
+    }
+
+    pub fn active_global_mohu_hides(&self) -> Vec<String> {
+        if !self.has_global_mohu_hides() {
+            return Vec::new();
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).active_global_mohu_hides()
+    }
+
+    pub fn collect_rescued_single_chars_for_code(
+        &self,
+        scheme: InputScheme,
+        bare_code: &str,
+        half_life_ticks: u64,
+    ) -> Vec<char> {
+        if !self.has_learning_state.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let tick = self.commit_tick();
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .collect_rescued_single_chars_for_code(scheme, bare_code, tick, half_life_ticks)
+    }
+
+    /// Pin canonical Simplified `surface` at 1-based `pin_slot` (`1..=20`) for `(scheme, code)`.
+    pub fn pin_candidate_at(
+        &self,
+        scheme: InputScheme,
+        code: &str,
+        surface: &str,
+        pin_slot: u8,
+    ) -> Result<CandidateOverrideEntry, String> {
+        let surf = surface.trim();
+        if surf.is_empty() || surf.chars().count() > 64 {
+            return Err("Pinned surface must be 1..=64 characters".to_string());
+        }
+        if !(1..=MAX_PIN_SLOT).contains(&pin_slot) {
+            return Err(format!("pin_slot must be in 1..={MAX_PIN_SLOT} (got {pin_slot})"));
+        }
+        let (scheme_code, bare, _) = normalize_override_scheme_code(scheme, Some(code), false)?;
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        let (eff_ts, write_gen) = {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            cache
+                .preview_next_hlc(now_unix_secs())
+                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+        };
+        let slot = CandidateOverrideSlot {
+            op_kind: CANDIDATE_OVERRIDE_OP_PIN,
+            pin_slot,
+            updated_at: eff_ts,
+            write_gen,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            sq.flush_locked()?;
+            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+                scheme_code: scheme_code.clone(),
+                surface: surf.to_string(),
+                slot,
+                purge_hidden_learning: false,
+                hlc_ts: eff_ts,
+                causal_gen: write_gen,
+                reply,
+            })?;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        cache.hlc_observe(eff_ts, write_gen);
+        cache.put_candidate_override(&scheme_code, surf, slot);
+        self.sync_cache_flags(&cache);
+        drop(cache);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        Ok(CandidateOverrideEntry {
+            scheme,
+            code: bare,
+            surface: surf.to_string(),
+            kind: CandidateOverrideKind::Pin,
+            pin_slot,
+            updated_at: eff_ts,
+        })
+    }
+
+    /// Remove an active `Pin` override for `(scheme, code, surface)`, recording a sync tombstone.
+    pub fn unpin_candidate(
+        &self,
+        scheme: InputScheme,
+        code: &str,
+        surface: &str,
+    ) -> Result<bool, String> {
+        let surf = surface.trim();
+        if surf.is_empty() {
+            return Ok(false);
+        }
+        let (scheme_code, _, _) = normalize_override_scheme_code(scheme, Some(code), false)?;
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        let (eff_ts, write_gen) = {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            if !cache
+                .get_candidate_override(&scheme_code, surf)
+                .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
+            {
+                return Ok(false);
+            }
+            cache
+                .preview_next_hlc(now_unix_secs())
+                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+        };
+        let slot = CandidateOverrideSlot {
+            op_kind: CANDIDATE_OVERRIDE_OP_TOMBSTONE,
+            pin_slot: 0,
+            updated_at: eff_ts,
+            write_gen,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            sq.flush_locked()?;
+            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+                scheme_code: scheme_code.clone(),
+                surface: surf.to_string(),
+                slot,
+                purge_hidden_learning: false,
+                hlc_ts: eff_ts,
+                causal_gen: write_gen,
+                reply,
+            })?;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        cache.hlc_observe(eff_ts, write_gen);
+        cache.put_candidate_override(&scheme_code, surf, slot);
+        self.sync_cache_flags(&cache);
+        drop(cache);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }
+
+    /// Hide canonical Simplified `surface` for `(scheme, code)` (or globally for `MohuZrm` multi-char
+    /// phrases when `code` is `None`, `Some("")`, or `Some("*")`). Purges residual learned rows.
+    pub fn hide_candidate(
+        &self,
+        scheme: InputScheme,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<CandidateOverrideEntry, String> {
+        let surf = surface.trim();
+        if surf.is_empty() || surf.chars().count() > 64 {
+            return Err("Hidden surface must be 1..=64 characters".to_string());
+        }
+        let (scheme_code, bare, is_wildcard) = normalize_override_scheme_code(scheme, code, true)?;
+        if is_wildcard && surf.chars().count() < 2 {
+            return Err("Global wildcard Hide ('*') is forbidden for single characters".to_string());
+        }
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        let (eff_ts, write_gen) = {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            cache
+                .preview_next_hlc(now_unix_secs())
+                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+        };
+        let slot = CandidateOverrideSlot {
+            op_kind: CANDIDATE_OVERRIDE_OP_HIDE,
+            pin_slot: 0,
+            updated_at: eff_ts,
+            write_gen,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            sq.flush_locked()?;
+            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+                scheme_code: scheme_code.clone(),
+                surface: surf.to_string(),
+                slot,
+                purge_hidden_learning: true,
+                hlc_ts: eff_ts,
+                causal_gen: write_gen,
+                reply,
+            })?;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        cache.hlc_observe(eff_ts, write_gen);
+        cache.put_candidate_override(&scheme_code, surf, slot);
+        cache.purge_learning_for_hidden(&scheme_code, surf);
+        self.sync_cache_flags(&cache);
+        drop(cache);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        Ok(CandidateOverrideEntry {
+            scheme,
+            code: bare,
+            surface: surf.to_string(),
+            kind: CandidateOverrideKind::Hide,
+            pin_slot: 0,
+            updated_at: eff_ts,
+        })
+    }
+
+    /// Remove an active `Hide` override for `(scheme, code, surface)`, recording a sync tombstone.
+    pub fn unhide_candidate(
+        &self,
+        scheme: InputScheme,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<bool, String> {
+        let surf = surface.trim();
+        if surf.is_empty() {
+            return Ok(false);
+        }
+        let (scheme_code, _, is_wildcard) = normalize_override_scheme_code(scheme, code, true)?;
+        if is_wildcard && surf.chars().count() < 2 {
+            return Err("Global wildcard Hide ('*') is forbidden for single characters".to_string());
+        }
+        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
+        let (eff_ts, write_gen) = {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            if !cache
+                .get_candidate_override(&scheme_code, surf)
+                .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE)
+            {
+                return Ok(false);
+            }
+            cache
+                .preview_next_hlc(now_unix_secs())
+                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+        };
+        let slot = CandidateOverrideSlot {
+            op_kind: CANDIDATE_OVERRIDE_OP_TOMBSTONE,
+            pin_slot: 0,
+            updated_at: eff_ts,
+            write_gen,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            sq.flush_locked()?;
+            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+                scheme_code: scheme_code.clone(),
+                surface: surf.to_string(),
+                slot,
+                purge_hidden_learning: false,
+                hlc_ts: eff_ts,
+                causal_gen: write_gen,
+                reply,
+            })?;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        cache.hlc_observe(eff_ts, write_gen);
+        cache.put_candidate_override(&scheme_code, surf, slot);
+        self.sync_cache_flags(&cache);
+        drop(cache);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }
+
+    pub fn list_candidate_overrides(&self, scheme: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
+        if !self.has_candidate_overrides() {
+            return Vec::new();
+        }
+        self.cache.read().unwrap_or_else(|p| p.into_inner()).list_active_candidate_overrides(scheme)
     }
 
     #[inline]
@@ -4713,7 +5612,7 @@ mod tests {
         UserStore::open(db.path()).unwrap().flush();
         {
             let conn = rusqlite::Connection::open(db.path()).unwrap();
-            assert_eq!(conn.query_row("SELECT value FROM store_meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0)).unwrap(), "5");
+            assert_eq!(conn.query_row("SELECT value FROM store_meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0)).unwrap(), "6");
             conn.execute_batch(
                 "INSERT INTO code_habits VALUES ('uks', '水', '汞', 5, 2, 0, 0.0, 100, 1750000000, 0, 0.0);
                  INSERT INTO user_bigrams VALUES ('tiger', '水', '汞', 5, 0.0, 100, 1750000000, 0, 0.0);

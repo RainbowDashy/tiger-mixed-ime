@@ -202,6 +202,11 @@ pub struct CandidateView {
     pub diff_ranges: Vec<TextDiffRange>,
     #[serde(default)]
     pub amend_span_index: Option<usize>,
+    /// Marks cross-regime fallback candidates (e.g. MohuZrm Pass-1 Primary4/3 fallbacks spliced
+    /// into a Pass-2 `2+2` + Stage-2 list) so selection learning uses a fixed conservative jump
+    /// rather than subtracting scores across incomparable regimes.
+    #[serde(default)]
+    pub is_regime_fallback: bool,
 }
 
 /// Current inline FSM input mode of the session.
@@ -455,6 +460,8 @@ pub struct UserStoreSummary {
     pub bigram_count: usize,
     #[serde(default)]
     pub personal_entity_count: usize,
+    #[serde(default)]
+    pub candidate_override_count: usize,
     pub custom_phrase_count: usize,
     pub notebook_count: usize,
     #[serde(default)]
@@ -462,6 +469,45 @@ pub struct UserStoreSummary {
     pub top_habits: Vec<UserHabitEntry>,
     pub custom_phrases: Vec<CustomPhraseEntry>,
     pub recent_lookups: Vec<LookupNotebookEntry>,
+}
+
+/// Explicit hard control action on a candidate (`Pin-at-N` or scoped `Hide`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOverrideKind {
+    Pin,
+    Hide,
+}
+
+/// Active candidate hard-control entry (`Pin-at-N` or scoped `Hide`), stored keyed by
+/// canonical Simplified Chinese surface before OpenCC conversion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateOverrideEntry {
+    pub scheme: InputScheme,
+    /// Unprefixed bare code (e.g. `"qygfda"`, `"jx"`), or `"*"` for MohuZrm global multi-char hide.
+    pub code: String,
+    /// Canonical Simplified Chinese surface text.
+    pub surface: String,
+    pub kind: CandidateOverrideKind,
+    /// 1-based target slot (`1..=20`) when `kind == Pin`, or `0` when `kind == Hide`.
+    #[serde(default)]
+    pub pin_slot: u8,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Synced `candidate_overrides` record (including deletion tombstones with `op_kind == 0`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncCandidateOverride {
+    pub scheme_code: String,
+    pub surface: String,
+    /// `0` = deletion tombstone (unpin/unhide), `1` = Pin, `2` = Hide.
+    pub op_kind: u8,
+    #[serde(default)]
+    pub pin_slot: u8,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub write_gen: u64,
 }
 
 /// Per-scheme logical/epoch clear floor propagated via `.tigersync`.
@@ -484,10 +530,11 @@ pub struct UserSyncForgetTombstone {
     pub reset_floor: u64,
 }
 
-/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1, v2, v3, and v4).
+/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1–v5).
 /// - v1/v2: legacy wall-clock snapshots without scheme-scoped bigrams or separate global/scheme causal floors.
 /// - v3: scheme-scoped bigrams (`UserSyncBigram.scheme`) and causal per-row `write_gen` + global/scheme/forget floors.
 /// - v4: immutable `orig_weight` on all four synced tables for decay-invariant equal-provenance CRDT convergence.
+/// - v5: explicit candidate bar hard controls (`candidate_overrides` Pin-at-N / Hide + deletion tombstones).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     pub version: u32,
@@ -508,6 +555,8 @@ pub struct UserSyncSnapshot {
     pub negative_feedback: Vec<UserSyncNegativeFeedback>,
     #[serde(default)]
     pub personal_entities: Vec<UserSyncPersonalEntity>,
+    #[serde(default)]
+    pub candidate_overrides: Vec<UserSyncCandidateOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -578,6 +627,8 @@ pub struct UserSyncImportReport {
     pub negative_feedback_merged: usize,
     #[serde(default)]
     pub personal_entities_merged: usize,
+    #[serde(default)]
+    pub candidate_overrides_merged: usize,
     pub total_habits: usize,
 }
 
@@ -687,4 +738,47 @@ pub struct AckRefinedRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AckRefinedResponse {
     pub acked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinCandidateRequest {
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
+    pub code: String,
+    pub surface: String,
+    pub pin_slot: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnpinCandidateRequest {
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
+    pub code: String,
+    pub surface: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HideCandidateRequest {
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
+    /// Omit or pass `"*"` for MohuZrm global multi-character phrase hide.
+    #[serde(default)]
+    pub code: Option<String>,
+    pub surface: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnhideCandidateRequest {
+    #[serde(default)]
+    pub input_scheme: Option<InputScheme>,
+    /// Omit or pass `"*"` for MohuZrm global multi-character phrase unhide.
+    #[serde(default)]
+    pub code: Option<String>,
+    pub surface: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateOverridesResponse {
+    pub overrides: Vec<CandidateOverrideEntry>,
+    pub summary: UserStoreSummary,
 }

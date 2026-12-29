@@ -97,6 +97,7 @@ mod tests {
             consumed_keys: 2,
             diff_ranges: Vec::new(),
             amend_span_index: None,
+            is_regime_fallback: false,
         }
     }
 

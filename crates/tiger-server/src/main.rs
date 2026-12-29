@@ -898,4 +898,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_overrides_http_routes_pin_hide_t2s_and_validation() {
+        let engine = Arc::new(
+            Engine::from_parts(
+                "...\n我\t2302420\tt\ttu\n代\t249263\tjp\n码\t19839\tmn\n测\t42054\tko\n试\t72771\tsp\n",
+                "",
+                "U\t我\t-4.7\nU\t代\t-4.0\nU\t码\t-4.0\nU\t测\t-4.2\nU\t试\t-4.2\nB\t代码\t-0.9\nW\t代码\t2.0\n",
+            )
+            .unwrap()
+            .with_mohu_zrm_yaml("...\n我\t950000\twopd\n请\t900000\tqyyc\n跟\t800000\tgfzg\n打\t900000\tdasd\n")
+            .unwrap(),
+        );
+        let host = Arc::new(AsyncEngineHost::new(engine));
+        let sid = host.create_session_default();
+        let state = make_state(host, sid, PathBuf::from("."));
+
+        // Initial GET /api/overrides is empty.
+        let r0 = route_request(&state, &req("GET", "/api/overrides", b""));
+        assert_eq!(r0.status, 200);
+        let v0: tiger_types::CandidateOverridesResponse = serde_json::from_slice(&r0.body).unwrap();
+        assert!(v0.overrides.is_empty());
+
+        // POST /api/overrides/pin with Traditional surface normalizes to Simplified.
+        let r_pin = route_request(
+            &state,
+            &req("POST", "/api/overrides/pin", r#"{"input_scheme":"tiger","code":"jpmn","surface":"測試","pin_slot":1}"#.as_bytes()),
+        );
+        assert_eq!(r_pin.status, 200);
+        let v_pin: tiger_types::CandidateOverridesResponse = serde_json::from_slice(&r_pin.body).unwrap();
+        assert_eq!(v_pin.overrides.len(), 1);
+        assert_eq!(v_pin.overrides[0].surface, "测试");
+        assert_eq!(v_pin.overrides[0].pin_slot, 1);
+        assert_eq!(v_pin.summary.candidate_override_count, 1);
+
+        // POST /api/overrides/hide on MohuZrm global wildcard (`code` omitted).
+        let r_hide = route_request(
+            &state,
+            &req("POST", "/api/overrides/hide", r#"{"input_scheme":"mohu_zrm","surface":"请跟打"}"#.as_bytes()),
+        );
+        assert_eq!(r_hide.status, 200);
+        let v_hide: tiger_types::CandidateOverridesResponse = serde_json::from_slice(&r_hide.body).unwrap();
+        assert_eq!(v_hide.overrides.len(), 2);
+        assert!(v_hide.overrides.iter().any(|o| o.code == "*" && o.surface == "请跟打"));
+
+        // Invalid payloads & guard violations return 400 Bad Request.
+        assert_eq!(route_request(&state, &req("POST", "/api/overrides/pin", b"{bad")).status, 400);
+        assert_eq!(
+            route_request(&state, &req("POST", "/api/overrides/pin", r#"{"code":"jpmn","surface":"测试","pin_slot":0}"#.as_bytes())).status,
+            400
+        );
+        assert_eq!(
+            route_request(&state, &req("POST", "/api/overrides/hide", r#"{"input_scheme":"mohu_zrm","surface":"请"}"#.as_bytes())).status,
+            400
+        );
+        assert_eq!(
+            route_request(&state, &req("POST", "/api/overrides/hide", r#"{"input_scheme":"tiger","surface":"代码"}"#.as_bytes())).status,
+            400
+        );
+
+        // Unpin & unhide remove both cleanly.
+        let r_unpin = route_request(
+            &state,
+            &req("POST", "/api/overrides/unpin", r#"{"input_scheme":"tiger","code":"jpmn","surface":"測試"}"#.as_bytes()),
+        );
+        assert_eq!(r_unpin.status, 200);
+        let r_unhide = route_request(
+            &state,
+            &req("POST", "/api/overrides/unhide", r#"{"input_scheme":"mohu_zrm","surface":"请跟打"}"#.as_bytes()),
+        );
+        assert_eq!(r_unhide.status, 200);
+        let v_final: tiger_types::CandidateOverridesResponse = serde_json::from_slice(&r_unhide.body).unwrap();
+        assert!(v_final.overrides.is_empty());
+        assert_eq!(v_final.summary.candidate_override_count, 0);
+    }
 }

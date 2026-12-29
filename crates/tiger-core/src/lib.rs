@@ -39,8 +39,9 @@ pub use session::Session;
 pub use tiger_store::set_now_unix_secs;
 use tiger_store::{CompanionAssets, UserStore};
 use tiger_types::{
-    CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, InputScheme, PackInfo, SpanKind,
-    UpsertPhraseRequest, UserStoreSummary, UserSyncImportReport, UserSyncSnapshot,
+    CandidateOverrideEntry, CharCodeInfo, CodeBadge, DecodeConfig, EngineStats, InputScheme,
+    PackInfo, SpanKind, UpsertPhraseRequest, UserStoreSummary, UserSyncImportReport,
+    UserSyncSnapshot,
 };
 
 pub fn load_persisted_config(user_dir: &Path) -> DecodeConfig {
@@ -554,6 +555,68 @@ impl Engine {
     pub fn forget_user_habit(&self, query: &str) -> Result<usize, String> { self.store.forget_habit(query) }
     pub fn forget_user_habit_for_scheme(&self, query: &str, scheme: Option<InputScheme>) -> Result<usize, String> {
         self.store.forget_habit_for_scheme(query, scheme)
+    }
+    /// Explicitly pin `surface` (normalized to canonical Simplified Chinese) at 1-based `pin_slot`
+    /// (`1..=20`) for `(scheme, code)`. Overrides built-in `FastPhrase`, learned habits, and static LM.
+    pub fn pin_candidate_at(
+        &self,
+        scheme: InputScheme,
+        code: &str,
+        surface: &str,
+        pin_slot: u8,
+    ) -> Result<CandidateOverrideEntry, String> {
+        if !self.has_scheme(scheme) {
+            return Err(format!(
+                "Input scheme '{}' is not available in the loaded engine",
+                scheme.as_str()
+            ));
+        }
+        let canonical = filter::traditional_to_simplified(surface.trim());
+        self.store.pin_candidate_at(scheme, code, &canonical, pin_slot)
+    }
+    /// Remove an active `Pin` override for `(scheme, code, surface)` (normalized to Simplified),
+    /// recording a `.tigersync` deletion tombstone.
+    pub fn unpin_candidate(
+        &self,
+        scheme: InputScheme,
+        code: &str,
+        surface: &str,
+    ) -> Result<bool, String> {
+        let canonical = filter::traditional_to_simplified(surface.trim());
+        self.store.unpin_candidate(scheme, code, &canonical)
+    }
+    /// Explicitly hide `surface` (normalized to canonical Simplified Chinese) for `(scheme, code)`,
+    /// or globally for `MohuZrm` multi-char phrases when `code` is `None`, `Some("")`, or `Some("*")`.
+    /// Purges matching residual learning entries and blocks future re-learning until unhidden.
+    pub fn hide_candidate(
+        &self,
+        scheme: InputScheme,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<CandidateOverrideEntry, String> {
+        if !self.has_scheme(scheme) {
+            return Err(format!(
+                "Input scheme '{}' is not available in the loaded engine",
+                scheme.as_str()
+            ));
+        }
+        let canonical = filter::traditional_to_simplified(surface.trim());
+        self.store.hide_candidate(scheme, code, &canonical)
+    }
+    /// Remove an active `Hide` override for `(scheme, code, surface)` (normalized to Simplified),
+    /// recording a `.tigersync` deletion tombstone.
+    pub fn unhide_candidate(
+        &self,
+        scheme: InputScheme,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<bool, String> {
+        let canonical = filter::traditional_to_simplified(surface.trim());
+        self.store.unhide_candidate(scheme, code, &canonical)
+    }
+    /// List active `Pin` / `Hide` overrides, optionally filtered by `scheme`.
+    pub fn list_candidate_overrides(&self, scheme: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
+        self.store.list_candidate_overrides(scheme)
     }
     pub fn user_store_summary(&self) -> UserStoreSummary { self.store.summary() }
     pub fn upsert_custom_phrase(&self, mut req: UpsertPhraseRequest) -> Result<UserStoreSummary, String> {

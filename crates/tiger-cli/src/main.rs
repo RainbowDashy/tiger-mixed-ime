@@ -9,13 +9,16 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use tiger_core::compiled;
+use tiger_core::filter;
 use tiger_core::packs::PackManager;
 use tiger_core::{load_persisted_config, save_persisted_config, Engine, Session};
 use tiger_store::UserStore;
 use tiger_types::{
-    AmendPhase, DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, InputScheme, KeyAction,
-    PackInfo, PreeditFocusKind, SessionSnapshot, TextDiffRange, TogglePackRequest,
-    TogglePackResponse, UserStoreSummary,
+    AmendPhase, CandidateOverrideEntry, CandidateOverrideKind, CandidateOverridesResponse,
+    DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, HideCandidateRequest, InputScheme,
+    KeyAction, PackInfo, PinCandidateRequest, PreeditFocusKind, SessionSnapshot, TextDiffRange,
+    TogglePackRequest, TogglePackResponse, UnhideCandidateRequest, UnpinCandidateRequest,
+    UserStoreSummary,
 };
 
 const DEFAULT_DATA_DIR: &str = "data";
@@ -46,6 +49,7 @@ fn run() -> Result<(), String> {
         "decode" => cmd_decode(&args[1..]),
         "packs" => cmd_packs(&args[1..]),
         "habits" => cmd_habits(&args[1..]),
+        "overrides" => cmd_overrides(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run `tiger-cli --help` for usage.")),
     }
 }
@@ -72,6 +76,9 @@ SUBCOMMANDS:
 
     habits [list | forget <query>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
         Inspect learned habits, personal entities, and commit_tick, or forget matching entries.
+
+    overrides [list | pin <code> <surface> [--slot N] | unpin <code> <surface> | hide [<code>] <surface> | unhide [<code>] <surface>] [--scheme <tiger|mohu-zrm>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
+        Manage explicit candidate bar Pin-at-N and scoped Hide rules via live daemon or disk fallback.
 
     --help, -h
         Show this help message."
@@ -746,10 +753,11 @@ fn print_habits_summary(summary: &UserStoreSummary) {
     println!("Personal habit store : {}", summary.db_path);
     println!("Commit tick          : {} | WAL: {}", summary.commit_tick, summary.wal_enabled);
     println!(
-        "Counts               : {} habits | {} bigrams | {} personal entities | {} phrases | {} lookups",
+        "Counts               : {} habits | {} bigrams | {} personal entities | {} overrides | {} phrases | {} lookups",
         summary.habit_count,
         summary.bigram_count,
         summary.personal_entity_count,
+        summary.candidate_override_count,
         summary.custom_phrase_count,
         summary.notebook_count
     );
@@ -841,6 +849,274 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn print_overrides(overrides: &[CandidateOverrideEntry], filter_scheme: Option<InputScheme>) {
+    let filtered: Vec<&CandidateOverrideEntry> = overrides
+        .iter()
+        .filter(|e| filter_scheme.is_none_or(|s| e.scheme == s))
+        .collect();
+    if filtered.is_empty() {
+        println!("No active candidate overrides.");
+        return;
+    }
+    println!("Active candidate overrides ({}):", filtered.len());
+    for entry in filtered {
+        let kind = match entry.kind {
+            CandidateOverrideKind::Pin => format!("pin#{:<2}", entry.pin_slot),
+            CandidateOverrideKind::Hide => "hide  ".to_string(),
+        };
+        println!(
+            "  [{kind}] scheme={:<8} code={:<12} surface={}",
+            entry.scheme.as_str(),
+            entry.code,
+            entry.surface
+        );
+    }
+}
+
+fn cmd_overrides(args: &[String]) -> Result<(), String> {
+    let mut data_dir = default_data_dir();
+    let (mut custom_data_dir, mut offline, mut help) = (false, false, false);
+    let mut user_dir: Option<PathBuf> = None;
+    let mut scheme: Option<InputScheme> = None;
+    let mut pin_slot: u8 = 1;
+    let mut slot_explicit = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                help = true;
+                break;
+            }
+            "--data-dir" => {
+                data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?);
+                custom_data_dir = true;
+            }
+            "--user-dir" => user_dir = Some(PathBuf::from(next_flag_value(args, &mut i, "--user-dir")?)),
+            "--offline" => offline = true,
+            "--scheme" => {
+                let raw = next_flag_value(args, &mut i, "--scheme")?;
+                scheme = Some(InputScheme::parse(&raw).ok_or_else(|| {
+                    format!("unknown --scheme '{raw}' (expected 'tiger' or 'mohu-zrm')")
+                })?);
+            }
+            "--slot" => {
+                let raw = next_flag_value(args, &mut i, "--slot")?;
+                pin_slot = raw
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --slot '{raw}' (expected integer 1..=20)"))?;
+                slot_explicit = true;
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}' for overrides")),
+            pos => positionals.push(pos.to_string()),
+        }
+        i += 1;
+    }
+
+    if help {
+        println!(
+            "USAGE:\n    tiger-cli overrides [list] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides pin <code> <surface> [--slot <1..=20>] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides unpin <code> <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides hide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides unhide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]"
+        );
+        return Ok(());
+    }
+
+    let use_daemon = !offline
+        && !custom_data_dir
+        && user_dir.is_none()
+        && !env_dir_is_set("TIGER_USER_DATA_DIR")
+        && !env_dir_is_set("TIGER_DATA_DIR");
+
+    let action = positionals.first().map(String::as_str).unwrap_or("list");
+    let rest = if positionals.len() > 1 { &positionals[1..] } else { &[] };
+
+    if slot_explicit && action != "pin" {
+        return Err("--slot is only valid with `overrides pin`".to_string());
+    }
+
+    match action {
+        "list" => {
+            if !rest.is_empty() {
+                return Err(format!("unexpected argument '{}' for `overrides list`", rest[0]));
+            }
+            if use_daemon {
+                match query_live_daemon("GET", "/api/overrides", None) {
+                    DaemonCallResult::Ok(body) => {
+                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("failed parsing daemon /api/overrides: {e}"))?;
+                        print_overrides(&resp.overrides, scheme);
+                        return Ok(());
+                    }
+                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
+                    DaemonCallResult::Unavailable => {}
+                }
+            }
+            let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
+            let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
+            print_overrides(&store.list_candidate_overrides(scheme), scheme);
+            Ok(())
+        }
+        "pin" => {
+            if rest.len() != 2 {
+                return Err("Usage: tiger-cli overrides pin <code> <surface> [--slot <1..=20>] [--scheme tiger|mohu-zrm]".to_string());
+            }
+            let (code, surface) = (rest[0].trim(), rest[1].trim());
+            if use_daemon {
+                let payload = serde_json::to_vec(&PinCandidateRequest {
+                    input_scheme: scheme,
+                    code: code.to_string(),
+                    surface: surface.to_string(),
+                    pin_slot,
+                })
+                .map_err(|e| format!("failed serializing pin request: {e}"))?;
+                match query_live_daemon("POST", "/api/overrides/pin", Some(&payload)) {
+                    DaemonCallResult::Ok(body) => {
+                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("failed parsing daemon /api/overrides/pin: {e}"))?;
+                        println!("Pinned '{surface}' at slot #{pin_slot} for '{code}' via live daemon (active overrides: {})", resp.overrides.len());
+                        return Ok(());
+                    }
+                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
+                    DaemonCallResult::Unavailable => {}
+                }
+            }
+            let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
+            let persisted = load_persisted_config(&resolved_user_dir);
+            let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
+            let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
+            let canonical = filter::traditional_to_simplified(surface);
+            let entry = store.pin_candidate_at(eff_scheme, code, &canonical, pin_slot)?;
+            println!(
+                "Pinned '{}' at slot #{} for scheme={} code='{}'",
+                entry.surface, entry.pin_slot, entry.scheme.as_str(), entry.code
+            );
+            Ok(())
+        }
+        "unpin" => {
+            if rest.len() != 2 {
+                return Err("Usage: tiger-cli overrides unpin <code> <surface> [--scheme tiger|mohu-zrm]".to_string());
+            }
+            let (code, surface) = (rest[0].trim(), rest[1].trim());
+            if use_daemon {
+                let payload = serde_json::to_vec(&UnpinCandidateRequest {
+                    input_scheme: scheme,
+                    code: code.to_string(),
+                    surface: surface.to_string(),
+                })
+                .map_err(|e| format!("failed serializing unpin request: {e}"))?;
+                match query_live_daemon("POST", "/api/overrides/unpin", Some(&payload)) {
+                    DaemonCallResult::Ok(body) => {
+                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("failed parsing daemon /api/overrides/unpin: {e}"))?;
+                        println!("Unpinned '{surface}' for '{code}' via live daemon (active overrides: {})", resp.overrides.len());
+                        return Ok(());
+                    }
+                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
+                    DaemonCallResult::Unavailable => {}
+                }
+            }
+            let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
+            let persisted = load_persisted_config(&resolved_user_dir);
+            let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
+            let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
+            let canonical = filter::traditional_to_simplified(surface);
+            let removed = store.unpin_candidate(eff_scheme, code, &canonical)?;
+            println!(
+                "{} pin for scheme={} code='{}' surface='{}'",
+                if removed { "Removed" } else { "No active" },
+                eff_scheme.as_str(),
+                code,
+                canonical
+            );
+            Ok(())
+        }
+        "hide" => {
+            let (code_opt, surface) = match rest.len() {
+                1 => (None, rest[0].trim()),
+                2 => (Some(rest[0].trim()), rest[1].trim()),
+                _ => return Err("Usage: tiger-cli overrides hide [<code>] <surface> [--scheme tiger|mohu-zrm]".to_string()),
+            };
+            if use_daemon {
+                let payload = serde_json::to_vec(&HideCandidateRequest {
+                    input_scheme: scheme,
+                    code: code_opt.map(str::to_string),
+                    surface: surface.to_string(),
+                })
+                .map_err(|e| format!("failed serializing hide request: {e}"))?;
+                match query_live_daemon("POST", "/api/overrides/hide", Some(&payload)) {
+                    DaemonCallResult::Ok(body) => {
+                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("failed parsing daemon /api/overrides/hide: {e}"))?;
+                        println!(
+                            "Hidden '{surface}' for '{}' via live daemon (active overrides: {})",
+                            code_opt.unwrap_or("*"),
+                            resp.overrides.len()
+                        );
+                        return Ok(());
+                    }
+                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
+                    DaemonCallResult::Unavailable => {}
+                }
+            }
+            let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
+            let persisted = load_persisted_config(&resolved_user_dir);
+            let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
+            let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
+            let canonical = filter::traditional_to_simplified(surface);
+            let entry = store.hide_candidate(eff_scheme, code_opt, &canonical)?;
+            println!(
+                "Hidden '{}' for scheme={} code='{}'",
+                entry.surface, entry.scheme.as_str(), entry.code
+            );
+            Ok(())
+        }
+        "unhide" => {
+            let (code_opt, surface) = match rest.len() {
+                1 => (None, rest[0].trim()),
+                2 => (Some(rest[0].trim()), rest[1].trim()),
+                _ => return Err("Usage: tiger-cli overrides unhide [<code>] <surface> [--scheme tiger|mohu-zrm]".to_string()),
+            };
+            if use_daemon {
+                let payload = serde_json::to_vec(&UnhideCandidateRequest {
+                    input_scheme: scheme,
+                    code: code_opt.map(str::to_string),
+                    surface: surface.to_string(),
+                })
+                .map_err(|e| format!("failed serializing unhide request: {e}"))?;
+                match query_live_daemon("POST", "/api/overrides/unhide", Some(&payload)) {
+                    DaemonCallResult::Ok(body) => {
+                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("failed parsing daemon /api/overrides/unhide: {e}"))?;
+                        println!(
+                            "Unhidden '{surface}' for '{}' via live daemon (active overrides: {})",
+                            code_opt.unwrap_or("*"),
+                            resp.overrides.len()
+                        );
+                        return Ok(());
+                    }
+                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
+                    DaemonCallResult::Unavailable => {}
+                }
+            }
+            let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
+            let persisted = load_persisted_config(&resolved_user_dir);
+            let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
+            let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
+            let canonical = filter::traditional_to_simplified(surface);
+            let removed = store.unhide_candidate(eff_scheme, code_opt, &canonical)?;
+            println!(
+                "{} hide for scheme={} code='{}' surface='{}'",
+                if removed { "Removed" } else { "No active" },
+                eff_scheme.as_str(),
+                code_opt.unwrap_or("*"),
+                canonical
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown overrides action '{other}'. Expected `list`, `pin`, `unpin`, `hide`, or `unhide`.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,6 +1147,46 @@ mod tests {
 
         assert_eq!(resolve_data_dir_value(Some(std::ffi::OsStr::new("   "))), PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(resolve_data_dir_value(Some(std::ffi::OsStr::new("  /tmp/custom  "))), PathBuf::from("/tmp/custom"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_overrides_cli_pin_hide_t2s_and_validation() {
+        let root = std::env::temp_dir().join(format!("tiger-cli-overrides-test-{}", std::process::id()));
+        let (data_dir, user_dir) = (root.join("data"), root.join("user"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        let (d, u) = (data_dir.to_string_lossy().into_owned(), user_dir.to_string_lossy().into_owned());
+        let base_flags = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            v.extend(["--data-dir".into(), d.clone(), "--user-dir".into(), u.clone(), "--offline".into()]);
+            v
+        };
+
+        // Pin with Traditional "代碼" normalizes to Simplified "代码".
+        cmd_overrides(&base_flags(&["pin", "jpmn", "代碼", "--slot", "2", "--scheme", "tiger"])).unwrap();
+        cmd_overrides(&base_flags(&["hide", "请跟打", "--scheme", "mohu-zrm"])).unwrap();
+        cmd_overrides(&base_flags(&["list"])).unwrap();
+
+        let store = UserStore::open(&user_dir.join("user_habits.db")).unwrap();
+        let ovs = store.list_candidate_overrides(None);
+        assert_eq!(ovs.len(), 2);
+        assert!(ovs.iter().any(|o| o.scheme == InputScheme::Tiger && o.code == "jpmn" && o.surface == "代码" && o.pin_slot == 2));
+        assert!(ovs.iter().any(|o| o.scheme == InputScheme::MohuZrm && o.code == "*" && o.surface == "请跟打" && o.kind == CandidateOverrideKind::Hide));
+        drop(store);
+
+        // Validation errors: invalid slot, wildcard on single char, wildcard on Tiger.
+        assert!(cmd_overrides(&base_flags(&["pin", "jpmn", "测试", "--slot", "25"])).is_err());
+        assert!(cmd_overrides(&base_flags(&["hide", "请", "--scheme", "mohu-zrm"])).is_err());
+        assert!(cmd_overrides(&base_flags(&["hide", "代码", "--scheme", "tiger"])).is_err());
+
+        // Unpin & unhide (using Traditional surface on unpin).
+        cmd_overrides(&base_flags(&["unpin", "jpmn", "代碼", "--scheme", "tiger"])).unwrap();
+        cmd_overrides(&base_flags(&["unhide", "请跟打", "--scheme", "mohu-zrm"])).unwrap();
+        let store2 = UserStore::open(&user_dir.join("user_habits.db")).unwrap();
+        assert!(store2.list_candidate_overrides(None).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

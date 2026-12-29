@@ -386,6 +386,7 @@ fn gate_post_decode_traditional_filter_and_dedup() {
         consumed_keys: 2,
         diff_ranges: Vec::new(),
         amend_span_index: None,
+        is_regime_fallback: false,
     };
     let deduped = apply_post_filters(vec![make_cand("写码", -1.0), make_cand("寫碼", -2.5), make_cand("测试", -3.0)], &trad_cfg);
     assert_eq!(deduped.len(), 2);

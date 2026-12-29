@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
-use tiger_types::{EngineStats, InputScheme, RuntimeStatus};
+use tiger_types::{CandidateOverrideEntry, EngineStats, InputScheme, RuntimeStatus};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::decoder::{effective_store_scoring_revision, IncrementalDecodeCache};
@@ -742,6 +742,65 @@ mod async_host {
                 }
             }
             Ok(new_stats)
+        }
+
+        fn preempt_all_sessions(&self) {
+            for (session_id, entry) in self.all_entries() {
+                self.preempt_and_mark_polled(session_id, &entry);
+            }
+        }
+
+        pub fn pin_candidate_at(
+            &self,
+            scheme: InputScheme,
+            code: &str,
+            surface: &str,
+            pin_slot: u8,
+        ) -> Result<CandidateOverrideEntry, String> {
+            let entry = self.engine().pin_candidate_at(scheme, code, surface, pin_slot)?;
+            self.preempt_all_sessions();
+            Ok(entry)
+        }
+
+        pub fn unpin_candidate(
+            &self,
+            scheme: InputScheme,
+            code: &str,
+            surface: &str,
+        ) -> Result<bool, String> {
+            let removed = self.engine().unpin_candidate(scheme, code, surface)?;
+            if removed {
+                self.preempt_all_sessions();
+            }
+            Ok(removed)
+        }
+
+        pub fn hide_candidate(
+            &self,
+            scheme: InputScheme,
+            code: Option<&str>,
+            surface: &str,
+        ) -> Result<CandidateOverrideEntry, String> {
+            let entry = self.engine().hide_candidate(scheme, code, surface)?;
+            self.preempt_all_sessions();
+            Ok(entry)
+        }
+
+        pub fn unhide_candidate(
+            &self,
+            scheme: InputScheme,
+            code: Option<&str>,
+            surface: &str,
+        ) -> Result<bool, String> {
+            let removed = self.engine().unhide_candidate(scheme, code, surface)?;
+            if removed {
+                self.preempt_all_sessions();
+            }
+            Ok(removed)
+        }
+
+        pub fn list_candidate_overrides(&self, scheme: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
+            self.engine().list_candidate_overrides(scheme)
         }
 
         pub fn runtime_status(&self) -> RuntimeStatus {

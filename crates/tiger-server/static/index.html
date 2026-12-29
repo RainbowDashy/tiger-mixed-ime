@@ -175,7 +175,8 @@
     input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--accent); cursor: pointer; margin: 0; }
 
     .phrase-form { display: grid; grid-template-columns: 100px 1fr 110px auto; gap: 6px; margin: 8px 0; }
-    @media (max-width: 640px) { .phrase-form { grid-template-columns: 1fr; } }
+    .override-form { display: grid; grid-template-columns: 88px 104px 1fr 72px auto; gap: 6px; margin: 8px 0; }
+    @media (max-width: 640px) { .phrase-form, .override-form { grid-template-columns: 1fr; } }
     .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -323,6 +324,21 @@
             <button type="button" class="btn btn-danger" id="btnClearHabits">清空习惯</button>
           </div>
         </div>
+        <div id="overridesSection">
+          <div class="section-sub">固顶与隐藏控制 (Pin-at-N / Hide)</div>
+          <form class="override-form" id="overrideForm">
+            <select id="overrideKindSelect" aria-label="控制类型">
+              <option value="pin">固顶</option>
+              <option value="hide">隐藏</option>
+            </select>
+            <input type="text" id="overrideCodeInput" placeholder="编码 (如 jx)" aria-label="触发编码" />
+            <input type="text" id="overrideSurfaceInput" placeholder="候选词面" aria-label="候选词面" required />
+            <input type="number" id="overrideSlotInput" min="1" max="20" step="1" value="1" aria-label="固顶位次" title="固顶位次 (1–20)" />
+            <button type="submit" class="btn btn-primary">应用</button>
+          </form>
+          <div class="table-wrap" id="overridesTableWrap"></div>
+        </div>
+
         <div class="section-sub">已学习编码习惯</div>
         <div class="table-wrap" id="habitsTableWrap"></div>
 
@@ -395,8 +411,8 @@
       const normKind = (k) => String(k || "primary4").toLowerCase().replace(/_(\d)$/, "$1");
 
       const state = {
-        stats: null, packs: [],
-        userStore: { habit_count: 0, bigram_count: 0, custom_phrase_count: 0, notebook_count: 0, top_habits: [], custom_phrases: [], recent_lookups: [] },
+        stats: null, packs: [], overrides: [],
+        userStore: { habit_count: 0, bigram_count: 0, candidate_override_count: 0, custom_phrase_count: 0, notebook_count: 0, top_habits: [], custom_phrases: [], recent_lookups: [] },
         snapshot: { committed: null, committed_history: "", raw_display: "", active_key_count: 0, mode: "idle", preedit_segments: [], candidates: [], decode_us: 0, page_index: 0, total_pages: 1, revision: 0, neural_pending: false, amend_ui: null, last_event_note: "", config: { ...DEFAULT_CONFIG } },
         scenarios: [], activeScenarioIdx: 0, scenStepIdx: 0,
         autoPlaying: false, replaying: false, scenBusy: false, playRunId: 0,
@@ -723,9 +739,20 @@
               `<span class="${sp.rank_penalty < -0.001 ? "sc-neg" : ""}">Rank:${fmtSigned(sp.rank_penalty)}</span><span class="${csCls}">CS:${fmtSigned(sp.cs_delta)}</span>` +
               `${hab}<span class="sc-sum">Σ:${fmtSigned(sp.total_span_score)}</span></div></div>`;
           }).join("");
+          const snap = state.snapshot;
+          const rawCode = String(snap.raw_display || "").trim();
+          const canOverride = !IS_WASM
+            && String(snap.mode || "").toLowerCase() === "dual_track"
+            && /^[a-z]+$/.test(rawCode)
+            && Number(cand.consumed_keys || 0) === Number(snap.active_key_count || 0)
+            && Boolean(cand.text);
+          const ovBtns = canOverride
+            ? `<button type="button" class="btn" data-pin-code="${esc(rawCode)}" data-pin-surface="${esc(cand.text)}" title="固顶该候选到第 1 位">固顶</button>` +
+              `<button type="button" class="btn btn-danger" data-hide-code="${esc(rawCode)}" data-hide-surface="${esc(cand.text)}" title="在此编码下隐藏该候选">隐藏</button>`
+            : "";
           return `<div class="xray-card${rank === 1 ? " top" : ""}"><div class="xray-head"><div class="poke-group"><span class="cand-idx">#${rank}</span><strong>${esc(cand.text)}</strong>${candNoteTag(cand)}</div>` +
             `<div class="poke-group"><span class="mono" style="font-size:12px;color:var(--text-muted)">Σ ${Number(cand.score || 0).toFixed(2)} · ${conf}%</span>` +
-            `<button type="button" class="btn" data-cand-index="${rank}">选重</button></div></div><div class="spans-wrap">${spansHtml}</div></div>`;
+            `${ovBtns}<button type="button" class="btn" data-cand-index="${rank}">选重</button></div></div><div class="spans-wrap">${spansHtml}</div></div>`;
         }).join("");
       }
 
@@ -761,8 +788,28 @@
       }
 
       function renderStore() {
-        const us = state.userStore || {}, habits = us.top_habits || [], phrases = us.custom_phrases || [], lookups = us.recent_lookups || [];
-        $("storeSummary").textContent = `习惯 ${us.habit_count ?? habits.length} · 二元 ${us.bigram_count ?? 0} · 短语 ${us.custom_phrase_count ?? phrases.length} · 生字 ${us.notebook_count ?? lookups.length}`;
+        const us = state.userStore || {}, habits = us.top_habits || [], phrases = us.custom_phrases || [], lookups = us.recent_lookups || [], overrides = state.overrides || [];
+        const ovSec = $("overridesSection");
+        if (ovSec) ovSec.hidden = IS_WASM;
+        const ovCount = us.candidate_override_count ?? overrides.length;
+        $("storeSummary").textContent = `习惯 ${us.habit_count ?? habits.length} · 二元 ${us.bigram_count ?? 0} · 固顶/隐藏 ${ovCount} · 短语 ${us.custom_phrase_count ?? phrases.length} · 生字 ${us.notebook_count ?? lookups.length}`;
+        if (!IS_WASM) {
+          renderTable($("overridesTableWrap"), "暂无固顶或隐藏规则", ["类型", "编码 → 词面", "操作"], overrides.map((ov) => {
+            const isPin = ov.kind === "pin";
+            const badge = ov.scheme === "mohu_zrm" ? `<span class="tag" style="margin-right:4px">魔虎</span>` : "";
+            const typeTag = isPin
+              ? `<span class="cand-tag">固顶 #${Number(ov.pin_slot || 1)}</span>`
+              : `<span class="cand-tag neg">隐藏</span>`;
+            const codeDisp = ov.code === "*" ? "* (全局)" : ov.code;
+            const replayBtn = ov.code && ov.code !== "*"
+              ? `<button type="button" class="btn" data-replay-raw="${esc(ov.code)}" data-replay-scheme="${esc(ov.scheme)}">演练</button>`
+              : "";
+            const removeBtn = isPin
+              ? `<button type="button" class="btn btn-danger" data-unpin-code="${esc(ov.code)}" data-unpin-surface="${esc(ov.surface)}" data-unpin-scheme="${esc(ov.scheme)}">取消固顶</button>`
+              : `<button type="button" class="btn btn-danger" data-unhide-code="${esc(ov.code)}" data-unhide-surface="${esc(ov.surface)}" data-unhide-scheme="${esc(ov.scheme)}">取消隐藏</button>`;
+            return `<tr><td>${typeTag}</td><td>${badge}<code class="mono">${esc(codeDisp)}</code> → <strong>${esc(ov.surface)}</strong></td><td><div class="poke-group">${replayBtn}${removeBtn}</div></td></tr>`;
+          }));
+        }
         renderTable($("habitsTableWrap"), "暂无已学习编码习惯", ["编码 → 词面", "上文", "选/锁/退", "净加权", "操作"], habits.map((h) => {
           const net = Number(h.net_delta || 0), cls = net > 0.005 ? "sc-pos" : net < -0.005 ? "sc-bad" : "";
           const parsed = parseSchemeCode(h.raw_code);
@@ -789,7 +836,21 @@
       }
 
       async function refreshStore(syncWasm = true) {
-        try { state.userStore = await apiRequest("/api/user_store", "GET"); renderStore(); if (syncWasm) await persistWasmSync(); }
+        try {
+          if (IS_WASM) {
+            state.userStore = await apiRequest("/api/user_store", "GET");
+          } else {
+            const ovRes = await apiRequest("/api/overrides", "GET").catch(() => null);
+            if (ovRes && ovRes.summary) {
+              state.overrides = Array.isArray(ovRes.overrides) ? ovRes.overrides : [];
+              state.userStore = ovRes.summary;
+            } else {
+              state.userStore = await apiRequest("/api/user_store", "GET");
+            }
+          }
+          renderStore();
+          if (syncWasm) await persistWasmSync();
+        }
         catch (err) { console.warn("Failed refreshing user_store:", err); }
       }
 
@@ -1134,6 +1195,64 @@
           await fillSequence(replayBtn.dataset.replayRaw, false);
           return;
         }
+        const pinBtn = e.target.closest("[data-pin-code]");
+        if (pinBtn) {
+          const code = pinBtn.dataset.pinCode, surface = pinBtn.dataset.pinSurface;
+          const scheme = (state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+          pinBtn.disabled = true;
+          try {
+            const res = await enqueueApi("/api/overrides/pin", "POST", { input_scheme: scheme, code, surface, pin_slot: 1 });
+            state.overrides = Array.isArray(res.overrides) ? res.overrides : state.overrides;
+            if (res && res.summary) state.userStore = res.summary;
+            renderStore();
+            if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
+            showToast(`已固顶「${surface}」到 #1`);
+          } catch (err) { pinBtn.disabled = false; showToast(`固顶失败: ${err.message}`); }
+          return;
+        }
+        const hideBtn = e.target.closest("[data-hide-code]");
+        if (hideBtn) {
+          const code = hideBtn.dataset.hideCode, surface = hideBtn.dataset.hideSurface;
+          const scheme = (state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+          hideBtn.disabled = true;
+          try {
+            const res = await enqueueApi("/api/overrides/hide", "POST", { input_scheme: scheme, code, surface });
+            state.overrides = Array.isArray(res.overrides) ? res.overrides : state.overrides;
+            if (res && res.summary) state.userStore = res.summary;
+            renderStore();
+            if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
+            showToast(`已隐藏「${surface}」`);
+          } catch (err) { hideBtn.disabled = false; showToast(`隐藏失败: ${err.message}`); }
+          return;
+        }
+        const unpinBtn = e.target.closest("[data-unpin-code]");
+        if (unpinBtn) {
+          const code = unpinBtn.dataset.unpinCode, surface = unpinBtn.dataset.unpinSurface, scheme = unpinBtn.dataset.unpinScheme || "tiger";
+          unpinBtn.disabled = true;
+          try {
+            const res = await enqueueApi("/api/overrides/unpin", "POST", { input_scheme: scheme, code, surface });
+            state.overrides = Array.isArray(res.overrides) ? res.overrides : [];
+            if (res && res.summary) state.userStore = res.summary;
+            renderStore();
+            if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
+            showToast(`已取消固顶「${surface}」`);
+          } catch (err) { unpinBtn.disabled = false; showToast(`取消固顶失败: ${err.message}`); }
+          return;
+        }
+        const unhideBtn = e.target.closest("[data-unhide-code]");
+        if (unhideBtn) {
+          const code = unhideBtn.dataset.unhideCode, surface = unhideBtn.dataset.unhideSurface, scheme = unhideBtn.dataset.unhideScheme || "tiger";
+          unhideBtn.disabled = true;
+          try {
+            const res = await enqueueApi("/api/overrides/unhide", "POST", { input_scheme: scheme, code, surface });
+            state.overrides = Array.isArray(res.overrides) ? res.overrides : [];
+            if (res && res.summary) state.userStore = res.summary;
+            renderStore();
+            if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
+            showToast(`已取消隐藏「${surface}」`);
+          } catch (err) { unhideBtn.disabled = false; showToast(`取消隐藏失败: ${err.message}`); }
+          return;
+        }
         const forgetBtn = e.target.closest("[data-forget-surface]");
         if (forgetBtn) {
           const surface = forgetBtn.dataset.forgetSurface;
@@ -1220,6 +1339,39 @@
           persistWasmConfig(resetCfg);
           runLookup(); showToast("已恢复默认参数");
         } catch (err) { showToast(`重置失败: ${err.message}`); }
+      });
+
+      $("overrideKindSelect").addEventListener("change", (e) => {
+        const isHide = e.target.value === "hide";
+        $("overrideSlotInput").disabled = isHide;
+        $("overrideCodeInput").placeholder = isHide ? "编码 (魔虎全局可填 *)" : "编码 (如 jx)";
+      });
+      $("overrideForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const kind = $("overrideKindSelect").value;
+        const code = $("overrideCodeInput").value.trim();
+        const surface = $("overrideSurfaceInput").value.trim();
+        const slot = Math.min(20, Math.max(1, parseInt($("overrideSlotInput").value, 10) || 1));
+        if (!surface) return;
+        const scheme = (state.snapshot.config && state.snapshot.config.input_scheme) || "tiger";
+        try {
+          let res;
+          if (kind === "pin") {
+            if (!code) { showToast("固顶必须填写触发编码"); return; }
+            res = await enqueueApi("/api/overrides/pin", "POST", { input_scheme: scheme, code, surface, pin_slot: slot });
+            showToast(`已固顶「${surface}」到 #${slot}`);
+          } else {
+            const payload = code ? { input_scheme: scheme, code, surface } : { input_scheme: scheme, surface };
+            res = await enqueueApi("/api/overrides/hide", "POST", payload);
+            showToast(`已隐藏「${surface}」`);
+          }
+          state.overrides = Array.isArray(res.overrides) ? res.overrides : [];
+          if (res && res.summary) state.userStore = res.summary;
+          renderStore();
+          $("overrideCodeInput").value = "";
+          $("overrideSurfaceInput").value = "";
+          if (state.snapshot.raw_display) applySnapshot(await enqueueApi("/api/config", "POST", { ...DEFAULT_CONFIG, ...state.snapshot.config }), true);
+        } catch (err) { showToast(`操作失败: ${err.message}`); }
       });
 
       $("phraseForm").addEventListener("submit", async (e) => {
@@ -1330,10 +1482,15 @@
 
       (async () => {
         try {
-          const [init, packs] = await Promise.all([enqueueApi("/api/init", "GET"), apiRequest("/api/packs", "GET").catch(() => [])]);
+          const [init, packs, ovRes] = await Promise.all([
+            enqueueApi("/api/init", "GET"),
+            apiRequest("/api/packs", "GET").catch(() => []),
+            IS_WASM ? Promise.resolve(null) : apiRequest("/api/overrides", "GET").catch(() => null),
+          ]);
           state.stats = init.stats || null;
           state.packs = Array.isArray(packs) ? packs : [];
-          state.userStore = init.user_store || state.userStore;
+          state.overrides = (ovRes && Array.isArray(ovRes.overrides)) ? ovRes.overrides : [];
+          state.userStore = (ovRes && ovRes.summary) || init.user_store || state.userStore;
           const rawScen = Array.isArray(init.scenarios) && init.scenarios.length ? init.scenarios : FALLBACK_SCENARIOS;
           state.scenarios = rawScen.map((s, idx) => ({ title: s.title || `用例 #${idx + 1}`, description: s.description || "", expected: s.expected_output || "", keys: s.keystrokes || "" }));
           renderPacks(); renderStore();
