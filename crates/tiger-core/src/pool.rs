@@ -2244,4 +2244,61 @@ mod tests {
             "refreshed candidate list must exclude newly hidden '写人'"
         );
     }
+
+    #[test]
+    fn test_p1_3_round2_acked_stage2_override_wysiwyg_and_partial_consumed_keys_guard() {
+        // R2-#1: Previously acknowledged Stage-2 selection must NOT commit the wrong candidate
+        // after an out-of-band Pin reorders the unrefreshed candidate bar.
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let sid = host.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let s1 = fast_type(&host, sid, "wfjr");
+        assert!(s1.neural_pending);
+        let s2 = wait_for_refined(&host, sid, s1.revision);
+        assert_eq!(s2.candidates[0].text, "写仅");
+        assert_eq!(s2.candidates[1].text, "写人");
+
+        // Pin `写人` at slot 1 without refreshing the client UI, then select displayed slot #2 (`写人`).
+        host.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        let comm = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
+        assert_eq!(
+            comm.committed.as_deref(),
+            Some("写人"),
+            "R2-#1: acknowledged Stage-2 slot #2 must commit displayed '写人', not newly displaced '写仅'"
+        );
+
+        // R2-#2: Stage-1 partial selection under Traditional output must NEVER match a full-buffer
+        // Pin by text alone and silently discard uncommitted suffix keys (`jr`).
+        let host2 = AsyncEngineHost::new(neural_flip_engine());
+        let sid2 = host2.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            traditional_output: true,
+            page_size: 16,
+            ..DecodeConfig::default()
+        });
+        let s1_trad = fast_type(&host2, sid2, "wfjr");
+        let partial_idx = s1_trad
+            .candidates
+            .iter()
+            .position(|c| c.text == "寫" && c.consumed_keys == 2)
+            .expect("expected 2-key partial candidate '寫' in Stage-1 list");
+
+        // Pin full-buffer `wfjr -> 写` (4 keys) at slot 1 before polling refinement.
+        host2.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写", 1).unwrap();
+
+        // Select the displayed 2-key partial '寫': must commit '寫' and KEEP remaining 'jr' in preedit!
+        let after_partial = host2
+            .process_key_fast(sid2, KeyAction::SelectCandidate { index: partial_idx + 1 }, false)
+            .unwrap();
+        assert_eq!(after_partial.committed.as_deref(), Some("寫"));
+        assert_eq!(
+            after_partial.active_key_count, 2,
+            "R2-#2: selecting 2-key partial '寫' must preserve uncommitted suffix 'jr' (2 keys left)"
+        );
+        assert_eq!(after_partial.raw_display, "jr");
+    }
 }

@@ -2235,8 +2235,8 @@ fn decode_lattice_impl(
     // gates (`s1_model_gap`, `stage2_bo_boost_mult`, `top0_isolated_2char_w`) and BEFORE Stage-2
     // rerank so hidden candidates never occupy Top-K or pollute Stage-2 margin gates.
     if store.has_candidate_overrides() {
-        unique_hyps.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, h));
-        mohu_pass1_fallbacks.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, h));
+        unique_hyps.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, config.pangu_spacing, h));
+        mohu_pass1_fallbacks.retain(|h| !is_hyp_hidden(store, active_scheme, full_dual_code, config.pangu_spacing, h));
     }
 
     let stage1_top1_text = (!extras.fast_preedit && lm.has_neural())
@@ -2855,6 +2855,7 @@ fn is_spans_hidden_canon(
     full_code: Option<&str>,
     rendered: &str,
     spans: &[SpanDebug],
+    pangu_spacing: bool,
 ) -> bool {
     if !store.has_candidate_overrides() {
         return false;
@@ -2868,16 +2869,17 @@ fn is_spans_hidden_canon(
         .iter()
         .map(|(rc, sf)| (*rc, sf.as_ref()))
         .collect();
-    store.is_utterance_hidden(scheme, full_code, canon_full.as_ref(), &span_refs)
+    store.is_utterance_hidden(scheme, full_code, canon_full.as_ref(), &span_refs, pangu_spacing)
 }
 
 fn is_hyp_hidden(
     store: &UserStore,
     scheme: InputScheme,
     full_code: Option<&str>,
+    pangu_spacing: bool,
     hyp: &BeamHyp,
 ) -> bool {
-    is_spans_hidden_canon(store, scheme, full_code, &hyp.rendered, &hyp.spans)
+    is_spans_hidden_canon(store, scheme, full_code, &hyp.rendered, &hyp.spans, pangu_spacing)
 }
 
 pub(crate) fn is_candidate_view_hidden_for_store(
@@ -2885,6 +2887,7 @@ pub(crate) fn is_candidate_view_hidden_for_store(
     scheme: InputScheme,
     full_code: Option<&str>,
     total_keys: usize,
+    pangu_spacing: bool,
     cand: &CandidateView,
 ) -> bool {
     if !store.has_candidate_overrides() {
@@ -2897,7 +2900,7 @@ pub(crate) fn is_candidate_view_hidden_for_store(
     } else {
         None
     };
-    is_spans_hidden_canon(store, scheme, cand_code_owned.as_deref(), &cand.text, &cand.spans)
+    is_spans_hidden_canon(store, scheme, cand_code_owned.as_deref(), &cand.text, &cand.spans, pangu_spacing)
 }
 
 #[inline]
@@ -3136,7 +3139,7 @@ fn apply_candidate_overrides(
     // Step (b1): Post-FastPhrase Hide filter (overrides built-in FastPhrase, Traditional variants,
     // contiguous multi-span windows, and global MohuZrm sub-phrase matches).
     candidates.retain(|c| {
-        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, c)
+        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
     });
 
     // Step (b2): Two-stage Pin-at-N placement (Pin > FastPhrase > Learned > Static).
@@ -3155,15 +3158,20 @@ fn apply_candidate_overrides(
                 }
                 let base_score = full_cands.first().map_or(0.0, |c| c.score);
 
-                // Stage 1: Extract existing matches or synthesize valid SpanDebug candidates.
+                // Stage 1: Extract canonical-equivalent matches (so Traditional FastPhrases are
+                // moved into the requested Pin slot rather than surviving at slot 1 and deleting
+                // the Pin after OpenCC S->T dedup) or synthesize valid SpanDebug candidates.
                 let mut extracted: Vec<(u8, CandidateView)> = Vec::with_capacity(pins.len());
                 for (pin_slot, surface) in pins {
                     let mut matched: Option<CandidateView> = None;
                     let mut idx = 0usize;
                     while idx < full_cands.len() {
-                        if full_cands[idx].text == surface {
+                        let is_exact = full_cands[idx].text == surface;
+                        let is_canon_equiv = is_exact
+                            || crate::filter::traditional_to_simplified_cow(&full_cands[idx].text).as_ref() == surface.as_str();
+                        if is_canon_equiv {
                             let removed = full_cands.remove(idx);
-                            if matched.is_none() {
+                            if matched.is_none() || (is_exact && matched.as_ref().is_some_and(|m| m.text != surface)) {
                                 matched = Some(removed);
                             }
                         } else {
@@ -5440,7 +5448,7 @@ fn run_beam_dp(
             // Exclude hidden hypotheses BEFORE consuming `materialize_cap` so eligible
             // alternatives refill the pool instead of being starved by high-scoring hidden paths.
             if check_overrides
-                && is_spans_hidden_canon(env.store, env.scheme, full_dual_code, &rendered, &spans)
+                && is_spans_hidden_canon(env.store, env.scheme, full_dual_code, &rendered, &spans, config.pangu_spacing)
             {
                 continue;
             }

@@ -978,3 +978,187 @@ fn p1_review_regressions_t2s_direct_writes_unpin_windows_amend_budget_pins_and_r
         "#9: rescued rank-129 must still be unioned into the lattice alongside regular slots"
     );
 }
+
+/// Round-2 review regression matrix covering R2-#3, R2-#4, R2-#5, R2-#6, R2-#7:
+/// - R2-#3 Traditional FastPhrase (`代碼`) moved into explicit Pin-at-N slot under Traditional output
+/// - R2-#4 Traditional learning rows purged in cache/SQLite and blocked from direct writes & sync import
+/// - R2-#5 Sync-imported Traditional Pin canonicalized so subsequent Hide overrides it cleanly
+/// - R2-#6 Scoped multi-span Hide (`wfrust -> 写 rust`) intercepts Pangu-spaced mixed sentences (`jrwfrust`)
+/// - R2-#7 Smart Amend carries auxiliary code (`qyo -> 晴`) during commit revalidation and aborts without committing baseline
+#[test]
+fn p1_review_round2_trad_pin_store_purge_sync_pangu_and_amend_aux() {
+    use tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS;
+    use tiger_types::{UserSyncCandidateOverride, UserSyncSnapshot};
+
+    // --- R2-#3: Traditional FastPhrase (`代碼`) respects Pin-at-2 under Traditional output ---
+    let mut eng3 = Engine::from_parts(
+        "...\n代\t200000\tjp\n码\t200000\tmn\n马\t150000\tmn\n",
+        "rust\trust\t-7.6\t1\n",
+        "U\t代\t-5.0\nU\t码\t-5.0\nU\t马\t-5.5\n",
+    )
+    .unwrap();
+    eng3.set_fast_phrases_for_scheme(
+        InputScheme::Tiger,
+        FastPhraseTable::from_tsv_for_scheme("jpmn\t代碼\n", InputScheme::Tiger),
+    );
+    eng3.pin_candidate_at(InputScheme::Tiger, "jpmn", "代码", 2).unwrap();
+    let mut s3 = Session::new(DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: true,
+        traditional_output: true,
+        ..DecodeConfig::default()
+    });
+    let snap3 = type_keys(&mut s3, &eng3, "jpmn");
+    assert_eq!(snap3.candidates[0].text, "代馬", "R2-#3: slot 1 must hold non-pinned '代馬'");
+    assert_eq!(snap3.candidates[1].text, "代碼", "R2-#3: pinned '代碼' must land at requested slot #2 (not stay at #1)");
+    assert_eq!(
+        snap3.candidates.iter().filter(|c| c.text == "代碼").count(),
+        1,
+        "R2-#3: no duplicate '代碼' after OpenCC S->T"
+    );
+
+    // --- R2-#4 & R2-#5: Traditional learning rows & sync-imported Traditional Pin canonicalized ---
+    let db_dir = TempDirGuard::new("review_r2_4_5");
+    let db_path = db_dir.0.join("habits.db");
+    {
+        let mut eng45 = dual_scheme_engine();
+        eng45.reopen_user_store(Some(&db_dir.0)).unwrap();
+        let store = eng45.user_store();
+
+        // Seed a pre-existing Traditional personal entity ("代碼") BEFORE hiding "代碼".
+        assert!(store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_some());
+        store.flush_checked().unwrap();
+
+        // Hide "代碼" (stored canonical "代码"): MUST purge pre-existing Traditional entity in cache & SQLite!
+        eng45.hide_candidate(InputScheme::Tiger, Some("jpmn"), "代碼").unwrap();
+        assert!(
+            store
+                .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                .is_empty(),
+            "R2-#4: Hide must purge pre-existing Traditional learning rows in HotCache"
+        );
+        // Direct write of Traditional entity while Hide is active MUST be blocked!
+        assert!(
+            store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_none(),
+            "R2-#4: direct Traditional write must be blocked by canonical Hide"
+        );
+        // Sync import of Traditional entity from peer MUST be blocked!
+        let peer_ent_snap = UserSyncSnapshot {
+            version: 5,
+            exported_at_secs: 1_900_000_000,
+            personal_entities: vec![UserSyncPersonalEntity {
+                raw_code: "jpmn".into(),
+                surface: "代碼".into(),
+                confirmations: 3,
+                effective_weight: 4.5,
+                orig_weight: Some(4.5),
+                updated_at: 1_900_000_000,
+                write_gen: 1,
+            }],
+            ..UserSyncSnapshot::default()
+        };
+        assert_eq!(store.import_sync_snapshot(&peer_ent_snap).unwrap().personal_entities_merged, 0);
+        store.flush_checked().unwrap();
+
+        // R2-#5: Import v5 snapshot with Traditional Pin ("jpmn", "代碼", Pin@1), then Hide "代碼" via Engine.
+        eng45.unhide_candidate(InputScheme::Tiger, Some("jpmn"), "代碼").unwrap();
+        let peer_pin_snap = UserSyncSnapshot {
+            version: 5,
+            exported_at_secs: 1_900_000_010,
+            candidate_overrides: vec![UserSyncCandidateOverride {
+                scheme_code: "jpmn".into(),
+                surface: "代碼".into(),
+                op_kind: 1,
+                pin_slot: 1,
+                updated_at: 1_900_000_010,
+                write_gen: 1,
+            }],
+            ..UserSyncSnapshot::default()
+        };
+        assert_eq!(store.import_sync_snapshot(&peer_pin_snap).unwrap().candidate_overrides_merged, 1);
+        // Subsequent Engine::hide_candidate("代碼") must cleanly replace the canonicalized Pin!
+        eng45.hide_candidate(InputScheme::Tiger, Some("jpmn"), "代碼").unwrap();
+        let mut s5 = Session::new(DecodeConfig {
+            input_scheme: InputScheme::Tiger,
+            enable_user_learning: true,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let snap5 = type_keys(&mut s5, &eng45, "jpmn");
+        assert!(
+            !snap5.candidates.iter().any(|c| c.text == "代码" || c.text == "代碼"),
+            "R2-#5: sync-imported Traditional Pin must NOT resurrect hidden candidate, got {:?}",
+            snap5.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        store.flush_checked().unwrap();
+    }
+    // Cold SQLite reopen confirms Traditional entity was purged on disk too.
+    let reopened = UserStore::open(&db_path).unwrap();
+    assert!(
+        reopened
+            .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
+            .is_empty(),
+        "R2-#4: SQLite cold reopen must not resurrect purged Traditional learning row"
+    );
+
+    // --- R2-#6: Scoped multi-span Hide (`wfrust -> 写 rust`) intercepts Pangu-spaced `jrwfrust` ---
+    let eng6 = dual_scheme_engine();
+    eng6.hide_candidate(InputScheme::Tiger, Some("wfrust"), "写 Rust").unwrap();
+    let mut s6 = Session::new(DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        pangu_spacing: true,
+        ..DecodeConfig::default()
+    });
+    let snap6 = type_keys(&mut s6, &eng6, "jrwfrust");
+    assert!(
+        !snap6.candidates.iter().any(|c| c.text.contains("写 Rust")),
+        "R2-#6: scoped Hide wfrust->'写 Rust' must filter aligned Pangu-spaced suffix in jrwfrust, got {:?}",
+        snap6.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // --- R2-#7: Smart Amend carries aux code (`qyo -> 晴`) and aborts without committing baseline ---
+    let eng7 = dual_scheme_engine();
+    let mut s7 = Session::new(DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        enable_smart_amend: true,
+        ..DecodeConfig::default()
+    });
+    let _ = type_keys(&mut s7, &eng7, "qy");
+    let _ = s7.handle_key(&eng7, KeyAction::Left);
+    let aux_snap = s7.handle_key(&eng7, KeyAction::Char { ch: 'o' });
+    assert_eq!(aux_snap.candidates[0].text, "晴");
+
+    // Hide specifically via the auxiliary code `qyo -> 晴` BEFORE pressing Space!
+    eng7.hide_candidate(InputScheme::MohuZrm, Some("qyo"), "晴").unwrap();
+    let sp_snap = s7.handle_key(&eng7, KeyAction::Space);
+    assert_eq!(
+        sp_snap.committed, None,
+        "R2-#7: hiding aux-code target `qyo -> 晴` before Space must abort without committing '晴' or baseline '请'"
+    );
+    assert_eq!(sp_snap.active_key_count, 2, "R2-#7: preedit 'qy' must remain intact after blocked Amend commit");
+
+    // Also verify hiding base code `qy -> 晴` aborts without committing baseline!
+    let eng7b = dual_scheme_engine();
+    let mut s7b = Session::new(DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_user_learning: true,
+        enable_fast_phrases: false,
+        enable_smart_amend: true,
+        ..DecodeConfig::default()
+    });
+    let _ = type_keys(&mut s7b, &eng7b, "qy");
+    let _ = s7b.handle_key(&eng7b, KeyAction::Left);
+    let _ = s7b.handle_key(&eng7b, KeyAction::Char { ch: 'o' });
+    eng7b.hide_candidate(InputScheme::MohuZrm, Some("qy"), "晴").unwrap();
+    let sp_snap_b = s7b.handle_key(&eng7b, KeyAction::Space);
+    assert_eq!(
+        sp_snap_b.committed, None,
+        "R2-#7: hiding base-code target `qy -> 晴` before Space must abort without committing baseline"
+    );
+    assert_eq!(sp_snap_b.active_key_count, 2);
+}

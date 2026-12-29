@@ -1387,7 +1387,7 @@ pub(crate) fn is_amend_replacement_hidden(
     }
     let span_refs: Vec<(&str, &str)> = canon_spans.iter().map(|(rc, sf)| (*rc, sf.as_ref())).collect();
     let full_code = all_have_code.then_some(all_code.as_str());
-    store.is_utterance_hidden(scheme, full_code, canon_rendered.as_ref(), &span_refs)
+    store.is_utterance_hidden(scheme, full_code, canon_rendered.as_ref(), &span_refs, pangu_spacing)
 }
 
 /// Build ranked replacement characters for a focused CJK span (`SlotEmpty` or `LockedFocus`).
