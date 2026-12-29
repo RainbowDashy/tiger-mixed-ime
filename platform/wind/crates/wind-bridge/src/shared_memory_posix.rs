@@ -107,7 +107,17 @@ impl PosixSharedMemory {
         self.size
     }
 
-    pub fn write_frame(&mut self, x: i32, y: i32, width: u32, height: u32, bgra: &[u8]) -> u32 {
+    /// Write a frame into POSIX SHM, returning `Ok(new_seq)` on success or `Err` if the frame
+    /// overflows the SHM capacity (leaving `self.sequence` unchanged so callers never advertise
+    /// stale pixels as newly rendered).
+    pub fn try_write_frame(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<u32, String> {
         let next_seq = next_nonzero_seq(self.sequence);
         // SAFETY: `self.ptr` 来自 `PROT_READ | PROT_WRITE` 的 `mmap`，容量为 `self.size`，
         // 且写端由 `&mut self` 保证单写者串行。
@@ -130,10 +140,24 @@ impl PosixSharedMemory {
                 },
             )
         };
-        if res.is_ok() {
+        res.map(|()| {
             self.sequence = next_seq;
-        }
-        self.sequence
+            self.sequence
+        })
+        .map_err(|_| {
+            format!(
+                "POSIX SHM frame {}x{} ({} bytes) exceeds capacity {} bytes",
+                width,
+                height,
+                bgra.len(),
+                self.capacity()
+            )
+        })
+    }
+
+    pub fn write_frame(&mut self, x: i32, y: i32, width: u32, height: u32, bgra: &[u8]) -> u32 {
+        self.try_write_frame(x, y, width, height, bgra)
+            .unwrap_or(self.sequence)
     }
 
     /// 写一帧"隐藏"header：flags=0（不可见），sequence 递增，不写像素。
@@ -236,5 +260,24 @@ mod tests {
         let hdr = shm.read_header();
         assert_eq!({ hdr.flags } & SharedRenderHeader::FLAG_VISIBLE, 0);
         assert_eq!({ hdr.sequence }, s2);
+    }
+
+    #[test]
+    fn try_write_frame_rejects_oversized_frame_without_advancing_sequence() {
+        let name = format!("/wind_shm_oversize_{}", std::process::id());
+        // 4 MiB SHM buffer: 2048x512 BGRA = 4 MiB pixels, which exceeds capacity once header is added.
+        let cap = 4 * 1024 * 1024;
+        let mut shm = PosixSharedMemory::create(&name, cap).unwrap();
+        let seq1 = shm.try_write_frame(1, 2, 2, 2, &[1u8; 16]).unwrap();
+        assert_eq!(seq1, 1);
+
+        let oversized = vec![0u8; 2048 * 512 * 4];
+        let err = shm.try_write_frame(0, 0, 2048, 512, &oversized);
+        assert!(err.is_err(), "2048x512 BGRA + header must fail on 4 MiB SHM");
+        assert_eq!(
+            { shm.read_header().sequence },
+            seq1,
+            "failed write must leave header sequence untouched"
+        );
     }
 }

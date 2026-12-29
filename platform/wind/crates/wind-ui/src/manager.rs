@@ -326,7 +326,7 @@ impl UiManager {
                 candidate_window.repaint_anim_frame(|w| {
                     #[cfg(windows)]
                     if let Some(hr) = &host_render
-                        && try_host_render_candidates(hr, w)
+                        && try_host_render_candidates(hr, w).handled()
                     {
                         return;
                     }
@@ -483,21 +483,26 @@ impl UiManager {
                         candidate_window.set_position(caret_x, caret_y, caret_height, caret_valid);
                         candidate_window.set_fixed_position(fixed.then_some((fixed_x, fixed_y)));
                         // host-render 分流：有活跃目标时渲染到 SHM，本地窗口互斥隐藏。
-                        // 无目标或 host-render 未注入时落本地 LayeredWindow 路径（零改动）。
+                        // 仅当 host-render 确实写出可见帧 (`Presented`) 时才发渲染确认；
+                        // 隐藏空帧 (`Hidden`) 跳过本地回退但绝不发确认。
                         #[cfg(windows)]
-                        if let Some(hr) = &host_render
-                            && try_host_render_candidates(hr, &mut candidate_window)
-                        {
-                            if let Some(token) = refined_ack {
-                                let _ = event_tx.send(UiEvent::RefinedRendered(token));
+                        if let Some(hr) = &host_render {
+                            match try_host_render_candidates(hr, &mut candidate_window) {
+                                HostRenderOutcome::Presented => {
+                                    if let Some(token) = refined_ack {
+                                        let _ = event_tx.send(UiEvent::RefinedRendered(token));
+                                    }
+                                    continue;
+                                }
+                                HostRenderOutcome::Hidden => continue,
+                                HostRenderOutcome::FallbackLocal => {}
                             }
-                            continue; // 跳过本地 show()，分流完成
                         }
                         if blocked_by_exclusive_fullscreen("candidate") {
                             candidate_window.hide();
                         } else {
                             candidate_window.show();
-                            if candidate_window.is_visible()
+                            if candidate_window.did_present()
                                 && let Some(token) = refined_ack
                             {
                                 let _ = event_tx.send(UiEvent::RefinedRendered(token));
@@ -1058,7 +1063,9 @@ impl UiManager {
                             // host 分流重写 SHM 帧，不得弹本地窗口（否则与 host 窗双显）。
                             #[cfg(windows)]
                             let host_handled = match &host_render {
-                                Some(hr) => try_host_render_candidates(hr, &mut candidate_window),
+                                Some(hr) => {
+                                    try_host_render_candidates(hr, &mut candidate_window).handled()
+                                }
                                 None => false,
                             };
                             #[cfg(not(windows))]
@@ -1443,14 +1450,32 @@ fn push_host_tooltip(
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostRenderOutcome {
+    /// 成功向宿主 SHM 写出可见候选帧。
+    Presented,
+    /// 无可见内容，已向宿主与本地下发隐藏（无需回退本地窗口，也不得确认渲染）。
+    Hidden,
+    /// 无活跃宿主目标或写帧失败，回退本地 LayeredWindow。
+    FallbackLocal,
+}
+
+#[cfg(windows)]
+impl HostRenderOutcome {
+    fn handled(self) -> bool {
+        !matches!(self, Self::FallbackLocal)
+    }
+}
+
+#[cfg(windows)]
 fn try_host_render_candidates(
     hr: &std::sync::Arc<wind_bridge::host_render_windows::HostRenderManager>,
     candidate_window: &mut CandidateWindow,
-) -> bool {
+) -> HostRenderOutcome {
     use wind_bridge::shared_render_frame::FrameParams;
     use wind_ipc::protocol::{HOST_WINDOW_CANDIDATE, HOST_WINDOW_TOOLTIP, HostRenderHitRect};
     let Some(target) = hr.active_target() else {
-        return false;
+        return HostRenderOutcome::FallbackLocal;
     };
     match candidate_window.render_host_frame(target.pass_layer) {
         Some(mut frame) => {
@@ -1520,7 +1545,7 @@ fn try_host_render_candidates(
                     candidate_window.hide_local_window_only();
                     // 换帧重绘时悬停与落位都没变，气泡帧不必重写。
                     if candidate_window.is_anim_repaint() {
-                        return true;
+                        return HostRenderOutcome::Presented;
                     }
                     // 悬停 tooltip 帧联动：有悬停写帧，无悬停隐藏（幂等）。
                     push_host_tooltip(
@@ -1530,12 +1555,12 @@ fn try_host_render_candidates(
                         frame.screen_x,
                         frame.screen_y,
                     );
-                    true
+                    HostRenderOutcome::Presented
                 }
                 Err(e) => {
                     // 写帧失败必须回退本地窗口，不得静默丢帧
                     tracing::warn!("host render 写帧失败，回退本地窗口: {e:#}");
-                    false
+                    HostRenderOutcome::FallbackLocal
                 }
             }
         }
@@ -1544,7 +1569,7 @@ fn try_host_render_candidates(
             hr.hide_kind(HOST_WINDOW_CANDIDATE);
             hr.hide_kind(HOST_WINDOW_TOOLTIP);
             candidate_window.hide();
-            true
+            HostRenderOutcome::Hidden
         }
     }
 }

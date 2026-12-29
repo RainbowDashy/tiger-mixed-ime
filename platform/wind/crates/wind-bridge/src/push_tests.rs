@@ -253,3 +253,36 @@ fn push_commit_to_active_delivers_to_latest_client_when_active_is_zero() {
     assert!(rx1.try_recv().is_err(), "旧客户端不得收到重复上屏");
     assert_eq!(rx2.try_recv().ok(), Some(b"commit_payload".to_vec()));
 }
+
+#[test]
+fn try_push_frame_reports_false_when_no_clients_or_all_disconnected() {
+    use crate::host_render_sink::HostRenderSink;
+
+    let srv = PushServer::new(PushConfig::default());
+    assert!(
+        !srv.try_push_frame(b"frame0"),
+        "0 connected clients must report false"
+    );
+
+    let (tx, rx) = push_channel();
+    {
+        let clients = srv.clients_for_test();
+        clients.lock().unwrap().push(PushClient {
+            token: 77,
+            tx,
+            hooked: true,
+            ready_sent: true,
+        });
+    }
+    assert!(
+        srv.try_push_frame(b"frame1"),
+        "connected client must report true"
+    );
+    assert_eq!(rx.try_recv().ok(), Some(b"frame1".to_vec()));
+
+    drop(rx);
+    assert!(
+        !srv.try_push_frame(b"frame2"),
+        "disconnected client must report false"
+    );
+}

@@ -401,6 +401,23 @@ impl PushServer {
         self.push_per_client(|_| data.to_vec());
     }
 
+    /// 向所有连接客户端广播消息，返回是否至少有一个客户端实际接收了该帧。
+    /// 用于 macOS/Linux host-render 渲染确认（无连接或全断开/卡死时不得伪报渲染成功）。
+    pub fn try_push_to_active(&self, data: &[u8]) -> bool {
+        let mut clients = self.clients.lock().unwrap();
+        let mut delivered = 0usize;
+        let mut stalled = Vec::new();
+        for c in clients.iter() {
+            match c.tx.try_send(data.to_vec()) {
+                Ok(()) => delivered += 1,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => stalled.push(c.token),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+        drop_stalled(&mut clients, &stalled);
+        delivered > 0
+    }
+
     /// 逐客户端生成并投递消息：`make(token)` 按各自的 token 现算内容。
     ///
     /// 用于 per-app 配置：不同宿主进程的取值不同（如 `compat.toml` 按进程关掉自动配对），
@@ -502,6 +519,10 @@ impl PushServer {
 impl crate::host_render_sink::HostRenderSink for PushServer {
     fn push_frame(&self, frame: &[u8]) {
         self.push_to_active(frame);
+    }
+
+    fn try_push_frame(&self, frame: &[u8]) -> bool {
+        self.try_push_to_active(frame)
     }
 }
 

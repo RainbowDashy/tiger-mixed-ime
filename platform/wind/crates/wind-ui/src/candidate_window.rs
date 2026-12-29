@@ -406,6 +406,9 @@ pub struct CandidateWindow {
     /// 穿透窗口建不出来：之后不再拆，穿透装饰回落到主窗口（按 block）。
     #[cfg_attr(not(windows), allow(dead_code))]
     pass_window_failed: bool,
+    /// 非 Windows 本地窗口最近一次 `show_at` 是否成功提交位图（用于渲染确认）。
+    #[cfg(not(windows))]
+    last_present_ok: bool,
     /// 系统是否允许界面动画，默认 [`system_allows_animation`]；测试换桩。
     motion_allowed: fn() -> bool,
     /// `ui.theme.animation`（缺省开）。
@@ -588,6 +591,8 @@ impl CandidateWindow {
             #[cfg(windows)]
             pass_presented: None,
             pass_window_failed: false,
+            #[cfg(not(windows))]
+            last_present_ok: false,
             motion_allowed: system_allows_animation,
             theme_animation: true,
             anim_allowed: system_allows_animation(),
@@ -1528,8 +1533,10 @@ impl CandidateWindow {
         let t_paint = t_paint0.elapsed();
 
         let t_blit0 = Instant::now();
+        let mut update_ok = true;
         if let Err(e) = self.window.update() {
             tracing::warn!("CandidateWindow update failed: {}", e);
+            update_ok = false;
         }
         let t_blit = t_blit0.elapsed();
 
@@ -1550,6 +1557,7 @@ impl CandidateWindow {
         // 基线采样刻意排在 `show` 之前：窗口出现不会移动鼠标，两处取值物理上相同，
         // 但排在前面就完全不依赖「`show` 内部不会泵到 WM_MOUSEMOVE」这个前提。
         self.mark_visible();
+        self.last_present_ok = update_ok;
         self.window.show(px - ml as i32, py - mt as i32);
         let t_tip0 = Instant::now();
         // 命中矩形是窗口缓冲坐标（内容起点在 (ml,mt)）；tooltip 定位须用窗口屏幕原点。
@@ -2607,6 +2615,10 @@ impl CandidateWindow {
         self.skin_input_prev = None;
         self.preedit_view = None;
         self.visible = false;
+        #[cfg(not(windows))]
+        {
+            self.last_present_ok = false;
+        }
         self.scene.anim_next = None;
         self.anim_due = false;
         self.content_rect = None;
@@ -2742,6 +2754,19 @@ impl CandidateWindow {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// 最近一次本地窗口展示是否真正成功提交到了屏幕（`UpdateLayeredWindow` / `window.update()`
+    /// 失败或窗口隐藏时返回 `false`，避免向核心误发 Stage-2 渲染确认）。
+    pub fn did_present(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.visible && self.presented.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.visible && self.last_present_ok
+        }
     }
 
     /// 显示中的候选窗内容盒屏幕矩形 `(left, top, right, bottom)`；没显示为 `None`。

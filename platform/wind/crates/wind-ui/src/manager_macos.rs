@@ -1099,10 +1099,16 @@ impl Forwarder {
                     self.push_decor_layer(pass_layer, (sx, sy, w, h), scale, anim);
                     return true;
                 }
-                // 先写 SHM 像素并取 seq；shm 建失败则整帧放弃——
-                // 不能只推命中矩形/tooltip 而无底帧，否则 .app 拿到无像素的命中区（不一致）。
+                // 先写 SHM 像素并取 seq；shm 建失败或帧超 4 MiB 上限则整帧放弃——
+                // 不能推旧 seq 或只推命中矩形而无新像素，更不能发 Stage-2 渲染确认。
                 let seq = match self.ensure_shm() {
-                    Some(shm) => shm.write_frame(sx, sy, w, h, &buf),
+                    Some(shm) => match shm.try_write_frame(sx, sy, w, h, &buf) {
+                        Ok(seq) => seq,
+                        Err(e) => {
+                            tracing::warn!("forwarder SHM 写帧失败，放弃本帧: {e}");
+                            return false;
+                        }
+                    },
                     None => return false,
                 };
                 #[cfg(target_os = "macos")]
@@ -1125,7 +1131,7 @@ impl Forwarder {
                 self.sink.push_frame(&skin);
                 #[cfg(target_os = "macos")]
                 self.push_decor_layer(pass_layer, (sx, sy, w, h), scale, anim);
-                self.sink.push_frame(&encode_host_render_frame(
+                let frame_delivered = self.sink.try_push_frame(&encode_host_render_frame(
                     seq,
                     sx,
                     sy,
@@ -1157,15 +1163,16 @@ impl Forwarder {
                     }
                 }
                 tracing::debug!(
-                    "forwarder pushed host-render frame seq={} {}x{} at ({},{}) scale={}",
+                    "forwarder pushed host-render frame seq={} {}x{} at ({},{}) scale={} delivered={}",
                     seq,
                     w,
                     h,
                     sx,
                     sy,
-                    scale
+                    scale,
+                    frame_delivered
                 );
-                true
+                frame_delivered
             }
             None => {
                 tracing::debug!("forwarder render_frame=None → hide");
@@ -1496,6 +1503,55 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_empty)),
             "hidden/empty update must never emit UiEvent::RefinedRendered: {empty_events:?}"
+        );
+
+        // Undelivered frame (no connected push client -> `try_push_frame() == false`) must
+        // suppress `UiEvent::RefinedRendered`.
+        struct DisconnectedSink;
+        impl wind_bridge::HostRenderSink for DisconnectedSink {
+            fn push_frame(&self, _f: &[u8]) {}
+            fn try_push_frame(&self, _f: &[u8]) -> bool {
+                false
+            }
+        }
+        let (ev_tx_disc, ev_rx_disc) = std::sync::mpsc::channel();
+        let mut f_disc = Forwarder::new(
+            ev_tx_disc,
+            Arc::new(DisconnectedSink),
+            "_t_refined_disc".into(),
+        );
+        let tok_disc = RefinedAckToken {
+            session_id: 7,
+            revision: 44,
+        };
+        f_disc.handle(UiCommand::UpdateCandidates {
+            preedit: "wfjr".into(),
+            preedit_caret: 4,
+            preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: Some(tok_disc),
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("写仅")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let disc_events: Vec<UiEvent> = ev_rx_disc.try_iter().collect();
+        assert!(
+            !disc_events
+                .iter()
+                .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_disc)),
+            "undelivered frame must suppress UiEvent::RefinedRendered: {disc_events:?}"
         );
     }
 

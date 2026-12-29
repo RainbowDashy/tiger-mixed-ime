@@ -214,6 +214,10 @@ struct CoordState {
     last_snapshot: Option<SessionSnapshot>,
     last_revision: u64,
     pending_refined_ack: Option<RefinedAckToken>,
+    /// Pre-ack Stage-1 `(selected_index, candidate_count)` preserved while `pending_refined_ack`
+    /// is still unacknowledged so explicit selection actions (`Space` / barrier commit) index the
+    /// same Stage-1 list that `tiger-core` holds until `ack_refined` completes.
+    pre_ack_stage1: Option<(usize, usize)>,
     selected: usize,
     hover: i32,
     caret_x: i32,
@@ -241,6 +245,19 @@ impl CoordState {
     /// True when the candidate window (rather than host inline composition) owns the preedit text.
     fn uses_window_preedit(&self) -> bool {
         self.show_preedit_in_window || !self.host_inline_preedit
+    }
+
+    /// Displayed selection index matching the candidate list `tiger-core` currently indexes:
+    /// while a Stage-2 refinement has not yet been acknowledged via `UiEvent::RefinedRendered`,
+    /// keep using the pre-ack Stage-1 index so explicit selections never commit the wrong item.
+    fn effective_selected(&self) -> usize {
+        self.pre_ack_stage1
+            .map_or(self.selected, |(stage1_sel, _)| stage1_sel)
+    }
+
+    fn clear_pending_refined(&mut self) {
+        self.pending_refined_ack = None;
+        self.pre_ack_stage1 = None;
     }
 
     /// Returns true if `snap` may advance UI state without regressing revision or clobbering an
@@ -357,6 +374,7 @@ impl TigerCoordinator {
                 last_snapshot: None,
                 last_revision: 0,
                 pending_refined_ack: None,
+                pre_ack_stage1: None,
                 selected: 0,
                 hover: -1,
                 caret_x: 0,
@@ -657,20 +675,16 @@ impl TigerCoordinator {
                 self.lock_state().candidates_flipped = flipped;
             }
             UiEvent::RefinedRendered(token) => {
-                let matched = {
-                    let mut st = self.lock_state();
-                    if st.pending_refined_ack == Some(token)
-                        && st.active_session_id == token.session_id
-                        && st.last_revision == token.revision
-                    {
-                        st.pending_refined_ack = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if matched {
+                // Hold `CoordState` across leaf-only `ack_refined` (strict DAG: CoordState ->
+                // sessions -> entry.session; never touches worker/full_slot) so clearing
+                // `pre_ack_stage1` is atomic with advancing `last_polled_gen` in `tiger-core`.
+                let mut st = self.lock_state();
+                if st.pending_refined_ack == Some(token)
+                    && st.active_session_id == token.session_id
+                    && st.last_revision == token.revision
+                {
                     let _ = self.host.ack_refined(token.session_id, token.revision);
+                    st.clear_pending_refined();
                 }
             }
             UiEvent::RequestCandidateMenu { page_local, x, y } => {
@@ -813,7 +827,7 @@ impl TigerCoordinator {
                 !s.preedit_segments.is_empty() || !s.raw_display.is_empty()
             });
             st.last_revision = st.last_snapshot.as_ref().map_or(0, |s| s.revision);
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.selected = 0;
             st.hover = -1;
             st.recent_commit_chars = 0;
@@ -953,6 +967,17 @@ impl TigerCoordinator {
         );
         self.push_server.push_to_active(&frame);
         self.sync_toolbar_ui(st, &status, traditional);
+    }
+
+    /// Deliver a private composition frame (`UpdateComposition` / `ClearComposition`) strictly
+    /// to the focused active client — never broadcast to unrelated Windows TSF clients.
+    fn push_composition_to_client(&self, active_client: u64, frame: &[u8]) {
+        if active_client != 0 {
+            let _ = self.push_server.push_to_token(active_client, frame);
+        } else {
+            #[cfg(not(windows))]
+            let _ = self.push_server.push_commit_to_active(frame);
+        }
     }
 
     fn has_preedit(snap: &Option<SessionSnapshot>) -> bool {
@@ -1102,13 +1127,13 @@ impl TigerCoordinator {
 
     fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             self.dismiss_menu_if_open(st);
             self.hide_candidates(st);
             return;
         }
         let Some(snap) = st.last_snapshot.as_ref() else {
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             self.dismiss_menu_if_open(st);
             self.hide_candidates(st);
             return;
@@ -1175,6 +1200,11 @@ impl TigerCoordinator {
             top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
             "Stage-2 async neural refinement queued for UI render-ack"
         );
+        let prev_stage1_sel = st.effective_selected();
+        let prev_stage1_len = st
+            .pre_ack_stage1
+            .map(|(_, len)| len)
+            .unwrap_or_else(|| st.last_snapshot.as_ref().map_or(0, |s| s.candidates.len()));
         let prev_selected_text = if st.selected > 0 {
             st.last_snapshot
                 .as_ref()
@@ -1190,6 +1220,7 @@ impl TigerCoordinator {
             session_id,
             revision: refined.revision,
         });
+        st.pre_ack_stage1 = Some((prev_stage1_sel, prev_stage1_len));
         if let Some(sel_text) = prev_selected_text {
             st.selected = refined
                 .candidates
@@ -1206,7 +1237,7 @@ impl TigerCoordinator {
         if !st.uses_window_preedit() && old_preedit.as_deref() != Some(new_preedit.as_str()) {
             let caret_utf16 = new_preedit.encode_utf16().count() as u32;
             let frame = encode_update_composition(&new_preedit, caret_utf16);
-            self.push_server.push_to_active(&frame);
+            self.push_composition_to_client(st.active_client, &frame);
         }
         self.emit_candidates_ui(&mut st);
     }
@@ -1229,7 +1260,7 @@ impl TigerCoordinator {
                 }
                 if st.ime_active && st.should_apply_snapshot(&snap) {
                     st.last_revision = snap.revision;
-                    st.pending_refined_ack = None;
+                    st.clear_pending_refined();
                     st.last_snapshot = Some(snap);
                     st.selected = 0;
                     st.hover = -1;
@@ -1289,20 +1320,20 @@ impl TigerCoordinator {
             let new_has_preedit = Self::has_preedit(&Some(snap.clone()));
             let new_preedit = new_has_preedit.then(|| Self::format_preedit(&snap));
             st.last_revision = snap.revision;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             if st.selected >= snap.candidates.len() {
                 st.selected = 0;
             }
             st.last_snapshot = if new_has_preedit { Some(snap) } else { None };
             if !new_has_preedit {
                 let frame = encode_clear_composition();
-                self.push_server.push_to_active(&frame);
+                self.push_composition_to_client(st.active_client, &frame);
             } else if !st.uses_window_preedit()
                 && old_preedit != new_preedit
                 && let Some(text) = new_preedit.as_deref()
             {
                 let frame = encode_update_composition(text, text.encode_utf16().count() as u32);
-                self.push_server.push_to_active(&frame);
+                self.push_composition_to_client(st.active_client, &frame);
             }
             self.emit_candidates_ui(&mut st);
         }
@@ -1475,7 +1506,7 @@ impl TigerCoordinator {
                 let raw = Self::format_preedit(&snap);
                 let (comp_text, caret_utf16) = Self::host_composition_text(&st, &raw);
                 let frame = encode_update_composition(&comp_text, caret_utf16);
-                self.push_server.push_to_active(&frame);
+                self.push_composition_to_client(st.active_client, &frame);
                 self.emit_candidates_ui(&mut st);
             }
             (show, prefs)
@@ -1544,10 +1575,11 @@ impl TigerCoordinator {
             let sid = st.active_session_id;
             let secure = st.input_blocked;
             let in_amend = Self::in_amend_mode(&st.last_snapshot);
-            st.pending_refined_ack = None;
-            let action = if !in_amend && st.selected > 0 {
+            let effective_sel = st.effective_selected();
+            st.clear_pending_refined();
+            let action = if !in_amend && effective_sel > 0 {
                 TigerKeyAction::SelectCandidate {
-                    index: st.selected + 1,
+                    index: effective_sel + 1,
                 }
             } else {
                 TigerKeyAction::Space
@@ -1575,7 +1607,7 @@ impl TigerCoordinator {
                 }
                 if latest_rev >= st.last_revision {
                     st.last_revision = latest_rev;
-                    st.pending_refined_ack = None;
+                    st.clear_pending_refined();
                     st.last_snapshot = None;
                     st.selected = 0;
                     st.hover = -1;
@@ -1596,7 +1628,7 @@ impl TigerCoordinator {
         st.input_blocked = blocked;
         let reset_sid = if blocked {
             let sid = st.active_session_id;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -1925,7 +1957,13 @@ impl MessageHandler for TigerCoordinator {
             let _ = self.host.note_host_prev_char(st.active_session_id, prev);
         }
 
-        match map_key_down(data, had_preedit, mode, in_amend_mode, st.selected) {
+        match map_key_down(
+            data,
+            had_preedit,
+            mode,
+            in_amend_mode,
+            st.effective_selected(),
+        ) {
             MappedKey::PassThrough => {
                 if !had_preedit {
                     self.note_idle_passthrough(&mut st, data);
@@ -1956,65 +1994,81 @@ impl MessageHandler for TigerCoordinator {
                 } else {
                     raw_delta
                 };
-                let (count, cur_page) = st
-                    .last_snapshot
-                    .as_ref()
-                    .map_or((0, 0), |s| (s.candidates.len(), s.page_index));
+                let (count, cur_page, total_pages) = st.last_snapshot.as_ref().map_or(
+                    (0, 0, 1),
+                    |s| (s.candidates.len(), s.page_index, s.total_pages.max(1)),
+                );
                 if count == 0 {
                     return BridgeKeyAction::Consumed;
                 }
                 if delta > 0 {
                     if st.selected + 1 < count {
                         st.selected += 1;
+                        if let Some((ref mut s1_sel, s1_len)) = st.pre_ack_stage1
+                            && *s1_sel + 1 < s1_len
+                        {
+                            *s1_sel += 1;
+                        }
                         self.emit_candidates_ui(&mut st);
-                    } else {
+                    } else if cur_page + 1 < total_pages {
                         let sid = st.active_session_id;
                         let blocked = st.input_blocked;
-                        st.pending_refined_ack = None;
+                        st.clear_pending_refined();
                         drop(st);
                         if let Some(snap) = self.host.process_key_fast(
                             sid,
                             TigerKeyAction::PageNext,
                             blocked,
-                        ) && snap.page_index != cur_page
-                        {
+                        ) {
                             let mut st = self.lock_state();
                             if st.ime_active
                                 && st.active_session_id == sid
                                 && st.should_apply_snapshot(&snap)
                             {
+                                let next_sel = if snap.page_index != cur_page {
+                                    0
+                                } else {
+                                    st.selected.min(snap.candidates.len().saturating_sub(1))
+                                };
                                 st.last_revision = snap.revision;
-                                st.pending_refined_ack = None;
+                                st.clear_pending_refined();
                                 st.last_snapshot = Some(snap);
-                                st.selected = 0;
+                                st.selected = next_sel;
                                 self.emit_candidates_ui(&mut st);
                             }
                         }
                     }
                 } else if st.selected > 0 {
                     st.selected -= 1;
+                    if let Some((ref mut s1_sel, _)) = st.pre_ack_stage1 {
+                        *s1_sel = s1_sel.saturating_sub(1);
+                    }
                     self.emit_candidates_ui(&mut st);
-                } else {
+                } else if cur_page > 0 {
                     let sid = st.active_session_id;
                     let blocked = st.input_blocked;
-                    st.pending_refined_ack = None;
+                    st.clear_pending_refined();
                     drop(st);
                     if let Some(snap) = self.host.process_key_fast(
                         sid,
                         TigerKeyAction::PagePrev,
                         blocked,
-                    ) && snap.page_index != cur_page
-                    {
+                    ) {
                         let mut st = self.lock_state();
                         if st.ime_active
                             && st.active_session_id == sid
                             && st.should_apply_snapshot(&snap)
                         {
                             let last_idx = snap.candidates.len().saturating_sub(1);
+                            let next_sel = if snap.page_index != cur_page {
+                                last_idx
+                            } else {
+                                st.selected.min(last_idx)
+                            };
                             st.last_revision = snap.revision;
-                            st.pending_refined_ack = None;
+                            st.clear_pending_refined();
                             st.last_snapshot = Some(snap);
-                            st.selected = last_idx;
+                            st.selected = next_sel;
                             self.emit_candidates_ui(&mut st);
                         }
                     }
@@ -2024,7 +2078,7 @@ impl MessageHandler for TigerCoordinator {
             MappedKey::Engine(action) => {
                 let sid = st.active_session_id;
                 let blocked = st.input_blocked;
-                st.pending_refined_ack = None;
+                st.clear_pending_refined();
                 drop(st);
                 let Some(snap) = self.host.process_key_fast(sid, action, blocked) else {
                     return BridgeKeyAction::PassThrough;
@@ -2108,7 +2162,7 @@ impl MessageHandler for TigerCoordinator {
             }
             st.ime_active = false;
             let sid = st.active_session_id;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -2158,7 +2212,7 @@ impl MessageHandler for TigerCoordinator {
             }
             st.ime_active = false;
             let sid = st.active_session_id;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -2233,7 +2287,7 @@ impl MessageHandler for TigerCoordinator {
         let sid = {
             let mut st = self.lock_state();
             let sid = st.active_session_id;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -2282,7 +2336,8 @@ impl MessageHandler for TigerCoordinator {
             let sid = st.active_session_id;
             let blocked = st.input_blocked;
             let in_amend = Self::in_amend_mode(&st.last_snapshot);
-            st.pending_refined_ack = None;
+            let effective_sel = st.effective_selected();
+            st.clear_pending_refined();
             let vk = data.trigger_key as u32;
             let shift = is_shift_held(data.modifiers);
             let shortcut = is_shortcut_held(data.modifiers);
@@ -2290,9 +2345,9 @@ impl MessageHandler for TigerCoordinator {
                 keymap::VK_RETURN => TigerKeyAction::Enter,
                 keymap::VK_ESCAPE => TigerKeyAction::Escape,
                 keymap::VK_SPACE => {
-                    if !in_amend && st.selected > 0 {
+                    if !in_amend && effective_sel > 0 {
                         TigerKeyAction::SelectCandidate {
-                            index: st.selected + 1,
+                            index: effective_sel + 1,
                         }
                     } else {
                         TigerKeyAction::Space
@@ -2331,7 +2386,7 @@ impl MessageHandler for TigerCoordinator {
             }
             if st.ime_active && st.should_apply_snapshot(&snap) {
                 st.last_revision = snap.revision;
-                st.pending_refined_ack = None;
+                st.clear_pending_refined();
                 st.last_snapshot = Some(snap);
                 st.selected = 0;
                 st.hover = -1;
@@ -2361,7 +2416,7 @@ impl MessageHandler for TigerCoordinator {
         }
         let (sid, active_client, blocked) = {
             let mut st = self.lock_state();
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             self.dismiss_menu_if_open(&mut st);
             (st.active_session_id, st.active_client, st.input_blocked)
         };
@@ -2380,22 +2435,24 @@ impl MessageHandler for TigerCoordinator {
         let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
         let raw_comp = has_new.then(|| Self::format_preedit(&snap));
 
-        let (commit_frame, comp_frame) = {
+        let commit_frame = {
             let mut st = self.lock_state();
             let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
             let new_comp = raw_comp
                 .as_deref()
                 .map(|raw| Self::host_composition_text(&st, raw).0);
+            let mut applied = false;
             if st.active_session_id == sid {
                 if !committed.is_empty() {
                     st.recent_commit_chars = committed.chars().count();
                 }
                 if st.ime_active && st.should_apply_snapshot(&snap) {
                     st.last_revision = snap.revision;
-                    st.pending_refined_ack = None;
+                    st.clear_pending_refined();
                     st.last_snapshot = Some(snap);
                     st.selected = 0;
                     st.hover = -1;
+                    applied = true;
                     self.emit_candidates_ui(&mut st);
                 }
             }
@@ -2415,24 +2472,25 @@ impl MessageHandler for TigerCoordinator {
                 )
             });
             // In Amend mode (`digit_pins_only`), clicking a candidate pins the character without
-            // committing: sync host inline composition when the displayed preedit text changed.
-            let comp_frame = (same_live_target
+            // committing: sync host inline composition ONLY when the snapshot was accepted
+            // (`applied == true`), serialized under `CoordState` and targeted strictly to the
+            // active client so a stale pin can neither resurrect committed preedit nor leak to
+            // unrelated Windows clients.
+            if applied
+                && same_live_target
                 && committed.is_empty()
                 && has_new
                 && !st.uses_window_preedit()
-                && old_preedit != raw_comp)
-                .then(|| {
-                    raw_comp.as_deref().map(|raw| {
-                        encode_update_composition(raw, raw.encode_utf16().count() as u32)
-                    })
-                })
-                .flatten();
-            (commit_frame, comp_frame)
+                && old_preedit != raw_comp
+                && let Some(raw) = raw_comp.as_deref()
+            {
+                let frame = encode_update_composition(raw, raw.encode_utf16().count() as u32);
+                self.push_composition_to_client(active_client, &frame);
+            }
+            commit_frame
         };
         if let Some(frame) = commit_frame {
             self.push_server.push_commit_to_active(&frame);
-        } else if let Some(frame) = comp_frame {
-            self.push_server.push_to_active(&frame);
         }
     }
 
@@ -2442,7 +2500,7 @@ impl MessageHandler for TigerCoordinator {
             if !Self::has_preedit(&st.last_snapshot) {
                 return;
             }
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             (st.active_session_id, st.input_blocked)
         };
         let action = if delta > 0 {
@@ -2456,7 +2514,7 @@ impl MessageHandler for TigerCoordinator {
         let mut st = self.lock_state();
         if st.ime_active && st.active_session_id == sid && st.should_apply_snapshot(&snap) {
             st.last_revision = snap.revision;
-            st.pending_refined_ack = None;
+            st.clear_pending_refined();
             st.last_snapshot = Some(snap);
             st.selected = 0;
             self.emit_candidates_ui(&mut st);
@@ -4874,5 +4932,217 @@ mod tests {
         );
         coord.handle_ui_event(UiEvent::RefinedRendered(tok3));
         assert_eq!(coord.lock_state().pending_refined_ack, None);
+    }
+
+    #[test]
+    fn p1_pre_ack_selected_commits_stage1_highlighted_candidate_and_boundary_up_keeps_hold() {
+        use tiger_core::neural::TinyTransformerLm;
+
+        // 3 candidates on `jr`: Stage-1 ranks `["写人", "写仅", "写件"]` (indices 0, 1, 2);
+        // Stage-2 strongly biases `件` (tok 9) and `人` (tok 7), reordering to `["写件", "写人", "写仅"]`
+        // so `"写仅"` moves from Stage-1 index 1 to Stage-2 index 2!
+        let yaml = "...\n人\t2289348\tjr\n仅\t500000\tjr\n件\t100000\tjr\n写\t109315\twf\n";
+        let lm = concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        );
+        let mut engine = Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap();
+        // Token ids: 6='写', 7='人', 8='仅', 9='件'. Promote '件' to #1, '人' to #2, '仅' to #3.
+        let nn_bytes = build_synthetic_tgrnn01_for_test(&['写', '人', '仅', '件'], &[(9, 9.0), (7, 4.0), (8, 0.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
+        let (coord, rx, _push_rx, _dir) = make_synthetic_coordinator(Arc::new(engine));
+        let mut cfg = coord.host.default_config();
+        cfg.enable_user_learning = false;
+        coord.host.update_default_config(cfg).unwrap();
+
+        let vk = |ch: u8| keymap::VK_A + (ch.to_ascii_uppercase() - b'A') as u32;
+
+        // Suppress auto-callback so we deterministically highlight Stage-1 index 1 (`"写仅"`)
+        // before `on_neural_refined` runs.
+        let ready_rev = Arc::new(AtomicU64::new(0));
+        let ready_rev_cb = Arc::clone(&ready_rev);
+        coord
+            .host
+            .set_refined_callback(Some(Arc::new(move |_sid, rev| {
+                ready_rev_cb.store(rev, Ordering::Release);
+            })));
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let (sid, target_rev) = {
+            let st = coord.lock_state();
+            (st.active_session_id, st.last_revision)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let rev = loop {
+            let r = ready_rev.load(Ordering::Acquire);
+            if r >= target_rev {
+                break r;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+
+        // Highlight Stage-1 #2 (`"写仅"` at index 1).
+        let stage1_cands: Vec<String> = coord
+            .lock_state()
+            .last_snapshot
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(&stage1_cands[..3], &["写人", "写仅", "写件"]);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        assert_eq!(coord.lock_state().selected, 1);
+
+        // Invoke unacked Stage-2 refinement: reorders to `["写件", "写人", "写仅"]`.
+        // `st.selected` tracks `"写仅"` at index 2 for UI painting, while `effective_selected()`
+        // stays at Stage-1 index 1 until `UiEvent::RefinedRendered` acks!
+        coord.on_neural_refined(sid, rev);
+        {
+            let st = coord.lock_state();
+            let s2: Vec<&str> = st
+                .last_snapshot
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect();
+            assert_eq!(&s2[..3], &["写件", "写人", "写仅"]);
+            assert_eq!(st.selected, 2, "UI selection must track '写仅' in Stage-2");
+            assert_eq!(
+                st.effective_selected(),
+                1,
+                "pre-ack selection must stay at Stage-1 index 1"
+            );
+        }
+
+        // Pressing Space BEFORE `UiEvent::RefinedRendered` must commit `"写仅"` (NOT `"写件"`!).
+        let commit_pre_ack = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(
+            matches!(commit_pre_ack, BridgeKeyAction::InsertText { ref text, .. } if text == "写仅"),
+            "pre-ack Space must commit highlighted Stage-1 candidate '写仅', got {commit_pre_ack:?}"
+        );
+
+        // Finding 2 regression: pressing Up at page 0, selected 0 while an unacked refinement is
+        // pending MUST be consumed locally without clearing `pending_refined_ack` or dispatching
+        // `PagePrev` to core.
+        ready_rev.store(0, Ordering::Release);
+        while rx.try_recv().is_ok() {}
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let target_rev2 = coord.lock_state().last_revision;
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let rev2 = loop {
+            let r = ready_rev.load(Ordering::Acquire);
+            if r >= target_rev2 {
+                break r;
+            }
+            assert!(std::time::Instant::now() < deadline2);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        coord.on_neural_refined(sid, rev2);
+        let pending_tok = coord
+            .lock_state()
+            .pending_refined_ack
+            .expect("expected pending_refined_ack");
+        assert_eq!(coord.lock_state().selected, 0);
+
+        let up_act = coord.handle_key_event(&key_down(keymap::VK_UP));
+        assert!(matches!(up_act, BridgeKeyAction::Consumed));
+        assert_eq!(
+            coord.lock_state().pending_refined_ack,
+            Some(pending_tok),
+            "boundary Up at page 0, selected 0 must consume locally and preserve pending_refined_ack"
+        );
+    }
+
+    #[test]
+    fn p1_private_composition_update_targets_active_client_only_and_stale_mouse_pin_cannot_resurrect() {
+        let yaml = "...\n甲\t100000\tab\n乙\t100000\tcd\n";
+        let lm = "U\t甲\t-4.0\nU\t乙\t-4.0\nB\t甲乙\t-2.0\n";
+        let engine = Arc::new(Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap());
+        let host = Arc::new(AsyncEngineHost::new(engine));
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let push = Arc::new(PushServer::new(PushConfig {
+            suffix: format!("_p1_priv_{seq}"),
+            write_timeout_ms: 1000,
+        }));
+        let client_a: u64 = (1001u64 << 32) | 1;
+        let client_b: u64 = (2002u64 << 32) | 1;
+        let rx_a = push.attach_capture_client(client_a);
+        let rx_b = push.attach_capture_client(client_b);
+        let (tx, _ui_rx) = mpsc::channel();
+        let test_dir = std::env::temp_dir().join(format!(
+            "tiger_wind_p1_priv_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _guard = TempDirGuard(test_dir.clone());
+        let coord = TigerCoordinator::new(
+            host,
+            push,
+            UiSender::new(tx, None),
+            test_dir,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        // Focus client_a explicitly.
+        let _ = coord.handle_focus_gained(&FocusData {
+            x: 100,
+            y: 100,
+            height: 20,
+            composition_start_x: 0,
+            composition_start_y: 0,
+            client_token: client_a,
+            input_scope_mask: 0,
+            disabled: false,
+            reason: 0,
+            caret_source: 0,
+            bundle_id: String::new(),
+            window_class: String::new(),
+            window_title: String::new(),
+        });
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // Finding 3: private composition push must reach ONLY active client_a, NEVER client_b!
+        let frame = encode_update_composition("ab cd", 5);
+        coord.push_composition_to_client(client_a, &frame);
+        assert_eq!(rx_a.try_recv().ok(), Some(frame));
+        assert!(
+            rx_b.try_recv().is_err(),
+            "unrelated client_b must NEVER receive private composition updates from client_a"
+        );
+
+        // Finding 4: stale mouse pin rejected by `should_apply_snapshot` (even when `process_key`
+        // returns an Amend pin snapshot with `committed == ""`, `has_new == true`, and
+        // `old_preedit != raw_comp`) must NEVER push a composition frame resurrecting committed preedit.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_A));
+        let _ = coord.handle_key_event(&key_down(VK_B));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT)); // enter LockedFocus so click pins
+        while rx_a.try_recv().is_ok() {}
+        // Simulate a concurrent Space commit that already cleared `last_snapshot` and bumped
+        // `last_revision` before the paused mouse-pin handler relocks `CoordState`.
+        {
+            let mut st = coord.lock_state();
+            st.last_revision += 50;
+            st.last_snapshot = None;
+        }
+        coord.handle_candidate_select(0);
+        assert!(
+            rx_a.try_recv().is_err(),
+            "stale mouse pin rejected by should_apply_snapshot must never resurrect preedit"
+        );
+        assert!(
+            coord.lock_state().last_snapshot.is_none(),
+            "stale mouse pin must not overwrite cleared last_snapshot"
+        );
     }
 }

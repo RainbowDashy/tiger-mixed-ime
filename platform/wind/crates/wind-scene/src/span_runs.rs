@@ -187,30 +187,48 @@ pub fn diff_highlight_color(
         if distinct(accent) && contrast_ratio(accent, bg) >= 3.0 {
             return accent;
         }
-        let palette: &[Rgba] = if rel_luma(bg) < 0.35 {
-            &[
-                [255, 208, 96, 255],
-                [120, 226, 255, 255],
-                [255, 168, 152, 255],
-            ]
+        const LIGHT_ACCENTS: [Rgba; 4] = [
+            [255, 208, 96, 255],
+            [120, 226, 255, 255],
+            [255, 168, 152, 255],
+            [255, 248, 220, 255],
+        ];
+        const DARK_ACCENTS: [Rgba; 4] = [
+            [196, 68, 12, 255],
+            [0, 98, 204, 255],
+            [168, 32, 118, 255],
+            [0, 36, 96, 255],
+        ];
+        const EXTREME_FALLBACKS: [Rgba; 4] = [
+            [110, 24, 0, 255],
+            [0, 28, 72, 255],
+            [255, 255, 255, 255],
+            [0, 0, 0, 255],
+        ];
+        // Geometric midpoint of WCAG contrast ratio (`sqrt(1.05 * 0.05) - 0.05 ≈ 0.1791`):
+        // below it light accents win; at or above it dark accents win.
+        let (primary, secondary) = if rel_luma(bg) < 0.18 {
+            (&LIGHT_ACCENTS[..], &DARK_ACCENTS[..])
         } else {
-            &[
-                [196, 68, 12, 255],
-                [0, 98, 204, 255],
-                [168, 32, 118, 255],
-            ]
+            (&DARK_ACCENTS[..], &LIGHT_ACCENTS[..])
         };
-        if let Some(&pick) = palette
-            .iter()
-            .find(|&&c| distinct(c) && contrast_ratio(c, bg) >= 3.0)
-        {
-            return pick;
+        for pool in [primary, secondary, &EXTREME_FALLBACKS[..]] {
+            if let Some(&pick) = pool
+                .iter()
+                .find(|&&c| distinct(c) && contrast_ratio(c, bg) >= 3.0)
+            {
+                return pick;
+            }
         }
-        return palette
+        // Final contrast-guaranteed fallback across both light and dark poles (always >= 4.58:1
+        // on any opaque RGB backdrop because `sqrt(21) ≈ 4.58`).
+        return primary
             .iter()
+            .chain(secondary.iter())
+            .chain(EXTREME_FALLBACKS.iter())
             .copied()
             .max_by(|&a, &b| contrast_ratio(a, bg).total_cmp(&contrast_ratio(b, bg)))
-            .unwrap_or(accent);
+            .unwrap_or([0, 0, 0, 255]);
     }
 
     if distinct(accent) {
@@ -419,5 +437,42 @@ mod diff_runs_tests {
             Some(accent_bg),
         );
         assert!(contrast_ratio(sel_c, accent_bg) >= 3.0, "selected contrast: {sel_c:?}");
+
+        // Regression test for mid-gray `#909090` backdrop + `#0072D6` accent and full RGB grid:
+        // diff highlight MUST always meet the mandatory WCAG >= 3.0 contrast floor.
+        let mid_gray = [0x90, 0x90, 0x90, 255];
+        for body in [[0, 0, 0, 255], [255, 255, 255, 255], [30, 30, 30, 255]] {
+            let c = diff_highlight_color(
+                &theme,
+                &theme.views.text,
+                TextState::Normal,
+                body,
+                Some(mid_gray),
+            );
+            assert!(
+                contrast_ratio(c, mid_gray) >= 3.0,
+                "mid-gray contrast failed for body={body:?}: got {c:?} ({:.2}:1)",
+                contrast_ratio(c, mid_gray)
+            );
+        }
+        for r in (0..=255u8).step_by(32) {
+            for g in (0..=255u8).step_by(32) {
+                for b in (0..=255u8).step_by(32) {
+                    let bg = [r, g, b, 255];
+                    let c = diff_highlight_color(
+                        &theme,
+                        &theme.views.text,
+                        TextState::Normal,
+                        [24, 24, 24, 255],
+                        Some(bg),
+                    );
+                    assert!(
+                        contrast_ratio(c, bg) >= 3.0,
+                        "contrast < 3.0 on bg={bg:?}: got {c:?} ({:.2}:1)",
+                        contrast_ratio(c, bg)
+                    );
+                }
+            }
+        }
     }
 }
