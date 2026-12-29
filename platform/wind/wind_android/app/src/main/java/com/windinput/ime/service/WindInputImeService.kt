@@ -1693,47 +1693,71 @@ class WindInputImeService :
     private val showSwitching = Runnable { barView?.setPreparing(true) }
 
     override fun onCandidateLongPressed(index: Int) {
-        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
-        showCandidateMenu(index)
+        onCandidateLongPressed(index, loadedCandidates.getOrNull(index).orEmpty())
     }
 
-    override fun onExpandedCandidateLongPressed(index: Int) = showCandidateMenu(index)
+    override fun onCandidateLongPressed(index: Int, expectedText: String) {
+        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
+        showCandidateMenu(index, expectedText)
+    }
+
+    override fun onExpandedCandidateLongPressed(index: Int) {
+        onExpandedCandidateLongPressed(index, loadedCandidates.getOrNull(index).orEmpty())
+    }
+
+    override fun onExpandedCandidateLongPressed(index: Int, expectedText: String) {
+        showCandidateMenu(index, expectedText)
+    }
+
+    private fun resolveCandidateMenuIndex(index: Int, expectedText: String): Int? {
+        if (expectedText.isEmpty()) {
+            return index.takeIf { it >= 0 }
+        }
+        if (loadedCandidates.getOrNull(index) == expectedText) {
+            return index
+        }
+        val relocated = loadedCandidates.indexOf(expectedText)
+        if (relocated >= 0) return relocated
+        return if (loadedCandidates.isEmpty() && index >= 0) index else null
+    }
 
     /**
      * 候选长按：先弹提示卡（编码 / 读音 / 释义…，与电脑版悬停气泡同一份模板），卡上「更多操作」
      * 再换成菜单。一段提示都没有的候选（标点、符号）直接给菜单，不弹一张空卡片。
      */
-    private fun showCandidateMenu(index: Int) {
+    private fun showCandidateMenu(index: Int, expectedText: String = "") {
         val bar = barView ?: return
+        val resolvedIndex = resolveCandidateMenuIndex(index, expectedText) ?: return
         // 标题取已加载的那份（长按的必然是看得见的候选），不为一个字再跨一次 JNI、再算一遍注释
-        val title = loadedCandidates.getOrNull(index)
-            ?: session.candidateWindow(index, 1).items.firstOrNull().orEmpty()
-        val sections = session.candidateTooltip(index)
+        val title = loadedCandidates.getOrNull(resolvedIndex)
+            ?: session.candidateWindow(resolvedIndex, 1).items.firstOrNull().orEmpty()
+        val sections = session.candidateTooltip(resolvedIndex)
         candidateMenu?.dismiss()
         if (sections.isEmpty()) {
-            showCandidateActions(index, title)
+            showCandidateActions(resolvedIndex, title)
             return
         }
         // 没有可做的操作（核心给的菜单为空）就不放「更多操作」：点了只会让卡片消失
-        val hasActions = session.candidateMenu(index).isNotEmpty()
+        val hasActions = session.candidateMenu(resolvedIndex).isNotEmpty()
         candidateMenu = holdWhileShowing(CandidateMenuPopup(bar)).also { card ->
             card.showTooltip(
                 title,
                 sections,
                 onCopy = { copyCandidate(title) },
-                onMore = if (hasActions) ({ showCandidateActions(index, title) }) else null,
+                onMore = if (hasActions) ({ showCandidateActions(resolvedIndex, title) }) else null,
             )
         }
     }
 
     /**
-     * 候选操作菜单。菜单项由核心按候选类型给（普通词：置顶 / 前移 / 删除 / 恢复默认 …；
-     * 上屏历史：删除此历史 …），与电脑版右键菜单同一份。执行后核心会推送新的候选，
-     * 不用这里刷新。「复制」核心不管，在这里写剪贴板。
+     * 候选操作菜单。菜单项由核心按候选类型给（固顶 / 取消固顶 / 屏蔽或隐藏 / 忘记习惯 / 复制），
+     * 与电脑版右键菜单共享 Wave 3 `Pin/Hide` 语义。执行后核心通过 `host.snapshot` 推送新候选，
+     * 不用这里手工刷新。「复制」核心不管，在这里写剪贴板。
      */
     private fun showCandidateActions(index: Int, title: String) {
         val bar = barView ?: return
-        val items = session.candidateMenu(index)
+        val resolvedIndex = resolveCandidateMenuIndex(index, title) ?: return
+        val items = session.candidateMenu(resolvedIndex)
         candidateMenu?.dismiss()
         if (items.isEmpty()) return
         candidateMenu = holdWhileShowing(CandidateMenuPopup(bar)).also { menu ->
@@ -1741,7 +1765,8 @@ class WindInputImeService :
                 if (entry.action == "copy") {
                     copyCandidate(title)
                 } else {
-                    session.candidateMenuRun(index, entry.action)
+                    val actionIdx = resolveCandidateMenuIndex(resolvedIndex, title) ?: return@show
+                    session.candidateMenuRun(actionIdx, entry.action)
                 }
             }
         }

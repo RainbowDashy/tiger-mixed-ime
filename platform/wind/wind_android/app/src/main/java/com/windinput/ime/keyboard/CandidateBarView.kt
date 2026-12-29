@@ -36,8 +36,14 @@ class CandidateBarView(context: Context) : View(context) {
          */
         fun onCandidateSelected(index: Int, expectedText: String) = onCandidateSelected(index)
 
-        /** 长按某个候选：弹候选菜单（置顶 / 删除 …） */
+        /** 长按某个候选：弹候选菜单（固顶 / 隐藏 / 忘记习惯 …） */
         fun onCandidateLongPressed(index: Int) = Unit
+
+        /**
+         * 按文本稳定长按：附带按下瞬间手指下方锁定的候选文本，
+         * 防止后台 Stage-2 精排在长按触发前抵达导致菜单操作落到错误候选。
+         */
+        fun onCandidateLongPressed(index: Int, expectedText: String) = onCandidateLongPressed(index)
     }
 
     /**
@@ -47,12 +53,18 @@ class CandidateBarView(context: Context) : View(context) {
     private var longPressFired = false
     private val longPress = Runnable {
         val index = pressedIndex
+        val text = pressedText
         if (index >= 0 && !dragging) {
             longPressFired = true
             pressedIndex = -1
+            pressedText = null
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             invalidate()
-            listener?.onCandidateLongPressed(index)
+            if (text != null) {
+                listener?.onCandidateLongPressed(index, text)
+            } else {
+                listener?.onCandidateLongPressed(index)
+            }
         }
     }
 
@@ -508,7 +520,7 @@ class CandidateBarView(context: Context) : View(context) {
                     true
                 }
                 androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_LONG_CLICK -> {
-                    listener?.onCandidateLongPressed(id)
+                    listener?.onCandidateLongPressed(id, candidates[id])
                     true
                 }
                 else -> false

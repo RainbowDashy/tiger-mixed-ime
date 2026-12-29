@@ -343,6 +343,44 @@ interface ImeSession {
      */
     fun candidateMenuRun(index: Int, action: String): Boolean = false
 
+    /**
+     * 将候选 [surface] 固顶至 `(schemaId, code)` 的第 [pinSlot] 位（1..=20），并立即刷新当前候选。
+     * [schemaId] 为空时作用于当前活跃方案。
+     */
+    fun pinCandidate(
+        schemaId: String = "",
+        code: String,
+        surface: String,
+        pinSlot: Int = 1,
+    ): CandidateOverrideItem? = null
+
+    /** 取消 `(schemaId, code, surface)` 的固顶覆盖，并立即刷新当前候选。 */
+    fun unpinCandidate(
+        schemaId: String = "",
+        code: String,
+        surface: String,
+    ): Boolean = false
+
+    /**
+     * 隐藏候选 [surface]；[code] 为 null / 空 / `"*"` 时在 `mohu_zrm` 多字词下走全局屏蔽，
+     * 否则按单码隐藏，并立即刷新当前候选。
+     */
+    fun hideCandidate(
+        schemaId: String = "",
+        code: String? = null,
+        surface: String,
+    ): CandidateOverrideItem? = null
+
+    /** 取消 `(schemaId, code, surface)` 的隐藏/屏蔽覆盖，并立即刷新当前候选。 */
+    fun unhideCandidate(
+        schemaId: String = "",
+        code: String? = null,
+        surface: String,
+    ): Boolean = false
+
+    /** 查询当前生效的固顶/隐藏覆盖列表（[schemaId] 为 null 或空串时返回全部方案）。 */
+    fun listCandidateOverrides(schemaId: String? = null): List<CandidateOverrideItem> = emptyList()
+
     /** 复位会话状态（清空组合区与候选） */
     fun reset()
 
@@ -390,7 +428,8 @@ interface ImeSession {
 }
 
 /**
- * 候选菜单的一项。[action] ∈ move_top / move_up / move_down / delete / reset / toggle_common / copy，
+ * 候选菜单的一项。[action] ∈ pin_candidate / unpin_candidate / hide_candidate / hide_candidate_here /
+ * delete / copy（并兼容 move_top / pin_at:N / forget / reset），
  * 与核心约定的动作名，菜单显示用 [label]（核心给的文案，与电脑版右键菜单同一份）。
  */
 /** @param current 当前状态那项（如当前方案）：高亮显示、点了无动作 */
@@ -400,6 +439,17 @@ interface ImeSession {
  * [head] 与 [origLen] 回传给核心时原样带上。
  */
 data class LeadingReading(val label: String, val head: String, val origLen: Int, val selected: Boolean)
+
+enum class CandidateOverrideKind { PIN, HIDE }
+
+data class CandidateOverrideItem(
+    val scheme: String,
+    val code: String,
+    val surface: String,
+    val kind: CandidateOverrideKind,
+    val pinSlot: Int,
+    val updatedAt: Long,
+)
 
 data class CandidateMenuEntry(
     val label: String,

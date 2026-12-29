@@ -771,6 +771,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_forget_user_habit(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_hide_candidate(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_installed_schemas(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_is_fallback_engine(
@@ -782,6 +784,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_keypad_supported(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_leading_readings(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_list_candidate_overrides(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_mount_user_dir(
     ): Int
@@ -796,6 +800,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_phrases(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_phrases_restore_defaults(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_pin_candidate(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_press(
     ): Int
@@ -878,6 +884,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_tooltip_sections(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_trigger_amend(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_unhide_candidate(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_unpin_candidate(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_user_word_add(
     ): Int
@@ -978,6 +988,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_wind_android_fn_method_windcore_forget_user_habit(`ptr`: Long,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    external fun uniffi_wind_android_fn_method_windcore_hide_candidate(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`surface`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_installed_schemas(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_is_fallback_engine(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -989,6 +1001,8 @@ internal object UniffiLib {
     external fun uniffi_wind_android_fn_method_windcore_keypad_supported(`ptr`: Long,`schemaId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_wind_android_fn_method_windcore_leading_readings(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_list_candidate_overrides(`ptr`: Long,`schemaId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_mount_user_dir(`ptr`: Long,`userRoot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1004,6 +1018,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_phrases_restore_defaults(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    external fun uniffi_wind_android_fn_method_windcore_pin_candidate(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`surface`: RustBuffer.ByValue,`pinSlot`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_press(`ptr`: Long,`key`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_press_literal(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1086,6 +1102,10 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_trigger_amend(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_unhide_candidate(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`surface`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_wind_android_fn_method_windcore_unpin_candidate(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`surface`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_wind_android_fn_method_windcore_user_word_add(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_wind_android_fn_method_windcore_user_word_remove(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1313,6 +1333,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_windcore_forget_user_habit() and 0xFFFF) != 17551) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_hide_candidate() and 0xFFFF) != 10466) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_wind_android_checksum_method_windcore_installed_schemas() and 0xFFFF) != 15422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1329,6 +1352,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_leading_readings() and 0xFFFF) != 6707) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_list_candidate_overrides() and 0xFFFF) != 54216) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_mount_user_dir() and 0xFFFF) != 12587) {
@@ -1350,6 +1376,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_phrases_restore_defaults() and 0xFFFF) != 36671) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_pin_candidate() and 0xFFFF) != 58794) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_press() and 0xFFFF) != 54868) {
@@ -1473,6 +1502,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_trigger_amend() and 0xFFFF) != 40237) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_unhide_candidate() and 0xFFFF) != 26201) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_unpin_candidate() and 0xFFFF) != 42572) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_user_word_add() and 0xFFFF) != 8980) {
@@ -2487,6 +2522,12 @@ public interface WindCoreInterface {
     
     fun `forgetUserHabit`(`query`: kotlin.String): kotlin.ULong
     
+    /**
+     * Hide `surface` for `(schema_id, code)` (or globally for `mohu_zrm` multi-char phrases when
+     * `code` is `None`, `Some("")`, or `Some("*")`) and refresh active candidates.
+     */
+    fun `hideCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String?, `surface`: kotlin.String): CandidateOverrideInfo
+    
     fun `installedSchemas`(): List<InstalledSchemaInfo>
     
     fun `isFallbackEngine`(): kotlin.Boolean
@@ -2498,6 +2539,11 @@ public interface WindCoreInterface {
     fun `keypadSupported`(`schemaId`: kotlin.String): kotlin.Boolean
     
     fun `leadingReadings`(): List<LeadingReadingInfo>
+    
+    /**
+     * List active `Pin` / `Hide` overrides (empty or `None` `schema_id` lists all schemes).
+     */
+    fun `listCandidateOverrides`(`schemaId`: kotlin.String?): List<CandidateOverrideInfo>
     
     fun `mountUserDir`(`userRoot`: kotlin.String)
     
@@ -2512,6 +2558,12 @@ public interface WindCoreInterface {
     fun `phrases`(): List<PhraseInfo>
     
     fun `phrasesRestoreDefaults`(): kotlin.ULong
+    
+    /**
+     * Pin `surface` at 1-based `pin_slot` (`1..=20`) for `(schema_id, code)` and refresh active
+     * candidates via `host.snapshot`. Empty `schema_id` targets the active input scheme.
+     */
+    fun `pinCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String, `surface`: kotlin.String, `pinSlot`: kotlin.UByte): CandidateOverrideInfo
     
     fun `press`(`key`: PressKey, `source`: KeySource): KeyResult
     
@@ -2601,6 +2653,16 @@ public interface WindCoreInterface {
      * Mobile direct trigger for Smart Amend (equivalent to pressing `Tab` while composing).
      */
     fun `triggerAmend`(): KeyResult
+    
+    /**
+     * Remove an active `Hide` override for `(schema_id, code, surface)` and refresh active candidates.
+     */
+    fun `unhideCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String?, `surface`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Remove an active `Pin` override for `(schema_id, code, surface)` and refresh active candidates.
+     */
+    fun `unpinCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String, `surface`: kotlin.String): kotlin.Boolean
     
     fun `userWordAdd`(`schemaId`: kotlin.String, `code`: kotlin.String, `text`: kotlin.String)
     
@@ -3127,6 +3189,27 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
     
 
+    
+    /**
+     * Hide `surface` for `(schema_id, code)` (or globally for `mohu_zrm` multi-char phrases when
+     * `code` is `None`, `Some("")`, or `Some("*")`) and refresh active candidates.
+     */
+    @Throws(ConfigException::class)override fun `hideCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String?, `surface`: kotlin.String): CandidateOverrideInfo {
+            return FfiConverterTypeCandidateOverrideInfo.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ConfigException) { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_hide_candidate(
+        it,
+        
+        FfiConverterString.lower(`schemaId`),
+        FfiConverterOptionalString.lower(`code`),
+        FfiConverterString.lower(`surface`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `installedSchemas`(): List<InstalledSchemaInfo> {
             return FfiConverterSequenceTypeInstalledSchemaInfo.lift(
     callWithHandle {
@@ -3202,6 +3285,23 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     UniffiLib.uniffi_wind_android_fn_method_windcore_leading_readings(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * List active `Pin` / `Hide` overrides (empty or `None` `schema_id` lists all schemes).
+     */override fun `listCandidateOverrides`(`schemaId`: kotlin.String?): List<CandidateOverrideInfo> {
+            return FfiConverterSequenceTypeCandidateOverrideInfo.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_list_candidate_overrides(
+        it,
+        
+        FfiConverterOptionalString.lower(`schemaId`),_status)
 }
     }
     )
@@ -3302,6 +3402,28 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     UniffiLib.uniffi_wind_android_fn_method_windcore_phrases_restore_defaults(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Pin `surface` at 1-based `pin_slot` (`1..=20`) for `(schema_id, code)` and refresh active
+     * candidates via `host.snapshot`. Empty `schema_id` targets the active input scheme.
+     */
+    @Throws(ConfigException::class)override fun `pinCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String, `surface`: kotlin.String, `pinSlot`: kotlin.UByte): CandidateOverrideInfo {
+            return FfiConverterTypeCandidateOverrideInfo.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ConfigException) { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_pin_candidate(
+        it,
+        
+        FfiConverterString.lower(`schemaId`),
+        FfiConverterString.lower(`code`),
+        FfiConverterString.lower(`surface`),
+        FfiConverterUByte.lower(`pinSlot`),_status)
 }
     }
     )
@@ -3898,6 +4020,46 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     
 
     
+    /**
+     * Remove an active `Hide` override for `(schema_id, code, surface)` and refresh active candidates.
+     */
+    @Throws(ConfigException::class)override fun `unhideCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String?, `surface`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ConfigException) { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_unhide_candidate(
+        it,
+        
+        FfiConverterString.lower(`schemaId`),
+        FfiConverterOptionalString.lower(`code`),
+        FfiConverterString.lower(`surface`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Remove an active `Pin` override for `(schema_id, code, surface)` and refresh active candidates.
+     */
+    @Throws(ConfigException::class)override fun `unpinCandidate`(`schemaId`: kotlin.String, `code`: kotlin.String, `surface`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ConfigException) { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_unpin_candidate(
+        it,
+        
+        FfiConverterString.lower(`schemaId`),
+        FfiConverterString.lower(`code`),
+        FfiConverterString.lower(`surface`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(ConfigException::class)override fun `userWordAdd`(`schemaId`: kotlin.String, `code`: kotlin.String, `text`: kotlin.String)
         = 
     callWithHandle {
@@ -4108,6 +4270,79 @@ public object FfiConverterTypeCandidateMenuItemInfo: FfiConverterRustBuffer<Cand
             FfiConverterString.write(value.`label`, buf)
             FfiConverterString.write(value.`action`, buf)
             FfiConverterBoolean.write(value.`enabled`, buf)
+    }
+}
+
+
+
+/**
+ * Active candidate hard-control entry (`Pin-at-N` or scoped/global `Hide`).
+ */
+data class CandidateOverrideInfo (
+    /**
+     * Scheme id (`"tiger"` or `"mohu_zrm"`).
+     */
+    var `scheme`: kotlin.String
+    , 
+    /**
+     * Unprefixed lowercase ASCII code, or `"*"` for MohuZrm global multi-char hide.
+     */
+    var `code`: kotlin.String
+    , 
+    /**
+     * Canonical Simplified Chinese surface text.
+     */
+    var `surface`: kotlin.String
+    , 
+    var `kind`: CandidateOverrideKind
+    , 
+    /**
+     * 1-based target slot (`1..=20`) when `kind == Pin`, or `0` when `kind == Hide`.
+     */
+    var `pinSlot`: kotlin.UByte
+    , 
+    var `updatedAt`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCandidateOverrideInfo: FfiConverterRustBuffer<CandidateOverrideInfo> {
+    override fun read(buf: ByteBuffer): CandidateOverrideInfo {
+        return CandidateOverrideInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeCandidateOverrideKind.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: CandidateOverrideInfo) = (
+            FfiConverterString.allocationSize(value.`scheme`) +
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterString.allocationSize(value.`surface`) +
+            FfiConverterTypeCandidateOverrideKind.allocationSize(value.`kind`) +
+            FfiConverterUByte.allocationSize(value.`pinSlot`) +
+            FfiConverterULong.allocationSize(value.`updatedAt`)
+    )
+
+    override fun write(value: CandidateOverrideInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`scheme`, buf)
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterString.write(value.`surface`, buf)
+            FfiConverterTypeCandidateOverrideKind.write(value.`kind`, buf)
+            FfiConverterUByte.write(value.`pinSlot`, buf)
+            FfiConverterULong.write(value.`updatedAt`, buf)
     }
 }
 
@@ -5943,6 +6178,43 @@ public object FfiConverterTypeAmendPhase: FfiConverterRustBuffer<AmendPhase> {
 
 
 
+/**
+ * Explicit candidate hard-control kind (`Pin-at-N` or scoped/global `Hide`).
+ */
+
+enum class CandidateOverrideKind {
+    
+    PIN,
+    HIDE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCandidateOverrideKind: FfiConverterRustBuffer<CandidateOverrideKind> {
+    override fun read(buf: ByteBuffer) = try {
+        CandidateOverrideKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: CandidateOverrideKind) = 4UL
+
+    override fun write(value: CandidateOverrideKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 
 sealed class ConfigException: kotlin.Exception() {
@@ -6831,6 +7103,34 @@ public object FfiConverterSequenceTypeCandidateMenuItemInfo: FfiConverterRustBuf
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeCandidateMenuItemInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeCandidateOverrideInfo: FfiConverterRustBuffer<List<CandidateOverrideInfo>> {
+    override fun read(buf: ByteBuffer): List<CandidateOverrideInfo> {
+        val len = buf.getInt()
+        return List<CandidateOverrideInfo>(len) {
+            FfiConverterTypeCandidateOverrideInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<CandidateOverrideInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeCandidateOverrideInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<CandidateOverrideInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeCandidateOverrideInfo.write(it, buf)
         }
     }
 }

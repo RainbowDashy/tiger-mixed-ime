@@ -172,6 +172,21 @@ class RustSession(
                 s2tEnabled = status.s2tEnabled,
                 s2tShown = status.s2tShown,
             )
+
+        private fun toCandidateOverrideItem(
+            info: uniffi.wind_android.CandidateOverrideInfo,
+        ): CandidateOverrideItem =
+            CandidateOverrideItem(
+                scheme = info.scheme,
+                code = info.code,
+                surface = info.surface,
+                kind = when (info.kind) {
+                    uniffi.wind_android.CandidateOverrideKind.PIN -> CandidateOverrideKind.PIN
+                    uniffi.wind_android.CandidateOverrideKind.HIDE -> CandidateOverrideKind.HIDE
+                },
+                pinSlot = info.pinSlot.toInt(),
+                updatedAt = info.updatedAt.toLong(),
+            )
     }
 
     override var listener: ((UiEvent) -> Unit)? = null
@@ -535,6 +550,62 @@ class RustSession(
 
     override fun candidateMenuRun(index: Int, action: String): Boolean =
         index >= 0 && guard.run("candidateMenuRun", false) { core.candidateMenuRun(index.toUInt(), action) }
+
+    override fun pinCandidate(
+        schemaId: String,
+        code: String,
+        surface: String,
+        pinSlot: Int,
+    ): CandidateOverrideItem? {
+        if (pinSlot !in 1..20) return null
+        return guard.run("pinCandidate", null) {
+            try {
+                toCandidateOverrideItem(core.pinCandidate(schemaId, code, surface, pinSlot.toUByte()))
+            } catch (e: uniffi.wind_android.ConfigException) {
+                Log.w(TAG, "pinCandidate rejected: ${e.message}")
+                null
+            }
+        }
+    }
+
+    override fun unpinCandidate(schemaId: String, code: String, surface: String): Boolean =
+        guard.run("unpinCandidate", false) {
+            try {
+                core.unpinCandidate(schemaId, code, surface)
+            } catch (e: uniffi.wind_android.ConfigException) {
+                Log.w(TAG, "unpinCandidate rejected: ${e.message}")
+                false
+            }
+        }
+
+    override fun hideCandidate(
+        schemaId: String,
+        code: String?,
+        surface: String,
+    ): CandidateOverrideItem? =
+        guard.run("hideCandidate", null) {
+            try {
+                toCandidateOverrideItem(core.hideCandidate(schemaId, code, surface))
+            } catch (e: uniffi.wind_android.ConfigException) {
+                Log.w(TAG, "hideCandidate rejected: ${e.message}")
+                null
+            }
+        }
+
+    override fun unhideCandidate(schemaId: String, code: String?, surface: String): Boolean =
+        guard.run("unhideCandidate", false) {
+            try {
+                core.unhideCandidate(schemaId, code, surface)
+            } catch (e: uniffi.wind_android.ConfigException) {
+                Log.w(TAG, "unhideCandidate rejected: ${e.message}")
+                false
+            }
+        }
+
+    override fun listCandidateOverrides(schemaId: String?): List<CandidateOverrideItem> =
+        guard.run("listCandidateOverrides", emptyList()) {
+            core.listCandidateOverrides(schemaId).map(::toCandidateOverrideItem)
+        }
 
     override var candidateComments: Boolean = false
 

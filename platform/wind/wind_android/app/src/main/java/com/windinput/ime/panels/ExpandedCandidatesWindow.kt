@@ -55,6 +55,10 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         /** 长按某个候选：弹候选菜单（与候选栏长按同一个菜单） */
         fun onExpandedCandidateLongPressed(index: Int) = Unit
 
+        /** 按文本稳定长按：携带长按瞬间该格显示的候选文本，防异步重排误操作 */
+        fun onExpandedCandidateLongPressed(index: Int, expectedText: String) =
+            onExpandedCandidateLongPressed(index)
+
         /** 滚到接近底部、且核心那边还有更多：请求续取一段 */
         fun onNeedMoreCandidates()
 
@@ -78,7 +82,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     private var oneHandMode: String = OneHandStrip.OFF
     private val adapter = CandidateAdapter(
         onClick = { idx, text -> listener.onExpandedCandidateSelected(idx, text) },
-        onLongClick = { listener.onExpandedCandidateLongPressed(it) },
+        onLongClick = { idx, text -> listener.onExpandedCandidateLongPressed(idx, text) },
     )
 
     /** 已请求续取、尚未到货：挡住重复请求 */
@@ -309,7 +313,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
 
     private class CandidateAdapter(
         private val onClick: (Int, String) -> Unit,
-        private val onLongClick: (Int) -> Unit,
+        private val onLongClick: (Int, String) -> Unit,
     ) : RecyclerView.Adapter<CandidateAdapter.Holder>() {
 
         private var items: List<String> = emptyList()
@@ -510,7 +514,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
             }
             tv.setOnLongClickListener {
                 val pos = holder.bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: position
-                onLongClick(pos)
+                onLongClick(pos, itemText)
                 true
             }
         }

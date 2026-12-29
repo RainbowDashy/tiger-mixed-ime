@@ -209,12 +209,21 @@ sequenceDiagram
 
 ---
 
-## 6. 未来 Wave 3 菜单与词库扩展钩子（只读对齐）
+## 6. 候选栏右键 `Pin/Hide` 硬控菜单与词库扩展
 
-桌面外壳已预留以下结构钩子，供后续 Wave 3 用户学习管理面板与右键细粒度操作直接复用（Wave 4A 仅保持既有「复制 / 忘记习惯」行为，不调用未合并的 Wave 3 核心 API）：
-- `wind_ui_types::menu::CandidateOp::{MoveTop, PinAt, Delete, HideHere, Reset}` 与稳定 `to_menu_id` / `from_menu_id` 双向映射已就绪；
-- `TigerCoordinator::open_candidate_context_menu`、`handle_ui_event(UiEvent::MenuAction / CandidateOp)` 为右键候选操作统一入口；
-- 主菜单「输入方案 / 扩展词库包 / 显示编码栏 / 候选窗主题」已完整打通三端自绘菜单与 macOS IMK 系统菜单。
+Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）已通过 `AsyncEngineHost` 完整接入桌面三端自绘右键菜单与快捷键派发（`TigerCoordinator::open_candidate_context_menu`、`UiEvent::MenuAction(MenuKind::Op(_))`、`UiEvent::CandidateOp`）：
+
+| `CandidateOp` | 菜单文案 | `AsyncEngineHost` 映射与行为 |
+| :--- | :--- | :--- |
+| `MoveTop` | `置顶到第 1 位` | `pin_candidate_at(scheme, bare_code, surface, 1)`（仅对正常 `DualTrack` 完整候选提供，当前已置顶时带勾选态） |
+| `PinAt(n)` | `固定到第 N 位` → `第 1..page_size 位` | `pin_candidate_at(scheme, bare_code, surface, n)`（校验 `1..=20`，命中当前位次时带勾选态） |
+| `Reset` | 已固顶时显示 `取消固顶（第 N 位）`；未固顶时显示 `忘记「词」习惯` | 优先调用 `unpin_candidate(scheme, bare_code, surface)`；若未固顶则调用 `forget_user_habit_for_scheme` 清理简体规范与原字面习惯 |
+| `Delete` | `MohuZrm` 多字词：`屏蔽「词」（全局）`；`Tiger` / `MohuZrm` 单字：`隐藏「词」`；无有效编码时：`忘记「词」习惯` | `MohuZrm` 多字词走全局屏蔽 `hide_candidate(MohuZrm, None, surface)`（通配 `*`）；`Tiger` 与 `MohuZrm` 单字走单码隐藏 `hide_candidate(scheme, Some(bare_code), surface)`；两者均同步调用 `forget_user_habit_for_scheme` 清理旧习惯。唯一候选时在右键菜单内禁用以防误藏空列表 |
+| `HideHere` | `仅在此编码下隐藏`（仅 `MohuZrm` 多字词且存在有效 `bare_code`） | 仅调用单码 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽、不清理其他编码习惯 |
+
+- **编码提取与状态安全**：打开右键菜单时在 `CoordState` 捕获完整 `CandidateMenuTarget`（防止后台 Stage-2 重排移位误操作），从当前 `SessionSnapshot` + `CandidateView` 提取无前缀小写 ASCII `bare_code`（`1..=24` 字符，且经过 `filter::traditional_to_simplified` 规范比对简繁一致）；处于隔空补码态（`AmendPhase != Normal`）时仅保留「复制」，对空码/非 `DualTrack`/超长码优雅兜底、零 panic。
+- **所见即所得即时刷新**：所有 `Pin` / `Unpin` / `Hide` / `Reset` 变更成功后立即调用 `host.snapshot(session_id)`（置顶到靠前页时同步翻回目标页），重置 `selected = 0`、`hover = -1` 并推送最新 `UiCommand::UpdateCandidates` 与操作提示 Toast。
+- 主菜单「输入方案 / 扩展词库包 / 显示编码栏 / 候选窗主题」保持三端自绘菜单与 macOS IMK 系统菜单一致。
 
 ---
 

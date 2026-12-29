@@ -231,6 +231,30 @@ class DeferredSession(
     override fun candidateMenuRun(index: Int, action: String): Boolean =
         if (busy) false else delegate?.candidateMenuRun(index, action) ?: false
 
+    override fun pinCandidate(
+        schemaId: String,
+        code: String,
+        surface: String,
+        pinSlot: Int,
+    ): CandidateOverrideItem? =
+        if (busy) null else delegate?.pinCandidate(schemaId, code, surface, pinSlot)
+
+    override fun unpinCandidate(schemaId: String, code: String, surface: String): Boolean =
+        if (busy) false else delegate?.unpinCandidate(schemaId, code, surface) ?: false
+
+    override fun hideCandidate(
+        schemaId: String,
+        code: String?,
+        surface: String,
+    ): CandidateOverrideItem? =
+        if (busy) null else delegate?.hideCandidate(schemaId, code, surface)
+
+    override fun unhideCandidate(schemaId: String, code: String?, surface: String): Boolean =
+        if (busy) false else delegate?.unhideCandidate(schemaId, code, surface) ?: false
+
+    override fun listCandidateOverrides(schemaId: String?): List<CandidateOverrideItem> =
+        if (busy) emptyList() else delegate?.listCandidateOverrides(schemaId).orEmpty()
+
     override fun reset() = call("reset") { it.reset() }
 
     override fun schemas(): List<SchemaEntry> {

@@ -1,7 +1,7 @@
 # Android 原生外壳接入规范（`wind-android` + `wind_android`）
 
 > [!IMPORTANT]
-> 本规范定义 `tiger-mixed-ime` 安卓端原生外壳（`platform/wind/crates/wind-android/` UniFFI 桥接层 + `platform/wind/wind_android/` Kotlin 视图与服务层）对 **Wave 2 智能隔空补码（Smart Amend）**、**候选栏 Diff 高亮**、**外接物理键盘透传**与 **Stage-2 异步精排防竞态协议** 的完整交互与工程契约，并为后续合流的 **Wave 3 `Pin/Hide`** 预留候选长按菜单扩展位。
+> 本规范定义 `tiger-mixed-ime` 安卓端原生外壳（`platform/wind/crates/wind-android/` UniFFI 桥接层 + `platform/wind/wind_android/` Kotlin 视图与服务层）对 **Wave 2 智能隔空补码（Smart Amend）**、**候选栏 Diff 高亮**、**外接物理键盘透传**、**Stage-2 异步精排防竞态协议**与 **Wave 3 `Pin/Hide` 候选长按硬控菜单** 的完整交互与工程契约。
 >
 > 相关核心规范：
 > - 智能隔空补码算法、FSM 与学习闭环：[docs/AMEND.md](AMEND.md)
@@ -92,6 +92,8 @@
   - `PreeditSegmentInfo { display, surface, suspect_level, focus_kind, span_index: Option<u32> }`
   - `AmendUiInfo { phase, aux_keys, focus_span_index: Option<u32>, pinned_count, warning, digit_pins_only, can_amend }`
   - `TextDiffRange { char_start: u32, char_end: u32 }`
+  - `CandidateOverrideKind { Pin, Hide }`
+  - `CandidateOverrideInfo { scheme, code, surface, kind, pin_slot, updated_at }`
 - **扩展既有类型**：
   - `PressKey` 新增 `Tab`、`Left`、`Right`、`Escape`。
   - `CandidateUpdate` 新增 `revision: u64`、`refined_needs_ack: bool`、`neural_pending: bool`、`preedit_segments: Vec<PreeditSegmentInfo>`、`amend_ui: AmendUiInfo`。
@@ -104,6 +106,11 @@
   - `clear_composition(&self) -> KeyResult`
   - `ack_refined(&self, revision: u64) -> bool`
   - `select_candidate_matching(&self, index: u32, expected_text: String, expected_revision: u64, auto_space: bool) -> KeyResult`
+  - `pin_candidate(&self, schema_id: String, code: String, surface: String, pin_slot: u8) -> Result<CandidateOverrideInfo, ConfigError>`
+  - `unpin_candidate(&self, schema_id: String, code: String, surface: String) -> Result<bool, ConfigError>`
+  - `hide_candidate(&self, schema_id: String, code: Option<String>, surface: String) -> Result<CandidateOverrideInfo, ConfigError>`
+  - `unhide_candidate(&self, schema_id: String, code: Option<String>, surface: String) -> Result<bool, ConfigError>`
+  - `list_candidate_overrides(&self, schema_id: Option<String>) -> Vec<CandidateOverrideInfo>`
 
 ### 3.2 `focus_amend_span(span_index)` 零核心侵入映射规程
 
@@ -161,23 +168,25 @@ sequenceDiagram
 
 ---
 
-## 4. 为 Wave 3 `Pin/Hide` 预留的候选长按菜单扩展位
+## 4. Wave 3 `Pin/Hide` 候选长按硬控菜单（已落地）
 
-> [!NOTE]
-> 本轮（Wave 4B）不调用尚未合流的 Wave 3 核心 API，以下仅定义兼容扩展位与前后端动作协议约定，待 Wave 3 合流后可在 `wind-android::engine::candidate_menu` / `candidate_menu_run` 内无痛接入，**零 UniFFI ABI 变更、零 Kotlin UI 重写**。
+Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）已通过 `wind-android` UniFFI 与既有候选长按动态菜单通道完整接入，变更后立即经 `host.snapshot(session_id)` 重算并推送最新 `CandidateUpdate` 刷新 `CandidateBarView` 与 `ExpandedCandidatesWindow`：
 
-现有 Android 候选长按链路已完整支持核心驱动的动态菜单协议：
-- `WindCore::candidate_menu(index: u32) -> Vec<CandidateMenuItemInfo>`（`label`, `action`, `enabled`）
-- `WindCore::candidate_menu_run(index: u32, action: String) -> bool`
-- Kotlin 侧 `WindInputImeService.showCandidateMenu` / `showCandidateActions` + `CandidateMenuPopup` 完全按核心返回的 `action` 列表动态渲染并回传，不硬编码菜单条目。
+- **动态长按菜单通道**：
+  - `WindCore::candidate_menu(index: u32) -> Vec<CandidateMenuItemInfo>`（`label`, `action`, `enabled`）
+  - `WindCore::candidate_menu_run(index: u32, action: String) -> bool`
+  - `CandidateBarView.Listener.onCandidateLongPressed(index, expectedText)` 与 `ExpandedCandidatesWindow.Listener.onExpandedCandidateLongPressed(index, expectedText)` 均携带按下瞬间的候选文本，在 `WindInputImeService.showCandidateMenu` 按文本重定位下标后再拉取菜单，防止后台 Stage-2 重排导致对错误候选执行 `Pin/Hide`。
+- **直连管理 UniFFI / Kotlin 会话 API**：`WindCore`、`ImeSession`、`RustSession` 与 `DeferredSession` 同步导出 `pinCandidate` / `unpinCandidate` / `hideCandidate` / `unhideCandidate` / `listCandidateOverrides`，供长按菜单及后续设置页词库管理直接调用。
 
-**Wave 3 预留扩展动作名（Reserved Action IDs）**：
+**候选长按菜单动作映射表**：
 
-| `action` 字符串 | 显示文案（建议） | 适用候选范围 | Wave 3 接入行为 |
+| `action` 字符串 | 显示文案 | 适用候选范围 | 核心行为与刷新 |
 | :--- | :--- | :--- | :--- |
-| `"pin_candidate"` | `固顶此词` / `取消固顶` | 常规中文/混排候选（非补码单字替换态） | 对接 Wave 3 `Pin` 持久化接口，按当前 `InputScheme`（`Tiger` / `MohuZrm`）隔离写入并刷新快照；与现有 `"move_top"`（自定义短语置顶）平滑过渡或合并 |
-| `"hide_candidate"` | `隐藏此词` | 非唯一候选（避免把唯一合法候选藏成空候选） | 对接 Wave 3 `Hide` 屏蔽表接口，按方案隔离隐藏干扰重码词，并在 Toast 中提供「已隐藏（可在词库管理恢复）」提示 |
-| `"unhide_manage"`（设置页词库管理） | `已隐藏词管理` | 设置页 `DictSection` | 后续在词库管理页列出并一键恢复被隐藏/固顶词条 |
+| `"pin_candidate"`（兼容 `"move_top"` / `"pin_at:N"`） | `固顶此词`（已固顶非 `#1` 时显 `固顶首选`） | 正常 `DualTrack` 完整候选（`1..=24` 小写 ASCII `bare_code`） | 调用 `host.pin_candidate_at(scheme, bare_code, surface, 1)`（或 `pin_at:N` 指定 `1..=20` 位），简繁统一规范化入库后立即 `host.snapshot(sid)` 刷新候选条 |
+| `"unpin_candidate"` | `取消固顶` | 当前 `(scheme, bare_code, canon_surface)` 已有 `Pin` 覆盖 | 调用 `host.unpin_candidate(scheme, bare_code, surface)` 写墓碑并立即 `host.snapshot(sid)` 恢复默认排序 |
+| `"hide_candidate"` | `MohuZrm` 多字词：`屏蔽此词`；`Tiger` / 单字：`隐藏此词` | 非唯一候选（`total > 1`，唯一候选置灰禁用以防空列表） | `MohuZrm` 多字词走全局屏蔽 `hide_candidate(MohuZrm, None, surface)`（`*`），`Tiger` / 单字走单码隐藏 `hide_candidate(scheme, Some(bare_code), surface)`，同步清理旧习惯并立即 `host.snapshot(sid)` 刷新 |
+| `"hide_candidate_here"` | `此码隐藏` | `MohuZrm` 多字词且具合法 `bare_code`（`total > 1`） | 仅写入单码隐藏 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽 |
+| `"delete"`（兼容 `"forget"` / `"reset"`） | `忘记习惯` | 常规中文/混排候选 | 清理当前方案下该候选（简体规范与原字面）及正增益单字习惯并 `host.snapshot(sid)` 刷新，不写入永久隐藏 |
+| `"copy"` | `复制` | 全部候选（含补码态） | Kotlin 侧写入系统剪贴板 |
 
-- **补码态菜单约束**：当 `amend_ui.phase != AmendPhase::Normal` 时，长按候选栏单字/补码预览项仅展示编码提示与「复制」，避免在未定型的补码临时池中误触 `Pin/Hide` 或习惯遗忘。
-- **扩展稳定性**：因为 `CandidateMenuItemInfo.action` 为开放 `String` 字段，Wave 3 合流后只需在 `wind-android/src/engine.rs` 的 `candidate_menu` / `candidate_menu_run` 分支中挂载新的 `tiger-core` API，无需修改 `types.rs` 或重新生成 UniFFI 绑定。
+- **补码态菜单约束**：当 `amend_ui.phase != AmendPhase::Normal` 时，长按候选栏仅展示编码提示与 `复制`，并在 `candidate_menu_run` 内显式拦截 `Pin/Hide` 防误操作。

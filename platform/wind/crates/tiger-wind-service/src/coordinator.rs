@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 use tiger_core::AsyncEngineHost;
 use tiger_types::{
-    AmendPhase, InputMode, InputScheme, KeyAction as TigerKeyAction, PreeditFocusKind,
-    SessionSnapshot,
+    AmendPhase, CandidateOverrideKind, CandidateView, InputMode, InputScheme,
+    KeyAction as TigerKeyAction, PreeditFocusKind, SessionSnapshot, SpanKind,
 };
 use tracing::{debug, info, warn};
 use wind_bridge::handler::{
@@ -47,7 +47,8 @@ use wind_ui_types::candidate::{
 };
 use wind_ui_types::command::RefinedAckToken;
 use wind_ui_types::menu::{
-    CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent, ToolbarAction,
+    CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent, PIN_AT_MAX,
+    ToolbarAction,
 };
 use wind_ui_types::styled::StyledText;
 use wind_ui_types::toast::{ToastKind, ToastPosition};
@@ -204,6 +205,94 @@ struct PreAckStage1 {
     total_pages: usize,
 }
 
+/// Captured candidate target when opening the candidate context menu or invoking a `CandidateOp`,
+/// so asynchronous Stage-2 reordering cannot shift the target to a different candidate.
+#[derive(Debug, Clone)]
+struct CandidateMenuTarget {
+    raw_text: String,
+    surface: String,
+    canon_surface: String,
+    bare_code: Option<String>,
+    is_full_dual: bool,
+    mode: InputMode,
+    in_amend: bool,
+    has_multiple_candidates: bool,
+}
+
+impl CandidateMenuTarget {
+    fn from_snapshot(snap: &SessionSnapshot, cand: &CandidateView) -> Self {
+        let in_amend = snap
+            .amend_ui
+            .as_ref()
+            .is_some_and(|a| a.phase != AmendPhase::Normal);
+        let raw_text = cand.text.clone();
+        let surface = raw_text.trim().to_string();
+        let canon_surface = tiger_core::filter::traditional_to_simplified(&surface);
+        let surface_ok = !canon_surface.is_empty() && canon_surface.chars().count() <= 64;
+        let (bare_code, is_full_dual) = if !in_amend && snap.mode == InputMode::DualTrack && surface_ok {
+            if cand.consumed_keys == snap.active_key_count && snap.active_key_count > 0 {
+                let raw = snap.raw_display.trim();
+                if (1..=24).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_lowercase()) {
+                    (Some(raw.to_string()), true)
+                } else {
+                    (None, false)
+                }
+            } else if cand.consumed_keys > 0
+                && cand.consumed_keys < snap.active_key_count
+                && !cand.spans.is_empty()
+                && !cand.spans.iter().any(|sp| {
+                    matches!(
+                        sp.kind,
+                        SpanKind::PinyinLookup
+                            | SpanKind::QuickSymbol
+                            | SpanKind::EngVerbatim
+                            | SpanKind::EngCap
+                            | SpanKind::IncompleteTail
+                    )
+                })
+            {
+                let joined: String = cand
+                    .spans
+                    .iter()
+                    .map(|sp| sp.raw_code.trim())
+                    .collect();
+                if joined.len() == cand.consumed_keys
+                    && (1..=24).contains(&joined.len())
+                    && joined.bytes().all(|b| b.is_ascii_lowercase())
+                {
+                    (Some(joined), false)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        let has_multiple_candidates = snap.total_pages > 1 || snap.candidates.len() > 1;
+        Self {
+            raw_text,
+            surface,
+            canon_surface,
+            bare_code,
+            is_full_dual,
+            mode: snap.mode,
+            in_amend,
+            has_multiple_candidates,
+        }
+    }
+
+    fn is_mohu_multichar(&self, scheme: InputScheme) -> bool {
+        scheme == InputScheme::MohuZrm
+            && !self.in_amend
+            && self.mode == InputMode::DualTrack
+            && !self.canon_surface.is_empty()
+            && self.canon_surface.chars().count() >= 2
+            && self.canon_surface.chars().count() <= 64
+    }
+}
+
 struct CoordState {
     chinese_mode: bool,
     input_blocked: bool,
@@ -235,7 +324,7 @@ struct CoordState {
     shift_down_pending: bool,
     shift_interrupted: bool,
     menu_open: bool,
-    menu_candidate_target: Option<usize>,
+    menu_candidate_target: Option<CandidateMenuTarget>,
 }
 
 impl CoordState {
@@ -720,34 +809,32 @@ impl TigerCoordinator {
                 self.open_main_context_menu(anchor);
             }
             UiEvent::CandidateOp { op, page_local } => {
-                if matches!(op, CandidateOp::Delete) {
-                    self.forget_candidate_at(page_local);
+                let target = {
+                    let st = self.lock_state();
+                    Self::resolve_candidate_target(&st, page_local)
+                };
+                if let Some(target) = target {
+                    self.apply_candidate_op(op, target);
                 }
             }
             UiEvent::MenuAction(kind) => {
-                let (target, cand_text) = {
+                let target = {
                     let mut st = self.lock_state();
                     st.menu_open = false;
-                    let idx = st.menu_candidate_target.take();
-                    let text = idx.and_then(|i| {
-                        st.last_snapshot
-                            .as_ref()
-                            .and_then(|s| s.candidates.get(i))
-                            .map(|c| c.text.clone())
-                    });
-                    (idx, text)
+                    st.menu_candidate_target.take()
                 };
                 self.ui_tx.send(UiCommand::HideMenu);
                 match kind {
                     MenuKind::Copy => {
-                        if let Some(text) = cand_text {
-                            self.ui_tx.send(UiCommand::CopyToClipboard(text.clone()));
-                            self.show_toast(&format!("已复制「{text}」"), ToastKind::Info);
+                        if let Some(target) = target {
+                            self.ui_tx
+                                .send(UiCommand::CopyToClipboard(target.raw_text.clone()));
+                            self.show_toast(&format!("已复制「{}」", target.raw_text), ToastKind::Info);
                         }
                     }
-                    MenuKind::Op(CandidateOp::Delete) => {
-                        if let Some(idx) = target {
-                            self.forget_candidate_at(idx);
+                    MenuKind::Op(op) => {
+                        if let Some(target) = target {
+                            self.apply_candidate_op(op, target);
                         }
                     }
                     MenuKind::Command(cmd) => match cmd {
@@ -1352,16 +1439,34 @@ impl TigerCoordinator {
     }
 
     fn refresh_active_candidates(&self) {
-        let sid = {
+        self.refresh_active_candidates_after_override(None, false);
+    }
+
+    fn refresh_active_candidates_after_override(
+        &self,
+        reset_to_slot: Option<u8>,
+        reset_selection: bool,
+    ) {
+        let (sid, secure) = {
             let st = self.lock_state();
             if !Self::has_preedit(&st.last_snapshot) {
                 return;
             }
-            st.active_session_id
+            (st.active_session_id, st.input_blocked)
         };
-        let Some(snap) = self.host.snapshot(sid) else {
+        let Some(mut snap) = self.host.snapshot(sid) else {
             return;
         };
+        if let Some(slot) = reset_to_slot {
+            let target_page = (usize::from(slot).saturating_sub(1)) / snap.config.page_size.max(1);
+            while snap.page_index > target_page {
+                if let Some(prev) = self.host.process_key(sid, TigerKeyAction::PagePrev, secure) {
+                    snap = prev;
+                } else {
+                    break;
+                }
+            }
+        }
         let mut st = self.lock_state();
         if st.ime_active && st.active_session_id == sid && st.should_apply_snapshot(&snap) {
             let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
@@ -1369,8 +1474,11 @@ impl TigerCoordinator {
             let new_preedit = new_has_preedit.then(|| Self::format_preedit(&snap));
             st.last_revision = snap.revision;
             st.clear_pending_refined();
-            if st.selected >= snap.candidates.len() {
+            if reset_selection || st.selected >= snap.candidates.len() {
                 st.selected = 0;
+            }
+            if reset_selection {
+                st.hover = -1;
             }
             st.last_snapshot = if new_has_preedit { Some(snap) } else { None };
             if !new_has_preedit {
@@ -1387,27 +1495,182 @@ impl TigerCoordinator {
         }
     }
 
-    fn forget_candidate_at(&self, page_local: usize) {
-        let text = {
-            let st = self.lock_state();
-            st.last_snapshot
-                .as_ref()
-                .and_then(|s| s.candidates.get(page_local))
-                .map(|c| c.text.clone())
+    fn resolve_candidate_target(st: &CoordState, page_local: usize) -> Option<CandidateMenuTarget> {
+        let snap = st.last_snapshot.as_ref()?;
+        let cand = if let Some(s1) = st.pre_ack_stage1.as_ref() {
+            s1.candidates
+                .get(page_local)
+                .and_then(|txt| snap.candidates.iter().find(|c| c.text == *txt))
+                .or_else(|| snap.candidates.get(page_local))
+        } else {
+            snap.candidates.get(page_local)
+        }?;
+        Some(CandidateMenuTarget::from_snapshot(snap, cand))
+    }
+
+    fn forget_habits_for_target(
+        &self,
+        target: &CandidateMenuTarget,
+        scheme: InputScheme,
+    ) -> Result<usize, String> {
+        let mut total = 0usize;
+        if !target.canon_surface.is_empty() {
+            total += self
+                .host
+                .engine()
+                .forget_user_habit_for_scheme(&target.canon_surface, Some(scheme))?;
+        }
+        if !target.surface.is_empty() && target.surface != target.canon_surface {
+            total += self
+                .host
+                .engine()
+                .forget_user_habit_for_scheme(&target.surface, Some(scheme))?;
+        }
+        Ok(total)
+    }
+
+    fn pin_candidate_target(&self, target: &CandidateMenuTarget, slot: u8) {
+        if !(1..=PIN_AT_MAX).contains(&slot) {
+            self.show_toast(&format!("固顶位次无效：{slot}"), ToastKind::Error);
+            return;
+        }
+        if target.in_amend || !target.is_full_dual {
+            self.show_toast("当前候选不支持固顶", ToastKind::Info);
+            return;
+        }
+        let Some(code) = target.bare_code.as_deref() else {
+            self.show_toast("当前候选不支持固顶", ToastKind::Info);
+            return;
         };
-        let Some(query) = text else { return };
         let scheme = self.active_scheme();
-        match self.host.engine().forget_user_habit_for_scheme(&query, Some(scheme)) {
-            Ok(deleted) => {
-                self.refresh_active_candidates();
-                self.show_toast(
-                    &format!("已遗忘「{query}」习惯 ({deleted} 条)"),
-                    ToastKind::Info,
-                );
+        match self.host.pin_candidate_at(scheme, code, &target.surface, slot) {
+            Ok(_) => {
+                self.refresh_active_candidates_after_override(Some(slot), true);
+                let msg = if slot == 1 {
+                    format!("已置顶「{}」到第 1 位", target.raw_text)
+                } else {
+                    format!("已固顶「{}」到第 {slot} 位", target.raw_text)
+                };
+                self.show_toast(&msg, ToastKind::Info);
             }
             Err(e) => {
-                warn!("forget_user_habit failed: {e}");
+                warn!("pin_candidate_at failed: {e}");
+                self.show_toast(&format!("固顶失败：{e}"), ToastKind::Error);
             }
+        }
+    }
+
+    fn apply_candidate_op(&self, op: CandidateOp, target: CandidateMenuTarget) {
+        let scheme = self.active_scheme();
+        match op {
+            CandidateOp::MoveTop => self.pin_candidate_target(&target, 1),
+            CandidateOp::PinAt(slot) => self.pin_candidate_target(&target, slot),
+            CandidateOp::Reset => {
+                if !target.in_amend
+                    && target.is_full_dual
+                    && let Some(code) = target.bare_code.as_deref()
+                {
+                    match self.host.unpin_candidate(scheme, code, &target.surface) {
+                        Ok(true) => {
+                            self.refresh_active_candidates_after_override(None, true);
+                            self.show_toast(
+                                &format!("已取消固顶「{}」", target.raw_text),
+                                ToastKind::Info,
+                            );
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!("unpin_candidate failed: {e}");
+                            self.show_toast(&format!("取消固顶失败：{e}"), ToastKind::Error);
+                            return;
+                        }
+                    }
+                }
+                match self.forget_habits_for_target(&target, scheme) {
+                    Ok(deleted) => {
+                        self.refresh_active_candidates_after_override(None, true);
+                        let msg = if deleted > 0 {
+                            format!("已遗忘「{}」习惯 ({deleted} 条)", target.raw_text)
+                        } else {
+                            format!("「{}」暂无个人学习记录", target.raw_text)
+                        };
+                        self.show_toast(&msg, ToastKind::Info);
+                    }
+                    Err(e) => {
+                        warn!("forget_user_habit failed: {e}");
+                        self.show_toast(&format!("重置失败：{e}"), ToastKind::Error);
+                    }
+                }
+            }
+            CandidateOp::Delete => {
+                if target.in_amend {
+                    self.show_toast("补码态不支持隐藏候选", ToastKind::Info);
+                    return;
+                }
+                let hide_code: Option<Option<&str>> = if target.is_mohu_multichar(scheme) {
+                    Some(None)
+                } else if let Some(code) = target.bare_code.as_deref() {
+                    Some(Some(code))
+                } else {
+                    None
+                };
+                if let Some(code_opt) = hide_code {
+                    match self.host.hide_candidate(scheme, code_opt, &target.surface) {
+                        Ok(_) => {
+                            let _ = self.forget_habits_for_target(&target, scheme);
+                            self.refresh_active_candidates_after_override(None, true);
+                            let msg = if code_opt.is_none() {
+                                format!("已全局屏蔽「{}」", target.raw_text)
+                            } else {
+                                format!("已隐藏「{}」", target.raw_text)
+                            };
+                            self.show_toast(&msg, ToastKind::Info);
+                        }
+                        Err(e) => {
+                            warn!("hide_candidate failed: {e}");
+                            self.show_toast(&format!("隐藏失败：{e}"), ToastKind::Error);
+                        }
+                    }
+                } else {
+                    match self.forget_habits_for_target(&target, scheme) {
+                        Ok(deleted) => {
+                            self.refresh_active_candidates_after_override(None, true);
+                            self.show_toast(
+                                &format!("已遗忘「{}」习惯 ({deleted} 条)", target.raw_text),
+                                ToastKind::Info,
+                            );
+                        }
+                        Err(e) => {
+                            warn!("forget_user_habit failed: {e}");
+                        }
+                    }
+                }
+            }
+            CandidateOp::HideHere => {
+                if target.in_amend {
+                    self.show_toast("补码态不支持隐藏候选", ToastKind::Info);
+                    return;
+                }
+                let Some(code) = target.bare_code.as_deref() else {
+                    self.show_toast("当前候选不支持按编码隐藏", ToastKind::Info);
+                    return;
+                };
+                match self.host.hide_candidate(scheme, Some(code), &target.surface) {
+                    Ok(_) => {
+                        self.refresh_active_candidates_after_override(None, true);
+                        self.show_toast(
+                            &format!("已在此编码下隐藏「{}」", target.raw_text),
+                            ToastKind::Info,
+                        );
+                    }
+                    Err(e) => {
+                        warn!("hide_candidate (HideHere) failed: {e}");
+                        self.show_toast(&format!("隐藏失败：{e}"), ToastKind::Error);
+                    }
+                }
+            }
+            CandidateOp::MoveUp | CandidateOp::MoveDown | CandidateOp::ToggleCommon => {}
         }
     }
 
@@ -1818,33 +2081,133 @@ impl TigerCoordinator {
     }
 
     fn open_candidate_context_menu(&self, page_local: usize, x: i32, y: i32) {
-        let mut st = self.lock_state();
-        let cand_text = st
-            .last_snapshot
-            .as_ref()
-            .and_then(|s| s.candidates.get(page_local))
-            .map(|c| c.text.clone());
-        let copy_label = cand_text
-            .as_deref()
-            .map(|t| format!("复制「{t}」"))
-            .unwrap_or_else(|| "复制候选".into());
-        let forget_label = cand_text
-            .as_deref()
-            .map(|t| format!("忘记「{t}」习惯"))
-            .unwrap_or_else(|| "忘记此词习惯".into());
-        st.menu_open = true;
-        st.menu_candidate_target = Some(page_local);
-        drop(st);
-        self.ui_tx.send(UiCommand::ShowCandidateMenu {
-            items: vec![
-                MenuItemSpec::leaf(copy_label, MenuKind::Copy, true, false),
-                MenuItemSpec::leaf(
-                    forget_label,
+        let (target, page_size) = {
+            let st = self.lock_state();
+            let Some(target) = Self::resolve_candidate_target(&st, page_local) else {
+                return;
+            };
+            let ps = st
+                .last_snapshot
+                .as_ref()
+                .map_or(8, |s| s.config.page_size)
+                .clamp(1, PIN_AT_MAX as usize) as u8;
+            (target, ps)
+        };
+
+        let scheme = self.active_scheme();
+        let existing_pin_slot = if target.is_full_dual {
+            target.bare_code.as_deref().and_then(|code| {
+                self.host
+                    .list_candidate_overrides(Some(scheme))
+                    .into_iter()
+                    .find(|ov| {
+                        ov.kind == CandidateOverrideKind::Pin
+                            && ov.code == code
+                            && ov.surface == target.canon_surface
+                    })
+                    .map(|ov| ov.pin_slot)
+            })
+        } else {
+            None
+        };
+
+        let mut items = vec![MenuItemSpec::leaf(
+            format!("复制「{}」", target.raw_text),
+            MenuKind::Copy,
+            true,
+            false,
+        )];
+
+        if !target.in_amend {
+            if target.is_full_dual && target.bare_code.is_some() {
+                items.push(MenuItemSpec::separator());
+                items.push(MenuItemSpec::leaf(
+                    "置顶到第 1 位",
+                    MenuKind::Op(CandidateOp::MoveTop),
+                    true,
+                    existing_pin_slot == Some(1),
+                ));
+                let pin_children = (1..=page_size)
+                    .map(|slot| {
+                        MenuItemSpec::leaf(
+                            format!("第 {slot} 位"),
+                            MenuKind::Op(CandidateOp::PinAt(slot)),
+                            true,
+                            existing_pin_slot == Some(slot),
+                        )
+                    })
+                    .collect();
+                items.push(MenuItemSpec::submenu("固定到第 N 位", pin_children));
+                if let Some(slot) = existing_pin_slot {
+                    items.push(MenuItemSpec::leaf(
+                        format!("取消固顶（第 {slot} 位）"),
+                        MenuKind::Op(CandidateOp::Reset),
+                        true,
+                        false,
+                    ));
+                }
+            }
+
+            items.push(MenuItemSpec::separator());
+            let can_hide = target.has_multiple_candidates;
+            if target.is_mohu_multichar(scheme) {
+                items.push(MenuItemSpec::leaf(
+                    format!("屏蔽「{}」（全局）", target.raw_text),
+                    MenuKind::Op(CandidateOp::Delete),
+                    can_hide,
+                    false,
+                ));
+                if target.bare_code.is_some() {
+                    items.push(MenuItemSpec::leaf(
+                        "仅在此编码下隐藏",
+                        MenuKind::Op(CandidateOp::HideHere),
+                        can_hide,
+                        false,
+                    ));
+                }
+                if existing_pin_slot.is_none() {
+                    items.push(MenuItemSpec::leaf(
+                        format!("忘记「{}」习惯", target.raw_text),
+                        MenuKind::Op(CandidateOp::Reset),
+                        true,
+                        false,
+                    ));
+                }
+            } else if target.bare_code.is_some() {
+                items.push(MenuItemSpec::leaf(
+                    format!("隐藏「{}」", target.raw_text),
+                    MenuKind::Op(CandidateOp::Delete),
+                    can_hide,
+                    false,
+                ));
+                if existing_pin_slot.is_none() {
+                    items.push(MenuItemSpec::leaf(
+                        format!("忘记「{}」习惯", target.raw_text),
+                        MenuKind::Op(CandidateOp::Reset),
+                        true,
+                        false,
+                    ));
+                }
+            } else {
+                items.push(MenuItemSpec::leaf(
+                    format!("忘记「{}」习惯", target.raw_text),
                     MenuKind::Op(CandidateOp::Delete),
                     true,
                     false,
-                ),
-            ],
+                ));
+            }
+        }
+
+        {
+            let mut st = self.lock_state();
+            if !Self::has_preedit(&st.last_snapshot) {
+                return;
+            }
+            st.menu_open = true;
+            st.menu_candidate_target = Some(target);
+        }
+        self.ui_tx.send(UiCommand::ShowCandidateMenu {
+            items,
             anchor: MenuAnchor::at_point(x, y),
         });
     }
@@ -5312,5 +5675,319 @@ mod tests {
             coord.lock_state().last_snapshot.is_none(),
             "stale mouse pin must not overwrite cleared last_snapshot"
         );
+    }
+
+    #[test]
+    fn pin_hide_desktop_context_menu_tiger_traditional_and_amend_safety() {
+        let yaml = "...\n人\t2289348\tjr\n仅\t500000\tjr\n件\t100000\tjr\n写\t109315\twf\n";
+        let lm = concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        );
+        let engine = Arc::new(Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap());
+        let (coord, rx, _push_rx, _dir) = make_synthetic_coordinator(engine);
+        let vk = |ch: u8| keymap::VK_A + (ch.to_ascii_uppercase() - b'A') as u32;
+
+        let drain_latest_cands = |rx: &mpsc::Receiver<UiCommand>| -> Option<Vec<String>> {
+            let mut last = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let UiCommand::UpdateCandidates { candidates, .. } = cmd {
+                    last = Some(candidates.into_iter().map(|c| c.text).collect());
+                }
+            }
+            last
+        };
+        let drain_menu = |rx: &mpsc::Receiver<UiCommand>| -> Option<Vec<MenuItemSpec>> {
+            let mut last = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let UiCommand::ShowCandidateMenu { items, .. } = cmd {
+                    last = Some(items);
+                }
+            }
+            last
+        };
+
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let init_cands = drain_latest_cands(&rx).expect("initial candidates");
+        assert_eq!(&init_cands[..3], &["写人", "写仅", "写件"]);
+
+        // 1. Right-click #2 ("写仅") -> menu includes Copy, MoveTop, PinAt submenu, Delete, Reset.
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: 1,
+            x: 100,
+            y: 120,
+        });
+        let menu = drain_menu(&rx).expect("candidate context menu");
+        assert!(menu.iter().any(|m| m.kind == MenuKind::Copy));
+        assert!(menu.iter().any(|m| m.kind == MenuKind::Op(CandidateOp::MoveTop) && !m.checked));
+        let pin_sub = menu
+            .iter()
+            .find(|m| m.kind == MenuKind::Submenu && m.label == "固定到第 N 位")
+            .expect("PinAt submenu");
+        assert!(pin_sub.children.iter().any(|c| c.kind == MenuKind::Op(CandidateOp::PinAt(2))));
+        assert!(menu.iter().any(|m| m.kind == MenuKind::Op(CandidateOp::Delete) && m.enabled));
+        assert!(menu.iter().any(|m| m.kind == MenuKind::Op(CandidateOp::Reset)));
+
+        // 2. Click MoveTop -> immediately refreshes active candidates with "写仅" at #1 and resets selection/hover.
+        coord.lock_state().selected = 2;
+        coord.lock_state().hover = 1;
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Op(CandidateOp::MoveTop)));
+        let after_top = drain_latest_cands(&rx).expect("refreshed candidates after MoveTop");
+        assert_eq!(after_top[0], "写仅");
+        assert_eq!(coord.lock_state().selected, 0);
+        assert_eq!(coord.lock_state().hover, -1);
+        let ovs = coord.host.list_candidate_overrides(Some(InputScheme::Tiger));
+        assert!(ovs.iter().any(|o| {
+            o.kind == CandidateOverrideKind::Pin
+                && o.code == "wfjr"
+                && o.surface == "写仅"
+                && o.pin_slot == 1
+        }));
+
+        // 3. Reopen context menu on #1 ("写仅") -> MoveTop checked & Reset shows unpin; click Reset to unpin.
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: 0,
+            x: 100,
+            y: 120,
+        });
+        let menu_pinned = drain_menu(&rx).expect("pinned candidate menu");
+        assert!(menu_pinned
+            .iter()
+            .any(|m| m.kind == MenuKind::Op(CandidateOp::MoveTop) && m.checked));
+        assert!(menu_pinned
+            .iter()
+            .any(|m| m.kind == MenuKind::Op(CandidateOp::Reset) && m.label.contains("取消固顶")));
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Op(CandidateOp::Reset)));
+        let after_unpin = drain_latest_cands(&rx).expect("refreshed candidates after unpin");
+        assert_eq!(after_unpin[0], "写人");
+
+        // 4. PinAt(2) on "写件" (index 2) moves "写件" to slot #2 immediately.
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::PinAt(2),
+            page_local: 2,
+        });
+        let after_pin2 = drain_latest_cands(&rx).expect("refreshed candidates after PinAt(2)");
+        assert_eq!(&after_pin2[..3], &["写人", "写件", "写仅"]);
+
+        // 5. Traditional output mode: Pin detection, Unpin, MoveTop, and Hide normalize Simplified<->Traditional.
+        coord.handle_menu_action_id(MENU_ID_TOGGLE_TRADITIONAL);
+        let trad_cands = drain_latest_cands(&rx).expect("traditional candidates");
+        assert_eq!(&trad_cands[..3], &["寫人", "寫件", "寫僅"]);
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: 1,
+            x: 100,
+            y: 120,
+        });
+        let trad_menu = drain_menu(&rx).expect("traditional candidate menu");
+        assert!(
+            trad_menu
+                .iter()
+                .any(|m| m.kind == MenuKind::Op(CandidateOp::Reset) && m.label.contains("取消固顶（第 2 位）")),
+            "traditional candidate menu must recognize canonical Simplified pin: {trad_menu:?}"
+        );
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Op(CandidateOp::Reset)));
+        let trad_after_unpin = drain_latest_cands(&rx).expect("traditional after unpin");
+        assert_eq!(&trad_after_unpin[..3], &["寫人", "寫僅", "寫件"]);
+
+        // Hide "寫僅" via Delete -> stores canonical Simplified Hide under bare_code "wfjr" and removes immediately.
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::Delete,
+            page_local: 1,
+        });
+        let trad_after_hide = drain_latest_cands(&rx).expect("traditional after hide");
+        assert!(
+            !trad_after_hide.iter().any(|c| c == "寫僅"),
+            "hidden candidate must vanish immediately: {trad_after_hide:?}"
+        );
+        let ovs_after_hide = coord.host.list_candidate_overrides(Some(InputScheme::Tiger));
+        assert!(ovs_after_hide.iter().any(|o| {
+            o.kind == CandidateOverrideKind::Hide && o.code == "wfjr" && o.surface == "写仅"
+        }));
+
+        // 6. Amend mode safety: context menu only exposes Copy, and direct Pin/Hide ops are no-ops.
+        let ov_count_before_amend = coord.host.list_candidate_overrides(None).len();
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let _ = drain_latest_cands(&rx);
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: 0,
+            x: 100,
+            y: 120,
+        });
+        let amend_menu = drain_menu(&rx).expect("amend candidate menu");
+        assert_eq!(amend_menu.len(), 1);
+        assert_eq!(amend_menu[0].kind, MenuKind::Copy);
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::MoveTop,
+            page_local: 0,
+        });
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::Delete,
+            page_local: 0,
+        });
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::HideHere,
+            page_local: 0,
+        });
+        assert_eq!(
+            coord.host.list_candidate_overrides(None).len(),
+            ov_count_before_amend,
+            "amend mode must never write Pin/Hide overrides"
+        );
+
+        // 7. Boundary safety: invalid slot (0 / 99) and out-of-bounds page_local never panic.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::PinAt(0),
+            page_local: 0,
+        });
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::PinAt(99),
+            page_local: 0,
+        });
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::Delete,
+            page_local: 999,
+        });
+    }
+
+    #[test]
+    fn pin_hide_desktop_mohu_zrm_global_vs_code_scoped_and_habit_cleanup() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        assert!(coord.host.engine().has_scheme(InputScheme::MohuZrm));
+        coord.handle_menu_action_id(MENU_ID_SCHEME_MOHU_ZRM);
+        assert_eq!(coord.active_scheme(), InputScheme::MohuZrm);
+
+        let vk = |ch: u8| keymap::VK_A + (ch.to_ascii_uppercase() - b'A') as u32;
+        let drain_latest_cands = |rx: &mpsc::Receiver<UiCommand>| -> Option<Vec<String>> {
+            let mut last = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let UiCommand::UpdateCandidates { candidates, .. } = cmd {
+                    last = Some(candidates.into_iter().map(|c| c.text).collect());
+                }
+            }
+            last
+        };
+        let drain_menu = |rx: &mpsc::Receiver<UiCommand>| -> Option<Vec<MenuItemSpec>> {
+            let mut last = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let UiCommand::ShowCandidateMenu { items, .. } = cmd {
+                    last = Some(items);
+                }
+            }
+            last
+        };
+
+        // 1. Multi-char MohuZrm phrase on `kffa`: first commit #2 to create a learned habit, then retype.
+        for ch in [b'k', b'f', b'f', b'a'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let cands = drain_latest_cands(&rx).expect("MohuZrm kffa candidates");
+        assert!(cands.len() >= 2, "expected multiple candidates on kffa: {cands:?}");
+        let multi_idx = cands
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, t)| t.chars().count() >= 2)
+            .map(|(i, _)| i)
+            .expect("expected a >=2-char candidate on MohuZrm kffa");
+        let target_word = cands[multi_idx].clone();
+        // Commit it to seed a user habit, then retype `kffa`.
+        coord.handle_candidate_select(multi_idx as i32);
+        for ch in [b'k', b'f', b'f', b'a'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let cands_after_learn = drain_latest_cands(&rx).expect("kffa after learn");
+        let cur_idx = cands_after_learn
+            .iter()
+            .position(|c| *c == target_word)
+            .expect("target word present");
+
+        // Context menu on MohuZrm multi-char must offer BOTH global Delete and code-scoped HideHere.
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: cur_idx,
+            x: 100,
+            y: 120,
+        });
+        let menu = drain_menu(&rx).expect("MohuZrm multi-char menu");
+        assert!(menu.iter().any(|m| {
+            m.kind == MenuKind::Op(CandidateOp::Delete) && m.label.contains("全局") && m.enabled
+        }));
+        assert!(menu
+            .iter()
+            .any(|m| m.kind == MenuKind::Op(CandidateOp::HideHere) && m.enabled));
+
+        // Delete -> writes wildcard "*" global Hide + cleans habits + refreshes candidates immediately.
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Op(CandidateOp::Delete)));
+        let after_global_hide = drain_latest_cands(&rx).expect("kffa after global hide");
+        assert!(!after_global_hide.contains(&target_word));
+        let ovs = coord.host.list_candidate_overrides(Some(InputScheme::MohuZrm));
+        assert!(ovs.iter().any(|o| {
+            o.kind == CandidateOverrideKind::Hide && o.code == "*" && o.surface == target_word
+        }));
+        let summary = coord.host.engine().user_store_summary();
+        assert!(
+            !summary.top_habits.iter().any(|h| h.surface == target_word),
+            "Delete must purge learned habit for hidden surface"
+        );
+
+        // Unhide global "*" and verify HideHere writes code-scoped ("kffa") Hide instead.
+        assert!(coord
+            .host
+            .unhide_candidate(InputScheme::MohuZrm, None, &target_word)
+            .unwrap());
+        coord.refresh_active_candidates();
+        let restored = drain_latest_cands(&rx).expect("kffa restored");
+        let idx_restored = restored
+            .iter()
+            .position(|c| *c == target_word)
+            .expect("restored word present");
+        coord.handle_ui_event(UiEvent::CandidateOp {
+            op: CandidateOp::HideHere,
+            page_local: idx_restored,
+        });
+        let after_here_hide = drain_latest_cands(&rx).expect("kffa after HideHere");
+        assert!(!after_here_hide.contains(&target_word));
+        let ovs_here = coord.host.list_candidate_overrides(Some(InputScheme::MohuZrm));
+        assert!(ovs_here.iter().any(|o| {
+            o.kind == CandidateOverrideKind::Hide && o.code == "kffa" && o.surface == target_word
+        }));
+        assert!(!ovs_here.iter().any(|o| o.code == "*" && o.surface == target_word));
+
+        // 2. Single-char MohuZrm candidate (`ni`) must use code-scoped Hide (NEVER "*") and omit HideHere.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        for ch in [b'n', b'i'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let single_cands = drain_latest_cands(&rx).expect("MohuZrm ni candidates");
+        assert!(single_cands.len() >= 2);
+        let single_idx = single_cands
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, t)| t.chars().count() == 1)
+            .map(|(i, _)| i)
+            .expect("single-char MohuZrm candidate");
+        let single_ch = single_cands[single_idx].clone();
+        coord.handle_ui_event(UiEvent::RequestCandidateMenu {
+            page_local: single_idx,
+            x: 100,
+            y: 120,
+        });
+        let single_menu = drain_menu(&rx).expect("MohuZrm single-char menu");
+        assert!(
+            !single_menu
+                .iter()
+                .any(|m| m.kind == MenuKind::Op(CandidateOp::HideHere)),
+            "single-char MohuZrm menu must not offer HideHere"
+        );
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Op(CandidateOp::Delete)));
+        let after_single_hide = drain_latest_cands(&rx).expect("ni after single hide");
+        assert!(!after_single_hide.contains(&single_ch));
+        let ovs_single = coord.host.list_candidate_overrides(Some(InputScheme::MohuZrm));
+        assert!(ovs_single.iter().any(|o| {
+            o.kind == CandidateOverrideKind::Hide && o.code == "ni" && o.surface == single_ch
+        }));
     }
 }

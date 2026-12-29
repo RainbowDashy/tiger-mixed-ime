@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tiger_core::{load_persisted_config, AsyncEngineHost, Engine};
 use tiger_types::{
+    CandidateOverrideEntry as CoreOverrideEntry, CandidateOverrideKind as CoreOverrideKind,
     CandidateView, DecodeConfig, InputMode, InputScheme, KeyAction as TigerKeyAction,
     SessionSnapshot, SpanKind, UpsertPhraseRequest, UserSyncSnapshot,
 };
@@ -16,14 +17,14 @@ use tracing::{error, info, warn};
 use wind_keys::keymap;
 
 use crate::types::{
-    AmendPhase, AmendUiInfo, CandidateMenuItemInfo, CandidateTooltipInfo, CandidateUpdate,
-    CandidateWindow, ConfigError, ConfigField, ConfigValue, DailyTotalInfo, DictImportInfo,
-    DictImportSectionInfo, EditOp, EmojiModuleInfo, EngineCommand, InputStatus,
-    InstalledSchemaInfo, KeyResult, KeySource, LayoutInfo, LeadingReadingInfo, PhraseInfo,
-    PreeditFocusKind, PreeditSegmentInfo, PressKey, QuickMixMembersInfo, SchemaDictItem,
-    SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind, SchemaSettingsInfo,
-    SchemeFormInfo, SchemeFormSet, StatsSummaryInfo, TextDiffRange, TextSegment,
-    TooltipSectionStateInfo, UiEventListener, UserWordInfo, UserWordPageInfo,
+    AmendPhase, AmendUiInfo, CandidateMenuItemInfo, CandidateOverrideInfo, CandidateOverrideKind,
+    CandidateTooltipInfo, CandidateUpdate, CandidateWindow, ConfigError, ConfigField, ConfigValue,
+    DailyTotalInfo, DictImportInfo, DictImportSectionInfo, EditOp, EmojiModuleInfo, EngineCommand,
+    InputStatus, InstalledSchemaInfo, KeyResult, KeySource, LayoutInfo, LeadingReadingInfo,
+    PhraseInfo, PreeditFocusKind, PreeditSegmentInfo, PressKey, QuickMixMembersInfo,
+    SchemaDictItem, SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind,
+    SchemaSettingsInfo, SchemeFormInfo, SchemeFormSet, StatsSummaryInfo, TextDiffRange,
+    TextSegment, TooltipSectionStateInfo, UiEventListener, UserWordInfo, UserWordPageInfo,
 };
 
 pub const SCHEMA_TIGER: &str = "tiger";
@@ -1973,17 +1974,62 @@ impl TigerMobileEngine {
         sections
     }
 
+    fn refresh_active_snapshot_locked(
+        &self,
+        host: &AsyncEngineHost,
+        st: &mut MobileState,
+    ) -> Option<OutboundEvent> {
+        if !has_preedit_opt(&st.last_snapshot) {
+            return None;
+        }
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
+        st.staged_refined = None;
+        let snap = host.snapshot(st.session_id)?;
+        st.last_revision = snap.revision;
+        if has_preedit(&snap) {
+            if !is_in_amend_mode(&snap) {
+                st.last_normal_surfaces = extract_normal_surfaces(&snap);
+            }
+            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
+            st.selected = 0;
+            let surfaces = extract_span_surfaces(&snap, &st.last_normal_surfaces);
+            let seq = st.next_event_seq();
+            let update = build_candidate_update(
+                seq,
+                st.last_revision,
+                &snap,
+                active_scheme_with_host(host),
+                st.selected,
+                all_cands.len(),
+                page_size,
+                false,
+                &surfaces,
+            );
+            st.all_candidates = all_cands;
+            st.last_snapshot = Some(snap);
+            Some(OutboundEvent::Candidates(update))
+        } else {
+            st.clear_composition_cache();
+            let seq = st.next_event_seq();
+            Some(OutboundEvent::HideCandidates(seq))
+        }
+    }
+
     pub fn candidate_menu(&self, abs_index: usize) -> Vec<CandidateMenuItemInfo> {
-        let (has_item, in_amend) = {
+        let (target, in_amend) = {
             let st = self.lock_state();
+            let Some(cand) = st.all_candidates.get(abs_index) else {
+                return Vec::new();
+            };
+            let Some(snap) = st.last_snapshot.as_ref() else {
+                return Vec::new();
+            };
+            let in_amend = is_in_amend_mode(snap);
             (
-                st.all_candidates.get(abs_index).is_some(),
-                is_in_amend_mode_opt(&st.last_snapshot),
+                MobileOverrideTarget::from_snapshot(snap, cand, st.all_candidates.len()),
+                in_amend,
             )
         };
-        if !has_item {
-            return Vec::new();
-        }
         if in_amend {
             return vec![CandidateMenuItemInfo {
                 label: "复制".to_string(),
@@ -1991,90 +2037,139 @@ impl TigerMobileEngine {
                 enabled: true,
             }];
         }
-        // Reserved Wave 3 extension slot (see docs/SHELL_ANDROID.md §4):
-        // `"pin_candidate"` / `"hide_candidate"` will plug into this list once Wave 3 lands.
-        vec![
-            CandidateMenuItemInfo {
-                label: "置顶此词".to_string(),
-                action: "move_top".to_string(),
-                enabled: true,
-            },
-            CandidateMenuItemInfo {
-                label: "忘记习惯".to_string(),
-                action: "delete".to_string(),
-                enabled: true,
-            },
-            CandidateMenuItemInfo {
-                label: "复制".to_string(),
-                action: "copy".to_string(),
-                enabled: true,
-            },
-        ]
+
+        let host = self.current_host();
+        let scheme = active_scheme_with_host(&host);
+        let existing_pin_slot = if target.is_full_dual {
+            target.bare_code.as_deref().and_then(|code| {
+                host.list_candidate_overrides(Some(scheme))
+                    .into_iter()
+                    .find(|ov| {
+                        ov.kind == CoreOverrideKind::Pin
+                            && ov.code == code
+                            && ov.surface == target.canon_surface
+                    })
+                    .map(|ov| ov.pin_slot)
+            })
+        } else {
+            None
+        };
+
+        let mut items = Vec::with_capacity(6);
+        if target.is_full_dual && target.bare_code.is_some() {
+            if let Some(slot) = existing_pin_slot {
+                items.push(CandidateMenuItemInfo {
+                    label: "取消固顶".to_string(),
+                    action: "unpin_candidate".to_string(),
+                    enabled: true,
+                });
+                if slot != 1 {
+                    items.push(CandidateMenuItemInfo {
+                        label: "固顶首选".to_string(),
+                        action: "pin_candidate".to_string(),
+                        enabled: true,
+                    });
+                }
+            } else {
+                items.push(CandidateMenuItemInfo {
+                    label: "固顶此词".to_string(),
+                    action: "pin_candidate".to_string(),
+                    enabled: true,
+                });
+            }
+        }
+
+        let can_hide = target.has_multiple_candidates;
+        if target.is_mohu_multichar(scheme) {
+            items.push(CandidateMenuItemInfo {
+                label: "屏蔽此词".to_string(),
+                action: "hide_candidate".to_string(),
+                enabled: can_hide,
+            });
+            if target.bare_code.is_some() {
+                items.push(CandidateMenuItemInfo {
+                    label: "此码隐藏".to_string(),
+                    action: "hide_candidate_here".to_string(),
+                    enabled: can_hide,
+                });
+            }
+        } else if target.bare_code.is_some() {
+            items.push(CandidateMenuItemInfo {
+                label: "隐藏此词".to_string(),
+                action: "hide_candidate".to_string(),
+                enabled: can_hide,
+            });
+        }
+
+        items.push(CandidateMenuItemInfo {
+            label: "忘记习惯".to_string(),
+            action: "delete".to_string(),
+            enabled: true,
+        });
+        items.push(CandidateMenuItemInfo {
+            label: "复制".to_string(),
+            action: "copy".to_string(),
+            enabled: true,
+        });
+        items
     }
 
     pub fn candidate_menu_run(&self, abs_index: usize, action: &str) -> bool {
         if action == "copy" {
             return false;
         }
-        let cand = {
+        let (cand, target) = {
             let st = self.lock_state();
-            st.all_candidates.get(abs_index).cloned()
-        };
-        let Some(cand) = cand else {
-            return false;
+            let Some(cand) = st.all_candidates.get(abs_index).cloned() else {
+                return false;
+            };
+            let Some(snap) = st.last_snapshot.as_ref() else {
+                return false;
+            };
+            let target = MobileOverrideTarget::from_snapshot(snap, &cand, st.all_candidates.len());
+            (cand, target)
         };
 
         let host = self.current_host();
         let scheme = active_scheme_with_host(&host);
         let mut events = Vec::new();
         let ok = match action {
-            "delete" | "reset" | "forget" => {
-                let mut total_deleted = host
-                    .engine()
-                    .forget_user_habit_for_scheme(&cand.text, Some(scheme))
-                    .unwrap_or(0);
-                // Also forget any span-level learned single-char habits that boosted this candidate.
-                if cand.spans.len() > 1 {
-                    for sp in &cand.spans {
-                        if sp.user_delta > 0.0 && !sp.surface.is_empty() && sp.surface != cand.text {
-                            total_deleted += host
-                                .engine()
-                                .forget_user_habit_for_scheme(&sp.surface, Some(scheme))
-                                .unwrap_or(0);
-                        }
+            "pin_candidate" | "move_top" => {
+                self.run_menu_pin(&host, scheme, &target, 1, &mut events)
+            }
+            s if s.starts_with("pin_at:") => {
+                match s["pin_at:".len()..].parse::<u8>() {
+                    Ok(slot) if (1..=20).contains(&slot) => {
+                        self.run_menu_pin(&host, scheme, &target, slot, &mut events)
+                    }
+                    _ => {
+                        events.push(OutboundEvent::Toast("固顶位次无效".to_string()));
+                        false
                     }
                 }
-                let msg = if total_deleted > 0 {
-                    format!("已忘记「{}」的 {} 条学习记录", cand.text, total_deleted)
-                } else {
-                    format!("「{}」暂无个人学习记录", cand.text)
-                };
-                events.push(OutboundEvent::Toast(msg));
-                true
             }
-            "move_top" => {
-                let raw_code: String = cand
-                    .spans
-                    .iter()
-                    .map(|sp| sp.raw_code.as_str())
-                    .collect();
-                if !raw_code.is_empty() {
-                    let req = UpsertPhraseRequest {
-                        id: None,
-                        code: raw_code,
-                        content: cand.text.clone(),
-                        comment: "置顶".to_string(),
-                        sort_order: 1,
-                        enabled: true,
-                        input_scheme: Some(scheme),
-                    };
-                    match host.engine().upsert_custom_phrase(req) {
-                        Ok(_) => {
-                            events.push(OutboundEvent::Toast(format!("已置顶「{}」", cand.text)));
+            "unpin_candidate" => {
+                if target.in_amend || !target.is_full_dual {
+                    events.push(OutboundEvent::Toast("当前候选不支持取消固顶".to_string()));
+                    false
+                } else if let Some(code) = target.bare_code.as_deref() {
+                    match host.unpin_candidate(scheme, code, &target.surface) {
+                        Ok(true) => {
+                            events.push(OutboundEvent::Toast(format!(
+                                "已取消固顶「{}」",
+                                target.raw_text
+                            )));
                             true
                         }
+                        Ok(false) => {
+                            events.push(OutboundEvent::Toast(format!(
+                                "「{}」未固顶",
+                                target.raw_text
+                            )));
+                            false
+                        }
                         Err(e) => {
-                            events.push(OutboundEvent::Toast(format!("置顶失败：{e}")));
+                            events.push(OutboundEvent::Toast(format!("取消固顶失败：{e}")));
                             false
                         }
                     }
@@ -2082,17 +2177,286 @@ impl TigerMobileEngine {
                     false
                 }
             }
+            "hide_candidate" => {
+                if target.in_amend {
+                    events.push(OutboundEvent::Toast("补码态不支持隐藏候选".to_string()));
+                    false
+                } else if !target.has_multiple_candidates {
+                    events.push(OutboundEvent::Toast("唯一候选无法隐藏".to_string()));
+                    false
+                } else {
+                    let code_opt: Option<Option<&str>> = if target.is_mohu_multichar(scheme) {
+                        Some(None)
+                    } else if let Some(code) = target.bare_code.as_deref() {
+                        Some(Some(code))
+                    } else {
+                        None
+                    };
+                    if let Some(code_arg) = code_opt {
+                        match host.hide_candidate(scheme, code_arg, &target.surface) {
+                            Ok(_) => {
+                                let _ = self.forget_candidate_habits(&host, scheme, &target, None);
+                                let msg = if code_arg.is_none() {
+                                    format!("已全局屏蔽「{}」", target.raw_text)
+                                } else {
+                                    format!("已隐藏「{}」", target.raw_text)
+                                };
+                                events.push(OutboundEvent::Toast(msg));
+                                true
+                            }
+                            Err(e) => {
+                                events.push(OutboundEvent::Toast(format!("隐藏失败：{e}")));
+                                false
+                            }
+                        }
+                    } else {
+                        events.push(OutboundEvent::Toast("当前候选不支持隐藏".to_string()));
+                        false
+                    }
+                }
+            }
+            "hide_candidate_here" => {
+                if target.in_amend {
+                    events.push(OutboundEvent::Toast("补码态不支持隐藏候选".to_string()));
+                    false
+                } else if !target.has_multiple_candidates {
+                    events.push(OutboundEvent::Toast("唯一候选无法隐藏".to_string()));
+                    false
+                } else if let Some(code) = target.bare_code.as_deref() {
+                    match host.hide_candidate(scheme, Some(code), &target.surface) {
+                        Ok(_) => {
+                            events.push(OutboundEvent::Toast(format!(
+                                "已在此编码下隐藏「{}」",
+                                target.raw_text
+                            )));
+                            true
+                        }
+                        Err(e) => {
+                            events.push(OutboundEvent::Toast(format!("隐藏失败：{e}")));
+                            false
+                        }
+                    }
+                } else {
+                    events.push(OutboundEvent::Toast("当前候选不支持按编码隐藏".to_string()));
+                    false
+                }
+            }
+            "delete" | "reset" | "forget" => {
+                let total_deleted = self.forget_candidate_habits(&host, scheme, &target, Some(&cand));
+                let msg = if total_deleted > 0 {
+                    format!("已忘记「{}」的 {} 条学习记录", target.raw_text, total_deleted)
+                } else {
+                    format!("「{}」暂无个人学习记录", target.raw_text)
+                };
+                events.push(OutboundEvent::Toast(msg));
+                true
+            }
             _ => false,
         };
 
         if ok {
             let mut st = self.lock_state();
-            if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
+            if let Some(ev) = self.refresh_active_snapshot_locked(&host, &mut st) {
                 events.push(ev);
             }
         }
         self.emit_events(events);
         ok
+    }
+
+    fn run_menu_pin(
+        &self,
+        host: &AsyncEngineHost,
+        scheme: InputScheme,
+        target: &MobileOverrideTarget,
+        pin_slot: u8,
+        events: &mut Vec<OutboundEvent>,
+    ) -> bool {
+        if target.in_amend || !target.is_full_dual {
+            events.push(OutboundEvent::Toast("当前候选不支持固顶".to_string()));
+            return false;
+        }
+        let Some(code) = target.bare_code.as_deref() else {
+            events.push(OutboundEvent::Toast("当前候选不支持固顶".to_string()));
+            return false;
+        };
+        match host.pin_candidate_at(scheme, code, &target.surface, pin_slot) {
+            Ok(_) => {
+                let msg = if pin_slot == 1 {
+                    format!("已固顶「{}」到第 1 位", target.raw_text)
+                } else {
+                    format!("已固顶「{}」到第 {pin_slot} 位", target.raw_text)
+                };
+                events.push(OutboundEvent::Toast(msg));
+                true
+            }
+            Err(e) => {
+                events.push(OutboundEvent::Toast(format!("固顶失败：{e}")));
+                false
+            }
+        }
+    }
+
+    fn forget_candidate_habits(
+        &self,
+        host: &AsyncEngineHost,
+        scheme: InputScheme,
+        target: &MobileOverrideTarget,
+        cand_for_spans: Option<&CandidateView>,
+    ) -> usize {
+        let mut total_deleted = 0usize;
+        if !target.canon_surface.is_empty() {
+            total_deleted += host
+                .engine()
+                .forget_user_habit_for_scheme(&target.canon_surface, Some(scheme))
+                .unwrap_or(0);
+        }
+        if !target.surface.is_empty() && target.surface != target.canon_surface {
+            total_deleted += host
+                .engine()
+                .forget_user_habit_for_scheme(&target.surface, Some(scheme))
+                .unwrap_or(0);
+        }
+        // Also forget any span-level learned single-char habits that boosted this candidate.
+        if let Some(cand) = cand_for_spans
+            && cand.spans.len() > 1
+        {
+            for sp in &cand.spans {
+                if sp.user_delta > 0.0 && !sp.surface.is_empty() {
+                    let sp_canon = tiger_core::filter::traditional_to_simplified(sp.surface.trim());
+                    if !sp_canon.is_empty() && sp_canon != target.canon_surface {
+                        total_deleted += host
+                            .engine()
+                            .forget_user_habit_for_scheme(&sp_canon, Some(scheme))
+                            .unwrap_or(0);
+                    }
+                    if sp.surface != sp_canon && sp.surface != target.surface {
+                        total_deleted += host
+                            .engine()
+                            .forget_user_habit_for_scheme(&sp.surface, Some(scheme))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+        total_deleted
+    }
+
+    fn resolve_override_scheme(
+        &self,
+        host: &AsyncEngineHost,
+        schema_id: &str,
+    ) -> Result<InputScheme, ConfigError> {
+        let trimmed = schema_id.trim();
+        if trimmed.is_empty() {
+            return Ok(active_scheme_with_host(host));
+        }
+        InputScheme::parse(trimmed)
+            .ok_or_else(|| ConfigError::rejected(format!("不支持的输入方案：{trimmed}")))
+    }
+
+    pub fn pin_candidate(
+        &self,
+        schema_id: &str,
+        code: &str,
+        surface: &str,
+        pin_slot: u8,
+    ) -> Result<CandidateOverrideInfo, ConfigError> {
+        let host = self.current_host();
+        let scheme = self.resolve_override_scheme(&host, schema_id)?;
+        let entry = host
+            .pin_candidate_at(scheme, code, surface, pin_slot)
+            .map_err(ConfigError::rejected)?;
+        let ev = {
+            let mut st = self.lock_state();
+            self.refresh_active_snapshot_locked(&host, &mut st)
+        };
+        if let Some(ev) = ev {
+            self.emit_events(vec![ev]);
+        }
+        Ok(map_override_entry(entry))
+    }
+
+    pub fn unpin_candidate(
+        &self,
+        schema_id: &str,
+        code: &str,
+        surface: &str,
+    ) -> Result<bool, ConfigError> {
+        let host = self.current_host();
+        let scheme = self.resolve_override_scheme(&host, schema_id)?;
+        let removed = host
+            .unpin_candidate(scheme, code, surface)
+            .map_err(ConfigError::rejected)?;
+        if removed {
+            let ev = {
+                let mut st = self.lock_state();
+                self.refresh_active_snapshot_locked(&host, &mut st)
+            };
+            if let Some(ev) = ev {
+                self.emit_events(vec![ev]);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn hide_candidate(
+        &self,
+        schema_id: &str,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<CandidateOverrideInfo, ConfigError> {
+        let host = self.current_host();
+        let scheme = self.resolve_override_scheme(&host, schema_id)?;
+        let entry = host
+            .hide_candidate(scheme, code, surface)
+            .map_err(ConfigError::rejected)?;
+        let ev = {
+            let mut st = self.lock_state();
+            self.refresh_active_snapshot_locked(&host, &mut st)
+        };
+        if let Some(ev) = ev {
+            self.emit_events(vec![ev]);
+        }
+        Ok(map_override_entry(entry))
+    }
+
+    pub fn unhide_candidate(
+        &self,
+        schema_id: &str,
+        code: Option<&str>,
+        surface: &str,
+    ) -> Result<bool, ConfigError> {
+        let host = self.current_host();
+        let scheme = self.resolve_override_scheme(&host, schema_id)?;
+        let removed = host
+            .unhide_candidate(scheme, code, surface)
+            .map_err(ConfigError::rejected)?;
+        if removed {
+            let ev = {
+                let mut st = self.lock_state();
+                self.refresh_active_snapshot_locked(&host, &mut st)
+            };
+            if let Some(ev) = ev {
+                self.emit_events(vec![ev]);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn list_candidate_overrides(&self, schema_id: Option<&str>) -> Vec<CandidateOverrideInfo> {
+        let host = self.current_host();
+        let scheme_filter = match schema_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => match InputScheme::parse(s) {
+                Some(sc) => Some(sc),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        host.list_candidate_overrides(scheme_filter)
+            .into_iter()
+            .map(map_override_entry)
+            .collect()
     }
 
     pub fn forget_user_habit(&self, query: &str) -> Result<u64, ConfigError> {
@@ -2107,7 +2471,7 @@ impl TigerMobileEngine {
             .map_err(ConfigError::rejected)?;
         let ev = {
             let mut st = self.lock_state();
-            self.apply_session_config_locked(&host, &mut st)
+            self.refresh_active_snapshot_locked(&host, &mut st)
         };
         if let Some(ev) = ev {
             self.emit_events(vec![ev]);
@@ -3267,6 +3631,97 @@ impl TigerMobileEngine {
 
     pub fn unsupported_scheme_pkg(&self) -> ConfigError {
         ConfigError::rejected("虎码整句引擎内置核心词典与扩展词库包，不支持外部 .wpkg 方案包")
+    }
+}
+
+struct MobileOverrideTarget {
+    raw_text: String,
+    surface: String,
+    canon_surface: String,
+    bare_code: Option<String>,
+    is_full_dual: bool,
+    mode: InputMode,
+    in_amend: bool,
+    has_multiple_candidates: bool,
+}
+
+impl MobileOverrideTarget {
+    fn from_snapshot(snap: &SessionSnapshot, cand: &CandidateView, total_cands: usize) -> Self {
+        let in_amend = is_in_amend_mode(snap);
+        let raw_text = cand.text.clone();
+        let surface = raw_text.trim().to_string();
+        let canon_surface = tiger_core::filter::traditional_to_simplified(&surface);
+        let surface_ok = !canon_surface.is_empty() && canon_surface.chars().count() <= 64;
+        let (bare_code, is_full_dual) = if !in_amend && snap.mode == InputMode::DualTrack && surface_ok {
+            if cand.consumed_keys == snap.active_key_count && snap.active_key_count > 0 {
+                let raw = snap.raw_display.trim();
+                if (1..=24).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_lowercase()) {
+                    (Some(raw.to_string()), true)
+                } else {
+                    (None, false)
+                }
+            } else if cand.consumed_keys > 0
+                && cand.consumed_keys < snap.active_key_count
+                && !cand.spans.is_empty()
+                && !cand.spans.iter().any(|sp| {
+                    matches!(
+                        sp.kind,
+                        SpanKind::PinyinLookup
+                            | SpanKind::QuickSymbol
+                            | SpanKind::EngVerbatim
+                            | SpanKind::EngCap
+                            | SpanKind::IncompleteTail
+                    )
+                })
+            {
+                let joined: String = cand.spans.iter().map(|sp| sp.raw_code.trim()).collect();
+                if joined.len() == cand.consumed_keys
+                    && (1..=24).contains(&joined.len())
+                    && joined.bytes().all(|b| b.is_ascii_lowercase())
+                {
+                    (Some(joined), false)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        Self {
+            raw_text,
+            surface,
+            canon_surface,
+            bare_code,
+            is_full_dual,
+            mode: snap.mode,
+            in_amend,
+            has_multiple_candidates: total_cands > 1,
+        }
+    }
+
+    fn is_mohu_multichar(&self, scheme: InputScheme) -> bool {
+        scheme == InputScheme::MohuZrm
+            && !self.in_amend
+            && self.mode == InputMode::DualTrack
+            && !self.canon_surface.is_empty()
+            && self.canon_surface.chars().count() >= 2
+            && self.canon_surface.chars().count() <= 64
+    }
+}
+
+fn map_override_entry(e: CoreOverrideEntry) -> CandidateOverrideInfo {
+    CandidateOverrideInfo {
+        scheme: e.scheme.as_str().to_string(),
+        code: e.code,
+        surface: e.surface,
+        kind: match e.kind {
+            CoreOverrideKind::Pin => CandidateOverrideKind::Pin,
+            CoreOverrideKind::Hide => CandidateOverrideKind::Hide,
+        },
+        pin_slot: e.pin_slot,
+        updated_at: e.updated_at,
     }
 }
 

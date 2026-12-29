@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wind_android::{
-    AmendPhase, CandidateUpdate, ConfigValue, EngineCommand, InputStatus, KeyResult, KeySource,
-    PreeditFocusKind, PressKey, TextDiffRange, UiEventListener, WindCore,
+    AmendPhase, CandidateOverrideKind, CandidateUpdate, ConfigValue, EngineCommand, InputStatus,
+    KeyResult, KeySource, PreeditFocusKind, PressKey, TextDiffRange, UiEventListener, WindCore,
 };
 
 struct TempWorkspace {
@@ -1799,4 +1799,234 @@ fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
             assert!(r.char_start < r.char_end && r.char_end <= cp_len);
         }
     }
+}
+
+#[test]
+fn pin_hide_android_tiger_menu_uniffi_api_traditional_and_amend_safety() {
+    let ws = TempWorkspace::new("pin_hide_tiger");
+    ws.write_data(
+        "engine/tiger.dict.yaml",
+        concat!(
+            "...\n",
+            "人\t2289348\tjr\n",
+            "仅\t500000\tjr\n",
+            "件\t100000\tjr\n",
+            "写\t109315\twf\n",
+            "孤\t50000\tqq\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\nU\t孤\t-6.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        )
+        .as_bytes(),
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    let _ = type_touch(&core, "wfjr");
+    let win0 = core.candidates(0, 10);
+    assert_eq!(&win0.items[..3], &["写人", "写仅", "写件"]);
+
+    // 1. Long-press menu on #2 ("写仅") exposes Wave 3 pin_candidate, hide_candidate, delete, copy.
+    let menu = core.candidate_menu(1);
+    assert!(menu.iter().any(|m| m.action == "pin_candidate" && m.enabled));
+    assert!(menu.iter().any(|m| m.action == "hide_candidate" && m.enabled));
+    assert!(menu.iter().any(|m| m.action == "delete" && m.enabled));
+    assert!(menu.iter().any(|m| m.action == "copy" && m.enabled));
+
+    // 2. pin_candidate immediately refreshes via host.snapshot and moves "写仅" to #1.
+    let prev_updates = listener.candidate_updates_count();
+    assert!(core.candidate_menu_run(1, "pin_candidate".to_string()));
+    assert!(listener.candidate_updates_count() > prev_updates);
+    let win_pinned = core.candidates(0, 10);
+    assert_eq!(win_pinned.items[0], "写仅");
+    let ovs = core.list_candidate_overrides(Some("tiger".to_string()));
+    assert!(ovs.iter().any(|o| {
+        o.scheme == "tiger"
+            && o.code == "wfjr"
+            && o.surface == "写仅"
+            && o.kind == CandidateOverrideKind::Pin
+            && o.pin_slot == 1
+    }));
+
+    // 3. Reopening menu on pinned #1 offers unpin_candidate; running it restores "写人" to #1.
+    let menu_pinned = core.candidate_menu(0);
+    assert!(menu_pinned.iter().any(|m| m.action == "unpin_candidate" && m.enabled));
+    assert!(core.candidate_menu_run(0, "unpin_candidate".to_string()));
+    assert_eq!(core.candidates(0, 10).items[0], "写人");
+
+    // 4. pin_at:2 places "写件" at slot #2, and menu offers both unpin_candidate and pin_candidate.
+    assert!(core.candidate_menu_run(2, "pin_at:2".to_string()));
+    assert_eq!(&core.candidates(0, 10).items[..3], &["写人", "写件", "写仅"]);
+    let menu_slot2 = core.candidate_menu(1);
+    assert!(menu_slot2.iter().any(|m| m.action == "unpin_candidate"));
+    assert!(menu_slot2.iter().any(|m| m.action == "pin_candidate"));
+
+    // 5. Traditional output mode: Pin detection, unpin, and hide normalize to Simplified.
+    core.run_command(EngineCommand::ToggleS2t);
+    assert_eq!(&core.candidates(0, 10).items[..3], &["寫人", "寫件", "寫僅"]);
+    let trad_menu = core.candidate_menu(1);
+    assert!(
+        trad_menu.iter().any(|m| m.action == "unpin_candidate"),
+        "Traditional menu must detect canonical Simplified pin: {trad_menu:?}"
+    );
+    assert!(core.candidate_menu_run(1, "unpin_candidate".to_string()));
+    assert_eq!(&core.candidates(0, 10).items[..3], &["寫人", "寫僅", "寫件"]);
+
+    // Hide "寫僅" via menu -> code-scoped Tiger Hide ("wfjr") + immediate refresh.
+    assert!(core.candidate_menu_run(1, "hide_candidate".to_string()));
+    let after_hide = core.candidates(0, 10).items;
+    assert!(!after_hide.iter().any(|s| s == "寫僅"), "{after_hide:?}");
+    let ovs_hide = core.list_candidate_overrides(Some("tiger".to_string()));
+    assert!(ovs_hide.iter().any(|o| {
+        o.scheme == "tiger"
+            && o.code == "wfjr"
+            && o.surface == "写仅"
+            && o.kind == CandidateOverrideKind::Hide
+    }));
+
+    // 6. Direct UniFFI unhide_candidate + pin_candidate + unpin_candidate refresh active candidates.
+    assert!(core
+        .unhide_candidate("tiger".to_string(), Some("wfjr".to_string()), "寫僅".to_string())
+        .unwrap());
+    assert!(core.candidates(0, 10).items.iter().any(|s| s == "寫僅"));
+    let pin_entry = core
+        .pin_candidate("".to_string(), "wfjr".to_string(), "寫件".to_string(), 1)
+        .unwrap();
+    assert_eq!(pin_entry.scheme, "tiger");
+    assert_eq!(pin_entry.surface, "写件");
+    assert_eq!(pin_entry.pin_slot, 1);
+    assert_eq!(core.candidates(0, 10).items[0], "寫件");
+    assert!(core
+        .unpin_candidate("tiger".to_string(), "wfjr".to_string(), "写件".to_string())
+        .unwrap());
+    assert_eq!(core.candidates(0, 10).items[0], "寫人");
+
+    // 7. Amend mode safety: menu only exposes copy; pin/hide menu actions return false without mutating.
+    let ov_before_amend = core.list_candidate_overrides(None);
+    let _ = core.focus_amend_span(1);
+    assert_eq!(core.candidate_menu(0).len(), 1);
+    assert_eq!(core.candidate_menu(0)[0].action, "copy");
+    assert!(!core.candidate_menu_run(0, "pin_candidate".to_string()));
+    assert!(!core.candidate_menu_run(0, "hide_candidate".to_string()));
+    assert_eq!(core.list_candidate_overrides(None), ov_before_amend);
+    let _ = core.clear_composition();
+
+    // 8. Sole candidate safety: menu disables hide_candidate and menu_run rejects hiding the sole candidate.
+    core.run_command(EngineCommand::ToggleS2t);
+    let _ = type_touch(&core, "qq");
+    // Hide the raw-ASCII fallback "qq" so "孤" becomes the sole remaining candidate.
+    let _ = core
+        .hide_candidate("tiger".to_string(), Some("qq".to_string()), "qq".to_string())
+        .unwrap();
+    let sole_win = core.candidates(0, 10);
+    assert_eq!(sole_win.items, vec!["孤"]);
+    let sole_menu = core.candidate_menu(0);
+    assert!(sole_menu
+        .iter()
+        .any(|m| m.action == "hide_candidate" && !m.enabled));
+    assert!(!core.candidate_menu_run(0, "hide_candidate".to_string()));
+    assert_eq!(core.candidates(0, 10).items, vec!["孤"]);
+}
+
+#[test]
+fn pin_hide_android_mohu_zrm_global_vs_code_scoped() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("pin_hide_mohu");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "mohu_zrm".to_string(),
+        listener.clone(),
+    );
+    assert!(!core.is_fallback_engine());
+
+    // 1. Multi-char MohuZrm phrase (`kffa`): menu exposes both global hide_candidate and code-scoped hide_candidate_here.
+    let _ = type_touch(&core, "kffa");
+    let win = core.candidates(0, 10);
+    assert!(win.items.len() >= 2, "expected multiple candidates on kffa: {:?}", win.items);
+    let multi_idx = win
+        .items
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, t)| t.chars().count() >= 2)
+        .map(|(i, _)| i)
+        .expect("expected >=2-char MohuZrm candidate on kffa");
+    let target_word = win.items[multi_idx].clone();
+
+    let menu = core.candidate_menu(multi_idx as u32);
+    assert!(menu.iter().any(|m| m.action == "pin_candidate" && m.enabled));
+    assert!(menu.iter().any(|m| m.action == "hide_candidate" && m.enabled));
+    assert!(menu.iter().any(|m| m.action == "hide_candidate_here" && m.enabled));
+
+    // hide_candidate on MohuZrm multi-char -> global wildcard "*" hide + immediate refresh.
+    assert!(core.candidate_menu_run(multi_idx as u32, "hide_candidate".to_string()));
+    assert!(!core.candidates(0, 10).items.contains(&target_word));
+    let ovs = core.list_candidate_overrides(Some("mohu_zrm".to_string()));
+    assert!(ovs.iter().any(|o| {
+        o.scheme == "mohu_zrm"
+            && o.code == "*"
+            && o.surface == target_word
+            && o.kind == CandidateOverrideKind::Hide
+    }));
+
+    // Unhide globally, then test hide_candidate_here -> code-scoped ("kffa") hide only.
+    assert!(core
+        .unhide_candidate("mohu_zrm".to_string(), None, target_word.clone())
+        .unwrap());
+    let restored = core.candidates(0, 10).items;
+    let idx2 = restored
+        .iter()
+        .position(|s| *s == target_word)
+        .expect("unhidden phrase must reappear immediately");
+    assert!(core.candidate_menu_run(idx2 as u32, "hide_candidate_here".to_string()));
+    assert!(!core.candidates(0, 10).items.contains(&target_word));
+    let ovs_here = core.list_candidate_overrides(Some("mohu_zrm".to_string()));
+    assert!(ovs_here.iter().any(|o| {
+        o.scheme == "mohu_zrm"
+            && o.code == "kffa"
+            && o.surface == target_word
+            && o.kind == CandidateOverrideKind::Hide
+    }));
+    assert!(!ovs_here.iter().any(|o| o.code == "*" && o.surface == target_word));
+
+    // 2. Single-char MohuZrm candidate (`ni`) omits hide_candidate_here and uses code-scoped Hide ("ni").
+    let _ = core.clear_composition();
+    let _ = type_touch(&core, "ni");
+    let single_win = core.candidates(0, 10);
+    let single_idx = single_win
+        .items
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, t)| t.chars().count() == 1)
+        .map(|(i, _)| i)
+        .expect("single-char MohuZrm candidate");
+    let single_ch = single_win.items[single_idx].clone();
+    let single_menu = core.candidate_menu(single_idx as u32);
+    assert!(!single_menu.iter().any(|m| m.action == "hide_candidate_here"));
+    assert!(core.candidate_menu_run(single_idx as u32, "hide_candidate".to_string()));
+    assert!(!core.candidates(0, 10).items.contains(&single_ch));
+    let ovs_single = core.list_candidate_overrides(Some("mohu_zrm".to_string()));
+    assert!(ovs_single.iter().any(|o| {
+        o.scheme == "mohu_zrm"
+            && o.code == "ni"
+            && o.surface == single_ch
+            && o.kind == CandidateOverrideKind::Hide
+    }));
 }

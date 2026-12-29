@@ -381,6 +381,28 @@ pub struct CandidateMenuItemInfo {
     pub enabled: bool,
 }
 
+/// Explicit candidate hard-control kind (`Pin-at-N` or scoped/global `Hide`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CandidateOverrideKind {
+    Pin,
+    Hide,
+}
+
+/// Active candidate hard-control entry (`Pin-at-N` or scoped/global `Hide`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CandidateOverrideInfo {
+    /// Scheme id (`"tiger"` or `"mohu_zrm"`).
+    pub scheme: String,
+    /// Unprefixed lowercase ASCII code, or `"*"` for MohuZrm global multi-char hide.
+    pub code: String,
+    /// Canonical Simplified Chinese surface text.
+    pub surface: String,
+    pub kind: CandidateOverrideKind,
+    /// 1-based target slot (`1..=20`) when `kind == Pin`, or `0` when `kind == Hide`.
+    pub pin_slot: u8,
+    pub updated_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct InstalledSchemaInfo {
     pub id: String,

@@ -11,15 +11,15 @@ use std::sync::Arc;
 
 use engine::TigerMobileEngine;
 pub use types::{
-    AmendPhase, AmendUiInfo, CandidateMenuItemInfo, CandidateTooltipInfo, CandidateUpdate,
-    CandidateWindow, ConfigError, ConfigField, ConfigValue, DailyTotalInfo, DictImportInfo,
-    DictImportSectionInfo, EditOp, EmojiModuleInfo, EngineCommand, InputStatus,
-    InstalledSchemaInfo, KeyResult, KeySource, LayoutInfo, LeadingReadingInfo, PhraseInfo,
-    PreeditFocusKind, PreeditSegmentInfo, PressKey, QuickMixMembersInfo, SchemaDictItem,
-    SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind, SchemaSettingsInfo,
-    SchemeDeleteInfo, SchemeFormInfo, SchemeFormSet, SchemeImportInfo, SchemePreviewInfo,
-    StatsSummaryInfo, TextDiffRange, TextSegment, TooltipSectionStateInfo, UiEventListener,
-    UserWordInfo, UserWordPageInfo,
+    AmendPhase, AmendUiInfo, CandidateMenuItemInfo, CandidateOverrideInfo, CandidateOverrideKind,
+    CandidateTooltipInfo, CandidateUpdate, CandidateWindow, ConfigError, ConfigField, ConfigValue,
+    DailyTotalInfo, DictImportInfo, DictImportSectionInfo, EditOp, EmojiModuleInfo, EngineCommand,
+    InputStatus, InstalledSchemaInfo, KeyResult, KeySource, LayoutInfo, LeadingReadingInfo,
+    PhraseInfo, PreeditFocusKind, PreeditSegmentInfo, PressKey, QuickMixMembersInfo,
+    SchemaDictItem, SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind,
+    SchemaSettingsInfo, SchemeDeleteInfo, SchemeFormInfo, SchemeFormSet, SchemeImportInfo,
+    SchemePreviewInfo, StatsSummaryInfo, TextDiffRange, TextSegment, TooltipSectionStateInfo,
+    UiEventListener, UserWordInfo, UserWordPageInfo,
 };
 
 uniffi::setup_scaffolding!();
@@ -248,6 +248,56 @@ impl WindCore {
 
     pub fn candidate_menu_run(&self, index: u32, action: String) -> bool {
         self.inner.candidate_menu_run(index as usize, &action)
+    }
+
+    /// Pin `surface` at 1-based `pin_slot` (`1..=20`) for `(schema_id, code)` and refresh active
+    /// candidates via `host.snapshot`. Empty `schema_id` targets the active input scheme.
+    pub fn pin_candidate(
+        &self,
+        schema_id: String,
+        code: String,
+        surface: String,
+        pin_slot: u8,
+    ) -> Result<CandidateOverrideInfo, ConfigError> {
+        self.inner.pin_candidate(&schema_id, &code, &surface, pin_slot)
+    }
+
+    /// Remove an active `Pin` override for `(schema_id, code, surface)` and refresh active candidates.
+    pub fn unpin_candidate(
+        &self,
+        schema_id: String,
+        code: String,
+        surface: String,
+    ) -> Result<bool, ConfigError> {
+        self.inner.unpin_candidate(&schema_id, &code, &surface)
+    }
+
+    /// Hide `surface` for `(schema_id, code)` (or globally for `mohu_zrm` multi-char phrases when
+    /// `code` is `None`, `Some("")`, or `Some("*")`) and refresh active candidates.
+    pub fn hide_candidate(
+        &self,
+        schema_id: String,
+        code: Option<String>,
+        surface: String,
+    ) -> Result<CandidateOverrideInfo, ConfigError> {
+        self.inner
+            .hide_candidate(&schema_id, code.as_deref(), &surface)
+    }
+
+    /// Remove an active `Hide` override for `(schema_id, code, surface)` and refresh active candidates.
+    pub fn unhide_candidate(
+        &self,
+        schema_id: String,
+        code: Option<String>,
+        surface: String,
+    ) -> Result<bool, ConfigError> {
+        self.inner
+            .unhide_candidate(&schema_id, code.as_deref(), &surface)
+    }
+
+    /// List active `Pin` / `Hide` overrides (empty or `None` `schema_id` lists all schemes).
+    pub fn list_candidate_overrides(&self, schema_id: Option<String>) -> Vec<CandidateOverrideInfo> {
+        self.inner.list_candidate_overrides(schema_id.as_deref())
     }
 
     pub fn forget_user_habit(&self, query: String) -> Result<u64, ConfigError> {
