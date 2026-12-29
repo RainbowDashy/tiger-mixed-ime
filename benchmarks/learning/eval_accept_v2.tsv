@@ -1,0 +1,59 @@
+# tiger-mixed-ime Untouched Locked Acceptance Learning Stream v2 (eval_accept_v2.tsv)
+# Columns: stream_id	turn_kind	session_op	target_text	entity_tag	note
+# Policy: Fresh untouched locked acceptance suite pinned by SHA-256 in benchmarks/learning/manifest.json.
+#         100% zero sentence and entity overlap with dev_stream.tsv, eval_stream.tsv, eval_accept_v1.tsv,
+#         adversarial_hijack.tsv, benchmarks/external/chime_holdout.tsv, wanxiang_suite.tsv, and hufu_100.txt.
+# turn_kind: normal | entity_burst | trap_long | pref_flip | noise_undo | noise_keep
+# session_op: cont | idle_15s | reset | cold_reopen
+v2_b01	entity_burst	reset	苔痕花店	E:苔痕花店	首次独立出现
+v2_b01	entity_burst	cont	下班绕道去苔痕花店取花束	E:苔痕花店	同会话内嵌长句
+v2_b01	entity_burst	idle_15s	听说苔痕花店每周都会换鲜花	E:苔痕花店	停顿断链后长句复现
+v2_b01	normal	cont	下班前记得把工位桌面整理干净	-	常规办公句
+v2_b02	entity_burst	reset	谢临渊	E:谢临渊	人名首次出现
+v2_b02	entity_burst	idle_15s	请把发布清单抄送给谢临渊确认	E:谢临渊	人名停顿后复现
+v2_b02	entity_burst	cold_reopen	谢临渊在苔痕花店门口拍照	E:谢临渊|E:苔痕花店	冷重启后双专名协同
+v2_b02	entity_burst	cont	我刚帮谢临渊订了苔痕花店绿植	E:谢临渊|E:苔痕花店	双专名长句协同复现
+v2_t01	pref_flip	reset	申明	P:申明	独立短词偏好切换
+v2_t01	pref_flip	reset	申明	P:申明	二次确认独立短词
+v2_t01	trap_long	reset	项目组正式发表了开源许可声明	T:声明	同音已知词长句抗劫持
+v2_t01	trap_long	cont	接口文档里写明了所有前置声明	T:声明	声明长句复测
+v2_t02	pref_flip	reset	法制	P:法制	独立短词偏好切换
+v2_t02	pref_flip	reset	法制	P:法制	二次确认独立短词
+v2_t02	trap_long	reset	现代社会治理离不开完善的法治体系	T:法治	同音已知强词长句抗劫持
+v2_t02	trap_long	cont	各方都应当坚守公平正义的法治原则	T:法治	法治搭配长句抗劫持
+v2_b03	entity_burst	reset	桐音书屋	E:桐音书屋	场馆专名首次出现
+v2_b03	entity_burst	idle_15s	周日下午的读书会在桐音书屋举办	E:桐音书屋	场馆长句二次复现
+v2_b03	entity_burst	cold_reopen	桐音书屋二层有安静的阅览区	E:桐音书屋	冷重启后场馆复现
+v2_b03	normal	cont	先把临时构建产物删掉再重新打包	-	常规工程句
+v2_b04	entity_burst	reset	温叙白	E:温叙白	人名首次出现
+v2_b04	entity_burst	idle_15s	周二上午由温叙白牵头方案评审	E:温叙白	人名二次长句复现
+v2_b04	entity_burst	cont	温叙白和谢临渊约在桐音书屋看书	E:温叙白|E:谢临渊|E:桐音书屋	三专名长句协同复现
+v2_n01	noise_undo	reset	今天核对了所有配置模板的字段类型	-	误触后退格撤回测试
+v2_n01	normal	cont	明天上午抽查各集群的延迟分位曲线	-	撤回后常规句
+v2_b05	entity_burst	reset	玄雀插件	E:玄雀插件	工具名首次出现
+v2_b05	entity_burst	idle_15s	新版快捷键已经集成到玄雀插件里	E:玄雀插件	工具名二次复现
+v2_b05	entity_burst	cold_reopen	安装玄雀插件就能查看实时指标	E:玄雀插件	冷重启后三次复现
+v2_b06	entity_burst	reset	清晏内核	E:清晏内核	系统代号首次出现
+v2_b06	entity_burst	cont	清晏内核已经承载全部核心请求	E:清晏内核	同会话长句复现
+v2_b06	entity_burst	idle_15s	温叙白用玄雀插件诊断清晏内核状态	E:温叙白|E:玄雀插件|E:清晏内核	停顿后三专名长句
+v2_b07	entity_burst	reset	砚池茶室	E:砚池茶室	地点专名首次出现
+v2_b07	entity_burst	idle_15s	周末和老同学去砚池茶室品茗	E:砚池茶室	地点专名二次复现
+v2_b07	entity_burst	cold_reopen	砚池茶室窗外就是一片青竹林	E:砚池茶室	冷重启后三次复现
+v2_t03	pref_flip	reset	考查	P:考查	独立词偏好切换
+v2_t03	trap_long	reset	调研团队专程赴一线开展实地考察	T:考察	同音已知强词长句抗劫持
+v2_t04	pref_flip	reset	渡过	P:渡过	独立词偏好切换
+v2_t04	trap_long	reset	大家围坐炉火旁度过了难忘夜晚	T:度过	同音已知强词长句抗劫持
+v2_b08	entity_burst	reset	松风面坊	E:松风面坊	地点专名首次出现
+v2_b08	entity_burst	idle_15s	中午和伙伴去松风面坊吃浇头面	E:松风面坊	地点专名二次复现
+v2_b08	entity_burst	cold_reopen	谢临渊和温叙白常在松风面坊小聚	E:谢临渊|E:温叙白|E:松风面坊	冷重启后三专名长句
+v2_n02	noise_keep	reset	发版之前先核对校验摘要是否正确	-	未撤回误触噪声样本
+v2_n02	normal	cont	确认持续集成任务没有新增失败用例	-	噪声后常规句
+v2_m01	normal	reset	定时作业会在午夜自动清理过期索引	-	常规技术句
+v2_m02	normal	cont	这套数据结构全程保持零拷贝读取	-	常规评审句
+v2_m03	normal	idle_15s	晚饭后沿河边步道慢走半个小时	-	常规生活句
+v2_m04	normal	cont	明早起风降温出门记得拉好拉链	-	常规提醒句
+v2_m05	normal	reset	请把容量评估摘要补充进周报文档	-	常规办公句
+v2_m06	normal	cont	复现间歇抖动前先打开采样追踪开关	-	常规排障句
+v2_r01	entity_burst	cold_reopen	谢临渊在砚池茶室用玄雀插件维护清晏内核	E:谢临渊|E:砚池茶室|E:玄雀插件|E:清晏内核	终局冷重启四专名大考
+v2_r02	trap_long	reset	公开声明应当严格遵循基本法治精神	T:声明|T:法治	终局双抗劫持复测
+v2_r03	trap_long	reset	实地考察帮助团队顺利度过难关	T:考察|T:度过	终局双抗劫持复测

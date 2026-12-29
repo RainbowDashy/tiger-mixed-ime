@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bench_common::{
-    char_to_action, encode_selective_aux, encode_sentence, filter_full_candidates, load_corpus,
-    normalize_target_sentence, strip_spaces, wilson_95_ci, ArgCursor, CodeMode, Rng64,
-    SentenceCase,
+    char_to_action, encode_selective_aux, encode_sentence, filter_full_candidates,
+    normalize_target_sentence, parse_corpus_bytes, strip_spaces, wilson_95_ci, ArgCursor,
+    CodeMode, Rng64, SentenceCase,
 };
 use serde::{Deserialize, Serialize};
 use tiger_core::learning::is_symmetry_only_diff;
@@ -117,12 +117,28 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct HoldoutManifestEntry {
+    id: String,
+    #[allow(dead_code)]
+    path: String,
+    sha256: String,
+    is_adversarial: bool,
+    expected_cases: usize,
+    #[serde(default)]
+    max_skipped: usize,
+    #[allow(dead_code)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct StreamManifestEntry {
     id: String,
     #[allow(dead_code)]
     path: String,
     role: String,
     sha256: String,
+    #[serde(default)]
+    required_holdout_ids: Vec<String>,
     #[allow(dead_code)]
     description: Option<String>,
 }
@@ -131,6 +147,8 @@ struct StreamManifestEntry {
 struct StreamManifest {
     schema_version: u32,
     streams: Vec<StreamManifestEntry>,
+    #[serde(default)]
+    holdouts: Vec<HoldoutManifestEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +157,7 @@ struct ResolvedStreamIdentity {
     manifest_id: Option<String>,
     manifest_verified: bool,
     manifest_path: Option<String>,
+    required_holdout_ids: Vec<String>,
 }
 
 fn load_stream_manifest(path: &Path) -> Result<StreamManifest, String> {
@@ -146,17 +165,38 @@ fn load_stream_manifest(path: &Path) -> Result<StreamManifest, String> {
         .map_err(|e| format!("failed reading stream manifest {}: {e}", path.display()))?;
     let manifest: StreamManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("failed parsing stream manifest {}: {e}", path.display()))?;
-    if manifest.schema_version != 1 {
+    if !(1..=2).contains(&manifest.schema_version) {
         return Err(format!(
-            "unsupported stream manifest schema_version {} in {} (expected 1)",
+            "unsupported stream manifest schema_version {} in {} (expected 1 or 2)",
             manifest.schema_version,
             path.display()
         ));
     }
+    let valid_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    for entry in &manifest.streams {
+        if !valid_sha(&entry.sha256) {
+            return Err(format!(
+                "invalid sha256 '{}' for stream '{}' in {} (expected 64 hex chars)",
+                entry.sha256,
+                entry.id,
+                path.display()
+            ));
+        }
+    }
+    for entry in &manifest.holdouts {
+        if !valid_sha(&entry.sha256) {
+            return Err(format!(
+                "invalid sha256 '{}' for holdout '{}' in {} (expected 64 hex chars)",
+                entry.sha256,
+                entry.id,
+                path.display()
+            ));
+        }
+    }
     Ok(manifest)
 }
 
-/// M9: Resolve stream identity strictly from its verified SHA-256 digest in a versioned manifest.
+/// M9/M5: Resolve stream identity strictly from its verified SHA-256 digest in a versioned manifest.
 /// Filenames NEVER grant `eval_locked` status; any unrecognized digest is classified as `custom`.
 fn resolve_stream_identity(
     stream_sha256: &str,
@@ -174,6 +214,7 @@ fn resolve_stream_identity(
                 manifest_id: Some(entry.id.clone()),
                 manifest_verified: true,
                 manifest_path: mpath_str,
+                required_holdout_ids: entry.required_holdout_ids.clone(),
             };
         }
         return ResolvedStreamIdentity {
@@ -181,6 +222,7 @@ fn resolve_stream_identity(
             manifest_id: None,
             manifest_verified: false,
             manifest_path: mpath_str,
+            required_holdout_ids: Vec::new(),
         };
     }
     ResolvedStreamIdentity {
@@ -188,6 +230,157 @@ fn resolve_stream_identity(
         manifest_id: None,
         manifest_verified: false,
         manifest_path: None,
+        required_holdout_ids: Vec::new(),
+    }
+}
+
+/// M5: Evaluate manifest-pinned holdout coverage, duplicate detection, and skip limits before
+/// certifying `acceptance_suite_complete`.
+fn evaluate_acceptance_holdout_coverage(
+    release_gated: bool,
+    stream_identity: &ResolvedStreamIdentity,
+    check_prefix_reuse: bool,
+    learning_waterfall: bool,
+    manifest_opt: Option<&StreamManifest>,
+    holdouts: &[HoldoutPairedSummary],
+) -> (bool, Vec<String>) {
+    let mut issues: Vec<String> = Vec::new();
+    let mut seen_sha: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for h in holdouts {
+        let sha_lc = h.sha256.to_ascii_lowercase();
+        if !seen_sha.insert(sha_lc) {
+            issues.push(format!("duplicate holdout corpus digest for '{}'", h.corpus));
+        }
+        if let Some(ref id) = h.manifest_id {
+            if !seen_ids.insert(id.clone()) {
+                issues.push(format!("duplicate manifest holdout id '{id}'"));
+            }
+        }
+        if let Some(manifest) = manifest_opt {
+            if let Some(ref id) = h.manifest_id {
+                if let Some(entry) = manifest.holdouts.iter().find(|e| e.id == *id) {
+                    if h.evaluated + h.skipped != entry.expected_cases {
+                        issues.push(format!(
+                            "holdout '{id}' case count {} != expected {}",
+                            h.evaluated + h.skipped,
+                            entry.expected_cases
+                        ));
+                    }
+                    if h.skipped > entry.max_skipped {
+                        issues.push(format!(
+                            "holdout '{id}' skipped {} > max_skipped {}",
+                            h.skipped, entry.max_skipped
+                        ));
+                    }
+                    if h.evaluated == 0 {
+                        issues.push(format!("holdout '{id}' evaluated 0 cases"));
+                    }
+                }
+            }
+        }
+    }
+
+    if !release_gated {
+        issues.push("run is not release_gated".to_string());
+    }
+    if !(stream_identity.manifest_verified && stream_identity.role == "eval_locked") {
+        issues.push("stream is not a manifest-verified eval_locked corpus".to_string());
+    }
+    if !check_prefix_reuse {
+        issues.push("--check-prefix-reuse not enabled".to_string());
+    }
+    if !learning_waterfall {
+        issues.push("--learning-waterfall not enabled".to_string());
+    }
+    if stream_identity.required_holdout_ids.is_empty() {
+        issues.push("manifest stream entry does not pin required_holdout_ids".to_string());
+    } else {
+        for req_id in &stream_identity.required_holdout_ids {
+            match holdouts
+                .iter()
+                .find(|h| h.manifest_verified && h.manifest_id.as_deref() == Some(req_id.as_str()))
+            {
+                None => issues.push(format!("missing required manifest holdout '{req_id}'")),
+                Some(h) if h.evaluated == 0 => {
+                    issues.push(format!("required holdout '{req_id}' evaluated 0 cases"))
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let has_verified_general = holdouts
+        .iter()
+        .any(|h| h.manifest_verified && !h.is_adversarial && h.evaluated > 0);
+    let has_verified_adv = holdouts
+        .iter()
+        .any(|h| h.manifest_verified && h.is_adversarial && h.evaluated > 0);
+    if !has_verified_general {
+        issues.push("no manifest-verified general holdout evaluated".to_string());
+    }
+    if !has_verified_adv {
+        issues.push("no manifest-verified adversarial holdout evaluated".to_string());
+    }
+    (issues.is_empty(), issues)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct JointCompletionStats {
+    joint_eligible_turns: usize,
+    nolearn_only_eligible_turns: usize,
+    learn_only_eligible_turns: usize,
+    nolearn_completion_rate: Option<f64>,
+    learn_completion_rate: Option<f64>,
+    completion_rate_non_regressing: Option<bool>,
+}
+
+/// M6: Compute comparative completion rates strictly over the jointly eligible turn intersection
+/// (`nl_elig[i] && learn_elig[i]`), reporting unmatched eligibility separately and returning
+/// `None` when the intersection is empty.
+fn compute_joint_completion_stats(
+    nl_elig: &[bool],
+    nl_comp: &[bool],
+    learn_elig: &[bool],
+    learn_comp: &[bool],
+) -> JointCompletionStats {
+    let n = nl_elig.len().min(nl_comp.len()).min(learn_elig.len()).min(learn_comp.len());
+    let (mut joint_elig, mut nl_only, mut learn_only) = (0usize, 0usize, 0usize);
+    let (mut nl_hit, mut learn_hit) = (0usize, 0usize);
+    for i in 0..n {
+        match (nl_elig[i], learn_elig[i]) {
+            (true, true) => {
+                joint_elig += 1;
+                if nl_comp[i] {
+                    nl_hit += 1;
+                }
+                if learn_comp[i] {
+                    learn_hit += 1;
+                }
+            }
+            (true, false) => nl_only += 1,
+            (false, true) => learn_only += 1,
+            (false, false) => {}
+        }
+    }
+    if joint_elig == 0 {
+        JointCompletionStats {
+            joint_eligible_turns: 0,
+            nolearn_only_eligible_turns: nl_only,
+            learn_only_eligible_turns: learn_only,
+            nolearn_completion_rate: None,
+            learn_completion_rate: None,
+            completion_rate_non_regressing: None,
+        }
+    } else {
+        let d = joint_elig as f64;
+        JointCompletionStats {
+            joint_eligible_turns: joint_elig,
+            nolearn_only_eligible_turns: nl_only,
+            learn_only_eligible_turns: learn_only,
+            nolearn_completion_rate: Some(nl_hit as f64 / d),
+            learn_completion_rate: Some(learn_hit as f64 / d),
+            completion_rate_non_regressing: Some(learn_hit >= nl_hit),
+        }
     }
 }
 
@@ -561,7 +754,7 @@ fn normalized_key(text: &str) -> String {
 
 fn validate_holdout_disjointness(
     turns: &[StreamTurn],
-    holdout_corpora: &[(PathBuf, Vec<SentenceCase>)],
+    holdout_corpora: &[(PathBuf, String, Vec<SentenceCase>)],
     stream_path: &Path,
 ) -> Result<(), String> {
     let stream_norm: HashSet<String> = turns
@@ -569,7 +762,7 @@ fn validate_holdout_disjointness(
         .map(|t| normalized_key(&t.target_text))
         .filter(|s| !s.is_empty())
         .collect();
-    for (hp, cases) in holdout_corpora {
+    for (hp, _, cases) in holdout_corpora {
         for case in cases {
             for alt in &case.alternatives {
                 let norm = normalized_key(alt);
@@ -1374,9 +1567,12 @@ struct ReoccurSummary {
     occ3_plus: OccBucket,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct HoldoutPairedSummary {
     corpus: String,
+    manifest_id: Option<String>,
+    manifest_verified: bool,
+    sha256: String,
     is_adversarial: bool,
     evaluated: usize,
     skipped: usize,
@@ -1393,7 +1589,7 @@ struct HoldoutPairedSummary {
     regressions: Vec<RegressionCase>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct RegressionCase {
     category: String,
     expected: String,
@@ -1433,6 +1629,8 @@ struct LearningBenchReport {
     persona: String,
     release_gated: bool,
     acceptance_suite_complete: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    acceptance_coverage_issues: Vec<String>,
     noise_keep_rate: f64,
     noise_keep_requested: usize,
     noise_keep_realized: usize,
@@ -1464,11 +1662,14 @@ struct LearningBenchReport {
     overhead_kspc_delta_ci95: Option<(f64, f64)>,
     nolearn_target_eligible_turns: usize,
     learn_target_eligible_turns: usize,
+    joint_eligible_turns: usize,
+    nolearn_only_eligible_turns: usize,
+    learn_only_eligible_turns: usize,
     nolearn_prescribed_wrong_turns: usize,
     learn_prescribed_wrong_turns: usize,
-    nolearn_completion_rate: f64,
-    learn_completion_rate: f64,
-    completion_rate_non_regressing: bool,
+    nolearn_completion_rate: Option<f64>,
+    learn_completion_rate: Option<f64>,
+    completion_rate_non_regressing: Option<bool>,
     completed_paired_turns: usize,
     completed_paired_coverage: f64,
     nolearn_completed_overhead_kspc: Option<f64>,
@@ -1510,12 +1711,15 @@ struct StreamPassResult {
     overhead_pairs: Vec<Option<(usize, usize)>>,
     completed_overhead_pairs: Vec<Option<(usize, usize)>>,
     penalized_overhead_pairs: Vec<Option<(usize, usize)>>,
+    target_eligible: Vec<bool>,
+    target_completed: Vec<bool>,
     evaluated: usize,
     skipped: usize,
     total_actions: usize,
     total_chars: usize,
     intervened_turns: usize,
     target_eligible_turns: usize,
+    #[allow(dead_code)]
     target_completed_turns: usize,
     prescribed_wrong_turns: usize,
     failed_corrections: usize,
@@ -1557,6 +1761,8 @@ fn simulate_stream_pass(
     let mut overhead_pairs = Vec::with_capacity(turns.len());
     let mut completed_overhead_pairs = Vec::with_capacity(turns.len());
     let mut penalized_overhead_pairs = Vec::with_capacity(turns.len());
+    let mut target_eligible_vec = Vec::with_capacity(turns.len());
+    let mut target_completed_vec = Vec::with_capacity(turns.len());
     let mut evaluated = 0usize;
     let mut skipped = 0usize;
     let mut total_actions = 0usize;
@@ -1602,6 +1808,8 @@ fn simulate_stream_pass(
             overhead_pairs.push(None);
             completed_overhead_pairs.push(None);
             penalized_overhead_pairs.push(None);
+            target_eligible_vec.push(false);
+            target_completed_vec.push(false);
             continue;
         };
         evaluated += 1;
@@ -2026,6 +2234,8 @@ fn simulate_stream_pass(
         completed_overhead_pairs.push(target_completed.then_some((turn_overhead, n_chars)));
         let pen_overhead = turn_overhead + if turn_failed { 2 * n_chars } else { 0 };
         penalized_overhead_pairs.push(target_eligible.then_some((pen_overhead, n_chars)));
+        target_eligible_vec.push(target_eligible);
+        target_completed_vec.push(target_completed);
     }
 
     StreamPassResult {
@@ -2034,6 +2244,8 @@ fn simulate_stream_pass(
         overhead_pairs,
         completed_overhead_pairs,
         penalized_overhead_pairs,
+        target_eligible: target_eligible_vec,
+        target_completed: target_completed_vec,
         evaluated,
         skipped,
         total_actions,
@@ -2172,15 +2384,20 @@ fn print_human(r: &LearningBenchReport) {
         fmt_opt_ci(r.overhead_kspc_delta_ci95),
         r.intervention_rate * 100.0,
     );
+    let fmt_opt_pct = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |x| format!("{:.2}%", x * 100.0));
+    let fmt_opt_bool = |v: Option<bool>| v.map_or_else(|| "N/A".to_string(), |b| b.to_string());
     println!(
-        "Completion   : rate={:.2}% ({} elig, {} prescr_wrong) vs NOLEARN {:.2}% ({} elig, {} prescr_wrong), non_regressing={} | failed_corr={}/{} | paired={}/{:.1}% | completed_oh={} (delta={} {}) | penalized_oh={} (delta={} {})",
-        r.learn_completion_rate * 100.0,
+        "Completion   : joint_rate={} vs NOLEARN {} (joint_elig={}, nl_only={}, learn_only={}, nl_elig={}, learn_elig={}, prescr_wrong={}/{}), non_regressing={} | failed_corr={}/{} | paired={}/{:.1}% | completed_oh={} (delta={} {}) | penalized_oh={} (delta={} {})",
+        fmt_opt_pct(r.learn_completion_rate),
+        fmt_opt_pct(r.nolearn_completion_rate),
+        r.joint_eligible_turns,
+        r.nolearn_only_eligible_turns,
+        r.learn_only_eligible_turns,
+        r.nolearn_target_eligible_turns,
         r.learn_target_eligible_turns,
         r.learn_prescribed_wrong_turns,
-        r.nolearn_completion_rate * 100.0,
-        r.nolearn_target_eligible_turns,
         r.nolearn_prescribed_wrong_turns,
-        r.completion_rate_non_regressing,
+        fmt_opt_bool(r.completion_rate_non_regressing),
         r.learn_failed_corrections,
         r.nolearn_failed_corrections,
         r.completed_paired_turns,
@@ -2343,10 +2560,13 @@ fn run() -> Result<ExitCode, String> {
         loaded_manifest.as_ref().map(|(p, m)| (p.as_path(), m)),
     );
 
-    let mut holdout_corpora: Vec<(PathBuf, Vec<SentenceCase>)> = Vec::new();
+    let mut holdout_corpora: Vec<(PathBuf, String, Vec<SentenceCase>)> = Vec::new();
     for hp in &args.holdout_paths {
-        let cases = load_corpus(hp, None)?;
-        holdout_corpora.push((hp.clone(), cases));
+        let bytes = fs::read(hp)
+            .map_err(|e| format!("failed reading holdout {}: {e}", hp.display()))?;
+        let digest = sha256_hex(&bytes);
+        let cases = parse_corpus_bytes(&bytes, hp, None)?;
+        holdout_corpora.push((hp.clone(), digest, cases));
     }
 
     // M13: Enforce strict normalized sentence disjointness between stream turns and every holdout corpus.
@@ -2397,7 +2617,7 @@ fn run() -> Result<ExitCode, String> {
 
     let nl_holdouts: Vec<Vec<(bool, String, String, Option<String>, f64, usize)>> = holdout_corpora
         .iter()
-        .map(|(_, cases)| {
+        .map(|(_, _, cases)| {
             eval_holdout_once(&engine, cases, &nl_cfg, args.code_mode, args.scheme, &mut probe_mutation_errs)
         })
         .collect();
@@ -2467,17 +2687,25 @@ fn run() -> Result<ExitCode, String> {
     let mut general_holdout_unadjudicated_hijacks = 0usize;
     let mut empty_holdout_gate_failed = false;
 
-    for ((hp, cases), nl_res) in holdout_corpora.iter().zip(&nl_holdouts) {
+    for ((hp, h_sha256, cases), nl_res) in holdout_corpora.iter().zip(&nl_holdouts) {
         let corpus_str = hp.display().to_string();
         let post_res = eval_holdout_once(&engine, cases, &cfg, args.code_mode, args.scheme, &mut probe_mutation_errs);
-        let is_adv = hp
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("adversarial"))
-            || (!cases.is_empty()
-                && cases
-                    .iter()
-                    .all(|c| c.category.starts_with("adversarial") || c.category.starts_with("trap")));
+        let manifest_holdout = loaded_manifest.as_ref().and_then(|(_, m)| {
+            m.holdouts
+                .iter()
+                .find(|e| e.sha256.eq_ignore_ascii_case(h_sha256))
+        });
+        let is_adv = if let Some(mh) = manifest_holdout {
+            mh.is_adversarial
+        } else {
+            hp.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("adversarial"))
+                || (!cases.is_empty()
+                    && cases
+                        .iter()
+                        .all(|c| c.category.starts_with("adversarial") || c.category.starts_with("trap")))
+        };
         let (mut nl_hits, mut pl_hits, mut skipped) = (0usize, 0usize, 0usize);
         let (mut n11, mut n10, mut n01, mut n00) = (0usize, 0usize, 0usize, 0usize);
         let mut regressions = Vec::new();
@@ -2585,6 +2813,9 @@ fn run() -> Result<ExitCode, String> {
         let d = evaluated.max(1) as f64;
         holdout_paired.push(HoldoutPairedSummary {
             corpus: corpus_str,
+            manifest_id: manifest_holdout.map(|mh| mh.id.clone()),
+            manifest_verified: manifest_holdout.is_some(),
+            sha256: h_sha256.clone(),
             is_adversarial: is_adv,
             evaluated,
             skipped,
@@ -2619,17 +2850,14 @@ fn run() -> Result<ExitCode, String> {
     let overhead_kspc = oh_paired.learn_ratio.unwrap_or(0.0);
     let overhead_kspc_delta = oh_paired.delta.unwrap_or(0.0);
 
-    // M7: Completion rate uses target-eligible turns (excluding realized prescribed `NoiseKeep`).
-    let nl_completion_rate = if nl_pass.target_eligible_turns > 0 {
-        nl_pass.target_completed_turns as f64 / nl_pass.target_eligible_turns as f64
-    } else {
-        0.0
-    };
-    let learn_completion_rate = if learn_pass.target_eligible_turns > 0 {
-        learn_pass.target_completed_turns as f64 / learn_pass.target_eligible_turns as f64
-    } else {
-        0.0
-    };
+    // M6 (Round-5): Compute comparative completion rates strictly over the jointly eligible
+    // turn intersection (`nl_elig[i] && learn_elig[i]`), reporting unmatched counts separately.
+    let joint_comp = compute_joint_completion_stats(
+        &nl_pass.target_eligible,
+        &nl_pass.target_completed,
+        &learn_pass.target_eligible,
+        &learn_pass.target_completed,
+    );
 
     // M6: Both completed_overhead_kspc point estimate and 95% CI use the EXACT SAME jointly
     // completed turn population (reporting paired coverage & `None` when empty).
@@ -2671,16 +2899,17 @@ fn run() -> Result<ExitCode, String> {
     let prefix_reuse_parity_errs = learn_pass.prefix_reuse_coverage.total_errs();
     let total_commit_verify_errs = nl_pass.commit_verify_errs + learn_pass.commit_verify_errs;
     let release_gated = !args.exploratory_noise;
-    // M9: Distinguish release-gate enforcement from full acceptance-suite coverage.
-    let has_general_holdout = holdout_paired.iter().any(|h| !h.is_adversarial && h.evaluated > 0);
-    let has_adv_holdout = holdout_paired.iter().any(|h| h.is_adversarial && h.evaluated > 0);
-    let acceptance_suite_complete = release_gated
-        && stream_identity.manifest_verified
-        && stream_identity.role == "eval_locked"
-        && args.check_prefix_reuse
-        && args.learning_waterfall
-        && has_general_holdout
-        && has_adv_holdout;
+    // M5 (Round-5): Certify `acceptance_suite_complete` ONLY when the locked stream AND EVERY
+    // required manifest-pinned holdout match by SHA-256 with expected case count, allowed skips,
+    // and zero duplicates.
+    let (acceptance_suite_complete, acceptance_coverage_issues) = evaluate_acceptance_holdout_coverage(
+        release_gated,
+        &stream_identity,
+        args.check_prefix_reuse,
+        args.learning_waterfall,
+        loaded_manifest.as_ref().map(|(_, m)| m),
+        &holdout_paired,
+    );
     let report = LearningBenchReport {
         timestamp_unix,
         tag: args.tag.clone(),
@@ -2692,6 +2921,7 @@ fn run() -> Result<ExitCode, String> {
         persona: args.persona.as_str().to_string(),
         release_gated,
         acceptance_suite_complete,
+        acceptance_coverage_issues,
         noise_keep_rate: args.noise_keep_rate,
         noise_keep_requested: learn_pass.noise_keep_requested,
         noise_keep_realized: learn_pass.noise_keep_realized,
@@ -2723,11 +2953,14 @@ fn run() -> Result<ExitCode, String> {
         overhead_kspc_delta_ci95: oh_paired.delta_ci95,
         nolearn_target_eligible_turns: nl_pass.target_eligible_turns,
         learn_target_eligible_turns: learn_pass.target_eligible_turns,
+        joint_eligible_turns: joint_comp.joint_eligible_turns,
+        nolearn_only_eligible_turns: joint_comp.nolearn_only_eligible_turns,
+        learn_only_eligible_turns: joint_comp.learn_only_eligible_turns,
         nolearn_prescribed_wrong_turns: nl_pass.prescribed_wrong_turns,
         learn_prescribed_wrong_turns: learn_pass.prescribed_wrong_turns,
-        nolearn_completion_rate: nl_completion_rate,
-        learn_completion_rate,
-        completion_rate_non_regressing: learn_completion_rate >= nl_completion_rate,
+        nolearn_completion_rate: joint_comp.nolearn_completion_rate,
+        learn_completion_rate: joint_comp.learn_completion_rate,
+        completion_rate_non_regressing: joint_comp.completion_rate_non_regressing,
         completed_paired_turns: completed_paired.paired_turns,
         completed_paired_coverage,
         nolearn_completed_overhead_kspc: completed_paired.nolearn_ratio,
@@ -2910,20 +3143,51 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let manifest = StreamManifest {
-            schema_version: 1,
+            schema_version: 2,
+            holdouts: vec![
+                HoldoutManifestEntry {
+                    id: "chime_v1".into(),
+                    path: "benchmarks/external/chime_holdout.tsv".into(),
+                    sha256: sha256_hex(b"chime-bytes"),
+                    is_adversarial: false,
+                    expected_cases: 1010,
+                    max_skipped: 0,
+                    description: None,
+                },
+                HoldoutManifestEntry {
+                    id: "wanxiang_v1".into(),
+                    path: "benchmarks/external/wanxiang_suite.tsv".into(),
+                    sha256: sha256_hex(b"wanxiang-bytes"),
+                    is_adversarial: false,
+                    expected_cases: 399,
+                    max_skipped: 0,
+                    description: None,
+                },
+                HoldoutManifestEntry {
+                    id: "adv_v1".into(),
+                    path: "benchmarks/learning/adversarial_hijack.tsv".into(),
+                    sha256: sha256_hex(b"adv-bytes"),
+                    is_adversarial: true,
+                    expected_cases: 32,
+                    max_skipped: 0,
+                    description: None,
+                },
+            ],
             streams: vec![
                 StreamManifestEntry {
                     id: "dev_v1".into(),
                     path: "benchmarks/learning/dev_stream.tsv".into(),
                     role: "dev".into(),
                     sha256: sha256_hex(b"dev-bytes"),
+                    required_holdout_ids: vec![],
                     description: None,
                 },
                 StreamManifestEntry {
-                    id: "eval_accept_v1".into(),
-                    path: "benchmarks/learning/eval_accept_v1.tsv".into(),
+                    id: "eval_accept_v2".into(),
+                    path: "benchmarks/learning/eval_accept_v2.tsv".into(),
                     role: "eval_locked".into(),
                     sha256: sha256_hex(b"locked-bytes"),
+                    required_holdout_ids: vec!["chime_v1".into(), "wanxiang_v1".into(), "adv_v1".into()],
                     description: None,
                 },
             ],
@@ -2934,10 +3198,91 @@ mod tests {
         assert!(id_dev.manifest_verified && id_dev.manifest_id.as_deref() == Some("dev_v1"));
         let id_locked = resolve_stream_identity(&sha256_hex(b"locked-bytes"), Some((mpath, &manifest)));
         assert_eq!(id_locked.role, "eval_locked");
-        assert!(id_locked.manifest_verified && id_locked.manifest_id.as_deref() == Some("eval_accept_v1"));
+        assert!(id_locked.manifest_verified && id_locked.manifest_id.as_deref() == Some("eval_accept_v2"));
         let id_spoof = resolve_stream_identity(&sha256_hex(b"tampered-eval-copy"), Some((mpath, &manifest)));
         assert_eq!(id_spoof.role, "custom");
         assert!(!id_spoof.manifest_verified && id_spoof.manifest_id.is_none());
+
+        // Round-5 M5: Manifest-pinned holdout coverage catches missing Wanxiang, spoofed tiny
+        // corpora, duplicate holdouts, and unexpected skips before certifying `acceptance_suite_complete`.
+        let mk_h = |id: Option<&str>, sha: &str, adv: bool, eval: usize, skip: usize| HoldoutPairedSummary {
+            corpus: id.unwrap_or("custom.tsv").into(),
+            manifest_id: id.map(str::to_string),
+            manifest_verified: id.is_some(),
+            sha256: sha.into(),
+            is_adversarial: adv,
+            evaluated: eval,
+            skipped: skip,
+            nolearn_top1_hits: eval,
+            postlearn_top1_hits: eval,
+            nolearn_top1_rate: 1.0,
+            postlearn_top1_rate: 1.0,
+            n11: eval,
+            n10: 0,
+            n01: 0,
+            n00: 0,
+            mcnemar_p: 1.0,
+            clopper_pearson_n10_upper95: Some(0.01),
+            regressions: vec![],
+        };
+        let h_chime = mk_h(Some("chime_v1"), &sha256_hex(b"chime-bytes"), false, 1010, 0);
+        let h_wx = mk_h(Some("wanxiang_v1"), &sha256_hex(b"wanxiang-bytes"), false, 399, 0);
+        let h_adv = mk_h(Some("adv_v1"), &sha256_hex(b"adv-bytes"), true, 32, 0);
+        let (ok_full, iss_full) = evaluate_acceptance_holdout_coverage(
+            true, &id_locked, true, true, Some(&manifest), &[h_chime.clone(), h_wx.clone(), h_adv.clone()],
+        );
+        assert!(ok_full && iss_full.is_empty(), "M5: complete manifest holdouts must pass, got {iss_full:?}");
+        // Omitting Wanxiang MUST fail!
+        let (ok_no_wx, _) = evaluate_acceptance_holdout_coverage(
+            true, &id_locked, true, true, Some(&manifest), &[h_chime.clone(), h_adv.clone()],
+        );
+        assert!(!ok_no_wx, "M5: omitting required wanxiang holdout must NOT certify acceptance_suite_complete");
+        // Duplicate holdouts MUST fail!
+        let (ok_dup, _) = evaluate_acceptance_holdout_coverage(
+            true, &id_locked, true, true, Some(&manifest), &[h_chime.clone(), h_chime.clone(), h_wx.clone(), h_adv.clone()],
+        );
+        assert!(!ok_dup, "M5: duplicate holdout must fail acceptance coverage");
+        // Unexpected skip MUST fail!
+        let h_wx_skip = mk_h(Some("wanxiang_v1"), &sha256_hex(b"wanxiang-bytes"), false, 398, 1);
+        let (ok_skip, _) = evaluate_acceptance_holdout_coverage(
+            true, &id_locked, true, true, Some(&manifest), &[h_chime.clone(), h_wx_skip, h_adv.clone()],
+        );
+        assert!(!ok_skip, "M5: unexpected skip must fail acceptance coverage");
+        // Tiny unpinned substitute corpora MUST fail!
+        let h_fake_gen = mk_h(None, &sha256_hex(b"tiny-gen"), false, 2, 0);
+        let h_fake_adv = mk_h(None, &sha256_hex(b"tiny-adv"), true, 2, 0);
+        let (ok_fake, _) = evaluate_acceptance_holdout_coverage(
+            true, &id_locked, true, true, Some(&manifest), &[h_fake_gen, h_fake_adv],
+        );
+        assert!(!ok_fake, "M5: unpinned substitute corpora must fail acceptance coverage");
+
+        // Round-5 M6: Jointly eligible completion-rate comparison catches Simpson's-paradox
+        // population mismatch (`1/2 vs 0/2` on common turns + 2 unmatched LEARN-only turns) AND
+        // returns `None` on empty intersection!
+        let jc = compute_joint_completion_stats(
+            &[true, true, false, false],
+            &[true, false, false, false],
+            &[true, true, true, true],
+            &[false, false, true, true],
+        );
+        assert_eq!(jc.joint_eligible_turns, 2);
+        assert_eq!(jc.nolearn_only_eligible_turns, 0);
+        assert_eq!(jc.learn_only_eligible_turns, 2);
+        assert_eq!(jc.nolearn_completion_rate, Some(0.5));
+        assert_eq!(jc.learn_completion_rate, Some(0.0));
+        assert_eq!(jc.completion_rate_non_regressing, Some(false), "M6: shared eligible drop 50% -> 0% MUST report regression");
+        let jc_empty = compute_joint_completion_stats(
+            &[true, false],
+            &[true, false],
+            &[false, true],
+            &[false, true],
+        );
+        assert_eq!(jc_empty.joint_eligible_turns, 0);
+        assert_eq!(jc_empty.nolearn_only_eligible_turns, 1);
+        assert_eq!(jc_empty.learn_only_eligible_turns, 1);
+        assert_eq!(jc_empty.nolearn_completion_rate, None);
+        assert_eq!(jc_empty.learn_completion_rate, None);
+        assert_eq!(jc_empty.completion_rate_non_regressing, None);
 
         // M5 negative control: rank-9-only 1e-5 discrepancy (ranks 1..=8 identical) MUST fail audit parity!
         let mut inc_audit: Vec<(String, usize, f64)> = (0..12)
@@ -3056,6 +3401,7 @@ mod tests {
         }];
         let overlap = vec![(
             PathBuf::from("adv.tsv"),
+            sha256_hex(b"adv"),
             vec![SentenceCase {
                 category: "adversarial".into(),
                 left_ctx: String::new(),
@@ -3065,6 +3411,7 @@ mod tests {
         assert!(validate_holdout_disjointness(&turns, &overlap, Path::new("dev.tsv")).is_err());
         let disjoint = vec![(
             PathBuf::from("adv.tsv"),
+            sha256_hex(b"adv2"),
             vec![SentenceCase {
                 category: "adversarial".into(),
                 left_ctx: String::new(),
@@ -3185,5 +3532,56 @@ B\t戊\t庚\t-2.5\t0.0
         // M14: Aligned diff window isolates only the differing substring.
         let (dlo, dhi) = aligned_diff_window("今天去晴跟打测试", "今天去请跟打测试");
         assert_eq!((dlo, dhi), (3, 4));
+    }
+
+    #[test]
+    fn repo_manifest_sha256_integrity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest_path = root.join("benchmarks/learning/manifest.json");
+        let manifest = load_stream_manifest(&manifest_path)
+            .expect("repo benchmarks/learning/manifest.json must parse with valid 64-hex sha256s");
+        assert_eq!(manifest.schema_version, 2);
+        let holdout_ids: HashSet<&str> = manifest.holdouts.iter().map(|h| h.id.as_str()).collect();
+        for s in &manifest.streams {
+            let p = root.join(&s.path);
+            let bytes = fs::read(&p).unwrap_or_else(|e| panic!("missing stream {}: {e}", p.display()));
+            assert_eq!(
+                sha256_hex(&bytes),
+                s.sha256.to_ascii_lowercase(),
+                "stream '{}' sha256 mismatch for {}",
+                s.id,
+                s.path
+            );
+            for req in &s.required_holdout_ids {
+                assert!(
+                    holdout_ids.contains(req.as_str()),
+                    "stream '{}' references unknown holdout id '{}'",
+                    s.id,
+                    req
+                );
+            }
+        }
+        for h in &manifest.holdouts {
+            let p = root.join(&h.path);
+            if p.exists() {
+                let bytes = fs::read(&p).expect("read holdout");
+                assert_eq!(
+                    sha256_hex(&bytes),
+                    h.sha256.to_ascii_lowercase(),
+                    "holdout '{}' sha256 mismatch for {}",
+                    h.id,
+                    h.path
+                );
+            } else {
+                // External corpora under benchmarks/external/ may not be fetched in clean CI;
+                // repo-tracked benchmarks/learning/ files must always exist and match.
+                assert!(
+                    !h.path.starts_with("benchmarks/learning/"),
+                    "tracked holdout '{}' missing at {}",
+                    h.id,
+                    p.display()
+                );
+            }
+        }
     }
 }

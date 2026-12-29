@@ -406,9 +406,10 @@ pub struct UserSyncForgetTombstone {
     pub reset_floor: u64,
 }
 
-/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1, v2, and v3).
+/// Portable, privacy-safe `.tigersync` snapshot of personal language habits (v1, v2, v3, and v4).
 /// - v1/v2: legacy wall-clock snapshots without scheme-scoped bigrams or separate global/scheme causal floors.
 /// - v3: scheme-scoped bigrams (`UserSyncBigram.scheme`) and causal per-row `write_gen` + global/scheme/forget floors.
+/// - v4: immutable `orig_weight` on all four synced tables for decay-invariant equal-provenance CRDT convergence.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     pub version: u32,
@@ -440,6 +441,8 @@ pub struct UserSyncPersonalEntity {
     pub updated_at: u64,
     #[serde(default)]
     pub write_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -455,6 +458,8 @@ pub struct UserSyncHabit {
     pub effective_weight: Option<f64>,
     #[serde(default)]
     pub write_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -469,6 +474,8 @@ pub struct UserSyncBigram {
     pub effective_weight: Option<f64>,
     #[serde(default)]
     pub write_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -482,6 +489,8 @@ pub struct UserSyncNegativeFeedback {
     pub effective_weight: Option<f64>,
     #[serde(default)]
     pub write_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

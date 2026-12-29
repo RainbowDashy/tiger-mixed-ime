@@ -10,8 +10,8 @@ use tiger_core::{
     REGIME_FIVEGRAM, REGIME_NEURAL, REGIME_TWO_CODE,
 };
 use tiger_store::{
-    CommitUndoOps, UserStore, CROSS_REGIME_JUMP_CAP_NATS, DRAFT_TTL_TICKS,
-    MAX_DRAFT_FANOUT_PER_CODE, MOHU_ZRM_CODE_PREFIX,
+    CommitUndoOps, DraftWriteMode, LearningCommitBatch, UserStore, CROSS_REGIME_JUMP_CAP_NATS,
+    DRAFT_TTL_TICKS, MAX_DRAFT_FANOUT_PER_CODE, MOHU_ZRM_CODE_PREFIX,
 };
 use tiger_types::{DecodeConfig, InputScheme, KeyAction, LearningPrivacyMode, SessionSnapshot};
 
@@ -2529,6 +2529,9 @@ U\t甲\t-4.0\t-0.3
 U\t乙\t-4.5\t-0.3
 U\t好\t-3.2\t-0.3
 ";
+        let mut commit_penalties: Vec<f64> = Vec::new();
+        let mut partial_penalties: Vec<f64> = Vec::new();
+        let mut partial_disk_penalties: Vec<f64> = Vec::new();
         for (label, first_range, second_range) in [
             ("tail_first", 2..4, 0..2),
             ("head_first", 0..2, 2..4),
@@ -2557,8 +2560,12 @@ U\t好\t-3.2\t-0.3
             let ents_after_commit = eng.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
             assert_eq!(ents_after_commit.len(), 1, "B3({label}): expected 1 entity");
             assert_eq!(ents_after_commit[0].confirmations, 2, "B3({label}): expected 2 confirmations from disjoint ranges");
+            let pen_commit = eng.user_store().paired_rejection_penalty_only("qpvg", "甲好");
+            assert!(pen_commit < -0.5, "B3({label}): expected paired rejection penalty after commit, got {pen_commit}");
+            commit_penalties.push(pen_commit);
 
-            // Partial Backspace: delete tail `乙好` (2 chars), preserving head `乙好` (`confirmations == 1`)!
+            // Partial Backspace: delete tail `乙好` (2 chars), preserving head `乙好` (`confirmations == 1`)
+            // AND preserving the shared paired rejection penalty regardless of arrival order (Round-5 B3)!
             s.handle_key(&eng, KeyAction::Backspace);
             s.handle_key(&eng, KeyAction::Backspace);
             let ents_partial = eng.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
@@ -2567,32 +2574,49 @@ U\t好\t-3.2\t-0.3
                 ents_partial[0].confirmations, 1,
                 "B3({label}): partial backspace must revert tail confirmation (2 -> 1)"
             );
+            let pen_partial = eng.user_store().paired_rejection_penalty_only("qpvg", "甲好");
+            assert!(
+                (pen_partial - pen_commit).abs() < 1e-12,
+                "Round-5 B3({label}): partial backspace must retain paired rejection for surviving head (got {pen_partial}, expected {pen_commit})"
+            );
+            partial_penalties.push(pen_partial);
+
             eng.user_store().flush_checked().unwrap();
-            let reopened_mid = Engine::from_parts(qp_dict, "hello\t1000\n", qp_lm).unwrap();
-            let mut reopened_mid = reopened_mid;
+            let mut reopened_mid = Engine::from_parts(qp_dict, "hello\t1000\n", qp_lm).unwrap();
             reopened_mid.reopen_user_store(Some(&tmp.0)).unwrap();
             let ents_mid_disk = reopened_mid.user_store().lookup_personal_and_draft_entities_with_half_life_ticks("qpvg", 10_000);
             assert_eq!(ents_mid_disk.len(), 1);
             assert_eq!(ents_mid_disk[0].confirmations, 1, "B3({label}): SQLite reopen after partial backspace must keep 1 confirmation");
+            let pen_mid_disk = reopened_mid.user_store().paired_rejection_penalty_only("qpvg", "甲好");
+            assert!(
+                (pen_mid_disk - pen_partial).abs() < 1e-12,
+                "Round-5 B3({label}): SQLite reopen after partial backspace must keep identical rejection penalty"
+            );
+            partial_disk_penalties.push(pen_mid_disk);
 
-            // Complete Backspace: delete remaining head `乙好` (2 chars) -> ZERO phantom entity!
+            // Complete Backspace: delete remaining head `乙好` (2 chars) -> ZERO phantom entity AND ZERO paired rejection!
             s.handle_key(&eng, KeyAction::Backspace);
             s.handle_key(&eng, KeyAction::Backspace);
             assert_eq!(
                 eng.user_store_summary().personal_entity_count, 0,
                 "B3({label}): complete backspace must leave 0 personal entities"
             );
+            assert_eq!(eng.user_store().paired_rejection_penalty_only("qpvg", "甲好"), 0.0);
             assert!(!eng.user_store().has_multichar_rejects(), "B3({label}): complete backspace must clear rejects");
 
-            // Cold SQLite reopen confirms zero persisted phantom entity!
+            // Cold SQLite reopen confirms zero persisted phantom entity and zero rejection!
             eng.user_store().flush_checked().unwrap();
             eng.reopen_user_store(Some(&tmp.0)).unwrap();
             assert_eq!(
                 eng.user_store_summary().personal_entity_count, 0,
                 "B3({label}): SQLite reopen after complete backspace must leave 0 entities"
             );
+            assert_eq!(eng.user_store().paired_rejection_penalty_only("qpvg", "甲好"), 0.0);
             assert!(!eng.user_store().has_multichar_rejects(), "B3({label}): SQLite reopen must keep 0 rejects");
         }
+        assert!((commit_penalties[0] - commit_penalties[1]).abs() < 1e-12);
+        assert!((partial_penalties[0] - partial_penalties[1]).abs() < 1e-12);
+        assert!((partial_disk_penalties[0] - partial_disk_penalties[1]).abs() < 1e-12);
     }
 
     // 2. B4: Multi-character auxiliary retyping (`mztcqnsw -> 丹霞物语`, Backspace 4,
@@ -2654,16 +2678,21 @@ W\t物语\t2.0
         assert_eq!(check.candidates[0].text, "丹霞物语", "B4: 1-hit draft must never hijack explicit `#1 丹霞物语`");
         assert!(check.candidates.iter().take(5).any(|c| c.text == "奇蛋物语"));
 
-        // Direct multi-char non-#1 selection override on `mztc` (`丹霞 -> 奇蛋`) is also blocked.
+        // Direct multi-char non-#1 selection override on `mztc` (`丹霞 -> 奇蛋`) is also blocked (N1: non-silent assertion).
         let eng_ov = Engine::from_parts(dx_dict, "hello\t1000\n", dx_lm).unwrap();
         let mut s_ov = Session::new(DecodeConfig::default());
         let pre_ov = type_keys(&mut s_ov, &eng_ov, "mztc");
         assert_eq!(pre_ov.candidates[0].text, "丹霞");
-        if let Some(pos) = pre_ov.candidates.iter().position(|c| c.text == "奇蛋") {
-            s_ov.handle_key(&eng_ov, KeyAction::SelectCandidate { index: pos + 1 });
-            assert_eq!(eng_ov.user_store_summary().personal_entity_count, 0, "B4: direct override `mztc: 丹霞->奇蛋` must be blocked");
-            assert!(!eng_ov.user_store().has_multichar_rejects());
-        }
+        let pos = pre_ov
+            .candidates
+            .iter()
+            .position(|c| c.text == "奇蛋")
+            .expect("N1: 奇蛋 must be visible in candidate list for mztc");
+        assert!(pos >= 1, "N1: 奇蛋 must rank below #1 丹霞");
+        let ov_commit = s_ov.handle_key(&eng_ov, KeyAction::SelectCandidate { index: pos + 1 });
+        assert_eq!(ov_commit.committed.as_deref(), Some("奇蛋"), "N1: direct override must commit 奇蛋");
+        assert_eq!(eng_ov.user_store_summary().personal_entity_count, 0, "B4: direct override `mztc: 丹霞->奇蛋` must be blocked");
+        assert!(!eng_ov.user_store().has_multichar_rejects());
 
         // Positive control: `qpvg` (`甲好 -> 乙好` where neither is explicit 2-code) succeeds via aux retype!
         let eng_pos = Engine::from_parts(dx_dict, "hello\t1000\n", dx_lm).unwrap();
@@ -2796,5 +2825,468 @@ U\t庚\t-4.2\t-0.3
         for (c, (at, ak, asc)) in p1.candidates.iter().zip(&audit[4..4 + p1.candidates.len()]) {
             assert_eq!((&c.text, c.consumed_keys, c.score), (at, *ak, *asc));
         }
+    }
+}
+
+#[test]
+fn round5_b1_b2_m1_core_regressions() {
+    // 1. B1: Synthetic function-character singleton overrides colliding with known dictionary words
+    //    (e.g. `公布 -> 公不`, `报道 -> 报到`, `不是 -> 不市`) MUST write ZERO contextual habit boosts
+    //    AND ZERO beaten-candidate penalties, while preserving content-char contextual overrides (`看次 -> 看词`).
+    {
+        let syn_dict = "\
+公\tgc\t85000
+布\tbu\t80000
+不\tbu\t90000
+报\tbc\t85000
+道\tdc\t80000
+到\tdc\t90000
+是\tui\t90000
+市\tui\t80000
+看\tkj\t85000
+次\tci\t85000
+词\tci\t80000
+通\ttc\t85000
+知\tvi\t85000
+";
+        let syn_lm = "\
+U\t公\t-4.0
+U\t布\t-4.2
+U\t不\t-3.5
+U\t报\t-4.0
+U\t道\t-4.2
+U\t到\t-3.6
+U\t是\t-3.5
+U\t市\t-4.5
+U\t看\t-4.0
+U\t次\t-4.0
+U\t词\t-4.5
+U\t通\t-4.0
+U\t知\t-4.0
+B\t公布\t-1.0
+B\t公不\t-4.5
+B\t报道\t-1.0
+B\t报到\t-3.5
+B\t不是\t-1.0
+B\t不市\t-4.5
+B\t看次\t-2.0
+B\t看词\t-3.2
+B\t布通\t-1.8
+B\t不通\t-2.0
+B\t通知\t-1.0
+W\t公布\t2.4
+W\t报道\t2.4
+W\t不是\t2.4
+W\t通知\t2.4
+";
+        let eng = Engine::from_parts("的\ta\t1000\n", "hello\t1000\n", syn_lm)
+            .unwrap()
+            .with_mohu_zrm_yaml(syn_dict)
+            .unwrap();
+        let mut s = Session::new(mohu_cfg());
+
+        // (a) `公布` overridden by 1-shot `公不` (pref_ch = function char '不'):
+        let pre1 = type_keys(&mut s, &eng, "gcbu");
+        assert_eq!(pre1.candidates[0].text, "公布");
+        let idx1 = pre1.candidates.iter().position(|c| c.text == "公不").expect("公不 must be visible");
+        assert!(idx1 >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx1 + 1 }).committed.as_deref(), Some("公不"));
+        assert_eq!(eng.user_store().query_span_delta(Some('公'), &format!("{MOHU_ZRM_CODE_PREFIX}bu"), "不"), 0.0, "B1: function char '不' must not receive 1-shot contextual boost vs known word 公布");
+        assert_eq!(eng.user_store().query_span_delta(Some('公'), &format!("{MOHU_ZRM_CODE_PREFIX}bu"), "布"), 0.0, "B1: beaten '布' in known word 公布 must not be penalized");
+        // Subsequent sentence `公布通知` MUST remain unhijacked!
+        assert_eq!(type_keys(&mut Session::new(mohu_cfg()), &eng, "gcbutcvi").candidates[0].text, "公布通知");
+
+        // (b) `报道` overridden by 1-shot `报到` (pref_ch = function char '到'):
+        let pre2 = type_keys(&mut s, &eng, "bcdc");
+        assert_eq!(pre2.candidates[0].text, "报道");
+        let idx2 = pre2.candidates.iter().position(|c| c.text == "报到").expect("报到 must be visible");
+        assert!(idx2 >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx2 + 1 }).committed.as_deref(), Some("报到"));
+        assert_eq!(eng.user_store().query_span_delta(Some('报'), &format!("{MOHU_ZRM_CODE_PREFIX}dc"), "到"), 0.0, "B1: 报到 must not poison 报道");
+        assert_eq!(eng.user_store().query_span_delta(Some('报'), &format!("{MOHU_ZRM_CODE_PREFIX}dc"), "道"), 0.0);
+
+        // (c) `不是` overridden by 1-shot `不市` (prev/beaten = function chars '不'/'是'):
+        let pre3 = type_keys(&mut s, &eng, "buui");
+        assert_eq!(pre3.candidates[0].text, "不是");
+        let idx3 = pre3.candidates.iter().position(|c| c.text == "不市").expect("不市 must be visible");
+        assert!(idx3 >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx3 + 1 }).committed.as_deref(), Some("不市"));
+        assert_eq!(eng.user_store().query_span_delta(Some('不'), &format!("{MOHU_ZRM_CODE_PREFIX}ui"), "市"), 0.0, "B1: 不市 must not poison 不是");
+        assert_eq!(eng.user_store().query_span_delta(Some('不'), &format!("{MOHU_ZRM_CODE_PREFIX}ui"), "是"), 0.0);
+
+        // (d) Positive control: non-function content override (`看次 -> 看词`) STILL learns!
+        let pre4 = type_keys(&mut s, &eng, "kjci");
+        assert_eq!(pre4.candidates[0].text, "看次");
+        let idx4 = pre4.candidates.iter().position(|c| c.text == "看词").expect("看词 must be visible");
+        assert!(idx4 >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx4 + 1 }).committed.as_deref(), Some("看词"));
+        assert!(
+            eng.user_store().query_span_delta(Some('看'), &format!("{MOHU_ZRM_CODE_PREFIX}ci"), "词") > 0.0
+                || !eng.user_store().lookup_personal_entities_with_half_life_ticks(&format!("{MOHU_ZRM_CODE_PREFIX}kjci"), 10_000).is_empty(),
+            "B1 positive control: content-char override 看次 -> 看词 must still be learned"
+        );
+    }
+
+    // 2. B2: Reversed competitor roles with SAME bare raw code (`qytada`):
+    //    Seed active 1-hit draft `mohu_zrm:qytada -> 请她打`, commit `晴她答` on `qytada`,
+    //    Backspace 3, retype `qytada`, select `请她打` over baseline `请他打`.
+    //    MUST NOT create permanent `PersonalEntity` under `mohu_zrm:qytada`, MUST NOT remove/promote
+    //    the vetoed draft, and MUST NOT leak Step-3 `ctx_habits` biasing `请她打` over `请他打`,
+    //    while legitimate auxiliary destination `mohu_zrm:qytanvda -> 请她打` still works!
+    {
+        let b2_dict = "\
+请\tqy\t85000
+晴\tqy\t80000
+他\tta\t90000
+她\tta\t70000
+她\ttanv\t70000
+打\tda\t85000
+答\tda\t80000
+";
+        let b2_lm = "\
+U\t请\t-4.0
+U\t晴\t-4.2
+U\t他\t-3.5
+U\t她\t-7.5
+U\t打\t-7.2
+U\t答\t-7.0
+B\t请他\t-0.8
+B\t他打\t-0.8
+B\t晴他\t-6.0
+B\t他答\t-6.0
+B\t晴她\t-2.2
+B\t她答\t-2.2
+B\t请她\t-4.0
+B\t她打\t-4.0
+";
+        let eng = Engine::from_parts("的\ta\t1000\n", "hello\t1000\n", b2_lm)
+            .unwrap()
+            .with_mohu_zrm_yaml(b2_dict)
+            .unwrap();
+        let canon_k = format!("{MOHU_ZRM_CODE_PREFIX}qytada");
+        let reg = encode_regime_tag(true, false, false, 0);
+        eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks(&canon_k, "请她打", Some(1.2), reg, 10_000);
+
+        let mut s = Session::new(mohu_cfg());
+        let pre_del = type_keys(&mut s, &eng, "qytada");
+        assert_eq!(pre_del.candidates[0].text, "请他打");
+        let idx_wrong = pre_del.candidates.iter().position(|c| c.text == "晴她答").expect("B2 fixture: 晴她答 must be visible");
+        assert!(idx_wrong >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx_wrong + 1 }).committed.as_deref(), Some("晴她答"));
+        for _ in 0..3 {
+            s.handle_key(&eng, KeyAction::Backspace);
+        }
+        let pre_retype = type_keys(&mut s, &eng, "qytada");
+        assert_eq!(pre_retype.candidates[0].text, "请他打", "B2 fixture: retype baseline must be 请他打");
+        let idx_ta = pre_retype.candidates.iter().position(|c| c.text == "请她打").expect("B2 fixture: 请她打 must be visible");
+        assert!(idx_ta >= 1);
+        assert_eq!(s.handle_key(&eng, KeyAction::SelectCandidate { index: idx_ta + 1 }).committed.as_deref(), Some("请她打"));
+
+        assert!(
+            eng.user_store().lookup_personal_entities_with_half_life_ticks(&canon_k, 10_000).is_empty(),
+            "B2: reversed-competitor same-raw-code retype MUST NOT bypass symmetry veto to create PersonalEntity on `mohu_zrm:qytada`"
+        );
+        assert!(
+            eng.user_store().has_active_draft_phrase(&canon_k, "请她打"),
+            "B2: vetoed 1-hit draft must remain unpromoted and intact"
+        );
+        assert_eq!(
+            eng.user_store().query_span_delta(Some('她'), &format!("{MOHU_ZRM_CODE_PREFIX}da"), "打"),
+            0.0,
+            "B2: Step-3 must not leak indirect contextual habit `('她', da, 打)` biasing 请她打 over 请他打"
+        );
+        assert_eq!(
+            type_keys(&mut Session::new(mohu_cfg()), &eng, "qytada").candidates[0].text,
+            "请他打",
+            "B2: bare `qytada` must remain unhijacked at `#1 请他打`"
+        );
+
+        // Positive control: distinct auxiliary-code destination `mohu_zrm:qytanvda` STILL records legitimately
+        // even when `mohu_zrm:qytada` is symmetry-vetoed (commit `请他打` -> Backspace 3 -> `qytanvda` pick `请她打` over `晴她答`)!
+        let aux_k = format!("{MOHU_ZRM_CODE_PREFIX}qytanvda");
+        let eng_aux = Engine::from_parts("的\ta\t1000\n", "hello\t1000\n", b2_lm)
+            .unwrap()
+            .with_mohu_zrm_yaml(b2_dict)
+            .unwrap();
+        eng_aux.user_store().record_draft_or_promote_with_regime_and_half_life_ticks(&canon_k, "请她打", Some(1.2), reg, 10_000);
+        let mut s_aux = Session::new(mohu_cfg());
+        assert_eq!(type_keys(&mut s_aux, &eng_aux, "qytada").candidates[0].text, "请他打");
+        s_aux.handle_key(&eng_aux, KeyAction::Space);
+        for _ in 0..3 {
+            s_aux.handle_key(&eng_aux, KeyAction::Backspace);
+        }
+        let pre_aux = type_keys(&mut s_aux, &eng_aux, "qytanvda");
+        assert_eq!(pre_aux.candidates[0].text, "晴她答");
+        let idx_aux = pre_aux.candidates.iter().position(|c| c.text == "请她打").expect("B2 aux control: 请她打 visible");
+        assert!(idx_aux >= 1);
+        s_aux.handle_key(&eng_aux, KeyAction::SelectCandidate { index: idx_aux + 1 });
+        assert!(
+            eng_aux.user_store().lookup_personal_entities_with_half_life_ticks(&canon_k, 10_000).is_empty(),
+            "B2 aux control: canonical `mohu_zrm:qytada` must remain symmetry-vetoed"
+        );
+        assert!(
+            !eng_aux.user_store().lookup_personal_entities_with_half_life_ticks(&aux_k, 10_000).is_empty(),
+            "B2 positive control: distinct aux destination `mohu_zrm:qytanvda` must still record PersonalEntity"
+        );
+    }
+
+    // 3. M1: Barrier-controlled concurrent draft expiration AND concurrent forget regressions:
+    //    when a planned `PromoteActiveOnly` + `dependent_rejections` batch races with tick expiration
+    //    (age 1,499 -> 1,501) or concurrent `forget_habit_for_scheme`, ZERO orphaned rejections are written!
+    {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let m1_dict = "\
+丹\tmz\t90000
+奇\tmzk\t50000
+霞\ttc\t90000
+蛋\ttcc\t50000
+物\tqn\t90000
+语\tsw\t90000
+";
+        let m1_lm = "\
+U\t丹\t-4.0\t-0.3
+U\t奇\t-6.5\t-0.3
+U\t霞\t-4.0\t-0.3
+U\t蛋\t-6.5\t-0.3
+U\t物\t-4.0\t-0.3
+U\t语\t-4.0\t-0.3
+B\t丹\t霞\t-1.5\t0.0
+B\t霞\t物\t-2.0\t0.0
+B\t物\t语\t-1.5\t0.0
+W\t丹霞\t2.5
+W\t物语\t2.0
+";
+        // (a) Deterministic barrier-synchronized expiration race (`age 1,499` observed -> peer advances
+        //     clock to `1,500` -> commit advances to `1,501` -> promotion returns None -> ZERO rejections!).
+        for mode in ["expire", "forget"] {
+            let eng = Arc::new(Engine::from_parts(m1_dict, "hello\t1000\n", m1_lm).unwrap());
+            let reg = engine_regime_tag(&eng, true);
+            eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks("mztcqnsw", "奇蛋物语", Some(1.5), reg, 10_000);
+            if mode == "expire" {
+                eng.user_store().advance_commit_ticks(DRAFT_TTL_TICKS - 1);
+            }
+            assert!(
+                eng.user_store().has_active_draft_phrase_at_offset("mztcqnsw", "奇蛋物语", 1),
+                "M1({mode}): Session A preview sees active draft at +1 offset"
+            );
+            let gate = LearningWriteGate::for_engine(&eng, InputScheme::Tiger, None, LearningPrivacyMode::ReadWrite, 10_000);
+            let actions = gate.plan_draft_or_promote_with_rejections(
+                "mztcqnsw",
+                "奇蛋物语",
+                &["丹霞物语"],
+                &["丹霞物语"],
+                Some(2.5),
+                reg,
+                DraftWriteMode::PromoteActiveOnly,
+            );
+            assert_eq!(actions.len(), 1, "M1({mode}): single conditional DraftOrPromote action");
+
+            let b_start = Arc::new(Barrier::new(2));
+            let b_done = Arc::new(Barrier::new(2));
+            let eng_b = Arc::clone(&eng);
+            let bs = Arc::clone(&b_start);
+            let bd = Arc::clone(&b_done);
+            let mode_s = mode.to_string();
+            let peer = thread::spawn(move || {
+                bs.wait();
+                if mode_s == "expire" {
+                    eng_b.user_store().advance_commit_tick();
+                } else {
+                    eng_b.user_store().forget_habit_for_scheme("mztcqnsw", Some(InputScheme::Tiger)).unwrap();
+                }
+                bd.wait();
+            });
+            b_start.wait();
+            b_done.wait();
+            peer.join().unwrap();
+
+            let (_, undos) = eng.user_store().apply_learning_commit_batch_detailed(
+                &LearningCommitBatch { advance_tick: true, actions },
+                10_000,
+            );
+            assert!(undos.iter().all(|u| u.is_empty()), "M1({mode}): failed promotion must emit zero undo ops");
+            assert!(
+                eng.user_store().lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).is_empty(),
+                "M1({mode}): draft must not promote after concurrent {mode}"
+            );
+            assert_eq!(
+                eng.user_store().paired_rejection_penalty_only("mztcqnsw", "丹霞物语"),
+                0.0,
+                "M1({mode}): ZERO orphaned paired rejection may be written when promotion fails"
+            );
+        }
+    }
+}
+
+/// Regression test for `PendingRetype` collateral-drift guard (Step 1b & Step 2b):
+/// During a canonical aux-code retype (`pending_exact_raw == false`), adding aux keys on span A
+/// turns off `two_code_pass` (disabling `ZhCompound2`) and can passively drift an unrelated,
+/// untouched 2-key span B (`读取 -> 计取` on unchanged `snqr`). Without explicit user evidence
+/// inside span B (changed raw keys or explicit non-Top1 candidate selection), Step 2b must NEVER
+/// create a `PersonalEntity` or `NegativeFeedback` at span B and Step 1b must NEVER promote a
+/// pre-existing 1-hit draft at span B, while the genuinely aux-modified span A is still learned.
+#[test]
+fn gate_pending_retype_collateral_drift_blocked() {
+    let dict = "\
+范\tlk\t90000
+苔\tlkc\t60000
+贝\tob\t90000
+计\tsn\t95000
+诚\tsnb\t80000
+询\tsnc\t70000
+辩\tsnd\t65000
+读\tsnam\t60000
+取\tqr\t90000
+";
+    // `读` has active 2-code `dict_rank >= 3` on `sn` and `W(读取) >= 1.05`, so `ZhCompound2`
+    // indexes `snqr -> 读取` ONLY in pure 2-code pass (`lkobsnqr`). When the user backspaces
+    // and adds aux key `'c'` ONLY on span 0 (`lkcobsnqr`), `two_code_pass` turns off, so span 2..4
+    // (`snqr`, completely untouched!) passively drifts from `读取` to `计取`.
+    // Use non-explicit-short `范`? Wait: give `范` a 3-code `lka` so `lk` has no rank-1 explicit
+    // short code, letting span 0..2 (`lkob: 范贝 -> 苔贝`) serve as the positive control!
+    let dict_pos_ctrl = dict.replace("范\tlk\t90000", "范\tlka\t90000");
+    let lm = "\
+U\t范\t-4.0\t-0.3
+U\t苔\t-6.5\t-0.3
+U\t贝\t-4.0\t-0.3
+U\t计\t-3.5\t-0.3
+U\t诚\t-6.5\t-0.3
+U\t询\t-7.0\t-0.3
+U\t辩\t-7.5\t-0.3
+U\t读\t-7.8\t-0.3
+U\t取\t-4.0\t-0.3
+B\t范\t贝\t-1.5\t0.0
+B\t苔\t贝\t-2.0\t0.0
+B\t贝\t计\t-2.5\t0.0
+B\t贝\t读\t-2.5\t0.0
+B\t计\t取\t-1.8\t0.0
+B\t读\t取\t-1.2\t0.0
+W\t读取\t4.5
+";
+
+    let run_case = |pre_stage_draft: bool| {
+        let eng = Engine::from_parts(&dict_pos_ctrl, "hello\t1000\n", lm).unwrap();
+        let cfg = DecodeConfig {
+            enable_user_learning: true,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        if pre_stage_draft {
+            let reg = engine_regime_tag(&eng, true);
+            eng.user_store().record_draft_or_promote_with_regime_and_half_life_ticks(
+                "snqr",
+                "计取",
+                Some(1.2),
+                reg,
+                10_000,
+            );
+        }
+        let mut sess = Session::new(cfg);
+        let s1 = type_keys(&mut sess, &eng, "lkobsnqr");
+        assert_eq!(
+            s1.candidates[0].text, "范贝读取",
+            "precondition (draft={pre_stage_draft}): pure 2-code pass must decode `范贝读取` via ZhCompound2"
+        );
+        assert_eq!(sess.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("范贝读取"));
+        for _ in 0..4 {
+            sess.handle_key(&eng, KeyAction::Backspace);
+        }
+
+        // Retype adding aux key ONLY on span 0 (`lk -> lkc`); spans 1..4 (`obsnqr`) are untouched!
+        let s2 = type_keys(&mut sess, &eng, "lkcobsnqr");
+        assert_eq!(
+            s2.candidates[0].text, "苔贝计取",
+            "precondition (draft={pre_stage_draft}): aux pass must passively drift untouched `snqr` to `计取`"
+        );
+        assert_eq!(sess.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("苔贝计取"));
+
+        // Negative control: untouched collateral-drift span `snqr` (`读取 -> 计取`) MUST NOT learn!
+        assert!(
+            eng.user_store().lookup_personal_entities_with_half_life_ticks("snqr", 10_000).is_empty(),
+            "collateral-drift guard (draft={pre_stage_draft}): untouched `snqr -> 计取` must NOT become PersonalEntity"
+        );
+        assert_eq!(
+            eng.user_store().paired_rejection_penalty_only("snqr", "读取"),
+            0.0,
+            "collateral-drift guard (draft={pre_stage_draft}): untouched `snqr: 读取` must NOT receive NegativeFeedback"
+        );
+
+        // Positive control: aux-modified span `lkob` (`范贝 -> 苔贝`) MUST still be learned!
+        let lkob_ents = eng.user_store().lookup_personal_entities_with_half_life_ticks("lkob", 10_000);
+        assert!(
+            lkob_ents.iter().any(|e| e.0 == "苔贝"),
+            "positive control (draft={pre_stage_draft}): aux-modified `lkob -> 苔贝` must still be learned, got {lkob_ents:?}"
+        );
+    };
+
+    run_case(false);
+    run_case(true);
+
+    // Sub-case (b): Window expansion abutting an untouched collateral-drift span MUST trim
+    // the drifted span instead of absorbing it into a 3-char phantom entity (e.g. `旧日之 -> 九日志`
+    // when only `之 -> 志` had aux key `vi -> vig` and `旧 -> 九` was untouched `jq == jq`).
+    {
+        let dict_adj = "\
+旧\tjqa\t60000
+九\tjq\t95000
+甲\tjqb\t80000
+乙\tjqc\t70000
+丙\tjqd\t65000
+日\tri\t90000
+之\tvia\t90000
+志\tvig\t60000
+目\tmu\t90000
+";
+        let lm_adj = "\
+U\t旧\t-6.0\t-0.3
+U\t九\t-3.5\t-0.3
+U\t甲\t-7.0\t-0.3
+U\t乙\t-7.2\t-0.3
+U\t丙\t-7.4\t-0.3
+U\t日\t-4.0\t-0.3
+U\t之\t-4.0\t-0.3
+U\t志\t-6.5\t-0.3
+U\t目\t-4.0\t-0.3
+B\t旧\t日\t-0.8\t0.0
+B\t九\t日\t-2.5\t0.0
+B\t日\t之\t-1.5\t0.0
+B\t日\t志\t-1.2\t0.0
+B\t之\t目\t-2.5\t0.0
+B\t志\t目\t-2.5\t0.0
+W\t旧日\t5.5
+W\t九日\t1.2
+W\t日志\t3.0
+";
+        let eng = Engine::from_parts(dict_adj, "hello\t1000\n", lm_adj).unwrap();
+        let cfg = DecodeConfig {
+            enable_user_learning: true,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        let mut sess = Session::new(cfg);
+        let s1 = type_keys(&mut sess, &eng, "jqrivimu");
+        assert_eq!(s1.candidates[0].text, "旧日之目", "precondition: pure 2-code decodes 旧日之目 via ZhCompound2");
+        assert_eq!(sess.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("旧日之目"));
+        for _ in 0..4 {
+            sess.handle_key(&eng, KeyAction::Backspace);
+        }
+        // Retype adding aux ONLY on span 2 (`vi -> vig`); span 0 (`jq`) is untouched and drifts `旧 -> 九`.
+        let s2 = type_keys(&mut sess, &eng, "jqrivigmu");
+        assert_eq!(s2.candidates[0].text, "九日志目", "precondition: aux pass drifts untouched jq to 九");
+        assert_eq!(sess.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("九日志目"));
+
+        // Must NEVER absorb collateral-drift span 0 (`九`) into a 3-char phantom entity `jqrivi -> 九日志`!
+        assert!(
+            eng.user_store().lookup_personal_entities_with_half_life_ticks("jqrivi", 10_000).is_empty(),
+            "collateral-drift trim: must NOT absorb untouched `九` into `jqrivi -> 九日志`"
+        );
+        // Trimmed 2-char entity `rivi -> 日志` (only the anchored `日` + aux-modified `志`) IS learned cleanly!
+        let rivi_ents = eng.user_store().lookup_personal_entities_with_half_life_ticks("rivi", 10_000);
+        assert!(
+            rivi_ents.iter().any(|e| e.0 == "日志"),
+            "collateral-drift trim positive control: trimmed `rivi -> 日志` must still be learned, got {rivi_ents:?}"
+        );
     }
 }

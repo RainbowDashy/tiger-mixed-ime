@@ -1,11 +1,41 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "holdouts": [
+    {
+      "id": "chime_holdout_v1",
+      "path": "benchmarks/external/chime_holdout.tsv",
+      "sha256": "88f8364360619eedc9a8feab020cc19fce4736fd3877ea2cc5f619f191e21787",
+      "is_adversarial": false,
+      "expected_cases": 1010,
+      "max_skipped": 0,
+      "description": "General Chinese holdout benchmark (1,010 sentences)"
+    },
+    {
+      "id": "wanxiang_suite_v1",
+      "path": "benchmarks/external/wanxiang_suite.tsv",
+      "sha256": "dc5960f75209a2cdf5ee9b7a07cb46e43d7fa1bb4faa54d11591458a3fb4a881",
+      "is_adversarial": false,
+      "expected_cases": 399,
+      "max_skipped": 0,
+      "description": "General Chinese Wanxiang holdout suite (399 sentences)"
+    },
+    {
+      "id": "adversarial_hijack_v1",
+      "path": "benchmarks/learning/adversarial_hijack.tsv",
+      "sha256": "0e40ef1c404826aaedd4943e378f8545cd7cd77fe703599e318d0943bf473d62",
+      "is_adversarial": true,
+      "expected_cases": 32,
+      "max_skipped": 0,
+      "description": "High-collision adversarial hijack holdout corpus (32 sentences)"
+    }
+  ],
   "streams": [
     {
       "id": "dev_v1",
       "path": "benchmarks/learning/dev_stream.tsv",
       "role": "dev",
       "sha256": "5f5681a82c720da832b5867029759677f277b0197b421d2a5df9858a457849ee",
+      "required_holdout_ids": [],
       "description": "Development tuning stream for P0/P1 learning iteration"
     },
     {
@@ -13,14 +43,36 @@
       "path": "benchmarks/learning/eval_stream.tsv",
       "role": "eval_regression",
       "sha256": "8cff35f6ae80ad0a65cb6c9eb8dc15331165760c40f07a1d8169e1ba2780d4f9",
-      "description": "Frozen regression stream (former v0 eval stream; retained for regression tracking after Round-3 历史->历时 fix)"
+      "required_holdout_ids": [],
+      "description": "Frozen regression stream v1 (former v0 eval stream; retained for regression tracking after Round-3 历史->历时 fix)"
     },
     {
       "id": "eval_accept_v1",
       "path": "benchmarks/learning/eval_accept_v1.tsv",
-      "role": "eval_locked",
+      "role": "eval_regression",
       "sha256": "ab47be50a7404296678d09d60946068bafd3e277685703a787381f9d0d1a7a68",
-      "description": "Fresh untouched locked acceptance stream (0% sentence & entity overlap with dev_stream.tsv, eval_stream.tsv, adversarial_hijack.tsv, chime_holdout.tsv, wanxiang_suite.tsv, and hufu_100.txt)"
+      "required_holdout_ids": [],
+      "description": "Frozen regression stream v2 (former Round-4 acceptance stream; preserved verbatim after diagnosing Mohu 3-gram function-char singleton override hijack in Round-5 B1)"
+    },
+    {
+      "id": "eval_accept_v2",
+      "path": "benchmarks/learning/eval_accept_v2.tsv",
+      "role": "eval_regression",
+      "sha256": "d6023b4aa63c3f4e539850d866f01ae0cf40ef2af3c4a96594da262e14f73764",
+      "required_holdout_ids": [],
+      "description": "Frozen regression stream v3 (preserved verbatim after diagnosing PendingRetype canonical aux-code collateral-drift bug on Tiger 3-gram)"
+    },
+    {
+      "id": "eval_accept_v3",
+      "path": "benchmarks/learning/eval_accept_v3.tsv",
+      "role": "eval_locked",
+      "sha256": "b2c199a89cade1bf928de5f8f017957d743db75c1405931919c8ba9028718970",
+      "required_holdout_ids": [
+        "chime_holdout_v1",
+        "wanxiang_suite_v1",
+        "adversarial_hijack_v1"
+      ],
+      "description": "Fresh untouched locked acceptance stream v3 (0% sentence & entity overlap with dev_stream.tsv, eval_stream.tsv, eval_accept_v1.tsv, eval_accept_v2.tsv, adversarial_hijack.tsv, chime_holdout.tsv, wanxiang_suite.tsv, and hufu_100.txt)"
     }
   ]
 }

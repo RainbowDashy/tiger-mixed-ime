@@ -477,6 +477,7 @@ mod tests {
             updated_at: exported.exported_at_secs.max(exported.cleared_before_epoch) + 1,
             effective_weight: None,
             write_gen: 0,
+            orig_weight: None,
         });
         assert_eq!(route_request(&state, &req("POST", "/api/sync/import", b"{bad")).status, 400);
         let r_imp = route_request(&state, &req("POST", "/api/sync/import", &serde_json::to_vec(&exported).unwrap()));

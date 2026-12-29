@@ -298,7 +298,7 @@ flowchart TB
 | **P0-1 + P0-2** | 拆三重叠加 + 纯负向多字 `paired_correction`（`reject_tail_chars` 尾字回溯 + 已知强词 DP 扣 `0.0`）+ 三账分离（已知累计 `<= 3.0` / OOV 单实体 `<= 5.5`）+ 终态 `standalone_topup` 双扣 `excess` | `session.rs`, `decoder.rs`, `tiger-store/src/lib.rs` | `请跟打→晴跟打` 负反馈生效且 `Zh+Zh` 无法绕过；学完 `费劲`/`马标` 后长句 `费尽千辛万苦`/`编辑码表` **0 劫持**；双专名长句不互相绞杀；`PrefixReuse` 逐键 vs 全量 0 分歧 |
 | **P0-3** | 本地持久化 `draft_phrases`（不进 `.tigersync`）+ `commit_tick` TTL (`1,500`) + `(hits, last_tick)` 淘汰 + `regime_tag` + `is_draft` 降权 + 扇出上限 (`10`) 与无损 `evicted` 撤回 | `store.rs`, `tiger-store/src/lib.rs`, `decoder.rs` | 冷重启草稿 100% 保留；1 次草稿仅进 Top-5、不拿 OOV 救援、不抢强词 `#1`；扇出淘汰后退格 100% 还原 |
 | **P0-4** | `PendingRetype` span 对齐 + 单字扩窗 + 部分删尾回溯 + `HotCache` CAS 撤回锁 + `.tigersync` 单条/单方案删除墓碑 | `session.rs`, `tiger-store/src/lib.rs`, `store.rs` | `qygfda → qyogfda` 退格补码稳定生效；部分删尾可触发；`他/她/它`、`你/您` 0 误晋升；CAS 防同步误回滚、遗忘词同步 0 复活 |
-| **P0-5** | 落地 **Tier-1 确定性状态机回归矩阵（CI 红线）** + **`learning-bench` MVP v0**（复用 `bench_common`，支持 `select`/`aux` 画像并预留 `amend` 枚举位，配对 $(n_{10}, n_{01})$、8 桶 Learning Waterfall 与锁定验收流 `eval_stream.tsv`） | `crates/tiger-core/src/bin/bench_common/`, `learning-bench.rs`, `benchmarks/learning/` | 全量覆盖 B1–B5、`AmendCorrection` 契约与历史事故剧本；全量 `NOLEARN` 基准 **0.00% 漂移**；P0 起所有后续改动均有开发流 + 锁定验收流双重量化对比 |
+| **P0-5** | 落地 **Tier-1 确定性状态机回归矩阵（CI 红线）** + **`learning-bench` MVP v0**（复用 `bench_common`，支持 `select`/`aux` 画像并预留 `amend` 枚举位，配对 $(n_{10}, n_{01})$、8 桶 Learning Waterfall 与锁定验收流 `eval_accept_v3.tsv` / `role=eval_locked`） | `crates/tiger-core/src/bin/bench_common/`, `learning-bench.rs`, `benchmarks/learning/` | 全量覆盖 B1–B5、`AmendCorrection` 契约与历史事故剧本；全量 `NOLEARN` 基准 **0.00% 漂移**；P0 起所有后续改动均有开发流 + 锁定验收流双重量化对比 |
 | **P1-1** | `MohuZrm` 反事实辅码草稿：`PendingCounterfactualProbe` + 只读 `eval_counterfactual_probe`（`[top1, target]` 双候选 Stage-2）+ `AsyncEngineHost` 低优先级独立 scratch + `commit_epoch`/`clear_rev` + `deferred_cf_draft` | `session.rs`, `decoder.rs`, `pool.rs` | `Space` 提交 `p99` 增幅 `~0 ms`；快速 `Backspace` 0 幽灵草稿；下一句无 `store_revision` 缓存雪崩；`qyogfda` 连打 2 次后裸码稳出 `晴跟打` |
 | **P1-2** | `MohuZrm` 跨提交/局部拆拼组词缓冲（Split-Commit）+ 超长整段毒化 | `session.rs`, `tiger-store` | `qy` 选 `晴` + `gfda` 空格 `跟打` 两次后裸 `qygfda` 出 `晴跟打`；无显式选重时 0 触发；退格全撤回 |
 | **P1-3** | 候选栏硬控层（Pin-at-N 未召回合成 + 双点 Hide 拦截 + 覆盖 `FastPhrase` + 永不复活） | `store.rs`, `decoder.rs`, `session.rs`, `tiger-server`, `tiger-cli` | 多 Pin 不挤位、简繁一致、`Hide` 不污染 Stage-2 门控且 0 复活、Pin 稳压内置 `FastPhrase` |
@@ -389,7 +389,7 @@ flowchart TB
 
 为避免变成重型纸上工程，先将 `CodeMode`、`load_corpus`、`normalize_target_sentence`、`encode_sentence`、`filter_full_candidates`、`wilson_95_ci` 从 [sentence-bench.rs](../crates/tiger-core/src/bin/sentence-bench.rs) 抽入共享模块 [bench_common/mod.rs](../crates/tiger-core/src/bin/bench_common/mod.rs)，并新增 1 个 **选择性辅码编码器 `encode_selective_aux`**（先裸 2 码试解，仅对与目标句分歧的字位补第 3/4 码，真实模拟 `MohuZrm` 用户手势）。
 
-**流式评测集规范（`benchmarks/learning/*.tsv` + 版本化 SHA-256 清单 `benchmarks/learning/manifest.json`，严格区分 `dev_stream.tsv` 调参集、`eval_stream.tsv` 回归固化集 `eval_regression` 与未触碰的锁定验收集 `eval_accept_v1.tsv` `eval_locked`，均与 `chime_holdout` / `wanxiang` / `adversarial_hijack` 100% 零重叠；个人 OOV 词从外部百科/术语词表中按 `!zh_lm.tsv` 自动抽样）**：
+**流式评测集规范（`benchmarks/learning/*.tsv` + 版本化 SHA-256 清单 `benchmarks/learning/manifest.json` v2，同时固定流与必选盲测集摘要/样本量，严格区分 `dev_stream.tsv` 调参集、`eval_stream.tsv` / `eval_accept_v1.tsv` / `eval_accept_v2.tsv` 回归固化集 `eval_regression` 与未触碰的锁定验收集 `eval_accept_v3.tsv` `eval_locked`，均与 `chime_holdout` / `wanxiang` / `adversarial_hijack` / `hufu_100` 100% 零重叠；个人 OOV 词从外部百科/术语词表中按 `!zh_lm.tsv` 自动抽样）**：
 
 ```tsv
 # stream_id	turn_kind	session_op	target_text	entity_tag	note
@@ -403,20 +403,20 @@ trap_01	trap_long	reset	编辑码表非常方便	T:码表	高冲突碰撞长句
 - `session_op`：`cont`（保持会话测试 `Cache-LM` 交互）| `idle_15s`（宿主注入 15s 空闲测试停顿断链）| `reset`（新会话）| `cold_reopen`（关闭并从磁盘重开 SQLite 测试持久化）
 
 **演进节奏**：
-- **P0-5（MVP v0）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），同步提供开发流 `benchmarks/learning/dev_stream.tsv`、回归流 `benchmarks/learning/eval_stream.tsv`（`role=eval_regression`）与独立未触碰的锁定验收流 `benchmarks/learning/eval_accept_v1.tsv`（`role=eval_locked`，由 `benchmarks/learning/manifest.json` 固定 SHA-256 校验，单次读入同字节哈希+解析，严禁按文件名冒充 `eval_locked`），即刻输出 `reoccur_top1(occ=1/2/3+)`、完整 6 位精度成对 Bootstrap 95% CI（`completed_overhead_kspc` 点估与 CI 严格同群体并在空交集时输出 `null`/`N/A`）、`overhead_kspc` / `completed_overhead_kspc` / `penalized_overhead_kspc` 与完成率对照（剔除预设错选 `NoiseKeep`）、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(8 桶)`、`prefix_reuse_parity_errs`（覆盖分页前全量 `candidate_final_audit` 及初始/重打/辅码三阶段）、`release_gated` 与 `acceptance_suite_complete` 标识；
+- **P0-5（MVP v0）**：支持 `select`（Top-K 内选重）与 `aux`（不在 Top-K 时按 `PendingRetype` 退格补选择性辅码重打）两个核心画像，并在 `Persona` 枚举中预留 `amend` 扩展位（暂未实现，待 Wave 2 智能补码合入后直接挂载），同步提供开发流 `benchmarks/learning/dev_stream.tsv`、回归流 `benchmarks/learning/eval_stream.tsv` / `eval_accept_v1.tsv` / `eval_accept_v2.tsv`（`role=eval_regression`）以及独立未触碰的锁定验收流 `benchmarks/learning/eval_accept_v3.tsv`（`role=eval_locked`，由 `benchmarks/learning/manifest.json` v2 固定流与必选盲测集 SHA-256、样本量与跳过上限，单次读入同字节哈希+解析，严禁按文件名冒充或以残缺/重复盲测集充数），即刻输出 `reoccur_top1(occ=1/2/3+)`、完整 6 位精度成对 Bootstrap 95% CI（`completed_overhead_kspc` 点估与 CI 严格同群体并在空交集时输出 `null`/`N/A`）、共同合格轮次交集上的完成率对照（`joint_eligible_turns` 与未配对合格数单独列报，空交集返回 `null`）、`overhead_kspc` / `completed_overhead_kspc` / `penalized_overhead_kspc`、`holdout_paired(n10, n01, mcnemar_p)`、`adversarial_hijacks`、`learning_waterfall(8 桶)`、`prefix_reuse_parity_errs`（覆盖分页前全量 `candidate_final_audit` 及初始/重打/辅码三阶段）、`release_gated` 与 `acceptance_suite_complete` 标识；
 - **P1-5 / Wave 2（v1 扩展）**：接入 `eval_counterfactual_probe`、补 `split`（拆拼组词）与 `noisy`（`--noise-undo-rate` / `--noise-keep-rate` 噪声曲线）画像，并在 Wave 2 智能补码落地后实现预留的 `amend` 画像（模拟句中隔空补码/混淆网络纠偏经 `AmendCorrection` 直通 `LearningWriteGate` 闭环），同时新增 `--migrate-eval-neural` 跨工况迁移审计。
 
 ```bash
-# P0-5 起即可运行的发布门禁标准对比命令（锁定验收流 eval_accept_v1.tsv 通过 manifest.json SHA-256 强校验）
+# P0-5 起即可运行的发布门禁标准对比命令（锁定验收流 eval_accept_v3.tsv 及必选盲测集均通过 manifest.json v2 SHA-256 强校验）
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \
   --scheme mohu-zrm --code-mode 2code \
   --neural data/tiger-qwen3-tgrnn03-10l.tgrnn \
-  --stream benchmarks/learning/eval_accept_v1.tsv --require-locked-eval \
+  --stream benchmarks/learning/eval_accept_v3.tsv --require-locked-eval \
   --holdout benchmarks/external/chime_holdout.tsv \
   --holdout benchmarks/external/wanxiang_suite.tsv \
   --holdout benchmarks/learning/adversarial_hijack.tsv \
   --persona aux --learning-waterfall --check-prefix-reuse \
-  --record benchmarks/learning_history.jsonl --tag p0-eval-accept-v1
+  --record benchmarks/learning_history.jsonl --tag p0-eval-accept-v3
 
 # 探索性未撤回噪声压力实验（显式标记 release_gated: false，不替代发布门禁）
 TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin learning-bench -- \
@@ -440,6 +440,6 @@ TIGER_FIVEGRAM_BIN=data/tiger-fivegram-tgrlm06-max.bin cargo run --release --bin
 
 1. **第一步（一票否决硬护栏）**：若 $B$ 违反任一条硬红线（`NOLEARN` 漂移 `> 0`、`adversarial_hijack > 0`、任一 `LearnHijack_* > 0`、合并通用集配对退化 $n_{10} > 1$、`Undo_Completeness < 100%`、`Hide_Resurrection > 0`、`PrefixReuse_Parity_Err > 0`、`Symmetry_Hijack > 0`、`Space_p99` 显著回退），**直接否决**，无论可塑性多高。
 2. **第二步（Pareto 胜出条件）**：在硬护栏全绿前提下，按优先级比较：
-   1. 锁定 `eval_stream` 上 `Overhead-KSPC` 的成对 Bootstrap 95% 置信区间显著下降，且 `Tiger` 与 `MohuZrm` 两侧 `occ >= 2` 再现 Top-1 均不退步、至少一侧显著提升；
+   1. 锁定 `eval_locked` 验收流（当前为 `eval_accept_v3.tsv`）上 `Overhead-KSPC` 的成对 Bootstrap 95% 置信区间显著下降，且 `Tiger` 与 `MohuZrm` 两侧 `occ >= 2` 再现 Top-1 均不退步、至少一侧显著提升；
    2. 50 次压测下偏好翻转步数 `Reversal_Shots <= 2`，且 `3%` 未撤回噪声下的退化率与跨工况迁移稳定性持平或更优；
    3. 重度画像下 `key_p99`、`cold_start_ms` 与 Stage-2 `esc%` 持平或下降。

@@ -613,6 +613,17 @@ impl<'a> LearningWriteGate<'a> {
 
     /// Plan a single-span override (`CommitSpanRecord`) through the unified gate (M2).
     pub fn plan_span_override(&self, rec: &CommitSpanRecord) -> Vec<LearningBatchAction> {
+        self.plan_span_override_with_next(rec, None)
+    }
+
+    /// Plan a single-span override with optional right-adjacent CJK context (`next_char`),
+    /// protecting known dictionary words against 1-shot singleton substitutions involving
+    /// function characters (B1).
+    pub fn plan_span_override_with_next(
+        &self,
+        rec: &CommitSpanRecord,
+        next_char: Option<char>,
+    ) -> Vec<LearningBatchAction> {
         if !self.can_write() || !rec.is_active_override || rec.raw_code.is_empty() || rec.surface.is_empty() {
             return Vec::new();
         }
@@ -633,6 +644,55 @@ impl<'a> LearningWriteGate<'a> {
         }
         if !rec.is_modality_or_case_override && self.adapter.violates_short_code_guard(self.dict, bare, &rec.surface) {
             return Vec::new();
+        }
+        // B1 (Round-5): Protect singleton substitutions involving a function character from
+        // transferring a one-shot contextual habit boost or beaten-candidate penalty against
+        // a known dictionary word (e.g. `发布 -> 发不`, `不是 -> 不市`, `报道 -> 报到`, `不同 -> 布同`).
+        if !rec.is_modality_or_case_override {
+            if let Some(pref_ch) = single_cjk_char(&rec.surface) {
+                let beaten_ch = rec.beaten_top1_surface.as_deref().and_then(single_cjk_char);
+                let involves_func = is_function_cjk_char(pref_ch)
+                    || beaten_ch.is_some_and(is_function_cjk_char)
+                    || rec.prev_char.is_some_and(is_function_cjk_char);
+                if involves_func {
+                    let beaten_known = match (rec.prev_char, beaten_ch, next_char) {
+                        (Some(p), Some(b), _)
+                            if self.lm.is_partitionable_known_phrase(&[p, b], self.pack_overlay) =>
+                        {
+                            true
+                        }
+                        (_, Some(b), Some(n))
+                            if self.lm.is_partitionable_known_phrase(&[b, n], self.pack_overlay) =>
+                        {
+                            true
+                        }
+                        (Some(p), Some(b), Some(n))
+                            if self.lm.is_partitionable_known_phrase(&[p, b, n], self.pack_overlay) =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if beaten_known {
+                        return Vec::new();
+                    }
+                    if beaten_ch.is_none() && is_function_cjk_char(pref_ch) {
+                        let norm_bare = normalize_bare_code(bare);
+                        let collides_known = !norm_bare.is_empty()
+                            && self.dict.active_entries(&norm_bare, false).take(8).any(|(_, entry)| {
+                                entry.ch != pref_ch
+                                    && (rec.prev_char.is_some_and(|p| {
+                                        self.lm.is_partitionable_known_phrase(&[p, entry.ch], self.pack_overlay)
+                                    }) || next_char.is_some_and(|n| {
+                                        self.lm.is_partitionable_known_phrase(&[entry.ch, n], self.pack_overlay)
+                                    }))
+                            });
+                        if collides_known {
+                            return Vec::new();
+                        }
+                    }
+                }
+            }
         }
         let mut normalized = rec.clone();
         normalized.raw_code = self.adapter.code_key(bare).into_owned();
@@ -729,6 +789,7 @@ impl<'a> LearningWriteGate<'a> {
                             jump_nats,
                             regime_tag,
                             mode: DraftWriteMode::StageOnly,
+                            dependent_rejections: Vec::new(),
                         });
                     }
                 }
@@ -860,6 +921,30 @@ impl<'a> LearningWriteGate<'a> {
         regime_tag: u8,
         mode: DraftWriteMode,
     ) -> Vec<LearningBatchAction> {
+        self.plan_draft_or_promote_with_rejections(
+            bare_code,
+            surface,
+            competing_surfaces,
+            &[],
+            jump_nats,
+            regime_tag,
+            mode,
+        )
+    }
+
+    /// Plan staging or promoting a draft phrase together with promotion-dependent paired
+    /// rejections evaluated atomically under the store write lock (M1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_draft_or_promote_with_rejections(
+        &self,
+        bare_code: &str,
+        surface: &str,
+        competing_surfaces: &[&str],
+        candidate_rejections: &[&str],
+        jump_nats: Option<f64>,
+        regime_tag: u8,
+        mode: DraftWriteMode,
+    ) -> Vec<LearningBatchAction> {
         if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
             return Vec::new();
         }
@@ -877,12 +962,25 @@ impl<'a> LearningWriteGate<'a> {
         if !is_valid_personal_entity(&key, surface) {
             return Vec::new();
         }
+        let mut dependent_rejections: Vec<(String, String)> = Vec::new();
+        if mode != DraftWriteMode::StageOnly {
+            for &rej in candidate_rejections {
+                if !rej.is_empty()
+                    && rej != surface
+                    && !dependent_rejections.iter().any(|(r, _)| r == rej)
+                    && !self.plan_promoted_draft_paired_rejection(&bare, rej, surface).is_empty()
+                {
+                    dependent_rejections.push((rej.to_string(), surface.to_string()));
+                }
+            }
+        }
         vec![LearningBatchAction::DraftOrPromote {
             raw_code: key,
             surface: surface.to_string(),
             jump_nats,
             regime_tag,
             mode,
+            dependent_rejections,
         }]
     }
 
@@ -1070,7 +1168,10 @@ impl<'a> LearningWriteGate<'a> {
                     is_standalone_single_cjk: false,
                     margin_jump_nats: Some(jump),
                 };
-                let actions = self.plan_span_override(&rec);
+                let next_cjk = committed_spans
+                    .get(idx + 1)
+                    .and_then(|sp| sp.surface.chars().next().filter(|&c| is_cjk_char(c)));
+                let actions = self.plan_span_override_with_next(&rec, next_cjk);
                 if actions.is_empty() {
                     return None;
                 }

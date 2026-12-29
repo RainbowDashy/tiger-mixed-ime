@@ -1,0 +1,60 @@
+# tiger-mixed-ime Untouched Locked Acceptance Learning Stream v3 (eval_accept_v3.tsv)
+# Columns: stream_id	turn_kind	session_op	target_text	entity_tag	note
+# Policy: Fresh untouched locked acceptance suite pinned by SHA-256 in benchmarks/learning/manifest.json.
+#         100% zero sentence and entity overlap with dev_stream.tsv, eval_stream.tsv, eval_accept_v1.tsv,
+#         eval_accept_v2.tsv, adversarial_hijack.tsv, benchmarks/external/chime_holdout.tsv, wanxiang_suite.tsv,
+#         and hufu_100.txt.
+# turn_kind: normal | entity_burst | trap_long | pref_flip | noise_undo | noise_keep
+# session_op: cont | idle_15s | reset | cold_reopen
+v3_b01	entity_burst	reset	槐序食肆	E:槐序食肆	首次独立出现
+v3_b01	entity_burst	cont	晚上顺路去槐序食肆买卤味	E:槐序食肆	同会话内嵌长句
+v3_b01	entity_burst	idle_15s	听说槐序食肆周末还要排队等位	E:槐序食肆	停顿断链后长句复现
+v3_b01	normal	cont	出发前记得检查门窗和水电阀门	-	常规生活句
+v3_b02	entity_burst	reset	宋闻舟	E:宋闻舟	人名首次出现
+v3_b02	entity_burst	idle_15s	请把接口文档发给宋闻舟审阅	E:宋闻舟	人名停顿后复现
+v3_b02	entity_burst	cold_reopen	宋闻舟在槐序食肆门口等大家	E:宋闻舟|E:槐序食肆	冷重启后双专名协同
+v3_b02	entity_burst	cont	我刚帮宋闻舟在槐序食肆留了座	E:宋闻舟|E:槐序食肆	双专名长句协同复现
+v3_t01	pref_flip	reset	体裁	P:体裁	独立短词偏好切换
+v3_t01	pref_flip	reset	体裁	P:体裁	二次确认独立短词
+v3_t01	trap_long	reset	这部纪录片选取了极具温度的现实题材	T:题材	同音已知词长句抗劫持
+v3_t01	trap_long	cont	编剧团队今年尝试了全新的科幻题材	T:题材	题材长句复测
+v3_t02	pref_flip	reset	中止	P:中止	独立短词偏好切换
+v3_t02	pref_flip	reset	中止	P:中止	二次确认独立短词
+v3_t02	trap_long	reset	双方协商一致后正式终止了合作协议	T:终止	同音已知强词长句抗劫持
+v3_t02	trap_long	cont	异常任务超时以后系统会自动终止进程	T:终止	终止搭配长句抗劫持
+v3_b03	entity_burst	reset	荷风琴社	E:荷风琴社	场馆专名首次出现
+v3_b03	entity_burst	idle_15s	周六晚上的古琴雅集在荷风琴社开场	E:荷风琴社	场馆长句二次复现
+v3_b03	entity_burst	cold_reopen	荷风琴社院子里种着几株白玉兰	E:荷风琴社	冷重启后场馆复现
+v3_b03	normal	cont	先把本地缓存目录清空再跑回归测试	-	常规工程句
+v3_b04	entity_burst	reset	程屿安	E:程屿安	人名首次出现
+v3_b04	entity_burst	idle_15s	周三下午由程屿安主持架构复盘	E:程屿安	人名二次长句复现
+v3_b04	entity_burst	cont	程屿安和宋闻舟约在荷风琴社听曲	E:程屿安|E:宋闻舟|E:荷风琴社	三专名长句协同复现
+v3_n01	noise_undo	reset	刚才核查了全部依赖包的许可协议	-	误触后退格撤回测试
+v3_n01	normal	cont	明天凌晨切换新节点并观测内存曲线	-	撤回后常规句
+v3_b05	entity_burst	reset	萤火终端	E:萤火终端	工具名首次出现
+v3_b05	entity_burst	idle_15s	新版配色方案已经合入萤火终端里	E:萤火终端	工具名二次复现
+v3_b05	entity_burst	cold_reopen	打开萤火终端就能查看远程日志	E:萤火终端	冷重启后三次复现
+v3_b06	entity_burst	reset	磐石编排	E:磐石编排	系统代号首次出现
+v3_b06	entity_burst	cont	磐石编排已经接管全部定时作业	E:磐石编排	同会话长句复现
+v3_b06	entity_burst	idle_15s	程屿安用萤火终端排查磐石编排告警	E:程屿安|E:萤火终端|E:磐石编排	停顿后三专名长句
+v3_b07	entity_burst	reset	枫桥茶轩	E:枫桥茶轩	地点专名首次出现
+v3_b07	entity_burst	idle_15s	周末和几位故友去枫桥茶轩品茗	E:枫桥茶轩	地点专名二次复现
+v3_b07	entity_burst	cold_reopen	枫桥茶轩临水露台视野格外开阔	E:枫桥茶轩	冷重启后三次复现
+v3_t03	pref_flip	reset	起用	P:起用	独立词偏好切换
+v3_t03	trap_long	reset	机房扩容完成后系统会立刻启用备用节点	T:启用	同音已知强词长句抗劫持
+v3_t04	pref_flip	reset	品位	P:品位	独立词偏好切换
+v3_t04	trap_long	reset	这盏明前新茶值得静下心来细细品味	T:品味	同音已知强词长句抗劫持
+v3_b08	entity_burst	reset	橘颂书社	E:橘颂书社	地点专名首次出现
+v3_b08	entity_burst	idle_15s	午休时顺道去橘颂书社翻看新刊	E:橘颂书社	地点专名二次复现
+v3_b08	entity_burst	cold_reopen	宋闻舟和程屿安常在橘颂书社淘旧书	E:宋闻舟|E:程屿安|E:橘颂书社	冷重启后三专名长句
+v3_n02	noise_keep	reset	合入代码之前先确认边界用例是否齐全	-	未撤回误触噪声样本
+v3_n02	normal	cont	确认自动化流水线没有遗留告警信息	-	噪声后常规句
+v3_m01	normal	reset	归档脚本会在月底自动压缩历史日志	-	常规技术句
+v3_m02	normal	cont	这份协议规范明确定义了重试退避策略	-	常规评审句
+v3_m03	normal	idle_15s	傍晚沿着湖畔步道慢跑了五公里	-	常规生活句
+v3_m04	normal	cont	明天降温起雾出门记得带好雨具	-	常规提醒句
+v3_m05	normal	reset	请把性能压测结论补充进季度总结	-	常规办公句
+v3_m06	normal	cont	定位偶发超时前先开启链路追踪采样	-	常规排障句
+v3_r01	entity_burst	cold_reopen	宋闻舟在枫桥茶轩用萤火终端调试磐石编排	E:宋闻舟|E:枫桥茶轩|E:萤火终端|E:磐石编排	终局冷重启四专名大考
+v3_r02	trap_long	reset	优秀作品既要拓宽创作题材也要讲究节奏	T:题材	终局题材抗劫持复测
+v3_r03	trap_long	reset	及时终止异常流程并启用全新策略	T:终止|T:启用	终局双抗劫持复测

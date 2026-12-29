@@ -111,8 +111,13 @@ pub fn parse_pipe_alternatives(expected_col: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceCase>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed reading corpus {}: {e}", path.display()))?;
+pub fn parse_corpus_bytes(
+    bytes: &[u8],
+    source_label: &Path,
+    only_category: Option<&str>,
+) -> Result<Vec<SentenceCase>, String> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|e| format!("corpus {} is not valid UTF-8: {e}", source_label.display()))?;
     let mut cases = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -133,6 +138,11 @@ pub fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<Sente
         }
     }
     Ok(cases)
+}
+
+pub fn load_corpus(path: &Path, only_category: Option<&str>) -> Result<Vec<SentenceCase>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed reading corpus {}: {e}", path.display()))?;
+    parse_corpus_bytes(&bytes, path, only_category)
 }
 
 pub fn normalize_target_sentence(s: &str) -> String {

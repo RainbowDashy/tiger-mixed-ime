@@ -148,7 +148,7 @@ fn upsert_meta_hlc_pair(tx: &rusqlite::Transaction<'_>, hlc_ts: u64, causal_gen:
 
 fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, String> {
     let mut ver = read_meta_u64(conn, "schema_version")?.unwrap_or(0) as u32;
-    if ver >= 4 { return Ok(ver); }
+    if ver >= 5 { return Ok(ver); }
 
     let tx = conn.transaction().map_err(|e| format!("Schema migration tx failed: {e}"))?;
     if ver < 2 {
@@ -270,12 +270,26 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<u32, Strin
             .map_err(|e| format!("Normalize legacy v3 sync_scheme_floors.reset_floor: {e}"))?;
         tx.execute("UPDATE sync_forget_tombstones SET reset_floor = 0 WHERE reset_floor != 0", [])
             .map_err(|e| format!("Normalize legacy v3 sync_forget_tombstones.reset_floor: {e}"))?;
+        ver = 4;
     }
 
-    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '4') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
+    if ver < 5 {
+        for table in ["code_habits", "user_bigrams", "negative_feedback", "personal_entities"] {
+            let cols = query_rows(&tx, &format!("PRAGMA table_info({table})"), |r| r.get::<_, String>(1))?;
+            if !cols.iter().any(|c| c == "orig_weight") {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN orig_weight REAL NOT NULL DEFAULT 0.0;\
+                     UPDATE {table} SET orig_weight = weight;"
+                ))
+                .map_err(|e| format!("Failed migrating {table}.orig_weight: {e}"))?;
+            }
+        }
+    }
+
+    tx.execute("INSERT INTO store_meta (key, value) VALUES ('schema_version', '5') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])
         .map_err(|e| format!("Record schema_version: {e}"))?;
     tx.commit().map_err(|e| format!("Commit schema migration: {e}"))?;
-    Ok(4)
+    Ok(5)
 }
 
 fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutations) -> rusqlite::Result<()> {
@@ -283,12 +297,12 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
         match h {
             RowMutation::Upsert((rc, ctx, surf), s) => {
                 tx.execute(
-                    "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen, orig_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(raw_code, context_prev, surface) DO UPDATE SET
                          pos_hits = excluded.pos_hits, locked_hits = excluded.locked_hits, neg_hits = excluded.neg_hits,
-                         weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen",
-                    params![rc, ctx, surf, s.pos_hits as i64, s.locked_hits as i64, s.neg_hits as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64],
+                         weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen, orig_weight = excluded.orig_weight",
+                    params![rc, ctx, surf, s.pos_hits as i64, s.locked_hits as i64, s.neg_hits as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64, s.orig_weight],
                 )?;
             }
             RowMutation::Delete((rc, ctx, surf)) => {
@@ -303,11 +317,11 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
             RowMutation::Upsert((scheme, l, r), s) => {
                 lb.clear(); rb.clear(); lb.push(*l); rb.push(*r);
                 tx.execute(
-                    "INSERT INTO user_bigrams (scheme, left_char, right_char, hits, weight, last_tick, updated_at, write_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO user_bigrams (scheme, left_char, right_char, hits, weight, last_tick, updated_at, write_gen, orig_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(scheme, left_char, right_char) DO UPDATE SET
-                         hits = excluded.hits, weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen",
-                    params![scheme.as_str(), &lb, &rb, s.hits as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64],
+                         hits = excluded.hits, weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen, orig_weight = excluded.orig_weight",
+                    params![scheme.as_str(), &lb, &rb, s.hits as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64, s.orig_weight],
                 )?;
             }
             RowMutation::Delete((scheme, l, r)) => {
@@ -321,11 +335,11 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
         match ent {
             RowMutation::Upsert((rc, surf), s) => {
                 tx.execute(
-                    "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(raw_code, surface) DO UPDATE SET
-                         weight = excluded.weight, confirmations = excluded.confirmations, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen",
-                    params![rc, surf, s.weight, s.confirmations as i64, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64],
+                         weight = excluded.weight, confirmations = excluded.confirmations, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen, orig_weight = excluded.orig_weight",
+                    params![rc, surf, s.weight, s.confirmations as i64, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64, s.orig_weight],
                 )?;
             }
             RowMutation::Delete((rc, surf)) => {
@@ -338,11 +352,11 @@ fn apply_batch_mutations_tx(tx: &rusqlite::Transaction<'_>, m: &SqliteBatchMutat
         match nf {
             RowMutation::Upsert((rc, rej, pref), s) => {
                 tx.execute(
-                    "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen, orig_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(raw_code, rejected_surface, preferred_surface) DO UPDATE SET
-                         count = excluded.count, weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen",
-                    params![rc, rej, pref, s.count as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64],
+                         count = excluded.count, weight = excluded.weight, last_tick = excluded.last_tick, updated_at = excluded.updated_at, write_gen = excluded.write_gen, orig_weight = excluded.orig_weight",
+                    params![rc, rej, pref, s.count as i64, s.weight, s.last_tick as i64, s.updated_at as i64, s.write_gen as i64, s.orig_weight],
                 )?;
             }
             RowMutation::Delete((rc, rej, pref)) => {
@@ -795,12 +809,12 @@ impl SqliteBackend {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS code_habits (raw_code TEXT NOT NULL, context_prev TEXT NOT NULL, surface TEXT NOT NULL, pos_hits INTEGER NOT NULL DEFAULT 0, locked_hits INTEGER NOT NULL DEFAULT 0, neg_hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (raw_code, context_prev, surface));
-             CREATE TABLE IF NOT EXISTS user_bigrams (scheme TEXT NOT NULL DEFAULT 'tiger', left_char TEXT NOT NULL, right_char TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scheme, left_char, right_char));
+             CREATE TABLE IF NOT EXISTS code_habits (raw_code TEXT NOT NULL, context_prev TEXT NOT NULL, surface TEXT NOT NULL, pos_hits INTEGER NOT NULL DEFAULT 0, locked_hits INTEGER NOT NULL DEFAULT 0, neg_hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (raw_code, context_prev, surface));
+             CREATE TABLE IF NOT EXISTS user_bigrams (scheme TEXT NOT NULL DEFAULT 'tiger', left_char TEXT NOT NULL, right_char TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (scheme, left_char, right_char));
              CREATE TABLE IF NOT EXISTS custom_phrases (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, content TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE IF NOT EXISTS lookup_notebook (ch TEXT PRIMARY KEY, pinyin TEXT NOT NULL, full_code TEXT NOT NULL, short_code TEXT NOT NULL, root_split TEXT NOT NULL, lookup_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS negative_feedback (raw_code TEXT NOT NULL, rejected_surface TEXT NOT NULL, preferred_surface TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (raw_code, rejected_surface, preferred_surface));
-             CREATE TABLE IF NOT EXISTS personal_entities (raw_code TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL, confirmations INTEGER NOT NULL, last_tick INTEGER NOT NULL, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (raw_code, surface));
+             CREATE TABLE IF NOT EXISTS negative_feedback (raw_code TEXT NOT NULL, rejected_surface TEXT NOT NULL, preferred_surface TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (raw_code, rejected_surface, preferred_surface));
+             CREATE TABLE IF NOT EXISTS personal_entities (raw_code TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL, confirmations INTEGER NOT NULL, last_tick INTEGER NOT NULL, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, orig_weight REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (raw_code, surface));
              CREATE TABLE IF NOT EXISTS draft_phrases (raw_code TEXT NOT NULL, surface TEXT NOT NULL, hits INTEGER NOT NULL, pending_jump REAL NOT NULL DEFAULT 0.0, regime_tag INTEGER NOT NULL DEFAULT 0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, write_gen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (raw_code, surface));
              CREATE TABLE IF NOT EXISTS sync_scheme_floors (scheme TEXT PRIMARY KEY, cleared_before_epoch INTEGER NOT NULL DEFAULT 0, reset_floor INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_forget_tombstones (query TEXT NOT NULL, scheme TEXT NOT NULL, forgotten_at_secs INTEGER NOT NULL, reset_floor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (query, scheme));",
@@ -875,29 +889,31 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
     };
     cache.hlc_observe(cleared_before_epoch, reset_floor);
 
-    for (rc, ctx, surf, pos, locked, neg, w, last_tick, ts, wg) in query_rows(
+    for (rc, ctx, surf, pos, locked, neg, w, last_tick, ts, wg, ow) in query_rows(
         conn,
-        "SELECT raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen FROM code_habits",
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u32, r.get::<_, i64>(5)?.max(0) as u32, r.get::<_, f64>(6)?, r.get::<_, i64>(7)?.max(0) as u64, r.get::<_, i64>(8)?.max(0) as u64, r.get::<_, i64>(9)?.max(0) as u64)),
+        "SELECT raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen, orig_weight FROM code_habits",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u32, r.get::<_, i64>(5)?.max(0) as u32, r.get::<_, f64>(6)?, r.get::<_, i64>(7)?.max(0) as u64, r.get::<_, i64>(8)?.max(0) as u64, r.get::<_, i64>(9)?.max(0) as u64, r.get::<_, f64>(10)?)),
     )? {
         cache.hlc_observe(ts, wg);
         let weight = if schema_version < 2 && w == 0.0 && (pos > 0 || locked > 0 || neg > 0) {
             compute_legacy_habit_weight(&ctx, pos, locked, neg)
         } else if w.is_finite() { w } else { 0.0 };
-        cache.put_habit_slot(&rc, &ctx, &surf, HabitSlot { pos_hits: pos, locked_hits: locked, neg_hits: neg, weight, last_tick, updated_at: ts, write_gen: wg });
+        let orig_weight = if ow.is_finite() && (ow != 0.0 || weight == 0.0) { ow } else { weight };
+        cache.put_habit_slot(&rc, &ctx, &surf, HabitSlot { pos_hits: pos, locked_hits: locked, neg_hits: neg, weight, orig_weight, last_tick, updated_at: ts, write_gen: wg });
     }
 
-    for (scheme_str, l_str, r_str, hits, w, last_tick, ts, wg) in query_rows(
+    for (scheme_str, l_str, r_str, hits, w, last_tick, ts, wg, ow) in query_rows(
         conn,
-        "SELECT scheme, left_char, right_char, hits, weight, last_tick, updated_at, write_gen FROM user_bigrams",
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64)),
+        "SELECT scheme, left_char, right_char, hits, weight, last_tick, updated_at, write_gen, orig_weight FROM user_bigrams",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64, r.get::<_, f64>(8)?)),
     )? {
         cache.hlc_observe(ts, wg);
         let scheme = InputScheme::parse(&scheme_str).unwrap_or(InputScheme::Tiger);
         let (mut lc, mut rc) = (l_str.chars(), r_str.chars());
         if let (Some(c1), None, Some(c2), None) = (lc.next(), lc.next(), rc.next(), rc.next()) {
             let weight = if schema_version < 2 && w == 0.0 && hits > 0 { compute_bigram_bonus(hits) } else if w.is_finite() { w.max(0.0) } else { 0.0 };
-            cache.bigrams.insert((scheme, c1, c2), BigramSlot { hits, weight, last_tick, updated_at: ts, write_gen: wg });
+            let orig_weight = if ow.is_finite() && ow > 0.0 { ow } else { weight };
+            cache.bigrams.insert((scheme, c1, c2), BigramSlot { hits, weight, orig_weight, last_tick, updated_at: ts, write_gen: wg });
         }
     }
 
@@ -916,26 +932,28 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
         cache.notebook.insert(e.ch.clone(), e);
     }
 
-    for (rc, rej, pref, count, w, last_tick, ts, wg) in query_rows(
+    for (rc, rej, pref, count, w, last_tick, ts, wg, ow) in query_rows(
         conn,
-        "SELECT raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen FROM negative_feedback",
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64)),
+        "SELECT raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen, orig_weight FROM negative_feedback",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, i64>(7)?.max(0) as u64, r.get::<_, f64>(8)?)),
     )? {
         cache.hlc_observe(ts, wg);
         if !rc.is_empty() && !rej.is_empty() && !pref.is_empty() && rej != pref {
             let weight = if schema_version < 2 && w == 0.0 && count > 0 { count as f64 } else if w.is_finite() { w.max(0.0) } else { 0.0 };
-            cache.negative_feedback.entry(rc).or_default().insert((rej, pref), NegFeedbackSlot { count, weight, last_tick, updated_at: ts, write_gen: wg });
+            let orig_weight = if ow.is_finite() && ow > 0.0 { ow } else { weight };
+            cache.negative_feedback.entry(rc).or_default().insert((rej, pref), NegFeedbackSlot { count, weight, orig_weight, last_tick, updated_at: ts, write_gen: wg });
         }
     }
 
-    for (rc, surf, w, confirmations, last_tick, ts, wg) in query_rows(
+    for (rc, surf, w, confirmations, last_tick, ts, wg, ow) in query_rows(
         conn,
-        "SELECT raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen FROM personal_entities",
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u64, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64)),
+        "SELECT raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight FROM personal_entities",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?.max(0) as u32, r.get::<_, i64>(4)?.max(0) as u64, r.get::<_, i64>(5)?.max(0) as u64, r.get::<_, i64>(6)?.max(0) as u64, r.get::<_, f64>(7)?)),
     )? {
         cache.hlc_observe(ts, wg);
         if !rc.is_empty() && !surf.is_empty() && confirmations > 0 && w.is_finite() && w > 0.0 {
-            cache.put_personal_entity(&rc, &surf, PersonalEntitySlot { weight: w, confirmations, last_tick, updated_at: ts, write_gen: wg });
+            let orig_weight = if ow.is_finite() && ow > 0.0 { ow } else { w };
+            cache.put_personal_entity(&rc, &surf, PersonalEntitySlot { weight: w, orig_weight, confirmations, last_tick, updated_at: ts, write_gen: wg });
         }
     }
 

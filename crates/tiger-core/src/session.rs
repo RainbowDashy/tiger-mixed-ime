@@ -2170,15 +2170,18 @@ impl Session {
                 entity_internal_skip_mask: vec![false; chosen.spans.len()],
             };
 
-            // 1. Consume Wave 2 `AmendCorrection` batch (B10 + R-B6 + R-M5):
+            // 1. Consume Wave 2 `AmendCorrection` batch (B10 + R-B6 + R-M5 + Round-5 B3):
             //    - Recompute `left_cjk` strictly from the immediately adjacent preceding span (never
             //      skipping across EN/non-CJK boundaries and never retaining stale preedit `Some(...)`).
-            //    - Deduplicate overlapping amendments by effective covered range, canonical code, and
-            //      preferred surface before enqueueing while preserving independently valid rejection pairs.
+            //    - Plan all amendments first and stably sort by ascending `(covered_range.end, covered_range.start)`
+            //      BEFORE entity and paired-rejection deduplication so shared rejections ALWAYS bind
+            //      to the earliest surviving Backspace boundary regardless of arrival order (B3).
             let mut amended_span_mask = vec![false; chosen.spans.len()];
             let mut applied_amends: Vec<(AcceptedAmendSummary, usize)> = Vec::new();
             let mut recorded_amend_span_overrides: Vec<(std::ops::Range<usize>, String, String)> = Vec::new();
             if !chosen_is_fast && !pending_amends.is_empty() {
+                let mut planned_amends: Vec<(Vec<LearningBatchAction>, AcceptedAmendSummary)> =
+                    Vec::with_capacity(pending_amends.len());
                 for mut amend in pending_amends {
                     if amend.span_range.is_empty() || amend.span_range.end > chosen.spans.len() {
                         continue;
@@ -2192,81 +2195,85 @@ impl Session {
                             .last()
                             .filter(|&c| is_cjk_char(c))
                     };
-                    if let Some((raw_actions, summary)) = gate.plan_amend_correction(&amend, &chosen.spans) {
-                        let entity_already_recorded = plan_state.recorded_positive_entities.iter().any(|(c, s, r)| {
-                            c == &summary.canonical_bare_code
-                                && s == &summary.effective_preferred
-                                && r.start < summary.covered_range.end
-                                && summary.covered_range.start < r.end
-                        });
-                        let span_override_already_recorded = recorded_amend_span_overrides.iter().any(|(r, c, s)| {
-                            *r == summary.covered_range
-                                && c == &summary.canonical_bare_code
-                                && s == &summary.effective_preferred
-                        });
-                        let mut deduped_actions = Vec::with_capacity(raw_actions.len());
-                        let mut added_entity = false;
-                        let mut added_span_override = false;
-                        for act in raw_actions {
-                            match &act {
-                                LearningBatchAction::PersonalEntity { .. }
-                                | LearningBatchAction::DraftOrPromote { .. } => {
-                                    if !entity_already_recorded && !added_entity {
-                                        added_entity = true;
-                                        deduped_actions.push(act);
-                                    }
-                                }
-                                LearningBatchAction::PairedCorrection { rejected, preferred, .. } => {
-                                    if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| {
-                                        c == &summary.canonical_bare_code && r == rejected && p == preferred
-                                    }) {
-                                        plan_state.recorded_reject_pairs.push((
-                                            summary.canonical_bare_code.clone(),
-                                            rejected.clone(),
-                                            preferred.clone(),
-                                        ));
-                                        deduped_actions.push(act);
-                                    }
-                                }
-                                LearningBatchAction::SpanOverride(_) => {
-                                    if !span_override_already_recorded && !added_span_override {
-                                        added_span_override = true;
-                                        deduped_actions.push(act);
-                                    }
-                                }
-                                LearningBatchAction::NegativeFeedback { .. } => {
+                    if let Some(planned) = gate.plan_amend_correction(&amend, &chosen.spans) {
+                        planned_amends.push(planned);
+                    }
+                }
+                planned_amends.sort_by_key(|(_, summary)| (summary.covered_range.end, summary.covered_range.start));
+                for (raw_actions, summary) in planned_amends {
+                    let entity_already_recorded = plan_state.recorded_positive_entities.iter().any(|(c, s, r)| {
+                        c == &summary.canonical_bare_code
+                            && s == &summary.effective_preferred
+                            && r.start < summary.covered_range.end
+                            && summary.covered_range.start < r.end
+                    });
+                    let span_override_already_recorded = recorded_amend_span_overrides.iter().any(|(r, c, s)| {
+                        *r == summary.covered_range
+                            && c == &summary.canonical_bare_code
+                            && s == &summary.effective_preferred
+                    });
+                    let mut deduped_actions = Vec::with_capacity(raw_actions.len());
+                    let mut added_entity = false;
+                    let mut added_span_override = false;
+                    for act in raw_actions {
+                        match &act {
+                            LearningBatchAction::PersonalEntity { .. }
+                            | LearningBatchAction::DraftOrPromote { .. } => {
+                                if !entity_already_recorded && !added_entity {
+                                    added_entity = true;
                                     deduped_actions.push(act);
                                 }
                             }
+                            LearningBatchAction::PairedCorrection { rejected, preferred, .. } => {
+                                if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| {
+                                    c == &summary.canonical_bare_code && r == rejected && p == preferred
+                                }) {
+                                    plan_state.recorded_reject_pairs.push((
+                                        summary.canonical_bare_code.clone(),
+                                        rejected.clone(),
+                                        preferred.clone(),
+                                    ));
+                                    deduped_actions.push(act);
+                                }
+                            }
+                            LearningBatchAction::SpanOverride(_) => {
+                                if !span_override_already_recorded && !added_span_override {
+                                    added_span_override = true;
+                                    deduped_actions.push(act);
+                                }
+                            }
+                            LearningBatchAction::NegativeFeedback { .. } => {
+                                deduped_actions.push(act);
+                            }
                         }
-                        if deduped_actions.is_empty() {
-                            continue;
-                        }
-                        for m in &mut amended_span_mask[summary.covered_range.start..summary.covered_range.end] {
-                            *m = true;
-                        }
-                        if added_entity {
-                            plan_state.recorded_positive_entities.push((
-                                summary.canonical_bare_code.clone(),
-                                summary.effective_preferred.clone(),
-                                summary.covered_range.clone(),
-                            ));
-                        }
-                        if added_span_override {
-                            recorded_amend_span_overrides.push((
-                                summary.covered_range.clone(),
-                                summary.canonical_bare_code.clone(),
-                                summary.effective_preferred.clone(),
-                            ));
-                        }
-                        let slot = plan_state.scoped_slot_ends.len();
-                        plan_state.scoped_slot_ends.push(slice_end_for(summary.covered_range.end));
-                        for act in deduped_actions {
-                            plan_state.batch_actions.push(act);
-                            plan_state.batch_owners.push(UndoOwner::ScopedSlot(slot));
-                        }
-                        applied_amends.push((summary, slot));
                     }
+                    if deduped_actions.is_empty() {
+                        continue;
+                    }
+                    for m in &mut amended_span_mask[summary.covered_range.start..summary.covered_range.end] {
+                        *m = true;
+                    }
+                    if added_entity {
+                        plan_state.recorded_positive_entities.push((
+                            summary.canonical_bare_code.clone(),
+                            summary.effective_preferred.clone(),
+                            summary.covered_range.clone(),
+                        ));
+                    }
+                    if added_span_override {
+                        recorded_amend_span_overrides.push((
+                            summary.covered_range.clone(),
+                            summary.canonical_bare_code.clone(),
+                            summary.effective_preferred.clone(),
+                        ));
+                    }
+                    let slot = plan_state.scoped_slot_ends.len();
+                    plan_state.scoped_slot_ends.push(slice_end_for(summary.covered_range.end));
+                    for act in deduped_actions {
+                        plan_state.batch_actions.push(act);
+                        plan_state.batch_owners.push(UndoOwner::ScopedSlot(slot));
+                    }
+                    applied_amends.push((summary, slot));
                 }
             }
 
@@ -2287,6 +2294,48 @@ impl Session {
             });
             let mut symmetry_vetoed_drafts: Vec<(String, String)> = Vec::new();
 
+            // Helper: whether span `i` had its raw keystrokes explicitly modified during a
+            // canonical aux-code `PendingRetype` (`pending_exact_raw == false`, e.g. `tj -> tjk`).
+            let pending_canon_span_raw_changed = |i: usize| -> bool {
+                matched_pending.is_some_and(|p| {
+                    !pending_exact_raw
+                        && i < chosen.spans.len()
+                        && i < p.tail_spans.len()
+                        && normalize_bare_code(&chosen.spans[i].raw_code)
+                            != normalize_bare_code(&p.tail_spans[i].0)
+                })
+            };
+            // Collateral-drift mask: in a canonical aux-code `PendingRetype` (`!pending_exact_raw`),
+            // adding an aux key on span A can disable `two_code_pass` and passively drift unrelated,
+            // untouched 2-key spans elsewhere in the sentence. Mark every contiguous diverging run
+            // with zero user evidence (no amendment, no non-Top1 diff, no changed raw keystrokes) so
+            // neither Step 1b draft promotion nor Step 2b window creation/expansion can ever absorb
+            // passive collateral drift.
+            let mut collateral_drift_mask = vec![false; chosen.spans.len()];
+            if let (Some(old_seq), Some(new_seq)) = (pending_canon_seq.as_ref(), chosen_canon_seq.as_ref()) {
+                let mut d_idx = 0usize;
+                while d_idx < new_seq.len() {
+                    if old_seq[d_idx].1 == new_seq[d_idx].1 {
+                        d_idx += 1;
+                        continue;
+                    }
+                    let d_lo = d_idx;
+                    while d_idx < new_seq.len() && old_seq[d_idx].1 != new_seq[d_idx].1 {
+                        d_idx += 1;
+                    }
+                    let d_hi = d_idx;
+                    if !(d_lo..d_hi).any(|i| {
+                        amended_span_mask[i]
+                            || span_differs_from_top1[i]
+                            || pending_canon_span_raw_changed(i)
+                    }) {
+                        for m in &mut collateral_drift_mask[d_lo..d_hi] {
+                            *m = true;
+                        }
+                    }
+                }
+            }
+
             // 1b. Promote any active draft phrase EXPLICITLY confirmed in this commit (B9 + M5 + B5):
             //     requires an explicit confirmation signal on `[start..end]` (non-Top1 override
             //     differing from baseline, matched `PendingRetype` differing from deleted tail,
@@ -2299,7 +2348,9 @@ impl Session {
                 for wlen in (2..=max_w).rev() {
                     for start in 0..=(chosen.spans.len() - wlen) {
                         let end = start + wlen;
-                        if (start..end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
+                        if (start..end).any(|i| {
+                            amended_span_mask[i] || promoted_draft_mask[i] || collateral_drift_mask[i]
+                        }) {
                             continue;
                         }
                         let Some(had_long_code) = fill_canonical_2code(
@@ -2322,9 +2373,19 @@ impl Session {
                         } else {
                             None
                         };
-                        let pending_diff = if matched_pending.is_some() {
+                        let pending_aligned_old = if matched_pending.is_some() {
                             aligned_old_surface_for_range(&(start..end))
                                 .filter(|t| !t.is_empty() && t != &surf_buf)
+                        } else {
+                            None
+                        };
+                        // Collateral-drift guard: in a canonical aux-code retype (`!pending_exact_raw`),
+                        // only treat `pending_aligned_old` as an explicit confirmation/rejection signal
+                        // if this window actually has user evidence (changed raw keys or non-Top1 diff).
+                        let pending_window_has_evidence = pending_exact_raw
+                            || (start..end).any(|i| span_differs_from_top1[i] || pending_canon_span_raw_changed(i));
+                        let pending_diff = if pending_window_has_evidence {
+                            pending_aligned_old.clone()
                         } else {
                             None
                         };
@@ -2335,7 +2396,7 @@ impl Session {
                         if let Some(ref b) = baseline_diff {
                             competing.push(b.as_str());
                         }
-                        if let Some(ref p) = pending_diff {
+                        if let Some(ref p) = pending_aligned_old {
                             competing.push(p.as_str());
                         }
                         let comp_sym_veto = competing
@@ -2357,27 +2418,38 @@ impl Session {
                         } else {
                             None
                         };
-                        let mut d_actions = gate.plan_draft_or_promote_against(
-                            &canon_buf, &surf_buf, &competing, incoming_jump, regime_tag, DraftWriteMode::PromoteActiveOnly,
+                        // M1: Couple baseline_diff & pending_diff paired rejections inside the single
+                        // conditional `DraftOrPromote` action so they execute under `write_order` ONLY
+                        // if promotion actually succeeds (zero orphaned rejections on expiration or forget).
+                        let mut cand_rejs: Vec<&str> = Vec::with_capacity(2);
+                        if let Some(ref rej_surf) = baseline_diff {
+                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == rej_surf && p == &surf_buf) {
+                                cand_rejs.push(rej_surf.as_str());
+                            }
+                        }
+                        if let Some(ref old_surf) = pending_diff {
+                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == old_surf && p == &surf_buf) {
+                                cand_rejs.push(old_surf.as_str());
+                            }
+                        }
+                        let d_actions = gate.plan_draft_or_promote_with_rejections(
+                            &canon_buf,
+                            &surf_buf,
+                            &competing,
+                            &cand_rejs,
+                            incoming_jump,
+                            regime_tag,
+                            DraftWriteMode::PromoteActiveOnly,
                         );
                         if d_actions.is_empty() {
                             continue;
                         }
-                        if let Some(rej_surf) = baseline_diff {
-                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &rej_surf && p == &surf_buf) {
-                                let nf_actions = gate.plan_promoted_draft_paired_rejection(&canon_buf, &rej_surf, &surf_buf);
-                                if !nf_actions.is_empty() {
-                                    plan_state.recorded_reject_pairs.push((canon_buf.clone(), rej_surf, surf_buf.clone()));
-                                    d_actions.extend(nf_actions);
-                                }
-                            }
-                        }
-                        if let Some(old_surf) = pending_diff {
-                            if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == &old_surf && p == &surf_buf) {
-                                let nf_actions = gate.plan_promoted_draft_paired_rejection(&canon_buf, &old_surf, &surf_buf);
-                                if !nf_actions.is_empty() {
-                                    plan_state.recorded_reject_pairs.push((canon_buf.clone(), old_surf, surf_buf.clone()));
-                                    d_actions.extend(nf_actions);
+                        for act in &d_actions {
+                            if let LearningBatchAction::DraftOrPromote { dependent_rejections, .. } = act {
+                                for (rej, pref) in dependent_rejections {
+                                    if !plan_state.recorded_reject_pairs.iter().any(|(c, r, p)| c == &canon_buf && r == rej && p == pref) {
+                                        plan_state.recorded_reject_pairs.push((canon_buf.clone(), rej.clone(), pref.clone()));
+                                    }
                                 }
                             }
                         }
@@ -2424,21 +2496,34 @@ impl Session {
                 let include_paired_reject = !ps.recorded_reject_pairs
                     .iter()
                     .any(|(r, rej, pref)| r == &norm_raw && rej == &rej_text && pref == &pref_text);
-                let include_positive_entity = !ps.recorded_positive_entities
-                    .iter()
-                    .any(|(c, s, r)| c == &norm_raw && s == &pref_text && *r == range);
 
                 let spans_opt = (c_lo < c_hi && c_hi <= chosen.spans.len()).then(|| &chosen.spans[c_lo..c_hi]);
-                let canon_info = record_draft
-                    .then(|| spans_opt.and_then(|sp| extract_canonical_2code(sp, effective_scheme)))
-                    .flatten();
+                let canon_dest = spans_opt.and_then(|sp| extract_canonical_2code(sp, effective_scheme));
+                let canon_info = record_draft.then_some(()).and_then(|()| canon_dest.clone());
                 let canon_comp_sym_veto = aligned_old_surface_for_range(&range)
                     .is_some_and(|old_s| !old_s.is_empty() && old_s != pref_text && is_symmetry_only_diff(&old_s, &pref_text))
                     || (effective_is_override
                         && aligned_baseline_surface_for_range(&range)
                             .is_some_and(|base_s| !base_s.is_empty() && base_s != pref_text && is_symmetry_only_diff(&base_s, &pref_text)));
-                // B5: Propagate full-commit and Step-1b symmetry vetoes (plus range-level competing
-                // symmetry checks) into secondary canonical draft staging.
+                let is_canon_2code_dest = canon_dest
+                    .as_ref()
+                    .is_some_and(|(canon_2code, surf, _)| *canon_2code == norm_raw && surf == &pref_text)
+                    || (matches!(mask_policy, InternalMaskPolicy::AllChosenSpans)
+                        && norm_raw.len() == pref_text.chars().count() * 2
+                        && norm_raw.bytes().all(|b| b.is_ascii_alphabetic()));
+                // B5 + Round-5 B2: Propagate full-commit, Step-1b, and range-level symmetry vetoes
+                // into EVERY positive write targeting the canonical 2-code `(code, preferred_surface)`
+                // destination (both direct `PersonalEntity` AND secondary canonical `DraftOrPromote`),
+                // while preserving legitimate writes under distinct auxiliary-code destinations.
+                let positive_sym_veto = is_canon_2code_dest
+                    && (full_override_sym_only
+                        || full_pending_sym_only
+                        || canon_comp_sym_veto
+                        || symmetry_vetoed_drafts.iter().any(|(c, s)| c == &norm_raw && s == &pref_text));
+                let include_positive_entity = !positive_sym_veto
+                    && !ps.recorded_positive_entities
+                        .iter()
+                        .any(|(c, s, r)| c == &norm_raw && s == &pref_text && *r == range);
                 let include_canon_draft = !full_override_sym_only
                     && !full_pending_sym_only
                     && !canon_comp_sym_veto
@@ -2451,6 +2536,13 @@ impl Session {
                                 .iter()
                                 .any(|(c, s, r)| c == canon_2code && s == surf && *r == range)
                     });
+                if positive_sym_veto {
+                    let hi = c_hi.min(ps.entity_internal_skip_mask.len());
+                    let lo = if matches!(mask_policy, InternalMaskPolicy::AllChosenSpans) { 0 } else { c_lo.min(hi) };
+                    for m in &mut ps.entity_internal_skip_mask[lo..hi] {
+                        *m = true;
+                    }
+                }
                 if !include_paired_reject && !include_positive_entity && !include_canon_draft {
                     return;
                 }
@@ -2788,7 +2880,11 @@ impl Session {
                         let mut raw_windows: Vec<std::ops::Range<usize>> = Vec::new();
                         let mut idx = 0usize;
                         while idx < new_seq.len() {
-                            if amended_span_mask[idx] || promoted_draft_mask[idx] || old_seq[idx].1 == new_seq[idx].1 {
+                            if amended_span_mask[idx]
+                                || promoted_draft_mask[idx]
+                                || collateral_drift_mask[idx]
+                                || old_seq[idx].1 == new_seq[idx].1
+                            {
                                 idx += 1;
                                 continue;
                             }
@@ -2796,11 +2892,19 @@ impl Session {
                             while idx < new_seq.len()
                                 && !amended_span_mask[idx]
                                 && !promoted_draft_mask[idx]
+                                && !collateral_drift_mask[idx]
                                 && old_seq[idx].1 != new_seq[idx].1
                             {
                                 idx += 1;
                             }
                             let c_hi = idx;
+                            // Collateral-drift guard: require explicit user evidence inside `[c_lo..c_hi]`
+                            // (changed raw keystrokes or explicit non-Top1 override) before learning.
+                            let has_user_evidence = (c_lo..c_hi)
+                                .any(|i| span_differs_from_top1[i] || pending_canon_span_raw_changed(i));
+                            if !has_user_evidence {
+                                continue;
+                            }
                             if c_hi - c_lo == 1 {
                                 let rej_ch = old_seq[c_lo].1;
                                 let pref_ch = new_seq[c_lo].1;
@@ -2811,8 +2915,22 @@ impl Session {
                                     && !gate.adapter().violates_short_code_guard(effective_dict, orig_2code, pref_str)
                                 {
                                     if let Some(exp) = expand_single_char_diverging_window(&chosen.spans, c_lo, Some(rej_ch), &engine.lm, Some(&pack_overlay)) {
-                                        if !(exp.start..exp.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
-                                            raw_windows.push(exp);
+                                        let mut exp_lo = exp.start;
+                                        let mut exp_hi = exp.end;
+                                        while exp_lo < c_lo && collateral_drift_mask[exp_lo] {
+                                            exp_lo += 1;
+                                        }
+                                        while exp_hi > c_lo + 1 && collateral_drift_mask[exp_hi - 1] {
+                                            exp_hi -= 1;
+                                        }
+                                        if exp_hi - exp_lo >= 2
+                                            && !(exp_lo..exp_hi).any(|i| {
+                                                amended_span_mask[i]
+                                                    || promoted_draft_mask[i]
+                                                    || collateral_drift_mask[i]
+                                            })
+                                        {
+                                            raw_windows.push(exp_lo..exp_hi);
                                         }
                                     } else if chosen.spans.len() == 1 && !pending.kept_prefix_spans.is_empty() {
                                         if let Some((canon, exp_rej, exp_pref)) = expand_partial_tail_retype(
@@ -2848,7 +2966,11 @@ impl Session {
                         }
 
                         for win in merged_windows {
-                            if (win.start..win.end).any(|i| amended_span_mask[i] || promoted_draft_mask[i]) {
+                            if (win.start..win.end).any(|i| {
+                                amended_span_mask[i]
+                                    || promoted_draft_mask[i]
+                                    || collateral_drift_mask[i]
+                            }) {
                                 continue;
                             }
                             if let Some((canon_2code, pref_text, _)) = extract_canonical_2code(&chosen.spans[win.clone()], effective_scheme) {
@@ -2869,7 +2991,11 @@ impl Session {
                     if !rec.is_active_override { continue; }
                     if amended_span_mask.get(*span_idx).copied().unwrap_or(false) { continue; }
                     if plan_state.entity_internal_skip_mask.get(*span_idx).copied().unwrap_or(false) { continue; }
-                    let span_actions = gate.plan_span_override(rec);
+                    let next_cjk = chosen
+                        .spans
+                        .get(*span_idx + 1)
+                        .and_then(|sp| sp.surface.chars().next().filter(|&c| is_cjk_char(c)));
+                    let span_actions = gate.plan_span_override_with_next(rec, next_cjk);
                     if !span_actions.is_empty() {
                         let owner = match *slice_idx_opt {
                             Some(s_idx) => UndoOwner::PerSpan(s_idx),
