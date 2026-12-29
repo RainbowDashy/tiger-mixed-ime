@@ -1616,7 +1616,7 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
         "text-stable selection must commit the tapped text despite Stage-2 reorder"
     );
 
-    // Part C: Stale tap whose expected text disappeared on a newer revision is safely ignored.
+    // Part C: Stale tap whose expected text disappeared is safely rejected without committing.
     let _ = type_touch(&core, "wfjr");
     let s_stale_rev = core.candidates(0, 5).revision;
     let rejected = core.select_candidate_matching(
@@ -1628,9 +1628,63 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     assert!(rejected.consumed);
     assert!(
         rejected.ops.is_empty(),
-        "disappeared candidate from mismatched revision must not commit"
+        "disappeared candidate must not commit"
     );
     assert!(core.candidates(0, 5).total > 0);
+    let _ = core.clear_composition();
+
+    // Use a clean learning-suspended session for Parts D/E/F so neither Cache-LM nor UserStore
+    // masks the deterministic Stage-1 ("写人", "写仅") -> Stage-2 ("写仅", "写人") flip.
+    let listener2 = MockListener::new();
+    let core2 = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener2.clone(),
+    );
+    core2.set_learning_suspended(true);
+
+    // Part D (P1 regression): Stage-2 finishes unacked (flips #1 "写人" -> "写仅"), then user taps
+    // Stage-1 #1 ("写人") via `select_candidate_matching(0, "写人", s1_rev, true)` BEFORE ack_refined.
+    // Must synchronize Stage-2, relocate "写人" to index 1, and commit "写人" (NOT flipped "写仅"!).
+    let _ = type_touch(&core2, "wfjr");
+    let s1_win_d = core2.candidates(0, 5);
+    assert_eq!(s1_win_d.items[0], "写人");
+    let s1_seq_d = listener2.last_candidate_update().unwrap().seq;
+    let _unacked_d = wait_refined(&listener2, s1_seq_d);
+    let exact_tap = core2.select_candidate_matching(0, "写人".to_string(), s1_win_d.revision, true);
+    assert!(exact_tap.consumed);
+    assert_eq!(
+        committed_text(&exact_tap),
+        "写人",
+        "text-stable tap on Stage-1 #1 before ack must commit '写人', not flipped Stage-2 top-1"
+    );
+    core2.set_preceding_text(String::new());
+
+    // Part E: Immediate text-stable tap while Stage-2 may still be in flight must also commit "写人".
+    let _ = type_touch(&core2, "wfjr");
+    let s1_win_e = core2.candidates(0, 5);
+    assert_eq!(s1_win_e.items[0], "写人");
+    let immediate_tap =
+        core2.select_candidate_matching(0, "写人".to_string(), s1_win_e.revision, true);
+    assert!(immediate_tap.consumed);
+    assert_eq!(committed_text(&immediate_tap), "写人");
+    core2.set_preceding_text(String::new());
+
+    // Part F: Legacy `select_candidate(0)` (empty expected_text) preserves Stage-2 top-1 parity.
+    let _ = type_touch(&core2, "wfjr");
+    let s1_win_f = core2.candidates(0, 5);
+    assert_eq!(s1_win_f.items[0], "写人");
+    let s1_seq_f = listener2.last_candidate_update().unwrap().seq;
+    let _unacked_f = wait_refined(&listener2, s1_seq_f);
+    let legacy_top1 = core2.select_candidate(0);
+    assert!(legacy_top1.consumed);
+    assert_eq!(
+        committed_text(&legacy_top1),
+        "写仅",
+        "legacy select_candidate(0) must preserve Stage-2 top-1 parity"
+    );
 }
 
 #[test]

@@ -597,11 +597,21 @@ impl TigerMobileEngine {
         let Some(refined) = st.staged_refined.take() else {
             return false;
         };
+        self.promote_refined_locked(&host, &mut st, refined);
+        true
+    }
+
+    fn promote_refined_locked(
+        &self,
+        host: &AsyncEngineHost,
+        st: &mut MobileState,
+        refined: SessionSnapshot,
+    ) {
         st.last_revision = refined.revision;
         if !is_in_amend_mode(&refined) {
             st.last_normal_surfaces = extract_normal_surfaces(&refined);
         }
-        let all_cands = self.collect_all_candidates_locked(&host, &mut st, &refined);
+        let all_cands = self.collect_all_candidates_locked(host, st, &refined);
         if !all_cands.is_empty() {
             st.selected = st.selected.min(all_cands.len() - 1);
         } else {
@@ -609,7 +619,6 @@ impl TigerMobileEngine {
         }
         st.all_candidates = all_cands;
         st.last_snapshot = Some(refined);
-        true
     }
 
     fn build_status_with_host(&self, host: &AsyncEngineHost, st: &mut MobileState) -> InputStatus {
@@ -1775,6 +1784,43 @@ impl TigerMobileEngine {
                 .last_snapshot
                 .as_ref()
                 .map_or(0, |s| s.active_key_count);
+            let sid = st.session_id;
+
+            // When `expected_text` is provided (touch tap on a specific candidate), synchronize
+            // any staged or pending Stage-2 refinement FIRST so `expected_text` is resolved against
+            // `tiger-core`'s authoritative candidate list rather than stale Stage-1 ordering
+            // (otherwise tapping Stage-1 #1 while Stage-2 flipped #1 would let `SelectCandidate(1)`
+            // commit the flipped Stage-2 top-1 instead of `expected_text`).
+            // Empty `expected_text` preserves legacy Space / index-1 Stage-2 top-1 parity.
+            if !expected_text.is_empty() {
+                if let Some(staged_rev) = st.staged_refined.as_ref().map(|s| s.revision) {
+                    if host.ack_refined(sid, staged_rev) {
+                        if let Some(refined) = st.staged_refined.take() {
+                            self.promote_refined_locked(&host, &mut st, refined);
+                        }
+                    } else {
+                        st.staged_refined = None;
+                    }
+                } else if st
+                    .last_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.neural_pending)
+                {
+                    if let Some(refined) = host.poll_refined(sid, 0) {
+                        self.promote_refined_locked(&host, &mut st, refined);
+                    } else if !is_in_amend_mode_opt(&st.last_snapshot)
+                        && let Some(synced) = host.process_key_fast(
+                            sid,
+                            TigerKeyAction::PagePrev,
+                            st.password_mode,
+                        )
+                        && has_preedit(&synced)
+                    {
+                        self.promote_refined_locked(&host, &mut st, synced);
+                    }
+                }
+            }
+
             let total = st.all_candidates.len();
             let resolved_idx = if !expected_text.is_empty() {
                 if st
@@ -1794,13 +1840,11 @@ impl TigerMobileEngine {
                 None
             };
 
+            let _ = expected_revision;
             let Some(resolved_idx) = resolved_idx else {
-                if !expected_text.is_empty()
-                    && expected_revision != 0
-                    && expected_revision != st.last_revision
-                {
-                    // Stage-2 or concurrent keystroke replaced the tapped text before the tap
-                    // arrived: drop the stale tap safely and push a fresh candidate frame.
+                if !expected_text.is_empty() {
+                    // Tapped text is absent from the authoritative candidate list: reject safely
+                    // without committing and push a fresh candidate frame so the UI resyncs.
                     let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
                     let surfaces = st
                         .last_snapshot
@@ -1832,7 +1876,6 @@ impl TigerMobileEngine {
             };
 
             st.staged_refined = None;
-            let sid = st.session_id;
             let ps = st
                 .last_snapshot
                 .as_ref()
