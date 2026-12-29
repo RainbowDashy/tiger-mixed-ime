@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use tiger_core::AsyncEngineHost;
-use tiger_types::{InputMode, InputScheme, KeyAction as TigerKeyAction, SessionSnapshot};
+use tiger_types::{
+    AmendPhase, InputMode, InputScheme, KeyAction as TigerKeyAction, PreeditFocusKind,
+    SessionSnapshot,
+};
 use tracing::{debug, info, warn};
 use wind_bridge::handler::{
     COMPOSITION_PLACEHOLDER, CaretData, CommitRequestData, CommitResultData, FocusData,
@@ -39,7 +42,10 @@ use wind_keys::key_inject::query_caps_lock_state;
 use wind_keys::keymap;
 #[cfg(any(windows, test))]
 use wind_ui::langbar_icon::{IconSpec, PunctBadge};
-use wind_ui_types::candidate::{CandidateItem, TooltipDoc};
+use wind_ui_types::candidate::{
+    CandidateItem, DiffCharRange, PreeditSegFocus, PreeditSegView, PreeditView, TooltipDoc,
+};
+use wind_ui_types::command::RefinedAckToken;
 use wind_ui_types::menu::{
     CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent, ToolbarAction,
 };
@@ -207,6 +213,7 @@ struct CoordState {
     client_sessions: HashMap<u64, u64>,
     last_snapshot: Option<SessionSnapshot>,
     last_revision: u64,
+    pending_refined_ack: Option<RefinedAckToken>,
     selected: usize,
     hover: i32,
     caret_x: i32,
@@ -234,6 +241,25 @@ impl CoordState {
     /// True when the candidate window (rather than host inline composition) owns the preedit text.
     fn uses_window_preedit(&self) -> bool {
         self.show_preedit_in_window || !self.host_inline_preedit
+    }
+
+    /// Returns true if `snap` may advance UI state without regressing revision or clobbering an
+    /// already-applied Stage-2 refined snapshot (`neural_pending == false`) with a late Stage-1
+    /// fast snapshot (`neural_pending == true`) at the same revision.
+    fn should_apply_snapshot(&self, snap: &SessionSnapshot) -> bool {
+        if snap.revision < self.last_revision {
+            return false;
+        }
+        if snap.revision == self.last_revision
+            && snap.neural_pending
+            && self
+                .last_snapshot
+                .as_ref()
+                .is_some_and(|cur| cur.revision == snap.revision && !cur.neural_pending)
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -330,6 +356,7 @@ impl TigerCoordinator {
                 client_sessions: HashMap::new(),
                 last_snapshot: None,
                 last_revision: 0,
+                pending_refined_ack: None,
                 selected: 0,
                 hover: -1,
                 caret_x: 0,
@@ -629,6 +656,23 @@ impl TigerCoordinator {
             UiEvent::CandidateFlipped(flipped) => {
                 self.lock_state().candidates_flipped = flipped;
             }
+            UiEvent::RefinedRendered(token) => {
+                let matched = {
+                    let mut st = self.lock_state();
+                    if st.pending_refined_ack == Some(token)
+                        && st.active_session_id == token.session_id
+                        && st.last_revision == token.revision
+                    {
+                        st.pending_refined_ack = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if matched {
+                    let _ = self.host.ack_refined(token.session_id, token.revision);
+                }
+            }
             UiEvent::RequestCandidateMenu { page_local, x, y } => {
                 self.open_candidate_context_menu(page_local, x, y);
             }
@@ -769,6 +813,7 @@ impl TigerCoordinator {
                 !s.preedit_segments.is_empty() || !s.raw_display.is_empty()
             });
             st.last_revision = st.last_snapshot.as_ref().map_or(0, |s| s.revision);
+            st.pending_refined_ack = None;
             st.selected = 0;
             st.hover = -1;
             st.recent_commit_chars = 0;
@@ -915,6 +960,12 @@ impl TigerCoordinator {
             .is_some_and(|s| !s.preedit_segments.is_empty() || !s.raw_display.is_empty())
     }
 
+    fn in_amend_mode(snap: &Option<SessionSnapshot>) -> bool {
+        snap.as_ref()
+            .and_then(|s| s.amend_ui.as_ref())
+            .is_some_and(|a| a.phase != AmendPhase::Normal)
+    }
+
     fn format_preedit(snap: &SessionSnapshot) -> String {
         if !snap.preedit_segments.is_empty() {
             snap.preedit_segments
@@ -937,6 +988,80 @@ impl TigerCoordinator {
         }
     }
 
+    fn build_preedit_view(snap: &SessionSnapshot) -> Option<PreeditView> {
+        let amend = snap.amend_ui.as_ref();
+        let is_amend_active = amend.is_some_and(|a| a.phase != AmendPhase::Normal);
+        let warning = amend
+            .and_then(|a| a.warning.clone())
+            .filter(|w| !w.is_empty());
+        let pinned_count = amend.map_or(0, |a| a.pinned_count);
+        let show_suspect =
+            snap.config.enable_smart_amend && snap.config.enable_suspect_underline;
+        let has_segment_decor = snap.preedit_segments.iter().any(|seg| {
+            (show_suspect && seg.suspect_level > 0) || seg.focus_kind != PreeditFocusKind::None
+        });
+        if !is_amend_active && warning.is_none() && pinned_count == 0 && !has_segment_decor {
+            return None;
+        }
+
+        let segments = snap
+            .preedit_segments
+            .iter()
+            .map(|seg| PreeditSegView {
+                display: seg.display.clone(),
+                suspect_level: if show_suspect { seg.suspect_level } else { 0 },
+                focus_kind: match seg.focus_kind {
+                    PreeditFocusKind::None => PreeditSegFocus::None,
+                    PreeditFocusKind::SoftSuspect => PreeditSegFocus::SoftSuspect,
+                    PreeditFocusKind::LockedSolid => PreeditSegFocus::LockedSolid,
+                    PreeditFocusKind::AmendPreview => PreeditSegFocus::AmendPreview,
+                    PreeditFocusKind::Pinned => PreeditSegFocus::Pinned,
+                },
+            })
+            .collect();
+
+        let capsule = amend.and_then(|a| match a.phase {
+            AmendPhase::Normal => None,
+            AmendPhase::SlotEmpty => Some("+补码 __".to_string()),
+            AmendPhase::CapsuleAux1 => Some(format!("+补码 {}_", a.aux_keys)),
+            AmendPhase::CapsuleAux2Hold => {
+                let mut chars = a.aux_keys.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c1), Some(c2)) => Some(format!("+补码 {c1}·{c2}?")),
+                    _ => Some(format!("+补码 {}?", a.aux_keys)),
+                }
+            }
+            AmendPhase::LockedFocus => {
+                if a.aux_keys.is_empty() {
+                    Some("锁格".to_string())
+                } else {
+                    Some(format!("锁格 +{}_", a.aux_keys))
+                }
+            }
+        });
+
+        let status_hint = amend.and_then(|a| match a.phase {
+            AmendPhase::CapsuleAux2Hold => Some("1 留原补码 · 2 选撞码 · Space 上屏".to_string()),
+            AmendPhase::SlotEmpty | AmendPhase::CapsuleAux1 | AmendPhase::LockedFocus
+                if a.digit_pins_only =>
+            {
+                Some("选字钉死 · Space 上屏".to_string())
+            }
+            AmendPhase::Normal if a.pinned_count > 0 => {
+                Some(format!("已钉死 {} 处", a.pinned_count))
+            }
+            _ => None,
+        });
+
+        Some(PreeditView {
+            segments,
+            capsule,
+            status_hint,
+            warning: warning.clone(),
+            force_show_in_window: is_amend_active || warning.is_some() || pinned_count > 0,
+        })
+    }
+
     fn build_candidate_items(snap: &SessionSnapshot) -> Vec<CandidateItem> {
         let empty_tip = Arc::new(TooltipDoc::default());
         snap.candidates
@@ -948,6 +1073,18 @@ impl TigerCoordinator {
                     .as_deref()
                     .map(clean_comment)
                     .unwrap_or_default();
+                let diff_ranges = c
+                    .diff_ranges
+                    .iter()
+                    .filter_map(|r| {
+                        let char_start = u32::try_from(r.char_start).ok()?;
+                        let char_end = u32::try_from(r.char_end).ok()?;
+                        (char_start < char_end).then_some(DiffCharRange {
+                            char_start,
+                            char_end,
+                        })
+                    })
+                    .collect();
                 CandidateItem {
                     text: c.text.clone(),
                     text_styled: StyledText::default(),
@@ -957,6 +1094,7 @@ impl TigerCoordinator {
                     comment: StyledText::from(comment),
                     comment_above: StyledText::default(),
                     no_index: false,
+                    diff_ranges,
                 }
             })
             .collect()
@@ -964,17 +1102,20 @@ impl TigerCoordinator {
 
     fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
+            st.pending_refined_ack = None;
             self.dismiss_menu_if_open(st);
             self.hide_candidates(st);
             return;
         }
         let Some(snap) = st.last_snapshot.as_ref() else {
+            st.pending_refined_ack = None;
             self.dismiss_menu_if_open(st);
             self.hide_candidates(st);
             return;
         };
         let preedit = Self::format_preedit(snap);
         let preedit_caret = preedit.len();
+        let preedit_view = Self::build_preedit_view(snap);
         let items = Self::build_candidate_items(snap);
         let selected = if items.is_empty() {
             0
@@ -988,6 +1129,8 @@ impl TigerCoordinator {
             preedit,
             preedit_caret,
             preedit_host_owned: !st.uses_window_preedit(),
+            preedit_view,
+            refined_ack: st.pending_refined_ack,
             composing: true,
             mode_label: Self::mode_label_for(snap),
             candidates: items,
@@ -1007,12 +1150,16 @@ impl TigerCoordinator {
     }
 
     /// Callback invoked on `AsyncEngineHost`'s neural worker thread when Stage-2 finishes.
+    /// Uses `poll_refined_unacked` and defers `ack_refined` until `wind-ui` emits
+    /// `UiEvent::RefinedRendered` so unrendered Layer-2 holds cannot reject continuation keys.
     fn on_neural_refined(&self, session_id: u64, revision: u64) {
         let mut st = self.lock_state();
         if !st.ime_active || st.active_session_id != session_id || revision < st.last_revision {
             return;
         }
-        let Some(refined) = self.host.poll_refined(session_id, st.last_revision.saturating_sub(1))
+        let Some(refined) = self
+            .host
+            .poll_refined_unacked(session_id, st.last_revision.saturating_sub(1))
         else {
             return;
         };
@@ -1026,7 +1173,7 @@ impl TigerCoordinator {
             session_id,
             revision = refined.revision,
             top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
-            "Stage-2 async neural refinement applied"
+            "Stage-2 async neural refinement queued for UI render-ack"
         );
         let prev_selected_text = if st.selected > 0 {
             st.last_snapshot
@@ -1039,6 +1186,10 @@ impl TigerCoordinator {
         let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
         let new_preedit = Self::format_preedit(&refined);
         st.last_revision = refined.revision;
+        st.pending_refined_ack = Some(RefinedAckToken {
+            session_id,
+            revision: refined.revision,
+        });
         if let Some(sel_text) = prev_selected_text {
             st.selected = refined
                 .candidates
@@ -1047,6 +1198,9 @@ impl TigerCoordinator {
                 .unwrap_or(0);
         } else if st.selected >= refined.candidates.len() {
             st.selected = 0;
+        }
+        if st.hover >= 0 && (st.hover as usize) >= refined.candidates.len() {
+            st.hover = -1;
         }
         st.last_snapshot = Some(refined);
         if !st.uses_window_preedit() && old_preedit.as_deref() != Some(new_preedit.as_str()) {
@@ -1065,7 +1219,7 @@ impl TigerCoordinator {
     ) -> BridgeKeyAction {
         let committed = snap.committed.clone().filter(|t| !t.is_empty());
         let has_new_preedit = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
-        let new_comp = has_new_preedit.then(|| Self::format_preedit(&snap));
+        let mut new_comp = has_new_preedit.then(|| Self::format_preedit(&snap));
 
         let chinese_mode = {
             let mut st = self.lock_state();
@@ -1073,12 +1227,20 @@ impl TigerCoordinator {
                 if let Some(ref text) = committed {
                     st.recent_commit_chars = text.chars().count();
                 }
-                if st.ime_active && snap.revision >= st.last_revision {
+                if st.ime_active && st.should_apply_snapshot(&snap) {
                     st.last_revision = snap.revision;
+                    st.pending_refined_ack = None;
                     st.last_snapshot = Some(snap);
                     st.selected = 0;
                     st.hover = -1;
                     self.emit_candidates_ui(&mut st);
+                } else if committed.is_none()
+                    && let Some(cur) = st.last_snapshot.as_ref()
+                    && cur.revision == snap.revision
+                    && !cur.neural_pending
+                {
+                    new_comp = Self::has_preedit(&st.last_snapshot)
+                        .then(|| Self::format_preedit(cur));
                 }
             }
             st.chinese_mode
@@ -1122,11 +1284,12 @@ impl TigerCoordinator {
             return;
         };
         let mut st = self.lock_state();
-        if st.ime_active && st.active_session_id == sid && snap.revision >= st.last_revision {
+        if st.ime_active && st.active_session_id == sid && st.should_apply_snapshot(&snap) {
             let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
             let new_has_preedit = Self::has_preedit(&Some(snap.clone()));
             let new_preedit = new_has_preedit.then(|| Self::format_preedit(&snap));
             st.last_revision = snap.revision;
+            st.pending_refined_ack = None;
             if st.selected >= snap.candidates.len() {
                 st.selected = 0;
             }
@@ -1380,7 +1543,9 @@ impl TigerCoordinator {
             }
             let sid = st.active_session_id;
             let secure = st.input_blocked;
-            let action = if st.selected > 0 {
+            let in_amend = Self::in_amend_mode(&st.last_snapshot);
+            st.pending_refined_ack = None;
+            let action = if !in_amend && st.selected > 0 {
                 TigerKeyAction::SelectCandidate {
                     index: st.selected + 1,
                 }
@@ -1410,6 +1575,7 @@ impl TigerCoordinator {
                 }
                 if latest_rev >= st.last_revision {
                     st.last_revision = latest_rev;
+                    st.pending_refined_ack = None;
                     st.last_snapshot = None;
                     st.selected = 0;
                     st.hover = -1;
@@ -1430,6 +1596,7 @@ impl TigerCoordinator {
         st.input_blocked = blocked;
         let reset_sid = if blocked {
             let sid = st.active_session_id;
+            st.pending_refined_ack = None;
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -1728,6 +1895,7 @@ impl MessageHandler for TigerCoordinator {
             .last_snapshot
             .as_ref()
             .map_or(InputMode::Idle, |s| s.mode);
+        let in_amend_mode = Self::in_amend_mode(&st.last_snapshot);
 
         // Idle Backspace notifies engine for multi-char undo-commit / negative-feedback retype
         // bookkeeping across all characters of the most recent commit without consuming the key.
@@ -1757,7 +1925,7 @@ impl MessageHandler for TigerCoordinator {
             let _ = self.host.note_host_prev_char(st.active_session_id, prev);
         }
 
-        match map_key_down(data, had_preedit, mode, st.selected) {
+        match map_key_down(data, had_preedit, mode, in_amend_mode, st.selected) {
             MappedKey::PassThrough => {
                 if !had_preedit {
                     self.note_idle_passthrough(&mut st, data);
@@ -1802,6 +1970,7 @@ impl MessageHandler for TigerCoordinator {
                     } else {
                         let sid = st.active_session_id;
                         let blocked = st.input_blocked;
+                        st.pending_refined_ack = None;
                         drop(st);
                         if let Some(snap) = self.host.process_key_fast(
                             sid,
@@ -1812,9 +1981,10 @@ impl MessageHandler for TigerCoordinator {
                             let mut st = self.lock_state();
                             if st.ime_active
                                 && st.active_session_id == sid
-                                && snap.revision >= st.last_revision
+                                && st.should_apply_snapshot(&snap)
                             {
                                 st.last_revision = snap.revision;
+                                st.pending_refined_ack = None;
                                 st.last_snapshot = Some(snap);
                                 st.selected = 0;
                                 self.emit_candidates_ui(&mut st);
@@ -1827,6 +1997,7 @@ impl MessageHandler for TigerCoordinator {
                 } else {
                     let sid = st.active_session_id;
                     let blocked = st.input_blocked;
+                    st.pending_refined_ack = None;
                     drop(st);
                     if let Some(snap) = self.host.process_key_fast(
                         sid,
@@ -1837,10 +2008,11 @@ impl MessageHandler for TigerCoordinator {
                         let mut st = self.lock_state();
                         if st.ime_active
                             && st.active_session_id == sid
-                            && snap.revision >= st.last_revision
+                            && st.should_apply_snapshot(&snap)
                         {
                             let last_idx = snap.candidates.len().saturating_sub(1);
                             st.last_revision = snap.revision;
+                            st.pending_refined_ack = None;
                             st.last_snapshot = Some(snap);
                             st.selected = last_idx;
                             self.emit_candidates_ui(&mut st);
@@ -1852,6 +2024,7 @@ impl MessageHandler for TigerCoordinator {
             MappedKey::Engine(action) => {
                 let sid = st.active_session_id;
                 let blocked = st.input_blocked;
+                st.pending_refined_ack = None;
                 drop(st);
                 let Some(snap) = self.host.process_key_fast(sid, action, blocked) else {
                     return BridgeKeyAction::PassThrough;
@@ -1935,6 +2108,7 @@ impl MessageHandler for TigerCoordinator {
             }
             st.ime_active = false;
             let sid = st.active_session_id;
+            st.pending_refined_ack = None;
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -1984,6 +2158,7 @@ impl MessageHandler for TigerCoordinator {
             }
             st.ime_active = false;
             let sid = st.active_session_id;
+            st.pending_refined_ack = None;
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -2058,6 +2233,7 @@ impl MessageHandler for TigerCoordinator {
         let sid = {
             let mut st = self.lock_state();
             let sid = st.active_session_id;
+            st.pending_refined_ack = None;
             st.last_snapshot = None;
             st.selected = 0;
             st.hover = -1;
@@ -2105,6 +2281,8 @@ impl MessageHandler for TigerCoordinator {
             self.dismiss_menu_if_open(&mut st);
             let sid = st.active_session_id;
             let blocked = st.input_blocked;
+            let in_amend = Self::in_amend_mode(&st.last_snapshot);
+            st.pending_refined_ack = None;
             let vk = data.trigger_key as u32;
             let shift = is_shift_held(data.modifiers);
             let shortcut = is_shortcut_held(data.modifiers);
@@ -2112,7 +2290,7 @@ impl MessageHandler for TigerCoordinator {
                 keymap::VK_RETURN => TigerKeyAction::Enter,
                 keymap::VK_ESCAPE => TigerKeyAction::Escape,
                 keymap::VK_SPACE => {
-                    if st.selected > 0 {
+                    if !in_amend && st.selected > 0 {
                         TigerKeyAction::SelectCandidate {
                             index: st.selected + 1,
                         }
@@ -2125,7 +2303,7 @@ impl MessageHandler for TigerCoordinator {
                         && let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock)
                     {
                         TigerKeyAction::Char { ch }
-                    } else if st.selected > 0 {
+                    } else if !in_amend && st.selected > 0 {
                         TigerKeyAction::SelectCandidate {
                             index: st.selected + 1,
                         }
@@ -2151,8 +2329,9 @@ impl MessageHandler for TigerCoordinator {
             if !committed.is_empty() {
                 st.recent_commit_chars = committed.chars().count();
             }
-            if st.ime_active && snap.revision >= st.last_revision {
+            if st.ime_active && st.should_apply_snapshot(&snap) {
                 st.last_revision = snap.revision;
+                st.pending_refined_ack = None;
                 st.last_snapshot = Some(snap);
                 st.selected = 0;
                 st.hover = -1;
@@ -2182,6 +2361,7 @@ impl MessageHandler for TigerCoordinator {
         }
         let (sid, active_client, blocked) = {
             let mut st = self.lock_state();
+            st.pending_refined_ack = None;
             self.dismiss_menu_if_open(&mut st);
             (st.active_session_id, st.active_client, st.input_blocked)
         };
@@ -2200,8 +2380,9 @@ impl MessageHandler for TigerCoordinator {
         let has_new = !snap.preedit_segments.is_empty() || !snap.raw_display.is_empty();
         let raw_comp = has_new.then(|| Self::format_preedit(&snap));
 
-        let push_frame = {
+        let (commit_frame, comp_frame) = {
             let mut st = self.lock_state();
+            let old_preedit = st.last_snapshot.as_ref().map(Self::format_preedit);
             let new_comp = raw_comp
                 .as_deref()
                 .map(|raw| Self::host_composition_text(&st, raw).0);
@@ -2209,8 +2390,9 @@ impl MessageHandler for TigerCoordinator {
                 if !committed.is_empty() {
                     st.recent_commit_chars = committed.chars().count();
                 }
-                if st.ime_active && snap.revision >= st.last_revision {
+                if st.ime_active && st.should_apply_snapshot(&snap) {
                     st.last_revision = snap.revision;
+                    st.pending_refined_ack = None;
                     st.last_snapshot = Some(snap);
                     st.selected = 0;
                     st.hover = -1;
@@ -2223,7 +2405,7 @@ impl MessageHandler for TigerCoordinator {
                 && !st.input_blocked
                 && st.active_session_id == sid
                 && st.active_client == active_client;
-            (same_live_target && !committed.is_empty()).then(|| {
+            let commit_frame = (same_live_target && !committed.is_empty()).then(|| {
                 encode_commit_text(
                     &committed,
                     new_comp.as_deref(),
@@ -2231,19 +2413,36 @@ impl MessageHandler for TigerCoordinator {
                     st.chinese_mode,
                     has_new,
                 )
-            })
+            });
+            // In Amend mode (`digit_pins_only`), clicking a candidate pins the character without
+            // committing: sync host inline composition when the displayed preedit text changed.
+            let comp_frame = (same_live_target
+                && committed.is_empty()
+                && has_new
+                && !st.uses_window_preedit()
+                && old_preedit != raw_comp)
+                .then(|| {
+                    raw_comp.as_deref().map(|raw| {
+                        encode_update_composition(raw, raw.encode_utf16().count() as u32)
+                    })
+                })
+                .flatten();
+            (commit_frame, comp_frame)
         };
-        if let Some(frame) = push_frame {
+        if let Some(frame) = commit_frame {
             self.push_server.push_commit_to_active(&frame);
+        } else if let Some(frame) = comp_frame {
+            self.push_server.push_to_active(&frame);
         }
     }
 
     fn handle_candidate_scroll(&self, delta: i32) {
         let (sid, blocked) = {
-            let st = self.lock_state();
+            let mut st = self.lock_state();
             if !Self::has_preedit(&st.last_snapshot) {
                 return;
             }
+            st.pending_refined_ack = None;
             (st.active_session_id, st.input_blocked)
         };
         let action = if delta > 0 {
@@ -2255,8 +2454,9 @@ impl MessageHandler for TigerCoordinator {
             return;
         };
         let mut st = self.lock_state();
-        if st.ime_active && st.active_session_id == sid && snap.revision >= st.last_revision {
+        if st.ime_active && st.active_session_id == sid && st.should_apply_snapshot(&snap) {
             st.last_revision = snap.revision;
+            st.pending_refined_ack = None;
             st.last_snapshot = Some(snap);
             st.selected = 0;
             self.emit_candidates_ui(&mut st);
@@ -3662,9 +3862,9 @@ mod tests {
         assert_eq!(coord.lock_state().selected, 1);
         let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
         assert_eq!(coord.lock_state().selected, 0);
-        // Horizontal arrow keys remain unflipped.
+        // Horizontal arrow keys route to preedit Amend focus rather than moving candidate highlight.
         let _ = coord.handle_key_event(&key_down(keymap::VK_RIGHT));
-        assert_eq!(coord.lock_state().selected, 1);
+        assert_eq!(coord.lock_state().selected, 0);
 
         // Toggling vertical -> horizontal immediately clears `candidates_flipped` and re-emits UI.
         while rx.try_recv().is_ok() {}
@@ -4086,5 +4286,593 @@ mod tests {
             reload_frames.contains(&expected_tip),
             "expected MENU_ID_RELOAD_ENGINE to broadcast updated scheme tooltip/status"
         );
+    }
+
+    fn key_down_with_mods(vk: u32, modifiers: u32) -> KeyEventData {
+        KeyEventData {
+            key_code: vk,
+            scan_code: 0,
+            modifiers,
+            event_type: EVENT_KEY_DOWN,
+            toggles: 0,
+            event_seq: 1,
+            prev_char: 0,
+            seq_char: 0,
+        }
+    }
+
+    fn build_synthetic_tgrnn01_for_test(
+        extra_chars: &[char],
+        lm_bias_overrides: &[(usize, f32)],
+    ) -> Vec<u8> {
+        const HEADER_SIZE: usize = 256;
+        const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
+        let d_model: usize = 16;
+        let n_layers: usize = 1;
+        let n_heads: usize = 4;
+        let n_kv_heads: usize = 2;
+        let head_dim: usize = d_model / n_heads;
+        let kv_dim: usize = n_kv_heads * head_dim;
+        let d_ff: usize = 24;
+        let max_seq_len: usize = 32;
+        let top_k_rerank: usize = 8;
+
+        let mut buf = vec![0u8; HEADER_SIZE];
+        let vocab_size = SPECIAL_TOKENS.len() + extra_chars.len();
+        let vocab_offset = buf.len() as u64;
+        for tok in SPECIAL_TOKENS {
+            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tok.as_bytes());
+        }
+        for &ch in extra_chars {
+            let mut tmp = [0u8; 4];
+            let b = ch.encode_utf8(&mut tmp).as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        let vocab_bytes = (buf.len() as u64) - vocab_offset;
+
+        let align4 = |out: &mut Vec<u8>| {
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        };
+        let push_f32s = |out: &mut Vec<u8>, vals: &[f32]| {
+            align4(out);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let push_zero_i8 = |out: &mut Vec<u8>, rows: usize, cols: usize| {
+            push_f32s(out, &vec![0.0f32; rows]);
+            out.resize(out.len() + rows * cols, 0);
+        };
+
+        align4(&mut buf);
+        let weights_offset = buf.len() as u64;
+        push_zero_i8(&mut buf, vocab_size, d_model);
+        for _ in 0..n_layers {
+            push_f32s(&mut buf, &vec![1.0f32; d_model]);
+            push_zero_i8(&mut buf, d_model, d_model);
+            push_zero_i8(&mut buf, kv_dim, d_model);
+            push_zero_i8(&mut buf, kv_dim, d_model);
+            push_zero_i8(&mut buf, d_model, d_model);
+            push_f32s(&mut buf, &vec![1.0f32; d_model]);
+            push_zero_i8(&mut buf, d_ff, d_model);
+            push_zero_i8(&mut buf, d_ff, d_model);
+            push_zero_i8(&mut buf, d_model, d_ff);
+        }
+        push_f32s(&mut buf, &vec![1.0f32; d_model]);
+        push_zero_i8(&mut buf, vocab_size, d_model);
+        let mut lm_bias = vec![-2.0f32; vocab_size];
+        for &(id, val) in lm_bias_overrides {
+            if id < vocab_size {
+                lm_bias[id] = val;
+            }
+        }
+        push_f32s(&mut buf, &lm_bias);
+        push_f32s(&mut buf, &vec![0.0f32; d_model]);
+        push_f32s(&mut buf, &[0.25f32]);
+        let weights_bytes = (buf.len() as u64) - weights_offset;
+
+        let total = buf.len() as u64;
+        buf[0..8].copy_from_slice(b"TGRNN01\0");
+        for (off, v) in [
+            (8usize, 1u32),
+            (12, HEADER_SIZE as u32),
+            (24, vocab_size as u32),
+            (28, d_model as u32),
+            (32, n_layers as u32),
+            (36, n_heads as u32),
+            (40, n_kv_heads as u32),
+            (44, d_ff as u32),
+            (48, max_seq_len as u32),
+            (60, top_k_rerank as u32),
+        ] {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (off, v) in [
+            (16usize, total),
+            (88, vocab_offset),
+            (96, vocab_bytes),
+            (104, weights_offset),
+            (112, weights_bytes),
+        ] {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (off, v) in [
+            (52usize, 10_000.0f32),
+            (56, 1e-5f32),
+            (64, 1.0f32),  // alpha_3g
+            (68, 0.0f32),  // eos_w_3g
+            (72, 20.0f32), // gate_tau_3g
+            (76, 1.0f32),  // alpha_5g
+            (80, 0.0f32),  // eos_w_5g
+            (84, 20.0f32), // gate_tau_5g
+        ] {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    fn make_synthetic_coordinator(
+        engine: Arc<Engine>,
+    ) -> (
+        Arc<TigerCoordinator>,
+        mpsc::Receiver<UiCommand>,
+        mpsc::Receiver<Vec<u8>>,
+        TempDirGuard,
+    ) {
+        let host = Arc::new(AsyncEngineHost::new(engine));
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let push = Arc::new(PushServer::new(PushConfig {
+            suffix: format!("_synth_{seq}"),
+            write_timeout_ms: 1000,
+        }));
+        let client_token: u64 = 1;
+        let push_rx = push.attach_capture_client(client_token);
+        let (tx, rx) = mpsc::channel();
+        let test_dir = std::env::temp_dir().join(format!(
+            "tiger_wind_synth_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let guard = TempDirGuard(test_dir.clone());
+        let coord = TigerCoordinator::new(
+            host,
+            push,
+            UiSender::new(tx, None),
+            test_dir,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        let _ = coord.handle_focus_gained(&FocusData {
+            x: 100,
+            y: 100,
+            height: 20,
+            composition_start_x: 0,
+            composition_start_y: 0,
+            client_token,
+            input_scope_mask: 0,
+            disabled: false,
+            reason: 0,
+            caret_source: 0,
+            bundle_id: String::new(),
+            window_class: String::new(),
+            window_title: String::new(),
+        });
+        while rx.try_recv().is_ok() {}
+        while push_rx.try_recv().is_ok() {}
+        (coord, rx, push_rx, guard)
+    }
+
+    #[test]
+    fn empty_preedit_navigation_and_selection_keys_pass_through() {
+        let (coord, rx, _dir) = make_test_coordinator();
+        let idle_vks = [
+            (keymap::VK_TAB, 0),
+            (
+                keymap::VK_TAB,
+                wind_ipc::protocol::MOD_SHIFT | wind_ipc::protocol::MOD_LSHIFT,
+            ),
+            (keymap::VK_LEFT, 0),
+            (keymap::VK_RIGHT, 0),
+            (keymap::VK_UP, 0),
+            (keymap::VK_DOWN, 0),
+            (keymap::VK_SPACE, 0),
+            (keymap::VK_RETURN, 0),
+            (keymap::VK_ESCAPE, 0),
+            (keymap::VK_MINUS, 0),
+            (keymap::VK_EQUAL, 0),
+            (keymap::VK_1, 0),
+            (keymap::VK_0 + 5, 0),
+            (keymap::VK_9, 0),
+        ];
+        for (vk, mods) in idle_vks {
+            let act = coord.handle_key_event(&key_down_with_mods(vk, mods));
+            assert!(
+                matches!(act, BridgeKeyAction::PassThrough),
+                "idle key vk=0x{vk:X} mods=0x{mods:X} must PassThrough, got {act:?}"
+            );
+        }
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::UpdateCandidates { .. }),
+                "idle passthrough keys must never emit UpdateCandidates: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_amend_e2e_navigation_aux_capsule_pin_and_space_commit_invariants() {
+        // Synthetic Tiger dict with homocodes on `fa` (including a 4-byte CJK Ext B scalar `𠀀`
+        // for UTF-8 scalar diff_ranges verification) and enough candidates on `fa` to span 2 pages.
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "开\t500000\tka\n开\t500000\tkafq\n",
+            "发\t450000\tfa\n发\t450000\tfabg\n",
+            "设\t400000\tfa\n设\t400000\tfas\n设\t400000\tfasw\n",
+            "社\t350000\tfa\n社\t350000\tfas\n社\t350000\tfasq\n",
+            "𠀀\t320000\tfa\n𠀀\t320000\tfam\n",
+            "法\t300000\tfa\n法\t300000\tfab\n",
+            "罚\t250000\tfa\n罚\t250000\tfac\n",
+            "乏\t200000\tfa\n乏\t200000\tfad\n",
+            "伐\t150000\tfa\n伐\t150000\tfae\n",
+            "阀\t100000\tfa\n阀\t100000\tfaf\n",
+        );
+        let lm = concat!(
+            "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.3\nU\t社\t-4.5\n",
+            "U\t𠀀\t-4.6\nU\t法\t-4.7\nU\t罚\t-4.8\nU\t乏\t-4.9\nU\t伐\t-5.0\nU\t阀\t-5.1\n",
+            "B\t开发\t-1.1\nW\t开发\t2.2\n",
+            "B\t开设\t-1.3\nW\t开设\t1.9\n",
+            "B\t开社\t-1.8\nB\t开𠀀\t-1.9\n",
+        );
+        let engine = Arc::new(Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap());
+        let (coord, rx, push_rx, _dir) = make_synthetic_coordinator(engine);
+        let mut cfg = coord.host.default_config();
+        cfg.page_size = 4;
+        cfg.enable_user_learning = false;
+        coord.host.update_default_config(cfg).unwrap();
+
+        let vk = |ch: u8| keymap::VK_A + (ch.to_ascii_uppercase() - b'A') as u32;
+        let drain_latest_update = |rx: &mpsc::Receiver<UiCommand>| {
+            let mut latest = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let UiCommand::UpdateCandidates {
+                    candidates,
+                    preedit_view,
+                    page,
+                    total_pages,
+                    ..
+                } = cmd
+                {
+                    latest = Some((candidates, preedit_view, page, total_pages));
+                }
+            }
+            latest
+        };
+
+        // 1. Type `kafa` -> verify Layer-0 diff_ranges (including 4-byte CJK Ext B scalar `𠀀`).
+        for ch in [b'k', b'a', b'f', b'a'] {
+            let act = coord.handle_key_event(&key_down(vk(ch)));
+            assert!(matches!(act, BridgeKeyAction::UpdateComposition { .. }));
+        }
+        let (cands, _, _, _) = drain_latest_update(&rx).expect("expected UpdateCandidates");
+        assert_eq!(cands[0].text, "开发");
+        assert!(cands[0].diff_ranges.is_empty());
+        let she = cands
+            .iter()
+            .find(|c| c.text == "开设")
+            .expect("expected 开设 candidate");
+        assert_eq!(
+            she.diff_ranges,
+            vec![DiffCharRange {
+                char_start: 1,
+                char_end: 2,
+            }]
+        );
+        let ext_b = cands
+            .iter()
+            .find(|c| c.text == "开𠀀")
+            .expect("expected 4-byte CJK Ext B candidate 开𠀀");
+        assert_eq!(
+            ext_b.diff_ranges,
+            vec![DiffCharRange {
+                char_start: 1,
+                char_end: 2,
+            }]
+        );
+
+        // 2. Press Tab -> enters AmendPhase::SlotEmpty with SoftSuspect focus + `+补码 __` capsule.
+        let tab_act = coord.handle_key_event(&key_down(keymap::VK_TAB));
+        assert!(matches!(tab_act, BridgeKeyAction::UpdateComposition { .. }));
+        let (_, pv_slot, _, _) = drain_latest_update(&rx).expect("expected Amend SlotEmpty UI");
+        let pv_slot = pv_slot.expect("Amend SlotEmpty must emit structured PreeditView");
+        assert!(pv_slot.force_show_in_window);
+        assert_eq!(pv_slot.capsule.as_deref(), Some("+补码 __"));
+        assert!(
+            pv_slot
+                .segments
+                .iter()
+                .any(|s| s.focus_kind == PreeditSegFocus::SoftSuspect),
+            "SlotEmpty must mark target segment SoftSuspect: {:?}",
+            pv_slot.segments
+        );
+
+        // 3. Press `s` (aux1) -> CapsuleAux1 (`+补码 s_`) with `AmendPreview` focus.
+        let aux1_act = coord.handle_key_event(&key_down(vk(b's')));
+        assert!(matches!(aux1_act, BridgeKeyAction::UpdateComposition { .. }));
+        let (aux1_cands, pv_aux1, _, _) = drain_latest_update(&rx).expect("expected CapsuleAux1 UI");
+        let pv_aux1 = pv_aux1.expect("CapsuleAux1 must emit structured PreeditView");
+        assert_eq!(pv_aux1.capsule.as_deref(), Some("+补码 s_"));
+        assert!(
+            pv_aux1
+                .segments
+                .iter()
+                .any(|s| s.focus_kind == PreeditSegFocus::AmendPreview),
+            "CapsuleAux1 must mark preview segment AmendPreview: {:?}",
+            pv_aux1.segments
+        );
+        assert!(aux1_cands.len() >= 2, "expected 设 and 社 under aux1 's'");
+
+        // 4. Move highlight Down (`selected == 1`) then press Space -> MUST commit full sentence
+        //    (`KeyAction::Space`), NEVER degrade into single-char pin selection!
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        assert_eq!(coord.lock_state().selected, 1);
+        let space_commit = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(
+            matches!(space_commit, BridgeKeyAction::InsertText { ref text, .. } if text == "开设"),
+            "Amend Space with selected=1 must commit whole sentence 开设, got {space_commit:?}"
+        );
+
+        // 5. Left -> LockedFocus (`锁格`, `LockedSolid`), `=` / `-` / `Shift+Tab` paging in Amend,
+        //    and digit `2` pins without committing (`Pinned` + `force_show_in_window`).
+        while rx.try_recv().is_ok() {}
+        for ch in [b'k', b'a', b'f', b'a'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        while rx.try_recv().is_ok() {}
+        let left_act = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        assert!(matches!(left_act, BridgeKeyAction::UpdateComposition { .. }));
+        let (locked_cands, pv_locked, page1, total_pages) =
+            drain_latest_update(&rx).expect("expected LockedFocus UI");
+        let pv_locked = pv_locked.expect("LockedFocus must emit PreeditView");
+        assert!(pv_locked.force_show_in_window);
+        assert_eq!(pv_locked.capsule.as_deref(), Some("锁格"));
+        assert!(
+            pv_locked
+                .segments
+                .iter()
+                .any(|s| s.focus_kind == PreeditSegFocus::LockedSolid),
+            "LockedFocus must mark focused segment LockedSolid: {:?}",
+            pv_locked.segments
+        );
+        assert_eq!(page1, 1);
+        assert!(total_pages >= 2, "expected >= 2 pages on `fa` homocodes");
+        let expected_pin_char = locked_cands[1].text.clone();
+
+        // `=` advances page in Amend; `Shift+Tab` and `-` reverse page without exiting Amend.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_EQUAL));
+        let (_, _, page_next, _) = drain_latest_update(&rx).expect("expected page 2");
+        assert_eq!(page_next, 2);
+        let _ = coord.handle_key_event(&key_down_with_mods(
+            keymap::VK_TAB,
+            wind_ipc::protocol::MOD_SHIFT | wind_ipc::protocol::MOD_LSHIFT,
+        ));
+        let (_, _, page_back, _) = drain_latest_update(&rx).expect("expected Shift+Tab page 1");
+        assert_eq!(page_back, 1);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_EQUAL));
+        let _ = drain_latest_update(&rx);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
+        let (_, _, page_minus, _) = drain_latest_update(&rx).expect("expected `-` page 1");
+        assert_eq!(page_minus, 1);
+
+        // Digit `2` in LockedFocus pins `#2` without committing, returning to Normal with Pinned badge.
+        let pin_act = coord.handle_key_event(&key_down(keymap::VK_0 + 2));
+        assert!(
+            matches!(pin_act, BridgeKeyAction::UpdateComposition { .. }),
+            "digit in Amend mode must pin without committing, got {pin_act:?}"
+        );
+        let (post_pin_cands, pv_pinned, _, _) =
+            drain_latest_update(&rx).expect("expected post-pin UI");
+        assert_eq!(post_pin_cands[0].text, format!("开{expected_pin_char}"));
+        let pv_pinned = pv_pinned.expect("pinned state must keep PreeditView visible");
+        assert!(pv_pinned.force_show_in_window);
+        assert!(
+            pv_pinned
+                .segments
+                .iter()
+                .any(|s| s.focus_kind == PreeditSegFocus::Pinned),
+            "pinned segment must carry PreeditSegFocus::Pinned: {:?}",
+            pv_pinned.segments
+        );
+
+        // 6. Mouse click in Amend mode pins without committing, updates UI to Pinned, and does not push commit.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let (locked_cands2, _, _, _) =
+            drain_latest_update(&rx).expect("expected LockedFocus UI before mouse click");
+        let expected_click_char = locked_cands2[2].text.clone();
+        while push_rx.try_recv().is_ok() {}
+        coord.handle_candidate_select(2);
+        assert!(
+            TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot),
+            "mouse click in Amend mode must pin, not commit"
+        );
+        let (post_click_cands, pv_post_click, _, _) =
+            drain_latest_update(&rx).expect("expected UI refresh after Amend mouse pin");
+        let expected_final = format!("开{expected_click_char}");
+        assert_eq!(post_click_cands[0].text, expected_final);
+        assert!(
+            pv_post_click
+                .expect("expected PreeditView after Amend mouse pin")
+                .segments
+                .iter()
+                .any(|s| s.focus_kind == PreeditSegFocus::Pinned)
+        );
+        let pushed: Vec<Vec<u8>> = push_rx.try_iter().collect();
+        assert!(
+            !pushed.iter().any(|f| f.len() >= 4
+                && u16::from_le_bytes([f[2], f[3]]) == wind_ipc::protocol::CMD_COMMIT_TEXT),
+            "Amend mouse pin must NOT push CMD_COMMIT_TEXT"
+        );
+        let final_commit = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(
+            matches!(final_commit, BridgeKeyAction::InsertText { ref text, .. } if *text == expected_final),
+            "Space after mouse pin must commit pinned sentence {expected_final}, got {final_commit:?}"
+        );
+    }
+
+    #[test]
+    fn two_phase_refined_ack_prevents_unrendered_hold_race_and_tracks_selection() {
+        use tiger_core::neural::TinyTransformerLm;
+
+        let yaml = "...\n人\t2289348\tjr\n仅\t92355\tjr\n写\t109315\twf\n个\t1485568\tjg\n";
+        let lm = "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-7.3\nU\t个\t-5.1\nB\t写人\t-2.0\nB\t写仅\t-2.4\n";
+        let mut engine = Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap();
+        // Token ids: 6='写', 7='人', 8='仅' -> strong bias on '仅' flips Stage-2 #1 from `写人` to `写仅`.
+        let nn_bytes = build_synthetic_tgrnn01_for_test(&['写', '人', '仅'], &[(8, 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
+        let (coord, rx, _push_rx, _dir) = make_synthetic_coordinator(Arc::new(engine));
+
+        let vk = |ch: u8| keymap::VK_A + (ch.to_ascii_uppercase() - b'A') as u32;
+        let wait_refined_cmd = |rx: &mpsc::Receiver<UiCommand>, min_rev: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(UiCommand::UpdateCandidates {
+                        candidates,
+                        selected,
+                        refined_ack: Some(token),
+                        ..
+                    }) if token.revision >= min_rev => return (candidates, selected, token),
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            panic!("timed out waiting for UpdateCandidates with refined_ack >= {min_rev}");
+        };
+
+        // Case 1: Type `wfjr` -> Stage-2 refines `写人 -> 写仅`, queues `refined_ack` token,
+        // ignores stale ack revision, and clears + acks on matching `UiEvent::RefinedRendered`.
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let rev1 = coord.lock_state().last_revision;
+        let (cands, _sel, token) = wait_refined_cmd(&rx, rev1);
+        assert_eq!(cands[0].text, "写仅", "Stage-2 must promote 写仅 to #1");
+        assert_eq!(coord.lock_state().pending_refined_ack, Some(token));
+
+        // Stale revision ack must be rejected and leave `pending_refined_ack` intact.
+        coord.handle_ui_event(UiEvent::RefinedRendered(RefinedAckToken {
+            session_id: token.session_id,
+            revision: token.revision.saturating_add(99),
+        }));
+        assert_eq!(coord.lock_state().pending_refined_ack, Some(token));
+
+        // Matching render ack clears `pending_refined_ack` and acknowledges the host.
+        coord.handle_ui_event(UiEvent::RefinedRendered(token));
+        assert_eq!(coord.lock_state().pending_refined_ack, None);
+        // Duplicate ack after completion is a clean no-op.
+        coord.handle_ui_event(UiEvent::RefinedRendered(token));
+        assert_eq!(coord.lock_state().pending_refined_ack, None);
+
+        // Clear via Escape before Case 2.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        while rx.try_recv().is_ok() {}
+
+        // Case 2: Continuation key arrives BEFORE `UiEvent::RefinedRendered` -> clears
+        // `pending_refined_ack`, accepts the continuation key cleanly, and late ack is ignored.
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let rev2 = coord.lock_state().last_revision;
+        let (_, _, token2) = wait_refined_cmd(&rx, rev2);
+        assert_eq!(coord.lock_state().pending_refined_ack, Some(token2));
+
+        let cont = coord.handle_key_event(&key_down(vk(b'j')));
+        assert!(
+            matches!(cont, BridgeKeyAction::UpdateComposition { .. }),
+            "continuation key before RefinedRendered must be accepted cleanly: {cont:?}"
+        );
+        assert_eq!(coord.lock_state().pending_refined_ack, None);
+        coord.handle_ui_event(UiEvent::RefinedRendered(token2));
+        assert_eq!(coord.lock_state().pending_refined_ack, None);
+
+        // Case 3: Deterministic selection tracking + hover clamp when `on_neural_refined` reorders
+        // Stage-1 `["写人", "写仅"]` -> Stage-2 `["写仅", "写人"]`.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        while rx.try_recv().is_ok() {}
+        // Suppress automatic worker callback briefly so we can set Stage-1 highlight (`selected=1`
+        // on `"写仅"`) and out-of-range `hover=99` deterministically before invoking `on_neural_refined`.
+        let ready_rev = Arc::new(AtomicU64::new(0));
+        let ready_rev_cb = Arc::clone(&ready_rev);
+        coord
+            .host
+            .set_refined_callback(Some(Arc::new(move |_sid, rev| {
+                ready_rev_cb.store(rev, Ordering::Release);
+            })));
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let (sid, rev3_target) = {
+            let st = coord.lock_state();
+            (st.active_session_id, st.last_revision)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let rev = loop {
+            let r = ready_rev.load(Ordering::Acquire);
+            if r >= rev3_target {
+                break r;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Stage-2 worker readiness >= {rev3_target}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        // Stage-1 still holds `["写人", "写仅"]`; highlight `#2` (`"写仅"`) and out-of-range hover.
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写人"
+        );
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        assert_eq!(coord.lock_state().selected, 1);
+        coord.lock_state().hover = 99;
+        while rx.try_recv().is_ok() {}
+
+        coord.on_neural_refined(sid, rev);
+        let (reordered, tracked_sel, tok3) = wait_refined_cmd(&rx, rev);
+        assert_eq!(reordered[0].text, "写仅");
+        assert_eq!(
+            tracked_sel, 0,
+            "selection must track highlighted candidate text '写仅' across neural reorder"
+        );
+        assert_eq!(
+            coord.lock_state().hover,
+            -1,
+            "out-of-range hover must clamp to -1 on neural refine"
+        );
+        // Simulate a late-arriving Stage-1 fast snapshot (`neural_pending = true`) at the exact
+        // same revision AFTER Stage-2 already won the CoordState lock: must NOT clobber Stage-2
+        // candidates or clear `pending_refined_ack`.
+        let mut late_stage1 = coord.lock_state().last_snapshot.clone().unwrap();
+        late_stage1.neural_pending = true;
+        late_stage1.candidates[0].text = "写人".into();
+        let _ = coord.apply_snapshot_to_bridge_action(sid, true, late_stage1);
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写仅",
+            "late Stage-1 snapshot at same revision must never clobber Stage-2 top-1"
+        );
+        assert_eq!(
+            coord.lock_state().pending_refined_ack,
+            Some(tok3),
+            "late Stage-1 snapshot at same revision must never clobber pending_refined_ack"
+        );
+        coord.handle_ui_event(UiEvent::RefinedRendered(tok3));
+        assert_eq!(coord.lock_state().pending_refined_ack, None);
     }
 }

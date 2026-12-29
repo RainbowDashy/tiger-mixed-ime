@@ -403,6 +403,8 @@ impl Forwarder {
                 preedit,
                 preedit_caret,
                 preedit_host_owned,
+                preedit_view,
+                refined_ack,
                 composing: _,
                 mode_label,
                 candidates,
@@ -428,14 +430,23 @@ impl Forwarder {
                     caret_height,
                     caret_valid
                 );
-                // 编码区归宿主自绘时（`preedit_display = app_inline`），候选窗不重复画一遍
-                // ——数据恒下发、显示与否看这个标志，与 Windows 侧 `manager.rs` 同一判据。
-                let preedit = if preedit_host_owned {
+                // 编码区归宿主自绘时常规态不重复画；补码活跃/有告警/已钉死时
+                // `force_show_in_window` 为真，强制在候选窗内呈现结构化预编辑条。
+                let show_structured_preedit = preedit_view.as_ref().is_some_and(|pv| {
+                    !pv.is_empty() && (!preedit_host_owned || pv.force_show_in_window)
+                });
+                let effective_preedit_view = if show_structured_preedit {
+                    preedit_view
+                } else {
+                    None
+                };
+                let preedit = if preedit_host_owned && !show_structured_preedit {
                     String::new()
                 } else {
                     preedit
                 };
                 self.win.set_grid(grid);
+                self.win.set_preedit_view(effective_preedit_view);
                 self.win.update(
                     &preedit,
                     preedit_caret,
@@ -452,7 +463,11 @@ impl Forwarder {
                 // 帧里带 FLAG_ABSOLUTE_POS 告诉 `.app` 照搬、别再按光标翻转。
                 self.win
                     .set_fixed_position(fixed.then_some((fixed_x, fixed_y)));
-                self.push_current_frame();
+                if self.push_current_frame()
+                    && let Some(token) = refined_ack
+                {
+                    let _ = self.ev_tx.send(UiEvent::RefinedRendered(token));
+                }
             }
             UiCommand::HideCandidates => self.hide_frame(),
             // macOS 没有悬浮工具栏，状态进菜单栏图标；Linux 的悬浮工具栏见下方 `panels` 那组臂。
@@ -1034,14 +1049,14 @@ impl Forwarder {
     ///
     /// 内容更新（`UpdateCandidates`）与纯外观变更（换主题/字号…）共用此路径——后者若不
     /// 走这里重推一帧，显示中的候选窗就会停在旧样子。
-    fn push_current_frame(&mut self) {
+    fn push_current_frame(&mut self) -> bool {
         let f = self.win.render_frame();
-        self.push_frame_out(f, false);
+        self.push_frame_out(f, false)
     }
 
-    /// 推一帧渲染结果；`None` = 该隐藏。`anim` = 皮肤换帧：帧带 `FLAG_ANIM_FRAME`，不重推 tooltip、
-    /// 不重报候选窗矩形（内容没变）。
-    fn push_frame_out(&mut self, f: Option<crate::candidate_window::RenderedFrame>, anim: bool) {
+    /// 推一帧渲染结果；`None` = 该隐藏。返回 `true` 当且仅当实际成功写入 SHM 并向宿主推送了可见帧。
+    /// `anim` = 皮肤换帧：帧带 `FLAG_ANIM_FRAME`，不重推 tooltip、不重报候选窗矩形（内容没变）。
+    fn push_frame_out(&mut self, f: Option<crate::candidate_window::RenderedFrame>, anim: bool) -> bool {
         match f {
             Some(f) => {
                 let (sx, sy, w, h, scale, soft, absolute, content) = (
@@ -1082,13 +1097,13 @@ impl Forwarder {
                 #[cfg(target_os = "macos")]
                 if anim && self.visible && self.main_hash == Some(main_hash) {
                     self.push_decor_layer(pass_layer, (sx, sy, w, h), scale, anim);
-                    return;
+                    return true;
                 }
                 // 先写 SHM 像素并取 seq；shm 建失败则整帧放弃——
                 // 不能只推命中矩形/tooltip 而无底帧，否则 .app 拿到无像素的命中区（不一致）。
                 let seq = match self.ensure_shm() {
                     Some(shm) => shm.write_frame(sx, sy, w, h, &buf),
-                    None => return,
+                    None => return false,
                 };
                 #[cfg(target_os = "macos")]
                 {
@@ -1150,10 +1165,12 @@ impl Forwarder {
                     sy,
                     scale
                 );
+                true
             }
             None => {
                 tracing::debug!("forwarder render_frame=None → hide");
                 self.hide_frame();
+                false
             }
         }
     }
@@ -1351,6 +1368,7 @@ mod tests {
             comment: Default::default(),
             comment_above: Default::default(),
             no_index: false,
+            diff_ranges: Vec::new(),
         }
     }
     /// 事件通道的接收端在测试里不消费，但必须持有，drop 掉会让 forwarder 里的
@@ -1374,6 +1392,8 @@ mod tests {
             preedit: "a".into(),
             preedit_caret: 1,
             preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: None,
             composing: false,
             mode_label: "".into(),
             candidates: vec![item("中"), item("国")],
@@ -1401,6 +1421,189 @@ mod tests {
         );
     }
 
+    #[test]
+    fn update_candidates_emits_refined_rendered_only_after_frame_push() {
+        use wind_ui_types::RefinedAckToken;
+
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let (mut f, ev) = mk(cap.clone(), "_t_refined_ack");
+        let tok_ok = RefinedAckToken {
+            session_id: 7,
+            revision: 42,
+        };
+        f.handle(UiCommand::UpdateCandidates {
+            preedit: "wfjr".into(),
+            preedit_caret: 4,
+            preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: Some(tok_ok),
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("写仅"), item("写人")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let events: Vec<UiEvent> = ev.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_ok)),
+            "visible frame push must emit UiEvent::RefinedRendered, got {events:?}"
+        );
+
+        // Empty / hidden update (no candidates, no preedit, no mode_label, no preedit_view)
+        // must NOT emit UiEvent::RefinedRendered because nothing was presented.
+        cap.lock().unwrap().clear();
+        let tok_empty = RefinedAckToken {
+            session_id: 7,
+            revision: 43,
+        };
+        f.handle(UiCommand::UpdateCandidates {
+            preedit: String::new(),
+            preedit_caret: 0,
+            preedit_host_owned: true,
+            preedit_view: None,
+            refined_ack: Some(tok_empty),
+            composing: false,
+            mode_label: String::new(),
+            candidates: Vec::new(),
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let empty_events: Vec<UiEvent> = ev.try_iter().collect();
+        assert!(
+            !empty_events
+                .iter()
+                .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_empty)),
+            "hidden/empty update must never emit UiEvent::RefinedRendered: {empty_events:?}"
+        );
+    }
+
+    #[test]
+    fn preedit_view_force_show_in_window_overrides_host_owned_preedit() {
+        use wind_ui_types::{PreeditSegFocus, PreeditSegView, PreeditView};
+
+        let frame_height = |cap: &Arc<Mutex<Vec<Vec<u8>>>>| -> u32 {
+            let v = cap.lock().unwrap();
+            let f = v
+                .iter()
+                .rev()
+                .find(|x| cmd_of(x) == CMD_HOST_RENDER_FRAME)
+                .expect("expected CMD_HOST_RENDER_FRAME");
+            let p = &f[8..];
+            u32::from_le_bytes(p[16..20].try_into().unwrap())
+        };
+
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let (mut f, _ev) = mk(cap.clone(), "_t_force_pv");
+
+        // Regular suspect-only PreeditView with `force_show_in_window: false` stays suppressed
+        // when the host owns inline preedit.
+        let regular_pv = PreeditView {
+            segments: vec![PreeditSegView {
+                display: "开发".into(),
+                suspect_level: 1,
+                focus_kind: PreeditSegFocus::None,
+            }],
+            capsule: None,
+            status_hint: None,
+            warning: None,
+            force_show_in_window: false,
+        };
+        f.handle(UiCommand::UpdateCandidates {
+            preedit: "ka fa".into(),
+            preedit_caret: 5,
+            preedit_host_owned: true,
+            preedit_view: Some(regular_pv),
+            refined_ack: None,
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("开发"), item("开设")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let h_suppressed = frame_height(&cap);
+
+        // Active Amend PreeditView with `force_show_in_window: true` overrides
+        // `preedit_host_owned: true` and renders the structured preedit bar in the candidate window.
+        cap.lock().unwrap().clear();
+        let amend_pv = PreeditView {
+            segments: vec![
+                PreeditSegView {
+                    display: "开".into(),
+                    suspect_level: 0,
+                    focus_kind: PreeditSegFocus::None,
+                },
+                PreeditSegView {
+                    display: "发".into(),
+                    suspect_level: 2,
+                    focus_kind: PreeditSegFocus::SoftSuspect,
+                },
+            ],
+            capsule: Some("+补码 __".into()),
+            status_hint: Some("选字钉死 · Space 上屏".into()),
+            warning: None,
+            force_show_in_window: true,
+        };
+        f.handle(UiCommand::UpdateCandidates {
+            preedit: "ka fa".into(),
+            preedit_caret: 5,
+            preedit_host_owned: true,
+            preedit_view: Some(amend_pv),
+            refined_ack: None,
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("开发"), item("开设")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let h_forced = frame_height(&cap);
+        assert!(
+            h_forced > h_suppressed,
+            "force_show_in_window must render preedit bar even when preedit_host_owned=true (suppressed={h_suppressed}, forced={h_forced})"
+        );
+    }
+
     /// 造一条最小的 UpdateCandidates，供需要「先显示一帧」的用例复用。
     /// 取最后一帧 `CMD_HOST_RENDER_FRAME` 的 `(x, y, flags)`。
     fn last_render_frame(cap: &Arc<Mutex<Vec<Vec<u8>>>>) -> Option<(i32, i32, u32)> {
@@ -1422,6 +1625,8 @@ mod tests {
             preedit: "a".into(),
             preedit_caret: 1,
             preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: None,
             composing: false,
             mode_label: "".into(),
             candidates: vec![item("中"), item("国")],
@@ -1526,6 +1731,8 @@ mod tests {
             preedit: "a".into(),
             preedit_caret: 1,
             preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: None,
             composing: false,
             mode_label: "".into(),
             candidates: vec![item("中"), item("国")],
@@ -2251,6 +2458,8 @@ mod tests {
             preedit: "a".into(),
             preedit_caret: 1,
             preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: None,
             composing: false,
             mode_label: "".into(),
             candidates: vec![item("中")],
@@ -3080,6 +3289,8 @@ mod tests {
                 preedit: "ni".into(),
                 preedit_caret: 2,
                 preedit_host_owned: false,
+                preedit_view: None,
+                refined_ack: None,
                 composing: false,
                 mode_label: "".into(),
                 candidates: vec![cand.clone()],

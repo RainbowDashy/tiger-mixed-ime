@@ -256,6 +256,11 @@ uint32_t statesToModifiers(uint32_t states)
 uint32_t alignModifiersForKeysym(uint32_t keysym, uint32_t states)
 {
     uint32_t mods = statesToModifiers(states);
+    // XKB 的 ISO_Left_Tab 语义上恒为 Shift+Tab；部分合成事件可能未置 xstate::Shift，显式补齐
+    // 以保证服务端稳定识别为反向翻页而非普通 Tab 补码触发。
+    if (keysym == ks::ISO_Left_Tab) {
+        return mods | KEYMOD_SHIFT;
+    }
     if (isHostShortcut(states) || keysym < 0x21 || keysym > 0x7E) {
         return mods;
     }

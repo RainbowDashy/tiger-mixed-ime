@@ -117,6 +117,7 @@ void TestModifiers()
     CHECK_EQ(alignModifiersForKeysym('A', xstate::Shift), uint32_t(KEYMOD_SHIFT));
     CHECK_EQ(alignModifiersForKeysym(' ', xstate::Shift), uint32_t(KEYMOD_SHIFT));
     CHECK_EQ(alignModifiersForKeysym(0xfe20, xstate::Shift), uint32_t(KEYMOD_SHIFT)); // ISO_Left_Tab
+    CHECK_EQ(alignModifiersForKeysym(0xfe20, 0), uint32_t(KEYMOD_SHIFT)); // ISO_Left_Tab 缺 Shift 位亦补齐
     CHECK_EQ(alignModifiersForKeysym('/', xstate::Ctrl | xstate::Shift),
              uint32_t(KEYMOD_CTRL | KEYMOD_SHIFT));
     CHECK_EQ(alignModifiersForKeysym('1', xstate::Alt | xstate::Shift),

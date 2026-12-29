@@ -43,6 +43,7 @@ fn cand(c: StyledText) -> CandidateItem {
         comment: c,
         comment_above: Default::default(),
         no_index: false,
+        diff_ranges: Vec::new(),
     }
 }
 

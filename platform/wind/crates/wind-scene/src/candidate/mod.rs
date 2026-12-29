@@ -28,8 +28,8 @@ use crate::text::{ColorRun, TextBackend, TextStyle};
 use crate::view::{Align, Edges, Layout, LeftBar, Rect, View, ViewImage, ViewLayer};
 use wind_theme::DEFAULT_ACCENT_BAR_HEIGHT_RATIO;
 use wind_ui_types::{
-    CandidateItem, HOVER_PAGE_NEXT as TAG_PAGE_NEXT, HOVER_PAGE_PREV as TAG_PAGE_PREV, SpanStyle,
-    StyledText,
+    CandidateItem, HOVER_PAGE_NEXT as TAG_PAGE_NEXT, HOVER_PAGE_PREV as TAG_PAGE_PREV,
+    PreeditSegFocus, PreeditView, SpanStyle, StyledText,
 };
 
 /// 注释节点没配文字色时的渲染层兜底（分段着色求色的 `body_fallback` 与之同源）。
@@ -244,6 +244,8 @@ pub struct CandidateSceneInput<'a> {
     pub preedit: &'a str,
     /// `preedit` 内字节偏移（恒在字符边界）。
     pub preedit_caret: usize,
+    /// 结构化预编辑与补码装饰；`None` = 沿用纯文本预编辑（与既有 golden 逐字节一致）。
+    pub preedit_view: Option<&'a PreeditView>,
     pub mode_label: &'a str,
     pub selected: usize,
     /// 悬停项（页内下标），-1 = 无。
@@ -412,18 +414,29 @@ impl CandidateSceneInput<'_> {
         style: &TextStyle,
         max_w: f32,
     ) -> StyledText {
+        self.truncate_candidate_styled_marked(src, style, max_w).0
+    }
+
+    /// 同 [`Self::truncate_candidate_styled`]，额外返回是否确实追加了截断省略号 `…`，
+    /// 供 Diff 着色精确排除合成省略号而不误伤原文末尾自带的 `…`。
+    pub fn truncate_candidate_styled_marked(
+        &self,
+        src: &StyledText,
+        style: &TextStyle,
+        max_w: f32,
+    ) -> (StyledText, bool) {
         let shown = self.truncate_candidate_text(src.as_str(), style, max_w);
         if shown == src.as_str() {
-            return src.clone();
+            return (src.clone(), false);
         }
         if src
             .spans()
             .iter()
             .any(|s| s.role == Some(wind_theme::PINYIN_HINT_ROLE))
         {
-            return self.truncate_candidate_styled(&without_pinyin_hint(src), style, max_w);
+            return self.truncate_candidate_styled_marked(&without_pinyin_hint(src), style, max_w);
         }
-        src.cut_with_mark(shown.len() - '…'.len_utf8(), "…")
+        (src.cut_with_mark(shown.len() - '…'.len_utf8(), "…"), true)
     }
 
     /// 带样式文本逐行按宽截断（`\n` 分行，每行各自 [`Self::truncate_text_for_width`]），
@@ -697,6 +710,262 @@ impl CandidateSceneInput<'_> {
         } else {
             build(&display, Some(self.preedit_caret), 0)
         }
+    }
+
+    /// 结构化预编辑条（稳态疑点虚线下划线 / 浅虚框 / 实心锁格 / 预览高亮 / 已钉死 / 句尾胶囊 / 提示告警）。
+    ///
+    /// 胶囊与告警芯片优先保留预算；当编码段总宽超过剩余 `max_w` 时，围绕当前聚焦段（或句尾）
+    /// 做窗口裁剪并补 `…`，确保胶囊与目标字位始终不溢出屏幕安全宽度。
+    pub fn structured_preedit_view(&self, pv: &PreeditView, fs: f32, max_w: f32) -> View {
+        let s = self.scale;
+        let t = self.theme;
+        let v = &t.views;
+        let base_color = v.preedit_bar.text_color.unwrap_or([100, 100, 100, 255]);
+        let weight = v.preedit_bar.font_weight;
+        let family = v.preedit_bar.font_family.clone();
+        let bg_sample = v
+            .preedit_bar
+            .bg_color
+            .or(v.window.bg_color)
+            .unwrap_or(wind_theme::fallback::WINDOW_BG);
+        let is_dark = crate::span_runs::rel_luma(bg_sample) < 0.35;
+        let accent = v
+            .accent_bar
+            .bg_color
+            .unwrap_or_else(|| t.color("accent", [0, 114, 214, 255]));
+        let warn_fg = if is_dark {
+            [255, 196, 92, 255]
+        } else {
+            [196, 96, 12, 255]
+        };
+        let warn_bg = if is_dark {
+            [92, 58, 18, 210]
+        } else {
+            [255, 242, 214, 255]
+        };
+        let ok_bg = if is_dark {
+            [28, 84, 52, 220]
+        } else {
+            [220, 246, 228, 255]
+        };
+        let ok_fg = if is_dark {
+            [144, 242, 176, 255]
+        } else {
+            [20, 116, 54, 255]
+        };
+        let locked_bg = [accent[0], accent[1], accent[2], if is_dark { 68 } else { 36 }];
+        let pinned_bg = if is_dark {
+            [70, 96, 134, 130]
+        } else {
+            [226, 238, 252, 255]
+        };
+        let dim_color = t.color(
+            "text_dim",
+            if is_dark {
+                [172, 176, 186, 255]
+            } else {
+                [120, 124, 132, 255]
+            },
+        );
+
+        let seg_style = CandidateScene::measure_style(fs, weight, family.as_deref());
+        let chip_fs = (fs * 0.90).max(10.0 * s);
+        let hint_fs = (fs * 0.84).max(9.5 * s);
+        let chip_style = CandidateScene::measure_style(chip_fs, weight, family.as_deref());
+        let hint_style = CandidateScene::measure_style(hint_fs, 0, family.as_deref());
+        let chip_pad = Edges::xy(5.0 * s, 1.0 * s);
+        let seg_gap = 3.0 * s;
+
+        let capsule_text = pv.capsule.as_deref().filter(|c| !c.is_empty());
+        let warning_text = pv.warning.as_deref().filter(|w| !w.is_empty());
+        let hint_text = pv.status_hint.as_deref().filter(|h| !h.is_empty());
+
+        let measure_chip = |txt: &str, st: &TextStyle| -> f32 {
+            self.text_renderer.measure(txt, st).width + chip_pad.l + chip_pad.r + 4.0 * s
+        };
+        let capsule_w = capsule_text.map_or(0.0, |c| measure_chip(c, &chip_style));
+        let warning_w = warning_text.map_or(0.0, |w| measure_chip(w, &chip_style));
+        let raw_hint_w = hint_text
+            .map_or(0.0, |h| self.text_renderer.measure(h, &hint_style).width + 6.0 * s);
+        let show_hint =
+            hint_text.is_some() && (capsule_w + warning_w + raw_hint_w <= max_w * 0.65 || pv.segments.is_empty());
+        let reserve_w = capsule_w + warning_w + if show_hint { raw_hint_w } else { 0.0 };
+        let seg_budget = (max_w - reserve_w).max(28.0 * s);
+
+        let seg_widths: Vec<f32> = pv
+            .segments
+            .iter()
+            .map(|seg| {
+                let extra_x = match seg.focus_kind {
+                    PreeditSegFocus::None => 0.0,
+                    _ => 5.0 * s,
+                };
+                self.text_renderer.measure(&seg.display, &seg_style).width + extra_x
+            })
+            .collect();
+        let total_seg_w: f32 = seg_widths.iter().sum::<f32>()
+            + seg_gap * pv.segments.len().saturating_sub(1) as f32;
+
+        let (start_idx, end_idx) = if pv.segments.is_empty() || total_seg_w <= seg_budget + 0.5 {
+            (0usize, pv.segments.len())
+        } else {
+            let anchor = pv
+                .segments
+                .iter()
+                .position(|seg| {
+                    matches!(
+                        seg.focus_kind,
+                        PreeditSegFocus::LockedSolid
+                            | PreeditSegFocus::SoftSuspect
+                            | PreeditSegFocus::AmendPreview
+                    )
+                })
+                .unwrap_or_else(|| pv.segments.len().saturating_sub(1));
+            let ell_w = self.text_renderer.measure("…", &seg_style).width + seg_gap;
+            let mut lo = anchor;
+            let mut hi = anchor + 1;
+            let mut used = seg_widths[anchor];
+            loop {
+                let mut grew = false;
+                if lo > 0 {
+                    let need = seg_widths[lo - 1] + seg_gap + if lo - 1 > 0 { ell_w } else { 0.0 };
+                    let right_ell = if hi < pv.segments.len() { ell_w } else { 0.0 };
+                    if used + need + right_ell <= seg_budget {
+                        lo -= 1;
+                        used += seg_widths[lo] + seg_gap;
+                        grew = true;
+                    }
+                }
+                if hi < pv.segments.len() {
+                    let need =
+                        seg_widths[hi] + seg_gap + if hi + 1 < pv.segments.len() { ell_w } else { 0.0 };
+                    let left_ell = if lo > 0 { ell_w } else { 0.0 };
+                    if used + need + left_ell <= seg_budget {
+                        used += seg_widths[hi] + seg_gap;
+                        hi += 1;
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            (lo, hi)
+        };
+
+        let mut row = View::container(Layout::Row)
+            .cross(Align::Center)
+            .gap(seg_gap);
+        if start_idx > 0 {
+            row = row.child(
+                View::leaf("…".to_string(), dim_color)
+                    .font_size(fs)
+                    .font_weight(weight)
+                    .font_family(family.clone()),
+            );
+        }
+        for seg in &pv.segments[start_idx..end_idx] {
+            let text_col = match seg.focus_kind {
+                PreeditSegFocus::AmendPreview => ok_fg,
+                PreeditSegFocus::LockedSolid => accent,
+                _ => base_color,
+            };
+            let mut leaf = View::leaf(seg.display.clone(), text_col)
+                .font_size(fs)
+                .font_weight(weight)
+                .font_family(family.clone());
+            match seg.focus_kind {
+                PreeditSegFocus::SoftSuspect => {
+                    leaf = leaf
+                        .pad(Edges::xy(2.5 * s, 0.5 * s))
+                        .radius(3.0 * s)
+                        .border(accent, (1.25 * s).max(1.0))
+                        .dashed_border(true);
+                }
+                PreeditSegFocus::LockedSolid => {
+                    leaf = leaf
+                        .pad(Edges::xy(2.5 * s, 0.5 * s))
+                        .radius(3.0 * s)
+                        .bg(locked_bg)
+                        .border(accent, (1.5 * s).max(1.0));
+                }
+                PreeditSegFocus::AmendPreview => {
+                    leaf = leaf
+                        .pad(Edges::xy(2.5 * s, 0.5 * s))
+                        .radius(3.0 * s)
+                        .bg(ok_bg);
+                }
+                PreeditSegFocus::Pinned => {
+                    leaf = leaf
+                        .pad(Edges::xy(2.5 * s, 0.5 * s))
+                        .radius(3.0 * s)
+                        .bg(pinned_bg);
+                }
+                PreeditSegFocus::None => {
+                    if seg.suspect_level > 0 {
+                        leaf = leaf
+                            .pad(Edges {
+                                b: (2.0 * s).max(2.0),
+                                ..Edges::default()
+                            })
+                            .dotted_underline(warn_fg, (1.5 * s).max(1.0));
+                    }
+                }
+            }
+            row = row.child(leaf);
+        }
+        if end_idx < pv.segments.len() {
+            row = row.child(
+                View::leaf("…".to_string(), dim_color)
+                    .font_size(fs)
+                    .font_weight(weight)
+                    .font_family(family.clone()),
+            );
+        }
+        if let Some(cap) = capsule_text {
+            row = row.child(
+                View::leaf(cap.to_string(), accent)
+                    .font_size(chip_fs)
+                    .font_weight(weight)
+                    .font_family(family.clone())
+                    .bg(locked_bg)
+                    .border(accent, (1.0 * s).max(1.0))
+                    .radius(4.0 * s)
+                    .pad(chip_pad)
+                    .margin(Edges {
+                        l: 4.0 * s,
+                        ..Edges::default()
+                    }),
+            );
+        }
+        if let Some(warn) = warning_text {
+            row = row.child(
+                View::leaf(warn.to_string(), warn_fg)
+                    .font_size(chip_fs)
+                    .font_weight(weight)
+                    .font_family(family.clone())
+                    .bg(warn_bg)
+                    .border(warn_fg, (1.0 * s).max(1.0))
+                    .radius(4.0 * s)
+                    .pad(chip_pad)
+                    .margin(Edges {
+                        l: 4.0 * s,
+                        ..Edges::default()
+                    }),
+            );
+        }
+        if show_hint && let Some(hint) = hint_text {
+            row = row.child(
+                View::leaf(hint.to_string(), dim_color)
+                    .font_size(hint_fs)
+                    .font_family(family)
+                    .margin(Edges {
+                        l: 4.0 * s,
+                        ..Edges::default()
+                    }),
+            );
+        }
+        row
     }
 }
 
@@ -995,11 +1264,13 @@ impl CandidateScene {
             inp.opts.flip_when_above,
             inp.opts.swap_preedit_when_above,
         );
+        let structured_preedit = inp.preedit_view.filter(|pv| !pv.is_empty());
+        let has_preedit_content = !inp.preedit.is_empty() || structured_preedit.is_some();
         // 翻页栏并入独立编码栏行（右对齐，swap 时随编码区沉底）：需开关开启 + 有独立编码栏 +
         // 翻页栏可见。这是两条落点之一，内联编码那条是下方的 `pager_in_inline_row`（判据含
         // `list_vertical`，没法在此合并）；都不满足才回退候选行尾 / 竖排底部独立行。
         let pager_will_inline = inp.opts.pager_in_preedit
-            && !inp.preedit.is_empty()
+            && has_preedit_content
             && !inp.preedit_embedded
             && inp.pager_visible();
         let s = inp.scale;
@@ -1319,7 +1590,11 @@ impl CandidateScene {
         // 放窗口顶部（正常）或底部（编码沉底贴光标），并据 pager_will_inline 追加翻页栏到栏行右端。
         let mut preedit_band: Option<View> = None;
         let mut preedit_sep: Option<View> = None;
-        if !inp.preedit.is_empty() && !inp.preedit_embedded {
+        if has_preedit_content && !inp.preedit_embedded {
+            let preedit_content_node = match structured_preedit {
+                Some(pv) => inp.structured_preedit_view(pv, preedit_fs, preedit_bar_text_budget_px),
+                None => inp.preedit_view(preedit_fs, preedit_bar_text_budget_px, false),
+            };
             let mut band = View::container(Layout::Row)
                 .node(NodeKey::PreeditBar as u8)
                 .cross(Align::Center)
@@ -1332,7 +1607,7 @@ impl CandidateScene {
                 .pad(preedit_pad)
                 .margin(edges_or(&v.preedit_bar.margin, [0.0; 4]))
                 // 独立编码栏在旋转包裹层外面，永远不扶正。
-                .child(inp.preedit_view(preedit_fs, preedit_bar_text_budget_px, false));
+                .child(preedit_content_node);
             if let Some(vi) = inp.rv_image(v.preedit_bar.bg_image.as_ref()) {
                 band = band.bg_image(vi);
             }
@@ -1594,7 +1869,7 @@ impl CandidateScene {
         // 横排行内两个不截断的成员，按实际宽度预留：
         //  - 模式徽标：短（拼/双/英…），截了反而认不出
         //  - 翻页栏：定宽（两个箭头 + 页码），截了就没法点
-        let preedit_bar_shown_pre = !inp.preedit.is_empty() && !inp.preedit_embedded;
+        let preedit_bar_shown_pre = has_preedit_content && !inp.preedit_embedded;
         let mode_label_row_w =
             if !list_vertical && !inp.mode_label.is_empty() && !preedit_bar_shown_pre {
                 mode_chip_node_w()
@@ -1611,7 +1886,7 @@ impl CandidateScene {
         // 翻页栏本就在该行末尾）；排除旋转态：内联编码在旋转包裹层内部，翻页栏跟进去会一起
         // 转 90°，那一档维持底部独立行。
         let pager_in_inline_row = inp.opts.pager_in_preedit
-            && !inp.preedit.is_empty()
+            && has_preedit_content
             && inp.preedit_embedded
             && list_vertical
             && !inp.rotated
@@ -2018,12 +2293,12 @@ impl CandidateScene {
         // 首单元是行首，与上下无关）。把内联编码及紧随的模式标记延迟到候选项之后再挂，与独立栏
         // 模式的「编码沉底贴光标」一致。
         let inline_preedit_bottom =
-            swap_bands && list_vertical && inp.preedit_embedded && !inp.preedit.is_empty();
+            swap_bands && list_vertical && inp.preedit_embedded && has_preedit_content;
         // 沉底时延迟装配的内联节点，按原相对顺序在候选项之后追加。
         let mut inline_tail: Vec<View> = Vec::new();
         // 嵌入模式：编码作为候选行首单元内联（无独立背景，与候选间留白分隔），对齐 Go buildEmbeddedPreedit。
         // 横排右留白、竖排下留白（沉底时翻到上留白，否则会紧贴末个候选）。
-        if inp.preedit_embedded && !inp.preedit.is_empty() {
+        if inp.preedit_embedded && has_preedit_content {
             // 左缩进与独立条模式一致：取 preedit_bar.padding.left，避免编码贴窗口左缘。
             let pe_left = preedit_pad.l;
             let sep = if list_vertical || grid.is_some() {
@@ -2042,9 +2317,11 @@ impl CandidateScene {
                     ..Edges::default()
                 }
             };
-            let node = inp
+            let node = match structured_preedit {
+                Some(pv) => inp.structured_preedit_view(pv, preedit_fs, inline_preedit_budget_px),
                 // 内联编码是 list 的子节点 ⇒ 在旋转包裹层里，直立态要逐格扶正。
-                .preedit_view(preedit_fs, inline_preedit_budget_px, inp.upright);
+                None => inp.preedit_view(preedit_fs, inline_preedit_budget_px, inp.upright),
+            };
             // 翻页栏并入这一行（`pager_in_inline_row`）：包一层撑满内容宽的 Row，spacer 把翻页栏
             // 顶到行末——与独立编码栏那条落点（band 内 spacer 右对齐）同构。
             // 先判开关再 `take()`：写成 `take().filter(…)` 会在开关关闭时把翻页栏取出来丢掉。
@@ -2070,7 +2347,7 @@ impl CandidateScene {
         // 仅"无独立 preedit 栏"时在此（内联编码 candidate_inline / 内嵌应用 app_inline /
         // 栏模式但暂无 preedit）；有 preedit 栏时已置于栏行最后（见上）。
         // 颜色/背景由主题 mode_label 节点配置，与普通候选区分。横排右留白、竖排下留白。
-        let preedit_bar_shown = !inp.preedit.is_empty() && !inp.preedit_embedded;
+        let preedit_bar_shown = has_preedit_content && !inp.preedit_embedded;
         if !inp.mode_label.is_empty() && !preedit_bar_shown {
             let ml_fs = node_fs(&v.mode_label);
             // 这个留白是与后面的候选拉开距离用的，一个候选都没有时归零。
@@ -2272,7 +2549,7 @@ impl CandidateScene {
                 edges_or(&v.text.margin, [0.0, 0.0, 0.0, 4.0])
             };
             // 文字预算来自上方的统一分配（竖排=整行独占，横排=water-filling 公平份额）。
-            let display_text = inp.truncate_candidate_styled(
+            let (display_text, was_truncated) = inp.truncate_candidate_styled_marked(
                 &displays[k],
                 &Self::measure_style(
                     text_fs,
@@ -2303,17 +2580,31 @@ impl CandidateScene {
                 );
             }
             // 直立态逐格扶正（见 `upright_text`），装饰留在外层容器上，不会每个字各画一个药丸。
-            // 模糊音提示段的颜色区间（无提示 = 空）；逐格切时每格只拿自己那几段，同注释。
+            // 模糊音提示段 + 第 0 层候选栏 Diff 高亮的颜色区间（均为空时走原 `draw` 零开销路径）；
+            // 逐格切时每格只拿自己那几段，同注释。
             let txt_state = text_state(is_sel, is_hover);
-            let text_runs = crate::span_runs::pinyin_hint_runs(
+            let backdrop = crate::span_runs::candidate_backdrop(v, txt_state);
+            let hint_runs = crate::span_runs::pinyin_hint_runs(
                 &v.text,
                 &v.comment,
                 txt_state,
                 TEXT_FALLBACK,
                 COMMENT_FALLBACK,
-                crate::span_runs::candidate_backdrop(v, txt_state),
+                backdrop,
                 &display_text,
             );
+            let diff_runs = crate::span_runs::candidate_diff_runs(
+                inp.theme,
+                &v.text,
+                txt_state,
+                TEXT_FALLBACK,
+                backdrop,
+                &cand.text,
+                &display_text,
+                was_truncated,
+                &cand.diff_ranges,
+            );
+            let text_runs = crate::span_runs::merge_color_runs(hint_runs, diff_runs);
             let mut tleaf = inp
                 .upright_text(display_text.as_str(), None, |seg, _, off| {
                     View::leaf(seg.to_string(), txt_color)

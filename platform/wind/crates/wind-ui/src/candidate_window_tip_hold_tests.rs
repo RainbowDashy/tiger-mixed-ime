@@ -348,6 +348,7 @@ fn window() -> (CandidateWindow, Receiver<UiEvent>) {
         comment: Default::default(),
         comment_above: Default::default(),
         no_index: false,
+        diff_ranges: Vec::new(),
     };
     w.candidates = vec![item("你"), item("拟")];
     let r = |x| Rect {

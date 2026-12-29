@@ -101,4 +101,8 @@ pub enum UiEvent {
     /// 仅在取值变化时发送。协调器据此把 `highlight_up` / `highlight_down` 的走向翻过来 ——
     /// 判据只有 UI 侧算得出（要窗口尺寸 + 屏幕工作区才知道有没有上翻），协调器不能自行推导。
     CandidateFlipped(bool),
+    /// 渲染端已实际绘制并呈现（LayeredWindow 上屏或 SHM 写帧推送成功）一条携带 `refined_ack`
+    /// 的 `UiCommand::UpdateCandidates`。协调器收到后校验令牌并在锁外调用
+    /// `AsyncEngineHost::ack_refined(session_id, revision)`。
+    RefinedRendered(crate::command::RefinedAckToken),
 }

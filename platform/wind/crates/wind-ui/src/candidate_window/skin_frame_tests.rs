@@ -485,6 +485,7 @@ fn cand(text: &str) -> wind_ui_types::CandidateItem {
         comment: Default::default(),
         comment_above: Default::default(),
         no_index: false,
+        diff_ranges: Vec::new(),
     }
 }
 

@@ -1,12 +1,23 @@
 //! 正向协议：协调器 → 渲染端的 [`UiCommand`]，及全局热键条目、翻页器 tag 常量。
 
-use crate::candidate::CandidateItem;
+use crate::candidate::{CandidateItem, PreeditView};
 use crate::diag::{CaretOverlayView, InputDiagView};
 use crate::menu::{MenuAnchor, MenuItemSpec, MenuPointerEvent};
 use crate::softkeyboard::SoftKeyCap;
 use crate::status_tip::StatusTipPlacement;
 use crate::toast::{ToastKind, ToastPosition};
 use crate::toolbar::{ToolbarItem, ToolbarState};
+
+/// 异步 Stage-2 神经精排帧的渲染回执令牌（协调器 → 渲染端 → 协调器 `UiEvent::RefinedRendered`）。
+///
+/// 协调器经 `poll_refined_unacked` 取出精排快照后附带此令牌；渲染端在**真正完成绘制与呈现/推帧**
+/// 后原样回传，协调器再调用 `ack_refined(session_id, revision)`，彻底消除精排未上屏前续打按键
+/// 与 Layer-2 hold 提升之间的竞态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RefinedAckToken {
+    pub session_id: u64,
+    pub revision: u64,
+}
 
 /// 协调器发给皮肤装饰状态机的事件（其余事件渲染端自己从命令流里比出来）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +38,11 @@ pub enum UiCommand {
         /// 编码区由宿主自绘（`preedit_display = app_inline`：编码嵌在宿主组合区里）。
         /// 它只回答「谁来画」，不影响 `preedit` 是否下发（后者恒有值，Android 等自绘宿主要用）。
         preedit_host_owned: bool,
+        /// 结构化预编辑与补码状态（稳态疑点虚线、浅虚框、实心锁格、句尾胶囊、提示/告警）。
+        /// `None` = 普通纯文本预编辑路径（零回归）。
+        preedit_view: Option<PreeditView>,
+        /// 异步 Stage-2 神经精排渲染回执令牌；仅当本帧来源于 `poll_refined_unacked` 时为 `Some`。
+        refined_ack: Option<RefinedAckToken>,
         /// 是否在「打字中」：有编码、不在联想态（同中立通道 `CompositionView::composing`）。
         /// 联想标识、上屏后的空串都不算——渲染端据此区分打字与上屏后的换帧（皮肤装饰事件）。
         composing: bool,

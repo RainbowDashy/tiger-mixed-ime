@@ -8,7 +8,7 @@ use wind_ipc::protocol::{
 use wind_keys::keymap;
 
 /// High-level interpreted action from a single key-down event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MappedKey {
     /// Forward to `tiger-core`.
     Engine(KeyAction),
@@ -20,33 +20,6 @@ pub enum MappedKey {
     /// Do not consume; let the host application handle the key.
     PassThrough,
 }
-
-impl PartialEq for MappedKey {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Engine(a), Self::Engine(b)) => match (a, b) {
-                (KeyAction::Char { ch: a }, KeyAction::Char { ch: b }) => a == b,
-                (KeyAction::Backspace, KeyAction::Backspace)
-                | (KeyAction::Space, KeyAction::Space)
-                | (KeyAction::Enter, KeyAction::Enter)
-                | (KeyAction::Escape, KeyAction::Escape)
-                | (KeyAction::PageNext, KeyAction::PageNext)
-                | (KeyAction::PagePrev, KeyAction::PagePrev) => true,
-                (
-                    KeyAction::SelectCandidate { index: a },
-                    KeyAction::SelectCandidate { index: b },
-                ) => a == b,
-                _ => false,
-            },
-            (Self::MoveHighlight(a), Self::MoveHighlight(b)) => a == b,
-            (Self::CommitAndPassThrough, Self::CommitAndPassThrough)
-            | (Self::PassThrough, Self::PassThrough) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for MappedKey {}
 
 /// Standalone modifier, lock, and F-keys that must never mutate or wipe active preedit.
 pub fn is_bare_modifier_or_function_vk(vk: u32) -> bool {
@@ -69,6 +42,7 @@ pub fn is_numpad_vk(vk: u32) -> bool {
 /// for when Idle (exact complement of `is_idle_trigger_char` over Windows TSF `HotkeyType::Punctuation`).
 /// Pushed to Windows TSF via `CONFIG_KEY_CN_PASSTHROUGH_PUNCT` / `CONFIG_KEY_EN_PASSTHROUGH_PUNCT`
 /// so `OnTestKeyDown` leaves `*pfEaten = FALSE` instead of eating and spitting back.
+#[cfg(any(windows, test))]
 pub const IDLE_PASSTHROUGH_PUNCT_CHARS: &[char] = &[
     '#', '%', '&', '*', '+', '-', '=', '@', '{', '|', '}',
 ];
@@ -175,11 +149,13 @@ pub fn passthrough_char_for(data: &KeyEventData) -> Option<char> {
     vk_to_ascii(data.key_code, shift, caps)
 }
 
-/// Map a key-down `KeyEventData` into a `MappedKey` given current composing state & input mode.
+/// Map a key-down `KeyEventData` into a `MappedKey` given current composing state, input mode,
+/// and whether the orthogonal smart-amend state machine is active (`phase != AmendPhase::Normal`).
 pub fn map_key_down(
     data: &KeyEventData,
     has_preedit: bool,
     mode: InputMode,
+    in_amend_mode: bool,
     selected_index: usize,
 ) -> MappedKey {
     if is_bare_modifier_or_function_vk(data.key_code) {
@@ -207,7 +183,10 @@ pub fn map_key_down(
             if !has_preedit {
                 return MappedKey::PassThrough;
             }
-            if selected_index > 0 {
+            // Global Amend invariant (`docs/AMEND.md` §2.1): Space ALWAYS commits the whole
+            // sentence in Amend sub-states and must never degrade into single-char pin selection
+            // even if Up/Down moved visual highlight (`selected_index > 0`).
+            if !in_amend_mode && selected_index > 0 {
                 return MappedKey::Engine(KeyAction::SelectCandidate {
                     index: selected_index + 1,
                 });
@@ -219,7 +198,7 @@ pub fn map_key_down(
                 MappedKey::Engine(if shift {
                     KeyAction::PagePrev
                 } else {
-                    KeyAction::PageNext
+                    KeyAction::Tab
                 })
             } else {
                 MappedKey::PassThrough
@@ -267,14 +246,28 @@ pub fn map_key_down(
                 MappedKey::PassThrough
             };
         }
-        keymap::VK_UP | keymap::VK_LEFT => {
+        keymap::VK_LEFT => {
+            return if has_preedit {
+                MappedKey::Engine(KeyAction::Left)
+            } else {
+                MappedKey::PassThrough
+            };
+        }
+        keymap::VK_RIGHT => {
+            return if has_preedit {
+                MappedKey::Engine(KeyAction::Right)
+            } else {
+                MappedKey::PassThrough
+            };
+        }
+        keymap::VK_UP => {
             return if has_preedit {
                 MappedKey::MoveHighlight(-1)
             } else {
                 MappedKey::PassThrough
             };
         }
-        keymap::VK_DOWN | keymap::VK_RIGHT => {
+        keymap::VK_DOWN => {
             return if has_preedit {
                 MappedKey::MoveHighlight(1)
             } else {
@@ -289,7 +282,11 @@ pub fn map_key_down(
     };
 
     let in_verbatim_or_cap = matches!(mode, InputMode::VerbatimSpan | InputMode::CapSpan);
-    if has_preedit && !in_verbatim_or_cap && !shift && !is_numpad_vk(data.key_code) {
+    if has_preedit
+        && (in_amend_mode || !in_verbatim_or_cap)
+        && !shift
+        && !is_numpad_vk(data.key_code)
+    {
         if data.key_code == keymap::VK_EQUAL && ch == '=' {
             return MappedKey::Engine(KeyAction::PageNext);
         }
@@ -326,100 +323,156 @@ mod tests {
     #[test]
     fn idle_triggers_numpad_passthrough_and_modifier_safety() {
         assert_eq!(
-            map_key_down(&key(keymap::VK_A, 0), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_A, 0), false, InputMode::Idle, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: 'a' })
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_A, MOD_SHIFT), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_A, MOD_SHIFT), false, InputMode::Idle, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: 'A' })
         );
+        // Empty preedit MUST pass through all navigation/control/select/page keys untouched.
+        for vk in [
+            keymap::VK_TAB,
+            keymap::VK_LEFT,
+            keymap::VK_RIGHT,
+            keymap::VK_UP,
+            keymap::VK_DOWN,
+            keymap::VK_SPACE,
+            keymap::VK_RETURN,
+            keymap::VK_ESCAPE,
+            keymap::VK_BACK,
+            keymap::VK_PRIOR,
+            keymap::VK_NEXT,
+            keymap::VK_1,
+            keymap::VK_9,
+            keymap::VK_MINUS,
+            keymap::VK_EQUAL,
+        ] {
+            assert_eq!(
+                map_key_down(&key(vk, 0), false, InputMode::Idle, false, 0),
+                MappedKey::PassThrough,
+                "expected idle PassThrough for vk={vk:#x}"
+            );
+        }
         assert_eq!(
-            map_key_down(&key(keymap::VK_SPACE, 0), false, InputMode::Idle, 0),
-            MappedKey::PassThrough
-        );
-        assert_eq!(
-            map_key_down(&key(keymap::VK_1, 0), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_TAB, MOD_SHIFT), false, InputMode::Idle, false, 0),
             MappedKey::PassThrough
         );
         // Physical numpad `/` and `.` must pass through in Idle instead of opening `/rq` or `。`.
         assert_eq!(
-            map_key_down(&key(keymap::VK_DIVIDE, 0), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_DIVIDE, 0), false, InputMode::Idle, false, 0),
             MappedKey::PassThrough
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_DECIMAL, 0), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_DECIMAL, 0), false, InputMode::Idle, false, 0),
             MappedKey::PassThrough
         );
         // Bare Option / Ctrl / F1 during preedit must never wipe or commit the sentence.
         assert_eq!(
-            map_key_down(&key(0xA4, MOD_ALT), true, InputMode::DualTrack, 0),
+            map_key_down(&key(0xA4, MOD_ALT), true, InputMode::DualTrack, false, 0),
             MappedKey::PassThrough
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_F1, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_F1, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::PassThrough
         );
         // Real host shortcut during preedit commits pending composition before passing through.
         assert_eq!(
-            map_key_down(&key(keymap::VK_A, MOD_SHORTCUT), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_A, MOD_SHORTCUT), true, InputMode::DualTrack, false, 0),
             MappedKey::CommitAndPassThrough
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_A, MOD_SHORTCUT), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_A, MOD_SHORTCUT), false, InputMode::Idle, false, 0),
             MappedKey::PassThrough
         );
         let mut caps_key = key(keymap::VK_A, 0);
         caps_key.toggles = TOGGLE_CAPSLOCK;
         assert_eq!(
-            map_key_down(&caps_key, false, InputMode::Idle, 0),
+            map_key_down(&caps_key, false, InputMode::Idle, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: 'A' })
         );
         for ch in ['\\', '^', '_', '$', '~'] {
             assert!(is_idle_trigger_char(ch), "expected idle trigger for {ch}");
         }
         assert_eq!(
-            map_key_down(&key(keymap::VK_TAB, 0), true, InputMode::DualTrack, 0),
-            MappedKey::Engine(KeyAction::PageNext)
+            map_key_down(&key(keymap::VK_TAB, 0), true, InputMode::DualTrack, false, 0),
+            MappedKey::Engine(KeyAction::Tab)
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_NUMPAD0 + 3, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_TAB, MOD_SHIFT), true, InputMode::DualTrack, false, 0),
+            MappedKey::Engine(KeyAction::PagePrev)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_LEFT, 0), true, InputMode::DualTrack, false, 0),
+            MappedKey::Engine(KeyAction::Left)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_RIGHT, 0), true, InputMode::DualTrack, false, 0),
+            MappedKey::Engine(KeyAction::Right)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_UP, 0), true, InputMode::DualTrack, false, 0),
+            MappedKey::MoveHighlight(-1)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_DOWN, 0), true, InputMode::DualTrack, false, 0),
+            MappedKey::MoveHighlight(1)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_NUMPAD0 + 3, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: '3' })
         );
     }
 
     #[test]
-    fn composing_paging_and_highlight_selection() {
+    fn composing_paging_highlight_and_amend_space_invariants() {
         assert_eq!(
-            map_key_down(&key(keymap::VK_EQUAL, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_EQUAL, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::Engine(KeyAction::PageNext)
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::Engine(KeyAction::PagePrev)
         );
         // Numpad subtract during composition must NOT hijack candidate paging.
         assert_eq!(
-            map_key_down(&key(keymap::VK_SUBTRACT, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_SUBTRACT, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: '-' })
         );
         assert_eq!(
-            map_key_down(&key(keymap::VK_SEMICOLON, 0), true, InputMode::DualTrack, 0),
+            map_key_down(&key(keymap::VK_SEMICOLON, 0), true, InputMode::DualTrack, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: ';' })
         );
+        // Normal mode: Space with moved highlight selects highlighted candidate.
         assert_eq!(
-            map_key_down(&key(keymap::VK_SPACE, 0), true, InputMode::DualTrack, 2),
+            map_key_down(&key(keymap::VK_SPACE, 0), true, InputMode::DualTrack, false, 2),
             MappedKey::Engine(KeyAction::SelectCandidate { index: 3 })
         );
+        // Amend mode: Space MUST ALWAYS dispatch KeyAction::Space (whole-sentence commit)
+        // even when Up/Down moved selected_index > 0!
         assert_eq!(
-            map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::VerbatimSpan, 0),
+            map_key_down(&key(keymap::VK_SPACE, 0), true, InputMode::DualTrack, true, 2),
+            MappedKey::Engine(KeyAction::Space)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::VerbatimSpan, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: '-' })
+        );
+        // In Amend mode, `-`/`=` always page and never act as raw characters.
+        assert_eq!(
+            map_key_down(&key(keymap::VK_MINUS, 0), true, InputMode::DualTrack, true, 0),
+            MappedKey::Engine(KeyAction::PagePrev)
+        );
+        assert_eq!(
+            map_key_down(&key(keymap::VK_EQUAL, 0), true, InputMode::DualTrack, true, 0),
+            MappedKey::Engine(KeyAction::PageNext)
         );
     }
 
     #[test]
     fn shift_slash_maps_to_question_mark_across_shift_modifier_bits() {
         assert_eq!(
-            map_key_down(&key(keymap::VK_SLASH, 0), false, InputMode::Idle, 0),
+            map_key_down(&key(keymap::VK_SLASH, 0), false, InputMode::Idle, false, 0),
             MappedKey::Engine(KeyAction::Char { ch: '/' })
         );
         for mods in [
@@ -430,7 +483,7 @@ mod tests {
             MOD_RSHIFT,
         ] {
             assert_eq!(
-                map_key_down(&key(keymap::VK_SLASH, mods), false, InputMode::Idle, 0),
+                map_key_down(&key(keymap::VK_SLASH, mods), false, InputMode::Idle, false, 0),
                 MappedKey::Engine(KeyAction::Char { ch: '?' }),
                 "expected '?' for VK_SLASH with mods={mods:#x}"
             );
@@ -444,11 +497,11 @@ mod tests {
         for ctrl_mods in [MOD_LCTRL, MOD_RCTRL] {
             assert_eq!(passthrough_char_for(&key(keymap::VK_SLASH, ctrl_mods)), None);
             assert_eq!(
-                map_key_down(&key(keymap::VK_A, ctrl_mods), false, InputMode::Idle, 0),
+                map_key_down(&key(keymap::VK_A, ctrl_mods), false, InputMode::Idle, false, 0),
                 MappedKey::PassThrough
             );
             assert_eq!(
-                map_key_down(&key(keymap::VK_A, ctrl_mods), true, InputMode::DualTrack, 0),
+                map_key_down(&key(keymap::VK_A, ctrl_mods), true, InputMode::DualTrack, false, 0),
                 MappedKey::CommitAndPassThrough
             );
         }

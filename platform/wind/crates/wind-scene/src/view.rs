@@ -11,8 +11,9 @@ use crate::text::{ColorRun, TextBackend, TextStyle};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint, PathBuilder,
-    Pattern, PixmapMut, PixmapPaint, Point, RadialGradient, SpreadMode, Transform,
+    Color, FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Mask, Paint,
+    PathBuilder, Pattern, PixmapMut, PixmapPaint, Point, RadialGradient, SpreadMode, Stroke,
+    StrokeDash, Transform,
 };
 use wind_theme::schema::Dim;
 
@@ -617,6 +618,10 @@ pub struct View {
     pub corner_radius: f32,
     /// 边框 (颜色, 宽度)
     pub border: Option<([u8; 4], f32)>,
+    /// 为 true 且 `border` 存在时以虚线描边（用于 `PreeditSegFocus::SoftSuspect` 浅虚框）。
+    pub dashed_border: bool,
+    /// 底缘点状下划线 (颜色, 线宽)（用于方案 A 稳态区不确定性预警）。
+    pub dotted_underline: Option<([u8; 4], f32)>,
     pub text: Option<String>,
     pub text_color: [u8; 4],
     /// 分段颜色：按字节区间覆盖 `text_color`。空 = 整段 `text_color`（默认路径）。
@@ -707,6 +712,8 @@ impl Default for View {
             caret_w: 1.0,
             corner_radius: 0.0,
             border: None,
+            dashed_border: false,
+            dotted_underline: None,
             text: None,
             text_color: [0, 0, 0, 255],
             color_runs: Vec::new(),
@@ -816,6 +823,16 @@ impl View {
     }
     pub fn border(mut self, c: [u8; 4], w: f32) -> Self {
         self.border = Some((c, w));
+        self
+    }
+    /// 边框改用虚线描边（需配合 [`Self::border`]）。
+    pub fn dashed_border(mut self, dashed: bool) -> Self {
+        self.dashed_border = dashed;
+        self
+    }
+    /// 底缘点状下划线（用于稳态区低置信度预警）。
+    pub fn dotted_underline(mut self, c: [u8; 4], w: f32) -> Self {
+        self.dotted_underline = Some((c, w));
         self
     }
     /// 设置分段颜色（字节区间，见 [`View::color_runs`]）。
@@ -1182,6 +1199,8 @@ impl View {
         f!("bg", bg);
         f!("radius", corner_radius);
         f!("border", border);
+        f!("dashed_border", dashed_border);
+        f!("dotted_underline", dotted_underline);
         f!("text", text);
         f!("color", text_color);
         f!("runs", color_runs);
@@ -1386,18 +1405,37 @@ impl View {
         }
         // 边框压在背景图与 z<0 层之上（与主题编辑器预览同序），否则会被整窗背景图盖掉。
         if let Some((bc, bw)) = self.border.filter(|_| !round_clip) {
-            fill_ring(
-                buf,
-                buf_w,
-                buf_h,
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                bc,
-                self.corner_radius,
-                bw,
-            );
+            if self.dashed_border {
+                stroke_dashed_rounded(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    bc,
+                    self.corner_radius,
+                    bw,
+                );
+            } else {
+                fill_ring(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    bc,
+                    self.corner_radius,
+                    bw,
+                );
+            }
+        }
+        // 底缘点状下划线（方案 A 稳态区不确定性预警）。
+        if let Some((uc, uw)) = self.dotted_underline {
+            paint_dotted_underline(buf, buf_w, buf_h, r.x, r.y + r.h, r.w, uc, uw);
         }
         // 文本
         if let Some(t) = &self.text {
@@ -1492,18 +1530,33 @@ impl View {
         }
         // 推迟的边框：压在子节点与圆角裁剪之上。
         if round_clip && let Some((bc, bw)) = self.border {
-            fill_ring(
-                buf,
-                buf_w,
-                buf_h,
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                bc,
-                self.corner_radius,
-                bw,
-            );
+            if self.dashed_border {
+                stroke_dashed_rounded(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    bc,
+                    self.corner_radius,
+                    bw,
+                );
+            } else {
+                fill_ring(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    bc,
+                    self.corner_radius,
+                    bw,
+                );
+            }
         }
     }
 }
@@ -2618,6 +2671,81 @@ pub fn fill_ring(
         Transform::identity(),
         None,
     );
+}
+
+/// 虚线圆角矩形描边（用于 `PreeditSegFocus::SoftSuspect` 浅虚框）。
+/// color 为 [R,G,B,A]，缓冲预乘 BGRA（同 fill_ring 换 R/B）。
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_dashed_rounded(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+    radius: f32,
+    bw: f32,
+) {
+    if color[3] == 0 || bw <= 0.0 || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let (x, y, w, h) = snap_to_pixels(x, y, w, h);
+    let half = bw * 0.5;
+    let iw = w - bw;
+    let ih = h - bw;
+    if iw <= 0.0 || ih <= 0.0 {
+        return;
+    }
+    let Some(path) = round_rect_path(
+        x + half,
+        y + half,
+        iw,
+        ih,
+        (radius.round() - half).max(0.0),
+    ) else {
+        return;
+    };
+    let Some(mut pm) = PixmapMut::from_bytes(buf, buf_w, buf_h) else {
+        return;
+    };
+    let paint = aa_paint(color);
+    let dash_on = (bw * 2.8).max(3.0);
+    let dash_off = (bw * 1.8).max(2.0);
+    let stroke = Stroke {
+        width: bw,
+        line_cap: LineCap::Round,
+        dash: StrokeDash::new(vec![dash_on, dash_off], 0.0),
+        ..Stroke::default()
+    };
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+/// 节点底缘点状下划线（用于方案 A 稳态区低置信度预警）。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_dotted_underline(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    x: f32,
+    bottom_y: f32,
+    w: f32,
+    color: [u8; 4],
+    thickness: f32,
+) {
+    if color[3] == 0 || thickness <= 0.0 || w <= 0.0 || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let r = (thickness * 0.55).max(0.75);
+    let step = (thickness * 2.6).max(3.5);
+    let cy = bottom_y - r;
+    let mut cx = x + r;
+    let end = x + w - r;
+    while cx <= end + 0.25 {
+        fill_circle(buf, buf_w, buf_h, cx, cy, r, color);
+        cx += step;
+    }
 }
 
 // ———————————————— 测试 ————————————————

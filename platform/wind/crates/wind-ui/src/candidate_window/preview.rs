@@ -185,6 +185,7 @@ impl CandidateWindow {
             candidates: &req.candidates,
             preedit: &req.preedit,
             preedit_caret: req.preedit.len(),
+            preedit_view: None,
             mode_label: "",
             selected: 0,
             hover: -1,
@@ -346,6 +347,7 @@ mod tests {
             comment: comment.to_string().into(),
             comment_above: Default::default(),
             no_index: false,
+            diff_ranges: Vec::new(),
         }
     }
 

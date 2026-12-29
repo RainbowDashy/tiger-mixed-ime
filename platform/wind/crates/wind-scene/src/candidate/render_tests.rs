@@ -6,13 +6,7 @@ use wind_ui_types::CandidateItem;
 fn cand(text: &str) -> CandidateItem {
     CandidateItem {
         text: text.to_string(),
-        text_styled: Default::default(),
-        code: String::new(),
-        label: String::new(),
-        tooltip: Default::default(),
-        comment: Default::default(),
-        comment_above: Default::default(),
-        no_index: false,
+        ..Default::default()
     }
 }
 
@@ -28,6 +22,7 @@ fn renders_default_theme_frame_with_mock_text() {
         candidates: &cands,
         preedit: "nihao",
         preedit_caret: 5,
+        preedit_view: None,
         mode_label: "",
         selected: 0,
         hover: -1,
@@ -82,6 +77,7 @@ fn frame_lists_node_rects_in_buffer_coords() {
         candidates: &cands,
         preedit: "nihao",
         preedit_caret: 5,
+        preedit_view: None,
         mode_label: "",
         selected: 0,
         hover: -1,
@@ -215,6 +211,7 @@ fn render_scene(theme: &wind_theme::Resolved) -> (CandidateFrame, CandidateScene
         candidates: &cands,
         preedit: "nihao",
         preedit_caret: 5,
+        preedit_view: None,
         mode_label: "",
         selected: 0,
         hover: -1,
@@ -283,6 +280,7 @@ fn within_rejects_oversized_frames() {
         candidates: &cands,
         preedit: "nihao",
         preedit_caret: 5,
+        preedit_view: None,
         mode_label: "",
         selected: 0,
         hover: -1,
@@ -436,6 +434,7 @@ fn page_number_pair_counts_screens_in_grid() {
         candidates: &cands,
         preedit: "",
         preedit_caret: 0,
+        preedit_view: None,
         mode_label: "",
         selected: 0,
         hover: -1,
@@ -472,4 +471,338 @@ fn page_number_pair_counts_screens_in_grid() {
         "末屏不足一屏也算一屏"
     );
     assert_eq!(mk(1, 3, Some(4)).page_number_pair(), (1, 1));
+}
+
+fn collect_views<'a>(v: &'a crate::view::View, out: &mut Vec<&'a crate::view::View>) {
+    out.push(v);
+    for ch in &v.children {
+        collect_views(ch, out);
+    }
+}
+
+fn wcag_contrast(fg: [u8; 4], bg: [u8; 4]) -> f32 {
+    let chan = |c: u8| {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let l1 = 0.2126 * chan(fg[0]) + 0.7152 * chan(fg[1]) + 0.0722 * chan(fg[2]);
+    let l2 = 0.2126 * chan(bg[0]) + 0.7152 * chan(bg[1]) + 0.0722 * chan(bg[2]);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn diff_highlighting_colors_only_diff_scalars_and_handles_cjk_ext_b_and_upright() {
+    use wind_ui_types::DiffCharRange;
+
+    let theme = wind_theme::Resolved::default();
+    let text = MockText::new("", 16.0).unwrap();
+    let opts = CandidateSceneOptions::default();
+
+    let mut c1 = cand("开发账号");
+    c1.diff_ranges = vec![DiffCharRange {
+        char_start: 1,
+        char_end: 2,
+    }];
+    let mut c2 = cand("开设账号");
+    c2.diff_ranges = vec![DiffCharRange {
+        char_start: 1,
+        char_end: 2,
+    }];
+    // 4-byte UTF-8 CJK Extension B scalar `𠀀` (U+20000) at char index 1.
+    let mut c3 = cand("开𠀀账号");
+    c3.diff_ranges = vec![
+        DiffCharRange {
+            char_start: 1,
+            char_end: 2,
+        },
+        DiffCharRange {
+            char_start: 2,
+            char_end: 3,
+        },
+    ];
+    let c4 = cand("开发账号");
+    let cands = [c1, c2, c3, c4];
+
+    let inp = CandidateSceneInput {
+        candidates: &cands,
+        preedit: "kafa",
+        preedit_caret: 4,
+        preedit_view: None,
+        mode_label: "",
+        selected: 0,
+        hover: -1,
+        page: 1,
+        total_pages: 1,
+        grid: None,
+        vertical: false,
+        rotated: false,
+        upright: false,
+        preedit_embedded: false,
+        above: false,
+        theme: &theme,
+        base_font_logical: 16.0,
+        scale: 1.0,
+        screen_extent_px: Some((1920, 1080)),
+        text_renderer: &text,
+        opts: &opts,
+    };
+
+    let mut scene = CandidateScene::default();
+    let root = scene.build_tree(&inp);
+    let mut nodes = Vec::new();
+    collect_views(&root, &mut nodes);
+
+    // Selected candidate #1 with diff range gets WCAG >= 3.0 diff highlight against selected bg.
+    let leaf1 = nodes
+        .iter()
+        .find(|v| v.text.as_deref() == Some("开发账号") && !v.color_runs.is_empty())
+        .expect("selected candidate with diff_ranges must carry color_runs");
+    assert_eq!(leaf1.color_runs.len(), 1);
+    assert_eq!(
+        &"开发账号"[leaf1.color_runs[0].start as usize..leaf1.color_runs[0].end as usize],
+        "发"
+    );
+    let sel_bg = theme
+        .views
+        .item
+        .selected
+        .as_deref()
+        .and_then(|s| s.bg_color)
+        .unwrap_or(wind_theme::fallback::SELECTED_BG);
+    assert!(
+        wcag_contrast(leaf1.color_runs[0].rgba, sel_bg) >= 3.0,
+        "selected diff color {:?} must maintain >= 3.0 contrast on {:?}",
+        leaf1.color_runs[0].rgba,
+        sel_bg
+    );
+
+    // Unselected candidate #2 highlights only "设" (bytes 3..6) with >= 3.0 contrast on window bg.
+    let leaf2 = nodes
+        .iter()
+        .find(|v| v.text.as_deref() == Some("开设账号"))
+        .expect("expected candidate #2 leaf");
+    assert_eq!(leaf2.color_runs.len(), 1);
+    assert_eq!(
+        &"开设账号"[leaf2.color_runs[0].start as usize..leaf2.color_runs[0].end as usize],
+        "设"
+    );
+    let win_bg = theme
+        .views
+        .window
+        .bg_color
+        .unwrap_or(wind_theme::fallback::WINDOW_BG);
+    assert!(
+        wcag_contrast(leaf2.color_runs[0].rgba, win_bg) >= 3.0,
+        "normal diff color {:?} must maintain >= 3.0 contrast on {:?}",
+        leaf2.color_runs[0].rgba,
+        win_bg
+    );
+
+    // 4-byte UTF-8 CJK Ext B scalar `𠀀` (bytes 3..7) + adjacent `账` (bytes 7..10) stay on UTF-8 boundaries.
+    let leaf3 = nodes
+        .iter()
+        .find(|v| v.text.as_deref() == Some("开𠀀账号"))
+        .expect("expected CJK Ext B candidate leaf");
+    assert!(!leaf3.color_runs.is_empty());
+    let mut covered = String::new();
+    for run in &leaf3.color_runs {
+        let (s, e) = (run.start as usize, run.end as usize);
+        assert!("开𠀀账号".is_char_boundary(s));
+        assert!("开𠀀账号".is_char_boundary(e));
+        covered.push_str(&"开𠀀账号"[s..e]);
+    }
+    assert_eq!(covered, "𠀀账");
+
+    // Candidate #4 without diff_ranges stays on the zero-overhead plain text path.
+    let plain4 = nodes
+        .iter()
+        .find(|v| v.text.as_deref() == Some("开发账号") && v.color_runs.is_empty())
+        .expect("candidate without diff_ranges must keep empty color_runs");
+    assert!(plain4.color_runs.is_empty());
+
+    // Upright mode renders diff-highlighted candidates cleanly without panicking.
+    let clock = AnimClock {
+        t: std::time::Duration::ZERO,
+        showing: true,
+        allowed: false,
+    };
+    let upright_frame = render_candidate(
+        &mut scene,
+        &CandidateSceneInput {
+            rotated: true,
+            upright: true,
+            ..inp
+        },
+        clock,
+        false,
+    );
+    assert!(upright_frame.width >= 40 && upright_frame.height >= 24);
+}
+
+#[test]
+fn structured_preedit_view_renders_suspect_focus_capsule_warning_and_elision() {
+    use wind_ui_types::{PreeditSegFocus, PreeditSegView, PreeditView};
+
+    let theme = wind_theme::Resolved::default();
+    let text = MockText::new("", 16.0).unwrap();
+    let opts = CandidateSceneOptions::default();
+    let cands = [cand("开设账号")];
+
+    let pv = PreeditView {
+        segments: vec![
+            PreeditSegView {
+                display: "开".into(),
+                suspect_level: 1,
+                focus_kind: PreeditSegFocus::None,
+            },
+            PreeditSegView {
+                display: "发".into(),
+                suspect_level: 2,
+                focus_kind: PreeditSegFocus::SoftSuspect,
+            },
+            PreeditSegView {
+                display: "账".into(),
+                suspect_level: 0,
+                focus_kind: PreeditSegFocus::LockedSolid,
+            },
+            PreeditSegView {
+                display: "号".into(),
+                suspect_level: 0,
+                focus_kind: PreeditSegFocus::AmendPreview,
+            },
+            PreeditSegView {
+                display: "吗".into(),
+                suspect_level: 0,
+                focus_kind: PreeditSegFocus::Pinned,
+            },
+        ],
+        capsule: Some("+补码 s_".into()),
+        status_hint: Some("选字钉死 · Space 上屏".into()),
+        warning: Some("该码未命中".into()),
+        force_show_in_window: true,
+    };
+
+    let inp = CandidateSceneInput {
+        candidates: &cands,
+        preedit: "ka fa zh ho ma",
+        preedit_caret: 14,
+        preedit_view: Some(&pv),
+        mode_label: "",
+        selected: 0,
+        hover: -1,
+        page: 1,
+        total_pages: 1,
+        grid: None,
+        vertical: false,
+        rotated: false,
+        upright: false,
+        preedit_embedded: false,
+        above: false,
+        theme: &theme,
+        base_font_logical: 16.0,
+        scale: 1.0,
+        screen_extent_px: Some((1920, 1080)),
+        text_renderer: &text,
+        opts: &opts,
+    };
+
+    let mut scene = CandidateScene::default();
+    let root = scene.build_tree(&inp);
+    let mut nodes = Vec::new();
+    collect_views(&root, &mut nodes);
+
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("开") && v.dotted_underline.is_some()),
+        "suspect segment must carry dotted_underline"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("发") && v.dashed_border && v.border.is_some()),
+        "SoftSuspect segment must render dashed border"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("账") && !v.dashed_border && v.border.is_some()),
+        "LockedSolid segment must render solid border"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("号") && v.bg.is_some()),
+        "AmendPreview segment must render accent background"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("吗") && (v.bg.is_some() || v.border.is_some())),
+        "Pinned segment must render pin badge decoration"
+    );
+    assert!(nodes.iter().any(|v| v.text.as_deref() == Some("+补码 s_")));
+    assert!(nodes.iter().any(|v| v.text.as_deref() == Some("该码未命中")));
+    assert!(
+        nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("选字钉死 · Space 上屏"))
+    );
+
+    let clock = AnimClock {
+        t: std::time::Duration::ZERO,
+        showing: true,
+        allowed: false,
+    };
+    let frame = render_candidate(&mut scene, &inp, clock, false);
+    assert!(frame.width >= 40 && frame.height >= 24);
+    assert!(frame.bgra.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+
+    // Long sentence overflow elision keeps the focused segment visible and inserts `…`.
+    let long_pv = PreeditView {
+        segments: (0..24)
+            .map(|i| PreeditSegView {
+                display: format!("字{i}"),
+                suspect_level: 0,
+                focus_kind: if i == 18 {
+                    PreeditSegFocus::LockedSolid
+                } else {
+                    PreeditSegFocus::None
+                },
+            })
+            .collect(),
+        capsule: Some("锁格".into()),
+        status_hint: None,
+        warning: None,
+        force_show_in_window: true,
+    };
+    let narrow_inp = CandidateSceneInput {
+        preedit_view: Some(&long_pv),
+        screen_extent_px: Some((260, 1080)),
+        ..inp
+    };
+    let narrow_root = scene.build_tree(&narrow_inp);
+    let mut narrow_nodes = Vec::new();
+    collect_views(&narrow_root, &mut narrow_nodes);
+    assert!(
+        narrow_nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("字18")),
+        "elision must always preserve the focused segment"
+    );
+    assert!(
+        narrow_nodes.iter().any(|v| v.text.as_deref() == Some("…")),
+        "long preedit under narrow budget must elide outer segments with `…`"
+    );
+    assert!(
+        narrow_nodes
+            .iter()
+            .any(|v| v.text.as_deref() == Some("锁格")),
+        "capsule must stay visible even when outer segments elide"
+    );
 }

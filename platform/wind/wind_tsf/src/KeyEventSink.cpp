@@ -7,6 +7,7 @@
 #include "HoldReplayPolicy.h"
 #include "NumberKeyPolicy.h"
 #include "PairCommitPolicy.h"
+#include "SessionKeyPolicy.h"
 #include "SpaceKeyPolicy.h"
 #include "SmartPunctPrevChar.h"
 #include "TextService.h"
@@ -1415,12 +1416,26 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
             {
                 isInputKey = TRUE;
             }
-            // Backspace, Enter, Escape, CursorKey should only be intercepted when there's an active composition or input session
-            // Otherwise they should pass through to the application
+            // 与 OnTestKeyDown 严格对称：Tab / PageKey / SelectKey / CursorKey / Backspace / Enter / Escape
+            // 仅在有输入会话（含补码态）时吃下，避免 Chrome 类宿主出现 test(FALSE)+down(TRUE) 翻转。
             else if (keyType == HotkeyType::Backspace || keyType == HotkeyType::Enter ||
-                keyType == HotkeyType::Escape || keyType == HotkeyType::CursorKey)
+                keyType == HotkeyType::Escape || keyType == HotkeyType::CursorKey ||
+                keyType == HotkeyType::Tab || keyType == HotkeyType::PageKey ||
+                keyType == HotkeyType::SelectKey)
             {
-                isInputKey = hasInputSession;  // Only intercept if we have composition or input session
+                isInputKey = wind::sessionkey::ShouldEatSessionOnlyKey(hasInputSession != FALSE)
+                                 ? TRUE
+                                 : FALSE;
+            }
+            else if (keyType == HotkeyType::Space)
+            {
+                isInputKey = wind::sessionkey::ShouldEatSpaceKey(
+                                 hasInputSession != FALSE, isChineseMode != FALSE,
+                                 _pTextService->IsChinesePunct() != FALSE,
+                                 _pTextService->IsFullWidth() != FALSE,
+                                 _spaceCustomCols.load(std::memory_order_relaxed))
+                                 ? TRUE
+                                 : FALSE;
             }
             else
             {

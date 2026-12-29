@@ -339,6 +339,8 @@ pub struct CandidateWindow {
     preedit: String,
     /// 编码区插入符位置：`preedit` 内字节偏移（恒在字符边界）。== len 表示光标在末尾。
     preedit_caret: usize,
+    /// 结构化预编辑与补码装饰；`None` = 纯文本路径（与既有 golden 逐字节一致）。
+    preedit_view: Option<wind_ui_types::PreeditView>,
     /// 模式指示文本（拼/双/快/英/符 或全称）；空=不渲染。
     mode_label: String,
     selected: usize,
@@ -551,6 +553,7 @@ impl CandidateWindow {
             candidates: Vec::new(),
             preedit: String::new(),
             preedit_caret: 0,
+            preedit_view: None,
             mode_label: String::new(),
             selected: 0,
             hover: -1,
@@ -815,6 +818,7 @@ impl CandidateWindow {
             candidates: &self.candidates,
             preedit: &self.preedit,
             preedit_caret: self.preedit_caret,
+            preedit_view: self.preedit_view.as_ref(),
             mode_label: &self.mode_label,
             selected: self.selected,
             hover: self.hover,
@@ -1227,6 +1231,21 @@ impl CandidateWindow {
         self.total_pages = total_pages.max(1);
     }
 
+    /// 设置结构化预编辑与补码装饰（`None` = 纯文本路径）。
+    pub fn set_preedit_view(&mut self, view: Option<wind_ui_types::PreeditView>) {
+        self.preedit_view = view;
+    }
+
+    fn has_visible_content(&self) -> bool {
+        !self.candidates.is_empty()
+            || !self.preedit.is_empty()
+            || !self.mode_label.is_empty()
+            || self
+                .preedit_view
+                .as_ref()
+                .is_some_and(|pv| !pv.is_empty())
+    }
+
     /// 展开态版式（`None` = 收起）。
     pub fn set_grid(&mut self, grid: Option<wind_ui_types::CandidateGrid>) {
         // 刚展开：窗口原地往下长，新长出来的格子可能正好落在静止不动的鼠标底下，系统随之补发
@@ -1437,8 +1456,8 @@ impl CandidateWindow {
     /// 同 [`Self::show`]，DPI 缩放与动画时刻由调用方给（金样注入用）。
     #[cfg(not(windows))]
     fn show_at(&mut self, new_scale: f32, now: Instant) {
-        // mode_label 非空表示已进入临时模式：即使暂无候选/preedit 也要弹窗显示模式标记。
-        if self.candidates.is_empty() && self.preedit.is_empty() && self.mode_label.is_empty() {
+        // mode_label 非空或结构化预编辑非空：即使暂无候选也要弹窗显示。
+        if !self.has_visible_content() {
             self.hide();
             return;
         }
@@ -1549,7 +1568,7 @@ impl CandidateWindow {
     /// 返回 None 表示应隐藏候选窗（无候选 / 无 preedit / 无模式标记）。
     #[cfg(ext_presenter)]
     pub fn render_frame(&mut self) -> Option<RenderedFrame> {
-        if self.candidates.is_empty() && self.preedit.is_empty() && self.mode_label.is_empty() {
+        if !self.has_visible_content() {
             return None;
         }
 
@@ -1793,7 +1812,7 @@ impl CandidateWindow {
     /// 返回 None 表示应隐藏候选窗（无候选 / 无 preedit / 无模式标记）。
     #[cfg(windows)]
     pub fn render_frame(&mut self) -> Option<RenderedFrame> {
-        if self.candidates.is_empty() && self.preedit.is_empty() && self.mode_label.is_empty() {
+        if !self.has_visible_content() {
             return None;
         }
 
@@ -2586,6 +2605,7 @@ impl CandidateWindow {
             self.skin_event(wind_theme::skin::DecorEvent::Hide, None);
         }
         self.skin_input_prev = None;
+        self.preedit_view = None;
         self.visible = false;
         self.scene.anim_next = None;
         self.anim_due = false;
@@ -3381,6 +3401,7 @@ mod pixel_release_tests {
                 comment: Default::default(),
                 comment_above: Default::default(),
                 no_index: false,
+                diff_ranges: Vec::new(),
             })
             .collect();
         w.update("abc", 3, "", items, 0, -1, 1, 1);
@@ -3436,6 +3457,7 @@ mod grid_tests {
             comment: Default::default(),
             comment_above: Default::default(),
             no_index: false,
+            diff_ranges: Vec::new(),
         }
     }
 
@@ -3685,6 +3707,7 @@ mod min_size_tests {
             comment: comment.into(),
             comment_above: Default::default(),
             no_index: false,
+            diff_ranges: Vec::new(),
         }
     }
 
@@ -4327,6 +4350,7 @@ mod schema_font_tests {
             comment: Default::default(),
             comment_above: Default::default(),
             no_index: false,
+            diff_ranges: Vec::new(),
         }
     }
 
@@ -4758,6 +4782,7 @@ mod font_precedence_tests {
                 comment: "注".into(),
                 comment_above: Default::default(),
                 no_index: false,
+                diff_ranges: Vec::new(),
             })
             .collect();
         w.update("abc", 3, "中", items, 0, -1, 1, 2);

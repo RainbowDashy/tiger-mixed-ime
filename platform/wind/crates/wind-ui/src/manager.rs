@@ -34,8 +34,9 @@ fn blocked_by_exclusive_fullscreen(what: &str) -> bool {
 /// `wind_ui::manager::*` 原路径成立（协调器与本 crate 内部均经此引用）。
 /// 注意 DiagSections 三件套走上方 input_diag_hud 的链式转发，勿在此重复列出。
 pub use wind_ui_types::{
-    CandidateOp, GlobalHotkeyEntry, HOVER_PAGE_NEXT, HOVER_PAGE_PREV, MenuAnchor, MenuCmd,
-    MenuItemSpec, MenuKind, MenuPlacement, MenuPointerEvent, ToolbarAction, UiCommand, UiEvent,
+    CandidateOp, DiffCharRange, GlobalHotkeyEntry, HOVER_PAGE_NEXT, HOVER_PAGE_PREV, MenuAnchor,
+    MenuCmd, MenuItemSpec, MenuKind, MenuPlacement, MenuPointerEvent, PreeditSegFocus,
+    PreeditSegView, PreeditView, RefinedAckToken, ToolbarAction, UiCommand, UiEvent,
 };
 
 /// UI 管理器（在独立线程中运行）
@@ -417,6 +418,8 @@ impl UiManager {
                         preedit,
                         preedit_caret,
                         preedit_host_owned,
+                        preedit_view,
+                        refined_ack,
                         composing,
                         mode_label,
                         candidates,
@@ -450,14 +453,23 @@ impl UiManager {
                             page,
                             candidates.is_empty(),
                         );
-                        // 编码区归宿主画时，候选窗拿到数据也不显示——数据恒下发，
-                        // 显示与否由这个标志决定（数据/渲染解耦，见 UiCommand 注释）。
-                        let preedit = if preedit_host_owned {
+                        // 编码区归宿主画时常规态不重复画；但补码活跃/有告警/已钉死时
+                        // `force_show_in_window` 为真，强制在候选窗内呈现结构化预编辑条。
+                        let show_structured_preedit = preedit_view.as_ref().is_some_and(|pv| {
+                            !pv.is_empty() && (!preedit_host_owned || pv.force_show_in_window)
+                        });
+                        let effective_preedit_view = if show_structured_preedit {
+                            preedit_view
+                        } else {
+                            None
+                        };
+                        let preedit = if preedit_host_owned && !show_structured_preedit {
                             String::new()
                         } else {
                             preedit
                         };
                         candidate_window.set_grid(grid);
+                        candidate_window.set_preedit_view(effective_preedit_view);
                         candidate_window.update(
                             &preedit,
                             preedit_caret,
@@ -476,12 +488,20 @@ impl UiManager {
                         if let Some(hr) = &host_render
                             && try_host_render_candidates(hr, &mut candidate_window)
                         {
+                            if let Some(token) = refined_ack {
+                                let _ = event_tx.send(UiEvent::RefinedRendered(token));
+                            }
                             continue; // 跳过本地 show()，分流完成
                         }
                         if blocked_by_exclusive_fullscreen("candidate") {
                             candidate_window.hide();
                         } else {
                             candidate_window.show();
+                            if candidate_window.is_visible()
+                                && let Some(token) = refined_ack
+                            {
+                                let _ = event_tx.send(UiEvent::RefinedRendered(token));
+                            }
                         }
                     }
                     #[cfg(windows)]

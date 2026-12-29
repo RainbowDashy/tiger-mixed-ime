@@ -4,7 +4,7 @@
 
 use crate::text::ColorRun;
 use wind_theme::{Resolved, Rgba, RvNode, RvViews, TextState, span_color};
-use wind_ui_types::StyledText;
+use wind_ui_types::{DiffCharRange, StyledText};
 
 /// 按当前主题把 `text` 的片段解析成颜色区间，**丢掉颜色等于正文色的区间**。
 ///
@@ -140,6 +140,284 @@ fn state_bg_or(p: &Option<Box<RvNode>>, d: Rgba) -> Rgba {
     p.as_ref().and_then(|n| n.bg_color).unwrap_or(d)
 }
 
+/// WCAG 2.1 sRGB 相对亮度（0.0 = 黑，1.0 = 白）。
+pub fn rel_luma(c: Rgba) -> f32 {
+    fn chan(v: u8) -> f32 {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * chan(c[0]) + 0.7152 * chan(c[1]) + 0.0722 * chan(c[2])
+}
+
+fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let la = rel_luma(a);
+    let lb = rel_luma(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn rgb_max_diff(a: Rgba, b: Rgba) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+/// 候选栏第 0 层 Diff 高亮色：优先取主题强调色，按真实背景底色自动保底 WCAG ≥ 3.0 对比度
+/// 与正文区分度（覆盖浅色 / 深色主题以及 `Selected` 强调底色）。
+pub fn diff_highlight_color(
+    theme: &Resolved,
+    text_node: &RvNode,
+    state: TextState,
+    text_fallback: Rgba,
+    state_bg: Option<Rgba>,
+) -> Rgba {
+    let body = wind_theme::body_color(text_node, state, text_fallback);
+    let accent = theme
+        .views
+        .accent_bar
+        .bg_color
+        .unwrap_or_else(|| theme.color("accent", [0, 114, 214, 255]));
+    let distinct = |c: Rgba| rgb_max_diff(c, body) >= 36;
+
+    if let Some(bg) = state_bg {
+        if distinct(accent) && contrast_ratio(accent, bg) >= 3.0 {
+            return accent;
+        }
+        let palette: &[Rgba] = if rel_luma(bg) < 0.35 {
+            &[
+                [255, 208, 96, 255],
+                [120, 226, 255, 255],
+                [255, 168, 152, 255],
+            ]
+        } else {
+            &[
+                [196, 68, 12, 255],
+                [0, 98, 204, 255],
+                [168, 32, 118, 255],
+            ]
+        };
+        if let Some(&pick) = palette
+            .iter()
+            .find(|&&c| distinct(c) && contrast_ratio(c, bg) >= 3.0)
+        {
+            return pick;
+        }
+        return palette
+            .iter()
+            .copied()
+            .max_by(|&a, &b| contrast_ratio(a, bg).total_cmp(&contrast_ratio(b, bg)))
+            .unwrap_or(accent);
+    }
+
+    if distinct(accent) {
+        accent
+    } else {
+        [212, 92, 18, 255]
+    }
+}
+
+/// 将 `CandidateItem::diff_ranges`（Unicode 标量区间）安全映射到显示串 `display` 的 UTF-8
+/// 字节区间，生成 [`ColorRun`] 列表：
+/// - `diff_ranges` 为空时直接返回空（零分配、零回归）；
+/// - 跳过 `display` 中插入的 `pinyin_hint` 注释段；
+/// - 同步感知 `visible_whitespace` 对 `\r\n` → `↵` 的折叠；
+/// - `truncated == true` 时排除末尾截断省略号 `…`，绝不切分多字节 UTF-8 或 CJK Ext B–G。
+#[allow(clippy::too_many_arguments)]
+pub fn candidate_diff_runs(
+    theme: &Resolved,
+    text_node: &RvNode,
+    state: TextState,
+    text_fallback: Rgba,
+    state_bg: Option<Rgba>,
+    orig_text: &str,
+    display: &StyledText,
+    truncated: bool,
+    diff_ranges: &[DiffCharRange],
+) -> Vec<ColorRun> {
+    if diff_ranges.is_empty() || display.is_empty() {
+        return Vec::new();
+    }
+    let body = wind_theme::body_color(text_node, state, text_fallback);
+    let rgba = diff_highlight_color(theme, text_node, state, text_fallback, state_bg);
+    if rgba == body {
+        return Vec::new();
+    }
+
+    let hint_ranges: Vec<(usize, usize)> = display
+        .spans()
+        .iter()
+        .filter(|s| s.role == Some(wind_theme::PINYIN_HINT_ROLE))
+        .map(|s| (s.start as usize, s.end as usize))
+        .collect();
+    let limit_bytes = if truncated && display.as_str().ends_with('…') {
+        display.len() - '…'.len_utf8()
+    } else {
+        display.len()
+    };
+
+    let mut orig_chars = orig_text.chars().enumerate().peekable();
+    let mut runs: Vec<ColorRun> = Vec::new();
+    for (byte_start, dch) in display.as_str()[..limit_bytes].char_indices() {
+        if hint_ranges
+            .iter()
+            .any(|&(s, e)| byte_start >= s && byte_start < e)
+        {
+            continue;
+        }
+        let Some((orig_idx, och)) = orig_chars.next() else {
+            break;
+        };
+        let mut orig_end = orig_idx + 1;
+        if och == '\r'
+            && dch == '\u{21B5}'
+            && orig_chars.peek().is_some_and(|(_, next)| *next == '\n')
+        {
+            orig_chars.next();
+            orig_end = orig_idx + 2;
+        }
+        let hit = diff_ranges.iter().any(|r| {
+            r.char_start < r.char_end
+                && (orig_idx as u32) < r.char_end
+                && (orig_end as u32) > r.char_start
+        });
+        if hit {
+            let start = byte_start as u32;
+            let end = (byte_start + dch.len_utf8()) as u32;
+            if let Some(last) = runs.last_mut()
+                && last.end == start
+                && last.rgba == rgba
+            {
+                last.end = end;
+            } else {
+                runs.push(ColorRun { start, end, rgba });
+            }
+        }
+    }
+    runs
+}
+
+/// 合并两组不重叠的颜色区间（按起始字节排序）；任一为空时零额外排序开销。
+pub fn merge_color_runs(mut a: Vec<ColorRun>, mut b: Vec<ColorRun>) -> Vec<ColorRun> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    a.append(&mut b);
+    a.sort_by_key(|r| (r.start, r.end));
+    a
+}
+
 #[cfg(test)]
 #[path = "span_runs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod diff_runs_tests {
+    use super::*;
+    use wind_ui_types::SpanStyle;
+
+    #[test]
+    fn empty_diff_ranges_returns_empty() {
+        let theme = Resolved::default();
+        let st = StyledText::from("你好世界".to_string());
+        let runs = candidate_diff_runs(
+            &theme,
+            &theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some([255, 255, 255, 255]),
+            "你好世界",
+            &st,
+            false,
+            &[],
+        );
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn cjk_ext_b_four_byte_utf8_and_truncation_are_char_safe() {
+        let theme = Resolved::default();
+        let orig = "𠀀好世界";
+        let display = StyledText::from("𠀀好…".to_string());
+        let runs = candidate_diff_runs(
+            &theme,
+            &theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some([255, 255, 255, 255]),
+            orig,
+            &display,
+            true,
+            &[DiffCharRange {
+                char_start: 0,
+                char_end: 3,
+            }],
+        );
+        assert_eq!(runs.len(), 1);
+        // '𠀀' (4 bytes) + '好' (3 bytes) = 7 bytes; trailing '…' excluded.
+        assert_eq!((runs[0].start, runs[0].end), (0, 7));
+        assert_eq!(&display.as_str()[runs[0].start as usize..runs[0].end as usize], "𠀀好");
+    }
+
+    #[test]
+    fn skips_pinyin_hint_and_handles_crlf_collapse() {
+        let theme = Resolved::default();
+        let orig = "苹\r\n果";
+        let mut display = StyledText::new();
+        display.push("苹", &SpanStyle::default());
+        display.push(
+            "(ping)",
+            &SpanStyle {
+                role: Some(wind_theme::PINYIN_HINT_ROLE),
+                ..Default::default()
+            },
+        );
+        display.push("↵果", &SpanStyle::default());
+        let runs = candidate_diff_runs(
+            &theme,
+            &theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some([255, 255, 255, 255]),
+            orig,
+            &display,
+            false,
+            &[DiffCharRange {
+                char_start: 3,
+                char_end: 4,
+            }],
+        );
+        assert_eq!(runs.len(), 1);
+        assert_eq!(&display.as_str()[runs[0].start as usize..runs[0].end as usize], "果");
+    }
+
+    #[test]
+    fn diff_color_preserves_wcag_contrast_on_dark_and_selected_backdrops() {
+        let theme = Resolved::default();
+        let dark_bg = [24, 26, 32, 255];
+        let dark_c = diff_highlight_color(
+            &theme,
+            &theme.views.text,
+            TextState::Normal,
+            [235, 235, 240, 255],
+            Some(dark_bg),
+        );
+        assert!(contrast_ratio(dark_c, dark_bg) >= 3.0, "dark contrast: {dark_c:?}");
+
+        let accent_bg = [0, 114, 214, 255];
+        let sel_c = diff_highlight_color(
+            &theme,
+            &theme.views.text,
+            TextState::Selected,
+            [255, 255, 255, 255],
+            Some(accent_bg),
+        );
+        assert!(contrast_ratio(sel_c, accent_bg) >= 3.0, "selected contrast: {sel_c:?}");
+    }
+}
