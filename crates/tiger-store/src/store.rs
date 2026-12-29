@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use tiger_types::{
     CustomPhraseEntry, InputScheme, LookupNotebookEntry, UpsertPhraseRequest,
-    UserSyncForgetTombstone, UserSyncSchemeFloor,
+    UserSyncForgetTombstone, UserSyncImportReport, UserSyncSchemeFloor, UserSyncSnapshot,
 };
 
 use crate::{
@@ -46,6 +46,12 @@ pub(crate) struct UpsertCandidateOverrideOutcome {
     pub(crate) applied: bool,
     pub(crate) persisted_cache: Box<HotCache>,
     pub(crate) effective_updated_at: u64,
+    pub(crate) persisted_commit_tick: u64,
+}
+
+pub(crate) struct SyncSnapshotImportOutcome {
+    pub(crate) persisted_cache: Box<HotCache>,
+    pub(crate) report: UserSyncImportReport,
     pub(crate) persisted_commit_tick: u64,
 }
 
@@ -96,15 +102,11 @@ pub(crate) enum WriteCmd {
         causal_gen: u64,
         reply: SyncSender<Result<UpsertCandidateOverrideOutcome, String>>,
     },
-    SyncSnapshotPersist {
-        cleared_before_epoch: u64,
-        reset_floor: u64,
-        hlc_ts: u64,
-        causal_gen: u64,
-        scheme_floors: Vec<UserSyncSchemeFloor>,
-        forget_tombstones: Vec<UserSyncForgetTombstone>,
-        mutations: SqliteBatchMutations,
-        reply: SyncSender<Result<(), String>>,
+    SyncSnapshotImport {
+        snapshot: Box<UserSyncSnapshot>,
+        min_tick: u64,
+        half_life_ticks: u64,
+        reply: SyncSender<Result<SyncSnapshotImportOutcome, String>>,
     },
     Flush { ack: SyncSender<Result<(), String>> },
     Shutdown,
@@ -981,42 +983,75 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                     }
                     let _ = reply.send(res);
                 }
-                WriteCmd::SyncSnapshotPersist { cleared_before_epoch, reset_floor, hlc_ts, causal_gen, scheme_floors, forget_tombstones, mutations, reply } => {
-                    let res = (|| -> Result<(), String> {
+                WriteCmd::SyncSnapshotImport { snapshot, min_tick, half_life_ticks, reply } => {
+                    let res = (|| -> Result<SyncSnapshotImportOutcome, String> {
                         let tx = conn
                             .transaction_with_behavior(TransactionBehavior::Immediate)
                             .map_err(|e| format!("sync import tx: {e}"))?;
+                        let db_tick = read_meta_u64(&tx, "commit_tick")?.unwrap_or(0).min(MAX_PERSISTENT_U64);
+                        let effective_tick = min_tick.max(db_tick).min(MAX_PERSISTENT_U64);
+                        // R9-#1/#2/#3: Load the authoritative persisted HotCache inside the
+                        // serialized IMMEDIATE transaction BEFORE planning the sync merge so
+                        // incoming Hide/Unhide/Pin snapshots evaluate CRDT LWW and hidden-row
+                        // purges against the true DB state instead of a stale local cache.
+                        let (mut auth_cache, _) = load_cache_from_conn(&tx, 6)?;
+                        let plan = auth_cache.plan_import_sync_snapshot(&snapshot, effective_tick, half_life_ticks);
                         tx.execute(
                             "INSERT INTO store_meta (key, value) VALUES ('cleared_before_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            params![cleared_before_epoch.min(crate::MAX_PERSISTENT_U64).to_string()],
+                            params![plan.effective_cleared.min(crate::MAX_PERSISTENT_U64).to_string()],
                         )
                         .map_err(|e| format!("sync import tombstone: {e}"))?;
                         tx.execute(
                             "INSERT INTO store_meta (key, value) VALUES ('reset_floor', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            params![reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
+                            params![plan.effective_reset_floor.min(crate::MAX_PERSISTENT_U64).to_string()],
                         )
                         .map_err(|e| format!("sync import reset_floor: {e}"))?;
-                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                        upsert_meta_hlc_pair(&tx, plan.effective_hlc_ts, plan.effective_causal_gen)
                             .map_err(|e| format!("sync import hlc: {e}"))?;
+                        if effective_tick > db_tick {
+                            tx.execute(
+                                "INSERT INTO store_meta (key, value) VALUES ('commit_tick', ?1)
+                                 ON CONFLICT(key) DO UPDATE SET
+                                     value = CASE WHEN CAST(excluded.value AS INTEGER) > CAST(store_meta.value AS INTEGER)
+                                                  THEN excluded.value ELSE store_meta.value END",
+                                params![effective_tick.to_string()],
+                            )
+                            .map_err(|e| format!("sync import commit_tick: {e}"))?;
+                        }
                         tx.execute_batch("DELETE FROM sync_scheme_floors; DELETE FROM sync_forget_tombstones;")
                             .map_err(|e| format!("sync import clear tombstones: {e}"))?;
-                        for sf in &scheme_floors {
+                        for sf in &plan.merged_scheme_floors {
                             tx.execute(
                                 "INSERT INTO sync_scheme_floors (scheme, cleared_before_epoch, reset_floor) VALUES (?1, ?2, ?3)",
                                 params![sf.scheme.as_str(), sf.cleared_before_epoch as i64, sf.reset_floor as i64],
                             )
                             .map_err(|e| format!("sync import scheme_floor: {e}"))?;
                         }
-                        for ft in &forget_tombstones {
+                        for ft in &plan.merged_forget_tombstones {
                             tx.execute(
                                 "INSERT INTO sync_forget_tombstones (query, scheme, forgotten_at_secs, reset_floor) VALUES (?1, ?2, ?3, ?4)",
                                 params![&ft.query, scheme_opt_to_db(ft.scheme), ft.forgotten_at_secs as i64, ft.reset_floor as i64],
                             )
                             .map_err(|e| format!("sync import forget_tombstone: {e}"))?;
                         }
-                        apply_batch_mutations_tx(&tx, &mutations).map_err(|e| format!("sync import mutations: {e}"))?;
-                        tx.commit().map_err(|e| format!("sync import commit: {e}"))
+                        apply_batch_mutations_tx(&tx, &plan.mutations).map_err(|e| format!("sync import mutations: {e}"))?;
+                        let mut report = auth_cache.apply_import_sync_plan(plan);
+                        purge_hidden_learning_rows_with_overrides_tx(&tx, &auth_cache.candidate_overrides)?;
+                        let _ = auth_cache.purge_all_active_hidden_learning_rows();
+                        auth_cache.rebuild_reject_tail_index();
+                        auth_cache.rebuild_rescue_indexes();
+                        report.total_habits = auth_cache.total_habit_count();
+                        tx.commit().map_err(|e| format!("sync import commit: {e}"))?;
+                        Ok(SyncSnapshotImportOutcome {
+                            persisted_cache: Box::new(auth_cache),
+                            report,
+                            persisted_commit_tick: effective_tick,
+                        })
                     })();
+                    if let Ok(ref out) = res {
+                        persisted_tick = persisted_tick.max(out.persisted_commit_tick);
+                        target_tick = target_tick.max(persisted_tick);
+                    }
                     let _ = reply.send(res);
                 }
                 _ => {}

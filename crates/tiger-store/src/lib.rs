@@ -5161,23 +5161,30 @@ impl UserStore {
     pub fn import_sync_snapshot_with_half_life_ticks(&self, snapshot: &UserSyncSnapshot, half_life_ticks: u64) -> Result<UserSyncImportReport, String> {
         validate_sync_snapshot(snapshot)?;
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(sq) = &self.sqlite { sq.flush_locked()?; }
         let tick = self.commit_tick();
-        let plan = self.cache.read().unwrap_or_else(|p| p.into_inner()).plan_import_sync_snapshot(snapshot, tick, half_life_ticks);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
-            sq.call_sync(|reply| store::WriteCmd::SyncSnapshotPersist {
-                cleared_before_epoch: plan.effective_cleared,
-                reset_floor: plan.effective_reset_floor,
-                hlc_ts: plan.effective_hlc_ts,
-                causal_gen: plan.effective_causal_gen,
-                scheme_floors: plan.merged_scheme_floors.clone(),
-                forget_tombstones: plan.merged_forget_tombstones.clone(),
-                mutations: plan.mutations.clone(),
+            sq.flush_locked()?;
+            let out = sq.call_sync(|reply| store::WriteCmd::SyncSnapshotImport {
+                snapshot: Box::new(snapshot.clone()),
+                min_tick: tick,
+                half_life_ticks,
                 reply,
             })?;
+            let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
+            let overrides_changed = out.report.candidate_overrides_merged > 0
+                || cache.candidate_overrides != out.persisted_cache.candidate_overrides;
+            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
+            *cache = *out.persisted_cache;
+            self.sync_cache_flags(&cache);
+            drop(cache);
+            if overrides_changed {
+                self.override_revision.fetch_add(1, Ordering::AcqRel);
+            }
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            return Ok(out.report);
         }
+        let plan = self.cache.read().unwrap_or_else(|p| p.into_inner()).plan_import_sync_snapshot(snapshot, tick, half_life_ticks);
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         let report = cache.apply_import_sync_plan(plan);
         self.sync_cache_flags(&cache);
@@ -8787,6 +8794,146 @@ mod tests {
             assert!(
                 reopened.commit_tick() > DRAFT_TTL_TICKS,
                 "R8-#2: SQLite commit_tick must stay monotonic and never decrease"
+            );
+        }
+
+        // R9-#1: Sync Hide followed by sync Unhide on a stale-cache store must purge A's
+        // persisted entity in SQLite rather than letting it resurrect on reopen.
+        let db_r9_1 = TempDb::new("p1_3_r9_sync_hide_unhide_purges_persisted");
+        {
+            let init = UserStore::open(db_r9_1.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r9_1.path()).unwrap();
+            let store_b = UserStore::open(db_r9_1.path()).unwrap();
+            let peer = UserStore::open_in_memory().unwrap();
+
+            // A records and flushes `mohu_zrm:dama -> 代码`.
+            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
+            store_a.flush_checked().unwrap();
+
+            // Peer hides `mohu_zrm:dama -> 代码`, exports snap_hide, then unhides and exports snap_unhide.
+            peer.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
+            let snap_hide = peer.export_sync_snapshot();
+            assert!(peer.unhide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap());
+            let snap_unhide = peer.export_sync_snapshot();
+
+            // Stale-cache Store B imports Hide then Unhide.
+            store_b.import_sync_snapshot(&snap_hide).unwrap();
+            store_b.import_sync_snapshot(&snap_unhide).unwrap();
+            assert!(
+                store_b
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R9-#1: B's HotCache must have purged persisted entity on sync Hide"
+            );
+        }
+        {
+            let reopened = UserStore::open(db_r9_1.path()).unwrap();
+            assert!(
+                reopened
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R9-#1: persisted entity must NOT resurrect after sync Hide + sync Unhide"
+            );
+        }
+
+        // R9-#2: A losing older sync Hide must NOT delete learning protected by a newer persisted Pin.
+        let db_r9_2 = TempDb::new("p1_3_r9_losing_sync_hide_preserves_newer_pin_learning");
+        {
+            let init = UserStore::open(db_r9_2.path()).unwrap();
+            let _ = init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r9_2.path()).unwrap();
+            let store_b = UserStore::open(db_r9_2.path()).unwrap();
+
+            // A hides it, exports snapshot H, then pins it (newer HLC) and relearns it.
+            store_a.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
+            let snap_h = store_a.export_sync_snapshot();
+            store_a.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
+            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
+            store_a.flush_checked().unwrap();
+
+            // Stale-cache Store B imports losing Hide snapshot H.
+            store_b.import_sync_snapshot(&snap_h).unwrap();
+            assert_eq!(
+                store_b.list_candidate_overrides(Some(InputScheme::MohuZrm)).len(),
+                1,
+                "R9-#2: B must reconcile A's newer Pin"
+            );
+            assert_eq!(
+                store_b.list_candidate_overrides(Some(InputScheme::MohuZrm))[0].kind,
+                CandidateOverrideKind::Pin
+            );
+            assert!(
+                !store_b
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R9-#2: losing Hide must NOT delete relearned entity in B's HotCache"
+            );
+        }
+        {
+            let reopened = UserStore::open(db_r9_2.path()).unwrap();
+            let ovs = reopened.list_candidate_overrides(Some(InputScheme::MohuZrm));
+            assert_eq!(ovs.len(), 1);
+            assert_eq!(ovs[0].kind, CandidateOverrideKind::Pin);
+            assert!(
+                !reopened
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R9-#2: reopening must retain BOTH the newer Pin AND the relearned entity"
+            );
+        }
+
+        // R9-#3: Rejected older sync Pin + hidden entity must NOT enter B's HotCache or exports.
+        let db_r9_3 = TempDb::new("p1_3_r9_rejected_sync_pin_never_enters_hotcache");
+        {
+            let init = UserStore::open(db_r9_3.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r9_3.path()).unwrap();
+            let store_b = UserStore::open(db_r9_3.path()).unwrap();
+
+            // A pins and learns entity, exports snapshot P, then hides it (newer HLC).
+            store_a.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
+            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
+            store_a.flush_checked().unwrap();
+            let snap_p = store_a.export_sync_snapshot();
+            store_a.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
+            store_a.flush_checked().unwrap();
+
+            // Stale-cache Store B imports stale snapshot P.
+            let ov_rev_before = store_b.override_revision();
+            store_b.import_sync_snapshot(&snap_p).unwrap();
+            assert!(
+                store_b.override_revision() > ov_rev_before,
+                "R9-#3: override_revision must bump when reconciling A's persisted Hide"
+            );
+            let b_ovs = store_b.list_candidate_overrides(Some(InputScheme::MohuZrm));
+            assert_eq!(b_ovs.len(), 1);
+            assert_eq!(
+                b_ovs[0].kind,
+                CandidateOverrideKind::Hide,
+                "R9-#3: B must reflect A's persisted newer Hide instead of obsolete Pin"
+            );
+            assert!(
+                store_b
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R9-#3: rejected hidden entity must NOT enter B's HotCache"
+            );
+            let exp_b = store_b.export_sync_snapshot();
+            assert!(
+                exp_b.personal_entities.iter().all(|e| !(e.raw_code == "mohu_zrm:dama" && e.surface == "代码")),
+                "R9-#3: rejected hidden entity must NOT appear in B's sync export"
+            );
+            assert!(
+                exp_b.candidate_overrides.iter().any(|o| o.scheme_code == "mohu_zrm:dama" && o.surface == "代码" && o.op_kind == CANDIDATE_OVERRIDE_OP_HIDE),
+                "R9-#3: B's sync export must carry A's persisted newer Hide"
             );
         }
 
