@@ -850,6 +850,7 @@ struct RefreshedRoutingMeta {
 struct DisplayedCandidateState {
     candidates: Vec<CandidateView>,
     override_rev: u64,
+    context_stale: bool,
     pending_refined: Option<(u64, u64, Vec<CandidateView>)>,
     refreshed_meta: Option<RefreshedRoutingMeta>,
 }
@@ -1011,6 +1012,7 @@ impl Session {
         let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
         ds.candidates = candidates;
         ds.override_rev = override_rev;
+        ds.context_stale = false;
         ds.pending_refined = None;
         ds.refreshed_meta = None;
     }
@@ -1019,8 +1021,18 @@ impl Session {
     fn clear_displayed_candidates(&self) {
         let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
         ds.candidates.clear();
+        ds.context_stale = false;
         ds.pending_refined = None;
         ds.refreshed_meta = None;
+    }
+
+    #[inline]
+    fn mark_displayed_context_stale(&self) {
+        let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+        if !ds.candidates.is_empty() {
+            ds.context_stale = true;
+        }
+        ds.pending_refined = None;
     }
 
     #[inline]
@@ -1057,6 +1069,7 @@ impl Session {
                 if rev == acked_revision {
                     ds.candidates = cands;
                     ds.override_rev = ov_rev;
+                    ds.context_stale = false;
                 }
             }
         }
@@ -1473,8 +1486,15 @@ impl Session {
     }
 
     pub fn sync_context(&mut self, surrounding_left: &str) {
+        let _ = self.sync_context_inner(surrounding_left);
+    }
+
+    /// Update left context from the host editor without producing a new displayed snapshot.
+    /// Returns `true` iff `committed_history` actually changed. Preserves displayed Stage-1 /
+    /// Normal candidate lists across no-op and active-preedit context syncs so WYSIWYG selection
+    /// is never silently invalidated before the UI refreshes (R7-#3).
+    pub(crate) fn sync_context_inner(&mut self, surrounding_left: &str) -> bool {
         self.pending_retype = None;
-        self.clear_stage1_display_cache();
         let chars: Vec<char> = surrounding_left.chars().collect();
         let tail: String = chars[chars.len().saturating_sub(64)..].iter().collect();
         if self.committed_history != tail {
@@ -1488,7 +1508,16 @@ impl Session {
             self.fast_cache.trim_idle(false);
             self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
+            if self.atoms.is_empty() {
+                self.clear_stage1_display_cache();
+                self.clear_displayed_candidates();
+            } else {
+                self.mark_displayed_context_stale();
+            }
             self.bump_revision();
+            true
+        } else {
+            false
         }
     }
 
@@ -1498,7 +1527,6 @@ impl Session {
     pub fn seed_history_exact(&mut self, history: &str) {
         const KEEP_CHARS: usize = 128;
         self.pending_retype = None;
-        self.clear_stage1_display_cache();
         let chars: Vec<char> = history.chars().collect();
         let tail: String = chars[chars.len().saturating_sub(KEEP_CHARS)..].iter().collect();
         if self.committed_history != tail {
@@ -1512,6 +1540,12 @@ impl Session {
             self.fast_cache.trim_idle(false);
             self.decode_cache.trim_idle(false);
             self.refined_exact_cache = None;
+            if self.atoms.is_empty() {
+                self.clear_stage1_display_cache();
+                self.clear_displayed_candidates();
+            } else {
+                self.mark_displayed_context_stale();
+            }
             self.bump_revision();
         }
     }
@@ -1519,30 +1553,45 @@ impl Session {
     /// Record a literal character passed straight through to the host application while Idle
     /// without clobbering the rolling `Cache-LM` history or `SmartPunctuator` quote-pairing state.
     pub fn note_passthrough_char(&mut self, ch: char) {
+        let _ = self.note_passthrough_char_inner(ch);
+    }
+
+    pub(crate) fn note_passthrough_char_inner(&mut self, ch: char) -> bool {
         if ch.is_control() && ch != '\n' && ch != '\t' {
-            return;
+            return false;
         }
         self.committed_history.push(ch);
         self.trim_committed_history();
         self.last_commit = None;
         self.pending_retype = None;
-        self.clear_stage1_display_cache();
         self.fast_cache.trim_idle(false);
         self.decode_cache.trim_idle(false);
         self.refined_exact_cache = None;
+        if self.atoms.is_empty() {
+            self.clear_stage1_display_cache();
+            self.clear_displayed_candidates();
+        } else {
+            self.mark_displayed_context_stale();
+        }
         self.bump_revision();
+        true
     }
 
     /// Reconcile a 1-character host-reported preceding character (e.g. TSF/IMK post-digit tracker)
     /// for smart-punctuation exemptions (`3.14`, `12:30`, `foo_bar`) without wiping `committed_history`,
     /// `SmartPunctuator` open-quote parity, or `pending_retype` undo-learning state.
     pub fn note_host_prev_char(&mut self, prev: char) {
+        let _ = self.note_host_prev_char_inner(prev);
+    }
+
+    pub(crate) fn note_host_prev_char_inner(&mut self, prev: char) -> bool {
         if self.committed_history.chars().last() == Some(prev) {
-            return;
+            return false;
         }
         if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '/' | ':' | '.') {
-            self.note_passthrough_char(prev);
+            return self.note_passthrough_char_inner(prev);
         }
+        false
     }
 
     fn trim_committed_history(&mut self) {
@@ -2067,6 +2116,7 @@ impl Session {
             let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
             ds.candidates = full_displayed;
             ds.override_rev = ov_rev;
+            ds.context_stale = false;
             ds.pending_refined = None;
             ds.refreshed_meta = Some(RefreshedRoutingMeta {
                 mode,
@@ -2902,12 +2952,12 @@ impl Session {
         // rules) so a newly pinned or displaced slot never commits the wrong candidate before the UI
         // refreshes. Never activate stale-display anchoring for unacknowledged Stage-1 page-0 #1 so
         // unrelated overrides cannot break Stage-2 commit parity with `Space`.
-        let (displayed_ov_rev, displayed_has_cands) = {
+        let (displayed_ov_rev, displayed_ctx_stale, displayed_has_cands) = {
             let ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
-            (ds.override_rev, !ds.candidates.is_empty())
+            (ds.override_rev, ds.context_stale, !ds.candidates.is_empty())
         };
         let override_stale = !is_unacked_stage1_top1
-            && displayed_ov_rev != engine.store.override_revision()
+            && (displayed_ov_rev != engine.store.override_revision() || displayed_ctx_stale)
             && displayed_has_cands;
         let pinned_s1 = if pin_wysiwyg {
             let total = self.last_stage1_candidates.len();

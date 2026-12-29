@@ -58,6 +58,34 @@ pub(crate) const fn is_valid_hlc_pair(ts: u64, gen: u64) -> bool {
         && !(ts == MAX_PERSISTENT_U64 && gen == MAX_PERSISTENT_U64)
 }
 
+/// Checked Hybrid Logical Clock successor shared between `HotCache::preview_next_hlc` and
+/// SQLite `IMMEDIATE` transactions (M2, R7-#4): guarantees strict `(ts, gen)` monotonicity,
+/// carries saturated generations `(t, M)` (`t < M`) into `(t + 1, 1)`, and returns `None` when
+/// no valid representable successor exists (e.g. `(M, M - 1)` where `(M, M)` is forbidden).
+#[inline]
+pub(crate) fn checked_next_hlc(cur_ts: u64, cur_gen: u64, wall_ts: u64) -> Option<(u64, u64)> {
+    let cur_t = cur_ts.min(MAX_PERSISTENT_U64);
+    let cur_g = cur_gen.min(MAX_PERSISTENT_U64);
+    let wall = wall_ts.min(MAX_PERSISTENT_U64);
+    let next = if wall > cur_t {
+        let next_gen = if cur_g >= MAX_PERSISTENT_U64
+            || (wall == MAX_PERSISTENT_U64 && cur_g + 1 >= MAX_PERSISTENT_U64)
+        {
+            1
+        } else {
+            cur_g + 1
+        };
+        (wall, next_gen)
+    } else if cur_g < MAX_PERSISTENT_U64 {
+        (cur_t, cur_g + 1)
+    } else if cur_t < MAX_PERSISTENT_U64 {
+        (cur_t + 1, 1)
+    } else {
+        return None;
+    };
+    is_valid_hlc_pair(next.0, next.1).then_some(next)
+}
+
 /// Bitmask flags describing the decoding regime that produced a score gap (`draft_phrases` & `AmendCorrection`).
 pub const REGIME_TWO_CODE: u8 = 1 << 0;
 pub const REGIME_FIVEGRAM: u8 = 1 << 1;
@@ -2116,29 +2144,7 @@ impl HotCache {
 
     #[inline]
     pub(crate) fn preview_next_hlc(&self, wall_ts: u64) -> Option<(u64, u64)> {
-        let wall = wall_ts.min(MAX_PERSISTENT_U64);
-        let next = if wall > self.hlc_ts {
-            // M2: When advancing into the final representable second `MAX_PERSISTENT_U64`,
-            // reset generation to 1 whenever `causal_gen + 1` would reach the terminal ceiling
-            // `(MAX_PERSISTENT_U64, MAX_PERSISTENT_U64)`, preserving strict `(ts, gen)` monotonicity.
-            let next_gen = if self.causal_gen >= MAX_PERSISTENT_U64
-                || (wall == MAX_PERSISTENT_U64 && self.causal_gen + 1 >= MAX_PERSISTENT_U64)
-            {
-                1
-            } else {
-                self.causal_gen + 1
-            };
-            (wall, next_gen)
-        } else if self.causal_gen < MAX_PERSISTENT_U64 {
-            (self.hlc_ts, self.causal_gen + 1)
-        } else if self.hlc_ts < MAX_PERSISTENT_U64 {
-            // Generation saturated at MAX_PERSISTENT_U64: carry into next second with gen = 1 so
-            // subsequent same-second writes remain strictly increasing `(hlc_ts + 1, 1), (hlc_ts + 1, 2), ...`.
-            (self.hlc_ts + 1, 1)
-        } else {
-            return None;
-        };
-        is_valid_hlc_pair(next.0, next.1).then_some(next)
+        checked_next_hlc(self.hlc_ts, self.causal_gen, wall_ts)
     }
 
     #[inline]
@@ -4206,12 +4212,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
-            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
-            cache.candidate_overrides = out.persisted_overrides;
-            if cache.purge_all_active_hidden_learning_rows() {
-                cache.rebuild_reject_tail_index();
-                cache.rebuild_rescue_indexes();
-            }
+            *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
             cache.put_candidate_override(&scheme_code, surf, slot);
@@ -4295,16 +4296,10 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
-            // Reconcile full persisted override state + HLC + flags atomically under write_order
-            // so a concurrently committed wildcard Hide or replacement Hide is immediately enforced
-            // in HotCache (R6-#1 & R6-#2).
-            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
-            cache.candidate_overrides = out.persisted_overrides;
-            let purged_any = cache.purge_all_active_hidden_learning_rows();
-            if out.purged_hidden_learning || purged_any {
-                cache.rebuild_reject_tail_index();
-                cache.rebuild_rescue_indexes();
-            }
+            // Replace HotCache from the authoritative serialized IMMEDIATE transaction snapshot
+            // so concurrent overrides AND rows deleted by another store are reflected cleanly
+            // without short-circuit skips (R6-#1, R6-#2, R7-#1, R7-#2).
+            *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
             cache.put_candidate_override(&scheme_code, surf, slot);
@@ -4379,11 +4374,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
-            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
-            cache.candidate_overrides = out.persisted_overrides;
-            let _ = cache.purge_all_active_hidden_learning_rows();
-            cache.rebuild_reject_tail_index();
-            cache.rebuild_rescue_indexes();
+            *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
             cache.put_candidate_override(&scheme_code, surf, slot);
@@ -4466,12 +4457,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(out) = db_outcome {
-            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
-            cache.candidate_overrides = out.persisted_overrides;
-            if out.purged_hidden_learning || cache.purge_all_active_hidden_learning_rows() {
-                cache.rebuild_reject_tail_index();
-                cache.rebuild_rescue_indexes();
-            }
+            *cache = *out.persisted_cache;
         } else {
             cache.hlc_observe(eff_ts, write_gen);
             cache.put_candidate_override(&scheme_code, surf, slot);
@@ -8587,7 +8573,26 @@ mod tests {
 
             // Store B removes wildcard Hide `代码`.
             assert!(store_b.unhide_candidate(InputScheme::MohuZrm, None, "代码").unwrap());
+            // R7-#1: B's HotCache must reconcile SQLite's deletion of `mohu_zrm:dama -> 代码`
+            // so exporting B's sync snapshot cannot resurrect the purged entity!
+            let b_export = store_b.export_sync_snapshot();
+            assert!(
+                !b_export
+                    .personal_entities
+                    .iter()
+                    .any(|e| e.raw_code == "mohu_zrm:dama" && e.surface == "代码"),
+                "R7-#1: wildcard Unhide must reconcile deleted SQLite learning rows before sync export"
+            );
             store_b.flush_checked().unwrap();
+
+            let reopened_r7_1 = UserStore::open(db_r5.path()).unwrap();
+            reopened_r7_1.import_sync_snapshot(&b_export).unwrap();
+            assert!(
+                reopened_r7_1
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R7-#1: importing B's post-unhide sync snapshot must never resurrect purged entity"
+            );
         }
         {
             let reopened = UserStore::open(db_r5.path()).unwrap();
@@ -8597,6 +8602,118 @@ mod tests {
                     .is_empty(),
                 "R5-#1 & R6-#1: entity exposed to wildcard Hide during concurrent Unpin must stay purged on reopen"
             );
+        }
+
+        // R7-#2: Exact Unhide exposing wildcard Hide for surface 2 must ALSO purge HotCache rows
+        // hidden by another store's concurrent exact Hide on `mohu_zrm:dama -> 代码` (no short-circuit).
+        let db_r7_2 = TempDb::new("p1_3_r7_unhide_no_short_circuit");
+        {
+            let init = UserStore::open(db_r7_2.path()).unwrap();
+            assert!(init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
+            init.hide_candidate(InputScheme::MohuZrm, Some("bide"), "别的").unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r7_2.path()).unwrap();
+            let store_b = UserStore::open(db_r7_2.path()).unwrap();
+
+            store_b.hide_candidate(InputScheme::MohuZrm, None, "别的").unwrap();
+            store_b.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
+            store_b.flush_checked().unwrap();
+
+            assert!(store_a.unhide_candidate(InputScheme::MohuZrm, Some("bide"), "别的").unwrap());
+            assert!(
+                store_a
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R7-#2: exact Unhide must reconcile B's Hide and purge hidden entity from A's HotCache"
+            );
+            assert!(
+                !store_a
+                    .export_sync_snapshot()
+                    .personal_entities
+                    .iter()
+                    .any(|e| e.raw_code == "mohu_zrm:dama" && e.surface == "代码"),
+                "R7-#2: A's sync export must not retain entity hidden by B"
+            );
+        }
+
+        // R7-#4: SQLite HLC allocator must reject saturation at `(M, M - 1)` instead of emitting
+        // invalid `(M, M)`, and must carry `(t, M)` (`t < M`) cleanly into `(t + 1, 1)`.
+        let db_r7_4 = TempDb::new("p1_3_r7_hlc_saturation");
+        {
+            let init = UserStore::open(db_r7_4.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r7_4.path()).unwrap();
+            let store_b = UserStore::open(db_r7_4.path()).unwrap();
+            let m = MAX_PERSISTENT_U64;
+            let sat_snap = UserSyncSnapshot {
+                version: SYNC_SNAPSHOT_VERSION,
+                exported_at_secs: 1_900_000_000,
+                candidate_overrides: vec![UserSyncCandidateOverride {
+                    scheme_code: "jpmn".into(),
+                    surface: "代码".into(),
+                    op_kind: CANDIDATE_OVERRIDE_OP_PIN,
+                    pin_slot: 1,
+                    updated_at: m,
+                    write_gen: m - 1,
+                }],
+                ..UserSyncSnapshot::default()
+            };
+            store_b.import_sync_snapshot(&sat_snap).unwrap();
+            store_b.flush_checked().unwrap();
+
+            // Store A (stale cached HLC) attempts pin_candidate_at -> MUST fail instead of writing `(M, M)`.
+            assert!(
+                store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).is_err(),
+                "R7-#4: SQLite HLC allocator must abort when persisted clock is at (M, M-1)"
+            );
+            // Export from fresh open MUST remain valid and re-importable!
+            let fresh = UserStore::open(db_r7_4.path()).unwrap();
+            let exp = fresh.export_sync_snapshot();
+            let peer = UserStore::open_in_memory().unwrap();
+            peer.import_sync_snapshot(&exp).unwrap();
+        }
+        // Carry test: `(t, M)` with `t < M` carries cleanly to `(t + 1, 1)`.
+        let db_r7_4b = TempDb::new("p1_3_r7_hlc_carry");
+        {
+            let init = UserStore::open(db_r7_4b.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r7_4b.path()).unwrap();
+            let store_b = UserStore::open(db_r7_4b.path()).unwrap();
+            let m = MAX_PERSISTENT_U64;
+            let t = 4_000_000_000u64;
+            let carry_snap = UserSyncSnapshot {
+                version: SYNC_SNAPSHOT_VERSION,
+                exported_at_secs: t,
+                candidate_overrides: vec![UserSyncCandidateOverride {
+                    scheme_code: "jpmn".into(),
+                    surface: "代码".into(),
+                    op_kind: CANDIDATE_OVERRIDE_OP_PIN,
+                    pin_slot: 1,
+                    updated_at: t,
+                    write_gen: m,
+                }],
+                ..UserSyncSnapshot::default()
+            };
+            store_b.import_sync_snapshot(&carry_snap).unwrap();
+            store_b.flush_checked().unwrap();
+
+            let pinned = store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).unwrap();
+            assert_eq!(pinned.updated_at, t + 1, "R7-#4: saturated (t, M) must carry to (t + 1, 1)");
+            let exp = store_a.export_sync_snapshot();
+            let kosp_ov = exp
+                .candidate_overrides
+                .iter()
+                .find(|o| o.scheme_code == "kosp" && o.surface == "测试")
+                .unwrap();
+            assert_eq!((kosp_ov.updated_at, kosp_ov.write_gen), (t + 1, 1));
+            let peer = UserStore::open_in_memory().unwrap();
+            peer.import_sync_snapshot(&exp).unwrap();
         }
 
         // R6-#2: Stale Unpin from Store A must NOT overwrite Store B's newer exact Hide with a tombstone.

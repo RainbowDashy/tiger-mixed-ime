@@ -12,12 +12,13 @@ use tiger_types::{
 };
 
 use crate::{
-    compute_bigram_bonus, compute_legacy_habit_weight, crdt_join_candidate_override,
-    forget_bigram_target, is_raw_code_surface_hidden_in_map, traditional_to_simplified,
-    traditional_to_simplified_cow, BigramSlot, CandidateOverrideSlot, DraftPhraseSlot,
-    ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot, RowMutation,
-    SqliteBatchMutations, CANDIDATE_OVERRIDE_OP_HIDE, CANDIDATE_OVERRIDE_OP_TOMBSTONE,
-    MAX_PERSISTENT_U64, MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
+    checked_next_hlc, compute_bigram_bonus, compute_legacy_habit_weight,
+    crdt_join_candidate_override, forget_bigram_target, is_raw_code_surface_hidden_in_map,
+    is_valid_hlc_pair, traditional_to_simplified, traditional_to_simplified_cow, BigramSlot,
+    CandidateOverrideSlot, DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache,
+    NegFeedbackSlot, PersonalEntitySlot, RowMutation, SqliteBatchMutations,
+    CANDIDATE_OVERRIDE_OP_HIDE, CANDIDATE_OVERRIDE_OP_TOMBSTONE, MAX_PERSISTENT_U64,
+    MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -43,9 +44,7 @@ fn scheme_opt_from_db(s: &str) -> Option<InputScheme> {
 
 pub(crate) struct UpsertCandidateOverrideOutcome {
     pub(crate) applied: bool,
-    pub(crate) persisted_overrides: HashMap<String, HashMap<String, CandidateOverrideSlot>>,
-    pub(crate) max_hlc: (u64, u64),
-    pub(crate) purged_hidden_learning: bool,
+    pub(crate) persisted_cache: Box<HotCache>,
     pub(crate) effective_updated_at: u64,
 }
 
@@ -815,29 +814,27 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                                 .and_then(|m| m.get(&surface))
                                 .map(|s| s.op_kind);
                             if persisted_kind != Some(expected) {
+                                let (mut fresh_cache, _) = load_cache_from_conn(&tx, 6)?;
+                                let _ = fresh_cache.purge_all_active_hidden_learning_rows();
+                                fresh_cache.rebuild_reject_tail_index();
+                                fresh_cache.rebuild_rescue_indexes();
                                 tx.commit().map_err(|e| format!("candidate_override noop commit: {e}"))?;
                                 return Ok(UpsertCandidateOverrideOutcome {
                                     applied: false,
-                                    persisted_overrides: overrides,
-                                    max_hlc,
-                                    purged_hidden_learning: false,
+                                    persisted_cache: Box::new(fresh_cache),
                                     effective_updated_at: max_hlc.0,
                                 });
                             }
                         }
-                        // Ensure causal HLC monotonicity even when another store advanced SQLite's
-                        // HLC concurrently.
+                        // R7-#4: Reuse checked HLC allocation (`checked_next_hlc`) against the
+                        // authoritative persisted clock: carries saturated `(t, M)` into `(t+1, 1)`
+                        // and aborts the transaction cleanly if no valid successor exists (`(M, M)`).
                         let req_hlc = (hlc_ts.min(MAX_PERSISTENT_U64), causal_gen.min(MAX_PERSISTENT_U64));
-                        let (eff_ts, eff_wg) = if req_hlc > max_hlc {
+                        let (eff_ts, eff_wg) = if req_hlc > max_hlc && is_valid_hlc_pair(req_hlc.0, req_hlc.1) {
                             req_hlc
                         } else {
-                            let next_ts = max_hlc.0.max(req_hlc.0);
-                            let next_wg = if max_hlc.1 < MAX_PERSISTENT_U64 {
-                                max_hlc.1 + 1
-                            } else {
-                                MAX_PERSISTENT_U64
-                            };
-                            (next_ts, next_wg)
+                            checked_next_hlc(max_hlc.0, max_hlc.1, hlc_ts)
+                                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
                         };
                         let eff_slot = CandidateOverrideSlot {
                             op_kind: slot.op_kind,
@@ -869,14 +866,12 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             .or_default()
                             .insert(surface.clone(), eff_slot);
 
-                        let mut purged_hidden_learning = false;
                         if eff_slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
                             if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
                                 purge_hidden_learning_rows_with_overrides_tx(&tx, &overrides)?;
                             } else {
                                 purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
                             }
-                            purged_hidden_learning = true;
                         } else if eff_slot.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
                             && scheme_code.starts_with(MOHU_ZRM_CODE_PREFIX)
                             && scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY
@@ -884,19 +879,22 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             && is_raw_code_surface_hidden_in_map(&overrides, &scheme_code, &surface)
                         {
                             // R5-#1 & R6-#1: Persisted wildcard Hide exposed by removing an exact
-                            // Mohu Pin -> purge exposed learning rows in SQLite AND return the
-                            // full persisted override table so the caller's HotCache stays synced.
+                            // Mohu Pin -> purge exposed learning rows in SQLite.
                             purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
-                            purged_hidden_learning = true;
                         }
                         upsert_meta_hlc_pair(&tx, max_hlc.0, max_hlc.1)
                             .map_err(|e| format!("candidate_override hlc: {e}"))?;
+                        // R7-#1 & R7-#2: Reload the complete authoritative HotCache snapshot inside
+                        // this serialized IMMEDIATE transaction so learning rows purged by another
+                        // store before Unhide and concurrent Hides are reflected with zero drift.
+                        let (mut fresh_cache, _) = load_cache_from_conn(&tx, 6)?;
+                        let _ = fresh_cache.purge_all_active_hidden_learning_rows();
+                        fresh_cache.rebuild_reject_tail_index();
+                        fresh_cache.rebuild_rescue_indexes();
                         tx.commit().map_err(|e| format!("candidate_override commit: {e}"))?;
                         Ok(UpsertCandidateOverrideOutcome {
                             applied: true,
-                            persisted_overrides: overrides,
-                            max_hlc,
-                            purged_hidden_learning,
+                            persisted_cache: Box::new(fresh_cache),
                             effective_updated_at: eff_ts,
                         })
                     })();

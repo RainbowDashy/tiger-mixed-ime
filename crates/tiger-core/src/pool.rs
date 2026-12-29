@@ -868,19 +868,33 @@ mod async_host {
 
         pub fn sync_context(&self, session_id: u64, surrounding_left: &str) -> bool {
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            self.preempt_and_mark_polled(session_id, &entry);
-            let mut session = lock_unpoison(&entry.session);
-            session.sync_context(surrounding_left);
-            entry.stage1_unacked.store(false, Ordering::Release);
+            let changed = {
+                let mut session = lock_unpoison(&entry.session);
+                let changed = session.sync_context_inner(surrounding_left);
+                if !session.has_preedit() {
+                    entry.stage1_unacked.store(false, Ordering::Release);
+                }
+                changed
+            };
+            if changed {
+                self.preempt_preserving_polled(session_id, &entry);
+            }
             true
         }
 
         pub fn note_passthrough_char(&self, session_id: u64, ch: char) -> bool {
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            self.preempt_and_mark_polled(session_id, &entry);
-            let mut session = lock_unpoison(&entry.session);
-            session.note_passthrough_char(ch);
-            entry.stage1_unacked.store(false, Ordering::Release);
+            let changed = {
+                let mut session = lock_unpoison(&entry.session);
+                let changed = session.note_passthrough_char_inner(ch);
+                if !session.has_preedit() {
+                    entry.stage1_unacked.store(false, Ordering::Release);
+                }
+                changed
+            };
+            if changed {
+                self.preempt_preserving_polled(session_id, &entry);
+            }
             true
         }
 
@@ -889,10 +903,17 @@ mod async_host {
                 return self.has_session(session_id);
             }
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            self.preempt_and_mark_polled(session_id, &entry);
-            let mut session = lock_unpoison(&entry.session);
-            session.note_host_prev_char(prev);
-            entry.stage1_unacked.store(false, Ordering::Release);
+            let changed = {
+                let mut session = lock_unpoison(&entry.session);
+                let changed = session.note_host_prev_char_inner(prev);
+                if !session.has_preedit() {
+                    entry.stage1_unacked.store(false, Ordering::Release);
+                }
+                changed
+            };
+            if changed {
+                self.preempt_preserving_polled(session_id, &entry);
+            }
             true
         }
 
@@ -2587,6 +2608,46 @@ mod tests {
             sel7.committed.as_deref(),
             Some("写仅"),
             "R6-#3: selecting unpolled Stage-1 #2 after out-of-order sync_context must commit displayed '写仅'"
+        );
+
+        // R7-#3: No-op AND active-preedit `sync_context` after a deferred keystroke MUST preserve
+        // unacknowledged Stage-1 display state so selecting `#2` still commits displayed `写仅`.
+        let host8 = AsyncEngineHost::new(neural_flip_engine());
+        let sid8 = host8.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let f8 = fast_type(&host8, sid8, "wfjr");
+        assert!(f8.neural_pending && f8.candidates[1].text == "写仅");
+        assert!(host8.sync_context(sid8, ""));
+        assert!(host8.debug_stage1_unacked(sid8), "R7-#3: no-op sync_context must preserve stage1_unacked");
+        let sel8 = host8
+            .process_key_fast(sid8, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(
+            sel8.committed.as_deref(),
+            Some("写仅"),
+            "R7-#3: no-op sync_context must NOT silently acknowledge Stage-2 before selection"
+        );
+
+        // Active-preedit changed context without snapshot refresh must ALSO preserve Stage-1 WYSIWYG.
+        let sid8b = host8.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let f8b = fast_type(&host8, sid8b, "wfjr");
+        assert!(f8b.neural_pending && f8b.candidates[1].text == "写仅");
+        assert!(host8.sync_context(sid8b, "我"));
+        assert!(host8.debug_stage1_unacked(sid8b), "R7-#3: non-snapshot sync_context must preserve stage1_unacked");
+        let sel8b = host8
+            .process_key_fast(sid8b, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(
+            sel8b.committed.as_deref(),
+            Some("写仅"),
+            "R7-#3: changed sync_context without snapshot refresh must preserve displayed Stage-1 #2 '写仅'"
         );
     }
 }
