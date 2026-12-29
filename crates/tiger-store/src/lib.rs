@@ -1001,7 +1001,7 @@ fn scheme_code_parts(scheme_code: &str) -> (InputScheme, &str) {
 }
 
 #[inline]
-fn is_raw_code_surface_hidden_in_map(
+pub(crate) fn is_raw_code_surface_hidden_in_map(
     overrides: &HashMap<String, HashMap<String, CandidateOverrideSlot>>,
     raw_code: &str,
     surface: &str,
@@ -1741,28 +1741,31 @@ impl HotCache {
         let canon = traditional_to_simplified(surface.trim());
         let matches_surf = |s: &str| traditional_to_simplified_cow(s).as_ref() == canon.as_str();
         if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
+            // Respect exact-code Pin exemptions using the exact same merged-override predicate
+            // as query/sync/SQLite reconciliation (`is_raw_code_surface_hidden_in_map`).
+            let overrides = &self.candidate_overrides;
             self.personal_entities.retain(|rc, m| {
                 if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !matches_surf(k));
+                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
                 }
                 !m.is_empty()
             });
             self.draft_phrases.retain(|rc, m| {
                 if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !matches_surf(k));
+                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
                 }
                 !m.is_empty()
             });
             self.global_habits.retain(|rc, m| {
                 if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !matches_surf(k));
+                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
                 }
                 !m.is_empty()
             });
             self.ctx_habits.retain(|_, by_code| {
                 by_code.retain(|rc, m| {
                     if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                        m.retain(|k, _| !matches_surf(k));
+                        m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
                     }
                     !m.is_empty()
                 });
@@ -1770,7 +1773,9 @@ impl HotCache {
             });
             self.negative_feedback.retain(|rc, by_pair| {
                 if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    by_pair.retain(|(_, pref), _| !matches_surf(pref));
+                    by_pair.retain(|(_, pref), _| {
+                        !(matches_surf(pref) && is_raw_code_surface_hidden_in_map(overrides, rc, pref))
+                    });
                 }
                 !by_pair.is_empty()
             });
@@ -8320,5 +8325,138 @@ mod tests {
         assert!(after_unhide.lookup_draft_phrases("jpmn").is_empty());
         assert_eq!(after_unhide.query_span_delta(None, "jpmn", "代碼"), 0.0);
         assert_eq!(after_unhide.paired_correction_delta("jpmn", "代碼"), 0.0);
+    }
+
+    #[test]
+    fn p1_3_round4_exact_pin_preserved_across_reconcile_global_hide_and_concurrent_open() {
+        // R4-#1a: Legacy v6 DB with wildcard Hide `mohu_zrm:* -> 代码`, exact Pin `mohu_zrm:dama -> 代码`,
+        // learned entities for both `dama` (Pin-protected) and `dema` (unpinned), plus an unrelated
+        // non-canonical override (`jpmn -> 測試`) that triggers load-time reconciliation.
+        let db = TempDb::new("p1_3_r4_pin_exempt_reconcile");
+        {
+            let st = UserStore::open(db.path()).unwrap();
+            st.flush_checked().unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(db.path()).unwrap();
+            conn.execute(
+                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
+                 VALUES ('mohu_zrm:dama', '代码', 4.5, 3, 10, 1700000001, 1, 4.5),
+                        ('mohu_zrm:dema', '代码', 4.5, 3, 10, 1700000002, 2, 4.5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                 VALUES ('mohu_zrm:*', '代码', 2, 0, 1700000003, 3),
+                        ('mohu_zrm:dama', '代码', 1, 1, 1700000004, 4),
+                        ('jpmn', '測試', 1, 1, 1700000005, 5)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // First open: reconciles non-canonical `測試 -> 测试` and purges hidden `dema`, while
+        // preserving Pin-protected `dama` in BOTH HotCache and SQLite.
+        {
+            let st1 = UserStore::open(db.path()).unwrap();
+            assert_eq!(
+                st1.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
+                1,
+                "R4-#1: HotCache must preserve exact-Pin-protected Mohu entity on first open"
+            );
+            assert!(
+                st1.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty(),
+                "R4-#1: HotCache must purge unpinned wildcard-hidden Mohu entity on first open"
+            );
+        }
+        // Second cold reopen: exact-Pin-protected `dama` MUST still exist in SQLite too!
+        {
+            let st2 = UserStore::open(db.path()).unwrap();
+            assert_eq!(
+                st2.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
+                1,
+                "R4-#1: SQLite reconciliation must NOT delete exact-Pin-protected Mohu entity"
+            );
+            assert!(
+                st2.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
+            );
+        }
+
+        // R4-#1b: Live `hide_candidate(MohuZrm, None, "代码")` when exact Pin `dama -> 代码` exists
+        // must also preserve `dama`'s entity in HotCache and SQLite while purging `dema`.
+        let db_live = TempDb::new("p1_3_r4_live_global_hide_pin_exempt");
+        {
+            let st = UserStore::open(db_live.path()).unwrap();
+            assert!(st.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
+            assert!(st.record_personal_entity("mohu_zrm:dema", "代码", Some(4.0)).is_some());
+            st.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
+            st.hide_candidate(InputScheme::MohuZrm, None, "代码").unwrap();
+            assert_eq!(
+                st.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
+                1,
+                "R4-#1b: live wildcard Hide must preserve exact-Pin-protected entity in HotCache"
+            );
+            assert!(
+                st.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
+            );
+            st.flush_checked().unwrap();
+        }
+        {
+            let reopened = UserStore::open(db_live.path()).unwrap();
+            assert_eq!(
+                reopened.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
+                1,
+                "R4-#1b: live wildcard Hide must preserve exact-Pin-protected entity on disk"
+            );
+            assert!(
+                reopened.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
+            );
+        }
+
+        // R4-#2: Concurrent openers of a legacy DB with a non-canonical override + concurrent Hide
+        // commit must never erase the newly committed Hide via stale DELETE+rewrite.
+        let db_conc = TempDb::new("p1_3_r4_concurrent_reconcile");
+        {
+            let st = UserStore::open(db_conc.path()).unwrap();
+            st.flush_checked().unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(db_conc.path()).unwrap();
+            conn.execute(
+                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                 VALUES ('jpmn', '代碼', 1, 1, 1700000001, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let path_a = db_conc.path().to_path_buf();
+        let path_b = db_conc.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = std::sync::Arc::clone(&barrier);
+        let b2 = std::sync::Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let st_a = UserStore::open(&path_a).unwrap();
+            st_a.hide_candidate(InputScheme::Tiger, Some("wfrk"), "写入").unwrap();
+            st_a.flush_checked().unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            let st_b = UserStore::open(&path_b).unwrap();
+            st_b.hide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
+            st_b.flush_checked().unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let final_st = UserStore::open(db_conc.path()).unwrap();
+        assert!(
+            final_st.is_candidate_hidden(InputScheme::Tiger, "wfrk", "写入"),
+            "R4-#2: concurrent reconciliation must preserve Hide committed by opener A"
+        );
+        assert!(
+            final_st.is_candidate_hidden(InputScheme::Tiger, "kosp", "测试"),
+            "R4-#2: concurrent reconciliation must preserve Hide committed by opener B"
+        );
     }
 }

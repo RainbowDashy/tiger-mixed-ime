@@ -837,11 +837,21 @@ impl PendingNeuralInput {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RefreshedRoutingMeta {
+    mode: InputMode,
+    cand_count: usize,
+    top_last_span: Option<(SpanKind, usize)>,
+    trailing_cap: Option<TrailingCapSummary>,
+    page_index: usize,
+}
+
 #[derive(Default)]
 struct DisplayedCandidateState {
     candidates: Vec<CandidateView>,
     override_rev: u64,
     pending_refined: Option<(u64, u64, Vec<CandidateView>)>,
+    refreshed_meta: Option<RefreshedRoutingMeta>,
 }
 
 pub struct Session {
@@ -1002,6 +1012,7 @@ impl Session {
         ds.candidates = candidates;
         ds.override_rev = override_rev;
         ds.pending_refined = None;
+        ds.refreshed_meta = None;
     }
 
     #[inline]
@@ -1009,6 +1020,22 @@ impl Session {
         let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
         ds.candidates.clear();
         ds.pending_refined = None;
+        ds.refreshed_meta = None;
+    }
+
+    #[inline]
+    fn sync_refreshed_snapshot_meta(&mut self) {
+        let meta = {
+            let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+            ds.refreshed_meta.take()
+        };
+        if let Some(m) = meta {
+            self.cached_mode = m.mode;
+            self.cached_cand_count = m.cand_count;
+            self.cached_top_last_span = m.top_last_span;
+            self.cached_trailing_cap = m.trailing_cap;
+            self.page_index = m.page_index;
+        }
     }
 
     #[inline]
@@ -1601,6 +1628,7 @@ impl Session {
     }
 
     pub fn handle_sequence_fast(&mut self, engine: &Engine, seq: &str) -> SessionSnapshot {
+        self.sync_refreshed_snapshot_meta();
         let amend_active = self.in_amend_mode() || !self.pinned_patches.is_empty();
         let mode_blocking = !self.atoms.is_empty() && matches!(self.cached_mode, InputMode::QuickSymbol | InputMode::ReverseLookup);
         let (mut saw_upper, mut saw_lower_after_upper, mut second_upper, mut has_quote) = (false, false, false, false);
@@ -1613,13 +1641,13 @@ impl Session {
             && !(saw_upper && (has_quote || second_upper)) && !seq.contains("''")
             && seq.chars().all(|c| c.is_ascii_alphabetic() || c == '\'');
         if !simple {
-            let mut snap = self.snapshot(engine);
+            let mut snap: Option<SessionSnapshot> = None;
             for ch in seq.chars() {
                 if let Some(action) = tiger_types::map_sequence_char(ch) {
-                    snap = self.handle_key(engine, action);
+                    snap = Some(self.handle_key(engine, action));
                 }
             }
-            return snap;
+            return snap.unwrap_or_else(|| self.snapshot(engine));
         }
         self.last_closed_by_aux2 = None;
 
@@ -1697,6 +1725,10 @@ impl Session {
                 amend_ui: None,
             };
         }
+
+        // Apply any routing metadata produced by an explicit `&self` `Session::snapshot()` refresh
+        // (R4-#4) before routing digits, punctuation, or candidate selection.
+        self.sync_refreshed_snapshot_meta();
 
         self.bump_revision();
         self.last_committed = None;
@@ -2019,12 +2051,31 @@ impl Session {
             .first()
             .map(|c| compute_span_key_intervals(&c.spans))
             .unwrap_or_default();
-        if self.atoms.is_empty() {
-            self.set_displayed_candidates(Vec::new(), ov_rev);
+        let top_last_span = decoded
+            .candidates
+            .first()
+            .and_then(|c| c.spans.last())
+            .map(|sp| (sp.kind, sp.raw_code.chars().count()));
+        let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        let full_displayed = if self.atoms.is_empty() {
+            Vec::new()
         } else {
-            self.set_displayed_candidates(decoded.candidates.clone(), ov_rev);
-        }
+            decoded.candidates.clone()
+        };
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
+        {
+            let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+            ds.candidates = full_displayed;
+            ds.override_rev = ov_rev;
+            ds.pending_refined = None;
+            ds.refreshed_meta = Some(RefreshedRoutingMeta {
+                mode,
+                cand_count: candidates.len(),
+                top_last_span,
+                trailing_cap,
+                page_index,
+            });
+        }
         let mut snap = SessionSnapshot {
             committed: self.last_committed.clone(), committed_history: self.committed_history.clone(),
             raw_display: parsed.raw_display, active_key_count: decoded.active_key_count, mode,
@@ -2040,6 +2091,7 @@ impl Session {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn snapshot_and_ack_display(&mut self, engine: &Engine) -> (SessionSnapshot, bool) {
         let snap = self.snapshot(engine);
+        self.sync_refreshed_snapshot_meta();
         if !self.in_amend_mode() && self.pending_unpolled_aux2_hold.is_none() {
             self.clear_stage1_display_cache();
             (snap, true)
