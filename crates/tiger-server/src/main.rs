@@ -214,12 +214,7 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                 };
                 let mut steps = Vec::with_capacity(actions.len() + usize::from(batch.commit_at_end));
                 let last_idx = actions.len().saturating_sub(1);
-                let mut in_amend_mode = !batch.reset_first
-                    && state.host.snapshot(sid).is_some_and(|s| {
-                        s.amend_ui
-                            .as_ref()
-                            .is_some_and(|u| u.phase != tiger_types::AmendPhase::Normal)
-                    });
+                let mut in_amend_mode = !batch.reset_first && state.host.is_in_amend_mode(sid);
                 for (idx, action) in actions.into_iter().enumerate() {
                     let is_deterministic_key = in_amend_mode
                         || matches!(

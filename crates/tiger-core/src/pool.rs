@@ -912,8 +912,21 @@ mod async_host {
         pub fn snapshot(&self, session_id: u64) -> Option<SessionSnapshot> {
             let entry = self.get_entry(session_id)?;
             let engine = self.engine();
-            let snap = lock_unpoison(&entry.session).snapshot(&engine);
+            let cur_gen = entry.key_gen.load(Ordering::Acquire);
+            let mut session = lock_unpoison(&entry.session);
+            let (snap, acked_normal) = session.snapshot_and_ack_display(&engine);
+            if acked_normal && entry.key_gen.load(Ordering::Acquire) == cur_gen {
+                entry.last_polled_gen.store(cur_gen, Ordering::Release);
+            }
             Some(snap)
+        }
+
+        pub fn is_in_amend_mode(&self, session_id: u64) -> bool {
+            let Some(entry) = self.get_entry(session_id) else {
+                return false;
+            };
+            let in_amend = lock_unpoison(&entry.session).in_amend_mode();
+            in_amend
         }
 
         pub fn process_key(&self, session_id: u64, action: KeyAction, secure_input: bool) -> Option<SessionSnapshot> {
@@ -2300,5 +2313,81 @@ mod tests {
             "R2-#2: selecting 2-key partial '寫' must preserve uncommitted suffix 'jr' (2 keys left)"
         );
         assert_eq!(after_partial.raw_display, "jr");
+    }
+
+    #[test]
+    fn test_p1_3_round3_unacked_top1_parity_snapshot_refresh_and_stale_refined_cache() {
+        // R3-#1: Unrelated override must NEVER break authoritative Stage-2 top-1 parity on
+        // unacknowledged page-0 #1 selection (`SelectCandidate { index: 1 }` == `Space`).
+        let host1 = AsyncEngineHost::new(neural_flip_engine());
+        let sid1 = host1.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let s1 = fast_type(&host1, sid1, "wfjr");
+        assert!(s1.neural_pending && s1.candidates[0].text == "写人");
+        host1.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
+        let top1_sel = host1
+            .process_key_fast(sid1, KeyAction::SelectCandidate { index: 1 }, false)
+            .unwrap();
+        assert_eq!(
+            top1_sel.committed.as_deref(),
+            Some("写仅"),
+            "R3-#1: unacknowledged page-0 #1 after unrelated override must commit Stage-2 '写仅' (matching Space)"
+        );
+
+        // R3-#2: Explicit `host.snapshot(sid)` refresh after Pin must update display acknowledgment
+        // so selecting `#2` commits the newly displayed `#2` (`写仅`), not stale pre-refresh `写人`.
+        let host2 = AsyncEngineHost::new(neural_flip_engine());
+        let sid2 = host2.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let f2 = fast_type(&host2, sid2, "wfjr");
+        let r2 = wait_for_refined(&host2, sid2, f2.revision);
+        assert_eq!((r2.candidates[0].text.as_str(), r2.candidates[1].text.as_str()), ("写仅", "写人"));
+        host2.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        let refreshed2 = host2.snapshot(sid2).unwrap();
+        assert_eq!(
+            (refreshed2.candidates[0].text.as_str(), refreshed2.candidates[1].text.as_str()),
+            ("写人", "写仅")
+        );
+        let sel2 = host2
+            .process_key_fast(sid2, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(
+            sel2.committed.as_deref(),
+            Some("写仅"),
+            "R3-#2: selecting #2 after explicit host.snapshot() refresh must commit displayed '写仅'"
+        );
+
+        // R3-#3: Synchronous refresh (`KeyAction::Right`) after an override invalidates `refined_exact_cache`
+        // so a subsequent unrelated override anchors to the refreshed `[写人, 写仅]` list, not stale `[写仅, 写人]`.
+        let host3 = AsyncEngineHost::new(neural_flip_engine());
+        let sid3 = host3.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        });
+        let f3 = fast_type(&host3, sid3, "wfjr");
+        let r3 = wait_for_refined(&host3, sid3, f3.revision);
+        assert_eq!((r3.candidates[0].text.as_str(), r3.candidates[1].text.as_str()), ("写仅", "写人"));
+        host3.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        let synced3 = host3.process_key(sid3, KeyAction::Right, false).unwrap();
+        assert_eq!(
+            (synced3.candidates[0].text.as_str(), synced3.candidates[1].text.as_str()),
+            ("写人", "写仅")
+        );
+        host3.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
+        let sel3 = host3
+            .process_key(sid3, KeyAction::SelectCandidate { index: 2 }, false)
+            .unwrap();
+        assert_eq!(
+            sel3.committed.as_deref(),
+            Some("写仅"),
+            "R3-#3: synchronous Right refresh must drop stale refined_exact_cache before recording displayed list"
+        );
     }
 }

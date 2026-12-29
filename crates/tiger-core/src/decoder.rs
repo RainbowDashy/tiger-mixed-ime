@@ -3157,19 +3157,34 @@ fn apply_candidate_overrides(
                     }
                 }
                 let base_score = full_cands.first().map_or(0.0, |c| c.score);
+                let will_convert_trad = config.enable_post_filters && config.traditional_output;
+                let display_surface = |text: &str| -> String {
+                    if will_convert_trad {
+                        crate::filter::simplified_to_traditional(text)
+                    } else {
+                        text.to_string()
+                    }
+                };
 
-                // Stage 1: Extract canonical-equivalent matches (so Traditional FastPhrases are
-                // moved into the requested Pin slot rather than surviving at slot 1 and deleting
-                // the Pin after OpenCC S->T dedup) or synthesize valid SpanDebug candidates.
+                // Stage 1: Extract canonical/display-equivalent matches (so Traditional FastPhrases
+                // move into the requested Pin slot rather than surviving at slot 1 and deleting the
+                // Pin after OpenCC S->T dedup) or synthesize valid SpanDebug candidates.
                 let mut extracted: Vec<(u8, CandidateView)> = Vec::with_capacity(pins.len());
+                let mut seen_pin_disp: HashSet<String> = HashSet::with_capacity(pins.len());
                 for (pin_slot, surface) in pins {
+                    let pin_disp = display_surface(&surface);
+                    if !seen_pin_disp.insert(pin_disp.clone()) {
+                        continue;
+                    }
                     let mut matched: Option<CandidateView> = None;
                     let mut idx = 0usize;
                     while idx < full_cands.len() {
                         let is_exact = full_cands[idx].text == surface;
-                        let is_canon_equiv = is_exact
-                            || crate::filter::traditional_to_simplified_cow(&full_cands[idx].text).as_ref() == surface.as_str();
-                        if is_canon_equiv {
+                        let is_equiv = is_exact
+                            || crate::filter::traditional_to_simplified_cow(&full_cands[idx].text).as_ref()
+                                == surface.as_str()
+                            || (will_convert_trad && display_surface(&full_cands[idx].text) == pin_disp);
+                        if is_equiv {
                             let removed = full_cands.remove(idx);
                             if matched.is_none() || (is_exact && matched.as_ref().is_some_and(|m| m.text != surface)) {
                                 matched = Some(removed);
@@ -3206,6 +3221,12 @@ fn apply_candidate_overrides(
                     }
                     extracted.push((pin_slot, cand));
                 }
+
+                // Deduplicate remaining unpinned full candidates by eventual display surface BEFORE
+                // computing `final_len` and reserving Pin slots so OpenCC S->T dedup can never
+                // collapse two unpinned variants ahead of a Pin and shift its requested slot.
+                let mut seen_unpinned_disp: HashSet<String> = HashSet::with_capacity(full_cands.len());
+                full_cands.retain(|c| seen_unpinned_disp.insert(display_surface(&c.text)));
 
                 // Stage 2: Reserve every distinct requested slot for its winning Pin first, then
                 // distribute colliding Pins among remaining vacancies so an older collision on

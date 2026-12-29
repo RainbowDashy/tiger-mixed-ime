@@ -1820,6 +1820,69 @@ impl HotCache {
         self.rebuild_rescue_indexes();
     }
 
+    /// Purge all loaded learning rows across `personal_entities`, `draft_phrases`, `global_habits`,
+    /// `ctx_habits`, and `negative_feedback` suppressed by any active canonical `Hide` override.
+    /// Returns `true` if at least one row was removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn purge_all_active_hidden_learning_rows(&mut self) -> bool {
+        let has_active_hide = self
+            .candidate_overrides
+            .values()
+            .any(|m| m.values().any(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE));
+        if !has_active_hide {
+            return false;
+        }
+        let overrides = &self.candidate_overrides;
+        let mut removed = false;
+        self.personal_entities.retain(|rc, by_surf| {
+            let before = by_surf.len();
+            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
+            if by_surf.len() != before {
+                removed = true;
+            }
+            !by_surf.is_empty()
+        });
+        self.draft_phrases.retain(|rc, by_surf| {
+            let before = by_surf.len();
+            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
+            if by_surf.len() != before {
+                removed = true;
+            }
+            !by_surf.is_empty()
+        });
+        self.global_habits.retain(|rc, by_surf| {
+            let before = by_surf.len();
+            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
+            if by_surf.len() != before {
+                removed = true;
+            }
+            !by_surf.is_empty()
+        });
+        self.ctx_habits.retain(|_, by_code| {
+            by_code.retain(|rc, by_surf| {
+                let before = by_surf.len();
+                by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
+                if by_surf.len() != before {
+                    removed = true;
+                }
+                !by_surf.is_empty()
+            });
+            !by_code.is_empty()
+        });
+        self.negative_feedback.retain(|rc, by_pair| {
+            let before = by_pair.len();
+            by_pair.retain(|(_, pref), _| !is_raw_code_surface_hidden_in_map(overrides, rc, pref));
+            if by_pair.len() != before {
+                removed = true;
+            }
+            !by_pair.is_empty()
+        });
+        if removed {
+            self.invalidate_all_top_k_cache();
+        }
+        removed
+    }
+
     pub(crate) fn collect_rescued_single_chars_for_code(
         &self,
         scheme: InputScheme,
@@ -8164,5 +8227,98 @@ mod tests {
             assert_eq!(st.query_span_delta(Some('看'), "skew", "词4990"), 0.0, "M7: displaced #10 must leave cached Top-10");
             assert_eq!(st.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX);
         }
+    }
+
+    #[test]
+    fn p1_3_round3_legacy_sqlite_v6_traditional_rows_purged_on_reopen() {
+        let db = TempDb::new("p1_3_r3_legacy_v6_reopen");
+        // 1. Initialize schema via UserStore, then close cleanly.
+        {
+            let st = UserStore::open(db.path()).unwrap();
+            st.flush_checked().unwrap();
+        }
+        // 2. Simulate a pre-R2 SQLite v6 DB containing Traditional learning rows across all
+        //    4 tables PLUS a canonical Hide (`代码`) and an older Traditional Pin (`代碼`).
+        {
+            let conn = rusqlite::Connection::open(db.path()).unwrap();
+            conn.execute(
+                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
+                 VALUES ('jpmn', '代碼', 4.5, 3, 10, 1700000001, 1, 4.5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO draft_phrases (raw_code, surface, hits, pending_jump, regime_tag, last_tick, updated_at, write_gen)
+                 VALUES ('jpmn', '代碼', 1, 2.0, 1, 10, 1700000002, 2)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen, orig_weight)
+                 VALUES ('jpmn', '', '代碼', 2, 1, 0, 2.5, 10, 1700000003, 3, 2.5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen, orig_weight)
+                 VALUES ('jpmn', '代马', '代碼', 2, 2.0, 10, 1700000004, 4, 2.0)",
+                [],
+            )
+            .unwrap();
+            // Older Traditional Pin vs newer canonical Hide in `candidate_overrides`.
+            conn.execute(
+                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                 VALUES ('jpmn', '代碼', 1, 1, 1700000005, 5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                 VALUES ('jpmn', '代码', 2, 0, 1700000010, 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 3. Reopen with UserStore: suppressed Traditional learning rows must be excluded from
+        //    HotCache, omitted from `.tigersync` export, and transactionally purged on disk.
+        {
+            let reopened = UserStore::open(db.path()).unwrap();
+            assert!(
+                reopened
+                    .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R3-#5: legacy Traditional personal_entity must be purged on reopen"
+            );
+            assert!(
+                reopened.lookup_draft_phrases("jpmn").is_empty(),
+                "R3-#5: legacy Traditional draft_phrase must be purged on reopen"
+            );
+            assert_eq!(reopened.query_span_delta(None, "jpmn", "代碼"), 0.0);
+            assert_eq!(reopened.paired_correction_delta("jpmn", "代碼"), 0.0);
+
+            let snap = reopened.export_sync_snapshot();
+            assert!(snap.personal_entities.is_empty(), "R3-#5: hidden legacy entity must not export");
+            assert!(snap.habits.is_empty(), "R3-#5: hidden legacy habit must not export");
+            assert!(snap.negative_feedback.is_empty(), "R3-#5: hidden legacy neg_feedback must not export");
+            assert_eq!(snap.candidate_overrides.len(), 1);
+            assert_eq!(snap.candidate_overrides[0].surface, "代码");
+            assert_eq!(snap.candidate_overrides[0].op_kind, CANDIDATE_OVERRIDE_OP_HIDE);
+
+            // Even after unhiding, the purged legacy rows must never resurrect.
+            assert!(reopened.unhide_candidate(InputScheme::Tiger, Some("jpmn"), "代码").unwrap());
+            reopened.flush_checked().unwrap();
+        }
+
+        let after_unhide = UserStore::open(db.path()).unwrap();
+        assert!(
+            after_unhide
+                .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                .is_empty(),
+            "R3-#5: purged legacy Traditional entity must stay deleted on disk after unhide+reopen"
+        );
+        assert!(after_unhide.lookup_draft_phrases("jpmn").is_empty());
+        assert_eq!(after_unhide.query_span_delta(None, "jpmn", "代碼"), 0.0);
+        assert_eq!(after_unhide.paired_correction_delta("jpmn", "代碼"), 0.0);
     }
 }

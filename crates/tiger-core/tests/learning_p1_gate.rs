@@ -1018,9 +1018,36 @@ fn p1_review_round2_trad_pin_store_purge_sync_pangu_and_amend_aux() {
         "R2-#3: no duplicate '代碼' after OpenCC S->T"
     );
 
+    // --- R3-#4: Unpinned Traditional duplicate FastPhrases must not shift an independent Pin slot ---
+    let mut eng3b = dual_scheme_engine();
+    eng3b.set_fast_phrases_for_scheme(
+        InputScheme::Tiger,
+        FastPhraseTable::from_tsv_for_scheme("jpmn\t代碼\njpmn\t代码\n", InputScheme::Tiger),
+    );
+    eng3b.pin_candidate_at(InputScheme::Tiger, "jpmn", "测试", 3).unwrap();
+    let mut s3b = Session::new(DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_user_learning: true,
+        enable_fast_phrases: true,
+        traditional_output: true,
+        ..DecodeConfig::default()
+    });
+    let snap3b = type_keys(&mut s3b, &eng3b, "jpmn");
+    assert_eq!(
+        snap3b.candidates.get(2).map(|c| c.text.as_str()),
+        Some("測試"),
+        "R3-#4: deduplicating unpinned Traditional duplicates before Pin placement must keep '測試' at slot #3, got {:?}",
+        snap3b.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        snap3b.candidates.iter().filter(|c| c.text == "代碼").count(),
+        1,
+        "R3-#4: unpinned '代碼'/'代码' must collapse to a single '代碼' entry"
+    );
+
     // --- R2-#4 & R2-#5: Traditional learning rows & sync-imported Traditional Pin canonicalized ---
     let db_dir = TempDirGuard::new("review_r2_4_5");
-    let db_path = db_dir.0.join("habits.db");
+    let db_path = db_dir.0.join("user_habits.db");
     {
         let mut eng45 = dual_scheme_engine();
         eng45.reopen_user_store(Some(&db_dir.0)).unwrap();
@@ -1093,13 +1120,18 @@ fn p1_review_round2_trad_pin_store_purge_sync_pangu_and_amend_aux() {
         );
         store.flush_checked().unwrap();
     }
-    // Cold SQLite reopen confirms Traditional entity was purged on disk too.
+    // Cold SQLite reopen confirms Traditional entity was purged on disk too (`user_habits.db`).
+    assert!(db_path.exists(), "R3-#5: reopen_user_store must have persisted user_habits.db");
     let reopened = UserStore::open(&db_path).unwrap();
     assert!(
         reopened
             .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
             .is_empty(),
         "R2-#4: SQLite cold reopen must not resurrect purged Traditional learning row"
+    );
+    assert!(
+        reopened.export_sync_snapshot().personal_entities.is_empty(),
+        "R2-#4: cold reopen sync export must not contain purged Traditional learning row"
     );
 
     // --- R2-#6: Scoped multi-span Hide (`wfrust -> 写 rust`) intercepts Pangu-spaced `jrwfrust` ---

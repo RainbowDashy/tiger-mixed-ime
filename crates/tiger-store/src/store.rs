@@ -15,7 +15,7 @@ use crate::{
     forget_bigram_target, traditional_to_simplified, traditional_to_simplified_cow, BigramSlot,
     CandidateOverrideSlot, DraftPhraseSlot, ForgetBigramTarget, HabitSlot, HotCache,
     NegFeedbackSlot, PersonalEntitySlot, RowMutation, SqliteBatchMutations,
-    MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
+    CANDIDATE_OVERRIDE_OP_HIDE, MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -803,60 +803,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                         )
                         .map_err(|e| format!("upsert candidate_override: {e}"))?;
                         if purge_hidden_learning {
-                            let canon_surf = traditional_to_simplified(&surface);
-                            if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
-                                for (table, col) in [
-                                    ("personal_entities", "surface"),
-                                    ("draft_phrases", "surface"),
-                                    ("code_habits", "surface"),
-                                    ("negative_feedback", "preferred_surface"),
-                                ] {
-                                    let select_sql = format!(
-                                        "SELECT DISTINCT {col} FROM {table} WHERE substr(raw_code, 1, 9) = 'mohu_zrm:'"
-                                    );
-                                    let mut stmt = tx.prepare(&select_sql).map_err(|e| format!("prepare global purge {table}: {e}"))?;
-                                    let matching: Vec<String> = stmt
-                                        .query_map([], |r| r.get::<_, String>(0))
-                                        .map_err(|e| format!("query global purge {table}: {e}"))?
-                                        .filter_map(Result::ok)
-                                        .filter(|s| traditional_to_simplified_cow(s).as_ref() == canon_surf.as_str())
-                                        .collect();
-                                    drop(stmt);
-                                    let del_sql = format!(
-                                        "DELETE FROM {table} WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND {col} = ?1"
-                                    );
-                                    for m in matching {
-                                        tx.execute(&del_sql, params![m])
-                                            .map_err(|e| format!("purge global hidden learning {table}: {e}"))?;
-                                    }
-                                }
-                            } else {
-                                for (table, col) in [
-                                    ("personal_entities", "surface"),
-                                    ("draft_phrases", "surface"),
-                                    ("code_habits", "surface"),
-                                    ("negative_feedback", "preferred_surface"),
-                                ] {
-                                    let select_sql = format!(
-                                        "SELECT DISTINCT {col} FROM {table} WHERE raw_code = ?1"
-                                    );
-                                    let mut stmt = tx.prepare(&select_sql).map_err(|e| format!("prepare purge {table}: {e}"))?;
-                                    let matching: Vec<String> = stmt
-                                        .query_map(params![&scheme_code], |r| r.get::<_, String>(0))
-                                        .map_err(|e| format!("query purge {table}: {e}"))?
-                                        .filter_map(Result::ok)
-                                        .filter(|s| traditional_to_simplified_cow(s).as_ref() == canon_surf.as_str())
-                                        .collect();
-                                    drop(stmt);
-                                    let del_sql = format!(
-                                        "DELETE FROM {table} WHERE raw_code = ?1 AND {col} = ?2"
-                                    );
-                                    for m in matching {
-                                        tx.execute(&del_sql, params![&scheme_code, m])
-                                            .map_err(|e| format!("purge hidden learning {table}: {e}"))?;
-                                    }
-                                }
-                            }
+                            purge_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
                         }
                         upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
                             .map_err(|e| format!("candidate_override hlc: {e}"))?;
@@ -1134,6 +1081,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
         }
     }
 
+    let mut had_non_canonical_overrides = false;
     for (sc, surf, op_kind, pin_slot, ts, wg) in query_rows(
         conn,
         "SELECT scheme_code, surface, op_kind, pin_slot, updated_at, write_gen FROM candidate_overrides",
@@ -1150,6 +1098,9 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
     )? {
         cache.hlc_observe(ts, wg);
         let canon_surf = traditional_to_simplified(surf.trim());
+        if canon_surf != surf {
+            had_non_canonical_overrides = true;
+        }
         if !sc.is_empty() && !canon_surf.is_empty() && op_kind <= 2 {
             let incoming = CandidateOverrideSlot { op_kind, pin_slot, updated_at: ts, write_gen: wg };
             let existing = cache.get_candidate_override(&sc, &canon_surf);
@@ -1159,9 +1110,116 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
         }
     }
 
+    // Reconcile legacy SQLite v6 databases where Traditional learning rows or non-canonical
+    // `candidate_overrides` keys survived alongside a canonical Hide: exclude them from `HotCache`
+    // and purge/canonicalize SQLite transactionally before rebuilding secondary indexes.
+    let purged_hidden_in_mem = cache.purge_all_active_hidden_learning_rows();
+    if had_non_canonical_overrides || purged_hidden_in_mem {
+        let active_hides: Vec<(String, String)> = cache
+            .candidate_overrides
+            .iter()
+            .flat_map(|(sc, by_surf)| {
+                by_surf.iter().filter_map(move |(surf, slot)| {
+                    (slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE).then(|| (sc.clone(), surf.clone()))
+                })
+            })
+            .collect();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("reconcile canonical overrides tx: {e}"))?;
+        if had_non_canonical_overrides {
+            tx.execute("DELETE FROM candidate_overrides", [])
+                .map_err(|e| format!("clear non-canonical candidate_overrides: {e}"))?;
+            for (sc, by_surf) in &cache.candidate_overrides {
+                for (surf, slot) in by_surf {
+                    tx.execute(
+                        "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            sc,
+                            surf,
+                            i64::from(slot.op_kind),
+                            i64::from(slot.pin_slot),
+                            slot.updated_at as i64,
+                            slot.write_gen as i64,
+                        ],
+                    )
+                    .map_err(|e| format!("rewrite canonical candidate_override: {e}"))?;
+                }
+            }
+        }
+        for (sc, surf) in &active_hides {
+            purge_hidden_learning_rows_tx(&tx, sc, surf)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("reconcile canonical overrides commit: {e}"))?;
+    }
+
     // M3: Do NOT destructively truncate `code_habits` on load; the Top-10 fanout bound is enforced
     // as a deterministic active scoring view (`is_in_top_k_habits`) so CRDT merges stay order-independent.
     cache.rebuild_reject_tail_index();
     cache.rebuild_rescue_indexes();
     Ok(cache)
+}
+
+fn purge_hidden_learning_rows_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scheme_code: &str,
+    surface: &str,
+) -> Result<(), String> {
+    let canon_surf = traditional_to_simplified(surface.trim());
+    if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
+        for (table, col) in [
+            ("personal_entities", "surface"),
+            ("draft_phrases", "surface"),
+            ("code_habits", "surface"),
+            ("negative_feedback", "preferred_surface"),
+        ] {
+            let select_sql = format!(
+                "SELECT DISTINCT {col} FROM {table} WHERE substr(raw_code, 1, 9) = 'mohu_zrm:'"
+            );
+            let mut stmt = tx
+                .prepare(&select_sql)
+                .map_err(|e| format!("prepare global purge {table}: {e}"))?;
+            let matching: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query global purge {table}: {e}"))?
+                .filter_map(Result::ok)
+                .filter(|s| traditional_to_simplified_cow(s).as_ref() == canon_surf.as_str())
+                .collect();
+            drop(stmt);
+            let del_sql = format!(
+                "DELETE FROM {table} WHERE substr(raw_code, 1, 9) = 'mohu_zrm:' AND {col} = ?1"
+            );
+            for m in matching {
+                tx.execute(&del_sql, params![m])
+                    .map_err(|e| format!("purge global hidden learning {table}: {e}"))?;
+            }
+        }
+    } else {
+        for (table, col) in [
+            ("personal_entities", "surface"),
+            ("draft_phrases", "surface"),
+            ("code_habits", "surface"),
+            ("negative_feedback", "preferred_surface"),
+        ] {
+            let select_sql = format!("SELECT DISTINCT {col} FROM {table} WHERE raw_code = ?1");
+            let mut stmt = tx
+                .prepare(&select_sql)
+                .map_err(|e| format!("prepare purge {table}: {e}"))?;
+            let matching: Vec<String> = stmt
+                .query_map(params![scheme_code], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query purge {table}: {e}"))?
+                .filter_map(Result::ok)
+                .filter(|s| traditional_to_simplified_cow(s).as_ref() == canon_surf.as_str())
+                .collect();
+            drop(stmt);
+            let del_sql = format!("DELETE FROM {table} WHERE raw_code = ?1 AND {col} = ?2");
+            for m in matching {
+                tx.execute(&del_sql, params![scheme_code, m])
+                    .map_err(|e| format!("purge hidden learning {table}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }

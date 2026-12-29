@@ -837,6 +837,13 @@ impl PendingNeuralInput {
     }
 }
 
+#[derive(Default)]
+struct DisplayedCandidateState {
+    candidates: Vec<CandidateView>,
+    override_rev: u64,
+    pending_refined: Option<(u64, u64, Vec<CandidateView>)>,
+}
+
 pub struct Session {
     config: DecodeConfig,
     atoms: Vec<InputAtom>,
@@ -862,13 +869,12 @@ pub struct Session {
     pending_amends_gen: u64,
     last_stage1_candidates: Vec<CandidateView>,
     /// Most recent Normal-mode full candidate list actually delivered to the client (Stage-1,
-    /// synchronous 3g/5g, or acknowledged Stage-2) paired with `UserStore::override_revision()` so
-    /// out-of-band Pin/Hide changes never silently commit a shifted slot index before UI refresh.
-    last_displayed_candidates: Vec<CandidateView>,
-    last_displayed_override_rev: u64,
-    /// Pending background Stage-2 candidate list awaiting client display acknowledgment via
-    /// `acknowledge_refined_display(revision)` (`poll_refined` / `ack_refined`).
-    pending_refined_display_candidates: Option<(u64, u64, Vec<CandidateView>)>,
+    /// synchronous 3g/5g, acknowledged Stage-2, or explicit `snapshot()` refresh) paired with
+    /// `UserStore::override_revision()`, plus any pending background Stage-2 list awaiting
+    /// display acknowledgment via `acknowledge_refined_display(revision)`.
+    /// Wrapped in a leaf `Mutex` so `Session::snapshot(&self, engine)` refreshes display state
+    /// without altering its `&self` API.
+    displayed_state: std::sync::Mutex<DisplayedCandidateState>,
     last_step_telemetry: DecodeStepTelemetry,
     revision: u64,
     /// Diagnostic read-only probe flag (R-M7): suppresses all `UserStore` mutations and `commit_tick`
@@ -908,9 +914,7 @@ impl Session {
             last_commit: None, pending_retype: None, pending_amends: Vec::new(),
             composition_gen: 0, pending_amends_gen: 0,
             last_stage1_candidates: Vec::new(),
-            last_displayed_candidates: Vec::new(),
-            last_displayed_override_rev: 0,
-            pending_refined_display_candidates: None,
+            displayed_state: std::sync::Mutex::new(DisplayedCandidateState::default()),
             last_step_telemetry: DecodeStepTelemetry::default(), revision: 0,
             readonly_store: false,
             suppress_drafts_for_audit: false,
@@ -992,6 +996,27 @@ impl Session {
         self.amend_warning = None;
     }
 
+    #[inline]
+    fn set_displayed_candidates(&self, candidates: Vec<CandidateView>, override_rev: u64) {
+        let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+        ds.candidates = candidates;
+        ds.override_rev = override_rev;
+        ds.pending_refined = None;
+    }
+
+    #[inline]
+    fn clear_displayed_candidates(&self) {
+        let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+        ds.candidates.clear();
+        ds.pending_refined = None;
+    }
+
+    #[inline]
+    fn set_pending_refined_display(&self, revision: u64, override_rev: u64, candidates: Vec<CandidateView>) {
+        let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+        ds.pending_refined = Some((revision, override_rev, candidates));
+    }
+
     /// Acknowledge that the UI has displayed the refined Stage-2 snapshot at `acked_revision`:
     /// promotes any deferred Layer-2 hold transition into `AmendState::CapsuleAux2Hold` and
     /// releases preserved Stage-1 WYSIWYG shortlists/patches (R2-P0-2 / R2-P1-3).
@@ -999,10 +1024,13 @@ impl Session {
         if self.revision != acked_revision {
             return;
         }
-        if let Some((rev, ov_rev, cands)) = self.pending_refined_display_candidates.take() {
-            if rev == acked_revision {
-                self.last_displayed_candidates = cands;
-                self.last_displayed_override_rev = ov_rev;
+        {
+            let mut ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((rev, ov_rev, cands)) = ds.pending_refined.take() {
+                if rev == acked_revision {
+                    ds.candidates = cands;
+                    ds.override_rev = ov_rev;
+                }
             }
         }
         if let Some(hold) = self.pending_unpolled_aux2_hold.take() {
@@ -1398,8 +1426,7 @@ impl Session {
         self.decode_cache.trim_idle(false);
         self.refined_exact_cache = None;
         self.clear_stage1_display_cache();
-        self.last_displayed_candidates.clear();
-        self.pending_refined_display_candidates = None;
+        self.clear_displayed_candidates();
     }
 
     #[inline]
@@ -1818,33 +1845,29 @@ impl Session {
                     return Some(preview);
                 }
                 Aux2ResolveStatus::Applied(added_meta) => {
+                    let ov_rev = engine.store.override_revision();
                     let decoded = self.decode_segments(engine, &parsed.segments, live_entities, cancel_token, None);
                     if cancel_token.is_some_and(|c| c.is_cancelled()) { return None; }
                     self.apply_aux2_cascade_after_decode(added_meta, &decoded);
                     let elapsed_us = t0.elapsed_us();
                     self.last_decode_us = elapsed_us;
                     let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
-                    self.last_displayed_candidates = decoded.candidates.clone();
-                    self.last_displayed_override_rev = engine.store.override_revision();
-                    self.pending_refined_display_candidates = None;
+                    self.set_displayed_candidates(decoded.candidates.clone(), ov_rev);
                     return Some(self.build_paged_snapshot(
-                        parsed, decoded, elapsed_us, None, Stage1CachePolicy::Preserve, false, eff_scheme,
-                        engine.store.override_revision(),
+                        parsed, decoded, elapsed_us, None, Stage1CachePolicy::Preserve, false, eff_scheme, ov_rev,
                     ));
                 }
             }
         }
+        let ov_rev = engine.store.override_revision();
         let decoded = self.decode_segments(engine, &parsed.segments, live_entities, cancel_token, None);
         if cancel_token.is_some_and(|c| c.is_cancelled()) { return None; }
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
-        self.last_displayed_candidates = decoded.candidates.clone();
-        self.last_displayed_override_rev = engine.store.override_revision();
-        self.pending_refined_display_candidates = None;
+        self.set_displayed_candidates(decoded.candidates.clone(), ov_rev);
         Some(self.build_paged_snapshot(
-            parsed, decoded, elapsed_us, None, Stage1CachePolicy::Preserve, false, eff_scheme,
-            engine.store.override_revision(),
+            parsed, decoded, elapsed_us, None, Stage1CachePolicy::Preserve, false, eff_scheme, ov_rev,
         ))
     }
 
@@ -1932,7 +1955,7 @@ impl Session {
                 self.refined_exact_cache = Some(exact_cache);
                 self.last_decode_us = output.elapsed_us;
                 let ov_rev = engine.store.override_revision();
-                self.pending_refined_display_candidates = Some((output.revision, ov_rev, decoded.candidates.clone()));
+                self.set_pending_refined_display(output.revision, ov_rev, decoded.candidates.clone());
                 Some(self.build_paged_snapshot(
                     parsed, decoded, output.elapsed_us, None, Stage1CachePolicy::Preserve, false, eff_scheme, ov_rev,
                 ))
@@ -1981,6 +2004,7 @@ impl Session {
             let decode_us = if self.last_decode_us > 0 { self.last_decode_us } else { t0.elapsed_us() };
             return self.build_amend_mode_snapshot(&parsed, decode_us, self.last_committed.clone(), false, engine).0;
         }
+        let ov_rev = engine.store.override_revision();
         let constraints = self.active_constraints();
         let mut decoded = run_lattice_decode(
             engine, &self.config, &self.committed_history, &parsed.segments,
@@ -1995,6 +2019,11 @@ impl Session {
             .first()
             .map(|c| compute_span_key_intervals(&c.spans))
             .unwrap_or_default();
+        if self.atoms.is_empty() {
+            self.set_displayed_candidates(Vec::new(), ov_rev);
+        } else {
+            self.set_displayed_candidates(decoded.candidates.clone(), ov_rev);
+        }
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
         let mut snap = SessionSnapshot {
             committed: self.last_committed.clone(), committed_history: self.committed_history.clone(),
@@ -2006,6 +2035,17 @@ impl Session {
         };
         self.decorate_normal_snapshot(&mut snap, &suspect_mask, &top1_intervals);
         snap
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn snapshot_and_ack_display(&mut self, engine: &Engine) -> (SessionSnapshot, bool) {
+        let snap = self.snapshot(engine);
+        if !self.in_amend_mode() && self.pending_unpolled_aux2_hold.is_none() {
+            self.clear_stage1_display_cache();
+            (snap, true)
+        } else {
+            (snap, false)
+        }
     }
 
     fn compute_normal_suspect_mask(
@@ -2107,12 +2147,10 @@ impl Session {
             Stage1CachePolicy::Preserve => take_page(&mut decoded.candidates, self.config.page_size, self.page_index),
             Stage1CachePolicy::Clear => {
                 self.clear_stage1_display_cache();
-                self.pending_refined_display_candidates = None;
                 if self.atoms.is_empty() {
-                    self.last_displayed_candidates.clear();
+                    self.set_displayed_candidates(Vec::new(), override_rev);
                 } else {
-                    self.last_displayed_candidates = decoded.candidates.clone();
-                    self.last_displayed_override_rev = override_rev;
+                    self.set_displayed_candidates(decoded.candidates.clone(), override_rev);
                 }
                 take_page(&mut decoded.candidates, self.config.page_size, self.page_index)
             }
@@ -2123,9 +2161,7 @@ impl Session {
                 let start = clamped_idx * ps;
                 let end = (start + ps).min(total);
                 let page = if start < total { decoded.candidates[start..end].to_vec() } else { Vec::new() };
-                self.last_displayed_candidates = decoded.candidates.clone();
-                self.last_displayed_override_rev = override_rev;
-                self.pending_refined_display_candidates = None;
+                self.set_displayed_candidates(decoded.candidates.clone(), override_rev);
                 self.last_stage1_candidates = decoded.candidates;
                 self.last_stage1_pinned_patches = Some(self.pinned_patches.clone());
                 (clamped_idx, total_pages, page)
@@ -2208,6 +2244,7 @@ impl Session {
         }) {
             return decoded;
         }
+        self.refined_exact_cache = None;
         let target_cache: &mut IncrementalDecodeCache = match full_cache.as_deref_mut() {
             Some(ext) => ext,
             None => &mut self.decode_cache,
@@ -2231,24 +2268,29 @@ impl Session {
         &mut self, engine: &Engine, segments: &[LatticeSegment],
         live_entities: Option<&HashMap<String, f64>>, cancel_token: Option<NeuralCancelToken<'_>>,
         page_index: usize, mut full_cache: Option<&mut IncrementalDecodeCache>,
-    ) -> (usize, usize, DecodeOutput) {
+    ) -> (usize, usize, DecodeOutput, bool) {
         if self.refined_exact_cache.is_some() && !cancel_token.is_some_and(|c| c.is_cancelled()) {
-            if let Some(paged) = self.lookup_exact_cached_decode_paged(
+            if let Some((p, tp, out, from_refined)) = self.lookup_exact_cached_decode_paged(
                 engine, segments, live_entities, page_index, full_cache.as_deref(),
             ) {
-                return paged;
+                if !from_refined {
+                    self.refined_exact_cache = None;
+                }
+                return (p, tp, out, from_refined);
             }
+            self.refined_exact_cache = None;
         }
         let constraints = self.active_constraints();
         let target_cache: &mut IncrementalDecodeCache = match full_cache.as_deref_mut() {
             Some(ext) => ext,
             None => &mut self.decode_cache,
         };
-        run_lattice_decode_paged(
+        let (p, tp, out) = run_lattice_decode_paged(
             engine, &self.config, &self.committed_history,
             segments, live_entities, cancel_token, false, self.suppress_drafts_for_audit,
             &constraints, Some(target_cache), page_index,
-        )
+        );
+        (p, tp, out, false)
     }
 
     fn decode_segments_with_mode(
@@ -2257,9 +2299,13 @@ impl Session {
         fast_preedit: bool, mut full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> DecodeOutput {
         if !fast_preedit && self.refined_exact_cache.is_some() && !cancel_token.is_some_and(|c| c.is_cancelled()) {
-            if let Some(decoded) = self.lookup_exact_cached_decode(engine, segments, live_entities, full_cache.as_deref()) {
+            if let Some((decoded, from_refined)) = self.lookup_exact_cached_decode(engine, segments, live_entities, full_cache.as_deref()) {
+                if !from_refined {
+                    self.refined_exact_cache = None;
+                }
                 return decoded;
             }
+            self.refined_exact_cache = None;
         }
         let constraints = self.active_constraints();
         let target_cache: &mut IncrementalDecodeCache = if fast_preedit {
@@ -2281,7 +2327,7 @@ impl Session {
     fn lookup_exact_cached_decode(
         &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
         full_cache: Option<&IncrementalDecodeCache>,
-    ) -> Option<DecodeOutput> {
+    ) -> Option<(DecodeOutput, bool)> {
         let constraints = self.active_constraints();
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
@@ -2291,23 +2337,27 @@ impl Session {
             compound2_override, suppress_drafts: self.suppress_drafts_for_audit,
             amend_constraints: &constraints,
         };
+        if let Some(hit) = self.refined_exact_cache.as_ref().and_then(|c| {
+            c.lookup_exact_full(
+                segments, &self.committed_history, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras,
+            )
+        }) {
+            return Some((hit, true));
+        }
         let active_full = full_cache.unwrap_or(&self.decode_cache);
-        self.refined_exact_cache
-            .as_ref()
-            .and_then(|c| c.lookup_exact_full(
+        active_full
+            .lookup_exact_full(
                 segments, &self.committed_history, &self.config,
                 &engine.store, pack_revision, engine.engine_revision(), &extras,
-            ))
-            .or_else(|| active_full.lookup_exact_full(
-                segments, &self.committed_history, &self.config,
-                &engine.store, pack_revision, engine.engine_revision(), &extras,
-            ))
+            )
+            .map(|hit| (hit, false))
     }
 
     fn lookup_exact_cached_decode_paged(
         &self, engine: &Engine, segments: &[LatticeSegment], live_entities: Option<&HashMap<String, f64>>,
         page_index: usize, full_cache: Option<&IncrementalDecodeCache>,
-    ) -> Option<(usize, usize, DecodeOutput)> {
+    ) -> Option<(usize, usize, DecodeOutput, bool)> {
         let constraints = self.active_constraints();
         let (dict, compound2_override) = engine.dict_and_compound2_for_scheme(self.config.input_scheme);
         let (_, pack_revision) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
@@ -2317,17 +2367,21 @@ impl Session {
             compound2_override, suppress_drafts: self.suppress_drafts_for_audit,
             amend_constraints: &constraints,
         };
+        if let Some((p, tp, hit)) = self.refined_exact_cache.as_ref().and_then(|c| {
+            c.lookup_exact_full_paged(
+                segments, &self.committed_history, &self.config,
+                &engine.store, pack_revision, engine.engine_revision(), &extras, page_index,
+            )
+        }) {
+            return Some((p, tp, hit, true));
+        }
         let active_full = full_cache.unwrap_or(&self.decode_cache);
-        self.refined_exact_cache
-            .as_ref()
-            .and_then(|c| c.lookup_exact_full_paged(
+        active_full
+            .lookup_exact_full_paged(
                 segments, &self.committed_history, &self.config,
                 &engine.store, pack_revision, engine.engine_revision(), &extras, page_index,
-            ))
-            .or_else(|| active_full.lookup_exact_full_paged(
-                segments, &self.committed_history, &self.config,
-                &engine.store, pack_revision, engine.engine_revision(), &extras, page_index,
-            ))
+            )
+            .map(|(p, tp, hit)| (p, tp, hit, false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2388,20 +2442,29 @@ impl Session {
         let should_defer = defer_neural_on_preedit && engine.has_neural() && self.last_committed.is_none()
             && !self.atoms.is_empty() && is_composing_mode(parsed.structural_mode);
         let effective_cancel = if should_defer { Some(skip_neural_token()) } else { cancel_token };
+        let ov_rev = engine.store.override_revision();
         if !should_defer && self.page_index == 0 {
-            let (page_index, total_pages, decoded) = self.decode_segments_paged(
+            let (page_index, total_pages, decoded, from_refined_cache) = self.decode_segments_paged(
                 engine, &parsed.segments, live_entities, effective_cancel, 0, full_cache.as_deref_mut(),
             );
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             let committed = self.last_committed.clone();
             let mode = resolve_effective_mode(&parsed, &decoded);
-            let full_cands_ref: &[CandidateView] = self
-                .refined_exact_cache
-                .as_ref()
-                .and_then(|c| c.last_output_ref())
-                .or_else(|| full_cache.as_deref().unwrap_or(&self.decode_cache).last_output_ref())
-                .map_or(decoded.candidates.as_slice(), |o| o.candidates.as_slice());
+            let full_cands_ref: &[CandidateView] = if decoded.active_key_count == 0 {
+                decoded.candidates.as_slice()
+            } else if from_refined_cache {
+                self.refined_exact_cache
+                    .as_ref()
+                    .and_then(|c| c.last_output_ref())
+                    .map_or(decoded.candidates.as_slice(), |o| o.candidates.as_slice())
+            } else {
+                full_cache
+                    .as_deref()
+                    .unwrap_or(&self.decode_cache)
+                    .last_output_ref()
+                    .map_or(decoded.candidates.as_slice(), |o| o.candidates.as_slice())
+            };
             let suspect_mask = self.compute_normal_suspect_mask(mode, full_cands_ref, decoded.active_key_count, eff_scheme);
             let top1_intervals = if self.pinned_patches.is_empty() {
                 Vec::new()
@@ -2413,9 +2476,7 @@ impl Session {
                     .unwrap_or_default()
             };
             let full_displayed = full_cands_ref.to_vec();
-            self.last_displayed_candidates = full_displayed;
-            self.last_displayed_override_rev = engine.store.override_revision();
-            self.pending_refined_display_candidates = None;
+            self.set_displayed_candidates(full_displayed, ov_rev);
             return self.build_snapshot_from_page(
                 parsed, decoded, page_index, total_pages, elapsed_us, committed, false,
                 &suspect_mask, &top1_intervals,
@@ -2429,8 +2490,7 @@ impl Session {
         let policy = if should_defer { Stage1CachePolicy::StoreDeferred } else { Stage1CachePolicy::Clear };
         let committed = self.last_committed.clone();
         self.build_paged_snapshot(
-            parsed, decoded, elapsed_us, committed, policy, should_defer, eff_scheme,
-            engine.store.override_revision(),
+            parsed, decoded, elapsed_us, committed, policy, should_defer, eff_scheme, ov_rev,
         )
     }
 
@@ -2449,11 +2509,14 @@ impl Session {
         self.last_event_note = if delta > 0 { "PageNext: advanced candidate page" } else { "PagePrev: moved to previous candidate page" }.to_string();
         let parsed = parse_atoms(&self.atoms);
         let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
-        if let Some(decoded) = self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref()) {
+        let ov_rev = engine.store.override_revision();
+        if let Some((decoded, from_refined)) = self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref()) {
+            if !from_refined {
+                self.refined_exact_cache = None;
+            }
             let committed = self.last_committed.clone();
             return self.build_paged_snapshot(
-                parsed, decoded, 0, committed, Stage1CachePolicy::Clear, false, eff_scheme,
-                engine.store.override_revision(),
+                parsed, decoded, 0, committed, Stage1CachePolicy::Clear, false, eff_scheme, ov_rev,
             );
         }
         self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, defer_neural_on_preedit, full_cache)
@@ -2777,15 +2840,23 @@ impl Session {
         // Stage-1 preview (which both degrades accuracy and records a spurious habit override
         // whenever Stage-1 differs from Stage-2). Preserve WYSIWYG Stage-1 pinning for explicit
         // non-top-1 selections (`page_index > 0 || index > 1`).
+        let is_unacked_stage1_top1 = client_saw_stage1_only && self.page_index == 0 && index == 1;
         let pin_wysiwyg = client_saw_stage1_only
             && (self.page_index > 0 || index > 1)
             && !self.last_stage1_candidates.is_empty();
         // Out-of-band Pin/Hide override change after the UI rendered its current candidate list
-        // (covers acknowledged Stage-2 AND synchronous 3g/5g snapshots): anchor numbered selection
-        // to the actually displayed list (revalidated against active Hide rules) so a newly pinned
-        // or displaced slot never commits the wrong candidate before the UI refreshes.
-        let override_stale = self.last_displayed_override_rev != engine.store.override_revision()
-            && !self.last_displayed_candidates.is_empty();
+        // (covers acknowledged Stage-2, synchronous 3g/5g, and explicit `snapshot()` refreshes):
+        // anchor numbered selection to the actually displayed list (revalidated against active Hide
+        // rules) so a newly pinned or displaced slot never commits the wrong candidate before the UI
+        // refreshes. Never activate stale-display anchoring for unacknowledged Stage-1 page-0 #1 so
+        // unrelated overrides cannot break Stage-2 commit parity with `Space`.
+        let (displayed_ov_rev, displayed_has_cands) = {
+            let ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+            (ds.override_rev, !ds.candidates.is_empty())
+        };
+        let override_stale = !is_unacked_stage1_top1
+            && displayed_ov_rev != engine.store.override_revision()
+            && displayed_has_cands;
         let pinned_s1 = if pin_wysiwyg {
             let total = self.last_stage1_candidates.len();
             let cand = checked_page_slot(self.page_index, ps, index, total)
@@ -2793,9 +2864,10 @@ impl Session {
                 .cloned();
             Some((total, cand, true))
         } else if override_stale {
-            let total = self.last_displayed_candidates.len();
+            let ds = self.displayed_state.lock().unwrap_or_else(|p| p.into_inner());
+            let total = ds.candidates.len();
             let cand = checked_page_slot(self.page_index, ps, index, total)
-                .and_then(|gi| self.last_displayed_candidates.get(gi))
+                .and_then(|gi| ds.candidates.get(gi))
                 .cloned();
             Some((total, cand, false))
         } else {
