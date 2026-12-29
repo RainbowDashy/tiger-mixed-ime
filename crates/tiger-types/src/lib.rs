@@ -677,3 +677,14 @@ pub struct PollRefinedResponse {
     pub ready: bool,
     pub snapshot: Option<SessionSnapshot>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AckRefinedRequest {
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckRefinedResponse {
+    pub acked: bool,
+}

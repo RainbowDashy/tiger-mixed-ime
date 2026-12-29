@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tiger_core::{AsyncEngineHost, Engine, ModelSelection};
 use tiger_server::http::{
@@ -15,9 +16,18 @@ use tiger_server::http::{
 };
 use tiger_server::routes;
 use tiger_types::{
-    map_sequence_char, BatchKeysRequest, BatchKeysResponse, InitResponse, InputScheme, KeyAction,
-    LookupRequest, LookupResponse, PollRefinedRequest, PollRefinedResponse, ResetRequest,
+    map_sequence_char, AckRefinedRequest, AckRefinedResponse, BatchKeysRequest, BatchKeysResponse,
+    InitResponse, InputScheme, KeyAction, LookupRequest, LookupResponse, PollRefinedRequest,
+    PollRefinedResponse, ResetRequest,
 };
+
+#[derive(Deserialize)]
+struct KeyRequestPayload {
+    #[serde(flatten)]
+    action: KeyAction,
+    #[serde(default)]
+    ack_refined_revision: Option<u64>,
+}
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -158,18 +168,38 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
             ),
             None => HttpResponse::error(500, "Internal Server Error", "Sandbox session missing"),
         },
-        ("POST", "/api/key") => match parse_json::<KeyAction>(&req.body, "KeyAction") {
-            Ok(action) => snap_or_500(state.host.process_key(sid, action, false)),
+        ("POST", "/api/key") => match parse_json::<KeyRequestPayload>(&req.body, "KeyAction") {
+            Ok(payload) => {
+                if let Some(ack_rev) = payload.ack_refined_revision {
+                    let _ = state.host.ack_refined(sid, ack_rev);
+                }
+                snap_or_500(state.host.process_key(sid, payload.action, false))
+            }
             Err(resp) => resp,
         },
-        ("POST", "/api/key_fast") => match parse_json::<KeyAction>(&req.body, "KeyAction") {
-            Ok(action) => snap_or_500(state.host.process_key_fast(sid, action, false)),
+        ("POST", "/api/key_fast") => match parse_json::<KeyRequestPayload>(&req.body, "KeyAction") {
+            Ok(payload) => {
+                if let Some(ack_rev) = payload.ack_refined_revision {
+                    let _ = state.host.ack_refined(sid, ack_rev);
+                }
+                snap_or_500(state.host.process_key_fast(sid, payload.action, false))
+            }
             Err(resp) => resp,
         },
         ("POST", "/api/poll_refined") => match parse_json_or_default::<PollRefinedRequest>(&req.body, "poll_refined") {
             Ok(r) => {
-                let snapshot = state.host.poll_refined(sid, r.after_revision);
+                // Use unacked delivery over HTTP so an in-flight poll response never promotes
+                // `CapsuleAux2Hold` before the browser confirms displaying it via `/api/ack_refined`
+                // or `ack_refined_revision` on the subsequent keystroke.
+                let snapshot = state.host.poll_refined_unacked(sid, r.after_revision);
                 HttpResponse::json(200, "OK", &PollRefinedResponse { ready: snapshot.is_some(), snapshot })
+            }
+            Err(resp) => resp,
+        },
+        ("POST", "/api/ack_refined") => match parse_json_or_default::<AckRefinedRequest>(&req.body, "ack_refined") {
+            Ok(r) => {
+                let acked = state.host.ack_refined(sid, r.revision);
+                HttpResponse::json(200, "OK", &AckRefinedResponse { acked })
             }
             Err(resp) => resp,
         },
@@ -714,5 +744,158 @@ mod tests {
         assert_eq!(body.steps[6].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
         assert_eq!(body.steps[6].candidates[0].text, "开设");
         assert_eq!(body.final_snapshot.committed.as_deref(), Some("开设"));
+    }
+
+    #[test]
+    fn routes_http_poll_refined_unacked_hold_allows_continuation_until_acked() {
+        // 1. Deterministic synthetic MohuZrm + neural test:
+        //    `abcd<TAB>sw` triggers post-Stage-2 `CapsuleAux2Hold`. Calling `POST /api/poll_refined`
+        //    WITHOUT acknowledging must keep the session in Normal mode so concurrent continuation
+        //    typing `ef<SPC>` is accepted and commits all 3 chars (`丙乙己`), whereas acknowledging
+        //    via `ack_refined_revision` (or `/api/ack_refined`) activates `CapsuleAux2Hold` so
+        //    digit `2` confirms held candidate `甲丁`.
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "甲\t500000\tabaa\n",
+            "丙\t450000\tabsb\n",
+            "戊\t400000\tabsw\n",
+            "乙\t500000\tcdaa\n",
+            "丁\t120000\tcdsw\n",
+            "己\t500000\tefaa\n",
+        );
+        let mohu_lm = concat!(
+            "U\t甲\t-3.5\nU\t丙\t-3.6\nU\t戊\t-4.0\nU\t乙\t-3.5\nU\t丁\t-9.5\nU\t己\t-3.5\n",
+            "B\t甲乙\t-1.0\nW\t甲乙\t2.4\n",
+            "B\t丙乙\t-1.1\nW\t丙乙\t2.2\n",
+            "B\t戊乙\t-1.5\nW\t戊乙\t1.5\n",
+            "B\t乙己\t-1.0\nW\t乙己\t2.4\n",
+        );
+        let mut engine = Engine::from_parts_for_scheme(
+            mohu_yaml,
+            "go\tgo\t-5.8\t1\n",
+            mohu_lm,
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        let nn_bytes = build_test_tgrnn01_bytes(
+            &['甲', '丙', '戊', '乙', '丁', '己'],
+            &[(6, 15.0), (7, 15.0), (8, -5.0), (9, 15.0), (10, 15.0), (11, 15.0)],
+        );
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
+        let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
+        let cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_fast_phrases: false,
+            enable_smart_amend: true,
+            enable_user_learning: false,
+            ..DecodeConfig::default()
+        };
+        let sid = host.create_session(cfg.clone());
+        let state = make_state(host.clone(), sid, locate_data_dir(None));
+
+        let post_key = |st: &AppState, body: Value| -> SessionSnapshot {
+            let r = route_request(st, &req("POST", "/api/key_fast", &serde_json::to_vec(&body).unwrap()));
+            assert_eq!(r.status, 200);
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        let wait_poll = |st: &AppState, rev: u64| -> SessionSnapshot {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let r = route_request(
+                    st,
+                    &req("POST", "/api/poll_refined", &serde_json::to_vec(&json!({ "after_revision": rev })).unwrap()),
+                );
+                assert_eq!(r.status, 200);
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                if v["ready"] == Value::Bool(true) {
+                    return serde_json::from_value(v["snapshot"].clone()).unwrap();
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for /api/poll_refined");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // Case A: `/api/poll_refined` returns CapsuleAux2Hold (in-flight on network), NOT acked ->
+        // concurrent continuation `ef<SPC>` stays in Normal and commits all 3 chars (`丙乙己`).
+        for ch in "abcd".chars() {
+            let _ = post_key(&state, json!({ "type": "char", "ch": ch }));
+        }
+        let _ = post_key(&state, json!({ "type": "tab" }));
+        let a1 = post_key(&state, json!({ "type": "char", "ch": "s" }));
+        let _ = wait_poll(&state, a1.revision);
+        let _ = route_request(&state, &req("POST", "/api/ack_refined", &serde_json::to_vec(&json!({ "revision": a1.revision })).unwrap()));
+        let a2 = post_key(&state, json!({ "type": "char", "ch": "w" }));
+        let polled_hold = wait_poll(&state, a2.revision);
+        assert_eq!(
+            polled_hold.amend_ui.as_ref().map(|u| u.phase),
+            Some(tiger_types::AmendPhase::CapsuleAux2Hold),
+            "/api/poll_refined must deliver CapsuleAux2Hold preview"
+        );
+        // Simulate poll response still in flight (NO ack_refined / NO ack_refined_revision):
+        let cont_e = post_key(&state, json!({ "type": "char", "ch": "e" }));
+        assert_eq!(cont_e.raw_display, "abcde", "unacked HTTP poll_refined must not block continuation `e`");
+        let cont_f = post_key(&state, json!({ "type": "char", "ch": "f" }));
+        assert_eq!(cont_f.raw_display, "abcdef");
+        let comm_ef = post_key(&state, json!({ "type": "space" }));
+        assert_eq!(
+            comm_ef.committed.as_deref(),
+            Some("丙乙己"),
+            "unacked HTTP poll_refined + `ef<SPC>` must commit safe default + `己`"
+        );
+
+        // Case B: Client receives `/api/poll_refined` and acknowledges via `ack_refined_revision` ->
+        // digit `2` confirms held candidate `甲丁`!
+        let _ = route_request(&state, &req("POST", "/api/reset", br#"{"clear_history":true}"#));
+        for ch in "abcd".chars() {
+            let _ = post_key(&state, json!({ "type": "char", "ch": ch }));
+        }
+        let _ = post_key(&state, json!({ "type": "tab" }));
+        let a1_b = post_key(&state, json!({ "type": "char", "ch": "s" }));
+        let _ = wait_poll(&state, a1_b.revision);
+        let _ = route_request(&state, &req("POST", "/api/ack_refined", &serde_json::to_vec(&json!({ "revision": a1_b.revision })).unwrap()));
+        let a2_b = post_key(&state, json!({ "type": "char", "ch": "w" }));
+        let polled_hold_b = wait_poll(&state, a2_b.revision);
+        assert_eq!(polled_hold_b.amend_ui.as_ref().map(|u| u.phase), Some(tiger_types::AmendPhase::CapsuleAux2Hold));
+        let confirm2 = post_key(&state, json!({
+            "type": "select_candidate",
+            "index": 2,
+            "ack_refined_revision": polled_hold_b.revision
+        }));
+        assert_eq!(
+            confirm2.candidates[0].text, "甲丁",
+            "acknowledged HTTP hold + digit 2 must confirm held candidate 甲丁"
+        );
+
+        // 2. Real workspace MohuZrm + neural check (`uiui<TAB>ac` -> unacked `/api/poll_refined` ->
+        //    rapid `de<SPC>` must retain `de` and commit 3-char `适时地`, never dropping `de`).
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if data_dir.join("mohu_zrm.dict.yaml").is_file() {
+            let real_eng = Engine::load_from_dir_in_memory_store(&data_dir).expect("load in-memory engine");
+            if real_eng.has_neural() {
+                let r_host = Arc::new(AsyncEngineHost::new(Arc::new(real_eng)));
+                let r_sid = r_host.create_session(cfg);
+                let r_state = make_state(r_host, r_sid, data_dir);
+                for ch in "uiui".chars() {
+                    let _ = post_key(&r_state, json!({ "type": "char", "ch": ch }));
+                }
+                let _ = post_key(&r_state, json!({ "type": "tab" }));
+                let r_a1 = post_key(&r_state, json!({ "type": "char", "ch": "a" }));
+                let _ = wait_poll(&r_state, r_a1.revision);
+                let _ = route_request(&r_state, &req("POST", "/api/ack_refined", &serde_json::to_vec(&json!({ "revision": r_a1.revision })).unwrap()));
+                let r_a2 = post_key(&r_state, json!({ "type": "char", "ch": "c" }));
+                let _ = wait_poll(&r_state, r_a2.revision);
+                // Do NOT acknowledge poll_refined -> continue typing `de<SPC>`!
+                let after_d = post_key(&r_state, json!({ "type": "char", "ch": "d" }));
+                assert_eq!(after_d.raw_display, "uiuid");
+                let after_e = post_key(&r_state, json!({ "type": "char", "ch": "e" }));
+                assert_eq!(after_e.raw_display, "uiuide");
+                let comm_de = post_key(&r_state, json!({ "type": "space" }));
+                assert_eq!(
+                    comm_de.committed.as_deref(),
+                    Some("适时地"),
+                    "real MohuZrm+neural: unacked HTTP poll_refined + `de<SPC>` must commit `适时地`"
+                );
+            }
+        }
     }
 }

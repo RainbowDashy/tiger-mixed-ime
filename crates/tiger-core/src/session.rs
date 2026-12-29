@@ -4877,33 +4877,31 @@ impl Session {
         decoded
     }
 
-    /// P1-6: Ensure amend-mode entry (`Tab` / `Left`) always operates on a `FastPhrase`-free lattice baseline.
+    /// P1-6 & Final-P1-1: Produce a `FastPhrase`-free lattice baseline for amend-mode entry
+    /// (`Tab` / `Left`) without overwriting `normal_decoded` or polluting `decode_cache`, so if no
+    /// editable span exists (`b<TAB>`, `cx<TAB>`) we return the untouched normal snapshot verbatim.
     fn strip_fast_phrases_for_amend_baseline(
-        &mut self,
+        &self,
         engine: &Engine,
         segments: &[LatticeSegment],
-        mut decoded: DecodeOutput,
+        normal_decoded: &DecodeOutput,
         live_entities: Option<&HashMap<String, f64>>,
-        full_cache: Option<&mut IncrementalDecodeCache>,
     ) -> DecodeOutput {
-        let has_fast = decoded
+        let has_fast = normal_decoded
             .candidates
             .iter()
             .any(|c| c.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase));
         if !has_fast {
-            return decoded;
+            return normal_decoded.clone();
         }
-        decoded
+        let mut stripped = normal_decoded.clone();
+        stripped
             .candidates
             .retain(|c| !c.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase));
-        if !decoded.candidates.is_empty() {
-            return decoded;
+        if !stripped.candidates.is_empty() {
+            return stripped;
         }
         let constraints = self.active_constraints();
-        let target_cache: &mut IncrementalDecodeCache = match full_cache {
-            Some(ext) => ext,
-            None => &mut self.decode_cache,
-        };
         run_lattice_decode_with_fp_opt(
             engine,
             &self.config,
@@ -4915,7 +4913,7 @@ impl Session {
             self.suppress_drafts_for_audit,
             false,
             &constraints,
-            Some(target_cache),
+            None,
         )
     }
 
@@ -4942,27 +4940,27 @@ impl Session {
             None
         };
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
-        self.apply_aux2_cascade_after_decode(aux2_meta, &decoded);
-        let eff_mode = resolve_effective_mode(&parsed, &decoded);
+        let normal_decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+        self.apply_aux2_cascade_after_decode(aux2_meta, &normal_decoded);
+        let eff_mode = resolve_effective_mode(&parsed, &normal_decoded);
         let dict = engine.dict_for_scheme(self.config.input_scheme);
         let scheme = dict.scheme();
         if eff_mode != InputMode::DualTrack {
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             self.last_event_note = "Tab: ignored in active special input mode".to_string();
-            return self.build_paged_snapshot(parsed, decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
+            return self.build_paged_snapshot(parsed, normal_decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
         }
-        let decoded = self.strip_fast_phrases_for_amend_baseline(
-            engine, &parsed.segments, decoded, live_entities, full_cache.as_deref_mut(),
+        let amend_base = self.strip_fast_phrases_for_amend_baseline(
+            engine, &parsed.segments, &normal_decoded, live_entities,
         );
-        let base_used_two_code = self.detect_base_used_two_code(&decoded, full_cache.as_deref());
+        let base_used_two_code = self.detect_base_used_two_code(&amend_base, full_cache.as_deref());
         let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
         let model_hist = model_history_cow(&self.committed_history, &self.config);
         let pinned_ranges = self.pinned_ranges();
         let plan_a = compute_plan_a_suspects(
-            &decoded.candidates,
-            decoded.active_key_count,
+            &amend_base.candidates,
+            amend_base.active_key_count,
             &pinned_ranges,
             scheme,
             dict,
@@ -4971,13 +4969,16 @@ impl Session {
             &pack_overlay,
         );
         let Some(&focus_idx) = plan_a.ranked_suspects.first() else {
+            // Final-P1-1: Never enter amend mode and never return a FastPhrase-stripped fake
+            // snapshot when no editable span exists — preserve the exact Normal candidates so
+            // displayed items and subsequent digit selections stay 100% consistent.
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             self.amend_warning = Some("无可补码字位".to_string());
             self.last_event_note = "Tab: 无可补码字位".to_string();
-            return self.build_paged_snapshot(parsed, decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
+            return self.build_paged_snapshot(parsed, normal_decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
         };
-        let char_cands = decoded
+        let char_cands = amend_base
             .candidates
             .first()
             .map(|top1| {
@@ -4992,7 +4993,7 @@ impl Session {
             focus_span_index: focus_idx,
             plan_a,
             char_cands,
-            base_decode: decoded,
+            base_decode: amend_base,
             base_used_two_code,
         };
         self.last_event_note = format!("Tab: opened amend slot (suspect span {focus_idx})");
@@ -5022,34 +5023,34 @@ impl Session {
             None
         };
         let parsed = parse_atoms(&self.atoms);
-        let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
-        self.apply_aux2_cascade_after_decode(aux2_meta, &decoded);
-        let eff_mode = resolve_effective_mode(&parsed, &decoded);
+        let normal_decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
+        self.apply_aux2_cascade_after_decode(aux2_meta, &normal_decoded);
+        let eff_mode = resolve_effective_mode(&parsed, &normal_decoded);
         let dict = engine.dict_for_scheme(self.config.input_scheme);
         let scheme = dict.scheme();
         if eff_mode != InputMode::DualTrack {
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             self.last_event_note = "Left: ignored in current input mode".to_string();
-            return self.build_paged_snapshot(parsed, decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
+            return self.build_paged_snapshot(parsed, normal_decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
         }
-        let decoded = self.strip_fast_phrases_for_amend_baseline(
-            engine, &parsed.segments, decoded, live_entities, full_cache.as_deref_mut(),
+        let amend_base = self.strip_fast_phrases_for_amend_baseline(
+            engine, &parsed.segments, &normal_decoded, live_entities,
         );
-        let top_span_len = decoded.candidates.first().map_or(0, |c| c.spans.len());
+        let top_span_len = amend_base.candidates.first().map_or(0, |c| c.spans.len());
         if top_span_len == 0 {
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             self.last_event_note = "Left: ignored in current input mode".to_string();
-            return self.build_paged_snapshot(parsed, decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
+            return self.build_paged_snapshot(parsed, normal_decoded, elapsed_us, None, Stage1CachePolicy::Clear, false, scheme);
         }
-        let base_used_two_code = self.detect_base_used_two_code(&decoded, full_cache.as_deref());
+        let base_used_two_code = self.detect_base_used_two_code(&amend_base, full_cache.as_deref());
         let (pack_overlay, _) = engine.packs.resolve_overlay(&self.config.enabled_packs, dict);
         let model_hist = model_history_cow(&self.committed_history, &self.config);
         let pinned_ranges = self.pinned_ranges();
         let plan_a = compute_plan_a_suspects(
-            &decoded.candidates,
-            decoded.active_key_count,
+            &amend_base.candidates,
+            amend_base.active_key_count,
             &pinned_ranges,
             scheme,
             dict,
@@ -5059,7 +5060,7 @@ impl Session {
         );
         let focus_idx = top_span_len - 1;
         let char_cands = build_focused_span_candidates(
-            &decoded.candidates[0], focus_idx, "", true, &plan_a, &self.config, scheme, dict,
+            &amend_base.candidates[0], focus_idx, "", true, &plan_a, &self.config, scheme, dict,
             &engine.lm, &engine.store, &model_hist, &pack_overlay,
         );
         self.page_index = 0;
@@ -5068,7 +5069,7 @@ impl Session {
             locked_aux: String::new(),
             plan_a,
             char_cands,
-            base_decode: decoded,
+            base_decode: amend_base,
             base_used_two_code,
         };
         self.last_event_note = format!("Left: locked focus on span {focus_idx}");

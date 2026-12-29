@@ -271,7 +271,7 @@ fn is_json_content_type(content_type: &str) -> bool {
 fn post_api_allows_empty_body(path: &str) -> bool {
     matches!(
         path,
-        "/api/reload" | "/api/config/reset" | "/api/poll_refined" | "/api/reset" | "/api/habits/clear"
+        "/api/reload" | "/api/config/reset" | "/api/poll_refined" | "/api/ack_refined" | "/api/reset" | "/api/habits/clear"
     )
 }
 

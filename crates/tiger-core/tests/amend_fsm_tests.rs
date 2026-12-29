@@ -1331,3 +1331,73 @@ fn test_review_round2_p0_and_p1_regressions() {
         }
     }
 }
+
+#[test]
+fn test_tab_no_editable_span_preserves_normal_fast_phrase_display_and_selection() {
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    if !data_dir.join("mohu_zrm.dict.yaml").is_file() {
+        return;
+    }
+    let eng = Engine::load_from_dir_in_memory_store(&data_dir).expect("load in-memory engine");
+
+    // 1. Tiger `b<TAB><2>`: 1-key `b` has no editable CJK span; `Tab` must keep the exact Normal
+    //    FastPhrase display (never returning a stripped fake `b` snapshot), and digit `2` must
+    //    commit the exact displayed #2 candidate (`希望`).
+    let mut s_tiger = Session::new(DecodeConfig {
+        input_scheme: InputScheme::Tiger,
+        enable_fast_phrases: true,
+        enable_smart_amend: true,
+        enable_user_learning: false,
+        ..DecodeConfig::default()
+    });
+    let snap_b = type_keys(&eng, &mut s_tiger, "b");
+    assert!(snap_b.candidates.len() >= 2, "Tiger `b` should have >= 2 FastPhrase candidates");
+    let expected_b2 = snap_b.candidates[1].text.clone();
+    let after_tab_b = s_tiger.handle_key(&eng, KeyAction::Tab);
+    assert_eq!(
+        after_tab_b.amend_ui.as_ref().map(|u| u.phase),
+        Some(AmendPhase::Normal),
+        "Tiger `b<TAB>` must stay in Normal mode (warning only)"
+    );
+    assert_eq!(
+        after_tab_b.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        snap_b.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        "Tiger `b<TAB>` displayed candidates must match Normal `b` verbatim"
+    );
+    let comm_b2 = s_tiger.handle_key(&eng, KeyAction::SelectCandidate { index: 2 });
+    assert_eq!(
+        comm_b2.committed.as_deref(),
+        Some(expected_b2.as_str()),
+        "Tiger `b<TAB><2>` must commit the exact displayed #2 candidate"
+    );
+
+    // 2. MohuZrm `cx<TAB><1>`: bare `cx` has no editable CJK span; `Tab` must preserve Normal
+    //    FastPhrase display (`才行`), and digit `1` must commit the exact displayed #1 candidate.
+    let mut s_mohu = Session::new(DecodeConfig {
+        input_scheme: InputScheme::MohuZrm,
+        enable_fast_phrases: true,
+        enable_smart_amend: true,
+        enable_user_learning: false,
+        ..DecodeConfig::default()
+    });
+    let snap_cx = type_keys(&eng, &mut s_mohu, "cx");
+    assert!(!snap_cx.candidates.is_empty());
+    let expected_cx1 = snap_cx.candidates[0].text.clone();
+    let after_tab_cx = s_mohu.handle_key(&eng, KeyAction::Tab);
+    assert_eq!(
+        after_tab_cx.amend_ui.as_ref().map(|u| u.phase),
+        Some(AmendPhase::Normal),
+        "MohuZrm `cx<TAB>` must stay in Normal mode"
+    );
+    assert_eq!(
+        after_tab_cx.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        snap_cx.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        "MohuZrm `cx<TAB>` displayed candidates must match Normal `cx` verbatim"
+    );
+    let comm_cx1 = s_mohu.handle_key(&eng, KeyAction::SelectCandidate { index: 1 });
+    assert_eq!(
+        comm_cx1.committed.as_deref(),
+        Some(expected_cx1.as_str()),
+        "MohuZrm `cx<TAB><1>` must commit the exact displayed #1 candidate"
+    );
+}

@@ -330,6 +330,7 @@ mod async_host {
         key_gen: Arc<AtomicU64>,
         worker_cancel_gen: Arc<AtomicU64>,
         last_polled_gen: AtomicU64,
+        last_delivered_refined_gen: AtomicU64,
         destroyed: AtomicBool,
         full_slot: (Mutex<FullDecodeSlot>, Condvar),
     }
@@ -764,6 +765,7 @@ mod async_host {
                 key_gen: Arc::new(AtomicU64::new(0)),
                 worker_cancel_gen: Arc::new(AtomicU64::new(0)),
                 last_polled_gen: AtomicU64::new(0),
+                last_delivered_refined_gen: AtomicU64::new(0),
                 destroyed: AtomicBool::new(false),
                 full_slot: (Mutex::new(FullDecodeSlot::default()), Condvar::new()),
             });
@@ -1109,8 +1111,12 @@ mod async_host {
             Some(snapshot)
         }
 
-        pub fn poll_refined(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
-            let entry = self.get_entry(session_id)?;
+        fn take_ready_refined(
+            &self,
+            entry: &Arc<SessionEntry>,
+            session_id: u64,
+            after_revision: u64,
+        ) -> Option<(u64, SessionSnapshot)> {
             let cur_gen = entry.key_gen.load(Ordering::Acquire);
             let cur_engine = self.engine();
             let out = {
@@ -1125,16 +1131,52 @@ mod async_host {
                     ready.remove(&session_id);
                     return None;
                 }
-                (after_revision == 0 || snap.revision >= after_revision).then(|| ready.remove(&session_id)).flatten()
+                (after_revision == 0 || snap.revision >= after_revision)
+                    .then(|| ready.remove(&session_id))
+                    .flatten()
             };
-            out.map(|(snap_gen, _, snap)| {
-                entry.last_polled_gen.store(snap_gen, Ordering::Release);
-                // R2-P0-2: Only promote unpolled Layer-2 hold transitions and release Stage-1 display
-                // protection once the client actually observes this refined snapshot (leaf-only lock,
-                // `refined_ready` already dropped above).
-                lock_unpoison(&entry.session).acknowledge_refined_display(snap.revision);
-                snap
-            })
+            out.map(|(snap_gen, _, snap)| (snap_gen, snap))
+        }
+
+        /// Poll a ready Stage-2 refined snapshot and immediately acknowledge display (suitable for
+        /// synchronous in-process UI hosts like Windows/Android).
+        pub fn poll_refined(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
+            let entry = self.get_entry(session_id)?;
+            let (snap_gen, snap) = self.take_ready_refined(&entry, session_id, after_revision)?;
+            entry.last_delivered_refined_gen.store(snap_gen, Ordering::Release);
+            entry.last_polled_gen.store(snap_gen, Ordering::Release);
+            lock_unpoison(&entry.session).acknowledge_refined_display(snap.revision);
+            Some(snap)
+        }
+
+        /// Poll a ready Stage-2 refined snapshot WITHOUT mutating session amend/Stage-1 display
+        /// state until the remote client confirms rendering it via `ack_refined(session_id, rev)`
+        /// (eliminates HTTP transport-vs-keystroke races where a delayed Layer-2 hold would reject
+        /// continuation keys typed while the poll response is still in flight).
+        pub fn poll_refined_unacked(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
+            let entry = self.get_entry(session_id)?;
+            let (snap_gen, snap) = self.take_ready_refined(&entry, session_id, after_revision)?;
+            entry.last_delivered_refined_gen.store(snap_gen, Ordering::Release);
+            Some(snap)
+        }
+
+        /// Acknowledge that a remote client has rendered the refined snapshot at `revision`,
+        /// promoting any deferred Layer-2 hold and advancing `last_polled_gen` (leaf-lock only).
+        pub fn ack_refined(&self, session_id: u64, revision: u64) -> bool {
+            let Some(entry) = self.get_entry(session_id) else {
+                return false;
+            };
+            let delivered_gen = entry.last_delivered_refined_gen.load(Ordering::Acquire);
+            if delivered_gen == 0 || entry.key_gen.load(Ordering::Acquire) != delivered_gen {
+                return false;
+            }
+            let mut session = lock_unpoison(&entry.session);
+            if entry.key_gen.load(Ordering::Acquire) != delivered_gen || session.revision() != revision {
+                return false;
+            }
+            session.acknowledge_refined_display(revision);
+            entry.last_polled_gen.store(delivered_gen, Ordering::Release);
+            true
         }
 
         fn purge_session_async_state(&self, session_id: u64) {

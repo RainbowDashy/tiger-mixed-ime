@@ -400,7 +400,7 @@
         snapshot: { committed: null, committed_history: "", raw_display: "", active_key_count: 0, mode: "idle", preedit_segments: [], candidates: [], decode_us: 0, page_index: 0, total_pages: 1, revision: 0, neural_pending: false, amend_ui: null, last_event_note: "", config: { ...DEFAULT_CONFIG } },
         scenarios: [], activeScenarioIdx: 0, scenStepIdx: 0,
         autoPlaying: false, replaying: false, scenBusy: false, playRunId: 0,
-        neuralPollTimer: null, neuralPollToken: 0, lastLookupHint: ""
+        neuralPollTimer: null, neuralPollToken: 0, displayedRefinedRevision: 0, lastLookupHint: ""
       };
       const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -813,6 +813,7 @@
       function applySnapshot(snap, skipStoreRefresh = false) {
         if (!snap) return;
         const prevHist = state.snapshot.committed_history || "";
+        if (!skipStoreRefresh) state.displayedRefinedRevision = 0;
         state.snapshot = snap;
         renderHeader(); renderCanvas(); renderCandidates(); renderXRay(); syncConfigControls(); renderScenarios();
         if (!skipStoreRefresh) {
@@ -839,7 +840,12 @@
             const data = await apiRequest("/api/poll_refined", "POST", { after_revision: rev });
             if (token !== state.neuralPollToken) return;
             if (data && data.ready && data.snapshot) {
-              if (Number(data.snapshot.revision || 0) >= Number(state.snapshot.revision || 0)) applySnapshot(data.snapshot, true);
+              const refRev = Number(data.snapshot.revision || 0);
+              if (refRev >= Number(state.snapshot.revision || 0)) {
+                applySnapshot(data.snapshot, true);
+                state.displayedRefinedRevision = refRev;
+                apiRequest("/api/ack_refined", "POST", { revision: refRev }).catch(() => {});
+              }
               return;
             }
           } catch (_) { if (token !== state.neuralPollToken) return; }
@@ -858,9 +864,12 @@
 
       async function sendKey(action) {
         cancelNeuralPoll();
+        const ackRev = state.displayedRefinedRevision;
+        state.displayedRefinedRevision = 0;
         try {
           const fast = Boolean(state.stats && state.stats.has_neural);
-          const snap = await enqueueApi(fast ? "/api/key_fast" : "/api/key", "POST", action);
+          const payload = (ackRev > 0 && !IS_WASM) ? { ...action, ack_refined_revision: ackRev } : action;
+          const snap = await enqueueApi(fast ? "/api/key_fast" : "/api/key", "POST", payload);
           applySnapshot(snap);
           if (fast && !IS_WASM && snap && snap.neural_pending) scheduleNeuralPoll(snap.revision);
         } catch (err) { showToast(`按键处理失败: ${err.message}`); }

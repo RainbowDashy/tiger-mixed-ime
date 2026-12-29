@@ -5,18 +5,27 @@
 //! of `TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03` 5-gram and `TGRNN03` / `TGRNN02` / `TGRNN01`
 //! Stage-2 neural reranker binaries.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tiger_core::fivegram::FivegramLm;
 use tiger_core::neural::TinyTransformerLm;
 use tiger_core::{Engine, FastPhraseTable, SessionPool};
 use tiger_types::{
-    map_sequence_char, BatchKeysRequest, BatchKeysResponse, ClearHabitsRequest, DecodeConfig,
-    DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse, InitResponse, InputScheme,
-    KeyAction, LookupRequest, LookupResponse, PollRefinedRequest, PollRefinedResponse,
-    ResetRequest, SessionSnapshot, TogglePackRequest, TogglePackResponse, UpsertPhraseRequest,
-    UserSyncSnapshot,
+    map_sequence_char, AckRefinedRequest, AckRefinedResponse, BatchKeysRequest, BatchKeysResponse,
+    ClearHabitsRequest, DecodeConfig, DeletePhraseRequest, ForgetHabitRequest, ForgetHabitResponse,
+    InitResponse, InputScheme, KeyAction, LookupRequest, LookupResponse, PollRefinedRequest,
+    PollRefinedResponse, ResetRequest, SessionSnapshot, TogglePackRequest, TogglePackResponse,
+    UpsertPhraseRequest, UserSyncSnapshot,
 };
 use wasm_bindgen::prelude::*;
+
+#[derive(Deserialize)]
+struct KeyRequestPayload {
+    #[serde(flatten)]
+    action: KeyAction,
+    #[serde(default)]
+    ack_refined_revision: Option<u64>,
+}
 
 fn sync_clock(now_unix_secs: f64) {
     #[cfg(target_arch = "wasm32")]
@@ -225,8 +234,11 @@ impl TigerWasmSandbox {
     }
 
     fn process_key_api(&mut self, body_json: &str, defer_neural: bool) -> Result<String, String> {
-        let action: KeyAction =
+        let payload: KeyRequestPayload =
             serde_json::from_str(body_json).map_err(|e| format!("Invalid KeyAction JSON: {e}"))?;
+        if let Some(ack_rev) = payload.ack_refined_revision {
+            self.ack_refined(ack_rev as f64);
+        }
         let saw_stage1 = self.unrefined_stage1_displayed;
         self.pending_refined = None;
         let live = self.pool.live_entities().cloned();
@@ -236,7 +248,7 @@ impl TigerWasmSandbox {
             .ok_or_else(|| "Sandbox session missing".to_string())?;
         let snap = sess.process_key_with_displayed_stage1_options(
             &self.engine,
-            action,
+            payload.action,
             false,
             live.as_ref(),
             None,
@@ -341,15 +353,22 @@ impl TigerWasmSandbox {
                     serde_json::from_str(body_json).map_err(|e| format!("Invalid poll_refined JSON: {e}"))?
                 };
                 let snapshot = self.pending_refined.take().filter(|s| s.revision >= req.after_revision);
-                if let Some(ref snap) = snapshot {
-                    if let Some(sess) = self.pool.get_session_mut(self.session_id) {
-                        if sess.revision() == snap.revision {
-                            self.unrefined_stage1_displayed = false;
-                            sess.acknowledge_refined_display(snap.revision);
-                        }
-                    }
-                }
                 to_json(&PollRefinedResponse { ready: snapshot.is_some(), snapshot })
+            }
+            ("POST", "/api/ack_refined") => {
+                let req: AckRefinedRequest = if body_json.trim().is_empty() {
+                    AckRefinedRequest::default()
+                } else {
+                    serde_json::from_str(body_json).map_err(|e| format!("Invalid ack_refined JSON: {e}"))?
+                };
+                let acked = self
+                    .pool
+                    .get_session(self.session_id)
+                    .is_some_and(|s| s.revision() == req.revision);
+                if acked {
+                    self.ack_refined(req.revision as f64);
+                }
+                to_json(&AckRefinedResponse { acked })
             }
             ("POST", "/api/batch_keys") => {
                 let batch: BatchKeysRequest = serde_json::from_str(body_json)
