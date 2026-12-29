@@ -5,7 +5,6 @@ members = [
     "crates/tiger-mmap",
     "crates/tiger-store",
     "crates/tiger-core",
-    "crates/tiger-server",
     "crates/tiger-cli",
     "crates/tiger-wasm",
 ]

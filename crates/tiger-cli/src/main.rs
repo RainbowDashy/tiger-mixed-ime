@@ -2,11 +2,9 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tiger_core::compiled;
 use tiger_core::filter;
@@ -14,18 +12,11 @@ use tiger_core::packs::PackManager;
 use tiger_core::{load_persisted_config, save_persisted_config, Engine, Session};
 use tiger_store::UserStore;
 use tiger_types::{
-    AmendPhase, CandidateOverrideEntry, CandidateOverrideKind, CandidateOverridesResponse,
-    DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, HideCandidateRequest, InputScheme,
-    KeyAction, PackInfo, PinCandidateRequest, PreeditFocusKind, SessionSnapshot, TextDiffRange,
-    TogglePackRequest, TogglePackResponse, UnhideCandidateRequest, UnpinCandidateRequest,
-    UserStoreSummary,
+    AmendPhase, CandidateOverrideEntry, CandidateOverrideKind, DecodeConfig, InputScheme, KeyAction,
+    PackInfo, PreeditFocusKind, SessionSnapshot, TextDiffRange, UserStoreSummary,
 };
 
 const DEFAULT_DATA_DIR: &str = "data";
-const DEFAULT_DAEMON_PORT: u16 = 4399;
-const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-const DAEMON_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_DAEMON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
     if let Err(err) = run() {
@@ -71,14 +62,14 @@ SUBCOMMANDS:
         Feed <raw_keys> or a token script (e.g. 'kafa<TAB>s<SPC>') into a Session and print
         top-5 candidates (with per-step amend UI, preedit focus markers, and diff highlights).
 
-    packs [list | enable <id> | disable <id>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
-        List, enable, or disable extra dictionary packs via live daemon or disk fallback.
+    packs [list | enable <id> | disable <id>] [--data-dir <dir>] [--user-dir <dir>]
+        List, enable, or disable extra dictionary packs in local config.json.
 
-    habits [list | forget <query>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
+    habits [list | forget <query>] [--data-dir <dir>] [--user-dir <dir>]
         Inspect learned habits, personal entities, and commit_tick, or forget matching entries.
 
-    overrides [list | pin <code> <surface> [--slot N] | unpin <code> <surface> | hide [<code>] <surface> | unhide [<code>] <surface>] [--scheme <tiger|mohu-zrm>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
-        Manage explicit candidate bar Pin-at-N and scoped Hide rules via live daemon or disk fallback.
+    overrides [list | pin <code> <surface> [--slot N] | unpin <code> <surface> | hide [<code>] <surface> | unhide [<code>] <surface>] [--scheme <tiger|mohu-zrm>] [--data-dir <dir>] [--user-dir <dir>]
+        Manage explicit candidate bar Pin-at-N and scoped Hide rules in local user_habits.db.
 
     --help, -h
         Show this help message."
@@ -87,10 +78,6 @@ SUBCOMMANDS:
 
 fn non_empty_env(key: &str) -> Option<String> {
     env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn env_dir_is_set(key: &str) -> bool {
-    env::var_os(key).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 fn resolve_data_dir_value(raw: Option<&std::ffi::OsStr>) -> PathBuf {
@@ -454,108 +441,6 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-enum DaemonCallResult {
-    Ok(Vec<u8>),
-    Unavailable,
-    HttpError(u16, String),
-}
-
-fn daemon_port() -> u16 {
-    non_empty_env("TIGER_PORT")
-        .or_else(|| non_empty_env("PORT"))
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(DEFAULT_DAEMON_PORT)
-}
-
-fn query_live_daemon(method: &str, path: &str, body: Option<&[u8]>) -> DaemonCallResult {
-    let port = daemon_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, DAEMON_CONNECT_TIMEOUT) else {
-        return DaemonCallResult::Unavailable;
-    };
-    let _ = stream.set_read_timeout(Some(DAEMON_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DAEMON_IO_TIMEOUT));
-
-    let payload = body.unwrap_or(&[]);
-    let req = if body.is_some() {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        )
-    } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-    };
-    if stream.write_all(req.as_bytes()).is_err()
-        || (!payload.is_empty() && stream.write_all(payload).is_err())
-        || stream.flush().is_err()
-    {
-        return DaemonCallResult::Unavailable;
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if matches!(reader.read_line(&mut line), Ok(0) | Err(_)) {
-        return DaemonCallResult::Unavailable;
-    }
-    let Some(status_code) = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).filter(|&c| c > 0) else {
-        return DaemonCallResult::Unavailable;
-    };
-
-    let mut content_length: Option<usize> = None;
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => {
-                if let Some((name, val)) = line.split_once(':') {
-                    if name.trim().eq_ignore_ascii_case("content-length") {
-                        match val.trim().parse::<usize>() {
-                            Ok(len) if len <= MAX_DAEMON_RESPONSE_BYTES => content_length = Some(len),
-                            _ => {
-                                return DaemonCallResult::HttpError(
-                                    502,
-                                    "daemon response Content-Length exceeds 16 MiB limit or is invalid".to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut resp_body = Vec::new();
-    if let Some(len) = content_length {
-        resp_body.resize(len, 0);
-        if reader.read_exact(&mut resp_body).is_err() {
-            return DaemonCallResult::Unavailable;
-        }
-    } else {
-        let mut bounded = reader.take((MAX_DAEMON_RESPONSE_BYTES + 1) as u64);
-        if bounded.read_to_end(&mut resp_body).is_err() {
-            return DaemonCallResult::Unavailable;
-        }
-        if resp_body.len() > MAX_DAEMON_RESPONSE_BYTES {
-            return DaemonCallResult::HttpError(
-                502,
-                "daemon response exceeds 16 MiB limit".to_string(),
-            );
-        }
-    }
-
-    if (200..300).contains(&status_code) {
-        DaemonCallResult::Ok(resp_body)
-    } else {
-        let msg = serde_json::from_slice::<serde_json::Value>(&resp_body)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&resp_body).trim().to_string());
-        DaemonCallResult::HttpError(status_code, msg)
-    }
-}
-
 fn is_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".tiger-cli-write-probe-{}", std::process::id()));
     match OpenOptions::new().write(true).create_new(true).open(&probe) {
@@ -595,7 +480,6 @@ fn resolve_cli_user_dir(explicit: Option<&Path>, data_dir: &Path) -> PathBuf {
 struct StoreSubcmdArgs {
     data_dir: PathBuf,
     user_dir: Option<PathBuf>,
-    use_daemon: bool,
     subcmd: Option<String>,
     arg: Option<String>,
     scheme: Option<InputScheme>,
@@ -604,7 +488,7 @@ struct StoreSubcmdArgs {
 
 fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcmdArgs, String> {
     let mut data_dir = default_data_dir();
-    let (mut custom_data_dir, mut offline, mut help) = (false, false, false);
+    let mut help = false;
     let (mut user_dir, mut subcmd, mut arg, mut scheme) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
@@ -613,12 +497,9 @@ fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcm
                 help = true;
                 break;
             }
-            "--data-dir" => {
-                data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?);
-                custom_data_dir = true;
-            }
+            "--data-dir" => data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?),
             "--user-dir" => user_dir = Some(PathBuf::from(next_flag_value(args, &mut i, "--user-dir")?)),
-            "--offline" => offline = true,
+            "--offline" => {}
             "--scheme" if cmd_name == "habits" => {
                 let raw = next_flag_value(args, &mut i, "--scheme")?;
                 scheme = Some(InputScheme::parse(&raw).ok_or_else(|| {
@@ -632,12 +513,7 @@ fn parse_store_subcmd_args(args: &[String], cmd_name: &str) -> Result<StoreSubcm
         }
         i += 1;
     }
-    let use_daemon = !offline
-        && !custom_data_dir
-        && user_dir.is_none()
-        && !env_dir_is_set("TIGER_USER_DATA_DIR")
-        && !env_dir_is_set("TIGER_DATA_DIR");
-    Ok(StoreSubcmdArgs { data_dir, user_dir, use_daemon, subcmd, arg, scheme, help })
+    Ok(StoreSubcmdArgs { data_dir, user_dir, subcmd, arg, scheme, help })
 }
 
 fn print_packs(packs: &[PackInfo], empty_hint: &str) {
@@ -671,7 +547,7 @@ fn cmd_packs(args: &[String]) -> Result<(), String> {
     let parsed = parse_store_subcmd_args(args, "packs")?;
     if parsed.help {
         println!(
-            "USAGE:\n    tiger-cli packs [list] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli packs enable <id> [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli packs disable <id> [--data-dir <dir>] [--user-dir <dir>] [--offline]"
+            "USAGE:\n    tiger-cli packs [list] [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli packs enable <id> [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli packs disable <id> [--data-dir <dir>] [--user-dir <dir>]"
         );
         return Ok(());
     }
@@ -680,18 +556,6 @@ fn cmd_packs(args: &[String]) -> Result<(), String> {
         "list" => {
             if let Some(extra) = parsed.arg {
                 return Err(format!("unexpected argument '{extra}' for `packs list`"));
-            }
-            if parsed.use_daemon {
-                match query_live_daemon("GET", "/api/packs", None) {
-                    DaemonCallResult::Ok(body) => {
-                        let packs: Vec<PackInfo> = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/packs response: {e}"))?;
-                        print_packs(&packs, "No extra dictionary packs found by live daemon");
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
             }
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
@@ -706,25 +570,9 @@ fn cmd_packs(args: &[String]) -> Result<(), String> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("missing <id> argument. Usage: tiger-cli packs {action} <id> [--data-dir <dir>] [--user-dir <dir>] [--offline]"))?
+                .ok_or_else(|| format!("missing <id> argument. Usage: tiger-cli packs {action} <id> [--data-dir <dir>] [--user-dir <dir>]"))?
                 .to_string();
             let verb = if enabled { "Enabled" } else { "Disabled" };
-
-            if parsed.use_daemon {
-                let payload = serde_json::to_vec(&TogglePackRequest { id: pack_id.clone(), enabled })
-                    .map_err(|e| format!("failed serializing pack toggle request: {e}"))?;
-                match query_live_daemon("POST", "/api/packs/toggle", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: TogglePackResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/packs/toggle response: {e}"))?;
-                        println!("{verb} pack '{pack_id}' via live daemon (active: {:?})", resp.enabled_packs);
-                        print_packs(&resp.packs, "No extra dictionary packs found by live daemon");
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
 
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let mut persisted = load_persisted_config(&resolved_user_dir);
@@ -779,7 +627,7 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
     let parsed = parse_store_subcmd_args(args, "habits")?;
     if parsed.help {
         println!(
-            "USAGE:\n    tiger-cli habits list [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli habits forget <query> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]"
+            "USAGE:\n    tiger-cli habits list [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli habits forget <query> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]"
         );
         return Ok(());
     }
@@ -788,18 +636,6 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
         "list" => {
             if let Some(extra) = parsed.arg {
                 return Err(format!("unexpected argument '{extra}' for `habits list`"));
-            }
-            if parsed.use_daemon {
-                match query_live_daemon("GET", "/api/user_store", None) {
-                    DaemonCallResult::Ok(body) => {
-                        let summary: UserStoreSummary = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/user_store: {e}"))?;
-                        print_habits_summary(&summary);
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
             }
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
@@ -813,27 +649,7 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "missing <query> argument. Usage: tiger-cli habits forget <query> [--data-dir <dir>] [--user-dir <dir>] [--offline]".to_string())?;
-            if parsed.use_daemon {
-                let payload = serde_json::to_vec(&ForgetHabitRequest {
-                    query: target.to_string(),
-                    input_scheme: parsed.scheme,
-                })
-                .map_err(|e| format!("failed serializing forget request: {e}"))?;
-                match query_live_daemon("POST", "/api/habits/forget", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: ForgetHabitResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/habits/forget: {e}"))?;
-                        println!(
-                            "Forgot {} habit/entity record(s) matching '{target}' via live daemon (remaining: {} habits, {} personal entities, commit_tick={})",
-                            resp.deleted, resp.summary.habit_count, resp.summary.personal_entity_count, resp.summary.commit_tick
-                        );
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
+                .ok_or_else(|| "missing <query> argument. Usage: tiger-cli habits forget <query> [--data-dir <dir>] [--user-dir <dir>]".to_string())?;
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
@@ -875,7 +691,7 @@ fn print_overrides(overrides: &[CandidateOverrideEntry], filter_scheme: Option<I
 
 fn cmd_overrides(args: &[String]) -> Result<(), String> {
     let mut data_dir = default_data_dir();
-    let (mut custom_data_dir, mut offline, mut help) = (false, false, false);
+    let mut help = false;
     let mut user_dir: Option<PathBuf> = None;
     let mut scheme: Option<InputScheme> = None;
     let mut pin_slot: u8 = 1;
@@ -888,12 +704,9 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
                 help = true;
                 break;
             }
-            "--data-dir" => {
-                data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?);
-                custom_data_dir = true;
-            }
+            "--data-dir" => data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?),
             "--user-dir" => user_dir = Some(PathBuf::from(next_flag_value(args, &mut i, "--user-dir")?)),
-            "--offline" => offline = true,
+            "--offline" => {}
             "--scheme" => {
                 let raw = next_flag_value(args, &mut i, "--scheme")?;
                 scheme = Some(InputScheme::parse(&raw).ok_or_else(|| {
@@ -916,16 +729,10 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
 
     if help {
         println!(
-            "USAGE:\n    tiger-cli overrides [list] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides pin <code> <surface> [--slot <1..=20>] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides unpin <code> <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides hide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]\n    tiger-cli overrides unhide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>] [--offline]"
+            "USAGE:\n    tiger-cli overrides [list] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli overrides pin <code> <surface> [--slot <1..=20>] [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli overrides unpin <code> <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli overrides hide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]\n    tiger-cli overrides unhide [<code>] <surface> [--scheme tiger|mohu-zrm] [--data-dir <dir>] [--user-dir <dir>]"
         );
         return Ok(());
     }
-
-    let use_daemon = !offline
-        && !custom_data_dir
-        && user_dir.is_none()
-        && !env_dir_is_set("TIGER_USER_DATA_DIR")
-        && !env_dir_is_set("TIGER_DATA_DIR");
 
     let action = positionals.first().map(String::as_str).unwrap_or("list");
     let rest = if positionals.len() > 1 { &positionals[1..] } else { &[] };
@@ -939,18 +746,6 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
             if !rest.is_empty() {
                 return Err(format!("unexpected argument '{}' for `overrides list`", rest[0]));
             }
-            if use_daemon {
-                match query_live_daemon("GET", "/api/overrides", None) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/overrides: {e}"))?;
-                        print_overrides(&resp.overrides, scheme);
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
             let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
             let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
             print_overrides(&store.list_candidate_overrides(scheme), scheme);
@@ -961,25 +756,6 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
                 return Err("Usage: tiger-cli overrides pin <code> <surface> [--slot <1..=20>] [--scheme tiger|mohu-zrm]".to_string());
             }
             let (code, surface) = (rest[0].trim(), rest[1].trim());
-            if use_daemon {
-                let payload = serde_json::to_vec(&PinCandidateRequest {
-                    input_scheme: scheme,
-                    code: code.to_string(),
-                    surface: surface.to_string(),
-                    pin_slot,
-                })
-                .map_err(|e| format!("failed serializing pin request: {e}"))?;
-                match query_live_daemon("POST", "/api/overrides/pin", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/overrides/pin: {e}"))?;
-                        println!("Pinned '{surface}' at slot #{pin_slot} for '{code}' via live daemon (active overrides: {})", resp.overrides.len());
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
             let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
@@ -997,24 +773,6 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
                 return Err("Usage: tiger-cli overrides unpin <code> <surface> [--scheme tiger|mohu-zrm]".to_string());
             }
             let (code, surface) = (rest[0].trim(), rest[1].trim());
-            if use_daemon {
-                let payload = serde_json::to_vec(&UnpinCandidateRequest {
-                    input_scheme: scheme,
-                    code: code.to_string(),
-                    surface: surface.to_string(),
-                })
-                .map_err(|e| format!("failed serializing unpin request: {e}"))?;
-                match query_live_daemon("POST", "/api/overrides/unpin", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/overrides/unpin: {e}"))?;
-                        println!("Unpinned '{surface}' for '{code}' via live daemon (active overrides: {})", resp.overrides.len());
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
             let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
@@ -1036,28 +794,6 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
                 2 => (Some(rest[0].trim()), rest[1].trim()),
                 _ => return Err("Usage: tiger-cli overrides hide [<code>] <surface> [--scheme tiger|mohu-zrm]".to_string()),
             };
-            if use_daemon {
-                let payload = serde_json::to_vec(&HideCandidateRequest {
-                    input_scheme: scheme,
-                    code: code_opt.map(str::to_string),
-                    surface: surface.to_string(),
-                })
-                .map_err(|e| format!("failed serializing hide request: {e}"))?;
-                match query_live_daemon("POST", "/api/overrides/hide", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/overrides/hide: {e}"))?;
-                        println!(
-                            "Hidden '{surface}' for '{}' via live daemon (active overrides: {})",
-                            code_opt.unwrap_or("*"),
-                            resp.overrides.len()
-                        );
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
             let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let eff_scheme = scheme.unwrap_or(persisted.input_scheme);
@@ -1076,28 +812,6 @@ fn cmd_overrides(args: &[String]) -> Result<(), String> {
                 2 => (Some(rest[0].trim()), rest[1].trim()),
                 _ => return Err("Usage: tiger-cli overrides unhide [<code>] <surface> [--scheme tiger|mohu-zrm]".to_string()),
             };
-            if use_daemon {
-                let payload = serde_json::to_vec(&UnhideCandidateRequest {
-                    input_scheme: scheme,
-                    code: code_opt.map(str::to_string),
-                    surface: surface.to_string(),
-                })
-                .map_err(|e| format!("failed serializing unhide request: {e}"))?;
-                match query_live_daemon("POST", "/api/overrides/unhide", Some(&payload)) {
-                    DaemonCallResult::Ok(body) => {
-                        let resp: CandidateOverridesResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("failed parsing daemon /api/overrides/unhide: {e}"))?;
-                        println!(
-                            "Unhidden '{surface}' for '{}' via live daemon (active overrides: {})",
-                            code_opt.unwrap_or("*"),
-                            resp.overrides.len()
-                        );
-                        return Ok(());
-                    }
-                    DaemonCallResult::HttpError(s, msg) => return Err(format!("live daemon returned HTTP {s}: {msg}")),
-                    DaemonCallResult::Unavailable => {}
-                }
-            }
             let resolved_user_dir = resolve_cli_user_dir(user_dir.as_deref(), &data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let eff_scheme = scheme.unwrap_or(persisted.input_scheme);

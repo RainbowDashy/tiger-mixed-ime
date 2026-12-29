@@ -4,8 +4,8 @@ set -euo pipefail
 # Build a static Cloudflare Pages (`*.pages.dev`) bundle in `pages-dist/`
 # running the full Rust engine in WebAssembly (Web Worker) with:
 #   - Compiled TGRDCT01 v5 core dictionary + 3-gram + embedded companion tables (`core.tigerdict`)
-#   - Compact 5-gram (`TGRLM06` `tgrlm06-21m`/`25m`/`max` -> `TGRLM05` `trie25m` -> `TGRLM04` `trie35m`, split into <=19 MiB chunks)
-#   - Compact Stage-2 reranker (`TGRNN03` `10l`/`12l` -> `TGRNN02` `8l-v3`/`10l`/`8l` -> `TGRNN01` `6l`/`4l`, split into <=19 MiB chunks)
+#   - Compact 5-gram (`TGRLM06` `tgrlm06-21m`/`25m`/`max`, split into <=19 MiB chunks)
+#   - Compact Stage-2 reranker (`TGRNN03` `10l`/`12l`, split into <=19 MiB chunks)
 #
 # Every emitted file is verified to stay strictly under Cloudflare Pages' 25 MiB per-file limit.
 
@@ -112,7 +112,7 @@ ensure_wasm_opt() {
 }
 ensure_wasm_opt
 
-# 3. Resolve compact 5-gram (TGRLM06 -> TGRLM05 -> TGRLM04) and neural (TGRNN03 -> TGRNN02 -> TGRNN01) models in data/
+# 3. Resolve compact 5-gram (TGRLM06) and neural (TGRNN03) models in data/
 try_download_model() {
   local fname="$1"
   local dest="$DATA_DIR/$fname"
@@ -163,20 +163,13 @@ resolve_model_tier() {
 FG_RESOLVED="$(resolve_model_tier fivegram \
   "tiger-fivegram-tgrlm06-21m.bin:TGRLM06" \
   "tiger-fivegram-tgrlm06-25m.bin:TGRLM06" \
-  "tiger-fivegram-tgrlm06-max.bin:TGRLM06-Max" \
-  "tiger-fivegram-trie25m.bin:TGRLM05" \
-  "tiger-fivegram-trie35m.bin:TGRLM04")"
+  "tiger-fivegram-tgrlm06-max.bin:TGRLM06-Max")"
 FG_MODEL_FILE="${FG_RESOLVED%%:*}"
 FG_MODEL_LABEL="${FG_RESOLVED#*:}"
 
 NN_RESOLVED="$(resolve_model_tier neural \
   "tiger-qwen3-tgrnn03-10l.tgrnn:Tiger-Qwen3-TGRNN03-10L" \
-  "tiger-qwen3-tgrnn03-12l.tgrnn:Tiger-Qwen3-TGRNN03-12L" \
-  "tiger-qwen-bpe-8l-v3.tgrnn:Tiger-Qwen-BPE-8L-v3" \
-  "tiger-qwen-bpe-10l.tgrnn:Tiger-Qwen-BPE-10L" \
-  "tiger-qwen-bpe-8l.tgrnn:Tiger-Qwen-BPE-8L" \
-  "tiger-micro-6l.tgrnn:Tiger-Micro-6L" \
-  "tiger-micro-4l.tgrnn:Tiger-Micro-4L")"
+  "tiger-qwen3-tgrnn03-12l.tgrnn:Tiger-Qwen3-TGRNN03-12L")"
 NN_MODEL_FILE="${NN_RESOLVED%%:*}"
 NN_MODEL_LABEL="${NN_RESOLVED#*:}"
 
@@ -236,12 +229,12 @@ if [ -d "$DATA_DIR/packs/developer" ]; then
   [ -f "$DATA_DIR/packs/developer/en.tsv" ] && cp "$DATA_DIR/packs/developer/en.tsv" "$OUT_DIR/assets/packs/developer/"
   [ -f "$DATA_DIR/packs/developer/zh_phrases.tsv" ] && cp "$DATA_DIR/packs/developer/zh_phrases.tsv" "$OUT_DIR/assets/packs/developer/"
 fi
-cp "$ROOT_DIR/crates/tiger-server/static/logo-icon.png" "$OUT_DIR/logo-icon.png"
-cp "$ROOT_DIR/crates/tiger-server/static/favicon.png" "$OUT_DIR/favicon.png"
+cp "$ROOT_DIR/web/logo-icon.png" "$OUT_DIR/logo-icon.png"
+cp "$ROOT_DIR/web/favicon.png" "$OUT_DIR/favicon.png"
 cp "$ROOT_DIR/web/worker.js" "$OUT_DIR/worker.js"
 cp "$ROOT_DIR/web/_headers" "$OUT_DIR/_headers"
 
-python3 - "$ROOT_DIR/crates/tiger-server/static/index.html" "$OUT_DIR" "$DATA_DIR" "$FG_MODEL_FILE" "$FG_MODEL_LABEL" "$NN_MODEL_FILE" "$NN_MODEL_LABEL" <<'PY'
+python3 - "$ROOT_DIR/web/index.html" "$OUT_DIR" "$DATA_DIR" "$FG_MODEL_FILE" "$FG_MODEL_LABEL" "$NN_MODEL_FILE" "$NN_MODEL_LABEL" <<'PY'
 import hashlib
 import json
 import math
