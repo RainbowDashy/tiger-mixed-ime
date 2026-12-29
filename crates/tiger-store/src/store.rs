@@ -16,8 +16,8 @@ use crate::{
     forget_bigram_target, is_raw_code_surface_hidden_in_map, traditional_to_simplified,
     traditional_to_simplified_cow, BigramSlot, CandidateOverrideSlot, DraftPhraseSlot,
     ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot, RowMutation,
-    SqliteBatchMutations, CANDIDATE_OVERRIDE_OP_HIDE, MOHU_ZRM_CODE_PREFIX,
-    MOHU_ZRM_GLOBAL_HIDE_KEY,
+    SqliteBatchMutations, CANDIDATE_OVERRIDE_OP_HIDE, CANDIDATE_OVERRIDE_OP_TOMBSTONE,
+    MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -83,10 +83,9 @@ pub(crate) enum WriteCmd {
         scheme_code: String,
         surface: String,
         slot: CandidateOverrideSlot,
-        purge_hidden_learning: bool,
         hlc_ts: u64,
         causal_gen: u64,
-        reply: SyncSender<Result<(), String>>,
+        reply: SyncSender<Result<bool, String>>,
     },
     SyncSnapshotPersist {
         cleared_before_epoch: u64,
@@ -785,9 +784,11 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::UpsertCandidateOverride { scheme_code, surface, slot, purge_hidden_learning, hlc_ts, causal_gen, reply } => {
-                    let res = (|| -> Result<(), String> {
-                        let tx = conn.transaction().map_err(|e| format!("candidate_override tx: {e}"))?;
+                WriteCmd::UpsertCandidateOverride { scheme_code, surface, slot, hlc_ts, causal_gen, reply } => {
+                    let res = (|| -> Result<bool, String> {
+                        let tx = conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|e| format!("candidate_override tx: {e}"))?;
                         tx.execute(
                             "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -804,17 +805,33 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             ],
                         )
                         .map_err(|e| format!("upsert candidate_override: {e}"))?;
-                        if purge_hidden_learning {
+                        let mut purged_hidden = false;
+                        if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
                             if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
                                 let (overrides, _, _) = load_canonical_overrides_from_conn(&tx)?;
                                 purge_hidden_learning_rows_with_overrides_tx(&tx, &overrides)?;
                             } else {
                                 purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
                             }
+                            purged_hidden = true;
+                        } else if slot.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
+                            && scheme_code.starts_with(MOHU_ZRM_CODE_PREFIX)
+                            && scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY
+                            && surface.chars().count() >= 2
+                        {
+                            // Determine authoritatively from persisted overrides inside this IMMEDIATE
+                            // transaction whether removing an exact Mohu Pin exposes an active
+                            // wildcard Hide (including one committed by another process; R5-#1).
+                            let (overrides, _, _) = load_canonical_overrides_from_conn(&tx)?;
+                            if is_raw_code_surface_hidden_in_map(&overrides, &scheme_code, &surface) {
+                                purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
+                                purged_hidden = true;
+                            }
                         }
                         upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
                             .map_err(|e| format!("candidate_override hlc: {e}"))?;
-                        tx.commit().map_err(|e| format!("candidate_override commit: {e}"))
+                        tx.commit().map_err(|e| format!("candidate_override commit: {e}"))?;
+                        Ok(purged_hidden)
                     })();
                     let _ = reply.send(res);
                 }
@@ -952,6 +969,60 @@ fn maybe_seed_starter_phrases(conn: &Connection) -> Result<(), String> {
 }
 
 fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick: u64) -> Result<HotCache, String> {
+    let (mut cache, had_non_canonical_overrides) = {
+        let rtx = conn.transaction().map_err(|e| format!("load_cache read tx: {e}"))?;
+        let loaded = load_cache_from_conn(&rtx, schema_version)?;
+        rtx.commit().map_err(|e| format!("load_cache read tx end: {e}"))?;
+        loaded
+    };
+
+    // Reconcile legacy SQLite v6 databases where Traditional learning rows or non-canonical
+    // `candidate_overrides` keys survived alongside a canonical Hide: acquire an IMMEDIATE
+    // write transaction and reload ALL learning tables + overrides from that single serialized
+    // transaction snapshot so neither concurrent overrides nor concurrent learning purges can
+    // drift between HotCache and SQLite (R4-#1, R4-#2, R5-#2).
+    let purged_hidden_in_mem = cache.purge_all_active_hidden_learning_rows();
+    if had_non_canonical_overrides || purged_hidden_in_mem {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("reconcile canonical overrides tx: {e}"))?;
+        let (mut fresh_cache, tx_had_non_canonical) = load_cache_from_conn(&tx, schema_version)?;
+        let _ = fresh_cache.purge_all_active_hidden_learning_rows();
+        if tx_had_non_canonical {
+            tx.execute("DELETE FROM candidate_overrides", [])
+                .map_err(|e| format!("clear non-canonical candidate_overrides: {e}"))?;
+            for (sc, by_surf) in &fresh_cache.candidate_overrides {
+                for (surf, slot) in by_surf {
+                    tx.execute(
+                        "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            sc,
+                            surf,
+                            i64::from(slot.op_kind),
+                            i64::from(slot.pin_slot),
+                            slot.updated_at as i64,
+                            slot.write_gen as i64,
+                        ],
+                    )
+                    .map_err(|e| format!("rewrite canonical candidate_override: {e}"))?;
+                }
+            }
+        }
+        purge_hidden_learning_rows_with_overrides_tx(&tx, &fresh_cache.candidate_overrides)?;
+        tx.commit()
+            .map_err(|e| format!("reconcile canonical overrides commit: {e}"))?;
+        cache = fresh_cache;
+    }
+
+    // M3: Do NOT destructively truncate `code_habits` on load; the Top-10 fanout bound is enforced
+    // as a deterministic active scoring view (`is_in_top_k_habits`) so CRDT merges stay order-independent.
+    cache.rebuild_reject_tail_index();
+    cache.rebuild_rescue_indexes();
+    Ok(cache)
+}
+
+fn load_cache_from_conn(conn: &Connection, schema_version: u32) -> Result<(HotCache, bool), String> {
     let cleared_before_epoch = read_meta_u64(conn, "cleared_before_epoch")?.unwrap_or(0);
     let reset_floor = read_meta_u64(conn, "reset_floor")?.unwrap_or(0);
     let meta_hlc_ts = read_meta_u64(conn, "hlc_ts")?.unwrap_or(0);
@@ -1092,54 +1163,7 @@ fn load_cache_from_db(conn: &mut Connection, schema_version: u32, _initial_tick:
         load_canonical_overrides_from_conn(conn)?;
     cache.hlc_observe(ov_ts, ov_wg);
     cache.candidate_overrides = loaded_overrides;
-
-    // Reconcile legacy SQLite v6 databases where Traditional learning rows or non-canonical
-    // `candidate_overrides` keys survived alongside a canonical Hide: acquire an IMMEDIATE
-    // write transaction BEFORE re-reading `candidate_overrides` so concurrent processes cannot
-    // lose newly committed overrides, and apply the exact same merged-override predicate
-    // (`is_raw_code_surface_hidden_in_map`, honoring exact-Pin exemptions) to both HotCache
-    // and SQLite before rebuilding secondary indexes.
-    let purged_hidden_in_mem = cache.purge_all_active_hidden_learning_rows();
-    if had_non_canonical_overrides || purged_hidden_in_mem {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("reconcile canonical overrides tx: {e}"))?;
-        let (fresh_overrides, tx_had_non_canonical, (fresh_ts, fresh_wg)) =
-            load_canonical_overrides_from_conn(&tx)?;
-        cache.hlc_observe(fresh_ts, fresh_wg);
-        cache.candidate_overrides = fresh_overrides;
-        let _ = cache.purge_all_active_hidden_learning_rows();
-        if tx_had_non_canonical {
-            tx.execute("DELETE FROM candidate_overrides", [])
-                .map_err(|e| format!("clear non-canonical candidate_overrides: {e}"))?;
-            for (sc, by_surf) in &cache.candidate_overrides {
-                for (surf, slot) in by_surf {
-                    tx.execute(
-                        "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            sc,
-                            surf,
-                            i64::from(slot.op_kind),
-                            i64::from(slot.pin_slot),
-                            slot.updated_at as i64,
-                            slot.write_gen as i64,
-                        ],
-                    )
-                    .map_err(|e| format!("rewrite canonical candidate_override: {e}"))?;
-                }
-            }
-        }
-        purge_hidden_learning_rows_with_overrides_tx(&tx, &cache.candidate_overrides)?;
-        tx.commit()
-            .map_err(|e| format!("reconcile canonical overrides commit: {e}"))?;
-    }
-
-    // M3: Do NOT destructively truncate `code_habits` on load; the Top-10 fanout bound is enforced
-    // as a deterministic active scoring view (`is_in_top_k_habits`) so CRDT merges stay order-independent.
-    cache.rebuild_reject_tail_index();
-    cache.rebuild_rescue_indexes();
-    Ok(cache)
+    Ok((cache, had_non_canonical_overrides))
 }
 
 #[allow(clippy::type_complexity)]

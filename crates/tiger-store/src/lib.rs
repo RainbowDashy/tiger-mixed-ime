@@ -4187,11 +4187,10 @@ impl UserStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
-                purge_hidden_learning: false,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
@@ -4252,14 +4251,15 @@ impl UserStore {
             updated_at: eff_ts,
             write_gen,
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut purged_in_db = false;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            purged_in_db = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
-                purge_hidden_learning: exposes_wildcard_hide,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
@@ -4268,7 +4268,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         cache.hlc_observe(eff_ts, write_gen);
         cache.put_candidate_override(&scheme_code, surf, slot);
-        if exposes_wildcard_hide {
+        if exposes_wildcard_hide || purged_in_db {
             cache.purge_learning_for_hidden(&scheme_code, surf);
         }
         self.sync_cache_flags(&cache);
@@ -4311,11 +4311,10 @@ impl UserStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
-                purge_hidden_learning: true,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
@@ -4377,11 +4376,10 @@ impl UserStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
-                purge_hidden_learning: false,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
@@ -8458,5 +8456,103 @@ mod tests {
             final_st.is_candidate_hidden(InputScheme::Tiger, "kosp", "测试"),
             "R4-#2: concurrent reconciliation must preserve Hide committed by opener B"
         );
+
+        // R5-#1: Independent stores A and B — B applies wildcard Hide `代码` while exact Pin
+        // `mohu_zrm:dama -> 代码` protects learned entity; A (whose HotCache lacks B's wildcard Hide)
+        // removes the exact Pin. SQLite transaction MUST detect the persisted wildcard Hide, purge
+        // the exposed entity on disk, and propagate the purge to A's HotCache.
+        let db_r5 = TempDb::new("p1_3_r5_concurrent_unpin_wildcard_hide");
+        {
+            let init = UserStore::open(db_r5.path()).unwrap();
+            assert!(init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
+            init.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r5.path()).unwrap();
+            let store_b = UserStore::open(db_r5.path()).unwrap();
+
+            // Store B applies wildcard Hide `代码`; exact Pin protects `dama`.
+            store_b.hide_candidate(InputScheme::MohuZrm, None, "代码").unwrap();
+            store_b.flush_checked().unwrap();
+
+            // Store A removes exact Pin `dama -> 代码` without having B's wildcard Hide in memory.
+            assert!(store_a.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap());
+            assert!(
+                store_a
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R5-#1: concurrent Unpin exposing another store's wildcard Hide must purge A's HotCache"
+            );
+            store_a.flush_checked().unwrap();
+
+            // Store B removes wildcard Hide `代码`.
+            assert!(store_b.unhide_candidate(InputScheme::MohuZrm, None, "代码").unwrap());
+            store_b.flush_checked().unwrap();
+        }
+        {
+            let reopened = UserStore::open(db_r5.path()).unwrap();
+            assert!(
+                reopened
+                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
+                    .is_empty(),
+                "R5-#1: entity exposed to wildcard Hide during concurrent Unpin must stay purged on reopen"
+            );
+        }
+
+        // R5-#2: Concurrent legacy DB reconciliation must read learning rows & override winners
+        // from the SAME serialized IMMEDIATE transaction snapshot — never exporting a learning row
+        // deleted by another opener alongside that opener's post-unhide tombstone.
+        let db_r5_2 = TempDb::new("p1_3_r5_concurrent_reconcile_snapshot_consistency");
+        {
+            let init = UserStore::open(db_r5_2.path()).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(db_r5_2.path()).unwrap();
+            conn.execute(
+                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
+                 VALUES ('kosp', '测试', 4.5, 3, 10, 1700000001, 1, 4.5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
+                 VALUES ('jpmn', '代碼', 1, 1, 1700000002, 2)",
+                [],
+            )
+            .unwrap();
+        }
+        let p_a = db_r5_2.path().to_path_buf();
+        let p_b = db_r5_2.path().to_path_buf();
+        let bar2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ba = std::sync::Arc::clone(&bar2);
+        let bb = std::sync::Arc::clone(&bar2);
+        let th_b = std::thread::spawn(move || {
+            bb.wait();
+            let st_b = UserStore::open(&p_b).unwrap();
+            st_b.hide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
+            st_b.unhide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
+            st_b.flush_checked().unwrap();
+        });
+        let th_a = std::thread::spawn(move || {
+            ba.wait();
+            let st_a = UserStore::open(&p_a).unwrap();
+            let snap = st_a.export_sync_snapshot();
+            let has_tombstone = snap
+                .candidate_overrides
+                .iter()
+                .any(|o| o.scheme_code == "kosp" && o.surface == "测试" && o.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE);
+            let has_entity = snap
+                .personal_entities
+                .iter()
+                .any(|e| e.raw_code == "kosp" && e.surface == "测试");
+            assert!(
+                !(has_tombstone && has_entity),
+                "R5-#2: opener A must never export both post-unhide tombstone AND deleted entity"
+            );
+        });
+        th_b.join().unwrap();
+        th_a.join().unwrap();
     }
 }
