@@ -17,7 +17,7 @@ use crate::{
     traditional_to_simplified_cow, BigramSlot, CandidateOverrideSlot, DraftPhraseSlot,
     ForgetBigramTarget, HabitSlot, HotCache, NegFeedbackSlot, PersonalEntitySlot, RowMutation,
     SqliteBatchMutations, CANDIDATE_OVERRIDE_OP_HIDE, CANDIDATE_OVERRIDE_OP_TOMBSTONE,
-    MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
+    MAX_PERSISTENT_U64, MOHU_ZRM_CODE_PREFIX, MOHU_ZRM_GLOBAL_HIDE_KEY,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -39,6 +39,14 @@ fn scheme_opt_from_db(s: &str) -> Option<InputScheme> {
         "mohu_zrm" => Some(InputScheme::MohuZrm),
         _ => None,
     }
+}
+
+pub(crate) struct UpsertCandidateOverrideOutcome {
+    pub(crate) applied: bool,
+    pub(crate) persisted_overrides: HashMap<String, HashMap<String, CandidateOverrideSlot>>,
+    pub(crate) max_hlc: (u64, u64),
+    pub(crate) purged_hidden_learning: bool,
+    pub(crate) effective_updated_at: u64,
 }
 
 pub(crate) enum WriteCmd {
@@ -83,9 +91,10 @@ pub(crate) enum WriteCmd {
         scheme_code: String,
         surface: String,
         slot: CandidateOverrideSlot,
+        expected_op_kind: Option<u8>,
         hlc_ts: u64,
         causal_gen: u64,
-        reply: SyncSender<Result<bool, String>>,
+        reply: SyncSender<Result<UpsertCandidateOverrideOutcome, String>>,
     },
     SyncSnapshotPersist {
         cleared_before_epoch: u64,
@@ -784,11 +793,61 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                     })();
                     let _ = reply.send(res);
                 }
-                WriteCmd::UpsertCandidateOverride { scheme_code, surface, slot, hlc_ts, causal_gen, reply } => {
-                    let res = (|| -> Result<bool, String> {
+                WriteCmd::UpsertCandidateOverride { scheme_code, surface, slot, expected_op_kind, hlc_ts, causal_gen, reply } => {
+                    let res = (|| -> Result<UpsertCandidateOverrideOutcome, String> {
                         let tx = conn
                             .transaction_with_behavior(TransactionBehavior::Immediate)
                             .map_err(|e| format!("candidate_override tx: {e}"))?;
+                        let (mut overrides, _, mut max_hlc) = load_canonical_overrides_from_conn(&tx)?;
+                        let meta_hlc = (
+                            read_meta_u64(&tx, "hlc_ts")?.unwrap_or(0).min(MAX_PERSISTENT_U64),
+                            read_meta_u64(&tx, "causal_gen")?.unwrap_or(0).min(MAX_PERSISTENT_U64),
+                        );
+                        if meta_hlc > max_hlc {
+                            max_hlc = meta_hlc;
+                        }
+                        // R6-#2: Validate expected persisted override kind inside the IMMEDIATE
+                        // transaction so a stale Unpin/Unhide can never overwrite another store's
+                        // newer Hide/Pin with a tombstone.
+                        if let Some(expected) = expected_op_kind {
+                            let persisted_kind = overrides
+                                .get(&scheme_code)
+                                .and_then(|m| m.get(&surface))
+                                .map(|s| s.op_kind);
+                            if persisted_kind != Some(expected) {
+                                tx.commit().map_err(|e| format!("candidate_override noop commit: {e}"))?;
+                                return Ok(UpsertCandidateOverrideOutcome {
+                                    applied: false,
+                                    persisted_overrides: overrides,
+                                    max_hlc,
+                                    purged_hidden_learning: false,
+                                    effective_updated_at: max_hlc.0,
+                                });
+                            }
+                        }
+                        // Ensure causal HLC monotonicity even when another store advanced SQLite's
+                        // HLC concurrently.
+                        let req_hlc = (hlc_ts.min(MAX_PERSISTENT_U64), causal_gen.min(MAX_PERSISTENT_U64));
+                        let (eff_ts, eff_wg) = if req_hlc > max_hlc {
+                            req_hlc
+                        } else {
+                            let next_ts = max_hlc.0.max(req_hlc.0);
+                            let next_wg = if max_hlc.1 < MAX_PERSISTENT_U64 {
+                                max_hlc.1 + 1
+                            } else {
+                                MAX_PERSISTENT_U64
+                            };
+                            (next_ts, next_wg)
+                        };
+                        let eff_slot = CandidateOverrideSlot {
+                            op_kind: slot.op_kind,
+                            pin_slot: slot.pin_slot,
+                            updated_at: eff_ts,
+                            write_gen: eff_wg,
+                        };
+                        if (eff_ts, eff_wg) > max_hlc {
+                            max_hlc = (eff_ts, eff_wg);
+                        }
                         tx.execute(
                             "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -798,40 +857,48 @@ fn writer_loop(mut conn: Connection, rx: Receiver<WriteCmd>, initial_tick: u64) 
                             params![
                                 &scheme_code,
                                 &surface,
-                                i64::from(slot.op_kind),
-                                i64::from(slot.pin_slot),
-                                slot.updated_at as i64,
-                                slot.write_gen as i64
+                                i64::from(eff_slot.op_kind),
+                                i64::from(eff_slot.pin_slot),
+                                eff_slot.updated_at as i64,
+                                eff_slot.write_gen as i64
                             ],
                         )
                         .map_err(|e| format!("upsert candidate_override: {e}"))?;
-                        let mut purged_hidden = false;
-                        if slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
+                        overrides
+                            .entry(scheme_code.clone())
+                            .or_default()
+                            .insert(surface.clone(), eff_slot);
+
+                        let mut purged_hidden_learning = false;
+                        if eff_slot.op_kind == CANDIDATE_OVERRIDE_OP_HIDE {
                             if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
-                                let (overrides, _, _) = load_canonical_overrides_from_conn(&tx)?;
                                 purge_hidden_learning_rows_with_overrides_tx(&tx, &overrides)?;
                             } else {
                                 purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
                             }
-                            purged_hidden = true;
-                        } else if slot.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
+                            purged_hidden_learning = true;
+                        } else if eff_slot.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
                             && scheme_code.starts_with(MOHU_ZRM_CODE_PREFIX)
                             && scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY
                             && surface.chars().count() >= 2
+                            && is_raw_code_surface_hidden_in_map(&overrides, &scheme_code, &surface)
                         {
-                            // Determine authoritatively from persisted overrides inside this IMMEDIATE
-                            // transaction whether removing an exact Mohu Pin exposes an active
-                            // wildcard Hide (including one committed by another process; R5-#1).
-                            let (overrides, _, _) = load_canonical_overrides_from_conn(&tx)?;
-                            if is_raw_code_surface_hidden_in_map(&overrides, &scheme_code, &surface) {
-                                purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
-                                purged_hidden = true;
-                            }
+                            // R5-#1 & R6-#1: Persisted wildcard Hide exposed by removing an exact
+                            // Mohu Pin -> purge exposed learning rows in SQLite AND return the
+                            // full persisted override table so the caller's HotCache stays synced.
+                            purge_exact_code_hidden_learning_rows_tx(&tx, &scheme_code, &surface)?;
+                            purged_hidden_learning = true;
                         }
-                        upsert_meta_hlc_pair(&tx, hlc_ts, causal_gen)
+                        upsert_meta_hlc_pair(&tx, max_hlc.0, max_hlc.1)
                             .map_err(|e| format!("candidate_override hlc: {e}"))?;
                         tx.commit().map_err(|e| format!("candidate_override commit: {e}"))?;
-                        Ok(purged_hidden)
+                        Ok(UpsertCandidateOverrideOutcome {
+                            applied: true,
+                            persisted_overrides: overrides,
+                            max_hlc,
+                            purged_hidden_learning,
+                            effective_updated_at: eff_ts,
+                        })
                     })();
                     let _ = reply.send(res);
                 }

@@ -4184,21 +4184,43 @@ impl UserStore {
             updated_at: eff_ts,
             write_gen,
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut effective_updated_at = eff_ts;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
+                expected_op_kind: None,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
             })?;
+            effective_updated_at = out.effective_updated_at;
+            db_outcome = Some(out);
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        cache.hlc_observe(eff_ts, write_gen);
-        cache.put_candidate_override(&scheme_code, surf, slot);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = db_outcome {
+            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
+            cache.candidate_overrides = out.persisted_overrides;
+            if cache.purge_all_active_hidden_learning_rows() {
+                cache.rebuild_reject_tail_index();
+                cache.rebuild_rescue_indexes();
+            }
+        } else {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+        }
         self.sync_cache_flags(&cache);
         drop(cache);
         self.override_revision.fetch_add(1, Ordering::AcqRel);
@@ -4209,7 +4231,7 @@ impl UserStore {
             surface: surf.to_string(),
             kind: CandidateOverrideKind::Pin,
             pin_slot,
-            updated_at: eff_ts,
+            updated_at: effective_updated_at,
         })
     }
 
@@ -4252,30 +4274,57 @@ impl UserStore {
             write_gen,
         };
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut purged_in_db = false;
+        let mut applied = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            purged_in_db = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
+                expected_op_kind: Some(CANDIDATE_OVERRIDE_OP_PIN),
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
             })?;
+            applied = out.applied;
+            db_outcome = Some(out);
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        cache.hlc_observe(eff_ts, write_gen);
-        cache.put_candidate_override(&scheme_code, surf, slot);
-        if exposes_wildcard_hide || purged_in_db {
-            cache.purge_learning_for_hidden(&scheme_code, surf);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = db_outcome {
+            // Reconcile full persisted override state + HLC + flags atomically under write_order
+            // so a concurrently committed wildcard Hide or replacement Hide is immediately enforced
+            // in HotCache (R6-#1 & R6-#2).
+            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
+            cache.candidate_overrides = out.persisted_overrides;
+            let purged_any = cache.purge_all_active_hidden_learning_rows();
+            if out.purged_hidden_learning || purged_any {
+                cache.rebuild_reject_tail_index();
+                cache.rebuild_rescue_indexes();
+            }
+        } else {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+            if exposes_wildcard_hide {
+                cache.purge_learning_for_hidden(&scheme_code, surf);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+            if exposes_wildcard_hide {
+                cache.purge_learning_for_hidden(&scheme_code, surf);
+            }
         }
         self.sync_cache_flags(&cache);
         drop(cache);
         self.override_revision.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
+        Ok(applied)
     }
 
     /// Hide canonical Simplified `surface` for `(scheme, code)` (or globally for `MohuZrm` multi-char
@@ -4308,22 +4357,44 @@ impl UserStore {
             updated_at: eff_ts,
             write_gen,
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut effective_updated_at = eff_ts;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
+                expected_op_kind: None,
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
             })?;
+            effective_updated_at = out.effective_updated_at;
+            db_outcome = Some(out);
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        cache.hlc_observe(eff_ts, write_gen);
-        cache.put_candidate_override(&scheme_code, surf, slot);
-        cache.purge_learning_for_hidden(&scheme_code, surf);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = db_outcome {
+            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
+            cache.candidate_overrides = out.persisted_overrides;
+            let _ = cache.purge_all_active_hidden_learning_rows();
+            cache.rebuild_reject_tail_index();
+            cache.rebuild_rescue_indexes();
+        } else {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+            cache.purge_learning_for_hidden(&scheme_code, surf);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+            cache.purge_learning_for_hidden(&scheme_code, surf);
+        }
         self.sync_cache_flags(&cache);
         drop(cache);
         self.override_revision.fetch_add(1, Ordering::AcqRel);
@@ -4334,7 +4405,7 @@ impl UserStore {
             surface: surf.to_string(),
             kind: CandidateOverrideKind::Hide,
             pin_slot: 0,
-            updated_at: eff_ts,
+            updated_at: effective_updated_at,
         })
     }
 
@@ -4373,26 +4444,48 @@ impl UserStore {
             updated_at: eff_ts,
             write_gen,
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut applied = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            let _ = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
+            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
                 scheme_code: scheme_code.clone(),
                 surface: surf.to_string(),
                 slot,
+                expected_op_kind: Some(CANDIDATE_OVERRIDE_OP_HIDE),
                 hlc_ts: eff_ts,
                 causal_gen: write_gen,
                 reply,
             })?;
+            applied = out.applied;
+            db_outcome = Some(out);
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        cache.hlc_observe(eff_ts, write_gen);
-        cache.put_candidate_override(&scheme_code, surf, slot);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = db_outcome {
+            cache.hlc_observe(out.max_hlc.0, out.max_hlc.1);
+            cache.candidate_overrides = out.persisted_overrides;
+            if out.purged_hidden_learning || cache.purge_all_active_hidden_learning_rows() {
+                cache.rebuild_reject_tail_index();
+                cache.rebuild_rescue_indexes();
+            }
+        } else {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            cache.hlc_observe(eff_ts, write_gen);
+            cache.put_candidate_override(&scheme_code, surf, slot);
+        }
         self.sync_cache_flags(&cache);
         drop(cache);
         self.override_revision.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
+        Ok(applied)
     }
 
     pub fn list_candidate_overrides(&self, scheme: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
@@ -8484,6 +8577,12 @@ mod tests {
                     .is_empty(),
                 "R5-#1: concurrent Unpin exposing another store's wildcard Hide must purge A's HotCache"
             );
+            // R6-#1: A's HotCache must now enforce B's active wildcard Hide immediately, blocking
+            // any immediate re-write before B removes the wildcard Hide.
+            assert!(
+                store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_none(),
+                "R6-#1: concurrent Unpin must reconcile persisted wildcard Hide into A's HotCache"
+            );
             store_a.flush_checked().unwrap();
 
             // Store B removes wildcard Hide `代码`.
@@ -8496,7 +8595,42 @@ mod tests {
                 reopened
                     .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
                     .is_empty(),
-                "R5-#1: entity exposed to wildcard Hide during concurrent Unpin must stay purged on reopen"
+                "R5-#1 & R6-#1: entity exposed to wildcard Hide during concurrent Unpin must stay purged on reopen"
+            );
+        }
+
+        // R6-#2: Stale Unpin from Store A must NOT overwrite Store B's newer exact Hide with a tombstone.
+        let db_r6_2 = TempDb::new("p1_3_r6_stale_unpin_preserves_hide");
+        {
+            let init = UserStore::open(db_r6_2.path()).unwrap();
+            init.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
+            init.flush_checked().unwrap();
+        }
+        {
+            let store_a = UserStore::open(db_r6_2.path()).unwrap();
+            let store_b = UserStore::open(db_r6_2.path()).unwrap();
+
+            // Store B replaces Pin with Hide on `mohu_zrm:dama -> 代码`.
+            store_b.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
+            store_b.flush_checked().unwrap();
+
+            // Store A (with stale cached Pin) calls unpin_candidate: must return Ok(false),
+            // preserve B's Hide on disk, and reconcile B's Hide into A's HotCache.
+            assert!(
+                !store_a.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap(),
+                "R6-#2: stale Unpin encountering another store's Hide must return Ok(false)"
+            );
+            assert!(
+                store_a.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"),
+                "R6-#2: Store A's HotCache must reconcile B's persisted Hide"
+            );
+            store_a.flush_checked().unwrap();
+        }
+        {
+            let reopened = UserStore::open(db_r6_2.path()).unwrap();
+            assert!(
+                reopened.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"),
+                "R6-#2: B's active Hide must remain intact on disk after A's stale Unpin"
             );
         }
 
