@@ -185,6 +185,26 @@ class DeferredSession(
     override fun candidateSelected(index: Int, autoSpace: Boolean): Boolean =
         if (busy) false else delegate?.candidateSelected(index, autoSpace) ?: false
 
+    override fun candidateSelectedMatching(
+        index: Int,
+        expectedText: String,
+        expectedRevision: Long,
+        autoSpace: Boolean,
+    ): Boolean =
+        if (busy) false else delegate?.candidateSelectedMatching(index, expectedText, expectedRevision, autoSpace) ?: false
+
+    override fun triggerAmend(): Boolean =
+        if (busy) false else delegate?.triggerAmend() ?: false
+
+    override fun focusAmendSpan(spanIndex: Int): Boolean =
+        if (busy) false else delegate?.focusAmendSpan(spanIndex) ?: false
+
+    override fun exitAmendCapsule(): Boolean =
+        if (busy) false else delegate?.exitAmendCapsule() ?: false
+
+    override fun cancelAmend(): Boolean =
+        if (busy) false else delegate?.cancelAmend() ?: false
+
     /** 未就绪时先记下，核心就绪后补设（同 [learningSuspended]） */
     override var candidateComments: Boolean = false
         set(value) {

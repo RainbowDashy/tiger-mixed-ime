@@ -25,10 +25,15 @@ object HardwareKeys {
      */
     fun map(keyCode: Int, unicodeChar: Int, metaState: Int): Mapped? {
         if (metaState and BLOCKING_META != 0) return null
+        val shifted = metaState and KeyEvent.META_SHIFT_ON != 0
         when (keyCode) {
             KeyEvent.KEYCODE_SPACE -> return Mapped(KeyAction.Space, false)
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> return Mapped(KeyAction.Enter, false)
             KeyEvent.KEYCODE_DEL -> return Mapped(KeyAction.Backspace, false)
+            KeyEvent.KEYCODE_TAB -> return if (shifted) null else Mapped(KeyAction.Tab, false)
+            KeyEvent.KEYCODE_DPAD_LEFT -> return if (shifted) null else Mapped(KeyAction.Left, false)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> return if (shifted) null else Mapped(KeyAction.Right, false)
+            KeyEvent.KEYCODE_ESCAPE -> return Mapped(KeyAction.Escape, false)
         }
         if (unicodeChar <= 0 || unicodeChar > 0x7E) return null
         val c = unicodeChar.toChar()
@@ -39,4 +44,14 @@ object HardwareKeys {
             else -> null
         }
     }
+
+    /**
+     * 仅在 `composing == true` 时进入补码状态机的物理键；空预编辑态必须严格透传给宿主应用
+     * （不截获焦点切换 Tab、光标左右键与宿主 Esc）。
+     */
+    fun isComposingOnlyAction(action: KeyAction): Boolean =
+        action == KeyAction.Tab ||
+            action == KeyAction.Left ||
+            action == KeyAction.Right ||
+            action == KeyAction.Escape
 }

@@ -72,11 +72,75 @@ pub struct KeyResult {
     pub mode_changed: bool,
 }
 
+/// Visual focus/annotation state on a single preedit segment (mirrors `tiger_types::PreeditFocusKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum PreeditFocusKind {
+    #[default]
+    None,
+    SoftSuspect,
+    LockedSolid,
+    AmendPreview,
+    Pinned,
+}
+
+/// Orthogonal Smart Amend state-machine phase (mirrors `tiger_types::AmendPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum AmendPhase {
+    #[default]
+    Normal,
+    SlotEmpty,
+    CapsuleAux1,
+    CapsuleAux2Hold,
+    LockedFocus,
+}
+
+/// Interactive segment inside the preedit strip (1:1 aligned with decoded spans).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PreeditSegmentInfo {
+    /// Raw code display for this segment (e.g. "wf").
+    pub display: String,
+    /// Corresponding `#1` candidate surface for touch readability (empty when unavailable).
+    pub surface: String,
+    /// `0` = normal, `1` = steady-zone low-confidence subtle underline.
+    pub suspect_level: u8,
+    pub focus_kind: PreeditFocusKind,
+    /// Span index into `#1` candidate (`None` if non-span).
+    pub span_index: Option<u32>,
+}
+
+/// Smart Amend UI summary attached to [`CandidateUpdate`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AmendUiInfo {
+    pub phase: AmendPhase,
+    pub aux_keys: String,
+    pub focus_span_index: Option<u32>,
+    pub pinned_count: u32,
+    pub warning: Option<String>,
+    pub digit_pins_only: bool,
+    /// True when the current preedit has at least one editable CJK span for the mobile "补码" chip.
+    pub can_amend: bool,
+}
+
+/// Unicode scalar (`char`) diff range inside a candidate string relative to `#1`.
+/// Frontends MUST convert codepoint indices to UTF-16 offsets safely (never splitting surrogate pairs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct TextDiffRange {
+    pub char_start: u32,
+    pub char_end: u32,
+}
+
 /// Candidate bar + preedit bar update frame pushed via [`UiEventListener::on_candidates`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CandidateUpdate {
     /// Monotonic event sequence number allocated under `MobileState` lock.
     pub seq: u64,
+    /// `tiger-core` session revision for race-free async refinement ack (`WindCore::ack_refined`).
+    pub revision: u64,
+    /// True when this frame carries an unacknowledged Stage-2 neural refinement that must be
+    /// confirmed via `WindCore::ack_refined(revision)` on the UI thread before rendering.
+    pub refined_needs_ack: bool,
+    /// True while Stage-2 neural refinement is still in flight for `revision`.
+    pub neural_pending: bool,
     pub preedit: String,
     /// UTF-16 code-unit offset inside `preedit`.
     pub preedit_caret: u32,
@@ -87,6 +151,10 @@ pub struct CandidateUpdate {
     /// 1-based current page index.
     pub page: u32,
     pub total_pages: u32,
+    /// Structured preedit segments with steady-zone suspect markers & amend focus state.
+    pub preedit_segments: Vec<PreeditSegmentInfo>,
+    /// Smart Amend UI state (phase, capsule aux keys, focus span, warning, digit_pins_only, can_amend).
+    pub amend_ui: AmendUiInfo,
 }
 
 /// Engine input mode truth pushed via [`UiEventListener::on_status`].
@@ -138,6 +206,10 @@ pub enum PressKey {
     Space,
     Backspace,
     Enter,
+    Tab,
+    Left,
+    Right,
+    Escape,
     Keypad { key: String },
 }
 
@@ -158,6 +230,10 @@ pub struct CandidateWindow {
     pub comments: Vec<String>,
     pub text_segments: Vec<Vec<TextSegment>>,
     pub rebuilt: bool,
+    /// Per-candidate Unicode scalar (`char`) diff ranges relative to `#1` (parallel to `items`).
+    pub diff_ranges: Vec<Vec<TextDiffRange>>,
+    /// Session revision of the snapshot backing this candidate window.
+    pub revision: u64,
 }
 
 /// Shuangpin layout metadata (empty for Tiger Mixed IME; kept for UI schema compatibility).

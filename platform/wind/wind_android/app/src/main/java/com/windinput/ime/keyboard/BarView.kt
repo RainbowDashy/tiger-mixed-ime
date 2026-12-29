@@ -2,13 +2,18 @@ package com.windinput.ime.keyboard
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.windinput.ime.core.AmendUiState
+import com.windinput.ime.core.PreeditSegment
 import com.windinput.ime.core.TextSegment
 
 /**
@@ -60,6 +65,18 @@ class BarView(
 
         /** 手指按在条区上（[down] = true）/ 离开。联想候选正被滑动、长按时不该被计时收掉 */
         fun onBarTouch(down: Boolean) = Unit
+
+        /** 触屏「补码」芯片或 `[+__]` 胶囊点击：触发隔空补码 / 切换下一疑点 */
+        fun onTriggerAmend() = Unit
+
+        /** 触屏点击预编辑栏某个码段：直接切入该字位 `LockedFocus` */
+        fun onAmendSegmentTapped(spanIndex: Int) = Unit
+
+        /** 补码胶囊「✓ / →」确认按钮：钉死当前 1 码预览并退出胶囊回 `Normal` 续打 */
+        fun onExitAmendCapsule() = Unit
+
+        /** 补码胶囊「×」取消按钮：放弃未钉死补码退回 `Normal`，保留预编辑与更早补丁 */
+        fun onCancelAmend() = Unit
 
     }
 
@@ -122,40 +139,119 @@ class BarView(
     }
 
     // ── 编码行 ───────────────────────────────────────────────────
-    // 编码行高度固定（竖屏 20dp、横屏 16dp，见 KeyboardDimens），字号按 dp 而非 sp：
+    // 编码行高度固定（竖屏 17–19dp、横屏 16dp，见 KeyboardDimens），字号按 dp 而非 sp：
     // 系统字体放大到 1.3 倍以上时 sp 字号会被行高裁掉
+    private val inlinePreeditOnly = KeyboardDimens.barPreeditDp <= 0f
     private val modeLabel = TextView(context).apply {
-        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 11f)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
         includeFontPadding = false
         gravity = Gravity.CENTER
         setTextColor(Palette.current.onAccent)
-        background = android.graphics.drawable.GradientDrawable().apply {
+        background = GradientDrawable().apply {
             cornerRadius = 3 * density
             setColor(Palette.current.accent)
         }
         setPadding(dp(4), 0, dp(4), 0)
     }
-    private val preeditText = TextView(context).apply {
-        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16f)
+    private val preeditStrip = PreeditStripView(context).apply {
+        listener = object : PreeditStripView.Listener {
+            override fun onSegmentTapped(spanIndex: Int) {
+                this@BarView.listener.onAmendSegmentTapped(spanIndex)
+            }
+        }
+    }
+    private var currentAmendUi: AmendUiState = AmendUiState.NONE
+    private var currentChipAction: AmendChipAction = AmendChipAction.NONE
+    private val amendChipTextDp = if (inlinePreeditOnly) 12f else 10.5f
+
+    private fun makeAmendPillDrawable(isWarning: Boolean, stroked: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = (if (inlinePreeditOnly) 7f else 4f) * density
+            setColor(
+                if (isWarning) {
+                    AmendUiPresenter.withAlpha(Palette.current.accent, 42)
+                } else {
+                    Palette.current.accentSoft
+                },
+            )
+            if (stroked) {
+                setStroke(dp(1f).coerceAtLeast(1), Palette.current.accent)
+            }
+        }
+
+    private val amendChip = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, amendChipTextDp)
         includeFontPadding = false
         maxLines = 1
-        ellipsize = TextUtils.TruncateAt.START // 长编码保留末尾（正在打的那几码）
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.accentText)
+        setPadding(dp(if (inlinePreeditOnly) 7 else 5), 0, dp(if (inlinePreeditOnly) 7 else 5), 0)
+        background = makeAmendPillDrawable(isWarning = false, stroked = false)
+        setHapticClick {
+            when (currentChipAction) {
+                AmendChipAction.TRIGGER -> listener.onTriggerAmend()
+                AmendChipAction.CONFIRM -> listener.onExitAmendCapsule()
+                AmendChipAction.NONE -> Unit
+            }
+        }
+    }
+    private val amendConfirmBtn = TextView(context).apply {
+        text = "✓"
+        contentDescription = "确认补码"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, amendChipTextDp)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.onAccent)
+        setPadding(dp(if (inlinePreeditOnly) 7 else 5), 0, dp(if (inlinePreeditOnly) 7 else 5), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = (if (inlinePreeditOnly) 7f else 4f) * density
+            setColor(Palette.current.accent)
+        }
+        setHapticClick { listener.onExitAmendCapsule() }
+        visibility = GONE
+    }
+    private val amendCancelBtn = TextView(context).apply {
+        text = "×"
+        contentDescription = "取消补码"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, amendChipTextDp)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.hint)
+        setPadding(dp(if (inlinePreeditOnly) 6 else 5), 0, dp(if (inlinePreeditOnly) 6 else 5), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = (if (inlinePreeditOnly) 7f else 4f) * density
+            setColor(Palette.current.keySpecial)
+        }
+        setHapticClick { listener.onCancelAmend() }
+        visibility = GONE
+    }
+    private val amendControls = LinearLayout(context).apply {
+        orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setTextColor(Palette.current.preedit)
-        setPadding(dp(6), 0, dp(6), 0)
-        // 行高由设备字体决定（MiSans 等比 Roboto 高），固定 16dp 在 19dp 的行里会裁掉 g/j/p/q/y 的下伸：
-        // 按字体实际的 ascent+descent 收字号，让整行字形（含下伸）落在行内、上下各留 1dp
-        val fm = paint.fontMetrics
-        val lineEm = (fm.descent - fm.ascent) / paint.textSize
-        val fit = (KeyboardDimens.barPreeditDp - 2f) / lineEm
-        if (fit < 16f) setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, fit)
+        val pillH = if (inlinePreeditOnly) {
+            dp(26)
+        } else {
+            dp(if (KeyboardDimens.barPreeditDp < 18f) 14 else 15)
+        }
+        val gap = dp(3)
+        addView(amendChip, LayoutParams(LayoutParams.WRAP_CONTENT, pillH))
+        addView(
+            amendConfirmBtn,
+            LayoutParams(LayoutParams.WRAP_CONTENT, pillH).apply { marginStart = gap },
+        )
+        addView(
+            amendCancelBtn,
+            LayoutParams(LayoutParams.WRAP_CONTENT, pillH).apply { marginStart = gap },
+        )
+        setPadding(dp(4), 0, dp(if (inlinePreeditOnly) 2 else 8), 0)
+        visibility = GONE
     }
     private val pagerText = TextView(context).apply {
-        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 11f)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
         includeFontPadding = false
         gravity = Gravity.CENTER_VERTICAL
         setTextColor(Palette.current.hint)
-        setPadding(dp(6), 0, dp(12), 0)
+        setPadding(dp(6), 0, dp(8), 0)
     }
     private val preeditRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
@@ -167,8 +263,12 @@ class BarView(
         setPadding(dp(10), 0, 0, 0)
         setBackgroundColor(Palette.current.barBackground)
         addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (compact) 13 else 15)))
-        addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        if (!inlinePreeditOnly) {
+            addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        }
         addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        if (inlinePreeditOnly) visibility = GONE
     }
 
     /** 候选栏（含展开钮）所在行：单手右手模式时将展开钮挪到最左、候选靠右 */
@@ -199,14 +299,21 @@ class BarView(
     }
 
     private fun applyCandidateLineOrder(right: Boolean) {
-        val wantExpandIndex = if (right) 0 else 1
-        if (candidateLine.childCount == 2 && candidateLine.indexOfChild(expandButton) == wantExpandIndex) return
         candidateLine.removeAllViews()
+        if (inlinePreeditOnly) {
+            (amendControls.parent as? ViewGroup)?.removeView(amendControls)
+        }
         if (right) {
             candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+            if (inlinePreeditOnly) {
+                candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
             candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         } else {
             candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            if (inlinePreeditOnly) {
+                candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
             candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
         }
     }
@@ -214,20 +321,23 @@ class BarView(
     private fun applyPreeditOrder(right: Boolean) {
         val compact = KeyboardDimens.barPreeditDp < 20f
         val modeH = dp(if (compact) 13 else 15)
+        preeditStrip.rightAligned = right
+        if (inlinePreeditOnly) return
         preeditRow.removeAllViews()
+        (amendControls.parent as? ViewGroup)?.removeView(amendControls)
         if (right) {
             preeditRow.setPadding(0, 0, dp(10), 0)
-            preeditText.gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            pagerText.setPadding(dp(12), 0, dp(6), 0)
+            pagerText.setPadding(dp(8), 0, dp(6), 0)
             preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-            preeditRow.addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
         } else {
             preeditRow.setPadding(dp(10), 0, 0, 0)
-            preeditText.gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            pagerText.setPadding(dp(6), 0, dp(12), 0)
+            pagerText.setPadding(dp(6), 0, dp(8), 0)
             preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
-            preeditRow.addView(preeditText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
             preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
         }
     }
@@ -349,7 +459,8 @@ class BarView(
     private fun refreshCenterNote() {
         val text = when {
             preparing -> PREPARING_TEXT
-            expanded && currentPreedit.isNotEmpty() -> currentPreedit
+            expanded && currentPreedit.isNotEmpty() ->
+                AmendUiPresenter.expandedSummary(currentPreedit, currentAmendUi)
             incognito -> "无痕"
             else -> ""
         }
@@ -375,7 +486,7 @@ class BarView(
     init {
         orientation = VERTICAL
 
-        // ── 候选态：编码行 + 候选行（含展开钮） ──
+        // ── 候选态：编码行 + 候选行（含展开钮；inline_preedit 时补码芯片折叠进候选行尾） ──
         candidateLine = LinearLayout(context).apply {
             orientation = HORIZONTAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
@@ -383,6 +494,9 @@ class BarView(
                 candidateBar,
                 LayoutParams(0, LayoutParams.MATCH_PARENT, 1f),
             )
+            if (inlinePreeditOnly) {
+                addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
             addView(
                 expandButton,
                 LayoutParams(dp(44), LayoutParams.MATCH_PARENT),
@@ -465,14 +579,18 @@ class BarView(
         comments: List<String> = emptyList(),
         segments: List<List<TextSegment>> = emptyList(),
         allowExpand: Boolean = true,
+        preeditSegments: List<PreeditSegment> = emptyList(),
+        amendUi: AmendUiState = AmendUiState.NONE,
     ) {
         candidateBar.setCandidates(items, comments, segments)
         hasCandidates = items.isNotEmpty()
         expandButton.visibility = if (allowExpand) VISIBLE else GONE
 
         currentPreedit = preedit
+        currentAmendUi = amendUi
         if (preedit.isNotEmpty()) preparing = false
-        preeditText.text = preedit
+        preeditStrip.update(preedit, preeditSegments, amendUi)
+        updateAmendControls(preedit.isNotEmpty(), amendUi)
         this.modeLabel.text = modeLabel
         this.modeLabel.visibility = if (modeLabel.isEmpty() || preedit.isEmpty()) GONE else VISIBLE
         pagerText.text = if (showPageNo && preedit.isNotEmpty() && totalPages > 1) "$page/$totalPages" else ""
@@ -572,6 +690,24 @@ class BarView(
         if (state == State.CLIP_SUGGESTION) {
             applyState(if (wantsCandidateRow) State.CANDIDATES else State.TOOLBAR)
         }
+    }
+
+    private fun updateAmendControls(hasPreedit: Boolean, ui: AmendUiState) {
+        val pres = AmendUiPresenter.present(ui, hasPreedit)
+        currentChipAction = pres.chipAction
+        if (!pres.visible) {
+            amendControls.visibility = GONE
+            return
+        }
+        amendChip.text = pres.chipText
+        amendChip.contentDescription = pres.contentDescription
+        amendChip.background = makeAmendPillDrawable(
+            isWarning = pres.isWarning,
+            stroked = ui.isAmending,
+        )
+        amendConfirmBtn.visibility = if (pres.showConfirm) VISIBLE else GONE
+        amendCancelBtn.visibility = if (pres.showCancel) VISIBLE else GONE
+        amendControls.visibility = VISIBLE
     }
 
     private fun applyState(newState: State) {

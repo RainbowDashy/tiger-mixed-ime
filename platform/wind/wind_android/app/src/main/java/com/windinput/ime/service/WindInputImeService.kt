@@ -20,6 +20,7 @@ import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.windinput.ime.WindInputApp
+import com.windinput.ime.core.AmendUiState
 import com.windinput.ime.core.AssetsInstaller
 import com.windinput.ime.core.ClipboardStore
 import com.windinput.ime.core.DeferredSession
@@ -38,6 +39,7 @@ import com.windinput.ime.core.UiTrace
 import com.windinput.ime.core.UserConfig
 import com.windinput.ime.core.suspendsLearning
 import com.windinput.ime.keyboard.BackspaceGesture
+import com.windinput.ime.keyboard.CandidateText
 import com.windinput.ime.keyboard.HardwareKeys
 import com.windinput.ime.keyboard.ToolbarItem
 import com.windinput.ime.keyboard.KeyHaptics
@@ -552,8 +554,14 @@ class WindInputImeService :
     /** 与 [loadedCandidates] 对应的注释灰字（开了「候选显示编码提示」才有） */
     private var loadedComments: List<String> = emptyList()
 
-    /** 与 [loadedCandidates] 对应的分段正文（正确拼音提示「苹(ping)果」）；某条为空即按原文画 */
+    /** 与 [loadedCandidates] 对应的分段正文（正确拼音提示 / 差异字高亮）；某条为空即按原文画 */
     private var loadedSegments: List<List<com.windinput.ime.core.TextSegment>> = emptyList()
+
+    /** 当前已拉取候选列表对应的核心快照 revision（防 Stage-2 精排竞态误选） */
+    private var candidateRevision: Long = 0L
+
+    /** 当前智能隔空补码 UI 状态 */
+    private var currentAmendUi: AmendUiState = AmendUiState.NONE
 
     /** 核心侧候选全量总数：`loadedCandidates.size < candidateTotal` 即还有得取 */
     private var candidateTotal = 0
@@ -633,13 +641,10 @@ class WindInputImeService :
         // 输入法完全不可见（软键盘被收起，又不在只露条区的模式）：编码与候选无处显示，
         // 按键原样给应用，好过敲出一串看不见的编码
         if (!hardKeyboardOnly && !isInputViewShown) return false
-        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
-            if (!composing) return false
-            abandonComposition()
-            return true
-        }
         val mapped = HardwareKeys.map(keyCode, event.getUnicodeChar(event.metaState), event.metaState)
             ?: return false
+        // 空预编辑态 Tab / ← / → / Esc 严格透传交还宿主应用（切焦点、移光标、宿主退出）
+        if (!composing && HardwareKeys.isComposingOnlyAction(mapped.action)) return false
         return engineKey(mapped.action, mapped.shifted, KeySource.PHYSICAL)
     }
 
@@ -1193,13 +1198,20 @@ class WindInputImeService :
                 // 帧里的是当页 6~9 条，装不下一条可滚动的长列表。
                 val page = if (!event.hasCandidates) {
                     // 帧说没候选就是没候选，不必再往核心跑一趟
-                    com.windinput.ime.core.CandidatePage(emptyList(), 0, 0, 0)
+                    com.windinput.ime.core.CandidatePage(emptyList(), 0, 0, 0, revision = event.revision)
                 } else {
                     session.candidateWindow(0, CANDIDATE_PREFETCH)
                 }
                 loadedCandidates = page.items
                 loadedComments = page.comments
-                loadedSegments = page.segments
+                loadedSegments = CandidateText.mergeWindowSegments(
+                    items = page.items,
+                    existingSegments = page.segments,
+                    diffRanges = page.diffRanges,
+                    offset = 0,
+                )
+                candidateRevision = if (page.revision != 0L) page.revision else event.revision
+                currentAmendUi = event.amendUi
                 candidateTotal = page.total
                 val composingChanged = composing != event.composing
                 composing = event.composing
@@ -1235,6 +1247,8 @@ class WindInputImeService :
                     modeLabel = event.modeLabel,
                     page = event.page,
                     totalPages = event.totalPages,
+                    preeditSegments = event.preeditSegments,
+                    amendUi = event.amendUi,
                 )
                 expandedCandidatesWindow?.setCandidates(loadedCandidates, loadedComments, loadedSegments)
                 if (windowManager?.current === expandedCandidatesWindow) refreshReadings()
@@ -1529,6 +1543,30 @@ class WindInputImeService :
 
     override fun onBarTouch(down: Boolean) = assocHold.set(AssocHold.Reason.TOUCH, down)
 
+    override fun onTriggerAmend() {
+        if (directInput || !composing) return
+        clearGlideState()
+        session.triggerAmend()
+    }
+
+    override fun onAmendSegmentTapped(spanIndex: Int) {
+        if (directInput || !composing) return
+        clearGlideState()
+        session.focusAmendSpan(spanIndex)
+    }
+
+    override fun onExitAmendCapsule() {
+        if (directInput || !composing) return
+        clearGlideState()
+        session.exitAmendCapsule()
+    }
+
+    override fun onCancelAmend() {
+        if (directInput || !composing) return
+        clearGlideState()
+        session.cancelAmend()
+    }
+
     /** 候选长按的提示卡 / 菜单：开着时暂停联想自动隐藏，收起（含点外面）时恢复 */
     private fun holdWhileShowing(popup: CandidateMenuPopup): CandidateMenuPopup {
         assocHold.set(AssocHold.Reason.POPUP, true)
@@ -1715,6 +1753,10 @@ class WindInputImeService :
     }
 
     override fun onCandidateSelected(index: Int) {
+        onCandidateSelected(index, loadedCandidates.getOrNull(index).orEmpty())
+    }
+
+    override fun onCandidateSelected(index: Int, expectedText: String) {
         if (glideCandidatesInBar) {
             if (!glidePreviewActive) onGlideAlternativeSelected(index)
             return
@@ -1736,7 +1778,7 @@ class WindInputImeService :
             }
             return
         }
-        session.candidateSelected(index)
+        session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
     }
 
     /**
@@ -1759,43 +1801,60 @@ class WindInputImeService :
             val comments = ArrayList<String>(target)
             val segments = ArrayList<List<com.windinput.ime.core.TextSegment>>(target)
             var total = page.total
+            var rev = page.revision
             while (items.size < target) {
                 val w = session.candidateWindow(items.size, minOf(target - items.size, CANDIDATE_WINDOW_MAX))
                 if (w.items.isEmpty()) break
+                val mergedChunk = CandidateText.mergeWindowSegments(
+                    items = w.items,
+                    existingSegments = w.segments,
+                    diffRanges = w.diffRanges,
+                    offset = items.size,
+                )
                 // 注释可能比候选短（开关中途切换）：按下标补齐后再接，保证两边一一对应
                 comments += com.windinput.ime.keyboard.CandidateBarView.alignComments(w.comments, w.items.size)
                     .takeIf { w.comments.isNotEmpty() } ?: List(w.items.size) { "" }
-                segments += com.windinput.ime.keyboard.CandidateText.align(w.segments, w.items.size, emptyList())
+                segments += CandidateText.align(mergedChunk, w.items.size, emptyList())
                 items += w.items
                 total = w.total
+                if (w.revision != 0L) rev = w.revision
             }
             loadedCandidates = items
             loadedComments = comments
             loadedSegments = segments
             candidateTotal = total
+            if (rev != 0L) candidateRevision = rev
             barView?.replaceCandidates(items, comments, segments)
             expandedCandidatesWindow?.replaceCandidates(items, comments, segments)
             return
         }
         if (page.items.isEmpty()) return
+        val prevCount = loadedCandidates.size
+        val mergedMore = CandidateText.mergeWindowSegments(
+            items = page.items,
+            existingSegments = page.segments,
+            diffRanges = page.diffRanges,
+            offset = prevCount,
+        )
         loadedCandidates = loadedCandidates + page.items
         // 与视图同一种对齐：注释一律按候选下标对得上，谁按下标取都不错位
         if (page.comments.isNotEmpty()) {
             loadedComments = com.windinput.ime.keyboard.CandidateBarView.alignComments(
                 loadedComments,
-                loadedCandidates.size - page.items.size,
+                prevCount,
             ) + page.comments
         }
-        if (page.segments.isNotEmpty()) {
-            loadedSegments = com.windinput.ime.keyboard.CandidateText.align(
+        if (mergedMore.isNotEmpty()) {
+            loadedSegments = CandidateText.align(
                 loadedSegments,
-                loadedCandidates.size - page.items.size,
+                prevCount,
                 emptyList(),
-            ) + page.segments
+            ) + mergedMore
         }
         candidateTotal = page.total
-        barView?.appendCandidates(page.items, page.comments, page.segments)
-        expandedCandidatesWindow?.appendCandidates(page.items, page.comments, page.segments)
+        if (page.revision != 0L) candidateRevision = page.revision
+        barView?.appendCandidates(page.items, page.comments, mergedMore)
+        expandedCandidatesWindow?.appendCandidates(page.items, page.comments, mergedMore)
     }
 
     /**
@@ -2455,7 +2514,11 @@ class WindInputImeService :
     }
 
     override fun onExpandedCandidateSelected(index: Int) {
-        session.candidateSelected(index)
+        onExpandedCandidateSelected(index, loadedCandidates.getOrNull(index).orEmpty())
+    }
+
+    override fun onExpandedCandidateSelected(index: Int, expectedText: String) {
+        session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
         // 选中即原位返回：展开候选的唯一去向就是选一个词
         windowManager?.showKeyboard()
     }
@@ -2673,8 +2736,11 @@ class WindInputImeService :
         clearGlideState()
         deleteUndo.invalidate()
         if (composing && !directInput) {
-            if (loadedCandidates.isNotEmpty()) {
-                session.candidateSelected(0, autoSpace = false)
+            if (currentAmendUi.isAmending) {
+                // 补码态下选候选只钉死单字、不上屏；按 Space 依 AMEND.md 语义整句上屏后再接符号
+                session.keyPressed(KeyAction.Space, false)
+            } else if (loadedCandidates.isNotEmpty()) {
+                session.candidateSelectedMatching(0, loadedCandidates[0], candidateRevision, autoSpace = false)
             } else {
                 session.keyPressed(KeyAction.Enter, false)
             }

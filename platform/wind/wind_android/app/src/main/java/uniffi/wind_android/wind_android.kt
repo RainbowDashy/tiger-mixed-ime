@@ -717,6 +717,8 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_wind_android_checksum_func_init_logging(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_ack_refined(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_apply_scheme_form(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_assoc_history_clear(
@@ -724,6 +726,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_assoc_history_count(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_assoc_hold(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_cancel_amend(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_candidate_menu(
     ): Int
@@ -734,6 +738,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_candidates(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_candidates_with_comments(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_clear_composition(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_config_defaults(
     ): Int
@@ -754,6 +760,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_wind_android_checksum_method_windcore_dict_stats(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_emoji_modules(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_exit_amend_capsule(
+    ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_focus_amend_span(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_focus_gained(
     ): Int
@@ -815,6 +825,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_select_candidate(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_select_candidate_matching(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_select_candidate_plain(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_separator_key(
@@ -865,6 +877,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_tooltip_sections(
     ): Int
+    external fun uniffi_wind_android_checksum_method_windcore_trigger_amend(
+    ): Int
     external fun uniffi_wind_android_checksum_method_windcore_user_word_add(
     ): Int
     external fun uniffi_wind_android_checksum_method_windcore_user_word_remove(
@@ -910,6 +924,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_wind_android_fn_constructor_windcore_new(`dataDir`: RustBuffer.ByValue,`userRoot`: RustBuffer.ByValue,`localRoot`: RustBuffer.ByValue,`schema`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    external fun uniffi_wind_android_fn_method_windcore_ack_refined(`ptr`: Long,`revision`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_wind_android_fn_method_windcore_apply_scheme_form(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`sets`: RustBuffer.ByValue,`resets`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_wind_android_fn_method_windcore_assoc_history_clear(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -918,6 +934,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_wind_android_fn_method_windcore_assoc_hold(`ptr`: Long,`hold`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_wind_android_fn_method_windcore_cancel_amend(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_candidate_menu(`ptr`: Long,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_candidate_menu_run(`ptr`: Long,`index`: Int,`action`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -927,6 +945,8 @@ internal object UniffiLib {
     external fun uniffi_wind_android_fn_method_windcore_candidates(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_candidates_with_comments(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_clear_composition(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_config_defaults(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -947,6 +967,10 @@ internal object UniffiLib {
     external fun uniffi_wind_android_fn_method_windcore_dict_stats(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`topN`: Int,`refresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_emoji_modules(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_exit_amend_capsule(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_focus_amend_span(`ptr`: Long,`spanIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_focus_gained(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1008,6 +1032,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_select_candidate(`ptr`: Long,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_select_candidate_matching(`ptr`: Long,`index`: Int,`expectedText`: RustBuffer.ByValue,`expectedRevision`: Long,`autoSpace`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_select_candidate_plain(`ptr`: Long,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_separator_key(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1057,6 +1083,8 @@ internal object UniffiLib {
     external fun uniffi_wind_android_fn_method_windcore_stats_summary_for(`ptr`: Long,`device`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_tooltip_sections(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_wind_android_fn_method_windcore_trigger_amend(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_wind_android_fn_method_windcore_user_word_add(`ptr`: Long,`schemaId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1204,6 +1232,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_func_init_logging() and 0xFFFF) != 41911) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_ack_refined() and 0xFFFF) != 42387) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_wind_android_checksum_method_windcore_apply_scheme_form() and 0xFFFF) != 13283) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1214,6 +1245,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_assoc_hold() and 0xFFFF) != 14003) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_cancel_amend() and 0xFFFF) != 27145) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_candidate_menu() and 0xFFFF) != 23634) {
@@ -1229,6 +1263,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_candidates_with_comments() and 0xFFFF) != 35489) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_clear_composition() and 0xFFFF) != 17090) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_config_defaults() and 0xFFFF) != 62951) {
@@ -1259,6 +1296,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_emoji_modules() and 0xFFFF) != 910) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_exit_amend_capsule() and 0xFFFF) != 37443) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_focus_amend_span() and 0xFFFF) != 44802) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_focus_gained() and 0xFFFF) != 12779) {
@@ -1351,6 +1394,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_windcore_select_candidate() and 0xFFFF) != 36860) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_select_candidate_matching() and 0xFFFF) != 64022) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_wind_android_checksum_method_windcore_select_candidate_plain() and 0xFFFF) != 12466) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1424,6 +1470,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_tooltip_sections() and 0xFFFF) != 60435) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_wind_android_checksum_method_windcore_trigger_amend() and 0xFFFF) != 40237) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_user_word_add() and 0xFFFF) != 8980) {
@@ -2365,6 +2414,12 @@ public object FfiConverterTypeUiEventListener: FfiConverter<UiEventListener, Lon
  */
 public interface WindCoreInterface {
     
+    /**
+     * Acknowledge that the Android UI thread has accepted & is rendering the Stage-2 refined
+     * snapshot at `revision`, promoting any deferred Layer-2 hold and remaining candidate pages.
+     */
+    fun `ackRefined`(`revision`: kotlin.ULong): kotlin.Boolean
+    
     fun `applySchemeForm`(`schemaId`: kotlin.String, `sets`: List<SchemeFormSet>, `resets`: List<kotlin.String>)
     
     fun `assocHistoryClear`(): kotlin.ULong
@@ -2372,6 +2427,12 @@ public interface WindCoreInterface {
     fun `assocHistoryCount`(): kotlin.ULong
     
     fun `assocHold`(`hold`: kotlin.Boolean)
+    
+    /**
+     * Mobile capsule cancel action (`×`): drops unpinned amend state back to `Normal` without
+     * deleting preedit or earlier pinned patches (no-op if already `Normal`).
+     */
+    fun `cancelAmend`(): KeyResult
     
     fun `candidateMenu`(`index`: kotlin.UInt): List<CandidateMenuItemInfo>
     
@@ -2382,6 +2443,12 @@ public interface WindCoreInterface {
     fun `candidates`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): CandidateWindow
     
     fun `candidatesWithComments`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): CandidateWindow
+    
+    /**
+     * Fully clears the active preedit buffer, amend state, and pinned patches in one step
+     * (for keyboard dismissal, editor cursor click, or explicit ClearInput).
+     */
+    fun `clearComposition`(): KeyResult
     
     fun `configDefaults`(): kotlin.String
     
@@ -2402,6 +2469,17 @@ public interface WindCoreInterface {
     fun `dictStats`(`schemaId`: kotlin.String, `topN`: kotlin.UInt, `refresh`: kotlin.Boolean): kotlin.String
     
     fun `emojiModules`(): List<EmojiModuleInfo>
+    
+    /**
+     * Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
+     * for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+     */
+    fun `exitAmendCapsule`(): KeyResult
+    
+    /**
+     * Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+     */
+    fun `focusAmendSpan`(`spanIndex`: kotlin.UInt): KeyResult
     
     fun `focusGained`()
     
@@ -2463,6 +2541,12 @@ public interface WindCoreInterface {
     
     fun `selectCandidate`(`index`: kotlin.UInt): KeyResult
     
+    /**
+     * Select a candidate with text & revision stability guards so an asynchronous Stage-2
+     * reorder arriving mid-tap never commits an unintended candidate.
+     */
+    fun `selectCandidateMatching`(`index`: kotlin.UInt, `expectedText`: kotlin.String, `expectedRevision`: kotlin.ULong, `autoSpace`: kotlin.Boolean): KeyResult
+    
     fun `selectCandidatePlain`(`index`: kotlin.UInt): KeyResult
     
     fun `separatorKey`(): kotlin.String?
@@ -2512,6 +2596,11 @@ public interface WindCoreInterface {
     fun `statsSummaryFor`(`device`: kotlin.String): StatsSummaryInfo?
     
     fun `tooltipSections`(): List<TooltipSectionStateInfo>
+    
+    /**
+     * Mobile direct trigger for Smart Amend (equivalent to pressing `Tab` while composing).
+     */
+    fun `triggerAmend`(): KeyResult
     
     fun `userWordAdd`(`schemaId`: kotlin.String, `code`: kotlin.String, `text`: kotlin.String)
     
@@ -2642,6 +2731,24 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
 
     
+    /**
+     * Acknowledge that the Android UI thread has accepted & is rendering the Stage-2 refined
+     * snapshot at `revision`, promoting any deferred Layer-2 hold and remaining candidate pages.
+     */override fun `ackRefined`(`revision`: kotlin.ULong): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_ack_refined(
+        it,
+        
+        FfiConverterULong.lower(`revision`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(ConfigException::class)override fun `applySchemeForm`(`schemaId`: kotlin.String, `sets`: List<SchemeFormSet>, `resets`: List<kotlin.String>)
         = 
     callWithHandle {
@@ -2695,6 +2802,23 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
 }
     }
     
+    
+
+    
+    /**
+     * Mobile capsule cancel action (`×`): drops unpinned amend state back to `Normal` without
+     * deleting preedit or earlier pinned patches (no-op if already `Normal`).
+     */override fun `cancelAmend`(): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_cancel_amend(
+        it,
+        _status)
+}
+    }
+    )
+    }
     
 
     override fun `candidateMenu`(`index`: kotlin.UInt): List<CandidateMenuItemInfo> {
@@ -2764,6 +2888,23 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
         
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Fully clears the active preedit buffer, amend state, and pinned patches in one step
+     * (for keyboard dismissal, editor cursor click, or explicit ClearInput).
+     */override fun `clearComposition`(): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_clear_composition(
+        it,
+        _status)
 }
     }
     )
@@ -2907,6 +3048,40 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     UniffiLib.uniffi_wind_android_fn_method_windcore_emoji_modules(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
+     * for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+     */override fun `exitAmendCapsule`(): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_exit_amend_capsule(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+     */override fun `focusAmendSpan`(`spanIndex`: kotlin.UInt): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_focus_amend_span(
+        it,
+        
+        FfiConverterUInt.lower(`spanIndex`),_status)
 }
     }
     )
@@ -3334,6 +3509,27 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     }
     
 
+    
+    /**
+     * Select a candidate with text & revision stability guards so an asynchronous Stage-2
+     * reorder arriving mid-tap never commits an unintended candidate.
+     */override fun `selectCandidateMatching`(`index`: kotlin.UInt, `expectedText`: kotlin.String, `expectedRevision`: kotlin.ULong, `autoSpace`: kotlin.Boolean): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_select_candidate_matching(
+        it,
+        
+        FfiConverterUInt.lower(`index`),
+        FfiConverterString.lower(`expectedText`),
+        FfiConverterULong.lower(`expectedRevision`),
+        FfiConverterBoolean.lower(`autoSpace`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `selectCandidatePlain`(`index`: kotlin.UInt): KeyResult {
             return FfiConverterTypeKeyResult.lift(
     callWithHandle {
@@ -3686,6 +3882,22 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
     
 
     
+    /**
+     * Mobile direct trigger for Smart Amend (equivalent to pressing `Tab` while composing).
+     */override fun `triggerAmend`(): KeyResult {
+            return FfiConverterTypeKeyResult.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_wind_android_fn_method_windcore_trigger_amend(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(ConfigException::class)override fun `userWordAdd`(`schemaId`: kotlin.String, `code`: kotlin.String, `text`: kotlin.String)
         = 
     callWithHandle {
@@ -3789,6 +4001,75 @@ public object FfiConverterTypeWindCore: FfiConverter<WindCore, Long> {
 
 
 
+/**
+ * Smart Amend UI summary attached to [`CandidateUpdate`].
+ */
+data class AmendUiInfo (
+    var `phase`: AmendPhase
+    , 
+    var `auxKeys`: kotlin.String
+    , 
+    var `focusSpanIndex`: kotlin.UInt?
+    , 
+    var `pinnedCount`: kotlin.UInt
+    , 
+    var `warning`: kotlin.String?
+    , 
+    var `digitPinsOnly`: kotlin.Boolean
+    , 
+    /**
+     * True when the current preedit has at least one editable CJK span for the mobile "补码" chip.
+     */
+    var `canAmend`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAmendUiInfo: FfiConverterRustBuffer<AmendUiInfo> {
+    override fun read(buf: ByteBuffer): AmendUiInfo {
+        return AmendUiInfo(
+            FfiConverterTypeAmendPhase.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AmendUiInfo) = (
+            FfiConverterTypeAmendPhase.allocationSize(value.`phase`) +
+            FfiConverterString.allocationSize(value.`auxKeys`) +
+            FfiConverterOptionalUInt.allocationSize(value.`focusSpanIndex`) +
+            FfiConverterUInt.allocationSize(value.`pinnedCount`) +
+            FfiConverterOptionalString.allocationSize(value.`warning`) +
+            FfiConverterBoolean.allocationSize(value.`digitPinsOnly`) +
+            FfiConverterBoolean.allocationSize(value.`canAmend`)
+    )
+
+    override fun write(value: AmendUiInfo, buf: ByteBuffer) {
+            FfiConverterTypeAmendPhase.write(value.`phase`, buf)
+            FfiConverterString.write(value.`auxKeys`, buf)
+            FfiConverterOptionalUInt.write(value.`focusSpanIndex`, buf)
+            FfiConverterUInt.write(value.`pinnedCount`, buf)
+            FfiConverterOptionalString.write(value.`warning`, buf)
+            FfiConverterBoolean.write(value.`digitPinsOnly`, buf)
+            FfiConverterBoolean.write(value.`canAmend`, buf)
+    }
+}
+
+
+
 data class CandidateMenuItemInfo (
     var `label`: kotlin.String
     , 
@@ -3884,6 +4165,22 @@ data class CandidateUpdate (
      */
     var `seq`: kotlin.ULong
     , 
+    /**
+     * `tiger-core` session revision for race-free async refinement ack (`WindCore::ack_refined`).
+     */
+    var `revision`: kotlin.ULong
+    , 
+    /**
+     * True when this frame carries an unacknowledged Stage-2 neural refinement that must be
+     * confirmed via `WindCore::ack_refined(revision)` on the UI thread before rendering.
+     */
+    var `refinedNeedsAck`: kotlin.Boolean
+    , 
+    /**
+     * True while Stage-2 neural refinement is still in flight for `revision`.
+     */
+    var `neuralPending`: kotlin.Boolean
+    , 
     var `preedit`: kotlin.String
     , 
     /**
@@ -3905,6 +4202,16 @@ data class CandidateUpdate (
     var `page`: kotlin.UInt
     , 
     var `totalPages`: kotlin.UInt
+    , 
+    /**
+     * Structured preedit segments with steady-zone suspect markers & amend focus state.
+     */
+    var `preeditSegments`: List<PreeditSegmentInfo>
+    , 
+    /**
+     * Smart Amend UI state (phase, capsule aux keys, focus span, warning, digit_pins_only, can_amend).
+     */
+    var `amendUi`: AmendUiInfo
     
 ){
     
@@ -3922,6 +4229,9 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
     override fun read(buf: ByteBuffer): CandidateUpdate {
         return CandidateUpdate(
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterString.read(buf),
@@ -3930,11 +4240,16 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypePreeditSegmentInfo.read(buf),
+            FfiConverterTypeAmendUiInfo.read(buf),
         )
     }
 
     override fun allocationSize(value: CandidateUpdate) = (
             FfiConverterULong.allocationSize(value.`seq`) +
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterBoolean.allocationSize(value.`refinedNeedsAck`) +
+            FfiConverterBoolean.allocationSize(value.`neuralPending`) +
             FfiConverterString.allocationSize(value.`preedit`) +
             FfiConverterUInt.allocationSize(value.`preeditCaret`) +
             FfiConverterString.allocationSize(value.`modeLabel`) +
@@ -3942,11 +4257,16 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterBoolean.allocationSize(value.`hasCandidates`) +
             FfiConverterUInt.allocationSize(value.`selected`) +
             FfiConverterUInt.allocationSize(value.`page`) +
-            FfiConverterUInt.allocationSize(value.`totalPages`)
+            FfiConverterUInt.allocationSize(value.`totalPages`) +
+            FfiConverterSequenceTypePreeditSegmentInfo.allocationSize(value.`preeditSegments`) +
+            FfiConverterTypeAmendUiInfo.allocationSize(value.`amendUi`)
     )
 
     override fun write(value: CandidateUpdate, buf: ByteBuffer) {
             FfiConverterULong.write(value.`seq`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterBoolean.write(value.`refinedNeedsAck`, buf)
+            FfiConverterBoolean.write(value.`neuralPending`, buf)
             FfiConverterString.write(value.`preedit`, buf)
             FfiConverterUInt.write(value.`preeditCaret`, buf)
             FfiConverterString.write(value.`modeLabel`, buf)
@@ -3955,6 +4275,8 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterUInt.write(value.`selected`, buf)
             FfiConverterUInt.write(value.`page`, buf)
             FfiConverterUInt.write(value.`totalPages`, buf)
+            FfiConverterSequenceTypePreeditSegmentInfo.write(value.`preeditSegments`, buf)
+            FfiConverterTypeAmendUiInfo.write(value.`amendUi`, buf)
     }
 }
 
@@ -3977,6 +4299,16 @@ data class CandidateWindow (
     var `textSegments`: List<List<TextSegment>>
     , 
     var `rebuilt`: kotlin.Boolean
+    , 
+    /**
+     * Per-candidate Unicode scalar (`char`) diff ranges relative to `#1` (parallel to `items`).
+     */
+    var `diffRanges`: List<List<TextDiffRange>>
+    , 
+    /**
+     * Session revision of the snapshot backing this candidate window.
+     */
+    var `revision`: kotlin.ULong
     
 ){
     
@@ -4000,6 +4332,8 @@ public object FfiConverterTypeCandidateWindow: FfiConverterRustBuffer<CandidateW
             FfiConverterSequenceString.read(buf),
             FfiConverterSequenceSequenceTypeTextSegment.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterSequenceSequenceTypeTextDiffRange.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -4010,7 +4344,9 @@ public object FfiConverterTypeCandidateWindow: FfiConverterRustBuffer<CandidateW
             FfiConverterUInt.allocationSize(value.`selected`) +
             FfiConverterSequenceString.allocationSize(value.`comments`) +
             FfiConverterSequenceSequenceTypeTextSegment.allocationSize(value.`textSegments`) +
-            FfiConverterBoolean.allocationSize(value.`rebuilt`)
+            FfiConverterBoolean.allocationSize(value.`rebuilt`) +
+            FfiConverterSequenceSequenceTypeTextDiffRange.allocationSize(value.`diffRanges`) +
+            FfiConverterULong.allocationSize(value.`revision`)
     )
 
     override fun write(value: CandidateWindow, buf: ByteBuffer) {
@@ -4021,6 +4357,8 @@ public object FfiConverterTypeCandidateWindow: FfiConverterRustBuffer<CandidateW
             FfiConverterSequenceString.write(value.`comments`, buf)
             FfiConverterSequenceSequenceTypeTextSegment.write(value.`textSegments`, buf)
             FfiConverterBoolean.write(value.`rebuilt`, buf)
+            FfiConverterSequenceSequenceTypeTextDiffRange.write(value.`diffRanges`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
     }
 }
 
@@ -4649,6 +4987,74 @@ public object FfiConverterTypePhraseInfo: FfiConverterRustBuffer<PhraseInfo> {
             FfiConverterBoolean.write(value.`enabled`, buf)
             FfiConverterBoolean.write(value.`isSystem`, buf)
             FfiConverterString.write(value.`preview`, buf)
+    }
+}
+
+
+
+/**
+ * Interactive segment inside the preedit strip (1:1 aligned with decoded spans).
+ */
+data class PreeditSegmentInfo (
+    /**
+     * Raw code display for this segment (e.g. "wf").
+     */
+    var `display`: kotlin.String
+    , 
+    /**
+     * Corresponding `#1` candidate surface for touch readability (empty when unavailable).
+     */
+    var `surface`: kotlin.String
+    , 
+    /**
+     * `0` = normal, `1` = steady-zone low-confidence subtle underline.
+     */
+    var `suspectLevel`: kotlin.UByte
+    , 
+    var `focusKind`: PreeditFocusKind
+    , 
+    /**
+     * Span index into `#1` candidate (`None` if non-span).
+     */
+    var `spanIndex`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePreeditSegmentInfo: FfiConverterRustBuffer<PreeditSegmentInfo> {
+    override fun read(buf: ByteBuffer): PreeditSegmentInfo {
+        return PreeditSegmentInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterTypePreeditFocusKind.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PreeditSegmentInfo) = (
+            FfiConverterString.allocationSize(value.`display`) +
+            FfiConverterString.allocationSize(value.`surface`) +
+            FfiConverterUByte.allocationSize(value.`suspectLevel`) +
+            FfiConverterTypePreeditFocusKind.allocationSize(value.`focusKind`) +
+            FfiConverterOptionalUInt.allocationSize(value.`spanIndex`)
+    )
+
+    override fun write(value: PreeditSegmentInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`display`, buf)
+            FfiConverterString.write(value.`surface`, buf)
+            FfiConverterUByte.write(value.`suspectLevel`, buf)
+            FfiConverterTypePreeditFocusKind.write(value.`focusKind`, buf)
+            FfiConverterOptionalUInt.write(value.`spanIndex`, buf)
     }
 }
 
@@ -5291,6 +5697,48 @@ public object FfiConverterTypeStatsSummaryInfo: FfiConverterRustBuffer<StatsSumm
 
 
 /**
+ * Unicode scalar (`char`) diff range inside a candidate string relative to `#1`.
+ * Frontends MUST convert codepoint indices to UTF-16 offsets safely (never splitting surrogate pairs).
+ */
+data class TextDiffRange (
+    var `charStart`: kotlin.UInt
+    , 
+    var `charEnd`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTextDiffRange: FfiConverterRustBuffer<TextDiffRange> {
+    override fun read(buf: ByteBuffer): TextDiffRange {
+        return TextDiffRange(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextDiffRange) = (
+            FfiConverterUInt.allocationSize(value.`charStart`) +
+            FfiConverterUInt.allocationSize(value.`charEnd`)
+    )
+
+    override fun write(value: TextDiffRange, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`charStart`, buf)
+            FfiConverterUInt.write(value.`charEnd`, buf)
+    }
+}
+
+
+
+/**
  * Styled segment inside a candidate display string.
  */
 data class TextSegment (
@@ -5452,6 +5900,46 @@ public object FfiConverterTypeUserWordPageInfo: FfiConverterRustBuffer<UserWordP
             FfiConverterULong.write(value.`total`, buf)
     }
 }
+
+
+
+/**
+ * Orthogonal Smart Amend state-machine phase (mirrors `tiger_types::AmendPhase`).
+ */
+
+enum class AmendPhase {
+    
+    NORMAL,
+    SLOT_EMPTY,
+    CAPSULE_AUX1,
+    CAPSULE_AUX2_HOLD,
+    LOCKED_FOCUS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAmendPhase: FfiConverterRustBuffer<AmendPhase> {
+    override fun read(buf: ByteBuffer) = try {
+        AmendPhase.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: AmendPhase) = 4UL
+
+    override fun write(value: AmendPhase, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 
@@ -5866,6 +6354,46 @@ public object FfiConverterTypeKeySource: FfiConverterRustBuffer<KeySource> {
 
 
 /**
+ * Visual focus/annotation state on a single preedit segment (mirrors `tiger_types::PreeditFocusKind`).
+ */
+
+enum class PreeditFocusKind {
+    
+    NONE,
+    SOFT_SUSPECT,
+    LOCKED_SOLID,
+    AMEND_PREVIEW,
+    PINNED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePreeditFocusKind: FfiConverterRustBuffer<PreeditFocusKind> {
+    override fun read(buf: ByteBuffer) = try {
+        PreeditFocusKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: PreeditFocusKind) = 4UL
+
+    override fun write(value: PreeditFocusKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
  * Logical key press forwarded from the soft or hardware keyboard.
  */
 sealed class PressKey {
@@ -5887,6 +6415,18 @@ sealed class PressKey {
     
     
     object Enter : PressKey()
+    
+    
+    object Tab : PressKey()
+    
+    
+    object Left : PressKey()
+    
+    
+    object Right : PressKey()
+    
+    
+    object Escape : PressKey()
     
     
     data class Keypad(
@@ -5921,7 +6461,11 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
             2 -> PressKey.Space
             3 -> PressKey.Backspace
             4 -> PressKey.Enter
-            5 -> PressKey.Keypad(
+            5 -> PressKey.Tab
+            6 -> PressKey.Left
+            7 -> PressKey.Right
+            8 -> PressKey.Escape
+            9 -> PressKey.Keypad(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -5950,6 +6494,30 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
             )
         }
         is PressKey.Enter -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.Tab -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.Left -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.Right -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.Escape -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
@@ -5984,8 +6552,24 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
                 buf.putInt(4)
                 Unit
             }
-            is PressKey.Keypad -> {
+            is PressKey.Tab -> {
                 buf.putInt(5)
+                Unit
+            }
+            is PressKey.Left -> {
+                buf.putInt(6)
+                Unit
+            }
+            is PressKey.Right -> {
+                buf.putInt(7)
+                Unit
+            }
+            is PressKey.Escape -> {
+                buf.putInt(8)
+                Unit
+            }
+            is PressKey.Keypad -> {
+                buf.putInt(9)
                 FfiConverterString.write(value.`key`, buf)
                 Unit
             }
@@ -6066,6 +6650,38 @@ public object FfiConverterTypeSchemaSettingKind: FfiConverterRustBuffer<SchemaSe
 }
 
 
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
+}
 
 
 
@@ -6505,6 +7121,34 @@ public object FfiConverterSequenceTypePhraseInfo: FfiConverterRustBuffer<List<Ph
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypePreeditSegmentInfo: FfiConverterRustBuffer<List<PreeditSegmentInfo>> {
+    override fun read(buf: ByteBuffer): List<PreeditSegmentInfo> {
+        val len = buf.getInt()
+        return List<PreeditSegmentInfo>(len) {
+            FfiConverterTypePreeditSegmentInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PreeditSegmentInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePreeditSegmentInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PreeditSegmentInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePreeditSegmentInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeSchemaDictItem: FfiConverterRustBuffer<List<SchemaDictItem>> {
     override fun read(buf: ByteBuffer): List<SchemaDictItem> {
         val len = buf.getInt()
@@ -6617,6 +7261,34 @@ public object FfiConverterSequenceTypeSchemeFormSet: FfiConverterRustBuffer<List
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeTextDiffRange: FfiConverterRustBuffer<List<TextDiffRange>> {
+    override fun read(buf: ByteBuffer): List<TextDiffRange> {
+        val len = buf.getInt()
+        return List<TextDiffRange>(len) {
+            FfiConverterTypeTextDiffRange.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TextDiffRange>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTextDiffRange.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TextDiffRange>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTextDiffRange.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeTextSegment: FfiConverterRustBuffer<List<TextSegment>> {
     override fun read(buf: ByteBuffer): List<TextSegment> {
         val len = buf.getInt()
@@ -6691,6 +7363,34 @@ public object FfiConverterSequenceTypeUserWordInfo: FfiConverterRustBuffer<List<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeUserWordInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceSequenceTypeTextDiffRange: FfiConverterRustBuffer<List<List<TextDiffRange>>> {
+    override fun read(buf: ByteBuffer): List<List<TextDiffRange>> {
+        val len = buf.getInt()
+        return List<List<TextDiffRange>>(len) {
+            FfiConverterSequenceTypeTextDiffRange.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<List<TextDiffRange>>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterSequenceTypeTextDiffRange.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<List<TextDiffRange>>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterSequenceTypeTextDiffRange.write(it, buf)
         }
     }
 }

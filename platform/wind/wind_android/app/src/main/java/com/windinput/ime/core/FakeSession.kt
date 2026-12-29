@@ -50,6 +50,12 @@ class FakeSession : ImeSession {
                 commit(buffer.toString())
                 return true
             }
+            KeyAction.Escape -> {
+                if (buffer.isEmpty()) return false
+                reset()
+                return true
+            }
+            KeyAction.Tab, KeyAction.Left, KeyAction.Right -> return false
             else -> return false
         }
     }

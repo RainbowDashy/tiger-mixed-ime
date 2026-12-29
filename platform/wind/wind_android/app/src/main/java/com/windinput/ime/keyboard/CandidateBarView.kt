@@ -30,6 +30,12 @@ class CandidateBarView(context: Context) : View(context) {
     interface Listener {
         fun onCandidateSelected(index: Int)
 
+        /**
+         * 按文本稳定点选：附带 `ACTION_DOWN` 瞬间手指下方锁定的候选文本，
+         * 防止 Stage-2 后台精排在抬手前抵达引起列表跳变误选。
+         */
+        fun onCandidateSelected(index: Int, expectedText: String) = onCandidateSelected(index)
+
         /** 长按某个候选：弹候选菜单（置顶 / 删除 …） */
         fun onCandidateLongPressed(index: Int) = Unit
     }
@@ -78,6 +84,14 @@ class CandidateBarView(context: Context) : View(context) {
     private val hintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = CandidateText.hintColor(Palette.current)
         textSize = 21 * density
+    }
+
+    /** 相对首选的差异字（[TextSegment.ROLE_DIFF]）：强调色 + 加粗 + 细下划线 */
+    private val diffPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = CandidateText.diffColor(Palette.current)
+        textSize = 21 * density
+        isFakeBoldText = true
+        isUnderlineText = true
     }
 
     /** 注释灰字（码表剩余编码、拼音候选反查码）：候选字号的 0.6 倍，紧跟在字后 */
@@ -153,6 +167,21 @@ class CandidateBarView(context: Context) : View(context) {
      */
     private val itemBounds = mutableListOf<RectF>()
     private var pressedIndex = -1
+    private var pressedText: String? = null
+    private var pointerDown = false
+
+    /**
+     * 手指按在某条候选上期间若后台 Stage-2 精排推送新帧，暂存至抬手或取消后再刷新视觉，
+     * 防止候选在指尖下漂移（清空帧立即放行）。
+     */
+    private data class PendingFrame(
+        val items: List<String>,
+        val comments: List<String>,
+        val segments: List<List<TextSegment>>,
+        val preserveScroll: Boolean,
+    )
+
+    private var pendingFrame: PendingFrame? = null
 
     /** 内容总长（横排为总宽，竖排为总高） */
     private var contentExtent = 0f
@@ -182,10 +211,16 @@ class CandidateBarView(context: Context) : View(context) {
         itemComments: List<String> = emptyList(),
         itemSegments: List<List<TextSegment>> = emptyList(),
     ) {
+        if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
+            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = false)
+            return
+        }
+        pendingFrame = null
         candidates = items
         comments = itemComments
         segments = itemSegments
         pressedIndex = -1
+        pressedText = null
         loadingMore = false
         relayoutAll(preserveScroll = false)
     }
@@ -196,12 +231,30 @@ class CandidateBarView(context: Context) : View(context) {
         itemComments: List<String>,
         itemSegments: List<List<TextSegment>> = emptyList(),
     ) {
+        if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
+            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = true)
+            return
+        }
+        pendingFrame = null
         candidates = items
         comments = itemComments
         segments = itemSegments
         pressedIndex = -1
+        pressedText = null
         loadingMore = false
         relayoutAll(preserveScroll = true)
+    }
+
+    private fun flushPendingFrame() {
+        val frame = pendingFrame ?: return
+        pendingFrame = null
+        candidates = frame.items
+        comments = frame.comments
+        segments = frame.segments
+        pressedIndex = -1
+        pressedText = null
+        loadingMore = false
+        relayoutAll(preserveScroll = frame.preserveScroll)
     }
 
     /** 续取到货：保持本帧横/竖排形态，**只量新来的这一段** */
@@ -294,6 +347,7 @@ class CandidateBarView(context: Context) : View(context) {
         textPaint.textSize = px
         firstPaint.textSize = px
         hintPaint.textSize = px
+        diffPaint.textSize = px
         commentPaint.textSize = px * COMMENT_SCALE
     }
 
@@ -354,9 +408,15 @@ class CandidateBarView(context: Context) : View(context) {
         return bodyWidth(i) + commentW
     }
 
+    private fun paintForSegment(itemIndex: Int, role: String?): TextPaint = when (role) {
+        TextSegment.ROLE_DIFF -> diffPaint
+        TextSegment.ROLE_PINYIN_HINT -> hintPaint
+        else -> if (itemIndex == 0) firstPaint else textPaint
+    }
+
     private fun bodyWidth(i: Int): Float =
-        CandidateText.width(candidates[i], segments.getOrNull(i)) { text, hint ->
-            (if (hint) hintPaint else textPaint).measureText(text)
+        CandidateText.widthByRole(candidates[i], segments.getOrNull(i)) { text, role ->
+            paintForSegment(i, role).measureText(text)
         }
 
     /**
@@ -444,7 +504,7 @@ class CandidateBarView(context: Context) : View(context) {
             if (id !in candidates.indices) return false
             return when (action) {
                 androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_CLICK -> {
-                    listener?.onCandidateSelected(id)
+                    listener?.onCandidateSelected(id, candidates[id])
                     true
                 }
                 androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_LONG_CLICK -> {
@@ -618,7 +678,7 @@ class CandidateBarView(context: Context) : View(context) {
         } else {
             var x = x0
             for (s in segs) {
-                val paint = if (CandidateText.isHint(s)) hintPaint else if (i == 0) firstPaint else textPaint
+                val paint = paintForSegment(i, s.role)
                 canvas.drawText(s.text, x, y, paint)
                 x += paint.measureText(s.text)
             }
@@ -640,7 +700,9 @@ class CandidateBarView(context: Context) : View(context) {
                 downX = event.x
                 downY = event.y
                 dragging = false
+                pointerDown = true
                 pressedIndex = findIndex(event.x, event.y)
+                pressedText = candidates.getOrNull(pressedIndex)
                 longPressFired = false
                 if (pressedIndex >= 0) {
                     KeyHaptics.tap(this)
@@ -663,6 +725,7 @@ class CandidateBarView(context: Context) : View(context) {
                 if (!dragging && abs(delta) > touchSlop) {
                     dragging = true
                     pressedIndex = -1
+                    pressedText = null
                     removeCallbacks(longPress)
                 }
                 if (dragging) {
@@ -676,8 +739,11 @@ class CandidateBarView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 if (dragging) a11yChanged()
                 removeCallbacks(longPress)
+                pointerDown = false
                 val index = if (longPressFired) -1 else pressedIndex
+                val tappedText = if (longPressFired) null else pressedText
                 pressedIndex = -1
+                pressedText = null
                 if (dragging) {
                     tracker.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
                     if (activeVertical) {
@@ -704,15 +770,26 @@ class CandidateBarView(context: Context) : View(context) {
                             postInvalidateOnAnimation()
                         }
                     }
+                    flushPendingFrame()
                 } else if (index >= 0 && findIndex(event.x, event.y) == index) {
-                    listener?.onCandidateSelected(index)
+                    pendingFrame = null
+                    if (tappedText != null) {
+                        listener?.onCandidateSelected(index, tappedText)
+                    } else {
+                        listener?.onCandidateSelected(index)
+                    }
+                } else {
+                    flushPendingFrame()
                 }
                 releaseTracker()
                 invalidate()
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
+                pointerDown = false
                 pressedIndex = -1
+                pressedText = null
+                flushPendingFrame()
                 releaseTracker()
                 invalidate()
             }
@@ -722,6 +799,10 @@ class CandidateBarView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPress)
+        pointerDown = false
+        pressedIndex = -1
+        pressedText = null
+        pendingFrame = null
         super.onDetachedFromWindow()
     }
 

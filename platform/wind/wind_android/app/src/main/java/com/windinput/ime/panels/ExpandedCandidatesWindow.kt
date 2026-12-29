@@ -3,10 +3,13 @@ package com.windinput.ime.panels
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
+import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -45,6 +48,10 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     interface Listener {
         fun onExpandedCandidateSelected(index: Int)
 
+        /** 按文本稳定点选：携带点击瞬间该格显示的候选文本，防异步重排误选 */
+        fun onExpandedCandidateSelected(index: Int, expectedText: String) =
+            onExpandedCandidateSelected(index)
+
         /** 长按某个候选：弹候选菜单（与候选栏长按同一个菜单） */
         fun onExpandedCandidateLongPressed(index: Int) = Unit
 
@@ -70,7 +77,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     private var readings: List<LeadingReading> = emptyList()
     private var oneHandMode: String = OneHandStrip.OFF
     private val adapter = CandidateAdapter(
-        onClick = { listener.onExpandedCandidateSelected(it) },
+        onClick = { idx, text -> listener.onExpandedCandidateSelected(idx, text) },
         onLongClick = { listener.onExpandedCandidateLongPressed(it) },
     )
 
@@ -301,7 +308,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     }
 
     private class CandidateAdapter(
-        private val onClick: (Int) -> Unit,
+        private val onClick: (Int, String) -> Unit,
         private val onLongClick: (Int) -> Unit,
     ) : RecyclerView.Adapter<CandidateAdapter.Holder>() {
 
@@ -316,6 +323,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         private var rightAligned = false
 
         private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val diffMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFakeBoldText = true }
         private val commentMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         /** 缓存每条候选对应的列宽（12 列制）与基准字号下的自然文本宽度（px） */
@@ -326,6 +334,7 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
             if (d <= 0f || density == d) return
             density = d
             measurePaint.textSize = ExpandedCandidateLayout.BASE_TEXT_DP * density
+            diffMeasurePaint.textSize = measurePaint.textSize
             commentMeasurePaint.textSize = measurePaint.textSize * COMMENT_SCALE
             if (items.isNotEmpty() && gridWidthPx > 0) {
                 recomputeSpansFrom(0)
@@ -392,8 +401,8 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
             val cellMarginPx = 24f * effectiveDensity
             val spaceW = measurePaint.measureText(" ")
             for (i in from until items.size) {
-                val bodyW = CandidateText.width(items[i], segments.getOrNull(i)) { t, _ ->
-                    measurePaint.measureText(t)
+                val bodyW = CandidateText.widthByRole(items[i], segments.getOrNull(i)) { t, role ->
+                    (if (role == TextSegment.ROLE_DIFF) diffMeasurePaint else measurePaint).measureText(t)
                 }
                 val comment = comments.getOrNull(i).orEmpty()
                 val commentW = if (comment.isEmpty()) 0f else spaceW + commentMeasurePaint.measureText(comment)
@@ -475,7 +484,11 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
                         for (s in segs) {
                             val start = length
                             append(s.text)
-                            if (CandidateText.isHint(s)) {
+                            if (CandidateText.isDiff(s)) {
+                                setSpan(ForegroundColorSpan(CandidateText.diffColor(Palette.current)), start, length, 0)
+                                setSpan(StyleSpan(Typeface.BOLD), start, length, 0)
+                                setSpan(UnderlineSpan(), start, length, 0)
+                            } else if (CandidateText.isHint(s)) {
                                 val color = CandidateText.hintColor(Palette.current)
                                 setSpan(ForegroundColorSpan(color), start, length, 0)
                             }
@@ -490,9 +503,14 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
                     }
                 }
             }
-            tv.setHapticClick { onClick(position) }
+            val itemText = items[position]
+            tv.setHapticClick {
+                val pos = holder.bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: position
+                onClick(pos, itemText)
+            }
             tv.setOnLongClickListener {
-                onLongClick(position)
+                val pos = holder.bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: position
+                onLongClick(pos)
                 true
             }
         }

@@ -2,7 +2,9 @@ package com.windinput.ime.keyboard
 
 import android.view.KeyEvent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HardwareKeysTest {
@@ -40,16 +42,47 @@ class HardwareKeysTest {
     }
 
     @Test
-    fun shortcutsAreLeftToTheApp() {
+    fun smartAmendNavigationKeysMapWhenUnmodified() {
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.Tab, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, 0),
+        )
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.Left, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, 0),
+        )
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.Right, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, 0),
+        )
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.Escape, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_ESCAPE, 0, 0),
+        )
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Tab))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Left))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Right))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Escape))
+        assertFalse(HardwareKeys.isComposingOnlyAction(KeyAction.Space))
+        assertFalse(HardwareKeys.isComposingOnlyAction(KeyAction.Text('a')))
+    }
+
+    @Test
+    fun modifiedNavigationAndShortcutsAreLeftToTheApp() {
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_C, 'c'.code, KeyEvent.META_CTRL_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_ALT_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_SHIFT_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, KeyEvent.META_SHIFT_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, KeyEvent.META_SHIFT_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, KeyEvent.META_CTRL_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_ESCAPE, 0, KeyEvent.META_META_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_SPACE, ' '.code, KeyEvent.META_META_ON))
     }
 
     @Test
     fun nonCharacterAndNonAsciiKeysAreIgnored() {
-        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, 0))
-        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, 0))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_UP, 0, 0))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_DOWN, 0, 0))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_A, 'é'.code, 0))
     }
 }

@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use engine::TigerMobileEngine;
 pub use types::{
-    CandidateMenuItemInfo, CandidateTooltipInfo, CandidateUpdate, CandidateWindow, ConfigError,
-    ConfigField, ConfigValue, DailyTotalInfo, DictImportInfo, DictImportSectionInfo, EditOp,
-    EmojiModuleInfo, EngineCommand, InputStatus, InstalledSchemaInfo, KeyResult, KeySource,
-    LayoutInfo, LeadingReadingInfo, PhraseInfo, PressKey, QuickMixMembersInfo, SchemaDictItem,
+    AmendPhase, AmendUiInfo, CandidateMenuItemInfo, CandidateTooltipInfo, CandidateUpdate,
+    CandidateWindow, ConfigError, ConfigField, ConfigValue, DailyTotalInfo, DictImportInfo,
+    DictImportSectionInfo, EditOp, EmojiModuleInfo, EngineCommand, InputStatus,
+    InstalledSchemaInfo, KeyResult, KeySource, LayoutInfo, LeadingReadingInfo, PhraseInfo,
+    PreeditFocusKind, PreeditSegmentInfo, PressKey, QuickMixMembersInfo, SchemaDictItem,
     SchemaInfo, SchemaSettingGroup, SchemaSettingItem, SchemaSettingKind, SchemaSettingsInfo,
     SchemeDeleteInfo, SchemeFormInfo, SchemeFormSet, SchemeImportInfo, SchemePreviewInfo,
-    StatsSummaryInfo, TextSegment, TooltipSectionStateInfo, UiEventListener, UserWordInfo,
-    UserWordPageInfo,
+    StatsSummaryInfo, TextDiffRange, TextSegment, TooltipSectionStateInfo, UiEventListener,
+    UserWordInfo, UserWordPageInfo,
 };
 
 uniffi::setup_scaffolding!();
@@ -176,6 +177,57 @@ impl WindCore {
 
     pub fn select_candidate_plain(&self, index: u32) -> KeyResult {
         self.inner.select_candidate(index as usize, false)
+    }
+
+    /// Select a candidate with text & revision stability guards so an asynchronous Stage-2
+    /// reorder arriving mid-tap never commits an unintended candidate.
+    pub fn select_candidate_matching(
+        &self,
+        index: u32,
+        expected_text: String,
+        expected_revision: u64,
+        auto_space: bool,
+    ) -> KeyResult {
+        self.inner.select_candidate_matching(
+            index as usize,
+            &expected_text,
+            expected_revision,
+            auto_space,
+        )
+    }
+
+    /// Mobile direct trigger for Smart Amend (equivalent to pressing `Tab` while composing).
+    pub fn trigger_amend(&self) -> KeyResult {
+        self.inner.trigger_amend()
+    }
+
+    /// Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+    pub fn focus_amend_span(&self, span_index: u32) -> KeyResult {
+        self.inner.focus_amend_span(span_index as usize)
+    }
+
+    /// Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
+    /// for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+    pub fn exit_amend_capsule(&self) -> KeyResult {
+        self.inner.exit_amend_capsule()
+    }
+
+    /// Mobile capsule cancel action (`×`): drops unpinned amend state back to `Normal` without
+    /// deleting preedit or earlier pinned patches (no-op if already `Normal`).
+    pub fn cancel_amend(&self) -> KeyResult {
+        self.inner.cancel_amend()
+    }
+
+    /// Fully clears the active preedit buffer, amend state, and pinned patches in one step
+    /// (for keyboard dismissal, editor cursor click, or explicit ClearInput).
+    pub fn clear_composition(&self) -> KeyResult {
+        self.inner.clear_composition()
+    }
+
+    /// Acknowledge that the Android UI thread has accepted & is rendering the Stage-2 refined
+    /// snapshot at `revision`, promoting any deferred Layer-2 hold and remaining candidate pages.
+    pub fn ack_refined(&self, revision: u64) -> bool {
+        self.inner.ack_refined(revision)
     }
 
     pub fn leading_readings(&self) -> Vec<LeadingReadingInfo> {

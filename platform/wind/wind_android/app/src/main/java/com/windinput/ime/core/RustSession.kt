@@ -25,7 +25,6 @@ class RustSession(
     companion object {
         private const val TAG = "RustSession"
         private const val FRAME_BUDGET_US = 16_000L
-        private const val VK_ESCAPE = 0x1Bu
 
         @Volatile
         private var verboseLog = false
@@ -78,16 +77,7 @@ class RustSession(
                         override fun onCandidates(update: uniffi.wind_android.CandidateUpdate) {
                             sessionRef?.dispatchCandidate(
                                 update.seq.toLong(),
-                                UiEvent.Candidates(
-                                    composing = update.composing,
-                                    hasCandidates = update.hasCandidates,
-                                    preedit = update.preedit,
-                                    preeditCaret = update.preeditCaret.toInt(),
-                                    modeLabel = update.modeLabel,
-                                    selected = update.selected.toInt(),
-                                    page = update.page.toInt(),
-                                    totalPages = update.totalPages.toInt(),
-                                ),
+                                toUiCandidates(update),
                             )
                         }
 
@@ -122,6 +112,55 @@ class RustSession(
                 null
             }
         }
+
+        private fun toUiCandidates(update: uniffi.wind_android.CandidateUpdate): UiEvent.Candidates =
+            UiEvent.Candidates(
+                composing = update.composing,
+                hasCandidates = update.hasCandidates,
+                preedit = update.preedit,
+                preeditCaret = update.preeditCaret.toInt(),
+                modeLabel = update.modeLabel,
+                selected = update.selected.toInt(),
+                page = update.page.toInt(),
+                totalPages = update.totalPages.toInt(),
+                revision = update.revision.toLong(),
+                refinedNeedsAck = update.refinedNeedsAck,
+                neuralPending = update.neuralPending,
+                preeditSegments = update.preeditSegments.map(::toPreeditSegment),
+                amendUi = toAmendUiState(update.amendUi),
+            )
+
+        private fun toPreeditSegment(seg: uniffi.wind_android.PreeditSegmentInfo): PreeditSegment =
+            PreeditSegment(
+                display = seg.display,
+                surface = seg.surface,
+                suspectLevel = seg.suspectLevel.toInt(),
+                focusKind = when (seg.focusKind) {
+                    uniffi.wind_android.PreeditFocusKind.NONE -> PreeditFocusKind.NONE
+                    uniffi.wind_android.PreeditFocusKind.SOFT_SUSPECT -> PreeditFocusKind.SOFT_SUSPECT
+                    uniffi.wind_android.PreeditFocusKind.LOCKED_SOLID -> PreeditFocusKind.LOCKED_SOLID
+                    uniffi.wind_android.PreeditFocusKind.AMEND_PREVIEW -> PreeditFocusKind.AMEND_PREVIEW
+                    uniffi.wind_android.PreeditFocusKind.PINNED -> PreeditFocusKind.PINNED
+                },
+                spanIndex = seg.spanIndex?.toInt(),
+            )
+
+        private fun toAmendUiState(info: uniffi.wind_android.AmendUiInfo): AmendUiState =
+            AmendUiState(
+                phase = when (info.phase) {
+                    uniffi.wind_android.AmendPhase.NORMAL -> AmendPhase.NORMAL
+                    uniffi.wind_android.AmendPhase.SLOT_EMPTY -> AmendPhase.SLOT_EMPTY
+                    uniffi.wind_android.AmendPhase.CAPSULE_AUX1 -> AmendPhase.CAPSULE_AUX1
+                    uniffi.wind_android.AmendPhase.CAPSULE_AUX2_HOLD -> AmendPhase.CAPSULE_AUX2_HOLD
+                    uniffi.wind_android.AmendPhase.LOCKED_FOCUS -> AmendPhase.LOCKED_FOCUS
+                },
+                auxKeys = info.auxKeys,
+                focusSpanIndex = info.focusSpanIndex?.toInt(),
+                pinnedCount = info.pinnedCount.toInt(),
+                warning = info.warning,
+                digitPinsOnly = info.digitPinsOnly,
+                canAmend = info.canAmend,
+            )
 
         private fun toUiStatus(status: uniffi.wind_android.InputStatus): UiEvent.Status =
             UiEvent.Status(
@@ -210,8 +249,16 @@ class RustSession(
 
     private fun applyCandidateOnMain(seq: Long, event: UiEvent.Candidates) {
         if (seq < lastCandidateSeq) return
+        if (event.refinedNeedsAck) {
+            // Confirm on the Android main thread right before rendering so any concurrent keystroke
+            // that arrived before the Looper delivered this frame wins without being dropped.
+            val accepted = guard.run("ackRefined", false) {
+                core.ackRefined(event.revision.toULong())
+            }
+            if (!accepted) return
+        }
         lastCandidateSeq = seq
-        listener?.invoke(event)
+        listener?.invoke(if (event.refinedNeedsAck) event.copy(refinedNeedsAck = false) else event)
     }
 
     private fun dispatchStatus(seq: Long, event: UiEvent.Status) {
@@ -348,6 +395,10 @@ class RustSession(
             KeyAction.Space -> uniffi.wind_android.PressKey.Space
             KeyAction.Backspace -> uniffi.wind_android.PressKey.Backspace
             KeyAction.Enter -> uniffi.wind_android.PressKey.Enter
+            KeyAction.Tab -> uniffi.wind_android.PressKey.Tab
+            KeyAction.Left -> uniffi.wind_android.PressKey.Left
+            KeyAction.Right -> uniffi.wind_android.PressKey.Right
+            KeyAction.Escape -> uniffi.wind_android.PressKey.Escape
             else -> return false
         }
         val native = when (source) {
@@ -378,6 +429,72 @@ class RustSession(
                     consumed = result.consumed
                 }
             },
+        )
+        return consumed
+    }
+
+    override fun candidateSelectedMatching(
+        index: Int,
+        expectedText: String,
+        expectedRevision: Long,
+        autoSpace: Boolean,
+    ): Boolean {
+        if (index < 0) return false
+        var consumed = false
+        val rev = expectedRevision.coerceAtLeast(0L).toULong()
+        withDeferredCandidates(
+            block = {
+                guard.run("selectCandidateMatching", null) {
+                    core.selectCandidateMatching(index.toUInt(), expectedText, rev, autoSpace)
+                }
+            },
+            onResult = { result ->
+                if (result != null) {
+                    dispatchEdits(result.ops)
+                    consumed = result.consumed
+                }
+            },
+        )
+        return consumed
+    }
+
+    override fun triggerAmend(): Boolean {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        var consumed = false
+        withDeferredCandidates(
+            block = { guard.run("triggerAmend", null) { core.triggerAmend() } },
+            onResult = { result -> if (result != null) consumed = deliver(result, "triggerAmend", t0) },
+        )
+        return consumed
+    }
+
+    override fun focusAmendSpan(spanIndex: Int): Boolean {
+        if (spanIndex < 0) return false
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        var consumed = false
+        withDeferredCandidates(
+            block = { guard.run("focusAmendSpan", null) { core.focusAmendSpan(spanIndex.toUInt()) } },
+            onResult = { result -> if (result != null) consumed = deliver(result, "focusAmendSpan", t0) },
+        )
+        return consumed
+    }
+
+    override fun exitAmendCapsule(): Boolean {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        var consumed = false
+        withDeferredCandidates(
+            block = { guard.run("exitAmendCapsule", null) { core.exitAmendCapsule() } },
+            onResult = { result -> if (result != null) consumed = deliver(result, "exitAmendCapsule", t0) },
+        )
+        return consumed
+    }
+
+    override fun cancelAmend(): Boolean {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        var consumed = false
+        withDeferredCandidates(
+            block = { guard.run("cancelAmend", null) { core.cancelAmend() } },
+            onResult = { result -> if (result != null) consumed = deliver(result, "cancelAmend", t0) },
         )
         return consumed
     }
@@ -442,13 +559,17 @@ class RustSession(
             comments = w.comments,
             segments = w.textSegments.map { segs -> segs.map { TextSegment(it.text, it.role) } },
             rebuilt = w.rebuilt,
+            diffRanges = w.diffRanges.map { ranges ->
+                ranges.map { DiffRange(it.charStart.toInt(), it.charEnd.toInt()) }
+            },
+            revision = w.revision.toLong(),
         )
     }
 
     override fun reset() {
         val t0 = SystemClock.elapsedRealtimeNanos()
         withDeferredCandidates(
-            block = { guard.run("keyDown", null) { core.keyDown(VK_ESCAPE, 0u) } },
+            block = { guard.run("clearComposition", null) { core.clearComposition() } },
             onResult = { result -> if (result != null) deliver(result, "reset", t0) },
         )
     }

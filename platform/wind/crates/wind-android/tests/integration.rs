@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wind_android::{
-    CandidateUpdate, ConfigValue, EngineCommand, InputStatus, KeyResult, KeySource, PressKey,
-    UiEventListener, WindCore,
+    AmendPhase, CandidateUpdate, ConfigValue, EngineCommand, InputStatus, KeyResult, KeySource,
+    PreeditFocusKind, PressKey, TextDiffRange, UiEventListener, WindCore,
 };
 
 struct TempWorkspace {
@@ -323,6 +323,11 @@ fn test_tiger_typing_paging_full_and_partial_candidate_selection() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let all = loop {
         let seen_updates = listener.candidate_updates_count();
+        if let Some(upd) = listener.last_candidate_update()
+            && upd.refined_needs_ack
+        {
+            let _ = core.ack_refined(upd.revision);
+        }
         let win = core.candidates(0, 64);
         if win.items.iter().any(|item| item == "写") || Instant::now() >= deadline {
             break win;
@@ -393,18 +398,26 @@ fn test_two_phase_async_stage2_neural_refinement_callback() {
     let before_count = listener.candidate_updates_count();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let top = core.candidates(0, 5);
-        if top.items.first().map(String::as_str) == Some("写仅") {
-            let upd = listener.last_candidate_update().expect("refined update pushed");
+        if let Some(upd) = listener.last_candidate_update()
+            && upd.refined_needs_ack
+        {
+            // Before ack_refined, candidates() still reflects Stage-1 ("写人").
+            assert_eq!(core.candidates(0, 5).items[0], "写人");
+            assert!(core.ack_refined(upd.revision));
+            let top = core.candidates(0, 5);
+            assert_eq!(top.items.first().map(String::as_str), Some("写仅"));
             assert!(upd.composing && upd.has_candidates);
-            assert_eq!(upd.preedit_caret as usize, upd.preedit.encode_utf16().count());
+            assert_eq!(
+                upd.preedit_caret as usize,
+                upd.preedit.encode_utf16().count()
+            );
             assert!(upd.seq > 0);
             break;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for Stage-2 async neural refinement; got {:?}",
-            top.items
+            core.candidates(0, 5).items
         );
         let _ = listener.wait_for_candidate_updates(before_count + 1, Duration::from_millis(50));
     }
@@ -1167,4 +1180,569 @@ fn test_mohu_zrm_user_word_remove_phrase_remove_clear_isolation_and_real_dict_st
     assert!(!core.phrases().iter().any(|p| p.code == "aa" && p.text == "乙"));
     assert!(core.phrases().iter().any(|p| p.code == "mohu_zrm:ee" && p.text == "魔虎存活"));
     assert!(core.phrases().iter().any(|p| p.code == "/g" && p.text == "全局宏"));
+}
+
+#[test]
+fn test_empty_preedit_tab_left_right_escape_strict_passthrough() {
+    let data_dir = real_repo_data_dir();
+    let ws = TempWorkspace::new("empty_passthrough");
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    let assert_all_passthrough = |core: &WindCore, label: &str| {
+        for source in [KeySource::Touch, KeySource::Physical] {
+            for key in [
+                PressKey::Tab,
+                PressKey::Left,
+                PressKey::Right,
+                PressKey::Escape,
+            ] {
+                let res = core.press(key.clone(), source);
+                assert!(
+                    !res.consumed && res.ops.is_empty(),
+                    "{label}: empty preedit {key:?} ({source:?}) must pass through, got {res:?}"
+                );
+            }
+        }
+        // Raw VK_TAB (0x09), VK_LEFT (0x25), VK_RIGHT (0x27), VK_ESCAPE (0x1B).
+        for vk in [0x09u32, 0x25, 0x27, 0x1B] {
+            let res = core.key_down(vk, 0);
+            assert!(
+                !res.consumed && res.ops.is_empty(),
+                "{label}: empty preedit key_down(0x{vk:02x}) must pass through, got {res:?}"
+            );
+        }
+        for (name, res) in [
+            ("trigger_amend", core.trigger_amend()),
+            ("focus_amend_span", core.focus_amend_span(0)),
+            ("exit_amend_capsule", core.exit_amend_capsule()),
+            ("cancel_amend", core.cancel_amend()),
+            ("clear_composition", core.clear_composition()),
+        ] {
+            assert!(
+                !res.consumed && res.ops.is_empty(),
+                "{label}: empty preedit {name} must be no-op, got {res:?}"
+            );
+        }
+    };
+
+    // 1. Tiger Chinese mode (idle).
+    assert_all_passthrough(&core, "tiger");
+
+    // 2. MohuZrm mode (idle).
+    core.run_command(EngineCommand::SelectSchema { index: 1 });
+    assert_all_passthrough(&core, "mohu_zrm");
+
+    // 3. English mode (idle).
+    core.run_command(EngineCommand::English);
+    assert_all_passthrough(&core, "english");
+
+    // 4. Password mode (idle).
+    core.run_command(EngineCommand::SelectSchema { index: 0 });
+    core.set_password_mode(true);
+    assert_all_passthrough(&core, "password");
+    core.set_password_mode(false);
+
+    assert_eq!(listener.candidate_updates_count(), 0);
+}
+
+#[test]
+fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop() {
+    let ws = TempWorkspace::new("smart_amend_flow");
+    // Deterministic 3-span vocabulary with 2-code + 3-code + 4-code entries for Smart Amend:
+    //   aa: 木 (aax/aaxy, high freq) vs 林 (aas/aask, lower freq)
+    //   bb: 微 (bbm/bbmn, high freq) vs 徽 (bbp/bbpq, lower freq)
+    //   cc: 音 (ccz/cczr, high freq) vs 因 (cck/cckd, lower freq)
+    //   dd: 好 (dd, continuation syllable)
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        concat!(
+            "...\n",
+            "木\t2000000\taa\n木\t2000000\taax\n木\t2000000\taaxy\n",
+            "林\t400000\taa\n林\t400000\taas\n林\t400000\taask\n",
+            "微\t2000000\tbb\n微\t2000000\tbbm\n微\t2000000\tbbmn\n",
+            "徽\t300000\tbb\n徽\t300000\tbbp\n徽\t300000\tbbpq\n",
+            "音\t2000000\tcc\n音\t2000000\tccz\n音\t2000000\tcczr\n",
+            "因\t400000\tcc\n因\t400000\tcck\n因\t400000\tcckd\n",
+            "好\t2000000\tdd\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        concat!(
+            "U\t木\t-4.2\nU\t微\t-4.2\nU\t音\t-4.2\n",
+            "B\t木微\t-1.5\nB\t微音\t-1.5\n",
+            "U\t林\t-5.0\nU\t徽\t-5.2\nU\t因\t-5.0\n",
+            "B\t林徽\t-2.2\nB\t徽因\t-2.2\n",
+            "U\t好\t-4.0\nB\t音好\t-1.8\n",
+        )
+        .as_bytes(),
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Type `aabbcc` -> `#1` = "木微音", structured preedit_segments populated & `can_amend == true`.
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+    let u0 = listener.last_candidate_update().expect("initial update");
+    assert_eq!(u0.amend_ui.phase, AmendPhase::Normal);
+    assert!(u0.amend_ui.can_amend);
+    assert!(!u0.amend_ui.digit_pins_only);
+    assert_eq!(u0.preedit_segments.len(), 3);
+    assert_eq!(u0.preedit_segments[0].surface, "木");
+    assert_eq!(u0.preedit_segments[1].surface, "微");
+    assert_eq!(u0.preedit_segments[2].surface, "音");
+
+    // 2. Mobile "补码" chip (`trigger_amend`) + 1 aux (`s`) teleportation + `exit_amend_capsule` (`→`)
+    //    + seamless continuation typing (`dd`).
+    let trig = core.trigger_amend();
+    assert!(trig.consumed);
+    let u_slot = listener.last_candidate_update().unwrap();
+    assert_eq!(u_slot.amend_ui.phase, AmendPhase::SlotEmpty);
+    assert!(u_slot.amend_ui.digit_pins_only);
+
+    let aux1 = core.press(
+        PressKey::Char {
+            ch: "s".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert!(aux1.consumed);
+    let u_aux1 = listener.last_candidate_update().unwrap();
+    assert_eq!(u_aux1.amend_ui.phase, AmendPhase::CapsuleAux1);
+    assert_eq!(u_aux1.amend_ui.aux_keys, "s");
+    assert_eq!(
+        core.candidates(0, 5).items[0],
+        "林微音",
+        "1-aux 's' should teleport to span 0 (木->林) in CapsuleAux1 preview"
+    );
+
+    // Candidate menu during amend mode must suppress destructive habit/pin actions.
+    let amend_menu = core.candidate_menu(0);
+    assert!(
+        amend_menu.iter().all(|m| m.action == "copy"),
+        "amend-mode long-press menu should only offer safe copy, got {amend_menu:?}"
+    );
+
+    let exit = core.exit_amend_capsule();
+    assert!(exit.consumed);
+    let u_after_exit = listener.last_candidate_update().unwrap();
+    assert_eq!(u_after_exit.amend_ui.phase, AmendPhase::Normal);
+    assert_eq!(u_after_exit.amend_ui.pinned_count, 1);
+    assert_eq!(core.candidates(0, 5).items[0], "林徽因");
+
+    // Continuation typing seamlessly appends to the pinned sentence (`林` stays pinned while
+    // `dd` -> `好` triggers bigram `音好` during re-decoding).
+    let _ = type_touch(&core, "dd");
+    assert_eq!(core.candidates(0, 5).items[0], "林微音好");
+
+    // `clear_composition()` clears preedit + amend patches in one step.
+    let _ = core.trigger_amend();
+    let cleared = core.clear_composition();
+    assert!(cleared.consumed);
+    assert_eq!(core.candidates(0, 5).total, 0);
+
+    // 3. Physical `Tab` + 2 aux (`s`, `k`) auto-close + single-step `Escape` undo (keeps preedit!).
+    let _ = type_touch(&core, "aabbcc");
+    assert!(core.press(PressKey::Tab, KeySource::Physical).consumed);
+    assert!(
+        core.press(
+            PressKey::Char {
+                ch: "s".to_string(),
+                shifted: false,
+            },
+            KeySource::Physical,
+        )
+        .consumed
+    );
+    assert!(
+        core.press(
+            PressKey::Char {
+                ch: "k".to_string(),
+                shifted: false,
+            },
+            KeySource::Physical,
+        )
+        .consumed
+    );
+    let u_closed = listener.last_candidate_update().unwrap();
+    assert_eq!(u_closed.amend_ui.phase, AmendPhase::Normal);
+    assert_eq!(core.candidates(0, 5).items[0], "林徽因");
+
+    // First Esc undoes the just-closed aux2 patch without clearing composition!
+    let esc_undo = core.press(PressKey::Escape, KeySource::Physical);
+    assert!(esc_undo.consumed);
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+    assert!(listener.last_candidate_update().unwrap().composing);
+
+    // Second Esc in Normal clears composition cleanly.
+    let esc_clear = core.press(PressKey::Escape, KeySource::Physical);
+    assert!(esc_clear.consumed);
+    assert_eq!(core.candidates(0, 5).total, 0);
+
+    // 4. Touch direct segment focus (`focus_amend_span`), `Backspace` pop, `cancel_amend`,
+    //    touch digit pin (no commit!), and Space commit -> UserStore learning loop.
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(core.candidates(0, 5).items[0], "木微音");
+
+    assert!(core.focus_amend_span(1).consumed);
+    let u_lock1 = listener.last_candidate_update().unwrap();
+    assert_eq!(u_lock1.amend_ui.phase, AmendPhase::LockedFocus);
+    assert_eq!(u_lock1.amend_ui.focus_span_index, Some(1));
+    assert_eq!(
+        u_lock1.preedit_segments[1].focus_kind,
+        PreeditFocusKind::LockedSolid
+    );
+
+    // Jump directly to span 2, enter aux 'k', pop with Backspace, cancel back to Normal.
+    assert!(core.focus_amend_span(2).consumed);
+    assert_eq!(
+        listener.last_candidate_update().unwrap().amend_ui.focus_span_index,
+        Some(2)
+    );
+    assert!(
+        core.press(
+            PressKey::Char {
+                ch: "k".to_string(),
+                shifted: false,
+            },
+            KeySource::Touch,
+        )
+        .consumed
+    );
+    assert_eq!(listener.last_candidate_update().unwrap().amend_ui.aux_keys, "k");
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    assert_eq!(listener.last_candidate_update().unwrap().amend_ui.aux_keys, "");
+    assert!(core.cancel_amend().consumed);
+    assert_eq!(
+        listener.last_candidate_update().unwrap().amend_ui.phase,
+        AmendPhase::Normal
+    );
+
+    // Pin all 3 spans via focus + touch digit/selection (pins without committing!), then commit.
+    assert!(core.focus_amend_span(0).consumed);
+    let lin_slot = core
+        .candidates(0, 10)
+        .items
+        .iter()
+        .position(|s| s == "林")
+        .expect("林 in span-0 locked candidates");
+    // Touch digit in amend mode pins the single character instead of committing!
+    let digit_pin = core.press(
+        PressKey::Char {
+            ch: (lin_slot + 1).to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert!(digit_pin.consumed);
+    assert!(
+        committed_text(&digit_pin).is_empty(),
+        "digit in amend mode must pin only and never commit"
+    );
+    assert_eq!(core.candidates(0, 5).items[0], "林徽因");
+
+    // Span 1 cascaded to "徽"; tapping span 1 offers alternative "微", and overwriting it
+    // back to "徽" verifies in-place re-pinning on a pinned span without committing.
+    assert!(core.focus_amend_span(1).consumed);
+    let wei_idx = core
+        .candidates(0, 10)
+        .items
+        .iter()
+        .position(|s| s == "微")
+        .expect("微 in span-1 locked alternatives when current surface is 徽");
+    let pin_wei = core.select_candidate(wei_idx as u32);
+    assert!(committed_text(&pin_wei).is_empty());
+
+    assert!(core.focus_amend_span(1).consumed);
+    let hui_idx = core
+        .candidates(0, 10)
+        .items
+        .iter()
+        .position(|s| s == "徽")
+        .expect("徽 in span-1 locked alternatives after overriding to 微");
+    let pin_hui = core.select_candidate(hui_idx as u32);
+    assert!(committed_text(&pin_hui).is_empty());
+    assert_eq!(core.candidates(0, 5).items[0], "林徽因");
+
+    let final_commit = core.press(PressKey::Space, KeySource::Touch);
+    assert_eq!(committed_text(&final_commit), "林徽因");
+
+    // Verify Smart Amend learning loop wrote to UserStore (clear preceding text to isolate from Cache-LM).
+    core.set_preceding_text(String::new());
+    let _ = type_touch(&core, "aabbcc");
+    assert_eq!(
+        core.candidates(0, 5).items[0],
+        "林徽因",
+        "Smart Amend commit should reinforce amended sentence via UserStore learning loop"
+    );
+    let _ = core.clear_composition();
+
+    // Verify `tiger.enable_smart_amend` and `tiger.enable_suspect_underline` config roundtrip.
+    assert_eq!(
+        core.config_get("tiger.enable_smart_amend".to_string()).as_deref(),
+        Some("true")
+    );
+    core.config_set(
+        "tiger.enable_smart_amend".to_string(),
+        ConfigValue::Bool { v: false },
+    )
+    .unwrap();
+    assert_eq!(
+        core.config_get("tiger.enable_smart_amend".to_string()).as_deref(),
+        Some("false")
+    );
+    assert!(core.config_snapshot().contains("enable_smart_amend = false"));
+}
+
+#[test]
+fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stable_select() {
+    let ws = TempWorkspace::new("unacked_race");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        b"...\n\xe4\xba\xba\t2289348\tjr\n\xe4\xbb\x85\t92355\tjr\n\xe5\x86\x99\t109315\twf\n",
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        b"U\t\xe4\xba\xba\t-4.7\nU\t\xe4\xbb\x85\t-6.0\nU\t\xe5\x86\x99\t-7.3\nB\t\xe5\x86\x99\xe4\xba\xba\t-2.0\nB\t\xe5\x86\x99\xe4\xbb\x85\t-2.4\n",
+    );
+    // Strong bias on '仅' flips Stage-1 ("写人", "写仅") -> Stage-2 ("写仅", "写人").
+    let nn_bytes = build_synthetic_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
+    ws.write_data("engine/tiger-micro-4l.tgrnn", &nn_bytes);
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    let wait_refined = |listener: &MockListener, min_seq: u64| -> CandidateUpdate {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(upd) = listener.last_candidate_update()
+                && upd.seq > min_seq
+                && upd.refined_needs_ack
+            {
+                return upd;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for unacked Stage-2 refinement"
+            );
+            let cnt = listener.candidate_updates_count();
+            let _ = listener.wait_for_candidate_updates(cnt + 1, Duration::from_millis(50));
+        }
+    };
+
+    // Part A: Stage-2 arrives (`refined_needs_ack == true`), user types continuation keys WITHOUT
+    // ack -> zero dropped keys, and delayed `ack_refined(stale_rev)` returns false!
+    let _ = type_touch(&core, "wfjr");
+    let s1_seq = listener.last_candidate_update().unwrap().seq;
+    let unacked = wait_refined(&listener, s1_seq);
+    assert!(unacked.refined_needs_ack);
+    // Unacked staged refinement must NOT mutate currently displayed Stage-1 list yet.
+    assert_eq!(core.candidates(0, 5).items[0], "写人");
+
+    // Continuation keys typed before Main Looper acks the refinement.
+    let kw = core.press(
+        PressKey::Char {
+            ch: "w".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    let kf = core.press(
+        PressKey::Char {
+            ch: "f".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert!(kw.consumed && kf.consumed, "continuation keys must never be dropped");
+    let after_cont = listener.last_candidate_update().unwrap();
+    assert_eq!(after_cont.preedit.replace(' ', ""), "wfjrwf");
+    // Delayed Main Looper ack for the superseded revision must be rejected.
+    assert!(
+        !core.ack_refined(unacked.revision),
+        "stale revision ack must return false after continuation key"
+    );
+    let _ = core.clear_composition();
+
+    // Part B: Proper `ack_refined` promotion + text-stable candidate selection across reorder.
+    let _ = type_touch(&core, "wfjr");
+    let s1_win = core.candidates(0, 5);
+    assert_eq!(s1_win.items[0], "写人");
+    assert_eq!(s1_win.items[1], "写仅");
+    let s1_rev = s1_win.revision;
+    let s1_seq2 = listener.last_candidate_update().unwrap().seq;
+    let unacked2 = wait_refined(&listener, s1_seq2);
+
+    assert!(core.ack_refined(unacked2.revision));
+    assert!(
+        !core.ack_refined(unacked2.revision),
+        "second ack for same revision must return false"
+    );
+    let s2_win = core.candidates(0, 5);
+    assert_eq!(s2_win.items[0], "写仅");
+    assert_eq!(s2_win.items[1], "写人");
+
+    // Simulate finger pressed on "写仅" while it was at index 1 (Stage-1), lifting after Stage-2
+    // moved "写仅" to index 0 (and "写人" moved to index 1): must still commit "写仅"!
+    let stable_pick = core.select_candidate_matching(1, "写仅".to_string(), s1_rev, true);
+    assert!(stable_pick.consumed);
+    assert_eq!(
+        committed_text(&stable_pick),
+        "写仅",
+        "text-stable selection must commit the tapped text despite Stage-2 reorder"
+    );
+
+    // Part C: Stale tap whose expected text disappeared on a newer revision is safely ignored.
+    let _ = type_touch(&core, "wfjr");
+    let s_stale_rev = core.candidates(0, 5).revision;
+    let rejected = core.select_candidate_matching(
+        0,
+        "已消失的旧词".to_string(),
+        s_stale_rev.saturating_add(999),
+        true,
+    );
+    assert!(rejected.consumed);
+    assert!(
+        rejected.ops.is_empty(),
+        "disappeared candidate from mismatched revision must not commit"
+    );
+    assert!(core.candidates(0, 5).total > 0);
+}
+
+#[test]
+fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
+    let ws = TempWorkspace::new("diff_surrogate");
+    // Include 4-byte supplementary-plane CJK Ext B characters:
+    //   𠀀 (U+20000, 2 UTF-16 code units, 1 Unicode scalar)
+    //   𠮷 (U+20BB7, 2 UTF-16 code units, 1 Unicode scalar)
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        concat!(
+            "...\n",
+            "写\t2000000\taa\n",
+            "\u{20000}\t2000000\tbb\n",
+            "\u{20BB7}\t1500000\tbb\n",
+            "好\t2000000\tcc\n",
+            "号\t1500000\tcc\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        concat!(
+            "U\t写\t-4.0\n",
+            "U\t\u{20000}\t-4.1\n",
+            "U\t\u{20BB7}\t-4.3\n",
+            "U\t好\t-4.0\n",
+            "U\t号\t-4.4\n",
+            "B\t写\u{20000}\t-1.2\n",
+            "B\t\u{20000}好\t-1.2\n",
+            "B\t写\u{20BB7}\t-1.6\n",
+            "B\t\u{20BB7}好\t-1.6\n",
+            "B\t\u{20000}号\t-1.7\n",
+        )
+        .as_bytes(),
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    let _ = type_touch(&core, "aabbcc");
+    let win = core.candidates(0, 10);
+    assert_eq!(win.items.len(), win.diff_ranges.len());
+    assert_eq!(win.items[0], "写\u{20000}好");
+    assert!(win.diff_ranges[0].is_empty(), "#1 must have empty diff_ranges");
+
+    // Helper mirroring Kotlin `CandidateText.codePointRangeToUtf16` to verify surrogate-pair safety.
+    let cp_range_to_utf16 = |s: &str, r: TextDiffRange| -> (usize, usize) {
+        let mut utf16 = 0usize;
+        let mut u_start = None;
+        let mut u_end = s.encode_utf16().count();
+        for (cp_idx, ch) in s.chars().enumerate() {
+            if cp_idx as u32 == r.char_start {
+                u_start = Some(utf16);
+            }
+            if cp_idx as u32 == r.char_end {
+                u_end = utf16;
+                break;
+            }
+            utf16 += ch.len_utf16();
+        }
+        (u_start.expect("valid char_start"), u_end)
+    };
+
+    // Candidate differing at the 4-byte CJK Ext B character (codepoint 1..2 -> UTF-16 1..3).
+    let idx_ji = win
+        .items
+        .iter()
+        .position(|s| s == "写\u{20BB7}好")
+        .expect("写𠮷好 candidate");
+    assert_eq!(
+        win.diff_ranges[idx_ji],
+        vec![TextDiffRange {
+            char_start: 1,
+            char_end: 2,
+        }]
+    );
+    let (u_s, u_e) = cp_range_to_utf16(&win.items[idx_ji], win.diff_ranges[idx_ji][0]);
+    assert_eq!((u_s, u_e), (1, 3));
+    let utf16_units: Vec<u16> = win.items[idx_ji].encode_utf16().collect();
+    assert_eq!(String::from_utf16(&utf16_units[u_s..u_e]).unwrap(), "\u{20BB7}");
+
+    // Candidate differing AFTER the 4-byte CJK Ext B character (codepoint 2..3 -> UTF-16 3..4).
+    let idx_hao = win
+        .items
+        .iter()
+        .position(|s| s == "写\u{20000}号")
+        .expect("写𠀀号 candidate");
+    assert_eq!(
+        win.diff_ranges[idx_hao],
+        vec![TextDiffRange {
+            char_start: 2,
+            char_end: 3,
+        }]
+    );
+    let (u_s2, u_e2) = cp_range_to_utf16(&win.items[idx_hao], win.diff_ranges[idx_hao][0]);
+    assert_eq!((u_s2, u_e2), (3, 4));
+    let utf16_units2: Vec<u16> = win.items[idx_hao].encode_utf16().collect();
+    assert_eq!(String::from_utf16(&utf16_units2[u_s2..u_e2]).unwrap(), "号");
+
+    // Verify every diff range across the window is strictly bounded by scalar length.
+    for (item, ranges) in win.items.iter().zip(win.diff_ranges.iter()) {
+        let cp_len = item.chars().count() as u32;
+        for r in ranges {
+            assert!(r.char_start < r.char_end && r.char_end <= cp_len);
+        }
+    }
 }

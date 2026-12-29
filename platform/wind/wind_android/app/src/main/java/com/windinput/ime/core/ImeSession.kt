@@ -54,6 +54,11 @@ sealed interface UiEvent {
         val selected: Int = 0,
         val page: Int = 1,
         val totalPages: Int = 1,
+        val revision: Long = 0L,
+        val refinedNeedsAck: Boolean = false,
+        val neuralPending: Boolean = false,
+        val preeditSegments: List<PreeditSegment> = emptyList(),
+        val amendUi: AmendUiState = AmendUiState.NONE,
     ) : UiEvent
 
     /**
@@ -96,6 +101,53 @@ data class SchemaEntry(
  * @param total 全量总数：`offset + items.size < total` 即表示还有得取
  * @param selected 当前高亮的**绝对**下标（空格上屏的目标）
  */
+/** 预编辑单个码段的视觉状态（镜像核心 `PreeditFocusKind`） */
+enum class PreeditFocusKind {
+    NONE,
+    SOFT_SUSPECT,
+    LOCKED_SOLID,
+    AMEND_PREVIEW,
+    PINNED,
+}
+
+/** 智能隔空补码状态机阶段（镜像核心 `AmendPhase`） */
+enum class AmendPhase {
+    NORMAL,
+    SLOT_EMPTY,
+    CAPSULE_AUX1,
+    CAPSULE_AUX2_HOLD,
+    LOCKED_FOCUS,
+}
+
+/** 预编辑栏交互码段（与候选字位 1:1 对齐） */
+data class PreeditSegment(
+    val display: String,
+    val surface: String = "",
+    val suspectLevel: Int = 0,
+    val focusKind: PreeditFocusKind = PreeditFocusKind.NONE,
+    val spanIndex: Int? = null,
+)
+
+/** 智能隔空补码 UI 摘要（附着于 [UiEvent.Candidates]） */
+data class AmendUiState(
+    val phase: AmendPhase = AmendPhase.NORMAL,
+    val auxKeys: String = "",
+    val focusSpanIndex: Int? = null,
+    val pinnedCount: Int = 0,
+    val warning: String? = null,
+    val digitPinsOnly: Boolean = false,
+    val canAmend: Boolean = false,
+) {
+    val isAmending: Boolean get() = phase != AmendPhase.NORMAL
+
+    companion object {
+        val NONE = AmendUiState()
+    }
+}
+
+/** 相对首选的差异字 Unicode 标量值（codepoint）半开区间 `[charStart, charEnd)` */
+data class DiffRange(val charStart: Int, val charEnd: Int)
+
 data class CandidatePage(
     val items: List<String>,
     val offset: Int,
@@ -105,7 +157,8 @@ data class CandidatePage(
     val comments: List<String> = emptyList(),
     /**
      * 与 [items] 一一对应的显示用分段正文；某条为空 = 按 [items] 那条纯文字画。
-     * 目前只有正确拼音提示：「苹果」→「苹」「(ping)」「果」。[items] 仍是上屏文字，长按标题等照旧读它。
+     * 目前包含正确拼音提示（[TextSegment.ROLE_PINYIN_HINT]）与候选差异高亮（[TextSegment.ROLE_DIFF]）。
+     * [items] 仍是上屏文字，长按标题等照旧读它。
      */
     val segments: List<List<TextSegment>> = emptyList(),
     /**
@@ -113,17 +166,22 @@ data class CandidatePage(
      * 前面的顺序，已显示的那段要整份重取，不能只把新的一段接在旧列表后面。
      */
     val rebuilt: Boolean = false,
+    /** 与 [items] 一一对应的差异字 Unicode 码点区间（相对首选 `#1`） */
+    val diffRanges: List<List<DiffRange>> = emptyList(),
+    /** 产出当前候选窗的核心快照 revision（用于点击选词防异步精排竞态） */
+    val revision: Long = 0L,
 )
 
 /**
  * 候选正文的一段（核心 `TextSegment` 的投影）。
  *
- * @param role 角色名，`null` = 正文；[ROLE_PINYIN_HINT] 是正确拼音提示「(ping)」。
- *   字号一律与正文相同，只按角色换色——标哪几条由核心按设置定，K 侧照画、不自己判。
+ * @param role 角色名，`null` = 正文；[ROLE_PINYIN_HINT] 是正确拼音提示「(ping)」；
+ *   [ROLE_DIFF] 是相对 `#1` 候选的差异字高亮。
  */
 data class TextSegment(val text: String, val role: String?) {
     companion object {
         const val ROLE_PINYIN_HINT = "pinyin_hint"
+        const val ROLE_DIFF = "diff"
     }
 }
 
@@ -219,6 +277,29 @@ interface ImeSession {
      * @return true = 已处理
      */
     fun candidateSelected(index: Int, autoSpace: Boolean = true): Boolean
+
+    /**
+     * 防异步精排竞态的按文本稳定选词：携带抬手前手指下方锁定的 [expectedText] 与快照 [expectedRevision]，
+     * 即使后台 Stage-2 重排挪动了该候选的下标，也能精准命中原词或安全拒绝已消失的过期点击。
+     */
+    fun candidateSelectedMatching(
+        index: Int,
+        expectedText: String,
+        expectedRevision: Long,
+        autoSpace: Boolean = true,
+    ): Boolean = candidateSelected(index, autoSpace)
+
+    /** 触屏「补码」芯片：启动智能隔空补码或在疑点间轮转（等价物理 `Tab`） */
+    fun triggerAmend(): Boolean = false
+
+    /** 触屏点击预编辑栏指定字位：直接切入该字位的 `LockedFocus` 实心锁格 */
+    fun focusAmendSpan(spanIndex: Int): Boolean = false
+
+    /** 补码胶囊「✓ / →」按钮：钉死当前 1 码预览并退出胶囊回 `Normal` 续打 */
+    fun exitAmendCapsule(): Boolean = false
+
+    /** 补码胶囊「×」按钮：放弃未钉死的补码辅码退回 `Normal`，保留预编辑与更早补丁 */
+    fun cancelAmend(): Boolean = false
 
     /**
      * 首单元的几种读法（展开页左栏画它）：同一串字母的不同切分（`xian` → `xi'an`）、模糊音兄弟、

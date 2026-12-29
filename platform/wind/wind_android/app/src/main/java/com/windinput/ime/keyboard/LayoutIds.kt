@@ -70,6 +70,10 @@ object LayoutIds {
         KeyAction.Spacer -> "spacer"
         is KeyAction.Keypad -> if (a.key == '\'') "kp_separator" else "kp_" + a.key
         KeyAction.ClearInput -> "clear_input"
+        KeyAction.Tab -> "tab"
+        KeyAction.Left -> "left"
+        KeyAction.Right -> "right"
+        KeyAction.Escape -> "escape"
     }
 
     private fun charName(c: Char): String = when {

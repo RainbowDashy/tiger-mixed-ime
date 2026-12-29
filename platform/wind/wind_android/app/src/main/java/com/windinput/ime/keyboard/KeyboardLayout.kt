@@ -52,6 +52,18 @@ sealed interface KeyAction {
     /** 重输：清掉正在组的编码（九宫格右列） */
     data object ClearInput : KeyAction
 
+    /** 智能隔空补码：触发/轮转疑点（外接键盘 `Tab` 与触屏「补码」芯片共用） */
+    data object Tab : KeyAction
+
+    /** 智能隔空补码：锁格左移（外接键盘 `←`） */
+    data object Left : KeyAction
+
+    /** 智能隔空补码：锁格右移或走出 1 码胶囊（外接键盘 `→`） */
+    data object Right : KeyAction
+
+    /** 单步退出补码 / 撤销刚闭合 2 码 / 清空预编辑（外接键盘 `Esc`） */
+    data object Escape : KeyAction
+
     /**
      * 占位空白：不绘制、不响应。用于第 2 行两侧各缩进半个键（大众布局）。
      * 落在空白里的触点归最近的键（见 KeyboardView.findBounds），边缘不会点空。
