@@ -87,6 +87,16 @@
     .pre-en { border-bottom: 2px dashed var(--seal); color: var(--seal); }
     .pre-raw { border-bottom: 2px dotted var(--text-faint); color: var(--text-muted); }
     .pre-capsule { border: 1px solid var(--border-strong); background: var(--surface-subtle); border-radius: 5px; padding: 0 6px; font-size: 0.85em; font-weight: 600; }
+    .pre-suspect { border-bottom: 1.5px dotted var(--warn-fg); }
+    .pre-soft-focus { border: 1.5px dashed var(--accent); border-radius: 4px; padding: 0 3px; }
+    .pre-locked-focus { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 3px; }
+    .pre-amend-preview { background: var(--ok-bg); color: var(--ok-fg); border-radius: 4px; padding: 0 3px; font-weight: 600; }
+    .pre-pinned { border-bottom: 2px solid var(--ok-fg); }
+    .pre-amend-capsule { border: 1.5px solid var(--accent); background: var(--accent-soft); color: var(--accent); border-radius: 5px; padding: 0 6px; font-size: 0.88em; font-weight: 600; }
+    .cand-span { display: inline; padding: 0 1px; }
+    .cand-diff { color: var(--accent); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+    .amend-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--accent-soft); color: var(--accent); }
+    .amend-badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
     .seg-tag { font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 0 4px; border-radius: 3px; background: var(--warn-bg); color: var(--warn-fg); }
 
     .ime-dock { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle); padding: 10px 12px; }
@@ -211,13 +221,14 @@
           </div>
           <div class="ime-dock">
             <div class="ime-meta">
-              <div class="poke-group"><span class="tag">RAW</span><span class="raw-stream" id="rawStream">(空缓冲)</span></div>
+              <div class="poke-group"><span class="tag">RAW</span><span class="raw-stream" id="rawStream">(空缓冲)</span><span id="amendMetaSlot"></span></div>
               <span class="mono" id="bufferMeta">0 键</span>
             </div>
             <div class="cand-strip" id="candidateStrip"><div class="cand-empty">直接敲击虎码、英文、反引号拼音反查或分号快符…</div></div>
-            <span class="event-note" id="lastEventNote">空格上屏 · 单引号包裹英文 · 句中分号顶屏 · 反引号拼音反查 · -/= 翻页</span>
+            <span class="event-note" id="lastEventNote">空格上屏 · Tab 隔空补码 · ←/→ 锁格选字 · 单引号包裹英文 · 反引号拼音反查 · -/= 翻页</span>
             <div class="poke-bar">
               <div class="poke-group">
+                <button type="button" class="btn" data-poke="tab"><span class="keycap">Tab</span>补码</button>
                 <button type="button" class="btn" data-poke="quote"><span class="keycap">'</span>英文</button>
                 <button type="button" class="btn" data-poke="semi"><span class="keycap">;</span>分号</button>
                 <button type="button" class="btn" data-poke="backtick"><span class="keycap">`</span>反查</button>
@@ -346,7 +357,9 @@
         char_reward: 1.6, beam_width: 48,
         pangu_spacing: true, smart_punctuation: true, enable_user_learning: true, user_learning_scale: 1.0,
         quick_symbol_auto_commit: true, enable_post_filters: true,
-        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [], enable_fast_phrases: true, input_scheme: "tiger"
+        traditional_output: false, config_version: 1, page_size: 8, habit_half_life_ticks: 10000, enabled_packs: [],
+        enable_fast_phrases: true, input_scheme: "tiger",
+        enable_smart_amend: true, enable_suspect_underline: true, suspect_warn_threshold: 0.25, suspect_tail_guard_keys: 6
       };
 
       const BOOL_SWITCHES = [
@@ -355,6 +368,8 @@
         ["chkUserLearning", "enable_user_learning", "习惯与退格纠偏学习"],
         ["chkQuickSymAuto", "quick_symbol_auto_commit", "空态 ;a–;z 唯一快符直出"],
         ["chkFastPhrases", "enable_fast_phrases", "方案专属简快码 (虎码一码固顶/快词 · 魔虎简快码)"],
+        ["chkSmartAmend", "enable_smart_amend", "Tab / 方向键句中智能补码"],
+        ["chkSuspectHighlight", "enable_suspect_underline", "高不确定字位虚线预警"],
         ["chkTraditional", "traditional_output", "繁体中文输出"],
       ];
 
@@ -382,7 +397,7 @@
       const state = {
         stats: null, packs: [],
         userStore: { habit_count: 0, bigram_count: 0, custom_phrase_count: 0, notebook_count: 0, top_habits: [], custom_phrases: [], recent_lookups: [] },
-        snapshot: { committed: null, committed_history: "", raw_display: "", active_key_count: 0, mode: "idle", preedit_segments: [], candidates: [], decode_us: 0, page_index: 0, total_pages: 1, revision: 0, neural_pending: false, last_event_note: "", config: { ...DEFAULT_CONFIG } },
+        snapshot: { committed: null, committed_history: "", raw_display: "", active_key_count: 0, mode: "idle", preedit_segments: [], candidates: [], decode_us: 0, page_index: 0, total_pages: 1, revision: 0, neural_pending: false, amend_ui: null, last_event_note: "", config: { ...DEFAULT_CONFIG } },
         scenarios: [], activeScenarioIdx: 0, scenStepIdx: 0,
         autoPlaying: false, replaying: false, scenBusy: false, playRunId: 0,
         neuralPollTimer: null, neuralPollToken: 0, lastLookupHint: ""
@@ -443,7 +458,11 @@
               return;
             }
             if (msg.type === "refined" && msg.snapshot) {
-              if (Number(msg.snapshot.revision || 0) >= Number(state.snapshot.revision || 0)) applySnapshot(msg.snapshot, true);
+              const rev = Number(msg.snapshot.revision || 0);
+              if (rev >= Number(state.snapshot.revision || 0)) {
+                applySnapshot(msg.snapshot, true);
+                if (wasmWorker) wasmWorker.postMessage({ type: "ack_refined", revision: rev });
+              }
               return;
             }
             if (msg.id !== undefined && wasmPending.has(msg.id)) {
@@ -528,27 +547,52 @@
         $("fsmBadge").className = cls;
       }
 
+      function focusClassForSeg(seg, showSuspect) {
+        if (!seg) return "";
+        const fk = String(seg.focus_kind || "none").toLowerCase();
+        if (fk === "locked_solid") return "pre-locked-focus";
+        if (fk === "soft_suspect") return "pre-soft-focus";
+        if (fk === "amend_preview") return "pre-amend-preview";
+        if (fk === "pinned") return "pre-pinned";
+        if (showSuspect && Number(seg.suspect_level || 0) > 0) return "pre-suspect";
+        return "";
+      }
+
       function renderCanvas() {
         const canvas = $("typingCanvas"), snap = state.snapshot, history = snap.committed_history || "";
         const segs = Array.isArray(snap.preedit_segments) ? snap.preedit_segments : [];
+        const cfg = { ...DEFAULT_CONFIG, ...(snap.config || {}) };
+        const showSuspect = Boolean(cfg.enable_smart_amend && cfg.enable_suspect_underline);
+        const amendUi = snap.amend_ui || null;
         let html = "";
         if (!history && !segs.length && !snap.raw_display) {
-          html = `<span class="caret"></span><span class="placeholder"> 直接输入虎码与英文，或试敲 \`taotie 反查拆根、;w 快符、'go' 原样胶囊…</span>`;
+          html = `<span class="caret"></span><span class="placeholder"> 直接输入虎码与英文，或试敲 \`taotie 反查拆根、;w 快符、'go' 原样胶囊、Tab 句中补码…</span>`;
         } else {
           if (history) html += `<span>${esc(history)}</span>`;
           for (const seg of segs) {
             const st = String(seg.style || ""), badge = seg.badge ? String(seg.badge) : "";
+            const focusCls = focusClassForSeg(seg, showSuspect);
+            const focusSuffix = focusCls ? ` ${focusCls}` : "";
             if (st === "en_verbatim" || badge === "EN") {
               const d = String(seg.display || "");
-              html += `<span class="pre-seg pre-capsule">${esc(d.startsWith("[EN:") ? d : `[EN: ${d}]`)}</span>`;
+              html += `<span class="pre-seg pre-capsule${focusSuffix}">${esc(d.startsWith("[EN:") ? d : `[EN: ${d}]`)}</span>`;
             } else if (st === "py_lookup" || st === "quick_sym") {
-              html += `<span class="pre-seg pre-capsule"><span class="seg-tag">${esc(badge || (st === "py_lookup" ? "拼" : "符"))}</span><span>${esc(seg.display)}</span></span>`;
+              html += `<span class="pre-seg pre-capsule${focusSuffix}"><span class="seg-tag">${esc(badge || (st === "py_lookup" ? "拼" : "符"))}</span><span>${esc(seg.display)}</span></span>`;
             } else {
               const cls = (st === "en_auto" || st === "en_cap") ? "pre-en" : st === "tail_raw" ? "pre-raw" : "pre-active";
-              html += `<span class="pre-seg ${cls}"><span>${esc(seg.display)}</span>${badge && badge !== "EN" ? `<span class="seg-tag">${esc(badge)}</span>` : ""}</span>`;
+              html += `<span class="pre-seg ${cls}${focusSuffix}"><span>${esc(seg.display)}</span>${badge && badge !== "EN" ? `<span class="seg-tag">${esc(badge)}</span>` : ""}</span>`;
             }
           }
           if (!segs.length && snap.raw_display) html += `<span class="pre-seg pre-raw">${esc(snap.raw_display)}</span>`;
+          if (amendUi && amendUi.phase && amendUi.phase !== "normal") {
+            const aux = String(amendUi.aux_keys || "");
+            let capText = "";
+            if (amendUi.phase === "capsule_aux1") capText = `[+补码 ${aux}_]`;
+            else if (amendUi.phase === "capsule_aux2_hold") capText = `[+补码 ${aux} ?]`;
+            else if (amendUi.phase === "slot_empty") capText = `[+补码 _]`;
+            else if (amendUi.phase === "locked_focus") capText = aux ? `[锁格 +${aux}_]` : `[锁格 _]`;
+            if (capText) html += `<span class="pre-seg pre-amend-capsule">${esc(capText)}</span>`;
+          }
           html += `<span class="caret"></span>`;
         }
         canvas.innerHTML = html;
@@ -563,21 +607,92 @@
         return "";
       }
 
+      function renderDiffText(text, diffRanges) {
+        const chars = Array.from(String(text || ""));
+        if (!Array.isArray(diffRanges) || !diffRanges.length) return esc(text);
+        let out = "", cursor = 0;
+        for (const r of diffRanges) {
+          const start = Math.max(cursor, Math.min(chars.length, Number(r.char_start || 0)));
+          const end = Math.max(start, Math.min(chars.length, Number(r.char_end || 0)));
+          if (start > cursor) out += esc(chars.slice(cursor, start).join(""));
+          if (end > start) out += `<span class="cand-diff">${esc(chars.slice(start, end).join(""))}</span>`;
+          cursor = end;
+        }
+        if (cursor < chars.length) out += esc(chars.slice(cursor).join(""));
+        return out;
+      }
+
+      function renderPrimarySurfaceWithFocus(cand, spanFocusByIdx, preeditSpanCount) {
+        if (!spanFocusByIdx.size || !Array.isArray(cand.spans) || cand.spans.length !== preeditSpanCount || !cand.spans.length) {
+          return esc(cand.text);
+        }
+        const chars = Array.from(String(cand.text || ""));
+        let pos = 0, out = "";
+        for (let idx = 0; idx < cand.spans.length; idx++) {
+          const sp = cand.spans[idx];
+          const spChars = Array.from(String(sp.surface || ""));
+          if (pos < chars.length && chars[pos] === " " && spChars[0] !== " ") {
+            out += " ";
+            pos += 1;
+          }
+          if (pos + spChars.length > chars.length) return esc(cand.text);
+          const chunk = chars.slice(pos, pos + spChars.length).join("");
+          pos += spChars.length;
+          const cls = spanFocusByIdx.get(idx);
+          out += cls ? `<span class="cand-span ${cls}">${esc(chunk)}</span>` : esc(chunk);
+        }
+        if (pos < chars.length) out += esc(chars.slice(pos).join(""));
+        return out;
+      }
+
       function renderCandidates() {
         const snap = state.snapshot, raw = snap.raw_display || "";
+        const cfg = { ...DEFAULT_CONFIG, ...(snap.config || {}) };
+        const showSuspect = Boolean(cfg.enable_smart_amend && cfg.enable_suspect_underline);
+        const amendUi = snap.amend_ui || null;
         $("rawStream").innerHTML = raw
           ? Array.from(raw).map((c) => ("';`/".includes(c) ? `<span class="raw-mark">${esc(c)}</span>` : esc(c))).join("")
           : `<span style="color:var(--text-faint);font-weight:400">(空缓冲)</span>`;
+
+        const badgeParts = [];
+        if (amendUi) {
+          if (amendUi.digit_pins_only) {
+            const phaseHint = amendUi.phase === "locked_focus" ? "锁格选字 · Space 上屏"
+              : amendUi.phase === "capsule_aux2_hold" ? "二次确认 · Space 保底"
+              : "选字钉死 · Space 上屏";
+            badgeParts.push(`<span class="amend-badge">${esc(phaseHint)}</span>`);
+          } else if (Number(amendUi.pinned_count || 0) > 0) {
+            badgeParts.push(`<span class="amend-badge">已钉 ${Number(amendUi.pinned_count)} 字</span>`);
+          }
+          if (amendUi.warning) {
+            badgeParts.push(`<span class="amend-badge warn">${esc(amendUi.warning)}</span>`);
+          }
+        }
+        $("amendMetaSlot").innerHTML = badgeParts.join(" ");
 
         const totalPages = Math.max(1, Number(snap.total_pages || 1));
         const pageIdx = Math.min(totalPages - 1, Math.max(0, Number(snap.page_index || 0)));
         $("bufferMeta").textContent = `${snap.active_key_count || 0} 键${totalPages > 1 ? ` · 第 ${pageIdx + 1}/${totalPages} 页` : ""}`;
 
+        const segs = Array.isArray(snap.preedit_segments) ? snap.preedit_segments : [];
+        const spanFocusByIdx = new Map();
+        let preeditSpanCount = 0;
+        for (const seg of segs) {
+          if (seg.span_index !== null && seg.span_index !== undefined) {
+            preeditSpanCount += 1;
+            const cls = focusClassForSeg(seg, showSuspect);
+            if (cls) spanFocusByIdx.set(Number(seg.span_index), cls);
+          }
+        }
+
         const strip = $("candidateStrip"), cands = Array.isArray(snap.candidates) ? snap.candidates : [];
         if (!cands.length) { strip.innerHTML = `<div class="cand-empty">直接敲击虎码、英文、反引号拼音反查或分号快符…</div>`; return; }
         let html = cands.map((c, i) => {
           const rank = i + 1, pct = Math.max(0, Math.min(100, Math.round((c.confidence || 0) * 100)));
-          return `<button type="button" class="cand-btn${rank === 1 ? " primary" : ""}" data-cand-index="${rank}"><span class="cand-idx">${rank}</span><span class="cand-surf">${esc(c.text)}</span>${candNoteTag(c)}<span class="cand-sub">${pct}%</span></button>`;
+          const surfHtml = (rank === 1 && pageIdx === 0)
+            ? renderPrimarySurfaceWithFocus(c, spanFocusByIdx, preeditSpanCount)
+            : renderDiffText(c.text, c.diff_ranges);
+          return `<button type="button" class="cand-btn${rank === 1 ? " primary" : ""}" data-cand-index="${rank}"><span class="cand-idx">${rank}</span><span class="cand-surf">${surfHtml}</span>${candNoteTag(c)}<span class="cand-sub">${pct}%</span></button>`;
         }).join("");
         if (totalPages > 1) {
           html += `<button type="button" class="btn" data-page="prev" aria-label="上一页候选" ${pageIdx === 0 ? "disabled" : ""}>-</button>` +
@@ -708,7 +823,8 @@
 
       const charToAction = (ch) =>
         ch === " " ? { type: "space" } : (ch === "⌫" || ch === "\b") ? { type: "backspace" } :
-        ch === "\n" ? { type: "enter" } : ch === "\x1b" ? { type: "escape" } : { type: "char", ch };
+        ch === "\n" ? { type: "enter" } : ch === "\x1b" ? { type: "escape" } :
+        ch === "\t" ? { type: "tab" } : { type: "char", ch };
 
       function cancelNeuralPoll() { state.neuralPollToken += 1; clearTimeout(state.neuralPollTimer); state.neuralPollTimer = null; }
       function scheduleNeuralPoll(rev) {
@@ -867,9 +983,11 @@
 
       function dispatchPrintableChar(ch) {
         const mode = String(state.snapshot.mode || "idle").toLowerCase();
+        const amendUi = state.snapshot.amend_ui || null;
+        const amendActive = Boolean(amendUi && amendUi.phase && amendUi.phase !== "normal");
         const canPage = Number(state.snapshot.total_pages || 1) > 1 && mode !== "idle" && mode !== "verbatim_span" && mode !== "cap_span";
-        if (canPage && ch === "=") { stopTimers(); sendKey({ type: "page_next" }); return true; }
-        if (canPage && ch === "-") { stopTimers(); sendKey({ type: "page_prev" }); return true; }
+        if ((canPage || amendActive) && ch === "=") { stopTimers(); sendKey({ type: "page_next" }); return true; }
+        if ((canPage || amendActive) && ch === "-") { stopTimers(); sendKey({ type: "page_prev" }); return true; }
         if (ch === " ") { stopTimers(); sendKey({ type: "space" }); return true; }
         if (ch === "\n") { stopTimers(); sendKey({ type: "enter" }); return true; }
         if (ch.length === 1 && PRINTABLE_RE.test(ch)) {
@@ -879,7 +997,10 @@
           const lastKind = lastSpans && lastSpans.length ? normKind(lastSpans[lastSpans.length - 1].kind) : "";
           const endsEn = mode === "dual_track" && (lastKind === "eng_auto" || lastKind === "eng_cap" || lastKind === "eng_verbatim");
           const maxDigit = String(Math.min(9, cands.length));
-          if ($("digitSelectToggle").checked && ch >= "1" && ch <= maxDigit && (mode === "reverse_lookup" || mode === "quick_symbol" || (mode === "dual_track" && !endsEn))) {
+          const digitPinsOnly = Boolean(amendUi && amendUi.digit_pins_only);
+          if (digitPinsOnly && ch >= "1" && ch <= maxDigit) {
+            sendKey({ type: "select_candidate", index: Number(ch) });
+          } else if ($("digitSelectToggle").checked && ch >= "1" && ch <= maxDigit && (mode === "reverse_lookup" || mode === "quick_symbol" || (mode === "dual_track" && !endsEn))) {
             sendKey({ type: "select_candidate", index: Number(ch) });
           } else {
             sendKey({ type: "char", ch });
@@ -905,6 +1026,12 @@
           handledInKeydown = true;
           queueMicrotask(() => { handledInKeydown = false; });
         };
+        const curMode = String(state.snapshot.mode || "idle").toLowerCase();
+        if (onCanvas && curMode !== "idle") {
+          if (e.key === "Tab") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "tab" }); return; }
+          if (e.key === "ArrowLeft") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "left" }); return; }
+          if (e.key === "ArrowRight") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "right" }); return; }
+        }
         if (e.key === "PageDown") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "page_next" }); return; }
         if (e.key === "PageUp") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "page_prev" }); return; }
         if (e.key === " " || e.code === "Space") { e.preventDefault(); markKeydownHandled(); stopTimers(); sendKey({ type: "space" }); return; }

@@ -13,8 +13,9 @@ use tiger_core::packs::PackManager;
 use tiger_core::{load_persisted_config, save_persisted_config, Engine, Session};
 use tiger_store::UserStore;
 use tiger_types::{
-    DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, InputScheme, KeyAction, PackInfo,
-    TogglePackRequest, TogglePackResponse, UserStoreSummary,
+    AmendPhase, DecodeConfig, ForgetHabitRequest, ForgetHabitResponse, InputScheme, KeyAction,
+    PackInfo, PreeditFocusKind, SessionSnapshot, TextDiffRange, TogglePackRequest,
+    TogglePackResponse, UserStoreSummary,
 };
 
 const DEFAULT_DATA_DIR: &str = "data";
@@ -62,8 +63,9 @@ SUBCOMMANDS:
         Compile assets from <dir> (default: data) into a TGRDCT01 binary cache
         (default: <data-dir>/core.tigerdict) and compare load times.
 
-    decode [--data-dir <dir>] <raw_keys>
-        Feed <raw_keys> keystroke-by-keystroke into a Session and print top-5 candidates.
+    decode [--data-dir <dir>] [--scheme <tiger|mohu-zrm>] [--script <tokens>] [<raw_keys>]
+        Feed <raw_keys> or a token script (e.g. 'kafa<TAB>s<SPC>') into a Session and print
+        top-5 candidates (with per-step amend UI, preedit focus markers, and diff highlights).
 
     packs [list | enable <id> | disable <id>] [--data-dir <dir>] [--user-dir <dir>] [--offline]
         List, enable, or disable extra dictionary packs via live daemon or disk fallback.
@@ -157,17 +159,215 @@ fn cmd_dict_compile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct ScriptStep {
+    label: String,
+    actions: Vec<KeyAction>,
+}
+
+fn parse_decode_script(script: &str) -> Result<Vec<ScriptStep>, String> {
+    let bytes = script.as_bytes();
+    let mut steps = Vec::new();
+    let mut i = 0usize;
+    let mut lit_buf = String::new();
+    let flush_lit = |buf: &mut String, out: &mut Vec<ScriptStep>| {
+        if !buf.is_empty() {
+            let label = std::mem::take(buf);
+            let actions = label
+                .chars()
+                .map(|ch| if ch == ' ' { KeyAction::Space } else { KeyAction::Char { ch } })
+                .collect();
+            out.push(ScriptStep { label, actions });
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = script[i + 1..].find('>') {
+                let token_raw = &script[i + 1..i + 1 + rel_end];
+                let token = token_raw.trim().to_ascii_uppercase();
+                let act = match token.as_str() {
+                    "TAB" => Some(KeyAction::Tab),
+                    "LEFT" => Some(KeyAction::Left),
+                    "RIGHT" => Some(KeyAction::Right),
+                    "BS" | "BACKSPACE" => Some(KeyAction::Backspace),
+                    "ESC" | "ESCAPE" => Some(KeyAction::Escape),
+                    "SPC" | "SPACE" => Some(KeyAction::Space),
+                    "RET" | "ENTER" => Some(KeyAction::Enter),
+                    "PGDN" | "NEXT" => Some(KeyAction::PageNext),
+                    "PGUP" | "PREV" => Some(KeyAction::PagePrev),
+                    d if d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9') => {
+                        Some(KeyAction::SelectCandidate { index: (d.as_bytes()[0] - b'0') as usize })
+                    }
+                    _ => None,
+                };
+                if let Some(action) = act {
+                    flush_lit(&mut lit_buf, &mut steps);
+                    steps.push(ScriptStep { label: format!("<{token}>"), actions: vec![action] });
+                    i += rel_end + 2;
+                    continue;
+                }
+                return Err(format!("unknown script token '<{token_raw}>'"));
+            }
+        }
+        let ch = script[i..].chars().next().unwrap();
+        lit_buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_lit(&mut lit_buf, &mut steps);
+    Ok(steps)
+}
+
+fn format_diff_text(text: &str, diff_ranges: &[TextDiffRange]) -> String {
+    if diff_ranges.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + diff_ranges.len() * 2);
+    let mut cursor = 0usize;
+    for r in diff_ranges {
+        let s = r.char_start.min(chars.len()).max(cursor);
+        let e = r.char_end.min(chars.len()).max(s);
+        for &c in &chars[cursor..s] {
+            out.push(c);
+        }
+        if e > s {
+            out.push('*');
+            for &c in &chars[s..e] {
+                out.push(c);
+            }
+            out.push('*');
+        }
+        cursor = e;
+    }
+    for &c in &chars[cursor..] {
+        out.push(c);
+    }
+    out
+}
+
+fn format_preedit_with_markers(snap: &SessionSnapshot) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in &snap.preedit_segments {
+        let label = match seg.focus_kind {
+            PreeditFocusKind::LockedSolid => format!("【{}】", seg.display),
+            PreeditFocusKind::SoftSuspect => format!("[{}]", seg.display),
+            PreeditFocusKind::AmendPreview => format!("*{}*", seg.display),
+            PreeditFocusKind::Pinned => format!("={}", seg.display),
+            PreeditFocusKind::None => {
+                if seg.suspect_level > 0 {
+                    format!("{}?", seg.display)
+                } else {
+                    seg.display.clone()
+                }
+            }
+        };
+        parts.push(label);
+    }
+    if let Some(ui) = &snap.amend_ui {
+        match ui.phase {
+            AmendPhase::CapsuleAux1 => parts.push(format!("[+{}_]", ui.aux_keys)),
+            AmendPhase::CapsuleAux2Hold => parts.push(format!("[+{}?]", ui.aux_keys)),
+            AmendPhase::SlotEmpty => parts.push("[+_]".to_string()),
+            AmendPhase::LockedFocus => {
+                if ui.aux_keys.is_empty() {
+                    parts.push("[锁_]".to_string());
+                } else {
+                    parts.push(format!("[锁+{}_]", ui.aux_keys));
+                }
+            }
+            AmendPhase::Normal => {}
+        }
+    }
+    if parts.is_empty() {
+        "(empty)".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn print_decode_step(step_label: &str, snap: &SessionSnapshot) {
+    let amend_str = match &snap.amend_ui {
+        Some(ui) => {
+            let phase = match ui.phase {
+                AmendPhase::Normal => "normal",
+                AmendPhase::SlotEmpty => "slot_empty",
+                AmendPhase::CapsuleAux1 => "capsule_aux1",
+                AmendPhase::CapsuleAux2Hold => "capsule_aux2_hold",
+                AmendPhase::LockedFocus => "locked_focus",
+            };
+            let warn = ui
+                .warning
+                .as_deref()
+                .map(|w| format!(" warn={w}"))
+                .unwrap_or_default();
+            format!(
+                " | amend={phase}(aux='{}', focus={:?}, pinned={}, digit_pins={}{})",
+                ui.aux_keys, ui.focus_span_index, ui.pinned_count, ui.digit_pins_only, warn
+            )
+        }
+        None => String::new(),
+    };
+    let committed_str = snap
+        .committed
+        .as_deref()
+        .map(|c| format!(" | committed=\"{c}\""))
+        .unwrap_or_default();
+    println!(
+        "[step {step_label}] decode={} us | preedit: {}{}{}",
+        snap.decode_us,
+        format_preedit_with_markers(snap),
+        amend_str,
+        committed_str
+    );
+    if snap.candidates.is_empty() {
+        println!("  (no candidates)");
+    } else {
+        for (idx, cand) in snap.candidates.iter().take(5).enumerate() {
+            let rendered = if idx == 0 {
+                cand.text.clone()
+            } else {
+                format_diff_text(&cand.text, &cand.diff_ranges)
+            };
+            let note = cand
+                .comment
+                .as_deref()
+                .map(|c| format!("  [{c}]"))
+                .unwrap_or_default();
+            println!(
+                "  #{:<1}  {:<28}  score={:>8.3}  conf={:>5.1}%{}",
+                idx + 1,
+                rendered,
+                cand.score,
+                cand.confidence * 100.0,
+                note
+            );
+        }
+    }
+}
+
 fn cmd_decode(args: &[String]) -> Result<(), String> {
     let mut data_dir = default_data_dir();
+    let mut user_dir: Option<PathBuf> = None;
+    let mut scheme = InputScheme::Tiger;
+    let mut script: Option<String> = None;
     let mut raw_keys: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("USAGE:\n    tiger-cli decode [--data-dir <dir>] <raw_keys>");
+                println!(
+                    "USAGE:\n    tiger-cli decode [--data-dir <dir>] [--user-dir <dir>] [--scheme <tiger|mohu-zrm>] [--script <tokens>] [<raw_keys>]\n\nTOKENS for --script:\n    <TAB> <LEFT> <RIGHT> <BS> <ESC> <1>..<9> <SPC> <RET> <PGDN> <PGUP>"
+                );
                 return Ok(());
             }
             "--data-dir" => data_dir = PathBuf::from(next_flag_value(args, &mut i, "--data-dir")?),
+            "--user-dir" => user_dir = Some(PathBuf::from(next_flag_value(args, &mut i, "--user-dir")?)),
+            "--scheme" => {
+                let v = next_flag_value(args, &mut i, "--scheme")?;
+                scheme = InputScheme::parse(&v)
+                    .ok_or_else(|| format!("unknown --scheme '{v}' (expected: tiger | mohu-zrm)"))?;
+            }
+            "--script" => script = Some(next_flag_value(args, &mut i, "--script")?),
             other if other.starts_with('-') => return Err(format!("unknown option '{other}' for decode")),
             positional if raw_keys.is_none() => raw_keys = Some(positional.to_string()),
             positional => return Err(format!("unexpected extra argument '{positional}'")),
@@ -175,14 +375,60 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let raw_keys = raw_keys.ok_or_else(|| {
-        "missing <raw_keys> argument. Usage: tiger-cli decode [--data-dir <dir>] <raw_keys>".to_string()
-    })?;
+    if script.is_none() && raw_keys.is_none() {
+        return Err(
+            "missing <raw_keys> or --script <tokens>. Usage: tiger-cli decode [--data-dir <dir>] [--user-dir <dir>] [--scheme <tiger|mohu-zrm>] [--script <tokens>] [<raw_keys>]"
+                .to_string(),
+        );
+    }
 
-    let engine = Engine::load_from_dir(&data_dir)?;
-    let mut session = Session::new(DecodeConfig::default());
+    let engine = match user_dir.as_deref() {
+        Some(udir) => Engine::load_from_dir_with_user_dir(&data_dir, Some(udir))?,
+        None => Engine::load_from_dir_in_memory_store(&data_dir)?,
+    };
+    if !engine.has_scheme(scheme) {
+        return Err(format!("input scheme '{}' is not available in {}", scheme.as_str(), data_dir.display()));
+    }
+    let cfg = DecodeConfig {
+        input_scheme: scheme,
+        enable_user_learning: user_dir.is_some(),
+        ..DecodeConfig::default()
+    };
+    let mut session = Session::new(cfg);
+    if user_dir.is_none() {
+        session.set_readonly_store(true);
+    }
     let t_total = Instant::now();
     let mut snap = session.reset(true, &engine);
+
+    if let Some(script_str) = script {
+        let steps = parse_decode_script(&script_str)?;
+        for step in steps {
+            let in_amend = snap
+                .amend_ui
+                .as_ref()
+                .is_some_and(|u| u.phase != AmendPhase::Normal);
+            if in_amend && step.actions.len() > 1 {
+                for act in step.actions {
+                    let lbl = match act {
+                        KeyAction::Char { ch } => ch.to_string(),
+                        _ => format!("{act:?}"),
+                    };
+                    snap = session.handle_key(&engine, act);
+                    print_decode_step(&lbl, &snap);
+                }
+            } else {
+                for act in step.actions {
+                    snap = session.handle_key(&engine, act);
+                }
+                print_decode_step(&step.label, &snap);
+            }
+        }
+        println!("Total elapsed: {} us | committed_history=\"{}\"", t_total.elapsed().as_micros(), snap.committed_history);
+        return Ok(());
+    }
+
+    let raw_keys = raw_keys.unwrap();
     for ch in raw_keys.chars() {
         let action = if ch == ' ' { KeyAction::Space } else { KeyAction::Char { ch } };
         snap = session.handle_key(&engine, action);
@@ -190,25 +436,14 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     let total_us = t_total.elapsed().as_micros() as u64;
 
     println!(
-        "Input: {} ({} keys) | last_decode={} us | total={} us",
+        "Input: {} ({} keys, scheme={}) | last_decode={} us | total={} us",
         raw_keys,
         raw_keys.chars().count(),
+        scheme.as_str(),
         snap.decode_us,
         total_us
     );
-    if snap.candidates.is_empty() {
-        println!("  (no candidates)");
-    } else {
-        for (idx, cand) in snap.candidates.iter().take(5).enumerate() {
-            println!(
-                "  #{:<1}  {:<28}  score={:>8.3}  conf={:>5.1}%",
-                idx + 1,
-                cand.text,
-                cand.score,
-                cand.confidence * 100.0
-            );
-        }
-    }
+    print_decode_step("final", &snap);
     Ok(())
 }
 

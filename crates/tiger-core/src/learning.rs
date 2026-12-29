@@ -258,6 +258,17 @@ pub fn expand_single_char_diverging_window(
     lm: &ZhLm,
     pack_overlay: Option<&PackOverlay>,
 ) -> Option<Range<usize>> {
+    expand_single_char_diverging_window_bounded(committed_spans, idx, rejected_char, lm, pack_overlay, &[])
+}
+
+pub fn expand_single_char_diverging_window_bounded(
+    committed_spans: &[SpanDebug],
+    idx: usize,
+    rejected_char: Option<char>,
+    lm: &ZhLm,
+    pack_overlay: Option<&PackOverlay>,
+    blocked_neighbors: &[bool],
+) -> Option<Range<usize>> {
     let sp = committed_spans.get(idx)?;
     if !is_cjk_tiger_span_kind(sp.kind) {
         return None;
@@ -287,11 +298,17 @@ pub fn expand_single_char_diverging_window(
     }
 
     let mut run_lo = idx;
-    while run_lo > 0 && is_expandable(&committed_spans[run_lo - 1]).is_some() {
+    while run_lo > 0
+        && !blocked_neighbors.get(run_lo - 1).copied().unwrap_or(false)
+        && is_expandable(&committed_spans[run_lo - 1]).is_some()
+    {
         run_lo -= 1;
     }
     let mut run_hi = idx + 1;
-    while run_hi < committed_spans.len() && is_expandable(&committed_spans[run_hi]).is_some() {
+    while run_hi < committed_spans.len()
+        && !blocked_neighbors.get(run_hi).copied().unwrap_or(false)
+        && is_expandable(&committed_spans[run_hi]).is_some()
+    {
         run_hi += 1;
     }
 
@@ -1015,6 +1032,17 @@ impl<'a> LearningWriteGate<'a> {
         amend: &AmendCorrection,
         committed_spans: &[SpanDebug],
     ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
+        self.plan_amend_correction_with_blocked_neighbors(amend, committed_spans, &[])
+    }
+
+    /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] while bounding single-char
+    /// window expansion at independently overridden neighboring spans (`blocked_neighbors`, P1-8).
+    pub fn plan_amend_correction_with_blocked_neighbors(
+        &self,
+        amend: &AmendCorrection,
+        committed_spans: &[SpanDebug],
+        blocked_neighbors: &[bool],
+    ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
         if !self.can_write() || amend.scheme != self.adapter.scheme() {
             return None;
         }
@@ -1083,12 +1111,13 @@ impl<'a> LearningWriteGate<'a> {
                 if self.adapter.violates_short_code_guard(self.dict, &bare, &amend.preferred_surface) {
                     return None;
                 }
-                if let Some(exp_range) = expand_single_char_diverging_window(
+                if let Some(exp_range) = expand_single_char_diverging_window_bounded(
                     committed_spans,
                     idx,
                     rej_single,
                     self.lm,
                     self.pack_overlay,
+                    blocked_neighbors,
                 ) {
                     let exp_spans = &committed_spans[exp_range.clone()];
                     if self.adapter.spans_contain_tiger_jx_nin(exp_spans) {

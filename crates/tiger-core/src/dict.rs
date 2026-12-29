@@ -921,6 +921,45 @@ impl TigerDict {
     pub fn contains_char(&self, ch: char) -> bool {
         self.mapped.as_ref().map_or_else(|| self.char_meta.contains_key(&ch), |m| m.find_meta_idx(ch).is_some())
     }
+
+    /// Character-level max dictionary weight across both compiled zero-copy (`mapped`)
+    /// and in-memory (`char_meta`) dictionaries.
+    #[inline]
+    pub fn char_max_weight(&self, ch: char) -> u64 {
+        if let Some(m) = &self.mapped {
+            m.find_meta_idx(ch)
+                .and_then(|idx| m.meta.row(idx))
+                .map_or(0, |row| u64::from(read_le_u32(&row[3..])))
+        } else {
+            self.char_meta.get(&ch).map_or(0, |meta| meta.max_weight)
+        }
+    }
+
+    /// Scheme- and storage-aware weight for an entry:
+    /// - `MohuZrm`: per-reading `e.weight` (preserves polyphone primary/secondary reading weights).
+    /// - `Tiger`: character-level `char_max_weight(e.ch)` so compiled `TGRDCT01` v5 (`core.tigerdict`,
+    ///   where per-row `DictEntry.weight == 0`) matches text-loaded `TigerDict` identically.
+    #[inline]
+    pub fn entry_weight(&self, e: &DictEntry) -> u64 {
+        if self.scheme == InputScheme::MohuZrm {
+            e.weight
+        } else {
+            self.char_max_weight(e.ch)
+        }
+    }
+
+    /// Active-tier eligibility predicate for Plan-B smart-amend global scanning:
+    /// - `Tiger`: excludes `cruise_only_prefix` and zero-weight rare chars.
+    /// - `MohuZrm`: excludes zero-weight extended chars and rare secondary polyphone readings
+    ///   (`weight <= 1 && char_max_weight >= 1000`) even in 3/4-key buckets where `cruise_only_prefix` is false.
+    #[inline]
+    pub fn is_active_amend_entry(&self, e: &DictEntry) -> bool {
+        if self.scheme == InputScheme::MohuZrm {
+            e.weight > 0 && !(e.weight <= 1 && self.char_max_weight(e.ch) >= 1000)
+        } else {
+            !e.cruise_only_prefix && self.entry_weight(e) > 0
+        }
+    }
     #[inline]
     pub fn best_prefix_completion(&self, prefix: &str) -> Option<PrefixCompletion> {
         if let Some(m) = &self.mapped {

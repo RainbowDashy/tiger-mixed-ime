@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod amend;
 pub mod compiled;
 mod decoder;
 mod dict;
@@ -154,6 +155,19 @@ pub struct Engine {
 
 impl Engine {
     pub fn load_from_dir(data_dir: &Path) -> Result<Self, String> { Self::load_from_dir_with_user_dir(data_dir, None) }
+    /// Load engine assets from `data_dir` with an explicitly isolated in-memory `UserStore`
+    /// (never opens or creates `data_dir/user_habits.db` and requires zero temporary directory writes).
+    pub fn load_from_dir_in_memory_store(data_dir: &Path) -> Result<Self, String> {
+        Self::load_from_dir_internal(
+            data_dir,
+            None,
+            ModelSelection::Auto,
+            DEFAULT_FIVEGRAM_CANDIDATES,
+            ModelSelection::Auto,
+            DEFAULT_NEURAL_CANDIDATES,
+            true,
+        )
+    }
     pub fn load_from_dir_with_user_dir(data_dir: &Path, user_dir: Option<&Path>) -> Result<Self, String> {
         Self::load_from_dir_with_options(data_dir, user_dir, ModelSelection::Auto, DEFAULT_FIVEGRAM_CANDIDATES, ModelSelection::Auto, DEFAULT_NEURAL_CANDIDATES)
     }
@@ -167,6 +181,15 @@ impl Engine {
     pub fn load_from_dir_with_options(
         data_dir: &Path, user_dir: Option<&Path>, fivegram_selection: ModelSelection<'_>, fivegram_candidates: &[&str],
         neural_selection: ModelSelection<'_>, neural_candidates: &[&str],
+    ) -> Result<Self, String> {
+        Self::load_from_dir_internal(
+            data_dir, user_dir, fivegram_selection, fivegram_candidates, neural_selection, neural_candidates, false,
+        )
+    }
+
+    fn load_from_dir_internal(
+        data_dir: &Path, user_dir: Option<&Path>, fivegram_selection: ModelSelection<'_>, fivegram_candidates: &[&str],
+        neural_selection: ModelSelection<'_>, neural_candidates: &[&str], in_memory_store: bool,
     ) -> Result<Self, String> {
         let has_yaml_sources = data_dir.join("tigress.dict.yaml").is_file() || data_dir.join("tiger.dict.yaml").is_file();
         let cache_paths: Vec<_> = user_dir.into_iter().chain(std::iter::once(data_dir)).map(|d| d.join("core.tigerdict")).collect();
@@ -226,11 +249,15 @@ impl Engine {
             }
             None => CompanionAssets::load_from_dir(data_dir),
         });
-        let db_path = match user_dir {
-            Some(udir) => { let _ = fs::create_dir_all(udir); udir.join("user_habits.db") }
-            None => data_dir.join("user_habits.db"),
+        let store = if in_memory_store {
+            Arc::new(UserStore::open_in_memory()?)
+        } else {
+            let db_path = match user_dir {
+                Some(udir) => { let _ = fs::create_dir_all(udir); udir.join("user_habits.db") }
+                None => data_dir.join("user_habits.db"),
+            };
+            Arc::new(UserStore::open(&db_path).or_else(|_| UserStore::open_in_memory())?)
         };
-        let store = Arc::new(UserStore::open(&db_path).or_else(|_| UserStore::open_in_memory())?);
         let fast_phrases = FastPhraseTable::load_from_dir(data_dir, user_dir);
         let mut engine = Self::assemble(dict, lexicon, lm, companion, store, PackManager::discover(data_dir, user_dir), fast_phrases);
         engine.source_data_dir = Some(data_dir.to_path_buf());

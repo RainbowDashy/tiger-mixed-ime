@@ -908,10 +908,11 @@ mod async_host {
             // 1. Sample WYSIWYG state & perform O(1) read-only probe (< 0.5 us) before touching full_slot.
             let cur_key_gen = entry.key_gen.load(Ordering::Acquire);
             let client_saw_stage1_only = entry.last_polled_gen.load(Ordering::Acquire) < cur_key_gen;
-            let (needs_unchanged, probe_rev, eng_revs) = {
+            let (needs_unchanged, was_in_amend, probe_rev, eng_revs) = {
                 let session = lock_unpoison(&entry.session);
                 (
                     session.action_needs_unchanged_full_decode(&action, client_saw_stage1_only),
+                    session.in_amend_mode(),
                     session.revision(),
                     session.engine_revisions(&engine),
                 )
@@ -1002,7 +1003,7 @@ mod async_host {
                 self.clear_stale_async_state(session_id, my_key_gen);
                 let (live_arc, cur_live_ver) = lock_unpoison(&self.shared.live_context).snapshot_with_version();
 
-                let (snapshot, is_single_incomplete_tail, post_eng_revs) = {
+                let (snapshot, is_single_incomplete_tail, disallow_odd_exempt, post_eng_revs) = {
                     let mut session = lock_unpoison(&entry.session);
                     let snap = session.process_key_with_external_full_cache(
                         &engine,
@@ -1014,11 +1015,19 @@ mod async_host {
                         saw_stage1,
                         None,
                     );
-                    (snap, session.last_span_is_single_incomplete_tail(), session.engine_revisions(&engine))
+                    let disallow = was_in_amend || session.in_amend_mode() || session.has_pending_aux2_resolve();
+                    (
+                        snap,
+                        session.last_span_is_single_incomplete_tail(),
+                        disallow,
+                        session.engine_revisions(&engine),
+                    )
                 };
 
-                // Odd-key IncompleteTail exemption (4 conditions): keep prior even-key KV warming alive.
-                let exempted = if snapshot.neural_pending
+                // Odd-key IncompleteTail exemption (4 conditions + !amend_mode guard):
+                // keep prior even-key KV warming alive during normal typing, never during amend transitions.
+                let exempted = if !disallow_odd_exempt
+                    && snapshot.neural_pending
                     && snapshot.committed.is_none()
                     && is_single_incomplete_tail
                 {
@@ -1120,6 +1129,10 @@ mod async_host {
             };
             out.map(|(snap_gen, _, snap)| {
                 entry.last_polled_gen.store(snap_gen, Ordering::Release);
+                // R2-P0-2: Only promote unpolled Layer-2 hold transitions and release Stage-1 display
+                // protection once the client actually observes this refined snapshot (leaf-only lock,
+                // `refined_ready` already dropped above).
+                lock_unpoison(&entry.session).acknowledge_refined_display(snap.revision);
                 snap
             })
         }
@@ -1989,5 +2002,85 @@ mod tests {
             host.poll_refined(sid, 0).is_none(),
             "R-B5: poll_refined must reject published snapshot tagged R+1 once engine is at R+2"
         );
+    }
+
+    #[test]
+    fn test_amend_mode_disables_odd_key_exemption_and_pending_aux2_path_a_join() {
+        // Synthetic Tiger dict where `fa` has a 2-way aux2 collision at `fasw` (`设` + `社`),
+        // Stage-1 prefers `设` (`开设`), and Stage-2 neural bias promotes `社` (`开社`).
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "开\t500000\tka\n开\t500000\tkafq\n",
+            "发\t450000\tfa\n发\t450000\tfabg\n",
+            "设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n",
+            "社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasw\n",
+        );
+        let lm = concat!(
+            "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\n",
+            "B\t开发\t-1.1\nW\t开发\t2.2\n",
+            "B\t开设\t-1.3\nW\t开设\t1.9\n",
+            "B\t开社\t-2.4\n",
+        );
+        let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
+        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
+        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
+            &nn_cfg,
+            &['开', '发', '设', '社'],
+            &[(6, 0.0), (7, 8.0), (8, 0.0), (9, 8.0)],
+            true,
+        ))
+        .unwrap();
+        engine.set_neural(nn);
+
+        let host = AsyncEngineHost::new(Arc::new(engine));
+        host.set_test_worker_delay_ms(35);
+        let sid = host.create_session(DecodeConfig {
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        });
+
+        // 1. Typing aux keys inside amend mode (`SlotEmpty -> CapsuleAux1 -> aux2`) MUST NEVER
+        //    trigger odd-key exemption (`odd_key_exemptions == 0`), even while a worker is in flight.
+        let _ = fast_type(&host, sid, "kafa");
+        let _ = host.process_key_fast(sid, KeyAction::Tab, false).unwrap();
+        let aux1 = host.process_key_fast(sid, KeyAction::Char { ch: 's' }, false).unwrap();
+        assert_eq!(aux1.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::CapsuleAux1);
+        assert!(aux1.neural_pending);
+        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
+        assert_eq!(host.stats().odd_key_exemptions, 0, "entering CapsuleAux1 must not count as odd-key exemption");
+
+        // Pressing 'w' triggers aux2 multi-collision -> optimistic Normal + PendingAux2Resolve.
+        let aux2_opt = host.process_key_fast(sid, KeyAction::Char { ch: 'w' }, false).unwrap();
+        assert_eq!(aux2_opt.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
+        assert_eq!(aux2_opt.candidates[0].text, "开设", "Stage-1 optimistic aux2 pin should pick 设 first");
+        assert!(aux2_opt.neural_pending, "multi-collision aux2 must schedule background PendingAux2Resolve");
+        assert_eq!(host.stats().odd_key_exemptions, 0, "aux2 transition must not trigger odd-key exemption");
+
+        // Waiting for background PendingAux2Resolve refinement flips Normal #1 to `开社`!
+        let refined = wait_for_refined(&host, sid, aux2_opt.revision);
+        assert_eq!(refined.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
+        assert_eq!(refined.candidates[0].text, "开社", "PendingAux2Resolve Stage-2 rerank must promote 社 over 设");
+
+        // 2. Path-A Join: pressing Space immediately while PendingAux2Resolve is in flight MUST
+        //    join the in-flight worker (without cancelling it) and commit Stage-2 winner `开社`!
+        let _ = host.reset_session(sid, true).unwrap();
+        let joins_before = host.stats().join_hits;
+        let _ = fast_type(&host, sid, "kafa");
+        let _ = host.process_key_fast(sid, KeyAction::Tab, false).unwrap();
+        let _ = host.process_key_fast(sid, KeyAction::Char { ch: 's' }, false).unwrap();
+        let aux2_fast = host.process_key_fast(sid, KeyAction::Char { ch: 'w' }, false).unwrap();
+        assert!(aux2_fast.neural_pending && aux2_fast.candidates[0].text == "开设");
+        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
+
+        let committed = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
+        assert_eq!(committed.committed.as_deref(), Some("开社"), "Space must Path-A Join PendingAux2Resolve and commit Stage-2 winner");
+        assert!(!committed.neural_pending);
+        assert!(
+            host.stats().join_hits > joins_before,
+            "expected Path-A Join hit on Space during in-flight PendingAux2Resolve"
+        );
+        assert_eq!(host.stats().odd_key_exemptions, 0);
     }
 }

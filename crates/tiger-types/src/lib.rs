@@ -9,6 +9,8 @@ fn default_page_size() -> usize { 8 }
 fn default_one_usize() -> usize { 1 }
 fn default_habit_half_life_ticks() -> u64 { 10_000 }
 fn default_sort_order() -> i32 { 1 }
+fn default_suspect_warn_threshold() -> f64 { 0.25 }
+fn default_suspect_tail_guard_keys() -> usize { 6 }
 
 /// Privacy mode controlling user-learning reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -90,6 +92,18 @@ pub struct DecodeConfig {
     /// Active Chinese encoding scheme (`tiger` default, or `mohu_zrm`).
     #[serde(default)]
     pub input_scheme: InputScheme,
+    /// Enable smart mid-sentence auxiliary-code amend (`Tab` / `Left` / `Right`).
+    #[serde(default = "default_true")]
+    pub enable_smart_amend: bool,
+    /// Enable steady-zone Plan-A uncertainty underline on suspicious characters.
+    #[serde(default = "default_true")]
+    pub enable_suspect_underline: bool,
+    /// Minimum confusion-network disagreement `D_i` required to show steady-zone underline.
+    #[serde(default = "default_suspect_warn_threshold")]
+    pub suspect_warn_threshold: f64,
+    /// Key distance from trailing input tail excluded from Plan-A steady-zone underline.
+    #[serde(default = "default_suspect_tail_guard_keys")]
+    pub suspect_tail_guard_keys: usize,
 }
 
 impl Default for DecodeConfig {
@@ -118,6 +132,10 @@ impl Default for DecodeConfig {
             enabled_packs: Vec::new(),
             enable_fast_phrases: true,
             input_scheme: InputScheme::Tiger,
+            enable_smart_amend: true,
+            enable_suspect_underline: true,
+            suspect_warn_threshold: 0.25,
+            suspect_tail_guard_keys: 6,
         }
     }
 }
@@ -161,6 +179,14 @@ pub struct SpanDebug {
     pub total_span_score: f64,
 }
 
+/// Unicode scalar (`char`) range inside `CandidateView.text` that differs from candidate `#1`.
+/// Frontends MUST slice using Unicode scalar values (e.g. `Array.from(cand.text)` in JS), never UTF-16 units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextDiffRange {
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
 /// A full-sentence or partial candidate returned to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateView {
@@ -172,6 +198,10 @@ pub struct CandidateView {
     pub spans: Vec<SpanDebug>,
     #[serde(default)]
     pub consumed_keys: usize,
+    #[serde(default)]
+    pub diff_ranges: Vec<TextDiffRange>,
+    #[serde(default)]
+    pub amend_span_index: Option<usize>,
 }
 
 /// Current inline FSM input mode of the session.
@@ -186,6 +216,18 @@ pub enum InputMode {
     QuickSymbol,
 }
 
+/// Focus/visual annotation state attached to a `PreeditSegment` and `#1` span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreeditFocusKind {
+    #[default]
+    None,
+    SoftSuspect,
+    LockedSolid,
+    AmendPreview,
+    Pinned,
+}
+
 /// Visual segment of the segmented raw-code Preedit line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreeditSegment {
@@ -193,10 +235,16 @@ pub struct PreeditSegment {
     pub raw: String,
     pub style: String,
     pub badge: Option<String>,
+    #[serde(default)]
+    pub suspect_level: u8,
+    #[serde(default)]
+    pub focus_kind: PreeditFocusKind,
+    #[serde(default)]
+    pub span_index: Option<usize>,
 }
 
 /// Keystroke action sent to the Rust session engine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum KeyAction {
     Char { ch: char },
@@ -207,6 +255,9 @@ pub enum KeyAction {
     SelectCandidate { index: usize },
     PageNext,
     PagePrev,
+    Tab,
+    Left,
+    Right,
 }
 
 /// Map a character in a replay/batch key sequence into a `KeyAction` (skipping `\r` in CRLF).
@@ -214,11 +265,36 @@ pub fn map_sequence_char(ch: char) -> Option<KeyAction> {
     match ch {
         '\r' => None,
         ' ' => Some(KeyAction::Space),
+        '\t' => Some(KeyAction::Tab),
         '⌫' | '\u{0008}' => Some(KeyAction::Backspace),
         '\n' => Some(KeyAction::Enter),
         '\u{001b}' => Some(KeyAction::Escape),
         c => Some(KeyAction::Char { ch: c }),
     }
+}
+
+/// Current phase of the orthogonal smart-amend state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmendPhase {
+    #[default]
+    Normal,
+    SlotEmpty,
+    CapsuleAux1,
+    CapsuleAux2Hold,
+    LockedFocus,
+}
+
+/// UI summary for the smart mid-sentence amend state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmendUiState {
+    pub phase: AmendPhase,
+    pub aux_keys: String,
+    pub focus_span_index: Option<usize>,
+    pub pinned_count: usize,
+    #[serde(default)]
+    pub warning: Option<String>,
+    pub digit_pins_only: bool,
 }
 
 /// Outcome of processing a single `KeyAction` on a `Session`.
@@ -242,6 +318,8 @@ pub struct SessionSnapshot {
     pub revision: u64,
     #[serde(default)]
     pub neural_pending: bool,
+    #[serde(default)]
+    pub amend_ui: Option<AmendUiState>,
 }
 
 /// Reverse lookup entry for a single Chinese character.
@@ -511,9 +589,12 @@ pub struct InitResponse<S> {
     pub user_store: UserStoreSummary,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchKeysRequest {
+    #[serde(default)]
     pub sequence: String,
+    #[serde(default)]
+    pub actions: Option<Vec<KeyAction>>,
     #[serde(default)]
     pub reset_first: bool,
     #[serde(default)]

@@ -95,6 +95,8 @@ mod tests {
                 annotation: None, total_span_score: score,
             }],
             consumed_keys: 2,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
         }
     }
 

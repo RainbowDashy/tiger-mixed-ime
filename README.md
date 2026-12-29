@@ -6,7 +6,7 @@
 
 跨平台「虎码二三四码 / 魔虎·自然码 + 英文混输」整句输入引擎与可视化调参沙盒（纯安全 Rust `#![forbid(unsafe_code)]` 核心）。
 
-参考并融合了 [LeafHW/hufu-ime-rust](https://github.com/LeafHW/hufu-ime-rust) 与 [tyrchen/chime](https://github.com/tyrchen/chime) 的思路。完整架构见 [docs/DESIGN.md](docs/DESIGN.md)，端到端解码方法论与因果归因见 [docs/METHODOLOGY.md](docs/METHODOLOGY.md)，语言模型与神经重排训练手册见 [docs/TRAINING.md](docs/TRAINING.md)，用户学习架构与在线评测方法论见 [docs/LEARNING.md](docs/LEARNING.md)。
+参考并融合了 [LeafHW/hufu-ime-rust](https://github.com/LeafHW/hufu-ime-rust) 与 [tyrchen/chime](https://github.com/tyrchen/chime) 的思路。完整架构见 [docs/DESIGN.md](docs/DESIGN.md)，端到端解码方法论与因果归因见 [docs/METHODOLOGY.md](docs/METHODOLOGY.md)，语言模型与神经重排训练手册见 [docs/TRAINING.md](docs/TRAINING.md)，用户学习架构与在线评测方法论见 [docs/LEARNING.md](docs/LEARNING.md)，智能隔空补码与整句回改规范见 [docs/AMEND.md](docs/AMEND.md)。
 
 ## 核心特性
 
@@ -44,7 +44,7 @@ tiger-mixed-ime/
 ├── data/               # 虎码与魔虎词表、固定快词/简快码表、英文主流词库、三阶/词凝聚度基线、领域扩展包（packs/developer/）、拆根、拼音反查与快符表
 ├── benchmarks/         # 内置中英混输评测套件（sentences_suite.tsv）与外部评测语料拉取目录
 ├── colab/              # Google Colab 五阶 LM 构建、Teacher 上界归因与 TGRNN01 GPU/TPU 训练 Notebooks（TGRNN02/03 见 tools/colab_train_tgrnn*.py）
-├── docs/               # DESIGN.md（架构规范）、METHODOLOGY.md（解码方法论）、TRAINING.md（训练手册）、LEARNING.md（用户学习架构与评测）、COLAB.md
+├── docs/               # DESIGN.md（架构规范）、METHODOLOGY.md（解码方法论）、TRAINING.md（训练手册）、LEARNING.md（用户学习架构与评测）、AMEND.md（智能隔空补码与整句回改规范）、COLAB.md
 └── tools/              # 词表/魔虎字典/快词/反查表构建、三阶蒸馏、静态站点打包、评测拉取与 Colab 训练脚本
 ```
 

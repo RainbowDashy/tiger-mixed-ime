@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tiger_core::learning::is_symmetry_only_diff;
 use tiger_core::{Engine, Session};
 use tiger_store::MOHU_ZRM_CODE_PREFIX;
-use tiger_types::{DecodeConfig, InputScheme, KeyAction, SessionSnapshot};
+use tiger_types::{AmendPhase, DecodeConfig, InputScheme, KeyAction, SessionSnapshot, SpanKind};
 
 const MAX_SEARCH_PAGES: usize = 2;
 
@@ -405,8 +405,6 @@ static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 enum Persona {
     Select,
     Aux,
-    /// Reserved for Wave 2 smart-amend integration (`AmendCorrection` -> `LearningWriteGate`).
-    #[allow(dead_code)]
     Amend,
 }
 
@@ -423,7 +421,7 @@ impl Persona {
         match s {
             "select" => Ok(Self::Select),
             "aux" => Ok(Self::Aux),
-            "amend" => Err("persona 'amend' is reserved for Wave 2 smart-amend integration (use: select | aux)".to_string()),
+            "amend" => Ok(Self::Amend),
             other => Err(format!("invalid --persona '{other}' (expected: select | aux | amend)")),
         }
     }
@@ -699,7 +697,7 @@ OPTIONS:\n\
   --manifest <path>        Pinned SHA-256 stream manifest JSON (auto-detects manifest.json next to stream)\n\
   --require-locked-eval    Fail gate unless --stream SHA-256 matches a manifest entry with role=eval_locked\n\
   --holdout <path>         Post-learn paired holdout corpus (repeatable; must be disjoint from --stream)\n\
-  --persona <mode>         User simulation persona: select | aux (amend reserved for Wave 2)\n\
+  --persona <mode>         User simulation persona: select | aux | amend\n\
   --noise-keep-rate <f64>  Probability of un-reverted mis-click on normal turns in [0, 1]\n\
   --exploratory-noise      Mark run as exploratory (release_gated=false); relaxes hijack/n10 exit gates only\n\
   --seed <S>               Deterministic PRNG seed (default: 20261204)\n\
@@ -1617,6 +1615,540 @@ struct ResolvedNeuralParams {
     backoff_gate_boost: f32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct AmendBenchSummary {
+    amend_turns_attempted: usize,
+    amend_turns_resolved: usize,
+    amend_aux1_pins: usize,
+    amend_aux2_pins: usize,
+    amend_locked_pins: usize,
+    zero_false_write_ok: bool,
+    single_tick_invariant_ok: bool,
+    commit_undo_parity_ok: bool,
+    jx_ni_guard_ok: bool,
+    amend_retention_ok: bool,
+}
+
+impl AmendBenchSummary {
+    fn all_invariants_ok(&self) -> bool {
+        self.zero_false_write_ok
+            && self.single_tick_invariant_ok
+            && self.commit_undo_parity_ok
+            && self.jx_ni_guard_ok
+            && self.amend_retention_ok
+    }
+}
+
+fn lookup_aux_tail(engine: &Engine, ch: char, bare_raw: &str, scheme: InputScheme) -> Option<String> {
+    if bare_raw.is_empty() || bare_raw.len() >= 4 || !bare_raw.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let info = engine.lookup_chars_for_scheme(&ch.to_string(), true, scheme);
+    let codes = &info.first()?.codes;
+    codes
+        .iter()
+        .filter(|b| b.tier != SpanKind::Single1 && b.code.len() > bare_raw.len() && b.code.starts_with(bare_raw))
+        .max_by_key(|b| b.code.len())
+        .map(|b| b.code[bare_raw.len()..].to_string())
+}
+
+#[derive(Debug, Clone)]
+struct AmendTurnOutcome {
+    snap: SessionSnapshot,
+    actions_spent: usize,
+    resolved: bool,
+    aux1_pins: usize,
+    aux2_pins: usize,
+    locked_pins: usize,
+}
+
+fn is_single_cjk_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    let ch = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    bench_common::is_cjk(ch).then_some(ch)
+}
+
+fn is_in_amend_phase(snap: &SessionSnapshot) -> bool {
+    snap.amend_ui
+        .as_ref()
+        .is_some_and(|u| u.phase != AmendPhase::Normal)
+}
+
+fn ensure_normal_phase(session: &mut Session, engine: &Engine, mut snap: SessionSnapshot, actions: &mut usize) -> SessionSnapshot {
+    let mut guard = 0usize;
+    while is_in_amend_phase(&snap) && guard < 4 {
+        snap = session.handle_key(engine, KeyAction::Escape);
+        *actions += 1;
+        guard += 1;
+    }
+    snap
+}
+
+/// Simulate a Wave-2 smart-amend user repairing mismatched CJK spans in-place via
+/// `Tab + aux1 / aux2` (with `Left/Right` `LockedFocus` fallback) before committing with `Space`.
+fn attempt_smart_amend_in_preedit(
+    session: &mut Session,
+    engine: &Engine,
+    initial_snap: SessionSnapshot,
+    active_target_cmp: &str,
+    scheme: InputScheme,
+) -> AmendTurnOutcome {
+    let mut snap = initial_snap;
+    let mut actions_spent = 0usize;
+    let (mut aux1_pins, mut aux2_pins, mut locked_pins) = (0usize, 0usize, 0usize);
+    let target_cjk: Vec<char> = active_target_cmp.chars().filter(|&c| bench_common::is_cjk(c)).collect();
+
+    for _round in 0..4 {
+        let Some(top1) = filter_full_candidates(&snap.candidates, snap.active_key_count).into_iter().next().cloned() else {
+            break;
+        };
+        if strip_spaces(&top1.text) == active_target_cmp {
+            return AmendTurnOutcome { snap, actions_spent, resolved: true, aux1_pins, aux2_pins, locked_pins };
+        }
+        let span_cjk: Vec<(usize, char, String)> = top1
+            .spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| {
+                let ch = is_single_cjk_char(&sp.surface)?;
+                if (2..=4).contains(&sp.raw_code.len()) && sp.raw_code.bytes().all(|b| b.is_ascii_lowercase()) {
+                    Some((i, ch, sp.raw_code.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if span_cjk.len() != target_cjk.len() {
+            break;
+        }
+        let Some((span_idx, expected_ch, bare_raw)) = span_cjk
+            .iter()
+            .zip(&target_cjk)
+            .find_map(|((idx, got, raw), &exp)| (*got != exp).then(|| (*idx, exp, raw.clone())))
+        else {
+            break;
+        };
+        let expected_str = expected_ch.to_string();
+
+        let mut span_fixed = false;
+        let aux_tail = lookup_aux_tail(engine, expected_ch, &bare_raw, scheme);
+
+        // Path 1: Global `Tab` + `aux1` / `aux2` teleportation.
+        if let Some(ref aux) = aux_tail {
+            let aux_chars: Vec<char> = aux.chars().collect();
+            snap = session.handle_key(engine, KeyAction::Tab);
+            actions_spent += 1;
+            if snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::SlotEmpty) {
+                snap = session.handle_key(engine, KeyAction::Char { ch: aux_chars[0] });
+                actions_spent += 1;
+                if snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::CapsuleAux1) {
+                    let exact_idx = snap.candidates.iter().position(|c| strip_spaces(&c.text) == active_target_cmp);
+                    let char_idx = snap.candidates.iter().position(|c| {
+                        c.spans.get(span_idx).is_some_and(|s| s.surface == expected_str)
+                    });
+                    if let Some(ci) = exact_idx.or(if aux_chars.len() == 1 { char_idx } else { None }) {
+                        snap = session.handle_key(engine, KeyAction::SelectCandidate { index: ci + 1 });
+                        actions_spent += 1;
+                        aux1_pins += 1;
+                        span_fixed = true;
+                    } else if aux_chars.len() >= 2 {
+                        snap = session.handle_key(engine, KeyAction::Char { ch: aux_chars[1] });
+                        actions_spent += 1;
+                        let phase = snap.amend_ui.as_ref().map(|u| u.phase);
+                        if phase == Some(AmendPhase::CapsuleAux2Hold) {
+                            let hold_pick = snap
+                                .candidates
+                                .iter()
+                                .position(|c| strip_spaces(&c.text) == active_target_cmp)
+                                .or_else(|| {
+                                    snap.candidates.iter().position(|c| {
+                                        c.spans.get(span_idx).is_some_and(|s| s.surface == expected_str)
+                                    })
+                                });
+                            if let Some(hi) = hold_pick {
+                                snap = session.handle_key(engine, KeyAction::SelectCandidate { index: hi + 1 });
+                                actions_spent += 1;
+                                aux2_pins += 1;
+                                span_fixed = true;
+                            } else {
+                                snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+                            }
+                        } else if !is_in_amend_phase(&snap) {
+                            let ok_after = snap
+                                .candidates
+                                .first()
+                                .and_then(|c| c.spans.get(span_idx))
+                                .is_some_and(|s| s.surface == expected_str);
+                            if ok_after {
+                                aux2_pins += 1;
+                                span_fixed = true;
+                            } else {
+                                snap = session.handle_key(engine, KeyAction::Escape);
+                                actions_spent += 1;
+                            }
+                        } else {
+                            snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+                        }
+                    } else if let Some(ci) = char_idx {
+                        snap = session.handle_key(engine, KeyAction::SelectCandidate { index: ci + 1 });
+                        actions_spent += 1;
+                        aux1_pins += 1;
+                        span_fixed = true;
+                    } else {
+                        snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+                    }
+                } else {
+                    snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+                }
+            } else {
+                snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+            }
+        }
+
+        // Path 2: `LockedFocus` (`Left`/`Right` + optional aux + digit pick) fallback.
+        if !span_fixed {
+            let _ = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+            snap = session.handle_key(engine, KeyAction::Left);
+            actions_spent += 1;
+            let mut steps = 0usize;
+            while snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::LockedFocus)
+                && snap.amend_ui.as_ref().and_then(|u| u.focus_span_index) != Some(span_idx)
+                && steps < top1.spans.len() + 2
+            {
+                let cur_focus = snap.amend_ui.as_ref().and_then(|u| u.focus_span_index).unwrap_or(span_idx);
+                let dir = if cur_focus > span_idx { KeyAction::Left } else { KeyAction::Right };
+                snap = session.handle_key(engine, dir);
+                actions_spent += 1;
+                steps += 1;
+            }
+            if snap.amend_ui.as_ref().is_some_and(|u| {
+                u.phase == AmendPhase::LockedFocus && u.focus_span_index == Some(span_idx)
+            }) {
+                if let Some(ref aux) = aux_tail {
+                    for ch in aux.chars() {
+                        if !snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::LockedFocus) {
+                            break;
+                        }
+                        snap = session.handle_key(engine, KeyAction::Char { ch });
+                        actions_spent += 1;
+                    }
+                }
+                if !is_in_amend_phase(&snap) {
+                    if snap
+                        .candidates
+                        .first()
+                        .and_then(|c| c.spans.get(span_idx))
+                        .is_some_and(|s| s.surface == expected_str)
+                    {
+                        locked_pins += 1;
+                        span_fixed = true;
+                    }
+                } else {
+                    for page in 0..MAX_SEARCH_PAGES {
+                        if let Some(ci) = snap.candidates.iter().position(|c| c.text == expected_str) {
+                            snap = session.handle_key(engine, KeyAction::SelectCandidate { index: ci + 1 });
+                            actions_spent += 1;
+                            locked_pins += 1;
+                            span_fixed = true;
+                            break;
+                        }
+                        if page + 1 >= MAX_SEARCH_PAGES || snap.page_index + 1 >= snap.total_pages {
+                            break;
+                        }
+                        snap = session.handle_key(engine, KeyAction::PageNext);
+                        actions_spent += 1;
+                    }
+                    if is_in_amend_phase(&snap) {
+                        snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+                    }
+                }
+            } else {
+                snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+            }
+        }
+
+        if !span_fixed {
+            break;
+        }
+    }
+
+    snap = ensure_normal_phase(session, engine, snap, &mut actions_spent);
+    let resolved = filter_full_candidates(&snap.candidates, snap.active_key_count)
+        .first()
+        .is_some_and(|c| strip_spaces(&c.text) == active_target_cmp);
+    AmendTurnOutcome { snap, actions_spent, resolved, aux1_pins, aux2_pins, locked_pins }
+}
+
+/// Wave-2 §5.4 closed-loop invariant suite executed on an isolated temporary SQLite store.
+fn run_amend_invariants_suite(
+    engine: &mut Engine,
+    base_cfg: &DecodeConfig,
+    scheme: InputScheme,
+) -> AmendBenchSummary {
+    let inv_dir = TempUserDir::new("amend_invariants").expect("create amend_invariants temp dir");
+    let _ = engine.reopen_user_store(Some(&inv_dir.0));
+    let mut cfg = base_cfg.clone();
+    cfg.enable_user_learning = true;
+    cfg.enable_smart_amend = true;
+    cfg.enable_fast_phrases = false;
+    cfg.input_scheme = scheme;
+
+    let type_keys = |sess: &mut Session, eng: &Engine, s: &str| {
+        let mut last = sess.snapshot(eng);
+        for ch in s.chars() {
+            last = sess.handle_key(eng, KeyAction::Char { ch });
+        }
+        last
+    };
+
+    // 1. Zero false write on Tab -> aux -> Esc and Tab -> aux -> Enter.
+    let zero_false_write_ok = {
+        let s0 = engine.user_store_summary();
+        let (keys, aux) = match scheme {
+            InputScheme::Tiger => ("kafa", 's'),
+            InputScheme::MohuZrm => ("uvjc", 'd'),
+        };
+        let mut sess = Session::new(cfg.clone());
+        let _ = type_keys(&mut sess, engine, keys);
+        let _ = sess.handle_key(engine, KeyAction::Tab);
+        let _ = sess.handle_key(engine, KeyAction::Char { ch: aux });
+        let _ = sess.handle_key(engine, KeyAction::Escape);
+        let _ = type_keys(&mut sess, engine, keys);
+        let _ = sess.handle_key(engine, KeyAction::Tab);
+        let _ = sess.handle_key(engine, KeyAction::Char { ch: aux });
+        let _ = sess.handle_key(engine, KeyAction::Enter);
+        let s1 = engine.user_store_summary();
+        s0.commit_tick == s1.commit_tick
+            && s0.habit_count == s1.habit_count
+            && s0.bigram_count == s1.bigram_count
+            && s0.personal_entity_count == s1.personal_entity_count
+    };
+
+    // 2. Single-tick invariant on multi-patch sentence commit (+1 tick exactly).
+    let single_tick_invariant_ok = {
+        let tick0 = engine.user_store_summary().commit_tick;
+        let keys = match scheme { InputScheme::Tiger => "kafa", InputScheme::MohuZrm => "uvjc" };
+        let mut sess = Session::new(cfg.clone());
+        let _ = type_keys(&mut sess, engine, keys);
+        let _ = sess.handle_key(engine, KeyAction::Left);
+        let _ = sess.handle_key(engine, KeyAction::SelectCandidate { index: 1 });
+        let _ = sess.handle_key(engine, KeyAction::Left);
+        let _ = sess.handle_key(engine, KeyAction::Left);
+        let _ = sess.handle_key(engine, KeyAction::SelectCandidate { index: 1 });
+        let _ = sess.handle_key(engine, KeyAction::Space);
+        let tick1 = engine.user_store_summary().commit_tick;
+        tick1 == tick0 + 1
+    };
+
+    // 3. Commit-undo parity & genuine 3-way PendingRetype + Smart-Amend dedup on fresh stores:
+    //    (a) multi-char entity amend commit -> Backspace × N restores ALL learning tables
+    //        (habits, bigrams, personal_entities, negative_feedback, draft_phrases) identically;
+    //    (b) commit a DIFFERENT baseline surface (`base_text != target`) -> Backspace × N (arms
+    //        genuine `PendingRetype`) -> immediate retype + smart amend to `target` -> Space must
+    //        produce exact single-write per-record parity (counts + weights + single tick) vs a
+    //        clean single-amend control store (R2-P1-4).
+    let commit_undo_parity_ok = {
+        let undo_dir = TempUserDir::new("amend_undo_parity").expect("create amend_undo_parity temp dir");
+        let _ = engine.reopen_user_store(Some(&undo_dir.0));
+        let s0 = engine.user_store_summary();
+        let sync0 = engine.user_store().export_sync_snapshot();
+        let draft0 = engine.user_store().has_any_draft_phrases();
+        let target = "林砚秋";
+        let keys_opt = encode_sentence(engine, target, CodeMode::TwoCode, scheme);
+        if let Some(keys) = keys_opt {
+            let mut sess = Session::new(cfg.clone());
+            let snap0 = type_keys(&mut sess, engine, &keys);
+            let res = attempt_smart_amend_in_preedit(&mut sess, engine, snap0, target, scheme);
+            let committed_snap = sess.handle_key(engine, KeyAction::Space);
+            let n_chars = committed_snap.committed.as_deref().map_or(0, |s| s.chars().count());
+            for _ in 0..n_chars {
+                let _ = sess.handle_key(engine, KeyAction::Backspace);
+            }
+            let s1 = engine.user_store_summary();
+            let sync1 = engine.user_store().export_sync_snapshot();
+            let draft1 = engine.user_store().has_any_draft_phrases();
+            let rollback_ok = res.resolved
+                && n_chars == target.chars().count()
+                && s0.habit_count == s1.habit_count
+                && s0.bigram_count == s1.bigram_count
+                && s0.personal_entity_count == s1.personal_entity_count
+                && sync0.habits.len() == sync1.habits.len()
+                && sync0.bigrams.len() == sync1.bigrams.len()
+                && sync0.personal_entities.len() == sync1.personal_entities.len()
+                && sync0.negative_feedback.len() == sync1.negative_feedback.len()
+                && draft0 == draft1;
+
+            // (b1) Control store: single smart-amend commit without prior PendingRetype.
+            let ctrl_dir = TempUserDir::new("amend_dedup_ctrl").expect("create amend_dedup_ctrl temp dir");
+            let _ = engine.reopen_user_store(Some(&ctrl_dir.0));
+            let mut sess_ctrl = Session::new(cfg.clone());
+            let snap_ctrl = type_keys(&mut sess_ctrl, engine, &keys);
+            let base_surface = snap_ctrl
+                .candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            let res_ctrl = attempt_smart_amend_in_preedit(&mut sess_ctrl, engine, snap_ctrl, target, scheme);
+            let comm_ctrl = sess_ctrl.handle_key(engine, KeyAction::Space);
+            let sync_ctrl = engine.user_store().export_sync_snapshot();
+            let draft_ctrl = engine.user_store().has_any_draft_phrases();
+
+            // (b2) Retype+Amend store: commit DIFFERENT baseline surface -> Backspace × N (arms
+            //      PendingRetype with `tail_text == base_surface != target`) -> retype + smart amend.
+            let rt_dir = TempUserDir::new("amend_dedup_retype").expect("create amend_dedup_retype temp dir");
+            let _ = engine.reopen_user_store(Some(&rt_dir.0));
+            let mut sess_rt = Session::new(cfg.clone());
+            let _ = type_keys(&mut sess_rt, engine, &keys);
+            let base_comm = sess_rt.handle_key(engine, KeyAction::Space);
+            let base_committed = base_comm.committed.clone().unwrap_or_default();
+            for _ in 0..base_committed.chars().count() {
+                let _ = sess_rt.handle_key(engine, KeyAction::Backspace);
+            }
+            let tick_before_retype = engine.user_store_summary().commit_tick;
+            let snap_rt = type_keys(&mut sess_rt, engine, &keys);
+            let res_rt = attempt_smart_amend_in_preedit(&mut sess_rt, engine, snap_rt, target, scheme);
+            let comm_rt = sess_rt.handle_key(engine, KeyAction::Space);
+            let tick_after_retype = engine.user_store_summary().commit_tick;
+            let sync_rt = engine.user_store().export_sync_snapshot();
+            let draft_rt = engine.user_store().has_any_draft_phrases();
+
+            let mut ctrl_h: Vec<_> = sync_ctrl
+                .habits
+                .iter()
+                .map(|h| (&h.raw_code, &h.context_prev, &h.surface, h.pos_hits, h.locked_hits, h.neg_hits, h.effective_weight.map(f64::to_bits)))
+                .collect();
+            let mut rt_h: Vec<_> = sync_rt
+                .habits
+                .iter()
+                .map(|h| (&h.raw_code, &h.context_prev, &h.surface, h.pos_hits, h.locked_hits, h.neg_hits, h.effective_weight.map(f64::to_bits)))
+                .collect();
+            ctrl_h.sort();
+            rt_h.sort();
+            let mut ctrl_b: Vec<_> = sync_ctrl
+                .bigrams
+                .iter()
+                .map(|b| (b.scheme as u8, &b.left_char, &b.right_char, b.hits, b.effective_weight.map(f64::to_bits)))
+                .collect();
+            let mut rt_b: Vec<_> = sync_rt
+                .bigrams
+                .iter()
+                .map(|b| (b.scheme as u8, &b.left_char, &b.right_char, b.hits, b.effective_weight.map(f64::to_bits)))
+                .collect();
+            ctrl_b.sort();
+            rt_b.sort();
+            let mut ctrl_e: Vec<_> = sync_ctrl
+                .personal_entities
+                .iter()
+                .map(|e| (&e.raw_code, &e.surface, e.confirmations, e.effective_weight.to_bits()))
+                .collect();
+            let mut rt_e: Vec<_> = sync_rt
+                .personal_entities
+                .iter()
+                .map(|e| (&e.raw_code, &e.surface, e.confirmations, e.effective_weight.to_bits()))
+                .collect();
+            ctrl_e.sort();
+            rt_e.sort();
+            let mut ctrl_nf: Vec<_> = sync_ctrl
+                .negative_feedback
+                .iter()
+                .map(|n| (&n.raw_code, &n.rejected_surface, &n.preferred_surface, n.count, n.effective_weight.map(f64::to_bits)))
+                .collect();
+            let mut rt_nf: Vec<_> = sync_rt
+                .negative_feedback
+                .iter()
+                .map(|n| (&n.raw_code, &n.rejected_surface, &n.preferred_surface, n.count, n.effective_weight.map(f64::to_bits)))
+                .collect();
+            ctrl_nf.sort();
+            rt_nf.sort();
+
+            rollback_ok
+                && res_ctrl.resolved
+                && comm_ctrl.committed.as_deref() == Some(target)
+                && !base_surface.is_empty()
+                && base_committed == base_surface
+                && base_committed != target
+                && res_rt.resolved
+                && comm_rt.committed.as_deref() == Some(target)
+                && tick_after_retype == tick_before_retype + 1
+                && draft_ctrl == draft_rt
+                && ctrl_h == rt_h
+                && ctrl_b == rt_b
+                && ctrl_e == rt_e
+                && ctrl_nf == rt_nf
+        } else {
+            false
+        }
+    };
+
+    // 4. Tiger `jx: 你 > 您` guard: explicit Tab+y commits `您`, bare `jx` stays `你` with 0 habit hijack.
+    let jx_ni_guard_ok = if engine.has_scheme(InputScheme::Tiger) {
+        let jx_dir = TempUserDir::new("amend_jx_guard").expect("create amend_jx_guard temp dir");
+        let _ = engine.reopen_user_store(Some(&jx_dir.0));
+        let mut tcfg = cfg.clone();
+        tcfg.input_scheme = InputScheme::Tiger;
+        let mut sess = Session::new(tcfg);
+        let _ = type_keys(&mut sess, engine, "jx");
+        let _ = sess.handle_key(engine, KeyAction::Tab);
+        let _ = sess.handle_key(engine, KeyAction::Char { ch: 'y' });
+        let c_snap = sess.handle_key(engine, KeyAction::Space);
+        let committed_nin = c_snap.committed.as_deref() == Some("您");
+        let _ = sess.reset(true, engine);
+        let after = type_keys(&mut sess, engine, "jx");
+        let still_ni = after.candidates.first().is_some_and(|c| c.text == "你");
+        committed_nin && still_ni
+    } else {
+        true
+    };
+
+    // 5. Amend retention: repeated smart-amend commits of personal entity `"林砚秋"` lift bare 2-code Top-1.
+    let amend_retention_ok = {
+        let ret_dir = TempUserDir::new("amend_retention").expect("create amend_retention temp dir");
+        let _ = engine.reopen_user_store(Some(&ret_dir.0));
+        let target = "林砚秋";
+        if let Some(keys) = encode_sentence(engine, target, CodeMode::TwoCode, scheme) {
+            let mut sess = Session::new(cfg.clone());
+            let base_top1 = type_keys(&mut sess, engine, &keys)
+                .candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            let _ = sess.reset(true, engine);
+            let mut all_resolved = true;
+            for _ in 0..3 {
+                let snap0 = type_keys(&mut sess, engine, &keys);
+                let res = attempt_smart_amend_in_preedit(&mut sess, engine, snap0, target, scheme);
+                all_resolved &= res.resolved;
+                let _ = sess.handle_key(engine, KeyAction::Space);
+                let _ = sess.reset(true, engine);
+            }
+            let after_snap = type_keys(&mut sess, engine, &keys);
+            let s_after = engine.user_store_summary();
+            all_resolved
+                && base_top1 != target
+                && after_snap.candidates.first().is_some_and(|c| c.text == target)
+                && (s_after.personal_entity_count > 0 || s_after.habit_count > 0)
+        } else {
+            false
+        }
+    };
+
+    AmendBenchSummary {
+        amend_turns_attempted: 0,
+        amend_turns_resolved: 0,
+        amend_aux1_pins: 0,
+        amend_aux2_pins: 0,
+        amend_locked_pins: 0,
+        zero_false_write_ok,
+        single_tick_invariant_ok,
+        commit_undo_parity_ok,
+        jx_ni_guard_ok,
+        amend_retention_ok,
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct LearningBenchReport {
     timestamp_unix: u64,
@@ -1703,6 +2235,8 @@ struct LearningBenchReport {
     holdout_paired: Vec<HoldoutPairedSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     learning_waterfall: Option<Vec<LearningWaterfallEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amend_summary: Option<AmendBenchSummary>,
 }
 
 struct StreamPassResult {
@@ -1734,6 +2268,11 @@ struct StreamPassResult {
     noise_keep_realized: usize,
     noise_undo_requested: usize,
     noise_undo_realized: usize,
+    amend_turns_attempted: usize,
+    amend_turns_resolved: usize,
+    amend_aux1_pins: usize,
+    amend_aux2_pins: usize,
+    amend_locked_pins: usize,
 }
 
 /// Unified prequential action simulator shared identically between NOLEARN and LEARN passes:
@@ -1783,6 +2322,11 @@ fn simulate_stream_pass(
     let mut noise_keep_realized = 0usize;
     let mut noise_undo_requested = 0usize;
     let mut noise_undo_realized = 0usize;
+    let mut amend_turns_attempted = 0usize;
+    let mut amend_turns_resolved = 0usize;
+    let mut amend_aux1_pins = 0usize;
+    let mut amend_aux2_pins = 0usize;
+    let mut amend_locked_pins = 0usize;
     let mut entity_occ: HashMap<String, usize> = HashMap::new();
 
     for (ti, turn) in turns.iter().enumerate() {
@@ -1941,7 +2485,21 @@ fn simulate_stream_pass(
                     PageSearchOutcome::NotFound { pages_flipped } => {
                         turn_overhead += pages_flipped;
                         total_actions += pages_flipped;
-                        if persona == Persona::Aux {
+                        if persona == Persona::Amend {
+                            let amend_res = attempt_smart_amend_in_preedit(
+                                &mut session,
+                                engine,
+                                snap.clone(),
+                                &active_target_cmp,
+                                scheme,
+                            );
+                            turn_overhead += amend_res.actions_spent;
+                            total_actions += amend_res.actions_spent + 1;
+                            if !amend_res.resolved {
+                                failed_corrections += 1;
+                                turn_failed = true;
+                            }
+                        } else if persona == Persona::Aux {
                             let bs = top1_cmp.chars().count();
                             turn_overhead += 1 + bs;
                             total_actions += 1 + bs;
@@ -2118,6 +2676,47 @@ fn simulate_stream_pass(
                     commit_verify_errs += 1;
                 }
                 total_actions += 1;
+            } else if persona == Persona::Amend {
+                turn_intervened = true;
+                amend_turns_attempted += 1;
+                let amend_res = attempt_smart_amend_in_preedit(
+                    &mut session,
+                    engine,
+                    snap,
+                    &active_target_cmp,
+                    scheme,
+                );
+                turn_overhead += amend_res.actions_spent;
+                total_actions += amend_res.actions_spent;
+                amend_aux1_pins += amend_res.aux1_pins;
+                amend_aux2_pins += amend_res.aux2_pins;
+                amend_locked_pins += amend_res.locked_pins;
+                if amend_res.resolved {
+                    amend_turns_resolved += 1;
+                    let cs = session.handle_key(engine, KeyAction::Space);
+                    if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
+                        commit_verify_errs += 1;
+                    }
+                    total_actions += 1;
+                } else {
+                    match search_target_across_pages(&mut session, engine, amend_res.snap, &active_target_cmp, MAX_SEARCH_PAGES) {
+                        PageSearchOutcome::Found { pages_flipped, display_index } => {
+                            let cs = session.handle_key(engine, KeyAction::SelectCandidate { index: display_index });
+                            if !verify_committed_history_matches(&cs, hist_before_len, &target_cmp) {
+                                commit_verify_errs += 1;
+                            }
+                            turn_overhead += pages_flipped + 1;
+                            total_actions += pages_flipped + 1;
+                        }
+                        PageSearchOutcome::NotFound { pages_flipped } => {
+                            session.handle_key(engine, KeyAction::Space);
+                            turn_overhead += pages_flipped;
+                            total_actions += pages_flipped + 1;
+                            failed_corrections += 1;
+                            turn_failed = true;
+                        }
+                    }
+                }
             } else {
                 turn_intervened = true;
                 match search_target_across_pages(&mut session, engine, snap, &active_target_cmp, MAX_SEARCH_PAGES) {
@@ -2266,6 +2865,11 @@ fn simulate_stream_pass(
         noise_keep_realized,
         noise_undo_requested,
         noise_undo_realized,
+        amend_turns_attempted,
+        amend_turns_resolved,
+        amend_aux1_pins,
+        amend_aux2_pins,
+        amend_locked_pins,
     }
 }
 
@@ -2440,6 +3044,22 @@ fn print_human(r: &LearningBenchReport) {
         println!(
             "Stage2 Parity: checked={} | over_1e-9={} | max_abs_diff={:.3e}",
             np.stage2_prefixes_checked, np.stage2_prefixes_over_1e9, np.stage2_max_abs_diff
+        );
+    }
+
+    if let Some(ref am) = r.amend_summary {
+        println!(
+            "Amend Persona: attempted={} resolved={} (aux1={}, aux2={}, locked={}) | invariants: zero_false_write={}, single_tick={}, undo_parity={}, jx_guard={}, retention={}",
+            am.amend_turns_attempted,
+            am.amend_turns_resolved,
+            am.amend_aux1_pins,
+            am.amend_aux2_pins,
+            am.amend_locked_pins,
+            am.zero_false_write_ok,
+            am.single_tick_invariant_ok,
+            am.commit_undo_parity_ok,
+            am.jx_ni_guard_ok,
+            am.amend_retention_ok,
         );
     }
 
@@ -2910,6 +3530,18 @@ fn run() -> Result<ExitCode, String> {
         loaded_manifest.as_ref().map(|(_, m)| m),
         &holdout_paired,
     );
+    let amend_summary = if args.persona == Persona::Amend {
+        let mut s = run_amend_invariants_suite(&mut engine, &cfg, args.scheme);
+        s.amend_turns_attempted = learn_pass.amend_turns_attempted;
+        s.amend_turns_resolved = learn_pass.amend_turns_resolved;
+        s.amend_aux1_pins = learn_pass.amend_aux1_pins;
+        s.amend_aux2_pins = learn_pass.amend_aux2_pins;
+        s.amend_locked_pins = learn_pass.amend_locked_pins;
+        Some(s)
+    } else {
+        None
+    };
+
     let report = LearningBenchReport {
         timestamp_unix,
         tag: args.tag.clone(),
@@ -3004,6 +3636,7 @@ fn run() -> Result<ExitCode, String> {
                 })
                 .collect()
         }),
+        amend_summary,
     };
 
     if let Some(ref rec_path) = args.record_path {
@@ -3049,6 +3682,18 @@ fn run() -> Result<ExitCode, String> {
             "Simulated commit verification failed: {} mismatches",
             report.commit_verify_errs
         ));
+    }
+    if let Some(ref am) = report.amend_summary {
+        if !am.all_invariants_ok() {
+            gate_failures.push(format!(
+                "Amend invariants failed: zero_false_write={}, single_tick={}, undo_parity={}, jx_guard={}, retention={}",
+                am.zero_false_write_ok,
+                am.single_tick_invariant_ok,
+                am.commit_undo_parity_ok,
+                am.jx_ni_guard_ok,
+                am.amend_retention_ok,
+            ));
+        }
     }
     if report.stream_evaluated == 0 {
         gate_failures.push("Stream yielded 0 encodable turns".to_string());
@@ -3371,9 +4016,9 @@ mod tests {
         assert_eq!(cov.aux_prefixes_checked, 1);
         assert_eq!(cov.total_errs(), 1);
 
-        // Reserved Wave 2 `amend` persona returns an explicit diagnostic error.
-        let err = Args::parse_from(["--persona", "amend"].into_iter().map(str::to_string)).unwrap_err();
-        assert!(err.contains("Wave 2"), "got {err}");
+        // Wave 2 `amend` persona parses cleanly.
+        let amend_args = Args::parse_from(["--persona", "amend"].into_iter().map(str::to_string)).unwrap();
+        assert_eq!(amend_args.persona, Persona::Amend);
 
         // Exact McNemar & Clopper-Pearson sanity checks (including N2 empty-set None).
         assert!((exact_mcnemar_two_sided_p(0, 0) - 1.0).abs() < 1e-12);

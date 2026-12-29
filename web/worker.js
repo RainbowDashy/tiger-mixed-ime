@@ -131,10 +131,10 @@ function cancelScheduledRefine() {
   }
 }
 
-function scheduleBackgroundRefine(targetRevision) {
+function scheduleBackgroundRefine(targetRevision, delayMs = 180) {
   cancelScheduledRefine();
   const token = refineSeq;
-  // Debounce 180 ms so rapid typing bursts stay at Stage-1 latency; commit actions run Stage-2 synchronously inside /api/key_fast.
+  // Debounce 180 ms during normal rapid typing bursts; drop to <= 30 ms for smart-amend aux1/aux2 reranks.
   pendingRefineTimer = setTimeout(() => {
     pendingRefineTimer = null;
     if (token !== refineSeq || !sandbox) return;
@@ -148,7 +148,7 @@ function scheduleBackgroundRefine(targetRevision) {
     } catch (err) {
       console.warn("Failed to parse Stage-2 refined snapshot:", err);
     }
-  }, 180);
+  }, delayMs);
 }
 
 async function mountModelTier(tier, spec, fallbackLabel, fallbackFile, mountFn, cache) {
@@ -282,6 +282,12 @@ self.onmessage = async (event) => {
     }
     return;
   }
+  if (msg.type === "ack_refined") {
+    if (sandbox && Number.isFinite(Number(msg.revision))) {
+      sandbox.ack_refined(Number(msg.revision));
+    }
+    return;
+  }
   if (msg.type !== "api") return;
 
   const { id, method, path, body } = msg;
@@ -307,7 +313,13 @@ self.onmessage = async (event) => {
 
     self.postMessage({ id, ok: true, data });
     if (cleanPath === "/api/key_fast" && data && data.neural_pending) {
-      scheduleBackgroundRefine(data.revision);
+      const amendPhase = data.amend_ui && data.amend_ui.phase;
+      const isAmendAuxRefine =
+        amendPhase === "capsule_aux1" ||
+        (amendPhase === "normal" &&
+          typeof data.last_event_note === "string" &&
+          data.last_event_note.includes("aux2"));
+      scheduleBackgroundRefine(data.revision, isAmendAuxRefine ? 25 : 180);
     }
   } catch (err) {
     self.postMessage({ id, ok: false, error: errText(err) });

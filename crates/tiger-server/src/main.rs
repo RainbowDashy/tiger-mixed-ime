@@ -178,22 +178,44 @@ fn route_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
                 if batch.reset_first {
                     let _ = state.host.reset_session(sid, false);
                 }
-                let actions: Vec<KeyAction> =
-                    batch.sequence.chars().filter_map(map_sequence_char).collect();
+                let actions: Vec<KeyAction> = match batch.actions {
+                    Some(acts) if !acts.is_empty() => acts,
+                    _ => batch.sequence.chars().filter_map(map_sequence_char).collect(),
+                };
                 let mut steps = Vec::with_capacity(actions.len() + usize::from(batch.commit_at_end));
                 let last_idx = actions.len().saturating_sub(1);
+                let mut in_amend_mode = !batch.reset_first
+                    && state.host.snapshot(sid).is_some_and(|s| {
+                        s.amend_ui
+                            .as_ref()
+                            .is_some_and(|u| u.phase != tiger_types::AmendPhase::Normal)
+                    });
                 for (idx, action) in actions.into_iter().enumerate() {
-                    let is_commit_key = matches!(
-                        action,
-                        KeyAction::Space | KeyAction::Enter | KeyAction::SelectCandidate { .. }
-                    );
-                    let use_fast = (batch.commit_at_end || idx < last_idx) && !is_commit_key;
+                    let is_deterministic_key = in_amend_mode
+                        || matches!(
+                            action,
+                            KeyAction::Space
+                                | KeyAction::Enter
+                                | KeyAction::SelectCandidate { .. }
+                                | KeyAction::Tab
+                                | KeyAction::Left
+                                | KeyAction::Right
+                                | KeyAction::Escape
+                                | KeyAction::Backspace
+                                | KeyAction::PageNext
+                                | KeyAction::PagePrev
+                        );
+                    let use_fast = (batch.commit_at_end || idx < last_idx) && !is_deterministic_key;
                     let snap_opt = if use_fast {
                         state.host.process_key_fast(sid, action, false)
                     } else {
                         state.host.process_key(sid, action, false)
                     };
                     if let Some(s) = snap_opt {
+                        in_amend_mode = s
+                            .amend_ui
+                            .as_ref()
+                            .is_some_and(|u| u.phase != tiger_types::AmendPhase::Normal);
                         steps.push(s);
                     }
                 }
@@ -644,5 +666,53 @@ mod tests {
         let bad_lookup_resp = route_request(&to_state, &req("POST", "/api/lookup", r#"{"text":"我","input_scheme":"mohu_zrm"}"#.as_bytes()));
         assert_eq!(bad_lookup_resp.status, 400);
         let _ = fs::remove_dir_all(&sb_root);
+    }
+
+    #[test]
+    fn routes_batch_actions_and_smart_amend_determinism() {
+        assert!(matches!(map_sequence_char('\t'), Some(KeyAction::Tab)));
+        let engine = Engine::from_parts(
+            concat!(
+                "...\n",
+                "开\t500000\tka\n开\t500000\tkafq\n",
+                "发\t450000\tfa\n发\t450000\tfabg\n",
+                "设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n",
+            ),
+            "go\tgo\t-5.8\t1\n",
+            "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\n",
+        )
+        .unwrap();
+        let host = Arc::new(AsyncEngineHost::new(Arc::new(engine)));
+        let sid = host.create_session(DecodeConfig {
+            enable_fast_phrases: false,
+            enable_user_learning: false,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        });
+        let state = make_state(host, sid, locate_data_dir(None));
+
+        let payload = json!({
+            "sequence": "",
+            "actions": [
+                { "type": "char", "ch": "k" },
+                { "type": "char", "ch": "a" },
+                { "type": "char", "ch": "f" },
+                { "type": "char", "ch": "a" },
+                { "type": "tab" },
+                { "type": "char", "ch": "s" },
+                { "type": "char", "ch": "w" }
+            ],
+            "reset_first": true,
+            "commit_at_end": true
+        });
+        let resp = route_request(&state, &req("POST", "/api/batch_keys", &serde_json::to_vec(&payload).unwrap()));
+        assert_eq!(resp.status, 200);
+        let body: BatchKeysResponse = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body.steps.len(), 8);
+        assert_eq!(body.steps[4].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::SlotEmpty);
+        assert_eq!(body.steps[5].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::CapsuleAux1);
+        assert_eq!(body.steps[6].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
+        assert_eq!(body.steps[6].candidates[0].text, "开设");
+        assert_eq!(body.final_snapshot.committed.as_deref(), Some("开设"));
     }
 }
