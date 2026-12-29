@@ -108,8 +108,9 @@ class LayoutParserTest {
             assertEquals("$file row $i accent", builtin[i].map { it.isAccent }, bundled[i].map { it.isAccent })
             // 键底色（功能键灰、字母与空格白）也要一致：此前文件里的空格被解析成灰键，内置是白键
             assertEquals("$file row $i special", builtin[i].map { it.isSpecial }, bundled[i].map { it.isSpecial })
-            // 键位 id 也要一致：覆盖按 id 定位，随包与内置两套 id 不同会让覆盖在回退时悄悄失效
+            // 键位 id 也要一致
             assertEquals("$file row $i id", builtin[i].map { it.id }, bundled[i].map { it.id })
+            assertEquals("$file row $i upFunc", builtin[i].map { it.upFunc }, bundled[i].map { it.upFunc })
         }
     }
 
@@ -123,26 +124,7 @@ class LayoutParserTest {
     fun bundledNumberMatchesBuiltin() = assertBundledMatchesBuiltin("number.toml", KeyboardLayouts.number)
 
     @Test
-    fun bundledT9MatchesBuiltin() = assertBundledMatchesBuiltin("t9.toml", KeyboardLayouts.t9)
-
-    /** 九宫格编码键：`keypad` 是上报的键字符，分词键是 `'`，上滑是真数字 */
-    @Test
-    fun t9KeypadKeysCarryKeyAndDigit() {
-        val keys = KeyboardLayouts.t9.flatten()
-        val sep = keys.first { (it.action as? KeyAction.Keypad)?.key == '\'' }
-        assertEquals('1', sep.swipeUp)
-        assertEquals("kp_separator", sep.id)
-        val two = keys.first { (it.action as? KeyAction.Keypad)?.key == '2' }
-        assertEquals("ABC", two.label)
-        assertEquals('2', two.swipeUp)
-        // 长按气泡：大写、数字（初始选中）、小写
-        assertEquals("ABC2abc", two.popupChars(english = false))
-        assertEquals(3, two.popupInitialIndex(english = false))
-        assertTrue(keys.any { it.action == KeyAction.ClearInput })
-        // 右下角是换行，右列第三格是 0
-        assertEquals(KeyAction.Enter, KeyboardLayouts.t9.last().last().action)
-        assertEquals(KeyAction.Commit("0"), KeyboardLayouts.t9[2].last().action)
-    }
+    fun bundledHexMatchesBuiltin() = assertBundledMatchesBuiltin("hex.toml", KeyboardLayouts.hex)
 
     @Test
     fun commitKeyBypassesEngineAndCanSwitchInEnglish() {
@@ -209,7 +191,7 @@ class LayoutParserTest {
 
     @Test
     fun idsAreUniqueNonBlankInEveryBundledLayout() {
-        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml")) {
+        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml", "hex.toml")) {
             val all = ids(f)
             assertTrue("$f 有空 id", all.none { it.isBlank() })
             assertEquals("$f id 重复", all.size, all.toSet().size)
@@ -236,7 +218,7 @@ class LayoutParserTest {
     @Test
     fun symbolsAndNumberIdsAreStable() {
         val sym = ids("symbols.toml").toSet()
-        for (id in listOf("1", "0", "number_pad", "backspace", "symbol_page", "switch_symbols", "emoji", "space", "enter", "c_period", "x5c")) {
+        for (id in listOf("1", "0", "number_pad", "backspace", "symbol_page", "switch_symbols", "space", "enter", "c_period", "x5c")) {
             assertTrue("symbols 缺 $id", id in sym)
         }
         val num = ids("number.toml").toSet()

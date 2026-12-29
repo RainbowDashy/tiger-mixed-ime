@@ -100,13 +100,13 @@ class DeferredSession(
     }
 
     private fun mayBuildDict(cmd: EngineCmd): Boolean = when (cmd) {
-        is EngineCmd.SelectSchema, EngineCmd.English, EngineCmd.ReloadConfig,
-        is EngineCmd.SetShuangpinLayout -> true
+        is EngineCmd.SelectSchema, EngineCmd.English, EngineCmd.ReloadConfig -> true
         EngineCmd.TogglePunct, EngineCmd.ToggleWidth, EngineCmd.ToggleS2t -> false
     }
 
     /** 启动后台构造（失败时重置标志，允许后续重试） */
     fun start() {
+        if (!RustCoreLoader.available) return
         if (delegate != null || !started.compareAndSet(false, true)) return
         Thread({
             val t0 = System.currentTimeMillis()
@@ -135,8 +135,6 @@ class DeferredSession(
                 session.setLearningSuspended(learningSuspended)
                 session.setAutoSpace(autoSpace)
                 session.setTouchQuickTrigger(touchQuickTrigger)
-                session.setTouchKeyBindings(touchKeyBindings)
-                session.setKeypad(keypad)
                 session.candidateComments = candidateComments
                 delegate = session
                 Log.i(TAG, "核心就绪，耗时 ${cost}ms")
@@ -162,8 +160,6 @@ class DeferredSession(
     }
 
     override fun setPrecedingText(text: String) = call("setPrecedingText") { it.setPrecedingText(text) }
-
-    override fun assocHold(hold: Boolean) = call("assocHold") { it.assocHold(hold) }
 
     /** 未就绪 / 切方案中 → 交还宿主（字母直接上屏），绝不吞键、绝不等锁 */
     override fun keyPressed(action: KeyAction, shifted: Boolean, source: KeySource): Boolean {
@@ -216,12 +212,6 @@ class DeferredSession(
         (if (busy) null else delegate?.candidateWindow(offset, limit))
             ?: CandidatePage(emptyList(), offset, 0, 0)
 
-    override fun leadingReadings(): List<LeadingReading> =
-        if (busy) emptyList() else delegate?.leadingReadings().orEmpty()
-
-    override fun setLeadingReading(reading: LeadingReading): Boolean =
-        if (busy) false else delegate?.setLeadingReading(reading) ?: false
-
     override fun candidateMenu(index: Int): List<CandidateMenuEntry> =
         if (busy) emptyList() else delegate?.candidateMenu(index).orEmpty()
 
@@ -264,9 +254,6 @@ class DeferredSession(
 
     override fun separatorKey(): Char? = if (busy) null else delegate?.separatorKey()
 
-    override fun shuangpinLayouts(): List<LayoutEntry> =
-        if (busy) emptyList() else delegate?.shuangpinLayouts().orEmpty()
-
     override fun runCommand(cmd: EngineCmd) {
         if (mayBuildDict(cmd)) enqueue(cmd.toString()) { it.runCommand(cmd) } else call(cmd.toString()) { it.runCommand(cmd) }
     }
@@ -287,28 +274,4 @@ class DeferredSession(
         touchQuickTrigger = on
         call("setTouchQuickTrigger") { it.setTouchQuickTrigger(on) }
     }
-
-    @Volatile
-    private var touchKeyBindings = ""
-
-    override fun setTouchKeyBindings(spec: String) {
-        touchKeyBindings = spec
-        call("setTouchKeyBindings") { it.setTouchKeyBindings(spec) }
-    }
-
-    @Volatile
-    private var keypad = false
-
-    override fun setKeypad(on: Boolean) {
-        keypad = on
-        call("setKeypad") { it.setKeypad(on) }
-    }
-
-    override fun keypadActive(): Boolean = if (busy) false else delegate?.keypadActive() ?: false
-
-    override fun keypadSupported(schemaId: String): Boolean =
-        if (busy) false else delegate?.keypadSupported(schemaId) ?: false
-
-    override fun schemeEngineType(schemaId: String): String? =
-        if (busy) null else delegate?.schemeEngineType(schemaId)
 }

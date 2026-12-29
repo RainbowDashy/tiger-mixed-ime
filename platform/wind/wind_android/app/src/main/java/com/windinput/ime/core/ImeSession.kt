@@ -186,22 +186,7 @@ data class TextSegment(val text: String, val role: String?) {
 }
 
 /**
- * 双拼布局条目（设置页「双拼布局」数据源）。
- *
- * 清单由核心扫描 `schemas/shuangpin` 下的 `.toml` 得出而不是 K 侧写死：用户可以往那个目录
- * 丢自己的布局文件，硬编码清单看不见它。
- */
-data class LayoutEntry(
-    val id: String,
-    val name: String,
-    val active: Boolean,
-)
-
-/**
  * 引擎命令：快捷面板上的开关落到引擎的唯一通路。
- *
- * 只列**移动端真正会用**的项——桌面菜单里的截图/打开目录/诊断 HUD 不在此列
- * （见主仓 wind-android `EngineCommand` 的说明）。
  */
 sealed interface EngineCmd {
     /** 切英文模式 */
@@ -218,9 +203,6 @@ sealed interface EngineCmd {
 
     /** 重载用户配置（设置页改完即时生效） */
     data object ReloadConfig : EngineCmd
-
-    /** 设置双拼布局（[id] 取自 [LayoutEntry.id]） */
-    data class SetShuangpinLayout(val id: String) : EngineCmd
 }
 
 /** 按键来源：触摸键盘的数字就是数字，物理键盘的数字照电脑习惯选候选 */
@@ -249,15 +231,7 @@ interface ImeSession {
     fun setLearningSuspended(on: Boolean) = Unit
 
     /**
-     * 用户正在操作联想候选（手指按在候选条上、展开面板开着、长按菜单 / 提示卡弹着）。
-     * true 暂停联想的自动隐藏（出厂 5 秒），false 操作结束、从此刻重新计时。
-     * 不在联想态时无操作。
-     */
-    fun assocHold(hold: Boolean) = Unit
-
-    /**
-     * 报告光标前的正文（不含组合区），联想据此把逐字上屏拆开的词凑回来。
-     * 光标被挪动、正文被别人改过之后报；自己上屏的不必报，核心已跟上。读不到报空串。
+     * 报告光标前的正文（不含组合区），用于滚动 Cache-LM 与标点配对上下文。
      */
     fun setPrecedingText(text: String) = Unit
 
@@ -300,15 +274,6 @@ interface ImeSession {
 
     /** 补码胶囊「×」按钮：放弃未钉死的补码辅码退回 `Normal`，保留预编辑与更早补丁 */
     fun cancelAmend(): Boolean = false
-
-    /**
-     * 首单元的几种读法（展开页左栏画它）：同一串字母的不同切分（`xian` → `xi'an`）、模糊音兄弟、
-     * 只取声母。**不改编码**，只影响候选。没得选 / 非全拼 / 无编码时为空。
-     */
-    fun leadingReadings(): List<LeadingReading> = emptyList()
-
-    /** 选定首单元的一种读法，候选按它重算（选回默认读法 = 清除）。@return 是否生效 */
-    fun setLeadingReading(reading: LeadingReading): Boolean = false
 
     /**
      * 拉取候选全量的一个窗口。
@@ -393,9 +358,6 @@ interface ImeSession {
      */
     fun separatorKey(): Char? = null
 
-    /** 可选双拼布局（设置页「双拼布局」） */
-    fun shuangpinLayouts(): List<LayoutEntry> = emptyList()
-
     /** 下达引擎命令；结果经 [UiEvent.Status] 异步回报 */
     fun runCommand(cmd: EngineCmd) = Unit
 
@@ -404,41 +366,7 @@ interface ImeSession {
 
     /** 触摸键盘的 `;` 是否进快捷输入（设置项 ui.android.touch_quick_input，默认关）；物理键盘不受影响 */
     fun setTouchQuickTrigger(on: Boolean) = Unit
-
-    /**
-     * 触屏字符键的「按键 → 动作」绑定（格式见主仓 wind-mobile 的 touch_bindings，空串 = 不绑）。只管触屏点按，
-     * 外接键盘与电脑端的 `keys.*` 不受影响。
-     */
-    fun setTouchKeyBindings(spec: String) = Unit
-
-    /**
-     * 九宫格拼音形态开关（字母层换成 / 换离九宫格时调）。正在组的编码由核心先清掉，
-     * 清空产生的编辑指令经 listener 推回。
-     */
-    fun setKeypad(on: Boolean) = Unit
-
-    /** 九宫格解码此刻是否生效（开了且活跃方案支持：全拼、纯字母双拼）；宿主据此决定字母层画九宫格还是 26 键 */
-    fun keypadActive(): Boolean = false
-
-    /** 指定方案能否用九宫格（全拼、纯字母双拼）；键盘列表据此给不给九宫格那一项 */
-    fun keypadSupported(schemaId: String): Boolean = false
-
-    /** 方案的界面类型（pinyin / shuangpin / codetable / mixed / english）；读不到为 null */
-    fun schemeEngineType(schemaId: String): String? = null
 }
-
-/**
- * 候选菜单的一项。[action] ∈ pin_candidate / unpin_candidate / hide_candidate / hide_candidate_here /
- * delete / copy（并兼容 move_top / pin_at:N / forget / reset），
- * 与核心约定的动作名，菜单显示用 [label]（核心给的文案，与电脑版右键菜单同一份）。
- */
-/** @param current 当前状态那项（如当前方案）：高亮显示、点了无动作 */
-/**
- * 首单元的一种读法。[label] 是左栏显示的文字（双拼下是拼音 `deng`）；[head] 是写进查询的首单元形态
- * （双拼下是击键 `dg`）；[origLen] 是它占原始编码的字节数（`fang` 读成 `fan` 时是 4，不是 3）。
- * [head] 与 [origLen] 回传给核心时原样带上。
- */
-data class LeadingReading(val label: String, val head: String, val origLen: Int, val selected: Boolean)
 
 enum class CandidateOverrideKind { PIN, HIDE }
 

@@ -6,9 +6,9 @@ import org.junit.Test
 class ToolbarItemTest {
 
     @Test
-    fun defaultPinsAreKeyboardEmojiClipboardAndTextEdit() {
+    fun defaultPinsAreKeyboardOneHandIncognitoAndSettings() {
         assertEquals(
-            listOf(ToolbarItem.KEYBOARD, ToolbarItem.EMOJI, ToolbarItem.CLIPBOARD, ToolbarItem.TEXT_EDIT),
+            listOf(ToolbarItem.KEYBOARD, ToolbarItem.ONE_HAND, ToolbarItem.INCOGNITO, ToolbarItem.SETTINGS),
             ToolbarItem.parse(ToolbarItem.DEFAULT_PINS),
         )
     }
@@ -16,8 +16,8 @@ class ToolbarItemTest {
     @Test
     fun parseSkipsUnknownAndDuplicateIds() {
         assertEquals(
-            listOf(ToolbarItem.EMOJI, ToolbarItem.CLIPBOARD),
-            ToolbarItem.parse("emoji, nope,clipboard,emoji"),
+            listOf(ToolbarItem.ONE_HAND, ToolbarItem.SETTINGS),
+            ToolbarItem.parse("one_hand, nope,settings,one_hand"),
         )
     }
 

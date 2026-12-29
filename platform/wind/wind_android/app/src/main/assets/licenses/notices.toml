@@ -4,8 +4,8 @@
 #   group    分组：核心 / 词库与数据 / 程序库
 #   name     名称
 #   usage    在本输入法里用来做什么
-#   license  许可证；有全文的写 licenses/ 下的文件名去掉 .txt（GPL-3.0 / LGPL-3.0 /
-#            Apache-2.0 / MIT / MPL-2.0 / ISC / Unicode-3.0 / CC-BY-SA-4.0 / CC-BY-4.0 /
+#   license  许可证；有全文的写 licenses/ 下的文件名去掉 .txt（GPL-3.0 /
+#            Apache-2.0 / MIT / MPL-2.0 / ISC / Unicode-3.0 /
 #            BSD-3-Clause / FUTO-Model-Weights-1.0）
 #   url      来源
 #
@@ -21,7 +21,7 @@ url = "https://github.com/RainbowDashy/tiger-mixed-ime"
 [[notice]]
 group = "核心"
 name = "WindInputAndroid"
-usage = "Android 软键盘界面、候选栏、面板、皮肤与 Miuix 设置前端壳（MPL-2.0 §3.1–§3.3 派生分发声明）"
+usage = "Android 软键盘界面、候选栏、符号面板与 Miuix 设置前端壳（MPL-2.0 §3.1–§3.3 派生分发声明）"
 license = "MPL-2.0"
 url = "https://github.com/huanfeng/WindInputAndroid"
 
@@ -55,13 +55,6 @@ url = "https://huggingface.co/spaces/futo-org/futo-swipe-client-side"
 
 [[notice]]
 group = "词库与数据"
-name = "rime-emoji"
-usage = "内置 Emoji 分类与关键词词表（assets/data/emoji/）"
-license = "LGPL-3.0"
-url = "https://github.com/rime/rime-emoji"
-
-[[notice]]
-group = "词库与数据"
 name = "Lucide 图标"
 usage = "键盘工具栏与面板里的线性图标（assets/data/icons/，SVG 原样随包，可被用户目录同名文件覆盖）"
 license = "ISC"
@@ -91,7 +84,7 @@ url = "https://github.com/miuix-kotlin-multiplatform/miuix"
 [[notice]]
 group = "程序库"
 name = "tomlj"
-usage = "读取键盘配置、布局、皮肤与设置清单"
+usage = "读取键盘配置、布局与符号页配置"
 license = "Apache-2.0"
 url = "https://github.com/tomlj/tomlj"
 

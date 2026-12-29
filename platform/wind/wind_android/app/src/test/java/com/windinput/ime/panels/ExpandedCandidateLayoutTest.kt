@@ -7,32 +7,19 @@ import org.junit.Test
 class ExpandedCandidateLayoutTest {
 
     @Test
-    fun spanAdaptsFromFourColumnsToFullRowWithoutReadings() {
+    fun spanAdaptsFromFourColumnsToFullRow() {
         val availW = 1080f
 
         // 短单字/2字词 → 4 列（span = 3）
-        assertEquals(3, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 180f, availWidthPx = availW, hasReadings = false))
+        assertEquals(3, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 180f, availWidthPx = availW))
         // 4 字词 → 3 列（span = 4）
-        assertEquals(4, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 320f, availWidthPx = availW, hasReadings = false))
+        assertEquals(4, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 320f, availWidthPx = availW))
         // 6~7 字短句 → 2 列（span = 6）
-        assertEquals(6, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 480f, availWidthPx = availW, hasReadings = false))
+        assertEquals(6, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 480f, availWidthPx = availW))
         // 长整句 → 独占整行（span = 12）
         assertEquals(
             ExpandedCandidateLayout.TOTAL_SPAN,
-            ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 720f, availWidthPx = availW, hasReadings = false),
-        )
-    }
-
-    @Test
-    fun spanCapsDensityAtThreeColumnsWhenReadingsSidebarIsVisible() {
-        val availW = 840f
-
-        // 有读法栏时最密 3 列（span = 4）
-        assertEquals(4, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 140f, availWidthPx = availW, hasReadings = true))
-        assertEquals(6, ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 360f, availWidthPx = availW, hasReadings = true))
-        assertEquals(
-            ExpandedCandidateLayout.TOTAL_SPAN,
-            ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 500f, availWidthPx = availW, hasReadings = true),
+            ExpandedCandidateLayout.spanForItem(itemTotalWidthPx = 720f, availWidthPx = availW),
         )
     }
 

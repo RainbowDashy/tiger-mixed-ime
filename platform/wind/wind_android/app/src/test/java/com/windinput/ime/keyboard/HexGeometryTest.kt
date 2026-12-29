@@ -1,6 +1,5 @@
 package com.windinput.ime.keyboard
 
-import com.windinput.ime.keyboard.keymap.KeyOutput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -39,8 +38,7 @@ class HexGeometryTest {
             assertEquals("row $r accent", builtin[r].map { it.isAccent }, bundled[r].map { it.isAccent })
             assertEquals("row $r special", builtin[r].map { it.isSpecial }, bundled[r].map { it.isSpecial })
             assertEquals("row $r id", builtin[r].map { it.id }, bundled[r].map { it.id })
-            assertEquals("row $r upOut", builtin[r].map { it.upOut }, bundled[r].map { it.upOut })
-            assertEquals("row $r downOut", builtin[r].map { it.downOut }, bundled[r].map { it.downOut })
+            assertEquals("row $r upFunc", builtin[r].map { it.upFunc }, bundled[r].map { it.upFunc })
         }
     }
 
@@ -89,10 +87,9 @@ class HexGeometryTest {
         val shift = keys.first { it.action == KeyAction.Shift }
         val lang = keys.first { it.action == KeyAction.SwitchLang }
         val numPad = keys.first { it.action == KeyAction.NumberPad }
-        assertEquals(KeyOutput.Func("caps_lock"), shift.upOut)
-        assertNull(shift.downOut)
-        assertEquals(KeyOutput.Func("symbol_page"), lang.upOut)
-        assertEquals(KeyOutput.Func("symbol_layer"), numPad.upOut)
+        assertEquals("caps_lock", shift.upFunc)
+        assertEquals("symbol_page", lang.upFunc)
+        assertEquals("symbol_layer", numPad.upFunc)
     }
 
     @Test

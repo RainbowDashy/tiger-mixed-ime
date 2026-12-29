@@ -1,20 +1,20 @@
 package com.windinput.ime.keyboard
 
-import com.windinput.ime.keyboard.ToolbarItem.CLIPBOARD
-import com.windinput.ime.keyboard.ToolbarItem.EMOJI
+import com.windinput.ime.keyboard.ToolbarItem.INCOGNITO
+import com.windinput.ime.keyboard.ToolbarItem.KEYBOARD
+import com.windinput.ime.keyboard.ToolbarItem.ONE_HAND
 import com.windinput.ime.keyboard.ToolbarItem.SETTINGS
-import com.windinput.ime.keyboard.ToolbarItem.TEXT_EDIT
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ToolbarPinEditTest {
 
-    private val three = listOf(EMOJI, CLIPBOARD, TEXT_EDIT)
+    private val three = listOf(KEYBOARD, ONE_HAND, INCOGNITO)
 
     @Test
     fun removeDropsOnlyThatItemAndKeepsOrder() {
-        assertEquals(listOf(EMOJI, TEXT_EDIT), ToolbarPinEdit.remove(three, CLIPBOARD))
+        assertEquals(listOf(KEYBOARD, INCOGNITO), ToolbarPinEdit.remove(three, ONE_HAND))
     }
 
     @Test
@@ -24,12 +24,12 @@ class ToolbarPinEditTest {
 
     @Test
     fun addAppendsToTheEnd() {
-        assertEquals(listOf(EMOJI, CLIPBOARD, TEXT_EDIT, SETTINGS), ToolbarPinEdit.add(three, SETTINGS))
+        assertEquals(listOf(KEYBOARD, ONE_HAND, INCOGNITO, SETTINGS), ToolbarPinEdit.add(three, SETTINGS))
     }
 
     @Test
     fun addOfPinnedItemIsNoChange() {
-        assertEquals(three, ToolbarPinEdit.add(three, EMOJI))
+        assertEquals(three, ToolbarPinEdit.add(three, KEYBOARD))
     }
 
     @Test
@@ -41,12 +41,12 @@ class ToolbarPinEditTest {
 
     @Test
     fun moveForwardShiftsTheOthersBack() {
-        assertEquals(listOf(CLIPBOARD, TEXT_EDIT, EMOJI), ToolbarPinEdit.move(three, 0, 2))
+        assertEquals(listOf(ONE_HAND, INCOGNITO, KEYBOARD), ToolbarPinEdit.move(three, 0, 2))
     }
 
     @Test
     fun moveBackwardShiftsTheOthersForward() {
-        assertEquals(listOf(TEXT_EDIT, EMOJI, CLIPBOARD), ToolbarPinEdit.move(three, 2, 0))
+        assertEquals(listOf(INCOGNITO, KEYBOARD, ONE_HAND), ToolbarPinEdit.move(three, 2, 0))
     }
 
     @Test

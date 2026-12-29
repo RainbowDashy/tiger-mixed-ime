@@ -7,9 +7,7 @@ import java.time.format.DateTimeFormatter
 /**
  * 词库备份的文件名与导入结果文案。
  *
- * 文件格式就是电脑版「词库 → 导出」的 WindDict（`.wdict.yaml`，多段：个人词 / 临时词 /
- * 词频 / 候选调整），由核心生成与解析——手机导出的文件电脑版能直接导入，反过来也一样。
- * 这里只放与界面有关、不碰核心的部分，JVM 单测直接跑。
+ * 导出格式为虎码桌面端与移动端通用的 `.tigersync`（JSON 快照）；导入兼容 `.tigersync` 与文本词表。
  */
 object DictBackup {
 
@@ -39,9 +37,9 @@ object DictBackup {
         return out.toByteArray()
     }
 
-    /** 与电脑版同一套命名：`<方案>-<时间戳>.wdict.yaml`，连着导两次不会互相覆盖 */
+    /** 与桌面端统一的备份命名：`<方案>-<时间戳>.tigersync` */
     fun fileName(schemaId: String, now: LocalDateTime = LocalDateTime.now()): String =
-        "$schemaId-${now.format(STAMP)}.wdict.yaml"
+        "$schemaId-${now.format(STAMP)}.tigersync"
 
     /** 一段的导入结果（从绑定层的结构摊平，单测不用碰 JNI 类型） */
     data class Section(

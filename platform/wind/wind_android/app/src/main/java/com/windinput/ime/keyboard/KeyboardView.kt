@@ -16,9 +16,6 @@ import android.view.VelocityTracker
 import android.view.View
 import android.widget.OverScroller
 import com.windinput.ime.core.KeyDropStats
-import com.windinput.ime.keyboard.keymap.KeyOutput
-import com.windinput.ime.keyboard.keymap.KeyTemplate
-import com.windinput.ime.keyboard.keymap.KeymapMerge
 import com.windinput.ime.panels.PanelScaffold
 import com.windinput.ime.swipe.GlideGeometry
 import com.windinput.ime.swipe.GlideShiftMode
@@ -78,14 +75,8 @@ class KeyboardView(context: Context) : View(context) {
         /** 有没有可恢复的删除；没有时退格下滑不进恢复（照旧是单击 / 连删） */
         fun canRestoreDeleted(): Boolean = false
 
-        /** 用户键位覆盖里的功能动作（下滑 / 上滑绑定 select_all、paste 等，名字见 KeymapMerge） */
+        /** 功能键上滑动作（Hex 5·5：`symbol_page`、`symbol_layer`） */
         fun onKeyFunc(name: String) = Unit
-
-        /** 九宫格左列第 [index] 条读法被点（锁定这一段的拼音） */
-        fun onSideReading(index: Int) = Unit
-
-        /** 用户键位覆盖里的短语（keymap.toml 的 phrase = 命令短语的编码）；宿主查短语库后上屏 */
-        fun onKeyPhrase(code: String) = Unit
 
         /** 功能键长按（空格 → 按设置切输入法 / 语音；中英键弹不出菜单时退到这里） */
         fun onKeyLongPress(action: KeyAction)
@@ -98,12 +89,6 @@ class KeyboardView(context: Context) : View(context) {
 
         /** 菜单抬手：[index] 是手指停住的那项；停在初始项或没滑进菜单为 null（作罢） */
         fun onLongPressOption(action: KeyAction, index: Int?) = Unit
-
-        /**
-         * 点了左列最底下的「自定义」格（见 [sideCustomize] / [letterSideCustomize]）。
-         * [t9] = 九宫格拼音的标点列（否则是数字键盘那一列）。
-         */
-        fun onSideCustomize(t9: Boolean) = Unit
 
         /** 英文滑行布局几何已更新（26 键 / 蜂巢 5·5 / 单手 / 旋转） */
         fun onGlideLayoutChanged(spec: GlideGeometry.LayoutSpec) = Unit
@@ -288,61 +273,7 @@ class KeyboardView(context: Context) : View(context) {
             resetSideScroll()
         }
 
-    /**
-     * 九宫格拼音（字母层换成九宫格时）左列的标点。与 [sideSymbols] 分开：数字键盘那一列是
-     * 数字框的符号（可配），这一列是中文常用标点，两层来回切时各显示各的。
-     */
-    var letterSideSymbols: List<String> = emptyList()
-        set(value) {
-            if (field == value) return
-            field = value
-            resetSideScroll()
-        }
-
-    /**
-     * 九宫格打字时左列改列拼音读法（逐段选拼音，核心 `leading_readings` 给的 label）。非空时
-     * 盖过 [letterSideSymbols]，点一格回调 [Listener.onSideReading]；不打字时宿主置空，列回标点。
-     */
-    var sideReadings: List<String> = emptyList()
-        set(value) {
-            if (field == value) return
-            field = value
-            resetSideScroll()
-            invalidate()
-        }
-
-    /** 左列此刻列的是读法（不是符号） */
-    private val showingReadings get() = layer == KeyboardLayer.LETTERS && sideReadings.isNotEmpty()
-
-    /**
-     * 此刻左列画哪一份：九宫格打字时是读法，字母层（九宫格拼音）其余时候用 [letterSideSymbols]，
-     * 其余层用 [sideSymbols]
-     */
-    private val sideItems get() = when {
-        showingReadings -> sideReadings
-        layer == KeyboardLayer.LETTERS -> letterSideSymbols
-        else -> sideSymbols
-    }
-
-    /** 「自定义」格：数字键盘那一列看 [sideCustomize]，九宫格拼音的标点列看 [letterSideCustomize]（列读法时不带） */
-    private val sideCustomizeOn get() =
-        if (layer == KeyboardLayer.LETTERS) letterSideCustomize && !showingReadings else sideCustomize
-
-    /** 九宫格拼音的标点列最底下是否带「自定义」格 */
-    var letterSideCustomize = false
-        set(value) {
-            if (field == value) return
-            field = value
-            resetSideScroll()
-        }
-
-    /** 左列最底下是否带一格「自定义」（齿轮，点开设置页；数字框带，电话框不带） */
-    var sideCustomize = false
-        set(value) {
-            if (field == value) return
-            field = value
-            resetSideScroll()
-        }
+    private val sideItems get() = if (layer == KeyboardLayer.NUMBER) sideSymbols else emptyList()
 
     /** 左列回到顶上、停住滑行（换列表时自动调；Service 在换输入框时也调，不留上一个框的滚动位置） */
     fun resetSideScroll() {
@@ -433,9 +364,6 @@ class KeyboardView(context: Context) : View(context) {
     private val swipeActivatePx = KeyboardDimens.SWIPE_ACTIVATE_DP * density
     private val cursorStepPx = KeyboardDimens.CURSOR_STEP_DP * density
 
-    /** 键面字号倍率（外观里调）；几何变了整个输入视图重建，构造时取一次 */
-    private val labelScale = KeyboardDimens.geometry.labelScale
-
     private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = textColor
@@ -448,7 +376,7 @@ class KeyboardView(context: Context) : View(context) {
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = hintColor
         textAlign = Paint.Align.RIGHT
-        textSize = 11 * density * labelScale
+        textSize = 11 * density
     }
 
     /** 每次 layout 重算的键位命中区域（可见矩形）；缝里的点由 [TapHit.nearest] 归并 */
@@ -475,8 +403,8 @@ class KeyboardView(context: Context) : View(context) {
     private var sideLastY = 0f
     private var sidePressed = -1
 
-    /** 左列的格数：符号 + 末尾的「自定义」格 */
-    private val sideCount get() = sideItems.size + if (sideCustomizeOn) 1 else 0
+    /** 左列的格数 */
+    private val sideCount get() = sideItems.size
 
     /** 左列的惯性滑行：抬手按速度 fling，[computeScroll] 逐帧推进；不越界、不回弹 */
     private val sideScroller = OverScroller(context)
@@ -492,7 +420,6 @@ class KeyboardView(context: Context) : View(context) {
         sideHighlight = -1
         invalidate()
     }
-    private val glyphPainter = GlyphPainter()
     private val touchSlopPx = android.view.ViewConfiguration.get(context).scaledTouchSlop
     private var pressedKey: KeyDef? = null
     private var pressedRect: RectF? = null
@@ -548,10 +475,6 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 上滑已过阈值：抬手上屏副字符 */
     private var swipeArmed = false
-
-    /** 下滑手势（仅用户键位覆盖里绑了下滑的键）：已开始 / 已过阈值（抬手才执行，滑回去可反悔） */
-    private var swipeDownShown = false
-    private var swipeDownArmed = false
 
     /** 正弹着长按菜单的功能键（中英键）；抬手时按菜单上的选中项回调 */
     private var optionsAction: KeyAction? = null
@@ -930,17 +853,12 @@ class KeyboardView(context: Context) : View(context) {
                     keyRadiusPx, keyRadiusPx, keyPaint,
                 )
             }
-            val sym = sideItems.getOrNull(i)
-            if (sym != null) {
-                // 读法可能长到 6 个字母（zhuang），放不下就按列宽缩字号
-                textPaint.textSize = 18 * density
-                val room = cell.width() - 4 * inset
-                val w = textPaint.measureText(sym)
-                if (w > room && w > 0f) textPaint.textSize *= room / w
-                drawCentered(canvas, sym, cell, textPaint)
-            } else {
-                glyphPainter.draw(canvas, PanelIcon.Glyph.SETTINGS, cell.centerX(), cell.centerY(), 20 * density, palette.icon)
-            }
+            val sym = sideItems.getOrNull(i) ?: continue
+            textPaint.textSize = 18 * density
+            val room = cell.width() - 4 * inset
+            val w = textPaint.measureText(sym)
+            if (w > room && w > 0f) textPaint.textSize *= room / w
+            drawCentered(canvas, sym, cell, textPaint)
         }
         canvas.restore()
     }
@@ -1013,18 +931,10 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
-    /** 左列第 [index] 格被点（手指或读屏）：符号原样上屏，「自定义」格开设置页 */
+    /** 左列第 [index] 格被点（手指或读屏）：符号原样上屏 */
     private fun clickSide(index: Int) {
-        if (showingReadings) {
-            if (index in sideReadings.indices) listener?.onSideReading(index)
-            return
-        }
-        val sym = sideItems.getOrNull(index)
-        if (sym != null) {
-            listener?.onKeyAction(KeyAction.Commit(sym), shifted = false)
-        } else if (sideCustomizeOn && index == sideItems.size) {
-            listener?.onSideCustomize(t9 = layer == KeyboardLayer.LETTERS)
-        }
+        val sym = sideItems.getOrNull(index) ?: return
+        listener?.onKeyAction(KeyAction.Commit(sym), shifted = false)
     }
 
     override fun computeScroll() {
@@ -1097,34 +1007,19 @@ class KeyboardView(context: Context) : View(context) {
                 textPaint.textSize = (textPaint.textSize * (maxW / measured)).coerceAtLeast(10f * density)
             }
             val isLetter = (key.action as? KeyAction.Text)?.char?.isLetter() == true
-            // 预编辑次选（R7）的上滑仅在空格 / 中英键藏着：常驻一个「次选」角标在空白功能键上没意义
-            val hideCandidateHint = (key.action == KeyAction.Space || key.action == KeyAction.SwitchLang) &&
-                (key.upOut as? KeyOutput.Func)?.name in CANDIDATE_SWIPES
-            val hint = if (isLetter && !showSwipeHints || hideCandidateHint) null else upLabelOf(key)
-            val downHint = if (isLetter && !showSwipeHints) null else downLabelOf(key)
+            val hint = if (isLetter && !showSwipeHints) null else upLabelOf(key)
             // 有角标的字母键：主字下移一点，给顶上居中的角标让出位置（豆包的排法）
             val shiftDown = if (hint != null && isLetter) 4 * density else 0f
             val textY = rect.centerY() - (textPaint.ascent() + textPaint.descent()) / 2 + shiftDown
-            // 水平按**字形包围盒**居中，而不是按字符前进宽度居中：全角标点「，」「。」的
-            // 字形挤在字模左下角，按前进宽度居中会明显偏左（真机反馈的就是这个）。
-            // 竖向仍按 ascent/descent 居中——按包围盒居竖向会让 q 与 a 的基线上下乱跳。
             textPaint.getTextBounds(label, 0, label.length, glyphBounds)
             canvas.drawText(label, rect.centerX() - glyphBounds.exactCenterX(), textY, textPaint)
-            // 副字符角标（按当前模式显示中英形态）：字母键在顶上居中（豆包、微信都这么排，
-            // 一眼扫过去数字行就是一排 1–0），其余键仍在右上角；字母键的角标受开关控制
-            if (downHint != null) {
-                hintPaint.textAlign = Paint.Align.CENTER
-                canvas.drawText(downHint, rect.centerX(), rect.bottom - 5 * density, hintPaint)
-                hintPaint.textAlign = Paint.Align.RIGHT
-            }
             if (hint != null) {
-                val text = hint
                 if (isLetter) {
                     hintPaint.textAlign = Paint.Align.CENTER
-                    canvas.drawText(text, rect.centerX(), rect.top + 12 * density, hintPaint)
+                    canvas.drawText(hint, rect.centerX(), rect.top + 12 * density, hintPaint)
                     hintPaint.textAlign = Paint.Align.RIGHT
                 } else {
-                    canvas.drawText(text, rect.right - 5 * density, rect.top + 13 * density, hintPaint)
+                    canvas.drawText(hint, rect.right - 5 * density, rect.top + 13 * density, hintPaint)
                 }
             }
         }
@@ -1225,22 +1120,15 @@ class KeyboardView(context: Context) : View(context) {
             }
 
             val isLetter = (key.action as? KeyAction.Text)?.char?.isLetter() == true
-            val hideCandidateHint = (key.action == KeyAction.Space || key.action == KeyAction.SwitchLang) &&
-                (key.upOut as? KeyOutput.Func)?.name in CANDIDATE_SWIPES
-            val rawHint = if (isLetter && !showSwipeHints || hideCandidateHint) null else upLabelOf(key)
-            val hideCapsHint = shiftLocked && key.action == KeyAction.Shift &&
-                (key.upOut as? KeyOutput.Func)?.name == "caps_lock"
+            val rawHint = if (isLetter && !showSwipeHints) null else upLabelOf(key)
+            val hideCapsHint = shiftLocked && key.action == KeyAction.Shift && key.upFunc == "caps_lock"
             val hint = if (hideCapsHint) null else rawHint
-            val downHint = if (isLetter && !showSwipeHints) null else downLabelOf(key)
             val hexWidthScale = (rect.width() / (58f * density)).coerceIn(0.75f, 1.0f)
 
-            // 尖顶六边形上下角标居中置于上下尖帽内，避免被斜边裁切；2 字顶标下移到较宽处防切角
+            // 尖顶六边形上角标居中置于上尖帽内，避免被斜边裁切；2 字顶标下移到较宽处防切角
             if (hint != null) {
                 val hintY = cell.cy - cell.ry * if (hint.length >= 2) 0.44f else 0.56f
                 drawHexHint(canvas, hint, cell.cx, hintY, hexWidthScale)
-            }
-            if (downHint != null) {
-                drawHexHint(canvas, downHint, cell.cx, cell.cy + cell.ry * 0.62f, hexWidthScale)
             }
 
             when {
@@ -1254,26 +1142,16 @@ class KeyboardView(context: Context) : View(context) {
                         hasLongUpHint = (hint?.length ?: 0) >= 2,
                     )
                 key.action == KeyAction.Space && spaceLabel.isNotEmpty() -> {
-                    smallPaint.textSize = 12 * density * labelScale * hexWidthScale
+                    smallPaint.textSize = 12 * density * hexWidthScale
                     val maxW = rect.width() * 0.78f
                     val measured = smallPaint.measureText(spaceLabel)
                     if (measured > maxW && measured > 0f) smallPaint.textSize *= maxW / measured
                     drawCentered(canvas, spaceLabel, rect, smallPaint)
-                    smallPaint.textSize = 12 * density * labelScale
+                    smallPaint.textSize = 12 * density
                 }
                 key.action == KeyAction.Shift && !splitMode -> {
-                    val shiftScale = hexWidthScale * when {
-                        downHint != null && hint != null -> 0.80f
-                        downHint != null -> 0.84f
-                        hint != null -> 0.88f
-                        else -> 1f
-                    }
-                    val shiftCy = when {
-                        downHint != null && hint == null -> cell.cy - cell.ry * 0.14f
-                        downHint != null -> cell.cy - cell.ry * 0.04f
-                        hint != null -> cell.cy + cell.ry * 0.08f
-                        else -> cell.cy
-                    }
+                    val shiftScale = hexWidthScale * if (hint != null) 0.88f else 1f
+                    val shiftCy = if (hint != null) cell.cy + cell.ry * 0.08f else cell.cy
                     canvas.save()
                     canvas.translate(0f, shiftCy - cell.cy)
                     canvas.scale(shiftScale, shiftScale, cell.cx, cell.cy)
@@ -1288,11 +1166,7 @@ class KeyboardView(context: Context) : View(context) {
                     val maxW = rect.width() * 0.78f
                     val measured = textPaint.measureText(label)
                     if (measured > maxW && measured > 0f) textPaint.textSize *= maxW / measured
-                    val shiftDown = when {
-                        hint != null && downHint == null -> cell.ry * if (hint.length >= 2) 0.16f else 0.10f
-                        hint == null && downHint != null -> -cell.ry * 0.08f
-                        else -> 0f
-                    }
+                    val shiftDown = if (hint != null) cell.ry * if (hint.length >= 2) 0.16f else 0.10f else 0f
                     val textY = cell.cy - (textPaint.ascent() + textPaint.descent()) / 2 + shiftDown
                     textPaint.getTextBounds(label, 0, label.length, glyphBounds)
                     canvas.drawText(label, cell.cx - glyphBounds.exactCenterX(), textY, textPaint)
@@ -1305,7 +1179,7 @@ class KeyboardView(context: Context) : View(context) {
         val savedSize = hintPaint.textSize
         val savedAlign = hintPaint.textAlign
         hintPaint.textAlign = Paint.Align.CENTER
-        hintPaint.textSize = (if (text.length >= 2) 8.5f else 10.5f) * density * labelScale * widthScale
+        hintPaint.textSize = (if (text.length >= 2) 8.5f else 10.5f) * density * widthScale
         canvas.drawText(text, cx, baselineY, hintPaint)
         hintPaint.textSize = savedSize
         hintPaint.textAlign = savedAlign
@@ -1332,14 +1206,14 @@ class KeyboardView(context: Context) : View(context) {
             cell.cy + yOffset - (textPaint.ascent() + textPaint.descent()) / 2f,
             textPaint,
         )
-        smallPaint.textSize = 10.5f * density * labelScale * widthScale
+        smallPaint.textSize = 10.5f * density * widthScale
         canvas.drawText(
             minor,
             rect.left + rect.width() * 0.56f,
             cell.cy + yOffset + cell.ry * 0.28f,
             smallPaint,
         )
-        smallPaint.textSize = 12 * density * labelScale
+        smallPaint.textSize = 12 * density
     }
 
     private val iconPaint = KeyIcons.strokePaint(density)
@@ -1368,15 +1242,6 @@ class KeyboardView(context: Context) : View(context) {
             if (splitMode) return "分词"
             if (shiftLocked) return "⇪"
         }
-        // 九宫格的分词键：组码时切音节，空闲时键面 @#（候选栏列出符号来选）
-        if (key.action == KeyAction.Keypad(T9_SEPARATOR) && !composing) return T9_SYMBOL_LABEL
-        key.tapOut?.let { o ->
-            return when (o) {
-                is KeyOutput.Char -> Punct.display(o.c, chinesePunct)
-                is KeyOutput.Text -> if (o.text.length == 1) Punct.display(o.text[0], chinesePunct) else (KeymapMerge.keycapLabel(o) ?: key.label)
-                else -> key.label
-            }
-        }
         val action = key.action
         val ch = key.textFor(englishMode)
         // 标点键：键面随模式显示中英形态（布局里写的是 ASCII）
@@ -1394,11 +1259,11 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 两个字以上的功能键（换行 / 发送 / 分词 / 123）字号收小，免得挤出键帽 */
     private fun labelSizePx(label: String): Float =
-        (if (label.length >= 2) 16 else 20) * density * labelScale
+        (if (label.length >= 2) 16 else 20) * density
 
     private val smallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = hintColor
-        textSize = 12 * density * labelScale
+        textSize = 12 * density
     }
 
     private fun drawCentered(canvas: Canvas, text: String, rect: RectF, paint: Paint) {
@@ -1420,14 +1285,14 @@ class KeyboardView(context: Context) : View(context) {
             rect.top + rect.height() * 0.50f,
             textPaint,
         )
-        smallPaint.textSize = 11 * density * labelScale
+        smallPaint.textSize = 11 * density
         canvas.drawText(
             minor,
             rect.left + rect.width() * 0.52f,
             rect.top + rect.height() * 0.80f,
             smallPaint,
         )
-        smallPaint.textSize = 12 * density * labelScale
+        smallPaint.textSize = 12 * density
     }
 
     /**
@@ -1515,7 +1380,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun gestureInProgress(): Boolean =
-        glideActive || popupManager.isPopupShown || swipeShown || swipeDownShown || spaceSwipeActive ||
+        glideActive || popupManager.isPopupShown || swipeShown || spaceSwipeActive ||
             backspaceGesture.isEngaged || hexSwipe.isActive || longPressFired
 
     private fun resetGlideState(clearTrail: Boolean) {
@@ -1558,8 +1423,6 @@ class KeyboardView(context: Context) : View(context) {
         downY = y
         swipeShown = false
         swipeArmed = false
-        swipeDownShown = false
-        swipeDownArmed = false
         optionsAction = null
         longPressFired = false
         spaceSwipeActive = false
@@ -1704,16 +1567,15 @@ class KeyboardView(context: Context) : View(context) {
             if (backspaceGesture.isEngaged) return
         }
 
-        // 蜂巢全局左滑退格 / 右滑恢复（未进入气泡、菜单、已上膛上下滑或空格移光标时生效；允许抢占未上膛的上下滑）
+        // 蜂巢全局左滑退格 / 右滑恢复（未进入气泡、菜单、已上膛上滑或空格移光标时生效；允许抢占未上膛的上滑）
         val canHexSwipe = isHexActive && backspaceSwipeEnabled &&
             key.action != KeyAction.Backspace &&
             !(key.action == KeyAction.Space && spaceSwipeEnabled) &&
-            !swipeArmed && !swipeDownArmed && !spaceSwipeActive
+            !swipeArmed && !spaceSwipeActive
         if (canHexSwipe) {
             val events = hexSwipe.onMove(x, y)
             if (hexSwipe.isActive) {
                 swipeShown = false
-                swipeDownShown = false
                 cancelTimers()
                 popupManager.dismissAll()
                 if (highlightKey != null) {
@@ -1766,37 +1628,15 @@ class KeyboardView(context: Context) : View(context) {
                 return
             }
         }
-        // 下滑（只有用户在 keymap.toml 里给这个键绑了下滑才有）：过起算距离后进入，过阈值「上膛」，
-        // 抬手执行；滑回阈值内再抬手就作罢。没有上滑那样的气泡，靠键帽底部的角标提示
-        if (!hexTapCancelled && swipeSymbolsEnabled && key.downOut != null) {
-            val down = -dy
-            if (!swipeDownShown && down > swipeActivatePx && down > abs(dx)) {
-                swipeDownShown = true
-                cancelTimers()
-                popupManager.dismissAll()
-            }
-            if (swipeDownShown) {
-                val armed = down > swipeThresholdPx
-                if (armed != swipeDownArmed) {
-                    swipeDownArmed = armed
-                    if (armed) KeyHaptics.tap(this)
-                }
-                return
-            }
-        }
-        // 滑出键位即取消（滑动输入为二期能力）。判据以**按下的键**为准、带键缝一半 + touchSlop 的
-        // 容差：此前一出矩形就按「同行最近键」改判，快打时拇指蹭几像素整次点按就丢了（B4）
+        // 滑出键位即取消（判据以按下的键为准、带键缝一半 + touchSlop 的容差）
         if (isHexActive) {
             if (hexTapCancelled) return
-            if (swipeSymbolsEnabled && key.downOut != null && dy < 0) return
             if (swipeSymbolsEnabled && upLabel != null && dy > 0 && dy >= abs(dx)) return
             val cell = pressedHexCell ?: return
             val margin = TapHit.margin(hexGapPx, touchSlopPx.toFloat())
             val inTapZone = HexGeometry.withinTapZone(cell, x, y, margin) || hypot(dx, dy) <= margin
             if (!inTapZone && dy < swipeThresholdPx / 2f) {
                 if (canHexSwipe) {
-                    // 蜂巢开启全局划动时：漂出六边形容差先作废点按与高亮，但保留按压继续监听水平划动
-                    // （防止单手窄键或从键边缘起手时在未满 34dp 前就被取消）
                     hexTapCancelled = true
                     cancelTimers()
                     popupManager.dismissAll()
@@ -1813,8 +1653,6 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         val r = pressedRect ?: return
-        // 绑了下滑的键：向下漂移不判取消（否则漂过容差就在起算距离之前被取消了）
-        if (swipeSymbolsEnabled && key.downOut != null && dy < 0) return
         if (TapHit.shouldCancelOnMove(
                 TapHit.Rect(r.left, r.top, r.right, r.bottom),
                 x,
@@ -1911,18 +1749,11 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         val key = pressedKey
-        val swipeOutput: KeyOutput? = when {
-            swipeArmed && key?.upOut != null -> key.upOut
-            swipeDownArmed -> key?.downOut
-            else -> null
-        }
-        val swipeChar = if (swipeArmed && swipeOutput == null) key?.swipeFor(englishMode) else null
+        val swipeFunc = if (swipeArmed) key?.upFunc else null
+        val swipeChar = if (swipeArmed && swipeFunc == null) key?.swipeFor(englishMode) else null
         val popupChoice = popupManager.popupSelectedIndex()
             ?.let { i -> key?.let { popupChars(it).getOrNull(i) } }
-        // 长按触发过、字符气泡弹出过（含下滑取消）或已进入下滑手势（未过阈值 / 反悔抬手）都不补单击
-        val skipTap = longPressFired || popupManager.isPopupShown || swipeDownShown
-        // 字符气泡弹着、手指却滑出了气泡（选中项为空）：抬手既不上屏也不补单击——用户可能是
-        // 慢点按，记一笔供诊断
+        val skipTap = longPressFired || popupManager.isPopupShown
         if (key != null && popupManager.isPopupShown && popupChoice == null && !longPressFired) {
             KeyDropStats.global.record(KeyDropStats.Reason.POPUP_CANCEL)
         }
@@ -1934,25 +1765,15 @@ class KeyboardView(context: Context) : View(context) {
         }
         cancelPress()
         when {
-            swipeOutput != null -> {
-                performOutput(swipeOutput)
+            swipeFunc != null -> {
+                performUpFunc(swipeFunc)
                 resetSingleShift(key)
-            }
-            // 九宫格编码键上滑出的是真数字：原样上屏（有编码先顶首选），不能再当编码键
-            swipeChar != null && key?.action is KeyAction.Keypad -> {
-                listener?.onKeyAction(KeyAction.Commit(swipeChar.toString()), shifted = false)
             }
             swipeChar != null -> {
                 listener?.onKeyAction(symbolAction(swipeChar), shifted = false)
                 resetSingleShift(key)
             }
             wasSpaceSwipe -> Unit
-            // 九宫格编码键的长按气泡（数字、大小写字母）：选中的就是要的那个字，原样上屏，
-            // 不能再进编码（字母进缓冲会变成锁定字母）
-            popupChoice != null && key?.action is KeyAction.Keypad -> {
-                listener?.onKeyAction(KeyAction.Commit(popupChoice.toString()), shifted = false)
-            }
-            // 大写字母按「Shift + 小写」发：与 ⇧ 单次态走同一条路（直接上屏大写）
             popupChoice != null && popupChoice.isUpperCase() -> {
                 listener?.onKeyAction(KeyAction.Text(popupChoice.lowercaseChar()), shifted = true)
                 resetSingleShift(key)
@@ -1967,43 +1788,30 @@ class KeyboardView(context: Context) : View(context) {
 
     /**
      * 上滑 / 长按气泡选中的符号转动作：ASCII 走引擎（标点转换、配对）；非 ASCII 字面字符
-     * （中文模式 j 的右引号 ”）引擎翻不出 VK，用 [KeyAction.Commit] 直接上屏（有编码时先顶首选）。
+     * 引擎翻不出 VK，用 [KeyAction.Commit] 直接上屏（有编码时先顶首选）。
      */
     private fun symbolAction(c: Char): KeyAction = symbolActionFor(c, chinesePunct)
 
-    /** 上滑角标 / 气泡上显示的文字：用户覆盖的文本与功能名，或出厂的副字符（按当前中英标点形态） */
-    private fun upLabelOf(key: KeyDef): String? = when (val o = key.upOut) {
-        null -> key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
-        else -> KeymapMerge.outputLabel(o)
+    private fun upFuncLabel(name: String): String = when (name) {
+        "caps_lock" -> "⇪"
+        "symbol_page" -> "符号"
+        "symbol_layer" -> "全数"
+        else -> name
     }
 
-    private fun downLabelOf(key: KeyDef): String? = when (val o = key.downOut) {
-        null -> null
-        is KeyOutput.Char -> Punct.display(o.c, chinesePunct)
-        is KeyOutput.Text -> if (o.text.length == 1) Punct.display(o.text[0], chinesePunct) else o.text
-        else -> KeymapMerge.outputLabel(o)
-    }
+    /** 上滑角标 / 气泡上显示的文字：功能键上滑名或出厂的副字符（按当前中英标点形态） */
+    private fun upLabelOf(key: KeyDef): String? =
+        key.upFunc?.let(::upFuncLabel) ?: key.swipeFor(englishMode)?.let { Punct.display(it, chinesePunct) }
 
-    /** 执行上滑 / 下滑绑定的输出：字符走原有的符号动作，多字符文本原样上屏，功能交给宿主 */
-    private fun performOutput(o: KeyOutput) {
-        when (o) {
-            is KeyOutput.Char -> listener?.onKeyAction(symbolAction(o.c), shifted = false)
-            is KeyOutput.Text ->
-                if (o.text.length == 1) listener?.onKeyAction(symbolAction(o.text[0]), shifted = false)
-                else listener?.onKeyAction(KeyAction.Commit(o.text), shifted = false)
-            is KeyOutput.Func -> if (o.name == "caps_lock") {
-                shiftLocked = !shiftLocked
-                shifted = shiftLocked
-                autoShifted = false
-                invalidate()
-            } else {
-                listener?.onKeyFunc(o.name)
-            }
-            is KeyOutput.Template -> {
-                val text = KeyTemplate.render(o.template, java.time.LocalDateTime.now())
-                if (text.isNotEmpty()) listener?.onKeyAction(KeyAction.Commit(text), shifted = false)
-            }
-            is KeyOutput.Phrase -> listener?.onKeyPhrase(o.id)
+    /** 执行 Hex 功能键上滑动作 */
+    private fun performUpFunc(name: String) {
+        if (name == "caps_lock") {
+            shiftLocked = !shiftLocked
+            shifted = shiftLocked
+            autoShifted = false
+            invalidate()
+        } else {
+            listener?.onKeyFunc(name)
         }
     }
 
@@ -2210,11 +2018,7 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun populateSideNode(i: Int, node: androidx.core.view.accessibility.AccessibilityNodeInfoCompat) {
         val side = sideRect
-        val label = when {
-            i in sideItems.indices -> "左列·${sideItems[i]}"
-            sideCustomizeOn && i == sideItems.size -> "自定义"
-            else -> null
-        }
+        val label = sideItems.getOrNull(i)?.let { "左列·$it" }
         if (side == null || label == null) {
             node.contentDescription = ""
             node.setBoundsInParent(android.graphics.Rect(0, 0, 1, 1))
@@ -2235,9 +2039,7 @@ class KeyboardView(context: Context) : View(context) {
         a11y.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
 
     /** 读屏念的键名：功能键说它做什么，字符键念键面上的那个字 */
-    private fun a11yLabel(key: KeyDef): String = key.tapOut?.let {
-        KeymapMerge.outputA11yLabel(it, chinesePunct)
-    } ?: when (key.action) {
+    private fun a11yLabel(key: KeyDef): String = when (key.action) {
         KeyAction.Shift -> when {
             splitMode -> "分词"
             shiftLocked -> "大写锁定"
@@ -2247,20 +2049,12 @@ class KeyboardView(context: Context) : View(context) {
         KeyAction.Backspace -> "删除"
         KeyAction.Space -> "空格"
         KeyAction.SwitchLang -> "中英切换"
-        KeyAction.Emoji -> "表情"
         KeyAction.SymbolPage -> "符号"
         KeyAction.NumberPad -> "数字键盘"
-        KeyAction.ClearInput -> "重输"
-        is KeyAction.Keypad -> if (key.action.key == '\'') "分词" else "${key.action.key} ${key.label}"
         else -> displayLabel(key)
     }
 
     private fun handleKey(key: KeyDef) {
-        key.tapOut?.let { o ->
-            performOutput(o)
-            resetSingleShift(key)
-            return
-        }
         when (key.action) {
             KeyAction.Shift -> {
                 if (splitMode) {
@@ -2323,19 +2117,8 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
-    /** 点按是否属于「文本/字符输入」而非功能键（考虑 tapOut 覆盖，避免功能覆写弹字符气泡或吃掉单次 Shift） */
-    private fun isTextLikeTap(key: KeyDef): Boolean = when (key.tapOut) {
-        null -> !key.isSpecial && key.action is KeyAction.Text
-        is KeyOutput.Func -> false
-        is KeyOutput.Char, is KeyOutput.Text, is KeyOutput.Template, is KeyOutput.Phrase -> true
-    }
+    private fun isTextLikeTap(key: KeyDef): Boolean = !key.isSpecial && key.action is KeyAction.Text
 }
-
-/** 九宫格分词键上报的键字符（与核心的分词符一致） */
-const val T9_SEPARATOR = '\''
-
-/** 九宫格分词键空闲时的键面（左栏已有，。？！，这个键给的是其余符号） */
-const val T9_SYMBOL_LABEL = "@#"
 
 /**
  * 上滑 / 长按气泡符号 → 动作。ASCII 走引擎；非 ASCII 字面字符引擎翻不出 VK，直接上屏。
@@ -2346,6 +2129,3 @@ internal fun symbolActionFor(c: Char, chinesePunct: Boolean): KeyAction = when {
     c == '”' || c == '“' -> if (chinesePunct) KeyAction.Commit(c.toString()) else KeyAction.Text('"')
     else -> KeyAction.Commit(c.toString())
 }
-
-/** 选候选的上滑（R7）：不画角标——空格 / 中英键上本来就没有字可写，画个「次选」反而像要上屏的字 */
-private val CANDIDATE_SWIPES = setOf("candidate_2", "candidate_3")

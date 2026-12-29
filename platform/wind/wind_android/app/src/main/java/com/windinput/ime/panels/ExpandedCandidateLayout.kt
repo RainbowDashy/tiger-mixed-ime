@@ -21,15 +21,13 @@ object ExpandedCandidateLayout {
     const val MIN_CELL_DP = 13f
 
     /**
-     * 按候选实际测量宽度（含内边距与编码注释）决定所占列数（[TOTAL_SPAN] = 12）。
-     *
-     * - 无读法栏：4 列（span 3）→ 3 列（span 4）→ 2 列（span 6）→ 独占整行（span 12）。
-     * - 有读法栏（面板更窄）：3 列（span 4）→ 2 列（span 6）→ 独占整行（span 12）。
+     * 按候选实际测量宽度（含内边距与编码注释）决定所占列数（[TOTAL_SPAN] = 12）：
+     * 4 列（span 3）→ 3 列（span 4）→ 2 列（span 6）→ 独占整行（span 12）。
      */
-    fun spanForItem(itemTotalWidthPx: Float, availWidthPx: Float, hasReadings: Boolean): Int {
-        if (availWidthPx <= 0f) return if (hasReadings) 4 else 3
+    fun spanForItem(itemTotalWidthPx: Float, availWidthPx: Float): Int {
+        if (availWidthPx <= 0f) return 3
         val frac = itemTotalWidthPx / availWidthPx
-        if (!hasReadings && frac <= 0.25f) return 3
+        if (frac <= 0.25f) return 3
         if (frac <= 1f / 3f) return 4
         if (frac <= 0.50f) return 6
         return TOTAL_SPAN

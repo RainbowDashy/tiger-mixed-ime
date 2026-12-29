@@ -17,17 +17,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.WindInput">
 
-        <!-- Local diagnostics zip sharing only (cacheDir/diagnostics/). -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
-
         <!-- Tiger Mixed IME service (WindInputAndroid UI shell + tiger-core UniFFI engine). -->
         <service
             android:name=".service.WindInputImeService"
@@ -42,13 +31,6 @@
                 android:name="android.view.im"
                 android:resource="@xml/method" />
         </service>
-
-        <!-- Local input test pad for QA / emulator verification. -->
-        <activity
-            android:name=".settings.TestPadActivity"
-            android:exported="true"
-            android:label="输入测试台"
-            android:windowSoftInputMode="stateVisible|adjustResize" />
 
         <!-- Miuix Settings UI. -->
         <activity

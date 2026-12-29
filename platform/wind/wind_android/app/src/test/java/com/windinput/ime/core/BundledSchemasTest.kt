@@ -34,16 +34,12 @@ class BundledSchemasTest {
             "layouts/qwerty.toml",
             "layouts/symbols.toml",
             "layouts/number.toml",
+            "layouts/hex.toml",
             "symbol_pages.toml",
-            "settings_manifest.toml",
-            "emoji/emoji_category.txt",
-            "emoji/emoji_word.txt",
         )
         for (rel in requiredFiles) {
             assertTrue("缺少内置资源：$rel", File(dataDir, rel).isFile)
         }
-        val skins = File(dataDir, "skins").listFiles { f -> f.name.endsWith(".toml") }.orEmpty()
-        assertTrue("缺少内置皮肤", skins.isNotEmpty())
         val icons = File(dataDir, "icons").listFiles { f -> f.name.endsWith(".svg") }.orEmpty()
         assertTrue("缺少内置 SVG 图标", icons.isNotEmpty())
     }

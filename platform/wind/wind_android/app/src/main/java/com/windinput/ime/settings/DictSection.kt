@@ -143,11 +143,9 @@ private fun DictContent(
         Card(modifier = Modifier.fillMaxWidth()) {
             NavRow("我的词条", "共 $total 条 · 搜索、删除、清空", icon = SettingsIcons.words) { onOpen(DICT_WORDS) }
             NavRow("添加词条", "手动加一个词和它的编码", icon = SettingsIcons.addWord) { onOpen(DICT_ADD) }
-            NavRow(DICT_STATS, "系统词库的条目、码长、重码与字集覆盖", icon = SettingsIcons.dictStats) { onOpen(DICT_STATS) }
         }
-        // 短语不分方案（全局一份），单独一张卡，不放在「当前方案」名下
         Card(modifier = Modifier.fillMaxWidth()) {
-            NavRow(DICT_PHRASES, "打编码出固定文字：地址、常用回复、日期时间…", icon = SettingsIcons.phrases) { onOpen(DICT_PHRASES) }
+            NavRow(DICT_PHRASES, "自定义编码短语：地址、常用回复…", icon = SettingsIcons.phrases) { onOpen(DICT_PHRASES) }
         }
         BackupCard(schema, context, scope) { reload++ }
         return
@@ -275,7 +273,7 @@ private fun BackupCard(schema: SchemaEntry, context: Context, scope: CoroutineSc
         }
     }
 
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-yaml")) { uri ->
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) run {
             // 文件在用户选好位置那一刻就建了：之后任何一步失败都删掉它，不在网盘里留个空文件
             fun discard(reason: String): String {
@@ -318,16 +316,16 @@ private fun BackupCard(schema: SchemaEntry, context: Context, scope: CoroutineSc
         }
     }
 
-    SectionTitle("备份")
+    SectionTitle("备份与恢复（.tigersync）")
     Card(modifier = Modifier.fillMaxWidth()) {
         NavRow(
-            "导出词库",
-            if (busy) "正在处理…" else "存成文件，电脑版「词库 → 导入」也认",
+            "导出词库快照",
+            if (busy) "正在处理…" else "导出 .tigersync（个人习惯与自定义词），桌面端可直接导入",
             icon = SettingsIcons.backup,
         ) { if (!busy) exporter.launch(DictBackup.fileName(schema.id)) }
         NavRow(
-            "导入词库",
-            if (busy) "正在处理…" else "合并电脑版或本机导出的词库文件，也认 Rime / 文本词表",
+            "导入词库快照",
+            if (busy) "正在处理…" else "合并 .tigersync 快照或「编码<Tab>词」文本词表",
             icon = SettingsIcons.import,
         ) { if (!busy) importer.launch(arrayOf("*/*")) }
     }

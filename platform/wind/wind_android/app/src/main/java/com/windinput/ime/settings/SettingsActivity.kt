@@ -1,42 +1,20 @@
-// Modified 2026-12-14 for tiger-mixed-ime: removed cloud sync & online update checks (100% offline),
-// rebranded About header to Tiger Mixed IME (虎码整句输入法).
+// Modified 2026-12-29 for tiger-mixed-ime: streamlined declarative Miuix settings for Tiger Mixed IME.
 package com.windinput.ime.settings
 
-import android.widget.Toast
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
-import androidx.activity.compose.PredictiveBackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.SeekableTransitionState
-import androidx.compose.animation.core.TargetBasedAnimation
-import androidx.compose.animation.core.VectorConverter
-import androidx.compose.animation.core.rememberTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,65 +22,51 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.ViewModelProvider
+import androidx.compose.ui.window.Dialog
 import com.windinput.ime.WindInputApp
 import com.windinput.ime.core.EngineCmd
-import com.windinput.ime.core.HiddenSchemas
 import com.windinput.ime.core.ImeSession
-import com.windinput.ime.core.LayoutEntry
 import com.windinput.ime.core.SchemaEntry
 import com.windinput.ime.core.UserConfig
+import com.windinput.ime.keyboard.CandidateBarLayout
+import com.windinput.ime.keyboard.InputRootView
+import com.windinput.ime.keyboard.KeyHaptics
+import com.windinput.ime.keyboard.LayoutTweaks
 import com.windinput.ime.keyboard.OneHandStrip
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.Switch
-import top.yukonga.miuix.kmp.basic.VerticalDivider
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -118,43 +82,28 @@ import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import java.io.File
+import uniffi.wind_android.ConfigException
+import uniffi.wind_android.ConfigValue
+import kotlin.math.roundToInt
 
 /**
- * 设置页：由设置清单（assets/data/settings_manifest.toml）驱动生成，结构见
- * docs/mobile-ux-reference.md §6。
+ * 虎码整句输入法设置页（声明式 Miuix Compose）。
  *
- * 层级：首页四组（开始使用 / 清风引擎 / 手机键盘 / 其他），每行带图标；点进去是一页。
- * 项多的页（方案、输入，清单里 `subpages = true`）再分一层：页内每个 section 一个二级入口，
- * 点进去才是那组开关——首页和一级页都在一屏内看完，不用在一条长列表里找。
- * 方案列表、统计、词库、关于是代码画的专属区块，其余全部来自清单。
- *
- * 用到的新版系统能力：edge-to-edge（内容画到系统栏下，标题栏与底部留出 insets）、
- * 预测性返回（Android 13+ 侧滑返回时当前页跟手右移，松手才真正返回）、
- * 莫奈取色（Android 12+ 跟随壁纸主色，低版本回落 miuix 默认色）。
+ * 五个清晰一级页：输入方案、虎码引擎、键盘与手感、词库与短语、关于与重置。
  */
 class SettingsActivity : ComponentActivity() {
 
     companion object {
-        /** 直接打开某一页（输入法里的入口用，如九宫格左列的「自定义」）：一级页 id */
         const val EXTRA_PAGE = "page"
-
-        /** 同上：一级页下的二级页名（可缺） */
-        const val EXTRA_SUB = "sub"
-        const val EXTRA_DETAIL = "detail"
-
-        /** 「键盘布局」页的 id（设置清单） */
-        const val PAGE_KEYBOARD = "keyboard"
         const val PAGE_SCHEMA = "schema"
+        const val PAGE_ENGINE = "engine"
+        const val PAGE_KEYBOARD = "keyboard"
+        const val PAGE_DICT = "dict"
+        const val PAGE_ABOUT = "about"
     }
 
-    /**
-     * 输入法启用 / 当前状态。回到本页时重查：去系统设置启用后按返回是 onResume，
-     * 而「切换输入法」弹的是系统对话框，本页不 pause、只失焦——两处都要查。
-     */
     private val imeSetup = mutableStateOf(ImeSetup.ENABLE)
-    /** 回到前台或重新获焦时递增，通知设置页从共享 UserConfig 缓存重读（如在键盘单手侧栏调宽/换边后返回） */
-    private val configRefreshTick = mutableIntStateOf(0)
+    private val refreshTick = mutableIntStateOf(0)
 
     private fun refreshImeSetup() {
         val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
@@ -167,1236 +116,617 @@ class SettingsActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshImeSetup()
-        configRefreshTick.intValue++
+        refreshTick.intValue++
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             refreshImeSetup()
-            configRefreshTick.intValue++
+            refreshTick.intValue++
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        // 方案导入的缓存文件：上次进程被杀可能留下，只清早于十分钟的（不碰别处正在进行的导入）
-        Thread { SchemeImportFiles.clearStale(applicationContext) }.start()
         val dirs = (application as WindInputApp).dataDirs
         val userConfig = UserConfig(dirs.keyboardConfigFile)
-        val manifest = SettingsManifest.load(this)
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrNull().orEmpty()
-        // miuix 推荐的默认配色，深浅色跟系统。不用莫奈取色（MonetSystem）：系统壁纸取出来的
-        // 主色在不少机型上与 miuix 组件不协调（维护者要求用 miuix 默认风格）
         val theme = ThemeController(ColorSchemeMode.System)
 
         setContent {
             MiuixTheme(controller = theme) {
                 SettingsApp(
                     setup = imeSetup.value,
-                    configRefreshTick = configRefreshTick.intValue,
-                    manifest = manifest,
+                    refreshTick = refreshTick.intValue,
                     userConfig = userConfig,
                     versionName = versionName,
-                    initialRoute = Route(
-                        intent.getStringExtra(EXTRA_PAGE),
-                        intent.getStringExtra(EXTRA_SUB),
-                        intent.getStringExtra(EXTRA_DETAIL),
-                    ),
-                    actions = SettingsActions(
-                        enableIme = { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) },
-                        // 国内系统把「切换输入法」藏得很深（导航栏没有键盘图标，要进好几层设置），
-                        // 系统选择框本身却人人可调，这里直接弹
-                        switchIme = {
-                            getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                                ?.showInputMethodPicker()
-                        },
-                        openTestPad = { startActivity(Intent(this, TestPadActivity::class.java)) },
-                    ),
+                    initialPage = intent.getStringExtra(EXTRA_PAGE),
+                    onEnableIme = { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) },
+                    onSwitchIme = {
+                        getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                            ?.showInputMethodPicker()
+                    },
                 )
             }
         }
     }
 }
 
-/** 首页「开始使用」的三个动作 */
-private class SettingsActions(
-    val enableIme: () -> Unit,
-    val switchIme: () -> Unit,
-    val openTestPad: () -> Unit,
-)
-
-/** 首页「开始使用」处在哪一步（docs/mobile-ux-reference.md §6.3） */
+/** 首页「开始使用」所处阶段 */
 enum class ImeSetup {
-    /** 第 1 步：去系统设置里启用 */
     ENABLE,
-
-    /** 第 2 步：已启用，还没切成当前输入法 */
     SWITCH,
-
-    /** 已在使用 */
     READY;
 
     companion object {
         fun of(enabled: Boolean, current: Boolean): ImeSetup = when {
-            current -> READY // 能是当前输入法就一定已启用（个别系统的启用列表查询会漏）
+            current -> READY
             enabled -> SWITCH
             else -> ENABLE
         }
     }
 }
 
-/**
- * 导航位置：首页（[page] 为 null）→ 一级页 → 二级页（[sub]）→ 详情页（[detail]，目前只有
- * 「启用的方案」里某个方案的设置页，值是方案 id）。最多三层，用三个字符串存住即可（转屏、
- * 进程回收后 rememberSaveable 能恢复），不必上导航库。
- */
-private data class Route(
-    val page: String? = null,
-    val sub: String? = null,
-    val detail: String? = null,
-    /** 从某个二级页（如方案页的「高级」）进入的 [sub]：多算一层，返回回到它而不是一级页 */
-    val via: String? = null,
-) {
-    val depth: Int get() = when {
-        page == null -> 0
-        sub == null -> 1
-        detail == null -> 2 + (if (via != null) 1 else 0)
-        else -> 3 + (if (via != null) 1 else 0)
-    }
-
-    fun up(): Route = when {
-        detail != null -> copy(detail = null)
-        sub != null && via != null -> Route(page, sub = via)
-        sub != null -> copy(sub = null)
-        else -> Route()
-    }
-
-    /** 存页面状态用的键（SaveableStateHolder 要求可放进 Bundle） */
-    val key: String get() = "$page/$sub/$detail/$via"
-}
-
-/** 词库页的二级页（不来自清单，代码画）；名字即路由，DictSection 的入口用同一份 */
 internal const val DICT_WORDS = "我的词条"
 internal const val DICT_ADD = "添加词条"
 internal const val DICT_PHRASES = "命令短语"
-internal const val DICT_STATS = "词库统计"
+private const val SUB_PRIVACY = "隐私政策"
 
-
-/** 键盘布局页里代码画的二级页：数字框九宫格左列的符号 */
-internal const val SUB_NUMPAD_SYMBOLS = "数字键盘符号"
-
-
-/** 关于页里代码画的二级页 */
-internal const val SUB_PRIVACY = "隐私政策"
-
-/** 方案页的「高级」二级页：导入方案、已隐藏的方案 */
-internal const val SUB_SCHEME_ADVANCED = "高级"
-
-/** 输入页的「快捷输入」组：清单项之后，代码画「快捷候选来源」入口 */
-private const val SECTION_QUICK_INPUT = "快捷输入"
-
-internal val RESERVED_SUBPAGES =
-    setOf(DICT_WORDS, DICT_ADD, DICT_PHRASES, DICT_STATS, SUB_NUMPAD_SYMBOLS, SUB_KEYMAP_EDITOR, SUB_PRIVACY, SUB_SCHEME_ADVANCED)
-
-/**
- * 方案与双拼布局的显示态，挂在设置页顶层（不随某一页的组合进出而丢）。
- *
- * **只在后台线程碰核心**：第一次切到某方案时核心要现编词库（白霜拼音模拟器上近 5 秒），
- * 这期间主线程若去取方案列表，可能等在核心的锁上——切完方案马上进出别的页、回首页看摘要，
- * 都会走到这里。[switching] 也放在这一层：页面重进后照样知道「正在切」，不会再排一次切换。
- */
-private class SchemaState(private val core: ImeSession, private val scope: kotlinx.coroutines.CoroutineScope) {
-    var schemas by mutableStateOf<List<SchemaEntry>>(emptyList())
-    var layouts by mutableStateOf<List<LayoutEntry>>(emptyList())
-    var switching by mutableStateOf<String?>(null)
-
-    /**
-     * 切换已超过 [SLOW_SWITCH_MS] 还没完（首次要编词库）：此时才在那一行写「正在准备词库…」。
-     * 快的切换（几十毫秒）一闪而过的提示只会让页面跳一下（真机反馈「界面一抖一抖的」）。
-     */
-    var slowSwitching by mutableStateOf<String?>(null)
-
-    suspend fun refresh() {
-        val (s, l) = withContext(Dispatchers.IO) { core.schemas() to core.shuangpinLayouts() }
-        schemas = s
-        layouts = l
-    }
-
-    /**
-     * 切方案 / 换双拼布局，做完回读真值（切换可能被引擎拒绝，本地不先行打勾）。
-     * 在设置页顶层的作用域里跑：发起切换的那一页离开了，切换照样做完、状态照样复位。
-     */
-    fun switchTo(label: String, cmd: EngineCmd) {
-        if (switching != null) return
-        switching = label
-        val slow = scope.launch {
-            kotlinx.coroutines.delay(SLOW_SWITCH_MS)
-            if (switching == label) slowSwitching = label
-        }
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { core.runCommand(cmd) }
-                refresh()
-            } finally {
-                slow.cancel()
-                switching = null
-                slowSwitching = null
-            }
-        }
-    }
-
-    val activeName: String? get() = schemas.firstOrNull { it.active }?.let { it.name.ifEmpty { it.id } }
-
-    private companion object {
-        const val SLOW_SWITCH_MS = 300L
-    }
+private data class Route(val page: String? = null, val sub: String? = null) {
+    fun up(): Route = if (sub != null) copy(sub = null) else Route()
 }
 
 @Composable
 private fun SettingsApp(
     setup: ImeSetup,
-    configRefreshTick: Int,
-    manifest: SettingsManifestData,
+    refreshTick: Int,
     userConfig: UserConfig,
     versionName: String,
-    initialRoute: Route,
-    actions: SettingsActions,
+    initialPage: String?,
+    onEnableIme: () -> Unit,
+    onSwitchIme: () -> Unit,
 ) {
     val context = LocalContext.current
-    // 振动参数的显隐要看本机振动器能力，首帧前就得查好
-    remember { com.windinput.ime.keyboard.KeyHaptics.init(context) }
-    var session by remember { mutableStateOf<ImeSession?>(null) }
-    var values by remember { mutableStateOf(SettingsValues(userConfig, null)) }
-    // 起始路由来自 intent（输入法里直达某页）；只在首次创建时用，转屏 / 重建后按保存的走
-    var routePage by rememberSaveable { mutableStateOf(initialRoute.page) }
-    var routeSub by rememberSaveable { mutableStateOf(initialRoute.sub) }
-    var routeDetail by rememberSaveable { mutableStateOf(initialRoute.detail) }
-    var routeVia by rememberSaveable { mutableStateOf(initialRoute.via) }
-    val route = Route(routePage, routeSub, routeDetail, routeVia)
-    // 大屏分栏（SettingsLayout）：平板宽窗口左栏首页、右栏当前页。路由在首页时右栏显示默认页，
-    // 只是显示（shown），不写进路由——变窄后仍回到首页
-    val configuration = LocalConfiguration.current
-    val widthDp = configuration.screenWidthDp
-    val split = SettingsLayout.split(configuration.smallestScreenWidthDp >= SettingsLayout.SPLIT_MIN_WIDTH, widthDp)
-    val defaultPage = remember(manifest) { SettingsLayout.defaultPage(manifest.pages) }
-    val shownPage = SettingsLayout.displayPage(split, route.page, defaultPage)
-    val shown = if (shownPage == route.page) route else Route(shownPage)
-    // 详情页标题（方案名）：进页前由入口填上，页内读到核心的方案名后再校正；转屏丢了就先显示 id
-    val detailTitles = remember { androidx.compose.runtime.mutableStateMapOf<String, String>() }
-    // 每一层的可保存状态（滚动位置、标题栏收起、搜索词…）按路由存住：进下一级再返回，
-    // 上一级停在离开时的位置，而不是回到顶上
-    val stateHolder = rememberSaveableStateHolder()
-    val appScope = rememberCoroutineScope()
-    fun go(r: Route) {
-        val old = Route(routePage, routeSub, routeDetail, routeVia)
-        var popped = old
-        while (popped.depth > r.depth) {
-            stateHolder.removeState(popped.key)
-            popped = popped.up()
-        }
-        routePage = r.page
-        routeSub = r.sub
-        routeDetail = r.detail
-        routeVia = r.via
+    remember { KeyHaptics.init(context) }
+
+    var page by rememberSaveable { mutableStateOf(initialPage) }
+    var sub by rememberSaveable { mutableStateOf<String?>(null) }
+    val route = Route(page, sub)
+    fun go(next: Route) {
+        page = next.page
+        sub = next.sub
     }
 
-    // 核心构造在后台线程（首次约 1 秒）。未就绪时键盘项照常可改，引擎项先不显示
-    LaunchedEffect(Unit) {
-        val (s, v) = withContext(Dispatchers.IO) {
+    var session by remember { mutableStateOf<ImeSession?>(null) }
+    var schemas by remember { mutableStateOf<List<SchemaEntry>>(emptyList()) }
+    var engineValues by remember { mutableStateOf<Map<String, Any>>(emptyMap()) }
+    var kbValues by remember { mutableStateOf<Map<String, Any>>(userConfig.readAll()) }
+    var localTick by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    fun reloadAll() {
+        kbValues = userConfig.readAll()
+        localTick++
+    }
+
+    LaunchedEffect(refreshTick, localTick) {
+        kbValues = userConfig.readAll()
+        val (s, list, cfg) = withContext(Dispatchers.IO) {
+            val s = CoreAccess.obtain(context)
             val core = CoreAccess.obtainCore(context)
-            CoreAccess.obtain(context) to SettingsValues(userConfig, core).also { it.load() }
+            val list = runCatching { s?.schemas().orEmpty() }.getOrDefault(emptyList())
+            val cfg = runCatching {
+                core?.configSnapshot()?.let(ConfigSnapshot::flatten).orEmpty()
+            }.getOrDefault(emptyMap())
+            Triple(s, list, cfg)
         }
         session = s
-        values = v
+        schemas = list
+        engineValues = cfg
     }
 
-    LaunchedEffect(configRefreshTick) {
-        if (configRefreshTick > 0) values.touch()
+    BackHandler(enabled = route.page != null) { go(route.up()) }
+
+    val title = route.sub ?: when (route.page) {
+        SettingsActivity.PAGE_SCHEMA -> "输入方案"
+        SettingsActivity.PAGE_ENGINE -> "虎码引擎"
+        SettingsActivity.PAGE_KEYBOARD -> "键盘与手感"
+        SettingsActivity.PAGE_DICT -> "词库与短语"
+        SettingsActivity.PAGE_ABOUT -> "关于与重置"
+        else -> context.getString(com.windinput.ime.R.string.ime_name)
     }
 
-    val schemaState = remember(session) { session?.let { SchemaState(it, appScope) } }
-    LaunchedEffect(schemaState) { schemaState?.refresh() }
-
-    // 页面切换走可拖动的过渡：平时 animateTo 正常播放；预测性返回时按手势进度 seekTo 上一层，
-    // 侧滑过程中上一层就画在下面、跟手滑出来（系统返回预览的样子），松手才真正退一层，
-    // 中途放弃就弹回当前页。
-    //
-    // # 曲线只加在「进度」这一层
-    //
-    // 过渡里的子动画一律线性、不要尺寸动画，缓动由 animateTo 的进度曲线给。不这样做的两个坑
-    // （都是真机录屏逐帧看出来的）：
-    // - 子动画自带缓动时，侧滑进度经 seekTo 映射到动画时间，手指拖到一半页面才挪开一成，
-    //   松手剩下一大截猛甩出去；
-    // - 不给进度曲线时，animateTo 按「过渡总时长」推进；页面内容中途变化（码表页下半截异步
-    //   加载出来）总时长被重算，进度随之重排，快到位的页面又往回跳一截再滑进来
-    //   （「点进下一级会再弹一下」）。进度单调了，位置就只会往前走。
-    val transitionState = remember { SeekableTransitionState(shown) }
-    // 顶栏返回箭头与系统返回走同一条分发链：页面内的 BackHandler（如同步页未保存密钥时拦住关闭）对两者都生效
-    val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
-    // 放弃手势后的收尾协程：新手势、路由变化时先取消它，免得两边抢同一个 transitionState
-    val cancelBackJob = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
-    // 宽窄切换（拖窗口、分屏）引起的换页直接落定，不播层叠动画
-    val lastSplit = remember { booleanArrayOf(split) }
-    LaunchedEffect(shown, split) {
-        cancelBackJob[0]?.cancel()
-        val splitChanged = lastSplit[0] != split
-        lastSplit[0] = split
-        if (splitChanged) {
-            transitionState.snapTo(shown)
-        } else {
-            transitionState.animateTo(shown, tween(300, easing = FastOutSlowInEasing))
-        }
-    }
-    // 分栏时右栏根页（深度 1）不接管返回：系统返回直接退出设置，与手机首页一致
-    PredictiveBackHandler(enabled = shown.depth > (if (split) 1 else 0)) { events ->
-        cancelBackJob[0]?.cancel()
-        val target = shown.up()
-        try {
-            events.collect { transitionState.seekTo(it.progress, target) }
-        } catch (e: CancellationException) {
-            // 手势放弃：本协程已取消，回弹另起一个。不能 animateTo(route)：那是把过渡反过来
-            // （上一级 → 当前页），被放弃的那次 seek 会作为「初始值动画」沿原方向接着跑完一整段
-            // 线性时长，当前页先被带出去一截再拉回来（「回弹到位后又往回弹一点」）。
-            // 系统（API 34+）在 onBackCancelled 前已把进度弹回 0，这里通常只剩 snapTo；
-            // 仍有残余进度时沿同一方向 seek 回 0。途中路由被点走（targetState 变了）就不再插手
-            val from = transitionState.fraction
-            cancelBackJob[0] = appScope.launch {
-                if (from < 0.001f) {
-                    // 系统已把进度弹回 0：页面就在原位，直接落定，不空跑 200ms
-                    if (transitionState.targetState == target) transitionState.snapTo(shown)
-                    return@launch
-                }
-                val back = TargetBasedAnimation(
-                    tween(200, easing = LinearOutSlowInEasing), Float.VectorConverter, from, 0f,
-                )
-                val start = withFrameNanos { it }
-                var t = 0L
-                while (!back.isFinishedFromNanos(t)) {
-                    t = withFrameNanos { it } - start
-                    if (transitionState.targetState != target) return@launch
-                    transitionState.seekTo(back.getValueFromNanos(t), target)
-                }
-                if (transitionState.targetState == target) transitionState.snapTo(shown)
-            }
-            throw e
-        }
-        // 先在这里把过渡放完、再改路由（官方示例的顺序）：反过来的话路由一变，过渡按新的
-        // 一对起止重算一次，已经拖开的页从另一侧再滑回来一截。
-        // 放在 try 外：收尾这 220ms 里点了露出来的上一级页面，新路由的动画会打断这里——
-        // 那是用户换了去处，不是放弃手势，不能回弹到旧页（会盖掉新路由）
-        transitionState.animateTo(target, tween(220, easing = LinearOutSlowInEasing))
-        go(target)
-    }
-    val transition = rememberTransition(transitionState, label = "settings-route")
-
-    fun selectPage(id: String) {
-        if (id != shown.page) {
-            // 换到别的一级页：原页各层状态都丢掉，再点回来从顶上开始
-            var p = route
-            while (p.depth > 0) {
-                stateHolder.removeState(p.key)
-                p = p.up()
-            }
-        }
-        go(Route(id))
-    }
-
-    val routeContent: @Composable () -> Unit = {
-    transition.AnimatedContent(
-        transitionSpec = {
-            // 分栏左栏切一级页：两页同层，淡入淡出，不做层叠滑动
-            if (split && initialState.depth == 1 && targetState.depth == 1 && initialState.page != targetState.page) {
-                return@AnimatedContent (fadeIn(tween(200)) togetherWith fadeOut(tween(200))) using null
-            }
-            // 层叠式（HyperOS / 系统设置同款）：深的一层总压在上面、整页从右边进出，
-            // 浅的一层在下面只带一点视差。侧滑返回时就是当前页被手指拖开、露出下面的上一级
-            val linear = tween<androidx.compose.ui.unit.IntOffset>(300, easing = LinearEasing)
-            val forward = targetState.depth > initialState.depth
-            val slide = if (forward) {
-                (slideInHorizontally(linear) { it } togetherWith slideOutHorizontally(linear) { -it / 4 })
-                    .apply { targetContentZIndex = 1f }
-            } else {
-                (slideInHorizontally(linear) { -it / 4 } togetherWith slideOutHorizontally(linear) { it })
-                    .apply { targetContentZIndex = -1f }
-            }
-            slide using null // 整页同尺寸，不要尺寸动画（默认弹簧，时长不定，会改过渡总时长）
-        },
-    ) { r ->
-        stateHolder.SaveableStateProvider(r.key) {
-        Screen(
-            route = r,
-            title = r.detail?.let { detailTitles[it] ?: it } ?: screenTitle(manifest, r, detailTitles),
-            onBack = if (SettingsLayout.showBack(split, r.depth)) ({ backDispatcher?.onBackPressed() ?: go(r.up()) }) else null,
-        ) {
-            val page = manifest.pages.firstOrNull { it.id == r.page }
-            val schemeId = schemeIdOf(r.sub)
-            fun openScheme(id: String, name: String) {
-                detailTitles[schemeSub(id)] = name
-                // 从「高级」页进的方案设置页多算一层：动画方向向前，返回回到「高级」
-                val via = if (r.sub == SUB_SCHEME_ADVANCED) SUB_SCHEME_ADVANCED else r.via
-                go(Route(SettingsActivity.PAGE_SCHEMA, schemeSub(id), via = via))
-            }
-            when {
-                r.page == SettingsLayout.START_PAGE -> StartScreen(setup, actions)
-                page == null -> HomeScreen(setup, manifest, values, schemaState, versionName, actions) { go(Route(it)) }
-                r.sub == null -> PageScreen(manifest, page, values, session, schemaState, versionName, ::openScheme) { go(r.copy(sub = it)) }
-                schemeId != null -> SchemeSettingsScreen(
-                    schemeId = schemeId,
-                    group = r.detail,
-                    manifest = manifest,
-                    global = values,
-                    onOpenGroup = { go(r.copy(detail = it)) },
-                    onOpenScheme = ::openScheme,
-                    onLoaded = { detailTitles[schemeSub(schemeId)] = it },
-                    onRemoved = { backDispatcher?.onBackPressed() ?: go(r.up()) },
-                )
-                r.detail == DETAIL_QUICK_SOURCES -> QuickSourcesSection(values)
-                moreSectionOf(r.detail) != null -> MoreScreen(manifest, page, moreSectionOf(r.detail)!!, values)
-                else -> SubScreen(manifest, page, r.sub, values, session, schemaState, versionName, ::openScheme) { id, name ->
-                    detailTitles[id] = name
-                    go(r.copy(detail = id))
-                }
-            }
-        }
-        }
-    }
-    }
-
-    if (!split) {
-        routeContent()
-        return
-    }
-    Row(Modifier.fillMaxSize().background(MiuixTheme.colorScheme.surface)) {
-        Box(Modifier.width(SettingsLayout.navWidth(widthDp).dp).fillMaxHeight()) {
-            // 左栏用自己的 key：若宽窄切换不重建 Activity，切换那一帧右栏可能仍画着首页（Route().key），同 key 登记两次会抛异常
-            stateHolder.SaveableStateProvider(SPLIT_NAV_KEY) {
-                val appTitle = LocalContext.current.getString(com.windinput.ime.R.string.ime_name)
-                Screen(route = Route(), title = appTitle, onBack = null) {
-                    HomeScreen(setup, manifest, values, schemaState, versionName, actions, selectedPage = shown.page, compactStart = true) {
-                        selectPage(it)
-                    }
-                }
-            }
-        }
-        VerticalDivider()
-        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = SettingsLayout.CONTENT_MAX_WIDTH.dp).fillMaxSize()) { routeContent() }
-        }
-    }
-}
-
-/** 分栏左栏（首页）的可保存状态 key，与路由 key 不重 */
-private const val SPLIT_NAV_KEY = "split-nav-home"
-
-private fun screenTitle(manifest: SettingsManifestData, r: Route, titles: Map<String, String>): String =
-    if (r.page == SettingsLayout.START_PAGE) SettingsLayout.START_TITLE else r.sub?.let { sub -> titles[sub] ?: schemeIdOf(sub) ?: sub }
-        ?: manifest.pages.firstOrNull { it.id == r.page }?.title ?: "虎码整句输入法"
-
-
-/** 分组页下「更多设置」页的路由：`Route(page, sub = <组名>, detail = "more:<组名>")` */
-private const val MORE_DETAIL_PREFIX = "more:"
-internal const val MORE_TITLE = "更多设置"
-
-internal fun moreDetail(section: String) = MORE_DETAIL_PREFIX + section
-
-internal fun moreSectionOf(detail: String?): String? =
-    detail?.takeIf { it.startsWith(MORE_DETAIL_PREFIX) }?.removePrefix(MORE_DETAIL_PREFIX)
-
-/** 「更多设置」入口的副标题：前三项标题，多了写总数 */
-internal fun moreSummary(items: List<SettingItem>): String {
-    val head = items.take(3).joinToString(" · ") { it.title }
-    return if (items.size > 3) "$head 等 ${items.size} 项" else head
-}
-
-/** 方案设置页的路由：`Route(page = "schema", sub = "scheme:<方案 id>", detail = <组名>)` */
-private const val SCHEME_SUB_PREFIX = "scheme:"
-
-internal fun schemeSub(id: String) = SCHEME_SUB_PREFIX + id
-
-internal fun schemeIdOf(sub: String?): String? = sub?.takeIf { it.startsWith(SCHEME_SUB_PREFIX) }?.removePrefix(SCHEME_SUB_PREFIX)
-
-/**
- * 一屏：miuix 大标题栏（随滚动收成小标题）+ 可滚动内容。内容画到导航栏下（edge-to-edge），
- * 末尾垫一段导航栏高度，最后一行不会被手势条挡住。
- */
-@Composable
-private fun Screen(
-    route: Route,
-    title: String,
-    onBack: (() -> Unit)?,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
     val scrollBehavior = MiuixScrollBehavior()
-    val titleActions = remember { TitleActions() }
-    val pageBar = remember { PageBar() }
     Scaffold(
-        modifier = modifier,
-        // 子页的固定按钮栏（[FlowPage] 挂上）：贴底，软键盘弹起时自己让到键盘上方
-        bottomBar = { pageBar.content?.invoke() },
         topBar = {
             TopAppBar(
                 title = title,
                 scrollBehavior = scrollBehavior,
                 navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack, modifier = Modifier.padding(start = 12.dp)) {
+                    if (route.page != null) {
+                        IconButton(onClick = { go(route.up()) }, modifier = Modifier.padding(start = 12.dp)) {
                             Icon(MiuixIcons.Back, contentDescription = "返回")
                         }
                     }
                 },
-                actions = {
-                    titleActions.reset?.let { reset -> TitleTextAction("恢复默认", reset) }
-                },
             )
         },
     ) { padding ->
-        // 有按钮栏时可滚区域止于栏上沿（栏高已含导航栏与软键盘），否则滚到底再垫导航栏高度
-        val hasBar = pageBar.content != null
-        key(route) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .overScrollVertical()
-                    .nestedScroll(scrollBehavior.nestedScrollConnection)
-                    .padding(top = padding.calculateTopPadding(), bottom = if (hasBar) padding.calculateBottomPadding() else 0.dp)
-                    .verticalScroll(rememberRestoringScrollState())
-                    // 「添加词条」等有输入框的页：软键盘弹起时内容让出来，按钮不被挡
-                    .then(if (hasBar) Modifier else Modifier.imePadding())
-                    .padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                CompositionLocalProvider(LocalTitleActions provides titleActions, LocalPageBar provides pageBar) { content() }
-                if (hasBar) Spacer(Modifier.height(4.dp)) else Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .padding(top = padding.calculateTopPadding())
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when {
+                route.page == null -> HomeScreen(
+                    setup = setup,
+                    activeSchemaName = schemas.firstOrNull { it.active }?.let { it.name.ifEmpty { it.id } },
+                    versionName = versionName,
+                    onEnableIme = onEnableIme,
+                    onSwitchIme = onSwitchIme,
+                    onOpenPage = { go(Route(it)) },
+                )
+                route.page == SettingsActivity.PAGE_SCHEMA -> SchemaPage(
+                    schemas = schemas,
+                    onSelectSchema = { entry ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                session?.runCommand(EngineCmd.SelectSchema(entry.index))
+                            }
+                            reloadAll()
+                        }
+                    },
+                )
+                route.page == SettingsActivity.PAGE_ENGINE -> EnginePage(
+                    values = engineValues,
+                    onSet = { key, value ->
+                        scope.launch {
+                            val err = withContext(Dispatchers.IO) {
+                                val core = CoreAccess.obtainCore(context) ?: return@withContext "输入法核心未就绪"
+                                try {
+                                    core.configSet(key, value)
+                                    null
+                                } catch (e: ConfigException) {
+                                    (e as? ConfigException.Rejected)?.reason ?: e.toString()
+                                } catch (e: Exception) {
+                                    "设置失败：${e.message ?: e}"
+                                }
+                            }
+                            if (err != null) Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                            reloadAll()
+                        }
+                    },
+                )
+                route.page == SettingsActivity.PAGE_KEYBOARD -> KeyboardPage(
+                    values = kbValues,
+                    onPut = { key, value ->
+                        userConfig.put(key, value)
+                        kbValues = userConfig.readAll()
+                    },
+                )
+                route.page == SettingsActivity.PAGE_DICT && route.sub == null ->
+                    DictOverview(session) { go(Route(SettingsActivity.PAGE_DICT, it)) }
+                route.page == SettingsActivity.PAGE_DICT && route.sub == DICT_WORDS ->
+                    DictWords(session)
+                route.page == SettingsActivity.PAGE_DICT && route.sub == DICT_ADD ->
+                    DictAdd(session)
+                route.page == SettingsActivity.PAGE_DICT && route.sub == DICT_PHRASES ->
+                    PhrasesSection()
+                route.page == SettingsActivity.PAGE_ABOUT && route.sub == SUB_PRIVACY ->
+                    PrivacySection()
+                route.page == SettingsActivity.PAGE_ABOUT -> AboutPage(
+                    versionName = versionName,
+                    onOpenPrivacy = { go(Route(SettingsActivity.PAGE_ABOUT, SUB_PRIVACY)) },
+                    onResetDone = ::reloadAll,
+                )
             }
+            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
         }
     }
 }
 
 // ── 首页 ─────────────────────────────────────────────────────────
 
-private val SEGMENT_TITLES = listOf(
-    "shared" to "虎码引擎",
-    "android" to "手机键盘",
-    "tail" to "其他",
-)
-
-/** 「启用输入法」「切换输入法」两行：单栏首页与分栏的开始使用页共用 */
-@Composable
-private fun ImeSetupRows(setup: ImeSetup, actions: SettingsActions) {
-    val imeName = LocalContext.current.getString(com.windinput.ime.R.string.ime_name)
-    val enabled = setup != ImeSetup.ENABLE
-    NavRow(
-        title = "启用输入法",
-        summary = if (enabled) "已启用 ✓" else "下一步：在系统的输入法列表里打开「$imeName」",
-        icon = if (enabled) SettingsIcons.enabled else SettingsIcons.enable,
-        highlight = !enabled,
-        onClick = actions.enableIme,
-    )
-    NavRow(
-        title = "切换输入法",
-        summary = when (setup) {
-            ImeSetup.READY -> "当前正在使用${imeName} ✓"
-            ImeSetup.SWITCH -> "下一步：在弹出的选择框里选「$imeName」"
-            ImeSetup.ENABLE -> "启用后再切换"
-        },
-        icon = SettingsIcons.switchIme,
-        highlight = setup == ImeSetup.SWITCH,
-        onClick = actions.switchIme,
-    )
-}
-
-/**
- * 分栏右栏的「开始使用」页：启用 / 切换两行 + 直接嵌一个测试台，不必再开盖满窗口的试一试页。
- * 测试台定高（页面整体可滚动，里面的对话列表要有界），不抢焦点，点输入框才弹键盘。
- */
-@Composable
-private fun StartScreen(setup: ImeSetup, actions: SettingsActions) {
-    Card(modifier = Modifier.fillMaxWidth()) { ImeSetupRows(setup, actions) }
-    SmallTitle("试一试")
-    Card(modifier = Modifier.fillMaxWidth()) {
-        TestPadBody(autoFocus = false, modifier = Modifier.fillMaxWidth().height(START_PAD_HEIGHT.dp).padding(top = 12.dp))
-    }
-}
-
-/** 开始使用页里测试台的高度：放得下场景分段、说明、几条对话与输入栏 */
-private const val START_PAD_HEIGHT = 400
-
 @Composable
 private fun HomeScreen(
     setup: ImeSetup,
-    manifest: SettingsManifestData,
-    values: SettingsValues,
-    schemaState: SchemaState?,
+    activeSchemaName: String?,
     versionName: String,
-    actions: SettingsActions,
-    /** 分栏左栏：当前右栏的一级页，那一行显示选中 */
-    selectedPage: String? = null,
-    /** 分栏左栏：「开始使用」收成一行，点进右栏的开始使用页（[SettingsLayout.START_PAGE]） */
-    compactStart: Boolean = false,
-    onOpen: (String) -> Unit,
+    onEnableIme: () -> Unit,
+    onSwitchIme: () -> Unit,
+    onOpenPage: (String) -> Unit,
 ) {
-    // 「统计」一行写今日字数：比列卡片名（只有一张「统计设置」）有用。统计走 JNI，后台取
-    val context = LocalContext.current
-    val todayChars by androidx.compose.runtime.produceState<UInt?>(null) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { CoreAccess.obtainCore(context)?.statsSummary()?.todayChars }.getOrNull()
-        }
-    }
-    // 开始使用：三行常在——装好了也要能再跳（换了系统设置、想在别的框里试打）。
-    // 没完成的那一步用强调色写「下一步」，新用户不用猜自己卡在哪。分栏时收成一行，三项放进右栏
-    if (compactStart) {
-        Card(modifier = Modifier.fillMaxWidth()) {
-            NavRow(
-                title = SettingsLayout.START_TITLE,
-                summary = SettingsLayout.startSummary(setup),
-                icon = if (setup == ImeSetup.READY) SettingsIcons.enabled else SettingsIcons.enable,
-                highlight = SettingsLayout.startHighlight(setup),
-                selected = selectedPage == SettingsLayout.START_PAGE,
-            ) { onOpen(SettingsLayout.START_PAGE) }
-        }
-    } else {
-        SmallTitle("开始使用")
-        Card(modifier = Modifier.fillMaxWidth()) {
-            ImeSetupRows(setup, actions)
-            NavRow(
-                title = "试一试",
-                summary = "普通 / 搜索 / 数字 / 密码 / 句子五种场景的输入框",
-                icon = SettingsIcons.tryIt,
-                onClick = actions.openTestPad,
-            )
-        }
-    }
-    for ((segment, title) in SEGMENT_TITLES) {
-        val pages = manifest.pages.filter { it.segment == segment }
-        if (pages.isEmpty()) continue
-        SmallTitle(title)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            for (p in pages) {
-                NavRow(
-                    title = p.title,
-                    summary = if (p.id == "stats" && statsOff(manifest, values)) {
-                        "统计已关闭"
-                    } else if (p.id == "stats" && todayChars != null) {
-                        "今日已输入 $todayChars 字"
-                    } else {
-                        pageSummary(manifest, p, values, schemaState, versionName)
-                    },
-                    icon = SettingsIcons.page(p.icon),
-                    selected = p.id == selectedPage,
-                ) { onOpen(p.id) }
-            }
-        }
-    }
-}
-
-/**
- * 首页每一行的摘要：几个页面给出当前状态（方案名、版本），
- * 其余列出前几张卡片的名字，让人知道点进去有什么。
- */
-private fun pageSummary(
-    manifest: SettingsManifestData,
-    page: SettingPage,
-    values: SettingsValues,
-    schemaState: SchemaState?,
-    versionName: String,
-): String {
-    @Suppress("UNUSED_EXPRESSION") values.version // 值变了摘要跟着变
-    return when (page.id) {
-        "schema" -> schemaState?.slowSwitching?.let { "正在切换到「$it」…" }
-            ?: schemaState?.let { schemaHomeSummary(it.activeName, it.schemas.size) }
-            ?: sectionList(manifest, page.id)
-        "dict" -> "我的词条 · 添加词条 · 命令短语 · 词库统计"
-        "about" -> "版本 $versionName · 100% 离线"
-        else -> sectionList(manifest, page.id)
-    }
-}
-
-/** 输入统计关着时首页不写「今日 0 字」——那读起来像「今天没打字」 */
-private fun statsOff(manifest: SettingsManifestData, values: SettingsValues): Boolean =
-    manifest.items.firstOrNull { it.key == "stats.enabled" }
-        ?.takeIf { values.available(it) }
-        ?.let { !values.bool(it) } ?: false
-
-private fun sectionList(manifest: SettingsManifestData, pageId: String): String =
-    manifest.sectionsOf(pageId).map { it.first }.filter { it.isNotEmpty() }.take(4).joinToString(" · ")
-
-// ── 一级页面 ─────────────────────────────────────────────────────
-
-@Composable
-private fun PageScreen(
-    manifest: SettingsManifestData,
-    page: SettingPage,
-    values: SettingsValues,
-    session: ImeSession?,
-    schemaState: SchemaState?,
-    versionName: String,
-    onOpenScheme: (id: String, name: String) -> Unit,
-    onOpenSub: (String) -> Unit,
-) {
-    when (page.id) {
-        "schema" -> SchemaSection(schemaState, onOpenScheme)
-        "stats" -> StatsSection()
-        "dict" -> DictOverview(session, onOpen = onOpenSub)
-        "about" -> AboutSection(versionName, onOpenSub)
-    }
-    @Suppress("UNUSED_EXPRESSION") values.version // 开关变了，依赖它的项跟着显示 / 隐藏
-    val sections = visibleSections(manifest, page.id, values)
-    if (sections.isEmpty() && !values.engineReady && manifest.itemsOf(page.id).isNotEmpty()) {
-        Text(text = "正在启动输入法核心…", modifier = Modifier.padding(start = 4.dp))
-    }
-    if (page.subpages) {
-        // 每组一个入口，副标题列出组里前几项，点进去才是开关
-        if (sections.isNotEmpty()) {
-            SmallTitle(if (page.id == "schema") "所有拼音方案共用" else "分类")
-            Card(modifier = Modifier.fillMaxWidth()) {
-                for ((name, items) in sections) {
-                    NavRow(
-                        title = name,
-                        summary = sectionSummary(name, items, values, schemaState),
-                        icon = SettingsIcons.section(name),
-                    ) { onOpenSub(name) }
-                }
-            }
-        }
-    } else {
-        if (manifest.itemsOf(page.id).isNotEmpty()) {
-            PageResetInTitle(values) { manifest.sectionsOf(page.id).flatMap { it.second } }
-        }
-        for ((name, items) in sections) SettingsCard(name, items, values)
-        // 长按候选的提示卡显示哪几段：与候选显示相关，接在外观页「候选字体」之后
-        if (page.id == "ui") SkinSection()
-        if (page.id == "ui") TooltipSectionsSection()
-        if (page.id == SettingsActivity.PAGE_KEYBOARD) NumpadSymbolsEntry { onOpenSub(SUB_NUMPAD_SYMBOLS) }
-        if (page.id == SettingsActivity.PAGE_KEYBOARD) KeymapEditorEntry(manifest, values) { onOpenSub(SUB_KEYMAP_EDITOR) }
-        if (page.id == "advanced") ResetSection(values)
-    }
-    // 隐藏的方案收在方案页的最末尾
-    if (page.id == "schema") {
-        Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-            NavRow(SUB_SCHEME_ADVANCED, "导入方案、已隐藏的方案", icon = SettingsIcons.import) { onOpenSub(SUB_SCHEME_ADVANCED) }
-        }
-    }
-}
-
-/**
- * 二级入口的摘要。组里打头是与组同名的总开关（如「模糊音」）时写**现在的状态**：关着写
- * 「未开启」，开着列出打开了的子项——只列子项标题（「zh ↔ z · ch ↔ c」）读起来像这几项已经开了。
- */
-private fun sectionSummary(
-    name: String,
-    items: List<SettingItem>,
-    values: SettingsValues,
-    schemaState: SchemaState?,
-): String {
-    val master = items.firstOrNull()?.takeIf { it.type == "toggle" && it.title == name }
-    if (master != null) {
-        if (!values.bool(master)) return "未开启"
-        val on = items.drop(1).filter { it.type == "toggle" && values.bool(it) }
-        if (on.isEmpty()) return "已开启"
-        val head = on.take(3).joinToString(" · ") { it.title }
-        return if (on.size > 3) "$head 等 ${on.size} 项" else head
-    }
-    return items.take(3).joinToString(" · ") { it.title }
-}
-
-internal fun visibleSections(
-    manifest: SettingsManifestData,
-    pageId: String,
-    values: SettingsValues,
-): List<Pair<String, List<SettingItem>>> =
-    manifest.sectionsOf(pageId)
-        .map { (name, items) -> name to items.filter { values.available(it) && values.visible(it, manifest.items) } }
-        .filter { it.second.isNotEmpty() }
-
-// ── 二级页面 ─────────────────────────────────────────────────────
-
-@Composable
-private fun SubScreen(
-    manifest: SettingsManifestData,
-    page: SettingPage,
-    sub: String,
-    values: SettingsValues,
-    session: ImeSession?,
-    schemaState: SchemaState?,
-    versionName: String,
-    onOpenScheme: (id: String, name: String) -> Unit,
-    /** 打开本组下的第三层页面（[DETAIL_QUICK_SOURCES]、「更多设置」），name 作标题 */
-    onOpenDetail: (id: String, name: String) -> Unit,
-) {
-    when {
-        page.id == "dict" && sub == DICT_WORDS -> DictWords(session)
-        page.id == "dict" && sub == DICT_ADD -> DictAdd(session)
-        page.id == "dict" && sub == DICT_PHRASES -> PhrasesSection()
-        page.id == "dict" && sub == DICT_STATS -> DictStatsSection(session)
-        page.id == SettingsActivity.PAGE_KEYBOARD && sub == SUB_NUMPAD_SYMBOLS -> NumpadSymbolsSection()
-        page.id == SettingsActivity.PAGE_KEYBOARD && sub == SUB_KEYMAP_EDITOR -> KeymapEditorSection(manifest, values)
-        page.id == "about" && sub == SUB_PRIVACY -> PrivacySection()
-        page.id == "schema" && sub == SUB_SCHEME_ADVANCED -> SchemeAdvancedSection(schemaState, onOpenScheme)
-        else -> {
-            // 恢复本组看得见的这层（进阶项归「更多设置」页）；随开关收起的项也算在内
-            PageResetInTitle(values) { sectionItems(manifest, page.id, sub).filterNot { it.advanced } }
-            @Suppress("UNUSED_EXPRESSION") values.version
-            val all = visibleSections(manifest, page.id, values).firstOrNull { it.first == sub }?.second.orEmpty()
-            val (more, items) = all.partition { it.advanced }
-            // 组内再按 card 分卡（模糊音：总开关 / 声母 / 韵母；纠错与提示：总开关 / 纠错规则 / 正确拼音提示）
-            for ((card, cardItems) in items.groupBy { it.card }) {
-                val title = card ?: ""
-                if (cardItems.all { it.grid }) ToggleGridCard(title, cardItems, values)
-                else SettingsCard(title, cardItems, values)
-            }
-            if (sub == "联想输入") AssocLearningSection()
-            if (page.id == "input" && sub == SECTION_QUICK_INPUT) {
-                QuickSourcesEntry { onOpenDetail(DETAIL_QUICK_SOURCES, DETAIL_QUICK_SOURCES) }
-            }
-            // Emoji 开着才列附加模块（同电脑版的 enabled_when）
-            if (sub == EMOJI_SECTION &&
-                manifest.items.firstOrNull { it.key == EMOJI_ENABLED_KEY }?.let(values::bool) == true
-            ) {
-                EmojiModulesSection()
-            }
-            if (more.isNotEmpty()) MoreSettingsEntry(more) { onOpenDetail(moreDetail(sub), MORE_TITLE) }
-        }
-    }
-}
-
-/** 「更多设置」页：一个分组的进阶项 */
-@Composable
-private fun MoreScreen(manifest: SettingsManifestData, page: SettingPage, section: String, values: SettingsValues) {
-    PageResetInTitle(values) { sectionItems(manifest, page.id, section).filter { it.advanced } }
-    @Suppress("UNUSED_EXPRESSION") values.version
-    val items = visibleSections(manifest, page.id, values).firstOrNull { it.first == section }?.second.orEmpty()
-        .filter { it.advanced }
-    SettingsCard("", items, values)
-}
-
-/** 一组的全部清单项（不看依赖开关，看不看得见都算） */
-private fun sectionItems(manifest: SettingsManifestData, pageId: String, section: String): List<SettingItem> =
-    manifest.sectionsOf(pageId).firstOrNull { it.first == section }?.second.orEmpty()
-
-/** 本页恢复默认时最多列出几项的名字 */
-private const val RESET_LIST_MAX = 5
-
-/**
- * 全局设置页的标题栏「恢复默认」：[items] 里改过的项回到出厂值。点了先数改过几项，
- * 一项没改直接提示，否则确认后恢复。
- */
-@Composable
-private fun PageResetInTitle(values: SettingsValues, items: () -> List<SettingItem>) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var ask by remember { mutableStateOf<List<SettingItem>?>(null) }
-    ResetInTitle {
-        scope.launch {
-            val changed = withContext(Dispatchers.IO) { values.customized(items().filter { values.available(it) }) }
-            if (changed.isEmpty()) Toast.makeText(context, "本页都是默认设置", Toast.LENGTH_SHORT).show() else ask = changed
-        }
-    }
-    ask?.let { changed ->
-        val names = changed.take(RESET_LIST_MAX).joinToString("、") { it.title } +
-            if (changed.size > RESET_LIST_MAX) " 等" else ""
-        ConfirmDialog(
-            title = "恢复默认",
-            text = "本页改过的 ${changed.size} 项回到默认值：$names。",
-            confirmText = "恢复",
-            onDismiss = { ask = null },
-            onConfirm = {
-                ask = null
-                scope.launch {
-                    val err = withContext(Dispatchers.IO) { values.reset(changed) }
-                    if (err != null) Toast.makeText(context, "恢复失败：$err", Toast.LENGTH_SHORT).show()
-                }
-            },
-        )
-    }
-}
-
-/** 一张卡片：逐行列出（进阶项不在这里画，见 [MoreSettingsEntry]） */
-@Composable
-internal fun SettingsCard(title: String, items: List<SettingItem>, values: ItemValues) {
-    if (title.isNotEmpty()) SmallTitle(title)
-    Card(modifier = Modifier.fillMaxWidth()) {
-        // 按键名定身份：enabled_when 让中间某行出现 / 消失时，各行记住的状态（滑块草稿等）
-        // 不能按位置串到别的行上
-        for (item in items) key(item.key) { ItemRow(item, values) }
-    }
-}
-
-/** 分组页底部「更多设置」入口：进阶项（工程参数）不折叠，放进下一层页面 */
-@Composable
-private fun MoreSettingsEntry(items: List<SettingItem>, onOpen: () -> Unit) {
-    Spacer(Modifier.height(16.dp))
-    Card(modifier = Modifier.fillMaxWidth()) {
-        NavRow(title = MORE_TITLE, summary = moreSummary(items), onClick = onOpen)
-    }
-}
-
-/** 两列勾选网格：短标题的一组开关（模糊音的拼音对），一行一个开关太稀、一屏看不全 */
-@Composable
-private fun ToggleGridCard(title: String, items: List<SettingItem>, values: ItemValues) {
-    val scope = rememberCoroutineScope()
-    @Suppress("UNUSED_EXPRESSION") values.version
-    if (title.isNotEmpty()) SmallTitle(title)
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            for (row in items.chunked(2)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (item in row) key(item.key) {
-                        val on = values.bool(item)
-                        GridChip(item.title, on, Modifier.weight(1f)) {
-                            scope.launch { withContext(Dispatchers.IO) { values.set(item, !on) } }
-                        }
-                    }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GridChip(text: String, checked: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val colors = MiuixTheme.colorScheme
-    val shape = RoundedCornerShape(12.dp)
-    Box(
-        modifier = modifier
-            .height(48.dp)
-            .clip(shape)
-            .background(if (checked) colors.primary.copy(alpha = 0.12f) else colors.secondaryContainer)
-            .border(1.dp, if (checked) colors.primary else Color.Transparent, shape)
-            .toggleable(value = checked, role = Role.Checkbox, onValueChange = { onClick() }),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = text,
-            color = if (checked) colors.primary else colors.onSurface,
-            fontSize = 15.sp,
-        )
-    }
-}
-
-@Composable
-/** [enabled] = false：依赖的开关关着，照电脑版灰着显示、不能改（不藏起来，免得看着像少了项） */
-internal fun ItemRow(raw: SettingItem, values: ItemValues, enabled: Boolean = true) {
-    val scope = rememberCoroutineScope()
-    @Suppress("UNUSED_EXPRESSION") values.version // 写入后重组
-    val item = raw.copy(summary = values.summary(raw))
-    val context = LocalContext.current
-    val view = LocalView.current
-    fun write(v: Any) {
-        scope.launch {
-            withContext(Dispatchers.IO) { values.set(raw, v) }
-            // 振动相关项：改完立刻按新设置振一下，不用再去打字试
-            if (raw.key.startsWith("ui.android.haptic")) {
-                com.windinput.ime.keyboard.KeyHaptics.preview(context, view)
-            }
-        }
-    }
-    val previewSide = if (item.preview == "one_hand_width") {
-        val kb = (values as? SettingsValues)?.keyboardValues()
-        resolveOneHandPreviewSide(
-            mode = kb?.get("ui.android.one_hand") as? String,
-            lastSide = kb?.get("ui.android.one_hand_last") as? String,
-        )
-    } else {
-        OneHandStrip.RIGHT
-    }
-    when (item.type) {
-        "toggle" -> ToggleLine(item.title, item.summary, values.bool(item), enabled, item.detail) { write(it) }
-        "int" -> IntRow(item, values.int(item), enabled, previewSide) { write(it) }
-        "select" -> SelectRow(item, values.choice(item), enabled) { write(it) }
-        "text" -> TextRow(item, values.text(item)) { v ->
-            withContext(Dispatchers.IO) { values.set(item, v) }
-        }
-    }
-}
-
-// ── 方案页的专属区块：方案列表与双拼布局 ─────────────────────────
-
-/**
- * 方案与双拼布局：**数据全部来自核心**，本页不留一份自己的清单。
- *
- * 装了什么方案由文件系统说了算（核心扫 `data/schemas` 下的 `.schema.toml`），双拼有哪些布局
- * 同理（扫 `schemas/shuangpin` 下的 `.toml`）。K 侧写死清单的后果是用户往目录里放的东西看不见，
- * 以及删掉某个方案后设置页还列着一个选不动的死项。
- */
-@Composable
-private fun SchemaSection(state: SchemaState?, onOpenScheme: (id: String, name: String) -> Unit) {
-    val st = state ?: return
-    if (st.schemas.isEmpty()) return
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val hidden by HiddenSchemaState.state(context)
-    val (installed, reload) = rememberInstalledSchemas()
-    val activeId = st.schemas.firstOrNull { it.active }?.id
-    val enabledOrder = installed.filter { it.enabled }.map { it.id }
-
-    SmallTitle("输入方案 · 长按拖动排序")
-    Card(modifier = Modifier.fillMaxWidth()) {
-        DragReorderColumn(
-            items = installed.filter { it.id !in hidden },
-            id = { it.id },
-            canDrag = { it.enabled },
-            onCommit = { visible ->
-                val next = HiddenSchemas.mergeVisibleOrder(enabledOrder, hidden, visible.filter { it.enabled }.map { it.id })
-                if (next != enabledOrder) {
-                    scope.launch {
-                        val error = withContext(Dispatchers.IO) { setSchemaOrder(context, next) }
-                        if (error != null) android.widget.Toast.makeText(context, error, android.widget.Toast.LENGTH_SHORT).show()
-                        reload()
-                        st.refresh()
-                    }
-                }
-            },
-        ) { s, modifier ->
-            InstalledSchemaRow(s, activeId, modifier, onOpenScheme, sortable = true) { reload(); scope.launch { st.refresh() } }
-        }
-    }
-}
-
-/** 已装方案列表（后台线程读核心）；返回 (列表, 重新读取) */
-@Composable
-private fun rememberInstalledSchemas(): Pair<List<uniffi.wind_android.InstalledSchemaInfo>, () -> Unit> {
-    val context = LocalContext.current
-    var installed by remember { mutableStateOf<List<uniffi.wind_android.InstalledSchemaInfo>>(emptyList()) }
-    var reload by remember { mutableIntStateOf(0) }
-    LaunchedEffect(reload) {
-        installed = withContext(Dispatchers.IO) {
-            runCatching { CoreAccess.obtainCore(context)?.installedSchemas() }.getOrNull().orEmpty()
-        }
-    }
-    return installed to { reload++ }
-}
-
-/** 方案列表里的一行：开关启用 / 停用，点行或齿轮进该方案的设置 */
-@Composable
-private fun InstalledSchemaRow(
-    s: uniffi.wind_android.InstalledSchemaInfo,
-    activeId: String?,
-    modifier: Modifier,
-    onOpenScheme: (id: String, name: String) -> Unit,
-    sortable: Boolean = false,
-    onChanged: () -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val label = s.name.ifEmpty { s.id }
-    SchemaListRow(
-        draggable = if (sortable) s.enabled else null,
-        title = label,
-        summary = schemaRowSummary(s, activeId),
-        enabled = s.enabled,
-        modifier = modifier,
-        onEnabledChange = { on ->
-            scope.launch {
-                val error = withContext(Dispatchers.IO) { setSchemaEnabled(context, s.id, on) }
-                if (error != null) android.widget.Toast.makeText(context, error, android.widget.Toast.LENGTH_SHORT).show()
-                onChanged()
-            }
-        },
-        onOpen = { onOpenScheme(s.id, label) },
-    )
-}
-
-/** 方案页「高级」：导入方案；已隐藏的方案（与方案页同样的行，进设置页把「在手机上隐藏」关掉就回到列表） */
-@Composable
-private fun SchemeAdvancedSection(state: SchemaState?, onOpenScheme: (id: String, name: String) -> Unit) {
-    val st = state ?: return
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val owner = remember(context) { context.findComponentActivity() } ?: return
-    val importer = remember(owner) { ViewModelProvider(owner)[SchemeImportController::class.java] }
-    val (installed, reload) = rememberInstalledSchemas()
-    DisposableEffect(importer) {
-        importer.onChanged = { scope.launch { st.refresh(); reload() } }
-        onDispose { importer.onChanged = {} }
-    }
-    // .wpkg 没有标准 MIME，和 .zip 一起放行：application/octet-stream 兜底
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && !importer.begin(uri)) {
-            android.widget.Toast.makeText(context, "正在导入上一个方案包，请稍候", android.widget.Toast.LENGTH_SHORT).show()
-        }
-    }
-    SchemeImportDialogs(importer)
-    val hidden by HiddenSchemaState.state(context)
-    val activeId = st.schemas.firstOrNull { it.active }?.id
-
+    val imeName = LocalContext.current.getString(com.windinput.ime.R.string.ime_name)
+    val enabled = setup != ImeSetup.ENABLE
+    SectionTitle("开始使用")
     Card(modifier = Modifier.fillMaxWidth()) {
         NavRow(
-            title = "导入方案",
-            summary = "安装电脑版或文档站分发的方案包（.wpkg / .zip）",
-            icon = SettingsIcons.import,
-        ) { picker.launch(arrayOf("application/zip", "application/octet-stream")) }
+            title = "启用输入法",
+            summary = if (enabled) "已启用 ✓" else "下一步：在系统输入法列表里打开「$imeName」",
+            icon = if (enabled) SettingsIcons.enabled else SettingsIcons.enable,
+            highlight = !enabled,
+            onClick = onEnableIme,
+        )
+        NavRow(
+            title = "切换输入法",
+            summary = when (setup) {
+                ImeSetup.READY -> "当前正在使用${imeName} ✓"
+                ImeSetup.SWITCH -> "下一步：在弹出的选择框里选「$imeName」"
+                ImeSetup.ENABLE -> "启用后再切换"
+            },
+            icon = SettingsIcons.switchIme,
+            highlight = setup == ImeSetup.SWITCH,
+            onClick = onSwitchIme,
+        )
     }
-    SmallTitle("已隐藏的方案")
+
+    SectionTitle("虎码引擎")
     Card(modifier = Modifier.fillMaxWidth()) {
-        val rows = installed.filter { it.id in hidden }
-        if (rows.isEmpty()) {
-            BasicComponent(title = "没有隐藏的方案", summary = "在方案的设置页最下方打开「在手机上隐藏」")
-        }
-        for (s in rows) {
-            InstalledSchemaRow(s, activeId, Modifier, onOpenScheme) { reload(); scope.launch { st.refresh() } }
-        }
+        NavRow(
+            title = "输入方案与词包",
+            summary = activeSchemaName?.let { "当前方案：$it · 虎码 / 魔虎自然码 / 英文" } ?: "虎码整句 · 魔虎自然码 · 英文 · 扩展词包",
+            icon = SettingsIcons.schema,
+        ) { onOpenPage(SettingsActivity.PAGE_SCHEMA) }
+        NavRow(
+            title = "引擎与补码",
+            summary = "简繁 · 智能标点 · 中英空格 · 习惯学习 · Smart Amend · 束宽",
+            icon = SettingsIcons.engine,
+        ) { onOpenPage(SettingsActivity.PAGE_ENGINE) }
+        NavRow(
+            title = "词库与短语",
+            summary = "个人词条 · 命令短语 · .tigersync 备份与恢复",
+            icon = SettingsIcons.dict,
+        ) { onOpenPage(SettingsActivity.PAGE_DICT) }
+    }
+
+    SectionTitle("手机键盘")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        NavRow(
+            title = "键盘与手感",
+            summary = "深浅色 · 蜂巢 5·5 · 键高 · 候选栏 · 单手 · 英文滑行 · 振动手势",
+            icon = SettingsIcons.keyboard,
+        ) { onOpenPage(SettingsActivity.PAGE_KEYBOARD) }
+    }
+
+    SectionTitle("其他")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        NavRow(
+            title = "关于与重置",
+            summary = "版本 $versionName · 100% 离线 · 隐私 · 开源许可 · 恢复默认",
+            icon = SettingsIcons.about,
+        ) { onOpenPage(SettingsActivity.PAGE_ABOUT) }
     }
 }
 
-/** 调整启用方案的顺序并重载（后台线程）。生效后键盘里的切换顺序随之改变 */
-private fun setSchemaOrder(context: android.content.Context, order: List<String>): String? {
-    val core = CoreAccess.obtainCore(context) ?: return "输入法核心未就绪"
-    return try {
-        core.setSchemaOrder(order)
-        core.runCommand(uniffi.wind_android.EngineCommand.ReloadConfig)
-        null
-    } catch (e: uniffi.wind_android.ConfigException) {
-        (e as? uniffi.wind_android.ConfigException.Rejected)?.reason ?: e.toString()
-    } catch (e: Exception) {
-        "操作失败：${e.message ?: e}"
-    }
-}
+// ── 输入方案与词包 ────────────────────────────────────────────────
 
-/** 启用 / 停用一个方案并重载（后台线程）。英文与最后一个中文方案关不掉，原因由核心给 */
-private fun setSchemaEnabled(context: android.content.Context, id: String, on: Boolean): String? {
-    val core = CoreAccess.obtainCore(context) ?: return "输入法核心未就绪"
-    return try {
-        core.setSchemaEnabled(id, on)
-        core.runCommand(uniffi.wind_android.EngineCommand.ReloadConfig)
-        null
-    } catch (e: uniffi.wind_android.ConfigException) {
-        (e as? uniffi.wind_android.ConfigException.Rejected)?.reason ?: e.toString()
-    } catch (e: Exception) {
-        "操作失败：${e.message ?: e}"
-    }
-}
-
-/**
- * 方案列表的一行：方案名（副标题写「正在使用」等）　开关 | 齿轮。
- * 点行或齿轮进该方案的设置页；开关只管启用 / 停用（停用的方案也能设置）。
- */
 @Composable
-private fun SchemaListRow(
-    title: String,
-    summary: String?,
-    enabled: Boolean,
-    onEnabledChange: (Boolean) -> Unit,
-    onOpen: () -> Unit,
-    modifier: Modifier = Modifier,
-    /** null = 不排序（没有拖动条）；true / false = 有拖动条位置，false 时留空对齐 */
-    draggable: Boolean? = null,
+private fun SchemaPage(
+    schemas: List<SchemaEntry>,
+    onSelectSchema: (SchemaEntry) -> Unit,
 ) {
-    BasicComponent(
-        modifier = modifier,
-        startAction = draggable?.let { { DragHandle(it) } },
-        title = title,
-        summary = summary,
-        onClick = onOpen,
-        endActions = {
-            Switch(checked = enabled, onCheckedChange = onEnabledChange)
-            VerticalDivider(modifier = Modifier.align(Alignment.CenterVertically).padding(horizontal = 10.dp).height(24.dp))
-            IconButton(onClick = onOpen) {
-                Icon(SettingsIcons.schemaSettings, contentDescription = "「$title」的设置")
+    SectionTitle("切换输入方案")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        if (schemas.isEmpty()) {
+            NavRow("正在启动输入法核心…", null)
+        } else {
+            for (s in schemas) {
+                val summary = when (s.id) {
+                    "tiger" -> "虎码 2/3/4 码整句混输（默认）"
+                    "mohu_zrm" -> "魔虎自然码双拼 + 虎码形码整句"
+                    "english" -> "英文词库补全 + FUTO 离线滑行输入"
+                    else -> null
+                }
+                RadioButtonPreference(
+                    title = s.name.ifEmpty { s.id },
+                    summary = summary,
+                    selected = s.active,
+                    onClick = { if (!s.active) onSelectSchema(s) },
+                    radioButtonLocation = RadioButtonLocation.End,
+                )
             }
-        },
-    )
-}
-
-/** 列表行副标题：当前在用的写「正在使用」，锁定的写原因 */
-internal fun schemaRowSummary(s: uniffi.wind_android.InstalledSchemaInfo, activeId: String?): String? =
-    listOfNotNull(
-        "正在使用".takeIf { s.id == activeId },
-        "中英键切换要用，不能关".takeIf { s.locked },
-    ).joinToString(" · ").ifEmpty { null }
-
-/** 首页「方案」行的摘要 */
-internal fun schemaHomeSummary(activeName: String?, enabledCount: Int): String =
-    listOfNotNull(activeName?.let { "正在使用：$it" }, "已启用 $enabledCount 个").joinToString(" · ")
-
-/** 沿 ContextWrapper 链找宿主 Activity；Compose 的 LocalContext 在某些包装下不是 Activity 本身 */
-private fun android.content.Context.findComponentActivity(): ComponentActivity? {
-    var c: android.content.Context? = this
-    while (c is android.content.ContextWrapper) {
-        if (c is ComponentActivity) return c
-        c = c.baseContext
+        }
     }
-    return null
+    SchemaDictsSection("扩展词包（可选领域词库）", listOf("tiger", "mohu_zrm"))
 }
 
-/** Emoji 候选总开关（附加模块卡片跟着它显示）与它所在的二级页 */
-private const val EMOJI_ENABLED_KEY = "input.emoji.enabled"
-private const val EMOJI_SECTION = "Emoji/OpenCC"
-
-// ── 关于 ─────────────────────────────────────────────────────────
+// ── 虎码引擎设置 ─────────────────────────────────────────────────
 
 @Composable
-private fun AboutSection(versionName: String, onOpenSub: (String) -> Unit) {
-    var showLicenses by rememberSaveable { mutableStateOf(false) }
+private fun EnginePage(
+    values: Map<String, Any>,
+    onSet: (String, ConfigValue) -> Unit,
+) {
+    if (values.isEmpty()) {
+        SectionTitle("正在启动输入法核心…")
+        return
+    }
+    fun bool(key: String, def: Boolean) = values[key] as? Boolean ?: def
+    fun int(key: String, def: Int) = (values[key] as? Number)?.toInt() ?: def
+
+    SectionTitle("输出与标点")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        ToggleLine("简入繁出", "输出繁体中文字符", bool("tiger.traditional_output", false)) {
+            onSet("tiger.traditional_output", ConfigValue.Bool(it))
+        }
+        ToggleLine("中文智能标点", "中文模式下自动转换全角标点与配对引号", bool("tiger.smart_punctuation", true)) {
+            onSet("tiger.smart_punctuation", ConfigValue.Bool(it))
+        }
+        ToggleLine("中英混输自动空格", "中文与英文单词之间自动插入间隔空格", bool("tiger.pangu_spacing", true)) {
+            onSet("tiger.pangu_spacing", ConfigValue.Bool(it))
+        }
+        ToggleLine("快捷符号直接上屏", "唯一匹配的快捷符号无需选词直接上屏", bool("tiger.quick_symbol_auto_commit", true)) {
+            onSet("tiger.quick_symbol_auto_commit", ConfigValue.Bool(it))
+        }
+    }
+
+    SectionTitle("智能整句与习惯学习")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        ToggleLine("个人习惯学习", "记录主动选词与改错，随逻辑提交次数平滑衰减", bool("tiger.enable_user_learning", true)) {
+            onSet("tiger.enable_user_learning", ConfigValue.Bool(it))
+        }
+        ToggleLine("快码短语", "单码 / 3 码 / 4 码精确匹配直出常用高频词", bool("tiger.enable_fast_phrases", true)) {
+            onSet("tiger.enable_fast_phrases", ConfigValue.Bool(it))
+        }
+        ToggleLine("智能隔空补码（Smart Amend）", "句中低置信字位可一键补形码锁格重排", bool("tiger.enable_smart_amend", true)) {
+            onSet("tiger.enable_smart_amend", ConfigValue.Bool(it))
+        }
+        ToggleLine("疑点虚线标注", "在预编辑栏给低置信字位画淡色下虚线提示", bool("tiger.enable_suspect_underline", true)) {
+            onSet("tiger.enable_suspect_underline", ConfigValue.Bool(it))
+        }
+    }
+
+    SectionTitle("解码参数")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        SliderRow(
+            title = "每页候选数",
+            summary = "单页候选展示上限",
+            value = int("tiger.page_size", 8),
+            min = 4,
+            max = 16,
+            step = 1,
+            unit = "条",
+        ) { onSet("tiger.page_size", ConfigValue.Int(it.toLong())) }
+        SliderRow(
+            title = "解码束宽",
+            summary = "更大束宽提升长句召回，略增耗时（默认 48）",
+            value = int("tiger.beam_width", 48),
+            min = 16,
+            max = 96,
+            step = 8,
+        ) { onSet("tiger.beam_width", ConfigValue.Int(it.toLong())) }
+    }
+}
+
+// ── 手机键盘设置 ─────────────────────────────────────────────────
+
+@Composable
+private fun KeyboardPage(
+    values: Map<String, Any>,
+    onPut: (String, Any) -> Unit,
+) {
     val context = LocalContext.current
-    var diagnostics by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    fun bool(key: String, def: Boolean) = values[key] as? Boolean ?: def
+    fun int(key: String, def: Int) = (values[key] as? Number)?.toInt() ?: def
+    fun str(key: String, def: String) = values[key] as? String ?: def
+
+    SectionTitle("外观与布局")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        DropdownRow(
+            title = "深浅色主题",
+            options = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色"),
+            value = str("ui.android.theme", "system"),
+        ) { onPut("ui.android.theme", it) }
+        ToggleLine("蜂巢 5·5 布局（Hex）", "竖屏启用六边形大键面布局，支持全局左滑退格 / 右滑恢复", bool("ui.android.hex_layout", false)) {
+            onPut("ui.android.hex_layout", it)
+        }
+        DropdownRow(
+            title = "底行排法（26 键）",
+            options = listOf(
+                LayoutTweaks.BOTTOM_SPLIT to "标准（独立逗号与句号）",
+                LayoutTweaks.BOTTOM_SYM to "合并逗句号",
+                LayoutTweaks.BOTTOM_MERGE to "极简（合并符号与逗句号）",
+            ),
+            value = str("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
+        ) { onPut("ui.android.bottom_row", it) }
+        SliderRow("竖屏键行高", null, int("ui.android.row_height_portrait", 60), 44, 72, 2, "dp") {
+            onPut("ui.android.row_height_portrait", it)
+        }
+        SliderRow("横屏键行高", null, int("ui.android.row_height_landscape", 44), 36, 56, 2, "dp") {
+            onPut("ui.android.row_height_landscape", it)
+        }
+        SliderRow("底部额外留白", "适当垫高键盘，适配全面屏防误触", int("ui.android.keyboard_bottom_gap", 0), 0, 32, 2, "dp") {
+            onPut("ui.android.keyboard_bottom_gap", it)
+        }
+        SliderRow("左右额外留白", null, int("ui.android.keyboard_side_gap", 0), 0, 24, 2, "dp") {
+            onPut("ui.android.keyboard_side_gap", it)
+        }
+        DropdownRow(
+            title = "底部手势条避让",
+            options = listOf(
+                InputRootView.AVOID_AUTO to "自动（推荐）",
+                InputRootView.AVOID_GESTURE_NONE to "仅避三键导航栏",
+                InputRootView.AVOID_GESTURE_FULL to "全避手势区",
+                InputRootView.AVOID_NONE to "不避让",
+            ),
+            value = str("ui.android.nav_avoid", InputRootView.AVOID_AUTO),
+        ) { onPut("ui.android.nav_avoid", it) }
+    }
+
+    SectionTitle("候选栏与预编辑")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        DropdownRow(
+            title = "候选栏排布",
+            options = listOf(
+                CandidateBarLayout.MODE_SMART to "智能（短词横排，长句竖排）",
+                CandidateBarLayout.MODE_HORIZONTAL to "始终单行横排",
+                CandidateBarLayout.MODE_VERTICAL to "始终双行竖排",
+            ),
+            value = str("ui.android.candidate_bar_mode", CandidateBarLayout.MODE_SMART),
+        ) { onPut("ui.android.candidate_bar_mode", it) }
+        SliderRow("候选字号", null, int("ui.android.candidate_text_sp", 21), 16, 28, 1, "sp") {
+            onPut("ui.android.candidate_text_sp", it)
+        }
+        ToggleLine("候选编码注释", "候选词右侧显示提示编码", bool("ui.android.candidate_comment", true)) {
+            onPut("ui.android.candidate_comment", it)
+        }
+        ToggleLine("候选分隔线", null, bool("ui.android.candidate_divider", true)) {
+            onPut("ui.android.candidate_divider", it)
+        }
+        ToggleLine("显示翻页页码", null, bool("ui.android.candidate_page_no", false)) {
+            onPut("ui.android.candidate_page_no", it)
+        }
+        ToggleLine("内联预编辑", "将输入编码同步写入输入框组合区", bool("ui.android.inline_preedit", false)) {
+            onPut("ui.android.inline_preedit", it)
+        }
+        ToggleLine("工具栏图标圆底", null, bool("ui.android.toolbar_icon_chip", false)) {
+            onPut("ui.android.toolbar_icon_chip", it)
+        }
+    }
+
+    SectionTitle("单手模式")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        DropdownRow(
+            title = "单手模式",
+            options = listOf(OneHandStrip.OFF to "关闭", OneHandStrip.LEFT to "靠左", OneHandStrip.RIGHT to "靠右"),
+            value = str("ui.android.one_hand", OneHandStrip.OFF),
+        ) { mode ->
+            onPut("ui.android.one_hand", mode)
+            if (mode != OneHandStrip.OFF) onPut("ui.android.one_hand_last", mode)
+        }
+        SliderRow("单手键盘宽度", "也可在单手侧栏上直接左右拖动调节", int("ui.android.one_hand_width", OneHandStrip.DEFAULT_WIDTH_PERCENT), 60, 90, 5, "%") {
+            onPut("ui.android.one_hand_width", it)
+        }
+    }
+
+    SectionTitle("英文滑行（FUTO Swipe）与英文辅助")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        val glideOn = bool("ui.android.glide_typing", true)
+        ToggleLine("英文滑行输入", "英文模式下在字母键间连续滑动直接出词（支持 26 键与蜂巢）", glideOn) {
+            onPut("ui.android.glide_typing", it)
+        }
+        ToggleLine("显示滑行轨迹", null, bool("ui.android.glide_trail", true), enabled = glideOn) {
+            onPut("ui.android.glide_trail", it)
+        }
+        ToggleLine("滑行实时预览", "拖动时在候选栏实时预览当前最佳词", bool("ui.android.glide_preview", true), enabled = glideOn) {
+            onPut("ui.android.glide_preview", it)
+        }
+        ToggleLine("英文句首自动大写", null, bool("ui.android.auto_cap", true)) {
+            onPut("ui.android.auto_cap", it)
+        }
+        ToggleLine("英文词后自动补空格", null, bool("ui.android.auto_space", true)) {
+            onPut("ui.android.auto_space", it)
+        }
+    }
+
+    SectionTitle("手势与按键反馈")
+    Card(modifier = Modifier.fillMaxWidth()) {
+        ToggleLine("字母键上滑角标", "在字母键顶部显示数字与副符号提示", bool("ui.android.show_swipe_hints", true)) {
+            onPut("ui.android.show_swipe_hints", it)
+        }
+        ToggleLine("上滑输入副字符", null, bool("ui.android.gesture_swipe_symbols", true)) {
+            onPut("ui.android.gesture_swipe_symbols", it)
+        }
+        ToggleLine("空格横滑移光标", null, bool("ui.android.gesture_space_cursor", true)) {
+            onPut("ui.android.gesture_space_cursor", it)
+        }
+        ToggleLine("退格滑动手势", "左滑扩选删词、上滑删光标前 / 清空、下滑恢复刚删内容", bool("ui.android.gesture_backspace_select", true)) {
+            onPut("ui.android.gesture_backspace_select", it)
+        }
+        DropdownRow(
+            title = "长按空格动作",
+            options = listOf("none" to "无", "switch_ime" to "切换输入法", "voice" to "语音输入"),
+            value = str("ui.android.space_long_press", "none"),
+        ) { onPut("ui.android.space_long_press", it) }
+        SliderRow("长按判定时长", null, int("ui.android.long_press_delay", 300), 180, 600, 20, "ms") {
+            onPut("ui.android.long_press_delay", it)
+        }
+        ToggleLine("按键预览气泡", null, bool("ui.android.key_preview", false)) {
+            onPut("ui.android.key_preview", it)
+        }
+        ToggleLine("触屏分号进快捷输入", null, bool("ui.android.touch_quick_input", false)) {
+            onPut("ui.android.touch_quick_input", it)
+        }
+        val hapticOn = bool("ui.android.haptic", true)
+        ToggleLine("按键振动", null, hapticOn) {
+            onPut("ui.android.haptic", it)
+            KeyHaptics.preview(context, view)
+        }
+        SliderRow("振动强度", null, int("ui.android.haptic_strength", KeyHaptics.DEFAULT_STRENGTH), 5, 100, 5, "%", enabled = hapticOn) {
+            onPut("ui.android.haptic_strength", it)
+            KeyHaptics.preview(context, view)
+        }
+        ToggleLine("按键音", "跟随系统触摸音量", bool("ui.android.sound", false)) {
+            onPut("ui.android.sound", it)
+        }
+    }
+}
+
+// ── 关于与重置 ───────────────────────────────────────────────────
+
+@Composable
+private fun AboutPage(
+    versionName: String,
+    onOpenPrivacy: () -> Unit,
+    onResetDone: () -> Unit,
+) {
+    var showLicenses by rememberSaveable { mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth()) {
         BasicComponent(
             title = "虎码整句输入法",
             summary = "Tiger Mixed IME · 版本 $versionName",
             startAction = { WindInputLogo(Modifier.padding(end = 14.dp).size(40.dp)) },
         )
-        NavRow(SUB_PRIVACY, "100% 离线运行，无网络权限，数据只存本机", icon = SettingsIcons.privacy) {
-            onOpenSub(SUB_PRIVACY)
-        }
-        NavRow("反馈问题", "在 GitHub 提交问题或建议", icon = SettingsIcons.feedback) {
-            Diagnostics.openIssues(context)
-        }
-        NavRow("诊断信息", "导出日志，附在反馈里", icon = SettingsIcons.diagnostics) { diagnostics = true }
-        NavRow("英文滑行技术", "英文滑行输入由 FUTO Swipe 技术驱动", icon = SettingsIcons.page("Info"))
+        NavRow(SUB_PRIVACY, "100% 离线运行，无网络权限，数据只存本机", icon = SettingsIcons.privacy, onClick = onOpenPrivacy)
+        NavRow("英文滑行技术", "英文滑行输入由 FUTO Swipe 技术驱动", icon = SettingsIcons.about)
         NavRow(
             if (showLicenses) "开源许可 ▴" else "开源许可 ▾",
-            "词库与程序库的来源和许可证",
+            "GPL-3.0 / MPL-2.0 / FUTO-Model-Weights-1.0 等随包声明",
             icon = SettingsIcons.licenses,
         ) { showLicenses = !showLicenses }
     }
     if (showLicenses) LicensesSection()
-    if (diagnostics) DiagnosticsDialog(versionName) { diagnostics = false }
+    ResetSection(onResetDone)
 }
 
-// ── 通用行（miuix-preference）────────────────────────────────────
+// ── 共享基础行与对话框 ───────────────────────────────────────────
 
 @Composable
 internal fun SectionTitle(text: String) = SmallTitle(text)
 
-/** 行首图标：统一大小与色调 */
-@Composable
-private fun RowIcon(icon: ImageVector) {
-    Icon(
-        imageVector = icon,
-        contentDescription = null,
-        modifier = Modifier.padding(end = 14.dp).size(24.dp),
-        tint = MiuixTheme.colorScheme.onBackground,
-    )
-}
-
-/**
- * 标题 + 摘要的行。[onClick] 为 null 时是纯展示行（无箭头、不可点）；
- * [highlight] 把摘要染成强调色（「开始使用」里没完成的那一步）。
- */
 @Composable
 internal fun NavRow(
     title: String,
     summary: String?,
     icon: ImageVector? = null,
     highlight: Boolean = false,
-    /** 分栏左栏的当前页：常显按下态 */
-    selected: Boolean = false,
     onClick: (() -> Unit)? = null,
 ) {
-    val start: (@Composable () -> Unit)? = icon?.let { { RowIcon(it) } }
+    val start: (@Composable () -> Unit)? = icon?.let {
+        {
+            Icon(
+                imageVector = it,
+                contentDescription = null,
+                modifier = Modifier.padding(end = 14.dp).size(24.dp),
+                tint = MiuixTheme.colorScheme.onBackground,
+            )
+        }
+    }
     val summaryColor = if (highlight) {
-        top.yukonga.miuix.kmp.basic.BasicComponentDefaults.summaryColor(color = MiuixTheme.colorScheme.primary)
+        BasicComponentDefaults.summaryColor(color = MiuixTheme.colorScheme.primary)
     } else {
-        top.yukonga.miuix.kmp.basic.BasicComponentDefaults.summaryColor()
+        BasicComponentDefaults.summaryColor()
     }
     if (onClick != null) {
         ArrowPreference(
@@ -1405,238 +735,138 @@ internal fun NavRow(
             summaryColor = summaryColor,
             startAction = start,
             onClick = onClick,
-            holdDownState = selected,
         )
     } else {
-        BasicComponent(title = title, summary = summary?.ifEmpty { null }, summaryColor = summaryColor, startAction = start)
-    }
-}
-
-/** 单选的一行：选中项右侧打勾（方案、双拼布局） */
-@Composable
-private fun ChoiceRow(title: String, selected: Boolean, onClick: () -> Unit, summary: String? = null) {
-    RadioButtonPreference(
-        title = title,
-        summary = summary,
-        selected = selected,
-        onClick = onClick,
-        radioButtonLocation = RadioButtonLocation.End,
-    )
-}
-
-/**
- * 单选设置项：一行，右侧显示当前值，点开是下拉菜单。此前把选项全部摊开成多行打勾，
- * 一个三选一就占四行，二级页一屏装不下；下拉保持一项一行。
- */
-@Composable
-private fun SelectRow(item: SettingItem, value: String, enabled: Boolean = true, onValueChange: (String) -> Unit) {
-    val labels = item.options.map { it.second }
-    val index = item.options.indexOfFirst { it.first == value }.coerceAtLeast(0)
-    // 下拉组件的标题没有后插槽，ⓘ 由 WithTitleInfo 叠在标题后面
-    WithTitleInfo(item.title, item.detail) {
-        WindowDropdownPreference(
-            items = labels,
-            selectedIndex = index,
-            title = item.title,
-            summary = item.summary,
-            enabled = enabled,
-            onSelectedIndexChange = { i -> item.options.getOrNull(i)?.let { onValueChange(it.first) } },
+        BasicComponent(
+            title = title,
+            summary = summary?.ifEmpty { null },
+            summaryColor = summaryColor,
+            startAction = start,
         )
     }
 }
 
-/**
- * 数值项：标题与当前值一行，下面一条滑块。拖动时只改本地草稿（预览跟着变），
- * 松手才写入——拖一下就写几十次配置文件没有意义。
- * 带 [SettingItem.preview] 的项在拖动后显示预览：行高画出四行键，字号写一行候选。
- */
-@Composable
-private fun IntRow(
-    item: SettingItem,
-    value: Int,
-    enabled: Boolean = true,
-    previewSide: String = OneHandStrip.RIGHT,
-    onValueChange: (Int) -> Unit,
-) {
-    val min = item.min ?: 0
-    val max = item.max ?: 100
-    var draft by remember(value) { mutableIntStateOf(value) }
-    var touched by remember { mutableStateOf(false) }
-    Column(modifier = Modifier.fillMaxWidth().padding(16.dp).alpha(if (enabled) 1f else DISABLED_ALPHA)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                TitleWithInfo(item)
-                item.summary?.let {
-                    Text(
-                        text = it,
-                        style = MiuixTheme.textStyles.body2,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
-                }
-            }
-            Text(text = if (item.unit != null) "$draft ${item.unit}" else draft.toString())
-        }
-        Slider(
-            value = draft.toFloat(),
-            onValueChange = {
-                draft = snapToStep(it, min, max, item.step)
-                touched = true
-            },
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-            enabled = enabled,
-            valueRange = min.toFloat()..max.toFloat(),
-            steps = ((max - min) / item.step - 1).coerceAtLeast(0),
-            onValueChangeFinished = { if (draft != value) onValueChange(draft) },
-        )
-        when (item.preview) {
-            "keyboard_rows" -> if (touched) KeyboardRowsPreview(draft)
-            "candidate_text" -> CandidateTextPreview(draft)
-            "one_hand_width" -> OneHandWidthPreview(draft, previewSide)
-        }
-    }
-}
-
-/** 滑块值吸附到步长网格上（min 起算） */
-internal fun snapToStep(raw: Float, min: Int, max: Int, step: Int): Int {
-    val s = step.coerceAtLeast(1)
-    val snapped = min + Math.round((raw - min) / s) * s
-    return snapped.coerceIn(min, max)
-}
-
-/** 按所选行高（dp，真实尺寸）画四行键：10 / 9 / 9 / 5 个，只为让人看出键盘有多高 */
-@Composable
-private fun KeyboardRowsPreview(rowHeightDp: Int) {
-    val keyColor = MiuixTheme.colorScheme.dividerLine
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 12.dp)
-            .height((rowHeightDp * PREVIEW_ROWS.size).dp),
-    ) {
-        val rowH = size.height / PREVIEW_ROWS.size
-        val gap = 3.dp.toPx()
-        PREVIEW_ROWS.forEachIndexed { r, keys ->
-            val slot = size.width / 10f
-            val indent = (10 - keys) * slot / 2
-            for (k in 0 until keys) {
-                drawRoundRect(
-                    color = keyColor,
-                    topLeft = Offset(indent + k * slot + gap, r * rowH + gap),
-                    size = Size(slot - gap * 2, rowH - gap * 2),
-                    cornerRadius = CornerRadius(4.dp.toPx()),
-                )
-            }
-        }
-    }
-}
-
-private val PREVIEW_ROWS = listOf(10, 9, 9, 5)
-
-/** 单手宽度预览对齐方向：优先当前开启方向，关闭时沿用上次记忆方向，未用过默认右手 */
-internal fun resolveOneHandPreviewSide(mode: String?, lastSide: String?): String = when (mode) {
-    OneHandStrip.LEFT, OneHandStrip.RIGHT -> mode
-    else -> lastSide?.takeIf { it == OneHandStrip.LEFT || it == OneHandStrip.RIGHT } ?: OneHandStrip.RIGHT
-}
-
-/** 按所选单手键盘宽度占比（60%～90%）画一整屏的缩略示意：键盘区与侧栏按实际比例切分 */
-@Composable
-private fun OneHandWidthPreview(widthPercent: Int, side: String) {
-    val colors = MiuixTheme.colorScheme
-    val bgColor = colors.secondaryContainer
-    val keyColor = colors.primary.copy(alpha = 0.28f)
-    val stripBtnColor = colors.dividerLine
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 12.dp)
-            .height(64.dp),
-    ) {
-        val frameRadius = CornerRadius(8.dp.toPx())
-        drawRoundRect(color = bgColor, size = size, cornerRadius = frameRadius)
-
-        val pad = 4.dp.toPx()
-        val innerW = (size.width - pad * 2).coerceAtLeast(0f)
-        val innerH = (size.height - pad * 2).coerceAtLeast(0f)
-        val kbW = innerW * OneHandStrip.keyboardFraction(widthPercent)
-        val stripW = (innerW - kbW).coerceAtLeast(0f)
-        val leftMode = side == OneHandStrip.LEFT
-        val kbX = if (leftMode) pad else pad + stripW
-        val stripX = if (leftMode) pad + kbW else pad
-
-        val rowH = innerH / PREVIEW_ROWS.size
-        val keyGap = 1.5.dp.toPx()
-        val keyRadius = CornerRadius(2.5.dp.toPx())
-        PREVIEW_ROWS.forEachIndexed { r, keys ->
-            val slot = kbW / 10f
-            val indent = (10 - keys) * slot / 2f
-            for (k in 0 until keys) {
-                val w = (slot - keyGap * 2).coerceAtLeast(1f)
-                val h = (rowH - keyGap * 2).coerceAtLeast(1f)
-                drawRoundRect(
-                    color = keyColor,
-                    topLeft = Offset(kbX + indent + k * slot + keyGap, pad + r * rowH + keyGap),
-                    size = Size(w, h),
-                    cornerRadius = keyRadius,
-                )
-            }
-        }
-
-        val btnPadH = (stripW * 0.16f).coerceIn(1.5.dp.toPx(), 6.dp.toPx())
-        val btnW = (stripW - btnPadH * 2).coerceAtMost(24.dp.toPx()).coerceAtLeast(2.dp.toPx())
-        val btnX = stripX + (stripW - btnW) / 2f
-        val btnGapV = 3.dp.toPx()
-        val btnH = ((innerH - btnGapV * 4) / 3f).coerceAtLeast(4.dp.toPx())
-        for (i in 0 until 3) {
-            drawRoundRect(
-                color = stripBtnColor,
-                topLeft = Offset(btnX, pad + btnGapV + i * (btnH + btnGapV)),
-                size = Size(btnW, btnH),
-                cornerRadius = CornerRadius(3.dp.toPx()),
-            )
-        }
-    }
-}
-
-@Composable
-private fun CandidateTextPreview(textSp: Int) {
-    Text(
-        text = "清风 输入法 候选 示例",
-        modifier = Modifier.padding(top = 12.dp),
-        fontSize = textSp.sp,
-    )
-}
-
-/** 标题 + 说明 + 开关的一行；整行可点 */
 @Composable
 internal fun ToggleLine(
     title: String,
     summary: String?,
     checked: Boolean,
     enabled: Boolean = true,
-    detail: String? = null,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    // ⓘ 叠在标题后面（点它只看说明，不会顺带拨动开关）
-    WithTitleInfo(title, detail) {
-        SwitchPreference(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            title = title,
-            summary = summary,
+    SwitchPreference(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        title = title,
+        summary = summary,
+        enabled = enabled,
+    )
+}
+
+@Composable
+private fun DropdownRow(
+    title: String,
+    options: List<Pair<String, String>>,
+    value: String,
+    summary: String? = null,
+    enabled: Boolean = true,
+    onValueChange: (String) -> Unit,
+) {
+    val labels = options.map { it.second }
+    val index = options.indexOfFirst { it.first == value }.coerceAtLeast(0)
+    WindowDropdownPreference(
+        items = labels,
+        selectedIndex = index,
+        title = title,
+        summary = summary,
+        enabled = enabled,
+        onSelectedIndexChange = { i -> options.getOrNull(i)?.let { onValueChange(it.first) } },
+    )
+}
+
+@Composable
+private fun SliderRow(
+    title: String,
+    summary: String?,
+    value: Int,
+    min: Int,
+    max: Int,
+    step: Int,
+    unit: String? = null,
+    enabled: Boolean = true,
+    onValueChange: (Int) -> Unit,
+) {
+    var draft by remember(value) { mutableIntStateOf(value.coerceIn(min, max)) }
+    Column(modifier = Modifier.fillMaxWidth().padding(16.dp).alpha(if (enabled) 1f else 0.4f)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = title, style = MiuixTheme.textStyles.headline1, fontWeight = FontWeight.Medium)
+                if (!summary.isNullOrEmpty()) {
+                    Text(
+                        text = summary,
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+            Text(text = if (unit != null) "$draft $unit" else draft.toString())
+        }
+        Slider(
+            value = draft.toFloat(),
+            onValueChange = { raw ->
+                val s = step.coerceAtLeast(1)
+                draft = (min + ((raw - min) / s).roundToInt() * s).coerceIn(min, max)
+            },
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             enabled = enabled,
+            valueRange = min.toFloat()..max.toFloat(),
+            steps = ((max - min) / step.coerceAtLeast(1) - 1).coerceAtLeast(0),
+            onValueChangeFinished = { if (draft != value) onValueChange(draft) },
         )
     }
 }
 
-/** 自己画标题的行（数值、文本框）：标题后面紧跟 ⓘ */
 @Composable
-internal fun TitleWithInfo(item: SettingItem) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        // 字体照 miuix 的 BasicComponent（标题 headline1 + Medium、说明 body2），与开关行、下拉行一致
-        Text(text = item.title, style = MiuixTheme.textStyles.headline1, fontWeight = FontWeight.Medium)
-        item.detail?.let { InfoButton(item.title, it) }
+internal fun ConfirmDialog(
+    title: String,
+    text: String,
+    confirmText: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    danger: Boolean = false,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(Modifier.padding(horizontal = 20.dp).fillMaxWidth()) {
+            Column(Modifier.padding(20.dp)) {
+                Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(12.dp))
+                Text(text)
+                Spacer(Modifier.height(16.dp))
+                DialogButtons {
+                    TextButton(text = "取消", onClick = onDismiss)
+                    TextButton(
+                        text = confirmText,
+                        onClick = onConfirm,
+                        colors = if (danger) {
+                            ButtonDefaults.textButtonColors(
+                                color = MiuixTheme.colorScheme.error,
+                                textColor = MiuixTheme.colorScheme.onError,
+                            )
+                        } else {
+                            ButtonDefaults.textButtonColorsPrimary()
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
-/** 不可用行（数值行自己画，没有组件自带的灰态）的透明度 */
-private const val DISABLED_ALPHA = 0.4f
+@Composable
+private fun DialogButtons(content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        content = content,
+    )
+}

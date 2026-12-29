@@ -21,7 +21,7 @@ internal fun privacyPolicy(): List<Pair<String, String>> = listOf(
         "· 输入法服务（BIND_INPUT_METHOD）：Android 系统输入法框架所需的绑定权限\n" +
         "本应用不申请网络、存储、通讯录、麦克风或位置权限。",
     "数据只存本地" to
-        "个人习惯学习（user_habits.db）、解码配置（config.json）、本地剪贴板历史、键盘设置与崩溃栈均只保存在本机应用目录中。" +
+        "个人习惯学习（user_habits.db）、解码配置（config.json）、键盘设置与崩溃栈均只保存在本机应用目录中。" +
         "在密码框或无痕模式下，引擎自动暂停个人习惯学习，不记录词频或输入历史。",
     "开源许可" to
         "本应用基于 WindInputAndroid（MPL-2.0）开源前端壳二次开发，后端由纯 Rust 的 tiger-mixed-ime（tiger-core）驱动。",

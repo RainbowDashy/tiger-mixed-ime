@@ -1,14 +1,7 @@
 package com.windinput.ime.keyboard
 
-import com.windinput.ime.skin.SkinGeometry
-
-import com.windinput.ime.keyboard.keymap.KeyOutput
-
 /**
- * 键位模型与内置 qwerty 布局。
- *
- * 占位实现：布局暂以代码内置；后续迁移为 TOML 布局定义文件
- * （与配置文件家族格式统一，见 docs/architecture.md §4.1）。
+ * 键位模型与内置 qwerty / symbols / number / hex 布局。
  */
 sealed interface KeyAction {
     /** 字符键：小写形态，Shift 态由视图层换算 */
@@ -21,19 +14,12 @@ sealed interface KeyAction {
 
     /**
      * 中英切换（底栏，回车左侧）。
-     *
-     * 点击 = 在中文方案与**英文方案**之间切换。用英文方案而非「系统英文模式」是有意的：
-     * 后者只是把字母直通给宿主、没有候选，而移动端打英文很依赖词库补全。
-     * 长按 = 打开快捷面板做其它切换（方案 / 标点 / 全半角 / 简繁）。
+     * 点击 = 在中文方案与英文方案之间切换；长按 = 方案切换菜单。
      */
     data object SwitchLang : KeyAction
 
-    /** 打开表情面板（123 层底栏） */
-    data object Emoji : KeyAction
-
     /**
-     * 原样上屏，**不经引擎**。用于九宫格数字键盘和 123 层的半角句点：那里要的就是
-     * 键面上那个字符，中文模式下也不能被引擎转成「。」，有编码时数字也不能变成选词。
+     * 原样上屏，**不经引擎**。用于九宫格数字键盘和 123 层的半角句点。
      */
     data class Commit(val text: String) : KeyAction
 
@@ -42,15 +28,6 @@ sealed interface KeyAction {
 
     /** 切到九宫格数字键盘（123 层的「1234」键） */
     data object NumberPad : KeyAction
-
-    /**
-     * 九宫格拼音的编码键：[key] 是上报给核心的键字符（`2`-`9`，分词键是 `'`），
-     * 进编码缓冲，不是数字。上滑出的真数字走 [Commit]（见 KeyboardView 上滑分支）。
-     */
-    data class Keypad(val key: Char) : KeyAction
-
-    /** 重输：清掉正在组的编码（九宫格右列） */
-    data object ClearInput : KeyAction
 
     /** 智能隔空补码：触发/轮转疑点（外接键盘 `Tab` 与触屏「补码」芯片共用） */
     data object Tab : KeyAction
@@ -64,10 +41,7 @@ sealed interface KeyAction {
     /** 单步退出补码 / 撤销刚闭合 2 码 / 清空预编辑（外接键盘 `Esc`） */
     data object Escape : KeyAction
 
-    /**
-     * 占位空白：不绘制、不响应。用于第 2 行两侧各缩进半个键（大众布局）。
-     * 落在空白里的触点归最近的键（见 KeyboardView.findBounds），边缘不会点空。
-     */
+    /** 占位空白：不绘制、不响应。 */
     data object Spacer : KeyAction
 }
 
@@ -90,22 +64,12 @@ data class KeyDef(
     val enSwipeUp: Char? = null,
     /** 纵向占几行（数字键盘的「换行」占两行）；下面那一行同一位置要放等宽的占位空白 */
     val rowSpan: Int = 1,
-    /** 强调色键面（123 层、数字键盘左下角的返回键，两家都用强调色） */
+    /** 强调色键面（123 层、数字键盘左下角的返回键） */
     val isAccent: Boolean = false,
-    /**
-     * 稳定 id（用户键位覆盖的锚点），规则见 [LayoutIds]。构造处不必写：解析布局 / 内置布局出口统一补齐；
-     * 空串 = 尚未分配。只是标识，不参与任何绘制与手势逻辑。
-     */
+    /** 稳定 id，规则见 [LayoutIds] */
     val id: String = "",
-    /** 用户键位覆盖带来的点按输出（仅对底行辅助键与标点键生效）；null = 走原有 action */
-    val tapOut: KeyOutput? = null,
-    /**
-     * 用户键位覆盖带来的上滑输出（keymap.toml）：多字符文本或功能动作。单字符覆盖直接落在 [swipeUp]
-     * （走原有路径），所以出厂布局里它恒为 null。非 null 时 [swipeUp] / [enSwipeUp] 已被清空。
-     */
-    val upOut: KeyOutput? = null,
-    /** 用户键位覆盖带来的下滑输出；出厂布局没有下滑，恒为 null = 无下滑手势 */
-    val downOut: KeyOutput? = null,
+    /** 功能键上滑动作（Hex 5·5：`caps_lock` / `symbol_page` / `symbol_layer`） */
+    val upFunc: String? = null,
 ) {
     /** 按当前模式取点按输出的字符；非字符键为 null */
     fun textFor(english: Boolean): Char? =
@@ -162,47 +126,25 @@ object KeyboardDimens {
     /** 空格移光标 / 退格扩选的步进距离（dp） */
     const val CURSOR_STEP_DP = 12f
 
-    /**
-     * 当前生效的几何（皮肤 + 用户调节），由 Service 在构造输入视图前注入（与 [rowHeightDp] 同一种
-     * 「Service 注入、视图取用」的模式）。默认值 = 出厂常量，所以不动设置的人看到的键盘与此前逐像素一致。
-     * 键盘与面板（符号页、编辑面板）都从这里取数，两边才对得齐。
-     */
-    @Volatile
-    var geometry: SkinGeometry = SkinGeometry()
+    /** 键与键横向间隙的一半（dp）：两键之间共 5.4dp */
+    const val KEY_GAP_DP = 2.7f
 
-    /** 键帽高度的下限（dp）：再矮就没法点了。旧版横屏行高最低 36dp，所以不能卡 40 */
-    const val MIN_KEY_HEIGHT_DP = 36f
-
-    // ── 键帽几何：KeyboardView 画键与面板里的键帽格子（符号页）共用，两边才对得齐 ──
-
-    /** 键与键横向间隙的一半（dp）：默认两键之间共 5.4dp */
-    val KEY_GAP_DP: Float get() = geometry.keyGapHalfDp
-
-    /** 键区离视图左右边缘的留白（dp）：加上半个键间隙，首末键离屏幕边约 16px，不贴边、少误点 */
-    val EDGE_PAD_DP: Float get() = geometry.edgePadDp
+    /** 键区离视图左右边缘的留白（dp） */
+    const val EDGE_PAD_DP = 3.4f
 
     /** 键帽圆角（dp）；实际绘制再按键帽高度钳到半高以内，见 [keyRadiusPx] */
-    val KEY_RADIUS_DP: Float get() = geometry.keyRadiusDp
+    const val KEY_RADIUS_DP = 8f
 
-    /** 键帽高度（dp）：只在行间距未被用户固定时参与（行高减它 = 行间距，默认 60 − 51 = 9dp） */
-    val KEY_HEIGHT_DP: Float get() = geometry.keyHeightDp
+    /** 键帽高度（dp）：行高减它 = 行间距（默认 60 − 51 = 9dp） */
+    const val KEY_HEIGHT_DP = 51f
 
-    /**
-     * 键与键纵向间隙的一半（px）。
-     * - 行间距没被固定（默认）：沿用旧推导「行高减键帽高」，至少 2dp——旧用户调过行高的观感不变；
-     * - 行间距被固定（用户在外观里调过）：间隙就是它，键帽高 = 行高 − 间隙，并保证键帽不低于
-     *   [MIN_KEY_HEIGHT_DP]、间隙不小于 2dp。调间距不改行高，所以整体高度不变。
-     */
+    /** 键与键纵向间隙的一半（px） */
     fun keyGapVPx(density: Float): Float {
         val min = 2 * density
-        if (!geometry.rowGapFixed) {
-            return (rowHeightPx(density) - KEY_HEIGHT_DP * density).coerceAtLeast(min) / 2
-        }
-        val max = (rowHeightPx(density) - MIN_KEY_HEIGHT_DP * density).coerceAtLeast(min)
-        return (geometry.rowGapDp * density).coerceIn(min, max) / 2
+        return (rowHeightPx(density) - KEY_HEIGHT_DP * density).coerceAtLeast(min) / 2
     }
 
-    /** 键帽圆角（px），钳到键帽半高以内（再大就是药丸形，不会画出怪形状） */
+    /** 键帽圆角（px），钳到键帽半高以内 */
     fun keyRadiusPx(density: Float): Float {
         val keyHeight = rowHeightPx(density) - 2 * keyGapVPx(density)
         return (KEY_RADIUS_DP * density).coerceIn(0f, keyHeight / 2)
@@ -303,8 +245,7 @@ object KeyboardLayouts {
         listOf(
             KeyDef("符号", KeyAction.SymbolPage, widthWeight = 1.35f, isSpecial = true),
             KeyDef("返回", KeyAction.SwitchSymbols, widthWeight = 1.15f, isSpecial = true, isAccent = true),
-            KeyDef("☺", KeyAction.Emoji, isSpecial = true),
-            KeyDef("空格", KeyAction.Space, widthWeight = 5.1f),
+            KeyDef("空格", KeyAction.Space, widthWeight = 6.1f),
             KeyDef("换行", KeyAction.Enter, widthWeight = 1.4f, isSpecial = true),
         ),
     ))
@@ -334,41 +275,6 @@ object KeyboardLayouts {
     ))
 
     /**
-     * 九宫格编码键：上滑出数字；长按气泡同全键盘字母键的排法——左边大写、中间数字（初始选中，
-     * 长按不动抬手即出数字）、右边小写，选中即原样上屏
-     */
-    private fun keypad(key: Char, label: String, digit: Char) = KeyDef(
-        label,
-        KeyAction.Keypad(key),
-        widthWeight = 1.4f,
-        swipeUp = digit,
-        longPress = label.uppercase() + digit + label.lowercase(),
-        longPressInitial = label.length,
-    )
-
-    /**
-     * 九宫格拼音（中文拼音方案在键盘列表里选了九宫格时代替字母层），按主流九键排布：
-     * 左列同数字键盘是占位空白，视图在那里画可滚动的标点列；右列 ⌫、重输、0，右下角是换行；
-     * 底行 符号、123、空格、中英、换行。`2`-`9` 上滑出数字；「分词」组码时切音节，空闲时在
-     * 候选栏列出 @# 等符号（键面 @#）。
-     */
-    val t9: List<List<KeyDef>> = LayoutIds.assign(listOf(
-        listOf(sideSpacer, keypad('\'', "分词", '1').copy(longPress = "1", longPressInitial = 0), keypad('2', "ABC", '2'),
-            keypad('3', "DEF", '3'), KeyDef("⌫", KeyAction.Backspace, isSpecial = true)),
-        listOf(sideSpacer, keypad('4', "GHI", '4'), keypad('5', "JKL", '5'), keypad('6', "MNO", '6'),
-            KeyDef("重输", KeyAction.ClearInput, isSpecial = true)),
-        listOf(sideSpacer, keypad('7', "PQRS", '7'), keypad('8', "TUV", '8'), keypad('9', "WXYZ", '9'),
-            KeyDef("0", KeyAction.Commit("0"), isSpecial = true)),
-        listOf(
-            KeyDef("符号", KeyAction.SymbolPage, isSpecial = true),
-            KeyDef("123", KeyAction.SwitchSymbols, isSpecial = true),
-            KeyDef("空格", KeyAction.Space, widthWeight = 2.2f),
-            KeyDef("中英", KeyAction.SwitchLang, isSpecial = true),
-            KeyDef("换行", KeyAction.Enter, isSpecial = true),
-        ),
-    ))
-
-    /**
      * Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键）。
      * 偶数行偏移 0.0、奇数行偏移 0.5；带右侧独立退格键（兼容 FUTO 滑行，同时中文模式保留全局左滑退格 / 右滑恢复）。
      * 功能键滑动：`⇧` 上滑大写锁定、`中英` 上滑分类符号页、`123` 默认九宫格数字键盘、上滑全键盘数字 / 符号。
@@ -388,11 +294,11 @@ object KeyboardLayouts {
         buildList {
             addAll(charKeys("xvn", ")_/"))
             add(KeyDef(";", KeyAction.Text(';'), swipeUp = '^', longPress = "^"))
-            add(KeyDef("中英", KeyAction.SwitchLang, isSpecial = true, upOut = KeyOutput.Func("symbol_page")))
+            add(KeyDef("中英", KeyAction.SwitchLang, isSpecial = true, upFunc = "symbol_page"))
         },
         listOf(
-            KeyDef("123", KeyAction.NumberPad, isSpecial = true, upOut = KeyOutput.Func("symbol_layer")),
-            KeyDef("⇧", KeyAction.Shift, isSpecial = true, upOut = KeyOutput.Func("caps_lock")),
+            KeyDef("123", KeyAction.NumberPad, isSpecial = true, upFunc = "symbol_layer"),
+            KeyDef("⇧", KeyAction.Shift, isSpecial = true, upFunc = "caps_lock"),
             KeyDef(",", KeyAction.Text(','), swipeUp = '?', longPress = ",<;:\"'\\"),
             KeyDef(".", KeyAction.Text('.'), swipeUp = '!', longPress = ".>?!^"),
             KeyDef("换行", KeyAction.Enter, isSpecial = true),

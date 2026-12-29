@@ -2,7 +2,6 @@ package com.windinput.ime.keyboard
 
 import android.util.Log
 import com.windinput.ime.core.DataDirs
-import com.windinput.ime.keyboard.keymap.KeyOutput
 import org.tomlj.Toml
 import org.tomlj.TomlArray
 import org.tomlj.TomlTable
@@ -36,22 +35,11 @@ class LayoutRepository(private val resolve: (String) -> File?) {
 
     private val cache = HashMap<String, Parsed>()
 
-    /** 九宫格拼音布局的文件 id（不是独立的层：开了九宫格时代替字母层，见 [t9Rows]） */
-    private val t9Id = "t9"
-
     /** Hex 5·5 蜂巢布局的文件 id（选了蜂巢布局时代替字母层，见 [hexRows]） */
     private val hexId = "hex"
 
-    /**
-     * 某一层的键位。解析结果按层缓存：此前每次调用都读盘 + 整份 TOML 解析（tomlj 走 ANTLR，
-     * 首次还要加载一大批类），首次弹键盘就在主线程上花去一百多毫秒，之后每切一次层（123、
-     * 数字键盘、回字母）再解析一遍。
-     */
     fun rows(layer: KeyboardLayer): List<List<KeyDef>> =
         rowsOf(layerToId.getValue(layer)) { KeyboardLayouts.rows(layer) }
-
-    /** 九宫格拼音的键位（`layouts/t9.toml`，缺失或解析失败回落到内置） */
-    fun t9Rows(): List<List<KeyDef>> = rowsOf(t9Id) { KeyboardLayouts.t9 }
 
     /** Hex 5·5 蜂巢布局的键位（`layouts/hex.toml`，缺失或解析失败回落到内置） */
     fun hexRows(): List<List<KeyDef>> = rowsOf(hexId) { KeyboardLayouts.hex }
@@ -66,10 +54,9 @@ class LayoutRepository(private val resolve: (String) -> File?) {
         return load(id, file, builtin).also { cache[id] = Parsed(file?.path, modified, length, it) }
     }
 
-    /** 把各层与替代主布局都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
+    /** 把各层与蜂巢主布局都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
     fun prewarm() {
         for (layer in KeyboardLayer.entries) rows(layer)
-        t9Rows()
         hexRows()
     }
 
@@ -150,14 +137,11 @@ object LayoutParser {
             val longPress = entry.getString("long_press") ?: ""
             val longPressInitial = number(entry, "long_press_initial")?.toInt() ?: 0
             val swipeUp = entry.getString("swipe_up")?.firstOrNull()
-            val upOut = if (swipeUp == null) {
-                entry.getString("up_func")?.takeIf { it.isNotEmpty() }?.let(KeyOutput::Func)
+            val upFunc = if (swipeUp == null) {
+                entry.getString("up_func")?.takeIf { it.isNotEmpty() }
             } else {
                 null
             }
-            val swipeDown = entry.getString("swipe_down")?.firstOrNull()
-            val downOut: KeyOutput? = swipeDown?.let(KeyOutput::Char)
-                ?: entry.getString("down_func")?.takeIf { it.isNotEmpty() }?.let(KeyOutput::Func)
 
             val chars = entry.getString("chars")
             if (chars != null) {
@@ -176,22 +160,6 @@ object LayoutParser {
                         isSpecial = entry.getBoolean("special") ?: false,
                         enText = entry.getString("en_text")?.firstOrNull(),
                         rowSpan = rowSpan,
-                        id = entry.getString("id") ?: "",
-                    ),
-                )
-                continue
-            }
-
-            val keypad = entry.getString("keypad")
-            if (keypad != null) {
-                add(
-                    KeyDef(
-                        entry.getString("label") ?: keypad,
-                        KeyAction.Keypad(keypad.first()),
-                        width,
-                        swipeUp = swipeUp,
-                        longPress = longPress,
-                        longPressInitial = longPressInitial,
                         id = entry.getString("id") ?: "",
                     ),
                 )
@@ -224,23 +192,18 @@ object LayoutParser {
                 "space" -> KeyAction.Space
                 "switch_symbols" -> KeyAction.SwitchSymbols
                 "switch_lang" -> KeyAction.SwitchLang
-                "emoji" -> KeyAction.Emoji
                 "symbol_page" -> KeyAction.SymbolPage
                 "number_pad" -> KeyAction.NumberPad
-                "clear_input" -> KeyAction.ClearInput
                 else -> throw IllegalArgumentException("未知 action: $name")
             }
             val label = entry.getString("label")
                 ?: throw IllegalArgumentException("功能键缺少 label")
-            // 功能键缺省灰底；空格缺省画成字母键的白底（豆包 / 微信都是白空格）。`special` 显式覆盖：
-            // 九宫格里的小空格是灰的功能键。此前这里一律 isSpecial，字母层的长空格成了灰键
             val special = entry.getBoolean("special") ?: (action != KeyAction.Space)
             add(
                 KeyDef(
                     label, action, width, isSpecial = special, rowSpan = rowSpan, isAccent = accent,
                     id = entry.getString("id") ?: "",
-                    upOut = upOut,
-                    downOut = downOut,
+                    upFunc = upFunc,
                 ),
             )
         }

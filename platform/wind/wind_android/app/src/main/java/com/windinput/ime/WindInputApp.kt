@@ -14,11 +14,8 @@ import android.util.Log
 import com.windinput.ime.core.AssetsInstaller
 import com.windinput.ime.core.CrashLog
 import com.windinput.ime.core.DataDirs
-import com.windinput.ime.core.LegacyUserDataMigration
-import com.windinput.ime.core.MobileDirMigration
 import com.windinput.ime.core.RustCoreLoader
 import com.windinput.ime.core.RustSession
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class WindInputApp : Application() {
@@ -30,8 +27,6 @@ class WindInputApp : Application() {
     lateinit var dataDirs: DataDirs
         private set
 
-    private val ceMigrated = AtomicBoolean(false)
-
     override fun onCreate() {
         super.onCreate()
         CrashLog.install(this)
@@ -40,24 +35,9 @@ class WindInputApp : Application() {
                 StrictMode.ThreadPolicy.Builder().detectDiskReads().detectDiskWrites().penaltyLog().build(),
             )
         }
-        com.windinput.ime.settings.Diagnostics.registerExtraSection("触摸丢键统计") {
-            val k = com.windinput.ime.core.KeyDropStats.global
-            buildString {
-                appendLine(k.summary())
-                val fmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
-                for (e in k.recent()) {
-                    appendLine("${fmt.format(java.util.Date(e.timeMs))} ${e.reason}${e.detail?.let { " $it" } ?: ""}")
-                }
-            }.trimEnd()
-        }
-        com.windinput.ime.settings.Diagnostics.registerExtraSection("按键振动") {
-            com.windinput.ime.keyboard.KeyHaptics.diagnostics()
-        }
         dataDirs = DataDirs(this)
         dataDirs.ensureCreated()
-        if (dataDirs.isUnlocked) {
-            runCeMigrationsOnce()
-        } else {
+        if (!dataDirs.isUnlocked) {
             registerUnlockReceiver()
         }
         thread(name = "assets-install") {
@@ -75,26 +55,13 @@ class WindInputApp : Application() {
     internal fun onUserUnlockedAsync() {
         thread(name = "user-unlock-mount") {
             runCatching {
-                runCeMigrationsOnce()
+                dataDirs.ensureCreated()
                 dataDirs.unlockedUserDir?.let { userDir ->
                     RustSession.mountUserDirIfInitialized(userDir)
                 }
             }.onFailure { e ->
                 Log.e(TAG, "post-unlock user storage mount failed", e)
             }
-        }
-    }
-
-    private fun runCeMigrationsOnce() {
-        if (!dataDirs.isUnlocked || !ceMigrated.compareAndSet(false, true)) return
-        runCatching {
-            val userRoot = dataDirs.userRoot
-            LegacyUserDataMigration.run(filesDir, userRoot)
-            MobileDirMigration.run(userRoot)
-            dataDirs.ensureCreated()
-        }.onFailure { e ->
-            ceMigrated.set(false)
-            Log.w(TAG, "CE user data migration failed", e)
         }
     }
 

@@ -41,7 +41,7 @@ class QuickPanelWindow(
     interface Listener {
         fun onQuickCommand(cmd: EngineCmd)
 
-        /** 打开某个面板（表情/剪贴板/文本编辑/键盘选择） */
+        /** 打开某个面板（键盘选择） */
         fun onOpenPanel(target: Target)
 
         fun onOpenSettings()
@@ -84,7 +84,7 @@ class QuickPanelWindow(
         fun onToolbarItemFromPanel(item: ToolbarItem)
     }
 
-    enum class Target { EMOJI, CLIPBOARD, TEXT_EDIT, KEYBOARD_SELECT }
+    enum class Target { KEYBOARD_SELECT }
 
     internal companion object {
         const val COLUMNS = 4
@@ -297,9 +297,6 @@ class QuickPanelWindow(
         }
         add(PanelIcon.Glyph.QUICK_INPUT, "快捷输入", pin = ToolbarItem.QUICK_INPUT) { listener.onToolbarItemFromPanel(ToolbarItem.QUICK_INPUT) }
         add(PanelIcon.Glyph.KEYBOARD, "键盘", pin = ToolbarItem.KEYBOARD) { listener.onOpenPanel(Target.KEYBOARD_SELECT) }
-        add(PanelIcon.Glyph.EMOJI, "表情", pin = ToolbarItem.EMOJI) { listener.onOpenPanel(Target.EMOJI) }
-        add(PanelIcon.Glyph.CLIPBOARD, "剪贴板", pin = ToolbarItem.CLIPBOARD) { listener.onOpenPanel(Target.CLIPBOARD) }
-        add(PanelIcon.Glyph.TEXT_EDIT, "文本编辑", pin = ToolbarItem.TEXT_EDIT) { listener.onOpenPanel(Target.TEXT_EDIT) }
         if (listener.voiceInputAvailable()) {
             add(PanelIcon.Glyph.MIC, "语音输入", pin = ToolbarItem.VOICE) { listener.onVoiceInput() }
         }

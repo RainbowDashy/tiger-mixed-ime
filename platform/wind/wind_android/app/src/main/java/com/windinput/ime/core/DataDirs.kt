@@ -12,15 +12,15 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Data directory layout for Tiger Mixed IME (WindInputAndroid shell):
  * - Device-Protected (DE) storage (available during Direct Boot before first unlock):
- *   - [dataDir] (`deContext.filesDir/data`): factory UI assets (icons, layouts, skins, keymaps, emoji)
- *   - [engineDir] (`deContext.filesDir/data/engine`): factory Tiger engine assets (`core.tigerdict`, TSVs, `packs/`, `*.bin`, `*.tgrnn`)
+ *   - [dataDir] (`deContext.filesDir/data`): factory UI assets (icons, layouts, symbol pages)
+ *   - [engineDir] (`deContext.filesDir/data/engine`): factory Tiger engine assets (`core.tigerdict`, `packs/`, `futo-swipe/`, `*.bin`, `*.tgrnn`)
  *   - [localRoot] (`deContext.filesDir/rust/data/TigerMixedIME`): regenerable local caches & logs
  *   - [dictCacheDir] (`deContext.cacheDir/dict`): regenerable dictionary cache
  * - Credential-Encrypted (CE) storage (gated on [isUnlocked] / `UserManager.isUserUnlocked`):
  *   - [userRoot]: persistent user directory (`Android/data/<pkg>/files`, falling back to CE `filesDir/user_root`;
  *     while locked during Direct Boot, falls back to DE-safe `deContext.filesDir/direct_boot_user` for read-only UI access)
  *   - [userDir] (`userRoot/user`): persistent Tiger user state (`user_habits.db`, `config.json`, `mobile_engine_prefs.json`, `stats.json`)
- *   - [mobileDir] (`userRoot/mobile`): keyboard UI preferences (`keyboard.toml`, custom layouts, skins)
+ *   - [mobileDir] (`userRoot/mobile`): keyboard UI preferences (`keyboard.toml`, custom layouts)
  */
 class DataDirs(context: Context) {
 
@@ -80,21 +80,6 @@ class DataDirs(context: Context) {
 
     val mobileDir: File
         get() = File(userRoot, "mobile")
-
-    val keymapFile: File
-        get() = File(mobileDir, "keymap.toml")
-
-    val keymapEditorFile: File
-        get() = File(mobileDir, "keymap_editor.toml")
-
-    val userSkinsDir: File
-        get() = File(mobileDir, "skins")
-
-    val skinPrefsFile: File
-        get() = File(mobileDir, "skin_prefs.toml")
-
-    fun skinStore(): com.windinput.ime.skin.SkinStore =
-        com.windinput.ime.skin.SkinStore(File(dataDir, "skins"), userSkinsDir, skinPrefsFile)
 
     val keyboardConfigFile: File
         get() = File(mobileDir, "keyboard.toml")

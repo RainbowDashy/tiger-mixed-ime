@@ -38,7 +38,6 @@ key = [
 key = [
   { label = "符号", action = "symbol_page", width = 1.35 },
   { label = "返回", action = "switch_symbols", width = 1.15, accent = true },
-  { label = "☺", action = "emoji" },
-  { label = "空格", action = "space", width = 5.1 },
+  { label = "空格", action = "space", width = 6.1 },
   { label = "换行", action = "enter", width = 1.4 },
 ]

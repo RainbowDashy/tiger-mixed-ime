@@ -27,7 +27,6 @@ class NoticesTest {
     fun bundledDataHasNotices() {
         val names = notices.joinToString(" ") { it.name + " " + it.usage }
         val requiredAssets = listOf(
-            "emoji" to "rime-emoji",
             "icons" to "Lucide",
         )
         val data = File("src/main/assets/data")

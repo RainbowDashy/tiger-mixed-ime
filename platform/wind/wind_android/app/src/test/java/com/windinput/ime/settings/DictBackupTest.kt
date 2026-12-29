@@ -6,11 +6,11 @@ import java.time.LocalDateTime
 
 class DictBackupTest {
 
-    /** 与电脑版导出同名同后缀，电脑版的文件对话框按 yaml 过滤才看得见 */
+    /** 与桌面端统一导出 .tigersync 快照命名 */
     @Test
     fun fileNameMatchesDesktop() {
-        val name = DictBackup.fileName("wubi86", LocalDateTime.of(2026, 10, 20, 9, 5, 7))
-        assertEquals("wubi86-20261020-090507.wdict.yaml", name)
+        val name = DictBackup.fileName("tiger", LocalDateTime.of(2026, 10, 20, 9, 5, 7))
+        assertEquals("tiger-20261020-090507.tigersync", name)
     }
 
     @Test

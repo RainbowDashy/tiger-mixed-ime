@@ -108,7 +108,7 @@ class RustSession(
                 session.dispatchStatus(initial.seq.toLong(), toUiStatus(initial))
                 session
             } catch (e: Throwable) {
-                Log.e(TAG, "Tiger Rust core init failed, falling back to FakeSession", e)
+                Log.e(TAG, "Tiger Rust core init failed", e)
                 null
             }
         }
@@ -318,8 +318,6 @@ class RustSession(
     override fun setLearningSuspended(on: Boolean) =
         guard.run("setLearningSuspended", Unit) { core.setLearningSuspended(on) }
 
-    override fun assocHold(hold: Boolean) = guard.run("assocHold", Unit) { core.assocHold(hold) }
-
     override fun setPrecedingText(text: String) =
         guard.run("setPrecedingText", Unit) { core.setPrecedingText(text) }
 
@@ -337,10 +335,6 @@ class RustSession(
             )
         }
 
-    override fun shuangpinLayouts(): List<LayoutEntry> =
-        guard.run("shuangpinLayouts", emptyList()) { core.shuangpinLayouts() }
-            .map { LayoutEntry(id = it.id, name = it.name, active = it.active) }
-
     override fun runCommand(cmd: EngineCmd) {
         val native = when (cmd) {
             EngineCmd.English -> uniffi.wind_android.EngineCommand.English
@@ -350,8 +344,6 @@ class RustSession(
             EngineCmd.ToggleWidth -> uniffi.wind_android.EngineCommand.ToggleWidth
             EngineCmd.ToggleS2t -> uniffi.wind_android.EngineCommand.ToggleS2t
             EngineCmd.ReloadConfig -> uniffi.wind_android.EngineCommand.ReloadConfig
-            is EngineCmd.SetShuangpinLayout ->
-                uniffi.wind_android.EngineCommand.SetShuangpinLayout(cmd.id)
         }
         guard.run("runCommand($cmd)", Unit) { core.runCommand(native) }
     }
@@ -363,32 +355,6 @@ class RustSession(
     override fun setTouchQuickTrigger(on: Boolean) {
         guard.run("setTouchQuickTrigger", Unit) { core.setTouchQuickTrigger(on) }
     }
-
-    override fun setTouchKeyBindings(spec: String) {
-        guard.run("setTouchKeyBindings", Unit) { core.setTouchKeyBindings(spec) }
-    }
-
-    override fun setKeypad(on: Boolean) {
-        val t0 = SystemClock.elapsedRealtimeNanos()
-        withDeferredCandidates(
-            block = { guard.run("setKeypad", null) { core.setKeypad(on) } },
-            onResult = { result -> if (result != null) deliver(result, "setKeypad", t0) },
-        )
-    }
-
-    override fun keypadActive(): Boolean = guard.run("keypadActive", false) { core.keypadActive() }
-
-    override fun keypadSupported(schemaId: String): Boolean =
-        guard.run("keypadSupported", false) { core.keypadSupported(schemaId) }
-
-    override fun schemeEngineType(schemaId: String): String? =
-        guard.run<String?>("schemeEngineType", null) {
-            try {
-                core.schemaSettings(schemaId).engineType
-            } catch (e: uniffi.wind_android.ConfigException) {
-                null
-            }
-        }
 
     override fun keyPressed(action: KeyAction, shifted: Boolean, source: KeySource): Boolean {
         if (action is KeyAction.Commit) {
@@ -402,11 +368,6 @@ class RustSession(
         }
         val key = when (action) {
             is KeyAction.Text -> uniffi.wind_android.PressKey.Char(action.char.toString(), shifted)
-            is KeyAction.Keypad -> uniffi.wind_android.PressKey.Keypad(action.key.toString())
-            KeyAction.ClearInput -> {
-                reset()
-                return true
-            }
             KeyAction.Space -> uniffi.wind_android.PressKey.Space
             KeyAction.Backspace -> uniffi.wind_android.PressKey.Backspace
             KeyAction.Enter -> uniffi.wind_android.PressKey.Enter
@@ -512,28 +473,6 @@ class RustSession(
             onResult = { result -> if (result != null) consumed = deliver(result, "cancelAmend", t0) },
         )
         return consumed
-    }
-
-    override fun leadingReadings(): List<LeadingReading> =
-        guard.run("leadingReadings", emptyList()) { core.leadingReadings() }
-            .map { LeadingReading(it.label, it.head, it.origLen.toInt(), it.selected) }
-
-    override fun setLeadingReading(reading: LeadingReading): Boolean {
-        var applied = false
-        withDeferredCandidates(
-            block = {
-                guard.run("setLeadingReading", null) {
-                    core.setLeadingReading(reading.head, reading.origLen.toUInt())
-                }
-            },
-            onResult = { result ->
-                if (result != null) {
-                    dispatchEdits(result.ops)
-                    applied = true
-                }
-            },
-        )
-        return applied
     }
 
     override fun candidateMenu(index: Int): List<CandidateMenuEntry> {

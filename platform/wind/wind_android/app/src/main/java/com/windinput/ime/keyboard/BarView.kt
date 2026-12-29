@@ -6,7 +6,6 @@ import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -58,13 +57,8 @@ class BarView(
         /** 候选栏滚到接近尾部、且核心那边还有更多：请求续取一段 */
         fun onNeedMoreCandidates()
 
-        fun onPasteSuggestion(text: String)
-
         /** 工具栏上常驻的功能按钮（见 [setPinned]） */
         fun onToolbarItem(item: ToolbarItem)
-
-        /** 手指按在条区上（[down] = true）/ 离开。联想候选正被滑动、长按时不该被计时收掉 */
-        fun onBarTouch(down: Boolean) = Unit
 
         /** 触屏「补码」芯片或 `[+__]` 胶囊点击：触发隔空补码 / 切换下一疑点 */
         fun onTriggerAmend() = Unit
@@ -90,8 +84,6 @@ class BarView(
          */
         val TOTAL_DP: Float get() = KeyboardDimens.barPreeditDp + KeyboardDimens.barMainRowDp
 
-        private const val DEFAULT_SUGGESTION_SECONDS = 30
-
         private const val PREPARING_TEXT = "词库准备中…"
 
         /** 工具栏两端图标格的宽度（dp）：入口在最左、尾格在最右，中间留空 */
@@ -112,7 +104,7 @@ class BarView(
         private const val MATCH = android.view.ViewGroup.LayoutParams.MATCH_PARENT
     }
 
-    private enum class State { TOOLBAR, CANDIDATES, CLIP_SUGGESTION }
+    private enum class State { TOOLBAR, CANDIDATES }
 
     val candidateBar = CandidateBarView(context).apply {
         listener = candidateListener
@@ -354,8 +346,6 @@ class BarView(
     private val mainRow: FrameLayout
     private val candidateRow: View
     private val toolbar: View
-    private val suggestionRow: LinearLayout
-    private val suggestionText: TextView
 
     private var state = State.TOOLBAR
     private var hasCandidates = false
@@ -481,8 +471,6 @@ class BarView(
     private val gridIcon = icon(PanelIcon.Glyph.GRID) { listener.onToolbarAction(ToolbarAction.QUICK_PANEL) }
         .apply { boxDp = TOOLBAR_ICON_BOX_DP }
 
-    private val dismissSuggestion = Runnable { hideClipSuggestion() }
-
     init {
         orientation = VERTICAL
 
@@ -509,39 +497,12 @@ class BarView(
             addView(candidateLine, LayoutParams(MATCH, 0, 1f))
         }
 
-        // ── 主行：剪贴板建议 ──
-        suggestionText = TextView(context).apply {
-            textSize = 15f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_VERTICAL
-            setTextColor(Palette.current.text)
-        }
-        suggestionRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            setBackgroundColor(Palette.current.barBackground)
-            addView(
-                PanelIcon(context).apply {
-                    glyph = PanelIcon.Glyph.CLIPBOARD
-                    tint = Palette.current.hint
-                    decorative = true
-                },
-                LayoutParams(dp(40), LayoutParams.MATCH_PARENT),
-            )
-            addView(suggestionText, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-            addView(
-                icon(PanelIcon.Glyph.CLOSE) { hideClipSuggestion() },
-                LayoutParams(dp(44), LayoutParams.MATCH_PARENT),
-            )
-        }
-
         // ── 主行：工具栏 ──
         toolbar = buildToolbar()
 
         mainRow = FrameLayout(context).apply {
             addView(toolbar, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(candidateRow, FrameLayout.LayoutParams(MATCH, MATCH))
-            addView(suggestionRow, FrameLayout.LayoutParams(MATCH, MATCH))
         }
 
         addView(mainRow, LayoutParams(MATCH, MATCH))
@@ -549,14 +510,6 @@ class BarView(
     }
 
     /** 条区自身高度写死为 [TOTAL_DP]——它是"总高恒定"这条规矩的落点 */
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> listener.onBarTouch(true)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> listener.onBarTouch(false)
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         super.onMeasure(
             widthMeasureSpec,
@@ -657,37 +610,7 @@ class BarView(
     fun setPreparing(preparing: Boolean) {
         this.preparing = preparing
         refreshCenterNote()
-        // 准备中的提示在工具栏上：联想候选还挂着时也得让出来，否则提示画在被藏住的工具栏里
-        if (!expanded && state != State.CLIP_SUGGESTION) {
-            applyState(if (wantsCandidateRow) State.CANDIDATES else State.TOOLBAR)
-        }
-    }
-
-    /** 建议条自动消失的秒数（设置项 ui.android.clip_suggestion_seconds）；非正数按默认 */
-    var suggestionSeconds: Int = DEFAULT_SUGGESTION_SECONDS
-        set(v) {
-            field = if (v > 0) v else DEFAULT_SUGGESTION_SECONDS
-        }
-
-    /** 用户开始自己输入（上屏、空格、退格、回车）：建议已过时，收起；没在显示时无事发生 */
-    fun dismissClipSuggestion() = hideClipSuggestion()
-
-    /** 复制新内容后的建议条（候选优先级更高，仅空闲时展示） */
-    fun showClipSuggestion(text: String) {
-        if (wantsCandidateRow) return
-        suggestionText.text = text
-        suggestionText.setHapticClick {
-            hideClipSuggestion()
-            listener.onPasteSuggestion(text)
-        }
-        applyState(State.CLIP_SUGGESTION)
-        removeCallbacks(dismissSuggestion)
-        postDelayed(dismissSuggestion, suggestionSeconds * 1000L)
-    }
-
-    private fun hideClipSuggestion() {
-        removeCallbacks(dismissSuggestion)
-        if (state == State.CLIP_SUGGESTION) {
+        if (!expanded) {
             applyState(if (wantsCandidateRow) State.CANDIDATES else State.TOOLBAR)
         }
     }
@@ -714,7 +637,6 @@ class BarView(
         state = newState
         toolbar.visibility = if (newState == State.TOOLBAR) VISIBLE else GONE
         candidateRow.visibility = if (newState == State.CANDIDATES) VISIBLE else GONE
-        suggestionRow.visibility = if (newState == State.CLIP_SUGGESTION) VISIBLE else GONE
     }
 
     private fun dp(value: Float): Int = (value * density).toInt()

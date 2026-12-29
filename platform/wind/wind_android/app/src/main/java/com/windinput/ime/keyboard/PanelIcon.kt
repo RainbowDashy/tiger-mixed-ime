@@ -24,16 +24,7 @@ class PanelIcon(context: Context) : View(context) {
         /** 快捷功能（田字格） */
         GRID,
 
-        /** 表情（笑脸） */
-        EMOJI,
-
-        /** 剪贴板 */
-        CLIPBOARD,
-
-        /** 文本编辑（光标 I 形 + 方向） */
-        TEXT_EDIT,
-
-        /** 设置（齿轮简化：圆 + 六向短齿） */
+        /** 设置（齿轮） */
         SETTINGS,
 
         /** 收起键盘（下箭头） */
@@ -41,9 +32,6 @@ class PanelIcon(context: Context) : View(context) {
 
         /** 展开候选（下三角） */
         EXPAND,
-
-        /** 关闭（叉） */
-        CLOSE,
 
         /** 无痕（礼帽 + 眼镜） */
         INCOGNITO,
@@ -60,39 +48,18 @@ class PanelIcon(context: Context) : View(context) {
         /** 键盘（键盘轮廓）：键盘选择面板的入口 */
         KEYBOARD,
 
-        /** 置顶（实心图钉） */
-        PIN,
-
-        /** 未置顶（空心图钉） */
-        PIN_OUTLINE,
-
-        /** 最近（钟） */
-        CLOCK,
-
-        /** 方向键 */
-        ARROW_UP,
-        ARROW_DOWN,
-        ARROW_LEFT,
-        ARROW_RIGHT,
-
         /** 锁定（挂锁，锁梁合上） */
         LOCK,
 
         /** 未锁定（挂锁，锁梁打开） */
         UNLOCK,
 
-        /** 快捷输入（闪电）：计算、日期、金额大写、重复上屏都是「一键出结果」 */
+        /** 快捷输入（闪电） */
         QUICK_INPUT,
         ;
 
-        /**
-         * 语义名，也是图标文件名（`text_edit` → `icons/text_edit.svg`）。
-         * 调用方只认枚举，具体长什么样由 [IconSet] 决定，所以换图标集或主题自定义都不动调用方。
-         */
+        /** 语义名，也是图标文件名（`one_hand` → `icons/one_hand.svg`）。 */
         val iconName: String get() = name.lowercase()
-
-        /** 描边之外再填充（「已置顶」的实心图钉）。其余图标一律只描边 */
-        val filled: Boolean get() = this == PIN
     }
 
     /**
@@ -193,25 +160,14 @@ class PanelIcon(context: Context) : View(context) {
         private val A11Y_LABELS = mapOf(
             Glyph.BACK to "返回",
             Glyph.GRID to "快捷功能",
-            Glyph.EMOJI to "表情",
-            Glyph.CLIPBOARD to "剪贴板",
-            Glyph.TEXT_EDIT to "文本编辑",
             Glyph.SETTINGS to "设置",
             Glyph.COLLAPSE to "收起键盘",
             Glyph.EXPAND to "展开候选",
-            Glyph.CLOSE to "关闭",
             Glyph.INCOGNITO to "无痕",
             Glyph.MIC to "语音输入",
             Glyph.GLOBE to "切换输入法",
             Glyph.ONE_HAND to "单手",
             Glyph.KEYBOARD to "键盘",
-            Glyph.PIN to "取消置顶",
-            Glyph.PIN_OUTLINE to "置顶",
-            Glyph.CLOCK to "最近",
-            Glyph.ARROW_UP to "上",
-            Glyph.ARROW_DOWN to "下",
-            Glyph.ARROW_LEFT to "左",
-            Glyph.ARROW_RIGHT to "右",
             Glyph.QUICK_INPUT to "快捷输入",
         )
     }
@@ -227,25 +183,19 @@ class GlyphPainter {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
     /**
-     * 以 ([cx], [cy]) 为中心、边长 [size] 画 [glyph]。图标本身来自 [IconSet]（SVG），
-     * 这里只管缩放与着色：线宽跟随 SVG 声明的 stroke-width，随整体等比缩放，
-     * 所以任何一套图标换进来，线粗与外框的比例都保持图标集自己的设计。
+     * 以 ([cx], [cy]) 为中心、边长 [size] 画 [glyph]。图标本身来自 [IconSet]（SVG）。
      */
     fun draw(canvas: Canvas, glyph: PanelIcon.Glyph, cx: Float, cy: Float, size: Float, tint: Int, alpha: Int = 255) {
         val loaded = IconSet.get(glyph.iconName) ?: return
         stroke.color = tint
         stroke.alpha = alpha
         stroke.strokeWidth = loaded.icon.strokeWidth
-        fill.color = tint
-        fill.alpha = alpha
         val scale = size / loaded.icon.viewBox
         canvas.save()
         canvas.translate(cx - size / 2f, cy - size / 2f)
         canvas.scale(scale, scale)
-        if (glyph.filled) for (p in loaded.paths) canvas.drawPath(p, fill)
         for (p in loaded.paths) canvas.drawPath(p, stroke)
         canvas.restore()
     }

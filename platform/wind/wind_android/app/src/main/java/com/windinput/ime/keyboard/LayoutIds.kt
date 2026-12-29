@@ -64,12 +64,9 @@ object LayoutIds {
         KeyAction.Shift -> "shift"
         KeyAction.SwitchSymbols -> "switch_symbols"
         KeyAction.SwitchLang -> "switch_lang"
-        KeyAction.Emoji -> "emoji"
         KeyAction.SymbolPage -> "symbol_page"
         KeyAction.NumberPad -> "number_pad"
         KeyAction.Spacer -> "spacer"
-        is KeyAction.Keypad -> if (a.key == '\'') "kp_separator" else "kp_" + a.key
-        KeyAction.ClearInput -> "clear_input"
         KeyAction.Tab -> "tab"
         KeyAction.Left -> "left"
         KeyAction.Right -> "right"

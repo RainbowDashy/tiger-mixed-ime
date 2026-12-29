@@ -22,63 +22,46 @@ import android.widget.LinearLayout
 import com.windinput.ime.WindInputApp
 import com.windinput.ime.core.AmendUiState
 import com.windinput.ime.core.AssetsInstaller
-import com.windinput.ime.core.ClipboardStore
 import com.windinput.ime.core.DeferredSession
 import com.windinput.ime.core.EditOp
 import com.windinput.ime.core.EngineCmd
-import com.windinput.ime.core.FakeSession
 import com.windinput.ime.core.ImeSession
-import com.windinput.ime.core.HiddenSchemas
 import com.windinput.ime.core.KeySource
 import com.windinput.ime.core.RecentStore
-import com.windinput.ime.core.RustCoreLoader
-import com.windinput.ime.core.RustSession
 import com.windinput.ime.core.SchemaEntry
 import com.windinput.ime.core.UiEvent
 import com.windinput.ime.core.UiTrace
 import com.windinput.ime.core.UserConfig
 import com.windinput.ime.core.suspendsLearning
 import com.windinput.ime.keyboard.BackspaceGesture
-import com.windinput.ime.keyboard.CandidateText
-import com.windinput.ime.keyboard.HardwareKeys
-import com.windinput.ime.keyboard.ToolbarItem
-import com.windinput.ime.keyboard.KeyHaptics
 import com.windinput.ime.keyboard.BarView
 import com.windinput.ime.keyboard.CandidateBarLayout
 import com.windinput.ime.keyboard.CandidateBarView
 import com.windinput.ime.keyboard.CandidateMenuPopup
+import com.windinput.ime.keyboard.CandidateText
+import com.windinput.ime.keyboard.HardwareKeys
+import com.windinput.ime.keyboard.IconSet
 import com.windinput.ime.keyboard.InputRootView
-import com.windinput.ime.keyboard.OneHandStrip
 import com.windinput.ime.keyboard.InputWindowManager
 import com.windinput.ime.keyboard.KeyAction
+import com.windinput.ime.keyboard.KeyHaptics
 import com.windinput.ime.keyboard.KeyboardDimens
-import com.windinput.ime.keyboard.LayoutTweaks
-import com.windinput.ime.keyboard.keymap.KeymapMigration
-import com.windinput.ime.keyboard.keymap.KeymapRepository
 import com.windinput.ime.keyboard.KeyboardLayer
-import com.windinput.ime.keyboard.IconSet
 import com.windinput.ime.keyboard.KeyboardView
 import com.windinput.ime.keyboard.KeyboardWindow
 import com.windinput.ime.keyboard.LayoutRepository
+import com.windinput.ime.keyboard.LayoutTweaks
 import com.windinput.ime.keyboard.NumberSideSymbols
-import com.windinput.ime.keyboard.T9Availability
-import com.windinput.ime.keyboard.T9SideSymbols
-import com.windinput.ime.keyboard.T9_SEPARATOR
+import com.windinput.ime.keyboard.OneHandStrip
 import com.windinput.ime.keyboard.Palette
-import com.windinput.ime.panels.ClipboardWindow
-import com.windinput.ime.panels.EmojiWindow
-import com.windinput.ime.panels.SymbolPages
-import com.windinput.ime.panels.SymbolWindow
-import com.windinput.ime.core.LeadingReading
+import com.windinput.ime.keyboard.ToolbarItem
 import com.windinput.ime.panels.ExpandedCandidatesWindow
 import com.windinput.ime.panels.KeyboardChoices
 import com.windinput.ime.panels.KeyboardSelectWindow
 import com.windinput.ime.panels.QuickPanelWindow
-import com.windinput.ime.panels.TextEditingWindow
+import com.windinput.ime.panels.SymbolPages
+import com.windinput.ime.panels.SymbolWindow
 import com.windinput.ime.settings.SettingsActivity
-import com.windinput.ime.settings.SUB_NUMPAD_SYMBOLS
-import com.windinput.ime.settings.GROUP_T9
-import com.windinput.ime.settings.schemeSub
 import com.windinput.ime.swipe.EnglishGlideEngine
 import com.windinput.ime.swipe.GlideCommitState
 import com.windinput.ime.swipe.GlideGeometry
@@ -89,21 +72,14 @@ import java.io.File
 /**
  * 输入法服务：Android IME 框架对接层。
  *
- * 结构（docs/android-ime-features.md §10 建议 1 的 InputWindow 模式）：
- *   root = BarView(工具栏↔候选双态) + 面板区(InputWindowManager)
- *   面板区窗口：键盘 / 文本编辑 / 剪贴板 / 表情，可互换
- *
- * 输入链路：键盘 UI → ImeSession（占位 FakeSession，后由 UniFFI 真实现替换）
- * → UiEvent → 预编辑/候选/上屏。keyPressed 返回 false 时执行默认行为。
+ * 结构：root = BarView(工具栏↔候选双态) + 面板区(InputWindowManager)
+ * 面板区窗口：键盘 / 符号 / 展开候选 / 快捷功能 / 键盘选择。
  */
 class WindInputImeService :
     InputMethodService(),
     KeyboardView.Listener,
     CandidateBarView.Listener,
     BarView.Listener,
-    TextEditingWindow.Listener,
-    ClipboardWindow.Listener,
-    EmojiWindow.Listener,
     SymbolWindow.Listener,
     QuickPanelWindow.Listener,
     KeyboardSelectWindow.Listener,
@@ -113,12 +89,6 @@ class WindInputImeService :
 
     /** 密码等敏感场景：绕过会话直输 */
     private var directInput = false
-
-    /** 文本编辑面板的选择模式（方向键扩选） */
-    private var selecting = false
-
-    /** 选择模式的锚点（绝对偏移）；焦点端随方向键走，选区 = [min, max] */
-    private var selAnchor = -1
 
     /** 引擎侧是否有未上屏的编码（来自候选帧的 preedit 非空） */
     private var composing = false
@@ -132,12 +102,8 @@ class WindInputImeService :
     /** 长按起始延迟（设置项 ui.android.long_press_delay）：键盘长按与各退格键连删共用 */
     private var longPressDelayMs = 300
 
-    /** 剪贴板建议条开关（设置项 ui.android.clip_suggestion） */
-    private var clipSuggestionEnabled = true
-
     /**
-     * 英文自动大写开关（设置项 ui.android.auto_cap）。自动补空格不在这里：由核心触摸层补
-     * （wind-mobile touch.rs），开关 ui.android.auto_space 经 setAutoSpace 下发
+     * 英文自动大写开关（设置项 ui.android.auto_cap）。自动补空格由核心处理（setAutoSpace）。
      */
     private var autoCapEnabled = true
 
@@ -166,12 +132,8 @@ class WindInputImeService :
     private var glideAwaitingOwnSelection = false
 
     private lateinit var layoutRepository: LayoutRepository
-    private lateinit var keymapRepository: KeymapRepository
-    private lateinit var skinStore: com.windinput.ime.skin.SkinStore
     private lateinit var userConfig: UserConfig
-    private lateinit var clipboardStore: ClipboardStore
     private var editorSession = 0L
-    private lateinit var recentEmojiStore: RecentStore
     private lateinit var recentSymbolStore: RecentStore
     private lateinit var dataDirs: com.windinput.ime.core.DataDirs
     private var unlockReceiver: BroadcastReceiver? = null
@@ -179,9 +141,6 @@ class WindInputImeService :
     private var barView: BarView? = null
     private var windowManager: InputWindowManager? = null
     private var keyboardWindow: KeyboardWindow? = null
-    private var textEditingWindow: TextEditingWindow? = null
-    private var clipboardWindow: ClipboardWindow? = null
-    private var emojiWindow: EmojiWindow? = null
     private var symbolWindow: SymbolWindow? = null
     private var expandedCandidatesWindow: ExpandedCandidatesWindow? = null
     private var quickPanelWindow: QuickPanelWindow? = null
@@ -212,66 +171,39 @@ class WindInputImeService :
             isAssetsReady = { !::session.isInitialized || (session as? DeferredSession)?.ready != false },
         )
         layoutRepository = LayoutRepository(dirs)
-        skinStore = dirs.skinStore()
-        keymapRepository = KeymapRepository(dirs.keymapFile, editorFile = dirs.keymapEditorFile)
         userConfig = UserConfig(dirs.keyboardConfigFile)
-        // 图标：用户目录 icons/ 下的同名 SVG 覆盖内置图标（日后主题包挂同一机制）
         IconSet.init(assets, listOf(File(dirs.mobileDir, "icons")))
-        // 首次弹键盘前把布局与用户配置解析进缓存：tomlj 走 ANTLR，首次解析还要加载一大批类，
-        // 放在 onCreateInputView 里就是主线程上一百多毫秒（模拟器实测，键盘弹出掉帧）
-        // 配置排在最前：onCreateInputView 头一件事就是按配置定键高，它先进缓存，主线程就不用自己解析
         Thread({
-            KeymapMigration.migrate(userConfig, dirs.keymapEditorFile, dirs::resolveDataFile)
             userConfig.readAll()
             layoutRepository.prewarm()
             SymbolPages.load(dirs)
         }, "wind-prewarm-ui").start()
-        // 核心**异步构造**：它要加载三层配置、开 redb、把词库 yaml 编译成 wdat，
-        // 放在主线程会突破系统的输入分发超时（实测直接 ANR）。未就绪期间 keyPressed
-        // 返回 false，字母直接上屏——头一两秒不过中文引擎，好过键盘假死。
-        session = if (RustCoreLoader.available) {
-            val installer = AssetsInstaller(this, dirs)
-            DeferredSession(
-                dataDir = dirs.dataDir,
-                userRootProvider = { dirs.unlockedUserDir },
-                localRoot = dirs.localRoot,
-                // 出厂数据拷出也必须在后台：数 MB 逐文件流式拷贝，留在这里会连同
-                // 核心构造一起把 onCreate 拖过输入分发超时（实测 ANR）
-                prepareData = { installer.installIfNeeded() },
-                onReady = { ready ->
-                    // 就绪时若已在输入，补一次焦点，否则引擎收不到当前会话
-                    if (currentInputConnection != null) ready.focusGained()
+        val installer = AssetsInstaller(this, dirs)
+        session = DeferredSession(
+            dataDir = dirs.dataDir,
+            userRootProvider = { dirs.unlockedUserDir },
+            localRoot = dirs.localRoot,
+            prepareData = { installer.installIfNeeded() },
+            onReady = { ready ->
+                if (currentInputConnection != null) ready.focusGained()
+                barView?.setPreparing(false)
+                refreshSchemaKeys()
+                maybePrewarmGlide()
+                if (isInputViewShown) maybeShowFirstRunPicker()
+            },
+            onBusyChanged = { busy ->
+                if (busy) {
+                    switchHandler.postDelayed(showSwitching, SWITCH_HINT_DELAY_MS)
+                } else {
+                    switchHandler.removeCallbacks(showSwitching)
                     barView?.setPreparing(false)
                     refreshSchemaKeys()
-                    maybePrewarmGlide()
-                    // 第一次弹键盘时核心多半还没起来，方案卡片等到这里再弹
-                    if (isInputViewShown) maybeShowFirstRunPicker()
-                },
-                // 切方案时核心可能在现编词库（首次切到拼音模拟器上近 5 秒）：期间与未就绪同样提示，
-                // 做完重读方案（空格键上的方案名、中英键的去向）
-                // 有缓存的切换只要几毫秒，过 300ms 还没完才提示，免得每切一次闪一下
-                onBusyChanged = { busy ->
-                    if (busy) {
-                        switchHandler.postDelayed(showSwitching, SWITCH_HINT_DELAY_MS)
-                    } else {
-                        switchHandler.removeCallbacks(showSwitching)
-                        barView?.setPreparing(false)
-                        refreshSchemaKeys()
-                        // 切方案期间推来的状态读到的是旧方案列表，切完补刷一次
-                        quickPanelWindow?.refresh()
-                        keyboardSelectWindow?.refresh()
-                    }
-                },
-            ).also { it.start() }
-        } else {
-            FakeSession()
-        }
+                    quickPanelWindow?.refresh()
+                    keyboardSelectWindow?.refresh()
+                }
+            },
+        ).also { it.start() }
         session.listener = ::onUiEvent
-        clipboardStore = ClipboardStore(this).also { it.start() }
-        clipboardStore.onNewClip = { text ->
-            if (!directInput && clipSuggestionEnabled) barView?.showClipSuggestion(text)
-        }
-        recentEmojiStore = RecentStore(this, "recent_emoji")
         recentSymbolStore = RecentStore(this, "recent_symbol")
         if (!dirs.isUnlocked) {
             registerDirectBootUnlockReceiver()
@@ -305,19 +237,14 @@ class WindInputImeService :
 
     private fun onUserUnlocked() {
         val dirs = dataDirs
-        skinStore = dirs.skinStore()
-        keymapRepository = KeymapRepository(dirs.keymapFile, editorFile = dirs.keymapEditorFile)
         userConfig = UserConfig(dirs.keyboardConfigFile)
-        KeymapMigration.migrate(userConfig, dirs.keymapEditorFile, dirs::resolveDataFile)
         IconSet.init(assets, listOf(File(dirs.mobileDir, "icons")))
-        clipboardStore.onUserUnlocked()
         (application as WindInputApp).onUserUnlockedAsync()
     }
 
     override fun onDestroy() {
         unregisterDirectBootUnlockReceiver()
         if (::glideEngine.isInitialized) glideEngine.close()
-        clipboardStore.stop()
         super.onDestroy()
     }
 
@@ -335,8 +262,6 @@ class WindInputImeService :
         // 否则按旧宽度和坐标留在新视图上（首次卡片点外面不收，会一直挂着）
         candidateMenu?.dismiss()
         schemaPicker?.dismiss()
-        // 皮肤先于几何：几何 = 皮肤的几何 + 用户在外观里调的旋钮
-        skinStore.activate()
         applyKeyboardDimens()
         // 深浅色：uiMode 变化会让系统重跑本方法，下面所有视图都按新调色板构造
         Palette.apply(this, userConfig.getString("ui.android.theme", "system"))
@@ -399,31 +324,18 @@ class WindInputImeService :
         keyboardWindow = KeyboardWindow(
             listener = this,
             layoutProvider = provider@{ layer ->
-                // 九宫格拼音代替字母层：不套底行改写与键位覆盖（那两样按 26 键的键位认）
-                if (layer == KeyboardLayer.LETTERS && t9Layout) return@provider layoutRepository.t9Rows()
-                // Hex 5·5 蜂巢布局代替字母层：自带 5 键底行，跳过 LayoutTweaks，仍保留键位覆盖
-                val hexActive = isHexLayoutEnabled() && !t9Layout
-                val baseRows = if (layer == KeyboardLayer.LETTERS && hexActive) {
+                val hexActive = isHexLayoutEnabled()
+                if (layer == KeyboardLayer.LETTERS && hexActive) {
                     layoutRepository.hexRows()
                 } else {
-                    // 用户键位覆盖放在 LayoutTweaks 之后：底行改写会产生新键（合一键 merged_punct），覆盖按 id 认
-                    val numberPage = if (keymapRepository.needsNumberLayerToggle(defaultPad9 = !hexActive)) {
-                        LayoutTweaks.NUMBER_PAD9
-                    } else {
-                        LayoutTweaks.NUMBER_FULL
-                    }
                     LayoutTweaks.apply(
                         layoutRepository.rows(layer), layer,
                         bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-                        numberPage = numberPage,
+                        numberPage = if (hexActive) LayoutTweaks.NUMBER_FULL else LayoutTweaks.NUMBER_PAD9,
                     )
                 }
-                keymapRepository.apply(baseRows, layer)
             },
         )
-        textEditingWindow = TextEditingWindow(listener = this)
-        clipboardWindow = ClipboardWindow(clipboardStore, listener = this)
-        emojiWindow = EmojiWindow(recentEmojiStore, listener = this)
         symbolWindow = SymbolWindow({ SymbolPages.load(dataDirs) }, recentSymbolStore, listener = this)
         expandedCandidatesWindow = ExpandedCandidatesWindow(listener = this).apply {
             setOneHandMode(oneHandMode())
@@ -432,21 +344,15 @@ class WindInputImeService :
         keyboardSelectWindow = KeyboardSelectWindow(listener = this)
 
         windowManager = InputWindowManager(panelContainer, keyboardWindow!!).also {
-            // 面板打开时条区让位：面板自带左上角返回，不再上下两条横栏并排。
-            // 面板高度 = 条区 + 键盘，所以让位前后 IME 窗口总高不变、键盘不跳。
-            //
-            // 例外由窗口自己声明（InputWindow.keepsBar）：展开候选面板没有自己的返回栏，
-            // 返回入口就在条区尾格上，把它一并让位掉就等于展开后无路可退。
             it.onWindowChanged = { window ->
                 val keyboardMode = window === keyboardWindow
                 bar.visibility =
                     if (keyboardMode || window.keepsBar) View.VISIBLE else View.GONE
                 bar.setExpanded(window === expandedCandidatesWindow)
-                assocHold.set(AssocHold.Reason.EXPANDED, window === expandedCandidatesWindow)
             }
             it.attachInitial()
         }
-        keyboardWindow?.keyboardView?.hexMode = isHexLayoutEnabled() && !t9Layout
+        keyboardWindow?.keyboardView?.hexMode = isHexLayoutEnabled()
         bar.setPreparing((session as? DeferredSession)?.ready == false)
         root.post {
             android.util.Log.i(
@@ -467,23 +373,10 @@ class WindInputImeService :
         const val KEY_ONE_HAND_WIDTH = "ui.android.one_hand_width"
         const val KEY_CANDIDATE_BAR_MODE = "ui.android.candidate_bar_mode"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
-        const val KEY_T9_SIDE_READINGS = "ui.android.t9.side_readings"
         const val KEY_GLIDE_TYPING = "ui.android.glide_typing"
         const val KEY_GLIDE_TRAIL = "ui.android.glide_trail"
         const val KEY_GLIDE_PREVIEW = "ui.android.glide_preview"
         const val GLIDE_CONTEXT_CHARS = 256
-
-        /** 用九宫格布局的方案 id 集合（statePrefs）：布局按方案记，键盘列表里选哪格就记哪种 */
-        const val KEY_T9_SCHEMAS = "t9_schemas"
-
-        /**
-         * 九宫格「分词」键（键面 @#）空闲时候选栏列出的符号。左栏已有，。？！等中文标点，
-         * 这里给其余常用符号，@ # 打头。
-         */
-        val T9_BAR_SYMBOLS = listOf(
-            "@", "#", "*", "&", "%", "/", "_", "-", "+", "=", "$", "~", "^", "\\", "|",
-            "(", ")", "[", "]", "{", "}", "<", ">", "《", "》", "【", "】", "·",
-        )
 
         const val KEY_ONE_HAND_LAST = "ui.android.one_hand_last"
 
@@ -656,14 +549,10 @@ class WindInputImeService :
     /** 横竖屏独立键高（twinInt 模式）：旋转会触发 onCreateInputView 重建，天然生效 */
     private fun applyKeyboardDimens() {
         KeyboardDimens.rowHeightDp = configuredRowHeightDp()
-        KeyboardDimens.geometry = effectiveGeometry()
         val (preedit, main) = barDims()
         KeyboardDimens.barPreeditDp = preedit
         KeyboardDimens.barMainRowDp = main
     }
-
-    /** 皮肤几何 + 用户调的旋钮（没调过就是皮肤原样，出厂外观不变） */
-    private fun effectiveGeometry() = skinStore.geometryAdjust().applyTo(com.windinput.ime.skin.SkinRuntime.active.geometry)
 
     /** 设置里当前方向对应的键行高（dp） */
     private fun configuredRowHeightDp(): Int {
@@ -694,34 +583,19 @@ class WindInputImeService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        syncKeymapRuntimeState(forceRefresh = false)
+        syncHexRuntimeState(forceRefresh = false)
         applyOneHand()
     }
 
-    /** 当前字母层基础键位（未叠加 keymap 覆盖），供 touchSelectBindings 匹配真实存在的标点键 */
-    private fun activeLetterBaseRows(hexOn: Boolean): List<List<com.windinput.ime.keyboard.KeyDef>> = if (hexOn) {
-        layoutRepository.hexRows()
-    } else {
-        LayoutTweaks.apply(
-            layoutRepository.rows(KeyboardLayer.LETTERS), KeyboardLayer.LETTERS,
-            bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-            numberPage = LayoutTweaks.NUMBER_PAD9,
-        )
-    }
-
-    /** 同步与当前布局形态（T9 / Hex / 26 键）强绑定的键位运行时状态：numberPad9、hexMode 与 touch_bindings */
-    private fun syncKeymapRuntimeState(forceRefresh: Boolean) {
-        val hexOn = isHexLayoutEnabled() && !t9Layout
-        val preferPad9 = keymapRepository.prefersNumberPad9(defaultPad9 = !hexOn)
+    /** 同步 Hex / 26 键布局运行时状态 */
+    private fun syncHexRuntimeState(forceRefresh: Boolean) {
+        val hexOn = isHexLayoutEnabled()
         keyboardWindow?.keyboardView?.let { kv ->
-            kv.numberPad9 = preferPad9
+            kv.numberPad9 = !hexOn
             val hexChanged = kv.hexMode != hexOn
             kv.hexMode = hexOn
             if (forceRefresh && !hexChanged) kv.refreshLayout()
         }
-        session.setTouchKeyBindings(
-            if (t9Layout) "" else keymapRepository.touchSelectBindings(activeLetterBaseRows(hexOn)),
-        )
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -748,9 +622,6 @@ class WindInputImeService :
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // 方案在设置页可能被删掉后以同 id 换类型重新导入：每次弹出键盘重取类型
-        schemeTypes.clear()
-        // 诊断：只记包名与输入类型位，不含输入框里的文字 / 提示 / 标签
         UiTrace.add(
             UiTrace.INPUT,
             UiTrace.describeInput(
@@ -761,17 +632,10 @@ class WindInputImeService :
                 window?.window?.attributes?.layoutInDisplayCutoutMode,
             ),
         )
-        // 配色核对：视图是按构造那一刻的深浅色画的，系统没发配置变更时不会重建。
-        // 对不上（刚装好时拿到了旧配置、或设置页改了深浅色）就当场重建整个输入视图。
-        // 条区高度、键行高同理：设置页改了就要按新值重建（键行高此前漏判，要改别的 UI 项才生效）
-        // 皮肤文件改了 / 设置页换了皮肤：activate 按文件戳判断，没变几乎零开销；变了 active 换新实例，下面的比较就会触发重建
-        skinStore.activate()
-        // 覆盖图标变了（同步写入 mobile/icons/）：清图标缓存并重建视图，各处按新图标重画
         val iconsChanged = IconSet.refreshIfChanged()
         if (iconsChanged ||
             Palette.resolve(this, userConfig.getString("ui.android.theme", "system")) !== Palette.current ||
             configuredRowHeightDp() != KeyboardDimens.rowHeightDp ||
-            effectiveGeometry() != KeyboardDimens.geometry ||
             barDims() != (KeyboardDimens.barPreeditDp to KeyboardDimens.barMainRowDp)
         ) {
             UiTrace.add(UiTrace.REBUILD, "输入视图按设置/配色变化重建")
@@ -807,19 +671,16 @@ class WindInputImeService :
         // 输入视图可能刚重建（配色变了），无痕标记跟着重设
         barView?.setIncognito(manualIncognito || fieldSuspendsLearning)
         barView?.setPinned(visiblePins())
-        clipSuggestionEnabled = userConfig.getBoolean("ui.android.clip_suggestion", true)
-        barView?.suggestionSeconds = userConfig.getInt("ui.android.clip_suggestion_seconds", 30)
         inlinePreedit = userConfig.getBoolean("ui.android.inline_preedit", false)
         autoCapEnabled = userConfig.getBoolean("ui.android.auto_cap", true)
         autoSpaceEnabled = userConfig.getBoolean("ui.android.auto_space", true)
         session.setAutoSpace(autoSpaceEnabled)
         session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
-        selecting = false
         applyGaps()
         windowManager?.showKeyboard()
         applyEditorScene(info)
         refreshSchemaKeys()
-        syncKeymapRuntimeState(forceRefresh = true)
+        syncHexRuntimeState(forceRefresh = true)
         maybePrewarmGlide()
         maybeShowFirstRunPicker()
     }
@@ -888,10 +749,7 @@ class WindInputImeService :
         activeDragWidthPercent = null
         candidateMenu?.dismiss()
         schemaPicker?.dismiss()
-        assocHold.clear()
         abandonComposition()
-        // 「词库准备中」不在这里撤：它画在条区里随窗口一起收；撤了再弹键盘时词库还没好，提示却没了
-        selecting = false
         super.onFinishInputView(finishingInput)
     }
 
@@ -1028,7 +886,6 @@ class WindInputImeService :
             } else {
                 NumberSideSymbols.parse(userConfig.readAll()[NumberSideSymbols.CONFIG_KEY] as? String)
             }
-            kv.sideCustomize = !phone
             kv.resetSideScroll()
         }
     }
@@ -1052,134 +909,21 @@ class WindInputImeService :
         keyboardWindow?.keyboardView?.let { kv ->
             kv.modeLabel = modeLabel
             kv.latinInput = latinInput
-            // 空格上的灰字：英文写「英文」（引擎没装英文方案时退回系统英文模式，
-            // 那时 active 仍是切走前的中文方案），否则写当前方案名
             kv.spaceLabel = if (english) "英文" else active?.name.orEmpty()
             kv.splitChar = if (english) null else session.separatorKey()
         }
-        syncT9(english, active?.id)
         updateAutoCaps()
     }
 
-    /**
-     * 切方案 / 中英前收拾正在组的编码。全键盘：上屏字母原文（有编码时回车就是「上屏原文」，
-     * 直接复用）。九宫格：直接清掉——缓冲是数字，换了方案或布局就没有意义，上屏数字或半截
-     * 拼音都不是用户要的（那是电脑端「切换即上屏原码」的习惯）。
-     */
+    /** 切方案 / 中英前收拾正在组的编码：有编码时上屏字母原文。 */
     private fun settleBeforeSwitch() {
         if (!composing || directInput) return
-        if (t9Layout) session.reset() else session.keyPressed(KeyAction.Enter, false)
+        session.keyPressed(KeyAction.Enter, false)
     }
-
-    /** 上次下发给核心的九宫格开关；只在变了时下发（下发会清掉正在组的编码） */
-    private var t9Requested = false
-
-    /** 字母层此刻画的是不是九宫格（[layoutProvider] 读它） */
-    private var t9Layout = false
 
     private fun isHexLayoutEnabled(): Boolean =
         resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE &&
             userConfig.getBoolean(KEY_HEX_LAYOUT, false)
-
-    /** 记着用九宫格布局的方案 */
-    private fun t9SchemaSet(): Set<String> =
-        statePrefs.getStringSet(KEY_T9_SCHEMAS, null)?.toSet() ?: emptySet()
-
-    /** 记下方案 [id] 用不用九宫格 */
-    private fun setT9For(id: String, on: Boolean) {
-        val cur = t9SchemaSet()
-        val next = if (on) cur + id else cur - id
-        if (next != cur) statePrefs.edit().putStringSet(KEY_T9_SCHEMAS, next).apply()
-    }
-
-    /** 方案类型缓存（九宫格默认开关按类型给）；每次弹出键盘清空（[onStartInputView]） */
-    private val schemeTypes = HashMap<String, String?>()
-
-    private fun schemeType(id: String): String? = schemeTypes.getOrPut(id) { session.schemeEngineType(id) }
-
-    /**
-     * 这个方案提不提供九宫格：核心判定能用（全拼、纯字母双拼），且方案设置里「启用九宫格键盘布局」开着
-     * （见 [T9Availability]）。
-     */
-    private fun t9Allowed(id: String): Boolean {
-        if (id == ENGLISH_SCHEMA_ID || !session.keypadSupported(id)) return false
-        val cfg = userConfig.readAll()
-        return T9Availability.enabled(cfg[T9Availability.KEY_ON] as? String, cfg[T9Availability.KEY_OFF] as? String, id, schemeType(id))
-    }
-
-    /** 方案设置里确定关了九宫格（核心忙、类型读不到时不算） */
-    private fun t9Disabled(id: String): Boolean {
-        val cfg = userConfig.readAll()
-        return T9Availability.disabled(cfg[T9Availability.KEY_ON] as? String, cfg[T9Availability.KEY_OFF] as? String, id, schemeType(id))
-    }
-
-    /** 提供九宫格的方案 */
-    private fun t9Capable(schemas: List<SchemaEntry>): Set<String> =
-        schemas.filter { t9Allowed(it.id) }.map { it.id }.toSet()
-
-    /** 键盘列表的展开项：方案 × 布局（能用九宫格的方案多一项九宫格） */
-    private fun keyboardEntries(schemas: List<SchemaEntry>): List<Pair<SchemaEntry, Boolean>> =
-        KeyboardChoices.expand(HiddenSchemas.visible(schemas, hiddenSchemas()), t9Capable(schemas))
-
-    /** 设置里「在手机上隐藏」的方案 id（见 [HiddenSchemas]），每次弹出列表时现读 */
-    private fun hiddenSchemas(): Set<String> = HiddenSchemas.parse(userConfig.getString(HiddenSchemas.KEY, ""))
-
-    /** 展开项里「当前」那项：方案按 [currentSchemaIndex]，布局按这个方案记着的布局 */
-    private fun currentEntryIndex(schemas: List<SchemaEntry>, entries: List<Pair<SchemaEntry, Boolean>>): Int {
-        val cur = schemas.getOrNull(currentSchemaIndex(schemas)) ?: return -1
-        val t9 = cur.id in t9SchemaSet()
-        return entries.indexOfFirst { (s, form) -> s.id == cur.id && form == t9 }
-            .takeIf { it >= 0 } ?: entries.indexOfFirst { it.first.id == cur.id }
-    }
-
-    /**
-     * 九宫格的形态同步：当前方案记着用九宫格，就让核心按九宫格解码（核心只在支持的方案下
-     * 真正生效），字母层跟着核心的判定在九宫格与 26 键之间换。英文（方案或系统英文模式）一律 26 键。
-     */
-    private fun syncT9(english: Boolean, activeId: String?) {
-        // 方案设置里关掉了九宫格：记着的布局作废，退回全键盘。只认配置里确定的「关」——不能问核心
-        // （切方案 / 重载期间核心忙，keypadSupported 一律答 false，会把刚选的九宫格撤掉）
-        if (activeId != null && activeId in t9SchemaSet() && t9Disabled(activeId)) setT9For(activeId, false)
-        val want = !english && activeId != null && activeId in t9SchemaSet()
-        if (want != t9Requested) {
-            t9Requested = want
-            session.setKeypad(want)
-        }
-        val layout = want && session.keypadActive()
-        val changed = layout != t9Layout
-        t9Layout = layout
-        // 左列每次都设（视图可能刚重建过，setter 自己去重），键位只在形态变了时重取
-        keyboardWindow?.keyboardView?.let { kv ->
-            kv.letterSideSymbols = if (layout) {
-                T9SideSymbols.parse(userConfig.readAll()[T9SideSymbols.CONFIG_KEY] as? String)
-            } else {
-                emptyList()
-            }
-            kv.letterSideCustomize = layout
-        }
-        syncKeymapRuntimeState(forceRefresh = changed)
-        refreshT9Readings()
-    }
-
-    /** 九宫格左列此刻列的读法（与键盘视图的 `sideReadings` 一一对应） */
-    private var t9Readings: List<LeadingReading> = emptyList()
-
-    /**
-     * 九宫格打字时左列列下一段的拼音读法（逐段选拼音）；不打字 / 不是九宫格 / 双拼（核心不给）
-     * 时为空，左列回到标点。每次候选更新都重拉：锁定、续打、选词后段落都会变。
-     */
-    private fun refreshT9Readings() {
-        // 设置「打字时左栏列拼音读法」关掉时左栏一直是标点（不锁音节，直接翻候选）
-        val on = t9Layout && composing && userConfig.getBoolean(KEY_T9_SIDE_READINGS, true)
-        t9Readings = if (on) session.leadingReadings() else emptyList()
-        keyboardWindow?.keyboardView?.sideReadings = t9Readings.map { it.label }
-    }
-
-    override fun onSideReading(index: Int) {
-        val reading = t9Readings.getOrNull(index) ?: return
-        // 核心按锁定后的读法重算并推一帧候选，左列随之换成下一段
-        session.setLeadingReading(reading)
-    }
 
     // ── 会话事件 → 编辑器/候选条 ───────────────────────────────────
 
@@ -1190,14 +934,9 @@ class WindInputImeService :
         when (event) {
             is UiEvent.Edits -> applyEdits(ic ?: return, event.ops)
             is UiEvent.Candidates -> {
-                // 引擎推来真候选：条区不再是符号页的历史 / 滑行备选
                 symbolHistoryInBar = false
-                t9SymbolsInBar = false
                 clearGlideBarStateOnly()
-                // 推送帧只用来画编码栏（编码/短称/页码）；候选列表另行**拉取**——
-                // 帧里的是当页 6~9 条，装不下一条可滚动的长列表。
                 val page = if (!event.hasCandidates) {
-                    // 帧说没候选就是没候选，不必再往核心跑一趟
                     com.windinput.ime.core.CandidatePage(emptyList(), 0, 0, 0, revision = event.revision)
                 } else {
                     session.candidateWindow(0, CANDIDATE_PREFETCH)
@@ -1228,15 +967,11 @@ class WindInputImeService :
                     hasInlineComposition = true
                     lastInlinePreedit = event.preedit
                 }
-                // 只露条区的模式下，开始/结束打字时跟着显示/收起输入法窗口
                 if (hardKeyboardOnly && composingChanged) updateInputViewShown()
                 keyboardWindow?.keyboardView?.let { kv ->
                     kv.composing = composing
-                    // 分隔符键随设置（五笔整句开关、分隔符策略）变，开始打字时现问一次
                     if (composingChanged && composing && !latinInput) kv.splitChar = session.separatorKey()
                 }
-                refreshT9Readings()
-                // 打完一个词（编码清空）后再判一次句首大写：上屏回调可能早于这一帧
                 updateAutoCaps()
 
                 barView?.setCandidateFrame(
@@ -1251,8 +986,6 @@ class WindInputImeService :
                     amendUi = event.amendUi,
                 )
                 expandedCandidatesWindow?.setCandidates(loadedCandidates, loadedComments, loadedSegments)
-                if (windowManager?.current === expandedCandidatesWindow) refreshReadings()
-                // 候选清空时若停留在展开面板，收回键盘
                 if (loadedCandidates.isEmpty() &&
                     windowManager?.current === expandedCandidatesWindow
                 ) {
@@ -1405,52 +1138,17 @@ class WindInputImeService :
      * @return true = 已处理；false = 引擎不接，调用方走默认行为
      */
     private fun engineKey(action: KeyAction, shifted: Boolean, source: KeySource = KeySource.TOUCH): Boolean {
-        // 用户开始自己输入：刚才的粘贴建议已过时（错过了还能去剪贴板历史里点）
-        barView?.dismissClipSuggestion()
-        // 前置条件：直出（密码框等）绝不进核心，核心的英文判断含密码框强制英文
         if (directInput) return false
-        // 联想态（没有编码、候选条上是联想）按空格：出厂同豆包、微信，收起联想、出空格，不选联想词；
-        // 设置里打开「空格选首个联想」则上屏首个联想。都由核心按 `mobile.association.space_commits`
-        // 处置，这里不分支。
-        //
-        // 句末标点可能触发「自动补的空格挪到标点后」：核心靠光标前文判断空格还在不在。
-        // onUpdateSelection 的异步报告在挪光标后可能还没到，这里同步读一次，不留窗口。
         if (action is KeyAction.Text && latinInput && !composing && action.char in AUTO_SPACE_PUNCT) reportPrecedingText()
         return session.keyPressed(action, shifted, source)
     }
 
-    /** 用户键位覆盖里绑的功能动作（keymap.toml 的 func，实现范围见 KeymapMerge.IMPLEMENTED_FUNCS） */
+    /** Hex 5·5 功能键上滑动作 */
     override fun onKeyFunc(name: String) {
         when (name) {
-            "select_all" -> onEditAction(TextEditingWindow.EditAction.SELECT_ALL)
-            "cut" -> onEditAction(TextEditingWindow.EditAction.CUT)
-            "copy" -> onEditAction(TextEditingWindow.EditAction.COPY)
-            "paste" -> onEditAction(TextEditingWindow.EditAction.PASTE)
-            "undo" -> onEditAction(TextEditingWindow.EditAction.UNDO)
-            "redo" -> onEditAction(TextEditingWindow.EditAction.REDO)
-            "para_start" -> onEditAction(TextEditingWindow.EditAction.HOME)
-            "para_end" -> onEditAction(TextEditingWindow.EditAction.END)
-            "clipboard" -> onOpenPanel(QuickPanelWindow.Target.CLIPBOARD)
             "symbol_page" -> onKeyAction(KeyAction.SymbolPage, shifted = false)
-            "clear_input" -> abandonComposition()
-            "number_pad" -> keyboardWindow?.keyboardView?.openNumberPad()
             "symbol_layer" -> keyboardWindow?.keyboardView?.setLayer(KeyboardLayer.SYMBOLS)
-            "punct_toggle" -> session.runCommand(EngineCmd.TogglePunct)
-            "one_hand" -> onToggleOneHand()
-            // R7：预编辑时选第二 / 第三候选；没有编码 / 候选不足时什么也不做
-            "candidate_2" -> if (composing && loadedCandidates.size > 1) onCandidateSelected(1)
-            "candidate_3" -> if (composing && loadedCandidates.size > 2) onCandidateSelected(2)
         }
-    }
-
-    /** keymap.toml 的 phrase：按命令短语编码取第一条启用的，优先用核心现算好的展示文本（日期等） */
-    override fun onKeyPhrase(code: String) {
-        val core = com.windinput.ime.settings.CoreAccess.obtainCore(this) ?: return
-        val hit = runCatching { core.phrases() }.getOrNull()
-            ?.firstOrNull { it.code == code && it.enabled }
-            ?: return
-        val text = hit.preview.ifEmpty { hit.text }
-        if (text.isNotEmpty()) onKeyAction(KeyAction.Commit(text), shifted = false)
     }
 
     override fun onHexSwipeDelete(firstStep: Boolean) {
@@ -1480,20 +1178,8 @@ class WindInputImeService :
     }
 
     private fun performKeyAction(action: KeyAction, shifted: Boolean) {
-        // 九宫格「分词」键空闲时不进引擎：候选栏列出 @# 等符号（主流九键的 1 键）。组码时才是分词
-        if (action == KeyAction.Keypad(T9_SEPARATOR) && !composing) {
-            showT9Symbols()
-            return
-        }
-        // 候选栏正摆着九宫格标点时按了别的键：先收起，键照常处理
-        if (t9SymbolsInBar) hideT9Symbols()
-        // 中英切换 / 表情键是宿主侧动作，不走引擎按键路径
         if (action == KeyAction.SwitchLang) {
             toggleLanguage()
-            return
-        }
-        if (action == KeyAction.Emoji) {
-            emojiWindow?.let { windowManager?.show(it) }
             return
         }
         if (action == KeyAction.SymbolPage) {
@@ -1535,14 +1221,6 @@ class WindInputImeService :
 
     private var candidateMenu: CandidateMenuPopup? = null
 
-    /**
-     * 正在操作联想候选（按住条区、展开面板开着、长按卡片 / 菜单弹着）时暂停联想的自动隐藏，
-     * 都结束了再重新计时。见 [AssocHold]。
-     */
-    private val assocHold = AssocHold { session.assocHold(it) }
-
-    override fun onBarTouch(down: Boolean) = assocHold.set(AssocHold.Reason.TOUCH, down)
-
     override fun onTriggerAmend() {
         if (directInput || !composing) return
         clearGlideState()
@@ -1565,13 +1243,6 @@ class WindInputImeService :
         if (directInput || !composing) return
         clearGlideState()
         session.cancelAmend()
-    }
-
-    /** 候选长按的提示卡 / 菜单：开着时暂停联想自动隐藏，收起（含点外面）时恢复 */
-    private fun holdWhileShowing(popup: CandidateMenuPopup): CandidateMenuPopup {
-        assocHold.set(AssocHold.Reason.POPUP, true)
-        popup.onDismissed = { assocHold.set(AssocHold.Reason.POPUP, false) }
-        return popup
     }
 
     /**
@@ -1697,7 +1368,7 @@ class WindInputImeService :
     }
 
     override fun onCandidateLongPressed(index: Int, expectedText: String) {
-        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
+        if (glideCandidatesInBar || symbolHistoryInBar) return
         showCandidateMenu(index, expectedText)
     }
 
@@ -1737,9 +1408,8 @@ class WindInputImeService :
             showCandidateActions(resolvedIndex, title)
             return
         }
-        // 没有可做的操作（核心给的菜单为空）就不放「更多操作」：点了只会让卡片消失
         val hasActions = session.candidateMenu(resolvedIndex).isNotEmpty()
-        candidateMenu = holdWhileShowing(CandidateMenuPopup(bar)).also { card ->
+        candidateMenu = CandidateMenuPopup(bar).also { card ->
             card.showTooltip(
                 title,
                 sections,
@@ -1760,7 +1430,7 @@ class WindInputImeService :
         val items = session.candidateMenu(resolvedIndex)
         candidateMenu?.dismiss()
         if (items.isEmpty()) return
-        candidateMenu = holdWhileShowing(CandidateMenuPopup(bar)).also { menu ->
+        candidateMenu = CandidateMenuPopup(bar).also { menu ->
             menu.show(title, items) { entry ->
                 if (entry.action == "copy") {
                     copyCandidate(title)
@@ -1786,14 +1456,6 @@ class WindInputImeService :
             if (!glidePreviewActive) onGlideAlternativeSelected(index)
             return
         }
-        if (t9SymbolsInBar) {
-            loadedCandidates.getOrNull(index)?.let {
-                hideT9Symbols()
-                recentSymbolStore.record(it)
-                commitDirect(it)
-            }
-            return
-        }
         if (symbolHistoryInBar) {
             loadedCandidates.getOrNull(index)?.let {
                 recentSymbolStore.record(it)
@@ -1806,15 +1468,8 @@ class WindInputImeService :
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
     }
 
-    /**
-     * 候选栏/展开面板滚到接近尾部：向核心续取一段。
-     *
-     * 两个视图共用同一份 [loadedCandidates]（绝对下标即列表下标），所以续取一次
-     * 两边都受益，不会各拉各的。取满即不再请求——视图那边只管发信号，
-     * 「还有没有」的真值在核心，视图自己记一份必然漂移。
-     */
     override fun onNeedMoreCandidates() {
-        if (glideCandidatesInBar || t9SymbolsInBar || symbolHistoryInBar) return
+        if (glideCandidatesInBar || symbolHistoryInBar) return
         if (loadedCandidates.size >= candidateTotal) return
         val page = session.candidateWindow(loadedCandidates.size, CANDIDATE_CHUNK)
         if (page.rebuilt) {
@@ -2037,17 +1692,15 @@ class WindInputImeService :
         com.windinput.ime.core.DataDirs.deviceProtectedPrefs(this, "ime_onboarding")
     }
 
-    /** 方案选择卡片（长按中英键、首次使用共用）。@return 是否弹出（核心未就绪 / 条区未就位时为 false） */
     private fun showSchemaPicker(title: String, dismissOnOutside: Boolean = true): Boolean {
         val bar = barView ?: return false
         if (bar.width <= 0) return false
         val schemas = session.schemas()
         if (schemas.isEmpty()) return false
-        val choices = keyboardEntries(schemas)
-        val current = currentEntryIndex(schemas, choices)
-        val entries = choices.mapIndexed { i, (s, t9) ->
+        val current = currentSchemaIndex(schemas)
+        val entries = schemas.mapIndexed { i, s ->
             com.windinput.ime.core.CandidateMenuEntry(
-                label = KeyboardChoices.menuLabelOf(s, t9),
+                label = KeyboardChoices.menuLabelOf(s),
                 action = i.toString(),
                 enabled = i != current,
                 current = i == current,
@@ -2061,8 +1714,8 @@ class WindInputImeService :
                     onSwitchInputMethod()
                     return@show
                 }
-                entry.action.toIntOrNull()?.let(choices::getOrNull)
-                    ?.let { (s, t9) -> selectSchemaFromKey(schemas, s, t9) }
+                entry.action.toIntOrNull()?.let(schemas::getOrNull)
+                    ?.let { s -> selectSchemaFromKey(schemas, s) }
             }
         }
         return schemaPicker?.isShowing == true
@@ -2076,54 +1729,36 @@ class WindInputImeService :
         }
     }
 
-    /**
-     * 从中英键（卡片或长按菜单）或键盘选择面板选中一个方案。[t9] 非 null 时一并记下这个方案的
-     * 布局（九宫格 / 全键盘）；null = 沿用这个方案记着的布局（系统子类型切换）。
-     */
-    private fun selectSchemaFromKey(schemas: List<SchemaEntry>, target: SchemaEntry, t9: Boolean? = null) {
-        if (t9 != null && target.id != ENGLISH_SCHEMA_ID) setT9For(target.id, t9)
+    private fun selectSchemaFromKey(schemas: List<SchemaEntry>, target: SchemaEntry) {
         if (target.id != ENGLISH_SCHEMA_ID) {
             statePrefs.edit().putString(KEY_LAST_CHINESE, target.id).apply()
         } else {
             schemas.firstOrNull { it.active && it.id != ENGLISH_SCHEMA_ID }
                 ?.let { statePrefs.edit().putString(KEY_LAST_CHINESE, it.id).apply() }
         }
-        // 与单击中英键一致：有编码先上屏字母原文再切，打了半截的码不吞掉（九宫格例外）
         settleBeforeSwitch()
         session.runCommand(EngineCmd.SelectSchema(target.index))
-        // 同一方案换布局时引擎不推状态，这里直接同步；换了方案的，状态推送到了还会再同步一次
-        syncT9(target.id == ENGLISH_SCHEMA_ID, target.id)
     }
 
-    /**
-     * 长按中英键、手指不抬：键上方弹竖排菜单（各方案 + 切换输入法），上移选、抬手定。
-     * 「切换输入法」原来在长按空格上，归到这里——它和切方案是同一类事（换一种打字方式）。
-     */
     override fun longPressOptions(action: KeyAction): KeyboardView.KeyOptions? {
         if (action != KeyAction.SwitchLang) return null
         val schemas = session.schemas()
         if (schemas.isEmpty()) return null
-        val entries = keyboardEntries(schemas)
         return KeyboardView.KeyOptions(
-            labels = entries.map { (s, t9) -> KeyboardChoices.menuLabelOf(s, t9) } + SWITCH_IME_LABEL,
-            selected = currentEntryIndex(schemas, entries).coerceAtLeast(0),
+            labels = schemas.map(KeyboardChoices::menuLabelOf) + SWITCH_IME_LABEL,
+            selected = currentSchemaIndex(schemas).coerceAtLeast(0),
         )
     }
 
-    /**
-     * 菜单抬手：滑到哪项就是哪项；没滑进菜单（或停回当前方案）就作罢。
-     * 以前这里会改弹可点的方案卡片，按久一点没滑就弹出一张卡挡住键盘，真机反馈像误触
-     */
     override fun onLongPressOption(action: KeyAction, index: Int?) {
         if (action != KeyAction.SwitchLang || index == null) return
         val schemas = session.schemas()
-        val entries = keyboardEntries(schemas)
         when {
-            index >= entries.size -> {
+            index >= schemas.size -> {
                 abandonComposition()
                 onSwitchInputMethod()
             }
-            else -> entries[index].let { (s, t9) -> selectSchemaFromKey(schemas, s, t9) }
+            else -> selectSchemaFromKey(schemas, schemas[index])
         }
     }
 
@@ -2209,13 +1844,8 @@ class WindInputImeService :
 
     override fun symbolBackspaceGesture() = panelBackspace { onSymbolBackspace() }
 
-    override fun emojiBackspaceGesture() = panelBackspace { onEmojiBackspace() }
-
-    override fun editBackspaceGesture() = panelBackspace { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
-
     /**
-     * 退格上滑后左移抬手：有编码 → 清空编码；否则清空整个输入框。走宿主的文本删除，
-     * 误清了可以在编辑面板「撤销」找回（文本框自带的撤销栈）
+     * 退格上滑后左移抬手：有编码 → 清空编码；否则清空整个输入框。
      */
     override fun onBackspaceClearAll() {
         clearGlideState()
@@ -2294,21 +1924,6 @@ class WindInputImeService :
 
     override fun canRestoreDeleted() = !composing && deleteUndo.canRestore
 
-    /**
-     * 撤销 / 重做：发 Ctrl+Z / Ctrl+Shift+Z。这是 Android 文本框的标准快捷键
-     * （TextView 自带撤销栈，浏览器网页输入框也认），不用输入法自己记历史。
-     * 有编码时先放弃编码：撤销的对象是已经写进输入框的字
-     */
-    private fun sendUndoRedo(redo: Boolean) {
-        if (composing) abandonComposition()
-        val ic = currentInputConnection ?: return
-        var meta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
-        if (redo) meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
-        val now = SystemClock.uptimeMillis()
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_Z, 0, meta))
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_Z, 0, meta))
-    }
-
     // ── 工具栏 ───────────────────────────────────────────────────
 
     override fun onToolbarAction(action: BarView.ToolbarAction) {
@@ -2325,43 +1940,26 @@ class WindInputImeService :
         session.runCommand(cmd)
     }
 
-    override fun quickSchemas(): List<SchemaEntry> = HiddenSchemas.visible(session.schemas(), hiddenSchemas())
+    override fun quickSchemas(): List<SchemaEntry> = session.schemas()
 
     override fun onOpenPanel(target: QuickPanelWindow.Target) {
         clearGlideState()
         val wm = windowManager ?: return
         when (target) {
-            QuickPanelWindow.Target.EMOJI -> emojiWindow?.let { wm.show(it) }
-            QuickPanelWindow.Target.CLIPBOARD -> clipboardWindow?.let { wm.show(it) }
-            QuickPanelWindow.Target.TEXT_EDIT -> textEditingWindow?.let { wm.show(it) }
             QuickPanelWindow.Target.KEYBOARD_SELECT -> keyboardSelectWindow?.let { wm.show(it) }
         }
     }
 
     // ── 键盘选择面板 ─────────────────────────────────────────────
 
-    override fun onKeyboardSelectSchema(index: Int, t9: Boolean) {
+    override fun onKeyboardSelectSchema(index: Int) {
         val schemas = session.schemas()
-        schemas.firstOrNull { it.index == index }?.let { selectSchemaFromKey(schemas, it, t9) }
+        schemas.firstOrNull { it.index == index }?.let { selectSchemaFromKey(schemas, it) }
     }
 
-    override fun t9CapableSchemas(schemas: List<SchemaEntry>): Set<String> = t9Capable(schemas)
-
-    override fun t9Schemas(): Set<String> = t9SchemaSet()
-
-    override fun onKeyboardManage() = openSettings("schema", null)
+    override fun onKeyboardManage() = openSettings(SettingsActivity.PAGE_SCHEMA)
 
     override fun onOpenSettings() = openSettings()
-
-    override fun onSideCustomize(t9: Boolean) {
-        // 九宫格左栏的齿轮：打开当前方案设置里的「九宫格键盘」组（标点在那里改）
-        val active = session.schemas().firstOrNull { it.active }?.id
-        if (t9 && active != null) {
-            openSettings(SettingsActivity.PAGE_SCHEMA, schemeSub(active), GROUP_T9)
-        } else {
-            openSettings(SettingsActivity.PAGE_KEYBOARD, SUB_NUMPAD_SYMBOLS)
-        }
-    }
 
     // ── 工具栏常驻按钮（快捷面板「编辑工具栏」里挑）──────────────────
 
@@ -2382,7 +1980,7 @@ class WindInputImeService :
         }
     }
 
-    /** 临时拼音是码表方案（五笔）里临时打一个拼音；拼音、双拼、英文方案用不上 */
+    /** 临时拼音是码表方案里临时打一个拼音；拼音、双拼、英文方案用不上 */
     override fun tempPinyinAvailable(): Boolean {
         val active = session.schemas().firstOrNull { it.active } ?: return false
         return !latinInput && active.id !in NON_CODETABLE_SCHEMAS
@@ -2396,16 +1994,11 @@ class WindInputImeService :
     override fun onToolbarItem(item: ToolbarItem) {
         when (item) {
             ToolbarItem.KEYBOARD -> onOpenPanel(QuickPanelWindow.Target.KEYBOARD_SELECT)
-            ToolbarItem.CLIPBOARD -> onOpenPanel(QuickPanelWindow.Target.CLIPBOARD)
-            ToolbarItem.TEXT_EDIT -> onOpenPanel(QuickPanelWindow.Target.TEXT_EDIT)
-            ToolbarItem.EMOJI -> onOpenPanel(QuickPanelWindow.Target.EMOJI)
             ToolbarItem.VOICE -> onVoiceInput()
             ToolbarItem.SWITCH_IME -> onSwitchInputMethod()
             ToolbarItem.SETTINGS -> onOpenSettings()
             ToolbarItem.ONE_HAND -> onToggleOneHand()
             ToolbarItem.INCOGNITO -> onToggleIncognito()
-            // 替用户按一下引导键（电脑上空码时按 ` / ; 进这两个模式），引擎侧行为一致。
-            // 有编码先上屏首选：引导键只在空码时生效
             ToolbarItem.TEMP_PINYIN -> sendLeadKey('`')
             ToolbarItem.QUICK_INPUT -> sendLeadKey(';')
         }
@@ -2440,7 +2033,6 @@ class WindInputImeService :
     private fun applyLearningSuspended() {
         val suspended = manualIncognito || fieldSuspendsLearning
         session.setLearningSuspended(suspended)
-        recentEmojiStore.paused = suspended
         recentSymbolStore.paused = suspended
         barView?.setIncognito(suspended)
     }
@@ -2498,15 +2090,13 @@ class WindInputImeService :
      * 给了 [page] / [sub] 就直接进那一页：另加 `CLEAR_TASK` 新开一个设置页，已开着的设置页
      * 停在别处时也落到这一页（路由只在创建时从 intent 读）。
      */
-    private fun openSettings(page: String? = null, sub: String? = null, detail: String? = null) {
+    private fun openSettings(page: String? = null) {
         requestHideSelf(0)
         val intent = android.content.Intent(this, SettingsActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
         if (page != null) {
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 .putExtra(SettingsActivity.EXTRA_PAGE, page)
-                .putExtra(SettingsActivity.EXTRA_SUB, sub)
-                .putExtra(SettingsActivity.EXTRA_DETAIL, detail)
         }
         startActivity(intent)
     }
@@ -2517,25 +2107,8 @@ class WindInputImeService :
         if (wm.current === expandedCandidatesWindow) {
             wm.showKeyboard()
         } else {
-            expandedCandidatesWindow?.let {
-                wm.show(it)
-                refreshReadings()
-            }
+            expandedCandidatesWindow?.let { wm.show(it) }
         }
-    }
-
-    override fun onPasteSuggestion(text: String) {
-        clearGlideState()
-        currentInputConnection?.commitText(text, 1)
-    }
-
-    /** 展开页的读法栏：拉一次核心的首单元读法（没得选 / 非全拼为空，栏自动收起） */
-    private fun refreshReadings() {
-        expandedCandidatesWindow?.setReadings(session.leadingReadings())
-    }
-
-    override fun onReadingTapped(reading: LeadingReading) {
-        session.setLeadingReading(reading)
     }
 
     override fun onExpandedCandidateSelected(index: Int) {
@@ -2544,144 +2117,11 @@ class WindInputImeService :
 
     override fun onExpandedCandidateSelected(index: Int, expectedText: String) {
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
-        // 选中即原位返回：展开候选的唯一去向就是选一个词
         windowManager?.showKeyboard()
     }
 
     override fun onBackToKeyboard() {
-        selecting = false
         windowManager?.showKeyboard()
-    }
-
-    // ── 文本编辑面板 ─────────────────────────────────────────────
-
-    override fun isSelecting(): Boolean = selecting
-
-    /**
-     * 编辑动作全部基于 `getExtractedText` + `setSelection` 实现，不发带 Shift 的方向键事件。
-     *
-     * 此前选择模式靠 `sendKeyEvent(DPAD_*, META_SHIFT_ON)`：**多数编辑器不理会输入法
-     * 合成的按键 meta**（EditText 只在物理键盘事件里看 Shift），于是「选择」按下去光标
-     * 照常移动、选区纹丝不动——真机反馈「选择无效」就是它。选区直接 set 是所有实现
-     * `InputConnection` 的控件都支持的最小公分母。
-     *
-     * 拿不到 ExtractedText 的宿主（极少数自绘编辑器）退回方向键，能移不能选。
-     */
-    override fun onEditAction(action: TextEditingWindow.EditAction) {
-        clearGlideState()
-        val ic = currentInputConnection ?: return
-        when (action) {
-            TextEditingWindow.EditAction.TOGGLE_SELECT -> {
-                selecting = !selecting
-                selAnchor = if (selecting) currentSelection(ic)?.second ?: -1 else -1
-            }
-            TextEditingWindow.EditAction.SELECT_ALL -> {
-                ic.performContextMenuAction(android.R.id.selectAll)
-                selecting = false
-            }
-            TextEditingWindow.EditAction.CUT -> {
-                ic.performContextMenuAction(android.R.id.cut)
-                selecting = false
-            }
-            TextEditingWindow.EditAction.COPY -> {
-                ic.performContextMenuAction(android.R.id.copy)
-                selecting = false
-            }
-            TextEditingWindow.EditAction.PASTE -> ic.performContextMenuAction(android.R.id.paste)
-            TextEditingWindow.EditAction.BACKSPACE -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-            TextEditingWindow.EditAction.UNDO -> sendUndoRedo(redo = false)
-            TextEditingWindow.EditAction.REDO -> sendUndoRedo(redo = true)
-            else -> moveCaret(ic, action)
-        }
-    }
-
-    /** 当前选区的绝对偏移 (start, end)；宿主不支持 ExtractedText 时为 null */
-    private fun currentSelection(ic: android.view.inputmethod.InputConnection): Pair<Int, Int>? {
-        val ext = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return null
-        return (ext.startOffset + ext.selectionStart) to (ext.startOffset + ext.selectionEnd)
-    }
-
-    /** 方向 / 行首行尾：算出新焦点，选择模式下与锚点合成选区 */
-    private fun moveCaret(
-        ic: android.view.inputmethod.InputConnection,
-        action: TextEditingWindow.EditAction,
-    ) {
-        val ext = ic.getExtractedText(ExtractedTextRequest(), 0)
-        val text = ext?.text
-        if (ext == null || text == null) {
-            // 退回方向键：能移动，选不了
-            val code = when (action) {
-                TextEditingWindow.EditAction.UP -> KeyEvent.KEYCODE_DPAD_UP
-                TextEditingWindow.EditAction.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
-                TextEditingWindow.EditAction.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
-                TextEditingWindow.EditAction.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
-                TextEditingWindow.EditAction.HOME -> KeyEvent.KEYCODE_MOVE_HOME
-                else -> KeyEvent.KEYCODE_MOVE_END
-            }
-            sendDownUpKeyEvents(code)
-            return
-        }
-        val base = ext.startOffset.coerceAtLeast(0)
-        val len = text.length
-        val localStart = ext.selectionStart.coerceIn(0, len)
-        val localEnd = ext.selectionEnd.coerceIn(0, len)
-        // selAnchor 存文档全局偏移；本函数内所有索引运算严格保持在 text 切片局部 [0, len]，只在 setSelection 时加回 base
-        val anchorDoc = if (selecting && selAnchor >= 0) selAnchor else (base + localEnd)
-        val localAnchor = (anchorDoc - base).coerceIn(0, len)
-        val focus = if (selecting) (if (localStart == localAnchor) localEnd else localStart) else localEnd
-
-        fun lineStart(pos: Int) = if (pos <= 0) 0 else text.lastIndexOf('\n', (pos - 1).coerceIn(0, len - 1)) + 1
-        fun lineEnd(pos: Int) = text.indexOf('\n', pos.coerceIn(0, len)).let { if (it < 0) len else it }
-        fun snapOutOfSurrogate(pos: Int): Int {
-            val p = pos.coerceIn(0, len)
-            return if (p > 0 && p < len && Character.isLowSurrogate(text[p])) p - 1 else p
-        }
-
-        val newFocusLocal = when (action) {
-            TextEditingWindow.EditAction.LEFT -> offsetByCodePointsClamped(text, focus, -1)
-            TextEditingWindow.EditAction.RIGHT -> offsetByCodePointsClamped(text, focus, 1)
-            TextEditingWindow.EditAction.HOME -> lineStart(focus)
-            TextEditingWindow.EditAction.END -> lineEnd(focus)
-            TextEditingWindow.EditAction.UP -> {
-                val ls = lineStart(focus)
-                if (ls == 0) 0 else {
-                    val prevEnd = ls - 1
-                    val prevStart = lineStart(prevEnd)
-                    snapOutOfSurrogate((prevStart + (focus - ls)).coerceAtMost(prevEnd))
-                }
-            }
-            TextEditingWindow.EditAction.DOWN -> {
-                val le = lineEnd(focus)
-                if (le >= len) len else {
-                    val nextStart = le + 1
-                    snapOutOfSurrogate((nextStart + (focus - lineStart(focus))).coerceAtMost(lineEnd(nextStart)))
-                }
-            }
-            else -> focus
-        }
-        val newFocusDoc = base + newFocusLocal
-        if (selecting) {
-            if (selAnchor < 0) selAnchor = anchorDoc
-            ic.setSelection(minOf(selAnchor, newFocusDoc), maxOf(selAnchor, newFocusDoc))
-        } else {
-            ic.setSelection(newFocusDoc, newFocusDoc)
-        }
-    }
-
-    // ── 剪贴板面板 ───────────────────────────────────────────────
-
-    override fun onPickImage(id: String) {}
-
-    override fun onPasteText(text: String) {
-        clearGlideState()
-        currentInputConnection?.commitText(text, 1)
-        windowManager?.showKeyboard()
-    }
-
-    // ── 表情面板 ─────────────────────────────────────────────────
-
-    override fun onEmojiSelected(emoji: String) {
-        commitDirect(emoji)
     }
 
     // ── 分类符号页 ───────────────────────────────────────────────
@@ -2693,30 +2133,6 @@ class WindInputImeService :
     /** 符号页开着时条区候选行放最近用过的符号（点了直接上屏）；为 false 时条区照常 */
     private var symbolHistoryInBar = false
 
-    /** 候选栏正摆着九宫格「分词」键（空闲时）列出的符号；点一个原样上屏 */
-    private var t9SymbolsInBar = false
-
-    private fun showT9Symbols() {
-        clearGlideBarStateOnly()
-        t9SymbolsInBar = true
-        loadedCandidates = T9_BAR_SYMBOLS
-        loadedComments = emptyList()
-        loadedSegments = emptyList()
-        candidateTotal = T9_BAR_SYMBOLS.size
-        barView?.setCandidateFrame(T9_BAR_SYMBOLS, preedit = "", modeLabel = "", page = 1, totalPages = 1)
-    }
-
-    private fun hideT9Symbols() {
-        t9SymbolsInBar = false
-        loadedCandidates = emptyList()
-        candidateTotal = 0
-        barView?.setCandidateFrame(emptyList(), preedit = "", modeLabel = "", page = 1, totalPages = 1)
-    }
-
-    /**
-     * 符号页打开：没在打字时，把最近用过的符号摆进条区的候选行，一眼就看得到、不用翻页
-     * （「常用」格子里不再重复放它们）。收起符号页时还原。
-     */
     override fun onSymbolPageShown(shown: Boolean) {
         if (shown) {
             if (composing) return
@@ -2751,18 +2167,14 @@ class WindInputImeService :
     override fun onSymbolLockChanged(locked: Boolean) = userConfig.put("ui.android.symbol_lock", locked)
 
     /**
-     * 不经引擎、原样上屏（数字键盘、符号页、表情）。
-     *
-     * 有编码时先把首选上屏，再接这个字符——与在编码后打一个标点的效果一样（引擎打标点也是
-     * 先顶首选）。没有候选的编码（五笔打了空码）上屏原文。不先处理的话，编码还挂在引擎里，
-     * 字符却已插到了它前面。选词是同步回调，上屏顺序有保证。
+     * 不经引擎、原样上屏（数字键盘、符号页）。
+     * 有编码时先把首选上屏，再接这个字符；补码态下按 Space 整句上屏后再接符号。
      */
     private fun commitDirect(text: String) {
         clearGlideState()
         deleteUndo.invalidate()
         if (composing && !directInput) {
             if (currentAmendUi.isAmending) {
-                // 补码态下选候选只钉死单字、不上屏；按 Space 依 AMEND.md 语义整句上屏后再接符号
                 session.keyPressed(KeyAction.Space, false)
             } else if (loadedCandidates.isNotEmpty()) {
                 session.candidateSelectedMatching(0, loadedCandidates[0], candidateRevision, autoSpace = false)
@@ -2771,11 +2183,6 @@ class WindInputImeService :
             }
         }
         currentInputConnection?.commitText(text, 1)
-    }
-
-    override fun onEmojiBackspace() {
-        // KEYCODE_DEL 由编辑器按字素删除，代理链正确处理 emoji 代理对
-        sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
     }
 
     // ── 英文滑行输入（FUTO Swipe）─────────────────────────────────
@@ -2865,7 +2272,6 @@ class WindInputImeService :
                 updateAutoCaps()
                 return@requestCommit
             }
-            barView?.dismissClipSuggestion()
             deleteUndo.invalidate()
             val textToCommit = state.committedTextWithSpace
             val selBefore = selectionOf(ic)
@@ -3008,7 +2414,6 @@ class WindInputImeService :
 
     private fun showGlideBar(items: List<String>, preview: Boolean) {
         symbolHistoryInBar = false
-        t9SymbolsInBar = false
         glideCandidatesInBar = items.isNotEmpty()
         glidePreviewActive = preview && items.isNotEmpty()
         loadedCandidates = items
@@ -3029,7 +2434,7 @@ class WindInputImeService :
         val wasInBar = glideCandidatesInBar
         glideCandidatesInBar = false
         glidePreviewActive = false
-        if (wasInBar && !composing && !symbolHistoryInBar && !t9SymbolsInBar) {
+        if (wasInBar && !composing && !symbolHistoryInBar) {
             loadedCandidates = emptyList()
             loadedComments = emptyList()
             loadedSegments = emptyList()
