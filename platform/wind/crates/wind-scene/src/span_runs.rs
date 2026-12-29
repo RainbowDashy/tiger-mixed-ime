@@ -167,7 +167,8 @@ fn rgb_max_diff(a: Rgba, b: Rgba) -> u8 {
 }
 
 /// 候选栏第 0 层 Diff 高亮色：优先取主题强调色，按真实背景底色自动保底 WCAG ≥ 3.0 对比度
-/// 与正文区分度（覆盖浅色 / 深色主题以及 `Selected` 强调底色）。
+/// 与正文区分度（覆盖浅色 / 深色主题、半透明/透明主题强调色以及 `Selected` 强调底色）。
+/// 返回值恒为不透明（`alpha == 255`），避免透明强调色绕过对比度下限或被渲染端跳过绘制。
 pub fn diff_highlight_color(
     theme: &Resolved,
     text_node: &RvNode,
@@ -180,12 +181,17 @@ pub fn diff_highlight_color(
         .views
         .accent_bar
         .bg_color
+        .filter(|c| c[3] > 0)
         .unwrap_or_else(|| theme.color("accent", [0, 114, 214, 255]));
-    let distinct = |c: Rgba| rgb_max_diff(c, body) >= 36;
 
     if let Some(bg) = state_bg {
-        if distinct(accent) && contrast_ratio(accent, bg) >= 3.0 {
-            return accent;
+        let eff_body = wind_theme::composite_over(body, bg);
+        let distinct = |c: Rgba| rgb_max_diff(c, eff_body) >= 36;
+        if accent[3] > 0 {
+            let eff_accent = wind_theme::composite_over(accent, bg);
+            if distinct(eff_accent) && contrast_ratio(eff_accent, bg) >= 3.0 {
+                return eff_accent;
+            }
         }
         const LIGHT_ACCENTS: [Rgba; 4] = [
             [255, 208, 96, 255],
@@ -231,10 +237,14 @@ pub fn diff_highlight_color(
             .unwrap_or([0, 0, 0, 255]);
     }
 
-    if distinct(accent) {
+    if accent[3] == 255 && rgb_max_diff(accent, body) >= 36 {
         accent
     } else {
-        [212, 92, 18, 255]
+        const UNKNOWN_BG_FALLBACKS: [Rgba; 2] = [[212, 92, 18, 255], [0, 114, 214, 255]];
+        UNKNOWN_BG_FALLBACKS
+            .into_iter()
+            .find(|&c| rgb_max_diff(c, body) >= 36)
+            .unwrap_or(UNKNOWN_BG_FALLBACKS[0])
     }
 }
 
@@ -466,6 +476,7 @@ mod diff_runs_tests {
                         [24, 24, 24, 255],
                         Some(bg),
                     );
+                    assert_eq!(c[3], 255, "diff highlight must always be opaque: {c:?}");
                     assert!(
                         contrast_ratio(c, bg) >= 3.0,
                         "contrast < 3.0 on bg={bg:?}: got {c:?} ({:.2}:1)",
@@ -474,5 +485,80 @@ mod diff_runs_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transparent_and_translucent_theme_accents_cannot_bypass_contrast_floor() {
+        let white = [255, 255, 255, 255];
+
+        // Case 1: fully transparent accent `#0072D600` in both `accent_bar` and palette.
+        let mut trans_theme = Resolved::default();
+        trans_theme.views.accent_bar.bg_color = Some([0, 114, 214, 0]);
+        trans_theme
+            .palette
+            .insert("accent".to_string(), [0, 114, 214, 0]);
+        let c_white = diff_highlight_color(
+            &trans_theme,
+            &trans_theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some(white),
+        );
+        assert_eq!(c_white[3], 255, "transparent accent must yield opaque highlight");
+        assert!(
+            contrast_ratio(wind_theme::composite_over(c_white, white), white) >= 3.0,
+            "composited contrast must be >= 3.0, got {c_white:?}"
+        );
+        let c_unknown = diff_highlight_color(
+            &trans_theme,
+            &trans_theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            None,
+        );
+        assert_eq!(
+            c_unknown[3], 255,
+            "transparent accent with unknown backdrop must still yield opaque highlight"
+        );
+
+        // Case 2: low-alpha translucent accent `#0072D620` (composited contrast on white ~1.19 < 3.0).
+        let mut low_alpha_theme = Resolved::default();
+        low_alpha_theme.views.accent_bar.bg_color = Some([0, 114, 214, 0x20]);
+        let c_low = diff_highlight_color(
+            &low_alpha_theme,
+            &low_alpha_theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some(white),
+        );
+        assert_eq!(c_low[3], 255, "low-alpha accent must yield opaque fallback");
+        assert!(
+            contrast_ratio(wind_theme::composite_over(c_low, white), white) >= 3.0,
+            "low-alpha composited contrast must be >= 3.0, got {c_low:?}"
+        );
+        let c_low_unknown = diff_highlight_color(
+            &low_alpha_theme,
+            &low_alpha_theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            None,
+        );
+        assert_eq!(c_low_unknown[3], 255, "unknown backdrop must enforce opaque highlight");
+
+        // Case 3: high-alpha translucent accent `#003388CC` whose composited color over white meets >= 3.0.
+        let mut hi_alpha_theme = Resolved::default();
+        hi_alpha_theme.views.accent_bar.bg_color = Some([0, 51, 136, 0xCC]);
+        let c_hi = diff_highlight_color(
+            &hi_alpha_theme,
+            &hi_alpha_theme.views.text,
+            TextState::Normal,
+            [30, 30, 30, 255],
+            Some(white),
+        );
+        assert_eq!(c_hi[3], 255, "validated translucent accent must be returned pre-composited opaque");
+        assert!(
+            contrast_ratio(c_hi, white) >= 3.0,
+            "composited high-alpha accent contrast must be >= 3.0, got {c_hi:?}"
+        );
     }
 }

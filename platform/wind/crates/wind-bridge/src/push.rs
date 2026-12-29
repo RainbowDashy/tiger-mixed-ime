@@ -41,11 +41,85 @@ impl Default for PushConfig {
 /// 不取更大：`sync_channel` 按容量预分配槽位，而每个加载了 TSF 的进程都有客户端。
 pub(crate) const PUSH_QUEUE_CAP: usize = 64;
 
-pub(crate) fn push_channel() -> (
-    std::sync::mpsc::SyncSender<Vec<u8>>,
-    std::sync::mpsc::Receiver<Vec<u8>>,
-) {
-    std::sync::mpsc::sync_channel(PUSH_QUEUE_CAP)
+/// 写入线程消息：携带帧字节与可选的一次性 socket/pipe 写入确认通道。
+pub(crate) struct PushMsg {
+    pub(crate) data: Vec<u8>,
+    pub(crate) ack: Option<std::sync::mpsc::SyncSender<bool>>,
+}
+
+/// 客户端发送通道：真实 writer 线程使用可确认实际写入结果的 `Ackable`，
+/// 内存测试桩使用直通 `Raw`。
+pub(crate) enum PushTx {
+    Raw(std::sync::mpsc::SyncSender<Vec<u8>>),
+    Ackable(std::sync::mpsc::SyncSender<PushMsg>),
+}
+
+impl PushTx {
+    fn try_send_fire_and_forget(
+        &self,
+        data: Vec<u8>,
+    ) -> Result<(), std::sync::mpsc::TrySendError<()>> {
+        match self {
+            PushTx::Raw(tx) => tx.try_send(data).map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => std::sync::mpsc::TrySendError::Full(()),
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    std::sync::mpsc::TrySendError::Disconnected(())
+                }
+            }),
+            PushTx::Ackable(tx) => tx
+                .try_send(PushMsg { data, ack: None })
+                .map_err(|e| match e {
+                    std::sync::mpsc::TrySendError::Full(_) => {
+                        std::sync::mpsc::TrySendError::Full(())
+                    }
+                    std::sync::mpsc::TrySendError::Disconnected(_) => {
+                        std::sync::mpsc::TrySendError::Disconnected(())
+                    }
+                }),
+        }
+    }
+
+    fn try_send_confirmed(
+        &self,
+        data: Vec<u8>,
+    ) -> Result<Option<std::sync::mpsc::Receiver<bool>>, std::sync::mpsc::TrySendError<()>> {
+        match self {
+            PushTx::Raw(tx) => tx.try_send(data).map(|()| None).map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => std::sync::mpsc::TrySendError::Full(()),
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    std::sync::mpsc::TrySendError::Disconnected(())
+                }
+            }),
+            PushTx::Ackable(tx) => {
+                let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+                tx.try_send(PushMsg {
+                    data,
+                    ack: Some(ack_tx),
+                })
+                .map(|()| Some(ack_rx))
+                .map_err(|e| match e {
+                    std::sync::mpsc::TrySendError::Full(_) => {
+                        std::sync::mpsc::TrySendError::Full(())
+                    }
+                    std::sync::mpsc::TrySendError::Disconnected(_) => {
+                        std::sync::mpsc::TrySendError::Disconnected(())
+                    }
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn push_channel() -> (PushTx, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(PUSH_QUEUE_CAP);
+    (PushTx::Raw(tx), rx)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn push_ack_channel() -> (PushTx, std::sync::mpsc::Receiver<PushMsg>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(PUSH_QUEUE_CAP);
+    (PushTx::Ackable(tx), rx)
 }
 
 /// 投一帧进客户端队列，返回该客户端是否已卡死（队列满）。
@@ -54,8 +128,8 @@ pub(crate) fn push_channel() -> (
 /// 同步，比丢帧更能保证对端恢复后拿到当前状态。对端已断开不算卡死（写线程自己清理表项）。
 fn offer(c: &PushClient, data: Vec<u8>) -> bool {
     matches!(
-        c.tx.try_send(data),
-        Err(std::sync::mpsc::TrySendError::Full(_))
+        c.tx.try_send_fire_and_forget(data),
+        Err(std::sync::mpsc::TrySendError::Full(()))
     )
 }
 
@@ -77,8 +151,8 @@ fn drop_stalled(clients: &mut Vec<PushClient>, stalled: &[u64]) {
 pub(crate) struct PushClient {
     /// 客户端 token（PID << 32 | instance_counter；unix 端由服务端发号）
     pub(crate) token: u64,
-    /// 发送通道（writer 线程独占管道句柄）
-    pub(crate) tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// 发送通道（writer 线程独占管道/UDS 句柄）
+    pub(crate) tx: PushTx,
     /// 是否已触发过 connected_hook。
     ///
     /// `start()` 早于 `set_client_connected_hook` 开始 accept，这段窗口内握手的客户端要在 hook
@@ -107,7 +181,7 @@ fn register_client(
     clients: &Mutex<Vec<PushClient>>,
     ready: &AtomicBool,
     token: u64,
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    tx: PushTx,
 ) {
     let mut c = clients.lock().unwrap();
     c.retain(|c| c.token != token);
@@ -387,7 +461,7 @@ impl PushServer {
         let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         self.clients.lock().unwrap().push(PushClient {
             token,
-            tx,
+            tx: PushTx::Raw(tx),
             hooked: true,
             // 截获器只该看到被测代码推的帧
             ready_sent: true,
@@ -401,21 +475,54 @@ impl PushServer {
         self.push_per_client(|_| data.to_vec());
     }
 
-    /// 向所有连接客户端广播消息，返回是否至少有一个客户端实际接收了该帧。
-    /// 用于 macOS/Linux host-render 渲染确认（无连接或全断开/卡死时不得伪报渲染成功）。
+    /// 向所有连接客户端广播消息，返回是否至少有一个客户端实际完成了 socket/pipe 写入。
+    /// 用于 macOS/Linux host-render 渲染确认（无连接、对端已关闭 socket、或写入卡死时绝不
+    /// 伪报渲染成功）。等待确认前先释放 `clients` 锁，避免与 writer 线程断连清理互锁。
     pub fn try_push_to_active(&self, data: &[u8]) -> bool {
-        let mut clients = self.clients.lock().unwrap();
         let mut delivered = 0usize;
-        let mut stalled = Vec::new();
-        for c in clients.iter() {
-            match c.tx.try_send(data.to_vec()) {
-                Ok(()) => delivered += 1,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => stalled.push(c.token),
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+        let mut pending_acks = Vec::new();
+        {
+            let mut clients = self.clients.lock().unwrap();
+            let mut stalled = Vec::new();
+            for c in clients.iter() {
+                match c.tx.try_send_confirmed(data.to_vec()) {
+                    Ok(None) => delivered += 1,
+                    Ok(Some(ack_rx)) => pending_acks.push(ack_rx),
+                    Err(std::sync::mpsc::TrySendError::Full(())) => stalled.push(c.token),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(())) => {}
+                }
             }
+            drop_stalled(&mut clients, &stalled);
         }
-        drop_stalled(&mut clients, &stalled);
-        delivered > 0
+        if delivered > 0 || pending_acks.is_empty() {
+            return delivered > 0;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let mut active = pending_acks;
+        while !active.is_empty() {
+            if active.len() == 1 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                return matches!(active[0].recv_timeout(rem), Ok(true));
+            }
+            let mut next = Vec::with_capacity(active.len());
+            for rx in active {
+                match rx.try_recv() {
+                    Ok(true) => return true,
+                    Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => next.push(rx),
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            std::thread::sleep(rem.min(std::time::Duration::from_millis(1)));
+            active = next;
+        }
+        false
     }
 
     /// 逐客户端生成并投递消息：`make(token)` 按各自的 token 现算内容。
@@ -467,15 +574,15 @@ impl PushServer {
         };
         if let Some(i) = target {
             let token = clients[i].token;
-            return match clients[i].tx.try_send(data.to_vec()) {
+            return match clients[i].tx.try_send_fire_and_forget(data.to_vec()) {
                 Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                Err(std::sync::mpsc::TrySendError::Full(())) => {
                     // 这一帧没入队，对端重连后的全量同步也补不回上屏这类副作用帧。
                     warn!("push_commit: 活动客户端 0x{token:016X} 卡死，本条上屏帧丢弃");
                     drop_stalled(&mut clients, &[token]);
                     false
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+                Err(std::sync::mpsc::TrySendError::Disconnected(())) => false,
             };
         }
         warn!(
@@ -670,7 +777,7 @@ fn serve_push_client(
     debug!("Push client token: 0x{:016X}", token);
 
     // 注册客户端（不持有 pipe handle，本线程稍后独占）
-    let (tx, rx) = push_channel();
+    let (tx, rx) = push_ack_channel();
     register_client(&clients, &ready, token, tx);
 
     // 注册完成后回调（经 tx 入队，顺序安全）：coordinator 借它给 host-render 白名单宿主
@@ -697,7 +804,7 @@ fn serve_push_client(
 #[cfg(windows)]
 fn push_writer_loop(
     pipe: PipeHandle,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<PushMsg>,
     token: u64,
     clients: Arc<Mutex<Vec<PushClient>>>,
 ) {
@@ -706,14 +813,19 @@ fn push_writer_loop(
 
     let pipe = pipe.0;
     // recv 出错（发送端全部析构）即退出循环，与写失败同样走下面的清理。
-    while let Ok(data) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
         let mut bytes_written: u32 = 0;
-        let write_ok = unsafe { WriteFile(pipe, Some(&data), Some(&mut bytes_written), None) };
-        if write_ok.is_err() {
+        let write_ok =
+            unsafe { WriteFile(pipe, Some(&msg.data), Some(&mut bytes_written), None) }.is_ok();
+        if let Some(ack) = msg.ack {
+            let _ = ack.try_send(write_ok);
+        }
+        if !write_ok {
             debug!("Push client 0x{:016X} write failed, removing", token);
             break;
         }
     }
+    drop(rx);
 
     unsafe {
         let _ = windows::Win32::System::Pipes::DisconnectNamedPipe(pipe);

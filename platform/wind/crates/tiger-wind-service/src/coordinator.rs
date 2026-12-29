@@ -194,6 +194,16 @@ impl UiSender {
 
 const INPUT_SCOPE_PASSWORD_BIT: u64 = 1u64 << 31;
 
+/// Pre-ack Stage-1 candidate list snapshot preserved while `pending_refined_ack` has not yet
+/// been acknowledged via `UiEvent::RefinedRendered`, so navigation boundaries and explicit
+/// selections stay aligned with the Stage-1 list visible to the user and held by `tiger-core`.
+struct PreAckStage1 {
+    selected: usize,
+    candidates: Vec<String>,
+    page_index: usize,
+    total_pages: usize,
+}
+
 struct CoordState {
     chinese_mode: bool,
     input_blocked: bool,
@@ -214,10 +224,7 @@ struct CoordState {
     last_snapshot: Option<SessionSnapshot>,
     last_revision: u64,
     pending_refined_ack: Option<RefinedAckToken>,
-    /// Pre-ack Stage-1 `(selected_index, candidate_count)` preserved while `pending_refined_ack`
-    /// is still unacknowledged so explicit selection actions (`Space` / barrier commit) index the
-    /// same Stage-1 list that `tiger-core` holds until `ack_refined` completes.
-    pre_ack_stage1: Option<(usize, usize)>,
+    pre_ack_stage1: Option<PreAckStage1>,
     selected: usize,
     hover: i32,
     caret_x: i32,
@@ -252,12 +259,31 @@ impl CoordState {
     /// keep using the pre-ack Stage-1 index so explicit selections never commit the wrong item.
     fn effective_selected(&self) -> usize {
         self.pre_ack_stage1
-            .map_or(self.selected, |(stage1_sel, _)| stage1_sel)
+            .as_ref()
+            .map_or(self.selected, |s1| s1.selected)
     }
 
     fn clear_pending_refined(&mut self) {
         self.pending_refined_ack = None;
         self.pre_ack_stage1 = None;
+    }
+
+    /// Advances or retreats the visible pre-ack Stage-1 highlight by 1 within the current page,
+    /// keeping `self.selected` synced to the same candidate text in the pending Stage-2 snapshot.
+    fn step_pre_ack_stage1(&mut self, next_s1_sel: usize) {
+        let Some(s1) = self.pre_ack_stage1.as_mut() else {
+            return;
+        };
+        s1.selected = next_s1_sel;
+        let target_text = s1.candidates.get(next_s1_sel).map(|s| s.as_str());
+        let s2_len = self.last_snapshot.as_ref().map_or(0, |s| s.candidates.len());
+        self.selected = target_text
+            .and_then(|t| {
+                self.last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.candidates.iter().position(|c| c.text == t))
+            })
+            .unwrap_or_else(|| next_s1_sel.min(s2_len.saturating_sub(1)));
     }
 
     /// Returns true if `snap` may advance UI state without regressing revision or clobbering an
@@ -970,12 +996,24 @@ impl TigerCoordinator {
     }
 
     /// Deliver a private composition frame (`UpdateComposition` / `ClearComposition`) strictly
-    /// to the focused active client — never broadcast to unrelated Windows TSF clients.
+    /// to the focused active client — never broadcast to unrelated clients.
+    ///
+    /// - Windows: TSF clients handshake their exact `client_token`, so route exclusively by
+    ///   `push_to_token(active_client, frame)` (skip when `active_client == 0`).
+    /// - Unix (macOS / Linux): UDS push is server-write-only without a client-token handshake
+    ///   (`push_unix` assigns sequential connection tokens `1, 2, ...`, whereas `active_client`
+    ///   carries the nonzero host input-context focus token), so route unconditionally via
+    ///   single-recipient `push_commit_to_active(frame)`.
     fn push_composition_to_client(&self, active_client: u64, frame: &[u8]) {
-        if active_client != 0 {
-            let _ = self.push_server.push_to_token(active_client, frame);
-        } else {
-            #[cfg(not(windows))]
+        #[cfg(windows)]
+        {
+            if active_client != 0 {
+                let _ = self.push_server.push_to_token(active_client, frame);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = active_client;
             let _ = self.push_server.push_commit_to_active(frame);
         }
     }
@@ -1200,16 +1238,26 @@ impl TigerCoordinator {
             top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
             "Stage-2 async neural refinement queued for UI render-ack"
         );
-        let prev_stage1_sel = st.effective_selected();
-        let prev_stage1_len = st
-            .pre_ack_stage1
-            .map(|(_, len)| len)
-            .unwrap_or_else(|| st.last_snapshot.as_ref().map_or(0, |s| s.candidates.len()));
-        let prev_selected_text = if st.selected > 0 {
-            st.last_snapshot
+        let stage1 = st.pre_ack_stage1.take().unwrap_or_else(|| {
+            let (candidates, page_index, total_pages) = st
+                .last_snapshot
                 .as_ref()
-                .and_then(|s| s.candidates.get(st.selected))
-                .map(|c| c.text.clone())
+                .map_or((Vec::new(), 0, 1), |s| {
+                    (
+                        s.candidates.iter().map(|c| c.text.clone()).collect(),
+                        s.page_index,
+                        s.total_pages.max(1),
+                    )
+                });
+            PreAckStage1 {
+                selected: st.selected.min(candidates.len().saturating_sub(1)),
+                candidates,
+                page_index,
+                total_pages,
+            }
+        });
+        let prev_selected_text = if stage1.selected > 0 {
+            stage1.candidates.get(stage1.selected).cloned()
         } else {
             None
         };
@@ -1220,14 +1268,14 @@ impl TigerCoordinator {
             session_id,
             revision: refined.revision,
         });
-        st.pre_ack_stage1 = Some((prev_stage1_sel, prev_stage1_len));
+        st.pre_ack_stage1 = Some(stage1);
         if let Some(sel_text) = prev_selected_text {
             st.selected = refined
                 .candidates
                 .iter()
                 .position(|c| c.text == sel_text)
                 .unwrap_or(0);
-        } else if st.selected >= refined.candidates.len() {
+        } else {
             st.selected = 0;
         }
         if st.hover >= 0 && (st.hover as usize) >= refined.candidates.len() {
@@ -1994,20 +2042,23 @@ impl MessageHandler for TigerCoordinator {
                 } else {
                     raw_delta
                 };
-                let (count, cur_page, total_pages) = st.last_snapshot.as_ref().map_or(
-                    (0, 0, 1),
-                    |s| (s.candidates.len(), s.page_index, s.total_pages.max(1)),
-                );
+                let (sel, count, cur_page, total_pages) =
+                    if let Some(ref s1) = st.pre_ack_stage1 {
+                        (s1.selected, s1.candidates.len(), s1.page_index, s1.total_pages)
+                    } else {
+                        st.last_snapshot.as_ref().map_or((0, 0, 0, 1), |s| {
+                            (st.selected, s.candidates.len(), s.page_index, s.total_pages.max(1))
+                        })
+                    };
                 if count == 0 {
                     return BridgeKeyAction::Consumed;
                 }
                 if delta > 0 {
-                    if st.selected + 1 < count {
-                        st.selected += 1;
-                        if let Some((ref mut s1_sel, s1_len)) = st.pre_ack_stage1
-                            && *s1_sel + 1 < s1_len
-                        {
-                            *s1_sel += 1;
+                    if sel + 1 < count {
+                        if st.pre_ack_stage1.is_some() {
+                            st.step_pre_ack_stage1(sel + 1);
+                        } else {
+                            st.selected += 1;
                         }
                         self.emit_candidates_ui(&mut st);
                     } else if cur_page + 1 < total_pages {
@@ -2038,10 +2089,11 @@ impl MessageHandler for TigerCoordinator {
                             }
                         }
                     }
-                } else if st.selected > 0 {
-                    st.selected -= 1;
-                    if let Some((ref mut s1_sel, _)) = st.pre_ack_stage1 {
-                        *s1_sel = s1_sel.saturating_sub(1);
+                } else if sel > 0 {
+                    if st.pre_ack_stage1.is_some() {
+                        st.step_pre_ack_stage1(sel - 1);
+                    } else {
+                        st.selected -= 1;
                     }
                     self.emit_candidates_ui(&mut st);
                 } else if cur_page > 0 {
@@ -2358,9 +2410,9 @@ impl MessageHandler for TigerCoordinator {
                         && let Some(ch) = vk_to_ascii(vk, shift, st.caps_lock)
                     {
                         TigerKeyAction::Char { ch }
-                    } else if !in_amend && st.selected > 0 {
+                    } else if !in_amend && effective_sel > 0 {
                         TigerKeyAction::SelectCandidate {
-                            index: st.selected + 1,
+                            index: effective_sel + 1,
                         }
                     } else {
                         TigerKeyAction::Space
@@ -5059,6 +5111,115 @@ mod tests {
             Some(pending_tok),
             "boundary Up at page 0, selected 0 must consume locally and preserve pending_refined_ack"
         );
+
+        // Round 2 P1 #1 regression: highlight Stage-1 index 2 ("写件"), then Stage-2 reorders
+        // "写件" to index 0. Before `RefinedRendered`, pressing Up must navigate the visible
+        // Stage-1 list (index 2 -> index 1 "写仅") rather than being swallowed at Stage-2 index 0,
+        // and Space must commit "写仅" (NOT "写件").
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        // Clear `committed_history` so Cache-LM from the earlier "写仅" commit does not alter
+        // the deterministic Stage-1 `["写人", "写仅", "写件"]` ordering.
+        let _ = coord.host.reset_session(sid, true);
+        ready_rev.store(0, Ordering::Release);
+        while rx.try_recv().is_ok() {}
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let target_rev3 = coord.lock_state().last_revision;
+        let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let rev3 = loop {
+            let r = ready_rev.load(Ordering::Acquire);
+            if r >= target_rev3 {
+                break r;
+            }
+            assert!(std::time::Instant::now() < deadline3);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let stage1_cands3: Vec<String> = coord
+            .lock_state()
+            .last_snapshot
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(&stage1_cands3[..3], &["写人", "写仅", "写件"]);
+        // Navigate to Stage-1 index 2 ("写件").
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
+        assert_eq!(coord.lock_state().selected, 2);
+
+        coord.on_neural_refined(sid, rev3);
+        {
+            let st = coord.lock_state();
+            let s2: Vec<&str> = st
+                .last_snapshot
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect();
+            assert_eq!(&s2[..3], &["写件", "写人", "写仅"]);
+            assert_eq!(st.selected, 0, "Stage-2 moves '写件' to index 0");
+            assert_eq!(st.effective_selected(), 2, "pre-ack Stage-1 stays at index 2");
+        }
+        let _ = coord.handle_key_event(&key_down(keymap::VK_UP));
+        {
+            let st = coord.lock_state();
+            assert_eq!(
+                st.effective_selected(),
+                1,
+                "pre-ack Up from Stage-1 index 2 must move to Stage-1 index 1 ('写仅')"
+            );
+            assert_eq!(
+                st.selected, 2,
+                "Stage-2 pending highlight must track '写仅' at Stage-2 index 2"
+            );
+        }
+        // Pressing Space before `RefinedRendered` after Up from Stage-1 index 2 -> 1 must commit
+        // "写仅" (NOT "写件").
+        let commit_after_up = coord.handle_key_event(&key_down(keymap::VK_SPACE));
+        assert!(
+            matches!(commit_after_up, BridgeKeyAction::InsertText { ref text, .. } if text == "写仅"),
+            "pre-ack Up + Space must commit Stage-1 '写仅', got {commit_after_up:?}"
+        );
+
+        // Barrier fallback (`handle_commit_request` with non-Space/non-ASCII trigger key) must
+        // also use `effective_selected()` (`1` -> "写仅"), NOT `st.selected` (`2` -> "写件").
+        let _ = coord.host.reset_session(sid, true);
+        ready_rev.store(0, Ordering::Release);
+        for ch in [b'w', b'f', b'j', b'r'] {
+            let _ = coord.handle_key_event(&key_down(vk(ch)));
+        }
+        let target_rev4 = coord.lock_state().last_revision;
+        let deadline4 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let rev4 = loop {
+            let r = ready_rev.load(Ordering::Acquire);
+            if r >= target_rev4 {
+                break r;
+            }
+            assert!(std::time::Instant::now() < deadline4);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN)); // Stage-1 index 1 ("写仅")
+        coord.on_neural_refined(sid, rev4); // Stage-2 moves "写仅" to index 2
+        assert_eq!(coord.lock_state().selected, 2);
+        assert_eq!(coord.lock_state().effective_selected(), 1);
+        let barrier_res = coord
+            .handle_commit_request(&CommitRequestData {
+                trigger_key: 0,
+                modifiers: 0,
+                barrier_seq: 99,
+                input_buffer: String::new(),
+            })
+            .expect("commit request result");
+        assert_eq!(
+            barrier_res.text, "写仅",
+            "pre-ack barrier fallback must commit Stage-1 highlighted '写仅', got {:?}",
+            barrier_res.text
+        );
     }
 
     #[test]
@@ -5072,10 +5233,12 @@ mod tests {
             suffix: format!("_p1_priv_{seq}"),
             write_timeout_ms: 1000,
         }));
-        let client_a: u64 = (1001u64 << 32) | 1;
-        let client_b: u64 = (2002u64 << 32) | 1;
-        let rx_a = push.attach_capture_client(client_a);
-        let rx_b = push.attach_capture_client(client_b);
+        // Simulate Unix UDS push: server assigns sequential tokens (1, 2) with `active_token == 0`,
+        // while macOS/Linux `handle_focus_gained` supplies a nonzero IC focus token `(1001<<32)|1`.
+        let rx_stale = push.attach_capture_client(1);
+        let rx_live = push.attach_capture_client(2);
+        push.set_active_token(0);
+        let client_focus: u64 = (1001u64 << 32) | 1;
         let (tx, _ui_rx) = mpsc::channel();
         let test_dir = std::env::temp_dir().join(format!(
             "tiger_wind_p1_priv_{}_{}",
@@ -5093,14 +5256,14 @@ mod tests {
             false,
             None,
         );
-        // Focus client_a explicitly.
+        // Focus client with nonzero macOS/Linux IC token.
         let _ = coord.handle_focus_gained(&FocusData {
             x: 100,
             y: 100,
             height: 20,
             composition_start_x: 0,
             composition_start_y: 0,
-            client_token: client_a,
+            client_token: client_focus,
             input_scope_mask: 0,
             disabled: false,
             reason: 0,
@@ -5109,16 +5272,21 @@ mod tests {
             window_class: String::new(),
             window_title: String::new(),
         });
-        while rx_a.try_recv().is_ok() {}
-        while rx_b.try_recv().is_ok() {}
+        while rx_stale.try_recv().is_ok() {}
+        while rx_live.try_recv().is_ok() {}
 
-        // Finding 3: private composition push must reach ONLY active client_a, NEVER client_b!
+        // Round 2 P1 #2: on Unix, nonzero focus tokens must deliver via single-recipient routing
+        // to the active UDS connection (never silently dropped, never broadcast to stale clients).
         let frame = encode_update_composition("ab cd", 5);
-        coord.push_composition_to_client(client_a, &frame);
-        assert_eq!(rx_a.try_recv().ok(), Some(frame));
+        coord.push_composition_to_client(client_focus, &frame);
+        assert_eq!(
+            rx_live.try_recv().ok(),
+            Some(frame),
+            "Unix private composition update must reach active UDS client even with nonzero IC token"
+        );
         assert!(
-            rx_b.try_recv().is_err(),
-            "unrelated client_b must NEVER receive private composition updates from client_a"
+            rx_stale.try_recv().is_err(),
+            "stale/unrelated client must NEVER receive private composition updates"
         );
 
         // Finding 4: stale mouse pin rejected by `should_apply_snapshot` (even when `process_key`
@@ -5127,7 +5295,7 @@ mod tests {
         let _ = coord.handle_key_event(&key_down(keymap::VK_A));
         let _ = coord.handle_key_event(&key_down(VK_B));
         let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT)); // enter LockedFocus so click pins
-        while rx_a.try_recv().is_ok() {}
+        while rx_live.try_recv().is_ok() {}
         // Simulate a concurrent Space commit that already cleared `last_snapshot` and bumped
         // `last_revision` before the paused mouse-pin handler relocks `CoordState`.
         {
@@ -5137,7 +5305,7 @@ mod tests {
         }
         coord.handle_candidate_select(0);
         assert!(
-            rx_a.try_recv().is_err(),
+            rx_live.try_recv().is_err(),
             "stale mouse pin rejected by should_apply_snapshot must never resurrect preedit"
         );
         assert!(

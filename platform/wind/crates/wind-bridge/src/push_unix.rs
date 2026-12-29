@@ -153,7 +153,7 @@ fn handle_push_conn(
     let token = NEXT_PUSH_TOKEN.fetch_add(1, Ordering::Relaxed);
     info!("Push client registered (token=0x{:016X})", token);
     // 3. 注册
-    let (tx, rx) = crate::push::push_channel();
+    let (tx, rx) = crate::push::push_ack_channel();
     {
         let mut c = clients.lock().unwrap();
         c.push(PushClient {
@@ -174,11 +174,17 @@ fn handle_push_conn(
     }
     // 4. writer loop
     let mut writer = stream;
-    while let Ok(data) = rx.recv() {
-        if writer.write_all(&data).is_err() {
+    while let Ok(msg) = rx.recv() {
+        let ok = writer.write_all(&msg.data).is_ok();
+        if let Some(ack) = msg.ack {
+            let _ = ack.try_send(ok);
+        }
+        if !ok {
             break;
         }
     }
+    drop(rx);
+    drop(writer);
     let mut c = clients.lock().unwrap();
     c.retain(|x| x.token != token);
     debug!("Push client 0x{:016X} disconnected", token);
@@ -298,6 +304,75 @@ mod tests {
         let got = fired.lock().unwrap().clone();
         assert_eq!(got.len(), 2, "每条连接各一次：{got:?}");
         assert_ne!(got[0], got[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uds_try_push_frame_returns_false_after_peer_closes_before_writer_notices() {
+        use crate::host_render_sink::HostRenderSink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wind_push_closed_ack_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("bridge_push.sock");
+        let server = Arc::new(PushServer::new(PushConfig {
+            suffix: String::new(),
+            write_timeout_ms: 1000,
+        }));
+        let clients = server.clients_for_test();
+        let hook = server.connected_hook_for_test();
+        let p2 = path.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            run_uds_push_server_with_ready(p2, clients, hook, 1000, Some(tx))
+        });
+        rx.recv().unwrap().expect("bind push socket synchronously");
+
+        let mut stream = UnixStream::connect(&path).expect("connect push");
+        let mut ready = [0u8; 8];
+        stream.read_exact(&mut ready).unwrap();
+        for _ in 0..100 {
+            if server.client_count() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        // Connected peer receives frame and returns `true`.
+        let msg1 = IpcHeader::new(CMD_STATE_PUSH, 0).to_bytes().to_vec();
+        assert!(
+            server.try_push_frame(&msg1),
+            "live UDS client must confirm delivery"
+        );
+        let mut got = [0u8; 8];
+        stream.read_exact(&mut got).unwrap();
+        let got_cmd = IpcHeader::from_bytes(&got).command;
+        assert_eq!(got_cmd, CMD_STATE_PUSH);
+
+        // Close peer socket while server writer is idle in `rx.recv()` (client is STILL in table!).
+        drop(stream);
+        assert_eq!(
+            server.client_count(),
+            1,
+            "writer thread is still idle and has not yet detected peer closure"
+        );
+
+        // `try_push_frame` must await real socket write confirmation, discover EPIPE, and return false.
+        let msg2 = IpcHeader::new(CMD_STATE_PUSH, 0).to_bytes().to_vec();
+        assert!(
+            !server.try_push_frame(&msg2),
+            "disconnected UDS client must NEVER confirm frame delivery"
+        );
+        for _ in 0..100 {
+            if server.client_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 0, "dead UDS client must be pruned");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

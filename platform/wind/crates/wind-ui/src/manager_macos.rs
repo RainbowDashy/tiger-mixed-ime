@@ -1555,6 +1555,113 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn uds_disconnected_host_suppresses_refined_rendered_ack() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use wind_bridge::push::{PushConfig, PushServer};
+        use wind_ui_types::RefinedAckToken;
+
+        let suffix = format!("_t_uds_ack_{}", std::process::id());
+        let server = Arc::new(PushServer::new(PushConfig {
+            suffix: suffix.clone(),
+            write_timeout_ms: 1000,
+        }));
+        server.start().expect("start UDS push server");
+        let sock_path = wind_bridge::endpoint::push_socket_path(&suffix);
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect UDS push client");
+        let mut ready = [0u8; 8];
+        client.read_exact(&mut ready).expect("read SERVICE_READY");
+        for _ in 0..100 {
+            if server.client_count() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let mut fwd = Forwarder::new(ev_tx, server.clone(), suffix.clone());
+
+        // Live client receives frame -> emits `UiEvent::RefinedRendered`.
+        let tok_live = RefinedAckToken {
+            session_id: 9,
+            revision: 1,
+        };
+        fwd.handle(UiCommand::UpdateCandidates {
+            preedit: "wfjr".into(),
+            preedit_caret: 4,
+            preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: Some(tok_live),
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("写仅")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let live_events: Vec<UiEvent> = ev_rx.try_iter().collect();
+        assert!(
+            live_events
+                .iter()
+                .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_live)),
+            "live UDS client must emit RefinedRendered: {live_events:?}"
+        );
+
+        // Peer closes socket while server writer is still idle in `rx.recv()`.
+        drop(client);
+        assert_eq!(server.client_count(), 1);
+
+        let tok_dead = RefinedAckToken {
+            session_id: 9,
+            revision: 2,
+        };
+        fwd.handle(UiCommand::UpdateCandidates {
+            preedit: "wfjr".into(),
+            preedit_caret: 4,
+            preedit_host_owned: false,
+            preedit_view: None,
+            refined_ack: Some(tok_dead),
+            composing: true,
+            mode_label: String::new(),
+            candidates: vec![item("写人")],
+            selected: 0,
+            hover: -1,
+            page: 1,
+            total_pages: 1,
+            grid: None,
+            caret_x: 100,
+            caret_y: 200,
+            caret_height: 20,
+            caret_valid: true,
+            fixed: false,
+            fixed_x: 0,
+            fixed_y: 0,
+        });
+        let dead_events: Vec<UiEvent> = ev_rx.try_iter().collect();
+        assert!(
+            !dead_events
+                .iter()
+                .any(|e| matches!(e, UiEvent::RefinedRendered(t) if *t == tok_dead)),
+            "closed UDS peer must suppress RefinedRendered: {dead_events:?}"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
     #[test]
     fn preedit_view_force_show_in_window_overrides_host_owned_preedit() {
         use wind_ui_types::{PreeditSegFocus, PreeditSegView, PreeditView};
