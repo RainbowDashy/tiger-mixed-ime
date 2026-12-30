@@ -201,13 +201,13 @@ impl WindCore {
         self.inner.trigger_amend()
     }
 
-    /// Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+    /// Mobile direct tap on a preedit segment: jumps `SlotFocus` directly to `span_index`.
     pub fn focus_amend_span(&self, span_index: u32) -> KeyResult {
         self.inner.focus_amend_span(span_index as usize)
     }
 
-    /// Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
-    /// for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+    /// Mobile confirm/exit action (`✓/→`): pins active aux or commits raw draft via `Right`,
+    /// or closes bare `SlotFocus` back to `Normal`.
     pub fn exit_amend_capsule(&self) -> KeyResult {
         self.inner.exit_amend_capsule()
     }

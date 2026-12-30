@@ -68,8 +68,11 @@ object LayoutIds {
         KeyAction.NumberPad -> "number_pad"
         KeyAction.Spacer -> "spacer"
         KeyAction.Tab -> "tab"
+        KeyAction.ShiftTab -> "shift_tab"
         KeyAction.Left -> "left"
         KeyAction.Right -> "right"
+        KeyAction.ShiftLeft -> "shift_left"
+        KeyAction.ShiftRight -> "shift_right"
         KeyAction.Escape -> "escape"
     }
 

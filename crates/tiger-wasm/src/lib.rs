@@ -397,8 +397,11 @@ impl TigerWasmSandbox {
                                 | KeyAction::Enter
                                 | KeyAction::SelectCandidate { .. }
                                 | KeyAction::Tab
+                                | KeyAction::ShiftTab
                                 | KeyAction::Left
                                 | KeyAction::Right
+                                | KeyAction::ShiftLeft
+                                | KeyAction::ShiftRight
                                 | KeyAction::FocusAmendSpan { .. }
                                 | KeyAction::Escape
                                 | KeyAction::Backspace
@@ -547,15 +550,18 @@ mod tests {
         let raw = sb.dispatch_api("POST", "/api/batch_keys", &body).unwrap();
         let resp: BatchKeysResponse = serde_json::from_str(&raw).unwrap();
         assert_eq!(resp.steps.len(), 8);
-        assert_eq!(resp.steps[4].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::SlotEmpty);
-        assert_eq!(resp.steps[5].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::CapsuleAux1);
-        assert_eq!(resp.steps[6].amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
+        let ui4 = resp.steps[4].amend_ui.as_ref().unwrap();
+        assert_eq!((ui4.phase, ui4.focus_span_index, ui4.aux_keys.as_str()), (tiger_types::AmendPhase::SlotFocus, Some(1), ""));
+        let ui5 = resp.steps[5].amend_ui.as_ref().unwrap();
+        assert_eq!((ui5.phase, ui5.focus_span_index, ui5.aux_keys.as_str()), (tiger_types::AmendPhase::SlotFocus, Some(1), "s"));
+        let ui6 = resp.steps[6].amend_ui.as_ref().unwrap();
+        assert_eq!((ui6.phase, ui6.pinned_count), (tiger_types::AmendPhase::Normal, 1));
         assert_eq!(resp.steps[6].candidates[0].text, "开设");
         assert_eq!(resp.final_snapshot.committed.as_deref(), Some("开设"));
     }
 
     #[test]
-    fn wasm_unacked_aux1_refinement_preserves_displayed_stage1_order_until_ack() {
+    fn wasm_unacked_stage2_refinement_preserves_displayed_stage1_order_until_ack() {
         use tiger_core::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
 
         let make_sb = || {
@@ -565,16 +571,15 @@ mod tests {
                     "开\t500000\tka\n开\t500000\tkafq\n",
                     "发\t450000\tfa\n发\t450000\tfabg\n",
                     "设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n",
-                    "社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasw\n",
                 ),
                 "go\tgo\t-5.8\t1\n",
-                "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n",
+                "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\n",
             )
             .unwrap();
             let nn_bytes = build_deterministic_tgrnn03_for_chars(
                 [fusion_params(1.0, 0.0, 20.0); 4],
-                &['开', '发', '设', '社'],
-                &[('发', 8.0), ('社', 8.0)],
+                &['开', '发', '设'],
+                &[('设', 10.0)],
             );
             engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
             let mut pool = SessionPool::new();
@@ -594,45 +599,45 @@ mod tests {
             }
         };
 
-        // 1. Unacked queued digit after refine_pending MUST still pin displayed Stage-1 #1 (`开设`)!
+        // 1. Unacked queued digit #2 after refine_pending MUST still pick displayed Stage-1 #2 (`开设`)!
         let mut sb1 = make_sb();
+        let mut s1_raw = String::new();
         for k in ["k", "a", "f", "a"] {
-            let _ = sb1.dispatch_api("POST", "/api/key_fast", &format!(r#"{{"type":"char","ch":"{k}"}}"#)).unwrap();
+            s1_raw = sb1.dispatch_api("POST", "/api/key_fast", &format!(r#"{{"type":"char","ch":"{k}"}}"#)).unwrap();
         }
-        let _ = sb1.dispatch_api("POST", "/api/key_fast", r#"{"type":"tab"}"#).unwrap();
-        let s1_raw = sb1.dispatch_api("POST", "/api/key_fast", r#"{"type":"char","ch":"s"}"#).unwrap();
         let s1: SessionSnapshot = serde_json::from_str(&s1_raw).unwrap();
-        assert_eq!(s1.candidates[0].text, "开设");
-        let ref_raw = sb1.refine_pending(s1.revision as f64, 1700000000.0).expect("Stage-2 aux1 refinement");
+        assert_eq!((s1.candidates[0].text.as_str(), s1.candidates[1].text.as_str()), ("开发", "开设"));
+        let ref_raw = sb1.refine_pending(s1.revision as f64, 1700000000.0).expect("Stage-2 refinement");
         let ref_snap: SessionSnapshot = serde_json::from_str(&ref_raw).unwrap();
-        assert_eq!(ref_snap.candidates[0].text, "开社", "Stage-2 flips aux1 preview to 开社");
-        // Do NOT call ack_refined -> queued digit 1 must pin displayed Stage-1 `开设`!
+        assert_eq!((ref_snap.candidates[0].text.as_str(), ref_snap.candidates[1].text.as_str()), ("开设", "开发"));
+        // Do NOT call ack_refined -> queued digit 2 must commit displayed Stage-1 #2 (`开设`)!
         let pick_unacked_raw = sb1
-            .dispatch_api("POST", "/api/key_fast", r#"{"type":"select_candidate","index":1}"#)
+            .dispatch_api("POST", "/api/key_fast", r#"{"type":"select_candidate","index":2}"#)
             .unwrap();
         let pick_unacked: SessionSnapshot = serde_json::from_str(&pick_unacked_raw).unwrap();
         assert_eq!(
-            pick_unacked.candidates[0].text, "开设",
-            "R2-P1-3: unacked WASM refine_pending must preserve Stage-1 order on queued digit 1"
+            pick_unacked.committed.as_deref(),
+            Some("开设"),
+            "unacked WASM refine_pending must preserve Stage-1 order on queued digit 2"
         );
 
-        // 2. After ack_refined acknowledges displaying Stage-2, digit 1 pins refined Stage-2 #1 (`开社`)!
+        // 2. After ack_refined acknowledges displaying Stage-2, digit 2 commits refined Stage-2 #2 (`开发`)!
         let mut sb2 = make_sb();
+        let mut s1_raw2 = String::new();
         for k in ["k", "a", "f", "a"] {
-            let _ = sb2.dispatch_api("POST", "/api/key_fast", &format!(r#"{{"type":"char","ch":"{k}"}}"#)).unwrap();
+            s1_raw2 = sb2.dispatch_api("POST", "/api/key_fast", &format!(r#"{{"type":"char","ch":"{k}"}}"#)).unwrap();
         }
-        let _ = sb2.dispatch_api("POST", "/api/key_fast", r#"{"type":"tab"}"#).unwrap();
-        let s1_raw2 = sb2.dispatch_api("POST", "/api/key_fast", r#"{"type":"char","ch":"s"}"#).unwrap();
         let s1_2: SessionSnapshot = serde_json::from_str(&s1_raw2).unwrap();
         let _ = sb2.refine_pending(s1_2.revision as f64, 1700000000.0).unwrap();
         sb2.ack_refined(s1_2.revision as f64);
         let pick_acked_raw = sb2
-            .dispatch_api("POST", "/api/key_fast", r#"{"type":"select_candidate","index":1}"#)
+            .dispatch_api("POST", "/api/key_fast", r#"{"type":"select_candidate","index":2}"#)
             .unwrap();
         let pick_acked: SessionSnapshot = serde_json::from_str(&pick_acked_raw).unwrap();
         assert_eq!(
-            pick_acked.candidates[0].text, "开社",
-            "R2-P1-3: after ack_refined, digit 1 must pin acknowledged Stage-2 #1 (开社)"
+            pick_acked.committed.as_deref(),
+            Some("开发"),
+            "after ack_refined, digit 2 must commit acknowledged Stage-2 #2 (开发)"
         );
     }
 }

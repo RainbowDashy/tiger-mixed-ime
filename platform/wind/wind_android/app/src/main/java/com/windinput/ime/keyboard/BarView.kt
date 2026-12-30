@@ -60,16 +60,16 @@ class BarView(
         /** 工具栏上常驻的功能按钮（见 [setPinned]） */
         fun onToolbarItem(item: ToolbarItem)
 
-        /** 触屏「补码」芯片或 `[+__]` 胶囊点击：触发隔空补码 / 切换下一疑点 */
+        /** 触屏「改字」芯片点击：进入 `SlotFocus` 句中改字编辑器（`SENTENCE_EDITOR`）或跳转下一词块 */
         fun onTriggerAmend() = Unit
 
-        /** 触屏点击预编辑栏某个码段：直接切入该字位 `LockedFocus` */
+        /** 触屏点击预编辑栏或 `SENTENCE_EDITOR` 大字瓦片：直接切入该字位 `SlotFocus` */
         fun onAmendSegmentTapped(spanIndex: Int) = Unit
 
-        /** 补码胶囊「✓ / →」确认按钮：钉死当前 1 码预览并退出胶囊回 `Normal` 续打 */
+        /** 句中改字「✓」确认按钮：确认当前辅码或可确认改码草稿并回 `Normal`（停靠 `SENTENCE_EDITOR`） */
         fun onExitAmendCapsule() = Unit
 
-        /** 补码胶囊「×」取消按钮：放弃未钉死补码退回 `Normal`，保留预编辑与更早补丁 */
+        /** 句中改字「×」取消按钮：放弃当前 `SlotFocus` 未提交编辑或收起 `SENTENCE_EDITOR` 停靠条回 `Normal` */
         fun onCancelAmend() = Unit
 
     }
@@ -104,11 +104,74 @@ class BarView(
         private const val MATCH = android.view.ViewGroup.LayoutParams.MATCH_PARENT
     }
 
-    private enum class State { TOOLBAR, CANDIDATES }
+    private enum class State { TOOLBAR, CANDIDATES, SENTENCE_EDITOR }
 
     val candidateBar = CandidateBarView(context).apply {
         listener = candidateListener
         onNeedMore = { this@BarView.listener.onNeedMoreCandidates() }
+    }
+
+    /** 句中改字编辑器底部单行横向候选栏（始终横排，右手单手模式自动右对齐） */
+    private val editorCandidateBar = CandidateBarView(context).apply {
+        barMode = CandidateBarLayout.MODE_HORIZONTAL
+        listener = candidateListener
+        onNeedMore = { this@BarView.listener.onNeedMoreCandidates() }
+    }
+
+    private val editorController = SentenceEditorController()
+
+    val isSentenceEditorDocked: Boolean get() = editorController.dockedEditorStrip
+
+    fun setCandidateTextSizeSp(sp: Float) {
+        candidateBar.textSizeSp = sp
+        editorCandidateBar.textSizeSp = sp
+    }
+
+    fun setCandidateShowDividers(show: Boolean) {
+        candidateBar.showDividers = show
+        editorCandidateBar.showDividers = show
+    }
+
+    fun notifyCandidateTapped(currentlyAmending: Boolean) {
+        editorController.onCandidateTapped(currentlyAmending)
+        if (!currentlyAmending && state == State.SENTENCE_EDITOR) {
+            refreshVisibleState()
+        }
+    }
+
+    fun notifyAmendConfirm(currentlyAmending: Boolean) {
+        editorController.onAmendConfirmAction(currentlyAmending)
+    }
+
+    fun notifyAmendCancel() {
+        editorController.onAmendCancelAction()
+        if (state == State.SENTENCE_EDITOR && !currentAmendUi.isAmending) {
+            refreshVisibleState()
+        }
+    }
+
+    fun notifyNormalInputOrBackspace(currentlyAmending: Boolean) {
+        editorController.onNormalInputOrBackspace(currentlyAmending)
+        if (!currentlyAmending && state == State.SENTENCE_EDITOR) {
+            refreshVisibleState()
+        }
+    }
+
+    /**
+     * 退格发出前仅静默解除 `dockedEditorStrip`，不提前翻转 `BarView` 可见性：
+     * 若 `tiger-core` 退格撤销 4 码自动钉死并回到 `SlotFocus`，紧随其后的 `setCandidateFrame`
+     * 将无缝保持 `SENTENCE_EDITOR`（零闪烁）；若仍停在 `Normal`，则由该帧单次收起到 `CANDIDATES` / `TOOLBAR`。
+     */
+    fun markNormalInputOrBackspacePending(currentlyAmending: Boolean) {
+        editorController.onNormalInputOrBackspace(currentlyAmending)
+    }
+
+    fun resetSentenceEditor() {
+        editorController.reset()
+        currentAmendUi = AmendUiState.NONE
+        if (state == State.SENTENCE_EDITOR) {
+            refreshVisibleState()
+        }
     }
 
     private val density = resources.displayMetrics.density
@@ -263,6 +326,86 @@ class BarView(
         if (inlinePreeditOnly) visibility = GONE
     }
 
+    // ── 句中改字编辑器（State.SENTENCE_EDITOR，严格复用 TOTAL_DP 恒定高度） ──
+    private val editorTopHeightDp = SentenceEditorLayout.rowHeightsDp(TOTAL_DP).first
+    private val editorActionTextDp = (editorTopHeightDp * 0.44f).coerceIn(10f, 13f)
+
+    private val sentenceTileStrip = SentenceTileStripView(context).apply {
+        listener = object : SentenceTileStripView.Listener {
+            override fun onSegmentTapped(spanIndex: Int) {
+                this@BarView.listener.onAmendSegmentTapped(spanIndex)
+            }
+        }
+    }
+
+    private val editorConfirmBtn = TextView(context).apply {
+        text = "✓"
+        contentDescription = "确认改字"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, editorActionTextDp)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = dp(28)
+        setTextColor(Palette.current.onAccent)
+        setPadding(dp(7), 0, dp(7), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 6f * density
+            setColor(Palette.current.accent)
+        }
+        setHapticClick {
+            editorController.onAmendConfirmAction(currentAmendUi.isAmending)
+            listener.onExitAmendCapsule()
+        }
+        visibility = GONE
+    }
+
+    private val editorCancelBtn = TextView(context).apply {
+        text = "×"
+        contentDescription = "关闭改字"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, editorActionTextDp)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = dp(28)
+        setTextColor(Palette.current.text)
+        setPadding(dp(7), 0, dp(7), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 6f * density
+            setColor(Palette.current.keySpecial)
+        }
+        setHapticClick {
+            val wasAmending = currentAmendUi.isAmending
+            editorController.onAmendCancelAction()
+            if (wasAmending) {
+                listener.onCancelAmend()
+            } else {
+                refreshVisibleState()
+            }
+        }
+    }
+
+    private val editorWarningBadge = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, (editorTopHeightDp * 0.36f).coerceIn(9f, 11.5f))
+        includeFontPadding = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.accentText)
+        setPadding(dp(5), 0, dp(5), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 5f * density
+            setColor(AmendUiPresenter.withAlpha(Palette.current.accent, 36))
+        }
+        visibility = GONE
+    }
+
+    private val editorTopRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
+        setBackgroundColor(Palette.current.barBackground)
+    }
+
+    private val sentenceEditorRow: LinearLayout
+
     /** 候选栏（含展开钮）所在行：单手右手模式时将展开钮挪到最左、候选靠右 */
     private val candidateLine: LinearLayout
 
@@ -278,59 +421,125 @@ class BarView(
 
     /**
      * 同步单手模式：
-     * - 右手模式：展开钮移到最左，第一候选紧贴最右侧（中英文均生效），编码行同步右对齐；
-     * - 左手 / 关闭：展开钮留在最右，第一候选靠左，编码行常规左对齐。
+     * - 右手模式：展开钮移到最左、第一候选与「改字」芯片靠右（紧贴右拇指）；句中改字编辑器顶行大字瓦片、
+     *   底行单字候选与 `✓`/`×` 均贴右拇指侧；
+     * - 左手模式：镜像左贴左拇指；
+     * - 关闭：常规双手 LTR 排布。
      */
     fun setOneHandMode(mode: String) {
         if (oneHandMode == mode) return
         oneHandMode = mode
-        val right = mode == OneHandStrip.RIGHT
-        candidateBar.rightAligned = right
-        applyCandidateLineOrder(right)
-        applyPreeditOrder(right)
+        applyOneHandLayout(mode)
     }
 
-    private fun applyCandidateLineOrder(right: Boolean) {
+    private fun applyOneHandLayout(mode: String) {
+        val plan = SentenceEditorLayout.alignmentFor(mode)
+        candidateBar.rightAligned = plan.candidatesRightAligned
+        editorCandidateBar.rightAligned = plan.candidatesRightAligned
+        sentenceTileStrip.rightAligned = plan.tilesRightAligned
+        applyCandidateLineOrder(mode)
+        applyPreeditOrder(mode)
+        applyEditorTopOrder(plan)
+    }
+
+    private fun applyCandidateLineOrder(mode: String) {
         candidateLine.removeAllViews()
         if (inlinePreeditOnly) {
             (amendControls.parent as? ViewGroup)?.removeView(amendControls)
         }
-        if (right) {
-            candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
-            if (inlinePreeditOnly) {
-                candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        when (mode) {
+            OneHandStrip.RIGHT -> {
+                candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+                candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                if (inlinePreeditOnly) {
+                    candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                }
             }
-            candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        } else {
-            candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-            if (inlinePreeditOnly) {
-                candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            OneHandStrip.LEFT -> {
+                if (inlinePreeditOnly) {
+                    candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                }
+                candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
             }
-            candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+            else -> {
+                candidateLine.addView(candidateBar, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                if (inlinePreeditOnly) {
+                    candidateLine.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                }
+                candidateLine.addView(expandButton, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
+            }
         }
     }
 
-    private fun applyPreeditOrder(right: Boolean) {
+    private fun applyPreeditOrder(mode: String) {
+        val right = mode == OneHandStrip.RIGHT
         val compact = KeyboardDimens.barPreeditDp < 20f
         val modeH = dp(if (compact) 13 else 15)
         preeditStrip.rightAligned = right
         if (inlinePreeditOnly) return
         preeditRow.removeAllViews()
         (amendControls.parent as? ViewGroup)?.removeView(amendControls)
-        if (right) {
-            preeditRow.setPadding(0, 0, dp(10), 0)
-            pagerText.setPadding(dp(8), 0, dp(6), 0)
-            preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-            preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-            preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-            preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+        when (mode) {
+            OneHandStrip.RIGHT -> {
+                preeditRow.setPadding(0, 0, dp(6), 0)
+                pagerText.setPadding(dp(8), 0, dp(6), 0)
+                preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+                preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
+            OneHandStrip.LEFT -> {
+                preeditRow.setPadding(dp(6), 0, 0, 0)
+                pagerText.setPadding(dp(6), 0, dp(8), 0)
+                preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+                preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
+            else -> {
+                preeditRow.setPadding(dp(10), 0, 0, 0)
+                pagerText.setPadding(dp(6), 0, dp(8), 0)
+                preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
+                preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+                preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
+        }
+    }
+
+    private fun applyEditorTopOrder(plan: SentenceEditorLayout.AlignmentPlan) {
+        editorTopRow.removeAllViews()
+        val btnH = dp((editorTopHeightDp - 4f).coerceIn(16f, 26f))
+        val gap = dp(4)
+        val sidePad = dp(6)
+        if (plan.controlsOnLeft) {
+            editorTopRow.setPadding(sidePad, 0, 0, 0)
+            editorTopRow.addView(editorCancelBtn, LayoutParams(LayoutParams.WRAP_CONTENT, btnH))
+            editorTopRow.addView(
+                editorConfirmBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            editorTopRow.addView(
+                editorWarningBadge,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            editorTopRow.addView(sentenceTileStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         } else {
-            preeditRow.setPadding(dp(10), 0, 0, 0)
-            pagerText.setPadding(dp(6), 0, dp(8), 0)
-            preeditRow.addView(modeLabel, LayoutParams(LayoutParams.WRAP_CONTENT, modeH))
-            preeditRow.addView(preeditStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-            preeditRow.addView(amendControls, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-            preeditRow.addView(pagerText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            editorTopRow.setPadding(0, 0, sidePad, 0)
+            editorTopRow.addView(sentenceTileStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            editorTopRow.addView(
+                editorWarningBadge,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            editorTopRow.addView(
+                editorConfirmBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            editorTopRow.addView(
+                editorCancelBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
         }
     }
 
@@ -357,6 +566,11 @@ class BarView(
      */
     private val wantsCandidateRow: Boolean
         get() = !preparing && (hasCandidates || currentPreedit.isNotEmpty())
+
+    private val wantsSentenceEditor: Boolean
+        get() = !preparing &&
+            currentPreedit.isNotEmpty() &&
+            (currentAmendUi.isAmending || editorController.dockedEditorStrip)
 
     /** 候选是否已在下方面板铺开（见 [setExpanded]） */
     private var expanded = false
@@ -497,12 +711,22 @@ class BarView(
             addView(candidateLine, LayoutParams(MATCH, 0, 1f))
         }
 
+        // ── 句中改字态：上行大汉字瓦片条（~48%） + 下行单行候选条（~52%），严格复用 TOTAL_DP ──
+        applyEditorTopOrder(SentenceEditorLayout.alignmentFor(oneHandMode))
+        sentenceEditorRow = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setBackgroundColor(Palette.current.barBackground)
+            addView(editorTopRow, LayoutParams(MATCH, dp(editorTopHeightDp)))
+            addView(editorCandidateBar, LayoutParams(MATCH, 0, 1f))
+        }
+
         // ── 主行：工具栏 ──
         toolbar = buildToolbar()
 
         mainRow = FrameLayout(context).apply {
             addView(toolbar, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(candidateRow, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(sentenceEditorRow, FrameLayout.LayoutParams(MATCH, MATCH))
         }
 
         addView(mainRow, LayoutParams(MATCH, MATCH))
@@ -542,8 +766,16 @@ class BarView(
         currentPreedit = preedit
         currentAmendUi = amendUi
         if (preedit.isNotEmpty()) preparing = false
+        val showEditor = editorController.onCandidateFrame(preedit.isNotEmpty(), amendUi)
         preeditStrip.update(preedit, preeditSegments, amendUi)
-        updateAmendControls(preedit.isNotEmpty(), amendUi)
+        updateAmendControls(preedit.isNotEmpty(), amendUi, hasCandidates)
+        if (showEditor) {
+            sentenceTileStrip.update(preedit, preeditSegments, amendUi)
+            editorCandidateBar.setCandidates(items, comments, segments)
+            updateEditorActions(amendUi, hasCandidates)
+        } else {
+            editorCandidateBar.setCandidates(emptyList())
+        }
         this.modeLabel.text = modeLabel
         this.modeLabel.visibility = if (modeLabel.isEmpty() || preedit.isEmpty()) GONE else VISIBLE
         pagerText.text = if (showPageNo && preedit.isNotEmpty() && totalPages > 1) "$page/$totalPages" else ""
@@ -554,12 +786,7 @@ class BarView(
             // 但 hasCandidates 已更新——收起时要据此决定回候选态还是工具栏态
             return
         }
-        // 有编码没候选（生僻码、打错码）也停在候选态：编码行要让用户看到自己打了什么
-        if (wantsCandidateRow) {
-            applyState(State.CANDIDATES)
-        } else if (state == State.CANDIDATES) {
-            applyState(State.TOOLBAR)
-        }
+        refreshVisibleState()
     }
 
     /** 续取到货：只把新的一段交给候选栏（不重量已有项，见 CandidateBarView 的说明） */
@@ -570,6 +797,9 @@ class BarView(
         segments: List<List<TextSegment>> = emptyList(),
     ) {
         candidateBar.replaceCandidates(items, comments, segments)
+        if (state == State.SENTENCE_EDITOR) {
+            editorCandidateBar.replaceCandidates(items, comments, segments)
+        }
         hasCandidates = items.isNotEmpty()
     }
 
@@ -580,6 +810,9 @@ class BarView(
     ) {
         if (more.isEmpty()) return
         candidateBar.appendCandidates(more, moreComments, moreSegments)
+        if (state == State.SENTENCE_EDITOR) {
+            editorCandidateBar.appendCandidates(more, moreComments, moreSegments)
+        }
         hasCandidates = true
     }
 
@@ -592,13 +825,7 @@ class BarView(
         trailingIcon.glyph =
             if (expanded) PanelIcon.Glyph.BACK else PanelIcon.Glyph.COLLAPSE
         refreshCenterNote()
-        applyState(
-            when {
-                expanded -> State.TOOLBAR
-                wantsCandidateRow -> State.CANDIDATES
-                else -> State.TOOLBAR
-            },
-        )
+        refreshVisibleState()
     }
 
     /**
@@ -611,12 +838,30 @@ class BarView(
         this.preparing = preparing
         refreshCenterNote()
         if (!expanded) {
-            applyState(if (wantsCandidateRow) State.CANDIDATES else State.TOOLBAR)
+            refreshVisibleState()
         }
     }
 
-    private fun updateAmendControls(hasPreedit: Boolean, ui: AmendUiState) {
-        val pres = AmendUiPresenter.present(ui, hasPreedit)
+    private fun updateEditorActions(ui: AmendUiState, hasCandidates: Boolean) {
+        val showConfirm = AmendUiPresenter.canConfirm(ui, hasCandidates)
+        editorConfirmBtn.visibility = if (showConfirm) VISIBLE else GONE
+        val warn = ui.warning.orEmpty()
+        editorWarningBadge.text = warn
+        editorWarningBadge.visibility = if (warn.isNotEmpty()) VISIBLE else GONE
+    }
+
+    private fun refreshVisibleState() {
+        val target = when {
+            expanded -> State.TOOLBAR
+            wantsSentenceEditor -> State.SENTENCE_EDITOR
+            wantsCandidateRow -> State.CANDIDATES
+            else -> State.TOOLBAR
+        }
+        applyState(target)
+    }
+
+    private fun updateAmendControls(hasPreedit: Boolean, ui: AmendUiState, hasCandidates: Boolean) {
+        val pres = AmendUiPresenter.present(ui, hasPreedit, hasCandidates)
         currentChipAction = pres.chipAction
         if (!pres.visible) {
             amendControls.visibility = GONE
@@ -637,6 +882,7 @@ class BarView(
         state = newState
         toolbar.visibility = if (newState == State.TOOLBAR) VISIBLE else GONE
         candidateRow.visibility = if (newState == State.CANDIDATES) VISIBLE else GONE
+        sentenceEditorRow.visibility = if (newState == State.SENTENCE_EDITOR) VISIBLE else GONE
     }
 
     private fun dp(value: Float): Int = (value * density).toInt()

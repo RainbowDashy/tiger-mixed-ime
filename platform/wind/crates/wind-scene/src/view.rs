@@ -86,7 +86,7 @@ fn build_shadow_mask(bw: f32, bh: f32, radius: f32, blur: f32, px: f32, py: f32)
         let path = round_rect_path(pad as f32 + px, pad as f32 + py, bw, bh, radius.max(0.0))?;
         pm.fill_path(&path, &aa_paint([0, 0, 0, 255]), FillRule::Winding, Transform::identity(), None);
     }
-    let mut alpha: Vec<u8> = tmp.chunks_exact(4).map(|p| p[3]).collect();
+    let mut alpha: Vec<u8> = tmp.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     let r = blur.round() as i32;
     if r > 0 {
         for _ in 0..3 {
@@ -464,6 +464,16 @@ impl View {
     }
 }
 
+struct SavedCornerBlock {
+    right: bool,
+    bottom: bool,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    saved: Vec<u8>,
+}
+
 struct CornerSave {
     sx: f32,
     sy: f32,
@@ -471,7 +481,7 @@ struct CornerSave {
     sh: f32,
     radius: f32,
     k: u32,
-    blocks: Vec<(bool, bool, u32, u32, u32, u32, Vec<u8>)>,
+    blocks: Vec<SavedCornerBlock>,
 }
 
 impl CornerSave {
@@ -498,7 +508,15 @@ impl CornerSave {
                     let off = ((y * buf_w + x0) * 4) as usize;
                     saved.extend_from_slice(&buf[off..off + row]);
                 }
-                blocks.push((ci == 1, ri == 1, x0, y0, x1, y1, saved));
+                blocks.push(SavedCornerBlock {
+                    right: ci == 1,
+                    bottom: ri == 1,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    saved,
+                });
             }
         }
         (!blocks.is_empty()).then_some(Self { sx, sy, sw, sh, radius, k, blocks })
@@ -507,7 +525,8 @@ impl CornerSave {
     fn restore(&self, buf: &mut [u8], buf_w: u32) {
         let (mw, mh) = (self.sw as u32, self.sh as u32);
         let (mkw, mkh) = (self.k.min(mw), self.k.min(mh));
-        for &(right, bottom, x0, y0, x1, y1, ref saved) in &self.blocks {
+        for SavedCornerBlock { right, bottom, x0, y0, x1, y1, saved } in &self.blocks {
+            let (&right, &bottom, &x0, &y0, &x1, &y1) = (right, bottom, x0, y0, x1, y1);
             let mx = self.sx + if right { (mw - mkw) as f32 } else { 0.0 };
             let my = self.sy + if bottom { (mh - mkh) as f32 } else { 0.0 };
             let mut mask = vec![0u8; (mkw * mkh * 4) as usize];
@@ -768,7 +787,7 @@ pub fn fill_ring(buf: &mut [u8], buf_w: u32, buf_h: u32, x: f32, y: f32, w: f32,
     }
 }
 
-/// 虚线圆角矩形描边（用于 `PreeditSegFocus::SoftSuspect` 浅虚框）。
+/// 虚线圆角矩形描边。
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_dashed_rounded(buf: &mut [u8], buf_w: u32, buf_h: u32, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32, bw: f32) {
     if color[3] == 0 || bw <= 0.0 || buf_w == 0 || buf_h == 0 {

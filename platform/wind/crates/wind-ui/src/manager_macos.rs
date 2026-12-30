@@ -168,8 +168,10 @@ mod tests {
     use std::sync::Mutex;
     use wind_ui_types::{PreeditSegFocus, PreeditSegView, PreeditView, RefinedAckToken};
 
+    type CapturedFrames = Arc<Mutex<Vec<Vec<u8>>>>;
+
     fn cmd_of(f: &[u8]) -> u16 { u16::from_le_bytes([f[2], f[3]]) }
-    fn mk(suffix: &str) -> (Forwarder, Receiver<UiEvent>, Arc<Mutex<Vec<Vec<u8>>>>) {
+    fn mk(suffix: &str) -> (Forwarder, Receiver<UiEvent>, CapturedFrames) {
         let cap = CapSink::new();
         let buf = cap.0.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -309,11 +311,19 @@ mod tests {
             let mut cmd = update_candidates_cmd("ka fa", &["开发", "开设"]);
             if let UiCommand::UpdateCandidates { preedit_host_owned, preedit_view, .. } = &mut cmd {
                 *preedit_host_owned = true;
-                *preedit_view = Some(PreeditView {
-                    segments: vec![PreeditSegView { display: "开发".into(), suspect_level: 1, focus_kind: if force { PreeditSegFocus::SoftSuspect } else { PreeditSegFocus::None } }],
-                    capsule: force.then(|| "+补码 __".into()),
-                    status_hint: None, warning: None, force_show_in_window: force,
-                });
+                *preedit_view = Some(Box::new(PreeditView {
+                    segments: vec![PreeditSegView {
+                        display: "ka fa".into(),
+                        surface: "开发".into(),
+                        suspect_level: 1,
+                        focus_kind: if force { PreeditSegFocus::SlotFocus } else { PreeditSegFocus::None },
+                    }],
+                    is_slot_focus: force,
+                    capsule: force.then(|| "改字".into()),
+                    status_hint: None,
+                    warning: None,
+                    force_show_in_window: force,
+                }));
             }
             f.handle(cmd);
         };

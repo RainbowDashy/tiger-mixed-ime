@@ -528,7 +528,7 @@ private fun KeyboardPage(
             options = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色"),
             value = str("ui.android.theme", "system"),
         ) { onPut("ui.android.theme", it) }
-        ToggleLine("蜂巢 5·5 布局（Hex）", "竖屏启用六边形大键面布局，支持全局左滑退格 / 右滑恢复", bool("ui.android.hex_layout", false)) {
+        ToggleLine("蜂巢 5·5 布局（Hex）", "竖屏启用六边形大键面布局，支持全局左右滑动移动光标 / 句中改字，空格上滑跳疑点", bool("ui.android.hex_layout", false)) {
             onPut("ui.android.hex_layout", it)
         }
         DropdownRow(

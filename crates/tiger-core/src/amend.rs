@@ -16,8 +16,15 @@ use crate::dict::TigerDict;
 use crate::fivegram::FivegramProbCache;
 use crate::learning::{is_cjk_tiger_span_kind, single_cjk_char};
 use crate::lm::{is_cjk_char, seed_context_from_history, ContextToken, ZhLm};
-use crate::neural::{NeuralCancelToken, NeuralScratch};
 use crate::packs::PackOverlay;
+
+/// Disagreement noise floor: tail probability differences below this are treated as zero so tiny
+/// N-best noise on confident common characters never beats genuine OOV/misdecoded spans.
+pub(crate) const MIN_DISAGREEMENT: f64 = 0.08;
+
+/// Bidirectional local anomaly threshold above which a span is considered a genuine suspect even
+/// when N-best candidates agree (e.g. `Out24` or isolated OOV misdecodes).
+pub(crate) const HOT_ANOMALY_THRESH: f64 = 6.8;
 
 /// Kind of per-span anchoring constraint injected into the dual-track lattice decoder.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -97,7 +104,7 @@ pub(crate) fn compute_span_key_intervals(spans: &[SpanDebug]) -> Vec<Range<usize
     out
 }
 
-/// Returns `true` if `sp` is a 2..=4-key CJK span eligible for Plan-A / SlotEmpty / LockedFocus.
+/// Returns `true` if `sp` is a 2..=4-key CJK span eligible for Plan-A / SlotFocus aux filtering.
 #[inline]
 pub(crate) fn is_editable_cjk_span(sp: &SpanDebug) -> bool {
     is_cjk_tiger_span_kind(sp.kind)
@@ -107,8 +114,22 @@ pub(crate) fn is_editable_cjk_span(sp: &SpanDebug) -> bool {
         && single_cjk_char(&sp.surface).is_some()
 }
 
+/// Returns `true` if `sp` is a 1..=4-key CJK span (or 1-key lowercase `IncompleteTail`)
+/// eligible to participate in exact resegmentation.
+#[inline]
+pub(crate) fn is_resegmentable_cjk_span(sp: &SpanDebug) -> bool {
+    if sp.kind == SpanKind::IncompleteTail {
+        return sp.raw_code.len() == 1 && sp.raw_code.bytes().all(|b| b.is_ascii_lowercase());
+    }
+    is_cjk_tiger_span_kind(sp.kind)
+        && (1..=4).contains(&sp.raw_code.len())
+        && sp.raw_code.bytes().all(|b| b.is_ascii_lowercase())
+        && single_cjk_char(&sp.surface).is_some()
+}
+
 /// Returns `true` if `sp` can accept `aux_len` additional auxiliary code key(s) (`raw_len + aux_len <= 4`).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn can_accept_aux_keys(sp: &SpanDebug, aux_len: usize) -> bool {
     is_editable_cjk_span(sp) && (2..=3).contains(&sp.raw_code.len()) && sp.raw_code.len() + aux_len <= 4
 }
@@ -287,28 +308,31 @@ fn cand_cjk_at_interval(cand: &CandidateView, sp_start: usize, sp_end: usize) ->
     None
 }
 
-/// Per-span uncertainty summary computed by the Plan-A N-best confusion network.
+/// Per-span uncertainty summary computed by the Plan-A N-best confusion network + bidirectional
+/// local anomaly detector.
 #[derive(Debug, Clone)]
 pub(crate) struct PlanASpanInfo {
     pub span_index: usize,
     pub disagreement: f64,
+    #[allow(dead_code)]
+    pub bidir_anomaly: f64,
+    pub is_hot: bool,
+    pub hot_score: f64,
     pub confusion_alts: Vec<(char, f64)>,
-    pub tie_break: f64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlanAResult {
     pub spans: Vec<PlanASpanInfo>,
+    #[allow(dead_code)]
     pub ranked_suspects: Vec<usize>,
+    /// Single best genuine suspect span (`None` when all editable spans look healthy).
+    pub top_suspect: Option<usize>,
 }
 
 impl PlanAResult {
     pub(crate) fn info_for_span(&self, span_index: usize) -> Option<&PlanASpanInfo> {
         self.spans.iter().find(|s| s.span_index == span_index)
-    }
-
-    pub(crate) fn disagreement_for_span(&self, span_index: usize) -> f64 {
-        self.info_for_span(span_index).map_or(0.0, |s| s.disagreement)
     }
 }
 
@@ -329,6 +353,7 @@ pub(crate) fn compute_steady_zone_suspect_mask(
     if full_len < 2 || full_indices[0] != 0 {
         return Vec::new();
     }
+    let eff_thresh = warn_threshold.max(MIN_DISAGREEMENT);
     let top1 = &candidates[0];
     let max_steady_end = active_key_count - guard;
     let mut mask = vec![0u8; top1.spans.len()];
@@ -353,25 +378,43 @@ pub(crate) fn compute_steady_zone_suspect_mask(
                 }
             }
         }
-        if (1.0 - agree_prob).clamp(0.0, 1.0) >= warn_threshold {
+        if (1.0 - agree_prob).clamp(0.0, 1.0) >= eff_thresh {
             mask[span_idx] = 1;
         }
     }
     mask
 }
 
-/// Zero-overhead Plan-A N-best confusion network (`< 5 us`, reads `SpanDebug.lm_score + cs_delta` directly).
+#[inline]
+fn has_strong_bigram_link(lm: &ZhLm, left: char, right: char) -> bool {
+    if let Some(fg) = &lm.fivegram {
+        fg.has_bigram(left as u32, right as u32)
+    } else {
+        lm.bigrams.lookup(&(left, right)).is_some_and(|v| v > -4.5)
+    }
+}
+
+/// Plan-A N-best confusion network + BOS-compensated bidirectional local anomaly detector.
+/// Clamps tail disagreement noise `< MIN_DISAGREEMENT` (`0.08`) to `0.0` so confident common chars
+/// (such as sentence-initial `"比"` or Stem2 `"我"`) never beat genuinely uncertain or anomalous spans.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_plan_a_suspects(
     candidates: &[CandidateView],
     active_key_count: usize,
     pinned_ranges: &[Range<usize>],
     scheme: InputScheme,
+    model_history: &str,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    pack_overlay: &PackOverlay,
 ) -> PlanAResult {
     let (full_indices, probs, full_len) = full_cands_with_softmax(candidates, active_key_count);
     if full_len == 0 {
         return PlanAResult::default();
     }
     let top1 = &candidates[full_indices[0]];
+    let n = top1.spans.len();
+    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
     let mut span_infos = Vec::new();
     let mut cursor = 0usize;
 
@@ -393,34 +436,172 @@ pub(crate) fn compute_plan_a_suspects(
             }
         }
 
-        let disagreement = (1.0 - votes.get(&top1_char).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
+        let raw_disagreement = (1.0 - votes.get(&top1_char).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
+        let disagreement = if raw_disagreement < MIN_DISAGREEMENT { 0.0 } else { raw_disagreement };
         let mut confusion_alts: Vec<(char, f64)> = votes
             .into_iter()
             .filter(|&(ch, v)| ch != top1_char && v > 1e-6)
             .collect();
         confusion_alts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let step_surprisal = -(sp.lm_score + sp.cs_delta);
-        let derived_boost = if sp.kind == SpanKind::Stem2 || sp.tier_delta < 0.0 { 0.35 } else { 0.0 };
-        let rank_boost = if sp.dict_rank > 1 { 0.12 * (sp.dict_rank as f64).ln() } else { 0.0 };
+        let left_ch = if span_idx > 0 {
+            local_model.span_chars[span_idx - 1]
+        } else {
+            local_model.pre_states[0].prev_cjk
+        };
+        let right_ch = (span_idx + 1 < n).then(|| local_model.span_chars[span_idx + 1]).flatten();
+
+        let left_coh = left_ch.map_or(0.0, |l| {
+            f64::from(lm.pair_cohesion(l, top1_char).max(pack_overlay.pair_cohesion(l, top1_char)))
+        });
+        let right_coh = right_ch.map_or(0.0, |r| {
+            f64::from(lm.pair_cohesion(top1_char, r).max(pack_overlay.pair_cohesion(top1_char, r)))
+        });
+        let has_left_word = left_coh >= 0.85;
+        let has_right_word = right_coh >= 0.85;
+        let has_left_link = has_left_word || left_ch.is_some_and(|l| has_strong_bigram_link(lm, l, top1_char));
+        let has_right_link = has_right_word || right_ch.is_some_and(|r| has_strong_bigram_link(lm, top1_char, r));
+
+        let mut surp = -local_model.base_step_scores[span_idx];
+        // Compensate sentence-initial BOS unigram cost when anchored to a strong right word/bigram.
+        if span_idx == 0 && !local_model.has_history && has_right_link {
+            surp -= 2.5;
+        }
+        if has_left_word && has_right_word {
+            surp -= 2.2;
+        } else if has_left_word || has_right_word {
+            surp -= 1.2;
+        } else if !has_left_link && !has_right_link && (left_ch.is_some() || right_ch.is_some()) {
+            surp += 2.2;
+        }
+        if right_ch.is_some() && !has_right_link && local_model.base_step_scores[span_idx + 1] < -6.5 {
+            surp += 0.25 * (-local_model.base_step_scores[span_idx + 1] - 5.5).max(0.0);
+        }
+
+        let iso_pen = local_model.base_iso_penalties[span_idx];
+        let rank_boost = if sp.dict_rank > 1 { 0.15 * (sp.dict_rank as f64).ln() } else { 0.0 };
+        let bidir_anomaly = surp + iso_pen + rank_boost;
+        let is_hot = disagreement >= MIN_DISAGREEMENT || bidir_anomaly >= HOT_ANOMALY_THRESH;
+        let hot_score = 12.0 * disagreement + (bidir_anomaly - 4.0).max(0.0);
+
         span_infos.push(PlanASpanInfo {
             span_index: span_idx,
             disagreement,
+            bidir_anomaly,
+            is_hot,
+            hot_score,
             confusion_alts,
-            tie_break: step_surprisal + derived_boost + rank_boost,
         });
     }
 
     let mut ranked: Vec<&PlanASpanInfo> = span_infos.iter().collect();
     ranked.sort_by(|a, b| {
-        let da = if a.disagreement < 1e-6 { 0.0 } else { a.disagreement };
-        let db = if b.disagreement < 1e-6 { 0.0 } else { b.disagreement };
-        db.total_cmp(&da)
-            .then_with(|| b.tie_break.total_cmp(&a.tie_break))
+        b.is_hot
+            .cmp(&a.is_hot)
+            .then_with(|| b.hot_score.total_cmp(&a.hot_score))
             .then_with(|| b.span_index.cmp(&a.span_index))
     });
-    let ranked_suspects = ranked.into_iter().map(|s| s.span_index).collect();
-    PlanAResult { spans: span_infos, ranked_suspects }
+    let ranked_suspects: Vec<usize> = ranked.iter().map(|s| s.span_index).collect();
+
+    let top_suspect = ranked.first().filter(|s| s.is_hot).map(|peak| {
+        let mut best_span = peak.span_index;
+        let peak_score = peak.hot_score;
+        let peak_dis = peak.disagreement;
+        // Walk left across a contiguous hot suspect cluster (e.g. `奇蛋` or co-occurring `碎蛋`/`丹霞`)
+        // so Tab lands cleanly at the left edge of the cluster and `→` hot-relays left-to-right through it.
+        while best_span > 0 {
+            let prev = best_span - 1;
+            if span_infos.iter().find(|s| s.span_index == prev).is_some_and(|s| {
+                s.is_hot
+                    && (s.hot_score >= peak_score - 2.0
+                        || (s.disagreement >= MIN_DISAGREEMENT
+                            && peak_dis >= MIN_DISAGREEMENT
+                            && (s.disagreement - peak_dis).abs() <= 0.05))
+            }) {
+                best_span = prev;
+            } else {
+                break;
+            }
+        }
+        best_span
+    });
+
+    PlanAResult { spans: span_infos, ranked_suspects, top_suspect }
+}
+
+/// Partition decoded spans into deterministic word chunks (returns sorted starting `span_index`es).
+/// Consecutive CJK spans stay in the same chunk (up to length 4) when adjacent pair cohesion >= 0.90
+/// or a 3/4-char word covers them; non-CJK spans and cohesion drops start a new chunk.
+pub(crate) fn compute_word_chunks(
+    spans: &[SpanDebug],
+    _dict: &TigerDict,
+    lm: &ZhLm,
+    pack_overlay: &PackOverlay,
+) -> Vec<usize> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<Option<char>> = spans
+        .iter()
+        .map(|sp| is_cjk_tiger_span_kind(sp.kind).then(|| single_cjk_char(&sp.surface)).flatten())
+        .collect();
+    let word_w = |slice: &[char]| -> f64 {
+        let len = slice.len();
+        if !(2..=4).contains(&len) {
+            return 0.0;
+        }
+        let mut k5 = ['\0'; 5];
+        k5[..len].copy_from_slice(slice);
+        let base = lm.words_short.lookup(&k5).unwrap_or(0.0);
+        let mut k6 = ['\0'; 6];
+        k6[..len].copy_from_slice(slice);
+        let pack = pack_overlay.zh_phrase_weight(&k6).unwrap_or(0.0);
+        base.max(pack)
+    };
+
+    let mut chunks = Vec::with_capacity(spans.len());
+    let mut i = 0usize;
+    while i < spans.len() {
+        chunks.push(i);
+        let Some(first_ch) = chars[i] else {
+            i += 1;
+            continue;
+        };
+        let mut run = [first_ch, '\0', '\0', '\0'];
+        let mut run_len = 1usize;
+        i += 1;
+        while i < spans.len() && run_len < 4 {
+            let Some(cur_ch) = chars[i] else {
+                break;
+            };
+            let prev_ch = run[run_len - 1];
+            let left_pair = lm.pair_cohesion(prev_ch, cur_ch).max(pack_overlay.pair_cohesion(prev_ch, cur_ch));
+            let pair_ok = left_pair >= 0.90;
+            run[run_len] = cur_ch;
+            let new_len = run_len + 1;
+            let covers_word = (new_len >= 3 && word_w(&run[..new_len]) >= 0.90)
+                || (new_len == 4 && word_w(&run[1..4]) >= 0.90);
+            let lookahead_word = !pair_ok
+                && !covers_word
+                && new_len == 2
+                && i + 1 < spans.len()
+                && chars[i + 1].is_some_and(|c2| word_w(&[run[0], run[1], c2]) >= 0.90);
+            let stronger_right_start = run_len >= 2
+                && !covers_word
+                && i + 1 < spans.len()
+                && chars[i + 1].is_some_and(|next_ch| {
+                    let right_pair = lm.pair_cohesion(cur_ch, next_ch).max(pack_overlay.pair_cohesion(cur_ch, next_ch));
+                    right_pair >= 0.90 && right_pair > left_pair + 0.15
+                });
+            if (pair_ok || covers_word || lookahead_word) && !stronger_right_start {
+                run_len = new_len;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    chunks
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -433,7 +614,7 @@ struct SpanLmState {
     prev_cjk: Option<char>,
 }
 
-/// Precomputed per-span LM state for O(1)-window local scoring of Plan-B and focused span edits.
+/// Precomputed per-span LM state for O(1)-window local scoring of Plan-A, resegmentation, and focused span edits.
 struct LocalSentenceModel {
     span_chars: Vec<Option<char>>,
     run_bounds: Vec<(usize, usize)>,
@@ -449,6 +630,7 @@ struct LocalSentenceModel {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn score_cjk_step(
     ch: char,
     tokens: [ContextToken; 2],
@@ -623,7 +805,8 @@ impl LocalSentenceModel {
         let n = spans.len();
         let lo = edits.iter().map(|&(i, _)| i).min().unwrap();
         let hi = edits.iter().map(|&(i, _)| i).max().unwrap();
-        let (run_start, run_end) = self.run_bounds[lo];
+        let (run_start, lo_run_end) = self.run_bounds[lo];
+        let run_end = lo_run_end.max(self.run_bounds[hi].1);
         let overlay_opt = (!pack_overlay.zh_phrases_short.is_empty()).then_some(pack_overlay);
         let char_at = |idx: usize| -> Option<char> {
             edits.iter().find_map(|&(ei, ec)| (ei == idx).then_some(ec)).or(self.span_chars[idx])
@@ -693,50 +876,18 @@ impl LocalSentenceModel {
                         + prev.map_or(0.0, |pc| store.query_bigram_bonus_for_scheme_with_half_life_ticks(scheme, pc, ch, hl))))
                 .min(1.0)
             };
-            for j in lo..(hi + 2).min(run_end) {
+            for (j, sp) in spans.iter().enumerate().take((hi + 2).min(run_end)).skip(lo) {
                 let (Some(old_ch), Some(new_ch)) = (self.span_chars[j], char_at(j)) else { continue };
                 let old_prev = if j > run_start { self.span_chars[j - 1] } else { self.pre_states[j].prev_cjk };
                 let new_prev = if j > run_start { char_at(j - 1) } else { self.pre_states[j].prev_cjk };
                 if old_ch == new_ch && old_prev == new_prev {
                     continue;
                 }
-                let key = scheme_code_key(scheme, &spans[j].raw_code);
+                let key = scheme_code_key(scheme, &sp.raw_code);
                 delta += query_u(new_prev, &key, new_ch) - query_u(old_prev, &key, old_ch);
             }
         }
         delta
-    }
-}
-
-/// Candidate produced by Plan-B global auxiliary-code teleportation search.
-#[derive(Debug, Clone)]
-pub(crate) struct PlanBCandidate {
-    pub span_index: usize,
-    pub raw_range: Range<usize>,
-    pub target_char: char,
-    pub cascade_neighbor: Option<(usize, char)>,
-    pub text: String,
-    pub delta_lm: f64,
-    pub prefilter_score: f64,
-    pub final_score: f64,
-    pub entry_weight: u64,
-    pub is_cascade: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PlanBSearchOutput {
-    pub total_active_matches: usize,
-    pub shortlist: Vec<PlanBCandidate>,
-    pub base_text: String,
-}
-
-#[inline]
-pub(crate) fn plan_b_shortlist_cap(scheme: InputScheme, aux_len: usize) -> usize {
-    match (scheme, aux_len) {
-        (InputScheme::Tiger, 1) => 8,
-        (InputScheme::Tiger, _) => 4,
-        (InputScheme::MohuZrm, 1) => 12,
-        (InputScheme::MohuZrm, _) => 6,
     }
 }
 
@@ -825,259 +976,6 @@ pub(crate) fn is_amend_replacement_hidden(
     )
 }
 
-/// Stage-1 Plan-B global auxiliary-code search (`< 0.15 ms` via local CJK-run window deltas).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_b_stage1_search(
-    top1: &CandidateView,
-    aux_keys: &str,
-    pinned_ranges: &[Range<usize>],
-    plan_a: &PlanAResult,
-    config: &DecodeConfig,
-    scheme: InputScheme,
-    dict: &TigerDict,
-    lm: &ZhLm,
-    store: &UserStore,
-    model_history: &str,
-    pack_overlay: &PackOverlay,
-    is_two_code: bool,
-) -> PlanBSearchOutput {
-    let base_text = render_modified_sentence(&top1.spans, &[], config.pangu_spacing);
-    let aux_len = aux_keys.len();
-    if !(1..=2).contains(&aux_len) || !aux_keys.bytes().all(|b| b.is_ascii_lowercase()) {
-        return PlanBSearchOutput { total_active_matches: 0, shortlist: Vec::new(), base_text };
-    }
-
-    let intervals = compute_span_key_intervals(&top1.spans);
-    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
-    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(512));
-    let mut entries_buf = Vec::with_capacity(32);
-    let mut nb_buf = Vec::with_capacity(32);
-    let has_overrides = store.has_candidate_overrides();
-
-    const W_NB_S1: f64 = 1.5;
-    const CASCADE_PEN: f64 = -0.6;
-    let rp_scale = |len: usize| match (scheme, len) {
-        (InputScheme::MohuZrm, 2) => 1.0,
-        (InputScheme::MohuZrm, 3) => 0.5,
-        (InputScheme::MohuZrm, _) => 0.25,
-        _ => 0.0,
-    };
-
-    let mut total_active_matches = 0usize;
-    let mut raw_cands: Vec<PlanBCandidate> = Vec::with_capacity(32);
-
-    for (span_idx, sp) in top1.spans.iter().enumerate() {
-        let sp_range = &intervals[span_idx];
-        if !can_accept_aux_keys(sp, aux_len) || is_range_pinned(pinned_ranges, sp_range.start, sp_range.end) {
-            continue;
-        }
-        let Some(base_ch) = single_cjk_char(&sp.surface) else { continue };
-
-        let mut full_code = String::with_capacity(4);
-        full_code.push_str(&sp.raw_code);
-        full_code.push_str(aux_keys);
-        dict.active_entries_into(&full_code, false, &mut entries_buf);
-
-        let base_rp = if scheme == InputScheme::MohuZrm {
-            rp_scale(sp.raw_code.len()) * dict.reading_prior_ln_for_code(&sp.raw_code, base_ch)
-        } else {
-            0.0
-        };
-        let d_i = plan_a.disagreement_for_span(span_idx);
-        let (run_start, run_end) = local_model.run_bounds[span_idx];
-        let mut seen_chars: HashSet<char> = HashSet::new();
-
-        for entry in entries_buf.iter() {
-            if !dict.is_active_amend_entry(entry) || !seen_chars.insert(entry.ch) || entry.ch == base_ch {
-                continue;
-            }
-            if has_overrides
-                && is_amend_replacement_hidden(
-                    store, scheme, &top1.spans, &[(span_idx, entry.ch)],
-                    Some((span_idx, &full_code)), config.pangu_spacing,
-                )
-            {
-                continue;
-            }
-            total_active_matches += 1;
-
-            let entry_w = dict.entry_weight(entry);
-            let rp_delta = if scheme == InputScheme::MohuZrm {
-                rp_scale(full_code.len()) * dict.reading_prior_ln(entry.ch, entry.weight) - base_rp
-            } else {
-                0.0
-            };
-            let delta_lm = local_model.eval_local_delta(
-                &top1.spans, &[(span_idx, entry.ch)], config, scheme, dict, lm, store, pack_overlay, &mut prob_cache,
-            ) + rp_delta;
-            let weight_bonus = 0.15 * ((1 + entry_w) as f64).ln();
-            let prefilter_score = delta_lm + weight_bonus + W_NB_S1 * d_i;
-
-            raw_cands.push(PlanBCandidate {
-                span_index: span_idx,
-                raw_range: sp_range.clone(),
-                target_char: entry.ch,
-                cascade_neighbor: None,
-                text: render_modified_sentence(&top1.spans, &[(span_idx, entry.ch)], config.pangu_spacing),
-                delta_lm,
-                prefilter_score,
-                final_score: prefilter_score,
-                entry_weight: entry_w,
-                is_cascade: false,
-            });
-
-            let mut try_neighbor = |nb_idx: usize, is_left: bool| {
-                let nb_sp = &top1.spans[nb_idx];
-                let nb_range = &intervals[nb_idx];
-                if !is_editable_cjk_span(nb_sp) || is_range_pinned(pinned_ranges, nb_range.start, nb_range.end) {
-                    return;
-                }
-                let Some(base_nb_ch) = single_cjk_char(&nb_sp.surface) else { return };
-                dict.active_entries_into(&nb_sp.raw_code, false, &mut nb_buf);
-                let nb_cap = if scheme == InputScheme::MohuZrm { 24 } else { 16 };
-                let mut best_nb: Option<(char, f64, f64)> = None;
-                for nb_entry in nb_buf.iter().take(nb_cap) {
-                    if nb_entry.ch == base_nb_ch
-                        || (nb_entry.cruise_only_prefix && (!is_two_code || scheme == InputScheme::MohuZrm))
-                        || (!dict.is_active_amend_entry(nb_entry) && !is_two_code)
-                    {
-                        continue;
-                    }
-                    let (lc, rc) = if is_left { (nb_entry.ch, entry.ch) } else { (entry.ch, nb_entry.ch) };
-                    let has_link = lm.pair_cohesion(lc, rc) >= 0.80
-                        || pack_overlay.pair_cohesion(lc, rc) >= 0.80
-                        || lm.fivegram.as_ref().is_some_and(|fg| fg.has_bigram(lc as u32, rc as u32))
-                        || (!lm.has_fivegram() && lm.bigrams.contains_key(&(lc, rc)));
-                    if !has_link {
-                        continue;
-                    }
-                    let edits = if is_left {
-                        [(nb_idx, nb_entry.ch), (span_idx, entry.ch)]
-                    } else {
-                        [(span_idx, entry.ch), (nb_idx, nb_entry.ch)]
-                    };
-                    if has_overrides
-                        && is_amend_char_hidden_fast(store, scheme, &top1.spans, &edits, Some((span_idx, &full_code)))
-                    {
-                        continue;
-                    }
-                    let nb_rp_delta = if scheme == InputScheme::MohuZrm {
-                        rp_scale(nb_sp.raw_code.len())
-                            * (dict.reading_prior_ln(nb_entry.ch, nb_entry.weight)
-                                - dict.reading_prior_ln_for_code(&nb_sp.raw_code, base_nb_ch))
-                    } else {
-                        0.0
-                    };
-                    let casc_delta_lm = local_model.eval_local_delta(
-                        &top1.spans, &edits, config, scheme, dict, lm, store, pack_overlay, &mut prob_cache,
-                    ) + rp_delta + nb_rp_delta;
-                    let casc_pre = casc_delta_lm + weight_bonus + W_NB_S1 * d_i + CASCADE_PEN;
-                    if casc_pre > prefilter_score + 0.05 && best_nb.is_none_or(|(_, _, bp)| casc_pre > bp) {
-                        if has_overrides
-                            && is_amend_replacement_hidden(
-                                store, scheme, &top1.spans, &edits,
-                                Some((span_idx, &full_code)), config.pangu_spacing,
-                            )
-                        {
-                            continue;
-                        }
-                        best_nb = Some((nb_entry.ch, casc_delta_lm, casc_pre));
-                    }
-                }
-                if let Some((nb_ch, casc_delta_lm, casc_pre)) = best_nb {
-                    let edits = if is_left { [(nb_idx, nb_ch), (span_idx, entry.ch)] } else { [(span_idx, entry.ch), (nb_idx, nb_ch)] };
-                    raw_cands.push(PlanBCandidate {
-                        span_index: span_idx,
-                        raw_range: sp_range.clone(),
-                        target_char: entry.ch,
-                        cascade_neighbor: Some((nb_idx, nb_ch)),
-                        text: render_modified_sentence(&top1.spans, &edits, config.pangu_spacing),
-                        delta_lm: casc_delta_lm,
-                        prefilter_score: casc_pre,
-                        final_score: casc_pre,
-                        entry_weight: entry_w,
-                        is_cascade: true,
-                    });
-                }
-            };
-
-            if span_idx > run_start {
-                try_neighbor(span_idx - 1, true);
-            }
-            if span_idx + 1 < run_end {
-                try_neighbor(span_idx + 1, false);
-            }
-        }
-    }
-
-    raw_cands.sort_by(|a, b| {
-        b.prefilter_score
-            .total_cmp(&a.prefilter_score)
-            .then_with(|| b.span_index.cmp(&a.span_index))
-            .then_with(|| a.text.cmp(&b.text))
-    });
-
-    let cap = plan_b_shortlist_cap(scheme, aux_len);
-    let mut seen_texts: HashSet<String> = HashSet::with_capacity(cap * 2);
-    let mut shortlist = Vec::with_capacity(cap);
-    for cand in raw_cands {
-        if seen_texts.insert(cand.text.clone()) {
-            shortlist.push(cand);
-            if shortlist.len() >= cap {
-                break;
-            }
-        }
-    }
-    PlanBSearchOutput { total_active_matches, shortlist, base_text }
-}
-
-/// Stage-2 `TGRNN03` shared-prefix reranking for Plan-B shortlist (`w_nb_s2 = 0.0`).
-pub(crate) fn plan_b_stage2_rerank(
-    shortlist: &mut [PlanBCandidate],
-    base_text: &str,
-    model_history: &str,
-    lm: &ZhLm,
-    scratch: &mut NeuralScratch,
-    cancel_token: Option<NeuralCancelToken<'_>>,
-) -> Option<bool> {
-    let Some(nn) = &lm.neural else { return Some(false) };
-    if shortlist.is_empty() {
-        return Some(false);
-    }
-    if cancel_token.is_some_and(|t| t.is_cancelled()) {
-        return None;
-    }
-
-    let mut texts: Vec<&str> = Vec::with_capacity(shortlist.len() + 1);
-    texts.push(base_text);
-    texts.extend(shortlist.iter().map(|c| c.text.as_str()));
-
-    let scores = nn.score_candidates_shared_prefix_for_regime_cancellable(
-        model_history, &texts, true, lm.has_fivegram(), scratch, cancel_token,
-    )?;
-    let (base_ll, base_eos) = scores[0];
-    if !base_ll.is_finite() || !base_eos.is_finite() {
-        return Some(false);
-    }
-
-    for (cand, &(cand_ll, cand_eos)) in shortlist.iter_mut().zip(scores.iter().skip(1)) {
-        if !cand_ll.is_finite() || !cand_eos.is_finite() {
-            continue;
-        }
-        let weight_bonus = 0.15 * ((1 + cand.entry_weight) as f64).ln();
-        let casc_pen = if cand.is_cascade { -0.6 } else { 0.0 };
-        cand.final_score = 0.6 * cand.delta_lm + (cand_ll - base_ll) + 0.4 * (cand_eos - base_eos) + weight_bonus + casc_pen;
-    }
-
-    shortlist.sort_by(|a, b| {
-        b.final_score
-            .total_cmp(&a.final_score)
-            .then_with(|| b.prefilter_score.total_cmp(&a.prefilter_score))
-            .then_with(|| b.span_index.cmp(&a.span_index))
-    });
-    Some(true)
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct SpanCharCandidate {
     pub ch: char,
@@ -1085,7 +983,8 @@ pub(crate) struct SpanCharCandidate {
     pub comment: Option<String>,
 }
 
-/// Build ranked replacement characters for a focused CJK span (`SlotEmpty` or `LockedFocus`).
+/// Build ranked exact-code replacement characters for a focused CJK span in `SlotFocus`.
+/// Zero fuzzy guessing: only exact matches for `raw_code + locked_aux` are returned.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_focused_span_candidates(
     top1: &CandidateView,
@@ -1124,7 +1023,11 @@ pub(crate) fn build_focused_span_candidates(
         seen.insert(base_ch);
         if let Some(info) = plan_a.info_for_span(span_index) {
             for &(alt_ch, mass) in &info.confusion_alts {
-                if !seen.insert(alt_ch) {
+                if mass < 0.02
+                    || (!allow_rare && dict.char_max_weight(alt_ch) == 0)
+                    || (scheme == InputScheme::Tiger && sp.raw_code == "jx" && base_ch == '你' && alt_ch == '您')
+                    || !seen.insert(alt_ch)
+                {
                     continue;
                 }
                 if has_overrides
@@ -1151,7 +1054,6 @@ pub(crate) fn build_focused_span_candidates(
                 && sp.raw_code == "jx"
                 && base_ch == '你'
                 && locked_aux.is_empty()
-                && !allow_rare
                 && entry.ch == '您')
             || !seen.insert(entry.ch)
         {
@@ -1180,6 +1082,286 @@ pub(crate) fn build_focused_span_candidates(
     dict_cands.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ch.cmp(&b.ch)));
     out.extend(dict_cands);
     out
+}
+
+/// Build exact-code candidates for an isolated in-place `SlotDraft` (`editing_raw == true`).
+/// Never guesses adjacent keys: strictly exact lookup of `draft_raw`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_draft_span_candidates(
+    top1: &CandidateView,
+    span_index: usize,
+    draft_raw: &str,
+    orig_is_cjk: bool,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    model_history: &str,
+    pack_overlay: &PackOverlay,
+) -> Vec<SpanCharCandidate> {
+    if !orig_is_cjk
+        || draft_raw.is_empty()
+        || draft_raw.len() > 4
+        || !draft_raw.bytes().all(|b| b.is_ascii_lowercase())
+        || top1.spans.get(span_index).is_none()
+    {
+        return Vec::new();
+    }
+    if draft_raw.len() == 1 && scheme == InputScheme::MohuZrm {
+        return Vec::new();
+    }
+
+    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
+    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(64));
+    let mut entries_buf = Vec::with_capacity(64);
+    let allow_single1 = draft_raw.len() == 1;
+    dict.active_entries_into(draft_raw, allow_single1, &mut entries_buf);
+
+    let has_overrides = store.has_candidate_overrides();
+    let allow_rare = draft_raw.len() >= 3;
+    let mut seen: HashSet<char> = HashSet::new();
+    let mut out: Vec<SpanCharCandidate> = Vec::new();
+    let mut ch_buf = [0u8; 4];
+
+    for entry in entries_buf.iter() {
+        if allow_single1 && entry.kind != SpanKind::Single1 {
+            continue;
+        }
+        if !allow_single1 && !allow_rare && !dict.is_active_amend_entry(entry) {
+            continue;
+        }
+        if scheme == InputScheme::Tiger && draft_raw == "jx" && entry.ch == '您' {
+            continue;
+        }
+        if !seen.insert(entry.ch) {
+            continue;
+        }
+        if has_overrides {
+            let canon_s = crate::filter::convert_char_t2s(entry.ch).encode_utf8(&mut ch_buf);
+            if store.is_candidate_hidden(scheme, draft_raw, canon_s) {
+                continue;
+            }
+        }
+        let delta = local_model.eval_local_delta(
+            &top1.spans, &[(span_index, entry.ch)], config, scheme, dict, lm, store, pack_overlay, &mut prob_cache,
+        );
+        out.push(SpanCharCandidate {
+            ch: entry.ch,
+            score: delta + 0.15 * ((1 + dict.entry_weight(entry)) as f64).ln(),
+            comment: Some(format!("{draft_raw}·改码")),
+        });
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.ch.cmp(&b.ch)));
+    out
+}
+
+/// Exact-key adjacent-pair resegmentation candidate (e.g. `2+3 <-> 3+2`, `3+1 <-> 2+2`, zero key changes).
+#[derive(Debug, Clone)]
+pub(crate) struct ResegmentCandidate {
+    pub left_span_idx: usize,
+    pub right_span_idx: usize,
+    pub left_raw_range: Range<usize>,
+    pub right_raw_range: Range<usize>,
+    #[allow(dead_code)]
+    pub new_left_len: usize,
+    pub left_char: char,
+    pub right_char: char,
+    pub score: f64,
+}
+
+/// Score the best exact-key character pair for splitting `combined_code` of `(left_span_idx, right_span_idx)`
+/// at `new_left_len` (enforcing `2..=4` on both sides, active dict entries, and Hide rules).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_resegment_split(
+    top1: &CandidateView,
+    left_span_idx: usize,
+    right_span_idx: usize,
+    combined_start: usize,
+    combined_code: &str,
+    new_left_len: usize,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    model_history: &str,
+    pack_overlay: &PackOverlay,
+) -> Option<ResegmentCandidate> {
+    let total_len = combined_code.len();
+    let new_right_len = total_len.checked_sub(new_left_len)?;
+    if !(2..=4).contains(&new_left_len) || !(2..=4).contains(&new_right_len) {
+        return None;
+    }
+    let left_code = &combined_code[..new_left_len];
+    let right_code = &combined_code[new_left_len..];
+
+    let mut l_raw = Vec::with_capacity(32);
+    let mut r_raw = Vec::with_capacity(32);
+    dict.active_entries_into(left_code, false, &mut l_raw);
+    dict.active_entries_into(right_code, false, &mut r_raw);
+
+    let filter_side = |entries: &[crate::dict::DictEntry], code: &str| -> Vec<(char, u64)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(8);
+        for e in entries {
+            if !dict.is_active_amend_entry(e)
+                || (scheme == InputScheme::Tiger && code == "jx" && e.ch == '您')
+                || (scheme == InputScheme::MohuZrm && e.cruise_only_prefix)
+                || !seen.insert(e.ch)
+            {
+                continue;
+            }
+            out.push((e.ch, dict.entry_weight(e)));
+            if out.len() >= 8 {
+                break;
+            }
+        }
+        out
+    };
+    let left_opts = filter_side(&l_raw, left_code);
+    let right_opts = filter_side(&r_raw, right_code);
+    if left_opts.is_empty() || right_opts.is_empty() {
+        return None;
+    }
+
+    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
+    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(128));
+    let has_overrides = store.has_candidate_overrides();
+    let mut best: Option<(char, char, f64)> = None;
+    let mut buf1 = [0u8; 4];
+    let mut buf2 = [0u8; 4];
+
+    for &(lc, lw) in &left_opts {
+        let lc_canon = crate::filter::convert_char_t2s(lc);
+        if has_overrides && store.is_candidate_hidden(scheme, left_code, lc_canon.encode_utf8(&mut buf1)) {
+            continue;
+        }
+        for &(rc, rw) in &right_opts {
+            let rc_canon = crate::filter::convert_char_t2s(rc);
+            if has_overrides {
+                if store.is_candidate_hidden(scheme, right_code, rc_canon.encode_utf8(&mut buf2)) {
+                    continue;
+                }
+                let mut pair_str = String::with_capacity(8);
+                pair_str.push(lc_canon);
+                pair_str.push(rc_canon);
+                if store.is_candidate_hidden(scheme, combined_code, &pair_str)
+                    || (scheme == InputScheme::MohuZrm && store.is_candidate_hidden(scheme, "*", &pair_str))
+                {
+                    continue;
+                }
+            }
+            let delta = local_model.eval_local_delta(
+                &top1.spans,
+                &[(left_span_idx, lc), (right_span_idx, rc)],
+                config, scheme, dict, lm, store, pack_overlay, &mut prob_cache,
+            );
+            let sc = delta + 0.15 * ((1 + lw) as f64).ln() + 0.15 * ((1 + rw) as f64).ln();
+            if best.is_none_or(|(_, _, bs)| sc > bs) {
+                best = Some((lc, rc, sc));
+            }
+        }
+    }
+
+    best.map(|(left_char, right_char, score)| {
+        let mid = combined_start + new_left_len;
+        ResegmentCandidate {
+            left_span_idx,
+            right_span_idx,
+            left_raw_range: combined_start..mid,
+            right_raw_range: mid..(combined_start + total_len),
+            new_left_len,
+            left_char,
+            right_char,
+            score,
+        }
+    })
+}
+
+/// Build top 1-2 plausible exact-key resegmentation candidates (`2+3 <-> 3+2`, `3+1 <-> 2+2`, etc.)
+/// adjacent to `span_index` (when clean: `aux == ""` and `!editing_raw`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_resegment_candidates(
+    top1: &CandidateView,
+    span_index: usize,
+    pinned_ranges: &[Range<usize>],
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    model_history: &str,
+    pack_overlay: &PackOverlay,
+) -> Vec<ResegmentCandidate> {
+    let Some(cur_sp) = top1.spans.get(span_index) else { return Vec::new() };
+    if !is_resegmentable_cjk_span(cur_sp) {
+        return Vec::new();
+    }
+    let intervals = compute_span_key_intervals(&top1.spans);
+    let mut pairs = Vec::with_capacity(2);
+    if span_index > 0 {
+        pairs.push((span_index - 1, span_index));
+    }
+    if span_index + 1 < top1.spans.len() {
+        pairs.push((span_index, span_index + 1));
+    }
+
+    let mut out: Vec<ResegmentCandidate> = Vec::new();
+    for (l_idx, r_idx) in pairs {
+        let (l_sp, r_sp) = (&top1.spans[l_idx], &top1.spans[r_idx]);
+        if !is_resegmentable_cjk_span(l_sp) || !is_resegmentable_cjk_span(r_sp) {
+            continue;
+        }
+        let combined_start = intervals[l_idx].start;
+        let combined_end = intervals[r_idx].end;
+        if is_range_pinned(pinned_ranges, combined_start, combined_end) {
+            continue;
+        }
+        let mut combined = String::with_capacity(l_sp.raw_code.len() + r_sp.raw_code.len());
+        combined.push_str(&l_sp.raw_code);
+        combined.push_str(&r_sp.raw_code);
+        let total = combined.len();
+        if !(4..=7).contains(&total) {
+            continue;
+        }
+        let orig_l = l_sp.raw_code.len();
+        for new_l in 2..=4usize {
+            if new_l == orig_l || new_l >= total {
+                continue;
+            }
+            let new_r = total - new_l;
+            if !(2..=4).contains(&new_r) {
+                continue;
+            }
+            if let Some(cand) = score_resegment_split(
+                top1, l_idx, r_idx, combined_start, &combined, new_l,
+                config, scheme, dict, lm, store, model_history, pack_overlay,
+            ) {
+                out.push(cand);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.left_span_idx.cmp(&b.left_span_idx)));
+    let mut deduped: Vec<ResegmentCandidate> = Vec::with_capacity(2);
+    for c in out {
+        if !deduped.iter().any(|x| {
+            x.left_span_idx == c.left_span_idx
+                && x.right_span_idx == c.right_span_idx
+                && x.left_char == c.left_char
+                && x.right_char == c.right_char
+        }) {
+            deduped.push(c);
+            if deduped.len() >= 2 {
+                break;
+            }
+        }
+    }
+    deduped
 }
 
 #[cfg(test)]
@@ -1213,5 +1395,188 @@ mod tests {
         let fp_b = amend_constraints_fingerprint(&[c2, c1]);
         assert_ne!(fp_a, 0);
         assert_eq!(fp_a, fp_b);
+    }
+
+    fn mk_span(raw: &str, surf: &str, kind: SpanKind) -> SpanDebug {
+        SpanDebug {
+            raw_code: raw.into(),
+            surface: surf.into(),
+            kind,
+            dict_rank: 1,
+            lm_score: -3.0,
+            tier_delta: 0.0,
+            rank_penalty: 0.0,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            annotation: None,
+            total_span_score: -1.4,
+        }
+    }
+
+    #[test]
+    fn test_plan_a_bos_compensation_noise_floor_and_word_chunks_qidanwuyu() {
+        let dict = TigerDict::from_yaml(concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n  - stem\n...\n",
+            "比\t500000\tvv\n如\t500000\tbd\n说\t500000\tsh\n",
+            "我\t2300000\tt\ttu\n用\t600000\tty\n二\t600000\tme\n码\t400000\tmn\n",
+            "打\t500000\tua\n奇\t200000\tmz\n蛋\t200000\ttc\n物\t500000\tqn\n语\t500000\tsw\n",
+        ))
+        .unwrap();
+        let lm = ZhLm::from_tsv(concat!(
+            "U\t比\t-6.2\nU\t如\t-4.5\nU\t说\t-4.0\nU\t我\t-3.2\nU\t用\t-4.0\n",
+            "U\t二\t-4.2\nU\t码\t-4.5\nU\t打\t-4.1\nU\t奇\t-8.8\nU\t蛋\t-8.9\nU\t物\t-4.2\nU\t语\t-4.3\n",
+            "B\t比如\t-1.0\nW\t比如\t2.4\nB\t如说\t-1.1\nW\t比如说\t2.8\nB\t说我\t-2.2\n",
+            "B\t我用\t-1.2\nW\t我用\t2.0\nB\t用二\t-3.0\nB\t二码\t-1.3\nW\t二码\t2.2\n",
+            "B\t码打\t-3.2\nB\t物语\t-1.1\nW\t物语\t2.4\n",
+        ));
+        let overlay = PackOverlay::default();
+        let spans = vec![
+            mk_span("vv", "比", SpanKind::Primary2),
+            mk_span("bd", "如", SpanKind::Primary2),
+            mk_span("sh", "说", SpanKind::Primary2),
+            mk_span("tu", "我", SpanKind::Stem2),
+            mk_span("ty", "用", SpanKind::Primary2),
+            mk_span("me", "二", SpanKind::Primary2),
+            mk_span("mn", "码", SpanKind::Primary2),
+            mk_span("ua", "打", SpanKind::Primary2),
+            mk_span("mz", "奇", SpanKind::Primary2),
+            mk_span("tc", "蛋", SpanKind::Primary2),
+            mk_span("qn", "物", SpanKind::Primary2),
+            mk_span("sw", "语", SpanKind::Primary2),
+        ];
+        // Tiny tail noise (0.01 < MIN_DISAGREEMENT 0.08) on span 3 ('我') must be clamped to 0.0!
+        let mut alt_spans = spans.clone();
+        alt_spans[3].surface = "俄".into();
+        let cands = vec![
+            CandidateView {
+                text: "比如说我用二码打奇蛋物语".into(),
+                score: -20.0,
+                confidence: 0.99,
+                comment: None,
+                spans: spans.clone(),
+                consumed_keys: 24,
+                diff_ranges: Vec::new(),
+                amend_span_index: None,
+                is_regime_fallback: false,
+                genuine_score: None,
+            },
+            CandidateView {
+                text: "比如说俄用二码打奇蛋物语".into(),
+                score: -24.6, // exp(-4.6) ~= 0.01 < 0.08 noise floor!
+                confidence: 0.01,
+                comment: None,
+                spans: alt_spans,
+                consumed_keys: 24,
+                diff_ranges: Vec::new(),
+                amend_span_index: None,
+                is_regime_fallback: false,
+                genuine_score: None,
+            },
+        ];
+        let plan_a = compute_plan_a_suspects(&cands, 24, &[], InputScheme::Tiger, "", &dict, &lm, &overlay);
+        assert_eq!(plan_a.info_for_span(3).unwrap().disagreement, 0.0, "noise < 0.08 must clamp to 0.0");
+        assert!(!plan_a.info_for_span(0).unwrap().is_hot, "BOS '比' in '比如说' must NOT be flagged hot");
+        assert!(!plan_a.info_for_span(3).unwrap().is_hot, "Stem2 '我' in '我用' must NOT be flagged hot");
+        assert!(plan_a.info_for_span(8).unwrap().is_hot && plan_a.info_for_span(9).unwrap().is_hot, "OOV '奇蛋' must be hot");
+        assert_eq!(plan_a.top_suspect, Some(8), "Tab must land on left edge of '奇蛋' cluster (span 8 '奇')");
+
+        // Deterministic word chunks: 比如说(0) | 我用(3) | 二码(5) | 打(7) | 奇(8) | 蛋(9) | 物语(10).
+        let chunks = compute_word_chunks(&spans, &dict, &lm, &overlay);
+        assert_eq!(chunks, vec![0, 3, 5, 7, 8, 9, 10]);
+
+        // Healthy sentence with zero genuine suspects -> top_suspect == None.
+        let healthy_spans = spans[..5].to_vec(); // `比如说我用`
+        let healthy_cands = vec![CandidateView {
+            text: "比如说我用".into(),
+            score: -10.0,
+            confidence: 1.0,
+            comment: None,
+            spans: healthy_spans,
+            consumed_keys: 10,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+        }];
+        let healthy_plan = compute_plan_a_suspects(&healthy_cands, 10, &[], InputScheme::Tiger, "", &dict, &lm, &overlay);
+        assert_eq!(healthy_plan.top_suspect, None);
+    }
+
+    #[test]
+    fn test_build_resegment_candidates_exact_3_1_to_2_2_and_zero_fuzzy() {
+        let dict = TigerDict::from_yaml(concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "甲\t600000\tabc\n乙\t600000\td\n丙\t500000\tab\n丁\t500000\tcd\n",
+        ))
+        .unwrap();
+        let lm = ZhLm::from_tsv("U\t甲\t-3.5\nU\t乙\t-3.5\nU\t丙\t-4.0\nU\t丁\t-4.0\nB\t丙丁\t-1.0\nW\t丙丁\t2.2\n");
+        let store = UserStore::open_in_memory().unwrap();
+        let overlay = PackOverlay::default();
+        let top1 = CandidateView {
+            text: "甲乙".into(),
+            score: -8.0,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![mk_span("abc", "甲", SpanKind::Primary3), mk_span("d", "乙", SpanKind::Single1)],
+            consumed_keys: 4,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+        };
+        let resegs = build_resegment_candidates(
+            &top1, 0, &[], &DecodeConfig::default(), InputScheme::Tiger, &dict, &lm, &store, "", &overlay,
+        );
+        assert_eq!(resegs.len(), 1);
+        assert_eq!((resegs[0].left_char, resegs[0].right_char, resegs[0].left_raw_range.clone(), resegs[0].right_raw_range.clone()),
+            ('丙', '丁', 0..2, 2..4));
+    }
+
+    #[test]
+    fn test_p2_5_mohu_zrm_3_1_incomplete_tail_resegment_to_2_2() {
+        let dict = TigerDict::from_yaml_for_scheme(
+            concat!(
+                "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+                "甲\t600000\tabca\n",
+                "丙\t500000\tabxx\n",
+                "丁\t400000\tcdyy\n",
+                "戊\t500000\tcdzz\n",
+            ),
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        let lm = ZhLm::from_tsv(
+            "U\t甲\t-3.5\nU\t丙\t-4.0\nU\t丁\t-4.2\nU\t戊\t-4.0\nB\t丙丁\t-0.6\nW\t丙丁\t2.6\nB\t丙戊\t-5.0\n",
+        );
+        let store = UserStore::open_in_memory().unwrap();
+        let overlay = PackOverlay::default();
+        let top1 = CandidateView {
+            text: "甲d".into(),
+            score: -10.0,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![
+                mk_span("abc", "甲", SpanKind::Primary3),
+                mk_span("d", "d", SpanKind::IncompleteTail),
+            ],
+            consumed_keys: 4,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+        };
+        assert!(is_resegmentable_cjk_span(&top1.spans[1]));
+        for focus_idx in [0usize, 1usize] {
+            let resegs = build_resegment_candidates(
+                &top1, focus_idx, &[], &DecodeConfig { input_scheme: InputScheme::MohuZrm, ..DecodeConfig::default() },
+                InputScheme::MohuZrm, &dict, &lm, &store, "", &overlay,
+            );
+            assert_eq!(resegs.len(), 1);
+            // Bigram/cohesion `丙丁` must outscore higher-unigram `丙戊`, proving `IncompleteTail` side is scored!
+            assert_eq!(
+                (resegs[0].left_char, resegs[0].right_char, resegs[0].left_raw_range.clone(), resegs[0].right_raw_range.clone()),
+                ('丙', '丁', 0..2, 2..4),
+            );
+        }
     }
 }

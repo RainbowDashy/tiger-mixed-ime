@@ -8,17 +8,15 @@ pub struct DiffCharRange {
     pub char_end: u32,
 }
 
-/// 预编辑分段的视觉焦点/标注状态（对齐 `docs/AMEND.md` 与 `docs/SHELL_DESKTOP.md`）。
+/// 预编辑分段的视觉焦点/标注状态（对齐 2 态 Slot Magnifier：`Normal ↔ SlotFocus`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum PreeditSegFocus {
     #[default]
     None,
-    /// `SlotEmpty` 方案 A 第 1 疑点：浅色虚线框。
-    SoftSuspect,
-    /// `LockedFocus` 实心锁格：实心强调色边框 + 浅强调底色。
-    LockedSolid,
-    /// `CapsuleAux1` / `CapsuleAux2Hold` 补码预览落点：柔和绿/成功态高亮。
-    AmendPreview,
+    /// `SlotFocus` 实心焦格：实心强调色边框 + 浅强调底色，展示 `字·码|`。
+    SlotFocus,
+    /// `SlotFocus` 原地改码草稿态：暖琥珀色边框 + 浅暖底色，展示 `✎ 码|` 或 `✎ |`。
+    EditingRaw,
     /// 已被 `PinnedPatch` 钉死的字位。
     Pinned,
 }
@@ -27,23 +25,27 @@ pub enum PreeditSegFocus {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreeditSegView {
     pub display: String,
+    /// 对应 `#1` 整句解码结果的汉字/表层文本（供 `SlotFocus` 放大镜展示整句中文上下文）。
+    pub surface: String,
     /// 方案 A 稳态区不确定性等级（`> 0` 时绘制极淡点状下划线）。
     pub suspect_level: u8,
     pub focus_kind: PreeditSegFocus,
 }
 
-/// 结构化预编辑栏（含字位疑点/焦点装饰、句尾隔空补码胶囊、状态提示与轻量告警）。
+/// 结构化预编辑栏（含字位疑点/焦点装饰、状态胶囊、状态提示与轻量告警）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PreeditView {
     pub segments: Vec<PreeditSegView>,
-    /// 句尾补码胶囊文本（如 `"+补码 __"`、`"+补码 s_"`、`"+补码 s·b?"`、`"锁格 +s_"`）。
+    /// 为 true 时表示当前处于 `AmendPhase::SlotFocus`，预编辑条切换为整句中文上下文 + 焦格放大镜。
+    pub is_slot_focus: bool,
+    /// 句尾状态胶囊文本（如 `"改字"`、`"改码"`、`"+s"`）。
     pub capsule: Option<String>,
-    /// 极简补码状态提示（如 `"选字钉死 · Space 上屏"`、`"已钉死 1 处"`）。
+    /// 极简状态提示（如 `"1-9选字 · ⌫改码 · Space上屏"`、`"敲字母补码 · 再⌫删字 · Esc还原"`、`"→ 改「X」"`）。
     pub status_hint: Option<String>,
-    /// 补码轻量告警（如 `"无可补码字位"`、`"无匹配"`、`"已满 4 码"`）。
+    /// 轻量告警（如 `"无可补码字位"`、`"+x 无匹配"`、`"已满 4 码"`）。
     pub warning: Option<String>,
-    /// 补码活跃 / 有告警 / 有已钉死补丁时置 true：即使常规态为宿主内嵌编码（`preedit_host_owned`），
-    /// 候选窗仍强制展示结构化预编辑条，使虚线框、锁格与胶囊跨三端一致可见。
+    /// 补码活跃 / 有告警 / 有已钉死补丁 / 有热接力提示时置 true：即使常规态为宿主内嵌编码
+    /// （`preedit_host_owned`），候选窗仍强制展示结构化预编辑条，使焦格与提示跨三端一致可见。
     pub force_show_in_window: bool,
 }
 

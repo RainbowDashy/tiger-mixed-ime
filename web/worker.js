@@ -134,7 +134,7 @@ function cancelScheduledRefine() {
 function scheduleBackgroundRefine(targetRevision, delayMs = 180) {
   cancelScheduledRefine();
   const token = refineSeq;
-  // Debounce 180 ms during normal rapid typing bursts; drop to <= 30 ms for smart-amend aux1/aux2 reranks.
+  // Debounce 180 ms during normal rapid typing bursts.
   pendingRefineTimer = setTimeout(() => {
     pendingRefineTimer = null;
     if (token !== refineSeq || !sandbox) return;
@@ -314,12 +314,9 @@ self.onmessage = async (event) => {
     self.postMessage({ id, ok: true, data });
     if (cleanPath === "/api/key_fast" && data && data.neural_pending) {
       const amendPhase = data.amend_ui && data.amend_ui.phase;
-      const isAmendAuxRefine =
-        amendPhase === "capsule_aux1" ||
-        (amendPhase === "normal" &&
-          typeof data.last_event_note === "string" &&
-          data.last_event_note.includes("aux2"));
-      scheduleBackgroundRefine(data.revision, isAmendAuxRefine ? 25 : 180);
+      if (!amendPhase || amendPhase === "normal") {
+        scheduleBackgroundRefine(data.revision, 180);
+      }
     }
   } catch (err) {
     self.postMessage({ id, ok: false, error: errText(err) });

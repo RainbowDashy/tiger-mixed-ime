@@ -24,14 +24,12 @@ enum class AmendChipAction {
 }
 
 /**
- * 补码芯片 + 胶囊控件的纯状态投影（可在 JVM 上直接单测，无 Android View 依赖）。
+ * 2-态字位放大镜补码芯片与预编辑段的纯状态投影（可在 JVM 上直接单测，无 Android View 依赖）。
  *
- * 严格遵循 `docs/SHELL_ANDROID.md` §2.3：
- * - `NORMAL`（`canAmend == true`）：轻量「补码」芯片；
- * - `SLOT_EMPTY`：`[+__]` + `×`；
- * - `CAPSULE_AUX1`：`[+${aux}_]` + `✓` + `×`；
- * - `CAPSULE_AUX2_HOLD`：`[+${aux1}·${aux2}?]` + `✓` + `×`（警示色）；
- * - `LOCKED_FOCUS`：有局部辅码显 `[+${aux}_]` + `✓` + `×`，否则显 `锁格` + `×`。
+ * - `NORMAL`（`canAmend == true`）：轻量「改字」芯片；
+ * - `SLOT_FOCUS` + `editingRaw == true`：`✎ 码|`（或 `✎ |`）+ 草稿可确认时显 `✓` + `×`；
+ * - `SLOT_FOCUS` + `auxKeys.isNotEmpty()`：`[+${aux}_]` + `✓` + `×`；
+ * - `SLOT_FOCUS`（无辅码、非改码）：`改·字`（或 `改字`）+ `×`。
  */
 data class AmendChipPresentation(
     val visible: Boolean = false,
@@ -43,98 +41,135 @@ data class AmendChipPresentation(
     val contentDescription: String = "",
 )
 
-/** 智能补码预编辑段与胶囊展示纯逻辑（JVM 可单测） */
+/** 2-态句中改字预编辑段、瓦片与芯片展示纯逻辑（JVM 可单测） */
 object AmendUiPresenter {
 
-    fun present(ui: AmendUiState, hasPreedit: Boolean): AmendChipPresentation {
+    /**
+     * 当前 `SlotFocus` 状态是否真正具备可确认目标（用于统一驱动 `BarView` 与 `PreeditStripView` 的 `✓` 显隐）：
+     * - 辅码筛选态（`auxKeys.isNotEmpty()`）始终可确认；
+     * - 原码编辑态（`editingRaw`）仅在草稿非空且满足以下任一条件时可确认：
+     *   1. 核心已产出候选（如虎码 1 码 `Single1` 或 `>=2` 码汉字草稿）；
+     *   2. 非 CJK 非空草稿（核心固定置 `focusSurface == focusRawCode` 且候选为空）；
+     *   3. 草稿长度 `>= 2`。
+     *   魔虎自然码 1 码残缺汉字草稿（0 候选、`focusSurface == ""`）返回 `false`，隐藏 `✓`。
+     */
+    fun canConfirm(ui: AmendUiState, hasCandidates: Boolean): Boolean {
+        if (!ui.isAmending) return false
+        if (ui.auxKeys.isNotEmpty()) return true
+        if (!ui.editingRaw || ui.focusRawCode.isEmpty()) return false
+        return hasCandidates ||
+            (ui.focusSurface.isNotEmpty() && ui.focusSurface == ui.focusRawCode) ||
+            ui.focusRawCode.length >= 2
+    }
+
+    fun present(
+        ui: AmendUiState,
+        hasPreedit: Boolean,
+        hasCandidates: Boolean = false,
+    ): AmendChipPresentation {
         if (!hasPreedit) return AmendChipPresentation(visible = false)
         return when (ui.phase) {
             AmendPhase.NORMAL -> if (ui.canAmend) {
                 AmendChipPresentation(
                     visible = true,
-                    chipText = "补码",
+                    chipText = "改字",
                     chipAction = AmendChipAction.TRIGGER,
                     showConfirm = false,
                     showCancel = false,
                     isWarning = false,
-                    contentDescription = "智能补码",
+                    contentDescription = "句中改字",
                 )
             } else {
                 AmendChipPresentation(visible = false)
             }
-            AmendPhase.SLOT_EMPTY -> AmendChipPresentation(
-                visible = true,
-                chipText = "[+__]",
-                chipAction = AmendChipAction.TRIGGER,
-                showConfirm = false,
-                showCancel = true,
-                isWarning = false,
-                contentDescription = "隔空补码，点按切换下一疑点",
-            )
-            AmendPhase.CAPSULE_AUX1 -> AmendChipPresentation(
-                visible = true,
-                chipText = "[+${ui.auxKeys}_]",
-                chipAction = AmendChipAction.CONFIRM,
-                showConfirm = true,
-                showCancel = true,
-                isWarning = false,
-                contentDescription = "确认 1 码补码并续打",
-            )
-            AmendPhase.CAPSULE_AUX2_HOLD -> {
-                val aux1 = ui.auxKeys.take(1)
-                val aux2 = ui.auxKeys.drop(1)
-                val label = if (aux2.isNotEmpty()) "[+$aux1·$aux2?]" else "[+${ui.auxKeys}?]"
-                AmendChipPresentation(
-                    visible = true,
-                    chipText = label,
-                    chipAction = AmendChipAction.CONFIRM,
-                    showConfirm = true,
-                    showCancel = true,
-                    isWarning = true,
-                    contentDescription = "低置信跨位提示，点按保 1 码确认",
-                )
-            }
-            AmendPhase.LOCKED_FOCUS -> if (ui.auxKeys.isNotEmpty()) {
-                AmendChipPresentation(
+            AmendPhase.SLOT_FOCUS -> when {
+                ui.editingRaw -> {
+                    val hasDraft = ui.focusRawCode.isNotEmpty()
+                    val confirmable = canConfirm(ui, hasCandidates)
+                    AmendChipPresentation(
+                        visible = true,
+                        chipText = if (hasDraft) "✎ ${ui.focusRawCode}|" else "✎ |",
+                        chipAction = when {
+                            confirmable -> AmendChipAction.CONFIRM
+                            hasDraft -> AmendChipAction.NONE
+                            else -> AmendChipAction.TRIGGER
+                        },
+                        showConfirm = confirmable,
+                        showCancel = true,
+                        isWarning = ui.warning != null,
+                        contentDescription = when {
+                            confirmable -> "确认改码草稿"
+                            hasDraft -> "继续输入编码"
+                            else -> "原码编辑中"
+                        },
+                    )
+                }
+                ui.auxKeys.isNotEmpty() -> AmendChipPresentation(
                     visible = true,
                     chipText = "[+${ui.auxKeys}_]",
                     chipAction = AmendChipAction.CONFIRM,
                     showConfirm = true,
                     showCancel = true,
-                    isWarning = false,
-                    contentDescription = "确认当前锁格补码",
+                    isWarning = ui.warning != null,
+                    contentDescription = "确认辅码并钉住当前字",
                 )
-            } else {
-                AmendChipPresentation(
+                else -> AmendChipPresentation(
                     visible = true,
-                    chipText = "锁格",
+                    chipText = if (ui.focusSurface.isNotEmpty()) "改·${ui.focusSurface}" else "改字",
                     chipAction = AmendChipAction.TRIGGER,
                     showConfirm = false,
                     showCancel = true,
-                    isWarning = false,
-                    contentDescription = "已锁定当前字位",
+                    isWarning = ui.warning != null,
+                    contentDescription = "已聚焦当前字位，点按跳转下一词块",
                 )
             }
         }
     }
 
     /**
-     * 预编辑段的触屏展示文本：
+     * 常规预编辑条单个码段的展示文本：
      * - 常规态仅显示码串（`wf`），保持高密度不拥挤；
-     * - 进入疑点/锁格/预览/已钉死态且 `#1` 对应字面可用时，拼成 `字·码`（如 `写·wf`），
-     *   方便手机触屏一眼对应目标字位。
+     * - `SLOT_FOCUS` 显示 `字·码|`；`EDITING_RAW` 显示 `✎ 码|`（空草稿 `✎ |`）；`PINNED` 显示 `字·码`。
      */
-    fun segmentLabel(segment: PreeditSegment): String =
-        if (segment.focusKind != PreeditFocusKind.NONE &&
-            segment.surface.isNotEmpty() &&
-            segment.surface != segment.display
-        ) {
-            "${segment.surface}·${segment.display}"
-        } else {
-            segment.display
-        }
+    fun segmentLabel(segment: PreeditSegment): String = when (segment.focusKind) {
+        PreeditFocusKind.EDITING_RAW ->
+            if (segment.display.isEmpty()) "✎ |" else "✎ ${segment.display}|"
+        PreeditFocusKind.SLOT_FOCUS ->
+            if (segment.surface.isNotEmpty() && segment.surface != segment.display) {
+                "${segment.surface}·${segment.display}|"
+            } else {
+                "${segment.display}|"
+            }
+        PreeditFocusKind.PINNED ->
+            if (segment.surface.isNotEmpty() && segment.surface != segment.display) {
+                "${segment.surface}·${segment.display}"
+            } else {
+                segment.display
+            }
+        PreeditFocusKind.NONE -> segment.display
+    }
 
-    /** 工具栏展开态中心摘要文案（含补码胶囊状态） */
+    /**
+     * 句中改字编辑器大字瓦片条的展示文本：
+     * - 非焦点瓦片优先显示中文 `surface`（回落 `display`）；
+     * - `SLOT_FOCUS` 展开为放大镜药丸 `字·码|`；
+     * - `EDITING_RAW` 展开为暖色改码药丸 `✎ 码|`（空草稿 `✎ |`）。
+     */
+    fun tileLabel(segment: PreeditSegment, ui: AmendUiState): String = when (segment.focusKind) {
+        PreeditFocusKind.EDITING_RAW -> {
+            val raw = segment.display.ifEmpty { ui.focusRawCode }
+            if (raw.isEmpty()) "✎ |" else "✎ $raw|"
+        }
+        PreeditFocusKind.SLOT_FOCUS -> {
+            val surf = segment.surface.ifEmpty { ui.focusSurface }
+            val code = segment.display.ifEmpty { ui.focusRawCode + ui.auxKeys }
+            if (surf.isNotEmpty() && surf != code) "$surf·$code|" else "$code|"
+        }
+        PreeditFocusKind.PINNED, PreeditFocusKind.NONE ->
+            segment.surface.ifEmpty { segment.display }
+    }
+
+    /** 工具栏展开态中心摘要文案（含改字状态） */
     fun expandedSummary(preedit: String, ui: AmendUiState): String {
         if (preedit.isEmpty()) return ""
         val pres = present(ui, hasPreedit = true)
@@ -153,10 +188,10 @@ object AmendUiPresenter {
 /**
  * 交互式段式预编辑条（取代原静态 `preeditText`，严格保持 `KeyboardDimens.barPreeditDp` 恒定高度）：
  *
- * - 常规态：每段编码可直接轻点进入该字 `LockedFocus`；稳态低置信段（`suspectLevel >= 1`）下方绘
+ * - 常规态：每段编码可直接轻点进入该字 `SlotFocus`；稳态低置信段（`suspectLevel >= 1`）下方绘
  *   `1.5dp` 虚线弱下划线；
- * - 补码态：按 [PreeditFocusKind] 渲染 `SoftSuspect` 虚线框、`LockedSolid` 实心锁格、
- *   `AmendPreview` 飞跃落点、`Pinned` 已钉死柔和角标，并在尾部紧凑展示 [AmendUiState.warning]；
+ * - 改字态：按 [PreeditFocusKind] 渲染 `SlotFocus` 实线焦点框、`EditingRaw` 虚线原码编辑框与
+ *   `Pinned` 已钉死柔和底块，并在尾部紧凑展示 [AmendUiState.warning]；
  * - 兼容长编码横向拖动滚动、自动跟随焦点段或末尾段，以及右手单手模式右对齐；
  * - 无结构化分段时（如反查 `` `hu ``、快捷符号 `/rq`、占位会话）平滑退回纯文本预编辑绘制。
  */
@@ -312,9 +347,8 @@ class PreeditStripView(context: Context) : View(context) {
             return
         }
         val focused = laidOut.firstOrNull {
-            it.segment.focusKind == PreeditFocusKind.LOCKED_SOLID ||
-                it.segment.focusKind == PreeditFocusKind.SOFT_SUSPECT ||
-                it.segment.focusKind == PreeditFocusKind.AMEND_PREVIEW
+            it.segment.focusKind == PreeditFocusKind.SLOT_FOCUS ||
+                it.segment.focusKind == PreeditFocusKind.EDITING_RAW
         }
         scrollXOffset = if (focused != null) {
             val center = (focused.left + focused.right) / 2f
@@ -332,8 +366,8 @@ class PreeditStripView(context: Context) : View(context) {
     }
 
     private fun paintForSegment(seg: PreeditSegment): TextPaint = when (seg.focusKind) {
-        PreeditFocusKind.LOCKED_SOLID, PreeditFocusKind.AMEND_PREVIEW -> accentPaint
-        PreeditFocusKind.SOFT_SUSPECT, PreeditFocusKind.PINNED -> pinnedPaint
+        PreeditFocusKind.SLOT_FOCUS, PreeditFocusKind.EDITING_RAW -> accentPaint
+        PreeditFocusKind.PINNED -> pinnedPaint
         PreeditFocusKind.NONE -> normalPaint
     }
 
@@ -370,22 +404,17 @@ class PreeditStripView(context: Context) : View(context) {
             val paint = paintForSegment(seg)
 
             when (seg.focusKind) {
-                PreeditFocusKind.LOCKED_SOLID -> {
+                PreeditFocusKind.SLOT_FOCUS -> {
                     pillRect.set(left, pillTop, right, pillBottom)
                     fillPaint.color = Palette.current.accentSoft
                     canvas.drawRoundRect(pillRect, pillRadius, pillRadius, fillPaint)
                     canvas.drawRoundRect(pillRect, pillRadius, pillRadius, solidStrokePaint)
                 }
-                PreeditFocusKind.SOFT_SUSPECT -> {
+                PreeditFocusKind.EDITING_RAW -> {
                     pillRect.set(left, pillTop, right, pillBottom)
-                    fillPaint.color = AmendUiPresenter.withAlpha(Palette.current.accentSoft, 140)
+                    fillPaint.color = AmendUiPresenter.withAlpha(Palette.current.accentSoft, 190)
                     canvas.drawRoundRect(pillRect, pillRadius, pillRadius, fillPaint)
                     canvas.drawRoundRect(pillRect, pillRadius, pillRadius, dashedStrokePaint)
-                }
-                PreeditFocusKind.AMEND_PREVIEW -> {
-                    pillRect.set(left, pillTop, right, pillBottom)
-                    fillPaint.color = Palette.current.accentSoft
-                    canvas.drawRoundRect(pillRect, pillRadius, pillRadius, fillPaint)
                 }
                 PreeditFocusKind.PINNED -> {
                     pillRect.set(left, pillTop, right, pillBottom)

@@ -321,7 +321,7 @@ enum TouchBindingAction {
 }
 
 enum OutboundEvent {
-    Candidates(CandidateUpdate),
+    Candidates(Box<CandidateUpdate>),
     HideCandidates(u64),
     Status(InputStatus),
     Toast(String),
@@ -595,7 +595,7 @@ impl TigerMobileEngine {
     fn emit_events(&self, events: Vec<OutboundEvent>) {
         for ev in events {
             match ev {
-                OutboundEvent::Candidates(u) => self.listener.on_candidates(u),
+                OutboundEvent::Candidates(u) => self.listener.on_candidates(*u),
                 OutboundEvent::HideCandidates(seq) => self.listener.on_hide_candidates(seq),
                 OutboundEvent::Status(s) => self.listener.on_status(s),
                 OutboundEvent::Toast(t) => self.listener.on_toast(t),
@@ -632,7 +632,7 @@ impl TigerMobileEngine {
             // `last_snapshot` or `all_candidates` here so concurrent keystrokes and taps stay
             // 100% consistent with what is currently displayed on screen.
             st.staged_refined = Some(refined);
-            OutboundEvent::Candidates(update)
+            OutboundEvent::Candidates(Box::new(update))
         };
         self.emit_events(vec![event]);
     }
@@ -719,7 +719,7 @@ impl TigerMobileEngine {
                 self.make_candidate_update_locked(host, st, &snap, all_cands.len(), false);
             st.all_candidates = all_cands;
             st.last_snapshot = Some(snap);
-            OutboundEvent::Candidates(update)
+            OutboundEvent::Candidates(Box::new(update))
         } else {
             st.clear_composition_cache();
             OutboundEvent::HideCandidates(st.next_event_seq())
@@ -948,25 +948,34 @@ impl TigerMobileEngine {
             keymap::VK_BACK => return self.press(PressKey::Backspace, KeySource::Physical),
             keymap::VK_RETURN => return self.press(PressKey::Enter, KeySource::Physical),
             keymap::VK_TAB => {
-                return if shift {
-                    KeyResult::default()
-                } else {
-                    self.press(PressKey::Tab, KeySource::Physical)
-                };
+                return self.press(
+                    if shift {
+                        PressKey::ShiftTab
+                    } else {
+                        PressKey::Tab
+                    },
+                    KeySource::Physical,
+                );
             }
             keymap::VK_LEFT => {
-                return if shift {
-                    KeyResult::default()
-                } else {
-                    self.press(PressKey::Left, KeySource::Physical)
-                };
+                return self.press(
+                    if shift {
+                        PressKey::ShiftLeft
+                    } else {
+                        PressKey::Left
+                    },
+                    KeySource::Physical,
+                );
             }
             keymap::VK_RIGHT => {
-                return if shift {
-                    KeyResult::default()
-                } else {
-                    self.press(PressKey::Right, KeySource::Physical)
-                };
+                return self.press(
+                    if shift {
+                        PressKey::ShiftRight
+                    } else {
+                        PressKey::Right
+                    },
+                    KeySource::Physical,
+                );
             }
             keymap::VK_UP => return self.shift_selection(-1, false),
             keymap::VK_DOWN => return self.shift_selection(1, false),
@@ -1052,6 +1061,12 @@ impl TigerMobileEngine {
                 }
                 self.dispatch_tiger_action(TigerKeyAction::Tab, false)
             }
+            PressKey::ShiftTab => {
+                if !had_preedit {
+                    return KeyResult::default();
+                }
+                self.dispatch_tiger_action(TigerKeyAction::ShiftTab, false)
+            }
             PressKey::Left => {
                 if !had_preedit {
                     return KeyResult::default();
@@ -1063,6 +1078,18 @@ impl TigerMobileEngine {
                     return KeyResult::default();
                 }
                 self.dispatch_tiger_action(TigerKeyAction::Right, false)
+            }
+            PressKey::ShiftLeft => {
+                if !had_preedit {
+                    return KeyResult::default();
+                }
+                self.dispatch_tiger_action(TigerKeyAction::ShiftLeft, false)
+            }
+            PressKey::ShiftRight => {
+                if !had_preedit {
+                    return KeyResult::default();
+                }
+                self.dispatch_tiger_action(TigerKeyAction::ShiftRight, false)
             }
             PressKey::Escape => {
                 if !had_preedit {
@@ -1308,8 +1335,11 @@ impl TigerMobileEngine {
             }
             PressKey::Backspace
             | PressKey::Tab
+            | PressKey::ShiftTab
             | PressKey::Left
             | PressKey::Right
+            | PressKey::ShiftLeft
+            | PressKey::ShiftRight
             | PressKey::Escape
             | PressKey::Keypad { .. } => KeyResult::default(),
         }
@@ -1320,32 +1350,86 @@ impl TigerMobileEngine {
     }
 
     pub fn exit_amend_capsule(&self) -> KeyResult {
-        let (chinese_mode, password_mode, had_preedit, phase, has_aux) = {
-            let st = self.lock_state();
-            let ui = st.last_snapshot.as_ref().and_then(|s| s.amend_ui.as_ref());
-            (
-                st.chinese_mode,
-                st.password_mode,
-                has_preedit_opt(&st.last_snapshot),
-                ui.map_or(tiger_types::AmendPhase::Normal, |u| u.phase),
-                ui.is_some_and(|u| !u.aux_keys.is_empty()),
-            )
+        let host = self.current_host();
+        let (result, events) = {
+            let mut st = self.lock_state();
+            if !st.chinese_mode || st.password_mode || !has_preedit_opt(&st.last_snapshot) {
+                return KeyResult::default();
+            }
+            let Some(ui) = st.last_snapshot.as_ref().and_then(|s| s.amend_ui.as_ref()) else {
+                return KeyResult::default();
+            };
+            if ui.phase != tiger_types::AmendPhase::SlotFocus {
+                return KeyResult::default();
+            }
+
+            let sid = st.session_id;
+            let prev_keys = st
+                .last_snapshot
+                .as_ref()
+                .map_or(0, |s| s.active_key_count);
+            let password_mode = st.password_mode;
+
+            let snap = if ui.editing_raw {
+                if !st.all_candidates.is_empty() {
+                    // CJK SlotDraft with candidates (e.g. Tiger 1-key Single1 or >=2-key CJK
+                    // draft): select #1 so tiger-core splices the draft and returns to Normal.
+                    st.staged_refined = None;
+                    let Some(s) = host.process_key_fast(
+                        sid,
+                        TigerKeyAction::SelectCandidate { index: 1 },
+                        password_mode,
+                    ) else {
+                        return KeyResult::default();
+                    };
+                    s
+                } else {
+                    let is_non_cjk_draft = !ui.focus_raw_code.is_empty()
+                        && !ui.focus_surface.is_empty()
+                        && ui.focus_surface == ui.focus_raw_code;
+                    let is_valid_len_draft = ui.focus_raw_code.len() >= 2;
+                    if is_non_cjk_draft || is_valid_len_draft {
+                        // Valid non-CJK (or >=2-key) draft: Right commits into atoms; if that
+                        // remained in SlotFocus on span+1, follow up with Escape in one atomic
+                        // transition so tapping ✓ always confirms and returns cleanly to Normal.
+                        st.staged_refined = None;
+                        let Some(after_right) =
+                            host.process_key_fast(sid, TigerKeyAction::Right, password_mode)
+                        else {
+                            return KeyResult::default();
+                        };
+                        if is_in_amend_mode(&after_right) {
+                            host.process_key_fast(sid, TigerKeyAction::Escape, password_mode)
+                                .unwrap_or(after_right)
+                        } else {
+                            after_right
+                        }
+                    } else {
+                        // Unconfirmable empty or 0-candidate 1-key CJK draft (e.g. MohuZrm "j"):
+                        // safe no-op that preserves the draft and current span focus.
+                        return KeyResult::default();
+                    }
+                }
+            } else if !ui.aux_keys.is_empty() {
+                st.staged_refined = None;
+                let Some(s) = host.process_key_fast(sid, TigerKeyAction::Right, password_mode)
+                else {
+                    return KeyResult::default();
+                };
+                s
+            } else {
+                st.staged_refined = None;
+                let Some(s) = host.process_key_fast(sid, TigerKeyAction::Escape, password_mode)
+                else {
+                    return KeyResult::default();
+                };
+                s
+            };
+
+            self.apply_snapshot_locked(&host, &mut st, true, prev_keys, false, snap)
         };
-        if !chinese_mode || password_mode || !had_preedit {
-            return KeyResult::default();
-        }
-        match phase {
-            tiger_types::AmendPhase::Normal => KeyResult::default(),
-            tiger_types::AmendPhase::CapsuleAux1 | tiger_types::AmendPhase::CapsuleAux2Hold => {
-                self.dispatch_tiger_action(TigerKeyAction::Right, false)
-            }
-            tiger_types::AmendPhase::LockedFocus if has_aux => {
-                self.dispatch_tiger_action(TigerKeyAction::Right, false)
-            }
-            tiger_types::AmendPhase::SlotEmpty | tiger_types::AmendPhase::LockedFocus => {
-                self.dispatch_tiger_action(TigerKeyAction::Escape, false)
-            }
-        }
+        self.emit_events(events);
+        result
     }
 
     pub fn cancel_amend(&self) -> KeyResult {
@@ -1389,7 +1473,7 @@ impl TigerMobileEngine {
         result
     }
 
-    /// Directly focuses `target_span` in `LockedFocus` via `KeyAction::FocusAmendSpan`.
+    /// Directly focuses `target_span` in `SlotFocus` via `KeyAction::FocusAmendSpan`.
     pub fn focus_amend_span(&self, target_span: usize) -> KeyResult {
         let can_focus = {
             let st = self.lock_state();
@@ -1433,9 +1517,9 @@ impl TigerMobileEngine {
                 st.selected.saturating_sub(1)
             };
             let snap = st.last_snapshot.clone().expect("checked above");
-            OutboundEvent::Candidates(self.make_candidate_update_locked(
+            OutboundEvent::Candidates(Box::new(self.make_candidate_update_locked(
                 &host, &mut st, &snap, len, false,
-            ))
+            )))
         };
         self.emit_events(vec![event]);
         KeyResult {
@@ -1535,8 +1619,24 @@ impl TigerMobileEngine {
         let end = start.saturating_add(limit).min(total);
         let slice = &st.all_candidates[start..end];
         let items: Vec<String> = slice.iter().map(|c| c.text.clone()).collect();
+        let in_amend = is_in_amend_mode_opt(&st.last_snapshot);
         let comments = if with_comments {
             slice.iter().map(format_candidate_comment).collect()
+        } else if in_amend
+            && slice
+                .iter()
+                .any(|c| c.comment.as_deref().is_some_and(|s| s.contains('↔')))
+        {
+            slice
+                .iter()
+                .map(|c| {
+                    c.comment
+                        .as_deref()
+                        .filter(|s| s.contains('↔'))
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -3048,9 +3148,8 @@ fn is_in_amend_mode_opt(snap: &Option<SessionSnapshot>) -> bool {
 fn map_focus_kind(kind: tiger_types::PreeditFocusKind) -> PreeditFocusKind {
     match kind {
         tiger_types::PreeditFocusKind::None => PreeditFocusKind::None,
-        tiger_types::PreeditFocusKind::SoftSuspect => PreeditFocusKind::SoftSuspect,
-        tiger_types::PreeditFocusKind::LockedSolid => PreeditFocusKind::LockedSolid,
-        tiger_types::PreeditFocusKind::AmendPreview => PreeditFocusKind::AmendPreview,
+        tiger_types::PreeditFocusKind::SlotFocus => PreeditFocusKind::SlotFocus,
+        tiger_types::PreeditFocusKind::EditingRaw => PreeditFocusKind::EditingRaw,
         tiger_types::PreeditFocusKind::Pinned => PreeditFocusKind::Pinned,
     }
 }
@@ -3058,10 +3157,7 @@ fn map_focus_kind(kind: tiger_types::PreeditFocusKind) -> PreeditFocusKind {
 fn map_amend_phase(phase: tiger_types::AmendPhase) -> AmendPhase {
     match phase {
         tiger_types::AmendPhase::Normal => AmendPhase::Normal,
-        tiger_types::AmendPhase::SlotEmpty => AmendPhase::SlotEmpty,
-        tiger_types::AmendPhase::CapsuleAux1 => AmendPhase::CapsuleAux1,
-        tiger_types::AmendPhase::CapsuleAux2Hold => AmendPhase::CapsuleAux2Hold,
-        tiger_types::AmendPhase::LockedFocus => AmendPhase::LockedFocus,
+        tiger_types::AmendPhase::SlotFocus => AmendPhase::SlotFocus,
     }
 }
 
@@ -3088,6 +3184,10 @@ fn map_amend_ui(snap: &SessionSnapshot) -> AmendUiInfo {
             warning: ui.warning.clone(),
             digit_pins_only: ui.digit_pins_only,
             can_amend: ui.can_amend,
+            focus_surface: ui.focus_surface.clone(),
+            focus_raw_code: ui.focus_raw_code.clone(),
+            editing_raw: ui.editing_raw,
+            resume_next_surface: ui.resume_next_surface.clone(),
         }
     } else {
         AmendUiInfo::default()

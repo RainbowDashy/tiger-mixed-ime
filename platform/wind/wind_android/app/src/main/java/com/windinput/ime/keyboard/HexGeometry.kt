@@ -196,9 +196,9 @@ object HexGeometry {
 }
 
 /**
- * 蜂巢布局全局左右滑手势状态机（纯 JVM）：
- * - 左滑锁定 [Direction.LEFT]：触发首次 [Event.Delete]，之后每继续左移 [stepPx] 连续触发一次 [Event.Delete]。
- * - 右滑锁定 [Direction.RIGHT]：单次触发 [Event.Restore]，不重复。
+ * 蜂巢布局全局双向横向光标/字位滑动状态机（纯 JVM）：
+ * - 横向滑过 [activatePx] 且满足 [horizontalRatio] 后激活，发送首个 [Event.CursorLeft] 或 [Event.CursorRight]；
+ * - 激活后每继续左移或右移 [stepPx] 连续发射步进事件，允许滑过头后平滑反向回拉。
  */
 class HexSwipeMachine(
     val activatePx: Float,
@@ -206,8 +206,8 @@ class HexSwipeMachine(
     val horizontalRatio: Float = 1.35f,
 ) {
     sealed interface Event {
-        data object Delete : Event
-        data object Restore : Event
+        data object CursorLeft : Event
+        data object CursorRight : Event
     }
 
     enum class Direction { NONE, LEFT, RIGHT }
@@ -215,7 +215,7 @@ class HexSwipeMachine(
     private var down = false
     private var downX = 0f
     private var downY = 0f
-    private var deleteAnchorX = 0f
+    private var anchorX = 0f
 
     var direction: Direction = Direction.NONE
         private set
@@ -227,51 +227,51 @@ class HexSwipeMachine(
         down = true
         downX = x
         downY = y
-        deleteAnchorX = x
+        anchorX = x
         direction = Direction.NONE
     }
 
     fun onMove(x: Float, y: Float): List<Event> {
         if (!down) return emptyList()
-        return when (direction) {
-            Direction.NONE -> {
-                val dx = x - downX
-                val dy = y - downY
-                val adx = abs(dx)
-                val ady = abs(dy)
-                if (adx >= activatePx && adx > ady * horizontalRatio) {
-                    if (dx < 0f) {
-                        direction = Direction.LEFT
-                        deleteAnchorX = x
-                        listOf(Event.Delete)
-                    } else {
-                        direction = Direction.RIGHT
-                        listOf(Event.Restore)
-                    }
+        if (direction == Direction.NONE) {
+            val dx = x - downX
+            val dy = y - downY
+            val adx = abs(dx)
+            val ady = abs(dy)
+            return if (adx >= activatePx && adx > ady * horizontalRatio) {
+                anchorX = x
+                if (dx < 0f) {
+                    direction = Direction.LEFT
+                    listOf(Event.CursorLeft)
                 } else {
-                    emptyList()
+                    direction = Direction.RIGHT
+                    listOf(Event.CursorRight)
                 }
+            } else {
+                emptyList()
             }
-
-            Direction.LEFT -> {
-                if (stepPx <= 0f || deleteAnchorX - x < stepPx) return emptyList()
-                val events = ArrayList<Event>()
-                while (deleteAnchorX - x >= stepPx) {
-                    events += Event.Delete
-                    deleteAnchorX -= stepPx
-                }
-                events
-            }
-
-            Direction.RIGHT -> emptyList()
         }
+
+        if (stepPx <= 0f) return emptyList()
+        val events = ArrayList<Event>()
+        while (anchorX - x >= stepPx) {
+            direction = Direction.LEFT
+            events += Event.CursorLeft
+            anchorX -= stepPx
+        }
+        while (x - anchorX >= stepPx) {
+            direction = Direction.RIGHT
+            events += Event.CursorRight
+            anchorX += stepPx
+        }
+        return events
     }
 
     fun reset() {
         down = false
         downX = 0f
         downY = 0f
-        deleteAnchorX = 0f
+        anchorX = 0f
         direction = Direction.NONE
     }
 }

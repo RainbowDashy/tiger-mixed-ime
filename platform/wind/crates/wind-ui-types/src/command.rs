@@ -23,7 +23,7 @@ pub enum UiCommand {
         /// 编码区由宿主自绘（`preedit_display = app_inline`）。
         preedit_host_owned: bool,
         /// 结构化预编辑与补码状态；`None` = 普通纯文本预编辑路径。
-        preedit_view: Option<PreeditView>,
+        preedit_view: Option<Box<PreeditView>>,
         /// 异步 Stage-2 神经精排渲染回执令牌。
         refined_ack: Option<RefinedAckToken>,
         /// 是否在「打字中」。

@@ -1318,10 +1318,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_wind_android_checksum_method_windcore_emoji_modules() and 0xFFFF) != 910) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_wind_android_checksum_method_windcore_exit_amend_capsule() and 0xFFFF) != 37443) {
+    if ((lib.uniffi_wind_android_checksum_method_windcore_exit_amend_capsule() and 0xFFFF) != 42001) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_wind_android_checksum_method_windcore_focus_amend_span() and 0xFFFF) != 44802) {
+    if ((lib.uniffi_wind_android_checksum_method_windcore_focus_amend_span() and 0xFFFF) != 55131) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_wind_android_checksum_method_windcore_focus_gained() and 0xFFFF) != 12779) {
@@ -2506,13 +2506,13 @@ public interface WindCoreInterface {
     fun `emojiModules`(): List<EmojiModuleInfo>
     
     /**
-     * Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
-     * for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+     * Mobile confirm/exit action (`✓/→`): pins active aux or commits raw draft via `Right`,
+     * or closes bare `SlotFocus` back to `Normal`.
      */
     fun `exitAmendCapsule`(): KeyResult
     
     /**
-     * Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+     * Mobile direct tap on a preedit segment: jumps `SlotFocus` directly to `span_index`.
      */
     fun `focusAmendSpan`(`spanIndex`: kotlin.UInt): KeyResult
     
@@ -3118,8 +3118,8 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
 
     
     /**
-     * Mobile capsule confirm/exit action (`✓/→`): pins active 1-code capsule and returns to `Normal`
-     * for seamless continuation typing, or closes an empty slot/focus back to `Normal`.
+     * Mobile confirm/exit action (`✓/→`): pins active aux or commits raw draft via `Right`,
+     * or closes bare `SlotFocus` back to `Normal`.
      */override fun `exitAmendCapsule`(): KeyResult {
             return FfiConverterTypeKeyResult.lift(
     callWithHandle {
@@ -3135,7 +3135,7 @@ open class WindCore: Disposable, AutoCloseable, WindCoreInterface
 
     
     /**
-     * Mobile direct tap on a preedit segment: jumps `LockedFocus` directly to `span_index`.
+     * Mobile direct tap on a preedit segment: jumps `SlotFocus` directly to `span_index`.
      */override fun `focusAmendSpan`(`spanIndex`: kotlin.UInt): KeyResult {
             return FfiConverterTypeKeyResult.lift(
     callWithHandle {
@@ -4180,9 +4180,17 @@ data class AmendUiInfo (
     var `digitPinsOnly`: kotlin.Boolean
     , 
     /**
-     * True when the current preedit has at least one editable CJK span for the mobile "补码" chip.
+     * True when the current preedit has at least one editable CJK span for the mobile "改字" chip.
      */
     var `canAmend`: kotlin.Boolean
+    , 
+    var `focusSurface`: kotlin.String
+    , 
+    var `focusRawCode`: kotlin.String
+    , 
+    var `editingRaw`: kotlin.Boolean
+    , 
+    var `resumeNextSurface`: kotlin.String?
     
 ){
     
@@ -4206,6 +4214,10 @@ public object FfiConverterTypeAmendUiInfo: FfiConverterRustBuffer<AmendUiInfo> {
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -4216,7 +4228,11 @@ public object FfiConverterTypeAmendUiInfo: FfiConverterRustBuffer<AmendUiInfo> {
             FfiConverterUInt.allocationSize(value.`pinnedCount`) +
             FfiConverterOptionalString.allocationSize(value.`warning`) +
             FfiConverterBoolean.allocationSize(value.`digitPinsOnly`) +
-            FfiConverterBoolean.allocationSize(value.`canAmend`)
+            FfiConverterBoolean.allocationSize(value.`canAmend`) +
+            FfiConverterString.allocationSize(value.`focusSurface`) +
+            FfiConverterString.allocationSize(value.`focusRawCode`) +
+            FfiConverterBoolean.allocationSize(value.`editingRaw`) +
+            FfiConverterOptionalString.allocationSize(value.`resumeNextSurface`)
     )
 
     override fun write(value: AmendUiInfo, buf: ByteBuffer) {
@@ -4227,6 +4243,10 @@ public object FfiConverterTypeAmendUiInfo: FfiConverterRustBuffer<AmendUiInfo> {
             FfiConverterOptionalString.write(value.`warning`, buf)
             FfiConverterBoolean.write(value.`digitPinsOnly`, buf)
             FfiConverterBoolean.write(value.`canAmend`, buf)
+            FfiConverterString.write(value.`focusSurface`, buf)
+            FfiConverterString.write(value.`focusRawCode`, buf)
+            FfiConverterBoolean.write(value.`editingRaw`, buf)
+            FfiConverterOptionalString.write(value.`resumeNextSurface`, buf)
     }
 }
 
@@ -6139,16 +6159,13 @@ public object FfiConverterTypeUserWordPageInfo: FfiConverterRustBuffer<UserWordP
 
 
 /**
- * Orthogonal Smart Amend state-machine phase (mirrors `tiger_types::AmendPhase`).
+ * Orthogonal 2-state Slot Magnifier state-machine phase (mirrors `tiger_types::AmendPhase`).
  */
 
 enum class AmendPhase {
     
     NORMAL,
-    SLOT_EMPTY,
-    CAPSULE_AUX1,
-    CAPSULE_AUX2_HOLD,
-    LOCKED_FOCUS;
+    SLOT_FOCUS;
 
     
 
@@ -6632,9 +6649,8 @@ public object FfiConverterTypeKeySource: FfiConverterRustBuffer<KeySource> {
 enum class PreeditFocusKind {
     
     NONE,
-    SOFT_SUSPECT,
-    LOCKED_SOLID,
-    AMEND_PREVIEW,
+    SLOT_FOCUS,
+    EDITING_RAW,
     PINNED;
 
     
@@ -6692,10 +6708,19 @@ sealed class PressKey {
     object Tab : PressKey()
     
     
+    object ShiftTab : PressKey()
+    
+    
     object Left : PressKey()
     
     
     object Right : PressKey()
+    
+    
+    object ShiftLeft : PressKey()
+    
+    
+    object ShiftRight : PressKey()
     
     
     object Escape : PressKey()
@@ -6734,10 +6759,13 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
             3 -> PressKey.Backspace
             4 -> PressKey.Enter
             5 -> PressKey.Tab
-            6 -> PressKey.Left
-            7 -> PressKey.Right
-            8 -> PressKey.Escape
-            9 -> PressKey.Keypad(
+            6 -> PressKey.ShiftTab
+            7 -> PressKey.Left
+            8 -> PressKey.Right
+            9 -> PressKey.ShiftLeft
+            10 -> PressKey.ShiftRight
+            11 -> PressKey.Escape
+            12 -> PressKey.Keypad(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -6777,6 +6805,12 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
                 4UL
             )
         }
+        is PressKey.ShiftTab -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
         is PressKey.Left -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -6784,6 +6818,18 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
             )
         }
         is PressKey.Right -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.ShiftLeft -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is PressKey.ShiftRight -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
@@ -6828,20 +6874,32 @@ public object FfiConverterTypePressKey : FfiConverterRustBuffer<PressKey>{
                 buf.putInt(5)
                 Unit
             }
-            is PressKey.Left -> {
+            is PressKey.ShiftTab -> {
                 buf.putInt(6)
                 Unit
             }
-            is PressKey.Right -> {
+            is PressKey.Left -> {
                 buf.putInt(7)
                 Unit
             }
-            is PressKey.Escape -> {
+            is PressKey.Right -> {
                 buf.putInt(8)
                 Unit
             }
-            is PressKey.Keypad -> {
+            is PressKey.ShiftLeft -> {
                 buf.putInt(9)
+                Unit
+            }
+            is PressKey.ShiftRight -> {
+                buf.putInt(10)
+                Unit
+            }
+            is PressKey.Escape -> {
+                buf.putInt(11)
+                Unit
+            }
+            is PressKey.Keypad -> {
+                buf.putInt(12)
                 FfiConverterString.write(value.`key`, buf)
                 Unit
             }

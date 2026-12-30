@@ -22,8 +22,10 @@ use wind_bridge::handler::{
 use wind_bridge::push::PushServer;
 #[cfg(any(windows, test))]
 use wind_ipc::codec::encode_custom_en_punct_value;
+#[cfg(any(target_os = "linux", test))]
+use wind_ipc::codec::{NativePanelCandidate, NativePanelData};
 #[cfg(target_os = "linux")]
-use wind_ipc::codec::{NativePanelCandidate, NativePanelData, encode_native_panel};
+use wind_ipc::codec::encode_native_panel;
 use wind_ipc::codec::{
     MenuNode, encode_clear_composition, encode_commit_text, encode_menu_show, encode_state_push,
     encode_sync_config, encode_update_composition,
@@ -258,6 +260,7 @@ pub struct TigerCoordinator {
 }
 
 impl TigerCoordinator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         host: Arc<AsyncEngineHost>,
         push_server: Arc<PushServer>,
@@ -827,6 +830,33 @@ impl TigerCoordinator {
             .is_some_and(|a| a.phase != AmendPhase::Normal)
     }
 
+    fn in_non_cjk_slot_draft(snap: &Option<SessionSnapshot>) -> bool {
+        let Some(snap) = snap.as_ref() else {
+            return false;
+        };
+        let Some(amend) = snap.amend_ui.as_ref() else {
+            return false;
+        };
+        if amend.phase != AmendPhase::SlotFocus || !amend.editing_raw {
+            return false;
+        }
+        // In non-CJK `SlotDraft` (`orig_is_cjk == false`), `session.rs` mirrors `draft_raw`
+        // verbatim into `focus_surface` whenever non-empty (whereas CJK drafts hold either empty
+        // surface or a single CJK char), and non-CJK spans carry a non-CJK segment style or
+        // non-lowercase `raw` code. MohuZrm 1-key CJK drafts (`style == "active_zh"`, lowercase
+        // `raw`, empty `focus_surface`) therefore remain `false` even when `candidates.is_empty()`.
+        if !amend.focus_raw_code.is_empty() && amend.focus_surface == amend.focus_raw_code {
+            return true;
+        }
+        snap.preedit_segments
+            .iter()
+            .find(|seg| seg.focus_kind == PreeditFocusKind::EditingRaw)
+            .is_some_and(|seg| {
+                !matches!(seg.style.as_str(), "active_zh" | "tail_raw")
+                    || !seg.raw.bytes().all(|b| b.is_ascii_lowercase())
+            })
+    }
+
     fn format_preedit(snap: &SessionSnapshot) -> String {
         if !snap.preedit_segments.is_empty() {
             snap.preedit_segments
@@ -851,17 +881,25 @@ impl TigerCoordinator {
 
     fn build_preedit_view(snap: &SessionSnapshot) -> Option<PreeditView> {
         let amend = snap.amend_ui.as_ref();
-        let is_amend_active = amend.is_some_and(|a| a.phase != AmendPhase::Normal);
+        let is_amend_active = amend.is_some_and(|a| a.phase == AmendPhase::SlotFocus);
         let warning = amend
             .and_then(|a| a.warning.clone())
             .filter(|w| !w.is_empty());
         let pinned_count = amend.map_or(0, |a| a.pinned_count);
+        let resume_next_surface = amend
+            .and_then(|a| a.resume_next_surface.as_deref())
+            .filter(|s| !s.is_empty());
         let show_suspect =
             snap.config.enable_smart_amend && snap.config.enable_suspect_underline;
         let has_segment_decor = snap.preedit_segments.iter().any(|seg| {
             (show_suspect && seg.suspect_level > 0) || seg.focus_kind != PreeditFocusKind::None
         });
-        if !is_amend_active && warning.is_none() && pinned_count == 0 && !has_segment_decor {
+        if !is_amend_active
+            && warning.is_none()
+            && pinned_count == 0
+            && resume_next_surface.is_none()
+            && !has_segment_decor
+        {
             return None;
         }
 
@@ -870,12 +908,12 @@ impl TigerCoordinator {
             .iter()
             .map(|seg| PreeditSegView {
                 display: seg.display.clone(),
+                surface: seg.surface.clone(),
                 suspect_level: if show_suspect { seg.suspect_level } else { 0 },
                 focus_kind: match seg.focus_kind {
                     PreeditFocusKind::None => PreeditSegFocus::None,
-                    PreeditFocusKind::SoftSuspect => PreeditSegFocus::SoftSuspect,
-                    PreeditFocusKind::LockedSolid => PreeditSegFocus::LockedSolid,
-                    PreeditFocusKind::AmendPreview => PreeditSegFocus::AmendPreview,
+                    PreeditFocusKind::SlotFocus => PreeditSegFocus::SlotFocus,
+                    PreeditFocusKind::EditingRaw => PreeditSegFocus::EditingRaw,
                     PreeditFocusKind::Pinned => PreeditSegFocus::Pinned,
                 },
             })
@@ -883,43 +921,34 @@ impl TigerCoordinator {
 
         let capsule = amend.and_then(|a| match a.phase {
             AmendPhase::Normal => None,
-            AmendPhase::SlotEmpty => Some("+补码 __".to_string()),
-            AmendPhase::CapsuleAux1 => Some(format!("+补码 {}_", a.aux_keys)),
-            AmendPhase::CapsuleAux2Hold => {
-                let mut chars = a.aux_keys.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c1), Some(c2)) => Some(format!("+补码 {c1}·{c2}?")),
-                    _ => Some(format!("+补码 {}?", a.aux_keys)),
-                }
-            }
-            AmendPhase::LockedFocus => {
-                if a.aux_keys.is_empty() {
-                    Some("锁格".to_string())
-                } else {
-                    Some(format!("锁格 +{}_", a.aux_keys))
-                }
-            }
+            AmendPhase::SlotFocus if a.editing_raw => Some("改码".to_string()),
+            AmendPhase::SlotFocus if !a.aux_keys.is_empty() => Some(format!("+{}", a.aux_keys)),
+            AmendPhase::SlotFocus => Some("改字".to_string()),
         });
 
         let status_hint = amend.and_then(|a| match a.phase {
-            AmendPhase::CapsuleAux2Hold => Some("1 留原补码 · 2 选撞码 · Space 上屏".to_string()),
-            AmendPhase::SlotEmpty | AmendPhase::CapsuleAux1 | AmendPhase::LockedFocus
-                if a.digit_pins_only =>
-            {
-                Some("选字钉死 · Space 上屏".to_string())
+            AmendPhase::SlotFocus if a.editing_raw => {
+                Some("敲字母补码 · 再⌫删字 · Esc还原".to_string())
             }
-            AmendPhase::Normal if a.pinned_count > 0 => {
-                Some(format!("已钉死 {} 处", a.pinned_count))
-            }
-            _ => None,
+            AmendPhase::SlotFocus => Some("1-9选字 · ⌫改码 · Space上屏".to_string()),
+            AmendPhase::Normal => match (resume_next_surface, a.pinned_count) {
+                (Some(next), n) if n > 0 => Some(format!("→ 改「{next}」 · 已钉死 {n} 处")),
+                (Some(next), _) => Some(format!("→ 改「{next}」")),
+                (None, n) if n > 0 => Some(format!("已钉死 {n} 处")),
+                (None, _) => None,
+            },
         });
 
         Some(PreeditView {
             segments,
+            is_slot_focus: is_amend_active,
             capsule,
             status_hint,
             warning: warning.clone(),
-            force_show_in_window: is_amend_active || warning.is_some() || pinned_count > 0,
+            force_show_in_window: is_amend_active
+                || warning.is_some()
+                || pinned_count > 0
+                || resume_next_surface.is_some(),
         })
     }
 
@@ -957,7 +986,7 @@ impl TigerCoordinator {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     #[allow(clippy::too_many_arguments)]
     fn build_native_panel_data(
         preedit: &str,
@@ -974,18 +1003,46 @@ impl TigerCoordinator {
             && !pv.segments.is_empty()
             && in_amend
         {
-            pv.segments
-                .iter()
-                .map(|seg| match seg.focus_kind {
-                    PreeditSegFocus::LockedSolid | PreeditSegFocus::AmendPreview => {
-                        format!("[{}]", seg.display)
-                    }
-                    PreeditSegFocus::SoftSuspect => format!("‹{}›", seg.display),
-                    PreeditSegFocus::Pinned => format!("{}✓", seg.display),
-                    PreeditSegFocus::None => seg.display.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
+            if pv.is_slot_focus {
+                pv.segments
+                    .iter()
+                    .map(|seg| {
+                        let ctx = if seg.surface.is_empty() {
+                            seg.display.as_str()
+                        } else {
+                            seg.surface.as_str()
+                        };
+                        match seg.focus_kind {
+                            PreeditSegFocus::SlotFocus => {
+                                if seg.surface.is_empty() || seg.surface == seg.display {
+                                    format!("[{}|]", seg.display)
+                                } else {
+                                    format!("[{}·{}|]", seg.surface, seg.display)
+                                }
+                            }
+                            PreeditSegFocus::EditingRaw => {
+                                if seg.display.is_empty() {
+                                    "[✎ |]".to_string()
+                                } else {
+                                    format!("[✎ {}|]", seg.display)
+                                }
+                            }
+                            PreeditSegFocus::Pinned => format!("{ctx}✓"),
+                            PreeditSegFocus::None => ctx.to_string(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                pv.segments
+                    .iter()
+                    .map(|seg| match seg.focus_kind {
+                        PreeditSegFocus::Pinned => format!("{}✓", seg.display),
+                        _ => seg.display.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
         } else {
             preedit.to_string()
         };
@@ -1076,7 +1133,7 @@ impl TigerCoordinator {
             preedit,
             preedit_caret,
             preedit_host_owned: !st.uses_window_preedit(),
-            preedit_view,
+            preedit_view: preedit_view.map(Box::new),
             refined_ack,
             composing: true,
             mode_label,
@@ -2021,6 +2078,7 @@ impl MessageHandler for TigerCoordinator {
             .as_ref()
             .map_or(InputMode::Idle, |s| s.mode);
         let in_amend_mode = Self::in_amend_mode(&st.last_snapshot);
+        let in_non_cjk_slot_draft = Self::in_non_cjk_slot_draft(&st.last_snapshot);
 
         // Idle Backspace notifies engine for multi-char undo-commit / negative-feedback retype
         // bookkeeping across all characters of the most recent commit without consuming the key.
@@ -2055,6 +2113,7 @@ impl MessageHandler for TigerCoordinator {
             had_preedit,
             mode,
             in_amend_mode,
+            in_non_cjk_slot_draft,
             st.selected,
         ) {
             MappedKey::PassThrough => {
@@ -2816,15 +2875,17 @@ mod tests {
         )
     }
 
-    fn make_coordinator_with_engine(
-        engine: Arc<Engine>,
-        focus_token: Option<u64>,
-    ) -> (
+    type TestCoordTuple = (
         Arc<TigerCoordinator>,
         mpsc::Receiver<UiCommand>,
         Option<mpsc::Receiver<Vec<u8>>>,
         TempDirGuard,
-    ) {
+    );
+
+    fn make_coordinator_with_engine(
+        engine: Arc<Engine>,
+        focus_token: Option<u64>,
+    ) -> TestCoordTuple {
         let host = Arc::new(AsyncEngineHost::new(engine));
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let push = Arc::new(PushServer::new(PushConfig {
@@ -2894,7 +2955,7 @@ mod tests {
                 ..
             } = cmd
             {
-                latest = Some((candidates, preedit_view, page, total_pages));
+                latest = Some((candidates, preedit_view.map(|b| *b), page, total_pages));
             }
         }
         latest
@@ -3181,9 +3242,13 @@ mod tests {
             (keymap::VK_TAB, 0),
             (keymap::VK_TAB, MOD_SHIFT | MOD_LSHIFT),
             (keymap::VK_LEFT, 0),
+            (keymap::VK_LEFT, MOD_SHIFT | MOD_LSHIFT),
             (keymap::VK_RIGHT, 0),
+            (keymap::VK_RIGHT, MOD_SHIFT | MOD_LSHIFT),
             (keymap::VK_UP, 0),
             (keymap::VK_DOWN, 0),
+            (keymap::VK_HOME, 0),
+            (keymap::VK_END, 0),
             (keymap::VK_SPACE, 0),
             (keymap::VK_RETURN, 0),
             (keymap::VK_ESCAPE, 0),
@@ -3566,20 +3631,28 @@ mod tests {
     }
 
     #[test]
-    fn smart_amend_desktop_preedit_view_diff_ranges_pin_and_space_commit() {
+    fn smart_amend_slot_magnifier_preedit_view_chunks_editing_raw_relay_and_linux_panel() {
         let yaml = concat!(
             "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
             "开\t500000\tka\n开\t500000\tkafq\n",
+            "卡\t200000\tka\n卡\t200000\tkabg\n",
             "发\t450000\tfa\n发\t450000\tfabg\n",
             "设\t400000\tfa\n设\t400000\tfas\n设\t400000\tfasw\n",
             "社\t350000\tfa\n社\t350000\tfas\n社\t350000\tfasq\n",
             "𠀀\t320000\tfa\n𠀀\t320000\tfam\n",
             "法\t300000\tfa\n法\t300000\tfab\n",
             "罚\t250000\tfa\n罚\t250000\tfac\n",
+            "账\t420000\tzh\n账\t420000\tzhbg\n",
+            "号\t410000\tho\n号\t410000\thofq\n",
+            "好\t380000\tho\n好\t380000\thosw\n",
+            "猫\t390000\tmz\n猫\t390000\tmzfq\n",
+            "发\t220000\tfz\n",
         );
         let lm = concat!(
-            "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.3\nU\t社\t-4.5\nU\t𠀀\t-4.6\nU\t法\t-4.7\nU\t罚\t-4.8\n",
+            "U\t开\t-4.0\nU\t卡\t-5.2\nU\t发\t-4.1\nU\t设\t-4.3\nU\t社\t-4.5\nU\t𠀀\t-4.6\nU\t法\t-4.7\nU\t罚\t-4.8\n",
+            "U\t账\t-4.2\nU\t号\t-4.2\nU\t好\t-4.4\nU\t猫\t-4.5\n",
             "B\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-1.8\nB\t开𠀀\t-1.9\n",
+            "B\t发账\t-2.4\nB\t设账\t-2.4\nB\t账号\t-1.0\nW\t账号\t2.5\n",
         );
         let engine = Arc::new(Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap());
         let (coord, rx, push_rx, _dir) = make_synthetic_coordinator(engine);
@@ -3588,7 +3661,7 @@ mod tests {
         cfg.enable_user_learning = false;
         coord.host.update_default_config(cfg).unwrap();
 
-        // Layer-0 diff_ranges (including 4-byte CJK Ext B scalar `𠀀`).
+        // 1. Layer-0 diff_ranges (including 4-byte CJK Ext B scalar `𠀀`).
         type_keys(&coord, "kafa");
         let (cands, _, _, _) = drain_latest_update(&rx).unwrap();
         assert_eq!(cands[0].text, "开发");
@@ -3598,18 +3671,43 @@ mod tests {
             assert_eq!(item.diff_ranges, vec![DiffCharRange { char_start: 1, char_end: 2 }]);
         }
 
-        // Tab -> SlotEmpty (`+补码 __`, SoftSuspect), `s` -> CapsuleAux1 (`+补码 s_`, AmendPreview).
+        // 2. Tab -> SlotFocus with Chinese sentence context + `[字·码|]` + aux `+s` + Space commit.
         let _ = coord.handle_key_event(&key_down(keymap::VK_TAB));
-        let (_, pv_slot, _, _) = drain_latest_update(&rx).unwrap();
+        let (slot_cands, pv_slot, _, _) = drain_latest_update(&rx).unwrap();
         let pv_slot = pv_slot.unwrap();
-        assert!(pv_slot.force_show_in_window && pv_slot.capsule.as_deref() == Some("+补码 __"));
-        assert!(pv_slot.segments.iter().any(|s| s.focus_kind == PreeditSegFocus::SoftSuspect));
+        assert!(pv_slot.is_slot_focus);
+        assert!(pv_slot.force_show_in_window);
+        assert_eq!(pv_slot.capsule.as_deref(), Some("改字"));
+        assert_eq!(pv_slot.status_hint.as_deref(), Some("1-9选字 · ⌫改码 · Space上屏"));
+        assert_eq!(pv_slot.segments[0].surface, "开");
+        assert_eq!(pv_slot.segments[1].surface, "发");
+        assert_eq!(pv_slot.segments[1].focus_kind, PreeditSegFocus::SlotFocus);
+
+        // Verify Linux Fcitx5 native panel renders Chinese sentence context in SlotFocus.
+        let linux_slot = TigerCoordinator::build_native_panel_data(
+            "ka fa",
+            Some(&pv_slot),
+            "",
+            &slot_cands,
+            0,
+            1,
+            2,
+            false,
+        );
+        assert!(linux_slot.in_amend);
+        assert_eq!(linux_slot.preedit, "开 [发·fa|]");
+        assert_eq!(linux_slot.aux_up, "[改字]");
+        assert!(linux_slot.aux_down.contains("1-9选字 · ⌫改码 · Space上屏"));
 
         let _ = coord.handle_key_event(&key_down(vk(b's')));
         let (_, pv_aux1, _, _) = drain_latest_update(&rx).unwrap();
-        assert_eq!(pv_aux1.unwrap().capsule.as_deref(), Some("+补码 s_"));
+        let pv_aux1 = pv_aux1.unwrap();
+        assert!(pv_aux1.is_slot_focus);
+        assert_eq!(pv_aux1.capsule.as_deref(), Some("+s"));
+        assert_eq!(pv_aux1.segments[1].display, "fas");
+        assert_eq!(pv_aux1.segments[1].surface, "设");
 
-        // Space in Amend commits whole sentence even with Down highlight moved (`selected == 1`).
+        // Space in SlotFocus commits whole sentence even with Down highlight moved (`selected == 1`).
         let _ = coord.handle_key_event(&key_down(keymap::VK_DOWN));
         assert_eq!(coord.lock_state().selected, 1);
         assert!(matches!(
@@ -3617,34 +3715,303 @@ mod tests {
             BridgeKeyAction::InsertText { ref text, .. } if text == "开设"
         ));
 
-        // Left -> LockedFocus, paging (`=`/`Shift+Tab`), digit & mouse pin (no CMD_COMMIT_TEXT).
+        // 3. Normal Shift+Tab still pages backward (`PagePrev`) when on page 2.
         while rx.try_recv().is_ok() {}
         type_keys(&coord, "kafa");
+        let _ = drain_latest_update(&rx);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_EQUAL));
+        let (_, _, p_next, _) = drain_latest_update(&rx).unwrap();
+        assert_eq!(p_next, 2);
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_TAB, MOD_SHIFT | MOD_LSHIFT));
+        let (_, _, p_back, _) = drain_latest_update(&rx).unwrap();
+        assert_eq!(p_back, 1);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+
+        // 4. Multi-chunk sentence `kafazhho` ("开发账号"): clear committed_history so Cache-LM from
+        //    step 2 ("开设") does not bias `开发` -> `开设`, then verify Shift+Left enters rightmost
+        //    chunk (`账`), Shift+Tab / Shift+Left jumps backward by chunk (`开`), Shift+Right jumps
+        //    forward (`账`), paging (`=`/`-`) works inside SlotFocus, Backspace enters EditingRaw.
+        let sid = coord.lock_state().active_session_id;
+        let _ = coord.host.reset_session(sid, true);
         while rx.try_recv().is_ok() {}
+        type_keys(&coord, "kafazhho");
+        let (full_cands, _, _, _) = drain_latest_update(&rx).unwrap();
+        assert_eq!(full_cands[0].text, "开发账号");
+
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_LEFT, MOD_SHIFT | MOD_LSHIFT));
+        let (_, pv_chunk_r, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_chunk_r = pv_chunk_r.unwrap();
+        assert!(pv_chunk_r.is_slot_focus);
+        assert_eq!(pv_chunk_r.segments[2].focus_kind, PreeditSegFocus::SlotFocus);
+        assert_eq!(pv_chunk_r.segments[2].surface, "账");
+
+        // Shift+Tab jumps backward to previous word chunk (`开`, span 0).
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_TAB, MOD_SHIFT | MOD_LSHIFT));
+        let (_, pv_chunk_l, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_chunk_l = pv_chunk_l.unwrap();
+        assert_eq!(pv_chunk_l.segments[0].focus_kind, PreeditSegFocus::SlotFocus);
+        assert_eq!(pv_chunk_l.segments[0].surface, "开");
+
+        // Shift+Right jumps forward to next word chunk (`账`, span 2).
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_RIGHT, MOD_SHIFT | MOD_RSHIFT));
+        let (_, pv_chunk_fwd, _, _) = drain_latest_update(&rx).unwrap();
+        assert_eq!(pv_chunk_fwd.unwrap().segments[2].focus_kind, PreeditSegFocus::SlotFocus);
+
+        // Move left to span 1 (`发`), test paging (`=` / `-`) and EditingRaw (`Backspace`).
         let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
-        let (locked_cands, pv_locked, page1, total_pages) = drain_latest_update(&rx).unwrap();
-        assert_eq!(pv_locked.unwrap().capsule.as_deref(), Some("锁格"));
+        let (fa_cands, pv_fa, page1, total_pages) = drain_latest_update(&rx).unwrap();
+        assert_eq!(pv_fa.unwrap().segments[1].focus_kind, PreeditSegFocus::SlotFocus);
         assert_eq!(page1, 1);
         assert!(total_pages >= 2);
         let _ = coord.handle_key_event(&key_down(keymap::VK_EQUAL));
         assert_eq!(drain_latest_update(&rx).unwrap().2, 2);
-        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_TAB, MOD_SHIFT | MOD_LSHIFT));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
         assert_eq!(drain_latest_update(&rx).unwrap().2, 1);
 
-        let expected_click_char = locked_cands[2].text.clone();
+        // Backspace enters EditingRaw (`fa` -> `f`), updates capsule/hint/Linux panel; Esc restores.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK));
+        let (edit_cands, pv_edit, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_edit = pv_edit.unwrap();
+        assert!(pv_edit.is_slot_focus);
+        assert_eq!(pv_edit.capsule.as_deref(), Some("改码"));
+        assert_eq!(pv_edit.status_hint.as_deref(), Some("敲字母补码 · 再⌫删字 · Esc还原"));
+        assert_eq!(pv_edit.segments[1].focus_kind, PreeditSegFocus::EditingRaw);
+        assert_eq!(pv_edit.segments[1].display, "f");
+
+        let linux_edit = TigerCoordinator::build_native_panel_data(
+            "ka f zh ho",
+            Some(&pv_edit),
+            "",
+            &edit_cands,
+            0,
+            1,
+            1,
+            false,
+        );
+        assert_eq!(linux_edit.preedit, "开 [✎ f|] 账 号");
+        assert_eq!(linux_edit.aux_up, "[改码]");
+        assert_eq!(linux_edit.aux_down, "敲字母补码 · 再⌫删字 · Esc还原");
+
+        // Escape cancels EditingRaw back to Normal; re-enter span 1 and click candidate #3 to pin
+        // and verify `resume_next_surface` hot-relay (`→ 改「账」`) + `Shift+Right` relay.
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_LEFT, MOD_SHIFT | MOD_LSHIFT));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let _ = drain_latest_update(&rx);
+
+        // `[` / `]` in SlotFocus stays in composition (boundary nudge path, NOT punctuation commit).
+        let bracket_act = coord.handle_key_event(&key_down(keymap::VK_LBRACKET));
+        assert!(
+            !matches!(bracket_act, BridgeKeyAction::InsertText { .. }),
+            "`[` in SlotFocus must not commit punctuation"
+        );
+        let _ = drain_latest_update(&rx);
+
+        let expected_click_char = fa_cands[2].text.clone();
         while push_rx.try_recv().is_ok() {}
         coord.handle_candidate_select(2);
         let (post_click, pv_pinned, _, _) = drain_latest_update(&rx).unwrap();
-        let expected_final = format!("开{expected_click_char}");
-        assert_eq!(post_click[0].text, expected_final);
-        assert!(pv_pinned.unwrap().segments.iter().any(|s| s.focus_kind == PreeditSegFocus::Pinned));
+        let pv_pinned = pv_pinned.unwrap();
+        assert!(!pv_pinned.is_slot_focus);
+        assert!(pv_pinned.force_show_in_window);
+        assert_eq!(post_click[0].text, format!("开{expected_click_char}账号"));
+        assert!(pv_pinned.segments.iter().any(|s| s.focus_kind == PreeditSegFocus::Pinned));
+        assert!(
+            pv_pinned
+                .status_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("→ 改「账」") && h.contains("已钉死 1 处")),
+            "expected resume_next_surface + pinned hint, got {:?}",
+            pv_pinned.status_hint
+        );
         assert!(!push_rx
             .try_iter()
             .any(|f| f.len() >= 4 && u16::from_le_bytes([f[2], f[3]]) == wind_ipc::protocol::CMD_COMMIT_TEXT));
+
+        let linux_normal_pinned = TigerCoordinator::build_native_panel_data(
+            "ka fa zh ho",
+            Some(&pv_pinned),
+            "",
+            &post_click,
+            0,
+            1,
+            1,
+            false,
+        );
+        assert!(linux_normal_pinned.in_amend);
+        assert_eq!(linux_normal_pinned.preedit, "ka fa✓ zh ho");
+        assert!(linux_normal_pinned.aux_down.contains("→ 改「账」"));
+
+        // Shift+Right in Normal hot-relays directly into SlotFocus on `账` (span 2),
+        // showing pinned `Pinned` char with ✓ in Linux panel!
+        let _ = coord.handle_key_event(&key_down_with_mods(keymap::VK_RIGHT, MOD_SHIFT | MOD_RSHIFT));
+        let (relay_cands, pv_relay, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_relay = pv_relay.unwrap();
+        assert!(pv_relay.is_slot_focus);
+        assert_eq!(pv_relay.segments[1].focus_kind, PreeditSegFocus::Pinned);
+        assert_eq!(pv_relay.segments[2].focus_kind, PreeditSegFocus::SlotFocus);
+        assert_eq!(pv_relay.segments[2].surface, "账");
+
+        let linux_relay = TigerCoordinator::build_native_panel_data(
+            "ka fa zh ho",
+            Some(&pv_relay),
+            "",
+            &relay_cands,
+            0,
+            1,
+            1,
+            false,
+        );
+        assert_eq!(
+            linux_relay.preedit,
+            format!("开 {expected_click_char}✓ [账·zh|] 号")
+        );
+
+        let expected_final = format!("开{expected_click_char}账号");
         assert!(matches!(
             coord.handle_key_event(&key_down(keymap::VK_SPACE)),
             BridgeKeyAction::InsertText { ref text, .. } if *text == expected_final
         ));
+    }
+
+    #[test]
+    fn non_cjk_slot_draft_allows_hyphen_while_cjk_slot_focus_and_mohu_draft_keep_paging() {
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "写\t500000\twf\n",
+            "开\t500000\tka\n",
+            "发\t450000\tfa\n",
+            "设\t400000\tfa\n",
+            "社\t350000\tfa\n",
+            "法\t300000\tfa\n",
+            "罚\t250000\tfa\n",
+            "伐\t200000\tfa\n",
+        );
+        let lm = concat!(
+            "U\t写\t-4.0\nU\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.3\nU\t社\t-4.5\nU\t法\t-4.7\nU\t罚\t-4.8\nU\t伐\t-4.9\n",
+            "B\t开发\t-1.1\nW\t开发\t2.2\n",
+        );
+        let engine = Arc::new(Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap());
+        let (coord, rx, _push_rx, _dir) = make_synthetic_coordinator(engine);
+        let mut cfg = coord.host.default_config();
+        cfg.page_size = 4;
+        cfg.enable_user_learning = false;
+        coord.host.update_default_config(cfg).unwrap();
+
+        // 1. Verbatim English span `'foo'` in `wf'foo'`: Backspace enters non-CJK SlotDraft,
+        //    `-` (`VK_MINUS`) inserts literal `-` to edit into `foo-bar`, Space commits `写 foo-bar`.
+        type_keys(&coord, "wf");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        type_keys(&coord, "foo");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        let _ = drain_latest_update(&rx);
+
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT)); // focus `'foo'`
+        let _ = drain_latest_update(&rx);
+        assert!(!TigerCoordinator::in_non_cjk_slot_draft(
+            &coord.lock_state().last_snapshot
+        ));
+
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK)); // SlotDraft `fo`
+        let _ = drain_latest_update(&rx);
+        assert!(TigerCoordinator::in_non_cjk_slot_draft(
+            &coord.lock_state().last_snapshot
+        ));
+        let _ = coord.handle_key_event(&key_down(vk(b'o')));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
+        type_keys(&coord, "bar");
+        let (_, pv_foo, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_foo = pv_foo.unwrap();
+        assert_eq!(pv_foo.segments[1].focus_kind, PreeditSegFocus::EditingRaw);
+        assert_eq!(pv_foo.segments[1].display, "foo-bar");
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_SPACE)),
+            BridgeKeyAction::InsertText { ref text, .. } if text == "写 foo-bar"
+        ));
+
+        // 2. Auto-English span `rust` in `wfrust`: Backspace -> SlotDraft (`rus`), type `t-lang`,
+        //    Space commits `写 rust-lang`.
+        let sid = coord.lock_state().active_session_id;
+        let _ = coord.host.reset_session(sid, true);
+        while rx.try_recv().is_ok() {}
+        type_keys(&coord, "wfrust");
+        let _ = drain_latest_update(&rx);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT)); // focus `rust`
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK)); // SlotDraft `rus`
+        let _ = drain_latest_update(&rx);
+        assert!(TigerCoordinator::in_non_cjk_slot_draft(
+            &coord.lock_state().last_snapshot
+        ));
+        let _ = coord.handle_key_event(&key_down(vk(b't')));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
+        type_keys(&coord, "lang");
+        let (_, pv_rust, _, _) = drain_latest_update(&rx).unwrap();
+        let pv_rust = pv_rust.unwrap();
+        assert_eq!(pv_rust.segments[1].focus_kind, PreeditSegFocus::EditingRaw);
+        assert_eq!(pv_rust.segments[1].display, "rust-lang");
+        match coord.handle_key_event(&key_down(keymap::VK_SPACE)) {
+            BridgeKeyAction::InsertText { text, .. } => assert_eq!(text, "写 rust-lang"),
+            other => panic!("expected InsertText(\"写 rust-lang\"), got {other:?}"),
+        }
+
+        // 3. Empty non-CJK SlotDraft (`'a'` -> Backspace -> `""`) still stays non-CJK so `-` is literal.
+        while rx.try_recv().is_ok() {}
+        type_keys(&coord, "wf");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        type_keys(&coord, "a");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_QUOTE));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_BACK));
+        let _ = drain_latest_update(&rx);
+        assert!(TigerCoordinator::in_non_cjk_slot_draft(
+            &coord.lock_state().last_snapshot
+        ));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
+        let _ = coord.handle_key_event(&key_down(vk(b'x')));
+        let (_, pv_flag, _, _) = drain_latest_update(&rx).unwrap();
+        assert_eq!(pv_flag.unwrap().segments[1].display, "-x");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+
+        // 4. Normal CJK SlotFocus (`kafa`) still maps `=` / `-` to `PageNext` / `PagePrev`.
+        while rx.try_recv().is_ok() {}
+        type_keys(&coord, "kafa");
+        let _ = coord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let (_, _, p1, total_pages) = drain_latest_update(&rx).unwrap();
+        assert_eq!(p1, 1);
+        assert!(total_pages >= 2);
+        assert!(!TigerCoordinator::in_non_cjk_slot_draft(
+            &coord.lock_state().last_snapshot
+        ));
+        let _ = coord.handle_key_event(&key_down(keymap::VK_EQUAL));
+        assert_eq!(drain_latest_update(&rx).unwrap().2, 2);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_MINUS));
+        assert_eq!(drain_latest_update(&rx).unwrap().2, 1);
+        let _ = coord.handle_key_event(&key_down(keymap::VK_ESCAPE));
+
+        // 5. MohuZrm 1-key CJK SlotDraft (`candidates.is_empty() == true`) must NOT be treated
+        //    as non-CJK SlotDraft: `in_non_cjk_slot_draft` stays false and `-` must not append.
+        let (mcoord, mrx, _mdir) = make_test_coordinator();
+        mcoord.handle_menu_action_id(menu_id(MenuCmd::SchemaSelect(CUSTOM_SCHEMA_SCHEME_MOHU_ZRM)));
+        type_keys(&mcoord, "kffa");
+        let _ = mcoord.handle_key_event(&key_down(keymap::VK_LEFT));
+        let _ = mcoord.handle_key_event(&key_down(keymap::VK_BACK));
+        let (mcands, mpv, _, _) = drain_latest_update(&mrx).unwrap();
+        assert!(mcands.is_empty());
+        assert_eq!(mpv.unwrap().capsule.as_deref(), Some("改码"));
+        assert!(!TigerCoordinator::in_non_cjk_slot_draft(
+            &mcoord.lock_state().last_snapshot
+        ));
+        let _ = mcoord.handle_key_event(&key_down(keymap::VK_MINUS));
+        let (_, mpv_after, _, _) = drain_latest_update(&mrx).unwrap();
+        assert_eq!(
+            mpv_after
+                .unwrap()
+                .segments
+                .iter()
+                .find(|s| s.focus_kind == PreeditSegFocus::EditingRaw)
+                .map(|s| s.display.as_str()),
+            Some("f")
+        );
     }
 
     #[test]

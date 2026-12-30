@@ -181,8 +181,11 @@ fn parse_decode_script(script: &str) -> Result<Vec<ScriptStep>, String> {
                 let token = token_raw.trim().to_ascii_uppercase();
                 let act = match token.as_str() {
                     "TAB" => Some(KeyAction::Tab),
+                    "S-TAB" | "SHIFTTAB" => Some(KeyAction::ShiftTab),
                     "LEFT" => Some(KeyAction::Left),
                     "RIGHT" => Some(KeyAction::Right),
+                    "S-LEFT" | "SHIFTLEFT" => Some(KeyAction::ShiftLeft),
+                    "S-RIGHT" | "SHIFTRIGHT" => Some(KeyAction::ShiftRight),
                     "BS" | "BACKSPACE" => Some(KeyAction::Backspace),
                     "ESC" | "ESCAPE" => Some(KeyAction::Escape),
                     "SPC" | "SPACE" => Some(KeyAction::Space),
@@ -247,9 +250,14 @@ fn format_preedit_with_markers(snap: &SessionSnapshot) -> String {
     let mut parts: Vec<String> = Vec::new();
     for seg in &snap.preedit_segments {
         let label = match seg.focus_kind {
-            PreeditFocusKind::LockedSolid => format!("【{}】", seg.display),
-            PreeditFocusKind::SoftSuspect => format!("[{}]", seg.display),
-            PreeditFocusKind::AmendPreview => format!("*{}*", seg.display),
+            PreeditFocusKind::SlotFocus => {
+                if seg.surface.is_empty() {
+                    format!("[{}|]", seg.display)
+                } else {
+                    format!("[{}·{}|]", seg.surface, seg.display)
+                }
+            }
+            PreeditFocusKind::EditingRaw => format!("[✎ {}|]", seg.display),
             PreeditFocusKind::Pinned => format!("={}", seg.display),
             PreeditFocusKind::None => {
                 if seg.suspect_level > 0 {
@@ -262,18 +270,10 @@ fn format_preedit_with_markers(snap: &SessionSnapshot) -> String {
         parts.push(label);
     }
     if let Some(ui) = &snap.amend_ui {
-        match ui.phase {
-            AmendPhase::CapsuleAux1 => parts.push(format!("[+{}_]", ui.aux_keys)),
-            AmendPhase::CapsuleAux2Hold => parts.push(format!("[+{}?]", ui.aux_keys)),
-            AmendPhase::SlotEmpty => parts.push("[+_]".to_string()),
-            AmendPhase::LockedFocus => {
-                if ui.aux_keys.is_empty() {
-                    parts.push("[锁_]".to_string());
-                } else {
-                    parts.push(format!("[锁+{}_]", ui.aux_keys));
-                }
+        if ui.phase == AmendPhase::Normal {
+            if let Some(next_surf) = &ui.resume_next_surface {
+                parts.push(format!("(→改「{next_surf}」)"));
             }
-            AmendPhase::Normal => {}
         }
     }
     if parts.is_empty() {
@@ -288,19 +288,27 @@ fn print_decode_step(step_label: &str, snap: &SessionSnapshot) {
         Some(ui) => {
             let phase = match ui.phase {
                 AmendPhase::Normal => "normal",
-                AmendPhase::SlotEmpty => "slot_empty",
-                AmendPhase::CapsuleAux1 => "capsule_aux1",
-                AmendPhase::CapsuleAux2Hold => "capsule_aux2_hold",
-                AmendPhase::LockedFocus => "locked_focus",
+                AmendPhase::SlotFocus => "slot_focus",
             };
             let warn = ui
                 .warning
                 .as_deref()
                 .map(|w| format!(" warn={w}"))
                 .unwrap_or_default();
+            let resume = ui
+                .resume_next_surface
+                .as_deref()
+                .map(|s| format!(" resume_next='{s}'"))
+                .unwrap_or_default();
+            let focus_detail = if ui.phase == AmendPhase::SlotFocus {
+                format!(" surf='{}' raw='{}' edit={}", ui.focus_surface, ui.focus_raw_code, ui.editing_raw)
+            } else {
+                String::new()
+            };
             format!(
-                " | amend={phase}(aux='{}', focus={:?}, pinned={}, digit_pins={}, can_amend={}{})",
-                ui.aux_keys, ui.focus_span_index, ui.pinned_count, ui.digit_pins_only, ui.can_amend, warn
+                " | amend={phase}(aux='{}', focus={:?}, pinned={}, digit_pins={}, can_amend={}{}{}{})",
+                ui.aux_keys, ui.focus_span_index, ui.pinned_count, ui.digit_pins_only, ui.can_amend,
+                focus_detail, resume, warn
             )
         }
         None => String::new(),
@@ -354,7 +362,7 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE:\n    tiger-cli decode [--data-dir <dir>] [--user-dir <dir>] [--scheme <tiger|mohu-zrm>] [--script <tokens>] [<raw_keys>]\n\nTOKENS for --script:\n    <TAB> <LEFT> <RIGHT> <BS> <ESC> <1>..<9> <SPC> <RET> <PGDN> <PGUP>"
+                    "USAGE:\n    tiger-cli decode [--data-dir <dir>] [--user-dir <dir>] [--scheme <tiger|mohu-zrm>] [--script <tokens>] [<raw_keys>]\n\nTOKENS for --script:\n    <TAB> <S-TAB> <LEFT> <RIGHT> <S-LEFT> <S-RIGHT> <FOCUS:N> <BS> <ESC> <1>..<9> <SPC> <RET> <PGDN> <PGUP>"
                 );
                 return Ok(());
             }

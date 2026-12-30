@@ -231,9 +231,8 @@ pub enum InputMode {
 pub enum PreeditFocusKind {
     #[default]
     None,
-    SoftSuspect,
-    LockedSolid,
-    AmendPreview,
+    SlotFocus,
+    EditingRaw,
     Pinned,
 }
 
@@ -267,8 +266,11 @@ pub enum KeyAction {
     PageNext,
     PagePrev,
     Tab,
+    ShiftTab,
     Left,
     Right,
+    ShiftLeft,
+    ShiftRight,
     FocusAmendSpan { span_index: usize },
 }
 
@@ -285,19 +287,16 @@ pub fn map_sequence_char(ch: char) -> Option<KeyAction> {
     }
 }
 
-/// Current phase of the orthogonal smart-amend state machine.
+/// Current phase of the orthogonal 2-state Slot Magnifier state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AmendPhase {
     #[default]
     Normal,
-    SlotEmpty,
-    CapsuleAux1,
-    CapsuleAux2Hold,
-    LockedFocus,
+    SlotFocus,
 }
 
-/// UI summary for the smart mid-sentence amend state machine.
+/// UI summary for the 2-state Slot Magnifier amend state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmendUiState {
     pub phase: AmendPhase,
@@ -309,6 +308,14 @@ pub struct AmendUiState {
     pub digit_pins_only: bool,
     #[serde(default)]
     pub can_amend: bool,
+    #[serde(default)]
+    pub focus_surface: String,
+    #[serde(default)]
+    pub focus_raw_code: String,
+    #[serde(default)]
+    pub editing_raw: bool,
+    #[serde(default)]
+    pub resume_next_surface: Option<String>,
 }
 
 /// Outcome of processing a single `KeyAction` on a `Session`.

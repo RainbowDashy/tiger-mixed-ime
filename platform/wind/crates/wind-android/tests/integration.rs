@@ -1134,8 +1134,11 @@ fn test_empty_preedit_tab_left_right_escape_strict_passthrough() {
         for source in [KeySource::Touch, KeySource::Physical] {
             for key in [
                 PressKey::Tab,
+                PressKey::ShiftTab,
                 PressKey::Left,
                 PressKey::Right,
+                PressKey::ShiftLeft,
+                PressKey::ShiftRight,
                 PressKey::Escape,
             ] {
                 let res = core.press(key.clone(), source);
@@ -1145,13 +1148,15 @@ fn test_empty_preedit_tab_left_right_escape_strict_passthrough() {
                 );
             }
         }
-        // Raw VK_TAB (0x09), VK_LEFT (0x25), VK_RIGHT (0x27), VK_ESCAPE (0x1B).
+        // Raw VK_TAB (0x09), VK_LEFT (0x25), VK_RIGHT (0x27), VK_ESCAPE (0x1B) with & without Shift.
         for vk in [0x09u32, 0x25, 0x27, 0x1B] {
-            let res = core.key_down(vk, 0);
-            assert!(
-                !res.consumed && res.ops.is_empty(),
-                "{label}: empty preedit key_down(0x{vk:02x}) must pass through, got {res:?}"
-            );
+            for mods in [0u32, 0x01] {
+                let res = core.key_down(vk, mods);
+                assert!(
+                    !res.consumed && res.ops.is_empty(),
+                    "{label}: empty preedit key_down(0x{vk:02x}, mods={mods}) must pass through, got {res:?}"
+                );
+            }
         }
         for (name, res) in [
             ("trigger_amend", core.trigger_amend()),
@@ -1243,14 +1248,19 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     assert_eq!(u0.preedit_segments[1].surface, "微");
     assert_eq!(u0.preedit_segments[2].surface, "音");
 
-    // 2. Mobile "补码" chip (`trigger_amend`) + 1 aux (`s`) teleportation + `exit_amend_capsule` (`→`)
-    //    + seamless continuation typing (`dd`).
+    // 2. Mobile "改字" chip (`trigger_amend` -> `SlotFocus`), direct span focus, 1 aux (`s`)
+    //    filter + `exit_amend_capsule` (`✓` -> `Right`), `resume_next_surface`, & continuation (`dd`).
     let trig = core.trigger_amend();
     assert!(trig.consumed);
     let u_slot = listener.last_candidate_update().unwrap();
-    assert_eq!(u_slot.amend_ui.phase, AmendPhase::SlotEmpty);
+    assert_eq!(u_slot.amend_ui.phase, AmendPhase::SlotFocus);
     assert!(u_slot.amend_ui.digit_pins_only);
+    assert!(!u_slot.amend_ui.editing_raw);
+    assert!(!u_slot.amend_ui.focus_surface.is_empty());
+    assert!(!u_slot.amend_ui.focus_raw_code.is_empty());
 
+    // Focus span 0 (`木`, code `aa`) and apply 1-aux `s` -> filters to `林`.
+    assert!(core.focus_amend_span(0).consumed);
     let aux1 = core.press(
         PressKey::Char {
             ch: "s".to_string(),
@@ -1260,12 +1270,14 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     );
     assert!(aux1.consumed);
     let u_aux1 = listener.last_candidate_update().unwrap();
-    assert_eq!(u_aux1.amend_ui.phase, AmendPhase::CapsuleAux1);
+    assert_eq!(u_aux1.amend_ui.phase, AmendPhase::SlotFocus);
     assert_eq!(u_aux1.amend_ui.aux_keys, "s");
+    assert_eq!(u_aux1.amend_ui.focus_surface, "林");
+    assert_eq!(u_aux1.amend_ui.focus_raw_code, "aa");
     assert_eq!(
         core.candidates(0, 5).items[0],
-        "林微音",
-        "1-aux 's' should teleport to span 0 (木->林) in CapsuleAux1 preview"
+        "林",
+        "1-aux 's' on span 0 should filter single-char SlotFocus candidates to '林'"
     );
 
     // Candidate menu during amend mode must suppress destructive habit/pin actions.
@@ -1280,6 +1292,10 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     let u_after_exit = listener.last_candidate_update().unwrap();
     assert_eq!(u_after_exit.amend_ui.phase, AmendPhase::Normal);
     assert_eq!(u_after_exit.amend_ui.pinned_count, 1);
+    assert!(
+        u_after_exit.amend_ui.resume_next_surface.is_some(),
+        "pinning span 0 should arm hot-relay resume_next_surface"
+    );
     assert_eq!(core.candidates(0, 5).items[0], "林徽因");
 
     // Continuation typing seamlessly appends to the pinned sentence (`林` stays pinned while
@@ -1293,9 +1309,9 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     assert!(cleared.consumed);
     assert_eq!(core.candidates(0, 5).total, 0);
 
-    // 3. Physical `Tab` + 2 aux (`s`, `k`) auto-close + single-step `Escape` undo (keeps preedit!).
+    // 3. Direct span 0 + 2 aux (`s`, `k`) auto-pin -> `Normal` + single-step `Escape` undo (keeps preedit!).
     let _ = type_touch(&core, "aabbcc");
-    assert!(core.press(PressKey::Tab, KeySource::Physical).consumed);
+    assert!(core.focus_amend_span(0).consumed);
     assert!(
         core.press(
             PressKey::Char {
@@ -1320,7 +1336,7 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     assert_eq!(u_closed.amend_ui.phase, AmendPhase::Normal);
     assert_eq!(core.candidates(0, 5).items[0], "林徽因");
 
-    // First Esc undoes the just-closed aux2 patch without clearing composition!
+    // First Esc undoes the just-closed aux2 auto-pin patch without clearing composition!
     let esc_undo = core.press(PressKey::Escape, KeySource::Physical);
     assert!(esc_undo.consumed);
     assert_eq!(core.candidates(0, 5).items[0], "木微音");
@@ -1331,21 +1347,36 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     assert!(esc_clear.consumed);
     assert_eq!(core.candidates(0, 5).total, 0);
 
-    // 4. Touch direct segment focus (`focus_amend_span`), `Backspace` pop, `cancel_amend`,
-    //    touch digit pin (no commit!), and Space commit -> UserStore learning loop.
+    // 4. Touch direct segment focus (`focus_amend_span`), `ShiftTab`/`ShiftLeft`/`ShiftRight`
+    //    navigation, `EditingRaw` via `Backspace`, `cancel_amend`, touch digit pin, and Space commit.
     let _ = type_touch(&core, "aabbcc");
     assert_eq!(core.candidates(0, 5).items[0], "木微音");
 
     assert!(core.focus_amend_span(1).consumed);
     let u_lock1 = listener.last_candidate_update().unwrap();
-    assert_eq!(u_lock1.amend_ui.phase, AmendPhase::LockedFocus);
+    assert_eq!(u_lock1.amend_ui.phase, AmendPhase::SlotFocus);
     assert_eq!(u_lock1.amend_ui.focus_span_index, Some(1));
+    assert_eq!(u_lock1.amend_ui.focus_surface, "微");
+    assert_eq!(u_lock1.amend_ui.focus_raw_code, "bb");
     assert_eq!(
         u_lock1.preedit_segments[1].focus_kind,
-        PreeditFocusKind::LockedSolid
+        PreeditFocusKind::SlotFocus
     );
 
-    // Jump directly to span 2, enter aux 'k', pop with Backspace, cancel back to Normal.
+    // `ShiftLeft` / `ShiftRight` / `ShiftTab` work cleanly while composing in `SlotFocus`.
+    assert!(core.press(PressKey::ShiftLeft, KeySource::Physical).consumed);
+    assert_eq!(
+        listener.last_candidate_update().unwrap().amend_ui.phase,
+        AmendPhase::SlotFocus
+    );
+    assert!(core.press(PressKey::ShiftTab, KeySource::Physical).consumed);
+    assert_eq!(
+        listener.last_candidate_update().unwrap().amend_ui.phase,
+        AmendPhase::SlotFocus
+    );
+
+    // Jump directly to span 2, enter aux 'k', pop with Backspace -> back to clean SlotFocus,
+    // press Backspace again -> enters `EditingRaw` (`PreeditFocusKind::EditingRaw`), then cancel.
     assert!(core.focus_amend_span(2).consumed);
     assert_eq!(
         listener.last_candidate_update().unwrap().amend_ui.focus_span_index,
@@ -1363,21 +1394,35 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
     );
     assert_eq!(listener.last_candidate_update().unwrap().amend_ui.aux_keys, "k");
     assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
-    assert_eq!(listener.last_candidate_update().unwrap().amend_ui.aux_keys, "");
+    let u_after_pop_aux = listener.last_candidate_update().unwrap();
+    assert_eq!(u_after_pop_aux.amend_ui.aux_keys, "");
+    assert!(!u_after_pop_aux.amend_ui.editing_raw);
+
+    // Backspace with empty aux enters isolated `EditingRaw` (`cc` -> `c`).
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_editing_raw = listener.last_candidate_update().unwrap();
+    assert_eq!(u_editing_raw.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(u_editing_raw.amend_ui.editing_raw);
+    assert_eq!(u_editing_raw.amend_ui.focus_raw_code, "c");
+    assert_eq!(
+        u_editing_raw.preedit_segments[2].focus_kind,
+        PreeditFocusKind::EditingRaw
+    );
+
     assert!(core.cancel_amend().consumed);
     assert_eq!(
         listener.last_candidate_update().unwrap().amend_ui.phase,
         AmendPhase::Normal
     );
 
-    // Pin all 3 spans via focus + touch digit/selection (pins without committing!), then commit.
+    // Pin all spans via focus + touch digit/selection (pins without committing!), then commit.
     assert!(core.focus_amend_span(0).consumed);
     let lin_slot = core
         .candidates(0, 10)
         .items
         .iter()
         .position(|s| s == "林")
-        .expect("林 in span-0 locked candidates");
+        .expect("林 in span-0 SlotFocus candidates");
     // Touch digit in amend mode pins the single character instead of committing!
     let digit_pin = core.press(
         PressKey::Char {
@@ -1401,7 +1446,7 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
         .items
         .iter()
         .position(|s| s == "微")
-        .expect("微 in span-1 locked alternatives when current surface is 徽");
+        .expect("微 in span-1 SlotFocus alternatives when current surface is 徽");
     let pin_wei = core.select_candidate(wei_idx as u32);
     assert!(committed_text(&pin_wei).is_empty());
 
@@ -1411,7 +1456,7 @@ fn test_smart_amend_teleportation_span_focus_capsule_exit_undo_and_learning_loop
         .items
         .iter()
         .position(|s| s == "徽")
-        .expect("徽 in span-1 locked alternatives after overriding to 微");
+        .expect("徽 in span-1 SlotFocus alternatives after overriding to 微");
     let pin_hui = core.select_candidate(hui_idx as u32);
     assert!(committed_text(&pin_hui).is_empty());
     assert_eq!(core.candidates(0, 5).items[0], "林徽因");
@@ -2049,4 +2094,152 @@ fn pin_hide_android_mohu_zrm_global_vs_code_scoped() {
             && o.surface == single_ch
             && o.kind == CandidateOverrideKind::Hide
     }));
+}
+
+#[test]
+fn test_exit_amend_capsule_editing_raw_mohu_tiger_and_non_cjk() {
+    let ws = TempWorkspace::new("exit_amend_editing_raw");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        concat!(
+            "...\n",
+            "大\t2000000\tm\n大\t2000000\tmx\n",
+            "奇\t2000000\tmz\n",
+            "微\t2000000\tbb\n",
+            "写\t2000000\twf\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data(
+        "engine/mohu_zrm.dict.yaml",
+        concat!("...\n", "你\t2000000\tni\n", "好\t2000000\tho\n").as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-5.0\t1\nrus\trus\t-5.5\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        concat!(
+            "U\t大\t-4.0\nU\t奇\t-4.0\nU\t微\t-4.0\nU\t写\t-4.0\nU\t你\t-4.0\nU\t好\t-4.0\n",
+            "B\t奇微\t-1.5\nB\t大微\t-1.5\nB\t你好\t-1.2\n",
+        )
+        .as_bytes(),
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. MohuZrm 1-key EditingRaw on non-last span (0 candidates): `exit_amend_capsule()` must be
+    //    a safe no-op that neither discards the 1-key draft nor steps to `span_index + 1`.
+    core.run_command(EngineCommand::SelectSchema { index: 1 }); // MohuZrm
+    let _ = type_touch(&core, "niho");
+    assert_eq!(core.candidates(0, 5).items[0], "你好");
+    assert!(core.focus_amend_span(0).consumed);
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_mohu_draft = listener.last_candidate_update().unwrap();
+    assert_eq!(u_mohu_draft.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(u_mohu_draft.amend_ui.editing_raw);
+    assert_eq!(u_mohu_draft.amend_ui.focus_span_index, Some(0));
+    assert_eq!(u_mohu_draft.amend_ui.focus_raw_code, "n");
+    assert!(u_mohu_draft.amend_ui.focus_surface.is_empty());
+    assert_eq!(core.candidates(0, 5).total, 0);
+
+    let updates_before_noop = listener.candidate_updates_count();
+    let mohu_exit = core.exit_amend_capsule();
+    assert!(
+        !mohu_exit.consumed && mohu_exit.ops.is_empty(),
+        "unconfirmable MohuZrm 1-key draft exit_amend_capsule must be no-op, got {mohu_exit:?}"
+    );
+    assert_eq!(listener.candidate_updates_count(), updates_before_noop);
+    // Completing the 2nd key proves the 1-key draft stayed intact on span 0.
+    assert!(
+        core.press(
+            PressKey::Char {
+                ch: "i".to_string(),
+                shifted: false,
+            },
+            KeySource::Touch,
+        )
+        .consumed
+    );
+    let u_mohu_rebuilt = listener.last_candidate_update().unwrap();
+    assert_eq!(u_mohu_rebuilt.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(!u_mohu_rebuilt.amend_ui.editing_raw);
+    assert_eq!(u_mohu_rebuilt.amend_ui.focus_span_index, Some(0));
+    assert_eq!(u_mohu_rebuilt.amend_ui.focus_raw_code, "ni");
+    let _ = core.clear_composition();
+
+    // 2. Tiger 1-key EditingRaw with Single1 candidate (`mzbb` -> `m` with `#1 大`):
+    //    `exit_amend_capsule()` selects `#1` and returns cleanly to `Normal` (`大微`).
+    core.run_command(EngineCommand::SelectSchema { index: 0 }); // Tiger
+    let _ = type_touch(&core, "mzbb");
+    assert_eq!(core.candidates(0, 5).items[0], "奇微");
+    assert!(core.focus_amend_span(0).consumed);
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_tiger_draft = listener.last_candidate_update().unwrap();
+    assert_eq!(u_tiger_draft.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(u_tiger_draft.amend_ui.editing_raw);
+    assert_eq!(u_tiger_draft.amend_ui.focus_raw_code, "m");
+    assert_eq!(u_tiger_draft.amend_ui.focus_surface, "大");
+    assert_eq!(core.candidates(0, 5).items[0], "大");
+
+    let tiger_exit = core.exit_amend_capsule();
+    assert!(tiger_exit.consumed);
+    let u_tiger_after = listener.last_candidate_update().unwrap();
+    assert_eq!(u_tiger_after.amend_ui.phase, AmendPhase::Normal);
+    assert!(!u_tiger_after.amend_ui.editing_raw);
+    assert_eq!(core.candidates(0, 5).items[0], "大微");
+    let _ = core.clear_composition();
+
+    // 3. Non-CJK EditingRaw on a non-last span (`rustwf` EngAuto & `MyRpc'wf` EngCap):
+    //    `exit_amend_capsule()` commits the edited non-CJK draft into atoms AND returns cleanly to
+    //    `Normal` in one atomic candidate update (never left in `SlotFocus` on span 1).
+    let _ = type_touch(&core, "rustwf");
+    assert_eq!(core.candidates(0, 5).items[0], "rust 写");
+    assert!(core.focus_amend_span(0).consumed);
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_en_auto = listener.last_candidate_update().unwrap();
+    assert_eq!(u_en_auto.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(u_en_auto.amend_ui.editing_raw);
+    assert_eq!(u_en_auto.amend_ui.focus_span_index, Some(0));
+    assert_eq!(u_en_auto.amend_ui.focus_raw_code, "rus");
+    assert_eq!(u_en_auto.amend_ui.focus_surface, "rus");
+    assert_eq!(core.candidates(0, 5).total, 0);
+
+    let updates_before_en = listener.candidate_updates_count();
+    let en_exit = core.exit_amend_capsule();
+    assert!(en_exit.consumed);
+    assert_eq!(
+        listener.candidate_updates_count(),
+        updates_before_en + 1,
+        "confirming non-CJK draft on non-last span must emit a single atomic Normal frame"
+    );
+    let u_en_after = listener.last_candidate_update().unwrap();
+    assert_eq!(u_en_after.amend_ui.phase, AmendPhase::Normal);
+    assert!(!u_en_after.amend_ui.editing_raw);
+    assert_eq!(core.candidates(0, 5).items[0], "rus 写");
+    let _ = core.clear_composition();
+
+    // Also verify 1-char non-CJK draft (`MyRpc'wf` -> `M`) on a non-last span confirms cleanly to Normal.
+    let _ = type_touch(&core, "MyRpc'wf");
+    assert_eq!(core.candidates(0, 5).items[0], "MyRpc 写");
+    assert!(core.focus_amend_span(0).consumed);
+    for _ in 0..4 {
+        assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    }
+    let u_non_cjk_1 = listener.last_candidate_update().unwrap();
+    assert!(u_non_cjk_1.amend_ui.editing_raw);
+    assert_eq!(u_non_cjk_1.amend_ui.focus_raw_code, "M");
+    assert_eq!(u_non_cjk_1.amend_ui.focus_surface, "M");
+    assert_eq!(core.candidates(0, 5).total, 0);
+    let updates_before_cap1 = listener.candidate_updates_count();
+    assert!(core.exit_amend_capsule().consumed);
+    assert_eq!(listener.candidate_updates_count(), updates_before_cap1 + 1);
+    let u_non_cjk_1_after = listener.last_candidate_update().unwrap();
+    assert_eq!(u_non_cjk_1_after.amend_ui.phase, AmendPhase::Normal);
+    assert_eq!(core.candidates(0, 5).items[0], "M 写");
 }

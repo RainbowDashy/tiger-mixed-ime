@@ -182,7 +182,7 @@ mod tests {
         set_host_menu_scale(None);
         h.hide(&cap);
         assert_eq!(drain_event_debug(&rx), vec!["MenuClose"]);
-        assert_eq!(cap.take_overlay_headers()[0].1, false);
+        assert!(!cap.take_overlay_headers()[0].1);
         h.hide(&cap);
         assert!(cap.take_overlay_headers().is_empty());
 

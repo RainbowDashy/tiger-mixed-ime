@@ -817,7 +817,7 @@ mod tests {
             let (w, root) = build(false, &texts);
             assert!(root.measured_size().0 <= w.scene_input(false).screen_safety_max_width_px() as f32 + 0.5);
         }
-        let (w, root) = build(true, &vec![long.as_str(); 9]);
+        let (w, root) = build(true, &[long.as_str(); 9]);
         assert!(root.measured_size().0 <= w.scene_input(false).screen_safety_max_width_px() as f32 + 0.5);
 
         let long500 = "长".repeat(500);

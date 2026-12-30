@@ -125,10 +125,12 @@ mod tests {
     use crate::test_fixtures::sample_menu_items;
     use std::cell::RefCell;
 
+    type FrameRecord = (u32, i32, i32, u32, u32);
+
     struct Mock {
         target: bool,
         fail_kind: Option<u32>,
-        frames: RefCell<Vec<(u32, i32, i32, u32, u32)>>,
+        frames: RefCell<Vec<FrameRecord>>,
         hidden: RefCell<Vec<u32>>,
     }
     impl Mock {

@@ -29,16 +29,25 @@ sealed interface KeyAction {
     /** 切到九宫格数字键盘（123 层的「1234」键） */
     data object NumberPad : KeyAction
 
-    /** 智能隔空补码：触发/轮转疑点（外接键盘 `Tab` 与触屏「补码」芯片共用） */
+    /** 句中改字：触发/按词块向前跳（外接键盘 `Tab` 与触屏「改字」芯片共用） */
     data object Tab : KeyAction
 
-    /** 智能隔空补码：锁格左移（外接键盘 `←`） */
+    /** 句中改字：按词块向后跳 / 常规态向前翻页（外接键盘 `Shift+Tab`） */
+    data object ShiftTab : KeyAction
+
+    /** 句中改字：焦点左移（外接键盘 `←`） */
     data object Left : KeyAction
 
-    /** 智能隔空补码：锁格右移或走出 1 码胶囊（外接键盘 `→`） */
+    /** 句中改字：焦点右移或确认辅码/草稿（外接键盘 `→`） */
     data object Right : KeyAction
 
-    /** 单步退出补码 / 撤销刚闭合 2 码 / 清空预编辑（外接键盘 `Esc`） */
+    /** 句中改字：按词块左跳（外接键盘 `Shift+←`） */
+    data object ShiftLeft : KeyAction
+
+    /** 句中改字：按词块右跳（外接键盘 `Shift+→`） */
+    data object ShiftRight : KeyAction
+
+    /** 单步退出句中改字 / 撤销刚自动钉死的 4 码 / 清空预编辑（外接键盘 `Esc`） */
     data object Escape : KeyAction
 
     /** 占位空白：不绘制、不响应。 */
@@ -68,7 +77,7 @@ data class KeyDef(
     val isAccent: Boolean = false,
     /** 稳定 id，规则见 [LayoutIds] */
     val id: String = "",
-    /** 功能键上滑动作（Hex 5·5：`caps_lock` / `symbol_page` / `symbol_layer`） */
+    /** 功能键上滑动作（Hex 5·5：`caps_lock` / `symbol_page` / `symbol_layer` / `amend_jump`） */
     val upFunc: String? = null,
 ) {
     /** 按当前模式取点按输出的字符；非字符键为 null */
@@ -276,8 +285,8 @@ object KeyboardLayouts {
 
     /**
      * Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键）。
-     * 偶数行偏移 0.0、奇数行偏移 0.5；带右侧独立退格键（兼容 FUTO 滑行，同时中文模式保留全局左滑退格 / 右滑恢复）。
-     * 功能键滑动：`⇧` 上滑大写锁定、`中英` 上滑分类符号页、`123` 默认九宫格数字键盘、上滑全键盘数字 / 符号。
+     * 偶数行偏移 0.0、奇数行偏移 0.5；带右侧独立退格键，支持全局左右滑动移动光标 / 句中改字。
+     * 功能键滑动：`空格` 上滑跳疑点改字、`⇧` 上滑大写锁定、`中英` 上滑分类符号页、`123` 默认九宫格数字键盘、上滑全键盘数字 / 符号。
      */
     val hex: List<List<KeyDef>> = LayoutIds.assign(listOf(
         charKeys("qetuo", "13579"),
@@ -285,7 +294,7 @@ object KeyboardLayouts {
         charKeys("adgjl", "~@%='", "   & "),
         buildList {
             addAll(charKeys("sfhk", "`#\";"))
-            add(KeyDef("空格", KeyAction.Space))
+            add(KeyDef("空格", KeyAction.Space, upFunc = "amend_jump"))
         },
         buildList {
             addAll(charKeys("zcbm", "(-:\\"))

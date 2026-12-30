@@ -77,21 +77,17 @@ pub struct KeyResult {
 pub enum PreeditFocusKind {
     #[default]
     None,
-    SoftSuspect,
-    LockedSolid,
-    AmendPreview,
+    SlotFocus,
+    EditingRaw,
     Pinned,
 }
 
-/// Orthogonal Smart Amend state-machine phase (mirrors `tiger_types::AmendPhase`).
+/// Orthogonal 2-state Slot Magnifier state-machine phase (mirrors `tiger_types::AmendPhase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
 pub enum AmendPhase {
     #[default]
     Normal,
-    SlotEmpty,
-    CapsuleAux1,
-    CapsuleAux2Hold,
-    LockedFocus,
+    SlotFocus,
 }
 
 /// Interactive segment inside the preedit strip (1:1 aligned with decoded spans).
@@ -117,8 +113,12 @@ pub struct AmendUiInfo {
     pub pinned_count: u32,
     pub warning: Option<String>,
     pub digit_pins_only: bool,
-    /// True when the current preedit has at least one editable CJK span for the mobile "补码" chip.
+    /// True when the current preedit has at least one editable CJK span for the mobile "改字" chip.
     pub can_amend: bool,
+    pub focus_surface: String,
+    pub focus_raw_code: String,
+    pub editing_raw: bool,
+    pub resume_next_surface: Option<String>,
 }
 
 /// Unicode scalar (`char`) diff range inside a candidate string relative to `#1`.
@@ -207,8 +207,11 @@ pub enum PressKey {
     Backspace,
     Enter,
     Tab,
+    ShiftTab,
     Left,
     Right,
+    ShiftLeft,
+    ShiftRight,
     Escape,
     Keypad { key: String },
 }

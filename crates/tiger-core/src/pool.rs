@@ -1163,7 +1163,7 @@ mod async_host {
                         false,
                         None,
                     );
-                    let disallow = was_in_amend || session.in_amend_mode() || session.has_pending_aux2_resolve();
+                    let disallow = was_in_amend || session.in_amend_mode();
                     (
                         snap,
                         session.last_span_is_single_incomplete_tail(),
@@ -1984,40 +1984,43 @@ mod tests {
     }
 
     #[test]
-    fn test_amend_mode_disables_odd_key_exemption_and_pending_aux2_path_a_join() {
-        let yaml = "...\n开\t500000\tka\n开\t500000\tkafq\n发\t450000\tfa\n发\t450000\tfabg\n设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasw\n";
-        let lm = "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n";
+    fn test_amend_mode_disables_odd_key_exemption_and_post_pin_path_a_join() {
+        let yaml = "...\n开\t500000\tka\n开\t500000\tkafq\n发\t450000\tfa\n发\t450000\tfabg\n设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasq\n账\t400000\tzh\n长\t300000\tzh\n";
+        let lm = "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nU\t账\t-4.2\nU\t长\t-4.5\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\nB\t设账\t-1.2\nB\t设长\t-2.6\n";
         let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
         let nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
-            [fusion_params(1.0, 0.0, 20.0); 4], &['开', '发', '设', '社'], &[('发', 8.0), ('社', 8.0)],
+            [fusion_params(1.0, 0.0, 20.0); 4], &['开', '发', '设', '社', '账', '长'], &[('长', 10.0)],
         )).unwrap();
         engine.set_neural(nn);
         let host = AsyncEngineHost::new(Arc::new(engine));
         host.set_test_worker_delay_ms(35);
         let sid = host.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
 
-        // Entering CapsuleAux1 & aux2 multi-collision disables odd-key exemption and refines PendingAux2Resolve.
-        fast_type(&host, sid, "kafa");
-        key_fast(&host, sid, KeyAction::Tab);
+        // Entering SlotFocus & 4-code auto-pin disables odd-key exemption and refines post-pin sentence.
+        fast_type(&host, sid, "kafazh");
+        let focused = key_fast(&host, sid, KeyAction::FocusAmendSpan { span_index: 1 });
+        assert_eq!(focused.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
         let aux1 = key_fast(&host, sid, KeyAction::Char { ch: 's' });
-        assert!(aux1.amend_ui.as_ref().unwrap().phase == AmendPhase::CapsuleAux1 && aux1.neural_pending);
-        assert!(host.wait_until_in_flight(sid, Some(aux1.revision), Duration::from_secs(2)) && host.stats().odd_key_exemptions == 0);
+        assert!(aux1.amend_ui.as_ref().unwrap().phase == AmendPhase::SlotFocus && !aux1.neural_pending);
+        assert_eq!(host.stats().odd_key_exemptions, 0);
         let aux2 = key_fast(&host, sid, KeyAction::Char { ch: 'w' });
-        assert_eq!((aux2.amend_ui.as_ref().unwrap().phase, aux2.candidates[0].text.as_str(), aux2.neural_pending, host.stats().odd_key_exemptions),
-            (AmendPhase::Normal, "开设", true, 0));
+        assert_eq!(
+            (aux2.amend_ui.as_ref().unwrap().phase, aux2.candidates[0].text.as_str(), aux2.neural_pending, host.stats().odd_key_exemptions),
+            (AmendPhase::Normal, "开设账", true, 0)
+        );
         let refined = wait_for_refined(&host, sid, aux2.revision);
-        assert_eq!((refined.amend_ui.as_ref().unwrap().phase, refined.candidates[0].text.as_str()), (AmendPhase::Normal, "开社"));
+        assert_eq!((refined.amend_ui.as_ref().unwrap().phase, refined.candidates[0].text.as_str()), (AmendPhase::Normal, "开设长"));
 
-        // Path-A Join: Space while PendingAux2Resolve is in flight joins worker and commits Stage-2 `开社`.
+        // Path-A Join: Space while post-pin Stage-2 refinement is in flight joins worker and commits Stage-2 `开设长`.
         host.reset_session(sid, true).unwrap();
         let joins_before = host.stats().join_hits;
-        fast_type(&host, sid, "kafa");
-        key_fast(&host, sid, KeyAction::Tab);
+        fast_type(&host, sid, "kafazh");
+        key_fast(&host, sid, KeyAction::FocusAmendSpan { span_index: 1 });
         key_fast(&host, sid, KeyAction::Char { ch: 's' });
         let aux2_f = key_fast(&host, sid, KeyAction::Char { ch: 'w' });
-        assert!(aux2_f.neural_pending && aux2_f.candidates[0].text == "开设" && host.wait_until_in_flight(sid, Some(aux2_f.revision), Duration::from_secs(2)));
+        assert!(aux2_f.neural_pending && aux2_f.candidates[0].text == "开设账" && host.wait_until_in_flight(sid, Some(aux2_f.revision), Duration::from_secs(2)));
         let c = key_fast(&host, sid, KeyAction::Space);
-        assert_eq!((c.committed.as_deref(), c.neural_pending, host.stats().odd_key_exemptions), (Some("开社"), false, 0));
+        assert_eq!((c.committed.as_deref(), c.neural_pending, host.stats().odd_key_exemptions), (Some("开设长"), false, 0));
         assert!(host.stats().join_hits > joins_before);
     }
 
@@ -2112,11 +2115,11 @@ mod tests {
             assert_eq!(sel_fast(&h8, s8, 2).committed.as_deref(), Some("写仅"));
         }
 
-        // R8-#3: Changed sync_context in Amend LockedFocus preserves AmendState & pins replacement instead of committing.
+        // R8-#3: Changed sync_context in Amend SlotFocus preserves AmendState & pins replacement instead of committing.
         let s9 = h8.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
         for ch in "wfjr".chars() { h8.process_key(s9, KeyAction::Char { ch }, false).unwrap(); }
         let locked = h8.process_key(s9, KeyAction::Left, false).unwrap();
-        assert!(locked.amend_ui.as_ref().is_some_and(|u| u.digit_pins_only && u.phase == AmendPhase::LockedFocus));
+        assert!(locked.amend_ui.as_ref().is_some_and(|u| u.digit_pins_only && u.phase == AmendPhase::SlotFocus));
         let repl = locked.candidates[0].text.clone();
         assert!(h8.sync_context(s9, "我") && h8.is_in_amend_mode(s9));
         let after9 = h8.process_key(s9, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
@@ -2158,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn test_amend_select_candidate_matching_uses_pooled_scratch_and_joins_aux1() {
+    fn test_amend_select_candidate_matching_uses_pooled_scratch_in_slot_focus() {
         let yaml = "...\n开\t500000\tka\n开\t500000\tkafq\n发\t450000\tfa\n发\t450000\tfabg\n设\t350000\tfa\n设\t350000\tfas\n社\t250000\tfa\n社\t250000\tfas\n";
         let lm = "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n";
         let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
@@ -2167,20 +2170,92 @@ mod tests {
         )).unwrap();
         engine.set_neural(nn);
         let host = AsyncEngineHost::new(Arc::new(engine));
-        host.set_test_worker_delay_ms(25);
         let sid = host.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
 
         fast_type(&host, sid, "kafa");
-        key_fast(&host, sid, KeyAction::Tab);
+        let focused = key_fast(&host, sid, KeyAction::FocusAmendSpan { span_index: 1 });
+        assert_eq!(focused.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
         let aux1 = key_fast(&host, sid, KeyAction::Char { ch: 's' });
-        assert_eq!(aux1.amend_ui.as_ref().unwrap().phase, AmendPhase::CapsuleAux1);
-        assert!(aux1.neural_pending);
-        assert!(host.wait_until_in_flight(sid, Some(aux1.revision), Duration::from_secs(2)));
+        assert_eq!(aux1.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
 
-        // Selecting slot 0 joins the in-flight CapsuleAux1 Stage-2 worker (社 > 设) and reuses FullCachePool.
-        let pinned = host.select_candidate_matching(sid, "", Some(0)).unwrap();
+        // Selecting "社" via `select_candidate_matching` pins it cleanly and reuses FullCachePool.
+        let pinned = host.select_candidate_matching(sid, "社", None).unwrap();
         assert_eq!(pinned.amend_ui.as_ref().unwrap().phase, AmendPhase::Normal);
         assert_eq!((pinned.committed.as_deref(), pinned.candidates[0].text.as_str()), (None, "开社"));
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        assert!(host.full_cache_pool_len() <= 2);
+    }
+
+    #[test]
+    fn test_p0_1_foreground_preedit_paths_never_leak_private_decode_neural_scratch() {
+        let yaml = concat!(
+            "...\n",
+            "写\t500000\twf\n",
+            "人\t500000\tjr\n",
+            "仅\t100000\tjr\n",
+            "个\t500000\tjg\n",
+            "逛\t600000\tmnu\n",
+            "案\t600000\tam\n",
+            "奔\t500000\tmn\n",
+            "扪\t500000\tuam\n",
+        );
+        let lm = concat!(
+            "U\t写\t-4.0\nU\t人\t-4.0\nU\t仅\t-5.0\nU\t个\t-4.0\n",
+            "U\t逛\t-3.5\nU\t案\t-3.5\nU\t奔\t-4.5\nU\t扪\t-4.5\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写个\t-1.5\n",
+            "B\t逛案\t-0.8\nW\t逛案\t2.5\nB\t奔扪\t-1.8\n",
+        );
+        let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
+        let nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 20.0); 4],
+            &['写', '人', '仅', '个', '逛', '案', '奔', '扪'],
+            &[('仅', 8.0)],
+        )).unwrap();
+        engine.set_neural(nn);
+        let host = AsyncEngineHost::new(Arc::new(engine));
+        let sid = host.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
+
+        // (a) SlotDraft auto-splice (`Backspace` + replacement letter) via `process_key_fast`.
+        fast_type(&host, sid, "wfjr");
+        let focused = key_fast(&host, sid, KeyAction::FocusAmendSpan { span_index: 1 });
+        assert_eq!(focused.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        let drafted = key_fast(&host, sid, KeyAction::Backspace);
+        assert!(drafted.amend_ui.as_ref().unwrap().editing_raw);
+        let spliced = key_fast(&host, sid, KeyAction::Char { ch: 'g' });
+        assert_eq!((spliced.raw_display.as_str(), spliced.amend_ui.as_ref().unwrap().editing_raw), ("wfjg", false));
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+
+        // Exit SlotFocus via Escape & Right must also keep `decode_cache.neural_scratch` unallocated.
+        let exited = key_fast(&host, sid, KeyAction::Escape);
+        assert_eq!(exited.amend_ui.as_ref().unwrap().phase, AmendPhase::Normal);
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+
+        // (b) `[` / `]` boundary nudge via `process_key_fast`.
+        host.reset_session(sid, true).unwrap();
+        fast_type(&host, sid, "mnuam");
+        let f_reseg = key_fast(&host, sid, KeyAction::FocusAmendSpan { span_index: 0 });
+        assert_eq!(f_reseg.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
+        let nudged_left = key_fast(&host, sid, KeyAction::Char { ch: '[' });
+        assert_eq!(nudged_left.amend_ui.as_ref().unwrap().focus_surface, "奔");
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        let nudged_right = key_fast(&host, sid, KeyAction::Char { ch: ']' });
+        assert_eq!(nudged_right.amend_ui.as_ref().unwrap().focus_surface, "逛");
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        let _ = key_fast(&host, sid, KeyAction::Escape);
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+
+        // (c) Normal no-op `Right` (both before and after Stage-2 refinement).
+        host.reset_session(sid, true).unwrap();
+        let f_wfjr = fast_type(&host, sid, "wfjr");
+        assert!(f_wfjr.neural_pending);
+        let right_pre = key_fast(&host, sid, KeyAction::Right);
+        assert_eq!(right_pre.raw_display, "wfjr");
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        let refined = wait_for_refined(&host, sid, right_pre.revision);
+        assert_eq!(refined.candidates[0].text, "写仅");
+        let right_post = key_fast(&host, sid, KeyAction::Right);
+        assert_eq!((right_post.candidates[0].text.as_str(), right_post.neural_pending), ("写仅", false));
         assert!(!host.session_has_private_decode_neural_scratch(sid));
         assert!(host.full_cache_pool_len() <= 2);
     }

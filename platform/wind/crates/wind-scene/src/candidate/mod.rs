@@ -227,7 +227,7 @@ impl CandidateSceneInput<'_> {
             .caret_at(self.preedit_caret, self.scale.max(1.0))
     }
 
-    /// 结构化预编辑条（稳态疑点虚线下划线 / 浅虚框 / 实心锁格 / 预览高亮 / 已钉死 / 句尾胶囊 / 提示告警）。
+    /// 结构化预编辑条（常规态编码 + 稳态疑点点状下划线 / `SlotFocus` 整句中文上下文 + 实心焦格 / 琥珀色改码态 / 已钉死 / 句尾胶囊 / 提示告警）。
     pub fn structured_preedit_view(&self, pv: &PreeditView, fs: f32, max_w: f32) -> View {
         let (s, t, v) = (self.scale, self.theme, &self.theme.views);
         let base_color = v.preedit_bar.text_color.unwrap_or([100, 100, 100, 255]);
@@ -235,23 +235,25 @@ impl CandidateSceneInput<'_> {
         let bg_sample = v.preedit_bar.bg_color.or(v.window.bg_color).unwrap_or(wind_theme::fallback::WINDOW_BG);
         let is_dark = crate::span_runs::rel_luma(bg_sample) < 0.35;
         let accent = v.accent_bar.bg_color.unwrap_or_else(|| t.color("accent", [0, 114, 214, 255]));
-        let (warn_fg, warn_bg, ok_fg, ok_bg, pinned_bg, dim_def) = if is_dark {
-            ([255, 196, 92, 255], [92, 58, 18, 210], [144, 242, 176, 255], [28, 84, 52, 220], [70, 96, 134, 130], [172, 176, 186, 255])
+        let (amber_fg, amber_bg, pinned_bg, dim_def) = if is_dark {
+            ([255, 196, 92, 255], [92, 58, 18, 210], [70, 96, 134, 130], [172, 176, 186, 255])
         } else {
-            ([196, 96, 12, 255], [255, 242, 214, 255], [20, 116, 54, 255], [220, 246, 228, 255], [226, 238, 252, 255], [120, 124, 132, 255])
+            ([196, 96, 12, 255], [255, 242, 214, 255], [226, 238, 252, 255], [120, 124, 132, 255])
         };
-        let locked_bg = [accent[0], accent[1], accent[2], if is_dark { 68 } else { 36 }];
+        let focus_bg = [accent[0], accent[1], accent[2], if is_dark { 68 } else { 36 }];
         let dim_color = t.color("text_dim", dim_def);
 
         let seg_style = CandidateScene::measure_style(fs, weight, family.as_deref());
         let (chip_fs, hint_fs) = ((fs * 0.90).max(10.0 * s), (fs * 0.84).max(9.5 * s));
         let chip_style = CandidateScene::measure_style(chip_fs, weight, family.as_deref());
         let hint_style = CandidateScene::measure_style(hint_fs, 0, family.as_deref());
-        let (chip_pad, seg_gap) = (Edges::xy(5.0 * s, 1.0 * s), 3.0 * s);
+        let chip_pad = Edges::xy(5.0 * s, 1.0 * s);
+        let seg_gap = if pv.is_slot_focus { 2.0 * s } else { 3.0 * s };
 
         let capsule = pv.capsule.as_deref().filter(|c| !c.is_empty());
         let warning = pv.warning.as_deref().filter(|w| !w.is_empty());
         let hint = pv.status_hint.as_deref().filter(|h| !h.is_empty());
+        let is_editing_raw = pv.segments.iter().any(|seg| seg.focus_kind == PreeditSegFocus::EditingRaw);
 
         let chip_w = |txt: Option<&str>| {
             txt.map_or(0.0, |c| self.text_renderer.measure(c, &chip_style).width + chip_pad.l + chip_pad.r + 4.0 * s)
@@ -261,12 +263,51 @@ impl CandidateSceneInput<'_> {
         let show_hint = hint.is_some() && (capsule_w + warning_w + raw_hint_w <= max_w * 0.65 || pv.segments.is_empty());
         let seg_budget = (max_w - capsule_w - warning_w - if show_hint { raw_hint_w } else { 0.0 }).max(28.0 * s);
 
-        let seg_widths: Vec<f32> = pv
+        let seg_texts: Vec<Cow<'_, str>> = pv
             .segments
             .iter()
             .map(|seg| {
-                let extra = if matches!(seg.focus_kind, PreeditSegFocus::None) { 0.0 } else { 5.0 * s };
-                self.text_renderer.measure(&seg.display, &seg_style).width + extra
+                if !pv.is_slot_focus {
+                    Cow::Borrowed(seg.display.as_str())
+                } else {
+                    match seg.focus_kind {
+                        PreeditSegFocus::SlotFocus => {
+                            if seg.surface.is_empty() || seg.surface == seg.display {
+                                Cow::Owned(format!("{}|", seg.display))
+                            } else {
+                                Cow::Owned(format!("{}·{}|", seg.surface, seg.display))
+                            }
+                        }
+                        PreeditSegFocus::EditingRaw => {
+                            if seg.display.is_empty() {
+                                Cow::Borrowed("✎ |")
+                            } else {
+                                Cow::Owned(format!("✎ {}|", seg.display))
+                            }
+                        }
+                        PreeditSegFocus::None | PreeditSegFocus::Pinned => {
+                            if seg.surface.is_empty() {
+                                Cow::Borrowed(seg.display.as_str())
+                            } else {
+                                Cow::Borrowed(seg.surface.as_str())
+                            }
+                        }
+                    }
+                }
+            })
+            .collect();
+
+        let seg_widths: Vec<f32> = pv
+            .segments
+            .iter()
+            .zip(&seg_texts)
+            .map(|(seg, txt)| {
+                let extra = match seg.focus_kind {
+                    PreeditSegFocus::SlotFocus | PreeditSegFocus::EditingRaw => 8.0 * s,
+                    PreeditSegFocus::Pinned => 5.0 * s,
+                    PreeditSegFocus::None => 0.0,
+                };
+                self.text_renderer.measure(txt.as_ref(), &seg_style).width + extra
             })
             .collect();
         let total_seg_w = seg_widths.iter().sum::<f32>() + seg_gap * pv.segments.len().saturating_sub(1) as f32;
@@ -277,7 +318,7 @@ impl CandidateSceneInput<'_> {
             let anchor = pv
                 .segments
                 .iter()
-                .position(|seg| matches!(seg.focus_kind, PreeditSegFocus::LockedSolid | PreeditSegFocus::SoftSuspect | PreeditSegFocus::AmendPreview))
+                .position(|seg| matches!(seg.focus_kind, PreeditSegFocus::SlotFocus | PreeditSegFocus::EditingRaw))
                 .unwrap_or_else(|| pv.segments.len().saturating_sub(1));
             let ell_w = self.text_renderer.measure("…", &seg_style).width + seg_gap;
             let (mut lo, mut hi, mut used) = (anchor, anchor + 1, seg_widths[anchor]);
@@ -318,25 +359,34 @@ impl CandidateSceneInput<'_> {
         if start_idx > 0 {
             row = row.child(make_ell());
         }
-        for seg in &pv.segments[start_idx..end_idx] {
+        for (seg, txt) in pv.segments[start_idx..end_idx].iter().zip(&seg_texts[start_idx..end_idx]) {
             let fg = match seg.focus_kind {
-                PreeditSegFocus::AmendPreview => ok_fg,
-                PreeditSegFocus::LockedSolid => accent,
-                _ => base_color,
+                PreeditSegFocus::SlotFocus => accent,
+                PreeditSegFocus::EditingRaw => amber_fg,
+                PreeditSegFocus::None | PreeditSegFocus::Pinned => base_color,
             };
-            let mut leaf = View::leaf(seg.display.clone(), fg).font_size(fs).font_weight(weight).font_family(family.clone());
-            if !matches!(seg.focus_kind, PreeditSegFocus::None) {
-                leaf = leaf.pad(Edges::xy(2.5 * s, 0.5 * s)).radius(3.0 * s);
-            }
+            let mut leaf = View::leaf(txt.as_ref().to_string(), fg)
+                .font_size(fs)
+                .font_weight(weight)
+                .font_family(family.clone());
             leaf = match seg.focus_kind {
-                PreeditSegFocus::SoftSuspect => leaf.border(accent, (1.25 * s).max(1.0)).dashed_border(true),
-                PreeditSegFocus::LockedSolid => leaf.bg(locked_bg).border(accent, (1.5 * s).max(1.0)),
-                PreeditSegFocus::AmendPreview => leaf.bg(ok_bg),
-                PreeditSegFocus::Pinned => leaf.bg(pinned_bg),
-                PreeditSegFocus::None if seg.suspect_level > 0 => {
-                    leaf.pad(Edges { b: (2.0 * s).max(2.0), ..Edges::default() })
-                        .dotted_underline(warn_fg, (1.5 * s).max(1.0))
-                }
+                PreeditSegFocus::SlotFocus => leaf
+                    .pad(Edges::xy(3.5 * s, 0.5 * s))
+                    .radius(3.0 * s)
+                    .bg(focus_bg)
+                    .border(accent, (1.5 * s).max(1.0)),
+                PreeditSegFocus::EditingRaw => leaf
+                    .pad(Edges::xy(3.5 * s, 0.5 * s))
+                    .radius(3.0 * s)
+                    .bg(amber_bg)
+                    .border(amber_fg, (1.5 * s).max(1.0)),
+                PreeditSegFocus::Pinned => leaf
+                    .pad(Edges::xy(2.5 * s, 0.5 * s))
+                    .radius(3.0 * s)
+                    .bg(pinned_bg),
+                PreeditSegFocus::None if seg.suspect_level > 0 => leaf
+                    .pad(Edges { b: (2.0 * s).max(2.0), ..Edges::default() })
+                    .dotted_underline(amber_fg, (1.5 * s).max(1.0)),
                 PreeditSegFocus::None => leaf,
             };
             row = row.child(leaf);
@@ -345,10 +395,11 @@ impl CandidateSceneInput<'_> {
             row = row.child(make_ell());
         }
         if let Some(cap) = capsule {
-            row = row.child(make_chip(cap, accent, locked_bg));
+            let (fg, bg) = if is_editing_raw { (amber_fg, amber_bg) } else { (accent, focus_bg) };
+            row = row.child(make_chip(cap, fg, bg));
         }
         if let Some(warn) = warning {
-            row = row.child(make_chip(warn, warn_fg, warn_bg));
+            row = row.child(make_chip(warn, amber_fg, amber_bg));
         }
         if show_hint && let Some(h) = hint {
             row = row.child(View::leaf(h, dim_color).font_size(hint_fs).font_family(family).margin(Edges { l: 4.0 * s, ..Edges::default() }));
@@ -640,7 +691,8 @@ impl CandidateScene {
         let displays: Vec<Cow<'_, str>> = order.iter().map(|(_, c)| visible_whitespace(&c.text)).collect();
         let gap_w = if list_vertical { 0.0 } else { box_gap };
 
-        let (cand_metrics, cand_comment_w): (Vec<(f32, f32)>, Vec<(f32, f32)>) = order
+        type FloatPairVec = Vec<(f32, f32)>;
+        let (cand_metrics, cand_comment_w): (FloatPairVec, FloatPairVec) = order
             .iter()
             .zip(&displays)
             .map(|((i, cand), display)| {
@@ -1008,53 +1060,137 @@ mod tests {
     }
 
     #[test]
-    fn structured_preedit_view_renders_suspect_focus_capsule_warning_and_elision() {
+    fn structured_preedit_view_renders_normal_slot_focus_editing_raw_and_elision() {
         let (theme, text, opts) = (wind_theme::Resolved::default(), MockText::new("", 16.0).unwrap(), CandidateSceneOptions::default());
         let cands = [cand("开设账号", &[])];
-        let seg = |d: &str, suspect: u8, focus: PreeditSegFocus| PreeditSegView { display: d.into(), suspect_level: suspect, focus_kind: focus };
-        let pv = PreeditView {
+        let seg = |d: &str, surf: &str, suspect: u8, focus: PreeditSegFocus| PreeditSegView {
+            display: d.into(),
+            surface: surf.into(),
+            suspect_level: suspect,
+            focus_kind: focus,
+        };
+
+        // 1. Normal mode (`is_slot_focus == false`): renders raw codes + dotted underline + pinned + relay hint.
+        let pv_normal = PreeditView {
             segments: vec![
-                seg("开", 1, PreeditSegFocus::None),
-                seg("发", 2, PreeditSegFocus::SoftSuspect),
-                seg("账", 0, PreeditSegFocus::LockedSolid),
-                seg("号", 0, PreeditSegFocus::AmendPreview),
-                seg("吗", 0, PreeditSegFocus::Pinned),
+                seg("ka", "开", 1, PreeditSegFocus::None),
+                seg("fa", "设", 0, PreeditSegFocus::Pinned),
+                seg("zh", "账", 0, PreeditSegFocus::None),
             ],
-            capsule: Some("+补码 s_".into()),
-            status_hint: Some("选字钉死 · Space 上屏".into()),
+            is_slot_focus: false,
+            capsule: None,
+            status_hint: Some("→ 改「账」 · 已钉死 1 处".into()),
+            warning: None,
+            force_show_in_window: true,
+        };
+        let mut scene = CandidateScene;
+        let normal_root = scene.build_tree(&base_inp(&cands, "ka fa zh", Some(&pv_normal), &theme, &text, &opts));
+        let mut normal_nodes = Vec::new();
+        collect(&normal_root, &mut normal_nodes);
+        assert!(normal_nodes.iter().any(|v| v.text.as_deref() == Some("ka") && v.dotted_underline.is_some()));
+        assert!(normal_nodes.iter().any(|v| v.text.as_deref() == Some("fa") && v.bg.is_some()));
+        assert!(normal_nodes.iter().any(|v| v.text.as_deref() == Some("zh")));
+        assert!(normal_nodes.iter().any(|v| v.text.as_deref() == Some("→ 改「账」 · 已钉死 1 处")));
+
+        // 2. SlotFocus mode (`is_slot_focus == true`): renders full Chinese sentence context + `[字·码|]`
+        //    + fallback to display when surface is empty + pinned highlight.
+        let pv_slot = PreeditView {
+            segments: vec![
+                seg("ka", "开", 0, PreeditSegFocus::Pinned),
+                seg("fas", "设", 0, PreeditSegFocus::SlotFocus),
+                seg("zh", "账", 1, PreeditSegFocus::None),
+                seg("ho", "", 0, PreeditSegFocus::None),
+            ],
+            is_slot_focus: true,
+            capsule: Some("+s".into()),
+            status_hint: Some("1-9选字 · ⌫改码 · Space上屏".into()),
             warning: Some("该码未命中".into()),
             force_show_in_window: true,
         };
-        let inp = base_inp(&cands, "ka fa zh ho ma", Some(&pv), &theme, &text, &opts);
-        let mut scene = CandidateScene;
-        let root = scene.build_tree(&inp);
-        let mut nodes = Vec::new();
-        collect(&root, &mut nodes);
-        assert!(nodes.iter().any(|v| v.text.as_deref() == Some("开") && v.dotted_underline.is_some()));
-        assert!(nodes.iter().any(|v| v.text.as_deref() == Some("发") && v.dashed_border && v.border.is_some()));
-        assert!(nodes.iter().any(|v| v.text.as_deref() == Some("账") && !v.dashed_border && v.border.is_some()));
-        assert!(nodes.iter().any(|v| v.text.as_deref() == Some("号") && v.bg.is_some()));
-        assert!(nodes.iter().any(|v| v.text.as_deref() == Some("吗") && (v.bg.is_some() || v.border.is_some())));
-        for expected in ["+补码 s_", "该码未命中", "选字钉死 · Space 上屏"] {
-            assert!(nodes.iter().any(|v| v.text.as_deref() == Some(expected)));
+        let inp_slot = base_inp(&cands, "ka fas zh ho", Some(&pv_slot), &theme, &text, &opts);
+        let slot_root = scene.build_tree(&inp_slot);
+        let mut slot_nodes = Vec::new();
+        collect(&slot_root, &mut slot_nodes);
+        assert!(slot_nodes.iter().any(|v| v.text.as_deref() == Some("开") && v.bg.is_some()));
+        assert!(slot_nodes.iter().any(|v| v.text.as_deref() == Some("设·fas|") && !v.dashed_border && v.border.is_some() && v.bg.is_some()));
+        assert!(slot_nodes.iter().any(|v| v.text.as_deref() == Some("账") && v.dotted_underline.is_some()));
+        assert!(slot_nodes.iter().any(|v| v.text.as_deref() == Some("ho")));
+        for expected in ["+s", "该码未命中", "1-9选字 · ⌫改码 · Space上屏"] {
+            assert!(slot_nodes.iter().any(|v| v.text.as_deref() == Some(expected)));
         }
 
-        let frame = scene.layout(&inp, false);
+        let frame = scene.layout(&inp_slot, false);
         let (w, h) = frame.size();
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         scene.paint(&frame, &mut bgra, &text);
         assert!(bgra.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
 
-        let long_pv = PreeditView {
-            segments: (0..24).map(|i| seg(&format!("字{i}"), 0, if i == 18 { PreeditSegFocus::LockedSolid } else { PreeditSegFocus::None })).collect(),
-            capsule: Some("锁格".into()), status_hint: None, warning: None, force_show_in_window: true,
+        // 3. EditingRaw mode: non-empty (`✎ f|`) and empty (`✎ |`) with warm amber border + fill.
+        let pv_edit = PreeditView {
+            segments: vec![
+                seg("ka", "开", 0, PreeditSegFocus::None),
+                seg("f", "", 0, PreeditSegFocus::EditingRaw),
+                seg("", "", 0, PreeditSegFocus::EditingRaw),
+            ],
+            is_slot_focus: true,
+            capsule: Some("改码".into()),
+            status_hint: Some("敲字母补码 · 再⌫删字 · Esc还原".into()),
+            warning: None,
+            force_show_in_window: true,
         };
-        let narrow = CandidateSceneInput { preedit_view: Some(&long_pv), screen_extent_px: Some((260, 1080)), ..inp };
+        let edit_root = scene.build_tree(&base_inp(&cands, "ka f", Some(&pv_edit), &theme, &text, &opts));
+        let mut edit_nodes = Vec::new();
+        collect(&edit_root, &mut edit_nodes);
+        assert!(edit_nodes.iter().any(|v| v.text.as_deref() == Some("✎ f|") && !v.dashed_border && v.border.is_some() && v.bg.is_some()));
+        assert!(edit_nodes.iter().any(|v| v.text.as_deref() == Some("✎ |") && !v.dashed_border && v.border.is_some() && v.bg.is_some()));
+        assert!(edit_nodes.iter().any(|v| v.text.as_deref() == Some("改码")));
+
+        // 4. Long-sentence ellipsization anchors `SlotFocus` / `EditingRaw` near center.
+        let long_pv = PreeditView {
+            segments: (0..24)
+                .map(|i| {
+                    seg(
+                        &format!("c{i}"),
+                        &format!("字{i}"),
+                        0,
+                        if i == 18 { PreeditSegFocus::SlotFocus } else { PreeditSegFocus::None },
+                    )
+                })
+                .collect(),
+            is_slot_focus: true,
+            capsule: Some("改字".into()),
+            status_hint: None,
+            warning: None,
+            force_show_in_window: true,
+        };
+        let narrow = CandidateSceneInput {
+            preedit_view: Some(&long_pv),
+            screen_extent_px: Some((260, 1080)),
+            ..inp_slot
+        };
         let narrow_root = scene.build_tree(&narrow);
         let mut narrow_nodes = Vec::new();
         collect(&narrow_root, &mut narrow_nodes);
-        for expected in ["字18", "…", "锁格"] {
+        for expected in ["字18·c18|", "…", "改字"] {
             assert!(narrow_nodes.iter().any(|v| v.text.as_deref() == Some(expected)));
         }
+
+        // 5. English/equal-surface span in SlotFocus avoids duplicate `rust·rust|`.
+        let pv_en = PreeditView {
+            segments: vec![
+                seg("ka", "开", 0, PreeditSegFocus::None),
+                seg("rust", "rust", 0, PreeditSegFocus::SlotFocus),
+            ],
+            is_slot_focus: true,
+            capsule: Some("改字".into()),
+            status_hint: None,
+            warning: None,
+            force_show_in_window: true,
+        };
+        let en_root = scene.build_tree(&base_inp(&cands, "ka rust", Some(&pv_en), &theme, &text, &opts));
+        let mut en_nodes = Vec::new();
+        collect(&en_root, &mut en_nodes);
+        assert!(en_nodes.iter().any(|v| v.text.as_deref() == Some("rust|")));
+        assert!(!en_nodes.iter().any(|v| v.text.as_deref() == Some("rust·rust|")));
     }
 }

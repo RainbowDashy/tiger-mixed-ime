@@ -30,9 +30,9 @@ object HardwareKeys {
             KeyEvent.KEYCODE_SPACE -> return Mapped(KeyAction.Space, false)
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> return Mapped(KeyAction.Enter, false)
             KeyEvent.KEYCODE_DEL -> return Mapped(KeyAction.Backspace, false)
-            KeyEvent.KEYCODE_TAB -> return if (shifted) null else Mapped(KeyAction.Tab, false)
-            KeyEvent.KEYCODE_DPAD_LEFT -> return if (shifted) null else Mapped(KeyAction.Left, false)
-            KeyEvent.KEYCODE_DPAD_RIGHT -> return if (shifted) null else Mapped(KeyAction.Right, false)
+            KeyEvent.KEYCODE_TAB -> return Mapped(if (shifted) KeyAction.ShiftTab else KeyAction.Tab, false)
+            KeyEvent.KEYCODE_DPAD_LEFT -> return Mapped(if (shifted) KeyAction.ShiftLeft else KeyAction.Left, false)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> return Mapped(if (shifted) KeyAction.ShiftRight else KeyAction.Right, false)
             KeyEvent.KEYCODE_ESCAPE -> return Mapped(KeyAction.Escape, false)
         }
         if (unicodeChar <= 0 || unicodeChar > 0x7E) return null
@@ -46,12 +46,15 @@ object HardwareKeys {
     }
 
     /**
-     * 仅在 `composing == true` 时进入补码状态机的物理键；空预编辑态必须严格透传给宿主应用
-     * （不截获焦点切换 Tab、光标左右键与宿主 Esc）。
+     * 仅在 `composing == true` 时进入句中改字状态机的物理键；空预编辑态必须严格透传给宿主应用
+     * （不截获焦点切换 Tab / Shift+Tab、光标左右键 / 选区 Shift+←/→ 与宿主 Esc）。
      */
     fun isComposingOnlyAction(action: KeyAction): Boolean =
         action == KeyAction.Tab ||
+            action == KeyAction.ShiftTab ||
             action == KeyAction.Left ||
             action == KeyAction.Right ||
+            action == KeyAction.ShiftLeft ||
+            action == KeyAction.ShiftRight ||
             action == KeyAction.Escape
 }

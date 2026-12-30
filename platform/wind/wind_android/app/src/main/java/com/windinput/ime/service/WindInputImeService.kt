@@ -93,9 +93,6 @@ class WindInputImeService :
     /** 引擎侧是否有未上屏的编码（来自候选帧的 preedit 非空） */
     private var composing = false
 
-    /** Hex 左滑连删起始时是否处于组码态：同一手势把编码删空后不再溢出删宿主正文 */
-    private var hexSwipeStartedComposing = false
-
     /** 设置里的「退格滑动手势」开关：键盘与各面板的退格键共用 */
     private var backspaceSwipeOn = true
 
@@ -536,7 +533,7 @@ class WindInputImeService :
         if (!hardKeyboardOnly && !isInputViewShown) return false
         val mapped = HardwareKeys.map(keyCode, event.getUnicodeChar(event.metaState), event.metaState)
             ?: return false
-        // 空预编辑态 Tab / ← / → / Esc 严格透传交还宿主应用（切焦点、移光标、宿主退出）
+        // 空预编辑态 Tab / Shift+Tab / ← / → / Shift+← / Shift+→ / Esc 严格透传交还宿主应用
         if (!composing && HardwareKeys.isComposingOnlyAction(mapped.action)) return false
         return engineKey(mapped.action, mapped.shifted, KeySource.PHYSICAL)
     }
@@ -606,6 +603,8 @@ class WindInputImeService :
         if (!restarting) editorSession++
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
         lastInlinePreedit = ""
+        currentAmendUi = AmendUiState.NONE
+        barView?.resetSentenceEditor()
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
         clearGlideState()
         // 先定学习开关再给焦点：焦点一到，引擎就可能开始记东西
@@ -664,8 +663,8 @@ class WindInputImeService :
             enterLabel = enterActionLabel(info)
         }
         barView?.candidateBarMode = candidateBarMode()
-        barView?.candidateBar?.textSizeSp = userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat()
-        barView?.candidateBar?.showDividers = userConfig.getBoolean("ui.android.candidate_divider", true)
+        barView?.setCandidateTextSizeSp(userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat())
+        barView?.setCandidateShowDividers(userConfig.getBoolean("ui.android.candidate_divider", true))
         barView?.showPageNo = userConfig.getBoolean("ui.android.candidate_page_no", false)
         barView?.iconChip = userConfig.getBoolean("ui.android.toolbar_icon_chip", false)
         // 输入视图可能刚重建（配色变了），无痕标记跟着重设
@@ -779,6 +778,8 @@ class WindInputImeService :
      */
     private fun abandonComposition() {
         clearGlideState()
+        currentAmendUi = AmendUiState.NONE
+        barView?.resetSentenceEditor()
         session.reset()
         currentInputConnection?.let(::clearInlineComposition)
     }
@@ -849,6 +850,8 @@ class WindInputImeService :
     override fun onFinishInput() {
         consumedHardKeys.clear()
         clearGlideState()
+        currentAmendUi = AmendUiState.NONE
+        barView?.resetSentenceEditor()
         session.focusLost()
         super.onFinishInput()
     }
@@ -871,6 +874,8 @@ class WindInputImeService :
         directInput = isPasswordField(info)
         if (directInput) {
             clearGlideState()
+            currentAmendUi = AmendUiState.NONE
+            barView?.resetSentenceEditor()
             session.reset()
         }
 
@@ -1139,8 +1144,19 @@ class WindInputImeService :
      */
     private fun engineKey(action: KeyAction, shifted: Boolean, source: KeySource = KeySource.TOUCH): Boolean {
         if (directInput) return false
+        when (action) {
+            KeyAction.Escape -> barView?.notifyAmendCancel()
+            is KeyAction.Text -> barView?.notifyNormalInputOrBackspace(currentAmendUi.isAmending)
+            KeyAction.Backspace -> barView?.markNormalInputOrBackspacePending(currentAmendUi.isAmending)
+            KeyAction.Space, KeyAction.Enter -> barView?.resetSentenceEditor()
+            else -> Unit
+        }
         if (action is KeyAction.Text && latinInput && !composing && action.char in AUTO_SPACE_PUNCT) reportPrecedingText()
-        return session.keyPressed(action, shifted, source)
+        val consumed = session.keyPressed(action, shifted, source)
+        if (!consumed && action == KeyAction.Backspace) {
+            barView?.resetSentenceEditor()
+        }
+        return consumed
     }
 
     /** Hex 5·5 功能键上滑动作 */
@@ -1148,13 +1164,8 @@ class WindInputImeService :
         when (name) {
             "symbol_page" -> onKeyAction(KeyAction.SymbolPage, shifted = false)
             "symbol_layer" -> keyboardWindow?.keyboardView?.setLayer(KeyboardLayer.SYMBOLS)
+            "amend_jump" -> if (composing) onTriggerAmend()
         }
-    }
-
-    override fun onHexSwipeDelete(firstStep: Boolean) {
-        if (firstStep) hexSwipeStartedComposing = composing
-        if (hexSwipeStartedComposing && !composing) return
-        onKeyAction(KeyAction.Backspace, shifted = false)
     }
 
     override fun onKeyAction(action: KeyAction, shifted: Boolean) {
@@ -1236,12 +1247,14 @@ class WindInputImeService :
     override fun onExitAmendCapsule() {
         if (directInput || !composing) return
         clearGlideState()
+        barView?.notifyAmendConfirm(currentAmendUi.isAmending)
         session.exitAmendCapsule()
     }
 
     override fun onCancelAmend() {
         if (directInput || !composing) return
         clearGlideState()
+        barView?.notifyAmendCancel()
         session.cancelAmend()
     }
 
@@ -1465,6 +1478,7 @@ class WindInputImeService :
             }
             return
         }
+        barView?.notifyCandidateTapped(currentAmendUi.isAmending)
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
     }
 
@@ -1762,10 +1776,17 @@ class WindInputImeService :
         }
     }
 
-    /** 空格滑动移光标 */
+    /** 空格 / 蜂巢网格横向滑动：组码态移动句中改字游标并展开编辑器，空闲态移动宿主文本光标 */
     override fun onCursorMove(delta: Int) {
         if (delta == 0) return
         clearGlideState()
+        if (composing && !directInput) {
+            val action = if (delta > 0) KeyAction.Right else KeyAction.Left
+            repeat(kotlin.math.abs(delta)) {
+                if (composing) engineKey(action, shifted = false, source = KeySource.TOUCH)
+            }
+            return
+        }
         val keyCode =
             if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(keyCode) }
@@ -2116,6 +2137,7 @@ class WindInputImeService :
     }
 
     override fun onExpandedCandidateSelected(index: Int, expectedText: String) {
+        barView?.notifyCandidateTapped(currentAmendUi.isAmending)
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
         windowManager?.showKeyboard()
     }

@@ -29,12 +29,12 @@ fn blocked_by_exclusive_fullscreen(what: &str) -> bool {
 pub(crate) fn normalize_candidate_preedit(
     preedit: String,
     preedit_host_owned: bool,
-    preedit_view: Option<PreeditView>,
+    preedit_view: Option<Box<PreeditView>>,
 ) -> (String, Option<PreeditView>) {
     let show_structured = preedit_view
-        .as_ref()
+        .as_deref()
         .is_some_and(|pv| !pv.is_empty() && (!preedit_host_owned || pv.force_show_in_window));
-    let eff_view = show_structured.then_some(preedit_view).flatten();
+    let eff_view = show_structured.then_some(preedit_view).flatten().map(|b| *b);
     let eff_preedit = if preedit_host_owned && !show_structured { String::new() } else { preedit };
     (eff_preedit, eff_view)
 }

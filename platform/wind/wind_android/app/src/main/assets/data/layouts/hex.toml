@@ -1,8 +1,9 @@
 # Hex 5·5（Typewise 风格竖屏六边形蜂巢布局，7 行 × 5 键；语法说明见 qwerty.toml）
 #
-# 右侧独立退格键（兼容 FUTO 英文滑行模式，同时在中文模式下保留全局左滑退格、右滑恢复）；
+# 右侧独立退格键（保留退格单击/连删/左滑清空/上滑恢复），全局左右滑动移动光标 / 句中改字；
 # 26 字母按奇偶行交错排列（偶数行偏移 0.0、奇数行偏移 0.5）。
 # 功能键附加滑动动作通过 up_func 绑定到 KeyDef.upFunc：
+#   空格 上滑 = amend_jump（组码态跳疑点改字，空闲态隐藏）
 #   ⇧ 上滑 = caps_lock（大写锁定）
 #   中英 上滑 = symbol_page（分类符号页）
 #   123 默认九宫格数字键盘，上滑 = symbol_layer（全键盘数字 / 符号）
@@ -34,7 +35,7 @@ key = [
   { text = "f", swipe_up = "#" },
   { text = "h", swipe_up = "\"" },
   { text = "k", swipe_up = ";" },
-  { label = "空格", action = "space" },
+  { label = "空格", action = "space", up_func = "amend_jump" },
 ]
 
 [[rows]]

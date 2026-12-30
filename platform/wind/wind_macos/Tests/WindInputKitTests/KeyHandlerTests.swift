@@ -161,4 +161,40 @@ final class KeyHandlerTests: XCTestCase {
         XCTAssertEqual(payload.keyCode, 0xBF)
         XCTAssertEqual(payload.modifiers, 0x0001)
     }
+
+    func testEncodeKeyEvent_SlotFocusShiftNavAndBracketsPreserveModifiers() throws {
+        // Shift+Tab (macOS delivers backtab \u{19} with keyCode 0x30)
+        let shiftTab = try makeKeyEvent(mods: .shift, chars: "\u{19}", raw: "\u{19}", code: 0x30)
+        let shiftTabPayload = try BinaryCodec.decodeKeyEventPayload(
+            try XCTUnwrap(KeyHandler.encodeKeyEvent(shiftTab, seq: 8)).subdata(in: 8..<24))
+        XCTAssertEqual(shiftTabPayload.keyCode, 0x09)
+        XCTAssertEqual(shiftTabPayload.modifiers, 0x0001)
+
+        // Shift+Left and Shift+Right (macOS arrow keys also carry .numericPad + .function)
+        let arrowMods: NSEvent.ModifierFlags = [.shift, .numericPad, .function]
+        let shiftLeft = try makeKeyEvent(mods: arrowMods, chars: "\u{F702}", raw: "\u{F702}", code: 0x7B)
+        let shiftLeftPayload = try BinaryCodec.decodeKeyEventPayload(
+            try XCTUnwrap(KeyHandler.encodeKeyEvent(shiftLeft, seq: 9)).subdata(in: 8..<24))
+        XCTAssertEqual(shiftLeftPayload.keyCode, 0x25)
+        XCTAssertEqual(shiftLeftPayload.modifiers, 0x0001)
+
+        let shiftRight = try makeKeyEvent(mods: arrowMods, chars: "\u{F703}", raw: "\u{F703}", code: 0x7C)
+        let shiftRightPayload = try BinaryCodec.decodeKeyEventPayload(
+            try XCTUnwrap(KeyHandler.encodeKeyEvent(shiftRight, seq: 10)).subdata(in: 8..<24))
+        XCTAssertEqual(shiftRightPayload.keyCode, 0x27)
+        XCTAssertEqual(shiftRightPayload.modifiers, 0x0001)
+
+        // `[` and `]` boundary nudge keys
+        let lbr = try makeKeyEvent(mods: [], chars: "[", raw: "[", code: 0x21)
+        let lbrPayload = try BinaryCodec.decodeKeyEventPayload(
+            try XCTUnwrap(KeyHandler.encodeKeyEvent(lbr, seq: 11)).subdata(in: 8..<24))
+        XCTAssertEqual(lbrPayload.keyCode, 0xDB)
+        XCTAssertEqual(lbrPayload.modifiers, 0)
+
+        let rbr = try makeKeyEvent(mods: [], chars: "]", raw: "]", code: 0x1E)
+        let rbrPayload = try BinaryCodec.decodeKeyEventPayload(
+            try XCTUnwrap(KeyHandler.encodeKeyEvent(rbr, seq: 12)).subdata(in: 8..<24))
+        XCTAssertEqual(rbrPayload.keyCode, 0xDD)
+        XCTAssertEqual(rbrPayload.modifiers, 0)
+    }
 }

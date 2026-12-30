@@ -309,7 +309,8 @@ class CandidateBarView(context: Context) : View(context) {
         }
 
         val viewportW = width.toFloat()
-        val basePx = textSizeSp * density
+        val heightCapPx = if (barHeightPx > 0) (barHeightPx * 0.72f).coerceAtLeast(10f * density) else Float.MAX_VALUE
+        val basePx = minOf(textSizeSp * density, heightCapPx)
         applyPaintSize(basePx)
 
         val firstTextW = itemTextWidth(0)
@@ -332,7 +333,7 @@ class CandidateBarView(context: Context) : View(context) {
         } else {
             val fit = CandidateBarLayout.computeHorizontalFit(
                 baseTextPx = basePx,
-                minTextPx = CandidateBarLayout.MIN_HORIZONTAL_SP * density,
+                minTextPx = minOf(CandidateBarLayout.MIN_HORIZONTAL_SP * density, basePx),
                 candidateCount = candidates.size,
                 firstTextWidthPx = firstTextW,
                 secondTextWidthPx = secondTextW,
@@ -442,7 +443,9 @@ class CandidateBarView(context: Context) : View(context) {
     }
 
     private fun horizontalPill(screenLeft: Float, screenRight: Float): RectF {
-        val pillH = (barHeightPx - 10 * density).coerceIn(28 * density, 38 * density)
+        val maxPillH = (barHeightPx - 4 * density).coerceAtLeast(1f)
+        val minPillH = minOf(28 * density, maxPillH)
+        val pillH = (barHeightPx - 10 * density).coerceIn(minPillH, minOf(38 * density, maxPillH))
         val pad = (barHeightPx - pillH) / 2f
         pillRect.set(screenLeft + pillInsetH, pad, screenRight - pillInsetH, barHeightPx - pad)
         return pillRect

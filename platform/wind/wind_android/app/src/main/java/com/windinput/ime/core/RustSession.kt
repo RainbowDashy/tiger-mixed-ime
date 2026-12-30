@@ -137,9 +137,8 @@ class RustSession(
                 suspectLevel = seg.suspectLevel.toInt(),
                 focusKind = when (seg.focusKind) {
                     uniffi.wind_android.PreeditFocusKind.NONE -> PreeditFocusKind.NONE
-                    uniffi.wind_android.PreeditFocusKind.SOFT_SUSPECT -> PreeditFocusKind.SOFT_SUSPECT
-                    uniffi.wind_android.PreeditFocusKind.LOCKED_SOLID -> PreeditFocusKind.LOCKED_SOLID
-                    uniffi.wind_android.PreeditFocusKind.AMEND_PREVIEW -> PreeditFocusKind.AMEND_PREVIEW
+                    uniffi.wind_android.PreeditFocusKind.SLOT_FOCUS -> PreeditFocusKind.SLOT_FOCUS
+                    uniffi.wind_android.PreeditFocusKind.EDITING_RAW -> PreeditFocusKind.EDITING_RAW
                     uniffi.wind_android.PreeditFocusKind.PINNED -> PreeditFocusKind.PINNED
                 },
                 spanIndex = seg.spanIndex?.toInt(),
@@ -149,10 +148,7 @@ class RustSession(
             AmendUiState(
                 phase = when (info.phase) {
                     uniffi.wind_android.AmendPhase.NORMAL -> AmendPhase.NORMAL
-                    uniffi.wind_android.AmendPhase.SLOT_EMPTY -> AmendPhase.SLOT_EMPTY
-                    uniffi.wind_android.AmendPhase.CAPSULE_AUX1 -> AmendPhase.CAPSULE_AUX1
-                    uniffi.wind_android.AmendPhase.CAPSULE_AUX2_HOLD -> AmendPhase.CAPSULE_AUX2_HOLD
-                    uniffi.wind_android.AmendPhase.LOCKED_FOCUS -> AmendPhase.LOCKED_FOCUS
+                    uniffi.wind_android.AmendPhase.SLOT_FOCUS -> AmendPhase.SLOT_FOCUS
                 },
                 auxKeys = info.auxKeys,
                 focusSpanIndex = info.focusSpanIndex?.toInt(),
@@ -160,6 +156,10 @@ class RustSession(
                 warning = info.warning,
                 digitPinsOnly = info.digitPinsOnly,
                 canAmend = info.canAmend,
+                focusSurface = info.focusSurface,
+                focusRawCode = info.focusRawCode,
+                editingRaw = info.editingRaw,
+                resumeNextSurface = info.resumeNextSurface,
             )
 
         private fun toUiStatus(status: uniffi.wind_android.InputStatus): UiEvent.Status =
@@ -372,8 +372,11 @@ class RustSession(
             KeyAction.Backspace -> uniffi.wind_android.PressKey.Backspace
             KeyAction.Enter -> uniffi.wind_android.PressKey.Enter
             KeyAction.Tab -> uniffi.wind_android.PressKey.Tab
+            KeyAction.ShiftTab -> uniffi.wind_android.PressKey.ShiftTab
             KeyAction.Left -> uniffi.wind_android.PressKey.Left
             KeyAction.Right -> uniffi.wind_android.PressKey.Right
+            KeyAction.ShiftLeft -> uniffi.wind_android.PressKey.ShiftLeft
+            KeyAction.ShiftRight -> uniffi.wind_android.PressKey.ShiftRight
             KeyAction.Escape -> uniffi.wind_android.PressKey.Escape
             else -> return false
         }

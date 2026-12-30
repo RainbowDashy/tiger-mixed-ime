@@ -1003,11 +1003,6 @@ impl IncrementalDecodeCache {
     #[inline]
     pub(crate) fn last_output_ref(&self) -> Option<&DecodeOutput> { self.exact.last_output_ref() }
 
-    #[inline]
-    pub(crate) fn neural_scratch_mut(&mut self) -> &mut NeuralScratch {
-        self.neural_scratch.get_or_insert_with(NeuralScratch::default)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn lookup_exact_full(
         &self, segments: &[LatticeSegment], committed_history: &str, config: &DecodeConfig,

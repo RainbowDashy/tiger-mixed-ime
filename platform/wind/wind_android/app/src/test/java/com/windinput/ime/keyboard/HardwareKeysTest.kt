@@ -42,39 +42,54 @@ class HardwareKeysTest {
     }
 
     @Test
-    fun smartAmendNavigationKeysMapWhenUnmodified() {
+    fun smartAmendNavigationKeysMapIncludingShiftChunkNavigation() {
         assertEquals(
             HardwareKeys.Mapped(KeyAction.Tab, false),
             HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, 0),
+        )
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.ShiftTab, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_SHIFT_ON),
         )
         assertEquals(
             HardwareKeys.Mapped(KeyAction.Left, false),
             HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, 0),
         )
         assertEquals(
+            HardwareKeys.Mapped(KeyAction.ShiftLeft, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, KeyEvent.META_SHIFT_ON),
+        )
+        assertEquals(
             HardwareKeys.Mapped(KeyAction.Right, false),
             HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, 0),
+        )
+        assertEquals(
+            HardwareKeys.Mapped(KeyAction.ShiftRight, false),
+            HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, KeyEvent.META_SHIFT_ON),
         )
         assertEquals(
             HardwareKeys.Mapped(KeyAction.Escape, false),
             HardwareKeys.map(KeyEvent.KEYCODE_ESCAPE, 0, 0),
         )
+        // Composing-only guard: strictly pass through when idle (!composing).
         assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Tab))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.ShiftTab))
         assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Left))
         assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Right))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.ShiftLeft))
+        assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.ShiftRight))
         assertTrue(HardwareKeys.isComposingOnlyAction(KeyAction.Escape))
         assertFalse(HardwareKeys.isComposingOnlyAction(KeyAction.Space))
         assertFalse(HardwareKeys.isComposingOnlyAction(KeyAction.Text('a')))
     }
 
     @Test
-    fun modifiedNavigationAndShortcutsAreLeftToTheApp() {
+    fun ctrlAltMetaShortcutsAreLeftToTheApp() {
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_C, 'c'.code, KeyEvent.META_CTRL_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_ALT_ON))
-        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_SHIFT_ON))
-        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, KeyEvent.META_SHIFT_ON))
-        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, KeyEvent.META_SHIFT_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_TAB, '\t'.code, KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_LEFT, 0, KeyEvent.META_CTRL_ON))
+        assertNull(HardwareKeys.map(KeyEvent.KEYCODE_DPAD_RIGHT, 0, KeyEvent.META_ALT_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_ESCAPE, 0, KeyEvent.META_META_ON))
         assertNull(HardwareKeys.map(KeyEvent.KEYCODE_SPACE, ' '.code, KeyEvent.META_META_ON))
     }

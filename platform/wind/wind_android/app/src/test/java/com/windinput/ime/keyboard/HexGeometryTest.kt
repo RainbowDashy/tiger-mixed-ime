@@ -84,9 +84,11 @@ class HexGeometryTest {
         assertEquals('!', byChar.getValue('.').swipeFor(english = false))
 
         // 功能键滑动输出
+        val space = keys.first { it.action == KeyAction.Space }
         val shift = keys.first { it.action == KeyAction.Shift }
         val lang = keys.first { it.action == KeyAction.SwitchLang }
         val numPad = keys.first { it.action == KeyAction.NumberPad }
+        assertEquals("amend_jump", space.upFunc)
         assertEquals("caps_lock", shift.upFunc)
         assertEquals("symbol_page", lang.upFunc)
         assertEquals("symbol_layer", numPad.upFunc)
@@ -379,10 +381,10 @@ class HexGeometryTest {
         assertFalse(HexGeometry.withinTapZone(cell, cell.cx, cell.bounds.bottom + margin + 2f, margin))
     }
 
-    // ── HexSwipeMachine ──
+    // ── HexSwipeMachine（双向水平光标/字位滑动） ──
 
     @Test
-    fun swipeMachineLeftDeletesAndRepeatsEveryStep() {
+    fun swipeMachineScrubsLeftAndRightContinuouslyPerStep() {
         val m = HexSwipeMachine(activatePx = 30f, stepPx = 20f, horizontalRatio = 1.35f)
         assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
         assertFalse(m.isActive)
@@ -397,20 +399,31 @@ class HexGeometryTest {
         assertTrue(m.onMove(160f, 135f).isEmpty())
         assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
 
-        // 左滑越过阈值：锁定 LEFT，发 1 次 Delete，anchor = 165
-        assertEquals(listOf(HexSwipeMachine.Event.Delete), m.onMove(165f, 105f))
+        // 左滑越过阈值：激活 LEFT，发 1 次 CursorLeft，anchor = 165
+        assertEquals(listOf(HexSwipeMachine.Event.CursorLeft), m.onMove(165f, 105f))
         assertEquals(HexSwipeMachine.Direction.LEFT, m.direction)
         assertTrue(m.isActive)
 
         // 再左移不到 stepPx 不重复
         assertTrue(m.onMove(146f, 105f).isEmpty())
-        // 越过 1 个 stepPx（165 - 145 = 20）：发 1 次 Delete，anchor = 145
-        assertEquals(listOf(HexSwipeMachine.Event.Delete), m.onMove(145f, 105f))
-        // 一次跳 2.5 个 stepPx（145 - 95 = 50）：连发 2 次 Delete，anchor = 105
-        assertEquals(listOf(HexSwipeMachine.Event.Delete, HexSwipeMachine.Event.Delete), m.onMove(95f, 105f))
-        // 稍微右滑回退不解锁也不触发 Restore
-        assertTrue(m.onMove(150f, 105f).isEmpty())
-        assertEquals(HexSwipeMachine.Direction.LEFT, m.direction)
+        // 越过 1 个 stepPx（165 - 145 = 20）：发 1 次 CursorLeft，anchor = 145
+        assertEquals(listOf(HexSwipeMachine.Event.CursorLeft), m.onMove(145f, 105f))
+        // 一次跳 2.5 个 stepPx（145 - 95 = 50）：连发 2 次 CursorLeft，anchor = 105
+        assertEquals(
+            listOf(HexSwipeMachine.Event.CursorLeft, HexSwipeMachine.Event.CursorLeft),
+            m.onMove(95f, 105f),
+        )
+
+        // 滑过头后平滑反向右拉：anchor=105，右移不到 stepPx（124 - 105 = 19）不抖动
+        assertTrue(m.onMove(124f, 105f).isEmpty())
+        // 右移满 1 个 stepPx（125 - 105 = 20）：平滑切回 RIGHT 并发 CursorRight，anchor = 125
+        assertEquals(listOf(HexSwipeMachine.Event.CursorRight), m.onMove(125f, 105f))
+        assertEquals(HexSwipeMachine.Direction.RIGHT, m.direction)
+        // 再右移 2.5 个 stepPx（175 - 125 = 50）：连发 2 次 CursorRight，anchor = 165
+        assertEquals(
+            listOf(HexSwipeMachine.Event.CursorRight, HexSwipeMachine.Event.CursorRight),
+            m.onMove(175f, 105f),
+        )
 
         m.reset()
         assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
@@ -419,18 +432,25 @@ class HexGeometryTest {
     }
 
     @Test
-    fun swipeMachineRightRestoresOnceWithoutRepeats() {
+    fun swipeMachineRightStartScrubsRightAndReversesLeftSmoothly() {
         val m = HexSwipeMachine(activatePx = 30f, stepPx = 20f)
         m.onDown(100f, 100f)
-        // 右滑激活：单次 Restore
-        assertEquals(listOf(HexSwipeMachine.Event.Restore), m.onMove(135f, 102f))
+        // 右滑激活：发 1 次 CursorRight，anchor = 135
+        assertEquals(listOf(HexSwipeMachine.Event.CursorRight), m.onMove(135f, 102f))
         assertEquals(HexSwipeMachine.Direction.RIGHT, m.direction)
         assertTrue(m.isActive)
 
-        // 继续右滑或反向左滑都不重复触发
-        assertTrue(m.onMove(250f, 102f).isEmpty())
-        assertTrue(m.onMove(50f, 102f).isEmpty())
-        assertEquals(HexSwipeMachine.Direction.RIGHT, m.direction)
+        // 继续右移 2 个 stepPx（178 - 135 = 43）：发 2 次 CursorRight，anchor = 175
+        assertEquals(
+            listOf(HexSwipeMachine.Event.CursorRight, HexSwipeMachine.Event.CursorRight),
+            m.onMove(178f, 102f),
+        )
+        // 反向左滑 2 个 stepPx（175 - 130 = 45）：平滑反向发 2 次 CursorLeft，anchor = 135
+        assertEquals(
+            listOf(HexSwipeMachine.Event.CursorLeft, HexSwipeMachine.Event.CursorLeft),
+            m.onMove(130f, 102f),
+        )
+        assertEquals(HexSwipeMachine.Direction.LEFT, m.direction)
 
         // 下一次 onDown 自动重置
         m.onDown(100f, 100f)

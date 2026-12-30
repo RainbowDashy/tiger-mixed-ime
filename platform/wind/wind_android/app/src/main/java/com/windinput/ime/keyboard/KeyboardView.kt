@@ -69,13 +69,10 @@ class KeyboardView(context: Context) : View(context) {
         /** 退格下滑过阈值抬手：恢复刚删的内容 */
         fun onBackspaceRestore() = Unit
 
-        /** Hex 全局左滑退格的一步：[firstStep] = 本次左滑的首次触发（用于锁定编码态，避免跨过预编辑误删宿主文本） */
-        fun onHexSwipeDelete(firstStep: Boolean) = onKeyAction(KeyAction.Backspace, false)
-
         /** 有没有可恢复的删除；没有时退格下滑不进恢复（照旧是单击 / 连删） */
         fun canRestoreDeleted(): Boolean = false
 
-        /** 功能键上滑动作（Hex 5·5：`symbol_page`、`symbol_layer`） */
+        /** 功能键上滑动作（Hex 5·5：`symbol_page`、`symbol_layer`、`amend_jump`） */
         fun onKeyFunc(name: String) = Unit
 
         /** 功能键长按（空格 → 按设置切输入法 / 语音；中英键弹不出菜单时退到这里） */
@@ -425,11 +422,8 @@ class KeyboardView(context: Context) : View(context) {
     private var pressedRect: RectF? = null
     private var pressedHexCell: HexCell? = null
 
-    /** 蜂巢模式下手指已漂出点按容差区（抬手不再补单击，但继续等待水平划动激活全局退格/恢复） */
+    /** 蜂巢模式下手指已漂出点按容差区（抬手不再补单击，但继续等待水平划动激活全局光标滑动） */
     private var hexTapCancelled = false
-
-    /** 本次 Hex 左滑退格尚未触发过第一步（用于通知 Service 锁定编码态） */
-    private var hexDeleteFirstStep = true
 
     /**
      * **绘制用**的按下高亮，与手势状态 [pressedKey] 分开。
@@ -529,10 +523,10 @@ class KeyboardView(context: Context) : View(context) {
         return ch in 'a'..'z'
     }
 
-    /** 蜂巢布局全局左滑删除 / 右滑恢复手势机（与空格移光标共存：空格开着移光标时留给光标，其余键走全局划动） */
+    /** 蜂巢布局全局双向横向光标/字位滑动手势机（排除退格键，允许滑过头后平滑反向回拉） */
     private val hexSwipe = HexSwipeMachine(
-        activatePx = 34f * density,
-        stepPx = 30f * density,
+        activatePx = 30f * density,
+        stepPx = 24f * density,
     )
 
     /** 退格键的全部手势（点按 / 连删 / 左滑扩选 / 上滑双选项 / 下滑恢复）见 [BackspaceGesture] */
@@ -646,7 +640,6 @@ class KeyboardView(context: Context) : View(context) {
         backspaceGesture.cancel()
         hexSwipe.reset()
         hexTapCancelled = false
-        hexDeleteFirstStep = true
         popupManager.dismissAll()
         handler.removeCallbacks(clearHighlight)
         handler.removeCallbacks(clearSideHighlight)
@@ -1146,7 +1139,10 @@ class KeyboardView(context: Context) : View(context) {
                     val maxW = rect.width() * 0.78f
                     val measured = smallPaint.measureText(spaceLabel)
                     if (measured > maxW && measured > 0f) smallPaint.textSize *= maxW / measured
-                    drawCentered(canvas, spaceLabel, rect, smallPaint)
+                    val shiftDown = if (hint != null) cell.ry * 0.16f else 0f
+                    smallPaint.getTextBounds(spaceLabel, 0, spaceLabel.length, glyphBounds)
+                    val textY = cell.cy - (smallPaint.ascent() + smallPaint.descent()) / 2f + shiftDown
+                    canvas.drawText(spaceLabel, cell.cx - glyphBounds.exactCenterX(), textY, smallPaint)
                     smallPaint.textSize = 12 * density
                 }
                 key.action == KeyAction.Shift && !splitMode -> {
@@ -1428,7 +1424,6 @@ class KeyboardView(context: Context) : View(context) {
         spaceSwipeActive = false
         lastStepX = x
         hexTapCancelled = false
-        hexDeleteFirstStep = true
         hexSwipe.reset()
         resetGlideState(clearTrail = false)
         val hexIndex = if (isHexActive) HexGeometry.nearestHex(hexCells, x, y) else -1
@@ -1488,7 +1483,7 @@ class KeyboardView(context: Context) : View(context) {
         val dx = x - downX
 
         // 英文滑行优先模式（与 FUTO Keyboard 一致）：从字母键起手移动过阈值即进入滑行，
-        // 优先于字母上滑符号与蜂巢左滑删字（蜂巢英文模式下仍可从非字母键左滑删除）。
+        // 优先于字母上滑符号与蜂巢全局左右滑移光标（蜂巢英文模式下仍可从非字母键左右滑移光标）。
         if (glideEligible) {
             val dist = hypot(dx, dy)
             if (!glideActive) {
@@ -1542,10 +1537,9 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
 
-        // 空格横向滑动：移动光标（步进制，进入后不再出空格）。
-        // 蜂巢模式下若开启空格移光标，空格键保留光标滑动，其余键走全局左滑删除 / 右滑恢复。
+        // 空格横向滑动：移动光标 / 句中改字游标（步进制，进入后不再出空格；纵向优先留给 Hex 空格上滑改字）。
         if (key.action == KeyAction.Space && spaceSwipeEnabled) {
-            if (!spaceSwipeActive && kotlin.math.abs(dx) > swipeActivatePx) {
+            if (!spaceSwipeActive && !swipeShown && abs(dx) > swipeActivatePx && abs(dx) > abs(dy)) {
                 spaceSwipeActive = true
                 cancelTimers()
                 popupManager.dismissAll()
@@ -1554,6 +1548,7 @@ class KeyboardView(context: Context) : View(context) {
             if (spaceSwipeActive) {
                 val steps = ((x - lastStepX) / cursorStepPx).toInt()
                 if (steps != 0) {
+                    if (composing || isHexActive) KeyHaptics.tap(this)
                     listener?.onCursorMove(steps)
                     lastStepX += steps * cursorStepPx
                 }
@@ -1567,10 +1562,10 @@ class KeyboardView(context: Context) : View(context) {
             if (backspaceGesture.isEngaged) return
         }
 
-        // 蜂巢全局左滑退格 / 右滑恢复（未进入气泡、菜单、已上膛上滑或空格移光标时生效；允许抢占未上膛的上滑）
-        val canHexSwipe = isHexActive && backspaceSwipeEnabled &&
+        // 蜂巢全局左右滑移动光标 / 句中改字游标（排除退格键与空格键，允许抢占未上膛的上滑）
+        val canHexSwipe = isHexActive && spaceSwipeEnabled &&
             key.action != KeyAction.Backspace &&
-            !(key.action == KeyAction.Space && spaceSwipeEnabled) &&
+            key.action != KeyAction.Space &&
             !swipeArmed && !spaceSwipeActive
         if (canHexSwipe) {
             val events = hexSwipe.onMove(x, y)
@@ -1668,21 +1663,17 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun processHexSwipeEvents(events: List<HexSwipeMachine.Event>) {
+        if (events.isEmpty()) return
+        var delta = 0
         for (event in events) {
             when (event) {
-                HexSwipeMachine.Event.Delete -> {
-                    KeyHaptics.tap(this)
-                    val first = hexDeleteFirstStep
-                    hexDeleteFirstStep = false
-                    listener?.onHexSwipeDelete(first)
-                }
-                HexSwipeMachine.Event.Restore -> {
-                    if (listener?.canRestoreDeleted() == true) {
-                        KeyHaptics.tap(this)
-                        listener?.onBackspaceRestore()
-                    }
-                }
+                HexSwipeMachine.Event.CursorLeft -> delta -= 1
+                HexSwipeMachine.Event.CursorRight -> delta += 1
             }
+        }
+        if (delta != 0) {
+            KeyHaptics.tap(this)
+            listener?.onCursorMove(delta)
         }
     }
 
@@ -1732,7 +1723,6 @@ class KeyboardView(context: Context) : View(context) {
         resetGlideState(clearTrail = false)
         if (hexSwipe.isActive) {
             hexSwipe.reset()
-            hexDeleteFirstStep = true
             cancelPress()
             return
         }
@@ -1792,10 +1782,11 @@ class KeyboardView(context: Context) : View(context) {
      */
     private fun symbolAction(c: Char): KeyAction = symbolActionFor(c, chinesePunct)
 
-    private fun upFuncLabel(name: String): String = when (name) {
+    private fun upFuncLabel(name: String): String? = when (name) {
         "caps_lock" -> "⇪"
         "symbol_page" -> "符号"
         "symbol_layer" -> "全数"
+        "amend_jump" -> if (composing) "改字" else null
         else -> name
     }
 
@@ -1862,7 +1853,6 @@ class KeyboardView(context: Context) : View(context) {
         backspaceGesture.cancel()
         hexSwipe.reset()
         hexTapCancelled = false
-        hexDeleteFirstStep = true
         cancelTimers()
         popupManager.dismissAll()
         clearPressed()

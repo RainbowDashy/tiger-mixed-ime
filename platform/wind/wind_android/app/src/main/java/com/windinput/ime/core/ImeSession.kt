@@ -104,19 +104,15 @@ data class SchemaEntry(
 /** 预编辑单个码段的视觉状态（镜像核心 `PreeditFocusKind`） */
 enum class PreeditFocusKind {
     NONE,
-    SOFT_SUSPECT,
-    LOCKED_SOLID,
-    AMEND_PREVIEW,
+    SLOT_FOCUS,
+    EDITING_RAW,
     PINNED,
 }
 
-/** 智能隔空补码状态机阶段（镜像核心 `AmendPhase`） */
+/** 2-态字位放大镜补码状态机阶段（镜像核心 `AmendPhase`） */
 enum class AmendPhase {
     NORMAL,
-    SLOT_EMPTY,
-    CAPSULE_AUX1,
-    CAPSULE_AUX2_HOLD,
-    LOCKED_FOCUS,
+    SLOT_FOCUS,
 }
 
 /** 预编辑栏交互码段（与候选字位 1:1 对齐） */
@@ -128,7 +124,7 @@ data class PreeditSegment(
     val spanIndex: Int? = null,
 )
 
-/** 智能隔空补码 UI 摘要（附着于 [UiEvent.Candidates]） */
+/** 2-态字位放大镜补码 UI 摘要（附着于 [UiEvent.Candidates]） */
 data class AmendUiState(
     val phase: AmendPhase = AmendPhase.NORMAL,
     val auxKeys: String = "",
@@ -137,6 +133,10 @@ data class AmendUiState(
     val warning: String? = null,
     val digitPinsOnly: Boolean = false,
     val canAmend: Boolean = false,
+    val focusSurface: String = "",
+    val focusRawCode: String = "",
+    val editingRaw: Boolean = false,
+    val resumeNextSurface: String? = null,
 ) {
     val isAmending: Boolean get() = phase != AmendPhase.NORMAL
 
@@ -263,10 +263,10 @@ interface ImeSession {
         autoSpace: Boolean = true,
     ): Boolean = candidateSelected(index, autoSpace)
 
-    /** 触屏「补码」芯片：启动智能隔空补码或在疑点间轮转（等价物理 `Tab`） */
+    /** 触屏「改字」芯片：启动句中改字或在词块间轮转（等价物理 `Tab`） */
     fun triggerAmend(): Boolean = false
 
-    /** 触屏点击预编辑栏指定字位：直接切入该字位的 `LockedFocus` 实心锁格 */
+    /** 触屏点击预编辑栏或大字瓦片指定字位：直接切入该字位的 `SlotFocus` 放大镜焦点 */
     fun focusAmendSpan(spanIndex: Int): Boolean = false
 
     /** 补码胶囊「✓ / →」按钮：钉死当前 1 码预览并退出胶囊回 `Normal` 续打 */

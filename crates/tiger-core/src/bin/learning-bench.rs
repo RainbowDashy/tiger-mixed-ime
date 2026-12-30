@@ -331,83 +331,41 @@ fn attempt_smart_amend_in_preedit(
         let expected_str = expected_ch.to_string();
         let aux_tail = lookup_aux_tail(engine, expected_ch, &bare_raw, scheme);
         let mut fixed = false;
-        let pick_matching = |s: &SessionSnapshot, allow_char: bool| {
-            s.candidates.iter().position(|c| strip_spaces(&c.text) == active_target_cmp).or_else(|| {
-                allow_char.then(|| s.candidates.iter().position(|c| c.spans.get(span_idx).is_some_and(|sp| sp.surface == expected_str)))?
-            })
-        };
-
-        // Path 1: Global Tab + aux1/aux2 teleportation.
-        if let Some(ref aux) = aux_tail {
-            let aux_chars: Vec<char> = aux.chars().collect();
-            snap = session.handle_key(engine, KeyAction::Tab);
-            actions += 1;
-            if in_phase(&snap, AmendPhase::SlotEmpty) {
-                snap = session.handle_key(engine, KeyAction::Char { ch: aux_chars[0] });
-                actions += 1;
-                if in_phase(&snap, AmendPhase::CapsuleAux1) {
-                    if let Some(ci) = pick_matching(&snap, aux_chars.len() == 1) {
+        // Direct SlotFocus navigation via Tab/Left/Right + optional aux + digit pick.
+        let _ = ensure_normal(session, engine, snap, &mut actions);
+        snap = session.handle_key(engine, KeyAction::FocusAmendSpan { span_index: span_idx });
+        actions += 1;
+        if snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::SlotFocus && u.focus_span_index == Some(span_idx)) {
+            let mut aux_len_typed = 0usize;
+            if let Some(ref aux) = aux_tail {
+                for ch in aux.chars() {
+                    if !in_phase(&snap, AmendPhase::SlotFocus) { break; }
+                    snap = session.handle_key(engine, KeyAction::Char { ch });
+                    actions += 1;
+                    aux_len_typed += 1;
+                }
+            }
+            if !is_in_amend(&snap) {
+                if top1_span_is(&snap, span_idx, &expected_str) {
+                    if aux_len_typed >= 2 { stats.amend_aux2_pins += 1; } else { stats.amend_locked_pins += 1; }
+                    fixed = true;
+                }
+            } else {
+                for page in 0..MAX_SEARCH_PAGES {
+                    if let Some(ci) = snap.candidates.iter().position(|c| c.text == expected_str) {
                         snap = session.handle_key(engine, KeyAction::SelectCandidate { index: ci + 1 });
                         actions += 1;
-                        stats.amend_aux1_pins += 1;
+                        if aux_len_typed == 1 { stats.amend_aux1_pins += 1; } else { stats.amend_locked_pins += 1; }
                         fixed = true;
-                    } else if aux_chars.len() >= 2 {
-                        snap = session.handle_key(engine, KeyAction::Char { ch: aux_chars[1] });
-                        actions += 1;
-                        if in_phase(&snap, AmendPhase::CapsuleAux2Hold) {
-                            if let Some(hi) = pick_matching(&snap, true) {
-                                snap = session.handle_key(engine, KeyAction::SelectCandidate { index: hi + 1 });
-                                actions += 1;
-                                stats.amend_aux2_pins += 1;
-                                fixed = true;
-                            }
-                        } else if !is_in_amend(&snap) && top1_span_is(&snap, span_idx, &expected_str) {
-                            stats.amend_aux2_pins += 1;
-                            fixed = true;
-                        }
+                        break;
                     }
+                    if page + 1 >= MAX_SEARCH_PAGES || snap.page_index + 1 >= snap.total_pages { break; }
+                    snap = session.handle_key(engine, KeyAction::PageNext);
+                    actions += 1;
                 }
             }
         }
-
-        // Path 2: LockedFocus fallback via Left/Right + optional aux + digit pick.
-        if !fixed {
-            let _ = ensure_normal(session, engine, snap, &mut actions);
-            snap = session.handle_key(engine, KeyAction::Left);
-            actions += 1;
-            for _ in 0..(top1.spans.len() + 2) {
-                let Some(cur) = snap.amend_ui.as_ref().filter(|u| u.phase == AmendPhase::LockedFocus).and_then(|u| u.focus_span_index) else { break };
-                if cur == span_idx { break; }
-                snap = session.handle_key(engine, if cur > span_idx { KeyAction::Left } else { KeyAction::Right });
-                actions += 1;
-            }
-            if snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::LockedFocus && u.focus_span_index == Some(span_idx)) {
-                if let Some(ref aux) = aux_tail {
-                    for ch in aux.chars() {
-                        if !in_phase(&snap, AmendPhase::LockedFocus) { break; }
-                        snap = session.handle_key(engine, KeyAction::Char { ch });
-                        actions += 1;
-                    }
-                }
-                if !is_in_amend(&snap) {
-                    if top1_span_is(&snap, span_idx, &expected_str) { stats.amend_locked_pins += 1; fixed = true; }
-                } else {
-                    for page in 0..MAX_SEARCH_PAGES {
-                        if let Some(ci) = snap.candidates.iter().position(|c| c.text == expected_str) {
-                            snap = session.handle_key(engine, KeyAction::SelectCandidate { index: ci + 1 });
-                            actions += 1;
-                            stats.amend_locked_pins += 1;
-                            fixed = true;
-                            break;
-                        }
-                        if page + 1 >= MAX_SEARCH_PAGES || snap.page_index + 1 >= snap.total_pages { break; }
-                        snap = session.handle_key(engine, KeyAction::PageNext);
-                        actions += 1;
-                    }
-                }
-            }
-            snap = ensure_normal(session, engine, snap, &mut actions);
-        }
+        snap = ensure_normal(session, engine, snap, &mut actions);
         if !fixed { break; }
     }
 
