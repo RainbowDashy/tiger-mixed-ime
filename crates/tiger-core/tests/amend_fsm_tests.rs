@@ -230,7 +230,7 @@ fn test_amend_multi_error_chaining_second_edit_zero_net_and_aux2_undo() {
     let esc_undo = s.handle_key(&engine, KeyAction::Escape);
     assert_eq!(esc_undo.mode, InputMode::DualTrack);
     assert_eq!(esc_undo.candidates[0].text, "开发账号");
-    assert!(esc_undo.amend_ui.is_none());
+    assert!(esc_undo.amend_ui.as_ref().is_none_or(|u| u.phase == AmendPhase::Normal && u.pinned_count == 0));
 
     // Re-apply first patch ("设"), then Tab -> Esc clears `last_closed_by_aux2`,
     // so a subsequent Escape clears the entire preedit buffer!
@@ -917,7 +917,8 @@ fn test_review_round1_p0_and_p1_regressions() {
         "P0-1 sync: post-Stage-2 cross-span flip with delta_lm < -3.5 must trigger CapsuleAux2Hold"
     );
 
-    // P0-1 async path: AsyncEngineHost defers aux2 Stage-2 to worker -> Aux2HoldTransition -> poll_refined!
+    // Async path: when background PendingAux2Resolve hits MohuZrm low-conf cross-span guard,
+    // fall back directly to safe `aux1` patch (`丙乙`) in Normal mode without reopening a modal.
     let mohu_host = AsyncEngineHost::new(Arc::new(mohu_eng));
     let msid = mohu_host.create_session(mohu_cfg);
     for ch in "abcd".chars() {
@@ -932,25 +933,18 @@ fn test_review_round1_p0_and_p1_regressions() {
         thread::sleep(Duration::from_millis(5));
     }
     let optimistic_a2 = mohu_host.process_key_fast(msid, KeyAction::Char { ch: 'w' }, false).unwrap();
-    assert_eq!(
-        optimistic_a2.amend_ui.as_ref().map(|u| u.phase),
-        Some(AmendPhase::Normal),
-        "P0-1 async: optimistic Stage-1 aux2 closes to Normal before Stage-2"
-    );
-    let mut held_snap = None;
+    assert_eq!(optimistic_a2.amend_ui.as_ref().map(|u| u.phase), Some(AmendPhase::Normal));
+    let mut refined_a2 = None;
     for _ in 0..40 {
         if let Some(ref_snap) = mohu_host.poll_refined(msid, optimistic_a2.revision) {
-            if ref_snap.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::CapsuleAux2Hold) {
-                held_snap = Some(ref_snap);
-                break;
-            }
+            refined_a2 = Some(ref_snap);
+            break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        held_snap.is_some(),
-        "P0-1 async: worker post-Stage-2 cross-span flip must emit Aux2HoldTransition into CapsuleAux2Hold"
-    );
+    let refined_a2 = refined_a2.expect("async aux2 must settle cleanly to safe aux1 fallback");
+    assert_eq!(refined_a2.amend_ui.as_ref().map(|u| u.phase), Some(AmendPhase::Normal));
+    assert_eq!(refined_a2.candidates[0].text, "丙乙");
 
     // 7. P1-2: Unpolled CapsuleAux1 Stage-2 refinement must NOT alter WYSIWYG digit selection.
     let mut nn_eng = synth_engine();
@@ -1103,7 +1097,8 @@ fn test_review_round2_p0_and_p1_regressions() {
     assert_eq!(cont_e.raw_display, "abcde", "R2-P0-2: unpolled hold must accept continuation letter `e`");
     assert_ne!(cont_e.amend_ui.as_ref().map(|u| u.phase), Some(AmendPhase::CapsuleAux2Hold));
 
-    // (c) R2-P0-2 positive control: AFTER poll_refined acknowledges CapsuleAux2Hold, digit 2 confirms held #2!
+    // (c) Async aux2 hitting MohuZrm Layer-2 guard settles cleanly in Normal to safe aux1 (`丙乙`)
+    //     without reopening a modal behind the user's back.
     let s_polled = host.create_session(mohu_cfg.clone());
     for ch in "abcd".chars() {
         let _ = host.process_key_fast(s_polled, KeyAction::Char { ch }, false).unwrap();
@@ -1117,22 +1112,17 @@ fn test_review_round2_p0_and_p1_regressions() {
         thread::sleep(Duration::from_millis(5));
     }
     let opt_p = host.process_key_fast(s_polled, KeyAction::Char { ch: 'w' }, false).unwrap();
-    let mut polled_hold = None;
+    let mut polled_safe = None;
     for _ in 0..40 {
         if let Some(r) = host.poll_refined(s_polled, opt_p.revision) {
-            if r.amend_ui.as_ref().is_some_and(|u| u.phase == AmendPhase::CapsuleAux2Hold) {
-                polled_hold = Some(r);
-                break;
-            }
+            polled_safe = Some(r);
+            break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(polled_hold.is_some(), "R2-P0-2 control: poll_refined must deliver CapsuleAux2Hold");
-    let confirm_held = host.process_key_fast(s_polled, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-    assert_eq!(
-        confirm_held.candidates[0].text, "甲丁",
-        "R2-P0-2 control: post-poll digit 2 must confirm held candidate 甲丁"
-    );
+    let polled_safe = polled_safe.expect("poll_refined must deliver safe Normal fallback");
+    assert_eq!(polled_safe.amend_ui.as_ref().map(|u| u.phase), Some(AmendPhase::Normal));
+    assert_eq!(polled_safe.candidates[0].text, "丙乙");
 
     // 2. R2-P1-1: Unpolled partial commit after background PendingAux2Resolve moved pin to later span
     //    must NOT double-apply the aux2 correction onto the remaining suffix!

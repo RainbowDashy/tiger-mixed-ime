@@ -632,8 +632,8 @@ mod tests {
         };
         let s0 = mk_span("ko", "测", SpanKind::Primary2, -6.4, -4.8);
         let raw_cands = vec![
-            CandidateView { text: "测试".into(), score: -8.35, confidence: 0.8, comment: None, spans: vec![s0.clone(), mk_span("sp", "试", SpanKind::IncompleteTail, -5.2, -3.6)], consumed_keys: 4, diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false },
-            CandidateView { text: "测".into(), score: -9.35, confidence: 0.0, comment: Some("前段上屏".into()), spans: vec![s0], consumed_keys: 2, diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false },
+            CandidateView { text: "测试".into(), score: -8.35, confidence: 0.8, comment: None, spans: vec![s0.clone(), mk_span("sp", "试", SpanKind::IncompleteTail, -5.2, -3.6)], consumed_keys: 4, diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false, genuine_score: None },
+            CandidateView { text: "测".into(), score: -9.35, confidence: 0.0, comment: Some("前段上屏".into()), spans: vec![s0], consumed_keys: 2, diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false, genuine_score: None },
         ];
         let filtered = filter_full_candidates(&raw_cands, 4);
         assert_eq!(filtered.len(), 1);

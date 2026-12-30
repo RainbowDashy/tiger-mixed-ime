@@ -284,8 +284,8 @@ fn p1_3_hide_never_resurrect_across_gate_and_sync_v5_tombstones() {
             left_cjk: None,
         };
         assert!(
-            gate.record_amend_correction(&amend, &dummy_spans, 1).is_empty(),
-            "LearningWriteGate::record_amend_correction must block hidden preferred surface"
+            gate.plan_amend_correction_with_blocked_neighbors(&amend, &dummy_spans, &[]).is_none(),
+            "LearningWriteGate must block hidden preferred surface"
         );
 
         // Even direct UserStore writes must enforce defense-in-depth Hide never-resurrect!

@@ -399,6 +399,7 @@ impl TigerWasmSandbox {
                                 | KeyAction::Tab
                                 | KeyAction::Left
                                 | KeyAction::Right
+                                | KeyAction::FocusAmendSpan { .. }
                                 | KeyAction::Escape
                                 | KeyAction::Backspace
                                 | KeyAction::PageNext

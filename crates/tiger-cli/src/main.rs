@@ -189,6 +189,10 @@ fn parse_decode_script(script: &str) -> Result<Vec<ScriptStep>, String> {
                     "RET" | "ENTER" => Some(KeyAction::Enter),
                     "PGDN" | "NEXT" => Some(KeyAction::PageNext),
                     "PGUP" | "PREV" => Some(KeyAction::PagePrev),
+                    f if f.starts_with("FOCUS:") => f["FOCUS:".len()..]
+                        .parse::<usize>()
+                        .ok()
+                        .map(|span_index| KeyAction::FocusAmendSpan { span_index }),
                     d if d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9') => {
                         Some(KeyAction::SelectCandidate { index: (d.as_bytes()[0] - b'0') as usize })
                     }
@@ -295,8 +299,8 @@ fn print_decode_step(step_label: &str, snap: &SessionSnapshot) {
                 .map(|w| format!(" warn={w}"))
                 .unwrap_or_default();
             format!(
-                " | amend={phase}(aux='{}', focus={:?}, pinned={}, digit_pins={}{})",
-                ui.aux_keys, ui.focus_span_index, ui.pinned_count, ui.digit_pins_only, warn
+                " | amend={phase}(aux='{}', focus={:?}, pinned={}, digit_pins={}, can_amend={}{})",
+                ui.aux_keys, ui.focus_span_index, ui.pinned_count, ui.digit_pins_only, ui.can_amend, warn
             )
         }
         None => String::new(),

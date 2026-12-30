@@ -207,6 +207,10 @@ pub struct CandidateView {
     /// rather than subtracting scores across incomparable regimes.
     #[serde(default)]
     pub is_regime_fallback: bool,
+    /// Pre-clamping ranking score for presentation-clamped candidates (e.g. surfaced 1-hit drafts)
+    /// so selection learning computes the true score gap without a separate side-channel table.
+    #[serde(skip)]
+    pub genuine_score: Option<f64>,
 }
 
 /// Current inline FSM input mode of the session.
@@ -238,6 +242,8 @@ pub enum PreeditFocusKind {
 pub struct PreeditSegment {
     pub display: String,
     pub raw: String,
+    #[serde(default)]
+    pub surface: String,
     pub style: String,
     pub badge: Option<String>,
     #[serde(default)]
@@ -263,6 +269,7 @@ pub enum KeyAction {
     Tab,
     Left,
     Right,
+    FocusAmendSpan { span_index: usize },
 }
 
 /// Map a character in a replay/batch key sequence into a `KeyAction` (skipping `\r` in CRLF).
@@ -300,6 +307,8 @@ pub struct AmendUiState {
     #[serde(default)]
     pub warning: Option<String>,
     pub digit_pins_only: bool,
+    #[serde(default)]
+    pub can_amend: bool,
 }
 
 /// Outcome of processing a single `KeyAction` on a `Session`.

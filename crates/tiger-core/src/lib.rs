@@ -11,6 +11,7 @@ pub mod learning;
 mod lexicon;
 mod lm;
 pub mod neural;
+pub mod overrides_ui;
 pub mod packs;
 pub mod pool;
 mod session;

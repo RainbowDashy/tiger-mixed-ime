@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use tiger_types::{DecodeConfig, KeyAction, SessionSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
-use tiger_types::{CandidateOverrideEntry, EngineStats, InputScheme, RuntimeStatus};
+use tiger_types::{CandidateOverrideEntry, CandidateView, EngineStats, InputScheme, RuntimeStatus};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::decoder::{effective_store_scoring_revision, IncrementalDecodeCache};
@@ -329,12 +329,6 @@ mod async_host {
         session: Mutex<Session>,
         key_gen: Arc<AtomicU64>,
         worker_cancel_gen: Arc<AtomicU64>,
-        /// True iff the most recent mutation actually applied to `entry.session` produced an
-        /// unacknowledged deferred Stage-1 preview (`neural_pending == true`). Read and written
-        /// strictly while holding `entry.session`, so out-of-order reservation/context interleavings
-        /// or override-only preemptions can never misclassify Stage-1 vs Stage-2 display state
-        /// (R4-#5, R5-#3, R6-#3).
-        stage1_unacked: AtomicBool,
         last_delivered_refined_gen: AtomicU64,
         destroyed: AtomicBool,
         full_slot: (Mutex<FullDecodeSlot>, Condvar),
@@ -613,15 +607,7 @@ mod async_host {
             lock_unpoison(&self.shared.sessions).get(session_id).cloned()
         }
 
-        fn preempt_and_mark_polled(&self, session_id: u64, entry: &SessionEntry) {
-            let my_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
-            self.clear_stale_async_state(session_id, my_gen);
-        }
-
-        /// Preempt any in-flight Stage-2 worker on `entry` without touching `stage1_unacked`
-        /// (which tracks display acknowledgment in session-application order under `entry.session`).
-        fn preempt_preserving_polled(&self, session_id: u64, entry: &SessionEntry) {
+        fn preempt_session(&self, session_id: u64, entry: &SessionEntry) {
             let my_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1;
             entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
             self.clear_stale_async_state(session_id, my_gen);
@@ -670,9 +656,7 @@ mod async_host {
             if !use_pooled {
                 self.reset_pooled_full_cache(session_id, entry, false);
                 let mut session = lock_unpoison(&entry.session);
-                let snap = session.set_config_with_external_full_cache(engine, config, None);
-                entry.stage1_unacked.store(false, Ordering::Release);
-                return snap;
+                return session.set_config_with_external_full_cache(engine, config, None);
             }
             {
                 let (lock, cvar) = &entry.full_slot;
@@ -686,13 +670,7 @@ mod async_host {
             let (mut guard, _) = FullCacheGuard::checkout(&self.shared, entry, session_id, false);
             let snap = {
                 let mut session = lock_unpoison(&entry.session);
-                let snap = session.set_config_with_external_full_cache(
-                    engine,
-                    config,
-                    Some(guard.cache_mut()),
-                );
-                entry.stage1_unacked.store(false, Ordering::Release);
-                snap
+                session.set_config_with_external_full_cache(engine, config, Some(guard.cache_mut()))
             };
             drop(guard);
             snap
@@ -714,7 +692,7 @@ mod async_host {
             *write_unpoison(&self.shared.default_config) = config.clone();
             engine.set_enabled_packs(&config.enabled_packs);
             for (session_id, entry) in self.all_entries() {
-                self.preempt_and_mark_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
                 let _ = self.apply_session_config(session_id, &entry, &engine, config.clone());
             }
             Ok(config)
@@ -753,14 +731,12 @@ mod async_host {
                 *write_unpoison(&self.shared.default_config) = cfg.clone();
             }
             for (session_id, entry) in self.all_entries() {
-                self.preempt_and_mark_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
                 self.reset_pooled_full_cache(session_id, &entry, true);
                 if let Some(cfg) = &new_config {
                     let _ = self.apply_session_config(session_id, &entry, &new_engine, cfg.clone());
                 } else {
-                    let mut session = lock_unpoison(&entry.session);
-                    session.invalidate_decode_cache();
-                    entry.stage1_unacked.store(false, Ordering::Release);
+                    lock_unpoison(&entry.session).invalidate_decode_cache();
                 }
             }
             Ok(new_stats)
@@ -768,7 +744,7 @@ mod async_host {
 
         fn preempt_all_sessions(&self) {
             for (session_id, entry) in self.all_entries() {
-                self.preempt_preserving_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
             }
         }
 
@@ -825,6 +801,19 @@ mod async_host {
             self.engine().list_candidate_overrides(scheme)
         }
 
+        pub fn execute_override_op(
+            &self,
+            scheme: InputScheme,
+            target: &crate::overrides_ui::CandidateOverrideTarget,
+            op: crate::overrides_ui::OverrideMenuOp,
+        ) -> Result<crate::overrides_ui::OverrideOpOutcome, String> {
+            let outcome = crate::overrides_ui::execute_override_op(&self.engine(), scheme, target, op)?;
+            if outcome.changed {
+                self.preempt_all_sessions();
+            }
+            Ok(outcome)
+        }
+
         pub fn runtime_status(&self) -> RuntimeStatus {
             let data_dir = self.shared.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
             let user_dir = self.shared.user_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -845,7 +834,6 @@ mod async_host {
                 session: Mutex::new(Session::new(config)),
                 key_gen: Arc::new(AtomicU64::new(0)),
                 worker_cancel_gen: Arc::new(AtomicU64::new(0)),
-                stage1_unacked: AtomicBool::new(false),
                 last_delivered_refined_gen: AtomicU64::new(0),
                 destroyed: AtomicBool::new(false),
                 full_slot: (Mutex::new(FullDecodeSlot::default()), Condvar::new()),
@@ -868,32 +856,18 @@ mod async_host {
 
         pub fn sync_context(&self, session_id: u64, surrounding_left: &str) -> bool {
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            let changed = {
-                let mut session = lock_unpoison(&entry.session);
-                let changed = session.sync_context_inner(surrounding_left);
-                if !session.has_preedit() {
-                    entry.stage1_unacked.store(false, Ordering::Release);
-                }
-                changed
-            };
+            let changed = lock_unpoison(&entry.session).sync_context_inner(surrounding_left);
             if changed {
-                self.preempt_preserving_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
             }
             true
         }
 
         pub fn note_passthrough_char(&self, session_id: u64, ch: char) -> bool {
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            let changed = {
-                let mut session = lock_unpoison(&entry.session);
-                let changed = session.note_passthrough_char_inner(ch);
-                if !session.has_preedit() {
-                    entry.stage1_unacked.store(false, Ordering::Release);
-                }
-                changed
-            };
+            let changed = lock_unpoison(&entry.session).note_passthrough_char_inner(ch);
             if changed {
-                self.preempt_preserving_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
             }
             true
         }
@@ -903,16 +877,9 @@ mod async_host {
                 return self.has_session(session_id);
             }
             let Some(entry) = self.touch_entry(session_id) else { return false };
-            let changed = {
-                let mut session = lock_unpoison(&entry.session);
-                let changed = session.note_host_prev_char_inner(prev);
-                if !session.has_preedit() {
-                    entry.stage1_unacked.store(false, Ordering::Release);
-                }
-                changed
-            };
+            let changed = lock_unpoison(&entry.session).note_host_prev_char_inner(prev);
             if changed {
-                self.preempt_preserving_polled(session_id, &entry);
+                self.preempt_session(session_id, &entry);
             }
             true
         }
@@ -925,7 +892,7 @@ mod async_host {
 
         pub fn set_config(&self, session_id: u64, config: DecodeConfig) -> Option<SessionSnapshot> {
             let entry = self.touch_entry(session_id)?;
-            self.preempt_and_mark_polled(session_id, &entry);
+            self.preempt_session(session_id, &entry);
             let engine = self.engine();
             let config = Self::clamp_config_scheme(&engine, config);
             let snap = self.apply_session_config(session_id, &entry, &engine, config);
@@ -934,23 +901,99 @@ mod async_host {
 
         pub fn reset_session(&self, session_id: u64, clear_history: bool) -> Option<SessionSnapshot> {
             let entry = self.touch_entry(session_id)?;
-            self.preempt_and_mark_polled(session_id, &entry);
+            self.preempt_session(session_id, &entry);
             self.reset_pooled_full_cache(session_id, &entry, clear_history);
             let engine = self.engine();
-            let mut session = lock_unpoison(&entry.session);
-            let snap = session.reset(clear_history, &engine);
-            entry.stage1_unacked.store(false, Ordering::Release);
+            let snap = lock_unpoison(&entry.session).reset(clear_history, &engine);
             Some(snap)
         }
 
         pub fn snapshot(&self, session_id: u64) -> Option<SessionSnapshot> {
             let entry = self.get_entry(session_id)?;
             let engine = self.engine();
-            let mut session = lock_unpoison(&entry.session);
-            let (snap, acked_normal) = session.snapshot_and_ack_display(&engine);
-            if acked_normal {
-                entry.stage1_unacked.store(false, Ordering::Release);
+            let snap = lock_unpoison(&entry.session).refresh_snapshot(&engine);
+            Some(snap)
+        }
+
+        /// Return the full unpaged candidate list currently displayed for `session_id` in O(1)
+        /// without mutating `page_index` or preempting background Stage-2 refinement.
+        pub fn all_candidates(&self, session_id: u64) -> Vec<CandidateView> {
+            let Some(entry) = self.get_entry(session_id) else { return Vec::new() };
+            let engine = self.engine();
+            let cands = lock_unpoison(&entry.session).all_displayed_candidates(&engine);
+            cands
+        }
+
+        /// Select a candidate matching `text` (with optional 0-based `slot_hint`) across all pages,
+        /// joining any same-generation Stage-2 worker before matching.
+        pub fn select_candidate_matching(
+            &self,
+            session_id: u64,
+            text: &str,
+            slot_hint: Option<usize>,
+        ) -> Option<SessionSnapshot> {
+            let entry = self.touch_entry(session_id)?;
+            let engine = self.engine();
+            let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
+            if !engine.has_neural() || lock_unpoison(&entry.session).in_amend_mode() {
+                self.preempt_session(session_id, &entry);
+                let snap = lock_unpoison(&entry.session).select_candidate_matching_with_cache(
+                    &engine, text, slot_hint, live_arc.as_deref(), None,
+                );
+                return Some(snap);
             }
+            let cur_key_gen = entry.key_gen.load(Ordering::Acquire);
+            let (probe_rev, eng_revs) = {
+                let session = lock_unpoison(&entry.session);
+                (session.revision(), session.engine_revisions(&engine))
+            };
+            let (live_arc, cur_live_ver) = lock_unpoison(&self.shared.live_context).snapshot_with_version();
+            let (my_key_gen, joined_output) = {
+                let (lock, cvar) = &entry.full_slot;
+                let mut slot = lock_unpoison(lock);
+                let can_join = entry.key_gen.load(Ordering::Acquire) == cur_key_gen
+                    && slot.in_flight.is_some_and(|meta| {
+                        meta.target_key_gen == cur_key_gen
+                            && meta.engine_revs == eng_revs
+                            && meta.live_ver == cur_live_ver
+                    });
+                if can_join {
+                    slot.join_waiters += 1;
+                    while slot.in_flight.is_some() {
+                        slot = cvar.wait(slot).unwrap_or_else(|p| p.into_inner());
+                    }
+                    slot.join_waiters -= 1;
+                    let joined = slot.joined_output.take();
+                    while slot.checked_out {
+                        slot = cvar.wait(slot).unwrap_or_else(|p| p.into_inner());
+                    }
+                    slot.checked_out = true;
+                    let my_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
+                    (my_gen, joined)
+                } else {
+                    let my_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
+                    while slot.checked_out {
+                        slot = cvar.wait(slot).unwrap_or_else(|p| p.into_inner());
+                    }
+                    slot.checked_out = true;
+                    slot.joined_output = None;
+                    (my_gen, None)
+                }
+            };
+            let (mut guard, _) = FullCacheGuard::checkout(&self.shared, &entry, session_id, false);
+            self.clear_stale_async_state(session_id, my_key_gen);
+            let snap = {
+                let mut session = lock_unpoison(&entry.session);
+                if let Some(out) = joined_output {
+                    let _ = session.inject_joined_exact_cache(out, probe_rev, &engine);
+                }
+                session.select_candidate_matching_with_cache(
+                    &engine, text, slot_hint, live_arc.as_deref(), Some(guard.cache_mut()),
+                )
+            };
+            drop(guard);
             Some(snap)
         }
 
@@ -960,37 +1003,6 @@ mod async_host {
             };
             let in_amend = lock_unpoison(&entry.session).in_amend_mode();
             in_amend
-        }
-
-        #[cfg(test)]
-        pub(super) fn debug_stage1_unacked(&self, session_id: u64) -> bool {
-            let entry = self.get_entry(session_id).unwrap();
-            let _session = lock_unpoison(&entry.session);
-            entry.stage1_unacked.load(Ordering::Acquire)
-        }
-
-        #[cfg(test)]
-        pub(super) fn debug_reserve_in_flight_gen(&self, session_id: u64) -> u64 {
-            let entry = self.get_entry(session_id).unwrap();
-            entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1
-        }
-
-        #[cfg(test)]
-        pub(super) fn debug_finish_reserved_fast_key(
-            &self,
-            session_id: u64,
-            _reserved_gen: u64,
-            action: KeyAction,
-        ) -> SessionSnapshot {
-            let entry = self.get_entry(session_id).unwrap();
-            let engine = self.engine();
-            let mut session = lock_unpoison(&entry.session);
-            let saw_stage1 = entry.stage1_unacked.load(Ordering::Acquire);
-            let snap = session.process_key_with_external_full_cache(
-                &engine, action, false, None, None, true, saw_stage1, None,
-            );
-            entry.stage1_unacked.store(snap.neural_pending, Ordering::Release);
-            snap
         }
 
         pub fn process_key(&self, session_id: u64, action: KeyAction, secure_input: bool) -> Option<SessionSnapshot> {
@@ -1037,23 +1049,11 @@ mod async_host {
             // synchronously on `Session.decode_cache`; keep commits on the same cache so Space
             // hits the last keystroke's exact decode cache (~50 us) instead of a cold pooled slot.
             if !engine.has_neural() {
-                let my_gen = entry.key_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                entry.worker_cancel_gen.fetch_add(1, Ordering::AcqRel);
-                self.clear_stale_async_state(session_id, my_gen);
+                self.preempt_session(session_id, &entry);
                 let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
-                let mut session = lock_unpoison(&entry.session);
-                let saw_stage1 = entry.stage1_unacked.load(Ordering::Acquire);
-                let snap = session.process_key_with_external_full_cache(
-                    &engine,
-                    action,
-                    false,
-                    live_arc.as_deref(),
-                    None,
-                    false,
-                    saw_stage1,
-                    None,
+                let snap = lock_unpoison(&entry.session).process_key_with_external_full_cache(
+                    &engine, action, false, live_arc.as_deref(), None, false, false, None,
                 );
-                entry.stage1_unacked.store(false, Ordering::Release);
                 return Some(snap);
             }
 
@@ -1061,9 +1061,8 @@ mod async_host {
             let cur_key_gen = entry.key_gen.load(Ordering::Acquire);
             let (needs_unchanged, was_in_amend, probe_rev, eng_revs) = {
                 let session = lock_unpoison(&entry.session);
-                let client_saw_stage1_only = entry.stage1_unacked.load(Ordering::Acquire);
                 (
-                    session.action_needs_unchanged_full_decode(&action, client_saw_stage1_only),
+                    session.action_needs_unchanged_full_decode(&action),
                     session.in_amend_mode(),
                     session.revision(),
                     session.engine_revisions(&engine),
@@ -1116,7 +1115,6 @@ mod async_host {
 
                 let (snapshot, used_join, had_refined_before) = {
                     let mut session = lock_unpoison(&entry.session);
-                    let saw_stage1_now = entry.stage1_unacked.load(Ordering::Acquire);
                     let had_refined = session.has_refined_exact_cache();
                     let injected = match joined_output {
                         Some(out) => session.inject_joined_exact_cache(out, probe_rev, &engine),
@@ -1129,10 +1127,9 @@ mod async_host {
                         live_arc.as_deref(),
                         None,
                         false,
-                        saw_stage1_now,
+                        false,
                         Some(guard.cache_mut()),
                     );
-                    entry.stage1_unacked.store(false, Ordering::Release);
                     (snap, injected, had_refined)
                 };
                 if used_join {
@@ -1156,7 +1153,6 @@ mod async_host {
 
                 let (snapshot, is_single_incomplete_tail, disallow_odd_exempt, post_eng_revs) = {
                     let mut session = lock_unpoison(&entry.session);
-                    let saw_stage1 = entry.stage1_unacked.load(Ordering::Acquire);
                     let snap = session.process_key_with_external_full_cache(
                         &engine,
                         action,
@@ -1164,10 +1160,9 @@ mod async_host {
                         live_arc.as_deref(),
                         None,
                         true,
-                        saw_stage1,
+                        false,
                         None,
                     );
-                    entry.stage1_unacked.store(snap.neural_pending, Ordering::Release);
                     let disallow = was_in_amend || session.in_amend_mode() || session.has_pending_aux2_resolve();
                     (
                         snap,
@@ -1226,19 +1221,16 @@ mod async_host {
                 let cancel_token = Some(NeuralCancelToken::new(&entry.worker_cancel_gen, my_cancel_gen));
                 let snapshot = {
                     let mut session = lock_unpoison(&entry.session);
-                    let saw_stage1 = entry.stage1_unacked.load(Ordering::Acquire);
-                    let snap = session.process_key_with_external_full_cache(
+                    session.process_key_with_external_full_cache(
                         &engine,
                         action,
                         false,
                         live_arc.as_deref(),
                         cancel_token,
                         false,
-                        saw_stage1,
+                        false,
                         Some(guard.cache_mut()),
-                    );
-                    entry.stage1_unacked.store(false, Ordering::Release);
-                    snap
+                    )
                 };
                 drop(guard);
                 return Some(snapshot);
@@ -1247,19 +1239,16 @@ mod async_host {
             let cancel_token = Some(NeuralCancelToken::new(&entry.worker_cancel_gen, my_cancel_gen));
             let snapshot = {
                 let mut session = lock_unpoison(&entry.session);
-                let saw_stage1 = entry.stage1_unacked.load(Ordering::Acquire);
-                let snap = session.process_key_with_external_full_cache(
+                session.process_key_with_external_full_cache(
                     &engine,
                     action,
                     false,
                     live_arc.as_deref(),
                     cancel_token,
                     true,
-                    saw_stage1,
+                    false,
                     None,
-                );
-                entry.stage1_unacked.store(snap.neural_pending, Ordering::Release);
-                snap
+                )
             };
             if snapshot.neural_pending {
                 self.enqueue_worker(session_id, &entry, my_key_gen);
@@ -1305,14 +1294,11 @@ mod async_host {
             }
             entry.last_delivered_refined_gen.store(snap_gen, Ordering::Release);
             session.acknowledge_refined_display(snap.revision);
-            entry.stage1_unacked.store(false, Ordering::Release);
             Some(snap)
         }
 
         /// Poll a ready Stage-2 refined snapshot WITHOUT mutating session amend/Stage-1 display
-        /// state until the remote client confirms rendering it via `ack_refined(session_id, rev)`
-        /// (eliminates HTTP transport-vs-keystroke races where a delayed Layer-2 hold would reject
-        /// continuation keys typed while the poll response is still in flight).
+        /// state until the remote client confirms rendering it via `ack_refined(session_id, rev)`.
         pub fn poll_refined_unacked(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
             let entry = self.get_entry(session_id)?;
             let (snap_gen, snap) = self.take_ready_refined(&entry, session_id, after_revision)?;
@@ -1320,8 +1306,7 @@ mod async_host {
             Some(snap)
         }
 
-        /// Acknowledge that a remote client has rendered the refined snapshot at `revision`,
-        /// promoting any deferred Layer-2 hold and clearing `stage1_unacked` (leaf-lock only).
+        /// Acknowledge that a remote client has rendered the refined snapshot at `revision`.
         pub fn ack_refined(&self, session_id: u64, revision: u64) -> bool {
             let Some(entry) = self.get_entry(session_id) else {
                 return false;
@@ -1335,7 +1320,6 @@ mod async_host {
                 return false;
             }
             session.acknowledge_refined_display(revision);
-            entry.stage1_unacked.store(false, Ordering::Release);
             true
         }
 
@@ -2506,7 +2490,7 @@ mod tests {
         );
         assert_eq!(after_digit.raw_display, "rust1");
 
-        // Also verify R4-#4 on direct `Session::snapshot(&engine)` + `handle_key('1')`.
+        // Also verify R4-#4 on direct `Session::refresh_snapshot(&engine)` + `handle_key('1')`.
         let eng_en2 = Engine::from_parts(en_yaml, en_lex, en_lm).unwrap();
         let mut sess_en2 = Session::new(DecodeConfig {
             enable_user_learning: false,
@@ -2516,99 +2500,10 @@ mod tests {
         eng_en2.pin_candidate_at(tiger_types::InputScheme::Tiger, "rust", "测试", 1).unwrap();
         let _ = sess_en2.handle_sequence_fast(&eng_en2, "rust");
         eng_en2.unpin_candidate(tiger_types::InputScheme::Tiger, "rust", "测试").unwrap();
-        assert_eq!(sess_en2.snapshot(&eng_en2).candidates[0].text, "rust");
+        assert_eq!(sess_en2.refresh_snapshot(&eng_en2).candidates[0].text, "rust");
         let after_digit2 = sess_en2.handle_key(&eng_en2, KeyAction::Char { ch: '1' });
         assert_eq!(after_digit2.committed, None);
         assert_eq!(after_digit2.raw_display, "rust1");
-
-        // R4-#5: Concurrent `host.snapshot(sid)` racing with an in-flight keystroke that reserved
-        // `key_gen` BEFORE acquiring `entry.session` must only acknowledge `applied_key_gen`, NEVER
-        // the unapplied future generation.
-        let host5 = AsyncEngineHost::new(neural_flip_engine());
-        let sid5 = host5.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let _ = fast_type(&host5, sid5, "wfj");
-        assert!(host5.debug_stage1_unacked(sid5));
-
-        // Simulate an in-flight `'r'` reserving `key_gen` before locking `entry.session`.
-        let reserved_gen = host5.debug_reserve_in_flight_gen(sid5);
-        // Concurrent `snapshot()` renders `wfj` and acknowledges `wfj`, NOT the unapplied `'r'`.
-        let mid_snap = host5.snapshot(sid5).unwrap();
-        assert_eq!(mid_snap.raw_display, "wfj");
-        assert!(!host5.debug_stage1_unacked(sid5));
-
-        // Now complete `'r'` as if Thread 1 resumed (`neural_pending = true` -> marks `stage1_unacked = true`).
-        let r_snap = host5.debug_finish_reserved_fast_key(sid5, reserved_gen, KeyAction::Char { ch: 'r' });
-        assert!(r_snap.neural_pending && r_snap.candidates[1].text == "写仅");
-        assert!(host5.debug_stage1_unacked(sid5), "R4-#5: completing deferred 'r' must mark stage1_unacked");
-
-        // Selecting displayed Stage-1 `#2` without polling refinement MUST commit Stage-1 `#2` (`写仅`).
-        let sel5 = host5
-            .process_key_fast(sid5, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel5.committed.as_deref(),
-            Some("写仅"),
-            "R4-#5: unpolled Stage-1 #2 must commit displayed '写仅', not Stage-2 '写人'"
-        );
-
-        // R5-#3: Override preemption during key reservation must NOT leave subsequent `snapshot()`
-        // acknowledgment behind the override generation.
-        let host6 = AsyncEngineHost::new(neural_flip_engine());
-        let sid6 = host6.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let _ = fast_type(&host6, sid6, "wfj");
-        let reserved6 = host6.debug_reserve_in_flight_gen(sid6);
-        host6.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
-        let r6 = host6.debug_finish_reserved_fast_key(sid6, reserved6, KeyAction::Char { ch: 'r' });
-        assert!(r6.neural_pending && host6.debug_stage1_unacked(sid6));
-        let snap6 = host6.snapshot(sid6).unwrap();
-        assert_eq!(snap6.candidates[0].text, "写仅");
-        assert!(!host6.debug_stage1_unacked(sid6), "R5-#3: snapshot() must acknowledge displayed Stage-2");
-        host6.hide_candidate(tiger_types::InputScheme::Tiger, Some("wfjr"), "写仅").unwrap();
-        let blocked6 = host6
-            .process_key_fast(sid6, KeyAction::SelectCandidate { index: 1 }, false)
-            .unwrap();
-        assert_eq!(
-            blocked6.committed, None,
-            "R5-#3: selecting newly hidden acknowledged #1 '写仅' must be blocked instead of committing '写人'"
-        );
-        assert!(
-            !blocked6.candidates.iter().any(|c| c.text == "写仅"),
-            "R5-#3: refreshed list must omit hidden '写仅'"
-        );
-
-        // R6-#3: Out-of-order `sync_context` completing while `'r'` reservation is in flight must
-        // NEVER implicitly acknowledge `'r'` once `'r'` finishes in session-application order.
-        let host7 = AsyncEngineHost::new(neural_flip_engine());
-        let sid7 = host7.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let _ = fast_type(&host7, sid7, "wfj");
-        let reserved7 = host7.debug_reserve_in_flight_gen(sid7);
-        assert!(host7.sync_context(sid7, ""));
-        let r7 = host7.debug_finish_reserved_fast_key(sid7, reserved7, KeyAction::Char { ch: 'r' });
-        assert!(r7.neural_pending && r7.candidates[1].text == "写仅");
-        assert!(
-            host7.debug_stage1_unacked(sid7),
-            "R6-#3: deferred 'r' applied AFTER sync_context must remain unacknowledged Stage-1"
-        );
-        let sel7 = host7
-            .process_key_fast(sid7, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel7.committed.as_deref(),
-            Some("写仅"),
-            "R6-#3: selecting unpolled Stage-1 #2 after out-of-order sync_context must commit displayed '写仅'"
-        );
 
         // R7-#3: No-op AND active-preedit `sync_context` after a deferred keystroke MUST preserve
         // unacknowledged Stage-1 display state so selecting `#2` still commits displayed `写仅`.
@@ -2621,7 +2516,6 @@ mod tests {
         let f8 = fast_type(&host8, sid8, "wfjr");
         assert!(f8.neural_pending && f8.candidates[1].text == "写仅");
         assert!(host8.sync_context(sid8, ""));
-        assert!(host8.debug_stage1_unacked(sid8), "R7-#3: no-op sync_context must preserve stage1_unacked");
         let sel8 = host8
             .process_key_fast(sid8, KeyAction::SelectCandidate { index: 2 }, false)
             .unwrap();
@@ -2631,7 +2525,6 @@ mod tests {
             "R7-#3: no-op sync_context must NOT silently acknowledge Stage-2 before selection"
         );
 
-        // Active-preedit changed context without snapshot refresh must ALSO preserve Stage-1 WYSIWYG.
         let sid8b = host8.create_session(DecodeConfig {
             enable_user_learning: false,
             enable_fast_phrases: false,
@@ -2640,7 +2533,6 @@ mod tests {
         let f8b = fast_type(&host8, sid8b, "wfjr");
         assert!(f8b.neural_pending && f8b.candidates[1].text == "写仅");
         assert!(host8.sync_context(sid8b, "我"));
-        assert!(host8.debug_stage1_unacked(sid8b), "R7-#3: non-snapshot sync_context must preserve stage1_unacked");
         let sel8b = host8
             .process_key_fast(sid8b, KeyAction::SelectCandidate { index: 2 }, false)
             .unwrap();

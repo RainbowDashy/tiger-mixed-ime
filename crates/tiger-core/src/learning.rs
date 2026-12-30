@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use tiger_store::{
-    is_function_cjk_char, is_valid_personal_entity, CommitSpanRecord, CommitUndoOps,
-    DraftWriteMode, LearningBatchAction, LearningCommitBatch, UserStore, MOHU_ZRM_CODE_PREFIX,
+    is_function_cjk_char, is_valid_personal_entity, CommitSpanRecord, DraftWriteMode,
+    LearningBatchAction, UserStore, MOHU_ZRM_CODE_PREFIX,
 };
 pub use tiger_store::{
     encode_regime_tag, DraftWriteMode as LearningDraftWriteMode, REGIME_FIVEGRAM, REGIME_NEURAL,
@@ -18,38 +18,29 @@ use crate::packs::PackOverlay;
 use crate::Engine;
 
 /// UI-agnostic explicit mid-sentence amend correction event (Wave 2 contract).
-///
-/// Consumed only on final sentence commit (`Space` / punctuation auto-commit / candidate select);
-/// discarded on `Escape` cancel.
+/// Consumed only on final sentence commit; discarded on `Escape` cancel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmendCorrection {
     pub scheme: InputScheme,
-    /// Unprefixed lowercase ASCII bare code (never prefixed with `"mohu_zrm:"`):
-    /// - `span_range.len() == 1`: raw bare code of that single span (2-key or `std` 3-key);
-    ///   expanded by `LearningWriteGate` via `committed_spans` before canonical 2-code reduction.
-    /// - `span_range.len() >= 2` (neighbor cascade or merged adjacent amends): concatenated
-    ///   canonical 2-code string (e.g. `"qygfda"`).
+    /// Unprefixed lowercase ASCII bare code (single-span bare code or concatenated canonical 2-code).
     pub bare_code: String,
-    /// Baseline canonical simplified surface before amend (e.g. `"请跟打"`).
+    /// Baseline canonical simplified surface before amend.
     pub rejected_surface: String,
-    /// Target canonical simplified surface after amend (e.g. `"晴跟打"`).
+    /// Target canonical simplified surface after amend.
     pub preferred_surface: String,
-    /// `[start, end)` span indices in committed `chosen.spans` (undo binding & span-level dedup).
+    /// `[start, end)` span indices in committed `chosen.spans`.
     pub span_range: Range<usize>,
-    /// Non-negative true score gap `(S_rejected - S_preferred).max(0.0)`; `None` if target was
-    /// outside the candidate pool.
+    /// Non-negative true score gap `(S_rejected - S_preferred).max(0.0)`; `None` if outside pool.
     pub score_gap: Option<f64>,
     /// Shared decoding regime bitmask (`REGIME_TWO_CODE | REGIME_FIVEGRAM | REGIME_NEURAL | neural_tier`).
     pub regime_tag: u8,
     /// Aux key count: `0 = digit_pick`, `1 = aux1`, `2 = aux2`.
     pub aux_len: u8,
-    /// Immediately preceding simplified CJK char; resolved strictly at final commit time from
-    /// `committed_spans[..span_range.start]` (or `committed_history`), never snapshotted mid-preedit.
+    /// Immediately preceding simplified CJK char resolved at final commit time.
     pub left_cjk: Option<char>,
 }
 
-/// Effective accepted result of an [`AmendCorrection`] after revalidation and optional single-char
-/// window expansion (used for B10 span masking, B11 3-way `PendingRetype` dedup, and B13 positive dedup).
+/// Effective accepted result of an [`AmendCorrection`] after revalidation and optional single-char expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedAmendSummary {
     pub covered_range: Range<usize>,
@@ -59,7 +50,6 @@ pub struct AcceptedAmendSummary {
     pub recorded_entity: bool,
 }
 
-/// Compute the shared `regime_tag` bitmask for an `Engine` and `is_two_code` decoding mode.
 #[inline]
 pub fn engine_regime_tag(engine: &Engine, is_two_code: bool) -> u8 {
     let neural_tier = match engine.lm.neural.as_ref() {
@@ -112,8 +102,8 @@ pub fn single_cjk_char(s: &str) -> Option<char> {
     }
 }
 
-/// Returns `true` if `a != b` and both belong to one of the 4 context-free symmetric
-/// homocode/homophone groups (`你/您`, `他/她/它`, `的/地/得`, `那/哪`).
+/// Returns `true` if `a != b` and both belong to a context-free symmetric homocode group
+/// (`你/您`, `他/她/它`, `的/地/得`, `那/哪`).
 #[inline]
 pub fn same_symmetry_group(a: char, b: char) -> bool {
     if a == b {
@@ -128,24 +118,25 @@ pub fn same_symmetry_group(a: char, b: char) -> bool {
     GROUPS.iter().any(|g| g.contains(&a) && g.contains(&b))
 }
 
-/// Returns `true` if `rejected` and `preferred` have equal character length, contain at least
-/// one differing character, and EVERY differing character pair falls inside `same_symmetry_group`.
+/// Returns `true` if `rejected` and `preferred` have equal char length, at least one diff,
+/// and every differing pair falls inside `same_symmetry_group`.
 pub fn is_symmetry_only_diff(rejected: &str, preferred: &str) -> bool {
-    let r_chars: Vec<char> = rejected.chars().collect();
-    let p_chars: Vec<char> = preferred.chars().collect();
-    if r_chars.is_empty() || r_chars.len() != p_chars.len() {
-        return false;
-    }
+    let (mut ri, mut pi) = (rejected.chars(), preferred.chars());
     let mut any_diff = false;
-    for (&rc, &pc) in r_chars.iter().zip(&p_chars) {
-        if rc != pc {
-            if !same_symmetry_group(rc, pc) {
-                return false;
+    loop {
+        match (ri.next(), pi.next()) {
+            (None, None) => return any_diff,
+            (Some(rc), Some(pc)) => {
+                if rc != pc {
+                    if !same_symmetry_group(rc, pc) {
+                        return false;
+                    }
+                    any_diff = true;
+                }
             }
-            any_diff = true;
+            _ => return false,
         }
     }
-    any_diff
 }
 
 /// Extract canonical 2-code string and surface from `2..=6` single-CJK Tiger/Mohu spans.
@@ -161,8 +152,7 @@ pub fn fill_canonical_2code(
     }
     canon.clear();
     surface.clear();
-    let mut had_long_code = false;
-    let mut has_content_cjk = false;
+    let (mut had_long_code, mut has_content_cjk) = (false, false);
     for sp in spans {
         if !is_cjk_tiger_span_kind(sp.kind) {
             return None;
@@ -172,20 +162,15 @@ pub fn fill_canonical_2code(
         if raw_bytes.len() < 2 || !raw_bytes.iter().all(u8::is_ascii_alphabetic) {
             return None;
         }
-        let b0 = raw_bytes[0].to_ascii_lowercase();
-        let b1 = raw_bytes[1].to_ascii_lowercase();
+        let (b0, b1) = (raw_bytes[0].to_ascii_lowercase(), raw_bytes[1].to_ascii_lowercase());
         if scheme == InputScheme::Tiger && ch == '您' && b0 == b'j' && b1 == b'x' {
             return None;
         }
         canon.push(b0 as char);
         canon.push(b1 as char);
         surface.push(ch);
-        if raw_bytes.len() >= 3 {
-            had_long_code = true;
-        }
-        if !is_function_cjk_char(ch) {
-            has_content_cjk = true;
-        }
+        had_long_code |= raw_bytes.len() >= 3;
+        has_content_cjk |= !is_function_cjk_char(ch);
     }
     has_content_cjk.then_some(had_long_code)
 }
@@ -197,17 +182,13 @@ pub fn extract_canonical_2code(spans: &[SpanDebug], scheme: InputScheme) -> Opti
     Some((canon, surface, had_long_code))
 }
 
-/// Extract canonical 2-code string from raw `(raw_code, surface, kind)` tuples (for `PendingRetype`).
-/// Works for any `1..=N` pure CJK spans (returns `None` if any span is non-CJK or has `< 2` alpha keys).
-pub fn extract_canonical_2code_sequence_from_raw(
-    spans: &[(String, String, SpanKind)],
+/// Extract canonical 2-code sequence from `(raw_code, surface, kind)` tuples (for `PendingRetype` alignment).
+pub fn extract_canonical_2code_sequence<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a str, SpanKind)>,
 ) -> Option<Vec<([u8; 2], char)>> {
-    if spans.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(spans.len());
-    for (rc, surf, kind) in spans {
-        if !is_cjk_tiger_span_kind(*kind) {
+    let mut out = Vec::new();
+    for (rc, surf, kind) in items {
+        if !is_cjk_tiger_span_kind(kind) {
             return None;
         }
         let ch = single_cjk_char(surf)?;
@@ -218,48 +199,11 @@ pub fn extract_canonical_2code_sequence_from_raw(
         }
         out.push(([bytes[0], bytes[1]], ch));
     }
-    Some(out)
-}
-
-/// Extract canonical 2-code sequence from `SpanDebug` slice (for `PendingRetype` alignment).
-pub fn extract_canonical_2code_sequence_from_spans(spans: &[SpanDebug]) -> Option<Vec<([u8; 2], char)>> {
-    if spans.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(spans.len());
-    for sp in spans {
-        if !is_cjk_tiger_span_kind(sp.kind) {
-            return None;
-        }
-        let ch = single_cjk_char(&sp.surface)?;
-        let bare = normalize_bare_code(&sp.raw_code);
-        let bytes = bare.as_bytes();
-        if bytes.len() < 2 || !bytes.iter().all(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        out.push(([bytes[0], bytes[1]], ch));
-    }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Expand a single-char diverging index `idx` within `committed_spans` into a minimal `2..=3`-char
-/// content-CJK chunk (`len <= 6`, non-function CJK boundaries) so single-char divergences such as
-/// `请 -> 晴` inside `晴跟打` are not silently dropped by the standalone single-CJK guard.
-///
-/// Returns `None` if:
-/// - `rejected_char` and `chosen_char` are in the same symmetry group (`他/她/它`, `你/您`, `的/地/得`, `那/哪`),
-/// - `committed_spans[idx]` is not a valid single-CJK Tiger/Mohu span with `>= 2` ASCII alpha keys, or
-/// - no adjacent non-function CJK neighbor exists to form a valid `2..=6`-char content-CJK phrase.
-pub fn expand_single_char_diverging_window(
-    committed_spans: &[SpanDebug],
-    idx: usize,
-    rejected_char: Option<char>,
-    lm: &ZhLm,
-    pack_overlay: Option<&PackOverlay>,
-) -> Option<Range<usize>> {
-    expand_single_char_diverging_window_bounded(committed_spans, idx, rejected_char, lm, pack_overlay, &[])
-}
-
+/// content-CJK chunk (`len <= 6`, non-function CJK boundaries), stopping at `blocked_neighbors`.
 pub fn expand_single_char_diverging_window_bounded(
     committed_spans: &[SpanDebug],
     idx: usize,
@@ -273,28 +217,18 @@ pub fn expand_single_char_diverging_window_bounded(
         return None;
     }
     let chosen_ch = single_cjk_char(&sp.surface)?;
-    if let Some(rej_ch) = rejected_char {
-        if same_symmetry_group(rej_ch, chosen_ch) {
-            return None;
-        }
+    if rejected_char.is_some_and(|rej| same_symmetry_group(rej, chosen_ch)) {
+        return None;
     }
     let is_expandable = |s: &SpanDebug| -> Option<char> {
         if !is_cjk_tiger_span_kind(s.kind) {
             return None;
         }
         let ch = single_cjk_char(&s.surface)?;
-        if is_function_cjk_char(ch) {
-            return None;
-        }
         let bytes = s.raw_code.as_bytes();
-        if bytes.len() < 2 || !bytes.iter().all(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        Some(ch)
+        (!is_function_cjk_char(ch) && bytes.len() >= 2 && bytes.iter().all(u8::is_ascii_alphabetic)).then_some(ch)
     };
-    if is_expandable(sp).is_none() {
-        return None;
-    }
+    is_expandable(sp)?;
 
     let mut run_lo = idx;
     while run_lo > 0
@@ -319,11 +253,8 @@ pub fn expand_single_char_diverging_window_bounded(
         return Some(run_lo..run_hi);
     }
 
-    let char_at = |i: usize| -> char { single_cjk_char(&committed_spans[i].surface).unwrap_or('\0') };
-    let is_known_pair = |a: char, b: char| -> bool {
-        lm.is_partitionable_known_phrase(&[a, b], pack_overlay)
-    };
-
+    let char_at = |i: usize| single_cjk_char(&committed_spans[i].surface).unwrap_or('\0');
+    let is_known_pair = |a: char, b: char| lm.is_partitionable_known_phrase(&[a, b], pack_overlay);
     let left_known = idx > run_lo && {
         let l = char_at(idx - 1);
         rejected_char.is_some_and(|r| is_known_pair(l, r)) || is_known_pair(l, chosen_ch)
@@ -345,8 +276,17 @@ pub fn expand_single_char_diverging_window_bounded(
             hi += 1;
         }
     }
-
     ((2..=6).contains(&(hi - lo))).then_some(lo..hi)
+}
+
+pub fn expand_single_char_diverging_window(
+    committed_spans: &[SpanDebug],
+    idx: usize,
+    rejected_char: Option<char>,
+    lm: &ZhLm,
+    pack_overlay: Option<&PackOverlay>,
+) -> Option<Range<usize>> {
+    expand_single_char_diverging_window_bounded(committed_spans, idx, rejected_char, lm, pack_overlay, &[])
 }
 
 /// Scheme-specific learning policy adapter encapsulating structural differences between
@@ -367,15 +307,9 @@ impl SchemeLearningAdapter {
         self.scheme
     }
 
-    /// Namespace an unprefixed bare code for `UserStore` (defensively stripping any accidental prefix).
     #[inline]
     pub fn code_key<'a>(&self, bare_code: &'a str) -> Cow<'a, str> {
         scheme_code_key(self.scheme, strip_scheme_prefix(bare_code))
-    }
-
-    #[inline]
-    pub const fn allows_standalone_single_cjk(&self) -> bool {
-        false
     }
 
     /// Defensive `Tiger + "jx" + "您"` block (Core Invariant #3).
@@ -387,122 +321,60 @@ impl SchemeLearningAdapter {
         if bare == "jx" && surface == "您" {
             return true;
         }
-        // Check 2-code aligned multi-char entities (`bare.len() == 2 * chars.len()`).
         let chars: Vec<char> = surface.chars().collect();
-        if chars.len() >= 2 && bare.len() == chars.len() * 2 {
-            for (i, &ch) in chars.iter().enumerate() {
-                if ch == '您' && &bare[i * 2..i * 2 + 2] == "jx" {
-                    return true;
-                }
-            }
-        }
-        false
+        chars.len() >= 2
+            && bare.len() == chars.len() * 2
+            && chars.iter().enumerate().any(|(i, &ch)| ch == '您' && &bare[i * 2..i * 2 + 2] == "jx")
     }
 
     pub fn spans_contain_tiger_jx_nin(&self, spans: &[SpanDebug]) -> bool {
-        if self.scheme != InputScheme::Tiger {
-            return false;
-        }
-        spans.iter().any(|sp| {
-            sp.surface == "您" && normalize_bare_code(&sp.raw_code) == "jx"
-        })
+        self.scheme == InputScheme::Tiger
+            && spans.iter().any(|sp| sp.surface == "您" && normalize_bare_code(&sp.raw_code) == "jx")
     }
 
-    /// Guard single-char muscle memory:
-    /// - Under `Tiger`: 1-key `Single1` and explicit 2-code `dict_rank == 1` cannot be overwritten
-    ///   by a non-explicit derived prefix char.
-    /// - Under `MohuZrm`: 1-key `Single1` cannot be overwritten.
-    pub fn violates_short_code_guard(&self, dict: &TigerDict, bare_code: &str, preferred_surface: &str) -> bool {
-        let Some(ch) = single_cjk_char(preferred_surface) else {
-            return false;
-        };
-        let bare = normalize_bare_code(bare_code);
-        match self.scheme {
-            InputScheme::MohuZrm => bare.len() == 1,
-            InputScheme::Tiger => {
-                if bare.len() == 1 {
-                    return true;
-                }
-                if bare.len() == 2 {
-                    if bare == "jx" && ch == '您' {
-                        return true;
-                    }
-                    let mut rank1_explicit = None;
-                    let mut pref_is_explicit = false;
-                    for (rank, entry) in dict.active_entries(&bare, false) {
-                        if rank == 1 && entry.is_explicit_short {
-                            rank1_explicit = Some(entry.ch);
-                        }
-                        if entry.ch == ch && entry.is_explicit_short {
-                            pref_is_explicit = true;
-                        }
-                    }
-                    if let Some(r1_ch) = rank1_explicit {
-                        if r1_ch != ch && !pref_is_explicit {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-        }
-    }
-
-    /// Validate a single changed CJK slot (`rejected_ch -> preferred_ch`) inside a multi-span
-    /// amendment against explicit short-code protection (B6):
-    /// - Under `Tiger`: blocks `jx -> 您` unconditionally and blocks replacing an explicit 2-code
-    ///   `dict_rank == 1` character (`rank1_explicit == Some(rejected_ch)`) with a non-explicit
-    ///   derived prefix (`!pref_is_explicit`), while still allowing disambiguation between two
-    ///   non-rank-1 derived chars under a code with an unrelated explicit rank-1 char
-    ///   (e.g. `jxvg: 基好 -> 计好` where `jx` rank-1 is `你`).
-    /// - Under `MohuZrm`: blocks 1-key `Single1` slots.
-    pub fn violates_short_code_guard_for_slot(
+    /// Unified single-slot short-code guard:
+    /// - `MohuZrm`: blocks 1-key `Single1`.
+    /// - `Tiger`: blocks 1-key `Single1`, `jx -> 您`, and replacing explicit 2-code `dict_rank == 1`
+    ///   with a non-explicit derived prefix (`rejected_ch == None` guards any `r1 != preferred_ch`;
+    ///   `rejected_ch == Some(rej)` guards `rank1_explicit == Some(rej)` inside multi-span amends).
+    fn violates_short_code_guard_slot(
         &self,
         dict: &TigerDict,
         slot_code: &str,
-        rejected_ch: char,
+        rejected_ch: Option<char>,
         preferred_ch: char,
     ) -> bool {
         let bare = normalize_bare_code(slot_code);
-        match self.scheme {
-            InputScheme::MohuZrm => bare.len() == 1,
-            InputScheme::Tiger => {
-                if bare.len() == 1 {
-                    return true;
-                }
-                if bare.len() == 2 {
-                    if bare == "jx" && preferred_ch == '您' {
-                        return true;
-                    }
-                    let mut rank1_explicit = None;
-                    let mut pref_is_explicit = false;
-                    for (rank, entry) in dict.active_entries(&bare, false) {
-                        if rank == 1 && entry.is_explicit_short {
-                            rank1_explicit = Some(entry.ch);
-                        }
-                        if entry.ch == preferred_ch && entry.is_explicit_short {
-                            pref_is_explicit = true;
-                        }
-                    }
-                    if rank1_explicit == Some(rejected_ch) && !pref_is_explicit {
-                        return true;
-                    }
-                }
-                false
+        if bare.len() == 1 {
+            return true;
+        }
+        if self.scheme != InputScheme::Tiger || bare.len() != 2 {
+            return false;
+        }
+        if bare == "jx" && preferred_ch == '您' {
+            return true;
+        }
+        let (mut rank1_explicit, mut pref_is_explicit) = (None, false);
+        for (rank, entry) in dict.active_entries(&bare, false) {
+            if rank == 1 && entry.is_explicit_short {
+                rank1_explicit = Some(entry.ch);
+            }
+            if entry.ch == preferred_ch && entry.is_explicit_short {
+                pref_is_explicit = true;
             }
         }
+        !pref_is_explicit
+            && match rejected_ch {
+                None => rank1_explicit.is_some_and(|r1| r1 != preferred_ch),
+                Some(rej) => rank1_explicit == Some(rej),
+            }
     }
 
-    /// Validate a diverging `(rejected -> preferred)` slice at destination `bare_code` against
-    /// explicit short-code protection across single-char AND multi-char destinations (B4):
-    /// - Single-char `preferred`: delegates to `violates_short_code_guard`.
-    /// - Multi-char equal-length CJK pair (`rej_chars.len() == pref_chars.len() >= 2`):
-    ///   validates every changed slot `i` (`rej_chars[i] != pref_chars[i]`) via
-    ///   `violates_short_code_guard_for_slot`:
-    ///   * When `preferred_spans` aligns 1:1 with `pref_chars`, checks canonical 2-key slots if
-    ///     `bare_code` equals `extract_canonical_2code(spans)`, else checks each span's raw code.
-    ///   * When `preferred_spans` is absent and `bare_code` has exact canonical 2-code length
-    ///     (`2 * pref_chars.len()` ASCII letters), checks each canonical 2-key slot `&bare[2i..2i+2]`.
+    pub fn violates_short_code_guard(&self, dict: &TigerDict, bare_code: &str, preferred_surface: &str) -> bool {
+        single_cjk_char(preferred_surface)
+            .is_some_and(|ch| self.violates_short_code_guard_slot(dict, bare_code, None, ch))
+    }
+
     pub fn violates_short_code_guard_for_pair(
         &self,
         dict: &TigerDict,
@@ -527,37 +399,28 @@ impl SchemeLearningAdapter {
         {
             return false;
         }
-        if let Some(spans) = preferred_spans.filter(|s| s.len() == pref_chars.len()) {
-            let canon_opt = extract_canonical_2code(spans, self.scheme).map(|(c, _, _)| c);
-            let is_canon_dest = canon_opt.as_deref() == Some(bare.as_str());
-            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
-                if rc == pc {
-                    continue;
-                }
-                if is_canon_dest {
-                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
-                        if self.violates_short_code_guard_for_slot(dict, slot_2, rc, pc) {
-                            return true;
-                        }
-                    }
-                } else {
-                    let slot_raw = normalize_bare_code(&spans[i].raw_code);
-                    if self.violates_short_code_guard_for_slot(dict, &slot_raw, rc, pc) {
-                        return true;
-                    }
-                }
-            }
+        let aligned_spans = preferred_spans.filter(|s| s.len() == pref_chars.len());
+        let use_canon_slots = match aligned_spans {
+            Some(spans) => extract_canonical_2code(spans, self.scheme).is_some_and(|(c, _, _)| c == bare),
+            None => bare.len() == pref_chars.len() * 2 && bare.bytes().all(|b| b.is_ascii_alphabetic()),
+        };
+        if !use_canon_slots && aligned_spans.is_none() {
             return false;
         }
-        if bare.len() == pref_chars.len() * 2 && bare.bytes().all(|b| b.is_ascii_alphabetic()) {
-            for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
-                if rc != pc {
-                    if let Some(slot_2) = bare.get(i * 2..i * 2 + 2) {
-                        if self.violates_short_code_guard_for_slot(dict, slot_2, rc, pc) {
-                            return true;
-                        }
-                    }
+        for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
+            if rc == pc {
+                continue;
+            }
+            let slot_code = if use_canon_slots {
+                match bare.get(i * 2..i * 2 + 2) {
+                    Some(s) => s,
+                    None => continue,
                 }
+            } else {
+                aligned_spans.unwrap()[i].raw_code.as_str()
+            };
+            if self.violates_short_code_guard_slot(dict, slot_code, Some(rc), pc) {
+                return true;
             }
         }
         false
@@ -565,7 +428,7 @@ impl SchemeLearningAdapter {
 }
 
 /// Unified write gate enforcing privacy mode, symmetry guards, Tiger explicit-2code protection,
-/// `jx:你 > 您` invariant, and scheme namespacing across all learning paths.
+/// `jx:你 > 您` invariant, Hide never-resurrect, and scheme namespacing across all learning paths.
 pub struct LearningWriteGate<'a> {
     store: &'a UserStore,
     dict: &'a TigerDict,
@@ -606,15 +469,7 @@ impl<'a> LearningWriteGate<'a> {
         half_life_ticks: u64,
     ) -> Self {
         let dict = engine.dict_for_scheme(scheme);
-        Self::new(
-            &engine.store,
-            dict,
-            &engine.lm,
-            pack_overlay,
-            dict.scheme(),
-            privacy_mode,
-            half_life_ticks,
-        )
+        Self::new(&engine.store, dict, &engine.lm, pack_overlay, dict.scheme(), privacy_mode, half_life_ticks)
     }
 
     #[inline]
@@ -627,14 +482,51 @@ impl<'a> LearningWriteGate<'a> {
         self.adapter
     }
 
-    /// Plan a single-span override (`CommitSpanRecord`) through the unified gate (M2).
-    pub fn plan_span_override(&self, rec: &CommitSpanRecord) -> Vec<LearningBatchAction> {
-        self.plan_span_override_with_next(rec, None)
+    #[inline]
+    pub fn half_life_ticks(&self) -> u64 {
+        self.half_life_ticks
     }
 
-    /// Plan a single-span override with optional right-adjacent CJK context (`next_char`),
-    /// protecting known dictionary words against 1-shot singleton substitutions involving
-    /// function characters (B1).
+    #[inline]
+    fn is_surface_allowed(&self, bare: &str, surface: &str) -> bool {
+        !bare.is_empty()
+            && !surface.is_empty()
+            && !self.adapter.is_forbidden_tiger_jx_nin(bare, surface)
+            && !self.store.is_candidate_hidden(
+                self.adapter.scheme(),
+                bare,
+                crate::filter::traditional_to_simplified_cow(surface).as_ref(),
+            )
+    }
+
+    /// Validate a `(bare_code, rejected -> preferred)` learning pair, returning normalized `bare` if valid.
+    fn validate_pair(
+        &self,
+        bare_code: &str,
+        rejected: &str,
+        preferred: &str,
+        preferred_spans: Option<&[SpanDebug]>,
+        check_pair_short_code: bool,
+    ) -> Option<String> {
+        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+            return None;
+        }
+        let bare = normalize_bare_code(bare_code);
+        if !self.is_surface_allowed(&bare, preferred) || is_symmetry_only_diff(rejected, preferred) {
+            return None;
+        }
+        if preferred_spans.is_some_and(|s| self.adapter.spans_contain_tiger_jx_nin(s)) {
+            return None;
+        }
+        let short_guard = if check_pair_short_code {
+            self.adapter.violates_short_code_guard_for_pair(self.dict, &bare, rejected, preferred, preferred_spans)
+        } else {
+            self.adapter.violates_short_code_guard(self.dict, &bare, preferred)
+        };
+        (!short_guard).then_some(bare)
+    }
+
+    /// Plan a single-span override (`CommitSpanRecord`) with optional right-adjacent CJK context.
     pub fn plan_span_override_with_next(
         &self,
         rec: &CommitSpanRecord,
@@ -644,33 +536,14 @@ impl<'a> LearningWriteGate<'a> {
             return Vec::new();
         }
         let bare = strip_scheme_prefix(&rec.raw_code);
-        if bare.is_empty() {
+        if (rec.is_standalone_single_cjk && !rec.is_modality_or_case_override)
+            || !self.is_surface_allowed(bare, &rec.surface)
+            || rec.beaten_top1_surface.as_deref().is_some_and(|b| is_symmetry_only_diff(b, &rec.surface))
+            || (!rec.is_modality_or_case_override && self.adapter.violates_short_code_guard(self.dict, bare, &rec.surface))
+        {
             return Vec::new();
         }
-        if rec.is_standalone_single_cjk && !rec.is_modality_or_case_override && !self.adapter.allows_standalone_single_cjk() {
-            return Vec::new();
-        }
-        if self.adapter.is_forbidden_tiger_jx_nin(bare, &rec.surface) {
-            return Vec::new();
-        }
-        if self.store.is_candidate_hidden(
-            self.adapter.scheme(),
-            bare,
-            crate::filter::traditional_to_simplified_cow(&rec.surface).as_ref(),
-        ) {
-            return Vec::new();
-        }
-        if let Some(beaten) = rec.beaten_top1_surface.as_deref() {
-            if is_symmetry_only_diff(beaten, &rec.surface) {
-                return Vec::new();
-            }
-        }
-        if !rec.is_modality_or_case_override && self.adapter.violates_short_code_guard(self.dict, bare, &rec.surface) {
-            return Vec::new();
-        }
-        // B1 (Round-5): Protect singleton substitutions involving a function character from
-        // transferring a one-shot contextual habit boost or beaten-candidate penalty against
-        // a known dictionary word (e.g. `发布 -> 发不`, `不是 -> 不市`, `报道 -> 报到`, `不同 -> 布同`).
+        // Protect singleton substitutions involving a function char against hijacking known words.
         if !rec.is_modality_or_case_override {
             if let Some(pref_ch) = single_cjk_char(&rec.surface) {
                 let beaten_ch = rec.beaten_top1_surface.as_deref().and_then(single_cjk_char);
@@ -678,22 +551,11 @@ impl<'a> LearningWriteGate<'a> {
                     || beaten_ch.is_some_and(is_function_cjk_char)
                     || rec.prev_char.is_some_and(is_function_cjk_char);
                 if involves_func {
+                    let known = |chars: &[char]| self.lm.is_partitionable_known_phrase(chars, self.pack_overlay);
                     let beaten_known = match (rec.prev_char, beaten_ch, next_char) {
-                        (Some(p), Some(b), _)
-                            if self.lm.is_partitionable_known_phrase(&[p, b], self.pack_overlay) =>
-                        {
-                            true
-                        }
-                        (_, Some(b), Some(n))
-                            if self.lm.is_partitionable_known_phrase(&[b, n], self.pack_overlay) =>
-                        {
-                            true
-                        }
-                        (Some(p), Some(b), Some(n))
-                            if self.lm.is_partitionable_known_phrase(&[p, b, n], self.pack_overlay) =>
-                        {
-                            true
-                        }
+                        (Some(p), Some(b), _) if known(&[p, b]) => true,
+                        (_, Some(b), Some(n)) if known(&[b, n]) => true,
+                        (Some(p), Some(b), Some(n)) if known(&[p, b, n]) => true,
                         _ => false,
                     };
                     if beaten_known {
@@ -704,11 +566,8 @@ impl<'a> LearningWriteGate<'a> {
                         let collides_known = !norm_bare.is_empty()
                             && self.dict.active_entries(&norm_bare, false).take(8).any(|(_, entry)| {
                                 entry.ch != pref_ch
-                                    && (rec.prev_char.is_some_and(|p| {
-                                        self.lm.is_partitionable_known_phrase(&[p, entry.ch], self.pack_overlay)
-                                    }) || next_char.is_some_and(|n| {
-                                        self.lm.is_partitionable_known_phrase(&[entry.ch, n], self.pack_overlay)
-                                    }))
+                                    && (rec.prev_char.is_some_and(|p| known(&[p, entry.ch]))
+                                        || next_char.is_some_and(|n| known(&[entry.ch, n])))
                             });
                         if collides_known {
                             return Vec::new();
@@ -722,22 +581,8 @@ impl<'a> LearningWriteGate<'a> {
         vec![LearningBatchAction::SpanOverride(normalized)]
     }
 
-    /// Record a single-span override (`CommitSpanRecord`) through the unified gate.
-    pub fn record_span_override(&self, rec: &CommitSpanRecord, _full_text: &str) -> CommitUndoOps {
-        let actions = self.plan_span_override(rec);
-        if actions.is_empty() {
-            return CommitUndoOps::default();
-        }
-        self.store
-            .apply_learning_commit_batch(
-                &LearningCommitBatch { advance_tick: false, actions },
-                self.half_life_ticks,
-            )
-            .1
-    }
-
     /// Plan a multi-char diverging slice (paired correction + optional personal entity + optional
-    /// canonical 2-code draft) without triple-stacking internal `ctx_habits` or `user_bigrams` (M2/B13).
+    /// canonical 2-code `StageOnly` draft) without triple-stacking internal habits/bigrams.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_diverging_slice(
         &self,
@@ -751,41 +596,9 @@ impl<'a> LearningWriteGate<'a> {
         include_positive_entity: bool,
         record_canon_draft: bool,
     ) -> Vec<LearningBatchAction> {
-        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+        let Some(bare) = self.validate_pair(bare_code, rejected, preferred, preferred_spans, true) else {
             return Vec::new();
-        }
-        let bare = normalize_bare_code(bare_code);
-        if bare.is_empty() {
-            return Vec::new();
-        }
-        if is_symmetry_only_diff(rejected, preferred) {
-            return Vec::new();
-        }
-        if self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred) {
-            return Vec::new();
-        }
-        if self.store.is_candidate_hidden(
-            self.adapter.scheme(),
-            &bare,
-            crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
-        ) {
-            return Vec::new();
-        }
-        if let Some(spans) = preferred_spans {
-            if self.adapter.spans_contain_tiger_jx_nin(spans) {
-                return Vec::new();
-            }
-        }
-        if self.adapter.violates_short_code_guard_for_pair(
-            self.dict,
-            &bare,
-            rejected,
-            preferred,
-            preferred_spans,
-        ) {
-            return Vec::new();
-        }
-
+        };
         let mut actions = Vec::with_capacity(3);
         let div_key = self.adapter.code_key(&bare).into_owned();
         if include_paired_reject {
@@ -808,16 +621,9 @@ impl<'a> LearningWriteGate<'a> {
                     let canon_key = self.adapter.code_key(&canon_2code).into_owned();
                     if canon_2code != bare
                         && surf == preferred
-                        && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &surf)
-                        && !self.store.is_candidate_hidden(
-                            self.adapter.scheme(),
-                            &canon_2code,
-                            crate::filter::traditional_to_simplified_cow(&surf).as_ref(),
-                        )
+                        && self.is_surface_allowed(&canon_2code, &surf)
                         && is_valid_personal_entity(&canon_key, &surf)
                     {
-                        // B5: Secondary canonical draft writes are strictly `StageOnly` so
-                        // promotion is reserved exclusively for Step 1b (`PromoteActiveOnly`).
                         actions.push(LearningBatchAction::DraftOrPromote {
                             raw_code: canon_key,
                             surface: surf,
@@ -833,152 +639,24 @@ impl<'a> LearningWriteGate<'a> {
         actions
     }
 
-    /// Record a multi-char diverging slice (paired correction + personal entity + optional canonical 2-code draft)
-    /// without triple-stacking internal `ctx_habits` or `user_bigrams`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_diverging_slice(
-        &self,
-        bare_code: &str,
-        rejected: &str,
-        preferred: &str,
-        preferred_spans: Option<&[SpanDebug]>,
-        jump_nats: Option<f64>,
-        regime_tag: u8,
-        record_canon_draft: bool,
-    ) -> CommitUndoOps {
-        let actions = self.plan_diverging_slice(
-            bare_code, rejected, preferred, preferred_spans, jump_nats, regime_tag, true, true, record_canon_draft,
-        );
-        if actions.is_empty() {
-            return CommitUndoOps::default();
-        }
-        self.store
-            .apply_learning_commit_batch(
-                &LearningCommitBatch { advance_tick: false, actions },
-                self.half_life_ticks,
-            )
-            .1
-    }
-
-    /// Plan a single deduped paired correction through the unified gate (M2).
     pub fn plan_paired_correction_only(
         &self,
         bare_code: &str,
         rejected: &str,
         preferred: &str,
     ) -> Vec<LearningBatchAction> {
-        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
+        let Some(bare) = self.validate_pair(bare_code, rejected, preferred, None, true) else {
             return Vec::new();
-        }
-        let bare = normalize_bare_code(bare_code);
-        if bare.is_empty()
-            || is_symmetry_only_diff(rejected, preferred)
-            || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
-            || self.store.is_candidate_hidden(
-                self.adapter.scheme(),
-                &bare,
-                crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
-            )
-            || self.adapter.violates_short_code_guard_for_pair(self.dict, &bare, rejected, preferred, None)
-        {
-            return Vec::new();
-        }
-        let key = self.adapter.code_key(&bare).into_owned();
+        };
         vec![LearningBatchAction::PairedCorrection {
-            raw_code: key,
+            raw_code: self.adapter.code_key(&bare).into_owned(),
             rejected: rejected.to_string(),
             preferred: preferred.to_string(),
         }]
     }
 
-    /// Plan a paired rejection accompanying an ALREADY-ACCEPTED Step 1b 2-hit draft promotion
-    /// (e.g. 2-hit 4-char OOV draft `mztcqnsw -> 奇蛋物语` overriding `丹霞物语`).
-    /// Still enforces privacy mode, symmetry guard, `Tiger + jx + 您`, and single-char short-code guard.
-    pub fn plan_promoted_draft_paired_rejection(
-        &self,
-        bare_code: &str,
-        rejected: &str,
-        preferred: &str,
-    ) -> Vec<LearningBatchAction> {
-        if !self.can_write() || rejected.is_empty() || preferred.is_empty() || rejected == preferred {
-            return Vec::new();
-        }
-        let bare = normalize_bare_code(bare_code);
-        if bare.is_empty()
-            || is_symmetry_only_diff(rejected, preferred)
-            || self.adapter.is_forbidden_tiger_jx_nin(&bare, preferred)
-            || self.store.is_candidate_hidden(
-                self.adapter.scheme(),
-                &bare,
-                crate::filter::traditional_to_simplified_cow(preferred).as_ref(),
-            )
-            || self.adapter.violates_short_code_guard(self.dict, &bare, preferred)
-        {
-            return Vec::new();
-        }
-        let key = self.adapter.code_key(&bare).into_owned();
-        vec![LearningBatchAction::PairedCorrection {
-            raw_code: key,
-            rejected: rejected.to_string(),
-            preferred: preferred.to_string(),
-        }]
-    }
-
-    /// Record a single deduped paired correction through the unified gate (used e.g. for `PendingRetype` + `AmendCorrection` 3-way dedup).
-    pub fn record_paired_correction_only(
-        &self,
-        bare_code: &str,
-        rejected: &str,
-        preferred: &str,
-    ) -> CommitUndoOps {
-        let actions = self.plan_paired_correction_only(bare_code, rejected, preferred);
-        if actions.is_empty() {
-            return CommitUndoOps::default();
-        }
-        self.store
-            .apply_learning_commit_batch(
-                &LearningCommitBatch { advance_tick: false, actions },
-                self.half_life_ticks,
-            )
-            .1
-    }
-
-    /// Plan staging or promoting a draft phrase through the unified gate (M2, R-B8, B5).
-    /// When `competing_surfaces` contains any surface that differs from `surface` ONLY by a
-    /// symmetry group (`他/她/它`, `你/您`, `的/地/得`, `那/哪`), promotion/staging is blocked.
-    pub fn plan_draft_or_promote(
-        &self,
-        bare_code: &str,
-        surface: &str,
-        jump_nats: Option<f64>,
-        regime_tag: u8,
-        mode: DraftWriteMode,
-    ) -> Vec<LearningBatchAction> {
-        self.plan_draft_or_promote_against(bare_code, surface, &[], jump_nats, regime_tag, mode)
-    }
-
-    pub fn plan_draft_or_promote_against(
-        &self,
-        bare_code: &str,
-        surface: &str,
-        competing_surfaces: &[&str],
-        jump_nats: Option<f64>,
-        regime_tag: u8,
-        mode: DraftWriteMode,
-    ) -> Vec<LearningBatchAction> {
-        self.plan_draft_or_promote_with_rejections(
-            bare_code,
-            surface,
-            competing_surfaces,
-            &[],
-            jump_nats,
-            regime_tag,
-            mode,
-        )
-    }
-
-    /// Plan staging or promoting a draft phrase together with promotion-dependent paired
-    /// rejections evaluated atomically under the store write lock (M1).
+    /// Plan staging or promoting a draft phrase together with optional promotion-dependent paired
+    /// rejections evaluated atomically under the store write lock.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_draft_or_promote_with_rejections(
         &self,
@@ -990,24 +668,15 @@ impl<'a> LearningWriteGate<'a> {
         regime_tag: u8,
         mode: DraftWriteMode,
     ) -> Vec<LearningBatchAction> {
-        if !self.can_write() || bare_code.is_empty() || surface.is_empty() {
-            return Vec::new();
-        }
-        if competing_surfaces
-            .iter()
-            .any(|comp| !comp.is_empty() && *comp != surface && is_symmetry_only_diff(comp, surface))
+        if !self.can_write()
+            || competing_surfaces
+                .iter()
+                .any(|comp| !comp.is_empty() && *comp != surface && is_symmetry_only_diff(comp, surface))
         {
             return Vec::new();
         }
         let bare = normalize_bare_code(bare_code);
-        if bare.is_empty()
-            || self.adapter.is_forbidden_tiger_jx_nin(&bare, surface)
-            || self.store.is_candidate_hidden(
-                self.adapter.scheme(),
-                &bare,
-                crate::filter::traditional_to_simplified_cow(surface).as_ref(),
-            )
-        {
+        if !self.is_surface_allowed(&bare, surface) {
             return Vec::new();
         }
         let key = self.adapter.code_key(&bare).into_owned();
@@ -1017,10 +686,8 @@ impl<'a> LearningWriteGate<'a> {
         let mut dependent_rejections: Vec<(String, String)> = Vec::new();
         if mode != DraftWriteMode::StageOnly {
             for &rej in candidate_rejections {
-                if !rej.is_empty()
-                    && rej != surface
-                    && !dependent_rejections.iter().any(|(r, _)| r == rej)
-                    && !self.plan_promoted_draft_paired_rejection(&bare, rej, surface).is_empty()
+                if !dependent_rejections.iter().any(|(r, _)| r == rej)
+                    && self.validate_pair(&bare, rej, surface, None, false).is_some()
                 {
                     dependent_rejections.push((rej.to_string(), surface.to_string()));
                 }
@@ -1036,82 +703,30 @@ impl<'a> LearningWriteGate<'a> {
         }]
     }
 
-    /// Stage or promote a draft phrase through the unified gate.
-    pub fn record_draft_or_promote(
-        &self,
-        bare_code: &str,
-        surface: &str,
-        jump_nats: Option<f64>,
-        regime_tag: u8,
-    ) -> CommitUndoOps {
-        let actions = self.plan_draft_or_promote(bare_code, surface, jump_nats, regime_tag, DraftWriteMode::StageOrPromote);
-        if actions.is_empty() {
-            return CommitUndoOps::default();
-        }
-        self.store
-            .apply_learning_commit_batch(
-                &LearningCommitBatch { advance_tick: false, actions },
-                self.half_life_ticks,
-            )
-            .1
-    }
-
-    /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] against `committed_spans` (B10/M2/M7).
-    ///
-    /// Returns `Some((actions, AcceptedAmendSummary))` only when the amend passes privacy, scheme,
-    /// bounds, simplified surface & canonical/raw code revalidation against `committed_spans`,
-    /// symmetry guard, `Tiger + jx + 您` block, and pre-expansion short-code guard (M7), AND
-    /// produces at least one store action.
-    pub fn plan_amend_correction(
-        &self,
-        amend: &AmendCorrection,
-        committed_spans: &[SpanDebug],
-    ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
-        self.plan_amend_correction_with_blocked_neighbors(amend, committed_spans, &[])
-    }
-
     /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] while bounding single-char
-    /// window expansion at independently overridden neighboring spans (`blocked_neighbors`, P1-8).
+    /// window expansion at independently overridden neighboring spans (`blocked_neighbors`).
     pub fn plan_amend_correction_with_blocked_neighbors(
         &self,
         amend: &AmendCorrection,
         committed_spans: &[SpanDebug],
         blocked_neighbors: &[bool],
     ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
-        if !self.can_write() || amend.scheme != self.adapter.scheme() {
-            return None;
-        }
-        if amend.span_range.is_empty() || amend.span_range.end > committed_spans.len() {
-            return None;
-        }
-        let bare = normalize_bare_code(&amend.bare_code);
-        if bare.is_empty()
-            || amend.rejected_surface.is_empty()
-            || amend.preferred_surface.is_empty()
-            || amend.rejected_surface == amend.preferred_surface
+        if amend.scheme != self.adapter.scheme()
+            || amend.span_range.is_empty()
+            || amend.span_range.end > committed_spans.len()
         {
             return None;
         }
-        if is_symmetry_only_diff(&amend.rejected_surface, &amend.preferred_surface) {
-            return None;
-        }
-        if self.adapter.is_forbidden_tiger_jx_nin(&bare, &amend.preferred_surface) {
-            return None;
-        }
-        if self.store.is_candidate_hidden(
-            self.adapter.scheme(),
-            &bare,
-            crate::filter::traditional_to_simplified_cow(&amend.preferred_surface).as_ref(),
-        ) {
-            return None;
-        }
         let slice_spans = &committed_spans[amend.span_range.clone()];
-        if self.adapter.spans_contain_tiger_jx_nin(slice_spans) {
-            return None;
-        }
+        let bare = self.validate_pair(
+            &amend.bare_code,
+            &amend.rejected_surface,
+            &amend.preferred_surface,
+            Some(slice_spans),
+            false,
+        )?;
 
-        // B10: Revalidate committed simplified surface & canonical/raw codes against `slice_spans`
-        // so stale amends from an abandoned or edited composition can never write to an unrelated commit.
+        // Revalidate committed simplified surface & raw/canonical codes against `slice_spans`.
         let direct_surface: String = slice_spans.iter().map(|s| s.surface.as_str()).collect();
         let pangu_surface = {
             let mut s = String::with_capacity(direct_surface.len() + 4);
@@ -1126,13 +741,12 @@ impl<'a> LearningWriteGate<'a> {
         let code_matches = if amend.span_range.len() == 1 {
             let span_raw = normalize_bare_code(&slice_spans[0].raw_code);
             bare == span_raw
-                || (is_cjk_tiger_span_kind(slice_spans[0].kind)
-                    && span_raw.len() >= 2
-                    && bare == span_raw[..2])
+                || (is_cjk_tiger_span_kind(slice_spans[0].kind) && span_raw.len() >= 2 && bare == span_raw[..2])
         } else {
             let concat_raw: String = slice_spans.iter().map(|s| normalize_bare_code(&s.raw_code)).collect();
-            let canon_opt = extract_canonical_2code(slice_spans, self.adapter.scheme()).map(|(c, _, _)| c);
-            bare == concat_raw || canon_opt.as_deref() == Some(bare.as_str())
+            bare == concat_raw
+                || extract_canonical_2code(slice_spans, self.adapter.scheme())
+                    .is_some_and(|(c, _, _)| c == bare)
         };
         if !code_matches {
             return None;
@@ -1148,18 +762,8 @@ impl<'a> LearningWriteGate<'a> {
             let pref_single = single_cjk_char(&amend.preferred_surface);
             let rej_single = single_cjk_char(&amend.rejected_surface);
             if pref_single.is_some() && rej_single.is_some() {
-                // M7: Validate the original changed single-char slot BEFORE single-char window expansion
-                // so Tiger explicit-2code `dict_rank == 1` protection cannot be bypassed via neighbors.
-                if self.adapter.violates_short_code_guard(self.dict, &bare, &amend.preferred_surface) {
-                    return None;
-                }
                 if let Some(exp_range) = expand_single_char_diverging_window_bounded(
-                    committed_spans,
-                    idx,
-                    rej_single,
-                    self.lm,
-                    self.pack_overlay,
-                    blocked_neighbors,
+                    committed_spans, idx, rej_single, self.lm, self.pack_overlay, blocked_neighbors,
                 ) {
                     let exp_spans = &committed_spans[exp_range.clone()];
                     if self.adapter.spans_contain_tiger_jx_nin(exp_spans) {
@@ -1168,18 +772,10 @@ impl<'a> LearningWriteGate<'a> {
                     if let Some((canon_2code, exp_pref, _)) =
                         extract_canonical_2code(exp_spans, self.adapter.scheme())
                     {
-                        // R-B9: Validate the original changed slot's canonical 2-key destination whenever
-                        // expansion will write a canonical entity (blocks 3-key `bare_code = "mzk"` bypass of M7).
                         let slot_rel = idx - exp_range.start;
-                        let slot_canon_2 = canon_2code
-                            .get(slot_rel * 2..slot_rel * 2 + 2)
-                            .unwrap_or("");
+                        let slot_canon_2 = canon_2code.get(slot_rel * 2..slot_rel * 2 + 2).unwrap_or("");
                         if !slot_canon_2.is_empty()
-                            && self.adapter.violates_short_code_guard(
-                                self.dict,
-                                slot_canon_2,
-                                &amend.preferred_surface,
-                            )
+                            && self.adapter.violates_short_code_guard(self.dict, slot_canon_2, &amend.preferred_surface)
                         {
                             return None;
                         }
@@ -1191,46 +787,31 @@ impl<'a> LearningWriteGate<'a> {
                                 exp_rej.push_str(&sp.surface);
                             }
                         }
-                        if !is_symmetry_only_diff(&exp_rej, &exp_pref)
-                            && !self.adapter.is_forbidden_tiger_jx_nin(&canon_2code, &exp_pref)
-                        {
-                            let actions = self.plan_diverging_slice(
-                                &canon_2code,
-                                &exp_rej,
-                                &exp_pref,
-                                Some(exp_spans),
-                                Some(jump),
-                                amend.regime_tag,
-                                true,
-                                true,
-                                false,
-                            );
-                            if !actions.is_empty() {
-                                let recorded_entity = actions
-                                    .iter()
-                                    .any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
-                                return Some((
-                                    actions,
-                                    AcceptedAmendSummary {
-                                        covered_range: exp_range,
-                                        canonical_bare_code: canon_2code,
-                                        effective_rejected: exp_rej,
-                                        effective_preferred: exp_pref,
-                                        recorded_entity,
-                                    },
-                                ));
-                            }
+                        let actions = self.plan_diverging_slice(
+                            &canon_2code, &exp_rej, &exp_pref, Some(exp_spans), Some(jump),
+                            amend.regime_tag, true, true, false,
+                        );
+                        if !actions.is_empty() {
+                            let recorded_entity = actions.iter().any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
+                            return Some((
+                                actions,
+                                AcceptedAmendSummary {
+                                    covered_range: exp_range,
+                                    canonical_bare_code: canon_2code,
+                                    effective_rejected: exp_rej,
+                                    effective_preferred: exp_pref,
+                                    recorded_entity,
+                                },
+                            ));
                         }
                     }
                 }
-                // Could not expand (standalone single char or function-char boundaries):
-                // enforce standalone single-CJK guard; allow contextual habit only if `left_cjk` exists.
-                let is_standalone = committed_spans.len() == 1 && amend.left_cjk.is_none();
-                if is_standalone || amend.left_cjk.is_none() {
-                    return None;
+                let left_cjk = amend.left_cjk?;
+                if committed_spans.len() == 1 {
+                    // `left_cjk` is present; non-standalone contextual habit allowed.
                 }
                 let rec = CommitSpanRecord {
-                    prev_char: amend.left_cjk,
+                    prev_char: Some(left_cjk),
                     raw_code: bare.clone(),
                     surface: amend.preferred_surface.clone(),
                     beaten_top1_surface: Some(amend.rejected_surface.clone()),
@@ -1243,22 +824,20 @@ impl<'a> LearningWriteGate<'a> {
                     .get(idx + 1)
                     .and_then(|sp| sp.surface.chars().next().filter(|&c| is_cjk_char(c)));
                 let actions = self.plan_span_override_with_next(&rec, next_cjk);
-                if actions.is_empty() {
-                    return None;
-                }
-                return Some((
-                    actions,
-                    AcceptedAmendSummary {
-                        covered_range: amend.span_range.clone(),
-                        canonical_bare_code: bare,
-                        effective_rejected: amend.rejected_surface.clone(),
-                        effective_preferred: amend.preferred_surface.clone(),
-                        recorded_entity: false,
-                    },
-                ));
+                return (!actions.is_empty()).then(|| {
+                    (
+                        actions,
+                        AcceptedAmendSummary {
+                            covered_range: amend.span_range.clone(),
+                            canonical_bare_code: bare,
+                            effective_rejected: amend.rejected_surface.clone(),
+                            effective_preferred: amend.preferred_surface.clone(),
+                            recorded_entity: false,
+                        },
+                    )
+                });
             }
 
-            // Single non-CJK or cross-modality span (e.g. English/CustomPhrase).
             let rec = CommitSpanRecord {
                 prev_char: amend.left_cjk,
                 raw_code: bare.clone(),
@@ -1269,48 +848,30 @@ impl<'a> LearningWriteGate<'a> {
                 is_standalone_single_cjk: false,
                 margin_jump_nats: Some(jump),
             };
-            let mut actions = self.plan_span_override(&rec);
-            actions.extend(self.plan_paired_correction_only(
-                &bare,
-                &amend.rejected_surface,
-                &amend.preferred_surface,
-            ));
-            if actions.is_empty() {
-                return None;
-            }
-            return Some((
-                actions,
-                AcceptedAmendSummary {
-                    covered_range: amend.span_range.clone(),
-                    canonical_bare_code: bare,
-                    effective_rejected: amend.rejected_surface.clone(),
-                    effective_preferred: amend.preferred_surface.clone(),
-                    recorded_entity: false,
-                },
-            ));
+            let mut actions = self.plan_span_override_with_next(&rec, None);
+            actions.extend(self.plan_paired_correction_only(&bare, &amend.rejected_surface, &amend.preferred_surface));
+            return (!actions.is_empty()).then(|| {
+                (
+                    actions,
+                    AcceptedAmendSummary {
+                        covered_range: amend.span_range.clone(),
+                        canonical_bare_code: bare,
+                        effective_rejected: amend.rejected_surface.clone(),
+                        effective_preferred: amend.preferred_surface.clone(),
+                        recorded_entity: false,
+                    },
+                )
+            });
         }
 
-        // Multi-span amend (`span_range.len() >= 2`): direct entity + word-level paired correction
-        // with zero internal `ctx_habits` / `user_bigrams` triple-stacking.
-        // B4/B6: Changed-slot short-code validation is centralized inside `plan_diverging_slice`
-        // via `violates_short_code_guard_for_pair`.
         let actions = self.plan_diverging_slice(
-            &bare,
-            &amend.rejected_surface,
-            &amend.preferred_surface,
-            Some(slice_spans),
-            Some(jump),
-            amend.regime_tag,
-            true,
-            true,
-            false,
+            &bare, &amend.rejected_surface, &amend.preferred_surface, Some(slice_spans),
+            Some(jump), amend.regime_tag, true, true, false,
         );
         if actions.is_empty() {
             return None;
         }
-        let recorded_entity = actions
-            .iter()
-            .any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
+        let recorded_entity = actions.iter().any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
         Some((
             actions,
             AcceptedAmendSummary {
@@ -1323,32 +884,11 @@ impl<'a> LearningWriteGate<'a> {
         ))
     }
 
-    /// Direct-write entry point for Wave 2 mid-sentence `AmendCorrection` events.
-    ///
-    /// Contract invariants:
-    /// - **Never advances `commit_tick`**: `Session::record_and_commit_candidate` is the sole
-    ///   owner of `commit_tick` advancement (called once per committed sentence).
-    /// - Applies privacy mode, surface/code revalidation, symmetry guard, Tiger explicit-2code guard,
-    ///   and `Tiger + "jx" + "您"` defensive block uniformly.
-    pub fn record_amend_correction(
+    pub fn plan_amend_correction(
         &self,
         amend: &AmendCorrection,
         committed_spans: &[SpanDebug],
-        _commit_tick: u64,
-    ) -> CommitUndoOps {
-        let Some((actions, _)) = self.plan_amend_correction(amend, committed_spans) else {
-            return CommitUndoOps::default();
-        };
-        self.store
-            .apply_learning_commit_batch(
-                &LearningCommitBatch { advance_tick: false, actions },
-                self.half_life_ticks,
-            )
-            .1
+    ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
+        self.plan_amend_correction_with_blocked_neighbors(amend, committed_spans, &[])
     }
-}
-
-#[inline]
-pub(crate) fn extend_undo_ops(dst: &mut CommitUndoOps, src: &mut CommitUndoOps) {
-    dst.extend_from(src);
 }
