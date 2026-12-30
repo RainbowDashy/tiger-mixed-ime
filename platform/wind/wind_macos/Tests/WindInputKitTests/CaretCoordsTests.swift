@@ -25,8 +25,8 @@ final class CaretCoordsTests: XCTestCase {
     }
 
     func testCaretRectToWire_NonFiniteAndOverflowNeverTrap() {
-        XCTAssertTrue(CaretCoords.caretRectToWire(CGRect(x: .nan, y: 100, width: 10, height: 18), screenHeight: 1000) == (0, 0, 0))
-        XCTAssertTrue(CaretCoords.caretRectToWire(CGRect(x: 100, y: .infinity, width: 10, height: 18), screenHeight: 1000) == (0, 0, 0))
+        XCTAssertTrue(CaretCoords.caretRectToWire(CGRect(x: CGFloat.nan, y: 100, width: 10, height: 18), screenHeight: 1000) == (0, 0, 0))
+        XCTAssertTrue(CaretCoords.caretRectToWire(CGRect(x: 100, y: CGFloat.infinity, width: 10, height: 18), screenHeight: 1000) == (0, 0, 0))
         XCTAssertTrue(CaretCoords.caretRectToWire(.null, screenHeight: 1000) == (0, 0, 0))
         XCTAssertTrue(CaretCoords.caretRectToWire(CGRect(x: 10, y: 20, width: 2, height: 16), screenHeight: -.infinity) == (0, 0, 0))
 
