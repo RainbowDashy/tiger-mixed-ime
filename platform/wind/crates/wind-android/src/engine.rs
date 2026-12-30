@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tiger_core::overrides_ui::{
+    CandidateOverrideTarget, OverrideMenuOp, PIN_AT_MAX, plan_override_menu,
+};
 use tiger_core::{load_persisted_config, AsyncEngineHost, Engine};
 use tiger_types::{
     CandidateOverrideEntry as CoreOverrideEntry, CandidateOverrideKind as CoreOverrideKind,
@@ -32,12 +35,84 @@ pub const SCHEMA_MOHU_ZRM: &str = "mohu_zrm";
 pub const SCHEMA_ENGLISH: &str = "english";
 const MOHU_ZRM_CODE_PREFIX: &str = "mohu_zrm:";
 const DEFAULT_MOBILE_PAGE_SIZE: usize = 12;
-const MAX_COLLECTED_PAGES: usize = 32;
 const INPUT_SCOPE_PASSWORD_BIT: u32 = 1u32 << 31;
 const MOD_SHIFT: u32 = 0x01;
 const MOD_SHORTCUT_MASK: u32 = 0x0E; // Ctrl | Alt | Meta
 const STATS_FILE: &str = "stats.json";
 const MOBILE_PREFS_FILE: &str = "mobile_engine_prefs.json";
+
+struct BoolSetting {
+    key: &'static str,
+    alias: Option<&'static str>,
+    in_schema_settings: bool,
+    get: fn(&DecodeConfig) -> bool,
+    set: fn(&mut DecodeConfig, bool),
+}
+
+const BOOL_SETTINGS: &[BoolSetting] = &[
+    BoolSetting {
+        key: "tiger.smart_punctuation",
+        alias: Some("input.chinese_punctuation"),
+        in_schema_settings: true,
+        get: |c| c.smart_punctuation,
+        set: |c, v| c.smart_punctuation = v,
+    },
+    BoolSetting {
+        key: "tiger.pangu_spacing",
+        alias: None,
+        in_schema_settings: true,
+        get: |c| c.pangu_spacing,
+        set: |c, v| c.pangu_spacing = v,
+    },
+    BoolSetting {
+        key: "tiger.traditional_output",
+        alias: Some("input.s2t"),
+        in_schema_settings: true,
+        get: |c| c.traditional_output,
+        set: |c, v| c.traditional_output = v,
+    },
+    BoolSetting {
+        key: "tiger.enable_user_learning",
+        alias: None,
+        in_schema_settings: true,
+        get: |c| c.enable_user_learning,
+        set: |c, v| c.enable_user_learning = v,
+    },
+    BoolSetting {
+        key: "tiger.enable_fast_phrases",
+        alias: None,
+        in_schema_settings: true,
+        get: |c| c.enable_fast_phrases,
+        set: |c, v| c.enable_fast_phrases = v,
+    },
+    BoolSetting {
+        key: "tiger.quick_symbol_auto_commit",
+        alias: None,
+        in_schema_settings: true,
+        get: |c| c.quick_symbol_auto_commit,
+        set: |c, v| c.quick_symbol_auto_commit = v,
+    },
+    BoolSetting {
+        key: "tiger.enable_smart_amend",
+        alias: None,
+        in_schema_settings: false,
+        get: |c| c.enable_smart_amend,
+        set: |c, v| c.enable_smart_amend = v,
+    },
+    BoolSetting {
+        key: "tiger.enable_suspect_underline",
+        alias: None,
+        in_schema_settings: false,
+        get: |c| c.enable_suspect_underline,
+        set: |c, v| c.enable_suspect_underline = v,
+    },
+];
+
+fn find_bool_setting(key: &str, allow_alias: bool) -> Option<&'static BoolSetting> {
+    BOOL_SETTINGS
+        .iter()
+        .find(|s| s.key == key || (allow_alias && s.alias == Some(key)))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MobilePrefs {
@@ -262,12 +337,10 @@ struct MobileState {
     full_width: bool,
     learning_suspended: bool,
     password_mode: bool,
-    auto_space: bool,
     touch_quick_trigger: bool,
     touch_bindings: HashMap<char, TouchBindingAction>,
     last_snapshot: Option<SessionSnapshot>,
     staged_refined: Option<SessionSnapshot>,
-    last_normal_surfaces: Vec<String>,
     all_candidates: Vec<CandidateView>,
     last_revision: u64,
     selected: usize,
@@ -287,7 +360,6 @@ impl MobileState {
     fn clear_composition_cache(&mut self) {
         self.last_snapshot = None;
         self.staged_refined = None;
-        self.last_normal_surfaces.clear();
         self.all_candidates.clear();
         self.selected = 0;
     }
@@ -381,12 +453,10 @@ impl TigerMobileEngine {
                 full_width: prefs.full_width,
                 learning_suspended: false,
                 password_mode: false,
-                auto_space: prefs.auto_space,
                 touch_quick_trigger: prefs.touch_quick_trigger,
                 touch_bindings: HashMap::new(),
                 last_snapshot: None,
                 staged_refined: None,
-                last_normal_surfaces: Vec::new(),
                 all_candidates: Vec::new(),
                 last_revision: 0,
                 selected: 0,
@@ -491,7 +561,6 @@ impl TigerMobileEngine {
             st.session_id = new_session_id;
             st.prefs = disk_prefs.clone();
             st.full_width = disk_prefs.full_width;
-            st.auto_space = disk_prefs.auto_space;
             st.touch_quick_trigger = disk_prefs.touch_quick_trigger;
             if disk_stats.merge_from(&st.stats) {
                 disk_stats.save(Some(&dir));
@@ -542,7 +611,6 @@ impl TigerMobileEngine {
         let Some(refined) = host.poll_refined_unacked(session_id, revision) else {
             return;
         };
-        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let event = {
             let mut st = self.lock_state();
             if st.host_gen != host_gen
@@ -553,23 +621,12 @@ impl TigerMobileEngine {
             {
                 return;
             }
-            let selected = if refined.candidates.is_empty() {
-                0
-            } else {
-                st.selected.min(refined.candidates.len() - 1)
-            };
-            let surfaces = extract_span_surfaces(&refined, &st.last_normal_surfaces);
-            let seq = st.next_event_seq();
-            let update = build_candidate_update(
-                seq,
-                refined.revision,
+            let update = self.make_candidate_update_locked(
+                &host,
+                &mut st,
                 &refined,
-                active_scheme_with_host(&host),
-                selected,
                 refined.candidates.len(),
-                page_size,
                 true,
-                &surfaces,
             );
             // Stage until UI thread acknowledges via `ack_refined(revision)`; do not mutate
             // `last_snapshot` or `all_candidates` here so concurrent keystrokes and taps stay
@@ -598,28 +655,75 @@ impl TigerMobileEngine {
         let Some(refined) = st.staged_refined.take() else {
             return false;
         };
-        self.promote_refined_locked(&host, &mut st, refined);
+        st.last_revision = refined.revision;
+        let all_cands = host.all_candidates(sid);
+        st.selected = if all_cands.is_empty() {
+            0
+        } else {
+            st.selected.min(all_cands.len() - 1)
+        };
+        st.all_candidates = all_cands;
+        st.last_snapshot = Some(refined);
         true
     }
 
-    fn promote_refined_locked(
+    fn make_candidate_update_locked(
         &self,
         host: &AsyncEngineHost,
         st: &mut MobileState,
-        refined: SessionSnapshot,
-    ) {
-        st.last_revision = refined.revision;
-        if !is_in_amend_mode(&refined) {
-            st.last_normal_surfaces = extract_normal_surfaces(&refined);
-        }
-        let all_cands = self.collect_all_candidates_locked(host, st, &refined);
-        if !all_cands.is_empty() {
-            st.selected = st.selected.min(all_cands.len() - 1);
+        snap: &SessionSnapshot,
+        total_candidates: usize,
+        refined_needs_ack: bool,
+    ) -> CandidateUpdate {
+        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
+        let seq = st.next_event_seq();
+        let selected = if total_candidates == 0 {
+            0
         } else {
-            st.selected = 0;
+            st.selected.min(total_candidates - 1)
+        };
+        let revision = if refined_needs_ack {
+            snap.revision
+        } else {
+            st.last_revision
+        };
+        build_candidate_update(
+            seq,
+            revision,
+            snap,
+            active_scheme_with_host(host),
+            selected,
+            total_candidates,
+            page_size,
+            refined_needs_ack,
+        )
+    }
+
+    fn sync_snapshot_locked(
+        &self,
+        host: &AsyncEngineHost,
+        st: &mut MobileState,
+        snap: SessionSnapshot,
+        reset_selected: bool,
+    ) -> OutboundEvent {
+        st.staged_refined = None;
+        st.last_revision = snap.revision;
+        if has_preedit(&snap) {
+            let all_cands = host.all_candidates(st.session_id);
+            st.selected = if reset_selected || all_cands.is_empty() {
+                0
+            } else {
+                st.selected.min(all_cands.len() - 1)
+            };
+            let update =
+                self.make_candidate_update_locked(host, st, &snap, all_cands.len(), false);
+            st.all_candidates = all_cands;
+            st.last_snapshot = Some(snap);
+            OutboundEvent::Candidates(update)
+        } else {
+            st.clear_composition_cache();
+            OutboundEvent::HideCandidates(st.next_event_seq())
         }
-        st.all_candidates = all_cands;
-        st.last_snapshot = Some(refined);
     }
 
     fn build_status_with_host(&self, host: &AsyncEngineHost, st: &mut MobileState) -> InputStatus {
@@ -655,81 +759,26 @@ impl TigerMobileEngine {
         cfg
     }
 
-    /// Collect all pages of candidates for the scrollable Android candidate bar (including trailing
-    /// partial-prefix candidates on page 2+ and Pinyin reverse-lookup homophones) from `Session`'s
-    /// exact decode cache, then restore `page_index = 0` so `SelectCandidate { index: abs_index + 1 }`
-    /// always indexes from 0. Skips extra paging while `snap.neural_pending` is true so Stage-2 is
-    /// never preempted.
-    fn collect_all_candidates_locked(
-        &self,
-        host: &AsyncEngineHost,
-        st: &mut MobileState,
-        snap: &SessionSnapshot,
-    ) -> Vec<CandidateView> {
-        let mut all = snap.candidates.clone();
-        if snap.neural_pending || snap.total_pages <= 1 || snap.page_index != 0 {
-            return all;
-        }
-        let sid = st.session_id;
-        let max_pages = snap.total_pages.min(MAX_COLLECTED_PAGES);
-        let mut stepped = 0usize;
-        for _ in 1..max_pages {
-            let Some(next_snap) =
-                host.process_key_fast(sid, TigerKeyAction::PageNext, st.password_mode)
-            else {
-                break;
-            };
-            st.last_revision = next_snap.revision;
-            stepped += 1;
-            all.extend(next_snap.candidates);
-        }
-        for _ in 0..stepped {
-            if let Some(prev_snap) =
-                host.process_key_fast(sid, TigerKeyAction::PagePrev, st.password_mode)
-            {
-                st.last_revision = prev_snap.revision;
-            }
-        }
-        all
-    }
-
     fn apply_session_config_locked(
         &self,
         host: &AsyncEngineHost,
         st: &mut MobileState,
     ) -> Option<OutboundEvent> {
         let cfg = self.effective_session_config(host, st);
-        let page_size = cfg.page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
-        st.staged_refined = None;
         let snap = host.set_config(st.session_id, cfg)?;
-        st.last_revision = snap.revision;
-        if has_preedit(&snap) {
-            if !is_in_amend_mode(&snap) {
-                st.last_normal_surfaces = extract_normal_surfaces(&snap);
-            }
-            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
-            st.selected = st.selected.min(all_cands.len().saturating_sub(1));
-            let surfaces = extract_span_surfaces(&snap, &st.last_normal_surfaces);
-            let seq = st.next_event_seq();
-            let update = build_candidate_update(
-                seq,
-                st.last_revision,
-                &snap,
-                active_scheme_with_host(host),
-                st.selected,
-                all_cands.len(),
-                page_size,
-                false,
-                &surfaces,
-            );
-            st.all_candidates = all_cands;
-            st.last_snapshot = Some(snap);
-            Some(OutboundEvent::Candidates(update))
-        } else {
-            st.clear_composition_cache();
-            let seq = st.next_event_seq();
-            Some(OutboundEvent::HideCandidates(seq))
+        Some(self.sync_snapshot_locked(host, st, snap, false))
+    }
+
+    fn refresh_active_snapshot_locked(
+        &self,
+        host: &AsyncEngineHost,
+        st: &mut MobileState,
+    ) -> Option<OutboundEvent> {
+        if !has_preedit_opt(&st.last_snapshot) {
+            return None;
         }
+        let snap = host.snapshot(st.session_id)?;
+        Some(self.sync_snapshot_locked(host, st, snap, true))
     }
 
     pub fn focus_gained(&self) {
@@ -843,7 +892,6 @@ impl TigerMobileEngine {
 
     pub fn set_auto_space(&self, on: bool) {
         let mut st = self.lock_state();
-        st.auto_space = on;
         st.prefs.auto_space = on;
         save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
     }
@@ -920,14 +968,14 @@ impl TigerMobileEngine {
                     self.press(PressKey::Right, KeySource::Physical)
                 };
             }
-            keymap::VK_UP => return self.move_highlight(-1),
-            keymap::VK_DOWN => return self.move_highlight(1),
-            keymap::VK_PRIOR => return self.step_page(-1),
-            keymap::VK_NEXT => return self.step_page(1),
+            keymap::VK_UP => return self.shift_selection(-1, false),
+            keymap::VK_DOWN => return self.shift_selection(1, false),
+            keymap::VK_PRIOR => return self.shift_selection(-1, true),
+            keymap::VK_NEXT => return self.shift_selection(1, true),
             _ => {}
         }
 
-        if let Some(ch) = vk_to_ascii(vk, shift) {
+        if let Some(ch) = keymap::vk_to_ascii(vk, shift, false) {
             return self.press(
                 PressKey::Char {
                     ch: ch.to_string(),
@@ -992,8 +1040,8 @@ impl TigerMobileEngine {
         if let Some(act) = binding {
             match act {
                 TouchBindingAction::Select(idx) => return self.select_candidate(idx, true),
-                TouchBindingAction::PageNext => return self.step_page(1),
-                TouchBindingAction::PagePrev => return self.step_page(-1),
+                TouchBindingAction::PageNext => return self.shift_selection(1, true),
+                TouchBindingAction::PagePrev => return self.shift_selection(-1, true),
             }
         }
 
@@ -1145,14 +1193,14 @@ impl TigerMobileEngine {
                     && !shifted
                 {
                     if effective_ch == '=' {
-                        return self.step_page(1);
+                        return self.shift_selection(1, true);
                     }
                     if effective_ch == '-' {
-                        return self.step_page(-1);
+                        return self.shift_selection(-1, true);
                     }
                 }
 
-                if had_preedit || is_idle_trigger_char(effective_ch) {
+                if had_preedit || keymap::is_idle_trigger_char(effective_ch) {
                     self.dispatch_tiger_action(TigerKeyAction::Char { ch: effective_ch }, false)
                 } else if full_width && effective_ch.is_ascii() {
                     let fw = to_fullwidth_char(effective_ch);
@@ -1341,244 +1389,26 @@ impl TigerMobileEngine {
         result
     }
 
-    /// Directly focuses `target_span` in `LockedFocus` using pure in-memory `Session` navigation
-    /// steps, emitting a single flicker-free `CandidateUpdate`.
+    /// Directly focuses `target_span` in `LockedFocus` via `KeyAction::FocusAmendSpan`.
     pub fn focus_amend_span(&self, target_span: usize) -> KeyResult {
-        let host = self.current_host();
-        let (result, events) = {
-            let mut st = self.lock_state();
-            if !st.chinese_mode || st.password_mode || !has_preedit_opt(&st.last_snapshot) {
-                return KeyResult::default();
-            }
-            st.staged_refined = None;
-            let sid = st.session_id;
-            let pw = st.password_mode;
-            let prev_keys = st.last_snapshot.as_ref().map_or(0, |s| s.active_key_count);
-            let mut cur_snap = st.last_snapshot.clone().expect("checked had_preedit");
-            let mut changed = false;
-
-            let mut step = |action: TigerKeyAction, snap_out: &mut SessionSnapshot| -> bool {
-                if let Some(next) = host.process_key_fast(sid, action, pw) {
-                    *snap_out = next;
-                    changed = true;
-                    true
-                } else {
-                    false
-                }
-            };
-
-            let phase_of = |s: &SessionSnapshot| {
-                s.amend_ui
-                    .as_ref()
-                    .map_or(tiger_types::AmendPhase::Normal, |u| u.phase)
-            };
-            let focus_of = |s: &SessionSnapshot| {
-                s.amend_ui.as_ref().and_then(|u| u.focus_span_index)
-            };
-            let span_count_of = |s: &SessionSnapshot| -> usize {
-                s.preedit_segments
-                    .iter()
-                    .filter_map(|seg| seg.span_index)
-                    .max()
-                    .map_or(0, |m| m + 1)
-                    .max(s.candidates.first().map_or(0, |c| c.spans.len()))
-            };
-
-            // If currently in a global capsule, drop unpinned aux back to Normal first.
-            if matches!(
-                phase_of(&cur_snap),
-                tiger_types::AmendPhase::CapsuleAux1 | tiger_types::AmendPhase::CapsuleAux2Hold
-            ) {
-                step(TigerKeyAction::Escape, &mut cur_snap);
-            }
-
-            match phase_of(&cur_snap) {
-                tiger_types::AmendPhase::Normal => {
-                    if step(TigerKeyAction::Left, &mut cur_snap)
-                        && phase_of(&cur_snap) == tiger_types::AmendPhase::LockedFocus
-                        && let Some(mut cur_focus) = focus_of(&cur_snap)
-                    {
-                        let target = target_span.min(cur_focus);
-                        let mut guard = 0usize;
-                        while cur_focus > target && guard < 128 {
-                            guard += 1;
-                            if !step(TigerKeyAction::Left, &mut cur_snap)
-                                || phase_of(&cur_snap) != tiger_types::AmendPhase::LockedFocus
-                            {
-                                break;
-                            }
-                            let next_focus = focus_of(&cur_snap).unwrap_or(cur_focus);
-                            if next_focus >= cur_focus {
-                                break;
-                            }
-                            cur_focus = next_focus;
-                        }
-                    }
-                }
-                tiger_types::AmendPhase::SlotEmpty => {
-                    let count = span_count_of(&cur_snap);
-                    if count > 0 {
-                        let target = target_span.min(count - 1);
-                        let mut cur_focus = focus_of(&cur_snap).unwrap_or(0);
-                        if target == cur_focus {
-                            // Upgrade SlotEmpty(cur) -> LockedFocus(cur) in-place.
-                            if cur_focus > 0 {
-                                if step(TigerKeyAction::Left, &mut cur_snap) {
-                                    let _ = step(TigerKeyAction::Right, &mut cur_snap);
-                                }
-                            } else if count > 1 {
-                                if step(TigerKeyAction::Right, &mut cur_snap) {
-                                    let _ = step(TigerKeyAction::Left, &mut cur_snap);
-                                }
-                            } else {
-                                let _ = step(TigerKeyAction::Tab, &mut cur_snap);
-                            }
-                        } else if target < cur_focus {
-                            let mut guard = 0usize;
-                            while cur_focus > target && guard < 128 {
-                                guard += 1;
-                                if !step(TigerKeyAction::Left, &mut cur_snap)
-                                    || phase_of(&cur_snap) != tiger_types::AmendPhase::LockedFocus
-                                {
-                                    break;
-                                }
-                                let next_focus = focus_of(&cur_snap).unwrap_or(cur_focus);
-                                if next_focus >= cur_focus {
-                                    break;
-                                }
-                                cur_focus = next_focus;
-                            }
-                        } else {
-                            let mut guard = 0usize;
-                            while cur_focus < target && guard < 128 {
-                                guard += 1;
-                                if !step(TigerKeyAction::Right, &mut cur_snap)
-                                    || phase_of(&cur_snap) != tiger_types::AmendPhase::LockedFocus
-                                {
-                                    break;
-                                }
-                                let next_focus = focus_of(&cur_snap).unwrap_or(cur_focus);
-                                if next_focus <= cur_focus {
-                                    break;
-                                }
-                                cur_focus = next_focus;
-                            }
-                        }
-                    }
-                }
-                tiger_types::AmendPhase::LockedFocus => {
-                    let count = span_count_of(&cur_snap);
-                    if count > 0 {
-                        let target = target_span.min(count - 1);
-                        let has_aux = cur_snap
-                            .amend_ui
-                            .as_ref()
-                            .is_some_and(|u| !u.aux_keys.is_empty());
-                        if has_aux {
-                            // Pop locked aux first so Right moves focus instead of pinning aux1.
-                            let _ = step(TigerKeyAction::Backspace, &mut cur_snap);
-                        }
-                        if phase_of(&cur_snap) == tiger_types::AmendPhase::LockedFocus {
-                            let mut cur_focus = focus_of(&cur_snap).unwrap_or(0);
-                            if target < cur_focus {
-                                let mut guard = 0usize;
-                                while cur_focus > target && guard < 128 {
-                                    guard += 1;
-                                    if !step(TigerKeyAction::Left, &mut cur_snap)
-                                        || phase_of(&cur_snap)
-                                            != tiger_types::AmendPhase::LockedFocus
-                                    {
-                                        break;
-                                    }
-                                    let next_focus = focus_of(&cur_snap).unwrap_or(cur_focus);
-                                    if next_focus >= cur_focus {
-                                        break;
-                                    }
-                                    cur_focus = next_focus;
-                                }
-                            } else if target > cur_focus {
-                                let mut guard = 0usize;
-                                while cur_focus < target && guard < 128 {
-                                    guard += 1;
-                                    if !step(TigerKeyAction::Right, &mut cur_snap)
-                                        || phase_of(&cur_snap)
-                                            != tiger_types::AmendPhase::LockedFocus
-                                    {
-                                        break;
-                                    }
-                                    let next_focus = focus_of(&cur_snap).unwrap_or(cur_focus);
-                                    if next_focus <= cur_focus {
-                                        break;
-                                    }
-                                    cur_focus = next_focus;
-                                }
-                            }
-                        }
-                    }
-                }
-                tiger_types::AmendPhase::CapsuleAux1 | tiger_types::AmendPhase::CapsuleAux2Hold => {}
-            }
-
-            if !changed {
-                return KeyResult {
-                    consumed: true,
-                    ops: Vec::new(),
-                    mode_changed: false,
-                };
-            }
-            self.apply_snapshot_locked(&host, &mut st, true, prev_keys, false, cur_snap)
+        let can_focus = {
+            let st = self.lock_state();
+            st.chinese_mode && !st.password_mode && has_preedit_opt(&st.last_snapshot)
         };
-        self.emit_events(events);
-        result
-    }
-
-    fn move_highlight(&self, delta: i32) -> KeyResult {
-        let host = self.current_host();
-        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
-        let event = {
-            let mut st = self.lock_state();
-            let len = if has_preedit_opt(&st.last_snapshot) && !st.all_candidates.is_empty() {
-                st.all_candidates.len()
-            } else {
-                return KeyResult::default();
-            };
-            if delta > 0 {
-                st.selected = (st.selected + 1).min(len - 1);
-            } else {
-                st.selected = st.selected.saturating_sub(1);
-            }
-            let selected = st.selected;
-            let surfaces = st
-                .last_snapshot
-                .as_ref()
-                .map(|s| extract_span_surfaces(s, &st.last_normal_surfaces))
-                .unwrap_or_default();
-            let seq = st.next_event_seq();
-            let snap = st.last_snapshot.as_ref().expect("checked above");
-            OutboundEvent::Candidates(build_candidate_update(
-                seq,
-                st.last_revision,
-                snap,
-                active_scheme_with_host(&host),
-                selected,
-                len,
-                page_size,
-                false,
-                &surfaces,
-            ))
-        };
-        self.emit_events(vec![event]);
-        KeyResult {
-            consumed: true,
-            ops: Vec::new(),
-            mode_changed: false,
+        if !can_focus {
+            return KeyResult::default();
         }
+        self.dispatch_tiger_action(
+            TigerKeyAction::FocusAmendSpan {
+                span_index: target_span,
+            },
+            false,
+        )
     }
 
-    /// Step candidate selection by one page across `st.all_candidates` while keeping
-    /// `Session.page_index == 0` so `all_candidates` is never truncated and `SelectCandidate`
-    /// always indexes from 0.
-    fn step_page(&self, delta: i32) -> KeyResult {
+    /// Move candidate highlight by 1 item (`by_page == false`) or by 1 page (`by_page == true`)
+    /// across `st.all_candidates` while keeping `Session.page_index == 0`.
+    fn shift_selection(&self, delta: i32, by_page: bool) -> KeyResult {
         let host = self.current_host();
         let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let event = {
@@ -1588,32 +1418,23 @@ impl TigerMobileEngine {
             } else {
                 return KeyResult::default();
             };
-            let total_pages = len.div_ceil(page_size).max(1);
-            let cur_page = st.selected / page_size;
-            let next_page = if delta > 0 {
-                (cur_page + 1).min(total_pages - 1)
+            st.selected = if by_page {
+                let total_pages = len.div_ceil(page_size).max(1);
+                let cur_page = st.selected / page_size;
+                let next_page = if delta > 0 {
+                    (cur_page + 1).min(total_pages - 1)
+                } else {
+                    cur_page.saturating_sub(1)
+                };
+                (next_page * page_size).min(len - 1)
+            } else if delta > 0 {
+                (st.selected + 1).min(len - 1)
             } else {
-                cur_page.saturating_sub(1)
+                st.selected.saturating_sub(1)
             };
-            st.selected = (next_page * page_size).min(len - 1);
-            let selected = st.selected;
-            let surfaces = st
-                .last_snapshot
-                .as_ref()
-                .map(|s| extract_span_surfaces(s, &st.last_normal_surfaces))
-                .unwrap_or_default();
-            let seq = st.next_event_seq();
-            let snap = st.last_snapshot.as_ref().expect("checked above");
-            OutboundEvent::Candidates(build_candidate_update(
-                seq,
-                st.last_revision,
-                snap,
-                active_scheme_with_host(&host),
-                selected,
-                len,
-                page_size,
-                false,
-                &surfaces,
+            let snap = st.last_snapshot.clone().expect("checked above");
+            OutboundEvent::Candidates(self.make_candidate_update_locked(
+                &host, &mut st, &snap, len, false,
             ))
         };
         self.emit_events(vec![event]);
@@ -1653,13 +1474,8 @@ impl TigerMobileEngine {
         was_top1: bool,
         snap: SessionSnapshot,
     ) -> (KeyResult, Vec<OutboundEvent>) {
-        st.last_revision = snap.revision;
-        st.staged_refined = None;
-        st.selected = 0;
         let still_composing = has_preedit(&snap);
-        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
         let mut ops = Vec::new();
-        let mut events = Vec::new();
 
         if let Some(raw_commit) = snap.committed.as_deref() {
             let committed = if st.full_width {
@@ -1680,37 +1496,13 @@ impl TigerMobileEngine {
         }
 
         if still_composing {
-            if !is_in_amend_mode(&snap) {
-                st.last_normal_surfaces = extract_normal_surfaces(&snap);
-            }
             let preedit = format_preedit(&snap);
             let caret_utf16 = preedit.encode_utf16().count();
             ops.push(EditOp::set_composition(preedit, caret_utf16));
-            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
-            let surfaces = extract_span_surfaces(&snap, &st.last_normal_surfaces);
-            let seq = st.next_event_seq();
-            let update = build_candidate_update(
-                seq,
-                st.last_revision,
-                &snap,
-                active_scheme_with_host(host),
-                st.selected,
-                all_cands.len(),
-                page_size,
-                false,
-                &surfaces,
-            );
-            st.all_candidates = all_cands;
-            st.last_snapshot = Some(snap);
-            events.push(OutboundEvent::Candidates(update));
-        } else {
-            if had_preedit && snap.committed.is_none() {
-                ops.push(EditOp::clear_composition());
-            }
-            st.clear_composition_cache();
-            let hide_seq = st.next_event_seq();
-            events.push(OutboundEvent::HideCandidates(hide_seq));
+        } else if had_preedit && snap.committed.is_none() {
+            ops.push(EditOp::clear_composition());
         }
+        let ev = self.sync_snapshot_locked(host, st, snap, true);
 
         let consumed = had_preedit || still_composing || !ops.is_empty();
         (
@@ -1719,7 +1511,7 @@ impl TigerMobileEngine {
                 ops,
                 mode_changed: false,
             },
-            events,
+            vec![ev],
         )
     }
 
@@ -1771,14 +1563,13 @@ impl TigerMobileEngine {
         &self,
         abs_index: usize,
         expected_text: &str,
-        expected_revision: u64,
+        _expected_revision: u64,
         _auto_space: bool,
     ) -> KeyResult {
         let host = self.current_host();
         let (result, events) = {
             let mut st = self.lock_state();
-            let had_preedit = has_preedit_opt(&st.last_snapshot);
-            if !had_preedit {
+            if !has_preedit_opt(&st.last_snapshot) {
                 return KeyResult::default();
             }
             let prev_keys = st
@@ -1786,137 +1577,31 @@ impl TigerMobileEngine {
                 .as_ref()
                 .map_or(0, |s| s.active_key_count);
             let sid = st.session_id;
-
-            // When `expected_text` is provided (touch tap on a specific candidate), synchronize
-            // any staged or pending Stage-2 refinement FIRST so `expected_text` is resolved against
-            // `tiger-core`'s authoritative candidate list rather than stale Stage-1 ordering
-            // (otherwise tapping Stage-1 #1 while Stage-2 flipped #1 would let `SelectCandidate(1)`
-            // commit the flipped Stage-2 top-1 instead of `expected_text`).
-            // Empty `expected_text` preserves legacy Space / index-1 Stage-2 top-1 parity.
-            if !expected_text.is_empty() {
-                if let Some(staged_rev) = st.staged_refined.as_ref().map(|s| s.revision) {
-                    if host.ack_refined(sid, staged_rev) {
-                        if let Some(refined) = st.staged_refined.take() {
-                            self.promote_refined_locked(&host, &mut st, refined);
-                        }
-                    } else {
-                        st.staged_refined = None;
-                    }
-                } else if st
-                    .last_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.neural_pending)
-                {
-                    if let Some(refined) = host.poll_refined(sid, 0) {
-                        self.promote_refined_locked(&host, &mut st, refined);
-                    } else if !is_in_amend_mode_opt(&st.last_snapshot)
-                        && let Some(synced) = host.process_key_fast(
-                            sid,
-                            TigerKeyAction::PagePrev,
-                            st.password_mode,
-                        )
-                        && has_preedit(&synced)
-                    {
-                        self.promote_refined_locked(&host, &mut st, synced);
-                    }
-                }
-            }
-
-            let total = st.all_candidates.len();
-            let resolved_idx = if !expected_text.is_empty() {
-                if st
-                    .all_candidates
-                    .get(abs_index)
-                    .is_some_and(|c| c.text == expected_text)
-                {
-                    Some(abs_index)
-                } else {
-                    st.all_candidates
-                        .iter()
-                        .position(|c| c.text == expected_text)
-                }
-            } else if abs_index < total {
-                Some(abs_index)
-            } else {
-                None
-            };
-
-            let _ = expected_revision;
-            let Some(resolved_idx) = resolved_idx else {
-                if !expected_text.is_empty() {
-                    // Tapped text is absent from the authoritative candidate list: reject safely
-                    // without committing and push a fresh candidate frame so the UI resyncs.
-                    let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
-                    let surfaces = st
-                        .last_snapshot
-                        .as_ref()
-                        .map(|s| extract_span_surfaces(s, &st.last_normal_surfaces))
-                        .unwrap_or_default();
-                    let seq = st.next_event_seq();
-                    let snap = st.last_snapshot.as_ref().expect("checked had_preedit");
-                    let upd = build_candidate_update(
-                        seq,
-                        st.last_revision,
-                        snap,
-                        active_scheme_with_host(&host),
-                        st.selected,
-                        st.all_candidates.len(),
-                        page_size,
-                        false,
-                        &surfaces,
-                    );
-                    drop(st);
-                    self.emit_events(vec![OutboundEvent::Candidates(upd)]);
-                    return KeyResult {
-                        consumed: true,
-                        ops: Vec::new(),
-                        mode_changed: false,
-                    };
-                }
-                return KeyResult::default();
-            };
-
             st.staged_refined = None;
-            let ps = st
-                .last_snapshot
-                .as_ref()
-                .map_or(DEFAULT_MOBILE_PAGE_SIZE, |s| s.config.page_size)
-                .max(1);
-            let target_page = resolved_idx / ps;
-            let slot_1based = (resolved_idx % ps) + 1;
-            for _ in 0..target_page {
-                if let Some(p_snap) =
-                    host.process_key_fast(sid, TigerKeyAction::PageNext, st.password_mode)
-                {
-                    st.last_revision = p_snap.revision;
-                } else {
-                    break;
-                }
-            }
-            let Some(mut snap) = host.process_key_fast(
-                sid,
-                TigerKeyAction::SelectCandidate { index: slot_1based },
-                st.password_mode,
-            ) else {
+            let Some(snap) = host.select_candidate_matching(sid, expected_text, Some(abs_index))
+            else {
                 return KeyResult::default();
             };
-            while snap.page_index > 0 {
-                if let Some(prev) =
-                    host.process_key_fast(sid, TigerKeyAction::PagePrev, st.password_mode)
-                {
-                    snap = prev;
+            if snap.last_event_note.ends_with("candidate not found") {
+                if !expected_text.is_empty() {
+                    let ev = self.sync_snapshot_locked(&host, &mut st, snap, false);
+                    (
+                        KeyResult {
+                            consumed: true,
+                            ops: Vec::new(),
+                            mode_changed: false,
+                        },
+                        vec![ev],
+                    )
                 } else {
-                    break;
+                    return KeyResult::default();
                 }
+            } else {
+                let was_top1 = snap
+                    .last_event_note
+                    .starts_with("select_candidate_matching(#1):");
+                self.apply_snapshot_locked(&host, &mut st, true, prev_keys, was_top1, snap)
             }
-            self.apply_snapshot_locked(
-                &host,
-                &mut st,
-                had_preedit,
-                prev_keys,
-                resolved_idx == 0,
-                snap,
-            )
         };
         self.emit_events(events);
         result
@@ -1974,63 +1659,22 @@ impl TigerMobileEngine {
         sections
     }
 
-    fn refresh_active_snapshot_locked(
-        &self,
-        host: &AsyncEngineHost,
-        st: &mut MobileState,
-    ) -> Option<OutboundEvent> {
-        if !has_preedit_opt(&st.last_snapshot) {
-            return None;
-        }
-        let page_size = host.default_config().page_size.max(DEFAULT_MOBILE_PAGE_SIZE);
-        st.staged_refined = None;
-        let snap = host.snapshot(st.session_id)?;
-        st.last_revision = snap.revision;
-        if has_preedit(&snap) {
-            if !is_in_amend_mode(&snap) {
-                st.last_normal_surfaces = extract_normal_surfaces(&snap);
-            }
-            let all_cands = self.collect_all_candidates_locked(host, st, &snap);
-            st.selected = 0;
-            let surfaces = extract_span_surfaces(&snap, &st.last_normal_surfaces);
-            let seq = st.next_event_seq();
-            let update = build_candidate_update(
-                seq,
-                st.last_revision,
-                &snap,
-                active_scheme_with_host(host),
-                st.selected,
-                all_cands.len(),
-                page_size,
-                false,
-                &surfaces,
-            );
-            st.all_candidates = all_cands;
-            st.last_snapshot = Some(snap);
-            Some(OutboundEvent::Candidates(update))
-        } else {
-            st.clear_composition_cache();
-            let seq = st.next_event_seq();
-            Some(OutboundEvent::HideCandidates(seq))
-        }
+    fn capture_override_target(&self, abs_index: usize) -> Option<CandidateOverrideTarget> {
+        let st = self.lock_state();
+        let cand = st.all_candidates.get(abs_index)?;
+        let snap = st.last_snapshot.as_ref()?;
+        Some(CandidateOverrideTarget::from_snapshot(
+            snap,
+            cand,
+            st.all_candidates.len(),
+        ))
     }
 
     pub fn candidate_menu(&self, abs_index: usize) -> Vec<CandidateMenuItemInfo> {
-        let (target, in_amend) = {
-            let st = self.lock_state();
-            let Some(cand) = st.all_candidates.get(abs_index) else {
-                return Vec::new();
-            };
-            let Some(snap) = st.last_snapshot.as_ref() else {
-                return Vec::new();
-            };
-            let in_amend = is_in_amend_mode(snap);
-            (
-                MobileOverrideTarget::from_snapshot(snap, cand, st.all_candidates.len()),
-                in_amend,
-            )
+        let Some(target) = self.capture_override_target(abs_index) else {
+            return Vec::new();
         };
-        if in_amend {
+        if target.in_amend {
             return vec![CandidateMenuItemInfo {
                 label: "复制".to_string(),
                 action: "copy".to_string(),
@@ -2040,24 +1684,10 @@ impl TigerMobileEngine {
 
         let host = self.current_host();
         let scheme = active_scheme_with_host(&host);
-        let existing_pin_slot = if target.is_full_dual {
-            target.bare_code.as_deref().and_then(|code| {
-                host.list_candidate_overrides(Some(scheme))
-                    .into_iter()
-                    .find(|ov| {
-                        ov.kind == CoreOverrideKind::Pin
-                            && ov.code == code
-                            && ov.surface == target.canon_surface
-                    })
-                    .map(|ov| ov.pin_slot)
-            })
-        } else {
-            None
-        };
-
+        let plan = plan_override_menu(&host.engine(), scheme, &target, DEFAULT_MOBILE_PAGE_SIZE);
         let mut items = Vec::with_capacity(6);
-        if target.is_full_dual && target.bare_code.is_some() {
-            if let Some(slot) = existing_pin_slot {
+        if plan.can_pin {
+            if let Some(slot) = plan.existing_pin_slot {
                 items.push(CandidateMenuItemInfo {
                     label: "取消固顶".to_string(),
                     action: "unpin_candidate".to_string(),
@@ -2078,33 +1708,30 @@ impl TigerMobileEngine {
                 });
             }
         }
-
-        let can_hide = target.has_multiple_candidates;
-        if target.is_mohu_multichar(scheme) {
+        if plan.can_hide_global {
             items.push(CandidateMenuItemInfo {
                 label: "屏蔽此词".to_string(),
                 action: "hide_candidate".to_string(),
-                enabled: can_hide,
+                enabled: plan.hide_enabled,
             });
-            if target.bare_code.is_some() {
+            if plan.can_hide_at_code {
                 items.push(CandidateMenuItemInfo {
                     label: "此码隐藏".to_string(),
                     action: "hide_candidate_here".to_string(),
-                    enabled: can_hide,
+                    enabled: plan.hide_enabled,
                 });
             }
-        } else if target.bare_code.is_some() {
+        } else if plan.can_hide_at_code {
             items.push(CandidateMenuItemInfo {
                 label: "隐藏此词".to_string(),
                 action: "hide_candidate".to_string(),
-                enabled: can_hide,
+                enabled: plan.hide_enabled,
             });
         }
-
         items.push(CandidateMenuItemInfo {
             label: "忘记习惯".to_string(),
             action: "delete".to_string(),
-            enabled: true,
+            enabled: plan.can_forget_habit,
         });
         items.push(CandidateMenuItemInfo {
             label: "复制".to_string(),
@@ -2118,143 +1745,51 @@ impl TigerMobileEngine {
         if action == "copy" {
             return false;
         }
-        let (cand, target) = {
-            let st = self.lock_state();
-            let Some(cand) = st.all_candidates.get(abs_index).cloned() else {
-                return false;
-            };
-            let Some(snap) = st.last_snapshot.as_ref() else {
-                return false;
-            };
-            let target = MobileOverrideTarget::from_snapshot(snap, &cand, st.all_candidates.len());
-            (cand, target)
+        let Some(target) = self.capture_override_target(abs_index) else {
+            return false;
         };
-
         let host = self.current_host();
         let scheme = active_scheme_with_host(&host);
-        let mut events = Vec::new();
-        let ok = match action {
-            "pin_candidate" | "move_top" => {
-                self.run_menu_pin(&host, scheme, &target, 1, &mut events)
-            }
-            s if s.starts_with("pin_at:") => {
-                match s["pin_at:".len()..].parse::<u8>() {
-                    Ok(slot) if (1..=20).contains(&slot) => {
-                        self.run_menu_pin(&host, scheme, &target, slot, &mut events)
-                    }
-                    _ => {
-                        events.push(OutboundEvent::Toast("固顶位次无效".to_string()));
-                        false
-                    }
+        let op = match action {
+            "pin_candidate" | "move_top" => OverrideMenuOp::PinAt(1),
+            s if s.starts_with("pin_at:") => match s["pin_at:".len()..].parse::<u8>() {
+                Ok(slot) if (1..=PIN_AT_MAX).contains(&slot) => OverrideMenuOp::PinAt(slot),
+                _ => {
+                    self.emit_events(vec![OutboundEvent::Toast("固顶位次无效".to_string())]);
+                    return false;
                 }
-            }
-            "unpin_candidate" => {
-                if target.in_amend || !target.is_full_dual {
-                    events.push(OutboundEvent::Toast("当前候选不支持取消固顶".to_string()));
-                    false
-                } else if let Some(code) = target.bare_code.as_deref() {
-                    match host.unpin_candidate(scheme, code, &target.surface) {
-                        Ok(true) => {
-                            events.push(OutboundEvent::Toast(format!(
-                                "已取消固顶「{}」",
-                                target.raw_text
-                            )));
-                            true
-                        }
-                        Ok(false) => {
-                            events.push(OutboundEvent::Toast(format!(
-                                "「{}」未固顶",
-                                target.raw_text
-                            )));
-                            false
-                        }
-                        Err(e) => {
-                            events.push(OutboundEvent::Toast(format!("取消固顶失败：{e}")));
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            }
+            },
+            "unpin_candidate" => OverrideMenuOp::Unpin,
             "hide_candidate" => {
-                if target.in_amend {
-                    events.push(OutboundEvent::Toast("补码态不支持隐藏候选".to_string()));
-                    false
-                } else if !target.has_multiple_candidates {
-                    events.push(OutboundEvent::Toast("唯一候选无法隐藏".to_string()));
-                    false
+                if target.is_mohu_multichar(scheme) {
+                    OverrideMenuOp::HideGlobal
                 } else {
-                    let code_opt: Option<Option<&str>> = if target.is_mohu_multichar(scheme) {
-                        Some(None)
-                    } else if let Some(code) = target.bare_code.as_deref() {
-                        Some(Some(code))
-                    } else {
-                        None
-                    };
-                    if let Some(code_arg) = code_opt {
-                        match host.hide_candidate(scheme, code_arg, &target.surface) {
-                            Ok(_) => {
-                                let _ = self.forget_candidate_habits(&host, scheme, &target, None);
-                                let msg = if code_arg.is_none() {
-                                    format!("已全局屏蔽「{}」", target.raw_text)
-                                } else {
-                                    format!("已隐藏「{}」", target.raw_text)
-                                };
-                                events.push(OutboundEvent::Toast(msg));
-                                true
-                            }
-                            Err(e) => {
-                                events.push(OutboundEvent::Toast(format!("隐藏失败：{e}")));
-                                false
-                            }
-                        }
-                    } else {
-                        events.push(OutboundEvent::Toast("当前候选不支持隐藏".to_string()));
-                        false
-                    }
+                    OverrideMenuOp::HideAtCode
                 }
             }
-            "hide_candidate_here" => {
-                if target.in_amend {
-                    events.push(OutboundEvent::Toast("补码态不支持隐藏候选".to_string()));
-                    false
-                } else if !target.has_multiple_candidates {
-                    events.push(OutboundEvent::Toast("唯一候选无法隐藏".to_string()));
-                    false
-                } else if let Some(code) = target.bare_code.as_deref() {
-                    match host.hide_candidate(scheme, Some(code), &target.surface) {
-                        Ok(_) => {
-                            events.push(OutboundEvent::Toast(format!(
-                                "已在此编码下隐藏「{}」",
-                                target.raw_text
-                            )));
-                            true
-                        }
-                        Err(e) => {
-                            events.push(OutboundEvent::Toast(format!("隐藏失败：{e}")));
-                            false
-                        }
-                    }
-                } else {
-                    events.push(OutboundEvent::Toast("当前候选不支持按编码隐藏".to_string()));
-                    false
-                }
-            }
+            "hide_candidate_here" => OverrideMenuOp::HideAtCode,
             "delete" | "reset" | "forget" => {
-                let total_deleted = self.forget_candidate_habits(&host, scheme, &target, Some(&cand));
-                let msg = if total_deleted > 0 {
-                    format!("已忘记「{}」的 {} 条学习记录", target.raw_text, total_deleted)
-                } else {
-                    format!("「{}」暂无个人学习记录", target.raw_text)
-                };
-                events.push(OutboundEvent::Toast(msg));
-                true
+                if target.in_amend {
+                    return false;
+                }
+                OverrideMenuOp::ForgetHabit
             }
-            _ => false,
+            _ => return false,
         };
 
-        if ok {
+        let mut events = Vec::new();
+        let (ok, should_refresh) = match host.execute_override_op(scheme, &target, op) {
+            Ok(outcome) => {
+                events.push(OutboundEvent::Toast(outcome.message));
+                let ok = outcome.changed || matches!(op, OverrideMenuOp::ForgetHabit);
+                (ok, outcome.changed)
+            }
+            Err(e) => {
+                events.push(OutboundEvent::Toast(e));
+                (false, false)
+            }
+        };
+        if should_refresh {
             let mut st = self.lock_state();
             if let Some(ev) = self.refresh_active_snapshot_locked(&host, &mut st) {
                 events.push(ev);
@@ -2262,84 +1797,6 @@ impl TigerMobileEngine {
         }
         self.emit_events(events);
         ok
-    }
-
-    fn run_menu_pin(
-        &self,
-        host: &AsyncEngineHost,
-        scheme: InputScheme,
-        target: &MobileOverrideTarget,
-        pin_slot: u8,
-        events: &mut Vec<OutboundEvent>,
-    ) -> bool {
-        if target.in_amend || !target.is_full_dual {
-            events.push(OutboundEvent::Toast("当前候选不支持固顶".to_string()));
-            return false;
-        }
-        let Some(code) = target.bare_code.as_deref() else {
-            events.push(OutboundEvent::Toast("当前候选不支持固顶".to_string()));
-            return false;
-        };
-        match host.pin_candidate_at(scheme, code, &target.surface, pin_slot) {
-            Ok(_) => {
-                let msg = if pin_slot == 1 {
-                    format!("已固顶「{}」到第 1 位", target.raw_text)
-                } else {
-                    format!("已固顶「{}」到第 {pin_slot} 位", target.raw_text)
-                };
-                events.push(OutboundEvent::Toast(msg));
-                true
-            }
-            Err(e) => {
-                events.push(OutboundEvent::Toast(format!("固顶失败：{e}")));
-                false
-            }
-        }
-    }
-
-    fn forget_candidate_habits(
-        &self,
-        host: &AsyncEngineHost,
-        scheme: InputScheme,
-        target: &MobileOverrideTarget,
-        cand_for_spans: Option<&CandidateView>,
-    ) -> usize {
-        let mut total_deleted = 0usize;
-        if !target.canon_surface.is_empty() {
-            total_deleted += host
-                .engine()
-                .forget_user_habit_for_scheme(&target.canon_surface, Some(scheme))
-                .unwrap_or(0);
-        }
-        if !target.surface.is_empty() && target.surface != target.canon_surface {
-            total_deleted += host
-                .engine()
-                .forget_user_habit_for_scheme(&target.surface, Some(scheme))
-                .unwrap_or(0);
-        }
-        // Also forget any span-level learned single-char habits that boosted this candidate.
-        if let Some(cand) = cand_for_spans
-            && cand.spans.len() > 1
-        {
-            for sp in &cand.spans {
-                if sp.user_delta > 0.0 && !sp.surface.is_empty() {
-                    let sp_canon = tiger_core::filter::traditional_to_simplified(sp.surface.trim());
-                    if !sp_canon.is_empty() && sp_canon != target.canon_surface {
-                        total_deleted += host
-                            .engine()
-                            .forget_user_habit_for_scheme(&sp_canon, Some(scheme))
-                            .unwrap_or(0);
-                    }
-                    if sp.surface != sp_canon && sp.surface != target.surface {
-                        total_deleted += host
-                            .engine()
-                            .forget_user_habit_for_scheme(&sp.surface, Some(scheme))
-                            .unwrap_or(0);
-                    }
-                }
-            }
-        }
-        total_deleted
     }
 
     fn resolve_override_scheme(
@@ -2355,6 +1812,16 @@ impl TigerMobileEngine {
             .ok_or_else(|| ConfigError::rejected(format!("不支持的输入方案：{trimmed}")))
     }
 
+    fn emit_refresh_after_override(&self, host: &AsyncEngineHost) {
+        let ev = {
+            let mut st = self.lock_state();
+            self.refresh_active_snapshot_locked(host, &mut st)
+        };
+        if let Some(ev) = ev {
+            self.emit_events(vec![ev]);
+        }
+    }
+
     pub fn pin_candidate(
         &self,
         schema_id: &str,
@@ -2367,13 +1834,7 @@ impl TigerMobileEngine {
         let entry = host
             .pin_candidate_at(scheme, code, surface, pin_slot)
             .map_err(ConfigError::rejected)?;
-        let ev = {
-            let mut st = self.lock_state();
-            self.refresh_active_snapshot_locked(&host, &mut st)
-        };
-        if let Some(ev) = ev {
-            self.emit_events(vec![ev]);
-        }
+        self.emit_refresh_after_override(&host);
         Ok(map_override_entry(entry))
     }
 
@@ -2389,13 +1850,7 @@ impl TigerMobileEngine {
             .unpin_candidate(scheme, code, surface)
             .map_err(ConfigError::rejected)?;
         if removed {
-            let ev = {
-                let mut st = self.lock_state();
-                self.refresh_active_snapshot_locked(&host, &mut st)
-            };
-            if let Some(ev) = ev {
-                self.emit_events(vec![ev]);
-            }
+            self.emit_refresh_after_override(&host);
         }
         Ok(removed)
     }
@@ -2411,13 +1866,7 @@ impl TigerMobileEngine {
         let entry = host
             .hide_candidate(scheme, code, surface)
             .map_err(ConfigError::rejected)?;
-        let ev = {
-            let mut st = self.lock_state();
-            self.refresh_active_snapshot_locked(&host, &mut st)
-        };
-        if let Some(ev) = ev {
-            self.emit_events(vec![ev]);
-        }
+        self.emit_refresh_after_override(&host);
         Ok(map_override_entry(entry))
     }
 
@@ -2433,13 +1882,7 @@ impl TigerMobileEngine {
             .unhide_candidate(scheme, code, surface)
             .map_err(ConfigError::rejected)?;
         if removed {
-            let ev = {
-                let mut st = self.lock_state();
-                self.refresh_active_snapshot_locked(&host, &mut st)
-            };
-            if let Some(ev) = ev {
-                self.emit_events(vec![ev]);
-            }
+            self.emit_refresh_after_override(&host);
         }
         Ok(removed)
     }
@@ -2469,13 +1912,7 @@ impl TigerMobileEngine {
             .engine()
             .forget_user_habit(q)
             .map_err(ConfigError::rejected)?;
-        let ev = {
-            let mut st = self.lock_state();
-            self.refresh_active_snapshot_locked(&host, &mut st)
-        };
-        if let Some(ev) = ev {
-            self.emit_events(vec![ev]);
-        }
+        self.emit_refresh_after_override(&host);
         Ok(deleted as u64)
     }
 
@@ -2617,7 +2054,6 @@ impl TigerMobileEngine {
                     let mut st = self.lock_state();
                     st.prefs = disk_prefs.clone();
                     st.full_width = disk_prefs.full_width;
-                    st.auto_space = disk_prefs.auto_space;
                     st.touch_quick_trigger = disk_prefs.touch_quick_trigger;
                     if let Some(ev) = self.apply_session_config_locked(&host, &mut st) {
                         events.push(ev);
@@ -2777,62 +2213,23 @@ impl TigerMobileEngine {
         let cfg = host.default_config();
         let def = DecodeConfig::default();
         let behavior_items = || {
-            vec![
-                SchemaSettingItem {
-                    key: "tiger.smart_punctuation".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.smart_punctuation.to_string(),
-                    default_value: def.smart_punctuation.to_string(),
-                    overridden: cfg.smart_punctuation != def.smart_punctuation,
-                    options: Vec::new(),
-                },
-                SchemaSettingItem {
-                    key: "tiger.pangu_spacing".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.pangu_spacing.to_string(),
-                    default_value: def.pangu_spacing.to_string(),
-                    overridden: cfg.pangu_spacing != def.pangu_spacing,
-                    options: Vec::new(),
-                },
-                SchemaSettingItem {
-                    key: "tiger.traditional_output".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.traditional_output.to_string(),
-                    default_value: def.traditional_output.to_string(),
-                    overridden: cfg.traditional_output != def.traditional_output,
-                    options: Vec::new(),
-                },
-                SchemaSettingItem {
-                    key: "tiger.enable_user_learning".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.enable_user_learning.to_string(),
-                    default_value: def.enable_user_learning.to_string(),
-                    overridden: cfg.enable_user_learning != def.enable_user_learning,
-                    options: Vec::new(),
-                },
-                SchemaSettingItem {
-                    key: "tiger.enable_fast_phrases".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.enable_fast_phrases.to_string(),
-                    default_value: def.enable_fast_phrases.to_string(),
-                    overridden: cfg.enable_fast_phrases != def.enable_fast_phrases,
-                    options: Vec::new(),
-                },
-                SchemaSettingItem {
-                    key: "tiger.quick_symbol_auto_commit".to_string(),
-                    group: SchemaSettingGroup::Behavior,
-                    kind: SchemaSettingKind::Bool,
-                    value: cfg.quick_symbol_auto_commit.to_string(),
-                    default_value: def.quick_symbol_auto_commit.to_string(),
-                    overridden: cfg.quick_symbol_auto_commit != def.quick_symbol_auto_commit,
-                    options: Vec::new(),
-                },
-            ]
+            BOOL_SETTINGS
+                .iter()
+                .filter(|s| s.in_schema_settings)
+                .map(|s| {
+                    let cur = (s.get)(&cfg);
+                    let default_val = (s.get)(&def);
+                    SchemaSettingItem {
+                        key: s.key.to_string(),
+                        group: SchemaSettingGroup::Behavior,
+                        kind: SchemaSettingKind::Bool,
+                        value: cur.to_string(),
+                        default_value: default_val.to_string(),
+                        overridden: cur != default_val,
+                        options: Vec::new(),
+                    }
+                })
+                .collect()
         };
         match schema_id {
             SCHEMA_TIGER => Ok(SchemaSettingsInfo {
@@ -2883,55 +2280,24 @@ impl TigerMobileEngine {
         if !is_chinese_schema_id(schema_id) {
             return Err(ConfigError::rejected(format!("方案 {schema_id} 无可修改设置")));
         }
+        let Some(desc) = BOOL_SETTINGS
+            .iter()
+            .find(|s| s.in_schema_settings && s.key == key)
+        else {
+            return Err(ConfigError::rejected(format!("不支持的方案设置键：{key}")));
+        };
         let host = self.current_host();
         let def = DecodeConfig::default();
         let mut cfg = host.default_config();
-        let parse_bool = |v: &str| -> Result<bool, ConfigError> {
-            match v.trim() {
-                "true" | "1" => Ok(true),
-                "false" | "0" => Ok(false),
-                _ => Err(ConfigError::rejected(format!("无效布尔值：{v}"))),
-            }
+        let next_val = match value {
+            Some(v) => match v.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(ConfigError::rejected(format!("无效布尔值：{v}"))),
+            },
+            None => (desc.get)(&def),
         };
-        match key {
-            "tiger.smart_punctuation" => {
-                cfg.smart_punctuation = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.smart_punctuation,
-                };
-            }
-            "tiger.pangu_spacing" => {
-                cfg.pangu_spacing = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.pangu_spacing,
-                };
-            }
-            "tiger.traditional_output" => {
-                cfg.traditional_output = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.traditional_output,
-                };
-            }
-            "tiger.enable_user_learning" => {
-                cfg.enable_user_learning = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.enable_user_learning,
-                };
-            }
-            "tiger.enable_fast_phrases" => {
-                cfg.enable_fast_phrases = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.enable_fast_phrases,
-                };
-            }
-            "tiger.quick_symbol_auto_commit" => {
-                cfg.quick_symbol_auto_commit = match value {
-                    Some(v) => parse_bool(v)?,
-                    None => def.quick_symbol_auto_commit,
-                };
-            }
-            _ => return Err(ConfigError::rejected(format!("不支持的方案设置键：{key}"))),
-        }
+        (desc.set)(&mut cfg, next_val);
         host.update_default_config(cfg)
             .map_err(ConfigError::rejected)?;
         let (ev, status) = {
@@ -2993,38 +2359,12 @@ impl TigerMobileEngine {
         }
         let def = DecodeConfig::default();
         for key in resets {
-            match key.as_str() {
-                "tiger.smart_punctuation" | "input.chinese_punctuation" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.smart_punctuation })?;
-                }
-                "tiger.pangu_spacing" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.pangu_spacing })?;
-                }
-                "tiger.traditional_output" | "input.s2t" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.traditional_output })?;
-                }
-                "tiger.enable_user_learning" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.enable_user_learning })?;
-                }
-                "tiger.enable_fast_phrases" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.enable_fast_phrases })?;
-                }
-                "tiger.quick_symbol_auto_commit" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.quick_symbol_auto_commit })?;
-                }
-                "tiger.enable_smart_amend" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.enable_smart_amend })?;
-                }
-                "tiger.enable_suspect_underline" => {
-                    self.config_set(&key, ConfigValue::Bool { v: def.enable_suspect_underline })?;
-                }
-                "tiger.beam_width" => {
-                    self.config_set(&key, ConfigValue::Int { v: def.beam_width as i64 })?;
-                }
-                "tiger.page_size" => {
-                    self.config_set(&key, ConfigValue::Int { v: def.page_size as i64 })?;
-                }
-                _ => {}
+            if let Some(desc) = find_bool_setting(&key, true) {
+                self.config_set(&key, ConfigValue::Bool { v: (desc.get)(&def) })?;
+            } else if key == "tiger.beam_width" {
+                self.config_set(&key, ConfigValue::Int { v: def.beam_width as i64 })?;
+            } else if key == "tiger.page_size" {
+                self.config_set(&key, ConfigValue::Int { v: def.page_size as i64 })?;
             }
         }
         for s in sets {
@@ -3043,7 +2383,7 @@ impl TigerMobileEngine {
             .into_iter()
             .map(|s| s.as_str().to_string())
             .collect();
-        vec![
+        let mut fields = vec![
             ConfigField {
                 key: "tiger.input_scheme".into(),
                 ty: "enum".into(),
@@ -3059,46 +2399,15 @@ impl TigerMobileEngine {
                 ty: "bool".into(),
                 options: Vec::new(),
             },
-            ConfigField {
-                key: "tiger.smart_punctuation".into(),
+        ];
+        for s in BOOL_SETTINGS {
+            fields.push(ConfigField {
+                key: s.key.into(),
                 ty: "bool".into(),
                 options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.pangu_spacing".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.traditional_output".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.enable_user_learning".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.enable_fast_phrases".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.quick_symbol_auto_commit".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.enable_smart_amend".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
-            ConfigField {
-                key: "tiger.enable_suspect_underline".into(),
-                ty: "bool".into(),
-                options: Vec::new(),
-            },
+            });
+        }
+        fields.extend([
             ConfigField {
                 key: "tiger.beam_width".into(),
                 ty: "int".into(),
@@ -3120,7 +2429,8 @@ impl TigerMobileEngine {
                     "trace".into(),
                 ],
             },
-        ]
+        ]);
+        fields
     }
 
     pub fn config_snapshot(&self) -> String {
@@ -3136,19 +2446,12 @@ impl TigerMobileEngine {
     pub fn config_get(&self, key: &str) -> Option<String> {
         let host = self.current_host();
         let cfg = host.default_config();
+        if let Some(desc) = find_bool_setting(key, true) {
+            return Some((desc.get)(&cfg).to_string());
+        }
         match key {
             "debug.log_level" => Some(self.lock_state().prefs.log_level.clone()),
             "tiger.input_scheme" => Some(active_scheme_with_host(&host).as_str().to_string()),
-            "input.s2t" | "tiger.traditional_output" => Some(cfg.traditional_output.to_string()),
-            "input.chinese_punctuation" | "tiger.smart_punctuation" => {
-                Some(cfg.smart_punctuation.to_string())
-            }
-            "tiger.pangu_spacing" => Some(cfg.pangu_spacing.to_string()),
-            "tiger.enable_user_learning" => Some(cfg.enable_user_learning.to_string()),
-            "tiger.enable_fast_phrases" => Some(cfg.enable_fast_phrases.to_string()),
-            "tiger.quick_symbol_auto_commit" => Some(cfg.quick_symbol_auto_commit.to_string()),
-            "tiger.enable_smart_amend" => Some(cfg.enable_smart_amend.to_string()),
-            "tiger.enable_suspect_underline" => Some(cfg.enable_suspect_underline.to_string()),
             "tiger.beam_width" => Some(cfg.beam_width.to_string()),
             "tiger.page_size" => Some(cfg.page_size.to_string()),
             _ => None,
@@ -3159,54 +2462,37 @@ impl TigerMobileEngine {
         let host = self.current_host();
         let mut cfg = host.default_config();
         let mut updated_decode = true;
-        match (key, value) {
-            ("tiger.input_scheme", ConfigValue::Str { v }) => {
-                let Some(scheme) = InputScheme::parse(&v) else {
-                    return Err(ConfigError::rejected(format!("不支持的输入方案：{v}")));
-                };
-                if !host.engine().has_scheme(scheme) {
-                    return Err(ConfigError::rejected(format!("输入方案不可用：{}", scheme.as_str())));
+        if let (Some(desc), ConfigValue::Bool { v }) = (find_bool_setting(key, true), &value) {
+            (desc.set)(&mut cfg, *v);
+        } else {
+            match (key, value) {
+                ("tiger.input_scheme", ConfigValue::Str { v }) => {
+                    let Some(scheme) = InputScheme::parse(&v) else {
+                        return Err(ConfigError::rejected(format!("不支持的输入方案：{v}")));
+                    };
+                    if !host.engine().has_scheme(scheme) {
+                        return Err(ConfigError::rejected(format!(
+                            "输入方案不可用：{}",
+                            scheme.as_str()
+                        )));
+                    }
+                    cfg.input_scheme = scheme;
                 }
-                cfg.input_scheme = scheme;
-            }
-            ("input.s2t" | "tiger.traditional_output", ConfigValue::Bool { v }) => {
-                cfg.traditional_output = v;
-            }
-            ("input.chinese_punctuation" | "tiger.smart_punctuation", ConfigValue::Bool { v }) => {
-                cfg.smart_punctuation = v;
-            }
-            ("tiger.pangu_spacing", ConfigValue::Bool { v }) => {
-                cfg.pangu_spacing = v;
-            }
-            ("tiger.enable_user_learning", ConfigValue::Bool { v }) => {
-                cfg.enable_user_learning = v;
-            }
-            ("tiger.enable_fast_phrases", ConfigValue::Bool { v }) => {
-                cfg.enable_fast_phrases = v;
-            }
-            ("tiger.quick_symbol_auto_commit", ConfigValue::Bool { v }) => {
-                cfg.quick_symbol_auto_commit = v;
-            }
-            ("tiger.enable_smart_amend", ConfigValue::Bool { v }) => {
-                cfg.enable_smart_amend = v;
-            }
-            ("tiger.enable_suspect_underline", ConfigValue::Bool { v }) => {
-                cfg.enable_suspect_underline = v;
-            }
-            ("tiger.beam_width", ConfigValue::Int { v }) => {
-                cfg.beam_width = v.clamp(16, 128) as usize;
-            }
-            ("tiger.page_size", ConfigValue::Int { v }) => {
-                cfg.page_size = v.clamp(4, 64) as usize;
-            }
-            ("debug.log_level", ConfigValue::Str { v }) => {
-                updated_decode = false;
-                let mut st = self.lock_state();
-                st.prefs.log_level = v;
-                save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
-            }
-            (k, _) => {
-                return Err(ConfigError::rejected(format!("不支持的配置键或类型：{k}")));
+                ("tiger.beam_width", ConfigValue::Int { v }) => {
+                    cfg.beam_width = v.clamp(16, 128) as usize;
+                }
+                ("tiger.page_size", ConfigValue::Int { v }) => {
+                    cfg.page_size = v.clamp(4, 64) as usize;
+                }
+                ("debug.log_level", ConfigValue::Str { v }) => {
+                    updated_decode = false;
+                    let mut st = self.lock_state();
+                    st.prefs.log_level = v;
+                    save_mobile_prefs(st.user_root.as_deref(), &st.prefs);
+                }
+                (k, _) => {
+                    return Err(ConfigError::rejected(format!("不支持的配置键或类型：{k}")));
+                }
             }
         }
         if updated_decode {
@@ -3252,52 +2538,24 @@ impl TigerMobileEngine {
         let q = query.trim();
         let mut all: Vec<UserWordInfo> = Vec::new();
         for p in summary.custom_phrases {
-            let is_global = p.code.starts_with('/') || p.code.starts_with(';');
-            let display_code = match filter_scheme {
-                Some(InputScheme::MohuZrm) => {
-                    if let Some(stripped) = p.code.strip_prefix(MOHU_ZRM_CODE_PREFIX) {
-                        stripped.to_string()
-                    } else if is_global {
-                        p.code.clone()
-                    } else {
-                        continue;
-                    }
-                }
-                Some(InputScheme::Tiger) => {
-                    if p.code.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                        continue;
-                    }
-                    p.code.clone()
-                }
-                None => p.code.clone(),
+            let Some(display_code) = strip_scheme_code(&p.code, filter_scheme, true) else {
+                continue;
             };
             if q.is_empty() || display_code.contains(q) || p.content.contains(q) {
                 all.push(UserWordInfo {
-                    code: display_code,
+                    code: display_code.to_string(),
                     text: p.content,
                     weight: p.sort_order,
                 });
             }
         }
         for h in summary.top_habits {
-            let display_code = match filter_scheme {
-                Some(InputScheme::MohuZrm) => {
-                    let Some(stripped) = h.raw_code.strip_prefix(MOHU_ZRM_CODE_PREFIX) else {
-                        continue;
-                    };
-                    stripped.to_string()
-                }
-                Some(InputScheme::Tiger) => {
-                    if h.raw_code.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                        continue;
-                    }
-                    h.raw_code.clone()
-                }
-                None => h.raw_code.clone(),
+            let Some(display_code) = strip_scheme_code(&h.raw_code, filter_scheme, false) else {
+                continue;
             };
             if q.is_empty() || display_code.contains(q) || h.surface.contains(q) {
                 all.push(UserWordInfo {
-                    code: display_code,
+                    code: display_code.to_string(),
                     text: h.surface,
                     weight: (h.pos_hits + h.locked_hits) as i32,
                 });
@@ -3354,21 +2612,12 @@ impl TigerMobileEngine {
         let host = self.current_host();
         let summary = host.engine().user_store_summary();
         let target_scheme = scheme_for_schema_id(schema_id);
-        let is_global_or_prefixed = code.starts_with('/')
-            || code.starts_with(';')
-            || code.starts_with(MOHU_ZRM_CODE_PREFIX);
         let mut removed = false;
         for p in summary.custom_phrases {
-            let code_matches = match target_scheme {
-                Some(InputScheme::MohuZrm) => {
-                    p.code.strip_prefix(MOHU_ZRM_CODE_PREFIX) == Some(code)
-                        || (is_global_or_prefixed && p.code == code)
-                }
-                Some(InputScheme::Tiger) => {
-                    !p.code.starts_with(MOHU_ZRM_CODE_PREFIX) && p.code == code
-                }
-                None => p.code == code,
-            };
+            let code_matches = strip_scheme_code(&p.code, target_scheme, true) == Some(code)
+                || (target_scheme == Some(InputScheme::MohuZrm)
+                    && code.starts_with(MOHU_ZRM_CODE_PREFIX)
+                    && p.code == code);
             if code_matches && p.content == text {
                 host.engine()
                     .delete_custom_phrase(p.id)
@@ -3634,80 +2883,17 @@ impl TigerMobileEngine {
     }
 }
 
-struct MobileOverrideTarget {
-    raw_text: String,
-    surface: String,
-    canon_surface: String,
-    bare_code: Option<String>,
-    is_full_dual: bool,
-    mode: InputMode,
-    in_amend: bool,
-    has_multiple_candidates: bool,
-}
-
-impl MobileOverrideTarget {
-    fn from_snapshot(snap: &SessionSnapshot, cand: &CandidateView, total_cands: usize) -> Self {
-        let in_amend = is_in_amend_mode(snap);
-        let raw_text = cand.text.clone();
-        let surface = raw_text.trim().to_string();
-        let canon_surface = tiger_core::filter::traditional_to_simplified(&surface);
-        let surface_ok = !canon_surface.is_empty() && canon_surface.chars().count() <= 64;
-        let (bare_code, is_full_dual) = if !in_amend && snap.mode == InputMode::DualTrack && surface_ok {
-            if cand.consumed_keys == snap.active_key_count && snap.active_key_count > 0 {
-                let raw = snap.raw_display.trim();
-                if (1..=24).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_lowercase()) {
-                    (Some(raw.to_string()), true)
-                } else {
-                    (None, false)
-                }
-            } else if cand.consumed_keys > 0
-                && cand.consumed_keys < snap.active_key_count
-                && !cand.spans.is_empty()
-                && !cand.spans.iter().any(|sp| {
-                    matches!(
-                        sp.kind,
-                        SpanKind::PinyinLookup
-                            | SpanKind::QuickSymbol
-                            | SpanKind::EngVerbatim
-                            | SpanKind::EngCap
-                            | SpanKind::IncompleteTail
-                    )
-                })
-            {
-                let joined: String = cand.spans.iter().map(|sp| sp.raw_code.trim()).collect();
-                if joined.len() == cand.consumed_keys
-                    && (1..=24).contains(&joined.len())
-                    && joined.bytes().all(|b| b.is_ascii_lowercase())
-                {
-                    (Some(joined), false)
-                } else {
-                    (None, false)
-                }
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
-        Self {
-            raw_text,
-            surface,
-            canon_surface,
-            bare_code,
-            is_full_dual,
-            mode: snap.mode,
-            in_amend,
-            has_multiple_candidates: total_cands > 1,
-        }
-    }
-
-    fn is_mohu_multichar(&self, scheme: InputScheme) -> bool {
-        scheme == InputScheme::MohuZrm
-            && !self.in_amend
-            && self.mode == InputMode::DualTrack
-            && !self.canon_surface.is_empty()
-            && self.canon_surface.chars().count() >= 2
-            && self.canon_surface.chars().count() <= 64
+fn strip_scheme_code(
+    raw: &str,
+    scheme: Option<InputScheme>,
+    allow_global: bool,
+) -> Option<&str> {
+    match scheme {
+        Some(InputScheme::MohuZrm) => raw.strip_prefix(MOHU_ZRM_CODE_PREFIX).or_else(|| {
+            (allow_global && (raw.starts_with('/') || raw.starts_with(';'))).then_some(raw)
+        }),
+        Some(InputScheme::Tiger) => (!raw.starts_with(MOHU_ZRM_CODE_PREFIX)).then_some(raw),
+        None => Some(raw),
     }
 }
 
@@ -3842,106 +3028,20 @@ fn map_amend_phase(phase: tiger_types::AmendPhase) -> AmendPhase {
     }
 }
 
-fn is_single_cjk_char(s: &str) -> bool {
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => is_cjk(c),
-        _ => false,
-    }
-}
-
-fn has_editable_cjk_span(snap: &SessionSnapshot) -> bool {
-    if !snap.config.enable_smart_amend || snap.mode != InputMode::DualTrack {
-        return false;
-    }
-    if is_in_amend_mode(snap) {
-        return true;
-    }
-    let Some(top1) = snap.candidates.first() else {
-        return false;
-    };
-    let direct_cjk = top1.spans.iter().any(|sp| {
-        matches!(
-            sp.kind,
-            SpanKind::Primary2
-                | SpanKind::Stem2
-                | SpanKind::Primary3
-                | SpanKind::Primary4
-                | SpanKind::Redundant3
-                | SpanKind::Redundant4
-        ) && (2..=4).contains(&sp.raw_code.len())
-            && sp.raw_code.bytes().all(|b| b.is_ascii_lowercase())
-            && is_single_cjk_char(&sp.surface)
-    });
-    if direct_cjk {
-        return true;
-    }
-    top1.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase)
-        && snap.active_key_count >= 2
-        && snap.raw_display.bytes().all(|b| b.is_ascii_lowercase())
-}
-
-fn extract_normal_surfaces(snap: &SessionSnapshot) -> Vec<String> {
-    snap.candidates
-        .first()
-        .map(|c| c.spans.iter().map(|sp| sp.surface.clone()).collect())
-        .unwrap_or_default()
-}
-
-fn extract_span_surfaces(snap: &SessionSnapshot, fallback_normal: &[String]) -> Vec<String> {
-    let phase = snap
-        .amend_ui
-        .as_ref()
-        .map_or(tiger_types::AmendPhase::Normal, |u| u.phase);
-    match phase {
-        tiger_types::AmendPhase::Normal
-        | tiger_types::AmendPhase::CapsuleAux1
-        | tiger_types::AmendPhase::CapsuleAux2Hold => {
-            let live = extract_normal_surfaces(snap);
-            if !live.is_empty() {
-                live
-            } else {
-                fallback_normal.to_vec()
-            }
-        }
-        tiger_types::AmendPhase::SlotEmpty | tiger_types::AmendPhase::LockedFocus => {
-            let mut out = fallback_normal.to_vec();
-            if let Some(ui) = snap.amend_ui.as_ref()
-                && !ui.aux_keys.is_empty()
-                && let (Some(fidx), Some(top_ch)) = (ui.focus_span_index, snap.candidates.first())
-            {
-                if fidx >= out.len() {
-                    out.resize(fidx + 1, String::new());
-                }
-                out[fidx] = top_ch.text.clone();
-            }
-            out
-        }
-    }
-}
-
-fn map_preedit_segments(snap: &SessionSnapshot, surfaces: &[String]) -> Vec<PreeditSegmentInfo> {
+fn map_preedit_segments(snap: &SessionSnapshot) -> Vec<PreeditSegmentInfo> {
     snap.preedit_segments
         .iter()
-        .map(|seg| {
-            let surface = seg
-                .span_index
-                .and_then(|idx| surfaces.get(idx))
-                .cloned()
-                .unwrap_or_default();
-            PreeditSegmentInfo {
-                display: seg.display.clone(),
-                surface,
-                suspect_level: seg.suspect_level,
-                focus_kind: map_focus_kind(seg.focus_kind),
-                span_index: seg.span_index.map(|i| i as u32),
-            }
+        .map(|seg| PreeditSegmentInfo {
+            display: seg.display.clone(),
+            surface: seg.surface.clone(),
+            suspect_level: seg.suspect_level,
+            focus_kind: map_focus_kind(seg.focus_kind),
+            span_index: seg.span_index.map(|i| i as u32),
         })
         .collect()
 }
 
 fn map_amend_ui(snap: &SessionSnapshot) -> AmendUiInfo {
-    let can_amend = has_editable_cjk_span(snap);
     if let Some(ui) = &snap.amend_ui {
         AmendUiInfo {
             phase: map_amend_phase(ui.phase),
@@ -3950,18 +3050,10 @@ fn map_amend_ui(snap: &SessionSnapshot) -> AmendUiInfo {
             pinned_count: ui.pinned_count as u32,
             warning: ui.warning.clone(),
             digit_pins_only: ui.digit_pins_only,
-            can_amend,
+            can_amend: ui.can_amend,
         }
     } else {
-        AmendUiInfo {
-            phase: AmendPhase::Normal,
-            aux_keys: String::new(),
-            focus_span_index: None,
-            pinned_count: 0,
-            warning: None,
-            digit_pins_only: false,
-            can_amend,
-        }
+        AmendUiInfo::default()
     }
 }
 
@@ -3993,7 +3085,6 @@ fn build_candidate_update(
     total_candidates: usize,
     page_size: usize,
     refined_needs_ack: bool,
-    surfaces: &[String],
 ) -> CandidateUpdate {
     let preedit = format_preedit(snap);
     let preedit_caret = preedit.encode_utf16().count() as u32;
@@ -4016,7 +3107,7 @@ fn build_candidate_update(
         selected: selected as u32,
         page: page as u32,
         total_pages: total_pages as u32,
-        preedit_segments: map_preedit_segments(snap, surfaces),
+        preedit_segments: map_preedit_segments(snap),
         amend_ui: map_amend_ui(snap),
     }
 }
@@ -4133,70 +3224,6 @@ fn single_char(s: &str) -> Option<char> {
         (Some(c), None) => Some(c),
         _ => None,
     }
-}
-
-fn is_idle_trigger_char(ch: char) -> bool {
-    matches!(
-        ch,
-        'a'..='z'
-            | 'A'..='Z'
-            | '\''
-            | ';'
-            | '`'
-            | '/'
-            | '\\'
-            | '^'
-            | '_'
-            | '$'
-            | '~'
-            | ','
-            | '.'
-            | '?'
-            | '!'
-            | ':'
-            | '"'
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '<'
-            | '>'
-    )
-}
-
-fn vk_to_ascii(vk: u32, shift: bool) -> Option<char> {
-    if (keymap::VK_A..=keymap::VK_Z).contains(&vk) {
-        let base = (b'a' + (vk - keymap::VK_A) as u8) as char;
-        return Some(if shift {
-            base.to_ascii_uppercase()
-        } else {
-            base
-        });
-    }
-    if (keymap::VK_0..=keymap::VK_9).contains(&vk) {
-        const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
-        let idx = (vk - keymap::VK_0) as usize;
-        return Some(if shift {
-            SHIFTED[idx]
-        } else {
-            (b'0' + idx as u8) as char
-        });
-    }
-    let pair = match vk {
-        keymap::VK_SEMICOLON => (';', ':'),
-        keymap::VK_EQUAL => ('=', '+'),
-        keymap::VK_COMMA => (',', '<'),
-        keymap::VK_MINUS => ('-', '_'),
-        keymap::VK_PERIOD => ('.', '>'),
-        keymap::VK_SLASH => ('/', '?'),
-        keymap::VK_BACKTICK => ('`', '~'),
-        keymap::VK_LBRACKET => ('[', '{'),
-        keymap::VK_BACKSLASH => ('\\', '|'),
-        keymap::VK_RBRACKET => (']', '}'),
-        keymap::VK_QUOTE => ('\'', '"'),
-        _ => return None,
-    };
-    Some(if shift { pair.1 } else { pair.0 })
 }
 
 fn to_fullwidth_char(ch: char) -> char {

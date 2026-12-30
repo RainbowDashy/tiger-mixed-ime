@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tiger_core::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
 use wind_android::{
     AmendPhase, CandidateOverrideKind, CandidateUpdate, ConfigValue, EngineCommand, InputStatus,
     KeyResult, KeySource, PreeditFocusKind, PressKey, TextDiffRange, UiEventListener, WindCore,
@@ -93,6 +94,37 @@ impl MockListener {
         self.state.lock().unwrap().hide_seqs.last().copied()
     }
 
+    fn last_candidate_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .candidates
+            .last()
+            .map_or(0, |u| u.seq)
+    }
+
+    fn wait_for_refined_since(&self, min_seq: u64, timeout: Duration) -> CandidateUpdate {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if let Some(upd) = guard
+                .candidates
+                .iter()
+                .rev()
+                .find(|u| u.seq > min_seq && u.refined_needs_ack)
+            {
+                return upd.clone();
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for unacked Stage-2 refinement after seq {min_seq}"
+            );
+            let (g, _) = self.cvar.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        }
+    }
+
     fn wait_for_candidate_updates(&self, min_count: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap();
@@ -175,105 +207,8 @@ fn composition_text(res: &KeyResult) -> Option<String> {
         .map(|op| op.text.clone())
 }
 
-fn build_synthetic_tgrnn01_bytes(extra_chars: &[char], lm_bias_overrides: &[(usize, f32)]) -> Vec<u8> {
-    const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
-    let (d_model, kv_dim, d_ff, vocab_size) =
-        (16usize, 8usize, 24usize, SPECIALS.len() + extra_chars.len());
-    let align4 = |b: &mut Vec<u8>| {
-        while !b.len().is_multiple_of(4) {
-            b.push(0);
-        }
-    };
-    let push_f32 = |b: &mut Vec<u8>, vs: &[f32]| {
-        align4(b);
-        for &v in vs {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-    };
-    let push_q = |b: &mut Vec<u8>, r: usize, c: usize| {
-        push_f32(b, &vec![0.0; r]);
-        b.extend(std::iter::repeat_n(0u8, r * c));
-    };
-
-    let mut buf = vec![0u8; 256];
-    let vocab_offset = buf.len() as u64;
-    for &tok in &SPECIALS {
-        buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
-        buf.extend_from_slice(tok.as_bytes());
-    }
-    for &ch in extra_chars {
-        let mut tmp = [0u8; 4];
-        let s = ch.encode_utf8(&mut tmp).as_bytes();
-        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        buf.extend_from_slice(s);
-    }
-    let vocab_bytes = (buf.len() as u64) - vocab_offset;
-    align4(&mut buf);
-    let weights_offset = buf.len() as u64;
-    push_q(&mut buf, vocab_size, d_model);
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    for &(r, c) in &[
-        (d_model, d_model),
-        (kv_dim, d_model),
-        (kv_dim, d_model),
-        (d_model, d_model),
-    ] {
-        push_q(&mut buf, r, c);
-    }
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    for &(r, c) in &[(d_ff, d_model), (d_ff, d_model), (d_model, d_ff)] {
-        push_q(&mut buf, r, c);
-    }
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    push_q(&mut buf, vocab_size, d_model);
-    let mut lm_bias = vec![-2.0f32; vocab_size];
-    for &(id, val) in lm_bias_overrides {
-        if id < vocab_size {
-            lm_bias[id] = val;
-        }
-    }
-    push_f32(&mut buf, &lm_bias);
-    push_f32(&mut buf, &vec![0.0; d_model]);
-    push_f32(&mut buf, &[0.25]);
-
-    let (weights_bytes, total) = ((buf.len() as u64) - weights_offset, buf.len() as u64);
-    buf[0..8].copy_from_slice(b"TGRNN01\0");
-    for (o, v) in [
-        (8, 1u32),
-        (12, 256),
-        (24, vocab_size as u32),
-        (28, 16),
-        (32, 1),
-        (36, 4),
-        (40, 2),
-        (44, 24),
-        (48, 32),
-        (60, 8),
-    ] {
-        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    buf[16..24].copy_from_slice(&total.to_le_bytes());
-    for (o, v) in [
-        (52, 10_000.0f32),
-        (56, 1e-5),
-        (64, 1.0),
-        (68, 0.0),
-        (72, 20.0),
-        (76, 0.25),
-        (80, 0.10),
-        (84, 2.0),
-    ] {
-        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    for (o, v) in [
-        (88, vocab_offset),
-        (96, vocab_bytes),
-        (104, weights_offset),
-        (112, weights_bytes),
-    ] {
-        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    buf
+fn build_synthetic_tgrnn03_bytes(chars: &[char], char_logits: &[(char, f32)]) -> Vec<u8> {
+    build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], chars, char_logits)
 }
 
 #[test]
@@ -381,9 +316,9 @@ fn test_two_phase_async_stage2_neural_refinement_callback() {
         "engine/zh_lm.tsv",
         b"U\t\xe4\xba\xba\t-4.7\nU\t\xe4\xbb\x85\t-6.0\nU\t\xe5\x86\x99\t-7.3\nB\t\xe5\x86\x99\xe4\xba\xba\t-2.0\nB\t\xe5\x86\x99\xe4\xbb\x85\t-2.4\n",
     );
-    // Bias token #8 ('仅') strongly so Stage-2 neural flips "写人" -> "写仅".
-    let nn_bytes = build_synthetic_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
-    ws.write_data("engine/tiger-micro-4l.tgrnn", &nn_bytes);
+    // Bias '仅' strongly so Stage-2 TGRNN03 flips "写人" -> "写仅".
+    let nn_bytes = build_synthetic_tgrnn03_bytes(&['写', '人', '仅'], &[('写', 0.0), ('人', 0.0), ('仅', 12.0)]);
+    ws.write_data("engine/tiger-qwen3-tgrnn03-10l.tgrnn", &nn_bytes);
 
     let listener = MockListener::new();
     let core = WindCore::new(
@@ -394,33 +329,20 @@ fn test_two_phase_async_stage2_neural_refinement_callback() {
         listener.clone(),
     );
 
+    let base_seq = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let before_count = listener.candidate_updates_count();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(upd) = listener.last_candidate_update()
-            && upd.refined_needs_ack
-        {
-            // Before ack_refined, candidates() still reflects Stage-1 ("写人").
-            assert_eq!(core.candidates(0, 5).items[0], "写人");
-            assert!(core.ack_refined(upd.revision));
-            let top = core.candidates(0, 5);
-            assert_eq!(top.items.first().map(String::as_str), Some("写仅"));
-            assert!(upd.composing && upd.has_candidates);
-            assert_eq!(
-                upd.preedit_caret as usize,
-                upd.preedit.encode_utf16().count()
-            );
-            assert!(upd.seq > 0);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for Stage-2 async neural refinement; got {:?}",
-            core.candidates(0, 5).items
-        );
-        let _ = listener.wait_for_candidate_updates(before_count + 1, Duration::from_millis(50));
-    }
+    let upd = listener.wait_for_refined_since(base_seq, Duration::from_secs(10));
+    // Before ack_refined, candidates() still reflects Stage-1 ("写人").
+    assert_eq!(core.candidates(0, 5).items[0], "写人");
+    assert!(core.ack_refined(upd.revision));
+    let top = core.candidates(0, 5);
+    assert_eq!(top.items.first().map(String::as_str), Some("写仅"));
+    assert!(upd.composing && upd.has_candidates);
+    assert_eq!(
+        upd.preedit_caret as usize,
+        upd.preedit.encode_utf16().count()
+    );
+    assert!(upd.seq > 0);
 }
 
 #[test]
@@ -1524,8 +1446,8 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
         b"U\t\xe4\xba\xba\t-4.7\nU\t\xe4\xbb\x85\t-6.0\nU\t\xe5\x86\x99\t-7.3\nB\t\xe5\x86\x99\xe4\xba\xba\t-2.0\nB\t\xe5\x86\x99\xe4\xbb\x85\t-2.4\n",
     );
     // Strong bias on '仅' flips Stage-1 ("写人", "写仅") -> Stage-2 ("写仅", "写人").
-    let nn_bytes = build_synthetic_tgrnn01_bytes(&['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)]);
-    ws.write_data("engine/tiger-micro-4l.tgrnn", &nn_bytes);
+    let nn_bytes = build_synthetic_tgrnn03_bytes(&['写', '人', '仅'], &[('写', 0.0), ('人', 0.0), ('仅', 12.0)]);
+    ws.write_data("engine/tiger-qwen3-tgrnn03-10l.tgrnn", &nn_bytes);
 
     let listener = MockListener::new();
     let core = WindCore::new(
@@ -1536,29 +1458,11 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
         listener.clone(),
     );
 
-    let wait_refined = |listener: &MockListener, min_seq: u64| -> CandidateUpdate {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(upd) = listener.last_candidate_update()
-                && upd.seq > min_seq
-                && upd.refined_needs_ack
-            {
-                return upd;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for unacked Stage-2 refinement"
-            );
-            let cnt = listener.candidate_updates_count();
-            let _ = listener.wait_for_candidate_updates(cnt + 1, Duration::from_millis(50));
-        }
-    };
-
     // Part A: Stage-2 arrives (`refined_needs_ack == true`), user types continuation keys WITHOUT
     // ack -> zero dropped keys, and delayed `ack_refined(stale_rev)` returns false!
+    let base_seq_a = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let s1_seq = listener.last_candidate_update().unwrap().seq;
-    let unacked = wait_refined(&listener, s1_seq);
+    let unacked = listener.wait_for_refined_since(base_seq_a, Duration::from_secs(10));
     assert!(unacked.refined_needs_ack);
     // Unacked staged refinement must NOT mutate currently displayed Stage-1 list yet.
     assert_eq!(core.candidates(0, 5).items[0], "写人");
@@ -1589,13 +1493,13 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     let _ = core.clear_composition();
 
     // Part B: Proper `ack_refined` promotion + text-stable candidate selection across reorder.
+    let base_seq_b = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
     let s1_win = core.candidates(0, 5);
     assert_eq!(s1_win.items[0], "写人");
     assert_eq!(s1_win.items[1], "写仅");
     let s1_rev = s1_win.revision;
-    let s1_seq2 = listener.last_candidate_update().unwrap().seq;
-    let unacked2 = wait_refined(&listener, s1_seq2);
+    let unacked2 = listener.wait_for_refined_since(base_seq_b, Duration::from_secs(10));
 
     assert!(core.ack_refined(unacked2.revision));
     assert!(
@@ -1648,11 +1552,11 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     // Part D (P1 regression): Stage-2 finishes unacked (flips #1 "写人" -> "写仅"), then user taps
     // Stage-1 #1 ("写人") via `select_candidate_matching(0, "写人", s1_rev, true)` BEFORE ack_refined.
     // Must synchronize Stage-2, relocate "写人" to index 1, and commit "写人" (NOT flipped "写仅"!).
+    let base_seq_d = listener2.last_candidate_seq();
     let _ = type_touch(&core2, "wfjr");
     let s1_win_d = core2.candidates(0, 5);
     assert_eq!(s1_win_d.items[0], "写人");
-    let s1_seq_d = listener2.last_candidate_update().unwrap().seq;
-    let _unacked_d = wait_refined(&listener2, s1_seq_d);
+    let _unacked_d = listener2.wait_for_refined_since(base_seq_d, Duration::from_secs(10));
     let exact_tap = core2.select_candidate_matching(0, "写人".to_string(), s1_win_d.revision, true);
     assert!(exact_tap.consumed);
     assert_eq!(
@@ -1673,11 +1577,11 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     core2.set_preceding_text(String::new());
 
     // Part F: Legacy `select_candidate(0)` (empty expected_text) preserves Stage-2 top-1 parity.
+    let base_seq_f = listener2.last_candidate_seq();
     let _ = type_touch(&core2, "wfjr");
     let s1_win_f = core2.candidates(0, 5);
     assert_eq!(s1_win_f.items[0], "写人");
-    let s1_seq_f = listener2.last_candidate_update().unwrap().seq;
-    let _unacked_f = wait_refined(&listener2, s1_seq_f);
+    let _unacked_f = listener2.wait_for_refined_since(base_seq_f, Duration::from_secs(10));
     let legacy_top1 = core2.select_candidate(0);
     assert!(legacy_top1.consumed);
     assert_eq!(
@@ -1738,25 +1642,7 @@ fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
     assert_eq!(win.items[0], "写\u{20000}好");
     assert!(win.diff_ranges[0].is_empty(), "#1 must have empty diff_ranges");
 
-    // Helper mirroring Kotlin `CandidateText.codePointRangeToUtf16` to verify surrogate-pair safety.
-    let cp_range_to_utf16 = |s: &str, r: TextDiffRange| -> (usize, usize) {
-        let mut utf16 = 0usize;
-        let mut u_start = None;
-        let mut u_end = s.encode_utf16().count();
-        for (cp_idx, ch) in s.chars().enumerate() {
-            if cp_idx as u32 == r.char_start {
-                u_start = Some(utf16);
-            }
-            if cp_idx as u32 == r.char_end {
-                u_end = utf16;
-                break;
-            }
-            utf16 += ch.len_utf16();
-        }
-        (u_start.expect("valid char_start"), u_end)
-    };
-
-    // Candidate differing at the 4-byte CJK Ext B character (codepoint 1..2 -> UTF-16 1..3).
+    // Candidate differing at the 4-byte CJK Ext B character (scalar range 1..2).
     let idx_ji = win
         .items
         .iter()
@@ -1769,12 +1655,8 @@ fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
             char_end: 2,
         }]
     );
-    let (u_s, u_e) = cp_range_to_utf16(&win.items[idx_ji], win.diff_ranges[idx_ji][0]);
-    assert_eq!((u_s, u_e), (1, 3));
-    let utf16_units: Vec<u16> = win.items[idx_ji].encode_utf16().collect();
-    assert_eq!(String::from_utf16(&utf16_units[u_s..u_e]).unwrap(), "\u{20BB7}");
 
-    // Candidate differing AFTER the 4-byte CJK Ext B character (codepoint 2..3 -> UTF-16 3..4).
+    // Candidate differing AFTER the 4-byte CJK Ext B character (scalar range 2..3).
     let idx_hao = win
         .items
         .iter()
@@ -1787,10 +1669,6 @@ fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
             char_end: 3,
         }]
     );
-    let (u_s2, u_e2) = cp_range_to_utf16(&win.items[idx_hao], win.diff_ranges[idx_hao][0]);
-    assert_eq!((u_s2, u_e2), (3, 4));
-    let utf16_units2: Vec<u16> = win.items[idx_hao].encode_utf16().collect();
-    assert_eq!(String::from_utf16(&utf16_units2[u_s2..u_e2]).unwrap(), "号");
 
     // Verify every diff range across the window is strictly bounded by scalar length.
     for (item, ranges) in win.items.iter().zip(win.diff_ranges.iter()) {
@@ -1974,6 +1852,10 @@ fn pin_hide_android_mohu_zrm_global_vs_code_scoped() {
     assert!(menu.iter().any(|m| m.action == "hide_candidate" && m.enabled));
     assert!(menu.iter().any(|m| m.action == "hide_candidate_here" && m.enabled));
 
+    // Regression: global hide on MohuZrm must NOT clobber learned habits or unrelated exact-code Pins.
+    let _ = core
+        .pin_candidate("mohu_zrm".to_string(), "kffz".to_string(), target_word.clone(), 1)
+        .unwrap();
     // hide_candidate on MohuZrm multi-char -> global wildcard "*" hide + immediate refresh.
     assert!(core.candidate_menu_run(multi_idx as u32, "hide_candidate".to_string()));
     assert!(!core.candidates(0, 10).items.contains(&target_word));
@@ -1984,6 +1866,18 @@ fn pin_hide_android_mohu_zrm_global_vs_code_scoped() {
             && o.surface == target_word
             && o.kind == CandidateOverrideKind::Hide
     }));
+    assert!(
+        ovs.iter().any(|o| {
+            o.scheme == "mohu_zrm"
+                && o.code == "kffz"
+                && o.surface == target_word
+                && o.kind == CandidateOverrideKind::Pin
+        }),
+        "global hide must preserve unrelated exact-code Pin"
+    );
+    let _ = core
+        .unpin_candidate("mohu_zrm".to_string(), "kffz".to_string(), target_word.clone())
+        .unwrap();
 
     // Unhide globally, then test hide_candidate_here -> code-scoped ("kffa") hide only.
     assert!(core

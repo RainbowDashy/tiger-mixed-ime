@@ -54,3 +54,77 @@ pub const VK_LCONTROL: u32 = 0xA2;
 pub const VK_RCONTROL: u32 = 0xA3;
 /// CapsLock。
 pub const VK_CAPITAL: u32 = 0x14;
+
+/// Returns true for main-keyboard ASCII scalars that can initiate a Tiger Mixed IME session from Idle.
+pub fn is_idle_trigger_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'a'..='z'
+            | 'A'..='Z'
+            | '\''
+            | ';'
+            | '`'
+            | '/'
+            | '\\'
+            | '^'
+            | '_'
+            | '$'
+            | '~'
+            | ','
+            | '.'
+            | '?'
+            | '!'
+            | ':'
+            | '"'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+    )
+}
+
+/// Convert a Windows virtual key code + Shift/CapsLock state into a printable ASCII char.
+pub fn vk_to_ascii(vk: u32, shift: bool, caps_lock: bool) -> Option<char> {
+    if (VK_A..=VK_Z).contains(&vk) {
+        let base = (b'a' + (vk - VK_A) as u8) as char;
+        let upper = shift ^ caps_lock;
+        return Some(if upper { base.to_ascii_uppercase() } else { base });
+    }
+    if (VK_0..=VK_9).contains(&vk) {
+        const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+        let idx = (vk - VK_0) as usize;
+        return Some(if shift {
+            SHIFTED[idx]
+        } else {
+            (b'0' + idx as u8) as char
+        });
+    }
+    if (VK_NUMPAD0..=VK_NUMPAD9).contains(&vk) {
+        return Some((b'0' + (vk - VK_NUMPAD0) as u8) as char);
+    }
+    match vk {
+        VK_MULTIPLY => return Some('*'),
+        VK_ADD => return Some('+'),
+        VK_SUBTRACT => return Some('-'),
+        VK_DECIMAL => return Some('.'),
+        VK_DIVIDE => return Some('/'),
+        _ => {}
+    }
+    let pair = match vk {
+        VK_SEMICOLON => (';', ':'),
+        VK_EQUAL => ('=', '+'),
+        VK_COMMA => (',', '<'),
+        VK_MINUS => ('-', '_'),
+        VK_PERIOD => ('.', '>'),
+        VK_SLASH => ('/', '?'),
+        VK_BACKTICK => ('`', '~'),
+        VK_LBRACKET => ('[', '{'),
+        VK_BACKSLASH => ('\\', '|'),
+        VK_RBRACKET => (']', '}'),
+        VK_QUOTE => ('\'', '"'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}

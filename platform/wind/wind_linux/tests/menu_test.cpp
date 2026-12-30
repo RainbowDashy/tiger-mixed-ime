@@ -46,20 +46,28 @@ int main()
     CHECK_EQ(u32At(f, 4), 4u);
     CHECK_EQ(int32_t(u32At(f, HEADER_SIZE)), MENU_ID_TOGGLE_MODE);
 
-    CASE("菜单 ID 与 coordinator.rs 真源一致");
+    CASE("菜单 ID 与 wind-ui-types/menu.rs + coordinator.rs 真源一致");
     {
-        std::ifstream in(std::string(WIND_REPO_DIR) + "/crates/tiger-wind-service/src/coordinator.rs");
-        std::stringstream ss;
-        ss << in.rdbuf();
-        const std::string rs = ss.str();
-        CHECK(!rs.empty());
-        CHECK(rs.find("const MENU_ID_TOGGLE_MODE: i32 = 1001;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_TOGGLE_TRADITIONAL: i32 = 1002;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_TOGGLE_VERTICAL: i32 = 1003;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_RELOAD_ENGINE: i32 = 1004;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_RESTART: i32 = 1006;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_SCHEME_TIGER: i32 = 1009;") != std::string::npos);
-        CHECK(rs.find("const MENU_ID_SCHEME_MOHU_ZRM: i32 = 1010;") != std::string::npos);
+        std::ifstream menuIn(std::string(WIND_REPO_DIR) + "/crates/wind-ui-types/src/menu.rs");
+        std::stringstream menuSs;
+        menuSs << menuIn.rdbuf();
+        const std::string menuRs = menuSs.str();
+        CHECK(!menuRs.empty());
+        CHECK(menuRs.find("MenuCmd::SchemaEnglish => 100,") != std::string::npos);
+        CHECK(menuRs.find("MenuCmd::ToggleS2t => 103,") != std::string::npos);
+        CHECK(menuRs.find("MenuCmd::ReloadConfig => 105,") != std::string::npos);
+        CHECK(menuRs.find("MenuCmd::RestartService => 106,") != std::string::npos);
+        CHECK(menuRs.find("MenuCmd::OpenConfigDir => 107,") != std::string::npos);
+        CHECK(menuRs.find("MenuCmd::SchemaSelect(i) => 1000 + i as i32,") != std::string::npos);
+
+        std::ifstream coordIn(std::string(WIND_REPO_DIR) + "/crates/tiger-wind-service/src/coordinator.rs");
+        std::stringstream coordSs;
+        coordSs << coordIn.rdbuf();
+        const std::string coordRs = coordSs.str();
+        CHECK(!coordRs.empty());
+        CHECK(coordRs.find("const CUSTOM_SCHEMA_TOGGLE_VERTICAL: usize = 1;") != std::string::npos);
+        CHECK(coordRs.find("const CUSTOM_SCHEMA_SCHEME_TIGER: usize = 3;") != std::string::npos);
+        CHECK(coordRs.find("const CUSTOM_SCHEMA_SCHEME_MOHU_ZRM: usize = 4;") != std::string::npos);
     }
 
     TEST_MAIN_END();
