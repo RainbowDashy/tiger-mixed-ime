@@ -50,6 +50,25 @@ pub struct ColorRun {
     pub rgba: [u8; 4],
 }
 
+impl ColorRun {
+    /// 取 `runs` 落在 `[start, end)` 内的部分，并平移成以 `start` 为 0 的偏移。
+    ///
+    /// 多行绘制按 `\n` 拆行时（如 CoreText `draw_runs`），每行只拿属于自己的那几段颜色。
+    pub fn slice(runs: &[ColorRun], start: usize, end: usize) -> Vec<ColorRun> {
+        let (s, e) = (start as u32, end as u32);
+        runs.iter()
+            .filter_map(|r| {
+                let (a, b) = (r.start.max(s), r.end.min(e));
+                (a < b).then(|| ColorRun {
+                    start: a - s,
+                    end: b - s,
+                    rgba: r.rgba,
+                })
+            })
+            .collect()
+    }
+}
+
 /// 把字节区间的 [`ColorRun`] 换算成 UTF-16 码元区间 `(起点, 长度, 颜色)`。
 pub fn utf16_runs(text: &str, runs: &[ColorRun]) -> Vec<(u32, u32, [u8; 4])> {
     let u16_at = |byte: usize| text[..byte].encode_utf16().count() as u32;
@@ -235,5 +254,16 @@ mod color_run_tests {
             &[run(0, 0, 1), run(3, 99, 2), run(1, 3, 3), run(3, 6, 4)],
         );
         assert_eq!(got, vec![(1, 1, [4, 0, 0, 255])]);
+    }
+
+    #[test]
+    fn slice_clips_and_shifts() {
+        let runs = [run(0, 2, 1), run(2, 7, 2)];
+        assert_eq!(
+            ColorRun::slice(&runs, 0, 3),
+            vec![run(0, 2, 1), run(2, 3, 2)]
+        );
+        assert_eq!(ColorRun::slice(&runs, 3, 6), vec![run(0, 3, 2)]);
+        assert_eq!(ColorRun::slice(&runs, 7, 9), vec![]);
     }
 }
