@@ -21,6 +21,8 @@ use wind_bridge::handler::{
 use wind_bridge::push::PushServer;
 #[cfg(any(windows, test))]
 use wind_ipc::codec::encode_custom_en_punct_value;
+#[cfg(any(target_os = "linux", test))]
+use wind_ipc::codec::{NativePanelCandidate, NativePanelData, encode_native_panel};
 use wind_ipc::codec::{
     MenuNode, encode_clear_composition, encode_commit_text, encode_menu_show, encode_state_push,
     encode_sync_config, encode_update_composition,
@@ -738,6 +740,11 @@ impl TigerCoordinator {
     fn hide_candidates(&self, st: &mut CoordState) {
         st.candidates_flipped = false;
         self.ui_tx.send(UiCommand::HideCandidates);
+        #[cfg(target_os = "linux")]
+        {
+            let frame = encode_native_panel(&NativePanelData::default());
+            self.push_composition_to_client(st.active_client, &frame);
+        }
     }
 
     fn host_composition_text(st: &CoordState, preedit: &str) -> (String, u32) {
@@ -1069,6 +1076,84 @@ impl TigerCoordinator {
             .collect()
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    #[allow(clippy::too_many_arguments)]
+    fn build_native_panel_data(
+        preedit: &str,
+        preedit_view: Option<&PreeditView>,
+        mode_label: &str,
+        items: &[CandidateItem],
+        selected: usize,
+        page: usize,
+        total_pages: usize,
+        vertical: bool,
+    ) -> NativePanelData {
+        let in_amend = preedit_view.is_some_and(|pv| pv.force_show_in_window);
+        let native_preedit = if let Some(pv) = preedit_view
+            && !pv.segments.is_empty()
+            && in_amend
+        {
+            pv.segments
+                .iter()
+                .map(|seg| match seg.focus_kind {
+                    PreeditSegFocus::LockedSolid | PreeditSegFocus::AmendPreview => {
+                        format!("[{}]", seg.display)
+                    }
+                    PreeditSegFocus::SoftSuspect => format!("‹{}›", seg.display),
+                    PreeditSegFocus::Pinned => format!("{}✓", seg.display),
+                    PreeditSegFocus::None => seg.display.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            preedit.to_string()
+        };
+
+        let mut up_parts: Vec<String> = Vec::new();
+        if !mode_label.is_empty() {
+            up_parts.push(format!("[{mode_label}]"));
+        }
+        if let Some(pv) = preedit_view {
+            if let Some(ref cap) = pv.capsule {
+                up_parts.push(format!("[{cap}]"));
+            }
+            if let Some(ref warn) = pv.warning {
+                up_parts.push(format!("⚠ {warn}"));
+            }
+        }
+        let mut down_parts: Vec<String> = Vec::new();
+        if let Some(pv) = preedit_view
+            && let Some(ref hint) = pv.status_hint
+        {
+            down_parts.push(hint.clone());
+        }
+        if total_pages > 1 {
+            down_parts.push(format!("{page}/{total_pages}"));
+        }
+
+        NativePanelData {
+            visible: true,
+            has_prev: page > 1,
+            has_next: page < total_pages,
+            vertical,
+            in_amend,
+            selected: selected as u32,
+            page: page as u32,
+            total_pages: total_pages as u32,
+            preedit: native_preedit,
+            aux_up: up_parts.join("  "),
+            aux_down: down_parts.join("  "),
+            candidates: items
+                .iter()
+                .map(|it| NativePanelCandidate {
+                    label: it.label.clone(),
+                    text: it.text.clone(),
+                    comment: it.comment.clone(),
+                })
+                .collect(),
+        }
+    }
+
     fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
             st.clear_pending_refined();
@@ -1093,6 +1178,23 @@ impl TigerCoordinator {
         };
         let page = snap.page_index + 1;
         let total_pages = snap.total_pages.max(1);
+        let mode_label = Self::mode_label_for(snap);
+
+        #[cfg(target_os = "linux")]
+        {
+            let panel = Self::build_native_panel_data(
+                &preedit,
+                preedit_view.as_ref(),
+                &mode_label,
+                &items,
+                selected,
+                page,
+                total_pages,
+                st.vertical_layout,
+            );
+            let frame = encode_native_panel(&panel);
+            self.push_composition_to_client(st.active_client, &frame);
+        }
 
         self.ui_tx.send(UiCommand::UpdateCandidates {
             preedit,
@@ -1101,7 +1203,7 @@ impl TigerCoordinator {
             preedit_view,
             refined_ack: st.pending_refined_ack,
             composing: true,
-            mode_label: Self::mode_label_for(snap),
+            mode_label,
             candidates: items,
             selected,
             hover: st.hover,

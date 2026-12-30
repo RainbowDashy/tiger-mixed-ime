@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = []
-linux-host = ["wind-bridge/linux-host", "wind-ui/linux-host"]
-
 [dependencies]
 tiger-core = { workspace = true }
 tiger-types = { workspace = true }

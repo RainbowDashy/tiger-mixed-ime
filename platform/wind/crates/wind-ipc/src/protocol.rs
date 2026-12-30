@@ -413,9 +413,21 @@ pub mod ext_kind {
     /// SearchHost 这类 AppContainer 宿主写不了 tsf_log，band 判错只能靠这条在中央日志里看见。
     /// C++ 侧编码见 `wind_tsf/include/HostBandPolicy.h`。
     pub const DIAG_HOST_RENDER_PLACED: &str = "diag.host_render_placed";
+    /// 下行（Linux Fcitx5 原生前端）：结构化文本候选与 Smart Amend 面板状态快照。
+    /// body 为小端紧凑二进制（见 `crate::codec::encode_native_panel`）。
+    pub const NATIVE_PANEL: &str = "native.panel";
     //
     // `*.query` 位置要一问一答而不是服务端记账：服务端发的只是建议落点，`.app` 还会钳制、
     // 翻转、沿用拖动落位；「固定位置」要以用户当前看到的位置落盘。
+}
+
+/// [`ext_kind::NATIVE_PANEL`] 的 `flags` 位。名字全局唯一，`protocol_sync_test` 逐个比对。
+pub mod native_panel {
+    pub const NATIVE_PANEL_VISIBLE: u32 = 0x0001;
+    pub const NATIVE_PANEL_HAS_PREV: u32 = 0x0002;
+    pub const NATIVE_PANEL_HAS_NEXT: u32 = 0x0004;
+    pub const NATIVE_PANEL_VERTICAL: u32 = 0x0008;
+    pub const NATIVE_PANEL_IN_AMEND: u32 = 0x0010;
 }
 
 // 批处理

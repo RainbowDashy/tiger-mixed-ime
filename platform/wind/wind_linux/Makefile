@@ -1,11 +1,7 @@
 # 纯 C++ 单测的兜底构建（不需要 cmake、不需要 Fcitx5）。addon 本体走 CMakeLists.txt。
-# Modified 2026-12-14 for tiger-mixed-ime: fix WIND_PROTOCOL_RS path to
-# `../crates/wind-ipc/src/protocol.rs`.
 #
 #   make -C wind_linux test          # 编译并运行全部单测
 #   make -C wind_linux clean
-#
-# 产物落在 $(BUILD)（默认 wind_linux/build/tests，已 gitignore）。
 
 CXX ?= g++
 BUILD ?= build/tests
@@ -14,7 +10,7 @@ CPPFLAGS += -Iinclude -DWIND_PROTOCOL_RS=\"$(abspath ../crates/wind-ipc/src/prot
 	-DWIND_REPO_DIR=\"$(abspath ..)\"
 
 CORE_SRC := $(wildcard src/core/*.cpp)
-TESTS := codec_test keymap_test router_test bridge_test protocol_sync_test shm_test launcher_test menu_test host_ui_test overlay_input_test retired_surfaces_test gnome_caret_geom_test eaten_keys_test
+TESTS := codec_test keymap_test router_test bridge_test protocol_sync_test launcher_test menu_test host_ui_test eaten_keys_test
 
 .PHONY: test clean
 test: $(addprefix $(BUILD)/,$(TESTS))

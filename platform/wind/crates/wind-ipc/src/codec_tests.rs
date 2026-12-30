@@ -204,3 +204,36 @@ fn test_host_render_hit_rect_layout() {
     assert_eq!(i32::from_le_bytes(b[0..4].try_into().unwrap()), -1);
     assert_eq!(i32::from_le_bytes(b[16..20].try_into().unwrap()), 4);
 }
+
+#[test]
+fn test_encode_native_panel_ext_layout_matches_cpp() {
+    let frame = encode_native_panel(&NativePanelData {
+        visible: true,
+        has_prev: true,
+        has_next: false,
+        vertical: true,
+        in_amend: true,
+        selected: 1,
+        page: 2,
+        total_pages: 2,
+        preedit: "wo [shi]".into(),
+        aux_up: "[+补码 a_]".into(),
+        aux_down: "2/2".into(),
+        candidates: vec![NativePanelCandidate {
+            label: "1".into(),
+            text: "我是".into(),
+            comment: "ws".into(),
+        }],
+    });
+    assert_eq!(u16::from_le_bytes([frame[2], frame[3]]), CMD_EXT);
+    let (kind, body) = decode_ext(&frame[8..]).expect("valid ext envelope");
+    assert_eq!(kind, ext_kind::NATIVE_PANEL);
+    let expected_flags = native_panel::NATIVE_PANEL_VISIBLE
+        | native_panel::NATIVE_PANEL_HAS_PREV
+        | native_panel::NATIVE_PANEL_VERTICAL
+        | native_panel::NATIVE_PANEL_IN_AMEND;
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), expected_flags);
+    assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(body[12..16].try_into().unwrap()), 2);
+}

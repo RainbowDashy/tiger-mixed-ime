@@ -1,7 +1,7 @@
-//! macOS / Linux host-render forwarder：把协调器下发的 `UiCommand` 转成 push 帧。
+//! macOS host-render forwarder：把协调器下发的 `UiCommand` 转成 push 帧。
 //!
-//! 本模块在 `ext_presenter` 下编译：macOS，以及 Linux 的 `linux-host` 形态（宿主是 Fcitx5 addon）。
-//! 候选窗 / Toast / 自绘菜单在本进程光栅化进 POSIX SHM，再经 push 管道通知宿主取帧呈现。
+//! 本模块仅在 macOS（`ext_presenter`）下编译：候选窗 / Toast / 自绘菜单在本进程光栅化进
+//! POSIX SHM，再经 push 管道通知 `.app` 取帧呈现。
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -149,7 +149,6 @@ impl Forwarder {
             }
             UiCommand::HideCandidates => self.hide_frame(),
             // macOS 菜单栏状态图标（`CMD_MODE_STATUS`）
-            #[cfg(target_os = "macos")]
             UiCommand::UpdateToolbar(s) => {
                 let mut flags = STATUS_TOOLBAR_VISIBLE;
                 if s.chinese_mode {
@@ -165,12 +164,9 @@ impl Forwarder {
                 self.sink
                     .push_frame(&encode_mode_status(flags, mode, &s.icon_label));
             }
-            #[cfg(target_os = "macos")]
             UiCommand::HideToolbar => {
                 self.sink.push_frame(&encode_mode_status(0, 0, ""));
             }
-            #[cfg(not(target_os = "macos"))]
-            UiCommand::UpdateToolbar(_) | UiCommand::HideToolbar => {}
             UiCommand::ShowToast {
                 text,
                 position,
@@ -189,21 +185,7 @@ impl Forwarder {
             UiCommand::SetCandidateSwapWhenAbove(v) => self.win.set_swap_preedit_when_above(v),
             UiCommand::OpenPath(path) => crate::manager::open_path(&path),
             UiCommand::Shutdown => {}
-            #[cfg(target_os = "macos")]
             UiCommand::CopyToClipboard(text) => crate::popup_menu::set_clipboard_text(&text),
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            UiCommand::CopyToClipboard(text) => {
-                if let Err(e) = crate::popup_menu::try_set_clipboard_text(&text) {
-                    tracing::warn!("写剪贴板失败: {e}");
-                    self.push_toast(
-                        &format!("复制失败：{e}"),
-                        ToastPosition::BottomRight,
-                        ToastKind::Error,
-                        3000,
-                        None,
-                    );
-                }
-            }
             UiCommand::ShowCandidateMenu { items, anchor } => {
                 self.menu.show(&*self.sink, items, anchor)
             }

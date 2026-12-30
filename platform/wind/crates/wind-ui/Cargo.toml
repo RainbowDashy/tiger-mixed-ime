@@ -4,20 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# Linux 上作为外部宿主（Fcitx5 addon）的服务端：启用 host-render forwarder 与真实文本后端。默认关，
-# 关闭时 Linux 仍是 mock 文本（开发机 `cargo test` 行为不变），见 build.rs 的 `ext_presenter` / `mock_text`。
-# 连带打开 wind-bridge 的同名 feature：两个 crate 的 `ext_presenter` 必须一致。
-linux-host = [
-    "dep:ttf-parser",
-    "dep:ab_glyph_rasterizer",
-    "dep:rustybuzz",
-    "dep:image",
-    "dep:resvg",
-    "dep:wind-bridge",
-    "wind-bridge/linux-host",
-]
-
 [dependencies]
 wind-ui-types = { path = "../wind-ui-types" }
 wind-theme = { path = "../wind-theme" }
@@ -35,15 +21,6 @@ wind-bridge = { path = "../wind-bridge" }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
 windows-core = "0.58"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-wind-bridge = { path = "../wind-bridge", optional = true }
-ttf-parser = { version = "0.24", optional = true }
-ab_glyph_rasterizer = { version = "0.1", optional = true }
-rustybuzz = { version = "0.18", optional = true }
-# 彩色 emoji 字形的 PNG 解码与 OpenType-SVG 光栅（仅 text/linux/color.rs 使用）。
-image = { workspace = true, optional = true }
-resvg = { version = "0.45", default-features = false, features = ["raster-images"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

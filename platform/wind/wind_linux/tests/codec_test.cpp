@@ -1,11 +1,11 @@
-// 帧编解码单测。字节偏移按 Rust `wind-ipc` 的解码器写死——这里断言的是「服务端按它的
-// 布局能不能解出来」，不是「编码再解码回来一样」（后者两边同错也会绿）。
+// 帧编解码单测。字节偏移按 Rust `wind-ipc` 的编解码器写死。
 
-// Modified 2026-12-14 for tiger-mixed-ime: add 32-bit/wraparound length overflow test for `Reader::has`.
 #include "Codec.h"
 #include "ExtProtocol.h"
 #include "Protocol.h"
 #include "TestHarness.h"
+
+#include <climits>
 
 using namespace windlinux;
 
@@ -37,6 +37,12 @@ void append(Bytes& b, const std::string& s)
     b.insert(b.end(), s.begin(), s.end());
 }
 
+void appendLenStr(Bytes& b, const std::string& s)
+{
+    append(b, le32(uint32_t(s.size())));
+    append(b, s);
+}
+
 void TestHeader()
 {
     CASE("header：版本/cmd/长度小端，async 置最高位");
@@ -54,7 +60,7 @@ void TestHeader()
     CHECK_EQ(info.cmd, uint16_t(CMD_IME_ACTIVATED));
 
     Bytes bad = encodeHeader(CMD_ACK, 0);
-    bad[1] = 0x20; // major 2
+    bad[1] = 0x20;
     CHECK(decodeHeader(bad.data(), info) == HeaderError::VersionMismatch);
     Bytes big = encodeHeader(CMD_ACK, MAX_PAYLOAD_SIZE + 1);
     CHECK(decodeHeader(big.data(), info) == HeaderError::PayloadTooLarge);
@@ -88,7 +94,6 @@ void TestFocusGained()
     CASE("FocusGained：定长 39 字节 + bundleId 段 + windowClass 段");
     Bytes f = encodeFocusGainedFrame(0x1122334455667788ull, INPUT_SCOPE_PASSWORD_BIT, "gedit", "wc");
     Bytes p(f.begin() + 8, f.end());
-    CHECK(p.size() >= 39);
     CHECK_EQ(p.size(), size_t(39 + 4 + 5 + 4 + 2));
     for (int i = 0; i < 20; ++i) {
         CHECK_EQ(p[i], uint8_t(0));
@@ -108,7 +113,7 @@ void TestFocusGained()
 
 void TestFocusLostAndToken()
 {
-    CASE("FocusLost 9 字节同步；IME_ACTIVATED 带 AsyncFlag（服务端从不回响应）");
+    CASE("FocusLost 9 字节同步；IME_ACTIVATED 带 AsyncFlag");
     Bytes f = encodeFocusLostFrame(0xAABBCCDD00000001ull, FOCUS_LOST_REASON_THREAD);
     CHECK_EQ(u16At(f, 0), uint16_t(0x1001));
     CHECK_EQ(u32At(f, 4), 9u);
@@ -136,12 +141,12 @@ void TestSmallUpstream()
     CHECK_EQ(int32_t(u32At(encodeCandidateScrollFrame(-120), 8)), -120);
     CHECK_EQ(u16At(encodeMenuActionFrame(9), 2), uint16_t(CMD_MENU_ACTION));
 
-    Bytes e = encodeExtFrame("menu.dismiss", "{}");
+    Bytes e = encodeExtFrame("native.panel", "ok");
     CHECK_EQ(u32At(e, 8), 12u);
     CHECK_EQ(u32At(e, 8 + 4 + 12), 2u);
 }
 
-void TestDecodeCommit()
+void TestDecodeCommitAndComposition()
 {
     CASE("CommitText：flags + 两段长度 + 两段文本；截断返回空");
     Bytes p;
@@ -163,102 +168,81 @@ void TestDecodeCommit()
     append(wrap, le32(0xFFFFFFFEu));
     append(wrap, le32(0));
     CHECK(!decodeCommitText(wrap).has_value());
-}
 
-void TestDecodeComposition()
-{
     CASE("UpdateComposition：caret u32 + 剩余字节是文本");
-    Bytes p = le32(3);
-    append(p, std::string("nih"));
-    auto u = decodeUpdateComposition(p);
-    CHECK(u.has_value());
-    CHECK_EQ(u->caretPos, 3u);
-    CHECK(u->text == "nih");
+    Bytes u = le32(3);
+    append(u, std::string("nih"));
+    auto dec = decodeUpdateComposition(u);
+    CHECK(dec.has_value());
+    CHECK_EQ(dec->caretPos, 3u);
+    CHECK(dec->text == "nih");
     CHECK(!decodeUpdateComposition(Bytes{1, 2}).has_value());
 }
 
-void TestDecodeRender()
+void TestDecodeNativePanel()
 {
-    CASE("HostRenderFrame 24/28/36 字节；OverlayFrame 68 字节；CandidateRects；Ext 信封");
-    Bytes f;
-    for (uint32_t v : {7u, uint32_t(-10), 20u, 100u, 50u, 0x9u}) {
-        append(f, le32(v));
+    CASE("Ext 信封 + NativePanel：预编辑、Smart Amend 胶囊与多候选解码");
+    Bytes body;
+    const uint32_t flags = NATIVE_PANEL_VISIBLE | NATIVE_PANEL_HAS_PREV | NATIVE_PANEL_HAS_NEXT
+        | NATIVE_PANEL_VERTICAL | NATIVE_PANEL_IN_AMEND;
+    for (uint32_t v : {flags, 1u, 2u, 4u}) {
+        append(body, le32(v));
     }
-    auto fr = decodeHostRenderFrame(f);
-    CHECK(fr.has_value());
-    CHECK_EQ(fr->x, -10);
-    CHECK_EQ(fr->scale, 1u);
-    CHECK(fr->visible());
-    CHECK((fr->flags & FRAME_FLAG_ABSOLUTE_POS) != 0);
-    append(f, le32(2));
-    CHECK_EQ(decodeHostRenderFrame(f)->scale, 2u);
-    CHECK_EQ(decodeHostRenderFrame(f)->contentX, 0);
-    CHECK_EQ(decodeHostRenderFrame(f)->contentY, 0);
-    append(f, le32(12));
-    append(f, le32(uint32_t(-5)));
-    CHECK_EQ(decodeHostRenderFrame(f)->contentX, 12);
-    CHECK_EQ(decodeHostRenderFrame(f)->contentY, -5);
-    append(f, le32(99));
-    CHECK(decodeHostRenderFrame(f).has_value());
-    for (size_t n : {25u, 26u, 27u, 29u, 32u, 35u}) {
-        CHECK(!decodeHostRenderFrame(Bytes(f.begin(), f.begin() + n)).has_value());
-    }
-    CHECK(decodeHostRenderFrame(Bytes(f.begin(), f.begin() + 24)).has_value());
-    CHECK(decodeHostRenderFrame(Bytes(f.begin(), f.begin() + 36)).has_value());
-    CHECK(!decodeHostRenderFrame(Bytes(20, 0)).has_value());
+    appendLenStr(body, "wo [shi] hm");
+    appendLenStr(body, "[+补码 a_]");
+    appendLenStr(body, "选字钉死 · Space 上屏  2/4");
+    append(body, le32(2u));
+    appendLenStr(body, "1");
+    appendLenStr(body, "虎码");
+    appendLenStr(body, "hm");
+    appendLenStr(body, "2");
+    appendLenStr(body, "狐妈");
+    appendLenStr(body, "");
 
-    Bytes ov;
-    for (uint32_t v : {3u, 9u, 120u, 40u, 0x5u, 3u, uint32_t(-30), 200u, uint32_t(-31), 150u, 7u,
-                       16u, 3u, 4u, 110u, 30u, 1500u}) {
-        append(ov, le32(v));
-    }
-    auto od = decodeOverlayFrame(ov);
-    CHECK(od.has_value());
-    CHECK_EQ(od->kind, 3u);
-    CHECK_EQ(od->seq, 9u);
-    CHECK_EQ(od->width, 120u);
-    CHECK_EQ(od->height, 40u);
-    CHECK(od->visible());
-    CHECK_EQ(od->place, 3u);
-    CHECK_EQ(od->x, -30);
-    CHECK_EQ(od->y, 200);
-    CHECK_EQ(od->altX, -31);
-    CHECK_EQ(od->altY, 150);
-    CHECK_EQ(od->anchor, 7u);
-    CHECK_EQ(od->margin, 16);
-    CHECK_EQ(od->contentX, 3);
-    CHECK_EQ(od->contentY, 4);
-    CHECK_EQ(od->contentW, 110u);
-    CHECK_EQ(od->contentH, 30u);
-    CHECK_EQ(od->durationMs, 1500);
-    Bytes ov72 = ov;
-    append(ov72, le32(0x40000000u)); // 2.0f
-    auto od72 = decodeOverlayFrame(ov72);
-    CHECK(od72.has_value());
-    CHECK_EQ(od72->kind, 3u);
-    CHECK_EQ(od72->durationMs, 1500);
-    ov.pop_back();
-    CHECK(!decodeOverlayFrame(ov).has_value());
+    Bytes extPayload;
+    appendLenStr(extPayload, EXT_KIND_NATIVE_PANEL);
+    append(extPayload, le32(uint32_t(body.size())));
+    append(extPayload, body);
 
-    Bytes rects = le32(1);
-    for (uint32_t v : {0u, 4u, 5u, 30u, 20u}) {
-        append(rects, le32(v));
-    }
-    auto rd = decodeCandidateRects(rects);
-    CHECK(rd && rd->size() == 1);
-    CHECK((*rd)[0].contains(4, 5));
-    CHECK(!(*rd)[0].contains(34, 5));
-    rects.pop_back();
-    CHECK(!decodeCandidateRects(rects).has_value());
+    auto env = decodeExt(extPayload);
+    CHECK(env.has_value());
+    CHECK_EQ(env->kind, std::string(EXT_KIND_NATIVE_PANEL));
 
-    Bytes e = le32(4);
-    append(e, std::string("shot"));
-    append(e, le32(2));
-    append(e, std::string("{}"));
-    auto ed = decodeExt(e);
-    CHECK(ed && ed->kind == "shot" && ed->body.size() == 2);
-    e.pop_back();
-    CHECK(!decodeExt(e).has_value());
+    auto panel = decodeNativePanel(env->body);
+    CHECK(panel.has_value());
+    CHECK(panel->visible());
+    CHECK(panel->hasPrev());
+    CHECK(panel->hasNext());
+    CHECK(panel->vertical());
+    CHECK(panel->inAmend());
+    CHECK_EQ(panel->selected, 1u);
+    CHECK_EQ(panel->page, 2u);
+    CHECK_EQ(panel->totalPages, 4u);
+    CHECK_EQ(panel->preedit, std::string("wo [shi] hm"));
+    CHECK_EQ(panel->auxUp, std::string("[+补码 a_]"));
+    CHECK_EQ(panel->auxDown, std::string("选字钉死 · Space 上屏  2/4"));
+    CHECK_EQ(panel->candidates.size(), size_t(2));
+    CHECK_EQ(panel->candidates[0].label, std::string("1"));
+    CHECK_EQ(panel->candidates[0].text, std::string("虎码"));
+    CHECK_EQ(panel->candidates[0].comment, std::string("hm"));
+    CHECK_EQ(panel->candidates[1].text, std::string("狐妈"));
+    CHECK(panel->candidates[1].comment.empty());
+
+    // 截断与超上限候选数拒收
+    Bytes trunc = body;
+    trunc.pop_back();
+    CHECK(!decodeNativePanel(trunc).has_value());
+    CHECK(!decodeNativePanel(Bytes{1, 2, 3}).has_value());
+
+    Bytes badCount;
+    for (uint32_t v : {1u, 0u, 1u, 1u}) {
+        append(badCount, le32(v));
+    }
+    appendLenStr(badCount, "");
+    appendLenStr(badCount, "");
+    appendLenStr(badCount, "");
+    append(badCount, le32(9999u));
+    CHECK(!decodeNativePanel(badCount).has_value());
 }
 
 void TestStableHash()
@@ -280,9 +264,8 @@ int main()
     TestFocusGained();
     TestFocusLostAndToken();
     TestSmallUpstream();
-    TestDecodeCommit();
-    TestDecodeComposition();
-    TestDecodeRender();
+    TestDecodeCommitAndComposition();
+    TestDecodeNativePanel();
     TestStableHash();
     TEST_MAIN_END();
 }

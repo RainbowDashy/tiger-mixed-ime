@@ -5,12 +5,13 @@
 #include "ExtProtocol.h"
 #include "Protocol.h"
 
-#include <cmath>
-#include <cstring>
+#include <climits>
 
 namespace windlinux {
 
 namespace {
+
+constexpr uint32_t kMaxNativeCandidates = 200;
 
 void putU16(Bytes& b, uint16_t v)
 {
@@ -44,12 +45,6 @@ uint32_t getU32(const uint8_t* p)
         | (uint32_t(p[3]) << 24);
 }
 
-int32_t getI32(const uint8_t* p)
-{
-    return static_cast<int32_t>(getU32(p));
-}
-
-/// 把 payload 包上头成完整帧。
 Bytes frame(uint16_t cmd, const Bytes& payload, bool async = false)
 {
     Bytes out = encodeHeader(cmd, uint32_t(payload.size()), async);
@@ -62,26 +57,6 @@ Bytes i32Frame(uint16_t cmd, int32_t v)
     Bytes p;
     putU32(p, static_cast<uint32_t>(v));
     return frame(cmd, p);
-}
-
-/// JSON 字符串字面量（带引号）。服务端按 serde_json 解析，控制字符一律 \u 转义。
-std::string jsonString(const std::string& s)
-{
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += char(c);
-        } else if (c < 0x20) {
-            static const char kHex[] = "0123456789abcdef";
-            out += "\\u00";
-            out += kHex[c >> 4];
-            out += kHex[c & 0xF];
-        } else {
-            out += char(c);
-        }
-    }
-    return out + "\"";
 }
 
 /// 游标式读取器：越界即置 ok=false，后续读取全部返回空值。
@@ -114,6 +89,12 @@ struct Reader {
         std::string s(reinterpret_cast<const char*>(b.data() + off), n);
         off += n;
         return s;
+    }
+
+    std::string lenStr()
+    {
+        uint32_t n = u32();
+        return str(n);
     }
 };
 
@@ -177,7 +158,7 @@ Bytes encodeFocusGainedFrame(uint64_t clientToken, uint64_t inputScopeMask,
     putU64(p, inputScopeMask);
     p.push_back(0); // disabled
     p.push_back(0); // reason
-    p.push_back(0); // caretSource = CARET_SRC_UNKNOWN（Linux 无 TSF 语义域）
+    p.push_back(0); // caretSource = CARET_SRC_UNKNOWN
     static_assert(sizeof(FocusGainedPayload) == 39, "FocusGainedPayload 布局变了，同步这里");
     putLenStr(p, hostName);
     putLenStr(p, windowClass);
@@ -216,8 +197,6 @@ Bytes encodeCandidateSelectFrame(int32_t index)
 
 Bytes encodeCandidateHoverFrame(int32_t index)
 {
-    // 本端内部用 -1 表示「无悬停」，但线上 -1/-2 在服务端非 Windows 分支是翻页按钮：
-    // 发 -1 会让上页按钮残留悬停高亮。addon 从不上报翻页按钮的悬停，故负值一律折成 INT32_MIN。
     return i32Frame(CMD_CANDIDATE_HOVER, index < 0 ? INT32_MIN : index);
 }
 
@@ -237,58 +216,6 @@ Bytes encodeExtFrame(const std::string& kind, const std::string& body)
     putLenStr(p, kind);
     putLenStr(p, body);
     return frame(CMD_EXT, p);
-}
-
-Bytes encodeMenuPointerFrame(uint32_t event, uint32_t button, int32_t x, int32_t y)
-{
-    Bytes p;
-    putU32(p, event);
-    putU32(p, button);
-    putU32(p, uint32_t(x));
-    putU32(p, uint32_t(y));
-    return frame(CMD_MENU_POINTER, p);
-}
-
-Bytes encodeMenuOpenFrame(int32_t target, int32_t x, int32_t y, int32_t left, int32_t top,
-                          int32_t right, int32_t bottom)
-{
-    std::string body = "{\"target\":" + std::to_string(target) + ",\"x\":" + std::to_string(x)
-        + ",\"y\":" + std::to_string(y) + ",\"work\":[" + std::to_string(left) + ","
-        + std::to_string(top) + "," + std::to_string(right) + "," + std::to_string(bottom) + "]}";
-    return encodeExtFrame(EXT_KIND_MENU_OPEN, body);
-}
-
-Bytes encodeHostDisplayFrame(bool caretFree, bool caretTrusted, bool inlinePreedit, double scale)
-{
-    return encodeHostDisplayFrame(caretFree, caretTrusted, inlinePreedit, scale, HostOutput{});
-}
-
-Bytes encodeHostDisplayFrame(bool caretFree, bool caretTrusted, bool inlinePreedit, double scale,
-                             const HostOutput& output)
-{
-    std::string body = std::string("{\"caret_free\":") + (caretFree ? "true" : "false")
-                       + ",\"caret_trusted\":" + (caretTrusted ? "true" : "false")
-                       + ",\"inline_preedit\":" + (inlinePreedit ? "true" : "false");
-    if (scale > 0.0) {
-        // 两位小数足够表达 125% / 150% / 175% 这类档位；不用 std::to_string（带 locale 的小数点）。
-        const long hundredths = std::lround(scale * 100.0);
-        body += ",\"scale\":" + std::to_string(hundredths / 100) + "."
-                + (hundredths % 100 < 10 ? "0" : "") + std::to_string(hundredths % 100);
-    }
-    if (!output.name.empty()) {
-        body += ",\"output\":" + jsonString(output.name);
-    }
-    if (const auto& w = output.work) {
-        body += ",\"work\":[" + std::to_string(w->x) + "," + std::to_string(w->y) + ","
-                + std::to_string(w->x + w->w) + "," + std::to_string(w->y + w->h) + "]";
-    }
-    body += "}";
-    return encodeExtFrame(EXT_KIND_HOST_DISPLAY, body);
-}
-
-Bytes encodeMenuDismissFrame(const std::string& reason)
-{
-    return encodeExtFrame(EXT_KIND_MENU_DISMISS, "{\"reason\":\"" + reason + "\"}");
 }
 
 std::optional<CommitTextPayload> decodeCommitText(const Bytes& p)
@@ -318,89 +245,45 @@ std::optional<UpdateCompositionPayload> decodeUpdateComposition(const Bytes& p)
     return out;
 }
 
-std::optional<HostRenderFramePayload> decodeHostRenderFrame(const Bytes& p)
-{
-    // 只认三版布局：24（无 scale）、28（+ scale）、≥ 36（+ 内容偏移，往后再加的字段照旧按前缀读）。
-    if (p.size() != 24 && p.size() != 28 && p.size() < 36) {
-        return std::nullopt;
-    }
-    HostRenderFramePayload out;
-    out.seq = getU32(p.data());
-    out.x = getI32(p.data() + 4);
-    out.y = getI32(p.data() + 8);
-    out.width = getU32(p.data() + 12);
-    out.height = getU32(p.data() + 16);
-    out.flags = getU32(p.data() + 20);
-    out.scale = p.size() >= 28 ? getU32(p.data() + 24) : 1;
-    if (out.scale == 0) {
-        out.scale = 1;
-    }
-    if (p.size() >= 36) {
-        out.contentX = getI32(p.data() + 28);
-        out.contentY = getI32(p.data() + 32);
-    }
-    return out;
-}
-
-std::optional<OverlayFramePayload> decodeOverlayFrame(const Bytes& p)
-{
-    if (p.size() < 68) {
-        return std::nullopt;
-    }
-    const uint8_t* d = p.data();
-    OverlayFramePayload o;
-    o.kind = getU32(d);
-    o.seq = getU32(d + 4);
-    o.width = getU32(d + 8);
-    o.height = getU32(d + 12);
-    o.flags = getU32(d + 16);
-    o.place = getU32(d + 20);
-    o.x = getI32(d + 24);
-    o.y = getI32(d + 28);
-    o.altX = getI32(d + 32);
-    o.altY = getI32(d + 36);
-    o.anchor = getU32(d + 40);
-    o.margin = getI32(d + 44);
-    o.contentX = getI32(d + 48);
-    o.contentY = getI32(d + 52);
-    o.contentW = getU32(d + 56);
-    o.contentH = getU32(d + 60);
-    o.durationMs = getI32(d + 64);
-    return o;
-}
-
-std::optional<std::vector<CandidateHitRect>> decodeCandidateRects(const Bytes& p)
-{
-    Reader r(p);
-    uint32_t n = r.u32();
-    if (!r.ok || !r.has(size_t(n) * 20)) {
-        return std::nullopt;
-    }
-    std::vector<CandidateHitRect> out;
-    out.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        CandidateHitRect h;
-        h.index = static_cast<int32_t>(r.u32());
-        h.x = static_cast<int32_t>(r.u32());
-        h.y = static_cast<int32_t>(r.u32());
-        h.w = static_cast<int32_t>(r.u32());
-        h.h = static_cast<int32_t>(r.u32());
-        out.push_back(h);
-    }
-    return out;
-}
-
 std::optional<ExtEnvelope> decodeExt(const Bytes& p)
 {
     Reader r(p);
     ExtEnvelope out;
-    uint32_t kindLen = r.u32();
-    out.kind = r.str(kindLen);
+    out.kind = r.lenStr();
     uint32_t bodyLen = r.u32();
     if (!r.ok || !r.has(bodyLen)) {
         return std::nullopt;
     }
     out.body.assign(p.begin() + long(r.off), p.begin() + long(r.off + bodyLen));
+    return out;
+}
+
+std::optional<NativePanelPayload> decodeNativePanel(const Bytes& body)
+{
+    Reader r(body);
+    NativePanelPayload out;
+    out.flags = r.u32();
+    out.selected = r.u32();
+    out.page = r.u32();
+    out.totalPages = r.u32();
+    out.preedit = r.lenStr();
+    out.auxUp = r.lenStr();
+    out.auxDown = r.lenStr();
+    uint32_t count = r.u32();
+    if (!r.ok || count > kMaxNativeCandidates) {
+        return std::nullopt;
+    }
+    out.candidates.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        NativeCandidate c;
+        c.label = r.lenStr();
+        c.text = r.lenStr();
+        c.comment = r.lenStr();
+        if (!r.ok) {
+            return std::nullopt;
+        }
+        out.candidates.push_back(std::move(c));
+    }
     return out;
 }
 

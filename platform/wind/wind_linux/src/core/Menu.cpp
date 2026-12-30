@@ -1,50 +1,19 @@
 #include "Menu.h"
 
-#include "ExtProtocol.h"
-
-#include <cstdlib>
-
 namespace windlinux {
 
-int menuLevelOfKind(uint32_t kind)
+const std::vector<NativeMenuItem>& nativeMenuItems()
 {
-    if (kind >= OVERLAY_KIND_MENU && kind < OVERLAY_KIND_MENU + OVERLAY_MENU_LEVELS) {
-        return int(kind - OVERLAY_KIND_MENU);
-    }
-    return -1;
-}
-
-int32_t contextMenuTarget(int32_t hit)
-{
-    return hit >= 0 ? hit : -1;
-}
-
-namespace {
-
-/// 毫秒数的环境变量：正整数（至多一天）才认，否则取默认。
-uint32_t msFromEnv(const char* env, uint32_t fallback)
-{
-    if (!env || !*env) {
-        return fallback;
-    }
-    char* end = nullptr;
-    long v = std::strtol(env, &end, 10);
-    if (*end != '\0' || v <= 0 || v > 24L * 3600 * 1000) {
-        return fallback;
-    }
-    return uint32_t(v);
-}
-
-} // namespace
-
-uint32_t menuIdleTimeoutMs(const char* env)
-{
-    return msFromEnv(env, kDefaultMenuIdleTimeoutMs);
-}
-
-uint32_t menuMaxGrabMs(const char* env)
-{
-    return msFromEnv(env, kDefaultMenuMaxGrabMs);
+    static const std::vector<NativeMenuItem> kItems = {
+        {MENU_ID_TOGGLE_MODE, "tigerime-toggle-mode", "中/英切换"},
+        {MENU_ID_SCHEME_TIGER, "tigerime-scheme-tiger", "方案：虎码整句"},
+        {MENU_ID_SCHEME_MOHU_ZRM, "tigerime-scheme-mohu-zrm", "方案：自然码双拼"},
+        {MENU_ID_TOGGLE_TRADITIONAL, "tigerime-toggle-s2t", "简/繁切换"},
+        {MENU_ID_TOGGLE_VERTICAL, "tigerime-toggle-vertical", "横/竖排候选"},
+        {MENU_ID_RELOAD_ENGINE, "tigerime-reload", "重新加载词库与模型"},
+        {MENU_ID_RESTART, "tigerime-restart", "重启服务"},
+    };
+    return kItems;
 }
 
 } // namespace windlinux

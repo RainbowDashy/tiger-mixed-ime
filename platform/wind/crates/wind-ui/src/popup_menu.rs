@@ -1382,25 +1382,12 @@ pub fn try_set_clipboard_text(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 写剪贴板（Linux 外部宿主形态：wl-clipboard / xclip，见 `linux_host`）。
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub fn set_clipboard_text(text: &str) {
-    if let Err(e) = try_set_clipboard_text(text) {
-        tracing::warn!("写剪贴板失败: {}", e);
-    }
-}
-
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub fn try_set_clipboard_text(text: &str) -> anyhow::Result<()> {
-    crate::linux_host::set_text(text)
-}
-
-/// 写剪贴板（其它非 Windows mock：暂不接入平台剪贴板，空操作）。
-#[cfg(not(any(windows, ext_presenter)))]
+/// 写剪贴板（其它非 Windows/macOS mock：空操作）。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_clipboard_text(_text: &str) {}
 
-/// 写剪贴板（其它非 Windows mock）：明确报不支持。
-#[cfg(not(any(windows, ext_presenter)))]
+/// 写剪贴板（其它非 Windows/macOS mock）：明确报不支持。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn try_set_clipboard_text(_text: &str) -> anyhow::Result<()> {
     anyhow::bail!("写剪贴板：当前平台暂未支持")
 }

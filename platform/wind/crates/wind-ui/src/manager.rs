@@ -585,7 +585,7 @@ pub(crate) fn open_path(path: &str) {
 }
 
 /// 启动外部程序、不等它结束，另起一个线程 `wait` 回收避免僵尸进程。
-#[cfg(ext_presenter)]
+#[cfg(target_os = "macos")]
 pub(crate) fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<u32> {
     let mut child = cmd.spawn()?;
     let pid = child.id();
@@ -601,16 +601,7 @@ pub(crate) fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<u
     Ok(pid)
 }
 
-/// Linux 外部宿主形态：交给 xdg-open。
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub(crate) fn open_path(path: &str) {
-    match crate::linux_host::open(path) {
-        Ok(()) => debug!("open_path: {path}"),
-        Err(e) => tracing::warn!("open_path 失败 {path}: {e}"),
-    }
-}
-
-#[cfg(not(any(windows, ext_presenter)))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn open_path(_path: &str) {}
 
 #[cfg(test)]
@@ -633,35 +624,5 @@ mod wakeup_registration_tests {
                 "{source} 没有登记进 next_deadline，UI 线程会睡过它"
             );
         }
-    }
-}
-
-#[cfg(all(test, target_os = "linux", ext_presenter))]
-mod reap_tests {
-    use super::spawn_reaped;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    fn still_my_child(pid: u32) -> Option<char> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let mut f = stat.rsplit_once(')')?.1.split_whitespace();
-        let state = f.next()?.chars().next()?;
-        let ppid: u32 = f.next()?.parse().ok()?;
-        (ppid == std::process::id()).then_some(state)
-    }
-
-    #[test]
-    fn exited_child_is_reaped_not_left_as_zombie() {
-        let pid = spawn_reaped(&mut Command::new("true")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut last = still_my_child(pid);
-        while last.is_some() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            last = still_my_child(pid);
-        }
-        assert_eq!(
-            last, None,
-            "子进程 {pid} 退出 5 秒后仍挂在本进程名下（状态 {last:?}）"
-        );
     }
 }

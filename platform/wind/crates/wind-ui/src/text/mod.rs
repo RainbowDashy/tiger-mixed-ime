@@ -6,6 +6,3 @@ pub mod font_resolve;
 
 #[cfg(target_os = "macos")]
 pub mod coretext;
-
-#[cfg(all(target_os = "linux", feature = "linux-host"))]
-pub mod linux;

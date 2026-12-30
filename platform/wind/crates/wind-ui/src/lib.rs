@@ -29,17 +29,14 @@ mod host_menu;
 /// 渲染逻辑本身平台无关（几何绘制 + 蒙版合成），故不整模块 cfg——非 Windows 上
 /// 文本后端是 mock，字形部分为空，但核心布局与合成逻辑仍可被 CI 的 Linux test job 覆盖。
 pub mod langbar_icon;
-/// Linux 外部宿主形态的系统能力（剪贴板 / 打开路径），全走外部命令。
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub mod linux_host;
 pub mod manager;
-/// 外部宿主 forwarder（macOS `.app` / Linux Fcitx5 addon）：把 UiCommand 光栅化进 POSIX SHM + push 推帧给宿主。
+/// macOS 外部宿主 forwarder：把 UiCommand 光栅化进 POSIX SHM + push 推帧给 `.app`。
 #[cfg(ext_presenter)]
 pub mod manager_macos;
-/// 外部宿主（macOS `.app` / Linux addon）的自绘菜单（复用 `popup_menu`，像素 → `CMD_OVERLAY_FRAME`，指针事件由宿主报来）。
+/// macOS 外部宿主的自绘菜单（复用 `popup_menu`，像素 → `CMD_OVERLAY_FRAME`，指针事件由宿主报来）。
 #[cfg(ext_presenter)]
 mod menu_host;
-/// 外部宿主的光栅浮层（Toast → `CMD_OVERLAY_FRAME`）。
+/// macOS 外部宿主的光栅浮层（Toast → `CMD_OVERLAY_FRAME`）。
 #[cfg(ext_presenter)]
 mod overlay_host;
 pub mod popup_menu;

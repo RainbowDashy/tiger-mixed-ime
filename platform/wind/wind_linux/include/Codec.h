@@ -1,9 +1,7 @@
 // 帧编解码（纯 C++17，不依赖 Fcitx5）。
 //
 // 线上格式：8 字节头（u16 version | u16 cmd | u32 length，全部小端）+ payload。
-// 帧布局真源是 Rust `wind-ipc/src/codec.rs`；Swift 对位实现是
-// wind_macos/Sources/WindInputKit/IPC/BinaryCodec.swift——本文件的每个编解码函数都在
-// 注释里写明它对位的是哪一个，改布局时三处一起看。
+// 帧布局真源是 Rust `wind-ipc/src/codec.rs`。
 #pragma once
 
 #include <cstdint>
@@ -14,19 +12,6 @@
 namespace windlinux {
 
 using Bytes = std::vector<uint8_t>;
-
-/// 屏幕 / 位图上的矩形（左上 + 宽高）。
-struct Rect {
-    int32_t x = 0;
-    int32_t y = 0;
-    int32_t w = 0;
-    int32_t h = 0;
-};
-inline bool operator==(const Rect& a, const Rect& b)
-{
-    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
-}
-inline bool operator!=(const Rect& a, const Rect& b) { return !(a == b); }
 
 struct Frame {
     uint16_t cmd = 0;
@@ -66,31 +51,25 @@ struct KeyEvent {
     uint16_t seqChar = 0;   // 保留线字段（20 字节 KeyPayload 布局），恒 0
 };
 
-/// CMD_KEY_EVENT：20 字节 payload（KeyPayload）。对位 Swift `encodeKeyEventFrame`。
+/// CMD_KEY_EVENT：20 字节 payload（KeyPayload）。
 Bytes encodeKeyEventFrame(const KeyEvent& e);
 
-/// CMD_FOCUS_GAINED：39 字节定长段 + `bundleIdLen u32 + bundleId` + `windowClassLen u32 +
-/// windowClass`。对位 Swift `encodeFocusGainedFrame`（它只发到 bundleId 段为止）。
-///
-/// 必须发满 39 字节（Rust `FocusGainedPayload::from_bytes` 的下限）：发短了解码恒失败。
-/// caret 段全 0：服务端 `apply_focus_caret` 见 height==0 即返回，坐标另经 CMD_CARET_UPDATE。
+/// CMD_FOCUS_GAINED：39 字节定长段 + `bundleIdLen u32 + bundleId` + `windowClassLen u32 + windowClass`。
 Bytes encodeFocusGainedFrame(uint64_t clientToken, uint64_t inputScopeMask,
                              const std::string& hostName, const std::string& windowClass);
 
 /// CMD_FOCUS_LOST：clientToken u64 + reason u8（9 字节）。同步发送、服务端回 ack。
 Bytes encodeFocusLostFrame(uint64_t clientToken, uint8_t reason);
 
-/// CMD_IME_ACTIVATED / CMD_IME_DEACTIVATED：clientToken u64。服务端对这两条从不回响应
-/// （server.rs 的对应臂恒返回 None），故一律带 AsyncFlag 发、不读响应。
+/// CMD_IME_ACTIVATED / CMD_IME_DEACTIVATED：clientToken u64（带 AsyncFlag）。
 Bytes encodeClientTokenFrame(uint16_t cmd, uint64_t clientToken);
 
-/// CMD_CARET_UPDATE：x/y/height（12 字节版，同 macOS）。坐标：屏幕左上为原点、y 向下，
-/// 物理像素（X11 根窗口坐标）。同步发送，服务端回 ack。
+/// CMD_CARET_UPDATE：x/y/height（12 字节版）。
 Bytes encodeCaretUpdateFrame(int32_t x, int32_t y, int32_t height);
 
 /// CMD_CANDIDATE_SELECT：页内下标 i32（<0 为翻页按钮：-1 上页 / -2 下页）。
 Bytes encodeCandidateSelectFrame(int32_t index);
-/// CMD_CANDIDATE_HOVER：页内下标 i32；传入负值（无悬停）发 INT32_MIN，见实现处说明。
+/// CMD_CANDIDATE_HOVER：页内下标 i32；负值折成 INT32_MIN。
 Bytes encodeCandidateHoverFrame(int32_t index);
 /// CMD_CANDIDATE_SCROLL：delta i32，WHEEL_DELTA(120) 倍数，正 = 上滚。
 Bytes encodeCandidateScrollFrame(int32_t delta);
@@ -98,26 +77,6 @@ Bytes encodeCandidateScrollFrame(int32_t delta);
 Bytes encodeMenuActionFrame(int32_t id);
 /// CMD_EXT（上行扩展信封）：kindLen u32 + kind + bodyLen u32 + body。
 Bytes encodeExtFrame(const std::string& kind, const std::string& body);
-/// CMD_MENU_POINTER：event u32 + button u32 + x i32 + y i32（16 字节，根窗口坐标）。
-/// 对位 Rust `server.rs` 的 CMD_MENU_POINTER 臂（Linux 专属，无 Swift 对位）。
-Bytes encodeMenuPointerFrame(uint32_t event, uint32_t button, int32_t x, int32_t y);
-/// 上行扩展信封 `menu.open`：body = `{"target":T,"x":X,"y":Y,"work":[左,上,右,下]}`。
-/// target ≥ 0 为该候选（页内下标）的右键菜单，-1 为功能主菜单；(x, y) 为菜单左上锚点。
-Bytes encodeMenuOpenFrame(int32_t target, int32_t x, int32_t y, int32_t left, int32_t top,
-                          int32_t right, int32_t bottom);
-/// 上行扩展信封 `menu.dismiss`：body = `{"reason":"…"}`（reason 只含 [a-z_]，不转义）。
-Bytes encodeMenuDismissFrame(const std::string& reason);
-/// `host.display`：当前焦点宿主的显示环境（见 ExtProtocol.h）。scale 非正 = 不带该字段。
-Bytes encodeHostDisplayFrame(bool caretFree, bool caretTrusted, bool inlinePreedit, double scale);
-/// 焦点（或候选窗）所在的输出：名字（X11 取 RandR 输出名，Wayland 取 wl_output 的 name 事件）
-/// 与它的工作区（屏幕坐标）。拿不到的留空——名字空串、工作区 nullopt——上报时就不带该字段。
-struct HostOutput {
-    std::string name;
-    std::optional<Rect> work;
-};
-/// 同上，另带 `"output":"…"` 与 `"work":[左,上,右,下]`（与 menu.open 的 work 同格式）。
-Bytes encodeHostDisplayFrame(bool caretFree, bool caretTrusted, bool inlinePreedit, double scale,
-                             const HostOutput& output);
 
 // ── 下行解码（只解 payload，不含头）────────────────────────────────────
 
@@ -136,77 +95,43 @@ struct UpdateCompositionPayload {
 /// CMD_UPDATE_COMPOSITION：caretPos u32 + text（剩余字节）。
 std::optional<UpdateCompositionPayload> decodeUpdateComposition(const Bytes& p);
 
-struct HostRenderFramePayload {
-    uint32_t seq = 0;
-    int32_t x = 0; // 逻辑点（top-left），Linux 上 scale 恒 1 ⇒ 即物理像素
-    int32_t y = 0;
-    uint32_t width = 0; // 设备像素
-    uint32_t height = 0;
-    uint32_t flags = 0;
-    uint32_t scale = 1;
-    /// 窗口左上 → 内容左上偏移，单位同 x/y。36 字节版的扩展字段，旧服务的短帧按 0。
-    int32_t contentX = 0;
-    int32_t contentY = 0;
-    bool visible() const { return (flags & 0x1) != 0; }
-};
-/// CMD_HOST_RENDER_FRAME（push）：seq,x,y,w,h,flags 各 u32/i32（24 字节）[+ scale u32]
-/// [+ contentX contentY i32]。长度只认 24、28 与 ≥ 36，其余（截断 / 错位）拒收。
-std::optional<HostRenderFramePayload> decodeHostRenderFrame(const Bytes& p);
-
-/// CMD_OVERLAY_FRAME（push）：一层浮层（Toast / 菜单）有新帧或该隐藏。
-/// 像素在该层自己的 SHM 段（`overlayShmName(kind)`）。68 字节基础布局（服务端末尾另发一个
-/// f32 scale 成 72 字节，addon 不读，按 ≥68 字节接收），逐字段对位 Rust
-/// `codec.rs::encode_overlay_frame`：kind seq w h flags place（u32）、x y altX altY（i32）、
-/// anchor（u32）、margin contentX contentY（i32）、contentW contentH（u32）、durationMs（i32）。
-/// 坐标一律是内容盒左上（不含软阴影扩边）。
-struct OverlayFramePayload {
-    uint32_t kind = 0;
-    uint32_t seq = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t flags = 0;
-    uint32_t place = 0;
-    int32_t x = 0;
-    int32_t y = 0;
-    int32_t altX = 0;
-    int32_t altY = 0;
-    uint32_t anchor = 0;
-    int32_t margin = 0;
-    int32_t contentX = 0;
-    int32_t contentY = 0;
-    uint32_t contentW = 0;
-    uint32_t contentH = 0;
-    int32_t durationMs = 0; // >0 由本端计时自动隐藏；0 = 常驻到下一帧
-    bool visible() const { return (flags & 0x1) != 0; }
-};
-std::optional<OverlayFramePayload> decodeOverlayFrame(const Bytes& p);
-
-struct CandidateHitRect {
-    int32_t index = 0;
-    int32_t x = 0;
-    int32_t y = 0;
-    int32_t w = 0;
-    int32_t h = 0;
-    bool contains(int32_t px, int32_t py) const
-    {
-        return px >= x && px < x + w && py >= y && py < y + h;
-    }
-};
-/// CMD_CANDIDATE_RECTS（push）：count u32 + count × (index,x,y,w,h 各 i32)。
-std::optional<std::vector<CandidateHitRect>> decodeCandidateRects(const Bytes& p);
-
 struct ExtEnvelope {
     std::string kind;
     Bytes body;
 };
-/// CMD_EXT（下行扩展信封）。解不出返回空——调用方按「未知消息」安静忽略（版本兼容的根本）。
+/// CMD_EXT（下行扩展信封）。解不出返回空——调用方按「未知消息」安静忽略。
 std::optional<ExtEnvelope> decodeExt(const Bytes& p);
+
+/// Linux Fcitx5 原生面板中的单条候选。
+struct NativeCandidate {
+    std::string label;
+    std::string text;
+    std::string comment;
+};
+
+/// `CMD_EXT(kind="native.panel")` 的结构化文本面板快照。
+struct NativePanelPayload {
+    uint32_t flags = 0;
+    uint32_t selected = 0;
+    uint32_t page = 1;
+    uint32_t totalPages = 1;
+    std::string preedit;
+    std::string auxUp;
+    std::string auxDown;
+    std::vector<NativeCandidate> candidates;
+
+    bool visible() const { return (flags & 0x0001u) != 0; }
+    bool hasPrev() const { return (flags & 0x0002u) != 0; }
+    bool hasNext() const { return (flags & 0x0004u) != 0; }
+    bool vertical() const { return (flags & 0x0008u) != 0; }
+    bool inAmend() const { return (flags & 0x0010u) != 0; }
+};
+/// 解码 `EXT_KIND_NATIVE_PANEL` body（对齐 Rust `wind_ipc::codec::encode_native_panel`）。
+std::optional<NativePanelPayload> decodeNativePanel(const Bytes& body);
 
 // ── 工具 ────────────────────────────────────────────────────────────
 
-/// FNV-1a 32 位散列，结果恒非 0（空串返回 0）。宿主标识用它代替 pid：
-/// 服务端以 pid==0 表示「未知宿主」并跳过按应用逻辑；散列满足「同宿主恒等、异宿主相异」，
-/// 且宿主重启后不变。对位 Swift `InputController.stableHash`。
+/// FNV-1a 32 位散列，结果恒非 0（空串返回 0）。
 uint32_t stableHash(const std::string& s);
 
 } // namespace windlinux

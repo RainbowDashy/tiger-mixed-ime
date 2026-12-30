@@ -696,6 +696,75 @@ pub fn encode_overlay_frame(m: &OverlayFrameMeta) -> Vec<u8> {
     frame(CMD_OVERLAY_FRAME, p)
 }
 
+/// 编码扩展信封消息 (CMD_EXT 0x0E01)：`kindLen u32 + kind + bodyLen u32 + body`。
+pub fn encode_ext(kind: &str, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + kind.len() + body.len());
+    push_string(&mut payload, kind);
+    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    payload.extend_from_slice(body);
+    frame(CMD_EXT, payload)
+}
+
+/// Linux Fcitx5 原生候选面板的单条候选。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativePanelCandidate {
+    pub label: String,
+    pub text: String,
+    pub comment: String,
+}
+
+/// Linux Fcitx5 原生候选面板快照（经 `CMD_EXT("native.panel")` 下发）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativePanelData {
+    pub visible: bool,
+    pub has_prev: bool,
+    pub has_next: bool,
+    pub vertical: bool,
+    pub in_amend: bool,
+    pub selected: u32,
+    pub page: u32,
+    pub total_pages: u32,
+    pub preedit: String,
+    pub aux_up: String,
+    pub aux_down: String,
+    pub candidates: Vec<NativePanelCandidate>,
+}
+
+/// 编码 Linux Fcitx5 原生候选面板快照（与 `wind_linux::decodeNativePanel` 字节对齐）。
+pub fn encode_native_panel(data: &NativePanelData) -> Vec<u8> {
+    use crate::protocol::native_panel::*;
+    let mut flags = 0u32;
+    if data.visible {
+        flags |= NATIVE_PANEL_VISIBLE;
+    }
+    if data.has_prev {
+        flags |= NATIVE_PANEL_HAS_PREV;
+    }
+    if data.has_next {
+        flags |= NATIVE_PANEL_HAS_NEXT;
+    }
+    if data.vertical {
+        flags |= NATIVE_PANEL_VERTICAL;
+    }
+    if data.in_amend {
+        flags |= NATIVE_PANEL_IN_AMEND;
+    }
+    let mut body = Vec::with_capacity(64 + data.candidates.len() * 32);
+    for v in [flags, data.selected, data.page, data.total_pages] {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    push_string(&mut body, &data.preedit);
+    push_string(&mut body, &data.aux_up);
+    push_string(&mut body, &data.aux_down);
+    body.extend_from_slice(&(data.candidates.len() as u32).to_le_bytes());
+    for c in &data.candidates {
+        push_string(&mut body, &c.label);
+        push_string(&mut body, &c.text);
+        push_string(&mut body, &c.comment);
+    }
+    encode_ext(ext_kind::NATIVE_PANEL, &body)
+}
+
 /// 编码配置同步消息 (CMD_SYNC_CONFIG 0x0303)
 pub fn encode_sync_config(key: &str, value: &[u8]) -> Vec<u8> {
     let key_bytes = key.as_bytes();

@@ -169,6 +169,14 @@ int main()
     CHECK_EQ(rustStr("POS_CANDIDATE"), std::string(windlinux::EXT_KIND_POS_CANDIDATE));
     CHECK_EQ(rustStr("POS_CANDIDATE_QUERY"),
              std::string(windlinux::EXT_KIND_POS_CANDIDATE_QUERY));
+    CHECK_EQ(rustStr("NATIVE_PANEL"), std::string(windlinux::EXT_KIND_NATIVE_PANEL));
+
+    CASE("native.panel flags 与 protocol.rs `native_panel` 一致");
+    SYNC("NATIVE_PANEL_VISIBLE", windlinux::NATIVE_PANEL_VISIBLE);
+    SYNC("NATIVE_PANEL_HAS_PREV", windlinux::NATIVE_PANEL_HAS_PREV);
+    SYNC("NATIVE_PANEL_HAS_NEXT", windlinux::NATIVE_PANEL_HAS_NEXT);
+    SYNC("NATIVE_PANEL_VERTICAL", windlinux::NATIVE_PANEL_VERTICAL);
+    SYNC("NATIVE_PANEL_IN_AMEND", windlinux::NATIVE_PANEL_IN_AMEND);
 
     CASE("menu.open 的非候选 target（有符号）与 protocol.rs `menu_target` 一致");
     SYNC("MENU_TARGET_MAIN", windlinux::MENU_TARGET_MAIN);

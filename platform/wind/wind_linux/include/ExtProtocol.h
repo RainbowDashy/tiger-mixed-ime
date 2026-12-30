@@ -109,6 +109,15 @@ inline constexpr const char* EXT_KIND_SKIN_DECOR_CLICK = "skin.decor_click";
 inline constexpr const char* EXT_KIND_POS_STATUS_TIP_QUERY = "pos.status_tip.query";
 /// 下行：服务端问候选窗此刻在哪（切「固定位置」时以当前位置落盘）。候选窗不在屏上不答。
 inline constexpr const char* EXT_KIND_POS_CANDIDATE_QUERY = "pos.candidate.query";
+/// 下行（Linux Fcitx5 原生前端）：结构化文本候选与 Smart Amend 面板状态快照。
+inline constexpr const char* EXT_KIND_NATIVE_PANEL = "native.panel";
+
+// ── `native.panel` 的 flags 位（protocol.rs `pub mod native_panel`）──
+constexpr uint32_t NATIVE_PANEL_VISIBLE = 0x0001;
+constexpr uint32_t NATIVE_PANEL_HAS_PREV = 0x0002;
+constexpr uint32_t NATIVE_PANEL_HAS_NEXT = 0x0004;
+constexpr uint32_t NATIVE_PANEL_VERTICAL = 0x0008;
+constexpr uint32_t NATIVE_PANEL_IN_AMEND = 0x0010;
 
 // ── `menu.open` 的 target 里「不是候选」的几档（protocol.rs `menu_target`）──
 constexpr int32_t MENU_TARGET_MAIN = -1;

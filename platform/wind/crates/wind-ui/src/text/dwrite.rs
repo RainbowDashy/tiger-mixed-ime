@@ -1306,12 +1306,7 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use crate::text::coretext::TextRenderer;
 
-// Linux 外部宿主形态（linux-host）：真字形渲染走 text/linux/。
-#[cfg(all(target_os = "linux", feature = "linux-host"))]
-pub use crate::text::linux::TextRenderer;
-
-// 其余平台（含不开 linux-host 的 Linux）：保留 mock 桩（仅供编译/测试，无真实字形）。
-// `mock_text` 由 build.rs 给出，恰为上面三条 cfg 的补集。
+// 其余平台（Linux 等）：保留 mock 桩（仅供编译/测试，无真实字形）。
 #[cfg(mock_text)]
 pub use imp::TextRenderer;
 
