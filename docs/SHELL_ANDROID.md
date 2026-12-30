@@ -15,7 +15,7 @@
 手机触屏键盘与桌面实体键盘存在四项核心差异，外壳层必须在严格复用 `tiger-core` 既有 `AmendState` 状态机（零核心分叉）的前提下做移动端原生适配：
 
 1. **无实体 `Tab` / `←` / `→` / `Esc` 键**：触屏用户不能靠物理 `Tab` 启动隔空补码，也不能靠物理 `→` 走出 1 码胶囊。Android 外壳在预编辑行（`BarView` / `PreeditStripView`）提供轻量**「补码」芯片按钮**、**直接点击任意预编辑字位进入 `LockedFocus`**，以及补码态句尾**胶囊 `[+s_]` 与「✓/→」「×」内联按钮**，并保持条区总高恒定（零窗口跳动）。
-2. **直觉优先的触屏点击定位**：手机上直接用拇指轻点预编辑栏某个字位（特别是带稳态低置信虚线下划线的字位）比多次按 `←` 移动光标快得多。点击预编辑段直接映射到 `WindCore::focus_amend_span(span_index)`，通过纯内存步进将 `Session` 精准切入该 span 的 `LockedFocus`，候选栏立刻给出该字位的混淆备选与同码字。
+2. **直觉优先的触屏点击定位**：手机上直接用拇指轻点预编辑栏某个字位（特别是带稳态低置信虚线下划线的字位）比多次按 `←` 移动光标快得多。点击预编辑段直接映射到 `WindCore::focus_amend_span(span_index)` → `tiger-core` 的 O(1) `KeyAction::FocusAmendSpan { span_index }`，将 `Session` 直接切入该 span 的 `LockedFocus`，候选栏立刻给出该字位的混淆备选与同码字。
 3. **主线程 Looper 投递与手指点按竞态**：`AsyncEngineHost` 的 Stage-2 神经精排回调触发于 Rust 后台工作线程，须经 `Handler(Looper.getMainLooper()).post` 切回主线程渲染。若在后台完成精排到主线程真正渲染之间的窗口内用户续打新键或手指已按下某候选，直接 ack 或下标直选会导致续打吞键（`CapsuleAux2Hold` 误拒）或列表跳变误选。因此必须采用 **`poll_refined_unacked` + 渲染前 `ack_refined` + 按文本稳定选词** 三层防竞态协议。
 4. **外接蓝牙 / USB 物理键盘统一**：接入外接键盘（含平板磁吸键盘与「仅露条区」模式）时，`KEYCODE_TAB` / `KEYCODE_DPAD_LEFT` / `KEYCODE_DPAD_RIGHT` / `KEYCODE_ESCAPE` 在有预编辑时走同一套 `tiger-core` 补码状态机；**空预编辑态严格透传交还 Android 宿主应用**，不破坏系统焦点切换与光标移动。
 
@@ -112,14 +112,9 @@
   - `unhide_candidate(&self, schema_id: String, code: Option<String>, surface: String) -> Result<bool, ConfigError>`
   - `list_candidate_overrides(&self, schema_id: Option<String>) -> Vec<CandidateOverrideInfo>`
 
-### 3.2 `focus_amend_span(span_index)` 零核心侵入映射规程
+### 3.2 `focus_amend_span(span_index)` O(1) 直接锁格
 
-在不改动 `crates/tiger-core` 的前提下，`TigerMobileEngine::focus_amend_span` 在单次 `MobileState` 锁内以纯内存 O(1) 步进将 `Session` 精准定位至目标 `span_index`，并在完成后一次性推送单帧 `CandidateUpdate`（无中间闪烁）：
-
-1. **`Normal`**：发 1 次 `Left`（触发 Path A Join 获取最新 Stage-2 切分并锁至最右 `span N-1`），若进入 `LockedFocus` 则发 `(N - 1 - target)` 次 `Left` 直达 `target`。
-2. **`SlotEmpty(cur)`**：若 `target < cur` 发 `(cur - target)` 次 `Left`；若 `target > cur`（校验 `< span_count`）发 `(target - cur)` 次 `Right`；若 `target == cur` 通过 `Left+Right`（或 `Right+Left`，单字句用 `Tab`）原地升级为 `LockedFocus(target)`。
-3. **`LockedFocus(cur, locked_aux)`**：若 `locked_aux` 非空先发 1 次 `Backspace` 清空局部辅码（防 `Right` 误钉死），再按 `target < cur` / `target > cur` 步进至 `target`（严格校验 `target < span_count`，绝不越界退出锁格）。
-4. **`CapsuleAux1` / `CapsuleAux2Hold`**：先发 `Escape` 放弃未钉死胶囊回到 `Normal`（保留更早 `pinned_patches`），再按规则 1 定位至 `target`。
+`TigerMobileEngine::focus_amend_span` 在确认中文非密码组合态后直接派发 `tiger_types::KeyAction::FocusAmendSpan { span_index }`：无论当前处于 `Normal`、`SlotEmpty`、`LockedFocus`、`CapsuleAux1` 还是 `CapsuleAux2Hold`，`tiger-core` `Session` 均一步丢弃未钉死辅码并将焦点精准锁定到 `span_index.min(span_count - 1)`，一次性返回单帧 `CandidateUpdate`（零中间步进与闪烁）。同时 `PreeditSegment.surface` 与 `AmendUiState.can_amend` 均由 `tiger-core` 直接输出，外壳层零影射缓存。
 
 ### 3.3 异步精排防竞态协议（`poll_refined_unacked` + `ack_refined` + 文本稳定选词）
 
@@ -151,7 +146,7 @@ sequenceDiagram
         Main->>Bridge: ack_refined(R)
         Bridge->>Core: host.ack_refined(sid, R)
         Core-->>Bridge: true (promoted hold / advanced last_polled_gen)
-        Bridge->>Bridge: promote staged_refined -> last_snapshot + collect remaining pages
+        Bridge->>Bridge: promote staged_refined -> last_snapshot + host.all_candidates(sid)
         Bridge-->>Main: true
         Main->>Bridge: candidates(0, 24) [reads coherent refined items + diff_ranges + rev]
         Main->>Main: Render refined candidates & preedit
@@ -160,17 +155,17 @@ sequenceDiagram
 
 **三层防竞态不变式**：
 
-1. **后台绝不提前 ack 且绝不调用 `PageNext`**：`on_neural_refined` 严格调用 `AsyncEngineHost::poll_refined_unacked(sid, rev)`，仅将快照暂存至 `MobileState.staged_refined`，不覆写 `last_snapshot` / `all_candidates`，也不在后台线程执行多页拉取（避免提前抬高 `key_gen`/`last_polled_gen` 破坏未确认语义）。
+1. **后台绝不提前 ack 且零翻页拉取**：`on_neural_refined` 严格调用 `AsyncEngineHost::poll_refined_unacked(sid, rev)`，仅将快照暂存至 `MobileState.staged_refined`，不覆写 `last_snapshot` / `all_candidates`。确认后通过 `AsyncEngineHost::all_candidates(sid)` O(1) 读取全量未分页候选（无需 `PageNext`/`PagePrev` 循环）。
 2. **主线程确认即原子生效**：`RustSession.applyCandidateOnMain` 在主线程先验 `seq >= lastCandidateSeq`，对 `refinedNeedsAck == true` 同步调用 `core.ackRefined(revision)`；仅当返回 `true`（证明 `key_gen` 未被并发按键推进）时才将事件下发给 `WindInputImeService` 拉取并绘制新候选。若返回 `false`，直接丢弃过期精排帧。
 3. **手指点按防跳变（Text-Stable Tap Selection）**：
    - `CandidateBarView` 在 `ACTION_DOWN` 时锁定按下的 `(pressedIndex, pressedText)`；若按下到抬手之间到达新候选帧且非清空态，视图将视觉重排暂存于 `pendingFrame` 至 `ACTION_UP`/`ACTION_CANCEL` 才刷新，按钮绝不在指尖下漂移；
-   - 抬手时携带 `(index, expectedText, expectedRevision)` 调用 `WindCore::select_candidate_matching`：Rust 侧优先确认 `all_candidates[index].text == expectedText`，若因后台精排已移位则按精确文本重定位到新下标执行选择；若文本已完全消失且 `expectedRevision != last_revision` 则安全拒绝本次误点并重推最新候选，绝不误选错误整句。
+   - 抬手时携带 `(index, expectedText, expectedRevision)` 调用 `WindCore::select_candidate_matching`，直接委托 `AsyncEngineHost::select_candidate_matching(sid, expected_text, Some(index))`：核心层先 Join 同代在途 Stage-2 工作线程，在权威全量候选列表中优先校验 `slot_hint` 否则按精确文本重定位；若文本已完全消失则安全拒绝本次误点并推送最新候选，绝不误选错误整句；空 `expected_text`（旧版 `select_candidate`）保持 Stage-2 首选一致。
 
 ---
 
 ## 4. Wave 3 `Pin/Hide` 候选长按硬控菜单（已落地）
 
-Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）已通过 `wind-android` UniFFI 与既有候选长按动态菜单通道完整接入，变更后立即经 `host.snapshot(session_id)` 重算并推送最新 `CandidateUpdate` 刷新 `CandidateBarView` 与 `ExpandedCandidatesWindow`：
+Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）通过共享的 `tiger_core::overrides_ui`（`CandidateOverrideTarget` / `OverrideMenuOp` / `plan_override_menu`）与 `AsyncEngineHost::execute_override_op` 接入 `wind-android` UniFFI 与候选长按动态菜单通道，变更后立即经 `host.snapshot(session_id)` 重算并推送最新 `CandidateUpdate` 刷新 `CandidateBarView` 与 `ExpandedCandidatesWindow`：
 
 - **动态长按菜单通道**：
   - `WindCore::candidate_menu(index: u32) -> Vec<CandidateMenuItemInfo>`（`label`, `action`, `enabled`）
@@ -182,11 +177,11 @@ Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓
 
 | `action` 字符串 | 显示文案 | 适用候选范围 | 核心行为与刷新 |
 | :--- | :--- | :--- | :--- |
-| `"pin_candidate"`（兼容 `"move_top"` / `"pin_at:N"`） | `固顶此词`（已固顶非 `#1` 时显 `固顶首选`） | 正常 `DualTrack` 完整候选（`1..=24` 小写 ASCII `bare_code`） | 调用 `host.pin_candidate_at(scheme, bare_code, surface, 1)`（或 `pin_at:N` 指定 `1..=20` 位），简繁统一规范化入库后立即 `host.snapshot(sid)` 刷新候选条 |
-| `"unpin_candidate"` | `取消固顶` | 当前 `(scheme, bare_code, canon_surface)` 已有 `Pin` 覆盖 | 调用 `host.unpin_candidate(scheme, bare_code, surface)` 写墓碑并立即 `host.snapshot(sid)` 恢复默认排序 |
-| `"hide_candidate"` | `MohuZrm` 多字词：`屏蔽此词`；`Tiger` / 单字：`隐藏此词` | 非唯一候选（`total > 1`，唯一候选置灰禁用以防空列表） | `MohuZrm` 多字词走全局屏蔽 `hide_candidate(MohuZrm, None, surface)`（`*`），`Tiger` / 单字走单码隐藏 `hide_candidate(scheme, Some(bare_code), surface)`，同步清理旧习惯并立即 `host.snapshot(sid)` 刷新 |
-| `"hide_candidate_here"` | `此码隐藏` | `MohuZrm` 多字词且具合法 `bare_code`（`total > 1`） | 仅写入单码隐藏 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽 |
-| `"delete"`（兼容 `"forget"` / `"reset"`） | `忘记习惯` | 常规中文/混排候选 | 清理当前方案下该候选（简体规范与原字面）及正增益单字习惯并 `host.snapshot(sid)` 刷新，不写入永久隐藏 |
+| `"pin_candidate"`（兼容 `"move_top"` / `"pin_at:N"`） | `固顶此词`（已固顶非 `#1` 时显 `固顶首选`） | 正常 `DualTrack` 完整候选（`1..=24` 小写 ASCII `bare_code`） | `OverrideMenuOp::PinAt(slot)` → `host.pin_candidate_at(scheme, bare_code, surface, slot)`（`1..=20`），简繁统一规范化入库后立即 `host.snapshot(sid)` 刷新候选条 |
+| `"unpin_candidate"` | `取消固顶` | 当前 `(scheme, bare_code, canon_surface)` 已有 `Pin` 覆盖 | `OverrideMenuOp::Unpin` → `host.unpin_candidate(scheme, bare_code, surface)` 写墓碑并立即 `host.snapshot(sid)` 恢复默认排序 |
+| `"hide_candidate"` | `MohuZrm` 多字词：`屏蔽此词`；`Tiger` / 单字：`隐藏此词` | 非唯一候选（`total > 1`，唯一候选置灰禁用以防空列表） | `MohuZrm` 多字词走 `OverrideMenuOp::HideGlobal`（`*`），`Tiger` / 单字走 `OverrideMenuOp::HideAtCode`（单码隐藏）；**均仅写 `Hide` 覆盖，不清空无关编码的精确 `Pin` 或已学习习惯**，随后立即 `host.snapshot(sid)` 刷新 |
+| `"hide_candidate_here"` | `此码隐藏` | `MohuZrm` 多字词且具合法 `bare_code`（`total > 1`） | `OverrideMenuOp::HideAtCode` → 仅写入单码隐藏 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽 |
+| `"delete"`（兼容 `"forget"` / `"reset"`） | `忘记习惯` | 常规中文/混排候选 | `OverrideMenuOp::ForgetHabit` → 清理当前方案下该候选（简体规范与原字面）及正增益单字习惯并 `host.snapshot(sid)` 刷新，不写入永久隐藏 |
 | `"copy"` | `复制` | 全部候选（含补码态） | Kotlin 侧写入系统剪贴板 |
 
 - **补码态菜单约束**：当 `amend_ui.phase != AmendPhase::Normal` 时，长按候选栏仅展示编码提示与 `复制`，并在 `candidate_menu_run` 内显式拦截 `Pin/Hide` 防误操作。

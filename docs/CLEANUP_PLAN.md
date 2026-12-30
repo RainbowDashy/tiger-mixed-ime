@@ -92,3 +92,19 @@ Every wave (C1–C6) must preserve the following invariants:
 - **Tools & Pages**: `python3 -m py_compile tools/*.py` and `bash -n tools/build_pages_site.sh`.
 - **Platform shells (Waves C2–C4B & C6)**: Windows TSF CTest + Inno packaging, macOS `swift test` + `.app` bundle, Linux CTest + ASan/UBSan `test_swipe_trie`, Android `:app:testDebugUnitTest` + `:app:lintVitalRelease` + UniFFI binding diff check.
 - **Model/decoder changes (Wave C5)**: Benchmark `sentence-bench` under `NOLEARN` across 3-gram and `TGRLM06` + `TGRNN03` regimes (`standard` & `2code`) with zero regression.
+
+---
+
+## 6. Actual Wave C1–C6 Execution Results & Final LOC Tally
+
+All six cleanup waves completed on top of archive tag **`archive/pre-cleanup-817b426`** (`817b426`), exceeding the `-50%` code-LOC target (**`311,499 → 142,511` pure source LOC excluding generated `wind_android.kt` (`-54.2%`)**, **`313,487 → 144,020` including `.html` (`-54.1%`)**, **`326,533 → 153,445` across all tracked code files (`-53.0%`)**, `760 → 433` code files, and **`-200k+` total lines removed** across code, dead assets, and golden snapshots) while preserving every mandatory red line in §4:
+
+| Wave | Commits | Measured Diff (`git diff --shortstat`) | Key Delivered Outcomes |
+| :--- | :--- | :---: | :--- |
+| **Wave C1** | `59159d8`, `d7709c8` | `34 files`, `+213 / -17,451` (**`-17,238`**) | Added `CLEANUP_PLAN.md`, archived & deleted 11 offline Colab/training scripts + `colab/`, retired `crates/tiger-server/`, relocated Pages assets to `web/`, stripped CLI HTTP client. |
+| **Wave C3** | `4f200ae` | `167 files`, `+877 / -30,924` (**`-30,047`**) | Slimmed Android Kotlin/Compose settings & dead assets (`assets/data/emoji/*`, unused `settings_manifest.toml` keys, `t9.toml`, legacy multi-engine `Scheme*` UI) while keeping FUTO Swipe & UniFFI intact. |
+| **Wave C2** | `1d5c342` | `57 files`, `+4,599 / -21,232` (**`-16,633`**) | Deleted 13 dead Windows TSF policy headers/tests, zombie `_HotkeyWndProc` polling, and legacy batch IPC; kept `SessionKeyPolicy`, UWP In-Band, x64+x86 COM, and Inno Setup contracts intact. |
+| **Wave C4A** | `497c078` | `301 files`, `+3,022 / -86,712` (**`-83,690`**) | Purged dead desktop widgets/skins/animations/goldens, replaced TOML `wind-theme` with 5 static themes, trimmed `wind-keys`, and stripped macOS/Linux dead channels & broken `nix/`. |
+| **Wave C4B** | `74fe498`, `3e1acf0`, `05230b6`, `eea3043` | `149 files`, `+5,234 / -30,795` (**`-25,561`**) | Returned `wind_linux` to Fcitx5 native `InputPanel`/`CandidateList`/`Menu` (unloading Rust `linux-host` FreeType/HarfBuzz/Fontconfig stack); slimmed `wind-scene`, `wind-ui`, and `wind_macos`; restored `ColorRun::slice` for CoreText. |
+| **Wave C5** | `9317ca4`, `38a9946`, `c1dcf0c`, `187d86f`, `1266585` | `29 files`, `+13,069 / -37,161` (**`-24,092`**) | Locked runtime model stack to `TGRLM06` + `TGRNN03`; sank shared `overrides_ui`, `KeyAction::FocusAmendSpan`, `AsyncEngineHost::{all_candidates, select_candidate_matching, execute_override_op}`, `PreeditSegment.surface`, and `AmendUiState.can_amend` into `tiger-core`; unified single-writer overrides & CAS undo; purified core test matrices. |
+| **Wave C6** | `a9c56c9` + CI/docs commit | `25 files`, **`~-3,020`** net lines (`-2,983` code) | Deduplicated desktop/Android shells onto Wave C5 core APIs (`coordinator.rs` `-1,840 LOC`, `wind-android/engine.rs` `-973 LOC`, shared `wind-keys` keymap, fixed MohuZrm exact-Pin clobber on hide, synchronized `wind_linux/include/Menu.h` canonical menu IDs, deleted duplicate `wind-android` `uniffi-bindgen` bin & unused `tiger-store`/`tiger-mmap`/`toml` deps, zero UniFFI Kotlin drift); narrowed CI & packaging scripts (`release.yml`, `build_{android,macos,windows}.*`) to `TGRLM06`/`TGRNN03`; synchronized all repo documentation. |

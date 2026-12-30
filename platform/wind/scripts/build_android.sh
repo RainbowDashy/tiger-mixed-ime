@@ -444,16 +444,10 @@ validate_model_file() {
   magic="$(head -c 8 "$path" 2>/dev/null | tr -d '\0')"
   case "$ext" in
     bin)
-      case "$magic" in
-        TGRLM06|TGRLM05|TGRLM04|TCSKNM03) return 0 ;;
-        *) return 1 ;;
-      esac
+      [ "$magic" = "TGRLM06" ]
       ;;
     tgrnn)
-      case "$magic" in
-        TGRNN03|TGRNN02|TGRNN01) return 0 ;;
-        *) return 1 ;;
-      esac
+      [ "$magic" = "TGRNN03" ]
       ;;
     *)
       return 1

@@ -6,7 +6,7 @@
 > 2. **核心交互定案**：采用 **「候选栏 Diff 高亮（1 键）」+「`Tab` 一次性原子隔空补码槽（方案 B 为主，最多吃 2 码，满 2 码自动闭合回流）」+「方案 A 静默预警与空槽兜底」+「`←`/`→` 物理位置通道」** 四层协同设计。**`Space` 与标点在全输入法中永远保持“整句上屏”语义**，零粘性模式冲突。
 > 3. **双方案全覆盖**：同时覆盖 `InputScheme::Tiger`（纯形码二/三/四码）与 `InputScheme::MohuZrm`（双拼声韵 `YY` + 虎码形码 `XX`），并在 Top-K 粗筛上限、常用字分级与第 2 码胶囊护栏上针对实证差异做方案特化。
 > 4. **工程红线**：核心实现位于 `tiger-core`（`#![forbid(unsafe_code)]`、零平台耦合），未触发回改键时对 `NOLEARN` 全基准保持 **`0.00%` 准确率漂移**；所有耗时 `TGRNN03` 重排（含 `aux1` 与多碰撞 `aux2`）走 `AsyncEngineHost` 可抢占异步通路，严禁阻塞按键主线程。
-> 5. **Wave 2 交付范围**：`tiger-types` 协议扩展、`tiger-core` 补码引擎与 FSM、Wave 1 `LearningWriteGate` 闭环对接、`tiger-server`（含 `tiger-wasm` + `web/worker.js` 协议对齐）Web 演示交互与 `tiger-cli` 调试命令；桌面/移动端原生外壳 UI 不在本轮范围内（仅同步维持 `platform/wind` 等路径依赖编译通过）。
+> 5. **Wave 2 交付范围**：`tiger-types` 协议扩展、`tiger-core` 补码引擎与 FSM、Wave 1 `LearningWriteGate` 闭环对接、`tiger-wasm` + `web/` Web 演示交互、`tiger-cli` 调试命令，以及桌面三端（[docs/SHELL_DESKTOP.md](SHELL_DESKTOP.md)）与 Android 原生外壳（[docs/SHELL_ANDROID.md](SHELL_ANDROID.md)）完整集成。（注：历史原型 `crates/tiger-server` 已于 Wave C1 退役并归档于 `archive/pre-cleanup-817b426`。）
 
 相关规范：
 - 虎码编码层与方案 A 零冲突键位：[docs/DESIGN.md](DESIGN.md)
@@ -450,10 +450,10 @@ pub struct AmendUiState {
 
 **`diff_ranges` 计算时机与跨端一致性规则**：
 - `diff_ranges` **必须在 `apply_fast_phrases` 与 `apply_post_filters`（`traditional_output` 繁转与去重）全部完成后**，直接对比最终 `cand.text` 的 `Vec<char>` 与 `candidates[0].text` 的 `Vec<char>` 计算（天然对齐 `pangu_spacing` 空格，并跳过 `consumed_keys < active_key_count` 的前段上屏候选以及单字替换候选）。
-- `map_sequence_char` 补充 `'\t' => Some(KeyAction::Tab)`；`BatchKeysRequest` 增加可选 `#[serde(default)] pub actions: Option<Vec<KeyAction>>`（非空时优先于 `sequence` 回放）。`tiger-server` 与 `tiger-wasm` 回放 `BatchKeysRequest.actions` 时统一对补码控制键（`Tab` / `Left` / `Right` / `SelectCandidate` / `Space` / `Enter`）走确定性非延迟步进，保证双端回放结果逐帧一致。
+- `map_sequence_char` 补充 `'\t' => Some(KeyAction::Tab)`；`BatchKeysRequest` 增加可选 `#[serde(default)] pub actions: Option<Vec<KeyAction>>`（非空时优先于 `sequence` 回放）。`tiger-wasm` 回放 `BatchKeysRequest.actions` 时统一对补码控制键（`Tab` / `Left` / `Right` / `SelectCandidate` / `Space` / `Enter`）走确定性非延迟步进。
 - **WASM 后台精排对齐（[tiger-wasm/src/lib.rs](../crates/tiger-wasm/src/lib.rs) 与 [web/worker.js](../web/worker.js)）**：同步扩展 `Session::refine_pending_neural` 支持 `AmendAuxSearch`（`CapsuleAux1`）与 `PendingAux2Resolve` 精排；在 `web/worker.js` `scheduleBackgroundRefine` 中，当快照 `amend_ui?.phase === "capsule_aux1"` 或存在待终裁 `aux2` 时，将 debounce 由 `180 ms` 缩短至 **`<= 30 ms`**，消除 WASM 端补码预览滞后感。
 
-#### 3.5.2 Web Demo (`crates/tiger-server/static/index.html`) 交互与视觉规范
+#### 3.5.2 Web Demo (`web/index.html`) 交互与视觉规范
 
 1. **配置同步**：在 `index.html` 的 `DEFAULT_CONFIG` 中同步补齐 4 个 `DecodeConfig` 新开关默认值，防止 `pushConfig` 覆盖丢字段。
 2. **按键捕获（`keydown` 处理器）**：
@@ -623,7 +623,7 @@ Wave 1 落地实现已全面对齐以下 7 项跨波次契约不变量（均由 
    - `Normal` 态在后台精排飞行中按 `Tab` 或 `←`，验证 Path A Join 拿到精排后方案 A 疑点与锁格字；
    - `Session::snapshot`、`set_config`（切方案 / 关闭 `enable_smart_amend`）、`reset` 与 `handle_sequence_fast` 生命周期一致性测试。
 5. **Web / WASM / CLI 协议与 UTF-16 安全回归**：
-   - `tiger-server` 与 `tiger-wasm` 端到端测试 `/api/key`、`/api/key_fast`、`/api/batch_keys`（含 `actions` 数组确定性一致性）；
+   - `tiger-wasm` 端到端测试 `key`、`key_fast`、`batch_keys`（含 `actions` 数组确定性一致性）；
    - 验证 `diff_ranges` 在 `traditional_output = true`、`pangu_spacing = true`、含 CJK Ext B–G 生僻字（4 字节 UTF-8 / 2 UTF-16 units）与前段候选并存时精确无错位；
    - 核验 `cargo check --workspace`、`wasm32-unknown-unknown`（`tiger-wasm`）及 `platform/wind` 路径依赖编译通过；
    - `tiger-cli decode --script` 冒烟验证。

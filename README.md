@@ -20,7 +20,7 @@
    - 空态 `;` 触发快符模式（`;a`–`;z` 直出符号、`; + 空格` 直出 `；`、`;;` 直出 `：`）；句中 `;` 自动顶屏 `#1` 整句并上屏中文分号 `；`（句中消歧直接补打第 3/4 码不断流）。
 3. 整句预编辑、五阶 LM、BPE 神经重排与可抢占异步引擎：
    - 整句留在预编辑区按空格一次性上屏，全程保留后文语义反向消歧前文的能力，自动插入中英边界半角空格，并内置 96 字滚动上下文缓存提升跨句专名连贯性。
-   - 支持 `TGRLM06` 零头部 `G_2` 秩位打包紧凑五阶前缀树（`21.55 MiB` `tgrlm06-21m` / `26.88 MiB` `TGRLM06-Max` `tgrlm06-max`，`100%` 二阶闭环早退 + `ArenaNode` 提升式 `resolve_ctx`，兼容 `TGRLM05` `trie25m`/`trie48m`/`trie98m` 与 `TGRLM04`）与 `TGRNN03` 硬件分块多架构 SIMD BPE 神经重排模型（紧凑默认挂载 `Tiger-Qwen3-TGRNN03-10L` `22.66 MiB` `10L-512` `24K` BPE，高容量天花板 `Tiger-Qwen3-TGRNN03-20L` `145.10 MiB` `20L-1024` `32K` BPE，以及可选 `12L-640` `~35.2 MiB`；`272 B` `Tile4x128` 统一 `sdot.4s`/`vpmaddwd`/`simd128` 微核 + `WHT-128` 离群旋转 + 四工况 5 折 CV 校准 `Exact-Z` + `ComputeTeam` 行块并行与两阶段 KV-Trie slab 缓存复用，支持 `TIGER_NEURAL_THREADS` 控制线程数；同时兼容 `TGRNN02` 与 `TGRNN01`），配合 `TGRDCT01` v5 量化零拷贝全合一核心词典（`core.tigerdict` `9.27 MiB`，内嵌零拷贝 `TGRCMP01` 拆根、拼音反查与快符表）。当模型文件存在于 `data/` 时自动挂载，也可用 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` 切换。
+   - 支持 `TGRLM06` 零头部 `G_2` 秩位打包紧凑五阶前缀树（`21.55 MiB` `tgrlm06-21m` / `26.88 MiB` `TGRLM06-Max` `tgrlm06-max`，`100%` 二阶闭环早退 + `ArenaNode` 提升式 `resolve_ctx`）与 `TGRNN03` 硬件分块多架构 SIMD BPE 神经重排模型（紧凑默认挂载 `Tiger-Qwen3-TGRNN03-10L` `22.66 MiB` `10L-512` `24K` BPE，高容量天花板 `Tiger-Qwen3-TGRNN03-20L` `145.10 MiB` `20L-1024` `32K` BPE，以及可选 `12L-640` `~35.2 MiB`；`272 B` `Tile4x128` 统一 `sdot.4s`/`vpmaddwd`/`simd128` 微核 + `WHT-128` 离群旋转 + 四工况 5 折 CV 校准 `Exact-Z` + `ComputeTeam` 行块并行与两阶段 KV-Trie slab 缓存复用，支持 `TIGER_NEURAL_THREADS` 控制线程数），配合 `TGRDCT01` v5 量化零拷贝全合一核心词典（`core.tigerdict` `9.27 MiB`，内嵌零拷贝 `TGRCMP01` 拆根、拼音反查与快符表）。当模型文件存在于 `data/` 时自动挂载，也可用 `TIGER_FIVEGRAM_BIN` / `TIGER_NEURAL_BIN` 切换。
    - 内置 `AsyncEngineHost` 两阶段可抢占异步运行时（Rust `process_key_fast`/`poll_refined`、`tiger-wasm` Worker 异步精排与 `platform/wind` 异步推送回调）：预编辑击键走极窄 `fast_preedit` 束宽立即返回一阶段候选并在后台最新覆盖精排；通过 2 槽 LRU `FullCachePool`、同代 Join、跨代热缓存接管与奇数键 `IncompleteTail` 豁免衔接前后台缓存；空格、首页 `#1` 选词与标点顶屏均保证完整二阶段上屏精度（翻页或 `#2+` 选词保持所见即所得），交互击键 `fast_p99` 低至 `0.132 ms`（`TGRLM06-Max + TGRNN03-10L`）/ `0.133 ms`（`TGRLM06-Max + TGRNN03-20L`）。
 4. 本地 `SQLite (WAL)` 个人习惯自学习、扩展领域词库与配套工具链（`crates/tiger-store`）：
    - 内存 `RwLock` 热缓存（`< 100 ns`）+ `SQLite WAL` 持久化，按上屏句数逻辑时钟（`commit_tick` EMA，`habit_half_life_ticks` 默认 `10_000`）衰减、零被动强化（仅记录显式选重、退格重打与句中补码纠偏）、保护单字肌肉记忆、按输入方案隔离（`mohu_zrm:` 前缀），支持三关卡词图救援与 Stage-2 BPE 续段 NLL 地板保护已确认个人专名，提供候选栏显式固顶（`Pin-at-N`）与分域隐藏（`Hide`，永不复活且可覆盖内置快词，支持桌面右键/Android 长按菜单与 `tiger-cli overrides`），以及上屏后 `⌫` 原子 CAS 撤回、按词遗忘（`tiger-cli habits forget <query> [--scheme tiger|mohu-zrm]`）与 `.tigersync` v5（向后兼容 v1–v4，含删除墓碑）跨设备同步。
@@ -35,7 +35,7 @@ tiger-mixed-ime/
 │   ├── tiger-types/    # 跨模块共享数据结构与配置契约
 │   ├── tiger-mmap/     # 隔离式只读 mmap 缓冲抽象（使上层核心 crate 全程保持 #![forbid(unsafe_code)]）
 │   ├── tiger-store/    # SQLite (WAL) 自学习库、拼音拆根反查、智能标点、快符短语引擎
-│   ├── tiger-core/     # 虎码/魔虎双方案分层字典 (TGRDCT01 v5)、快词引擎、简繁过滤、TGRLM06/05/04/TCSKNM03 五阶、TGRNN03/02/01 并行神经重排、束搜索、状态机与 AsyncEngineHost
+│   ├── tiger-core/     # 虎码/魔虎双方案分层字典 (TGRDCT01 v5)、快词引擎、简繁过滤、TGRLM06 五阶、TGRNN03 并行神经重排、束搜索、状态机与 AsyncEngineHost
 │   ├── tiger-cli/      # 命令行字典编译、解码回放、自学习词条（habits）、候选栏硬控（overrides）与领域扩展包（packs）控制工具
 │   └── tiger-wasm/     # 纯安全 Rust WebAssembly (SIMD128) 浏览器端运行时，支持五阶与神经重排分片热挂载
 ├── platform/wind/      # 跨平台 WindInput 前端外壳（wind_macos/ IMK、wind_tsf/ Windows TSF、wind_linux/ Fcitx5、wind_android/ UniFFI+Miuix+Hex 5.5+FUTO Swipe）
@@ -107,17 +107,16 @@ cargo run --release --bin ime-bench
 
 ### 当前基准结果（`NOLEARN`，整句 Top-1 / 括号内未标注后缀项为 Hit@5）
 
-| 评测集 | 3-gram (`9.27 MiB`) | 3-gram + `TGRNN03-10L` (`+22.66 MiB`) | `TGRLM06-21m` + `TGRNN03-10L` (`44.21 MiB`) | `TGRLM06-Max` + `TGRNN03-10L` (`49.54 MiB` *紧凑默认*) | `TGRLM06-Max` + `TGRNN03-20L` (`171.98 MiB`) | `TGRLM05-Max` + `TGRNN03-20L` (`241.95 MiB`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Chime Holdout `std` (`1,010`) | `95.84%` (`99.31%`) | `99.01%` (`99.41%`) | `98.91%` (`99.90%`) | `98.91%` (`99.90%`) | **`99.60%`** (`99.90%`) | **`99.50%`** (`100.00%`) |
-| Chime Holdout `2code` (`1,010`) | `70.40%` (`87.72%`) | `84.75%` (`88.91%`) | `92.67%` (`98.12%` / `93.37%` ctx) | `93.27%` (`98.32%` / `93.86%` ctx) | **`95.74%`** (`98.32%` / `96.44%` ctx) | **`96.44%`** (`98.71%` / `97.13%` ctx) |
-| 万象语料 `std` (`399`) | `95.99%` (`100.00%`) | `99.25%` (`100.00%`) | `98.25%` (`99.75%` / `89.47%` `2code`) | `98.25%` (`99.50%` / `90.23%` `2code`) | **`99.00%`** (`99.50%` / `93.48%` `2code`) | — |
-| 虎符 100 `std` (`99`) | `91.92%` (`100.00%`) | `96.97%` (`100.00%`) | `96.97%` (`100.00%`) | `96.97%` (`100.00%`) | **`98.99%`** (`100.00%`) | — |
-| 内置混合套件 `std` (`91`) | `91.21%` (`98.90%` / `92.31%` nc) | `97.80%` (`98.90%`) | `97.80%` (`98.90%` nc) | `97.80%` (`98.90%` nc) | `97.80%` (`98.90%`) | — |
-| Chime `std` `key_p50` / Async `fast_p99` | `0.125 ms` / — | `2.397 ms` / — | `0.234 ms` / `0.143 ms` | `0.217 ms` / **`0.132 ms`** | `0.251 ms` / **`0.133 ms`** | `0.242 ms` / — |
+| 评测集 | 3-gram (`9.27 MiB`) | 3-gram + `TGRNN03-10L` (`+22.66 MiB`) | `TGRLM06-21m` + `TGRNN03-10L` (`44.21 MiB`) | `TGRLM06-Max` + `TGRNN03-10L` (`49.54 MiB` *紧凑默认*) | `TGRLM06-Max` + `TGRNN03-20L` (`171.98 MiB` *高容量天花板*) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Chime Holdout `std` (`1,010`) | `95.84%` (`99.31%`) | `99.01%` (`99.41%`) | `98.91%` (`99.90%`) | `98.91%` (`99.90%`) | **`99.60%`** (`99.90%`) |
+| Chime Holdout `2code` (`1,010`) | `70.40%` (`87.72%`) | `84.75%` (`88.91%`) | `92.67%` (`98.12%` / `93.37%` ctx) | `93.27%` (`98.32%` / `93.86%` ctx) | **`95.74%`** (`98.32%` / `96.44%` ctx) |
+| 万象语料 `std` (`399`) | `95.99%` (`100.00%`) | `99.25%` (`100.00%`) | `98.25%` (`99.75%` / `89.47%` `2code`) | `98.25%` (`99.50%` / `90.23%` `2code`) | **`99.00%`** (`99.50%` / `93.48%` `2code`) |
+| 虎符 100 `std` (`99`) | `91.92%` (`100.00%`) | `96.97%` (`100.00%`) | `96.97%` (`100.00%`) | `96.97%` (`100.00%`) | **`98.99%`** (`100.00%`) |
+| 内置混合套件 `std` (`91`) | `91.21%` (`98.90%` / `92.31%` nc) | `97.80%` (`98.90%`) | `97.80%` (`98.90%` nc) | `97.80%` (`98.90%` nc) | `97.80%` (`98.90%`) |
+| Chime `std` `key_p50` / Async `fast_p99` | `0.125 ms` / — | `2.397 ms` / — | `0.234 ms` / `0.143 ms` | `0.217 ms` / **`0.132 ms`** | `0.251 ms` / **`0.133 ms`** |
 
-- `TGRLM06-Max` (`26.88 MiB`) + `TGRNN03-10L` (`22.66 MiB`) 相比 `TGRLM05 trie25m + 8L-v3` (`46.71 MiB`)：`2code` 精度高 `+0.79pp`（`93.27%` vs `92.48%`），Chime `2code` `key_p99` 快 `2.28×`（`47.26 ms` vs `107.71 ms`），`AsyncEngineHost` 交互 `fast_p99 = 0.132 ms`。
-- `TGRNN03-20L-1024` (`145.10 MiB`) 相比 `TGRNN02-0.6B-28L` (`295.30 MiB` / `309.64 MB`)：体积缩小 `2.04×`，同 Stage-1 格网端到端 `2code` 提速 `4.4×–9.6×`（`Sent p50` 快 `9.58×`、`key_p99` 快 `4.88×`），并实现 `TGRLM06-Max` 组合 `99.60%` Chime `std`、`99.00%` 万象 `std` 与 `98.99%` 虎符 100 的零回归突破。
+- 相比归档代际（`archive/pre-cleanup-817b426`）：`TGRLM06-Max + TGRNN03-10L`（`49.54 MiB`）在 Chime `2code` 上 `key_p99` 低至 `47.26 ms`、`AsyncEngineHost` 交互 `fast_p99 = 0.132 ms`；`TGRLM06-Max + TGRNN03-20L`（`171.98 MiB`）实现 `99.60%` Chime `std`、`99.00%` 万象 `std` 与 `98.99%` 虎符 100 的零回归突破。
 
 ### 模型权重与校验
 

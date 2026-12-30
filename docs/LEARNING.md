@@ -255,7 +255,7 @@ flowchart TB
 
 1. **专治 BPE 神经重排碾压生僻专名：归一化坐标 + 严格续段字符比例 NLL 地板（零 KV 破坏、词表粒度无关）**：
    - **绝不修改 BPE 分词与 `forward_prefix_tree`**（完整保留公共前缀节点共享、`NeuralKvTrie` 跨键位缓存与规范子词分布）。
-   - 加载 `TGRNN03` / `TGRNN02` vocab 时顺手缓存 `tok_byte_lens: Vec<u16>`（零额外 IO）。
+   - 加载 `TGRNN03` vocab 时顺手缓存 `tok_byte_lens: Vec<u16>`（零额外 IO）。
    - 在前向与 `Exact-Z` 完成后的打分累加循环（[neural.rs](../crates/tiger-core/src/neural.rs#L5570-L5601)）中：
      - 基于 `normalize_bpe_text` **归一化后的字节坐标**（避免 Pangu 空格被删导致的偏移错位）定位已确认纯 CJK 真 OOV 实体（`confirmations >= 2 && !is_known_phrase`）或显式 `Pin` 词段的区间 `[e_start, e_end)`，记首字结束位置 `e_cont_start = e_start + first_char.len_utf8()`；
      - 仅对**严格落于续段内**（`tok_b0 >= e_cont_start && tok_b1 <= e_end`）的 token 累加真实对数概率和 `sum_lp` 与覆盖字符数 `cont_chars`，施加**按字符数守恒的总地板** `max(sum_lp, -FLOOR_PER_CHAR * cont_chars)`（如 `FLOOR_PER_CHAR = 3.2..3.8`，使 `10L` 24K 词表与 `20L` 32K 词表粒度完全无关）；
@@ -301,10 +301,10 @@ flowchart TB
 | **P0-5** | 落地 **Tier-1 确定性状态机回归矩阵（CI 红线）** + **`learning-bench` MVP v0**（复用 `bench_common`，支持 `select`/`aux` 画像并预留 `amend` 枚举位，配对 $(n_{10}, n_{01})$、8 桶 Learning Waterfall 与锁定验收流 `eval_accept_v3.tsv` / `role=eval_locked`） | `crates/tiger-core/src/bin/bench_common/`, `learning-bench.rs`, `benchmarks/learning/` | 全量覆盖 B1–B5、`AmendCorrection` 契约与历史事故剧本；全量 `NOLEARN` 基准 **0.00% 漂移**；P0 起所有后续改动均有开发流 + 锁定验收流双重量化对比 |
 | **P1-1** | `MohuZrm` 反事实辅码草稿：`PendingCounterfactualProbe` + 只读 `eval_counterfactual_probe`（`[top1, target]` 双候选 Stage-2）+ `AsyncEngineHost` 低优先级独立 scratch + `commit_epoch`/`clear_rev` + `deferred_cf_draft` | `session.rs`, `decoder.rs`, `pool.rs` | `Space` 提交 `p99` 增幅 `~0 ms`；快速 `Backspace` 0 幽灵草稿；下一句无 `store_revision` 缓存雪崩；`qyogfda` 连打 2 次后裸码稳出 `晴跟打` |
 | **P1-2** | `MohuZrm` 跨提交/局部拆拼组词缓冲（Split-Commit）+ 超长整段毒化 | `session.rs`, `tiger-store` | `qy` 选 `晴` + `gfda` 空格 `跟打` 两次后裸 `qygfda` 出 `晴跟打`；无显式选重时 0 触发；退格全撤回 |
-| **P1-3** *(已落地)* | 候选栏硬控层（Pin-at-N 未召回合成 + 双点 Hide 拦截 + 覆盖 `FastPhrase` + 永不复活 + `.tigersync` v5 墓碑 + HTTP/Web Demo/CLI） | `tiger-types`, `tiger-store`, `learning.rs`, `decoder.rs`, `lib.rs`, `pool.rs`, `tiger-server`, `tiger-cli` | 多 Pin 不挤位、简繁一致、`Hide` 不污染 Stage-2 门控且 0 复活、Pin 稳压内置 `FastPhrase` |
+| **P1-3** *(已落地)* | 候选栏硬控层（Pin-at-N 未召回合成 + 双点 Hide 拦截 + 覆盖 `FastPhrase` + 永不复活 + `.tigersync` v5 墓碑 + Web Demo/桌面/Android/CLI） | `tiger-types`, `tiger-store`, `learning.rs`, `overrides_ui.rs`, `decoder.rs`, `lib.rs`, `pool.rs`, `tiger-wasm`, `tiger-cli` | 多 Pin 不挤位、简繁一致、`Hide` 不污染 Stage-2 门控且 0 复活、Pin 稳压内置 `FastPhrase` |
 | **P1-4a** *(已落地)* | Stage-2 耦合与词图救援：免延迟税门控 + `top0_isolated_2char_w` 豁免 + `mohu_pass1_fallbacks` `is_regime_fallback` + 词图三关卡救援（`cruise_only_prefix` / `slot_caps` / `edge_node_limit`） | `decoder.rs`, `session.rs`, `tiger-store` | `NOLEARN` **0.00% 漂移**；已学独立实体 Stage-2 `esc%` 显著下降；2 字实体与 `MohuZrm` 罕见多音字不再被截杀 |
 | **P1-4b** *(核心已落地)* | Stage-2 神经续段保护：归一化坐标 + 严格续段字符比例 NLL 地板（`tok_byte_lens`, `BPE_CONT_NLL_FLOOR_PER_CHAR = 3.5`）+ 确认 `>= 2` 实体 `#2` UNK 豁免 *(前端壳按文本锁高亮待前端波次跟进)* | `neural.rs`, `decoder.rs` | `TGRNN03-10L/20L` 词表粒度一致、零 `kv_trie` 破坏、右边界零误豁免、强神经模型下 3–4 字 OOV 专名稳定翻转 |
-| **P1-5** *(确定性门禁已落地)* | P1-3/P1-4a/P1-4b 确定性回归门禁（`learning_p1_gate.rs` + `neural.rs` / `decoder.rs` / `tiger-server` / `tiger-cli`）与 Wave 2 `amend` 画像接入；`split`/`noisy` 画像、`--migrate-eval-neural` 与 `ime-bench --heavy-store` 随 P1-1/P1-2 跟进 | `tests/learning_p1_gate.rs`, `learning-bench.rs`, `ime-bench.rs` | 覆盖 Pin/Hide 双点拦截/永不复活/简繁/v5 墓碑、三关卡救援、Stage-2 门控与真实 `TGRNN03-10L` OOV 翻转，`PrefixReuse` 0 分歧 |
+| **P1-5** *(确定性门禁已落地)* | P1-3/P1-4a/P1-4b 确定性回归门禁（`learning_p1_gate.rs` + `neural.rs` / `decoder.rs` / `tiger-cli`）与 Wave 2 `amend` 画像接入；`split`/`noisy` 画像、`--migrate-eval-neural` 与 `ime-bench --heavy-store` 随 P1-1/P1-2 跟进 | `tests/learning_p1_gate.rs`, `learning-bench.rs`, `ime-bench.rs` | 覆盖 Pin/Hide 双点拦截/永不复活/简繁/v5 墓碑、三关卡救援、Stage-2 门控与真实 `TGRNN03-10L` OOV 翻转，`PrefixReuse` 0 分歧 |
 | **P2-1** | 跨方案 OOV 单向投影（`Tiger ↔ MohuZrm`）+ 可注入时钟 `context_timeout` + `#NUM` 量词 + 句首右看 `^>next` | `session.rs`, `decoder.rs`, `tiger-store` | `MohuZrm` 确认 2 次 `奇蛋物语` → 切 `Tiger` 直出；模拟停顿 15s 确定性断链 |
 | **P2-2** | 双逻辑时钟衰减 EMA + 竞品切回即时清快层减半慢层 + 三档分段语义强度 + `dict_sig` 自迁移 + 三态隐私 / `MutedLearner` / `Personal` 隔离表 / Win32 TSF `InputScope` + `MohuZrm` 受控单字调频 + `CanonicalStoreKey` | `tiger-store`, `session.rs`, `platform/wind/*` | 新术语 1 次敏捷生效、50 次后偏好翻转 `<= 2` 步、隐私静音 0 写入、TSF 密码框 fail-closed |
 

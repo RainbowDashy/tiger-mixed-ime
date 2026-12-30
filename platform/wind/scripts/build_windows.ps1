@@ -343,36 +343,24 @@ if (Test-Path -LiteralPath $MohuDictSrc -PathType Leaf) {
 if ($ModelTier -eq "20l") {
     Copy-FirstModel -Kind "fivegram" -SourceDataDir $RepoDataDir -DestDataDir $StageDataDir -Candidates @(
         "tiger-fivegram-tgrlm06-max.bin",
-        "tiger-fivegram-trie98m.bin",
-        "tiger-fivegram-trie48m.bin",
         "tiger-fivegram-tgrlm06-25m.bin",
-        "tiger-fivegram-tgrlm06-21m.bin",
-        "tiger-fivegram-trie25m.bin",
-        "sentence-fivegram-mobile.bin"
+        "tiger-fivegram-tgrlm06-21m.bin"
     ) | Out-Null
     Copy-FirstModel -Kind "neural" -SourceDataDir $RepoDataDir -DestDataDir $StageDataDir -Candidates @(
         "tiger-qwen3-tgrnn03-20l.tgrnn",
         "tiger-qwen3-tgrnn03-12l.tgrnn",
-        "tiger-qwen3-tgrnn03-10l.tgrnn",
-        "tiger-qwen-bpe-8l-v3.tgrnn",
-        "tiger-micro-6l.tgrnn"
+        "tiger-qwen3-tgrnn03-10l.tgrnn"
     ) | Out-Null
 } elseif ($ModelTier -eq "10l") {
     Copy-FirstModel -Kind "fivegram" -SourceDataDir $RepoDataDir -DestDataDir $StageDataDir -Candidates @(
         "tiger-fivegram-tgrlm06-max.bin",
         "tiger-fivegram-tgrlm06-25m.bin",
-        "tiger-fivegram-tgrlm06-21m.bin",
-        "tiger-fivegram-trie25m.bin",
-        "tiger-fivegram-trie48m.bin",
-        "tiger-fivegram-trie98m.bin",
-        "sentence-fivegram-mobile.bin"
+        "tiger-fivegram-tgrlm06-21m.bin"
     ) | Out-Null
     Copy-FirstModel -Kind "neural" -SourceDataDir $RepoDataDir -DestDataDir $StageDataDir -Candidates @(
         "tiger-qwen3-tgrnn03-10l.tgrnn",
         "tiger-qwen3-tgrnn03-12l.tgrnn",
-        "tiger-qwen3-tgrnn03-20l.tgrnn",
-        "tiger-qwen-bpe-8l-v3.tgrnn",
-        "tiger-micro-6l.tgrnn"
+        "tiger-qwen3-tgrnn03-20l.tgrnn"
     ) | Out-Null
 }
 

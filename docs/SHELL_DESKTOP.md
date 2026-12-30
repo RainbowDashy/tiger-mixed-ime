@@ -6,7 +6,7 @@
 > 核心原则：
 > 1. **纯安全 Rust 共享服务层**：`tiger-wind-service`、`wind-ui-types`、`wind-scene`、`wind-ui` 保持 `#![forbid(unsafe_code)]`（`wind-ui` 仅平台壳例外），业务逻辑集中在 `tiger-core` 与 `tiger-wind-service`，三端原生桥保持极薄。
 > 2. **线协议零破坏**：`wind-ipc` 二进制线协议（`BinaryProtocol.h`、`DiagSnapshotHead` 布局）保持冻结与二进制向后兼容；所有结构化预编辑、Diff 区间与渲染回执均留在进程内 `wind-ui-types`（`UiCommand` / `UiEvent`）契约中，三端宿主无需变更线协议即可获得一致的视觉与交互升级。
-> 3. **零回归**：无 Diff 区间且无结构化预编辑时，`wind-scene` 构建的 `View` 树与绘制路径同既有实现逐字段、逐像素一致（渲染 golden 对拍零漂移）。
+> 3. **渲染路径分工明确**：Windows 与 macOS 共用进程内 `wind-scene` + `wind-ui` 候选渲染管线（支持 5 套静态内置主题与结构化预编辑 / Diff 高亮），Linux (`wind_linux`) 直接回归 Fcitx5 原生 `InputPanel` / `CandidateList` / `Menu` 呈现（零自定义 Wayland/X11 面板与字体光栅栈）。
 
 相关规范：
 - 虎码编码层与方案 A 零冲突键位：[docs/DESIGN.md](DESIGN.md)
@@ -35,19 +35,20 @@ flowchart LR
         HOST["tiger-core::AsyncEngineHost (Stage-1 Fast + Stage-2 Worker)"]
     end
 
-    subgraph Render["In-Process UI Pipeline (wind-ui-types -> wind-scene -> wind-ui)"]
+    subgraph Render["In-Process UI Pipeline (Windows & macOS: wind-ui-types -> wind-scene -> wind-ui)"]
         TYPES["UiCommand / UiEvent (PreeditView, DiffCharRange, RefinedAckToken)"]
         SCENE["wind-scene (CandidateScene + View Layout/Paint)"]
-        PRES["wind-ui (Win32 LayeredWindow / Win32 In-Band SHM / POSIX SHM Forwarder)"]
+        PRES["wind-ui (Win32 LayeredWindow / Win32 In-Band SHM / macOS POSIX SHM Forwarder)"]
     end
 
     Native <--> IPC
     IPC <--> COORD
     COORD <--> HOST
-    COORD -->|"UiCommand::UpdateCandidates"| TYPES
+    COORD -->|"UiCommand::UpdateCandidates (Win/macOS)"| TYPES
     TYPES --> SCENE --> PRES
     PRES -->|"UiEvent::RefinedRendered / Select / Hover"| COORD
-    PRES -.->|"SHM + Push Frame (macOS / Linux / Win In-Band)"| Native
+    PRES -.->|"SHM + Push Frame (macOS / Win In-Band)"| Native
+    COORD -.->|"Fcitx5 Native InputPanel / CandidateList / Menu"| LIN
 ```
 
 ### 1.1 各层职责边界
@@ -58,8 +59,8 @@ flowchart LR
 | **桌面协调器** | `platform/wind/crates/tiger-wind-service` | 统一 Windows VK 按键映射（`key_map.rs`）、多客户端会话路由、主/右键菜单、宿主内嵌组合同步（`encode_update_composition`）、结构化 `PreeditView` 与 `DiffCharRange` 投影、异步精排渲染回执（`RefinedAckToken`）握手。 |
 | **表现层协议** | `platform/wind/crates/wind-ui-types` | 纯数据进程内契约：`CandidateItem.diff_ranges`、`PreeditView` / `PreeditSegView` / `PreeditSegFocus`、`RefinedAckToken`、`UiCommand::UpdateCandidates`、`UiEvent::RefinedRendered`。零 IO、零 serde、零 `wind-ipc` 线协议改动。 |
 | **场景排版与光栅化** | `platform/wind/crates/wind-scene` | 候选 Diff 对比度安全着色（`span_runs::candidate_diff_runs`）、`View` 虚线框与点状下划线绘制、结构化预编辑条（疑点预警 / 浅虚框 / 实心锁格 / 预览高亮 / 胶囊芯片 / 提示徽章）。 |
-| **窗口呈现器** | `platform/wind/crates/wind-ui` | Windows `ui_thread`（LayeredWindow 与宿主带内 SHM 分流）、macOS / Linux `Forwarder`（POSIX SHM + `CMD_HOST_RENDER_FRAME`）；负责在**真正完成渲染与推送后**回发 `UiEvent::RefinedRendered`。 |
-| **平台原生桥** | `wind_tsf` / `wind_macos` / `wind_linux` | 按键采集与 VK/修饰位归一化、光标与宿主组合同步、接收候选位图与命中矩形。空缓冲态严禁拦截宿主原生 `Tab` / 方向键 / 空格 / 回车 / Esc。 |
+| **窗口呈现器** | `platform/wind/crates/wind-ui` | Windows `ui_thread`（LayeredWindow 与宿主带内 SHM 分流）、macOS `manager_macos.rs`（POSIX SHM + `CMD_HOST_RENDER_FRAME`）；负责在**真正完成渲染与推送后**回发 `UiEvent::RefinedRendered`。（Linux 端由 Fcitx5 原生 `InputPanel` / `CandidateList` 直接呈现，不经过 `wind-ui`。） |
+| **平台原生桥** | `wind_tsf` / `wind_macos` / `wind_linux` | 按键采集与 VK/修饰位归一化、光标与宿主组合同步、接收候选位图/命中矩形（Win/macOS）或驱动 Fcitx5 原生候选面板与菜单（Linux）。空缓冲态严禁拦截宿主原生 `Tab` / 方向键 / 空格 / 回车 / Esc。 |
 
 ---
 
@@ -118,7 +119,7 @@ flowchart LR
 2. **主题自适应对比度**：
    - 优先取主题强调色 `accent_bar.bg_color` / 调色板 `accent`（兜底 `[0, 114, 214, 255]`），通过 `candidate_backdrop(views, state)` 合成候选正文背后的真实底色：
      - 若强调色与正文色相同或相对底色 WCAG 对比度 `< 3.0`，自动在亮底回落高对比深琥珀/深蓝（如 `[180, 72, 12, 255]`）、暗底回落高对比亮琥珀/亮青（如 `[255, 196, 92, 255]`），保证深浅主题及 `Normal` / `Selected` / `Hover` 三态均清晰可读。
-   - 与 `pinyin_hint_runs` 按不重叠区间合并（`pinyin_hint` 优先保留注释色），在横排、竖排、多行网格、旋转与直立态（`upright_text` 逐格切片 `ColorRun::slice`）下全部天然生效。
+   - 与 `pinyin_hint_runs` 按不重叠区间合并（`pinyin_hint` 优先保留注释色），在横排与竖排候选窗下均天然生效（macOS CoreText 多行路径通过 `ColorRun::slice` 逐行切片）。
 
 ---
 
@@ -152,7 +153,7 @@ pub struct PreeditView {
 
 ### 4.2 视觉原语与渲染降级
 
-- `wind-scene::view::View` 新增两个默认值为零开销的可选装饰字段（默认值不输出到 `debug_dump()`，保证全部既有 golden 快照逐字节不变）：
+- `wind-scene::view::View` 包含两个默认值为零开销的可选装饰字段：
   - `dashed_border: bool`（默认 `false`）：当 `border` 非空且为 `true` 时，用 `tiny-skia` `StrokeDash` 绘制 `4px / 2.5px` 虚线圆角矩形描边（`SoftSuspect`）。
   - `dotted_underline: Option<([u8; 4], f32)>`（默认 `None`）：在节点底缘绘制 `1.5dp` 宽、圆点间距均衡的点状下划线（`suspect_level > 0` 稳态预警）。
 - **与 `preedit_host_owned`（宿主内嵌组合）的协同**：
@@ -183,16 +184,16 @@ sequenceDiagram
     W->>C: on_neural_refined(sid, rev)
     C->>W: poll_refined_unacked(sid, rev-1)
     Note over H: Display NOT yet acknowledged;<br/>deferred Layer-2 hold stays unpromoted
-    C->>C: pending_refined_ack = Some(RefinedAckToken{sid, rev})<br/>re-lock selected by cand.text, clamp hover
+    C->>C: staged_refined = Some((token, refined_snap, resync))<br/>keep Stage-1 last_snapshot until RefinedRendered acks
     C->>UI: UiCommand::UpdateCandidates { refined_ack: Some(token), .. }
     alt Newer key arrives before UI paints
-        C->>C: clear pending_refined_ack = None
+        C->>C: clear staged_refined = None
         C->>W: process_key_fast(sid, next_key)
         Note over H: key_gen advances; stale ack becomes no-op;<br/>continuation keys NOT wrongly rejected
     else UI paints & presents frame
         UI->>UI: render + show() / SHM write + push_frame()
         UI->>C: UiEvent::RefinedRendered(token)
-        C->>C: verify & clear pending_refined_ack under lock; drop lock
+        C->>C: verify & promote staged_refined under lock; drop lock
         C->>W: ack_refined(token.session_id, token.revision)
         Note over H: Leaf-lock verifies key_gen & revision,<br/>promotes display state & advances last_polled_gen
     end
@@ -203,27 +204,26 @@ sequenceDiagram
 1. **队列合并安全（Coalescing）**：`wind-ui/src/manager.rs` 合并连续 `UpdateCandidates` 时直接丢弃较旧命令（含其过期 `refined_ack`），只渲染并回执最新命令携带的 `refined_ack`。
 2. **仅真呈现才回执**：
    - Windows `manager.rs`：在 `try_host_render_candidates` 成功写帧，或未触发独占全屏拦截且 `candidate_window.show()` 真正上屏后发送 `UiEvent::RefinedRendered(token)`；若被独占全屏抑制或窗口因空内容隐藏，不发送虚假回执。
-   - macOS / Linux `manager_macos.rs`：`push_frame_out` 返回 `bool`，仅当 `ensure_shm()` 成功写入并向 `HostRenderSink` 推送 `CMD_HOST_RENDER_FRAME` 后才回发 `UiEvent::RefinedRendered(token)`。
-3. **无锁嵌套与过期保护**：`TigerCoordinator::handle_ui_event(UiEvent::RefinedRendered)` 在 `CoordState` 锁内比对并取出 `pending_refined_ack`，**先释放 `CoordState` 锁再调用 `self.host.ack_refined(session_id, revision)`**，严守 `AsyncEngineHost` 叶锁不变式；任何新按键、翻页、重置、焦点丢失或会话切换均清空 `pending_refined_ack`，且 `ack_refined` 内部二次校验 `key_gen == delivered_gen && session.revision() == revision`。
-4. **高亮文本追踪**：异步精排到达时，若 `st.selected > 0`，按原选中候选的 `cand.text` 在精排列表中重定位（找不到则回退 `0`），同时将 `st.hover` 钳制在有效候选下标范围内（越界归 `-1`）。
+   - macOS `manager_macos.rs`：`push_frame_out` 返回 `bool`，仅当 `ensure_shm()` 成功写入并向 `HostRenderSink` 推送 `CMD_HOST_RENDER_FRAME` 后才回发 `UiEvent::RefinedRendered(token)`。
+3. **单槽暂存与无锁嵌套**：`TigerCoordinator` 在 `CoordState.staged_refined` 中暂存未回执的 Stage-2 快照（`st.last_snapshot` 与 `st.selected` 保持在用户已看到的 Stage-1 视图，杜绝未回执前的点击/回车/翻页分叉）；收到 `UiEvent::RefinedRendered(token)` 后在 `CoordState` 锁内比对并提升 `staged_refined`（按原选中候选的 `cand.text` 重定位 `selected` 并钳制 `hover`），**先释放 `CoordState` 锁再调用 `self.host.ack_refined(session_id, revision)`**，严守 `AsyncEngineHost` 叶锁不变式；任何新按键、翻页、重置、焦点丢失或会话切换均清空 `staged_refined`，且 `ack_refined` 内部二次校验 `key_gen == delivered_gen && session.revision() == revision`。
 
 ---
 
 ## 6. 候选栏右键 `Pin/Hide` 硬控菜单与词库扩展
 
-Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）已通过 `AsyncEngineHost` 完整接入桌面三端自绘右键菜单与快捷键派发（`TigerCoordinator::open_candidate_context_menu`、`UiEvent::MenuAction(MenuKind::Op(_))`、`UiEvent::CandidateOp`）：
+Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓碑）通过共享的 `tiger_core::overrides_ui`（`CandidateOverrideTarget` / `OverrideMenuOp` / `plan_override_menu`）与 `AsyncEngineHost::execute_override_op` 完整接入桌面三端自绘右键菜单与快捷键派发（`TigerCoordinator::open_candidate_context_menu`、`UiEvent::MenuAction(MenuKind::Op(_))`、`UiEvent::CandidateOp`）：
 
-| `CandidateOp` | 菜单文案 | `AsyncEngineHost` 映射与行为 |
+| `CandidateOp` | 菜单文案 | `OverrideMenuOp` 映射与行为 |
 | :--- | :--- | :--- |
-| `MoveTop` | `置顶到第 1 位` | `pin_candidate_at(scheme, bare_code, surface, 1)`（仅对正常 `DualTrack` 完整候选提供，当前已置顶时带勾选态） |
-| `PinAt(n)` | `固定到第 N 位` → `第 1..page_size 位` | `pin_candidate_at(scheme, bare_code, surface, n)`（校验 `1..=20`，命中当前位次时带勾选态） |
-| `Reset` | 已固顶时显示 `取消固顶（第 N 位）`；未固顶时显示 `忘记「词」习惯` | 优先调用 `unpin_candidate(scheme, bare_code, surface)`；若未固顶则调用 `forget_user_habit_for_scheme` 清理简体规范与原字面习惯 |
-| `Delete` | `MohuZrm` 多字词：`屏蔽「词」（全局）`；`Tiger` / `MohuZrm` 单字：`隐藏「词」`；无有效编码时：`忘记「词」习惯` | `MohuZrm` 多字词走全局屏蔽 `hide_candidate(MohuZrm, None, surface)`（通配 `*`）；`Tiger` 与 `MohuZrm` 单字走单码隐藏 `hide_candidate(scheme, Some(bare_code), surface)`；两者均同步调用 `forget_user_habit_for_scheme` 清理旧习惯。唯一候选时在右键菜单内禁用以防误藏空列表 |
-| `HideHere` | `仅在此编码下隐藏`（仅 `MohuZrm` 多字词且存在有效 `bare_code`） | 仅调用单码 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽、不清理其他编码习惯 |
+| `MoveTop` | `置顶到第 1 位` | `OverrideMenuOp::PinAt(1)` → `pin_candidate_at(scheme, bare_code, surface, 1)`（仅对正常 `DualTrack` 完整候选提供，当前已置顶时带勾选态） |
+| `PinAt(n)` | `固定到第 N 位` → `第 1..page_size 位` | `OverrideMenuOp::PinAt(n)` → `pin_candidate_at(scheme, bare_code, surface, n)`（校验 `1..=20`，命中当前位次时带勾选态） |
+| `Reset` | 已固顶时显示 `取消固顶（第 N 位）`；未固顶时显示 `忘记「词」习惯` | 已固顶走 `OverrideMenuOp::Unpin`；未固顶走 `OverrideMenuOp::ForgetHabit` 清理简体规范、原字面及正增益单字习惯 |
+| `Delete` | `MohuZrm` 多字词：`屏蔽「词」（全局）`；`Tiger` / `MohuZrm` 单字：`隐藏「词」`；无有效编码时：`忘记「词」习惯` | `MohuZrm` 多字词走 `OverrideMenuOp::HideGlobal`（通配 `*`）；`Tiger` 与 `MohuZrm` 单字走 `OverrideMenuOp::HideAtCode`（单码隐藏）；**均仅写 `Hide` 覆盖，不额外清空无关编码的精确 `Pin`/学习习惯**。唯一候选时在右键菜单内禁用以防误藏空列表 |
+| `HideHere` | `仅在此编码下隐藏`（仅 `MohuZrm` 多字词且存在有效 `bare_code`） | `OverrideMenuOp::HideAtCode` → 单码 `hide_candidate(MohuZrm, Some(bare_code), surface)`，不触发全局 `*` 屏蔽 |
 
-- **编码提取与状态安全**：打开右键菜单时在 `CoordState` 捕获完整 `CandidateMenuTarget`（防止后台 Stage-2 重排移位误操作），从当前 `SessionSnapshot` + `CandidateView` 提取无前缀小写 ASCII `bare_code`（`1..=24` 字符，且经过 `filter::traditional_to_simplified` 规范比对简繁一致）；处于隔空补码态（`AmendPhase != Normal`）时仅保留「复制」，对空码/非 `DualTrack`/超长码优雅兜底、零 panic。
+- **编码提取与状态安全**：打开右键菜单时在 `CoordState` 捕获冻结的 `CandidateOverrideTarget`（防止后台 Stage-2 重排移位误操作），从当前 `SessionSnapshot` + `CandidateView` 提取无前缀小写 ASCII `bare_code`（`1..=24` 字符，且经过 `filter::traditional_to_simplified` 规范比对简繁一致）；处于隔空补码态（`AmendPhase != Normal`）时仅保留「复制」，对空码/非 `DualTrack`/超长码优雅兜底、零 panic。
 - **所见即所得即时刷新**：所有 `Pin` / `Unpin` / `Hide` / `Reset` 变更成功后立即调用 `host.snapshot(session_id)`（置顶到靠前页时同步翻回目标页），重置 `selected = 0`、`hover = -1` 并推送最新 `UiCommand::UpdateCandidates` 与操作提示 Toast。
-- 主菜单「输入方案 / 扩展词库包 / 显示编码栏 / 候选窗主题」保持三端自绘菜单与 macOS IMK 系统菜单一致。
+- 主菜单「输入方案 / 扩展词库包 / 显示编码栏 / 候选窗主题」统一由 `build_self_drawn_main_menu` + `MenuKind::{to,from}_menu_id()` 驱动，保持三端自绘菜单、macOS IMK 系统菜单与 Linux Fcitx5 原生菜单（`wind_linux/include/Menu.h`）ID 严格同源。
 
 ---
 
@@ -241,8 +241,8 @@ Wave 3 候选栏硬控（`SQLite` v6 `candidate_overrides` + `.tigersync` v5 墓
      - 空缓冲 `Tab` / `←` / `→` / `↑` / `↓` / `Space` / `Enter` / `Esc` / `1-9` / `-` / `=` 全部 `PassThrough`；
      - 预编辑正常态与补码态全路由（含 `Space` 在补码态 `selected > 0` 时仍走整句上屏、`Shift+Tab` 反向翻页、`-`/`=` 补码态不顶屏）；
      - 端到端隔空补码（`Tab -> aux1 -> Space` / `Tab -> aux1 -> aux2 -> Space`、`Left` 锁格选字、`diff_ranges` 投影含 CJK Ext B–G 四字节字符、`PreeditView` 胶囊与告警投影）；
-     - 两阶段 `poll_refined_unacked` -> `UiCommand::UpdateCandidates(refined_ack)` -> `UiEvent::RefinedRendered` -> `ack_refined` 反竞态验证（含未回执时续打不被误拦截、过期回执无副作用、高亮按 `cand.text` 追踪与 `hover` 钳制）；
-     - `wind-scene` Diff 着色与结构化预编辑渲染单测 + 全量 golden 快照零回归、`wind-ipc` `diag_snapshot_head_layout_is_frozen` 零变更。
+     - 两阶段 `poll_refined_unacked` -> `UiCommand::UpdateCandidates(refined_ack)` -> `UiEvent::RefinedRendered` -> `ack_refined` 反竞态验证（含未回执时续打不被误拦截、未回执预选保护、过期回执无副作用、高亮按 `cand.text` 追踪与 `hover` 钳制）；
+     - `wind-scene` Diff 着色与结构化预编辑渲染单测、`wind-ipc` `diag_snapshot_head_layout_is_frozen` 零变更。
 2. **原生 C++ 单测**：
-   - Linux Fcitx5：`make -j4 -C platform/wind/wind_linux test`（含 `ISO_Left_Tab` 修饰位回归）；
-   - Windows TSF 无头策略测试：`g++ -std=c++17 -Wall -Wextra -Iplatform/wind/wind_tsf/include` 编译运行 `session_key_policy_test.cpp` 与既有 `space_key_policy_test.cpp` / `number_key_policy_test.cpp` 等全部纯头文件策略单测。
+   - Linux Fcitx5：`cmake -S platform/wind/wind_linux -B platform/wind/wind_linux/build-ci -DWIND_BUILD_ADDON=OFF && cmake --build platform/wind/wind_linux/build-ci --parallel && ctest --test-dir platform/wind/wind_linux/build-ci --output-on-failure`（含 `ISO_Left_Tab` 修饰位、`Menu.h` 规范 ID 同步与 `protocol_sync_test`）；
+   - Windows TSF 无头策略测试：CMake `-DWIND_TSF_BUILD_DLL=OFF -DWIND_TSF_TESTS=ON` 编译运行 `session_key_policy_test` 与全部纯头文件策略单测。

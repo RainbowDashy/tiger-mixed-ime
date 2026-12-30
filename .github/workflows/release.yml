@@ -594,10 +594,10 @@ jobs:
             if ($n -lt 8) { return $false }
             $magic = [System.Text.Encoding]::ASCII.GetString($buf).TrimEnd([char]0)
             if ($kind -eq "fivegram") {
-              return ($magic -in @("TGRLM06", "TGRLM05", "TGRLM04", "TCSKNM03"))
+              return ($magic -eq "TGRLM06")
             }
             if ($kind -eq "neural") {
-              return ($magic -in @("TGRNN03", "TGRNN02", "TGRNN01"))
+              return ($magic -eq "TGRNN03")
             }
             return $false
           }
@@ -642,31 +642,21 @@ jobs:
             if ($tier -eq "20l") {
               $fgPath = Resolve-CachedModel "fivegram" @(
                 "tiger-fivegram-tgrlm06-max.bin",
-                "tiger-fivegram-trie98m.bin",
-                "tiger-fivegram-trie48m.bin"
+                "tiger-fivegram-tgrlm06-25m.bin",
+                "tiger-fivegram-tgrlm06-21m.bin"
               )
               $nnPath = Resolve-CachedModel "neural" @(
-                "tiger-qwen3-tgrnn03-20l.tgrnn",
-                "tiger-qwen3-16l-768.tgrnn",
-                "tiger-qwen3-0.6b-16l.tgrnn"
+                "tiger-qwen3-tgrnn03-20l.tgrnn"
               )
             } else {
               $fgPath = Resolve-CachedModel "fivegram" @(
                 "tiger-fivegram-tgrlm06-max.bin",
                 "tiger-fivegram-tgrlm06-25m.bin",
-                "tiger-fivegram-tgrlm06-21m.bin",
-                "tiger-fivegram-trie25m.bin",
-                "tiger-fivegram-trie48m.bin",
-                "tiger-fivegram-trie35m.bin"
+                "tiger-fivegram-tgrlm06-21m.bin"
               )
               $nnPath = Resolve-CachedModel "neural" @(
                 "tiger-qwen3-tgrnn03-10l.tgrnn",
-                "tiger-qwen3-tgrnn03-12l.tgrnn",
-                "tiger-qwen-bpe-8l-v3.tgrnn",
-                "tiger-qwen-bpe-10l.tgrnn",
-                "tiger-qwen-bpe-8l.tgrnn",
-                "tiger-micro-6l.tgrnn",
-                "tiger-micro-4l.tgrnn"
+                "tiger-qwen3-tgrnn03-12l.tgrnn"
               )
             }
 
@@ -1323,16 +1313,10 @@ jobs:
             magic="$(head -c 8 "$path" 2>/dev/null | tr -d '\0')"
             case "$kind" in
               fivegram)
-                case "$magic" in
-                  TGRLM06|TGRLM05|TGRLM04|TCSKNM03) return 0 ;;
-                  *) return 1 ;;
-                esac
+                [ "$magic" = "TGRLM06" ]
                 ;;
               neural)
-                case "$magic" in
-                  TGRNN03|TGRNN02|TGRNN01) return 0 ;;
-                  *) return 1 ;;
-                esac
+                [ "$magic" = "TGRNN03" ]
                 ;;
               *) return 1 ;;
             esac
@@ -1453,28 +1437,18 @@ jobs:
             if [ "$tier" = "20l" ]; then
               fg_file="$(resolve_cached_model fivegram \
                 tiger-fivegram-tgrlm06-max.bin \
-                tiger-fivegram-trie98m.bin \
-                tiger-fivegram-trie48m.bin)"
+                tiger-fivegram-tgrlm06-25m.bin \
+                tiger-fivegram-tgrlm06-21m.bin)"
               nn_file="$(resolve_cached_model neural \
-                tiger-qwen3-tgrnn03-20l.tgrnn \
-                tiger-qwen3-16l-768.tgrnn \
-                tiger-qwen3-0.6b-16l.tgrnn)"
+                tiger-qwen3-tgrnn03-20l.tgrnn)"
             else
               fg_file="$(resolve_cached_model fivegram \
                 tiger-fivegram-tgrlm06-max.bin \
                 tiger-fivegram-tgrlm06-25m.bin \
-                tiger-fivegram-tgrlm06-21m.bin \
-                tiger-fivegram-trie25m.bin \
-                tiger-fivegram-trie48m.bin \
-                tiger-fivegram-trie35m.bin)"
+                tiger-fivegram-tgrlm06-21m.bin)"
               nn_file="$(resolve_cached_model neural \
                 tiger-qwen3-tgrnn03-10l.tgrnn \
-                tiger-qwen3-tgrnn03-12l.tgrnn \
-                tiger-qwen-bpe-8l-v3.tgrnn \
-                tiger-qwen-bpe-10l.tgrnn \
-                tiger-qwen-bpe-8l.tgrnn \
-                tiger-micro-6l.tgrnn \
-                tiger-micro-4l.tgrnn)"
+                tiger-qwen3-tgrnn03-12l.tgrnn)"
             fi
             package_tier "$tier" "$fg_file" "$nn_file" &
             pkg_pids+=("$!")
