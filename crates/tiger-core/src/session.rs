@@ -4376,8 +4376,8 @@ impl Session {
         let mut any_in_bounds = false;
         let mut chosen_rc: Option<ResegmentCandidate> = None;
         for (l_idx, r_idx) in [
-            (i + 1 < top1.spans.len()).then_some((i, i + 1)),
-            (i > 0).then_some((i - 1, i)),
+            (i + 1 < top1.spans.len()).then(|| (i, i + 1)),
+            i.checked_sub(1).map(|prev| (prev, i)),
         ]
         .into_iter()
         .flatten()
