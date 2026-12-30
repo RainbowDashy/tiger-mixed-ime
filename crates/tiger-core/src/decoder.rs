@@ -2220,13 +2220,6 @@ fn decode_lattice_impl(
         });
     }
     candidates.extend(partial_candidates);
-    inject_embedded_draft_runner_up(
-        &env,
-        used_two_code_pass,
-        full_dual_code,
-        total_keys,
-        &mut candidates,
-    );
     if extras.amend_constraints.is_empty() {
         if let Some(fp_table) = extras.fast_phrases {
             apply_fast_phrases(
@@ -2235,10 +2228,25 @@ fn decode_lattice_impl(
             );
         }
     }
-    if store.has_candidate_overrides() {
-        apply_candidate_overrides(
+    let has_overrides = store.has_candidate_overrides();
+    let prev_top0_before_overrides = has_overrides.then(|| candidates.first().map(|c| c.text.clone())).flatten();
+    if has_overrides {
+        apply_candidate_hides(
+            full_dual_code, total_keys, active_scheme, config, store, &mut candidates,
+        );
+    }
+    inject_embedded_draft_runner_up(
+        &env,
+        used_two_code_pass,
+        full_dual_code,
+        total_keys,
+        &mut candidates,
+    );
+    if has_overrides {
+        apply_candidate_pins_and_finalize(
             full_dual_code, total_keys, active_scheme, config, dict, lm, store,
             extras.amend_constraints.is_empty(), scan.trailing_empty_verbatim, scan.trailing_empty_pinyin,
+            prev_top0_before_overrides.as_deref(),
             &mut candidates, &mut preedit_segments,
         );
     }
@@ -2642,8 +2650,26 @@ fn synthesize_pinned_candidate(
     }
 }
 
+fn apply_candidate_hides(
+    full_dual_code: Option<&str>,
+    total_keys: usize,
+    scheme: InputScheme,
+    config: &DecodeConfig,
+    store: &UserStore,
+    candidates: &mut Vec<CandidateView>,
+) {
+    let len_before_hide = candidates.len();
+    candidates.retain(|c| {
+        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
+    });
+    if candidates.len() < len_before_hide {
+        let full_len = candidates.iter().take_while(|c| c.consumed_keys == total_keys).count();
+        recompute_softmax_confidences(&mut candidates[..full_len]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_candidate_overrides(
+fn apply_candidate_pins_and_finalize(
     full_dual_code: Option<&str>,
     total_keys: usize,
     scheme: InputScheme,
@@ -2654,17 +2680,10 @@ fn apply_candidate_overrides(
     allow_pins: bool,
     trailing_empty_verbatim: bool,
     trailing_empty_pinyin: bool,
+    prev_top0_text: Option<&str>,
     candidates: &mut Vec<CandidateView>,
     preedit_segments: &mut Vec<PreeditSegment>,
 ) {
-    let prev_top0_text = candidates.first().map(|c| c.text.clone());
-    let len_before_hide = candidates.len();
-    candidates.retain(|c| {
-        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
-    });
-    let hid_any = candidates.len() < len_before_hide;
-    let mut recomputed_conf = false;
-
     if let Some(keys) = full_dual_code.filter(|_| allow_pins) {
         let pins = store.active_pins_for_code(scheme, keys);
         if !pins.is_empty() {
@@ -2701,6 +2720,7 @@ fn apply_candidate_overrides(
                 }
                 let mut cand = match matched {
                     Some(mut c) => {
+                        c.is_synthetic_draft = false;
                         if c.comment.is_none() { c.comment = Some("📌".into()); }
                         c
                     }
@@ -2756,16 +2776,10 @@ fn apply_candidate_overrides(
             recompute_softmax_confidences(&mut merged_full);
             merged_full.extend(partial_cands);
             *candidates = merged_full;
-            recomputed_conf = true;
         }
     }
 
-    if hid_any && !recomputed_conf {
-        let full_len = candidates.iter().take_while(|c| c.consumed_keys == total_keys).count();
-        recompute_softmax_confidences(&mut candidates[..full_len]);
-    }
-
-    if candidates.first().map(|c| c.text.as_str()) != prev_top0_text.as_deref() {
+    if candidates.first().map(|c| c.text.as_str()) != prev_top0_text {
         if let Some(top0) = candidates.first().filter(|c| !c.spans.is_empty()) {
             *preedit_segments = rebuild_preedit_segments_from_top1(
                 &top0.spans, trailing_empty_verbatim, trailing_empty_pinyin,
@@ -3212,7 +3226,7 @@ fn populate_dual_edges(
             && (!no_pack_en
                 || !tail_all_lower
                 || env.lexicon.has_prefix(&keys[start..start + 2]));
-        let mut projected_entities: Vec<(String, String, f64, u32)> = Vec::new();
+        let mut projected_entities: Vec<(String, String, usize, f64, u32)> = Vec::new();
         if !env.two_code_pass
             && has_personal_entities
             && start + 4 <= max_end
@@ -3228,7 +3242,13 @@ fn populate_dual_edges(
                 .lookup_personal_entities_by_first2_prefix_with_half_life_ticks(
                     &prefix_key,
                     env.config.habit_half_life_ticks,
-                );
+                )
+                .into_iter()
+                .filter_map(|(rc, surf, w, conf)| {
+                    let plen = surf.chars().count();
+                    (2..=6).contains(&plen).then_some((rc, surf, plen, w, conf))
+                })
+                .collect();
             if env.scheme == InputScheme::Tiger {
                 let mut first_chars: Vec<char> = Vec::new();
                 for (_, entry) in env.dict.active_entries(first2, false) {
@@ -3238,7 +3258,7 @@ fn populate_dual_edges(
                 }
                 if !first_chars.is_empty() {
                     let mut extended = false;
-                    for item in env
+                    for (rc, surf, w, conf) in env
                         .store
                         .lookup_personal_entities_by_first_chars_with_half_life_ticks(
                             InputScheme::Tiger,
@@ -3246,18 +3266,22 @@ fn populate_dual_edges(
                             env.config.habit_half_life_ticks,
                         )
                     {
+                        let plen = surf.chars().count();
+                        if !(2..=6).contains(&plen) {
+                            continue;
+                        }
                         if !projected_entities
                             .iter()
-                            .any(|(rc, surf, _, _)| rc == &item.0 && surf == &item.1)
+                            .any(|(erc, esurf, _, _, _)| erc == &rc && esurf == &surf)
                         {
-                            projected_entities.push(item);
+                            projected_entities.push((rc, surf, plen, w, conf));
                             extended = true;
                         }
                     }
                     if extended {
                         projected_entities.sort_by(|a, b| {
-                            b.2.total_cmp(&a.2)
-                                .then_with(|| b.3.cmp(&a.3))
+                            b.3.total_cmp(&a.3)
+                                .then_with(|| b.4.cmp(&a.4))
                                 .then_with(|| a.0.cmp(&b.0))
                                 .then_with(|| a.1.cmp(&b.1))
                         });
@@ -3647,32 +3671,40 @@ fn populate_dual_edges(
                     .store
                     .lookup_personal_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks);
                 let mut emitted_surfaces: Vec<String> = Vec::new();
-                let mut emit_entity_edge = |surface: String, weight: f64, confirmations: u32, require_dict_chars: bool| {
-                    if emitted_surfaces.iter().any(|s| s == &surface) {
+                let mut emit_entity_edge = |surface: &str, weight: f64, confirmations: u32, require_dict_chars: bool| {
+                    let mut chars_buf = ['\0'; 6];
+                    let mut plen = 0usize;
+                    for ch in surface.chars() {
+                        if plen >= 6 {
+                            return;
+                        }
+                        chars_buf[plen] = ch;
+                        plen += 1;
+                    }
+                    if plen < 2 || slen < 2 * plen || slen > 4 * plen {
                         return;
                     }
-                    if is_edge_hidden_pre_dp(env, slice, &surface, g_start, g_end, total_keys) {
+                    if emitted_surfaces.iter().any(|s| s == surface) {
                         return;
                     }
-                    let chars: Vec<char> = surface.chars().collect();
-                    let plen = chars.len();
-                    if !(2..=6).contains(&plen) || slen < 2 * plen || slen > 4 * plen {
+                    if is_edge_hidden_pre_dp(env, slice, surface, g_start, g_end, total_keys) {
                         return;
                     }
+                    let chars = &chars_buf[..plen];
                     if require_dict_chars && !chars.iter().all(|&c| env.dict.contains_char(c)) {
                         return;
                     }
                     // P1-4a Gate 1: confirmed (`!is_draft`) personal entities may align through
                     // `cruise_only_prefix` (preserving `Tiger jx:您` rejection).
                     let Some(steps) = align_personal_entity_steps(
-                        slice, &chars, env.dict, total_keys, env.two_code_pass, has_fivegram, env.lm, env.config, true,
+                        slice, chars, env.dict, total_keys, env.two_code_pass, has_fivegram, env.lm, env.config, true,
                     ) else {
                         return;
                     };
                     if has_unlocked_nin_step(env.scheme, slice, &steps[..plen]) {
                         return;
                     }
-                    let is_known_phrase = env.lm.is_partitionable_known_phrase(&chars, Some(env.pack_overlay));
+                    let is_known_phrase = env.lm.is_partitionable_known_phrase(chars, Some(env.pack_overlay));
                     let raw_boost = (env.config.user_learning_scale * weight).max(0.0);
                     let (entity_user_boost, standalone_topup) = if is_known_phrase {
                         // Static known words (`排查`, `费劲`, `公历`, `期盼`): 0.0 context-free DP boost
@@ -3694,9 +3726,10 @@ fn populate_dual_edges(
                     let intrinsic = entity_user_boost + steps[..plen].iter().map(|st| {
                         env.dict.fallback_unigram_ln_prob(st.ch) + st.tier_delta + st.rank_penalty + char_rew
                     }).sum::<f64>();
-                    emitted_surfaces.push(surface.clone());
+                    let owned_surface = surface.to_string();
+                    emitted_surfaces.push(owned_surface.clone());
                     dst.push(CandidateEdge::new(
-                        g_start, g_end, slice, surface, steps[0].kind, steps[0].dict_rank as usize,
+                        g_start, g_end, slice, owned_surface, steps[0].kind, steps[0].dict_rank as usize,
                         intrinsic, None,
                         EdgePayload::ZhPhrase {
                             steps: Box::new(steps),
@@ -3711,14 +3744,14 @@ fn populate_dual_edges(
                     ));
                 };
                 for (surface, weight, confirmations) in exact_hits {
-                    emit_entity_edge(surface, weight, confirmations, false);
+                    emit_entity_edge(surface.as_str(), weight, confirmations, false);
                 }
                 if !env.two_code_pass && !projected_entities.is_empty() {
-                    for (ent_raw_code, surface, weight, confirmations) in &projected_entities {
-                        if ent_raw_code == &ent_key {
+                    for (ent_raw_code, surface, plen, weight, confirmations) in &projected_entities {
+                        if slen < 2 * *plen || slen > 4 * *plen || ent_raw_code == &ent_key {
                             continue;
                         }
-                        emit_entity_edge(surface.clone(), *weight, *confirmations, true);
+                        emit_entity_edge(surface.as_str(), *weight, *confirmations, true);
                     }
                 }
             }
@@ -8403,5 +8436,27 @@ mod tests {
         fx.store.hide_candidate(InputScheme::Tiger, Some("mztcqnsw"), "奇蛋物语").unwrap();
         let out_hidden = fx.decode_keys("zftjkjlemztcqnsw");
         assert!(out_hidden.candidates.iter().all(|c| c.text != "昨天看了奇蛋物语"));
+        fx.store.unhide_candidate(InputScheme::Tiger, Some("mztcqnsw"), "奇蛋物语").unwrap();
+
+        // 8. P1-1 Guard: Hiding original `#1` (`昨天看了起淡无语`) MUST NEVER allow the synthesized
+        //    1-hit embedded draft (`is_synthetic_draft = true`) to slide into `#1`; a surviving
+        //    non-hidden candidate takes `#1`, and `Pin` at `#2` strictly outranks the draft (`Pin > Draft`).
+        // Re-stage draft after step 7's Hide (Hide purges matching drafts per never-resurrect).
+        fx.store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(2.5), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+        fx.store.hide_candidate(InputScheme::Tiger, Some("zftjkjlemztcqnsw"), "昨天看了起淡无语").unwrap();
+        let out_hide_top1 = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(out_hide_top1.candidates.iter().all(|c| c.text != "昨天看了起淡无语"));
+        assert!(!out_hide_top1.candidates.is_empty());
+        assert_ne!(out_hide_top1.candidates[0].text, "昨天看了奇蛋物语");
+        assert!(!out_hide_top1.candidates[0].is_synthetic_draft, "1-hit synthetic draft must never slide to #1 when #1 is hidden");
+        assert_eq!(out_hide_top1.candidates[1].text, "昨天看了奇蛋物语");
+        assert!(out_hide_top1.candidates[1].score < out_hide_top1.candidates[0].score);
+
+        // Pin at slot #2 strictly preserves `Pin > Draft`.
+        fx.store.pin_candidate_at(InputScheme::Tiger, "zftjkjlemztcqnsw", "昨天看了固顶词组", 2).unwrap();
+        let out_pin2 = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(!out_pin2.candidates[0].is_synthetic_draft);
+        assert_eq!(out_pin2.candidates[1].text, "昨天看了固顶词组");
+        assert_eq!(out_pin2.candidates[2].text, "昨天看了奇蛋物语");
     }
 }

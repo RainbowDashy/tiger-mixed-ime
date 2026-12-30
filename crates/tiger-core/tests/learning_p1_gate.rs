@@ -961,10 +961,30 @@ fn step1_real_tgrnn03_10l_seams_end_to_end() {
     assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).is_empty());
     assert!(eng.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
 
-    // Seam 1B: MohuZrm synthesized embedded draft promotion (`is_synthetic_draft`) flips both long & standalone.
+    // Seam 1B: MohuZrm synthesized embedded draft promotion (`is_synthetic_draft`):
+    //   1) Cross-regime (staged in 4-code, promoted in 2-code) strictly respects `CROSS_REGIME_JUMP_CAP_NATS` (<= 2.20);
+    //   2) Same-regime (staged in 2-code) uses `staged_jump.max(2.2)` (weight >= 4.0) and flips both long & standalone!
+    let key_mqd = format!("{MOHU_ZRM_CODE_PREFIX}qidjwuyu");
     let mut ms_stage = Session::new(mcfg.clone());
     assert_eq!(type_keys(&mut ms_stage, &eng, "qimzdjtcwuqnyusw").candidates[0].text, "奇蛋物语");
     ms_stage.handle_key(&eng, KeyAction::Space);
+    let mut ms_cross = Session::new(mcfg.clone());
+    let msnap_cross = type_keys(&mut ms_cross, &eng, "ufmeuihbllkjqidjwuyu");
+    assert_eq!(msnap_cross.candidates[1].text, "什么时候来看奇蛋物语");
+    assert!(msnap_cross.candidates[1].is_synthetic_draft);
+    assert_eq!(ms_cross.handle_key(&eng, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("什么时候来看奇蛋物语"));
+    let cross_w = eng.user_store().lookup_personal_entities_with_half_life_ticks(&key_mqd, 10_000)
+        .into_iter().find(|(s, _, _)| s == "奇蛋物语").map(|(_, w, _)| w).unwrap_or(0.0);
+    assert!(
+        cross_w <= tiger_store::CROSS_REGIME_JUMP_CAP_NATS + 1e-6,
+        "cross-regime synthesized draft must respect CROSS_REGIME_JUMP_CAP_NATS (<= 2.20), got {cross_w:.3}"
+    );
+    ms_cross.handle_key(&eng, KeyAction::Backspace);
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&key_mqd, 10_000).is_empty());
+    eng.forget_user_habit_for_scheme("奇蛋物语", Some(InputScheme::MohuZrm)).unwrap();
+
+    // Same-regime 2-code synthesized draft (`regime_tag == 0` / same regime) -> weight >= 4.0 -> flips both long & standalone.
+    eng.user_store().record_draft_or_promote_with_half_life_ticks(&key_mqd, "奇蛋物语", Some(0.0), 10_000);
     let mut ms2 = Session::new(mcfg.clone());
     let msnap2 = type_keys(&mut ms2, &eng, "ufmeuihbllkjqidjwuyu");
     assert_eq!(msnap2.candidates[1].text, "什么时候来看奇蛋物语");
@@ -974,7 +994,6 @@ fn step1_real_tgrnn03_10l_seams_end_to_end() {
     assert_eq!(type_keys(&mut Session::new(mcfg.clone()), &eng, "qidjwuyu").candidates[0].text, "奇蛋物语");
     assert_prefix_reuse_bit_exact(&eng, &mcfg, "ufmeuihbllkjqidjwuyu");
     ms2.handle_key(&eng, KeyAction::Backspace);
-    let key_mqd = format!("{MOHU_ZRM_CODE_PREFIX}qidjwuyu");
     assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&key_mqd, 10_000).is_empty());
     assert!(eng.user_store().has_active_draft_phrase(&key_mqd, "奇蛋物语"));
 

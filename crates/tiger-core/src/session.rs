@@ -2626,6 +2626,13 @@ impl Session {
                 self.pinned_patches.retain(|p| p.raw_key_range.end <= new_total_keys);
                 if self.pinned_patches.is_empty() {
                     self.amend_initial_base_spans = None;
+                } else if let Some(base) = self.amend_initial_base_spans.as_mut() {
+                    let b_ivs = compute_span_key_intervals(base);
+                    let keep_len = b_ivs.iter().take_while(|iv| iv.end <= new_total_keys).count();
+                    base.truncate(keep_len);
+                    if base.is_empty() {
+                        self.amend_initial_base_spans = None;
+                    }
                 }
                 for p in &mut self.pinned_patches {
                     if p.cascade_merge.as_ref().is_some_and(|cm| cm.merged_raw_range.end > new_total_keys) {
@@ -4842,6 +4849,9 @@ impl Session {
                 .unwrap_or_default();
             let before_len = self.pinned_patches.len();
             self.pinned_patches.retain(|p| new_ivs.iter().any(|iv| iv == &p.raw_key_range));
+            if self.pinned_patches.is_empty() {
+                self.amend_initial_base_spans = None;
+            }
             if self.pinned_patches.len() != before_len {
                 new_decoded = decode_locked_no_fp(self, &mut full_cache);
             }
@@ -5228,11 +5238,7 @@ impl<'a> CommitLearningPlanner<'a> {
         }
         let base_ivs = compute_span_key_intervals(base_spans);
         let (raw_lo, raw_hi) = (self.chosen_intervals[range.start].0, self.chosen_intervals[range.end - 1].1);
-        let b_lo = base_ivs.iter().position(|iv| iv.start == raw_lo)?;
-        let b_hi = base_ivs.iter().position(|iv| iv.end == raw_hi)? + 1;
-        (b_lo < b_hi).then(|| {
-            base_spans[b_lo..b_hi].iter().map(|sp| sp.surface.as_str()).collect()
-        })
+        align_initial_base_surface_checked(base_spans, &base_ivs, &self.chosen.spans[range.clone()], raw_lo, raw_hi)
     }
 
     fn amend_pre_surface_for_range(&self, range: Range<usize>) -> Option<(String, Option<f64>)> {
@@ -5516,17 +5522,21 @@ impl<'a> CommitLearningPlanner<'a> {
                 if !(baseline_diff.is_some() || pending_diff.is_some() || had_long_code || amend_diff.is_some()) { continue; }
                 let incoming_jump = if baseline_diff.is_some() {
                     if self.chosen.genuine_score.is_none() && self.chosen.is_synthetic_draft {
-                        let staged_jump = self
-                            .engine
-                            .store
-                            .active_draft_pending_jump_at_offset(
-                                &canon_key,
-                                &surf_buf,
-                                1,
-                                self.regime_tag,
-                            )
-                            .unwrap_or(0.0);
-                        Some(staged_jump.max(2.2))
+                        match self.engine.store.active_draft_pending_jump_at_offset(
+                            &canon_key,
+                            &surf_buf,
+                            1,
+                        ) {
+                            Some((staged_jump, draft_regime_tag))
+                                if draft_regime_tag == 0 || draft_regime_tag == self.regime_tag =>
+                            {
+                                Some(staged_jump.max(2.2))
+                            }
+                            // Cross-regime synthesized draft has no genuine score measurement:
+                            // pass `None` so `apply_draft_or_promote_opts` enforces `CROSS_REGIME_JUMP_CAP_NATS`.
+                            Some(_) => None,
+                            None => Some(self.override_total_jump),
+                        }
                     } else {
                         Some(self.override_total_jump)
                     }
@@ -6208,6 +6218,31 @@ fn segment_key_bounds(segments: &[LatticeSegment]) -> Vec<Range<usize>> {
     out
 }
 
+fn align_initial_base_surface_checked(
+    base_spans: &[SpanDebug],
+    base_ivs: &[Range<usize>],
+    chosen_slice: &[SpanDebug],
+    rk_start: usize,
+    rk_end: usize,
+) -> Option<String> {
+    let b_lo = base_ivs.iter().position(|iv| iv.start == rk_start)?;
+    let b_hi = base_ivs.iter().position(|iv| iv.end == rk_end)? + 1;
+    if b_lo >= b_hi {
+        return None;
+    }
+    let norm_concat = |spans: &[SpanDebug]| -> String {
+        let mut out = String::new();
+        for sp in spans {
+            out.push_str(&normalize_bare_code(&sp.raw_code));
+        }
+        out
+    };
+    if norm_concat(&base_spans[b_lo..b_hi]) != norm_concat(chosen_slice) {
+        return None;
+    }
+    Some(base_spans[b_lo..b_hi].iter().map(|sp| sp.surface.as_str()).collect())
+}
+
 fn project_pinned_patches_to_amends(
     patches: &[PinnedPatch],
     chosen_spans: &[SpanDebug],
@@ -6231,9 +6266,7 @@ fn project_pinned_patches_to_amends(
             return None;
         }
         let (rk_start, rk_end) = (chosen_ivs[sr.start].start, chosen_ivs[sr.end - 1].end);
-        let b_lo = b_ivs.iter().position(|iv| iv.start == rk_start)?;
-        let b_hi = b_ivs.iter().position(|iv| iv.end == rk_end)? + 1;
-        (b_lo < b_hi).then(|| base_spans[b_lo..b_hi].iter().map(|sp| sp.surface.as_str()).collect())
+        align_initial_base_surface_checked(base_spans, b_ivs, &chosen_spans[sr.clone()], rk_start, rk_end)
     };
 
     let mut sorted_patches: Vec<&PinnedPatch> = patches.iter().collect();
@@ -7649,5 +7682,168 @@ mod tests {
             assert!(eng_ah.store.lookup_personal_entities_with_half_life_ticks("mabc", 10_000).iter().any(|(s, _, _)| s == "马标"));
             assert!(eng_ah.store.lookup_personal_entities_with_half_life_ticks(forbidden_code, 10_000).is_empty(), "must never absorb left words into {forbidden_code}");
         }
+    }
+
+    #[test]
+    fn test_p1_2_amend_initial_base_spans_truncated_on_bs_raw_code_checked_and_cleared_on_locked_delete() {
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "我\t900000\twopd\n想\t900000\txdmx\n吃\t900000\tiikq\n",
+            "差\t800000\tiaag\n茶\t600000\tialj\n",
+            "价\t800000\tjwrr\n加\t750000\tjwlk\n夹\t500000\tjwhh\n",
+            "新\t800000\txnlj\n薪\t700000\txnlc\n心\t750000\txndd\n",
+            "卷\t800000\tjrlj\n",
+            "包\t800000\tbcaa\n",
+        );
+        let mohu_lm = concat!(
+            "U\t我\t-3.5\nU\t想\t-4.0\nU\t吃\t-4.5\nU\t差\t-4.5\nU\t茶\t-5.5\n",
+            "U\t价\t-4.5\nU\t加\t-4.8\nU\t夹\t-6.5\nU\t新\t-4.5\nU\t薪\t-5.5\nU\t心\t-4.8\nU\t卷\t-6.5\nU\t包\t-5.0\n",
+            "B\t我想\t-1.0\nB\t想吃\t-1.0\nB\t吃差\t-1.8\nB\t差价\t-0.8\nB\t价新\t-1.5\n",
+            "B\t茶加\t-1.2\nB\t加薪\t-0.8\nB\t夹心\t-0.8\n",
+            "W\t我想\t2.0\nW\t想吃\t2.0\nW\t差价\t2.5\nW\t加薪\t2.5\nW\t夹心\t2.0\n",
+        );
+        let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+        let cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_smart_amend: true, enable_user_learning: true, ..DecodeConfig::default() };
+
+        // 1. Normal-mode Backspace truncates `amend_initial_base_spans` to surviving `new_total_keys`,
+        //    so retyping different tail keys (`bc` instead of `jr`) never leaks stale `卷` as rejected_surface.
+        let mut s = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut s, &eng, "woxdiiiajwxnjr").candidates[0].text, "我想吃差价新卷");
+        s.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 3 });
+        s.handle_key(&eng, KeyAction::Char { ch: 'l' });
+        s.handle_key(&eng, KeyAction::SelectCandidate { index: 1 });
+        assert_eq!(s.amend_initial_base_spans.as_ref().map(Vec::len), Some(7));
+        s.handle_key(&eng, KeyAction::Backspace);
+        assert_eq!(s.amend_initial_base_spans.as_ref().map(Vec::len), Some(6), "span ending past new_total_keys must be truncated");
+        s.handle_key(&eng, KeyAction::Backspace);
+        assert_eq!(s.amend_initial_base_spans.as_ref().map(Vec::len), Some(6));
+        assert!(feed_chars(&mut s, &eng, "bc").candidates[0].text.ends_with('包'));
+        s.handle_key(&eng, KeyAction::Space);
+        assert!(
+            eng.export_sync_snapshot().negative_feedback.iter().all(|nf| !nf.rejected_surface.contains('卷')),
+            "stale pre-BS tail `卷` must never leak into negative_feedback after retyping `bc`"
+        );
+
+        // 2. Direct normalized raw_code check: mismatched raw_code over identical key range returns None.
+        let mk_sp = |rc: &str, sf: &str| SpanDebug {
+            raw_code: rc.into(), surface: sf.into(), kind: SpanKind::Primary2, dict_rank: 1,
+            lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+            annotation: None, total_span_score: -5.0,
+        };
+        let old_base = vec![mk_sp("ia", "差"), mk_sp("jw", "价"), mk_sp("jr", "卷")];
+        let new_chosen = vec![mk_sp("ia", "茶"), mk_sp("jw", "夹"), mk_sp("bc", "包")];
+        let base_ivs = compute_span_key_intervals(&old_base);
+        assert_eq!(align_initial_base_surface_checked(&old_base, &base_ivs, &new_chosen[0..2], 0, 4).as_deref(), Some("差价"));
+        assert_eq!(align_initial_base_surface_checked(&old_base, &base_ivs, &new_chosen[0..3], 0, 6), None);
+
+        // 3. LockedFocus deleting the pinned span clears `amend_initial_base_spans` when `pinned_patches` empties.
+        let mut s_del = Session::new(cfg);
+        feed_chars(&mut s_del, &eng, "woxdiiiajwxnjr");
+        s_del.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 3 });
+        s_del.handle_key(&eng, KeyAction::Char { ch: 'l' });
+        s_del.handle_key(&eng, KeyAction::Char { ch: 'j' });
+        assert!(!s_del.pinned_patches.is_empty() && s_del.amend_initial_base_spans.is_some());
+        s_del.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 3 });
+        s_del.handle_key(&eng, KeyAction::Backspace);
+        assert!(s_del.pinned_patches.is_empty());
+        assert!(s_del.amend_initial_base_spans.is_none());
+    }
+
+    #[test]
+    fn test_p1_3_cross_regime_synthetic_draft_promotion_respects_cross_regime_cap() {
+        let dict_yaml = concat!(
+            "...\n",
+            "昨\t90000\tzf\n天\t90000\ttj\n看\t90000\tkj\n了\t90000\tle\n",
+            "起\t80000\tmz\n奇\t10000\tmz\n",
+            "淡\t80000\ttc\n蛋\t10000\ttc\n",
+            "无\t80000\tqn\n物\t10000\tqn\n",
+            "语\t80000\tsw\n",
+        );
+        let lm_tsv = concat!(
+            "U\t昨\t-3.0\nU\t天\t-3.0\nU\t看\t-3.0\nU\t了\t-2.5\n",
+            "U\t起\t-3.0\nU\t奇\t-9.0\nU\t淡\t-3.0\nU\t蛋\t-9.0\n",
+            "U\t无\t-3.0\nU\t物\t-9.0\nU\t语\t-3.0\n",
+            "B\t昨天\t-1.2\nB\t天看\t-1.5\nB\t看了\t-1.2\nB\t了起\t-1.5\nB\t起淡\t-1.5\nB\t淡无\t-1.5\nB\t无语\t-1.2\n",
+            "W\t昨天\t2.5\nW\t看了\t2.5\nW\t无语\t2.5\n",
+        );
+        let cfg = DecodeConfig { enable_user_learning: true, beam_width: 4, ..DecodeConfig::default() };
+
+        // A. Cross-regime synthesized embedded draft (staged under 5g+neural tag=23 with pending_jump=5.5,
+        //    promoted under 3g 2-code tag=1): MUST enforce `CROSS_REGIME_JUMP_CAP_NATS` (<= 2.20)!
+        let eng_cross = Engine::from_parts(dict_yaml, "", lm_tsv).unwrap();
+        let remote_tag = tiger_store::encode_regime_tag(true, true, true, 2);
+        let local_tag = engine_regime_tag(&eng_cross, true);
+        assert_ne!(remote_tag, local_tag);
+        eng_cross.store.apply_learning_commit_batch_detailed(
+            &LearningCommitBatch {
+                advance_tick: true,
+                actions: vec![LearningBatchAction::DraftOrPromote {
+                    raw_code: "mztcqnsw".into(),
+                    surface: "奇蛋物语".into(),
+                    jump_nats: Some(5.5),
+                    regime_tag: remote_tag,
+                    mode: tiger_store::DraftWriteMode::StageOnly,
+                    dependent_rejections: Vec::new(),
+                }],
+            },
+            10_000,
+        );
+        let mut s_cross = Session::new(cfg.clone());
+        let snap_cross = feed_chars(&mut s_cross, &eng_cross, "zftjkjlemztcqnsw");
+        assert_eq!(snap_cross.candidates[1].text, "昨天看了奇蛋物语");
+        assert!(snap_cross.candidates[1].is_synthetic_draft && snap_cross.candidates[1].genuine_score.is_none());
+        assert_eq!(
+            s_cross.handle_key(&eng_cross, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(),
+            Some("昨天看了奇蛋物语")
+        );
+        let cross_w = eng_cross
+            .store
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .into_iter()
+            .find(|(s, _, _)| s == "奇蛋物语")
+            .expect("cross-regime promoted entity")
+            .1;
+        assert!(
+            cross_w <= tiger_store::CROSS_REGIME_JUMP_CAP_NATS + 1e-6,
+            "cross-regime synthesized draft promotion bypassed CROSS_REGIME_JUMP_CAP_NATS ({}): got {cross_w}",
+            tiger_store::CROSS_REGIME_JUMP_CAP_NATS
+        );
+
+        // B. Same-regime synthesized embedded draft (`draft.regime_tag == local_tag`) with `pending_jump=5.5`
+        //    preserves full `staged_jump.max(2.2)` -> weight 6.500!
+        let eng_same = Engine::from_parts(dict_yaml, "", lm_tsv).unwrap();
+        eng_same.store.apply_learning_commit_batch_detailed(
+            &LearningCommitBatch {
+                advance_tick: true,
+                actions: vec![LearningBatchAction::DraftOrPromote {
+                    raw_code: "mztcqnsw".into(),
+                    surface: "奇蛋物语".into(),
+                    jump_nats: Some(5.5),
+                    regime_tag: local_tag,
+                    mode: tiger_store::DraftWriteMode::StageOnly,
+                    dependent_rejections: Vec::new(),
+                }],
+            },
+            10_000,
+        );
+        let mut s_same = Session::new(cfg);
+        let snap_same = feed_chars(&mut s_same, &eng_same, "zftjkjlemztcqnsw");
+        assert!(snap_same.candidates[1].is_synthetic_draft && snap_same.candidates[1].genuine_score.is_none());
+        s_same.handle_key(&eng_same, KeyAction::SelectCandidate { index: 2 });
+        let same_w = eng_same
+            .store
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .into_iter()
+            .find(|(s, _, _)| s == "奇蛋物语")
+            .expect("same-regime promoted entity")
+            .1;
+        assert!((same_w - 6.5).abs() < 1e-6, "same-regime synthesized draft should preserve staged 5.5 -> weight 6.5, got {same_w}");
+
+        // C. Defensive checks in `active_draft_pending_jump_at_offset`: hidden or already-confirmed returns None.
+        assert_eq!(eng_same.store.active_draft_pending_jump_at_offset("mztcqnsw", "奇蛋物语", 0), None);
+        eng_same.store.record_draft_or_promote_with_half_life_ticks("zftjkjle", "昨天看了", Some(3.0), 10_000);
+        assert!(eng_same.store.active_draft_pending_jump_at_offset("zftjkjle", "昨天看了", 0).is_some());
+        eng_same.store.hide_candidate(InputScheme::Tiger, Some("zftjkjle"), "昨天看了").unwrap();
+        assert_eq!(eng_same.store.active_draft_pending_jump_at_offset("zftjkjle", "昨天看了", 0), None);
     }
 }

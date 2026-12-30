@@ -1918,20 +1918,24 @@ impl HotCache {
         raw_code: &str,
         surface: &str,
         tick: u64,
-        regime_tag: u8,
-    ) -> Option<f64> {
+    ) -> Option<(f64, u8)> {
+        if self.is_raw_code_surface_hidden(raw_code, surface)
+            || self
+                .get_personal_entity(raw_code, surface)
+                .is_some_and(|p| p.confirmations > 0 && p.weight > 0.0)
+        {
+            return None;
+        }
         let s = self.draft_phrases.get(raw_code)?.get(surface)?;
         if s.hits == 0 || tick.saturating_sub(s.last_tick) > DRAFT_TTL_TICKS {
             return None;
         }
-        if !s.pending_jump.is_finite() || s.pending_jump <= 0.0 {
-            return None;
-        }
-        Some(if s.regime_tag == regime_tag {
+        let pending_jump = if s.pending_jump.is_finite() && s.pending_jump > 0.0 {
             s.pending_jump
         } else {
-            s.pending_jump.min(CROSS_REGIME_JUMP_CAP_NATS)
-        })
+            0.0
+        };
+        Some((pending_jump, s.regime_tag))
     }
 
     #[inline]
@@ -3760,8 +3764,7 @@ impl UserStore {
         raw_code: &str,
         surface: &str,
         tick_offset: u64,
-        regime_tag: u8,
-    ) -> Option<f64> {
+    ) -> Option<(f64, u8)> {
         if raw_code.is_empty() || surface.is_empty() {
             return None;
         }
@@ -3769,7 +3772,7 @@ impl UserStore {
         self.cache
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .active_draft_pending_jump(raw_code, surface, tick, regime_tag)
+            .active_draft_pending_jump(raw_code, surface, tick)
     }
 
     #[inline]
