@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 use tracing::{debug, info, warn};
-use wind_ipc::codec::{
-    decode_diag_snapshot, decode_focus_gained, decode_header, decode_input_state_report,
-};
+use wind_ipc::codec::{decode_focus_gained, decode_header, decode_input_state_report};
 use wind_ipc::protocol::*;
 
 /// UDS 最大并发客户端连接数，防止恶意或失控进程耗尽文件描述符与线程。
@@ -210,11 +208,6 @@ fn handle_uds_client(
                 r.reason,
                 r.input_scope_mask,
             );
-        }
-        if header.command == CMD_DIAG_SNAPSHOT
-            && let Ok(snap) = decode_diag_snapshot(&payload)
-        {
-            handler.handle_diag_snapshot(&snap);
         }
     }
     handler.handle_client_disconnected();

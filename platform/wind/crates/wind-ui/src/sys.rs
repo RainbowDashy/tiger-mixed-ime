@@ -106,19 +106,7 @@ mod imp {
     pub const WM_ENDSESSION: u32 = 0x0016;
 
     // ---- 光标/窗口 API（mock：无副作用）----
-    /// # Safety
-    /// mock 不解引用指针；签名与 Win32 对齐以便调用点不变。
-    ///
-    /// Linux 外部宿主形态例外：返回 addon 最近报来的指针屏幕坐标（见 `ext_panel`），
-    /// 此时 `lppoint` 须指向有效的 `POINT`（同 Win32 的约定）。
-    #[cfg_attr(not(all(target_os = "linux", ext_presenter)), allow(unused_variables))]
-    pub unsafe fn GetCursorPos(lppoint: *mut POINT) -> Result<(), ()> {
-        #[cfg(all(target_os = "linux", ext_presenter))]
-        if let Some((x, y)) = crate::ext_panel::cursor_pos()
-            && !lppoint.is_null()
-        {
-            unsafe { *lppoint = POINT { x, y } };
-        }
+    pub unsafe fn GetCursorPos(_lppoint: *mut POINT) -> Result<(), ()> {
         Ok(())
     }
     pub unsafe fn LoadCursorW(_inst: Option<HINSTANCE>, _name: CursorName) -> Result<HCURSOR, ()> {
@@ -127,7 +115,6 @@ mod imp {
     pub unsafe fn SetCursor(_cursor: HCURSOR) -> HCURSOR {
         HCURSOR(0)
     }
-    /// mock：不移动光标（只有 Windows 能把光标挪到别处）。
     pub unsafe fn SetCursorPos(_x: i32, _y: i32) -> Result<(), ()> {
         Ok(())
     }
@@ -137,44 +124,11 @@ mod imp {
     pub unsafe fn ReleaseCapture() -> Result<(), ()> {
         Ok(())
     }
-    /// mock：恒返回「未按下」。非 Windows 无全局按键状态可查，靠它驱动的轮询
-    /// （菜单外点击）在此平台自然静默。
     pub unsafe fn GetAsyncKeyState(_vk: i32) -> i16 {
         0
     }
-    /// Linux 外部宿主形态下，外部面板（`HWND(kind)`）给出服务端记下的当前矩形，见 `ext_panel`。
-    #[cfg_attr(not(all(target_os = "linux", ext_presenter)), allow(unused_variables))]
-    pub unsafe fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> Result<(), ()> {
-        #[cfg(all(target_os = "linux", ext_presenter))]
-        if let Some((left, top, right, bottom)) = crate::ext_panel::window_rect(hwnd)
-            && !rect.is_null()
-        {
-            unsafe {
-                *rect = RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                }
-            };
-        }
+    pub unsafe fn GetWindowRect(_hwnd: HWND, _rect: *mut RECT) -> Result<(), ()> {
         Ok(())
-    }
-    /// Linux 外部宿主形态：屏幕坐标减去外部面板的左上角（同 Win32，`WM_MOUSEWHEEL` 的 lparam
-    /// 是屏幕坐标，处理器要先换回客户区）。
-    #[cfg(all(target_os = "linux", ext_presenter))]
-    pub unsafe fn ScreenToClient(hwnd: HWND, lppoint: *mut POINT) -> bool {
-        let Some((left, top, _, _)) = crate::ext_panel::window_rect(hwnd) else {
-            return false;
-        };
-        if lppoint.is_null() {
-            return false;
-        }
-        unsafe {
-            (*lppoint).x -= left;
-            (*lppoint).y -= top;
-        }
-        true
     }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn SetWindowPos(
@@ -283,6 +237,7 @@ fn clamp_content_in_bounds(
 /// 正确坐标就再也回不来了（测试 `stale_size_destroys_a_flush_corner_position`）。
 ///
 /// 也是状态气泡锚点落点（`status_tip::place_anchor`）的夹回步骤。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn clamp_rect_in_bounds(
     x: i32,
     y: i32,

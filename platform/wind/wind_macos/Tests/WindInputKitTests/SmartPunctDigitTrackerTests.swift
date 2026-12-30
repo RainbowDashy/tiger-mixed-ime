@@ -107,21 +107,6 @@ final class SmartPunctDigitTrackerTests: XCTestCase {
         XCTAssertEqual(r.digitTracker.prevChar, 0, "上屏汉字后不该再继承数字状态")
     }
 
-    /// 智能符号 press1 走 HoldComposition：符号只进 marked text、不 insertText。
-    /// 不记账的话 tracker 残留数字 → press2 的 prev_char 比对失配，连按替换静默失效。
-    func testRouterHoldComposition_ClearsTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        // HoldComposition 载荷: timeoutMs u32 + textLen u32 + UTF-8 文本。
-        var d = Data(count: 8)
-        d.writeUInt32LE(0, at: 0)                       // 0 = 不自动落定 (测试里不起表)
-        d.writeUInt32LE(UInt32("，".utf8.count), at: 4)
-        d.append(contentsOf: "，".utf8)
-        _ = r.apply(Frame(cmd: DownstreamCmd.holdComposition, isAsync: false, payload: d), to: mock)
-        XCTAssertEqual(r.digitTracker.prevChar, 0)
-    }
-
     /// 组字中光标前是编码末位，不再是先前那个数字。
     func testRouterUpdateComposition_ClearsTracker() {
         let r = BridgeResponseRouter()
@@ -129,47 +114,6 @@ final class SmartPunctDigitTrackerTests: XCTestCase {
         r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
         r.applyUpdateComposition(BinaryCodec.UpdateCompositionPayload(caretPos: 2, text: "wo"),
                                  client: mock)
-        XCTAssertEqual(r.digitTracker.prevChar, 0)
-    }
-
-    /// 智能跳过：合成右方向键跨过已补全的右标点，光标前字符变成 `）`，但这条路不经
-    /// `insertText`。不清账的话 `（3）` 之后打 `。` 会拿着陈旧的 `3` 错出半角。
-    func testRouterMoveCursor_ClearsTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        r.moveHostCursor = { _ in }
-        r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        var d = Data(count: 4)
-        d.writeUInt32LE(1, at: 0)   // 右移 1 格
-        _ = r.apply(Frame(cmd: DownstreamCmd.moveCursor, isAsync: false, payload: d), to: mock)
-        XCTAssertEqual(r.digitTracker.prevChar, 0)
-    }
-
-    /// 载荷是右移格数：多字符右段要移 count 格，0 视同 1，超大值钳到 64。
-    func testRouterMoveCursor_MovesByCount() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        var moves: [BridgeResponseRouter.CursorMove] = []
-        r.moveHostCursor = { moves.append($0) }
-        for n: UInt32 in [3, 0, 0xFFFF_FFFF] {
-            var d = Data(count: 4)
-            d.writeUInt32LE(n, at: 0)
-            _ = r.apply(Frame(cmd: DownstreamCmd.moveCursor, isAsync: false, payload: d), to: mock)
-        }
-        XCTAssertEqual(moves, [.right(3), .right(1), .right(64)])
-    }
-
-    /// `ReplaceBackward{text: ""}` 是**纯删除**（命令直通车 `ime.undo_commit`）：文档确实
-    /// 变了，不能按「空文本＝没写东西」放过。
-    func testRouterReplaceBackwardEmptyText_ClearsTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        r.digitTracker.noteCommittedText("第3")
-        XCTAssertEqual(r.digitTracker.prevChar, 0x33)
-        var d = Data(count: 8)
-        d.writeUInt32LE(2, at: 0)   // count=2
-        d.writeUInt32LE(0, at: 4)   // textLen=0
-        _ = r.apply(Frame(cmd: DownstreamCmd.replaceBackward, isAsync: false, payload: d), to: mock)
         XCTAssertEqual(r.digitTracker.prevChar, 0)
     }
 

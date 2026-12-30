@@ -3,10 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-#[cfg(windows)]
-use std::sync::Condvar;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -36,24 +33,19 @@ use wind_ipc::protocol::{
     CONFIG_KEY_LANGBAR_TOOLTIP, EVENT_KEY_DOWN, EVENT_KEY_UP, MOD_LSHIFT, MOD_RSHIFT, MOD_SHIFT,
     TOGGLE_CAPSLOCK, calc_key_hash, menu_pointer, menu_target,
 };
-#[cfg(windows)]
-use wind_keys::foreground::{FullscreenKind, foreground_fullscreen_kind};
 use wind_keys::key_inject::query_caps_lock_state;
 use wind_keys::keymap;
 #[cfg(any(windows, test))]
 use wind_ui::langbar_icon::{IconSpec, PunctBadge};
 use wind_ui_types::candidate::{
-    CandidateItem, DiffCharRange, PreeditSegFocus, PreeditSegView, PreeditView, TooltipDoc,
+    CandidateItem, DiffCharRange, PreeditSegFocus, PreeditSegView, PreeditView,
 };
 use wind_ui_types::command::RefinedAckToken;
 use wind_ui_types::menu::{
     CandidateOp, MenuAnchor, MenuCmd, MenuItemSpec, MenuKind, MenuPointerEvent, PIN_AT_MAX,
-    ToolbarAction,
 };
-use wind_ui_types::styled::StyledText;
 use wind_ui_types::toast::{ToastKind, ToastPosition};
-#[cfg(any(windows, test))]
-use wind_ui_types::toolbar::ToolbarItem;
+#[cfg(target_os = "macos")]
 use wind_ui_types::toolbar::ToolbarState;
 use wind_ui_types::{HOVER_PAGE_NEXT, HOVER_PAGE_PREV, UiCommand, UiEvent};
 
@@ -70,7 +62,6 @@ const MENU_ID_TOGGLE_VERTICAL: i32 = 1003;
 const MENU_ID_RELOAD_ENGINE: i32 = 1004;
 const MENU_ID_OPEN_DATA_DIR: i32 = 1005;
 const MENU_ID_RESTART: i32 = 1006;
-const MENU_ID_TOGGLE_TOOLBAR: i32 = 1007;
 const MENU_ID_TOGGLE_PREEDIT_BAR: i32 = 1008;
 const MENU_ID_SCHEME_TIGER: i32 = 1009;
 const MENU_ID_SCHEME_MOHU_ZRM: i32 = 1010;
@@ -83,15 +74,6 @@ const CUSTOM_SCHEMA_SCHEME_TIGER: usize = 3;
 const CUSTOM_SCHEMA_SCHEME_MOHU_ZRM: usize = 4;
 const CUSTOM_SCHEMA_PACK_OFFSET: usize = 100;
 
-/// Floating toolbar layout restricted to controls actually implemented by `tiger-wind-service`.
-/// Excludes unimplemented WindInput slots (`Punct`, `FullWidth`, `T2s`, `SoftKeyboard`).
-#[cfg(any(windows, test))]
-const TIGER_TOOLBAR_ITEMS: [ToolbarItem; 3] = [
-    ToolbarItem::Mode,
-    ToolbarItem::S2t,
-    ToolbarItem::Settings,
-];
-
 const UI_PREFS_FILE: &str = "ui.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,13 +82,6 @@ struct UiPrefs {
     theme: String,
     #[serde(default)]
     vertical_layout: bool,
-    /// Desktop floating toolbar visibility (Windows/Linux; hidden by default because the
-    /// taskbar / tray icon already shows input mode and opens the main menu).
-    #[serde(default)]
-    toolbar_visible: bool,
-    /// Persisted bottom-right anchor `(right, bottom)` after dragging the floating toolbar.
-    #[serde(default)]
-    toolbar_anchor: Option<(i32, i32)>,
     /// Show segmented preedit / code bar inside the candidate window instead of relying
     /// solely on host-owned inline composition.
     #[serde(default)]
@@ -122,8 +97,6 @@ impl Default for UiPrefs {
         Self {
             theme: default_theme_name(),
             vertical_layout: false,
-            toolbar_visible: false,
-            toolbar_anchor: None,
             show_preedit_in_window: false,
         }
     }
@@ -298,8 +271,6 @@ struct CoordState {
     input_blocked: bool,
     caps_lock: bool,
     vertical_layout: bool,
-    toolbar_visible: bool,
-    toolbar_anchor: Option<(i32, i32)>,
     show_preedit_in_window: bool,
     host_inline_preedit: bool,
     ime_active: bool,
@@ -332,8 +303,6 @@ impl CoordState {
         UiPrefs {
             theme: self.persisted_theme.clone(),
             vertical_layout: self.vertical_layout,
-            toolbar_visible: self.toolbar_visible,
-            toolbar_anchor: self.toolbar_anchor,
             show_preedit_in_window: self.show_preedit_in_window,
         }
     }
@@ -400,26 +369,12 @@ pub struct TigerCoordinator {
     push_server: Arc<PushServer>,
     ui_tx: UiSender,
     user_dir: PathBuf,
-    theme_dirs: Vec<PathBuf>,
     restart_tx: Option<Sender<()>>,
     state: Mutex<CoordState>,
-    fullscreen_cached: Arc<AtomicBool>,
-    #[cfg(windows)]
-    fullscreen_wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
     #[cfg(windows)]
     icon_publisher: Mutex<Option<wind_ui::langbar_icon::LangBarIconPublisher>>,
     #[cfg(windows)]
     host_render: Mutex<Option<Arc<wind_bridge::host_render_windows::HostRenderManager>>>,
-}
-
-#[cfg(windows)]
-impl Drop for TigerCoordinator {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.fullscreen_wake;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.1 = true; // shutdown
-        cvar.notify_all();
-    }
 }
 
 impl TigerCoordinator {
@@ -428,7 +383,7 @@ impl TigerCoordinator {
         push_server: Arc<PushServer>,
         ui_tx: UiSender,
         user_dir: PathBuf,
-        theme_dirs: Vec<PathBuf>,
+        _theme_dirs: Vec<PathBuf>,
         theme_override: Option<String>,
         is_dark: bool,
         restart_tx: Option<Sender<()>>,
@@ -437,45 +392,35 @@ impl TigerCoordinator {
         let persisted_theme = prefs.theme.clone();
         let theme_name = theme_override.unwrap_or(prefs.theme);
         let vertical_layout = prefs.vertical_layout;
-        let toolbar_visible = prefs.toolbar_visible;
-        let toolbar_anchor = prefs.toolbar_anchor;
         let show_preedit_in_window = prefs.show_preedit_in_window;
         let default_session = host.create_session_default();
         #[cfg(windows)]
-        let icon_publisher = match wind_ui::langbar_icon::LangBarIconPublisher::new(
-            push_server.suffix(),
-            wind_ui::langbar_icon::BadgeStyle::None,
-        ) {
-            Ok(publisher) => {
-                info!(
-                    shm = %publisher.shm_name(),
-                    "Windows language-bar icon SHM initialized"
-                );
-                Some(publisher)
-            }
-            Err(e) => {
-                warn!("Failed to initialize Windows language-bar icon SHM: {e}");
-                None
-            }
-        };
+        let icon_publisher =
+            match wind_ui::langbar_icon::LangBarIconPublisher::new(push_server.suffix()) {
+                Ok(publisher) => {
+                    info!(
+                        shm = %publisher.shm_name(),
+                        "Windows language-bar icon SHM initialized"
+                    );
+                    Some(publisher)
+                }
+                Err(e) => {
+                    warn!("Failed to initialize Windows language-bar icon SHM: {e}");
+                    None
+                }
+            };
         let initial_caps_lock = query_caps_lock_state().unwrap_or(false);
-        let fullscreen_cached = Arc::new(AtomicBool::new(false));
-        #[cfg(windows)]
-        let fullscreen_wake = Arc::new((Mutex::new((toolbar_visible, false)), Condvar::new()));
         let coord = Arc::new(Self {
             host,
             push_server,
             ui_tx,
             user_dir,
-            theme_dirs,
             restart_tx,
             state: Mutex::new(CoordState {
                 chinese_mode: true,
                 input_blocked: false,
                 caps_lock: initial_caps_lock,
                 vertical_layout,
-                toolbar_visible,
-                toolbar_anchor,
                 show_preedit_in_window,
                 host_inline_preedit: true,
                 ime_active: false,
@@ -502,9 +447,6 @@ impl TigerCoordinator {
                 menu_open: false,
                 menu_candidate_target: None,
             }),
-            fullscreen_cached,
-            #[cfg(windows)]
-            fullscreen_wake,
             #[cfg(windows)]
             icon_publisher: Mutex::new(icon_publisher),
             #[cfg(windows)]
@@ -521,25 +463,9 @@ impl TigerCoordinator {
                 }
             })));
 
-        #[cfg(windows)]
-        coord.spawn_fullscreen_watcher();
-
         coord.apply_current_theme();
-        #[cfg(any(windows, test))]
-        {
-            coord
-                .ui_tx
-                .send(UiCommand::SetToolbarLayout(TIGER_TOOLBAR_ITEMS.to_vec()));
-            if let Some((right, bottom)) = toolbar_anchor {
-                coord
-                    .ui_tx
-                    .send(UiCommand::SetToolbarAnchor { right, bottom });
-            }
-        }
         coord.ui_tx.send(UiCommand::SetCandidateLayout {
             vertical: vertical_layout,
-            rotated: false,
-            upright: false,
         });
         coord.ui_tx.send(UiCommand::SetCandidateFlipWhenAbove(true));
         coord.ui_tx.send(UiCommand::SetCandidateSwapWhenAbove(true));
@@ -549,64 +475,6 @@ impl TigerCoordinator {
             coord.broadcast_state(&st);
         }
         coord
-    }
-
-    #[cfg(windows)]
-    fn spawn_fullscreen_watcher(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        let wake = Arc::clone(&self.fullscreen_wake);
-        let _ = std::thread::Builder::new()
-            .name("tiger-fullscreen-watch".into())
-            .spawn(move || {
-                use std::time::Duration;
-                loop {
-                    let enabled = {
-                        let (lock, cvar) = &*wake;
-                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        while !guard.0 && !guard.1 {
-                            let (g, _) = cvar
-                                .wait_timeout(guard, Duration::from_secs(2))
-                                .unwrap_or_else(|p| p.into_inner());
-                            guard = g;
-                            if weak.strong_count() == 0 {
-                                return;
-                            }
-                        }
-                        if guard.1 {
-                            return;
-                        }
-                        guard.0
-                    };
-                    let Some(coord) = weak.upgrade() else {
-                        return;
-                    };
-                    if enabled {
-                        let now_fs = foreground_fullscreen_kind() != FullscreenKind::None;
-                        let prev = coord.fullscreen_cached.swap(now_fs, Ordering::Relaxed);
-                        if prev != now_fs {
-                            let st = coord.lock_state();
-                            let status = coord.build_status(&st);
-                            let traditional = coord.host.default_config().traditional_output;
-                            coord.sync_toolbar_ui(&st, &status, traditional);
-                        }
-                    }
-                    drop(coord);
-                    let (lock, cvar) = &*wake;
-                    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    if guard.1 {
-                        return;
-                    }
-                    let _ = cvar.wait_timeout(guard, Duration::from_millis(500));
-                }
-            });
-    }
-
-    #[cfg(windows)]
-    fn notify_fullscreen_watcher(&self, toolbar_enabled: bool) {
-        let (lock, cvar) = &*self.fullscreen_wake;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.0 = toolbar_enabled;
-        cvar.notify_one();
     }
 
     #[cfg(windows)]
@@ -717,25 +585,14 @@ impl TigerCoordinator {
             .push_to_token(client_token, &encode_refresh_icon());
     }
 
-    /// Re-load and apply the currently selected wind-theme to `wind-ui`.
+    /// Re-load and apply the currently selected built-in wind-theme to `wind-ui`.
     pub fn apply_current_theme(&self) {
         let (theme_name, is_dark) = {
             let st = self.lock_state();
             (st.theme_name.clone(), st.is_dark)
         };
-        if self.theme_dirs.is_empty() {
-            return;
-        }
-        match wind_theme::load_resolved_dirs(&self.theme_dirs, &theme_name, is_dark)
-            .or_else(|_| wind_theme::load_resolved_dirs(&self.theme_dirs, "default", is_dark))
-        {
-            Ok(resolved) => {
-                self.ui_tx.send(UiCommand::SetTheme(Box::new(resolved)));
-            }
-            Err(e) => {
-                warn!("Failed to load theme '{theme_name}': {e}");
-            }
-        }
+        let resolved = wind_theme::load_builtin(&theme_name, is_dark);
+        self.ui_tx.send(UiCommand::SetTheme(Box::new(resolved)));
     }
 
     /// Process a reverse `UiEvent` coming from `wind-ui` or macOS system theme observer.
@@ -775,17 +632,6 @@ impl TigerCoordinator {
                 #[cfg(windows)]
                 self.push_server.push_to_active(&encode_refresh_icon());
             }
-            UiEvent::Toolbar(action) => match action {
-                ToolbarAction::ToggleMode => {
-                    let _ = self.handle_toggle_mode();
-                }
-                ToolbarAction::ToggleS2t => self.toggle_traditional(),
-                ToolbarAction::OpenSettings => self.open_data_dir(),
-                _ => {}
-            },
-            UiEvent::ToolbarMoved { right, bottom } => {
-                self.save_toolbar_anchor(right, bottom);
-            }
             UiEvent::CandidateFlipped(flipped) => {
                 self.lock_state().candidates_flipped = flipped;
             }
@@ -805,7 +651,7 @@ impl TigerCoordinator {
             UiEvent::RequestCandidateMenu { page_local, x, y } => {
                 self.open_candidate_context_menu(page_local, x, y);
             }
-            UiEvent::RequestMainMenu(anchor) | UiEvent::RequestToolbarMenu { anchor, .. } => {
+            UiEvent::RequestMainMenu(anchor) => {
                 self.open_main_context_menu(anchor);
             }
             UiEvent::CandidateOp { op, page_local } => {
@@ -842,7 +688,6 @@ impl TigerCoordinator {
                             let _ = self.handle_toggle_mode();
                         }
                         MenuCmd::ToggleS2t => self.toggle_traditional(),
-                        MenuCmd::ToggleToolbar => self.toggle_toolbar_visible(),
                         MenuCmd::SchemaSelect(CUSTOM_SCHEMA_TOGGLE_VERTICAL) => {
                             self.toggle_vertical_layout();
                         }
@@ -875,7 +720,6 @@ impl TigerCoordinator {
                 let mut st = self.lock_state();
                 self.dismiss_menu_if_open(&mut st);
             }
-            _ => {}
         }
     }
 
@@ -986,7 +830,7 @@ impl TigerCoordinator {
             chinese_mode: st.chinese_mode && !st.input_blocked,
             full_width: false,
             chinese_punct: st.chinese_mode && !st.input_blocked && !st.caps_lock,
-            toolbar_visible: st.toolbar_visible,
+            toolbar_visible: false,
             caps_lock: st.caps_lock,
             soft_keyboard: false,
             soft_keyboard_keys: false,
@@ -1010,46 +854,25 @@ impl TigerCoordinator {
         }
     }
 
-    #[cfg(any(windows, test))]
-    fn floating_toolbar_should_show(
-        toolbar_visible: bool,
-        ime_active: bool,
-        fullscreen: bool,
-    ) -> bool {
-        toolbar_visible && ime_active && !fullscreen
-    }
-
     fn sync_toolbar_ui(&self, st: &CoordState, status: &StatusUpdateData, traditional: bool) {
-        let toolbar_state = ToolbarState {
-            chinese_mode: status.chinese_mode,
-            icon_label: status.icon_label.clone(),
-            caps_lock: status.caps_lock,
-            full_width: status.full_width,
-            chinese_punct: status.chinese_punct,
-            s2t_enabled: traditional,
-            t2s_enabled: false,
-            s2t_shown: true,
-            soft_keyboard_on: false,
-            input_blocked: st.input_blocked,
-        };
         #[cfg(target_os = "macos")]
         {
             // macOS renders no floating toolbar; `UpdateToolbar` updates the system menu-bar icon.
+            let toolbar_state = ToolbarState {
+                chinese_mode: status.chinese_mode,
+                icon_label: status.icon_label.clone(),
+                caps_lock: status.caps_lock,
+                full_width: status.full_width,
+                chinese_punct: status.chinese_punct,
+                s2t_enabled: traditional,
+                s2t_shown: true,
+                input_blocked: st.input_blocked,
+            };
             self.ui_tx.send(UiCommand::UpdateToolbar(toolbar_state));
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         {
-            let fullscreen = self.fullscreen_cached.load(Ordering::Relaxed);
-            if Self::floating_toolbar_should_show(st.toolbar_visible, st.ime_active, fullscreen) {
-                self.ui_tx.send(UiCommand::UpdateToolbar(toolbar_state));
-            } else {
-                self.ui_tx.send(UiCommand::HideToolbar);
-            }
-        }
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        {
-            // Linux floating toolbar panel pointer IPC is not wired; avoid allocating toolbar SHM.
-            let _ = toolbar_state;
+            let _ = (st, status, traditional);
         }
     }
 
@@ -1213,7 +1036,6 @@ impl TigerCoordinator {
     }
 
     fn build_candidate_items(snap: &SessionSnapshot) -> Vec<CandidateItem> {
-        let empty_tip = Arc::new(TooltipDoc::default());
         snap.candidates
             .iter()
             .enumerate()
@@ -1237,12 +1059,9 @@ impl TigerCoordinator {
                     .collect();
                 CandidateItem {
                     text: c.text.clone(),
-                    text_styled: StyledText::default(),
                     code: String::new(),
                     label: (i + 1).to_string(),
-                    tooltip: Arc::clone(&empty_tip),
-                    comment: StyledText::from(comment),
-                    comment_above: StyledText::default(),
+                    comment,
                     no_index: false,
                     diff_ranges,
                 }
@@ -1288,7 +1107,6 @@ impl TigerCoordinator {
             hover: st.hover,
             page,
             total_pages,
-            grid: None,
             caret_x: st.caret_x,
             caret_y: st.caret_y,
             caret_height: st.caret_height.max(18),
@@ -1760,11 +1578,7 @@ impl TigerCoordinator {
             }
             let vertical = st.vertical_layout;
             let prefs = st.to_prefs();
-            self.ui_tx.send(UiCommand::SetCandidateLayout {
-                vertical,
-                rotated: false,
-                upright: false,
-            });
+            self.ui_tx.send(UiCommand::SetCandidateLayout { vertical });
             if Self::has_preedit(&st.last_snapshot) {
                 self.emit_candidates_ui(&mut st);
             }
@@ -1775,34 +1589,6 @@ impl TigerCoordinator {
             if vertical { "候选窗：竖排" } else { "候选窗：横排" },
             ToastKind::Info,
         );
-    }
-
-    fn toggle_toolbar_visible(&self) {
-        let (visible, fullscreen, prefs) = {
-            let mut st = self.lock_state();
-            st.toolbar_visible = !st.toolbar_visible;
-            let visible = st.toolbar_visible;
-            if visible {
-                // Keep toolbar active after opting in from the taskbar menu so clicking
-                // buttons on it does not immediately hide it before the next focus event.
-                st.ime_active = true;
-            }
-            let prefs = st.to_prefs();
-            let fullscreen = self.fullscreen_cached.load(Ordering::Relaxed);
-            self.broadcast_state(&st);
-            (visible, fullscreen, prefs)
-        };
-        #[cfg(windows)]
-        self.notify_fullscreen_watcher(visible);
-        save_ui_prefs(&self.user_dir, &prefs);
-        let msg = if !visible {
-            "已隐藏悬浮工具栏"
-        } else if fullscreen {
-            "已开启悬浮工具栏，退出全屏后显示"
-        } else {
-            "已显示悬浮工具栏"
-        };
-        self.show_toast(msg, ToastKind::Info);
     }
 
     fn toggle_preedit_in_window(&self) {
@@ -1827,18 +1613,6 @@ impl TigerCoordinator {
             if show { "已显示编码栏" } else { "已隐藏编码栏" },
             ToastKind::Info,
         );
-    }
-
-    fn save_toolbar_anchor(&self, right: i32, bottom: i32) {
-        let prefs = {
-            let mut st = self.lock_state();
-            if st.toolbar_anchor == Some((right, bottom)) {
-                return;
-            }
-            st.toolbar_anchor = Some((right, bottom));
-            st.to_prefs()
-        };
-        save_ui_prefs(&self.user_dir, &prefs);
     }
 
     fn toggle_pack(&self, pack_index: usize) {
@@ -1961,8 +1735,6 @@ impl TigerCoordinator {
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
         let show_preedit_in_window = st.show_preedit_in_window;
-        #[cfg(windows)]
-        let toolbar_visible = st.toolbar_visible;
         let current_theme = st.theme_name.clone();
 
         let mut items = vec![
@@ -2015,13 +1787,6 @@ impl TigerCoordinator {
                 show_preedit_in_window,
             ),
         ]);
-        #[cfg(windows)]
-        items.push(MenuItemSpec::leaf(
-            "显示悬浮工具栏",
-            MenuKind::Command(MenuCmd::ToggleToolbar),
-            true,
-            toolbar_visible,
-        ));
         items.push(MenuItemSpec::separator());
 
         let theme_children = BUILTIN_THEMES
@@ -2230,19 +1995,12 @@ impl MessageHandler for TigerCoordinator {
     fn handle_key_event(&self, data: &KeyEventData) -> BridgeKeyAction {
         let mut st = self.lock_state();
 
-        let mut need_broadcast = false;
         if !st.ime_active {
             st.ime_active = true;
-            if st.toolbar_visible {
-                need_broadcast = true;
-            }
         }
         let caps_now = (data.toggles & TOGGLE_CAPSLOCK) != 0;
         if st.caps_lock != caps_now {
             st.caps_lock = caps_now;
-            need_broadcast = true;
-        }
-        if need_broadcast {
             self.broadcast_state(&st);
         }
 
@@ -2504,7 +2262,7 @@ impl MessageHandler for TigerCoordinator {
     }
 
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
-        let (status, _traditional, _input_blocked, _toolbar_visible, reset_sid) = {
+        let (status, _traditional, _input_blocked, reset_sid) = {
             let mut st = self.lock_state();
             st.ime_active = true;
             if let Some(caps) = query_caps_lock_state() {
@@ -2529,7 +2287,6 @@ impl MessageHandler for TigerCoordinator {
                 self.build_status(&st),
                 self.host.default_config().traditional_output,
                 st.input_blocked,
-                st.toolbar_visible,
                 reset_sid,
             )
         };
@@ -2537,17 +2294,12 @@ impl MessageHandler for TigerCoordinator {
             let _ = self.host.reset_session(sid, false);
         }
         #[cfg(windows)]
-        {
-            if _toolbar_visible {
-                self.notify_fullscreen_watcher(true);
-            }
-            self.push_activation_status_data(
-                data.client_token,
-                &status,
-                _traditional,
-                _input_blocked,
-            );
-        }
+        self.push_activation_status_data(
+            data.client_token,
+            &status,
+            _traditional,
+            _input_blocked,
+        );
         Some(status)
     }
 
@@ -2584,15 +2336,13 @@ impl MessageHandler for TigerCoordinator {
             st.recent_commit_chars = 0;
             self.dismiss_menu_if_open(&mut st);
             self.hide_candidates(&mut st);
-            #[cfg(windows)]
-            self.ui_tx.send(UiCommand::HideToolbar);
             sid
         };
         let _ = self.host.reset_session(sid, false);
     }
 
     fn handle_ime_activated(&self, client_token: u64) -> Option<StatusUpdateData> {
-        let (status, _traditional, _input_blocked, _toolbar_visible) = {
+        let (status, _traditional, _input_blocked) = {
             let mut st = self.lock_state();
             st.ime_active = true;
             if let Some(caps) = query_caps_lock_state() {
@@ -2606,16 +2356,10 @@ impl MessageHandler for TigerCoordinator {
                 self.build_status(&st),
                 self.host.default_config().traditional_output,
                 st.input_blocked,
-                st.toolbar_visible,
             )
         };
         #[cfg(windows)]
-        {
-            if _toolbar_visible {
-                self.notify_fullscreen_watcher(true);
-            }
-            self.push_activation_status_data(client_token, &status, _traditional, _input_blocked);
-        }
+        self.push_activation_status_data(client_token, &status, _traditional, _input_blocked);
         Some(status)
     }
 
@@ -2634,8 +2378,6 @@ impl MessageHandler for TigerCoordinator {
             st.recent_commit_chars = 0;
             self.dismiss_menu_if_open(&mut st);
             self.hide_candidates(&mut st);
-            #[cfg(windows)]
-            self.ui_tx.send(UiCommand::HideToolbar);
             sid
         };
         let _ = self.host.reset_session(sid, false);
@@ -2674,7 +2416,6 @@ impl MessageHandler for TigerCoordinator {
         match command {
             "toggle_mode" => return self.handle_toggle_mode().0,
             "toggle_s2t" => self.toggle_traditional(),
-            "toggle_toolbar" => self.toggle_toolbar_visible(),
             "scheme_tiger" => self.switch_input_scheme(InputScheme::Tiger),
             "scheme_mohu_zrm" => self.switch_input_scheme(InputScheme::MohuZrm),
             "toggle_scheme" => {
@@ -2997,18 +2738,6 @@ impl MessageHandler for TigerCoordinator {
                     }
                 }
             }
-            "host.reduce_motion" => {
-                #[cfg(ext_presenter)]
-                {
-                    #[derive(Deserialize)]
-                    struct ReduceMotionReq {
-                        reduce: bool,
-                    }
-                    if let Ok(req) = serde_json::from_slice::<ReduceMotionReq>(body) {
-                        wind_ui::candidate_window::set_host_reduce_motion(req.reduce);
-                    }
-                }
-            }
             "menu.open" => {
                 #[derive(Deserialize)]
                 struct MenuOpenReq {
@@ -3064,8 +2793,6 @@ impl MessageHandler for TigerCoordinator {
         let chinese_mode = st.chinese_mode;
         let vertical = st.vertical_layout;
         let show_preedit_in_window = st.show_preedit_in_window;
-        #[cfg(windows)]
-        let toolbar_visible = st.toolbar_visible;
         let current_theme = st.theme_name.clone();
         drop(st);
 
@@ -3133,15 +2860,6 @@ impl MessageHandler for TigerCoordinator {
                 children: Vec::new(),
             },
         ]);
-        #[cfg(windows)]
-        items.push(MenuNode {
-            id: MENU_ID_TOGGLE_TOOLBAR,
-            separator: false,
-            checked: toolbar_visible,
-            disabled: false,
-            label: "显示悬浮工具栏".into(),
-            children: Vec::new(),
-        });
 
         {
             let theme_children = BUILTIN_THEMES
@@ -3244,7 +2962,6 @@ impl MessageHandler for TigerCoordinator {
             }
             MENU_ID_TOGGLE_TRADITIONAL => self.toggle_traditional(),
             MENU_ID_TOGGLE_VERTICAL => self.toggle_vertical_layout(),
-            MENU_ID_TOGGLE_TOOLBAR => self.toggle_toolbar_visible(),
             MENU_ID_TOGGLE_PREEDIT_BAR => self.toggle_preedit_in_window(),
             MENU_ID_SCHEME_TIGER => self.switch_input_scheme(InputScheme::Tiger),
             MENU_ID_SCHEME_MOHU_ZRM => self.switch_input_scheme(InputScheme::MohuZrm),
@@ -3386,7 +3103,7 @@ fn encode_utf16_le(text: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use tiger_core::{Engine, ModelSelection};
     use wind_bridge::push::PushConfig;
@@ -4031,7 +3748,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_context_menu_and_toolbar_events_drive_ui() {
+    fn windows_context_menu_and_mode_events_drive_ui() {
         let (coord, rx, _dir) = make_test_coordinator();
 
         // Taskbar right-click (`CMD_SHOW_CONTEXT_MENU`) opens self-drawn main menu.
@@ -4042,8 +3759,10 @@ mod tests {
             Ok(UiCommand::ShowCandidateMenu { .. })
         ));
 
-        // Toolbar mode toggle flips to English.
-        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleMode));
+        // Main menu mode toggle flips to English.
+        coord.handle_ui_event(UiEvent::MenuAction(MenuKind::Command(
+            MenuCmd::SchemaEnglish,
+        )));
         assert!(!coord.lock_state().chinese_mode);
     }
 
@@ -4122,7 +3841,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_defaults_hidden_with_real_controls_only_and_persists_toggle_and_anchor() {
+    fn startup_enables_above_caret_flip_and_keeps_toolbar_hidden() {
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../data");
         let engine = Arc::new(
             tiger_core::Engine::load_from_dir_with_options(
@@ -4149,102 +3868,38 @@ mod tests {
         ));
         let _guard = TempDirGuard(test_dir.clone());
         let coord = TigerCoordinator::new(
-            host.clone(),
-            push.clone(),
-            UiSender::new(tx, None),
-            test_dir.clone(),
-            Vec::new(),
-            None,
-            false,
-            None,
-        );
-
-        // Startup must restrict toolbar layout to the 3 working controls (no dead placeholders)
-        // and enable above-caret flipping + preedit swap so `CandidateFlipped` actually fires.
-        let mut saw_layout = None;
-        let mut saw_flip_above = false;
-        let mut saw_swap_above = false;
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                UiCommand::SetToolbarLayout(items) => saw_layout = Some(items),
-                UiCommand::SetCandidateFlipWhenAbove(true) => saw_flip_above = true,
-                UiCommand::SetCandidateSwapWhenAbove(true) => saw_swap_above = true,
-                _ => {}
-            }
-        }
-        assert_eq!(
-            saw_layout,
-            Some(vec![
-                ToolbarItem::Mode,
-                ToolbarItem::S2t,
-                ToolbarItem::Settings
-            ])
-        );
-        assert!(saw_flip_above, "expected SetCandidateFlipWhenAbove(true)");
-        assert!(saw_swap_above, "expected SetCandidateSwapWhenAbove(true)");
-        // Floating toolbar defaults to hidden, ime_active starts false.
-        assert!(!coord.lock_state().toolbar_visible);
-        assert!(!coord.lock_state().ime_active);
-        assert!(!coord.build_status(&coord.lock_state()).toolbar_visible);
-
-        // Toggling toolbar ON while unfocused (`ime_active == false`, e.g. from taskbar menu)
-        // must activate `ime_active` so subsequent toolbar clicks do not hide it under the cursor.
-        let status = coord.handle_menu_command("toggle_toolbar").unwrap();
-        assert!(status.toolbar_visible);
-        assert!(coord.lock_state().ime_active);
-        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleMode));
-        assert!(coord.lock_state().ime_active);
-        coord.handle_ui_event(UiEvent::Toolbar(ToolbarAction::ToggleS2t));
-        assert!(coord.lock_state().ime_active);
-
-        // Losing focus clears `ime_active`; typing in a transient host recovers it.
-        coord.handle_focus_lost(0, FocusLostReason::Thread);
-        assert!(!coord.lock_state().ime_active);
-        let _ = coord.handle_key_event(&key_down(VK_J));
-        assert!(coord.lock_state().ime_active);
-
-        coord.handle_ui_event(UiEvent::ToolbarMoved {
-            right: 1440,
-            bottom: 900,
-        });
-        let loaded = load_ui_prefs(&test_dir);
-        assert!(loaded.toolbar_visible);
-        assert_eq!(loaded.toolbar_anchor, Some((1440, 900)));
-
-        // Re-instantiating replays the persisted toolbar anchor.
-        let (tx2, rx2) = mpsc::channel();
-        let coord2 = TigerCoordinator::new(
             host,
             push,
-            UiSender::new(tx2, None),
+            UiSender::new(tx, None),
             test_dir,
             Vec::new(),
             None,
             false,
             None,
         );
-        assert!(coord2.lock_state().toolbar_visible);
-        let mut replayed_anchor = None;
-        while let Ok(cmd) = rx2.try_recv() {
-            if let UiCommand::SetToolbarAnchor { right, bottom } = cmd {
-                replayed_anchor = Some((right, bottom));
+
+        let mut saw_theme = false;
+        let mut saw_flip_above = false;
+        let mut saw_swap_above = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                UiCommand::SetTheme(_) => saw_theme = true,
+                UiCommand::SetCandidateFlipWhenAbove(true) => saw_flip_above = true,
+                UiCommand::SetCandidateSwapWhenAbove(true) => saw_swap_above = true,
+                _ => {}
             }
         }
-        assert_eq!(replayed_anchor, Some((1440, 900)));
+        assert!(saw_theme, "expected SetTheme from built-in theme table");
+        assert!(saw_flip_above, "expected SetCandidateFlipWhenAbove(true)");
+        assert!(saw_swap_above, "expected SetCandidateSwapWhenAbove(true)");
+        assert!(!coord.lock_state().ime_active);
+        assert!(!coord.build_status(&coord.lock_state()).toolbar_visible);
 
-        // Floating toolbar visibility gate requires opt-in, active focus, and non-fullscreen.
-        assert!(!TigerCoordinator::floating_toolbar_should_show(
-            false, true, false
-        ));
-        assert!(!TigerCoordinator::floating_toolbar_should_show(
-            true, false, false
-        ));
-        assert!(!TigerCoordinator::floating_toolbar_should_show(
-            true, true, true
-        ));
-        assert!(TigerCoordinator::floating_toolbar_should_show(
-            true, true, false
-        ));
+        // Losing focus clears `ime_active`; typing in a transient host recovers it.
+        coord.handle_focus_lost(0, FocusLostReason::Thread);
+        assert!(!coord.lock_state().ime_active);
+        let _ = coord.handle_key_event(&key_down(VK_J));
+        assert!(coord.lock_state().ime_active);
     }
 
     #[test]

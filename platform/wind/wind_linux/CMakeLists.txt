@@ -11,7 +11,6 @@
 #   WIND_BUILD_ADDON   构建 Fcitx5 addon（需 Fcitx5Core 开发包）；关掉则只编纯逻辑库与单测
 #   WIND_VARIANT_DEV   编出 dev 变体（运行时目录 WindInputDev、SHM 名 /WindInputDev.<uid>）
 #   WIND_SERVICE_PATH  wind_input 服务的默认查找路径（空 = 源码内置 /usr/lib/windinput/wind_input）
-#   WIND_SETTING_PATH  设置程序的默认查找路径（空 = 源码内置 /usr/lib/windinput/wind_setting）
 #   WIND_ADDON_VERSION addon 版本（空 = 工程版本；打包注入 docs/VERSION）
 cmake_minimum_required(VERSION 3.16)
 project(wind_linux VERSION 0.1.0 LANGUAGES C CXX)   # C：wayland-scanner 生成的协议接口表是 C 代码
@@ -28,9 +27,8 @@ option(WIND_BUILD_ADDON "Build the Fcitx5 addon" ON)
 option(WIND_VARIANT_DEV "Build the dev variant" OFF)
 
 # 发行打包可覆盖的运行时默认路径（空 = 用源码里的 #ifndef 默认值）。
-# 打非 /usr 前缀的包（Nix、/opt 等）时由构建系统注入；PUBLIC 让单测读同一个值。
+# 打非 /usr 前缀的包（/opt 等）时由构建系统注入；PUBLIC 让单测读同一个值。
 set(WIND_SERVICE_PATH "" CACHE STRING "wind_input 服务的默认查找路径")
-set(WIND_SETTING_PATH "" CACHE STRING "设置程序的默认查找路径")
 
 # addon 的版本号（写进 fcitx5 addon 描述，输入法列表可见）。空 = 工程版本；
 # 发行打包注入 docs/VERSION（Nix 走 -DWIND_ADDON_VERSION）。
@@ -46,13 +44,11 @@ add_library(windcore STATIC
     src/core/GnomeCaretGeom.cpp
     src/core/HostUi.cpp
     src/core/KeyMap.cpp
-    src/core/KeySynth.cpp
     src/core/Menu.cpp
     src/core/OverlayInput.cpp
     src/core/ResponseRouter.cpp
     src/core/RetiredSurfaces.cpp
     src/core/ServiceLauncher.cpp
-    src/core/SettingsLauncher.cpp
     src/core/ShmFrame.cpp
     src/core/Utf.cpp
 )
@@ -62,16 +58,13 @@ target_compile_definitions(windcore PRIVATE WIND_VARIANT_DEV=$<BOOL:${WIND_VARIA
 if(WIND_SERVICE_PATH)
     target_compile_definitions(windcore PUBLIC WIND_SERVICE_PATH="${WIND_SERVICE_PATH}")
 endif()
-if(WIND_SETTING_PATH)
-    target_compile_definitions(windcore PUBLIC WIND_SETTING_PATH="${WIND_SETTING_PATH}")
-endif()
 find_package(Threads REQUIRED)
 target_link_libraries(windcore PUBLIC Threads::Threads)
 
 # ── 单测 ──
 enable_testing()
 foreach(t codec_test keymap_test router_test bridge_test protocol_sync_test shm_test launcher_test
-        settings_launcher_test menu_test host_ui_test overlay_input_test keysynth_test
+        menu_test host_ui_test overlay_input_test
         retired_surfaces_test gnome_caret_geom_test eaten_keys_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE windcore)
@@ -94,7 +87,6 @@ if(WIND_BUILD_ADDON)
     set(WIND_GNOME_CARET_EXT OFF)
 
     add_library(windinput MODULE
-        src/fcitx/DesktopMotion.cpp
         src/fcitx/WindEngine.cpp
         src/fcitx/X11Panel.cpp
     )
@@ -136,8 +128,7 @@ if(WIND_BUILD_ADDON)
         file(MAKE_DIRECTORY ${WL_GEN})
         set(WL_GEN_SRC)
         foreach(proto input-method-unstable-v1 input-method-unstable-v2 viewporter xdg-output-unstable-v1
-                      wlr-layer-shell-unstable-v1 xdg-shell
-                      relative-pointer-unstable-v1)
+                      wlr-layer-shell-unstable-v1 xdg-shell)
             set(xml ${CMAKE_CURRENT_SOURCE_DIR}/protocols/${proto}.xml)
             add_custom_command(
                 OUTPUT ${WL_GEN}/${proto}-client-protocol.h ${WL_GEN}/${proto}-protocol.c

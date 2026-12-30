@@ -134,12 +134,6 @@ NSLog("TigerMixedIME boot bundleID=\(bundleID) connection=\(connectionName)")
 let imkServer = IMKServer(name: connectionName, bundleIdentifier: bundleID)
 NSLog("TigerMixedIME IMKServer ready name=\(connectionName) instance=\(String(describing: imkServer))")
 
-// 辅助功能授权自检, 只记一行日志、不弹框。按键合成 (KeySynthesizer) 与智能配对的宿主光标回退
-// 需要它, 未授权时静默失效。自签证书下 TCC 把授权钉在当次构建的 cdhash 上, 重新部署后系统设置
-// 里开关仍亮着、实际已失效; 排查时先看这一行。
-let axTrusted = AXIsProcessTrusted()
-NSLog("TigerMixedIME 辅助功能授权: \(axTrusted ? "已获得" : "未获得（按键合成/配对光标回退将静默失效；重新部署后需重新授权）")")
-
 // NSApplication 必须先于任何 NSWindow/NSPanel 创建: 否则 AppKit 建出的窗口拿不到 windowNumber(=0)、
 // 不进 NSApp.windows, 之后 orderFrontRegardless() 静默失效而 isVisible 仍读 true (候选框永不显示且无报错)。
 // 下面的 CandidatePanelHost 初始化就会构造 CandidatePanel, 不要把这两行挪到它后面。

@@ -221,55 +221,6 @@ public enum BinaryCodec {
         return CommitTextPayload(flags: flags, text: text, newComposition: comp)
     }
 
-    /// 已被 `CommitTextReplacingHeld` 消费的 held 组合标记 (Rust encode_commit_text_inner
-    /// 的 replacing_held 位)。置位表示这次上屏是在替换先前 hold 住的组合文本,
-    /// .app 须先清掉 marked text 再插入, 否则 held 预览与新文本会同时留在宿主里。
-    public static let commitFlagReplacingHeld: UInt32 = 0x0008
-
-    /// 延迟组合三兄弟的公共解码结果。`hold`/`defer` 段语义随 cmd 而异:
-    /// - holdComposition: commit 为空, hold = 要显示的组合文本
-    /// - commitAndHold:   commit 先上屏, hold = 随后开启的组合文本
-    /// - commitThenDefer: commit 先上屏, hold = 延迟开启的余码组合
-    public struct DeferredCompositionPayload: Equatable {
-        public let timeoutMs: UInt32
-        public let commitText: String
-        public let holdText: String
-    }
-
-    /// 解 CmdHoldComposition (0x010A). 布局: timeoutMs:u32 + textLen:u32 + text
-    public static func decodeHoldCompositionPayload(_ buf: Data) throws -> DeferredCompositionPayload {
-        guard buf.count >= 8 else {
-            throw IPCError.payloadTooShort(expected: 8, got: buf.count)
-        }
-        let timeout = buf.readUInt32LE(at: 0)
-        let textLen = Int(buf.readUInt32LE(at: 4))
-        guard buf.count >= 8 + textLen else {
-            throw IPCError.payloadTooShort(expected: 8 + textLen, got: buf.count)
-        }
-        let start = buf.startIndex + 8
-        let text = String(data: buf.subdata(in: start..<(start + textLen)), encoding: .utf8) ?? ""
-        return DeferredCompositionPayload(timeoutMs: timeout, commitText: "", holdText: text)
-    }
-
-    /// 解 CmdCommitAndHold (0x010B) / CmdCommitThenDefer (0x010C) —— 两者线格式相同.
-    /// 布局: timeoutMs:u32 + commitLen:u32 + holdLen:u32 + commit + hold
-    public static func decodeCommitAndHoldPayload(_ buf: Data) throws -> DeferredCompositionPayload {
-        guard buf.count >= 12 else {
-            throw IPCError.payloadTooShort(expected: 12, got: buf.count)
-        }
-        let timeout   = buf.readUInt32LE(at: 0)
-        let commitLen = Int(buf.readUInt32LE(at: 4))
-        let holdLen   = Int(buf.readUInt32LE(at: 8))
-        guard buf.count >= 12 + commitLen + holdLen else {
-            throw IPCError.payloadTooShort(expected: 12 + commitLen + holdLen, got: buf.count)
-        }
-        let commitStart = buf.startIndex + 12
-        let holdStart   = commitStart + commitLen
-        let commit = String(data: buf.subdata(in: commitStart..<holdStart), encoding: .utf8) ?? ""
-        let hold   = String(data: buf.subdata(in: holdStart..<(holdStart + holdLen)), encoding: .utf8) ?? ""
-        return DeferredCompositionPayload(timeoutMs: timeout, commitText: commit, holdText: hold)
-    }
-
     public struct UpdateCompositionPayload: Equatable {
         public let caretPos: UInt32   // preedit 内光标位置 (UTF-16 单元)
         public let text: String       // preedit 文本
@@ -285,61 +236,6 @@ public enum BinaryCodec {
         let textStart = buf.startIndex + 4
         let text = String(data: buf.subdata(in: textStart..<buf.endIndex), encoding: .utf8) ?? ""
         return UpdateCompositionPayload(caretPos: caret, text: text)
-    }
-
-    public struct CommitTextWithCursorPayload: Equatable {
-        public let text: String
-        public let cursorOffset: UInt32   // 从文本末尾向左偏移的字符数
-    }
-
-    /// 解 CmdCommitTextWithCursor payload (0x0106 downstream).
-    /// 布局: textLen:u32 + cursorOffset:u32 + text:bytes
-    public static func decodeCommitTextWithCursorPayload(_ buf: Data) throws -> CommitTextWithCursorPayload {
-        guard buf.count >= 8 else {
-            throw IPCError.payloadTooShort(expected: 8, got: buf.count)
-        }
-        let textLen = Int(buf.readUInt32LE(at: 0))
-        let cursor  = buf.readUInt32LE(at: 4)
-        guard buf.count >= 8 + textLen else {
-            throw IPCError.payloadTooShort(expected: 8 + textLen, got: buf.count)
-        }
-        let textStart = buf.startIndex + 8
-        let text = String(data: buf.subdata(in: textStart..<(textStart + textLen)), encoding: .utf8) ?? ""
-        return CommitTextWithCursorPayload(text: text, cursorOffset: cursor)
-    }
-
-    public struct MoveCursorPayload: Equatable {
-        public let count: UInt32   // 向右移动的格数；0 视同 1（与 TSF 一致）
-    }
-
-    /// 解 CmdMoveCursor payload (0x0107 downstream).
-    /// 布局: direction:u32 (1=right)
-    public static func decodeMoveCursorPayload(_ buf: Data) throws -> MoveCursorPayload {
-        guard buf.count >= 4 else {
-            throw IPCError.payloadTooShort(expected: 4, got: buf.count)
-        }
-        return MoveCursorPayload(count: buf.readUInt32LE(at: 0))
-    }
-
-    public struct ReplaceBackwardPayload: Equatable {
-        public let count: UInt32
-        public let text: String
-    }
-
-    /// 解 CmdReplaceBackward payload (0x0109 downstream).
-    /// 布局: count:u32 + textLength:u32 + text:bytes
-    public static func decodeReplaceBackwardPayload(_ buf: Data) throws -> ReplaceBackwardPayload {
-        guard buf.count >= 8 else {
-            throw IPCError.payloadTooShort(expected: 8, got: buf.count)
-        }
-        let count = buf.readUInt32LE(at: 0)
-        let textLen = Int(buf.readUInt32LE(at: 4))
-        guard buf.count >= 8 + textLen else {
-            throw IPCError.payloadTooShort(expected: 8 + textLen, got: buf.count)
-        }
-        let textStart = buf.startIndex + 8
-        let text = String(data: buf.subdata(in: textStart..<(textStart + textLen)), encoding: .utf8) ?? ""
-        return ReplaceBackwardPayload(count: count, text: text)
     }
 
     public struct StatePushPayload: Equatable {
@@ -435,63 +331,6 @@ public enum BinaryCodec {
         return out
     }
 
-    // readLenString 读 u32 长度前缀的 UTF-8 字符串, 推进 off。按键解码共用。
-    private static func readLenString(_ buf: Data, _ off: inout Int) throws -> String {
-        guard buf.count >= off + 4 else {
-            throw IPCError.payloadTooShort(expected: off + 4, got: buf.count)
-        }
-        let n = Int(buf.readUInt32LE(at: off)); off += 4
-        guard buf.count >= off + n else {
-            throw IPCError.payloadTooShort(expected: off + n, got: buf.count)
-        }
-        let s = n > 0
-            ? (String(data: buf.subdata(in: (buf.startIndex + off)..<(buf.startIndex + off + n)), encoding: .utf8) ?? "")
-            : ""
-        off += n
-        return s
-    }
-
-    // decodeCombo 读单个按键组合: key(string) + modCount(u32) + modCount×(string)。
-    private static func decodeCombo(_ buf: Data, _ off: inout Int) throws -> KeyComboPayload {
-        let key = try readLenString(buf, &off)
-        guard buf.count >= off + 4 else {
-            throw IPCError.payloadTooShort(expected: off + 4, got: buf.count)
-        }
-        let modCount = Int(buf.readUInt32LE(at: off)); off += 4
-        var mods: [String] = []
-        mods.reserveCapacity(modCount)
-        for _ in 0..<modCount {
-            mods.append(try readLenString(buf, &off))
-        }
-        return KeyComboPayload(key: key, modifiers: mods)
-    }
-
-    /// 解码 CmdKeyTap/Hold/Release (0x050E/0x0510/0x0511): 单个 combo。
-    public static func decodeKeyComboPayload(_ buf: Data) throws -> KeyComboPayload {
-        var off = 0
-        return try decodeCombo(buf, &off)
-    }
-
-    /// 解码 CmdKeySeq (0x050F): comboCount(u32) + comboCount×combo。
-    public static func decodeKeySeqPayload(_ buf: Data) throws -> KeySeqPayload {
-        var off = 0
-        guard buf.count >= off + 4 else {
-            throw IPCError.payloadTooShort(expected: off + 4, got: buf.count)
-        }
-        let n = Int(buf.readUInt32LE(at: off)); off += 4
-        var combos: [KeyComboPayload] = []
-        combos.reserveCapacity(n)
-        for _ in 0..<n {
-            combos.append(try decodeCombo(buf, &off))
-        }
-        return KeySeqPayload(combos: combos)
-    }
-
-    /// 解码 CmdKeyType (0x0512): 整段 UTF-8 文本 (无长度前缀)。
-    public static func decodeKeyTypePayload(_ buf: Data) throws -> String {
-        return buf.isEmpty ? "" : (String(data: buf, encoding: .utf8) ?? "")
-    }
-
     /// 解 CmdMenuShow (0x0506): count(u32) + count×item; item = id(i32)+flags(u8)
     /// +labelLen(u32)+label+childCount(u32)+children(递归)。flags: 0x01 分隔/0x02 勾选/0x04 禁用。
     public static func decodeUnifiedMenuPayload(_ buf: Data) throws -> [MenuItemData] {
@@ -532,22 +371,6 @@ public enum BinaryCodec {
             id: id, label: label,
             separator: flags & 0x01 != 0, checked: flags & 0x02 != 0, disabled: flags & 0x04 != 0,
             children: children)
-    }
-
-    /// 编码 CmdFrontContext (0x0215 upstream): appLen u32 + app + titleLen u32 + title + selLen u32 + sel。
-    /// 均 UTF-8、LE 长度前缀。与 Rust `wind-bridge` server.rs 的 CMD_FRONT_CONTEXT 解码对齐。
-    public static func encodeFrontContextFrame(app: String, title: String, sel: String) -> Data {
-        var payload = Data()
-        for s in [app, title, sel] {
-            let bytes = Array(s.utf8)
-            var lenField = Data(count: 4)
-            lenField.writeUInt32LE(UInt32(bytes.count), at: 0)
-            payload.append(lenField)
-            payload.append(contentsOf: bytes)
-        }
-        var out = encodeHeader(cmd: UpstreamCmd.frontContext, payloadLen: UInt32(payload.count))
-        out.append(payload)
-        return out
     }
 
     /// 解扩展信封 (0x0E01)：`kindLen u32 + kind + bodyLen u32 + body`。
@@ -644,32 +467,6 @@ public enum BinaryCodec {
             off += 20
         }
         return out
-    }
-
-    /// 解 CmdCandidateSkin (0x0514 push): flags(u32) + 窗体 4×i32 + decorN(u32) +
-    /// decorN×(index, hit, flags u32 + 矩形 4×i32，28 字节) + maskN(u32) + maskN×矩形。输入区表不解。
-    public static func decodeCandidateSkinPayload(_ buf: Data) throws -> CandidateSkin {
-        func i32(_ off: Int) -> Int32 { Int32(bitPattern: buf.readUInt32LE(at: off)) }
-        func rect(_ off: Int) -> SkinRect { SkinRect(x: i32(off), y: i32(off + 4), w: i32(off + 8), h: i32(off + 12)) }
-        guard buf.count >= 24 else {
-            throw IPCError.payloadTooShort(expected: 24, got: buf.count)
-        }
-        let n = Int(buf.readUInt32LE(at: 20))
-        guard buf.count >= 24 + n * 28 else {
-            throw IPCError.payloadTooShort(expected: 24 + n * 28, got: buf.count)
-        }
-        var decor: [CandidateSkin.Decor] = []
-        decor.reserveCapacity(n)
-        var off = 24
-        for _ in 0..<n {
-            decor.append(CandidateSkin.Decor(
-                index: buf.readUInt32LE(at: off),
-                hit: buf.readUInt32LE(at: off + 4),
-                flags: buf.readUInt32LE(at: off + 8),
-                rect: rect(off + 12)))
-            off += 28
-        }
-        return CandidateSkin(flags: buf.readUInt32LE(at: 0), frame: rect(4), decor: decor)
     }
 }
 

@@ -352,10 +352,7 @@ public enum KeyHandler {
     /// `prevChar`: 光标前一字符 (UTF-16, 0 = 不可用), 服务端据此判「数字后智能标点」。
     /// 传 `router.digitTracker.prevChar` (见 [`SmartPunctDigitTracker`]); 不要在这里读宿主文档,
     /// 跨进程同步调用每键都读会压在按键延迟上。
-    ///
-    /// `seqChar`: 输入序列末字符代表值, 传 `router.seqTracker.seqChar`（见 [`InputSequenceTracker`]）。
-    public static func encodeKeyEvent(_ event: NSEvent, seq: UInt16, prevChar: UInt16 = 0,
-                                      seqChar: UInt16 = 0) -> Data? {
+    public static func encodeKeyEvent(_ event: NSEvent, seq: UInt16, prevChar: UInt16 = 0) -> Data? {
         let kind: KeyEventType
         switch event.type {
         case .keyDown: kind = .down
@@ -384,8 +381,7 @@ public enum KeyHandler {
             eventType: kind,
             toggles: toggles,
             eventSeq: seq,
-            prevChar: prevChar,
-            seqChar: seqChar
+            prevChar: prevChar
         )
         return BinaryCodec.encodeKeyEventFrame(payload)
     }

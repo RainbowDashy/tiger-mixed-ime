@@ -119,7 +119,7 @@ fn idle_shadow_cache_is_evicted_and_rebuilt() {
     let before = base(BLACK);
     assert_eq!(shadow_cache_len(), 1);
     assert!(paint_cache_next_deadline().is_some(), "有驻留就要求唤醒");
-    age_shadow_cache(crate::image_cache::IDLE_EVICT_AFTER + std::time::Duration::from_secs(1));
+    age_shadow_cache(SHADOW_IDLE_EVICT_AFTER + std::time::Duration::from_secs(1));
     assert!(
         paint_cache_evict_if_idle(std::time::Instant::now()),
         "闲置到期应回收"
@@ -135,7 +135,7 @@ fn idle_shadow_cache_is_evicted_and_rebuilt() {
 fn used_shadow_cache_is_kept() {
     shadow_cache_clear();
     let _ = base(BLACK);
-    age_shadow_cache(crate::image_cache::IDLE_EVICT_AFTER + std::time::Duration::from_secs(1));
+    age_shadow_cache(SHADOW_IDLE_EVICT_AFTER + std::time::Duration::from_secs(1));
     let _ = base(BLACK); // 命中
     assert!(
         !paint_cache_evict_if_idle(std::time::Instant::now()),

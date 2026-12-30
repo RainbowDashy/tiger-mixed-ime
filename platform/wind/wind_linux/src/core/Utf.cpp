@@ -1,7 +1,5 @@
 #include "Utf.h"
 
-#include <vector>
-
 namespace windlinux {
 
 namespace {
@@ -59,16 +57,6 @@ size_t utf16OffsetToUtf8(const std::string& utf8, size_t n)
     return i;
 }
 
-size_t utf8CharCount(const std::string& utf8)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < utf8.size(); ++n) {
-        uint32_t cp = 0;
-        i += decodeOne(utf8, i, cp);
-    }
-    return n;
-}
-
 uint32_t lastCodepoint(const std::string& utf8)
 {
     uint32_t last = 0;
@@ -76,25 +64,6 @@ uint32_t lastCodepoint(const std::string& utf8)
         i += decodeOne(utf8, i, last);
     }
     return last;
-}
-
-size_t codepointsForUtf16Back(const std::string& before, size_t units)
-{
-    std::vector<uint8_t> widths; // 每个码点的 UTF-16 码元数
-    for (size_t i = 0; i < before.size();) {
-        uint32_t cp = 0;
-        i += decodeOne(before, i, cp);
-        widths.push_back(cp >= 0x10000 ? 2 : 1);
-    }
-    size_t chars = 0;
-    for (auto it = widths.rbegin(); it != widths.rend(); ++it) {
-        if (units < *it) {
-            return chars; // 0，或落在代理对中间：不再往前
-        }
-        units -= *it;
-        ++chars;
-    }
-    return chars + units;
 }
 
 } // namespace windlinux

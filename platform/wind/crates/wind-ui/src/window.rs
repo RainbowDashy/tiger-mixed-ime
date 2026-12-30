@@ -512,16 +512,6 @@ mod platform {
             (self.width, self.height)
         }
 
-        /// 将当前 BGRA buffer 保存为 PNG 文件（截图用）。
-        pub fn capture_to_file(&self, path: &std::path::Path) -> Result<(), String> {
-            crate::screenshot::save_bgra_to_png(&self.buffer, self.width, self.height, path)
-        }
-
-        /// 将当前 BGRA buffer 复制到剪贴板（截图用）。
-        pub fn capture_to_clipboard(&self) -> Result<(), String> {
-            crate::screenshot::copy_bgra_to_clipboard(&self.buffer, self.width, self.height)
-        }
-
         unsafe extern "system" fn wnd_proc(
             hwnd: HWND,
             msg: u32,
@@ -600,17 +590,12 @@ mod platform {
     use super::{HWND, Rc, RefCell, WindowMouse};
 
     /// Layered Window 的非 Windows mock：持有 BGRA 缓冲区，窗口操作为空实现。
-    ///
-    /// Linux 外部宿主形态下，工具栏 / 软键盘这两个类名的窗口改由 [`crate::ext_panel`] 呈现：
-    /// 位图走 overlay 帧交 addon 贴图，指针由 addon 报来。其它类名仍是 mock。
     pub struct LayeredWindow {
         width: u32,
         height: u32,
         buffer: Vec<u8>,
         /// 保留注册的鼠标处理器以维持 API 一致（非 Windows 下永不触发）。
         _mouse: RefCell<Option<Rc<RefCell<dyn WindowMouse>>>>,
-        #[cfg(all(target_os = "linux", ext_presenter))]
-        ext: Option<crate::ext_panel::Binding>,
     }
 
     impl LayeredWindow {
@@ -618,54 +603,32 @@ mod platform {
             _parent: Option<HWND>,
             width: u32,
             height: u32,
-            class_name: &str,
+            _class_name: &str,
         ) -> Result<Self, String> {
-            #[cfg(not(all(target_os = "linux", ext_presenter)))]
-            let _ = class_name;
             Ok(Self {
                 width,
                 height,
                 buffer: vec![0u8; (width * height * 4) as usize],
                 _mouse: RefCell::new(None),
-                #[cfg(all(target_os = "linux", ext_presenter))]
-                ext: crate::ext_panel::Binding::for_class(class_name),
             })
         }
 
-        /// 无头窗口：与 mock 本就一致（只持缓冲、窗口操作空实现），不绑定外部宿主浮层。
+        /// 无头窗口：与 mock 本就一致（只持缓冲、窗口操作空实现）。
         pub fn create_headless(width: u32, height: u32) -> Self {
             Self {
                 width,
                 height,
                 buffer: vec![0u8; (width * height * 4) as usize],
                 _mouse: RefCell::new(None),
-                #[cfg(all(target_os = "linux", ext_presenter))]
-                ext: None,
             }
         }
 
         pub fn hwnd(&self) -> HWND {
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            if let Some(b) = &self.ext {
-                return b.hwnd();
-            }
             HWND::default()
         }
 
         pub fn register_mouse(&self, handler: Rc<RefCell<dyn WindowMouse>>) {
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            if let Some(b) = &self.ext {
-                b.register_mouse(handler.clone());
-            }
             *self._mouse.borrow_mut() = Some(handler);
-        }
-
-        /// 可拖动区域（位图内 `x, y, w, h`），随下一帧带给 addon，由它本地跟随拖动。
-        #[cfg(all(target_os = "linux", ext_presenter))]
-        pub fn set_drag_regions(&self, rects: Vec<[i32; 4]>) {
-            if let Some(b) = &self.ext {
-                b.set_drag_regions(rects);
-            }
         }
 
         pub fn buffer(&self) -> &[u8] {
@@ -686,12 +649,7 @@ mod platform {
             self.update_with_alpha(255)
         }
 
-        pub fn update_with_alpha(&self, alpha: u8) -> Result<(), String> {
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            if let Some(b) = &self.ext {
-                return b.update(&self.buffer, self.width, self.height, alpha);
-            }
-            let _ = alpha;
+        pub fn update_with_alpha(&self, _alpha: u8) -> Result<(), String> {
             Ok(())
         }
 
@@ -699,28 +657,15 @@ mod platform {
             self.show_z(x, y, super::ShowZOrder::Topmost)
         }
 
-        /// z 序由宿主定（工具栏 / 软键盘恒在上层），意图在此忽略。
-        pub fn show_z(&self, x: i32, y: i32, _z: super::ShowZOrder) {
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            if let Some(b) = &self.ext {
-                b.show(x, y);
-            }
-            let _ = (x, y);
-        }
+        pub fn show_z(&self, _x: i32, _y: i32, _z: super::ShowZOrder) {}
 
-        pub fn hide(&self) {
-            #[cfg(all(target_os = "linux", ext_presenter))]
-            if let Some(b) = &self.ext {
-                b.hide();
-            }
-        }
+        pub fn hide(&self) {}
 
         pub fn clear(&mut self) {
             self.buffer.fill(0);
         }
 
-        /// 释放像素缓冲（窗口隐藏够久时，见 [`super::HiddenRelease`]）。尺寸一并归零：之后
-        /// 必须先 [`Self::resize`] 再画——候选窗每次显示本就如此，缓冲按当时尺寸重新分配。
+        /// 释放像素缓冲（窗口隐藏够久时，见 [`super::HiddenRelease`]）。
         pub fn release_buffer(&mut self) {
             self.buffer = Vec::new();
             self.width = 0;
@@ -730,23 +675,12 @@ mod platform {
         pub fn size(&self) -> (u32, u32) {
             (self.width, self.height)
         }
-
-        pub fn capture_to_file(&self, path: &std::path::Path) -> Result<(), String> {
-            crate::screenshot::save_bgra_to_png(&self.buffer, self.width, self.height, path)
-        }
-
-        pub fn capture_to_clipboard(&self) -> Result<(), String> {
-            crate::screenshot::copy_bgra_to_clipboard(&self.buffer, self.width, self.height)
-        }
     }
 }
 
 pub use platform::LayeredWindow;
 
-/// 窗口隐藏多久后把像素缓冲 / 离屏表面还回去（设计 `docs/design/memory-footprint.md` §7）。
-///
-/// 与绘制缓存（[`crate::image_cache::IDLE_EVICT_AFTER`]）同一个 30 秒：比一次连续输入的间隙
-/// 长得多（重建代价才回来），又短到停手片刻内存就还回去。不进配置（R1）。
+/// 窗口隐藏多久后把像素缓冲 / 离屏表面还回去。
 pub(crate) const HIDDEN_RELEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 「隐藏满 [`HIDDEN_RELEASE_AFTER`] 就释放」的计时（纯逻辑，平台无关）。

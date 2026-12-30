@@ -285,10 +285,6 @@ fn handle_client(
     }
     crate::thread_qos::disable_current_thread_power_throttling();
 
-    // 连接建立即通知（此时 `ctx.pid` 现成可用）。放在读循环之前不会丢消息：命名管道有内核
-    // 缓冲，本调用只推迟本连接读第一条消息，每连接一次。
-    handler.handle_client_connected(ctx.pid);
-
     let pipe = pipe.0;
     let mut header_buf = [0u8; IpcHeader::SIZE];
     let mut payload_buf = vec![0u8; 65536];
@@ -441,13 +437,6 @@ fn handle_client(
         {
             handler.handle_input_state_report(r.pid, r.disabled != 0, r.reason, r.input_scope_mask);
         }
-
-        // 诊断快照（异步、无响应）。DLL 仅在服务端推开采集后才发，故这里不做额外门控。
-        if cmd == CMD_DIAG_SNAPSHOT
-            && let Ok(snap) = decode_diag_snapshot(payload)
-        {
-            handler.handle_diag_snapshot(&snap);
-        }
     }
 
     // 断线清理：连接彻底消失，移除其 host-render 实例状态并（若为可见 owner）隐藏其帧。
@@ -495,9 +484,6 @@ pub(crate) fn dispatch_command(
             if let Some(mgr) = host_render {
                 mgr.note_focus(ctx.conn_id, ctx.pid);
             }
-            // 同一条理由的另一份消费者：协调器要靠它对上「谁接管了候选绘制」（UI-less 宿主
-            // 常常没有 focus_gained）。一次原子写，不进日志。
-            handler.note_key_source_pid(ctx.pid);
             let key_payload = match decode_key_payload(payload) {
                 Ok(p) => p,
                 Err(e) => {
@@ -506,10 +492,8 @@ pub(crate) fn dispatch_command(
                 }
             };
             let data = KeyEventData::from(&key_payload);
-            // policed 入口：非 app_inline 时把应用侧组合串替换为占位空格（避免与候选窗 preedit 重复）。
             let t0 = std::time::Instant::now();
             let action = handler.handle_key_event_policed(&data);
-            // 宿主同步等这次应答，慢了就是打字卡顿（偶发慢键排查用）。
             if t0.elapsed() >= std::time::Duration::from_millis(15) {
                 debug!(
                     "key_event 处理慢: {:?} code=0x{:02X}",
@@ -517,8 +501,7 @@ pub(crate) fn dispatch_command(
                     data.key_code
                 );
             }
-            let assoc_session = handler.assoc_session_hint();
-            Some(encode_key_action(&action, assoc_session))
+            Some(encode_key_action(&action))
         }
 
         // ── 提交请求（同步，barrier 机制） ──
@@ -613,27 +596,14 @@ pub(crate) fn dispatch_command(
         }
 
         // ── IME 激活（异步） ──
-        // 两阶段：先更新活动进程/token，再调用 handle_ime_activated 并推送激活状态。
         CMD_IME_ACTIVATED => {
             let token = decode_client_token(payload);
-            // 后台客户端的激活不是焦点转移：不动 host render 写帧目标与活动客户端，
-            // 只回推激活态（见 MessageHandler::is_background_client）。
-            if handler.is_background_client(ctx.pid) {
-                debug!(
-                    "IME_ACTIVATED 来自后台客户端 pid={} token={:#x}：不抢活动客户端",
-                    ctx.pid, token
-                );
-                handler.handle_background_ime_activated(token);
-                return None;
-            }
-            // 记录最近焦点实例（host-render 写帧目标）。已 setup 才在 active_target 生效。
             #[cfg(windows)]
             if let Some(mgr) = host_render {
                 mgr.note_focus(ctx.conn_id, ctx.pid);
             }
-            // handler 内部完成 activation + push ActivationStatusPush
             handler.handle_ime_activated(token);
-            None // 异步命令不返回响应
+            None
         }
 
         // ── IME 停用（异步） ──
@@ -774,12 +744,6 @@ pub(crate) fn dispatch_command(
 
         // ── 光标更新（异步） ──
         CMD_CARET_UPDATE => {
-            // 后台客户端的光标不是输入位置：它在 ActivateEx 里报的 Win32 光标会吃掉前台宿主的
-            // 首显等待，把候选摆到错误位置。
-            if handler.is_background_client(ctx.pid) {
-                debug!("caret_update 来自后台客户端 pid={}，忽略", ctx.pid);
-                return if is_async { None } else { Some(encode_ack()) };
-            }
             if let Ok(caret) = wind_ipc::codec::decode_focus_gained(payload)
                 .map(|fg| fg.caret)
                 .or_else(|_| {
@@ -925,11 +889,8 @@ pub(crate) fn dispatch_command(
             if is_async { None } else { Some(encode_ack()) }
         }
 
-        // ── Linux addon 工具栏 / 软键盘的指针事件（kind event button u32 + x y i32，上行）──
+        // ── 已清退面板指针（同步时必须就地回 ACK，防原生宿主死等超时）──
         CMD_PANEL_POINTER => {
-            if let Some((kind, event, button, x, y)) = decode_panel_pointer(payload) {
-                handler.on_panel_pointer(kind, event, button, x, y);
-            }
             if is_async { None } else { Some(encode_ack()) }
         }
 
@@ -942,33 +903,10 @@ pub(crate) fn dispatch_command(
             Some(encode_ack())
         }
 
-        // ── 上报前台上下文（appLen+app + titleLen+title + selLen+sel，上行）──
-        // 供命令直通车 app()/title()/sel() 取值；聚焦时快照。目前仅 darwin `.app` 发。
-        CMD_FRONT_CONTEXT => {
-            let mut off = 0usize;
-            let mut take = || -> Option<String> {
-                if payload.len() < off + 4 {
-                    return None;
-                }
-                let n = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
-                if payload.len() < off + n {
-                    return None;
-                }
-                let s = String::from_utf8_lossy(&payload[off..off + n]).into_owned();
-                off += n;
-                Some(s)
-            };
-            if let (Some(app), Some(title), Some(sel)) = (take(), take(), take()) {
-                handler.handle_front_context(&app, &title, &sel);
-            }
-            Some(encode_ack())
-        }
+        // ── 已清退前台上下文上报（同步请求，必须就地回 ACK 防旧客户端阻塞）──
+        CMD_FRONT_CONTEXT => Some(encode_ack()),
 
         // ── 鼠标点选候选（页内下标 i32 LE，上行；darwin .app 同步 / Windows host DLL SendAsync）──
-        // 0x020D 双用途：下行 CMD_MODE_PUSH（仅编码），上行 CMD_CANDIDATE_SELECT（仅 dispatch）。
-        // 负值为翻页按钮（-1 上页 / -2 下页），必须按 i32 解码，按 u32 会让翻页点击失效。
-        // Windows DLL fire-and-forget（is_async）不读响应，回 ack 会污染管道 → 仅 !is_async 回 ack。
         CMD_CANDIDATE_SELECT => {
             if payload.len() >= 4 {
                 let idx = i32::from_le_bytes(payload[0..4].try_into().unwrap());
@@ -977,24 +915,11 @@ pub(crate) fn dispatch_command(
             if is_async { None } else { Some(encode_ack()) }
         }
 
-        // ── TSF UI-less（宿主自绘候选）三件套，见 wind-ipc `CMD_UIELEMENT_*` ──
-        // 状态上报：异步、无响应。pid 取载荷而非 ctx.pid——两者同源，但载荷是 DLL 自报、
-        // 与 focus/activation 那些事件用的 client_token 高 32 位同一口径，消费端按它记账。
-        CMD_UIELEMENT_STATE => {
-            if let Ok(st) = decode_uielement_state(payload) {
-                handler.handle_uielement_state(st.pid, st.host_draws(), st.host_reads());
-            }
+        // ── 已清退 TSF UI-less 三件套（同步查询就地回空页，防旧 DLL 阻塞超时）──
+        CMD_UIELEMENT_STATE | CMD_UIELEMENT_ACTION => {
             if is_async { None } else { Some(encode_ack()) }
         }
-        // 快照拉取：同步，恒回 CMD_UIELEMENT_PAGE（空列表也回，DLL 据 count 判断）。
-        CMD_UIELEMENT_QUERY => Some(encode_uielement_page(&handler.uielement_page())),
-        // 宿主操作回流：异步、无响应。结果（上屏/清组合）经 push 管道回到 DLL。
-        CMD_UIELEMENT_ACTION => {
-            if let Ok(act) = decode_uielement_action(payload) {
-                handler.handle_uielement_action(act.action, act.arg);
-            }
-            if is_async { None } else { Some(encode_ack()) }
-        }
+        CMD_UIELEMENT_QUERY => Some(encode_uielement_page(&UiElementPage::default())),
 
         // ── 鼠标 hover 候选（页内下标 i32 LE，-1=无，上行）──
         // Windows host DLL 载荷另带 anchorX/belowY/aboveY（tooltip 锚点），当前仅取 index。
@@ -1037,31 +962,8 @@ pub(crate) fn dispatch_command(
             }
         }
 
-        // ── 旁路按键（异步，只为扩展程序，不进按键处理）──
-        CMD_KEY_OBSERVED => {
-            if let Ok(k) = decode_key_observed(payload) {
-                handler.handle_key_observed(k.key_code, k.modifiers);
-            }
-            None
-        }
-
-        // ── 输入统计（异步，TSF 侧英文模式上报）──
-        // InputStatsPayload: englishChars(4) + englishDigits(4) + englishPuncts(4)
-        //                  + englishSpaces(4) + elapsedMs(4) = 20 字节
-        CMD_INPUT_STATS => {
-            if payload.len() >= 20 {
-                let chars = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
-                let digits = u32::from_le_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
-                let puncts = u32::from_le_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
-                let spaces = u32::from_le_bytes(payload[12..16].try_into().unwrap_or([0; 4]));
-                // payload[16..20] = elapsedMs，暂不传入（活跃时间由 StatCollector 自估）
-                handler.handle_english_stats(chars, digits, puncts, spaces);
-            }
-            None
-        }
-
-        // 纯异步上报，由 handle_client 在响应写出后处理，这里只需认领，免得落进下面报未知命令。
-        CMD_INPUT_STATE_REPORT | CMD_DIAG_SNAPSHOT => None,
+        // 纯异步上报或已清退异步通知：直接认领免刷 Unknown command。
+        CMD_KEY_OBSERVED | CMD_INPUT_STATS | CMD_INPUT_STATE_REPORT | CMD_DIAG_SNAPSHOT => None,
 
         _ => {
             warn!("Unknown command: 0x{:04X}", command);
@@ -1182,21 +1084,10 @@ fn decode_focus_lost_reason(payload: &[u8]) -> wind_ipc::protocol::FocusLostReas
 }
 
 /// 将 KeyAction 编码为响应字节
-fn encode_key_action(action: &KeyAction, assoc_session: bool) -> Vec<u8> {
-    // 标志位只属于「不带新组合的普通上屏」：带新组合的上屏、其它动作一律不置位。
-    // （见 tests::assoc_session_flag_only_on_plain_commit）
+fn encode_key_action(action: &KeyAction) -> Vec<u8> {
     use wind_ipc::codec::*;
 
     match action {
-        KeyAction::InsertText {
-            text,
-            new_composition,
-            mode_changed,
-            chinese_mode,
-            has_new_composition,
-        } if assoc_session && new_composition.is_none() && !*has_new_composition => {
-            encode_commit_text_assoc_session(text, *mode_changed, *chinese_mode)
-        }
         KeyAction::InsertText {
             text,
             new_composition,
@@ -1214,33 +1105,9 @@ fn encode_key_action(action: &KeyAction, assoc_session: bool) -> Vec<u8> {
             encode_update_composition(text, *caret_pos)
         }
         KeyAction::ClearComposition => encode_clear_composition(),
-        KeyAction::ClearCompositionThenPassThrough => encode_clear_then_pass_through(),
-        KeyAction::PassThrough | KeyAction::NotHandled => encode_pass_through(),
+        KeyAction::PassThrough => encode_pass_through(),
         KeyAction::StatusUpdate(status) => encode_status_update_from_data(status),
         KeyAction::Consumed => encode_consumed(),
-        KeyAction::InsertTextWithCursor {
-            text,
-            cursor_offset,
-        } => encode_commit_text_with_cursor(text, *cursor_offset),
-        KeyAction::MoveCursorRight { count } => encode_move_cursor(*count),
-        KeyAction::DeletePair => encode_delete_pair(),
-        KeyAction::ReplaceBackward { count, text } => encode_replace_backward(*count, text),
-        KeyAction::HoldComposition { text, timeout_ms } => {
-            encode_hold_composition(*timeout_ms, text)
-        }
-        KeyAction::CommitReplacingHeld { text, chinese_mode } => {
-            encode_commit_text_replacing_held(text, *chinese_mode)
-        }
-        KeyAction::CommitAndHoldComposition {
-            commit_text,
-            hold_text,
-            timeout_ms,
-        } => encode_commit_and_hold(*timeout_ms, commit_text, hold_text),
-        KeyAction::CommitThenDeferComposition {
-            commit_text,
-            deferred_composition,
-            timeout_ms,
-        } => encode_commit_then_defer(*timeout_ms, commit_text, deferred_composition),
     }
 }
 

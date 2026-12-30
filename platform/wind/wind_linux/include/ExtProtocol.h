@@ -38,8 +38,7 @@ constexpr uint16_t CMD_KEY_RELEASE = 0x0511;
 constexpr uint16_t CMD_KEY_TYPE = 0x0512;
 /// 光栅浮层帧（状态气泡 / Toast / tooltip / 菜单），macOS `.app` 与 Linux addon 共用。布局见 Codec.h `OverlayFramePayload`。
 constexpr uint16_t CMD_OVERLAY_FRAME = 0x0513;
-/// 候选窗异形皮肤的区域（窗体 / 装饰矩形与鼠标策略 / 输入区），每个候选帧先于 CMD_HOST_RENDER_FRAME 一条。
-/// 布局见 Codec.h `CandidateSkin`。
+/// 候选窗异形皮肤的区域（保留线常量供协议同步核对）。
 constexpr uint16_t CMD_CANDIDATE_SKIN = 0x0514;
 
 // ── CMD_CANDIDATE_SKIN 的枚举（protocol.rs `pub mod skin`）──
@@ -79,6 +78,8 @@ constexpr uint32_t OVERLAY_ANCHOR_TOP_CENTER = 6;
 constexpr uint32_t OVERLAY_ANCHOR_BOTTOM_CENTER = 7;
 
 // ── 扩展信封 kind（protocol.rs `ext_kind`）──
+/// 扩展信封 kind（真源 protocol.rs `ext_kind::SETTINGS_OPEN`，由 protocol_sync_test 对账）。
+inline constexpr const char* EXT_KIND_SETTINGS_OPEN = "settings.open";
 /// 上行：请求打开自绘菜单。body 见 `encodeMenuOpenFrame`。
 inline constexpr const char* EXT_KIND_MENU_OPEN = "menu.open";
 /// 上行：本端把菜单收掉了（空闲超时 / 失焦 / 服务重启…），服务端据此复位 menu_open。

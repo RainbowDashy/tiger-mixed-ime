@@ -1,6 +1,4 @@
 // 交给 Fcitx5 呈现的宿主 UI 纯逻辑：中英模式镜像（托盘图标）与应用内预编辑的占位过滤。
-// Modified 2026-12-14 for tiger-mixed-ime: fix `crates/wind-ui` / `crates/wind-ipc` paths
-// and guard optional `data/icons/hicolor` seed icon directory.
 
 #include "Codec.h"
 #include "HostUi.h"
@@ -8,14 +6,10 @@
 #include "Protocol.h"
 #include "TestHarness.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <vector>
-
-#include <unistd.h>
 
 using namespace windlinux;
 
@@ -33,7 +27,6 @@ Frame flagsFrame(uint16_t cmd, uint32_t flags)
     Frame f;
     f.cmd = cmd;
     putU32(f.payload, flags);
-    // STATUS_UPDATE 的真实载荷在 flags 之后还有热键计数与标签，模式只看开头。
     putU32(f.payload, 0);
     putU32(f.payload, 0);
     return f;
@@ -125,7 +118,7 @@ int main()
     CASE("载荷不足 4 字节的状态帧不算数（不当英文）");
     {
         Frame f;
-        f.cmd = CMD_STATE_PUSH; // push_unix 的测试就发过零载荷的 STATE_PUSH
+        f.cmd = CMD_STATE_PUSH;
         CHECK(!modeStatusOf(f).has_value());
     }
 
@@ -138,14 +131,13 @@ int main()
     {
         Frame f;
         f.cmd = CMD_UPDATE_COMPOSITION;
-        putU32(f.payload, STATUS_CHINESE_MODE); // 碰巧同值的 caretPos 不能被当成 flags
+        putU32(f.payload, STATUS_CHINESE_MODE);
         CHECK(!modeStatusOf(f).has_value());
     }
 
     CASE("镜像：未知时不给图标（退回条目图标），学到后只在变化时报变");
     {
         ModeIndicator m;
-        m.setIconRoot(""); // 不看真实用户目录：只验种子回落
         CHECK(!m.known());
         CHECK_EQ(m.iconName(), std::string());
         CHECK_EQ(m.label(), std::string());
@@ -164,7 +156,6 @@ int main()
     CASE("大写锁定：无论中英都是「A」（对齐 Windows effective_chinese），关掉回到原态");
     {
         ModeIndicator m;
-        m.setIconRoot(""); // 不看真实用户目录：只验种子回落
         m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE, "中"));
         CHECK(m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE | STATUS_CAPS_LOCK, "A")));
         CHECK_EQ(m.iconName(), std::string("windinput-caps"));
@@ -183,11 +174,9 @@ int main()
     CASE("焦点进入的 MODE_PUSH 不带大写锁定位：沿用已知状态，不回退");
     {
         ModeIndicator m;
-        m.setIconRoot(""); // 不看真实用户目录：只验种子回落
         m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE | STATUS_CAPS_LOCK, "A"));
         CHECK(!m.update(modePush(STATUS_CHINESE_MODE)));
         CHECK_EQ(m.iconName(), std::string("windinput-caps"));
-        // 换到一个英文态的 IC：中英变了，但大写锁定是全局的，图标仍是「A」。
         CHECK(!m.update(modePush(0)));
         CHECK_EQ(m.iconName(), std::string("windinput-caps"));
         CHECK(!m.chinese());
@@ -196,138 +185,21 @@ int main()
     CASE("本端大写锁定判定：立即换图标；关掉后方案标签不丢");
     {
         ModeIndicator u;
-        u.setIconRoot(""); // 不看真实用户目录：只验种子回落
         CHECK(!u.noteCapsLock(true)); // 模式未知：不给图标，也不报变
         u.update(modePush(STATUS_CHINESE_MODE));
-        CHECK_EQ(u.iconName(), std::string("windinput-caps")); // 刚才那次判定记着
+        CHECK_EQ(u.iconName(), std::string("windinput-caps"));
 
         ModeIndicator m;
-
-        m.setIconRoot(""); // 不看真实用户目录：只验种子回落
         m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE, "拼"));
         CHECK_EQ(m.iconName(), std::string("windinput-zh"));
         CHECK(m.noteCapsLock(true));
         CHECK_EQ(m.iconName(), std::string("windinput-caps"));
         CHECK_EQ(m.label(), std::string("A"));
         CHECK(!m.noteCapsLock(true));
-        // 大写锁定态下服务端发来的是 caps 标签，不能覆盖方案标签。
         m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE | STATUS_CAPS_LOCK, "A"));
         CHECK(m.noteCapsLock(false));
         CHECK_EQ(m.iconName(), std::string("windinput-zh"));
         CHECK_EQ(m.label(), std::string("拼"));
-    }
-
-    CASE("运行时图标名：状态段 + 主字 UTF-8 十六进制（与 wind_ui::tray_icon::icon_name 同一组样例）");
-    {
-        using V = ModeIndicator::Variant;
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Chinese, "拼"), std::string("tigerime-lbl-zh-e68bbc"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "英"), std::string("tigerime-lbl-en-e88bb1"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Caps, "A"), std::string("tigerime-lbl-caps-41"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::English, "En"), std::string("tigerime-lbl-en-456e"));
-    }
-
-    CASE("运行时图标名分变体、超长标签走散列；样例与 tray_icon.rs 逐字相同（读源码核对）");
-    {
-        using V = ModeIndicator::Variant;
-        const std::string devPin = ModeIndicator::dynamicIconName(V::Chinese, "拼", true);
-        const std::string relPin = ModeIndicator::dynamicIconName(V::Chinese, "拼", false);
-        std::string longLabel;
-        for (int i = 0; i < 40; ++i) {
-            longLabel += "虎";
-        }
-        const std::string hashed = ModeIndicator::dynamicIconName(V::Chinese, longLabel, false);
-        CHECK_EQ(devPin, std::string("tigerime-lbl-dev-zh-e68bbc"));
-        CHECK_EQ(relPin, std::string("tigerime-lbl-zh-e68bbc"));
-        CHECK_EQ(hashed, std::string("tigerime-lbl-zh-h8b27ed0fc2ac336d"));
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Caps, std::string(32, 'a'), false),
-                 "tigerime-lbl-caps-" + [] {
-                     std::string h;
-                     for (int i = 0; i < 32; ++i) {
-                         h += "61";
-                     }
-                     return h;
-                 }());
-        CHECK(ModeIndicator::dynamicIconName(V::Caps, std::string(33, 'a'), false)
-                  .rfind("tigerime-lbl-caps-h", 0) == 0);
-        // 样例在 tray_icon.rs 的单测里，单测外移在同目录的 tray_icon_tests.rs，两份都读。
-        std::stringstream ss;
-        for (const char* f : {"tray_icon.rs", "tray_icon_tests.rs"}) {
-            std::ifstream in(std::string(WIND_REPO_DIR) + "/crates/wind-ui/src/" + f);
-            ss << in.rdbuf();
-        }
-        const std::string rs = ss.str();
-        for (const std::string& sample : {devPin, relPin, hashed}) {
-            if (rs.find("\"" + sample + "\"") == std::string::npos) {
-                std::printf("  tray_icon.rs 里没有样例 %s\n", sample.c_str());
-                CHECK(false);
-            }
-        }
-        // 缺省按本 addon 的变体：WIND_VARIANT=dev 时带 dev 段。
-        setenv("WIND_VARIANT", "dev", 1);
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Chinese, "拼"), devPin);
-        setenv("WIND_VARIANT", "release", 1);
-        CHECK_EQ(ModeIndicator::dynamicIconName(V::Chinese, "拼"), relPin);
-        unsetenv("WIND_VARIANT");
-    }
-
-    CASE("运行时图标在（64px 那张写完）就用它，否则退回种子；文字标签如实");
-    {
-        namespace fs = std::filesystem;
-        fs::path root = fs::temp_directory_path() / ("wi-host-ui-" + std::to_string(::getpid()));
-        fs::remove_all(root);
-        auto touch = [&](const std::string& name, const char* size) {
-            fs::create_directories(root / size / "apps");
-            std::ofstream(root / size / "apps" / (name + ".png")) << "png";
-        };
-        ModeIndicator m;
-        m.setIconRoot(root.string());
-        m.update(statusFrame(CMD_STATUS_UPDATE, STATUS_CHINESE_MODE, "虎"));
-        CHECK_EQ(m.iconName(), std::string("windinput-zh")); // 还没渲染：种子
-        CHECK_EQ(m.label(), std::string("虎"));
-        touch("tigerime-lbl-zh-e8998e", "16x16");
-        CHECK_EQ(m.iconName(), std::string("windinput-zh")); // 只写了一部分：仍是种子
-        touch("tigerime-lbl-zh-e8998e", "64x64");
-        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-zh-e8998e"));
-        // 切方案：标签变、中英不变，图标名跟着变，要报变。
-        touch("tigerime-lbl-zh-e4ba94", "64x64");
-        CHECK(m.update(statusFrame(CMD_STATE_PUSH, STATUS_CHINESE_MODE, "五")));
-        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-zh-e4ba94"));
-        // 本端判定大写锁定：caps 标签那组在就用它（服务端每次构建状态都会把 caps / 英文两组一起备好）。
-        touch("tigerime-lbl-caps-41", "64x64");
-        CHECK(m.noteCapsLock(true));
-        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-caps-41"));
-        // [ui.labels] 改过的英文标签：图标与文字都跟配置。
-        m.noteCapsLock(false);
-        touch("tigerime-lbl-en-456e", "64x64");
-        m.update(statusFrame(CMD_STATUS_UPDATE, 0, "En"));
-        CHECK_EQ(m.iconName(), std::string("tigerime-lbl-en-456e"));
-        CHECK_EQ(m.label(), std::string("En"));
-        fs::remove_all(root);
-    }
-
-    CASE("预建图标目录：六个尺寸档的 apps 都建出来；空根失败");
-    {
-        namespace fs = std::filesystem;
-        fs::path root = fs::temp_directory_path() / ("wi-host-dirs-" + std::to_string(::getpid()));
-        fs::remove_all(root);
-        CHECK(ensureIconDirs((root / "icons/hicolor").string()));
-        for (const char* n : {"16x16", "22x22", "24x24", "32x32", "48x48", "64x64"}) {
-            CHECK(fs::is_directory(root / "icons/hicolor" / n / "apps"));
-        }
-        CHECK(ensureIconDirs((root / "icons/hicolor").string())); // 已存在也算成功
-        CHECK(!ensureIconDirs(""));
-        fs::remove_all(root);
-    }
-
-    CASE("用户图标目录：XDG_DATA_HOME 为绝对路径时用它，否则 HOME/.local/share");
-    {
-        ::setenv("XDG_DATA_HOME", "/x/data", 1);
-        CHECK_EQ(userHicolorDir(), std::string("/x/data/icons/hicolor"));
-        ::setenv("XDG_DATA_HOME", "relative", 1);
-        ::setenv("HOME", "/home/u", 1);
-        CHECK_EQ(userHicolorDir(), std::string("/home/u/.local/share/icons/hicolor"));
-        ::unsetenv("XDG_DATA_HOME");
-        CHECK_EQ(userHicolorDir(), std::string("/home/u/.local/share/icons/hicolor"));
     }
 
     CASE("种子图标：若 data/icons/hicolor 存在则 16…64 与 scalable 完整");
@@ -355,20 +227,17 @@ int main()
     {
         constexpr uint32_t Caps = 0xffe5;
         CapsLockTracker t;
-        // 开：按下 state=0，松开 state=Lock（xev 实测）。
         CHECK(!t.onKey(Caps, 0, false).has_value());
         CHECK(t.onKey(Caps, xstate::CapsLock, true) == true);
-        // 关：按下 state=Lock，松开 state 仍是 Lock。只看松开的 Lock 位会判成「还开着」。
         CHECK(!t.onKey(Caps, xstate::CapsLock, false).has_value());
         CHECK(t.onKey(Caps, xstate::CapsLock, true) == false);
-        // DBus 客户端若在松开时报事件之后的状态（关 → 松开 state=0），结论一样。
         CHECK(!t.onKey(Caps, 0, false).has_value());
         CHECK(t.onKey(Caps, 0, true) == true);
     }
     {
         constexpr uint32_t Caps = 0xffe5;
         CapsLockTracker t;
-        CASE("CapsLock 判定：别的键的 Lock 位就是当前锁定态（在别处切过大写，第一个键就校准）");
+        CASE("CapsLock 判定：别的键的 Lock 位就是当前锁定态");
         CHECK(t.onKey('a', xstate::CapsLock, false) == true);
         CHECK(t.onKey('a', xstate::CapsLock | xstate::Shift, true) == true);
         CHECK(t.onKey('a', 0, false) == false);
@@ -382,7 +251,7 @@ int main()
 
         CASE("CapsLock 判定：按住时的自动重复不覆盖「按下之前」的状态");
         CHECK(!t.onKey(Caps, 0, false).has_value());
-        CHECK(!t.onKey(Caps, xstate::CapsLock, false).has_value()); // 重复，已上锁
+        CHECK(!t.onKey(Caps, xstate::CapsLock, false).has_value());
         CHECK(t.onKey(Caps, xstate::CapsLock, true) == true);
     }
 
@@ -390,7 +259,7 @@ int main()
     CHECK_EQ(clientPreeditText(" "), std::string());
     CHECK_EQ(clientPreeditText("ni'hao"), std::string("ni'hao"));
     CHECK_EQ(clientPreeditText(""), std::string());
-    CHECK_EQ(clientPreeditText("  "), std::string("  ")); // 不是占位：只认服务端那一个常量
+    CHECK_EQ(clientPreeditText("  "), std::string("  "));
     CHECK_EQ(clientPreeditText("hello world"), std::string("hello world"));
 
     CASE("占位常量与服务端 COMPOSITION_PLACEHOLDER 同值（改了那边这里当场红）");
@@ -401,52 +270,6 @@ int main()
         std::string src = readFile(rs);
         CHECK(!src.empty());
         CHECK(src.find("pub const COMPOSITION_PLACEHOLDER: &str = \" \";") != std::string::npos);
-    }
-
-    CASE("kdeglobals：只认 [KDE] 组的 AnimationDurationFactor，带修饰的键、空格、注释都照认");
-    CHECK(!kdeAnimationFactor("").has_value());
-    CHECK(!kdeAnimationFactor("[General]\nAnimationDurationFactor=0\n").has_value());
-    CHECK(kdeAnimationFactor("[General]\nx=1\n[KDE]\nAnimationDurationFactor=0\n") == 0.0);
-    CHECK(kdeAnimationFactor("[KDE]\n# c\n AnimationDurationFactor = 0.5\r\n") == 0.5);
-    CHECK(kdeAnimationFactor("[KDE]\nAnimationDurationFactor[$i]=0\n") == 0.0);
-    CHECK(!kdeAnimationFactor("[KDE]\nAnimationDurationFactor=fast\n").has_value());
-    CHECK(!kdeAnimationFactor("[KDE]\nAnimationDurationFactor=0x\n").has_value());
-    CHECK(kdeAnimationFactor("[KDE]\nAnimationDurationFactor=1\nAnimationDurationFactor=0\n") == 0.0);
-    CHECK(!kdeAnimationFactor("[KDE][Other]\nAnimationDurationFactor=0\n").has_value());
-    CHECK(kdeAnimationFactor("[KDE][$i]\nAnimationDurationFactor=0\n") == 0.0); // 整组锁定
-    CHECK(kdeAnimationFactor("[KDE][$i][$e]\nAnimationDurationFactor=0\n") == 0.0);
-    CHECK(!kdeAnimationFactor("[KDE][$i]x\nAnimationDurationFactor=0\n").has_value());
-    CHECK(kdeAnimationFactor("\xEF\xBB\xBF[KDE]\nAnimationDurationFactor=0\n") == 0.0); // BOM
-
-    CASE("减少动态效果：reduced-motion 优先；其余按桌面挑 KDE / GNOME，都没有不报");
-    {
-        MotionSources s;
-        CHECK(!pickReduceMotion(s, "GNOME").has_value());
-        s.gnomeAnimations = 0;
-        CHECK(pickReduceMotion(s, "GNOME") == true);
-        CHECK(pickReduceMotion(s, "KDE") == true); // KDE 会话没有 KDE 的值：退回 GNOME 的
-        s.kdeFileFactor = 1;
-        CHECK(pickReduceMotion(s, "KDE") == false);      // KDE 会话先看 KDE
-        CHECK(pickReduceMotion(s, "ubuntu:GNOME") == true); // GNOME 会话先看 GNOME
-        s.kdePortalFactor = 0;
-        CHECK(pickReduceMotion(s, "KDE") == true); // 门户优先于文件
-        CHECK(pickReduceMotion(s, "X-Cinnamon:KDE") == true);
-        CHECK(pickReduceMotion(s, "KDEX") == true); // 不是 KDE：看 GNOME（同样是关）
-        s.kdePortalFactor = 1;
-        CHECK(pickReduceMotion(s, "kde") == false);       // 桌面名不分大小写
-        CHECK(pickReduceMotion(s, "ubuntu:Kde") == false);
-        s.kdePortalFactor = 0;
-        s.gnomeAnimations = 1;
-        CHECK(pickReduceMotion(s, "KDEX") == false);
-        s.reducedMotion = 0;
-        CHECK(pickReduceMotion(s, "KDE") == false); // 跨桌面的新键说了算
-        s.reducedMotion = 1;
-        CHECK(pickReduceMotion(s, "GNOME") == true);
-        MotionSources k;
-        k.kdeFileFactor = 0;
-        CHECK(pickReduceMotion(k, "") == true); // 别的桌面只有 KDE 的值：用它
-        k.kdeFileFactor = 0.25;
-        CHECK(pickReduceMotion(k, "") == false);
     }
 
     TEST_MAIN_END();

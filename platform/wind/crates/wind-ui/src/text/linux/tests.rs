@@ -194,29 +194,6 @@ fn missing_glyph_falls_back_to_cjk_font() {
     assert!(inked(&buf, &bg) > 50);
 }
 
-/// 方案回退链：用户声明的回退字体排在系统回退之前。
-#[test]
-fn plan_fallback_chain_is_honoured() {
-    let mut r = TextRenderer::new(LATIN, 20.0).unwrap();
-    require(&r, CJK);
-    r.set_font_plan(FontPlan::new(
-        vec![LATIN.to_string(), CJK.to_string()],
-        vec![],
-    ));
-    let lay = r.layout("中", &TextStyle::new(20.0));
-    let (face, gid) = lay.lines[0][0].glyph.unwrap();
-    assert_ne!(gid, 0);
-    let name = store::with(|st| {
-        st.face(face)
-            .face
-            .names()
-            .into_iter()
-            .filter(|n| n.name_id == ttf_parser::name_id::FAMILY)
-            .find_map(|n| n.to_string())
-    });
-    assert_eq!(name.as_deref(), Some(CJK));
-}
-
 /// 粗体：字重 700 的墨迹明显多于 400（真粗体字面或合成加粗都算）。
 #[test]
 fn bold_draws_more_ink() {
@@ -395,16 +372,6 @@ fn set_font_family_invalidates_measure_cache() {
     assert_ne!(cjk, latin, "Noto Sans CJK 与 DejaVu Sans 的拉丁字宽不同");
 }
 
-/// 拆字字根：私用区码位走字根字体；路径为空撤掉、坏路径报错且不残留旧字体。
-#[test]
-fn chaizi_font_set_and_clear() {
-    let mut r = TextRenderer::new(CJK, 20.0).unwrap();
-    assert!(r.set_chaizi_font("/nonexistent/chaizi.ttf", "").is_err());
-    assert!(r.chaizi.is_none());
-    assert!(r.set_chaizi_font("", "").is_ok());
-    assert!(r.chaizi.is_none());
-}
-
 /// 缓冲区过小报错，零尺寸空操作——与另两个后端同契约。
 #[test]
 fn draw_guards() {
@@ -515,21 +482,17 @@ fn png_text_sample() {
 #[ignore = "产出 PNG 供肉眼检查"]
 fn png_candidate_window() {
     use crate::candidate_window::{CandidateItem, CandidateWindow, CandidateWindowConfig};
-    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes");
     for (name, vertical) in [("default", false), ("default", true)] {
-        let theme = wind_theme::load_resolved(&themes, name, false).expect("加载默认主题");
+        let theme = wind_theme::load_builtin(name, false);
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut w = CandidateWindow::new(CandidateWindowConfig::default(), tx).unwrap();
         w.set_theme(theme);
-        w.set_orientation(vertical, false, false);
+        w.set_orientation(vertical);
         let item = |text: &str| CandidateItem {
-            text_styled: Default::default(),
             text: text.to_string(),
             code: String::new(),
             label: String::new(),
-            tooltip: Default::default(),
-            comment: Default::default(),
-            comment_above: Default::default(),
+            comment: String::new(),
             no_index: false,
             diff_ranges: Vec::new(),
         };
@@ -993,21 +956,13 @@ fn png_candidate_window_emoji() {
         store::with(|st| st.emoji_face_for('😀')).is_some(),
         "fontconfig 找不到彩色 emoji 字体（见本用例说明）"
     );
-    let themes = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/themes");
-    let theme = wind_theme::load_resolved(&themes, "default", false).expect("加载默认主题");
+    let theme = wind_theme::load_builtin("default", false);
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut w = CandidateWindow::new(CandidateWindowConfig::default(), tx).unwrap();
     w.set_theme(theme);
     let item = |text: &str| CandidateItem {
-        text_styled: Default::default(),
         text: text.to_string(),
-        code: String::new(),
-        label: String::new(),
-        tooltip: Default::default(),
-        comment: Default::default(),
-        comment_above: Default::default(),
-        no_index: false,
-        diff_ranges: Vec::new(),
+        ..Default::default()
     };
     let cands = ["笑", "😀", "小", "😂笑哭", "👍🏽", "🇨🇳"].map(item).to_vec();
     w.set_position(200, 200, 20, true);

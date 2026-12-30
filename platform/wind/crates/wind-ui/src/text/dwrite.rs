@@ -23,63 +23,13 @@ pub use wind_scene::text::{ColorRun, TextBackend, TextMetrics, TextStyle};
 #[cfg_attr(not(windows), allow(dead_code))]
 const MEASURE_CACHE_CAP: usize = 4096;
 
-/// 扫描 UTF-16 序列，返回私用区（PUA）字符的连续段 `[(起始下标, 码元长度)]`，
-/// 下标/长度均以 UTF-16 码元计，可直接用作 `DWRITE_TEXT_RANGE`。
-///
-/// BMP 私用区与补充私用区 A/B 都要判：内置 wubi86 字根在 BMP 区，第三方码表的字根可能在
-/// 补充区 A。补充区的高位代理恰好占满 `0xDB80..=0xDBFF`，故判「高位代理在该段 + 后随低位
-/// 代理」即可。相邻的两类字符合并进同一段（目标字体相同）。
-#[cfg_attr(not(windows), allow(dead_code))]
-fn pua_runs(wide: &[u16]) -> Vec<(usize, usize)> {
-    /// 单码元即为私用区码位（BMP PUA）。
-    fn is_bmp_pua(u: u16) -> bool {
-        (0xE000..=0xF8FF).contains(&u)
-    }
-    /// 补充私用区 A/B 的高位代理段。
-    fn is_spua_lead(u: u16) -> bool {
-        (0xDB80..=0xDBFF).contains(&u)
-    }
-    /// 任意低位代理（配对合法性；具体码位无需还原）。
-    fn is_trail(u: u16) -> bool {
-        (0xDC00..=0xDFFF).contains(&u)
-    }
-
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut i = 0usize;
-    while i < wide.len() {
-        // 命中长度：1=BMP 私用区，2=补充私用区代理对，0=非私用区。
-        let step = if is_bmp_pua(wide[i]) {
-            1
-        } else if is_spua_lead(wide[i]) && wide.get(i + 1).is_some_and(|&t| is_trail(t)) {
-            2
-        } else {
-            0
-        };
-        if step == 0 {
-            if let Some(s) = start.take() {
-                runs.push((s, i - s));
-            }
-            i += 1;
-        } else {
-            start.get_or_insert(i);
-            i += step;
-        }
-    }
-    if let Some(s) = start {
-        runs.push((s, wide.len() - s));
-    }
-    runs
-}
-
 #[cfg(windows)]
-pub use imp::{GlyphRunFont, TextRenderer};
+pub use imp::TextRenderer;
 
 /// Windows 实现（DirectWrite）。非 Windows 平台见文件末尾的 mock。
 #[cfg(windows)]
 mod imp {
     use super::{ColorRun, MEASURE_CACHE_CAP, TextMetrics, TextStyle, measure_key};
-    use crate::text::script::{FontPlan, font_runs};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -88,15 +38,6 @@ mod imp {
     use windows::Win32::Graphics::DirectWrite::*;
     use windows::Win32::Graphics::Gdi::{DIBSECTION, GetCurrentObject, GetObjectW, OBJ_BITMAP};
     use windows::core::{Interface, PCWSTR, implement};
-
-    /// 五笔字根字体的 DirectWrite 家族名（HeiTiZiGen.ttf 的 name 表家族名）。
-    const CHAIZI_FAMILY: &str = "黑体字根";
-
-    /// 拆字字根字体（自定义字体集 + 家族名），用于 PUA 字根字符的级联回退渲染。
-    struct ChaiziFont {
-        collection: IDWriteFontCollection1,
-        family: Vec<u16>,
-    }
 
     /// 渲染表面：尺寸绑定的位图渲染目标 + 其专属字形渲染器回调对象。
     struct Surface {
@@ -174,23 +115,10 @@ mod imp {
         measure_cache: RefCell<HashMap<u64, TextMetrics>>,
         /// 当前位图渲染表面（按需重建）
         surface: RefCell<Option<Surface>>,
-        /// 拆字字根字体（可选）：设置后对 PUA 码位字符级联回退到该字体渲染。
-        chaizi: Option<ChaiziFont>,
-        /// 全局字体方案（来自 `ui.font`）：默认链 + 按脚本的字体指派。
-        ///
-        /// 零配置时 `declared().is_empty()` 跳过切段、`needs_fallback()` 跳过自定义回退对象。
-        plan: FontPlan,
-        /// 由 [`Self::plan`] 构建的自定义回退对象；`None` = 尚未构建或本方案不需要。
-        /// 换方案时必须 take 掉（见 [`TextRenderer::set_font_plan`]）。
-        fallback: RefCell<Option<IDWriteFontFallback>>,
-        /// 回退对象构建失败过。失败是持久性的，不记就会每次绘制重建一遍；换方案时随 `fallback` 复位。
-        fallback_failed: std::cell::Cell<bool>,
         /// 基准字族在各字号/字重下的自然 (行高, 基线)，供 [`Self::line_height_for`] 钉 UNIFORM
-        /// 行距用。键 = (字号取整, 字重, base family)；与 `measure_cache` 同步清空
-        /// （回退链换了度量口径就变）。
+        /// 行距用。键 = (字号取整, 字重, base family)。
         line_heights: RefCell<HashMap<LineProbeKey, (f32, f32)>>,
-        /// 全局默认字重（`ui.font.weight`，或旧 GDI 字体名里带的字重）；0 = 常规 400。
-        /// 承载在 TextFormat 上，叶子字重（主题节点 `font_weight`）非 0 时在 layout 层覆盖它。
+        /// 全局默认字重；0 = 常规 400。
         default_weight: i32,
         /// 测试开关：让 [`Self::effect_key`] 恒错位（见其文档）。
         #[cfg(test)]
@@ -209,11 +137,9 @@ mod imp {
                 let gdi_interop = factory
                     .GetGdiInterop()
                     .map_err(|e| format!("GetGdiInterop: {e}"))?;
-                // 默认渲染参数（系统 ClearType 设置）
                 let params = factory
                     .CreateRenderingParams()
                     .map_err(|e| format!("CreateRenderingParams: {e}"))?;
-                // IDWriteFactory2（Win8.1+）提供彩色字形拆层；取不到则退化为单色。
                 let factory2: Option<IDWriteFactory2> = factory.cast().ok();
 
                 let family: Vec<u16> = font_family
@@ -234,111 +160,10 @@ mod imp {
                     measure_cache: RefCell::new(HashMap::new()),
                     line_heights: RefCell::new(HashMap::new()),
                     surface: RefCell::new(None),
-                    chaizi: None,
-                    plan: FontPlan::default(),
-                    fallback: RefCell::new(None),
-                    fallback_failed: std::cell::Cell::new(false),
                     default_weight: 0,
                     #[cfg(test)]
                     break_effect_lookup: std::cell::Cell::new(false),
                 })
-            }
-        }
-
-        /// 把配置里声明的家族名解析成这个自定义字体集里真实存在的家族名。
-        ///
-        /// 不能直接用声明值：`SetFontFamilyName` 在集里匹配不上时不报错、静默回落，词库字体
-        /// 整个不生效（见 docs/architecture/ui-platform-notes.md 的「DirectWrite 文字渲染」）。
-        /// 找不到时退回集里第一个家族（方案自带字体通常只含一个家族），同时 warn 暴露配置错误。
-        fn resolve_family_in(collection: &IDWriteFontCollection1, declared: &str) -> String {
-            unsafe {
-                let w: Vec<u16> = declared.encode_utf16().chain(std::iter::once(0)).collect();
-                let mut index = 0u32;
-                let mut exists = BOOL(0);
-                if collection
-                    .FindFamilyName(PCWSTR(w.as_ptr()), &mut index, &mut exists)
-                    .is_ok()
-                    && exists.as_bool()
-                {
-                    return declared.to_string();
-                }
-                let fallback = |what: &str| {
-                    tracing::warn!(
-                        "词库字体的家族名「{declared}」在该字体文件里不存在，且{what}，\
-                         字体将不生效——请把方案 [engine.chaizi] 的 font_family 改成字体自报的家族名"
-                    );
-                    declared.to_string()
-                };
-                let Ok(first) = collection.GetFontFamily(0) else {
-                    return fallback("取不到集里的第一个字族");
-                };
-                let Ok(names) = first.GetFamilyNames() else {
-                    return fallback("取不到该字族的名字表");
-                };
-                let Ok(len) = names.GetStringLength(0) else {
-                    return fallback("取不到该字族的名字长度");
-                };
-                let mut buf = vec![0u16; len as usize + 1];
-                if names.GetString(0, &mut buf).is_err() {
-                    return fallback("读不出该字族的名字");
-                }
-                let real = String::from_utf16_lossy(&buf[..len as usize]);
-                tracing::warn!(
-                    "词库字体的家族名「{declared}」在该字体文件里不存在，已改用它自报的「{real}」——\
-                     请把方案 [engine.chaizi] 的 font_family 改成后者"
-                );
-                real
-            }
-        }
-
-        /// 加载拆字字根字体（TTF）建自定义字体集，后续渲染中 PUA 码位字符回退到它。
-        /// `family` 为方案配置的 DWrite 家族名（空则用 `CHAIZI_FAMILY`）；`path` 为空 = 撤掉字根字体。
-        /// 失败返回 Err（不影响普通文本渲染）。
-        ///
-        /// 先撤旧的再加载新的：协调器已把新路径记为已下发、不会重发，加载失败时若沿用旧字体，
-        /// 它会一直接管新方案的私用区。字根字体改变测量宽度，缓存一并清掉，否则字根格错位。
-        pub fn set_chaizi_font(&mut self, path: &str, family: &str) -> Result<(), String> {
-            self.chaizi = None;
-            self.measure_cache.borrow_mut().clear();
-            self.line_heights.borrow_mut().clear();
-            if path.is_empty() {
-                return Ok(());
-            }
-            unsafe {
-                let f3: IDWriteFactory3 = self
-                    .factory
-                    .cast()
-                    .map_err(|e| format!("cast IDWriteFactory3: {e}"))?;
-                let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                let file = f3
-                    .CreateFontFileReference(PCWSTR(path_w.as_ptr()), None)
-                    .map_err(|e| format!("CreateFontFileReference: {e}"))?;
-                let builder: IDWriteFontSetBuilder1 = f3
-                    .CreateFontSetBuilder()
-                    .map_err(|e| format!("CreateFontSetBuilder: {e}"))?
-                    .cast()
-                    .map_err(|e| format!("cast IDWriteFontSetBuilder1: {e}"))?;
-                builder
-                    .AddFontFile(&file)
-                    .map_err(|e| format!("AddFontFile: {e}"))?;
-                let set = builder
-                    .CreateFontSet()
-                    .map_err(|e| format!("CreateFontSet: {e}"))?;
-                let collection = f3
-                    .CreateFontCollectionFromFontSet(&set)
-                    .map_err(|e| format!("CreateFontCollectionFromFontSet: {e}"))?;
-                let declared = if family.is_empty() {
-                    CHAIZI_FAMILY
-                } else {
-                    family
-                };
-                let family_name = Self::resolve_family_in(&collection, declared);
-                let family: Vec<u16> = family_name
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                self.chaizi = Some(ChaiziFont { collection, family });
-                Ok(())
             }
         }
 
@@ -347,28 +172,18 @@ mod imp {
             self.font_size
         }
 
-        /// 仅测试可见：当前是否挂着字根字体。
-        #[cfg(test)]
-        pub fn has_chaizi_font(&self) -> bool {
-            self.chaizi.is_some()
-        }
-
         /// 仅测试可见：当前测量缓存条目数。
         #[cfg(test)]
         pub fn measure_cache_len(&self) -> usize {
             self.measure_cache.borrow().len()
         }
 
-        /// 更新基准字号（DPI 动态变化时调用）。格式按 px 缓存，无需重建 COM 对象，
-        /// 仅改变未显式指定字号的叶子的回退字号。
+        /// 更新基准字号（DPI 动态变化时调用）。
         pub fn set_base_size(&mut self, size: f32) {
             self.font_size = size;
         }
 
-        /// 切换字体族（ui.font.family 变更时调用）。清空按字号缓存的 TextFormat，使新字体生效。
-        ///
-        /// 测量缓存同样要清：其键里的字体族为 `None` 时表示"用全局 family"，全局一换，
-        /// 这些条目记录的就是旧字体的宽度。
+        /// 切换字体族。清空按字号缓存的 TextFormat 与测量缓存。
         pub fn set_font_family(&mut self, font_family: &str) {
             self.family = font_family
                 .encode_utf16()
@@ -377,27 +192,6 @@ mod imp {
             self.formats.borrow_mut().clear();
             self.measure_cache.borrow_mut().clear();
             self.line_heights.borrow_mut().clear();
-        }
-
-        /// 换字体方案（`ui.font` 的默认链与脚本指派变更时调用）。
-        ///
-        /// 测量缓存与回退对象必须一起失效：方案不在 [`measure_key`] 里，不清就按旧宽度布局；
-        /// `IDWriteFontFallback` 是按旧链构建的不可变对象，不 take 掉就永远用旧链。
-        /// `formats` 不用清：方案的 base family 在 layout 层覆盖，不经过 TextFormat。
-        pub fn set_font_plan(&mut self, plan: FontPlan) {
-            if self.plan == plan {
-                return;
-            }
-            self.plan = plan;
-            self.fallback.borrow_mut().take();
-            self.fallback_failed.set(false);
-            self.measure_cache.borrow_mut().clear();
-            self.line_heights.borrow_mut().clear();
-        }
-
-        /// 当前字体方案。
-        pub fn font_plan(&self) -> &FontPlan {
-            &self.plan
         }
 
         /// 系统字体集里有没有这个字族名。`None` = 查不了（拿不到字体集），
@@ -489,26 +283,7 @@ mod imp {
             }
         }
 
-        /// 按与 [`Self::draw`] 相同的 layout 排一遍 `text`，报出每段字形实际用到的字体。
-        /// 诊断用（`examples/font_weight_probe.rs`），分辨字重没生效是配置、字体还是回退的问题。
-        pub fn probe_glyph_runs(
-            &self,
-            text: &str,
-            ts: &TextStyle,
-        ) -> Result<Vec<GlyphRunFont>, String> {
-            let layout = self.create_layout(text, ts, f32::MAX, f32::MAX)?;
-            let rec = RunRecorder::default();
-            let runs = rec.runs.clone();
-            let renderer: IDWriteTextRenderer = rec.into();
-            unsafe {
-                layout
-                    .Draw(None, &renderer, 0.0, 0.0)
-                    .map_err(|e| format!("TextLayout::Draw: {e}"))?;
-            }
-            Ok(runs.take())
-        }
-
-        /// 最近一次设进来的全局字族（设置端预览临时换字体后据此换回）。
+        /// 最近一次设进来的全局字族。
         pub fn font_family(&self) -> String {
             let end = self
                 .family
@@ -523,10 +298,7 @@ mod imp {
             self.default_weight
         }
 
-        /// 设全局默认字重（`ui.font.weight` 或旧字体名里带的字重；0 = 常规）。
-        ///
-        /// 三处缓存都要清：TextFormat 按字号缓存、字重就烧在它里面；测量与行高缓存的键里
-        /// 字重 0 表示「继承默认」，默认一换这些条目记的就是旧字重的宽高。
+        /// 设全局默认字重（0 = 常规）。
         pub fn set_default_weight(&mut self, weight: i32) {
             if self.default_weight == weight {
                 return;
@@ -539,105 +311,10 @@ mod imp {
 
         /// TextFormat 实际承载的字重。
         fn format_weight(&self) -> i32 {
-            // 上游已钳过；此处再钳一次，越界值传给 CreateTextFormat 会直接失败。
             if self.default_weight > 0 {
                 self.default_weight.clamp(1, 950)
             } else {
                 400
-            }
-        }
-
-        /// 取（或构建）本方案的自定义字体回退对象。方案不需要回退时返回 `None`（走系统默认回退）。
-        ///
-        /// `AddMapping` 语义：base font 先被问，target 列表是 base 缺字时的接续（见
-        /// docs/design/mongolian-vertical-candidates.md 的「已否决 / 已踩过」）；改这段前先跑
-        /// `fallback_chain_is_applied`、`default_chain_fallback_does_not_swallow_a_script_assignment`、
-        /// `leaf_family_survives_a_non_empty_default_chain`、`fallback_chain_picks_the_chain_of_its_own_base`。
-        /// target 列表含链首自己是刻意的冗余，让整条链写在一处。
-        ///
-        /// 映射取首个匹配，添加顺序承重：1. 默认链、2. 各脚本指派链（均以链首为 `baseFamilyName`，
-        /// 先后决定 `heads` 去重「第一条胜出」）；3. 默认链的兜底映射（base = None，必须在全部具名
-        /// 映射之后）；4. 系统表。第 3 条为叶子级字族（主题节点或方案级 `font_family`）而设：其 base
-        /// 不匹配任何链首，没有它 `ui.font.fallback` 对这些节点静默失效，与 macOS 结果相反。
-        fn ensure_fallback(&self) -> Option<IDWriteFontFallback> {
-            if !self.plan.needs_fallback() {
-                return None;
-            }
-            if let Some(fb) = self.fallback.borrow().as_ref() {
-                return Some(fb.clone());
-            }
-            // 构建失败是持久性的，不记哨兵就会每帧重建一遍。
-            if self.fallback_failed.get() {
-                return None;
-            }
-            let Some(f2) = self.factory2.as_ref() else {
-                self.fallback_failed.set(true);
-                return None;
-            };
-            unsafe {
-                let Ok(builder) = f2.CreateFontFallbackBuilder() else {
-                    self.fallback_failed.set(true);
-                    return None;
-                };
-                const ALL: [DWRITE_UNICODE_RANGE; 1] = [DWRITE_UNICODE_RANGE {
-                    first: 0,
-                    last: 0x10FFFF,
-                }];
-                // `base = None` 表示不按 base family 筛选，匹配任意段。
-                let add = |chain: &[String], base: Option<&str>| {
-                    // 宽字符缓冲必须活到 AddMapping 返回之后——targets 里存的是裸指针。
-                    let targets_w: Vec<Vec<u16>> = chain
-                        .iter()
-                        .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
-                        .collect();
-                    let targets: Vec<*const u16> = targets_w.iter().map(|v| v.as_ptr()).collect();
-                    let base_w: Option<Vec<u16>> =
-                        base.map(|b| b.encode_utf16().chain(std::iter::once(0)).collect());
-                    let base_ptr = base_w
-                        .as_ref()
-                        .map(|v| PCWSTR(v.as_ptr()))
-                        .unwrap_or(PCWSTR::null());
-                    let _ = builder.AddMapping(
-                        &ALL,
-                        &targets,
-                        None,
-                        PCWSTR(self.locale.as_ptr()),
-                        base_ptr,
-                        1.0,
-                    );
-                };
-
-                let mut heads: Vec<&str> = Vec::new();
-                for chain in self.plan.chains() {
-                    if chain.len() < 2 {
-                        continue; // 单项链无回退可言，建映射只会拖慢查表
-                    }
-                    // 同链首的两条链靠 baseFamilyName 分不开，后加的永远匹配不到；warn 让用户查得到。
-                    if heads.contains(&chain[0].as_str()) {
-                        tracing::warn!(
-                            "字体方案里有多条链以「{}」开头，只有第一条的回退顺序会生效",
-                            chain[0]
-                        );
-                        continue;
-                    }
-                    heads.push(chain[0].as_str());
-                    add(chain, Some(&chain[0]));
-                }
-                // 默认链的兜底映射：放在全部具名映射之后，见函数文档「添加顺序承重」。
-                let default_chain = self.plan.chain_for(None);
-                if default_chain.len() > 1 {
-                    add(default_chain, None);
-                }
-                // 系统表兜底放最后：自定义回退是整体替换系统回退，不接的话未覆盖字符全成方框。
-                if let Ok(sys) = f2.GetSystemFontFallback() {
-                    let _ = builder.AddMappings(&sys);
-                }
-                let Ok(fb) = builder.CreateFontFallback() else {
-                    self.fallback_failed.set(true);
-                    return None;
-                };
-                *self.fallback.borrow_mut() = Some(fb.clone());
-                Some(fb)
             }
         }
 
@@ -704,12 +381,6 @@ mod imp {
                     let famw: Vec<u16> = fam.encode_utf16().chain(std::iter::once(0)).collect();
                     let _ = layout.SetFontFamilyName(PCWSTR(famw.as_ptr()), full);
                 }
-                if let Some(fb) = self.ensure_fallback() {
-                    let _ = layout
-                        .cast::<IDWriteTextLayout2>()
-                        .and_then(|l2| l2.SetFontFallback(&fb));
-                }
-                // 探针是单行（NO_WRAP、无 `\n`），一条 line metrics 就是整个行框。
                 let mut lm = [DWRITE_LINE_METRICS::default()];
                 let mut n = 0u32;
                 layout.GetLineMetrics(Some(&mut lm), &mut n).ok()?;
@@ -771,46 +442,14 @@ mod imp {
                     startPosition: 0,
                     length: wide.len() as u32,
                 };
-                // 与 TextFormat 自带的默认字重比而不是与 400 比：全局设了 600 时节点写的 400 也要落下去。
                 if weight > 0 && weight != self.format_weight() {
                     let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(weight), full);
                 }
-                // 叶子级字族优先，其次方案默认链的链首；都没有就沿用 TextFormat 的全局字族。
-                let base = family
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| self.plan.base_family());
+                let base = family.filter(|s| !s.trim().is_empty());
                 if let Some(fam) = base {
                     let famw: Vec<u16> = fam.encode_utf16().chain(std::iter::once(0)).collect();
                     let _ = layout.SetFontFamilyName(PCWSTR(famw.as_ptr()), full);
                 }
-                // 按脚本指派：只有被显式声明了字体的类才会切出独立段（见 `font_runs`）。
-                //
-                // `is_empty` 短路避免热路径上无声明时 `font_runs` 也分配 Vec。Windows 默认注入
-                // emoji 指派（`candidate_window::build_font_plan`），通常走不到这条短路，接受这点开销。
-                if !self.plan.declared().is_empty() {
-                    for run in font_runs(&wide, self.plan.declared()) {
-                        let Some(fam) =
-                            run.class.and_then(|c| self.plan.chain_for(Some(c)).first())
-                        else {
-                            continue; // 默认链的段：base family 已在上面设过
-                        };
-                        let famw: Vec<u16> = fam.encode_utf16().chain(std::iter::once(0)).collect();
-                        let range = DWRITE_TEXT_RANGE {
-                            startPosition: run.start as u32,
-                            length: run.len as u32,
-                        };
-                        let _ = layout.SetFontFamilyName(PCWSTR(famw.as_ptr()), range);
-                    }
-                }
-                // 回退链：让每一段在自己的 base family 缺字时按用户声明的顺序找下一个。
-                // 无多项链时返回 None 走系统默认回退；先判再 `cast`，热路径上省一次 QueryInterface。
-                if let Some(fb) = self.ensure_fallback() {
-                    let _ = layout
-                        .cast::<IDWriteTextLayout2>()
-                        .and_then(|l2| l2.SetFontFallback(&fb));
-                }
-                // 行距钉成 UNIFORM（见 `line_height_for`，该模式要求显式给基线）：只影响高度，
-                // `\n` 仍按行数翻倍；比基准字族高的字形按 overhang 画出行框，不裁切。
                 let size_key = size.max(1.0).round() as u32;
                 if uniform_spacing
                     && let Some((line, baseline)) =
@@ -818,18 +457,6 @@ mod imp {
                 {
                     let _ =
                         layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, baseline);
-                }
-                // 拆字字根：私用区连续段（`super::pua_runs`）切到字根字体集。测量与绘制共用本函数，
-                // 两条路径的字根字体必然一致。
-                if let Some(cf) = &self.chaizi {
-                    for (start, len) in super::pua_runs(&wide) {
-                        let range = DWRITE_TEXT_RANGE {
-                            startPosition: start as u32,
-                            length: len as u32,
-                        };
-                        let _ = layout.SetFontCollection(&cf.collection, range);
-                        let _ = layout.SetFontFamilyName(PCWSTR(cf.family.as_ptr()), range);
-                    }
                 }
                 Ok(layout)
             }
@@ -1550,190 +1177,6 @@ mod imp {
             Ok(())
         }
     }
-    /// 一段字形实际用到的字体（[`TextRenderer::probe_glyph_runs`] 的结果）。
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct GlyphRunFont {
-        /// 这段的字形数。
-        pub glyphs: u32,
-        /// face 所属 family 名（本地化名，zh-cn 优先）。
-        pub family: String,
-        /// face 名（Regular / Bold / SemiBold …，英文名优先）。
-        pub face: String,
-        /// face 自报的字重（不含模拟）。
-        pub weight: i32,
-        /// DirectWrite 是否在该 face 上做了粗体模拟。
-        pub bold_sim: bool,
-        /// 是否做了斜体模拟。
-        pub oblique_sim: bool,
-    }
-
-    /// 只记录不绘制的字形渲染器：把每个 glyph run 的 font face 记下来。
-    #[implement(IDWriteTextRenderer)]
-    #[derive(Default)]
-    struct RunRecorder {
-        runs: std::rc::Rc<RefCell<Vec<GlyphRunFont>>>,
-    }
-
-    #[allow(non_snake_case)]
-    impl IDWritePixelSnapping_Impl for RunRecorder_Impl {
-        fn IsPixelSnappingDisabled(&self, _ctx: *const c_void) -> windows::core::Result<BOOL> {
-            Ok(FALSE)
-        }
-
-        fn GetCurrentTransform(
-            &self,
-            _ctx: *const c_void,
-            transform: *mut DWRITE_MATRIX,
-        ) -> windows::core::Result<()> {
-            unsafe {
-                if !transform.is_null() {
-                    *transform = DWRITE_MATRIX {
-                        m11: 1.0,
-                        m22: 1.0,
-                        ..Default::default()
-                    };
-                }
-            }
-            Ok(())
-        }
-
-        fn GetPixelsPerDip(&self, _ctx: *const c_void) -> windows::core::Result<f32> {
-            Ok(1.0)
-        }
-    }
-
-    #[allow(non_snake_case)]
-    impl IDWriteTextRenderer_Impl for RunRecorder_Impl {
-        fn DrawGlyphRun(
-            &self,
-            _ctx: *const c_void,
-            _x: f32,
-            _y: f32,
-            _mode: DWRITE_MEASURING_MODE,
-            glyph_run: *const DWRITE_GLYPH_RUN,
-            _desc: *const DWRITE_GLYPH_RUN_DESCRIPTION,
-            _effect: Option<&windows::core::IUnknown>,
-        ) -> windows::core::Result<()> {
-            use crate::text::font_name::pick_localized_name;
-            let Some(run) = (unsafe { glyph_run.as_ref() }) else {
-                return Ok(());
-            };
-            let Some(face) = run.fontFace.as_ref() else {
-                return Ok(());
-            };
-            let sims = unsafe { face.GetSimulations() };
-            let face3: IDWriteFontFace3 = face.cast()?;
-            let (family, face_name, weight) = unsafe {
-                let family = face3
-                    .GetFamilyNames()
-                    .ok()
-                    .and_then(|n| pick_localized_name(&localized(&n)))
-                    .unwrap_or_default();
-                let names = face3
-                    .GetFaceNames()
-                    .map(|n| localized(&n))
-                    .unwrap_or_default();
-                let face_name = names
-                    .iter()
-                    .find(|(l, _)| l.eq_ignore_ascii_case("en-us"))
-                    .or(names.first())
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or_default();
-                (family, face_name, face3.GetWeight().0)
-            };
-            self.runs.borrow_mut().push(GlyphRunFont {
-                glyphs: run.glyphCount,
-                family,
-                face: face_name,
-                weight,
-                bold_sim: (sims.0 & DWRITE_FONT_SIMULATIONS_BOLD.0) != 0,
-                oblique_sim: (sims.0 & DWRITE_FONT_SIMULATIONS_OBLIQUE.0) != 0,
-            });
-            Ok(())
-        }
-
-        fn DrawUnderline(
-            &self,
-            _ctx: *const c_void,
-            _x: f32,
-            _y: f32,
-            _underline: *const DWRITE_UNDERLINE,
-            _effect: Option<&windows::core::IUnknown>,
-        ) -> windows::core::Result<()> {
-            Ok(())
-        }
-
-        fn DrawStrikethrough(
-            &self,
-            _ctx: *const c_void,
-            _x: f32,
-            _y: f32,
-            _strikethrough: *const DWRITE_STRIKETHROUGH,
-            _effect: Option<&windows::core::IUnknown>,
-        ) -> windows::core::Result<()> {
-            Ok(())
-        }
-
-        fn DrawInlineObject(
-            &self,
-            _ctx: *const c_void,
-            _x: f32,
-            _y: f32,
-            _obj: Option<&IDWriteInlineObject>,
-            _sideways: BOOL,
-            _rtl: BOOL,
-            _effect: Option<&windows::core::IUnknown>,
-        ) -> windows::core::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// [`TextRenderer::resolve_family_in`] 的两条语义。用 Windows 自带字体建集，
-    /// 不依赖任何外部资源，故是常规用例而非 `#[ignore]` 探针。
-    ///
-    /// 判据必须落在返回值上而非测量宽度：系统装了同款字体时，解析失效也会量出相同宽度，必然假绿。
-    /// CI 跑不到它（只在 Windows 上执行），改这块前请在 Windows 上跑一遍。
-    #[cfg(test)]
-    mod family_resolve_tests {
-        use super::*;
-
-        /// 从单个字体文件建一个只含它的自定义字体集（与 `set_chaizi_font` 同一套调用）。
-        fn collection_of(path: &str) -> Option<IDWriteFontCollection1> {
-            unsafe {
-                let factory: IDWriteFactory =
-                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-                let f3: IDWriteFactory3 = factory.cast().ok()?;
-                let w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                let file = f3.CreateFontFileReference(PCWSTR(w.as_ptr()), None).ok()?;
-                let builder: IDWriteFontSetBuilder1 =
-                    f3.CreateFontSetBuilder().ok()?.cast().ok()?;
-                builder.AddFontFile(&file).ok()?;
-                let set = builder.CreateFontSet().ok()?;
-                f3.CreateFontCollectionFromFontSet(&set).ok()
-            }
-        }
-
-        #[test]
-        fn wrong_declared_family_resolves_to_what_the_font_reports() {
-            const PATH: &str = r"C:\Windows\Fonts\consola.ttf";
-            if !std::path::Path::new(PATH).exists() {
-                return; // 精简版 Windows 可能没有这个文件；缺文件不该判失败
-            }
-            let Some(col) = collection_of(PATH) else {
-                return;
-            };
-            assert_eq!(
-                TextRenderer::resolve_family_in(&col, "这个家族名并不存在"),
-                "Consolas",
-                "写错的家族名必须解析成字体自报的家族名，否则 SetFontFamilyName 会静默不生效"
-            );
-            assert_eq!(
-                TextRenderer::resolve_family_in(&col, "Consolas"),
-                "Consolas",
-                "写对的家族名应原样返回"
-            );
-        }
-    }
 
     /// wine 与真 Windows 的 DirectWrite 都得把 drawing effect 原样传进 `DrawGlyphRun`，
     /// 且按 effect 边界切开字形段——[`TextRenderer::draw_runs`] 整个建立在这一点上。
@@ -1920,24 +1363,13 @@ impl TextBackend for TextRenderer {
 #[cfg(mock_text)]
 mod imp {
     use super::{ColorRun, TextMetrics, TextStyle};
-    use crate::text::script::FontPlan;
 
     pub struct TextRenderer {
         font_size: f32,
-        /// 只为让 `font_plan()` 有东西可还——mock 的等宽近似不看字体。
-        plan: FontPlan,
-        /// 被问过存在性的字族名，按提问顺序。见 [`Self::asked_families`]。
         asked_families: std::cell::RefCell<Vec<String>>,
-        /// 测试注入的「系统字体集」：`Some` 时 [`Self::family_exists`] 按它作答，
-        /// 让字体名解析的接线能在 Linux 上测到。见 [`Self::set_mock_families`]。
         mock_families: Option<Vec<String>>,
-        /// 最近一次 [`Self::set_font_family`] 设进来的字族（接线测试读回）。
         family: String,
-        /// 最近一次 [`Self::set_default_weight`] 设进来的字重（接线测试读回）。
         default_weight: i32,
-        /// 绘制调用记录（每次 draw 一行），供渲染 golden 对拍。见 [`Self::take_draw_log`]。
-        ///
-        /// mock 不出像素，只有这份记录能对拍；只在测试构建存在。
         #[cfg(test)]
         draw_log: std::cell::RefCell<Vec<String>>,
     }
@@ -1946,7 +1378,6 @@ mod imp {
         pub fn new(_font_family: &str, font_size: f32) -> Result<Self, String> {
             Ok(Self {
                 font_size,
-                plan: FontPlan::default(),
                 asked_families: std::cell::RefCell::new(Vec::new()),
                 mock_families: None,
                 family: String::new(),
@@ -1956,23 +1387,19 @@ mod imp {
             })
         }
 
-        /// 取走至今的绘制调用记录（取后清空）。
         #[cfg(test)]
         pub fn take_draw_log(&self) -> Vec<String> {
             std::mem::take(&mut *self.draw_log.borrow_mut())
         }
 
-        /// 测试用：声明 mock 的「系统字体集」。之后 `family_exists` 按它回答 `Some(..)`。
         pub fn set_mock_families(&mut self, families: &[&str]) {
             self.mock_families = Some(families.iter().map(|s| s.to_string()).collect());
         }
 
-        /// 最近一次设进来的全局字族。
         pub fn font_family(&self) -> &str {
             &self.family
         }
 
-        /// 最近一次设进来的全局默认字重。
         pub fn default_weight(&self) -> i32 {
             self.default_weight
         }
@@ -1981,7 +1408,6 @@ mod imp {
             self.default_weight = weight;
         }
 
-        /// mock：没有 face 表可查。
         pub fn find_face(&self, _name: &str) -> Option<(String, i32)> {
             None
         }
@@ -1998,17 +1424,6 @@ mod imp {
             self.family = font_family.to_string();
         }
 
-        /// mock：等宽近似不看字体，只存下来供 `font_plan()` 读回（接线类测试要断言它）。
-        pub fn set_font_plan(&mut self, plan: FontPlan) {
-            self.plan = plan;
-        }
-
-        pub fn font_plan(&self) -> &FontPlan {
-            &self.plan
-        }
-
-        /// mock：未注入 [`Self::set_mock_families`] 时一律「不知道」（调用方据此不发 warn）。
-        /// 问过什么都记下来，接线测试靠它钉住「确实去问了」。见 [`Self::asked_families`]。
         pub fn family_exists(&self, family: &str) -> Option<bool> {
             self.asked_families.borrow_mut().push(family.to_string());
             self.mock_families.as_ref().map(|fs| {
@@ -2017,14 +1432,8 @@ mod imp {
             })
         }
 
-        /// 至今被问过存在性的字族名，按提问顺序。仅 mock 后端有，供接线测试断言
-        /// 「设字体 / 换主题时确实逐个查了」。
         pub fn asked_families(&self) -> Vec<String> {
             self.asked_families.borrow().clone()
-        }
-
-        pub fn set_chaizi_font(&mut self, _path: &str, _family: &str) -> Result<(), String> {
-            Ok(())
         }
 
         pub fn measure_text(&self, text: &str) -> TextMetrics {
@@ -2152,43 +1561,6 @@ mod imp {
 
 // 换行语义：关自动换行、留硬换行。两条缺一不可——只验前者会让多行候选静默退化成单行，
 // 只验后者则放任溢出继续。需要真实 DirectWrite，gate 到 Windows。
-#[cfg(all(test, windows))]
-mod chaizi_font_clear_tests {
-    use super::TextRenderer;
-
-    const FONT: &str = r"C:\Windows\Fonts\consola.ttf";
-
-    fn tr() -> TextRenderer {
-        TextRenderer::new("Microsoft YaHei UI", 16.0).expect("建 TextRenderer")
-    }
-
-    /// 空路径 = 撤掉。撤不掉的话，五笔的黑体字根会接管蒙古文方案的全部私用区文字。
-    #[test]
-    fn empty_path_clears_the_chaizi_font() {
-        if !std::path::Path::new(FONT).exists() {
-            return; // 精简版 Windows 可能没有这个文件；缺文件不该判失败
-        }
-        let mut r = tr();
-        r.set_chaizi_font(FONT, "").expect("加载系统字体");
-        assert!(r.has_chaizi_font());
-        r.set_chaizi_font("", "").expect("空路径不是错误");
-        assert!(!r.has_chaizi_font());
-        assert_eq!(r.measure_cache_len(), 0);
-    }
-
-    /// 新字体加载失败时不许沿用旧的：协调器不会重发，旧字体会一直留在新方案上。
-    #[test]
-    fn a_failed_load_does_not_keep_the_previous_font() {
-        if !std::path::Path::new(FONT).exists() {
-            return;
-        }
-        let mut r = tr();
-        r.set_chaizi_font(FONT, "").expect("加载系统字体");
-        assert!(r.set_chaizi_font(r"C:\不存在\no.ttf", "").is_err());
-        assert!(!r.has_chaizi_font());
-    }
-}
-
 #[cfg(all(test, windows))]
 mod wrapping_tests {
     use super::{TextRenderer, TextStyle};
@@ -2622,341 +1994,6 @@ mod measure_cache_tests {
     }
 }
 
-// 私用区分段的跨平台测试（`pua_runs` 不依赖 DirectWrite，故不限平台，Windows 本机
-// `cargo test` 也覆盖）。真实数据取自两份拆字库的首行，避免自造码位掩盖区间边界错误。
-#[cfg(test)]
-#[path = "dwrite_pua_runs_tests.rs"]
-mod pua_runs_tests;
-
-// 字体方案（脚本指派 + 回退链）的接线测试：切段与回退是否真的作用到排版上只有真实 DirectWrite
-// 的度量能回答（`font_runs` 本身由 `text::script` 单测覆盖）。依赖本机装有 Consolas / 宋体 /
-// Microsoft YaHei UI。
-#[cfg(all(test, windows))]
-mod font_plan_tests {
-    use super::super::script::{FontPlan, ScriptClass};
-    use super::{TextRenderer, TextStyle};
-
-    fn tr() -> TextRenderer {
-        TextRenderer::new("Microsoft YaHei UI", 16.0).expect("建 DirectWrite TextRenderer")
-    }
-
-    fn chain(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// 行高不随 emoji 起伏：含 emoji 的候选行与纯汉字行等高（UNIFORM 行距，见 `line_height_for`）。
-    #[test]
-    fn emoji_row_is_as_tall_as_cjk_row() {
-        let r = tr();
-        let ts = TextStyle::new(20.0);
-        let cjk = r.measure("开心", &ts).height;
-        let with_emoji = r.measure("开心\u{1F604}", &ts).height;
-        let emoji_only = r.measure("\u{1F604}", &ts).height;
-        assert_eq!(cjk, with_emoji, "含 emoji 的行变高了");
-        assert_eq!(cjk, emoji_only, "纯 emoji 行与汉字行不等高");
-        // 硬换行仍按行数翻倍——candidate_window 的多行候选依赖这一点。
-        let two = r.measure("a\nb", &ts).height;
-        assert!((two - cjk * 2.0).abs() < 0.01, "两行={two}，单行={cjk}");
-        // 宋体基准下同样成立，且行高是宋体自己的（比雅黑矮），不是被 emoji 抬到雅黑那档。
-        let mut s = tr();
-        s.set_font_plan(FontPlan::new(chain(&["SimSun"]), vec![]));
-        let s_cjk = s.measure("开心", &ts).height;
-        assert_eq!(s_cjk, s.measure("开心\u{1F604}", &ts).height);
-        assert!(s_cjk < cjk, "宋体行高 {s_cjk} 应低于雅黑 {cjk}");
-        // 粗体走自己的探针：钉出来的行高等于粗体字面的自然行高，而不是常规字面的。
-        let bold = TextStyle {
-            weight: 700,
-            ..TextStyle::new(20.0)
-        };
-        let r = tr();
-        assert_eq!(
-            r.measure("开心", &bold).height,
-            r.measure_natural("开心", &bold).height,
-            "粗体行高应与其自然行高一致"
-        );
-        assert_eq!(
-            r.measure("开心", &bold).height,
-            r.measure("开心\u{1F604}", &bold).height
-        );
-    }
-
-    /// 键帽序列在 emoji 指派下连成一个字形：宽度是 emoji 的整宽，而非「一个 1 + 零宽框」。
-    /// 未指派 emoji 时基准字体自带「1」，回退不触发，宽度等于单个「1」。
-    #[test]
-    fn keycap_ligates_under_emoji_assignment() {
-        let ts = TextStyle::new(20.0);
-        let keycap = "1\u{FE0F}\u{20E3}";
-        let plain = tr();
-        let w_digit = plain.measure("1", &ts).width;
-        let w_plain = plain.measure(keycap, &ts).width;
-        let mut r = tr();
-        r.set_font_plan(FontPlan::new(
-            chain(&["Microsoft YaHei UI"]),
-            vec![(ScriptClass::Emoji, chain(&["Segoe UI Emoji"]))],
-        ));
-        let w_emoji = r.measure(keycap, &ts).width;
-        assert!(
-            w_emoji > w_digit * 1.8,
-            "键帽没连成 emoji：指派后宽 {w_emoji}，单个「1」宽 {w_digit}"
-        );
-        assert!(
-            w_emoji > w_plain,
-            "指派后应比未指派更宽（{w_emoji} vs {w_plain}）"
-        );
-    }
-
-    /// 平凡方案（只有一个默认字体）必须与「不设方案」逐位等价——这条守的是零回归：
-    /// 绝大多数用户不会配脚本指派，他们的排版结果一个像素都不能变。
-    #[test]
-    fn trivial_plan_does_not_change_layout() {
-        let base = tr().measure("abc中文123", &TextStyle::new(16.0));
-        let mut r = tr();
-        r.set_font_plan(FontPlan::new(chain(&["Microsoft YaHei UI"]), vec![]));
-        let with = r.measure("abc中文123", &TextStyle::new(16.0));
-        assert_eq!(base.width, with.width);
-        assert_eq!(base.height, with.height);
-    }
-
-    /// 脚本指派真的作用到排版上：把拉丁指派给 Consolas 后纯拉丁串宽度必须变，汉字串不得变
-    /// （否则「整串都换成 Consolas」的错误实现也能通过）。
-    #[test]
-    fn latin_assignment_applies_to_latin_only() {
-        let text_latin = "illillill";
-        let text_cjk = "中文候选";
-        let ts = TextStyle::new(16.0);
-
-        let plain = tr();
-        let (w_latin0, w_cjk0) = (
-            plain.measure(text_latin, &ts).width,
-            plain.measure(text_cjk, &ts).width,
-        );
-
-        let mut r = tr();
-        r.set_font_plan(FontPlan::new(
-            chain(&["Microsoft YaHei UI"]),
-            vec![(ScriptClass::Latin, chain(&["Consolas"]))],
-        ));
-        let (w_latin1, w_cjk1) = (
-            r.measure(text_latin, &ts).width,
-            r.measure(text_cjk, &ts).width,
-        );
-
-        assert_ne!(
-            w_latin0, w_latin1,
-            "拉丁指派没生效：宽度与未指派时相同（{w_latin0} vs {w_latin1}）"
-        );
-        assert_eq!(
-            w_cjk0, w_cjk1,
-            "汉字宽度不该受拉丁指派影响——切段没生效，整串都被换了字体"
-        );
-
-        // 上面两条是纯单脚本串，「只在整串同脚本时才应用指派」的实现也能通过；混合串才真正
-        // 走切段：宽度变化量必须与纯拉丁串完全一致。
-        let mixed = "illillill中文候选";
-        let delta_mixed = r.measure(mixed, &ts).width - plain.measure(mixed, &ts).width;
-        let delta_latin = w_latin1 - w_latin0;
-        assert!(
-            (delta_mixed - delta_latin).abs() < 0.5,
-            "混合串里的拉丁段没被单独切出来：混合串变化 {delta_mixed}，纯拉丁串变化 {delta_latin}"
-        );
-    }
-
-    /// 单渲染器、双链、链尾不同：直接验 `baseFamilyName` 筛选是否生效（多链设计的载重假设）。
-    /// 「中」被指派给 Consolas（无汉字字形），由 cjk 链尾决定字形；若不按 base 筛选，默认链会
-    /// 吃掉全部匹配、两次高度相等。`fallback_chain_is_applied` 每个渲染器只有一条映射，验不到这点。
-    #[test]
-    fn fallback_chain_picks_the_chain_of_its_own_base() {
-        let ts = TextStyle::new(16.0);
-        let mk = |cjk_tail: &str| {
-            let mut r = tr();
-            r.set_font_plan(FontPlan::new(
-                chain(&["Segoe UI", "宋体"]),
-                vec![(ScriptClass::Cjk, chain(&["Consolas", cjk_tail]))],
-            ));
-            // 自然行高才分辨得出字体；生产路径的行距已钉死（见 `line_height_for`）。
-            r.measure_natural("中", &ts).height
-        };
-        let with_yahei = mk("Microsoft YaHei UI");
-        let with_songti = mk("宋体");
-        assert_ne!(
-            with_yahei, with_songti,
-            "baseFamilyName 筛选没生效：cjk 链被默认链吃掉了（{with_yahei} vs {with_songti}）"
-        );
-    }
-
-    /// 主题节点配了 `font_family` 时，默认回退链仍须生效（守 `baseFamilyName = None` 的兜底映射）。
-    #[test]
-    fn default_chain_still_applies_under_a_leaf_family_override() {
-        // 叶子级把 base 换成 Consolas（无汉字字形），默认链的链尾决定「中」的字形。
-        let ts = TextStyle::new(16.0).with_family(Some("Consolas"));
-        let mk = |tail: &str| {
-            let mut r = tr();
-            r.set_font_plan(FontPlan::new(chain(&["Segoe UI", tail]), vec![]));
-            r.measure_natural("中", &ts).height
-        };
-        assert_ne!(
-            mk("Microsoft YaHei UI"),
-            mk("宋体"),
-            "叶子级字族一非空，默认回退链就整条失效了"
-        );
-    }
-
-    /// 回退链真的生效：Consolas 没有汉字字形，链尾决定「中」的字体，宋体与雅黑行高不同。
-    /// 只证明回退对象挂上了；筛选由 `fallback_chain_picks_the_chain_of_its_own_base` 验证。
-    #[test]
-    fn fallback_chain_is_applied() {
-        let ts = TextStyle::new(16.0);
-        let mut a = tr();
-        a.set_font_plan(FontPlan::new(chain(&["Consolas", "宋体"]), vec![]));
-        let mut b = tr();
-        b.set_font_plan(FontPlan::new(
-            chain(&["Consolas", "Microsoft YaHei UI"]),
-            vec![],
-        ));
-        let ha = a.measure_natural("中", &ts).height;
-        let hb = b.measure_natural("中", &ts).height;
-        assert_ne!(
-            ha, hb,
-            "回退链未生效：两条链的链尾不同却量出同样的行高（{ha} vs {hb}）"
-        );
-    }
-
-    /// 默认链的兜底映射不得吃掉脚本指派。拉丁指派只有一项、不建具名映射，其段只能落到
-    /// `base = None` 的兜底映射上；若兜底映射替换 base 而非接续，拉丁指派完全不生效。
-    #[test]
-    fn default_chain_fallback_does_not_swallow_a_script_assignment() {
-        let ts = TextStyle::new(16.0);
-        let mut mixed = tr();
-        mixed.set_font_plan(FontPlan::new(
-            chain(&["Microsoft YaHei UI", "宋体"]),
-            vec![(ScriptClass::Latin, chain(&["Consolas"]))],
-        ));
-        let mut pure_consolas = tr();
-        pure_consolas.set_font_plan(FontPlan::new(chain(&["Consolas"]), vec![]));
-        let mut pure_yahei = tr();
-        pure_yahei.set_font_plan(FontPlan::new(chain(&["Microsoft YaHei UI"]), vec![]));
-
-        let w_mixed = mixed.measure("illillill", &ts).width;
-        let w_consolas = pure_consolas.measure("illillill", &ts).width;
-        let w_yahei = pure_yahei.measure("illillill", &ts).width;
-        assert_ne!(
-            w_consolas, w_yahei,
-            "前置条件：Consolas 与雅黑量出同宽，本用例无从判别"
-        );
-        assert_eq!(
-            w_mixed, w_consolas,
-            "拉丁指派被默认链的兜底映射吃掉了（实测 {w_mixed}，Consolas {w_consolas}，雅黑 {w_yahei}）"
-        );
-    }
-
-    /// 同上，换成叶子级字族（方案级 `[candidate] font_family` 走它）。与
-    /// `default_chain_still_applies_under_a_leaf_family_override` 互补：那条测叶子缺字时链接上，
-    /// 本条测叶子有这个字时不被链抢走。
-    #[test]
-    fn leaf_family_survives_a_non_empty_default_chain() {
-        let ts_leaf = TextStyle::new(16.0).with_family(Some("Consolas"));
-        let ts = TextStyle::new(16.0);
-        let mut with_chain = tr();
-        with_chain.set_font_plan(FontPlan::new(
-            chain(&["Microsoft YaHei UI", "宋体"]),
-            vec![],
-        ));
-        let mut pure_consolas = tr();
-        pure_consolas.set_font_plan(FontPlan::new(chain(&["Consolas"]), vec![]));
-        assert_eq!(
-            with_chain.measure("illillill", &ts_leaf).width,
-            pure_consolas.measure("illillill", &ts).width,
-            "叶子级字族被默认链的兜底映射换掉了 —— 方案级字体会在配了 fallback 时静默失效"
-        );
-    }
-
-    /// 换方案必须清空测量缓存——方案不在 `measure_key` 里（它是渲染器级状态），
-    /// 不清就会拿旧方案的宽度布局新方案的文字。
-    ///
-    /// 断言落在条目数上：只断言宽度变了，缓存没接线时也照样通过。
-    #[test]
-    fn set_font_plan_clears_measure_cache() {
-        let mut r = tr();
-        let _ = r.measure("abc", &TextStyle::new(16.0));
-        assert_eq!(r.measure_cache_len(), 1);
-        r.set_font_plan(FontPlan::new(
-            chain(&["Microsoft YaHei UI"]),
-            vec![(ScriptClass::Latin, chain(&["Consolas"]))],
-        ));
-        assert_eq!(r.measure_cache_len(), 0, "换字体方案须清空测量缓存");
-    }
-
-    /// 换方案必须让已构建的回退对象跟着失效（守 `set_font_plan` 里的 `fallback.take()`，
-    /// 缓存条目数测试验不到它）；否则改 `ui.font.fallback` 要重启才生效。判据须在同一渲染器上换第二次方案。
-    #[test]
-    fn changing_the_plan_rebuilds_the_fallback_object() {
-        let ts = TextStyle::new(16.0);
-        let mut r = tr();
-        r.set_font_plan(FontPlan::new(chain(&["Consolas", "宋体"]), vec![]));
-        let h1 = r.measure_natural("中", &ts).height;
-        r.set_font_plan(FontPlan::new(
-            chain(&["Consolas", "Microsoft YaHei UI"]),
-            vec![],
-        ));
-        let h2 = r.measure_natural("中", &ts).height;
-        assert_ne!(h1, h2, "换方案后仍在用旧的回退对象，新链要重启才生效");
-    }
-
-    /// 设同一份方案是空操作，不该白清缓存（每帧重设方案是热重载路径的常态）。
-    #[test]
-    fn setting_the_same_plan_keeps_the_cache() {
-        let mut r = tr();
-        let p = || FontPlan::new(chain(&["Microsoft YaHei UI"]), vec![]);
-        r.set_font_plan(p());
-        let _ = r.measure("abc", &TextStyle::new(16.0));
-        assert_eq!(r.measure_cache_len(), 1);
-        r.set_font_plan(p());
-        assert_eq!(r.measure_cache_len(), 1, "同一份方案不该触发清空");
-    }
-
-    /// 叶子级字族（主题节点的 `font_family`）仍然赢过方案默认链的链首，
-    /// 但赢不过脚本指派——三层合成的次序，见 `create_layout` 的文档。
-    #[test]
-    fn leaf_family_beats_plan_default_but_not_script_assignment() {
-        let mut r = tr();
-        r.set_font_plan(FontPlan::new(
-            chain(&["宋体"]),
-            vec![(ScriptClass::Latin, chain(&["Consolas"]))],
-        ));
-        let ts_leaf = TextStyle::new(16.0).with_family(Some("Microsoft YaHei UI"));
-
-        // 汉字走 base family：叶子级的雅黑应赢过方案默认链的宋体。
-        let mut only_plan = tr();
-        only_plan.set_font_plan(FontPlan::new(chain(&["宋体"]), vec![]));
-        let mut leaf_only = tr();
-        leaf_only.set_font_plan(FontPlan::new(chain(&["Microsoft YaHei UI"]), vec![]));
-        let h_songti = only_plan.measure("中", &TextStyle::new(16.0)).height;
-        let h_yahei = leaf_only.measure("中", &TextStyle::new(16.0)).height;
-        // 对照：`tr()` 本身用雅黑建 TextFormat，没有这条的话忽略 plan.base_family() 的实现照样通过。
-        assert_ne!(
-            h_songti, h_yahei,
-            "宋体与雅黑量出同样的行高，本用例的对照失效、下面那条断言等于没测"
-        );
-        assert_eq!(
-            r.measure("中", &ts_leaf).height,
-            h_yahei,
-            "叶子级字族没赢过方案默认链"
-        );
-
-        // 拉丁走脚本指派：叶子级字族不该把 Consolas 顶掉。
-        let mut consolas = tr();
-        consolas.set_font_plan(FontPlan::new(chain(&["Consolas"]), vec![]));
-        assert_eq!(
-            r.measure("illill", &ts_leaf).width,
-            consolas.measure("illill", &TextStyle::new(16.0)).width,
-            "脚本指派没赢过叶子级字族"
-        );
-    }
-}
-
-// 非 Windows mock 文本渲染器的冒烟测试：验证 mock 的等宽近似测量契约
-// （字符数 × 字号 × 0.6）与 draw_text 空操作。
-// 边界：真实字形宽度/渲染由 Windows + DirectWrite 决定，不在此覆盖，须在 Windows 上测。
 #[cfg(all(test, mock_text))]
 mod tests {
     use super::TextRenderer;
@@ -2988,7 +2025,6 @@ mod tests {
         );
     }
 
-    /// mock 的 `draw_runs` 与真实后端同口径：区间全部非法时退回 `draw`，不记 `draw_runs` 行。
     #[test]
     fn mock_draw_runs_with_only_invalid_runs_is_plain_draw() {
         use super::{ColorRun, TextStyle};
@@ -2996,7 +2032,7 @@ mod tests {
         let mut buf = vec![0u8; 8 * 8 * 4];
         let bad = [ColorRun {
             start: 1,
-            end: 2, // 切在「你」中间
+            end: 2,
             rgba: [255, 0, 0, 255],
         }];
         let ts = TextStyle::new(16.0);
@@ -3007,129 +2043,5 @@ mod tests {
         let log = tr.take_draw_log();
         assert_eq!(log.len(), 2);
         assert_eq!(log[0], log[1], "全非法区间应与 draw 记录逐字相同");
-    }
-}
-
-/// 方案自带字体（`[engine.chaizi]` 的 `font_path` / `font_family`）的家族名探针。
-///
-/// 把「家族名写对」与「写错」两种情形的测量宽度和着墨像素数并排量出来，判断某个方案的字体
-/// 有没有真的生效（`SetFontFamilyName` 匹配不上时静默回落，见 [`TextRenderer::set_chaizi_font`]）。
-///
-/// 需要真实字体文件，故 `#[ignore]`；用环境变量喂参数，不把用户路径写进仓库。
-/// ```text
-/// $env:WIND_TEST_FONT        = "…\toli\Menk Qagan StdEx Tig.ttf"
-/// $env:WIND_TEST_FAMILY      = "Menk字体"                  # 方案里声明的
-/// $env:WIND_TEST_FAMILY_REAL = "Menk Qagan StdEx Tig"      # 字体自报的
-/// $env:WIND_TEST_TEXT        = "…"                          # 默认单个 U+E264
-/// cargo test -p wind-ui --lib -j 2 dictionary_font_family -- --ignored --nocapture
-/// ```
-#[cfg(all(test, windows))]
-mod dict_font_probe {
-    use super::{TextRenderer, TextStyle};
-
-    /// 缓冲区里「着了墨」的像素数（背景全白，取蓝通道判暗）。
-    ///
-    /// 判据用着墨像素而非测量宽度：字族名没匹配上时测量仍可能回落到某个字体、返回像样的宽度。
-    fn inked(buf: &[u8], w: u32, h: u32) -> usize {
-        (0..(w * h) as usize)
-            .filter(|i| buf[i * 4 + 2] < 200)
-            .count()
-    }
-
-    /// 最右侧着墨列的 x（无墨返回 `None`）。
-    ///
-    /// 与测量宽度对照：接近 = 画全了，远小于 = 字形中途丢了（只看着墨总数分不开）。
-    fn rightmost_ink(buf: &[u8], w: u32, h: u32) -> Option<u32> {
-        (0..w)
-            .rev()
-            .find(|&x| (0..h).any(|y| buf[((y * w + x) * 4 + 2) as usize] < 200))
-    }
-
-    #[test]
-    #[ignore = "需要真实词库字体文件；路径由 WIND_TEST_FONT 给出"]
-    fn dictionary_font_family_name_mismatch_probe() {
-        let Ok(path) = std::env::var("WIND_TEST_FONT") else {
-            eprintln!("跳过：未设 WIND_TEST_FONT");
-            return;
-        };
-        let declared = std::env::var("WIND_TEST_FAMILY").unwrap_or_default();
-        let real = std::env::var("WIND_TEST_FAMILY_REAL").unwrap_or_default();
-        let text = std::env::var("WIND_TEST_TEXT").unwrap_or_else(|_| "\u{E264}".to_string());
-        eprintln!(
-            "探针文本：{}",
-            text.chars()
-                .map(|c| format!("U+{:04X}", c as u32))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-
-        // 「不设词库字体」是基线：PUA 段走主字体，本就画不出蒙文字形。
-        // 没有它就分不清「家族名写对了」与「两种写法都没生效」。
-        for family in ["<不设词库字体>", declared.as_str(), real.as_str()] {
-            let mut r = TextRenderer::new("Microsoft YaHei UI", 18.0).expect("建 TextRenderer");
-            if family != "<不设词库字体>" {
-                if family.is_empty() {
-                    continue;
-                }
-                if let Err(e) = r.set_chaizi_font(&path, family) {
-                    eprintln!("family={family:?}: set_chaizi_font 失败：{e}");
-                    continue;
-                }
-            }
-            // 字重是独立一维：词库自带字体通常只含 Regular，而选中态常被主题配成加粗
-            // （`[text.selected] font_weight`），「首候选空白、其余正常」就是这个形状。
-            let weight: i32 = std::env::var("WIND_TEST_WEIGHT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let ts = TextStyle::new(18.0).with_weight(weight);
-            let m = r.measure(&text, &ts);
-            // 缓冲区按测量宽度开，比它宽出一截——太窄会让 `draw` 的裁剪矩形自己把右边裁掉，
-            // 那正是本用例要测的那个量，不能由缓冲区尺寸制造出来。
-            let bw = (m.width.ceil() as u32 + 60).max(240);
-            let bh = (m.height.ceil() as u32 + 24).max(64);
-            let mut buf = vec![255u8; (bw * bh * 4) as usize];
-            r.draw(&mut buf, bw, bh, 2.0, 2.0, &text, &ts, [0, 0, 0, 255])
-                .expect("draw");
-            let right = rightmost_ink(&buf, bw, bh);
-            eprintln!(
-                "family={family:?} weight={weight}: measure={:.2}×{:.2}  着墨像素={}  最右着墨列={:?}（画满应≈{:.0}）",
-                m.width,
-                m.height,
-                inked(&buf, bw, bh),
-                right,
-                m.width + 2.0
-            );
-            // 逐前缀宽度：`truncate_text_for_width` 的二分正是按这些量走的，
-            // 非单调或跳变会让它裁在意料之外的位置。
-            let chars: Vec<char> = text.chars().collect();
-            let widths: Vec<String> = (1..=chars.len())
-                .map(|n| {
-                    let s: String = chars[..n].iter().collect();
-                    format!("{:.0}", r.measure(&s, &ts).width)
-                })
-                .collect();
-            eprintln!("  逐前缀宽度({} 字)：{}", chars.len(), widths.join(" "));
-            // 存一张图：字形对不对、有没有躺着、每个字形多大，这些只有看画面才判得了，
-            // 任何标量（宽度、着墨数）都答不上来。`WIND_TEST_OUT` 给目录，不设则不存。
-            if let Ok(dir) = std::env::var("WIND_TEST_OUT") {
-                let safe: String = family
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                    .collect();
-                let path = format!("{dir}/probe_{safe}.png");
-                // draw 出来的是 BGRA，image 要 RGBA——交换红蓝两通道。
-                let rgba: Vec<u8> = buf
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| [p[2], p[1], p[0], 255])
-                    .collect();
-                match image::save_buffer(&path, &rgba, bw, bh, image::ColorType::Rgba8) {
-                    Ok(()) => eprintln!("  已存图：{path}"),
-                    Err(e) => eprintln!("  存图失败：{e}"),
-                }
-            }
-        }
     }
 }

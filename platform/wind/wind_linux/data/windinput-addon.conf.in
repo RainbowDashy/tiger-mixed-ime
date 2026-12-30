@@ -7,4 +7,3 @@ Version=@WIND_ADDON_VERSION@
 Library=libwindinput
 Type=SharedLibrary
 OnDemand=True
-Configurable=True

@@ -509,10 +509,9 @@ fn main() -> Result<()> {
             .name("tiger-restart-waiter".into())
             .spawn(move || {
                 let _ = restart_rx.recv();
-                wind_ui::global_hotkey_macos::stop_main_loop();
+                wind_ui::system_theme_macos::stop_main_loop();
             })?;
-        wind_ui::softkeyboard_host_macos::install_on_main();
-        wind_ui::global_hotkey_macos::run_main_loop();
+        wind_ui::system_theme_macos::run_main_loop();
         info!("tiger-wind-service shutting down; flushing user store");
         host_for_flush.engine().flush_user_store();
         Ok(())

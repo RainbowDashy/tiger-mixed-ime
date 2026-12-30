@@ -70,7 +70,3 @@ pub fn recv_evicting_idle_until<T>(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "view_idle_evict_tests.rs"]
-mod idle_evict_tests;

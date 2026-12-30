@@ -36,7 +36,6 @@ public enum UpstreamCmd {
     /// wire 点坐标)。event: 1 移动 / 2 按下；button: 1 左 / 2 中 / 3 右，移动时 0。
     public static let menuPointer: UInt16      = 0x021B
     public static let menuAction: UInt16       = 0x0210   // 统一菜单项被选中 (payload: id i32)
-    public static let frontContext: UInt16     = 0x0215   // 前台上下文快照 (payload: appLen+app + titleLen+title + selLen+sel)
     /// 扩展信封 (上行)。低频消息的统一入口，见 Rust protocol.rs 的 CMD_EXT。
     /// 布局: kindLen u32 + kind(UTF-8) + bodyLen u32 + body(任意字节, 通常 JSON)。
     public static let ext: UInt16              = 0x0E01
@@ -54,101 +53,33 @@ public enum DownstreamCmd {
     public static let commitText: UInt16       = 0x0101
     public static let updateComposition: UInt16 = 0x0102
     public static let clearComposition: UInt16 = 0x0103
-    /// 收组合 + 把当前这个键交还宿主 (联想态回车/退格透传)。无载荷。
-    /// IMKit 无前置闸门, 清完 marked text `return false` 即可 (Win 侧要靠 SendInput 重放)。
-    public static let clearThenPassThrough: UInt16 = 0x010D
-    public static let commitResult: UInt16     = 0x0105
-    public static let commitTextWithCursor: UInt16 = 0x0106
-    public static let moveCursor: UInt16       = 0x0107
-    public static let deletePair: UInt16       = 0x0108
-    public static let replaceBackward: UInt16  = 0x0109   // 删除光标前 N 字符 + 插入文本 (智能符号)
-    // ── 延迟组合三兄弟 (timeout_ms 前缀) ──
-    // "hold/defer" 是 TSF 的说法 (Win 侧要计时器兜底); IMKit 无此约束, .app 只用文本、忽略 timeout。
-    // 三条都不是 Windows 专有: commitThenDefer 由码表顶码 direct_commit 产生, 漏接会吞字。
-    public static let holdComposition: UInt16  = 0x010A   // timeout_ms u32 + textLen u32 + text
-    public static let commitAndHold: UInt16    = 0x010B   // timeout_ms u32 + commitLen u32 + holdLen u32 + 两段文本
-    public static let commitThenDefer: UInt16  = 0x010C   // timeout_ms u32 + commitLen u32 + deferLen u32 + 两段文本
     public static let consumed: UInt16         = 0x0401
     public static let statusUpdate: UInt16     = 0x0202
     public static let statePush: UInt16        = 0x0206
     public static let serviceReady: UInt16     = 0x0207
-    public static let syncHotkeys: UInt16      = 0x0301
-    public static let syncConfig: UInt16       = 0x0303
-    public static let hostRenderSetup: UInt16  = 0x0501
     public static let hostRenderFrame: UInt16  = 0x0502   // SHM 新帧就绪通知 (darwin)
     public static let candidateRects: UInt16   = 0x0503   // 当前帧候选命中矩形 (panel-local)
-    /// 光栅浮层帧 (状态气泡 / Toast / 悬停提示 / 自绘菜单)：像素在各层自己的 SHM 段，本帧带落位规则。
-    /// 布局见 `OverlayFrame`。
+    /// 光栅浮层帧 (Toast / 自绘菜单)：像素在各层自己的 SHM 段，本帧带落位规则。布局见 `OverlayFrame`。
     public static let overlayFrame: UInt16     = 0x0513
-    /// 皮肤区域 (窗体矩形、装饰矩形与鼠标策略)，先于同一帧的 `hostRenderFrame` 到。布局见 `CandidateSkin`。
-    public static let candidateSkin: UInt16    = 0x0514
     public static let modeStatus: UInt16       = 0x0504   // 输入模式状态 (中英/全半角/标点/方案), 供菜单栏指示器
     public static let menuShow: UInt16         = 0x0506   // 统一菜单树 (CmdShowContextMenu 请求的响应)
     /// 扩展信封 (下行)。与上行同码位、按方向区分，见 Rust protocol.rs 的 CMD_EXT。
-    /// 「打开设置」等低频消息走这里 (kind = "settings.open")，不再各占一个码位。
     public static let ext: UInt16              = 0x0E01
-    public static let keyTap: UInt16           = 0x050E   // 命令直通车单次按键合成 (key + modifiers); CGEvent post
-    public static let keySeq: UInt16           = 0x050F   // 顺序多个按键组合
-    public static let keyHold: UInt16          = 0x0510   // 按下并保持 (与 release 成对)
-    public static let keyRelease: UInt16       = 0x0511   // 抬起之前 hold 的组合
-    public static let keyType: UInt16          = 0x0512   // Unicode 文本上屏 (走 client.insertText, 非 CGEvent)
-    public static let batchResponse: UInt16    = 0x0F02
 }
 
 /// 扩展信封的 kind 常量。须与 Rust `wind_ipc::protocol::ext_kind` 逐字一致,
 /// 拼写不一致只会表现为消息静默丢失。
 public enum ExtKind {
-    /// 下行：请求打开设置应用。body = `{"args":["--page=dict", …]}`。
+    /// 下行：请求打开设置/数据目录。body = `{"args":[...]}`。
     public static let settingsOpen = "settings.open"
-    /// 上行：候选窗被拖动到新位置。body = `{"x":123,"y":456}`，wire 坐标系（屏幕左上为
-    /// 原点、y 向下）下的内容左上角，与配置里的 `ui.candidate.custom_x/y` 同义。
-    public static let posCandidate = "pos.candidate"
-    /// 上行：状态提示气泡被拖动到新位置。body 同 `posCandidate`。
-    public static let posStatusTip = "pos.status_tip"
-    /// 下行：问 `.app` 候选窗此刻在哪，答案走上行 `posCandidate`。body 空。
-    public static let posCandidateQuery = "pos.candidate.query"
-    /// 下行：问 `.app` 状态气泡此刻在哪，答案走上行 `posStatusTip`。body 空。
-    public static let posStatusTipQuery = "pos.status_tip.query"
-    //
-    // 位置要一问一答而不由服务进程记账：服务端发的只是建议落点，`.app` 还会钳制、翻转、沿用
-    // 用户拖出的落位。「固定位置」要以当前看到的位置落盘。
-    /// 上行：请求打开自绘菜单。body = `{"target":<页内下标>|-1 主菜单|-2 状态气泡|-3 悬停提示,
-    /// "x":..,"y":..,"work":[左,上,右,下]}`，坐标为 wire 点；悬停提示另带 `"lx","ly"`（右键点在提示
-    /// 位图内的像素坐标，含软阴影扩边）。
+    /// 上行：请求打开自绘菜单。body = `{"target":<页内下标>|-1 主菜单,"x":..,"y":..,"work":[左,上,右,下]}`，
+    /// 坐标为 wire 点。
     public static let menuOpen = "menu.open"
     /// 上行：`.app` 自己把菜单收掉了（空闲超时 / 服务重启 / 断线…），服务端据此复位。
     /// body = `{"reason":"…"}`，只进日志。
     public static let menuDismiss = "menu.dismiss"
-    /// 上行：系统「减少动态效果」。body = `{"reduce":bool}`。连上服务时、服务重启后与系统设置变化时报。
-    public static let hostReduceMotion = "host.reduce_motion"
-    /// 上行：点了候选窗上的一块皮肤装饰 (drag / block)。body = `{"index":N}`，N 为
-    /// `CMD_CANDIDATE_SKIN` 里该装饰的 index；服务端触发它的 click 事件，旧服务安静忽略。
-    public static let skinDecorClick = "skin.decor_click"
     /// 上行：聚焦时上报宿主文本框光标前最多 48 个 UTF-16 单元的左侧上下文 (裸 UTF-8 body)。
     public static let hostSurroundingLeft = "host.surrounding_left"
-}
-
-/// 按键组合 (CmdKeyTap/Hold/Release 解码结果, 及 KeySeq 内单项)。
-/// key 为规范键名 (如 "a"/"enter"/"left"/"home"/"vk:0x5D"); modifiers 为
-/// {"ctrl","shift","alt","win"} 子集 (win 在 .app 侧映射为 Command)。
-/// 与 Rust 侧 KeyCombo / KeyTapPayload 镜像。
-public struct KeyComboPayload {
-    public let key: String
-    public let modifiers: [String]
-
-    public init(key: String, modifiers: [String]) {
-        self.key = key
-        self.modifiers = modifiers
-    }
-}
-
-/// 顺序多个按键组合 (CmdKeySeq 0x050F 解码结果)。
-public struct KeySeqPayload {
-    public let combos: [KeyComboPayload]
-
-    public init(combos: [KeyComboPayload]) {
-        self.combos = combos
-    }
 }
 
 /// 统一菜单项 (CmdMenuShow 0x0506 解码结果, 树形)。供构建原生 NSMenu。
@@ -246,110 +177,6 @@ public struct HostRenderFramePayload: Equatable {
     /// (SharedRenderHeader::FLAG_ABSOLUTE_POS)。置位时 panel 只做屏幕边界钳制,
     /// 不套用「下方放不下就翻到光标上方」, 否则靠近底边的固定点会被弹到顶上。
     public var isAbsolutePos: Bool { flags & 0x8 != 0 }
-    /// 皮肤动画换帧 (SharedRenderHeader::FLAG_ANIM_FRAME)：内容与落位都没变，照原位贴图。
-    public var isAnimFrame: Bool { flags & 0x10 != 0 }
-    /// 这一帧能不能照原位贴：是换帧，且 SHM 里读到的就是通知的那一帧 (`shmSeq == seq`)。通知与 SHM
-    /// 之间没有锁，读到更新的一帧时内容、尺寸可能都变了，按普通帧贴。与 Linux addon 的 `animInPlace` 同义。
-    public func animInPlace(shmSeq: UInt32) -> Bool {
-        isAnimFrame && seq == shmSeq
-    }
-}
-
-/// 缓冲内的矩形 (x, y, w, h)，单位同所在消息。
-public struct SkinRect: Equatable {
-    public let x: Int32
-    public let y: Int32
-    public let w: Int32
-    public let h: Int32
-    public init(x: Int32, y: Int32, w: Int32, h: Int32) {
-        self.x = x; self.y = y; self.w = w; self.h = h
-    }
-    public func contains(px: CGFloat, py: CGFloat) -> Bool {
-        // 在 CGFloat 里加：Int32 相加溢出会直接 trap。
-        px >= CGFloat(x) && px < CGFloat(x) + CGFloat(w)
-            && py >= CGFloat(y) && py < CGFloat(y) + CGFloat(h)
-    }
-    /// 设备像素 → 逻辑点：浮点除、向外取整 (左上取 floor、右下取 ceil)，不让装饰边缘缩进去。
-    func scaled(by s: CGFloat) -> SkinRect {
-        let x0 = (CGFloat(x) / s).rounded(.down), y0 = (CGFloat(y) / s).rounded(.down)
-        let x1 = ((CGFloat(x) + CGFloat(w)) / s).rounded(.up)
-        let y1 = ((CGFloat(y) + CGFloat(h)) / s).rounded(.up)
-        return SkinRect(x: Self.clamp(x0), y: Self.clamp(y0),
-                        w: Self.clamp(x1 - x0), h: Self.clamp(y1 - y0))
-    }
-    private static func clamp(_ v: CGFloat) -> Int32 {
-        Int32(max(CGFloat(Int32.min), min(CGFloat(Int32.max), v)))
-    }
-}
-
-/// `CMD_CANDIDATE_SKIN` (0x0514) 载荷。布局见 Rust `wind_ipc::codec::encode_candidate_skin`、
-/// 设计 theme-skin-animation.md §17.2。输入区表只给 Linux，这里不解。
-public struct CandidateSkin: Equatable {
-    public static let flagActive: UInt32 = 1
-    public static let hitDrag: UInt32 = 0
-    public static let hitBlock: UInt32 = 1
-    public static let hitPass: UInt32 = 2
-    public static let decorUnder: UInt32 = 1
-    public static let decorSplit: UInt32 = 2
-
-    public struct Decor: Equatable {
-        public let index: UInt32
-        public let hit: UInt32
-        public let flags: UInt32
-        public let rect: SkinRect
-        public init(index: UInt32, hit: UInt32, flags: UInt32, rect: SkinRect) {
-            self.index = index; self.hit = hit; self.flags = flags; self.rect = rect
-        }
-        var isSplit: Bool { flags & CandidateSkin.decorSplit != 0 }
-    }
-
-    public var flags: UInt32 = 0
-    public var frame = SkinRect(x: 0, y: 0, w: 0, h: 0)
-    public var decor: [Decor] = []
-
-    public init(flags: UInt32 = 0, frame: SkinRect = SkinRect(x: 0, y: 0, w: 0, h: 0),
-                decor: [Decor] = []) {
-        self.flags = flags; self.frame = frame; self.decor = decor
-    }
-
-    /// 本帧启用了皮肤：皮肤阴影由图自带，系统窗口阴影要关。
-    public var isActive: Bool { flags & Self.flagActive != 0 }
-
-    /// 拆到独立层的穿透装饰是否全在窗体下 (子 panel 排在候选窗下面)。没有拆层装饰时 false。
-    public var splitDecorBelow: Bool {
-        let split = decor.filter { $0.isSplit }
-        return !split.isEmpty && split.allSatisfy { $0.flags & Self.decorUnder != 0 }
-    }
-
-    /// 按下点在不拖动区：`block` 装饰 (及没拆出去的 `pass`) 内、窗体矩形外 (§17.2)。
-    public func blocksDrag(px: CGFloat, py: CGFloat) -> Bool {
-        guard isActive, !frame.contains(px: px, py: py) else { return false }
-        return decor.contains { d in
-            (d.hit == Self.hitBlock || (d.hit == Self.hitPass && !d.isSplit))
-                && d.rect.contains(px: px, py: py)
-        }
-    }
-
-    /// 点落在哪块可点的装饰上 (`drag` / `block`；`pass` 不接鼠标)，返回其 index。重叠取最上层
-    /// (表按 z 升序)；窗体内的 under 装饰被窗体盖住，不算。对位 Windows `CandidateMouse::decor_at`。
-    /// 调用方先判候选命中：点在候选 / 翻页按钮上的不算装饰点击。
-    public func decorAt(px: CGFloat, py: CGFloat) -> UInt32? {
-        guard isActive else { return nil }
-        let inFrame = frame.contains(px: px, py: py)
-        return decor.last { d in
-            d.hit != Self.hitPass && d.rect.contains(px: px, py: py)
-                && !(d.flags & Self.decorUnder != 0 && inFrame)
-        }?.index
-    }
-
-    /// 设备像素 → 逻辑点 (向外取整，见 `SkinRect.scaled`)。
-    public func scaled(by scale: CGFloat) -> CandidateSkin {
-        guard scale.isFinite, scale > 1 else { return self }
-        let s = scale
-        return CandidateSkin(flags: flags, frame: frame.scaled(by: s), decor: decor.map {
-            Decor(index: $0.index, hit: $0.hit, flags: $0.flags, rect: $0.rect.scaled(by: s))
-        })
-    }
 }
 
 // MARK: - KeyEvent
@@ -357,9 +184,6 @@ public struct CandidateSkin: Equatable {
 public enum KeyEventType: UInt8 {
     case down = 0
     case up   = 1
-    /// 候选显示时 Ctrl 的如实上报 (单击由服务端判), 见 CtrlRawReport 与 protocol.rs 的 EVENT_MOD_DOWN。
-    case modDown = 2
-    case modUp   = 3
 }
 
 public struct KeyEventPayload: Equatable {
@@ -370,7 +194,7 @@ public struct KeyEventPayload: Equatable {
     public var toggles: UInt8
     public var eventSeq: UInt16
     public var prevChar: UInt16  // 0 = unavailable
-    public var seqChar: UInt16   // 0 = unknown，见 InputSequenceTracker
+    public var seqChar: UInt16   // 保留以维持 20 字节线格式 (恒 0)
 
     public init(keyCode: UInt32,
                 scanCode: UInt32 = 0,

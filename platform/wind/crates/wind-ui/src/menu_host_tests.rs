@@ -39,12 +39,12 @@ fn leaf(label: &str, cmd: MenuCmd) -> MenuItemSpec {
 /// 两项顶层菜单，第二项带一个两项的子菜单。
 fn items() -> Vec<MenuItemSpec> {
     vec![
-        leaf("全角", MenuCmd::ToggleWidth),
+        leaf("繁简切换", MenuCmd::ToggleS2t),
         MenuItemSpec::submenu(
             "主题",
             vec![
-                leaf("跟随系统", MenuCmd::ReloadConfig),
-                leaf("浅色", MenuCmd::OpenSettings),
+                leaf("重新加载", MenuCmd::ReloadConfig),
+                leaf("打开配置目录", MenuCmd::OpenConfigDir),
             ],
         ),
     ]
@@ -172,7 +172,7 @@ fn click_on_leaf_reports_action_and_closes() {
     let ev = events(&rx);
     assert!(
         ev.iter()
-            .any(|e| e.contains("MenuAction") && e.contains("ToggleWidth")),
+            .any(|e| e.contains("MenuAction") && e.contains("ToggleS2t")),
         "{ev:?}"
     );
     let f = cap.take();

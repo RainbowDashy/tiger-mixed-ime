@@ -48,7 +48,6 @@ use std::collections::HashMap;
 use ab_glyph_rasterizer::{Point as RPoint, Rasterizer, point};
 
 use super::dwrite::{ColorRun, TextMetrics, TextStyle, measure_key, utf16_runs};
-use super::script::{FontPlan, ScriptClass, font_runs};
 use store::{ChainId, FaceId};
 
 /// 亚像素横向定位的档数（字形位图按笔位小数部分分 4 档各存一份）。
@@ -63,44 +62,20 @@ const MEASURE_CACHE_CAP: usize = 4096;
 /// 单个字形位图的边长上限（像素）。超过这个量级的不是 UI 文本，直接不画。
 const MAX_GLYPH_DIM: i32 = 2048;
 
-/// 覆盖 `text` 全部字符的一款字体文件（fontconfig 按 `sans-serif` + 字重 + 简中排序后的第一个）。
-///
-/// 给不走排版、直接读轮廓的调用方（托盘图标 `tray_icon`）用：它要的是一个文件，而不是回退链。
-/// 返回（路径, 集合内序号）；fontconfig 不可用或没有字体覆盖全部字符时为 `None`。
-pub(crate) fn font_file_covering(text: &str, weight: u16) -> Option<(std::path::PathBuf, u32)> {
-    fontconfig::sort("sans-serif", weight, "zh-cn")?
-        .into_iter()
-        .find(|c| text.chars().all(|ch| c.has_char(ch)))
-        .map(|c| (c.path.clone(), c.index))
-}
-
 /// 文本渲染器（Linux：fontconfig + ttf-parser + ab_glyph_rasterizer）。
 pub struct TextRenderer {
-    /// 全局字族（`ui.font.family`）。
     family: String,
-    /// 基准字号（View 叶子未显式指定字号时回退）。
     font_size: f32,
-    /// 全局默认字重；0 = 常规 400。
     default_weight: i32,
-    /// 全局字体方案：默认链 + 按脚本的字体指派，两半都实现（见 [`Self::families_for`]）。
-    plan: FontPlan,
-    /// 拆字字根字体：私用区码位优先取它的字形。
-    chaizi: Option<FaceId>,
-    /// (叶子字族, 字重, 脚本类) → 字体仓库里的链。字体仓库本身进程级共享、永不清；
-    /// 这里只是省掉每次排版都拼一遍族名表去查仓库。
     chains: RefCell<HashMap<ChainKey, ChainId>>,
-    /// 测量缓存（键见 `dwrite::measure_key`）。渲染器级状态（字族 / 方案 / 字重 / 字根）
-    /// 不在键里，任何一项变更都整表清空。
     measures: RefCell<HashMap<u64, TextMetrics>>,
     glyphs: RefCell<GlyphCache>,
-    /// 测试用：指定 emoji 簇只从这几款字体里找（`None` = 链上的彩色字体 → 系统 emoji 字体）。
-    /// 字体仓库是进程级共享的，用例间不能靠改全局状态切换 emoji 字体。
     #[cfg(test)]
     emoji_override: Option<Vec<FaceId>>,
 }
 
-/// [`TextRenderer::chains`] 的键：(叶子字族, 字重, 脚本类)。
-type ChainKey = (Option<String>, u16, Option<ScriptClass>);
+/// [`TextRenderer::chains`] 的键：(叶子字族, 字重)。
+type ChainKey = (Option<String>, u16);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
@@ -183,26 +158,17 @@ impl Layout {
     }
 }
 
-/// 私用区：BMP PUA 与补充私用区 A/B（同 dwrite 的 `pua_runs` 三段）。
-fn is_pua(c: char) -> bool {
-    matches!(c as u32, 0xE000..=0xF8FF | 0xF_0000..=0x10_FFFD)
-}
-
-/// 零宽格式字符（ZWJ、变体选择符等）：不画、不占宽。字体通常没有它们的字形，
-/// 不拦下来就会各自画出一个 `.notdef` 方框。
+/// 零宽格式字符（ZWJ、变体选择符等）：不画、不占宽。
 fn is_invisible_format(c: char) -> bool {
     matches!(c as u32, 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
 }
 
 impl TextRenderer {
-    /// 创建文本渲染器。字体在首次排版时才解析（fontconfig 初始化要几十毫秒，不压在构造上）。
     pub fn new(font_family: &str, font_size: f32) -> Result<Self, String> {
         Ok(Self {
             family: font_family.to_string(),
             font_size,
             default_weight: 0,
-            plan: FontPlan::default(),
-            chaizi: None,
             chains: RefCell::new(HashMap::new()),
             measures: RefCell::new(HashMap::new()),
             glyphs: RefCell::new(GlyphCache::default()),
@@ -211,34 +177,27 @@ impl TextRenderer {
         })
     }
 
-    /// 字族 / 方案 / 字重 / 字根变更后：链与测量都要重算。字形缓存按 (face, gid) 键，
-    /// 与这些设置无关，保留。
     fn invalidate(&mut self) {
         self.chains.get_mut().clear();
         self.measures.get_mut().clear();
     }
 
-    /// 基准字号（View 叶子未显式指定字号时回退）。
     pub fn base_size(&self) -> f32 {
         self.font_size
     }
 
-    /// 更新基准字号（DPI 动态变化时调用）。字号在测量键里，无需清缓存。
     pub fn set_base_size(&mut self, size: f32) {
         self.font_size = size;
     }
 
-    /// 最近一次设进来的全局字族（设置端预览临时换字体后据此换回）。
     pub fn font_family(&self) -> &str {
         &self.family
     }
 
-    /// 最近一次设进来的全局默认字重。
     pub fn default_weight(&self) -> i32 {
         self.default_weight
     }
 
-    /// 切换全局字族（`ui.font.family` 变更时调用）。
     pub fn set_font_family(&mut self, font_family: &str) {
         if self.family != font_family {
             self.family = font_family.to_string();
@@ -246,25 +205,6 @@ impl TextRenderer {
         }
     }
 
-    /// 换字体方案。默认链与脚本指派都生效（与 DirectWrite 侧一致，比 CoreText 侧多实现了
-    /// 脚本指派那一半）。
-    pub fn set_font_plan(&mut self, plan: FontPlan) {
-        if self.plan != plan {
-            self.plan = plan;
-            self.invalidate();
-        }
-    }
-
-    /// 当前字体方案。
-    pub fn font_plan(&self) -> &FontPlan {
-        &self.plan
-    }
-
-    /// 系统字体集里有没有这个家族名（fontconfig `FcFontList`，大小写不敏感）。
-    /// `None` = 查不了（名字为空，或 fontconfig 不可用）。通用族名（`sans-serif` 等）
-    /// 恒为 `Some(true)`：它们是别名，一定能匹配出字体。
-    ///
-    /// 不在渲染热路径：调用点都是换字体 / 换方案 / 换主题这类低频事件。
     pub fn family_exists(&self, family: &str) -> Option<bool> {
         let name = family.trim();
         if name.is_empty() {
@@ -276,8 +216,6 @@ impl TextRenderer {
         fontconfig::family_exists(name)
     }
 
-    /// 按 face 全名（fontconfig `fullname`，如「Noto Sans CJK SC Bold」）找它所属的家族名
-    /// 与字重，给存量配置里的旧 GDI face name 兜底（见 `font_resolve`）。
     pub fn find_face(&self, name: &str) -> Option<(String, i32)> {
         let name = name.trim();
         if name.is_empty() {
@@ -286,7 +224,6 @@ impl TextRenderer {
         fontconfig::find_face(name)
     }
 
-    /// 全局默认字重（`ui.font.weight`，或旧字体名里带的字重；0 = 常规）。
     pub fn set_default_weight(&mut self, weight: i32) {
         if self.default_weight != weight {
             self.default_weight = weight;
@@ -294,26 +231,6 @@ impl TextRenderer {
         }
     }
 
-    /// 加载拆字字根字体作私用区码位的首选字体。`_family` 是 DirectWrite 家族名（Windows
-    /// 侧用），这里直接按文件加载，忽略。`path` 为空 = 撤掉字根字体。
-    ///
-    /// 先撤旧的再加载：加载失败的结局是「没有字根字体」而不是沿用上一个方案的（理由见
-    /// `dwrite.rs` 的同名方法）。
-    pub fn set_chaizi_font(&mut self, path: &str, _family: &str) -> Result<(), String> {
-        self.chaizi = None;
-        self.invalidate();
-        if path.is_empty() {
-            return Ok(());
-        }
-        let p = std::path::Path::new(path);
-        self.chaizi = store::with(|st| st.load_file(p, 0));
-        match self.chaizi {
-            Some(_) => Ok(()),
-            None => Err(format!("load chaizi font {path} failed")),
-        }
-    }
-
-    /// 实际字重：叶子显式 > 全局默认 > 400。钳到 fontconfig / CSS 的合法区间。
     fn effective_weight(&self, ts: &TextStyle) -> u16 {
         let w = if ts.weight > 0 {
             ts.weight
@@ -325,105 +242,62 @@ impl TextRenderer {
         w.clamp(1, 1000) as u16
     }
 
-    /// 某个脚本归属的族名链。默认链：叶子字族 > 方案链首 > 全局字族，其后接方案默认链的
-    /// 回退项——与 dwrite `create_layout` 的三层合成同序。具名类：方案给它指派的那条链
-    /// （「指派决定这一段的 base family → 该段再各自走自己的回退链」，见 `FontPlan`）。
-    fn families_for(&self, leaf: Option<&str>, class: Option<ScriptClass>) -> Vec<String> {
-        if let Some(c) = class {
-            let chain = self.plan.chain_for(Some(c));
-            if !chain.is_empty() {
-                return chain.to_vec();
-            }
+    fn families_for(&self, leaf: Option<&str>) -> Vec<String> {
+        let base = leaf.unwrap_or(&self.family).trim();
+        if base.is_empty() {
+            Vec::new()
+        } else {
+            vec![base.to_string()]
         }
-        let base = leaf
-            .or_else(|| self.plan.base_family())
-            .unwrap_or(&self.family)
-            .trim();
-        let mut v = Vec::with_capacity(1 + self.plan.chain_for(None).len());
-        if !base.is_empty() {
-            v.push(base.to_string());
-        }
-        v.extend(self.plan.chain_for(None).iter().skip(1).cloned());
-        v
     }
 
-    fn chain_id(
-        &self,
-        st: &mut store::Store,
-        leaf: Option<&str>,
-        weight: u16,
-        class: Option<ScriptClass>,
-    ) -> ChainId {
-        let key = (leaf.map(str::to_string), weight, class);
+    fn chain_id(&self, st: &mut store::Store, leaf: Option<&str>, weight: u16) -> ChainId {
+        let key = (leaf.map(str::to_string), weight);
         if let Some(&id) = self.chains.borrow().get(&key) {
             return id;
         }
-        let id = st.chain(&self.families_for(leaf, class), weight);
+        let id = st.chain(&self.families_for(leaf), weight);
         self.chains.borrow_mut().insert(key, id);
         id
     }
 
-    /// 排版：按 `\n` 硬换行（与 DirectWrite 的 NO_WRAP 同口径：不自动折行，硬换行照旧），
-    /// 逐字选字、取前进宽度、同字体相邻字查 `kern`。
     fn layout(&self, text: &str, ts: &TextStyle) -> Layout {
         let ppem = ts.size.max(1.0);
         let weight = self.effective_weight(ts);
         let leaf = ts.family.map(str::trim).filter(|s| !s.is_empty());
-        // 脚本指派：只有声明了指派的方案才切段（零配置短路，同 dwrite）。
-        let classes: Option<Vec<Option<ScriptClass>>> =
-            (!self.plan.declared().is_empty()).then(|| {
-                let wide: Vec<u16> = text.encode_utf16().collect();
-                let mut per = vec![None; wide.len()];
-                for run in font_runs(&wide, self.plan.declared()) {
-                    per[run.start..run.start + run.len].fill(run.class);
-                }
-                per
-            });
         store::with(|st| {
-            let base = self.chain_id(st, leaf, weight, None);
+            let base = self.chain_id(st, leaf, weight);
             let (ascent, descent, gap) = match st.primary(base) {
                 Some(id) => {
                     let f = st.face(id);
                     let k = ppem / f.upem;
                     (f.ascent * k, f.descent * k, f.line_gap * k)
                 }
-                // 系统上一款字体都没有：按常见比例给度量，文字画不出来但布局不塌。
                 None => (ppem * 0.8, ppem * 0.2, 0.0),
             };
             let mut lines = Vec::new();
             let mut u16_idx = 0u32;
             for (li, para) in text.split('\n').enumerate() {
                 if li > 0 {
-                    u16_idx += 1; // 被 split 吃掉的 '\n'
+                    u16_idx += 1;
                 }
                 let mut line: Vec<Shaped> = Vec::with_capacity(para.len());
                 let chars: Vec<char> = para.chars().collect();
                 let mut ci = 0;
-                // 整簇整形失败的簇逐字排到这里为止，期间不再切簇（否则国旗对会错位重配）。
                 let mut plain_until = 0;
                 while ci < chars.len() {
                     let ch = chars[ci];
                     let idx = u16_idx;
-                    // emoji 序列整簇交给彩色字体整形；找不到彩色字体就照下面逐字排。
                     let n = if ci < plain_until {
                         0
                     } else {
                         emoji::cluster_len(&chars, ci)
                     };
                     if n > 0 {
-                        let class = classes
-                            .as_ref()
-                            .and_then(|c| c.get(idx as usize).copied().flatten());
-                        let chain = match class {
-                            Some(_) => self.chain_id(st, leaf, weight, class),
-                            None => base,
-                        };
-                        // 整簇不行（字体缺某个成分）就退到 ZWJ 组合的第一个元素，剩下的
-                        // （ZWJ 与后面的元素）下一轮照常切簇。
                         let m = emoji::first_element_len(&chars[ci..ci + n]);
                         let tries: &[usize] = if m < n { &[n, m] } else { &[n] };
                         if let Some(&len) = tries.iter().find(|&&len| {
-                            self.shape_emoji(st, chain, &chars[ci..ci + len], ppem, idx, &mut line)
+                            self.shape_emoji(st, base, &chars[ci..ci + len], ppem, idx, &mut line)
                         }) {
                             u16_idx += chars[ci..ci + len]
                                 .iter()
@@ -437,7 +311,6 @@ impl TextRenderer {
                     ci += 1;
                     u16_idx += ch.len_utf16() as u32;
                     if ch == '\t' {
-                        // 制表符按 4 个空格宽：UI 文本里它几乎只用于对齐，没有制表位可言。
                         let w = st
                             .glyph_for(base, ' ')
                             .map_or(ppem * 0.25, |(f, g)| advance(st.face(f), g, ppem));
@@ -460,20 +333,7 @@ impl TextRenderer {
                         });
                         continue;
                     }
-                    let chaizi_hit = self.chaizi.filter(|_| is_pua(ch)).and_then(|id| {
-                        let g = st.face(id).face.glyph_index(ch)?;
-                        (g.0 != 0).then_some((id, g.0))
-                    });
-                    let glyph = chaizi_hit.or_else(|| {
-                        let class = classes
-                            .as_ref()
-                            .and_then(|c| c.get(idx as usize).copied().flatten());
-                        let chain = match class {
-                            Some(_) => self.chain_id(st, leaf, weight, class),
-                            None => base,
-                        };
-                        st.glyph_for(chain, ch)
-                    });
+                    let glyph = st.glyph_for(base, ch);
                     let (adv, bold, color) = match glyph {
                         Some((f, g)) => {
                             let fd = st.face(f);

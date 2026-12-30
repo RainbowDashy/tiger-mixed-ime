@@ -71,29 +71,6 @@ final class PayloadCodecTests: XCTestCase {
         XCTAssertEqual(p.text, "")
     }
 
-    // MARK: - CmdCommitTextWithCursor (0x0106)
-
-    func testDecodeCommitTextWithCursor_Roundtrip() throws {
-        let text = "abc"
-        var buf = Data(count: 8)
-        buf.writeUInt32LE(UInt32(text.utf8.count), at: 0)
-        buf.writeUInt32LE(2, at: 4)    // cursorOffset = 2
-        buf.append(contentsOf: text.utf8)
-
-        let p = try BinaryCodec.decodeCommitTextWithCursorPayload(buf)
-        XCTAssertEqual(p.text, "abc")
-        XCTAssertEqual(p.cursorOffset, 2)
-    }
-
-    // MARK: - CmdMoveCursor (0x0107)
-
-    func testDecodeMoveCursor_Count() throws {
-        var buf = Data(count: 4)
-        buf.writeUInt32LE(3, at: 0)
-        let p = try BinaryCodec.decodeMoveCursorPayload(buf)
-        XCTAssertEqual(p.count, 3)
-    }
-
     // MARK: - CmdStatePush (0x0206 push)
 
     func testDecodeStatePush_AllFlags() throws {

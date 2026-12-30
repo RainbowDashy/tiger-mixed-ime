@@ -23,13 +23,10 @@ use wind_theme::schema::Dim;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 #[cfg(windows)]
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 #[cfg(windows)]
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 #[cfg(windows)]
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
@@ -212,11 +209,6 @@ pub struct OutsidePress {
     pub y: i32,
     pub right: bool,
 }
-
-/// 菜单请求的回应时限。UI → 协调器 → UI 来回正常是毫秒级，协调器可能短暂卡在状态锁上，
-/// 1.5 秒足够宽；再久多半是请求被丢了（候选已清空时不弹菜单），等待方不该一直挂着。
-/// 候选窗的右键压制（`candidate_window::TipHold`）与气泡的「请求在途」共用。
-pub(crate) const MENU_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 thread_local! {
     /// 弹出菜单此刻是否可见（UI 线程内共享）。
@@ -471,12 +463,7 @@ pub struct PopupMenu {
     /// 高亮项文字色（menu_hover_text）：选中/悬停项文字与基态不同。
     hl_fg: [u8; 4],
     /// 生效字号（逻辑 px）= FONT_PX + menu.item.font_size 偏移。
-    /// 存字段而非每次现算：ensure_scale 与 build_view 都要用，且需与 renderer 基准保持一致。
     font_px: f32,
-    /// 菜单容器位图背景 + z 层（jidian menu.root 吃九宫格 panel + 角标水印）。
-    bg_image: Option<crate::view::ViewImage>,
-    bg_gradient: Option<crate::view::ViewGradient>,
-    layers: Vec<crate::view::ViewLayer>,
     /// 边框宽 / 圆角（设备像素，从 menu.root 节点 border 读取，px/dp 经 Dim 区分）。
     border_w: f32,
     radius: f32,
@@ -532,9 +519,6 @@ impl PopupMenu {
             hl_bg: HL_BG,
             hl_fg: HL_FG,
             font_px: FONT_PX,
-            bg_image: None,
-            bg_gradient: None,
-            layers: Vec::new(),
             border_w: scale, // 默认 1dp（≈1 设备像素，细边清晰）
             radius: 6.0 * scale,
             shadow: None,
@@ -638,11 +622,6 @@ impl PopupMenu {
         self.renderer.set_base_size(self.font_px * self.scale);
         let s = self.scale;
         if let Some(node) = &theme.views.menu_root {
-            self.bg_image = crate::theme_assets::rv_image(theme, node.bg_image.as_ref(), s);
-            self.bg_gradient = crate::theme_assets::rv_gradient(node.bg_gradient.as_ref());
-            self.layers = crate::theme_assets::rv_layers(theme, &node.layers, s);
-            // 背景色/边框色/宽/圆角从 menu.root 节点读取（权威，px/dp 经 Dim 区分）；
-            // bg_color / border_color 默认已带 menu_bg / menu_border token 兜底（resolve build 传入）。
             if let Some(c) = node.bg_color {
                 self.bg = c;
             }
@@ -669,9 +648,6 @@ impl PopupMenu {
                 s,
             );
         } else {
-            self.bg_image = None;
-            self.bg_gradient = None;
-            self.layers = Vec::new();
             self.border = theme.color("menu_border", BORDER);
             self.border_w = s;
             self.radius = 6.0 * s;
@@ -1033,16 +1009,6 @@ impl PopupMenu {
             .border(self.border, self.border_w)
             .radius(self.radius)
             .pad(root_pad);
-        // 主题渐变 + 位图背景 + 层（jidian menu.root 吃九宫格 panel + 角标水印）。
-        if let Some(g) = &self.bg_gradient {
-            root = root.bg_gradient(g.clone());
-        }
-        if let Some(img) = &self.bg_image {
-            root = root.bg_image(img.clone());
-        }
-        if !self.layers.is_empty() {
-            root = root.layers(self.layers.clone());
-        }
 
         for (i, it) in items.iter().enumerate() {
             if is_separator(it) {
@@ -1130,20 +1096,6 @@ impl PopupMenu {
 
     pub fn is_visible(&self) -> bool {
         self.visible
-    }
-
-    /// 返回根菜单窗口句柄（截图用；菜单不可见时返回 None）。
-    #[cfg(windows)]
-    pub fn hwnd(&self) -> Option<windows::Win32::Foundation::HWND> {
-        self.windows.first().map(|w| w.hwnd())
-    }
-
-    /// 将根菜单当前渲染帧保存为 PNG 文件（截图用）。
-    pub fn capture_to_file(&self, path: &std::path::Path) -> Result<(), String> {
-        self.windows
-            .first()
-            .ok_or_else(|| "no menu window".to_string())?
-            .capture_to_file(path)
     }
 }
 
@@ -1453,303 +1405,6 @@ pub fn try_set_clipboard_text(_text: &str) -> anyhow::Result<()> {
     anyhow::bail!("写剪贴板：当前平台暂未支持")
 }
 
-/// 剪贴板文本缓存 `(序列号, 文本)`，失效判据见 [`get_clipboard_text`]。
-///
-/// 缓存持有剪贴板全文副本，刻意不设大小上限：超限不缓存会让超大剪贴板下每次按键都重跑整段转换，
-/// 比多占一份内存糟。若内存成问题，应给显示路径缓存截断版、执行路径仍真读，而非超限不缓存。
-#[cfg(windows)]
-static CLIP_CACHE: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
-
-/// 取缓存。`seq == 0` 表示序列号不可用（调用方无窗口站剪贴板访问权限，罕见）——
-/// 此时判据失效，一律未命中，绝不能拿旧值冒充当前内容。
-#[cfg(windows)]
-fn clip_cache_get(seq: u32) -> Option<String> {
-    if seq == 0 {
-        return None;
-    }
-    let g = CLIP_CACHE.lock().ok()?;
-    let (s, t) = g.as_ref()?;
-    (*s == seq).then(|| t.clone())
-}
-
-/// 写缓存。`seq == 0` 时不写——没有有效判据的缓存日后无法判断是否过期。
-#[cfg(windows)]
-fn clip_cache_put(seq: u32, text: &str) {
-    if seq == 0 {
-        return;
-    }
-    if let Ok(mut g) = CLIP_CACHE.lock() {
-        *g = Some((seq, text.to_string()));
-    }
-}
-
-#[cfg(windows)]
-fn clip_cache_stale() -> String {
-    CLIP_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(_, t)| t.clone()))
-        .unwrap_or_default()
-}
-
-/// 读剪贴板文本（CF_UNICODETEXT），带序列号缓存。失败/无文本返回空串。
-///
-/// `GetClipboardSequenceNumber` 只读窗口站计数器，不需要 `OpenClipboard`、不被别的进程挡住；
-/// 内容没变时直接复用上次结果。缓存未命中时仍会重试等待，按键线程上的显示路径应改用
-/// [`get_clipboard_text_cached`]。
-#[cfg(windows)]
-pub fn get_clipboard_text() -> String {
-    read_clipboard(true)
-}
-
-/// 同 [`get_clipboard_text`]，但绝不阻塞：缓存未命中且剪贴板被占用时直接返回上次缓存的文本
-/// （从未读到过则空串），不做 sleep 重试。
-///
-/// 专供只用于显示的场景（候选标签），陈旧一拍无害。执行动作的路径不可用本函数——陈旧内容
-/// 会粘错东西，须用 [`get_clipboard_text`]（打不开时返回空串而非旧值）。
-#[cfg(windows)]
-pub fn get_clipboard_text_cached() -> String {
-    read_clipboard(false)
-}
-
-/// 剪贴板读取实现。`allow_retry` 区分两种失败语义，见两个公开包装的文档。
-#[cfg(windows)]
-fn read_clipboard(allow_retry: bool) -> String {
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if let Some(hit) = clip_cache_get(seq) {
-        return hit;
-    }
-
-    let opened = if allow_retry {
-        open_clipboard_retry().is_ok()
-    } else {
-        unsafe { OpenClipboard(HWND::default()) }.is_ok()
-    };
-    if !opened {
-        // 执行路径宁可给空串也不能给陈旧内容（会粘错）；显示路径退回旧标签即可。
-        return if allow_retry {
-            String::new()
-        } else {
-            clip_cache_stale()
-        };
-    }
-
-    let out = unsafe {
-        let mut out = String::new();
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let hglobal = HGLOBAL(h.0);
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if !ptr.is_null() {
-                // 读到 NUL 结尾；以 GlobalSize 为上界，防生产者未写 NUL 时越界读。
-                let max_len = GlobalSize(hglobal) / std::mem::size_of::<u16>();
-                let mut len = 0usize;
-                while len < max_len && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                out = String::from_utf16_lossy(slice);
-                let _ = GlobalUnlock(hglobal);
-            }
-        }
-        let _ = CloseClipboard();
-        out
-    };
-
-    // 以读之前的 seq 作键：期间剪贴板变了顶多下次多读一次；用读之后的 seq 会把旧内容盖上新序号。
-    clip_cache_put(seq, &out);
-    out
-}
-
-/// 读剪贴板文本（macOS：经 `pbpaste` 子进程）。失败/无文本返回空串。
-#[cfg(target_os = "macos")]
-pub fn get_clipboard_text() -> String {
-    match pasteboard_command("/usr/bin/pbpaste").output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Err(_) => String::new(),
-    }
-}
-
-// ── macOS 剪贴板缓存读取（Carbon Pasteboard Manager，免子进程） ──────────────
-//
-// `get_clipboard_text` 走 `pbpaste`（一次 fork+exec）；[`get_clipboard_text_cached`] 在每次按键的
-// 候选构建期调用，不能 spawn 进程，故另走 Pasteboard Manager C API 直读并按变更计数缓存。
-
-/// macOS 剪贴板缓存：长生命周期的 `PasteboardRef` + 上次读到的文本。
-///
-/// `PasteboardRef` 必须常驻：`kPasteboardModified` 的语义是「自该 ref 上次同步以来是否被改过」，
-/// 新建的 ref 首次同步恒返回 0，每次新建判据就失效。
-///
-/// 裸指针跨线程：Pasteboard Manager 的调用全部收在本模块的 Mutex 之内，无并发访问。
-#[cfg(target_os = "macos")]
-struct ClipCacheMac {
-    pb: pasteboard::PasteboardRef,
-    text: String,
-    /// 是否已真正读过一次。新建 ref 的首次同步不报 modified，故须靠它强制首读。
-    primed: bool,
-}
-#[cfg(target_os = "macos")]
-unsafe impl Send for ClipCacheMac {}
-
-#[cfg(target_os = "macos")]
-static CLIP_CACHE_MAC: std::sync::Mutex<Option<ClipCacheMac>> = std::sync::Mutex::new(None);
-
-#[cfg(target_os = "macos")]
-mod pasteboard {
-    use core_foundation_sys::base::CFTypeRef;
-    use core_foundation_sys::data::CFDataRef;
-    use core_foundation_sys::string::CFStringRef;
-    use std::ffi::c_void;
-
-    pub type OSStatus = i32;
-    pub type PasteboardRef = *mut c_void;
-    pub type PasteboardItemID = *mut c_void;
-
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        pub fn PasteboardCreate(name: CFStringRef, out: *mut PasteboardRef) -> OSStatus;
-        /// 与系统剪贴板同步，返回本次同步的标志位；顺带更新变更计数。
-        pub fn PasteboardSynchronize(pb: PasteboardRef) -> u32;
-        pub fn PasteboardGetItemCount(pb: PasteboardRef, out: *mut u64) -> OSStatus;
-        pub fn PasteboardGetItemIdentifier(
-            pb: PasteboardRef,
-            index: u64,
-            out: *mut PasteboardItemID,
-        ) -> OSStatus;
-        pub fn PasteboardCopyItemFlavorData(
-            pb: PasteboardRef,
-            item: PasteboardItemID,
-            flavor: CFStringRef,
-            out: *mut CFDataRef,
-        ) -> OSStatus;
-        pub fn CFRelease(cf: CFTypeRef);
-    }
-}
-
-/// 造一个 CFString（+1，调用方负责释放）。
-#[cfg(target_os = "macos")]
-unsafe fn cfstr(s: &str) -> core_foundation_sys::string::CFStringRef {
-    use core_foundation_sys::base::kCFAllocatorDefault;
-    use core_foundation_sys::string::{CFStringCreateWithBytes, kCFStringEncodingUTF8};
-    unsafe {
-        CFStringCreateWithBytes(
-            kCFAllocatorDefault,
-            s.as_ptr(),
-            s.len() as isize,
-            kCFStringEncodingUTF8,
-            false as u8,
-        )
-    }
-}
-
-/// 同 [`get_clipboard_text`]，但不 spawn 子进程：经 Pasteboard Manager 直读并按变更计数缓存。
-/// 专供只用于显示的场景（候选标签）；执行动作的路径请用 [`get_clipboard_text`]。
-#[cfg(target_os = "macos")]
-pub fn get_clipboard_text_cached() -> String {
-    use pasteboard::*;
-    /// `kPasteboardModified`：自本 ref 上次同步以来剪贴板被改过。
-    const K_PASTEBOARD_MODIFIED: u32 = 1;
-    /// `kPasteboardClipboard` 在头文件里是 `CFSTR(...)` 宏、不是导出符号，故自造。
-    const CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
-    const UTF8_FLAVOR: &str = "public.utf8-plain-text";
-
-    let mut guard = CLIP_CACHE_MAC.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        if guard.is_none() {
-            let name = cfstr(CLIPBOARD_NAME);
-            if name.is_null() {
-                return String::new();
-            }
-            let mut pb: PasteboardRef = std::ptr::null_mut();
-            let st = PasteboardCreate(name, &mut pb);
-            CFRelease(name as _);
-            if st != 0 || pb.is_null() {
-                return String::new();
-            }
-            *guard = Some(ClipCacheMac {
-                pb,
-                text: String::new(),
-                primed: false,
-            });
-        }
-        let cache = guard.as_mut().expect("刚建过");
-
-        let flags = PasteboardSynchronize(cache.pb);
-        if cache.primed && flags & K_PASTEBOARD_MODIFIED == 0 {
-            return cache.text.clone(); // 未变更：纯内存命中，不碰系统
-        }
-
-        let mut text = String::new();
-        // 这一轮是否读到了确定的答案，须与「读到了空」区分：剪贴板是图片时空串是正确答案；
-        // API 失败时的空串若连同 primed=true 提交，下次同步报「未变更」，标签就恒为空直到重新复制。
-        let mut read_ok = false;
-        let flavor = cfstr(UTF8_FLAVOR);
-        let mut n: u64 = 0;
-        if !flavor.is_null() && PasteboardGetItemCount(cache.pb, &mut n) == 0 {
-            read_ok = true;
-            // 项索引从 1 起（Pasteboard Manager 的约定，不是 0）。
-            for i in 1..=n {
-                let mut id: PasteboardItemID = std::ptr::null_mut();
-                if PasteboardGetItemIdentifier(cache.pb, i, &mut id) != 0 {
-                    continue;
-                }
-                let mut data: core_foundation_sys::data::CFDataRef = std::ptr::null();
-                if PasteboardCopyItemFlavorData(cache.pb, id, flavor, &mut data) == 0
-                    && !data.is_null()
-                {
-                    use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetLength};
-                    let len = CFDataGetLength(data) as usize;
-                    let ptr = CFDataGetBytePtr(data);
-                    if !ptr.is_null() && len > 0 {
-                        text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len))
-                            .into_owned();
-                    }
-                    CFRelease(data as _);
-                    break; // 只取第一项文本，与 pbpaste 行为一致
-                }
-            }
-        }
-        if !flavor.is_null() {
-            CFRelease(flavor as _);
-        }
-        if !read_ok {
-            // 没读成：不动缓存也不置 primed，下次照常重试；返回上次已知值。
-            tracing::debug!("剪贴板读取失败，沿用上次缓存值");
-            return cache.text.clone();
-        }
-        cache.text = text.clone();
-        cache.primed = true;
-        text
-    }
-}
-
-/// 读剪贴板文本（Linux 外部宿主形态）。
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub fn get_clipboard_text() -> String {
-    crate::linux_host::get_text()
-}
-
-/// Linux 外部宿主形态：返回空串（同 Windows / macOS 以外的「拿不到就空」）。
-///
-/// 调用点在每次按键的候选构建期，读一次就要起 `wl-paste` / `xclip` 子进程，持有方挂住时按键线程跟着挂；
-/// Linux 又没有廉价的变更计数可做缓存。代价是这类候选的显示标签里剪贴板那段为空；
-/// 执行动作走 [`get_clipboard_text`]，不受影响。
-#[cfg(all(target_os = "linux", ext_presenter))]
-pub fn get_clipboard_text_cached() -> String {
-    String::new()
-}
-
-/// 读剪贴板文本（其它非 Windows mock：返回空串）。
-#[cfg(not(any(windows, ext_presenter)))]
-pub fn get_clipboard_text() -> String {
-    String::new()
-}
-
-/// 其它非 Windows mock：无剪贴板可读。
-#[cfg(not(any(windows, ext_presenter)))]
-pub fn get_clipboard_text_cached() -> String {
-    String::new()
-}
-
 fn dpi_scale() -> f32 {
     #[cfg(windows)]
     {
@@ -1964,47 +1619,6 @@ mod render_plan_tests;
 #[path = "popup_menu_hover_tests.rs"]
 mod hover_tests;
 
-#[cfg(all(test, windows))]
-mod clipboard_tests {
-    use super::*;
-
-    /// 缓存必须随剪贴板内容变更而失效，否则 `clip()` 会一直吐旧内容、粘错东西。
-    ///
-    /// 标 `#[ignore]`：它真写系统剪贴板，会覆盖跑测试者当下的内容。
-    /// 改动 `read_clipboard` / 缓存判据后，请在 Windows 本机手动跑一次：
-    /// `cargo test -p wind-ui --lib clipboard_cache -- --ignored --nocapture`
-    #[test]
-    #[ignore = "真写系统剪贴板，会覆盖使用者当前内容；须在 Windows 本机手动跑"]
-    fn clipboard_cache_invalidates_on_change() {
-        const A: &str = "WindInput-clip-cache-A";
-        const B: &str = "WindInput-clip-cache-B";
-        let original = get_clipboard_text();
-
-        set_clipboard_text(A);
-        assert_eq!(get_clipboard_text(), A, "写入后首读");
-        assert_eq!(get_clipboard_text(), A, "二读（应命中缓存）");
-        assert_eq!(
-            get_clipboard_text_cached(),
-            A,
-            "非阻塞版与阻塞版共用同一缓存"
-        );
-
-        // 内容变更 → GetClipboardSequenceNumber 递增 → 缓存必须失效。
-        set_clipboard_text(B);
-        assert_eq!(
-            get_clipboard_text(),
-            B,
-            "缓存未随剪贴板变更失效（会粘错内容）"
-        );
-        assert_eq!(get_clipboard_text_cached(), B, "非阻塞版同样须失效");
-
-        // 尽力恢复（set_clipboard_text 对空串是 no-op，故原本为空时无法还原）。
-        if !original.is_empty() {
-            set_clipboard_text(&original);
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "popup_menu_tests.rs"]
 mod tests;
@@ -2013,11 +1627,9 @@ mod tests;
 mod clipboard_tests_macos {
     use super::*;
 
-    /// pbcopy/pbpaste 必须带 UTF-8 locale（见 `pasteboard_command`）。终端里跑测试有 `LANG`，
-    /// 往返测试抓不到，故直接看命令。
     #[test]
     fn pasteboard_command_forces_utf8_locale() {
-        let cmd = pasteboard_command("/usr/bin/pbpaste");
+        let cmd = pasteboard_command("/usr/bin/pbcopy");
         let envs: Vec<_> = cmd.get_envs().collect();
         for key in ["LANG", "LC_ALL"] {
             assert!(
@@ -2027,78 +1639,5 @@ mod clipboard_tests_macos {
                 "{key} 未设成 UTF-8：{envs:?}"
             );
         }
-    }
-
-    /// macOS 版的同一条不变量：缓存必须随剪贴板变更失效。
-    ///
-    /// 标 `#[ignore]`：真写系统剪贴板。改动 `get_clipboard_text_cached` 的 macOS 实现后手动跑：
-    /// `env -u LANG -u LC_ALL -u LC_CTYPE cargo test -p wind-ui --lib clipboard_cache -- --ignored --nocapture`
-    #[test]
-    #[ignore = "真写系统剪贴板，会覆盖使用者当前内容；须在 macOS 本机手动跑"]
-    fn clipboard_cache_invalidates_on_change_macos() {
-        const A: &str = "WindInput-clip-cache-A";
-        const B: &str = "WindInput-clip-cache-B";
-        let original = get_clipboard_text();
-
-        set_clipboard_text(A);
-        assert_eq!(get_clipboard_text_cached(), A, "写入后首读");
-        assert_eq!(get_clipboard_text_cached(), A, "二读（应命中缓存）");
-
-        // 内容变更 → PasteboardSynchronize 置 kPasteboardModified → 缓存必须失效。
-        // 判据失灵的后果是候选标签一直显示上一次的剪贴板内容。
-        set_clipboard_text(B);
-        assert_eq!(
-            get_clipboard_text_cached(),
-            B,
-            "缓存未随剪贴板变更失效（候选标签会显示旧内容）"
-        );
-
-        // 中文往返：在没有 LANG 的环境里跑才有意义（模拟 LaunchAgent 下的服务）：
-        // `env -u LANG -u LC_ALL -u LC_CTYPE cargo test ... -- --ignored`
-        const ZH: &str = "清风输入法剪贴板中文";
-        set_clipboard_text(ZH);
-        assert_eq!(
-            get_clipboard_text(),
-            ZH,
-            "中文往返走样（pbcopy/pbpaste 编码）"
-        );
-
-        if !original.is_empty() {
-            set_clipboard_text(&original);
-        }
-    }
-}
-
-#[cfg(test)]
-mod gradient_tests {
-    use super::*;
-    use crate::theme_assets::gradient_fixture as fx;
-
-    /// menu.root 的 `background.gradient` 叠在底色上（口径同候选窗节点）。
-    /// 取样点在 root 上内边距里（避开 1px 边框）。
-    #[test]
-    fn menu_root_paints_bg_gradient() {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut m = PopupMenu::new(tx).expect("mock 菜单");
-        let mut theme = wind_theme::Resolved::default();
-        theme.views.menu_root = Some(fx::node());
-        m.set_theme(&theme);
-        let items = vec![MenuItemSpec::leaf("x", MenuKind::Copy, true, false)];
-        let (root, w, h, _) = m.build_view(&items, NONE_SEL);
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        root.paint(&mut buf, w, h, &m.renderer);
-        assert_eq!(fx::rgb(&buf, w, w / 2, 2), fx::RED, "menu.root 渐变没画");
-
-        // 换到同节点、但没配渐变的主题：渐变必须清掉，露出底色。
-        let mut plain = wind_theme::Resolved::default();
-        plain.views.menu_root = Some(wind_theme::RvNode {
-            bg_gradient: None,
-            ..fx::node()
-        });
-        m.set_theme(&plain);
-        let (root, w, h, _) = m.build_view(&items, NONE_SEL);
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        root.paint(&mut buf, w, h, &m.renderer);
-        assert_eq!(fx::rgb(&buf, w, w / 2, 2), fx::BLUE, "旧主题的渐变残留");
     }
 }

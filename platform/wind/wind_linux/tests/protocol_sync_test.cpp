@@ -8,7 +8,6 @@
 
 #include "ExtProtocol.h"
 #include "Protocol.h"
-#include "SettingsLauncher.h"
 #include "TestHarness.h"
 
 #include <algorithm>

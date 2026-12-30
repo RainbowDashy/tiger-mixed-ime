@@ -76,48 +76,6 @@ fn overlay_frame_layout_is_72_bytes_le() {
 }
 
 #[test]
-fn candidate_skin_layout_matches_documented_offsets() {
-    use crate::protocol::skin::*;
-    let f = encode_candidate_skin(&CandidateSkinWire {
-        flags: SKIN_FLAG_ACTIVE | SKIN_FLAG_MASK,
-        frame: [10, 20, 300, 120],
-        decor: vec![
-            SkinDecorWire {
-                index: 2,
-                hit: SKIN_HIT_PASS,
-                flags: SKIN_DECOR_UNDER | SKIN_DECOR_SPLIT,
-                rect: [-5, -6, 40, 50],
-            },
-            SkinDecorWire {
-                index: 0,
-                hit: SKIN_HIT_BLOCK,
-                flags: 0,
-                rect: [1, 2, 3, 4],
-            },
-        ],
-        mask: vec![[10, 20, 300, 1], [0, 0, 7, 8]],
-    });
-    assert_eq!(cmd_of(&f), CMD_CANDIDATE_SKIN);
-    let p = &f[IpcHeader::SIZE..];
-    assert_eq!(p.len(), 4 + 16 + 4 + 2 * 28 + 4 + 2 * 16);
-    let u = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
-    let i = |o: usize| i32::from_le_bytes(p[o..o + 4].try_into().unwrap());
-    assert_eq!(u(0), 3);
-    assert_eq!((i(4), i(8), i(12), i(16)), (10, 20, 300, 120));
-    assert_eq!(u(20), 2);
-    assert_eq!((u(24), u(28), u(32)), (2, 2, 3));
-    assert_eq!((i(36), i(40), i(44), i(48)), (-5, -6, 40, 50));
-    assert_eq!((u(52), u(56), u(60)), (0, 1, 0));
-    assert_eq!((i(64), i(68), i(72), i(76)), (1, 2, 3, 4));
-    assert_eq!(u(80), 2);
-    assert_eq!((i(84), i(88), i(92), i(96)), (10, 20, 300, 1));
-    assert_eq!((i(100), i(104), i(108), i(112)), (0, 0, 7, 8));
-    // 没启用皮肤：28 字节全零。
-    let none = encode_candidate_skin(&CandidateSkinWire::default());
-    assert_eq!(&none[IpcHeader::SIZE..], &[0u8; 28][..]);
-}
-
-#[test]
 fn overlay_frame_drag_tail_only_for_panel_kinds() {
     let base = OverlayFrameMeta {
         kind: 3,
@@ -154,14 +112,6 @@ fn overlay_frame_drag_tail_only_for_panel_kinds() {
         ..base
     });
     assert_eq!(f.len(), 8 + 72 + 4);
-}
-
-#[test]
-fn panel_pointer_roundtrip() {
-    let p = encode_panel_pointer(11, 3, 1, -5, 40);
-    assert_eq!(p.len(), 20);
-    assert_eq!(decode_panel_pointer(&p), Some((11, 3, 1, -5, 40)));
-    assert_eq!(decode_panel_pointer(&p[..19]), None);
 }
 
 #[test]

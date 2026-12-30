@@ -63,26 +63,6 @@ public class InputController: IMKInputController {
 
     public override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-        // 鼠标挪光标识别（补空格 / 英文后标点的「上一笔」作废）：只比鼠标按下次数，见
-        // `InputSequenceTracker.mouseDownCount`。不需要辅助功能权限。
-        router.seqTracker.mouseDownCount = InputController.mouseDownCount
-
-        // 智能配对的宿主光标移动: kit 层 router 把意图上抛, 这里用 CGEvent 合成方向键。
-        // 主线程 async 执行, 确保排在本轮 insertText (宿主已处理) 之后再发方向键。
-        // 需辅助功能授权 (同命令直通车按键合成); 未授权则静默不动 (降级为不回退光标)。
-        router.moveHostCursor = { move in
-            DispatchQueue.main.async {
-                let (key, count): (String, Int)
-                switch move {
-                case .left(let n): (key, count) = ("left", n)
-                case .right(let n): (key, count) = ("right", n)
-                }
-                let combo = KeyComboPayload(key: key, modifiers: [])
-                for _ in 0..<max(0, min(count, 64)) {
-                    KeySynthesizer.tap(combo)
-                }
-            }
-        }
 
         let path = BridgeEndpoints.requestSocket
         do {
@@ -109,7 +89,6 @@ public class InputController: IMKInputController {
         // 数字后智能标点的记账只对「这一个文本框里我们自己打出去的东西」有效，换了焦点
         // 就全部作废 —— 不清的话，在 A 框敲完 "3" 切到 B 框打标点会错出半角。
         router.digitTracker.reset()
-        router.seqTracker.reset()
         // 激活即确保连上 (装完首次激活 / 重启后并发竞态时 init 那次可能没连上)。
         ensureConnected()
         // 旧控制器还没失活 (跨宿主切换系统先激活新 client): 它欠的 FocusLost 在这里先补上,
@@ -407,8 +386,7 @@ public class InputController: IMKInputController {
         keySeq &+= 1
         let frame = BinaryCodec.encodeKeyEventFrame(KeyEventPayload(
             keyCode: vk, scanCode: 0, modifiers: 0, eventType: .up, eventSeq: keySeq,
-            prevChar: router.digitTracker.prevChar,
-            seqChar: router.seqTracker.seqChar))
+            prevChar: router.digitTracker.prevChar))
         do {
             try bridge.send(frame)
             let resp = try bridge.readFrame()
@@ -562,8 +540,7 @@ public class InputController: IMKInputController {
         // prevChar 取自本端记账 (macOS 无现读文档通路), 供服务端判「数字后智能标点」。
         // 必须在处理本键之前取: 本键的响应回来后 tracker 就被更新成新的光标前字符了。
         guard let frame = KeyHandler.encodeKeyEvent(event, seq: keySeq,
-                                                    prevChar: router.digitTracker.prevChar,
-                                                    seqChar: router.seqTracker.seqChar) else {
+                                                    prevChar: router.digitTracker.prevChar) else {
             // VK 未映射 → 这一键 IMKit 自行透传给宿主, 同样要记账。
             return passThroughToHost(event)
         }
@@ -612,7 +589,6 @@ public class InputController: IMKInputController {
             characters: KeyHandler.layoutCharacters(for: event),
             charactersIgnoringModifiers: nil)
         router.digitTracker.noteKeyPassthrough(vk: vk, modifiers: mods)
-        router.seqTracker.noteKeyPassthrough(vk: vk, modifiers: mods)
         return false
     }
 
@@ -707,13 +683,6 @@ public class InputController: IMKInputController {
         return router.apply(frame, to: adapter, hostShortcut: hostShortcut)
     }
 
-    /// 见 `PushResponder.invalidateDigitTracking`。合成按键改了文档、我们不知道改成什么,
-    /// 作废记账回落默认行为 (标点按中文出), 好过拿着陈旧的数字错出半角。
-    public func invalidateDigitTracking() {
-        router.digitTracker.reset()
-        router.seqTracker.reset()
-    }
-
     /// 应用 push 通道帧 (鼠标选词的 commit/composition 异步到达, 非 KeyEvent 同步响应)。
     /// 路由到当前焦点 client。在主线程调用 (CandidatePanelHost 已 dispatch)。
     public func applyPushResponse(_ frame: Frame) {
@@ -780,15 +749,6 @@ public class InputController: IMKInputController {
             }
             return NSAttributedString(string: text,
                                       attributes: MarkedTextAttributes.ensureClauseSegment(base))
-        }
-
-        func selectedRange() -> NSRange {
-            imkClient.selectedRange()
-        }
-
-        func substring(for range: NSRange) -> String? {
-            guard range.location != NSNotFound, range.length > 0 else { return nil }
-            return imkClient.attributedSubstring(from: range)?.string
         }
     }
 

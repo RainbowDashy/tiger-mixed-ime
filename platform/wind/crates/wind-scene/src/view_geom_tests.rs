@@ -159,42 +159,6 @@ fn fill_circle_writes_center_not_corner() {
 }
 
 #[test]
-fn gradient_linear_writes_pixels() {
-    let mut buf = vec![0u8; 16 * 16 * 4];
-    let g = ViewGradient {
-        radial: false,
-        angle: 0.0,
-        stops: vec![([255, 0, 0, 255], 0.0), ([0, 0, 255, 255], 1.0)],
-    };
-    let r = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: 16.0,
-        h: 16.0,
-    };
-    paint_bg_gradient(&mut buf, 16, 16, r, 0.0, &g);
-    assert!(px_alpha(&buf, 16, 8, 8) > 0, "渐变中心 alpha 应被写入");
-}
-
-#[test]
-fn gradient_single_stop_falls_back_to_solid() {
-    let mut buf = vec![0u8; 8 * 8 * 4];
-    let g = ViewGradient {
-        radial: false,
-        angle: 0.0,
-        stops: vec![([0, 255, 0, 255], 0.5)],
-    };
-    let r = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: 8.0,
-        h: 8.0,
-    };
-    paint_bg_gradient(&mut buf, 8, 8, r, 0.0, &g);
-    assert!(px_alpha(&buf, 8, 4, 4) > 0, "单停靠点退化为纯色填充");
-}
-
-#[test]
 fn fill_ring_hollow_center() {
     let mut buf = vec![0u8; 20 * 20 * 4];
     fill_ring(

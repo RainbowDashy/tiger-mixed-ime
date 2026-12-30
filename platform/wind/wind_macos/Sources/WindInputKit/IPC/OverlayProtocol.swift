@@ -1,26 +1,20 @@
 import Foundation
 import CoreGraphics
 
-// OverlayProtocol — 光栅浮层（状态气泡 / Toast / 悬停提示 / 自绘菜单）的 wire 与纯逻辑。
+// OverlayProtocol — 光栅浮层（Toast / 自绘菜单）的 wire 与纯逻辑。
 //
-// 服务进程把这四类窗口按主题光栅化进各自的 SHM 段，`CMD_OVERLAY_FRAME` 只带「某层有新帧 /
-// 该隐藏」与落位规则；`.app` 只负责贴图、按屏幕几何落位、计时、转发鼠标。与 Linux Fcitx5
-// addon 同构：本文件逐项对位 `wind_linux` 的 `placeOverlay` / `OverlayInput`，布局见 Rust
-// `wind_ipc::codec::encode_overlay_frame`。
+// 服务进程把浮层按主题光栅化进各自的 SHM 段，`CMD_OVERLAY_FRAME` 只带「某层有新帧 /
+// 该隐藏」与落位规则；`.app` 只负责贴图、按屏幕几何落位、计时、转发鼠标。
+// 布局见 Rust `wind_ipc::codec::encode_overlay_frame`。
 //
 // 坐标单位：与候选窗一致，x/y/alt/margin 是 wire 点（原点在主屏左上、y 向下）；
 // 位图尺寸与内容盒偏移 / 尺寸是位图像素，换算成点要除以帧里带的 `scale`。
-// 本文件只做纯几何（不碰 NSScreen），故可在 `swift test` 里测；取屏幕的部分在 App 层。
 
 public enum OverlayKind {
-    public static let tooltip: UInt32 = 1
-    public static let status: UInt32 = 2
     public static let toast: UInt32 = 3
     /// 自绘菜单第 0 级；第 k 级子菜单是 `menu + k`。
     public static let menu: UInt32 = 4
     public static let menuLevels: UInt32 = 6
-    /// 皮肤里拆出的穿透装饰层：不归 `OverlayHost`，挂在候选窗的子 panel 上 (§17.3)。
-    public static let decor: UInt32 = 12
 
     public static func isMenu(_ kind: UInt32) -> Bool {
         kind >= menu && kind < menu + menuLevels
@@ -30,7 +24,6 @@ public enum OverlayKind {
 public enum OverlayPlace {
     public static let absolute: UInt32 = 0
     public static let flip: UInt32 = 1
-    public static let followCandidate: UInt32 = 2
     public static let anchor: UInt32 = 3
     /// 服务端已按宿主报来的工作区算定，宿主原样摆放、不再夹回。
     public static let exact: UInt32 = 4
@@ -137,11 +130,8 @@ public enum OverlayPlacer {
                        contentW: cw, contentH: ch)
     }
 
-    /// 浮层窗口（含软阴影扩边）的 wire 矩形。`wa` 是落点所在屏的工作区（wire 坐标），
-    /// `shift` 仅 `followCandidate` 用：候选窗实际落点 − 建议落点。
-    /// 逐项对位 `wind_linux` 的 `placeOverlay`。
-    public static func place(_ f: OverlayFrame, workArea wa: WireRect,
-                             shift: (dx: CGFloat, dy: CGFloat) = (0, 0)) -> WireRect {
+    /// 浮层窗口（含软阴影扩边）的 wire 矩形。`wa` 是落点所在屏的工作区（wire 坐标）。
+    public static func place(_ f: OverlayFrame, workArea wa: WireRect) -> WireRect {
         let m = metrics(of: f)
         if f.place == OverlayPlace.exact {
             return WireRect(x: CGFloat(f.x) - m.contentX, y: CGFloat(f.y) - m.contentY,
@@ -151,15 +141,10 @@ public enum OverlayPlacer {
         let (left, top, right, bottom) = (wa.x, wa.y, wa.right, wa.bottom)
         var x = CGFloat(f.x), y = CGFloat(f.y)
         switch f.place {
-        case OverlayPlace.followCandidate, OverlayPlace.flip:
-            let follow = f.place == OverlayPlace.followCandidate
-            let dx = follow ? shift.dx : 0
-            let dy = follow ? shift.dy : 0
-            x = CGFloat(f.x) + dx
-            y = CGFloat(f.y) + dy
-            if x + cw > right { x = CGFloat(f.altX) + dx }
+        case OverlayPlace.flip:
+            if x + cw > right { x = CGFloat(f.altX) }
             if y + ch > bottom {
-                let alt = CGFloat(f.altY) + dy
+                let alt = CGFloat(f.altY)
                 y = alt >= top ? alt : bottom - ch
             }
         case OverlayPlace.anchor:
@@ -187,110 +172,28 @@ public enum OverlayPlacer {
         if y < top { y = top }
         return WireRect(x: x - m.contentX, y: y - m.contentY, w: m.width, h: m.height)
     }
-
-    /// 拖动状态气泡：指针在 `(px, py)`（wire 点）、按下时相对窗口左上的偏移 `(grabDx, grabDy)`，
-    /// 返回新的窗口矩形。规则与 `place` 末尾的夹回同一条，落点经服务端存成固定位置后
-    /// 下一次按 `absolute` 摆放不会被挪动。对位 `dragOverlay`。
-    public static func drag(pointer px: CGFloat, _ py: CGFloat, grab: (dx: CGFloat, dy: CGFloat),
-                            frame f: OverlayFrame, workArea wa: WireRect) -> WireRect {
-        var g = f
-        let m = metrics(of: f)
-        g.place = OverlayPlace.absolute
-        // 窗口左上 = 指针 − 抓取偏移；absolute 的坐标指内容盒，加回扩边。
-        let nx = px - grab.dx + m.contentX
-        let ny = py - grab.dy + m.contentY
-        g.x = Int32(nx.rounded())
-        g.y = Int32(ny.rounded())
-        return place(g, workArea: wa)
-    }
 }
 
-// MARK: - 鼠标交互纯逻辑（对位 wind_linux/OverlayInput）
+// MARK: - 鼠标交互纯逻辑
 
 public enum OverlayPress: Equatable {
-    case none, drag, menu, close
+    case none, close
 }
 
 public enum OverlayInput {
 
-    /// 指针在某层浮层上按下时做什么。`button`：1 左 / 2 中 / 3 右（与 X11 约定一致，
-    /// 调用方把 AppKit 的 buttonNumber 0/1/2 映射为 1/3/2）。
-    /// - 状态气泡：左键拖动，右键请求菜单；
-    /// - 悬停提示：只认右键；
-    /// - Toast：任意键点一下提前关掉。
+    /// 指针在某层浮层上按下时做什么。`button`：1 左 / 2 中 / 3 右。
+    /// Toast 任意键点一下提前关掉。
     public static func pressAction(kind: UInt32, button: Int) -> OverlayPress {
-        switch kind {
-        case OverlayKind.status:
-            return button == 1 ? .drag : (button == 3 ? .menu : .none)
-        case OverlayKind.tooltip:
-            return button == 3 ? .menu : .none
-        case OverlayKind.toast:
-            return (1...3).contains(button) ? .close : .none
-        default:
-            return .none
+        if kind == OverlayKind.toast && (1...3).contains(button) {
+            return .close
         }
-    }
-
-    /// `menu.open` 的 target（对位 Rust `menu_target`）：主菜单 −1 / 状态气泡 −2 / 悬停提示 −3。
-    public static func menuTarget(kind: UInt32) -> Int {
-        switch kind {
-        case OverlayKind.status: return -2
-        case OverlayKind.tooltip: return -3
-        default: return -1
-        }
-    }
-
-    public static let tipGraceMs: UInt32 = 280
-    public static let tipSwitchMs: UInt32 = 150
-
-    /// 候选悬停变化的延后（毫秒；0 = 立即报）。只有 `last` 的悬停提示正显示时才延后：
-    /// 去往「无」按 grace，去往另一个候选按 switch。给「从候选行穿过空隙挪进提示」留时间。
-    public static func hoverDeferMs(last: Int, raw: Int, tipShown: Bool) -> UInt32 {
-        if last < 0 || !tipShown || raw == last { return 0 }
-        return raw >= 0 ? tipSwitchMs : tipGraceMs
-    }
-
-    /// 指针从 (px, py) 移到 (nx, ny) 这一步是不是朝着悬停提示 `tip` 去。是的话延后的悬停变化按
-    /// switch 顺延（展开态的提示停靠在窗口外侧，过去要横穿好几格）。对位 Windows
-    /// `candidate_window::heading_to_tip`：沿提示所在那一侧在靠近，且偏离提示跨度不比靠近快。
-    public static func headingToTip(_ px: CGFloat, _ py: CGFloat, _ nx: CGFloat, _ ny: CGFloat,
-                                    tip: WireRect) -> Bool {
-        let (l, t, r, b) = (tip.x, tip.y, tip.right, tip.bottom)
-        let (dx, dy) = (nx - px, ny - py)
-        let beside = l >= px || r <= px
-        if !beside && t < py && b > py { return false }   // 已在提示上
-        let toward = l >= px ? dx : r <= px ? -dx : t >= py ? dy : -dy
-        let lateral = beside ? dy : dx
-        let (lo, hi, pos) = beside ? (t, b, ny) : (l, r, nx)
-        let away = pos > hi ? lateral : pos < lo ? -lateral : 0
-        return toward > 0 && away <= toward
-    }
-
-    /// 点到提示的距离（沿提示所在那一侧的轴；在提示上为 0）。只有刷新到本次宽限的新低才顺延：
-    /// 指针停着抖动时一来一回刷不出新低，不会把切换无限拖住。对位 Windows `tip_gap`。
-    public static func tipGap(_ x: CGFloat, _ y: CGFloat, tip: WireRect) -> CGFloat {
-        if tip.x >= x { return tip.x - x }
-        if tip.right <= x { return x - tip.right }
-        if tip.y >= y { return tip.y - y }
-        if tip.bottom <= y { return y - tip.bottom }
-        return 0
-    }
-
-    /// 「不改悬停」的哨兵。
-    public static let keepHover = Int.min
-
-    /// 离开悬停提示后宽限到期（或菜单关闭后）重新定悬停。指针回到提示上 → 不动；回到提示所属的
-    /// 候选行 → 不动；在候选窗别处 → 报那里；在外面 → 报 −1。
-    public static func tipRecheckHover(onTip: Bool, onCandidate: Bool, candidateHit: Int,
-                                       held: Int) -> Int {
-        if onTip { return keepHover }
-        let target = (onCandidate && candidateHit >= 0) ? candidateHit : -1
-        return target == held ? keepHover : target
+        return .none
     }
 }
 
-/// 悬停门控：「收到移动事件」不等于「用户动了鼠标」。气泡弹在静止的指针下面时系统一样会发
-/// 进入 / 移动事件，把它当悬停，气泡就永远不会自动消失。以窗口出现那一刻的指针位置为基线，
+/// 悬停门控：「收到移动事件」不等于「用户动了鼠标」。Toast 弹在静止的指针下面时系统一样会发
+/// 进入 / 移动事件，把它当悬停，Toast 就永远不会自动消失。以窗口出现那一刻的指针位置为基线，
 /// 位置真变了才算。
 public struct HoverGate {
     private var x = CGFloat.nan

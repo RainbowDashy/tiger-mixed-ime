@@ -41,7 +41,6 @@ use super::dwrite::{ColorRun, TextMetrics, TextStyle, utf16_runs};
 unsafe extern "C" {
     fn CTRunDraw(run: CTRunRef, context: *mut core_graphics::sys::CGContext, range: CFRange);
 }
-use super::script::FontPlan;
 
 /// 主字体载入失败时的系统回退字体族。
 const FALLBACK_FAMILY: &str = "Helvetica";
@@ -88,14 +87,6 @@ pub struct TextRenderer {
     family: String,
     /// 基准字号（family 固定）；可按调用传不同字号。
     font_size: f32,
-    /// 拆字字根字体描述符（可选）：设置后构造级联回退，PUA 码位回退到它。
-    chaizi: Option<CTFontDescriptor>,
-    /// 全局字体方案。本后端只实现「默认回退链」这一半：链尾各项进 cascade list，
-    /// 语义与 DirectWrite 侧的自定义 fallback 一致。
-    ///
-    /// 按脚本的字体指派（`FontPlan::declared`）在 macOS 上尚未实现：它要按 `font_runs` 分段
-    /// 设字体属性，而本后端是整行单字体（`make_line`）。
-    plan: FontPlan,
     /// CTFont 缓存：按取整 px keyed，避免每次测量/绘制重建。
     fonts: RefCell<HashMap<u32, CTFont>>,
 }
@@ -106,68 +97,31 @@ impl TextRenderer {
         Ok(Self {
             family: font_family.to_string(),
             font_size,
-            chaizi: None,
-            plan: FontPlan::default(),
             fonts: RefCell::new(HashMap::new()),
         })
     }
 
-    /// 基准字号（View 叶子未显式指定字号时回退）。
     pub fn base_size(&self) -> f32 {
         self.font_size
     }
 
-    /// 更新基准字号（DPI 动态变化时调用）。
     pub fn set_base_size(&mut self, size: f32) {
         self.font_size = size;
     }
 
-    /// 最近一次设进来的全局字族（设置端预览临时换字体后据此换回）。
     pub fn font_family(&self) -> &str {
         &self.family
     }
 
-    /// 本后端不支持全局默认字重（见 [`Self::set_default_weight`]），恒为 0。
     pub fn default_weight(&self) -> i32 {
         0
     }
 
-    /// 切换字体族（ui.font.family 变更时调用）。清空字号缓存使新字体生效。
     pub fn set_font_family(&mut self, font_family: &str) {
         self.family = font_family.to_string();
         self.fonts.borrow_mut().clear();
     }
 
-    /// 换字体方案。字号缓存必须清：cascade list 由方案参与构建，缓存里的 CTFont
-    /// 带的是旧链。见结构体字段上关于本后端只实现了哪一半的说明。
-    pub fn set_font_plan(&mut self, plan: FontPlan) {
-        if self.plan == plan {
-            return;
-        }
-        // 脚本指派在本后端无效，记一行日志免得用户对着「配了没反应」误诊。
-        if !plan.declared().is_empty() {
-            tracing::warn!(
-                "ui.font.scripts 的按脚本字体指派在 macOS 上尚未实现，本次声明的 {} 个脚本类不生效（回退链仍生效）",
-                plan.declared().len()
-            );
-        }
-        self.plan = plan;
-        self.fonts.borrow_mut().clear();
-    }
-
-    /// 当前字体方案。
-    pub fn font_plan(&self) -> &FontPlan {
-        &self.plan
-    }
-
-    /// 系统字体集里有没有这个字族名。`None` = 查不了（名字为空）。
-    ///
-    /// 语义同 Windows 侧 `dwrite.rs` 的同名方法：问家族名表里有没有这个名字，而不是「能不能
-    /// 凑出一款字体」（`font_collection::create_for_family` 对写错的名字也会匹配出近似款，
-    /// 恰好漏掉告警要抓的情形）。大小写不敏感。别改回恒返回 `None`：调用方
-    /// `CandidateWindow::resolve_and_report` 靠 `Some(false)` 才报字体缺失。
-    ///
-    /// 成本是一次全量家族名拷贝，只在换字体 / 方案 / 主题这类低频事件调用。
     pub fn family_exists(&self, family: &str) -> Option<bool> {
         let name = family.trim();
         if name.is_empty() {
@@ -181,43 +135,15 @@ impl TextRenderer {
         )
     }
 
-    /// 按 face 全名找 family：CoreText 侧未实现。旧 GDI face name 是 Windows 设置页的产物，
-    /// macOS 上只靠 `font_resolve` 的剥字重后缀那一步兜底。
     pub fn find_face(&self, _name: &str) -> Option<(String, i32)> {
         None
     }
 
-    /// 全局默认字重（`ui.font.weight`）：本后端尚未实现——与节点字重一样被
-    /// [`Self::font_styled`] 忽略（平台限制）。保留接口是为了两平台配置通路一致。
     pub fn set_default_weight(&mut self, _weight: i32) {}
 
-    /// 加载拆字字根字体（TTF）作级联回退；失败返回 Err（不影响普通文本渲染）。
-    /// `_family` 为 DWrite 家族名（Windows 侧用），CoreText 直接从字体文件字节建描述符，故忽略。
-    /// `path` 为空 = 撤掉字根字体，不再挂级联回退。
-    ///
-    /// 先撤旧的再加载：加载失败的结局是「没有字根字体」而不是沿用上一个方案的（理由见
-    /// `dwrite.rs` 的同名方法）。
-    pub fn set_chaizi_font(&mut self, path: &str, _family: &str) -> Result<(), String> {
-        self.chaizi = None;
-        self.fonts.borrow_mut().clear();
-        if path.is_empty() {
-            return Ok(());
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("read chaizi font {path}: {e}"))?;
-        let desc = core_text::font_manager::create_font_descriptor(&bytes)
-            .map_err(|_| format!("create_font_descriptor failed for {path}"))?;
-        self.chaizi = Some(desc);
-        self.fonts.borrow_mut().clear();
-        Ok(())
-    }
-
-    /// 解析字体族为 CTFont（base 字体，未含拆字级联）：依次尝试
-    /// 指定族 → CJK 回退链 → Helvetica → Menlo，确保汉字有字形。
+    /// 解析字体族为 CTFont（base 字体）：依次尝试指定族 → CJK 回退链 → Helvetica → Menlo。
     fn resolve_base(family: &str, pt: f64) -> CTFont {
         if let Ok(f) = core_text::font::new_from_name(family, pt) {
-            // 含 CJK 字形校验：若解析到的是纯拉丁字体（如把未知名 fallback 成 Helvetica），
-            // CoreText 仍会返回成功，但渲染汉字时该字体无字形 → 由 CTLine 级联兜底。
-            // 这里直接返回；CJK 级联由系统 cascade 处理，PingFang 优先仅为求稳。
             return f;
         }
         for cand in installed_among(CJK_FALLBACK) {
@@ -229,26 +155,9 @@ impl TextRenderer {
             .unwrap_or_else(|_| core_text::font::new_from_name("Menlo", pt).unwrap())
     }
 
-    /// 给 base 字体注入字形级级联回退（kCTFontCascadeListAttribute）：
-    /// 拆字字根（PUA，若已加载）→ 符号 → CJK 备选 → 彩色 emoji。
-    ///
-    /// 必须显式构链而非依赖系统默认级联：一旦设过拆字字体，若只放拆字 descriptor 会
-    /// 覆盖系统默认级联，导致 emoji/符号丢失（渲染成方框）。故这里把符号 / CJK /
-    /// Apple Color Emoji 一并纳入 cascade，使这些码位都能解析到对应字形。
+    /// 给 base 字体注入字形级级联回退（kCTFontCascadeListAttribute）：符号 → CJK 备选 → 彩色 emoji。
     fn apply_cascade(&self, base: CTFont, pt: f64) -> CTFont {
         let mut descs: Vec<CTFontDescriptor> = Vec::new();
-        // 拆字字根优先（PUA 私用区码位专属）。
-        if let Some(chaizi_desc) = &self.chaizi {
-            descs.push(chaizi_desc.clone());
-        }
-        // 用户声明的回退链（默认链去掉链首——链首是 base 字体本身，见 `font_for`）
-        // 排在内置兜底之前：用户显式写下的顺序必须赢过我们猜的那条链。
-        for fam in self.plan.chain_for(None).iter().skip(1) {
-            if let Ok(f) = core_text::font::new_from_name(fam, pt) {
-                descs.push(f.copy_descriptor());
-            }
-        }
-        // 符号 / CJK / 彩色 emoji 回退族。
         for fam in installed_among(CASCADE_FALLBACK) {
             if let Ok(f) = core_text::font::new_from_name(fam, pt) {
                 descs.push(f.copy_descriptor());
@@ -269,16 +178,14 @@ impl TextRenderer {
         }
     }
 
-    /// 取得（或创建）给定字号的 CTFont（按取整 px 缓存，含拆字级联）。
+    /// 取得（或创建）给定字号的 CTFont（按取整 px 缓存）。
     fn font_for(&self, size: f32) -> CTFont {
         let key = size.max(1.0).round() as u32;
         if let Some(f) = self.fonts.borrow().get(&key) {
             return f.clone();
         }
         let pt = key as f64;
-        // 方案默认链的链首优先于全局字族——与 dwrite 侧 `create_layout` 的三层合成同序。
-        let base_family = self.plan.base_family().unwrap_or(&self.family);
-        let base = Self::resolve_base(base_family, pt);
+        let base = Self::resolve_base(&self.family, pt);
         let font = self.apply_cascade(base, pt);
         self.fonts.borrow_mut().insert(key, font.clone());
         font
