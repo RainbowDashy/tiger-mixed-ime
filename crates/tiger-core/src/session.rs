@@ -1868,6 +1868,7 @@ impl Session {
         let mode = resolve_effective_mode(&parsed, &decoded);
         let top_last_span = top_last_span_of(&decoded.candidates);
         let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
         let patches_ref = resolved_patches.as_deref().unwrap_or(&self.pinned_patches);
         let pinned_ranges: Vec<Range<usize>> = patches_ref.iter().map(|p| p.raw_key_range.clone()).collect();
         let suspect_mask = self.compute_normal_suspect_mask_with_pinned(
@@ -1888,7 +1889,7 @@ impl Session {
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             page_candidates, elapsed_us, None, page_index, total_pages, false, None,
         );
-        self.decorate_normal_snapshot_with_pinned(&mut snap, &suspect_mask, &top1_intervals, &pinned_ranges);
+        self.decorate_normal_snapshot_with_pinned(&mut snap, can_amend_top1, &suspect_mask, &top1_intervals, &pinned_ranges);
         snap
     }
 
@@ -1916,12 +1917,13 @@ impl Session {
             return self.build_amend_mode_snapshot(&parsed, decode_us, self.last_committed.clone(), false, engine).0;
         }
         let (parsed, mut decoded, decode_us, mode, suspect_mask, top1_intervals) = self.decode_readonly_normal_parts(engine);
+        let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
         let mut snap = self.assemble_snapshot(
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             candidates, decode_us, self.last_committed.clone(), page_index, total_pages, false, None,
         );
-        self.decorate_normal_snapshot(&mut snap, &suspect_mask, &top1_intervals);
+        self.decorate_normal_snapshot(&mut snap, can_amend_top1, &suspect_mask, &top1_intervals);
         snap
     }
 
@@ -1935,6 +1937,7 @@ impl Session {
         let (parsed, mut decoded, decode_us, mode, suspect_mask, top1_intervals) = self.decode_readonly_normal_parts(engine);
         self.cached_top_last_span = top_last_span_of(&decoded.candidates);
         self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
         let full_displayed = if self.atoms.is_empty() { Vec::new() } else { decoded.candidates.clone() };
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
         self.page_index = page_index;
@@ -1945,7 +1948,7 @@ impl Session {
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             candidates, decode_us, self.last_committed.clone(), page_index, total_pages, false, None,
         );
-        self.decorate_normal_snapshot(&mut snap, &suspect_mask, &top1_intervals);
+        self.decorate_normal_snapshot(&mut snap, can_amend_top1, &suspect_mask, &top1_intervals);
         snap
     }
 
@@ -1959,7 +1962,10 @@ impl Session {
         if let Some(sess) = &self.amend_session {
             return self.build_amend_candidates_and_ui(sess, engine, None, None).1;
         }
-        if !self.displayed_candidates.is_empty() {
+        if !self.displayed_candidates.is_empty()
+            && !self.displayed_context_stale
+            && self.displayed_override_rev == engine.store.override_revision()
+        {
             return self.displayed_candidates.clone();
         }
         let parsed = parse_atoms(&self.atoms);
@@ -2096,13 +2102,29 @@ impl Session {
         )
     }
 
-    fn decorate_normal_snapshot(&self, snap: &mut SessionSnapshot, suspect_mask: &[u8], top1_intervals: &[Range<usize>]) {
-        self.decorate_normal_snapshot_with_pinned(snap, suspect_mask, top1_intervals, &self.pinned_ranges());
+    fn top1_can_amend(top1: Option<&CandidateView>, active_key_count: usize, raw_display: &str) -> bool {
+        top1.is_some_and(|top1| {
+            top1.spans.iter().any(is_editable_cjk_span)
+                || (top1.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase)
+                    && active_key_count >= 2
+                    && raw_display.bytes().all(|b| b.is_ascii_lowercase()))
+        })
+    }
+
+    fn decorate_normal_snapshot(
+        &self,
+        snap: &mut SessionSnapshot,
+        can_amend_top1: bool,
+        suspect_mask: &[u8],
+        top1_intervals: &[Range<usize>],
+    ) {
+        self.decorate_normal_snapshot_with_pinned(snap, can_amend_top1, suspect_mask, top1_intervals, &self.pinned_ranges());
     }
 
     fn decorate_normal_snapshot_with_pinned(
         &self,
         snap: &mut SessionSnapshot,
+        can_amend_top1: bool,
         suspect_mask: &[u8],
         top1_intervals: &[Range<usize>],
         pinned_ranges: &[Range<usize>],
@@ -2113,13 +2135,7 @@ impl Session {
         }
         if snap.mode == InputMode::DualTrack && !self.atoms.is_empty() {
             decorate_preedit_segments(&mut snap.preedit_segments, suspect_mask, top1_intervals, pinned_ranges);
-            let can_amend = snap.candidates.first().is_some_and(|top1| {
-                top1.spans.iter().any(is_editable_cjk_span)
-                    || (top1.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase)
-                        && snap.active_key_count >= 2
-                        && snap.raw_display.bytes().all(|b| b.is_ascii_lowercase()))
-            });
-            if can_amend || !pinned_ranges.is_empty() || self.amend_warning.is_some() {
+            if can_amend_top1 || !pinned_ranges.is_empty() || self.amend_warning.is_some() {
                 snap.amend_ui = Some(AmendUiState {
                     phase: AmendPhase::Normal,
                     aux_keys: String::new(),
@@ -2127,7 +2143,7 @@ impl Session {
                     pinned_count: pinned_ranges.len(),
                     warning: self.amend_warning.clone(),
                     digit_pins_only: false,
-                    can_amend,
+                    can_amend: can_amend_top1,
                 });
             }
         }
@@ -2157,6 +2173,9 @@ impl Session {
     ) -> SessionSnapshot {
         self.reconcile_surviving_patches(&decoded);
         let mode = resolve_effective_mode(&parsed, &decoded);
+        let top_last_span = top_last_span_of(&decoded.candidates);
+        let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
         let suspect_mask = self.compute_normal_suspect_mask(mode, &decoded.candidates, decoded.active_key_count, eff_scheme);
         let top1_intervals = (!self.pinned_patches.is_empty())
             .then(|| decoded.candidates.first().map(|c| compute_span_key_intervals(&c.spans)))
@@ -2178,7 +2197,7 @@ impl Session {
         decoded.candidates = page_candidates;
         self.build_snapshot_from_page(
             parsed, decoded, page_index, total_pages, decode_us, committed, neural_pending,
-            &suspect_mask, &top1_intervals,
+            top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals,
         )
     }
 
@@ -2192,14 +2211,17 @@ impl Session {
         decode_us: u64,
         committed: Option<String>,
         neural_pending: bool,
+        top_last_span: Option<(SpanKind, usize)>,
+        trailing_cap: Option<TrailingCapSummary>,
+        can_amend_top1: bool,
         suspect_mask: &[u8],
         top1_intervals: &[Range<usize>],
     ) -> SessionSnapshot {
         self.reconcile_surviving_patches(&decoded);
         self.last_step_telemetry = std::mem::take(&mut decoded.telemetry);
         let mode = resolve_effective_mode(&parsed, &decoded);
-        self.cached_top_last_span = top_last_span_of(&decoded.candidates);
-        self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+        self.cached_top_last_span = top_last_span;
+        self.cached_trailing_cap = trailing_cap;
         self.page_index = page_index;
         self.cached_mode = mode;
         self.cached_cand_count = decoded.candidates.len();
@@ -2207,7 +2229,7 @@ impl Session {
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             decoded.candidates, decode_us, committed, self.page_index, total_pages, neural_pending, None,
         );
-        self.decorate_normal_snapshot(&mut snap, suspect_mask, top1_intervals);
+        self.decorate_normal_snapshot(&mut snap, can_amend_top1, suspect_mask, top1_intervals);
         snap
     }
 
@@ -2440,6 +2462,9 @@ impl Session {
                 full_cache.as_deref().unwrap_or(&self.decode_cache).last_output_ref()
                     .map_or(decoded.candidates.as_slice(), |o| o.candidates.as_slice())
             };
+            let top_last_span = top_last_span_of(full_cands_ref);
+            let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
+            let can_amend_top1 = Self::top1_can_amend(full_cands_ref.first(), decoded.active_key_count, &parsed.raw_display);
             let suspect_mask = self.compute_normal_suspect_mask(mode, full_cands_ref, decoded.active_key_count, eff_scheme);
             let top1_intervals = (!self.pinned_patches.is_empty())
                 .then(|| decoded.candidates.first().map(|c| compute_span_key_intervals(&c.spans)))
@@ -2447,7 +2472,8 @@ impl Session {
                 .unwrap_or_default();
             self.set_displayed_candidates(full_cands_ref.to_vec(), ov_rev, false);
             return self.build_snapshot_from_page(
-                parsed, decoded, page_index, total_pages, elapsed_us, committed, false, &suspect_mask, &top1_intervals,
+                parsed, decoded, page_index, total_pages, elapsed_us, committed, false,
+                top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals,
             );
         }
         let decoded = self.decode_segments_with_mode(

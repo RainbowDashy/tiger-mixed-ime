@@ -1944,6 +1944,14 @@ fn decode_lattice_impl(
         }
     }
 
+    if store.has_candidate_overrides() {
+        let is_hidden = |h: &BeamHyp| {
+            is_spans_hidden_canon(store, active_scheme, full_dual_code, &h.rendered, &h.spans, config.pangu_spacing)
+        };
+        unique_hyps.retain(|h| !is_hidden(h));
+        mohu_pass1_fallbacks.retain(|h| !is_hidden(h));
+    }
+
     let stage1_top1_text = (!extras.fast_preedit && lm.has_neural())
         .then(|| unique_hyps.first().map(|h| h.rendered.clone()))
         .flatten();
@@ -2013,58 +2021,90 @@ fn decode_lattice_impl(
             let mut drafts = collect_standalone_draft_hyps(&env, keys, total_keys, model_history, prob_cache_opt.as_mut());
             drafts.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.rendered.cmp(&b.rendered)));
             let is_clean = |h: &BeamHyp| !h.spans.iter().any(|sp| sp.kind == SpanKind::IncompleteTail);
-            let mut to_surface: Vec<BeamHyp> = Vec::with_capacity(2);
-            for mut fb in drafts {
-                if to_surface.len() >= 2
-                    || (unique_hyps[0].rendered == fb.rendered && is_clean(&unique_hyps[0]))
-                    || to_surface.iter().any(|h| h.rendered == fb.rendered)
+            let mut target_drafts: Vec<BeamHyp> = Vec::with_capacity(2);
+            for fb in drafts {
+                if (unique_hyps[0].rendered == fb.rendered && is_clean(&unique_hyps[0]))
+                    || target_drafts.iter().any(|h| h.rendered == fb.rendered)
                 {
                     continue;
                 }
-                if let Some(idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
-                    if idx == 0 {
-                        continue;
-                    }
-                    let existing = unique_hyps.remove(idx);
-                    if is_clean(&existing) {
-                        fb = existing;
-                    }
+                target_drafts.push(fb);
+                if target_drafts.len() >= 2 {
+                    break;
                 }
-                fb.genuine_score.get_or_insert(fb.score);
-                fb.is_regime_fallback = true;
-                to_surface.push(fb);
             }
-            if !to_surface.is_empty() {
-                let n = to_surface.len();
-                let top0_score = unique_hyps[0].score;
-                let max_insert = 5usize.saturating_sub(n).max(1).min(unique_hyps.len());
-                let mut insert_at = 1usize.min(unique_hyps.len());
-                while insert_at < max_insert && unique_hyps[insert_at].score >= top0_score {
-                    insert_at += 1;
-                }
-                let hi = unique_hyps[insert_at - 1].score;
-                let lo = unique_hyps.get(insert_at).map(|h| h.score);
-                let eps = (top0_score.abs() * 1e-9).max(1e-6);
-                let mut prev = hi;
-                for (i, fb) in to_surface.iter_mut().enumerate() {
-                    let s = match lo {
-                        Some(lo) if hi > lo => {
-                            let cand = lo + (hi - lo).min(0.10) * ((n - i) as f64 / (n + 1) as f64);
-                            if cand < top0_score && cand < prev && cand >= lo { cand } else { top0_score.min(prev) - eps }
+            let clean_top5_idx = |rendered: &str, hyps: &[BeamHyp]| -> Option<usize> {
+                hyps.iter().enumerate().take(5).skip(1).find_map(|(idx, h)| {
+                    (h.rendered == rendered && is_clean(h)).then_some(idx)
+                })
+            };
+            let n_missing = target_drafts
+                .iter()
+                .filter(|fb| clean_top5_idx(&fb.rendered, &unique_hyps).is_none())
+                .count();
+            if n_missing > 0 {
+                let mut to_surface: Vec<BeamHyp> = Vec::with_capacity(target_drafts.len());
+                for mut fb in target_drafts {
+                    if let Some(existing_idx) = clean_top5_idx(&fb.rendered, &unique_hyps) {
+                        if existing_idx + n_missing < 5 {
+                            continue;
                         }
-                        _ => top0_score.min(prev) - if lo.is_some() { eps } else { 0.01 },
-                    };
-                    fb.score = s;
-                    prev = s;
-                }
-                for tail_h in unique_hyps.iter_mut().skip(insert_at) {
-                    if tail_h.score > prev {
-                        tail_h.genuine_score.get_or_insert(tail_h.score);
-                        tail_h.score = prev;
-                        tail_h.is_regime_fallback = true;
+                        let mut existing = unique_hyps.remove(existing_idx);
+                        existing.genuine_score.get_or_insert(existing.score);
+                        existing.is_regime_fallback = true;
+                        to_surface.push(existing);
+                    } else {
+                        if let Some(dup_idx) = unique_hyps.iter().position(|h| h.rendered == fb.rendered) {
+                            if dup_idx == 0 {
+                                continue;
+                            }
+                            let existing = unique_hyps.remove(dup_idx);
+                            if is_clean(&existing) {
+                                fb = existing;
+                            }
+                        }
+                        fb.genuine_score.get_or_insert(fb.score);
+                        fb.is_regime_fallback = true;
+                        to_surface.push(fb);
                     }
                 }
-                unique_hyps.splice(insert_at..insert_at, to_surface);
+                if !to_surface.is_empty() {
+                    to_surface.sort_by(|a, b| {
+                        let ga = a.genuine_score.unwrap_or(a.score);
+                        let gb = b.genuine_score.unwrap_or(b.score);
+                        gb.total_cmp(&ga).then_with(|| a.rendered.cmp(&b.rendered))
+                    });
+                    let n = to_surface.len();
+                    let top0_score = unique_hyps[0].score;
+                    let max_insert = 5usize.saturating_sub(n).max(1).min(unique_hyps.len());
+                    let mut insert_at = 1usize.min(unique_hyps.len());
+                    while insert_at < max_insert && unique_hyps[insert_at].score >= top0_score {
+                        insert_at += 1;
+                    }
+                    let hi = unique_hyps[insert_at - 1].score;
+                    let lo = unique_hyps.get(insert_at).map(|h| h.score);
+                    let eps = (top0_score.abs() * 1e-9).max(1e-6);
+                    let mut prev = hi;
+                    for (i, fb) in to_surface.iter_mut().enumerate() {
+                        let s = match lo {
+                            Some(lo) if hi > lo => {
+                                let cand = lo + (hi - lo).min(0.10) * ((n - i) as f64 / (n + 1) as f64);
+                                if cand < top0_score && cand < prev && cand >= lo { cand } else { top0_score.min(prev) - eps }
+                            }
+                            _ => top0_score.min(prev) - if lo.is_some() { eps } else { 0.01 },
+                        };
+                        fb.score = s;
+                        prev = s;
+                    }
+                    for tail_h in unique_hyps.iter_mut().skip(insert_at) {
+                        if tail_h.score > prev {
+                            tail_h.genuine_score.get_or_insert(tail_h.score);
+                            tail_h.score = prev;
+                            tail_h.is_regime_fallback = true;
+                        }
+                    }
+                    unique_hyps.splice(insert_at..insert_at, to_surface);
+                }
             }
         }
     }
@@ -2608,9 +2648,12 @@ fn apply_candidate_overrides(
     preedit_segments: &mut Vec<PreeditSegment>,
 ) {
     let prev_top0_text = candidates.first().map(|c| c.text.clone());
+    let len_before_hide = candidates.len();
     candidates.retain(|c| {
         !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
     });
+    let hid_any = candidates.len() < len_before_hide;
+    let mut recomputed_conf = false;
 
     if let Some(keys) = full_dual_code.filter(|_| allow_pins) {
         let pins = store.active_pins_for_code(scheme, keys);
@@ -2703,7 +2746,13 @@ fn apply_candidate_overrides(
             recompute_softmax_confidences(&mut merged_full);
             merged_full.extend(partial_cands);
             *candidates = merged_full;
+            recomputed_conf = true;
         }
+    }
+
+    if hid_any && !recomputed_conf {
+        let full_len = candidates.iter().take_while(|c| c.consumed_keys == total_keys).count();
+        recompute_softmax_confidences(&mut candidates[..full_len]);
     }
 
     if candidates.first().map(|c| c.text.as_str()) != prev_top0_text.as_deref() {
@@ -5012,7 +5061,28 @@ fn collect_standalone_draft_hyps(
             let standalone_neg = draft_env
                 .reject_tail_max_len
                 .map_or(0.0, |tails| eval_terminal_standalone_multichar_reject(&draft_env, tails, &chain, &draft_edges, &empty_tails));
-            let adj_score = node.score + eos_pure_lm + cache_bonus + standalone_neg;
+            let mut adj_score = node.score + eos_pure_lm;
+            if let EdgePayload::ZhPhrase { steps, len, .. } = &edge.payload {
+                let plen = *len as usize;
+                let mut zh_run = Vec::with_capacity(if has_fg { 0 } else { plen });
+                for k in 0..plen {
+                    let ch = steps[k].ch;
+                    if !has_fg {
+                        zh_run.push(ch);
+                    }
+                    let l = (k > 0).then(|| steps[k - 1].ch);
+                    let r = (k + 1 < plen).then(|| steps[k + 1].ch);
+                    adj_score -= if has_fg {
+                        draft_env.lm.char_isolation_penalty_5g(ch, l, r)
+                    } else {
+                        draft_env.lm.char_isolation_penalty_3g(l, ch, r, draft_env.dict)
+                    };
+                }
+                if !has_fg && zh_run.len() >= 3 {
+                    adj_score += 0.65 * draft_env.lm.nbest_partition_adjustment(&zh_run, Some(draft_env.pack_overlay));
+                }
+            }
+            adj_score += cache_bonus + standalone_neg;
             let (spans, span_meta, pure_lm1_score) = materialize_spans(
                 &draft_env, eos_pure_lm, &chain, &arena, &draft_edges, &empty_tails,
                 history_last_cjk, prob_cache.as_deref_mut(), None,

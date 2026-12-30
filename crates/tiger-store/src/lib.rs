@@ -204,6 +204,7 @@ pub(crate) enum UndoEntry {
         context_prev: Option<char>,
         surface: String,
         prev: Option<HabitSlot>,
+        expected_ts: u64,
         expected_gen: u64,
     },
     Bigram {
@@ -211,6 +212,7 @@ pub(crate) enum UndoEntry {
         left_char: char,
         right_char: char,
         prev: Option<BigramSlot>,
+        expected_ts: u64,
         expected_gen: u64,
     },
     Entity {
@@ -218,6 +220,7 @@ pub(crate) enum UndoEntry {
         surface: String,
         prev: Option<PersonalEntitySlot>,
         displaced_draft: Option<DraftPhraseSlot>,
+        expected_ts: u64,
         expected_gen: u64,
     },
     NegFeedback {
@@ -225,12 +228,14 @@ pub(crate) enum UndoEntry {
         rejected_surface: String,
         preferred_surface: String,
         prev: Option<NegFeedbackSlot>,
+        expected_ts: u64,
         expected_gen: u64,
     },
     Draft {
         raw_code: String,
         surface: String,
         prev: Option<DraftPhraseSlot>,
+        expected_ts: u64,
         expected_gen: u64,
     },
 }
@@ -1965,6 +1970,7 @@ impl HotCache {
                 raw_code: rc.to_string(),
                 surface: surf.to_string(),
                 prev: active_prev,
+                expected_ts: eff_ts,
                 expected_gen: write_gen,
             });
         }
@@ -1996,6 +2002,7 @@ impl HotCache {
                 context_prev: op.context_prev,
                 surface: op.surface,
                 prev,
+                expected_ts: eff_ts,
                 expected_gen: write_gen,
             });
         }
@@ -2013,6 +2020,7 @@ impl HotCache {
                 left_char: l,
                 right_char: r,
                 prev,
+                expected_ts: eff_ts,
                 expected_gen: write_gen,
             });
         }
@@ -2092,9 +2100,9 @@ impl HotCache {
         let mut neg_changed = false;
         for entry in ops.0.iter().rev() {
             match entry {
-                UndoEntry::Habit { raw_code, context_prev, surface, prev, expected_gen } => {
+                UndoEntry::Habit { raw_code, context_prev, surface, prev, expected_ts, expected_gen } => {
                     let Some(cur) = self.get_habit(raw_code, *context_prev, surface) else { continue };
-                    if cur.write_gen != *expected_gen {
+                    if (cur.updated_at, cur.write_gen) != (*expected_ts, *expected_gen) {
                         continue;
                     }
                     let ctx = ctx_str(*context_prev);
@@ -2113,10 +2121,10 @@ impl HotCache {
                         }
                     }
                 }
-                UndoEntry::Bigram { scheme, left_char, right_char, prev, expected_gen } => {
+                UndoEntry::Bigram { scheme, left_char, right_char, prev, expected_ts, expected_gen } => {
                     let key = (*scheme, *left_char, *right_char);
                     let Some(cur) = self.bigrams.get(&key).copied() else { continue };
-                    if cur.write_gen != *expected_gen {
+                    if (cur.updated_at, cur.write_gen) != (*expected_ts, *expected_gen) {
                         continue;
                     }
                     let restorable = prev.filter(|p| {
@@ -2133,9 +2141,9 @@ impl HotCache {
                         }
                     }
                 }
-                UndoEntry::Entity { raw_code, surface, prev, displaced_draft, expected_gen } => {
+                UndoEntry::Entity { raw_code, surface, prev, displaced_draft, expected_ts, expected_gen } => {
                     let Some(cur) = self.get_personal_entity(raw_code, surface) else { continue };
-                    if cur.write_gen != *expected_gen {
+                    if (cur.updated_at, cur.write_gen) != (*expected_ts, *expected_gen) {
                         continue;
                     }
                     let restorable = prev.filter(|p| {
@@ -2167,10 +2175,10 @@ impl HotCache {
                         }
                     }
                 }
-                UndoEntry::NegFeedback { raw_code, rejected_surface, preferred_surface, prev, expected_gen } => {
+                UndoEntry::NegFeedback { raw_code, rejected_surface, preferred_surface, prev, expected_ts, expected_gen } => {
                     let pair = (rejected_surface.clone(), preferred_surface.clone());
                     let Some(cur) = self.negative_feedback.get(raw_code).and_then(|m| m.get(&pair)).copied() else { continue };
-                    if cur.write_gen != *expected_gen {
+                    if (cur.updated_at, cur.write_gen) != (*expected_ts, *expected_gen) {
                         continue;
                     }
                     neg_changed = true;
@@ -2192,9 +2200,9 @@ impl HotCache {
                         }
                     }
                 }
-                UndoEntry::Draft { raw_code, surface, prev, expected_gen } => {
+                UndoEntry::Draft { raw_code, surface, prev, expected_ts, expected_gen } => {
                     let Some(cur) = self.draft_phrases.get(raw_code).and_then(|m| m.get(surface)).copied() else { continue };
-                    if cur.write_gen != *expected_gen {
+                    if (cur.updated_at, cur.write_gen) != (*expected_ts, *expected_gen) {
                         continue;
                     }
                     let restorable = prev.filter(|p| {
@@ -2254,6 +2262,7 @@ impl HotCache {
                     context_prev: ctx_opt,
                     surface: surface.clone(),
                     prev,
+                    expected_ts: eff_ts,
                     expected_gen: write_gen,
                 });
             }
@@ -2296,6 +2305,7 @@ impl HotCache {
                 rejected_surface: rej.to_string(),
                 preferred_surface: pref.to_string(),
                 prev,
+                expected_ts: eff_ts,
                 expected_gen: write_gen,
             },
             slot,
@@ -2335,6 +2345,7 @@ impl HotCache {
                 surface: surf.to_string(),
                 prev,
                 displaced_draft,
+                expected_ts: eff_ts,
                 expected_gen: write_gen,
             },
             slot,
@@ -2690,11 +2701,13 @@ impl HotCache {
     }
 
     pub(crate) fn plan_import_sync_snapshot(&self, snapshot: &UserSyncSnapshot, tick: u64, hl: u64) -> SyncImportPlan {
+        let is_legacy = snapshot.version < MIN_CAUSAL_SYNC_VERSION;
+        let incoming_global_rf = if is_legacy { 0 } else { snapshot.reset_floor };
         let (effective_cleared, effective_reset_floor) = floor_max(
             self.cleared_before_epoch,
             self.reset_floor,
             snapshot.cleared_before_epoch,
-            snapshot.reset_floor,
+            incoming_global_rf,
         );
         let (mut hlc_t, mut hlc_g) = (self.hlc_ts, self.causal_gen);
         let obs = |ht: &mut u64, hg: &mut u64, t: u64, g: u64| {
@@ -2702,18 +2715,27 @@ impl HotCache {
             *hg = (*hg).max(g.min(MAX_PERSISTENT_U64));
         };
         obs(&mut hlc_t, &mut hlc_g, effective_cleared, effective_reset_floor);
+        obs(&mut hlc_t, &mut hlc_g, snapshot.cleared_before_epoch, snapshot.reset_floor);
 
         let mut scheme_floors = self.scheme_floors.clone();
         for sf in &snapshot.scheme_floors {
             obs(&mut hlc_t, &mut hlc_g, sf.cleared_before_epoch, sf.reset_floor);
+            let norm_rf = if is_legacy { 0 } else { sf.reset_floor };
             match scheme_floors.get_mut(&sf.scheme) {
                 Some(cur) => {
-                    let (e, g) = floor_max(cur.cleared_before_epoch, cur.reset_floor, sf.cleared_before_epoch, sf.reset_floor);
+                    let (e, g) = floor_max(cur.cleared_before_epoch, cur.reset_floor, sf.cleared_before_epoch, norm_rf);
                     cur.cleared_before_epoch = e;
                     cur.reset_floor = g;
                 }
                 None => {
-                    scheme_floors.insert(sf.scheme, sf.clone());
+                    scheme_floors.insert(
+                        sf.scheme,
+                        UserSyncSchemeFloor {
+                            scheme: sf.scheme,
+                            cleared_before_epoch: sf.cleared_before_epoch,
+                            reset_floor: norm_rf,
+                        },
+                    );
                 }
             }
         }
@@ -2725,15 +2747,24 @@ impl HotCache {
         for ft in &snapshot.forget_tombstones {
             if ft.query.is_empty() { continue; }
             obs(&mut hlc_t, &mut hlc_g, ft.forgotten_at_secs, ft.reset_floor);
+            let norm_rf = if is_legacy { 0 } else { ft.reset_floor };
             let key = (ft.query.clone(), ft.scheme);
             match forget_tombstones.get_mut(&key) {
                 Some(cur) => {
-                    let (e, g) = floor_max(cur.forgotten_at_secs, cur.reset_floor, ft.forgotten_at_secs, ft.reset_floor);
+                    let (e, g) = floor_max(cur.forgotten_at_secs, cur.reset_floor, ft.forgotten_at_secs, norm_rf);
                     cur.forgotten_at_secs = e;
                     cur.reset_floor = g;
                 }
                 None => {
-                    forget_tombstones.insert(key, ft.clone());
+                    forget_tombstones.insert(
+                        key,
+                        UserSyncForgetTombstone {
+                            query: ft.query.clone(),
+                            scheme: ft.scheme,
+                            forgotten_at_secs: ft.forgotten_at_secs,
+                            reset_floor: norm_rf,
+                        },
+                    );
                 }
             }
         }

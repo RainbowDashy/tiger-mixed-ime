@@ -934,9 +934,9 @@ mod async_host {
         ) -> Option<SessionSnapshot> {
             let entry = self.touch_entry(session_id)?;
             let engine = self.engine();
-            let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
-            if !engine.has_neural() || lock_unpoison(&entry.session).in_amend_mode() {
+            if !engine.has_neural() {
                 self.preempt_session(session_id, &entry);
+                let live_arc = lock_unpoison(&self.shared.live_context).snapshot_arc();
                 let snap = lock_unpoison(&entry.session).select_candidate_matching_with_cache(
                     &engine, text, slot_hint, live_arc.as_deref(), None,
                 );
@@ -1292,7 +1292,7 @@ mod async_host {
             if entry.key_gen.load(Ordering::Acquire) != snap_gen || session.revision() != snap.revision {
                 return None;
             }
-            entry.last_delivered_refined_gen.store(snap_gen, Ordering::Release);
+            entry.last_delivered_refined_gen.fetch_max(snap_gen, Ordering::AcqRel);
             session.acknowledge_refined_display(snap.revision);
             Some(snap)
         }
@@ -1302,7 +1302,7 @@ mod async_host {
         pub fn poll_refined_unacked(&self, session_id: u64, after_revision: u64) -> Option<SessionSnapshot> {
             let entry = self.get_entry(session_id)?;
             let (snap_gen, snap) = self.take_ready_refined(&entry, session_id, after_revision)?;
-            entry.last_delivered_refined_gen.store(snap_gen, Ordering::Release);
+            entry.last_delivered_refined_gen.fetch_max(snap_gen, Ordering::AcqRel);
             Some(snap)
         }
 
@@ -2122,5 +2122,66 @@ mod tests {
         let after9 = h8.process_key(s9, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
         assert_eq!((after9.committed, after9.active_key_count), (None, 4));
         assert!(after9.candidates[0].text.ends_with(&repl));
+    }
+
+    #[test]
+    fn test_poll_refined_unacked_and_ack_refined_two_phase_handshake() {
+        let host = AsyncEngineHost::new(neural_flip_engine());
+        let sid = host.create_session(cfg_nolearn());
+        let wait_unacked = |after_rev: u64| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(s) = host.poll_refined_unacked(sid, after_rev) { return s; }
+                assert!(Instant::now() < deadline, "timed out waiting for poll_refined_unacked");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // 1. Delivered via poll_refined_unacked but NOT acked -> `#2` keeps Stage-1 WYSIWYG (`写仅`).
+        let f1 = fast_type(&host, sid, "wfjr");
+        assert!(f1.neural_pending && f1.candidates[0].text == "写人" && f1.candidates[1].text == "写仅");
+        let r1 = wait_unacked(f1.revision);
+        assert_eq!((r1.revision, r1.neural_pending, r1.candidates[0].text.as_str(), r1.candidates[1].text.as_str()),
+            (f1.revision, false, "写仅", "写人"));
+        assert!(host.poll_refined_unacked(sid, 0).is_none());
+        assert!(!host.ack_refined(sid, f1.revision + 1));
+        assert_eq!(sel_fast(&host, sid, 2).committed.as_deref(), Some("写仅"));
+        assert!(!host.ack_refined(sid, f1.revision));
+
+        // 2. Delivered via poll_refined_unacked AND acked -> `#2` switches to Stage-2 (`写人`).
+        let f2 = fast_type(&host, sid, "wfjr");
+        let r2 = wait_unacked(f2.revision);
+        assert_eq!((r2.revision, r2.candidates[0].text.as_str(), r2.candidates[1].text.as_str()),
+            (f2.revision, "写仅", "写人"));
+        assert!(host.ack_refined(sid, f2.revision));
+        assert_eq!(sel_fast(&host, sid, 2).committed.as_deref(), Some("写人"));
+    }
+
+    #[test]
+    fn test_amend_select_candidate_matching_uses_pooled_scratch_and_joins_aux1() {
+        let yaml = "...\n开\t500000\tka\n开\t500000\tkafq\n发\t450000\tfa\n发\t450000\tfabg\n设\t350000\tfa\n设\t350000\tfas\n社\t250000\tfa\n社\t250000\tfas\n";
+        let lm = "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n";
+        let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
+        let nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 20.0); 4], &['开', '发', '设', '社'], &[('发', 8.0), ('社', 8.0)],
+        )).unwrap();
+        engine.set_neural(nn);
+        let host = AsyncEngineHost::new(Arc::new(engine));
+        host.set_test_worker_delay_ms(25);
+        let sid = host.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
+
+        fast_type(&host, sid, "kafa");
+        key_fast(&host, sid, KeyAction::Tab);
+        let aux1 = key_fast(&host, sid, KeyAction::Char { ch: 's' });
+        assert_eq!(aux1.amend_ui.as_ref().unwrap().phase, AmendPhase::CapsuleAux1);
+        assert!(aux1.neural_pending);
+        assert!(host.wait_until_in_flight(sid, Some(aux1.revision), Duration::from_secs(2)));
+
+        // Selecting slot 0 joins the in-flight CapsuleAux1 Stage-2 worker (社 > 设) and reuses FullCachePool.
+        let pinned = host.select_candidate_matching(sid, "", Some(0)).unwrap();
+        assert_eq!(pinned.amend_ui.as_ref().unwrap().phase, AmendPhase::Normal);
+        assert_eq!((pinned.committed.as_deref(), pinned.candidates[0].text.as_str()), (None, "开社"));
+        assert!(!host.session_has_private_decode_neural_scratch(sid));
+        assert!(host.full_cache_pool_len() <= 2);
     }
 }

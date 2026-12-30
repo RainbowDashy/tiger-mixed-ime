@@ -219,6 +219,41 @@ fn migrate_schema(conn: &mut Connection, initial_tick: u64) -> Result<(), String
             tx.execute_batch("ALTER TABLE user_bigrams ADD COLUMN write_gen INTEGER NOT NULL DEFAULT 0;")
                 .map_err(|e| format!("Failed migrating user_bigrams.write_gen: {e}"))?;
         }
+
+        // Normalize legacy pre-v4 floors to 0 (preserving epoch-only semantics for write_gen = 0 rows)
+        // while folding observed timestamps and legacy counters into durable HLC `(hlc_ts, causal_gen)`.
+        let old_ce = read_meta_u64(&tx, "cleared_before_epoch")?.unwrap_or(0);
+        let old_rf = read_meta_u64(&tx, "reset_floor")?.unwrap_or(0);
+        let mut mig_ts = read_meta_u64(&tx, "hlc_ts")?.unwrap_or(0).max(old_ce);
+        let mut mig_gen = read_meta_u64(&tx, "causal_gen")?.unwrap_or(0).max(old_rf);
+        for (ce, rf) in query_rows(&tx, "SELECT cleared_before_epoch, reset_floor FROM sync_scheme_floors", |r| {
+            Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64))
+        })? {
+            mig_ts = mig_ts.max(ce);
+            mig_gen = mig_gen.max(rf);
+        }
+        for (ft, rf) in query_rows(&tx, "SELECT forgotten_at_secs, reset_floor FROM sync_forget_tombstones", |r| {
+            Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64))
+        })? {
+            mig_ts = mig_ts.max(ft);
+            mig_gen = mig_gen.max(rf);
+        }
+        for tbl in ["code_habits", "user_bigrams", "negative_feedback", "personal_entities", "draft_phrases"] {
+            let max_t: i64 = tx
+                .query_row(&format!("SELECT COALESCE(MAX(updated_at), 0) FROM {tbl}"), [], |r| r.get(0))
+                .map_err(|e| format!("Migrate max updated_at {tbl}: {e}"))?;
+            mig_ts = mig_ts.max(max_t.max(0) as u64);
+        }
+        if mig_ts > 0 || mig_gen > 0 {
+            upsert_meta_hlc_pair(&tx, mig_ts, mig_gen).map_err(|e| format!("Migrate HLC: {e}"))?;
+        }
+        if old_rf > 0 {
+            upsert_meta_u64(&tx, "reset_floor", 0).map_err(|e| format!("Normalize legacy reset_floor: {e}"))?;
+        }
+        tx.execute("UPDATE sync_scheme_floors SET reset_floor = 0 WHERE reset_floor != 0", [])
+            .map_err(|e| format!("Normalize legacy sync_scheme_floors.reset_floor: {e}"))?;
+        tx.execute("UPDATE sync_forget_tombstones SET reset_floor = 0 WHERE reset_floor != 0", [])
+            .map_err(|e| format!("Normalize legacy sync_forget_tombstones.reset_floor: {e}"))?;
         ver = 4;
     }
 
@@ -672,7 +707,12 @@ impl SqliteBackend {
         if seed_starter_phrases {
             maybe_seed_starter_phrases(&conn)?;
         }
-        let cache = load_cache_from_conn(&conn, initial_tick)?;
+        let (cache, trim_mutations) = load_cache_from_conn(&conn, initial_tick)?;
+        if !trim_mutations.is_empty() {
+            let tx = conn.transaction().map_err(|e| format!("Fanout trim tx: {e}"))?;
+            apply_batch_mutations_tx(&tx, &trim_mutations).map_err(|e| format!("Persist fanout trim: {e}"))?;
+            tx.commit().map_err(|e| format!("Commit fanout trim: {e}"))?;
+        }
         let (writer_tx, writer_rx) = mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
         let handle = thread::Builder::new()
             .name("tiger-store-writer".to_string())
@@ -735,7 +775,7 @@ fn maybe_seed_starter_phrases(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn load_cache_from_conn(conn: &Connection, initial_tick: u64) -> Result<HotCache, String> {
+fn load_cache_from_conn(conn: &Connection, initial_tick: u64) -> Result<(HotCache, SqliteBatchMutations), String> {
     let cleared_before_epoch = read_meta_u64(conn, "cleared_before_epoch")?.unwrap_or(0);
     let reset_floor = read_meta_u64(conn, "reset_floor")?.unwrap_or(0);
     let mut cache = HotCache {
@@ -932,8 +972,9 @@ fn load_cache_from_conn(conn: &Connection, initial_tick: u64) -> Result<HotCache
         }
     }
     cache.candidate_overrides = overrides;
-    cache.enforce_all_habit_fanout(initial_tick, crate::DEFAULT_HABIT_HALF_LIFE_TICKS, None);
+    let mut trim_mutations = SqliteBatchMutations::default();
+    cache.enforce_all_habit_fanout(initial_tick, crate::DEFAULT_HABIT_HALF_LIFE_TICKS, Some(&mut trim_mutations));
     cache.rebuild_reject_tail_index();
     cache.rebuild_rescue_indexes();
-    Ok(cache)
+    Ok((cache, trim_mutations))
 }
