@@ -103,7 +103,12 @@ impl MockListener {
             .map_or(0, |u| u.seq)
     }
 
-    fn wait_for_refined_since(&self, min_seq: u64, timeout: Duration) -> CandidateUpdate {
+    fn wait_for_refined_revision(
+        &self,
+        min_seq: u64,
+        expected_revision: u64,
+        timeout: Duration,
+    ) -> CandidateUpdate {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap();
         loop {
@@ -111,15 +116,22 @@ impl MockListener {
                 .candidates
                 .iter()
                 .rev()
-                .find(|u| u.seq > min_seq && u.refined_needs_ack)
+                .find(|u| u.seq > min_seq && u.revision == expected_revision && u.refined_needs_ack)
             {
                 return upd.clone();
             }
             let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !rem.is_zero(),
-                "timed out waiting for unacked Stage-2 refinement after seq {min_seq}"
-            );
+            if rem.is_zero() {
+                let seen: Vec<(u64, u64, bool)> = guard
+                    .candidates
+                    .iter()
+                    .filter(|u| u.seq > min_seq)
+                    .map(|u| (u.seq, u.revision, u.refined_needs_ack))
+                    .collect();
+                panic!(
+                    "timed out waiting for unacked Stage-2 refinement after seq {min_seq} at revision {expected_revision}; seen (seq, revision, refined_needs_ack)={seen:?}"
+                );
+            }
             let (g, _) = self.cvar.wait_timeout(guard, rem).unwrap();
             guard = g;
         }
@@ -331,7 +343,8 @@ fn test_two_phase_async_stage2_neural_refinement_callback() {
 
     let base_seq = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let upd = listener.wait_for_refined_since(base_seq, Duration::from_secs(10));
+    let target_rev = core.candidates(0, 1).revision;
+    let upd = listener.wait_for_refined_revision(base_seq, target_rev, Duration::from_secs(10));
     // Before ack_refined, candidates() still reflects Stage-1 ("写人").
     assert_eq!(core.candidates(0, 5).items[0], "写人");
     assert!(core.ack_refined(upd.revision));
@@ -1462,7 +1475,9 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     // ack -> zero dropped keys, and delayed `ack_refined(stale_rev)` returns false!
     let base_seq_a = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let unacked = listener.wait_for_refined_since(base_seq_a, Duration::from_secs(10));
+    let target_rev_a = core.candidates(0, 1).revision;
+    let unacked =
+        listener.wait_for_refined_revision(base_seq_a, target_rev_a, Duration::from_secs(10));
     assert!(unacked.refined_needs_ack);
     // Unacked staged refinement must NOT mutate currently displayed Stage-1 list yet.
     assert_eq!(core.candidates(0, 5).items[0], "写人");
@@ -1499,7 +1514,7 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     assert_eq!(s1_win.items[0], "写人");
     assert_eq!(s1_win.items[1], "写仅");
     let s1_rev = s1_win.revision;
-    let unacked2 = listener.wait_for_refined_since(base_seq_b, Duration::from_secs(10));
+    let unacked2 = listener.wait_for_refined_revision(base_seq_b, s1_rev, Duration::from_secs(10));
 
     assert!(core.ack_refined(unacked2.revision));
     assert!(
@@ -1556,7 +1571,11 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     let _ = type_touch(&core2, "wfjr");
     let s1_win_d = core2.candidates(0, 5);
     assert_eq!(s1_win_d.items[0], "写人");
-    let _unacked_d = listener2.wait_for_refined_since(base_seq_d, Duration::from_secs(10));
+    let _unacked_d = listener2.wait_for_refined_revision(
+        base_seq_d,
+        s1_win_d.revision,
+        Duration::from_secs(10),
+    );
     let exact_tap = core2.select_candidate_matching(0, "写人".to_string(), s1_win_d.revision, true);
     assert!(exact_tap.consumed);
     assert_eq!(
@@ -1581,7 +1600,11 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
     let _ = type_touch(&core2, "wfjr");
     let s1_win_f = core2.candidates(0, 5);
     assert_eq!(s1_win_f.items[0], "写人");
-    let _unacked_f = listener2.wait_for_refined_since(base_seq_f, Duration::from_secs(10));
+    let _unacked_f = listener2.wait_for_refined_revision(
+        base_seq_f,
+        s1_win_f.revision,
+        Duration::from_secs(10),
+    );
     let legacy_top1 = core2.select_candidate(0);
     assert!(legacy_top1.consumed);
     assert_eq!(
@@ -1637,8 +1660,9 @@ fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage
     // 1. Direct `select_candidate(1)` before ack commits Stage-1 #2 ("写仅"), not Stage-2 #2 ("写人").
     let seq1 = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    assert_eq!(&core.candidates(0, 5).items[..3], &["写人", "写仅", "写件"]);
-    let _ = listener.wait_for_refined_since(seq1, Duration::from_secs(10));
+    let s1_win1 = core.candidates(0, 5);
+    assert_eq!(&s1_win1.items[..3], &["写人", "写仅", "写件"]);
+    let _ = listener.wait_for_refined_revision(seq1, s1_win1.revision, Duration::from_secs(10));
     let pick1 = core.select_candidate(1);
     assert!(pick1.consumed);
     assert_eq!(committed_text(&pick1), "写仅");
@@ -1647,7 +1671,8 @@ fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage
     // 2. Touch custom binding `,=select:2` before ack also commits Stage-1 #2 ("写仅").
     let seq2 = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let _ = listener.wait_for_refined_since(seq2, Duration::from_secs(10));
+    let target_rev2 = core.candidates(0, 1).revision;
+    let _ = listener.wait_for_refined_revision(seq2, target_rev2, Duration::from_secs(10));
     let pick_comma = core.press(
         PressKey::Char {
             ch: ",".to_string(),
@@ -1662,7 +1687,8 @@ fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage
     // 3. Physical `↓` + `Space` before ack also commits Stage-1 #2 ("写仅").
     let seq3 = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let _ = listener.wait_for_refined_since(seq3, Duration::from_secs(10));
+    let target_rev3 = core.candidates(0, 1).revision;
+    let _ = listener.wait_for_refined_revision(seq3, target_rev3, Duration::from_secs(10));
     assert!(core.key_down(0x28, 0).consumed); // VK_DOWN -> selected = 1
     let pick_down_space = core.press(PressKey::Space, KeySource::Physical);
     assert!(pick_down_space.consumed);
@@ -1672,7 +1698,8 @@ fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage
     // 4. `select_candidate(0)` before ack still preserves Stage-2 top-1 parity ("写件").
     let seq4 = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let _ = listener.wait_for_refined_since(seq4, Duration::from_secs(10));
+    let target_rev4 = core.candidates(0, 1).revision;
+    let _ = listener.wait_for_refined_revision(seq4, target_rev4, Duration::from_secs(10));
     let pick0 = core.select_candidate(0);
     assert!(pick0.consumed);
     assert_eq!(committed_text(&pick0), "写件");
@@ -1681,7 +1708,8 @@ fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage
     // 5. After `ack_refined`, `select_candidate(1)` commits the visible Stage-2 #2 ("写人").
     let seq5 = listener.last_candidate_seq();
     let _ = type_touch(&core, "wfjr");
-    let upd5 = listener.wait_for_refined_since(seq5, Duration::from_secs(10));
+    let target_rev5 = core.candidates(0, 1).revision;
+    let upd5 = listener.wait_for_refined_revision(seq5, target_rev5, Duration::from_secs(10));
     assert!(core.ack_refined(upd5.revision));
     assert_eq!(&core.candidates(0, 5).items[..3], &["写件", "写人", "写仅"]);
     let pick_post_ack = core.select_candidate(1);
