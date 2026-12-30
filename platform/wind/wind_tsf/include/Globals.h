@@ -33,20 +33,14 @@
 #include "FileLogger.h"
 
 namespace WindLog {
-    // Map level constant to FileLogger::LogLevel
     inline CFileLogger::LogLevel _ToFileLevel(int level) {
         return static_cast<CFileLogger::LogLevel>(level);
     }
 
-    // 该级别是否可能产生输出。INFO 及以上恒答 true（可能进环形缓冲，不看 dump_hotkey）。
-    // 用于给「收集实参本身就很贵」的日志加前置闸门：宏能延后格式化，挡不住实参求值。
     inline bool IsEnabled(int level) {
-        auto fileLevel = _ToFileLevel(level);
-        return fileLevel <= CFileLogger::LogLevel::Info
-            || CFileLogger::Instance().IsEnabled(fileLevel);
+        return CFileLogger::Instance().IsEnabled(_ToFileLevel(level));
     }
 
-    // 高精度耗时测量。GetTickCount 分辨率约 15.6ms，测不了个位数毫秒的热点。
     inline LONGLONG PerfNow() {
         LARGE_INTEGER c;
         QueryPerformanceCounter(&c);
@@ -55,43 +49,27 @@ namespace WindLog {
     inline double PerfMsSince(LONGLONG start) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
-        if (f.QuadPart == 0)
-            return 0.0;
-        return (double)(PerfNow() - start) * 1000.0 / (double)f.QuadPart;
+        return f.QuadPart ? (double)(PerfNow() - start) * 1000.0 / (double)f.QuadPart : 0.0;
     }
 
     inline void Output(int level, const wchar_t* msg) {
         auto& logger = CFileLogger::Instance();
         auto fileLevel = _ToFileLevel(level);
-
-        // Quick exit: skip TRACE/DEBUG for ring buffer to avoid per-keystroke overhead
-        // 环形缓冲受 dump_hotkey 门控（见 FileLogger.h），关着时别在输入线程上白拷贝。
-        bool ringWorthy = logger.IsDumpHotkeyEnabled() && (fileLevel <= CFileLogger::LogLevel::Info);
-        if (!ringWorthy && !logger.IsEnabled(fileLevel))
+        if (!logger.IsEnabled(fileLevel))
             return;
 
-        // Strip trailing \n\r for clean message
         WCHAR cleanMsg[512];
         wcsncpy_s(cleanMsg, msg, _TRUNCATE);
         size_t len = wcslen(cleanMsg);
         while (len > 0 && (cleanMsg[len - 1] == L'\n' || cleanMsg[len - 1] == L'\r'))
             cleanMsg[--len] = L'\0';
-
-        // Write to ring buffer for INFO and above (Ctrl+Shift+F12 dump; 默认关)
-        if (ringWorthy)
-            logger.WriteToRingBuffer(fileLevel, cleanMsg);
-
-        // Normal file/debugstring output only if enabled
-        if (logger.IsEnabled(fileLevel))
-            logger.Write(fileLevel, cleanMsg);
+        logger.Write(fileLevel, cleanMsg);
     }
 
     inline void OutputFmt(int level, const wchar_t* fmt, ...) {
         auto& logger = CFileLogger::Instance();
         auto fileLevel = _ToFileLevel(level);
-
-        bool ringWorthy = logger.IsDumpHotkeyEnabled() && (fileLevel <= CFileLogger::LogLevel::Info);
-        if (!ringWorthy && !logger.IsEnabled(fileLevel))
+        if (!logger.IsEnabled(fileLevel))
             return;
 
         WCHAR msgBuf[512];
@@ -100,16 +78,10 @@ namespace WindLog {
         _vsnwprintf_s(msgBuf, _countof(msgBuf), _TRUNCATE, fmt, args);
         va_end(args);
 
-        // Strip trailing \n\r
         size_t len = wcslen(msgBuf);
         while (len > 0 && (msgBuf[len - 1] == L'\n' || msgBuf[len - 1] == L'\r'))
             msgBuf[--len] = L'\0';
-
-        if (ringWorthy)
-            logger.WriteToRingBuffer(fileLevel, msgBuf);
-
-        if (logger.IsEnabled(fileLevel))
-            logger.Write(fileLevel, msgBuf);
+        logger.Write(fileLevel, msgBuf);
     }
 }
 

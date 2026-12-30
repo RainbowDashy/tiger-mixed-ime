@@ -55,7 +55,6 @@ void CFileLogger::Write(LogLevel level, const wchar_t* message)
     std::lock_guard<std::mutex> lock(mu);
     fwprintf(stderr, L"    [log %d] %ls\n", (int)level, message);
 }
-void CFileLogger::WriteToRingBuffer(LogLevel, const wchar_t*) {}
 
 // ============================================================================
 // 测试用命名管道服务端：最小协议（同步命令回 ACK，异步命令不回）

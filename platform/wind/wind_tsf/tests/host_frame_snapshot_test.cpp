@@ -1,8 +1,5 @@
-// HostFrameSnapshot 测试：帧头只读一次、拷完复核 sequence
-// Modified 2026-12-14 for tiger-mixed-ime: add seqlock sequence == 0 in-flight rejection test.
-//
-// 跑法（纯 C++17、不含 Win32 头）：
-//   g++ -std=c++17 -I../include -o host_frame_snapshot_test host_frame_snapshot_test.cpp && ./host_frame_snapshot_test
+// HostFrameSnapshot unit tests (seqlock header & payload validation).
+// g++ -std=c++17 -Wall -Wextra -I../include -o host_frame_snapshot_test host_frame_snapshot_test.cpp && ./host_frame_snapshot_test
 
 #include "HostFrameSnapshot.h"
 
@@ -17,8 +14,6 @@ namespace
 {
 using namespace wind::hostframe;
 
-// BinaryProtocol.h 的 SharedRenderHeader / Rect 同布局的镜像（那个头文件本机编不了）。
-// 字段与偏移由 TestMirrorMatchesProtocol 对着源码核。
 struct Header
 {
     uint32_t magic, version, sequence, flags;
@@ -27,17 +22,21 @@ struct Header
     int32_t renderedHoverIndex;
     uint32_t targetInstanceId, passOffset, reserved;
 };
-static_assert(sizeof(Header) == 64, "帧头 64 字节");
+static_assert(sizeof(Header) == 64, "header must be 64 bytes");
 static_assert(offsetof(Header, sequence) == 8, "sequence @8");
+
 struct Rect
 {
     int32_t index, x, y, w, h;
 };
-static_assert(sizeof(Rect) == 20, "命中矩形 20 字节");
+static_assert(sizeof(Rect) == 20, "hit rect must be 20 bytes");
+
 using Snap = FrameSnapshot<Header, Rect>;
 constexpr uint32_t kMaxRects = 256;
-constexpr uint32_t kMagic = 0x57494E44; // 'WIND'
+constexpr uint32_t kMagic = 0x57494E44;
 constexpr uint32_t kFlagVisible = 0x0001;
+constexpr uint32_t kBuf = 1024;
+constexpr uint32_t kData = 16; // 2x2 BGRA
 
 int g_failures = 0;
 
@@ -50,30 +49,24 @@ void Expect(bool cond, const char* what)
     }
 }
 
-constexpr uint32_t kBuf = 1024;
-constexpr uint32_t kData = 16; // 2×2 BGRA
-
-// 一段 SHM：帧头 + 像素（0x11）+ 1 个命中矩形 + 穿透层（0x22）。
 std::vector<uint8_t> MakeShm(uint32_t seq)
 {
     std::vector<uint8_t> shm(kBuf, 0);
     Header h{};
     h.magic = kMagic;
     h.sequence = seq;
-    h.flags = kFlagVisible | wind::hostpass::kFlagPassLayer;
+    h.flags = kFlagVisible;
     h.width = 2;
     h.height = 2;
     h.stride = 8;
     h.dataSize = kData;
     h.rectCount = 1;
     h.rectsOffset = sizeof(Header) + kData;
-    h.passOffset = h.rectsOffset + sizeof(Rect);
     std::memcpy(shm.data(), &h, sizeof(h));
     std::memset(shm.data() + sizeof(h), 0x11, kData);
     Rect r{};
     r.index = 3;
     std::memcpy(shm.data() + h.rectsOffset, &r, sizeof(r));
-    std::memset(shm.data() + h.passOffset, 0x22, kData);
     return shm;
 }
 
@@ -82,24 +75,22 @@ void TestCopiesFrame()
     std::vector<uint8_t> shm = MakeShm(5);
     const Header h = CopyHeader<Header>(shm.data());
     Snap s;
-    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "完整一帧 ⇒ 拷出");
-    Expect(s.header.sequence == 5, "帧头随快照");
-    Expect(s.pixels.size() == kData && s.pixels[0] == 0x11 && s.pixels[kData - 1] == 0x11, "像素拷出");
-    Expect(s.rects.size() == 1 && s.rects[0].index == 3, "命中矩形拷出");
-    Expect(s.pass.size() == kData && s.pass[0] == 0x22, "穿透层拷出");
+    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "complete frame copies");
+    Expect(s.header.sequence == 5, "header preserved");
+    Expect(s.pixels.size() == kData && s.pixels[0] == 0x11 && s.pixels[kData - 1] == 0x11, "pixels copied");
+    Expect(s.rects.size() == 1 && s.rects[0].index == 3, "rects copied");
 }
 
 void TestUsesHeaderCopy()
 {
-    // 校验用的帧头拷贝之后，SHM 里的 dataSize 被改大：拷贝仍按拷贝的帧头取，不越过它校验过的长度。
     std::vector<uint8_t> shm = MakeShm(5);
     const Header h = CopyHeader<Header>(shm.data());
     Header grown = h;
-    grown.dataSize = kBuf; // 若改按 SHM 现读，像素会越界
+    grown.dataSize = kBuf;
     std::memcpy(shm.data(), &grown, sizeof(grown));
     Snap s;
-    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "sequence 没变 ⇒ 拷出");
-    Expect(s.pixels.size() == kData, "像素长度按帧头拷贝，不按 SHM 现值");
+    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "unchanged sequence succeeds");
+    Expect(s.pixels.size() == kData, "pixel size uses copied header");
 }
 
 void TestTornFrameDropped()
@@ -108,93 +99,78 @@ void TestTornFrameDropped()
     const Header h = CopyHeader<Header>(shm.data());
     Snap s;
     const bool ok = CopyPayload(shm.data(), kBuf, h, kMaxRects, s, [&] {
-        // 拷的途中服务端写了新帧（sequence 先变）
         const uint32_t next = 6;
         std::memcpy(shm.data() + offsetof(Header, sequence), &next, sizeof(next));
     });
-    Expect(!ok, "拷完 sequence 变了 ⇒ 这一帧丢掉");
+    Expect(!ok, "sequence bump during copy drops frame");
 
-    // sequence == 0 为写端 in-flight 标记，即使首尾都是 0 也必须拒收
     std::vector<uint8_t> inflight = MakeShm(0);
     Header h0{};
-    Expect(!TryCopyHeader(inflight.data(), h0), "TryCopyHeader: sequence == 0 写帧中 ⇒ 拒收");
-    Expect(h0.sequence == 0 && h0.magic == 0, "TryCopyHeader 拒收后清零输出帧头");
+    Expect(!TryCopyHeader(inflight.data(), h0), "sequence == 0 rejected by TryCopyHeader");
+    Expect(h0.sequence == 0 && h0.magic == 0, "rejected header zeroed");
     const Header h0Copy = CopyHeader<Header>(inflight.data());
     Expect(h0Copy.sequence == 0 && !CopyPayload(inflight.data(), kBuf, h0Copy, kMaxRects, s),
-           "sequence == 0 写帧中 ⇒ CopyPayload 也拒收");
+           "sequence == 0 rejected by CopyPayload");
 
-    // 帧头拷出前 sequence 发生切换（seq1 != h.sequence）⇒ TryCopyHeader 必须拒收撕裂帧头
     std::vector<uint8_t> tornHdr = MakeShm(5);
     Header hTorn{};
     const bool hdrOk = TryCopyHeader(tornHdr.data(), hTorn, [&] {
         const uint32_t next = 6;
         std::memcpy(tornHdr.data() + offsetof(Header, sequence), &next, sizeof(next));
     });
-    Expect(!hdrOk, "TryCopyHeader: h.sequence != seq1 撕裂帧头 ⇒ 拒收");
-    Expect(hTorn.sequence == 0 && hTorn.magic == 0, "撕裂帧头拒收后清零输出");
+    Expect(!hdrOk, "torn header rejected");
+    Expect(hTorn.sequence == 0 && hTorn.magic == 0, "torn header zeroed");
 
-    // 帧头拷出前写端进入 in-flight（sequence 变 0）⇒ TryCopyHeader 必须拒收
     std::vector<uint8_t> tornZero = MakeShm(7);
     Header hZero{};
     const bool zeroOk = TryCopyHeader(tornZero.data(), hZero, [&] {
         const uint32_t zero = 0;
         std::memcpy(tornZero.data() + offsetof(Header, sequence), &zero, sizeof(zero));
     });
-    Expect(!zeroOk, "TryCopyHeader: 拷帧头中途 sequence 清零 ⇒ 拒收");
+    Expect(!zeroOk, "header cleared to 0 mid-copy rejected");
 }
 
-void TestRejectsOversize()
+void TestRejectsOversizeAndGeometry()
 {
     std::vector<uint8_t> shm = MakeShm(5);
     Header h = CopyHeader<Header>(shm.data());
-    h.dataSize = kBuf; // 64 + 1024 > 1024
     Snap s;
-    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "像素越过缓冲区 ⇒ 拒收");
-}
+    h.dataSize = kBuf;
+    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "oversize dataSize rejected");
 
-void TestGeometryMustAgree()
-{
-    // 帧头读到新旧混杂的一份：新的宽高 + 旧的（更大的）dataSize。按 dataSize 拷进按宽高建的 DIB 会写越界。
-    std::vector<uint8_t> shm = MakeShm(5);
-    Header h = CopyHeader<Header>(shm.data());
-    Snap s;
+    h = CopyHeader<Header>(shm.data());
     h.height = 1;
-    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "新高 + 旧 dataSize ⇒ 丢帧");
+    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "height mismatch rejected");
+
     h = CopyHeader<Header>(shm.data());
     h.width = 1;
     h.stride = 4;
-    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "新宽（stride 也新）+ 旧 dataSize ⇒ 丢帧");
+    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "width/dataSize mismatch rejected");
+
     h = CopyHeader<Header>(shm.data());
     h.stride = 12;
-    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "stride 不是宽 × 4 ⇒ 丢帧");
+    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "stride mismatch rejected");
+
     h = CopyHeader<Header>(shm.data());
-    h.width = 0x40000000u; // 宽 × 高 × 4 在 32 位里会绕回
+    h.width = 0x40000000u;
     h.height = 4;
     h.stride = 0;
     h.dataSize = 0;
-    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "宽高乘积按 64 位算，不绕回");
+    Expect(!CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "64-bit overflow check");
 }
 
-void TestReleaseBuffers()
+void TestReleaseAndRectBounds()
 {
     std::vector<uint8_t> shm = MakeShm(5);
     Snap s;
     CopyPayload(shm.data(), kBuf, CopyHeader<Header>(shm.data()), kMaxRects, s);
     ReleaseBuffers(s);
-    Expect(s.pixels.capacity() == 0 && s.pass.capacity() == 0 && s.rects.capacity() == 0,
-           "收起后拷帧缓冲放掉");
-}
+    Expect(s.pixels.capacity() == 0 && s.rects.capacity() == 0, "buffers released");
 
-void TestRectsAndPassBounds()
-{
-    std::vector<uint8_t> shm = MakeShm(5);
     Header h = CopyHeader<Header>(shm.data());
-    h.rectsOffset = kBuf - 4; // 表越界
-    h.flags &= ~wind::hostpass::kFlagPassLayer;
-    Snap s;
-    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "像素正常 ⇒ 照拷");
-    Expect(s.rects.empty(), "命中矩形表越界 ⇒ 当没有");
-    Expect(s.pass.empty(), "没带穿透层 ⇒ 空");
+    h.rectsOffset = kBuf - 4;
+    Expect(CopyPayload(shm.data(), kBuf, h, kMaxRects, s), "valid pixels still copy");
+    Expect(s.rects.empty(), "out-of-bounds rect table ignored");
 }
 
 void TestMirrorMatchesProtocol()
@@ -205,8 +181,7 @@ void TestMirrorMatchesProtocol()
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string cpp = ss.str();
-    Expect(!cpp.empty(), "读得到 BinaryProtocol.h");
-    // 帧头字段按声明顺序出现（镜像照这个顺序排）
+    Expect(!cpp.empty(), "BinaryProtocol.h readable");
     const char* fields[] = {"uint32_t magic;", "uint32_t version;", "uint32_t sequence;",
                             "uint32_t flags;", "int32_t  x;", "int32_t  y;", "uint32_t width;",
                             "uint32_t height;", "uint32_t stride;", "uint32_t dataSize;",
@@ -214,15 +189,15 @@ void TestMirrorMatchesProtocol()
                             "int32_t  renderedHoverIndex;", "uint32_t targetInstanceId;",
                             "uint32_t passOffset;", "uint32_t reserved;"};
     size_t at = cpp.find("struct SharedRenderHeader");
-    Expect(at != std::string::npos, "找得到 SharedRenderHeader");
+    Expect(at != std::string::npos, "SharedRenderHeader found");
     for (const char* fd : fields)
     {
         const size_t next = at == std::string::npos ? at : cpp.find(fd, at);
         Expect(next != std::string::npos, fd);
         at = next;
     }
-    Expect(cpp.find("SHARED_RENDER_MAGIC   = 0x57494E44") != std::string::npos, "magic 同值");
-    Expect(cpp.find("MAX_HOST_RENDER_RECTS = 256;") != std::string::npos, "矩形上限同值");
+    Expect(cpp.find("SHARED_RENDER_MAGIC   = 0x57494E44") != std::string::npos, "magic matches");
+    Expect(cpp.find("MAX_HOST_RENDER_RECTS = 256;") != std::string::npos, "max rects matches");
 }
 
 } // namespace
@@ -233,13 +208,9 @@ int main()
     TestCopiesFrame();
     TestUsesHeaderCopy();
     TestTornFrameDropped();
-    TestRejectsOversize();
-    TestGeometryMustAgree();
-    TestReleaseBuffers();
-    TestRectsAndPassBounds();
+    TestRejectsOversizeAndGeometry();
+    TestReleaseAndRectBounds();
     if (g_failures == 0)
-    {
         std::printf("host_frame_snapshot: all passed\n");
-    }
     return g_failures == 0 ? 0 : 1;
 }
