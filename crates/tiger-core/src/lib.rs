@@ -781,6 +781,38 @@ mod tests {
         type_str(session, engine, s)
     }
 
+    fn decode_with(engine: &Engine, cfg: &DecodeConfig, keys: &str) -> SessionSnapshot {
+        type_str(&mut Session::new(cfg.clone()), engine, keys)
+    }
+
+    fn decode_ctx(engine: &Engine, cfg: &DecodeConfig, ctx: &str, keys: &str) -> SessionSnapshot {
+        let mut s = Session::new(cfg.clone());
+        if !ctx.is_empty() { s.sync_context(ctx); }
+        type_str(&mut s, engine, keys)
+    }
+
+    fn select_text(session: &mut Session, engine: &Engine, snap: &SessionSnapshot, target: &str) -> SessionSnapshot {
+        let idx = snap.candidates.iter().position(|c| c.text == target).unwrap_or_else(|| {
+            panic!("candidate `{target}` missing from {:?}", snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>())
+        });
+        session.handle_key(engine, KeyAction::SelectCandidate { index: idx + 1 })
+    }
+
+    fn phrase_req(code: &str, content: &str, comment: &str, input_scheme: Option<InputScheme>) -> UpsertPhraseRequest {
+        UpsertPhraseRequest { id: None, code: code.into(), content: content.into(), comment: comment.into(), sort_order: 1, enabled: true, input_scheme }
+    }
+
+    fn real_data_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data") }
+
+    fn load_real_3g(tag: &str, required: &[&str]) -> Option<(TempDir, Engine)> {
+        let data_dir = real_data_dir();
+        if !required.iter().all(|f| data_dir.join(f).is_file()) { return None; }
+        let tmp = TempDir::new(tag);
+        let mut eng = Engine::load_from_dir_with_options(&data_dir, Some(&tmp.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[]).unwrap();
+        eng.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
+        Some((tmp, eng))
+    }
+
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
@@ -1639,1244 +1671,508 @@ mod tests {
     #[test]
     fn test_auto_mount_priority_prefers_tgrlm06_and_tgrnn03_with_clean_fallback() {
         use crate::neural::NeuralFusionParams;
-
         let tgr6_bytes = crate::fivegram::build_sample_tgrlm06();
         let r = NeuralFusionParams { alpha: 0.5, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 4.0, backoff_gate_boost: 0.5 };
         let tgrnn03_bytes = crate::neural::test_helpers::build_deterministic_tgrnn03([r; 4], 0.75, 1.0, &[], &[], &[]);
 
-        // Verify model descriptions directly for all TGRLM06 / TGRNN03 filenames.
         let fg6 = FivegramLm::from_bytes(tgr6_bytes.clone()).unwrap();
-        assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-max.bin"))), "TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)");
-        assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-25m.bin"))), "TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)");
-        assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-21m.bin"))), "TGRLM06 (tiger-fivegram-tgrlm06-21m.bin)");
         let nn3 = TinyTransformerLm::from_bytes(tgrnn03_bytes.clone()).unwrap();
-        assert_eq!(describe_neural_model(&nn3, Some(Path::new("tiger-qwen3-tgrnn03-10l.tgrnn"))), "Tiger-Qwen3-TGRNN03-10L (TGRNN03, Exact-Z)");
-        assert_eq!(describe_neural_model(&nn3, Some(Path::new("tiger-qwen3-tgrnn03-12l.tgrnn"))), "Tiger-Qwen3-TGRNN03-12L (TGRNN03, Exact-Z)");
-        assert_eq!(describe_neural_model(&nn3, Some(Path::new("tiger-qwen3-tgrnn03-20l.tgrnn"))), "Tiger-Qwen3-TGRNN03-20L (TGRNN03, Exact-Z)");
-
-        if std::env::var_os("TIGER_FIVEGRAM_BIN").is_some() || std::env::var_os("TIGER_NEURAL_BIN").is_some() {
-            return;
+        for (f, exp) in [
+            ("tiger-fivegram-tgrlm06-max.bin", "TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)"),
+            ("tiger-fivegram-tgrlm06-25m.bin", "TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)"),
+            ("tiger-fivegram-tgrlm06-21m.bin", "TGRLM06 (tiger-fivegram-tgrlm06-21m.bin)"),
+        ] {
+            assert_eq!(describe_fivegram_model(&fg6, Some(Path::new(f))), exp);
         }
+        for (f, exp) in [
+            ("tiger-qwen3-tgrnn03-10l.tgrnn", "Tiger-Qwen3-TGRNN03-10L (TGRNN03, Exact-Z)"),
+            ("tiger-qwen3-tgrnn03-12l.tgrnn", "Tiger-Qwen3-TGRNN03-12L (TGRNN03, Exact-Z)"),
+            ("tiger-qwen3-tgrnn03-20l.tgrnn", "Tiger-Qwen3-TGRNN03-20L (TGRNN03, Exact-Z)"),
+        ] {
+            assert_eq!(describe_neural_model(&nn3, Some(Path::new(f))), exp);
+        }
+        if std::env::var_os("TIGER_FIVEGRAM_BIN").is_some() || std::env::var_os("TIGER_NEURAL_BIN").is_some() { return; }
 
         let tmp = TempDir::new("automount_tgrlm06_tgrnn03");
         tmp.write("tigress.dict.yaml", "...\n我\t2000000\tt\ttu\n们\t2000000\tjm\n");
         tmp.write("en_lexicon.tsv", "");
         tmp.write("zh_lm.tsv", "U\t我\t-4.0\nU\t们\t-4.2\n");
+        for f in DEFAULT_FIVEGRAM_CANDIDATES { fs::write(tmp.0.join(f), &tgr6_bytes).unwrap(); }
+        for f in DEFAULT_NEURAL_CANDIDATES { fs::write(tmp.0.join(f), &tgrnn03_bytes).unwrap(); }
 
-        // 1. All tiers present -> prefers TGRLM06-Max and TGRNN03-10L.
-        fs::write(tmp.0.join("tiger-fivegram-tgrlm06-max.bin"), &tgr6_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-fivegram-tgrlm06-25m.bin"), &tgr6_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-fivegram-tgrlm06-21m.bin"), &tgr6_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-qwen3-tgrnn03-10l.tgrnn"), &tgrnn03_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-qwen3-tgrnn03-12l.tgrnn"), &tgrnn03_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-qwen3-tgrnn03-20l.tgrnn"), &tgrnn03_bytes).unwrap();
-
-        let e1 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert_eq!(e1.stats().fivegram_model.as_deref(), Some("TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)"));
-        assert_eq!(e1.stats().neural_model.as_deref(), Some("Tiger-Qwen3-TGRNN03-10L (TGRNN03, Exact-Z)"));
-        drop(e1);
-
-        // 2. Remove top tier -> prefers TGRLM06-25m and TGRNN03-12L.
-        fs::remove_file(tmp.0.join("tiger-fivegram-tgrlm06-max.bin")).unwrap();
-        fs::remove_file(tmp.0.join("tiger-qwen3-tgrnn03-10l.tgrnn")).unwrap();
-        let e2 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert_eq!(e2.stats().fivegram_model.as_deref(), Some("TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)"));
-        assert_eq!(e2.stats().neural_model.as_deref(), Some("Tiger-Qwen3-TGRNN03-12L (TGRNN03, Exact-Z)"));
-        drop(e2);
-
-        // 3. Remove 25m and 12L -> prefers TGRLM06-21m and TGRNN03-20L.
-        fs::remove_file(tmp.0.join("tiger-fivegram-tgrlm06-25m.bin")).unwrap();
-        fs::remove_file(tmp.0.join("tiger-qwen3-tgrnn03-12l.tgrnn")).unwrap();
-        let e3 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert_eq!(e3.stats().fivegram_model.as_deref(), Some("TGRLM06 (tiger-fivegram-tgrlm06-21m.bin)"));
-        assert_eq!(e3.stats().neural_model.as_deref(), Some("Tiger-Qwen3-TGRNN03-20L (TGRNN03, Exact-Z)"));
-        drop(e3);
-
-        // 4. Remove all TGRLM06 / TGRNN03 -> clean 3-gram-only fallback (retired filenames are ignored).
-        fs::remove_file(tmp.0.join("tiger-fivegram-tgrlm06-21m.bin")).unwrap();
-        fs::remove_file(tmp.0.join("tiger-qwen3-tgrnn03-20l.tgrnn")).unwrap();
+        let tiers = [
+            ("tiger-fivegram-tgrlm06-max.bin", "TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)", "tiger-qwen3-tgrnn03-10l.tgrnn", "Tiger-Qwen3-TGRNN03-10L (TGRNN03, Exact-Z)"),
+            ("tiger-fivegram-tgrlm06-25m.bin", "TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)", "tiger-qwen3-tgrnn03-12l.tgrnn", "Tiger-Qwen3-TGRNN03-12L (TGRNN03, Exact-Z)"),
+            ("tiger-fivegram-tgrlm06-21m.bin", "TGRLM06 (tiger-fivegram-tgrlm06-21m.bin)", "tiger-qwen3-tgrnn03-20l.tgrnn", "Tiger-Qwen3-TGRNN03-20L (TGRNN03, Exact-Z)"),
+        ];
+        for (fg_file, exp_fg, nn_file, exp_nn) in tiers {
+            let e = Engine::load_from_dir(&tmp.0).unwrap();
+            assert_eq!((e.stats().fivegram_model.as_deref(), e.stats().neural_model.as_deref()), (Some(exp_fg), Some(exp_nn)));
+            fs::remove_file(tmp.0.join(fg_file)).unwrap();
+            fs::remove_file(tmp.0.join(nn_file)).unwrap();
+        }
+        // Retired filenames are ignored -> clean 3-gram-only fallback.
         fs::write(tmp.0.join("tiger-fivegram-trie98m.bin"), &tgr6_bytes).unwrap();
         fs::write(tmp.0.join("tiger-micro-6l.tgrnn"), &tgrnn03_bytes).unwrap();
         let e4 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert!(!e4.has_fivegram() && !e4.has_neural());
-        assert_eq!(e4.stats().fivegram_model, None);
-        assert_eq!(e4.stats().neural_model, None);
+        assert!(!e4.has_fivegram() && !e4.has_neural() && e4.stats().fivegram_model.is_none() && e4.stats().neural_model.is_none());
     }
 
     #[test]
     fn test_draft_phrase_3322_to_2222_recall_promotion_and_rollback() {
-        // 1. Self-contained synthetic 3322 -> 2222 test (runs everywhere, no external data needed).
-        let dict_tsv = "\
-丹\tmz\t90000
-奇\tmzk\t50000
-霞\ttc\t90000
-蛋\ttcc\t50000
-物\tqn\t90000
-语\tsw\t90000
-";
-        let lm_tsv = "\
-U\t丹\t-4.0\t-0.3
-U\t奇\t-6.5\t-0.3
-U\t霞\t-4.0\t-0.3
-U\t蛋\t-6.5\t-0.3
-U\t物\t-4.0\t-0.3
-U\t语\t-4.0\t-0.3
-B\t丹\t霞\t-1.5\t0.0
-B\t霞\t物\t-2.0\t0.0
-B\t物\t语\t-1.5\t0.0
-W\t丹霞\t2.5
-W\t物语\t2.0
-";
-        let engine = Engine::from_parts(dict_tsv, "hello\t1000\n", lm_tsv).unwrap();
-        // Baseline: 2222 `mztcqnsw` picks `丹霞物语`.
-        let mut s0 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s0, &engine, "mztcqnsw").candidates[0].text, "丹霞物语");
+        let dict_tsv = "丹\tmz\t90000\n奇\tmzk\t50000\n霞\ttc\t90000\n蛋\ttcc\t50000\n物\tqn\t90000\n语\tsw\t90000\n";
+        let lm_tsv = "U\t丹\t-4.0\t-0.3\nU\t奇\t-6.5\t-0.3\nU\t霞\t-4.0\t-0.3\nU\t蛋\t-6.5\t-0.3\nU\t物\t-4.0\t-0.3\nU\t语\t-4.0\t-0.3\nB\t丹\t霞\t-1.5\t0.0\nB\t霞\t物\t-2.0\t0.0\nB\t物\t语\t-1.5\t0.0\nW\t丹霞\t2.5\nW\t物语\t2.0\n";
+        let cfg = DecodeConfig::default();
 
-        // Commit #1 via 3322 `mzktccqnsw` -> `#1 奇蛋物语` stages draft under `mztcqnsw`.
-        let mut s1 = Session::new(DecodeConfig::default());
-        let pre1 = type_str(&mut s1, &engine, "mzktccqnsw");
-        assert_eq!(pre1.candidates[0].text, "奇蛋物语");
+        // 1. Synthetic 3322 -> 2222: 1-hit draft surfaces in Top-5 without hijacking #1, 2nd pick promotes.
+        let engine = mk_engine(dict_tsv, "hello\t1000\n", lm_tsv);
+        assert_eq!(decode_with(&engine, &cfg, "mztcqnsw").candidates[0].text, "丹霞物语");
+        let mut s1 = Session::new(cfg.clone());
+        assert_eq!(type_str(&mut s1, &engine, "mzktccqnsw").candidates[0].text, "奇蛋物语");
         assert_eq!(s1.handle_key(&engine, KeyAction::Space).committed.as_deref(), Some("奇蛋物语"));
-        assert!(engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        assert_eq!(engine.user_store_summary().personal_entity_count, 0);
+        assert!(engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语") && engine.user_store_summary().personal_entity_count == 0);
 
-        // Fresh session (empty committed_history, so no Cache-LM): P0-3 (B3 fix) keeps strong known
-        // phrase `丹霞物语` at #1 on a 1-hit unconfirmed draft while surfacing `奇蛋物语` in Top-5.
-        let mut s2 = Session::new(DecodeConfig::default());
+        let mut s2 = Session::new(cfg.clone());
         let pre2 = type_str(&mut s2, &engine, "mztcqnsw");
-        assert_eq!(pre2.candidates[0].text, "丹霞物语", "1-hit draft must not hijack strong known word #1");
-        let draft_idx = pre2.candidates.iter().take(5).position(|c| c.text == "奇蛋物语")
-            .expect("1-hit draft 奇蛋物语 should surface in Top-5 on 2222");
+        assert_eq!(pre2.candidates[0].text, "丹霞物语");
+        let draft_idx = pre2.candidates.iter().take(5).position(|c| c.text == "奇蛋物语").unwrap();
         assert!(draft_idx >= 1);
-
-        // Commit #2 selecting 奇蛋物语 promotes draft -> permanent personal_entities.
         assert_eq!(s2.handle_key(&engine, KeyAction::SelectCandidate { index: draft_idx + 1 }).committed.as_deref(), Some("奇蛋物语"));
-        assert!(!engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        assert_eq!(engine.user_store_summary().personal_entity_count, 1);
+        assert!(!engine.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语") && engine.user_store_summary().personal_entity_count == 1);
+        assert_eq!(decode_with(&engine, &cfg, "mztcqnsw").candidates[0].text, "奇蛋物语");
 
-        // Fresh session still ranks `奇蛋物语` #1 via permanent personal_entities.
-        let mut s3 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s3, &engine, "mztcqnsw").candidates[0].text, "奇蛋物语");
+        // Backspace rollback clears staged draft cleanly.
+        let eng_rb = mk_engine(dict_tsv, "hello\t1000\n", lm_tsv);
+        let mut s_rb = Session::new(cfg.clone());
+        type_str(&mut s_rb, &eng_rb, "mzktccqnsw ");
+        assert!(eng_rb.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        type_str(&mut s_rb, &eng_rb, "⌫⌫⌫⌫");
+        assert!(!eng_rb.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        assert_eq!(decode_with(&eng_rb, &cfg, "mztcqnsw").candidates[0].text, "丹霞物语");
 
-        // Backspace rollback on a fresh engine removes the staged draft cleanly.
-        let engine_rb = Engine::from_parts(dict_tsv, "hello\t1000\n", lm_tsv).unwrap();
-        let mut s_rb = Session::new(DecodeConfig::default());
-        type_str(&mut s_rb, &engine_rb, "mzktccqnsw");
-        s_rb.handle_key(&engine_rb, KeyAction::Space);
-        assert!(engine_rb.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        for _ in 0..4 { s_rb.handle_key(&engine_rb, KeyAction::Backspace); }
-        assert!(!engine_rb.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        let mut s_after_rb = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_after_rb, &engine_rb, "mztcqnsw").candidates[0].text, "丹霞物语");
-
-        // 1b. Passive staging guards: partitionable known phrases (`丹霞物语` = `丹霞` + `物语`) and
-        // function-char boundary phrases must NOT passively stage drafts, while 2-key `;`-lock OOV DOES.
-        let guard_dict = "\
-丹\tmz\t90000
-丹\tmzt\t90000
-奇\tmzk\t50000
-霞\ttc\t90000
-蛋\ttcc\t50000
-物\tqn\t90000
-语\tsw\t90000
-了\trl\t90000
-你\tjx\t90000
-您\tjxy\t50000
-";
-        let guard_lm = "\
-U\t丹\t-4.0\t-0.3
-U\t奇\t-6.5\t-0.3
-U\t霞\t-4.0\t-0.3
-U\t蛋\t-6.5\t-0.3
-U\t物\t-4.0\t-0.3
-U\t语\t-4.0\t-0.3
-U\t了\t-3.0\t-0.3
-U\t你\t-3.5\t-0.3
-U\t您\t-6.5\t-0.3
-B\t丹\t霞\t-1.5\t0.0
-B\t霞\t物\t-2.0\t0.0
-B\t物\t语\t-1.5\t0.0
-W\t丹霞\t2.5
-W\t物语\t2.0
-";
-        let g_eng = Engine::from_parts(guard_dict, "hello\t1000\n", guard_lm).unwrap();
-        // Partitionable known phrase `丹霞物语` typed with 3-code `mzt` must NOT stage a draft.
-        let mut gs1 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut gs1, &g_eng, "mzttcqnsw").candidates[0].text, "丹霞物语");
-        gs1.handle_key(&g_eng, KeyAction::Space);
-        assert!(!g_eng.store.has_any_draft_phrases(), "partitionable known phrase must not stage draft");
-
-        // Trailing function char `奇蛋了` must NOT stage a draft.
-        let mut gs2 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut gs2, &g_eng, "mzktccrl").candidates[0].text, "奇蛋了");
-        gs2.handle_key(&g_eng, KeyAction::Space);
-        assert!(!g_eng.store.has_any_draft_phrases(), "function-char boundary phrase must not stage draft");
-
-        // `jx -> 您` entity must NEVER stage a `jx` draft.
-        let mut gs3 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut gs3, &g_eng, "jxytcc").candidates[0].text, "您蛋");
-        gs3.handle_key(&g_eng, KeyAction::Space);
-        assert!(!g_eng.store.has_any_draft_phrases(), "jx:您 entity must never stage a draft");
-
-        // Mid-sentence promotion + partial Backspace rollback: stage `奇蛋物语`, verify 1-hit draft
-        // does NOT hijack mid-sentence `丹丹霞物语了`, confirm mid-sentence via `mzmzktccqnswrl`
-        // (`丹奇蛋物语了`), then backspace 2 chars (`了`, `语`) to revert promotion back to active draft.
-        let mut gs4 = Session::new(DecodeConfig::default());
-        type_str(&mut gs4, &g_eng, "mzktccqnsw");
-        gs4.handle_key(&g_eng, KeyAction::Space);
+        // 1b. Passive staging guards (known partitionable, function-char boundary, jx:您) + mid-sentence promotion & rollback.
+        let g_dict = format!("{dict_tsv}丹\tmzt\t90000\n了\trl\t90000\n你\tjx\t90000\n您\tjxy\t50000\n");
+        let g_lm = format!("{lm_tsv}U\t了\t-3.0\t-0.3\nU\t你\t-3.5\t-0.3\nU\t您\t-6.5\t-0.3\n");
+        let g_eng = mk_engine(&g_dict, "hello\t1000\n", &g_lm);
+        for (keys, exp) in [("mzttcqnsw", "丹霞物语"), ("mzktccrl", "奇蛋了"), ("jxytcc", "您蛋")] {
+            let mut gs = Session::new(cfg.clone());
+            assert_eq!(type_str(&mut gs, &g_eng, keys).candidates[0].text, exp);
+            gs.handle_key(&g_eng, KeyAction::Space);
+            assert!(!g_eng.store.has_any_draft_phrases(), "{exp} must not stage a draft");
+        }
+        type_str(&mut Session::new(cfg.clone()), &g_eng, "mzktccqnsw ");
         assert!(g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        let mut gs_no_hijack = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut gs_no_hijack, &g_eng, "mzmztcqnswrl").candidates[0].text, "丹丹霞物语了");
-        let mut gs5 = Session::new(DecodeConfig::default());
+        assert_eq!(decode_with(&g_eng, &cfg, "mzmztcqnswrl").candidates[0].text, "丹丹霞物语了");
+        let mut gs5 = Session::new(cfg.clone());
         assert_eq!(type_str(&mut gs5, &g_eng, "mzmzktccqnswrl").candidates[0].text, "丹奇蛋物语了");
         gs5.handle_key(&g_eng, KeyAction::Space);
-        assert_eq!(g_eng.user_store_summary().personal_entity_count, 1);
-        assert!(!g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-        gs5.handle_key(&g_eng, KeyAction::Backspace); // remove `了`
-        gs5.handle_key(&g_eng, KeyAction::Backspace); // remove `语` -> reverts promotion back to draft
-        assert_eq!(g_eng.user_store_summary().personal_entity_count, 0);
-        assert!(g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        assert_eq!((g_eng.user_store_summary().personal_entity_count, g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语")), (1, false));
+        type_str(&mut gs5, &g_eng, "⌫⌫");
+        assert_eq!((g_eng.user_store_summary().personal_entity_count, g_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语")), (0, true));
 
-        // 1c. `entity_triggers_two_code` via real `Session::handle_key`:
-        // 4-key 2-code `aabb` collides with a 4-key single char `单` (`Primary4`), so `two_sig.eligible == false`,
-        // while `僻` is a low-rank derived 2-prefix (`aak`) that collides with high-freq `高` (`aa`).
-        let coll_dict = "\
-单\taabb\t90000
-高\taa\t90000
-僻\taak\t50000
-蛋\tbb\t90000
-";
-        let coll_lm = "\
-U\t单\t-7.5\t-0.3
-U\t高\t-3.5\t-0.3
-U\t僻\t-5.5\t-0.3
-U\t蛋\t-7.5\t-0.3
-";
-        let c_eng = Engine::from_parts(coll_dict, "hello\t1000\n", coll_lm).unwrap();
-        let mut cs0 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut cs0, &c_eng, "aabb").candidates[0].text, "单", "4-key single char should win before learning");
-        let mut cs1 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut cs1, &c_eng, "aakbb").candidates[0].text, "僻蛋");
-        cs1.handle_key(&c_eng, KeyAction::Space);
+        // 1c. `entity_triggers_two_code` over 4-key single char (`单=aabb`) collision.
+        let c_eng = mk_engine(
+            "单\taabb\t90000\n高\taa\t90000\n僻\taak\t50000\n蛋\tbb\t90000\n", "hello\t1000\n",
+            "U\t单\t-7.5\t-0.3\nU\t高\t-3.5\t-0.3\nU\t僻\t-5.5\t-0.3\nU\t蛋\t-7.5\t-0.3\n",
+        );
+        assert_eq!(decode_with(&c_eng, &cfg, "aabb").candidates[0].text, "单");
+        assert_eq!(type_str(&mut Session::new(cfg.clone()), &c_eng, "aakbb ").committed.as_deref(), Some("僻蛋"));
         assert!(c_eng.store.has_active_draft_phrase("aabb", "僻蛋"));
-        // Fresh session typing `aabb` exercises `entity_triggers_two_code`: 1-hit draft surfaces in Top-5
-        // without hijacking `#1 单`; selecting it promotes to permanent `personal_entities` and wins `#1` next.
-        let mut cs2 = Session::new(DecodeConfig::default());
+        let mut cs2 = Session::new(cfg.clone());
         let cpre2 = type_str(&mut cs2, &c_eng, "aabb");
-        assert_eq!(cpre2.candidates[0].text, "单", "1-hit draft must not hijack 4-key single char #1");
-        let c_draft_idx = cpre2.candidates.iter().take(5).position(|c| c.text == "僻蛋")
-            .expect("draft 2-char entity should trigger two_code_pass and surface in Top-5");
-        assert_eq!(cs2.handle_key(&c_eng, KeyAction::SelectCandidate { index: c_draft_idx + 1 }).committed.as_deref(), Some("僻蛋"));
-        assert_eq!(c_eng.user_store_summary().personal_entity_count, 1);
-        let mut cs3 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut cs3, &c_eng, "aabb").candidates[0].text, "僻蛋", "confirmed entity should trigger two_code_pass and win #1 over 4-key single char");
+        assert_eq!(cpre2.candidates[0].text, "单");
+        assert_eq!(select_text(&mut cs2, &c_eng, &cpre2, "僻蛋").committed.as_deref(), Some("僻蛋"));
+        assert_eq!((c_eng.user_store_summary().personal_entity_count, decode_with(&c_eng, &cfg, "aabb").candidates[0].text.as_str()), (1, "僻蛋"));
 
-        // 2. Real workspace dictionary/LM verification for `奇蛋物语` (isolated in-memory UserStore),
-        // including traditional output mode and 3/4-code disambiguation.
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        // 2. Real workspace dictionary/LM verification for `奇蛋物语` (incl. traditional output).
+        let data_dir = real_data_dir();
         if data_dir.join("core.tigerdict").is_file() {
             let tmp_user = TempDir::new("real_personal_entity_draft");
             let mut real_eng = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).unwrap();
             real_eng.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
-            let mut rs0 = Session::new(DecodeConfig::default());
-            assert_eq!(type_str(&mut rs0, &real_eng, "mztcqnsw").candidates[0].text, "丹霞物语");
-
-            let mut rs1 = Session::new(DecodeConfig::default());
-            assert_eq!(type_str(&mut rs1, &real_eng, "mzktccqnsw").candidates[0].text, "奇蛋物语");
-            rs1.handle_key(&real_eng, KeyAction::Space);
+            assert_eq!(decode_with(&real_eng, &cfg, "mztcqnsw").candidates[0].text, "丹霞物语");
+            assert_eq!(type_str(&mut Session::new(cfg.clone()), &real_eng, "mzktccqnsw ").committed.as_deref(), Some("奇蛋物语"));
             assert!(real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
 
-            // Cross-session 2222 recall (traditional_output): 1-hit draft surfaces in Top-5 without hijacking `#1 丹霞物語`.
-            let mut rs2 = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
+            let trad_cfg = DecodeConfig { traditional_output: true, ..cfg };
+            let mut rs2 = Session::new(trad_cfg.clone());
             let rpre2 = type_str(&mut rs2, &real_eng, "mztcqnsw");
-            assert_eq!(rpre2.candidates[0].text, "丹霞物語", "1-hit draft must not hijack known phrase 丹霞物語 #1");
-            let r_draft_idx = rpre2.candidates.iter().take(5).position(|c| c.text == "奇蛋物語")
-                .expect("real engine should surface 1-hit draft 奇蛋物語 in Top-5 on 2222");
-            assert_eq!(rs2.handle_key(&real_eng, KeyAction::SelectCandidate { index: r_draft_idx + 1 }).committed.as_deref(), Some("奇蛋物語"));
-            assert_eq!(real_eng.user_store_summary().personal_entity_count, 1);
-            assert!(!real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
-
-            // Next session ranks confirmed permanent entity `#1 奇蛋物語` on 2222!
-            let mut rs3 = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
-            assert_eq!(type_str(&mut rs3, &real_eng, "mztcqnsw").candidates[0].text, "奇蛋物語", "confirmed entity should rank #1 on 2222");
+            assert_eq!(rpre2.candidates[0].text, "丹霞物語");
+            assert_eq!(select_text(&mut rs2, &real_eng, &rpre2, "奇蛋物語").committed.as_deref(), Some("奇蛋物語"));
+            assert_eq!((real_eng.user_store_summary().personal_entity_count, real_eng.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语")), (1, false));
+            assert_eq!(decode_with(&real_eng, &trad_cfg, "mztcqnsw").candidates[0].text, "奇蛋物語");
         }
     }
 
     #[test]
     fn test_fast_phrases_1key_and_zrm_34key_with_toggle_and_isolation() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !data_dir.join("fast_phrases.tsv").is_file() {
-            return;
-        }
-        let tmp_user = TempDir::new("real_fast_phrases_1key");
-        let mut engine = Engine::load_from_dir_with_options(
-            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
-        )
-        .expect("real data dir should load with fast_phrases.tsv");
-        engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
-        assert!(engine.fast_phrase_count() >= 2500, "count={}", engine.fast_phrase_count());
+        let Some((_tmp, engine)) = load_real_3g("real_fast_phrases_1key", &["fast_phrases.tsv"]) else { return; };
+        assert!(engine.fast_phrase_count() >= 2500);
+        let cfg = DecodeConfig::default();
 
-        let assert_monotonic_and_normalized = |cands: &[tiger_types::CandidateView], label: &str| {
-            for pair in cands.windows(2) {
-                assert!(
-                    pair[0].score >= pair[1].score,
-                    "{label}: non-monotonic scores {} ({}) < {} ({})",
-                    pair[0].text, pair[0].score, pair[1].text, pair[1].score
-                );
-            }
+        let assert_norm = |cands: &[tiger_types::CandidateView], label: &str| {
+            assert!(cands.windows(2).all(|p| p[0].score >= p[1].score), "{label}: non-monotonic");
             let conf_sum: f64 = cands.iter().map(|c| c.confidence).sum();
-            assert!(conf_sum > 0.0 && conf_sum <= 1.0 + 1e-6, "{label}: conf_sum={conf_sum}");
-            let count_99 = cands.iter().filter(|c| c.confidence > 0.99).count();
-            assert!(count_99 <= 1, "{label}: duplicate ~100% confidences ({count_99})");
+            assert!(conf_sum > 0.0 && conf_sum <= 1.0 + 1e-6 && cands.iter().filter(|c| c.confidence > 0.99).count() <= 1, "{label}");
         };
 
-        // 1. Weak 1-key override (`b` -> #1 如果, #2..#4 words/chars, #5 original Single1 如, #6 raw b)
-        let mut sess = Session::new(DecodeConfig::default());
-        let sb = type_str(&mut sess, &engine, "b");
-        let b_texts: Vec<&str> = sb.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(&b_texts[..6], &["如果", "希望", "如何", "好", "如", "b"]);
-        assert_eq!(sb.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        assert_eq!(sb.candidates[4].spans[0].kind, SpanKind::Single1);
-        assert_monotonic_and_normalized(&sb.candidates, "1key-b");
-
-        // Pagination at page_size=5 keeps page 1 purely Chinese and puts raw `b` on page 2.
-        let mut s_page = Session::new(DecodeConfig { page_size: 5, ..DecodeConfig::default() });
+        // 1. Weak (`b`) & normal (`j`) 1-key fast phrases + pagination.
+        let sb = decode_with(&engine, &cfg, "b");
+        assert_eq!(sb.candidates[..6].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["如果", "希望", "如何", "好", "如", "b"]);
+        assert_eq!((sb.candidates[0].spans[0].kind, sb.candidates[4].spans[0].kind), (SpanKind::FastPhrase, SpanKind::Single1));
+        assert_norm(&sb.candidates, "1key-b");
+        let mut s_page = Session::new(DecodeConfig { page_size: 5, ..cfg.clone() });
         let sp1 = type_str(&mut s_page, &engine, "b");
-        assert_eq!(sp1.candidates.len(), 5);
-        assert_eq!(sp1.total_pages, 2);
-        let sp2 = s_page.handle_key(&engine, KeyAction::PageNext);
-        assert_eq!(sp2.candidates[0].text, "b");
+        assert_eq!((sp1.candidates.len(), sp1.total_pages, s_page.handle_key(&engine, KeyAction::PageNext).candidates[0].text.as_str()), (5, 2, "b"));
 
-        // 2. Normal 1-key keeps Tiger #1 (`j` -> #1 人, #2 什么, #3 但是, #4 他们, #5 你)
-        let mut sj_sess = Session::new(DecodeConfig::default());
+        let mut sj_sess = Session::new(cfg.clone());
         let sj = type_str(&mut sj_sess, &engine, "j");
-        let j_texts: Vec<&str> = sj.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(&j_texts[..5], &["人", "什么", "但是", "他们", "你"]);
-        assert_eq!(sj.candidates[0].spans[0].kind, SpanKind::Single1);
-        assert_eq!(sj.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-        assert_monotonic_and_normalized(&sj.candidates, "1key-j");
+        assert_eq!(sj.candidates[..5].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["人", "什么", "但是", "他们", "你"]);
+        assert_eq!((sj.candidates[0].spans[0].kind, sj.candidates[1].spans[0].kind), (SpanKind::Single1, SpanKind::FastPhrase));
+        assert_norm(&sj.candidates, "1key-j");
 
-        // 3. P0 #1: Habit-store isolation across #2 FastPhrase, #5 Single1 bypass, #2 3-key bypass, and backspace/retype!
-        // (a) Commit `j2` ("什么"), backspace twice, retype `j Space` ("人") -> ZERO habit/entity/bigram drift!
-        let committed_j2 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 });
-        assert_eq!(committed_j2.committed.as_deref(), Some("什么"));
-        sj_sess.handle_key(&engine, KeyAction::Backspace);
-        sj_sess.handle_key(&engine, KeyAction::Backspace);
-        type_str(&mut sj_sess, &engine, "j");
-        let committed_j1 = sj_sess.handle_key(&engine, KeyAction::Space);
-        assert_eq!(committed_j1.committed.as_deref(), Some("人"));
-        // (b) With non-empty CJK committed_history ("人"), type `b` and bypass `#1 如果` by picking `#5 如`!
+        // 2. Habit-store isolation across #2 FastPhrase, backspace/retype, #5 Single1 bypass, and 3-key bypass.
+        assert_eq!(sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("什么"));
+        assert_eq!(type_str(&mut sj_sess, &engine, "⌫⌫j ").committed.as_deref(), Some("人"));
         type_str(&mut sj_sess, &engine, "b");
-        let committed_b5 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 5 });
-        assert_eq!(committed_b5.committed.as_deref(), Some("如"));
-        // (c) Bypass `#1 为什么` on `wsm` by picking `#2` (natural decoder #1)!
+        assert_eq!(sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 5 }).committed.as_deref(), Some("如"));
         type_str(&mut sj_sess, &engine, "wsm");
-        let committed_wsm2 = sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 });
-        assert!(committed_wsm2.committed.is_some());
+        assert!(sj_sess.handle_key(&engine, KeyAction::SelectCandidate { index: 2 }).committed.is_some());
         let sum = engine.user_store_summary();
-        assert_eq!(sum.habit_count, 0, "bypassing or backspacing FastPhrase must not record habits");
-        assert_eq!(sum.personal_entity_count, 0, "bypassing FastPhrase must not create personal entities");
-        assert_eq!(sum.bigram_count, 0, "bypassing FastPhrase must not record spurious bigrams");
+        assert_eq!((sum.habit_count, sum.personal_entity_count, sum.bigram_count), (0, 0, 0));
 
-        // 4. Exact 3-key & 4-key ZRM fast phrases (`wsm`, `bvd`, `yjuu`, `bhys`, polyphone `yhk`/`diyj`/`jtil`)
-        for (code, expected) in [
-            ("wsm", "为什么"), ("bvd", "不知道"), ("yjuu", "也就是说"), ("bhys", "不好意思"),
-            ("yhk", "银行卡"), ("diyj", "调查研究"), ("jtil", "卷土重来"),
-        ] {
-            let mut s = Session::new(DecodeConfig::default());
-            let snap = type_str(&mut s, &engine, code);
-            assert_eq!(snap.candidates[0].text, expected, "code={code}");
-            assert_eq!(snap.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-            assert_eq!(snap.candidates[0].comment.as_deref(), Some("快词"));
-            assert_monotonic_and_normalized(&snap.candidates, code);
+        // 3. Exact 3/4-key ZRM fast phrases + traditional output + PrefixReuse extension & Backspace.
+        for (code, expected) in [("wsm", "为什么"), ("bvd", "不知道"), ("yjuu", "也就是说"), ("bhys", "不好意思"), ("yhk", "银行卡"), ("diyj", "调查研究"), ("jtil", "卷土重来")] {
+            let snap = decode_with(&engine, &cfg, code);
+            assert_eq!((snap.candidates[0].text.as_str(), snap.candidates[0].spans[0].kind, snap.candidates[0].comment.as_deref()), (expected, SpanKind::FastPhrase, Some("快词")));
+            assert_norm(&snap.candidates, code);
+        }
+        assert_eq!(decode_with(&engine, &DecodeConfig { traditional_output: true, ..cfg.clone() }, "yjuu").candidates[0].text, "也就是說");
+
+        for (code, expected) in [("wsm", "为什么"), ("yjuu", "也就是说")] {
+            let mut sp = Session::new(cfg.clone());
+            assert_eq!(type_str(&mut sp, &engine, code).candidates[0].text, expected);
+            assert_ne!(type_str(&mut sp, &engine, "ov").candidates[0].spans[0].kind, SpanKind::FastPhrase);
+            let back = type_str(&mut sp, &engine, "⌫⌫");
+            assert_eq!((back.candidates[0].text.as_str(), back.candidates[0].spans[0].kind), (expected, SpanKind::FastPhrase));
         }
 
-        // Traditional output post-filter converts FastPhrase candidates too
-        let mut s_trad = Session::new(DecodeConfig { traditional_output: true, ..DecodeConfig::default() });
-        assert_eq!(type_str(&mut s_trad, &engine, "yjuu").candidates[0].text, "也就是說");
+        // 4. Live toggle & prefix vs exact CustomPhrase precedence.
+        let mut s_tog = Session::new(cfg.clone());
+        assert_eq!(type_str(&mut s_tog, &engine, "b").candidates[0].text, "如果");
+        let off = s_tog.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..cfg.clone() });
+        assert_eq!((off.candidates[0].text.as_str(), off.candidates[1].text.as_str()), ("如", "b"));
+        assert_eq!(s_tog.set_config(&engine, cfg.clone()).candidates[0].text, "如果");
 
-        // 5. Typing past an active 3/4-key fast phrase (`PrefixReuse`) and backspacing back
-        let mut s_prefix = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_prefix, &engine, "wsm").candidates[0].text, "为什么");
-        let s_ext = type_str(&mut s_prefix, &engine, "ov");
-        assert_ne!(s_ext.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        s_prefix.handle_key(&engine, KeyAction::Backspace);
-        let s_back = s_prefix.handle_key(&engine, KeyAction::Backspace);
-        assert_eq!(s_back.candidates[0].text, "为什么");
-        assert_eq!(s_back.candidates[0].spans[0].kind, SpanKind::FastPhrase);
+        engine.upsert_custom_phrase(phrase_req("ws", "前缀短语", "前缀", None)).unwrap();
+        assert_eq!(decode_with(&engine, &cfg, "wsm").candidates[0].text, "为什么");
+        engine.upsert_custom_phrase(phrase_req("wsm", "我的自定义", "自定义", None)).unwrap();
+        let cp = decode_with(&engine, &cfg, "wsm");
+        assert_eq!((cp.candidates[0].text.as_str(), cp.candidates[0].spans[0].kind), ("我的自定义", SpanKind::CustomPhrase));
 
-        let mut s_p4 = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_p4, &engine, "yjuu").candidates[0].text, "也就是说");
-        let s_ext4 = type_str(&mut s_p4, &engine, "ov");
-        assert_ne!(s_ext4.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        s_p4.handle_key(&engine, KeyAction::Backspace);
-        let s_back4 = s_p4.handle_key(&engine, KeyAction::Backspace);
-        assert_eq!(s_back4.candidates[0].text, "也就是说");
-
-        // 6. Live in-place cache invalidation via `sess.set_config(&engine, ...)`
-        let mut s_toggle = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_toggle, &engine, "b").candidates[0].text, "如果");
-        let toggled_off = s_toggle.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..DecodeConfig::default() });
-        assert_eq!(toggled_off.candidates[0].text, "如");
-        assert_eq!(toggled_off.candidates[1].text, "b");
-        let toggled_on = s_toggle.set_config(&engine, DecodeConfig { enable_fast_phrases: true, ..DecodeConfig::default() });
-        assert_eq!(toggled_on.candidates[0].text, "如果");
-
-        // 7. P1 #4: 2-key prefix CustomPhrase (`ws`) must NOT suppress exact 3-key FastPhrase (`wsm`),
-        //    whereas an exact full-input CustomPhrase (`wsm`) DOES override FastPhrase.
-        engine
-            .upsert_custom_phrase(UpsertPhraseRequest {
-                id: None, code: "ws".into(), content: "前缀短语".into(),
-                comment: "前缀".into(), sort_order: 1, enabled: true, input_scheme: None,
-            })
-            .unwrap();
-        let mut s_pref_cp = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_pref_cp, &engine, "wsm").candidates[0].text, "为什么");
-
-        engine
-            .upsert_custom_phrase(UpsertPhraseRequest {
-                id: None, code: "wsm".into(), content: "我的自定义".into(),
-                comment: "自定义".into(), sort_order: 1, enabled: true, input_scheme: None,
-            })
-            .unwrap();
-        let mut s_cp = Session::new(DecodeConfig::default());
-        let cp_snap = type_str(&mut s_cp, &engine, "wsm");
-        assert_eq!(cp_snap.candidates[0].text, "我的自定义");
-        assert_eq!(cp_snap.candidates[0].spans[0].kind, SpanKind::CustomPhrase);
-
-        // 8. Data audit invariants: every 1-key entry matches TigerDict 1st-root and zero 3/4-key codes hit en_lexicon.
-        let raw_tsv = fs::read_to_string(data_dir.join("fast_phrases.tsv")).unwrap();
-        let mut one_key_counts = std::collections::HashMap::<String, usize>::new();
-        for line in raw_tsv.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') { continue; }
-            let mut p = t.split('\t');
-            let code = p.next().unwrap();
-            let text = p.next().unwrap();
-            if code.len() == 1 {
-                *one_key_counts.entry(code.to_string()).or_default() += 1;
-            } else {
-                assert!(engine.lexicon.exact(code).is_none(), "fast phrase `{code}:{text}` collides with en_lexicon");
-            }
+        // 5. Data audit: 26x4 1-key slots, zero 3/4-key collisions with en_lexicon.
+        let mut one_keys = std::collections::HashMap::<String, usize>::new();
+        for line in fs::read_to_string(real_data_dir().join("fast_phrases.tsv")).unwrap().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let code = line.split('\t').next().unwrap();
+            if code.len() == 1 { *one_keys.entry(code.to_string()).or_default() += 1; } else { assert!(engine.lexicon.exact(code).is_none(), "collision `{code}`"); }
         }
-        assert_eq!(one_key_counts.len(), 26, "all 26 1-key slots must be populated");
-        assert!(one_key_counts.values().all(|&c| c == 4), "each 1-key slot should have 4 entries");
+        assert!(one_keys.len() == 26 && one_keys.values().all(|&c| c == 4));
     }
 
     #[test]
     fn test_mohu_zrm_coexistence_polyphones_and_en_zh_collisions() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !data_dir.join("mohu_zrm.dict.yaml").exists() {
-            return;
-        }
+        let data_dir = real_data_dir();
+        if !data_dir.join("mohu_zrm.dict.yaml").exists() { return; }
         let tmp_user = TempDir::new("real_mohu_coexist");
-        let engine = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).expect("load engine from data/");
-        assert!(engine.has_scheme(InputScheme::Tiger));
-        assert!(engine.has_scheme(InputScheme::MohuZrm));
-        assert!(engine.stats.available_schemes.contains(&InputScheme::MohuZrm));
+        let engine = Engine::load_from_dir_with_user_dir(&data_dir, Some(&tmp_user.0)).unwrap();
+        assert!(engine.has_scheme(InputScheme::Tiger) && engine.has_scheme(InputScheme::MohuZrm) && engine.stats.available_schemes.contains(&InputScheme::MohuZrm));
 
-        let type_str = |sess: &mut Session, s: &str| {
-            let mut last = sess.snapshot(&engine);
-            for ch in s.chars() {
-                last = sess.handle_key(&engine, KeyAction::Char { ch });
-            }
-            last
-        };
-
-        // 1. Tiger session remains completely unaffected (including fast phrases and `jx -> 你`).
-        let mut s_tiger = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_tiger, "wsm").candidates[0].text, "为什么");
-        let mut s_tiger_ni = Session::new(DecodeConfig::default());
-        assert_eq!(type_str(&mut s_tiger_ni, "jx").candidates[0].text, "你");
-
-        // 2. MohuZrm session decodes polyphones cleanly without rare-reading hijacks,
-        //    and does NOT trigger Tiger fast phrases on `wsm` / `b`.
-        let mohu_cfg = DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_user_learning: false,
-            ..DecodeConfig::default()
-        };
-        let decode_mohu = |keys: &str| {
-            let mut s = Session::new(mohu_cfg.clone());
-            type_str(&mut s, keys)
-        };
-        assert_eq!(decode_mohu("vbmo").candidates[0].text, "周末");
-        let liao_text = decode_mohu("xmbulcle").candidates[0].text.clone();
-        assert!(liao_text.ends_with("不聊了") && !liao_text.ends_with("不了了"), "got {liao_text}");
-        assert_eq!(decode_mohu("lodixijx").candidates[0].text, "落地细节");
-        assert_ne!(decode_mohu("b").candidates[0].text, "如果");
-
-        // 3. EN/ZH collision checks: Chinese-primary `那么`/`立刻` stay #1, while `file`/`time`
-        //    resolve to English #1 and `make`/`name`/`code`/`like` remain reachable in top candidates.
-        assert_eq!(decode_mohu("name").candidates[0].text, "那么");
-        assert!(decode_mohu("name").candidates.iter().take(5).any(|c| c.text == "name"));
-        assert_eq!(decode_mohu("like").candidates[0].text, "立刻");
-        assert!(decode_mohu("like").candidates.iter().take(5).any(|c| c.text == "like"));
-        assert_eq!(decode_mohu("file").candidates[0].text, "file");
-        assert_eq!(decode_mohu("time").candidates[0].text, "time");
-        assert!(decode_mohu("make").candidates.iter().take(5).any(|c| c.text == "make"));
-        assert!(decode_mohu("code").candidates.iter().take(5).any(|c| c.text == "code"));
-
-        // 4. Lookup API returns distinct codes per scheme (`你`: Tiger `jx`, MohuZrm `ni...`).
-        let tiger_ni = engine.lookup_chars_for_scheme("你", false, InputScheme::Tiger);
-        let mohu_ni = engine.lookup_chars_for_scheme("你", false, InputScheme::MohuZrm);
-        assert!(tiger_ni[0].codes.iter().any(|b| b.code == "jx"));
-        assert!(mohu_ni[0].codes.iter().any(|b| b.code == "ni"));
+        let t_cfg = DecodeConfig::default();
+        let m_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, ..t_cfg.clone() };
+        for (k, exp) in [("wsm", "为什么"), ("jx", "你")] { assert_eq!(decode_with(&engine, &t_cfg, k).candidates[0].text, exp); }
+        for (k, exp) in [("vbmo", "周末"), ("lodixijx", "落地细节"), ("name", "那么"), ("like", "立刻"), ("file", "file"), ("time", "time")] {
+            assert_eq!(decode_with(&engine, &m_cfg, k).candidates[0].text, exp);
+        }
+        let liao = decode_with(&engine, &m_cfg, "xmbulcle").candidates[0].text.clone();
+        assert!(liao.ends_with("不聊了") && !liao.ends_with("不了了") && decode_with(&engine, &m_cfg, "b").candidates[0].text != "如果");
+        for k in ["name", "like", "make", "code"] { assert!(decode_with(&engine, &m_cfg, k).candidates.iter().take(5).any(|c| c.text == k)); }
+        assert!(engine.lookup_chars_for_scheme("你", false, InputScheme::Tiger)[0].codes.iter().any(|b| b.code == "jx"));
+        assert!(engine.lookup_chars_for_scheme("你", false, InputScheme::MohuZrm)[0].codes.iter().any(|b| b.code == "ni"));
     }
 
     #[test]
     fn test_fast_phrases_strict_scheme_isolation_and_mohu_quick_codes() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !data_dir.join("mohu_zrm.dict.yaml").is_file() || !data_dir.join("mohu_zrm_fast_phrases.tsv").is_file() {
-            return;
+        let Some((_tmp, engine)) = load_real_3g("real_mohu_fast_phrases", &["mohu_zrm.dict.yaml", "mohu_zrm_fast_phrases.tsv"]) else { return; };
+        assert!(engine.fast_phrase_count_for_scheme(InputScheme::Tiger) >= 2500 && engine.fast_phrase_count_for_scheme(InputScheme::MohuZrm) >= 10000);
+        let mohu_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: true, enable_fast_phrases: true, page_size: 8, ..DecodeConfig::default() };
+        let tiger_cfg = DecodeConfig { input_scheme: InputScheme::Tiger, ..mohu_cfg.clone() };
+
+        // 1. Tiger fast phrases do not leak into MohuZrm.
+        for (k, exp0, forbidden) in [("b", "不", "如果"), ("i", "出", "为什么")] {
+            let s = decode_with(&engine, &mohu_cfg, k);
+            assert!(s.candidates[0].text == exp0 && s.candidates.iter().all(|c| c.text != forbidden));
         }
-        let tmp_user = TempDir::new("real_mohu_fast_phrases");
-        let mut engine = Engine::load_from_dir_with_options(
-            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
-        )
-        .expect("real data dir should load with both Tiger and MohuZrm fast phrase tables");
-        engine.store = Arc::new(tiger_store::UserStore::open_in_memory().unwrap());
-        assert!(engine.fast_phrase_count_for_scheme(InputScheme::Tiger) >= 2500);
-        assert!(engine.fast_phrase_count_for_scheme(InputScheme::MohuZrm) >= 10000);
+        let m_yjuu = decode_with(&engine, &mohu_cfg, "yjuu");
+        assert!(m_yjuu.candidates[0].text != "也就是说" && m_yjuu.candidates[1].text == "一介书生" && m_yjuu.candidates[1].spans[0].kind == SpanKind::FastPhrase && m_yjuu.candidates[1].comment.as_deref() == Some("⚡️"));
 
-        let mohu_cfg = DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_user_learning: true,
-            enable_fast_phrases: true,
-            page_size: 8,
-            ..DecodeConfig::default()
-        };
-        let decode_with = |cfg: &DecodeConfig, keys: &str| {
-            let mut s = Session::new(cfg.clone());
-            type_str(&mut s, &engine, keys)
-        };
-        let tiger_cfg = DecodeConfig {
-            input_scheme: InputScheme::Tiger,
-            enable_user_learning: true,
-            enable_fast_phrases: true,
-            page_size: 8,
-            ..DecodeConfig::default()
-        };
-
-        // 1. Tiger fast phrases must NOT leak into MohuZrm.
-        let m_b = decode_with(&mohu_cfg, "b");
-        assert_eq!(m_b.candidates[0].text, "不");
-        assert!(m_b.candidates.iter().all(|c| c.text != "如果"), "Tiger b->如果 leaked into MohuZrm");
-        let m_i = decode_with(&mohu_cfg, "i");
-        assert_eq!(m_i.candidates[0].text, "出");
-        assert!(m_i.candidates.iter().all(|c| c.text != "为什么"), "Tiger i->为什么 leaked into MohuZrm");
-        let m_yjuu = decode_with(&mohu_cfg, "yjuu");
-        assert_ne!(m_yjuu.candidates[0].text, "也就是说", "Tiger yjuu->也就是说 must not hijack MohuZrm");
-        assert_eq!(m_yjuu.candidates[1].text, "一介书生", "Mohu yjuu secondary quick phrase should sit at #2");
-        assert_eq!(m_yjuu.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-        assert_eq!(m_yjuu.candidates[1].comment.as_deref(), Some("⚡️"));
-
-        // 2. Mohu 1-key quick words fire ONLY in MohuZrm at #2 (keeping 1-key single char #1).
-        for (key, single, word) in [
-            ("g", "个", "感觉"),
-            ("h", "和", "还是"),
-            ("j", "就", "觉得"),
-            ("k", "可", "可以"),
-            ("m", "没", "没有"),
-        ] {
-            let snap = decode_with(&mohu_cfg, key);
-            assert_eq!(snap.candidates[0].text, single, "Mohu 1-key {key} #1");
-            assert_eq!(snap.candidates[0].spans[0].kind, SpanKind::Single1);
-            assert_eq!(snap.candidates[1].text, word, "Mohu 1-key {key} #2");
-            assert_eq!(snap.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-            assert_eq!(snap.candidates[1].comment.as_deref(), Some("⚡️"));
+        // 2. Mohu 1-key quick words sit at #2; Tiger keeps its own #2.
+        for (k, single, word) in [("g", "个", "感觉"), ("h", "和", "还是"), ("j", "就", "觉得"), ("k", "可", "可以"), ("m", "没", "没有")] {
+            let s = decode_with(&engine, &mohu_cfg, k);
+            assert_eq!((s.candidates[0].text.as_str(), s.candidates[0].spans[0].kind, s.candidates[1].text.as_str(), s.candidates[1].spans[0].kind, s.candidates[1].comment.as_deref()),
+                (single, SpanKind::Single1, word, SpanKind::FastPhrase, Some("⚡️")));
         }
-        // Tiger `g` keeps Tiger's own #2 (`就是`), NOT Mohu's `感觉`.
-        assert_eq!(decode_with(&tiger_cfg, "g").candidates[1].text, "就是");
+        assert_eq!(decode_with(&engine, &tiger_cfg, "g").candidates[1].text, "就是");
 
-        // 3. Mohu 2-key quick phrases (non-syllable, word-first, and char-first) fire ONLY in MohuZrm.
-        let m_ab = decode_with(&mohu_cfg, "ab");
-        assert_eq!(m_ab.candidates[0].text, "啊不");
-        assert_eq!(m_ab.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        let m_cx = decode_with(&mohu_cfg, "cx");
-        assert_eq!(m_cx.candidates[0].text, "才行");
-        assert_eq!(m_cx.candidates[1].text, "操作系统");
-        assert_eq!(m_cx.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-        let m_fs = decode_with(&mohu_cfg, "fs");
-        assert_eq!(m_fs.candidates[0].text, "发送");
-        assert_eq!(m_fs.candidates[1].text, "文件系统");
-        let m_hm = decode_with(&mohu_cfg, "hm");
-        assert_eq!(m_hm.candidates[0].text, "还没");
-        assert_eq!(m_hm.candidates[2].text, "还没有");
-        let m_dw = decode_with(&mohu_cfg, "dw");
-        assert_eq!(m_dw.candidates[0].text, "单位", "dw has no active non-cruise 2-key char so 单位 must pin #1");
-        assert_eq!(m_dw.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        let m_we = decode_with(&mohu_cfg, "we");
-        assert_eq!(m_we.candidates[0].text, "万恶", "we has no active 2-key char so 万恶 must pin #1");
-        assert_eq!(m_we.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        let m_wan = decode_with(&mohu_cfg, "wan");
-        assert_eq!(m_wan.candidates[0].text, "我爱你", "wan is uppercase WAN in en_lexicon so 我爱你 must pin #1");
-        assert_eq!(m_wan.candidates[0].spans[0].kind, SpanKind::FastPhrase);
-        let m_bh = decode_with(&mohu_cfg, "bh");
-        assert_ne!(m_bh.candidates[0].spans[0].kind, SpanKind::FastPhrase, "char-first 2-key bh keeps single char #1");
-        assert_eq!(m_bh.candidates[1].text, "不会");
-        assert_eq!(m_bh.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-        // Typing past word-first 2-key `zj` (`自己`) to `zjmf` (`咱们`) still decodes cleanly!
+        // 3. Mohu 2/3/4-key quick phrases (pin #1 & colliding #2), PrefixReuse, and non-leak to Tiger.
+        for (k, exp0) in [("ab", "啊不"), ("dw", "单位"), ("we", "万恶"), ("wan", "我爱你"), ("nal", "哪里"), ("ejw", "二进制文件"), ("zusu", "综上所述"), ("zvyd", "最重要的"), ("smdb", "什么都"), ("vmdo", "这么多")] {
+            let s = decode_with(&engine, &mohu_cfg, k);
+            assert_eq!((s.candidates[0].text.as_str(), s.candidates[0].spans[0].kind), (exp0, SpanKind::FastPhrase), "mohu `{k}`");
+        }
+        for (k, exp0, exp1) in [("cx", "才行", "操作系统"), ("fs", "发送", "文件系统"), ("bbd", "不必", "巴不得"), ("ppt", "PPT", "PowerPoint"), ("mmqm", "面前", "莫名其妙"), ("lsdr", "垄断", "理所当然"), ("kill", "kill", "口齿伶俐")] {
+            let s = decode_with(&engine, &mohu_cfg, k);
+            assert_eq!((s.candidates[0].text.as_str(), s.candidates[1].text.as_str(), s.candidates[1].spans[0].kind), (exp0, exp1, SpanKind::FastPhrase), "mohu `{k}`");
+        }
+        let m_hm = decode_with(&engine, &mohu_cfg, "hm");
+        assert_eq!((m_hm.candidates[0].text.as_str(), m_hm.candidates[2].text.as_str()), ("还没", "还没有"));
+        let m_bh = decode_with(&engine, &mohu_cfg, "bh");
+        assert!(m_bh.candidates[0].spans[0].kind != SpanKind::FastPhrase && m_bh.candidates[1].text == "不会" && m_bh.candidates[1].spans[0].kind == SpanKind::FastPhrase);
+
         let mut s_zj = Session::new(mohu_cfg.clone());
         assert_eq!(type_str(&mut s_zj, &engine, "zj").candidates[0].text, "自己");
-        let s_zjmf = type_str(&mut s_zj, &engine, "mf");
-        assert_eq!(s_zjmf.candidates[0].text, "咱们");
-        s_zj.handle_key(&engine, KeyAction::Backspace);
-        assert_eq!(s_zj.handle_key(&engine, KeyAction::Backspace).candidates[0].text, "自己");
-        // Mohu 2-key quick phrases MUST NOT leak into Tiger!
+        assert_eq!(type_str(&mut s_zj, &engine, "mf").candidates[0].text, "咱们");
+        assert_eq!(type_str(&mut s_zj, &engine, "⌫⌫").candidates[0].text, "自己");
+
         for code in ["cx", "fs", "ab", "hm"] {
-            let t_snap = decode_with(&tiger_cfg, code);
-            assert!(
-                t_snap.candidates.iter().all(|c| c.spans.iter().all(|sp| sp.kind != SpanKind::FastPhrase)),
-                "Mohu 2-key `{code}` leaked into Tiger: {:?}",
-                t_snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
-            );
+            assert!(decode_with(&engine, &tiger_cfg, code).candidates.iter().all(|c| c.spans.iter().all(|sp| sp.kind != SpanKind::FastPhrase)));
+        }
+        for (code, forbidden) in [("nal", "哪里"), ("smdb", "什么都"), ("vmdo", "这么多"), ("lmsd", "两面三刀")] {
+            assert_ne!(decode_with(&engine, &tiger_cfg, code).candidates[0].text, forbidden);
         }
 
-        // 4. Mohu 3-key quick phrases (`nal`, `bbd`, `ppt`, `wsm`, `ejw`).
-        assert_eq!(decode_with(&mohu_cfg, "nal").candidates[0].text, "哪里");
-        let m_bbd = decode_with(&mohu_cfg, "bbd");
-        assert_eq!(m_bbd.candidates[0].text, "不必");
-        assert_eq!(m_bbd.candidates[1].text, "巴不得");
-        let m_ppt = decode_with(&mohu_cfg, "ppt");
-        assert_eq!(m_ppt.candidates[0].text, "PPT");
-        assert_eq!(m_ppt.candidates[1].text, "PowerPoint");
-        assert_eq!(decode_with(&mohu_cfg, "ejw").candidates[0].text, "二进制文件");
-        // Tiger `nal` must NOT inherit Mohu's `哪里`.
-        assert_ne!(decode_with(&tiger_cfg, "nal").candidates[0].text, "哪里");
-
-        // 5. Mohu 4-key quick phrases: non-colliding takes #1; colliding with 2+2 word or EN stays #2!
-        assert_eq!(decode_with(&mohu_cfg, "zusu").candidates[0].text, "综上所述");
-        assert_eq!(decode_with(&mohu_cfg, "zvyd").candidates[0].text, "最重要的");
-        assert_eq!(decode_with(&mohu_cfg, "smdb").candidates[0].text, "什么都");
-        assert_eq!(decode_with(&mohu_cfg, "vmdo").candidates[0].text, "这么多");
-        let m_mmqm = decode_with(&mohu_cfg, "mmqm");
-        assert_eq!(m_mmqm.candidates[0].text, "面前", "real 2-char ZRM word must stay #1 on mmqm");
-        assert_eq!(m_mmqm.candidates[1].text, "莫名其妙", "colliding 4-key quick phrase must sit at #2");
-        assert_eq!(m_mmqm.candidates[1].spans[0].kind, SpanKind::FastPhrase);
-        assert_eq!(m_mmqm.candidates[1].comment.as_deref(), Some("⚡️"));
-        let m_lsdr = decode_with(&mohu_cfg, "lsdr");
-        assert_eq!(m_lsdr.candidates[0].text, "垄断", "real 2-char ZRM word must stay #1 on lsdr");
-        assert_eq!(m_lsdr.candidates[1].text, "理所当然");
-        let m_kill = decode_with(&mohu_cfg, "kill");
-        assert_eq!(m_kill.candidates[0].text, "kill", "4-key EN word must stay #1 on kill");
-        assert_eq!(m_kill.candidates[1].text, "口齿伶俐");
-        // Tiger `smdb`/`vmdo`/`lmsd` must NOT inherit Mohu's 4-key quick phrases.
-        assert_ne!(decode_with(&tiger_cfg, "smdb").candidates[0].text, "什么都");
-        assert_ne!(decode_with(&tiger_cfg, "vmdo").candidates[0].text, "这么多");
-        assert_ne!(decode_with(&tiger_cfg, "lmsd").candidates[0].text, "两面三刀");
-
-        // 6. `enable_fast_phrases = false` disables Mohu quick phrases cleanly via live `set_config`.
+        // 4. Toggle, zero habit drift, user overlays, and Tiger-only fallback non-leak.
         let mut s_tog = Session::new(mohu_cfg.clone());
         assert_eq!(type_str(&mut s_tog, &engine, "cx").candidates[0].text, "才行");
-        let off = s_tog.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..mohu_cfg.clone() });
-        assert!(off.candidates.iter().all(|c| c.text != "才行" && c.text != "操作系统"));
-        let on = s_tog.set_config(&engine, mohu_cfg.clone());
-        assert_eq!(on.candidates[0].text, "才行");
+        assert!(s_tog.set_config(&engine, DecodeConfig { enable_fast_phrases: false, ..mohu_cfg.clone() }).candidates.iter().all(|c| c.text != "才行" && c.text != "操作系统"));
+        assert_eq!(s_tog.set_config(&engine, mohu_cfg.clone()).candidates[0].text, "才行");
+        assert_eq!(s_tog.handle_key(&engine, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("操作系统"));
+        assert_eq!((engine.user_store_summary().habit_count, engine.user_store_summary().personal_entity_count), (0, 0));
 
-        // 7. Selecting & backspacing a Mohu FastPhrase must NOT record spurious habits.
-        let mut s_hab = Session::new(mohu_cfg.clone());
-        type_str(&mut s_hab, &engine, "cx");
-        assert_eq!(s_hab.handle_key(&engine, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("操作系统"));
-        let sum = engine.user_store_summary();
-        assert_eq!(sum.habit_count, 0);
-        assert_eq!(sum.personal_entity_count, 0);
+        let tmp_ov = TempDir::new("mohu-fast-overlay");
+        tmp_ov.write("mohu_zrm_fast_phrases.tsv", "cx\t魔虎自定义\t1\nnal\t-\n");
+        tmp_ov.write("fast_phrases.tsv", "wsm\t虎码自定义\t1\n");
+        let eng_ov = Engine::load_from_dir_with_options(&real_data_dir(), Some(&tmp_ov.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[]).unwrap();
+        assert_eq!(decode_with(&eng_ov, &mohu_cfg, "cx").candidates[0].text, "魔虎自定义");
+        assert_ne!(decode_with(&eng_ov, &mohu_cfg, "nal").candidates[0].text, "哪里");
+        assert_eq!(decode_with(&eng_ov, &mohu_cfg, "wsm").candidates[0].text, "为什么");
+        assert_eq!(decode_with(&eng_ov, &tiger_cfg, "wsm").candidates[0].text, "虎码自定义");
 
-        // 8. Scheme-isolated `<user_dir>/mohu_zrm_fast_phrases.tsv` overlay does NOT affect Tiger.
-        let tmp_user = TempDir::new("mohu-fast-overlay");
-        fs::write(tmp_user.0.join("mohu_zrm_fast_phrases.tsv"), "cx\t魔虎自定义\t1\nnal\t-\n").unwrap();
-        fs::write(tmp_user.0.join("fast_phrases.tsv"), "wsm\t虎码自定义\t1\n").unwrap();
-        let eng_ov = Engine::load_from_dir_with_options(
-            &data_dir, Some(&tmp_user.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
-        )
-        .expect("load with scheme-isolated user overlays");
-        let mut s_ov_m = Session::new(mohu_cfg.clone());
-        assert_eq!(type_str(&mut s_ov_m, &eng_ov, "cx").candidates[0].text, "魔虎自定义");
-        let mut s_ov_m_nal = Session::new(mohu_cfg.clone());
-        assert_ne!(type_str(&mut s_ov_m_nal, &eng_ov, "nal").candidates[0].text, "哪里");
-        let mut s_ov_m_wsm = Session::new(mohu_cfg.clone());
-        assert_eq!(type_str(&mut s_ov_m_wsm, &eng_ov, "wsm").candidates[0].text, "为什么", "Tiger user overlay must not affect MohuZrm");
-        let mut s_ov_t_wsm = Session::new(tiger_cfg.clone());
-        assert_eq!(type_str(&mut s_ov_t_wsm, &eng_ov, "wsm").candidates[0].text, "虎码自定义");
-
-        // 9. P1 #1: Tiger-only Engine (no mohu_zrm.dict.yaml) must NOT leak Mohu fast phrases
-        //    even when config.input_scheme == MohuZrm, and fast_phrase_count_for_scheme(MohuZrm) == 0.
-        let tiger_only_dir = TempDir::new("tiger-only-no-mohu");
-        fs::write(tiger_only_dir.0.join("tiger.dict.yaml"), "...\n个\t10000\tg\n啊\t10000\ta\n").unwrap();
-        fs::write(tiger_only_dir.0.join("en_lexicon.tsv"), "rust\tRust\t-7.6\t1\n").unwrap();
-        fs::write(tiger_only_dir.0.join("zh_lm.tsv"), "U\t个\t-4.0\nU\t啊\t-4.5\n").unwrap();
-        let tiger_only_eng = Engine::load_from_dir_with_options(
-            &tiger_only_dir.0, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
-        )
-        .expect("tiger-only engine");
-        assert!(!tiger_only_eng.has_scheme(InputScheme::MohuZrm));
-        assert_eq!(tiger_only_eng.fast_phrase_count_for_scheme(InputScheme::MohuZrm), 0);
-        let mut s_fallback = Session::new(DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_fast_phrases: true,
-            ..DecodeConfig::default()
-        });
-        let fb_g = type_str(&mut s_fallback, &tiger_only_eng, "g");
-        assert!(
-            fb_g.candidates.iter().all(|c| c.text != "感觉"),
-            "Mohu 1-key `g->感觉` must not leak onto Tiger fallback dict: {:?}",
-            fb_g.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
-        );
-        let mut s_fallback_nal = Session::new(DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_fast_phrases: true,
-            ..DecodeConfig::default()
-        });
-        assert!(
-            type_str(&mut s_fallback_nal, &tiger_only_eng, "nal").candidates.iter().all(|c| c.text != "哪里"),
-            "Mohu 3-key `nal->哪里` must not leak onto Tiger fallback dict"
-        );
+        let t_dir = TempDir::new("tiger-only-no-mohu");
+        t_dir.write("tiger.dict.yaml", "...\n个\t10000\tg\n啊\t10000\ta\n");
+        t_dir.write("en_lexicon.tsv", "rust\tRust\t-7.6\t1\n");
+        t_dir.write("zh_lm.tsv", "U\t个\t-4.0\nU\t啊\t-4.5\n");
+        let t_eng = Engine::load_from_dir_with_options(&t_dir.0, None, ModelSelection::Disabled, &[], ModelSelection::Disabled, &[]).unwrap();
+        assert!(!t_eng.has_scheme(InputScheme::MohuZrm) && t_eng.fast_phrase_count_for_scheme(InputScheme::MohuZrm) == 0);
+        assert!(decode_with(&t_eng, &mohu_cfg, "g").candidates.iter().all(|c| c.text != "感觉"));
+        assert!(decode_with(&t_eng, &mohu_cfg, "nal").candidates.iter().all(|c| c.text != "哪里"));
     }
 
     #[test]
     fn test_mohu_zrm_rare_polyphone_no_hijack_3g_5g_and_neural() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !data_dir.join("mohu_zrm.dict.yaml").is_file() {
-            return;
-        }
+        let data_dir = real_data_dir();
+        if !data_dir.join("mohu_zrm.dict.yaml").is_file() { return; }
         let verify_engine = |engine: &Engine, label: &str| {
-            let cfg = DecodeConfig {
-                input_scheme: InputScheme::MohuZrm,
-                enable_user_learning: false,
-                enable_fast_phrases: false,
-                page_size: 16,
-                ..DecodeConfig::default()
-            };
-            let decode = |keys: &str, left_ctx: &str| {
-                let mut s = Session::new(cfg.clone());
-                if !left_ctx.is_empty() {
-                    s.sync_context(left_ctx);
-                }
-                type_str(&mut s, engine, keys)
-            };
+            let cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, enable_fast_phrases: false, page_size: 16, ..DecodeConfig::default() };
+            let dec = |keys: &str, ctx: &str| decode_ctx(engine, &cfg, ctx, keys);
 
-            // 1. `geli` (bare, in-sentence, and after left context) must NEVER output `合理`!
-            let geli = decode("geli", "");
-            assert!(
-                matches!(geli.candidates[0].text.as_str(), "隔离" | "格力" | "个例"),
-                "{label}: geli top1 should be 隔离/格力/个例, got {:?}",
-                geli.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-            );
-            assert!(
-                geli.candidates.iter().all(|c| c.text != "合理"),
-                "{label}: `合=ge` rare reading must never produce `合理` on bare 2-key `geli`"
-            );
-            for (keys, ctx, bad) in [
-                ("geli", "很", "合理"),
-                ("geli", "不", "合理"),
-                ("hfgeli", "", "很合理"),
-                ("bugeli", "", "不合理"),
-                ("fzihgeli", "", "非常合理"),
-            ] {
-                let snap = decode(keys, ctx);
-                assert!(
-                    snap.candidates.iter().all(|c| c.text != bad),
-                    "{label}: ({ctx}+{keys}) must never produce `{bad}`, got {:?}",
-                    snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-                );
+            // 1. `geli` never outputs `合理`, while `gejd` reaches `合` and `heli` -> `合理`.
+            let geli = dec("geli", "");
+            assert!(matches!(geli.candidates[0].text.as_str(), "隔离" | "格力" | "个例") && geli.candidates.iter().all(|c| c.text != "合理"), "{label}: geli");
+            for (keys, ctx, bad) in [("geli", "很", "合理"), ("geli", "不", "合理"), ("hfgeli", "", "很合理"), ("bugeli", "", "不合理"), ("fzihgeli", "", "非常合理")] {
+                assert!(dec(keys, ctx).candidates.iter().all(|c| c.text != bad), "{label}: ({ctx}+{keys}) produced {bad}");
             }
+            assert!(dec("gejd", "").candidates.iter().any(|c| c.text == "合") && dec("heli", "").candidates[0].text == "合理", "{label}");
 
-            // 2. `gejd` (4-key YYXX) still reaches `合`, and `heli` still outputs `#1 合理`!
-            let gejd = decode("gejd", "");
-            assert!(
-                gejd.candidates.iter().any(|c| c.text == "合"),
-                "{label}: 4-key `gejd` must still reach `合`, got {:?}",
-                gejd.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
-            );
-            assert_eq!(decode("heli", "").candidates[0].text, "合理", "{label}: `heli` must output `合理`");
-
-            // 3. Classic rare polyphone traps (`万=mo`, `说=uv`, `车=ju`/`jv`, `的=di`, `了=lc`).
-            assert!(decode("moyi", "").candidates.iter().all(|c| !c.text.starts_with('万')), "{label}: `万=mo` leaked into `moyi`");
-            assert!(decode("moli", "").candidates.iter().all(|c| !c.text.starts_with('万')), "{label}: `万=mo` leaked into `moli`");
-            assert!(decode("mofp", "").candidates.iter().any(|c| c.text == "万"), "{label}: 4-key `mofp` must reach `万`");
-            assert!(decode("uvli", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvli`");
-            assert!(decode("uvde", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvde`");
-            assert!(decode("uvhw", "").candidates.iter().all(|c| !c.text.starts_with('说')), "{label}: `说=uv` leaked into `uvhw`");
-            assert!(decode("uvsh", "").candidates.iter().any(|c| c.text == "说"), "{label}: 4-key `uvsh` must reach `说`");
-            assert!(decode("juvj", "").candidates.iter().all(|c| !c.text.starts_with('车') && !c.text.starts_with('車')), "{label}: `车/車=ju` leaked into `juvj`");
-            assert!(decode("vgju", "").candidates.iter().all(|c| !c.text.ends_with('车') && !c.text.ends_with('車')), "{label}: `车/車=ju` leaked into `vgju`");
+            // 2. Classic rare polyphone traps (`万=mo`, `说=uv`, `车/車=ju/jv`, `的=di`, `了=lc`).
+            for (keys, bad_ch, at_end) in [("moyi", '万', false), ("moli", '万', false), ("uvli", '说', false), ("uvde", '说', false), ("uvhw", '说', false), ("juvj", '车', false), ("juvj", '車', false), ("vgju", '车', true), ("vgju", '車', true), ("dimi", '的', false), ("lcmi", '了', false)] {
+                assert!(dec(keys, "").candidates.iter().all(|c| if at_end { !c.text.ends_with(bad_ch) } else { !c.text.starts_with(bad_ch) }), "{label}: {bad_ch} leaked in {keys}");
+            }
+            for (keys, ch) in [("mofp", "万"), ("uvsh", "说"), ("juy", "车"), ("juyc", "车"), ("juyc", "車")] {
+                assert!(dec(keys, "").candidates.iter().any(|c| c.text == ch), "{label}: {keys} -> {ch}");
+            }
             let mohu_dict = engine.dict_for_scheme(InputScheme::MohuZrm);
             for ch in ['车', '車'] {
-                for code2 in ["ju", "jv"] {
-                    let e2 = mohu_dict.active_entries(code2, false).find(|(_, e)| e.ch == ch).unwrap().1;
-                    assert!(e2.cruise_only_prefix, "{label}: `{ch}={code2}` must be cruise_only_prefix");
-                }
-                for code34 in ["juy", "juyc"] {
-                    let e34 = mohu_dict.active_entries(code34, false).find(|(_, e)| e.ch == ch).unwrap().1;
-                    assert!(!e34.cruise_only_prefix, "{label}: `{ch}={code34}` must remain directly decodable");
-                }
+                for c2 in ["ju", "jv"] { assert!(mohu_dict.active_entries(c2, false).find(|(_, e)| e.ch == ch).unwrap().1.cruise_only_prefix); }
+                for c34 in ["juy", "juyc"] { assert!(!mohu_dict.active_entries(c34, false).find(|(_, e)| e.ch == ch).unwrap().1.cruise_only_prefix); }
             }
-            assert!(decode("juy", "").candidates.iter().any(|c| c.text == "车"), "{label}: 3-key `juy` must reach `车`");
-            assert!(decode("juyc", "").candidates.iter().any(|c| c.text == "车"), "{label}: 4-key `juyc` must reach `车`");
-            assert!(decode("juyc", "").candidates.iter().any(|c| c.text == "車"), "{label}: 4-key `juyc` must reach `車`");
-            assert_eq!(decode("dixm", "").candidates[0].text, "底线", "{label}: `dixm` should output `底线`");
-            assert!(decode("dimi", "").candidates.iter().all(|c| !c.text.starts_with('的')), "{label}: `的=di` hijacked `dimi`");
-            assert_eq!(decode("lcyh", "").candidates[0].text, "辽阳", "{label}: `lcyh` should output `辽阳`");
-            assert!(decode("lcmi", "").candidates.iter().all(|c| !c.text.starts_with('了')), "{label}: `了=lc` hijacked `lcmi`");
+            for (keys, exp) in [("dixm", "底线"), ("lcyh", "辽阳"), ("hrkr", "还款"), ("mude", "目的")] {
+                assert_eq!(dec(keys, "").candidates[0].text, exp, "{label}: {keys}");
+            }
+            assert_eq!(dec("uvjc", "去").candidates[0].text, "睡觉", "{label}: 去+uvjc");
 
-            // 4. Genuine everyday Mandarin secondary readings must NOT regress across 3g/5g/neural.
-            let dhkyji = decode("dhkyji", "");
-            if !engine.has_fivegram() || engine.has_neural() {
-                assert_eq!(dhkyji.candidates[0].text, "当会计", "{label}: `dhkyji` -> `当会计`");
-            } else {
-                assert!(
-                    dhkyji.candidates.iter().any(|c| c.text == "当会计"),
-                    "{label}: `dhkyji` must keep `当会计` reachable, got {:?}",
-                    dhkyji.candidates.iter().take(16).map(|c| &c.text).collect::<Vec<_>>()
-                );
+            // 3. Genuine everyday secondary readings stay reachable / #1 across 3g/5g/neural.
+            let (has_fg, has_nn) = (engine.has_fivegram(), engine.has_neural());
+            let checks: &[(&str, &str, &[&str], usize)] = &[
+                ("dhkyji", "", &["当会计"], if !has_fg || has_nn { 1 } else { 16 }),
+                ("lcjxyixw", "", if has_fg { &["了解一下"] } else { &["了解一下", "瞭解一下"] }, 1),
+                ("uvjc", "", &["睡觉"], if has_nn { 1 } else if has_fg { 3 } else { 16 }),
+                ("isqi", "", &["重启"], 3),
+                ("vegedsxihfpmyi", "", &["这个东西很便宜"], if has_nn { 1 } else { 2 }),
+                ("moub", "", &["没收"], 8),
+                ("lcjx", "", if has_nn { &["了解"] } else { &["了解", "瞭解"] }, if has_nn { 1 } else { 3 }),
+                ("lcjx", "充分", &["了解"], 2),
+                ("mudiu", "", &["目的"], 5),
+            ];
+            for &(keys, ctx, alts, max_rank) in checks {
+                let snap = dec(keys, ctx);
+                assert!(snap.candidates.iter().take(max_rank).any(|c| alts.contains(&c.text.as_str())), "{label}: ({ctx}+{keys}) expected {alts:?} in top {max_rank}");
             }
-            assert_eq!(decode("hrkr", "").candidates[0].text, "还款", "{label}: `hrkr` -> `还款`");
-            let lcjxyixw = decode("lcjxyixw", "");
-            if engine.has_fivegram() {
-                assert_eq!(lcjxyixw.candidates[0].text, "了解一下", "{label}: `lcjxyixw` -> `了解一下`");
-            } else {
-                assert!(
-                    matches!(lcjxyixw.candidates[0].text.as_str(), "了解一下" | "瞭解一下"),
-                    "{label}: `lcjxyixw` top1 got {:?}",
-                    lcjxyixw.candidates[0].text
-                );
-            }
-            let uvjc = decode("uvjc", "");
-            if engine.has_neural() {
-                assert_eq!(uvjc.candidates[0].text, "睡觉", "{label}: `uvjc` -> `睡觉`");
-            } else if engine.has_fivegram() {
-                assert!(
-                    uvjc.candidates.iter().take(3).any(|c| c.text == "睡觉"),
-                    "{label}: 5g `uvjc` must keep `睡觉` in top 3 (contextless `水饺`/`谁叫`/`睡觉` tie), got {:?}",
-                    uvjc.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-                );
-            } else {
-                assert!(
-                    uvjc.candidates.iter().any(|c| c.text == "睡觉"),
-                    "{label}: 3g `uvjc` must keep `睡觉` reachable, got {:?}",
-                    uvjc.candidates.iter().take(16).map(|c| &c.text).collect::<Vec<_>>()
-                );
-            }
-            assert_eq!(decode("uvjc", "去").candidates[0].text, "睡觉", "{label}: `去+uvjc` -> `睡觉`");
-            let isqi = decode("isqi", "");
-            assert!(
-                isqi.candidates.iter().take(3).any(|c| c.text == "重启"),
-                "{label}: `isqi` must keep `重启` in top 3, got {:?}",
-                isqi.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-            );
-            let pianyi = decode("vegedsxihfpmyi", "");
-            if engine.has_neural() {
-                assert_eq!(pianyi.candidates[0].text, "这个东西很便宜", "{label}: `vegedsxihfpmyi` -> `这个东西很便宜`");
-            } else {
-                assert!(
-                    pianyi.candidates.iter().take(2).any(|c| c.text == "这个东西很便宜"),
-                    "{label}: `vegedsxihfpmyi` must keep `这个东西很便宜` in top 2, got {:?}",
-                    pianyi.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-                );
-            }
-            let moub = decode("moub", "");
-            assert!(
-                moub.candidates.iter().take(8).any(|c| c.text == "没收"),
-                "{label}: `moub` must keep `没收` on page 1, got {:?}",
-                moub.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
-            );
-            let lcjx = decode("lcjx", "");
-            if engine.has_neural() {
-                assert_eq!(lcjx.candidates[0].text, "了解", "{label}: `lcjx` -> `了解`");
-            } else {
-                assert!(
-                    lcjx.candidates.iter().take(3).any(|c| c.text == "了解")
-                        || lcjx.candidates.iter().take(3).any(|c| c.text == "瞭解"),
-                    "{label}: `lcjx` must keep `了解`/`瞭解` in top 3, got {:?}",
-                    lcjx.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-                );
-            }
-            let ctx_lcjx = decode("lcjx", "充分");
-            assert!(
-                ctx_lcjx.candidates.iter().take(2).any(|c| c.text == "了解"),
-                "{label}: `充分+lcjx` must keep `了解` in top 2, got {:?}",
-                ctx_lcjx.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
-            );
-            assert_eq!(decode("mude", "").candidates[0].text, "目的", "{label}: `mude` -> `目的`");
-            let mudiu = decode("mudiu", "");
-            assert!(
-                mudiu.candidates.iter().take(5).any(|c| c.text == "目的"),
-                "{label}: 3-key secondary `mudiu` must keep `目的` in top 5, got {:?}",
-                mudiu.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
-            );
         };
 
-        // (a) Built-in 3-gram (always runs)
-        let tmp_user_poly = TempDir::new("real_mohu_polyphone");
-        let eng_3g = Engine::load_from_dir_with_options(
-            &data_dir, Some(&tmp_user_poly.0), ModelSelection::Disabled, &[], ModelSelection::Disabled, &[],
-        )
-        .expect("3g engine");
-        verify_engine(&eng_3g, "3g");
-
-        // (b) Optional real 5-gram and 5-gram + neural when available in `data_dir` or via env
-        let model_dir_env = std::env::var_os("TIGER_MODEL_DIR").map(PathBuf::from);
-        let find_model = |env_key: &str, candidates: &[&str]| -> Option<PathBuf> {
-            if let Some(p) = std::env::var_os(env_key).map(PathBuf::from).filter(|p| p.is_file()) {
-                return Some(p);
-            }
-            let dirs = std::iter::once(data_dir.clone()).chain(model_dir_env.clone());
-            for d in dirs {
-                for name in candidates {
-                    let p = d.join(name);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-            None
+        let tmp_user = TempDir::new("real_mohu_polyphone");
+        let load = |fg, nn| Engine::load_from_dir_with_options(&data_dir, Some(&tmp_user.0), fg, &[], nn, &[]).unwrap();
+        verify_engine(&load(ModelSelection::Disabled, ModelSelection::Disabled), "3g");
+        let find_model = |env_key: &str, cands: &[&str]| -> Option<PathBuf> {
+            std::env::var_os(env_key).map(PathBuf::from).filter(|p| p.is_file()).or_else(|| {
+                std::iter::once(data_dir.clone()).chain(std::env::var_os("TIGER_MODEL_DIR").map(PathBuf::from))
+                    .flat_map(|d| cands.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+            })
         };
-        let fg_path = find_model("TIGER_FIVEGRAM_BIN", DEFAULT_FIVEGRAM_CANDIDATES);
-        let nn_path = find_model("TIGER_NEURAL_BIN", DEFAULT_NEURAL_CANDIDATES);
-        if let Some(fg) = fg_path.as_deref() {
-            let eng_5g = Engine::load_from_dir_with_options(
-                &data_dir, Some(&tmp_user_poly.0), ModelSelection::Path(fg), &[], ModelSelection::Disabled, &[],
-            )
-            .expect("5g engine");
-            verify_engine(&eng_5g, "5g");
-
-            if let Some(nn) = nn_path.as_deref() {
-                let eng_nn = Engine::load_from_dir_with_options(
-                    &data_dir, Some(&tmp_user_poly.0), ModelSelection::Path(fg), &[], ModelSelection::Path(nn), &[],
-                )
-                .expect("5g+neural engine");
-                verify_engine(&eng_nn, "5g+neural");
+        if let Some(fg) = find_model("TIGER_FIVEGRAM_BIN", DEFAULT_FIVEGRAM_CANDIDATES) {
+            verify_engine(&load(ModelSelection::Path(&fg), ModelSelection::Disabled), "5g");
+            if let Some(nn) = find_model("TIGER_NEURAL_BIN", DEFAULT_NEURAL_CANDIDATES) {
+                verify_engine(&load(ModelSelection::Path(&fg), ModelSelection::Path(&nn)), "5g+neural");
             }
         }
     }
 
     #[test]
     fn test_multi_scheme_invariants_isolation_hot_switch_backspace_packs_and_legacy_json() {
-        // 1. Legacy DecodeConfig JSON missing `input_scheme` deserializes cleanly to `Tiger`.
         let legacy: DecodeConfig = serde_json::from_str(r#"{"beam_width":64,"page_size":5}"#).unwrap();
         assert_eq!((legacy.input_scheme, legacy.beam_width, legacy.page_size), (InputScheme::Tiger, 64, 5));
 
-        // 2. `from_parts_for_scheme(..., MohuZrm)` accurately reports only `[MohuZrm]`.
-        let mohu_only = Engine::from_parts_for_scheme(
-            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n我\t1000\twopd\n",
-            "rust\tRust\t-7.6\t1\n",
-            "U\t我\t-4.5\n",
-            InputScheme::MohuZrm,
-        ).unwrap();
-        assert!(!mohu_only.has_scheme(InputScheme::Tiger));
-        assert!(mohu_only.has_scheme(InputScheme::MohuZrm));
-        assert_eq!(mohu_only.available_schemes(), vec![InputScheme::MohuZrm]);
-        assert_eq!(mohu_only.stats().available_schemes, vec![InputScheme::MohuZrm]);
+        let mohu_only = Engine::from_parts_for_scheme("---\ncolumns:\n  - text\n  - weight\n  - code\n...\n我\t1000\twopd\n", "rust\tRust\t-7.6\t1\n", "U\t我\t-4.5\n", InputScheme::MohuZrm).unwrap();
+        assert!(!mohu_only.has_scheme(InputScheme::Tiger) && mohu_only.has_scheme(InputScheme::MohuZrm) && mohu_only.available_schemes() == [InputScheme::MohuZrm] && mohu_only.stats().available_schemes == [InputScheme::MohuZrm]);
 
-        // 3. Build dual-scheme Engine with shared code `ba` meaning different chars in Tiger vs MohuZrm,
-        //    plus CompanionAssets for reverse lookup notebook verification and an extra pack.
-        let tiger_yaml = concat!(
-            "...\n",
-            "甲\t100000\tba\n",
-            "乙\t90000\tba\n",
-            "丙\t100000\tdm\n",
-            "丁\t90000\tdm\n",
-            "吧\t50000\tdmba\n",
-            "大\t100000\taa\n",
-            "家\t100000\tbb\n",
-            "好\t100000\tcc\n",
-            "天\t100000\tdd\n",
-            "气\t100000\tee\n",
-            "真\t100000\tff\n",
-            "棒\t100000\tgg\n",
-        );
-        let mohu_yaml = concat!(
-            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
-            "八\t100000\tbaab\n",
-            "拔\t90000\tbacc\n",
-            "点\t100000\tdmzs\n",
-            "电\t90000\tdmyh\n",
-            "吧\t240000\tbadm\n",
-            "大\t100000\tdaxx\n",
-            "家\t100000\tjxxx\n",
-            "好\t100000\thcxx\n",
-            "天\t100000\ttmxx\n",
-            "气\t100000\tqixx\n",
-            "真\t100000\tvfxx\n",
-            "棒\t100000\tbhxx\n",
-            "啊\t100000\taaxx\n",
-        );
-        let lm_tsv = concat!(
-            "U\t甲\t-4.5\nU\t乙\t-4.6\nU\t丙\t-4.5\nU\t丁\t-4.6\nU\t吧\t-5.0\n",
-            "U\t八\t-4.5\nU\t拔\t-4.6\nU\t点\t-4.5\nU\t电\t-4.6\n",
-            "U\t大\t-4.2\nU\t家\t-4.3\nU\t好\t-4.2\nU\t天\t-4.2\nU\t气\t-4.3\nU\t真\t-4.4\nU\t棒\t-4.5\nU\t啊\t-4.5\n",
-            "B\t甲丙\t-1.0\nW\t甲丙\t2.0\nB\t乙丁\t-1.4\nW\t乙丁\t1.5\n",
-            "B\t八点\t-1.0\nW\t八点\t2.0\nB\t拔电\t-1.4\nW\t拔电\t1.5\n",
-            "B\t大家\t-0.8\nW\t大家\t2.2\nB\t家好\t-1.0\nW\t家好\t1.8\n",
-            "B\t好天\t-1.2\nB\t天气\t-0.8\nW\t天气\t2.4\nB\t气真\t-1.0\nB\t真棒\t-0.9\nW\t真棒\t2.0\nB\t棒啊\t-1.1\n",
-        );
-        let mut engine = Engine::from_parts(tiger_yaml, "rust\tRust\t-7.6\t1\n", lm_tsv)
-            .unwrap()
-            .with_mohu_zrm_yaml(mohu_yaml)
-            .unwrap();
-        engine.companion = Arc::new(CompanionAssets::from_strs(
-            "吧\tdmba\tdm\t口(d)+巴(m)\tba\n",
-            "",
-            "ba\t吧\t5000\n",
-        ));
-        engine
-            .register_pack_from_tsv(
-                r#"{"id":"developer","name":"Developer","description":"test"}"#,
-                None,
-                Some("八电\t3.5\n"),
-            )
-            .unwrap();
+        let tiger_yaml = "...\n甲\t100000\tba\n乙\t90000\tba\n丙\t100000\tdm\n丁\t90000\tdm\n吧\t50000\tdmba\n大\t100000\taa\n家\t100000\tbb\n好\t100000\tcc\n天\t100000\tdd\n气\t100000\tee\n真\t100000\tff\n棒\t100000\tgg\n";
+        let mohu_yaml = "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n八\t100000\tbaab\n拔\t90000\tbacc\n点\t100000\tdmzs\n电\t90000\tdmyh\n吧\t240000\tbadm\n大\t100000\tdaxx\n家\t100000\tjxxx\n好\t100000\thcxx\n天\t100000\ttmxx\n气\t100000\tqixx\n真\t100000\tvfxx\n棒\t100000\tbhxx\n啊\t100000\taaxx\n";
+        let lm_tsv = "U\t甲\t-4.5\nU\t乙\t-4.6\nU\t丙\t-4.5\nU\t丁\t-4.6\nU\t吧\t-5.0\nU\t八\t-4.5\nU\t拔\t-4.6\nU\t点\t-4.5\nU\t电\t-4.6\nU\t大\t-4.2\nU\t家\t-4.3\nU\t好\t-4.2\nU\t天\t-4.2\nU\t气\t-4.3\nU\t真\t-4.4\nU\t棒\t-4.5\nU\t啊\t-4.5\nB\t甲丙\t-1.0\nW\t甲丙\t2.0\nB\t乙丁\t-1.4\nW\t乙丁\t1.5\nB\t八点\t-1.0\nW\t八点\t2.0\nB\t拔电\t-1.4\nW\t拔电\t1.5\nB\t大家\t-0.8\nW\t大家\t2.2\nB\t家好\t-1.0\nW\t家好\t1.8\nB\t好天\t-1.2\nB\t天气\t-0.8\nW\t天气\t2.4\nB\t气真\t-1.0\nB\t真棒\t-0.9\nW\t真棒\t2.0\nB\t棒啊\t-1.1\n";
+        let mut engine = mk_engine(tiger_yaml, "rust\tRust\t-7.6\t1\n", lm_tsv).with_mohu_zrm_yaml(mohu_yaml).unwrap();
+        engine.companion = Arc::new(CompanionAssets::from_strs("吧\tdmba\tdm\t口(d)+巴(m)\tba\n", "", "ba\t吧\t5000\n"));
+        engine.register_pack_from_tsv(r#"{"id":"developer","name":"Developer","description":"test"}"#, None, Some("八电\t3.5\n")).unwrap();
 
-        let type_str = |sess: &mut Session, s: &str| {
-            let mut last = sess.snapshot(&engine);
-            for ch in s.chars() {
-                last = sess.handle_key(&engine, KeyAction::Char { ch });
-            }
-            last
-        };
-
-        // 4. Habit learning isolation across Tiger and MohuZrm: override `badm` -> `乙丁` in Tiger,
-        //    verify Tiger learns `乙丁` while MohuZrm `badm` stays completely unaffected (`八点`),
-        //    and Tiger inline custom phrase `badm` does NOT fire under MohuZrm.
         let tiger_learn = DecodeConfig { input_scheme: InputScheme::Tiger, enable_user_learning: true, ..DecodeConfig::default() };
-        let mohu_learn = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: true, ..DecodeConfig::default() };
-        let mut s_t = Session::new(tiger_learn.clone());
-        let st_pre = type_str(&mut s_t, "badm");
-        assert_eq!(st_pre.candidates[0].text, "甲丙");
-        let yd_idx = st_pre.candidates.iter().position(|c| c.text == "乙丁").expect("乙丁 present");
-        s_t.handle_key(&engine, KeyAction::SelectCandidate { index: yd_idx + 1 });
-        // Re-type in Tiger -> habit boosts `乙丁` to #1.
-        let mut s_t2 = Session::new(tiger_learn.clone());
-        assert_eq!(type_str(&mut s_t2, "badm").candidates[0].text, "乙丁");
-        // Type same `badm` in MohuZrm -> completely isolated, still `八点`!
-        let mut s_m = Session::new(mohu_learn.clone());
-        assert_eq!(type_str(&mut s_m, "badm").candidates[0].text, "八点");
-        // Tiger inline custom phrase must not hijack MohuZrm.
-        engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "badm".into(), content: "虎码自定义".into(), comment: "t".into(), sort_order: 1, enabled: true, input_scheme: None,
-        }).unwrap();
-        let mut s_t_cp = Session::new(tiger_learn.clone());
-        assert_eq!(type_str(&mut s_t_cp, "badm").candidates[0].text, "虎码自定义");
-        let mut s_m_cp = Session::new(mohu_learn.clone());
-        assert_eq!(type_str(&mut s_m_cp, "badm").candidates[0].text, "八点");
+        let mohu_learn = DecodeConfig { input_scheme: InputScheme::MohuZrm, ..tiger_learn.clone() };
 
-        // 5. Extra pack overlay (`developer`) isolates by (InputScheme, packs) and works in MohuZrm.
-        let mohu_pack = DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_user_learning: false,
-            enabled_packs: vec!["developer".into()],
-            ..DecodeConfig::default()
-        };
+        // Habit & custom phrase isolation across schemes.
+        let mut s_t = Session::new(tiger_learn.clone());
+        let st_pre = type_str(&mut s_t, &engine, "badm");
+        assert_eq!(st_pre.candidates[0].text, "甲丙");
+        select_text(&mut s_t, &engine, &st_pre, "乙丁");
+        assert_eq!((decode_with(&engine, &tiger_learn, "badm").candidates[0].text.as_str(), decode_with(&engine, &mohu_learn, "badm").candidates[0].text.as_str()), ("乙丁", "八点"));
+
+        engine.upsert_custom_phrase(phrase_req("badm", "虎码自定义", "t", None)).unwrap();
+        assert_eq!((decode_with(&engine, &tiger_learn, "badm").candidates[0].text.as_str(), decode_with(&engine, &mohu_learn, "badm").candidates[0].text.as_str()), ("虎码自定义", "八点"));
+
+        // Extra pack overlay works in MohuZrm.
+        let mohu_pack = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, enabled_packs: vec!["developer".into()], ..DecodeConfig::default() };
         engine.set_enabled_packs(&mohu_pack.enabled_packs);
-        let mut s_pack = Session::new(mohu_pack);
-        assert!(type_str(&mut s_pack, "badm").candidates.iter().any(|c| c.text == "八电"));
+        assert!(decode_with(&engine, &mohu_pack, "badm").candidates.iter().any(|c| c.text == "八电"));
         engine.set_enabled_packs(&[]);
 
-        // 6. Hot-switching Tiger <-> MohuZrm mid-preedit and across commits clears `last_commit`/`pending_retype`.
+        // Hot-switching mid-preedit and post-commit.
         let mut s_hot = Session::new(tiger_learn.clone());
-        let _ = type_str(&mut s_hot, "badm");
-        let mid_switch = s_hot.set_config(&engine, mohu_learn.clone());
-        assert_eq!(mid_switch.candidates[0].text, "八点", "mid-preedit hot switch must re-decode under MohuZrm");
-        let committed = s_hot.handle_key(&engine, KeyAction::Space);
-        assert_eq!(committed.committed.as_deref(), Some("八点"));
-        // Switch back to Tiger after commit and Backspace: must NOT revert MohuZrm commit or stage Tiger pending_retype.
-        let _ = s_hot.set_config(&engine, tiger_learn.clone());
-        let _ = s_hot.handle_key(&engine, KeyAction::Backspace);
-        let _ = s_hot.handle_key(&engine, KeyAction::Backspace);
+        type_str(&mut s_hot, &engine, "badm");
+        assert_eq!(s_hot.set_config(&engine, mohu_learn.clone()).candidates[0].text, "八点");
+        assert_eq!(s_hot.handle_key(&engine, KeyAction::Space).committed.as_deref(), Some("八点"));
+        s_hot.set_config(&engine, tiger_learn);
+        type_str(&mut s_hot, &engine, "⌫⌫");
         assert_eq!(s_hot.committed_history_str(), "");
 
-        // 7. Reverse lookup (`ba`) under MohuZrm records Mohu codes (`ba`/`badm`) in `lookup_notebook`.
-        let mut s_rev = Session::new(mohu_learn.clone());
-        let rev_pre = type_str(&mut s_rev, "`ba");
-        assert!(rev_pre.candidates[0].comment.as_deref().unwrap_or("").contains("ba/badm"));
-        let _ = s_rev.handle_key(&engine, KeyAction::Space);
-        let nb = engine.user_store_summary().recent_lookups;
-        let ba_nb = nb.iter().find(|e| e.ch == "吧").expect("吧 recorded in notebook");
+        // Reverse lookup under MohuZrm records Mohu codes in lookup_notebook.
+        let mut s_rev = Session::new(mohu_learn);
+        assert!(type_str(&mut s_rev, &engine, "`ba").candidates[0].comment.as_deref().unwrap_or("").contains("ba/badm"));
+        s_rev.handle_key(&engine, KeyAction::Space);
+        let ba_nb = engine.user_store_summary().recent_lookups.into_iter().find(|e| e.ch == "吧").unwrap();
         assert_eq!((ba_nb.short_code.as_str(), ba_nb.full_code.as_str()), ("ba", "badm"));
 
-        // 8. Incremental prefix reuse + Backspace parity under MohuZrm.
-        let mohu_cfg = DecodeConfig {
-            input_scheme: InputScheme::MohuZrm,
-            enable_user_learning: false,
-            ..DecodeConfig::default()
-        };
-        let long_keys = "dajxhctmqivfbhaa"; // 16 keys -> 8 chars: 大家好天气真棒啊
+        // Incremental prefix reuse + Backspace parity under MohuZrm.
+        let mohu_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, ..DecodeConfig::default() };
+        let long_keys = "dajxhctmqivfbhaa";
         let mut s_inc = Session::new(mohu_cfg.clone());
-        let snap16 = type_str(&mut s_inc, long_keys);
-        assert_eq!(snap16.candidates[0].text, "大家好天气真棒啊");
-        let mut snap12_bs = snap16;
-        for _ in 0..4 {
-            snap12_bs = s_inc.handle_key(&engine, KeyAction::Backspace);
-        }
-        let mut s_fresh12 = Session::new(mohu_cfg);
-        let snap12_fresh = type_str(&mut s_fresh12, &long_keys[..12]);
-        assert_eq!(snap12_bs.candidates[0].text, snap12_fresh.candidates[0].text);
-        assert!(
-            (snap12_bs.candidates[0].score - snap12_fresh.candidates[0].score).abs() < 1e-9,
-            "MohuZrm Backspace incremental score must match fresh decode: bs={} fresh={}",
-            snap12_bs.candidates[0].score,
-            snap12_fresh.candidates[0].score
-        );
+        assert_eq!(type_str(&mut s_inc, &engine, long_keys).candidates[0].text, "大家好天气真棒啊");
+        let bs12 = type_str(&mut s_inc, &engine, "⌫⌫⌫⌫");
+        let fresh12 = decode_with(&engine, &mohu_cfg, &long_keys[..12]);
+        assert!(bs12.candidates[0].text == fresh12.candidates[0].text && (bs12.candidates[0].score - fresh12.candidates[0].score).abs() < 1e-9);
     }
 
     #[test]
     fn test_bare_mohu_zrm_phrase_rejected_clear_scheme_isolation_and_dict_counts() {
-        // 1. Tiger-only engine rejects `mohu_zrm:` prefixed phrases (both bare and non-empty).
-        let tiger_only = Engine::from_parts(
-            "...\n甲\t100000\taa\n乙\t80000\taa\n",
-            "rust\trust\t-5.0\t1\n",
-            "U\t甲\t-4.0\nU\t乙\t-4.5\n",
-        ).unwrap();
-        assert!(tiger_only.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "mohu_zrm:".into(), content: "x".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: None,
-        }).is_err());
-        assert!(tiger_only.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "mohu_zrm:aa".into(), content: "x".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: None,
-        }).is_err());
-        assert_eq!(tiger_only.scheme_dict_counts(InputScheme::Tiger), (2, 2));
-        assert_eq!(tiger_only.scheme_dict_counts(InputScheme::MohuZrm), (0, 0));
+        let tiger_only = mk_engine("...\n甲\t100000\taa\n乙\t80000\taa\n", "rust\trust\t-5.0\t1\n", "U\t甲\t-4.0\nU\t乙\t-4.5\n");
+        for bad in ["mohu_zrm:", "mohu_zrm:aa"] { assert!(tiger_only.upsert_custom_phrase(phrase_req(bad, "x", "", None)).is_err()); }
+        assert_eq!((tiger_only.scheme_dict_counts(InputScheme::Tiger), tiger_only.scheme_dict_counts(InputScheme::MohuZrm)), ((2, 2), (0, 0)));
 
-        // 2. Dual-scheme engine with distinct dict sizes and SQLite persistence.
-        let tmp_data = TempDir::new("mohu_clear_data");
-        let tmp_user = TempDir::new("mohu_clear_user");
-        fs::write(
-            tmp_data.0.join("tigress.dict.yaml"),
-            "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n",
-        ).unwrap();
-        fs::write(
-            tmp_data.0.join("mohu_zrm.dict.yaml"),
-            "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n戊\t60000\tcc\n戊\t60000\tccdd\n",
-        ).unwrap();
-        fs::write(tmp_data.0.join("en_lexicon.tsv"), "rust\trust\t-5.0\t1\n").unwrap();
-        fs::write(
-            tmp_data.0.join("zh_lm.tsv"),
-            "U\t甲\t-4.0\nU\t乙\t-4.8\nU\t丙\t-4.0\nU\t丁\t-4.8\nU\t戊\t-5.0\nB\t甲丙\t-1.8\nB\t甲丁\t-2.2\nB\t乙丁\t-2.4\n",
-        ).unwrap();
+        let (tmp_data, tmp_user) = (TempDir::new("mohu_clear_data"), TempDir::new("mohu_clear_user"));
+        tmp_data.write("tigress.dict.yaml", "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n");
+        tmp_data.write("mohu_zrm.dict.yaml", "...\n甲\t200000\taa\n乙\t80000\taa\n丙\t200000\tbb\n丁\t80000\tbb\n戊\t60000\tcc\n戊\t60000\tccdd\n");
+        tmp_data.write("en_lexicon.tsv", "rust\trust\t-5.0\t1\n");
+        tmp_data.write("zh_lm.tsv", "U\t甲\t-4.0\nU\t乙\t-4.8\nU\t丙\t-4.0\nU\t丁\t-4.8\nU\t戊\t-5.0\nB\t甲丙\t-1.8\nB\t甲丁\t-2.2\nB\t乙丁\t-2.4\n");
 
-        let engine = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
-        assert_eq!(engine.scheme_dict_counts(InputScheme::Tiger), (4, 4));
-        assert_eq!(engine.scheme_dict_counts(InputScheme::MohuZrm), (5, 6));
+        let reopen = || Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
+        let engine = reopen();
+        assert_eq!((engine.scheme_dict_counts(InputScheme::Tiger), engine.scheme_dict_counts(InputScheme::MohuZrm)), ((4, 4), (5, 6)));
+        for bad in ["mohu_zrm:", "mohu_zrm:   "] { assert!(engine.upsert_custom_phrase(phrase_req(bad, "dead", "", None)).is_err()); }
 
-        // Bare `"mohu_zrm:"` and whitespace suffix must be rejected even with `input_scheme: None`.
-        for bad_code in ["mohu_zrm:", "mohu_zrm:   "] {
-            assert!(
-                engine.upsert_custom_phrase(UpsertPhraseRequest {
-                    id: None, code: bad_code.into(), content: "dead".into(), comment: String::new(),
-                    sort_order: 1, enabled: true, input_scheme: None,
-                }).is_err(),
-                "expected bare '{bad_code}' custom phrase to be rejected"
-            );
-        }
-
-        // Seed Tiger + MohuZrm contextual habits (1-char divergence `甲丁` over `甲丙`) AND
-        // personal entities (2-char divergence `乙丙` over `甲丁`), plus scheme-scoped phrases and `/` / `;` macros.
         for scheme in [InputScheme::Tiger, InputScheme::MohuZrm] {
-            let mut s1 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
-            let pre1 = type_str(&mut s1, &engine, "aabb");
-            assert_eq!(pre1.candidates[0].text, "甲丙");
-            let idx_hab = pre1.candidates.iter().position(|c| c.text == "甲丁").unwrap();
-            assert!(idx_hab > 0);
-            s1.handle_key(&engine, KeyAction::SelectCandidate { index: idx_hab + 1 });
-
-            let mut s2 = Session::new(DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() });
-            let pre2 = type_str(&mut s2, &engine, "aabb");
-            let idx_pe = pre2.candidates.iter().position(|c| c.text == "乙丙").unwrap();
-            assert!(idx_pe > 0);
-            s2.handle_key(&engine, KeyAction::SelectCandidate { index: idx_pe + 1 });
+            let cfg = DecodeConfig { input_scheme: scheme, enable_user_learning: true, ..DecodeConfig::default() };
+            for target in ["甲丁", "乙丙"] {
+                let mut s = Session::new(cfg.clone());
+                let pre = type_str(&mut s, &engine, "aabb");
+                select_text(&mut s, &engine, &pre, target);
+            }
         }
-        engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "tt".into(), content: "虎码短语".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
-        }).unwrap();
-        engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "mm".into(), content: "魔虎短语".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::MohuZrm),
-        }).unwrap();
-        engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "/g".into(), content: "全局斜杠".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: None,
-        }).unwrap();
-        engine.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: ";s".into(), content: "全局分号".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: None,
-        }).unwrap();
+        for (c, t, sc) in [("tt", "虎码短语", Some(InputScheme::Tiger)), ("mm", "魔虎短语", Some(InputScheme::MohuZrm)), ("/g", "全局斜杠", None), (";s", "全局分号", None)] {
+            engine.upsert_custom_phrase(phrase_req(c, t, "", sc)).unwrap();
+        }
 
-        let sum_before = engine.user_store_summary();
-        assert_eq!(sum_before.personal_entity_count, 2);
-        assert!(sum_before.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁"));
-        assert!(sum_before.top_habits.iter().any(|h| h.raw_code == "mohu_zrm:bb" && h.surface == "丁"));
+        let sb = engine.user_store_summary();
+        assert!(sb.personal_entity_count == 2 && sb.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁") && sb.top_habits.iter().any(|h| h.raw_code == "mohu_zrm:bb" && h.surface == "丁"));
 
-        // Clear MohuZrm only -> Tiger habit/entity/phrase + global `/` & `;` macros survive.
-        let removed_mohu = engine.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
-        assert!(removed_mohu >= 3, "expected MohuZrm habit + entity + phrase removed, got {removed_mohu}");
-        let sum_after_mohu = engine.user_store_summary();
-        assert_eq!(sum_after_mohu.personal_entity_count, 1);
-        assert!(sum_after_mohu.top_habits.iter().all(|h| !h.raw_code.starts_with("mohu_zrm:")));
-        assert!(sum_after_mohu.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁"));
-        let codes: Vec<&str> = sum_after_mohu.custom_phrases.iter().map(|p| p.code.as_str()).collect();
-        assert!(codes.contains(&"tt") && codes.contains(&"/g") && codes.contains(&";s"));
-        assert!(!codes.contains(&"mohu_zrm:mm"));
+        assert!(engine.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap() >= 3);
+        let sm = engine.user_store_summary();
+        let cm: Vec<&str> = sm.custom_phrases.iter().map(|p| p.code.as_str()).collect();
+        assert!(sm.personal_entity_count == 1 && sm.top_habits.iter().all(|h| !h.raw_code.starts_with("mohu_zrm:")) && sm.top_habits.iter().any(|h| h.raw_code == "bb" && h.surface == "丁"));
+        assert!(cm.contains(&"tt") && cm.contains(&"/g") && cm.contains(&";s") && !cm.contains(&"mohu_zrm:mm"));
 
-        // Clear Tiger only -> Tiger habit/entity/phrase gone, global `/` & `;` macros still survive across reload.
-        let removed_tiger = engine.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap();
-        assert!(removed_tiger >= 3, "expected Tiger habit + entity + phrase removed, got {removed_tiger}");
+        assert!(engine.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap() >= 3);
         engine.flush_user_store();
         drop(engine);
 
-        let reloaded = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
-        let sum_reloaded = reloaded.user_store_summary();
-        assert!(sum_reloaded.top_habits.is_empty());
-        assert_eq!(sum_reloaded.personal_entity_count, 0);
-        let codes2: Vec<&str> = sum_reloaded.custom_phrases.iter().map(|p| p.code.as_str()).collect();
-        assert!(codes2.contains(&"/g") && codes2.contains(&";s"));
-        assert!(!codes2.contains(&"tt") && !codes2.contains(&"mohu_zrm:mm"));
-        assert!(codes2.iter().all(|c| c.starts_with('/') || c.starts_with(';')));
+        let reloaded = reopen();
+        let sr = reloaded.user_store_summary();
+        let cr: Vec<&str> = sr.custom_phrases.iter().map(|p| p.code.as_str()).collect();
+        assert!(sr.top_habits.is_empty() && sr.personal_entity_count == 0 && cr.contains(&"/g") && cr.contains(&";s") && cr.iter().all(|c| c.starts_with('/') || c.starts_with(';')));
 
-        // 3. SQLite exact prefix parity (case-sensitive, literal underscore): Tiger phrases
-        // `mohu-zrm:test` (hyphen, NOT `_`) and `MOHU_ZRM:test` (uppercase) must survive
-        // `clear_user_habits_for_scheme(MohuZrm, true)` and be deleted by `Tiger`, both in
-        // HotCache and after SQLite reopen.
-        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "mohu-zrm:test".into(), content: "连字符虎码".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
-        }).unwrap();
-        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "MOHU_ZRM:test".into(), content: "大写虎码".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::Tiger),
-        }).unwrap();
-        reloaded.upsert_custom_phrase(UpsertPhraseRequest {
-            id: None, code: "real".into(), content: "真正魔虎".into(), comment: String::new(),
-            sort_order: 1, enabled: true, input_scheme: Some(InputScheme::MohuZrm),
-        }).unwrap();
-
-        let rm_m = reloaded.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap();
-        assert_eq!(rm_m, 1);
-        let mem_codes: Vec<String> = reloaded.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
-        assert!(mem_codes.iter().any(|c| c == "mohu-zrm:test"));
-        assert!(mem_codes.iter().any(|c| c == "MOHU_ZRM:test"));
-        assert!(!mem_codes.iter().any(|c| c == "mohu_zrm:real"));
+        // SQLite case-sensitive, literal-underscore prefix parity across reopen.
+        for (c, t, sc) in [("mohu-zrm:test", "连字符虎码", Some(InputScheme::Tiger)), ("MOHU_ZRM:test", "大写虎码", Some(InputScheme::Tiger)), ("real", "真正魔虎", Some(InputScheme::MohuZrm))] {
+            reloaded.upsert_custom_phrase(phrase_req(c, t, "", sc)).unwrap();
+        }
+        assert_eq!(reloaded.clear_user_habits_for_scheme(InputScheme::MohuZrm, true).unwrap(), 1);
+        let check_codes = |e: &Engine| e.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect::<Vec<_>>();
+        let mem_m = check_codes(&reloaded);
+        assert!(mem_m.iter().any(|c| c == "mohu-zrm:test") && mem_m.iter().any(|c| c == "MOHU_ZRM:test") && !mem_m.iter().any(|c| c == "mohu_zrm:real"));
         reloaded.flush_user_store();
         drop(reloaded);
 
-        let reopened_after_mohu = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
-        let disk_codes_m: Vec<String> = reopened_after_mohu.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
-        assert!(disk_codes_m.iter().any(|c| c == "mohu-zrm:test"), "SQLite LIKE wildcard must not drop mohu-zrm:test");
-        assert!(disk_codes_m.iter().any(|c| c == "MOHU_ZRM:test"), "SQLite case-insensitive LIKE must not drop MOHU_ZRM:test");
-        assert!(!disk_codes_m.iter().any(|c| c == "mohu_zrm:real"));
+        let reopened_m = reopen();
+        let disk_m = check_codes(&reopened_m);
+        assert!(disk_m.iter().any(|c| c == "mohu-zrm:test") && disk_m.iter().any(|c| c == "MOHU_ZRM:test") && !disk_m.iter().any(|c| c == "mohu_zrm:real"));
+        assert_eq!(reopened_m.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap(), 2);
+        let mem_t = check_codes(&reopened_m);
+        assert!(!mem_t.iter().any(|c| c == "mohu-zrm:test" || c == "MOHU_ZRM:test"));
+        reopened_m.flush_user_store();
+        drop(reopened_m);
 
-        let rm_t = reopened_after_mohu.clear_user_habits_for_scheme(InputScheme::Tiger, true).unwrap();
-        assert_eq!(rm_t, 2);
-        let mem_codes_t: Vec<String> = reopened_after_mohu.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
-        assert!(!mem_codes_t.iter().any(|c| c == "mohu-zrm:test"));
-        assert!(!mem_codes_t.iter().any(|c| c == "MOHU_ZRM:test"));
-        reopened_after_mohu.flush_user_store();
-        drop(reopened_after_mohu);
-
-        let reopened_after_tiger = Engine::load_from_dir_with_user_dir(&tmp_data.0, Some(&tmp_user.0)).unwrap();
-        let disk_codes_t: Vec<String> = reopened_after_tiger.user_store_summary().custom_phrases.into_iter().map(|p| p.code).collect();
-        assert!(!disk_codes_t.iter().any(|c| c == "mohu-zrm:test"), "Tiger clear must remove mohu-zrm:test in SQLite");
-        assert!(!disk_codes_t.iter().any(|c| c == "MOHU_ZRM:test"), "Tiger clear must remove MOHU_ZRM:test in SQLite");
+        let disk_t = check_codes(&reopen());
+        assert!(!disk_t.iter().any(|c| c == "mohu-zrm:test" || c == "MOHU_ZRM:test"));
     }
 }

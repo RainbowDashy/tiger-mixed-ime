@@ -1914,46 +1914,39 @@ pub fn is_cjk_char(c: char) -> bool {
 mod tests {
     use super::*;
 
+    fn mini_dict() -> TigerDict {
+        TigerDict::from_yaml("...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n木\tmu\t100\n个\tjg\t100\n测\tce\t100\n").unwrap()
+    }
+    fn bd_bits(b: ZhStepBreakdown) -> (u64, u64, u64, u8, u8) {
+        (b.total.to_bits(), b.ngram_ln_prob.to_bits(), b.matched_word_w.to_bits(), b.matched_order, b.hist_depth)
+    }
+    fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 1e-12 }
+
     #[test]
     fn test_resolve_fivegram_ctx_and_score_with_ctx_parity() {
-        let mut lm_none = ZhLm::from_tsv("W\t朋友\t2.10\nW\t我们\t1.95\n");
-        assert!(lm_none.resolve_fivegram_ctx(&['我' as u32]).is_none());
-        let no_fg_direct = lm_none.score_zh_5g_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None);
-        let no_fg_cached = lm_none.score_zh_5g_cached_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None, &mut FivegramProbCache::with_capacity(16));
-        assert_eq!(no_fg_direct, no_fg_cached);
+        let mut lm = ZhLm::from_tsv("W\t朋友\t2.10\nW\t我们\t1.95\n");
+        assert!(lm.resolve_fivegram_ctx(&['我' as u32]).is_none());
+        let no_fg = lm.score_zh_5g_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None);
+        assert_eq!(no_fg, lm.score_zh_5g_cached_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None, &mut FivegramProbCache::with_capacity(16)));
 
-        let fg = FivegramLm::from_bytes(crate::fivegram::build_sample_tgrlm06()).unwrap();
-        let (bos, wo, men, de, peng, you, jia, guo, oov) = (
-            crate::fivegram::BOS_CP, '我' as u32, '们' as u32, '的' as u32,
-            '朋' as u32, '友' as u32, '家' as u32, '国' as u32, '龙' as u32,
-        );
+        lm.set_fivegram(FivegramLm::from_bytes(crate::fivegram::build_sample_tgrlm06()).unwrap());
+        let (bos, wo, men, de, peng, you, jia, guo, oov) = (crate::fivegram::BOS_CP, '我' as u32, '们' as u32, '的' as u32, '朋' as u32, '友' as u32, '家' as u32, '国' as u32, '龙' as u32);
         let cases: &[(&[u32], [char; 5], u8)] = &[
-            (&[bos], ['\0'; 5], 0),
-            (&[bos, wo], ['我', '\0', '\0', '\0', '\0'], 1),
-            (&[bos, wo, men], ['我', '们', '\0', '\0', '\0'], 2),
-            (&[bos, wo, men, de], ['我', '们', '的', '\0', '\0'], 3),
-            (&[wo, men, de, peng], ['我', '们', '的', '朋', '\0'], 4),
-            (&[men, de, peng, you], ['们', '的', '朋', '友', '\0'], 4),
-            (&[de, jia], ['的', '家', '\0', '\0', '\0'], 2),
-            (&[jia, guo], ['家', '国', '\0', '\0', '\0'], 2),
-            (&[oov], ['龙', '\0', '\0', '\0', '\0'], 1),
+            (&[bos], ['\0'; 5], 0), (&[bos, wo], ['我', '\0', '\0', '\0', '\0'], 1), (&[bos, wo, men], ['我', '们', '\0', '\0', '\0'], 2),
+            (&[bos, wo, men, de], ['我', '们', '的', '\0', '\0'], 3), (&[wo, men, de, peng], ['我', '们', '的', '朋', '\0'], 4),
+            (&[men, de, peng, you], ['们', '的', '朋', '友', '\0'], 4), (&[de, jia], ['的', '家', '\0', '\0', '\0'], 2),
+            (&[jia, guo], ['家', '国', '\0', '\0', '\0'], 2), (&[oov], ['龙', '\0', '\0', '\0', '\0'], 1),
         ];
-        let targets = ['我', '们', '的', '朋', '友', '家', '国', '龙'];
-
-        lm_none.set_fivegram(fg);
         let mut cache = FivegramProbCache::with_capacity(64);
         for &(hist, tail, tlen) in cases {
-            let ctx = lm_none.resolve_fivegram_ctx(hist).expect("5g mounted");
-            for &ch in &targets {
-                let direct = lm_none.score_zh_5g_detailed(ch, hist, &tail, tlen, true, None);
-                let with_ctx = lm_none.score_zh_5g_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None);
-                let cached_ctx = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
-                let cached_hit = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
-                assert_eq!((with_ctx.matched_order, with_ctx.hist_depth), (direct.matched_order, direct.hist_depth));
-                assert!((with_ctx.total - direct.total).abs() < 1e-12);
-                assert!((with_ctx.ngram_ln_prob - direct.ngram_ln_prob).abs() < 1e-12);
-                assert_eq!(cached_ctx.total.to_bits(), with_ctx.total.to_bits());
-                assert_eq!(cached_hit.total.to_bits(), with_ctx.total.to_bits());
+            let ctx = lm.resolve_fivegram_ctx(hist).unwrap();
+            for ch in ['我', '们', '的', '朋', '友', '家', '国', '龙'] {
+                let d = lm.score_zh_5g_detailed(ch, hist, &tail, tlen, true, None);
+                let w = lm.score_zh_5g_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None);
+                let c1 = lm.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
+                let c2 = lm.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
+                assert!((w.matched_order, w.hist_depth) == (d.matched_order, d.hist_depth) && approx(w.total, d.total) && approx(w.ngram_ln_prob, d.ngram_ln_prob));
+                assert!(c1.total.to_bits() == w.total.to_bits() && c2.total.to_bits() == w.total.to_bits());
             }
         }
     }
@@ -1962,43 +1955,25 @@ mod tests {
     fn test_curated_tech_compounds_injected_and_oov_rescue_tiers() {
         let mut lm = ZhLm::from_tsv("W\t高内聚\t1.90\nW\t词库\t2.12\nW\t回滚\t1.00\nW\t短词\t0.55\n");
         assert!(!lm.words_short.contains_key(&['内', '核', '态', '\0', '\0']));
-
         lm.ingest_rime_phrase_dict("---\nname: test\n...\n内存池\t500000\n");
-        assert!((lm.words_short[&['词', '库', '\0', '\0', '\0']] - 2.12).abs() < 1e-12);
-        assert!(lm.words_short[&['内', '存', '池', '\0', '\0']] >= 1.85);
-
-        let rescue = |ch, c0| {
-            lm.apply_oov_compound_rescue_with_match(-6.0, 1, 1, ch, &[c0, '\0', '\0', '\0'], 1, None).0
-        };
-        let (high, mid, low, none) = (rescue('库', '词'), rescue('滚', '回'), rescue('词', '短'), rescue('木', '词'));
-        assert!(high > mid && mid > low && low > none && (none - (-6.0)).abs() < 1e-12);
+        assert!(approx(lm.words_short[&['词', '库', '\0', '\0', '\0']], 2.12) && lm.words_short[&['内', '存', '池', '\0', '\0']] >= 1.85);
+        let r = |ch, c0| lm.apply_oov_compound_rescue_with_match(-6.0, 1, 1, ch, &[c0, '\0', '\0', '\0'], 1, None).0;
+        let (high, mid, low, none) = (r('库', '词'), r('滚', '回'), r('词', '短'), r('木', '词'));
+        assert!(high > mid && mid > low && low > none && approx(none, -6.0));
     }
 
     #[test]
-    fn test_unobserved_bigram_backoff_penalty() {
-        let lm = ZhLm::from_tsv("U\t测\t-5.0\n");
-        let dict = TigerDict::from_yaml("...\n测\tce\t100\n木\tmu\t100\n").unwrap();
-        let bos = lm.score_zh_char('测', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict);
-        let unobs = lm.score_zh_char('测', ContextToken::Bos, ContextToken::Zh('木'), &['木', '\0', '\0', '\0'], 1, &dict);
+    fn test_unobserved_bigram_backoff_and_kn_interpolation() {
+        let dict = mini_dict();
+        let lm_bo = ZhLm::from_tsv("U\t测\t-5.0\n");
+        let bos = lm_bo.score_zh_char('测', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict);
+        let unobs = lm_bo.score_zh_char('测', ContextToken::Bos, ContextToken::Zh('木'), &['木', '\0', '\0', '\0'], 1, &dict);
         assert!(((bos - unobs) - 1.35).abs() < 1e-9);
-    }
 
-    #[test]
-    fn test_kn_interpolation_and_2char_w_multiplier() {
-        let lm = ZhLm::from_tsv(
-            "U\t件\t-8.0\nB\t文件\t-1.5\nT\t写文件\t-0.7\nW\t文件\t1.80\nU\t个\t-5.0\nB\t写个\t-2.0\nW\t写个\t1.20\n",
-        );
-        let dict = TigerDict::from_yaml("...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n个\tjg\t100\n").unwrap();
-
-        let s_bi = lm.score_zh_char('件', ContextToken::Bos, ContextToken::Zh('文'), &['文', '\0', '\0', '\0'], 1, &dict);
-        assert!((s_bi - ((0.94 * (-1.5_f64).exp() + 0.06 * (-8.0_f64).exp()).ln() + 1.80)).abs() < 1e-12);
-
-        let s_tri = lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('文'), &['写', '文', '\0', '\0'], 2, &dict);
-        let exp_tri = (0.80 * (-0.7_f64).exp() + 0.18 * (-1.5_f64).exp() + 0.02 * (-8.0_f64).exp()).ln() + 1.80;
-        assert!((s_tri - exp_tri).abs() < 1e-12);
-
-        let s_low_w = lm.score_zh_char('个', ContextToken::Bos, ContextToken::Zh('写'), &['写', '\0', '\0', '\0'], 1, &dict);
-        assert!((s_low_w - ((0.94 * (-2.0_f64).exp() + 0.06 * (-5.0_f64).exp()).ln() + 1.20 * 0.75)).abs() < 1e-12);
+        let lm = ZhLm::from_tsv("U\t件\t-8.0\nB\t文件\t-1.5\nT\t写文件\t-0.7\nW\t文件\t1.80\nU\t个\t-5.0\nB\t写个\t-2.0\nW\t写个\t1.20\n");
+        assert!(approx(lm.score_zh_char('件', ContextToken::Bos, ContextToken::Zh('文'), &['文', '\0', '\0', '\0'], 1, &dict), (0.94 * (-1.5_f64).exp() + 0.06 * (-8.0_f64).exp()).ln() + 1.80));
+        assert!(approx(lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('文'), &['写', '文', '\0', '\0'], 2, &dict), (0.80 * (-0.7_f64).exp() + 0.18 * (-1.5_f64).exp() + 0.02 * (-8.0_f64).exp()).ln() + 1.80));
+        assert!(approx(lm.score_zh_char('个', ContextToken::Bos, ContextToken::Zh('写'), &['写', '\0', '\0', '\0'], 1, &dict), (0.94 * (-2.0_f64).exp() + 0.06 * (-5.0_f64).exp()).ln() + 1.20 * 0.75));
     }
 
     #[test]
@@ -2007,51 +1982,33 @@ mod tests {
             "U\t写\t-6.5\t-7.2\t-0.90\t-5.1\t-3.4\nU\t文\t-6.0\t-6.8\t-1.10\t-5.8\t-3.9\n",
             "U\t件\t-7.4\t-8.2\t-0.75\t-7.9\t-2.2\nB\t文件\t-1.4\nT\t写文件\t-0.6\nT\t写木件\t-1.1\n",
         ));
-        let dict = TigerDict::from_yaml("...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n木\tmu\t100\n").unwrap();
-
+        let dict = mini_dict();
         assert!(lm.has_kn_meta());
-        assert_eq!(
-            lm.char_lm_meta('件', &dict),
-            CharLmMeta { ln_true_u: -7.4, ln_kn_u: -8.2, ln_bow1: -0.75, ln_bos_bi: -7.9, ln_eos: -2.2 }
-        );
-        assert!((lm.unigram_ln_prob('件', &dict) - (-7.4)).abs() < 1e-12);
-        assert!((lm.score_zh_char('写', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict) - (-5.1)).abs() < 1e-12);
-
-        let bo_score = lm.score_zh_char('文', ContextToken::Bos, ContextToken::Zh('写'), &['写', '\0', '\0', '\0'], 1, &dict);
-        assert!((bo_score - (-0.90 + (0.60 * -6.8 + 0.40 * -6.0))).abs() < 1e-12);
-
-        let bi_score = lm.score_zh_char('件', ContextToken::Bos, ContextToken::Zh('文'), &['文', '\0', '\0', '\0'], 1, &dict);
-        assert!((bi_score - (0.98 * (-1.4_f64).exp() + 0.02 * (-8.2_f64).exp()).ln()).abs() < 1e-12);
-
-        let tri_score = lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('文'), &['写', '文', '\0', '\0'], 2, &dict);
-        assert!((tri_score - (0.88 * (-0.6_f64).exp() + 0.11 * (-1.4_f64).exp() + 0.01 * (-8.2_f64).exp()).ln()).abs() < 1e-12);
-
+        assert_eq!(lm.char_lm_meta('件', &dict), CharLmMeta { ln_true_u: -7.4, ln_kn_u: -8.2, ln_bow1: -0.75, ln_bos_bi: -7.9, ln_eos: -2.2 });
+        assert!(approx(lm.unigram_ln_prob('件', &dict), -7.4));
+        assert!(approx(lm.score_zh_char('写', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict), -5.1));
+        assert!(approx(lm.score_zh_char('文', ContextToken::Bos, ContextToken::Zh('写'), &['写', '\0', '\0', '\0'], 1, &dict), -0.90 + (0.60 * -6.8 + 0.40 * -6.0)));
+        assert!(approx(lm.score_zh_char('件', ContextToken::Bos, ContextToken::Zh('文'), &['文', '\0', '\0', '\0'], 1, &dict), (0.98 * (-1.4_f64).exp() + 0.02 * (-8.2_f64).exp()).ln()));
+        assert!(approx(lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('文'), &['写', '文', '\0', '\0'], 2, &dict), (0.88 * (-0.6_f64).exp() + 0.11 * (-1.4_f64).exp() + 0.01 * (-8.2_f64).exp()).ln()));
         let m_mu = lm.char_lm_meta('木', &dict);
-        assert!((m_mu.ln_bow1 - 0.0).abs() < 1e-12);
-        let tri_unobs = lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('木'), &['写', '木', '\0', '\0'], 2, &dict);
         let bo_mu = m_mu.ln_bow1 + (0.60 * -8.2 + 0.40 * -7.4);
-        assert!((tri_unobs - (0.88 * (-1.1_f64).exp() + 0.11 * bo_mu.exp() + 0.01 * (-8.2_f64).exp()).ln()).abs() < 1e-12);
-
-        assert!((lm.eos_ln_prob_3g('件', &dict) - (-2.2)).abs() < 1e-12);
-        assert!((lm.eos_ln_prob_3g('木', &dict) - (-4.5)).abs() < 1e-12);
+        assert!(approx(m_mu.ln_bow1, 0.0) && approx(lm.score_zh_char('件', ContextToken::Zh('写'), ContextToken::Zh('木'), &['写', '木', '\0', '\0'], 2, &dict), (0.88 * (-1.1_f64).exp() + 0.11 * bo_mu.exp() + 0.01 * (-8.2_f64).exp()).ln()));
+        assert!(approx(lm.eos_ln_prob_3g('件', &dict), -2.2) && approx(lm.eos_ln_prob_3g('木', &dict), -4.5));
         let legacy = ZhLm::from_tsv("U\t件\t-7.4\n");
-        assert!(!legacy.has_kn_meta() && (legacy.eos_ln_prob_3g('件', &dict) - 0.0).abs() < 1e-12);
+        assert!(!legacy.has_kn_meta() && approx(legacy.eos_ln_prob_3g('件', &dict), 0.0));
     }
 
     #[test]
     fn test_ingest_rime_phrase_dict_guards_bigrams_under_kn_meta() {
-        let rime_dict = "---\nname: tigress_ci\n...\n测试词组\t500000\n";
         let key = ['测', '试', '词', '组', '\0'];
-
         let mut lm_kn = ZhLm::from_tsv("U\t测\t-6.0\t-7.0\t-1.0\t-6.0\t-3.0\n");
-        assert!(lm_kn.has_kn_meta());
-        lm_kn.ingest_rime_phrase_dict(rime_dict);
-        assert!((lm_kn.words_short[&key] - 1.92).abs() < 1e-12 && !lm_kn.bigrams.contains_key(&('测', '试')));
+        lm_kn.ingest_rime_phrase_dict("---\nname: tigress_ci\n...\n测试词组\t500000\n");
+        assert!(lm_kn.has_kn_meta() && approx(lm_kn.words_short[&key], 1.92) && !lm_kn.bigrams.contains_key(&('测', '试')));
 
-        let mut lm_legacy = ZhLm::from_tsv("U\t测\t-6.0\nW\t超级长词测试六字\t1.5\n");
-        assert!(!lm_legacy.has_kn_meta() && lm_legacy.phrase_count == 1);
-        lm_legacy.ingest_rime_phrase_dict("---\nname: tigress_ci\ncolumns:\n  - code\n  - text\n  - weight\n...\nabcd\t测试词组\t500000\nefgh\t第二个六字超长词\t100\n");
-        assert!((lm_legacy.words_short[&key] - 1.92).abs() < 1e-12 && lm_legacy.bigrams.contains_key(&('测', '试')) && lm_legacy.phrase_count == 3);
+        let mut lm_leg = ZhLm::from_tsv("U\t测\t-6.0\nW\t超级长词测试六字\t1.5\n");
+        assert!(!lm_leg.has_kn_meta() && lm_leg.phrase_count == 1);
+        lm_leg.ingest_rime_phrase_dict("---\nname: tigress_ci\ncolumns:\n  - code\n  - text\n  - weight\n...\nabcd\t测试词组\t500000\nefgh\t第二个六字超长词\t100\n");
+        assert!(approx(lm_leg.words_short[&key], 1.92) && lm_leg.bigrams.contains_key(&('测', '试')) && lm_leg.phrase_count == 3);
     }
 
     #[test]
@@ -2060,344 +2017,196 @@ mod tests {
             "U\t写\t-6.0\nU\t文\t-6.5\nU\t件\t-7.0\nU\t木\t-8.0\nB\t文件\t-1.5\nT\t写文件\t-0.7\n",
             "W\t文件\t1.80\nW\t写木\t1.20\nW\t轻词\t0.65\nW\t高内聚\t1.90\n",
             "W\t词表\t2.12\nW\t高可用\t2.18\nW\t内存\t2.12\nW\t内存池\t2.18\nW\t内核态\t2.18\n",
+            "W\t红领巾\t1.80\nW\t半角空格\t1.60\nW\t微弱词\t1.20\n",
         ));
-        let dict = TigerDict::from_yaml("...\n写\twf\t100\n文\tyy\t100\n件\tjq\t100\n木\tmu\t100\n").unwrap();
-
+        let dict = mini_dict();
         let b1 = lm.score_zh_char_detailed('件', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict, None);
-        assert_eq!((b1.matched_order, b1.hist_depth, b1.matched_word_w), (1, 0, 0.0));
-        assert!((b1.total - b1.ngram_ln_prob).abs() < 1e-12);
-        assert!((b1.total - lm.score_zh_char('件', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict)).abs() < 1e-12);
-
+        assert!((b1.matched_order, b1.hist_depth, b1.matched_word_w) == (1, 0, 0.0) && approx(b1.total, b1.ngram_ln_prob));
+        assert!(approx(b1.total, lm.score_zh_char('件', ContextToken::Bos, ContextToken::Bos, &['\0'; 4], 0, &dict)));
         let b2 = lm.score_zh_char_detailed('件', ContextToken::Bos, ContextToken::Zh('文'), &['文', '\0', '\0', '\0'], 1, &dict, None);
-        assert_eq!((b2.matched_order, b2.hist_depth), (2, 1));
-        assert!((b2.matched_word_w - 1.80).abs() < 1e-12 && (b2.total - b2.ngram_ln_prob - 1.80).abs() < 1e-12);
-
+        assert!((b2.matched_order, b2.hist_depth) == (2, 1) && approx(b2.matched_word_w, 1.80) && approx(b2.total - b2.ngram_ln_prob, 1.80));
         let b3 = lm.score_zh_char_detailed('件', ContextToken::Zh('写'), ContextToken::Zh('文'), &['写', '文', '\0', '\0'], 2, &dict, None);
-        assert_eq!((b3.matched_order, b3.hist_depth), (3, 2));
-        assert!((b3.matched_word_w - 1.80).abs() < 1e-12 && (b3.total - b3.ngram_ln_prob - 1.80).abs() < 1e-12);
-
+        assert!((b3.matched_order, b3.hist_depth) == (3, 2) && approx(b3.matched_word_w, 1.80) && approx(b3.total - b3.ngram_ln_prob, 1.80));
         let b_bo = lm.score_zh_char_detailed('木', ContextToken::Bos, ContextToken::Zh('写'), &['写', '\0', '\0', '\0'], 1, &dict, None);
-        assert_eq!((b_bo.matched_order, b_bo.hist_depth), (1, 1));
-        assert!((b_bo.matched_word_w - 1.20).abs() < 1e-12 && (b_bo.total - b_bo.ngram_ln_prob - 1.20).abs() < 1e-12);
+        assert!((b_bo.matched_order, b_bo.hist_depth) == (1, 1) && approx(b_bo.matched_word_w, 1.20) && approx(b_bo.total - b_bo.ngram_ln_prob, 1.20));
 
         let b5 = lm.score_zh_5g_detailed('表', &['词' as u32], &['词', '\0', '\0', '\0'], 1, true, None);
-        assert_eq!((b5.matched_order, b5.hist_depth), (1, 1));
-        assert!((b5.ngram_ln_prob - (-8.0)).abs() < 1e-12 && b5.matched_word_w >= 2.12 - 1e-12 && (b5.total - b5.ngram_ln_prob) > 4.5);
-        assert!((b5.total - lm.score_zh_5g_with_guard('表', &['词' as u32], &['词', '\0', '\0', '\0'], 1, true)).abs() < 1e-12);
+        assert!((b5.matched_order, b5.hist_depth) == (1, 1) && approx(b5.ngram_ln_prob, -8.0) && b5.matched_word_w >= 2.12 - 1e-12 && (b5.total - b5.ngram_ln_prob) > 4.5);
+        assert!(approx(b5.total, lm.score_zh_5g_with_guard('表', &['词' as u32], &['词', '\0', '\0', '\0'], 1, true)));
+        assert_eq!(lm.score_zh_5g_cached_detailed('表', &['词' as u32], &['词', '\0', '\0', '\0'], 1, true, None, &mut FivegramProbCache::new()), b5);
 
-        let mut fg_cache = FivegramProbCache::new();
-        assert_eq!(lm.score_zh_5g_cached_detailed('表', &['词' as u32], &['词', '\0', '\0', '\0'], 1, true, None, &mut fg_cache), b5);
-
-        assert!((lm.pair_cohesion('词', '表') - 2.12_f32).abs() < 1e-5 && lm.max_pair_cohesion('词') >= 2.12_f32 - 1e-5);
-        assert!((lm.pair_cohesion('高', '内') - (0.78 * 1.90) as f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('高', '可') - (0.78 * 2.18) as f32).abs() < 1e-5);
-        assert!((lm.max_pair_cohesion('高') - (0.78 * 2.18) as f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('内', '存') - 2.12_f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('内', '核') - (0.78 * 2.18) as f32).abs() < 1e-5);
-        assert_eq!((lm.pair_cohesion('轻', '词'), lm.max_pair_cohesion('轻')), (0.0, 0.0));
-
+        for (a, b, exp) in [
+            ('词', '表', 2.12), ('高', '内', 0.78 * 1.90), ('高', '可', 0.78 * 2.18), ('内', '存', 2.12), ('内', '核', 0.78 * 2.18),
+            ('红', '领', 0.78 * 1.80), ('领', '巾', 0.70 * 1.80), ('半', '角', 0.78 * 1.60), ('角', '空', 0.70 * 1.60), ('空', '格', 0.70 * 1.60), ('微', '弱', 0.78 * 1.20),
+        ] {
+            assert!((lm.pair_cohesion(a, b) - exp as f32).abs() < 1e-5, "pair ({a},{b})");
+            assert!(lm.max_pair_cohesion(a) >= exp as f32 - 1e-5);
+        }
+        assert_eq!((lm.pair_cohesion('轻', '词'), lm.max_pair_cohesion('轻'), lm.pair_cohesion('弱', '词'), lm.max_pair_cohesion('弱')), (0.0, 0.0, 0.0, 0.0));
         lm.ingest_rime_phrase_dict("---\nname: test\n...\n测算器\t500000\n");
-        let expected_eff = (0.78 * 1.92) as f32;
-        assert!((lm.pair_cohesion('测', '算') - expected_eff).abs() < 1e-4);
-        assert!((lm.max_pair_cohesion('测') - expected_eff).abs() < 1e-4);
-    }
-
-    #[test]
-    fn test_internal_pair_cohesion_indexing_for_3_and_4_char_compounds() {
-        let lm = ZhLm::from_tsv("W\t红领巾\t1.80\nW\t半角空格\t1.60\nW\t微弱词\t1.20\n");
-        assert!((lm.pair_cohesion('红', '领') - (0.78 * 1.80) as f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('领', '巾') - (0.70 * 1.80) as f32).abs() < 1e-5);
-        assert!(lm.max_pair_cohesion('领') >= (0.70 * 1.80) as f32 - 1e-5);
-        assert!((lm.pair_cohesion('半', '角') - (0.78 * 1.60) as f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('角', '空') - (0.70 * 1.60) as f32).abs() < 1e-5);
-        assert!((lm.pair_cohesion('空', '格') - (0.70 * 1.60) as f32).abs() < 1e-5);
-        assert!(lm.max_pair_cohesion('角') >= (0.70 * 1.60) as f32 - 1e-5);
-        assert!(lm.max_pair_cohesion('空') >= (0.70 * 1.60) as f32 - 1e-5);
-        assert!((lm.pair_cohesion('微', '弱') - (0.78 * 1.20) as f32).abs() < 1e-5);
-        assert_eq!((lm.pair_cohesion('弱', '词'), lm.max_pair_cohesion('弱')), (0.0, 0.0));
+        let eff = (0.78 * 1.92) as f32;
+        assert!((lm.pair_cohesion('测', '算') - eff).abs() < 1e-4 && (lm.max_pair_cohesion('测') - eff).abs() < 1e-4);
     }
 
     #[test]
     fn test_compound2_index_thresholds_rank_filter_and_top6_cap() {
-        let mut yaml = String::from("...\n");
-        let mut lm_tsv = String::new();
+        let (mut yaml, mut lm_tsv) = (String::from("...\n"), String::new());
         let a_chars: Vec<char> = (0..10u32).map(|i| char::from_u32(0x5400 + i).unwrap()).collect();
         let b_chars: Vec<char> = (0..2u32).map(|i| char::from_u32(0x5500 + i).unwrap()).collect();
-        for (i, &c) in a_chars.iter().enumerate() {
-            yaml.push_str(&format!("{c}\t{}\taa\n", 1_000_000 - i * 50_000));
-            lm_tsv.push_str(&format!("U\t{c}\t-5.0\n"));
-        }
-        for (i, &c) in b_chars.iter().enumerate() {
-            yaml.push_str(&format!("{c}\t{}\tbb\n", 1_000_000 - i * 50_000));
-            lm_tsv.push_str(&format!("U\t{c}\t-5.0\n"));
+        for (chars, code) in [(&a_chars, "aa"), (&b_chars, "bb")] {
+            for (i, &c) in chars.iter().enumerate() {
+                yaml.push_str(&format!("{c}\t{}\t{code}\n", 1_000_000 - i * 50_000));
+                lm_tsv.push_str(&format!("U\t{c}\t-5.0\n"));
+            }
         }
         lm_tsv.push_str(&format!("W\t{}{}\t2.50\nW\t{}{}\t1.00\n", a_chars[0], b_chars[0], a_chars[2], b_chars[0]));
         for (i, &ac) in a_chars.iter().enumerate().take(10).skip(2) {
-            let w = 1.10 + ((i - 2) as f64) * 0.10;
-            lm_tsv.push_str(&format!("W\t{ac}{}\t{w:.2}\n", if i == 2 { b_chars[1] } else { b_chars[0] }));
+            lm_tsv.push_str(&format!("W\t{ac}{}\t{:.2}\n", if i == 2 { b_chars[1] } else { b_chars[0] }, 1.10 + (i - 2) as f64 * 0.10));
         }
-
         let dict = TigerDict::from_yaml(&yaml).unwrap();
         let mut lm = ZhLm::from_tsv(&lm_tsv);
         lm.build_compound2_index(&dict);
-
-        let entries = lm.lookup_compound2(*b"aabb");
-        assert_eq!(entries.len(), 6);
-        assert_eq!((entries[0].c1, entries[0].c2, entries[0].dict_rank1, entries[0].dict_rank2), (a_chars[9], b_chars[0], 10, 1));
-        assert_eq!((entries[5].c1, entries[5].dict_rank1), (a_chars[4], 5));
-        assert!(entries.iter().all(|e| e.c1 != a_chars[0] && e.c1 != a_chars[2]));
+        let e = lm.lookup_compound2(*b"aabb");
+        assert!(e.len() == 6 && (e[0].c1, e[0].c2, e[0].dict_rank1, e[0].dict_rank2) == (a_chars[9], b_chars[0], 10, 1) && (e[5].c1, e[5].dict_rank1) == (a_chars[4], 5));
+        assert!(e.iter().all(|x| x.c1 != a_chars[0] && x.c1 != a_chars[2]));
     }
 
     #[test]
-    fn test_p0_4_matched_order_ge4_strict_w_cap_no_base_clamp_bypass() {
-        let buf = crate::fivegram::build_custom_tgrlm06(
-            &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("内", 180), ("存", 180)],
-            [&[(&[3], 0, &[(4, 50)])], &[], &[], &[]],
-        );
+    fn test_p0_4_matched_order_ge4_strict_w_cap_and_r2_6char_pack_phrase() {
+        let buf = crate::fivegram::build_custom_tgrlm06(&[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("内", 180), ("存", 180)], [&[(&[3], 0, &[(4, 50)])], &[], &[], &[]]);
         let mut lm = ZhLm::from_tsv("W\t内存\t2.18\n");
-        let fg = FivegramLm::from_bytes(buf).expect("synthetic 5g");
+        let fg = FivegramLm::from_bytes(buf).unwrap();
         assert!(fg.has_bigram('内' as u32, '存' as u32));
         lm.set_fivegram(fg);
+        let (o4, w4) = lm.apply_oov_compound_rescue_with_match(-6.0, 4, 4, '存', &['内', '\0', '\0', '\0'], 1, None);
+        let (o5, _) = lm.apply_oov_compound_rescue_with_match(-7.5, 5, 4, '存', &['内', '\0', '\0', '\0'], 1, None);
+        let (bo, _) = lm.apply_oov_compound_rescue_with_match(-6.0, 2, 2, '存', &['内', '\0', '\0', '\0'], 1, None);
+        assert!(approx(w4, 2.18) && approx(o4, -5.40) && approx(o5, -6.90) && bo > o4 + 2.0);
 
-        let tail = ['内', '\0', '\0', '\0'];
-        let (rescued_o4, best_w) = lm.apply_oov_compound_rescue_with_match(-6.0, 4, 4, '存', &tail, 1, None);
-        assert!((best_w - 2.18).abs() < 1e-12 && (rescued_o4 - (-5.40)).abs() < 1e-12);
-
-        let (rescued_o5, _) = lm.apply_oov_compound_rescue_with_match(-7.5, 5, 4, '存', &tail, 1, None);
-        assert!((rescued_o5 - (-6.90)).abs() < 1e-12);
-
-        let (rescued_bo, _) = lm.apply_oov_compound_rescue_with_match(-6.0, 2, 2, '存', &tail, 1, None);
-        assert!(rescued_bo > rescued_o4 + 2.0);
-    }
-
-    #[test]
-    fn test_r2_6char_pack_phrase_forward_w_3g_5g_and_nbest_partition() {
-        let dict = TigerDict::from_yaml(
-            "...\n人\t50000\taa\n工\t50000\tbb\n智\t50000\tcc\n能\t50000\tdd\n技\t50000\tee\n术\t50000\tff\n",
-        )
-        .unwrap();
-        let lm = ZhLm::from_tsv("");
+        let dict = TigerDict::from_yaml("...\n人\t50000\taa\n工\t50000\tbb\n智\t50000\tcc\n能\t50000\tdd\n技\t50000\tee\n术\t50000\tff\n").unwrap();
+        let lm_empty = ZhLm::from_tsv("");
         let mut ov = PackOverlay::default();
         ov.zh_phrases_short.insert(['人', '工', '智', '能', '技', '术'], 1.85);
-
         let tail5 = ['人', '工', '智', '能', '技'];
-        let bd3_no = lm.score_zh_char_detailed('术', ContextToken::Zh('能'), ContextToken::Zh('技'), &tail5, 5, &dict, None);
-        let bd3_pk = lm.score_zh_char_detailed('术', ContextToken::Zh('能'), ContextToken::Zh('技'), &tail5, 5, &dict, Some(&ov));
-        assert!((bd3_pk.matched_word_w - 1.85).abs() < 1e-12 && (bd3_pk.total - bd3_no.total - 1.85).abs() < 1e-12);
-
-        let (rescued_no, w_no) = lm.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, None);
-        let (rescued_pk, w_pk) = lm.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, Some(&ov));
-        assert_eq!(w_no, 0.0);
-        assert!((w_pk - 1.85).abs() < 1e-12 && rescued_pk > rescued_no + 4.0);
-        assert!(lm.nbest_partition_adjustment(&['人', '工', '智', '能', '技', '术'], Some(&ov)).abs() < 1e-12);
+        let bd_no = lm_empty.score_zh_char_detailed('术', ContextToken::Zh('能'), ContextToken::Zh('技'), &tail5, 5, &dict, None);
+        let bd_pk = lm_empty.score_zh_char_detailed('术', ContextToken::Zh('能'), ContextToken::Zh('技'), &tail5, 5, &dict, Some(&ov));
+        assert!(approx(bd_pk.matched_word_w, 1.85) && approx(bd_pk.total - bd_no.total, 1.85));
+        let (r_no, w_no) = lm_empty.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, None);
+        let (r_pk, w_pk) = lm_empty.apply_oov_compound_rescue_with_match(-6.0, 2, 4, '术', &tail5, 5, Some(&ov));
+        assert!(w_no == 0.0 && approx(w_pk, 1.85) && r_pk > r_no + 4.0 && approx(lm_empty.nbest_partition_adjustment(&['人', '工', '智', '能', '技', '术'], Some(&ov)), 0.0));
     }
 
     #[test]
     fn test_resolved_zh_tail_bit_exact_parity_3g_and_5g() {
-        let dict_yaml = concat!(
-            "...\n",
-            "我\t500000\ttu\n们\t450000\tjm\n的\t900000\tde\n",
-            "朋\t200000\tvv\n友\t200000\tuu\n家\t250000\tja\n",
-            "国\t300000\tgo\n人\t400000\taa\n工\t350000\tbb\n",
-            "智\t180000\tcc\n能\t220000\tdd\n龙\t50000\tee\n",
-        );
+        let dict = TigerDict::from_yaml(concat!(
+            "...\n我\t500000\ttu\n们\t450000\tjm\n的\t900000\tde\n朋\t200000\tvv\n友\t200000\tuu\n家\t250000\tja\n",
+            "国\t300000\tgo\n人\t400000\taa\n工\t350000\tbb\n智\t180000\tcc\n能\t220000\tdd\n龙\t50000\tee\n",
+        )).unwrap();
         let lm_tsv = concat!(
-            "U\t我\t-4.5\t-5.1\t-0.9\t-4.2\t-2.8\n",
-            "U\t们\t-5.0\t-5.6\t-1.0\t-6.1\t-2.5\n",
-            "U\t的\t-3.1\t-3.9\t-0.7\t-5.5\t-2.1\n",
-            "U\t朋\t-6.4\t-7.0\t-1.1\t-6.8\t-3.8\n",
-            "U\t友\t-6.2\t-6.9\t-1.2\t-7.1\t-2.9\n",
-            "U\t家\t-5.8\t-6.3\t-0.8\t-5.9\t-2.4\n",
-            "U\t国\t-5.3\t-5.9\t-0.85\t-5.6\t-2.6\n",
+            "U\t我\t-4.5\t-5.1\t-0.9\t-4.2\t-2.8\nU\t们\t-5.0\t-5.6\t-1.0\t-6.1\t-2.5\nU\t的\t-3.1\t-3.9\t-0.7\t-5.5\t-2.1\n",
+            "U\t朋\t-6.4\t-7.0\t-1.1\t-6.8\t-3.8\nU\t友\t-6.2\t-6.9\t-1.2\t-7.1\t-2.9\nU\t家\t-5.8\t-6.3\t-0.8\t-5.9\t-2.4\nU\t国\t-5.3\t-5.9\t-0.85\t-5.6\t-2.6\n",
             "B\t我们\t-1.1\nB\t们的\t-1.5\nB\t的朋\t-2.2\nB\t朋友\t-0.8\nB\t的家\t-1.9\nB\t国家\t-1.0\n",
             "T\t我们的\t-0.6\nT\t们的朋\t-1.4\nT\t的朋友\t-0.7\n",
             "W\t我们\t1.95\nW\t朋友\t2.10\nW\t好朋友\t1.85\nW\t我们的\t1.40\nW\t我们朋\t1.15\n",
             "W\t我们的朋\t1.72\nW\t我们的朋友\t2.25\nW\t国家\t1.88\nW\t我国家\t1.30\nW\t人工智能\t2.15\n",
         );
-        let dict = TigerDict::from_yaml(dict_yaml).unwrap();
-        let lexicon = crate::lexicon::EnglishLexicon::minimal_fallback();
-        let mut lm_unmapped = ZhLm::from_tsv(lm_tsv);
-        lm_unmapped.build_compound2_index(&dict);
-
+        let mut lm_u = ZhLm::from_tsv(lm_tsv);
+        lm_u.build_compound2_index(&dict);
         let tmp = std::env::temp_dir().join(format!("tiger_r1a_resolved_tail_{}.tigerdict", std::process::id()));
-        crate::compiled::write_compiled(&tmp, &dict, &lexicon, &lm_unmapped).unwrap();
-        let (dict_mapped, _, mut lm_mapped) = crate::compiled::load_compiled(&tmp).unwrap();
+        crate::compiled::write_compiled(&tmp, &dict, &crate::lexicon::EnglishLexicon::minimal_fallback(), &lm_u).unwrap();
+        let (dict_m, _, mut lm_m) = crate::compiled::load_compiled(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);
 
         let mut ov = PackOverlay::default();
-        ov.zh_phrases_short.insert(['朋', '友', '\0', '\0', '\0', '\0'], 1.45);
-        ov.zh_phrases_short.insert(['我', '们', '的', '朋', '友', '家'], 1.90);
-        ov.zh_phrases_short.insert(['家', '国', '\0', '\0', '\0', '\0'], 1.30);
-
+        ov.zh_phrases_short.extend([(['朋', '友', '\0', '\0', '\0', '\0'], 1.45), (['我', '们', '的', '朋', '友', '家'], 1.90), (['家', '国', '\0', '\0', '\0', '\0'], 1.30)]);
         let tails: &[(&[char], ContextToken, ContextToken)] = &[
-            (&[], ContextToken::Bos, ContextToken::Bos),
-            (&['我'], ContextToken::Bos, ContextToken::Zh('我')),
-            (&['我', '们'], ContextToken::Zh('我'), ContextToken::Zh('们')),
-            (&['我', '们', '的'], ContextToken::Zh('们'), ContextToken::Zh('的')),
-            (&['我', '们', '的', '朋'], ContextToken::Zh('的'), ContextToken::Zh('朋')),
-            (&['我', '们', '的', '朋', '友'], ContextToken::Zh('朋'), ContextToken::Zh('友')),
-            (&['龙'], ContextToken::Bos, ContextToken::Zh('龙')),
-            (&['人', '工', '智'], ContextToken::Zh('工'), ContextToken::Zh('智')),
-            // Deliberate prev1/prev2 != tail mismatch & En context
-            (&['我', '们'], ContextToken::En, ContextToken::Zh('的')),
-            (&['我', '们'], ContextToken::Zh('我'), ContextToken::En),
+            (&[], ContextToken::Bos, ContextToken::Bos), (&['我'], ContextToken::Bos, ContextToken::Zh('我')),
+            (&['我', '们'], ContextToken::Zh('我'), ContextToken::Zh('们')), (&['我', '们', '的'], ContextToken::Zh('们'), ContextToken::Zh('的')),
+            (&['我', '们', '的', '朋'], ContextToken::Zh('的'), ContextToken::Zh('朋')), (&['我', '们', '的', '朋', '友'], ContextToken::Zh('朋'), ContextToken::Zh('友')),
+            (&['龙'], ContextToken::Bos, ContextToken::Zh('龙')), (&['人', '工', '智'], ContextToken::Zh('工'), ContextToken::Zh('智')),
+            (&['我', '们'], ContextToken::En, ContextToken::Zh('的')), (&['我', '们'], ContextToken::Zh('我'), ContextToken::En),
         ];
         let targets = ['我', '们', '的', '朋', '友', '家', '国', '能', '龙', '饕'];
 
-        // 1. 3-gram bit-exact parity (mapped & unmapped, with & without PackOverlay)
-        for (label, lm_ref, dict_ref) in [
-            ("unmapped", &lm_unmapped, &dict),
-            ("mapped", &lm_mapped, &dict_mapped),
-        ] {
-            for pack_opt in [None, Some(&ov)] {
-                for &(t_slice, p2, p1) in tails {
-                    let resolved = lm_ref.resolve_zh_tail(t_slice);
+        for (lm_r, d_r) in [(&lm_u, &dict), (&lm_m, &dict_m)] {
+            for pk in [None, Some(&ov)] {
+                for &(ts, p2, p1) in tails {
+                    let res = lm_r.resolve_zh_tail(ts);
                     for &ch in &targets {
-                        let direct = lm_ref.score_zh_char_detailed(
-                            ch, p2, p1, t_slice, t_slice.len() as u8, dict_ref, pack_opt,
-                        );
-                        let fast = lm_ref.score_zh_char_detailed_with_resolved_tail(
-                            ch, p2, p1, &resolved, dict_ref, pack_opt,
-                        );
                         assert_eq!(
-                            (fast.total.to_bits(), fast.ngram_ln_prob.to_bits(), fast.matched_word_w.to_bits(), fast.matched_order, fast.hist_depth),
-                            (direct.total.to_bits(), direct.ngram_ln_prob.to_bits(), direct.matched_word_w.to_bits(), direct.matched_order, direct.hist_depth),
-                            "3g {label} pack={} tail={t_slice:?} ch={ch}",
-                            pack_opt.is_some()
+                            bd_bits(lm_r.score_zh_char_detailed_with_resolved_tail(ch, p2, p1, &res, d_r, pk)),
+                            bd_bits(lm_r.score_zh_char_detailed(ch, p2, p1, ts, ts.len() as u8, d_r, pk)),
                         );
                     }
                 }
             }
         }
-
-        // 2. 5-gram bit-exact parity on TGRLM06
         let bytes = crate::fivegram::build_sample_tgrlm06();
-        let fg_m = FivegramLm::from_bytes(bytes.clone()).unwrap();
-        let fg_u = FivegramLm::from_bytes(bytes).unwrap();
-        lm_mapped.set_fivegram(fg_m);
-        lm_unmapped.set_fivegram(fg_u);
-
-        for (label, lm_ref) in [("mapped", &lm_mapped), ("unmapped", &lm_unmapped)] {
-            let mut cache_a = FivegramProbCache::with_capacity(64);
-            let mut cache_b = FivegramProbCache::with_capacity(64);
-            for pack_opt in [None, Some(&ov)] {
-                for &(t_slice, _, _) in tails {
-                    let hist: Vec<u32> = if t_slice.is_empty() {
-                        vec![crate::fivegram::BOS_CP]
-                    } else {
-                        std::iter::once(crate::fivegram::BOS_CP)
-                            .chain(t_slice.iter().map(|&c| c as u32))
-                            .collect()
-                    };
-                    let fg_ctx = lm_ref.resolve_fivegram_ctx(&hist).unwrap();
-                    let resolved = lm_ref.resolve_zh_tail(t_slice);
+        lm_m.set_fivegram(FivegramLm::from_bytes(bytes.clone()).unwrap());
+        lm_u.set_fivegram(FivegramLm::from_bytes(bytes).unwrap());
+        for lm_r in [&lm_m, &lm_u] {
+            let (mut ca, mut cb) = (FivegramProbCache::with_capacity(64), FivegramProbCache::with_capacity(64));
+            for pk in [None, Some(&ov)] {
+                for &(ts, _, _) in tails {
+                    let hist: Vec<u32> = std::iter::once(crate::fivegram::BOS_CP).chain(ts.iter().map(|&c| c as u32)).collect();
+                    let (fg_ctx, res) = (lm_r.resolve_fivegram_ctx(&hist).unwrap(), lm_r.resolve_zh_tail(ts));
                     for &ch in &targets {
-                        let d1 = lm_ref.score_zh_5g_detailed(ch, &hist, t_slice, t_slice.len() as u8, true, pack_opt);
-                        let r1 = lm_ref.score_zh_5g_detailed_with_resolved_tail(ch, &hist, &resolved, true, pack_opt);
-                        let d2 = lm_ref.score_zh_5g_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt);
-                        let r2 = lm_ref.score_zh_5g_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt);
-                        let c1 = lm_ref.score_zh_5g_cached_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt, &mut cache_a);
-                        let c2 = lm_ref.score_zh_5g_cached_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt, &mut cache_b);
-                        for (mode, got, exp) in [("direct", r1, d1), ("ctx", r2, d2), ("cached_ctx", c2, c1)] {
-                            assert_eq!(
-                                (got.total.to_bits(), got.ngram_ln_prob.to_bits(), got.matched_word_w.to_bits(), got.matched_order, got.hist_depth),
-                                (exp.total.to_bits(), exp.ngram_ln_prob.to_bits(), exp.matched_word_w.to_bits(), exp.matched_order, exp.hist_depth),
-                                "5g TGRLM06 {label} {mode} pack={} tail={t_slice:?} ch={ch}",
-                                pack_opt.is_some()
-                            );
-                        }
+                        assert_eq!(bd_bits(lm_r.score_zh_5g_detailed_with_resolved_tail(ch, &hist, &res, true, pk)), bd_bits(lm_r.score_zh_5g_detailed(ch, &hist, ts, ts.len() as u8, true, pk)));
+                        assert_eq!(bd_bits(lm_r.score_zh_5g_with_ctx_and_tail_detailed(ch, &fg_ctx, &res, true, pk)), bd_bits(lm_r.score_zh_5g_with_ctx_detailed(ch, &fg_ctx, ts, ts.len() as u8, true, pk)));
+                        assert_eq!(bd_bits(lm_r.score_zh_5g_cached_with_ctx_and_tail_detailed(ch, &fg_ctx, &res, true, pk, &mut cb)), bd_bits(lm_r.score_zh_5g_cached_with_ctx_detailed(ch, &fg_ctx, ts, ts.len() as u8, true, pk, &mut ca)));
                     }
                 }
             }
         }
-
-        // 3. lookup_compound2_into parity
         let mut buf = Vec::new();
-        for key4 in [*b"vvuu", *b"tujm", *b"zzzz"] {
-            lm_mapped.lookup_compound2_into(key4, &mut buf);
-            assert_eq!(buf.as_slice(), lm_mapped.lookup_compound2(key4));
+        for k4 in [*b"vvuu", *b"tujm", *b"zzzz"] {
+            lm_m.lookup_compound2_into(k4, &mut buf);
+            assert_eq!(buf.as_slice(), lm_m.lookup_compound2(k4));
         }
     }
 
     #[test]
     fn test_tgrlm06_g2_closure_has_bigram_skip_zero_diffs_on_chime_head50() {
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let core_path = repo_root.join("data/core.tigerdict");
-        let fg_path = repo_root.join("data/tiger-fivegram-tgrlm06-max.bin");
-        let chime_path = repo_root.join("benchmarks/external/chime_holdout.tsv");
-        if !core_path.is_file() || !fg_path.is_file() || !chime_path.is_file() {
-            return;
-        }
-        let (dict, _, mut lm) = crate::compiled::load_compiled(&core_path).expect("load core.tigerdict");
-        let fg = FivegramLm::load(&fg_path).expect("load TGRLM06-Max");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (core_p, fg_p, chime_p) = (root.join("data/core.tigerdict"), root.join("data/tiger-fivegram-tgrlm06-max.bin"), root.join("benchmarks/external/chime_holdout.tsv"));
+        if !core_p.is_file() || !fg_p.is_file() || !chime_p.is_file() { return; }
+        let (dict, _, mut lm) = crate::compiled::load_compiled(&core_p).unwrap();
+        let fg = FivegramLm::load(&fg_p).unwrap();
         assert_eq!(fg.format_tag(), "TGRLM06");
         lm.set_fivegram(fg);
 
-        let raw = std::fs::read_to_string(&chime_path).expect("read chime_holdout.tsv");
-        let mut checked_transitions = 0usize;
-        let mut tested_sentences = 0usize;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some(sent_col) = line.split('\t').nth(5) else { continue; };
-            let sent = sent_col.split('|').next().unwrap_or(sent_col);
+        let (mut checked, mut tested) = (0usize, 0usize);
+        for line in std::fs::read_to_string(&chime_p).unwrap().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let Some(sent) = line.split('\t').nth(5).map(|s| s.split('|').next().unwrap_or(s)) else { continue };
             let chars: Vec<char> = sent.chars().filter(|&c| is_cjk_char(c)).collect();
-            if chars.len() < 2 {
-                continue;
-            }
-            tested_sentences += 1;
-            let mut hist = vec![crate::fivegram::BOS_CP];
-            let mut tail: Vec<char> = Vec::new();
+            if chars.len() < 2 { continue; }
+            tested += 1;
+            let (mut hist, mut tail) = (vec![crate::fivegram::BOS_CP], Vec::new());
             for &ch in &chars {
-                let fg_ctx = lm.resolve_fivegram_ctx(&hist).unwrap();
-                let r_tail = lm.resolve_zh_tail(&tail);
-                // Probe both gold char and 2-code homocode siblings (std & 2code stress).
+                let (fg_ctx, r_tail) = (lm.resolve_fivegram_ctx(&hist).unwrap(), lm.resolve_zh_tail(&tail));
                 let mut probes = vec![ch];
                 if let Some(code) = dict.optimal_sentence_code(ch, true) {
-                    let c2 = &code[..code.len().min(2)];
-                    for (_, e) in dict.active_entries(c2, false).take(8) {
-                        if e.ch != ch {
-                            probes.push(e.ch);
-                        }
-                    }
+                    probes.extend(dict.active_entries(&code[..code.len().min(2)], false).take(8).map(|(_, e)| e.ch).filter(|&c| c != ch));
                 }
                 for cand in probes {
                     let (base, order) = lm.fivegram.as_ref().unwrap().step_ln_prob_with_resolved_ctx(&fg_ctx, cand as u32);
-                    if let Some(&prev_ch) = tail.last() {
-                        let explicit_obs = lm.fivegram.as_ref().unwrap().has_bigram(prev_ch as u32, cand as u32);
-                        let shortcut_obs = lm.resolve_observed_bigram(prev_ch as u32, cand, order, fg_ctx.last_hist_cp());
-                        assert_eq!(
-                            shortcut_obs, explicit_obs,
-                            "TGRLM06 G_2 closure has_bigram mismatch: prev={prev_ch} cand={cand} order={order}"
-                        );
-                        let (bw, bw_len) = lm.best_suffix_cohesion_resolved(&r_tail, cand, None);
-                        let (ref_rescued, ref_w) = apply_oov_compound_rescue_formula(
-                            base, order, fg_ctx.hist_len(), explicit_obs, bw, bw_len,
-                        );
-                        let (fast_rescued, fast_w) = lm.apply_oov_compound_rescue_with_resolved_tail(
-                            base, order, fg_ctx.hist_len(), cand, fg_ctx.last_hist_cp(), &r_tail, None,
-                        );
-                        assert!((fast_rescued - ref_rescued).abs() < 1e-12);
-                        assert_eq!(fast_w.to_bits(), ref_w.to_bits());
-                        let direct_bd = lm.score_zh_5g_with_ctx_detailed(cand, &fg_ctx, &tail, tail.len().min(5) as u8, true, None);
-                        let resolved_bd = lm.score_zh_5g_with_ctx_and_tail_detailed(cand, &fg_ctx, &r_tail, true, None);
-                        assert_eq!(resolved_bd.total.to_bits(), direct_bd.total.to_bits());
-                        checked_transitions += 1;
+                    if let Some(&prev) = tail.last() {
+                        let exp_obs = lm.fivegram.as_ref().unwrap().has_bigram(prev as u32, cand as u32);
+                        assert_eq!(lm.resolve_observed_bigram(prev as u32, cand, order, fg_ctx.last_hist_cp()), exp_obs);
+                        let (bw, bwl) = lm.best_suffix_cohesion_resolved(&r_tail, cand, None);
+                        let (ref_r, ref_w) = apply_oov_compound_rescue_formula(base, order, fg_ctx.hist_len(), exp_obs, bw, bwl);
+                        let (fast_r, fast_w) = lm.apply_oov_compound_rescue_with_resolved_tail(base, order, fg_ctx.hist_len(), cand, fg_ctx.last_hist_cp(), &r_tail, None);
+                        assert!(approx(fast_r, ref_r) && fast_w.to_bits() == ref_w.to_bits());
+                        assert_eq!(lm.score_zh_5g_with_ctx_and_tail_detailed(cand, &fg_ctx, &r_tail, true, None).total.to_bits(), lm.score_zh_5g_with_ctx_detailed(cand, &fg_ctx, &tail, tail.len().min(5) as u8, true, None).total.to_bits());
+                        checked += 1;
                     }
                 }
                 hist.push(ch as u32);
                 tail.push(ch);
-                if tail.len() > 5 {
-                    tail.remove(0);
-                }
+                if tail.len() > 5 { tail.remove(0); }
             }
-            if tested_sentences >= 50 {
-                break;
-            }
+            if tested >= 50 { break; }
         }
-        assert_eq!(tested_sentences, 50);
-        assert!(checked_transitions > 2000);
+        assert!(tested == 50 && checked > 2000);
     }
 }

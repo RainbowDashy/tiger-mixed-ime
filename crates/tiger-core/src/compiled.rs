@@ -1822,10 +1822,7 @@ mod tests {
         "层\t61523\tcb\n写\t109315\twf\n写\t256\twfa\n写\t256\twfaf\n代\t249263\tjp\n码\t19839\tmn\n",
     );
     const SAMPLE_EN_TSV: &str = "rust\trust\t-7.6\t1\ngithub\tGitHub\t-7.2\t1\nreview\treview\t-6.9\t1\n";
-    const SAMPLE_LM_TSV: &str = concat!(
-        "U\t的\t-3.2\nU\t写\t-7.3\nU\t代\t-6.8\nU\t码\t-7.8\nB\t代码\t-0.9\nT\t写代码\t-1.4\n",
-        "W\t代码\t2.0\nW\t超级长词测试六字\t1.5\nX\tL\t写\t0.9\nX\tR\t的\t1.0\n",
-    );
+    const SAMPLE_LM_TSV: &str = "U\t的\t-3.2\nU\t写\t-7.3\nU\t代\t-6.8\nU\t码\t-7.8\nB\t代码\t-0.9\nT\t写代码\t-1.4\nW\t代码\t2.0\nW\t超级长词测试六字\t1.5\nX\tL\t写\t0.9\nX\tR\t的\t1.0\n";
     const SAMPLE_LM_KN_TSV: &str = concat!(
         "U\t的\t-3.2\t-4.1\t-0.85\t-5.5\t-2.1\nU\t写\t-7.3\t-8.0\t-1.15\t-6.2\t-3.8\n",
         "U\t代\t-6.8\t-7.6\t-0.95\t-6.9\t-4.2\nU\t码\t-7.8\t-8.4\t-1.25\t-8.1\t-2.9\n",
@@ -1835,318 +1832,181 @@ mod tests {
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("tiger_compiled_{name}_{}.tigerdict", std::process::id()))
     }
+    fn roundtrip(name: &str, d: &TigerDict, l: &EnglishLexicon, lm: &ZhLm) -> (CompiledStats, TigerDict, EnglishLexicon, ZhLm) {
+        let p = temp_path(name);
+        let st = write_compiled(&p, d, l, lm).unwrap();
+        verify_compiled_checksum(&p).unwrap();
+        let (d2, l2, lm2) = load_compiled(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        (st, d2, l2, lm2)
+    }
+    fn roundtrip_bytes(name: &str, d: &TigerDict, l: &EnglishLexicon, lm: &ZhLm) -> (TigerDict, EnglishLexicon, ZhLm) {
+        let p = temp_path(name);
+        write_compiled(&p, d, l, lm).unwrap();
+        let raw = fs::read(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        load_compiled_from_bytes(&raw).unwrap()
+    }
+    fn assert_all_lm_tables_mapped(lm: &ZhLm) {
+        assert!(lm.char_meta.owned.get().is_none() && lm.bigrams.owned.get().is_none() && lm.trigrams.owned.get().is_none());
+        assert!(lm.words_short.owned.get().is_none() && lm.pair_cohesion.owned.get().is_none());
+        assert!(lm.max_pair_cohesion_first.owned.get().is_none() && lm.x_left.owned.get().is_none() && lm.x_right.owned.get().is_none());
+    }
 
     #[test]
     fn test_compiled_roundtrip_via_mmap() {
-        let dict = TigerDict::from_yaml(SAMPLE_DICT_YAML).unwrap();
-        let lexicon = EnglishLexicon::from_tsv(SAMPLE_EN_TSV);
-        let lm = ZhLm::from_tsv(SAMPLE_LM_TSV);
-
-        let path = temp_path("roundtrip");
-        let stats = write_compiled(&path, &dict, &lexicon, &lm).unwrap();
-        assert!(stats.file_bytes > HEADER_SIZE);
-        assert_eq!(
-            (stats.tiger_chars, stats.en_words, stats.zh_bigrams, stats.zh_trigrams, stats.zh_phrases),
-            (dict.char_count, lexicon.word_count(), lm.bigram_count, lm.trigram_count, lm.phrase_count)
-        );
-        let (d2, l2, lm2) = load_compiled(&path).unwrap();
-        let _ = fs::remove_file(&path);
-
+        let (dict, lex, lm) = (TigerDict::from_yaml(SAMPLE_DICT_YAML).unwrap(), EnglishLexicon::from_tsv(SAMPLE_EN_TSV), ZhLm::from_tsv(SAMPLE_LM_TSV));
+        let (st, d2, l2, lm2) = roundtrip("roundtrip", &dict, &lex, &lm);
+        assert!(st.file_bytes > HEADER_SIZE);
+        assert_eq!((st.tiger_chars, st.en_words, st.zh_bigrams, st.zh_trigrams, st.zh_phrases), (dict.char_count, lex.word_count(), lm.bigram_count, lm.trigram_count, lm.phrase_count));
         assert_eq!((d2.char_count, d2.code_entries), (dict.char_count, dict.code_entries));
         assert_eq!(d2.lookup_char_info('的', true).unwrap().codes.len(), dict.lookup_char_info('的', true).unwrap().codes.len());
         assert_eq!(d2.optimal_sentence_code('不', false), dict.optimal_sentence_code('不', false));
         assert_eq!(d2.best_prefix_completion("w").map(|c| (c.ch, c.weight)), dict.best_prefix_completion("w").map(|c| (c.ch, c.weight)));
         assert!((d2.fallback_unigram_ln_prob('写') - dict.fallback_unigram_ln_prob('写')).abs() < 1e-12);
-
-        assert_eq!(l2.word_count(), lexicon.word_count());
-        assert_eq!(l2.exact("github").map(|e| e.surface.as_str()), Some("GitHub"));
-        assert_eq!(l2.exact("rust").map(|e| e.surface.as_str()), Some("rust"));
-        assert!(l2.has_prefix("gith"));
-
+        assert_eq!((l2.word_count(), l2.exact("github").map(|e| e.surface.as_str()), l2.exact("rust").map(|e| e.surface.as_str()), l2.has_prefix("gith")), (lex.word_count(), Some("GitHub"), Some("rust"), true));
         assert!(!lm.has_kn_meta() && !lm2.has_kn_meta() && !lm2.has_fivegram());
         assert_eq!((lm2.bigram_count, lm2.trigram_count, lm2.phrase_count), (lm.bigram_count, lm.trigram_count, lm.phrase_count));
+
         let tail2 = ['写', '代', '\0', '\0'];
-        let s1 = lm.score_zh_char('码', ContextToken::Zh('写'), ContextToken::Zh('代'), &tail2, 2, &dict);
-        let s2 = lm2.score_zh_char('码', ContextToken::Zh('写'), ContextToken::Zh('代'), &tail2, 2, &d2);
-        assert!((s1 - s2).abs() < 1e-3);
+        assert!((lm.score_zh_char('码', ContextToken::Zh('写'), ContextToken::Zh('代'), &tail2, 2, &dict) - lm2.score_zh_char('码', ContextToken::Zh('写'), ContextToken::Zh('代'), &tail2, 2, &d2)).abs() < 1e-3);
         assert!((lm.eos_ln_prob_3g('码', &dict) - lm2.eos_ln_prob_3g('码', &d2)).abs() < 1e-3);
         assert!((lm2.cross_left_bonus(ContextToken::Zh('写')) - lm.cross_left_bonus(ContextToken::Zh('写'))).abs() < 1e-3);
         assert!((lm2.cross_right_bonus(ContextToken::En, '的') - lm.cross_right_bonus(ContextToken::En, '的')).abs() < 1e-3);
 
         let lm_kn = ZhLm::from_tsv(SAMPLE_LM_KN_TSV);
-        let kn_path = temp_path("roundtrip_kn");
-        write_compiled(&kn_path, &dict, &lexicon, &lm_kn).unwrap();
-        let (d_kn, _, lm_kn2) = load_compiled(&kn_path).unwrap();
-        let _ = fs::remove_file(&kn_path);
-        assert!(lm_kn.has_kn_meta() && lm_kn2.has_kn_meta());
-        assert_eq!((lm_kn2.bigram_count, lm_kn2.trigram_count, lm_kn2.phrase_count), (lm_kn.bigram_count, lm_kn.trigram_count, lm_kn.phrase_count));
+        let (_, d_kn, _, lm_kn2) = roundtrip("roundtrip_kn", &dict, &lex, &lm_kn);
+        assert!(lm_kn.has_kn_meta() && lm_kn2.has_kn_meta() && (lm_kn2.bigram_count, lm_kn2.trigram_count, lm_kn2.phrase_count) == (lm_kn.bigram_count, lm_kn.trigram_count, lm_kn.phrase_count));
         for ch in ['的', '写', '代', '码', '不'] {
             let (m1, m2) = (lm_kn.char_lm_meta(ch, &dict), lm_kn2.char_lm_meta(ch, &d_kn));
-            for (a, b) in [(m1.ln_true_u, m2.ln_true_u), (m1.ln_kn_u, m2.ln_kn_u), (m1.ln_bow1, m2.ln_bow1), (m1.ln_bos_bi, m2.ln_bos_bi), (m1.ln_eos, m2.ln_eos)] {
+            for (a, b) in [(m1.ln_true_u, m2.ln_true_u), (m1.ln_kn_u, m2.ln_kn_u), (m1.ln_bow1, m2.ln_bow1), (m1.ln_bos_bi, m2.ln_bos_bi), (m1.ln_eos, m2.ln_eos), (lm_kn.eos_ln_prob_3g(ch, &dict), lm_kn2.eos_ln_prob_3g(ch, &d_kn))] {
                 assert!((a - b).abs() < 1e-3);
             }
-            assert!((lm_kn.eos_ln_prob_3g(ch, &dict) - lm_kn2.eos_ln_prob_3g(ch, &d_kn)).abs() < 1e-3);
         }
         for (ch, p2, p1, tail, tlen) in [
-            ('写', ContextToken::Bos, ContextToken::Bos, ['\0'; 4], 0u8),
-            ('码', ContextToken::Zh('写'), ContextToken::Zh('代'), tail2, 2u8),
-            ('码', ContextToken::Bos, ContextToken::Zh('代'), ['代', '\0', '\0', '\0'], 1u8),
-            ('的', ContextToken::Bos, ContextToken::Zh('写'), ['写', '\0', '\0', '\0'], 1u8),
+            ('写', ContextToken::Bos, ContextToken::Bos, ['\0'; 4], 0u8), ('码', ContextToken::Zh('写'), ContextToken::Zh('代'), tail2, 2),
+            ('码', ContextToken::Bos, ContextToken::Zh('代'), ['代', '\0', '\0', '\0'], 1), ('的', ContextToken::Bos, ContextToken::Zh('写'), ['写', '\0', '\0', '\0'], 1),
         ] {
             assert!((lm_kn.score_zh_char(ch, p2, p1, &tail, tlen, &dict) - lm_kn2.score_zh_char(ch, p2, p1, &tail, tlen, &d_kn)).abs() < 1e-3);
         }
 
         let mut cruise_yaml = String::from("...\n");
-        for rank in 1..=3505usize {
-            cruise_yaml.push_str(&format!("{}\t{}\txyzw\n", char::from_u32(0x4E00 + rank as u32).unwrap(), 50_000 - rank));
-        }
-        let cruise_dict = TigerDict::from_yaml(&cruise_yaml).unwrap();
-        let cruise_path = temp_path("cruise_flag");
-        write_compiled(&cruise_path, &cruise_dict, &lexicon, &lm).unwrap();
-        let (cd2, _, _) = load_compiled(&cruise_path).unwrap();
-        let _ = fs::remove_file(&cruise_path);
-
-        let (ch_3500, ch_3501) = (char::from_u32(0x4E00 + 3500).unwrap(), char::from_u32(0x4E00 + 3501).unwrap());
-        assert!(!cd2.active_entries("xy", false).find(|(_, e)| e.ch == ch_3500).unwrap().1.cruise_only_prefix);
-        assert!(cd2.active_entries("xy", false).find(|(_, e)| e.ch == ch_3501).unwrap().1.cruise_only_prefix);
-        assert_eq!(cd2.lookup_char_info(ch_3501, false).unwrap().codes.len(), 1);
-        assert!(cd2.lookup_char_info(ch_3501, true).unwrap().codes.iter().any(|b| b.code == "xy"));
+        for rank in 1..=3505usize { cruise_yaml.push_str(&format!("{}\t{}\txyzw\n", char::from_u32(0x4E00 + rank as u32).unwrap(), 50_000 - rank)); }
+        let (_, cd2, _, _) = roundtrip("cruise_flag", &TigerDict::from_yaml(&cruise_yaml).unwrap(), &lex, &lm);
+        let (c3500, c3501) = (char::from_u32(0x4E00 + 3500).unwrap(), char::from_u32(0x4E00 + 3501).unwrap());
+        assert!(!cd2.active_entries("xy", false).find(|(_, e)| e.ch == c3500).unwrap().1.cruise_only_prefix);
+        assert!(cd2.active_entries("xy", false).find(|(_, e)| e.ch == c3501).unwrap().1.cruise_only_prefix);
+        assert!(cd2.lookup_char_info(c3501, false).unwrap().codes.len() == 1 && cd2.lookup_char_info(c3501, true).unwrap().codes.iter().any(|b| b.code == "xy"));
     }
 
     #[test]
     fn mapped_tables_stay_mapped_and_preserve_compound_bridges() {
         let dict = TigerDict::from_yaml("...\n甲\t100\taa\n乙\t90\taa\n丙\t80\taa\n丁\t100\tbb\n戊\t90\tbb\n己\t80\tbb\n𠀀\t50\tcccc\n").unwrap();
-        let lexicon = EnglishLexicon::from_tsv(SAMPLE_EN_TSV);
+        let lex = EnglishLexicon::from_tsv(SAMPLE_EN_TSV);
         let mut lm = ZhLm::from_tsv("U\t𠀀\t-7.125\nB\t𠀀甲\t-2.25\nT\t𠀀甲乙\t-1.75\nW\t丙己\t2.0\nW\t𠀀甲乙\t1.25\n");
         lm.build_compound2_index(&dict);
-        let path = temp_path("mapped_indexes");
-        write_compiled(&path, &dict, &lexicon, &lm).unwrap();
-        verify_compiled_checksum(&path).unwrap();
-        let (d, _, mut mapped) = load_compiled(&path).unwrap();
+        let (_, d, _, mut mapped) = roundtrip("mapped_indexes", &dict, &lex, &lm);
         mapped.build_compound2_index(&d);
-        assert!(mapped.char_meta.owned.get().is_none());
-        assert_eq!(mapped.unigram_ln_prob('𠀀', &d), -7.125);
-        assert_eq!(mapped.bigrams.lookup(&('𠀀', '甲')), Some(-2.25));
-        assert_eq!(mapped.trigrams.lookup(&('𠀀', '甲', '乙')), Some(-1.75));
-        assert_eq!(mapped.words_short.lookup(&['𠀀', '甲', '乙', '\0', '\0']), Some(1.25));
+        assert_all_lm_tables_mapped(&mapped);
+        assert_eq!((mapped.unigram_ln_prob('𠀀', &d), mapped.bigrams.lookup(&('𠀀', '甲')), mapped.trigrams.lookup(&('𠀀', '甲', '乙')), mapped.words_short.lookup(&['𠀀', '甲', '乙', '\0', '\0'])), (-7.125, Some(-2.25), Some(-1.75), Some(1.25)));
         assert!((mapped.pair_cohesion('丙', '己') - lm.pair_cohesion('丙', '己')).abs() < 1e-3);
-        assert!(!mapped.lookup_compound2(*b"aabb").is_empty());
-        assert_eq!(mapped.lookup_compound2(*b"aabb"), lm.lookup_compound2(*b"aabb"));
-        for field_is_owned in [mapped.char_meta.owned.get().is_some(), mapped.bigrams.owned.get().is_some(),
-            mapped.trigrams.owned.get().is_some(), mapped.words_short.owned.get().is_some(), mapped.pair_cohesion.owned.get().is_some()] {
-            assert!(!field_is_owned);
-        }
-        let reencoded = temp_path("mapped_reencoded");
-        write_compiled(&reencoded, &d, &lexicon, &mapped).unwrap();
-        let (_, _, again) = load_compiled_from_bytes(&fs::read(&reencoded).unwrap()).unwrap();
+        assert!(!mapped.lookup_compound2(*b"aabb").is_empty() && mapped.lookup_compound2(*b"aabb") == lm.lookup_compound2(*b"aabb"));
+        let (_, _, again) = roundtrip_bytes("mapped_reencoded", &d, &lex, &mapped);
         assert_eq!(again.lookup_compound2(*b"aabb"), lm.lookup_compound2(*b"aabb"));
         mapped.ingest_rime_phrase_dict("...\n甲丙\t1000\taaaa\n");
         mapped.build_compound2_index(&d);
-        assert!(mapped.words_short.lookup(&['甲', '丙', '\0', '\0', '\0']).is_some());
-        assert_eq!(mapped.bigrams.lookup(&('𠀀', '甲')), Some(-2.25));
-        fs::remove_file(path).unwrap(); fs::remove_file(reencoded).unwrap();
+        assert!(mapped.words_short.lookup(&['甲', '丙', '\0', '\0', '\0']).is_some() && mapped.bigrams.lookup(&('𠀀', '甲')) == Some(-2.25));
     }
 
     #[test]
     fn test_v4_quantization_precision_and_supplementary_plane_roundtrip() {
-        let dict = TigerDict::from_yaml(concat!(
-            "...\n",
-            "𠀀\t50000\taaaa\n",
-            "𠀁\t40000\tbbbb\n",
-            "甲\t30000\taa\n",
-            "乙\t20000\tbb\n",
-            "丙\t10000\tcc\n",
-            "丁\t9000\tdd\n",
-        )).unwrap();
-        let lexicon = EnglishLexicon::from_tsv(SAMPLE_EN_TSV);
-        let lm_tsv = concat!(
-            "U\t𠀀\t-18.42\t-14.25\t-5.11\t-17.88\t-11.33\n",
-            "U\t𠀁\t-9.15\t-8.44\t-1.82\t-10.22\t-4.77\n",
-            "U\t甲\t-3.12\t-3.95\t-0.45\t-4.10\t-1.25\n",
-            "U\t乙\t-6.78\t-7.12\t-2.34\t-8.90\t-6.11\n",
-            "B\t𠀀𠀁\t-15.75\nB\t𠀀甲\t-4.123\nB\t甲乙\t-0.812\n",
-            "T\t𠀀𠀁甲\t-12.345\nT\t𠀀甲乙\t-3.456\nT\t甲乙丙\t-0.987\n",
-            "W\t𠀀𠀁\t0.65\nW\t𠀀甲\t1.42\nW\t甲乙\t2.35\n",
-            "W\t𠀀𠀁甲\t0.95\nW\t𠀀甲乙丙\t1.77\nW\t𠀀甲乙丙丁\t2.48\n",
-            "X\tL\t𠀀\t0.35\nX\tL\t甲\t1.45\n",
-            "X\tR\t𠀁\t0.25\nX\tR\t乙\t1.65\n",
-        );
-        let lm = ZhLm::from_tsv(lm_tsv);
-        let path = temp_path("v4_quant_supp");
-        write_compiled(&path, &dict, &lexicon, &lm).unwrap();
-        let raw = fs::read(&path).unwrap();
-        let (d2, _, mut lm2) = load_compiled_from_bytes(&raw).unwrap();
-        let _ = fs::remove_file(&path);
+        let dict = TigerDict::from_yaml("...\n𠀀\t50000\taaaa\n𠀁\t40000\tbbbb\n甲\t30000\taa\n乙\t20000\tbb\n丙\t10000\tcc\n丁\t9000\tdd\n").unwrap();
+        let lex = EnglishLexicon::from_tsv(SAMPLE_EN_TSV);
+        let lm = ZhLm::from_tsv(concat!(
+            "U\t𠀀\t-18.42\t-14.25\t-5.11\t-17.88\t-11.33\nU\t𠀁\t-9.15\t-8.44\t-1.82\t-10.22\t-4.77\n",
+            "U\t甲\t-3.12\t-3.95\t-0.45\t-4.10\t-1.25\nU\t乙\t-6.78\t-7.12\t-2.34\t-8.90\t-6.11\n",
+            "B\t𠀀𠀁\t-15.75\nB\t𠀀甲\t-4.123\nB\t甲乙\t-0.812\nT\t𠀀𠀁甲\t-12.345\nT\t𠀀甲乙\t-3.456\nT\t甲乙丙\t-0.987\n",
+            "W\t𠀀𠀁\t0.65\nW\t𠀀甲\t1.42\nW\t甲乙\t2.35\nW\t𠀀𠀁甲\t0.95\nW\t𠀀甲乙丙\t1.77\nW\t𠀀甲乙丙丁\t2.48\n",
+            "X\tL\t𠀀\t0.35\nX\tL\t甲\t1.45\nX\tR\t𠀁\t0.25\nX\tR\t乙\t1.65\n",
+        ));
+        let (d2, _, mut lm2) = roundtrip_bytes("v4_quant_supp", &dict, &lex, &lm);
+        assert!(d2.contains_char('𠀀') && d2.contains_char('𠀁') && d2.char_meta('𠀀').map(|m| m.max_weight) == Some(50000));
+        assert!(d2.lookup_char_info('𠀀', false).unwrap().codes[0].code == "aaaa" && d2.lookup_char_info('𠀀', true).unwrap().codes.iter().any(|c| c.code == "aa"));
 
-        // Dict supplementary-plane roundtrip
-        assert!(d2.contains_char('𠀀') && d2.contains_char('𠀁'));
-        assert_eq!(d2.char_meta('𠀀').map(|m| m.max_weight), Some(50000));
-        assert_eq!(d2.lookup_char_info('𠀀', false).unwrap().codes[0].code, "aaaa");
-        assert!(d2.lookup_char_info('𠀀', true).unwrap().codes.iter().any(|c| c.code == "aa"));
-
-        // Multi-row quantization accuracy < 5e-4 across all LM tables
         for ch in ['𠀀', '𠀁', '甲', '乙'] {
             let (m1, m2) = (lm.char_lm_meta(ch, &dict), lm2.char_lm_meta(ch, &d2));
-            for (a, b) in [
-                (m1.ln_true_u, m2.ln_true_u), (m1.ln_kn_u, m2.ln_kn_u), (m1.ln_bow1, m2.ln_bow1),
-                (m1.ln_bos_bi, m2.ln_bos_bi), (m1.ln_eos, m2.ln_eos),
-            ] {
-                assert!((a - b).abs() < 5e-4, "char_meta diff for {ch}: {a} vs {b}");
+            for (a, b) in [(m1.ln_true_u, m2.ln_true_u), (m1.ln_kn_u, m2.ln_kn_u), (m1.ln_bow1, m2.ln_bow1), (m1.ln_bos_bi, m2.ln_bos_bi), (m1.ln_eos, m2.ln_eos)] {
+                assert!((a - b).abs() < 5e-4);
             }
         }
-        // Character in LM vocab (from W/T) but absent from U must still fall back to dict meta!
         assert!(lm2.char_meta.lookup(&'丙').is_none());
+        for p in [('𠀀', '𠀁'), ('𠀀', '甲'), ('甲', '乙')] { assert!((lm.bigrams.lookup(&p).unwrap() - lm2.bigrams.lookup(&p).unwrap()).abs() < 5e-4); }
+        for t in [('𠀀', '𠀁', '甲'), ('𠀀', '甲', '乙'), ('甲', '乙', '丙')] { assert!((lm.trigrams.lookup(&t).unwrap() - lm2.trigrams.lookup(&t).unwrap()).abs() < 5e-4); }
+        for wk in [['𠀀', '𠀁', '\0', '\0', '\0'], ['𠀀', '甲', '\0', '\0', '\0'], ['甲', '乙', '\0', '\0', '\0'], ['𠀀', '𠀁', '甲', '\0', '\0'], ['𠀀', '甲', '乙', '丙', '\0'], ['𠀀', '甲', '乙', '丙', '丁']] {
+            assert!((lm.words_short.lookup(&wk).unwrap() - lm2.words_short.lookup(&wk).unwrap()).abs() < 5e-4);
+        }
+        for c in ['𠀀', '甲'] { assert!((lm.x_left.lookup(&c).unwrap() - lm2.x_left.lookup(&c).unwrap()).abs() < 5e-4); }
+        for c in ['𠀁', '乙'] { assert!((lm.x_right.lookup(&c).unwrap() - lm2.x_right.lookup(&c).unwrap()).abs() < 5e-4); }
+        assert!((lm.pair_cohesion('𠀀', '甲') - lm2.pair_cohesion('𠀀', '甲')).abs() < 5e-4 && (lm.max_pair_cohesion('𠀀') - lm2.max_pair_cohesion('𠀀')).abs() < 5e-4);
+        assert_all_lm_tables_mapped(&lm2);
 
-        for pair in [('𠀀', '𠀁'), ('𠀀', '甲'), ('甲', '乙')] {
-            let (a, b) = (lm.bigrams.lookup(&pair).unwrap(), lm2.bigrams.lookup(&pair).unwrap());
-            assert!((a - b).abs() < 5e-4, "bigram diff for {pair:?}: {a} vs {b}");
-        }
-        for tri in [('𠀀', '𠀁', '甲'), ('𠀀', '甲', '乙'), ('甲', '乙', '丙')] {
-            let (a, b) = (lm.trigrams.lookup(&tri).unwrap(), lm2.trigrams.lookup(&tri).unwrap());
-            assert!((a - b).abs() < 5e-4, "trigram diff for {tri:?}: {a} vs {b}");
-        }
-        for wkey in [
-            ['𠀀', '𠀁', '\0', '\0', '\0'],
-            ['𠀀', '甲', '\0', '\0', '\0'],
-            ['甲', '乙', '\0', '\0', '\0'],
-            ['𠀀', '𠀁', '甲', '\0', '\0'],
-            ['𠀀', '甲', '乙', '丙', '\0'],
-            ['𠀀', '甲', '乙', '丙', '丁'],
-        ] {
-            let (a, b) = (lm.words_short.lookup(&wkey).unwrap(), lm2.words_short.lookup(&wkey).unwrap());
-            assert!((a - b).abs() < 5e-4, "words_short diff for {wkey:?}: {a} vs {b}");
-        }
-        for c in ['𠀀', '甲'] {
-            let (a, b) = (lm.x_left.lookup(&c).unwrap(), lm2.x_left.lookup(&c).unwrap());
-            assert!((a - b).abs() < 5e-4);
-        }
-        for c in ['𠀁', '乙'] {
-            let (a, b) = (lm.x_right.lookup(&c).unwrap(), lm2.x_right.lookup(&c).unwrap());
-            assert!((a - b).abs() < 5e-4);
-        }
-        assert!((lm.pair_cohesion('𠀀', '甲') - lm2.pair_cohesion('𠀀', '甲')).abs() < 5e-4);
-        assert!((lm.max_pair_cohesion('𠀀') - lm2.max_pair_cohesion('𠀀')).abs() < 5e-4);
-
-        // Zero HashMap materialization before mutation
-        assert!(lm2.char_meta.owned.get().is_none());
-        assert!(lm2.bigrams.owned.get().is_none());
-        assert!(lm2.trigrams.owned.get().is_none());
+        let (_, _, lm3) = roundtrip_bytes("v4_quant_supp_re", &d2, &lex, &lm2);
         assert!(lm2.words_short.owned.get().is_none());
-        assert!(lm2.pair_cohesion.owned.get().is_none());
-
-        // Re-compile directly from mapped ZhLm (still zero materialization) and verify
-        let re_path = temp_path("v4_quant_supp_re");
-        write_compiled(&re_path, &d2, &lexicon, &lm2).unwrap();
-        assert!(lm2.words_short.owned.get().is_none());
-        let (_, _, lm3) = load_compiled_from_bytes(&fs::read(&re_path).unwrap()).unwrap();
-        let _ = fs::remove_file(&re_path);
-        assert!((lm3.words_short.lookup(&['𠀀', '甲', '乙', '丙', '丁']).unwrap() - 2.48).abs() < 5e-4);
-        assert!((lm3.words_short.lookup(&['𠀀', '𠀁', '\0', '\0', '\0']).unwrap() - 0.65).abs() < 5e-4);
-
-        // Ingest Rime phrase dict with supplementary-plane word, then re-compile
+        assert!((lm3.words_short.lookup(&['𠀀', '甲', '乙', '丙', '丁']).unwrap() - 2.48).abs() < 5e-4 && (lm3.words_short.lookup(&['𠀀', '𠀁', '\0', '\0', '\0']).unwrap() - 0.65).abs() < 5e-4);
         lm2.ingest_rime_phrase_dict("...\n𠀁丙丁\t50000\taaaa\n");
-        assert!(lm2.words_short.lookup(&['𠀁', '丙', '丁', '\0', '\0']).is_some());
-        let re2_path = temp_path("v4_quant_supp_re2");
-        write_compiled(&re2_path, &d2, &lexicon, &lm2).unwrap();
-        let (_, _, lm4) = load_compiled_from_bytes(&fs::read(&re2_path).unwrap()).unwrap();
-        let _ = fs::remove_file(&re2_path);
-        assert!(lm4.words_short.lookup(&['𠀁', '丙', '丁', '\0', '\0']).is_some());
-        assert!((lm4.trigrams.lookup(&('𠀀', '𠀁', '甲')).unwrap() - (-12.345)).abs() < 5e-4);
+        let (_, _, lm4) = roundtrip_bytes("v4_quant_supp_re2", &d2, &lex, &lm2);
+        assert!(lm4.words_short.lookup(&['𠀁', '丙', '丁', '\0', '\0']).is_some() && (lm4.trigrams.lookup(&('𠀀', '𠀁', '甲')).unwrap() + 12.345).abs() < 5e-4);
     }
 
     #[test]
     fn test_real_data_v5_compiled_size_and_zero_copy() {
         let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        if !data_dir.join("tigress.dict.yaml").is_file() {
-            return;
-        }
+        if !data_dir.join("tigress.dict.yaml").is_file() { return; }
         let dict = TigerDict::from_yaml(&fs::read_to_string(data_dir.join("tigress.dict.yaml")).unwrap()).unwrap();
-        let lexicon = EnglishLexicon::from_tsv(&fs::read_to_string(data_dir.join("en_lexicon.tsv")).unwrap());
+        let lex = EnglishLexicon::from_tsv(&fs::read_to_string(data_dir.join("en_lexicon.tsv")).unwrap());
         let mut lm = ZhLm::from_tsv(&fs::read_to_string(data_dir.join("zh_lm.tsv")).unwrap());
-        if let Ok(ci) = fs::read_to_string(data_dir.join("tigress_ci.dict.yaml")) {
-            lm.ingest_rime_phrase_dict(&ci);
-        }
+        if let Ok(ci) = fs::read_to_string(data_dir.join("tigress_ci.dict.yaml")) { lm.ingest_rime_phrase_dict(&ci); }
         lm.build_compound2_index(&dict);
 
         let path = temp_path("real_data_v5_size");
-        let stats = write_compiled_for_dir(&path, &dict, &lexicon, &lm, &data_dir).unwrap();
-        // v5 embeds roots + pinyin_lookup + quick_symbols (7.13 MB raw TSVs) AND compacts TigerDict,
-        // keeping the entire all-in-one core.tigerdict under 10,500,000 bytes (down from 16.76 MB v4 + TSVs).
-        assert!(
-            stats.file_bytes <= 10_500_000,
-            "v5 core.tigerdict exceeded 10,500,000 bytes: {} bytes",
-            stats.file_bytes
-        );
-
+        let stats = write_compiled_for_dir(&path, &dict, &lex, &lm, &data_dir).unwrap();
+        assert!(stats.file_bytes <= 10_500_000, "v5 core.tigerdict exceeded 10,500,000 bytes: {}", stats.file_bytes);
         let (d2, l2, lm2, comp) = load_compiled_with_companion(&path).unwrap();
         let _ = fs::remove_file(&path);
-        // Probe lookups across all mapped tables and ensure zero HashMap materialization
         let (sample_tri_k, sample_tri_v) = lm.trigrams.items().into_iter().next().unwrap();
-        assert!(d2.contains_char('的'));
-        assert!(l2.exact("github").is_some());
-        assert!(lm2.bigrams.lookup(&('中', '国')).is_some());
+        assert!(d2.contains_char('的') && l2.exact("github").is_some() && lm2.bigrams.lookup(&('中', '国')).is_some());
         assert!((lm2.trigrams.lookup(&sample_tri_k).unwrap() - sample_tri_v).abs() < 5e-4);
-        assert!(lm2.words_short.lookup(&['代', '码', '\0', '\0', '\0']).is_some());
-        assert!(lm2.words_short.lookup(&['输', '入', '法', '\0', '\0']).is_some());
-        assert!(lm2.char_meta.owned.get().is_none());
-        assert!(lm2.bigrams.owned.get().is_none());
-        assert!(lm2.trigrams.owned.get().is_none());
-        assert!(lm2.words_short.owned.get().is_none());
-        assert!(lm2.pair_cohesion.owned.get().is_none());
-        assert!(lm2.max_pair_cohesion_first.owned.get().is_none());
-        assert!(lm2.x_left.owned.get().is_none());
-        assert!(lm2.x_right.owned.get().is_none());
+        assert!(lm2.words_short.lookup(&['代', '码', '\0', '\0', '\0']).is_some() && lm2.words_short.lookup(&['输', '入', '法', '\0', '\0']).is_some());
+        assert_all_lm_tables_mapped(&lm2);
 
-        // Verify embedded zero-copy companion tables
         let comp = comp.expect("expected embedded v5 companion tables");
-        assert!(comp.pinyin_entry_count() > 90_000);
-        assert!(comp.quick_symbol_count() >= 700);
+        assert!(comp.pinyin_entry_count() > 90_000 && comp.quick_symbol_count() >= 700);
         assert_eq!(comp.format_tiger_annotation("我"), "wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]");
-        assert!(!comp.lookup_pinyin_all_exact("nihao", 8).is_empty());
-        assert!(!comp.lookup_symbols(";a", &[], 4).is_empty());
+        assert!(!comp.lookup_pinyin_all_exact("nihao", 8).is_empty() && !comp.lookup_symbols(";a", &[], 4).is_empty());
     }
 
     #[test]
     fn test_compiled_validation_errors() {
-        let dict = TigerDict::from_yaml(SAMPLE_DICT_YAML).unwrap();
-        let (lexicon, lm) = (EnglishLexicon::from_tsv(SAMPLE_EN_TSV), ZhLm::from_tsv(SAMPLE_LM_TSV));
         let path = temp_path("validate");
-        write_compiled(&path, &dict, &lexicon, &lm).unwrap();
+        write_compiled(&path, &TigerDict::from_yaml(SAMPLE_DICT_YAML).unwrap(), &EnglishLexicon::from_tsv(SAMPLE_EN_TSV), &ZhLm::from_tsv(SAMPLE_LM_TSV)).unwrap();
         let valid = fs::read(&path).unwrap();
         let _ = fs::remove_file(&path);
-
-        let mut bad_magic = valid.clone();
-        bad_magic[0] = b'X';
-        assert!(load_compiled_from_bytes(&bad_magic).err().unwrap().contains("magic"));
-
-        let mut bad_ver = valid.clone();
-        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
-        assert!(load_compiled_from_bytes(&bad_ver).err().unwrap().contains("version"));
-
         assert!(load_compiled_from_bytes(&valid[..valid.len() - 1]).err().unwrap().contains("length mismatch"));
-
-        let mut bad_crc = valid.clone();
-        *bad_crc.last_mut().unwrap() ^= 0xff;
-        assert!(load_compiled_from_bytes(&bad_crc).err().unwrap().contains("checksum mismatch"));
-
-        // Table bounds are checked even for trusted local disk caches.
-        let mut bad_count = valid.clone();
-        bad_count[136..140].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(load_compiled_from_bytes(&bad_count).err().unwrap().contains("exceeds remaining payload"));
+        for (off, patch, needle) in [
+            (0usize, &b"X"[..], "magic"), (8, &99u32.to_le_bytes()[..], "version"),
+            (valid.len() - 1, &[valid[valid.len() - 1] ^ 0xff][..], "checksum mismatch"),
+            (136, &u32::MAX.to_le_bytes()[..], "exceeds remaining payload"),
+        ] {
+            let mut bad = valid.clone();
+            bad[off..off + patch.len()].copy_from_slice(patch);
+            assert!(load_compiled_from_bytes(&bad).err().unwrap().contains(needle));
+        }
     }
 
     #[test]
     fn test_coarse_prefix_indexes_and_sharded_mapped_lookups() {
-        // Build >= 1,400 chars/codes (exceeding the 1,024-row CoarseIndex threshold),
-        // > 140 compound2 buckets (spanning >= 3 64-bucket blocks), and diverse EN words.
-        let mut yaml = String::from("...\n");
-        let mut lm_tsv = String::new();
-        let mut en_tsv = String::new();
-
-        // 1-letter codes at 'a', 'm', 'z' to test 1-letter O(1) lookup boundaries.
-        yaml.push_str("一\t900000\ta\n中\t850000\tm\n在\t800000\tz\n");
-        let mut cp = 0x4E00u32;
-        let mut code2_chars: Vec<(String, char)> = Vec::new();
+        let (mut yaml, mut lm_tsv, mut en_tsv) = (String::from("...\n一\t900000\ta\n中\t850000\tm\n在\t800000\tz\n"), String::new(), String::new());
+        let (mut cp, mut code2_chars) = (0x4E00u32, Vec::new());
         for b0 in b'a'..=b'z' {
             for b1 in b'a'..=b'z' {
                 if !(b0 - b'a').is_multiple_of(2) && (b1 - b'a') > 15 { continue; }
@@ -2159,79 +2019,45 @@ mod tests {
                     yaml.push_str(&format!("{ch}\t{}\t{c2}\n", 500_000 - (cp as usize - 0x4E00) * 10 - r as usize));
                     if r == 0 {
                         let c3 = format!("{c2}{}", (b'a' + (cp % 26) as u8) as char);
-                        let c4 = format!("{c3}{}", (b'a' + ((cp + 7) % 26) as u8) as char);
-                        yaml.push_str(&format!("{ch}\t256\t{c3}\n{ch}\t256\t{c4}\n"));
+                        yaml.push_str(&format!("{ch}\t256\t{c3}\n{ch}\t256\t{c3}{}\n", (b'a' + ((cp + 7) % 26) as u8) as char));
                     }
                     lm_tsv.push_str(&format!("U\t{ch}\t-6.5\n"));
                     rank_chars.push(ch);
                 }
-                // rank 3 char (index 2) is eligible for compound2 bridges.
                 code2_chars.push((c2, rank_chars[2]));
             }
         }
-        // Add > 140 compound2 entries across multiple 64-bucket blocks.
-        for (i, (c2_a, ch_a)) in code2_chars.iter().take(150).enumerate() {
-            let (c2_b, ch_b) = &code2_chars[(i * 3 + 1) % code2_chars.len()];
-            let _ = (c2_a, c2_b);
-            lm_tsv.push_str(&format!("W\t{ch_a}{ch_b}\t2.10\n"));
+        for (i, (_, ch_a)) in code2_chars.iter().take(150).enumerate() {
+            lm_tsv.push_str(&format!("W\t{ch_a}{}\t2.10\n", code2_chars[(i * 3 + 1) % code2_chars.len()].1));
         }
-        for w in [
-            "a", "aa", "abacus", "az", "az-test", "azure", "b", "beta", "github", "rust", "z", "zz", "zztop",
-        ] {
+        for w in ["a", "aa", "abacus", "az", "az-test", "azure", "b", "beta", "github", "rust", "z", "zz", "zztop"] {
             en_tsv.push_str(&format!("{w}\t{w}\t-7.0\t1\n"));
         }
-
-        let dict = TigerDict::from_yaml(&yaml).unwrap();
-        let lexicon = EnglishLexicon::from_tsv(&en_tsv);
-        let mut lm = ZhLm::from_tsv(&lm_tsv);
+        let (dict, lex, mut lm) = (TigerDict::from_yaml(&yaml).unwrap(), EnglishLexicon::from_tsv(&en_tsv), ZhLm::from_tsv(&lm_tsv));
         lm.build_compound2_index(&dict);
+        let (_, d2, l2, lm2) = roundtrip("coarse_and_sharded", &dict, &lex, &lm);
 
-        let path = temp_path("coarse_and_sharded");
-        write_compiled(&path, &dict, &lexicon, &lm).unwrap();
-        let (d2, l2, lm2) = load_compiled(&path).unwrap();
-        let _ = fs::remove_file(&path);
-
-        // Verify 1/2/3/4-letter active_entries parity & zero-copy DictEntryRef.
         for code in ["a", "m", "z", "aa", "ab", "az", "zz", "nonexistent", "qx", "a1", ""] {
-            let exp: Vec<_> = dict.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.is_explicit_short, e.cruise_only_prefix)).collect();
-            let got: Vec<_> = d2.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.is_explicit_short, e.cruise_only_prefix)).collect();
-            assert_eq!(got, exp, "active_entries mismatch for {code:?}");
-            let exp_p = dict.best_prefix_completion(code).map(|p| (p.ch, p.weight));
-            let got_p = d2.best_prefix_completion(code).map(|p| (p.ch, p.weight));
-            assert_eq!(got_p, exp_p, "best_prefix_completion mismatch for {code:?}");
+            let act = |d: &TigerDict| d.active_entries(code, true).map(|(r, e)| (r, e.ch, e.kind, e.is_explicit_short, e.cruise_only_prefix)).collect::<Vec<_>>();
+            assert_eq!(act(&d2), act(&dict));
+            assert_eq!(d2.best_prefix_completion(code).map(|p| (p.ch, p.weight)), dict.best_prefix_completion(code).map(|p| (p.ch, p.weight)));
         }
-        // Verify CoarseIndex Table::find and Table::range on dict.meta & dict.chars (> 1,024 rows).
-        for &(ref c2, ch) in code2_chars.iter().step_by(17) {
-            assert_eq!(d2.contains_char(ch), dict.contains_char(ch));
+        for &(_, ch) in code2_chars.iter().step_by(17) {
+            assert_eq!((d2.contains_char(ch), d2.char_meta(ch).map(|m| m.max_weight), d2.lookup_char_info(ch, true).map(|i| i.codes.len())), (dict.contains_char(ch), dict.char_meta(ch).map(|m| m.max_weight), dict.lookup_char_info(ch, true).map(|i| i.codes.len())));
             assert!((d2.fallback_unigram_ln_prob(ch) - dict.fallback_unigram_ln_prob(ch)).abs() < 1e-12);
-            assert_eq!(d2.char_meta(ch).map(|m| m.max_weight), dict.char_meta(ch).map(|m| m.max_weight));
-            assert_eq!(
-                d2.lookup_char_info(ch, true).map(|i| i.codes.len()),
-                dict.lookup_char_info(ch, true).map(|i| i.codes.len()),
-                "char_items mismatch for {ch} ({c2})"
-            );
         }
-        assert!(!d2.contains_char('\u{0001}'));
-        assert!(!d2.contains_char('\u{9FFF}'));
-        assert!(d2.lookup_char_info('\u{9FFF}', true).is_none());
-
-        // Verify Lexicon prefix2 + 8-entry block sharding.
+        assert!(!d2.contains_char('\u{0001}') && !d2.contains_char('\u{9FFF}') && d2.lookup_char_info('\u{9FFF}', true).is_none());
         for q in ["a", "aa", "abacus", "ab", "az", "az-test", "azure", "b", "beta", "wf", "zz", "zztop", "zzz", ""] {
-            assert_eq!(l2.exact(q).map(|e| e.surface.as_str()), lexicon.exact(q).map(|e| e.surface.as_str()), "exact {q:?}");
-            assert_eq!(l2.has_prefix(q), lexicon.has_prefix(q), "has_prefix {q:?}");
+            assert_eq!((l2.exact(q).map(|e| e.surface.as_str()), l2.has_prefix(q)), (lex.exact(q).map(|e| e.surface.as_str()), lex.has_prefix(q)));
         }
-
-        // Verify sharded compound2 blocks (> 140 buckets across multiple 64-bucket blocks).
-        let mut checked_non_empty = 0usize;
+        let mut non_empty = 0usize;
         for (i, (c2_a, _)) in code2_chars.iter().take(150).enumerate() {
             let (c2_b, _) = &code2_chars[(i * 3 + 1) % code2_chars.len()];
             let key4 = [c2_a.as_bytes()[0], c2_a.as_bytes()[1], c2_b.as_bytes()[0], c2_b.as_bytes()[1]];
-            let exp = lm.lookup_compound2(key4);
             let got = lm2.lookup_compound2(key4);
-            assert_eq!(got, exp, "compound2 mismatch at {i}");
-            if !got.is_empty() { checked_non_empty += 1; }
+            assert_eq!(got, lm.lookup_compound2(key4));
+            non_empty += usize::from(!got.is_empty());
         }
-        assert!(checked_non_empty >= 140);
-        assert!(lm2.lookup_compound2(*b"zzzz").is_empty());
+        assert!(non_empty >= 140 && lm2.lookup_compound2(*b"zzzz").is_empty());
     }
 }

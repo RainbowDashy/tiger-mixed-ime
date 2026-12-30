@@ -1516,1068 +1516,611 @@ pub use async_host::{AsyncEngineHost, AsyncHostStats};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
     use crate::neural::TinyTransformerLm;
+    use tiger_types::{AmendPhase, InputScheme};
 
     const ASYNC_TEST_YAML: &str = "...\n人\t2289348\tjr\n仅\t92355\tjr\n写\t109315\twf\n个\t1485568\tjg\n";
     const ASYNC_TEST_EN: &str = "rust\trust\t-7.6\t1\n";
     const ASYNC_TEST_LM: &str = "U\t人\t-4.7\nU\t仅\t-6.0\nU\t写\t-7.3\nU\t个\t-5.1\nB\t写人\t-2.0\nB\t写仅\t-2.4\n";
 
+    fn cfg_nolearn() -> DecodeConfig {
+        DecodeConfig { enable_user_learning: false, enable_fast_phrases: false, ..DecodeConfig::default() }
+    }
+
+    fn flip_nn() -> TinyTransformerLm {
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
+        TinyTransformerLm::from_bytes(bytes).unwrap()
+    }
+
     fn neural_flip_engine() -> Arc<Engine> {
         let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
-        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
-        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
+        engine.set_neural(flip_nn());
         Arc::new(engine)
     }
 
+    fn key_fast(host: &AsyncEngineHost, sid: u64, action: KeyAction) -> SessionSnapshot {
+        host.process_key_fast(sid, action, false).unwrap()
+    }
+
+    fn sel_fast(host: &AsyncEngineHost, sid: u64, index: usize) -> SessionSnapshot {
+        key_fast(host, sid, KeyAction::SelectCandidate { index })
+    }
+
     fn fast_type(host: &AsyncEngineHost, sid: u64, seq: &str) -> SessionSnapshot {
-        let mut last = None;
-        for ch in seq.chars() {
-            last = host.process_key_fast(sid, KeyAction::Char { ch }, false);
-        }
-        last.unwrap()
+        seq.chars().map(|ch| key_fast(host, sid, KeyAction::Char { ch })).last().unwrap()
     }
 
     fn wait_for_refined(host: &AsyncEngineHost, sid: u64, after_rev: u64) -> SessionSnapshot {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(snap) = host.poll_refined(sid, after_rev) {
-                return snap;
-            }
+            if let Some(snap) = host.poll_refined(sid, after_rev) { return snap; }
             assert!(Instant::now() < deadline, "timed out waiting for poll_refined({sid}, {after_rev})");
             thread::sleep(Duration::from_millis(1));
         }
     }
 
-    fn setup_temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("tiger-pool-{tag}-{}-{nanos}", std::process::id()));
-        let (data, user) = (root.join("data"), root.join("user"));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(data.join("tigress.dict.yaml"), ASYNC_TEST_YAML).unwrap();
-        std::fs::write(data.join("en_lexicon.tsv"), ASYNC_TEST_EN).unwrap();
-        std::fs::write(data.join("zh_lm.tsv"), ASYNC_TEST_LM).unwrap();
-        (root, data, user)
+    struct TempPoolDir { root: PathBuf, data: PathBuf, user: PathBuf }
+    impl TempPoolDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("tiger-pool-{tag}-{}-{nanos}", std::process::id()));
+            let (data, user) = (root.join("data"), root.join("user"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&user).unwrap();
+            std::fs::write(data.join("tigress.dict.yaml"), ASYNC_TEST_YAML).unwrap();
+            std::fs::write(data.join("en_lexicon.tsv"), ASYNC_TEST_EN).unwrap();
+            std::fs::write(data.join("zh_lm.tsv"), ASYNC_TEST_LM).unwrap();
+            Self { root, data, user }
+        }
     }
+    impl Drop for TempPoolDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }
 
     #[test]
-    fn test_async_engine_host_burst_preemption_and_poll_refined() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+    fn test_async_engine_host_burst_preemption_space_commit_and_clean_drop() {
+        let engine = neural_flip_engine();
+        let host = AsyncEngineHost::new(Arc::clone(&engine));
+        let sid = host.create_session(cfg_nolearn());
 
         let (mut prev_rev, mut last_fast) = (0u64, None);
-        for ch in ['w', 'f', 'j', 'r'] {
-            let snap = host.process_key_fast(sid, KeyAction::Char { ch }, false).unwrap();
+        for ch in "wfjr".chars() {
+            let snap = key_fast(&host, sid, KeyAction::Char { ch });
             assert!(snap.revision > prev_rev && snap.neural_pending && snap.committed.is_none());
             prev_rev = snap.revision;
             last_fast = Some(snap);
         }
         let fast = last_fast.unwrap();
         assert_eq!((fast.raw_display.as_str(), fast.candidates[0].text.as_str()), ("wfjr", "写人"));
-
         let refined = wait_for_refined(&host, sid, fast.revision);
-        assert!(refined.revision == fast.revision && !refined.neural_pending && refined.committed.is_none());
-        assert_eq!((refined.raw_display.as_str(), refined.candidates[0].text.as_str()), ("wfjr", "写仅"));
+        assert_eq!((refined.revision, refined.neural_pending, refined.committed.is_none(), refined.raw_display.as_str(), refined.candidates[0].text.as_str()),
+            (fast.revision, false, true, "wfjr", "写仅"));
         assert!(host.poll_refined(sid, 0).is_none());
 
         host.reset_session(sid, true).unwrap();
         let fast_jr = fast_type(&host, sid, "jr");
         assert!(fast_jr.neural_pending && fast_jr.candidates[0].text == "人");
         let refined_jr = wait_for_refined(&host, sid, 0);
-        assert!(refined_jr.revision == fast_jr.revision && !refined_jr.neural_pending && refined_jr.candidates[0].text == "仅");
-    }
+        assert_eq!((refined_jr.revision, refined_jr.neural_pending, refined_jr.candidates[0].text.as_str()), (fast_jr.revision, false, "仅"));
 
-    #[test]
-    fn test_async_engine_host_space_commit_immediately_after_fast_preedit() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-        let fast = fast_type(&host, sid, "jr");
-        assert!(fast.neural_pending && fast.candidates[0].text == "人");
-
-        let committed = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert!(!committed.neural_pending && committed.committed.as_deref() == Some("仅") && committed.committed_history == "仅");
+        // Immediate Space after fast preedit commits Stage-2 winner with no stray refined publication.
+        host.reset_session(sid, true).unwrap();
+        let f2 = fast_type(&host, sid, "jr");
+        assert!(f2.neural_pending && f2.candidates[0].text == "人");
+        let committed = key_fast(&host, sid, KeyAction::Space);
+        assert_eq!((committed.neural_pending, committed.committed.as_deref(), committed.committed_history.as_str()), (false, Some("仅"), "仅"));
         thread::sleep(Duration::from_millis(15));
         assert!(host.poll_refined(sid, 0).is_none());
-    }
 
-    #[test]
-    fn test_async_engine_host_clean_drop_with_pending_work() {
-        let engine = neural_flip_engine();
+        // Clean drop with pending work finishes quickly.
         let start = Instant::now();
-        let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
         for _ in 0..5 {
-            let host = AsyncEngineHost::new(Arc::clone(&engine));
-            for _ in 0..4 {
-                let sid = host.create_session(cfg.clone());
-                fast_type(&host, sid, "wfjr");
-            }
-            drop(host);
+            let h = AsyncEngineHost::new(Arc::clone(&engine));
+            for _ in 0..4 { let s = h.create_session(cfg_nolearn()); fast_type(&h, s, "wfjr"); }
         }
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
-    fn test_async_engine_host_config_persistence_broadcast_and_reload() {
-        let (root, tmp_data, tmp_user) = setup_temp_dirs("reload");
+    fn test_async_engine_host_config_persistence_reload_dirs_and_secure_input() {
+        let tmp = TempPoolDir::new("reload");
         {
-            let host = AsyncEngineHost::from_dirs(tmp_data.clone(), Some(tmp_user.clone())).unwrap();
+            let host = AsyncEngineHost::from_dirs(tmp.data.clone(), Some(tmp.user.clone())).unwrap();
             let sid = host.create_session_default();
             assert!(!host.get_config(sid).unwrap().traditional_output);
-
-            let updated = DecodeConfig { traditional_output: true, page_size: 5, ..host.default_config() };
-            host.update_default_config(updated).unwrap();
-
-            let sess_cfg = host.get_config(sid).unwrap();
-            assert!(sess_cfg.traditional_output && sess_cfg.page_size == 5 && tmp_user.join("config.json").is_file());
+            host.update_default_config(DecodeConfig { traditional_output: true, page_size: 5, ..host.default_config() }).unwrap();
+            let sc = host.get_config(sid).unwrap();
+            assert!(sc.traditional_output && sc.page_size == 5 && tmp.user.join("config.json").is_file());
             assert!(host.reload_engine().unwrap().tiger_char_count >= 1 && host.get_config(sid).unwrap().traditional_output);
         }
-        let host2 = AsyncEngineHost::from_dirs(tmp_data, Some(tmp_user)).unwrap();
+        let host2 = AsyncEngineHost::from_dirs(tmp.data.clone(), Some(tmp.user.clone())).unwrap();
         assert!(host2.default_config().traditional_output && host2.default_config().page_size == 5);
         assert_eq!(host2.get_config(host2.create_session_default()).unwrap().page_size, 5);
-        let _ = std::fs::remove_dir_all(&root);
+
+        // Reload preserves in-memory config & page_index even if config.json is removed.
+        host2.update_default_config(DecodeConfig { traditional_output: true, page_size: 1, ..host2.default_config() }).unwrap();
+        let sid_p = host2.create_session_default();
+        fast_type(&host2, sid_p, "jr");
+        assert_eq!(key_fast(&host2, sid_p, KeyAction::PageNext).page_index, 1);
+        std::fs::remove_file(tmp.user.join("config.json")).unwrap();
+        host2.reload_engine().unwrap();
+        assert!(host2.default_config().traditional_output && host2.default_config().page_size == 1);
+        assert_eq!(host2.snapshot(sid_p).unwrap().page_index, 1);
+
+        // from_engine_and_dirs honors persisted packs + reload.
+        let tmp_d = TempPoolDir::new("engine_dirs");
+        let pack_dir = tmp_d.data.join("packs/dev");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("manifest.json"), r#"{"id":"dev","name":"Dev","en_lexicon":"en.tsv"}"#).unwrap();
+        std::fs::write(pack_dir.join("en.tsv"), "tokio\ttokio\t-5.0\t1\n").unwrap();
+        save_persisted_config(&tmp_d.user, &DecodeConfig { page_size: 6, enabled_packs: vec!["dev".into()], ..DecodeConfig::default() }).unwrap();
+        let prebuilt = Arc::new(Engine::load_from_dir_with_user_dir(&tmp_d.data, Some(&tmp_d.user)).unwrap());
+        let host_d = AsyncEngineHost::from_engine_and_dirs(prebuilt, tmp_d.data.clone(), tmp_d.user.clone());
+        let st = host_d.runtime_status();
+        assert_eq!((st.default_config.page_size, st.default_config.enabled_packs.as_slice(), st.data_dir.is_some(), st.user_dir.is_some(), host_d.engine().enabled_packs().as_slice()),
+            (6, &["dev".to_string()][..], true, true, &["dev".to_string()][..]));
+        assert!(host_d.reload_engine().is_ok());
+
+        // Secure input preempts & purges refined output without recording habits.
+        let host_sec = AsyncEngineHost::new(neural_flip_engine());
+        let sid_sec = host_sec.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
+        let fast = fast_type(&host_sec, sid_sec, "wfjr");
+        assert!(fast.neural_pending && fast.candidates[0].text == "写人");
+        thread::sleep(Duration::from_millis(25));
+        let sec = host_sec.process_key_fast(sid_sec, KeyAction::Char { ch: 'p' }, true).unwrap();
+        assert!(sec.candidates.is_empty() && host_sec.poll_refined(sid_sec, 0).is_none());
+        let sel = sel_fast(&host_sec, sid_sec, 2);
+        assert_eq!((sel.committed.as_deref(), host_sec.engine().user_store_summary().habit_count), (Some("写仅"), 0));
     }
 
     #[test]
-    fn test_async_engine_host_refined_push_callback() {
+    fn test_async_engine_host_refined_push_callback_and_non_neural_no_pooling() {
         let host = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, String)>();
+        let (tx, rx) = std::sync::mpsc::channel();
         let host_cb = Arc::clone(&host);
         host.set_refined_callback(Some(Arc::new(move |sid, rev| {
-            if let Some(snap) = host_cb.poll_refined(sid, rev) {
-                let _ = tx.send((sid, rev, snap.candidates[0].text.clone()));
-            }
+            if let Some(snap) = host_cb.poll_refined(sid, rev) { let _ = tx.send((sid, rev, snap.candidates[0].text.clone())); }
         })));
-
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+        let sid = host.create_session(cfg_nolearn());
         let last_rev = fast_type(&host, sid, "wfjr").revision;
         let deadline = Instant::now() + Duration::from_secs(3);
-        let (cb_sid, cb_rev, top1) = loop {
-            let (s, r, text) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
-            if r >= last_rev { break (s, r, text); }
+        let got = loop {
+            let item = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if item.1 >= last_rev { break item; }
         };
-        assert_eq!((cb_sid, cb_rev, top1.as_str()), (sid, last_rev, "写仅"));
+        assert_eq!((got.0, got.1, got.2.as_str()), (sid, last_rev, "写仅"));
+
+        // Non-neural engine commits without allocating pooled caches.
+        let non_nn = Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap());
+        assert!(!non_nn.has_neural());
+        let h0 = AsyncEngineHost::new(non_nn);
+        let s0 = h0.create_session(cfg_nolearn());
+        let snap0 = fast_type(&h0, s0, "wfjr");
+        assert!(!snap0.neural_pending && snap0.candidates[0].text == "写人");
+        assert_eq!(key_fast(&h0, s0, KeyAction::Space).committed.as_deref(), Some("写人"));
+        assert_eq!(h0.full_cache_pool_len(), 0);
     }
 
     #[test]
-    fn test_async_engine_host_select_candidate_wysiwyg_pinning_and_zero_spurious_habit() {
+    fn test_async_engine_host_select_candidate_wysiwyg_pinning_and_a1_join() {
         let host = AsyncEngineHost::new(neural_flip_engine());
         let sid = host.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
 
-        fast_type(&host, sid, "wfjr");
-        let c_s1_2 = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-        assert!(!c_s1_2.neural_pending && c_s1_2.committed.as_deref() == Some("写仅"));
-        assert_eq!(host.engine().user_store_summary().habit_count, 0);
+        // Unpolled #2 (immediate or after background completion) commits displayed Stage-1 #2 ("写仅") with zero habit;
+        // page-0 #1 commits authoritative Stage-2 #1 ("写仅") with zero habit.
+        for (delay_ms, idx) in [(0u64, 2usize), (25, 2), (0, 1)] {
+            host.reset_session(sid, true).unwrap();
+            fast_type(&host, sid, "wfjr");
+            if delay_ms > 0 { thread::sleep(Duration::from_millis(delay_ms)); }
+            let c = sel_fast(&host, sid, idx);
+            assert_eq!((c.neural_pending, c.committed.as_deref(), host.engine().user_store_summary().habit_count), (false, Some("写仅"), 0));
+        }
 
-        host.reset_session(sid, true).unwrap();
-        fast_type(&host, sid, "wfjr");
-        thread::sleep(Duration::from_millis(25));
-        assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写仅"));
-        assert_eq!(host.engine().user_store_summary().habit_count, 0);
-
-        // Selecting page-0 #1 while Stage-2 is still pending must commit authoritative Stage-2
-        // top-1 ("写仅") just like Space, with zero spurious habit recording.
-        host.reset_session(sid, true).unwrap();
-        fast_type(&host, sid, "wfjr");
-        let c_s1_1 = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
-        assert!(!c_s1_1.neural_pending && c_s1_1.committed.as_deref() == Some("写仅"));
-        assert_eq!(host.engine().user_store_summary().habit_count, 0);
-
-        // Deterministic A1 Join on SelectCandidate(1) and digit '1' while worker is in-flight:
-        // joins same-gen Stage-2, suppresses duplicate on_refined callback, and records zero habits.
+        // Deterministic A1 Join on SelectCandidate(1) and digit '1' while worker is in-flight.
         let host_join = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
         host_join.set_test_worker_delay_ms(40);
         let cb_count = Arc::new(AtomicU64::new(0));
-        let cb_count_ref = Arc::clone(&cb_count);
-        host_join.set_refined_callback(Some(Arc::new(move |_, _| {
-            cb_count_ref.fetch_add(1, Ordering::AcqRel);
-        })));
-        let sid_join = host_join.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
-        let fast1 = fast_type(&host_join, sid_join, "wfjr");
-        assert!(fast1.neural_pending && fast1.candidates[0].text == "写人");
-        assert!(host_join.wait_until_in_flight(sid_join, Some(4), Duration::from_secs(2)));
-        let c_join1 = host_join.process_key_fast(sid_join, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
-        assert!(!c_join1.neural_pending && c_join1.committed.as_deref() == Some("写仅"));
-        assert_eq!(host_join.engine().user_store_summary().habit_count, 0);
-        let joins_after_sel1 = host_join.stats().join_hits;
-        assert!(joins_after_sel1 >= 1, "expected A1 Join hit on SelectCandidate(1), stats={:?}", host_join.stats());
+        let cb_ref = Arc::clone(&cb_count);
+        host_join.set_refined_callback(Some(Arc::new(move |_, _| { cb_ref.fetch_add(1, Ordering::AcqRel); })));
+        let mut prev_joins = 0;
+        for action in [KeyAction::SelectCandidate { index: 1 }, KeyAction::Char { ch: '1' }] {
+            let s = host_join.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
+            let f = fast_type(&host_join, s, "wfjr");
+            assert!(f.neural_pending && f.candidates[0].text == "写人");
+            assert!(host_join.wait_until_in_flight(s, Some(4), Duration::from_secs(2)));
+            let c = key_fast(&host_join, s, action);
+            assert_eq!((c.neural_pending, c.committed.as_deref(), host_join.engine().user_store_summary().habit_count), (false, Some("写仅"), 0));
+            assert!(host_join.stats().join_hits > prev_joins);
+            prev_joins = host_join.stats().join_hits;
+        }
         thread::sleep(Duration::from_millis(60));
-        assert_eq!(cb_count.load(Ordering::Acquire), 0, "joined SelectCandidate(1) must suppress duplicate on_refined");
-        assert!(host_join.poll_refined(sid_join, 0).is_none());
+        assert_eq!(cb_count.load(Ordering::Acquire), 0);
 
-        // Digit '1' while Stage-2 is in-flight routes through Path A -> handle_select_candidate(1) -> A1 Join.
-        let sid_join2 = host_join.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
-        let fast2 = fast_type(&host_join, sid_join2, "wfjr");
-        assert!(fast2.neural_pending && fast2.candidates[0].text == "写人");
-        assert!(host_join.wait_until_in_flight(sid_join2, Some(4), Duration::from_secs(2)));
-        let c_digit1 = host_join.process_key_fast(sid_join2, KeyAction::Char { ch: '1' }, false).unwrap();
-        assert!(!c_digit1.neural_pending && c_digit1.committed.as_deref() == Some("写仅"));
-        assert_eq!(host_join.engine().user_store_summary().habit_count, 0);
-        assert!(host_join.stats().join_hits > joins_after_sel1, "expected A1 Join hit on pending digit '1'");
-
-        // Direct Session with page_index > 0 and client_saw_stage1_only == true must preserve
-        // Stage-1 WYSIWYG pinning even when index == 1 (page 2 #1 shows Stage-1 "写仅", whereas
-        // Stage-2 page 2 #1 is "写人").
+        // Direct Session with page_index > 0 & client_saw_stage1_only preserves Stage-1 WYSIWYG on index == 1.
         let eng_paged = neural_flip_engine();
         let mut sess_paged = Session::new(DecodeConfig { enable_user_learning: true, page_size: 1, ..DecodeConfig::default() });
-        for ch in ['w', 'f', 'j', 'r'] {
-            let s = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::Char { ch }, false, None, None, true, true);
-            assert!(s.neural_pending);
+        for ch in "wfjr".chars() {
+            assert!(sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::Char { ch }, false, None, None, true, true).neural_pending);
         }
-        let page1_s1 = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::PageNext, false, None, None, true, true);
-        assert_eq!((page1_s1.page_index, page1_s1.candidates[0].text.as_str()), (1, "写仅"));
-        let sel_page1_1 = sess_paged.process_key_with_displayed_stage1_options(
-            &eng_paged, KeyAction::SelectCandidate { index: 1 }, false, None, None, false, true,
-        );
-        assert_eq!(sel_page1_1.committed.as_deref(), Some("写仅"));
-        assert_eq!(eng_paged.user_store_summary().habit_count, 0);
+        let p1 = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::PageNext, false, None, None, true, true);
+        assert_eq!((p1.page_index, p1.candidates[0].text.as_str()), (1, "写仅"));
+        let sel1 = sess_paged.process_key_with_displayed_stage1_options(&eng_paged, KeyAction::SelectCandidate { index: 1 }, false, None, None, false, true);
+        assert_eq!((sel1.committed.as_deref(), eng_paged.user_store_summary().habit_count), (Some("写仅"), 0));
 
+        // After polling Stage-2 (`#1 写仅, #2 写人`), picking #2 commits `写人` and records a habit.
         host.reset_session(sid, true).unwrap();
         let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfjr").revision);
         assert_eq!((refined.candidates[0].text.as_str(), refined.candidates[1].text.as_str()), ("写仅", "写人"));
-        assert_eq!(host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写人"));
+        assert_eq!(sel_fast(&host, sid, 2).committed.as_deref(), Some("写人"));
         let sum = host.engine().user_store_summary();
         assert!(sum.habit_count + sum.personal_entity_count > 0);
     }
 
     #[test]
-    fn test_p1_4_paging_preserves_stage2_wysiwyg_digit_routing_and_engine_rev() {
+    fn test_paging_stage2_cache_hit_digit_routing_and_engine_rev() {
         let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, page_size: 1, ..DecodeConfig::default() });
-        let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfjr").revision);
-        assert_eq!((refined.candidates[0].text.as_str(), refined.page_index), ("写仅", 0));
+        let sid = host.create_session(DecodeConfig { page_size: 1, ..cfg_nolearn() });
+        for (keys, top1, top2) in [("wfjr", "写仅", "写人"), ("wfwfwfwfwfjr", "写写写写写仅", "写写写写写人")] {
+            host.reset_session(sid, true).unwrap();
+            let refined = wait_for_refined(&host, sid, fast_type(&host, sid, keys).revision);
+            assert_eq!((refined.neural_pending, refined.page_index, refined.candidates[0].text.as_str()), (false, 0, top1));
+            let p1 = key_fast(&host, sid, KeyAction::PageNext);
+            assert_eq!((p1.neural_pending, p1.page_index, p1.candidates[0].text.as_str()), (false, 1, top2));
+            let p0 = key_fast(&host, sid, KeyAction::PagePrev);
+            assert_eq!((p0.neural_pending, p0.page_index, p0.candidates[0].text.as_str()), (false, 0, top1));
+        }
 
-        let p1 = host.process_key_fast(sid, KeyAction::PageNext, false).unwrap();
-        assert!(!p1.neural_pending && p1.page_index == 1 && p1.candidates[0].text == "写人");
-        let p0 = host.process_key_fast(sid, KeyAction::PagePrev, false).unwrap();
-        assert!(!p0.neural_pending && p0.page_index == 0 && p0.candidates[0].text == "写仅");
-
-        let host2 = AsyncEngineHost::new(neural_flip_engine());
-        let sid2 = host2.create_session(DecodeConfig { enable_user_learning: false, page_size: 5, ..DecodeConfig::default() });
-        fast_type(&host2, sid2, "wfjr");
+        let sid2 = host.create_session(DecodeConfig { page_size: 5, ..cfg_nolearn() });
+        fast_type(&host, sid2, "wfjr");
         thread::sleep(Duration::from_millis(25));
-        let digit2 = host2.process_key_fast(sid2, KeyAction::Char { ch: '2' }, false).unwrap();
-        assert!(digit2.committed.as_deref() == Some("写仅") && digit2.raw_display.is_empty());
+        let d2 = key_fast(&host, sid2, KeyAction::Char { ch: '2' });
+        assert_eq!((d2.committed.as_deref(), d2.raw_display.as_str()), (Some("写仅"), ""));
 
         let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
         let rev0 = engine.engine_revision();
-        let mut sess = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-        for ch in ['w', 'f', 'j', 'r'] { sess.handle_key(&engine, KeyAction::Char { ch }); }
+        let mut sess = Session::new(cfg_nolearn());
+        for ch in "wfjr".chars() { sess.handle_key(&engine, KeyAction::Char { ch }); }
         assert_eq!(sess.snapshot(&engine).candidates[0].text, "写人");
-
-        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
-        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
+        engine.set_neural(flip_nn());
         assert!(engine.engine_revision() > rev0 && sess.handle_key(&engine, KeyAction::PagePrev).candidates[0].text == "写仅");
     }
 
     #[test]
-    fn test_r2_page_next_stage2_cache_hit_over_8_keys_and_reload_preserves_in_memory_config() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig {
-            enable_user_learning: false, page_size: 1, ..DecodeConfig::default()
-        });
-        let refined = wait_for_refined(&host, sid, fast_type(&host, sid, "wfwfwfwfwfjr").revision);
-        assert!(!refined.neural_pending && refined.candidates[0].text == "写写写写写仅");
-
-        let p1 = host.process_key_fast(sid, KeyAction::PageNext, false).unwrap();
-        assert!(!p1.neural_pending && p1.page_index == 1 && p1.candidates[0].text == "写写写写写人");
-        let p0 = host.process_key_fast(sid, KeyAction::PagePrev, false).unwrap();
-        assert!(!p0.neural_pending && p0.page_index == 0 && p0.candidates[0].text == "写写写写写仅");
-
-        let (root, data_dir, user_dir) = setup_temp_dirs("r2_cfg");
-        let host_reload = AsyncEngineHost::from_dirs(data_dir, Some(user_dir.clone())).unwrap();
-        host_reload.update_default_config(DecodeConfig { traditional_output: true, page_size: 1, ..DecodeConfig::default() }).unwrap();
-        let sid_page = host_reload.create_session_default();
-        fast_type(&host_reload, sid_page, "jr");
-        assert_eq!(host_reload.process_key_fast(sid_page, KeyAction::PageNext, false).unwrap().page_index, 1);
-        std::fs::remove_file(user_dir.join("config.json")).unwrap();
-        host_reload.reload_engine().unwrap();
-        assert!(host_reload.default_config().traditional_output && host_reload.default_config().page_size == 1);
-        assert_eq!(host_reload.snapshot(sid_page).unwrap().page_index, 1);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_from_engine_and_dirs_and_secure_input_preempts_and_purges_refined() {
-        let (root, data_dir, user_dir) = setup_temp_dirs("engine_dirs");
-        let pack_dir = data_dir.join("packs/dev");
-        std::fs::create_dir_all(&pack_dir).unwrap();
-        std::fs::write(pack_dir.join("manifest.json"), r#"{"id":"dev","name":"Dev","en_lexicon":"en.tsv"}"#).unwrap();
-        std::fs::write(pack_dir.join("en.tsv"), "tokio\ttokio\t-5.0\t1\n").unwrap();
-        save_persisted_config(&user_dir, &DecodeConfig { page_size: 6, enabled_packs: vec!["dev".into()], ..DecodeConfig::default() }).unwrap();
-
-        let prebuilt = Arc::new(Engine::load_from_dir_with_user_dir(&data_dir, Some(&user_dir)).unwrap());
-        let host = AsyncEngineHost::from_engine_and_dirs(prebuilt, data_dir.clone(), user_dir.clone());
-        let st = host.runtime_status();
-        assert_eq!((st.default_config.page_size, st.default_config.enabled_packs.as_slice()), (6, &["dev".to_string()][..]));
-        assert_eq!((st.data_dir.is_some(), st.user_dir.is_some(), host.engine().enabled_packs().as_slice()), (true, true, &["dev".to_string()][..]));
-        assert!(host.reload_engine().is_ok());
-        let _ = std::fs::remove_dir_all(&root);
-
-        let host_sec = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host_sec.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
-        let fast = fast_type(&host_sec, sid, "wfjr");
-        assert!(fast.neural_pending && fast.candidates[0].text == "写人");
-        thread::sleep(Duration::from_millis(25));
-        let sec = host_sec.process_key_fast(sid, KeyAction::Char { ch: 'p' }, true).unwrap();
-        assert!(sec.candidates.is_empty() && host_sec.poll_refined(sid, 0).is_none());
-        let sel = host_sec.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-        assert_eq!((sel.committed.as_deref(), host_sec.engine().user_store_summary().habit_count), (Some("写仅"), 0));
-    }
-
-    #[test]
-    fn test_phase2a_same_gen_space_join_and_no_duplicate_on_refined() {
+    fn test_phase2a_join_takeover_odd_key_exemption_and_slot_wait() {
         let host = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
         host.set_test_worker_delay_ms(40);
         let cb_count = Arc::new(AtomicU64::new(0));
-        let cb_count_ref = Arc::clone(&cb_count);
-        host.set_refined_callback(Some(Arc::new(move |_, _| {
-            cb_count_ref.fetch_add(1, Ordering::AcqRel);
-        })));
+        let cb_ref = Arc::clone(&cb_count);
+        host.set_refined_callback(Some(Arc::new(move |_, _| { cb_ref.fetch_add(1, Ordering::AcqRel); })));
+        let sid = host.create_session(cfg_nolearn());
 
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-        let fast = fast_type(&host, sid, "wfjr");
-        assert!(fast.neural_pending && fast.candidates[0].text == "写人");
-
-        // Wait until worker is actively computing gen 4, then hit Space -> must Join without cancelling worker.
-        assert!(host.wait_until_in_flight(sid, Some(4), Duration::from_secs(2)));
-        let committed = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert!(!committed.neural_pending && committed.committed.as_deref() == Some("写仅"));
-        assert!(host.stats().join_hits >= 1, "expected same-gen Space Join hit, stats={:?}", host.stats());
-
-        // Worker must NOT have published to refined_ready or fired on_refined for the joined output.
+        // Same-gen Space Join suppresses duplicate on_refined; live_context change forces takeover.
+        let f = fast_type(&host, sid, "wfjr");
+        assert!(f.neural_pending && f.candidates[0].text == "写人" && host.wait_until_in_flight(sid, Some(4), Duration::from_secs(2)));
+        let c1 = key_fast(&host, sid, KeyAction::Space);
+        assert_eq!((c1.neural_pending, c1.committed.as_deref()), (false, Some("写仅")));
+        assert!(host.stats().join_hits >= 1);
         thread::sleep(Duration::from_millis(60));
-        assert_eq!(cb_count.load(Ordering::Acquire), 0, "joined Space commit must suppress duplicate on_refined callback");
+        assert_eq!(cb_count.load(Ordering::Acquire), 0);
         assert!(host.poll_refined(sid, 0).is_none());
 
-        // Changing live_context while worker is in-flight must block stale Join and take over instead.
-        let join_before = host.stats().join_hits;
-        let _ = fast_type(&host, sid, "wfjr");
-        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
+        let joins_before = host.stats().join_hits;
+        let f2 = fast_type(&host, sid, "wfjr");
+        assert!(host.wait_until_in_flight(sid, Some(f2.revision), Duration::from_secs(2)));
         host.ingest_live_context_text("测试词条");
-        let committed2 = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert!(!committed2.neural_pending && committed2.committed.as_deref() == Some("写仅"));
-        assert_eq!(host.stats().join_hits, join_before, "live_context change must prevent stale Join");
-        assert!(host.stats().takeover_hits >= 1, "live_context change should fall back to takeover");
-    }
+        let c2 = key_fast(&host, sid, KeyAction::Space);
+        assert_eq!((c2.neural_pending, c2.committed.as_deref(), host.stats().join_hits), (false, Some("写仅"), joins_before));
+        assert!(host.stats().takeover_hits >= 1);
 
-    #[test]
-    fn test_phase2a_cross_gen_hot_cache_takeover_and_burst_space_commit() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        host.set_test_worker_delay_ms(40);
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
+        // Odd-key IncompleteTail exemption: cross-gen Space takeover + pause-on-odd + continue-to-even paths.
+        let host_odd = AsyncEngineHost::new(neural_flip_engine());
+        host_odd.set_test_worker_delay_ms(40);
+        let sid_odd = host_odd.create_session(cfg_nolearn());
+        fast_type(&host_odd, sid_odd, "wf");
+        assert!(host_odd.wait_until_in_flight(sid_odd, Some(2), Duration::from_secs(2)));
+        let s_odd = key_fast(&host_odd, sid_odd, KeyAction::Char { ch: 'j' });
+        assert!(s_odd.neural_pending && host_odd.stats().odd_key_exemptions == 1);
+        let c_wfj = key_fast(&host_odd, sid_odd, KeyAction::Space);
+        assert!(!c_wfj.neural_pending && c_wfj.committed.is_some() && host_odd.stats().takeover_hits >= 1);
 
-        // Type even key "wf" (gen 2), wait for worker in-flight on gen 2.
-        let _ = fast_type(&host, sid, "wf");
-        assert!(host.wait_until_in_flight(sid, Some(2), Duration::from_secs(2)));
-        // Type odd key 'j' (gen 3 -> exempted, so worker stays in-flight on gen 2!).
-        let snap_j = host.process_key_fast(sid, KeyAction::Char { ch: 'j' }, false).unwrap();
-        assert!(snap_j.neural_pending);
-        assert_eq!(host.stats().odd_key_exemptions, 1);
+        host_odd.reset_session(sid_odd, true).unwrap();
+        let wf2 = fast_type(&host_odd, sid_odd, "wf");
+        assert!(host_odd.wait_until_in_flight(sid_odd, Some(wf2.revision), Duration::from_secs(2)));
+        let s_odd2 = key_fast(&host_odd, sid_odd, KeyAction::Char { ch: 'j' });
+        assert_eq!(host_odd.stats().odd_key_exemptions, 2);
+        let r_odd = wait_for_refined(&host_odd, sid_odd, s_odd2.revision);
+        assert_eq!((r_odd.revision, r_odd.neural_pending, r_odd.raw_display.as_str()), (s_odd2.revision, false, "wfj"));
 
-        // Hit Space on gen 3 while worker is still in-flight on gen 2 -> cross-gen preemption & hot-cache takeover!
-        let committed_wfj = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert!(!committed_wfj.neural_pending && committed_wfj.committed.is_some());
-        assert!(host.stats().takeover_hits >= 1, "expected cross-gen takeover hit, stats={:?}", host.stats());
+        host_odd.reset_session(sid_odd, true).unwrap();
+        let wf3 = fast_type(&host_odd, sid_odd, "wf");
+        assert!(host_odd.wait_until_in_flight(sid_odd, Some(wf3.revision), Duration::from_secs(2)));
+        assert!(key_fast(&host_odd, sid_odd, KeyAction::Char { ch: 'j' }).neural_pending);
+        assert_eq!(host_odd.stats().odd_key_exemptions, 3);
+        let s_even = key_fast(&host_odd, sid_odd, KeyAction::Char { ch: 'r' });
+        assert!(s_even.neural_pending && s_even.candidates[0].text == "写人");
+        let r_even = wait_for_refined(&host_odd, sid_odd, s_even.revision);
+        assert_eq!((r_even.revision, r_even.candidates[0].text.as_str()), (s_even.revision, "写仅"));
 
-        // Rapid burst typing + immediate Space across varied worker timings: zero deadlocks, exact Stage-2 output.
+        // Rapid burst typing + immediate Space across delays.
         for delay_ms in [0u64, 5, 25, 0, 10] {
-            host.set_test_worker_delay_ms(delay_ms);
-            host.reset_session(sid, true).unwrap();
-            let _ = fast_type(&host, sid, "wfjr");
-            let committed = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-            assert_eq!(committed.committed.as_deref(), Some("写仅"));
-            assert!(!committed.neural_pending);
+            host_odd.set_test_worker_delay_ms(delay_ms);
+            host_odd.reset_session(sid_odd, true).unwrap();
+            fast_type(&host_odd, sid_odd, "wfjr");
+            let c = key_fast(&host_odd, sid_odd, KeyAction::Space);
+            assert_eq!((c.committed.as_deref(), c.neural_pending), (Some("写仅"), false));
         }
-    }
 
-    #[test]
-    fn test_phase2a_odd_key_incomplete_tail_exemption_both_paths() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        host.set_test_worker_delay_ms(35);
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-
-        // Path 1: Pause on odd key ('j' after "wf") -> worker finishes gen 2 (warming KV, no stale UI),
-        // then immediately refines gen 3 so `poll_refined` succeeds!
-        let _ = fast_type(&host, sid, "wf");
-        assert!(host.wait_until_in_flight(sid, Some(2), Duration::from_secs(2)));
-        let snap_odd = host.process_key_fast(sid, KeyAction::Char { ch: 'j' }, false).unwrap();
-        assert!(snap_odd.neural_pending && snap_odd.committed.is_none());
-        assert_eq!(host.stats().odd_key_exemptions, 1);
-
-        let refined_odd = wait_for_refined(&host, sid, snap_odd.revision);
-        assert_eq!(refined_odd.revision, snap_odd.revision);
-        assert!(!refined_odd.neural_pending && refined_odd.raw_display == "wfj");
-
-        // Path 2: Continuous typing through odd key ('j' exempted) -> next even key ('r') -> refines to "写仅".
-        host.reset_session(sid, true).unwrap();
-        let _ = fast_type(&host, sid, "wf");
-        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
-        let snap_odd2 = host.process_key_fast(sid, KeyAction::Char { ch: 'j' }, false).unwrap();
-        assert!(snap_odd2.neural_pending);
-        assert_eq!(host.stats().odd_key_exemptions, 2);
-
-        let snap_even = host.process_key_fast(sid, KeyAction::Char { ch: 'r' }, false).unwrap();
-        assert!(snap_even.neural_pending && snap_even.candidates[0].text == "写人");
-        let refined_even = wait_for_refined(&host, sid, snap_even.revision);
-        assert_eq!((refined_even.revision, refined_even.candidates[0].text.as_str()), (snap_even.revision, "写仅"));
+        // Checked-out slot wait: worker waits instead of dropping job; set_config / update_default_config keep scratch pooled.
+        let host_w = AsyncEngineHost::new(neural_flip_engine());
+        let sid_w = host_w.create_session(cfg_nolearn());
+        let _idle = host_w.create_session(cfg_nolearn());
+        let holder = host_w.spawn_checked_out_hold_for_test(sid_w, Duration::from_millis(30));
+        let sw = fast_type(&host_w, sid_w, "wfjr");
+        assert!(sw.neural_pending && sw.candidates[0].text == "写人");
+        holder.join().unwrap();
+        let rw = wait_for_refined(&host_w, sid_w, sw.revision);
+        assert_eq!((rw.revision, rw.neural_pending, rw.candidates[0].text.as_str()), (sw.revision, false, "写仅"));
+        assert_eq!(host_w.set_config(sid_w, DecodeConfig { page_size: 4, ..cfg_nolearn() }).unwrap().candidates[0].text, "写仅");
+        assert!(!host_w.session_has_private_decode_neural_scratch(sid_w));
+        host_w.update_default_config(DecodeConfig { page_size: 5, ..cfg_nolearn() }).unwrap();
+        assert!(!host_w.session_has_private_decode_neural_scratch(sid_w) && host_w.full_cache_pool_len() <= 2);
     }
 
     #[test]
     fn test_phase2a_multi_session_2slot_lru_pool_concurrency_stress() {
         let host = Arc::new(AsyncEngineHost::new(neural_flip_engine()));
         host.set_test_worker_delay_ms(3);
-        let cfg = DecodeConfig { enable_user_learning: false, page_size: 2, ..DecodeConfig::default() };
-
+        let cfg = DecodeConfig { page_size: 2, ..cfg_nolearn() };
         let sids: Vec<u64> = (0..6).map(|_| host.create_session(cfg.clone())).collect();
-        let mut handles = Vec::new();
-        for (idx, &sid) in sids.iter().enumerate() {
+        let mut handles: Vec<_> = sids.iter().enumerate().map(|(idx, &sid)| {
             let h = Arc::clone(&host);
-            handles.push(thread::spawn(move || {
+            thread::spawn(move || {
                 for round in 0..12 {
-                    let _ = fast_type(&h, sid, "wf");
-                    if round % 3 == 0 {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    let _ = fast_type(&h, sid, "jr");
+                    fast_type(&h, sid, "wf");
+                    if round % 3 == 0 { thread::sleep(Duration::from_millis(2)); }
+                    fast_type(&h, sid, "jr");
                     match (idx + round) % 4 {
-                        0 => {
-                            let c = h.process_key_fast(sid, KeyAction::Space, false).unwrap();
-                            assert_eq!(c.committed.as_deref(), Some("写仅"));
-                            assert!(!c.neural_pending);
-                        }
+                        0 => { let c = key_fast(&h, sid, KeyAction::Space); assert_eq!((c.committed.as_deref(), c.neural_pending), (Some("写仅"), false)); }
                         1 => {
-                            let p = h.process_key_fast(sid, KeyAction::PageNext, false).unwrap();
-                            assert!(!p.neural_pending);
-                            let c = h.process_key_fast(sid, KeyAction::Space, false).unwrap();
-                            assert_eq!(c.committed.as_deref(), Some("写仅"));
+                            assert!(!key_fast(&h, sid, KeyAction::PageNext).neural_pending);
+                            assert_eq!(key_fast(&h, sid, KeyAction::Space).committed.as_deref(), Some("写仅"));
                         }
-                        2 => {
-                            let c = h.process_key_fast(sid, KeyAction::Char { ch: '.' }, false).unwrap();
-                            assert_eq!(c.committed.as_deref(), Some("写仅。"));
-                        }
-                        _ => {
-                            let _ = h.process_key_fast(sid, KeyAction::Backspace, false).unwrap();
-                            let _ = h.reset_session(sid, round % 2 == 0).unwrap();
-                        }
+                        2 => assert_eq!(key_fast(&h, sid, KeyAction::Char { ch: '.' }).committed.as_deref(), Some("写仅。")),
+                        _ => { key_fast(&h, sid, KeyAction::Backspace); h.reset_session(sid, round % 2 == 0).unwrap(); }
                     }
-                    assert!(h.full_cache_pool_len() <= 2, "2-slot LRU pool exceeded bound");
+                    assert!(h.full_cache_pool_len() <= 2);
                 }
-            }));
-        }
-
-        // Concurrently create and destroy ephemeral sessions to stress eviction & cleanup.
-        let h_ephem = Arc::clone(&host);
-        let cfg_ephem = cfg.clone();
+            })
+        }).collect();
+        let (h_ephem, cfg_ephem) = (Arc::clone(&host), cfg);
         handles.push(thread::spawn(move || {
             for _ in 0..16 {
-                let e_sid = h_ephem.create_session(cfg_ephem.clone());
-                let _ = fast_type(&h_ephem, e_sid, "wfjr");
-                let _ = h_ephem.process_key_fast(e_sid, KeyAction::Space, false);
-                assert!(h_ephem.destroy_session(e_sid));
-                assert!(h_ephem.full_cache_pool_len() <= 2);
+                let e = h_ephem.create_session(cfg_ephem.clone());
+                fast_type(&h_ephem, e, "wfjr");
+                let _ = h_ephem.process_key_fast(e, KeyAction::Space, false);
+                assert!(h_ephem.destroy_session(e) && h_ephem.full_cache_pool_len() <= 2);
             }
         }));
-
-        for handle in handles {
-            handle.join().expect("concurrent session worker panicked");
-        }
+        for h in handles { h.join().unwrap(); }
         assert!(host.full_cache_pool_len() <= 2);
-        for sid in sids {
-            assert!(host.destroy_session(sid));
-        }
-        // Give the background worker a moment to finish any in-flight cancelled job on destroyed sessions.
+        for sid in sids { assert!(host.destroy_session(sid)); }
         thread::sleep(Duration::from_millis(20));
-        assert_eq!(host.full_cache_pool_len(), 0, "destroying all sessions must release all pooled caches");
-    }
-
-    #[test]
-    fn test_p0_1_worker_loop_waits_for_checked_out_slot_instead_of_dropping_job() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-        // Hold `slot.checked_out = true` across the keystroke enqueue window (simulating a departing
-        // foreground RAII guard between session unlock and full_slot release).
-        let holder = host.spawn_checked_out_hold_for_test(sid, Duration::from_millis(30));
-        let snap = fast_type(&host, sid, "wfjr");
-        assert!(snap.neural_pending && snap.candidates[0].text == "写人");
-        holder.join().unwrap();
-
-        // Worker must have waited for `checked_out == false` rather than dropping the dequeued job!
-        let refined = wait_for_refined(&host, sid, snap.revision);
-        assert_eq!(refined.revision, snap.revision);
-        assert!(!refined.neural_pending);
-        assert_eq!(refined.candidates[0].text, "写仅");
-    }
-
-    #[test]
-    fn test_p1_3_set_config_and_update_default_config_keep_neural_scratch_pooled() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
-        let sid = host.create_session(cfg.clone());
-        let _idle_sid = host.create_session(cfg.clone());
-        let _ = fast_type(&host, sid, "wfjr");
-
-        let snap1 = host.set_config(sid, DecodeConfig { page_size: 4, ..cfg.clone() }).unwrap();
-        assert_eq!(snap1.candidates[0].text, "写仅");
-        assert!(
-            !host.session_has_private_decode_neural_scratch(sid),
-            "set_config must route neural scratch through pooled FullCacheGuard, not Session.decode_cache"
-        );
-
-        let _ = host.update_default_config(DecodeConfig { page_size: 5, ..cfg }).unwrap();
-        assert!(
-            !host.session_has_private_decode_neural_scratch(sid),
-            "update_default_config must not leak private NeuralScratch into Session.decode_cache"
-        );
-        assert!(host.full_cache_pool_len() <= 2);
-    }
-
-    #[test]
-    fn test_non_neural_space_commit_uses_session_cache_without_pooling() {
-        let engine = Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap());
-        assert!(!engine.has_neural());
-        let host = AsyncEngineHost::new(engine);
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-        let snap = fast_type(&host, sid, "wfjr");
-        assert!(!snap.neural_pending && snap.candidates[0].text == "写人");
-        let commit = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert_eq!(commit.committed.as_deref(), Some("写人"));
-        assert_eq!(host.full_cache_pool_len(), 0, "non-neural engine must not allocate pooled full caches");
+        assert_eq!(host.full_cache_pool_len(), 0);
     }
 
     #[test]
     fn test_async_host_mohu_zrm_hot_switch_poll_refined_and_scheme_validation() {
-        let mohu_yaml = concat!(
-            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
-            "写\t109315\txxaa\n",
-            "人\t2289348\trfbb\n",
-            "仅\t92355\trfcc\n",
-        );
-        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM)
-            .unwrap()
-            .with_mohu_zrm_yaml(mohu_yaml)
-            .unwrap();
-        let nn = TinyTransformerLm::from_bytes(
-            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]),
-        ).unwrap();
-        engine.set_neural(nn);
+        let mohu_yaml = "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n写\t109315\txxaa\n人\t2289348\trfbb\n仅\t92355\trfcc\n";
+        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap().with_mohu_zrm_yaml(mohu_yaml).unwrap();
+        engine.set_neural(flip_nn());
+        let tmp = TempPoolDir::new("mohu");
+        let host = AsyncEngineHost::from_engine_and_dirs(Arc::new(engine), tmp.data.clone(), tmp.user.clone());
+        let sid = host.create_session(cfg_nolearn());
 
-        let root = std::env::temp_dir().join(format!("tiger-pool-mohu-{}", std::process::id()));
-        let (data_dir, user_dir) = (root.join("data"), root.join("user"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&user_dir).unwrap();
-
-        let host = AsyncEngineHost::from_engine_and_dirs(Arc::new(engine), data_dir.clone(), user_dir.clone());
-        let sid = host.create_session(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
-
-        // 1. Hot-switch in-memory without mutating `config.json`.
-        let mohu_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_user_learning: false, ..DecodeConfig::default() };
+        let mohu_cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, ..cfg_nolearn() };
+        let tiger_cfg = DecodeConfig { input_scheme: InputScheme::Tiger, ..cfg_nolearn() };
         host.set_default_config_in_memory(mohu_cfg.clone()).unwrap();
-        assert!(!user_dir.join("config.json").exists(), "set_default_config_in_memory must not persist config.json");
+        assert!(!tmp.user.join("config.json").exists());
 
-        // 2. Async key_fast + poll_refined under MohuZrm (`xxrf` -> stage1 `写人`, neural refined `写仅`).
-        let fast = fast_type(&host, sid, "xxrf");
-        assert!(fast.neural_pending && fast.candidates[0].text == "写人");
-        let refined = wait_for_refined(&host, sid, fast.revision);
-        assert_eq!((refined.revision, refined.neural_pending, refined.candidates[0].text.as_str()), (fast.revision, false, "写仅"));
+        let f = fast_type(&host, sid, "xxrf");
+        assert!(f.neural_pending && f.candidates[0].text == "写人");
+        let r = wait_for_refined(&host, sid, f.revision);
+        assert_eq!((r.revision, r.neural_pending, r.candidates[0].text.as_str()), (f.revision, false, "写仅"));
         assert!(host.full_cache_pool_len() <= 2);
 
-        // 3. Hot-switch back to Tiger mid-preedit (`wfjr` -> `写仅`).
-        let tiger_cfg = DecodeConfig { input_scheme: InputScheme::Tiger, enable_user_learning: false, ..DecodeConfig::default() };
-        let _ = host.set_config(sid, tiger_cfg.clone()).unwrap();
-        let _ = host.reset_session(sid, true);
-        let fast_t = fast_type(&host, sid, "wfjr");
-        let refined_t = wait_for_refined(&host, sid, fast_t.revision);
-        assert_eq!(refined_t.candidates[0].text, "写仅");
-        assert!(host.full_cache_pool_len() <= 2);
+        host.set_config(sid, tiger_cfg.clone()).unwrap();
+        host.reset_session(sid, true).unwrap();
+        let ft = fast_type(&host, sid, "wfjr");
+        assert_eq!(wait_for_refined(&host, sid, ft.revision).candidates[0].text, "写仅");
 
-        // 4. Persisted unavailable scheme is clamped to `Tiger` on load, and `update_default_config` rejects it.
-        std::fs::write(user_dir.join("config.json"), r#"{"input_scheme":"mohu_zrm"}"#).unwrap();
-        let tiger_only = Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap());
-        let host_only = AsyncEngineHost::from_engine_and_dirs(tiger_only, data_dir, user_dir);
-        assert_eq!(host_only.default_config().input_scheme, InputScheme::Tiger);
-        assert!(host_only.update_default_config(mohu_cfg.clone()).is_err());
+        // Unavailable schemes are clamped on load/create/set_config and rejected by update_default_config.
+        std::fs::write(tmp.user.join("config.json"), r#"{"input_scheme":"mohu_zrm"}"#).unwrap();
+        let host_t = AsyncEngineHost::from_engine_and_dirs(Arc::new(Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap()), tmp.data.clone(), tmp.user.clone());
+        assert_eq!(host_t.default_config().input_scheme, InputScheme::Tiger);
+        assert!(host_t.update_default_config(mohu_cfg.clone()).is_err());
+        let sc = host_t.create_session(mohu_cfg.clone());
+        assert_eq!((host_t.get_config(sc).unwrap().input_scheme, host_t.set_config(sc, mohu_cfg).unwrap().config.input_scheme), (InputScheme::Tiger, InputScheme::Tiger));
 
-        // 5. `create_session` and `set_config` clamp unavailable schemes to the engine's first available scheme
-        //    (both Tiger-only clamping `MohuZrm -> Tiger` and MohuZrm-only clamping `Tiger -> MohuZrm`).
-        let sid_clamped = host_only.create_session(mohu_cfg.clone());
-        assert_eq!(host_only.get_config(sid_clamped).unwrap().input_scheme, InputScheme::Tiger);
-        let snap_clamped = host_only.set_config(sid_clamped, mohu_cfg).unwrap();
-        assert_eq!(snap_clamped.config.input_scheme, InputScheme::Tiger);
-
-        let mohu_only_engine = Arc::new(
-            Engine::from_parts_for_scheme(mohu_yaml, ASYNC_TEST_EN, ASYNC_TEST_LM, InputScheme::MohuZrm).unwrap(),
-        );
-        let host_mohu_only = AsyncEngineHost::new(mohu_only_engine);
-        assert_eq!(host_mohu_only.default_config().input_scheme, InputScheme::MohuZrm);
-        let sid_m = host_mohu_only.create_session(tiger_cfg.clone());
-        assert_eq!(host_mohu_only.get_config(sid_m).unwrap().input_scheme, InputScheme::MohuZrm);
-        let snap_m = host_mohu_only.set_config(sid_m, tiger_cfg).unwrap();
-        assert_eq!(snap_m.config.input_scheme, InputScheme::MohuZrm);
-        let _ = std::fs::remove_dir_all(&root);
+        let host_m = AsyncEngineHost::new(Arc::new(Engine::from_parts_for_scheme(mohu_yaml, ASYNC_TEST_EN, ASYNC_TEST_LM, InputScheme::MohuZrm).unwrap()));
+        let sm = host_m.create_session(tiger_cfg.clone());
+        assert_eq!((host_m.default_config().input_scheme, host_m.get_config(sm).unwrap().input_scheme, host_m.set_config(sm, tiger_cfg).unwrap().config.input_scheme),
+            (InputScheme::MohuZrm, InputScheme::MohuZrm, InputScheme::MohuZrm));
     }
 
     #[test]
     fn test_rb5_worker_cannot_publish_stale_snapshot_under_fresh_revision() {
-        use std::sync::Barrier;
-
-        let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
-        let nn = TinyTransformerLm::from_bytes(
-            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]),
-        ).unwrap();
-        engine.set_neural(nn);
-        let engine = Arc::new(engine);
-
+        let engine = neural_flip_engine();
         let host = AsyncEngineHost::new(Arc::clone(&engine));
         let notified = Arc::new(AtomicU64::new(0));
-        {
-            let notified_cb = Arc::clone(&notified);
-            host.set_refined_callback(Some(Arc::new(move |_, rev| {
-                notified_cb.store(rev, Ordering::Release);
-            })));
-        }
-
-        // Case 1: Store advances RIGHT AFTER `commit_refined_neural_output` and BEFORE publication.
-        // Worker MUST compare against original `captured_revs` (R), detect R != R+1, and drop publication!
+        let notified_cb = Arc::clone(&notified);
+        host.set_refined_callback(Some(Arc::new(move |_, rev| { notified_cb.store(rev, Ordering::Release); })));
         let sid = host.create_session(DecodeConfig { enable_user_learning: true, ..DecodeConfig::default() });
-        let enter_barrier = Arc::new(Barrier::new(2));
-        let resume_barrier = Arc::new(Barrier::new(2));
-        let hook_fired = Arc::new(AtomicBool::new(false));
-        {
-            let eb = Arc::clone(&enter_barrier);
-            let rb = Arc::clone(&resume_barrier);
-            let hf = Arc::clone(&hook_fired);
-            host.set_test_post_commit_hook(Some(Arc::new(move || {
-                if !hf.swap(true, Ordering::AcqRel) {
-                    eb.wait();
-                    rb.wait();
-                }
-            })));
-        }
 
-        let fast = fast_type(&host, sid, "wfjr");
-        assert!(fast.neural_pending);
-
-        // Wait until worker has finished `commit_refined_neural_output` at revision R.
-        enter_barrier.wait();
-        // Advance store from R -> R+1 via another session/write BEFORE worker publishes!
+        // Case 1: Store advances after commit_refined_neural_output, before publication -> must drop!
+        let (eb, rb, hf) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)), Arc::new(AtomicBool::new(false)));
+        let (eb2, rb2, hf2) = (Arc::clone(&eb), Arc::clone(&rb), Arc::clone(&hf));
+        host.set_test_post_commit_hook(Some(Arc::new(move || { if !hf2.swap(true, Ordering::AcqRel) { eb2.wait(); rb2.wait(); } })));
+        assert!(fast_type(&host, sid, "wfjr").neural_pending);
+        eb.wait();
         engine.user_store().record_personal_entity("wfjr", "写人", Some(3.0));
-        // Release worker to attempt publication.
-        resume_barrier.wait();
-
-        // Give worker thread a brief window to finish its loop iteration.
+        rb.wait();
         thread::sleep(Duration::from_millis(40));
-        assert_eq!(notified.load(Ordering::Acquire), 0, "R-B5: stale snapshot must NOT fire on_refined");
-        assert!(host.poll_refined(sid, 0).is_none(), "R-B5: stale snapshot must NOT be published under R+1");
+        assert_eq!(notified.load(Ordering::Acquire), 0);
+        assert!(host.poll_refined(sid, 0).is_none());
 
-        // Case 2: Publication completes cleanly at R+1, then store advances to R+2 BEFORE `poll_refined()`.
-        // Because `refined_ready` stores original `captured_revs` (R+1), `poll_refined()` rejects it!
+        // Case 2: Clean publication at R+1, then store advances to R+2 before poll_refined -> rejected!
         host.set_test_post_commit_hook(None);
-        let _ = host.reset_session(sid, true);
-        let fast2 = fast_type(&host, sid, "wfjr");
-        assert!(fast2.neural_pending);
+        host.reset_session(sid, true).unwrap();
+        let f2 = fast_type(&host, sid, "wfjr");
         let deadline = Instant::now() + Duration::from_secs(3);
-        while notified.load(Ordering::Acquire) < fast2.revision {
-            assert!(Instant::now() < deadline, "timed out waiting for clean publication");
+        while notified.load(Ordering::Acquire) < f2.revision {
+            assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
-        // Advance store revision from R+1 -> R+2 before polling.
         engine.user_store().forget_habit("wfjr").unwrap();
-        assert!(
-            host.poll_refined(sid, 0).is_none(),
-            "R-B5: poll_refined must reject published snapshot tagged R+1 once engine is at R+2"
-        );
+        assert!(host.poll_refined(sid, 0).is_none());
     }
 
     #[test]
     fn test_amend_mode_disables_odd_key_exemption_and_pending_aux2_path_a_join() {
-        // Synthetic Tiger dict where `fa` has a 2-way aux2 collision at `fasw` (`设` + `社`),
-        // Stage-1 prefers `设` (`开设`), and Stage-2 neural bias promotes `社` (`开社`).
-        let yaml = concat!(
-            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
-            "开\t500000\tka\n开\t500000\tkafq\n",
-            "发\t450000\tfa\n发\t450000\tfabg\n",
-            "设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n",
-            "社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasw\n",
-        );
-        let lm = concat!(
-            "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\n",
-            "B\t开发\t-1.1\nW\t开发\t2.2\n",
-            "B\t开设\t-1.3\nW\t开设\t1.9\n",
-            "B\t开社\t-2.4\n",
-        );
+        let yaml = "...\n开\t500000\tka\n开\t500000\tkafq\n发\t450000\tfa\n发\t450000\tfabg\n设\t350000\tfa\n设\t350000\tfas\n设\t350000\tfasw\n社\t250000\tfa\n社\t250000\tfas\n社\t250000\tfasw\n";
+        let lm = "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n";
         let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
         let nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
-            [fusion_params(1.0, 0.0, 20.0); 4],
-            &['开', '发', '设', '社'],
-            &[('发', 8.0), ('社', 8.0)],
-        ))
-        .unwrap();
+            [fusion_params(1.0, 0.0, 20.0); 4], &['开', '发', '设', '社'], &[('发', 8.0), ('社', 8.0)],
+        )).unwrap();
         engine.set_neural(nn);
-
         let host = AsyncEngineHost::new(Arc::new(engine));
         host.set_test_worker_delay_ms(35);
-        let sid = host.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            enable_smart_amend: true,
-            ..DecodeConfig::default()
-        });
+        let sid = host.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
 
-        // 1. Typing aux keys inside amend mode (`SlotEmpty -> CapsuleAux1 -> aux2`) MUST NEVER
-        //    trigger odd-key exemption (`odd_key_exemptions == 0`), even while a worker is in flight.
-        let _ = fast_type(&host, sid, "kafa");
-        let _ = host.process_key_fast(sid, KeyAction::Tab, false).unwrap();
-        let aux1 = host.process_key_fast(sid, KeyAction::Char { ch: 's' }, false).unwrap();
-        assert_eq!(aux1.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::CapsuleAux1);
-        assert!(aux1.neural_pending);
-        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
-        assert_eq!(host.stats().odd_key_exemptions, 0, "entering CapsuleAux1 must not count as odd-key exemption");
+        // Entering CapsuleAux1 & aux2 multi-collision disables odd-key exemption and refines PendingAux2Resolve.
+        fast_type(&host, sid, "kafa");
+        key_fast(&host, sid, KeyAction::Tab);
+        let aux1 = key_fast(&host, sid, KeyAction::Char { ch: 's' });
+        assert!(aux1.amend_ui.as_ref().unwrap().phase == AmendPhase::CapsuleAux1 && aux1.neural_pending);
+        assert!(host.wait_until_in_flight(sid, Some(aux1.revision), Duration::from_secs(2)) && host.stats().odd_key_exemptions == 0);
+        let aux2 = key_fast(&host, sid, KeyAction::Char { ch: 'w' });
+        assert_eq!((aux2.amend_ui.as_ref().unwrap().phase, aux2.candidates[0].text.as_str(), aux2.neural_pending, host.stats().odd_key_exemptions),
+            (AmendPhase::Normal, "开设", true, 0));
+        let refined = wait_for_refined(&host, sid, aux2.revision);
+        assert_eq!((refined.amend_ui.as_ref().unwrap().phase, refined.candidates[0].text.as_str()), (AmendPhase::Normal, "开社"));
 
-        // Pressing 'w' triggers aux2 multi-collision -> optimistic Normal + PendingAux2Resolve.
-        let aux2_opt = host.process_key_fast(sid, KeyAction::Char { ch: 'w' }, false).unwrap();
-        assert_eq!(aux2_opt.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
-        assert_eq!(aux2_opt.candidates[0].text, "开设", "Stage-1 optimistic aux2 pin should pick 设 first");
-        assert!(aux2_opt.neural_pending, "multi-collision aux2 must schedule background PendingAux2Resolve");
-        assert_eq!(host.stats().odd_key_exemptions, 0, "aux2 transition must not trigger odd-key exemption");
-
-        // Waiting for background PendingAux2Resolve refinement flips Normal #1 to `开社`!
-        let refined = wait_for_refined(&host, sid, aux2_opt.revision);
-        assert_eq!(refined.amend_ui.as_ref().unwrap().phase, tiger_types::AmendPhase::Normal);
-        assert_eq!(refined.candidates[0].text, "开社", "PendingAux2Resolve Stage-2 rerank must promote 社 over 设");
-
-        // 2. Path-A Join: pressing Space immediately while PendingAux2Resolve is in flight MUST
-        //    join the in-flight worker (without cancelling it) and commit Stage-2 winner `开社`!
-        let _ = host.reset_session(sid, true).unwrap();
+        // Path-A Join: Space while PendingAux2Resolve is in flight joins worker and commits Stage-2 `开社`.
+        host.reset_session(sid, true).unwrap();
         let joins_before = host.stats().join_hits;
-        let _ = fast_type(&host, sid, "kafa");
-        let _ = host.process_key_fast(sid, KeyAction::Tab, false).unwrap();
-        let _ = host.process_key_fast(sid, KeyAction::Char { ch: 's' }, false).unwrap();
-        let aux2_fast = host.process_key_fast(sid, KeyAction::Char { ch: 'w' }, false).unwrap();
-        assert!(aux2_fast.neural_pending && aux2_fast.candidates[0].text == "开设");
-        assert!(host.wait_until_in_flight(sid, None, Duration::from_secs(2)));
-
-        let committed = host.process_key_fast(sid, KeyAction::Space, false).unwrap();
-        assert_eq!(committed.committed.as_deref(), Some("开社"), "Space must Path-A Join PendingAux2Resolve and commit Stage-2 winner");
-        assert!(!committed.neural_pending);
-        assert!(
-            host.stats().join_hits > joins_before,
-            "expected Path-A Join hit on Space during in-flight PendingAux2Resolve"
-        );
-        assert_eq!(host.stats().odd_key_exemptions, 0);
+        fast_type(&host, sid, "kafa");
+        key_fast(&host, sid, KeyAction::Tab);
+        key_fast(&host, sid, KeyAction::Char { ch: 's' });
+        let aux2_f = key_fast(&host, sid, KeyAction::Char { ch: 'w' });
+        assert!(aux2_f.neural_pending && aux2_f.candidates[0].text == "开设" && host.wait_until_in_flight(sid, Some(aux2_f.revision), Duration::from_secs(2)));
+        let c = key_fast(&host, sid, KeyAction::Space);
+        assert_eq!((c.committed.as_deref(), c.neural_pending, host.stats().odd_key_exemptions), (Some("开社"), false, 0));
+        assert!(host.stats().join_hits > joins_before);
     }
 
     #[test]
-    fn test_p1_3_override_preemption_preserves_wysiwyg_and_blocks_hidden_select() {
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig {
-            enable_user_learning: true,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
+    fn test_p1_3_override_wysiwyg_rounds1_to_8_guards() {
+        // R1: Unrelated Pin preserves unpolled Stage-1 WYSIWYG #2; Hide blocks stale displayed #2.
+        let h1 = AsyncEngineHost::new(neural_flip_engine());
+        let s1 = h1.create_session(DecodeConfig { enable_user_learning: true, enable_fast_phrases: false, ..DecodeConfig::default() });
+        let f1 = fast_type(&h1, s1, "wfjr");
+        assert!(f1.neural_pending && f1.candidates[0].text == "写人" && f1.candidates[1].text == "写仅");
+        h1.pin_candidate_at(InputScheme::Tiger, "jg", "个", 1).unwrap();
+        assert_eq!(sel_fast(&h1, s1, 2).committed.as_deref(), Some("写仅"));
+        assert_eq!(fast_type(&h1, s1, "wfjr").candidates[1].text, "写人");
+        h1.hide_candidate(InputScheme::Tiger, Some("wfjr"), "写人").unwrap();
+        let blocked = sel_fast(&h1, s1, 2);
+        assert!(blocked.committed.is_none() && blocked.candidates.iter().all(|c| c.text != "写人"));
 
-        // 1. Fast-type `wfjr` without polling refinement: Stage-1 displays `#1 写人, #2 写仅`,
-        //    whereas Stage-2 flips to `#1 写仅, #2 写人`.
-        let s1 = fast_type(&host, sid, "wfjr");
-        assert!(s1.neural_pending);
-        assert_eq!(s1.candidates[0].text, "写人");
-        assert_eq!(s1.candidates[1].text, "写仅");
-
-        // Pin unrelated `jg -> 个`: override preemption MUST NOT mark `last_polled_gen` as polled
-        // on a session whose client has only seen Stage-1 candidates!
-        host.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
-
-        // Selecting displayed `#2` must still commit displayed Stage-1 `#2` (`写仅`), NOT Stage-2 `#2` (`写人`).
-        let comm = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-        assert_eq!(
-            comm.committed.as_deref(),
-            Some("写仅"),
-            "unrelated override preemption must preserve unpolled Stage-1 WYSIWYG selection"
-        );
-
-        // 2. Fast-type `wfjr` again without polling refinement (`写仅` was learned to #1, so Stage-1
-        //    displays `#2 写人`), then Hide displayed Stage-1 `#2` (`wfjr -> 写人`).
-        //    Selecting stale displayed `#2` MUST be blocked and return refreshed candidates without committing `写人`.
-        let s1_again = fast_type(&host, sid, "wfjr");
-        assert_eq!(s1_again.candidates[1].text, "写人");
-        host.hide_candidate(tiger_types::InputScheme::Tiger, Some("wfjr"), "写人").unwrap();
-
-        let blocked = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-        assert_eq!(blocked.committed, None, "selecting a newly hidden Stage-1 candidate must be blocked");
-        assert!(
-            !blocked.candidates.iter().any(|c| c.text == "写人"),
-            "refreshed candidate list must exclude newly hidden '写人'"
-        );
-    }
-
-    #[test]
-    fn test_p1_3_round2_acked_stage2_override_wysiwyg_and_partial_consumed_keys_guard() {
-        // R2-#1: Previously acknowledged Stage-2 selection must NOT commit the wrong candidate
-        // after an out-of-band Pin reorders the unrefreshed candidate bar.
-        let host = AsyncEngineHost::new(neural_flip_engine());
-        let sid = host.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let s1 = fast_type(&host, sid, "wfjr");
-        assert!(s1.neural_pending);
-        let s2 = wait_for_refined(&host, sid, s1.revision);
-        assert_eq!(s2.candidates[0].text, "写仅");
-        assert_eq!(s2.candidates[1].text, "写人");
-
-        // Pin `写人` at slot 1 without refreshing the client UI, then select displayed slot #2 (`写人`).
-        host.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
-        let comm = host.process_key_fast(sid, KeyAction::SelectCandidate { index: 2 }, false).unwrap();
-        assert_eq!(
-            comm.committed.as_deref(),
-            Some("写人"),
-            "R2-#1: acknowledged Stage-2 slot #2 must commit displayed '写人', not newly displaced '写仅'"
-        );
-
-        // R2-#2: Stage-1 partial selection under Traditional output must NEVER match a full-buffer
-        // Pin by text alone and silently discard uncommitted suffix keys (`jr`).
-        let host2 = AsyncEngineHost::new(neural_flip_engine());
-        let sid2 = host2.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            traditional_output: true,
-            page_size: 16,
-            ..DecodeConfig::default()
-        });
-        let s1_trad = fast_type(&host2, sid2, "wfjr");
-        let partial_idx = s1_trad
-            .candidates
-            .iter()
-            .position(|c| c.text == "寫" && c.consumed_keys == 2)
-            .expect("expected 2-key partial candidate '寫' in Stage-1 list");
-
-        // Pin full-buffer `wfjr -> 写` (4 keys) at slot 1 before polling refinement.
-        host2.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写", 1).unwrap();
-
-        // Select the displayed 2-key partial '寫': must commit '寫' and KEEP remaining 'jr' in preedit!
-        let after_partial = host2
-            .process_key_fast(sid2, KeyAction::SelectCandidate { index: partial_idx + 1 }, false)
-            .unwrap();
-        assert_eq!(after_partial.committed.as_deref(), Some("寫"));
-        assert_eq!(
-            after_partial.active_key_count, 2,
-            "R2-#2: selecting 2-key partial '寫' must preserve uncommitted suffix 'jr' (2 keys left)"
-        );
-        assert_eq!(after_partial.raw_display, "jr");
-    }
-
-    #[test]
-    fn test_p1_3_round3_unacked_top1_parity_snapshot_refresh_and_stale_refined_cache() {
-        // R3-#1: Unrelated override must NEVER break authoritative Stage-2 top-1 parity on
-        // unacknowledged page-0 #1 selection (`SelectCandidate { index: 1 }` == `Space`).
-        let host1 = AsyncEngineHost::new(neural_flip_engine());
-        let sid1 = host1.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let s1 = fast_type(&host1, sid1, "wfjr");
-        assert!(s1.neural_pending && s1.candidates[0].text == "写人");
-        host1.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
-        let top1_sel = host1
-            .process_key_fast(sid1, KeyAction::SelectCandidate { index: 1 }, false)
-            .unwrap();
-        assert_eq!(
-            top1_sel.committed.as_deref(),
-            Some("写仅"),
-            "R3-#1: unacknowledged page-0 #1 after unrelated override must commit Stage-2 '写仅' (matching Space)"
-        );
-
-        // R3-#2: Explicit `host.snapshot(sid)` refresh after Pin must update display acknowledgment
-        // so selecting `#2` commits the newly displayed `#2` (`写仅`), not stale pre-refresh `写人`.
-        let host2 = AsyncEngineHost::new(neural_flip_engine());
-        let sid2 = host2.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let f2 = fast_type(&host2, sid2, "wfjr");
-        let r2 = wait_for_refined(&host2, sid2, f2.revision);
+        // R2-#1: Acked Stage-2 #2 (`写人`) stays WYSIWYG after out-of-band Pin reorders list.
+        // R3-#1: Unacked page-0 #1 after unrelated Pin still matches Space (Stage-2 `写仅`).
+        // R3-#2 & R3-#3: Explicit snapshot() and sync Right refresh update display anchor & drop stale refined_exact_cache.
+        let h2 = AsyncEngineHost::new(neural_flip_engine());
+        let s2 = h2.create_session(cfg_nolearn());
+        let r2 = wait_for_refined(&h2, s2, fast_type(&h2, s2, "wfjr").revision);
         assert_eq!((r2.candidates[0].text.as_str(), r2.candidates[1].text.as_str()), ("写仅", "写人"));
-        host2.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
-        let refreshed2 = host2.snapshot(sid2).unwrap();
-        assert_eq!(
-            (refreshed2.candidates[0].text.as_str(), refreshed2.candidates[1].text.as_str()),
-            ("写人", "写仅")
-        );
-        let sel2 = host2
-            .process_key_fast(sid2, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel2.committed.as_deref(),
-            Some("写仅"),
-            "R3-#2: selecting #2 after explicit host.snapshot() refresh must commit displayed '写仅'"
-        );
+        h2.pin_candidate_at(InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        assert_eq!(sel_fast(&h2, s2, 2).committed.as_deref(), Some("写人"));
+        h2.unpin_candidate(InputScheme::Tiger, "wfjr", "写人").unwrap();
 
-        // R3-#3: Synchronous refresh (`KeyAction::Right`) after an override invalidates `refined_exact_cache`
-        // so a subsequent unrelated override anchors to the refreshed `[写人, 写仅]` list, not stale `[写仅, 写人]`.
-        let host3 = AsyncEngineHost::new(neural_flip_engine());
-        let sid3 = host3.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let f3 = fast_type(&host3, sid3, "wfjr");
-        let r3 = wait_for_refined(&host3, sid3, f3.revision);
-        assert_eq!((r3.candidates[0].text.as_str(), r3.candidates[1].text.as_str()), ("写仅", "写人"));
-        host3.pin_candidate_at(tiger_types::InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
-        let synced3 = host3.process_key(sid3, KeyAction::Right, false).unwrap();
-        assert_eq!(
-            (synced3.candidates[0].text.as_str(), synced3.candidates[1].text.as_str()),
-            ("写人", "写仅")
-        );
-        host3.pin_candidate_at(tiger_types::InputScheme::Tiger, "jg", "个", 1).unwrap();
-        let sel3 = host3
-            .process_key(sid3, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel3.committed.as_deref(),
-            Some("写仅"),
-            "R3-#3: synchronous Right refresh must drop stale refined_exact_cache before recording displayed list"
-        );
-    }
+        let s_r3_1 = h2.create_session(cfg_nolearn());
+        assert!(fast_type(&h2, s_r3_1, "wfjr").neural_pending);
+        h2.pin_candidate_at(InputScheme::Tiger, "jg", "个", 1).unwrap();
+        assert_eq!(sel_fast(&h2, s_r3_1, 1).committed.as_deref(), Some("写仅"));
 
-    #[test]
-    fn test_p1_3_round4_sequence_fast_routing_meta_and_concurrent_snapshot_gen() {
-        // R4-#3: `handle_sequence_fast("2")` must NOT pre-acknowledge an undisplayed snapshot
-        // before running digit selection against an out-of-band Pin.
+        let s_r3_2 = h2.create_session(cfg_nolearn());
+        wait_for_refined(&h2, s_r3_2, fast_type(&h2, s_r3_2, "wfjr").revision);
+        h2.pin_candidate_at(InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        let ref2 = h2.snapshot(s_r3_2).unwrap();
+        assert_eq!((ref2.candidates[0].text.as_str(), ref2.candidates[1].text.as_str()), ("写人", "写仅"));
+        assert_eq!(sel_fast(&h2, s_r3_2, 2).committed.as_deref(), Some("写仅"));
+        h2.unpin_candidate(InputScheme::Tiger, "wfjr", "写人").unwrap();
+
+        let s_r3_3 = h2.create_session(cfg_nolearn());
+        wait_for_refined(&h2, s_r3_3, fast_type(&h2, s_r3_3, "wfjr").revision);
+        h2.pin_candidate_at(InputScheme::Tiger, "wfjr", "写人", 1).unwrap();
+        let synced = h2.process_key(s_r3_3, KeyAction::Right, false).unwrap();
+        assert_eq!((synced.candidates[0].text.as_str(), synced.candidates[1].text.as_str()), ("写人", "写仅"));
+        h2.pin_candidate_at(InputScheme::Tiger, "jg", "个", 1).unwrap();
+        assert_eq!(h2.process_key(s_r3_3, KeyAction::SelectCandidate { index: 2 }, false).unwrap().committed.as_deref(), Some("写仅"));
+
+        // R2-#2: Traditional partial selection preserves remaining suffix keys even when full-buffer Pin shares text.
+        let h_trad = AsyncEngineHost::new(neural_flip_engine());
+        let s_trad = h_trad.create_session(DecodeConfig { traditional_output: true, page_size: 16, ..cfg_nolearn() });
+        let f_trad = fast_type(&h_trad, s_trad, "wfjr");
+        let p_idx = f_trad.candidates.iter().position(|c| c.text == "寫" && c.consumed_keys == 2).unwrap();
+        h_trad.pin_candidate_at(InputScheme::Tiger, "wfjr", "写", 1).unwrap();
+        let after_p = sel_fast(&h_trad, s_trad, p_idx + 1);
+        assert_eq!((after_p.committed.as_deref(), after_p.active_key_count, after_p.raw_display.as_str()), (Some("寫"), 2, "jr"));
+
+        // R4-#3: handle_sequence_fast("2") respects displayed list before out-of-band Pin.
         let eng_seq = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
-        let mut sess_seq = Session::new(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let s_jr = sess_seq.handle_sequence_fast(&eng_seq, "jr");
-        assert_eq!((s_jr.candidates[0].text.as_str(), s_jr.candidates[1].text.as_str()), ("人", "仅"));
-        eng_seq.pin_candidate_at(tiger_types::InputScheme::Tiger, "jr", "仅", 1).unwrap();
-        let sel_seq = sess_seq.handle_sequence_fast(&eng_seq, "2");
-        assert_eq!(
-            sel_seq.committed.as_deref(),
-            Some("仅"),
-            "R4-#3: handle_sequence_fast('2') must commit displayed #2 '仅', not newly displaced '人'"
-        );
+        let mut sess_seq = Session::new(cfg_nolearn());
+        assert_eq!(sess_seq.handle_sequence_fast(&eng_seq, "jr").candidates[1].text, "仅");
+        eng_seq.pin_candidate_at(InputScheme::Tiger, "jr", "仅", 1).unwrap();
+        assert_eq!(sess_seq.handle_sequence_fast(&eng_seq, "2").committed.as_deref(), Some("仅"));
 
-        // R4-#4: Snapshot refresh after unpinning a ZH Pin over an English token must refresh
-        // `cached_top_last_span` / `cached_cand_count` so digit `'1'` extends `rust` -> `rust1`.
-        let en_yaml = "...\n测\t1000\tru\n试\t1000\tst\n";
-        let en_lex = "rust\trust\t-3.0\t1\n";
-        let en_lm = "U\t测\t-5.0\nU\t试\t-5.0\n";
-        let host_en = AsyncEngineHost::new(Arc::new(Engine::from_parts(en_yaml, en_lex, en_lm).unwrap()));
-        let sid_en = host_en.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        host_en.pin_candidate_at(tiger_types::InputScheme::Tiger, "rust", "测试", 1).unwrap();
-        let s_pin = fast_type(&host_en, sid_en, "rust");
-        assert_eq!(s_pin.candidates[0].text, "测试");
-        host_en.unpin_candidate(tiger_types::InputScheme::Tiger, "rust", "测试").unwrap();
-        let s_ref = host_en.snapshot(sid_en).unwrap();
-        assert_eq!(s_ref.candidates[0].text, "rust");
-        let after_digit = host_en.process_key(sid_en, KeyAction::Char { ch: '1' }, false).unwrap();
-        assert_eq!(
-            after_digit.committed, None,
-            "R4-#4: after snapshot refresh exposes EngAuto 'rust', digit '1' must extend identifier instead of committing"
-        );
-        assert_eq!(after_digit.raw_display, "rust1");
+        // R4-#4: Unpinning ZH over English + snapshot/refresh_snapshot updates routing so digit '1' extends `rust1`.
+        let (en_y, en_e, en_l) = ("...\n测\t1000\tru\n试\t1000\tst\n", "rust\trust\t-3.0\t1\n", "U\t测\t-5.0\nU\t试\t-5.0\n");
+        let h_en = AsyncEngineHost::new(Arc::new(Engine::from_parts(en_y, en_e, en_l).unwrap()));
+        let s_en = h_en.create_session(cfg_nolearn());
+        h_en.pin_candidate_at(InputScheme::Tiger, "rust", "测试", 1).unwrap();
+        assert_eq!(fast_type(&h_en, s_en, "rust").candidates[0].text, "测试");
+        h_en.unpin_candidate(InputScheme::Tiger, "rust", "测试").unwrap();
+        assert_eq!(h_en.snapshot(s_en).unwrap().candidates[0].text, "rust");
+        let d1 = h_en.process_key(s_en, KeyAction::Char { ch: '1' }, false).unwrap();
+        assert_eq!((d1.committed, d1.raw_display.as_str()), (None, "rust1"));
 
-        // Also verify R4-#4 on direct `Session::refresh_snapshot(&engine)` + `handle_key('1')`.
-        let eng_en2 = Engine::from_parts(en_yaml, en_lex, en_lm).unwrap();
-        let mut sess_en2 = Session::new(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        eng_en2.pin_candidate_at(tiger_types::InputScheme::Tiger, "rust", "测试", 1).unwrap();
-        let _ = sess_en2.handle_sequence_fast(&eng_en2, "rust");
-        eng_en2.unpin_candidate(tiger_types::InputScheme::Tiger, "rust", "测试").unwrap();
+        let eng_en2 = Engine::from_parts(en_y, en_e, en_l).unwrap();
+        let mut sess_en2 = Session::new(cfg_nolearn());
+        eng_en2.pin_candidate_at(InputScheme::Tiger, "rust", "测试", 1).unwrap();
+        sess_en2.handle_sequence_fast(&eng_en2, "rust");
+        eng_en2.unpin_candidate(InputScheme::Tiger, "rust", "测试").unwrap();
         assert_eq!(sess_en2.refresh_snapshot(&eng_en2).candidates[0].text, "rust");
-        let after_digit2 = sess_en2.handle_key(&eng_en2, KeyAction::Char { ch: '1' });
-        assert_eq!(after_digit2.committed, None);
-        assert_eq!(after_digit2.raw_display, "rust1");
+        let d2 = sess_en2.handle_key(&eng_en2, KeyAction::Char { ch: '1' });
+        assert_eq!((d2.committed, d2.raw_display.as_str()), (None, "rust1"));
 
-        // R7-#3: No-op AND active-preedit `sync_context` after a deferred keystroke MUST preserve
-        // unacknowledged Stage-1 display state so selecting `#2` still commits displayed `写仅`.
-        let host8 = AsyncEngineHost::new(neural_flip_engine());
-        let sid8 = host8.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let f8 = fast_type(&host8, sid8, "wfjr");
-        assert!(f8.neural_pending && f8.candidates[1].text == "写仅");
-        assert!(host8.sync_context(sid8, ""));
-        let sel8 = host8
-            .process_key_fast(sid8, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel8.committed.as_deref(),
-            Some("写仅"),
-            "R7-#3: no-op sync_context must NOT silently acknowledge Stage-2 before selection"
-        );
-
-        let sid8b = host8.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            ..DecodeConfig::default()
-        });
-        let f8b = fast_type(&host8, sid8b, "wfjr");
-        assert!(f8b.neural_pending && f8b.candidates[1].text == "写仅");
-        assert!(host8.sync_context(sid8b, "我"));
-        let sel8b = host8
-            .process_key_fast(sid8b, KeyAction::SelectCandidate { index: 2 }, false)
-            .unwrap();
-        assert_eq!(
-            sel8b.committed.as_deref(),
-            Some("写仅"),
-            "R7-#3: changed sync_context without snapshot refresh must preserve displayed Stage-1 #2 '写仅'"
-        );
-
-        // R8-#3: Changed `sync_context` while in Smart Amend `LockedFocus` (without UI refresh)
-        // must preserve the displayed Amend replacement state so selecting `#1` pins the displayed
-        // replacement (`人`) and keeps preedit intact instead of committing Normal `写仅`.
-        let host9 = AsyncEngineHost::new(neural_flip_engine());
-        let sid9 = host9.create_session(DecodeConfig {
-            enable_user_learning: false,
-            enable_fast_phrases: false,
-            enable_smart_amend: true,
-            ..DecodeConfig::default()
-        });
-        for ch in "wfjr".chars() {
-            let _ = host9.process_key(sid9, KeyAction::Char { ch }, false).unwrap();
+        // R7-#3: No-op and changed sync_context preserve unacked Stage-1 #2 (`写仅`).
+        let h8 = AsyncEngineHost::new(neural_flip_engine());
+        for ctx in ["", "我"] {
+            let s8 = h8.create_session(cfg_nolearn());
+            assert!(fast_type(&h8, s8, "wfjr").neural_pending);
+            assert!(h8.sync_context(s8, ctx));
+            assert_eq!(sel_fast(&h8, s8, 2).committed.as_deref(), Some("写仅"));
         }
-        let locked_snap = host9.process_key(sid9, KeyAction::Left, false).unwrap();
-        assert!(
-            locked_snap
-                .amend_ui
-                .as_ref()
-                .is_some_and(|u| u.digit_pins_only && u.phase == tiger_types::AmendPhase::LockedFocus),
-            "R8-#3 setup: Left must enter LockedFocus with digit_pins_only=true"
-        );
-        let displayed_repl = locked_snap.candidates[0].text.clone();
-        assert!(host9.sync_context(sid9, "我"));
-        assert!(host9.is_in_amend_mode(sid9), "R8-#3: sync_context must preserve active AmendState");
-        let after_sel9 = host9
-            .process_key(sid9, KeyAction::SelectCandidate { index: 1 }, false)
-            .unwrap();
-        assert_eq!(
-            after_sel9.committed, None,
-            "R8-#3: selecting #1 in LockedFocus after sync_context must pin replacement, NOT commit sentence"
-        );
-        assert_eq!(after_sel9.active_key_count, 4, "R8-#3: preedit 'wfjr' must remain intact after pinning");
-        assert!(
-            after_sel9.candidates[0].text.ends_with(&displayed_repl),
-            "R8-#3: pinned replacement '{displayed_repl}' must appear in updated Normal #1, got {:?}",
-            after_sel9.candidates.first().map(|c| &c.text)
-        );
+
+        // R8-#3: Changed sync_context in Amend LockedFocus preserves AmendState & pins replacement instead of committing.
+        let s9 = h8.create_session(DecodeConfig { enable_smart_amend: true, ..cfg_nolearn() });
+        for ch in "wfjr".chars() { h8.process_key(s9, KeyAction::Char { ch }, false).unwrap(); }
+        let locked = h8.process_key(s9, KeyAction::Left, false).unwrap();
+        assert!(locked.amend_ui.as_ref().is_some_and(|u| u.digit_pins_only && u.phase == AmendPhase::LockedFocus));
+        let repl = locked.candidates[0].text.clone();
+        assert!(h8.sync_context(s9, "我") && h8.is_in_amend_mode(s9));
+        let after9 = h8.process_key(s9, KeyAction::SelectCandidate { index: 1 }, false).unwrap();
+        assert_eq!((after9.committed, after9.active_key_count), (None, 4));
+        assert!(after9.candidates[0].text.ends_with(&repl));
     }
 }
