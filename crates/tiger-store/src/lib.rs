@@ -810,6 +810,8 @@ pub(crate) struct HotCache {
     pub ctx_prevs_by_code: HashMap<String, HashSet<char>>,
     /// Secondary O(1) index mapping `2..=4`-key prefix `scheme_code` -> `personal_entities` keys (for Gate 2 rescue).
     pub entity_codes_by_prefix: HashMap<String, HashSet<String>>,
+    /// Secondary O(1) index mapping `(scheme, first_char)` -> `personal_entities` keys (for Tiger multi-prefix entity projection).
+    pub entity_codes_by_first_char: HashMap<(InputScheme, char), HashSet<String>>,
     pub cleared_before_epoch: u64,
     /// Global clear causal generation (bumped ONLY by `clear_habits`, never by scheme clear or single-item forget).
     pub reset_floor: u64,
@@ -1075,9 +1077,24 @@ impl HotCache {
             }
         }
         self.entity_codes_by_prefix.clear();
-        let ent_codes: Vec<String> = self.personal_entities.keys().cloned().collect();
-        for rc in ent_codes {
+        self.entity_codes_by_first_char.clear();
+        let ent_entries: Vec<(String, Vec<char>)> = self
+            .personal_entities
+            .iter()
+            .map(|(rc, by_surf)| {
+                let firsts = by_surf.keys().filter_map(|s| s.chars().next()).collect();
+                (rc.clone(), firsts)
+            })
+            .collect();
+        for (rc, firsts) in ent_entries {
             self.index_entity_prefixes(&rc);
+            let scheme = scheme_of_raw_code(&rc);
+            for ch in firsts {
+                self.entity_codes_by_first_char
+                    .entry((scheme, ch))
+                    .or_default()
+                    .insert(rc.clone());
+            }
         }
     }
 
@@ -1086,6 +1103,12 @@ impl HotCache {
         self.personal_entities.entry(raw_code.to_string()).or_default().insert(surface.to_string(), slot);
         if is_new_code {
             self.index_entity_prefixes(raw_code);
+        }
+        if let Some(first_ch) = surface.chars().next() {
+            self.entity_codes_by_first_char
+                .entry((scheme_of_raw_code(raw_code), first_ch))
+                .or_default()
+                .insert(raw_code.to_string());
         }
     }
 
@@ -1096,15 +1119,30 @@ impl HotCache {
 
     pub(crate) fn remove_personal_entity(&mut self, raw_code: &str, surface: &str) {
         let mut emptied = false;
+        let first_ch = surface.chars().next();
+        let mut still_has_first_ch = false;
         if let Some(by_surf) = self.personal_entities.get_mut(raw_code) {
             by_surf.remove(surface);
             if by_surf.is_empty() {
                 self.personal_entities.remove(raw_code);
                 emptied = true;
+            } else if let Some(fc) = first_ch {
+                still_has_first_ch = by_surf.keys().any(|s| s.starts_with(fc));
             }
         }
         if emptied {
             self.unindex_entity_prefixes(raw_code);
+        }
+        if let Some(fc) = first_ch {
+            if !still_has_first_ch {
+                let key = (scheme_of_raw_code(raw_code), fc);
+                if let Some(set) = self.entity_codes_by_first_char.get_mut(&key) {
+                    set.remove(raw_code);
+                    if set.is_empty() {
+                        self.entity_codes_by_first_char.remove(&key);
+                    }
+                }
+            }
         }
     }
 
@@ -1742,6 +1780,128 @@ impl HotCache {
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    #[inline]
+    pub(crate) fn lookup_personal_entities_by_prefix(
+        &self,
+        prefix_key: &str,
+        tick: u64,
+        hl: u64,
+    ) -> Vec<(String, String, f64, u32)> {
+        let Some(ent_codes) = self.entity_codes_by_prefix.get(prefix_key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String, f64, u32)> = Vec::new();
+        for ent_rc in ent_codes {
+            if let Some(by_surf) = self.personal_entities.get(ent_rc) {
+                for (surf, s) in by_surf {
+                    if s.confirmations > 0 && s.weight > 0.0 {
+                        let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)
+                            .clamp(0.0, MAX_ENTITY_WEIGHT);
+                        if d > 1e-6 {
+                            out.push((ent_rc.clone(), surf.clone(), d, s.confirmations));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
+    pub(crate) fn lookup_personal_entities_by_first_chars(
+        &self,
+        scheme: InputScheme,
+        first_chars: &[char],
+        tick: u64,
+        hl: u64,
+    ) -> Vec<(String, String, f64, u32)> {
+        if first_chars.is_empty() || self.entity_codes_by_first_char.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, String, f64, u32)> = Vec::new();
+        for &fc in first_chars {
+            let Some(ent_codes) = self.entity_codes_by_first_char.get(&(scheme, fc)) else {
+                continue;
+            };
+            for ent_rc in ent_codes {
+                if let Some(by_surf) = self.personal_entities.get(ent_rc) {
+                    for (surf, s) in by_surf {
+                        if !surf.starts_with(fc) || s.confirmations == 0 || s.weight <= 0.0 {
+                            continue;
+                        }
+                        let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)
+                            .clamp(0.0, MAX_ENTITY_WEIGHT);
+                        if d > 1e-6 && !out.iter().any(|(rc, sf, _, _)| rc == ent_rc && sf == surf) {
+                            out.push((ent_rc.clone(), surf.clone(), d, s.confirmations));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
+    pub(crate) fn list_personal_entities(&self, tick: u64, hl: u64) -> Vec<(String, String, u32, f64)> {
+        let mut out: Vec<(String, String, u32, f64)> = Vec::new();
+        for (rc, by_surf) in &self.personal_entities {
+            for (surf, s) in by_surf {
+                if s.confirmations > 0 && s.weight > 0.0 {
+                    let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)
+                        .clamp(0.0, MAX_ENTITY_WEIGHT);
+                    if d > 1e-6 {
+                        out.push((rc.clone(), surf.clone(), s.confirmations, d));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
+    pub(crate) fn list_active_draft_phrases(&self, tick: u64) -> Vec<(String, String, u32, f64)> {
+        let mut ranked: Vec<(String, String, u32, f64, u64)> = Vec::new();
+        for (rc, by_surf) in &self.draft_phrases {
+            let perm = self.personal_entities.get(rc);
+            for (surf, s) in by_surf {
+                if s.hits > 0
+                    && tick.saturating_sub(s.last_tick) <= DRAFT_TTL_TICKS
+                    && !perm.is_some_and(|pm| {
+                        pm.get(surf.as_str())
+                            .is_some_and(|p| p.confirmations > 0 && p.weight > 0.0)
+                    })
+                {
+                    ranked.push((rc.clone(), surf.clone(), s.hits, s.pending_jump, s.last_tick));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        ranked
+            .into_iter()
+            .map(|(rc, surf, hits, pending_jump, _)| (rc, surf, hits, pending_jump))
+            .collect()
     }
 
     #[inline]
@@ -2445,6 +2605,7 @@ impl HotCache {
         self.reject_tail_max_len.clear();
         self.personal_entities.clear();
         self.entity_codes_by_prefix.clear();
+        self.entity_codes_by_first_char.clear();
         self.draft_phrases.clear();
         let (eff_ce, eff_rf) = floor_max(self.cleared_before_epoch, self.reset_floor, cleared_at, reset_floor);
         self.cleared_before_epoch = eff_ce.min(MAX_PERSISTENT_U64);
@@ -3100,6 +3261,7 @@ pub struct UserStore {
     commit_tick: AtomicU64,
     has_multichar_rejects: AtomicBool,
     has_learning_state: AtomicBool,
+    has_personal_entities: AtomicBool,
     has_candidate_overrides: AtomicBool,
     has_global_mohu_hides: AtomicBool,
 }
@@ -3111,6 +3273,7 @@ impl UserStore {
             let o = store::SqliteBackend::open(db_path)?;
             let has_mc = !o.cache.reject_tail_max_len.is_empty();
             let has_ls = o.cache.has_any_learning_state();
+            let has_pe = !o.cache.personal_entities.is_empty();
             let has_ov = o.cache.active_override_count() > 0;
             let has_gmh = o.cache.has_active_global_mohu_hides();
             Ok(Self {
@@ -3119,6 +3282,7 @@ impl UserStore {
                 revision: AtomicU64::new(1), override_revision: AtomicU64::new(1), commit_tick: AtomicU64::new(o.initial_tick),
                 has_multichar_rejects: AtomicBool::new(has_mc),
                 has_learning_state: AtomicBool::new(has_ls),
+                has_personal_entities: AtomicBool::new(has_pe),
                 has_candidate_overrides: AtomicBool::new(has_ov),
                 has_global_mohu_hides: AtomicBool::new(has_gmh),
             })
@@ -3133,6 +3297,7 @@ impl UserStore {
             let o = store::SqliteBackend::open_in_memory()?;
             let has_mc = !o.cache.reject_tail_max_len.is_empty();
             let has_ls = o.cache.has_any_learning_state();
+            let has_pe = !o.cache.personal_entities.is_empty();
             let has_ov = o.cache.active_override_count() > 0;
             let has_gmh = o.cache.has_active_global_mohu_hides();
             Ok(Self {
@@ -3141,6 +3306,7 @@ impl UserStore {
                 revision: AtomicU64::new(1), override_revision: AtomicU64::new(1), commit_tick: AtomicU64::new(o.initial_tick),
                 has_multichar_rejects: AtomicBool::new(has_mc),
                 has_learning_state: AtomicBool::new(has_ls),
+                has_personal_entities: AtomicBool::new(has_pe),
                 has_candidate_overrides: AtomicBool::new(has_ov),
                 has_global_mohu_hides: AtomicBool::new(has_gmh),
             })
@@ -3153,6 +3319,7 @@ impl UserStore {
                 cache: RwLock::new(HotCache::default()), revision: AtomicU64::new(1), override_revision: AtomicU64::new(1), commit_tick: AtomicU64::new(0),
                 has_multichar_rejects: AtomicBool::new(false),
                 has_learning_state: AtomicBool::new(false),
+                has_personal_entities: AtomicBool::new(false),
                 has_candidate_overrides: AtomicBool::new(false),
                 has_global_mohu_hides: AtomicBool::new(false),
             })
@@ -3165,6 +3332,8 @@ impl UserStore {
             .store(!cache.reject_tail_max_len.is_empty(), Ordering::Release);
         self.has_learning_state
             .store(cache.has_any_learning_state(), Ordering::Release);
+        self.has_personal_entities
+            .store(!cache.personal_entities.is_empty(), Ordering::Release);
         self.has_candidate_overrides
             .store(cache.active_override_count() > 0, Ordering::Release);
         self.has_global_mohu_hides
@@ -3476,9 +3645,69 @@ impl UserStore {
 
     #[inline]
     pub fn lookup_personal_entities_with_half_life_ticks(&self, raw_code: &str, half_life_ticks: u64) -> Vec<(String, f64, u32)> {
-        if raw_code.is_empty() { return Vec::new(); }
+        if raw_code.is_empty() || !self.has_personal_entities.load(Ordering::Acquire) { return Vec::new(); }
         let tick = self.commit_tick();
         self.cache.read().unwrap_or_else(|p| p.into_inner()).lookup_personal_entities(raw_code, tick, half_life_ticks)
+    }
+
+    #[inline]
+    pub fn lookup_personal_entities_by_first2_prefix_with_half_life_ticks(
+        &self,
+        prefix_key: &str,
+        half_life_ticks: u64,
+    ) -> Vec<(String, String, f64, u32)> {
+        if prefix_key.is_empty() || !self.has_personal_entities.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let tick = self.commit_tick();
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .lookup_personal_entities_by_prefix(prefix_key, tick, half_life_ticks)
+    }
+
+    #[inline]
+    pub fn lookup_personal_entities_by_first_chars_with_half_life_ticks(
+        &self,
+        scheme: InputScheme,
+        first_chars: &[char],
+        half_life_ticks: u64,
+    ) -> Vec<(String, String, f64, u32)> {
+        if first_chars.is_empty() || !self.has_personal_entities.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let tick = self.commit_tick();
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .lookup_personal_entities_by_first_chars(scheme, first_chars, tick, half_life_ticks)
+    }
+
+    pub fn list_personal_entities_with_half_life_ticks(
+        &self,
+        half_life_ticks: u64,
+    ) -> Vec<(String, String, u32, f64)> {
+        if !self.has_personal_entities.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let tick = self.commit_tick();
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_personal_entities(tick, half_life_ticks)
+    }
+
+    pub fn list_active_draft_phrases(&self) -> Vec<(String, String, u32, f64)> {
+        let tick = self.commit_tick();
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_active_draft_phrases(tick)
+    }
+
+    #[inline]
+    pub fn has_any_personal_entities(&self) -> bool {
+        self.has_personal_entities.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -5417,5 +5646,91 @@ mod tests {
         assert!(!reopened.is_candidate_hidden(InputScheme::MohuZrm, "dema", "代码"));
         assert!(ents_def(&reopened, "mohu_zrm:dama").is_empty());
         assert!(ents_def(&reopened, "mohu_zrm:dema").is_empty());
+    }
+
+    #[test]
+    fn prefix_entity_lookup_and_readonly_listings_stay_consistent_across_mutations() {
+        let db = TempDb::new("prefix_entity_and_lists");
+        {
+            let store = UserStore::open(db.path()).unwrap();
+            assert!(!store.has_any_personal_entities());
+            assert!(store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+            assert!(store.list_personal_entities_with_half_life_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+            assert!(store.list_active_draft_phrases().is_empty());
+
+            // Insert Tiger & MohuZrm confirmed personal entities.
+            let undo_t = store.record_personal_entity("ljhhhxhh", "茶夹心卷", Some(3.0));
+            store.record_personal_entity("ljabcd", "茶室馆", Some(1.0));
+            store.record_personal_entity("mohu_zrm:iajx", "茶夹", Some(2.5));
+            assert!(store.has_any_personal_entities());
+
+            // Prefix lookup returns matching scheme-scoped entities sorted by decayed weight desc.
+            let tiger_hits = store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(tiger_hits.len(), 2);
+            assert_eq!((tiger_hits[0].0.as_str(), tiger_hits[0].1.as_str(), tiger_hits[0].3), ("ljhhhxhh", "茶夹心卷", 1));
+            assert_eq!((tiger_hits[1].0.as_str(), tiger_hits[1].1.as_str(), tiger_hits[1].3), ("ljabcd", "茶室馆", 1));
+            assert!(tiger_hits[0].2 > tiger_hits[1].2);
+
+            let mohu_hits = store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("mohu_zrm:ia", DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(mohu_hits.len(), 1);
+            assert_eq!((mohu_hits[0].0.as_str(), mohu_hits[0].1.as_str()), ("mohu_zrm:iajx", "茶夹"));
+            assert!(store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("ia", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
+
+            // list_personal_entities_with_half_life_ticks sorted by weight desc.
+            let listed_ents = store.list_personal_entities_with_half_life_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(listed_ents.len(), 3);
+            assert_eq!(listed_ents[0].1, "茶夹心卷");
+            assert_eq!(listed_ents[1].1, "茶夹");
+            assert_eq!(listed_ents[2].1, "茶室馆");
+
+            // Revert removes entry from both personal_entities and entity_codes_by_prefix.
+            store.revert_commit_with_half_life_ticks(&undo_t, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            let after_revert = store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(after_revert.len(), 1);
+            assert_eq!(after_revert[0].1, "茶室馆");
+
+            // Re-insert and verify forget removes prefix entry too.
+            store.record_personal_entity("ljhhhxhh", "茶夹心卷", Some(3.0));
+            store.forget_habit_for_scheme("茶室馆", Some(InputScheme::Tiger)).unwrap();
+            let after_forget = store.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(after_forget.len(), 1);
+            assert_eq!(after_forget[0].1, "茶夹心卷");
+
+            // Sync import indexes entity prefixes cleanly.
+            let peer = UserStore::open_in_memory().unwrap();
+            let snap = store.export_sync_snapshot();
+            peer.import_sync_snapshot(&snap).unwrap();
+            let peer_hits = peer.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(peer_hits.len(), 1);
+            assert_eq!(peer_hits[0].1, "茶夹心卷");
+
+            // Active draft phrases list ordering by (hits, last_tick) desc + TTL filtering.
+            store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(2.0), DEFAULT_HABIT_HALF_LIFE_TICKS);
+            store.advance_commit_ticks(5);
+            store.record_draft_or_promote_with_half_life_ticks("mohu_zrm:qidjwuyu", "奇蛋物语", Some(1.5), DEFAULT_HABIT_HALF_LIFE_TICKS);
+            let drafts = store.list_active_draft_phrases();
+            assert_eq!(drafts.len(), 2);
+            assert_eq!((drafts[0].0.as_str(), drafts[0].2), ("mohu_zrm:qidjwuyu", 1));
+            assert_eq!((drafts[1].0.as_str(), drafts[1].2), ("mztcqnsw", 1));
+
+            store.flush_checked().unwrap();
+        }
+        // Reopen from SQLite rebuilds prefix index and preserves listings.
+        let reopened = UserStore::open(db.path()).unwrap();
+        assert!(reopened.has_any_personal_entities());
+        let hits = reopened.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].0.as_str(), hits[0].1.as_str()), ("ljhhhxhh", "茶夹心卷"));
+
+        // Advancing ticks past TTL expires drafts; extreme decay filters expired personal entities.
+        reopened.advance_commit_ticks(DRAFT_TTL_TICKS + 10);
+        assert!(reopened.list_active_draft_phrases().is_empty());
+        assert!(reopened.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", 1).is_empty());
+        assert!(reopened.list_personal_entities_with_half_life_ticks(1).is_empty());
+
+        // Clear removes everything and resets atomic flag.
+        reopened.clear_habits(false, false).unwrap();
+        assert!(!reopened.has_any_personal_entities());
+        assert!(reopened.lookup_personal_entities_by_first2_prefix_with_half_life_ticks("lj", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
     }
 }

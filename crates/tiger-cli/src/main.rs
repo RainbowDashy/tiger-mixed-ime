@@ -601,7 +601,11 @@ fn cmd_packs(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn print_habits_summary(summary: &UserStoreSummary) {
+fn print_habits_summary(
+    summary: &UserStoreSummary,
+    entities: &[(String, String, u32, f64)],
+    drafts: &[(String, String, u32, f64)],
+) {
     println!("Personal habit store : {}", summary.db_path);
     println!("Commit tick          : {} | WAL: {}", summary.commit_tick, summary.wal_enabled);
     println!(
@@ -613,15 +617,35 @@ fn print_habits_summary(summary: &UserStoreSummary) {
         summary.custom_phrase_count,
         summary.notebook_count
     );
-    if summary.top_habits.is_empty() {
+    if summary.top_habits.is_empty() && entities.is_empty() && drafts.is_empty() {
         println!("  (no learned habits recorded)");
-    } else {
+        return;
+    }
+    if !summary.top_habits.is_empty() {
         println!("Top learned habits:");
         for h in &summary.top_habits {
             let ctx = if h.context_prev.is_empty() { "-" } else { h.context_prev.as_str() };
             println!(
                 "  code={:<8} ctx={:<4} surface={:<12} pos={} lock={} neg={} delta={:+.3}",
                 h.raw_code, ctx, h.surface, h.pos_hits, h.locked_hits, h.neg_hits, h.net_delta
+            );
+        }
+    }
+    if !entities.is_empty() {
+        println!("Personal entities ({}):", entities.len());
+        for (raw_code, surface, confirmations, weight) in entities {
+            println!(
+                "  code={:<12} surface={:<12} confirmations={} weight={:.3}",
+                raw_code, surface, confirmations, weight
+            );
+        }
+    }
+    if !drafts.is_empty() {
+        println!("Active draft phrases ({}):", drafts.len());
+        for (raw_code, surface, hits, pending_jump) in drafts {
+            println!(
+                "  code={:<12} surface={:<12} hits={} pending_jump={:.3}",
+                raw_code, surface, hits, pending_jump
             );
         }
     }
@@ -644,7 +668,11 @@ fn cmd_habits(args: &[String]) -> Result<(), String> {
             let resolved_user_dir = resolve_cli_user_dir(parsed.user_dir.as_deref(), &parsed.data_dir);
             let persisted = load_persisted_config(&resolved_user_dir);
             let store = UserStore::open(&resolved_user_dir.join("user_habits.db"))?;
-            print_habits_summary(&store.summary_with_half_life_ticks(persisted.habit_half_life_ticks));
+            let hl = persisted.habit_half_life_ticks;
+            let summary = store.summary_with_half_life_ticks(hl);
+            let entities = store.list_personal_entities_with_half_life_ticks(hl);
+            let drafts = store.list_active_draft_phrases();
+            print_habits_summary(&summary, &entities, &drafts);
             Ok(())
         }
         "forget" => {
@@ -861,6 +889,14 @@ mod tests {
         assert!(load_persisted_config(&user_dir).enabled_packs.is_empty());
 
         cmd_habits(&["list".into(), "--data-dir".into(), d.clone(), "--user-dir".into(), u.clone(), "--offline".into()]).expect("offline habits list");
+        // Verify habits list works cleanly when personal entities and active draft phrases exist.
+        {
+            let store = UserStore::open(&user_dir.join("user_habits.db")).unwrap();
+            store.record_personal_entity("ljhhhxhh", "茶夹心卷", Some(3.0));
+            store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(2.0), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+            store.flush_checked().unwrap();
+        }
+        cmd_habits(&["list".into(), "--data-dir".into(), d.clone(), "--user-dir".into(), u.clone(), "--offline".into()]).expect("offline habits list with entities and drafts");
         cmd_habits(&["forget".into(), "虎".into(), "--data-dir".into(), d, "--user-dir".into(), u, "--offline".into()]).expect("offline habits forget");
 
         assert_eq!(resolve_data_dir_value(Some(std::ffi::OsStr::new("   "))), PathBuf::from(DEFAULT_DATA_DIR));
