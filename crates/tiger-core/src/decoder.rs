@@ -2188,6 +2188,7 @@ fn decode_lattice_impl(
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 });
             }
         }
@@ -2215,7 +2216,7 @@ fn decode_lattice_impl(
         candidates.push(CandidateView {
             text, score: h.score, confidence, comment, spans, consumed_keys: total_keys,
             diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: h.is_regime_fallback,
-            genuine_score: h.genuine_score,
+            genuine_score: h.genuine_score, is_synthetic_draft: false,
         });
     }
     candidates.extend(partial_candidates);
@@ -2367,6 +2368,7 @@ fn apply_fast_phrases(
         amend_span_index: None,
         is_regime_fallback: false,
         genuine_score: None,
+        is_synthetic_draft: false,
     };
 
     let pin1_entries: Vec<&str> = entries.iter().filter(|e| e.pin_slot == 1).map(|e| e.text.as_str()).collect();
@@ -2636,6 +2638,7 @@ fn synthesize_pinned_candidate(
         amend_span_index: None,
         is_regime_fallback: false,
         genuine_score: None,
+        is_synthetic_draft: false,
     }
 }
 
@@ -2886,6 +2889,7 @@ fn decode_standalone_pinyin(
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }]
     } else {
         let sum_exp = (0..py_cands.len()).map(|i| (-0.42 * (i as f64)).exp()).sum::<f64>().max(1e-12);
@@ -2919,6 +2923,7 @@ fn decode_standalone_pinyin(
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 }
             })
             .collect()
@@ -2960,6 +2965,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }]
     } else {
         let sum_exp = (0..syms.len()).map(|i| (-(i as f64) * 0.6).exp()).sum::<f64>().max(1e-12);
@@ -2990,6 +2996,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 }
             })
             .collect()
@@ -5272,6 +5279,7 @@ fn inject_embedded_draft_runner_up(
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: true,
         },
     };
     candidates.insert(1, inserted);

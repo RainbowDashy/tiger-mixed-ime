@@ -250,7 +250,7 @@ fn gate_post_decode_traditional_filter_and_dedup() {
 
     let mk = |text: &str, score: f64| CandidateView {
         text: text.into(), score, confidence: 0.5, comment: None, consumed_keys: 2,
-        diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false, genuine_score: None,
+        diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: false, genuine_score: None, is_synthetic_draft: false,
         spans: vec![SpanDebug {
             raw_code: "wf".into(), surface: text.into(), kind: SpanKind::Primary2, dict_rank: 1,
             lm_score: score, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,

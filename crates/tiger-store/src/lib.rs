@@ -1913,6 +1913,28 @@ impl HotCache {
     }
 
     #[inline]
+    pub(crate) fn active_draft_pending_jump(
+        &self,
+        raw_code: &str,
+        surface: &str,
+        tick: u64,
+        regime_tag: u8,
+    ) -> Option<f64> {
+        let s = self.draft_phrases.get(raw_code)?.get(surface)?;
+        if s.hits == 0 || tick.saturating_sub(s.last_tick) > DRAFT_TTL_TICKS {
+            return None;
+        }
+        if !s.pending_jump.is_finite() || s.pending_jump <= 0.0 {
+            return None;
+        }
+        Some(if s.regime_tag == regime_tag {
+            s.pending_jump
+        } else {
+            s.pending_jump.min(CROSS_REGIME_JUMP_CAP_NATS)
+        })
+    }
+
+    #[inline]
     pub(crate) fn lookup_draft_phrases(&self, raw_code: &str, tick: u64) -> Vec<EntityLookupEntry> {
         let Some(by_surf) = self.draft_phrases.get(raw_code) else { return Vec::new() };
         let perm = self.personal_entities.get(raw_code);
@@ -3730,6 +3752,24 @@ impl UserStore {
         if raw_code.is_empty() || surface.is_empty() { return false; }
         let tick = self.commit_tick().saturating_add(tick_offset);
         self.cache.read().unwrap_or_else(|p| p.into_inner()).has_active_draft(raw_code, surface, tick)
+    }
+
+    #[inline]
+    pub fn active_draft_pending_jump_at_offset(
+        &self,
+        raw_code: &str,
+        surface: &str,
+        tick_offset: u64,
+        regime_tag: u8,
+    ) -> Option<f64> {
+        if raw_code.is_empty() || surface.is_empty() {
+            return None;
+        }
+        let tick = self.commit_tick().saturating_add(tick_offset);
+        self.cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_draft_pending_jump(raw_code, surface, tick, regime_tag)
     }
 
     #[inline]

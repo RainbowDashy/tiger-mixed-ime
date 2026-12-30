@@ -3390,7 +3390,9 @@ impl Session {
         };
         let override_total_jump = if effective_is_override {
             if chosen.genuine_score.is_none()
-                && (chosen.is_regime_fallback || baseline_cand.is_some_and(|b| b.is_regime_fallback))
+                && (chosen.is_regime_fallback
+                    || chosen.is_synthetic_draft
+                    || baseline_cand.is_some_and(|b| b.is_regime_fallback))
             {
                 2.2
             } else {
@@ -4955,6 +4957,7 @@ impl Session {
                         amend_span_index: Some(c.span_index),
                         is_regime_fallback: false,
                         genuine_score: None,
+                        is_synthetic_draft: false,
                     }
                 })
                 .collect();
@@ -5000,6 +5003,7 @@ impl Session {
                             amend_span_index: Some(*span_index),
                             is_regime_fallback: false,
                             genuine_score: None,
+                            is_synthetic_draft: false,
                         }
                     })
                     .collect();
@@ -5511,7 +5515,21 @@ impl<'a> CommitLearningPlanner<'a> {
                 }
                 if !(baseline_diff.is_some() || pending_diff.is_some() || had_long_code || amend_diff.is_some()) { continue; }
                 let incoming_jump = if baseline_diff.is_some() {
-                    Some(self.override_total_jump)
+                    if self.chosen.genuine_score.is_none() && self.chosen.is_synthetic_draft {
+                        let staged_jump = self
+                            .engine
+                            .store
+                            .active_draft_pending_jump_at_offset(
+                                &canon_key,
+                                &surf_buf,
+                                1,
+                                self.regime_tag,
+                            )
+                            .unwrap_or(0.0);
+                        Some(staged_jump.max(2.2))
+                    } else {
+                        Some(self.override_total_jump)
+                    }
                 } else if amend_diff.is_some() {
                     Some(amend_info.as_ref().and_then(|(_, g)| *g).map_or(2.2, |g| (g + 0.65).clamp(1.0, 5.5)))
                 } else if pending_diff.is_some() {
