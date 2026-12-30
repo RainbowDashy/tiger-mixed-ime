@@ -30,8 +30,8 @@ use crate::dict::TigerDict;
 use crate::learning::{
     engine_regime_tag, expand_single_char_diverging_window, extract_canonical_2code,
     extract_canonical_2code_sequence, fill_canonical_2code, is_cjk_tiger_span_kind,
-    is_symmetry_only_diff, normalize_bare_code, same_symmetry_group, single_cjk_char,
-    AcceptedAmendSummary, AmendCorrection, LearningWriteGate,
+    is_symmetry_only_diff, normalize_bare_code, resolve_entity_boundary, same_symmetry_group,
+    single_cjk_char, strip_scheme_prefix, AcceptedAmendSummary, AmendCorrection, LearningWriteGate,
 };
 use crate::lexicon::EnglishLexicon;
 use crate::lm::is_cjk_char;
@@ -815,6 +815,9 @@ pub struct Session {
     readonly_store: bool,
     amend_session: Option<AmendSession>,
     pinned_patches: Vec<PinnedPatch>,
+    /// Initial un-pinned `#1` spans captured before the first Smart Amend patch in this composition,
+    /// used to reconstruct true pre-amend rejected text when multiple patches overlap or chain.
+    amend_initial_base_spans: Option<Vec<SpanDebug>>,
     pending_aux2_resolve: Option<PendingAux2Resolve>,
     last_closed_by_aux2: Option<ClosedAux2Undo>,
     amend_warning: Option<String>,
@@ -854,6 +857,7 @@ impl Session {
             readonly_store: false,
             amend_session: None,
             pinned_patches: Vec::new(),
+            amend_initial_base_spans: None,
             pending_aux2_resolve: None,
             last_closed_by_aux2: None,
             amend_warning: None,
@@ -910,6 +914,7 @@ impl Session {
         self.amend_session = None;
         self.pending_refined_aux1 = None;
         self.pinned_patches.clear();
+        self.amend_initial_base_spans = None;
         self.pending_aux2_resolve = None;
         self.last_closed_by_aux2 = None;
         self.amend_warning = None;
@@ -977,6 +982,9 @@ impl Session {
             self.displayed_context_stale = false;
             if let Some(patches) = prd.resolved_patches {
                 self.pinned_patches = patches;
+                if self.pinned_patches.is_empty() {
+                    self.amend_initial_base_spans = None;
+                }
                 self.pending_aux2_resolve = None;
             }
         }
@@ -988,6 +996,9 @@ impl Session {
         if self.pending_refined.as_ref().is_some_and(|p| p.revision == self.revision && p.resolved_patches.is_some()) {
             if let Some(patches) = self.pending_refined.as_mut().and_then(|p| p.resolved_patches.take()) {
                 self.pinned_patches = patches;
+                if self.pinned_patches.is_empty() {
+                    self.amend_initial_base_spans = None;
+                }
                 self.pending_aux2_resolve = None;
             }
         }
@@ -1249,6 +1260,9 @@ impl Session {
                         return false;
                     }
                     self.pinned_patches = resolved.resolved_patches;
+                    if self.pinned_patches.is_empty() {
+                        self.amend_initial_base_spans = None;
+                    }
                     self.pending_aux2_resolve = None;
                 }
                 self.refined_exact_cache = Some(exact_cache);
@@ -1632,6 +1646,9 @@ impl Session {
                     let (ClosedAux2Undo::Global { prev_pinned_patches, .. }
                         | ClosedAux2Undo::Locked { prev_pinned_patches, .. }) = undo;
                     self.pinned_patches = prev_pinned_patches;
+                    if self.pinned_patches.is_empty() {
+                        self.amend_initial_base_spans = None;
+                    }
                     self.pending_aux2_resolve = None;
                     self.pending_refined = None;
                     self.page_index = 0;
@@ -2154,6 +2171,7 @@ impl Session {
         if !self.pinned_patches.is_empty() && decoded.surviving_amend_constraints < self.pinned_patches.len() {
             self.pinned_patches.truncate(decoded.surviving_amend_constraints);
             if self.pinned_patches.is_empty() {
+                self.amend_initial_base_spans = None;
                 self.pending_aux2_resolve = None;
             }
         }
@@ -2548,6 +2566,9 @@ impl Session {
                     prev_base_used_two_code,
                 } => {
                     self.pinned_patches = prev_pinned_patches;
+                    if self.pinned_patches.is_empty() {
+                        self.amend_initial_base_spans = None;
+                    }
                     let needs_refine = defer_neural_on_preedit
                         && engine.has_neural()
                         && !prev_aux1_refined
@@ -2574,6 +2595,9 @@ impl Session {
                     prev_base_used_two_code,
                 } => {
                     self.pinned_patches = prev_pinned_patches;
+                    if self.pinned_patches.is_empty() {
+                        self.amend_initial_base_spans = None;
+                    }
                     let char_cands = self.build_focus_cands(
                         engine, &prev_base_decode, &prev_plan_a, focus_span_index, &prev_locked_aux, true,
                     );
@@ -2600,6 +2624,9 @@ impl Session {
             } else if !self.pinned_patches.is_empty() || self.pending_aux2_resolve.is_some() {
                 let new_total_keys: usize = self.atoms.iter().map(|&a| atom_key_count(a)).sum();
                 self.pinned_patches.retain(|p| p.raw_key_range.end <= new_total_keys);
+                if self.pinned_patches.is_empty() {
+                    self.amend_initial_base_spans = None;
+                }
                 for p in &mut self.pinned_patches {
                     if p.cascade_merge.as_ref().is_some_and(|cm| cm.merged_raw_range.end > new_total_keys) {
                         p.cascade_merge = None;
@@ -3265,7 +3292,8 @@ impl Session {
             }
             return String::new();
         };
-        let patches_for_this = self.take_or_rebase_pinned_patches(chosen.consumed_keys, is_partial_commit);
+        let (patches_for_this, initial_base_spans) =
+            self.take_or_rebase_pinned_patches(chosen.consumed_keys, is_partial_commit);
         let mut pending_amends = self.take_or_rebase_pending_amends(chosen.spans.len(), is_partial_commit);
 
         let chosen_is_fast = chosen.spans.iter().any(|sp| sp.kind == SpanKind::FastPhrase);
@@ -3383,7 +3411,11 @@ impl Session {
 
         if !chosen_is_fast && !patches_for_this.is_empty() {
             pending_amends.extend(project_pinned_patches_to_amends(
-                &patches_for_this, &chosen.spans, effective_scheme, regime_tag,
+                &patches_for_this,
+                &chosen.spans,
+                initial_base_spans.as_deref(),
+                effective_scheme,
+                regime_tag,
             ));
         }
 
@@ -3502,7 +3534,9 @@ impl Session {
                 chosen_simplified_text: &chosen_simplified_text, effective_is_override,
                 top1_score_gap, override_total_jump, regime_tag, matched_pending, pending_exact_raw,
                 pending_canon_seq: pending_canon_seq.as_deref(), chosen_canon_seq: chosen_canon_seq.as_deref(),
-                patches_for_this: &patches_for_this, span_differs_from_top1: &span_differs_from_top1,
+                patches_for_this: &patches_for_this,
+                amend_initial_base_spans: initial_base_spans.as_deref(),
+                span_differs_from_top1: &span_differs_from_top1,
                 full_override_sym_only, full_pending_sym_only,
                 planned: Vec::new(), next_slot_order: 0,
                 amended_span_mask: vec![false; n], promoted_draft_mask: vec![false; n],
@@ -3599,15 +3633,20 @@ impl Session {
         summary.zh_span_count >= min_zh
     }
 
-    fn take_or_rebase_pinned_patches(&mut self, consumed_keys: usize, is_partial: bool) -> Vec<PinnedPatch> {
+    fn take_or_rebase_pinned_patches(
+        &mut self,
+        consumed_keys: usize,
+        is_partial: bool,
+    ) -> (Vec<PinnedPatch>, Option<Vec<SpanDebug>>) {
         let all = std::mem::take(&mut self.pinned_patches);
+        let initial_base = self.amend_initial_base_spans.take();
         self.amend_session = None;
         self.pending_refined_aux1 = None;
         self.pending_aux2_resolve = None;
         self.last_closed_by_aux2 = None;
         self.amend_warning = None;
         if !is_partial {
-            return all;
+            return (all, initial_base);
         }
         let (mut for_this, mut kept) = (Vec::new(), Vec::new());
         for mut p in all {
@@ -3628,8 +3667,21 @@ impl Session {
                 kept.push(p);
             }
         }
+        let base_for_this = if let Some(base) = initial_base {
+            let ivs = compute_span_key_intervals(&base);
+            if let Some(split_idx) = ivs.iter().position(|iv| iv.end == consumed_keys).map(|i| i + 1) {
+                if !kept.is_empty() && split_idx < base.len() {
+                    self.amend_initial_base_spans = Some(base[split_idx..].to_vec());
+                }
+                Some(base[..split_idx].to_vec())
+            } else {
+                Some(base)
+            }
+        } else {
+            None
+        };
         self.pinned_patches = kept;
-        for_this
+        (for_this, base_for_this)
     }
 
     fn detect_base_used_two_code(
@@ -3691,6 +3743,9 @@ impl Session {
             return None;
         };
         self.pinned_patches = patches;
+        if self.pinned_patches.is_empty() {
+            self.amend_initial_base_spans = None;
+        }
         self.pending_aux2_resolve = None;
         self.refined_exact_cache = None;
         meta
@@ -3932,6 +3987,11 @@ impl Session {
             &self.pinned_patches, base_top1, &base_decode.candidates, base_decode.active_key_count,
             target_raw_range, preferred_char, aux_len, preserve_two_code_regime,
         );
+        if self.amend_initial_base_spans.is_none() && self.pinned_patches.is_empty() && !patches.is_empty() {
+            self.amend_initial_base_spans = Some(base_top1.spans.clone());
+        } else if patches.is_empty() {
+            self.amend_initial_base_spans = None;
+        }
         self.pinned_patches = patches;
         self.pending_aux2_resolve = None;
         if clear_aux2_undo {
@@ -4737,6 +4797,21 @@ impl Session {
             }
         }
         self.pinned_patches = shifted_patches;
+        if self.pinned_patches.is_empty() {
+            self.amend_initial_base_spans = None;
+        } else if let Some(base) = self.amend_initial_base_spans.take() {
+            let b_ivs = compute_span_key_intervals(&base);
+            let lo = b_ivs.iter().position(|iv| iv.start == del_range.start);
+            let hi = b_ivs.iter().position(|iv| iv.end == del_range.end).map(|i| i + 1);
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                if lo < hi {
+                    let mut rebuilt = Vec::with_capacity(base.len() - (hi - lo));
+                    rebuilt.extend_from_slice(&base[..lo]);
+                    rebuilt.extend_from_slice(&base[hi..]);
+                    self.amend_initial_base_spans = Some(rebuilt);
+                }
+            }
+        }
 
         let eff_cancel = if defer_neural_on_preedit && engine.has_neural() {
             Some(skip_neural_token())
@@ -5038,6 +5113,7 @@ struct CommitLearningPlanner<'a> {
     pending_canon_seq: Option<&'a [([u8; 2], char)]>,
     chosen_canon_seq: Option<&'a [([u8; 2], char)]>,
     patches_for_this: &'a [PinnedPatch],
+    amend_initial_base_spans: Option<&'a [SpanDebug]>,
     span_differs_from_top1: &'a [bool],
     full_override_sym_only: bool,
     full_pending_sym_only: bool,
@@ -5141,6 +5217,20 @@ impl<'a> CommitLearningPlanner<'a> {
         })
     }
 
+    fn aligned_amend_initial_surface_for_range(&self, range: &Range<usize>) -> Option<String> {
+        let base_spans = self.amend_initial_base_spans?;
+        if range.is_empty() || range.end > self.chosen_intervals.len() || base_spans.is_empty() {
+            return None;
+        }
+        let base_ivs = compute_span_key_intervals(base_spans);
+        let (raw_lo, raw_hi) = (self.chosen_intervals[range.start].0, self.chosen_intervals[range.end - 1].1);
+        let b_lo = base_ivs.iter().position(|iv| iv.start == raw_lo)?;
+        let b_hi = base_ivs.iter().position(|iv| iv.end == raw_hi)? + 1;
+        (b_lo < b_hi).then(|| {
+            base_spans[b_lo..b_hi].iter().map(|sp| sp.surface.as_str()).collect()
+        })
+    }
+
     fn amend_pre_surface_for_range(&self, range: Range<usize>) -> Option<(String, Option<f64>)> {
         if self.patches_for_this.is_empty() || range.is_empty() || range.end > self.chosen_intervals.len() {
             return None;
@@ -5159,31 +5249,111 @@ impl<'a> CommitLearningPlanner<'a> {
         }
         if inside.is_empty() { return None; }
         inside.sort_by_key(|(sr, _, _)| (sr.start, sr.end));
-        let (mut pre, mut cur_surf, mut max_gap, mut cursor) = (String::new(), String::new(), None::<f64>, range.start);
-        for (sr, rej, gap) in inside {
+        let max_gap = inside
+            .iter()
+            .filter_map(|(_, _, gap)| gap.filter(|g| g.is_finite() && *g >= 0.0))
+            .fold(None::<f64>, |acc, g| Some(acc.map_or(g, |m| m.max(g))));
+        let cur_surf: String = self.chosen.spans[range.clone()].iter().map(|sp| sp.surface.as_str()).collect();
+        if let Some(pre) = self.aligned_amend_initial_surface_for_range(&range) {
+            if !pre.is_empty() && pre != cur_surf {
+                return Some((pre, max_gap));
+            }
+        }
+        let (mut pre, mut cursor) = (String::new(), range.start);
+        for (sr, rej, _) in inside {
             if sr.start < cursor { return None; }
             while cursor < sr.start {
                 pre.push_str(&self.chosen.spans[cursor].surface);
-                cur_surf.push_str(&self.chosen.spans[cursor].surface);
                 cursor += 1;
             }
             pre.push_str(rej);
-            for sp in &self.chosen.spans[sr.clone()] { cur_surf.push_str(&sp.surface); }
-            if let Some(g) = gap.filter(|g| g.is_finite() && *g >= 0.0) {
-                max_gap = Some(max_gap.map_or(g, |m| m.max(g)));
-            }
             cursor = sr.end;
         }
         while cursor < range.end {
             pre.push_str(&self.chosen.spans[cursor].surface);
-            cur_surf.push_str(&self.chosen.spans[cursor].surface);
             cursor += 1;
         }
         (!pre.is_empty() && pre != cur_surf).then_some((pre, max_gap))
     }
 
-    fn plan_amends(&mut self, pending_amends: Vec<AmendCorrection>) {
+    fn plan_amends(&mut self, mut pending_amends: Vec<AmendCorrection>) {
         if self.chosen_is_fast || pending_amends.is_empty() { return; }
+
+        // Rule 1 multi-amend coalescing: when a standalone 2..=4 content-CJK utterance has
+        // multiple non-adjacent amends whose envelope starts at span 0 (e.g. Tiger `ljhhhxhh`
+        // Smart Amend pinning `茶` at 0 and `卷` at 3), coalesce into a single `0..n` amend
+        // so both diffs share one 4-char entity without transient rejected text.
+        let n = self.chosen.spans.len();
+        if pending_amends.len() >= 2
+            && (2..=4).contains(&n)
+            && !self.span_differs_from_top1.iter().any(|&b| b)
+            && pending_amends.iter().all(|a| {
+                a.scheme == self.effective_scheme && !a.span_range.is_empty() && a.span_range.end <= n
+            })
+        {
+            pending_amends.sort_by_key(|a| (a.span_range.start, a.span_range.end));
+            let env_lo = pending_amends[0].span_range.start;
+            let env_hi = pending_amends.iter().map(|a| a.span_range.end).max().unwrap_or(0);
+            if env_lo == 0 && env_hi > env_lo {
+                if let Some(res) = resolve_entity_boundary(
+                    &self.chosen.spans,
+                    env_lo..env_hi,
+                    None,
+                    false,
+                    self.effective_scheme,
+                    self.effective_dict,
+                    &self.engine.lm,
+                    Some(self.pack_overlay),
+                    self.span_differs_from_top1,
+                ) {
+                    if res.entity_range == (0..n) {
+                        if let Some((canon_2code, full_pref, _)) =
+                            extract_canonical_2code(&self.chosen.spans, self.effective_scheme)
+                        {
+                            let full_rej = self
+                                .aligned_amend_initial_surface_for_range(&(0..n))
+                                .filter(|s| !s.is_empty() && s != &full_pref)
+                                .or_else(|| {
+                                    let (mut s, mut cursor) = (String::new(), 0usize);
+                                    for a in &pending_amends {
+                                        if a.span_range.start < cursor {
+                                            return None;
+                                        }
+                                        for sp in &self.chosen.spans[cursor..a.span_range.start] {
+                                            s.push_str(&sp.surface);
+                                        }
+                                        s.push_str(&a.rejected_surface);
+                                        cursor = a.span_range.end;
+                                    }
+                                    for sp in &self.chosen.spans[cursor..n] {
+                                        s.push_str(&sp.surface);
+                                    }
+                                    (!s.is_empty() && s != full_pref).then_some(s)
+                                });
+                            if let Some(rejected_surface) = full_rej {
+                                let score_gap = pending_amends
+                                    .iter()
+                                    .filter_map(|a| a.score_gap.filter(|g| g.is_finite() && *g >= 0.0))
+                                    .fold(None::<f64>, |acc, g| Some(acc.map_or(g, |m| m.max(g))));
+                                let aux_len = pending_amends.iter().map(|a| a.aux_len).max().unwrap_or(0);
+                                pending_amends = vec![AmendCorrection {
+                                    scheme: self.effective_scheme,
+                                    bare_code: canon_2code,
+                                    rejected_surface,
+                                    preferred_surface: full_pref,
+                                    span_range: 0..n,
+                                    score_gap,
+                                    regime_tag: self.regime_tag,
+                                    aux_len,
+                                    left_cjk: None,
+                                }];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut planned_amends: Vec<(Vec<LearningBatchAction>, AcceptedAmendSummary)> = Vec::with_capacity(pending_amends.len());
         for mut amend in pending_amends {
             if amend.span_range.is_empty() || amend.span_range.end > self.chosen.spans.len() { continue; }
@@ -5208,11 +5378,23 @@ impl<'a> CommitLearningPlanner<'a> {
             let span_ov_already = recorded_amend_span_overrides.iter().any(|(r, c, s)| {
                 *r == summary.covered_range && c == &summary.canonical_bare_code && s == &summary.effective_preferred
             });
-            let (mut deduped, mut added_entity, mut added_span_ov) = (Vec::with_capacity(raw_actions.len()), false, false);
+            let (mut deduped, mut probe_drafts, mut added_entity, mut added_span_ov) =
+                (Vec::with_capacity(raw_actions.len()), Vec::new(), false, false);
             for act in raw_actions {
                 match &act {
-                    LearningBatchAction::PersonalEntity { .. } | LearningBatchAction::DraftOrPromote { .. } => {
+                    LearningBatchAction::PersonalEntity { .. } => {
                         if !entity_already && !added_entity { added_entity = true; deduped.push(act); }
+                    }
+                    LearningBatchAction::DraftOrPromote { raw_code, surface, .. } => {
+                        let bare = strip_scheme_prefix(raw_code).to_string();
+                        let dup = self.full_override_sym_only
+                            || self.full_pending_sym_only
+                            || self.symmetry_vetoed_drafts.iter().any(|(c, s)| c == &bare && s == surface)
+                            || self.handled_drafts.iter().any(|(c, s)| c == &bare && s == surface)
+                            || self.recorded_positive_entities.iter().any(|(c, s, _)| c == &bare && s == surface);
+                        if !dup {
+                            probe_drafts.push((bare, surface.clone(), act));
+                        }
                     }
                     LearningBatchAction::PairedCorrection { rejected, preferred, .. } => {
                         if !self.has_reject_pair(&summary.canonical_bare_code, rejected, preferred) {
@@ -5226,21 +5408,38 @@ impl<'a> CommitLearningPlanner<'a> {
                     LearningBatchAction::NegativeFeedback { .. } => deduped.push(act),
                 }
             }
-            if deduped.is_empty() { continue; }
-            self.amended_span_mask[summary.covered_range.clone()].fill(true);
-            if added_entity {
-                self.recorded_positive_entities.push((
-                    summary.canonical_bare_code.clone(), summary.effective_preferred.clone(), summary.covered_range.clone(),
-                ));
-            }
-            if added_span_ov {
-                recorded_amend_span_overrides.push((
-                    summary.covered_range.clone(), summary.canonical_bare_code.clone(), summary.effective_preferred.clone(),
-                ));
-            }
+            if deduped.is_empty() && probe_drafts.is_empty() { continue; }
             let bucket = self.bucket_for_span_end(summary.covered_range.end);
-            let slot_order = self.push_scoped_actions(bucket, deduped);
-            self.applied_amends.push((summary, bucket, slot_order));
+            let slot_order = if !deduped.is_empty() {
+                self.amended_span_mask[summary.covered_range.clone()].fill(true);
+                if added_entity {
+                    self.recorded_positive_entities.push((
+                        summary.canonical_bare_code.clone(), summary.effective_preferred.clone(), summary.covered_range.clone(),
+                    ));
+                }
+                if added_span_ov {
+                    recorded_amend_span_overrides.push((
+                        summary.covered_range.clone(), summary.canonical_bare_code.clone(), summary.effective_preferred.clone(),
+                    ));
+                }
+                let so = self.push_scoped_actions(bucket, deduped);
+                Some(so)
+            } else {
+                None
+            };
+            if !probe_drafts.is_empty() {
+                let probe_bucket = summary
+                    .probe_draft_range
+                    .as_ref()
+                    .map_or(bucket, |r| self.bucket_for_span_end(r.end));
+                for (bare, surf, act) in probe_drafts {
+                    self.handled_drafts.push((bare, surf));
+                    self.push_scoped_actions(probe_bucket, std::iter::once(act));
+                }
+            }
+            if let Some(so) = slot_order {
+                self.applied_amends.push((summary, bucket, so));
+            }
         }
     }
 
@@ -5358,9 +5557,11 @@ impl<'a> CommitLearningPlanner<'a> {
         jump: f64,
         record_draft: bool,
         mask_policy: InternalMaskPolicy,
-    ) {
+    ) -> bool {
         let norm_raw = normalize_bare_code(&div_raw);
-        if norm_raw.is_empty() || rej_text.is_empty() || pref_text.is_empty() || rej_text == pref_text { return; }
+        if norm_raw.is_empty() || rej_text.is_empty() || pref_text.is_empty() || rej_text == pref_text {
+            return false;
+        }
         let range = c_lo..c_hi;
         let include_paired_reject = !self.has_reject_pair(&norm_raw, &rej_text, &pref_text);
         let spans_opt = (c_lo < c_hi && c_hi <= self.chosen.spans.len()).then(|| &self.chosen.spans[c_lo..c_hi]);
@@ -5394,12 +5595,16 @@ impl<'a> CommitLearningPlanner<'a> {
             let lo = if matches!(mask_policy, InternalMaskPolicy::AllChosenSpans) { 0 } else { c_lo.min(hi) };
             self.entity_internal_skip_mask[lo..hi].fill(true);
         }
-        if !include_paired_reject && !include_positive_entity && !include_canon_draft { return; }
+        if !include_paired_reject && !include_positive_entity && !include_canon_draft {
+            return false;
+        }
         let actions = self.gate.plan_diverging_slice(
             &norm_raw, &rej_text, &pref_text, spans_opt, Some(jump), self.regime_tag,
             include_paired_reject, include_positive_entity, include_canon_draft,
         );
-        if actions.is_empty() { return; }
+        if actions.is_empty() {
+            return false;
+        }
         let planned_entity = actions.iter().any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
         let planned_reject = actions.iter().any(|a| matches!(a, LearningBatchAction::PairedCorrection { .. }));
         let planned_draft = actions.iter().any(|a| matches!(a, LearningBatchAction::DraftOrPromote { .. }));
@@ -5427,14 +5632,70 @@ impl<'a> CommitLearningPlanner<'a> {
         }
         let bucket = self.bucket_for_span_end(c_hi);
         self.push_scoped_actions(bucket, actions);
+        planned_entity
     }
 
-    fn can_expand_single_cjk(&self, div_raw: &str, pref_text: &str) -> bool {
-        let norm_div = normalize_bare_code(div_raw);
-        let canon_slot_2 = norm_div.get(..2).unwrap_or("");
-        !self.gate.adapter().violates_short_code_guard(self.effective_dict, div_raw, pref_text)
-            && (canon_slot_2.is_empty()
-                || !self.gate.adapter().violates_short_code_guard(self.effective_dict, canon_slot_2, pref_text))
+    fn build_expanded_rejected(
+        &self,
+        exp: &Range<usize>,
+        c_lo: usize,
+        c_hi: usize,
+        rej_text: &str,
+        is_override: bool,
+    ) -> String {
+        let aligned = if is_override {
+            self.aligned_baseline_surface_for_range(exp)
+        } else {
+            self.aligned_old_surface_for_range(exp)
+        };
+        aligned.unwrap_or_else(|| {
+            let mut s = String::new();
+            for sp in &self.chosen.spans[exp.start..c_lo] {
+                s.push_str(&sp.surface);
+            }
+            s.push_str(rej_text);
+            for sp in &self.chosen.spans[c_hi..exp.end] {
+                s.push_str(&sp.surface);
+            }
+            s
+        })
+    }
+
+    fn schedule_probe_draft(
+        &mut self,
+        probe_range: Range<usize>,
+        competing_rej: Option<String>,
+        jump: f64,
+    ) {
+        if self.full_override_sym_only || self.full_pending_sym_only || probe_range.end > self.chosen.spans.len() {
+            return;
+        }
+        let Some((probe_code, probe_surf, _)) =
+            extract_canonical_2code(&self.chosen.spans[probe_range.clone()], self.effective_scheme)
+        else {
+            return;
+        };
+        if self.symmetry_vetoed_drafts.iter().any(|(c, s)| c == &probe_code && s == &probe_surf)
+            || self.handled_drafts.iter().any(|(c, s)| c == &probe_code && s == &probe_surf)
+            || self.recorded_positive_entities.iter().any(|(c, s, _)| c == &probe_code && s == &probe_surf)
+        {
+            return;
+        }
+        let comp_list: Vec<&str> = competing_rej.as_deref().into_iter().filter(|s| !s.is_empty()).collect();
+        let d_actions = self.gate.plan_draft_or_promote_with_rejections(
+            &probe_code,
+            &probe_surf,
+            &comp_list,
+            &[],
+            Some(jump),
+            self.regime_tag,
+            DraftWriteMode::StageOnly,
+        );
+        if !d_actions.is_empty() {
+            self.handled_drafts.push((probe_code, probe_surf));
+            let bucket = self.bucket_for_span_end(probe_range.end);
+            self.push_scoped_actions(bucket, d_actions);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5450,8 +5711,58 @@ impl<'a> CommitLearningPlanner<'a> {
         allow_partial_tail_prefix: bool,
         kept_prefix_spans: Option<&[(String, String, SpanKind)]>,
     ) {
+        let has_kept_prefix = kept_prefix_spans.is_some_and(|k| !k.is_empty());
+        let blocked: Vec<bool> = (0..self.chosen.spans.len()).map(|i| self.is_blocked(i)).collect();
+
         if c_hi - c_lo != 1 {
-            self.schedule_diverging_slice(div_raw, rej_text, pref_text, c_lo, c_hi, jump, true, InternalMaskPolicy::EntityInternal);
+            let pure_cjk_slice = c_lo < c_hi
+                && c_hi <= self.chosen.spans.len()
+                && self.chosen.spans[c_lo..c_hi]
+                    .iter()
+                    .all(|sp| is_cjk_tiger_span_kind(sp.kind) && single_cjk_char(&sp.surface).is_some());
+            if pure_cjk_slice {
+                if let Some(resolved) = resolve_entity_boundary(
+                    &self.chosen.spans,
+                    c_lo..c_hi,
+                    None,
+                    has_kept_prefix,
+                    self.effective_scheme,
+                    self.effective_dict,
+                    &self.engine.lm,
+                    Some(self.pack_overlay),
+                    &blocked,
+                ) {
+                    let exp = resolved.entity_range;
+                    if !(exp.start..exp.end).any(|i| self.is_owned(i)) {
+                        if let Some((canon_2code, exp_pref, _)) =
+                            extract_canonical_2code(&self.chosen.spans[exp.clone()], self.effective_scheme)
+                        {
+                            let exp_rej = self.build_expanded_rejected(&exp, c_lo, c_hi, &rej_text, is_override);
+                            let wrote_entity = self.schedule_diverging_slice(
+                                canon_2code,
+                                exp_rej,
+                                exp_pref,
+                                exp.start,
+                                exp.end,
+                                jump,
+                                false,
+                                InternalMaskPolicy::EntityInternal,
+                            );
+                            if wrote_entity {
+                                if let Some(probe_range) = resolved.probe_draft_range {
+                                    let probe_rej =
+                                        self.build_expanded_rejected(&probe_range, c_lo, c_hi, &rej_text, is_override);
+                                    self.schedule_probe_draft(probe_range, Some(probe_rej), jump);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = self.schedule_diverging_slice(
+                div_raw, rej_text, pref_text, c_lo, c_hi, jump, true, InternalMaskPolicy::EntityInternal,
+            );
             return;
         }
         let Some((rej_ch, pref_ch)) = single_cjk_char(&rej_text).zip(single_cjk_char(&pref_text)) else {
@@ -5466,12 +5777,21 @@ impl<'a> CommitLearningPlanner<'a> {
                     }
                 }
             } else {
-                self.schedule_diverging_slice(div_raw, rej_text, pref_text, c_lo, c_hi, jump, true, InternalMaskPolicy::EntityInternal);
+                let _ = self.schedule_diverging_slice(
+                    div_raw, rej_text, pref_text, c_lo, c_hi, jump, true, InternalMaskPolicy::EntityInternal,
+                );
             }
             return;
         };
 
-        if (!is_override && same_symmetry_group(rej_ch, pref_ch)) || !self.can_expand_single_cjk(&div_raw, &pref_text) {
+        let norm_div = normalize_bare_code(&div_raw);
+        let canon_slot_2 = norm_div.get(..2).unwrap_or("");
+        if (!is_override && same_symmetry_group(rej_ch, pref_ch))
+            || norm_div.len() == 1
+            || self.gate.adapter().is_forbidden_tiger_jx_nin(&norm_div, &pref_text)
+            || (!canon_slot_2.is_empty()
+                && self.gate.adapter().is_forbidden_tiger_jx_nin(canon_slot_2, &pref_text))
+        {
             return;
         }
         if is_override {
@@ -5490,15 +5810,40 @@ impl<'a> CommitLearningPlanner<'a> {
             }
         }
 
-        if let Some(exp) = expand_single_char_diverging_window(&self.chosen.spans, c_lo, Some(rej_ch), &self.engine.lm, Some(self.pack_overlay)) {
+        if let Some(resolved) = resolve_entity_boundary(
+            &self.chosen.spans,
+            c_lo..c_hi,
+            Some(rej_ch),
+            has_kept_prefix,
+            self.effective_scheme,
+            self.effective_dict,
+            &self.engine.lm,
+            Some(self.pack_overlay),
+            &blocked,
+        ) {
+            let exp = resolved.entity_range;
             if !(exp.start..exp.end).any(|i| self.is_owned(i)) {
-                if let Some((canon_2code, exp_pref, _)) = extract_canonical_2code(&self.chosen.spans[exp.clone()], self.effective_scheme) {
-                    let exp_rej = (!is_override).then(|| self.aligned_old_surface_for_range(&exp)).flatten().unwrap_or_else(|| {
-                        self.chosen.spans[exp.clone()].iter().enumerate().map(|(ri, sp)| {
-                            if exp.start + ri == c_lo { rej_text.as_str() } else { sp.surface.as_str() }
-                        }).collect()
-                    });
-                    self.schedule_diverging_slice(canon_2code, exp_rej, exp_pref, exp.start, exp.end, jump, false, InternalMaskPolicy::EntityInternal);
+                if let Some((canon_2code, exp_pref, _)) =
+                    extract_canonical_2code(&self.chosen.spans[exp.clone()], self.effective_scheme)
+                {
+                    let exp_rej = self.build_expanded_rejected(&exp, c_lo, c_hi, &rej_text, is_override);
+                    let wrote_entity = self.schedule_diverging_slice(
+                        canon_2code,
+                        exp_rej,
+                        exp_pref,
+                        exp.start,
+                        exp.end,
+                        jump,
+                        false,
+                        InternalMaskPolicy::EntityInternal,
+                    );
+                    if wrote_entity {
+                        if let Some(probe_range) = resolved.probe_draft_range {
+                            let probe_rej =
+                                self.build_expanded_rejected(&probe_range, c_lo, c_hi, &rej_text, is_override);
+                            self.schedule_probe_draft(probe_range, Some(probe_rej), jump);
+                        }
+                    }
                 }
             }
         } else if allow_partial_tail_prefix && self.chosen.spans.len() == 1 {
@@ -5506,7 +5851,9 @@ impl<'a> CommitLearningPlanner<'a> {
                 if let Some((canon, exp_rej, exp_pref)) = expand_partial_tail_retype(
                     kept, &self.chosen.spans[0], rej_ch, self.effective_scheme, &self.engine.lm, Some(self.pack_overlay),
                 ) {
-                    self.schedule_diverging_slice(canon, exp_rej, exp_pref, 0, self.chosen.spans.len(), jump, false, InternalMaskPolicy::AllChosenSpans);
+                    let _ = self.schedule_diverging_slice(
+                        canon, exp_rej, exp_pref, 0, self.chosen.spans.len(), jump, false, InternalMaskPolicy::AllChosenSpans,
+                    );
                 }
             }
         }
@@ -5525,6 +5872,7 @@ impl<'a> CommitLearningPlanner<'a> {
 
     fn plan_override_slices(&mut self) {
         if !self.effective_is_override { return; }
+        let kept_prefix = self.matched_pending.map(|p| p.kept_prefix_spans.as_slice());
         let Some((div_raw, rej_text, pref_text, c_lo, c_hi)) = minimal_diverging_slice(
             &self.chosen.spans, self.top1_spans,
             |sp| sp.raw_code.chars().count(),
@@ -5534,7 +5882,7 @@ impl<'a> CommitLearningPlanner<'a> {
             return;
         };
         if !(c_lo..c_hi.min(self.amended_span_mask.len())).any(|i| self.is_owned(i)) {
-            self.plan_single_or_multi_slice(div_raw, rej_text, pref_text, c_lo, c_hi, self.override_total_jump, true, false, None);
+            self.plan_single_or_multi_slice(div_raw, rej_text, pref_text, c_lo, c_hi, self.override_total_jump, true, false, kept_prefix);
             return;
         }
         for run in self.collect_uncovered_runs() {
@@ -5548,7 +5896,7 @@ impl<'a> CommitLearningPlanner<'a> {
                 |tsp| (tsp.raw_code.chars().count(), tsp.surface.as_str()),
                 true, self.pangu_spacing,
             ) {
-                self.plan_single_or_multi_slice(s_raw, s_rej, s_pref, run.start + rel_lo, run.start + rel_hi, self.override_total_jump, true, false, None);
+                self.plan_single_or_multi_slice(s_raw, s_rej, s_pref, run.start + rel_lo, run.start + rel_hi, self.override_total_jump, true, false, kept_prefix);
             }
         }
     }
@@ -5593,60 +5941,125 @@ impl<'a> CommitLearningPlanner<'a> {
                         |(rc, surf, _)| (normalize_raw_keys(rc).chars().count(), surf.as_str()),
                         true, self.pangu_spacing,
                     ) {
-                        self.plan_single_or_multi_slice(div_raw, rej_text, pref_text, run.start + rel_lo, run.start + rel_hi, 2.2, false, false, None);
+                        self.plan_single_or_multi_slice(div_raw, rej_text, pref_text, run.start + rel_lo, run.start + rel_hi, 2.2, false, false, Some(&pending.kept_prefix_spans));
                     }
                 }
             }
         } else if let (Some(old_seq), Some(new_seq)) = (self.pending_canon_seq, self.chosen_canon_seq) {
-            let (mut raw_windows, mut idx) = (Vec::<Range<usize>>::new(), 0usize);
-            while idx < new_seq.len() {
-                if self.is_blocked(idx) || old_seq[idx].1 == new_seq[idx].1 { idx += 1; continue; }
+            let n = new_seq.len();
+            let has_kept_prefix = !pending.kept_prefix_spans.is_empty();
+            let blocked: Vec<bool> = (0..n).map(|i| self.is_blocked(i)).collect();
+            let (mut active_runs, mut idx) = (Vec::<Range<usize>>::new(), 0usize);
+            while idx < n {
+                if blocked[idx] || old_seq[idx].1 == new_seq[idx].1 { idx += 1; continue; }
                 let c_lo = idx;
-                while idx < new_seq.len() && !self.is_blocked(idx) && old_seq[idx].1 != new_seq[idx].1 { idx += 1; }
+                while idx < n && !blocked[idx] && old_seq[idx].1 != new_seq[idx].1 { idx += 1; }
                 let c_hi = idx;
-                if !(c_lo..c_hi).any(|i| self.span_differs_from_top1[i] || self.pending_canon_span_raw_changed(i)) { continue; }
-                if c_hi - c_lo == 1 {
-                    let (rej_ch, pref_ch) = (old_seq[c_lo].1, new_seq[c_lo].1);
-                    let orig_2code = std::str::from_utf8(&old_seq[c_lo].0).unwrap_or("");
-                    let mut pref_buf = [0u8; 4];
-                    let pref_str = pref_ch.encode_utf8(&mut pref_buf);
-                    if !same_symmetry_group(rej_ch, pref_ch)
-                        && !self.gate.adapter().violates_short_code_guard(self.effective_dict, orig_2code, pref_str)
-                    {
-                        if let Some(exp) = expand_single_char_diverging_window(&self.chosen.spans, c_lo, Some(rej_ch), &self.engine.lm, Some(self.pack_overlay)) {
-                            let (mut exp_lo, mut exp_hi) = (exp.start, exp.end);
-                            while exp_lo < c_lo && self.collateral_drift_mask[exp_lo] { exp_lo += 1; }
-                            while exp_hi > c_lo + 1 && self.collateral_drift_mask[exp_hi - 1] { exp_hi -= 1; }
-                            if exp_hi - exp_lo >= 2 && !(exp_lo..exp_hi).any(|i| self.is_blocked(i)) {
-                                raw_windows.push(exp_lo..exp_hi);
-                            }
-                        } else if self.chosen.spans.len() == 1 && !pending.kept_prefix_spans.is_empty() {
-                            if let Some((canon, exp_rej, exp_pref)) = expand_partial_tail_retype(
-                                &pending.kept_prefix_spans, &self.chosen.spans[0], rej_ch,
-                                self.effective_scheme, &self.engine.lm, Some(self.pack_overlay),
-                            ) {
-                                self.schedule_diverging_slice(canon, exp_rej, exp_pref, 0, self.chosen.spans.len(), 2.2, false, InternalMaskPolicy::AllChosenSpans);
-                            }
+                if (c_lo..c_hi).any(|i| self.span_differs_from_top1[i] || self.pending_canon_span_raw_changed(i)) {
+                    active_runs.push(c_lo..c_hi);
+                }
+            }
+            if active_runs.is_empty() {
+                return;
+            }
+
+            // Rule 1 whole-utterance preservation for standalone 2..=4-char canonical retypes
+            // (e.g. `ljhhhxhh -> ljehhbhxhhz` `花夹心悦 -> 茶夹心卷`, `iajwxnjr` `差价新卷 -> 茶夹心卷`).
+            if (2..=4).contains(&n) && !has_kept_prefix {
+                let env_lo = active_runs.first().unwrap().start;
+                let env_hi = active_runs.last().unwrap().end;
+                let rej_single = (env_hi - env_lo == 1).then_some(old_seq[env_lo].1);
+                if let Some(res) = resolve_entity_boundary(
+                    &self.chosen.spans,
+                    env_lo..env_hi,
+                    rej_single,
+                    false,
+                    self.effective_scheme,
+                    self.effective_dict,
+                    &self.engine.lm,
+                    Some(self.pack_overlay),
+                    &blocked,
+                ) {
+                    if res.entity_range == (0..n) {
+                        if let Some((canon_2code, pref_text, _)) =
+                            extract_canonical_2code(&self.chosen.spans, self.effective_scheme)
+                        {
+                            let rej_text: String = old_seq.iter().map(|(_, ch)| *ch).collect();
+                            let _ = self.schedule_diverging_slice(
+                                canon_2code,
+                                rej_text,
+                                pref_text,
+                                0,
+                                n,
+                                2.2,
+                                false,
+                                InternalMaskPolicy::EntityInternal,
+                            );
+                            return;
                         }
                     }
-                } else {
-                    raw_windows.push(c_lo..c_hi);
                 }
             }
-            raw_windows.sort_by_key(|r| (r.start, r.end));
-            let mut merged: Vec<Range<usize>> = Vec::with_capacity(raw_windows.len());
-            for w in raw_windows {
-                if let Some(last) = merged.last_mut().filter(|last| w.start < last.end && last.end.max(w.end) - last.start <= 6) {
+
+            let mut raw_windows: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::with_capacity(active_runs.len());
+            for run in active_runs {
+                let (c_lo, c_hi) = (run.start, run.end);
+                let rej_single = (c_hi - c_lo == 1).then_some(old_seq[c_lo].1);
+                if c_hi - c_lo == 1 && same_symmetry_group(old_seq[c_lo].1, new_seq[c_lo].1) {
+                    continue;
+                }
+                if let Some(res) = resolve_entity_boundary(
+                    &self.chosen.spans,
+                    c_lo..c_hi,
+                    rej_single,
+                    has_kept_prefix,
+                    self.effective_scheme,
+                    self.effective_dict,
+                    &self.engine.lm,
+                    Some(self.pack_overlay),
+                    &blocked,
+                ) {
+                    raw_windows.push((res.entity_range, res.probe_draft_range));
+                } else if c_hi - c_lo == 1 && self.chosen.spans.len() == 1 && has_kept_prefix {
+                    if let Some((canon, exp_rej, exp_pref)) = expand_partial_tail_retype(
+                        &pending.kept_prefix_spans, &self.chosen.spans[0], old_seq[c_lo].1,
+                        self.effective_scheme, &self.engine.lm, Some(self.pack_overlay),
+                    ) {
+                        let _ = self.schedule_diverging_slice(
+                            canon, exp_rej, exp_pref, 0, self.chosen.spans.len(), 2.2, false, InternalMaskPolicy::AllChosenSpans,
+                        );
+                    }
+                }
+            }
+            raw_windows.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut merged: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::with_capacity(raw_windows.len());
+            for (w, probe) in raw_windows {
+                if let Some((last, last_probe)) =
+                    merged.last_mut().filter(|(last, _)| w.start < last.end && last.end.max(w.end) - last.start <= 6)
+                {
                     last.end = last.end.max(w.end);
+                    if last.len() != 2 {
+                        *last_probe = None;
+                    }
                 } else {
-                    merged.push(w);
+                    merged.push((w, probe));
                 }
             }
-            for win in merged {
+            for (win, probe_opt) in merged {
                 if (win.start..win.end).any(|i| self.is_blocked(i)) { continue; }
-                if let Some((canon_2code, pref_text, _)) = extract_canonical_2code(&self.chosen.spans[win.clone()], self.effective_scheme) {
+                if let Some((canon_2code, pref_text, _)) =
+                    extract_canonical_2code(&self.chosen.spans[win.clone()], self.effective_scheme)
+                {
                     let rej_text: String = old_seq[win.clone()].iter().map(|(_, ch)| *ch).collect();
-                    self.schedule_diverging_slice(canon_2code, rej_text, pref_text, win.start, win.end, 2.2, false, InternalMaskPolicy::EntityInternal);
+                    let wrote_entity = self.schedule_diverging_slice(
+                        canon_2code, rej_text, pref_text, win.start, win.end, 2.2, false, InternalMaskPolicy::EntityInternal,
+                    );
+                    if wrote_entity {
+                        if let Some(probe_range) = probe_opt {
+                            let probe_rej: String = old_seq[probe_range.clone()].iter().map(|(_, ch)| *ch).collect();
+                            self.schedule_probe_draft(probe_range, Some(probe_rej), 2.2);
+                        }
+                    }
                 }
             }
         }
@@ -5780,6 +6193,7 @@ fn segment_key_bounds(segments: &[LatticeSegment]) -> Vec<Range<usize>> {
 fn project_pinned_patches_to_amends(
     patches: &[PinnedPatch],
     chosen_spans: &[SpanDebug],
+    initial_base_spans: Option<&[SpanDebug]>,
     effective_scheme: InputScheme,
     regime_tag: u8,
 ) -> Vec<AmendCorrection> {
@@ -5791,6 +6205,17 @@ fn project_pinned_patches_to_amends(
         let lo = chosen_ivs.iter().position(|iv| iv.start == rk.start)?;
         let hi = chosen_ivs.iter().position(|iv| iv.end == rk.end)? + 1;
         (lo < hi).then_some(lo..hi)
+    };
+    let base_ivs = initial_base_spans.map(compute_span_key_intervals);
+    let align_initial_base_surface = |sr: &Range<usize>| -> Option<String> {
+        let (base_spans, b_ivs) = (initial_base_spans?, base_ivs.as_ref()?);
+        if sr.is_empty() || sr.end > chosen_ivs.len() {
+            return None;
+        }
+        let (rk_start, rk_end) = (chosen_ivs[sr.start].start, chosen_ivs[sr.end - 1].end);
+        let b_lo = b_ivs.iter().position(|iv| iv.start == rk_start)?;
+        let b_hi = b_ivs.iter().position(|iv| iv.end == rk_end)? + 1;
+        (b_lo < b_hi).then(|| base_spans[b_lo..b_hi].iter().map(|sp| sp.surface.as_str()).collect())
     };
 
     let mut sorted_patches: Vec<&PinnedPatch> = patches.iter().collect();
@@ -5816,17 +6241,33 @@ fn project_pinned_patches_to_amends(
     let mut coalesced: Vec<ProjectedItem> = Vec::with_capacity(items.len());
     for it in items {
         let can_merge = coalesced.last().is_some_and(|prev| {
-            prev.span_range.end == it.span_range.start
-                && (it.span_range.end - prev.span_range.start) <= 6
-                && chosen_spans[prev.span_range.start..it.span_range.end]
+            let new_end = prev.span_range.end.max(it.span_range.end);
+            it.span_range.start <= prev.span_range.end
+                && (new_end - prev.span_range.start) <= 6
+                && chosen_spans[prev.span_range.start..new_end]
                     .iter()
                     .all(|sp| is_cjk_tiger_span_kind(sp.kind) && single_cjk_char(&sp.surface).is_some())
         });
         if can_merge {
             if let Some(prev) = coalesced.last_mut() {
-                prev.span_range.end = it.span_range.end;
-                prev.rejected.push_str(&it.rejected);
-                prev.preferred.push_str(&it.preferred);
+                let prev_end = prev.span_range.end;
+                let new_end = prev_end.max(it.span_range.end);
+                if new_end > prev_end {
+                    let overlap = prev_end.saturating_sub(it.span_range.start);
+                    let suffix_spans = new_end - prev_end;
+                    let it_rej_chars: Vec<char> = it.rejected.chars().collect();
+                    if it_rej_chars.len() == it.span_range.len() && overlap <= it_rej_chars.len() {
+                        prev.rejected.extend(it_rej_chars[overlap..].iter());
+                    } else {
+                        let skip = it_rej_chars.len().saturating_sub(suffix_spans);
+                        prev.rejected.extend(it_rej_chars[skip..].iter());
+                    }
+                }
+                prev.span_range.end = new_end;
+                prev.preferred = chosen_spans[prev.span_range.clone()]
+                    .iter()
+                    .map(|sp| sp.surface.as_str())
+                    .collect();
                 prev.score_gap = match (prev.score_gap, it.score_gap) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
@@ -5840,7 +6281,18 @@ fn project_pinned_patches_to_amends(
     }
 
     let mut out = Vec::with_capacity(coalesced.len());
-    for it in coalesced {
+    for mut it in coalesced {
+        if let Some(base_rej) = align_initial_base_surface(&it.span_range) {
+            if !base_rej.is_empty() {
+                if base_rej == it.preferred {
+                    continue;
+                }
+                it.rejected = base_rej;
+            }
+        }
+        if it.preferred.is_empty() || it.rejected.is_empty() || it.preferred == it.rejected {
+            continue;
+        }
         let bare_code = if it.span_range.len() == 1 {
             normalize_bare_code(&chosen_spans[it.span_range.start].raw_code)
         } else {
@@ -6931,5 +7383,253 @@ mod tests {
         assert!(oob2.committed.is_none() && oob2.last_event_note.contains("out of range"));
         assert!(session.refined_exact_cache.as_ref().and_then(|c| c.lookup_exact_full(&parsed.segments, &session.committed_history, &session.config, &engine.store, pack_rev, engine.engine_revision(), &extras)).is_some());
         assert!(!session.decode_cache.has_cached_prefix());
+    }
+
+    #[test]
+    fn test_task2a_overlapping_amend_patches_merge_and_initial_base_no_transient_reject() {
+        let mk_sp = |rc: &str, sf: &str| SpanDebug {
+            raw_code: rc.into(), surface: sf.into(), kind: SpanKind::Primary2, dict_rank: 1,
+            lm_score: -5.0, tier_delta: 0.0, rank_penalty: 0.0, cs_delta: 0.0, user_delta: 0.0,
+            annotation: None, total_span_score: -5.0,
+        };
+        let initial_base = vec![
+            mk_sp("wo", "我"), mk_sp("xd", "想"), mk_sp("ii", "吃"),
+            mk_sp("ia", "差"), mk_sp("jw", "价"), mk_sp("xn", "新"), mk_sp("jr", "卷"),
+        ];
+        let chosen = vec![
+            mk_sp("wo", "我"), mk_sp("xd", "想"), mk_sp("ii", "吃"),
+            mk_sp("ia", "茶"), mk_sp("jw", "夹"), mk_sp("xn", "心"), mk_sp("jr", "卷"),
+        ];
+        let patches = vec![
+            PinnedPatch {
+                raw_key_range: 6..8,
+                constraint: SpanAuxConstraint { raw_start: 6, raw_end: 8, kind: ConstraintKind::ExactSurface { surface: "茶".into() }, preserve_two_code_regime: true },
+                original_rejected_surface: "差".into(),
+                cascade_merge: Some(CascadeMergeInfo { merged_raw_range: 6..12, original_merged_rejected: "差价新".into() }),
+                score_gap: Some(2.5),
+                aux_len: 2,
+            },
+            PinnedPatch {
+                raw_key_range: 8..10,
+                constraint: SpanAuxConstraint { raw_start: 8, raw_end: 10, kind: ConstraintKind::ExactSurface { surface: "夹".into() }, preserve_two_code_regime: true },
+                original_rejected_surface: "加".into(),
+                cascade_merge: Some(CascadeMergeInfo { merged_raw_range: 8..14, original_merged_rejected: "加薪卷".into() }),
+                score_gap: Some(3.1),
+                aux_len: 2,
+            },
+        ];
+
+        // With initial base spans: merges overlapping [3..6) + [4..7) -> [3..7) and rebuilds
+        // rejected_surface = "差价新卷" (zero transient "加薪卷"!).
+        let amends = project_pinned_patches_to_amends(&patches, &chosen, Some(&initial_base), InputScheme::MohuZrm, 0);
+        assert_eq!(amends.len(), 1);
+        assert_eq!(amends[0].span_range, 3..7);
+        assert_eq!(amends[0].bare_code, "iajwxnjr");
+        assert_eq!(amends[0].rejected_surface, "差价新卷");
+        assert_eq!(amends[0].preferred_surface, "茶夹心卷");
+        assert_eq!(amends[0].score_gap, Some(3.1));
+
+        // Fallback without initial_base_spans still deduplicates overlapping rejected/preferred ranges!
+        let amends_fb = project_pinned_patches_to_amends(&patches, &chosen, None, InputScheme::MohuZrm, 0);
+        assert_eq!(amends_fb.len(), 1);
+        assert_eq!((&amends_fb[0].span_range, amends_fb[0].rejected_surface.as_str(), amends_fb[0].preferred_surface.as_str()), (&(3..7), "差价新卷", "茶夹心卷"));
+
+        // End-to-end Session Smart Amend (2 chained pins on MohuZrm `woxdiiiajwxnjr`):
+        // Initial #1 = `我想吃差价新卷`, pin `茶` -> intermediate `我想吃茶加薪卷`, pin `夹` -> `我想吃茶夹心卷`.
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "我\t900000\twopd\n想\t900000\txdmx\n吃\t900000\tiikq\n",
+            "差\t800000\tiaag\n茶\t600000\tialj\n",
+            "价\t800000\tjwrr\n加\t750000\tjwlk\n夹\t500000\tjwhh\n",
+            "新\t800000\txnlj\n薪\t700000\txnlc\n心\t750000\txndd\n",
+            "卷\t800000\tjrlj\n",
+        );
+        let mohu_lm = concat!(
+            "U\t我\t-3.5\nU\t想\t-4.0\nU\t吃\t-4.5\nU\t差\t-4.5\nU\t茶\t-5.5\n",
+            "U\t价\t-4.5\nU\t加\t-4.8\nU\t夹\t-6.5\nU\t新\t-4.5\nU\t薪\t-5.5\nU\t心\t-4.8\nU\t卷\t-6.5\n",
+            "B\t我想\t-1.0\nB\t想吃\t-1.0\nB\t吃差\t-1.8\nB\t差价\t-0.8\nB\t价新\t-1.5\n",
+            "B\t茶加\t-1.2\nB\t加薪\t-0.8\nB\t夹心\t-0.8\n",
+            "W\t我想\t2.0\nW\t想吃\t2.0\nW\t差价\t2.5\nW\t加薪\t2.5\nW\t夹心\t2.0\n",
+        );
+        let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+        let cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, enable_smart_amend: true, enable_user_learning: true, ..DecodeConfig::default() };
+        let mut sess = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut sess, &eng, "woxdiiiajwxnjr").candidates[0].text, "我想吃差价新卷");
+        sess.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 3 });
+        sess.handle_key(&eng, KeyAction::Char { ch: 'l' });
+        let mid = sess.handle_key(&eng, KeyAction::Char { ch: 'j' });
+        assert_eq!(mid.candidates[0].text, "我想吃茶加薪卷");
+        sess.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 4 });
+        sess.handle_key(&eng, KeyAction::Char { ch: 'h' });
+        let after = sess.handle_key(&eng, KeyAction::Char { ch: 'h' });
+        assert_eq!(after.candidates[0].text, "我想吃茶夹心卷");
+        assert_eq!(sess.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("我想吃茶夹心卷"));
+
+        let k4 = format!("{}iajwxnjr", tiger_store::MOHU_ZRM_CODE_PREFIX);
+        let k3a = format!("{}iajwxn", tiger_store::MOHU_ZRM_CODE_PREFIX);
+        let k3b = format!("{}jwxnjr", tiger_store::MOHU_ZRM_CODE_PREFIX);
+        assert!(eng.store.lookup_personal_entities_with_half_life_ticks(&k4, 10_000).iter().any(|(s, _, _)| s == "茶夹心卷"));
+        assert!(eng.store.lookup_personal_entities_with_half_life_ticks(&k3a, 10_000).is_empty(), "must not split into 3-char 茶夹心");
+        assert!(eng.store.lookup_personal_entities_with_half_life_ticks(&k3b, 10_000).is_empty(), "must not split into 3-char 夹心卷");
+        let sync = eng.export_sync_snapshot();
+        assert!(sync.negative_feedback.iter().any(|nf| nf.raw_code == k4 && nf.rejected_surface == "差价新卷" && nf.preferred_surface == "茶夹心卷"));
+        assert!(sync.negative_feedback.iter().all(|nf| nf.rejected_surface != "加薪卷"), "transient 加薪卷 must never enter negative_feedback");
+
+        // Atomic Backspace rollback removes entity & negative feedback completely.
+        for _ in 0..7 { sess.handle_key(&eng, KeyAction::Backspace); }
+        assert!(eng.store.lookup_personal_entities_with_half_life_ticks(&k4, 10_000).is_empty());
+        assert!(eng.export_sync_snapshot().negative_feedback.is_empty());
+    }
+
+    #[test]
+    fn test_task2b_2c_tiger_cha_jia_xin_juan_retype_amend_override_and_single_lj_guard() {
+        let yaml = concat!(
+            "...\n",
+            "花\t132739\tlj\n",
+            "茶\t28769\tlje\n",
+            "夹\t14544\thhb\n",
+            "心\t546749\thx\n",
+            "悦\t30000\thh\n",
+            "卷\t20000\thhz\n",
+            "你\t2000000\tjx\n",
+            "您\t60000\tjxy\n",
+        );
+        let lm = concat!(
+            "U\t花\t-4.0\nU\t茶\t-5.5\nU\t夹\t-5.0\nU\t心\t-4.0\nU\t悦\t-4.2\nU\t卷\t-6.0\nU\t你\t-3.5\nU\t您\t-5.5\n",
+            "B\t夹心\t-1.2\nW\t夹心\t2.0\n",
+        );
+        let cfg = DecodeConfig { enable_smart_amend: true, enable_user_learning: true, ..DecodeConfig::default() };
+
+        // A. Retype `ljhhhxhh` (`花夹心悦`) -> BS×4 -> `ljehhbhxhhz` (`茶夹心卷`) learns 4-char canonical 2-code `ljhhhxhh -> 茶夹心卷`,
+        //    while keeping single `lj` strictly `#1 花`!
+        let eng_ret = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s_ret = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut s_ret, &eng_ret, "ljhhhxhh").candidates[0].text, "花夹心悦");
+        s_ret.handle_key(&eng_ret, KeyAction::Space);
+        for _ in 0..4 { s_ret.handle_key(&eng_ret, KeyAction::Backspace); }
+        assert_eq!(feed_chars(&mut s_ret, &eng_ret, "ljehhbhxhhz").candidates[0].text, "茶夹心卷");
+        s_ret.handle_key(&eng_ret, KeyAction::Space);
+        assert!(eng_ret.store.lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000).iter().any(|(s, _, _)| s == "茶夹心卷"));
+        assert_eq!(feed_chars(&mut Session::new(cfg.clone()), &eng_ret, "lj").candidates[0].text, "花");
+        for _ in 0..4 { s_ret.handle_key(&eng_ret, KeyAction::Backspace); }
+        assert!(eng_ret.store.lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000).is_empty());
+
+        // B. Smart Amend on `ljhhhxhh`: pin `茶` at span 0 + `卷` at span 3 coalesces into ONE 4-char `ljhhhxhh -> 茶夹心卷`!
+        let eng_am = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s_am = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut s_am, &eng_am, "ljhhhxhh").candidates[0].text, "花夹心悦");
+        s_am.handle_key(&eng_am, KeyAction::FocusAmendSpan { span_index: 0 });
+        s_am.handle_key(&eng_am, KeyAction::Char { ch: 'e' });
+        s_am.handle_key(&eng_am, KeyAction::SelectCandidate { index: 1 });
+        s_am.handle_key(&eng_am, KeyAction::FocusAmendSpan { span_index: 3 });
+        s_am.handle_key(&eng_am, KeyAction::Char { ch: 'z' });
+        s_am.handle_key(&eng_am, KeyAction::SelectCandidate { index: 1 });
+        assert_eq!(s_am.handle_key(&eng_am, KeyAction::Space).committed.as_deref(), Some("茶夹心卷"));
+        assert!(eng_am.store.lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000).iter().any(|(s, _, _)| s == "茶夹心卷"));
+        assert_eq!(feed_chars(&mut Session::new(cfg.clone()), &eng_am, "lj").candidates[0].text, "花");
+
+        // C. Candidate override on mixed 3/2-code `ljehhbhxhh` selecting `茶夹心卷` writes canonical 2-code `ljhhhxhh -> 茶夹心卷`!
+        let eng_ov = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s_ov = Session::new(cfg.clone());
+        let snap_ov = feed_chars(&mut s_ov, &eng_ov, "ljehhbhxhh");
+        assert_eq!(snap_ov.candidates[0].text, "茶夹心悦");
+        let idx = snap_ov.candidates.iter().position(|c| c.text == "茶夹心卷").unwrap();
+        s_ov.handle_key(&eng_ov, KeyAction::SelectCandidate { index: idx + 1 });
+        assert!(eng_ov.store.lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000).iter().any(|(s, _, _)| s == "茶夹心卷"));
+
+        // D. `Tiger + jx + 您` iron guard still blocks even 4-char `jxhhhxhh -> 您夹心卷`!
+        let eng_jx = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s_jx = Session::new(cfg);
+        feed_chars(&mut s_jx, &eng_jx, "jxhhhxhh");
+        s_jx.handle_key(&eng_jx, KeyAction::Space);
+        for _ in 0..4 { s_jx.handle_key(&eng_jx, KeyAction::Backspace); }
+        assert_eq!(feed_chars(&mut s_jx, &eng_jx, "jxyhhbhxhhz").candidates[0].text, "您夹心卷");
+        s_jx.handle_key(&eng_jx, KeyAction::Space);
+        assert!(eng_jx.store.lookup_personal_entities_with_half_life_ticks("jxhhhxhh", 10_000).is_empty());
+    }
+
+    #[test]
+    fn test_task2c_rule1_qidanwuyu_rule2_partial_tail_rule3_long_sentence_and_anti_hijack() {
+        let yaml = concat!(
+            "...\n",
+            "丹\t90000\tmzt\n奇\t50000\tmzk\n霞\t90000\ttcm\n蛋\t50000\ttc\n",
+            "物\t90000\tqne\n语\t90000\tsw\n",
+            "抹\t90000\tmo\n茶\t90000\tia\n加\t90000\tjw\n夹\t50000\tjwa\n",
+            "新\t90000\txn\n心\t50000\txna\n卷\t90000\tjr\n",
+            "什\t90000\tui\n么\t90000\tme\n时\t90000\tui\n候\t90000\tho\n来\t90000\tlw\n看\t90000\tkj\n",
+            "编\t90000\tbm\n辑\t90000\tji\n码\t90000\tma\n表\t90000\tbc\n马\t70000\tma\n标\t70000\tbc\n",
+            "今\t90000\tjb\n天\t90000\ttm\n去\t90000\tqu\n买\t90000\tmw\n",
+        );
+        let lm = concat!(
+            "U\t丹\t-4.5\nU\t奇\t-5.0\nU\t霞\t-4.5\nU\t蛋\t-5.0\nU\t物\t-4.0\nU\t语\t-4.0\n",
+            "U\t抹\t-4.0\nU\t茶\t-4.0\nU\t加\t-4.0\nU\t夹\t-5.5\nU\t新\t-4.0\nU\t心\t-5.5\nU\t卷\t-7.5\n",
+            "U\t什\t-4.0\nU\t么\t-4.0\nU\t时\t-4.0\nU\t候\t-4.0\nU\t来\t-4.0\nU\t看\t-4.0\n",
+            "U\t编\t-4.0\nU\t辑\t-4.0\nU\t码\t-4.0\nU\t表\t-4.0\nU\t马\t-5.0\nU\t标\t-5.0\n",
+            "U\t今\t-4.0\nU\t天\t-4.0\nU\t去\t-4.0\nU\t买\t-4.0\n",
+            "B\t丹霞\t-1.5\nB\t奇蛋\t-2.5\nB\t物语\t-1.5\nB\t抹茶\t-1.0\nB\t加新\t-1.5\nB\t夹心\t-1.5\nB\t时候\t-1.0\n",
+            "B\t编辑\t-1.0\nB\t码表\t-1.0\nB\t今天\t-1.0\nB\t去买\t-1.0\n",
+            "W\t丹霞\t1.2\nW\t物语\t1.2\nW\t抹茶\t2.0\nW\t夹心\t1.5\nW\t编辑\t2.0\nW\t码表\t2.0\nW\t今天\t2.0\nW\t去买\t2.0\n",
+        );
+        let cfg = DecodeConfig { enable_smart_amend: true, enable_user_learning: true, page_size: 9, ..DecodeConfig::default() };
+
+        // Rule 1: standalone `mztcqnsw` picking `奇蛋物语` writes 4-char entity `mztcqnsw -> 奇蛋物语` in 1 step!
+        let eng1 = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s1 = Session::new(cfg.clone());
+        let snap1 = feed_chars(&mut s1, &eng1, "mztcqnsw");
+        assert_eq!(snap1.candidates[0].text, "丹霞物语");
+        let q_idx = snap1.candidates.iter().position(|c| c.text == "奇蛋物语").unwrap();
+        assert_eq!(s1.handle_key(&eng1, KeyAction::SelectCandidate { index: q_idx + 1 }).committed.as_deref(), Some("奇蛋物语"));
+        assert!(eng1.store.lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).iter().any(|(s, _, _)| s == "奇蛋物语"));
+        assert_eq!(feed_chars(&mut Session::new(cfg.clone()), &eng1, "mztcqnsw").candidates[0].text, "奇蛋物语");
+        for _ in 0..4 { s1.handle_key(&eng1, KeyAction::Backspace); }
+        assert!(eng1.store.lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).is_empty());
+
+        // Rule 2: `抹茶加新卷` <BS>×3 -> retype `夹心卷` absorbs right-adjacent isolated `卷` -> `jwxnjr -> 夹心卷`!
+        let eng2 = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s2 = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut s2, &eng2, "moiajwxnjr").candidates[0].text, "抹茶加新卷");
+        s2.handle_key(&eng2, KeyAction::Space);
+        for _ in 0..3 { s2.handle_key(&eng2, KeyAction::Backspace); }
+        assert_eq!(feed_chars(&mut s2, &eng2, "jwaxnajr").candidates[0].text, "夹心卷");
+        s2.handle_key(&eng2, KeyAction::Space);
+        assert!(eng2.store.lookup_personal_entities_with_half_life_ticks("jwxnjr", 10_000).iter().any(|(s, _, _)| s == "夹心卷"));
+        for _ in 0..3 { s2.handle_key(&eng2, KeyAction::Backspace); }
+        assert!(eng2.store.lookup_personal_entities_with_half_life_ticks("jwxnjr", 10_000).is_empty());
+
+        // Rule 3: 10-char `什么时候来看丹霞物语` Smart Amend `6..8` (`丹霞->奇蛋`) writes permanent `mztc->奇蛋`
+        //         AND 1-hit `StageOnly` draft `mztcqnsw->奇蛋物语`, both atomically undoable on Backspace!
+        let eng3 = Engine::from_parts(yaml, "", lm).unwrap();
+        let mut s3 = Session::new(cfg.clone());
+        assert_eq!(feed_chars(&mut s3, &eng3, "uimeuiholwkjmzktcqnsw").candidates[0].text, "什么时候来看奇蛋物语");
+        s3.push_amend_correction(AmendCorrection {
+            scheme: InputScheme::Tiger, bare_code: "mztc".into(), rejected_surface: "丹霞".into(),
+            preferred_surface: "奇蛋".into(), span_range: 6..8, score_gap: Some(3.0), regime_tag: 0, aux_len: 1, left_cjk: None,
+        });
+        assert_eq!(s3.handle_key(&eng3, KeyAction::Space).committed.as_deref(), Some("什么时候来看奇蛋物语"));
+        assert!(eng3.store.lookup_personal_entities_with_half_life_ticks("mztc", 10_000).iter().any(|(s, _, _)| s == "奇蛋"));
+        assert!(eng3.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"), "Rule 3 must stage 4-char 1-hit draft");
+        assert!(eng3.store.lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).is_empty(), "Rule 3 draft must not be promoted immediately");
+        // Backspace×1 deletes `语` and atomically undoes the Rule 3 draft while preserving `奇蛋`.
+        s3.handle_key(&eng3, KeyAction::Backspace);
+        assert!(!eng3.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        assert!(eng3.store.lookup_personal_entities_with_half_life_ticks("mztc", 10_000).iter().any(|(s, _, _)| s == "奇蛋"));
+        // Backspace×2 more deletes `物` and `蛋`, atomically undoing `奇蛋` too.
+        s3.handle_key(&eng3, KeyAction::Backspace);
+        s3.handle_key(&eng3, KeyAction::Backspace);
+        assert!(eng3.store.lookup_personal_entities_with_half_life_ticks("mztc", 10_000).is_empty());
+
+        // Adversarial anti-hijack: `编辑码表 -> 编辑马标` and `今天去买码表 -> 今天去买马标` write ONLY `mabc -> 马标`!
+        for (keys, pick, forbidden_code) in [
+            ("bmjimabc", "编辑马标", "bmjimabc"),
+            ("jbtmqumwmabc", "今天去买马标", "qumwmabc"),
+        ] {
+            let eng_ah = Engine::from_parts(yaml, "", lm).unwrap();
+            let mut s_ah = Session::new(cfg.clone());
+            let sn = feed_chars(&mut s_ah, &eng_ah, keys);
+            let idx = sn.candidates.iter().position(|c| c.text == pick).unwrap();
+            s_ah.handle_key(&eng_ah, KeyAction::SelectCandidate { index: idx + 1 });
+            assert!(eng_ah.store.lookup_personal_entities_with_half_life_ticks("mabc", 10_000).iter().any(|(s, _, _)| s == "马标"));
+            assert!(eng_ah.store.lookup_personal_entities_with_half_life_ticks(forbidden_code, 10_000).is_empty(), "must never absorb left words into {forbidden_code}");
+        }
     }
 }
