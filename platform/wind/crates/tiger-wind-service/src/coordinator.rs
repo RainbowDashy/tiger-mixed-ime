@@ -178,7 +178,8 @@ struct CoordState {
     last_revision: u64,
     /// Staged Stage-2 refinement awaiting `UiEvent::RefinedRendered` render-ack.
     /// `last_snapshot` and `selected` stay on the visible Stage-1 state until ack arrives.
-    /// The third tuple field marks whether Stage-1 UI was repainted while staged.
+    /// The third tuple field marks whether UI state changed while staged so an in-flight
+    /// `RefinedRendered` triggers a final resync repaint upon promotion.
     staged_refined: Option<(RefinedAckToken, SessionSnapshot, bool)>,
     selected: usize,
     hover: i32,
@@ -521,7 +522,10 @@ impl TigerCoordinator {
                 if st.staged_refined.as_ref().is_some_and(|(t, _, _)| *t == token)
                     && st.active_session_id == token.session_id
                 {
-                    let _ = self.host.ack_refined(token.session_id, token.revision);
+                    if !self.host.ack_refined(token.session_id, token.revision) {
+                        st.staged_refined = None;
+                        return;
+                    }
                     if let Some((_, refined, needs_resync)) = st.staged_refined.take() {
                         let prev_sel_text = (st.selected > 0)
                             .then(|| {
@@ -1091,6 +1095,31 @@ impl TigerCoordinator {
         });
     }
 
+    fn emit_staged_refined_ui(
+        &self,
+        st: &CoordState,
+        token: RefinedAckToken,
+        refined: &SessionSnapshot,
+    ) {
+        let prev_selected_text = (st.selected > 0)
+            .then(|| {
+                st.last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.candidates.get(st.selected))
+                    .map(|c| c.text.as_str())
+            })
+            .flatten();
+        let ui_selected = prev_selected_text
+            .and_then(|t| refined.candidates.iter().position(|c| c.text == t))
+            .unwrap_or(0);
+        let ui_hover = if st.hover >= 0 && (st.hover as usize) >= refined.candidates.len() {
+            -1
+        } else {
+            st.hover
+        };
+        self.emit_snapshot_ui(st, refined, ui_selected, ui_hover, Some(token));
+    }
+
     fn emit_candidates_ui(&self, st: &mut CoordState) {
         if !Self::has_preedit(&st.last_snapshot) {
             st.clear_staged_refined();
@@ -1100,6 +1129,10 @@ impl TigerCoordinator {
         }
         if let Some((_, _, needs_resync)) = st.staged_refined.as_mut() {
             *needs_resync = true;
+        }
+        if let Some((token, refined, _)) = st.staged_refined.as_ref() {
+            self.emit_staged_refined_ui(st, *token, refined);
+            return;
         }
         let Some(snap) = st.last_snapshot.as_ref() else {
             return;
@@ -1131,27 +1164,11 @@ impl TigerCoordinator {
             top1 = refined.candidates.first().map(|c| c.text.as_str()).unwrap_or(""),
             "Stage-2 async neural refinement staged for UI render-ack"
         );
-        let prev_selected_text = (st.selected > 0)
-            .then(|| {
-                st.last_snapshot
-                    .as_ref()
-                    .and_then(|s| s.candidates.get(st.selected))
-                    .map(|c| c.text.as_str())
-            })
-            .flatten();
-        let ui_selected = prev_selected_text
-            .and_then(|t| refined.candidates.iter().position(|c| c.text == t))
-            .unwrap_or(0);
-        let ui_hover = if st.hover >= 0 && (st.hover as usize) >= refined.candidates.len() {
-            -1
-        } else {
-            st.hover
-        };
         let token = RefinedAckToken {
             session_id,
             revision: refined.revision,
         };
-        self.emit_snapshot_ui(&st, &refined, ui_selected, ui_hover, Some(token));
+        self.emit_staged_refined_ui(&st, token, &refined);
         st.staged_refined = Some((token, refined, false));
     }
 
@@ -1184,6 +1201,12 @@ impl TigerCoordinator {
                     {
                         new_comp = Self::has_preedit(&Some(staged.clone()))
                             .then(|| Self::format_preedit(staged));
+                        if st.ime_active && st.last_revision < snap.revision {
+                            st.last_revision = snap.revision;
+                            st.last_snapshot = Some(snap);
+                            st.selected = 0;
+                            st.hover = -1;
+                        }
                     } else if let Some(cur) = st.last_snapshot.as_ref()
                         && cur.revision == snap.revision
                         && !cur.neural_pending
@@ -3753,6 +3776,221 @@ mod tests {
             })
             .unwrap();
         assert_eq!(barrier.text, "写仅");
+    }
+
+    #[test]
+    fn staged_refined_ui_repaints_preserve_stage2_frame_and_refined_ack() {
+        let yaml = "...\n人\t2289348\tjr\n仅\t500000\tjr\n件\t100000\tjr\n写\t109315\twf\n";
+        let lm = concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        );
+        let mut engine = Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap();
+        let nn_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 20.0); 4],
+            &['写', '人', '仅', '件'],
+            &[('件', 12.0), ('人', 4.0), ('仅', -2.0)],
+        );
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
+        let (coord, rx, _push_rx, _dir) = make_synthetic_coordinator(Arc::new(engine));
+        let mut cfg = coord.host.default_config();
+        cfg.enable_user_learning = false;
+        coord.host.update_default_config(cfg).unwrap();
+
+        type_keys(&coord, "wfjr");
+        let rev = coord.lock_state().last_revision;
+        let (s2_cands, _, tok) = wait_refined_cmd(&rx, rev);
+        assert_eq!(s2_cands[0].text, "写件");
+        assert_eq!(coord.lock_state().pending_refined_ack(), Some(tok));
+        while rx.try_recv().is_ok() {}
+
+        // Caret update while staged must re-emit Stage-2 + Some(tok), never Stage-1 + None.
+        coord.handle_caret_update(&CaretData {
+            x: 320,
+            y: 440,
+            height: 28,
+            composition_start_x: 0,
+            composition_start_y: 0,
+            source: 0,
+            composition_rect: None,
+        });
+        match rx.try_recv().expect("UpdateCandidates after caret_update") {
+            UiCommand::UpdateCandidates {
+                candidates,
+                refined_ack,
+                caret_x,
+                caret_y,
+                caret_height,
+                ..
+            } => {
+                assert_eq!(candidates[0].text, "写件");
+                assert_eq!(refined_ack, Some(tok));
+                assert_eq!((caret_x, caret_y, caret_height), (320, 440, 28));
+            }
+            other => panic!("unexpected UiCommand: {other:?}"),
+        }
+
+        // MoveHighlight while staged keeps st.selected/last_snapshot on Stage-1 while emitting
+        // the text-mapped Stage-2 selection with Some(tok).
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_DOWN)),
+            BridgeKeyAction::Consumed
+        ));
+        assert_eq!(coord.lock_state().selected, 1);
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写人"
+        );
+        match rx.try_recv().expect("UpdateCandidates after VK_DOWN") {
+            UiCommand::UpdateCandidates {
+                candidates,
+                selected,
+                refined_ack,
+                ..
+            } => {
+                assert_eq!(candidates[0].text, "写件");
+                assert_eq!(selected, 2, "Stage-1 #2 ('写仅') maps to Stage-2 index 2");
+                assert_eq!(refined_ack, Some(tok));
+            }
+            other => panic!("unexpected UiCommand: {other:?}"),
+        }
+
+        // Out-of-bounds hover while staged clamps hover and still keeps Stage-2 + Some(tok).
+        coord.handle_candidate_hover(99);
+        match rx.try_recv().expect("UpdateCandidates after hover") {
+            UiCommand::UpdateCandidates {
+                candidates,
+                hover,
+                refined_ack,
+                ..
+            } => {
+                assert_eq!(candidates[0].text, "写件");
+                assert_eq!(hover, -1);
+                assert_eq!(refined_ack, Some(tok));
+            }
+            other => panic!("unexpected UiCommand: {other:?}"),
+        }
+
+        // Delivering RefinedRendered(tok) promotes Stage-2 and resyncs via needs_resync.
+        coord.handle_ui_event(UiEvent::RefinedRendered(tok));
+        assert_eq!(coord.lock_state().pending_refined_ack(), None);
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写件"
+        );
+        assert_eq!(coord.lock_state().selected, 2);
+        assert_eq!(coord.lock_state().hover, -1);
+        match rx.try_recv().expect("resync UpdateCandidates after RefinedRendered") {
+            UiCommand::UpdateCandidates {
+                candidates,
+                selected,
+                refined_ack,
+                ..
+            } => {
+                assert_eq!(candidates[0].text, "写件");
+                assert_eq!(selected, 2);
+                assert_eq!(refined_ack, None);
+            }
+            other => panic!("unexpected UiCommand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn staged_refined_racing_first_key_preserves_last_snapshot_and_rejected_ack_drops_stale_stage2()
+    {
+        let yaml = "...\n人\t2289348\tjr\n仅\t500000\tjr\n件\t100000\tjr\n写\t109315\twf\n";
+        let lm = concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        );
+        let mut engine = Engine::from_parts(yaml, "rust\trust\t-7.6\t1\n", lm).unwrap();
+        let nn_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 20.0); 4],
+            &['写', '人', '仅', '件'],
+            &[('件', 12.0), ('人', 4.0), ('仅', -2.0)],
+        );
+        engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
+        let (coord, rx, push_rx, _dir) = make_synthetic_coordinator(Arc::new(engine));
+        let mut cfg = coord.host.default_config();
+        cfg.enable_user_learning = false;
+        coord.host.update_default_config(cfg).unwrap();
+
+        let ready_rev = Arc::new(AtomicU64::new(0));
+        let ready_rev_cb = Arc::clone(&ready_rev);
+        coord
+            .host
+            .set_refined_callback(Some(Arc::new(move |_sid, rev| {
+                ready_rev_cb.store(rev, Ordering::Release);
+            })));
+        let sid = coord.lock_state().active_session_id;
+
+        // 2a. Simulate on_neural_refined racing ahead of apply_snapshot_to_bridge_action on the
+        //     first key from Idle (`last_snapshot == None`, `last_revision == 0`).
+        assert!(coord.lock_state().last_snapshot.is_none());
+        let first_snap = coord
+            .host
+            .process_key_fast(sid, TigerKeyAction::Char { ch: 'w' }, false)
+            .unwrap();
+        assert!(first_snap.neural_pending);
+        let r1 = wait_ready_rev(&ready_rev, first_snap.revision);
+        coord.on_neural_refined(sid, r1);
+        let tok1 = RefinedAckToken {
+            session_id: sid,
+            revision: first_snap.revision,
+        };
+        assert_eq!(coord.lock_state().pending_refined_ack(), Some(tok1));
+        assert!(coord.lock_state().last_snapshot.is_none());
+        while rx.try_recv().is_ok() {}
+
+        let action = coord.apply_snapshot_to_bridge_action(sid, false, first_snap.clone());
+        assert!(matches!(action, BridgeKeyAction::UpdateComposition { .. }));
+        assert_eq!(coord.lock_state().last_revision, first_snap.revision);
+        assert!(TigerCoordinator::has_preedit(&coord.lock_state().last_snapshot));
+        assert_eq!(
+            coord.lock_state().pending_refined_ack(),
+            Some(tok1),
+            "raced first-key sync must not clear staged_refined"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "raced first-key sync must not emit a duplicate UpdateCandidates"
+        );
+
+        // Immediately pressing Escape before RefinedRendered must clear composition, not PassThrough.
+        assert!(matches!(
+            coord.handle_key_event(&key_down(keymap::VK_ESCAPE)),
+            BridgeKeyAction::ClearComposition
+        ));
+
+        // 2b. When host.ack_refined returns false (e.g. preempted by an override/key_gen advance),
+        //     RefinedRendered must drop staged_refined without promoting stale Stage-2.
+        ready_rev.store(0, Ordering::Release);
+        type_keys(&coord, "wfjr");
+        let r2 = wait_ready_rev(&ready_rev, coord.lock_state().last_revision);
+        coord.on_neural_refined(sid, r2);
+        let tok2 = coord.lock_state().pending_refined_ack().unwrap();
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写人"
+        );
+
+        // Preempt session in host (`key_gen` advances -> `ack_refined` returns false).
+        coord
+            .host
+            .pin_candidate_at(InputScheme::Tiger, "wfjr", "写仅", 1)
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        while push_rx.try_recv().is_ok() {}
+
+        coord.handle_ui_event(UiEvent::RefinedRendered(tok2));
+        assert_eq!(coord.lock_state().pending_refined_ack(), None);
+        assert_eq!(
+            coord.lock_state().last_snapshot.as_ref().unwrap().candidates[0].text,
+            "写人",
+            "rejected ack_refined must not promote stale Stage-2 snapshot"
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(push_rx.try_recv().is_err());
     }
 
     #[test]

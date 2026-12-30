@@ -1592,6 +1592,104 @@ fn test_poll_refined_unacked_continuation_zero_drop_ack_promotion_and_text_stabl
 }
 
 #[test]
+fn test_unacked_stage1_select_candidate_preserves_wysiwyg_for_non_top1_and_stage2_parity_for_top1()
+{
+    let ws = TempWorkspace::new("unacked_select_wysiwyg");
+    // Stage-1 ranks `["写人", "写仅", "写件"]`; TGRNN03 strongly biases `件` > `人` > `仅`,
+    // reordering Stage-2 to `["写件", "写人", "写仅"]` so Stage-1 #2 ("写仅") != Stage-2 #2 ("写人").
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        concat!(
+            "...\n",
+            "人\t2289348\tjr\n",
+            "仅\t500000\tjr\n",
+            "件\t100000\tjr\n",
+            "写\t109315\twf\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"rust\trust\t-7.6\t1\n");
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        concat!(
+            "U\t人\t-4.5\nU\t仅\t-5.0\nU\t件\t-5.6\nU\t写\t-7.0\n",
+            "B\t写人\t-1.5\nB\t写仅\t-2.0\nB\t写件\t-2.6\n",
+        )
+        .as_bytes(),
+    );
+    let nn_bytes = build_synthetic_tgrnn03_bytes(
+        &['写', '人', '仅', '件'],
+        &[('件', 12.0), ('人', 4.0), ('仅', -2.0)],
+    );
+    ws.write_data("engine/tiger-qwen3-tgrnn03-10l.tgrnn", &nn_bytes);
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+    core.set_learning_suspended(true);
+    core.set_touch_key_bindings(",=select:2".to_string());
+
+    // 1. Direct `select_candidate(1)` before ack commits Stage-1 #2 ("写仅"), not Stage-2 #2 ("写人").
+    let seq1 = listener.last_candidate_seq();
+    let _ = type_touch(&core, "wfjr");
+    assert_eq!(&core.candidates(0, 5).items[..3], &["写人", "写仅", "写件"]);
+    let _ = listener.wait_for_refined_since(seq1, Duration::from_secs(10));
+    let pick1 = core.select_candidate(1);
+    assert!(pick1.consumed);
+    assert_eq!(committed_text(&pick1), "写仅");
+    core.set_preceding_text(String::new());
+
+    // 2. Touch custom binding `,=select:2` before ack also commits Stage-1 #2 ("写仅").
+    let seq2 = listener.last_candidate_seq();
+    let _ = type_touch(&core, "wfjr");
+    let _ = listener.wait_for_refined_since(seq2, Duration::from_secs(10));
+    let pick_comma = core.press(
+        PressKey::Char {
+            ch: ",".to_string(),
+            shifted: false,
+        },
+        KeySource::Touch,
+    );
+    assert!(pick_comma.consumed);
+    assert_eq!(committed_text(&pick_comma), "写仅");
+    core.set_preceding_text(String::new());
+
+    // 3. Physical `↓` + `Space` before ack also commits Stage-1 #2 ("写仅").
+    let seq3 = listener.last_candidate_seq();
+    let _ = type_touch(&core, "wfjr");
+    let _ = listener.wait_for_refined_since(seq3, Duration::from_secs(10));
+    assert!(core.key_down(0x28, 0).consumed); // VK_DOWN -> selected = 1
+    let pick_down_space = core.press(PressKey::Space, KeySource::Physical);
+    assert!(pick_down_space.consumed);
+    assert_eq!(committed_text(&pick_down_space), "写仅");
+    core.set_preceding_text(String::new());
+
+    // 4. `select_candidate(0)` before ack still preserves Stage-2 top-1 parity ("写件").
+    let seq4 = listener.last_candidate_seq();
+    let _ = type_touch(&core, "wfjr");
+    let _ = listener.wait_for_refined_since(seq4, Duration::from_secs(10));
+    let pick0 = core.select_candidate(0);
+    assert!(pick0.consumed);
+    assert_eq!(committed_text(&pick0), "写件");
+    core.set_preceding_text(String::new());
+
+    // 5. After `ack_refined`, `select_candidate(1)` commits the visible Stage-2 #2 ("写人").
+    let seq5 = listener.last_candidate_seq();
+    let _ = type_touch(&core, "wfjr");
+    let upd5 = listener.wait_for_refined_since(seq5, Duration::from_secs(10));
+    assert!(core.ack_refined(upd5.revision));
+    assert_eq!(&core.candidates(0, 5).items[..3], &["写件", "写人", "写仅"]);
+    let pick_post_ack = core.select_candidate(1);
+    assert!(pick_post_ack.consumed);
+    assert_eq!(committed_text(&pick_post_ack), "写人");
+}
+
+#[test]
 fn test_diff_ranges_passthrough_and_cjk_ext_b_surrogate_pair_utf16_safety() {
     let ws = TempWorkspace::new("diff_surrogate");
     // Include 4-byte supplementary-plane CJK Ext B characters:

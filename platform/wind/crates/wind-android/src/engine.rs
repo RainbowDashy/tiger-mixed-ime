@@ -1576,31 +1576,68 @@ impl TigerMobileEngine {
                 .last_snapshot
                 .as_ref()
                 .map_or(0, |s| s.active_key_count);
+            let unacked_stage1 = st
+                .last_snapshot
+                .as_ref()
+                .is_some_and(|s| s.neural_pending);
+            let page_size = st
+                .last_snapshot
+                .as_ref()
+                .map_or(DEFAULT_MOBILE_PAGE_SIZE, |s| s.config.page_size)
+                .max(1);
             let sid = st.session_id;
-            st.staged_refined = None;
-            let Some(snap) = host.select_candidate_matching(sid, expected_text, Some(abs_index))
-            else {
-                return KeyResult::default();
-            };
-            if snap.last_event_note.ends_with("candidate not found") {
-                if !expected_text.is_empty() {
-                    let ev = self.sync_snapshot_locked(&host, &mut st, snap, false);
-                    (
-                        KeyResult {
-                            consumed: true,
-                            ops: Vec::new(),
-                            mode_changed: false,
-                        },
-                        vec![ev],
-                    )
-                } else {
+
+            // Preserve unacked Stage-1 WYSIWYG for non-top1 index selections (e.g. `,=select:2`
+            // or physical `↓`+`Space`) while keeping `abs_index == 0` on Stage-2 top-1 parity.
+            let unacked_non_top1 = expected_text.is_empty() && abs_index > 0 && unacked_stage1;
+            let stage1_vis_text = if unacked_non_top1 {
+                let Some(vis_text) = st.all_candidates.get(abs_index).map(|c| c.text.clone())
+                else {
                     return KeyResult::default();
-                }
+                };
+                Some(vis_text)
             } else {
-                let was_top1 = snap
-                    .last_event_note
-                    .starts_with("select_candidate_matching(#1):");
-                self.apply_snapshot_locked(&host, &mut st, true, prev_keys, was_top1, snap)
+                None
+            };
+            st.staged_refined = None;
+            if unacked_non_top1 && abs_index < page_size {
+                let Some(snap) = host.process_key_fast(
+                    sid,
+                    TigerKeyAction::SelectCandidate {
+                        index: abs_index + 1,
+                    },
+                    st.password_mode,
+                ) else {
+                    return KeyResult::default();
+                };
+                self.apply_snapshot_locked(&host, &mut st, true, prev_keys, false, snap)
+            } else {
+                let query_text = stage1_vis_text.as_deref().unwrap_or(expected_text);
+                let Some(snap) = host.select_candidate_matching(sid, query_text, Some(abs_index))
+                else {
+                    return KeyResult::default();
+                };
+                if snap.last_event_note.ends_with("candidate not found") {
+                    if !query_text.is_empty() {
+                        let ev = self.sync_snapshot_locked(&host, &mut st, snap, false);
+                        (
+                            KeyResult {
+                                consumed: true,
+                                ops: Vec::new(),
+                                mode_changed: false,
+                            },
+                            vec![ev],
+                        )
+                    } else {
+                        return KeyResult::default();
+                    }
+                } else {
+                    let was_top1 = !unacked_non_top1
+                        && snap
+                            .last_event_note
+                            .starts_with("select_candidate_matching(#1):");
+                    self.apply_snapshot_locked(&host, &mut st, true, prev_keys, was_top1, snap)
+                }
             }
         };
         self.emit_events(events);
